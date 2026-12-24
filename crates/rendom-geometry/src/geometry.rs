@@ -1,0 +1,601 @@
+//! The passes that build the ray structures and answer rays.
+
+use crate::world::{Field, World, refused};
+use crate::{Cut, Plane, SLANG_FOLDER};
+use bytemuck::{Pod, Zeroable};
+use rendom_core::math::Vec3;
+use rendom_core::{Hit, PieceNow, PieceRest, Ray, Tick};
+use rendom_gpu::{Accel, Buffer, Device, Instance, Kernel, Memory, Result};
+use rendom_graph::{AccelId, BufferId, Finished, Graph, KernelId, Kernels, Readback};
+use rendom_shader::ShaderSource;
+use serde::Serialize;
+use std::path::Path;
+
+/// Bytes of a [`Ray`] on the card.
+pub const RAY_BYTES: u64 = size_of::<Ray>() as u64;
+/// Bytes of a [`Hit`] on the card.
+pub const HIT_BYTES: u64 = size_of::<Hit>() as u64;
+/// Bytes of a [`PieceNow`] on the card.
+pub const PIECE_BYTES: u64 = size_of::<PieceNow>() as u64;
+/// A box for [`Moment::field`] when nobody knows where the field ends. Slower than a true one.
+pub const EVERYWHERE: [Vec3; 2] = [[-1e5; 3], [1e5; 3]];
+/// The length of a row of shadow rays: the card takes at most 65,535 groups in one direction.
+const SHADOW_ROW: u32 = 4096;
+
+/// The time of one sample.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Moment {
+    /// From `sample_tick`.
+    pub tick: Tick,
+    /// Number of the frame.
+    pub frame: u32,
+    /// Two corners of a box, along the world's axes, that holds the whole field at this moment.
+    /// What sticks out of it is cut off.
+    pub field: [Vec3; 2],
+}
+
+/// What a frame has asked, and how the marches ended.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct Counts {
+    /// Rays of all trace and shadow passes; places without a ray are not counted.
+    pub rays: u64,
+    /// Rays that came into the box of the field and marched.
+    pub marched: u64,
+    /// Marches that had no steps left. Their hit is a guess.
+    pub ran_out: u64,
+    /// Rays with numbers no ray can have. They met nothing; somebody wrote them wrongly.
+    pub refused: u64,
+}
+
+impl Counts {
+    /// The share of the marched rays that ran out of steps, 0 to 1.
+    pub fn ran_out_share(&self) -> f64 {
+        self.ran_out as f64 / self.marched.max(1) as f64
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct Range {
+    pub start: u32,
+    pub first_row: u32,
+    pub rows: u32,
+    pub cut: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct InstanceParams {
+    shape: u64,
+    count: u32,
+    range_count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct WorldParams {
+    size: [u32; 2],
+    tick: i32,
+    frame: u32,
+    field_low: Vec3,
+    steps: u32,
+    field_high: Vec3,
+    planes: u32,
+    has_flying: u32,
+    has_landed: u32,
+    rays: u32,
+    unused: u32,
+}
+
+/// Everything rays can meet, on the card.
+///
+/// Graphs have to be started in the order in which [`Geometry::frame`] was called for them;
+/// [`Geometry::finish`] notices when they were not.
+pub struct Geometry {
+    gpu: Device,
+    ids: KernelIds,
+    shape: Accel,
+    empty: Accel,
+    rest: Buffer,
+    cuts: Buffer,
+    planes: Buffer,
+    plane_count: u32,
+    /// First row and number of rows of each object.
+    objects: Vec<[u32; 2]>,
+    has_field: bool,
+    flying: Option<Accel>,
+    landed: Landed,
+    steps: u32,
+}
+
+struct KernelIds {
+    flying: KernelId,
+    landed: KernelId,
+    trace: KernelId,
+    shadow: KernelId,
+    layers: KernelId,
+    mask: KernelId,
+}
+
+/// The second structure, and what is known of its content.
+struct Landed {
+    accel: Option<Accel>,
+    rows: Vec<u32>,
+    /// A new number for each other content. The card writes it beside the structure.
+    version: u32,
+    /// A finished frame has shown that this version was really built.
+    sure: bool,
+    /// Holds the version that was built last on the card.
+    stamp: Buffer,
+}
+
+/// The kernels of one frame, so that a reload cannot change it under way.
+#[derive(Clone)]
+pub(crate) struct FrameKernels {
+    flying: Kernel,
+    landed: Kernel,
+    trace: Kernel,
+    shadow: Kernel,
+    pub layers: Kernel,
+    pub mask: Kernel,
+}
+
+/// The geometry of one frame, while its graph is written. First [`Now::sample`] for a moment,
+/// then the questions about that moment, then the next moment; [`Now::end`] after the last.
+#[must_use = "end() and Geometry::finish() belong to every frame"]
+pub struct Now {
+    pub(crate) kernels: FrameKernels,
+    pub(crate) graph_rest: BufferId,
+    pub(crate) landed_ranges: Vec<Range>,
+    pub(crate) unused_now: Buffer,
+    pub(crate) now: Option<BufferId>,
+    shape: u64,
+    flying: AccelId,
+    landed: AccelId,
+    cuts: BufferId,
+    planes: BufferId,
+    plane_count: u32,
+    counts: BufferId,
+    stamp: BufferId,
+    flying_ranges: Vec<Range>,
+    version: u32,
+    steps: u32,
+    pub(crate) moment: Option<Moment>,
+    read: Option<[Readback; 2]>,
+}
+
+fn total(ranges: &[Range]) -> u32 {
+    ranges.iter().map(|r| r.rows).sum()
+}
+
+/// The ranges that are not empty, counted on.
+fn ranges(rows: impl Iterator<Item = (u32, u32, u32)>) -> Vec<Range> {
+    let mut start = 0;
+    let mut out = Vec::new();
+    for (cut, first_row, rows) in rows.filter(|r| r.2 > 0) {
+        out.push(Range {
+            start,
+            first_row,
+            rows,
+            cut,
+        });
+        start += rows;
+    }
+    out
+}
+
+fn full(path: &Path) -> Result<String> {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.into());
+    if !path.is_file() {
+        return refused(
+            "geometry.no_field",
+            format!("the distance field {} is not there", path.display()),
+            "Correct \"film\": {\"distance\": ...} in the scene.",
+        );
+    }
+    Ok(path.to_string_lossy().replace('\\', "/"))
+}
+
+/// The film's file as a module of its own, so that its helpers cannot collide with ours.
+fn with_field(source: ShaderSource, field: Option<&Field>) -> Result<ShaderSource> {
+    let source = source.include_dir(rendom_core::SLANG_FOLDER);
+    let Some(field) = field else {
+        return Ok(source.define("FIELD", 0));
+    };
+    let file = full(&field.file)?;
+    let text = format!(
+        "module film_field;\nimport film;\n#include \"{file}\"\n\
+         public FieldPoint fieldAt(float3 place, FilmMoment moment) {{ return film_distance(place, moment); }}\n"
+    );
+    let folder = Path::new(&file).parent().unwrap_or(Path::new("."));
+    let mut source = source
+        .define("FIELD", 1)
+        .with_file("film_field.slang", text)
+        .include_dir(folder);
+    for folder in &field.folders {
+        source = source.include_dir(folder);
+    }
+    Ok(source)
+}
+
+impl Geometry {
+    /// Brings a world to the card and compiles the shaders, the film's field among them.
+    pub fn new(gpu: &Device, kernels: &mut Kernels, world: &World) -> Result<Self> {
+        world.check()?;
+        let source = |name: &str| ShaderSource::file(format!("{SLANG_FOLDER}/{name}.slang"));
+        let plain = |name: &str| source(name).include_dir(rendom_core::SLANG_FOLDER);
+        let field = world.field.as_ref();
+        let ids = KernelIds {
+            flying: kernels.add(plain("instances").define("LANDED", 0))?,
+            landed: kernels.add(plain("instances").define("LANDED", 1))?,
+            trace: kernels.add(with_field(source("trace"), field)?)?,
+            shadow: kernels.add(with_field(source("shadow"), field)?)?,
+            layers: kernels.add(with_field(source("layers"), field)?)?,
+            mask: kernels.add(plain("mask"))?,
+        };
+
+        let mut rest: Vec<PieceRest> = Vec::new();
+        let mut objects = Vec::new();
+        for pieces in &world.pieces {
+            objects.push([rest.len() as u32, pieces.rest.len() as u32]);
+            rest.extend_from_slice(pieces.rest);
+        }
+        let mut cuts: Vec<Cut> = world.pieces.iter().map(|p| p.cut).collect();
+        let mut planes = world.planes.clone();
+        // a buffer cannot be empty; nobody reads these
+        rest.resize(rest.len().max(1), PieceRest::zeroed());
+        cuts.resize(cuts.len().max(1), Cut::SHARP);
+        planes.resize(planes.len().max(1), Plane::zeroed());
+
+        let shape = gpu.unit_box()?;
+        let empty = gpu.scene_accel("no pieces", 1, std::slice::from_ref(&shape))?;
+        let nothing = gpu.upload("no instance", &[Instance::zeroed()])?;
+        let mut commands = gpu.commands()?;
+        commands.build(&empty, Some((&nothing, 1)))?;
+        gpu.submit(commands)?;
+        Ok(Self {
+            ids,
+            shape,
+            empty,
+            rest: gpu.upload("pieces at rest", &rest)?,
+            cuts: gpu.upload("cuts", &cuts)?,
+            planes: gpu.upload("planes", &planes)?,
+            plane_count: world.planes.len() as u32,
+            objects,
+            has_field: field.is_some(),
+            flying: None,
+            landed: Landed {
+                accel: None,
+                rows: Vec::new(),
+                version: 0,
+                sure: false,
+                stamp: gpu.buffer("landed version", 16, Memory::Device)?,
+            },
+            steps: 256,
+            gpu: gpu.clone(),
+        })
+    }
+
+    /// The rows of all objects together: the length of the buffer of [`PieceNow`].
+    pub fn rows(&self) -> u32 {
+        self.objects.iter().map(|[_, rows]| rows).sum()
+    }
+
+    /// Where the rows of an object begin in the buffer of [`PieceNow`].
+    pub fn first_row(&self, object: usize) -> Option<u32> {
+        self.objects.get(object).map(|o| o[0])
+    }
+
+    /// Does the film have a distance field?
+    pub fn has_field(&self) -> bool {
+        self.has_field
+    }
+
+    /// The most steps of a march, 256 when nobody changes it. It changes the picture.
+    pub fn set_steps(&mut self, steps: u32) {
+        self.steps = steps.max(1);
+    }
+
+    /// Memory of the ray structures with their scratch room, in bytes.
+    pub fn structure_bytes(&self) -> u64 {
+        let accels = [&self.flying, &self.landed.accel];
+        accels.into_iter().flatten().map(Accel::bytes).sum()
+    }
+
+    /// Begins a frame. `landed` has for each object the number of rows, from the top, that
+    /// stand still from the opening of the shutter on (`rendom_motion::landed_rows`).
+    pub fn frame(&mut self, g: &mut Graph, kernels: &Kernels, landed: &[usize]) -> Result<Now> {
+        if landed.len() != self.objects.len() {
+            return refused(
+                "geometry.landed",
+                format!(
+                    "landed rows for {} objects, the world has {}",
+                    landed.len(),
+                    self.objects.len()
+                ),
+                "Give one number for each object with pieces, in the order of the world.",
+            );
+        }
+        let objects = || self.objects.iter().zip(landed).enumerate();
+        if let Some((i, ([_, rows], n))) = objects().find(|(_, ([_, rows], n))| **n > *rows as usize)
+        {
+            return refused(
+                "geometry.landed",
+                format!("{n} rows of object {i} are said to have landed, it has {rows}"),
+                "Use rendom_motion::landed_rows with the table of the same object.",
+            );
+        }
+        let down = ranges(objects().map(|(i, ([first, _], n))| (i as u32, *first, *n as u32)));
+        let up = ranges(
+            objects().map(|(i, ([first, rows], n))| (i as u32, first + *n as u32, rows - *n as u32)),
+        );
+        let all = self.rows();
+        let get = |id| kernels.get(id).clone();
+        let kernels = FrameKernels {
+            flying: get(self.ids.flying),
+            landed: get(self.ids.landed),
+            trace: get(self.ids.trace),
+            shadow: get(self.ids.shadow),
+            layers: get(self.ids.layers),
+            mask: get(self.ids.mask),
+        };
+
+        let flying = match total(&up) {
+            0 => self.empty.clone(),
+            n => room(&self.gpu, &self.shape, "flying pieces", &mut self.flying, n, all)?.0,
+        };
+        let graph_rest = g.buffer(&self.rest);
+        let stamp = g.buffer(&self.landed.stamp);
+        let rows: Vec<u32> = landed.iter().map(|n| *n as u32).collect();
+        let l = &mut self.landed;
+        if l.rows != rows || l.version == 0 {
+            l.rows = rows;
+            l.version += 1;
+            l.sure = false;
+        }
+        let landed = match total(&down) {
+            0 => self.empty.clone(),
+            n => {
+                let (accel, new) =
+                    room(&self.gpu, &self.shape, "landed pieces", &mut l.accel, n, all)?;
+                l.sure &= !new;
+                accel
+            }
+        };
+        let landed = g.accel(&landed);
+        if !l.sure {
+            if total(&down) > 0 {
+                let build = Build {
+                    kernel: &kernels.landed,
+                    names: ["place landed", "build landed"],
+                    ranges: &down,
+                    shape: self.shape.address(),
+                };
+                build.add(g, graph_rest, None, landed);
+            }
+            g.fill(stamp, l.version);
+        }
+        let counts = g.temp_buffer("ray counts", 32);
+        g.fill(counts, 0);
+        Ok(Now {
+            kernels,
+            graph_rest,
+            landed_ranges: down,
+            unused_now: self.rest.clone(),
+            now: None,
+            shape: self.shape.address(),
+            flying: g.accel(&flying),
+            landed,
+            cuts: g.buffer(&self.cuts),
+            planes: g.buffer(&self.planes),
+            plane_count: self.plane_count,
+            counts,
+            stamp,
+            flying_ranges: up,
+            version: l.version,
+            steps: self.steps,
+            moment: None,
+            read: None,
+        })
+    }
+
+    /// What a finished frame has counted. Call it for every frame: it also proves that the
+    /// landed pieces were those of this frame, and until then they are built again each time.
+    pub fn finish(&mut self, done: &Finished, now: Now) -> Result<Counts> {
+        let Some([counts, stamp]) = now.read else {
+            return refused(
+                "geometry.not_ended",
+                format!("{}: Now::end was not called", done.report.frame),
+                "Call end after the last pass of the frame that asks the geometry.",
+            );
+        };
+        let version = done.values::<u32>(stamp)?[0];
+        if version != now.version {
+            return refused(
+                "geometry.wrong_order",
+                format!(
+                    "{}: the landed pieces were those of another frame",
+                    done.report.frame
+                ),
+                "Start graphs in the order in which Geometry::frame was called; draw this frame again.",
+            );
+        }
+        if now.version == self.landed.version {
+            self.landed.sure = true;
+        }
+        let words = done.values::<u64>(counts)?;
+        Ok(Counts {
+            rays: words[0],
+            marched: words[1],
+            ran_out: words[2],
+            refused: words[3],
+        })
+    }
+}
+
+/// A structure with room for `need` instances: the old one if it fits, neither too small nor
+/// much too large. True: it is new and empty.
+fn room(
+    gpu: &Device,
+    shape: &Accel,
+    name: &str,
+    old: &mut Option<Accel>,
+    need: u32,
+    all: u32,
+) -> Result<(Accel, bool)> {
+    if let Some(old) = old
+        && old.capacity() >= need
+        && old.capacity() / 4 <= need.max(4096)
+    {
+        return Ok((old.clone(), false));
+    }
+    let most = (need.next_multiple_of(4096) + need / 4).min(all).max(need);
+    let new = gpu.scene_accel(name, most, std::slice::from_ref(shape))?;
+    *old = Some(new.clone());
+    Ok((new, true))
+}
+
+/// Writes instances for some ranges of rows and builds a structure of them.
+struct Build<'a> {
+    kernel: &'a Kernel,
+    names: [&'a str; 2],
+    ranges: &'a [Range],
+    shape: u64,
+}
+
+impl Build<'_> {
+    fn add(&self, g: &mut Graph, rest: BufferId, now: Option<BufferId>, into: AccelId) {
+        let count = total(self.ranges);
+        let list = g.temp_buffer("ranges of rows", size_of_val(self.ranges) as u64);
+        g.upload(list, self.ranges);
+        let instances = g.temp_buffer("instances", 64 * u64::from(count));
+        let params = InstanceParams {
+            shape: self.shape,
+            count,
+            range_count: self.ranges.len() as u32,
+        };
+        let mut pass = g
+            .pass(self.names[0], self.kernel)
+            .constants("params", &params)
+            .read("rest", rest)
+            .read("ranges", list)
+            .write("instances", instances);
+        if let Some(now) = now {
+            pass = pass.read("now", now);
+        }
+        pass.threads([count, 1, 1]);
+        g.build_scene(self.names[1], into, instances, count);
+    }
+}
+
+impl Now {
+    /// Goes to the moment of a sample. `places` holds a [`PieceNow`] for each row of the world
+    /// at that moment; landed rows are not read and may hold anything. It may only be left out
+    /// when all pieces have landed.
+    pub fn sample(
+        &mut self,
+        g: &mut Graph,
+        places: Option<BufferId>,
+        moment: Moment,
+    ) -> Result<()> {
+        let flying = total(&self.flying_ranges);
+        if flying > 0 && places.is_none() {
+            return refused(
+                "geometry.no_places",
+                format!("{flying} pieces have not landed, but nobody says where they are"),
+                "Give the buffer of PieceNow that the operators wrote.",
+            );
+        }
+        if i32::try_from(moment.tick.0).is_err() {
+            return refused(
+                "geometry.tick",
+                format!("tick {} is more than twelve hours away", moment.tick.0),
+                "Give the tick from sample_tick.",
+            );
+        }
+        let [low, high] = moment.field;
+        if !(0..3).all(|i| low[i] <= high[i] && low[i].is_finite() && high[i].is_finite()) {
+            return refused(
+                "geometry.field_box",
+                format!("{low:?} to {high:?} is no box for the field"),
+                "Give the lowest corner first, or EVERYWHERE.",
+            );
+        }
+        if flying > 0 {
+            let build = Build {
+                kernel: &self.kernels.flying,
+                names: ["place", "build"],
+                ranges: &self.flying_ranges,
+                shape: self.shape,
+            };
+            build.add(g, self.graph_rest, places, self.flying);
+        }
+        self.now = places;
+        self.moment = Some(moment);
+        Ok(())
+    }
+
+    /// Turns a picture of [`Ray`]s, row by row, into [`Hit`]s.
+    #[track_caller]
+    pub fn trace(&self, g: &mut Graph, rays: BufferId, hits: BufferId, size: [u32; 2]) {
+        let threads = [size[0], size[1], 1];
+        let kernel = self.kernels.trace.clone();
+        self.ask(g, "trace", &kernel, rays, size, size[0] * size[1])
+            .write("hits", hits)
+            .threads(threads);
+    }
+
+    /// Answers a list of `count` [`Ray`]s with one `u32` each: 1 the way is free, 0 it is not.
+    /// A ray of length 0 gets 1.
+    #[track_caller]
+    pub fn shadow(&self, g: &mut Graph, rays: BufferId, free: BufferId, count: u32) {
+        let row = SHADOW_ROW.min(count);
+        let threads = [row, count.div_ceil(SHADOW_ROW), 1];
+        let kernel = self.kernels.shadow.clone();
+        self.ask(g, "shadow", &kernel, rays, [row, threads[1]], count)
+            .write("free", free)
+            .threads(threads);
+    }
+
+    #[track_caller]
+    fn ask<'g>(
+        &self,
+        g: &'g mut Graph,
+        name: &str,
+        kernel: &Kernel,
+        rays: BufferId,
+        size: [u32; 2],
+        count: u32,
+    ) -> rendom_graph::PassBuilder<'g> {
+        let moment = self.moment.expect("Now::sample comes before the questions");
+        let now = self.now.unwrap_or_else(|| g.buffer(&self.unused_now));
+        let params = WorldParams {
+            size,
+            tick: moment.tick.0 as i32,
+            frame: moment.frame,
+            field_low: moment.field[0],
+            steps: self.steps,
+            field_high: moment.field[1],
+            planes: self.plane_count,
+            has_flying: u32::from(!self.flying_ranges.is_empty()),
+            has_landed: u32::from(!self.landed_ranges.is_empty()),
+            rays: count,
+            unused: 0,
+        };
+        g.pass(name, kernel)
+            .constants("params", &params)
+            .read("flying", self.flying)
+            .read("landed", self.landed)
+            .read("rest", self.graph_rest)
+            .read("now", now)
+            .read("cuts", self.cuts)
+            .read("planes", self.planes)
+            .read("rays", rays)
+            .update("counts", self.counts)
+    }
+
+    /// Ends the frame, after its last question.
+    pub fn end(&mut self, g: &mut Graph) {
+        self.read = Some([g.read_back(self.counts), g.read_back(self.stamp)]);
+    }
+}
