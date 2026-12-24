@@ -68,6 +68,103 @@ mod card {
         runs(&gpu);
         mistakes(&gpu);
         points(&gpu);
+        careless(&gpu);
+    }
+
+    /// What somebody in a hurry gives it: an answer each time, never a crash or a wrong picture.
+    fn careless(gpu: &Device) {
+        let strikes = common::strikes();
+        let none = Table::default()
+            .with("id", Column::U32(vec![]))
+            .with("rest_place", Column::Vec3(vec![]))
+            .with("full_size", Column::Vec3(vec![]));
+        let one = Table::default()
+            .with("id", Column::U32(vec![1]))
+            .with("rest_place", Column::Vec3(vec![[1.0; 3]]))
+            .with("full_size", Column::Vec3(vec![[1.0; 3]]));
+        let new = |table: &Table, graph| Mover::new(gpu, table, graph, &Film::default());
+        let stop = graph(r#"[{"name": "a", "operator": "stop", "set": {"at": "no.such"}}]"#);
+        let rest = gpu
+            .upload("rest", &one.pieces(common::object()).unwrap())
+            .unwrap();
+        let mut kernels = Kernels::new(gpu, Compiler::new());
+        let mover = new(&one, &stop).unwrap();
+        let kernel = kernels.add(mover.source().clone()).unwrap();
+        let mut frame = Frame::new("careless");
+        let to = Joined {
+            rest: frame.buffer(&rest),
+            now: frame.temp_buffer("now", 48),
+            rows: 1,
+            first: 0,
+            values: &[],
+        };
+        let kernel = kernels.get(kernel);
+        // An unknown strike, a time outside, no rows, a row too many.
+        let mut pass = |mover: &Mover, tick, rows| {
+            let done = mover.pass(&mut frame, kernel, &to, &strikes, Tick(tick), rows);
+            done.map_err(|error| error.code)
+        };
+        assert_eq!(pass(&mover, 0, 0..1).unwrap_err(), "clock.unknown_strike");
+        assert_eq!(pass(&mover, 1 << 40, 0..1).unwrap_err(), "clock.outside");
+        assert_eq!(pass(&mover, 0, 1..2).unwrap_err(), "operator.rows");
+        assert_eq!(pass(&new(&none, &stop).unwrap(), 0, 0..0), Ok(()));
+        // The kernel of another graph is refused when the frame is started.
+        let other = graph(
+            r#"[{"name": "a", "operator": "fall", "set": {"at": 0, "gravity": 9, "drag": 0, "floor": 0}}]"#,
+        );
+        let missing = new(&one, &other).err().unwrap();
+        assert_eq!(missing.code, "operator.missing_attribute");
+        let full = one
+            .with("fall_after", Column::I32(vec![0]))
+            .with("fall_speed", Column::Vec3(vec![[0.0; 3]]))
+            .with("tumble", Column::Vec3(vec![[0.0; 3]]));
+        pass(&new(&full, &other).unwrap(), 0, 0..1).unwrap();
+        frame.read_back(to.now);
+        assert_eq!(
+            Runner::new(gpu).run(frame).err().unwrap().code,
+            "graph.binding"
+        );
+        // More nodes than the shader has room for.
+        let many: Vec<String> = (0..200)
+            .map(|i| {
+                let inputs = if i == 0 {
+                    String::new()
+                } else {
+                    format!(r#""inputs": ["n{}"],"#, i - 1)
+                };
+                format!(r#"{{"name": "n{i}", "operator": "stop", {inputs} "set": {{"at": 1}}}}"#)
+            })
+            .collect();
+        let many = graph(&format!("[{}]", many.join(",")));
+        assert_eq!(new(&full, &many).err().unwrap().code, "operator.too_many");
+        // A parameter that is a word of Slang shows in the film's file, not in nowhere.
+        let (mut scene, _) = film();
+        let operator = &mut scene.film.operators[0];
+        let kind = operator
+            .parameters
+            .remove(&"at".to_owned().try_into().unwrap())
+            .unwrap();
+        operator
+            .parameters
+            .insert("struct".to_owned().try_into().unwrap(), kind);
+        let (table, mut graph) = {
+            let (table, graph) = scene.object("banners").unwrap().pieces().unwrap();
+            (table, graph.clone())
+        };
+        let set = &mut graph.nodes[0].set;
+        let at = set.remove(&"at".to_owned().try_into().unwrap()).unwrap();
+        set.insert("struct".to_owned().try_into().unwrap(), at);
+        let ours = Film {
+            operators: &scene.film.operators,
+            folder: &folder(),
+        };
+        let mover = Mover::new(gpu, &table, &graph, &ours).unwrap();
+        let error = Compiler::new()
+            .compile(mover.source())
+            .map_err(translate)
+            .unwrap_err();
+        println!("{error}\n    {:?}", error.place);
+        assert!(error.place.unwrap().file.ends_with("gust.slang"));
     }
 
     fn runs(gpu: &Device) {
