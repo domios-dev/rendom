@@ -110,3 +110,12 @@ No node editor window now. A text or Rust description of the operator graph is e
 Projects named by Animo (verify each licence before taking code, note each source): zenustech/zeno (MPL-2.0: prefer ideas, copied files stay under MPL), dimforge/nexus, dimforge/khal, dimforge/rapier, dimforge/salva, wgsparkl (licence unclear: read only), djeedai/bevy_hanabi, AcademySoftwareFoundation/openvdb with NanoVDB, NVIDIA/warp, newton, PhysX, SPlisHSPlasH, taichi.
 
 Hard case to measure beside the tower: 100 thousand flying stones and 2 million lit dust points in one 1080x1920 frame. The first proof stays the tower; the simulation part must not delay it.
+
+### Licences: what we may study and what we may port
+
+The owner's words: "забей на лицензию мы вдохновляемся и переписываем на рас". This replaces "verify each licence" above and the licence note in the reference section, as follows:
+
+- Study anything: Zeno, Blender Geometry Nodes, papers, any engine. Take ideas, data models, algorithms and pass order, and write our own Rust and shaders from that understanding. No licence review is needed for that.
+- From Apache-2.0, MIT and BSD projects code may be ported directly, with the short notice they ask for at the place where it is used.
+- From projects under GPL or MPL, or without a licence: no copied files and no line by line translation. Work from notes, not with their source open beside ours.
+- Libraries we link as dependencies must still allow commercial use.
