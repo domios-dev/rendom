@@ -671,6 +671,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rendom-parts"
+version = "0.1.0"
+dependencies = [
+ "rendom-core",
+ "rendom-gpu",
+ "rendom-layout",
+ "rendom-render",
+ "rendom-scene",
+ "rendom-store",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "rendom-render"
 version = "0.1.0"
 dependencies = [
