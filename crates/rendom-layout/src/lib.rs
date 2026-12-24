@@ -1,0 +1,36 @@
+//! Relations, deterministic solver, size classes, scene check, probe without pictures, camera by
+//! intent, diff ("what moved") and summary (`scene show`).
+//!
+//! Pure functions on data: no command line, no files, no graphics card.
+//! Produces plain [`rendom_scene::Scene`] values from authored [`LayoutScene`] descriptions.
+
+pub mod camera;
+pub mod diff;
+pub mod find;
+pub mod probe;
+pub mod scale;
+pub mod show;
+pub mod solve;
+pub mod spec;
+
+pub use camera::{
+    CameraSolveReport, MAX_WISH_ERROR, ScreenBox, WishResult, horizon_y_camera,
+    project_boxes_camera, solve_camera_intent, solve_screen_x,
+};
+pub use diff::{MovedObject, SceneDiff, diff_layouts};
+pub use find::{FindQuery, FindResult, NearFilter, find_in_layout, find_in_scene};
+pub use probe::{
+    InFrame, NULL_BECAUSE_NO_PICTURE, ObjectProbe, RangeProbe, default_probe_targets, probe_at,
+    probe_range, probe_scene_at, probe_scene_range, probe_shot,
+};
+pub use scale::{
+    CLASSES, CONTACT_TOLERANCE_M, CheckReport, MAX_BLOCK_FRAME_PCT, OVERLAP_TOLERANCE_M,
+    SizeClass, box_overlap_depth, check_layout, check_scene, footprint_overlap_share, lookup_class,
+    object_world_box, world_box_aabb,
+};
+pub use show::{ObjectSummary, SceneSummary, summarize};
+pub use solve::{SolvedLayout, nearest_names, scale_written, solve};
+pub use spec::{
+    AlignSpec, CameraIntent, CameraSpec, InsideSpec, LayoutCameraKey, LayoutEase, LayoutGroup,
+    LayoutObject, LayoutScene, LayoutShot, ParsedCamera, ScreenSpec, ShotCamera, SizeValue,
+};
