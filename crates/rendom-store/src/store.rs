@@ -2,19 +2,24 @@ use crate::arrange::{
     ShaderReference, copy_in_scene, move_in_scene, rename_in_scene, rename_in_variant,
     scale_in_scene, scan_shader_references, swap_in_scene,
 };
-use crate::atomic::{AtomicWriteObserver, atomic_write, atomic_write_observed};
+use crate::atomic::{AtomicWriteObserver, atomic_write, atomic_write_if};
 use crate::batch::parse_batch_text;
 use crate::error::{ExitCode, StoreError, VariantConflict};
 use crate::lock::{DEFAULT_LOCK_TIMEOUT, lock_exclusive, lock_shared_if_exists};
+use crate::log::{LogEntry, Renamed, append, tail};
 use crate::path::{
-    ChangeOp, FieldChange, add_item, diff_scenes, get_path, remove_item, set_path,
+    FieldChange, add_item, diff_scenes, get_path, remove_item, set_path,
     validate_scene_names,
 };
-use crate::scene_lock::{LockFile, SceneLock, check_locks, parse_lock_target, rename_locks};
+use crate::scene_lock::{
+    LockFile, SceneLock, check_locks, path_overlaps, put_lock, rename_locks, take_lock,
+};
+use crate::writers::{Base, FieldConflict, OUTSIDE, Origins, UNNAMED};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -189,8 +194,14 @@ pub enum SceneOp {
         target: String,
         why: String,
     },
+    /// Takes a lock away, or releases a hold.
     Unlock {
         target: String,
+    },
+    /// Keeps everybody but the writer himself off the target.
+    Hold {
+        target: String,
+        why: String,
     },
     Scale {
         name: String,
@@ -210,19 +221,6 @@ pub struct MutationResult {
     pub check: CheckSummary,
 }
 
-/// One entry in the revision history log (`log.jsonl`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct LogEntry {
-    pub rev: u64,
-    pub timestamp_utc: String,
-    pub op: String,
-    pub summary: String,
-    pub sha256: String,
-    pub changed: Vec<FieldChange>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub undone_to: Option<u64>,
-}
-
 /// Result of `SceneStore::diff(rev_a, rev_b)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DiffResult {
@@ -230,6 +228,15 @@ pub struct DiffResult {
     pub to_rev: u64,
     pub changed: Vec<FieldChange>,
     pub words: Vec<String>,
+}
+
+/// Result of [`SceneStore::changes_since`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChangesSince {
+    pub since: u64,
+    /// The present revision. Ask with it next time.
+    pub rev: u64,
+    pub revisions: Vec<LogEntry>,
 }
 
 /// One key difference stored in a [`Variant`].
@@ -248,6 +255,38 @@ pub struct Variant {
     pub differs: Vec<VariantDiff>,
 }
 
+impl SceneOp {
+    /// The things in the scene that the operation speaks about.
+    fn names(&self) -> Vec<&str> {
+        match self {
+            Self::Add { .. } => Vec::new(),
+            Self::Swap { a, b } => vec![a, b],
+            Self::Set { path: name, .. }
+            | Self::Lock { target: name, .. }
+            | Self::Hold { target: name, .. }
+            | Self::Unlock { target: name }
+            | Self::Rm { name }
+            | Self::Copy { source: name, .. }
+            | Self::Move { name, .. }
+            | Self::Scale { name, .. }
+            | Self::Rename { old_name: name, .. } => {
+                vec![name.trim().split('.').next().unwrap_or_default()]
+            }
+        }
+    }
+}
+
+impl Present {
+    /// If a name is taken because somebody has added it since the base, the error says who.
+    fn explain_duplicate(&self, error: StoreError, name: &str, yours: Option<&Value>) -> StoreError {
+        if error.code != "scene.duplicate_name" {
+            return error;
+        }
+        let taken = self.base.as_ref().and_then(|base| base.taken(name, yours));
+        taken.unwrap_or(error)
+    }
+}
+
 /// Revisioned, crash-safe JSON store for a film's scene file.
 ///
 /// Only one writer touches the scene file at a time; every write goes through
@@ -257,6 +296,48 @@ pub struct SceneStore {
     path: PathBuf,
     history_dir: PathBuf,
     lock_timeout: Duration,
+    by: String,
+    base_rev: Option<u64>,
+}
+
+/// The operation in the log for a scene that was there before its history.
+const FOUND: &str = "found";
+
+/// The scene a change starts from, and who makes it on which base.
+struct Present {
+    rev: u64,
+    scene: Value,
+    /// Digest of the scene file; `None` if there must not be one yet.
+    digest: Option<String>,
+    /// A dry run has seen a change from outside and could not record it.
+    outside: Option<LogEntry>,
+    base: Option<Base>,
+}
+
+/// What a commit writes besides the scene.
+#[derive(Default)]
+struct Draft<'a> {
+    op: &'a str,
+    /// Written from `changed` if it is empty.
+    summary: String,
+    changed: &'a [FieldChange],
+    renamed: Vec<Renamed>,
+    undone_to: Option<u64>,
+    /// The locks after the change, if they are different.
+    locks: Option<Vec<SceneLock>>,
+    /// The variants that follow the change.
+    variants: Vec<Variant>,
+}
+
+/// `pending.json`: everything that remains to be done once the scene has its new content.
+#[derive(Serialize, Deserialize)]
+struct Pending {
+    #[serde(flatten)]
+    entry: LogEntry,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    locks: Option<Vec<SceneLock>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    variants: Vec<Variant>,
 }
 
 impl SceneStore {
@@ -273,6 +354,27 @@ impl SceneStore {
             path,
             history_dir,
             lock_timeout: DEFAULT_LOCK_TIMEOUT,
+            by: UNNAMED.to_string(),
+            base_rev: None,
+        }
+    }
+
+    /// The same store in the hands of this writer. The name stands in the log at every change
+    /// and decides who may touch what is held. Without it the log says [`UNNAMED`].
+    pub fn by(&self, name: &str) -> Self {
+        Self {
+            by: name.trim().to_string(),
+            ..self.clone()
+        }
+    }
+
+    /// The same store for changes that were thought out on revision `rev`: they go on top of what
+    /// the others have done since, and are refused with `scene.conflict` where both touch the
+    /// same field. [`MutateOptions::expect_rev`] is the strict form.
+    pub fn based_on(&self, rev: u64) -> Self {
+        Self {
+            base_rev: Some(rev),
+            ..self.clone()
         }
     }
 
@@ -304,6 +406,7 @@ impl SceneStore {
     }
 
     /// Create a new scene file at `path` (revision 1), running `hook` before writing.
+    /// Refuses with `scene.exists` if there is a scene or a history already.
     pub fn create(
         path: impl Into<PathBuf>,
         initial_scene: Value,
@@ -346,23 +449,32 @@ impl SceneStore {
         }
 
         let store = Self::open(path);
-        fs::create_dir_all(&store.history_dir)
-            .map_err(|e| StoreError::io("create history directory", e))?;
-        let _guard = lock_exclusive(&store.lock_path(), &store.path, store.lock_timeout)?;
-
-        let bytes = serialize_scene(&initial_scene)?;
-        let hash = sha256_hex(&bytes);
-        let entry = LogEntry {
-            rev: 1,
-            timestamp_utc: now_utc_iso8601(),
-            op: "new".to_string(),
-            summary: "created scene".to_string(),
-            sha256: hash,
-            changed,
-            undone_to: None,
+        let free = || {
+            if store.path.exists() || store.log_path().exists() {
+                return Err(StoreError::exists(&store.path, &store.history_dir));
+            }
+            Ok(())
         };
+        // Before the lock, so that nothing is put beside a film that is refused.
+        free()?;
+        let _guard = lock_exclusive(&store.lock_path(), &store.path, store.lock_timeout)?;
+        store.reconcile_pending_unlocked()?;
+        free()?;
 
-        store.commit_revision_observed(&bytes, &entry, &[], None)?;
+        let nothing = Present {
+            rev: 0,
+            scene: empty,
+            digest: None,
+            outside: None,
+            base: None,
+        };
+        let draft = Draft {
+            op: "new",
+            summary: "created scene".to_string(),
+            changed: &changed,
+            ..Draft::default()
+        };
+        store.commit(&nothing, &initial_scene, draft, None)?;
         Ok(store)
     }
 
@@ -381,13 +493,30 @@ impl SceneStore {
         self.with_read_lock(|| self.at_unlocked(rev))
     }
 
-    /// Return the full revision log in chronological order.
+    /// Return the full revision log in chronological order, as it stands in the file.
     pub fn log(&self) -> Result<Vec<LogEntry>, StoreError> {
         self.with_read_lock(|| {
             if !self.path.exists() {
                 return Err(StoreError::not_found(&self.path));
             }
-            self.read_log_raw()
+            tail(&self.log_path(), |_| false)
+        })
+    }
+
+    /// Everything that has happened since revision `rev`, oldest first, each revision with its
+    /// name, its fields and their old and new values. A reader that asks again with the `rev` of
+    /// the answer misses nothing and gets nothing twice.
+    pub fn changes_since(&self, rev: u64) -> Result<ChangesSince, StoreError> {
+        self.with_read_lock(|| {
+            let present = self.rev_unlocked()?;
+            if rev > present {
+                return Err(self.no_revision(rev)?);
+            }
+            Ok(ChangesSince {
+                since: rev,
+                rev: present,
+                revisions: self.since_unlocked(rev)?,
+            })
         })
     }
 
@@ -547,15 +676,14 @@ impl SceneStore {
         hook: &dyn SceneHook,
     ) -> Result<RenameResult, StoreError> {
         let work = || {
-            let (current_rev, before) = self.load_unlocked()?;
-            if let Some(expected) = options.mutate.expect_rev
-                && expected != current_rev
-            {
-                return Err(StoreError::rev_conflict(expected, current_rev));
+            let present = self.begin(&options.mutate)?;
+            let (current_rev, before) = (present.rev, &present.scene);
+            if let Some(base) = &present.base {
+                base.still_there(old_name)?;
             }
 
             let mut after = before.clone();
-            let shader_files = scan_shader_references(&self.path, &before, old_name)?;
+            let shader_files = scan_shader_references(&self.path, before, old_name)?;
             if old_name != new_name && !shader_files.is_empty() && !options.confirm_shaders {
                 let files_json: Vec<Value> = shader_files
                     .iter()
@@ -570,8 +698,9 @@ impl SceneStore {
                 ));
             }
 
-            let written_seed = rename_in_scene(&mut after, old_name, new_name)?;
-            let changed = diff_scenes(&before, &after);
+            let written_seed = rename_in_scene(&mut after, old_name, new_name)
+                .map_err(|e| present.explain_duplicate(e, new_name, None))?;
+            let changed = diff_scenes(before, &after);
             if changed.is_empty() {
                 return Ok(RenameResult {
                     mutation: MutationResult {
@@ -590,7 +719,7 @@ impl SceneStore {
                 });
             }
 
-            let outcome = hook.inspect(&before, &after, &changed);
+            let outcome = hook.inspect(before, &after, &changed);
             if outcome.check.failed > 0 {
                 return Err(check_failed_error(&outcome.check));
             }
@@ -598,12 +727,13 @@ impl SceneStore {
             let mut locks = self.read_locks_unlocked()?;
             check_locks(
                 &locks,
-                &before,
+                before,
                 &after,
                 &changed,
                 &outcome.moved,
                 Some((old_name, new_name)),
                 false,
+                &self.by,
             )?;
 
             let updated_locks = rename_locks(&mut locks, old_name, new_name);
@@ -637,31 +767,23 @@ impl SceneStore {
                 });
             }
 
-            let next_rev = current_rev + 1;
-            let bytes = serialize_scene(&after)?;
-            let hash = sha256_hex(&bytes);
-            let summary = format!("renamed {old_name} to {new_name}");
-            let entry = LogEntry {
-                rev: next_rev,
-                timestamp_utc: now_utc_iso8601(),
-                op: "rename".to_string(),
-                summary,
-                sha256: hash,
-                changed: changed.clone(),
-                undone_to: None,
-            };
-
-            let existing_log = self.read_log_raw()?;
-            self.commit_revision_observed(&bytes, &entry, &existing_log, None)?;
-
-            if !updated_locks.is_empty() {
-                self.write_locks_unlocked(&locks)?;
-            }
-            for variant in &modified_variants {
-                let vbytes = serde_json::to_vec_pretty(variant)
-                    .map_err(|e| StoreError::invalid_json("serialize variant", e))?;
-                atomic_write(&self.variant_path(&variant.name), &vbytes)?;
-            }
+            let next_rev = self.commit(
+                &present,
+                &after,
+                Draft {
+                    op: "rename",
+                    summary: format!("renamed {old_name} to {new_name}"),
+                    changed: &changed,
+                    renamed: vec![Renamed {
+                        from: old_name.to_string(),
+                        to: new_name.to_string(),
+                    }],
+                    locks: (!updated_locks.is_empty()).then_some(locks),
+                    variants: modified_variants,
+                    ..Draft::default()
+                },
+                None,
+            )?;
 
             Ok(RenameResult {
                 mutation: MutationResult {
@@ -680,11 +802,7 @@ impl SceneStore {
             })
         };
 
-        if options.mutate.dry_run {
-            self.with_read_lock(work)
-        } else {
-            self.with_write_lock(work)
-        }
+        self.with_lock(options.mutate.dry_run, work)
     }
 
     /// Lock an object, group, shot, or single key (`<name>.<key>`) with a reason.
@@ -702,6 +820,34 @@ impl SceneStore {
             why: why.to_string(),
         }];
         self.apply_observed(&ops, "lock", options, &NoopHook, None)
+    }
+
+    /// Hold an object, group, shot, or single key (`<name>.<key>`) for the writer himself: others
+    /// get `scene.held`, also through a relation, an `apply`, a variant or an undo, until it is
+    /// released. To set a value and hold it at once, put both into one [`SceneStore::apply`].
+    pub fn hold(
+        &self,
+        target: &str,
+        why: &str,
+        options: &MutateOptions,
+    ) -> Result<MutationResult, StoreError> {
+        let ops = [SceneOp::Hold {
+            target: target.to_string(),
+            why: why.to_string(),
+        }];
+        self.apply_observed(&ops, "hold", options, &NoopHook, None)
+    }
+
+    /// End a hold. Only the one it is held for can do that.
+    pub fn release(
+        &self,
+        target: &str,
+        options: &MutateOptions,
+    ) -> Result<MutationResult, StoreError> {
+        let ops = [SceneOp::Unlock {
+            target: target.to_string(),
+        }];
+        self.apply_observed(&ops, "release", options, &NoopHook, None)
     }
 
     /// Remove a lock on an object, group, shot, or key. Idempotent if not locked.
@@ -787,12 +933,8 @@ impl SceneStore {
         observer: Option<&dyn AtomicWriteObserver>,
     ) -> Result<MutationResult, StoreError> {
         let work = || {
-            let (current_rev, before) = self.load_unlocked()?;
-            if let Some(expected) = options.expect_rev
-                && expected != current_rev
-            {
-                return Err(StoreError::rev_conflict(expected, current_rev));
-            }
+            let present = self.begin(options)?;
+            let (current_rev, before) = (present.rev, &present.scene);
 
             let initial_locks = self.read_locks_unlocked()?;
             let mut staged_locks = initial_locks.clone();
@@ -804,43 +946,32 @@ impl SceneStore {
             }
 
             let mut after = before.clone();
+            let mut origins = Origins::default();
+            let mut renamed: Vec<Renamed> = Vec::new();
+            let mut conflicts: Vec<FieldConflict> = Vec::new();
+            let mut conflict_line = None;
 
             for &(line_opt, op) in entries {
                 let tag = |e: StoreError| match line_opt {
                     Some(l) => e.at_line(l),
                     None => e,
                 };
+                if let Some(base) = &present.base {
+                    for name in op.names() {
+                        base.still_there(origins.of(name)).map_err(tag)?;
+                    }
+                }
                 match op {
                     SceneOp::Lock { target, why } => {
-                        if why.trim().is_empty() {
-                            return Err(tag(StoreError::invalid_value(
-                                "why",
-                                "lock reason must not be empty",
-                                "provide a reason with --why \"<reason>\"",
-                            )));
-                        }
-                        let (entity, key) = parse_lock_target(&after, target).map_err(tag)?;
-                        let canonical = match &key {
-                            Some(k) => format!("{entity}.{k}"),
-                            None => entity.clone(),
-                        };
-                        if let Some(existing) =
-                            staged_locks.iter_mut().find(|l| l.target == canonical)
-                        {
-                            existing.why = why.clone();
-                        } else {
-                            staged_locks.push(SceneLock {
-                                target: canonical,
-                                entity,
-                                key,
-                                why: why.clone(),
-                            });
-                            staged_locks.sort_by(|a, b| a.target.cmp(&b.target));
-                        }
+                        put_lock(&mut staged_locks, &after, target, why, false, &self.by)
+                            .map_err(tag)?;
+                    }
+                    SceneOp::Hold { target, why } => {
+                        put_lock(&mut staged_locks, &after, target, why, true, &self.by)
+                            .map_err(tag)?;
                     }
                     SceneOp::Unlock { target } => {
-                        let trimmed = target.trim();
-                        staged_locks.retain(|l| l.target != trimmed);
+                        take_lock(&mut staged_locks, target, &self.by).map_err(tag)?;
                     }
                     other => {
                         let step_before = after.clone();
@@ -851,7 +982,10 @@ impl SceneStore {
                             }
                             SceneOp::Add { collection, item } => {
                                 let _ = add_item(&mut after, collection, item.clone())
-                                    .map_err(tag)?;
+                                    .map_err(|e| {
+                                        let name = item["name"].as_str().unwrap_or_default();
+                                        tag(present.explain_duplicate(e, name, Some(item)))
+                                    })?;
                             }
                             SceneOp::Rm { name } => {
                                 remove_item(&mut after, name).map_err(tag)?;
@@ -861,8 +995,9 @@ impl SceneStore {
                                 new_name,
                                 overrides,
                             } => {
-                                copy_in_scene(&mut after, source, new_name, overrides)
-                                    .map_err(tag)?;
+                                copy_in_scene(&mut after, source, new_name, overrides).map_err(
+                                    |e| tag(present.explain_duplicate(e, new_name, None)),
+                                )?;
                             }
                             SceneOp::Move { name, by } => {
                                 move_in_scene(&mut after, name, *by).map_err(tag)?;
@@ -898,11 +1033,14 @@ impl SceneStore {
                                         )));
                                     }
                                 }
-                                let _ = rename_in_scene(&mut after, old_name, new_name)
-                                    .map_err(tag)?;
+                                let _ = rename_in_scene(&mut after, old_name, new_name).map_err(
+                                    |e| tag(present.explain_duplicate(e, new_name, None)),
+                                )?;
                                 rename_pair = Some((old_name.as_str(), new_name.as_str()));
                             }
-                            SceneOp::Lock { .. } | SceneOp::Unlock { .. } => unreachable!(),
+                            SceneOp::Lock { .. } | SceneOp::Unlock { .. } | SceneOp::Hold { .. } => {
+                                unreachable!()
+                            }
                         }
 
                         let step_changed = diff_scenes(&step_before, &after);
@@ -915,12 +1053,28 @@ impl SceneStore {
                                 &[],
                                 rename_pair,
                                 false,
+                                &self.by,
                             )
                             .map_err(tag)?;
+                        }
+                        // A rename takes the present state along, so it meets no field.
+                        if let Some(base) = &present.base
+                            && rename_pair.is_none()
+                        {
+                            for new in base.conflicts(&step_changed, &origins) {
+                                conflict_line = conflict_line.or(line_opt);
+                                conflicts.retain(|c| c.field != new.field);
+                                conflicts.push(new);
+                            }
                         }
                         if let Some((old_n, new_n)) = rename_pair
                             && old_n != new_n
                         {
+                            origins.rename(old_n, new_n);
+                            renamed.push(Renamed {
+                                from: old_n.to_string(),
+                                to: new_n.to_string(),
+                            });
                             let _ = rename_locks(&mut staged_locks, old_n, new_n);
                             for (variant, dirty) in &mut staged_variants {
                                 if rename_in_variant(variant, old_n, new_n) {
@@ -932,7 +1086,15 @@ impl SceneStore {
                 }
             }
 
-            let scene_changed = diff_scenes(&before, &after);
+            if !conflicts.is_empty() {
+                let error = StoreError::conflict(&conflicts);
+                return Err(match conflict_line {
+                    Some(line) => error.at_line(line),
+                    None => error,
+                });
+            }
+
+            let scene_changed = diff_scenes(before, &after);
             let lock_changed = diff_locks(&initial_locks, &staged_locks);
             let any_variant_dirty = staged_variants.iter().any(|(_, d)| *d);
 
@@ -949,11 +1111,20 @@ impl SceneStore {
             }
 
             let outcome = if !scene_changed.is_empty() {
-                let out = hook.inspect(&before, &after, &scene_changed);
+                let out = hook.inspect(before, &after, &scene_changed);
                 if out.check.failed > 0 {
                     return Err(check_failed_error(&out.check));
                 }
-                check_locks(&staged_locks, &before, &after, &[], &out.moved, None, false)?;
+                check_locks(
+                    &staged_locks,
+                    before,
+                    &after,
+                    &[],
+                    &out.moved,
+                    None,
+                    false,
+                    &self.by,
+                )?;
                 out
             } else {
                 HookOutcome::default()
@@ -974,41 +1145,31 @@ impl SceneStore {
                 });
             }
 
+            let new_locks = (staged_locks != initial_locks).then_some(staged_locks);
             let next_rev = if !scene_changed.is_empty() {
-                let next = current_rev + 1;
-                let bytes = serialize_scene(&after)?;
-                let hash = sha256_hex(&bytes);
-                let summary = scene_changed
-                    .iter()
-                    .map(FieldChange::in_words)
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                let entry = LogEntry {
-                    rev: next,
-                    timestamp_utc: now_utc_iso8601(),
-                    op: op_name.to_string(),
-                    summary,
-                    sha256: hash,
-                    changed: scene_changed.clone(),
-                    undone_to: None,
-                };
-                let existing_log = self.read_log_raw()?;
-                self.commit_revision_observed(&bytes, &entry, &existing_log, observer)?;
-                next
+                self.commit(
+                    &present,
+                    &after,
+                    Draft {
+                        op: op_name,
+                        changed: &scene_changed,
+                        renamed,
+                        locks: new_locks,
+                        variants: staged_variants
+                            .into_iter()
+                            .filter_map(|(variant, dirty)| dirty.then_some(variant))
+                            .collect(),
+                        ..Draft::default()
+                    },
+                    observer,
+                )?
             } else {
+                // Only locks: a variant follows a rename, and a rename changes the scene.
+                if let Some(locks) = new_locks {
+                    self.write_locks_unlocked(&locks)?;
+                }
                 current_rev
             };
-
-            if staged_locks != initial_locks {
-                self.write_locks_unlocked(&staged_locks)?;
-            }
-            for (variant, dirty) in &staged_variants {
-                if *dirty {
-                    let vbytes = serde_json::to_vec_pretty(variant)
-                        .map_err(|e| StoreError::invalid_json("serialize variant", e))?;
-                    atomic_write(&self.variant_path(&variant.name), &vbytes)?;
-                }
-            }
 
             Ok(MutationResult {
                 dry_run: false,
@@ -1021,58 +1182,84 @@ impl SceneStore {
             })
         };
 
-        if options.dry_run {
-            self.with_read_lock(work)
-        } else {
-            self.with_write_lock(work)
-        }
+        self.with_lock(options.dry_run, work)
     }
 
     /// Restore the exact content of `target_rev` (or `current_rev - 1` when `None`)
     /// as a **new** revision.
+    ///
+    /// Refuses with `scene.undo_others` if that would take back what somebody else has done since
+    /// `target_rev`, also outside the store. It is refused and not only named in the answer,
+    /// because after the answer the work is already off the scene, and nobody but the one who
+    /// asked for the undo would read it. [`SceneStore::undo_including`] does it on purpose.
     pub fn undo(
         &self,
         target_rev: Option<u64>,
         options: &MutateOptions,
         hook: &dyn SceneHook,
     ) -> Result<MutationResult, StoreError> {
-        let work = || {
-            let (current_rev, before) = self.load_unlocked()?;
-            if let Some(expected) = options.expect_rev
-                && expected != current_rev
-            {
-                return Err(StoreError::rev_conflict(expected, current_rev));
-            }
+        self.undo_including(target_rev, &[], options, hook)
+    }
 
-            let log = self.read_log_raw()?;
+    /// As [`SceneStore::undo`], and the changes of these other writers may go too.
+    pub fn undo_including(
+        &self,
+        target_rev: Option<u64>,
+        others: &[&str],
+        options: &MutateOptions,
+        hook: &dyn SceneHook,
+    ) -> Result<MutationResult, StoreError> {
+        let work = || {
+            let present = self.begin(options)?;
             let target = match target_rev {
                 Some(r) => r,
-                None => {
-                    if current_rev <= 1 {
-                        return Err(StoreError::no_revision(0, &last_ten_revs(&log)));
-                    }
-                    current_rev - 1
-                }
+                None if present.rev <= 1 => return Err(self.no_revision(0)?),
+                None => present.rev - 1,
             };
-
             let restored = self.at_unlocked(target)?;
-            self.finalize_mutation(
-                current_rev,
-                &before,
-                &restored,
-                "undo",
-                Some(target),
-                options,
-                hook,
-                None,
-            )
+
+            let mut since = self.since_unlocked(target)?;
+            since.extend(present.outside.clone());
+            let net = diff_scenes(&present.scene, &restored);
+            // Under a changed name fields cannot be told apart by their paths; then all count.
+            let any_renamed = since.iter().any(|e| !e.renamed.is_empty());
+            let mut lost = Vec::new();
+            for entry in &since {
+                if entry.by == self.by || others.contains(&entry.by.as_str()) {
+                    continue;
+                }
+                for change in &entry.changed {
+                    if any_renamed || net.iter().any(|n| path_overlaps(&n.what, &change.what)) {
+                        lost.push((change.what.as_str(), entry.by.as_str(), entry.rev));
+                    }
+                }
+            }
+            if !net.is_empty() && !lost.is_empty() {
+                return Err(StoreError::undo_others(target, &lost));
+            }
+
+            // The names go back as well.
+            let renamed = since
+                .iter()
+                .flat_map(|e| &e.renamed)
+                .rev()
+                .map(|r| Renamed {
+                    from: r.to.clone(),
+                    to: r.from.clone(),
+                })
+                .collect();
+            let draft = Draft {
+                op: "undo",
+                summary: format!("undo to rev {target}"),
+                changed: &net,
+                renamed,
+                undone_to: Some(target),
+                ..Draft::default()
+            };
+            self.finalize_mutation(&present, &restored, draft, options, hook)
         };
 
-        if options.dry_run {
-            self.with_read_lock(work)
-        } else {
-            self.with_write_lock(work)
-        }
+        self.with_lock(options.dry_run, work)
     }
 
     // -----------------------------------------------------------------------
@@ -1087,7 +1274,11 @@ impl SceneStore {
     ) -> Result<Variant, StoreError> {
         validate_variant_name(name)?;
         self.with_write_lock(|| {
-            let (base_rev, scene) = self.load_unlocked()?;
+            let Present {
+                rev: base_rev,
+                scene,
+                ..
+            } = self.present(false)?;
 
             let mut candidate = scene.clone();
             let mut differs = Vec::new();
@@ -1163,25 +1354,17 @@ impl SceneStore {
         hook: &dyn SceneHook,
     ) -> Result<MutationResult, StoreError> {
         let work = || {
-            let (current_rev, before) = self.load_unlocked()?;
-            if let Some(expected) = options.expect_rev
-                && expected != current_rev
-            {
-                return Err(StoreError::rev_conflict(expected, current_rev));
-            }
+            let present = self.begin(options)?;
             let variant = self.variant_get_unlocked(name)?;
-            let after = apply_variant_to_value(&before, &variant)?;
+            let after = apply_variant_to_value(&present.scene, &variant)?;
 
-            let result = self.finalize_mutation(
-                current_rev,
-                &before,
-                &after,
-                &format!("variant keep {name}"),
-                None,
-                options,
-                hook,
-                None,
-            )?;
+            let changed = diff_scenes(&present.scene, &after);
+            let draft = Draft {
+                op: &format!("variant keep {name}"),
+                changed: &changed,
+                ..Draft::default()
+            };
+            let result = self.finalize_mutation(&present, &after, draft, options, hook)?;
 
             if !options.dry_run {
                 let _ = fs::remove_file(self.variant_path(name));
@@ -1190,11 +1373,7 @@ impl SceneStore {
             Ok(result)
         };
 
-        if options.dry_run {
-            self.with_read_lock(work)
-        } else {
-            self.with_write_lock(work)
-        }
+        self.with_lock(options.dry_run, work)
     }
 
     /// Drop a variant without changing the scene.
@@ -1216,18 +1395,23 @@ impl SceneStore {
     // -----------------------------------------------------------------------
 
     /// Execute a read-only operation under a shared OS lock. If a previous writer
-    /// crashed leaving `pending.json`, upgrades to an exclusive lock to reconcile
-    /// recovery safely before reading.
+    /// crashed leaving `pending.json`, or the scene file was changed outside the store,
+    /// upgrades to an exclusive lock and records that before reading.
+    ///
+    /// A scene without history stays without one: reading puts nothing beside it.
     fn with_read_lock<T>(
         &self,
         f: impl FnOnce() -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         let shared = lock_shared_if_exists(&self.lock_path(), &self.path, self.lock_timeout)?;
-        if self.pending_path().exists() {
+        if self.pending_path().exists() || self.new_from_outside()?.is_some() {
             drop(shared);
-            let _exclusive = lock_exclusive(&self.lock_path(), &self.path, self.lock_timeout)?;
-            self.reconcile_pending_unlocked()?;
-            return f();
+            return self.with_write_lock(|| {
+                if let Some((bytes, entry)) = self.new_from_outside()? {
+                    self.record_outside(&bytes, entry)?;
+                }
+                f()
+            });
         }
         let result = f();
         drop(shared);
@@ -1245,35 +1429,217 @@ impl SceneStore {
         f()
     }
 
+    /// The lock for a change. A dry run only reads, and does not even record what it finds
+    /// changed from outside; only an interrupted commit is finished first.
+    fn with_lock<T>(
+        &self,
+        dry_run: bool,
+        f: impl FnOnce() -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        if dry_run {
+            let shared = lock_shared_if_exists(&self.lock_path(), &self.path, self.lock_timeout)?;
+            if !self.pending_path().exists() {
+                return f();
+            }
+            drop(shared);
+        }
+        self.with_write_lock(f)
+    }
+
+    /// The present revision and scene. What was changed outside the store is recorded first,
+    /// unless this is a dry run; then it is only counted.
+    fn present(&self, dry_run: bool) -> Result<Present, StoreError> {
+        let bytes = self.read_scene_bytes()?;
+        let scene: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| StoreError::invalid_json("scene file", e))?;
+        let digest = sha256_hex(&bytes);
+        let last = self.last_entry()?;
+        let mut present = Present {
+            rev: last.as_ref().map_or(0, |e| e.rev),
+            digest: None,
+            outside: None,
+            base: None,
+            scene,
+        };
+        if let Some(entry) = self.outside_entry(last.as_ref(), &present.scene, &digest)? {
+            present.rev = entry.rev;
+            if dry_run {
+                present.outside = Some(entry);
+            } else {
+                self.record_outside(&bytes, entry)?;
+            }
+        }
+        present.digest = Some(digest);
+        Ok(present)
+    }
+
+    /// The start of every change: who, on which revision, and what has happened since.
+    fn begin(&self, options: &MutateOptions) -> Result<Present, StoreError> {
+        if self.by.is_empty() || self.by == OUTSIDE || self.by.chars().any(char::is_control) {
+            return Err(StoreError::invalid_value(
+                "by",
+                &format!("'{}' cannot be the name of a writer", self.by.escape_debug()),
+                "give a short name, for example: --by anna",
+            ));
+        }
+        let mut present = self.present(options.dry_run)?;
+
+        // A scene without history is read as revision 0 and becomes revision 1 unchanged.
+        let was_found = || -> Result<bool, StoreError> {
+            let log = tail(&self.log_path(), |_| false)?;
+            let first = log.first().or(present.outside.as_ref());
+            Ok(first.is_some_and(|e| e.op == FOUND))
+        };
+        let seen = |rev: u64| -> Result<u64, StoreError> {
+            Ok(if rev == 0 && was_found()? { 1 } else { rev })
+        };
+
+        if let Some(expected) = options.expect_rev
+            && seen(expected)? != present.rev
+        {
+            return Err(StoreError::rev_conflict(expected, present.rev));
+        }
+        if let Some(asked) = self.base_rev {
+            let rev = seen(asked)?;
+            if rev > present.rev {
+                return Err(self.no_revision(asked)?);
+            }
+            if rev < present.rev {
+                let scene = self.at_unlocked(rev)?;
+                let mut since = self.since_unlocked(rev)?;
+                since.extend(present.outside.clone());
+                present.base = Some(Base::new(scene, since, &present.scene));
+            }
+        }
+        Ok(present)
+    }
+
+    /// The revision that a change outside the store has to become, if there is one. For a scene
+    /// without history that is the scene itself.
+    fn outside_entry(
+        &self,
+        last: Option<&LogEntry>,
+        scene: &Value,
+        digest: &str,
+    ) -> Result<Option<LogEntry>, StoreError> {
+        let (rev, op, before) = match last {
+            Some(last) if last.sha256 == digest => return Ok(None),
+            Some(last) => (last.rev + 1, OUTSIDE, self.at_unlocked(last.rev)?),
+            None => (1, FOUND, Value::Object(Map::new())),
+        };
+        let changed = diff_scenes(&before, scene);
+        if changed.is_empty() && last.is_some() {
+            // Other line ends or spaces, the same scene.
+            return Ok(None);
+        }
+        Ok(Some(LogEntry {
+            rev,
+            timestamp_utc: now_utc_iso8601(),
+            by: OUTSIDE.to_string(),
+            base_rev: None,
+            op: op.to_string(),
+            summary: match last {
+                Some(_) => format!("changed outside the store: {}", in_short(&changed)),
+                None => "the scene as it was found".to_string(),
+            },
+            sha256: digest.to_string(),
+            changed,
+            changed_in_snapshots: false,
+            renamed: Vec::new(),
+            undone_to: None,
+        }))
+    }
+
+    /// For readers: a change outside the store, with the bytes of the file. A scene without
+    /// history gives none, and neither does a file that is no JSON, half written for example.
+    fn new_from_outside(&self) -> Result<Option<(Vec<u8>, LogEntry)>, StoreError> {
+        let Some(last) = self.last_entry()? else {
+            return Ok(None);
+        };
+        if !self.path.exists() {
+            return Ok(None);
+        }
+        let bytes = self.read_scene_bytes()?;
+        let digest = sha256_hex(&bytes);
+        if digest == last.sha256 {
+            return Ok(None);
+        }
+        let Ok(scene) = serde_json::from_slice(&bytes) else {
+            return Ok(None);
+        };
+        let entry = self.outside_entry(Some(&last), &scene, &digest)?;
+        Ok(entry.map(|entry| (bytes, entry)))
+    }
+
+    /// Writes a change made outside down, with the very bytes of the file.
+    fn record_outside(&self, bytes: &[u8], mut entry: LogEntry) -> Result<(), StoreError> {
+        entry.shorten()?;
+        atomic_write(&self.snapshot_path(entry.rev), bytes)?;
+        append(&self.log_path(), &entry)
+    }
+
     fn load_unlocked(&self) -> Result<(u64, Value), StoreError> {
         let bytes = self.read_scene_bytes()?;
         let scene: Value = serde_json::from_slice(&bytes)
             .map_err(|e| StoreError::invalid_json("scene file", e))?;
-        let log = self.read_log_raw()?;
-        let rev = log.last().map(|e| e.rev).unwrap_or(0);
-        Ok((rev, scene))
+        match self.last_entry()? {
+            None => Ok((0, scene)),
+            Some(last) if last.sha256 == sha256_hex(&bytes) => Ok((last.rev, scene)),
+            // The file has changed this very moment: the number and the scene belong together.
+            Some(last) => Ok((last.rev, self.at_unlocked(last.rev)?)),
+        }
     }
 
     fn rev_unlocked(&self) -> Result<u64, StoreError> {
         if !self.path.exists() {
             return Err(StoreError::not_found(&self.path));
         }
-        let log = self.read_log_raw()?;
-        Ok(log.last().map(|e| e.rev).unwrap_or(0))
+        Ok(self.last_entry()?.map_or(0, |e| e.rev))
+    }
+
+    fn last_entry(&self) -> Result<Option<LogEntry>, StoreError> {
+        Ok(tail(&self.log_path(), |entries| !entries.is_empty())?.pop())
+    }
+
+    /// The entries after revision `rev`, oldest first, all with their changes.
+    fn since_unlocked(&self, rev: u64) -> Result<Vec<LogEntry>, StoreError> {
+        let entries = tail(&self.log_path(), |entries| {
+            entries.first().is_some_and(|e| e.rev <= rev + 1)
+        })?;
+        let mut out: Vec<LogEntry> = Vec::new();
+        for mut entry in entries.into_iter().filter(|e| e.rev > rev) {
+            let expected = out.last().map_or(rev, |e| e.rev) + 1;
+            if entry.rev != expected {
+                // Going on would hide somebody's change.
+                return Err(StoreError::log_gap(&self.log_path(), expected));
+            }
+            if entry.changed_in_snapshots {
+                let before = match entry.rev {
+                    1 => Value::Object(Map::new()),
+                    rev => self.at_unlocked(rev - 1)?,
+                };
+                entry.changed = diff_scenes(&before, &self.at_unlocked(entry.rev)?);
+                entry.changed_in_snapshots = false;
+            }
+            out.push(entry);
+        }
+        Ok(out)
     }
 
     fn at_unlocked(&self, rev: u64) -> Result<Value, StoreError> {
-        let log = self.read_log_raw()?;
-        if !log.iter().any(|e| e.rev == rev) {
-            return Err(StoreError::no_revision(rev, &last_ten_revs(&log)));
-        }
         let snap = self.snapshot_path(rev);
-        if !snap.exists() {
-            return Err(StoreError::no_revision(rev, &last_ten_revs(&log)));
+        if rev > self.last_entry()?.map_or(0, |e| e.rev) || !snap.exists() {
+            return Err(self.no_revision(rev)?);
         }
         let bytes = fs::read(&snap).map_err(|e| StoreError::io("read revision snapshot", e))?;
         serde_json::from_slice(&bytes)
             .map_err(|e| StoreError::invalid_json(&format!("revision {rev}"), e))
+    }
+
+    /// The error `scene.no_revision`, with the last ten there are.
+    fn no_revision(&self, rev: u64) -> Result<StoreError, StoreError> {
+        let log = tail(&self.log_path(), |entries| entries.len() >= 10)?;
+        Ok(StoreError::no_revision(rev, &last_ten_revs(&log)))
     }
 
     fn variant_get_unlocked(&self, name: &str) -> Result<Variant, StoreError> {
@@ -1309,123 +1675,156 @@ impl SceneStore {
         Ok(names)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// The end of `undo` and `variant_keep`: conflicts, check, locks, commit.
     fn finalize_mutation(
         &self,
-        current_rev: u64,
-        before: &Value,
+        present: &Present,
         after: &Value,
-        op_name: &str,
-        undone_to: Option<u64>,
+        mut draft: Draft,
         options: &MutateOptions,
         hook: &dyn SceneHook,
-        observer: Option<&dyn AtomicWriteObserver>,
     ) -> Result<MutationResult, StoreError> {
-        let changed = diff_scenes(before, after);
-        if changed.is_empty() {
-            return Ok(MutationResult {
-                dry_run: options.dry_run,
-                noop: true,
-                rev: current_rev,
-                previous_rev: current_rev,
-                changed: Vec::new(),
-                moved: Vec::new(),
-                check: CheckSummary::ok(),
-            });
+        let changed = draft.changed.to_vec();
+        let mut result = MutationResult {
+            dry_run: options.dry_run,
+            noop: changed.is_empty(),
+            rev: present.rev,
+            previous_rev: present.rev,
+            changed,
+            moved: Vec::new(),
+            check: CheckSummary::ok(),
+        };
+        if result.noop {
+            return Ok(result);
         }
 
-        let outcome = hook.inspect(before, after, &changed);
+        if let Some(base) = &present.base {
+            let conflicts = base.conflicts(draft.changed, &Origins::default());
+            if !conflicts.is_empty() {
+                return Err(StoreError::conflict(&conflicts));
+            }
+        }
+
+        let outcome = hook.inspect(&present.scene, after, draft.changed);
         if outcome.check.failed > 0 {
             return Err(check_failed_error(&outcome.check));
         }
 
-        let locks = self.read_locks_unlocked()?;
+        let mut locks = self.read_locks_unlocked()?;
         check_locks(
             &locks,
-            before,
+            &present.scene,
             after,
-            &changed,
+            draft.changed,
             &outcome.moved,
             None,
-            undone_to.is_some(),
+            draft.undone_to.is_some(),
+            &self.by,
         )?;
-
+        result.moved = outcome.moved;
+        result.check = outcome.check;
         if options.dry_run {
-            return Ok(MutationResult {
-                dry_run: true,
-                noop: false,
-                rev: current_rev,
-                previous_rev: current_rev,
-                changed,
-                moved: outcome.moved,
-                check: outcome.check,
-            });
+            return Ok(result);
         }
 
-        let next_rev = current_rev + 1;
-        let bytes = serialize_scene(after)?;
-        let hash = sha256_hex(&bytes);
-        let summary = if let Some(target) = undone_to {
-            format!("undo to rev {target}")
-        } else {
-            changed
-                .iter()
-                .map(FieldChange::in_words)
-                .collect::<Vec<_>>()
-                .join("; ")
-        };
+        // An undone rename: what is held stays held under the old name, and variants follow.
+        if !draft.renamed.is_empty() {
+            let mut follow = false;
+            for step in &draft.renamed {
+                follow |= !rename_locks(&mut locks, &step.from, &step.to).is_empty();
+            }
+            draft.locks = follow.then_some(locks);
+            for name in self.variant_list_unlocked()? {
+                let mut variant = self.variant_get_unlocked(&name)?;
+                let mut follow = false;
+                for step in &draft.renamed {
+                    follow |= rename_in_variant(&mut variant, &step.from, &step.to);
+                }
+                if follow {
+                    draft.variants.push(variant);
+                }
+            }
+        }
 
-        let entry = LogEntry {
-            rev: next_rev,
-            timestamp_utc: now_utc_iso8601(),
-            op: op_name.to_string(),
-            summary,
-            sha256: hash,
-            changed: changed.clone(),
-            undone_to,
-        };
-
-        let existing_log = self.read_log_raw()?;
-        self.commit_revision_observed(&bytes, &entry, &existing_log, observer)?;
-
-        Ok(MutationResult {
-            dry_run: false,
-            noop: false,
-            rev: next_rev,
-            previous_rev: current_rev,
-            changed,
-            moved: outcome.moved,
-            check: outcome.check,
-        })
+        result.rev = self.commit(present, after, draft, None)?;
+        Ok(result)
     }
 
     /// Two-phase crash-safe commit with canonical scene rename as the single commit point:
     /// 1. Write snapshot `0000N.json` atomically.
-    /// 2. Write `pending.json` atomically (staging the `LogEntry` + `sha256`).
+    /// 2. Write `pending.json` atomically: the `LogEntry` and the locks and variants that change.
     /// 3. Write canonical scene file atomically (COMMIT POINT).
-    /// 4. Write `log.jsonl` atomically and remove `pending.json`.
-    fn commit_revision_observed(
+    /// 4. Write locks and variants, append to `log.jsonl` and remove `pending.json`.
+    fn commit(
         &self,
-        scene_bytes: &[u8],
-        entry: &LogEntry,
-        existing_log: &[LogEntry],
+        present: &Present,
+        after: &Value,
+        draft: Draft,
         observer: Option<&dyn AtomicWriteObserver>,
-    ) -> Result<(), StoreError> {
-        let snap_path = self.snapshot_path(entry.rev);
-        atomic_write(&snap_path, scene_bytes)?;
-
-        let pending_path = self.pending_path();
-        let pending_bytes = serde_json::to_vec(entry)
+    ) -> Result<u64, StoreError> {
+        let bytes = serialize_scene(after)?;
+        let mut entry = LogEntry {
+            rev: present.rev + 1,
+            timestamp_utc: now_utc_iso8601(),
+            by: self.by.clone(),
+            base_rev: self.base_rev,
+            op: draft.op.to_string(),
+            summary: if draft.summary.is_empty() {
+                in_short(draft.changed)
+            } else {
+                draft.summary
+            },
+            sha256: sha256_hex(&bytes),
+            changed: draft.changed.to_vec(),
+            changed_in_snapshots: false,
+            renamed: draft.renamed,
+            undone_to: draft.undone_to,
+        };
+        entry.shorten()?;
+        let pending = Pending {
+            entry,
+            locks: draft.locks,
+            variants: draft.variants,
+        };
+        let rev = pending.entry.rev;
+        atomic_write(&self.snapshot_path(rev), &bytes)?;
+        let pending_bytes = serde_json::to_vec(&pending)
             .map_err(|e| StoreError::invalid_json("serialize pending log", e))?;
-        atomic_write(&pending_path, &pending_bytes)?;
+        atomic_write(&self.pending_path(), &pending_bytes)?;
 
         // Commit point: if the process dies before rename completes, the old scene file is untouched.
-        atomic_write_observed(&self.path, scene_bytes, observer)?;
+        let unchanged = || {
+            let now = match fs::read(&self.path) {
+                Ok(bytes) => Some(sha256_hex(&bytes)),
+                Err(e) if e.kind() == ErrorKind::NotFound => None,
+                Err(e) => return Err(StoreError::io("read scene file", e)),
+            };
+            if now != present.digest {
+                return Err(StoreError::changed_meanwhile(&self.path));
+            }
+            Ok(())
+        };
+        if let Err(error) = atomic_write_if(&self.path, &bytes, observer, unchanged) {
+            let _ = fs::remove_file(self.snapshot_path(rev));
+            let _ = fs::remove_file(self.pending_path());
+            return Err(error);
+        }
+        self.finish(&pending)?;
+        Ok(rev)
+    }
 
-        let mut new_log = existing_log.to_vec();
-        new_log.push(entry.clone());
-        self.write_log(&new_log)?;
-        let _ = fs::remove_file(&pending_path);
+    /// The rest of a commit, after the scene has its new content. Doing it twice does no harm.
+    fn finish(&self, pending: &Pending) -> Result<(), StoreError> {
+        if let Some(locks) = &pending.locks {
+            self.write_locks_unlocked(locks)?;
+        }
+        for variant in &pending.variants {
+            let bytes = serde_json::to_vec_pretty(variant)
+                .map_err(|e| StoreError::invalid_json("serialize variant", e))?;
+            atomic_write(&self.variant_path(&variant.name), &bytes)?;
+        }
+        append(&self.log_path(), &pending.entry)?;
+        let _ = fs::remove_file(self.pending_path());
         Ok(())
     }
 
@@ -1433,37 +1832,24 @@ impl SceneStore {
     /// Caller MUST hold the exclusive OS lock on `self.lock_path()`.
     fn reconcile_pending_unlocked(&self) -> Result<(), StoreError> {
         let pending_path = self.pending_path();
-        if !pending_path.exists() {
-            return Ok(());
-        }
-        let pending_bytes = match fs::read(&pending_path) {
-            Ok(b) => b,
-            Err(_) => return Ok(()),
+        let bytes = match fs::read(&pending_path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(StoreError::io("read pending log", e)),
         };
-        let Ok(pending_entry) = serde_json::from_slice::<LogEntry>(&pending_bytes) else {
+        let Ok(pending) = serde_json::from_slice::<Pending>(&bytes) else {
             let _ = fs::remove_file(&pending_path);
             return Ok(());
         };
-
-        let mut log = self.read_log_raw()?;
-        let already_logged = log.iter().any(|e| e.rev == pending_entry.rev);
-        if already_logged {
-            let _ = fs::remove_file(&pending_path);
-            return Ok(());
+        let rev = pending.entry.rev;
+        if self.last_entry()?.is_none_or(|e| e.rev < rev) {
+            if fs::read(&self.path).is_ok_and(|b| sha256_hex(&b) == pending.entry.sha256) {
+                // Atomic rename succeeded before crash; do the rest.
+                return self.finish(&pending);
+            }
+            // Process died before atomic rename; discard uncommitted staged files.
+            let _ = fs::remove_file(self.snapshot_path(rev));
         }
-
-        if self.path.exists()
-            && let Ok(scene_bytes) = fs::read(&self.path)
-                && sha256_hex(&scene_bytes) == pending_entry.sha256 {
-                    // Atomic rename succeeded before crash; finalize log entry.
-                    log.push(pending_entry);
-                    self.write_log(&log)?;
-                    let _ = fs::remove_file(&pending_path);
-                    return Ok(());
-                }
-
-        // Process died before atomic rename; discard uncommitted staged files.
-        let _ = fs::remove_file(self.snapshot_path(pending_entry.rev));
         let _ = fs::remove_file(&pending_path);
         Ok(())
     }
@@ -1473,36 +1859,6 @@ impl SceneStore {
             return Err(StoreError::not_found(&self.path));
         }
         fs::read(&self.path).map_err(|e| StoreError::io("read scene file", e))
-    }
-
-    fn read_log_raw(&self) -> Result<Vec<LogEntry>, StoreError> {
-        let log_path = self.log_path();
-        if !log_path.exists() {
-            return Ok(Vec::new());
-        }
-        let content = fs::read_to_string(&log_path).map_err(|e| StoreError::io("read log", e))?;
-        let mut entries = Vec::new();
-        for (idx, line) in content.lines().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let entry: LogEntry = serde_json::from_str(trimmed)
-                .map_err(|e| StoreError::invalid_json(&format!("log.jsonl line {}", idx + 1), e))?;
-            entries.push(entry);
-        }
-        Ok(entries)
-    }
-
-    fn write_log(&self, entries: &[LogEntry]) -> Result<(), StoreError> {
-        let mut buf = String::new();
-        for entry in entries {
-            let line = serde_json::to_string(entry)
-                .map_err(|e| StoreError::invalid_json("serialize log entry", e))?;
-            buf.push_str(&line);
-            buf.push('\n');
-        }
-        atomic_write(&self.log_path(), buf.as_bytes())
     }
 
     fn snapshot_path(&self, rev: u64) -> PathBuf {
@@ -1553,39 +1909,35 @@ impl SceneStore {
 }
 
 fn diff_locks(before: &[SceneLock], after: &[SceneLock]) -> Vec<FieldChange> {
-    let mut out = Vec::new();
-    let bmap: std::collections::BTreeMap<&str, &str> =
-        before.iter().map(|l| (l.target.as_str(), l.why.as_str())).collect();
-    let amap: std::collections::BTreeMap<&str, &str> =
-        after.iter().map(|l| (l.target.as_str(), l.why.as_str())).collect();
-    let mut keys: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-    keys.extend(bmap.keys().copied());
-    keys.extend(amap.keys().copied());
+    let shown = |locks: &[SceneLock]| -> Value {
+        let value = |l: &SceneLock| match &l.held_by {
+            Some(name) => serde_json::json!([l.why, name]),
+            None => Value::String(l.why.clone()),
+        };
+        locks.iter().map(|l| (format!("lock.{}", l.target), value(l))).collect()
+    };
+    diff_scenes(&shown(before), &shown(after))
+}
 
-    for k in keys {
-        match (bmap.get(k), amap.get(k)) {
-            (None, Some(why)) => out.push(FieldChange {
-                op: ChangeOp::Added,
-                what: format!("lock.{k}"),
-                from: None,
-                to: Some(Value::String((*why).to_string())),
-            }),
-            (Some(why), None) => out.push(FieldChange {
-                op: ChangeOp::Removed,
-                what: format!("lock.{k}"),
-                from: Some(Value::String((*why).to_string())),
-                to: None,
-            }),
-            (Some(bw), Some(aw)) if bw != aw => out.push(FieldChange {
-                op: ChangeOp::Changed,
-                what: format!("lock.{k}"),
-                from: Some(Value::String((*bw).to_string())),
-                to: Some(Value::String((*aw).to_string())),
-            }),
-            _ => {}
-        }
+/// The changes in words for the log, a few of them and none of them long.
+fn in_short(changed: &[FieldChange]) -> String {
+    const MOST: usize = 8;
+    const LONGEST: usize = 160;
+    let mut words: Vec<String> = changed
+        .iter()
+        .take(MOST)
+        .map(|change| {
+            let text = change.in_words();
+            match text.char_indices().nth(LONGEST) {
+                Some((end, _)) => format!("{}...", &text[..end]),
+                None => text,
+            }
+        })
+        .collect();
+    if changed.len() > MOST {
+        words.push(format!("and {} more", changed.len() - MOST));
     }
-    out
+    words.join("; ")
 }
 
 fn apply_variant_to_value(scene: &Value, variant: &Variant) -> Result<Value, StoreError> {

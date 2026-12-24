@@ -1,0 +1,569 @@
+//! The kinds of looks a scene may name, their values, units, ranges and defaults.
+
+use rendom_core::{Error, Failure, Name};
+use rendom_scene::{Look, Scene};
+use rendom_shading::params::{self, ParamSet, Value};
+use rendom_shading::{Kind, param_block, param_set};
+use std::collections::BTreeMap;
+
+param_block! {
+    /// A material without a pattern.
+    Plain {
+        colour:    colour "linear", 0.0 to 1.0, [[0.18, 0.18, 0.18]], "colour";
+        roughness: number "share", 0.03 to 1.0, [0.6], "0.03 is a mirror, 1 is chalk";
+        metal:     number "share", 0.0 to 1.0, [0.0], "1: the colour is that of its mirror";
+        mirror:    number "share", 0.0 to 0.2, [0.04], "how much it mirrors, seen from straight above";
+        chalk:     number "share", 0.0 to 1.0, [0.3], "how flat and dusty the colour looks from the side";
+        glow:      colour "linear", 0.0 to 1000.0, [[0.0, 0.0, 0.0]], "light of its own";
+        snow:      number "share", 0.0 to 1.0, [0.0], "snow on what looks up: 0 none, 0.5 on flat places, 1 on roofs as well";
+    }
+}
+param_block! {
+    /// A light far away: all its rays run the same way.
+    Far {
+        //                 unit                      range              key                  rim
+        direction: colour "1", -1000.0 to 1000.0, [[-0.80, 0.42, 0.36], [0.62, 0.74, 0.30]], "points to the light; any length";
+        colour:    colour "linear", 0.0 to 1000.0, [[0.62, 0.80, 1.0], [0.45, 0.68, 1.0]], "colour of the light";
+        strength:  number "1", 0.0 to 1000.0, [1.0, 0.6], "what a white matte face turned to it shows";
+        size:      number "degrees", 0.05 to 90.0, [2.5, 6.0], "how wide it looks; wide lights give soft shadows";
+        aim:       colour "m", -100000.0 to 100000.0, [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], "the middle of its pool of light";
+        pool:      number "m", 0.01 to 10000000.0, [1000000.0, 1000000.0], "radius of its pool of light";
+        pool_edge: number "share", 0.001 to 1.0, [0.5, 0.5], "how much of the pool is its soft edge";
+        shape:     number "share", 0.0 to 1.0, [0.0, 0.0], "0: light falls off as on real matte faces; 1: clear shapes of light and shadow";
+        draw:      number "1", 0.0 to 20.0, [0.0, 0.0], "a line of this light along the outlines that face it";
+        draw_wide: number "share", 0.02 to 1.0, [0.30, 0.30], "how far this line reaches into the form";
+    }
+}
+param_block! {
+    /// A lamp with a cone of light, whose beam is seen in the fog.
+    Spot {
+        place:    colour "m", -100000.0 to 100000.0, [[0.0, -6.0, 8.0]], "where the lamp hangs";
+        target:   colour "m", -100000.0 to 100000.0, [[0.0, 0.0, 0.0]], "where it points to";
+        colour:   colour "linear", 0.0 to 1000.0, [[1.0, 0.72, 0.45]], "colour of the light";
+        strength: number "1", 0.0 to 1000.0, [1.0], "what a white matte face at the target shows";
+        angle:    number "degrees", 0.5 to 170.0, [24.0], "how wide the whole cone opens";
+        edge:     number "share", 0.001 to 1.0, [0.35], "how much of the cone is its soft edge";
+        size:     number "m", 0.0 to 100.0, [0.10], "radius of the lamp; large lamps give soft shadows";
+        beam:     number "1", 0.0 to 100.0, [1.0], "how strong the beam is in the fog";
+    }
+}
+param_block! {
+    /// A small glowing ball that is not seen itself.
+    Small {
+        place:    colour "m", -100000.0 to 100000.0, [[0.0, 0.0, 1.0]], "where it is";
+        colour:   colour "linear", 0.0 to 1000.0, [[1.0, 0.56, 0.24]], "colour of the light";
+        strength: number "1", 0.0 to 100000.0, [1.0], "what a white matte face shows one metre away";
+        size:     number "m", 0.001 to 100.0, [0.05], "radius; large ones give soft shadows";
+    }
+}
+param_block! {
+    /// What is behind everything. It also lights the scene a little.
+    Sky {
+        low:       colour "linear", 0.0 to 100.0, [[0.0150, 0.0230, 0.0370]], "at the horizon";
+        high:      colour "linear", 0.0 to 100.0, [[0.0016, 0.0026, 0.0044]], "straight above";
+        fall:      number "1", 0.05 to 10.0, [0.50], "how slowly it goes from low to high; below 1 it darkens early";
+        glow:      colour "linear", 0.0 to 100.0, [[0.0, 0.0, 0.0]], "a wide glow in the sky";
+        glow_way:  colour "1", -1000.0 to 1000.0, [[0.0, 1.0, 0.1]], "points to the middle of this glow; any length";
+        glow_size: number "degrees", 0.5 to 180.0, [22.0], "radius of this glow";
+        fill:      colour "linear", 0.0 to 100.0, [[0.0, 0.0, 0.0]], "light from everywhere that colours the shadows";
+        fill_up:   number "share", 0.0 to 1.0, [0.6], "how much more of it comes from above than from below";
+        dawn:      number "share", 0.0 to 1.0, [0.0], "0 is the night of the values above, 1 the dawn of those below; made for a track";
+        dawn_low:  colour "linear", 0.0 to 100.0, [[0.21, 0.120, 0.070]], "at the horizon, at dawn";
+        dawn_high: colour "linear", 0.0 to 100.0, [[0.012, 0.030, 0.080]], "straight above, at dawn";
+        dawn_glow: colour "linear", 0.0 to 100.0, [[0.62, 0.27, 0.075]], "the wide glow, at dawn";
+        dawn_fill: colour "linear", 0.0 to 100.0, [[0.026, 0.034, 0.060]], "light from everywhere, at dawn";
+    }
+}
+param_block! {
+    /// The moon: a glowing disc in the sky, behind the fog. It is only seen; its light is that of the key.
+    Moon {
+        bright: number "1", 0.0 to 100.0, [0.0], "brightness of the disc";
+        way:    colour "1", -1000.0 to 1000.0, [[-0.25, 1.0, 0.30]], "points to the moon; any length; give the key the same direction to light the scene from there";
+        size:   number "degrees", 0.05 to 60.0, [2.4], "how wide the disc looks; the real one has 0.5";
+        colour: colour "linear", 0.0 to 100.0, [[0.86, 0.93, 1.0]], "colour of the disc and its glow";
+        marks:  number "share", 0.0 to 1.0, [0.35], "how clear the grey plains on it are";
+        halo:   number "share", 0.0 to 10.0, [0.06], "the glow around it in the sky and in the fog, against the disc";
+        halo_size: number "degrees", 0.1 to 180.0, [9.0], "radius of this glow";
+    }
+}
+param_block! {
+    /// Fog. Densities are the share of light lost for each metre.
+    Fog {
+        colour:     colour "linear", 0.0 to 100.0, [[0.0150, 0.0230, 0.0370]], "what thick fog shows without any lamp";
+        dawn_colour: colour "linear", 0.0 to 100.0, [[0.050, 0.046, 0.058]], "the same at dawn; `dawn` of the sky leads there";
+        haze:       number "1/m", 0.0 to 100.0, [0.0004], "density everywhere, so that far things fade";
+        floor:      number "m", -100000.0 to 100000.0, [0.0], "height of the water or ground the dense layer lies on";
+        dense:      number "1/m", 0.0 to 100.0, [0.02], "density of the dense layer at its foot";
+        height:     number "m", 0.01 to 10000.0, [2.5], "the dense layer thins out to a third over this height";
+        patches:    number "share", 0.0 to 1.0, [0.6], "how uneven the dense layer is";
+        patch_size: number "m", 0.05 to 100000.0, [18.0], "size of these patches";
+        bands:      number "1/m", 0.0 to 100.0, [0.0], "density of thin bands higher up";
+        band_low:   number "m", -100000.0 to 100000.0, [10.0], "lowest height of the bands";
+        band_high:  number "m", -100000.0 to 100000.0, [20.0], "greatest height of the bands";
+        band_thick: number "m", 0.01 to 10000.0, [2.0], "thickness of a band";
+        band_size:  number "m", 0.05 to 100000.0, [40.0], "length of a band";
+        drift:      number "m/s", 0.0 to 1000.0, [0.4], "speed of patches and bands";
+        drift_way:  number "degrees", -360.0 to 360.0, [20.0], "where they go, from x towards y";
+        key:        number "1", 0.0 to 100.0, [1.0], "how strongly key and rim light the fog";
+        forward:    number "share", -0.95 to 0.95, [0.45], "0: fog glows alike to all sides; near 1: mostly towards the light";
+        glow:       number "share", 0.0 to 10.0, [1.0], "how much of the glow of the sky thick or far fog shows";
+        halo:       number "1/m", 0.0 to 100.0, [0.02], "the glow around small lamps, as in fog of this density";
+        halo_size:  number "m", 0.01 to 10000.0, [3.0], "radius of this glow";
+        far:        number "m", 1.0 to 100000.0, [4000.0], "the fog ends here";
+    }
+}
+param_block! {
+    /// The light a pane gives to what is around it.
+    Cast {
+        cast: number "1", 0.0 to 1000.0, [1.0], "light on stones, fog and water against the brightness of the pane; 0: it only glows";
+    }
+}
+param_block! {
+    /// What lies on a material.
+    Cover {
+        snow: number "share", 0.0 to 1.0, [0.0], "snow on what looks up: 0 none, 0.5 on flat places, 1 on roofs as well";
+    }
+}
+param_block! {
+    /// How the light paths are followed.
+    Sampling {
+        bounces: number "count", 0.0 to 6.0, [2.0], "reflections of each path";
+        dots:    number "1", 0.01 to 1000000.0, [3.0], "the brightest light one path may bring over a reflection; takes single bright dots away";
+    }
+}
+
+param_set! {
+    /// The values of this crate; those of the materials and of the finish are in `rendom_shading::Look`.
+    Own {
+        plain: Plain[0],
+        slate: Cover[0],
+        honey: Cover[0],
+        rock: Cover[0],
+        metal: Cover[0],
+        key: Far[0],
+        rim: Far[1],
+        spot: Spot[0],
+        small: Small[0],
+        sky: Sky[0],
+        moon: Moon[0],
+        fog: Fog[0],
+        pane: Cast[0],
+        finish: Sampling[0],
+    }
+}
+param_set! {
+    /// Light and air of one moment, in one buffer.
+    LookStage { key: Far[0], rim: Far[1], sky: Sky[0], moon: Moon[0], fog: Fog[0], sampling: Sampling[0] }
+}
+
+/// The values of one look: this crate's and those of `rendom-shading`, of which only the groups of its kind count.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Block {
+    pub own: Own,
+    pub shading: rendom_shading::Look,
+}
+
+/// A kind of look.
+#[derive(Clone, Copy, Debug)]
+pub struct LookKind {
+    /// Its name in a scene.
+    pub name: &'static str,
+    group: &'static str,
+    /// What it is, in a few words.
+    pub about: &'static str,
+    /// The values to turn first, the most telling one at the front; at most seven.
+    pub first: &'static [&'static str],
+}
+
+const fn kind(
+    name: &'static str,
+    group: &'static str,
+    about: &'static str,
+    first: &'static [&'static str],
+) -> LookKind {
+    LookKind {
+        name,
+        group,
+        about,
+        first,
+    }
+}
+
+/// Every kind.
+pub const KINDS: [LookKind; 16] = [
+    kind(
+        "material.slate",
+        "slate",
+        "blue grey layered stone",
+        &[
+            "colour_light",
+            "colour_dark",
+            "tone_spread",
+            "wet",
+            "hew_depth",
+            "split_dark",
+            "snow",
+        ],
+    ),
+    kind(
+        "material.honey",
+        "honey",
+        "warm sandstone",
+        &[
+            "colour_light",
+            "colour_dark",
+            "tone_spread",
+            "mottle",
+            "hew_depth",
+            "chip_share",
+            "snow",
+        ],
+    ),
+    kind(
+        "material.rock",
+        "rock",
+        "the rock of the island",
+        &[
+            "colour_light",
+            "colour_dark",
+            "wet",
+            "hew_size",
+            "hew_depth",
+            "snow",
+        ],
+    ),
+    kind(
+        "material.water",
+        "water",
+        "black water with ripples",
+        &[
+            "ripple_height",
+            "ripple_size",
+            "roughness",
+            "patches",
+            "wind",
+            "colour",
+        ],
+    ),
+    kind(
+        "material.pane",
+        "pane",
+        "a window with warm light behind it; also a small light",
+        &[
+            "glow",
+            "warmth",
+            "cast",
+            "dark_share",
+            "flame_size",
+            "glow_spread",
+        ],
+    ),
+    kind(
+        "material.metal",
+        "metal",
+        "forged iron",
+        &["colour", "roughness", "scale", "hammer_depth"],
+    ),
+    kind(
+        "material.plain",
+        "plain",
+        "one colour without a pattern",
+        &["colour", "roughness", "glow"],
+    ),
+    kind(
+        "material.film",
+        "",
+        "the film's own shader; its values are its own",
+        &[],
+    ),
+    kind(
+        "light.key",
+        "key",
+        "the main light, far away; at most one",
+        &[
+            "direction",
+            "strength",
+            "colour",
+            "shape",
+            "size",
+            "pool",
+            "aim",
+        ],
+    ),
+    kind(
+        "light.rim",
+        "rim",
+        "the light that draws the outline, far away; at most one",
+        &["direction", "strength", "draw", "draw_wide", "colour"],
+    ),
+    kind(
+        "light.spot",
+        "spot",
+        "a lamp with a beam",
+        &[
+            "place", "target", "strength", "colour", "angle", "beam", "edge",
+        ],
+    ),
+    kind(
+        "light.small",
+        "small",
+        "a small lamp",
+        &["place", "strength", "colour"],
+    ),
+    kind(
+        "light.sky",
+        "sky",
+        "what is behind everything; at most one",
+        &["low", "high", "glow", "glow_way", "glow_size", "fill"],
+    ),
+    kind(
+        "light.moon",
+        "moon",
+        "a glowing disc in the sky; at most one",
+        &[
+            "bright",
+            "way",
+            "size",
+            "colour",
+            "halo",
+            "halo_size",
+            "marks",
+        ],
+    ),
+    kind(
+        "air.fog",
+        "fog",
+        "fog; at most one",
+        &[
+            "dense", "height", "floor", "colour", "haze", "key", "patches",
+        ],
+    ),
+    kind(
+        "picture.finish",
+        "finish",
+        "tone curve, bloom, grain and sampling; at most one",
+        &["exposure", "contrast", "bloom", "grain"],
+    ),
+];
+
+/// The group of values of a kind, `None` for an unknown one.
+fn group(kind: &Name) -> Option<&'static str> {
+    KINDS
+        .iter()
+        .find(|k| k.name == kind.as_str())
+        .map(|k| k.group)
+}
+
+/// `finish` is called `post` in `rendom-shading`.
+fn there(group: &str) -> &str {
+    if group == "finish" { "post" } else { group }
+}
+
+fn refused(code: &str, message: String, next: String) -> Error {
+    Error::new(Failure::Refused, code, message, next)
+}
+
+/// All values as Markdown, one table for each kind. Those to turn first are in bold.
+pub fn table() -> String {
+    let mut out = String::new();
+    let own = params::table::<Own>();
+    let shading = params::table::<rendom_shading::Look>();
+    for k in KINDS {
+        let group = k.group;
+        out += &format!("## `{}`: {}\n\n", k.name, k.about);
+        if group.is_empty() {
+            continue;
+        }
+        out += "| Value | Unit | Range | Default | Meaning |\n|---|---|---|---|---|\n";
+        let mut lines: Vec<(usize, String)> = Vec::new();
+        for (text, group) in [(&own, group), (&shading, there(group))] {
+            let start = format!("| `{group}.");
+            for line in text.lines().filter_map(|l| l.strip_prefix(&start)) {
+                let name = line.split('`').next().unwrap_or_default();
+                let place = k.first.iter().position(|f| *f == name);
+                lines.push(match place {
+                    // the values to turn first stand at the top, in bold
+                    Some(place) => (place, format!("| **`{}", line.replacen('`', "`**", 1))),
+                    None => (usize::MAX, format!("| `{line}")),
+                });
+            }
+        }
+        lines.sort_by_key(|l| l.0);
+        for (_, line) in lines {
+            out += &line;
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Sets one value of a look, wherever it belongs.
+fn set(block: &mut Block, group: &str, name: &str, numbers: &[f32]) -> Result<(), Error> {
+    let own = format!("{group}.{name}");
+    let shading = format!("{}.{name}", there(group));
+    let in_own = params::rows::<Own>().find(|r| r.name() == own);
+    let in_shading = params::rows::<rendom_shading::Look>().find(|r| r.name() == shading);
+    let Some(row) = in_own.or(in_shading) else {
+        let mut known: Vec<&str> = params::rows::<Own>()
+            .filter(|r| r.group.name == group)
+            .chain(params::rows::<rendom_shading::Look>().filter(|r| r.group.name == there(group)))
+            .map(|r| r.field.name)
+            .collect();
+        known.sort_by_key(|k| std::cmp::Reverse(alike(k, name)));
+        return Err(Error::new(
+            Failure::NotFound,
+            "look.unknown_value",
+            format!("there is no value \"{name}\""),
+            format!("nearest names: {}", known[..known.len().min(4)].join(", ")),
+        ));
+    };
+    let value = match (row.field.kind, numbers) {
+        (Kind::Number, [v]) => Value::Number(*v),
+        (Kind::Colour, [x, y, z]) => Value::Colour([*x, *y, *z]),
+        (kind, _) => {
+            return Err(refused(
+                "look.wrong_form",
+                format!("\"{name}\" has {} numbers", numbers.len()),
+                format!("give it {}", kind.words()),
+            ));
+        }
+    };
+    let done = if in_own.is_some() {
+        block.own.set(&own, value)
+    } else {
+        block.shading.set(&shading, value)
+    };
+    done.map_err(|e| refused("look.outside_range", e.message, e.next))
+}
+
+/// Length of the longest common part, for the nearest names.
+fn alike(a: &str, b: &str) -> usize {
+    let start = a.bytes().zip(b.bytes()).take_while(|(a, b)| a == b).count();
+    let part = b
+        .split('_')
+        .filter(|p| p.len() > 2 && a.contains(p))
+        .count();
+    start + 3 * part
+}
+
+/// The values of a look, with the tracks of this moment in place of its own.
+pub fn block(name: &Name, look: &Look, tracks: &BTreeMap<Name, f32>) -> Result<Block, Error> {
+    let Some(group) = group(&look.kind) else {
+        let known: Vec<&str> = KINDS.iter().map(|k| k.name).collect();
+        return Err(Error::new(
+            Failure::NotFound,
+            "look.unknown_kind",
+            format!("look \"{name}\": there is no kind \"{}\"", look.kind),
+            format!("known kinds: {}", known.join(", ")),
+        ));
+    };
+    let mut block = Block::default();
+    if group.is_empty() {
+        return Ok(block);
+    }
+    let own = look
+        .values
+        .iter()
+        .map(|(n, v)| (n.as_str().to_owned(), v.clone()));
+    let start = format!("{name}.");
+    let moving = tracks.iter().filter_map(|(track, value)| {
+        let value_name = track.as_str().strip_prefix(&start)?;
+        Some((value_name.to_owned(), vec![*value]))
+    });
+    let mut errors = Vec::new();
+    for (value, numbers) in own.chain(moving) {
+        if let Err(mut e) = set(&mut block, group, &value, &numbers) {
+            e.message = format!("look \"{name}\" ({}): {}", look.kind, e.message);
+            errors.push(e);
+        }
+    }
+    let (far, spot) = (
+        if group == "rim" {
+            block.own.rim
+        } else {
+            block.own.key
+        },
+        block.own.spot,
+    );
+    let nowhere = match group {
+        "key" | "rim" => (far.direction == [0.0; 3]).then_some("direction"),
+        "moon" => (block.own.moon.way == [0.0; 3]).then_some("way"),
+        "sky" => (block.own.sky.glow_way == [0.0; 3]).then_some("glow_way"),
+        "spot" => (spot.place == spot.target).then_some("target"),
+        _ => None,
+    };
+    if let Some(value) = nowhere {
+        errors.push(refused(
+            "look.no_direction",
+            format!(
+                "look \"{name}\" ({}): \"{value}\" points nowhere",
+                look.kind
+            ),
+            "give a way or a place that leads somewhere, such as [-0.5, -0.6, 0.62]".into(),
+        ));
+    }
+    Error::all(errors).map_or(Ok(block), Err)
+}
+
+/// Everything that is wrong with the looks of a scene.
+pub fn check(scene: &Scene) -> Vec<Error> {
+    let mut errors = Vec::new();
+    let mut once: BTreeMap<&str, &Name> = BTreeMap::new();
+    for (name, look) in &scene.looks {
+        match block(name, look, &BTreeMap::new()) {
+            Err(e) => errors.push(e),
+            // each value a track will give, one after the other
+            Ok(_) => errors.extend(scene.tracks.iter().filter_map(|(track, keys)| {
+                let one = |v: f32| block(name, look, &BTreeMap::from([(track.clone(), v)])).err();
+                keys.keys.iter().find_map(|key| one(key.value))
+            })),
+        }
+        let kind = look.kind.as_str();
+        let film = kind == "material.film";
+        if film != look.surface.is_some() {
+            errors.push(refused(
+                "look.surface",
+                if film {
+                    format!("look \"{name}\" is a material.film without a shader")
+                } else {
+                    format!("look \"{name}\" is a {kind} and names a shader")
+                },
+                "a look with \"surface\": \"file.slang\" has the kind material.film, and no other"
+                    .into(),
+            ));
+        }
+        let single = [
+            "light.key",
+            "light.rim",
+            "light.sky",
+            "light.moon",
+            "air.fog",
+            "picture.finish",
+        ];
+        if single.contains(&kind)
+            && let Some(other) = once.insert(kind, name)
+        {
+            errors.push(refused(
+                "look.twice",
+                format!("\"{other}\" and \"{name}\" are both {kind}"),
+                "keep one of them; tracks can change its values during the film".into(),
+            ));
+        }
+    }
+    for object in &scene.objects {
+        if let Some(look) = scene.looks.get(&object.look)
+            && !look.kind.as_str().starts_with("material.")
+        {
+            errors.push(refused(
+                "look.no_material",
+                format!(
+                    "\"{}\" is made of \"{}\", which is a {}",
+                    object.name, object.look, look.kind
+                ),
+                "give the object a look whose kind begins with material.".into(),
+            ));
+        }
+    }
+    errors
+}

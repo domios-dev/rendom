@@ -1,4 +1,5 @@
 use crate::error::StoreError;
+use rendom_files::replace;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -37,6 +38,17 @@ pub fn atomic_write_observed(
     bytes: &[u8],
     observer: Option<&dyn AtomicWriteObserver>,
 ) -> Result<(), StoreError> {
+    atomic_write_if(target, bytes, observer, || Ok(()))
+}
+
+/// Same as [`atomic_write_observed`]; `still_right` is asked last, when the new file is complete
+/// and only the rename is left. If it refuses, the target stays as it is.
+pub(crate) fn atomic_write_if(
+    target: &Path,
+    bytes: &[u8],
+    observer: Option<&dyn AtomicWriteObserver>,
+    still_right: impl FnOnce() -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|e| StoreError::io("create parent directory", e))?;
 
@@ -48,6 +60,7 @@ pub fn atomic_write_observed(
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path: PathBuf = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
 
+    let failed = |e| StoreError::io(&format!("atomic write {}", target.display()), e);
     let write_res = (|| -> Result<(), std::io::Error> {
         let mut file = File::create(&tmp_path)?;
         let mut written = 0usize;
@@ -68,37 +81,14 @@ pub fn atomic_write_observed(
             file.flush()?;
         }
         file.sync_all()?;
-        // Drop handle before rename (required on Windows).
-        drop(file);
-        rename_replacing(&tmp_path, target)?;
         Ok(())
-    })();
+    })()
+    .map_err(failed)
+    .and_then(|()| still_right())
+    .and_then(|()| replace(&tmp_path, target).map_err(failed));
 
-    if let Err(err) = write_res {
+    if write_res.is_err() {
         let _ = fs::remove_file(&tmp_path);
-        return Err(StoreError::io(
-            &format!("atomic write {}", target.display()),
-            err,
-        ));
     }
-
-    Ok(())
-}
-
-fn rename_replacing(from: &Path, to: &Path) -> Result<(), std::io::Error> {
-    let mut attempt = 0u32;
-    loop {
-        match fs::rename(from, to) {
-            Ok(()) => return Ok(()),
-            Err(err)
-                if cfg!(windows)
-                    && err.kind() == std::io::ErrorKind::PermissionDenied
-                    && attempt < 5 =>
-            {
-                attempt += 1;
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            Err(err) => return Err(err),
-        }
-    }
+    write_res
 }

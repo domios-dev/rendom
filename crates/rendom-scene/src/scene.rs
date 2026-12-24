@@ -186,8 +186,47 @@ pub struct Look {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface: Option<String>,
     /// Values that differ from the default of the kind; all values of a look of the film.
-    #[serde(default)]
+    /// One number stands without brackets, `"roughness": 0.8`; brackets are read as well.
+    #[serde(default, with = "numbers")]
     pub values: BTreeMap<Name, Vec<f32>>,
+}
+
+/// One number as `0.8`, several as `[1, 0.8, 0.6]`.
+mod numbers {
+    use rendom_core::Name;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(
+        untagged,
+        expecting = "a value is a number or a list of numbers: 0.8 or [1, 0.8, 0.6]"
+    )]
+    enum Written {
+        One(f32),
+        Many(Vec<f32>),
+    }
+
+    pub fn serialize<S: Serializer>(
+        values: &BTreeMap<Name, Vec<f32>>,
+        to: S,
+    ) -> Result<S::Ok, S::Error> {
+        to.collect_map(values.iter().map(|(name, v)| match v[..] {
+            [one] => (name, Written::One(one)),
+            _ => (name, Written::Many(v.clone())),
+        }))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        from: D,
+    ) -> Result<BTreeMap<Name, Vec<f32>>, D::Error> {
+        let written = BTreeMap::<Name, Written>::deserialize(from)?;
+        let values = written.into_iter().map(|(name, value)| match value {
+            Written::One(one) => (name, vec![one]),
+            Written::Many(many) => (name, many),
+        });
+        Ok(values.collect())
+    }
 }
 
 /// What the film brings along besides the surfaces of its looks. Each function has its own

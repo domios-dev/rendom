@@ -1,0 +1,152 @@
+// The light that leaves each hit towards the eye, and the next ray of the path.
+#include "look.slang"
+#if FILM_LIGHT
+#include "film_light.slang"
+#endif
+StructuredBuffer<Hit> hits;
+StructuredBuffer<Shown> shown;
+StructuredBuffer<LookStage> stage;
+StructuredBuffer<Lamp> lamps;
+StructuredBuffer<Spot> spots;
+StructuredBuffer<Ray> asked;
+StructuredBuffer<uint> free;
+StructuredBuffer<Pick> picks;
+RWStructuredBuffer<Ray> rays;
+RWStructuredBuffer<Path> paths;
+RWStructuredBuffer<float3> light;
+
+float3 leaves(Hit h, Shown s, Skin k, float3 view, float lit, float3 way, uint index, float3 colour)
+{
+#if FILM_LIGHT
+    Light l = { way, index, colour };
+    return film_light(h, s.surface, view, lit, l, frame.moment);
+#else
+    return lit > 0.0 ? surface_light(k, way, view) * colour : float3(0.0);
+#endif
+}
+
+// How much of the mirrored light of a lamp is counted from here; the rest is seen by the next ray.
+float from_here(float roughness) { return smoothstep(0.25, 0.45, roughness); }
+
+// Chosen, not calculated: clear shapes of light, and a line along the outlines that face the light.
+float3 drawn(Far l, Skin k, float3 view, float3 way, float3 light, inout float3 colour)
+{
+    float nl = saturate(dot(k.normal, way));
+    if (l.shape > 0.0) colour *= lerp(1.0, 0.8 * smoothstep(0.08, 0.42, nl) / max(nl, 0.02), l.shape);
+    if (l.draw <= 0.0) return float3(0.0);
+    float side = 1.0 - saturate(dot(k.normal, view));
+    return light * (from_here(k.roughness) * l.draw * smoothstep(1.0 - l.draw_wide, 1.0, side) * saturate(3.0 * nl)) * (0.25 + k.colour);
+}
+
+// Light over a reflection may not be brighter than this: single bright dots go, see `sampling.dots`.
+float3 no_dot(float3 c, float most)
+{
+    float b = max(c.r, max(c.g, c.b));
+    return frame.bounce > 0 && b > most ? c * (most / b) : c;
+}
+
+[shader("compute")] [numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= frame.size)) return;
+    uint at = index_of(id.xy), first = at * frame.places;
+    if (rays[at].farthest <= 0.0) return;
+    Ray ray = rays[at];
+    Path path = paths[at];
+    LookStage st = stage[0];
+    Hit h = hits[at];
+    rays[at].farthest = 0.0;
+    Far far_lights[2] = { st.key, st.rim };
+
+    if (h.distance < 0.0)
+    {
+        // the disc is seen, and mirrored; its light on dull faces is that of the key
+        float3 c = path.carry * (sky_light(st.sky, ray.way) + moon_glow(st.moon, ray.way)) + path.shine * moon_disc(st.moon, ray.way);
+        for (uint i = 0; i < 2 && path.last > 0.0; i++)
+        {
+            Far l = far_lights[i];
+            float cone = cone_of(l);
+            if (l.strength <= 0.0 || dot(ray.way, way_of(l)) < cone) continue;
+            float other = 1.0 / solid(cone);
+            c += path.carry * far_light(l, ray.from) * (PI * other * path.last * path.last / (path.last * path.last + other * other));
+        }
+        // dull faces also get the light from everywhere, where nothing stands before it
+        if (path.last > 0.0) c += (path.carry - path.shine) * st.sky.fill * lerp(1.0, 0.5 + 0.5 * ray.way.z, st.sky.fill_up);
+        light[at] += no_dot(c, st.sampling.dots);
+        return;
+    }
+
+    Shown s = shown[at];
+    float3 view = -ray.way;
+    // what is seen only in a dull surface may be dull itself
+    s.surface.roughness = max(s.surface.roughness, 0.6 * path.soft);
+    Skin k = skin_of(s);
+    float3 sum = (s.is_lamp != 0 ? path.shine : path.carry) * k.glow;
+
+    uint far_places[2] = { frame.place_key, frame.place_rim };
+    for (uint i = 0; i < 2; i++)
+    {
+        if (far_places[i] == NONE) continue;
+        Ray a = asked[first + far_places[i]];
+#if !FILM_LIGHT
+        // a light behind the surface gives nothing here; a film decides that itself
+        if (a.farthest <= 0.0) continue;
+#endif
+        float mine = 1.0 / solid(cone_of(far_lights[i])), other = frame.bounce < frame.bounces ? chance_of(k, a.way, view) : 0.0;
+        float share = mine * mine / (mine * mine + other * other);
+        float lit = a.farthest > 0.0 ? float(free[first + far_places[i]]) : 0.0;
+        float3 colour = far_light(far_lights[i], h.place), line = drawn(far_lights[i], k, view, a.way, colour, colour);
+        sum += path.carry * (share * leaves(h, s, k, view, lit, a.way, i, colour) + lit * line);
+    }
+    if (frame.place_spot != NONE)
+    {
+        Ray a = asked[first + frame.place_spot];
+        float weight;
+        uint which = spot_of(spots, even_here(id.xy, PAIR_FATE).y, weight);
+        float lit = a.farthest > 0.0 ? float(free[first + frame.place_spot]) : 0.0;
+        if (which != NONE && (FILM_LIGHT || lit > 0.0))
+            sum += path.carry * leaves(h, s, k, view, lit, a.way, 2 + which, spot_light(spots[which], h.place) * weight);
+    }
+    if (frame.place_lamp != NONE && picks[at].lamp != NONE)
+    {
+        Lamp l = lamps[picks[at].lamp];
+        Ray a = asked[first + frame.place_lamp];
+        float lit = float(free[first + frame.place_lamp]);
+        float3 colour = l.power * (picks[at].weight / l.area);
+        float3 all = leaves(h, s, k, view, lit, a.way, l.index, colour);
+#if !FILM_LIGHT
+        if (any(l.across != 0.0) && lit > 0.0)
+        {
+            Skin only = k;
+            only.colour = float3(0.0);
+            all -= surface_light(only, a.way, view) * colour * (1.0 - from_here(k.roughness));
+        }
+#endif
+        sum += path.carry * max(all, 0.0);
+    }
+    light[at] += no_dot(sum, st.sampling.dots);
+    if (frame.bounce >= frame.bounces) return;
+
+    float2 fate = even_here(id.xy, PAIR_FATE);
+    float3 way = chosen_way(k, view, fate.x, even_here(id.xy, PAIR_NEXT));
+    float chance = chance_of(k, way, view);
+    if (chance <= 0.0) return;
+    float3 all = surface_light(k, way, view) / (PI * chance);
+    Skin only = k;
+    only.colour = float3(0.0);
+    float3 shine = surface_light(only, way, view) * ((1.0 - from_here(k.roughness)) / (PI * chance));
+    Path next = { path.carry * all, chance, path.carry * shine, max(path.soft, k.roughness) };
+    // a ripple can throw light below the level of the water; it comes up again
+    float under = dot(way, h.normal);
+    if (under <= 0.0) way = normalize(way + h.normal * (0.002 - 2.0 * under));
+    // on a nearly black surface most paths end here; the others count for more, so the mean stays right
+    if (k.roughness > 0.3)
+    {
+        float stay = saturate(8.0 * max(next.carry.r, max(next.carry.g, next.carry.b)));
+        if (even_here(id.xy, PAIR_END).x >= stay) return;
+        next.carry /= stay;
+        next.shine /= stay;
+    }
+    paths[at] = next;
+    rays[at] = { off_surface(h, ray.travelled, way), FARTHEST, way, ray.travelled + h.distance };
+}

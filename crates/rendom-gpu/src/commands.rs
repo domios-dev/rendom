@@ -1,11 +1,11 @@
-use crate::accel::Kind;
+use crate::accel::{AccelInner, Kind};
 use crate::device::{Core, Fault, lock};
-use crate::kernel::descriptor;
-use crate::memory::{BufferInner, Memory, Touched, WHOLE};
+use crate::kernel::{KernelInner, descriptor};
+use crate::memory::{BufferInner, ImageInner, Memory, Touched, Use, WHOLE};
 use crate::{Accel, Buffer, Device, Error, Image, Kernel, Result};
 use ash::vk;
 use rendom_shader::ParamKind;
-use std::any::Any;
+use std::borrow::Cow;
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -33,9 +33,21 @@ type A = vk::AccessFlags2;
 const QUERIES: u32 = 2048;
 const ARENA: u64 = 256 << 10;
 
+/// What a list uses, kept until the card has finished it.
+enum Held {
+    Buffer(Use),
+    Image {
+        image: Arc<ImageInner>,
+        /// This list brings it into its layout.
+        first: bool,
+    },
+    Accel(Arc<AccelInner>),
+    Kernel(#[expect(dead_code, reason = "only kept alive")] Arc<KernelInner>),
+}
+
 /// A list of work for the card. Whatever a command touches is waited for as needed: nobody writes a barrier.
-/// The order of the commands is the order of the work. Hand every list you began to [`Device::submit`], also after a
-/// command failed: the lists after it count on what it did.
+/// The order of the commands is the order of the work. A command that fails leaves the list as it was. Submit lists in
+/// the order in which they were filled; one that is dropped instead takes back what it was going to do.
 pub struct Commands {
     core: Arc<Core>,
     pool: vk::CommandPool,
@@ -46,7 +58,7 @@ pub struct Commands {
     used_pools: usize,
     arena: Vec<BufferInner>,
     arena_at: (usize, u64),
-    keep: Vec<Box<dyn Any + Send + Sync>>,
+    keep: Vec<Held>,
     waits: Vec<crate::memory::Barrier>,
     images: Vec<vk::ImageMemoryBarrier2<'static>>,
 }
@@ -76,8 +88,15 @@ impl Device {
     pub fn submit(&self, mut c: Commands) -> Result<Arc<Submission>> {
         let core = &self.0.core;
         core.alive()?;
-        c.flush(); // a command that failed half way may have left waits behind
         c.touch_host();
+        if core.fault(Fault::BreakRule) {
+            let b = core.buffer("broken rule", 16, Memory::Device)?;
+            unsafe {
+                core.dev
+                    .cmd_update_buffer(c.cb, b.buf, 2, &0u64.to_le_bytes())
+            };
+            c.arena.push(b);
+        }
         unsafe {
             core.dev
                 .end_command_buffer(c.cb)
@@ -161,6 +180,8 @@ impl Submission {
                 )
             }
         };
+        // first of all: whoever sees the readings may read and write the buffers at once
+        c.keep.clear();
         // no WAIT flag: a missing reading means the work did not run to its end
         self.ticks
             .set(
@@ -168,7 +189,6 @@ impl Submission {
                     .map_err(|r| core.error("report its clock", r)),
             )
             .ok();
-        c.keep.clear();
         Some(c)
     }
 }
@@ -247,8 +267,11 @@ impl Commands {
         Ok(())
     }
 
-    fn hold<T: Any + Send + Sync>(&mut self, t: &Arc<T>) {
-        self.keep.push(Box::new(t.clone()));
+    /// Keeps the buffer until the list is finished. The one thing about a buffer that can fail, so commands do it for
+    /// all their buffers before they change anything.
+    fn hold(&mut self, b: &Buffer, write: bool) -> Result<()> {
+        self.keep.push(Held::Buffer(Use::new(b, write)?));
+        Ok(())
     }
 
     fn touch(&mut self, t: &Mutex<Touched>, stage: S, access: A, write: bool) {
@@ -256,7 +279,6 @@ impl Commands {
     }
     fn touch_buffer(&mut self, b: &Buffer, stage: S, access: A, write: bool) {
         self.touch(&b.0.touched, stage, access, write);
-        self.hold(&b.0);
     }
     fn touch_image(&mut self, i: &Image, stage: S, access: A, write: bool) {
         // One layout for everything: all uses are compute or copies, and this card has nothing to gain from others.
@@ -279,7 +301,10 @@ impl Commands {
         if first && !write {
             lock(&i.0.touched).arrived(stage);
         }
-        self.hold(&i.0);
+        self.keep.push(Held::Image {
+            image: i.0.clone(),
+            first,
+        });
     }
     fn touch_accel(&mut self, a: &Accel, stage: S, access: A, write: bool) {
         self.touch(&a.0.touched, stage, access, write);
@@ -293,7 +318,7 @@ impl Commands {
                 );
             }
         }
-        self.hold(&a.0);
+        self.keep.push(Held::Accel(a.0.clone()));
     }
 
     fn flush(&mut self) {
@@ -319,13 +344,10 @@ impl Commands {
         self.images.clear();
     }
 
-    /// Before the end of a list: what was copied to main memory becomes visible there.
+    /// Before the end of a list: what was copied or written by a shader to main memory becomes visible there. Waiting
+    /// for the semaphore alone does not promise that.
     fn touch_host(&mut self) {
-        let m = [vk::MemoryBarrier2::default()
-            .src_stage_mask(S::ALL_TRANSFER)
-            .src_access_mask(A::TRANSFER_WRITE)
-            .dst_stage_mask(S::HOST)
-            .dst_access_mask(A::HOST_READ)];
+        let m = [host_barrier()];
         unsafe {
             self.core
                 .dev
@@ -385,7 +407,7 @@ impl Commands {
 
     /// Copies bytes from here into a buffer on the card.
     pub fn upload(&mut self, to: &Buffer, offset: u64, bytes: &[u8]) -> Result<()> {
-        if offset + bytes.len() as u64 > to.size() || !offset.is_multiple_of(4) {
+        if !to.holds(offset, bytes.len() as u64) || !offset.is_multiple_of(4) {
             return Err(Error::new(
                 "gpu.buffer_write",
                 format!(
@@ -408,11 +430,12 @@ impl Commands {
                 Memory::Upload,
             )?));
             b.write(0, bytes)?;
-            self.hold(&b.0);
+            self.hold(&b, false)?;
             (b.0.buf, 0)
         } else {
             self.arena(bytes)?
         };
+        self.hold(to, true)?;
         self.touch_buffer(to, S::ALL_TRANSFER, A::TRANSFER_WRITE, true);
         self.flush();
         unsafe {
@@ -430,7 +453,8 @@ impl Commands {
     }
 
     /// Fills a buffer with one 32 bit pattern.
-    pub fn fill(&mut self, b: &Buffer, value: u32) {
+    pub fn fill(&mut self, b: &Buffer, value: u32) -> Result<()> {
+        self.hold(b, true)?;
         self.touch_buffer(b, S::ALL_TRANSFER, A::TRANSFER_WRITE, true);
         self.flush();
         unsafe {
@@ -438,10 +462,23 @@ impl Commands {
                 .dev
                 .cmd_fill_buffer(self.cb, b.0.buf, 0, vk::WHOLE_SIZE, value)
         };
+        Ok(())
     }
 
     /// Writes a number into a buffer after everything before: proof that the card came this far.
-    pub fn mark(&mut self, b: &Buffer, offset: u64, value: u64) {
+    pub fn mark(&mut self, b: &Buffer, offset: u64, value: u64) -> Result<()> {
+        if !b.holds(offset, 8) || !offset.is_multiple_of(4) {
+            return Err(Error::new(
+                "gpu.buffer_write",
+                format!(
+                    "Cannot write a mark of 8 bytes at {offset} into '{}' of {} bytes",
+                    b.name(),
+                    b.size()
+                ),
+                "Make the buffer larger; offsets are multiples of 4.",
+            ));
+        }
+        self.hold(b, true)?;
         self.touch_buffer(b, S::ALL_TRANSFER, A::TRANSFER_WRITE, true);
         self.flush();
         unsafe {
@@ -449,6 +486,7 @@ impl Commands {
                 .dev
                 .cmd_update_buffer(self.cb, b.0.buf, offset, &value.to_le_bytes())
         };
+        Ok(())
     }
 
     /// Fills an image with one colour.
@@ -474,7 +512,16 @@ impl Commands {
     }
 
     /// Copies the first bytes that fit into both.
-    pub fn copy_buffer(&mut self, from: &Buffer, to: &Buffer) {
+    pub fn copy_buffer(&mut self, from: &Buffer, to: &Buffer) -> Result<()> {
+        if Arc::ptr_eq(&from.0, &to.0) {
+            return Err(Error::new(
+                "gpu.copy_self",
+                format!("'{}' would be copied onto itself", from.name()),
+                "Copy into another buffer.",
+            ));
+        }
+        self.hold(from, false)?;
+        self.hold(to, true)?;
         self.touch_buffer(from, S::ALL_TRANSFER, A::TRANSFER_READ, false);
         self.touch_buffer(to, S::ALL_TRANSFER, A::TRANSFER_WRITE, true);
         self.flush();
@@ -486,6 +533,7 @@ impl Commands {
                 &[vk::BufferCopy::default().size(from.size().min(to.size()))],
             )
         };
+        Ok(())
     }
 
     fn whole_image(i: &Image) -> [vk::BufferImageCopy; 1] {
@@ -525,6 +573,7 @@ impl Commands {
     /// The pixels, row by row from the top, without gaps.
     pub fn copy_image_to_buffer(&mut self, from: &Image, to: &Buffer) -> Result<()> {
         Self::fits(from, to)?;
+        self.hold(to, true)?;
         self.touch_image(from, S::ALL_TRANSFER, A::TRANSFER_READ, false);
         self.touch_buffer(to, S::ALL_TRANSFER, A::TRANSFER_WRITE, true);
         self.flush();
@@ -542,6 +591,7 @@ impl Commands {
 
     pub fn copy_buffer_to_image(&mut self, from: &Buffer, to: &Image) -> Result<()> {
         Self::fits(to, from)?;
+        self.hold(from, false)?;
         self.touch_buffer(from, S::ALL_TRANSFER, A::TRANSFER_READ, false);
         self.touch_image(to, S::ALL_TRANSFER, A::TRANSFER_WRITE, true);
         self.flush();
@@ -563,6 +613,8 @@ impl Commands {
         let build = S::ACCELERATION_STRUCTURE_BUILD_KHR;
         let (input, count) = match (&a.0.kind, instances) {
             (Kind::Mesh(m), None) => {
+                self.hold(&m.corners, false)?;
+                self.hold(&m.indices, false)?;
                 self.touch_buffer(&m.corners, build, A::SHADER_READ, false);
                 self.touch_buffer(&m.indices, build, A::SHADER_READ, false);
                 (0, m.triangles)
@@ -579,6 +631,7 @@ impl Commands {
                         "Make the structure and the buffer for the largest number of pieces.",
                     );
                 }
+                self.hold(b, false)?;
                 self.touch_buffer(b, build, A::SHADER_READ, false);
                 for s in shapes {
                     self.touch(
@@ -610,7 +663,7 @@ impl Commands {
             A::ACCELERATION_STRUCTURE_WRITE_KHR | A::ACCELERATION_STRUCTURE_READ_KHR,
             true,
         );
-        self.hold(&a.0);
+        self.keep.push(Held::Accel(a.0.clone()));
         self.flush();
         let g = [a.0.kind.geometry(input)];
         let scratch = a.0.scratch.addr.next_multiple_of(self.core.scratch_align);
@@ -709,13 +762,8 @@ impl Commands {
         if count.contains(&0) {
             return Ok(());
         }
-        let stage = S::COMPUTE_SHADER;
-        let sets =
-            k.0.sets
-                .iter()
-                .map(|l| self.descriptor_set(*l))
-                .collect::<Result<Vec<_>>>()?;
-        let core = self.core.clone();
+        // First everything that can fail, then everything that changes what later commands count on.
+        let mut matched = vec![];
         for p in &k.layout().params {
             let missing = |has: &str| {
                 Error::new(
@@ -729,15 +777,6 @@ impl Commands {
                 .find(|(n, _)| *n == p.name)
                 .map(|(_, b)| b)
                 .ok_or_else(|| missing("got nothing"))?;
-            let write = vk::WriteDescriptorSet::default()
-                .dst_binding(p.binding)
-                .descriptor_count(1);
-            let write = match (descriptor(p.kind), sets.get(p.set as usize)) {
-                (Some(t), Some(s)) => write.dst_set(*s).descriptor_type(t),
-                _ => write,
-            };
-            let done =
-                |w: vk::WriteDescriptorSet| unsafe { core.dev.update_descriptor_sets(&[w], &[]) };
             match (p.kind, given) {
                 (
                     ParamKind::Push { size } | ParamKind::Constants { size },
@@ -755,24 +794,79 @@ impl Commands {
                             "Give the Rust struct #[repr(C)] and the same fields in the same order as the Slang struct.",
                         ));
                     }
-                    if let ParamKind::Push { .. } = p.kind {
-                        unsafe {
-                            core.dev.cmd_push_constants(
-                                self.cb,
-                                k.0.pipe_layout,
-                                vk::ShaderStageFlags::COMPUTE,
-                                0,
-                                bytes,
-                            )
-                        };
-                    } else {
-                        let (buffer, offset) = self.arena(bytes)?;
-                        done(write.buffer_info(&[vk::DescriptorBufferInfo {
-                            buffer,
-                            offset,
-                            range: size as u64,
-                        }]));
+                }
+                (ParamKind::Buffer { .. }, Binding::Buffer(_))
+                | (ParamKind::Image | ParamKind::Texture, Binding::Image(_))
+                | (ParamKind::Sampler, Binding::Sampler(_))
+                | (ParamKind::Accel, Binding::Accel(_)) => {}
+                _ => return Err(missing("got something of another kind")),
+            }
+            matched.push((p, given));
+        }
+        if let Some((n, _)) = bindings.iter().find(|(n, _)| k.layout().param(n).is_none()) {
+            let names: Vec<_> = k.layout().params.iter().map(|p| p.name.as_str()).collect();
+            return Err(Error::new(
+                "gpu.binding",
+                format!("{} has no input '{n}'", k.name()),
+                format!("Its inputs are: {}.", names.join(", ")),
+            ));
+        }
+        let sets =
+            k.0.sets
+                .iter()
+                .map(|l| self.descriptor_set(*l))
+                .collect::<Result<Vec<_>>>()?;
+        let mut room = vec![];
+        for (p, given) in &matched {
+            match (p.kind, given) {
+                (ParamKind::Constants { .. }, Binding::Constants(bytes)) => {
+                    room.push(self.arena(bytes)?)
+                }
+                (ParamKind::Buffer { writable, .. }, Binding::Buffer(b)) => {
+                    self.hold(b, writable)?
+                }
+                _ => {}
+            }
+        }
+
+        let stage = S::COMPUTE_SHADER;
+        let core = self.core.clone();
+        let mut room = room.into_iter();
+        for (p, given) in matched {
+            let write = vk::WriteDescriptorSet::default()
+                .dst_binding(p.binding)
+                .descriptor_count(1);
+            let write = match (descriptor(p.kind), sets.get(p.set as usize)) {
+                (Some(t), Some(s)) => write.dst_set(*s).descriptor_type(t),
+                _ => write,
+            };
+            let done =
+                |w: vk::WriteDescriptorSet| unsafe { core.dev.update_descriptor_sets(&[w], &[]) };
+            match (p.kind, given) {
+                (ParamKind::Push { .. }, Binding::Constants(bytes)) => {
+                    // the driver takes whole 4 bytes only
+                    let mut bytes = Cow::Borrowed(&bytes[..]);
+                    if !bytes.len().is_multiple_of(4) {
+                        let whole = bytes.len().next_multiple_of(4);
+                        bytes.to_mut().resize(whole, 0);
                     }
+                    unsafe {
+                        core.dev.cmd_push_constants(
+                            self.cb,
+                            k.0.pipe_layout,
+                            vk::ShaderStageFlags::COMPUTE,
+                            0,
+                            &bytes,
+                        )
+                    };
+                }
+                (ParamKind::Constants { size }, Binding::Constants(_)) => {
+                    let (buffer, offset) = room.next().expect("made above");
+                    done(write.buffer_info(&[vk::DescriptorBufferInfo {
+                        buffer,
+                        offset,
+                        range: size as u64,
+                    }]));
                 }
                 (ParamKind::Buffer { writable, .. }, Binding::Buffer(b)) => {
                     let access = if writable {
@@ -818,18 +912,10 @@ impl Commands {
                         .acceleration_structures(&h);
                     done(write.push_next(&mut n));
                 }
-                _ => return Err(missing("got something of another kind")),
+                _ => unreachable!("the kinds were compared above"),
             }
         }
-        if let Some((n, _)) = bindings.iter().find(|(n, _)| k.layout().param(n).is_none()) {
-            let names: Vec<_> = k.layout().params.iter().map(|p| p.name.as_str()).collect();
-            return Err(Error::new(
-                "gpu.binding",
-                format!("{} has no input '{n}'", k.name()),
-                format!("Its inputs are: {}.", names.join(", ")),
-            ));
-        }
-        self.hold(&k.0);
+        self.keep.push(Held::Kernel(k.0.clone()));
         self.flush();
         unsafe {
             let point = vk::PipelineBindPoint::COMPUTE;
@@ -846,14 +932,61 @@ impl Commands {
     }
 }
 
+fn host_barrier() -> vk::MemoryBarrier2<'static> {
+    vk::MemoryBarrier2::default()
+        .src_stage_mask(S::ALL_TRANSFER | S::COMPUTE_SHADER)
+        .src_access_mask(A::TRANSFER_WRITE | A::SHADER_STORAGE_WRITE)
+        .dst_stage_mask(S::HOST)
+        .dst_access_mask(A::HOST_READ)
+}
+
 impl Drop for Commands {
     fn drop(&mut self) {
+        // Things are still held only when the list never ran, or when the card was lost: nobody may count on it.
+        for h in &self.keep {
+            match h {
+                Held::Buffer(u) => lock(&u.buffer.touched).doubt(),
+                Held::Image { image, first } => {
+                    let mut t = lock(&image.touched);
+                    t.doubt();
+                    if *first {
+                        (t.ready, t.filled) = (false, false);
+                    }
+                }
+                Held::Accel(a) => {
+                    lock(&a.touched).doubt();
+                    if let Kind::Instances { shapes, .. } = &a.kind {
+                        shapes.iter().for_each(|s| lock(&s.0.touched).doubt());
+                    }
+                }
+                Held::Kernel(_) => {}
+            }
+        }
         unsafe {
             for p in &self.descriptors {
                 self.core.dev.destroy_descriptor_pool(*p, None);
             }
             self.core.dev.destroy_query_pool(self.queries, None);
             self.core.dev.destroy_command_pool(self.pool, None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The specification asks for it (7.9, host access); the validation layer does not look for it, and the RTX 4090
+    /// works without it as well, so only the barrier itself can be tested.
+    #[test]
+    fn every_way_of_writing_main_memory_is_made_visible_there() {
+        let b = host_barrier();
+        assert!(b.dst_stage_mask.contains(S::HOST) && b.dst_access_mask.contains(A::HOST_READ));
+        for (stage, access) in [
+            (S::ALL_TRANSFER, A::TRANSFER_WRITE),
+            (S::COMPUTE_SHADER, A::SHADER_STORAGE_WRITE),
+        ] {
+            assert!(b.src_stage_mask.contains(stage) && b.src_access_mask.contains(access));
         }
     }
 }

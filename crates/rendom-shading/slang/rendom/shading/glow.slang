@@ -32,7 +32,7 @@ Skin pane(float3 point, float3 from_middle, float3 normal, float pixel, uint see
     float cloud = bumps(point, p.cloud_size, 0.45, 0.0, 3, pixel, 611).height;
     Skin o;
     o.normal = normalize(normal - (wave.slope - normal * dot(normal, wave.slope)));
-    o.color = float3(0.01);
+    o.colour = float3(0.01);
     o.mirror = float3(p.mirror);
     o.roughness = widen(p.roughness, wave.lost);
     o.chalk = 0.0;

@@ -33,7 +33,7 @@ rendom-geometry: rendom-core rendom-gpu rendom-shader rendom-graph rendom-shadin
 rendom-look: rendom-core rendom-scene rendom-gpu rendom-shader rendom-graph rendom-shading
 rendom-dust: rendom-core rendom-gpu rendom-shader rendom-graph
 rendom-render: rendom-core rendom-scene rendom-motion rendom-cache rendom-geometry rendom-look rendom-dust rendom-gpu rendom-shader rendom-graph rendom-image
-rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-layout rendom-parts rendom-kit rendom-letters rendom-clock rendom-store rendom-sheet rendom-render rendom-gpu rendom-shader rendom-shading rendom-graph rendom-image rendom-output rendom-check rendom-jobs
+rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-layout rendom-parts rendom-kit rendom-letters rendom-clock rendom-store rendom-sheet rendom-render rendom-gpu rendom-shader rendom-shading rendom-look rendom-graph rendom-image rendom-output rendom-check rendom-jobs
 ```
 
 | Crate | Owns | Does not own | Main public types | Error codes |

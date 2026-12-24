@@ -1,0 +1,34 @@
+//! Light, fog, water, sampling and finish of a frame.
+//!
+//! This crate writes rays and reads what they have met. It never traces: the geometry comes in as [`Rays`].
+//!
+//! ```no_run
+//! # use rendom_look::*;
+//! # fn frame(compile: Compile, film: Film, state: &rendom_scene::FrameState,
+//! #   geometry: &impl Rays, rest: &rendom_gpu::Buffer) -> Result<(), rendom_core::Error> {
+//! let look = Look::new(film, compile)?;                          // once for a film
+//! let mut g = rendom_graph::Graph::new("frame 40");
+//! let sum = g.temp_buffer("sum", 12 * 1080 * 1920);
+//! let rest = g.buffer(rest);
+//! for sample in 0..64 {
+//!     let moment = Moment { state, tick: 80_750, frame: 40, sample, size: [1080, 1920] };
+//!     let seen = look.sample(&mut g, &moment, rest, geometry)?;   // light of this sample
+//!     look.add(&mut g, seen.light, sum, &moment);
+//! }
+//! let done = look.finish(&mut g, sum, state, [1080, 1920], 64, 40)?;  // done.picture: 0 to 1, as a PNG holds it
+//! # Ok(()) }
+//! ```
+//!
+//! - **Values.** Every material, light and fog is a block of numbers in the scene (`looks`). [`table`] lists them all.
+//!   They lie in buffers, so a changed value needs no compile: [`Look::update`].
+//! - **Moving values.** A track named `<look>.<value>` replaces that value at every moment.
+//! - **Panes are lights.** Each piece with a `material.pane` is also a small light, as bright as it looks.
+//! - **Shaders of the film** replace the surface of a look or the light, or add to the air.
+mod kinds;
+mod look;
+
+pub use kinds::{KINDS, LookKind, table};
+pub use look::{Compile, DETAIL_ROWS, Film, Finished, Look, Moment, Names, Rays, Seen, Values};
+
+/// The folder with this crate's shaders.
+pub const SLANG_FOLDER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/slang");

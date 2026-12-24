@@ -1,0 +1,20 @@
+{"schema": "rendom.scene/1", "name": "look_water", "frame": [1080, 1920], "seed": 7,
+ "time": {"rate": [24, 1], "end": 240000, "strikes": {}},
+ "objects": [
+  {"name": "back", "class": "wall", "size": [28, 0.1, 10.8], "at": [0, 0.31, 5.4], "look": "mortar"},
+  {"name": "lake", "class": "lake", "size": [6000, 6000, 0.2], "at": [0, 0, -0.1], "look": "black_water", "build": {"kind": "plane"}},
+  {"name": "wall", "class": "wall", "size": [28, 2, 11], "at": [0, 0, 0], "look": "slate", "build": {"kind": "pieces", "table": {"file": "made/front"}}},
+  {"name": "panes", "class": "window", "size": [28, 1, 11], "at": [0, 0, 0], "look": "flame", "build": {"kind": "pieces", "table": {"file": "made/front_panes"}}}],
+ "looks": {
+  "mortar": {"kind": "material.plain", "values": {"colour": [0.01, 0.011, 0.013], "roughness": 0.95}},
+  "slate": {"kind": "material.slate", "values": {}},
+  "black_water": {"kind": "material.water", "values": {"ripple_size": 0.45, "ripple_height": 0.0014, "ripple_fine": 0.12, "roughness": 0.08}},
+  "flame": {"kind": "material.pane", "values": {"dark_share": 0.35, "glow": 1.9, "warmth": 2350, "flame_size": 0.5}},
+  "moon": {"kind": "light.key", "values": {"direction": [-0.88, -0.06, 0.34], "strength": 2, "size": 2, "shape": 0.4}},
+  "night": {"kind": "light.sky", "values": {"low": [0.006, 0.01, 0.018], "high": [0.0008, 0.0014, 0.003], "glow": [0.012, 0.02, 0.036], "glow_way": [-0.35, 1, 0.12], "glow_size": 22, "fill": [0.008, 0.013, 0.028]}},
+  "fog": {"kind": "air.fog", "values": {"dense": 0.03, "height": 0.5, "patches": 1, "patch_size": 9, "haze": 0.0008, "colour": [0.007, 0.012, 0.022], "key": 0.25, "halo": 0.02, "halo_size": 1.6}},
+  "finish": {"kind": "picture.finish"}},
+ "tracks": {},
+ "shots": [{"name": "one", "from": 0, "to": 5, "shutter": 0, "camera": [
+  {"at": 0, "pos": [-9, -30, 3.1], "target": [0, 0, 1.2], "vfov": 32, "focus": 31},
+  {"at": 5, "pos": [-6, -30, 3.1], "target": [0, 0, 1.2], "vfov": 32, "focus": 31}]}]}

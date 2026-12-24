@@ -121,10 +121,7 @@ fn failures_are_errors_and_never_pictures() {
     // a broken rule, on purpose: the validation layer is really listening, and its word stops the frame
     let (gpu, k, mut r) = open();
     good(&mut r, &k);
-    let b = gpu.buffer("b", 64, Memory::Device).unwrap();
-    let mut c = gpu.commands().unwrap();
-    c.mark(&b, 2, 1); // offsets are multiples of 4
-    gpu.submit(c).unwrap();
+    gpu.inject(Fault::BreakRule);
     check(
         r.run(frame(&k, 4096).0).err().unwrap(),
         "gpu.validation",

@@ -2,6 +2,7 @@
 // Distance field for the proof tower: rising dark masonry core + rugged cliff rock.
 // Both SDFs are provably conservative (d <= true Euclidean distance everywhere).
 import film;
+#include "rendom/shading/noise.slang"
 
 static const uint TOWER_CORE = 0x6c217c1cu;
 static const uint ROCK = 0x3a1b4ab4u;
@@ -198,42 +199,27 @@ float sd_core(float3 p, int tick)
     return inside ? -d : d;
 }
 
-// Cliff rock SDF from rock.csv with strata ledges and incised cracks (<= 0.41 m, Lipschitz <= 1).
+// Cliff rock from rock.csv, broken into upright faces. Never more than the true distance.
 float sd_rock(float3 p)
 {
-    float rho = length(p.xy - TOWER_AXIS);
-    float2 q2 = float2(rho, p.z);
-    float d_base = 1e6;
-    bool inside = false;
+    float3 q = float3(p.xy - TOWER_AXIS, p.z - ROCK_Z_TOP);
+    float wide = ROCK_SEGS[ROCK_SEG_COUNT - 1].r_bot;
     for (int i = 0; i < ROCK_SEG_COUNT; ++i)
     {
         FrustumSeg s = ROCK_SEGS[i];
-        d_base = min(d_base, sd_seg2(q2, float2(s.r_bot, s.z_bot), float2(s.r_top, s.z_top)));
-        if (p.z >= s.z_bot && p.z <= s.z_top)
-        {
-            float u = (p.z - s.z_bot) / max(s.z_top - s.z_bot, 1e-6);
-            float r_here = s.r_bot + (s.r_top - s.r_bot) * u;
-            if (rho <= r_here)
-                inside = true;
-        }
+        if (p.z > s.z_bot) { wide = lerp(s.r_bot, s.r_top, saturate((p.z - s.z_bot) / (s.z_top - s.z_bot))); break; }
     }
-    FrustumSeg top_s = ROCK_SEGS[0];
-    FrustumSeg bot_s = ROCK_SEGS[ROCK_SEG_COUNT - 1];
-    d_base = min(d_base, length(float2(max(rho - top_s.r_top, 0.0), p.z - top_s.z_top)));
-    d_base = min(d_base, length(float2(max(rho - bot_s.r_bot, 0.0), p.z - bot_s.z_bot)));
-    d_base = inside ? -d_base : d_base;
-    float3 q = float3(p.x - TOWER_AXIS.x, p.y - TOWER_AXIS.y, p.z - ROCK_Z_TOP);
-    // Flat top plateau at z = ROCK_Z_TOP; crags fade in below.
-    float mt = clamp(-q.z / 1.6, 0.0, 1.0);
-    float mask = mt * mt * (3.0 - 2.0 * mt);
-    float s1 = sin(2.6 * q.z + 0.45 * sin(0.22 * q.x + 0.17 * q.y));
-    float s2 = sin(5.4 * q.z + 0.35 * cos(0.31 * q.y - 0.27 * q.x));
-    float ledges = 0.14 * s1 + 0.06 * s2;
-    float c1 = sin(0.42 * q.x + 0.35 * q.y + 0.12 * q.z);
-    float c2 = sin(0.58 * q.x - 0.49 * q.y + 0.18 * q.z);
-    float cracks = 0.12 * exp(-12.0 * c1 * c1) + 0.09 * exp(-14.0 * c2 * c2);
-    // Analytical Lipschitz bound: |grad(d_base + mask*(ledges+cracks))| <= 1 + 1.53 < 2.6.
-    return (d_base + mask * (ledges + cracks)) / 2.6;
+    float side = length(q.xy) - wide;
+    float far = max(side, q.z);
+    // the faces reach 0.9 m at most; farther away nobody asks for them
+    if (far > 1.5) return 0.8 * (far - 0.9);
+    float split;
+    float3 upright = q * float3(1.0, 1.0, 0.42);
+    float big = facets(upright, 2.6, 26.0, 0.35, 0.0, 41, split).height;
+    float small = facets(upright + 3.1, 0.95, 26.0, 0.3, 0.0, 43, split).height;
+    // the top stays level
+    float below = smoothstep(0.0, -0.9, q.z);
+    return 0.62 * max(side + 0.35 + below * (0.62 * big + 0.24 * small), q.z + 0.05 * (1.0 + small));
 }
 
 FieldPoint film_distance(float3 place, FilmMoment moment)

@@ -1,0 +1,173 @@
+// Writes the list of shadow rays: for each pixel one place for each kind of light that is on.
+#include "fog.slang"
+StructuredBuffer<Hit> hits;
+StructuredBuffer<Ray> rays;
+StructuredBuffer<LookStage> stage;
+StructuredBuffer<Lamp> lamps;
+StructuredBuffer<Spot> spots;
+RWStructuredBuffer<Ray> asked;
+RWStructuredBuffer<Pick> picks;
+
+// How much a lamp may give here, roughly; never 0 where it gives something.
+float guess(Lamp l, float3 p, float3 n)
+{
+    float3 to = l.place - p;
+    float d2 = dot(to, to), d = sqrt(d2), open = l.radius / max(d, 1e-4);
+    float here = dot(n, to) / max(d, 1e-4) + open;
+    if (here <= 0.0) return 0.0;
+    float there = 1.0;
+    if (any(l.across != 0.0)) there = min(1.0, abs(dot(normalize(cross(l.across, l.along)), to)) / max(d, 1e-4) + 0.25 * open + 0.02);
+    return brightness(l.power) * min(here, 1.0) * there / (d2 + 0.25 * l.radius * l.radius);
+}
+
+// A pane as seen from a point: a patch on the sphere of all directions. Directions spread evenly over this patch give
+// no bright dots beside the pane, where places spread evenly over the pane would.
+// Urena, Fajardo and King, "An Area-Preserving Parametrization for Spherical Rectangles" (2013); from the formulas.
+struct Patch { float angle; float x0, x1, y0, y1, z0, b0, b1, k; float3 x, y, z; };
+
+Patch patch_of(Lamp l, float3 middle, float3 from)
+{
+    Patch p;
+    float wide = length(l.across), high = length(l.along);
+    p.x = l.across / wide;
+    p.y = l.along / high;
+    p.z = cross(p.x, p.y);
+    float3 d = middle - l.across - l.along - from;
+    p.z0 = dot(d, p.z);
+    if (p.z0 > 0.0) { p.z = -p.z; p.z0 = -p.z0; }
+    p.x0 = dot(d, p.x); p.y0 = dot(d, p.y);
+    p.x1 = p.x0 + 2.0 * wide; p.y1 = p.y0 + 2.0 * high;
+    float3 v00 = float3(p.x0, p.y0, p.z0), v01 = float3(p.x0, p.y1, p.z0), v10 = float3(p.x1, p.y0, p.z0), v11 = float3(p.x1, p.y1, p.z0);
+    float3 n0 = normalize(cross(v00, v10)), n1 = normalize(cross(v10, v11)), n2 = normalize(cross(v11, v01)), n3 = normalize(cross(v01, v00));
+    float g0 = acos(clamp(-dot(n0, n1), -1.0, 1.0)), g1 = acos(clamp(-dot(n1, n2), -1.0, 1.0));
+    float g2 = acos(clamp(-dot(n2, n3), -1.0, 1.0)), g3 = acos(clamp(-dot(n3, n0), -1.0, 1.0));
+    p.b0 = n0.z;
+    p.b1 = n2.z;
+    p.k = TURN - g2 - g3;
+    p.angle = g0 + g1 - p.k;
+    return p;
+}
+
+float3 patch_point(Patch p, float2 u)
+{
+    float a = u.x * p.angle + p.k, f = (cos(a) * p.b0 - p.b1) / sin(a);
+    float c = clamp((f > 0.0 ? 1.0 : -1.0) / sqrt(f * f + p.b0 * p.b0), -1.0, 1.0);
+    float x = clamp(-(c * p.z0) / max(sqrt(1.0 - c * c), 1e-7), p.x0, p.x1);
+    float d = sqrt(x * x + p.z0 * p.z0);
+    float h0 = p.y0 / sqrt(d * d + p.y0 * p.y0), h1 = p.y1 / sqrt(d * d + p.y1 * p.y1);
+    float h = h0 + u.y * (h1 - h0), h2 = h * h;
+    float y = h2 < 1.0 - 1e-6 ? h * d / sqrt(1.0 - h2) : p.y1;
+    return p.x * x + p.y * y + p.z * p.z0;
+}
+
+[shader("compute")] [numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= frame.size)) return;
+    uint at = index_of(id.xy), first = at * frame.places;
+    // a length of 0 is enough to say that there is no ray
+    for (uint i = 0; i < frame.places; i++) asked[first + i].farthest = 0.0;
+    if (rays[at].farthest <= 0.0) return;
+    picks[at] = { NONE, 0.0 };
+    Ray ray = rays[at];
+    Hit h = hits[at];
+    float path = ray.travelled + max(h.distance, 0.0);
+
+    if (frame.place_beam != NONE)
+    {
+        float2 u = even_here(id.xy, PAIR_BEAM);
+        float weight;
+        uint which = spot_of(spots, even_here(id.xy, PAIR_FATE).y, weight);
+        if (which != NONE)
+        {
+            Spot s = spots[which];
+            BeamPoint b = beam_point(s, ray.from, ray.way, h.distance >= 0.0 ? h.distance : stage[0].fog.far, u.x);
+            if (b.chance > 0.0)
+            {
+                float3 p = ray.from + ray.way * b.t, to = s.place - p;
+                asked[first + frame.place_beam] = { p, max(length(to) - s.size, 1e-3), normalize(to), ray.travelled + b.t };
+            }
+        }
+    }
+    if (h.distance < 0.0) return;
+
+    Far far_lights[2] = { stage[0].key, stage[0].rim };
+    uint far_places[2] = { frame.place_key, frame.place_rim }, far_pairs[2] = { PAIR_KEY, PAIR_RIM };
+    for (uint i = 0; i < 2; i++)
+    {
+        if (far_places[i] == NONE) continue;
+        float3 way = far_way(far_lights[i], even_here(id.xy, far_pairs[i]));
+        bool facing = dot(h.normal, way) > 0.0 && pool_of(far_lights[i], h.place) > 0.0;
+        asked[first + far_places[i]] = { off_surface(h, ray.travelled, way), facing ? FARTHEST : 0.0, way, path };
+    }
+    if (frame.place_spot != NONE)
+    {
+        float weight;
+        uint which = spot_of(spots, even_here(id.xy, PAIR_FATE).y, weight);
+        if (which != NONE)
+        {
+            Spot s = spots[which];
+            float3 a, b, axis = spot_axis(s);
+            frame_of(axis, a, b);
+            float2 d = s.size * on_disc(even_here(id.xy, PAIR_SPOT));
+            float3 from = off_surface(h, ray.travelled, h.normal), to = s.place + a * d.x + b * d.y - from;
+            bool facing = dot(h.normal, to) > 0.0 && any(spot_light(s, h.place) > 0.0);
+            asked[first + frame.place_spot] = { from, facing ? length(to) : 0.0, normalize(to), path };
+        }
+    }
+    if (frame.place_lamp != NONE)
+    {
+        // one lamp of all, chosen by what it may give here
+        float sum = 0.0;
+        for (uint i = 0; i < frame.lamps; i++) sum += guess(lamps[i], h.place, h.normal);
+        float left = even_here(id.xy, PAIR_CHOICE).x * sum, own = 0.0;
+        uint which = NONE;
+        for (uint i = 0; i < frame.lamps && sum > 0.0; i++)
+        {
+            float g = guess(lamps[i], h.place, h.normal);
+            if (g <= 0.0) continue;
+            which = i;
+            own = g;
+            left -= g;
+            if (left < 0.0) break;
+        }
+        if (which == NONE) return;
+        Lamp l = lamps[which];
+        float2 u = even_here(id.xy, PAIR_LAMP);
+        float3 from = off_surface(h, ray.travelled, h.normal), to;
+        float share = sum / own / PI;
+        if (any(l.across != 0.0))
+        {
+            float3 n = normalize(cross(l.across, l.along));
+            float beside = dot(n, from - l.place), side = beside < 0.0 ? -1.0 : 1.0;
+            // a pane gives no light to its own face
+            if (abs(beside) < l.thick + 0.003) return;
+            float3 middle = l.place + n * (side * (l.thick + 0.002));
+            Patch p = patch_of(l, middle, from);
+            // a small far patch has no exact angle in 32 bits, and needs none
+            if (p.angle > 0.02)
+            {
+                to = patch_point(p, u);
+                share *= p.angle;
+            }
+            else
+            {
+                to = middle + l.across * (2.0 * u.x - 1.0) + l.along * (2.0 * u.y - 1.0) - from;
+                float d2 = dot(to, to);
+                share *= l.area * abs(dot(n, to)) / (d2 * sqrt(d2));
+            }
+        }
+        else
+        {
+            float3 a, b;
+            frame_of(normalize(l.place - from), a, b);
+            float2 d = l.radius * on_disc(u);
+            to = l.place + a * d.x + b * d.y - from;
+            share *= l.area / dot(to, to);
+        }
+        float d = length(to);
+        if (d < 1e-3 || dot(h.normal, to) <= 0.0) return;
+        asked[first + frame.place_lamp] = { from, d, to / d, path };
+        picks[at] = { which, share };
+    }
+}

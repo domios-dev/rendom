@@ -202,3 +202,11 @@ What that means for us: an agent that has never seen RENDOM asks the program its
 - the whole range gives a usable picture, equal steps look like equal steps, and one knob does not spoil another;
 - `rendom sheet` can show a knob at low, default and high side by side, so that an agent chooses with its eyes;
 - named starting points (presets) that one can take and change, and many knobs in one batch with one undo.
+
+## Order of 25 December 2026: the opening shot is the engine's real test
+
+The owner's words, passed on: "Properly it should be made on our engine, and polished with a critic. Try to put everything together on our engine; where it lacks something, finish the engine; where it has enough, make it there. Details matter: how joints run, how bevels are made so that nothing looks flat, how light is spread, how cameras pass. It must be a 10."
+
+It takes the place of the winter castle as second proof. Two tall towers close up before a huge moon, roofs in front. On a word of the voice both break into their own stones, stop dead in the air, then fall; the moon stays alone. Then the black water, which still shows them. Colours and composition will change. These parts will not: many single stones with real bevels and joints, rows of slates, deep windows with frames, layered fog with light from behind, moon, mirror water, a small thing in cloth, stones that fly on a word. A critic judges every round.
+
+**Goal of the night, 25 December 2026:** in the morning the owner expects a finished film on RENDOM, about 70 s in 12 beats, then versions in other styles over the same scenes and times. A plain look that runs through the whole film counts more than one perfect shot. Colours: night blue, moon white, candle gold, no red. No cloth. Main is usable at every hour.

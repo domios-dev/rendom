@@ -15,7 +15,7 @@ param_block! {
         azimuth:   number "degrees", -360.0 to 360.0, [-54.0, 150.0], "from where: 0 is behind the camera, 90 is right";
         elevation: number "degrees", -90.0 to 90.0, [43.0, 21.0], "how high it stands";
         size:      number "degrees", 0.1 to 90.0, [3.2, 7.0], "how wide it looks; wide lights give soft shadows";
-        color:     colour "linear", 0.0 to 1.0, [[1.0, 0.88, 0.73], [0.50, 0.70, 1.0]], "colour of the light";
+        colour:     colour "linear", 0.0 to 1.0, [[1.0, 0.88, 0.73], [0.50, 0.70, 1.0]], "colour of the light";
         strength:  number "1", 0.0 to 1000.0, [1.08, 0.76], "what a white matte face turned to it shows";
         pool:      number "m", 0.05 to 100000.0, [2.1, 4.0], "radius of the pool of light on the stage";
     }
