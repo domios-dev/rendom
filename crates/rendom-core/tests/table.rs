@@ -1,6 +1,9 @@
 //! Tables of attributes, the camera and digests.
 
-use rendom_core::math::{Vec3, add, dot, normalize, scale, sub};
+use rendom_core::math::{
+    UPRIGHT, Vec3, add, dot, is_turn, normalize, rotate, rotate_back, scale, slerp, sub,
+    turn_around,
+};
 use rendom_core::{Camera, Column, Digest, Error, Kind, Name, Table};
 
 fn good() -> Table {
@@ -156,4 +159,61 @@ fn a_digest_counts_borders_between_parts() {
     let ab: [(&str, &[u8]); 2] = [("x", b"a"), ("y", b"bc")];
     let cd: [(&str, &[u8]); 2] = [("x", b"ab"), ("y", b"c")];
     assert_ne!(Digest::of_parts(ab), Digest::of_parts(cd));
+}
+
+#[test]
+fn a_quaternion_that_is_no_turn_is_refused() {
+    let with = |name: &str, turn| good().with(name, Column::Turn(vec![UPRIGHT, turn]));
+    for wrong in [
+        [1.0, 0.0, 0.0, 1.0],
+        [0.0; 4],
+        [0.0, 0.0, 0.0, 0.999],
+        [f32::MAX; 4],
+    ] {
+        // The engine's own columns and those of a film.
+        for name in ["rest_turn", "anchor_turn", "swap_turn"] {
+            let errors = with(name, wrong).check_pieces();
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert_eq!(errors[0].code, "attribute.no_turn");
+            assert!(errors[0].message.contains("row 1"), "{}", errors[0]);
+        }
+    }
+    // Written with four decimals it is still one, and everything calculated with it is a number.
+    let turns = (0..200).map(|i| {
+        let axis = normalize([1.0, i as f32 - 100.0, 0.3 * i as f32]);
+        turn_around(axis, 0.1 * i as f32).map(|x| (x * 1e4).round() / 1e4)
+    });
+    let turns: Vec<_> = turns.collect();
+    for a in &turns {
+        assert!(is_turn(*a) && with("rest_turn", *a).check_pieces().is_empty());
+        let there = rotate(*a, [1.0, 2.0, 3.0]);
+        let off = sub(rotate_back(*a, there), [1.0, 2.0, 3.0]);
+        assert!(dot(off, off).sqrt() < 1e-2, "{a:?} {off:?}");
+        for b in &turns {
+            for t in [0.0, 0.3, 1.0] {
+                assert!(is_turn(slerp(*a, *b, t)), "{a:?} {b:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_radius_is_above_zero_and_belongs_to_points() {
+    let points = |radius| {
+        Table::default()
+            .with("id", Column::U32(vec![1]))
+            .with("rest_place", Column::Vec3(vec![[0.0; 3]]))
+            .with("rest_radius", Column::F32(vec![radius]))
+    };
+    let codes = |table: Table| -> Vec<String> {
+        let errors = table.check_points().into_iter();
+        errors.map(|error| error.code).collect()
+    };
+    assert!(codes(points(0.1)).is_empty() && points(0.1).is_points());
+    assert_eq!(codes(points(0.0)), ["attribute.no_size"]);
+    assert_eq!(codes(points(-0.1)), ["attribute.no_size"]);
+    // `full_size` tells pieces from points, so points cannot have it.
+    let both = points(0.1).with("full_size", Column::Vec3(vec![[1.0; 3]]));
+    assert_eq!(codes(both.clone()), ["attribute.reserved"]);
+    assert!(both.check_pieces().is_empty() && !both.is_points());
 }

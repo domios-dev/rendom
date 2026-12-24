@@ -51,6 +51,8 @@ fn a_mistake_in_a_time_file_names_file_and_line() {
         FilmTime::read("time.json", good).unwrap().end,
         Tick(240_000)
     );
+    let marked = format!("\u{feff}{good}");
+    assert!(FilmTime::read("time.json", &marked).is_ok());
     for (from, to, code, line) in [
         ("240000", "\"long\"", "clock.invalid_value", 2),
         ("\"end\"", "\"ende\"", "clock.invalid_value", 2),
@@ -89,6 +91,20 @@ fn a_time_is_written_as_strike_and_seconds() {
     let error = resolve("\"tower.fall\"").unwrap_err();
     assert_eq!(error.code, "clock.unknown_strike");
     assert!(error.message.contains("tower.hit"));
+    // The card counts in 32 bits: the last tick is good, the one after it is refused.
+    let last = |plus| When {
+        strike: Some(rendom_core::Name::new("tower.hit").unwrap()),
+        plus: Tick(i64::from(i32::MAX) - 2_016_000 + plus),
+    };
+    assert_eq!(last(0).resolve(&time.strikes), Ok(Tick(2_147_483_647)));
+    assert_eq!(
+        last(1).resolve(&time.strikes).unwrap_err().code,
+        "clock.outside"
+    );
+    for far in ["1e300", "-1e300", "50000", "\"tower.hit+1e300\""] {
+        let error = resolve(far).unwrap_err();
+        assert_eq!(error.code, "clock.outside", "{far}");
+    }
     for wrong in ["\"tower.hit+\"", "\"Tower\"", "\"\"", "\"tower.hit+inf\""] {
         assert!(serde_json::from_str::<When>(wrong).is_err(), "{wrong}");
     }

@@ -4,7 +4,7 @@
 //! into the records of [`crate::piece`]; each one a film adds goes there as its own buffer.
 
 use crate::error::{Error, Failure};
-use crate::math::{Turn, UPRIGHT, Vec3};
+use crate::math::{Turn, UPRIGHT, Vec3, is_turn};
 use crate::name::{Name, ObjectId};
 use crate::piece::{PieceRest, PointRest, pattern_offset};
 use crate::random;
@@ -180,6 +180,12 @@ impl Table {
         self.columns.get(&Name::new(name).ok()?)
     }
 
+    /// Is this a table of points? Points have `rest_radius` and never `full_size`; a table of
+    /// pieces has `full_size`, and `rest_radius` in it is an attribute of the film.
+    pub fn is_points(&self) -> bool {
+        self.column("full_size").is_none() && self.column("rest_radius").is_some()
+    }
+
     /// Adds or replaces a column. Panics if `name` is not a valid name.
     pub fn with(mut self, name: &str, column: Column) -> Self {
         self.columns
@@ -248,6 +254,17 @@ impl Table {
                     format!("\"{name}\" holds a value that is no number"),
                     "correct the script that wrote the table",
                 ));
+            } else if let Column::Turn(turns) = column
+                && let Some(row) = turns.iter().position(|turn| !is_turn(*turn))
+            {
+                errors.push(refused(
+                    "attribute.no_turn",
+                    format!(
+                        "\"{name}\" has in row {row} the quaternion {:?}, whose length is not 1",
+                        turns[row]
+                    ),
+                    "divide it by its length; no turn is [0, 0, 0, 1]",
+                ));
             }
         }
         if let Some(ids) = self.u32s("id")
@@ -286,11 +303,24 @@ impl Table {
 
     /// Everything that is wrong with this as a table of points.
     pub fn check_points(&self) -> Vec<Error> {
-        self.check(
-            POINT_STATIC,
-            POINT_MOVING,
-            &["id", "rest_place", "rest_radius"],
-        )
+        let needed = ["id", "rest_place", "rest_radius"];
+        let mut errors = self.check(POINT_STATIC, POINT_MOVING, &needed);
+        if self.column("full_size").is_some() {
+            errors.push(refused(
+                "attribute.reserved",
+                "\"full_size\" belongs to pieces, points have \"rest_radius\"".into(),
+                "remove the column or give it another name",
+            ));
+        }
+        let radii = self.f32s("rest_radius").unwrap_or_default();
+        if radii.iter().any(|radius| *radius <= 0.0) {
+            errors.push(refused(
+                "attribute.no_size",
+                "a point has a radius of zero or less".into(),
+                "give each point its radius in metres, or leave the point out",
+            ));
+        }
+        errors
     }
 
     /// The records for the card. What the table leaves out gets its default: seed from the id,

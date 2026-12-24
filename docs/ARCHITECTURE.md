@@ -107,13 +107,14 @@ rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-layout re
 | `arrive` | i32 | ticks from the strike to its arrival, mostly below 0 | - |
 
 - All of these are **static**. An operator writes only `place`, `turn`, `size` (points: `place`, `radius`) and attributes of the film. A declaration that wants to write a static one is refused (`operator.writes_static`).
-- Points have the same, without size, turn and anchor, but with `rest_radius`.
+- Points have the same, without size, turn and anchor, but with `rest_radius`. The column `full_size` tells pieces from points.
+- The check refuses a `turn` whose length is not 1 (`attribute.no_turn`); four decimals are exact enough.
 - **Object space.** In a scene or external table file, every `vec3` column whose name ends in `_place` (except `anchor_place`) is a place in the object's own unturned space, and every `turn` column whose name ends in `_turn` (except `anchor_turn`) is a turn in it — covering `rest_place`, `start_place`, `swap_place`, `rest_turn`, `swap_turn`, and any custom film columns following the rule. `Object::pieces()` and `Object::points()` add `at` and `yaw` once on the processor, so moving or turning an object carries every piece, point and flight along; `lift` stays upright, and `anchor_place`, `anchor_turn` and `pattern_offset` stay in the piece's own space. Motion, geometry and the card always receive places in the world.
 - **External tables.** `table` of pieces or points may be inline or `{"file": "tables/tower_wall.<digest8>.json", "digest": "<sha256>"}` (schema `rendom.table/1`, holding `maker` and `columns`). `Scene::load` loads them through a caller-provided reader and checks `digest` when present.
 - **A film adds a value** by adding a column with a new name. It goes to the card as its own buffer without gaps, with the row as index.
 - **The row on the card** counts through the pieces of all objects, joined in the order of the scene; columns of a film are joined in the same order. `pieces_at` answers for one object and counts from 0.
 - **Order.** Rows of pieces are sorted by `arrive`, so the landed ones are always the first so many: `Motion::new(table, graph, strikes)?.landed(open, close)` counts the rows that are exactly at rest at every tick from `open` to `close`. The row is therefore not a name. Whatever has to stay the same from frame to frame uses `id` or `seed`.
-- **On the card** the built-in columns are packed: `PieceRest` (112 bytes, uploaded once), `PieceNow` (48 bytes, one per time sample), `PointRest` (48), `PointNow` (16). Size 0 means: not there. Ticks have 32 bits there, enough for twelve hours.
+- **On the card** the built-in columns are packed: `PieceRest` (112 bytes, uploaded once), `PieceNow` (48 bytes, one per time sample), `PointRest` (48), `PointNow` (16). Size 0 means: not there. Ticks have 32 bits there, enough for twelve hours; `When::resolve` refuses a moment beyond them (`clock.outside`).
 
 Memory from this layout, in MB of 1,000,000 bytes. The ray structures come from `docs/measurements.md`, questions 2 and 9a.
 
