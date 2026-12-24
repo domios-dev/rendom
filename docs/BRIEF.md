@@ -175,3 +175,20 @@ First idea, not decided: an agent takes a still, paints over it by itself or wit
 The owner's words: "доку надо ток писать да гдетт в cli как этим всем пользовать аген у чтьб он понимаь че можно да" and "все по англ".
 
 What that means for us: an agent that has never seen RENDOM asks the program itself and learns what it can do and how. All of it in English, inside the binary, short, by topic, with examples that a test runs. It never promises a command that does not exist yet.
+
+## Additions of 25 December 2026, passed on by the producer
+
+**1. The second proof: a painted castle in winter.** The owner has seen a storyboard and wants this look made with RENDOM, and it shall be simpler and faster for an agent to repeat than it was in the program used before. (The board and its sources are named in the plan. They show the target, not a method. No names of films, studios or artists in texts that may become public.)
+- Painted look: broad strokes fixed to the thing, thin ink outline, warm windows with a glow, one spotlight. Calm in motion: nothing swims or flickers.
+- A kit of parts by name: tower with cone roof, hall with pointed windows and buttresses, layered rock, tree, fir with lights, plank bridge, hut, standing person.
+- The season is one setting: snow on what looks up, leaf colours, what falls from the sky, the wash of the sky, the light.
+- Ink: a pool with an uneven edge and a mirror, strokes that draw themselves, a drawn thing that becomes solid, a thing that runs away as drops or grows out of ink.
+- Lettering in the scene.
+- An agent writes such a picture as a short scene text, without shader code and without lamps set by hand. A start comes from an example. Checks that warn matter more than speed: words cut off or too weak against the ground, light burnt out, a person outside the frame. A small still in about a second.
+- Order: the first tower; then the winter picture, first a still, then five seconds. **On hold until the owner has chosen: the book page, its turning and writing on pages.**
+
+**2. Other computers.** A scene packs into one folder with everything it needs; any frame can be made alone on any machine. One command splits the frames, collects and checks them, and gives a lost piece to another machine. Domios mesh as transport; no server, no protocol of our own. Two cards never give equal bits, so a tolerance, a check for flicker at the seams, or whole shots per machine. Nothing is installed elsewhere before the owner has seen what and how large. After the proofs.
+
+**3. A simple window.** The picture, a list of names, a timeline. Click, move, hide, correct the camera, paint over, undo. It uses the same commands as the agents and writes nothing by another way. It follows the scene live and shows who changed what. After the first tower.
+
+**4. Several writers at once.** Changes to different things and fields both hold. The same field changed twice is refused with both values and names, never silently overwritten. What the owner has set by hand stays until released.
