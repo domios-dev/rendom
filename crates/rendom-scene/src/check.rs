@@ -1,0 +1,510 @@
+//! Semantic and timeline validation for [`Scene`].
+
+use crate::scene::{Build, Group, SCHEMA, Scene};
+use rendom_core::math::{cross, dot, sub};
+use rendom_core::{Camera, Error, Failure, FilmTime, Name, Tick};
+use rendom_motion::Value;
+use rendom_motion::evaluate::engine_operators;
+use std::collections::{BTreeMap, BTreeSet};
+
+fn refused(code: &str, message: String, next: &str) -> Error {
+    Error::new(Failure::Refused, code, message, next)
+}
+
+fn unknown<'a>(what: &str, name: &Name, known: impl Iterator<Item = &'a Name>) -> Error {
+    let known: Vec<&str> = known.map(Name::as_str).collect();
+    Error::new(
+        Failure::NotFound,
+        "scene.unknown_name",
+        format!("no {what} \"{name}\"; known: {}", known.join(", ")),
+        "rendom scene show",
+    )
+}
+
+pub(crate) fn check_located(
+    scene: &Scene,
+    located: Option<(&str, &BTreeMap<String, u32>)>,
+    table_sources: &BTreeMap<usize, String>,
+) -> Vec<Error> {
+    let locate = |err: Error, path: &str, fallback_path: &str| -> Error {
+        if let Some((file, lines)) = located {
+            let line = lines
+                .get(path)
+                .or_else(|| lines.get(fallback_path))
+                .copied()
+                .unwrap_or(1);
+            err.at(file, line)
+        } else {
+            err
+        }
+    };
+
+    let mut errors = Vec::new();
+    if scene.schema != SCHEMA {
+        errors.push(locate(
+            refused(
+                "scene.schema",
+                format!("schema \"{}\" is not \"{SCHEMA}\"", scene.schema),
+                "write the schema this version reads",
+            ),
+            "/schema",
+            "",
+        ));
+    }
+    if scene.frame.contains(&0) {
+        errors.push(locate(
+            refused(
+                "scene.frame",
+                format!("{:?} is not a picture", scene.frame),
+                "write width and height: [1080, 1920]",
+            ),
+            "/frame",
+            "",
+        ));
+    }
+
+    let mut names = BTreeSet::new();
+    for (i, object) in scene.objects.iter().enumerate() {
+        if object.name.as_str().contains('.') {
+            let suggested = object.name.as_str().replace('.', "_");
+            errors.push(locate(
+                refused(
+                    "scene.dotted_name",
+                    format!(
+                        "object name \"{}\" must not contain a dot (dots are for strikes and kinds)",
+                        object.name
+                    ),
+                    &format!("rename \"{}\" to \"{suggested}\"", object.name),
+                ),
+                &format!("/objects/{i}/name"),
+                &format!("/objects/{i}"),
+            ));
+        }
+        if !names.insert(&object.name) {
+            errors.push(locate(
+                refused(
+                    "scene.duplicate_name",
+                    format!("\"{}\" is used twice", object.name),
+                    "give each object and group its own name",
+                ),
+                &format!("/objects/{i}/name"),
+                &format!("/objects/{i}"),
+            ));
+        }
+    }
+    for (j, group) in scene.groups.iter().enumerate() {
+        if group.name.as_str().contains('.') {
+            let suggested = group.name.as_str().replace('.', "_");
+            errors.push(locate(
+                refused(
+                    "scene.dotted_name",
+                    format!(
+                        "group name \"{}\" must not contain a dot (dots are for strikes and kinds)",
+                        group.name
+                    ),
+                    &format!("rename \"{}\" to \"{suggested}\"", group.name),
+                ),
+                &format!("/groups/{j}/name"),
+                &format!("/groups/{j}"),
+            ));
+        }
+        if !names.insert(&group.name) {
+            errors.push(locate(
+                refused(
+                    "scene.duplicate_name",
+                    format!("\"{}\" is used twice", group.name),
+                    "give each object and group its own name",
+                ),
+                &format!("/groups/{j}/name"),
+                &format!("/groups/{j}"),
+            ));
+        }
+    }
+
+    let mut operators = engine_operators();
+    operators.extend(scene.film.operators.iter().cloned());
+
+    let mut ids = BTreeMap::new();
+    for (i, object) in scene.objects.iter().enumerate() {
+        let obj_path = format!("/objects/{i}");
+        if let Some(other) = ids.insert(object.id(), &object.name)
+            && *other != object.name
+        {
+            errors.push(locate(
+                refused(
+                    "scene.id_twice",
+                    format!("\"{other}\" and \"{}\" get the same number", object.name),
+                    "rename one of them",
+                ),
+                &format!("{obj_path}/name"),
+                &obj_path,
+            ));
+        }
+        if !scene.looks.contains_key(&object.look) {
+            errors.push(locate(
+                unknown("look", &object.look, scene.looks.keys()),
+                &format!("{obj_path}/look"),
+                &obj_path,
+            ));
+        }
+        if object.size.iter().any(|s| !s.is_finite() || *s <= 0.0) {
+            errors.push(locate(
+                refused(
+                    "scene.bad_size",
+                    format!(
+                        "object \"{}\" has non-positive or non-finite size {:?}",
+                        object.name, object.size
+                    ),
+                    "give each object positive full width, depth and height in metres",
+                ),
+                &format!("{obj_path}/size"),
+                &obj_path,
+            ));
+        }
+        if object.at.iter().any(|x| !x.is_finite()) || !object.yaw.is_finite() {
+            errors.push(locate(
+                refused(
+                    "scene.invalid_value",
+                    format!("object \"{}\" has a non-finite place or yaw", object.name),
+                    "write finite numbers for at and yaw",
+                ),
+                &format!("{obj_path}/at"),
+                &obj_path,
+            ));
+        }
+        if object.build == Build::Field && scene.film.distance.is_none() {
+            errors.push(locate(
+                refused(
+                    "scene.no_field",
+                    format!(
+                        "\"{}\" is a field, but the film has no distance function",
+                        object.name
+                    ),
+                    "name its file under \"film\": {\"distance\": \"field.slang\"}",
+                ),
+                &format!("{obj_path}/build"),
+                &obj_path,
+            ));
+        }
+        let locate_table_err = |err: Error, path: &str| -> Error {
+            if let Some(rel) = table_sources.get(&i) {
+                err.at(rel, 1)
+            } else {
+                locate(err, path, &obj_path)
+            }
+        };
+        if let Some((table, graph)) = object.pieces() {
+            let table_path = format!("{obj_path}/build/table");
+            let ops_path = format!("{obj_path}/build/operators");
+            for err in table.check_pieces() {
+                errors.push(locate_table_err(err, &table_path));
+            }
+            for err in graph.check(&operators, &table) {
+                if err.code == "operator.missing_attribute" && table_sources.contains_key(&i) {
+                    errors.push(locate_table_err(err, &table_path));
+                } else {
+                    errors.push(locate(err, &ops_path, &obj_path));
+                }
+            }
+        }
+        if let Some((table, graph)) = object.points() {
+            let table_path = format!("{obj_path}/build/table");
+            let ops_path = format!("{obj_path}/build/operators");
+            for err in table.check_points() {
+                errors.push(locate_table_err(err, &table_path));
+            }
+            for err in graph.check(&operators, &table) {
+                if err.code == "operator.missing_attribute" && table_sources.contains_key(&i) {
+                    errors.push(locate_table_err(err, &table_path));
+                } else {
+                    errors.push(locate(err, &ops_path, &obj_path));
+                }
+            }
+        }
+    }
+
+    let group_map: BTreeMap<&Name, &Group> = scene.groups.iter().map(|g| (&g.name, g)).collect();
+    for (j, group) in scene.groups.iter().enumerate() {
+        let grp_path = format!("/groups/{j}");
+        if let Some(scale) = group.scale
+            && (!scale.is_finite() || scale <= 0.0)
+        {
+            errors.push(locate(
+                refused(
+                    "scene.bad_scale",
+                    format!("group \"{}\" has invalid scale {scale}", group.name),
+                    "set scale to a positive number or omit it",
+                ),
+                &format!("{grp_path}/scale"),
+                &grp_path,
+            ));
+        }
+        for member in &group.members {
+            if !names.contains(member) {
+                errors.push(locate(
+                    unknown("object or group", member, names.iter().copied()),
+                    &format!("{grp_path}/members"),
+                    &grp_path,
+                ));
+            }
+        }
+        if group_has_cycle(&group.name, &group_map) {
+            errors.push(locate(
+                refused(
+                    "scene.group_cycle",
+                    format!(
+                        "group \"{}\" refers to itself through its members",
+                        group.name
+                    ),
+                    "remove the cyclic group reference",
+                ),
+                &format!("{grp_path}/members"),
+                &grp_path,
+            ));
+        }
+    }
+
+    for (name, track) in &scene.tracks {
+        if track.keys.is_empty() {
+            errors.push(locate(
+                refused(
+                    "scene.no_keys",
+                    format!("track \"{name}\" has no keys"),
+                    "give it at least one key with at and value",
+                ),
+                &format!("/tracks/{name}"),
+                "/tracks",
+            ));
+        }
+        for (k, key) in track.keys.iter().enumerate() {
+            if !key.value.is_finite() {
+                errors.push(locate(
+                    refused(
+                        "scene.invalid_value",
+                        format!("track \"{name}\" key {k} has non-finite value"),
+                        "write a finite number for value",
+                    ),
+                    &format!("/tracks/{name}/{k}"),
+                    &format!("/tracks/{name}"),
+                ));
+            }
+        }
+    }
+
+    if scene.shots.is_empty() {
+        errors.push(locate(
+            refused(
+                "scene.no_shots",
+                "scene has no shots".into(),
+                "add at least one shot with name, from, to and camera",
+            ),
+            "/shots",
+            "",
+        ));
+    }
+    let mut shot_names = BTreeSet::new();
+    for (s, shot) in scene.shots.iter().enumerate() {
+        let shot_path = format!("/shots/{s}");
+        if !shot_names.insert(&shot.name) {
+            errors.push(locate(
+                refused(
+                    "scene.duplicate_shot",
+                    format!("shot \"{}\" is defined twice", shot.name),
+                    "give each shot its own name",
+                ),
+                &format!("{shot_path}/name"),
+                &shot_path,
+            ));
+        }
+        if !shot.shutter.is_finite() || !(0.0..=1.0).contains(&shot.shutter) {
+            errors.push(locate(
+                refused(
+                    "scene.bad_shutter",
+                    format!(
+                        "shot \"{}\" has shutter {} outside 0..=1",
+                        shot.name, shot.shutter
+                    ),
+                    "set shutter between 0 and 1",
+                ),
+                &format!("{shot_path}/shutter"),
+                &shot_path,
+            ));
+        }
+        if shot.camera.is_empty() {
+            errors.push(locate(
+                refused(
+                    "scene.no_camera",
+                    format!("shot \"{}\" has no camera", shot.name),
+                    "give it at least one key with at, pos, target and vfov",
+                ),
+                &format!("{shot_path}/camera"),
+                &shot_path,
+            ));
+        }
+        for (k, key) in shot.camera.iter().enumerate() {
+            if let Some(msg) = check_camera(&key.camera) {
+                errors.push(locate(
+                    refused(
+                        "scene.bad_camera",
+                        format!("shot \"{}\" camera key {k}: {msg}", shot.name),
+                        "give finite pos != target (not straight up/down), vfov in (0, 180), focus > 0, aperture >= 0",
+                    ),
+                    &format!("{shot_path}/camera/{k}"),
+                    &format!("{shot_path}/camera"),
+                ));
+            }
+        }
+    }
+    errors
+}
+
+pub(crate) fn check_time(scene: &Scene, time: &FilmTime) -> Vec<Error> {
+    let mut errors = Vec::new();
+    let mut shot_spans: Vec<(Tick, Tick, &str)> = Vec::new();
+    for shot in &scene.shots {
+        let from = shot.from.resolve(&time.strikes);
+        let to = shot.to.resolve(&time.strikes);
+        if let Err(err) = &from {
+            errors.push(err.clone());
+        }
+        if let Err(err) = &to {
+            errors.push(err.clone());
+        }
+        if let (Ok(from), Ok(to)) = (from, to) {
+            if from >= to {
+                errors.push(refused(
+                    "scene.shot_order",
+                    format!(
+                        "shot \"{}\" starts at tick {} which is not before its end {}",
+                        shot.name, from.0, to.0
+                    ),
+                    "make shot.from strictly earlier than shot.to",
+                ));
+            } else {
+                shot_spans.push((from, to, shot.name.as_str()));
+            }
+        }
+        let mut prev_tick: Option<Tick> = None;
+        for key in &shot.camera {
+            match key.at.resolve(&time.strikes) {
+                Err(err) => errors.push(err),
+                Ok(tick) => {
+                    if let Some(prev) = prev_tick
+                        && tick <= prev
+                    {
+                        errors.push(refused(
+                            "scene.key_order",
+                            format!(
+                                "camera keys in shot \"{}\" are not strictly increasing (tick {} after {})",
+                                shot.name, tick.0, prev.0
+                            ),
+                            "order camera keys in strictly increasing time",
+                        ));
+                    }
+                    prev_tick = Some(tick);
+                }
+            }
+        }
+    }
+    for pair in shot_spans.windows(2) {
+        let (prev_from, prev_to, prev_name) = pair[0];
+        let (cur_from, _, cur_name) = pair[1];
+        if cur_from < prev_to {
+            errors.push(refused(
+                "scene.shot_overlap",
+                format!(
+                    "shot \"{cur_name}\" (from {}) overlaps or precedes \"{prev_name}\" ({}..{})",
+                    cur_from.0, prev_from.0, prev_to.0
+                ),
+                "order shots without overlap",
+            ));
+        }
+    }
+    for (name, track) in &scene.tracks {
+        let mut prev_tick: Option<Tick> = None;
+        for key in &track.keys {
+            match key.at.resolve(&time.strikes) {
+                Err(err) => errors.push(err),
+                Ok(tick) => {
+                    if let Some(prev) = prev_tick
+                        && tick <= prev
+                    {
+                        errors.push(refused(
+                            "scene.key_order",
+                            format!(
+                                "track \"{name}\" keys are not strictly increasing (tick {} after {})",
+                                tick.0, prev.0
+                            ),
+                            "order track keys in strictly increasing time",
+                        ));
+                    }
+                    prev_tick = Some(tick);
+                }
+            }
+        }
+    }
+    for object in &scene.objects {
+        let ops = match &object.build {
+            Build::Solid { operators, .. }
+            | Build::Pieces { operators, .. }
+            | Build::Points { operators, .. } => &operators.nodes,
+            Build::Plane | Build::Field => continue,
+        };
+        for node in ops {
+            for value in node.set.values() {
+                if let Value::Time(when) = value
+                    && let Err(err) = when.resolve(&time.strikes)
+                {
+                    errors.push(err);
+                }
+            }
+        }
+    }
+    errors
+}
+
+fn check_camera(cam: &Camera) -> Option<&'static str> {
+    if cam.pos.iter().any(|x| !x.is_finite()) || cam.target.iter().any(|x| !x.is_finite()) {
+        return Some("pos or target is not finite");
+    }
+    let dir = sub(cam.target, cam.pos);
+    let len2 = dot(dir, dir);
+    if len2 <= 1e-12 {
+        return Some("target equals pos");
+    }
+    let side = cross(dir, [0.0, 0.0, 1.0]);
+    if dot(side, side) <= 1e-12 * len2 {
+        return Some("camera looks straight up or down");
+    }
+    if !cam.vfov.is_finite() || cam.vfov <= 0.0 || cam.vfov >= 180.0 {
+        return Some("vfov must lie strictly between 0 and 180 degrees");
+    }
+    if !cam.focus.is_finite() || cam.focus <= 0.0 {
+        return Some("focus must be finite and above 0");
+    }
+    if !cam.aperture.is_finite() || cam.aperture < 0.0 {
+        return Some("aperture must be finite and at least 0");
+    }
+    if cam.shift.iter().any(|x| !x.is_finite()) {
+        return Some("shift must be finite");
+    }
+    None
+}
+
+fn group_has_cycle(start: &Name, groups: &BTreeMap<&Name, &Group>) -> bool {
+    let mut stack = vec![start];
+    let mut seen = BTreeSet::new();
+    while let Some(cur) = stack.pop() {
+        if let Some(group) = groups.get(cur) {
+            for member in &group.members {
+                if member == start {
+                    return true;
+                }
+                if groups.contains_key(member) && seen.insert(member) {
+                    stack.push(member);
+                }
+            }
+        }
+    }
+    false
+}

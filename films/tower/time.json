@@ -1,0 +1,16 @@
+{
+  "rate": [
+    24,
+    1
+  ],
+  "end": 240000,
+  "strikes": {
+    "tower.hit": 192000,
+    "tower.strike_1_plinth_base": 52000,
+    "tower.strike_2_lower_shaft": 84000,
+    "tower.strike_3_mid_shaft": 114000,
+    "tower.strike_4_upper_shaft": 142000,
+    "tower.strike_5_corbel_eaves": 168000,
+    "tower.strike_6_spire_crown": 192000
+  }
+}
