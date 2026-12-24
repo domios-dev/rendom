@@ -70,7 +70,7 @@ pub fn atomic_write_observed(
         file.sync_all()?;
         // Drop handle before rename (required on Windows).
         drop(file);
-        fs::rename(&tmp_path, target)?;
+        rename_replacing(&tmp_path, target)?;
         Ok(())
     })();
 
@@ -83,4 +83,22 @@ pub fn atomic_write_observed(
     }
 
     Ok(())
+}
+
+fn rename_replacing(from: &Path, to: &Path) -> Result<(), std::io::Error> {
+    let mut attempt = 0u32;
+    loop {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if cfg!(windows)
+                    && err.kind() == std::io::ErrorKind::PermissionDenied
+                    && attempt < 5 =>
+            {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }

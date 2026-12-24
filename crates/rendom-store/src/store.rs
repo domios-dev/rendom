@@ -1,12 +1,13 @@
 use crate::atomic::{AtomicWriteObserver, atomic_write, atomic_write_observed};
 use crate::error::{ExitCode, StoreError, VariantConflict};
+use crate::lock::{DEFAULT_LOCK_TIMEOUT, lock_exclusive, lock_shared_if_exists};
 use crate::path::{FieldChange, add_item, diff_scenes, get_path, remove_item, set_path};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// One failure reported by a pre-write check hook (e.g. layout or scale rules).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -181,6 +182,7 @@ pub struct Variant {
 pub struct SceneStore {
     path: PathBuf,
     history_dir: PathBuf,
+    lock_timeout: Duration,
 }
 
 impl SceneStore {
@@ -193,7 +195,28 @@ impl SceneStore {
             .unwrap_or("scene");
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
         let history_dir = parent.join(format!(".{stem}.history"));
-        Self { path, history_dir }
+        Self {
+            path,
+            history_dir,
+            lock_timeout: DEFAULT_LOCK_TIMEOUT,
+        }
+    }
+
+    /// Configure the upper bound for waiting on another writer's OS file lock
+    /// before failing with `scene.busy`.
+    pub fn with_lock_timeout(mut self, timeout: Duration) -> Self {
+        self.lock_timeout = timeout;
+        self
+    }
+
+    /// Configured lock wait timeout.
+    pub fn lock_timeout(&self) -> Duration {
+        self.lock_timeout
+    }
+
+    /// Path to the OS lock file guarding reads, recovery, and commits for this scene.
+    pub fn lock_path(&self) -> PathBuf {
+        self.history_dir.join("lock")
     }
 
     /// Path to the canonical scene JSON file.
@@ -249,6 +272,7 @@ impl SceneStore {
         let store = Self::open(path);
         fs::create_dir_all(&store.history_dir)
             .map_err(|e| StoreError::io("create history directory", e))?;
+        let _guard = lock_exclusive(&store.lock_path(), &store.path, store.lock_timeout)?;
 
         let bytes = serialize_scene(&initial_scene)?;
         let hash = sha256_hex(&bytes);
@@ -268,65 +292,46 @@ impl SceneStore {
 
     /// Current revision number and scene document.
     pub fn load(&self) -> Result<(u64, Value), StoreError> {
-        self.reconcile_pending()?;
-        let bytes = self.read_scene_bytes()?;
-        let scene: Value = serde_json::from_slice(&bytes)
-            .map_err(|e| StoreError::invalid_json("scene file", e))?;
-        let log = self.read_log_raw()?;
-        let rev = log.last().map(|e| e.rev).unwrap_or(0);
-        Ok((rev, scene))
+        self.with_read_lock(|| self.load_unlocked())
     }
 
     /// Current revision number.
     pub fn rev(&self) -> Result<u64, StoreError> {
-        self.reconcile_pending()?;
-        if !self.path.exists() {
-            return Err(StoreError::not_found(&self.path));
-        }
-        let log = self.read_log_raw()?;
-        Ok(log.last().map(|e| e.rev).unwrap_or(0))
+        self.with_read_lock(|| self.rev_unlocked())
     }
 
     /// Load the exact scene snapshot at `rev`.
     pub fn at(&self, rev: u64) -> Result<Value, StoreError> {
-        self.reconcile_pending()?;
-        let log = self.read_log_raw()?;
-        if !log.iter().any(|e| e.rev == rev) {
-            return Err(StoreError::no_revision(rev, &last_ten_revs(&log)));
-        }
-        let snap = self.snapshot_path(rev);
-        if !snap.exists() {
-            return Err(StoreError::no_revision(rev, &last_ten_revs(&log)));
-        }
-        let bytes = fs::read(&snap).map_err(|e| StoreError::io("read revision snapshot", e))?;
-        serde_json::from_slice(&bytes)
-            .map_err(|e| StoreError::invalid_json(&format!("revision {rev}"), e))
+        self.with_read_lock(|| self.at_unlocked(rev))
     }
 
     /// Return the full revision log in chronological order.
     pub fn log(&self) -> Result<Vec<LogEntry>, StoreError> {
-        self.reconcile_pending()?;
-        if !self.path.exists() {
-            return Err(StoreError::not_found(&self.path));
-        }
-        self.read_log_raw()
+        self.with_read_lock(|| {
+            if !self.path.exists() {
+                return Err(StoreError::not_found(&self.path));
+            }
+            self.read_log_raw()
+        })
     }
 
     /// Diff two revisions, returning both structured changes and human-readable words.
     pub fn diff(&self, rev_a: u64, rev_b: u64) -> Result<DiffResult, StoreError> {
-        let a = self.at(rev_a)?;
-        let b = self.at(rev_b)?;
-        let changed = diff_scenes(&a, &b);
-        let words = if changed.is_empty() {
-            vec![format!("no changes between rev {rev_a} and rev {rev_b}")]
-        } else {
-            changed.iter().map(FieldChange::in_words).collect()
-        };
-        Ok(DiffResult {
-            from_rev: rev_a,
-            to_rev: rev_b,
-            changed,
-            words,
+        self.with_read_lock(|| {
+            let a = self.at_unlocked(rev_a)?;
+            let b = self.at_unlocked(rev_b)?;
+            let changed = diff_scenes(&a, &b);
+            let words = if changed.is_empty() {
+                vec![format!("no changes between rev {rev_a} and rev {rev_b}")]
+            } else {
+                changed.iter().map(FieldChange::in_words).collect()
+            };
+            Ok(DiffResult {
+                from_rev: rev_a,
+                to_rev: rev_b,
+                changed,
+                words,
+            })
         })
     }
 
@@ -404,34 +409,42 @@ impl SceneStore {
         hook: &dyn SceneHook,
         observer: Option<&dyn AtomicWriteObserver>,
     ) -> Result<MutationResult, StoreError> {
-        self.reconcile_pending()?;
-        let (current_rev, before) = self.load()?;
-        if let Some(expected) = options.expect_rev
-            && expected != current_rev {
+        let work = || {
+            let (current_rev, before) = self.load_unlocked()?;
+            if let Some(expected) = options.expect_rev
+                && expected != current_rev
+            {
                 return Err(StoreError::rev_conflict(expected, current_rev));
             }
 
-        let mut after = before.clone();
-        for op in ops {
-            match op {
-                SceneOp::Set { path, value } => set_path(&mut after, path, value.clone())?,
-                SceneOp::Add { collection, item } => {
-                    let _ = add_item(&mut after, collection, item.clone())?;
+            let mut after = before.clone();
+            for op in ops {
+                match op {
+                    SceneOp::Set { path, value } => set_path(&mut after, path, value.clone())?,
+                    SceneOp::Add { collection, item } => {
+                        let _ = add_item(&mut after, collection, item.clone())?;
+                    }
+                    SceneOp::Rm { name } => remove_item(&mut after, name)?,
                 }
-                SceneOp::Rm { name } => remove_item(&mut after, name)?,
             }
-        }
 
-        self.finalize_mutation(
-            current_rev,
-            &before,
-            &after,
-            op_name,
-            None,
-            options,
-            hook,
-            observer,
-        )
+            self.finalize_mutation(
+                current_rev,
+                &before,
+                &after,
+                op_name,
+                None,
+                options,
+                hook,
+                observer,
+            )
+        };
+
+        if options.dry_run {
+            self.with_read_lock(work)
+        } else {
+            self.with_write_lock(work)
+        }
     }
 
     /// Restore the exact content of `target_rev` (or `current_rev - 1` when `None`)
@@ -442,35 +455,43 @@ impl SceneStore {
         options: &MutateOptions,
         hook: &dyn SceneHook,
     ) -> Result<MutationResult, StoreError> {
-        self.reconcile_pending()?;
-        let (current_rev, before) = self.load()?;
-        if let Some(expected) = options.expect_rev
-            && expected != current_rev {
+        let work = || {
+            let (current_rev, before) = self.load_unlocked()?;
+            if let Some(expected) = options.expect_rev
+                && expected != current_rev
+            {
                 return Err(StoreError::rev_conflict(expected, current_rev));
             }
 
-        let log = self.read_log_raw()?;
-        let target = match target_rev {
-            Some(r) => r,
-            None => {
-                if current_rev <= 1 {
-                    return Err(StoreError::no_revision(0, &last_ten_revs(&log)));
+            let log = self.read_log_raw()?;
+            let target = match target_rev {
+                Some(r) => r,
+                None => {
+                    if current_rev <= 1 {
+                        return Err(StoreError::no_revision(0, &last_ten_revs(&log)));
+                    }
+                    current_rev - 1
                 }
-                current_rev - 1
-            }
+            };
+
+            let restored = self.at_unlocked(target)?;
+            self.finalize_mutation(
+                current_rev,
+                &before,
+                &restored,
+                "undo",
+                Some(target),
+                options,
+                hook,
+                None,
+            )
         };
 
-        let restored = self.at(target)?;
-        self.finalize_mutation(
-            current_rev,
-            &before,
-            &restored,
-            "undo",
-            Some(target),
-            options,
-            hook,
-            None,
-        )
+        if options.dry_run {
+            self.with_read_lock(work)
+        } else {
+            self.with_write_lock(work)
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -484,88 +505,71 @@ impl SceneStore {
         pairs: &[(&str, Value)],
     ) -> Result<Variant, StoreError> {
         validate_variant_name(name)?;
-        self.reconcile_pending()?;
-        let (base_rev, scene) = self.load()?;
+        self.with_write_lock(|| {
+            let (base_rev, scene) = self.load_unlocked()?;
 
-        let mut candidate = scene.clone();
-        let mut differs = Vec::new();
-        for (path, to) in pairs {
-            let from = get_path(&scene, path)?.unwrap_or(Value::Null);
-            set_path(&mut candidate, path, to.clone())?;
-            if from != *to {
-                // Keep latest value if same path appears twice in `pairs`.
-                if let Some(existing) = differs.iter_mut().find(|d: &&mut VariantDiff| d.what == *path) {
-                    existing.to = to.clone();
-                } else {
-                    differs.push(VariantDiff {
-                        what: (*path).to_string(),
-                        from,
-                        to: to.clone(),
-                    });
+            let mut candidate = scene.clone();
+            let mut differs = Vec::new();
+            for (path, to) in pairs {
+                let from = get_path(&scene, path)?.unwrap_or(Value::Null);
+                set_path(&mut candidate, path, to.clone())?;
+                if from != *to {
+                    // Keep latest value if same path appears twice in `pairs`.
+                    if let Some(existing) =
+                        differs.iter_mut().find(|d: &&mut VariantDiff| d.what == *path)
+                    {
+                        existing.to = to.clone();
+                    } else {
+                        differs.push(VariantDiff {
+                            what: (*path).to_string(),
+                            from,
+                            to: to.clone(),
+                        });
+                    }
                 }
             }
-        }
 
-        let variant = Variant {
-            name: name.to_string(),
-            base_rev,
-            differs,
-        };
+            let variant = Variant {
+                name: name.to_string(),
+                base_rev,
+                differs,
+            };
 
-        let vpath = self.variant_path(name);
-        if vpath.exists() {
-            let existing = self.variant_get(name)?;
-            if existing.differs == variant.differs && existing.base_rev == variant.base_rev {
-                return Ok(existing);
+            let vpath = self.variant_path(name);
+            if vpath.exists() {
+                let existing = self.variant_get_unlocked(name)?;
+                if existing.differs == variant.differs && existing.base_rev == variant.base_rev {
+                    return Ok(existing);
+                }
+                return Err(StoreError::variant_exists(name));
             }
-            return Err(StoreError::variant_exists(name));
-        }
 
-        let bytes = serde_json::to_vec_pretty(&variant)
-            .map_err(|e| StoreError::invalid_json("serialize variant", e))?;
-        atomic_write(&vpath, &bytes)?;
-        Ok(variant)
+            let bytes = serde_json::to_vec_pretty(&variant)
+                .map_err(|e| StoreError::invalid_json("serialize variant", e))?;
+            atomic_write(&vpath, &bytes)?;
+            Ok(variant)
+        })
     }
 
     /// Read a variant definition (only its differences and `base_rev`).
     pub fn variant_get(&self, name: &str) -> Result<Variant, StoreError> {
-        let vpath = self.variant_path(name);
-        if !vpath.exists() {
-            return Err(StoreError::variant_not_found(name, &self.variant_list()?));
-        }
-        let bytes = fs::read(&vpath).map_err(|e| StoreError::io("read variant", e))?;
-        serde_json::from_slice(&bytes)
-            .map_err(|e| StoreError::invalid_json(&format!("variant '{name}'"), e))
+        self.with_read_lock(|| self.variant_get_unlocked(name))
     }
 
     /// List all stored variant names in alphabetical order.
     pub fn variant_list(&self) -> Result<Vec<String>, StoreError> {
-        let dir = self.variants_dir();
-        if !dir.exists() {
-            return Ok(Vec::new());
-        }
-        let mut names = Vec::new();
-        for entry in fs::read_dir(&dir).map_err(|e| StoreError::io("list variants", e))? {
-            let entry = entry.map_err(|e| StoreError::io("read variant entry", e))?;
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("json")
-                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-                    && !stem.starts_with('.') {
-                        names.push(stem.to_string());
-                    }
-        }
-        names.sort();
-        Ok(names)
+        self.with_read_lock(|| self.variant_list_unlocked())
     }
 
     /// Materialize a variant on top of the current scene in memory without writing.
     /// Fails with `variant.conflict` (with both values) if the scene changed in any key
     /// touched by the variant.
     pub fn variant_preview(&self, name: &str) -> Result<Value, StoreError> {
-        self.reconcile_pending()?;
-        let (_, scene) = self.load()?;
-        let variant = self.variant_get(name)?;
-        apply_variant_to_value(&scene, &variant)
+        self.with_read_lock(|| {
+            let (_, scene) = self.load_unlocked()?;
+            let variant = self.variant_get_unlocked(name)?;
+            apply_variant_to_value(&scene, &variant)
+        })
     }
 
     /// Commit a variant into the scene as a single revision.
@@ -577,45 +581,152 @@ impl SceneStore {
         options: &MutateOptions,
         hook: &dyn SceneHook,
     ) -> Result<MutationResult, StoreError> {
-        self.reconcile_pending()?;
-        let (current_rev, before) = self.load()?;
-        if let Some(expected) = options.expect_rev
-            && expected != current_rev {
+        let work = || {
+            let (current_rev, before) = self.load_unlocked()?;
+            if let Some(expected) = options.expect_rev
+                && expected != current_rev
+            {
                 return Err(StoreError::rev_conflict(expected, current_rev));
             }
-        let variant = self.variant_get(name)?;
-        let after = apply_variant_to_value(&before, &variant)?;
+            let variant = self.variant_get_unlocked(name)?;
+            let after = apply_variant_to_value(&before, &variant)?;
 
-        let result = self.finalize_mutation(
-            current_rev,
-            &before,
-            &after,
-            &format!("variant keep {name}"),
-            None,
-            options,
-            hook,
-            None,
-        )?;
+            let result = self.finalize_mutation(
+                current_rev,
+                &before,
+                &after,
+                &format!("variant keep {name}"),
+                None,
+                options,
+                hook,
+                None,
+            )?;
 
-        if !options.dry_run {
-            let _ = fs::remove_file(self.variant_path(name));
+            if !options.dry_run {
+                let _ = fs::remove_file(self.variant_path(name));
+            }
+
+            Ok(result)
+        };
+
+        if options.dry_run {
+            self.with_read_lock(work)
+        } else {
+            self.with_write_lock(work)
         }
-
-        Ok(result)
     }
 
     /// Drop a variant without changing the scene.
     pub fn variant_rm(&self, name: &str) -> Result<(), StoreError> {
-        let vpath = self.variant_path(name);
-        if !vpath.exists() {
-            return Err(StoreError::variant_not_found(name, &self.variant_list()?));
-        }
-        fs::remove_file(&vpath).map_err(|e| StoreError::io("remove variant", e))
+        self.with_write_lock(|| {
+            let vpath = self.variant_path(name);
+            if !vpath.exists() {
+                return Err(StoreError::variant_not_found(
+                    name,
+                    &self.variant_list_unlocked()?,
+                ));
+            }
+            fs::remove_file(&vpath).map_err(|e| StoreError::io("remove variant", e))
+        })
     }
 
     // -----------------------------------------------------------------------
-    // Internal commit & crash recovery
+    // Internal lock coordination, unlocked reads, commit & crash recovery
     // -----------------------------------------------------------------------
+
+    /// Execute a read-only operation under a shared OS lock. If a previous writer
+    /// crashed leaving `pending.json`, upgrades to an exclusive lock to reconcile
+    /// recovery safely before reading.
+    fn with_read_lock<T>(
+        &self,
+        f: impl FnOnce() -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let shared = lock_shared_if_exists(&self.lock_path(), &self.path, self.lock_timeout)?;
+        if self.pending_path().exists() {
+            drop(shared);
+            let _exclusive = lock_exclusive(&self.lock_path(), &self.path, self.lock_timeout)?;
+            self.reconcile_pending_unlocked()?;
+            return f();
+        }
+        let result = f();
+        drop(shared);
+        result
+    }
+
+    /// Execute a mutating operation (recovery + read + check + commit) as one unit
+    /// under an exclusive OS lock belonging to the scene file.
+    fn with_write_lock<T>(
+        &self,
+        f: impl FnOnce() -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let _exclusive = lock_exclusive(&self.lock_path(), &self.path, self.lock_timeout)?;
+        self.reconcile_pending_unlocked()?;
+        f()
+    }
+
+    fn load_unlocked(&self) -> Result<(u64, Value), StoreError> {
+        let bytes = self.read_scene_bytes()?;
+        let scene: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| StoreError::invalid_json("scene file", e))?;
+        let log = self.read_log_raw()?;
+        let rev = log.last().map(|e| e.rev).unwrap_or(0);
+        Ok((rev, scene))
+    }
+
+    fn rev_unlocked(&self) -> Result<u64, StoreError> {
+        if !self.path.exists() {
+            return Err(StoreError::not_found(&self.path));
+        }
+        let log = self.read_log_raw()?;
+        Ok(log.last().map(|e| e.rev).unwrap_or(0))
+    }
+
+    fn at_unlocked(&self, rev: u64) -> Result<Value, StoreError> {
+        let log = self.read_log_raw()?;
+        if !log.iter().any(|e| e.rev == rev) {
+            return Err(StoreError::no_revision(rev, &last_ten_revs(&log)));
+        }
+        let snap = self.snapshot_path(rev);
+        if !snap.exists() {
+            return Err(StoreError::no_revision(rev, &last_ten_revs(&log)));
+        }
+        let bytes = fs::read(&snap).map_err(|e| StoreError::io("read revision snapshot", e))?;
+        serde_json::from_slice(&bytes)
+            .map_err(|e| StoreError::invalid_json(&format!("revision {rev}"), e))
+    }
+
+    fn variant_get_unlocked(&self, name: &str) -> Result<Variant, StoreError> {
+        let vpath = self.variant_path(name);
+        if !vpath.exists() {
+            return Err(StoreError::variant_not_found(
+                name,
+                &self.variant_list_unlocked()?,
+            ));
+        }
+        let bytes = fs::read(&vpath).map_err(|e| StoreError::io("read variant", e))?;
+        serde_json::from_slice(&bytes)
+            .map_err(|e| StoreError::invalid_json(&format!("variant '{name}'"), e))
+    }
+
+    fn variant_list_unlocked(&self) -> Result<Vec<String>, StoreError> {
+        let dir = self.variants_dir();
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&dir).map_err(|e| StoreError::io("list variants", e))? {
+            let entry = entry.map_err(|e| StoreError::io("read variant entry", e))?;
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("json")
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                && !stem.starts_with('.')
+            {
+                names.push(stem.to_string());
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn finalize_mutation(
@@ -727,7 +838,8 @@ impl SceneStore {
     }
 
     /// Reconcile an interrupted commit if `pending.json` was left behind by a killed writer.
-    fn reconcile_pending(&self) -> Result<(), StoreError> {
+    /// Caller MUST hold the exclusive OS lock on `self.lock_path()`.
+    fn reconcile_pending_unlocked(&self) -> Result<(), StoreError> {
         let pending_path = self.pending_path();
         if !pending_path.exists() {
             return Ok(());

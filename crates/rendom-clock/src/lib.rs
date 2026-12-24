@@ -6,8 +6,12 @@
 //! Uses `Tick`, `FrameRate`, `Strikes`, `FilmTime`, `Name`, and `Error` from `rendom-core`.
 
 mod clock;
+mod lock;
 mod model;
 mod voice;
+
+pub use clock::ClockStore;
+pub use lock::DEFAULT_LOCK_TIMEOUT;
 
 pub use model::{
     CLOCK_SCHEMA, Clash, Clock, ClockLine, DEFAULT_PREROLL_TICKS, FixedStrikeNotice, LineShift,
