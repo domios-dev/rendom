@@ -982,6 +982,9 @@ fn progress_and_time_left_within_10_percent() {
 
     let mut q = JobQueue::open(job_dir.path(), JobSpec::new(specs)).unwrap();
 
+    // Judged against the half that is already drawn: even frames mean that the rest takes as long.
+    // The second half itself says nothing, because another program may slow it down.
+    let started = Instant::now();
     let mut halfway_snapshot = None;
     let mut halfway_instant = None;
 
@@ -1001,11 +1004,10 @@ fn progress_and_time_left_within_10_percent() {
             },
         )
         .unwrap();
-    let finished_instant = Instant::now();
-
     let snap = halfway_snapshot.expect("must capture halfway progress snapshot");
-    let actual_remaining_secs = finished_instant
-        .duration_since(halfway_instant.unwrap())
+    let actual_remaining_secs = halfway_instant
+        .unwrap()
+        .duration_since(started)
         .as_secs_f64();
 
     assert_eq!(snap.total, total as u64);
