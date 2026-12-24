@@ -1,0 +1,16 @@
+[package]
+name = "rendom-motion"
+description = "Operators that move pieces and points, their graph as data, and plain CPU versions."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+rendom-core = { path = "../rendom-core" }
+bytemuck = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"

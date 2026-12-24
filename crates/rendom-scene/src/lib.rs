@@ -1,0 +1,12 @@
+//! What a film consists of, as plain places, and its state at one moment.
+//!
+//! The scene knows nothing of the graphics card, of picture sizes, samples or files. It does
+//! not depend on `rendom-render`, so nothing here can ask how well a frame is to be drawn.
+
+pub mod scene;
+pub mod state;
+
+pub use scene::{
+    Build, CameraKey, Ease, Film, Group, Look, Object, SCHEMA, Scene, Shot, Track, TrackKey,
+};
+pub use state::{FrameState, ObjectState, WorldBox, state_at};

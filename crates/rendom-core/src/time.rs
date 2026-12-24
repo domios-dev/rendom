@@ -211,3 +211,20 @@ impl From<When> for Written {
         }
     }
 }
+
+impl FrameRate {
+    /// How long the shutter is open in a frame. `share` runs from 0 (no blur) to 1.
+    pub fn shutter(self, frame: i64, share: f32) -> Tick {
+        let frame_length = self.frame_to_tick(frame + 1) - self.frame_to_tick(frame);
+        Tick((frame_length.0 as f64 * f64::from(share)).round() as i64)
+    }
+}
+
+/// The moment of a sample of a picture. The shutter opens at `open`, the start of the frame;
+/// sample 0 is that very moment, and all others lie before `open + length`.
+///
+/// The moment does not depend on the number of samples, so a draft uses the first samples of
+/// the final. The spacing is the radical inverse in base 2.
+pub fn sample_tick(open: Tick, length: Tick, sample: u32) -> Tick {
+    Tick(open.0 + ((i128::from(length.0) * i128::from(sample.reverse_bits())) >> 32) as i64)
+}

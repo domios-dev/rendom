@@ -1,0 +1,91 @@
+//! How well a frame is drawn (`docs/AGENT_WORKFLOW.md`, section 10). Everything else is the scene.
+//!
+//! This is the only file that knows the words draft, look and final.
+
+use rendom_core::{Error, Failure, Name};
+use rendom_scene::Scene;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+/// Format and compression of the picture file. Compression never loses anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileFormat {
+    /// 8 bit PNG, sRGB, packed quickly.
+    Png8Fast,
+    /// 16 bit PNG, sRGB, packed small.
+    Png16Small,
+    /// EXR with all layers, colour in half floats, linear.
+    Exr,
+}
+
+/// The five things that may differ between a draft and the final, and no others.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Quality {
+    /// Width and height in pixels, in the shape of the scene's frame.
+    pub size: [u32; 2],
+    /// Samples for each pixel. Each one has its own moment in the shutter and its own place on
+    /// the lens, and sample 5 is the same one at any count.
+    pub samples: u32,
+    /// Passes drawn at half size and brought up again, by name.
+    pub half_size: BTreeSet<Name>,
+    /// Taking noise out of the finished sum of samples, by the one method the look crate offers.
+    pub denoise: bool,
+    /// How the file is written.
+    pub file: FileFormat,
+}
+
+impl Quality {
+    /// The named settings of the command line: `draft`, `look` and `final`. The sample counts
+    /// are first values, to be set by the tower proof.
+    pub fn named(name: &str) -> Result<Self, Error> {
+        let (size, samples, file) = match name {
+            "draft" => ([540, 960], 8, FileFormat::Png8Fast),
+            "look" => ([1080, 1920], 64, FileFormat::Png16Small),
+            "final" => ([1080, 1920], 64, FileFormat::Png16Small),
+            _ => {
+                return Err(Error::new(
+                    Failure::Usage,
+                    "quality.unknown",
+                    format!("no quality \"{name}\""),
+                    "use draft, look or final",
+                ));
+            }
+        };
+        Ok(Self {
+            size,
+            samples,
+            half_size: BTreeSet::new(),
+            denoise: false,
+            file,
+        })
+    }
+
+    /// Everything that does not fit the scene.
+    pub fn check(&self, scene: &Scene) -> Vec<Error> {
+        let mut errors = Vec::new();
+        let [width, height] = self.size.map(u64::from);
+        let [across, down] = scene.frame.map(u64::from);
+        if width == 0 || height == 0 || width * down != height * across {
+            errors.push(Error::new(
+                Failure::Refused,
+                "quality.wrong_shape",
+                format!("{width}x{height} has not the shape {across}:{down} of the scene"),
+                format!(
+                    "use {}x{} or a multiple of the same shape",
+                    scene.frame[0], scene.frame[1]
+                ),
+            ));
+        }
+        if self.samples == 0 {
+            errors.push(Error::new(
+                Failure::Refused,
+                "quality.no_samples",
+                "0 samples give no picture",
+                "use 1 or more",
+            ));
+        }
+        errors
+    }
+}

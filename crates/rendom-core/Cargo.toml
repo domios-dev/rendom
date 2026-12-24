@@ -1,6 +1,6 @@
 [package]
 name = "rendom-core"
-description = "The words all crates share: names, ticks, strikes, errors, and later pieces, hits and random numbers."
+description = "The words all crates share: names, ticks, strikes, errors, attributes, pieces, hits and random numbers."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,4 +9,6 @@ repository.workspace = true
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
+bytemuck = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
