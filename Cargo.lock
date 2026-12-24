@@ -19,6 +19,10 @@ name = "rendom-image"
 version = "0.1.0"
 
 [[package]]
+name = "rendom-jobs"
+version = "0.1.0"
+
+[[package]]
 name = "rendom-output"
 version = "0.1.0"
 

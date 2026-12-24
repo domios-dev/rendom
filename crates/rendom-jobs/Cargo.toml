@@ -1,0 +1,10 @@
+[package]
+name = "rendom-jobs"
+description = "A queue of frames for several processes that survives crashes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
