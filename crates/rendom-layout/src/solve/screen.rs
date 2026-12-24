@@ -273,6 +273,8 @@ pub(crate) fn solve_object_phase3(
         let (tlo, thi) = bounds_of!(r);
         c[1] = 0.5 * (tlo[1] + thi[1]);
     }
+    let [aside_x, aside_y] = o.aside.unwrap_or_default();
+    c[1] += aside_y;
 
     if let Some(ref screen) = o.screen {
         let tick = screen.at.resolve(strikes)?;
@@ -285,6 +287,7 @@ pub(crate) fn solve_object_phase3(
         c[0] = 0.5 * (tlo[0] + thi[0]);
     }
 
+    c[0] += aside_x;
     if let Some(&dx) = x_shifts.get(name) {
         c[0] += dx;
     }

@@ -99,6 +99,16 @@ pub(crate) fn validate_object_relations(
             format!("give a finite number in metres for {name}.gap"),
         ));
     }
+    if let Some(aside) = o.aside
+        && aside.iter().any(|v| !v.is_finite())
+    {
+        errors.push(Error::new(
+            Failure::Refused,
+            "place.invalid",
+            format!("{name}: aside is not finite"),
+            format!("give two finite numbers in metres for {name}.aside"),
+        ));
+    }
     if !o.yaw.is_finite() {
         errors.push(Error::new(
             Failure::Refused,
@@ -526,6 +536,10 @@ pub(crate) fn solve_object_phase1(
         }
     }
 
+    if let Some([x, y]) = o.aside {
+        c[0] += x;
+        c[1] += y;
+    }
     if let Some(&dx) = x_shifts.get(name) {
         c[0] += dx;
     }
