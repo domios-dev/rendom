@@ -8,7 +8,6 @@ use rendom_core::{Envelope, Error, Failure};
 use rendom_render::Quality;
 
 /// How a command writes its answer to standard output.
-#[allow(dead_code)]
 pub enum Output {
     /// One JSON envelope on stdout (all operational commands, and guide/help with `--json`).
     Json(Envelope),
@@ -17,7 +16,6 @@ pub enum Output {
 }
 
 /// Entry point of a command.
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub enum Action {
     /// Operational command: receives arguments after `Command::path` and returns one JSON envelope.
@@ -28,7 +26,6 @@ pub enum Action {
 }
 
 /// One positional argument or `--flag` of a command.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Arg {
     /// Flag name (`"--scene"`) or positional placeholder (`"<topic>"`).
@@ -46,7 +43,6 @@ pub struct Arg {
 }
 
 /// One runnable example for `rendom help <command>` and the guide test.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Example {
     /// Full command line starting with `rendom `.
@@ -58,7 +54,6 @@ pub struct Example {
 }
 
 /// One error a command can return.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ErrorDoc {
     /// Dotted lowercase error code (e.g. `"scene.missing"`).
@@ -70,7 +65,6 @@ pub struct ErrorDoc {
 }
 
 /// One registered CLI command.
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub struct Command {
     /// Command words after `rendom`, e.g. `&["frame"]` or `&["scene", "show"]`.
@@ -140,7 +134,7 @@ const FRAME_ARGS: &[Arg] = &[
         required: false,
         unit: "quality preset name",
         default: Quality::DEFAULT,
-        about: "Render quality preset (resolution, samples, file format).",
+        about: "Render quality preset (run `rendom guide list qualities`).",
     },
     Arg {
         name: "--out",
@@ -223,23 +217,169 @@ const FRAME_ERRORS: &[ErrorDoc] = &[
     },
 ];
 
-/// Built-in commands outside `commands/` (`frame` now; `guide` and `help` are added next).
-const CORE_COMMANDS: &[Command] = &[Command {
-    path: &["frame"],
-    topic: "looking",
-    summary: "Render one checked frame from a scene and write a PNG or EXR file.",
-    usage: "rendom frame --scene FILE --at 20f|1.5|box.hit+0.2 [--time FILE] [--quality NAME] [--out FILE]",
-    args: FRAME_ARGS,
-    example: Example {
-        command: "rendom frame --scene tests/fixtures/first/scene.json --at 22f --out out/first.png",
-        needs_gpu: true,
-        expect: "JSON envelope with ok=true, data.file, data.frame=22, data.size, data.passes, and data.check.verdict=\"pass\".",
+const GUIDE_ARGS: &[Arg] = &[
+    Arg {
+        name: "[topic]",
+        value: "",
+        required: false,
+        unit: "topic name",
+        default: "overview",
+        about: "Topic to read (start, scene, sizes, places, camera, time, motions, materials, shaders, looking, rendering, errors).",
     },
-    errors: FRAME_ERRORS,
-    next: "Inspect the rendered image at data.file, or render another moment with --at.",
-    needs_gpu: true,
-    run: Action::Json(run_frame),
-}];
+    Arg {
+        name: "--json",
+        value: "",
+        required: false,
+        unit: "switch",
+        default: "off (plain text)",
+        about: "Return one JSON envelope on stdout instead of plain text.",
+    },
+];
+
+const GUIDE_ERRORS: &[ErrorDoc] = &[
+    ErrorDoc {
+        code: "cli.usage",
+        failure: Failure::Usage,
+        when: "Unknown flag or more than one topic argument.",
+    },
+    ErrorDoc {
+        code: "cli.unknown_topic",
+        failure: Failure::NotFound,
+        when: "Topic name does not exist; answer suggests the nearest topic names.",
+    },
+];
+
+const GUIDE_LIST_ARGS: &[Arg] = &[
+    Arg {
+        name: "[kind]",
+        value: "",
+        required: false,
+        unit: "list kind name",
+        default: "all list kinds",
+        about: "What to list from code: commands, operators, materials, classes, qualities, or errors.",
+    },
+    Arg {
+        name: "--json",
+        value: "",
+        required: false,
+        unit: "switch",
+        default: "off (plain text)",
+        about: "Return one JSON envelope on stdout instead of plain text.",
+    },
+];
+
+const GUIDE_LIST_ERRORS: &[ErrorDoc] = &[
+    ErrorDoc {
+        code: "cli.usage",
+        failure: Failure::Usage,
+        when: "Unknown flag or more than one list kind argument.",
+    },
+    ErrorDoc {
+        code: "cli.unknown_list",
+        failure: Failure::NotFound,
+        when: "List kind does not exist; answer suggests the nearest list kinds.",
+    },
+];
+
+const HELP_ARGS: &[Arg] = &[
+    Arg {
+        name: "[command]",
+        value: "",
+        required: false,
+        unit: "command name (one or more words)",
+        default: "all commands",
+        about: "Command to inspect (for example `frame` or `guide list`).",
+    },
+    Arg {
+        name: "--json",
+        value: "",
+        required: false,
+        unit: "switch",
+        default: "off (plain text)",
+        about: "Return one JSON envelope on stdout instead of plain text.",
+    },
+];
+
+const HELP_ERRORS: &[ErrorDoc] = &[
+    ErrorDoc {
+        code: "cli.usage",
+        failure: Failure::Usage,
+        when: "Unknown flag passed to rendom help.",
+    },
+    ErrorDoc {
+        code: "cli.unknown_command",
+        failure: Failure::NotFound,
+        when: "Command name does not exist; answer suggests the nearest command names.",
+    },
+];
+
+/// Built-in commands outside `commands/` (`frame`, `guide`, `guide list`, `help`).
+const CORE_COMMANDS: &[Command] = &[
+    Command {
+        path: &["frame"],
+        topic: "looking",
+        summary: "Render one checked frame from a scene and write a PNG or EXR file.",
+        usage: "rendom frame --scene FILE --at 20f|1.5|box.hit+0.2 [--time FILE] [--quality NAME] [--out FILE]",
+        args: FRAME_ARGS,
+        example: Example {
+            command: "rendom frame --scene tests/fixtures/first/scene.json --at 22f --out out/first.png",
+            needs_gpu: true,
+            expect: "JSON envelope with ok=true, data.file, data.frame=22, data.size, data.passes, and data.check.verdict=\"pass\".",
+        },
+        errors: FRAME_ERRORS,
+        next: "Inspect the rendered image at data.file, or render another moment with --at.",
+        needs_gpu: true,
+        run: Action::Json(run_frame),
+    },
+    Command {
+        path: &["guide"],
+        topic: "start",
+        summary: "Show the one-screen overview or read a manual topic.",
+        usage: "rendom guide [topic] [--json]",
+        args: GUIDE_ARGS,
+        example: Example {
+            command: "rendom guide start",
+            needs_gpu: false,
+            expect: "Plain text guide showing a minimal 3-object scene.json, time.json, and rendom frame command.",
+        },
+        errors: GUIDE_ERRORS,
+        next: "Follow the topic instructions or inspect live lists with `rendom guide list`.",
+        needs_gpu: false,
+        run: Action::TextOrJson(crate::guide::run_guide),
+    },
+    Command {
+        path: &["guide", "list"],
+        topic: "start",
+        summary: "List live engine choices (commands, operators, materials, classes, qualities, errors).",
+        usage: "rendom guide list [kind] [--json]",
+        args: GUIDE_LIST_ARGS,
+        example: Example {
+            command: "rendom guide list operators --json",
+            needs_gpu: false,
+            expect: "JSON envelope with ok=true, command=\"guide list\", data.kind=\"operators\", and data.items array.",
+        },
+        errors: GUIDE_LIST_ERRORS,
+        next: "Use listed names directly in scene.json or CLI flags.",
+        needs_gpu: false,
+        run: Action::TextOrJson(crate::guide::run_list),
+    },
+    Command {
+        path: &["help"],
+        topic: "start",
+        summary: "Show arguments (with units and defaults), example, and errors for a command.",
+        usage: "rendom help [command] [--json]",
+        args: HELP_ARGS,
+        example: Example {
+            command: "rendom help frame",
+            needs_gpu: false,
+            expect: "Plain text reference for rendom frame with USAGE, ARGUMENTS, EXAMPLE, ERRORS, and NEXT.",
+        },
+        errors: HELP_ERRORS,
+        next: "Run the command shown in USAGE or read its guide topic.",
+        needs_gpu: false,
+        run: Action::TextOrJson(crate::guide::run_help),
+    },
+];
 
 /// Every registered command in the CLI, in display order.
 pub fn all() -> Vec<&'static Command> {
@@ -273,13 +413,11 @@ pub fn find<'a>(words: &'a [String]) -> Option<(&'static Command, &'a [String])>
 }
 
 /// Finds a command by its exact word path (e.g. `&["scene", "show"]`).
-#[allow(dead_code)]
 pub fn by_name(path: &[&str]) -> Option<&'static Command> {
     all().into_iter().find(|cmd| cmd.path == path)
 }
 
 /// Lists all commands whose path starts with `prefix` (e.g. `&["scene"]`).
-#[allow(dead_code)]
 pub fn under(prefix: &[&str]) -> Vec<&'static Command> {
     all()
         .into_iter()
@@ -301,7 +439,7 @@ pub fn nearest(asked: &str, limit: usize) -> Vec<String> {
     ranked.into_iter().take(limit).map(|(_, name)| name).collect()
 }
 
-/// Levenshtein edit distance between two ASCII/UTF-8 strings (by characters).
+/// Levenshtein edit distance between two UTF-8 strings (by characters).
 pub fn edit_distance(a: &str, b: &str) -> usize {
     let b_chars: Vec<char> = b.chars().collect();
     let mut row: Vec<usize> = (0..=b_chars.len()).collect();
@@ -333,9 +471,12 @@ pub fn unknown(words: &[String]) -> Envelope {
         format!("no command \"{command}\"")
     };
     let next = if candidates.is_empty() {
-        "no commands registered".to_owned()
+        "run `rendom guide`".to_owned()
     } else {
-        format!("nearest commands: {}", candidates.join(", "))
+        format!(
+            "nearest commands: {}; run `rendom guide` for overview",
+            candidates.join(", ")
+        )
     };
     Envelope {
         command,
@@ -348,16 +489,16 @@ pub fn unknown(words: &[String]) -> Envelope {
     }
 }
 
-/// Validates metadata completeness for every registered command.
-/// Returns a list of human-readable problems; empty means every command is valid.
+/// Validates metadata completeness for any slice of commands.
+/// Returns human-readable problems; empty means every command passes.
 #[cfg(test)]
-pub fn check_all() -> Vec<String> {
+pub fn check_commands(commands: &[&Command]) -> Vec<String> {
     use std::collections::BTreeSet;
 
     let mut problems = Vec::new();
     let mut seen_paths = BTreeSet::new();
 
-    for cmd in all() {
+    for &cmd in commands {
         let name = cmd.name();
         if cmd.path.is_empty() {
             problems.push("command has empty path".into());
@@ -375,8 +516,11 @@ pub fn check_all() -> Vec<String> {
         if !seen_paths.insert(name.clone()) {
             problems.push(format!("duplicate command \"{name}\""));
         }
-        if cmd.topic.trim().is_empty() {
-            problems.push(format!("command \"{name}\": empty topic"));
+        if !crate::guide::TOPICS.iter().any(|t| t.name == cmd.topic) {
+            problems.push(format!(
+                "command \"{name}\": unknown topic \"{}\"",
+                cmd.topic
+            ));
         }
         if cmd.summary.trim().is_empty() {
             problems.push(format!("command \"{name}\": empty summary"));
@@ -396,7 +540,10 @@ pub fn check_all() -> Vec<String> {
                 problems.push(format!("command \"{name}\": duplicate arg \"{}\"", arg.name));
             }
             if arg.unit.trim().is_empty() {
-                problems.push(format!("command \"{name}\": arg \"{}\" has empty unit", arg.name));
+                problems.push(format!(
+                    "command \"{name}\": arg \"{}\" has empty unit",
+                    arg.name
+                ));
             }
             if arg.default.trim().is_empty() {
                 problems.push(format!(
@@ -411,7 +558,6 @@ pub fn check_all() -> Vec<String> {
                 ));
             }
         }
-        // Every --flag mentioned in usage must be documented in args.
         for token in cmd.usage.split_whitespace() {
             let flag = token.trim_matches(|c| c == '[' || c == ']' || c == ',');
             if flag.starts_with("--") && !arg_names.contains(flag) {
@@ -464,18 +610,62 @@ mod tests {
 
     #[test]
     fn every_registered_command_has_complete_metadata() {
-        let problems = check_all();
-        assert!(problems.is_empty(), "command table issues:\n{}", problems.join("\n"));
+        let list = all();
+        let problems = check_commands(&list);
+        assert!(
+            problems.is_empty(),
+            "command table issues:\n{}",
+            problems.join("\n")
+        );
     }
 
     #[test]
-    fn frame_is_registered_and_matches_longest_prefix() {
+    fn incomplete_command_is_caught_by_check_commands() {
+        let incomplete = Command {
+            path: &["broken"],
+            topic: "nonexistent_topic",
+            summary: "",
+            usage: "rendom broken --mystery VAL",
+            args: &[Arg {
+                name: "--other",
+                value: "X",
+                required: false,
+                unit: "",
+                default: "",
+                about: "",
+            }],
+            example: Example {
+                command: "wrong",
+                needs_gpu: false,
+                expect: "",
+            },
+            errors: &[],
+            next: "",
+            needs_gpu: false,
+            run: Action::Json(run_frame),
+        };
+        let problems = check_commands(&[&incomplete]);
+        assert!(problems.iter().any(|p| p.contains("unknown topic")));
+        assert!(problems.iter().any(|p| p.contains("empty summary")));
+        assert!(problems.iter().any(|p| p.contains("empty unit")));
+        assert!(problems.iter().any(|p| p.contains("empty default")));
+        assert!(problems.iter().any(|p| p.contains("--mystery")));
+        assert!(problems.iter().any(|p| p.contains("example must start")));
+        assert!(problems.iter().any(|p| p.contains("errors list is empty")));
+        assert!(problems.iter().any(|p| p.contains("empty next step")));
+    }
+
+    #[test]
+    fn frame_and_guide_list_match_longest_prefix() {
         let words = vec!["frame".into(), "--scene".into(), "s.json".into()];
         let (cmd, rest) = find(&words).expect("frame must match");
         assert_eq!(cmd.path, &["frame"]);
         assert_eq!(rest, &["--scene", "s.json"]);
-        assert!(by_name(&["frame"]).is_some());
-        assert_eq!(under(&["frame"]).len(), 1);
+
+        let list_words = vec!["guide".into(), "list".into(), "operators".into()];
+        let (cmd, rest) = find(&list_words).expect("guide list must match");
+        assert_eq!(cmd.path, &["guide", "list"]);
+        assert_eq!(rest, &["operators"]);
     }
 
     #[test]
