@@ -24,7 +24,7 @@ Take `"wash"`, `"pencil"`, `"plates"` (two inks on black) or `"black_plate"` (it
 ```
 
 - `picture_spared`: up to four objects that get no line and stay bare, such as falling snow.
-- A track `picture.<value>` moves one number. Colours stand still.
+- A track moves one number, for example `picture.bare`. Colours stand still.
 
 ## The values that matter
 
