@@ -630,7 +630,7 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
                         }
                     }
 
-                    let ready = match for_file(&drawn.frame, quality.file) {
+                    let ready = match for_file(&drawn, quality.file) {
                         Ok(ready) => ready,
                         Err(err) => {
                             fail_ticket_from_error(in_flight.ticket, &err)?;
