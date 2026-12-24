@@ -278,7 +278,7 @@ fn write(frame: rendom_image::Frame, path: &Path, format: FileFormat) -> Result<
         targets: vec![target],
     };
     writer
-        .and_then(|writer| writer.submit(job).and_then(|()| writer.finish()))
+        .and_then(|writer| writer.submit(job)?.wait().and_then(|()| writer.finish()))
         .map(|_| ())
         .map_err(of_output)
 }

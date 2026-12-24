@@ -501,6 +501,7 @@ name = "rendom-clock"
 version = "0.1.0"
 dependencies = [
  "rendom-core",
+ "rendom-files",
  "serde",
  "serde_json",
  "sha2",
@@ -598,6 +599,7 @@ dependencies = [
  "crossbeam-channel",
  "exr",
  "png 0.17.16",
+ "rendom-files",
  "rendom-image",
  "serde",
  "serde_json",
