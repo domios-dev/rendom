@@ -1,8 +1,8 @@
-# Rendering and Qualities
+# Rendering, Resuming, and Exporting a Film
 
-Preview and final renders use the **same `scene.json`**. Quality is chosen on the command line with `--quality`, never written inside the scene file.
+Preview and final renders use the **same `scene.json`**. Quality is chosen on the command line, never written inside the scene file.
 
-## List available qualities from the binary
+## List available qualities
 
 ```sh
 rendom guide list qualities --json
@@ -12,29 +12,30 @@ rendom guide list qualities --json
 {"ok": true, "command": "guide list", "data": {"kind": "qualities", "items": [{"name": "draft"}]}}
 ```
 
-Run `rendom guide list qualities` for one line per preset, or `rendom guide list qualities draft` for details.
-- `draft` (default): half size (`540x960`), `32` samples, fast 8-bit PNG — for quick visual checks.
+Run `rendom guide list qualities` (or `rendom guide list qualities draft`) for exact dimensions and samples:
+- `draft` (default for `frame`): half size (`540x960`), `32` samples, fast 8-bit PNG — for fast checks and moving drafts.
 - `final`: full size (`1080x1920`), `32` samples, 16-bit PNG — for full film sequences.
 - `look`: full size (`1080x1920`), `64` samples, 16-bit PNG — for high-sample hero stills.
 
-## The five quality fields
+## From scene to video clip
 
-Only five settings may differ between quality presets:
-1. `size`: `[width, height]` in pixels. Must match the aspect ratio of `scene.frame` (`width * frame_h == height * frame_w`), or `rendom frame` refuses with `quality.wrong_shape` (exit 6). All current presets are 9:16.
-2. `samples`: samples per pixel. Sample `k` is identical at any sample count, so lower sample counts use the first samples of higher ones.
-3. `half_size`: pass names drawn at half size and upscaled.
-4. `denoise`: boolean switch for denoising.
-5. `file`: output format (`png8_fast` or `png16_small` in current presets; all write `.png`).
+1. **Check the machine:** `rendom doctor` checks GPU, driver, ffmpeg/ffprobe, free disk space, and other GPU users.
+2. **Dry-run a sequence:** `rendom render draft --scene scene.json --range 0f..24f --out out/draft --dry-run` validates scene, time, shots, and planned frame count without writing files.
+3. **Render or resume:** `rendom render draft --scene scene.json --out out/draft [--mode gentle] [--order coarse]`
+   - Use `--mode gentle` when sharing the GPU with interactive work; `--order coarse` renders spread-out frames first.
+   - **Resume:** Re-run the exact same `rendom render draft` (or `look` / `final`) command after a crash or stop. Each frame carries a SHA-256 identity over scene, time, shaders, and quality; verified up-to-date frames on disk are skipped and only missing or changed frames are drawn.
+   - **Monitor:** `rendom job status --out out/draft` reports done/open/in-flight/failed counts, throughput, and ETA without modifying the queue.
+4. **Verify frames:** `rendom film check --scene scene.json --dir out/draft` checks completeness, exposure, still stretches, and brightness jumps.
+5. **Export clip:** `rendom export clip --scene scene.json --dir out/draft --out out/draft/clip.mp4 [--codec h264|h265|prores] [--crf 18]` encodes constant-frame-rate BT.709 video, verifies it with `ffprobe`, and writes `clip.json` beside it.
 
-Everything else — objects, geometry, camera, lights, materials, seed — stays identical in `scene.json`.
+## Several scenes with one time file
 
-## Output files, finish, and checks
+Pass `--time path/to/time.json` (or `clock.json`) to `rendom frame`, `rendom render draft`, `rendom film check`, and `rendom export clip` so multiple scene files share one timeline and strike table. Give each scene its own `--out` directory (each scene also gets its own default job queue under `<out>/.jobs/<scene>_<hash>`).
 
-- Default output path when `--out` is omitted: `out/f_NNNNN.png` (for example `out/f_00022.png`). Missing parent folders are created automatically.
-- `--out` extension must match the preset's file format (`.png` for all current presets), or `rendom frame` fails with `cli.usage` (exit 2).
-- PNG output runs through the `picture.finish` tone curve, bloom, and grain before sRGB encoding (tune with a `picture.finish` look).
-- Writes are atomic and checked twice: in memory (`check.frame_nan_or_inf`, exit 6) and on disk after writing.
-- Rendering is deterministic: same scene, time, quality, and GPU driver produce bit-for-bit identical PNGs.
+## Quality rules and checks
+
+- Only five fields may differ by quality: `size` (must match `scene.frame` 9:16 ratio or `quality.wrong_shape`), `samples`, `half_size`, `denoise`, and `file`.
+- Writes are atomic and checked twice (in memory for NaN/Inf via `check.frame_nan_or_inf`, then on disk). Overlapping or out-of-order shots are refused before touching the GPU (`scene.shot_overlap`, `scene.shot_order`).
 
 ## Checking `--quality` errors without the GPU
 
@@ -46,4 +47,4 @@ rendom frame --scene scene.json --at 0f --quality unknown_preset
 {"ok": false, "command": "frame", "error": {"code": "quality.unknown"}}
 ```
 
-Next: `rendom guide errors`, `rendom help frame`.
+Next: `rendom guide looking`, `rendom guide errors`, `rendom help render draft`.

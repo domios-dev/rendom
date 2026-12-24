@@ -91,6 +91,9 @@ fn draw(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
         ),
     );
     let time = FilmTime::read(&shown(&asked.time), &text(&asked.time)?)?;
+    if let Some(err) = Error::all(scene.check_time(&time)) {
+        return Err(err);
+    }
     let frame = frame_at(&asked.at, &time)?;
     let open = time.rate.frame_to_tick(i64::from(frame));
     log(
