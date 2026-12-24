@@ -42,7 +42,16 @@ public struct Surface
     public float3 normal;     // in the world, relief included
     public float metal;       // 0 or 1, between only at borders
     public float3 glow;       // light it gives off by itself
+    public float mirror;      // share it mirrors seen from straight above, if it is no metal
+    public float chalk;       // 0 smooth and even, 1 dusty: brighter from the side
 };
+
+// A surface of colour, roughness and normal; the rest as for most dry things. Change what differs.
+public Surface plainSurface(float3 colour, float roughness, float3 normal)
+{
+    float dusty = saturate(2.0 * roughness - 0.8);
+    return { colour, roughness, normal, 0.0, float3(0.0), 0.04, 0.6 * dusty * dusty * (3.0 - 2.0 * dusty) };
+}
 
 // One light as it arrives at a hit. A white matte surface that faces a light of colour 1 shows
 // exactly 1; a function that needs the light itself multiplies by pi.

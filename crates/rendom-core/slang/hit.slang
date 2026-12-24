@@ -24,4 +24,5 @@ public struct Hit
     public uint seed;
     public float3 colour;
     public uint row;
+    public float4 turn;
 };

@@ -1,6 +1,6 @@
 //! A ray and what it has met: the same record for a piece, a plane and a distance field.
 
-use crate::math::Vec3;
+use crate::math::{Turn, Vec3};
 use bytemuck::{Pod, Zeroable};
 
 /// A question to the geometry. One pass writes rays, the trace pass reads them.
@@ -13,7 +13,8 @@ pub struct Ray {
     pub farthest: f32,
     /// Its direction, length 1.
     pub way: Vec3,
-    /// Metres the light path has already gone from the camera to `from`; for the pixel size.
+    /// Metres the light path has already gone from the camera to `from`; for the pixel size. Shadow
+    /// rays carry it as well, or a shadow would see finer stones than the camera.
     pub travelled: f32,
 }
 
@@ -44,6 +45,10 @@ pub struct Hit {
     /// Row in the joined buffer of all pieces, as in [`crate::PieceNow`], for attributes a film
     /// adds; [`Hit::NO_PIECE`] without a piece.
     pub row: u32,
+    /// From the axes of the pattern to the world: the turn of the piece now, with the turn of its
+    /// anchor. A material needs it to know which way is up in the stone, and to bring its relief
+    /// back into the world. For a plane the turn of its object, for a field no turn.
+    pub turn: Turn,
 }
 
 impl Hit {
