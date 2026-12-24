@@ -561,6 +561,16 @@ name = "rendom-jobs"
 version = "0.1.0"
 
 [[package]]
+name = "rendom-layout"
+version = "0.1.0"
+dependencies = [
+ "rendom-core",
+ "rendom-scene",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rendom-motion"
 version = "0.1.0"
 dependencies = [

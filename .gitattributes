@@ -1,0 +1,6 @@
+# Every text file has the same bytes on every machine: scenes and tables are checked by digest.
+* text=auto eol=lf
+*.png binary
+*.exr binary
+*.mp4 binary
+*.ttf binary
