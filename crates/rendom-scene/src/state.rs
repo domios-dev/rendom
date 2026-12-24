@@ -1,9 +1,10 @@
 //! The state of the film at one tick: a pure function, no graphics card.
 
 use crate::scene::{Build, Ease, Object, Scene, Shot};
-use rendom_core::math::{Turn, Vec3, add, rotate, scale};
+use rendom_core::math::{Turn, Vec3, add, rotate};
 use rendom_core::{Camera, Error, Failure, FilmTime, Name, ObjectId, Strikes, Tick};
-use rendom_motion::pieces_at;
+use rendom_motion::evaluate::engine_operators;
+use rendom_motion::{Motion, Node, pieces_at};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A box in the world, turned.
@@ -13,7 +14,7 @@ pub struct WorldBox {
     pub middle: Vec3,
     /// From its own axes to the world.
     pub turn: Turn,
-    /// Full width, depth and height. All zero: the thing is not there.
+    /// Full width, depth and height. Zero in any direction: the thing is not there.
     pub size: Vec3,
 }
 
@@ -37,9 +38,19 @@ pub struct ObjectState {
     pub name: Name,
     /// Its number in the id layer.
     pub id: ObjectId,
+    /// The box, or why only the card knows it.
+    space: Result<WorldBox, Error>,
+}
+
+impl ObjectState {
     /// Where it is. A solid object is followed in flight. A thing of many pieces or points has
     /// the box it is built up to, at every moment; its pieces are not asked.
-    pub space: WorldBox,
+    ///
+    /// `operator.no_cpu_version`: an operator of the film moves this solid object, so its place is
+    /// known only on the card. From a `stop` or `strike` after it on, the place is known again.
+    pub fn space(&self) -> Result<WorldBox, Error> {
+        self.space.clone()
+    }
 }
 
 /// Everything about one tick that has a name.
@@ -63,7 +74,8 @@ pub struct FrameState {
 }
 
 /// The state of the film at a tick. The same question always has the same answer; no other
-/// tick is looked at.
+/// tick is looked at. A place that only the card knows is no error here, but in
+/// [`ObjectState::space`].
 pub fn state_at(scene: &Scene, strikes: &Strikes, tick: Tick) -> Result<FrameState, Error> {
     let (shot, shot_end) = shot_at(scene, strikes, tick)?;
     let cam_keys: Vec<(Tick, Ease, [f64; 11])> = shot
@@ -171,23 +183,45 @@ fn shot_at<'a>(scene: &'a Scene, strikes: &Strikes, tick: Tick) -> Result<(&'a S
     ))
 }
 
-fn space_at(object: &Object, strikes: &Strikes, tick: Tick) -> Result<WorldBox, Error> {
+/// The inner error is the answer that only the card knows the place.
+fn space_at(
+    object: &Object,
+    strikes: &Strikes,
+    tick: Tick,
+) -> Result<Result<WorldBox, Error>, Error> {
     let own = WorldBox {
         middle: object.at,
         turn: object.turn(),
         size: object.size,
     };
     let Build::Solid { .. } = object.build else {
-        return Ok(own);
+        return Ok(Ok(own));
     };
     let (table, graph) = object.pieces().expect("a solid object has one piece");
+    let engine = engine_operators();
+    let films = |node: &&Node| !engine.iter().any(|known| known.name == node.operator);
+    if let Some(node) = graph.nodes.iter().find(films) {
+        // Whatever the film's operator did, a stop or strike after it ends exactly at rest.
+        if Motion::new(&table, graph, strikes)?.landed(tick, tick) > 0 {
+            return Ok(Ok(own));
+        }
+        return Ok(Err(Error::new(
+            Failure::Engine,
+            "operator.no_cpu_version",
+            format!(
+                "\"{}\" is moved by the film's operator \"{}\"; its place at tick {} is known only on the card",
+                object.name, node.operator, tick.0
+            ),
+            "ask for a moment after a stop or strike has ended this motion, or draw the frame",
+        )));
+    }
     let rest = table.pieces(object.id())?[0];
     let now = pieces_at(&table, object.id(), graph, strikes, tick)?[0];
-    Ok(WorldBox {
+    Ok(Ok(WorldBox {
         middle: rest.middle(&now),
         turn: now.turn,
         size: now.size,
-    })
+    }))
 }
 
 fn camera_to_array(c: &Camera) -> [f64; 11] {
@@ -358,18 +392,26 @@ impl FrameState {
     }
 
     /// The box along the world's axes around several objects: lowest and highest corner.
-    /// Things that are not there do not count. `None` if nothing is left.
-    pub fn bounds<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> Option<[Vec3; 2]> {
-        let boxes = names.into_iter().filter_map(|name| self.object(name));
-        let there = boxes.filter(|object| object.space.size != scale([1.0; 3], 0.0));
-        there
-            .flat_map(|object| object.space.corners())
-            .fold(None, |bounds, corner| {
+    /// Things that are not there do not count. `None` if nothing is left. An object whose place
+    /// only the card knows is an error, as in [`ObjectState::space`].
+    pub fn bounds<'a>(
+        &self,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Option<[Vec3; 2]>, Error> {
+        let mut bounds: Option<[Vec3; 2]> = None;
+        for object in names.into_iter().filter_map(|name| self.object(name)) {
+            let space = object.space()?;
+            if space.size.iter().any(|size| *size <= 0.0) {
+                continue;
+            }
+            for corner in space.corners() {
                 let [low, high] = bounds.unwrap_or([corner; 2]);
-                Some([
+                bounds = Some([
                     std::array::from_fn(|i| low[i].min(corner[i])),
                     std::array::from_fn(|i| high[i].max(corner[i])),
-                ])
-            })
+                ]);
+            }
+        }
+        Ok(bounds)
     }
 }

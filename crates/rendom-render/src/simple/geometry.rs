@@ -94,18 +94,21 @@ impl Geometry {
 }
 
 /// The box around all objects that are parts of the field.
-fn field_box(scene: &Scene, state: &FrameState) -> [Vec3; 2] {
+fn field_box(scene: &Scene, state: &FrameState) -> Result<[Vec3; 2], Error> {
     let objects = scene.objects.iter().zip(&state.objects);
     let parts = objects.filter(|(object, _)| matches!(object.build, Build::Field));
-    let corners: Vec<Vec3> = parts.flat_map(|(_, s)| s.space.corners()).collect();
+    let mut corners: Vec<Vec3> = Vec::new();
+    for (_, state) in parts {
+        corners.extend(state.space()?.corners());
+    }
     if corners.is_empty() {
-        return [[0.0; 3]; 2];
+        return Ok([[0.0; 3]; 2]);
     }
     let of = |i: usize, pick: fn(f32, f32) -> f32| corners.iter().map(|c| c[i]).reduce(pick);
-    [
+    Ok([
         std::array::from_fn(|i| of(i, f32::min).unwrap_or(0.0) - ROOM),
         std::array::from_fn(|i| of(i, f32::max).unwrap_or(0.0) + ROOM),
-    ]
+    ])
 }
 
 impl parts::Geometry for Geometry {
@@ -130,7 +133,7 @@ impl parts::Geometry for Geometry {
         let at = rendom_geometry::Moment {
             tick: Tick(i64::from(moment.tick)),
             frame: moment.frame,
-            field: field_box(moment.film.scene, moment.state),
+            field: field_box(moment.film.scene, moment.state)?,
             pixel: moment.pixel_size(),
             values: Some(upload(passes, "values", &values(moment.state, None))),
         };

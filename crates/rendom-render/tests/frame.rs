@@ -397,23 +397,27 @@ fn an_operator_of_the_film_moves_a_box() {
           \"reads\": [{\"name\": \"place\", \"kind\": \"vec3\"}], \"writes\": [{\"name\": \"place\", \"kind\": \"vec3\"}], \
           \"parameters\": {\"depth\": \"number\"}}]}",
     );
-    // The wall, because a solid object is also asked for on the processor, by `state_at`.
-    let text = std::fs::read_to_string(film.path("scene.json")).unwrap();
-    let last = text.rfind("\"operators\": [").unwrap();
-    let end = last + text[last..].find("}}]").unwrap() + 3;
-    let sink = r#""operators": [{"name": "down", "operator": "sink", "set": {"depth": 0.0}}]"#;
-    film.write("scene.json", &[&text[..last], sink, &text[end..]].concat());
-    let top = |drawn: &Drawn| {
-        let ids = drawn.frame.layer("ids").unwrap().image().pixels();
-        let own = Name::new("wall").unwrap().object_id().0;
-        let first = ids.as_u32().unwrap().chunks(2).position(|id| id[0] == own);
-        first.unwrap() / 270
-    };
-    let before = top(&film.draw(20).unwrap());
-    film.change("scene.json", "\"depth\": 0.0", "\"depth\": 0.4");
-    let after = top(&film.draw(20).unwrap());
-    // 0.4 m at 8 m under 34 degrees are 39 of 480 pixels.
-    assert!((35..43).contains(&(after - before)), "{before} {after}");
+    // The wall of many pieces, and the solid box, whose place `state_at` cannot know.
+    for object in ["wall", "flying_box"] {
+        let text = std::fs::read_to_string(film.path("scene.json")).unwrap();
+        let name = text.find(&format!("\"name\": \"{object}\"")).unwrap();
+        let start = name + text[name..].find("\"operators\": [").unwrap();
+        let end = start + text[start..].find("}}]").unwrap() + 3;
+        let sink = r#""operators": [{"name": "down", "operator": "sink", "set": {"depth": 0.0}}]"#;
+        film.write("scene.json", &[&text[..start], sink, &text[end..]].concat());
+        let top = |drawn: &Drawn| {
+            let ids = drawn.frame.layer("ids").unwrap().image().pixels();
+            let own = Name::new(object).unwrap().object_id().0;
+            let first = ids.as_u32().unwrap().chunks(2).position(|id| id[0] == own);
+            first.unwrap() / 270
+        };
+        let before = top(&film.draw(20).unwrap());
+        film.change("scene.json", "\"depth\": 0.0", "\"depth\": 0.4");
+        let after = top(&film.draw(20).unwrap());
+        // 0.4 m under 34 degrees are 39 of 480 pixels at 8 m (wall), 32 at 9.9 m (back of the box).
+        let moved = after - before;
+        assert!((30..43).contains(&moved), "{object}: {before} {after}");
+    }
 }
 
 #[test]

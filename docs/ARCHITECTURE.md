@@ -85,7 +85,7 @@ rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-layout re
 
 **3. Time.** `Tick(i64)`, 48,000 per second. `FrameRate` is a fraction. `frame_to_tick` rounds up; `tick_to_frame` gives the first frame at or after a tick, and an event belongs to this frame. Nobody writes his own. `FilmTime` holds rate, end and `Strikes` (name to tick). `When` is a time as written in a scene: `"tower.hit+0.2"` or plain seconds. The scene never holds a finished time of a strike.
 
-**4. State at a time.** `state_at(&Scene, &Strikes, Tick) -> FrameState`: camera, the world box of every named object, and the values of all tracks. Pure, no card. A solid object is followed in flight. A thing of many pieces has the box it is built up to, at every moment.
+**4. State at a time.** `state_at(&Scene, &Strikes, Tick) -> FrameState`: camera, the world box of every named object, and the values of all tracks. Pure, no card. A solid object is followed in flight. A thing of many pieces has the box it is built up to, at every moment. While an operator of the film moves a solid object, its place is known only on the card: `state_at` still answers, and only `ObjectState::space()` of this object gives `operator.no_cpu_version`.
 
 **5. Quality** (`rendom-render`) has five fields: `size`, `samples`, `half_size` (names of passes), `denoise`, `file`. Preview and final are one path; nothing may ask which one is drawn. Proof: `git grep -nE '"(draft|final)"' -- 'crates/*/src/*' ':!crates/rendom-render/src/quality.rs'` finds nothing; a test in `rendom-render` runs the same search. The sample counts there are first values for the tower proof to set.
 

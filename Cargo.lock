@@ -526,6 +526,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "rendom-geometry"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "rendom-core",
+ "rendom-gpu",
+ "rendom-graph",
+ "rendom-image",
+ "rendom-motion",
+ "rendom-output",
+ "rendom-scene",
+ "rendom-shader",
+ "rendom-shading",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rendom-gpu"
 version = "0.1.0"
 dependencies = [
@@ -613,6 +631,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "rendom-core",
+ "rendom-geometry",
  "rendom-gpu",
  "rendom-graph",
  "rendom-image",

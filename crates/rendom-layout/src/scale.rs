@@ -663,7 +663,8 @@ fn check_internal(
             for o in &objs {
                 let space = dyn_state
                     .as_ref()
-                    .and_then(|fs| fs.object(o.name.as_str()).map(|os| os.space))
+                    // A place known only on the card is judged where the scene puts the object.
+                    .and_then(|fs| fs.object(o.name.as_str())?.space().ok())
                     .unwrap_or_else(|| object_world_box(o));
 
                 if lookup_class(o.class.as_str()).is_some_and(|c| c.is_reference)

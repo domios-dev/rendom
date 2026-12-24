@@ -191,7 +191,7 @@ After every change the answer says what you changed **and what moved because of 
  "next": ["rendom scene set person.screen.x 82 --dry-run"]}
 ```
 
-- `in_frame` is `yes`, `part` or `no`. With `x1` over 100 the thing leaves to the right.
+- `in_frame` is `yes`, `part`, `no`, or `unknown` when only the card knows the place. With `x1` over 100 the thing leaves to the right.
 - **Over a range you get the worst time, and the first and last bad frame.** Never probe only the ends: in the castle draft the person was in frame at 0.8 s and at 3.2 s and outside from about 0.9 to 1.9 s.
 - From boxes alone we only know `maybe_covered_by`: one can look through the gaps of a wall. True cover comes with `--picture`.
 - `--picture` draws one small frame and adds `covered`, `contrast` (brightness of the thing against the ring around it) and exposure. It needs the graphics card. Black on black is found only here. **The number from which contrast is too low is open; it must be set with rendered frames.**
