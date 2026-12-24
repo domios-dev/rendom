@@ -4,22 +4,37 @@ StructuredBuffer<Hit> hits;
 StructuredBuffer<Ray> rays;
 StructuredBuffer<LookStage> stage;
 StructuredBuffer<Lamp> lamps;
+StructuredBuffer<Brief> briefs;
+StructuredBuffer<Cluster> clusters;
 StructuredBuffer<Spot> spots;
 RWStructuredBuffer<Ray> asked;
 RWStructuredBuffer<Pick> picks;
 
-static const uint LAMP_GROUPS = 32;
+static const uint PARTS = 32;      // sums kept on the way through the clusters
 
 // How much a lamp may give here, roughly; never 0 where it gives something.
-float guess(Lamp l, float3 p, float3 n)
+float guess(Brief l, float3 p, float3 n)
 {
     float3 to = l.place - p;
     float d2 = dot(to, to), d = sqrt(d2), open = l.radius / max(d, 1e-4);
     float here = dot(n, to) / max(d, 1e-4) + open;
     if (here <= 0.0) return 0.0;
     float there = 1.0;
-    if (any(l.across != 0.0)) there = min(1.0, abs(dot(normalize(cross(l.across, l.along)), to)) / max(d, 1e-4) + 0.25 * open + 0.02);
-    return brightness(l.power) * min(here, 1.0) * there / (d2 + 0.25 * l.radius * l.radius);
+    if (any(l.normal != 0.0)) there = min(1.0, abs(dot(l.normal, to)) / max(d, 1e-4) + 0.25 * open + 0.02);
+    return l.bright * min(here, 1.0) * there / (d2 + 0.25 * l.radius * l.radius);
+}
+
+// The same for a cluster. Near by its lamps are asked one by one; far away it is one lamp in its middle.
+float guess(Cluster c, float3 p, float3 n)
+{
+    if (c.bright <= 0.0) return 0.0;
+    float3 to = c.middle - p;
+    float up = dot(n, to) + c.reach, d2 = dot(to, to);
+    if (up <= 0.0) return 0.0;
+    if (d2 > 16.0 * c.reach * c.reach) return c.bright * min(up / sqrt(d2), 1.0) / d2;
+    float sum = 0.0;
+    for (uint i = c.first; i < c.first + c.count; i++) sum += guess(briefs[i], p, n);
+    return sum;
 }
 
 // A pane as seen from a point: a patch on the sphere of all directions. Directions spread evenly over this patch give
@@ -119,24 +134,41 @@ void main(uint3 id : SV_DispatchThreadID)
     }
     if (frame.place_lamp != NONE)
     {
-        // one lamp of all, chosen by what it may give here
+        // one lamp of all, chosen by what it may give here: first a cluster, then a lamp in it
         float sum = 0.0;
-        // The sum before every group is kept, so the choice looks into one group only.
-        float before[LAMP_GROUPS];
-        uint group = max((frame.lamps + LAMP_GROUPS - 1) / LAMP_GROUPS, 1);
-        for (uint i = 0; i < frame.lamps; i++)
+        // the sum before every part is kept, so the choice looks into one part only
+        float before[PARTS];
+        uint part = max((frame.clusters + PARTS - 1) / PARTS, 1);
+        for (uint i = 0; i < frame.clusters; i++)
         {
-            if (i % group == 0) before[i / group] = sum;
-            sum += guess(lamps[i], h.place, h.normal);
+            if (i % part == 0) before[i / part] = sum;
+            sum += guess(clusters[i], h.place, h.normal);
         }
         if (sum <= 0.0) return;
         float wanted = even_here(id.xy, PAIR_CHOICE).x * sum, own = 0.0;
         uint which = NONE, start = 0;
-        for (uint g = 0; g * group < frame.lamps && before[g] <= wanted && before[g] < sum; g++) start = g;
+        for (uint g = 0; g * part < frame.clusters && before[g] <= wanted && before[g] < sum; g++) start = g;
         float passed = before[start];
-        for (uint i = start * group; i < frame.lamps; i++)
+        for (uint i = start * part; i < frame.clusters; i++)
         {
-            float g = guess(lamps[i], h.place, h.normal);
+            float g = guess(clusters[i], h.place, h.normal);
+            if (g <= 0.0) continue;
+            which = i;
+            own = g;
+            if (passed + g > wanted) break;
+            passed += g;
+        }
+        if (which == NONE) return;
+        Cluster c = clusters[which];
+        float chance = own / sum, inside = 0.0;
+        for (uint i = c.first; i < c.first + c.count; i++) inside += guess(briefs[i], h.place, h.normal);
+        // what is left of the number chooses in the cluster
+        wanted = saturate((wanted - passed) / own) * inside;
+        which = NONE;
+        passed = 0.0;
+        for (uint i = c.first; i < c.first + c.count; i++)
+        {
+            float g = guess(briefs[i], h.place, h.normal);
             if (g <= 0.0) continue;
             which = i;
             own = g;
@@ -144,10 +176,11 @@ void main(uint3 id : SV_DispatchThreadID)
             if (passed > wanted) break;
         }
         if (which == NONE) return;
+        chance *= own / inside;
         Lamp l = lamps[which];
         float2 u = even_here(id.xy, PAIR_LAMP);
         float3 from = off_surface(h, ray.travelled, h.normal), to;
-        float share = sum / own / PI;
+        float share = 1.0 / (chance * PI);
         if (any(l.across != 0.0))
         {
             float3 n = normalize(cross(l.across, l.along));

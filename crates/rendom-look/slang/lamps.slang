@@ -1,6 +1,21 @@
 // Turns the panes and the small lights of the scene into one list of lamps, with their brightness at this moment.
 #include "look.slang"
 
+#if CLUSTERS
+// The brightness of each cluster, once that of its lamps is known.
+StructuredBuffer<Cluster> cluster_places;
+StructuredBuffer<Brief> briefs;
+RWStructuredBuffer<Cluster> clusters;
+
+[shader("compute")] [numthreads(16, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= frame.clusters) return;
+    Cluster c = cluster_places[id.x];
+    for (uint i = 0; i < c.count; i++) c.bright += briefs[c.first + i].bright;
+    clusters[id.x] = c;
+}
+#else
 struct LampAt
 {
     float3 place;   uint seed;
@@ -12,6 +27,7 @@ struct LampAt
 StructuredBuffer<LampAt> places;
 StructuredBuffer<Pane> panes;
 RWStructuredBuffer<Lamp> lamps;
+RWStructuredBuffer<Brief> briefs;
 
 [shader("compute")] [numthreads(16, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID)
@@ -43,4 +59,7 @@ void main(uint3 id : SV_DispatchThreadID)
         o.power = sum / 24.0 * (l.colour * l.cast * o.area);
     }
     lamps[id.x] = o;
+    float3 normal = l.pane != NONE ? normalize(cross(o.across, o.along)) : float3(0.0);
+    briefs[id.x] = { o.place, o.radius, normal, brightness(o.power) };
 }
+#endif

@@ -1,5 +1,7 @@
 // The ray of the camera for each pixel: its own place in the pixel and on the lens for each sample.
 #include "look.slang"
+#include "tiles.slang"
+StructuredBuffer<uint> resting;
 RWStructuredBuffer<Ray> rays;
 RWStructuredBuffer<Path> paths;
 RWStructuredBuffer<float3> light;
@@ -22,4 +24,6 @@ void main(uint3 id : SV_DispatchThreadID)
     paths[at] = { float3(1.0), 0.0, float3(1.0), 0.0 };
     light[at] = float3(0.0);
     share[at] = 0.0;
+    // no ray, so nothing is done for this pixel in any later pass
+    if (resting[tile_at(id.xy, frame.size)] != 0) rays[at].farthest = 0.0;
 }

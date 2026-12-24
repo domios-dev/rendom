@@ -37,6 +37,7 @@ struct LookFrame
     uint place_spot;
     uint place_beam;
     float strongest;                      // what the brightest lamp shows on a white matte face
+    uint clusters;                        // of lamps
 };
 ConstantBuffer<LookFrame> frame;
 
@@ -67,6 +68,20 @@ struct Lamp
     float3 across;    float radius;       // half the pane along its two sides; 0 for a ball
     float3 along;     float thick;        // half the thickness
     float3 power;     float area;         // colour * brightness * area
+};
+
+// What every point asks of every lamp, and nothing more: with a hundred windows this is read most of all.
+struct Brief
+{
+    float3 place;     float radius;
+    float3 normal;    float bright;       // normal 0 for a ball
+};
+
+// Lamps that lie side by side, such as the panes of one window: from far away they count as one.
+struct Cluster
+{
+    float3 middle;    float reach;        // a ball around all of them
+    float bright;     uint first; uint count; uint unused;
 };
 
 struct Pick { uint lamp; float weight; }; // the lamp chosen for a pixel, and its mean brightness times this is its light
