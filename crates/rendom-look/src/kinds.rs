@@ -130,6 +130,7 @@ param_block! {
         bounces: number "count", 0.0 to 6.0, [2.0], "reflections of each path";
         dots:    number "1", 0.01 to 1000000.0, [3.0], "the brightest light one path may bring over a reflection; takes single bright dots away";
         noise:   number "of 255", 0.0 to 20.0, [0.0], "noise nobody sees: parts of the picture calmer than this take no more samples; 0: all parts take all";
+        still:   number "0 or 1", 0.0 to 1.0, [1.0], "noise on resting things while the camera stands still: 1 it stands still too, so their light is calculated once for the shot; 0 it changes with each frame, and every frame is calculated whole";
     }
 }
 

@@ -164,3 +164,21 @@ fn a_moving_camera_and_a_last_pass_keep_nothing() {
     // it stands still at its end, but the shot is not a still one
     assert_eq!(draw(&scene, &time, u32::MAX, &[46, 47, 46])[2].2, 0);
 }
+
+/// `still` 0: nothing is kept, and the noise on resting stones changes with the frame. Without water, fog and film
+/// grain nothing else can change, so with `still` 1 the light of two frames is the same.
+#[test]
+fn the_noise_stands_still_only_when_the_film_wants_it() {
+    let (mut scene, time) = film();
+    scene["looks"]["fog"]["values"] = json!({"dense": 0, "haze": 0, "bands": 0});
+    scene["looks"]["lake"]["values"]["ripple_height"] = json!(0);
+    let mut frames = |still: u32| {
+        scene["looks"]["finish"] =
+            json!({"kind": "picture.finish", "values": {"still": still, "grain": 0}});
+        draw(&scene, &time, u32::MAX, &[28, 29, 30])
+    };
+    let (moving, standing) = (frames(0), frames(1));
+    assert_eq!((moving[2].2, standing[2].2), (0, 4));
+    assert!(moving[1].1.0 != moving[2].1.0);
+    assert!(standing[1].1.0 == standing[2].1.0);
+}

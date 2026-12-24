@@ -647,8 +647,13 @@ impl<'a> Look<'a> {
 
     /// Does the light of resting things repeat from frame to frame in this shot? It does when the camera stands still
     /// in the whole shot and no shader of the film asks for the time. Then the noise on such things stands still as
-    /// well; it follows from the shot alone, so a frame drawn by itself has the same.
+    /// well; it follows from the shot alone, so a frame drawn by itself has the same. The value `still` of the finish
+    /// turns it off.
     pub fn repeats(&self, state: &FrameState) -> bool {
+        let wanted = self.finish_values(state).is_ok_and(|v| v.1.still >= 0.5);
+        if !wanted {
+            return false;
+        }
         let shot = self.film.scene.shots.iter().find(|s| s.name == state.shot);
         let still =
             |keys: &[rendom_scene::CameraKey]| keys.iter().all(|key| key.camera == keys[0].camera);

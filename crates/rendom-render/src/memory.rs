@@ -133,8 +133,8 @@ impl Keeper {
             "a last pass of the film needs every hit"
         } else if ticks.len() < 2 {
             "one sample alone is always calculated"
-        } else if !look.repeats(&states[0]) {
-            "the camera moves in this shot, or a shader of the film asks for the time"
+        } else if !states.iter().all(|state| look.repeats(state)) {
+            "the camera moves in this shot, a shader of the film asks for the time, or `still` of the finish is 0"
         } else {
             match pieces(&world.groups, &self.rest, &film.time.strikes, ticks)? {
                 None => "pieces move",
