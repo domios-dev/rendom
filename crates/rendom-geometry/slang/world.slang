@@ -114,6 +114,40 @@ struct Carving
     bool ran_out;
 };
 
+// True when the ray goes through the part of the box that is solid stone under any relief.
+bool meetsSolid(OwnRay own, Stone stone, float most)
+{
+    float3 half_size = 0.5 * own.block.size - solidDepth(stone);
+    if (any(half_size <= 0.0)) return false;
+    float3 safe = select(abs(own.way) < 1e-9, float3(1e-9), own.way);
+    float3 a = (-half_size - own.from) / safe, b = (half_size - own.from) / safe;
+    float3 near = min(a, b), far = max(a, b);
+    return max(0.0, max(near.x, max(near.y, near.z))) < min(most, min(far.x, min(far.y, far.z)));
+}
+
+// For rays that only ask whether something stands in the way: 0 no, 1 yes, 2 only the relief can
+// tell. Boxes come in any order, and most stones in the way are met in their solid middle, so
+// only rays that graze stones and nothing else have to walk along a relief.
+uint anyPiece(RaytracingAccelerationStructure pieces, bool at_rest, Ray ray)
+{
+    RayDesc desc = { ray.from, 0.0, ray.way, ray.farthest };
+    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q;
+    q.TraceRayInline(pieces, RAY_FLAG_NONE, params.seen, desc);
+    uint answer = 0, seen_row = NO_PIECE;
+    while (q.Proceed())
+    {
+        uint row = q.CandidateInstanceID();
+        if (row == seen_row) continue;
+        seen_row = row;
+        uint object = q.CandidateInstanceContributionToHitGroupIndex();
+        float depth = depths[object];
+        bool plain = carvedShare(depth, params.pixel * (ray.travelled + q.CandidateTriangleRayT())) <= 0.0;
+        if (plain || meetsSolid(ownRay(ray, row, at_rest), stones[object], ray.farthest)) { answer = 1; q.Abort(); break; }
+        answer = 2;
+    }
+    return answer;
+}
+
 // The nearest piece before `ray.farthest`. The hardware finds the box. Far away the box is the
 // answer. Near by the ray goes on along the relief in the box, and when it comes out again
 // without a hit, or another box begins before that hit, the next box is asked.
@@ -127,14 +161,12 @@ Found nearestPieces(Ray ray, bool any, inout Carving carving)
     if (at_rest && params.has_landed == 0) return best;
     float start = 0.0;
     uint passed = NO_PIECE, event = 0;
-    bool in_order = !any;
     while (true)
     {
         RayDesc desc = { ray.from, start, ray.way, best.t };
         RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
-        uint flags = in_order ? RAY_FLAG_NONE : RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH;
-        if (at_rest) q.TraceRayInline(landed, flags, params.seen, desc);
-        else q.TraceRayInline(flying, flags, params.seen, desc);
+        if (at_rest) q.TraceRayInline(landed, RAY_FLAG_NONE, params.seen, desc);
+        else q.TraceRayInline(flying, RAY_FLAG_NONE, params.seen, desc);
         q.Proceed();
         bool done = q.CommittedStatus() != COMMITTED_TRIANGLE_HIT;
         if (!done)
@@ -146,11 +178,6 @@ Found nearestPieces(Ray ray, bool any, inout Carving carving)
             {
                 best.row = row;
                 return best;
-            }
-            if (!plain && !in_order)
-            {
-                in_order = true;           // any box is not enough here: from the first one on
-                continue;
             }
             OwnRay own = ownRay(ray, row, at_rest);
             // the unit box has two triangles for each side: -x +x -y +y -z +z
@@ -200,7 +227,6 @@ Found nearestPieces(Ray ray, bool any, inout Carving carving)
         start = 0.0;
         passed = NO_PIECE;
         event = 0;
-        in_order = !any;
     }
 }
 

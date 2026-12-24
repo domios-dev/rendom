@@ -43,6 +43,16 @@ float carvedDistance(Block b, Stone s, float3 p, float pixel)
     return block_distance(p, b.size, stonePoint(b, p), pixel, b.seed, s, CARVE_SETS) + stone_reach(s);
 }
 
+// Deeper than this under each side of its box a stone is solid, whatever its relief, bevels and
+// chips do. The numbers are what the patterns of rendom-shading reach at most, rounded up.
+float solidDepth(Stone s)
+{
+    float strong = max(1.0, 1.3 * s.calm);
+    float relief = strong * (s.hew_depth * (2.1 + s.split_gap) + 0.67 * s.layer_depth) + 1.25 * s.grain_depth + 2.0 * s.pit_depth;
+    float deep = relief + stone_reach(s);
+    return max(s.bevel, max(deep, 0.7072 * (deep + 1.7 * s.chip_depth)));
+}
+
 struct Carved
 {
     bool hit;
