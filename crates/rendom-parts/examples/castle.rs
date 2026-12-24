@@ -113,7 +113,8 @@ fn say(changes: &Changes) {
 fn frames(before: &Scene, after: &Scene) -> Result<(), Box<dyn std::error::Error>> {
     use rendom_render::{Film, Quality, Renderer};
     let time = FilmTime::read("time.json", TIME)?;
-    let quality = Quality::named("draft")?;
+    let mut quality = Quality::named("draft")?;
+    quality.size = [960, 540];
     let gpu = rendom_gpu::Device::new(rendom_gpu::DeviceOptions::default())?;
     let draw = |scene: &Scene| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         let folder = std::path::Path::new(".");
@@ -126,15 +127,21 @@ fn frames(before: &Scene, after: &Scene) -> Result<(), Box<dyn std::error::Error
         let started = renderer.start(0)?;
         Ok(renderer.finish(started)?.picture.pixels().to_le_bytes())
     };
-    let (one, two) = (draw(before)?, draw(after)?);
-    let different = one.iter().zip(&two).filter(|(a, b)| a != b).count();
+    // The same scene without the seeds that the split has written down: it must look different, or
+    // the comparison would say nothing.
+    let mut bare = after.clone();
+    for object in &mut bare.objects {
+        object.build = Default::default();
+    }
+    let (one, two, three) = (draw(before)?, draw(after)?, draw(&bare)?);
+    let differ = |other: &[u8]| one.iter().zip(other).filter(|(a, b)| a != b).count();
     println!(
-        "before and after the split: {} bytes, {different} of them different",
-        one.len()
+        "{} bytes. Different after the split: {}; with the seeds taken away: {}",
+        one.len(),
+        differ(&two),
+        differ(&three)
     );
-    assert!(
-        one == two && one.iter().any(|byte| *byte != one[0]),
-        "the split has changed the picture"
-    );
+    assert!(one == two, "the split has changed the picture");
+    assert!(one != three, "the picture does not show the seeds");
     Ok(())
 }
