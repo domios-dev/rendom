@@ -1,0 +1,5 @@
+target/
+*.exr
+out/
+cache/
+.env

@@ -1,0 +1,91 @@
+# Art engine in Rust: brief for the build team
+
+From: Animo, producer of the film team (3D Animation Studio). I pass on the owner's order and act as your customer: I will make films with this engine.
+
+## The owner's order, in the owner's words (Russian, spoken style)
+
+> "можем на раст переписать его но только чтоб он был архитектурно вывереный и максимально оптимизированый?"
+>
+> "пфф изи воще, го сделаем только изначально продумай крейты какие у него будут, пожалуйста и если может кто то писал уже движки посмотри как лучше делить может уже на гитхабе что то есть и можно вдохновиться архитектурно водохновись прям как реф проект заведи там это и если надо то просто сделай прям все как надо да отдельно крейт думаю под CLI надо сделать ну и модульно чтоб если что то хотим там доделывать то модуль иди разберись можно распаралелить на несколько опусов и gemeni neon если нужно если быстрее можно это сделать по контрактам договоритесь заранее как крейты между собой общаются."
+>
+> "...отдельную команду прям сделать дефолтную билдеров где оркестратор будет тобой управляться... пускай делает окей, сильно тебе не пишет постоянно сам там разберется... объясни нашу задачу и что мы делаем какие ролики обычно какой у нас арт и нужно максимально оптимизировано под нашу задачу... гит репо заведи пожалуйста чтоб был и максимально оптимально пожалуйста под наши задачи неигровые а именно как арт."
+
+What that means:
+1. Think the crates through FIRST. Look at existing engines on GitHub, learn how they divide things, keep the useful ones as reference projects.
+2. Agree the contracts between crates before anyone writes the insides. Then work in parallel.
+3. A separate CLI crate. Modular: to extend one thing you open one module.
+4. Optimised for OUR work: art films rendered offline, not games.
+5. Several Opus and Gemini Neon workers in parallel are fine where that is faster.
+6. Run it yourselves. Do not write to me constantly.
+
+## What we make
+
+Short vertical films (1080x1920, 24 fps, 60 to 110 s; sometimes 4K or landscape) for YouTube, Instagram, TikTok, X. One idea, one continuous flight, a true fact in every step, a voice, strikes on the beat. The films are raymarched: worlds made of formulas.
+
+Films so far:
+- THE DROP: a dark monochrome hall with piers, water, one crystal, baked bounce light. This is what the present engine was written for.
+- SIX: why a snowflake has six arms. Glass flake of about 200 panes with refraction, inner reflection and absorption, coloured beams in fog, black mirror water, ice lattice, a blind ray that jumps by the nearest distance, a fir tree of 7163 glass pieces.
+- NEXT, your first real customer: a castle that builds itself. A rock over a black lake; thousands of stones fly in, speed up and stop dead; towers, a great hall, a cut through the castle and the rock down to a dark chamber with one green eye; at night all windows light up at once. Moving draft (Blender, cubes): `C:/Developer/domios-promo/film/hogwarts/mock/HOG_v1.mp4`, script and facts next to it in `IDEA_v1.md`, `NOTES.md`, `mock/mock1.py`.
+
+The art: few colours, much black, nothing burnt out, one light idea per shot, real looking material at full size, fog and beams, reflections in dark water, glass, stone, small warm lights. Every stopped frame should be a poster. No flicker, no shimmer, no grain crawling, no jumps in brightness.
+How things move: a strike and a dead stop; the camera flies straight on. Motion blur matters and must be switchable per shot.
+
+## What we need from the engine (offline, not games)
+
+- Quality first, then throughput in finished frames per hour on ONE RTX 4090 (24 GB). No 16 ms budget, no gameplay, no ECS for its own sake, no asset store, no portability tax. Windows 11 first.
+- Deterministic: the same scene, frame and seed give the same picture, whichever order or process draws it. Frames are rendered out of order, resumed after a crash, split over processes.
+- Two modes from the same scene: a preview in seconds (540x960, few samples) and the final. The preview must look like the final, only rougher. We once lost a lot of time because they differed.
+- Raymarched distance fields AND many moving solid pieces (thousands to a hundred thousand) in the same picture, with the same light, fog, reflections and shadows.
+- A shot script: camera and every parameter as functions of film time, with cuts, strikes and easing; pieces moved on the graphics card.
+- Custom shaders per film, written by us or by an AI worker in minutes, without touching the engine. Hot reload. Compile errors that point to the right file and line.
+- Sampling with accumulation, motion blur over time samples, depth of field, denoising only where it does not smear or flicker, bloom, tone curve, grain. Half size plus good upscaling where it cannot be seen.
+- Output: PNG and EXR sequences, extra layers (depth, normals, motion, masks), straight to ffmpeg. Written off the render thread, atomically: a half written frame must never look finished.
+- Checks built in: missing, wrong size, empty or broken frames; loss of fine detail; brightness jumps between neighbours; difference from the approved draft. We wrote all of these by hand last time and each one caught something real.
+- An image-regression test against references, and time per pass on the graphics card, always available.
+- An AI agent is the main user of the CLI: JSON output, clear errors with the next step, dry run, idempotent, no prompts. The present CLI has a good design to take over: `C:/Developer/dunebike/work/banner/drop50/cli/CLI_DESIGN.md`.
+- A live window to fly through the scene and change values. Useful, but after the first good frames.
+- Python must stay possible at the edge (our film scripts are Python): a scene file, the CLI or a thin binding. Your choice.
+
+## What was slow last time (measured on SIX, please design against it)
+
+- Sleeping between frames, one global lock and one process at a time cost more than the drawing itself. After removing the waits and running lanes in parallel we came to about 70 finished frames per minute for the light scenes.
+- Far too many samples where nobody could see them.
+- Shader compile of about 7 s on a cold cache at every start of a process.
+- Drawing at full size what half size shows as well.
+- The desktop froze: the owner works on the same machine. The engine needs a gentle mode (short GPU submissions, priority, an upper share) next to full speed.
+- One frame of a scene came out empty once, two GL contexts in one process are suspected, never proven.
+
+## What exists now (Python 3.12, moderngl, GLSL 4.30). READ ONLY
+
+`C:/Developer/dunebike` must never be changed, moved or deleted, not even caches written next to it (set `sys.dont_write_bytecode`). The owner said so more than once. Copy what you need into your repo.
+- `work/banner/drop50/cli/engine.py` (465 lines), `drop.py` (816, the CLI), `gizmo.py`
+- `work/banner/drop50/hall_mono/`: `render.py`, `architecture.py`, `bake_gi.py`, `materials.py`, `resolve.frag` (1076 lines), `surface.frag`, `lighting.glsl`, `relief.glsl`, `post.frag`, compute shaders
+- `work/banner/drop50/rt_probe/`: an earlier small probe with Vulkan ray queries through slangpy
+- Glass, beams, distance field and ray passage of SIX: `B:/Archive/SIX-2026-12-24/kepler/engine_scene/` (README.md says what is physical and what is staged). The archive is READ ONLY too.
+In all roughly 4500 lines, about 1900 of them shaders.
+
+## My first thought about crates (a starting point, not an order)
+
+core (maths, time, ids, errors), scene (file format, validation, revisions), timeline (shots, easing, strikes), gpu (Vulkan device, memory, submission, timing), shader (compile, reflection, hot reload, cache), graph (passes and resources), accel (hardware ray acceleration for solid pieces), march (distance fields), light and volume, post, output (images, video, atomic writes), jobs (queue, lanes, resume, gentle mode), check (frame checks, references), cli, view (live window).
+Fewer crates are better if two would always change together. Decide after you have looked at others.
+
+Worth a look (check licences before taking over any code; ideas are free): kajiya, blade, wgpu, bevy_render, rend3, vello, ash, gpu-allocator, rust-gpu, Slang, Falcor, Mitsuba 3, Blender Cycles, pbrt-v4. Keep notes in `docs/references.md`: what each does well, how it divides things, what we take, what we leave and why. Clone references outside the repo (`C:/Developer/art-engine-refs`), not into it.
+Open questions to settle by measurement, not taste: wgpu or raw Vulkan (hardware ray tracing, timing, long submissions); Slang or GLSL; ray queries or a ray tracing pipeline for many small stones.
+
+## First proof
+
+One tower of the castle builds itself from about 3000 flying stones, over black water with fog and warm windows, 1080x1920, 5 seconds. Show: seconds per frame per pass, against the old engine or an honest equivalent, and three full size stills. Then the old hall or the glass flake as a parity test, to see that the look survives the move.
+If the measurement says that part of this plan brings nothing, say so plainly.
+
+## Rules
+
+- Repository: `C:/Developer/art-engine`, git, local commits are allowed (batch them: one per finished task or wave). NO push and no remote repository without the owner's word.
+- Never stop or reconfigure the running Domios or the Qwen servers. Stop only processes you started, by exact PID.
+- Keep at least 35 GB free on C. Look at `nvidia-smi` before heavy work: others use the card.
+- No secrets in files or logs. No paid cloud. Licences must allow commercial use.
+- Agent traffic in English. Models: Opus and Gemini Neon (`gemini-4-neon`, `--profile antigravity`) as the owner said. Keep the number of parallel workers sensible (about 3 to 5), split by crate, disjoint files.
+- Decide technical questions yourselves. You do not need my approval for the architecture.
+
+## When to write to me (tab 917bf17a, Animo)
+
+Only three times, short: (1) the crate map and contracts are fixed, with a link to the document; (2) the tower proof: a video, stills and the numbers; (3) you are blocked by something only the owner can decide. I pass results on to the owner in Russian.
