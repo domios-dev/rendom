@@ -140,12 +140,12 @@ const EXPORT_CLIP_ERRORS: &[ErrorDoc] = &[
 
 pub const COMMANDS: &[Command] = &[Command {
     path: &["export", "clip"],
-    topic: "exporting",
+    topic: "rendering",
     summary: "Encode rendered frames into a constant-frame-rate video clip and write verified clip.json beside it.",
     usage: "rendom export clip [--scene FILE] [--dir DIR] [--time FILE] [--out FILE] [--quality NAME] [--range A..B] [--codec h264|h265|prores] [--crf N] [--dry-run] [--json]",
     args: EXPORT_CLIP_ARGS,
     example: Example {
-        command: "rendom export clip --scene tests/fixtures/first/scene.json --dir out/final --out out/final/clip.mp4",
+        command: "rendom export clip --scene scene.json --dir out/draft --out out/draft/clip.mp4",
         needs_gpu: false,
         expect: "JSON envelope with ok=true, data.clip, data.clip_json, data.metadata, and data.probe verified by ffprobe.",
     },

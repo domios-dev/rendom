@@ -168,12 +168,12 @@ const FILM_CHECK_ERRORS: &[ErrorDoc] = &[
 
 pub const COMMANDS: &[Command] = &[Command {
     path: &["film", "check"],
-    topic: "checking",
+    topic: "looking",
     summary: "Check rendered frames for missing/broken files, exposure, still stretches, brightness jumps, and damaged regions.",
     usage: "rendom film check [--scene FILE] [--dir DIR] [--time FILE] [--range A..B] [--quality NAME] [--max-black SHARE] [--max-burnt SHARE] [--min-brightness LUMA] [--max-brightness LUMA] [--max-jump DELTA] [--check-regions] [--json]",
     args: FILM_CHECK_ARGS,
     example: Example {
-        command: "rendom film check --scene tests/fixtures/first/scene.json --dir out/final --range 0f..48f",
+        command: "rendom film check --scene scene.json --dir out/draft --range 0f..2f",
         needs_gpu: false,
         expect: "JSON envelope with ok=true, exposure summary, still_stretches, brightness_jumps, and region_glitches (exit 6 on any finding).",
     },
