@@ -7,7 +7,8 @@ use crate::evaluate::{Needs, Step, Ticks, Window};
 use crate::operator::{Operator, ParameterKind as P};
 use rendom_core::attribute::{Column, Kind, Table};
 use rendom_core::math::{Turn, Vec3, add, mix, scale, slerp, turn_around};
-use rendom_core::{Error, Failure, TICKS_PER_SECOND, random};
+use rendom_core::{Error, Failure, Knob, TICKS_PER_SECOND, random};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::f32::consts::{PI, TAU};
 
@@ -16,6 +17,19 @@ const REST: [(&str, Kind); 3] = [
     ("rest_turn", Kind::Turn),
     ("full_size", Kind::Vec3),
 ];
+/// The own axes of a piece, in the order of its sizes.
+const AXES: &[Cow<str>] = &[Cow::Borrowed("x"), Cow::Borrowed("y"), Cow::Borrowed("z")];
+
+pub(crate) fn flight(default: f32) -> Knob {
+    let see = "how long one piece is on its way";
+    Knob::number("flight", "s", [0.02, 600.0], default, see)
+}
+
+pub(crate) fn power(default: f32) -> Knob {
+    let see = "1 is even, above 1 it speeds up into the hit, below 1 it slows down";
+    Knob::number("power", "", [0.2, 8.0], default, see)
+}
+
 const NOW: [(&str, Kind); 3] = [
     ("place", Kind::Vec3),
     ("turn", Kind::Turn),
@@ -26,15 +40,35 @@ const NOW: [(&str, Kind); 3] = [
 pub fn hang_operator() -> Operator {
     Operator::engine(
         "hang",
-        "From \"at\" on moves by hang_offset within \"rise\" seconds and sways there, until a \
-         strike. sway: metres in x, y, z; period: seconds of one sway",
+        "From \"at\" on moves by hang_offset and sways there, until a strike",
         &[NOW[0], ("hang_offset", Kind::Vec3), ("seed", Kind::U32)],
         &NOW[..1],
         &[
-            ("at", P::Time),
-            ("rise", P::Span),
-            ("sway", P::Vector),
-            ("period", P::Span),
+            (P::Time, Knob::moment("at", "the moment it leaves its rest")),
+            (
+                P::Span,
+                Knob::number(
+                    "rise",
+                    "s",
+                    [0.0, 60.0],
+                    1.0,
+                    "how long it takes to its place in the air",
+                ),
+            ),
+            (
+                P::Vector,
+                Knob::three(
+                    "sway",
+                    "m",
+                    [-20.0, 20.0],
+                    [0.05, 0.05, 0.15],
+                    "how far it sways to each side in x, y and z",
+                ),
+            ),
+            (
+                P::Span,
+                Knob::number("period", "s", [0.1, 600.0], 4.0, "how long one sway lasts").fine(),
+            ),
         ],
     )
 }
@@ -72,11 +106,17 @@ pub(crate) fn hang<'a>(needs: &Needs<'a>) -> Result<Step<'a>, Error> {
 pub fn strike_operator() -> Operator {
     Operator::engine(
         "strike",
-        "Drives every piece from where it is to its rest; all stop dead at \"land\". flight: \
-         seconds; power: 2.2 speeds up",
+        "Drives every piece from where it is to its rest; all stop dead at \"land\"",
         &[NOW, REST].concat(),
         &NOW,
-        &[("land", P::Time), ("flight", P::Span), ("power", P::Number)],
+        &[
+            (
+                P::Time,
+                Knob::moment("land", "the moment all pieces stop dead at home"),
+            ),
+            (P::Span, flight(0.4)),
+            (P::Number, power(3.0)),
+        ],
     )
 }
 
@@ -111,7 +151,10 @@ pub fn stop_operator() -> Operator {
         "From \"at\" on every piece is exactly at rest, whatever moved it before",
         &[NOW, REST].concat(),
         &NOW,
-        &[("at", P::Time)],
+        &[(
+            P::Time,
+            Knob::moment("at", "the moment everything stands still"),
+        )],
     )
 }
 
@@ -138,8 +181,7 @@ pub fn fall_operator() -> Operator {
     Operator::engine(
         "fall",
         "Falls from \"at\" + fall_after with fall_speed (m/s), turning by tumble (radians/s), and \
-         lies still on the floor. gravity: m/s2; drag: share of the sideways speed lost per \
-         second; floor: height in metres",
+         lies still on the floor",
         &[
             NOW[0],
             NOW[1],
@@ -150,10 +192,41 @@ pub fn fall_operator() -> Operator {
         ],
         &NOW[..2],
         &[
-            ("at", P::Time),
-            ("gravity", P::Number),
-            ("drag", P::Number),
-            ("floor", P::Number),
+            (
+                P::Time,
+                Knob::moment("at", "the moment the first piece breaks off"),
+            ),
+            (
+                P::Number,
+                Knob::number(
+                    "floor",
+                    "m",
+                    [-10_000.0, 10_000.0],
+                    0.0,
+                    "the height it lies still on",
+                ),
+            ),
+            (
+                P::Number,
+                Knob::number(
+                    "gravity",
+                    "m/s2",
+                    [0.1, 100.0],
+                    9.81,
+                    "low floats down, high drops hard",
+                ),
+            ),
+            (
+                P::Number,
+                Knob::number(
+                    "drag",
+                    "1/s",
+                    [0.0, 20.0],
+                    0.5,
+                    "how soon the air stops its way to the side",
+                )
+                .fine(),
+            ),
         ],
     )
 }
@@ -222,8 +295,7 @@ pub fn swap_operator() -> Operator {
     Operator::engine(
         "swap",
         "Flies to swap_place and swap_turn and stops there dead at \"land\"; a piece whose \
-         swap_place is its rest stays. flight: seconds; power: 2.2 speeds up; side: metres it \
-         keeps to its right on the way",
+         swap_place is its rest stays",
         &[
             NOW[0],
             NOW[1],
@@ -234,10 +306,22 @@ pub fn swap_operator() -> Operator {
         ],
         &NOW[..2],
         &[
-            ("land", P::Time),
-            ("flight", P::Span),
-            ("power", P::Number),
-            ("side", P::Number),
+            (
+                P::Time,
+                Knob::moment("land", "the moment both stop dead in the other's place"),
+            ),
+            (P::Span, flight(1.0)),
+            (P::Number, power(2.0)),
+            (
+                P::Number,
+                Knob::number(
+                    "side",
+                    "m",
+                    [-100.0, 100.0],
+                    1.0,
+                    "how wide the two pass around each other",
+                ),
+            ),
         ],
     )
 }
@@ -333,14 +417,20 @@ pub fn grow_operator() -> Operator {
     Operator::engine(
         "grow",
         "Opens along one own axis out of the anchor and is full at \"land\" + arrive; the other \
-         two sizes stay. axis: 0, 1 or 2; flight: seconds of growing; power: 1 is even",
+         two sizes stay",
         &[NOW[2], ("arrive", Kind::I32)],
         &NOW[2..],
         &[
-            ("land", P::Time),
-            ("flight", P::Span),
-            ("power", P::Number),
-            ("axis", P::Number),
+            (
+                P::Time,
+                Knob::moment("land", "the moment the last piece is full"),
+            ),
+            (
+                P::Number,
+                Knob::word("axis", AXES, "z", "the own direction it grows in"),
+            ),
+            (P::Span, flight(1.0)),
+            (P::Number, power(1.0)),
         ],
     )
 }

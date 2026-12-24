@@ -38,7 +38,7 @@ rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-layout re
 
 | Crate | Owns | Does not own | Main public types | Error codes |
 |---|---|---|---|---|
-| `core` | shared words: names, time, camera, attributes, records of piece, point and hit, random numbers, digest, errors; the same in `slang/` | anything that acts | `Name`, `Tick`, `FilmTime`, `Table`, `PieceRest`, `PieceNow`, `Ray`, `Hit`, `Error` | `name.` `clock.` `attribute.` `digest.` |
+| `core` | shared words: names, time, camera, attributes, records of piece, point and hit, random numbers, digest, knobs, errors; the same in `slang/` | anything that acts | `Name`, `Tick`, `FilmTime`, `Table`, `PieceRest`, `PieceNow`, `Ray`, `Hit`, `Knob`, `Error` | `name.` `clock.` `attribute.` `digest.` `knob.` |
 | `files` | moving a finished file onto its final name, patient with other programs | anything else | `replace` | - |
 | `motion` | operators: declaration, graph, processor version, Slang | ray structures, drawing | `Operator`, `Graph`, `Motion`, `pieces_at`, `card::Mover`, `copy_to_points` | `operator.` |
 | `scene` | objects, groups, shots, state at a time | relations, revisions, quality | `Scene`, `FrameState`, `state_at` | `scene.` |
@@ -154,6 +154,7 @@ An operator is a **named shader function**, built in or from the film, with decl
 A `Graph` is plain data: a list of nodes, each with a stable name, its operator, its inputs and its parameters. An input must stand earlier in the list, so a circle cannot be written. The last node is the result. A node view stays possible; there is no compiler for expressions.
 
 - `Operator::check` and `Graph::check` name all mistakes at once.
+- **Knobs.** `Knob` (core) is the one form for a value an author may turn, in materials, operators, lights and brushes: name, unit, range, default, one sentence on what one sees, and whether it is fine tuning. Each parameter of an engine operator has one (`Operator::knobs`); a film may give its own. A missing value takes its default, only a moment of the film must be given; a value outside is refused with the range (`operator.parameter`). `grow` takes `axis` as `x`, `y` or `z`.
 - Each engine operator has a plain version on the processor, against which the card is tested. `pieces_at` is the way in.
 - `arrival` ("assemble"): a piece waits at `start_place`, flies for `flight` seconds with progress `u ^ power`, loses its `spin` on the way and stops dead at `land + arrive`. `lift` is the height of its arc. From that tick on it is at rest bit for bit.
 - The others follow a node named in `inputs` and need these columns:

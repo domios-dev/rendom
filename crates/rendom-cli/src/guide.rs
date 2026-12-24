@@ -696,13 +696,20 @@ fn list_operators() -> (String, Value, Vec<String>) {
     for op in &ops {
         writeln!(text, "{} ({})", op.name, op.file).ok();
         writeln!(text, "  about:  {}", op.about).ok();
-        writeln!(text, "  params (all required, no default):").ok();
-        for (name, kind) in &op.parameters {
-            let (unit, range) = operator_param_info(name.as_str(), *kind);
+        writeln!(text, "  params (left out, one takes its default):").ok();
+        for knob in &op.knobs {
+            let default = knob
+                .default
+                .as_ref()
+                .map_or("required".to_owned(), |value| value.to_string());
             writeln!(
                 text,
-                "    {:<10} unit: {:<16} range: {:<14} default: required",
-                name, unit, range
+                "    {:<8} {:<26} default: {:<18} {}{}",
+                knob.name,
+                knob.allowed(),
+                default,
+                knob.see,
+                if knob.fine { " (fine tuning)" } else { "" }
             )
             .ok();
         }
@@ -721,16 +728,18 @@ fn list_operators() -> (String, Value, Vec<String>) {
         writeln!(text).ok();
 
         let params_json: Vec<Value> = op
-            .parameters
+            .knobs
             .iter()
-            .map(|(n, k)| {
-                let (unit, range) = operator_param_info(n.as_str(), *k);
+            .map(|knob| {
+                let kind = op.parameters.iter().find(|(n, _)| n.as_str() == knob.name);
                 json!({
-                    "name": n.as_str(),
-                    "kind": param_kind_name(*k),
-                    "unit": unit,
-                    "range": range,
-                    "default": Value::Null,
+                    "name": knob.name,
+                    "kind": kind.map(|(_, kind)| param_kind_name(*kind)),
+                    "unit": knob.unit,
+                    "range": knob.allowed(),
+                    "default": knob.default,
+                    "see": knob.see,
+                    "fine": knob.fine,
                 })
             })
             .collect();
@@ -1027,25 +1036,6 @@ fn param_kind_name(kind: ParameterKind) -> &'static str {
         ParameterKind::Vector => "vector",
         ParameterKind::Time => "time",
         ParameterKind::Span => "span (s)",
-    }
-}
-
-/// Unit and allowed range matching `rendom-motion`'s `Operator::fault` rules.
-fn operator_param_info(name: &str, kind: ParameterKind) -> (&'static str, &'static str) {
-    match (name, kind) {
-        ("flight" | "period", ParameterKind::Span) => ("seconds", "> 0 (1+ tick)"),
-        (_, ParameterKind::Span) => ("seconds", ">= 0"),
-        (_, ParameterKind::Time) => ("strike or s", "any finite"),
-        ("sway", ParameterKind::Vector) => ("metres [x,y,z]", "finite"),
-        (_, ParameterKind::Vector) => ("vec3", "finite"),
-        ("power", _) => ("exponent", "> 0"),
-        ("gravity", _) => ("m/s^2", "> 0"),
-        ("swirl", _) => ("metres", "> 0"),
-        ("drag", _) => ("1/s", ">= 0"),
-        ("floor" | "side" | "amount", _) => ("metres", "finite"),
-        ("axis", _) => ("axis index", "0, 1 or 2"),
-        ("which", _) => ("seed number", "finite"),
-        _ => ("number", "finite"),
     }
 }
 

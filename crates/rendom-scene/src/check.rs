@@ -473,6 +473,8 @@ pub(crate) fn check_time(scene: &Scene, time: &FilmTime) -> Vec<Error> {
             }
         }
     }
+    let mut operators = engine_operators();
+    operators.extend(scene.film.operators.iter().cloned());
     for object in &scene.objects {
         let ops = match &object.build {
             Build::Solid { operators, .. }
@@ -481,8 +483,11 @@ pub(crate) fn check_time(scene: &Scene, time: &FilmTime) -> Vec<Error> {
             Build::Plane | Build::Field => continue,
         };
         for node in ops {
-            for value in node.set.values() {
-                if let Value::Time(when) = value
+            let operator = operators.iter().find(|o| o.name == node.operator);
+            for (name, value) in &node.set {
+                // A text may also be a word of a knob: "axis": "x".
+                if operator.is_some_and(|operator| operator.is_time(name))
+                    && let Value::Time(when) = value
                     && let Err(err) = when.resolve(&time.strikes)
                 {
                     errors.push(err);

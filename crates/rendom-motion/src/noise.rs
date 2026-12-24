@@ -4,22 +4,57 @@ use crate::evaluate::{Needs, Step, Window};
 use crate::operator::{Operator, ParameterKind as P};
 use rendom_core::attribute::Kind;
 use rendom_core::math::{Vec3, add, scale};
-use rendom_core::{Error, random};
+use rendom_core::{Error, Knob, random};
 
 /// What the operator says about itself.
 pub fn operator() -> Operator {
     Operator::engine(
         "noise",
-        "Pushes pieces or points about by up to \"amount\" metres in each direction. swirl: metres \
-         over which the push changes; period: seconds in which it changes; which: another number \
-         is another noise. It never rests by itself: put a strike or a stop after it",
+        "Pushes pieces or points about, neighbours alike. It never rests by itself: put a strike or a stop after it",
         &[("place", Kind::Vec3), ("rest_place", Kind::Vec3)],
         &[("place", Kind::Vec3)],
         &[
-            ("amount", P::Number),
-            ("swirl", P::Number),
-            ("period", P::Span),
-            ("which", P::Number),
+            (
+                P::Number,
+                Knob::number(
+                    "amount",
+                    "m",
+                    [0.0, 1_000.0],
+                    0.3,
+                    "how far it is pushed at most, in x, y and z",
+                ),
+            ),
+            (
+                P::Number,
+                Knob::number(
+                    "swirl",
+                    "m",
+                    [0.01, 10_000.0],
+                    4.0,
+                    "small tears neighbours apart, large carries them along together",
+                ),
+            ),
+            (
+                P::Span,
+                Knob::number(
+                    "period",
+                    "s",
+                    [0.05, 600.0],
+                    3.0,
+                    "short trembles, long drifts",
+                ),
+            ),
+            (
+                P::Number,
+                Knob::number(
+                    "which",
+                    "",
+                    [0.0, 1_000_000.0],
+                    0.0,
+                    "another number is another noise",
+                )
+                .fine(),
+            ),
         ],
     )
 }

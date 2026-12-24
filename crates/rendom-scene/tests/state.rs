@@ -121,7 +121,7 @@ fn a_solid_that_the_film_moves_is_answered_and_only_its_place_is_unknown() {
 fn what_has_no_height_yet_is_not_there() {
     let (_, time) = fixture();
     let scene = with_motion(
-        r#"{"name": "in", "operator": "grow", "set": {"land": "box.hit", "flight": 0.5, "power": 1, "axis": 2}}"#,
+        r#"{"name": "in", "operator": "grow", "set": {"land": "box.hit", "flight": 0.5, "power": 1, "axis": "z"}}"#,
     );
     let state = state_at(&scene, &time.strikes, Tick(0)).unwrap();
     let size = state.object("flying_box").unwrap().space().unwrap().size;

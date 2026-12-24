@@ -109,7 +109,7 @@ pub fn graphs() -> Vec<(&'static str, Graph)> {
         (
             "grow",
             after(
-                r#"{"name": "in", "operator": "grow", "inputs": ["fly"], "set": {"land": "tower.hit+1", "flight": 5, "power": 1, "axis": 1}}"#,
+                r#"{"name": "in", "operator": "grow", "inputs": ["fly"], "set": {"land": "tower.hit+1", "flight": 5, "power": 1, "axis": "y"}}"#,
             ),
         ),
         (
