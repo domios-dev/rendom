@@ -106,6 +106,8 @@ rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-layout re
 
 - All of these are **static**. An operator writes only `place`, `turn`, `size` (points: `place`, `radius`) and attributes of the film. A declaration that wants to write a static one is refused (`operator.writes_static`).
 - Points have the same, without size, turn and anchor, but with `rest_radius`.
+- **Object space.** In a scene or external table file, `rest_place`, `rest_turn` and `start_place` (and the places of points) count from the object's own middle (`at`), unturned (`yaw = 0`). `Object::pieces()` and `Object::points()` add `at` and `yaw` once on the processor, so moving or turning an object carries every piece and its flight along; `lift` stays upright, and `anchor_place`, `anchor_turn` and `pattern_offset` stay in the piece's own space. Motion, geometry and the card always receive places in the world.
+- **External tables.** `table` of pieces or points may be inline or `{"file": "tables/tower_wall.<digest8>.json", "digest": "<sha256>"}` (schema `rendom.table/1`, holding `maker` and `columns`). `Scene::load` loads them through a caller-provided reader and checks `digest` when present.
 - **A film adds a value** by adding a column with a new name. It goes to the card as its own buffer without gaps, with the row as index.
 - **The row on the card** counts through the pieces of all objects, joined in the order of the scene; columns of a film are joined in the same order. `pieces_at` answers for one object and counts from 0.
 - **Order.** Rows of pieces are sorted by `arrive`, so the landed ones are always the first so many: `Motion::new(table, graph, strikes)?.landed(open, close)` counts the rows that are exactly at rest at every tick from `open` to `close`. The row is therefore not a name. Whatever has to stay the same from frame to frame uses `id` or `seed`.
@@ -337,11 +339,13 @@ The scene, shortened. The stones of one material are one object:
 {"name": "tower_wall", "class": "tower", "size": [11.4, 11.4, 35.2], "at": [14, 4, 17.6], "look": "slate_wall",
  "build": {"kind": "pieces",
   "table": {"id": {"u32": [0, 1]}, "seed": {"u32": [2086981357, 1118887812]},
-   "rest_place": {"vec3": [[19.04, 4.77, 0.34], [18.89, 5.51, 0.33]]}, "full_size": {"vec3": [[0.43, 0.62, 0.65], [0.44, 0.81, 0.65]]},
-   "start_place": {"vec3": [[70.7, -1.0, -18.4], [80.4, 41.0, -24.0]]}, "spin": {"vec3": [[2.4, -3.4, 0.1], [0.5, -2.8, 0.2]]},
+   "rest_place": {"vec3": [[5.04, 0.77, -17.26], [4.89, 1.51, -17.27]]}, "full_size": {"vec3": [[0.43, 0.62, 0.65], [0.44, 0.81, 0.65]]},
+   "start_place": {"vec3": [[56.7, -5.0, -36.0], [66.4, 37.0, -41.6]]}, "spin": {"vec3": [[2.4, -3.4, 0.1], [0.5, -2.8, 0.2]]},
    "lift": {"f32": [5.2, 7.0]}, "arrive": {"i32": [-137934, -137286]}},
   "operators": [{"name": "fly", "operator": "arrival", "set": {"land": "tower.hit", "flight": 0.62, "power": 2.2}}]}}
 ```
+
+In a real film scene, `"table"` points to an external file `{"file": "tables/tower_wall.<digest8>.json", "digest": "<sha256>"}` so the scene text stays short. Places in the table count from `at` (`[14, 4, 17.6]`), unturned, and `Object::pieces()` places them in the world.
 
 What happens for sample 3 of frame 40:
 
