@@ -1,9 +1,8 @@
 //! What an operator says about itself, and how operators are joined.
 
-use crate::evaluate::small;
 use rendom_core::attribute::{Kind, PIECE_MOVING, PIECE_STATIC, POINT_MOVING, POINT_STATIC, Table};
 use rendom_core::math::Vec3;
-use rendom_core::{Error, Failure, Name, Strikes, Tick, When};
+use rendom_core::{Error, Failure, Knob, Name, Range, Setting, Strikes, Tick, When};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -21,7 +20,7 @@ pub struct Port {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ParameterKind {
-    /// A number; its unit stands in the operator's description.
+    /// A number. Its knob may offer words instead: the shader gets the place of the word, from 0.
     Number,
     /// Three numbers.
     Vector,
@@ -47,12 +46,12 @@ impl ParameterKind {
 
 /// What an operator declares. The function itself is written in Slang and is a pure function
 /// of the tick, the attributes it reads and its parameters: no memory, no other element.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Operator {
     /// Stable name. It never changes, because scene files and a later node view hold on to it.
     pub name: Name,
-    /// One sentence for the author, with the unit of each parameter.
+    /// One sentence for the author. What a parameter does stands in its knob.
     pub about: String,
     /// The Slang file. A film's file is relative to the film's folder.
     pub file: String,
@@ -60,8 +59,13 @@ pub struct Operator {
     pub reads: Vec<Port>,
     /// Attributes it writes: moving ones only.
     pub writes: Vec<Port>,
-    /// Its parameters. A node must set every one.
+    /// Its parameters, as the shader gets them. A node sets each one that has no default.
     pub parameters: BTreeMap<Name, ParameterKind>,
+    /// Unit, range, default and meaning of the parameters, the important ones first. Every
+    /// operator of the engine has one for each. A film may leave them out; then every finite
+    /// value is allowed and has to be given.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub knobs: Vec<Knob>,
 }
 
 /// The value of a parameter in a node.
@@ -72,7 +76,8 @@ pub enum Value {
     Number(f64),
     /// Three numbers.
     Vector([f32; 3]),
-    /// A strike with seconds added, as text. Plain seconds are read as [`Value::Number`].
+    /// A strike with seconds added, as text. Plain seconds are read as [`Value::Number`]. A word
+    /// of a knob, such as `"x"`, also stands here, because only the operator knows which it is.
     Time(When),
 }
 
@@ -110,14 +115,6 @@ pub(crate) enum Finished {
     Tick(i32),
 }
 
-fn wrong(node: &Node, parameter: &Name, what: &str) -> Error {
-    refused(
-        "operator.parameter",
-        format!("\"{parameter}\" of \"{}\" {what}", node.name),
-        "correct it in the node; the operator's \"about\" names the units",
-    )
-}
-
 fn refused(code: &str, message: String, next: &str) -> Error {
     Error::new(Failure::Refused, code, message, next)
 }
@@ -148,7 +145,7 @@ impl Operator {
         about: &str,
         reads: &[(&str, Kind)],
         writes: &[(&str, Kind)],
-        parameters: &[(&str, ParameterKind)],
+        knobs: &[(ParameterKind, Knob)],
     ) -> Self {
         let valid = |text: &str| Name::new(text).expect("a valid name");
         let ports = |list: &[(&str, Kind)]| {
@@ -164,65 +161,112 @@ impl Operator {
             file: format!("operators/{name}.slang"),
             reads: ports(reads),
             writes: ports(writes),
-            parameters: parameters.iter().map(|(n, k)| (valid(n), *k)).collect(),
+            parameters: knobs.iter().map(|(k, n)| (valid(&n.name), *k)).collect(),
+            knobs: knobs.iter().map(|(_, knob)| knob.clone()).collect(),
         }
     }
 
     /// The parameters of a node as the calculation wants them: strikes looked up, seconds as
-    /// ticks. The one place that knows which values an operator of the engine allows.
+    /// ticks, defaults where nothing is set.
     pub(crate) fn finish(
         &self,
         node: &Node,
         strikes: &Strikes,
     ) -> Result<BTreeMap<Name, Finished>, Error> {
         let one = |(name, kind): (&Name, &ParameterKind)| {
-            let value = node
-                .set
-                .get(name)
-                .ok_or_else(|| wrong(node, name, "is missing"))?;
-            let finished = match (kind, value) {
-                (ParameterKind::Number, Value::Number(x)) => Finished::Number(*x as f32),
-                (ParameterKind::Vector, Value::Vector(v)) => Finished::Vector(*v),
-                (ParameterKind::Time, Value::Time(when)) => {
-                    Finished::Tick(small(when.resolve(strikes)?)?)
-                }
-                (ParameterKind::Time | ParameterKind::Span, Value::Number(x)) => {
-                    Finished::Tick(small(Tick::from_seconds(*x))?)
-                }
-                _ => return Err(wrong(node, name, &format!("is no {kind:?}"))),
-            };
-            match self.fault(name, finished) {
-                Some(rule) => Err(wrong(node, name, rule)),
-                None => Ok((name.clone(), finished)),
-            }
+            let finished = self.parameter(node, name, *kind, Some(strikes))?;
+            Ok((name.clone(), finished.expect("the strikes are known")))
         };
         self.parameters.iter().map(one).collect()
     }
 
-    /// What a finished value breaks, if anything.
-    fn fault(&self, name: &Name, value: Finished) -> Option<&'static str> {
-        let (number, finite) = match value {
-            Finished::Number(x) => (x, x.is_finite()),
-            Finished::Tick(tick) => (tick as f32, true),
-            Finished::Vector(v) => (0.0, v.iter().all(|x| x.is_finite())),
+    /// One finished parameter. The one place that knows what a node may set. `None`: it hangs on
+    /// a strike, and `strikes` are not known yet.
+    fn parameter(
+        &self,
+        node: &Node,
+        name: &Name,
+        kind: ParameterKind,
+        strikes: Option<&Strikes>,
+    ) -> Result<Option<Finished>, Error> {
+        let given = node.set.get(name);
+        let knob = self.knobs.iter().find(|knob| knob.name == name.as_str());
+        let of_node = |mut error: Error| {
+            error.code = "operator.parameter".into();
+            error.message = format!("node \"{}\": {}", node.name, error.message);
+            error
         };
-        if !finite {
-            return Some("is no number the card can hold");
+        if given.is_none() && knob.is_none_or(|knob| knob.default.is_none()) {
+            let next = knob.map_or("set it in the node", |knob| &knob.see);
+            let text = format!("\"{}\" needs \"{name}\" as {kind:?}", node.name);
+            return Err(refused("operator.parameter", text, next));
         }
-        if self.parameters.get(name) == Some(&ParameterKind::Span) && number < 0.0 {
-            return Some("must not be below 0 seconds");
+        if let (ParameterKind::Time, Some(Value::Time(when))) = (kind, given) {
+            return match strikes {
+                None if when.strike.is_some() => Ok(None),
+                strikes => {
+                    let tick = when.resolve(strikes.unwrap_or(&Strikes::default()))?;
+                    Ok(Some(Finished::Tick(tick.0 as i32)))
+                }
+            };
         }
-        // A film's operator says itself what it allows.
-        if self.file != format!("operators/{}.slang", self.name) {
-            return None;
-        }
-        match name.as_str() {
-            "flight" | "period" if number <= 0.0 => Some("must be at least one tick, 1/48000 s"),
-            "power" | "gravity" | "swirl" if number <= 0.0 => Some("must be above 0"),
-            "drag" if number < 0.0 => Some("must not be below 0"),
-            "axis" if ![0.0, 1.0, 2.0].contains(&number) => Some("must be 0, 1 or 2"),
+        // Seconds are kept in full; the knob compares in the precision of its table.
+        let mut seconds = None;
+        let setting = match given {
+            None => None,
+            Some(Value::Number(x)) => {
+                seconds = Some(*x);
+                Some(Setting::Number(*x as f32))
+            }
+            Some(Value::Vector(v)) => Some(Setting::Three(*v)),
+            Some(Value::Time(when)) => {
+                let text = when.to_string();
+                Some(Setting::Word(text.into()))
+            }
+        };
+        let setting = match (knob, setting) {
+            (Some(knob), setting) => knob.setting(setting).map_err(of_node)?,
+            (None, setting) => setting.expect("a missing one was refused above"),
+        };
+        let word = |word: &str| match knob.map(|knob| &knob.range) {
+            Some(Range::Words(words)) => words.iter().position(|one| one == word),
             _ => None,
-        }
+        };
+        let wrong = |what: &str| {
+            let text = format!("\"{name}\" in \"{}\" {what}", node.name);
+            refused("operator.parameter", text, "correct it in the node")
+        };
+        let finite = "is no number the card can hold";
+        let finished = match (kind, setting) {
+            (ParameterKind::Number, Setting::Number(x)) if x.is_finite() => Finished::Number(x),
+            (ParameterKind::Vector, Setting::Three(v)) if v.iter().all(|x| x.is_finite()) => {
+                Finished::Vector(v)
+            }
+            (ParameterKind::Number, Setting::Word(text)) => match word(&text) {
+                Some(place) => Finished::Number(place as f32),
+                None => return Err(wrong("is no Number")),
+            },
+            (ParameterKind::Time | ParameterKind::Span, Setting::Number(x)) => {
+                let seconds = seconds.unwrap_or(f64::from(x));
+                if !seconds.is_finite() {
+                    return Err(wrong(finite));
+                }
+                if kind == ParameterKind::Span && seconds < 0.0 {
+                    return Err(wrong("must not be below 0 seconds"));
+                }
+                let tick = When::tick(Tick::from_seconds(seconds)).resolve(&Strikes::default())?;
+                Finished::Tick(tick.0 as i32)
+            }
+            (ParameterKind::Number, Setting::Number(_))
+            | (ParameterKind::Vector, Setting::Three(_)) => return Err(wrong(finite)),
+            _ => return Err(wrong(&format!("is no {kind:?}"))),
+        };
+        Ok(Some(finished))
+    }
+
+    /// Does this value of a node name a moment of the film?
+    pub fn is_time(&self, parameter: &Name) -> bool {
+        self.parameters.get(parameter) == Some(&ParameterKind::Time)
     }
 
     /// Everything that is wrong with the declaration itself. A static attribute of the engine
@@ -281,6 +325,33 @@ impl Operator {
                     "operator.name_twice",
                     format!("\"{}\" would get two values \"{name}\"", self.name),
                     "give parameters other names than attributes, and not tick, row or inputs",
+                ));
+            }
+        }
+        for (i, knob) in self.knobs.iter().enumerate() {
+            errors.extend(knob.check());
+            let kind = self
+                .parameters
+                .iter()
+                .find(|(name, _)| name.as_str() == knob.name);
+            let fits = match (kind, &knob.default) {
+                (None, _) => false,
+                (Some((_, ParameterKind::Vector)), default) => {
+                    matches!(default, None | Some(Setting::Three(_)))
+                }
+                (Some((_, ParameterKind::Number)), default) => {
+                    matches!(default, None | Some(Setting::Number(_) | Setting::Word(_)))
+                }
+                (Some(_), default) => matches!(default, None | Some(Setting::Number(_))),
+            };
+            if !fits || self.knobs[..i].iter().any(|other| other.name == knob.name) {
+                errors.push(refused(
+                    "operator.knob",
+                    format!(
+                        "the knob \"{}\" of \"{}\" fits no parameter, or is there twice",
+                        knob.name, self.name
+                    ),
+                    "give each parameter one knob of its name, with a default of its kind",
                 ));
             }
         }
@@ -434,36 +505,12 @@ impl Graph {
 }
 
 fn parameters(node: &Node, operator: &Operator) -> Vec<Error> {
-    let mut errors = Vec::new();
-    for (name, kind) in &operator.parameters {
-        let fits = matches!(
-            (kind, node.set.get(name)),
-            (ParameterKind::Number, Some(Value::Number(_)))
-                | (ParameterKind::Vector, Some(Value::Vector(_)))
-                | (ParameterKind::Time, Some(Value::Time(_) | Value::Number(_)))
-                | (ParameterKind::Span, Some(Value::Number(_)))
-        );
-        // Without a strike the value can be judged at once.
-        let finished = match (kind, node.set.get(name)) {
-            (ParameterKind::Number, Some(Value::Number(x))) => Some(Finished::Number(*x as f32)),
-            (ParameterKind::Vector, Some(Value::Vector(v))) => Some(Finished::Vector(*v)),
-            (ParameterKind::Span, Some(Value::Number(x))) => {
-                let ticks = Tick::from_seconds(*x).0;
-                Some(Finished::Tick(ticks.clamp(-1, i64::from(i32::MAX)) as i32))
-            }
-            _ => None,
-        };
-        if let Some(rule) = finished.and_then(|value| operator.fault(name, value)) {
-            errors.push(wrong(node, name, rule));
-        }
-        if !fits {
-            errors.push(refused(
-                "operator.parameter",
-                format!("\"{}\" needs \"{name}\" as {kind:?}", node.name),
-                "set it in the node",
-            ));
-        }
-    }
+    let all = operator.parameters.iter();
+    // What hangs on a strike is judged when the strikes are known.
+    let one =
+        |(name, kind): (&Name, &ParameterKind)| operator.parameter(node, name, *kind, None).err();
+    let mut errors: Vec<Error> = all.filter_map(one).collect();
+    let known: Vec<&str> = operator.parameters.keys().map(Name::as_str).collect();
     for name in node
         .set
         .keys()
@@ -471,8 +518,12 @@ fn parameters(node: &Node, operator: &Operator) -> Vec<Error> {
     {
         errors.push(refused(
             "operator.unknown_parameter",
-            format!("\"{}\" has no parameter \"{name}\"", operator.name),
-            "remove it from the node",
+            format!(
+                "\"{}\" has no parameter \"{name}\"; it has: {}",
+                operator.name,
+                known.join(", ")
+            ),
+            "take one of these names, or remove it from the node",
         ));
     }
     errors

@@ -3,12 +3,12 @@
 //! `slang/arrival.slang` holds the same function for the card.
 
 use crate::evaluate::{Needs, Step, Ticks, Window};
-use crate::motions::{turn_after, way_gone};
+use crate::motions::{flight, power, turn_after, way_gone};
 use crate::operator::{Finished, Node, Operator, ParameterKind as P};
 use bytemuck::{Pod, Zeroable};
 use rendom_core::attribute::Kind;
 use rendom_core::math::{Vec3, mix, turn_around};
-use rendom_core::{Error, Name, PieceNow, PieceRest, Strikes};
+use rendom_core::{Error, Knob, Name, PieceNow, PieceRest, Strikes};
 use std::f32::consts::PI;
 
 /// The parameters of an arrival with all times as finished ticks.
@@ -59,8 +59,7 @@ impl Arrival {
 pub fn operator() -> Operator {
     Operator::engine(
         "arrival",
-        "Flies from its start to its rest and stops dead. land: strike; flight: seconds; \
-         power: 2.2 speeds up. With an input it does what the input says until it takes off",
+        "Flies from its start to its rest and stops dead. With an input it does what the input says until it takes off",
         &[
             ("place", Kind::Vec3),
             ("turn", Kind::Turn),
@@ -79,7 +78,14 @@ pub fn operator() -> Operator {
             ("turn", Kind::Turn),
             ("size", Kind::Vec3),
         ],
-        &[("land", P::Time), ("flight", P::Span), ("power", P::Number)],
+        &[
+            (
+                P::Time,
+                Knob::moment("land", "the moment the pieces with arrive 0 stop dead"),
+            ),
+            (P::Span, flight(0.62)),
+            (P::Number, power(2.2)),
+        ],
     )
 }
 

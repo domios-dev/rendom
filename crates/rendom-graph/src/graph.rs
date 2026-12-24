@@ -184,10 +184,16 @@ impl Graph {
 
     /// A buffer that lives only inside this frame. Its room is used again by others when nobody needs it any more.
     pub fn temp_buffer(&mut self, name: &str, size: u64) -> BufferId {
-        BufferId(self.add(Resource::TempBuffer {
-            name: name.into(),
-            size: size.max(16).next_multiple_of(16),
-        }))
+        BufferId(
+            self.add(Resource::TempBuffer {
+                name: name.into(),
+                // too large for that is too large for the card, which says so when the frame starts
+                size: size
+                    .max(16)
+                    .checked_next_multiple_of(16)
+                    .unwrap_or(u64::MAX),
+            }),
+        )
     }
     /// An image that lives only inside this frame.
     pub fn temp_image(&mut self, name: &str, desc: ImageDesc) -> ImageId {

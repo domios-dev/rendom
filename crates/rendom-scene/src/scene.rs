@@ -1,7 +1,7 @@
 //! The scene with plain places. Relations such as "right of the hall" are solved before, by
 //! `rendom-layout`.
 
-use crate::check::{check_located, check_time};
+use crate::check::{check_located, check_time, other_spelling};
 use crate::read::{load_scene, read_table_file};
 use crate::transform::place_table_in_world;
 use rendom_core::math::{Turn, Vec3, turn_around};
@@ -378,7 +378,7 @@ impl Scene {
     /// If any object references an external table file (`"table": {"file": "..."}`), use
     /// [`Scene::load`] or [`Scene::load_file`] instead.
     pub fn read(file: &str, text: &str) -> Result<Self, Error> {
-        load_scene(file, text, None)
+        load_scene(file, text, None, None)
     }
 
     /// Reads a scene and loads every external table file
@@ -390,10 +390,11 @@ impl Scene {
     where
         F: FnMut(&str) -> Result<String, String>,
     {
-        load_scene(file, text, Some(&mut read_file))
+        load_scene(file, text, Some(&mut read_file), None)
     }
 
     /// Loads a scene file from disk together with any external table files relative to its folder.
+    /// Every path in it must be spelled as the file is, or another system would not find it.
     pub fn load_file(path: impl AsRef<Path>) -> Result<Self, Error> {
         let path = path.as_ref();
         let file_label = path.to_string_lossy().into_owned();
@@ -406,9 +407,13 @@ impl Scene {
             )
         })?;
         let folder = path.parent().unwrap_or_else(|| Path::new("."));
-        Self::load(&file_label, &text, |rel| {
+        let mut read = |rel: &str| {
+            if let Some(real) = other_spelling(folder, rel) {
+                return Err(format!("on the disk it is spelled \"{real}\""));
+            }
             std::fs::read_to_string(folder.join(rel)).map_err(|error| error.to_string())
-        })
+        };
+        load_scene(&file_label, &text, Some(&mut read), Some(folder))
     }
 
     /// An object by name.
@@ -426,7 +431,7 @@ impl Scene {
     /// Everything that is wrong with names, references, shapes and tables. Sizes are only
     /// carried (class limits are checked by `rendom-layout`).
     pub fn check(&self) -> Vec<Error> {
-        check_located(self, None, &BTreeMap::new())
+        check_located(self, None, &BTreeMap::new(), None)
     }
 
     /// Checks every time reference, shot boundary, and key ordering against `time`.

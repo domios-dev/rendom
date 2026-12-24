@@ -16,8 +16,8 @@ One scene unit is 1 metre (`m`). Every `size`, `at`, `pos`, `target`, `focus`, a
     {"name": "door_ref", "class": "door", "size": [0.9, 0.15, 2.1], "at": [0.8, 0, 1.05], "look": "mat"}
   ],
   "looks": {
-    "mat": {"kind": "material.plain", "values": {"colour": [0.35, 0.35, 0.38], "roughness": [0.8]}},
-    "sun": {"kind": "light.key", "values": {"direction": [-0.4, -0.6, 0.7], "colour": [3, 2.8, 2.5]}}
+    "mat": {"kind": "material.plain", "values": {"colour": [0.35, 0.35, 0.38], "roughness": 0.8}},
+    "sun": {"kind": "light.key", "values": {"direction": [-0.4, -0.6, 0.7], "colour": [1.0, 0.93, 0.84], "strength": 2.5}}
   },
   "shots": [
     {"name": "s1", "from": 0, "to": 1, "shutter": 0, "camera": [
@@ -34,22 +34,22 @@ rendom guide list classes --json
 ```
 
 ```json expect
-{"ok": true, "command": "guide list", "data": {"kind": "classes", "items": []}}
+{"ok": true, "command": "guide list", "data": {"kind": "classes", "items": [{"name": "person"}]}}
 ```
 
-Run `rendom guide list classes` (plain text) for every class name, alias, and allowed real height and longest-side range in metres.
+Run `rendom guide list classes` for one line per class, or `rendom guide list classes <name>` for details on one class.
 
-## Rules for `size` and `class`
+## What is enforced and where
 
-- `size` is `[width_x, depth_y, height_z]` in full metres, never half-extents.
-- All three numbers must be finite and strictly greater than `0` (`scene.bad_size` otherwise).
-- Every object requires `"class"` from `rendom guide list classes` (such as `person`, `door`, `block`, `wall`, `tower`, `rock`, `stage`, or `free`).
-- Class `free` allows any size but requires a non-empty `"size_reason"` sentence. Any other class outside its real range also uses `"size_reason"` to explain why.
+- **`rendom frame` today** enforces that `"size"` has three finite numbers strictly above `0` (`scene.bad_size`) and that `"class"` is present. It does not reject objects outside a class's metre range yet.
+- **Size class ranges** (height `z` and longest side `max(x, y, z)` in real metres) are the reference limits checked by layout validation. Keep every object inside its class range — or add `"size_reason": "why"` — so your scene stays valid when checks run.
+- Class `"free"` allows any size and requires a non-empty `"size_reason"`.
 
 ## Model scale (`groups[].scale`)
 
+- `size` is always full `[width_x, depth_y, height_z]` in metres, never half-extents.
 - A miniature model puts `"scale": 24` on its group (`1 m` in the scene = `24 m` real, 1:24).
-- `scale` does not move or resize geometry; it gives **real size = size * scale**.
+- `scale` does not move or resize geometry; it sets **real size = size * scale**.
 - Keep a real `person` (`1.75 m` high) outside the scaled model group. Never scale a person to fake a miniature.
 
 Next: `rendom guide places`, `rendom guide camera`.

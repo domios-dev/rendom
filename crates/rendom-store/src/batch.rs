@@ -44,7 +44,7 @@ pub fn parse_batch_text(text: &str) -> Result<Vec<BatchCommand>, StoreError> {
             return Err(StoreError::apply_syntax(
                 line_no,
                 "missing command verb",
-                "write a command such as: set, add, rm, copy, move, swap, rename, lock, unlock, scale",
+                "write a command such as: set, add, rm, copy, move, swap, rename, lock, unlock, hold, release, scale",
             ));
         }
 
@@ -69,11 +69,13 @@ fn parse_command(line: usize, verb: &str, args: &[Token]) -> Result<Vec<SceneOp>
         "rename" => parse_rename(line, args),
         "lock" => parse_lock(line, args),
         "unlock" => parse_unlock(line, args),
+        "hold" => parse_hold(line, args),
+        "release" => parse_unlock(line, args),
         "scale" => parse_scale(line, args),
         other => Err(StoreError::apply_syntax(
             line,
             &format!("unknown command '{other}'"),
-            "allowed commands: set, add, rm, copy, move, swap, rename, lock, unlock, scale",
+            "allowed commands: set, add, rm, copy, move, swap, rename, lock, unlock, hold, release, scale",
         )),
     }
 }
@@ -329,12 +331,30 @@ fn parse_lock(line: usize, args: &[Token]) -> Result<Vec<SceneOp>, StoreError> {
     Ok(vec![SceneOp::Lock { target, why }])
 }
 
+fn parse_hold(line: usize, args: &[Token]) -> Result<Vec<SceneOp>, StoreError> {
+    let (target, why) = match args {
+        [target] => (target, "set by hand"),
+        [target, flag, why] if !flag.quoted && flag.text == "--why" => (target, why.text.as_str()),
+        _ => {
+            return Err(StoreError::apply_syntax(
+                line,
+                "hold requires one target and, if you like, a reason",
+                "use: hold <name>[.<key>] [--why \"set by hand\"]",
+            ));
+        }
+    };
+    Ok(vec![SceneOp::Hold {
+        target: target.text.clone(),
+        why: why.to_string(),
+    }])
+}
+
 fn parse_unlock(line: usize, args: &[Token]) -> Result<Vec<SceneOp>, StoreError> {
     if args.len() != 1 {
         return Err(StoreError::apply_syntax(
             line,
-            "unlock requires exactly one target",
-            "use: unlock <name>[.<key>]",
+            "unlock and release require exactly one target",
+            "use: unlock <name>[.<key>], or: release <name>[.<key>]",
         ));
     }
     Ok(vec![SceneOp::Unlock {

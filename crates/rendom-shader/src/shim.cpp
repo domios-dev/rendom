@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <cstring>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -59,7 +60,8 @@ struct Files final : ISlangFileSystem {
         size_t size = 0;
         *out = nullptr;
         if (!load(user, path, &data, &size)) return SLANG_E_NOT_FOUND;
-        *out = new Blob(data, size);
+        // nothing may be thrown through Slang
+        try { *out = new Blob(data, size); } catch (...) { return SLANG_E_OUT_OF_MEMORY; }
         return SLANG_OK;
     }
 };
@@ -73,14 +75,27 @@ slang::CompilerOptionEntry number(slang::CompilerOptionName name, int value) {
 }
 }  // namespace
 
+// The library of the open session. Rust opens one at a time, behind a lock.
+static HMODULE library = nullptr;
+
+extern "C" void rendom_slang_close(void* g) {
+    if (g) ((slang::IGlobalSession*)g)->release();
+    reflectionToJson = nullptr;
+    if (library) FreeLibrary(library);
+    library = nullptr;
+}
+
 extern "C" void* rendom_slang_open(const wchar_t* dll) {
-    HMODULE m = LoadLibraryExW(dll, nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-    if (!m) return nullptr;
-    auto make = (SlangResult(*)(const SlangGlobalSessionDesc*, slang::IGlobalSession**))GetProcAddress(m, "slang_createGlobalSession2");
-    reflectionToJson = (decltype(reflectionToJson))GetProcAddress(m, "spReflection_ToJson");
+    library = LoadLibraryExW(dll, nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if (!library) return nullptr;
+    auto make = (SlangResult(*)(const SlangGlobalSessionDesc*, slang::IGlobalSession**))GetProcAddress(library, "slang_createGlobalSession2");
+    reflectionToJson = (decltype(reflectionToJson))GetProcAddress(library, "spReflection_ToJson");
     slang::IGlobalSession* g = nullptr;
     SlangGlobalSessionDesc d = {};
-    if (!make || !reflectionToJson || SLANG_FAILED(make(&d, &g))) return nullptr;
+    if (!make || !reflectionToJson || SLANG_FAILED(make(&d, &g))) {
+        rendom_slang_close(g);
+        return nullptr;
+    }
     return g;
 }
 
@@ -102,9 +117,10 @@ struct Request {
     Emit emit;
 };
 
-extern "C" int rendom_slang_compile(void* global, const Request* r) {
+static int compile(void* global, const Request* r) {
     auto* g = (slang::IGlobalSession*)global;
     std::vector<slang::PreprocessorMacroDesc> macros;
+    macros.reserve(r->defineCount);
     for (size_t i = 0; i < r->defineCount; i++) macros.push_back({r->defines[2 * i], r->defines[2 * i + 1]});
     using N = slang::CompilerOptionName;
     std::vector<slang::CompilerOptionEntry> o = {
@@ -167,4 +183,17 @@ extern "C" int rendom_slang_compile(void* global, const Request* r) {
     r->emit(r->user, SPIRV, code->getBufferPointer(), code->getBufferSize());
     r->emit(r->user, REFLECTION, json->getBufferPointer(), json->getBufferSize());
     return 1;
+}
+
+// An exception must not reach Rust: that would be undefined.
+extern "C" int rendom_slang_compile(void* global, const Request* r) {
+    const char* why = "finish the compile (an unknown C++ exception)";
+    try {
+        return compile(global, r);
+    } catch (const std::bad_alloc&) {
+        why = "finish the compile (no main memory left)";
+    } catch (...) {
+    }
+    r->emit(r->user, FAILURE, why, strlen(why));
+    return 0;
 }

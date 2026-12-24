@@ -1,11 +1,11 @@
 //! Reading scene and external table JSON files with line-accurate error locations.
 
-use crate::check::check_located;
+use crate::check::{check_located, path_fault};
 use crate::scene::{Scene, TABLE_SCHEMA, TableFile};
 use rendom_core::{Digest, Error, Failure};
 use serde_json::error::Category;
 use std::collections::BTreeMap;
-use std::path::{Component, Path};
+use std::path::Path;
 
 /// Keys belonging to `rendom-layout` relations rather than a plain scene.
 const OBJECT_RELATION_KEYS: &[&str] = &[
@@ -88,6 +88,7 @@ pub(crate) fn load_scene(
     file: &str,
     text: &str,
     mut read_file: Option<&mut dyn FnMut(&str) -> Result<String, String>>,
+    folder: Option<&Path>,
 ) -> Result<Scene, Error> {
     let mut value: serde_json::Value = serde_json::from_str(text).map_err(|error| {
         refused(
@@ -165,22 +166,12 @@ pub(crate) fn load_scene(
                 );
                 continue;
             };
-            if rel.trim().is_empty()
-                || rel.starts_with('/')
-                || rel.starts_with('\\')
-                || Path::new(rel).is_absolute()
-                || Path::new(rel).components().any(|c| {
-                    matches!(
-                        c,
-                        Component::ParentDir | Component::RootDir | Component::Prefix(_)
-                    )
-                })
-            {
+            if let Some(fault) = path_fault(rel) {
                 pre_errors.push(
                     refused(
                         "table.invalid_path",
                         format!(
-                            "object \"{label}\" table path \"{rel}\" must be a non-empty relative path inside the film folder"
+                            "object \"{label}\" table path \"{rel}\" {fault}: it must be a non-empty relative path inside the film folder"
                         ),
                         "write a relative path such as \"tables/tower_wall.5a46bf0d.json\"",
                     )
@@ -327,7 +318,8 @@ pub(crate) fn load_scene(
             .at(file, error.line() as u32)
         })?
     };
-    Error::all(check_located(&scene, Some((file, &lines)), &table_sources)).map_or(Ok(scene), Err)
+    let errors = check_located(&scene, Some((file, &lines)), &table_sources, folder);
+    Error::all(errors).map_or(Ok(scene), Err)
 }
 
 /// Checks raw JSON for unsolved layout/camera-wish keys and unknown keys, reporting all of them

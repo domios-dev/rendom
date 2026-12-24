@@ -1,0 +1,1198 @@
+//! `rendom render draft|look|final`: pipelined, crash-safe multi-process sequence rendering.
+//!
+//! Joins `rendom-render` (simple renderer), `rendom-jobs` (crash-safe multi-process queue),
+//! `rendom-check` (in-memory frame check before writing), and `rendom-output` (off-thread
+//! atomic `FrameWriter`). Frame N+1 is drawn on the GPU while frame N is read back and written
+//! to disk. Each frame's ticket is finished or failed strictly from its per-frame `FrameWriter`
+//! completion report, only after its file reaches its final name on disk.
+
+use crate::commands::{
+    default_job_dir_for_scene, default_out_dir, format_extension, frame_file_path, load_time, log,
+    of_job, of_output, parse_range, read_scene_revision, shown, total_frames, usage_error,
+};
+use crate::table::{Action, Arg, Command, ErrorDoc, Example};
+use rendom_check::{IntegrityConfig, check_frame};
+use rendom_core::{Envelope, Error, Failure};
+use rendom_gpu::{Device, DeviceOptions, Speed};
+use rendom_jobs::{
+    ClaimStatus, DrawError, FailedFrame, FrameOrder, FrameRecord, FrameSpec, FrameTicket,
+    JobConfig, JobMode, JobQueue, JobSpec, OutputCheck, Progress, TicketFail, TicketFinish,
+};
+use rendom_output::{
+    ExrWriteOptions, FrameWriteJob, FrameWriter, FrameWriterConfig, OutputError, OutputTarget,
+    PngCompression, PngWriteOptions, cleanup_temp_files, write_atomically,
+};
+use rendom_render::{FileFormat, Film, FrameInputs, Quality, Renderer, Started, for_file};
+use rendom_scene::Scene;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+const ENGINE_ID: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
+const TRACING_ID: &str = "simple, instances, rebuild, query";
+const GPU_IN_FLIGHT_LIMIT: usize = 2;
+const WRITER_WORKERS: usize = 2;
+const WRITER_MAX_WAITING: usize = 4;
+const MAX_TICKETS_PER_WORKER: usize = GPU_IN_FLIGHT_LIMIT + WRITER_MAX_WAITING;
+
+const RENDER_ARGS: &[Arg] = &[
+    Arg {
+        name: "--scene",
+        value: "FILE",
+        required: true,
+        unit: "path",
+        default: "none (required)",
+        about: "Scene JSON file (schema rendom.scene/1).",
+    },
+    Arg {
+        name: "--time",
+        value: "FILE",
+        required: false,
+        unit: "path",
+        default: "time.json beside --scene",
+        about: "Film time JSON or clock.json file; defaults to time.json beside the scene.",
+    },
+    Arg {
+        name: "--range",
+        value: "A..B",
+        required: false,
+        unit: "half-open A..B (e.g. 0f..48f, 0..2, 0..box.hit) or inclusive A..=B",
+        default: "full film (0f..end)",
+        about: "Frame range to render or resume.",
+    },
+    Arg {
+        name: "--out",
+        value: "DIR",
+        required: false,
+        unit: "directory path",
+        default: "out/<quality>",
+        about: "Output directory for numbered frames (f_NNNNN.png or f_NNNNN.exr).",
+    },
+    Arg {
+        name: "--job",
+        value: "DIR",
+        required: false,
+        unit: "directory path",
+        default: "<out>/.jobs/<scene>_<hash>",
+        about: "Job queue directory shared across resumed or parallel processes for this scene.",
+    },
+    Arg {
+        name: "--mode",
+        value: "MODE",
+        required: false,
+        unit: "full or gentle",
+        default: "full",
+        about: "GPU pacing mode: full speed or gentle to keep the desktop responsive.",
+    },
+    Arg {
+        name: "--order",
+        value: "ORDER",
+        required: false,
+        unit: "sequential or coarse",
+        default: "sequential",
+        about: "Order in which missing frames are claimed from the queue.",
+    },
+    Arg {
+        name: "--max-attempts",
+        value: "N",
+        required: false,
+        unit: "count (>= 1)",
+        default: "3",
+        about: "Maximum draw attempts per frame before recording permanent failure.",
+    },
+    Arg {
+        name: "--dry-run",
+        value: "",
+        required: false,
+        unit: "switch",
+        default: "off",
+        about: "Validate inputs and report what would be drawn without creating or changing any file.",
+    },
+    Arg {
+        name: "--json",
+        value: "",
+        required: false,
+        unit: "switch",
+        default: "always on",
+        about: "Accepted for consistency; always prints one JSON envelope on stdout.",
+    },
+];
+
+const RENDER_ERRORS: &[ErrorDoc] = &[
+    ErrorDoc {
+        code: "cli.usage",
+        failure: Failure::Usage,
+        when: "Missing --scene, unknown or duplicate flag, invalid --mode/--order/--range/--max-attempts.",
+    },
+    ErrorDoc {
+        code: "cli.no_file",
+        failure: Failure::NotFound,
+        when: "The --time file does not exist (exit 3) or cannot be read (exit 5).",
+    },
+    ErrorDoc {
+        code: "scene.missing",
+        failure: Failure::NotFound,
+        when: "The --scene file does not exist.",
+    },
+    ErrorDoc {
+        code: "clock.outside",
+        failure: Failure::NotFound,
+        when: "The requested --range lies outside 0f..end.",
+    },
+    ErrorDoc {
+        code: "job.concurrent_spec_mismatch",
+        failure: Failure::Conflict,
+        when: "Another live process is running a different scene, range, or quality in the same --job directory.",
+    },
+    ErrorDoc {
+        code: "shader.compile",
+        failure: Failure::Engine,
+        when: "A film Slang shader failed to compile; error carries file and line.",
+    },
+    ErrorDoc {
+        code: "job.frame_failed",
+        failure: Failure::Engine,
+        when: "One or more frames exhausted all draw/write attempts and were not marked finished.",
+    },
+    ErrorDoc {
+        code: "output.io_error",
+        failure: Failure::Engine,
+        when: "Writing a frame file to disk failed; the frame remains unfinished for resume.",
+    },
+];
+
+fn run_first(rest: &[String]) -> Envelope {
+    run_quality(0, rest)
+}
+
+fn run_second(rest: &[String]) -> Envelope {
+    run_quality(1, rest)
+}
+
+fn run_third(rest: &[String]) -> Envelope {
+    run_quality(2, rest)
+}
+
+pub const COMMANDS: &[Command] = &[
+    Command {
+        path: &["render", Quality::NAMES[0]],
+        topic: "rendering",
+        summary: "Render or resume a draft-quality frame sequence through the crash-safe job queue.",
+        usage: "rendom render draft --scene FILE [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        args: RENDER_ARGS,
+        example: Example {
+            command: "rendom render draft --scene tests/fixtures/first/scene.json --range 0f..8f --out out/draft",
+            needs_gpu: true,
+            expect: "JSON envelope with ok=true, data.progress, data.plan, data.gpu_idle_share, and next commands.",
+        },
+        errors: RENDER_ERRORS,
+        next: "Run rendom film check on the output directory, then rendom export clip.",
+        needs_gpu: true,
+        run: Action::Json(run_first),
+    },
+    Command {
+        path: &["render", Quality::NAMES[1]],
+        topic: "rendering",
+        summary: "Render or resume a look-quality frame sequence through the crash-safe job queue.",
+        usage: "rendom render look --scene FILE [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        args: RENDER_ARGS,
+        example: Example {
+            command: "rendom render look --scene tests/fixtures/first/scene.json --range 20f..25f --out out/look",
+            needs_gpu: true,
+            expect: "JSON envelope with ok=true, data.progress, data.plan, data.gpu_idle_share, and next commands.",
+        },
+        errors: RENDER_ERRORS,
+        next: "Run rendom film check on the output directory, then rendom export clip.",
+        needs_gpu: true,
+        run: Action::Json(run_second),
+    },
+    Command {
+        path: &["render", Quality::NAMES[2]],
+        topic: "rendering",
+        summary: "Render or resume a final-quality frame sequence through the crash-safe job queue.",
+        usage: "rendom render final --scene FILE [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        args: RENDER_ARGS,
+        example: Example {
+            command: "rendom render final --scene tests/fixtures/first/scene.json --range 0f..48f --out out/final",
+            needs_gpu: true,
+            expect: "JSON envelope with ok=true, data.progress, data.plan, data.gpu_idle_share, and next commands.",
+        },
+        errors: RENDER_ERRORS,
+        next: "Run rendom film check on the output directory, then rendom export clip.",
+        needs_gpu: true,
+        run: Action::Json(run_third),
+    },
+];
+
+fn run_quality(index: usize, rest: &[String]) -> Envelope {
+    let quality_name = Quality::NAMES[index];
+    let cmd = &COMMANDS[index];
+    Envelope {
+        command: cmd.name(),
+        result: Asked::read(rest, quality_name, cmd.usage)
+            .and_then(|asked| execute(&asked, quality_name, cmd.usage)),
+    }
+}
+
+struct Asked {
+    scene: PathBuf,
+    time: Option<PathBuf>,
+    range: Option<String>,
+    out_dir: PathBuf,
+    job_dir: PathBuf,
+    mode: JobMode,
+    order: FrameOrder,
+    max_attempts: u32,
+    dry_run: bool,
+}
+
+impl Asked {
+    fn read(words: &[String], quality_name: &str, usage: &str) -> Result<Self, Error> {
+        let mut scene: Option<String> = None;
+        let mut time: Option<String> = None;
+        let mut range: Option<String> = None;
+        let mut out: Option<String> = None;
+        let mut job: Option<String> = None;
+        let mut mode_str: Option<String> = None;
+        let mut order_str: Option<String> = None;
+        let mut max_attempts_str: Option<String> = None;
+        let mut dry_run = false;
+
+        let mut iter = words.iter();
+        while let Some(word) = iter.next() {
+            match word.as_str() {
+                "--json" => continue,
+                "--dry-run" => {
+                    dry_run = true;
+                    continue;
+                }
+                _ => {}
+            }
+            let slot = match word.as_str() {
+                "--scene" => &mut scene,
+                "--time" => &mut time,
+                "--range" => &mut range,
+                "--out" => &mut out,
+                "--job" => &mut job,
+                "--mode" => &mut mode_str,
+                "--order" => &mut order_str,
+                "--max-attempts" => &mut max_attempts_str,
+                _ => return Err(usage_error(format!("unknown flag \"{word}\""), usage)),
+            };
+            let value = iter
+                .next()
+                .filter(|v| !v.starts_with("--"))
+                .ok_or_else(|| usage_error(format!("{word} requires a value"), usage))?;
+            if slot.replace(value.clone()).is_some() {
+                return Err(usage_error(format!("{word} was given twice"), usage));
+            }
+        }
+
+        let scene = PathBuf::from(
+            scene.ok_or_else(|| usage_error("--scene is required", usage))?,
+        );
+        let out_dir = out.map_or_else(|| default_out_dir(quality_name), PathBuf::from);
+        let job_dir =
+            job.map_or_else(|| default_job_dir_for_scene(&out_dir, &scene), PathBuf::from);
+
+        let mode = match mode_str.as_deref() {
+            None | Some("full") => JobMode::Full,
+            Some("gentle") => JobMode::Gentle,
+            Some(other) => {
+                return Err(usage_error(
+                    format!("unknown --mode \"{other}\" (expected full or gentle)"),
+                    usage,
+                ));
+            }
+        };
+
+        let order = match order_str.as_deref() {
+            None | Some("sequential") => FrameOrder::Sequential,
+            Some("coarse") => FrameOrder::coarse_to_fine(),
+            Some(other) => {
+                return Err(usage_error(
+                    format!("unknown --order \"{other}\" (expected sequential or coarse)"),
+                    usage,
+                ));
+            }
+        };
+
+        let max_attempts = match max_attempts_str.as_deref() {
+            None => 3,
+            Some(s) => s
+                .parse::<u32>()
+                .ok()
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| {
+                    usage_error(
+                        format!("--max-attempts \"{s}\" must be an integer >= 1"),
+                        usage,
+                    )
+                })?,
+        };
+
+        Ok(Self {
+            scene,
+            time: time.map(PathBuf::from),
+            range,
+            out_dir,
+            job_dir,
+            mode,
+            order,
+            max_attempts,
+            dry_run,
+        })
+    }
+}
+
+struct GpuInFlight {
+    ticket: FrameTicket,
+    started: Started,
+    frame: u32,
+    gpu_started_at: Instant,
+}
+
+enum WriteOutcome {
+    Done {
+        frame: u32,
+        outcome: Result<TicketFinish, rendom_jobs::JobError>,
+    },
+    Failed {
+        frame: u32,
+        output_error: OutputError,
+        outcome: Result<TicketFail, rendom_jobs::JobError>,
+    },
+}
+
+fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec<String>), Error> {
+    let wall_start = Instant::now();
+    let scene = Scene::load_file(&asked.scene)?;
+    let loaded_time = load_time(Some(&asked.scene), asked.time.as_deref(), usage)?;
+    let time = &loaded_time.time;
+    let quality = Quality::named(quality_name)?;
+    if let Some(err) = Error::all(quality.check(&scene)) {
+        return Err(err);
+    }
+
+    let (start_frame, end_frame) = match asked.range.as_deref() {
+        Some(spec) => parse_range(spec, time, usage)?,
+        None => (0, total_frames(time)?),
+    };
+    let frame_count = end_frame - start_frame;
+
+    if asked.dry_run {
+        return dry_run_answer(
+            asked,
+            quality_name,
+            &quality,
+            &loaded_time,
+            start_frame,
+            end_frame,
+        );
+    }
+
+    // Remove leftover temp files from any previously killed process without touching live peers.
+    let cleaned_temps = cleanup_temp_files(&asked.out_dir).map_err(of_output)?;
+    if cleaned_temps > 0 {
+        log(
+            "output",
+            format!("removed {cleaned_temps} dead-process temp file(s)"),
+        );
+    }
+
+    let speed = match asked.mode {
+        JobMode::Full => Speed::Full,
+        JobMode::Gentle => Speed::Gentle,
+    };
+    let gpu = Device::new(DeviceOptions {
+        speed,
+        ..Default::default()
+    })
+    .map_err(rendom_render::error::of_card)?;
+    let card_info = gpu.info().clone();
+    log(
+        "gpu",
+        format!(
+            "{}, driver {}, mode {}",
+            card_info.name,
+            card_info.driver,
+            mode_label(asked.mode)
+        ),
+    );
+
+    let folder = asked.scene.parent().unwrap_or(Path::new("."));
+    let film = Film {
+        scene: &scene,
+        time,
+        folder,
+    };
+    let mut renderer = Renderer::new(&gpu, film, &quality)?;
+    let shaders = renderer.shaders().to_vec();
+    log("shader", format!("compiled from {} files", shaders.len()));
+
+    let mut frame_specs = Vec::with_capacity(frame_count as usize);
+    for frame in start_frame..end_frame {
+        let identity = FrameInputs {
+            frame,
+            scene: &scene,
+            time,
+            shaders: &shaders,
+            quality: &quality,
+            caches: &[],
+            engine: ENGINE_ID,
+            tracing: TRACING_ID,
+        }
+        .identity()
+        .0
+        .to_vec();
+        frame_specs.push(FrameSpec::new(frame, identity));
+    }
+
+    let job_spec = JobSpec::new(frame_specs).with_config(JobConfig {
+        mode: asked.mode,
+        order: asked.order.clone(),
+        max_attempts: asked.max_attempts,
+        max_in_flight_per_worker: MAX_TICKETS_PER_WORKER,
+        ..JobConfig::default()
+    });
+
+    let out_dir_for_verify = asked.out_dir.clone();
+    let file_format = quality.file;
+    let queue = JobQueue::open_with_verify(&asked.job_dir, job_spec, move |rec: &FrameRecord| {
+        verify_existing_frame(&out_dir_for_verify, rec.frame, file_format)
+    })
+    .map_err(of_job)?;
+
+    write_job_manifest(
+        asked,
+        quality_name,
+        &quality,
+        &loaded_time,
+        start_frame,
+        end_frame,
+        read_scene_revision(&asked.scene),
+    )?;
+
+    let plan = queue.plan().clone();
+    log("jobs", &plan.summary_message);
+
+    if plan.nothing_to_draw {
+        let progress = queue.progress().map_err(of_job)?;
+        let message = format!(
+            "All {} frames are already up to date; nothing to draw.",
+            plan.up_to_date
+        );
+        log("cli", &message);
+        let next = next_commands(asked, quality_name, start_frame, end_frame);
+        let data = json!({
+            "dry_run": false,
+            "scene": shown(&asked.scene),
+            "time": shown(&loaded_time.path),
+            "time_from_default": loaded_time.defaulted,
+            "time_note": loaded_time.source_note(),
+            "quality": quality_name,
+            "mode": mode_label(asked.mode),
+            "out_dir": shown(&asked.out_dir),
+            "job_dir": shown(&asked.job_dir),
+            "range": [start_frame, end_frame],
+            "frame_count": frame_count,
+            "size": quality.size,
+            "samples": quality.samples,
+            "format": format_extension(quality.file),
+            "nothing_to_draw": true,
+            "status_message": message,
+            "drawn_by_this_worker": 0,
+            "plan": plan_json(&plan),
+            "progress": progress_json(&progress),
+            "gpu_ms": 0.0,
+            "gpu_idle_ms": 0.0,
+            "loop_wall_ms": 0.0,
+            "gpu_idle_share": 0.0,
+            "wall_ms": wall_start.elapsed().as_secs_f64() * 1e3,
+            "passes": [],
+            "card": {"name": card_info.name, "driver": card_info.driver},
+        });
+        return Ok((data, next));
+    }
+
+    let writer = FrameWriter::new(FrameWriterConfig {
+        workers: WRITER_WORKERS,
+        max_waiting_frames: WRITER_MAX_WAITING,
+    })
+    .map_err(of_output)?;
+
+    let (outcome_tx, outcome_rx) = mpsc::channel::<WriteOutcome>();
+    let mut gpu_queue: VecDeque<GpuInFlight> = VecDeque::with_capacity(GPU_IN_FLIGHT_LIMIT);
+    let mut pending_writes: usize = 0;
+    let mut drawn_by_this_worker: u64 = 0;
+    let mut late_ignored: u64 = 0;
+    let mut total_gpu_ms: f64 = 0.0;
+    let mut pass_totals: BTreeMap<String, (f64, u64)> = BTreeMap::new();
+    let mut first_gpu_start: Option<Instant> = None;
+    let mut last_gpu_finish: Option<Instant> = None;
+    let mut queue_commit_error: Option<Error> = None;
+
+    let drain_outcomes = |rx: &mpsc::Receiver<WriteOutcome>,
+                              pending: &mut usize,
+                              drawn: &mut u64,
+                              late: &mut u64,
+                              commit_err: &mut Option<Error>| {
+        while let Ok(ev) = rx.try_recv() {
+            *pending = pending.saturating_sub(1);
+            handle_write_outcome(ev, drawn, late, commit_err);
+        }
+    };
+
+    let expected_integrity = IntegrityConfig {
+        expected_size: Some(
+            rendom_image::Extent2D::new(quality.size[0], quality.size[1])
+                .map_err(rendom_render::error::of_image)?,
+        ),
+        ..Default::default()
+    };
+
+    // Main zero-sleep overlapped loop:
+    // - Up to GPU_IN_FLIGHT_LIMIT (2) frames submitted to Renderer simultaneously.
+    // - Completed GPU frames are checked and handed to FrameWriter off-thread.
+    // - FrameTicket is finished or failed inside FrameWriter's per-frame callback ONLY after
+    //   the frame file reaches its final path on disk (or fails).
+    loop {
+        drain_outcomes(
+            &outcome_rx,
+            &mut pending_writes,
+            &mut drawn_by_this_worker,
+            &mut late_ignored,
+            &mut queue_commit_error,
+        );
+        if queue_commit_error.is_some() {
+            break;
+        }
+
+        // Fill GPU pipeline up to GPU_IN_FLIGHT_LIMIT without blocking if work is already in flight.
+        let mut queue_status = None;
+        while gpu_queue.len() < GPU_IN_FLIGHT_LIMIT {
+            match queue.try_claim().map_err(of_job)? {
+                ClaimStatus::Claimed(ticket) => {
+                    let frame = ticket.frame();
+                    let gpu_started_at = Instant::now();
+                    if first_gpu_start.is_none() {
+                        first_gpu_start = Some(gpu_started_at);
+                    }
+                    match renderer.start(frame) {
+                        Ok(started) => {
+                            gpu_queue.push_back(GpuInFlight {
+                                ticket,
+                                started,
+                                frame,
+                                gpu_started_at,
+                            });
+                        }
+                        Err(err) => {
+                            fail_ticket_from_error(ticket, &err)?;
+                        }
+                    }
+                }
+                status => {
+                    queue_status = Some(status);
+                    break;
+                }
+            }
+        }
+
+        // Finish the oldest GPU frame while the newer frame (if any) executes on the GPU.
+        if let Some(in_flight) = gpu_queue.pop_front() {
+            match renderer.finish(in_flight.started) {
+                Ok(drawn) => {
+                    last_gpu_finish = Some(Instant::now());
+                    total_gpu_ms += drawn.report.gpu_ms;
+                    for p in &drawn.report.passes {
+                        let entry = pass_totals.entry(p.name.clone()).or_insert((0.0, 0));
+                        entry.0 += p.ms;
+                        entry.1 += u64::from(p.runs);
+                    }
+
+                    // Check pixels before writing to disk (catches NaN/Inf/flat frames).
+                    let check_res = check_frame(&drawn.frame, expected_integrity);
+                    if !check_res.passed() {
+                        let findings: Vec<Error> = check_res
+                            .findings
+                            .iter()
+                            .map(|f| {
+                                Error::new(Failure::Refused, &f.code, &f.message, &f.next_step)
+                            })
+                            .collect();
+                        if let Some(err) = Error::all(findings) {
+                            fail_ticket_from_error(in_flight.ticket, &err)?;
+                            continue;
+                        }
+                    }
+
+                    let ready = match for_file(&drawn, quality.file) {
+                        Ok(ready) => ready,
+                        Err(err) => {
+                            fail_ticket_from_error(in_flight.ticket, &err)?;
+                            continue;
+                        }
+                    };
+
+                    let out_path = frame_file_path(&asked.out_dir, in_flight.frame, quality.file);
+                    let target = build_output_target(out_path, quality.file);
+                    let write_job = FrameWriteJob {
+                        frame: ready,
+                        targets: vec![target],
+                    };
+
+                    // Move ticket into Arc<Mutex<Option<_>>> so on_done finishes/fails it right
+                    // after atomic rename, and a synchronous submit error still fails it cleanly.
+                    let ticket_slot = Arc::new(Mutex::new(Some(in_flight.ticket)));
+                    let ticket_for_cb = Arc::clone(&ticket_slot);
+                    let tx_for_cb = outcome_tx.clone();
+                    let started_at = in_flight.gpu_started_at;
+
+                    match writer.submit_with_callback(write_job, move |frame_idx, res| {
+                        let elapsed = started_at.elapsed();
+                        let maybe_ticket = ticket_for_cb.lock().unwrap().take();
+                        let Some(ticket) = maybe_ticket else {
+                            return;
+                        };
+                        match res {
+                            Ok(()) => {
+                                let outcome = ticket.finish_with_duration(elapsed);
+                                let _ = tx_for_cb.send(WriteOutcome::Done {
+                                    frame: frame_idx,
+                                    outcome,
+                                });
+                            }
+                            Err(output_err) => {
+                                let draw_err = DrawError::with_details(
+                                    output_err.code.as_str(),
+                                    &output_err.message,
+                                    &output_err.next_step,
+                                );
+                                let outcome = ticket.fail(draw_err);
+                                let _ = tx_for_cb.send(WriteOutcome::Failed {
+                                    frame: frame_idx,
+                                    output_error: output_err.clone(),
+                                    outcome,
+                                });
+                            }
+                        }
+                    }) {
+                        Ok(_receipt) => {
+                            pending_writes += 1;
+                        }
+                        Err(output_err) => {
+                            if let Some(ticket) = ticket_slot.lock().unwrap().take() {
+                                let draw_err = DrawError::with_details(
+                                    output_err.code.as_str(),
+                                    &output_err.message,
+                                    &output_err.next_step,
+                                );
+                                ticket.fail(draw_err).map_err(of_job)?;
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    last_gpu_finish = Some(Instant::now());
+                    fail_ticket_from_error(in_flight.ticket, &err)?;
+                }
+            }
+            continue;
+        }
+
+        // GPU queue is empty. Decide whether to wait for our own writes, wait for peers, or exit.
+        if pending_writes > 0 {
+            // Event-driven block until one background FrameWriter callback commits its ticket.
+            match outcome_rx.recv() {
+                Ok(ev) => {
+                    pending_writes = pending_writes.saturating_sub(1);
+                    handle_write_outcome(
+                        ev,
+                        &mut drawn_by_this_worker,
+                        &mut late_ignored,
+                        &mut queue_commit_error,
+                    );
+                    if queue_commit_error.is_some() {
+                        break;
+                    }
+                    continue;
+                }
+                Err(_) => break,
+            }
+        }
+
+        match queue_status {
+            Some(ClaimStatus::Finished) | Some(ClaimStatus::Stopped) => break,
+            Some(ClaimStatus::Waiting {
+                peer_in_flight, ..
+            }) if peer_in_flight > 0 => {
+                // OS-event wait (zero fixed sleep) until a peer finishes, crashes, or hangs.
+                match queue.claim().map_err(of_job)? {
+                    ClaimStatus::Claimed(ticket) => {
+                        let frame = ticket.frame();
+                        let gpu_started_at = Instant::now();
+                        if first_gpu_start.is_none() {
+                            first_gpu_start = Some(gpu_started_at);
+                        }
+                        match renderer.start(frame) {
+                            Ok(started) => {
+                                gpu_queue.push_back(GpuInFlight {
+                                    ticket,
+                                    started,
+                                    frame,
+                                    gpu_started_at,
+                                });
+                            }
+                            Err(err) => {
+                                fail_ticket_from_error(ticket, &err)?;
+                            }
+                        }
+                    }
+                    ClaimStatus::Finished | ClaimStatus::Stopped => break,
+                    ClaimStatus::AtCapacity { .. } | ClaimStatus::Waiting { .. } => {}
+                }
+            }
+            Some(ClaimStatus::Waiting { .. }) | Some(ClaimStatus::AtCapacity { .. }) | None => {
+                // Re-check queue state cleanly before exiting.
+                match queue.try_claim().map_err(of_job)? {
+                    ClaimStatus::Claimed(ticket) => {
+                        let frame = ticket.frame();
+                        let gpu_started_at = Instant::now();
+                        if first_gpu_start.is_none() {
+                            first_gpu_start = Some(gpu_started_at);
+                        }
+                        match renderer.start(frame) {
+                            Ok(started) => {
+                                gpu_queue.push_back(GpuInFlight {
+                                    ticket,
+                                    started,
+                                    frame,
+                                    gpu_started_at,
+                                });
+                            }
+                            Err(err) => {
+                                fail_ticket_from_error(ticket, &err)?;
+                            }
+                        }
+                    }
+                    ClaimStatus::Finished | ClaimStatus::Stopped => break,
+                    ClaimStatus::Waiting {
+                        peer_in_flight: 0,
+                        own_in_flight: 0,
+                    } => break,
+                    _ => {}
+                }
+            }
+            Some(ClaimStatus::Claimed(_)) => unreachable!(),
+        }
+    }
+
+    // Wait for all remaining background writes to complete and drain outcomes.
+    let _writer_stats = writer.finish();
+    drop(outcome_tx);
+    while let Ok(ev) = outcome_rx.recv() {
+        pending_writes = pending_writes.saturating_sub(1);
+        handle_write_outcome(
+            ev,
+            &mut drawn_by_this_worker,
+            &mut late_ignored,
+            &mut queue_commit_error,
+        );
+    }
+
+    if let Some(err) = queue_commit_error {
+        return Err(err);
+    }
+
+    let progress = queue.progress().map_err(of_job)?;
+    let failed_frames = queue.failed_frames().map_err(of_job)?;
+    let loop_wall_ms = match (first_gpu_start, last_gpu_finish) {
+        (Some(start), Some(end)) if end >= start => (end - start).as_secs_f64() * 1e3,
+        _ => 0.0,
+    };
+    let gpu_idle_ms = (loop_wall_ms - total_gpu_ms).max(0.0);
+    let gpu_idle_share = if loop_wall_ms > 0.0 {
+        (gpu_idle_ms / loop_wall_ms).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    if !failed_frames.is_empty() {
+        let resume_cmd = resume_command_line(asked, quality_name, start_frame, end_frame);
+        let errors: Vec<Error> = failed_frames
+            .iter()
+            .map(|f| failed_frame_to_error(f, &resume_cmd))
+            .collect();
+        return Err(Error::all(errors).expect("non-empty failed_frames"));
+    }
+
+    let passes: Vec<Value> = pass_totals
+        .into_iter()
+        .map(|(name, (ms, runs))| json!({ "name": name, "ms": ms, "runs": runs }))
+        .collect();
+
+    let status_message = format!(
+        "Finished {}/{} frames (this worker drew {}, {:.1} frames/h, GPU idle {:.1}%).",
+        progress.done,
+        progress.total,
+        drawn_by_this_worker,
+        progress.frames_per_hour,
+        gpu_idle_share * 100.0,
+    );
+    log("cli", &status_message);
+
+    let next = next_commands(asked, quality_name, start_frame, end_frame);
+    let data = json!({
+        "dry_run": false,
+        "scene": shown(&asked.scene),
+        "time": shown(&loaded_time.path),
+        "time_from_default": loaded_time.defaulted,
+        "time_note": loaded_time.source_note(),
+        "quality": quality_name,
+        "mode": mode_label(asked.mode),
+        "out_dir": shown(&asked.out_dir),
+        "job_dir": shown(&asked.job_dir),
+        "range": [start_frame, end_frame],
+        "frame_count": frame_count,
+        "size": quality.size,
+        "samples": quality.samples,
+        "format": format_extension(quality.file),
+        "nothing_to_draw": false,
+        "status_message": status_message,
+        "drawn_by_this_worker": drawn_by_this_worker,
+        "late_results_ignored": late_ignored,
+        "plan": plan_json(&plan),
+        "progress": progress_json(&progress),
+        "gpu_ms": total_gpu_ms,
+        "gpu_idle_ms": gpu_idle_ms,
+        "loop_wall_ms": loop_wall_ms,
+        "gpu_idle_share": gpu_idle_share,
+        "wall_ms": wall_start.elapsed().as_secs_f64() * 1e3,
+        "passes": passes,
+        "card": {"name": card_info.name, "driver": card_info.driver},
+    });
+    Ok((data, next))
+}
+
+fn handle_write_outcome(
+    ev: WriteOutcome,
+    drawn: &mut u64,
+    late: &mut u64,
+    commit_err: &mut Option<Error>,
+) {
+    match ev {
+        WriteOutcome::Done { frame, outcome } => match outcome {
+            Ok(TicketFinish::Committed { progress }) => {
+                *drawn += 1;
+                let eta = match progress.time_left_secs {
+                    Some(secs) => format!("{secs:.1}s left"),
+                    None => "estimating".to_owned(),
+                };
+                log(
+                    "render",
+                    format!(
+                        "frame {frame:05} done ({}/{}, {:.0} frames/h, {eta})",
+                        progress.done, progress.total, progress.frames_per_hour
+                    ),
+                );
+            }
+            Ok(TicketFinish::LateIgnored) => {
+                *late += 1;
+                log("jobs", format!("frame {frame:05} late result ignored"));
+            }
+            Err(err) => {
+                if commit_err.is_none() {
+                    *commit_err = Some(of_job(err));
+                }
+            }
+        },
+        WriteOutcome::Failed {
+            frame,
+            output_error,
+            outcome,
+        } => match outcome {
+            Ok(TicketFail::WillRetry {
+                attempt,
+                max_attempts,
+            }) => {
+                log(
+                    "output",
+                    format!(
+                        "frame {frame:05} write failed (attempt {attempt}/{max_attempts}): {}",
+                        output_error.message
+                    ),
+                );
+            }
+            Ok(TicketFail::PermanentlyFailed(failed)) => {
+                log(
+                    "output",
+                    format!(
+                        "frame {frame:05} failed after {} attempts [{}]: {}",
+                        failed.attempts, failed.code, failed.message
+                    ),
+                );
+            }
+            Ok(TicketFail::LateIgnored) => {
+                *late += 1;
+            }
+            Err(err) => {
+                if commit_err.is_none() {
+                    *commit_err = Some(of_job(err));
+                }
+            }
+        },
+    }
+}
+
+fn fail_ticket_from_error(ticket: FrameTicket, err: &Error) -> Result<(), Error> {
+    let draw_err = DrawError::with_details(&err.code, &err.message, &err.next);
+    ticket.fail(draw_err).map_err(of_job)?;
+    Ok(())
+}
+
+fn failed_frame_to_error(failed: &FailedFrame, resume_cmd: &str) -> Error {
+    Error::new(
+        Failure::Engine,
+        &failed.code,
+        format!(
+            "frame {} failed after {} attempt(s): {}",
+            failed.frame, failed.attempts, failed.message
+        ),
+        format!("{} Then resume with: {resume_cmd}", failed.next_step),
+    )
+}
+
+fn build_output_target(path: PathBuf, format: FileFormat) -> OutputTarget {
+    match format {
+        FileFormat::Png8Fast => OutputTarget::Png {
+            path,
+            layer_name: None,
+            options: PngWriteOptions {
+                compression: PngCompression::Fast,
+                ..Default::default()
+            },
+        },
+        FileFormat::Png16Small => OutputTarget::Png {
+            path,
+            layer_name: None,
+            options: PngWriteOptions {
+                compression: PngCompression::Best,
+                ..Default::default()
+            },
+        },
+        FileFormat::Exr => OutputTarget::Exr {
+            path,
+            options: ExrWriteOptions::default(),
+        },
+    }
+}
+
+/// Checks that a previously recorded frame file is present, non-empty, and starts with valid
+/// PNG or OpenEXR magic bytes.
+fn verify_existing_frame(out_dir: &Path, frame: u32, format: FileFormat) -> OutputCheck {
+    let path = frame_file_path(out_dir, frame, format);
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return OutputCheck::Missing(format!("{} is missing on disk", shown(&path)));
+    };
+    if !meta.is_file() || meta.len() < 8 {
+        return OutputCheck::Missing(format!("{} is empty or not a regular file", shown(&path)));
+    }
+    let Ok(mut f) = std::fs::File::open(&path) else {
+        return OutputCheck::Missing(format!("{} cannot be opened", shown(&path)));
+    };
+    let mut magic = [0u8; 8];
+    if f.read_exact(&mut magic).is_err() {
+        return OutputCheck::Missing(format!("{} is truncated", shown(&path)));
+    }
+    let magic_ok = match format {
+        FileFormat::Png8Fast | FileFormat::Png16Small => {
+            magic == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+        }
+        FileFormat::Exr => magic[..4] == [0x76, 0x2F, 0x31, 0x01],
+    };
+    if !magic_ok {
+        return OutputCheck::Missing(format!(
+            "{} does not have a valid {} header",
+            shown(&path),
+            format_extension(format)
+        ));
+    }
+    OutputCheck::Valid
+}
+
+/// Pure read-only dry run: validates everything and reports what would happen without creating
+/// any directories, files, or caches.
+fn dry_run_answer(
+    asked: &Asked,
+    quality_name: &str,
+    quality: &Quality,
+    loaded_time: &crate::commands::LoadedTime,
+    start_frame: u32,
+    end_frame: u32,
+) -> Result<(Value, Vec<String>), Error> {
+    let mut existing = 0u32;
+    let mut missing = 0u32;
+    for frame in start_frame..end_frame {
+        match verify_existing_frame(&asked.out_dir, frame, quality.file) {
+            OutputCheck::Valid => existing += 1,
+            OutputCheck::Missing(_) => missing += 1,
+        }
+    }
+    let resume_cmd = resume_command_line(asked, quality_name, start_frame, end_frame);
+    let data = json!({
+        "dry_run": true,
+        "scene": shown(&asked.scene),
+        "time": shown(&loaded_time.path),
+        "time_from_default": loaded_time.defaulted,
+        "time_note": loaded_time.source_note(),
+        "quality": quality_name,
+        "mode": mode_label(asked.mode),
+        "out_dir": shown(&asked.out_dir),
+        "job_dir": shown(&asked.job_dir),
+        "range": [start_frame, end_frame],
+        "frame_count": end_frame - start_frame,
+        "existing_files": existing,
+        "missing_files": missing,
+        "size": quality.size,
+        "samples": quality.samples,
+        "format": format_extension(quality.file),
+    });
+    Ok((data, vec![resume_cmd]))
+}
+
+fn write_job_manifest(
+    asked: &Asked,
+    quality_name: &str,
+    quality: &Quality,
+    loaded_time: &crate::commands::LoadedTime,
+    start_frame: u32,
+    end_frame: u32,
+    scene_revision: u64,
+) -> Result<(), Error> {
+    let manifest_path = asked.job_dir.join("job.json");
+    let manifest = json!({
+        "schema": "rendom.job/1",
+        "scene": shown(&asked.scene),
+        "time": shown(&loaded_time.path),
+        "time_from_default": loaded_time.defaulted,
+        "scene_revision": scene_revision,
+        "clock_revision": loaded_time.clock_revision,
+        "quality": quality_name,
+        "mode": mode_label(asked.mode),
+        "out_dir": shown(&asked.out_dir),
+        "job_dir": shown(&asked.job_dir),
+        "range": [start_frame, end_frame],
+        "frame_count": end_frame - start_frame,
+        "size": quality.size,
+        "samples": quality.samples,
+        "format": format_extension(quality.file),
+        "rate": [loaded_time.time.rate.parts().0, loaded_time.time.rate.parts().1],
+    });
+    let mut bytes = serde_json::to_vec_pretty(&manifest).expect("manifest json serializes");
+    bytes.push(b'\n');
+    // Skip rewrite if already byte-identical (avoids unnecessary rename contention across peers).
+    if let Ok(existing) = std::fs::read(&manifest_path)
+        && existing == bytes
+    {
+        return Ok(());
+    }
+    write_atomically(&manifest_path, false, |file| {
+        file.write_all(&bytes)
+            .map_err(|e| OutputError::from_io(e, &manifest_path, "write job.json"))
+    })
+    .map_err(of_output)
+}
+
+fn mode_label(mode: JobMode) -> &'static str {
+    match mode {
+        JobMode::Full => "full",
+        JobMode::Gentle => "gentle",
+    }
+}
+
+fn plan_json(plan: &rendom_jobs::JobPlan) -> Value {
+    json!({
+        "total": plan.total,
+        "up_to_date": plan.up_to_date,
+        "missing_count": plan.missing.len(),
+        "out_of_date_count": plan.out_of_date.len(),
+        "corrupt_records": plan.corrupt_records.len(),
+        "missing_outputs": plan.missing_outputs.len(),
+        "nothing_to_draw": plan.nothing_to_draw,
+        "summary": plan.summary_message,
+    })
+}
+
+fn progress_json(progress: &Progress) -> Value {
+    json!({
+        "total": progress.total,
+        "done": progress.done,
+        "open": progress.open,
+        "in_flight": progress.in_flight,
+        "failed": progress.failed,
+        "frames_per_hour": progress.frames_per_hour,
+        "time_left_secs": progress.time_left_secs,
+    })
+}
+
+fn resume_command_line(
+    asked: &Asked,
+    quality_name: &str,
+    start_frame: u32,
+    end_frame: u32,
+) -> String {
+    let mut parts = vec![
+        format!("rendom render {quality_name}"),
+        format!("--scene {}", shown(&asked.scene)),
+    ];
+    if let Some(time) = &asked.time {
+        parts.push(format!("--time {}", shown(time)));
+    }
+    parts.push(format!("--range {start_frame}f..{end_frame}f"));
+    parts.push(format!("--out {}", shown(&asked.out_dir)));
+    if asked.job_dir != default_job_dir_for_scene(&asked.out_dir, &asked.scene) {
+        parts.push(format!("--job {}", shown(&asked.job_dir)));
+    }
+    if asked.mode == JobMode::Gentle {
+        parts.push("--mode gentle".to_owned());
+    }
+    parts.join(" ")
+}
+
+fn next_commands(
+    asked: &Asked,
+    quality_name: &str,
+    start_frame: u32,
+    end_frame: u32,
+) -> Vec<String> {
+    let time_flag = asked
+        .time
+        .as_ref()
+        .map(|p| format!(" --time {}", shown(p)))
+        .unwrap_or_default();
+    let check_cmd = format!(
+        "rendom film check --scene {}{} --dir {} --range {}f..{}f",
+        shown(&asked.scene),
+        time_flag,
+        shown(&asked.out_dir),
+        start_frame,
+        end_frame
+    );
+    let export_cmd = format!(
+        "rendom export clip --scene {}{} --dir {} --quality {} --range {}f..{}f",
+        shown(&asked.scene),
+        time_flag,
+        shown(&asked.out_dir),
+        quality_name,
+        start_frame,
+        end_frame
+    );
+    vec![check_cmd, export_cmd]
+}
+
+// Keep Duration imported cleanly if needed in future timing diagnostics.
+const _: Option<Duration> = None;

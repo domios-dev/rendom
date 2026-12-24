@@ -1,9 +1,10 @@
+use crate::costs::{Costs, Size, plan};
 use crate::graph::{Graph, Id, Input, Readback, Resource, Work};
 use rendom_gpu::{
-    Binding, Buffer, Commands, Device, Error, Image, Memory, Result, Speed, Submission,
+    Binding, Buffer, Bytes, Commands, Device, Error, Image, Memory, Result, Speed, Submission,
 };
 use serde::Serialize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -67,6 +68,9 @@ pub struct Report {
     pub wall_ms: f64,
     pub submissions: u32,
     pub longest_submission_ms: f64,
+    /// How often the runner waited until the card was empty, to see what a pass costs that it knows nothing of. Only
+    /// the first frames with a new pass should do that.
+    pub stops: u32,
     /// Passes left out because nobody needed their result.
     pub skipped: Vec<String>,
 }
@@ -75,7 +79,8 @@ pub struct Report {
 pub struct Finished {
     pub report: Report,
     graph: u32,
-    readbacks: Vec<(Buffer, u64)>,
+    /// The memory of each readback, and how many bytes of it were asked for.
+    readbacks: Vec<(Bytes, usize)>,
 }
 
 /// A frame that is being drawn.
@@ -93,6 +98,7 @@ struct Record {
     start: Instant,
     ticks: Option<(u64, u64)>,
     left: usize,
+    /// Exact sizes; the number of the frame lies behind, at [`mark_at`].
     readbacks: Vec<(Buffer, u64)>,
     slots: Vec<usize>,
 }
@@ -101,6 +107,7 @@ struct Record {
 struct Part {
     pass: usize,
     key: String,
+    size: Size,
     /// Which of its slices.
     slices: Range<usize>,
 }
@@ -117,7 +124,7 @@ struct Flight {
 pub struct Runner {
     gpu: Device,
     pace: Pace,
-    costs: HashMap<String, Vec<Option<f64>>>,
+    costs: Costs,
     flying: VecDeque<Flight>,
     buffers: Vec<(Buffer, u64)>,
     images: Vec<(Image, u64)>,
@@ -136,7 +143,6 @@ enum Real {
     Accel(rendom_gpu::Accel),
 }
 
-const SLICES: u32 = 256;
 /// Frames after which unused room is given back.
 const FORGET: u64 = 8;
 
@@ -146,7 +152,7 @@ impl Runner {
         Runner {
             gpu: gpu.clone(),
             pace: gpu.speed().into(),
-            costs: HashMap::new(),
+            costs: Costs::default(),
             flying: VecDeque::new(),
             buffers: vec![],
             images: vec![],
@@ -169,6 +175,11 @@ impl Runner {
         let buffers: u64 = self.buffers.iter().map(|b| b.0.size()).sum();
         let images: u64 = self.images.iter().map(|i| i.0.desc().bytes()).sum();
         buffers + images
+    }
+
+    /// For how many passes and sizes the runner remembers what they cost. Stays small however long it runs.
+    pub fn experience(&self) -> usize {
+        self.costs.len()
     }
 
     /// Draws a frame and waits for it.
@@ -203,6 +214,7 @@ impl Runner {
             wall_ms: 0.0,
             submissions: 0,
             longest_submission_ms: 0.0,
+            stops: 0,
             skipped: vec![],
         };
         let mut slots = vec![];
@@ -291,10 +303,11 @@ impl Runner {
         }
         self.gpu.check()?;
         let r = &mut *lock(&f.record);
-        for (b, size) in &r.readbacks {
+        let mut readbacks = vec![];
+        for (b, size) in std::mem::take(&mut r.readbacks) {
             // the card writes the number of the frame behind the pixels, after them
             let bytes = b.read()?;
-            if bytes[*size as usize..][..8] != f.serial.to_le_bytes() {
+            if bytes[mark_at(size) as usize..][..8] != f.serial.to_le_bytes() {
                 return Err(Error::new(
                     "gpu.frame_incomplete",
                     format!(
@@ -305,6 +318,7 @@ impl Runner {
                     "Draw the frame again. If it happens twice, run with RENDOM_VALIDATION=1 and report it: this must never happen.",
                 ));
             }
+            readbacks.push((bytes, size as usize));
         }
         if let Some((a, b)) = r.ticks {
             r.report.span_ms = (b - a) as f64 * self.gpu.tick_ms();
@@ -312,7 +326,7 @@ impl Runner {
         Ok(Finished {
             report: r.report.clone(),
             graph: f.graph,
-            readbacks: std::mem::take(&mut r.readbacks),
+            readbacks,
         })
     }
 
@@ -344,11 +358,7 @@ impl Runner {
             let pass = &mut r.report.passes[r.slots[p.pass]];
             pass.ms += t;
             pass.parts += 1;
-            learn(
-                self.costs.entry(p.key.clone()).or_default(),
-                p.slices.clone(),
-                t,
-            );
+            self.costs.learn(&p.key, p.size, p.slices.clone(), t);
         }
         r.report.gpu_ms += whole;
         r.report.submissions += 1;
@@ -536,7 +546,7 @@ impl Runner {
             }
             let c = list.open(&self.gpu)?;
             match &real[at] {
-                Real::Buffer(b) => c.fill(b, f32::NAN.to_bits()),
+                Real::Buffer(b) => c.fill(b, f32::NAN.to_bits())?,
                 Real::Image(i) => c.clear(i, [f32::NAN; 4]),
                 _ => {}
             }
@@ -554,23 +564,28 @@ impl Runner {
         list: &mut List,
     ) -> Result<()> {
         let p = &g.passes[index];
-        let (key, axis, units) = match &p.work {
+        let (key, size) = match &p.work {
             Work::Dispatch {
                 kernel,
                 groups,
                 whole,
                 ..
-            } => {
-                let axis = (0..3).rev().find(|a| groups[*a] > 1).unwrap_or(0);
-                (
-                    format!("{} {} {groups:?}", p.name, kernel.hash()),
-                    axis,
-                    if *whole { 1 } else { groups[axis] },
-                )
-            }
-            _ => (p.name.clone(), 0, 1),
+            } => (
+                format!("{} {}", p.name, kernel.hash()),
+                Size {
+                    groups: *groups,
+                    whole: *whole,
+                },
+            ),
+            _ => (
+                p.name.clone(),
+                Size {
+                    groups: [1; 3],
+                    whole: true,
+                },
+            ),
         };
-        let slices = units.min(SLICES) as usize;
+        let (axis, units, slices) = (size.axis(), size.units(), size.slices());
         let edge = |s: usize| (s as u64 * units as u64 / slices as u64) as u32;
         let mut at = 0;
         while at < slices {
@@ -578,9 +593,8 @@ impl Runner {
                 self.send(list, record)?;
             }
             let (count, ms, sure) = plan(
-                self.costs.get(&key).map_or(&[], |c| &c[..]),
+                &self.costs.of(&key, size),
                 at,
-                slices,
                 self.pace.target_ms - list.planned,
                 list.planned == 0.0,
             );
@@ -626,6 +640,7 @@ impl Runner {
             list.parts.push(Part {
                 pass: index,
                 key: key.clone(),
+                size,
                 slices: at..at + count,
             });
             list.planned += ms;
@@ -634,6 +649,7 @@ impl Runner {
                 // nothing is known of this pass: look at the first bit before handing out more
                 self.send(list, record)?;
                 self.collect(true)?;
+                lock(record).report.stops += 1;
             }
         }
         Ok(())
@@ -665,7 +681,7 @@ impl Runner {
                     .transpose()?;
                 c.build(a, instances)?;
             }
-            Work::Fill { buffer: b, value } => c.fill(buffer(*b)?, *value),
+            Work::Fill { buffer: b, value } => c.fill(buffer(*b)?, *value)?,
             Work::Clear { image, colour } => {
                 let Real::Image(i) = &real[image.index as usize] else {
                     return Err(kind_error(g, *image));
@@ -675,7 +691,7 @@ impl Runner {
             Work::Upload { buffer: b, bytes } => c.upload(buffer(*b)?, 0, bytes)?,
             Work::Copy { from, to } => match (&real[from.index as usize], &real[to.index as usize])
             {
-                (Real::Buffer(a), Real::Buffer(b)) => c.copy_buffer(a, b),
+                (Real::Buffer(a), Real::Buffer(b)) => c.copy_buffer(a, b)?,
                 (Real::Image(a), Real::Buffer(b)) => c.copy_image_to_buffer(a, b)?,
                 (Real::Buffer(a), Real::Image(b)) => c.copy_buffer_to_image(a, b)?,
                 _ => return Err(kind_error(g, *to)),
@@ -683,16 +699,17 @@ impl Runner {
             Work::ReadBack { from, index } => {
                 let size = match &real[from.index as usize] {
                     Real::Buffer(b) => b.size(),
-                    Real::Image(i) => i.desc().bytes().next_multiple_of(16),
+                    Real::Image(i) => i.desc().bytes(),
                     _ => return Err(kind_error(g, *from)),
                 };
-                let to = self.readback(g.resources[from.index as usize].name(), size + 16)?;
+                let name = g.resources[from.index as usize].name();
+                let to = self.readback(name, mark_at(size) + 16)?;
                 match &real[from.index as usize] {
                     Real::Image(i) => c.copy_image_to_buffer(i, &to)?,
-                    Real::Buffer(b) => c.copy_buffer(b, &to),
+                    Real::Buffer(b) => c.copy_buffer(b, &to)?,
                     _ => {}
                 }
-                c.mark(&to, size, self.serial);
+                c.mark(&to, mark_at(size), self.serial)?;
                 let r = &mut lock(record).readbacks;
                 debug_assert_eq!(r.len(), *index as usize);
                 r.push((to, size));
@@ -721,10 +738,11 @@ impl Runner {
 }
 
 impl Finished {
-    /// The bytes of one readback; images row by row from the top.
+    /// The bytes of one readback. An image has exactly its own ([`rendom_gpu::ImageDesc::bytes`]), row by row from the
+    /// top; a buffer has all of its size, which is rounded up to 16.
     pub fn bytes(&self, r: Readback) -> Result<&[u8]> {
         match self.readbacks.get(r.index as usize) {
-            Some((b, size)) if r.graph == self.graph => Ok(&b.read()?[..*size as usize]),
+            Some((b, size)) if r.graph == self.graph => Ok(&b[..*size]),
             _ => Err(Error::new(
                 "graph.foreign_id",
                 format!("'{}' did not read this back", self.report.frame),
@@ -741,6 +759,11 @@ impl Finished {
             .map(bytemuck::pod_read_unaligned)
             .collect())
     }
+}
+
+/// Where the number of the frame lies in a readback of `size` bytes: behind them, where a mark may lie.
+fn mark_at(size: u64) -> u64 {
+    size.next_multiple_of(16)
 }
 
 /// Commands being filled.
@@ -773,62 +796,4 @@ fn kind_error(g: &Graph, id: Id) -> Error {
         ),
         "Buffers copy to buffers and images, images to buffers; only buffers and images can be read back.",
     )
-}
-
-/// How many slices from `at` on fit into `room` ms; their planned time; and whether that rests on experience.
-fn plan(
-    costs: &[Option<f64>],
-    at: usize,
-    slices: usize,
-    room: f64,
-    empty: bool,
-) -> (usize, f64, bool) {
-    if slices == 1 {
-        // cannot be cut. Unknown ones are builds and copies: short
-        let ms = costs.first().copied().flatten().unwrap_or(0.3);
-        return if ms <= room || empty {
-            (1, ms, true)
-        } else {
-            (0, 0.0, true)
-        };
-    }
-    let known: Vec<f64> = costs.iter().flatten().copied().collect();
-    if known.is_empty() {
-        return if empty {
-            (1, 0.0, false)
-        } else {
-            (0, 0.0, false)
-        };
-    }
-    // parts not seen yet: as dear as the dearest seen, and never many more than have been seen
-    let guess = known.iter().copied().fold(0.0, f64::max);
-    let (mut n, mut ms, mut blind) = (0, 0.0, 0);
-    while at + n < slices {
-        let c = costs.get(at + n).copied().flatten();
-        blind += c.is_none() as usize;
-        let c = c.unwrap_or(guess);
-        if (ms + c > room || blind > 4 * known.len()) && !(empty && n == 0) {
-            break;
-        }
-        ms += c;
-        n += 1;
-    }
-    (n, ms, blind == 0)
-}
-
-/// Corrects the costs of some slices by the time they took together.
-fn learn(costs: &mut Vec<Option<f64>>, slices: Range<usize>, ms: f64) {
-    if costs.len() < slices.end {
-        costs.resize(slices.end, None);
-    }
-    let each = ms / slices.len() as f64;
-    let planned: f64 = costs[slices.clone()]
-        .iter()
-        .map(|c| c.unwrap_or(each))
-        .sum();
-    // not all the way: one disturbance by the desktop should not turn the plan over
-    let scale = (ms / planned.max(1e-6)).clamp(0.05, 20.0).powf(0.7);
-    for c in &mut costs[slices] {
-        *c = Some(c.map_or(each, |c| (c * scale).max(1e-6)));
-    }
 }

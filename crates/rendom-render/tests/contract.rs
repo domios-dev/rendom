@@ -63,6 +63,13 @@ fn a_quality_must_fit_the_shape_of_the_scene() {
 }
 
 #[test]
+fn the_engine_is_named_by_its_source() {
+    let (version, source) = rendom_render::ENGINE.split_once(' ').unwrap();
+    assert_eq!(version, env!("CARGO_PKG_VERSION"));
+    assert!(source.len() == 16 && source.chars().all(|c| c.is_ascii_hexdigit()));
+}
+
+#[test]
 fn every_change_gives_another_identity() {
     let (scene, time) = fixture();
     let quality = Quality::named("final").unwrap();

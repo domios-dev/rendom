@@ -1,8 +1,8 @@
-# Materials and Light
+# Materials, Light, Sky, Fog, and Brightness
 
-Materials and lights live under `"looks"` in `scene.json`. Each entry has `"kind"`, optional `"surface"`, and `"values"`.
+Materials, lights, sky, fog, and tone curve live under `"looks"` in `scene.json`. Each entry has `"kind"`, optional `"surface"` (only for `material.film`), and optional `"values"` (defaults to `{}`).
 
-## Example: plain materials and one key light
+## Example: built-in stone, glowing pane, key light, and sky
 
 ```json scene
 {
@@ -11,52 +11,52 @@ Materials and lights live under `"looks"` in `scene.json`. Each entry has `"kind
   "frame": [1080, 1920],
   "seed": 1,
   "objects": [
-    {"name": "floor", "class": "stage", "size": [40, 40, 0.2], "at": [0, 0, -0.1], "look": "slate", "build": {"kind": "plane"}},
-    {"name": "cube", "class": "block", "size": [1, 1, 1], "at": [0, 0, 0.5], "look": "brass"}
+    {"name": "floor", "class": "stage", "size": [40, 40, 0.2], "at": [0, 0, -0.1], "look": "ground", "build": {"kind": "plane"}},
+    {"name": "stone_block", "class": "block", "size": [0.9, 0.9, 1.4], "at": [0, 0, 0.7], "look": "slate"},
+    {"name": "lantern", "class": "block", "size": [0.35, 0.35, 0.35], "at": [0, 0, 1.575], "look": "lamp"}
   ],
   "looks": {
-    "slate": {"kind": "material.plain", "values": {"colour": [0.08, 0.10, 0.14], "roughness": [0.75], "metal": [0.0]}},
-    "brass": {"kind": "material.plain", "values": {"colour": [0.65, 0.48, 0.22], "roughness": [0.35], "metal": [0.8]}},
-    "sun": {"kind": "light.key", "values": {"direction": [-0.5, -0.6, 0.62], "colour": [3.0, 2.8, 2.5]}}
+    "ground": {"kind": "material.plain", "values": {"colour": [0.03, 0.035, 0.045], "roughness": 0.6}},
+    "slate": {"kind": "material.slate", "values": {"wet": 0.6}},
+    "lamp": {"kind": "material.pane", "values": {"glow": 2.0, "warmth": 2500, "cast": 2.0, "dark_share": 0}},
+    "sun": {"kind": "light.key", "values": {"direction": [-0.5, -0.6, 0.62], "colour": [0.85, 0.92, 1.0], "strength": 2.2}},
+    "sky": {"kind": "light.sky", "values": {"low": [0.015, 0.023, 0.037], "high": [0.002, 0.003, 0.005]}}
   },
   "shots": [
     {"name": "s1", "from": 0, "to": 1, "shutter": 0, "camera": [
-      {"at": 0, "pos": [0, -6, 1.8], "target": [0, 0, 0.5], "vfov": 34}
+      {"at": 0, "pos": [0, -6, 1.8], "target": [0, 0, 0.9], "vfov": 34}
     ]}
   ]
 }
 ```
 
-## List available materials from the binary
+## List all built-in looks and knobs
 
 ```sh
 rendom guide list materials --json
 ```
 
 ```json expect
-{"ok": true, "command": "guide list", "data": {"kind": "materials", "items": []}}
+{"ok": true, "command": "guide list", "data": {"kind": "materials", "items": [{"name": "material.slate"}]}}
 ```
 
-## What `rendom frame` draws today
+Run `rendom guide list materials` for one line per kind, or `rendom guide list materials slate` (or `material.plain`, `light.key`, `air.fog`, `picture.finish`) for its knobs in priority order.
 
-Every entry in `"values"` is a JSON array of numbers (`[0.8]`, not `0.8`). Use British spelling `"colour"`.
+## Writing values
 
-1. `material.plain` (built-in surface):
-   - `colour`: `[r, g, b]` linear Rec.709 (default `[0.5, 0.5, 0.5]`).
-   - `roughness`: `[x]` from `0.0` mirror to `1.0` matte (default `[0.8]`).
-   - `metal`: `[x]` from `0.0` dielectric to `1.0` metal (default `[0.0]`).
-2. `material.film` (custom Slang surface):
-   - Requires `"surface": "path/to/file.slang"` relative to `scene.json`.
-   - Any arrays under `"values"` are exposed to Slang via `import names; filmValue(...)` / `filmValue3(...)`.
-3. `light.key` (directional light):
-   - Required: exactly one `light.key` per scene today (`render.no_light` if missing, `render.look_kind` if more than one).
-   - `direction`: `[x, y, z]` vector pointing **towards** the light (non-zero; normalized automatically).
-   - `colour`: `[r, g, b]` linear light intensity arriving at a hit.
+- Single numbers need no brackets: `"roughness": 0.6`, `"strength": 2.2`, `"wet": 0.6`.
+- Colours and vectors take 3 numbers: `"colour": [0.5, 0.4, 0.3]`. Always spell `colour`.
+- Animate any scalar knob without a shader by adding a track named `"<look>.<knob>"` (e.g. `"lamp.glow"`).
+- `material.plain` has `colour`, `roughness`, `metal`, `mirror`, `chalk`, and `glow` (self-emission only).
+- `material.pane` is a glowing window that **also casts real light** onto nearby objects (`cast`).
+- At most one each of `light.key`, `light.rim`, `light.sky`, `air.fog`, and `picture.finish` (`look.twice`).
 
-## Colour and pattern rules
+## Sky, tone curve, and how bright is bright
 
-- All colours inside the engine are linear Rec.709. PNG output converts to sRGB; EXR stays linear.
-- A white matte surface (`colour: [1, 1, 1]`) facing a light of `[1, 1, 1]` produces exactly `1.0`.
-- There are no UVs. Solid 3D patterns evaluate `hit.pattern_point + hit.pattern_offset` in metres, so patterns never stretch or swim when pieces move or grow.
+- **Default sky** (when no `light.sky` is written) is dark night blue: `low: [0.015, 0.023, 0.037]` at the horizon to `high: [0.0016, 0.0026, 0.0044]` straight above. Add `light.sky` to change it or add ambient shadow `fill`.
+- **Tone curve and bloom** (`picture.finish`) run automatically with defaults:
+  - Linear `0.18` maps to `0.17` on screen (mid grey); `0.02` is dark charcoal.
+  - Linear values **above `1.0`** (e.g. `strength: 2.2` or `glow: 2.0..6.0`) compress smoothly towards `white: 0.94` and create soft bloom rather than hard clipping. Very high `glow` (`> 8`) washes faces flat bright.
+- There are no UVs: 3D patterns use `hit.pattern_point + hit.pattern_offset` in metres.
 
 Next: `rendom guide shaders`, `rendom guide rendering`.

@@ -33,12 +33,12 @@ rendom-geometry: rendom-core rendom-gpu rendom-shader rendom-graph rendom-shadin
 rendom-look: rendom-core rendom-scene rendom-gpu rendom-shader rendom-graph rendom-shading
 rendom-dust: rendom-core rendom-gpu rendom-shader rendom-graph
 rendom-render: rendom-core rendom-scene rendom-motion rendom-cache rendom-geometry rendom-look rendom-dust rendom-gpu rendom-shader rendom-graph rendom-image
-rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-layout rendom-parts rendom-kit rendom-letters rendom-clock rendom-store rendom-sheet rendom-render rendom-gpu rendom-shader rendom-shading rendom-graph rendom-image rendom-output rendom-check rendom-jobs
+rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-layout rendom-parts rendom-kit rendom-letters rendom-clock rendom-store rendom-sheet rendom-render rendom-gpu rendom-shader rendom-shading rendom-look rendom-graph rendom-image rendom-output rendom-check rendom-jobs
 ```
 
 | Crate | Owns | Does not own | Main public types | Error codes |
 |---|---|---|---|---|
-| `core` | shared words: names, time, camera, attributes, records of piece, point and hit, random numbers, digest, errors; the same in `slang/` | anything that acts | `Name`, `Tick`, `FilmTime`, `Table`, `PieceRest`, `PieceNow`, `Ray`, `Hit`, `Error` | `name.` `clock.` `attribute.` `digest.` |
+| `core` | shared words: names, time, camera, attributes, records of piece, point and hit, random numbers, digest, knobs, errors; the same in `slang/` | anything that acts | `Name`, `Tick`, `FilmTime`, `Table`, `PieceRest`, `PieceNow`, `Ray`, `Hit`, `Knob`, `Error` | `name.` `clock.` `attribute.` `digest.` `knob.` |
 | `files` | moving a finished file onto its final name, patient with other programs | anything else | `replace` | - |
 | `motion` | operators: declaration, graph, processor version, Slang | ray structures, drawing | `Operator`, `Graph`, `Motion`, `pieces_at`, `card::Mover`, `copy_to_points` | `operator.` |
 | `scene` | objects, groups, shots, state at a time | relations, revisions, quality | `Scene`, `FrameState`, `state_at` | `scene.` |
@@ -154,6 +154,7 @@ An operator is a **named shader function**, built in or from the film, with decl
 A `Graph` is plain data: a list of nodes, each with a stable name, its operator, its inputs and its parameters. An input must stand earlier in the list, so a circle cannot be written. The last node is the result. A node view stays possible; there is no compiler for expressions.
 
 - `Operator::check` and `Graph::check` name all mistakes at once.
+- **Knobs.** `Knob` (core) is the one form for a value an author may turn, in materials, operators, lights and brushes: name, unit, range, default, one sentence on what one sees, and whether it is fine tuning. Each parameter of an engine operator has one (`Operator::knobs`); a film may give its own. A missing value takes its default, only a moment of the film must be given; a value outside is refused with the range (`operator.parameter`). `grow` takes `axis` as `x`, `y` or `z`.
 - Each engine operator has a plain version on the processor, against which the card is tested. `pieces_at` is the way in.
 - `arrival` ("assemble"): a piece waits at `start_place`, flies for `flight` seconds with progress `u ^ power`, loses its `spin` on the way and stops dead at `land + arrive`. `lift` is the height of its arc. From that tick on it is at rest bit for bit.
 - The others follow a node named in `inputs` and need these columns:
@@ -249,7 +250,7 @@ FrameState -> for each sample: move -> build -> camera
 | `ids` | `Rg32U` | object id and piece id, sample 0; background 0, 0 |
 | `mask.<name>` | `R16F` | covered share by an object or group, all samples |
 
-**Identity.** `FrameInputs::identity()` is a SHA-256 over: frame number, scene, frame rate, strikes, all film and engine shaders, quality, caches, engine build, and the way of building and tracing. `rendom-jobs` gets its 32 bytes. Driver and card are written beside the frame, not into the identity. So a changed scene value or strike makes **every** frame of the film outdated.
+**Identity.** `FrameInputs::identity()` is a SHA-256 over: frame number, scene, frame rate, strikes, all film and engine shaders, quality, caches, engine, and the way of building and tracing. The engine is named by `rendom_render::ENGINE`, a digest of its source files, not of a program; so two machines with one source find each other's frames good. For the same reason every path in a scene is relative to it, with `/`, and spelled as the file is (`scene.path`). `rendom-jobs` gets its 32 bytes. Driver and card are written beside the frame, not into the identity. So a changed scene value or strike makes **every** frame of the film outdated.
 
 **Errors.** `Error` has `code`, `message`, `next`, and `file` and `line` where they apply; `more` holds further failures of the same run. **Codes are lower case with a dot: `scene.unknown_name`.** One exception on standard output: `rendom` alone, `guide` and `help` print plain text, and the envelope with `--json`. `Envelope` writes `{ok, command, data, next}` or `{ok: false, command, error}`. Exit codes: 0 good, 2 usage, 3 not found, 4 conflict, 5 engine, 6 refused by a check. Crates without `rendom-core` have their own error types with code, message and next step; `rendom-render` and `rendom-cli` translate them, each in one file.
 

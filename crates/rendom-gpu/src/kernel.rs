@@ -1,5 +1,5 @@
 use crate::device::Core;
-use crate::{Device, Result};
+use crate::{Device, Error, Result};
 use ash::vk;
 use rendom_shader::{Layout, ParamKind, Shader, write_atomic};
 use std::sync::Arc;
@@ -40,6 +40,21 @@ impl Device {
         let core = &self.0.core;
         core.alive()?;
         let start = Instant::now();
+        let most = core.limits.max_push_constants_size;
+        for p in &s.layout.params {
+            if let ParamKind::Push { size } = p.kind
+                && size > most
+            {
+                return Err(Error::new(
+                    "gpu.constants_size",
+                    format!(
+                        "'{}' of {} is a push constant of {size} bytes; the card takes at most {most}",
+                        p.name, s.name
+                    ),
+                    "Leave out [[vk::push_constant]]: a plain ConstantBuffer may be larger.",
+                ));
+            }
+        }
         let what = format!("make a pipeline of {}", s.name);
         let err = |r| core.error(&what, r);
         let file = core

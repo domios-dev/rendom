@@ -885,7 +885,7 @@ pub fn diff_scenes(before: &Value, after: &Value) -> Vec<FieldChange> {
                     continue;
                 }
                 if COLLECTIONS.contains(&key) {
-                    diff_collection(bv, av, &mut out);
+                    diff_collection(key, bv, av, &mut out);
                 } else {
                     diff_value(key, bv, av, &mut out);
                 }
@@ -927,12 +927,41 @@ fn named_entries(val: Option<&Value>) -> BTreeMap<String, &Value> {
     map
 }
 
-fn diff_collection(before: Option<&Value>, after: Option<&Value>, out: &mut Vec<FieldChange>) {
+/// The names of a list in its order, or `None` if the names do not say everything about it:
+/// it is not a list, or an entry has no name, or a name stands twice.
+fn listed_names(list: Option<&Value>) -> Option<Vec<&str>> {
+    let Some(list) = list else {
+        return Some(Vec::new());
+    };
+    let names: Vec<&str> = list
+        .as_array()?
+        .iter()
+        .map(|item| item.get("name").and_then(Value::as_str))
+        .collect::<Option<_>>()?;
+    let different: BTreeSet<&str> = names.iter().copied().collect();
+    (different.len() == names.len()).then_some(names)
+}
+
+/// Differences by name and field. The order counts too, for objects and for shots: if it is not
+/// the old one with the new entries behind it, it is reported as `shots.order`, with the names.
+/// What names cannot tell is reported as a change of the whole collection.
+fn diff_collection(
+    collection: &str,
+    before: Option<&Value>,
+    after: Option<&Value>,
+    out: &mut Vec<FieldChange>,
+) {
     let bm = named_entries(before);
     let am = named_entries(after);
-    let mut names: BTreeSet<&str> = BTreeSet::new();
-    names.extend(bm.keys().map(String::as_str));
-    names.extend(am.keys().map(String::as_str));
+    let known: BTreeSet<&str> = bm.keys().map(String::as_str).collect();
+    let listed = (listed_names(before), listed_names(after));
+    let mut names: Vec<&str> = known.iter().copied().collect();
+    // New entries in the order in which they stand in the list.
+    match &listed.1 {
+        Some(after) => names.extend(after.iter().filter(|n| !known.contains(*n))),
+        None => names.extend(am.keys().map(String::as_str).filter(|n| !known.contains(n))),
+    }
+    let found = out.len();
 
     for name in names {
         match (bm.get(name), am.get(name)) {
@@ -953,6 +982,24 @@ fn diff_collection(before: Option<&Value>, after: Option<&Value>, out: &mut Vec<
             }
             _ => {}
         }
+    }
+
+    if let (Some(before), Some(after)) = &listed {
+        let stay = before.iter().filter(|n| am.contains_key(**n));
+        let new = after.iter().filter(|n| !known.contains(*n));
+        if !stay.chain(new).eq(after) {
+            out.push(FieldChange {
+                op: ChangeOp::Changed,
+                what: format!("{collection}.order"),
+                from: Some(Value::from(before.clone())),
+                to: Some(Value::from(after.clone())),
+            });
+        }
+    }
+    let both_by_name = before.is_none_or(Value::is_object) && after.is_none_or(Value::is_object);
+    let explained = both_by_name || (listed.0.is_some() && listed.1.is_some());
+    if out.len() == found || !explained {
+        diff_value(collection, before, after, out);
     }
 }
 
