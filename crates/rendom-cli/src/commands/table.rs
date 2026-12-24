@@ -17,7 +17,7 @@ const FILTER_USAGE: &str = "rendom table filter (--scene FILE --object NAME | --
                             [--where EXPR]... [--columns C1,C2] [--offset N] [--limit N] \
                             [--count-only] [--json]";
 const SET_USAGE: &str = "rendom table set --scene FILE --object NAME \
-                         (--where EXPR... | --ids ID1,ID2 | --rows I1,I2 | --all) \
+                         ( --where EXPR... | --ids ID1,ID2 | --rows I1,I2 | --all ) \
                          --set COL[.COMP][+|-]=VAL [--by NAME] [--expect-rev N] [--dry-run] [--json]";
 const CONVERT_USAGE: &str = "rendom table convert (--dir DIR | --scene FILE | --file FILE) \
                              [--out PATH] [--dry-run] [--json]";
