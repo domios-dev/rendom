@@ -225,8 +225,10 @@ Marched march(Ray ray, float most)
     {
         if (t >= end) return m;
         before = t;
-        // a tenth of a pixel of a normal lens at least, so that a touching ray gets on
-        t = min(t + max(d, max(1e-4, 3e-5 * (ray.travelled + t))), end);
+        // At least a tenth of a pixel of a normal lens, and up to a whole one for a ray that
+        // runs along the surface for long. Only a corner thinner than this can be stepped over.
+        float patience = clamp(exp2((float(i) - 64.0) / 32.0), 1.0, 10.0);
+        t = min(t + max(d, patience * max(1e-4, 3e-5 * (ray.travelled + t))), end);
         d = side * fieldAt(ray.from + ray.way * t, moment).distance;
         if (d < 0.0)
         {

@@ -3,7 +3,7 @@
 use crate::geometry::{Now, Range};
 use crate::world::refused;
 use bytemuck::{Pod, Zeroable};
-use rendom_core::math::{Vec3, dot, scale, sub};
+use rendom_core::math::{Vec3, add, dot, scale, sub};
 use rendom_core::{Camera, Tick};
 use rendom_gpu::Result;
 use rendom_graph::{BufferId, Graph};
@@ -61,21 +61,16 @@ struct Eye {
 }
 
 impl Eye {
-    /// Only `Camera::direction` says where a pixel looks; this turns it round.
+    /// `Camera::frame` says where a pixel looks; this turns it round.
     fn new(camera: &Camera, aspect: f32) -> Self {
-        let forward = camera.axes()[1];
-        let at = |x, y| {
-            let way = camera.direction([x, y], aspect);
-            scale(way, 1.0 / dot(way, forward))
-        };
-        let corner = at(0.0, 0.0);
-        let along = |v: Vec3| scale(v, 1.0 / dot(v, v));
+        let [right, middle, up] = camera.frame(aspect);
+        let along = |v: Vec3| scale(v, 0.5 / dot(v, v));
         Self {
             pos: camera.pos,
-            forward,
-            corner,
-            across: along(sub(at(1.0, 0.0), corner)),
-            down: along(sub(at(0.0, 1.0), corner)),
+            forward: camera.axes()[1],
+            corner: add(sub(middle, right), up),
+            across: along(right),
+            down: scale(along(up), -1.0),
             ..Self::zeroed()
         }
     }
@@ -91,7 +86,8 @@ struct LayerParams {
     frame: u32,
     next_tick: i32,
     landed_ranges: u32,
-    unused: [u32; 2],
+    same_eye: u32,
+    unused: u32,
 }
 
 #[repr(C)]
@@ -146,7 +142,8 @@ impl Now {
             frame: moment.frame,
             next_tick: view.next_tick.0 as i32,
             landed_ranges: self.landed_ranges.len() as u32,
-            unused: [0; 2],
+            same_eye: u32::from(view.camera == view.next_camera),
+            unused: 0,
         };
         let mut ranges = self.landed_ranges.clone();
         ranges.resize(ranges.len().max(1), Range::zeroed());
@@ -211,10 +208,7 @@ impl Now {
 #[cfg(test)]
 fn seen(eye: &Eye, place: Vec3) -> [f32; 2] {
     let way = sub(place, eye.pos);
-    let plane = sub(
-        scale(way, 1.0 / dot(way, eye.forward)),
-        eye.corner,
-    );
+    let plane = sub(scale(way, 1.0 / dot(way, eye.forward)), eye.corner);
     [dot(plane, eye.across), dot(plane, eye.down)]
 }
 
@@ -226,6 +220,7 @@ fn the_eye_sees_what_the_camera_sees() {
         vfov: 34.0,
         focus: 9.0,
         aperture: 0.0,
+        shift: [0.1, -0.05],
     };
     let eye = Eye::new(&camera, 0.5625);
     for place in [[0.0, 0.0, 0.0], [-1.0, 8.0, 3.0], [1.0, -2.0, 1.5]] {

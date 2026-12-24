@@ -317,7 +317,8 @@ impl Geometry {
             );
         }
         let objects = || self.objects.iter().zip(landed).enumerate();
-        if let Some((i, ([_, rows], n))) = objects().find(|(_, ([_, rows], n))| **n > *rows as usize)
+        if let Some((i, ([_, rows], n))) =
+            objects().find(|(_, ([_, rows], n))| **n > *rows as usize)
         {
             return refused(
                 "geometry.landed",
@@ -327,7 +328,8 @@ impl Geometry {
         }
         let down = ranges(objects().map(|(i, ([first, _], n))| (i as u32, *first, *n as u32)));
         let up = ranges(
-            objects().map(|(i, ([first, rows], n))| (i as u32, first + *n as u32, rows - *n as u32)),
+            objects()
+                .map(|(i, ([first, rows], n))| (i as u32, first + *n as u32, rows - *n as u32)),
         );
         let all = self.rows();
         let get = |id| kernels.get(id).clone();
@@ -342,7 +344,17 @@ impl Geometry {
 
         let flying = match total(&up) {
             0 => self.empty.clone(),
-            n => room(&self.gpu, &self.shape, "flying pieces", &mut self.flying, n, all)?.0,
+            n => {
+                room(
+                    &self.gpu,
+                    &self.shape,
+                    "flying pieces",
+                    &mut self.flying,
+                    n,
+                    all,
+                )?
+                .0
+            }
         };
         let graph_rest = g.buffer(&self.rest);
         let stamp = g.buffer(&self.landed.stamp);
@@ -356,8 +368,14 @@ impl Geometry {
         let landed = match total(&down) {
             0 => self.empty.clone(),
             n => {
-                let (accel, new) =
-                    room(&self.gpu, &self.shape, "landed pieces", &mut l.accel, n, all)?;
+                let (accel, new) = room(
+                    &self.gpu,
+                    &self.shape,
+                    "landed pieces",
+                    &mut l.accel,
+                    n,
+                    all,
+                )?;
                 l.sure &= !new;
                 accel
             }
@@ -411,6 +429,7 @@ impl Geometry {
         };
         let version = done.values::<u32>(stamp)?[0];
         if version != now.version {
+            self.landed.sure = false;
             return refused(
                 "geometry.wrong_order",
                 format!(

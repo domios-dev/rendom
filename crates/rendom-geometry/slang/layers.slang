@@ -31,7 +31,8 @@ struct LayerParams
     uint frame;
     int next_tick;
     uint landed_ranges;
-    uint2 unused;
+    uint same_eye;       // the camera stands still
+    uint unused;
 };
 ConstantBuffer<LayerParams> params;
 StructuredBuffer<Ray> rays;
@@ -75,12 +76,13 @@ float3 placeNext(Hit hit)
     // Newton's method; if it does not find the spot, only the camera's motion counts.
     FilmMoment then = { params.next_tick, params.frame + 1 };
     if (fieldAt(hit.place, { params.tick, params.frame }).object != hit.object) return hit.place;
-    float3 place = hit.place;
+    float3 place = hit.place, size3 = abs(place);
+    float noise = 5e-6 + 5e-7 * max(size3.x, max(size3.y, size3.z));
     for (uint i = 0; i < 4; i++)
     {
         FieldPoint here = fieldAt(place, then);
         float3 miss = hit.pattern_point - here.pattern_point;
-        if (all(miss == 0.0)) break;
+        if (i == 0 && length(miss) < noise) return hit.place;   // it stands still
         const float e = 0.01;
         float3 x = (fieldAt(place + float3(e, 0, 0), then).pattern_point - here.pattern_point) / e;
         float3 y = (fieldAt(place + float3(0, e, 0), then).pattern_point - here.pattern_point) / e;
@@ -107,6 +109,8 @@ void main(uint3 id : SV_DispatchThreadID)
     float2 a, b;
     bool seen = onScreen(params.now, from, a);
     seen = onScreen(params.next, to, b) && seen;
+    // what stands still has no motion at all, not even that of rounding
+    if (params.same_eye != 0 && all(from == to)) b = a;
     motion[at] = seen ? b - a : float2(0.0);
     depth[at] = there ? dot(from, params.now.forward) : 0.0;
     normals[at] = there ? hit.normal : float3(0.0);

@@ -92,7 +92,11 @@ impl World<'_> {
             let Cut {
                 bevel, chip, chips, ..
             } = pieces.cut;
-            if ![bevel, chip, chips].iter().all(|x| x.is_finite() && *x >= 0.0) || chips > 1.0 {
+            if ![bevel, chip, chips]
+                .iter()
+                .all(|x| x.is_finite() && *x >= 0.0)
+                || chips > 1.0
+            {
                 return refused(
                     "geometry.bad_cut",
                     format!("the cut of object {i} is {:?}", pieces.cut),
