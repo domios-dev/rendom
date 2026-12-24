@@ -6,6 +6,14 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Standard named collections inside a RENDOM scene document (`docs/AGENT_WORKFLOW.md`, section 3).
 pub const COLLECTIONS: [&str; 3] = ["objects", "groups", "shots"];
 
+/// One dangling or self-pointing reference found inside a scene document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DanglingReference {
+    pub from: String,
+    pub field: String,
+    pub target: String,
+}
+
 /// Kind of change in a revision diff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -128,13 +136,13 @@ fn levenshtein(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
-enum TargetLocation {
+pub(crate) enum TargetLocation {
     ArrayItem { coll: &'static str, index: usize },
     MapItem { coll: &'static str, key: String },
     TopLevel { key: String },
 }
 
-fn locate_root(scene: &Value, first_segment: &str) -> Option<TargetLocation> {
+pub(crate) fn locate_root(scene: &Value, first_segment: &str) -> Option<TargetLocation> {
     let root = scene.as_object()?;
     for coll in COLLECTIONS {
         if let Some(v) = root.get(coll) {
@@ -164,6 +172,135 @@ fn locate_root(scene: &Value, first_segment: &str) -> Option<TargetLocation> {
         });
     }
     None
+}
+
+/// Validate an object, group, or shot name.
+///
+/// Dots are refused because a dot separates `<name>.<key>` (for example `person.screen.x`).
+pub fn validate_entity_name(kind: &str, name: &str) -> Result<(), StoreError> {
+    if name.trim().is_empty() {
+        return Err(StoreError::invalid_name(
+            kind,
+            name,
+            "name must not be empty",
+            format!("provide a non-empty {kind} name using letters, digits and '_'"),
+        ));
+    }
+    if name.contains('.') {
+        let suggested = name.replace('.', "_");
+        return Err(StoreError::invalid_name(
+            kind,
+            name,
+            "dots are not allowed because a dot separates <name>.<key>",
+            format!("replace dots with underscores, for example: '{suggested}'"),
+        ));
+    }
+    if name.contains('/') {
+        let suggested = name.replace('/', "_");
+        return Err(StoreError::invalid_name(
+            kind,
+            name,
+            "slashes are reserved for part/repeat members (<name>/<member>)",
+            format!("replace slashes with underscores, for example: '{suggested}'"),
+        ));
+    }
+    if name.chars().any(char::is_whitespace) {
+        let suggested: String = name
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join("_");
+        return Err(StoreError::invalid_name(
+            kind,
+            name,
+            "whitespace is not allowed in names",
+            format!("use underscores instead of spaces, for example: '{suggested}'"),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate all object, group, and shot names present in a scene document.
+pub fn validate_scene_names(scene: &Value) -> Result<(), StoreError> {
+    let Some(root) = scene.as_object() else {
+        return Ok(());
+    };
+    for (coll, kind) in [("objects", "object"), ("groups", "group"), ("shots", "shot")] {
+        let Some(v) = root.get(coll) else { continue };
+        match v {
+            Value::Array(items) => {
+                for item in items {
+                    if let Some(n) = item.get("name").and_then(Value::as_str) {
+                        validate_entity_name(kind, n)?;
+                    }
+                }
+            }
+            Value::Object(map) => {
+                for (k, item) in map {
+                    validate_entity_name(kind, k)?;
+                    if let Some(n) = item.get("name").and_then(Value::as_str) {
+                        validate_entity_name(kind, n)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Split a reference like `"west_tower/roof"` into `("west_tower", Some("/roof"))`,
+/// or `"west_tower"` into `("west_tower", None)`.
+pub(crate) fn split_member_ref(s: &str) -> (&str, Option<&str>) {
+    match s.find('/') {
+        Some(idx) => (&s[..idx], Some(&s[idx..])),
+        None => (s, None),
+    }
+}
+
+/// Parse a size expression like `"lawn"`, `"lawn+0.3"`, or `"hall-1"` into
+/// `(referenced_name, rest_suffix)`. Returns `None` for `"self"` or empty/non-ref strings.
+pub(crate) fn parse_size_expr(expr: &str) -> Option<(&str, &str)> {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let split_idx = trimmed
+        .find(['+', '-'])
+        .unwrap_or(trimmed.len());
+    let base = trimmed[..split_idx].trim();
+    if base.is_empty() || base == "self" {
+        return None;
+    }
+    // Reject plain numeric strings like "-1.5" or "3.0".
+    if base.parse::<f64>().is_ok() {
+        return None;
+    }
+    Some((base, &trimmed[split_idx..]))
+}
+
+pub(crate) fn entity_kind_for_collection(coll: &str) -> &'static str {
+    match coll {
+        "objects" => "object",
+        "groups" => "group",
+        "shots" => "shot",
+        _ => "entry",
+    }
+}
+
+pub(crate) fn get_entity<'a>(scene: &'a Value, loc: &TargetLocation) -> Option<&'a Value> {
+    match loc {
+        TargetLocation::ArrayItem { coll, index } => scene.get(*coll)?.get(*index),
+        TargetLocation::MapItem { coll, key } => scene.get(*coll)?.get(key),
+        TargetLocation::TopLevel { key } => scene.get(key),
+    }
+}
+
+pub(crate) fn get_entity_mut<'a>(scene: &'a mut Value, loc: &TargetLocation) -> Option<&'a mut Value> {
+    match loc {
+        TargetLocation::ArrayItem { coll, index } => scene.get_mut(*coll)?.get_mut(*index),
+        TargetLocation::MapItem { coll, key } => scene.get_mut(*coll)?.get_mut(key),
+        TargetLocation::TopLevel { key } => scene.get_mut(key),
+    }
 }
 
 fn parse_path(path: &str) -> Result<Vec<&str>, StoreError> {
@@ -235,23 +372,15 @@ pub fn set_path(scene: &mut Value, path: &str, value: Value) -> Result<(), Store
         }
     }
 
-    // Disallow renaming an entity through `set <name>.name ...` to empty/non-string or conflicting name.
-    if segs.len() == 2 && segs[1] == "name" {
-        let Some(new_name) = value.as_str() else {
-            return Err(StoreError::unknown_key(
-                path,
-                &["name must be a non-empty string".to_string()],
-            ));
-        };
-        if new_name.trim().is_empty() {
-            return Err(StoreError::unknown_key(
-                path,
-                &["name must be a non-empty string".to_string()],
-            ));
-        }
-        if new_name != segs[0] && locate_root(scene, new_name).is_some() {
-            return Err(StoreError::duplicate_name(new_name));
-        }
+    // Refuse renaming an entity through `set <name>.name ...` so references are never left behind.
+    if segs.len() == 2
+        && segs[1] == "name"
+        && matches!(
+            loc,
+            TargetLocation::ArrayItem { .. } | TargetLocation::MapItem { .. }
+        )
+    {
+        return Err(StoreError::use_rename(segs[0], path, value.as_str()));
     }
 
     let mut cur: &mut Value = match loc {
@@ -308,14 +437,8 @@ pub fn add_item(scene: &mut Value, collection: &str, item: Value) -> Result<bool
             ExitCode::Usage,
         ));
     };
-    if name.trim().is_empty() {
-        return Err(StoreError::new(
-            "scene.unknown_key",
-            "added entry has an empty 'name' field",
-            "provide a non-empty string for \"name\"",
-            ExitCode::Usage,
-        ));
-    }
+    let kind = entity_kind_for_collection(collection);
+    validate_entity_name(kind, name)?;
 
     // Check across all collections for an existing entity of the same name.
     if let Some(loc) = locate_root(scene, name) {
@@ -393,13 +516,17 @@ pub fn find_dependents(scene: &Value, name: &str) -> Vec<String> {
                 continue;
             }
             for rel in ["on", "left_of", "right_of", "front_of", "behind"] {
-                if obj.get(rel).and_then(Value::as_str) == Some(name) {
+                if let Some(target) = obj.get(rel).and_then(Value::as_str)
+                    && split_member_ref(target).0 == name
+                {
                     deps.insert(format!("{other} ({rel})"));
                 }
             }
             if let Some(align) = obj.get("align").and_then(Value::as_object) {
                 for (edge, target) in align {
-                    if target.as_str() == Some(name) {
+                    if let Some(t) = target.as_str()
+                        && split_member_ref(t).0 == name
+                    {
                         deps.insert(format!("{other} (align.{edge})"));
                     }
                 }
@@ -407,10 +534,20 @@ pub fn find_dependents(scene: &Value, name: &str) -> Vec<String> {
             if let Some(size) = obj.get("size").and_then(Value::as_array) {
                 for dim in size {
                     if let Some(expr) = dim.as_str()
-                        && size_expr_refs(expr, name) {
-                            deps.insert(format!("{other} (size)"));
-                        }
+                        && size_expr_refs(expr, name)
+                    {
+                        deps.insert(format!("{other} (size)"));
+                    }
                 }
+            }
+            if let Some(around) = obj
+                .get("repeat")
+                .and_then(Value::as_object)
+                .and_then(|r| r.get("around"))
+                .and_then(Value::as_str)
+                && split_member_ref(around).0 == name
+            {
+                deps.insert(format!("{other} (repeat.around)"));
             }
         }
     }
@@ -437,11 +574,16 @@ pub fn find_dependents(scene: &Value, name: &str) -> Vec<String> {
                 continue;
             }
             if let Some(members) = grp.get("members").and_then(Value::as_array)
-                && members.iter().any(|m| m.as_str() == Some(name)) {
-                    deps.insert(format!("{other} (members)"));
-                }
+                && members
+                    .iter()
+                    .any(|m| m.as_str().is_some_and(|s| split_member_ref(s).0 == name))
+            {
+                deps.insert(format!("{other} (members)"));
+            }
             for key in ["centre_x", "centre_y"] {
-                if grp.get(key).and_then(Value::as_str) == Some(name) {
+                if let Some(t) = grp.get(key).and_then(Value::as_str)
+                    && split_member_ref(t).0 == name
+                {
                     deps.insert(format!("{other} ({key})"));
                 }
             }
@@ -470,9 +612,15 @@ pub fn find_dependents(scene: &Value, name: &str) -> Vec<String> {
                 continue;
             }
             if let Some(cam) = shot.get("camera")
-                && camera_wants_name(cam, name) {
-                    deps.insert(format!("{shot_name} (camera.want)"));
-                }
+                && camera_wants_name(cam, name)
+            {
+                deps.insert(format!("{shot_name} (camera.want)"));
+            }
+            if let Some(show) = shot.get("show").and_then(Value::as_object)
+                && show.keys().any(|k| split_member_ref(k).0 == name)
+            {
+                deps.insert(format!("{shot_name} (show)"));
+            }
         }
     }
 
@@ -480,14 +628,7 @@ pub fn find_dependents(scene: &Value, name: &str) -> Vec<String> {
 }
 
 fn size_expr_refs(expr: &str, name: &str) -> bool {
-    let trimmed = expr.trim();
-    if trimmed == name {
-        return true;
-    }
-    if let Some(rest) = trimmed.strip_prefix(name) {
-        return rest.starts_with('+') || rest.starts_with('-');
-    }
-    false
+    parse_size_expr(expr).is_some_and(|(base, _)| split_member_ref(base).0 == name)
 }
 
 fn camera_wants_name(cam: &Value, name: &str) -> bool {
@@ -495,9 +636,201 @@ fn camera_wants_name(cam: &Value, name: &str) -> bool {
         Value::Object(map) => map
             .get("want")
             .and_then(Value::as_object)
-            .is_some_and(|w| w.contains_key(name)),
+            .is_some_and(|w| w.keys().any(|k| split_member_ref(k).0 == name)),
         Value::Array(keyframes) => keyframes.iter().any(|kf| camera_wants_name(kf, name)),
         _ => false,
+    }
+}
+
+/// Find every reference in `scene` that points to a non-existent object/group or to itself.
+pub fn find_dangling_references(scene: &Value) -> Vec<DanglingReference> {
+    let mut out = Vec::new();
+    let Some(root) = scene.as_object() else {
+        return out;
+    };
+
+    let mut obj_names = BTreeSet::new();
+    let mut obj_or_group_names = BTreeSet::new();
+
+    if let Some(objs) = root.get("objects") {
+        for (name, _) in iter_named_entries(objs) {
+            obj_names.insert(name.to_string());
+            obj_or_group_names.insert(name.to_string());
+        }
+    }
+    if let Some(groups) = root.get("groups") {
+        for (name, _) in iter_named_entries(groups) {
+            obj_or_group_names.insert(name.to_string());
+        }
+    }
+
+    // Check objects
+    if let Some(objs) = root.get("objects") {
+        for (name, obj) in iter_named_entries(objs) {
+            for rel in ["on", "left_of", "right_of", "front_of", "behind"] {
+                if let Some(target) = obj.get(rel).and_then(Value::as_str) {
+                    let root_ref = split_member_ref(target).0;
+                    if root_ref == name || !obj_or_group_names.contains(root_ref) {
+                        out.push(DanglingReference {
+                            from: name.to_string(),
+                            field: rel.to_string(),
+                            target: target.to_string(),
+                        });
+                    }
+                }
+            }
+            if let Some(align) = obj.get("align").and_then(Value::as_object) {
+                for (edge, target_val) in align {
+                    if let Some(target) = target_val.as_str() {
+                        let root_ref = split_member_ref(target).0;
+                        if root_ref == name || !obj_or_group_names.contains(root_ref) {
+                            out.push(DanglingReference {
+                                from: name.to_string(),
+                                field: format!("align.{edge}"),
+                                target: target.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some(size) = obj.get("size").and_then(Value::as_array) {
+                for (idx, dim) in size.iter().enumerate() {
+                    if let Some(expr) = dim.as_str()
+                        && let Some((base, _)) = parse_size_expr(expr)
+                    {
+                        let root_ref = split_member_ref(base).0;
+                        if root_ref == name || !obj_names.contains(root_ref) {
+                            out.push(DanglingReference {
+                                from: name.to_string(),
+                                field: format!("size[{idx}]"),
+                                target: base.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some(around) = obj
+                .get("repeat")
+                .and_then(Value::as_object)
+                .and_then(|r| r.get("around"))
+                .and_then(Value::as_str)
+            {
+                let root_ref = split_member_ref(around).0;
+                if root_ref == name || !obj_or_group_names.contains(root_ref) {
+                    out.push(DanglingReference {
+                        from: name.to_string(),
+                        field: "repeat.around".to_string(),
+                        target: around.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    // Check groups
+    if let Some(groups) = root.get("groups") {
+        for (name, grp) in iter_named_entries(groups) {
+            if let Some(members) = grp.get("members").and_then(Value::as_array) {
+                for member in members {
+                    if let Some(target) = member.as_str() {
+                        let root_ref = split_member_ref(target).0;
+                        if root_ref == name || !obj_or_group_names.contains(root_ref) {
+                            out.push(DanglingReference {
+                                from: name.to_string(),
+                                field: "members".to_string(),
+                                target: target.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+            for key in ["centre_x", "centre_y"] {
+                if let Some(target) = grp.get(key).and_then(Value::as_str) {
+                    let root_ref = split_member_ref(target).0;
+                    if root_ref == name || !obj_or_group_names.contains(root_ref) {
+                        out.push(DanglingReference {
+                            from: name.to_string(),
+                            field: key.to_string(),
+                            target: target.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Check shots
+    if let Some(shots) = root.get("shots") {
+        for (shot_name, shot) in iter_named_entries(shots) {
+            if let Some(cam) = shot.get("camera") {
+                collect_camera_dangling(shot_name, cam, &obj_or_group_names, &mut out);
+            }
+            if let Some(show) = shot.get("show").and_then(Value::as_object) {
+                for key in show.keys() {
+                    let root_ref = split_member_ref(key).0;
+                    if !obj_or_group_names.contains(root_ref) {
+                        out.push(DanglingReference {
+                            from: shot_name.to_string(),
+                            field: "show".to_string(),
+                            target: key.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn collect_camera_dangling(
+    shot_name: &str,
+    cam: &Value,
+    valid: &BTreeSet<String>,
+    out: &mut Vec<DanglingReference>,
+) {
+    match cam {
+        Value::Object(map) => {
+            if let Some(want) = map.get("want").and_then(Value::as_object) {
+                for key in want.keys() {
+                    if key == "horizon_y" {
+                        continue;
+                    }
+                    let root_ref = split_member_ref(key).0;
+                    if !valid.contains(root_ref) {
+                        out.push(DanglingReference {
+                            from: shot_name.to_string(),
+                            field: "camera.want".to_string(),
+                            target: key.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        Value::Array(keyframes) => {
+            for kf in keyframes {
+                collect_camera_dangling(shot_name, kf, valid, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn iter_named_entries(coll: &Value) -> Vec<(&str, &Map<String, Value>)> {
+    match coll {
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|v| {
+                let obj = v.as_object()?;
+                let n = obj.get("name")?.as_str()?;
+                Some((n, obj))
+            })
+            .collect(),
+        Value::Object(map) => map
+            .iter()
+            .filter_map(|(k, v)| Some((k.as_str(), v.as_object()?)))
+            .collect(),
+        _ => Vec::new(),
     }
 }
 

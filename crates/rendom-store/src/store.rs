@@ -1,7 +1,16 @@
+use crate::arrange::{
+    ShaderReference, copy_in_scene, move_in_scene, rename_in_scene, rename_in_variant,
+    scale_in_scene, scan_shader_references, swap_in_scene,
+};
 use crate::atomic::{AtomicWriteObserver, atomic_write, atomic_write_observed};
+use crate::batch::parse_batch_text;
 use crate::error::{ExitCode, StoreError, VariantConflict};
 use crate::lock::{DEFAULT_LOCK_TIMEOUT, lock_exclusive, lock_shared_if_exists};
-use crate::path::{FieldChange, add_item, diff_scenes, get_path, remove_item, set_path};
+use crate::path::{
+    ChangeOp, FieldChange, add_item, diff_scenes, get_path, remove_item, set_path,
+    validate_scene_names,
+};
+use crate::scene_lock::{LockFile, SceneLock, check_locks, parse_lock_target, rename_locks};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -116,12 +125,77 @@ pub struct CreateOptions {
     pub allowed_top_keys: Option<Vec<String>>,
 }
 
-/// One operation inside a batched mutation (`SceneStore::apply`).
+/// Options for [`SceneStore::rename`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RenameOptions {
+    pub mutate: MutateOptions,
+    /// When `false` (default), `rename` refuses if any film shader file references
+    /// `OBJECT_<UPPER_NAME>` and lists those files. Set `true` to confirm and proceed.
+    pub confirm_shaders: bool,
+}
+
+/// Structured result of [`SceneStore::rename`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RenameResult {
+    #[serde(flatten)]
+    pub mutation: MutationResult,
+    /// Seed written down onto the renamed object (when it previously had no explicit seed).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub written_seed: Option<u32>,
+    /// Film shader files referencing `OBJECT_<UPPER_OLD_NAME>`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shader_files: Vec<ShaderReference>,
+    /// Stored variant names updated to follow the rename.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub updated_variants: Vec<String>,
+    /// Active lock targets updated to follow the rename.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub updated_locks: Vec<String>,
+}
+
+/// One operation inside a batched mutation (`SceneStore::apply`, `apply_file`, `apply_text`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum SceneOp {
-    Set { path: String, value: Value },
-    Add { collection: String, item: Value },
-    Rm { name: String },
+    Set {
+        path: String,
+        value: Value,
+    },
+    Add {
+        collection: String,
+        item: Value,
+    },
+    Rm {
+        name: String,
+    },
+    Copy {
+        source: String,
+        new_name: String,
+        overrides: Vec<(String, Value)>,
+    },
+    Move {
+        name: String,
+        by: [f64; 3],
+    },
+    Swap {
+        a: String,
+        b: String,
+    },
+    Rename {
+        old_name: String,
+        new_name: String,
+        confirm_shaders: bool,
+    },
+    Lock {
+        target: String,
+        why: String,
+    },
+    Unlock {
+        target: String,
+    },
+    Scale {
+        name: String,
+        factor: f64,
+    },
 }
 
 /// Structured result of any changing operation (`set`, `add`, `rm`, `apply`, `undo`, `variant_keep`).
@@ -262,6 +336,8 @@ impl SceneStore {
             }
         }
 
+        validate_scene_names(&initial_scene)?;
+
         let empty = Value::Object(Map::new());
         let changed = diff_scenes(&empty, &initial_scene);
         let outcome = hook.inspect(&empty, &initial_scene, &changed);
@@ -390,7 +466,296 @@ impl SceneStore {
         self.apply_observed(&ops, "rm", options, hook, None)
     }
 
-    /// Apply multiple `set`/`add`/`rm` operations atomically as a single revision.
+    /// Copy an object, group (with all members inside), or shot with optional placement overrides.
+    pub fn copy(
+        &self,
+        source: &str,
+        new_name: &str,
+        place_overrides: &[(&str, Value)],
+        options: &MutateOptions,
+        hook: &dyn SceneHook,
+    ) -> Result<MutationResult, StoreError> {
+        let overrides = place_overrides
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.clone()))
+            .collect();
+        let ops = [SceneOp::Copy {
+            source: source.to_string(),
+            new_name: new_name.to_string(),
+            overrides,
+        }];
+        self.apply_observed(&ops, "copy", options, hook, None)
+    }
+
+    /// Move an object (or group) by `[dx, dy, dz]` metres, preserving every relation.
+    ///
+    /// Changes `at`, `gap`, or `lift` with the appropriate sign; refuses with `place.held`
+    /// (naming the holding key and way out) if any moved axis has no number to change.
+    pub fn move_by(
+        &self,
+        name: &str,
+        by: [f64; 3],
+        options: &MutateOptions,
+        hook: &dyn SceneHook,
+    ) -> Result<MutationResult, StoreError> {
+        let ops = [SceneOp::Move {
+            name: name.to_string(),
+            by,
+        }];
+        self.apply_observed(&ops, "move", options, hook, None)
+    }
+
+    /// Swap two objects' places and exchange their names in all other placement relations.
+    pub fn swap(
+        &self,
+        a: &str,
+        b: &str,
+        options: &MutateOptions,
+        hook: &dyn SceneHook,
+    ) -> Result<MutationResult, StoreError> {
+        let ops = [SceneOp::Swap {
+            a: a.to_string(),
+            b: b.to_string(),
+        }];
+        self.apply_observed(&ops, "swap", options, hook, None)
+    }
+
+    /// Multiply written sizes of an object or group once by `factor`.
+    pub fn scale(
+        &self,
+        name: &str,
+        factor: f64,
+        options: &MutateOptions,
+        hook: &dyn SceneHook,
+    ) -> Result<MutationResult, StoreError> {
+        let ops = [SceneOp::Scale {
+            name: name.to_string(),
+            factor,
+        }];
+        self.apply_observed(&ops, "scale", options, hook, None)
+    }
+
+    /// Rename an object, group, or shot along with every reference in the scene, variants, and locks.
+    ///
+    /// Writes down the old object seed when missing so randomness does not shift.
+    /// Scans film shader files for `OBJECT_<UPPER_NAME>` and refuses without `options.confirm_shaders`.
+    pub fn rename(
+        &self,
+        old_name: &str,
+        new_name: &str,
+        options: &RenameOptions,
+        hook: &dyn SceneHook,
+    ) -> Result<RenameResult, StoreError> {
+        let work = || {
+            let (current_rev, before) = self.load_unlocked()?;
+            if let Some(expected) = options.mutate.expect_rev
+                && expected != current_rev
+            {
+                return Err(StoreError::rev_conflict(expected, current_rev));
+            }
+
+            let mut after = before.clone();
+            let shader_files = scan_shader_references(&self.path, &before, old_name)?;
+            if old_name != new_name && !shader_files.is_empty() && !options.confirm_shaders {
+                let files_json: Vec<Value> = shader_files
+                    .iter()
+                    .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+                    .collect();
+                let ident = shader_files[0].identifier.clone();
+                return Err(StoreError::shader_uses_name(
+                    old_name,
+                    new_name,
+                    &ident,
+                    &files_json,
+                ));
+            }
+
+            let written_seed = rename_in_scene(&mut after, old_name, new_name)?;
+            let changed = diff_scenes(&before, &after);
+            if changed.is_empty() {
+                return Ok(RenameResult {
+                    mutation: MutationResult {
+                        dry_run: options.mutate.dry_run,
+                        noop: true,
+                        rev: current_rev,
+                        previous_rev: current_rev,
+                        changed: Vec::new(),
+                        moved: Vec::new(),
+                        check: CheckSummary::ok(),
+                    },
+                    written_seed: None,
+                    shader_files,
+                    updated_variants: Vec::new(),
+                    updated_locks: Vec::new(),
+                });
+            }
+
+            let outcome = hook.inspect(&before, &after, &changed);
+            if outcome.check.failed > 0 {
+                return Err(check_failed_error(&outcome.check));
+            }
+
+            let mut locks = self.read_locks_unlocked()?;
+            check_locks(
+                &locks,
+                &before,
+                &after,
+                &changed,
+                &outcome.moved,
+                Some((old_name, new_name)),
+                false,
+            )?;
+
+            let updated_locks = rename_locks(&mut locks, old_name, new_name);
+
+            let variant_names = self.variant_list_unlocked()?;
+            let mut modified_variants: Vec<Variant> = Vec::new();
+            let mut updated_variants: Vec<String> = Vec::new();
+            for vname in variant_names {
+                let mut variant = self.variant_get_unlocked(&vname)?;
+                if rename_in_variant(&mut variant, old_name, new_name) {
+                    updated_variants.push(vname);
+                    modified_variants.push(variant);
+                }
+            }
+
+            if options.mutate.dry_run {
+                return Ok(RenameResult {
+                    mutation: MutationResult {
+                        dry_run: true,
+                        noop: false,
+                        rev: current_rev,
+                        previous_rev: current_rev,
+                        changed,
+                        moved: outcome.moved,
+                        check: outcome.check,
+                    },
+                    written_seed,
+                    shader_files,
+                    updated_variants,
+                    updated_locks,
+                });
+            }
+
+            let next_rev = current_rev + 1;
+            let bytes = serialize_scene(&after)?;
+            let hash = sha256_hex(&bytes);
+            let summary = format!("renamed {old_name} to {new_name}");
+            let entry = LogEntry {
+                rev: next_rev,
+                timestamp_utc: now_utc_iso8601(),
+                op: "rename".to_string(),
+                summary,
+                sha256: hash,
+                changed: changed.clone(),
+                undone_to: None,
+            };
+
+            let existing_log = self.read_log_raw()?;
+            self.commit_revision_observed(&bytes, &entry, &existing_log, None)?;
+
+            if !updated_locks.is_empty() {
+                self.write_locks_unlocked(&locks)?;
+            }
+            for variant in &modified_variants {
+                let vbytes = serde_json::to_vec_pretty(variant)
+                    .map_err(|e| StoreError::invalid_json("serialize variant", e))?;
+                atomic_write(&self.variant_path(&variant.name), &vbytes)?;
+            }
+
+            Ok(RenameResult {
+                mutation: MutationResult {
+                    dry_run: false,
+                    noop: false,
+                    rev: next_rev,
+                    previous_rev: current_rev,
+                    changed,
+                    moved: outcome.moved,
+                    check: outcome.check,
+                },
+                written_seed,
+                shader_files,
+                updated_variants,
+                updated_locks,
+            })
+        };
+
+        if options.mutate.dry_run {
+            self.with_read_lock(work)
+        } else {
+            self.with_write_lock(work)
+        }
+    }
+
+    /// Lock an object, group, shot, or single key (`<name>.<key>`) with a reason.
+    ///
+    /// A lock refuses direct changes, downstream moves reported by [`SceneHook`],
+    /// and any `undo` that would modify the locked target, citing `why` in every refusal.
+    pub fn lock(
+        &self,
+        target: &str,
+        why: &str,
+        options: &MutateOptions,
+    ) -> Result<MutationResult, StoreError> {
+        let ops = [SceneOp::Lock {
+            target: target.to_string(),
+            why: why.to_string(),
+        }];
+        self.apply_observed(&ops, "lock", options, &NoopHook, None)
+    }
+
+    /// Remove a lock on an object, group, shot, or key. Idempotent if not locked.
+    pub fn unlock(
+        &self,
+        target: &str,
+        options: &MutateOptions,
+    ) -> Result<MutationResult, StoreError> {
+        let ops = [SceneOp::Unlock {
+            target: target.to_string(),
+        }];
+        self.apply_observed(&ops, "unlock", options, &NoopHook, None)
+    }
+
+    /// Return all active locks in sorted target order.
+    pub fn locks(&self) -> Result<Vec<SceneLock>, StoreError> {
+        self.with_read_lock(|| {
+            if !self.path.exists() {
+                return Err(StoreError::not_found(&self.path));
+            }
+            self.read_locks_unlocked()
+        })
+    }
+
+    /// Apply a command file (one command per line, in the words of the commands) as a single revision.
+    ///
+    /// All or nothing: a mistake on any line names that line and writes nothing.
+    /// The pre-write check hook runs once at the end.
+    pub fn apply_file(
+        &self,
+        file: &Path,
+        options: &MutateOptions,
+        hook: &dyn SceneHook,
+    ) -> Result<MutationResult, StoreError> {
+        let text = fs::read_to_string(file).map_err(|e| {
+            StoreError::io(&format!("read apply file {}", file.display()), e)
+        })?;
+        self.apply_text(&text, options, hook)
+    }
+
+    /// Apply command text (one command per line) as a single revision.
+    pub fn apply_text(
+        &self,
+        text: &str,
+        options: &MutateOptions,
+        hook: &dyn SceneHook,
+    ) -> Result<MutationResult, StoreError> {
+        let commands = parse_batch_text(text)?;
+        let entries: Vec<(Option<usize>, &SceneOp)> =
+            commands.iter().map(|c| (Some(c.line), &c.op)).collect();
+        self.apply_entries_observed(&entries, "apply", options, hook, None)
+    }
+
+    /// Apply multiple operations atomically as a single revision.
     pub fn apply(
         &self,
         ops: &[SceneOp],
@@ -409,6 +774,18 @@ impl SceneStore {
         hook: &dyn SceneHook,
         observer: Option<&dyn AtomicWriteObserver>,
     ) -> Result<MutationResult, StoreError> {
+        let entries: Vec<(Option<usize>, &SceneOp)> = ops.iter().map(|op| (None, op)).collect();
+        self.apply_entries_observed(&entries, op_name, options, hook, observer)
+    }
+
+    fn apply_entries_observed(
+        &self,
+        entries: &[(Option<usize>, &SceneOp)],
+        op_name: &str,
+        options: &MutateOptions,
+        hook: &dyn SceneHook,
+        observer: Option<&dyn AtomicWriteObserver>,
+    ) -> Result<MutationResult, StoreError> {
         let work = || {
             let (current_rev, before) = self.load_unlocked()?;
             if let Some(expected) = options.expect_rev
@@ -417,27 +794,231 @@ impl SceneStore {
                 return Err(StoreError::rev_conflict(expected, current_rev));
             }
 
+            let initial_locks = self.read_locks_unlocked()?;
+            let mut staged_locks = initial_locks.clone();
+
+            let variant_names = self.variant_list_unlocked()?;
+            let mut staged_variants: Vec<(Variant, bool)> = Vec::new();
+            for vname in variant_names {
+                staged_variants.push((self.variant_get_unlocked(&vname)?, false));
+            }
+
             let mut after = before.clone();
-            for op in ops {
+
+            for &(line_opt, op) in entries {
+                let tag = |e: StoreError| match line_opt {
+                    Some(l) => e.at_line(l),
+                    None => e,
+                };
                 match op {
-                    SceneOp::Set { path, value } => set_path(&mut after, path, value.clone())?,
-                    SceneOp::Add { collection, item } => {
-                        let _ = add_item(&mut after, collection, item.clone())?;
+                    SceneOp::Lock { target, why } => {
+                        if why.trim().is_empty() {
+                            return Err(tag(StoreError::invalid_value(
+                                "why",
+                                "lock reason must not be empty",
+                                "provide a reason with --why \"<reason>\"",
+                            )));
+                        }
+                        let (entity, key) = parse_lock_target(&after, target).map_err(tag)?;
+                        let canonical = match &key {
+                            Some(k) => format!("{entity}.{k}"),
+                            None => entity.clone(),
+                        };
+                        if let Some(existing) =
+                            staged_locks.iter_mut().find(|l| l.target == canonical)
+                        {
+                            existing.why = why.clone();
+                        } else {
+                            staged_locks.push(SceneLock {
+                                target: canonical,
+                                entity,
+                                key,
+                                why: why.clone(),
+                            });
+                            staged_locks.sort_by(|a, b| a.target.cmp(&b.target));
+                        }
                     }
-                    SceneOp::Rm { name } => remove_item(&mut after, name)?,
+                    SceneOp::Unlock { target } => {
+                        let trimmed = target.trim();
+                        staged_locks.retain(|l| l.target != trimmed);
+                    }
+                    other => {
+                        let step_before = after.clone();
+                        let mut rename_pair: Option<(&str, &str)> = None;
+                        match other {
+                            SceneOp::Set { path, value } => {
+                                set_path(&mut after, path, value.clone()).map_err(tag)?;
+                            }
+                            SceneOp::Add { collection, item } => {
+                                let _ = add_item(&mut after, collection, item.clone())
+                                    .map_err(tag)?;
+                            }
+                            SceneOp::Rm { name } => {
+                                remove_item(&mut after, name).map_err(tag)?;
+                            }
+                            SceneOp::Copy {
+                                source,
+                                new_name,
+                                overrides,
+                            } => {
+                                copy_in_scene(&mut after, source, new_name, overrides)
+                                    .map_err(tag)?;
+                            }
+                            SceneOp::Move { name, by } => {
+                                move_in_scene(&mut after, name, *by).map_err(tag)?;
+                            }
+                            SceneOp::Swap { a, b } => {
+                                swap_in_scene(&mut after, a, b).map_err(tag)?;
+                            }
+                            SceneOp::Scale { name, factor } => {
+                                scale_in_scene(&mut after, name, *factor).map_err(tag)?;
+                            }
+                            SceneOp::Rename {
+                                old_name,
+                                new_name,
+                                confirm_shaders,
+                            } => {
+                                if old_name != new_name && !confirm_shaders {
+                                    let shader_files =
+                                        scan_shader_references(&self.path, &after, old_name)
+                                            .map_err(tag)?;
+                                    if !shader_files.is_empty() {
+                                        let files_json: Vec<Value> = shader_files
+                                            .iter()
+                                            .map(|r| {
+                                                serde_json::to_value(r).unwrap_or(Value::Null)
+                                            })
+                                            .collect();
+                                        let ident = shader_files[0].identifier.clone();
+                                        return Err(tag(StoreError::shader_uses_name(
+                                            old_name,
+                                            new_name,
+                                            &ident,
+                                            &files_json,
+                                        )));
+                                    }
+                                }
+                                let _ = rename_in_scene(&mut after, old_name, new_name)
+                                    .map_err(tag)?;
+                                rename_pair = Some((old_name.as_str(), new_name.as_str()));
+                            }
+                            SceneOp::Lock { .. } | SceneOp::Unlock { .. } => unreachable!(),
+                        }
+
+                        let step_changed = diff_scenes(&step_before, &after);
+                        if !step_changed.is_empty() {
+                            check_locks(
+                                &staged_locks,
+                                &step_before,
+                                &after,
+                                &step_changed,
+                                &[],
+                                rename_pair,
+                                false,
+                            )
+                            .map_err(tag)?;
+                        }
+                        if let Some((old_n, new_n)) = rename_pair
+                            && old_n != new_n
+                        {
+                            let _ = rename_locks(&mut staged_locks, old_n, new_n);
+                            for (variant, dirty) in &mut staged_variants {
+                                if rename_in_variant(variant, old_n, new_n) {
+                                    *dirty = true;
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
-            self.finalize_mutation(
-                current_rev,
-                &before,
-                &after,
-                op_name,
-                None,
-                options,
-                hook,
-                observer,
-            )
+            let scene_changed = diff_scenes(&before, &after);
+            let lock_changed = diff_locks(&initial_locks, &staged_locks);
+            let any_variant_dirty = staged_variants.iter().any(|(_, d)| *d);
+
+            if scene_changed.is_empty() && lock_changed.is_empty() && !any_variant_dirty {
+                return Ok(MutationResult {
+                    dry_run: options.dry_run,
+                    noop: true,
+                    rev: current_rev,
+                    previous_rev: current_rev,
+                    changed: Vec::new(),
+                    moved: Vec::new(),
+                    check: CheckSummary::ok(),
+                });
+            }
+
+            let outcome = if !scene_changed.is_empty() {
+                let out = hook.inspect(&before, &after, &scene_changed);
+                if out.check.failed > 0 {
+                    return Err(check_failed_error(&out.check));
+                }
+                check_locks(&staged_locks, &before, &after, &[], &out.moved, None, false)?;
+                out
+            } else {
+                HookOutcome::default()
+            };
+
+            let mut all_changed = scene_changed.clone();
+            all_changed.extend(lock_changed.clone());
+
+            if options.dry_run {
+                return Ok(MutationResult {
+                    dry_run: true,
+                    noop: false,
+                    rev: current_rev,
+                    previous_rev: current_rev,
+                    changed: all_changed,
+                    moved: outcome.moved,
+                    check: outcome.check,
+                });
+            }
+
+            let next_rev = if !scene_changed.is_empty() {
+                let next = current_rev + 1;
+                let bytes = serialize_scene(&after)?;
+                let hash = sha256_hex(&bytes);
+                let summary = scene_changed
+                    .iter()
+                    .map(FieldChange::in_words)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let entry = LogEntry {
+                    rev: next,
+                    timestamp_utc: now_utc_iso8601(),
+                    op: op_name.to_string(),
+                    summary,
+                    sha256: hash,
+                    changed: scene_changed.clone(),
+                    undone_to: None,
+                };
+                let existing_log = self.read_log_raw()?;
+                self.commit_revision_observed(&bytes, &entry, &existing_log, observer)?;
+                next
+            } else {
+                current_rev
+            };
+
+            if staged_locks != initial_locks {
+                self.write_locks_unlocked(&staged_locks)?;
+            }
+            for (variant, dirty) in &staged_variants {
+                if *dirty {
+                    let vbytes = serde_json::to_vec_pretty(variant)
+                        .map_err(|e| StoreError::invalid_json("serialize variant", e))?;
+                    atomic_write(&self.variant_path(&variant.name), &vbytes)?;
+                }
+            }
+
+            Ok(MutationResult {
+                dry_run: false,
+                noop: false,
+                rev: next_rev,
+                previous_rev: current_rev,
+                changed: all_changed,
+                moved: outcome.moved,
+                check: outcome.check,
+            })
         };
 
         if options.dry_run {
@@ -758,6 +1339,17 @@ impl SceneStore {
             return Err(check_failed_error(&outcome.check));
         }
 
+        let locks = self.read_locks_unlocked()?;
+        check_locks(
+            &locks,
+            before,
+            after,
+            &changed,
+            &outcome.moved,
+            None,
+            undone_to.is_some(),
+        )?;
+
         if options.dry_run {
             return Ok(MutationResult {
                 dry_run: true,
@@ -932,6 +1524,68 @@ impl SceneStore {
     fn variant_path(&self, name: &str) -> PathBuf {
         self.variants_dir().join(format!("{name}.json"))
     }
+
+    fn locks_file_path(&self) -> PathBuf {
+        self.history_dir.join("locks.json")
+    }
+
+    fn read_locks_unlocked(&self) -> Result<Vec<SceneLock>, StoreError> {
+        let path = self.locks_file_path();
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let bytes = fs::read(&path).map_err(|e| StoreError::io("read locks", e))?;
+        let mut lf: LockFile =
+            serde_json::from_slice(&bytes).map_err(|e| StoreError::invalid_json("locks.json", e))?;
+        lf.locks.sort_by(|a, b| a.target.cmp(&b.target));
+        Ok(lf.locks)
+    }
+
+    fn write_locks_unlocked(&self, locks: &[SceneLock]) -> Result<(), StoreError> {
+        let mut sorted = locks.to_vec();
+        sorted.sort_by(|a, b| a.target.cmp(&b.target));
+        let lf = LockFile { locks: sorted };
+        let mut bytes = serde_json::to_vec_pretty(&lf)
+            .map_err(|e| StoreError::invalid_json("serialize locks", e))?;
+        bytes.push(b'\n');
+        atomic_write(&self.locks_file_path(), &bytes)
+    }
+}
+
+fn diff_locks(before: &[SceneLock], after: &[SceneLock]) -> Vec<FieldChange> {
+    let mut out = Vec::new();
+    let bmap: std::collections::BTreeMap<&str, &str> =
+        before.iter().map(|l| (l.target.as_str(), l.why.as_str())).collect();
+    let amap: std::collections::BTreeMap<&str, &str> =
+        after.iter().map(|l| (l.target.as_str(), l.why.as_str())).collect();
+    let mut keys: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    keys.extend(bmap.keys().copied());
+    keys.extend(amap.keys().copied());
+
+    for k in keys {
+        match (bmap.get(k), amap.get(k)) {
+            (None, Some(why)) => out.push(FieldChange {
+                op: ChangeOp::Added,
+                what: format!("lock.{k}"),
+                from: None,
+                to: Some(Value::String((*why).to_string())),
+            }),
+            (Some(why), None) => out.push(FieldChange {
+                op: ChangeOp::Removed,
+                what: format!("lock.{k}"),
+                from: Some(Value::String((*why).to_string())),
+                to: None,
+            }),
+            (Some(bw), Some(aw)) if bw != aw => out.push(FieldChange {
+                op: ChangeOp::Changed,
+                what: format!("lock.{k}"),
+                from: Some(Value::String((*bw).to_string())),
+                to: Some(Value::String((*aw).to_string())),
+            }),
+            _ => {}
+        }
+    }
+    out
 }
 
 fn apply_variant_to_value(scene: &Value, variant: &Variant) -> Result<Value, StoreError> {
