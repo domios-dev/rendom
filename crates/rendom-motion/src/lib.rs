@@ -8,11 +8,13 @@
 pub mod arrival;
 #[cfg(feature = "gpu")]
 pub mod card;
+pub mod copy;
 pub mod evaluate;
 pub mod motions;
 pub mod noise;
 pub mod operator;
 
+pub use copy::copy_to_points;
 pub use evaluate::{Motion, landed_rows, pieces_at, points_at};
 pub use operator::{Graph, Node, Operator, Value};
 
