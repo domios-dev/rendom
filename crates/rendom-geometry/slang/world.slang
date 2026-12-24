@@ -14,7 +14,7 @@ struct PlaneRest
     uint object;
     float4 turn;
     float3 size;
-    uint unused;
+    uint seen;           // as in RowRange
 };
 
 struct WorldParams
@@ -30,6 +30,8 @@ struct WorldParams
     uint has_landed;
     uint rays;
     float pixel;         // size of a pixel one metre away
+    uint seen;           // the bit of these rays: 1 camera, 2 mirror, 4 shadow
+    uint3 unused;
 };
 [[vk::push_constant]] ConstantBuffer<WorldParams> params;
 
@@ -124,7 +126,7 @@ void nearestPiece(RaytracingAccelerationStructure pieces, bool at_rest, Ray ray,
     {
         RayDesc desc = { ray.from, start, ray.way, best.t };
         RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
-        q.TraceRayInline(pieces, in_order ? RAY_FLAG_NONE : RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 255, desc);
+        q.TraceRayInline(pieces, in_order ? RAY_FLAG_NONE : RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, params.seen, desc);
         q.Proceed();
         if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return;
         uint row = q.CommittedInstanceID(), object = q.CommittedInstanceContributionToHitGroupIndex();
@@ -194,6 +196,7 @@ Found nearestPieces(Ray ray, bool any, inout Carving carving)
 // The top of the plane's box, seen from both sides.
 bool meetPlane(PlaneRest plane, Ray ray, float most, out float t)
 {
+    if ((plane.seen & params.seen) == 0) { t = most; return false; }
     float3 from = rotateBack(plane.turn, ray.from - plane.middle), way = rotateBack(plane.turn, ray.way);
     t = (0.5 * plane.size.z - from.z) / way.z;
     float2 place = from.xy + way.xy * t;

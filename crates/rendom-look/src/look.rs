@@ -40,8 +40,9 @@ pub struct Film<'a> {
 
 /// Who answers rays. The buffers hold the records of `rendom-core`.
 pub trait Rays {
-    /// One `Hit` for each `Ray` of a picture, row by row.
-    fn trace(&self, g: &mut Graph, rays: BufferId, size: [u32; 2]) -> BufferId;
+    /// One `Hit` for each `Ray` of a picture, row by row. `mirror`: the rays come from a mirror,
+    /// not from the camera, and so they meet other objects (`"seen"` in the scene).
+    fn trace(&self, g: &mut Graph, rays: BufferId, size: [u32; 2], mirror: bool) -> BufferId;
     /// One `u32` for each of `count` rays: 1 free, 0 blocked. A ray of length 0 is free.
     fn shadow(&self, g: &mut Graph, rays: BufferId, count: u32) -> BufferId;
 }
@@ -535,6 +536,10 @@ impl<'a> Look<'a> {
                 continue;
             }
             let object: &Object = &scene.objects[panes.object];
+            // what only a mirror shows is not there, so it gives no light either
+            if object.seen == rendom_scene::Seen::Mirror {
+                continue;
+            }
             let now: Option<Vec<PieceNow>> = if panes.moves {
                 object.pieces_at(self.film.strikes, Tick(m.tick.into()))?
             } else {
@@ -696,7 +701,7 @@ impl<'a> Look<'a> {
         let mut first = None;
         for bounce in 0..=frame.bounces {
             frame.bounce = bounce;
-            let hits = geometry.trace(g, rays, m.size);
+            let hits = geometry.trace(g, rays, m.size, bounce > 0);
             first.get_or_insert(hits);
 
             let shown = per_pixel(g, "shown", SHOWN);

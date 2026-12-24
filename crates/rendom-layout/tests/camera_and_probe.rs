@@ -374,6 +374,7 @@ fn range_probe_catches_mid_shot_out_of_frame_on_castle_draft() {
                 at: [0.0, 0.0, -13.1],
                 yaw: 0.0,
                 look: Name::new("dark").unwrap(),
+                seen: Default::default(),
                 build: Default::default(),
             },
             Object {
@@ -384,6 +385,7 @@ fn range_probe_catches_mid_shot_out_of_frame_on_castle_draft() {
                 at: [62.0, -34.0, -13.0 + 4.1],
                 yaw: 0.0,
                 look: Name::new("dark").unwrap(),
+                seen: Default::default(),
                 build: Default::default(),
             },
         ],

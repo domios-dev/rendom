@@ -57,7 +57,7 @@ fn one_command_gives_a_checked_picture_and_two_processes_the_same() {
     let answers = files
         .each_ref()
         .map(|out| frame(Path::new(FOLDER), "22f", out));
-    let passes = "move build camera trace surface surface.grey_stone ask shadow light";
+    let passes = "move build camera trace surface.plain surface.film ask shadow light";
     let crates = "core motion scene shader gpu graph render image output check cli";
     for answer in &answers {
         let data = &answer.envelope["data"];

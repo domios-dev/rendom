@@ -44,7 +44,7 @@ A scene file is one JSON object. Unknown keys are refused with file and line (`s
 ## Object keys and `build.kind`
 
 Required: `name` (no dots), `class` (string), `size` (`[x, y, z]` in metres, all > 0), `at` (`[x, y, z]` in metres), `look` (key in `looks`).
-Optional: `yaw` (degrees around Z, default `0`), `size_reason` (string), `build` (default `{"kind": "solid"}`, a box of `size`).
+Optional: `yaw` (degrees around Z, default `0`), `seen` (`"both"`, `"direct"`: the camera sees it but no mirror does, `"mirror"`: only mirrors show it, and it casts no shadow and no light; not for `field`; default `"both"`), `size_reason` (string), `build` (default `{"kind": "solid"}`, a box of `size`).
 
 Five `build.kind` values:
 - `"solid"` (default when `"build"` is omitted): one box of `size`. Optional `extra` (1-row attribute table) and `operators`.

@@ -1,6 +1,6 @@
 //! Semantic and timeline validation for [`Scene`].
 
-use crate::scene::{Build, Group, SCHEMA, Scene};
+use crate::scene::{Build, Group, SCHEMA, Scene, Seen};
 use rendom_core::math::{cross, dot, sub};
 use rendom_core::{Camera, Error, Failure, FilmTime, Name, Tick};
 use rendom_motion::Value;
@@ -68,7 +68,10 @@ fn files(scene: &Scene) -> Vec<(String, &str)> {
         ("light", &film.light),
         ("air", &film.air),
     ] {
-        files.extend(file.iter().map(|file| (format!("/film/{key}"), file.as_str())));
+        files.extend(
+            file.iter()
+                .map(|file| (format!("/film/{key}"), file.as_str())),
+        );
     }
     for (i, operator) in film.operators.iter().enumerate() {
         files.push((format!("/film/operators/{i}/file"), &operator.file));
@@ -139,7 +142,11 @@ pub(crate) fn check_located(
             },
         };
         let message = format!("the path \"{path}\" {what}");
-        errors.push(locate(refused("scene.path", message, &next), &place, "/film"));
+        errors.push(locate(
+            refused("scene.path", message, &next),
+            &place,
+            "/film",
+        ));
     }
 
     let mut names = BTreeSet::new();
@@ -278,6 +285,26 @@ pub(crate) fn check_located(
                     "write finite numbers for at and yaw",
                 ),
                 &format!("{obj_path}/at"),
+                &obj_path,
+            ));
+        }
+        // One function answers for the whole field, and points are drawn without rays.
+        let wrong = match object.build {
+            Build::Field => !object.seen.is_both(),
+            Build::Points { .. } => object.seen == Seen::Mirror,
+            _ => false,
+        };
+        if wrong {
+            errors.push(locate(
+                refused(
+                    "scene.seen",
+                    format!(
+                        "\"{}\" is part of a distance field or made of points and cannot be hidden from some rays",
+                        object.name
+                    ),
+                    "remove \"seen\", or build this object of pieces, as a solid or as a plane",
+                ),
+                &format!("{obj_path}/seen"),
                 &obj_path,
             ));
         }

@@ -333,6 +333,7 @@ pub fn solve(layout: &LayoutScene, strikes: &Strikes) -> Result<SolvedLayout, Er
             at: [c[0] as f32, c[1] as f32, c[2] as f32],
             yaw: o.yaw,
             look: look_name,
+            seen: o.seen,
             build: o.build.clone(),
         });
     }

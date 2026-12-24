@@ -2,7 +2,7 @@
 //! sections 3 and 5; `docs/SCALE.md`, sections 2 and 4).
 
 use rendom_core::{Camera, Error, Failure, Name, When};
-use rendom_scene::{Build, Ease, Film, Look, SCHEMA, Track};
+use rendom_scene::{Build, Ease, Film, Look, SCHEMA, Seen, Track};
 use serde::{Deserialize, Serialize};
 use serde_json::error::Category;
 use std::collections::BTreeMap;
@@ -190,6 +190,9 @@ pub struct LayoutObject {
     /// Material name. Defaults to `"default"` if omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look: Option<Name>,
+    /// Which rays meet it, carried into the scene.
+    #[serde(default, skip_serializing_if = "Seen::is_both")]
+    pub seen: Seen,
     /// What the object is made of.
     #[serde(default)]
     pub build: Build,

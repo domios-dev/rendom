@@ -79,7 +79,7 @@ impl Card {
         let list = g.temp_buffer("rays", RAY_BYTES * rays.len() as u64);
         g.upload(list, rays);
         let hits = g.temp_buffer("hits", HIT_BYTES * rays.len() as u64);
-        frame.trace(&mut g, list, hits, [rays.len() as u32, 1]);
+        frame.trace(&mut g, list, hits, [rays.len() as u32, 1], false);
         let free = g.temp_buffer("free", 4 * rays.len() as u64);
         frame.shadow(&mut g, list, free, rays.len() as u32);
         let (hits, free) = (g.read_back(hits), g.read_back(free));
@@ -193,10 +193,12 @@ fn compare_with_plain(shift: f32) {
                 Pieces {
                     rest: &first,
                     stone: None,
+                    seen: Seen::Both,
                 },
                 Pieces {
                     rest: &second,
                     stone: None,
+                    seen: Seen::Both,
                 },
             ],
             planes: vec![floor],
@@ -421,6 +423,7 @@ fn a_piece_is_where_the_motion_says_and_stops_dead() {
         pieces: vec![Pieces {
             rest: &rest,
             stone: None,
+            seen: Seen::Both,
         }],
         ..World::default()
     });
@@ -577,6 +580,7 @@ fn the_pattern_stays_with_the_block() {
         pieces: vec![Pieces {
             rest: &rest,
             stone: None,
+            seen: Seen::Both,
         }],
         ..World::default()
     });
@@ -717,6 +721,7 @@ fn a_frame_does_not_depend_on_its_neighbours() {
         pieces: vec![Pieces {
             rest: &rest,
             stone: Some(slate()),
+            seen: Seen::Both,
         }],
         planes: vec![],
         field: field("balls"),
@@ -741,7 +746,7 @@ fn a_frame_does_not_depend_on_its_neighbours() {
             );
             now.sample(&mut g, Some(places), moment(tick.0)).unwrap();
             let hits = g.temp_buffer("hits", HIT_BYTES * rays.len() as u64);
-            now.trace(&mut g, list, hits, SIZE);
+            now.trace(&mut g, list, hits, SIZE, false);
             read.push(g.read_back(hits));
         }
         now.end(&mut g);
@@ -801,10 +806,12 @@ fn the_layers_tell_the_truth() {
             Pieces {
                 rest: &a,
                 stone: None,
+                seen: Seen::Both,
             },
             Pieces {
                 rest: &b,
                 stone: None,
+                seen: Seen::Both,
             },
         ],
         planes: vec![],
@@ -845,7 +852,7 @@ fn the_layers_tell_the_truth() {
         let list = g.temp_buffer("rays", RAY_BYTES * rays.len() as u64);
         g.upload(list, &rays);
         let hits = g.temp_buffer("hits", HIT_BYTES * rays.len() as u64);
-        frame.trace(&mut g, list, hits, SIZE);
+        frame.trace(&mut g, list, hits, SIZE, false);
         let view = View {
             camera,
             next_camera,
@@ -1008,6 +1015,7 @@ fn a_box_is_the_same_as_piece_and_as_field() {
         let pieces = Pieces {
             rest: &rest,
             stone: None,
+            seen: Seen::Both,
         };
         let mut card = card(&World {
             pieces: if as_piece { vec![pieces] } else { vec![] },
@@ -1091,7 +1099,11 @@ fn near_stones_carry_their_relief() {
         .collect();
     let at = Moment { pixel, ..moment(0) };
     let world = |stone| World {
-        pieces: vec![Pieces { rest: &rest, stone }],
+        pieces: vec![Pieces {
+            rest: &rest,
+            stone,
+            seen: Seen::Both,
+        }],
         ..World::default()
     };
     let (plain, ..) = card(&world(None)).ask(&[20], &now, at, &rays);
@@ -1233,6 +1245,104 @@ fn marches_that_run_out_are_counted() {
     assert_eq!(counts.marched, 0);
 }
 
+/// Two boxes over water, one for the camera and one for the mirror, and a third for both. Each
+/// kind of ray meets its own, among landed pieces and among flying ones; so do planes.
+#[test]
+fn a_mirror_may_show_another_thing_than_the_camera_sees() {
+    let make = |id: u32, x: f32| {
+        Table::default()
+            .with("id", Column::U32(vec![1, 2]))
+            .with(
+                "rest_place",
+                Column::Vec3(vec![[x, 0.0, 2.0], [x, 3.0, 2.0]]),
+            )
+            .with("full_size", Column::Vec3(vec![[1.0; 3]; 2]))
+            .pieces(ObjectId(id))
+            .unwrap()
+    };
+    let (direct, mirror, both) = (make(1, -2.0), make(2, 0.0), make(3, 2.0));
+    let flat = |id: u32, x: f32| {
+        Plane::new(
+            ObjectId(id),
+            [x, 10.0, 2.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0, 1.0, 0.0],
+        )
+    };
+    let pieces = |rest, seen| Pieces {
+        rest,
+        stone: None,
+        seen,
+    };
+    let mut card = card(&World {
+        pieces: vec![
+            pieces(&direct[..], Seen::Direct),
+            pieces(&mirror[..], Seen::Mirror),
+            pieces(&both[..], Seen::Both),
+        ],
+        planes: vec![
+            Plane::new(
+                ObjectId(5),
+                [0.0; 3],
+                [0.0, 0.0, 0.0, 1.0],
+                [50.0, 50.0, 0.0],
+            ),
+            flat(11, -2.0).seen_by(Seen::Direct),
+            flat(12, 0.0).seen_by(Seen::Mirror),
+            flat(13, 2.0),
+        ],
+        ..World::default()
+    });
+    // the first piece of each object has landed, the second flies; the last three are planes
+    let now = resting(&[direct.clone(), mirror.clone(), both.clone()].concat());
+    let things: Vec<Vec3> = [0.0, 3.0, 10.0]
+        .iter()
+        .flat_map(|y| [-2.0, 0.0, 2.0].map(|x| [x, *y, 2.0]))
+        .collect();
+    let from_above: Vec<Ray> = things
+        .iter()
+        .map(|p| ray([p[0], p[1], 6.0], [0.0, 0.0, -1.0]))
+        .collect();
+    let from_water: Vec<Ray> = things
+        .iter()
+        .map(|p| ray([p[0], p[1], 0.01], [0.0, 0.0, 1.0]))
+        .collect();
+    let mut look = |rays: &[Ray], mirror: bool| -> (Vec<u32>, Vec<u32>) {
+        let mut g = Graph::new("seen");
+        let mut frame = card.geometry.frame(&mut g, &[1, 1, 1]).unwrap();
+        let places = g.temp_buffer("places", PIECE_BYTES * now.len() as u64);
+        g.upload(places, &now);
+        frame.sample(&mut g, Some(places), moment(0)).unwrap();
+        let list = g.temp_buffer("rays", RAY_BYTES * rays.len() as u64);
+        g.upload(list, rays);
+        let hits = g.temp_buffer("hits", HIT_BYTES * rays.len() as u64);
+        frame.trace(&mut g, list, hits, [rays.len() as u32, 1], mirror);
+        let free = g.temp_buffer("free", 4 * rays.len() as u64);
+        frame.shadow(&mut g, list, free, rays.len() as u32);
+        let read = [g.read_back(hits), g.read_back(free)];
+        frame.end(&mut g);
+        let done = card.runner.run(g).unwrap();
+        card.geometry.finish(&done, frame).unwrap();
+        let hits = done.values::<Hit>(read[0]).unwrap();
+        let object = |h: &Hit| if h.distance < 0.0 { 0 } else { h.object };
+        let free = done.values::<u32>(read[1]).unwrap();
+        (
+            hits[..rays.len()].iter().map(object).collect(),
+            free[..rays.len()].to_vec(),
+        )
+    };
+    // straight down: what is not seen lets the water through
+    assert_eq!(look(&from_above, false).0, [1, 5, 3, 1, 5, 3, 11, 5, 13]);
+    assert_eq!(look(&from_above, true).0, [5, 2, 3, 5, 2, 3, 5, 12, 13]);
+    // up from the water: the mirror shows its own, and behind the others lies the sky
+    assert_eq!(look(&from_water, false).0, [1, 0, 3, 1, 0, 3, 11, 0, 13]);
+    assert_eq!(look(&from_water, true).0, [0, 2, 3, 0, 2, 3, 0, 12, 13]);
+    // shadows fall from what the camera sees, whoever asks
+    for mirror in [false, true] {
+        assert_eq!(look(&from_water, mirror).1, [0, 1, 0, 0, 1, 0, 0, 1, 0]);
+    }
+}
+
 /// What a careless caller may do.
 #[test]
 fn careless_calls_are_named() {
@@ -1241,6 +1351,7 @@ fn careless_calls_are_named() {
     let pieces = vec![Pieces {
         rest: &rest,
         stone: Some(slate()),
+        seen: Seen::Both,
     }];
     let mut card = card(&World {
         pieces: pieces.clone(),

@@ -1,6 +1,6 @@
 //! The passes that build the ray structures and answer rays.
 
-use crate::world::{Field, World, refused};
+use crate::world::{CAMERA, Field, MIRROR, SHADOW, Seen, World, refused};
 use crate::{Plane, SLANG_FOLDER};
 use bytemuck::{Pod, Zeroable};
 use rendom_core::math::Vec3;
@@ -86,6 +86,7 @@ pub(crate) struct Range {
     pub first_row: u32,
     pub rows: u32,
     pub object: u32,
+    pub seen: u32,
 }
 
 #[repr(C)]
@@ -110,6 +111,8 @@ struct WorldParams {
     has_landed: u32,
     rays: u32,
     pixel: f32,
+    seen: u32,
+    unused: [u32; 3],
 }
 
 /// Everything rays can meet, on the card.
@@ -130,6 +133,7 @@ pub struct Geometry {
     plane_count: u32,
     /// First row and number of rows of each object.
     objects: Vec<[u32; 2]>,
+    seen: Vec<Seen>,
     has_field: bool,
     flying: Option<Accel>,
     landed: Landed,
@@ -199,6 +203,7 @@ fn ranges(rows: impl Iterator<Item = (u32, u32, u32)>) -> Vec<Range> {
             first_row,
             rows,
             object,
+            seen: Seen::Both.bits(),
         });
         start += rows;
     }
@@ -364,6 +369,7 @@ impl Geometry {
             planes: gpu.upload("planes", &planes)?,
             plane_count: world.planes.len() as u32,
             objects,
+            seen: world.pieces.iter().map(|p| p.seen).collect(),
             has_field: field.is_some(),
             flying: None,
             landed: Landed {
@@ -432,12 +438,15 @@ impl Geometry {
     /// Begins a frame. `landed` has for each object the number of rows, from the top, that rest
     /// while the shutter is open (`rendom_motion::Motion::landed`).
     pub fn frame(&mut self, g: &mut Graph, landed: &[usize]) -> Result<Now> {
-        let down = top_ranges(&self.objects, landed)?;
+        let mut down = top_ranges(&self.objects, landed)?;
         let objects = || self.objects.iter().zip(landed).enumerate();
-        let up = ranges(
+        let mut up = ranges(
             objects()
                 .map(|(i, ([first, rows], n))| (i as u32, first + *n as u32, rows - *n as u32)),
         );
+        for range in down.iter_mut().chain(&mut up) {
+            range.seen = self.seen[range.object as usize].bits();
+        }
         let all = self.rows();
         let kernels = self.kernels.clone();
 
@@ -663,12 +672,21 @@ impl Now {
         Ok(())
     }
 
-    /// Turns a picture of [`Ray`]s, row by row, into [`Hit`]s.
+    /// Turns a picture of [`Ray`]s, row by row, into [`Hit`]s. `mirror`: these rays come from a
+    /// mirror and not from the camera, so they meet other objects ([`Seen`]).
     #[track_caller]
-    pub fn trace(&self, g: &mut Graph, rays: BufferId, hits: BufferId, size: [u32; 2]) {
+    pub fn trace(
+        &self,
+        g: &mut Graph,
+        rays: BufferId,
+        hits: BufferId,
+        size: [u32; 2],
+        mirror: bool,
+    ) {
         let threads = [size[0], size[1], 1];
         let kernel = self.kernels.trace.clone();
-        self.ask(g, "trace", &kernel, rays, size, size[0] * size[1])
+        let seen = if mirror { MIRROR } else { CAMERA };
+        self.ask(g, "trace", &kernel, rays, size, size[0] * size[1], seen)
             .write("hits", hits)
             .threads(threads);
     }
@@ -680,11 +698,12 @@ impl Now {
         let row = SHADOW_ROW.min(count);
         let threads = [row, count.div_ceil(SHADOW_ROW), 1];
         let kernel = self.kernels.shadow.clone();
-        self.ask(g, "shadow", &kernel, rays, [row, threads[1]], count)
+        self.ask(g, "shadow", &kernel, rays, [row, threads[1]], count, SHADOW)
             .write("free", free)
             .threads(threads);
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[track_caller]
     fn ask<'g>(
         &self,
@@ -694,6 +713,7 @@ impl Now {
         rays: BufferId,
         size: [u32; 2],
         count: u32,
+        seen: u32,
     ) -> rendom_graph::PassBuilder<'g> {
         let moment = self.moment.expect("Now::sample comes before the questions");
         let now = self.now.unwrap_or_else(|| g.buffer(&self.unused_now));
@@ -709,6 +729,8 @@ impl Now {
             has_landed: u32::from(!self.landed_ranges.is_empty()),
             rays: count,
             pixel: moment.pixel,
+            seen,
+            unused: [0; 3],
         };
         let pass = g.pass(name, kernel);
         let pass = match moment.values {
