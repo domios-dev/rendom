@@ -12,6 +12,13 @@ pub type Turn = [f32; 4];
 /// No turn.
 pub const UPRIGHT: Turn = [0.0, 0.0, 0.0, 1.0];
 
+/// Is this a turn, a quaternion of length 1? Four decimals in a text are exact enough. Any other
+/// quaternion would shear and scale, or give no number at all.
+pub fn is_turn(turn: Turn) -> bool {
+    let square: f32 = turn.iter().map(|x| x * x).sum();
+    (square - 1.0).abs() <= 1e-3
+}
+
 /// `a + b`
 pub fn add(a: Vec3, b: Vec3) -> Vec3 {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
