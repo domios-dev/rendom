@@ -1,9 +1,11 @@
 //! The command line of RENDOM.
 //!
-//! Every command is registered in `table.rs`. `still.rs` holds `rendom frame`, `commands/`
-//! holds operational commands (`docs/ARCHITECTURE.md`, section 10).
+//! Every command is registered in `table.rs`. `still.rs` holds `rendom frame`, `guide.rs`
+//! holds the built-in manual and help, and `commands/` holds operational commands
+//! (`docs/ARCHITECTURE.md`, section 10).
 
 mod commands;
+mod guide;
 mod still;
 mod table;
 
@@ -14,6 +16,31 @@ use table::{Action, Output};
 type Answer = Option<Envelope>;
 
 fn dispatch(words: &[String]) -> Output {
+    if words.is_empty() {
+        return guide::overview(false);
+    }
+    if words.len() == 1 && words[0] == "--json" {
+        return guide::overview(true);
+    }
+    if words.iter().any(|w| w == "--help" || w == "-h") {
+        let mut json = false;
+        let mut target = Vec::with_capacity(words.len());
+        for word in words {
+            if word == "--json" {
+                json = true;
+            } else if word != "--help" && word != "-h" {
+                target.push(word.clone());
+            }
+        }
+        if target.is_empty() {
+            return guide::overview(json);
+        }
+        if let Some((cmd, _)) = table::find(&target) {
+            return guide::command_help(cmd, json);
+        }
+        return guide::help_by_words(&target, json);
+    }
+
     let Some((cmd, rest)) = table::find(words) else {
         return Output::Json(table::unknown(words));
     };

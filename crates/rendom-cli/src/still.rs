@@ -172,6 +172,8 @@ fn draw(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
         "size": [size.width, size.height],
         "samples": quality.samples,
         "gpu_ms": report.gpu_ms,
+        "rays": drawn.rays,
+        "ran_out_share": drawn.rays.ran_out_share(),
         "passes": passes,
         "wall_ms": start.elapsed().as_secs_f64() * 1e3,
         "card": {"name": info.name, "driver": info.driver},
@@ -278,7 +280,7 @@ fn write(frame: rendom_image::Frame, path: &Path, format: FileFormat) -> Result<
         targets: vec![target],
     };
     writer
-        .and_then(|writer| writer.submit(job).and_then(|()| writer.finish()))
+        .and_then(|writer| writer.submit(job)?.wait().and_then(|()| writer.finish()))
         .map(|_| ())
         .map_err(of_output)
 }

@@ -2,7 +2,7 @@
 //!
 //! `rendom-jobs` knows only frame numbers, opaque caller-supplied frame identity bytes,
 //! a job mode (`Full` or `Gentle`), and a drawing function (or lower-layer [`FrameTicket`]s).
-//! It has no dependency on any other `rendom-*` crate and knows no image, scene, or GPU types.
+//! Of the other `rendom-*` crates it uses only `rendom-files`; it knows no image, scene, or GPU types.
 //!
 //! # Two layers
 //! - **Pipelined ticket layer** ([`JobQueue::claim`], [`JobQueue::try_claim`], [`FrameTicket`]):
@@ -11,6 +11,8 @@
 //! - **Simple loop layer** ([`JobQueue::run`], [`JobQueue::run_with_observer`]):
 //!   built on top of the ticket layer for straightforward one-frame-at-a-time callers.
 
+#[cfg(test)]
+mod crash_tests;
 mod crc;
 mod order;
 mod queue;

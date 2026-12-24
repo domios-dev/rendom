@@ -192,3 +192,13 @@ What that means for us: an agent that has never seen RENDOM asks the program its
 **3. A simple window.** The picture, a list of names, a timeline. Click, move, hide, correct the camera, paint over, undo. It uses the same commands as the agents and writes nothing by another way. It follows the scene live and shows who changed what. After the first tower.
 
 **4. Several writers at once.** Changes to different things and fields both hold. The same field changed twice is refused with both values and names, never silently overwritten. What the owner has set by hand stays until released.
+
+**5. Simulated ink and watercolour, baked, simple for agents.** The owner's words: "ну было бы круто как то симулировать инк вотерколор или что тт еще артлвок что как тобейкается и агеньам удобно использвать да прям батчами операций можно или что то еще что поможет главнок не запутвет их". What that means for us: ink that spreads, pigment that gathers at the edge, wet into wet, a dry brush: calculated once on a flat sheet or on the surface of a thing, stored, and then played at any moment like any other cache. An agent chooses an effect by name and turns a few knobs; it never sees a solver. Many changes go in one batch, as one revision with one undo. The first rule: it must not confuse them.
+
+**6. Good knobs are a must.** The owner's words: "ручки прям нужны обязаткльно хорошие да". A rule for every material, light, motion, brush and baked effect:
+- few: at most about seven that matter come first, the rest is called fine tuning and has good defaults;
+- a name says what one sees ("wet", "edge", "spread"), not how it is calculated;
+- unit, range, default and one sentence stand in the code, and `rendom guide list` shows them from there; a wrong name or value is refused with the nearest right one;
+- the whole range gives a usable picture, equal steps look like equal steps, and one knob does not spoil another;
+- `rendom sheet` can show a knob at low, default and high side by side, so that an agent chooses with its eyes;
+- named starting points (presets) that one can take and change, and many knobs in one batch with one undo.

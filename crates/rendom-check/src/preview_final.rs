@@ -57,6 +57,36 @@ pub fn check_preview_vs_final(
         .round()
         .max(1.0) as u32;
 
+    let (p_nan, p_inf) = preview.count_non_finite();
+    let (f_nan, f_inf) = final_img.count_non_finite();
+    if p_nan > 0 || p_inf > 0 || f_nan > 0 || f_inf > 0 {
+        return CheckResult {
+            check: "preview_vs_final".to_string(),
+            verdict: Verdict::Fail,
+            metrics: PreviewFinalMetrics {
+                grid_cols: cols,
+                grid_rows: rows,
+                mean_diff: 0.0,
+                mean_diff_255: 0.0,
+                max_block_diff: 0.0,
+                max_block_diff_255: 0.0,
+                worst_block: (0, 0),
+            },
+            findings: vec![CheckFinding {
+                check: "preview_vs_final".to_string(),
+                code: "check.frame_nan_or_inf".to_string(),
+                frame_index: None,
+                tick: None,
+                message: format!(
+                    "image contains non-finite values: preview ({p_nan} NaN, {p_inf} Inf), final ({f_nan} NaN, {f_inf} Inf)"
+                ),
+                next_step: "Inspect shader/raymarch math for NaN/Inf and re-render before comparing.".to_string(),
+                measured: Some((p_nan + p_inf + f_nan + f_inf) as f64),
+                limit: Some(0.0),
+            }],
+        };
+    }
+
     if aspect_rel_diff > config.max_aspect_ratio_diff {
         return CheckResult {
             check: "preview_vs_final".to_string(),
@@ -126,7 +156,7 @@ pub fn check_preview_vs_final(
     let max_block_diff_255 = max_block_diff * 255.0;
 
     let mut findings = Vec::new();
-    if mean_diff > config.max_mean_diff {
+    if !(mean_diff <= config.max_mean_diff) {
         findings.push(CheckFinding {
             check: "preview_vs_final".to_string(),
             code: "check.preview_final_mean".to_string(),
@@ -142,7 +172,7 @@ pub fn check_preview_vs_final(
             limit: Some(config.max_mean_diff),
         });
     }
-    if max_block_diff > config.max_block_diff {
+    if !(max_block_diff <= config.max_block_diff) {
         findings.push(CheckFinding {
             check: "preview_vs_final".to_string(),
             code: "check.preview_final_max_block".to_string(),

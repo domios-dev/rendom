@@ -36,6 +36,33 @@ pub fn check_fine_detail(
     reference: &Image,
     config: FineDetailConfig,
 ) -> CheckResult<FineDetailMetrics> {
+    let (cand_nan, cand_inf) = candidate.count_non_finite();
+    let (ref_nan, ref_inf) = reference.count_non_finite();
+    if cand_nan > 0 || cand_inf > 0 || ref_nan > 0 || ref_inf > 0 {
+        return CheckResult {
+            check: "fine_detail".to_string(),
+            verdict: Verdict::Fail,
+            metrics: FineDetailMetrics {
+                reference_detail_rms: 0.0,
+                candidate_detail_rms: 0.0,
+                detail_ratio: 0.0,
+                mean_abs_laplacian_diff: 0.0,
+            },
+            findings: vec![CheckFinding {
+                check: "fine_detail".to_string(),
+                code: "check.frame_nan_or_inf".to_string(),
+                frame_index: None,
+                tick: None,
+                message: format!(
+                    "image contains non-finite values: candidate ({cand_nan} NaN, {cand_inf} Inf), reference ({ref_nan} NaN, {ref_inf} Inf)"
+                ),
+                next_step: "Inspect shader/raymarch math for NaN/Inf and re-render before comparing fine detail.".to_string(),
+                measured: Some((cand_nan + cand_inf + ref_nan + ref_inf) as f64),
+                limit: Some(0.0),
+            }],
+        };
+    }
+
     if candidate.size() != reference.size() {
         return CheckResult {
             check: "fine_detail".to_string(),
@@ -184,7 +211,9 @@ pub fn check_fine_detail(
     };
 
     let mut findings = Vec::new();
-    if reference_detail_rms > config.min_reference_energy && detail_ratio < config.min_detail_ratio
+    if !detail_ratio.is_finite()
+        || (reference_detail_rms > config.min_reference_energy
+            && !(detail_ratio >= config.min_detail_ratio))
     {
         findings.push(CheckFinding {
             check: "fine_detail".to_string(),

@@ -45,6 +45,35 @@ pub fn check_reference_diff(
     reference: &Image,
     config: ReferenceDiffConfig,
 ) -> CheckResult<ReferenceDiffMetrics> {
+    let (cand_nan, cand_inf) = candidate.count_non_finite();
+    let (ref_nan, ref_inf) = reference.count_non_finite();
+    if cand_nan > 0 || cand_inf > 0 || ref_nan > 0 || ref_inf > 0 {
+        return CheckResult {
+            check: "reference_diff".to_string(),
+            verdict: Verdict::Fail,
+            metrics: ReferenceDiffMetrics {
+                compared_size: candidate.size(),
+                mean_abs_diff: 0.0,
+                rmse: 0.0,
+                p99_abs_diff: 0.0,
+                max_abs_diff: 0.0,
+                psnr_db: None,
+            },
+            findings: vec![CheckFinding {
+                check: "reference_diff".to_string(),
+                code: "check.frame_nan_or_inf".to_string(),
+                frame_index: None,
+                tick: None,
+                message: format!(
+                    "image contains non-finite values: candidate ({cand_nan} NaN, {cand_inf} Inf), reference ({ref_nan} NaN, {ref_inf} Inf)"
+                ),
+                next_step: "Inspect shader/raymarch math for NaN/Inf and re-render before comparing.".to_string(),
+                measured: Some((cand_nan + cand_inf + ref_nan + ref_inf) as f64),
+                limit: Some(0.0),
+            }],
+        };
+    }
+
     if config.require_same_size && candidate.size() != reference.size() {
         return CheckResult {
             check: "reference_diff".to_string(),
@@ -140,7 +169,7 @@ pub fn check_reference_diff(
     let p99_abs_diff = pixel_diffs.get(p99_idx).copied().unwrap_or(0.0);
 
     let mut findings = Vec::new();
-    if mean_abs_diff > config.max_mean_abs_diff {
+    if !(mean_abs_diff <= config.max_mean_abs_diff) {
         findings.push(CheckFinding {
             check: "reference_diff".to_string(),
             code: "check.reference_diff".to_string(),
@@ -156,7 +185,7 @@ pub fn check_reference_diff(
         });
     }
     if let Some(lim) = config.max_p99_abs_diff {
-        if p99_abs_diff > lim {
+        if !(p99_abs_diff <= lim) {
             findings.push(CheckFinding {
                 check: "reference_diff".to_string(),
                 code: "check.reference_diff_p99".to_string(),
@@ -173,7 +202,7 @@ pub fn check_reference_diff(
         }
     }
     if let Some(lim) = config.max_pixel_abs_diff {
-        if max_abs > lim {
+        if !(max_abs <= lim) {
             findings.push(CheckFinding {
                 check: "reference_diff".to_string(),
                 code: "check.reference_diff_max".to_string(),

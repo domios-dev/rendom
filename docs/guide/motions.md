@@ -1,0 +1,75 @@
+# Motions and Operators
+
+Every built-in motion is a pure function of film time (`tick`), attributes, and parameters.
+No earlier frame is needed, so any frame renders alone in any order.
+
+## Example: a flying box with `arrival`
+
+```json scene
+{
+  "schema": "rendom.scene/1",
+  "name": "motion_demo",
+  "frame": [1080, 1920],
+  "seed": 11,
+  "objects": [
+    {"name": "floor", "class": "stage", "size": [40, 40, 0.2], "at": [0, 0, -0.1], "look": "mat", "build": {"kind": "plane"}},
+    {
+      "name": "flying_box", "class": "block", "size": [0.8, 0.6, 0.5], "at": [0, 0, 0.25], "look": "mat",
+      "build": {
+        "kind": "solid",
+        "extra": {
+          "start_place": {"vec3": [[1.5, -2.0, 3.0]]},
+          "spin": {"vec3": [[0.4, 1.1, -0.8]]},
+          "lift": {"f32": [0.6]},
+          "arrive": {"i32": [0]}
+        },
+        "operators": [
+          {"name": "fly", "operator": "arrival", "set": {"land": "box.hit", "flight": 0.62, "power": 2.2}}
+        ]
+      }
+    }
+  ],
+  "looks": {
+    "mat": {"kind": "material.plain", "values": {"colour": [0.35, 0.38, 0.42], "roughness": [0.8]}},
+    "sun": {"kind": "light.key", "values": {"direction": [-0.5, -0.6, 0.62], "colour": [3, 2.8, 2.5]}}
+  },
+  "shots": [
+    {"name": "s1", "from": 0, "to": 2, "shutter": 0.5, "camera": [
+      {"at": 0, "pos": [0, -8, 2.2], "target": [0, 0, 1.2], "vfov": 34}
+    ]}
+  ]
+}
+```
+
+## List all built-in operators from the binary
+
+```sh
+rendom guide list operators --json
+```
+
+```json expect
+{"ok": true, "command": "guide list", "data": {"kind": "operators", "items": []}}
+```
+
+Run `rendom guide list operators` (plain text) for every operator's parameters, units, and required columns.
+
+## Operator graph rules
+
+`operators` is an ordered list of nodes. Each node has:
+- `name`: unique node name in this graph.
+- `operator`: built-in name (from `rendom guide list operators`) or a film operator in `film.operators`.
+- `inputs` (optional): at most one earlier node name. Omitting it starts from the resting elements.
+- `set`: map setting every declared parameter (`number`, `vector`, `time`, or `span` in seconds).
+
+Rules checked when loading `scene.json`:
+- Cycles are impossible: an input must stand earlier in the list (`operator.input`).
+- Every node must feed the last node; unused nodes are refused (`operator.unused`).
+- Missing required columns in `table` / `extra` fail with `operator.missing_attribute`.
+
+## Static vs moving attributes
+
+- Built-in static piece columns: `id` (`u32`), `rest_place` (`vec3`), `full_size` (`vec3`), `rest_turn` (`turn`), `seed` (`u32`), `birth` (`i32`), `group` (`u32`), `colour` (`vec3`), `anchor_place` (`vec3`), `anchor_turn` (`turn`), `pattern_offset` (`vec3`), `arrive` (`i32`).
+- Operators may write only moving attributes (`place`, `turn`, `size` for pieces; `place`, `radius` for points) or custom film columns. Writing a static attribute is refused (`operator.writes_static`).
+- `rest_place`, `rest_turn`, and `start_place` are in object space (relative to `at`, `yaw = 0`).
+
+Next: `rendom guide shaders`, `rendom guide time`.

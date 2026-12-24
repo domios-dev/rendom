@@ -319,6 +319,20 @@ impl Core {
                         vk::Result::ERROR_INITIALIZATION_FAILED,
                     )
                 })?;
+            // every shader asks for this; without it a broken pixel could look sound
+            let mut floats = vk::PhysicalDeviceFloatControlsProperties::default();
+            instance.get_physical_device_properties2(
+                gpu,
+                &mut vk::PhysicalDeviceProperties2::default().push_next(&mut floats),
+            );
+            if floats.shader_signed_zero_inf_nan_preserve_float32 == vk::FALSE
+                || floats.shader_signed_zero_inf_nan_preserve_float16 == vk::FALSE
+            {
+                return Err(bad(
+                    "keep infinities and NaN in shaders",
+                    vk::Result::ERROR_FEATURE_NOT_PRESENT,
+                ));
+            }
             let family = instance
                 .get_physical_device_queue_family_properties(gpu)
                 .iter()

@@ -501,6 +501,7 @@ name = "rendom-clock"
 version = "0.1.0"
 dependencies = [
  "rendom-core",
+ "rendom-files",
  "serde",
  "serde_json",
  "sha2",
@@ -522,6 +523,24 @@ name = "rendom-files"
 version = "0.1.0"
 dependencies = [
  "tempfile",
+]
+
+[[package]]
+name = "rendom-geometry"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "rendom-core",
+ "rendom-gpu",
+ "rendom-graph",
+ "rendom-image",
+ "rendom-motion",
+ "rendom-output",
+ "rendom-scene",
+ "rendom-shader",
+ "rendom-shading",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -561,6 +580,9 @@ dependencies = [
 [[package]]
 name = "rendom-jobs"
 version = "0.1.0"
+dependencies = [
+ "rendom-files",
+]
 
 [[package]]
 name = "rendom-layout"
@@ -595,6 +617,7 @@ dependencies = [
  "crossbeam-channel",
  "exr",
  "png 0.17.16",
+ "rendom-files",
  "rendom-image",
  "serde",
  "serde_json",
@@ -608,6 +631,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "rendom-core",
+ "rendom-geometry",
  "rendom-gpu",
  "rendom-graph",
  "rendom-image",

@@ -113,10 +113,12 @@ fn process_killed_mid_write_leaves_no_corrupt_final_files() {
         assert!(exact_pid > 0);
 
         // Wait until the child has started creating a temporary file (proving active write),
-        // then add the round-specific jitter before killing that exact PID.
+        // then add the round-specific jitter before killing that exact PID. The later half of the
+        // rounds also waits for a finished file, so the test does not depend on a fast machine.
         let wait_start = Instant::now();
         let mut saw_temp = false;
-        while wait_start.elapsed() < Duration::from_secs(5) {
+        let mut saw_final = round < kill_schedules_ms.len() / 2;
+        while wait_start.elapsed() < Duration::from_secs(20) {
             if let Ok(entries) = fs::read_dir(&round_dir) {
                 for entry in entries.flatten() {
                     if entry
@@ -125,11 +127,12 @@ fn process_killed_mid_write_leaves_no_corrupt_final_files() {
                         .is_some_and(is_temp_file_name)
                     {
                         saw_temp = true;
-                        break;
+                    } else {
+                        saw_final = true;
                     }
                 }
             }
-            if saw_temp {
+            if saw_temp && saw_final {
                 break;
             }
             thread::sleep(Duration::from_millis(1));

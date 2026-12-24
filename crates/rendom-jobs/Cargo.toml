@@ -8,3 +8,4 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
+rendom-files = { path = "../rendom-files" }

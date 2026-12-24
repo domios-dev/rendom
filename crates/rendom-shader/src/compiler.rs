@@ -1,5 +1,6 @@
 use crate::cache::{self, Version};
 use crate::slang::{self, Input};
+use crate::spirv::keep_infinities;
 use crate::{Diagnostic, Error, Layout, Place, Result, default_cache_dir};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -213,7 +214,7 @@ impl Compiler {
         let options = [s.optimize as u8, s.debug as u8];
         cache::hash(
             [
-                &b"rendom shader 2"[..],
+                &b"rendom shader 3"[..],
                 slang::RELEASE.as_bytes(),
                 s.path.as_bytes(),
                 s.entry.as_bytes(),
@@ -293,7 +294,14 @@ impl Compiler {
             return Err(failure(s, &out.failure, &out.diagnostics, diagnostics));
         }
         let layout = Layout::read(&out.reflection, &s.entry, &s.path)?;
-        let bytes: Vec<u8> = out.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let spirv = keep_infinities(&out.spirv).ok_or_else(|| {
+            Error::new(
+                "shader.spirv",
+                format!("Slang wrote SPIR-V for {} that cannot be read", s.path),
+                "This is a mistake in the engine; report it with the shader.",
+            )
+        })?;
+        let bytes: Vec<u8> = spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
         // Slang remarks that ray queries raise the profile; nobody can do anything about it
         let warnings = diagnostics
             .into_iter()
@@ -318,7 +326,7 @@ impl Compiler {
                 place: None,
             });
         }
-        Ok(Shader::new(s, out.spirv, version, false, start))
+        Ok(Shader::new(s, spirv, version, false, start))
     }
 
     /// Would a compile now see other text than before?

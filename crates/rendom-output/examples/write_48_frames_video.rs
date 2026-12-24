@@ -79,7 +79,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let stats = writer.finish()?;
 
     let video_path = out_dir.join("demo_48.mp4");
-    let config = VideoConfig::h264_bt709(width, height, frame_rate);
+    let config = VideoConfig::h264_bt709(width, height, frame_rate)
+        .with_expected_frames(total_frames as usize);
     let summary = encode_png_sequence_to_video(&frames_dir.join("f_%05d.png"), 0, &video_path, config)?;
     let probe = probe_video(&video_path, None)?;
 

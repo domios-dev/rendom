@@ -16,6 +16,7 @@ rendom-jobs: rendom-files
 rendom-store: rendom-files
 rendom-shader:
 rendom-shading: rendom-core
+rendom-kit: rendom-core rendom-shading
 rendom-gpu: rendom-shader
 rendom-graph: rendom-gpu rendom-shader
 rendom-output: rendom-files rendom-image
@@ -26,11 +27,13 @@ rendom-motion: rendom-core rendom-gpu rendom-shader rendom-graph
 rendom-scene: rendom-core rendom-motion
 rendom-layout: rendom-core rendom-scene
 rendom-sheet: rendom-core rendom-image rendom-output
-rendom-geometry: rendom-core rendom-gpu rendom-shader rendom-graph rendom-shading
+rendom-parts: rendom-core rendom-files rendom-scene rendom-layout
+rendom-letters: rendom-core rendom-files rendom-image
+rendom-geometry: rendom-core rendom-gpu rendom-shader rendom-graph rendom-shading rendom-kit
 rendom-look: rendom-core rendom-scene rendom-gpu rendom-shader rendom-graph rendom-shading
 rendom-dust: rendom-core rendom-gpu rendom-shader rendom-graph
 rendom-render: rendom-core rendom-scene rendom-motion rendom-cache rendom-geometry rendom-look rendom-dust rendom-gpu rendom-shader rendom-graph rendom-image
-rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-layout rendom-clock rendom-store rendom-sheet rendom-render rendom-gpu rendom-shader rendom-shading rendom-graph rendom-image rendom-output rendom-check rendom-jobs
+rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-layout rendom-parts rendom-kit rendom-letters rendom-clock rendom-store rendom-sheet rendom-render rendom-gpu rendom-shader rendom-shading rendom-graph rendom-image rendom-output rendom-check rendom-jobs
 ```
 
 | Crate | Owns | Does not own | Main public types | Error codes |
@@ -46,6 +49,9 @@ rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-layout re
 | `render` | joins the passes of a frame, reads back; quality, identity of a frame | files, queue | `Quality`, `FrameInputs` | `quality.` `render.` |
 | `layout` * | relations, solver, size classes, check, probe, camera by intent | the plain types | text to `Scene` | `size.` `place.` `block.` `scale.` `camera.` `probe.` |
 | `clock` | `clock.json`; hands out `FilmTime` | the type `Tick` | `Clock` | `clock.` |
+| `kit` * | things by name: shape functions with plain versions, their tables and part definitions | looks, how a shape gets into the ray structure | functions | `kit.` |
+| `parts` * | parts, repeats, tables that know when they are old; unfolds them into plain objects | the solver | functions | `part.` `table.` |
+| `letters` * | font and text to distance layer, paths and points | drawing them | functions | `letters.` |
 | `store` | revisions, undo, dry run, variants on plain JSON | what the JSON means | `SceneStore` | `scene.` `store.` `variant.` |
 | `sheet` | contact sheets, scale sheet, comparison, `clip.json` | drawing the frames | functions | `sheet.` `compare.` |
 | `cli` | words to calls, answers to JSON | any calculation | program `rendom` | `cli.` |
@@ -297,6 +303,9 @@ layout: crates/rendom-layout/**
 clock-and-revisions: crates/rendom-clock/** crates/rendom-store/**
 sheets: crates/rendom-sheet/**
 guide: crates/rendom-cli/src/main.rs crates/rendom-cli/src/table.rs crates/rendom-cli/src/guide.rs crates/rendom-cli/src/guide/** crates/rendom-cli/tests/guide.rs docs/guide/**
+kit: crates/rendom-kit/** films/kit/**
+parts: crates/rendom-parts/**
+letters: crates/rendom-letters/** films/letters/**
 ```
 
 | Worker | Test command | Start from |
@@ -311,6 +320,9 @@ guide: crates/rendom-cli/src/main.rs crates/rendom-cli/src/table.rs crates/rendo
 | clock and revisions | `cargo test -p rendom-store -p rendom-clock` | `FilmTime`, `When`, `Error` |
 | sheets | `cargo test -p rendom-sheet` | `Image`, layer `ids` |
 | guide | `cargo test -p rendom-cli --test guide` | `rendom frame`, `Envelope`; its first commit, the table of commands, also changes `commands/mod.rs` |
+| kit | `cargo test -p rendom-kit` | `film.slang`, the field in `films/tower/shaders/`, own film with a distance file |
+| parts | `cargo test -p rendom-parts` | `docs/AGENT_WORKFLOW.md` section 3, `rendom-layout`, the tables of the tower; its one key for the ring lies in `rendom-layout` |
+| letters | `cargo test -p rendom-letters` | `film.slang`, `Table` |
 
 - The **fixture** `tests/fixtures/first/` is shared and read only: `scene.json`, `time.json`, `field.slang`, `grey_stone.slang`. A plane, a ball as field, a resting and a flying box, a wall of four pieces, a cut.
 - `Scene`, `state_at` and the operator types are contracts, too. Their owner may add to them, but tells Lovelace before changing what is there.
@@ -385,3 +397,12 @@ All allow commercial use. What these libraries bring along is under MIT, Apache-
 - Apache-2.0 with LLVM exception: Slang 2026.24.2, a tool outside the repository
 
 Foreign code: the mixing step of the random numbers follows the finalizer of MurmurHash3 (aappleby/smhasher, public domain), noted in both files.
+
+### Before the repository becomes public
+
+Only the owner decides this. Until then nothing of it is urgent, except the first line, which holds for every new text.
+
+- Documents, guide, code, tests and examples carry no names of films, studios or artists. New texts keep to this now.
+- `docs/BRIEF.md` quotes the owner and names examples: take it out or rewrite it. The history of the repository holds it too, so decide between a new start and a cleaned history.
+- Tests and examples that name a film or read private files on this computer: `rendom-clock` (`tests/clock_tests.rs`, `examples/castle_clock.rs`, a comment in `src/voice.rs`) and `rendom-check` (`examples/check_f3.rs`). Replace them by small data of our own.
+- Look through paths of this computer, reference pictures, fonts and the notices for foreign code.

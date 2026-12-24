@@ -354,9 +354,10 @@ impl Clock {
         let idx = self.find_line_index(line_id)?;
         let before_strikes = self.strikes_table()?;
 
+        let before_clashes = self.clashes();
         let mut candidate = self.clone();
         candidate.lines[idx].start = start;
-        let clashes = candidate.clashes();
+        let clashes = new_or_grown_clashes(&before_clashes, &candidate.clashes());
         if let Some(first) = clashes.first() {
             return Err(Error::new(
                 Failure::Refused,
@@ -451,7 +452,14 @@ impl Clock {
             .and_then(|s| s.to_str())
             .unwrap_or("retake")
             .to_string();
-        let new_sha = hash_single_file(words_path)?;
+        let new_sha = match words_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .and_then(|dir| resolve_take_files(dir, &take_label).ok())
+        {
+            Some((audio_path, _)) => hash_take_files(&audio_path, words_path)?,
+            None => hash_single_file(words_path)?,
+        };
         let new_text = maybe_extracted.map(|e| e.text);
 
         self.apply_retake(
@@ -531,7 +539,8 @@ impl Clock {
         // Verify all bound strikes still resolve against the new take's words!
         let _ = candidate.strikes_table()?;
 
-        let clashes = candidate.clashes();
+        let before_clashes = self.clashes();
+        let clashes = new_or_grown_clashes(&before_clashes, &candidate.clashes());
         let mut rippled_by = Tick(0);
         let mut moved_lines = Vec::new();
 
@@ -565,7 +574,7 @@ impl Clock {
             }
 
             // Re-check clashes after ripple (e.g. if the last line now runs past film `end`).
-            let post_clashes = candidate.clashes();
+            let post_clashes = new_or_grown_clashes(&before_clashes, &candidate.clashes());
             if let Some(post) = post_clashes.first() {
                 return Err(Error::new(
                     Failure::Refused,
@@ -810,9 +819,13 @@ fn find_words_tick(
     }
 
     let w_lower: Vec<String> = line.words.iter().map(|w| w.word.to_lowercase()).collect();
-    let hits: Vec<usize> = (0..=w_lower.len().saturating_sub(q.len()))
-        .filter(|&i| w_lower[i..i + q.len()] == q[..])
-        .collect();
+    let hits: Vec<usize> = if q.len() <= w_lower.len() {
+        (0..=w_lower.len() - q.len())
+            .filter(|&i| w_lower[i..i + q.len()] == q[..])
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     if hits.is_empty() {
         return Err(Error::new(
@@ -909,6 +922,22 @@ fn format_srt_time(tick: Tick) -> String {
     format!("{h:02}:{m:02}:{s:02},{ms:03}")
 }
 
+fn new_or_grown_clashes(before: &[Clash], after: &[Clash]) -> Vec<Clash> {
+    after
+        .iter()
+        .filter(|c| {
+            let prev = before
+                .iter()
+                .find(|b| b.line_id == c.line_id && b.into == c.into);
+            match prev {
+                None => true,
+                Some(b) => c.overrun.0 > b.overrun.0,
+            }
+        })
+        .cloned()
+        .collect()
+}
+
 fn atomic_write_clock(target: &Path, bytes: &[u8]) -> Result<(), Error> {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|e| {
@@ -933,7 +962,7 @@ fn atomic_write_clock(target: &Path, bytes: &[u8]) -> Result<(), Error> {
         f.flush()?;
         f.sync_all()?;
         drop(f);
-        rename_replacing(&tmp, target)?;
+        rendom_files::replace(&tmp, target)?;
         Ok(())
     })();
 
@@ -947,24 +976,6 @@ fn atomic_write_clock(target: &Path, bytes: &[u8]) -> Result<(), Error> {
         ));
     }
     Ok(())
-}
-
-fn rename_replacing(from: &Path, to: &Path) -> Result<(), std::io::Error> {
-    let mut attempt = 0u32;
-    loop {
-        match fs::rename(from, to) {
-            Ok(()) => return Ok(()),
-            Err(err)
-                if cfg!(windows)
-                    && err.kind() == std::io::ErrorKind::PermissionDenied
-                    && attempt < 5 =>
-            {
-                attempt += 1;
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(err) => return Err(err),
-        }
-    }
 }
 
 /// Handle to a `clock.json` file that serializes read-modify-write updates across processes

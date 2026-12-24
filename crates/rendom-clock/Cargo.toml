@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 rendom-core = { path = "../rendom-core" }
+rendom-files = { path = "../rendom-files" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
