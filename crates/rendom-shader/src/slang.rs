@@ -3,6 +3,7 @@
 use crate::{Error, Result, tools_dir};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
 use std::sync::Mutex;
 
 /// Folder name of the release under the tools folder. Part of every cache key.
@@ -27,6 +28,7 @@ struct Request {
 
 unsafe extern "C" {
     fn rendom_slang_open(dll: *const u16) -> *mut c_void;
+    fn rendom_slang_close(g: *mut c_void);
     fn rendom_slang_version(g: *mut c_void) -> *const c_char;
     fn rendom_slang_compile(g: *mut c_void, r: *const Request) -> c_int;
 }
@@ -36,8 +38,12 @@ struct Session(*mut c_void);
 unsafe impl Send for Session {}
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
-fn open() -> Result<Session> {
-    let tools = tools_dir();
+/// Is that what the library of [`RELEASE`] calls itself?
+fn is_release(version: &str) -> bool {
+    RELEASE.strip_prefix("slang-") == Some(version.strip_prefix('v').unwrap_or(version))
+}
+
+fn open(tools: &Path) -> Result<Session> {
     let dll = tools.join(RELEASE).join("bin").join("slang-compiler.dll");
     let next = format!(
         "Unpack {RELEASE} into {}, or set RENDOM_TOOLS to the folder that holds {RELEASE}.",
@@ -68,7 +74,8 @@ fn open() -> Result<Session> {
     let version = unsafe { CStr::from_ptr(rendom_slang_version(g)) }
         .to_string_lossy()
         .into_owned();
-    if !RELEASE.ends_with(version.trim_start_matches('v')) {
+    if !is_release(&version) {
+        unsafe { rendom_slang_close(g) };
         return Err(Error::new(
             "tools.broken",
             format!("The shader compiler in {RELEASE} says it is version {version}"),
@@ -180,7 +187,7 @@ pub(crate) fn compile(
 
     let mut session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     if session.is_none() {
-        *session = Some(open()?);
+        *session = Some(open(&tools_dir())?);
     }
     let request = Request {
         name: c"shader".as_ptr(),
@@ -199,4 +206,115 @@ pub(crate) fn compile(
     };
     let ok = unsafe { rendom_slang_compile(session.as_ref().unwrap().0, &request) };
     Ok((ok != 0, user.out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+    }
+    fn is_loaded(dll: &Path) -> bool {
+        let wide: Vec<u16> = dll.as_os_str().encode_wide().chain([0]).collect();
+        !unsafe { GetModuleHandleW(wide.as_ptr()) }.is_null()
+    }
+
+    #[test]
+    fn only_the_right_release_is_taken() {
+        let right = RELEASE.trim_start_matches("slang-");
+        assert!(is_release(right) && is_release(&format!("v{right}")));
+        for wrong in ["", "v", "2", "v2", "24.2", "v24.2", "026.24.2", "unknown"] {
+            assert!(!is_release(wrong), "'{wrong}'");
+        }
+    }
+
+    #[test]
+    fn a_library_that_is_not_slang_is_let_go() {
+        let tools = std::env::temp_dir().join(format!("rendom-not-slang-{}", std::process::id()));
+        let dll = tools.join(RELEASE).join("bin").join("slang-compiler.dll");
+        std::fs::create_dir_all(dll.parent().unwrap()).unwrap();
+        std::fs::copy("C:/Windows/System32/version.dll", &dll).unwrap();
+        // the bridge knows one library at a time
+        let mut shared = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = shared.take() {
+            unsafe { rendom_slang_close(s.0) };
+        }
+        assert_eq!(open(&tools).err().unwrap().code, "tools.broken");
+        assert!(!is_loaded(&dll), "the library stays loaded");
+        std::fs::remove_dir_all(&tools).unwrap(); // Windows refuses this for a loaded library
+    }
+
+    /// Hands out a file that is too large for any memory.
+    unsafe extern "C" fn endless(
+        _: *mut c_void,
+        _: *const c_char,
+        data: *mut *const c_void,
+        size: *mut usize,
+    ) -> c_int {
+        unsafe {
+            *data = c"x".as_ptr().cast();
+            *size = usize::MAX - 64;
+        }
+        1
+    }
+
+    #[test]
+    fn an_exception_in_c_plus_plus_ends_as_a_failure() {
+        let mut none = |_: &str| None::<Arc<[u8]>>;
+        let mut user = User {
+            out: Output::default(),
+            load: &mut none,
+            alive: vec![],
+        };
+        let mut shared = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+        if shared.is_none() {
+            *shared = Some(open(&tools_dir()).unwrap());
+        }
+        let mut request = Request {
+            name: c"shader".as_ptr(),
+            path: c"C:/none/main.slang".as_ptr(),
+            text: c"#include \"other.slang\"\n[shader(\"compute\")] [numthreads(1,1,1)] void main() {}"
+                .as_ptr(),
+            entry: c"main".as_ptr(),
+            dirs: std::ptr::null(),
+            dir_count: 0,
+            defines: std::ptr::null(),
+            define_count: 0,
+            optimize: 1,
+            debug: 0,
+            user: (&raw mut user).cast(),
+            load: endless,
+            emit,
+        };
+        let g = shared.as_ref().unwrap().0;
+        assert_eq!(unsafe { rendom_slang_compile(g, &request) }, 0);
+        assert_eq!(user.out.failure, "read the source");
+
+        // and the session is as good as before
+        request.text = c"[shader(\"compute\")] [numthreads(1,1,1)] void main() {}".as_ptr();
+        assert_eq!(unsafe { rendom_slang_compile(g, &request) }, 1);
+        assert!(!user.out.spirv.is_empty());
+
+        // an exception in the bridge itself: so many defines fit nowhere
+        request.define_count = usize::MAX / 2;
+        assert_eq!(unsafe { rendom_slang_compile(g, &request) }, 0);
+        assert!(
+            user.out.failure.contains("exception"),
+            "{}",
+            user.out.failure
+        );
+    }
+
+    #[test]
+    fn a_closed_library_can_be_opened_again() {
+        let mut shared = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 0..3 {
+            if let Some(s) = shared.take() {
+                unsafe { rendom_slang_close(s.0) };
+            }
+            *shared = Some(open(&tools_dir()).unwrap());
+        }
+    }
 }

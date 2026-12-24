@@ -568,3 +568,92 @@ fn gentle_leaves_the_rest_of_the_card_to_others() {
     shares.sort_by(f64::total_cmp);
     assert!(shares[4] < 0.4, "{shares:?}");
 }
+
+#[test]
+fn a_readback_has_exactly_the_bytes_of_its_image() {
+    let (_one, gpu) = gpu();
+    let mut r = Runner::new(gpu);
+    let formats = [
+        (Format::R8, &[255u8][..]),
+        (Format::R16Float, &[0, 0x3C]),
+        (Format::Rgba8, &[255; 4]),
+        (Format::R32Float, &[0, 0, 0x80, 0x3F]),
+        (Format::Rgba16Float, &[0, 0x3C, 0, 0x3C, 0, 0x3C, 0, 0x3C]),
+    ];
+    // sizes that need the same room follow each other, so that a buffer with old bytes is used again
+    for (w, h) in [(4, 4), (1, 1), (3, 1), (3, 3), (5, 5), (7, 1), (101, 101)] {
+        for (format, pixel) in formats {
+            let desc = ImageDesc::new(w, h, format);
+            let mut g = Graph::new("sizes");
+            let i = g.temp_image("i", desc);
+            g.clear(i, [1.0; 4]);
+            let back = g.read_back(i);
+            let f = r.run(g).unwrap();
+            let bytes = f.bytes(back).unwrap();
+            assert_eq!(bytes.len() as u64, desc.bytes(), "{desc:?}");
+            assert_eq!(bytes, pixel.repeat((w * h) as usize), "{desc:?}");
+        }
+    }
+}
+
+const LOOP: &str = r#"
+RWStructuredBuffer<uint> o;
+[shader("compute")] [numthreads(64, 1, 1)] void main(uint3 id : SV_DispatchThreadID) {
+    uint x = id.x;
+    for (uint i = 0; i < 30000; i++) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; }
+    o[id.x] = x;
+}"#;
+
+#[test]
+fn a_pass_that_changes_its_size_each_frame_never_stops_the_card() {
+    let (_one, gpu) = gpu();
+    let k = kernel(LOOP);
+    let mut r = Runner::new(gpu);
+    let o = gpu.buffer("o", 64 * 4 * 1000, Memory::Device).unwrap();
+    let frame = |r: &mut Runner, groups: u32| {
+        let mut g = Graph::new("landing");
+        let id = g.buffer(&o);
+        g.pass("move", &k)
+            .write("o", id)
+            .threads([64 * groups, 1, 1]);
+        r.run(g).unwrap().report
+    };
+    let first = frame(&mut r, 1000);
+    assert!(first.stops > 0, "a pass nobody knows is looked at first");
+    let mut known = 0;
+    // stones land, and later many start at once
+    for (from, step) in [(1000, -9), (110, 8)] {
+        let mut stops = 0;
+        for i in 0..100 {
+            stops += frame(&mut r, (from + step * i) as u32).stops;
+            known = known.max(r.experience());
+        }
+        assert_eq!(stops, 0, "full stops in 100 frames from {from} groups on");
+    }
+    assert!(known <= 8, "{known} sizes remembered");
+
+    // cut into small parts it does not stop either, and draws the same
+    r.set_pace(Pace {
+        target_ms: 0.05,
+        ..Speed::Gentle.into()
+    });
+    let mut most = 0;
+    for groups in 700..720 {
+        let report = frame(&mut r, groups);
+        assert_eq!(report.stops, 0, "{groups} groups");
+        most = most.max(report.submissions);
+    }
+    assert!(most > 3, "nothing was cut: {most} submissions");
+}
+
+#[test]
+fn a_size_too_large_for_any_card_is_an_error() {
+    let (_one, gpu) = gpu();
+    let mut r = Runner::new(gpu);
+    let mut g = Graph::new("too large");
+    let b = g.temp_buffer("mountain", u64::MAX);
+    g.fill(b, 0);
+    g.read_back(b);
+    let e = r.run(g).err().expect("16 bytes instead of all bytes");
+    assert_eq!(e.code, "gpu.out_of_memory");
+}

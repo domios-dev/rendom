@@ -17,8 +17,11 @@
 //! - **Barriers** come from what each command touches ([`Commands`]); nobody writes one.
 //! - **Lifetime.** Handles are cheap clones. A thing goes when its last handle and the last submission using it are
 //!   gone. Nothing on the card outlives the [`Device`].
-//! - **Failure.** Every call returns [`Error`] with code, message and next step. After a lost device every further
-//!   call fails with `gpu.device_lost`; drop everything and open a new device. Waiting never lasts for ever.
+//! - **Memory.** No call reads or writes outside a buffer, and main memory the card may still use is closed from here
+//!   (`gpu.buffer_busy`). What a shader does with its own indices and addresses is not checked.
+//! - **Failure.** A call that fails changes nothing. Every call returns [`Error`] with code, message and next step.
+//!   After a lost device every further call fails with `gpu.device_lost`; drop everything and open a new device.
+//!   Waiting never lasts for ever.
 //! - **Settings.** `RENDOM_VALIDATION=1` turns the validation layer on; [`Device::check`] then fails if it complained.
 mod accel;
 mod commands;
@@ -30,5 +33,5 @@ pub use accel::{Accel, Instance, Mesh};
 pub use commands::{Binding, Commands, Filter, Submission};
 pub use device::{Device, DeviceInfo, DeviceOptions, Fault, Speed};
 pub use kernel::Kernel;
-pub use memory::{Buffer, Format, Image, ImageDesc, Memory};
+pub use memory::{Buffer, Bytes, Format, Image, ImageDesc, Memory};
 pub use rendom_shader::{Error, Place, Result};

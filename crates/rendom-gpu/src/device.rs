@@ -58,6 +58,8 @@ pub enum Fault {
     LoseDeviceAtWait,
     /// The driver refuses the next allocation.
     RefuseAllocation,
+    /// The next submission holds a command that breaks a rule of Vulkan, for the validation layer to find.
+    BreakRule,
 }
 
 /// The one device of this process. Clones are the same device.
@@ -76,8 +78,7 @@ pub(crate) struct Core {
     pub accel: khr::acceleration_structure::Device,
     pub gpu: vk::PhysicalDevice,
     pub instance: ash::Instance,
-    messenger: Option<(ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
-    _entry: ash::Entry,
+    _undo: Undo,
     pub queue: Mutex<vk::Queue>,
     pub family: u32,
     pub timeline: vk::Semaphore,
@@ -108,21 +109,46 @@ unsafe extern "system" fn complain(
     d: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
     _: *mut c_void,
 ) -> vk::Bool32 {
-    let text = unsafe { CStr::from_ptr((*d).p_message) }
-        .to_string_lossy()
-        .into_owned();
+    // Vulkan allows a message without a text
+    // SAFETY: the layer hands over valid data or null, and a text that ends with a zero or null.
+    let text = unsafe { d.as_ref() }.filter(|d| !d.p_message.is_null());
+    let text = text.map_or("(a message without a text)".into(), |d| {
+        unsafe { CStr::from_ptr(d.p_message) }
+            .to_string_lossy()
+            .into_owned()
+    });
     if kind.contains(vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION) {
         lock(&COMPLAINTS).push(text);
     }
     vk::FALSE
 }
 
-/// Gives the place in the process back when the device could not be made.
-struct Claim(bool);
-impl Drop for Claim {
+/// How to take back what was made: the last thing first. Runs when opening the card fails half way, and at the end of
+/// [`Core`].
+#[derive(Default)]
+struct Undo(Vec<Box<dyn FnOnce() + Send + Sync>>);
+
+impl Undo {
+    /// `step` names what was just made, for the test that lets each step fail.
+    fn push(
+        &mut self,
+        step: &str,
+        f: impl FnOnce() + Send + Sync + 'static,
+    ) -> std::result::Result<(), vk::Result> {
+        self.0.push(Box::new(f));
+        #[cfg(test)]
+        if *lock(&tests::BREAK_AFTER) == step {
+            return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
+        }
+        let _ = step;
+        Ok(())
+    }
+}
+
+impl Drop for Undo {
     fn drop(&mut self) {
-        if self.0 {
-            TAKEN.store(false, SeqCst);
+        while let Some(f) = self.0.pop() {
+            f();
         }
     }
 }
@@ -137,11 +163,8 @@ impl Device {
                 "Clone the Device you have. After a lost device drop everything made from it first: buffers, images, kernels, runners.",
             ));
         }
-        let mut claim = Claim(true);
-        let core = Core::open(options)?;
-        claim.0 = false; // from here on Core gives it back
         Ok(Device(Arc::new(Shared {
-            core: Arc::new(core),
+            core: Arc::new(Core::open(options)?),
             flying: Mutex::default(),
             free: Mutex::default(),
         })))
@@ -234,7 +257,10 @@ impl Drop for Shared {
 }
 
 impl Core {
+    /// Only after `TAKEN` was set; whatever happens, it is given back in the end.
     fn open(options: DeviceOptions) -> Result<Core> {
+        let mut undo = Undo::default();
+        undo.push("claim", || TAKEN.store(false, SeqCst)).ok();
         let bad = |what: &str, r: vk::Result| {
             Error::new(
                 "gpu.unsupported",
@@ -262,6 +288,10 @@ impl Core {
                     "Install the graphics driver.",
                 )
             })?;
+            // the library must stay loaded until everything else is gone
+            let library = entry.clone();
+            undo.push("library", move || drop(library))
+                .map_err(|r| bad("load Vulkan", r))?;
             let app = vk::ApplicationInfo::default()
                 .application_name(c"rendom")
                 .api_version(vk::API_VERSION_1_3);
@@ -284,7 +314,10 @@ impl Core {
                     bad("start Vulkan", r)
                 }
             })?;
-            let messenger = if options.validation {
+            let i = instance.clone();
+            undo.push("instance", move || i.destroy_instance(None))
+                .map_err(|r| bad("start Vulkan", r))?;
+            if options.validation {
                 let ci = vk::DebugUtilsMessengerCreateInfoEXT::default()
                     .message_severity(
                         vk::DebugUtilsMessageSeverityFlagsEXT::ERROR
@@ -299,10 +332,11 @@ impl Core {
                 let m = d
                     .create_debug_utils_messenger(&ci, None)
                     .map_err(|r| bad("listen to the validation layer", r))?;
-                Some((d, m))
-            } else {
-                None
-            };
+                undo.push("messenger", move || {
+                    d.destroy_debug_utils_messenger(m, None)
+                })
+                .map_err(|r| bad("listen to the validation layer", r))?;
+            }
 
             let cards = instance
                 .enumerate_physical_devices()
@@ -364,6 +398,7 @@ impl Core {
             let mut f11 = vk::PhysicalDeviceVulkan11Features::default()
                 .variable_pointers(true)
                 .variable_pointers_storage_buffer(true)
+                .storage_push_constant16(true)
                 .storage_buffer16_bit_access(true);
             let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
                 .buffer_device_address(true)
@@ -374,6 +409,7 @@ impl Core {
                 .vulkan_memory_model_device_scope(true)
                 .shader_float16(true)
                 .shader_int8(true)
+                .storage_push_constant8(true)
                 .storage_buffer8_bit_access(true);
             let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
                 .synchronization2(true)
@@ -399,6 +435,9 @@ impl Core {
                 .push_next(&mut fq);
             let dev = instance
                 .create_device(gpu, &ci, None)
+                .map_err(|r| bad("open the graphics card", r))?;
+            let d = dev.clone();
+            undo.push("device", move || d.destroy_device(None))
                 .map_err(|r| bad("open the graphics card", r))?;
 
             let mut driver = vk::PhysicalDeviceDriverProperties::default();
@@ -439,25 +478,37 @@ impl Core {
                     None,
                 )
                 .map_err(|r| bad("make a semaphore", r))?;
-            let sampler = |f: vk::Filter| {
+            let d = dev.clone();
+            undo.push("semaphore", move || d.destroy_semaphore(timeline, None))
+                .map_err(|r| bad("make a semaphore", r))?;
+            let mut sampler = |step: &str, f: vk::Filter| {
                 let e = vk::SamplerAddressMode::CLAMP_TO_EDGE;
-                dev.create_sampler(
-                    &vk::SamplerCreateInfo::default()
-                        .mag_filter(f)
-                        .min_filter(f)
-                        .address_mode_u(e)
-                        .address_mode_v(e)
-                        .address_mode_w(e),
-                    None,
-                )
-                .map_err(|r| bad("make a sampler", r))
+                let s = dev
+                    .create_sampler(
+                        &vk::SamplerCreateInfo::default()
+                            .mag_filter(f)
+                            .min_filter(f)
+                            .address_mode_u(e)
+                            .address_mode_v(e)
+                            .address_mode_w(e),
+                        None,
+                    )
+                    .map_err(|r| bad("make a sampler", r))?;
+                let d = dev.clone();
+                undo.push(step, move || d.destroy_sampler(s, None))
+                    .map_err(|r| bad("make a sampler", r))?;
+                Ok(s)
             };
+            let samplers = [
+                sampler("sampler", vk::Filter::NEAREST)?,
+                sampler("samplers", vk::Filter::LINEAR)?,
+            ];
             Ok(Core {
                 accel: khr::acceleration_structure::Device::new(&instance, &dev),
                 queue: Mutex::new(dev.get_device_queue(family, 0)),
                 family,
                 gpu,
-                messenger,
+                _undo: undo,
                 timeline,
                 memory,
                 options,
@@ -473,12 +524,11 @@ impl Core {
                     .collect::<String>()
                     + &format!("-{:x}", p.driver_version),
                 tick_ms: p.limits.timestamp_period as f64 * 1e-6,
-                samplers: [sampler(vk::Filter::NEAREST)?, sampler(vk::Filter::LINEAR)?],
+                samplers,
                 lost: AtomicBool::new(false),
                 fault: Mutex::default(),
                 dev,
                 instance,
-                _entry: entry,
             })
         }
     }
@@ -608,18 +658,83 @@ impl Core {
 
 impl Drop for Core {
     fn drop(&mut self) {
-        unsafe {
-            self.dev.device_wait_idle().ok();
-            for s in self.samplers {
-                self.dev.destroy_sampler(s, None);
-            }
-            self.dev.destroy_semaphore(self.timeline, None);
-            self.dev.destroy_device(None);
-            if let Some((d, m)) = &self.messenger {
-                d.destroy_debug_utils_messenger(*m, None);
-            }
-            self.instance.destroy_instance(None);
+        // then `_undo` takes everything back
+        unsafe { self.dev.device_wait_idle().ok() };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The step of [`Core::open`] after which it fails.
+    pub static BREAK_AFTER: Mutex<&str> = Mutex::new("");
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn GetProcessHandleCount(process: isize, count: *mut u32) -> i32;
+    }
+    /// Files, events and threads this process holds; a leaked device keeps many.
+    fn handles() -> u32 {
+        let mut n = 0;
+        assert!(unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut n) } != 0);
+        n
+    }
+
+    #[test]
+    fn a_failed_opening_leaves_nothing_behind() {
+        let options = || DeviceOptions {
+            validation: true,
+            cache: None,
+            ..Default::default()
+        };
+        let round = |after: &'static str| {
+            *lock(&BREAK_AFTER) = after;
+            let r = Device::new(options());
+            assert_eq!(r.is_err(), !after.is_empty(), "after '{after}'");
+            drop(r);
+            // the layer names what still lives when a device is destroyed
+            assert_eq!(*lock(&COMPLAINTS), [""; 0], "after '{after}'");
+        };
+        let steps = [
+            "library",
+            "instance",
+            "messenger",
+            "device",
+            "semaphore",
+            "sampler",
+            "samplers",
+            "",
+        ];
+        steps.iter().for_each(|s| round(s)); // the driver keeps a few things from the first time
+        let cost = |after: &'static str| {
+            let before = handles();
+            (0..4).for_each(|_| round(after));
+            handles().saturating_sub(before)
+        };
+        // The driver itself keeps about 5 for each device that was opened and closed properly.
+        let proper = cost("");
+        for s in steps {
+            let failed = cost(s);
+            assert!(
+                failed <= proper + 8,
+                "4 failures after '{s}' keep {failed} handles, 4 proper ends {proper}"
+            );
         }
-        TAKEN.store(false, SeqCst);
+    }
+
+    #[test]
+    fn a_message_without_a_text_does_no_harm() {
+        let say = |d: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>| unsafe {
+            complain(
+                vk::DebugUtilsMessageSeverityFlagsEXT::WARNING,
+                vk::DebugUtilsMessageTypeFlagsEXT::GENERAL,
+                d,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(say(std::ptr::null()), vk::FALSE);
+        assert_eq!(say(&Default::default()), vk::FALSE);
     }
 }
