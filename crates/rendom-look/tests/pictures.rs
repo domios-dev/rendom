@@ -81,7 +81,7 @@ fn a_pane_gives_the_light_it_shows() {
                "plain": {"kind": "picture.finish", "values": {"bounces": [1], "dots": [1000]}}})
     };
     // the camera stands under the pane, or it would see only that
-    let mut lamp = floor(looks(1.0), &[pane.clone()]);
+    let mut lamp = floor(looks(1.0), std::slice::from_ref(&pane));
     let mut seen = floor(looks(0.0), &[pane]);
     for p in [&mut lamp, &mut seen] {
         p.scene.shots[0].camera[0].camera.pos = [0.0, -0.4, 1.5];
@@ -95,7 +95,7 @@ fn a_pane_gives_the_light_it_shows() {
 #[test]
 fn shadows_come_from_every_kind_of_light() {
     let block = json!({"name": "block", "class": "block", "size": [2, 2, 0.3], "at": [0, 0, 5.5], "look": "white"});
-    let mut dark = |looks: Value| {
+    let dark = |looks: Value| {
         let mut p = floor(looks, std::slice::from_ref(&block));
         // under the block, looking down
         p.scene.shots[0].camera[0].camera.pos = [0.0, -0.4, 4.0];

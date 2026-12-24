@@ -31,6 +31,9 @@ float3 halo(Lamp l, Fog f, float3 from, float3 way, float limit)
     float near = 0.0, far = limit;
     float3 to = l.place - from;
     float t = dot(to, way);
+    // most of many lamps are too far beside the ray to show: beyond 4 sizes the glow is under a millionth
+    float d2 = max(dot(to, to) - t * t, 0.0) + 0.3 * l.radius * l.radius;
+    if (d2 > 16.0 * f.halo_size * f.halo_size) return float3(0.0);
     if (any(l.across != 0.0))
     {
         // only on the side of the pane the eye is on
@@ -41,7 +44,7 @@ float3 halo(Lamp l, Fog f, float3 from, float3 way, float limit)
         if (v < 0.0) far = min(far, -h / v);
     }
     if (near >= far) return float3(0.0);
-    float d2 = max(dot(to, to) - t * t, 0.0) + 0.3 * l.radius * l.radius, d = sqrt(d2);
+    float d = sqrt(d2);
     float sum = (atan((far - t) / d) - atan((near - t) / d)) / d;
     float reach = d / f.halo_size;
     return l.power * (sum * f.halo / (4.0 * PI) * exp(-reach * reach));

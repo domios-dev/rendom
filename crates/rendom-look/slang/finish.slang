@@ -6,6 +6,8 @@ ConstantBuffer<Finish> finish;
 
 #if DIVIDE
 StructuredBuffer<float3> sum;
+StructuredBuffer<float> share_sum;
+RWStructuredBuffer<float> share;
 RWTexture2D<float4> result;
 RWStructuredBuffer<float3> linear;
 [shader("compute")] [numthreads(8, 8, 1)]
@@ -14,6 +16,7 @@ void main(uint3 id : SV_DispatchThreadID)
     if (any(id.xy >= finish.size)) return;
     uint at = id.y * finish.size.x + id.x;
     linear[at] = sum[at] * finish.share;
+    share[at] = share_sum[at] * finish.share;
     result[id.xy] = float4(linear[at], 1.0);
 }
 #endif

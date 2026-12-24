@@ -36,6 +36,7 @@ struct LookFrame
     uint place_lamp;
     uint place_spot;
     uint place_beam;
+    float strongest;                      // what the brightest lamp shows on a white matte face
 };
 ConstantBuffer<LookFrame> frame;
 
