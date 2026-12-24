@@ -361,7 +361,7 @@ fn four(cut: Option<Stone>) -> Stage {
         ),
     ];
     // a polished slab that stands behind the matt ball and shows it
-    let slab = [([1.0, 1.1, 0.8], [1.7, 0.12, 1.5], yaw(0.75))];
+    let slab = [([0.95, 1.35, 0.76], [1.7, 0.12, 1.5], yaw(-0.42))];
     Stage {
         objects: vec![
             stones(1, &wall, cut),

@@ -217,8 +217,8 @@ struct Marched
     float t;
 };
 
-// Goes along the ray by the distance to the field until the sign changes, then halves the last
-// step. So a hit is a place where the surface was really passed, not a place near it.
+// Goes along the ray by the distance to the field until the sign changes, then finds the
+// place between the last two. So a hit is a place where the surface was really passed, not a place near it.
 Marched march(Ray ray, float most)
 {
     Marched m = { false, false, false, 0.0 };
@@ -254,18 +254,19 @@ Marched march(Ray ray, float most)
         // At least a tenth of a pixel of a normal lens, and up to a whole one for a ray that
         // runs along the surface for long. Only a corner thinner than this can be stepped over.
         float patience = clamp(exp2((float(i) - 64.0) / 32.0), 1.0, 10.0);
-        t = min(t + max(d, patience * max(1e-4, 3e-5 * (ray.travelled + t))), end);
+        float last = d, shortest = patience * max(1e-4, 3e-5 * (ray.travelled + t));
+        t = min(t + max(d, shortest), end);
         d = side * fieldAt(ray.from + ray.way * t, moment).distance;
         if (d < 0.0)
         {
-            for (uint k = 0; k < 24 && t - before > 5e-5; k++)
+            // after a long step, which only a field makes that promises too much, look closer
+            for (uint k = 0; k < 24 && t - before > 5.0 * shortest; k++)
             {
-                float middle = 0.5 * (before + t);
-                if (side * fieldAt(ray.from + ray.way * middle, moment).distance < 0.0) t = middle;
-                else before = middle;
+                float middle = 0.5 * (before + t), there = side * fieldAt(ray.from + ray.way * middle, moment).distance;
+                if (there < 0.0) { t = middle; d = there; } else { before = middle; last = there; }
             }
             m.hit = true;
-            m.t = before;
+            m.t = before + (t - before) * last / (last - d);     // the last bit is straight
             return m;
         }
     }

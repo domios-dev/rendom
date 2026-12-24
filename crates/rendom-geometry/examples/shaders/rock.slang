@@ -4,7 +4,7 @@ import random;
 
 float corner(int3 p)
 {
-    return randomUnit(randomOfElement(randomOfElement(randomOfElement(asuint(p.x), asuint(p.y)), asuint(p.z)), 1));
+    return randomUnit(randomOfElement(uint(p.x) * 73856093u ^ uint(p.y) * 19349663u, uint(p.z)));
 }
 
 float noise(float3 p)
