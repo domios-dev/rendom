@@ -331,3 +331,27 @@ Once `art-core` contracts and `art-gpu`/`art-shader` trait signatures are agreed
 3. `art-gpu` (device + allocator + BLAS/TLAS + timestamps)
 4. `art-output` (async atomic EXR/PNG + ffmpeg + frame QA checks)
 5. `art-graph` (render graph + barriers + mock-GPU tests), followed immediately by `art-render`, `art-jobs`, and `art-cli`.
+
+---
+
+## Part 4: How language models compose 3D scenes
+
+Read on 24 December 2026 for `docs/AGENT_WORKFLOW.md`. The numbers of the first eight rows were checked twice, by Hypatia and by Socrates, against the arXiv HTML text. No code was taken. Abbreviations: OOB = out-of-bound rate as LayoutGPT defines it, PSA = score for physically valid *and* fitting the request (0 to 100).
+
+| Source | What was tested, on what | Result |
+|---|---|---|
+| LayoutGPT, [arXiv 2305.15393](https://arxiv.org/html/2305.15393), Table 5 | GPT-4 writes numerical boxes directly, 3D-FRONT rooms (423 bedrooms, 53 living rooms) | OOB 51 % in bedrooms, 64 % in living rooms |
+| Holodeck, [arXiv 2312.09067](https://arxiv.org/html/2312.09067), Sec. 4.3, Table 1 | People rank four layouts of the same objects in four room types; the paper does not give the number of raters for this part | Mean reciprocal rank: relations with solver 0.706, at the wall 0.645, random without collision 0.369, coordinates from the model 0.364 |
+| I-Design, [arXiv 2404.02838](https://arxiv.org/html/2404.02838), Table 3, Sec. 5 | Scene graph plus backtracking solver against LayoutGPT, 20 bedrooms and 20 living rooms, human votes | Preferred with 0.58 and 0.62. The authors name cases where the solver finds no place for an object |
+| LayoutVLM, [arXiv 2412.02193](https://arxiv.org/html/2412.02193), Tables 2 and 5 | 11 room types x 3 rooms, up to 80 objects; starting numbers *and* relations, then an optimiser | PSA 58.8 against 18.0 (I-Design), 16.6 (LayoutGPT), 5.6 (Holodeck). Without relations 6.7, without starting numbers 41.0, without grid marks in the pictures shown to the model 46.0 |
+| Holodeck 2.0, [arXiv 2508.05899](https://arxiv.org/html/2508.05899), Sec. 3.3, 4.2 | Relations, solver, and the solver's conflict sent back to the model; indoor and open scenes, human choice | 75 % and 76 % prefer the version with solver; without it PSA falls from 82.7 to 45.3 indoors, from 86.0 to 36.5 outdoors |
+| SceneCraft, [arXiv 2403.01248](https://arxiv.org/html/2403.01248), Table 1 | Relation graph, then Blender code, then look and correct; 40 written orders with known constraints, 20 of them used for the evaluation | Constraint score 88.9, plain code 5.6. Parts removed one after the other: skill library 64.5, look-and-correct loop 26.1, relation graph 3.2 |
+| BlenderGym, [arXiv 2504.01786](https://arxiv.org/html/2504.01786), Table 1 | 245 start and goal pairs, models edit Blender code | Placement error (Chamfer) 11.22 GPT-4o, 11.29 Claude 3.5 Sonnet, 1.53 people. Spending more tries on comparing pairs of pictures improved the choice (Sec. 4.3; read by Hypatia only) |
+| VSI-Bench, [arXiv 2412.14171](https://arxiv.org/html/2412.14171), Sec. 4.2, 5.2 | Over 5000 questions on space and size from video | People 79 %, best model about 33 points lower; thinking in steps lowers size questions by 8 to 21 % |
+| 3D-GPT, [arXiv 2310.12945](https://arxiv.org/html/2310.12945); BlenderAlchemy, [arXiv 2404.17672](https://arxiv.org/html/2404.17672) (opened by Hypatia only) | Models set parameters of ready generators; models improve materials in rounds | Parameters work inside the limits of the generator; BlenderAlchemy picks between two pictures at a time and can go back; it did not test this against judging single pictures |
+| Toric space, Lino and Christie 2015, [abstract from the HAL interface](https://api.archives-ouvertes.fr/search/?q=halId_s:hal-01142876&fl=title_s,abstract_s&wt=json), DOI 10.1145/2766965; the PDF could not be opened | Camera from wishes on the screen for several targets | The abstract claims a compact form for size, place on screen, viewing angle and visibility. We did not check the mathematics and do not use it |
+
+**What is proven, and how far.** Relations with a solver beat coordinates written by a model, in rooms with furniture, for language models of 2023 to 2025. Relations *with* rough numbers beat relations alone. Sending the conflict back helps. A model's eye is weak for size and distance.
+**What is not proven.** None of the tests has a film camera, wishes on the screen, two scales in one picture, or a second change to the same scene. So the council ran its own small trial (`docs/AGENT_WORKFLOW.md`, section 11).
+**We take:** few relations with metres and an escape to plain coordinates; a solver that never searches or guesses and names the conflict; numbers before pictures; marks and measures drawn into sheets; pictures compared in pairs.
+**We leave:** search with a time limit, neural or gradient optimisers, solving for single stones, a picture as proof of place, size or contact.
