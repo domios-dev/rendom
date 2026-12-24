@@ -432,6 +432,23 @@ pub fn block(name: &Name, look: &Look, tracks: &BTreeMap<Name, f32>) -> Result<B
             errors.push(e);
         }
     }
+    let (far, spot) = (
+        if group == "rim" { block.own.rim } else { block.own.key },
+        block.own.spot,
+    );
+    let nowhere = match group {
+        "key" | "rim" => (far.direction == [0.0; 3]).then_some("direction"),
+        "sky" => (block.own.sky.glow_way == [0.0; 3]).then_some("glow_way"),
+        "spot" => (spot.place == spot.target).then_some("target"),
+        _ => None,
+    };
+    if let Some(value) = nowhere {
+        errors.push(refused(
+            "look.no_direction",
+            format!("look \"{name}\" ({}): \"{value}\" points nowhere", look.kind),
+            "give a way or a place that leads somewhere, such as [-0.5, -0.6, 0.62]".into(),
+        ));
+    }
     Error::all(errors).map_or(Ok(block), Err)
 }
 

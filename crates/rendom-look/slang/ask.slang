@@ -97,8 +97,8 @@ void main(uint3 id : SV_DispatchThreadID)
     {
         if (far_places[i] == NONE) continue;
         float3 way = far_way(far_lights[i], even_here(id.xy, far_pairs[i]));
-        if (dot(h.normal, way) > 0.0 && pool_of(far_lights[i], h.place) > 0.0)
-            asked[first + far_places[i]] = { off_surface(h, ray.travelled, way), FARTHEST, way, path };
+        bool facing = dot(h.normal, way) > 0.0 && pool_of(far_lights[i], h.place) > 0.0;
+        asked[first + far_places[i]] = { off_surface(h, ray.travelled, way), facing ? FARTHEST : 0.0, way, path };
     }
     if (frame.place_spot != NONE)
     {
@@ -111,8 +111,8 @@ void main(uint3 id : SV_DispatchThreadID)
             frame_of(axis, a, b);
             float2 d = s.size * on_disc(even_here(id.xy, PAIR_SPOT));
             float3 from = off_surface(h, ray.travelled, h.normal), to = s.place + a * d.x + b * d.y - from;
-            if (dot(h.normal, to) > 0.0 && any(spot_light(s, h.place) > 0.0))
-                asked[first + frame.place_spot] = { from, length(to), normalize(to), path };
+            bool facing = dot(h.normal, to) > 0.0 && any(spot_light(s, h.place) > 0.0);
+            asked[first + frame.place_spot] = { from, facing ? length(to) : 0.0, normalize(to), path };
         }
     }
     if (frame.place_lamp != NONE)

@@ -1,16 +1,1 @@
-{"base": "../../../../films/tower/tower.scene.json",
- "looks": {
-  "black_water": {"kind": "material.water"},
-  "wet_rock": {"kind": "material.rock"},
-  "core_dark_mortar": {"kind": "material.plain", "values": {"colour": [0.006, 0.007, 0.009], "roughness": 0.9}},
-  "slate_plinth": {"kind": "material.slate"},
-  "slate_wall": {"kind": "material.slate"},
-  "slate_roof": {"kind": "material.slate"},
-  "tower_pane": {"kind": "material.pane", "values": {"dark_share": 0, "warmth": 5200, "flame_size": 0.7, "warmth_fall": 700, "warmth_spread": 0}},
-  "key_light": {"kind": "light.key", "values": {"direction": [-0.9, 0.22, 0.36], "colour": [0.62, 0.8, 1.0], "strength": 3, "size": 2.5, "shape": 0.7}},
-  "rim_light": {"kind": "light.rim", "values": {"direction": [0.45, 0.88, 0.2], "colour": [0.42, 0.66, 1.0], "strength": 0.9, "size": 5, "draw": 2, "draw_wide": 0.6}},
-  "night": {"kind": "light.sky", "values": {"low": [0.0055, 0.009, 0.0165], "high": [0.0004, 0.0008, 0.0018], "glow": [0.022, 0.037, 0.062], "glow_way": [0.17, 1, 0.03], "glow_size": 9, "fill": [0.01, 0.016, 0.034], "fall": 0.4}},
-  "fog": {"kind": "air.fog", "values": {"floor": -13, "dense": 0.026, "height": 1.2, "haze": 0.0003, "patches": 1, "patch_size": 30, "bands": 0.004, "band_low": 4, "band_high": 16, "band_thick": 2.5, "band_size": 60, "colour": [0.006, 0.0105, 0.019], "key": 0.12, "halo": 0.03, "halo_size": 4}},
-  "finish": {"kind": "picture.finish"},
-  "window_dark": {"kind": "material.plain", "values": {"colour": [0.006, 0.008, 0.011], "roughness": 0.22}}},
- "tracks": {"tower_pane.glow": [{"at": 0, "value": 0, "ease": "hold"}, {"at": "tower.hit", "value": 2.2}]}}
+{"base": "../../../../films/tower/tower.scene.json"}

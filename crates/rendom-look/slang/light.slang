@@ -87,19 +87,24 @@ void main(uint3 id : SV_DispatchThreadID)
     {
         if (far_places[i] == NONE) continue;
         Ray a = asked[first + far_places[i]];
+#if !FILM_LIGHT
+        // a light behind the surface gives nothing here; a film decides that itself
         if (a.farthest <= 0.0) continue;
+#endif
         float mine = 1.0 / solid(cone_of(far_lights[i])), other = frame.bounce < frame.bounces ? chance_of(k, a.way, view) : 0.0;
         float share = mine * mine / (mine * mine + other * other);
-        float lit = float(free[first + far_places[i]]);
+        float lit = a.farthest > 0.0 ? float(free[first + far_places[i]]) : 0.0;
         float3 colour = far_light(far_lights[i], h.place), line = drawn(far_lights[i], k, view, a.way, colour, colour);
         sum += path.carry * (share * leaves(h, s, k, view, lit, a.way, i, colour) + lit * line);
     }
-    if (frame.place_spot != NONE && asked[first + frame.place_spot].farthest > 0.0)
+    if (frame.place_spot != NONE)
     {
+        Ray a = asked[first + frame.place_spot];
         float weight;
         uint which = spot_of(spots, even_here(id.xy, PAIR_FATE).y, weight);
-        sum += path.carry * leaves(h, s, k, view, float(free[first + frame.place_spot]), asked[first + frame.place_spot].way,
-                                   2 + which, spot_light(spots[which], h.place) * weight);
+        float lit = a.farthest > 0.0 ? float(free[first + frame.place_spot]) : 0.0;
+        if (which != NONE && (FILM_LIGHT || lit > 0.0))
+            sum += path.carry * leaves(h, s, k, view, lit, a.way, 2 + which, spot_light(spots[which], h.place) * weight);
     }
     if (frame.place_lamp != NONE && picks[at].lamp != NONE)
     {

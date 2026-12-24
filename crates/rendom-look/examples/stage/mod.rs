@@ -6,11 +6,11 @@ mod tables;
 use rendom_core::math::Vec3;
 use rendom_core::time::sample_tick;
 use rendom_core::{FilmTime, ObjectId, PieceRest, Table, Tick};
-use rendom_geometry::{Field, Geometry, Now, Pieces, Plane, World};
+use rendom_geometry::{Field, Geometry, HIT_BYTES, Now, Pieces, Plane, World, stone_of};
 use rendom_gpu::{Buffer, Device, DeviceOptions, Kernel};
 use rendom_graph::{BufferId, Graph, Kernels, Report, Runner};
 use rendom_image::{ColorSpace, Extent2D, Image, PixelFormat};
-use rendom_look::{Film, Look, Moment, Rays, stone_of};
+use rendom_look::{Film, Look, Moment, Rays};
 use rendom_motion::Motion;
 use rendom_motion::card::{Joined, Mover};
 use rendom_scene::{Build, Scene, state_at};
@@ -41,14 +41,10 @@ pub fn load(name: &str, set: &[String]) -> Any<Play> {
     let mut time = value["time"].take();
     value.as_object_mut().ok_or("no scene")?.remove("time");
     if let Some(base) = value["base"].as_str() {
-        // a film with other looks: everything else comes from its own files
+        // a film with files of its own
         file = folder.join(base);
         folder = file.parent().ok_or("no folder")?.into();
-        let mut film: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
-        for part in ["looks", "tracks"] {
-            film[part] = value[part].take();
-        }
-        value = film;
+        value = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
         time = serde_json::from_str(&std::fs::read_to_string(folder.join("time.json"))?)?;
     }
     for change in set {
@@ -114,11 +110,15 @@ pub struct Player<'a> {
 struct Met<'a>(&'a Now);
 
 impl Rays for Met<'_> {
-    fn trace(&self, g: &mut Graph, rays: BufferId, hits: BufferId, size: [u32; 2]) {
+    fn trace(&self, g: &mut Graph, rays: BufferId, size: [u32; 2]) -> BufferId {
+        let hits = g.temp_buffer("hits", HIT_BYTES * u64::from(size[0] * size[1]));
         self.0.trace(g, rays, hits, size);
+        hits
     }
-    fn shadow(&self, g: &mut Graph, rays: BufferId, free: BufferId, count: u32) {
+    fn shadow(&self, g: &mut Graph, rays: BufferId, count: u32) -> BufferId {
+        let free = g.temp_buffer("free", 4 * u64::from(count));
         self.0.shadow(g, rays, free, count);
+        free
     }
 }
 
@@ -195,7 +195,10 @@ impl<'a> Player<'a> {
                     rest: table.pieces(o.id())?,
                     table,
                     graph: graph.clone(),
-                    stone: stone_of(&play.scene, &o.look)?,
+                    stone: {
+                        let look = &play.scene.looks[&o.look];
+                        stone_of(look.kind.as_str(), &look.values)?
+                    },
                 });
             }
         }

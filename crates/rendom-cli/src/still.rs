@@ -139,7 +139,7 @@ fn draw(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
     };
     // Before the file: only here a value that is no number can still be seen.
     good(check_frame(&drawn.frame, expected))?;
-    let ready = for_file(&drawn.frame, quality.file)?;
+    let ready = for_file(&drawn, quality.file)?;
     log(
         "render",
         format!("frame {frame} with {} samples", quality.samples),

@@ -5,7 +5,7 @@ use crate::kinds::{self, Block, LookStage, Own};
 use bytemuck::{NoUninit, Pod, Zeroable};
 use rendom_core::math::{Turn, Vec3};
 use rendom_core::{
-    Error, Failure, Hit, Name, PieceNow, PieceRest, Ray, Strikes, TICKS_PER_SECOND, Tick,
+    Error, Failure, Name, PieceNow, PieceRest, Ray, Strikes, TICKS_PER_SECOND, Tick,
 };
 use rendom_gpu::{Format, ImageDesc, Kernel};
 use rendom_graph::{BufferId, Graph, Id, PassBuilder};
@@ -41,9 +41,9 @@ pub struct Film<'a> {
 /// Who answers rays. The buffers hold the records of `rendom-core`.
 pub trait Rays {
     /// One `Hit` for each `Ray` of a picture, row by row.
-    fn trace(&self, g: &mut Graph, rays: BufferId, hits: BufferId, size: [u32; 2]);
+    fn trace(&self, g: &mut Graph, rays: BufferId, size: [u32; 2]) -> BufferId;
     /// One `u32` for each of `count` rays: 1 free, 0 blocked. A ray of length 0 is free.
-    fn shadow(&self, g: &mut Graph, rays: BufferId, free: BufferId, count: u32);
+    fn shadow(&self, g: &mut Graph, rays: BufferId, count: u32) -> BufferId;
 }
 
 /// One sample of a frame.
@@ -305,20 +305,6 @@ fn list<T: NoUninit + Zeroable>(g: &mut Graph, name: &str, data: &[T]) -> Buffer
     let id = g.temp_buffer(name, size_of_val(data) as u64);
     g.upload(id, data);
     id
-}
-
-/// The values of a look of stone at rest, for the geometry, which carves its relief. `None`: it is no stone.
-pub fn stone_of(scene: &Scene, look: &Name) -> Result<Option<rendom_shading::Stone>, Error> {
-    let Some(found) = scene.looks.get(look) else {
-        return Ok(None);
-    };
-    let shading = kinds::block(look, found, &BTreeMap::new())?.shading;
-    Ok(match found.kind.as_str() {
-        "material.slate" => Some(shading.slate),
-        "material.honey" => Some(shading.honey),
-        "material.rock" => Some(shading.rock),
-        _ => None,
-    })
 }
 
 impl<'a> Look<'a> {
@@ -689,8 +675,7 @@ impl<'a> Look<'a> {
         let mut first = None;
         for bounce in 0..=frame.bounces {
             frame.bounce = bounce;
-            let hits = per_pixel(g, "hits", size_of::<Hit>() as u64);
-            geometry.trace(g, rays, hits, m.size);
+            let hits = geometry.trace(g, rays, m.size);
             first.get_or_insert(hits);
 
             let shown = per_pixel(g, "shown", SHOWN);
@@ -733,8 +718,7 @@ impl<'a> Look<'a> {
                 .write("asked", asked)
                 .write("picks", picks)
                 .threads(m.size);
-            let free = per_pixel(g, "free", 4 * u64::from(places));
-            geometry.shadow(g, asked, free, pixels * places);
+            let free = geometry.shadow(g, asked, pixels * places);
             if foggy || film_air {
                 Bind::new(g, "air", &self.ours.air)
                     .constants("frame", &frame)

@@ -1,7 +1,7 @@
 //! Puts the passes of a frame together (`docs/ARCHITECTURE.md`, section 8).
 
 use crate::error::{of_card, of_image, refused};
-use crate::parts::{Film, Moment, Parts, Pieces, Seen, World, card_tick};
+use crate::parts::{Asked, Film, Moment, Parts, Pieces, World, card_tick};
 use crate::points;
 use crate::quality::Quality;
 use crate::shaders::Shaders;
@@ -28,8 +28,7 @@ pub struct Renderer<'a> {
     quality: &'a Quality,
     runner: Runner,
     world: World,
-    parts: Parts,
-    sum: Kernel,
+    parts: Parts<'a>,
     layers: Kernel,
     shaders: Vec<(String, Digest)>,
 }
@@ -39,6 +38,7 @@ pub struct Started {
     frame: rendom_graph::Frame,
     metadata: FrameMetadata,
     colour: Readback,
+    picture: Readback,
     ids: Readback,
     depth: Readback,
     asked: Option<rendom_geometry::Now>,
@@ -49,6 +49,8 @@ pub struct Drawn {
     /// The layers `color` (32 bit, linear), `ids` and `depth`; [`crate::for_file`] makes them
     /// ready for a file.
     pub frame: Frame,
+    /// The finished picture after tone curve, bloom and grain: sRGB, 0 to 1, 32 bit.
+    pub picture: Image,
     /// Time of each pass on the card.
     pub report: Report,
     /// How many rays were traced, and how many marches ran out of steps.
@@ -66,10 +68,10 @@ impl<'a> Renderer<'a> {
         gpu: &Device,
         film: Film<'a>,
         quality: &'a Quality,
-        parts: impl FnOnce(&mut Shaders, &World, Film) -> Result<Parts, Error>,
+        parts: impl FnOnce(&mut Shaders, &World, Film<'a>) -> Result<Parts<'a>, Error>,
     ) -> Result<Self, Error> {
         let mut errors = quality.check(film.scene);
-        errors.extend(not_there_yet(film, quality));
+        errors.extend(not_there_yet(quality));
         errors.extend(points::check(film.scene));
         if let Some(error) = Error::all(errors) {
             return Err(error);
@@ -83,7 +85,6 @@ impl<'a> Renderer<'a> {
             runner: Runner::new(gpu),
             world,
             parts,
-            sum: shaders.kernel(&shaders.engine("sum.slang"))?,
             layers: shaders.kernel(&shaders.engine("layers.slang"))?,
             shaders: shaders.files(),
         })
@@ -145,7 +146,13 @@ impl<'a> Renderer<'a> {
         }
         let (ids, depth) = layers.expect("Quality::check asks for one sample at least");
         let asked = self.parts.geometry.end(&mut passes);
-        let colour = passes.read_back(sum);
+        let Quality { size, samples, .. } = *self.quality;
+        let finished = self
+            .parts
+            .look
+            .finish(&mut passes, sum, &first, size, samples, frame)?;
+        let colour = passes.read_back(finished.linear);
+        let picture = passes.read_back(finished.picture);
         let mut metadata = FrameMetadata::new(frame);
         metadata.tick = Some(open.0);
         metadata.frame_rate = Some(time.rate.parts());
@@ -156,6 +163,7 @@ impl<'a> Renderer<'a> {
             frame: self.runner.start(passes).map_err(of_card)?,
             metadata,
             colour,
+            picture,
             ids,
             depth,
             asked,
@@ -183,29 +191,20 @@ impl<'a> Renderer<'a> {
             mover.record(passes, pieces, moment)?;
         }
         geometry.build(passes, pieces, moment)?;
-        let pixels = moment.pixels();
-        let rays = look.camera(passes, moment);
-        let hits = geometry.trace(passes, rays, pixels, moment);
-        let surfaces = look.surfaces(passes, rays, hits, moment);
-        let (asked, count) = look.ask(passes, rays, hits, moment);
-        let free = geometry.shadow(passes, asked, count, moment);
-        let seen = Seen {
-            rays,
-            hits,
-            surfaces,
+        let at = rendom_look::Moment {
+            state: moment.state,
+            tick: moment.tick,
+            frame: moment.frame,
+            sample: moment.sample,
+            size: moment.size,
         };
-        let light = look.light(passes, seen, free, moment);
-        let pass = passes
-            .pass("sum", &self.sum)
-            .constants("params", &[pixels, moment.sample, self.quality.samples])
-            .read("light", light);
-        let pass = if moment.sample == 0 {
-            pass.write("sum", sum)
-        } else {
-            pass.update("sum", sum)
+        let asked = Asked {
+            geometry: &**geometry,
+            moment,
         };
-        pass.threads([pixels, 1, 1]);
-        Ok(hits)
+        let seen = look.sample(passes, &at, rest, &asked)?;
+        look.add(passes, seen.light, sum, &at);
+        Ok(seen.hits)
     }
 
     fn layers(&self, passes: &mut Passes, hits: BufferId, moment: &Moment) -> (Readback, Readback) {
@@ -243,6 +242,7 @@ impl<'a> Renderer<'a> {
             Image::from_le_bytes(form, &bytes[..used]).map_err(of_image)
         };
         let colour = image(started.colour, PixelFormat::Rgb32F, ColorSpace::LinearSrgb)?;
+        let picture = image(started.picture, PixelFormat::Rgb32F, ColorSpace::Srgb)?;
         let ids = image(started.ids, PixelFormat::Rg32U, ColorSpace::Data)?;
         let depth = image(started.depth, PixelFormat::R32F, ColorSpace::Data)?;
         let frame = Frame::from_color(started.metadata, colour)
@@ -251,6 +251,7 @@ impl<'a> Renderer<'a> {
             .map_err(of_image)?;
         Ok(Drawn {
             frame,
+            picture,
             report: done.report,
             rays,
         })
@@ -259,7 +260,7 @@ impl<'a> Renderer<'a> {
 
 /// Everything the scene or the quality asks for and nobody can do yet. It is refused, because a
 /// picture without it would be wrong and look right.
-fn not_there_yet(film: Film, quality: &Quality) -> Vec<Error> {
+fn not_there_yet(quality: &Quality) -> Vec<Error> {
     let mut errors = Vec::new();
     let mut missing = |there: bool, what: &str, next: &str| {
         if there {
@@ -270,8 +271,6 @@ fn not_there_yet(film: Film, quality: &Quality) -> Vec<Error> {
             ));
         }
     };
-    let own = &film.scene.film;
-    missing(own.air.is_some(), "the film's own air", "remove film.air");
     missing(
         !quality.half_size.is_empty(),
         "passes at half size",
