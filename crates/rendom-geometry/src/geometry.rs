@@ -1,13 +1,14 @@
 //! The passes that build the ray structures and answer rays.
 
 use crate::world::{Field, World, refused};
-use crate::{Cut, Plane, SLANG_FOLDER};
+use crate::{Plane, SLANG_FOLDER};
 use bytemuck::{Pod, Zeroable};
 use rendom_core::math::Vec3;
 use rendom_core::{Hit, PieceNow, PieceRest, Ray, Tick};
 use rendom_gpu::{Accel, Buffer, Device, Instance, Kernel, Memory, Result};
 use rendom_graph::{AccelId, BufferId, Finished, Graph, KernelId, Kernels, Readback};
 use rendom_shader::ShaderSource;
+use rendom_shading::Stone;
 use serde::Serialize;
 use std::path::Path;
 
@@ -32,6 +33,9 @@ pub struct Moment {
     /// Two corners of a box, along the world's axes, that holds the whole field at this moment.
     /// What sticks out of it is cut off.
     pub field: [Vec3; 2],
+    /// Size of a pixel one metre in front of the camera: `Camera::pixel_size(1.0, height)`. It
+    /// decides how far away stones still carry their relief. 0: everywhere, which is slow.
+    pub pixel: f32,
 }
 
 /// What a frame has asked, and how the marches ended.
@@ -45,6 +49,10 @@ pub struct Counts {
     pub ran_out: u64,
     /// Rays with numbers no ray can have. They met nothing; somebody wrote them wrongly.
     pub refused: u64,
+    /// Rays that went along the relief of a stone.
+    pub carved: u64,
+    /// Those of them that had no steps left.
+    pub carved_ran_out: u64,
 }
 
 impl Counts {
@@ -60,7 +68,7 @@ pub(crate) struct Range {
     pub start: u32,
     pub first_row: u32,
     pub rows: u32,
-    pub cut: u32,
+    pub object: u32,
 }
 
 #[repr(C)]
@@ -84,7 +92,7 @@ struct WorldParams {
     has_flying: u32,
     has_landed: u32,
     rays: u32,
-    unused: u32,
+    pixel: f32,
 }
 
 /// Everything rays can meet, on the card.
@@ -97,7 +105,9 @@ pub struct Geometry {
     shape: Accel,
     empty: Accel,
     rest: Buffer,
-    cuts: Buffer,
+    /// Depth of the relief and the stone of each object.
+    relief: [Buffer; 2],
+    stones: Vec<Option<Stone>>,
     planes: Buffer,
     plane_count: u32,
     /// First row and number of rows of each object.
@@ -154,7 +164,7 @@ pub struct Now {
     shape: u64,
     flying: AccelId,
     landed: AccelId,
-    cuts: BufferId,
+    relief: [BufferId; 2],
     planes: BufferId,
     plane_count: u32,
     counts: BufferId,
@@ -174,16 +184,42 @@ fn total(ranges: &[Range]) -> u32 {
 fn ranges(rows: impl Iterator<Item = (u32, u32, u32)>) -> Vec<Range> {
     let mut start = 0;
     let mut out = Vec::new();
-    for (cut, first_row, rows) in rows.filter(|r| r.2 > 0) {
+    for (object, first_row, rows) in rows.filter(|r| r.2 > 0) {
         out.push(Range {
             start,
             first_row,
             rows,
-            cut,
+            object,
         });
         start += rows;
     }
     out
+}
+
+/// For each object the greatest depth of its relief, 0 without any, and its stone.
+fn relief(gpu: &Device, stones: &[Option<Stone>]) -> Result<[Buffer; 2]> {
+    let depth = |stone: &Option<Stone>| {
+        stone.map_or(0.0, |s| {
+            // as `stone_reach` in stone.slang
+            let reach = s.hew_depth * 1.2 + s.layer_depth * 0.67 + s.grain_depth * 0.8;
+            let chips = if s.chip_share > 0.0 {
+                s.chip_depth
+            } else {
+                0.0
+            };
+            reach.max(chips).max(s.bevel)
+        })
+    };
+    // a buffer cannot be empty
+    let mut depths: Vec<f32> = stones.iter().map(depth).collect();
+    depths.resize(depths.len().max(1), 0.0);
+    let plain = Stone::zeroed();
+    let mut stones: Vec<Stone> = stones.iter().map(|s| s.unwrap_or(plain)).collect();
+    stones.resize(stones.len().max(1), plain);
+    Ok([
+        gpu.upload("depth of the relief", &depths)?,
+        gpu.upload("stones", &stones)?,
+    ])
 }
 
 /// The first `counts` rows of each object.
@@ -226,7 +262,10 @@ fn full(path: &Path) -> Result<String> {
 
 /// The film's file as a module of its own, so that its helpers cannot collide with ours.
 fn with_field(source: ShaderSource, field: Option<&Field>) -> Result<ShaderSource> {
-    let source = source.include_dir(rendom_core::SLANG_FOLDER);
+    let mut source = source.include_dir(rendom_core::SLANG_FOLDER);
+    for (name, text) in rendom_shading::slang_files() {
+        source = source.with_file(name, text);
+    }
     let Some(field) = field else {
         return Ok(source.define("FIELD", 0));
     };
@@ -268,11 +307,10 @@ impl Geometry {
             objects.push([rest.len() as u32, pieces.rest.len() as u32]);
             rest.extend_from_slice(pieces.rest);
         }
-        let mut cuts: Vec<Cut> = world.pieces.iter().map(|p| p.cut).collect();
+        let stones: Vec<Option<Stone>> = world.pieces.iter().map(|p| p.stone).collect();
         let mut planes = world.planes.clone();
         // a buffer cannot be empty; nobody reads these
         rest.resize(rest.len().max(1), PieceRest::zeroed());
-        cuts.resize(cuts.len().max(1), Cut::SHARP);
         planes.resize(planes.len().max(1), Plane::zeroed());
 
         let shape = gpu.unit_box()?;
@@ -286,7 +324,8 @@ impl Geometry {
             shape,
             empty,
             rest: gpu.upload("pieces at rest", &rest)?,
-            cuts: gpu.upload("cuts", &cuts)?,
+            relief: relief(gpu, &stones)?,
+            stones,
             planes: gpu.upload("planes", &planes)?,
             plane_count: world.planes.len() as u32,
             objects,
@@ -317,6 +356,20 @@ impl Geometry {
     /// The records at rest of all rows, for the passes that move the pieces.
     pub fn rest(&self) -> &Buffer {
         &self.rest
+    }
+
+    /// Other values for the stone of an object, from the next frame on. Nothing is compiled.
+    pub fn set_stone(&mut self, object: usize, stone: Option<Stone>) -> Result<()> {
+        let Some(place) = self.stones.get_mut(object) else {
+            return refused(
+                "geometry.no_object",
+                format!("there is no object {object} with pieces"),
+                "Count the objects in the order of World::pieces.",
+            );
+        };
+        *place = stone;
+        self.relief = relief(&self.gpu, &self.stones)?;
+        Ok(())
     }
 
     /// Does the film have a distance field?
@@ -406,7 +459,7 @@ impl Geometry {
             }
             g.fill(stamp, l.version);
         }
-        let counts = g.temp_buffer("ray counts", 32);
+        let counts = g.temp_buffer("ray counts", 48);
         g.fill(counts, 0);
         Ok(Now {
             kernels,
@@ -418,7 +471,7 @@ impl Geometry {
             shape: self.shape.address(),
             flying: g.accel(&flying),
             landed,
-            cuts: g.buffer(&self.cuts),
+            relief: [0, 1].map(|i| g.buffer(&self.relief[i])),
             planes: g.buffer(&self.planes),
             plane_count: self.plane_count,
             counts,
@@ -462,6 +515,8 @@ impl Geometry {
             marched: words[1],
             ran_out: words[2],
             refused: words[3],
+            carved: words[4],
+            carved_ran_out: words[5],
         })
     }
 }
@@ -554,6 +609,13 @@ impl Now {
                 "Give the lowest corner first, or EVERYWHERE.",
             );
         }
+        if !(moment.pixel >= 0.0 && moment.pixel.is_finite()) {
+            return refused(
+                "geometry.pixel",
+                format!("a pixel cannot be {} m large", moment.pixel),
+                "Give Camera::pixel_size(1.0, height), or 0 for relief everywhere.",
+            );
+        }
         if flying > 0 {
             let build = Build {
                 kernel: &self.kernels.flying,
@@ -613,7 +675,7 @@ impl Now {
             has_flying: u32::from(!self.flying_ranges.is_empty()),
             has_landed: u32::from(!self.landed_ranges.is_empty()),
             rays: count,
-            unused: 0,
+            pixel: moment.pixel,
         };
         g.pass(name, kernel)
             .constants("params", &params)
@@ -621,7 +683,8 @@ impl Now {
             .read("landed", self.landed)
             .read("rest", self.graph_rest)
             .read("now", now)
-            .read("cuts", self.cuts)
+            .read("depths", self.relief[0])
+            .read("stones", self.relief[1])
             .read("planes", self.planes)
             .read("rays", rays)
             .update("counts", self.counts)

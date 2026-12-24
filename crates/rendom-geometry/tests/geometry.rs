@@ -12,7 +12,9 @@ use rendom_geometry::*;
 use rendom_gpu::{Device, DeviceOptions};
 use rendom_graph::{Graph, Kernels, Runner};
 use rendom_motion::{Motion, Node, Value, pieces_at};
-use rendom_shader::Compiler;
+use rendom_shader::{Compiler, ShaderSource};
+use rendom_shading::Look;
+use rendom_shading::params::ParamSet;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 static GPU: LazyLock<Device> = LazyLock::new(|| {
@@ -50,7 +52,12 @@ fn moment(tick: i64) -> Moment {
         tick: Tick(tick),
         frame: 0,
         field: FAR,
+        pixel: 0.001,
     }
+}
+
+fn slate() -> rendom_shading::Stone {
+    Look::defaults().slate
 }
 
 impl Card {
@@ -157,7 +164,7 @@ fn field(name: &str) -> Option<Field> {
     )))
 }
 
-/// Two hundred boxes, sharp ones and cut ones, landed and flying, a floor, and three balls as
+/// Two hundred turned boxes of two objects, landed and flying, a floor, and three balls as
 /// a field: 20,000 rays from everywhere, many of them from inside of something.
 #[test]
 fn hits_and_shadows_agree_with_the_plain_calculation() {
@@ -174,9 +181,8 @@ fn compare_with_plain(shift: f32) {
     {
         let mut dice = Dice(0);
         let (low, high) = ([-6.0 + shift, -1.0, 0.0], [6.0 + shift, 9.0, 6.0]);
-        let sharp = boxes(&mut dice, 100, low, high, 11);
-        let stone = boxes(&mut dice, 100, low, high, 12);
-        let cut = Cut::new(0.02, 0.08, 0.3);
+        let first = boxes(&mut dice, 100, low, high, 11);
+        let second = boxes(&mut dice, 100, low, high, 12);
         let floor = Plane::new(
             ObjectId(5),
             [0.0, 0.0, -0.1],
@@ -186,17 +192,20 @@ fn compare_with_plain(shift: f32) {
         let mut card = card(&World {
             pieces: vec![
                 Pieces {
-                    rest: &sharp,
-                    cut: Cut::SHARP,
+                    rest: &first,
+                    stone: None,
                 },
-                Pieces { rest: &stone, cut },
+                Pieces {
+                    rest: &second,
+                    stone: None,
+                },
             ],
             planes: vec![floor],
             field: field("balls"),
         });
         // the first of each object have landed, all others are somewhere else at this moment
         let landed = [30, 60];
-        let mut now: Vec<PieceNow> = resting(&[sharp.clone(), stone.clone()].concat());
+        let mut now: Vec<PieceNow> = resting(&[first.clone(), second.clone()].concat());
         for (i, now) in now.iter_mut().enumerate() {
             if i % 100 >= landed[i / 100] {
                 now.place = dice.place(low, high);
@@ -208,8 +217,8 @@ fn compare_with_plain(shift: f32) {
         let world = Plain {
             pieces: (0..200)
                 .map(|i| {
-                    let (list, cut) = [(&sharp, Cut::SHARP), (&stone, cut)][i / 100];
-                    plain::Solid::new(list[i % 100], now[i], cut)
+                    let list = [&first, &second][i / 100];
+                    plain::Solid::new(list[i % 100], now[i])
                 })
                 .collect(),
             balls: vec![
@@ -411,7 +420,7 @@ fn a_piece_is_where_the_motion_says_and_stops_dead() {
     let mut card = card(&World {
         pieces: vec![Pieces {
             rest: &rest,
-            cut: Cut::STONE,
+            stone: None,
         }],
         ..World::default()
     });
@@ -567,7 +576,7 @@ fn the_pattern_stays_with_the_block() {
     let mut card = card(&World {
         pieces: vec![Pieces {
             rest: &rest,
-            cut: Cut::new(0.002, 0.0, 0.0),
+            stone: None,
         }],
         ..World::default()
     });
@@ -702,7 +711,7 @@ fn a_frame_does_not_depend_on_its_neighbours() {
     let world = World {
         pieces: vec![Pieces {
             rest: &rest,
-            cut: Cut::STONE,
+            stone: Some(slate()),
         }],
         planes: vec![],
         field: field("balls"),
@@ -788,11 +797,11 @@ fn the_layers_tell_the_truth() {
         pieces: vec![
             Pieces {
                 rest: &a,
-                cut: Cut::SHARP,
+                stone: None,
             },
             Pieces {
                 rest: &b,
-                cut: Cut::SHARP,
+                stone: None,
             },
         ],
         planes: vec![],
@@ -994,7 +1003,7 @@ fn a_box_is_the_same_as_piece_and_as_field() {
     let look = |as_piece: bool| -> Vec<u8> {
         let pieces = Pieces {
             rest: &rest,
-            cut: Cut::SHARP,
+            stone: None,
         };
         let mut card = card(&World {
             pieces: if as_piece { vec![pieces] } else { vec![] },
@@ -1048,6 +1057,153 @@ fn a_box_is_the_same_as_piece_and_as_field() {
     assert!(count(2) > 20_000 && count(1) > 5_000 && differ < 100);
 }
 
+/// The relief of near stones against a walk in tiny even steps through every box, without any
+/// ray structure: the same stone, the same place to a part of a pixel, never outside of its box.
+#[test]
+fn near_stones_carry_their_relief() {
+    let mut dice = Dice(20_000);
+    let pixel = 3e-4;
+    let mut rest = boxes(&mut dice, 40, [-1.6; 3], [1.6; 3], 1);
+    for (i, rest) in rest.iter_mut().enumerate() {
+        if i % 2 == 0 {
+            rest.anchor_turn = dice.turn();
+        }
+    }
+    let mut now = resting(&rest);
+    for now in now.iter_mut().skip(20) {
+        now.turn = dice.turn();
+        now.size[2] *= 0.8;
+        now.at_rest = 0;
+    }
+    let rays: Vec<Ray> = (0..4096)
+        .map(|_| {
+            let from = rendom_core::math::scale(dice.way(), 4.0);
+            Ray {
+                travelled: 3.0,
+                ..toward(from, dice.place([-1.2; 3], [1.2; 3]))
+            }
+        })
+        .collect();
+    let at = Moment { pixel, ..moment(0) };
+    let world = |stone| World {
+        pieces: vec![Pieces { rest: &rest, stone }],
+        ..World::default()
+    };
+    let (plain, ..) = card(&world(None)).ask(&[20], &now, at, &rays);
+    let mut card = card(&world(Some(slate())));
+    let (hits, free, counts) = card.ask(&[20], &now, at, &rays);
+    assert!(counts.carved_ran_out < 5, "{counts:?}");
+
+    let mut kernels = Kernels::new(&GPU, Compiler::new());
+    let mut source = ShaderSource::file(format!("{}/tests/walk.slang", env!("CARGO_MANIFEST_DIR")))
+        .include_dir(SLANG_FOLDER)
+        .include_dir(rendom_core::SLANG_FOLDER);
+    for (name, text) in rendom_shading::slang_files() {
+        source = source.with_file(name, text);
+    }
+    let walk = kernels.add(source).unwrap();
+    let mut g = Graph::new("walk");
+    let rest_there = g.buffer(card.geometry.rest());
+    let places = g.temp_buffer("places", PIECE_BYTES * now.len() as u64);
+    g.upload(places, &now);
+    let list = g.temp_buffer("rays", RAY_BYTES * rays.len() as u64);
+    g.upload(list, &rays);
+    let stones = g.temp_buffer("stones", size_of::<rendom_shading::Stone>() as u64);
+    g.upload(stones, &[slate()]);
+    let found = g.temp_buffer("found", 8 * rays.len() as u64);
+    g.pass("walk", kernels.get(walk))
+        .constants(
+            "params",
+            &[rays.len() as f32, now.len() as f32, pixel, 0.03],
+        )
+        .read("rest", rest_there)
+        .read("now", places)
+        .read("rays", list)
+        .read("stones", stones)
+        .write("found", found)
+        .threads([rays.len() as u32, 1, 1]);
+    let found = g.read_back(found);
+    let walked = card
+        .runner
+        .run(g)
+        .unwrap()
+        .values::<[f32; 2]>(found)
+        .unwrap();
+
+    let (mut worst, mut other, mut deep, mut shown) = (0.0f32, 0, 0.0f32, 0);
+    for (i, hit) in hits.iter().enumerate() {
+        let [t, row] = walked[i];
+        assert_eq!(
+            free[i],
+            u32::from(hit.distance < 0.0),
+            "ray {i}: shadow and hit differ"
+        );
+        let same = if t < 0.0 {
+            hit.distance < 0.0
+        } else {
+            hit.row == row as u32 && (hit.distance - t).abs() < 0.004
+        };
+        if !same {
+            other += 1; // past a ledge or a thin corner
+            continue;
+        }
+        if t < 0.0 {
+            continue;
+        }
+        worst = worst.max((hit.distance - t).abs());
+        assert!(
+            hit.distance >= plain[i].distance - 1e-4,
+            "ray {i} met stone outside of the box"
+        );
+        if hit.row == plain[i].row {
+            deep = deep.max(hit.distance - plain[i].distance);
+            shown += usize::from(hit.distance - plain[i].distance > 0.001);
+        }
+        let own = rest[hit.row as usize].pattern_point(&now[hit.row as usize], hit.place);
+        assert!(length(sub(wide(own), wide(hit.pattern_point))) < 2.5e-4);
+        assert!(
+            (length(wide(hit.normal)) - 1.0).abs() < 1e-3
+                && dot(wide(hit.normal), wide(rays[i].way)) < 0.3,
+            "{hit:?}"
+        );
+    }
+    println!(
+        "worst {:.2} mm, {other} of {} rays end elsewhere, deepest {:.1} mm, {shown} more than 1 mm deep",
+        worst * 1e3,
+        hits.len(),
+        deep * 1e3
+    );
+    assert!(other < 80, "{other}");
+    assert!(shown > 1000 && deep > 0.01);
+
+    // far away the box is all, and in between the relief comes in without a jump
+    let mut last = plain.clone();
+    let mut steps = Vec::new();
+    let mut changed = false;
+    // the rays have gone 4 to 10 m, so the first stones reach a pixel of 3 cm / 4 m
+    for pixel in (0..24).map(|i| 0.0079 * 0.95f32.powi(i)) {
+        let (hits, ..) = card.ask(&[20], &now, Moment { pixel, ..at }, &rays);
+        let far = hits
+            .iter()
+            .zip(&last)
+            .filter(|(a, b)| a.row == b.row && a.distance >= 0.0);
+        let mut moved: Vec<f32> = far
+            .map(|(a, b)| (a.distance - b.distance).abs() / (pixel * (3.0 + a.distance)))
+            .collect();
+        moved.sort_by(f32::total_cmp);
+        steps.push(moved[moved.len() * 99 / 100]);
+        if pixel > 0.03 / 4.0 {
+            assert!(hits == plain, "a pixel of {pixel}");
+        } else {
+            changed |= hits != plain;
+        }
+        last = hits;
+    }
+    assert!(changed);
+    println!("99 of 100 rays move less than {steps:.2?} pixels from step to step");
+    assert!(steps.iter().all(|s| *s < 0.6), "{steps:?}");
+}
+
 /// Marches that ran out of steps are counted, and near the surface they do not leave a hole.
 #[test]
 fn marches_that_run_out_are_counted() {
@@ -1079,7 +1235,7 @@ fn careless_calls_are_named() {
     let rest = boxes(&mut dice, 10, [-3.0; 3], [3.0; 3], 1);
     let pieces = vec![Pieces {
         rest: &rest,
-        cut: Cut::STONE,
+        stone: Some(slate()),
     }];
     let mut card = card(&World {
         pieces: pieces.clone(),

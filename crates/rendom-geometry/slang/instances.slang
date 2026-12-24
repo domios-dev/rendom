@@ -35,6 +35,6 @@ void main(uint3 id : SV_DispatchThreadID)
     Instance i = makeInstance(rotate(n.turn, float3(half_size.x, 0, 0)), rotate(n.turn, float3(0, half_size.y, 0)),
                               rotate(n.turn, float3(0, 0, half_size.z)), pieceMiddle(r, n), row,
                               there ? params.shape : 0, there ? 255 : 0);
-    i.offsetAndFlags |= range.cut;
+    i.offsetAndFlags |= range.object;
     instances[id.x] = i;
 }

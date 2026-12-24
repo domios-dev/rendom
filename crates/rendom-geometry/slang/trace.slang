@@ -12,9 +12,10 @@ void main(uint3 id : SV_DispatchThreadID)
     uint kind = kindOf(ray);
     Hit hit = { float3(0.0), -1.0, float3(0.0), 0, float3(0.0), NO_PIECE, float3(0.0), 0, float3(0.0), NO_PIECE };
     bool marched = false, ran_out = false;
+    Carving carving = { false, false };
     if (kind == 1)
     {
-        Found piece = nearestPieces(ray, false);
+        Found piece = nearestPieces(ray, false, carving);
         float most = piece.t;
         uint plane = 0xffffffffu;
         for (uint i = 0; i < params.planes; i++)
@@ -76,4 +77,6 @@ void main(uint3 id : SV_DispatchThreadID)
     count(COUNT_MARCHED, marched);
     count(COUNT_RAN_OUT, ran_out);
     count(COUNT_REFUSED, kind == 2);
+    count(COUNT_CARVED, carving.any);
+    count(COUNT_CARVED_OUT, carving.ran_out);
 }

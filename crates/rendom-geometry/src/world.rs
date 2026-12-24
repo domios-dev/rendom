@@ -1,10 +1,10 @@
 //! What there is to be met, as plain data.
 
-use crate::Cut;
 use bytemuck::{Pod, Zeroable};
 use rendom_core::math::{Turn, Vec3};
 use rendom_core::{ObjectId, PieceRest};
 use rendom_gpu::{Error, Result};
+use rendom_shading::Stone;
 use std::path::{Path, PathBuf};
 
 /// Everything rays can meet during a film. Only the places of flying pieces and the field
@@ -24,8 +24,9 @@ pub struct World<'a> {
 pub struct Pieces<'a> {
     /// From `Table::pieces`.
     pub rest: &'a [PieceRest],
-    /// How their edges look.
-    pub cut: Cut,
+    /// The stone whose bevels, chips and relief they carry, set into their boxes. `None`: plain
+    /// boxes. Give the look of the object the same values.
+    pub stone: Option<Stone>,
 }
 
 /// The flat top of an object's box. It is met from both sides, its normal points up.
@@ -89,20 +90,6 @@ impl World<'_> {
             );
         }
         for (i, pieces) in self.pieces.iter().enumerate() {
-            let Cut {
-                bevel, chip, chips, ..
-            } = pieces.cut;
-            if ![bevel, chip, chips]
-                .iter()
-                .all(|x| x.is_finite() && *x >= 0.0)
-                || chips > 1.0
-            {
-                return refused(
-                    "geometry.bad_cut",
-                    format!("the cut of object {i} is {:?}", pieces.cut),
-                    "Give bevel and chip in metres, 0 or more, and the share of chips from 0 to 1.",
-                );
-            }
             let flat = |rest: &PieceRest| !rest.full_size.iter().all(|x| *x > 0.0);
             if let Some(row) = pieces.rest.iter().position(flat) {
                 return refused(

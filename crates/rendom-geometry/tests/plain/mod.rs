@@ -1,8 +1,7 @@
 //! The slow, obvious answer to a ray, in 64 bit floats: every place where a ray passes a side
-//! or a ball is tried, and the first one where "in the stone" changes is the hit.
+//! of a box is tried, and the first one where "in the box" changes is the hit.
 #![allow(dead_code)]
 use rendom_core::{PieceNow, PieceRest, Ray};
-use rendom_geometry::Cut;
 
 pub type V = [f64; 3];
 
@@ -75,29 +74,18 @@ pub struct Met {
     pub piece: u32,
 }
 
-/// One solid thing in its own space.
+/// One box in its own space.
 pub struct Solid {
     rest: PieceRest,
     now: PieceNow,
     middle: V,
-    sides: Vec<(V, f64)>,
-    scoops: Vec<(V, f64)>,
+    half: V,
 }
 
 impl Solid {
-    pub fn new(rest: PieceRest, now: PieceNow, cut: Cut) -> Self {
-        let (sides, scoops) = cut.shape(&rest, now.size);
-        // the sides are given with 32 bit normals; make them length 1 again
-        let side = |s: &rendom_geometry::Side| {
-            let n = wide(s.normal);
-            (scale(n, 1.0 / length(n)), f64::from(s.reach))
-        };
+    pub fn new(rest: PieceRest, now: PieceNow) -> Self {
         Self {
-            sides: sides.iter().map(side).collect(),
-            scoops: scoops
-                .iter()
-                .map(|s| (wide(s.middle), f64::from(s.radius)))
-                .collect(),
+            half: wide(now.size).map(|x| 0.5 * x),
             middle: std::array::from_fn(|i| {
                 f64::from(rest.anchor_place[i])
                     * (1.0 - f64::from(now.size[i]) / f64::from(rest.full_size[i]))
@@ -108,20 +96,16 @@ impl Solid {
     }
 
     fn holds(&self, p: V) -> bool {
-        self.sides.iter().all(|(n, reach)| dot(*n, p) <= *reach)
-            && self.scoops.iter().all(|(c, r)| length(sub(p, *c)) >= *r)
+        (0..3).all(|i| p[i].abs() <= self.half[i])
     }
 
     fn meet(&self, from: V, way: V) -> Option<(f64, V)> {
         let mut places: Vec<(f64, V)> = Vec::new();
-        for (n, reach) in &self.sides {
-            places.push(((reach - dot(*n, from)) / dot(*n, way), *n));
-        }
-        for (c, r) in &self.scoops {
-            for t in ball(*c, *r, from, way).into_iter().flatten() {
-                let p = add(from, scale(way, t));
-                places.push((t, scale(sub(*c, p), 1.0 / r)));
-            }
+        for i in 0..6 {
+            let sign = if i % 2 == 1 { 1.0 } else { -1.0 };
+            let mut normal = [0.0; 3];
+            normal[i / 2] = sign;
+            places.push(((sign * self.half[i / 2] - from[i / 2]) / way[i / 2], normal));
         }
         places.retain(|(t, _)| t.is_finite() && *t > 0.0);
         places.sort_by(|a, b| a.0.total_cmp(&b.0));

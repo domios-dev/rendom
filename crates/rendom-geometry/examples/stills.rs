@@ -14,6 +14,8 @@ use rendom_motion::{Motion, Node, Value};
 use rendom_output::{PngWriteOptions, write_png};
 use rendom_scene::{Build, Scene, state_at};
 use rendom_shader::{Compiler, ShaderSource};
+use rendom_shading::params::ParamSet;
+use rendom_shading::{Look, Stone};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
@@ -22,6 +24,7 @@ const HELP: &str = "stills SCENE [options]
     first     tests/fixtures/first, the scene all crates share
     twin      one box as piece (left) and as field (right), parallel rays
     four      shadows and reflections between pieces and field, all four ways
+    tower     films/tower: 3,141 stones, core and rock, seen by the camera of its table (frame 112)
     many      towers of flying stones around a rock
   --boxes N       stones of 'many' (3000)
   --samples N     time samples for each frame (16)
@@ -29,7 +32,7 @@ const HELP: &str = "stills SCENE [options]
   --frames N      frames to draw, one after the other; the last one is written (1)
   --step N        ticks from one frame to the next (2000)
   --pile          'many': 90 of 100 stones lie from the start, one in 500 lands in every frame
-  --sharp         no bevels and no chips
+  --sharp         plain boxes, without the relief of slate
   --bounces N     reflections (first, twin, four: 2, many: 1)
   --size WxH      (1080x1920)
   --near          look at the stones from close by
@@ -161,7 +164,7 @@ struct Object {
     id: ObjectId,
     table: Table,
     graph: rendom_motion::Graph,
-    cut: Cut,
+    stone: Option<Stone>,
 }
 
 type CameraAt = Box<dyn Fn(Tick) -> Any<rendom_core::Camera>>;
@@ -203,7 +206,7 @@ fn fixed(pos: Vec3, target: Vec3, vfov: f32) -> CameraAt {
     })
 }
 
-fn stones(id: u32, list: &[(Vec3, Vec3, Turn)], cut: Cut) -> Object {
+fn stones(id: u32, list: &[(Vec3, Vec3, Turn)], cut: Option<Stone>) -> Object {
     Object {
         id: ObjectId(id),
         table: Table::default()
@@ -221,7 +224,7 @@ fn stones(id: u32, list: &[(Vec3, Vec3, Turn)], cut: Cut) -> Object {
                 Column::Turn(list.iter().map(|s| s.2).collect()),
             ),
         graph: rendom_motion::Graph::default(),
-        cut,
+        stone: cut,
     }
 }
 
@@ -238,7 +241,7 @@ fn floor(id: u32) -> Plane {
     )
 }
 
-fn first(a: &Args, cut: Cut) -> Any<Stage> {
+fn first(a: &Args, cut: Option<Stone>) -> Any<Stage> {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/first");
     let text = std::fs::read_to_string(folder.join("scene.json"))?;
     let scene = Scene::read("scene.json", &text)?;
@@ -271,7 +274,7 @@ fn first(a: &Args, cut: Cut) -> Any<Stage> {
                         id: object.id(),
                         table,
                         graph: graph.clone(),
-                        cut,
+                        stone: cut,
                     });
                 }
                 paints.push(grey(0.0));
@@ -311,7 +314,7 @@ fn twin() -> Stage {
         objects: vec![stones(
             1,
             &[([-1.0, 0.0, 0.45], [0.8, 0.6, 0.9], yaw(0.6))],
-            Cut::SHARP,
+            None,
         )],
         planes: vec![floor(5)],
         field: Some(Field::new(shader("twin"))),
@@ -331,7 +334,7 @@ fn twin() -> Stage {
     }
 }
 
-fn four(cut: Cut) -> Stage {
+fn four(cut: Option<Stone>) -> Stage {
     let mut wall = Vec::new();
     for course in 0..5 {
         for i in 0..5 {
@@ -387,7 +390,7 @@ fn four(cut: Cut) -> Stage {
 }
 
 /// Round towers of 3,000 stones on and around a rock, built stone by stone from far away.
-fn many(a: &Args, cut: Cut) -> Stage {
+fn many(a: &Args, cut: Option<Stone>) -> Stage {
     let towers = a.boxes.div_ceil(3000);
     let mut rows: Vec<(i32, usize)> = Vec::with_capacity(a.boxes);
     let roll = |i: usize, n: u32| unit(of_element(i as u32, n));
@@ -477,7 +480,7 @@ fn many(a: &Args, cut: Cut) -> Stage {
             id: ObjectId(1),
             table,
             graph,
-            cut,
+            stone: cut,
         }],
         planes: vec![floor(5)],
         field: Some(Field::new(shader("rock"))),
@@ -495,6 +498,128 @@ fn many(a: &Args, cut: Cut) -> Stage {
         frame: a.frame.unwrap_or(48),
         bounces: 1,
     }
+}
+
+/// The proof tower from its tables.
+fn tower(a: &Args, cut: Option<Stone>) -> Any<Stage> {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../films/tower");
+    // the numbers of a table by the names of its columns; words become NaN
+    let table = |name: &str| -> Any<Vec<std::collections::HashMap<String, f64>>> {
+        let text = std::fs::read_to_string(folder.join(name))?;
+        let mut lines = text.lines();
+        let names: Vec<&str> = lines.next().ok_or("an empty table")?.split(',').collect();
+        let row = |line: &str| {
+            let values = line.split(',').map(|v| v.parse().unwrap_or(f64::NAN));
+            names.iter().map(|n| n.to_string()).zip(values).collect()
+        };
+        Ok(lines.map(row).collect())
+    };
+    let mut rows = table("stones.csv")?;
+    rows.sort_by(|a, b| {
+        a["arrive_s"]
+            .total_cmp(&b["arrive_s"])
+            .then(a["id"].total_cmp(&b["id"]))
+    });
+    let vec3 =
+        |names: [&str; 3]| Column::Vec3(rows.iter().map(|r| names.map(|n| r[n] as f32)).collect());
+    let words = |name: &str| Column::U32(rows.iter().map(|r| r[name] as u32).collect());
+    let turn = |r: &std::collections::HashMap<String, f64>| {
+        let t = ["rot_x", "rot_y", "rot_z", "rot_w"].map(|n| r[n]);
+        let length = t.iter().map(|x| x * x).sum::<f64>().sqrt();
+        t.map(|x| (x / length) as f32)
+    };
+    let stones = Table::default()
+        .with("id", words("id"))
+        .with("seed", words("seed"))
+        .with("rest_place", vec3(["rest_x", "rest_y", "rest_z"]))
+        .with("rest_turn", Column::Turn(rows.iter().map(turn).collect()))
+        .with("full_size", vec3(["size_x", "size_y", "size_z"]))
+        .with("anchor_place", vec3(["anchor_x", "anchor_y", "anchor_z"]))
+        .with("start_place", vec3(["start_x", "start_y", "start_z"]))
+        .with("spin", vec3(["spin_x", "spin_y", "spin_z"]))
+        .with(
+            "lift",
+            Column::F32(rows.iter().map(|r| r["arc_lift_m"] as f32).collect()),
+        )
+        .with(
+            "arrive",
+            Column::I32(
+                rows.iter()
+                    .map(|r| (r["arrive_s"] * 48_000.0).round() as i32)
+                    .collect(),
+            ),
+        );
+    let views: Vec<rendom_core::Camera> = table("camera.csv")?
+        .iter()
+        .map(|r| rendom_core::Camera {
+            pos: ["pos_x", "pos_y", "pos_z"].map(|n| r[n] as f32),
+            target: ["target_x", "target_y", "target_z"].map(|n| r[n] as f32),
+            vfov: r["vfov_deg"] as f32,
+            focus: 1.0,
+            aperture: 0.0,
+            shift: [0.0; 2],
+        })
+        .collect();
+    let near = a.near;
+    let camera: CameraAt = Box::new(move |tick| {
+        let at = (tick.0 as f64 / 2000.0).clamp(0.0, (views.len() - 1) as f64);
+        let (one, two) = (
+            views[at as usize],
+            views[(at as usize + 1).min(views.len() - 1)],
+        );
+        let part = at.fract() as f32;
+        let mix = |a, b| rendom_core::math::mix(a, b, part);
+        let mut camera = one;
+        camera.pos = mix(one.pos, two.pos);
+        camera.target = mix(one.target, two.target);
+        if near {
+            // beside the wall, 9 m away
+            camera.pos = [16.5, -10.0, 8.0];
+            camera.target = [14.3, -1.0, 7.0];
+        }
+        Ok(camera)
+    });
+    let name = |text: &str| Name::new(text).expect("a name");
+    let fly = Node {
+        name: name("fly"),
+        operator: name("arrival"),
+        inputs: vec![],
+        set: [
+            (name("land"), Value::Time(When::tick(Tick(0)))),
+            (name("flight"), Value::Number(0.62)),
+            (name("power"), Value::Number(2.2)),
+        ]
+        .into(),
+    };
+    Ok(Stage {
+        objects: vec![Object {
+            id: ObjectId(1),
+            table: stones,
+            graph: rendom_motion::Graph { nodes: vec![fly] },
+            stone: cut,
+        }],
+        planes: vec![Plane::new(
+            ObjectId(5),
+            [0.0, 0.0, -13.1],
+            yaw(0.0),
+            [2000.0, 2000.0, 0.2],
+        )],
+        field: Some(Field::new(shader("tower"))),
+        field_box: [[-3.0, -13.0, -22.0], [31.0, 21.0, 51.0]],
+        strikes: Strikes::default(),
+        camera,
+        parallel: None,
+        sun: normalize([-0.55, -0.62, 0.5]),
+        paints: vec![
+            paint(ObjectId(1), [0.32, 0.36, 0.42], 0.0, 0.0),
+            paint(ObjectId(77), [0.16, 0.17, 0.19], 0.0, 0.0),
+            paint(ObjectId(76), [0.05, 0.05, 0.05], 0.0, 0.0),
+            paint(ObjectId(5), [0.02, 0.03, 0.04], 0.0, 0.6),
+        ],
+        shutter: 1000,
+        frame: a.frame.unwrap_or(112),
+        bounces: 1,
+    })
 }
 
 /// Median and 95th percentile.
@@ -536,7 +661,10 @@ impl<'a> Player<'a> {
         let pieces = rest.iter().zip(&stage.objects);
         let world = World {
             pieces: pieces
-                .map(|(rest, o)| Pieces { rest, cut: o.cut })
+                .map(|(rest, o)| Pieces {
+                    rest,
+                    stone: o.stone,
+                })
                 .collect(),
             planes: stage.planes.clone(),
             field: stage.field.clone(),
@@ -621,6 +749,7 @@ impl<'a> Player<'a> {
                 tick,
                 frame: n,
                 field: stage.field_box,
+                pixel: stage.parallel.map_or(camera.pixel_size(1.0, h), |_| 0.0),
             };
             now.sample(&mut g, Some(places), moment)?;
             let [mut right, middle, mut up] = camera.frame(w as f32 / h as f32);
@@ -687,6 +816,7 @@ impl<'a> Player<'a> {
                 g.pass("ask", &self.ours[1])
                     .constants("params", &params)
                     .read("hits", hits)
+                    .read("rays", rays)
                     .write("questions", questions)
                     .threads(threads);
                 let free = g.temp_buffer("free", 4 * pixels);
@@ -788,12 +918,13 @@ fn write(
 }
 
 fn run(a: &Args) -> Any<()> {
-    let cut = if a.sharp { Cut::SHARP } else { Cut::STONE };
+    let cut = (!a.sharp).then(|| Look::defaults().slate);
     let stage = match a.scene.as_str() {
         "first" => first(a, cut)?,
         "twin" => twin(),
         "four" => four(cut),
         "many" => many(a, cut),
+        "tower" => tower(a, cut)?,
         other => return Err(format!("no scene {other}\n{HELP}").into()),
     };
     let gpu = Device::new(DeviceOptions {

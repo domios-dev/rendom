@@ -6,7 +6,7 @@ public struct RowRange
     public uint start;      // rows in all ranges before this one
     public uint first_row;
     public uint rows;
-    public uint cut;        // number of the object's cut
+    public uint object;     // number of the object in the world
 };
 
 // The last range whose `start` (or, by row, whose `first_row`) is not above `value`.
