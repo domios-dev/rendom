@@ -14,7 +14,7 @@ pub mod shaders;
 pub mod simple;
 
 pub use frame::{Drawn, Renderer, Started};
-pub use identity::FrameInputs;
+pub use identity::{ENGINE, FrameInputs};
 pub use parts::{Film, Parts};
 pub use picture::for_file;
 pub use quality::{FileFormat, Quality};

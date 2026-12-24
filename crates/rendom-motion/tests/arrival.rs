@@ -149,7 +149,7 @@ fn a_graph_is_text_and_its_mistakes_are_all_named() {
     assert_eq!(serde_json::from_str::<Graph>(&text).unwrap(), graph());
     assert!(graph().check(&[arrival::operator()], &table()).is_empty());
     let bad: Graph = serde_json::from_str(
-        r#"[{"name": "a", "operator": "arrival", "inputs": ["b"], "set": {"land": "x", "flight": 1.0, "speed": 2.0}},
+        r#"[{"name": "a", "operator": "arrival", "inputs": ["b"], "set": {"flight": 1.0, "speed": 2.0}},
             {"name": "a", "operator": "swirl"}]"#,
     )
     .unwrap();

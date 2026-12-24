@@ -6,6 +6,7 @@ use rendom_core::{Camera, Error, Failure, FilmTime, Name, Tick};
 use rendom_motion::Value;
 use rendom_motion::evaluate::engine_operators;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 fn refused(code: &str, message: String, next: &str) -> Error {
     Error::new(Failure::Refused, code, message, next)
@@ -21,10 +22,69 @@ fn unknown<'a>(what: &str, name: &Name, known: impl Iterator<Item = &'a Name>) -
     )
 }
 
+/// What keeps a path from being the same file on every system: scenes travel between them.
+pub(crate) fn path_fault(path: &str) -> Option<&'static str> {
+    if path.contains('\\') {
+        return Some("has a \\, which other systems do not take for a folder");
+    }
+    if path.starts_with('/') || path.contains(':') {
+        return Some("is not relative");
+    }
+    let wrong = |part: &str| part.trim().is_empty() || part == "." || part == "..";
+    path.split('/')
+        .any(wrong)
+        .then_some("has an empty part, a . or a ..")
+}
+
+/// How a file is really spelled, if that differs from `path`. Windows opens it all the same,
+/// other systems do not. `None` also if there is no such file: whoever reads it will say so.
+pub(crate) fn other_spelling(folder: &Path, path: &str) -> Option<String> {
+    let mut at = folder.to_path_buf();
+    let mut real = Vec::new();
+    for part in path.split('/') {
+        let entries = std::fs::read_dir(&at).ok()?;
+        let names: Vec<String> = entries
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .collect();
+        let exact = names.iter().find(|name| *name == part);
+        let near = || {
+            let same = |name: &&String| name.to_lowercase() == part.to_lowercase();
+            names.iter().find(same)
+        };
+        let name = exact.or_else(near)?;
+        at.push(name);
+        real.push(name.clone());
+    }
+    let real = real.join("/");
+    (real != path).then_some(real)
+}
+
+/// Every file a scene names itself, with its place in the text. Tables are read before.
+fn files(scene: &Scene) -> Vec<(String, &str)> {
+    let film = &scene.film;
+    let mut files = Vec::new();
+    for (key, file) in [
+        ("distance", &film.distance),
+        ("light", &film.light),
+        ("air", &film.air),
+    ] {
+        files.extend(file.iter().map(|file| (format!("/film/{key}"), file.as_str())));
+    }
+    for (i, operator) in film.operators.iter().enumerate() {
+        files.push((format!("/film/operators/{i}/file"), &operator.file));
+    }
+    for (name, look) in &scene.looks {
+        let file = look.surface.iter();
+        files.extend(file.map(|file| (format!("/looks/{name}/surface"), file.as_str())));
+    }
+    files
+}
+
 pub(crate) fn check_located(
     scene: &Scene,
     located: Option<(&str, &BTreeMap<String, u32>)>,
     table_sources: &BTreeMap<usize, String>,
+    folder: Option<&Path>,
 ) -> Vec<Error> {
     let locate = |err: Error, path: &str, fallback_path: &str| -> Error {
         if let Some((file, lines)) = located {
@@ -61,6 +121,25 @@ pub(crate) fn check_located(
             "/frame",
             "",
         ));
+    }
+
+    for (place, path) in files(scene) {
+        let spelled = || other_spelling(folder?, path);
+        let (what, next) = match path_fault(path) {
+            Some(fault) => (
+                fault.to_owned(),
+                "write it relative to the scene file, with /: shaders/field.slang".to_owned(),
+            ),
+            None => match spelled() {
+                Some(real) => (
+                    "is spelled in another way on the disk".to_owned(),
+                    format!("write \"{real}\""),
+                ),
+                None => continue,
+            },
+        };
+        let message = format!("the path \"{path}\" {what}");
+        errors.push(locate(refused("scene.path", message, &next), &place, "/film"));
     }
 
     let mut names = BTreeSet::new();
@@ -473,6 +552,8 @@ pub(crate) fn check_time(scene: &Scene, time: &FilmTime) -> Vec<Error> {
             }
         }
     }
+    let mut operators = engine_operators();
+    operators.extend(scene.film.operators.iter().cloned());
     for object in &scene.objects {
         let ops = match &object.build {
             Build::Solid { operators, .. }
@@ -481,8 +562,11 @@ pub(crate) fn check_time(scene: &Scene, time: &FilmTime) -> Vec<Error> {
             Build::Plane | Build::Field => continue,
         };
         for node in ops {
-            for value in node.set.values() {
-                if let Value::Time(when) = value
+            let operator = operators.iter().find(|o| o.name == node.operator);
+            for (name, value) in &node.set {
+                // A text may also be a word of a knob: "axis": "x".
+                if operator.is_some_and(|operator| operator.is_time(name))
+                    && let Value::Time(when) = value
                     && let Err(err) = when.resolve(&time.strikes)
                 {
                     errors.push(err);

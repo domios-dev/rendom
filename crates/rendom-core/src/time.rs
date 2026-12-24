@@ -204,14 +204,23 @@ impl When {
         let tick = start.0.checked_add(self.plus.0);
         let small = tick.filter(|tick| i32::try_from(*tick).is_ok());
         small.map(Tick).ok_or_else(|| {
-            let written = serde_json::to_string(self).unwrap_or_default();
             Error::new(
                 Failure::Refused,
                 "clock.outside",
-                format!("{written} is more than twelve hours from the start of the film"),
+                format!("{self} is more than twelve hours from the start of the film"),
                 "write an earlier time; rendom clock show lists the strikes",
             )
         })
+    }
+}
+
+impl std::fmt::Display for When {
+    /// As it is written in a scene.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match Written::from(self.clone()) {
+            Written::Seconds(seconds) => write!(f, "{seconds}"),
+            Written::Strike(text) => f.write_str(&text),
+        }
     }
 }
 

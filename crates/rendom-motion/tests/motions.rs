@@ -225,7 +225,7 @@ fn growing_moves_one_face_only_and_ends_at_the_full_size() {
         .collect();
     table = table.with("anchor_place", Column::Vec3(anchors));
     let grow = graph(
-        r#"[{"name": "in", "operator": "grow", "set": {"land": "tower.hit", "flight": 5, "power": 1, "axis": 1}}]"#,
+        r#"[{"name": "in", "operator": "grow", "set": {"land": "tower.hit", "flight": 5, "power": 1, "axis": "y"}}]"#,
     );
     let rest = table.pieces(object()).unwrap();
     let arrive = table.i32s("arrive").unwrap();
@@ -425,7 +425,7 @@ fn mistakes_in_a_graph_are_named() {
             "operator.parameter",
         ),
         (
-            r#"[{"name": "a", "operator": "grow", "set": {"land": 1, "flight": 1, "power": 1, "axis": 3}}]"#,
+            r#"[{"name": "a", "operator": "grow", "set": {"land": 1, "flight": 1, "power": 1, "axis": "w"}}]"#,
             "operator.parameter",
         ),
         (
@@ -462,6 +462,110 @@ fn mistakes_in_a_graph_are_named() {
     for (name, graph) in graphs().iter().skip(1).filter(|(name, _)| *name != "noise") {
         let error = landed_rows(&bare, graph, &strikes(), Tick(0)).unwrap_err();
         assert_eq!(error.code, "operator.missing_attribute", "{name}");
+    }
+}
+
+#[test]
+fn every_parameter_of_the_engine_has_a_knob_and_a_missing_one_takes_its_default() {
+    let table = pieces(30);
+    let operators = engine_operators();
+    for operator in &operators {
+        assert_eq!(operator.check(), [], "{}", operator.name);
+        let mut knobs: Vec<_> = operator.knobs.iter().map(|knob| &*knob.name).collect();
+        knobs.sort();
+        let parameters: Vec<_> = operator.parameters.keys().map(|n| n.as_str()).collect();
+        assert_eq!(knobs, parameters, "{}", operator.name);
+        // Only a moment of the film has no default: none fits all films.
+        for knob in &operator.knobs {
+            let time = operator.is_time(&knob.name.to_string().try_into().unwrap());
+            assert_eq!(knob.default.is_none(), time, "{}", knob.name);
+        }
+        // With nothing but its moment it moves as with all defaults written out.
+        let node = |set: String| {
+            graph(&format!(
+                r#"[{{"name": "a", "operator": "{}", "set": {{{set}}}}}]"#,
+                operator.name
+            ))
+        };
+        let value = |knob: &rendom_core::Knob| match &knob.default {
+            None => "\"tower.hit\"".to_owned(),
+            Some(value) => serde_json::to_string(value).unwrap(),
+        };
+        let set = |all: bool| {
+            let knobs = operator.knobs.iter();
+            let knobs = knobs.filter(|knob| all || knob.default.is_none());
+            let set: Vec<_> = knobs
+                .map(|knob| format!("\"{}\": {}", knob.name, value(knob)))
+                .collect();
+            set.join(", ")
+        };
+        let (short, long) = (node(set(false)), node(set(true)));
+        assert_eq!(short.check(&operators, &table), [], "{}", operator.name);
+        for tick in [HIT - 9_000, HIT + 9_000] {
+            assert_eq!(at(&table, &short, tick), at(&table, &long, tick));
+        }
+    }
+    let wrong = |text: &str| {
+        let errors = graph(text).check(&operators, &table);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        errors.into_iter().next().unwrap()
+    };
+    let error = wrong(r#"[{"name": "in", "operator": "grow", "set": {"land": 1, "axis": 1}}]"#);
+    assert_eq!(
+        error.message,
+        "node \"in\": \"axis\" is 1, allowed is x, y or z"
+    );
+    let error =
+        wrong(r#"[{"name": "home", "operator": "strike", "set": {"land": 1, "flight": 900}}]"#);
+    assert!(
+        error.message.contains("allowed is 0.02 to 600 s"),
+        "{error}"
+    );
+    assert!(error.next.contains("left out it is 0.4"), "{}", error.next);
+    let error =
+        wrong(r#"[{"name": "home", "operator": "strike", "set": {"land": 1, "fligt": 1}}]"#);
+    assert!(
+        error.message.contains("it has: flight, land, power"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_film_may_declare_knobs_for_its_own_operator() {
+    let table = pieces(3);
+    let declare = |knobs: &str| -> Operator {
+        serde_json::from_str(&format!(
+            r#"{{"name": "gust", "about": "pushes", "file": "gust.slang",
+               "reads": [{{"name": "place", "kind": "vec3"}}], "writes": [{{"name": "place", "kind": "vec3"}}],
+               "parameters": {{"push": "number", "way": "number"}}, "knobs": [{knobs}]}}"#
+        ))
+        .unwrap()
+    };
+    let push = r#"{"name": "push", "unit": "m", "range": [0, 2], "default": 0.5, "see": "how far it leans"}"#;
+    let way = r#"{"name": "way", "range": ["left", "right"], "default": "left", "see": "where it leans to"}"#;
+    let codes = |operator: &Operator, set: &str| -> Vec<String> {
+        let node = format!(r#"[{{"name": "a", "operator": "gust", "set": {set}}}]"#);
+        let errors = graph(&node).check(std::slice::from_ref(operator), &table);
+        errors.into_iter().map(|error| error.code).collect()
+    };
+    let both = declare(&format!("{push}, {way}"));
+    assert!(codes(&both, "{}").is_empty());
+    assert!(codes(&both, r#"{"way": "right", "push": 2}"#).is_empty());
+    assert_eq!(
+        codes(&both, r#"{"way": "up", "push": 3}"#),
+        ["operator.parameter"; 2]
+    );
+    // Without a knob a value must be given, as before.
+    let one = declare(push);
+    assert_eq!(codes(&one, "{}"), ["operator.parameter"]);
+    assert!(codes(&one, r#"{"way": 7}"#).is_empty());
+    for wrong in [
+        push.replace("0.5", "5"),
+        push.replace("push", "pull"),
+        push.replace("0.5", "[1, 1, 1]"),
+        format!("{push}, {push}"),
+    ] {
+        assert!(!declare(&wrong).check().is_empty(), "{wrong}");
     }
 }
 
