@@ -85,16 +85,25 @@ pub fn check_frame_image(
         match compute_frame_stats(image, FrameStatsConfig::default()) {
             Ok(stats) => {
                 if stats.max_channel_stddev < config.min_stddev {
+                    let near_black_hint = if stats.max_luma > 0.0 && stats.max_luma != stats.min_luma {
+                        "This frame has non-zero pixel contrast (max_luma > 0 and min_luma != max_luma), so it may be an intentionally near-black shot rather than an empty/blank render; compare max_luma against 0.0 or lower min_stddev if intended."
+                    } else {
+                        "All pixels are identical (min_luma == max_luma), indicating a completely flat or blank render rather than a subtle near-black shot."
+                    };
                     findings.push(CheckFinding {
                         check: "frame_integrity".to_string(),
                         code: "check.frame_single_color".to_string(),
                         frame_index,
                         tick,
                         message: format!(
-                            "frame appears single-colour/flat: max channel stddev {:.6} < limit {:.6}",
-                            stats.max_channel_stddev, config.min_stddev
+                            "frame appears single-colour/flat: max channel stddev {:.6} < limit {:.6} (mean={:.5}, min_luma={:.5}, max_luma={:.5}). {near_black_hint}",
+                            stats.max_channel_stddev,
+                            config.min_stddev,
+                            stats.mean_brightness,
+                            stats.min_luma,
+                            stats.max_luma,
                         ),
-                        next_step: "Check camera placement, shader output, and render context; re-render the frame.".to_string(),
+                        next_step: "Check camera placement, shader output, and render context; if this is an intentional near-black frame (max_luma > 0), confirm visually or lower IntegrityConfig::min_stddev.".to_string(),
                         measured: Some(stats.max_channel_stddev),
                         limit: Some(config.min_stddev),
                     });

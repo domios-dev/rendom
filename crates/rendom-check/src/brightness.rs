@@ -1,5 +1,5 @@
 use crate::{CheckFinding, CheckResult, FrameStatsConfig, Verdict, compute_frame_stats};
-use rendom_image::{Image, TICKS_PER_SECOND};
+use rendom_image::Image;
 use serde::{Deserialize, Serialize};
 
 /// One frame's average brightness at its exact RENDOM tick (`48_000` ticks/second).
@@ -11,42 +11,61 @@ pub struct BrightnessSample {
 }
 
 /// Configuration for [`check_brightness_jumps`].
+///
+/// By default (`adaptive = true`), each step `|b[i] - b[i-1]|` is judged against the local
+/// median step of the surrounding non-strike transitions multiplied by `relative_multiplier`,
+/// clamped below by `min_step_floor` so dark films are judged at their own scale rather than
+/// by a fixed bright-film threshold. When fewer than `min_window_samples` surrounding steps
+/// exist (e.g. a 2-frame sequence), `fallback_max_step_delta` is used.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct BrightnessJumpConfig {
-    /// Maximum permitted absolute brightness step `|b[i] - b[i-1]|` between consecutive frames
-    /// in `[0.0, 1.0]` scale (default `0.08`).
-    pub max_step_delta: f64,
-    /// Tolerance in whole ticks around each listed strike/cut tick (default `1_000` ticks = half a frame at 24 fps).
-    pub event_tolerance_ticks: i64,
+    /// If `true` (default), adapt the per-step limit to the local typical step of surrounding frames.
+    pub adaptive: bool,
+    /// Small absolute floor for the adaptive limit (default `0.010`, ~2.55/255).
+    pub min_step_floor: f64,
+    /// Multiplier on the local median surrounding step (default `8.0`).
+    pub relative_multiplier: f64,
+    /// Half-width (in transitions) of the rolling window around each transition (default `12`).
+    pub rolling_window_radius: usize,
+    /// Minimum surrounding non-strike transitions required before using the adaptive limit (default `3`).
+    pub min_window_samples: usize,
+    /// Fallback fixed limit used when `adaptive == false` or on very short sequences (default `0.08`).
+    pub fallback_max_step_delta: f64,
 }
 
 impl Default for BrightnessJumpConfig {
     fn default() -> Self {
         Self {
-            max_step_delta: 0.08,
-            event_tolerance_ticks: 1_000,
+            adaptive: true,
+            min_step_floor: 0.010,
+            relative_multiplier: 8.0,
+            rolling_window_radius: 12,
+            min_window_samples: 3,
+            fallback_max_step_delta: 0.08,
         }
     }
 }
 
 impl BrightnessJumpConfig {
-    /// Builds a config whose event tolerance is half of one frame period for `frame_rate = (num, den)`.
-    pub fn for_frame_rate(max_step_delta: f64, frame_rate: (u32, u32)) -> Self {
-        let tol = if frame_rate.0 > 0 && frame_rate.1 > 0 {
-            let ticks_per_frame =
-                ((TICKS_PER_SECOND as i128 * frame_rate.1 as i128) / frame_rate.0 as i128) as i64;
-            (ticks_per_frame / 2).max(1)
-        } else {
-            1_000
-        };
+    /// Builds an adaptive configuration with a custom fallback limit for short sequences.
+    pub fn for_frame_rate(fallback_max_step_delta: f64, _frame_rate: (u32, u32)) -> Self {
         Self {
-            max_step_delta,
-            event_tolerance_ticks: tol,
+            fallback_max_step_delta,
+            ..Self::default()
+        }
+    }
+
+    /// Builds a fixed-threshold (non-adaptive) configuration.
+    pub fn fixed(max_step_delta: f64) -> Self {
+        Self {
+            adaptive: false,
+            fallback_max_step_delta: max_step_delta,
+            ..Self::default()
         }
     }
 }
 
-/// One detected brightness transition exceeding `max_step_delta`.
+/// One detected brightness transition exceeding its limit.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct BrightnessJumpRecord {
     pub from_frame: u32,
@@ -54,6 +73,8 @@ pub struct BrightnessJumpRecord {
     pub from_tick: i64,
     pub to_tick: i64,
     pub delta: f64,
+    pub limit: f64,
+    pub local_typical_step: Option<f64>,
     pub suppressed_by_tick: Option<i64>,
 }
 
@@ -66,59 +87,116 @@ pub struct BrightnessJumpMetrics {
     pub suppressed_jumps: Vec<BrightnessJumpRecord>,
 }
 
-/// Checks consecutive brightness samples for sudden jumps, ignoring transitions at listed
+/// Checks consecutive brightness samples for sudden jumps, ignoring transitions into listed
 /// strike/cut `allowed_event_ticks` (plain `i64` ticks, 48,000 per second).
+///
+/// Strike rule: an event tick `ev` belongs strictly to the **first frame at or after `ev`**,
+/// allowing only the jump **into** that frame (`prev.tick < ev && ev <= curr.tick`).
+/// A jump right after that frame is never suppressed, so post-strike flickers are still caught.
 pub fn check_brightness_jumps(
     samples: &[BrightnessSample],
     allowed_event_ticks: &[i64],
     config: BrightnessJumpConfig,
 ) -> CheckResult<BrightnessJumpMetrics> {
+    if samples.len() < 2 {
+        return CheckResult {
+            check: "brightness_jump".to_string(),
+            verdict: Verdict::Pass,
+            metrics: BrightnessJumpMetrics {
+                frames_checked: samples.len(),
+                max_unallowed_delta: 0.0,
+                reported_jumps: Vec::new(),
+                suppressed_jumps: Vec::new(),
+            },
+            findings: Vec::new(),
+        };
+    }
+
+    let trans_count = samples.len() - 1;
+    let mut deltas = Vec::with_capacity(trans_count);
+    let mut matched_events: Vec<Option<i64>> = Vec::with_capacity(trans_count);
+
+    for k in 0..trans_count {
+        let prev = samples[k];
+        let curr = samples[k + 1];
+        deltas.push((curr.mean_brightness - prev.mean_brightness).abs());
+        // An event belongs strictly to the first frame at or after its tick:
+        // allow the jump ONLY into `curr` (i.e. `prev.tick < ev && ev <= curr.tick`).
+        let matched = allowed_event_ticks
+            .iter()
+            .copied()
+            .find(|&ev| prev.tick < ev && ev <= curr.tick);
+        matched_events.push(matched);
+    }
+
     let mut reported_jumps = Vec::new();
     let mut suppressed_jumps = Vec::new();
     let mut findings = Vec::new();
     let mut max_unallowed_delta = 0.0f64;
 
-    let find_matching_event = |from_tick: i64, to_tick: i64| -> Option<i64> {
-        allowed_event_ticks.iter().copied().find(|&ev| {
-            (ev - to_tick).abs() <= config.event_tolerance_ticks
-                || (ev - from_tick).abs() <= config.event_tolerance_ticks
-        })
-    };
+    for k in 0..trans_count {
+        let prev = samples[k];
+        let curr = samples[k + 1];
+        let delta = deltas[k];
+        let matched = matched_events[k];
 
-    for pair in samples.windows(2) {
-        let prev = pair[0];
-        let curr = pair[1];
-        let delta = (curr.mean_brightness - prev.mean_brightness).abs();
-        let matched = find_matching_event(prev.tick, curr.tick);
+        let (limit, local_typical) = if config.adaptive {
+            let lo = k.saturating_sub(config.rolling_window_radius);
+            let hi = (k + config.rolling_window_radius + 1).min(trans_count);
+            let mut neigh: Vec<f64> = Vec::with_capacity(hi - lo);
+            for j in lo..hi {
+                if j == k || matched_events[j].is_some() {
+                    continue;
+                }
+                neigh.push(deltas[j]);
+            }
+            if neigh.len() >= config.min_window_samples {
+                let med = median_in_place(&mut neigh);
+                let lim = config
+                    .min_step_floor
+                    .max(med * config.relative_multiplier);
+                (lim, Some(med))
+            } else {
+                (config.fallback_max_step_delta, None)
+            }
+        } else {
+            (config.fallback_max_step_delta, None)
+        };
 
         if matched.is_none() && delta > max_unallowed_delta {
             max_unallowed_delta = delta;
         }
 
-        if delta > config.max_step_delta {
+        if delta > limit {
             let record = BrightnessJumpRecord {
                 from_frame: prev.frame_index,
                 to_frame: curr.frame_index,
                 from_tick: prev.tick,
                 to_tick: curr.tick,
                 delta,
+                limit,
+                local_typical_step: local_typical,
                 suppressed_by_tick: matched,
             };
             if matched.is_some() {
                 suppressed_jumps.push(record);
             } else {
+                let baseline_note = match local_typical {
+                    Some(med) => format!(" (local typical step {med:.5}, adaptive limit {limit:.5})"),
+                    None => format!(" (limit {limit:.5})"),
+                };
                 findings.push(CheckFinding {
                     check: "brightness_jump".to_string(),
                     code: "check.brightness_jump".to_string(),
                     frame_index: Some(curr.frame_index),
                     tick: Some(curr.tick),
                     message: format!(
-                        "brightness jumped by {:.5} from frame {} (tick {}) to frame {} (tick {}), limit {:.5}",
-                        delta, prev.frame_index, prev.tick, curr.frame_index, curr.tick, config.max_step_delta
+                        "brightness jumped by {:.5} from frame {} (tick {}) to frame {} (tick {}){baseline_note}",
+                        delta, prev.frame_index, prev.tick, curr.frame_index, curr.tick
                     ),
                     next_step: "Inspect lighting/exposure continuity or add an intentional strike/cut tick to allowed_event_ticks.".to_string(),
                     measured: Some(delta),
-                    limit: Some(config.max_step_delta),
+                    limit: Some(limit),
                 });
                 reported_jumps.push(record);
             }
@@ -160,4 +238,14 @@ pub fn check_images_brightness_jumps(
         });
     }
     Ok(check_brightness_jumps(&samples, allowed_event_ticks, config))
+}
+
+fn median_in_place(values: &mut [f64]) -> f64 {
+    values.sort_by(|a, b| a.total_cmp(b));
+    let n = values.len();
+    if n % 2 == 0 {
+        0.5 * (values[n / 2 - 1] + values[n / 2])
+    } else {
+        values[n / 2]
+    }
 }
