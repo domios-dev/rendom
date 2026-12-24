@@ -6,6 +6,7 @@
 pub mod error;
 pub mod frame;
 pub mod identity;
+pub mod memory;
 pub mod parts;
 pub mod picture;
 pub mod points;

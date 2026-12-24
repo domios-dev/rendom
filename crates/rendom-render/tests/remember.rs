@@ -1,0 +1,166 @@
+//! The memory of resting light: with it and without it every frame is the same to the bit.
+
+use rendom_core::FilmTime;
+use rendom_gpu::{Device, DeviceOptions};
+use rendom_render::{Drawn, Film, Quality, Renderer};
+use rendom_scene::Scene;
+use serde_json::{Value, json};
+use std::path::Path;
+use std::sync::{LazyLock, Mutex, MutexGuard};
+
+static GPU: LazyLock<Mutex<Device>> = LazyLock::new(|| {
+    let options = DeviceOptions {
+        validation: true,
+        ..Default::default()
+    };
+    Mutex::new(Device::new(options).unwrap())
+});
+
+fn gpu() -> MutexGuard<'static, Device> {
+    GPU.lock().unwrap_or_else(|broken| broken.into_inner())
+}
+
+/// Everything at once: a lake with ripples, stones that land at second 1, a window that flares from 1.5 to 1.75, a
+/// spot with a beam, and fog that drifts. Two seconds of 24 frames.
+fn film() -> (Value, FilmTime) {
+    let stones = |x: f32| {
+        json!({"id": {"u32": [1, 2, 3]}, "seed": {"u32": [5, 6, 7]},
+            "rest_place": {"vec3": [[x, 0, -0.9], [x, 0, 0.1], [x, 0, 1.1]]},
+            "full_size": {"vec3": [[1.4, 1, 0.95], [1.4, 1, 0.95], [1.4, 1, 0.95]]},
+            "start_place": {"vec3": [[-5, 0, 4], [5, 0, 4], [0, -2, 6]]}, "spin": {"vec3": [[0, 0, 1], [0, 1, 0], [1, 0, 0]]},
+            "lift": {"f32": [1, 1, 1]}, "arrive": {"i32": [-9600, -4800, 0]}})
+    };
+    let fly = json!([{"name": "fly", "operator": "arrival", "set": {"land": "hit", "flight": 0.4, "power": 2}}]);
+    let scene = json!({"schema": "rendom.scene/1", "name": "t", "frame": [9, 16], "seed": 3,
+        "objects": [
+            {"name": "lake", "class": "lake", "size": [600, 600, 0.2], "at": [0, 0, -0.1], "look": "lake", "build": {"kind": "plane"}},
+            {"name": "old", "class": "wall", "size": [2, 1, 3], "at": [1, 0.5, 1.5], "look": "stone", "build": {"kind": "pieces", "table": stones(0.1)}},
+            {"name": "new", "class": "wall", "size": [2, 1, 3], "at": [-1, 0, 1.5], "look": "stone", "build": {"kind": "pieces", "table": stones(-0.2), "operators": fly}},
+            {"name": "window", "class": "window", "size": [0.5, 0.05, 0.8], "at": [0.1, -0.4, 1.4], "look": "pane"}],
+        "looks": {
+            "lake": {"kind": "material.water", "values": {"ripple_height": 0.002, "roughness": 0.03}},
+            "stone": {"kind": "material.slate", "values": {}},
+            "pane": {"kind": "material.pane", "values": {}},
+            "moon": {"kind": "light.key", "values": {"direction": [-0.6, -0.8, 0.7], "strength": 1}},
+            "lamp": {"kind": "light.spot", "values": {"place": [-3, -2, 5], "target": [0, 0, 1], "strength": 2, "angle": 40, "size": 0.05, "beam": 1}},
+            "night": {"kind": "light.sky", "values": {"fill": [0.02, 0.03, 0.05]}},
+            "fog": {"kind": "air.fog", "values": {"dense": 0.05, "height": 1, "patches": 1, "patch_size": 2, "haze": 0.002}}},
+        "tracks": {"pane.glow": [{"at": 0, "value": 1}, {"at": 1.5, "value": 1}, {"at": 1.6, "value": 5}, {"at": 1.75, "value": 2}]},
+        "shots": [{"name": "s", "from": 0, "to": 2, "shutter": 0.5,
+            "camera": [{"at": 0, "pos": [0, -9, 1.6], "target": [0, 0, 1.4], "vfov": 38, "focus": 9, "aperture": 0.02}]}]});
+    let time = json!({"rate": [24, 1], "end": 96000, "strikes": {"hit": 48000}});
+    let time = FilmTime::read("time.json", &time.to_string()).unwrap();
+    (scene, time)
+}
+
+fn quality() -> Quality {
+    Quality {
+        size: [180, 320],
+        samples: 5,
+        ..Quality::named("draft").unwrap()
+    }
+}
+
+fn bits(drawn: &Drawn) -> (Vec<u32>, Vec<u32>) {
+    let bits = |all: &[f32]| all.iter().map(|value| value.to_bits()).collect();
+    let linear = drawn.frame.color().unwrap().image().pixels();
+    (
+        bits(linear.as_f32().unwrap()),
+        bits(drawn.picture.pixels().as_f32().unwrap()),
+    )
+}
+
+type Bits = (Vec<u32>, Vec<u32>);
+
+/// The frames in this order, two under way at once as in a film. Gives each with the number of samples it has read.
+fn draw(scene: &Value, time: &FilmTime, most: u32, frames: &[u32]) -> Vec<(u32, Bits, u32)> {
+    let scene = Scene::read("scene.json", &scene.to_string()).unwrap();
+    let film = Film {
+        scene: &scene,
+        time,
+        folder: Path::new("."),
+    };
+    let quality = quality();
+    let mut renderer = Renderer::new(&gpu(), film, &quality).unwrap();
+    renderer.remember(most);
+    let mut done = Vec::new();
+    let mut before = None;
+    for frame in frames {
+        let started = (*frame, renderer.start(*frame).unwrap());
+        if let Some((frame, started)) = before.replace(started) {
+            let drawn = renderer.finish(started).unwrap();
+            done.push((frame, bits(&drawn), drawn.remembered.read));
+        }
+    }
+    let (frame, started) = before.unwrap();
+    let drawn = renderer.finish(started).unwrap();
+    done.push((frame, bits(&drawn), drawn.remembered.read));
+    done
+}
+
+#[test]
+fn a_frame_is_the_same_with_and_without_memory_in_any_order() {
+    let (scene, time) = film();
+    let frames: Vec<u32> = (0..48).collect();
+    let back: Vec<u32> = frames.iter().rev().copied().collect();
+    let without = draw(&scene, &time, 0, &frames);
+    assert!(without.iter().all(|frame| frame.2 == 0));
+    let with = draw(&scene, &time, u32::MAX, &frames);
+    for (a, b) in without.iter().zip(&with) {
+        assert!(a.1 == b.1, "frame {}, {} samples read", a.0, b.2);
+    }
+    // it does remember: from the landing to the flare, and after it
+    let read = |frame: usize| with[frame].2;
+    assert_eq!((read(26), read(35), read(46)), (4, 4, 4));
+    // and never while stones fly or the window flares
+    let moves = (11..24).chain(37..42);
+    assert_eq!(moves.map(read).sum::<u32>(), 0);
+    for frame in draw(&scene, &time, u32::MAX, &back) {
+        assert!(
+            frame.1 == without[frame.0 as usize].1,
+            "backwards, {}",
+            frame.0
+        );
+    }
+    // with too little room some samples are kept and the rest calculated
+    let little = draw(&scene, &time, 2, &[28, 29, 30]);
+    assert_eq!(little[2].2, 2);
+    for frame in little {
+        assert!(
+            frame.1 == without[frame.0 as usize].1,
+            "little room, {}",
+            frame.0
+        );
+    }
+    // alone
+    for frame in [29, 38, 47] {
+        assert!(draw(&scene, &time, u32::MAX, &[frame])[0].1 == without[frame as usize].1);
+    }
+}
+
+/// The picture of a memory must not be a picture without what moves: neighbours differ where water and fog run.
+#[test]
+fn water_and_fog_go_on() {
+    let (scene, time) = film();
+    let two = draw(&scene, &time, u32::MAX, &[28, 29, 30]);
+    assert_eq!(two[2].2, 4);
+    assert!(two[1].1.0 != two[2].1.0);
+}
+
+#[test]
+fn a_moving_camera_and_a_last_pass_keep_nothing() {
+    let (mut scene, time) = film();
+    scene["film"] = json!({"picture": "wash"});
+    let with = draw(&scene, &time, u32::MAX, &[28, 29, 30]);
+    assert_eq!(with[2].2, 0);
+    assert!(draw(&scene, &time, 0, &[30])[0].1 == with[2].1);
+    scene["film"] = json!({});
+    let mut late = scene["shots"][0]["camera"][0].clone();
+    (late["at"], late["pos"]) = (json!(1.9), json!([0.5, -9, 1.6]));
+    scene["shots"][0]["camera"]
+        .as_array_mut()
+        .unwrap()
+        .push(late);
+    // it stands still at its end, but the shot is not a still one
+    assert_eq!(draw(&scene, &time, u32::MAX, &[46, 47, 46])[2].2, 0);
+}

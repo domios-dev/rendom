@@ -9,8 +9,10 @@ StructuredBuffer<LookStage> stage;
 StructuredBuffer<Lamp> lamps;
 StructuredBuffer<Spot> spots;
 StructuredBuffer<uint> free;
+StructuredBuffer<Remembered> memory;
 RWStructuredBuffer<Path> paths;
 RWStructuredBuffer<float3> light;
+RWStructuredBuffer<float4> veil;        // the fog before the first thing: its light, and the share it lets through
 
 static const uint STEPS = 10;
 
@@ -55,12 +57,28 @@ void main(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= frame.size)) return;
     uint at = index_of(id.xy);
-    if (rays[at].farthest <= 0.0) return;
+    bool known = frame.bounce == 0 && frame.memory == MEMORY_READ && is_kept(memory[at]);
+    if (rays[at].farthest <= 0.0 && !known) return;
     Ray ray = rays[at];
     LookStage s = stage[0];
     Fog f = s.fog;
     Path path = paths[at];
-    float limit = hits[at].distance >= 0.0 ? min(hits[at].distance, f.far) : f.far;
+    // to the first thing; below 0: there is none
+    float thing;
+    bool beam_free = false;
+    if (known)
+    {
+        float far = memory[at].far;
+        beam_free = far >= 0.0;
+        thing = abs(far) >= SKY ? -1.0 : abs(far);
+    }
+    else
+    {
+        thing = hits[at].distance;
+        if (frame.place_beam != NONE) beam_free = free[at * frame.places + frame.place_beam] != 0;
+    }
+    float limit = thing >= 0.0 ? min(thing, f.far) : f.far;
+    running = frame.bounce > 0 && runs(path.soft);
 
     // the even part is exact; the patches need steps, and those lie where patches can be
     float low = 0.0, high = limit, top = fog_top(f);
@@ -76,8 +94,10 @@ void main(uint3 id : SV_DispatchThreadID)
     if (frame.place_beam != NONE)
     {
         which = spot_of(spots, even_here(id.xy, PAIR_FATE).y, weight);
-        if (which != NONE) beam = beam_point(spots[which], ray.from, ray.way, hits[at].distance >= 0.0 ? hits[at].distance : f.far, even_here(id.xy, PAIR_BEAM).x);
+        if (which != NONE) beam = beam_point(spots[which], ray.from, ray.way, thing >= 0.0 ? thing : f.far, even_here(id.xy, PAIR_BEAM).x);
     }
+    // the choice of the beam's point belongs to its shadow, which is kept; from here on the fog drifts
+    running = running || frame.bounce == 0;
     float jitter = even_here(id.xy, PAIR_CHOICE).y;
     float3 sum = float3(0.0);
     float taken = 0.0, before = 0.0, even_before = 0.0, beam_left = 1.0;
@@ -93,9 +113,9 @@ void main(uint3 id : SV_DispatchThreadID)
         float3 p = ray.from + ray.way * (before + jitter * wide);
         if (stepped && i >= 1 && i <= STEPS)
         {
-            depth = max(0.05 * depth, depth + fog_uneven(f, p, frame.time) * wide);
+            depth = max(0.05 * depth, depth + fog_uneven(f, p, time_here()) * wide);
 #if FILM_AIR
-            Air own = film_air(p, frame.moment);
+            Air own = film_air(p, moment_here());
             float more = max(own.density, 0.0) * wide;
             sum += exp(-taken - 0.5 * more) * wide * own.glow;
             depth += more;
@@ -108,18 +128,24 @@ void main(uint3 id : SV_DispatchThreadID)
         before = end;
         even_before = even;
     }
-    if (beam.chance > 0.0 && free[at * frame.places + frame.place_beam] != 0)
+    if (beam.chance > 0.0 && beam_free)
     {
         Spot spot = spots[which];
         float3 p = ray.from + ray.way * beam.t;
         sum += spot_light(spot, p) * (0.25 * spot.beam * weight * beam_left / beam.chance
-            * fog_density(f, p, frame.time) * fog_phase(f, dot(ray.way, normalize(spot.place - p))));
+            * fog_density(f, p, time_here()) * fog_phase(f, dot(ray.way, normalize(spot.place - p))));
     }
     if (f.halo > 0.0)
         for (uint i = 0; i < frame.lamps; i++) sum += halo(lamps[i], f, ray.from, ray.way, limit);
 
-    light[at] += path.carry * sum;
     float left = exp(-taken);
+    if (frame.bounce == 0)
+    {
+        // the pass `join` lays it before the light of the path
+        veil[at] = float4(sum, left);
+        return;
+    }
+    light[at] += path.carry * sum;
     path.carry *= left;
     path.shine *= left;
     paths[at] = path;

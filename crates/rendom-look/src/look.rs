@@ -62,6 +62,22 @@ pub struct Moment<'a> {
     pub size: [u32; 2],
 }
 
+/// Bytes a memory takes for each pixel of one sample: `Remembered` in slang/look.slang.
+pub const MEMORY_BYTES: u64 = 16;
+
+/// What a sample does with the light of a frame before it. The picture is the same to the bit in all three cases.
+/// Whoever says `Read` has proof that nothing the light depends on has changed since `Store`.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum Memory {
+    /// Everything is calculated and nothing kept.
+    #[default]
+    Off,
+    /// Everything is calculated; what does not run with the time is kept here.
+    Store(BufferId),
+    /// Only the rest is calculated. [`Seen::hits`] and [`Seen::share`] then hold the rest alone.
+    Read(BufferId),
+}
+
 /// What a sample leaves behind.
 #[derive(Clone, Copy)]
 pub struct Seen {
@@ -136,6 +152,10 @@ struct LookFrame {
     place_spot: u32,
     place_beam: u32,
     strongest: f32,
+    kept_frame: u32,
+    kept_time: f32,
+    kept_tick: i32,
+    memory: u32,
 }
 
 const NONE: u32 = u32::MAX;
@@ -245,6 +265,8 @@ struct OurKernels {
     /// Keeps the fog for a last pass of the film.
     fog: Option<Kernel>,
     light: Kernel,
+    /// Without and with keeping the light.
+    join: [Kernel; 2],
     add: Kernel,
     divide: Kernel,
     small: Kernel,
@@ -261,6 +283,28 @@ pub struct Look<'a> {
     families: BTreeMap<Name, Family>,
     film_looks: Vec<Name>,
     panes: Vec<Panes>,
+    /// No shader of the film asks for the time.
+    timeless: bool,
+}
+
+/// Does a film's shader give the same at every moment? Only a file that never touches its parameter `moment` and
+/// takes nothing from other files of the film is believed; `names` and the library of the engine know no time.
+fn is_timeless(text: &str) -> bool {
+    let ours = |line: &str| {
+        let what = line
+            .trim_start_matches("#include")
+            .trim_start_matches("import");
+        let what = what.trim().trim_matches([';', '"', '<', '>', ' ']);
+        what.starts_with("rendom/") || ["film", "hit", "piece", "names", "random"].contains(&what)
+    };
+    let mut lines = text.lines().map(str::trim_start);
+    let from_ours = lines.all(|line| {
+        let takes = line.starts_with("#include") || line.starts_with("import");
+        !takes || ours(line.split("//").next().unwrap_or(line))
+    });
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let count = |name: &str| text.split(|c| !word(c)).filter(|w| *w == name).count();
+    from_ours && count("moment") <= 1 && count("FilmMoment") <= 1
 }
 
 pub(crate) fn include(text: &Path) -> String {
@@ -450,6 +494,10 @@ impl<'a> Look<'a> {
                 None => None,
             },
             light: add(light)?,
+            join: [
+                add(source("join").define("STORE", 0))?,
+                add(source("join").define("STORE", 1))?,
+            ],
             add: add(source("add"))?,
             divide: add(finish("DIVIDE"))?,
             small: add(finish("SMALL"))?,
@@ -470,6 +518,15 @@ impl<'a> Look<'a> {
                 });
             }
         }
+        let looks = film.scene.looks.values();
+        let mut theirs = looks
+            .filter_map(|look| look.surface.as_ref())
+            .chain(&films.air)
+            .chain(&films.light);
+        let timeless = films.distance.is_none()
+            && theirs.all(|file| {
+                std::fs::read_to_string(film.folder.join(file)).is_ok_and(|t| is_timeless(&t))
+            });
         Ok(Self {
             film,
             ours,
@@ -477,7 +534,18 @@ impl<'a> Look<'a> {
             families,
             film_looks,
             panes,
+            timeless,
         })
+    }
+
+    /// Does the light of resting things repeat from frame to frame in this shot? It does when the camera stands still
+    /// in the whole shot and no shader of the film asks for the time. Then the noise on such things stands still as
+    /// well; it follows from the shot alone, so a frame drawn by itself has the same.
+    pub fn repeats(&self, state: &FrameState) -> bool {
+        let shot = self.film.scene.shots.iter().find(|s| s.name == state.shot);
+        let still =
+            |keys: &[rendom_scene::CameraKey]| keys.iter().all(|key| key.camera == keys[0].camera);
+        self.timeless && shot.is_some_and(|shot| still(&shot.camera))
     }
 
     /// Takes over a changed scene. When `compile` keeps its kernels, other values cost next to nothing.
@@ -662,6 +730,23 @@ impl<'a> Look<'a> {
         rest: BufferId,
         geometry: &impl Rays,
     ) -> Result<Seen, Error> {
+        self.sample_with(g, m, rest, geometry, Memory::Off)
+    }
+
+    /// The same with a memory. Only where [`Look::repeats`] says so; elsewhere it must be `Off`.
+    pub fn sample_with(
+        &self,
+        g: &mut Graph,
+        m: &Moment,
+        rest: BufferId,
+        geometry: &impl Rays,
+        memory: Memory,
+    ) -> Result<Seen, Error> {
+        let repeats = self.repeats(m.state);
+        assert!(
+            repeats || matches!(memory, Memory::Off),
+            "a memory in a shot whose light does not repeat"
+        );
         let v = self.values(g, m)?;
         let [width, height] = m.size;
         let pixels = width * height;
@@ -694,6 +779,7 @@ impl<'a> Look<'a> {
         // only small lamps: a face half a metre from an ordinary window counts as fully lit
         let strongest = if strongest > 0.0 { strongest } else { 1.0 };
         let seed = self.film.scene.seed;
+        let time = (f64::from(m.tick) / TICKS_PER_SECOND as f64) as f32;
         let mut frame = LookFrame {
             eye: camera.pos,
             lens: 0.5 * camera.aperture,
@@ -707,7 +793,7 @@ impl<'a> Look<'a> {
             seed: [seed as u32, (seed >> 32) as u32],
             tick: m.tick,
             frame: m.frame,
-            time: (f64::from(m.tick) / TICKS_PER_SECOND as f64) as f32,
+            time,
             bounce: 0,
             bounces: v.set.sampling.bounces.round() as u32,
             objects: v.objects,
@@ -720,6 +806,19 @@ impl<'a> Look<'a> {
             place_spot,
             place_beam,
             strongest,
+            kept_frame: if repeats { 0 } else { m.frame },
+            kept_time: if repeats { 0.0 } else { time },
+            kept_tick: if repeats { 0 } else { m.tick },
+            memory: match memory {
+                Memory::Off => 0,
+                Memory::Store(_) => 1,
+                Memory::Read(_) => 2,
+            },
+        };
+        let known = match memory {
+            Memory::Read(kept) => kept,
+            // a buffer has to be there; nobody reads it
+            _ => list(g, "no memory", &[0u32; 4]),
         };
         let lamps = g.temp_buffer("lamps", LAMP * v.places.len().max(1) as u64);
         if v.places.is_empty() {
@@ -740,15 +839,18 @@ impl<'a> Look<'a> {
         let paths = per_pixel(g, "paths", PATH);
         let light = per_pixel(g, "light", 12);
         let share = per_pixel(g, "share", 4);
+        let veil = per_pixel(g, "veil", 16);
         Bind::new(g, "camera", &self.ours.camera)
             .constants("frame", &frame)
+            .read("memory", known)
             .write("rays", rays)
             .write("paths", paths)
             .write("light", light)
             .write("share", share)
+            .write("veil", veil)
             .threads(m.size);
 
-        let (mut first, mut fog) = (None, None);
+        let (mut first, mut fog, mut first_free) = (None, None, None);
         for bounce in 0..=frame.bounces {
             frame.bounce = bounce;
             let hits = geometry.trace(g, rays, m.size, bounce > 0);
@@ -765,6 +867,7 @@ impl<'a> Look<'a> {
                     .read("hits", hits)
                     .read("rays", rays)
                     .read("named", v.named)
+                    .read("paths", paths)
                     .read("rest", rest)
                     .read("casts", v.casts)
                     .read("film_values", values);
@@ -791,10 +894,12 @@ impl<'a> Look<'a> {
                 .read("stage", v.stage)
                 .read("lamps", lamps)
                 .read("spots", v.spots)
+                .read("paths", paths)
                 .write("asked", asked)
                 .write("picks", picks)
                 .threads(m.size);
             let free = geometry.shadow(g, asked, pixels * places);
+            first_free.get_or_insert(free);
             if foggy || film_air {
                 Bind::new(g, "air", &self.ours.air)
                     .constants("frame", &frame)
@@ -805,16 +910,17 @@ impl<'a> Look<'a> {
                     .read("spots", v.spots)
                     .read("free", free)
                     .read("film_values", v.film_all)
+                    .read("memory", known)
                     .update("paths", paths)
                     .update("light", light)
+                    .update("veil", veil)
                     .threads(m.size);
             }
             if let (0, Some(kernel)) = (bounce, &self.ours.fog) {
                 let kept = per_pixel(g, "fog", crate::styles::FOG);
                 Bind::new(g, "picture.fog", kernel)
                     .constants("frame", &frame)
-                    .read("paths", paths)
-                    .read("light", light)
+                    .read("veil", veil)
                     .write("fog", kept)
                     .threads(m.size);
                 fog = Some(kept);
@@ -836,10 +942,26 @@ impl<'a> Look<'a> {
                 .update("share", share)
                 .threads(m.size);
         }
+        let hits = first.expect("the camera's rays are always traced");
+        let free = first_free.expect("their shadows are always asked for");
+        let store = matches!(memory, Memory::Store(_));
+        let join = Bind::new(g, "join", &self.ours.join[usize::from(store)])
+            .constants("frame", &frame)
+            .read("veil", veil)
+            .read("memory", known)
+            .read("hits", hits)
+            .read("free", free)
+            .read("paths", paths)
+            .update("light", light);
+        match memory {
+            Memory::Store(kept) => join.write("kept", kept),
+            _ => join,
+        }
+        .threads(m.size);
         Ok(Seen {
             light,
             share,
-            hits: first.expect("the camera's rays are always traced"),
+            hits,
             fog,
         })
     }

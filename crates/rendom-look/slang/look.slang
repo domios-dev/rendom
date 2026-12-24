@@ -37,8 +37,40 @@ struct LookFrame
     uint place_spot;
     uint place_beam;
     float strongest;                      // what the brightest lamp shows on a white matte face
+    uint kept_frame;                      // frame and time for all that may be kept: the same in every frame of a
+    float kept_time;                      // shot whose camera stands still, otherwise those of this frame
+    int kept_tick;
+    uint memory;                          // MEMORY_OFF, MEMORY_STORE or MEMORY_READ
 };
 ConstantBuffer<LookFrame> frame;
+
+// ---------------------------------------------------------------- what is kept from frame to frame
+// A path is DRY as long as it has met nothing that runs with the time, such as water. Its light, without the fog before
+// the first thing, is a function of what stands in the key of the memory (rendom-render/src/memory.rs) and of nothing
+// else: it takes `kept_frame` and `kept_time`. A path that is not dry takes the frame's own. The fog before the first
+// thing is never kept.
+static const uint MEMORY_OFF = 0, MEMORY_STORE = 1, MEMORY_READ = 2;
+
+// One sample of one pixel.
+struct Remembered
+{
+    float far;        // way to the first thing, SKY where there is none; its sign: the beam's point lies in shadow
+    float3 light;     // what comes from there, before the fog
+};
+static const uint NOT_KEPT = 0xffffffffu;  // the bits of `far` where the path was not dry
+static const float SKY = 1e30;
+bool is_kept(Remembered r) { return asuint(r.far) != NOT_KEPT; }
+
+// Does this path run with the time? Set it before the first random number.
+static bool running = false;
+uint noise_frame() { return running ? frame.moment.frame : frame.kept_frame; }
+float time_here() { return running ? frame.time : frame.kept_time; }
+FilmMoment moment_here()
+{
+    FilmMoment m = frame.moment;
+    if (!running) { m.tick = frame.kept_tick; m.frame = frame.kept_frame; }
+    return m;
+}
 
 // Which look an object has. Sorted by object.
 struct Named { uint object; uint family; uint slot; float snow; };
@@ -48,8 +80,9 @@ static const uint PLAIN = 0, STONE = 1, WATER = 2, PANE = 3, METAL = 4;       //
 struct Shown
 {
     Surface surface;
-    uint is_lamp;     // its glow is also one of the lamps
+    uint is_lamp;     // bit 0: its glow is also one of the lamps; bit 1: it runs with the time
 };
+static const uint RUNS = 2;
 
 // What a light path has gone through so far.
 struct Path
@@ -57,8 +90,10 @@ struct Path
     float3 carry;     // share of the light that still arrives at the eye
     float last;       // how often the last direction was chosen; 0 for the camera
     float3 shine;     // the same share for glowing panes, whose light on dull faces is already counted
-    float soft;       // roughest surface on the way
+    float soft;       // roughest surface on the way; its sign: the path runs with the time
 };
+bool runs(float soft) { return (asuint(soft) >> 31) != 0; }
+float running_soft(float soft) { return asfloat(asuint(soft) | 0x80000000u); }
 
 // A small light: a pane or a ball.
 struct Lamp
@@ -99,7 +134,7 @@ uint stir(uint x, uint seed)
 // evenly for any count, and each pixel, frame and pair has an order of its own (Sobol's first two dimensions).
 float2 even(uint2 pixel, uint dimension)
 {
-    uint seed = randomOfSample(frame.seed, frame.moment.frame, pixel, 0, dimension);
+    uint seed = randomOfSample(frame.seed, noise_frame(), pixel, 0, dimension);
     uint i = reversebits(stir(reversebits(frame.sample), seed));
     uint x = reversebits(i), y = 0;
     for (uint v = 1u << 31, k = i; k != 0; k >>= 1, v ^= v >> 1) if ((k & 1) != 0) y ^= v;

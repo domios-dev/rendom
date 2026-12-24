@@ -5,6 +5,7 @@ StructuredBuffer<Ray> rays;
 StructuredBuffer<LookStage> stage;
 StructuredBuffer<Lamp> lamps;
 StructuredBuffer<Spot> spots;
+StructuredBuffer<Path> paths;
 RWStructuredBuffer<Ray> asked;
 RWStructuredBuffer<Pick> picks;
 
@@ -71,6 +72,7 @@ void main(uint3 id : SV_DispatchThreadID)
     for (uint i = 0; i < frame.places; i++) asked[first + i].farthest = 0.0;
     if (rays[at].farthest <= 0.0) return;
     picks[at] = { NONE, 0.0 };
+    running = runs(paths[at].soft);
     Ray ray = rays[at];
     Hit h = hits[at];
     float path = ray.travelled + max(h.distance, 0.0);

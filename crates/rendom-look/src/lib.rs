@@ -31,7 +31,8 @@ pub mod styles;
 
 pub use kinds::{KINDS, LookKind, table};
 pub use look::{
-    Compile, DETAIL_ROWS, Film, Finished, Look, Moment, Names, Rays, Seen, Sums, Values,
+    Compile, DETAIL_ROWS, Film, Finished, Look, MEMORY_BYTES, Memory, Moment, Names, Rays, Seen,
+    Sums, Values,
 };
 
 /// The folder with this crate's shaders.
