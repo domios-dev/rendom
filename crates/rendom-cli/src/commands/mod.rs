@@ -9,6 +9,7 @@ mod export;
 mod film;
 mod job;
 mod render;
+mod table;
 
 use crate::table::Command;
 use rendom_clock::Clock;
@@ -25,6 +26,7 @@ pub const GROUPS: &[&[Command]] = &[
     export::COMMANDS,
     job::COMMANDS,
     doctor::COMMANDS,
+    table::COMMANDS,
 ];
 
 /// Film time loaded from `--time FILE` or defaulted to `time.json` beside the scene.

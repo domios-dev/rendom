@@ -4,9 +4,14 @@ use rendom_scene::{Scene, TableFile, TableMaker, state_at};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::alloc::{Layout, alloc, dealloc};
+#[cfg(any(feature = "fmt-npy", feature = "fmt-arrow", feature = "fmt-gltf"))]
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Cursor, Read, Write};
+use std::io::Read;
+#[cfg(any(feature = "fmt-zstd", feature = "fmt-npy", feature = "fmt-arrow", feature = "fmt-usd"))]
+use std::io::Cursor;
+#[cfg(feature = "fmt-npy")]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -1522,6 +1527,54 @@ fn bench_one_format(
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--compare") {
+        let json_dir = PathBuf::from(&args[2]);
+        let rtab_dir = PathBuf::from(&args[3]);
+        let json_scene_p = json_dir.join("beat12.scene.json");
+        let rtab_scene_p = rtab_dir.join("beat12.scene.json");
+        for _ in 0..3 {
+            let _ = Scene::load_file(&json_scene_p).unwrap();
+            let _ = Scene::load_file(&rtab_scene_p).unwrap();
+        }
+        let mut t_json = Vec::new();
+        let mut t_rtab = Vec::new();
+        let mut s_json = None;
+        let mut s_rtab = None;
+        for _ in 0..20 {
+            let t0 = Instant::now();
+            s_json = Some(Scene::load_file(&json_scene_p).unwrap());
+            t_json.push(t0.elapsed().as_secs_f64() * 1e3);
+            let t1 = Instant::now();
+            s_rtab = Some(Scene::load_file(&rtab_scene_p).unwrap());
+            t_rtab.push(t1.elapsed().as_secs_f64() * 1e3);
+        }
+        let sj = s_json.unwrap();
+        let sr = s_rtab.unwrap();
+        assert_eq!(sj, sr, "Scene loaded from .rtab must equal Scene loaded from .json bit-for-bit");
+        let mut pj = Vec::new();
+        let mut pr = Vec::new();
+        for o in &sj.objects {
+            if let Some((t, _)) = o.pieces() { pj.extend(t.pieces(o.id()).unwrap()); }
+        }
+        for o in &sr.objects {
+            if let Some((t, _)) = o.pieces() { pr.extend(t.pieces(o.id()).unwrap()); }
+        }
+        assert_eq!(pj.len(), pr.len());
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(&pj),
+            bytemuck::cast_slice::<_, u8>(&pr),
+            "PieceRest GPU upload bytes must match bit-for-bit"
+        );
+        let (jm, jp) = median_p95(t_json);
+        let (rm, rp) = median_p95(t_rtab);
+        println!(
+            "BIT-FOR-BIT EQUAL (76,051 PieceRest = {} bytes)\nScene::load_file JSON (fixed): median={jm:.2} ms (p95 {jp:.2} ms)\nScene::load_file RTAB:         median={rm:.2} ms (p95 {rp:.2} ms)\nSpeedup vs original 1128.9 ms: {:.1}x | vs fixed JSON: {:.1}x",
+            bytemuck::cast_slice::<_, u8>(&pj).len(),
+            1128.9 / rm,
+            jm / rm,
+        );
+        return;
+    }
     let beat_dir = PathBuf::from(
         args.get(1)
             .map(String::as_str)
