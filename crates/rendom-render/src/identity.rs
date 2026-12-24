@@ -4,6 +4,11 @@ use crate::quality::Quality;
 use rendom_core::{Digest, FilmTime};
 use rendom_scene::Scene;
 
+/// Version of the engine and of its source, for [`FrameInputs::engine`]: `0.1.0 5f1c0b7a9d3e2468`.
+/// It follows from the source files alone, never from the bytes of a program, so two machines or
+/// two builds of one source find each other's frames good.
+pub const ENGINE: &str = concat!(env!("CARGO_PKG_VERSION"), " ", env!("RENDOM_SOURCE"));
+
 /// Everything a finished frame depends on.
 #[derive(Debug, Clone, Copy)]
 pub struct FrameInputs<'a> {
@@ -20,7 +25,7 @@ pub struct FrameInputs<'a> {
     pub quality: &'a Quality,
     /// Identity of every baked cache that is read, in the order of the scene.
     pub caches: &'a [Digest],
-    /// Version and commit of the engine.
+    /// The version of the engine's source: [`ENGINE`].
     pub engine: &'a str,
     /// The way ray structures are built and traced: `instances, rebuild, query`. Another way
     /// changes some pixels (`docs/measurements.md`, question 8).

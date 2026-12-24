@@ -233,3 +233,34 @@ fn the_example_of_the_document_is_an_object() {
     scene.objects.push(serde_json::from_str(example).unwrap());
     assert_eq!(scene.check(), []);
 }
+
+#[test]
+fn a_path_means_the_same_file_on_every_system() {
+    let good = text("scene.json");
+    let operator = r#""field.slang", "operators": [{"name": "sink", "about": "down", "file": "a\\b.slang",
+        "reads": [], "writes": [{"name": "place", "kind": "vec3"}], "parameters": {}}]}"#;
+    let wrong = good
+        .replace("\"field.slang\"}", operator)
+        .replace("\"distance\": \"field.slang\"", "\"distance\": \"C:/film/field.slang\"")
+        .replace("\"grey_stone.slang\"", "\"../grey_stone.slang\"");
+    let error = Scene::read("scene.json", &wrong).unwrap_err();
+    let all: Vec<_> = std::iter::once(&error).chain(&error.more).collect();
+    assert_eq!(all.len(), 3, "{all:?}");
+    assert!(all.iter().all(|e| e.code == "scene.path" && e.place.is_some()));
+
+    // Windows would open these files, other systems would not.
+    let folder = std::env::temp_dir().join(format!("rendom-spelling-{}", std::process::id()));
+    std::fs::create_dir_all(folder.join("shaders")).unwrap();
+    std::fs::write(folder.join("shaders/field.slang"), "").unwrap();
+    let load = |path: &str| {
+        let text = good.replace("\"field.slang\"", &format!("\"{path}\""));
+        std::fs::write(folder.join("scene.json"), text).unwrap();
+        Scene::load_file(folder.join("scene.json"))
+    };
+    let right = load("shaders/field.slang").map(|_| ());
+    let other = load("Shaders/Field.slang").unwrap_err();
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert_eq!(right, Ok(()));
+    assert_eq!((other.code.as_str(), other.more.len()), ("scene.path", 0));
+    assert!(other.next.contains("shaders/field.slang"), "{}", other.next);
+}
