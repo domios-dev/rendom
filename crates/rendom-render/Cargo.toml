@@ -8,7 +8,16 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
+bytemuck = { version = "1", features = ["derive"] }
 rendom-core = { path = "../rendom-core" }
+rendom-gpu = { path = "../rendom-gpu" }
+rendom-graph = { path = "../rendom-graph" }
+rendom-image = { path = "../rendom-image" }
+rendom-motion = { path = "../rendom-motion" }
 rendom-scene = { path = "../rendom-scene" }
+rendom-shader = { path = "../rendom-shader" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,478 @@
+//! The frame on the card against a plain version on the processor, on the shared fixture.
+
+use rendom_core::math::{Vec3, add, dot, normalize, rotate_back, scale, sub};
+use rendom_core::random::{self, of_sample, unit};
+use rendom_core::{Error, FilmTime, Hit, Name, PieceNow, PieceRest, Tick};
+use rendom_gpu::{Device, DeviceOptions};
+use rendom_graph::{Graph, Runner};
+use rendom_motion::pieces_at;
+use rendom_render::parts::{Moment, Mover, Pieces, World};
+use rendom_render::shaders::Shaders;
+use rendom_render::{Drawn, Film, Parts, Quality, Renderer};
+use rendom_scene::{FrameState, Scene, state_at};
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, MutexGuard};
+
+/// One device for each process, with the validation layer: every frame proves that it is silent.
+static GPU: LazyLock<Mutex<Device>> = LazyLock::new(|| {
+    let options = DeviceOptions {
+        validation: true,
+        ..Default::default()
+    };
+    Mutex::new(Device::new(options).unwrap())
+});
+
+fn gpu() -> MutexGuard<'static, Device> {
+    GPU.lock().unwrap_or_else(|broken| broken.into_inner())
+}
+
+const FOLDER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/first");
+
+fn fixture() -> (Scene, FilmTime) {
+    let text = |file: &str| std::fs::read_to_string(format!("{FOLDER}/{file}")).unwrap();
+    let scene = Scene::read("scene.json", &text("scene.json")).unwrap();
+    (
+        scene,
+        FilmTime::read("time.json", &text("time.json")).unwrap(),
+    )
+}
+
+fn film<'a>(scene: &'a Scene, time: &'a FilmTime) -> Film<'a> {
+    Film {
+        scene,
+        time,
+        folder: Path::new(FOLDER),
+    }
+}
+
+fn quality(samples: u32) -> Quality {
+    Quality {
+        size: [270, 480],
+        samples,
+        ..Quality::named("draft").unwrap()
+    }
+}
+
+fn draw(film: Film, quality: &Quality, frame: u32) -> Result<Drawn, Error> {
+    let mut renderer = Renderer::new(&gpu(), film, quality)?;
+    let started = renderer.start(frame)?;
+    renderer.finish(started)
+}
+
+fn colour(drawn: &Drawn) -> &[f32] {
+    drawn
+        .frame
+        .color()
+        .unwrap()
+        .image()
+        .pixels()
+        .as_f32()
+        .unwrap()
+}
+
+/// All pieces of the film at a tick, by the plain way, in the order of the joined buffers.
+fn pieces(scene: &Scene, time: &FilmTime, tick: Tick) -> Vec<(PieceRest, PieceNow)> {
+    let mut all = Vec::new();
+    for object in &scene.objects {
+        let Some((table, graph)) = object.pieces() else {
+            continue;
+        };
+        let rest = table.pieces(object.id()).unwrap();
+        let now = pieces_at(&table, object.id(), graph, &time.strikes, tick).unwrap();
+        for (rest, mut now) in rest.into_iter().zip(now) {
+            now.row = all.len() as u32;
+            all.push((rest, now));
+        }
+    }
+    all
+}
+
+/// The nearest thing on a ray: metres, object and piece.
+fn meet(
+    pieces: &[(PieceRest, PieceNow)],
+    ball: u32,
+    floor: u32,
+    from: Vec3,
+    way: Vec3,
+) -> Option<(f32, u32, u32)> {
+    let mut found: Vec<(f32, u32, u32)> = Vec::new();
+    for (rest, now) in pieces {
+        let start = rotate_back(now.turn, sub(from, rest.middle(now)));
+        let along = rotate_back(now.turn, way);
+        let (mut near, mut far) = (f32::MIN, f32::MAX);
+        for i in 0..3 {
+            let sides = [-0.5, 0.5].map(|half| (half * now.size[i] - start[i]) / along[i]);
+            near = near.max(sides[0].min(sides[1]));
+            far = far.min(sides[0].max(sides[1]));
+        }
+        if near <= far && near > 0.0 {
+            found.push((near, rest.object, rest.id));
+        }
+    }
+    let t = -from[2] / way[2];
+    let place = add(from, scale(way, t));
+    if t > 0.0 && place[0].abs() <= 20.0 && place[1].abs() <= 20.0 {
+        found.push((t, floor, Hit::NO_PIECE));
+    }
+    let to_ball = sub(from, [-0.9, 1.5, 1.0]);
+    let (b, c) = (dot(to_ball, way), dot(to_ball, to_ball) - 1.0);
+    let t = -b - (b * b - c).max(0.0).sqrt();
+    if b * b >= c && t > 0.0 {
+        found.push((t, ball, Hit::NO_PIECE));
+    }
+    found.into_iter().min_by(|a, b| a.0.total_cmp(&b.0))
+}
+
+#[test]
+fn every_pixel_shows_what_lies_nearest_and_the_shadow_falls_where_it_must() {
+    let (scene, time) = fixture();
+    let film = film(&scene, &time);
+    let quality = quality(1);
+    let [width, height] = quality.size;
+    let id = |name: &str| scene.object(name).unwrap().id().0;
+    let (ball, floor) = (id("ball"), id("floor"));
+    let to_light = normalize([-0.5, -0.6, 0.62]);
+    for frame in [0, 20, 22, 24] {
+        let drawn = draw(film, &quality, frame).unwrap();
+        let ids = drawn.frame.layer("ids").unwrap().image().pixels();
+        let ids = ids.as_u32().unwrap();
+        let depth = drawn.frame.layer("depth").unwrap().image().pixels();
+        let depth = depth.as_f32().unwrap();
+        let tick = time.rate.frame_to_tick(i64::from(frame));
+        let state = state_at(&scene, &time.strikes, tick).unwrap();
+        let pieces = pieces(&scene, &time, tick);
+        let forward = state.camera.axes()[1];
+        let (mut wrong, mut lit, mut dark, mut flying) = (0, 0, 0, 0);
+        for i in 0..(width * height) as usize {
+            let pixel = [i as u32 % width, i as u32 / width];
+            let inside = |k: u32| {
+                let number = of_sample(scene.seed, frame, pixel, 0, random::PIXEL + k);
+                (pixel[k as usize] as f32 + unit(number)) / quality.size[k as usize] as f32
+            };
+            let screen = [inside(0), inside(1)];
+            let way = state.camera.direction(screen, width as f32 / height as f32);
+            let from = state.camera.pos;
+            let hit = meet(&pieces, ball, floor, from, way);
+            let (t, object, piece) = hit.unwrap_or((0.0, 0, 0));
+            flying += u32::from(object == id("flying_box"));
+            let seen = depth[i] / dot(way, forward);
+            // On the field the contract counts metres to the surface, not along a grazing ray.
+            let off = if object == ball {
+                let own = sub(add(from, scale(way, seen)), [-0.9, 1.5, 1.0]);
+                dot(own, own).sqrt() - 1.0
+            } else {
+                seen - t
+            };
+            if [object, piece] != ids[2 * i..2 * i + 2] || off.abs() > 1e-3 {
+                wrong += 1;
+                continue;
+            }
+            if object != floor {
+                continue;
+            }
+            // The floor: its colour, times the light if the way there is free, and a little around.
+            let place = add(add(from, scale(way, t)), [0.0, 0.0, 1e-3]);
+            let free = meet(&pieces, ball, floor, place, to_light).is_none();
+            let key = if free { 3.0 * to_light[2] } else { 0.0 };
+            if (colour(&drawn)[3 * i] - 0.05 * (key + 0.10)).abs() > 1e-4 {
+                wrong += 1;
+            }
+            *(if free { &mut lit } else { &mut dark }) += 1;
+        }
+        eprintln!("frame {frame}: {wrong} pixels differ, floor {lit} lit, {dark} dark");
+        // Only where a ray just grazes an edge may two ways of calculating differ.
+        assert!(wrong < 60, "frame {frame}: {wrong} pixels are wrong");
+        assert!(lit > 10_000 && dark > 500, "frame {frame}: {lit} {dark}");
+        assert_eq!(flying > 100, frame >= 20, "frame {frame}: {flying}");
+    }
+}
+
+fn moment<'a>(film: Film<'a>, state: &'a FrameState) -> Moment<'a> {
+    Moment {
+        film,
+        state,
+        tick: state.tick.0 as i32,
+        frame: 0,
+        sample: 0,
+        size: [270, 480],
+    }
+}
+
+#[test]
+fn the_card_moves_pieces_as_the_processor_does() {
+    let (mut scene, time) = fixture();
+    // One piece of the wall is born later; the still box, too.
+    let text = serde_json::to_string(&scene).unwrap();
+    let text = text.replacen(
+        "\"arrive\":",
+        "\"birth\":{\"i32\":[0,0,0,40500]},\"arrive\":",
+        2,
+    );
+    let text = text.replacen("\"birth\":{\"i32\":[0,0,0,40500]},", "", 1);
+    scene = Scene::read("scene.json", &text).unwrap();
+    let film = film(&scene, &time);
+    let gpu = gpu();
+    let mut shaders = Shaders::new(&gpu, film.folder);
+    let world = World::new(&shaders, &scene).unwrap();
+    let parts = Parts::simple(&mut shaders, &world, film).unwrap();
+    let mut runner = Runner::new(&gpu);
+    let (mut flying, mut resting, mut unborn) = (0, 0, 0);
+    for tick in [0, 18_241, 30_000, 40_000, 40_500, 47_999, 48_000, 100_000] {
+        let state = state_at(&scene, &time.strikes, Tick(tick)).unwrap();
+        let mut passes = Graph::new("move");
+        let size = 48 * u64::from(world.rows);
+        let now = passes.temp_buffer("now", size);
+        passes.fill(now, 0);
+        let joined = Pieces {
+            rest: passes.buffer(&world.rest),
+            now,
+            rows: world.rows,
+        };
+        for mover in &parts.movers {
+            mover
+                .record(&mut passes, joined, &moment(film, &state))
+                .unwrap();
+        }
+        let back = passes.read_back(now);
+        let card: Vec<PieceNow> = runner.run(passes).unwrap().values(back).unwrap();
+        let plain = pieces(&scene, &time, Tick(tick));
+        assert_eq!(card.len(), plain.len());
+        for (card, (_, plain)) in card.iter().zip(&plain) {
+            assert_eq!((card.row, card.size), (plain.row, plain.size));
+            if plain.at_rest == 1 {
+                assert_eq!(card, plain, "at rest: bit for bit");
+                resting += 1;
+                continue;
+            }
+            let off = sub(card.place, plain.place);
+            assert!(dot(off, off).sqrt() < 2.5e-4, "{card:?} {plain:?}");
+            let turned: f32 = (0..4).map(|i| card.turn[i] * plain.turn[i]).sum();
+            assert!(turned > 1.0 - 1e-6, "{card:?} {plain:?}");
+            assert_eq!(card.at_rest, 0);
+            flying += 1;
+            unborn += u32::from(plain.size == [0.0; 3]);
+        }
+    }
+    assert!(flying > 10 && resting > 10 && unborn >= 3);
+}
+
+/// Moves nothing itself: it hands over what the processor has calculated.
+struct FromProcessor(Vec<rendom_render::parts::Group>);
+
+impl Mover for FromProcessor {
+    fn record(&self, passes: &mut Graph, pieces: Pieces, moment: &Moment) -> Result<(), Error> {
+        let mut all = Vec::new();
+        for group in &self.0 {
+            let strikes = &moment.film.time.strikes;
+            let tick = Tick(i64::from(moment.tick));
+            for mut now in pieces_at(&group.table, group.object, &group.graph, strikes, tick)? {
+                now.row = all.len() as u32;
+                all.push(now);
+            }
+        }
+        passes.upload(pieces.now, &all);
+        Ok(())
+    }
+}
+
+#[test]
+fn another_mover_is_plugged_in_without_a_change_in_the_frame() {
+    let (scene, time) = fixture();
+    let film = film(&scene, &time);
+    let quality = quality(4);
+    let own = draw(film, &quality, 22).unwrap();
+    let mut renderer = Renderer::with(&gpu(), film, &quality, |shaders, world, film| {
+        let mut parts = Parts::simple(shaders, world, film)?;
+        parts.movers = vec![Box::new(FromProcessor(world.groups.clone()))];
+        Ok(parts)
+    })
+    .unwrap();
+    let started = renderer.start(22).unwrap();
+    let other = renderer.finish(started).unwrap();
+    let pairs = colour(&own).iter().zip(colour(&other));
+    let differ = pairs.filter(|(a, b)| (*a - *b).abs() > 0.01).count();
+    assert!(differ < 300, "{differ} numbers differ");
+}
+
+#[test]
+fn a_cut_closes_the_shutter() {
+    let (mut scene, time) = fixture();
+    // The cut lies at 150,500, inside the open shutter of frame 75: 150,000 to 151,000.
+    let before = draw(film(&scene, &time), &quality(8), 75).unwrap();
+    scene.shots[1].camera[0].camera.pos = [30.0, 30.0, 30.0];
+    let after = draw(film(&scene, &time), &quality(8), 75).unwrap();
+    assert!(
+        colour(&before) == colour(&after),
+        "the next shot shines through"
+    );
+    // The later camera does count in its own shot.
+    let shot = draw(film(&scene, &time), &quality(1), 76).unwrap();
+    assert_eq!(shot.frame.metadata().shot.as_deref(), Some("far"));
+    assert!(colour(&shot) != colour(&draw(film(&fixture().0, &time), &quality(1), 76).unwrap()));
+}
+
+/// A copy of the fixture that may be changed.
+struct Copy(tempfile::TempDir);
+
+impl Copy {
+    fn new() -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        for file in std::fs::read_dir(FOLDER).unwrap() {
+            let file = file.unwrap();
+            std::fs::copy(file.path(), folder.path().join(file.file_name())).unwrap();
+        }
+        Self(folder)
+    }
+
+    fn path(&self, file: &str) -> PathBuf {
+        self.0.path().join(file)
+    }
+
+    fn write(&self, file: &str, text: &str) {
+        std::fs::write(self.path(file), text).unwrap();
+    }
+
+    fn change(&self, file: &str, from: &str, to: &str) {
+        let text = std::fs::read_to_string(self.path(file)).unwrap();
+        assert!(text.contains(from), "{from}");
+        self.write(file, &text.replacen(from, to, 1));
+    }
+
+    fn draw(&self, frame: u32) -> Result<Drawn, Error> {
+        let text = std::fs::read_to_string(self.path("scene.json")).unwrap();
+        let scene = Scene::read("scene.json", &text)?;
+        let film = Film {
+            scene: &scene,
+            time: &fixture().1,
+            folder: self.0.path(),
+        };
+        draw(film, &quality(1), frame)
+    }
+}
+
+#[test]
+fn film_functions_know_names_tracks_and_values() {
+    let film = Copy::new();
+    // The field names its ball instead of writing the number.
+    film.change("field.slang", "import film;", "import film;\nimport names;");
+    film.change("field.slang", "static const uint BALL = 0x348f1364u;", "");
+    film.change("field.slang", "BALL, own", "OBJECT_BALL, own");
+    film.write(
+        "grey_stone.slang",
+        "import film; import hit; import names;\nSurface film_surface(Hit hit, float pixel, FilmMoment moment)\n{\n\
+         float3 c = filmValue3(LOOK_COLOUR) + filmValue(VALUE_WINDOW_LIGHT);\nreturn { c, filmValue(LOOK_ROUGHNESS), hit.normal, 0.0, float3(0.0) };\n}\n",
+    );
+    film.write(
+        "light.slang",
+        "import film; import hit;\nfloat3 film_light(Hit hit, Surface surface, float3 view, float lit, Light light, FilmMoment moment)\n{\n    return surface.colour;\n}\n",
+    );
+    film.change(
+        "scene.json",
+        "\"field.slang\"}",
+        "\"field.slang\", \"light\": \"light.slang\"}",
+    );
+    // window_light is 0 before the strike at frame 24 and 1 from there on.
+    for (frame, track) in [(23, 0.0), (24, 1.0)] {
+        let drawn = film.draw(frame).unwrap();
+        let ids = drawn.frame.layer("ids").unwrap().image().pixels();
+        let ball = Name::new("ball").unwrap().object_id().0;
+        let on_ball = ids.as_u32().unwrap().chunks(2).position(|id| id[0] == ball);
+        let at = 3 * on_ball.expect("the ball is there");
+        let expected = [0.3 + track, 0.32 + track, 0.35 + track];
+        assert_eq!(colour(&drawn)[at..at + 3], expected, "frame {frame}");
+    }
+}
+
+#[test]
+fn what_cannot_be_drawn_is_refused_and_not_left_out() {
+    let refused = |from: &str, to: &str| {
+        let film = Copy::new();
+        film.change("scene.json", from, to);
+        film.draw(24).err().unwrap_or_else(|| panic!("{to}"))
+    };
+    let field = "{\"distance\": \"field.slang\"";
+    for (from, to, code) in [
+        (field, "{\"distance\": \"gone.slang\"", "render.no_shader"),
+        (
+            field,
+            "{\"air\": \"a.slang\", \"distance\": \"field.slang\"",
+            "render.not_there_yet",
+        ),
+        ("light.key", "light.window", "render.look_kind"),
+        ("light.key", "material.plain", "render.no_light"),
+        (
+            "\"roughness\": [0.4]",
+            "\"rough\": [0.4]",
+            "render.look_value",
+        ),
+        ("-0.5, -0.6, 0.62", "0, 0, 0", "render.look_value"),
+    ] {
+        let error = refused(from, to);
+        assert_eq!(error.code, code, "{error}");
+        assert!(!error.next.is_empty());
+    }
+    let (scene, time) = fixture();
+    let film = film(&scene, &time);
+    let after = draw(film, &quality(1), 120).err().unwrap();
+    assert_eq!(after.code, "clock.outside");
+    let noisy = Quality {
+        denoise: true,
+        ..quality(1)
+    };
+    assert_eq!(
+        draw(film, &noisy, 0).err().unwrap().code,
+        "render.not_there_yet"
+    );
+}
+
+#[test]
+fn a_scene_without_pieces_field_and_plane_is_still_a_picture() {
+    let film = Copy::new();
+    let text = std::fs::read_to_string(film.path("scene.json")).unwrap();
+    let mut scene: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let objects = scene["objects"].as_array().unwrap().clone();
+    scene["groups"] = serde_json::json!([]);
+    for (names, there) in [(&["floor"][..], true), (&["still_box"], true), (&[], false)] {
+        let keep = |object: &&serde_json::Value| names.contains(&object["name"].as_str().unwrap());
+        scene["objects"] = objects.iter().filter(keep).cloned().collect();
+        scene["film"] = serde_json::json!({});
+        film.write("scene.json", &scene.to_string());
+        let drawn = film.draw(24).unwrap();
+        let ids = drawn.frame.layer("ids").unwrap().image().pixels();
+        assert_eq!(
+            ids.as_u32().unwrap().iter().any(|id| *id != 0),
+            there,
+            "{names:?}"
+        );
+    }
+}
+
+#[test]
+fn the_list_of_shaders_does_not_depend_on_the_folder() {
+    let film = Copy::new();
+    let (scene, time) = fixture();
+    let list = |folder: &Path| {
+        let film = Film {
+            scene: &scene,
+            time: &time,
+            folder,
+        };
+        let quality = quality(1);
+        let renderer = Renderer::new(&gpu(), film, &quality).unwrap();
+        renderer.shaders().to_vec()
+    };
+    let here = list(Path::new(FOLDER));
+    assert_eq!(here, list(film.0.path()));
+    let has = |path: &str| here.iter().any(|(other, _)| other == path);
+    for path in [
+        "film/field.slang",
+        "film/grey_stone.slang",
+        "render/trace.slang",
+        "core/hit.slang",
+        "motion/arrival.slang",
+    ] {
+        assert!(has(path), "{path} is missing in {here:?}");
+    }
+    film.change("field.slang", "- 1.0,", "- 0.9,");
+    assert_ne!(here, list(film.0.path()));
+}
