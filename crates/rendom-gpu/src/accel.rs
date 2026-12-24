@@ -99,7 +99,7 @@ impl Device {
             || mesh.indices.size() < mesh.triangles as u64 * 12
         {
             return Err(Error::new(
-                "GPU_MESH_SIZE",
+                "gpu.mesh_size",
                 format!(
                     "The buffers of the mesh '{name}' are smaller than its {} corners and {} triangles",
                     mesh.corner_count, mesh.triangles

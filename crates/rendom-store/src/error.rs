@@ -104,6 +104,23 @@ impl StoreError {
         }))
     }
 
+    pub fn busy(path: &std::path::Path, waited: std::time::Duration) -> Self {
+        let waited_ms = waited.as_millis() as u64;
+        Self::new(
+            "scene.busy",
+            format!(
+                "scene file {} is locked by another writer (waited {waited_ms} ms)",
+                path.display()
+            ),
+            "wait for the other writer to finish and retry",
+            ExitCode::Conflict,
+        )
+        .with_details(serde_json::json!({
+            "path": path.display().to_string(),
+            "waited_ms": waited_ms,
+        }))
+    }
+
     pub fn unknown_name(name: &str, nearest: &[String]) -> Self {
         let next = if nearest.is_empty() {
             "inspect known names with: rendom scene show".to_string()

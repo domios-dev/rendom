@@ -342,7 +342,7 @@ impl Commands {
     pub fn stamp(&mut self) -> Result<u32> {
         if !self.has_stamps(1) {
             return Err(Error::new(
-                "GPU_TOO_MANY_STAMPS",
+                "gpu.too_many_stamps",
                 format!("One submission has more than {QUERIES} clock readings"),
                 "Split the work into several submissions.",
             ));
@@ -387,7 +387,7 @@ impl Commands {
     pub fn upload(&mut self, to: &Buffer, offset: u64, bytes: &[u8]) -> Result<()> {
         if offset + bytes.len() as u64 > to.size() || !offset.is_multiple_of(4) {
             return Err(Error::new(
-                "GPU_BUFFER_WRITE",
+                "gpu.buffer_write",
                 format!(
                     "Cannot write {} bytes at {offset} into '{}' of {} bytes",
                     bytes.len(),
@@ -509,7 +509,7 @@ impl Commands {
             Ok(())
         } else {
             Err(Error::new(
-                "GPU_BUFFER_SIZE",
+                "gpu.buffer_size",
                 format!(
                     "'{}' has {} bytes, the image '{}' needs {}",
                     b.name(),
@@ -559,7 +559,7 @@ impl Commands {
 
     /// Builds a ray structure: a mesh without `instances`, a scene from a buffer of [`crate::Instance`] and their number.
     pub fn build(&mut self, a: &Accel, instances: Option<(&Buffer, u32)>) -> Result<()> {
-        let wrong = |m: String, next: &str| Err(Error::new("GPU_ACCEL_BUILD", m, next));
+        let wrong = |m: String, next: &str| Err(Error::new("gpu.accel_build", m, next));
         let build = S::ACCELERATION_STRUCTURE_BUILD_KHR;
         let (input, count) = match (&a.0.kind, instances) {
             (Kind::Mesh(m), None) => {
@@ -698,7 +698,7 @@ impl Commands {
         let max = self.core.limits.max_compute_work_group_count;
         if (0..3).any(|i| from[i] as u64 + count[i] as u64 > max[i] as u64) {
             return Err(Error::new(
-                "GPU_DISPATCH_SIZE",
+                "gpu.dispatch_size",
                 format!(
                     "{} would run {count:?} groups; the card takes at most {max:?}",
                     k.name()
@@ -719,7 +719,7 @@ impl Commands {
         for p in &k.layout().params {
             let missing = |has: &str| {
                 Error::new(
-                    "GPU_BINDING",
+                    "gpu.binding",
                     format!("{} wants '{}' ({:?}) and {has}", k.name(), p.name, p.kind),
                     format!("Give it a value under the name '{}'.", p.name),
                 )
@@ -745,7 +745,7 @@ impl Commands {
                 ) => {
                     if bytes.len() != size as usize {
                         return Err(Error::new(
-                            "GPU_CONSTANTS_SIZE",
+                            "gpu.constants_size",
                             format!(
                                 "{} wants {size} bytes for '{}' and got {}",
                                 k.name(),
@@ -824,7 +824,7 @@ impl Commands {
         if let Some((n, _)) = bindings.iter().find(|(n, _)| k.layout().param(n).is_none()) {
             let names: Vec<_> = k.layout().params.iter().map(|p| p.name.as_str()).collect();
             return Err(Error::new(
-                "GPU_BINDING",
+                "gpu.binding",
                 format!("{} has no input '{n}'", k.name()),
                 format!("Its inputs are: {}.", names.join(", ")),
             ));

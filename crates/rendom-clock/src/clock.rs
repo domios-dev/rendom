@@ -1,3 +1,4 @@
+use crate::lock::{DEFAULT_LOCK_TIMEOUT, lock_exclusive, lock_path_for, lock_shared_if_exists};
 use crate::model::{
     CLOCK_SCHEMA, Clash, Clock, ClockLine, FixedStrikeNotice, LineShift, MixPin, RetakeOptions,
     RetakeResult, StrikeBinding, StrikeEdge, StrikeMovement, StrikeRow, WordTiming,
@@ -10,8 +11,9 @@ use rendom_core::{Error, Failure, FilmTime, FrameRate, Name, Strikes, TICKS_PER_
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 static CLOCK_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -28,8 +30,13 @@ impl Clock {
         }
     }
 
-    /// Load `clock.json` from disk and verify its schema tag.
+    /// Load `clock.json` from disk under a shared OS lock (if locked) and verify its schema tag.
     pub fn load(path: &Path) -> Result<Self, Error> {
+        let _guard = lock_shared_if_exists(path, DEFAULT_LOCK_TIMEOUT)?;
+        Self::load_unlocked(path)
+    }
+
+    fn load_unlocked(path: &Path) -> Result<Self, Error> {
         let bytes = fs::read(path).map_err(|e| {
             Error::new(
                 Failure::NotFound,
@@ -60,10 +67,16 @@ impl Clock {
         Ok(clock)
     }
 
-    /// Write `clock.json` atomically (temporary file in same folder, `sync_all`, rename).
+    /// Write `clock.json` atomically under an exclusive OS file lock
+    /// (temporary file in same folder, `sync_all`, rename).
     ///
     /// Bound strikes contain only their bindings, never computed times.
     pub fn save(&self, path: &Path) -> Result<(), Error> {
+        let _guard = lock_exclusive(path, DEFAULT_LOCK_TIMEOUT)?;
+        self.save_unlocked(path)
+    }
+
+    fn save_unlocked(&self, path: &Path) -> Result<(), Error> {
         let mut bytes = serde_json::to_vec_pretty(self).map_err(|e| {
             Error::new(
                 Failure::Engine,
@@ -74,6 +87,15 @@ impl Clock {
         })?;
         bytes.push(b'\n');
         atomic_write_clock(path, &bytes)
+    }
+
+    /// Read, modify, and atomically save `clock.json` as one unit across processes
+    /// under an exclusive OS file lock.
+    pub fn update<R, F>(path: &Path, f: F) -> Result<R, Error>
+    where
+        F: FnOnce(&mut Self) -> Result<R, Error>,
+    {
+        ClockStore::open(path).update(f)
     }
 
     /// Import voice lines from `lines.json` and take files in `takes_dir` (`<id>_t1.{mp3,wav,json}`).
@@ -911,7 +933,7 @@ fn atomic_write_clock(target: &Path, bytes: &[u8]) -> Result<(), Error> {
         f.flush()?;
         f.sync_all()?;
         drop(f);
-        fs::rename(&tmp, target)?;
+        rename_replacing(&tmp, target)?;
         Ok(())
     })();
 
@@ -925,4 +947,83 @@ fn atomic_write_clock(target: &Path, bytes: &[u8]) -> Result<(), Error> {
         ));
     }
     Ok(())
+}
+
+fn rename_replacing(from: &Path, to: &Path) -> Result<(), std::io::Error> {
+    let mut attempt = 0u32;
+    loop {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if cfg!(windows)
+                    && err.kind() == std::io::ErrorKind::PermissionDenied
+                    && attempt < 5 =>
+            {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Handle to a `clock.json` file that serializes read-modify-write updates across processes
+/// using an operating-system file lock with a bounded wait timeout (`clock.busy`).
+#[derive(Debug, Clone)]
+pub struct ClockStore {
+    path: PathBuf,
+    lock_timeout: Duration,
+}
+
+impl ClockStore {
+    /// Bind a handle to `path` without touching disk.
+    pub fn open(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            lock_timeout: DEFAULT_LOCK_TIMEOUT,
+        }
+    }
+
+    /// Configure the upper bound for waiting on another writer's OS file lock
+    /// before failing with `clock.busy`.
+    pub fn with_lock_timeout(mut self, timeout: Duration) -> Self {
+        self.lock_timeout = timeout;
+        self
+    }
+
+    /// Path to `clock.json`.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Path to the companion OS lock file beside `clock.json`.
+    pub fn lock_path(&self) -> PathBuf {
+        lock_path_for(&self.path)
+    }
+
+    /// Load `clock.json` under a shared OS lock (if the lock file exists).
+    pub fn load(&self) -> Result<Clock, Error> {
+        let _guard = lock_shared_if_exists(&self.path, self.lock_timeout)?;
+        Clock::load_unlocked(&self.path)
+    }
+
+    /// Save `clock.json` atomically under an exclusive OS lock.
+    pub fn save(&self, clock: &Clock) -> Result<(), Error> {
+        let _guard = lock_exclusive(&self.path, self.lock_timeout)?;
+        clock.save_unlocked(&self.path)
+    }
+
+    /// Read, modify, and atomically save `clock.json` as one unit across processes.
+    ///
+    /// If `f` returns an error, `clock.json` is left untouched and the lock is released.
+    pub fn update<R, F>(&self, f: F) -> Result<R, Error>
+    where
+        F: FnOnce(&mut Clock) -> Result<R, Error>,
+    {
+        let _guard = lock_exclusive(&self.path, self.lock_timeout)?;
+        let mut clock = Clock::load_unlocked(&self.path)?;
+        let result = f(&mut clock)?;
+        clock.save_unlocked(&self.path)?;
+        Ok(result)
+    }
 }

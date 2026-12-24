@@ -259,7 +259,7 @@ impl Compiler {
         seen.push((s.path.clone(), main.clone().map(digest)));
         let main = main.ok_or_else(|| {
             Error::new(
-                "SHADER_FILE_MISSING",
+                "shader.file_missing",
                 format!("The shader file {} cannot be read", s.path),
                 "Check the path; relative paths start at the working directory of the process.",
             )
@@ -424,7 +424,7 @@ fn failure(s: &ShaderSource, step: &str, raw: &str, diagnostics: Vec<Diagnostic>
         None => "Read the message; it is all the compiler said.".into(),
     };
     Error {
-        code: "SHADER_COMPILE",
+        code: "shader.compile",
         message,
         next_step,
         place,

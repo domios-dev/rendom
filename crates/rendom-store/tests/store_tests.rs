@@ -725,3 +725,259 @@ fn batched_apply_pending_recovery_and_variant_dry_run_and_expect_rev() {
     let err = SceneStore::open(&trunc_scene).load().unwrap_err();
     assert_eq!(err.code, "scene.invalid_json");
 }
+
+// ---------------------------------------------------------------------------
+// Cross-process concurrency & OS file-lock tests
+// ---------------------------------------------------------------------------
+
+/// Child worker for concurrent 30+30 `set` test.
+#[test]
+fn concurrent_set_worker_entry() {
+    if std::env::var("RENDOM_CONC_SET_WORKER").ok().as_deref() != Some("1") {
+        return;
+    }
+    use std::io::Write;
+    let scene_path = PathBuf::from(std::env::var("RENDOM_CONC_SCENE").unwrap());
+    let key = std::env::var("RENDOM_CONC_KEY").unwrap();
+    let count: usize = std::env::var("RENDOM_CONC_COUNT").unwrap().parse().unwrap();
+
+    // Wait for synchronized GO signal from parent.
+    println!("READY");
+    let _ = std::io::stdout().flush();
+    let mut go = String::new();
+    std::io::stdin().read_line(&mut go).unwrap();
+
+    let store = SceneStore::open(&scene_path);
+    for i in 1..=count {
+        let res = store
+            .set(&[(key.as_str(), json!(i))], &MutateOptions::default(), &NoopHook)
+            .unwrap_or_else(|e| panic!("worker {key} step {i} failed: {e}"));
+        assert!(!res.noop, "worker {key} step {i} unexpectedly noop");
+    }
+    println!("DONE|{count}");
+    let _ = std::io::stdout().flush();
+}
+
+#[test]
+fn two_processes_30_changes_each_give_61_revisions_and_both_last_values() {
+    use std::io::Write;
+    let dir = TempDir::new().unwrap();
+    let scene_path = dir.path().join("castle.json");
+    let store = SceneStore::create(&scene_path, castle_scene(), &NoopHook).unwrap();
+    assert_eq!(store.rev().unwrap(), 1);
+    let exe = std::env::current_exe().unwrap();
+
+    let spawn_worker = |key: &str| {
+        Command::new(&exe)
+            .args(["--exact", "concurrent_set_worker_entry", "--nocapture"])
+            .env("RENDOM_CONC_SET_WORKER", "1")
+            .env("RENDOM_CONC_SCENE", &scene_path)
+            .env("RENDOM_CONC_KEY", key)
+            .env("RENDOM_CONC_COUNT", "30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn concurrent set worker")
+    };
+
+    let mut c1 = spawn_worker("person.step");
+    let mut c2 = spawn_worker("hall.step");
+
+    let mut r1 = BufReader::new(c1.stdout.take().unwrap());
+    let mut r2 = BufReader::new(c2.stdout.take().unwrap());
+    wait_for_line(&mut r1, "READY");
+    wait_for_line(&mut r2, "READY");
+
+    // Release both processes at the same instant.
+    writeln!(c1.stdin.as_mut().unwrap(), "GO").unwrap();
+    writeln!(c2.stdin.as_mut().unwrap(), "GO").unwrap();
+    drop(c1.stdin.take());
+    drop(c2.stdin.take());
+
+    wait_for_line(&mut r1, "DONE|30");
+    wait_for_line(&mut r2, "DONE|30");
+    assert!(c1.wait().unwrap().success(), "worker 1 failed");
+    assert!(c2.wait().unwrap().success(), "worker 2 failed");
+
+    let (rev, scene) = store.load().unwrap();
+    assert_eq!(rev, 61, "1 initial + 30 + 30 must equal 61 revisions");
+    assert_eq!(store.log().unwrap().len(), 61);
+    assert_eq!(scene["objects"][8]["step"], json!(30), "person last value must be 30");
+    assert_eq!(scene["objects"][3]["step"], json!(30), "hall last value must be 30");
+
+    // Every single revision snapshot 1..=61 must be intact and readable.
+    for r in 1..=61 {
+        assert!(store.at(r).is_ok(), "revision {r} missing or unreadable");
+    }
+}
+
+/// Child worker for concurrent `--expect-rev` race test.
+#[test]
+fn expect_rev_race_worker_entry() {
+    if std::env::var("RENDOM_RACE_WORKER").ok().as_deref() != Some("1") {
+        return;
+    }
+    use std::io::Write;
+    let scene_path = PathBuf::from(std::env::var("RENDOM_RACE_SCENE").unwrap());
+    let key = std::env::var("RENDOM_RACE_KEY").unwrap();
+    let val: i64 = std::env::var("RENDOM_RACE_VAL").unwrap().parse().unwrap();
+    let expect_rev: u64 = std::env::var("RENDOM_RACE_EXPECT").unwrap().parse().unwrap();
+
+    println!("READY");
+    let _ = std::io::stdout().flush();
+    let mut go = String::new();
+    std::io::stdin().read_line(&mut go).unwrap();
+
+    let store = SceneStore::open(&scene_path);
+    match store.set(
+        &[(key.as_str(), json!(val))],
+        &MutateOptions {
+            dry_run: false,
+            expect_rev: Some(expect_rev),
+        },
+        &NoopHook,
+    ) {
+        Ok(res) => println!("RESULT|OK|{}", res.rev),
+        Err(err) => {
+            let present = err
+                .details
+                .as_ref()
+                .and_then(|d| d.get("present_rev"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            println!("RESULT|ERR|{}|{}", err.code, present);
+        }
+    }
+    let _ = std::io::stdout().flush();
+}
+
+#[test]
+fn two_processes_same_moment_with_expect_rev_one_wins_and_other_gets_rev_conflict() {
+    use std::io::Write;
+    let dir = TempDir::new().unwrap();
+    let scene_path = dir.path().join("castle.json");
+    let store = SceneStore::create(&scene_path, castle_scene(), &NoopHook).unwrap();
+    let exe = std::env::current_exe().unwrap();
+
+    // Repeat 5 synchronized rounds to prove deterministic single-winner serialization.
+    for round in 1..=5u64 {
+        let cur_rev = store.rev().unwrap();
+        assert_eq!(cur_rev, round);
+
+        let spawn_racer = |key: &str, val: u64| {
+            Command::new(&exe)
+                .args(["--exact", "expect_rev_race_worker_entry", "--nocapture"])
+                .env("RENDOM_RACE_WORKER", "1")
+                .env("RENDOM_RACE_SCENE", &scene_path)
+                .env("RENDOM_RACE_KEY", key)
+                .env("RENDOM_RACE_VAL", val.to_string())
+                .env("RENDOM_RACE_EXPECT", cur_rev.to_string())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .expect("spawn race worker")
+        };
+
+        let mut c1 = spawn_racer("person.race", round * 10 + 1);
+        let mut c2 = spawn_racer("hall.race", round * 10 + 2);
+
+        let mut r1 = BufReader::new(c1.stdout.take().unwrap());
+        let mut r2 = BufReader::new(c2.stdout.take().unwrap());
+        wait_for_line(&mut r1, "READY");
+        wait_for_line(&mut r2, "READY");
+
+        writeln!(c1.stdin.as_mut().unwrap(), "GO").unwrap();
+        writeln!(c2.stdin.as_mut().unwrap(), "GO").unwrap();
+        drop(c1.stdin.take());
+        drop(c2.stdin.take());
+
+        let res1 = read_prefixed_line(&mut r1, "RESULT|");
+        let res2 = read_prefixed_line(&mut r2, "RESULT|");
+        assert!(c1.wait().unwrap().success());
+        assert!(c2.wait().unwrap().success());
+
+        let expected_ok = format!("OK|{}", cur_rev + 1);
+        let expected_err = format!("ERR|scene.rev_conflict|{}", cur_rev + 1);
+        let outcomes = [res1, res2];
+        let wins = outcomes.iter().filter(|o| **o == expected_ok).count();
+        let conflicts = outcomes.iter().filter(|o| **o == expected_err).count();
+        assert_eq!(
+            (wins, conflicts),
+            (1, 1),
+            "round {round}: expected 1 win and 1 rev_conflict, got {outcomes:?}"
+        );
+        assert_eq!(store.rev().unwrap(), cur_rev + 1);
+    }
+}
+
+#[test]
+fn killed_lock_holder_causes_scene_busy_while_alive_and_releases_on_death() {
+    let dir = TempDir::new().unwrap();
+    let scene_path = dir.path().join("castle.json");
+    let store = SceneStore::create(&scene_path, castle_scene(), &NoopHook).unwrap();
+    let exe = std::env::current_exe().unwrap();
+
+    // Start a real child writer that acquires the exclusive OS lock and pauses mid-write.
+    let mut child = Command::new(&exe)
+        .args(["--exact", "kill_worker_entry", "--nocapture"])
+        .env("RENDOM_KILL_WORKER", "1")
+        .env("RENDOM_KILL_SCENE", &scene_path)
+        .env("RENDOM_KILL_CHUNK", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn lock holder");
+
+    let pid = child.id();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let info = read_prefixed_line(&mut reader, "MID_WRITE|");
+    let tmp_path = PathBuf::from(info.split('|').next().unwrap());
+
+    // While child holds the OS lock, another writer with a short timeout gets `scene.busy`.
+    let busy_store = SceneStore::open(&scene_path)
+        .with_lock_timeout(std::time::Duration::from_millis(120));
+    let busy_err = busy_store
+        .set(&[("seed", json!(777))], &MutateOptions::default(), &NoopHook)
+        .unwrap_err();
+    assert_eq!(busy_err.code, "scene.busy");
+    assert_eq!(busy_err.exit_code, ExitCode::Conflict);
+    assert!(!busy_err.next.is_empty());
+
+    // Kill the holder by exact PID; the OS releases its lock automatically.
+    kill_exact_pid(pid);
+    let status = child.wait().expect("wait for killed lock holder");
+    assert!(!status.success());
+    let _ = fs::remove_file(&tmp_path);
+
+    // Next writer is NOT blocked: reconciles the killed write and commits rev 2 cleanly.
+    let res = SceneStore::open(&scene_path)
+        .with_lock_timeout(std::time::Duration::from_millis(500))
+        .set(&[("seed", json!(777))], &MutateOptions::default(), &NoopHook)
+        .unwrap();
+    assert_eq!(res.rev, 2);
+    assert_eq!(store.load().unwrap().1["seed"], json!(777));
+}
+
+fn wait_for_line(reader: &mut BufReader<impl std::io::Read>, expected: &str) {
+    let mut line = String::new();
+    while reader.read_line(&mut line).unwrap() > 0 {
+        if line.trim() == expected {
+            return;
+        }
+        line.clear();
+    }
+    panic!("child exited before printing '{expected}'");
+}
+
+fn read_prefixed_line(reader: &mut BufReader<impl std::io::Read>, prefix: &str) -> String {
+    let mut line = String::new();
+    while reader.read_line(&mut line).unwrap() > 0 {
+        if let Some(rest) = line.trim().strip_prefix(prefix) {
+            return rest.to_string();
+        }
+        line.clear();
+    }
+    panic!("child exited before printing prefix '{prefix}'");
+}

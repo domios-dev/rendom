@@ -45,7 +45,7 @@ fn open() -> Result<Session> {
     );
     if !dll.is_file() {
         return Err(Error::new(
-            "TOOLS_MISSING",
+            "tools.missing",
             format!("The shader compiler {} is missing", dll.display()),
             next,
         ));
@@ -60,7 +60,7 @@ fn open() -> Result<Session> {
     let g = unsafe { rendom_slang_open(wide.as_ptr()) };
     if g.is_null() {
         return Err(Error::new(
-            "TOOLS_BROKEN",
+            "tools.broken",
             format!("The shader compiler {} does not load", dll.display()),
             next,
         ));
@@ -70,7 +70,7 @@ fn open() -> Result<Session> {
         .into_owned();
     if !RELEASE.ends_with(version.trim_start_matches('v')) {
         return Err(Error::new(
-            "TOOLS_BROKEN",
+            "tools.broken",
             format!("The shader compiler in {RELEASE} says it is version {version}"),
             next,
         ));
@@ -156,7 +156,7 @@ pub(crate) fn compile(
     let c = |s: &str| {
         CString::new(s).map_err(|_| {
             Error::new(
-                "SHADER_SOURCE",
+                "shader.source",
                 format!("{} holds a zero byte", i.path),
                 "Save the shader as plain UTF-8 text.",
             )

@@ -18,7 +18,7 @@
 //! - **Lifetime.** Handles are cheap clones. A thing goes when its last handle and the last submission using it are
 //!   gone. Nothing on the card outlives the [`Device`].
 //! - **Failure.** Every call returns [`Error`] with code, message and next step. After a lost device every further
-//!   call fails with `GPU_DEVICE_LOST`; drop everything and open a new device. Waiting never lasts for ever.
+//!   call fails with `gpu.device_lost`; drop everything and open a new device. Waiting never lasts for ever.
 //! - **Settings.** `RENDOM_VALIDATION=1` turns the validation layer on; [`Device::check`] then fails if it complained.
 mod accel;
 mod commands;

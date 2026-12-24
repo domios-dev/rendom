@@ -296,7 +296,7 @@ impl Runner {
             let bytes = b.read()?;
             if bytes[*size as usize..][..8] != f.serial.to_le_bytes() {
                 return Err(Error::new(
-                    "GPU_FRAME_INCOMPLETE",
+                    "gpu.frame_incomplete",
                     format!(
                         "{}: the pixels in '{}' are not those of this frame",
                         r.report.frame,
@@ -436,7 +436,7 @@ impl Runner {
         for (i, p) in g.passes.iter().enumerate().filter(|(i, _)| live[*i]) {
             // an error of the card itself has no line; everything else belongs to the pass
             let here = |e: Error| {
-                if e.code == "GPU_DEVICE_LOST" {
+                if e.code == "gpu.device_lost" {
                     e
                 } else {
                     e.at(p.place)
@@ -726,7 +726,7 @@ impl Finished {
         match self.readbacks.get(r.index as usize) {
             Some((b, size)) if r.graph == self.graph => Ok(&b.read()?[..*size as usize]),
             _ => Err(Error::new(
-                "GRAPH_FOREIGN_ID",
+                "graph.foreign_id",
                 format!("'{}' did not read this back", self.report.frame),
                 "Ask with the Readback you got from the same graph.",
             )),
@@ -766,7 +766,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 fn kind_error(g: &Graph, id: Id) -> Error {
     Error::new(
-        "GRAPH_KIND",
+        "graph.kind",
         format!(
             "'{}' is of the wrong kind for this pass",
             g.resources[id.index as usize].name()
