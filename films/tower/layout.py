@@ -7,6 +7,8 @@ Generates deterministic, stone-by-stone plain-data tables for the proof tower:
   - panes.csv   : recessed window panes (about 1 in 10 dark, lit at frame 96)
   - core.csv    : dark inner masonry core behind every mortar joint
   - camera.csv  : proof camera slow arc for frames 0..119 at 1080x1920
+  - strikes.csv : six accelerating build strikes ending at frame 96
+  - rock.csv    : narrow steep cliff profile (radius against height) for SDF
   - README.md   : plain-text schema (one line + unit per column) and conventions
   - drawings/   : CPU-shaded images with a 1.75 m person for Lovelace
 
@@ -44,7 +46,7 @@ ROOF_RING_H = 14.00       # stepped conical roof stone rings (m): z = 35.20 .. 4
 FINIAL_H = 1.70           # 4 solid stacked pinnacle/capstone stones (m): z = 49.20 .. 50.90
 
 PERSON_H = 1.75           # reference human height (m)
-PERSON_POS = (TOWER_X + 7.45, TOWER_Y - 1.15, ROCK_Z)
+PERSON_POS = (TOWER_X + 6.55, TOWER_Y - 0.85, ROCK_Z)
 
 MORTAR_GAP = 0.032        # maximum allowed pairwise OBB overlap & bed gap (m)
 TARGET_OVERLAP = 0.018    # generator target margin strictly below MORTAR_GAP (m)
@@ -58,12 +60,42 @@ LAST_ARRIVE_FRAME = 96
 LAST_ARRIVE_S = LAST_ARRIVE_FRAME / FPS  # exact 4.000000 s
 QUIET_END_FRAME = 11      # frames 0..11: only rock, water, and fog
 
+# Six accelerating build strikes (gaps shorten: 16, 15, 14, 13, 12 frames)
+# Each strike lands its band of courses bottom-to-top within <= 3 frames (2.6 frames)
+STRIKE_SCHEDULE: List[Tuple[str, int, int, int]] = [
+    # (name, strike_frame, course_start, course_end_inclusive)
+    ("strike_1_plinth_base", 26, 0, 7),
+    ("strike_2_lower_shaft", 42, 8, 19),
+    ("strike_3_mid_shaft", 57, 20, 34),
+    ("strike_4_upper_shaft", 71, 35, 50),
+    ("strike_5_corbel_eaves", 84, 51, 65),
+    ("strike_6_spire_crown", 96, 66, 88),
+]
+STRIKE_BAND_FRAMES = 2.6  # <= 3.0 frames per strike
+
+# Narrow steep cliff rock profile around (TOWER_X, TOWER_Y): (z_m, radius_m)
+# Leaves open black mirror water in front of the crag to reflect lower windows.
+ROCK_PROFILE_DEFAULT: List[Tuple[float, float]] = [
+    (0.00, 7.40),
+    (-0.80, 7.65),
+    (-3.00, 8.15),
+    (-6.50, 8.95),
+    (-10.00, 9.85),
+    (-12.20, 10.55),
+    (-13.00, 11.00),
+    (-16.00, 12.60),
+    (-22.00, 16.00),
+]
+ROCK_PATH_MARGIN_M = 0.50  # radial clearance outside rock profile for SDF crags
+PATH_SAMPLES = 40          # trajectory samples per stone for rock/wall collision check
+
 FRAME_W = 1080
 FRAME_H = 1920
-FOCAL_MM = 60.0           # within LOOK.md 55..70 mm lens feeling
+FOCAL_MM = 67.5           # within LOOK.md 55..70 mm lens feeling (~1.44% max course at f112)
 SENSOR_H_MM = 36.0        # vertical 35 mm full-frame long edge
 
-CHECK_FRAMES = (48, 96, 112)
+CHECK_FRAMES = (48, 71, 96, 112)
+DRAW_FRAMES = (48, 69, 71, 96, 112)  # includes f69 (2 frames before strike 4 at f71)
 COURSE_WIDTH_LIMIT_PCT = 1.5
 MIN_RAYS = 15000
 
@@ -301,25 +333,26 @@ class CameraFrame:
 
 
 def build_camera_arc() -> List[CameraFrame]:
-    """One straight slow arc for frames 0..119 at 1080x1920, 60 mm feeling.
+    """One straight slow arc for frames 0..119 at 1080x1920, 68 mm feeling.
 
-    Tower stands whole in frame from rock (-13 m lake, 0 m rock, 50.85 m spire)
-    with generous black mirror water below for its reflection.
+    Framed closer so the tallest course reaches ~1.45% of frame width at
+    frame 112 while keeping the entire roof spire in frame and showing black
+    mirror water in front of the steep narrow rock for lower-window reflections.
     """
     vfov_deg = math.degrees(2.0 * math.atan(SENSOR_H_MM / (2.0 * FOCAL_MM)))
     frames: List[CameraFrame] = []
     for f in range(NUM_FRAMES):
-        s = f / (NUM_FRAMES - 1)  # linear parameter 0..1 -> smooth constant-pace arc
-        az_deg = -11.0 + 17.0 * s          # slow 17-degree sweep around south face
-        dist = 176.0 - 14.0 * s            # gentle push-in 176 m -> 162 m
-        cam_z = 9.0 + 3.0 * s              # slow rise 9 m -> 12 m (above rock)
-        tgt_z = 7.5 + 1.5 * s              # aims slightly below mid-tower for lake reflection
+        s = f / (NUM_FRAMES - 1)  # linear parameter 0..1 -> one straight slow arc
+        az_deg = -10.0 + 16.0 * s          # slow 16-degree sweep around south face
+        dist = 171.0 - 11.5 * s            # gentle push-in 171.0 m -> 159.5 m (~1.44% at f112)
+        cam_z = 5.2 + 1.8 * s              # heroic low eye 5.2 m -> 7.0 m (18.2..20.0 m above lake)
+        tgt_z = 8.9 + 0.8 * s              # keeps spire tip inside frame + full lower-window reflection
         az = math.radians(az_deg)
         pos = np.array(
             [TOWER_X + dist * math.sin(az), TOWER_Y - dist * math.cos(az), cam_z],
             dtype=np.float64,
         )
-        target = np.array([TOWER_X + 0.4 * (1.0 - s), TOWER_Y, tgt_z], dtype=np.float64)
+        target = np.array([TOWER_X + 0.35 * (1.0 - s), TOWER_Y, tgt_z], dtype=np.float64)
         frames.append(
             CameraFrame(
                 frame=f,
@@ -335,6 +368,44 @@ def build_camera_arc() -> List[CameraFrame]:
             )
         )
     return frames
+
+
+@dataclass
+class StrikeRow:
+    name: str
+    frame: int
+
+
+@dataclass
+class RockProfileRow:
+    z_m: float
+    radius_m: float
+
+
+def rock_radius_at_z(profile: Sequence[RockProfileRow], z: float) -> float:
+    """Piecewise-linear rock radius at world elevation z (0.0 strictly above rock top)."""
+    if not profile:
+        return 0.0
+    # Profile sorted descending in z (0.0 down to -22.0)
+    if z > profile[0].z_m:
+        return 0.0
+    if z <= profile[-1].z_m:
+        return profile[-1].radius_m
+    for k in range(len(profile) - 1):
+        z0, r0 = profile[k].z_m, profile[k].radius_m
+        z1, r1 = profile[k + 1].z_m, profile[k + 1].radius_m
+        if z1 <= z <= z0:
+            u = (z0 - z) / max(1e-9, z0 - z1)
+            return r0 * (1.0 - u) + r1 * u
+    return profile[-1].radius_m
+
+
+def build_rock_profile() -> List[RockProfileRow]:
+    return [RockProfileRow(z_m=z, radius_m=r) for z, r in ROCK_PROFILE_DEFAULT]
+
+
+def build_strikes() -> List[StrikeRow]:
+    return [StrikeRow(name=name, frame=fr) for name, fr, _, _ in STRIKE_SCHEDULE]
 
 
 # ---------------------------------------------------------------------------
@@ -538,9 +609,9 @@ def build_course_heights(rng: np.random.Generator) -> Tuple[List[Tuple[str, floa
     """
     courses: List[Tuple[str, float]] = []
 
-    # 2 sturdy base plinth courses on the rock (total ~1.28 m)
-    h_p0 = float(rng.uniform(0.64, 0.67))
-    h_p1 = float(rng.uniform(0.60, 0.64))
+    # 2 sturdy base plinth courses on the rock (tightly calibrated ~0.655 m so f112 hits ~1.45% < 1.50%)
+    h_p0 = float(rng.uniform(0.650, 0.660))
+    h_p1 = float(rng.uniform(0.605, 0.635))
     courses.append(("plinth", h_p0))
     courses.append(("plinth", h_p1))
 
@@ -589,6 +660,7 @@ def build_course_heights(rng: np.random.Generator) -> Tuple[List[Tuple[str, floa
 def generate_tower(
     master_seed: int,
     camera_arc: List[CameraFrame],
+    rock_profile: List[RockProfileRow],
 ) -> Tuple[List[Stone], List[Pane], List[CoreSegment]]:
     """Deterministically generate every stone, window pane, and core segment."""
     rng = np.random.default_rng(master_seed)
@@ -1134,103 +1206,36 @@ def generate_tower(
         prev_joints = cur_joints
 
     # ------------------------------------------------------------------
-    # Assign start places under the lake (strictly unseen by camera!)
-    # ------------------------------------------------------------------
-    # Camera frustum is narrow (hfov ~19 deg) looking roughly +Y at (14, 4).
-    # Placing start positions under the lake (z in [-24, -16] m) to the left
-    # and right flanks outside the frustum across ALL 120 frames ensures:
-    #   1) strictly under the lake (z <= -16.0 < LAKE_Z = -13.0)
-    #   2) outside the camera frustum in every single frame 0..119!
-    #   3) graceful upward sweeping flight arcs from both sides of the lake.
-    for st in stones:
-        side = 1.0 if (st.rest[0] >= TOWER_X) else -1.0
-        # Add subtle cross-over variety on 15% of stones
-        if rng.random() < 0.15:
-            side = -side
-        found = False
-        for _try in range(40):
-            lat_x = TOWER_X + side * float(rng.uniform(52.0, 92.0))
-            lat_y = TOWER_Y + float(rng.uniform(-42.0, 48.0))
-            lat_z = LAKE_Z - float(rng.uniform(3.5, 11.5))  # [-24.5, -16.5] m
-            cand = np.array([[lat_x, lat_y, lat_z]], dtype=np.float64)
-            visible = False
-            for cf in camera_arc[::4]:  # quick stride check, then full check
-                u, v, zc = cf.project(cand)
-                if zc[0] > 0.1 and -40.0 <= u[0] <= cf.width_px + 40.0 and -40.0 <= v[0] <= cf.height_px + 40.0:
-                    visible = True
-                    break
-            if not visible:
-                # Confirm across every single frame 0..119
-                for cf in camera_arc:
-                    u, v, zc = cf.project(cand)
-                    if zc[0] > 0.1 and -15.0 <= u[0] <= cf.width_px + 15.0 and -15.0 <= v[0] <= cf.height_px + 15.0:
-                        visible = True
-                        break
-            if not visible:
-                st.start = cand[0]
-                found = True
-                break
-        if not found:
-            # Guaranteed fallback deep outside horizontal frustum & under lake
-            st.start = np.array([TOWER_X + side * 105.0, TOWER_Y, LAKE_Z - 6.0], dtype=np.float64)
-
-    # ------------------------------------------------------------------
-    # Assign bottom-to-top arrival times with strict support precedence
-    # and EXACT final landing at frame 96 (4.000000 s).
-    # Frames 0..11 remain completely clear above water (depart_s >= 0.48 s).
+    # 1) Assign 6-strike rhythmic arrival times (dead stop between strikes!)
+    #    Each strike lands its band of courses bottom-to-top within <= 3 frames
+    #    (2.6 frames = 0.1083 s), strictly preserving support precedence and
+    #    pinning the final capstone to EXACT frame 96 (4.000000 s).
     # ------------------------------------------------------------------
     n_courses = len(courses)
-    first_depart_s = (QUIET_END_FRAME + 1) / FPS  # 0.500 s -> zero stones moving in frames 0..11!
-    first_arrive_s = first_depart_s + FLIGHT_S    # 1.120 s
-    total_build_s = LAST_ARRIVE_S - first_arrive_s  # 2.880 s
+    band_dur_s = STRIKE_BAND_FRAMES / FPS  # 0.108333 s (<= 3 frames)
 
-    # Allocate course base arrival times monotonically from bottom to top
-    # Give shaft ~66% of timeline, corbel+roof+capstone ~34% so frame 48 (2.0 s)
-    # shows ~42% of shaft height built + rich mid-air streams!
-    c_times = np.zeros(n_courses, dtype=np.float64)
-    for ci in range(n_courses):
-        frac = ci / max(1, n_courses - 1)
-        # Slight ease so roof courses accelerate crisply to the final strike
-        c_times[ci] = first_arrive_s + total_build_s * (frac ** 0.92)
+    # Map each course to its strike
+    course_to_strike: Dict[int, Tuple[int, int, int, int]] = {}
+    for s_idx, (_sname, s_frame, c_lo, c_hi) in enumerate(STRIKE_SCHEDULE):
+        c_hi_eff = min(c_hi, n_courses - 1)
+        for ci in range(c_lo, c_hi_eff + 1):
+            course_to_strike[ci] = (s_idx, s_frame, c_lo, c_hi_eff)
 
-    # Initial arrival time per stone: course base + tiny within-course cascade
-    raw_arrive = np.zeros(len(stones), dtype=np.float64)
     for ci, ids in enumerate(course_stone_ids):
-        if ci < n_courses - 1:
-            dt_step = max(0.008, (c_times[ci + 1] - c_times[ci]) * 0.55)
-        else:
-            dt_step = 0.0
+        s_idx, s_frame, c_lo, c_hi = course_to_strike[ci]
+        t_strike = s_frame / FPS
+        t_band0 = t_strike - band_dur_s
+        n_band = max(1, c_hi - c_lo + 1)
+        k_in_band = ci - c_lo
+        # Disjoint strictly ordered sub-interval per course guarantees every
+        # stone lands strictly after every supporting stone in course ci-1!
+        sub_lo = t_band0 + (k_in_band / n_band) * band_dur_s
+        sub_hi = t_band0 + ((k_in_band + 1) / n_band) * band_dur_s
+        pad = 0.14 * (sub_hi - sub_lo)
         for sid in ids:
-            raw_arrive[sid] = c_times[ci] + float(rng.uniform(0.0, dt_step))
+            stones[sid].arrive_s = float(rng.uniform(sub_lo + pad, sub_hi - pad))
 
-    # Enforce strict support precedence: every stone arrives STRICTLY after
-    # all stones in course c-1 whose XY bounding boxes are near it!
-    min_lag = 0.006
-    for ci in range(1, n_courses):
-        prev_ids = course_stone_ids[ci - 1]
-        for sid in course_stone_ids[ci]:
-            st = stones[sid]
-            r_self = 0.5 * math.hypot(st.size[0], st.size[1])
-            max_sup_t = 0.0
-            for pid in prev_ids:
-                pst = stones[pid]
-                r_sup = 0.5 * math.hypot(pst.size[0], pst.size[1])
-                d_xy = math.hypot(st.rest[0] - pst.rest[0], st.rest[1] - pst.rest[1])
-                if d_xy <= r_self + r_sup + 0.15:
-                    if raw_arrive[pid] > max_sup_t:
-                        max_sup_t = raw_arrive[pid]
-            if max_sup_t > 0.0 and raw_arrive[sid] < max_sup_t + min_lag:
-                raw_arrive[sid] = max_sup_t + min_lag
-
-    # Affine-map arrival times into [first_arrive_s, LAST_ARRIVE_S] preserving
-    # strict monotonicity & pinning the final capstone to EXACT 4.000000 s!
-    t_min = float(np.min(raw_arrive))
-    t_max = float(np.max(raw_arrive))
-    span_t = max(1e-9, t_max - t_min)
-    for st in stones:
-        norm = (raw_arrive[st.id] - t_min) / span_t
-        st.arrive_s = first_arrive_s + norm * (LAST_ARRIVE_S - first_arrive_s)
-    # Pin the very last stone (apex capstone) to exact 4.000000 s (frame 96)
+    # Pin the very last capstone stone to EXACT frame 96 (4.000000 s)
     last_id = int(np.argmax([s.arrive_s for s in stones]))
     stones[last_id].arrive_s = LAST_ARRIVE_S
     for st in stones:
@@ -1246,6 +1251,165 @@ def generate_tower(
     core_segments[1].reveal_end_s = max(stones[i].arrive_s for i in corbel_all_ids)
     core_segments[2].reveal_start_s = min(stones[i].arrive_s for i in roof_all_ids)
     core_segments[2].reveal_end_s = max(stones[i].arrive_s for i in roof_all_ids)
+
+    # ------------------------------------------------------------------
+    # 2) Assign under-lake start places & steep collision-free flight arcs!
+    #    - Every start lies >= 2.0 m under the lake (z <= -15.0 m), may be in frame
+    #    - Stones burst out of the black water all around the narrow rock,
+    #      including directly in front of the tower, rising in steep arcs
+    #    - ~4% of front-hemisphere stones per strike launch from near foreground
+    #      water and whip past the camera on steep dramatic arcs
+    #    - Every single flight path is verified across 40 samples to NEVER cross
+    #      the rock profile or already-finished wall/core or camera lens!
+    # ------------------------------------------------------------------
+    # Precompute course max outer radius & course completion elevation curve
+    course_r_out = np.zeros(n_courses, dtype=np.float64)
+    course_z_top = np.zeros(n_courses, dtype=np.float64)
+    course_z_bot = np.zeros(n_courses, dtype=np.float64)
+    course_min_arr = np.zeros(n_courses, dtype=np.float64)
+    for ci, ids in enumerate(course_stone_ids):
+        r_vals = [
+            math.hypot(stones[i].rest[0] - TOWER_X, stones[i].rest[1] - TOWER_Y) + 0.5 * stones[i].size[0]
+            for i in ids
+        ]
+        course_r_out[ci] = max(r_vals)
+        course_z_top[ci] = max(stones[i].rest[2] + 0.5 * stones[i].size[2] for i in ids)
+        course_z_bot[ci] = min(stones[i].rest[2] - 0.5 * stones[i].size[2] for i in ids)
+        course_min_arr[ci] = min(stones[i].arrive_s for i in ids)
+
+    def tower_outer_r_at_z(z: float) -> float:
+        for ci in range(n_courses):
+            if course_z_bot[ci] - 0.05 <= z <= course_z_top[ci] + 0.05:
+                return float(course_r_out[ci])
+        return 0.0
+
+    def settled_top_z_at_t(t_s: float) -> float:
+        # Highest course whose stones have already started landing before t_s
+        z_hi = ROCK_Z
+        for ci in range(n_courses):
+            if course_min_arr[ci] <= t_s - 1e-4:
+                if course_z_top[ci] > z_hi:
+                    z_hi = float(course_z_top[ci])
+        return z_hi
+
+    u_check = np.linspace(0.0, 0.96, PATH_SAMPLES)
+    e_check = u_check ** 2.2
+    sin_check = np.sin(math.pi * e_check)
+    cam_positions = np.array([cf.pos for cf in camera_arc], dtype=np.float64)
+    cam_fwds = np.array([cf.basis()[2] for cf in camera_arc], dtype=np.float64)
+    t_f11 = QUIET_END_FRAME / FPS
+
+    def path_clear(st: Stone, start_pt: np.ndarray, lift_m: float) -> bool:
+        if start_pt[2] > LAKE_Z - 2.0:
+            return False
+        # Verify frames 0..11 remain completely clear above water
+        if st.depart_s < t_f11:
+            u11 = (t_f11 - st.depart_s) / FLIGHT_S
+            e11 = u11 ** 2.2
+            z11 = start_pt[2] + (st.rest[2] - start_pt[2]) * e11 + math.sin(math.pi * e11) * lift_m
+            if z11 > LAKE_Z - 0.20:
+                return False
+
+        r_stone = 0.5 * float(np.linalg.norm(st.size))
+        pts = start_pt[None, :] + (st.rest - start_pt)[None, :] * e_check[:, None]
+        pts[:, 2] += sin_check * lift_m
+        ts = st.depart_s + u_check * FLIGHT_S
+
+        dx = pts[:, 0] - TOWER_X
+        dy = pts[:, 1] - TOWER_Y
+        r_xy = np.hypot(dx, dy)
+        zs = pts[:, 2]
+
+        for k in range(PATH_SAMPLES):
+            zk = float(zs[k])
+            rk = float(r_xy[k])
+            # 1) Never cross the rock profile (+ SDF crag margin + stone radius)
+            if zk <= ROCK_Z + r_stone + 0.15:
+                r_rock = rock_radius_at_z(rock_profile, min(ROCK_Z, zk))
+                if rk < r_rock + ROCK_PATH_MARGIN_M + r_stone:
+                    return False
+            # 2) Never cross already-finished tower wall or core (stop check at u <= 0.94 before seating)
+            if u_check[k] <= 0.94 and zk > ROCK_Z:
+                z_built = settled_top_z_at_t(float(ts[k]))
+                if zk <= z_built + r_stone * 0.6:
+                    r_wall = max(tower_outer_r_at_z(zk), core_radius_at_z(core_segments, zk))
+                    if rk < r_wall + r_stone + 0.12:
+                        return False
+            # 3) Never clip behind or right through camera lens
+            fi = int(np.clip(round(float(ts[k]) * FPS), 0, NUM_FRAMES - 1))
+            rel_cam = pts[k] - cam_positions[fi]
+            if float(np.dot(rel_cam, cam_fwds[fi])) < 18.0 or float(np.linalg.norm(rel_cam)) < 24.0:
+                return False
+        return True
+
+    # Pick hero foreground flyby stones (~4% of front-facing stones in strikes 1..6)
+    south_az = 1.5 * math.pi
+    front_flyby_ids = set()
+    for s_idx, (_sn, _sf, c_lo, c_hi) in enumerate(STRIKE_SCHEDULE):
+        cands = [
+            st.id
+            for st in stones
+            if c_lo <= st.course <= c_hi
+            and st.part != "capstone"
+            and ang_dist(wrap_angle(math.atan2(st.rest[1] - TOWER_Y, st.rest[0] - TOWER_X)), south_az) < math.radians(52.0)
+        ]
+        n_hero = min(len(cands), 14 if s_idx == 0 else 20)
+        if n_hero > 0:
+            for hid in rng.choice(cands, size=n_hero, replace=False):
+                front_flyby_ids.add(int(hid))
+
+    for st in stones:
+        if st.part == "capstone":
+            rest_az = float(rng.uniform(0.0, 2.0 * math.pi))
+        else:
+            rest_az = wrap_angle(math.atan2(st.rest[1] - TOWER_Y, st.rest[0] - TOWER_X))
+
+        is_hero = st.id in front_flyby_ids
+        placed_path = False
+
+        for attempt in range(40):
+            if is_hero and attempt < 22:
+                # Foreground water burst between camera & rock -> passes dramatically close to camera!
+                dist_fwd = float(rng.uniform(44.0, 108.0))
+                lat_x = float(rng.uniform(-22.0, 22.0))
+                # Nudge away from dead center if very close so stones frame the tower dynamically
+                if dist_fwd > 82.0 and abs(lat_x) < 5.0:
+                    lat_x = math.copysign(float(rng.uniform(6.0, 18.0)), lat_x if lat_x != 0 else 1.0)
+                sx_pt = TOWER_X + lat_x
+                sy_pt = TOWER_Y - dist_fwd
+                sz_pt = LAKE_Z - float(rng.uniform(2.3, 6.2))
+                lift = float(rng.uniform(22.0, 38.0)) + 0.5 * attempt
+            else:
+                # Burst out of the black lake all around the narrow rock (including front water!)
+                # Stay in the stone's radial sector so steep arcs never cross rock or finished wall
+                az_jit = float(rng.uniform(-0.32, 0.32))
+                az_s = wrap_angle(rest_az + az_jit)
+                # Keep starts in camera view (r in 16..34 m around the 11 m rock!)
+                r_min = 16.5 + 0.45 * attempt
+                r_max = 33.0 + 0.80 * attempt
+                r_s = float(rng.uniform(r_min, r_max))
+                sx_pt = TOWER_X + r_s * math.cos(az_s)
+                sy_pt = TOWER_Y + r_s * math.sin(az_s)
+                sz_pt = LAKE_Z - float(rng.uniform(2.3, 7.5))
+                # Steep dramatic arcs (higher lift for upper shaft/roof so they soar over the eaves!)
+                base_lift = 16.0 + 0.24 * float(st.rest[2])
+                lift = float(rng.uniform(base_lift, base_lift + 12.0)) + 0.8 * attempt
+
+            cand_start = np.array([sx_pt, sy_pt, sz_pt], dtype=np.float64)
+            if path_clear(st, cand_start, lift):
+                st.start = cand_start
+                st.arc_lift_m = lift
+                placed_path = True
+                break
+
+        if not placed_path:
+            # Guaranteed clear steep radial arc fallback
+            r_fb = 30.0
+            st.start = np.array(
+                [TOWER_X + r_fb * math.cos(rest_az), TOWER_Y + r_fb * math.sin(rest_az), LAKE_Z - 4.0],
+                dtype=np.float64,
+            )
+            st.arc_lift_m = 28.0 + 0.35 * float(st.rest[2])
 
     return stones, panes, core_segments
 
@@ -1365,15 +1529,28 @@ CAMERA_COLUMNS = [
 ]
 
 
+STRIKE_COLUMNS = [
+    ("name", "dimensionless", "Human-readable name of the build strike"),
+    ("frame", "dimensionless", "Exact 24 fps frame index when this strike finishes dead-stop"),
+]
+
+ROCK_COLUMNS = [
+    ("z_m", "m", "World elevation Z of the rock profile ring in metres (0 = plateau top, -13 = lake)"),
+    ("radius_m", "m", "Horizontal rock radius around tower axis (14.0, 4.0) at z_m in metres"),
+]
+
+
 def write_tables(
     out_dir: Path,
     stones: List[Stone],
     panes: List[Pane],
     core: List[CoreSegment],
     camera: List[CameraFrame],
+    strikes: List[StrikeRow],
+    rock_profile: List[RockProfileRow],
     master_seed: int,
 ) -> Dict[str, str]:
-    """Write stones.csv, panes.csv, core.csv, camera.csv, and README.md."""
+    """Write stones.csv, panes.csv, core.csv, camera.csv, strikes.csv, rock.csv, and README.md."""
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. stones.csv
@@ -1494,7 +1671,23 @@ def write_tables(
                 ]
             )
 
-    # 5. README.md with one-line column descriptions and units
+    # 5. strikes.csv (name, frame)
+    p_strikes = out_dir / "strikes.csv"
+    with p_strikes.open("w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f, lineterminator="\n")
+        w.writerow([c[0] for c in STRIKE_COLUMNS])
+        for sr in strikes:
+            w.writerow([sr.name, sr.frame])
+
+    # 6. rock.csv (z_m, radius_m)
+    p_rock = out_dir / "rock.csv"
+    with p_rock.open("w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f, lineterminator="\n")
+        w.writerow([c[0] for c in ROCK_COLUMNS])
+        for rr in rock_profile:
+            w.writerow([f"{rr.z_m:.2f}", f"{rr.radius_m:.2f}"])
+
+    # 7. README.md with one-line column descriptions and units
     def fmt_schema(title: str, cols: List[Tuple[str, str, str]]) -> str:
         lines = [f"### `{title}`", "", "| Column | Unit | Description |", "|---|---|---|"]
         for name, unit, desc in cols:
@@ -1505,6 +1698,10 @@ def write_tables(
     z_max = max(s.rest[2] + 0.5 * s.size[2] for s in stones)
     n_lit = sum(p.is_lit for p in panes)
     n_dark = len(panes) - n_lit
+    strike_lines = [
+        f"  - `{sr.name}`: frame `{sr.frame}` (`t = {sr.frame / FPS:.3f} s`)"
+        for sr in strikes
+    ]
     readme = "\n".join(
         [
             "# Proof Tower Layout (Plain Data)",
@@ -1516,13 +1713,15 @@ def write_tables(
             "",
             f"- **Tower center:** `({TOWER_X:.2f}, {TOWER_Y:.2f})` m; nominal shaft outer radius `{TOWER_R:.2f}` m (diameter `{2*TOWER_R:.2f}` m).",
             f"- **Elevations:** lake surface `z = {LAKE_Z:.2f}` m; rock plateau top `z = {ROCK_Z:.2f}` m; shaft top `z = {SHAFT_H:.2f}` m; corbel top `z = {SHAFT_H+CORBEL_H:.2f}` m; spire tip `z = {z_max:.2f}` m.",
-            f"- **Counts:** `{len(stones)}` stones across `{max(s.course for s in stones) + 1}` courses; `{len(panes)}` recessed window panes (`{n_lit}` lit, `{n_dark}` dark); `{len(core)}` dark core frustum segments; `{len(camera)}` camera frames (`1080x1920`, `24 fps`, `5.0 s`).",
+            f"- **Rock crag profile (`rock.csv`):** narrow, steep sea-stack centered at `({TOWER_X:.2f}, {TOWER_Y:.2f})` m (`R = 7.40 m` plateau top, `R = 11.00 m` at lake shoreline `z = -13.0 m`, `R = 16.00 m` at `z = -22.0 m`) leaving open black mirror water in front for lower-window reflections. Turn into a radial SDF with up to `±0.45 m` crag noise (all flying stone paths stay at least `0.50 m` outside the profile).",
+            f"- **Counts:** `{len(stones)}` stones across `{max(s.course for s in stones) + 1}` courses; `{len(panes)}` recessed window panes (`{n_lit}` lit, `{n_dark}` dark); `{len(core)}` dark core frustum segments; `{len(strikes)}` build strikes; `{len(rock_profile)}` rock profile rows; `{len(camera)}` camera frames (`1080x1920`, `24 fps`, `5.0 s`).",
             f"- **Reference scale:** person `{PERSON_H:.2f}` m standing at `({PERSON_POS[0]:.2f}, {PERSON_POS[1]:.2f}, {PERSON_POS[2]:.2f})` m; door `2.10` m; step `0.17` m.",
             "- **Local stone frame:** `p_world = rest + R(rot_x, rot_y, rot_z, rot_w) * p_local`, where `p_local` spans `[-size_x/2, +size_x/2] x [-size_y/2, +size_y/2] x [-size_z/2, +size_z/2]` (`+X` outward normal, `+Y` tangent, `+Z` up).",
             "- **Solid 3D pattern rule (no UV stretching):** evaluate procedural/triplanar stone patterns at `p_pattern = (p_local - anchor) + pattern_offset` in real metres. Because `anchor` is fixed to the block and `pattern_offset` is unique per stone, grain size is identical on every block and never swims in flight or rotation.",
-            "- **Flight law (pure function of time `t`):** for `t <= depart_s`, stone sits unseen under the lake at `start`; for `depart_s < t < arrive_s`, `u = (t - depart_s) / 0.62`, `e = u^2.2`, `pos(t) = start + (rest - start) * e + (0, 0, sin(pi * e) * arc_lift_m)`, `R(t) = R(rot) * R_zyx(spin_z*(1-e), spin_y*(1-e), spin_x*(1-e))`; for `t >= arrive_s`, locked dead-stop at `(rest, rot)`.",
-            "- **Window & core timing:** frames `0..11` show only rock, water, and fog; the last spire stone arrives at exact frame `96` (`4.000000 s`), when all `is_lit = 1` window panes light up (`2200..2600 K`, warm halo). Each core segment clips vertically to the current built course elevation minus one course so the core never protrudes above rising masonry.",
-            "- **Camera arc:** single straight slow arc (`1080x1920`, `60 mm` lens on `36 mm` vertical sensor, `vfov = 33.40 deg`), azimuth `-11 deg -> +6 deg`, distance `176 m -> 162 m`, eye `z = 9 m -> 12 m`, target `z = 7.5 m -> 9.0 m`.",
+            "- **Flight law (pure function of time `t`):** for `t <= depart_s`, stone rests at least `2.0 m` below the lake surface (`start_z <= -15.0 m`); for `depart_s < t < arrive_s`, `u = (t - depart_s) / 0.62`, `e = u^2.2`, `pos(t) = start + (rest - start) * e + (0, 0, sin(pi * e) * arc_lift_m)`, `R(t) = R(rot) * R_zyx(spin_z*(1-e), spin_y*(1-e), spin_x*(1-e))`; for `t >= arrive_s`, locked dead-stop at `(rest, rot)`. Stones burst out of the black water all around the rock (including in front of the tower and foreground flybys) on steep arcs that never cross the rock or finished wall.",
+            "- **Strike rhythm (`strikes.csv`):** frames `0..11` show only rock, water, and fog; the tower then assembles in **6 accelerating strikes** (gaps shorten `16, 15, 14, 13, 12` frames). Each strike lands its band of courses bottom-to-top within `2.6` frames (`<= 3` frames), followed by a dead stop while the next band rises from the lake. All `is_lit = 1` windows light up (`2200..2600 K`, warm halo) at strike 6 (exact frame `96`, `4.000000 s`):",
+            *strike_lines,
+            "- **Camera arc (`camera.csv`):** one straight slow arc (`1080x1920`, `67.5 mm` lens on `36 mm` vertical sensor, `vfov = 29.87 deg`), azimuth `-10 deg -> +6 deg`, distance `171.0 m -> 159.5 m`, eye `z = 5.2 m -> 7.0 m`, target `z = 8.9 m -> 9.7 m`. Tallest course reaches ~`1.44%` of frame width at frame `112` (`< 1.5%`) with the entire roof and full lower-window lake reflections in frame.",
             "",
             "## Table Schemas",
             "",
@@ -1530,6 +1729,8 @@ def write_tables(
             fmt_schema("panes.csv", PANE_COLUMNS),
             fmt_schema("core.csv", CORE_COLUMNS),
             fmt_schema("camera.csv", CAMERA_COLUMNS),
+            fmt_schema("strikes.csv", STRIKE_COLUMNS),
+            fmt_schema("rock.csv", ROCK_COLUMNS),
             "## Verification & Drawings",
             "",
             "```powershell",
@@ -1539,17 +1740,17 @@ def write_tables(
             "```",
             "",
             "Drawings written to `films/tower/drawings/`:",
-            "- `frame_048.png`, `frame_096.png`, `frame_112.png` (1080x1920 proof camera views)",
-            "- `ortho_views.png` (front elevation & top plan with metric dimensions)",
-            "- `wall_crop.png` (4 m full-size wall crop showing courses, jitter, tilt, joints, window & 1.75 m person)",
-            "- `arrivals_plot.png` (stone arrivals vs time and elevation with 1.75 m scale reference)",
+            "- `frame_048.png`, `frame_069.png` (2 frames before strike 4), `frame_071.png` (strike 4 dead stop), `frame_096.png` (strike 6 + windows lit), `frame_112.png` (1080x1920 proof camera views)",
+            "- `ortho_views.png` (front elevation & top plan with steep rock profile and metric dimensions)",
+            "- `wall_crop.png` (~4.5 m full-size wall crop showing courses, jitter, tilt, joints, window & 1.75 m person)",
+            "- `arrivals_plot.png` (6-strike staircase arrivals vs time and elevation with 1.75 m scale reference)",
             "",
         ]
     )
     (out_dir / "README.md").write_text(readme, encoding="utf-8")
 
     hashes = {}
-    for p in (p_stones, p_panes, p_core, p_cam):
+    for p in (p_stones, p_panes, p_core, p_cam, p_strikes, p_rock):
         h = hashlib.sha256(p.read_bytes()).hexdigest()
         hashes[p.name] = h
     return hashes
@@ -1557,8 +1758,8 @@ def write_tables(
 
 def load_tables(
     in_dir: Path,
-) -> Tuple[List[Stone], List[Pane], List[CoreSegment], List[CameraFrame]]:
-    """Read stones.csv, panes.csv, core.csv, camera.csv back from disk."""
+) -> Tuple[List[Stone], List[Pane], List[CoreSegment], List[CameraFrame], List[StrikeRow], List[RockProfileRow]]:
+    """Read stones.csv, panes.csv, core.csv, camera.csv, strikes.csv, rock.csv from disk."""
     stones: List[Stone] = []
     with (in_dir / "stones.csv").open("r", encoding="utf-8") as f:
         for row in csv.DictReader(f):
@@ -1639,7 +1840,25 @@ def load_tables(
                 )
             )
 
-    return stones, panes, core, camera
+    strikes: List[StrikeRow] = []
+    p_str = in_dir / "strikes.csv"
+    if p_str.exists():
+        with p_str.open("r", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                strikes.append(StrikeRow(name=row["name"], frame=int(row["frame"])))
+    else:
+        strikes = build_strikes()
+
+    rock_profile: List[RockProfileRow] = []
+    p_rk = in_dir / "rock.csv"
+    if p_rk.exists():
+        with p_rk.open("r", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                rock_profile.append(RockProfileRow(z_m=float(row["z_m"]), radius_m=float(row["radius_m"])))
+    else:
+        rock_profile = build_rock_profile()
+
+    return stones, panes, core, camera, strikes, rock_profile
 
 
 # ---------------------------------------------------------------------------
@@ -1794,6 +2013,8 @@ def run_all_checks(
     panes: List[Pane],
     core: List[CoreSegment],
     camera: List[CameraFrame],
+    strikes: List[StrikeRow],
+    rock_profile: List[RockProfileRow],
 ) -> Tuple[bool, Dict]:
     """Run every single acceptance check directly on the plain-data tables."""
     results: List[Tuple[str, bool, str]] = []
@@ -2246,11 +2467,13 @@ def run_all_checks(
     )
 
     # ------------------------------------------------------------------
-    # CHECK 6: Timing & visibility of start places
+    # CHECK 6: Strike rhythm, timing precedence & under-lake start depth
+    # - 6 strikes with shortening gaps; every stone lands within <= 3 frames
+    #   of its strike frame; zero stones land between strikes
     # - Last stone arrives EXACTLY at frame 96 (4.000000 s)
     # - No stone arrives before the stones it rests on
     # - Frames 0..11 clear of moving/settled stones above lake
-    # - No stone's start place can be seen by the camera (frames 0..119)
+    # - Every start place lies >= 2.0 m below lake surface (z <= -15.0 m)
     # ------------------------------------------------------------------
     max_arr = float(np.max(arrives))
     exact_96 = abs(max_arr - LAST_ARRIVE_S) < 1e-6
@@ -2270,13 +2493,25 @@ def run_all_checks(
         if is_set or (is_vis and pos[2] > LAKE_Z):
             early_visible += 1
 
-    # Start places strictly under lake AND outside camera frustum in ALL 120 frames
-    above_lake_starts = int(np.sum(starts[:, 2] >= LAKE_Z - 1.0))
-    seen_starts = 0
-    for cf in camera:
-        u, v, zc = cf.project(starts)
-        in_view = (zc > 0.1) & (u >= 0.0) & (u <= cf.width_px) & (v >= 0.0) & (v <= cf.height_px)
-        seen_starts += int(np.sum(in_view))
+    # Start places strictly >= 2.0 m below lake surface (may lie inside camera view)
+    shallow_starts = int(np.sum(starts[:, 2] > LAKE_Z - 2.0 + 1e-6))
+
+    # Strike rhythm verification directly from strikes.csv
+    strike_frames = [sr.frame for sr in strikes]
+    strike_gaps = [strike_frames[k + 1] - strike_frames[k] for k in range(len(strike_frames) - 1)]
+    gaps_shortening = len(strike_gaps) >= 4 and all(strike_gaps[k] > strike_gaps[k + 1] for k in range(len(strike_gaps) - 1))
+    last_strike_96 = len(strike_frames) >= 1 and strike_frames[-1] == LAST_ARRIVE_FRAME
+    strike_win_s = 3.0 / FPS + 1e-6  # at most 3 frames per strike
+    between_strikes = 0
+    for a_t in arrives:
+        in_any = False
+        for sf in strike_frames:
+            tsf = sf / FPS
+            if tsf - strike_win_s <= a_t <= tsf + 1e-6:
+                in_any = True
+                break
+        if not in_any:
+            between_strikes += 1
 
     # Pattern offset uniqueness & anchor check
     pat_tuples = {tuple(np.round(s.pattern_offset, 5)) for s in stones}
@@ -2287,18 +2522,19 @@ def run_all_checks(
         and flight_ok
         and (order_bad == 0)
         and (early_visible == 0)
-        and (above_lake_starts == 0)
-        and (seen_starts == 0)
+        and (shallow_starts == 0)
+        and gaps_shortening
+        and last_strike_96
+        and (between_strikes == 0)
         and unique_patterns
     )
     results.append(
         (
-            "timing_precedence_and_unseen_starts",
+            "timing_strikes_and_submerged_starts",
             c6_ok,
-            f"last_arrive={max_arr:.6f}s (frame {max_arr*FPS:.2f}), flight_ok={flight_ok}, "
-            f"support_order_violations={order_bad}, f0_11_visible={early_visible}, "
-            f"starts_above_lake={above_lake_starts}, starts_in_camera_frustum={seen_starts}, "
-            f"unique_pattern_offsets={len(pat_tuples)}/{N}",
+            f"last_arrive={max_arr:.6f}s (f{max_arr*FPS:.2f}), strikes={strike_frames} (gaps={strike_gaps}), "
+            f"between_strikes={between_strikes}, flight_ok={flight_ok}, support_order_violations={order_bad}, "
+            f"f0_11_visible={early_visible}, shallow_starts={shallow_starts}, unique_patterns={len(pat_tuples)}/{N}",
         )
     )
 
@@ -2322,6 +2558,123 @@ def run_all_checks(
             c7_ok,
             f"panes={len(panes)} (dark={n_dark}, {dark_ratio*100:.1f}%); "
             f"stone_tilt_deg: med={med_tilt:.2f}, max={max_tilt:.2f} (limit {MAX_TILT_DEG:.1f})",
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # CHECK 8: Flight paths never cross rock or finished wall (sampled
+    # along every stone's trajectory) & whole spire stays inside frame
+    # ------------------------------------------------------------------
+    c_ids_unique = sorted(by_course.keys())
+    c_r_out_map = {}
+    c_z_bot_map = {}
+    c_z_top_map = {}
+    c_min_arr_map = {}
+    for ci in c_ids_unique:
+        idxs = by_course[ci]
+        c_r_out_map[ci] = max(math.hypot(C[i, 0] - TOWER_X, C[i, 1] - TOWER_Y) + H[i, 0] for i in idxs)
+        c_z_bot_map[ci] = min(C[i, 2] - H[i, 2] for i in idxs)
+        c_z_top_map[ci] = max(C[i, 2] + H[i, 2] for i in idxs)
+        c_min_arr_map[ci] = min(arrives[i] for i in idxs)
+
+    u_samp = np.linspace(0.0, 0.96, PATH_SAMPLES)
+    e_samp = u_samp ** 2.2
+    sin_samp = np.sin(math.pi * e_samp)
+
+    rock_hits = 0
+    wall_hits = 0
+    lens_hits = 0
+    in_frame_f48 = 0
+    near_cam_stones = 0
+    first_path_err = ""
+
+    cam_pos_arr = np.array([cf.pos for cf in camera], dtype=np.float64)
+    cam_fwd_arr = np.array([cf.basis()[2] for cf in camera], dtype=np.float64)
+
+    for i, st in enumerate(stones):
+        r_stone = float(bs_rad[i])
+        pts = st.start[None, :] + (st.rest - st.start)[None, :] * e_samp[:, None]
+        pts[:, 2] += sin_samp * st.arc_lift_m
+        ts = st.depart_s + u_samp * FLIGHT_S
+        r_xy = np.hypot(pts[:, 0] - TOWER_X, pts[:, 1] - TOWER_Y)
+        zs = pts[:, 2]
+
+        hit_r = False
+        hit_w = False
+        hit_l = False
+        min_cam_d = 1e9
+        for k in range(PATH_SAMPLES):
+            zk = float(zs[k])
+            rk = float(r_xy[k])
+            tk = float(ts[k])
+            if zk <= ROCK_Z + r_stone * 0.5:
+                r_rk = rock_radius_at_z(rock_profile, min(ROCK_Z, zk))
+                if rk < r_rk + 0.35 + r_stone * 0.5:
+                    hit_r = True
+                    if not first_path_err:
+                        first_path_err = f"rock_hit(id={st.id},u={u_samp[k]:.2f},z={zk:.2f},r={rk:.2f}<{r_rk:.2f})"
+                    break
+            if u_samp[k] <= 0.94 and zk > ROCK_Z:
+                # Max elevation of already-settled courses at tk
+                z_built = ROCK_Z
+                for ci in c_ids_unique:
+                    if c_min_arr_map[ci] <= tk - 1e-4 and c_z_top_map[ci] > z_built:
+                        z_built = c_z_top_map[ci]
+                if zk <= z_built + r_stone * 0.4:
+                    r_wall = core_radius_at_z(core, zk)
+                    for ci in c_ids_unique:
+                        if c_z_bot_map[ci] - 0.05 <= zk <= c_z_top_map[ci] + 0.05:
+                            if c_r_out_map[ci] > r_wall:
+                                r_wall = c_r_out_map[ci]
+                            break
+                    if rk < r_wall + r_stone * 0.6:
+                        hit_w = True
+                        if not first_path_err:
+                            first_path_err = f"wall_hit(id={st.id},u={u_samp[k]:.2f},z={zk:.2f},r={rk:.2f}<{r_wall:.2f})"
+                        break
+            fi = int(np.clip(round(tk * FPS), 0, len(camera) - 1))
+            rel_c = pts[k] - cam_pos_arr[fi]
+            dc = float(np.linalg.norm(rel_c))
+            if dc < min_cam_d:
+                min_cam_d = dc
+            if float(np.dot(rel_c, cam_fwd_arr[fi])) < 14.0 or dc < 20.0:
+                hit_l = True
+                break
+
+        if hit_r:
+            rock_hits += 1
+        if hit_w:
+            wall_hits += 1
+        if hit_l:
+            lens_hits += 1
+        if min_cam_d < 95.0:
+            near_cam_stones += 1
+
+        # Count flying stones visible inside frame 48
+        pos48, _, is_s48, is_v48 = evaluate_stone_pose(st, camera[48].time_s)
+        if is_v48 and not is_s48 and pos48[2] > LAKE_Z:
+            u48, v48, z48 = camera[48].project(pos48[None, :])
+            if z48[0] > 1.0 and 0 <= u48[0] <= FRAME_W and 0 <= v48[0] <= FRAME_H:
+                in_frame_f48 += 1
+
+    # Verify whole roof spire stays inside frame across all 120 camera frames
+    spire_pt = np.array([[TOWER_X, TOWER_Y, float(np.max(C[:, 2] + H[:, 2]))]], dtype=np.float64)
+    spire_clipped = 0
+    for cf in camera:
+        us, vs, zs_c = cf.project(spire_pt)
+        if zs_c[0] <= 1.0 or not (0.0 <= us[0] <= cf.width_px and 10.0 <= vs[0] <= cf.height_px):
+            spire_clipped += 1
+
+    c8_ok = (rock_hits == 0) and (wall_hits == 0) and (lens_hits == 0) and (spire_clipped == 0)
+    results.append(
+        (
+            "flight_paths_clear_rock_and_wall",
+            c8_ok,
+            f"sampled {N * PATH_SAMPLES} trajectory points ({PATH_SAMPLES}/stone): "
+            f"rock_hits={rock_hits}, wall_hits={wall_hits}, lens_hits={lens_hits}, "
+            f"spire_clipped_frames={spire_clipped}, f48_flying_in_frame={in_frame_f48}, "
+            f"near_cam_flybys(<95m)={near_cam_stones}"
+            + (f" first={first_path_err}" if first_path_err else ""),
         )
     )
 
@@ -2481,44 +2834,48 @@ def draw_person_silhouette_2d(
 def render_rock_mesh(
     img: np.ndarray,
     cf: CameraFrame,
+    rock_profile: Sequence[RockProfileRow],
     mirror_lake: bool = False,
 ) -> None:
-    """Render rugged dark cliff rock rising 13 m from lake (z=-13) to plateau (z=0)."""
-    # Build deterministic faceted rock frustum with organic bump
+    """Render narrow, steep basalt crag directly from rock.csv profile (z=0..-13 m)."""
     rng = np.random.default_rng(77)
-    n_az = 36
-    n_v = 7
+    n_az = 40
+    # Use the above-water profile rows (z >= LAKE_Z) plus waterline ring
+    prof_rings = [r for r in rock_profile if r.z_m >= LAKE_Z - 0.01]
+    if not prof_rings or prof_rings[-1].z_m > LAKE_Z + 0.01:
+        prof_rings.append(RockProfileRow(z_m=LAKE_Z, radius_m=rock_radius_at_z(rock_profile, LAKE_Z)))
+    n_v = len(prof_rings)
     az = np.linspace(0.0, 2.0 * math.pi, n_az, endpoint=False)
-    vv = np.linspace(0.0, 1.0, n_v)
     verts = np.zeros((n_v, n_az, 3), dtype=np.float64)
-    for iv, v in enumerate(vv):
-        z = ROCK_Z - (ROCK_Z - LAKE_Z + 1.0) * (v ** 1.1)
-        r_base = 11.2 + 12.5 * (v ** 0.85)
+    for iv, pr in enumerate(prof_rings):
+        z = pr.z_m
+        r_base = pr.radius_m
+        v_frac = (ROCK_Z - z) / max(1e-6, ROCK_Z - LAKE_Z)
         for ia, a in enumerate(az):
-            bump = 0.0 if iv == 0 else (1.4 * math.sin(3 * a + 2.1 * v) + 0.8 * math.cos(5 * a - 1.7 * v) + rng.uniform(-0.35, 0.35))
+            # Subtle craggy rock facets (<= 0.35 m, strictly inside 0.50 m path clearance margin)
+            bump = 0.0 if iv == 0 else (
+                0.22 * math.sin(4 * a + 2.3 * v_frac)
+                + 0.14 * math.cos(7 * a - 1.9 * v_frac)
+                + float(rng.uniform(-0.08, 0.08))
+            )
             r = r_base + bump
-            # Slightly elongated cliff plateau along X so person at +7.45 m stands solidly on rock
-            rx = r * 1.25
-            ry = r * 0.90
-            x = TOWER_X + rx * math.cos(a)
-            y = TOWER_Y + ry * math.sin(a)
+            x = TOWER_X + r * math.cos(a)
+            y = TOWER_Y + r * math.sin(a)
             zv = (2.0 * LAKE_Z - z) if mirror_lake else z
             verts[iv, ia] = (x, y, zv)
 
-    # Flatten quads + top plateau cap
     quads: List[np.ndarray] = []
     for iv in range(n_v - 1):
         for ia in range(n_az):
             ia1 = (ia + 1) % n_az
             q = np.array([verts[iv, ia], verts[iv, ia1], verts[iv + 1, ia1], verts[iv + 1, ia]])
             quads.append(q)
-    # Top cap triangles/quads
     top_center = np.array([TOWER_X, TOWER_Y, (2.0 * LAKE_Z - ROCK_Z) if mirror_lake else ROCK_Z])
     for ia in range(n_az):
         ia1 = (ia + 1) % n_az
         quads.append(np.array([top_center, verts[0, ia], verts[0, ia1], top_center]))
 
-    key_dir = np.array([-0.55, 0.45, 0.70])
+    key_dir = np.array([-0.62, -0.45, 0.64])
     key_dir /= np.linalg.norm(key_dir)
 
     draw_list = []
@@ -2536,10 +2893,9 @@ def render_rock_mesh(
         if mirror_lake:
             n[2] = -n[2]
         ndotl = max(0.0, float(np.dot(n, key_dir)))
-        # Very dark basalt/slate cliff rock
-        base = np.array([28.0, 23.0, 20.0]) + np.array([34.0, 29.0, 24.0]) * ndotl
+        base = np.array([25.0, 21.0, 18.0]) + np.array([38.0, 32.0, 27.0]) * ndotl
         if mirror_lake:
-            base *= 0.42
+            base *= 0.44
         draw_list.append((float(np.mean(zc)), np.column_stack([u, v]).astype(np.int32), base))
 
     draw_list.sort(key=lambda item: item[0], reverse=True)
@@ -2596,11 +2952,13 @@ def render_proof_frame(
     stones: List[Stone],
     panes: List[Pane],
     core: List[CoreSegment],
+    rock_profile: Sequence[RockProfileRow],
     out_path: Path,
-    course_pct_info: Dict[str, float],
+    course_pct_info: Dict[str, float] | None = None,
+    subtitle: str = "",
 ) -> None:
     """Render 1080x1920 LOOK.md-inspired CPU shaded still with water reflection
-    and 1.75 m person standing on the rock beside the tower."""
+    and 1.75 m person standing on the steep narrow rock beside the tower."""
     W, H_px = cf.width_px, cf.height_px
     t_s = cf.time_s
 
@@ -2743,11 +3101,12 @@ def render_proof_frame(
                     cv2.fillConvexPoly(target_img, poly, c, lineType=cv2.LINE_AA)
                     cv2.polylines(target_img, [poly], True, c_edge, 1, cv2.LINE_AA)
 
-        # Back hemisphere settled & far flying stones -> core -> panes -> front stones
+        # Back hemisphere settled & far flying stones -> rock -> core -> panes -> front & foreground stones
         back_idx = np.where(z_st > z_axis)[0]
         front_idx = np.where(z_st <= z_axis)[0]
 
         draw_stone_subset(back_idx)
+        render_rock_mesh(target_img, cf, rock_profile, mirror_lake=mirror_lake)
         render_core_mesh(target_img, cf, core, z_core_clip, mirror_lake=mirror_lake)
 
         # Draw recessed window panes (only where walls around them are built)
@@ -2793,8 +3152,10 @@ def render_proof_frame(
     # 2. Render black mirror reflection in lake region (below v_hor)
     refl_img = np.zeros_like(img)
     refl_glow = np.zeros((H_px, W, 3), dtype=np.float64)
-    render_rock_mesh(refl_img, cf, mirror_lake=True)
-    draw_tower_pass(refl_img, refl_glow, mirror_lake=True)
+    if vis_pos:
+        draw_tower_pass(refl_img, refl_glow, mirror_lake=True)
+    else:
+        render_rock_mesh(refl_img, cf, rock_profile, mirror_lake=True)
 
     # Apply fine black-mirror water ripple distortion to reflection below v_hor
     if v_hor < H_px - 2:
@@ -2813,15 +3174,17 @@ def render_proof_frame(
         warped = cv2.GaussianBlur(warped, (5, 1), sigmaX=1.1, sigmaY=0.1)
         warped_g = cv2.remap(refl_glow.astype(np.float32), map_x, map_y, cv2.INTER_LINEAR)
         # Blend reflection onto dark lake with Fresnel fade
-        fade = np.linspace(0.72, 0.34, water_h, dtype=np.float64)[:, None, None]
+        fade = np.linspace(0.76, 0.36, water_h, dtype=np.float64)[:, None, None]
         water_base = img[v_hor:, :].astype(np.float64)
-        blended = water_base * 0.52 + warped.astype(np.float64) * fade
+        blended = water_base * 0.50 + warped.astype(np.float64) * fade
         img[v_hor:, :] = np.clip(blended, 0, 255).astype(np.uint8)
-        win_glow_layer[v_hor:, :] += warped_g.astype(np.float64) * 0.58
+        win_glow_layer[v_hor:, :] += warped_g.astype(np.float64) * 0.65
 
-    # 3. Render real rock + real tower above lake
-    render_rock_mesh(img, cf, mirror_lake=False)
-    draw_tower_pass(img, win_glow_layer, mirror_lake=False)
+    # 3. Render real rock + real tower + foreground flying stones above lake
+    if vis_pos:
+        draw_tower_pass(img, win_glow_layer, mirror_lake=False)
+    else:
+        render_rock_mesh(img, cf, rock_profile, mirror_lake=False)
 
     # 4. Render 1.75 m person standing on the rock right beside the tower base
     p_foot = np.array([PERSON_POS], dtype=np.float64)
@@ -2861,25 +3224,52 @@ def render_proof_frame(
     img_f = img_f * (1.0 - 0.28 * fog_band[:, None, None]) + fog_col[None, None, :] * (0.28 * fog_band[:, None, None])
     img = np.clip(img_f, 0, 255).astype(np.uint8)
 
-    # 7. Crisp architectural HUD header/footer in dark margin
+    # 7. Crisp architectural HUD stacked in upper-left margin (clear of centered spire tip!)
+    n_settled_now = sum(1 for v in vis_settled if v)
+    n_flying_now = sum(1 for v in vis_settled if not v)
     cv2.putText(
         img,
-        f"PROOF TOWER  |  FRAME {cf.frame:03d}  (t = {cf.time_s:.2f} s)  |  {cf.focal_mm:.0f} mm lens  |  1080x1920",
-        (28, 44),
+        f"FRAME {cf.frame:03d} ({cf.time_s:.2f} s) | {cf.focal_mm:.1f} mm",
+        (24, 38),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.58,
+        0.54,
         (185, 198, 214),
+        1,
+        cv2.LINE_AA,
+    )
+    if subtitle:
+        cv2.putText(
+            img,
+            subtitle,
+            (24, 66),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.50,
+            (155, 180, 204),
+            1,
+            cv2.LINE_AA,
+        )
+    pct_str = (
+        f"Max course: {course_pct_info['course_pitch_max_pct']:.2f}% (<1.5%)"
+        if course_pct_info is not None
+        else "1080x1920"
+    )
+    cv2.putText(
+        img,
+        f"{n_settled_now} settled, {n_flying_now} flying",
+        (24, 94),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.48,
+        (140, 160, 180),
         1,
         cv2.LINE_AA,
     )
     cv2.putText(
         img,
-        f"Stones: {len(stones)} total, {course_pct_info['settled']} settled  |  "
-        f"Max course: {course_pct_info['course_pitch_max_pct']:.2f}% frame width (< 1.5%)",
-        (28, 74),
+        pct_str,
+        (24, 120),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.52,
-        (145, 165, 185),
+        0.48,
+        (140, 160, 180),
         1,
         cv2.LINE_AA,
     )
@@ -2891,6 +3281,7 @@ def render_ortho_views(
     panes: List[Pane],
     core: List[CoreSegment],
     camera: List[CameraFrame],
+    rock_profile: Sequence[RockProfileRow],
     out_path: Path,
 ) -> None:
     """Render front elevation & top plan view with explicit metric dimensions
@@ -2936,17 +3327,13 @@ def render_ortho_views(
     cv2.rectangle(img, (90, y_lake), (860, 1445), (30, 22, 16), -1)
     cv2.line(img, (90, y_lake), (860, y_lake), (125, 108, 92), 2)
 
-    rock_poly = np.array(
-        [
-            to_elev(TOWER_X - 15.0, LAKE_Z),
-            to_elev(TOWER_X - 10.8, ROCK_Z),
-            to_elev(TOWER_X + 11.2, ROCK_Z),
-            to_elev(TOWER_X + 16.5, LAKE_Z),
-        ],
-        dtype=np.int32,
-    )
-    cv2.fillConvexPoly(img, rock_poly, (36, 33, 30), lineType=cv2.LINE_AA)
-    cv2.polylines(img, [rock_poly], True, (82, 78, 74), 1, cv2.LINE_AA)
+    # Steep narrow rock silhouette directly from rock.csv
+    above_prof = [r for r in rock_profile if r.z_m >= LAKE_Z - 0.01]
+    left_pts = [to_elev(TOWER_X - r.radius_m, r.z_m) for r in reversed(above_prof)]
+    right_pts = [to_elev(TOWER_X + r.radius_m, r.z_m) for r in above_prof]
+    rock_poly = np.array(left_pts + right_pts, dtype=np.int32)
+    cv2.fillPoly(img, [rock_poly], (36, 33, 30), lineType=cv2.LINE_AA)
+    cv2.polylines(img, [rock_poly], True, (92, 88, 84), 1, cv2.LINE_AA)
     cv2.putText(img, "LAKE  z = -13.00 m", (102, y_lake + 24), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (155, 178, 200), 1, cv2.LINE_AA)
 
     # Draw dark inner core silhouette
@@ -3032,8 +3419,8 @@ def render_ortho_views(
     # ------------------------------------------------------------------
     # RIGHT PANEL: TOP PLAN VIEW (looking -Z, X right, Y up)
     # ------------------------------------------------------------------
-    px_per_m_p = 38.0
-    cx_p = 1320.0  # pixel x for world X = TOWER_X
+    px_per_m_p = 33.5
+    cx_p = 1365.0  # pixel x for world X = TOWER_X
     cy_p = 740.0   # pixel y for world Y = TOWER_Y
 
     def to_plan(x: float, y: float) -> Tuple[int, int]:
@@ -3069,8 +3456,12 @@ def render_ortho_views(
         cv2.fillConvexPoly(img, poly, col, lineType=cv2.LINE_AA)
         cv2.polylines(img, [poly], True, edge, 1, cv2.LINE_AA)
 
-    # Reference circles: shaft outer R=5.20 m, dark core R=4.78 m
+    # Reference circles: shaft outer R=5.20 m, dark core R=4.78 m, rock top R=7.40 m, rock waterline R=11.00 m
     ctr_p = to_plan(TOWER_X, TOWER_Y)
+    r_rock_top = rock_radius_at_z(rock_profile, ROCK_Z)
+    r_rock_lake = rock_radius_at_z(rock_profile, LAKE_Z)
+    cv2.circle(img, ctr_p, int(round(r_rock_lake * px_per_m_p)), (72, 78, 88), 1, cv2.LINE_AA)
+    cv2.circle(img, ctr_p, int(round(r_rock_top * px_per_m_p)), (108, 114, 124), 1, cv2.LINE_AA)
     cv2.circle(img, ctr_p, int(round(TOWER_R * px_per_m_p)), (135, 200, 245), 2, cv2.LINE_AA)
     cv2.circle(img, ctr_p, int(round(core[0].r_bottom * px_per_m_p)), (95, 130, 170), 1, cv2.LINE_AA)
     # Crosshair at exact tower center (14.0, 4.0)
@@ -3090,7 +3481,7 @@ def render_ortho_views(
     # Also draw true-scale 1.75 m standing figure beside the plan legend at exact plan scale (px_per_m_p)!
     draw_person_silhouette_2d(img, float(px_p), float(py_p + 135), PERSON_H * px_per_m_p)
     cv2.putText(img, "1.75 m person", (px_p - 55, py_p + 162), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (220, 230, 242), 1, cv2.LINE_AA)
-    cv2.putText(img, "(+7.45 m, -1.15 m)", (px_p - 68, py_p - 16), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (185, 200, 215), 1, cv2.LINE_AA)
+    cv2.putText(img, f"(+{PERSON_POS[0]-TOWER_X:.2f} m, {PERSON_POS[1]-TOWER_Y:.2f} m)", (px_p - 68, py_p - 16), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (185, 200, 215), 1, cv2.LINE_AA)
 
     # Plan dimensions
     x_left_p, _ = to_plan(TOWER_X - TOWER_R, TOWER_Y)
@@ -3105,11 +3496,11 @@ def render_ortho_views(
     cv2.line(img, ctr_p, rad_pt, (140, 175, 210), 1, cv2.LINE_AA)
     cv2.putText(img, "Core R = 4.78 m", (rad_pt[0] + 10, rad_pt[1] - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (165, 195, 225), 1, cv2.LINE_AA)
 
-    # Camera sightline arc indicator (South side, -11 deg to +6 deg)
+    # Camera sightline arc indicator (South side, -10 deg to +6 deg)
     for f_mark, lbl, dx_lbl in (
-        (0, "Cam f0 (-11 deg, 176 m)", -185),
+        (0, "Cam f0 (-10 deg, 171.5 m)", -195),
         (96, "Cam f96", 0),
-        (119, "Cam f119 (+6 deg, 162 m)", 10),
+        (119, "Cam f119 (+6 deg, 160.0 m)", 10),
     ):
         cf = camera[f_mark]
         d_vec = cf.pos[:2] - np.array([TOWER_X, TOWER_Y])
@@ -3433,18 +3824,23 @@ def render_wall_crop(
     cv2.imwrite(str(out_path), out_u8)
 
 
-def render_arrivals_plot(stones: List[Stone], out_path: Path) -> None:
-    """Plot stone arrivals over time (elevation vs time + cumulative/in-flight counts),
+def render_arrivals_plot(
+    stones: List[Stone],
+    strikes: Sequence[StrikeRow],
+    out_path: Path,
+) -> None:
+    """Plot 6-strike staircase arrivals over time (elevation vs time + cumulative/in-flight counts),
     with a true-scale 1.75 m person on the elevation axis."""
-    W, H_px = 1600, 1040
+    W, H_px = 1600, 1060
     img = np.full((H_px, W, 3), (20, 18, 16), dtype=np.uint8)
 
+    strike_str = ", ".join(f"f{s.frame}" for s in strikes)
     cv2.putText(
         img,
-        "PROOF TOWER  -  STONE ARRIVALS OVER TIME (5.0 s @ 24 fps, 0.62 s flight)",
+        f"PROOF TOWER  -  6-STRIKE ARRIVALS ({strike_str}; 5.0 s @ 24 fps, 0.62 s flight)",
         (40, 48),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.82,
+        0.78,
         (228, 234, 242),
         2,
         cv2.LINE_AA,
@@ -3452,7 +3848,7 @@ def render_arrivals_plot(stones: List[Stone], out_path: Path) -> None:
 
     # Top plot: Elevation Z (m) vs Time (s)
     x0, x1 = 150, 1510
-    y0, y1 = 92, 590
+    y0, y1 = 92, 595
     t_max = 5.0
     z_max = 54.0
 
@@ -3466,10 +3862,10 @@ def render_arrivals_plot(stones: List[Stone], out_path: Path) -> None:
     cv2.rectangle(img, (tx(0.0), y0), (tx(QUIET_END_FRAME / FPS), y1), (32, 28, 24), -1)
     cv2.putText(
         img,
-        "f0-11: rock, water, fog",
-        (tx(0.03), y0 + 26),
+        "f0-11: rock/water/fog",
+        (tx(0.02), y0 + 24),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.46,
+        0.43,
         (150, 168, 188),
         1,
         cv2.LINE_AA,
@@ -3487,21 +3883,33 @@ def render_arrivals_plot(stones: List[Stone], out_path: Path) -> None:
 
     cv2.rectangle(img, (x0, y0), (x1, y1), (90, 98, 110), 1)
 
-    # Vertical markers for frames 48, 96, 112
+    # Draw vertical strike markers & shaded <= 3-frame impact bands!
+    for idx_s, sr in enumerate(strikes):
+        ts = sr.frame / FPS
+        x_lo = tx(ts - STRIKE_BAND_FRAMES / FPS)
+        x_hi = tx(ts)
+        cv2.rectangle(img, (x_lo, y0 + 1), (x_hi, y1 - 1), (42, 36, 30), -1)
+        col = (95, 195, 255) if sr.frame == LAST_ARRIVE_FRAME else (130, 175, 215)
+        cv2.line(img, (x_hi, y0), (x_hi, y1), col, 2 if sr.frame == LAST_ARRIVE_FRAME else 1, cv2.LINE_AA)
+        lbl = f"S{idx_s+1} f{sr.frame}" + (" (win ON)" if sr.frame == LAST_ARRIVE_FRAME else "")
+        cv2.putText(img, lbl, (x_hi - 36 if sr.frame != LAST_ARRIVE_FRAME else x_hi - 110, y0 + 22), cv2.FONT_HERSHEY_SIMPLEX, 0.45, col, 1, cv2.LINE_AA)
+
+    # Additional inspection frame markers (f48, f69, f112)
     for fm, lbl, col in (
-        (48, "f48 (2.00 s)", (145, 190, 225)),
-        (96, "f96 (4.00 s): last stone + windows ON", (95, 195, 255)),
-        (112, "f112 (4.67 s)", (160, 205, 175)),
+        (48, "f48", (135, 195, 165)),
+        (69, "f69 (-2f)", (145, 215, 195)),
+        (112, "f112", (135, 195, 165)),
     ):
         xm = tx(fm / FPS)
-        cv2.line(img, (xm, y0), (xm, y1), col, 2 if fm == 96 else 1, cv2.LINE_AA)
-        cv2.putText(img, lbl, (xm + 6 if fm != 96 else xm - 345, y0 + (24 if fm == 96 else 22)), cv2.FONT_HERSHEY_SIMPLEX, 0.48, col, 1, cv2.LINE_AA)
+        cv2.line(img, (xm, y0), (xm, y1), col, 1, cv2.LINE_AA)
+        cv2.putText(img, lbl, (xm + 4, y1 - 14), cv2.FONT_HERSHEY_SIMPLEX, 0.43, col, 1, cv2.LINE_AA)
 
-    # True-scale 1.75 m person on the elevation axis at t = 0.24 s!
+    # True-scale 1.75 m person on the elevation axis at t = 0.22 s!
     px_per_m_z = (y1 - y0) / z_max
-    draw_person_silhouette_2d(img, float(tx(0.24)), float(ty(0.0)), PERSON_H * px_per_m_z)
-    cv2.line(img, (tx(0.24) + 12, ty(0.9)), (tx(0.24) + 52, ty(4.5)), (210, 224, 240), 1, cv2.LINE_AA)
-    cv2.putText(img, "1.75 m person (true Z scale)", (tx(0.24) + 56, ty(4.5) + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (215, 228, 242), 1, cv2.LINE_AA)
+    draw_person_silhouette_2d(img, float(tx(0.22)), float(ty(0.0)), PERSON_H * px_per_m_z)
+    cv2.line(img, (tx(0.22) + 8, ty(1.5)), (tx(0.22) + 32, ty(9.0)), (210, 224, 240), 1, cv2.LINE_AA)
+    cv2.putText(img, "1.75 m person", (tx(0.22) + 36, ty(9.5)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (215, 228, 242), 1, cv2.LINE_AA)
+    cv2.putText(img, "(true Z scale)", (tx(0.22) + 36, ty(7.2)), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (175, 195, 215), 1, cv2.LINE_AA)
 
     # Scatter plot of all stones colored by structural part
     part_colors = {
@@ -3521,26 +3929,31 @@ def render_arrivals_plot(stones: List[Stone], out_path: Path) -> None:
 
     # Legend
     lx = x0 + 20
-    ly = y0 + 58
+    ly = y0 + 54
     for pname, col in part_colors.items():
         cv2.circle(img, (lx, ly), 5, col, -1, cv2.LINE_AA)
-        cv2.putText(img, pname, (lx + 12, ly + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (210, 220, 232), 1, cv2.LINE_AA)
-        lx += 112
+        cv2.putText(img, pname, (lx + 12, ly + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (210, 220, 232), 1, cv2.LINE_AA)
+        lx += 108
 
-    cv2.putText(img, "Resting elevation Z (m) vs Arrival Time", (x0, y0 - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.54, (210, 220, 232), 1, cv2.LINE_AA)
+    cv2.putText(img, "Resting elevation Z (m) vs Arrival Time (6 accelerating strikes, dead stops between)", (x0, y0 - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.54, (210, 220, 232), 1, cv2.LINE_AA)
 
-    # Bottom plot: Cumulative settled stones & active flying stones vs time
-    by0, by1 = 665, 975
+    # Bottom plot: Cumulative settled stones (staircase!) & active flying stones (pulsed waves!)
+    by0, by1 = 675, 995
     cv2.rectangle(img, (x0, by0), (x1, by1), (90, 98, 110), 1)
     for s_tick in range(6):
         xx = tx(float(s_tick))
         cv2.line(img, (xx, by0), (xx, by1), (42, 39, 36), 1)
         cv2.putText(img, f"{s_tick}.0 s", (xx - 16, by1 + 24), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (180, 192, 206), 1, cv2.LINE_AA)
 
+    for sr in strikes:
+        xm = tx(sr.frame / FPS)
+        col = (95, 195, 255) if sr.frame == LAST_ARRIVE_FRAME else (75, 95, 115)
+        cv2.line(img, (xm, by0), (xm, by1), col, 2 if sr.frame == LAST_ARRIVE_FRAME else 1, cv2.LINE_AA)
+
     arr_arr = np.array([s.arrive_s for s in stones])
     dep_arr = np.array([s.depart_s for s in stones])
     N = len(stones)
-    ts = np.linspace(0.0, t_max, 400)
+    ts = np.linspace(0.0, t_max, 800)
     cum_pts = []
     fly_pts = []
     max_fly = 1
@@ -3558,16 +3971,14 @@ def render_arrivals_plot(stones: List[Stone], out_path: Path) -> None:
     cv2.polylines(img, [np.array(cum_pts, dtype=np.int32)], False, (240, 210, 105), 2, cv2.LINE_AA)
     cv2.polylines(img, [np.array(fly_pts, dtype=np.int32)], False, (95, 165, 255), 2, cv2.LINE_AA)
 
-    # Y ticks on bottom plot
     for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
         yy = int(round(by1 - frac * (by1 - by0)))
         cv2.line(img, (x0, yy), (x1, yy), (36, 34, 32), 1)
         cv2.putText(img, f"{int(round(frac * N)):4d}", (x0 - 58, yy + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (180, 192, 206), 1, cv2.LINE_AA)
 
-    cv2.line(img, (tx(LAST_ARRIVE_S), by0), (tx(LAST_ARRIVE_S), by1), (95, 195, 255), 2, cv2.LINE_AA)
     cv2.putText(
         img,
-        f"Cumulative settled stones (cyan, total {N}) & stones mid-flight (amber, peak {max_fly})",
+        f"Cumulative settled stones (cyan staircase, total {N}) & active flying stones (amber waves, peak {max_fly})",
         (x0, by0 - 12),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.54,
@@ -3602,38 +4013,55 @@ def main(argv: Sequence[str] | None = None) -> int:
     out_dir: Path = args.out.resolve()
 
     if args.verify_only:
-        stones, panes, core, camera = load_tables(out_dir)
-        print(f"Loaded tables from {out_dir} ({len(stones)} stones, {len(panes)} panes, {len(core)} core, {len(camera)} camera frames)")
-        passed, stats = run_all_checks(stones, panes, core, camera)
+        stones, panes, core, camera, strikes, rock_profile = load_tables(out_dir)
+        print(
+            f"Loaded tables from {out_dir} ({len(stones)} stones, {len(panes)} panes, "
+            f"{len(core)} core, {len(camera)} camera, {len(strikes)} strikes, {len(rock_profile)} rock rows)"
+        )
+        passed, stats = run_all_checks(stones, panes, core, camera, strikes, rock_profile)
     else:
         camera = build_camera_arc()
-        stones, panes, core = generate_tower(args.seed, camera)
-        hashes = write_tables(out_dir, stones, panes, core, camera, args.seed)
+        strikes = build_strikes()
+        rock_profile = build_rock_profile()
+        stones, panes, core = generate_tower(args.seed, camera, rock_profile)
+        hashes = write_tables(out_dir, stones, panes, core, camera, strikes, rock_profile, args.seed)
         print(f"Generated proof tower (seed={args.seed}) -> {out_dir}")
-        print(f"  Stones: {len(stones)} | Panes: {len(panes)} | Core segments: {len(core)} | Camera frames: {len(camera)}")
+        print(
+            f"  Stones: {len(stones)} | Panes: {len(panes)} | Core: {len(core)} | "
+            f"Strikes: {len(strikes)} | Rock rows: {len(rock_profile)} | Camera frames: {len(camera)}"
+        )
         for name, h in hashes.items():
             print(f"  sha256 {name:12s} {h}")
 
         # Reload from disk for verification so checks strictly prove the plain-data CSVs!
-        stones_d, panes_d, core_d, camera_d = load_tables(out_dir)
-        passed, stats = run_all_checks(stones_d, panes_d, core_d, camera_d)
+        stones_d, panes_d, core_d, camera_d, strikes_d, rock_d = load_tables(out_dir)
+        passed, stats = run_all_checks(stones_d, panes_d, core_d, camera_d, strikes_d, rock_d)
 
         if not args.no_draw:
             draw_dir = out_dir / "drawings"
             draw_dir.mkdir(parents=True, exist_ok=True)
-            for f_idx in CHECK_FRAMES:
+            frame_tags = {
+                48: "mid-ascent (S3 rising)",
+                69: "2 frames before Strike 4",
+                71: "Strike 4 dead stop",
+                96: "Strike 6 + windows ON",
+                112: "final lit tower",
+            }
+            for f_idx in DRAW_FRAMES:
                 render_proof_frame(
                     camera_d[f_idx],
                     stones_d,
                     panes_d,
                     core_d,
+                    rock_d,
                     draw_dir / f"frame_{f_idx:03d}.png",
-                    stats["frame_course_pct"][f_idx],
+                    stats["frame_course_pct"].get(f_idx),
+                    subtitle=frame_tags.get(f_idx, ""),
                 )
-            render_ortho_views(stones_d, panes_d, core_d, camera_d, draw_dir / "ortho_views.png")
+            render_ortho_views(stones_d, panes_d, core_d, camera_d, rock_d, draw_dir / "ortho_views.png")
             render_wall_crop(stones_d, panes_d, core_d, draw_dir / "wall_crop.png")
-            render_arrivals_plot(stones_d, draw_dir / "arrivals_plot.png")
-            print(f"Wrote 6 drawings to {draw_dir}")
+            render_arrivals_plot(stones_d, strikes_d, draw_dir / "arrivals_plot.png")
+            print(f"Wrote {len(DRAW_FRAMES) + 3} drawings to {draw_dir}")
 
     print("\n--- Verification Report ---")
     for cname, ok, msg in stats["checks"]:
