@@ -26,6 +26,7 @@ fn main() {
     cc::Build::new()
         .cpp(true)
         .std("c++17")
+        .flag_if_supported("/EHsc") // without it MSVC does not clean up on the way of an exception
         .include(format!("{tools}/{SLANG}/include"))
         .file("src/shim.cpp")
         .compile("rendom_slang_shim");

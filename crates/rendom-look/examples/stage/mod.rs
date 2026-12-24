@@ -54,6 +54,10 @@ pub fn load(name: &str, set: &[String]) -> Any<Play> {
         let (look, v) = path
             .rsplit_once('.')
             .ok_or("--set wants look.value=number")?;
+        if v == "kind" {
+            value["looks"][look]["kind"] = number.into();
+            continue;
+        }
         let numbers: Vec<f32> = number
             .split(',')
             .map(str::parse)

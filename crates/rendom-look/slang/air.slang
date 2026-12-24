@@ -18,7 +18,7 @@ static const uint STEPS = 10;
 // share of layer and bands in it; haze shows only its own colour, or the whole night would turn grey under a lamp.
 float3 fog_shows(LookStage s, float3 p, float3 way, float body)
 {
-    float3 c = s.fog.colour + sky_glow(s.sky, way) * s.fog.glow;
+    float3 c = s.fog.colour + (sky_glow(s.sky, way) + moon_glow(s.moon, way)) * s.fog.glow;
     c += far_light(s.key, p) * (0.25 * body * s.fog.key * fog_phase(s.fog, dot(way, way_of(s.key))));
     c += far_light(s.rim, p) * (0.25 * body * s.fog.key * fog_phase(s.fog, dot(way, way_of(s.rim))));
     return c;

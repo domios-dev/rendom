@@ -484,6 +484,7 @@ dependencies = [
  "rendom-image",
  "rendom-jobs",
  "rendom-layout",
+ "rendom-look",
  "rendom-motion",
  "rendom-output",
  "rendom-render",

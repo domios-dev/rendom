@@ -26,6 +26,7 @@
 //! - **Empty frames.** Reading what nobody wrote is an error, and pixels exist only in a [`Finished`] frame, which the
 //!   card has signed with the number of the frame after copying them.
 //! - **Reload.** [`Kernels`] keeps the last good version of every shader and follows the files.
+mod costs;
 mod graph;
 mod kernels;
 mod runner;

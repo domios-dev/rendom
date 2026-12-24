@@ -49,7 +49,7 @@ impl Quality {
         let (size, samples, file) = match name {
             "draft" => ([540, 960], 32, FileFormat::Png8Fast),
             "look" => ([1080, 1920], 64, FileFormat::Png16Small),
-            "final" => ([1080, 1920], 64, FileFormat::Png16Small),
+            "final" => ([1080, 1920], 32, FileFormat::Png16Small),
             _ => {
                 return Err(Error::new(
                     Failure::Usage,

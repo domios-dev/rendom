@@ -40,7 +40,7 @@ struct LookFrame
 ConstantBuffer<LookFrame> frame;
 
 // Which look an object has. Sorted by object.
-struct Named { uint object; uint family; uint slot; uint unused; };
+struct Named { uint object; uint family; uint slot; float snow; };
 static const uint PLAIN = 0, STONE = 1, WATER = 2, PANE = 3, METAL = 4;       // from 5 on: looks of the film
 
 // A surface between the passes.
@@ -166,6 +166,29 @@ float3 sky_glow(Sky s, float3 d)
     return s.glow * exp(-angle * angle);
 }
 float3 sky_light(Sky s, float3 d) { return lerp(s.low, s.high, pow(saturate(d.z), s.fall)) + sky_glow(s, d); }
+
+// The glow around the moon, in the sky and in the fog alike.
+float3 moon_glow(Moon m, float3 d)
+{
+    if (m.bright <= 0.0) return float3(0.0);
+    float angle = degrees(acos(clamp(dot(d, normalize(m.way)), -1.0, 1.0))) / m.halo_size;
+    // a bright core and a wide rest
+    return m.colour * (m.bright * m.halo * (0.6 * exp(-5.0 * angle) + 0.4 * exp(-angle * angle)));
+}
+// The disc itself: grey plains, and a little darker towards its edge.
+float3 moon_disc(Moon m, float3 d)
+{
+    float3 way = normalize(m.way), a, b;
+    if (m.bright <= 0.0 || dot(d, way) <= 0.0) return float3(0.0);
+    frame_of(way, a, b);
+    float2 q = float2(dot(d, a), dot(d, b)) / (dot(d, way) * tan(radians(0.5 * m.size)));
+    float r2 = dot(q, q);
+    if (r2 >= 1.0) return float3(0.0);
+    float3 ball = float3(q, sqrt(1.0 - r2));
+    float plains = smooth_noise(ball * 1.5 + 4.2, 921).height + 0.55 * smooth_noise(ball * 3.3 + 1.7, 922).height + 0.25 * smooth_noise(ball * 7.5, 923).height;
+    float grey = 1.0 - 0.75 * m.marks * smoothstep(-0.05, 0.38, plains) - 0.12 * m.marks * smoothstep(0.1, 0.5, smooth_noise(ball * 11.0, 924).height);
+    return m.colour * (m.bright * grey * lerp(0.72, 1.0, ball.z));
+}
 
 // ---------------------------------------------------------------- surfaces
 Skin skin_of(Shown s)
