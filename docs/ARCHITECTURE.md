@@ -177,12 +177,14 @@ One file per object (`rendom-cache`; its first page describes each byte). The he
 | Pass | From | Reads | Writes |
 |---|---|---|---|
 | `trace` | geometry | `Ray` per pixel | `Hit` per pixel |
-| `shadow` | geometry | `Ray` per pixel | `uint` per pixel: 1 free, 0 blocked |
+| `shadow` | geometry | a list of `Ray`, any length | one `uint` per ray: 1 free, 0 blocked |
 | `camera` | look | camera, sample | `Ray` |
 | `surface.<look>` | look | `Hit`, `Ray` | `Surface` |
+| `ask` | look | `Hit`, `Ray`, lights, sample | the list of shadow rays |
 | `light` | look | `Hit`, `Surface`, `Ray`, answers of `shadow` | light of the sample, and the next `Ray` for a reflection |
-| `air` | look | `Ray`, `Hit` | light of the sample |
+| `air` | look | `Ray`, `Hit`, answers of `shadow` | light of the sample |
 
+- **Shadow rays.** `shadow` knows neither pixels nor lights: it answers a list. `ask` gives each pixel a fixed number of places in it. First value: 4 for each pixel and sample, for the key light, the rim light, one small light, and one point in the fog towards the spot. The small light is chosen anew for each sample by the random numbers of section 8 and weighted by its share, so hundreds of windows cost one ray. An unused place holds a ray of length 0; its answer is 1. `rendom-look` owns the number of places. `film_light` is called once for each light.
 - **Materials and lights** are named blocks of numbers in the scene (`looks`: kind and values). `rendom-look` knows the kinds, their units and defaults, refuses unknown ones, and puts them into a buffer. So a new value needs no compile.
 - Shaders compile on another thread. The old pipeline stays in use until the new one is ready.
 
@@ -190,7 +192,7 @@ One file per object (`rendom-cache`; its first page describes each byte). The he
 
 ```text
 FrameState -> for each sample: move -> build -> camera
-                -> (trace -> surface.* -> shadow -> light) again for each reflection
+                -> (trace -> surface.* -> ask -> shadow -> light) again for each reflection
                 -> air -> points -> add
            -> divide -> half size up, denoise -> post -> read back -> writer
 ```
