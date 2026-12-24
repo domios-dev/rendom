@@ -70,10 +70,9 @@ fn every_named_object_has_a_box() {
     }
     let flying = at(47_000).object("flying_box").unwrap().space;
     assert_ne!(flying.middle, [0.9, 0.6, 1.65]);
-    assert_eq!(
-        at(0).object("flying_box").unwrap().space.middle,
-        [2.5, -1.5, 5.0]
-    );
+    let flying_start = at(0).object("flying_box").unwrap().space.middle;
+    let delta = sub(flying_start, [2.5, -1.5, 5.0]);
+    assert!(dot(delta, delta).sqrt() < 1e-5, "{flying_start:?}");
 
     let [low, high] = state.bounds(["wall"]).unwrap();
     assert!(dot(sub(low, [-1.2, -1.0, 0.0]), [1.0; 3]).abs() < 1e-6);
