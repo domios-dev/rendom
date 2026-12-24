@@ -1,0 +1,45 @@
+{
+  "schema": "rendom.letters_manifest/1",
+  "text": "It isn't there\nat all.",
+  "height_m": 1.0,
+  "font": {
+    "name": "Caveat",
+    "style": "written",
+    "licence": "SIL Open Font License 1.1",
+    "licence_file": "crates/rendom-letters/assets/fonts/LICENSE_CAVEAT_OFL.txt",
+    "digest": "0bdb6b660482d31531b3945849fba5916b3ef8695da7024a9e6b9ee3c4157988",
+    "variation_weight": 600.0
+  },
+  "shaping": {
+    "kerning_adjustments": 1,
+    "joined_substitutions": 8,
+    "glyph_count": 21
+  },
+  "centre_quality": {
+    "inferred_from_outlines": true,
+    "coverage_iou": 0.8853902,
+    "junctions_resolved": 645,
+    "spurs_pruned": 21,
+    "notes": "Inferred from outline-only font \"Caveat\" via Zhang-Suen thinning + spur pruning + turning-angle junction continuation (swept-radius coverage IoU = 88.5%). Works cleanly on monoline and handwritten brush strokes; inherent outline-font limits: junctions pull slightly toward stroke intersections, sharp terminal corners round to the local half-width radius, and multi-stroke letters use heuristic hand ordering rather than authored pen-tablet trajectories."
+  },
+  "distance_layer": {
+    "file": "baked/title_distance.09ba568b.rdl",
+    "digest": "09ba568bda70e0777bdc5da3447fadcad5e441b0f897c2dd53c98d9378fa13bb"
+  },
+  "outline_paths": {
+    "file": "baked/title_outlines.fba3f2d8.paths.json",
+    "digest": "fba3f2d8a48c9c62738ed5924d2e41f68f75c8cebbae4f32553d2a4d2d787add"
+  },
+  "centre_paths": {
+    "file": "baked/title_centres.592867ef.paths.json",
+    "digest": "592867ef4c4a56c1ad04f43809e7730f19907c89de7f71cb302b5014379a8b4f"
+  },
+  "interior_points": {
+    "file": "baked/title_points_interior.ebb597d6.json",
+    "digest": "ebb597d6bfd95be334761689397e842bfc705fd0ce28b5f647b866e3a30d29d9"
+  },
+  "outline_points": {
+    "file": "baked/title_points_outline.4deec22d.json",
+    "digest": "4deec22dfb01b612c4f3db5837328a6fc4e2af9b7ea80f278462b9f0d24f966a"
+  }
+}
