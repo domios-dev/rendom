@@ -92,7 +92,8 @@ Tone calm(int2 p, Part part, float reach)
         float2 d = i < 16 ? DISC[i] : 1.9 * DISC[i - 16].yx;
         int2 q = p + int2(round((plane ? d * float2(1.5, 0.7) : d) * reach * picture.unit));
         Part other = picturePart(q, 0);
-        if (other.object != part.object) continue;
+        // a flying stone has the light of its own faces only
+        if (other.object != part.object || (part.away > 0.5 && other.row != part.row)) continue;
         float w = other.cover * saturate(1.0 - 4.0 * (1.0 - (part.object == 0 ? 1.0 : dot(other.normal, part.normal))));
         t.share += w * other.share; t.light += w * other.light; t.clear += w * pictureClear(q);
         sum += w;
@@ -115,7 +116,7 @@ float pen(Edges e, float line, float far, float hand, float press, float small)
 float stroke_ink(float half, float distance) { return saturate((half - distance) * picture.unit + 0.5) * smoothstep(0.0, 0.25, half); }
 Part near_side(Edges e)
 {
-    Part p = { 1.0, 1, 0, 0, NO_PIECE, false, e.home, float3(0.0), e.depth, 0.0, float3(0.0) };
+    Part p = { 1.0, 1, 0, 0, NO_PIECE, false, 0.0, e.home, float3(0.0), e.depth, 0.0, float3(0.0) };
     return p;
 }
 

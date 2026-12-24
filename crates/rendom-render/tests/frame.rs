@@ -613,3 +613,74 @@ fn a_reflection_may_show_what_the_camera_does_not_see() {
     assert!(differ(&both.0, &direct.0) > 300);
     assert!(differ(&both.0, &mirror.0) < differ(&both.0, &direct.0) / 4);
 }
+
+#[test]
+fn a_film_draws_its_own_last_pass_and_changes_nothing_below_it() {
+    let film = Copy::new();
+    let plain = film.draw(24).unwrap();
+    let use_it = |values: &str| {
+        let own = format!("\"film\": {{\"picture\": \"own.slang\", {values}");
+        film.change("scene.json", "\"film\": {", &own);
+    };
+    use_it("\"picture_values\": {\"dim\": 0.5}, ");
+    let shader = |body: &str| {
+        let text = format!(
+            "import film;\nimport hit;\nimport finished;\nimport names;\n\
+             float3 film_picture(uint2 pixel, FilmMoment moment)\n{{\n    {body}\n}}\n"
+        );
+        film.write("own.slang", &text);
+    };
+    let picture = |drawn: &Drawn| drawn.picture.pixels().as_f32().unwrap().to_vec();
+
+    // handed through: bit for bit the picture of a film without a last pass
+    shader("return pictureColour(int2(pixel));");
+    let same = film.draw(24).unwrap();
+    assert_eq!(picture(&same), picture(&plain));
+
+    shader("return pictureColour(int2(pixel)) * filmValue(LOOK_DIM);");
+    let dim = film.draw(24).unwrap();
+    let pairs = picture(&dim).into_iter().zip(picture(&plain));
+    assert!(pairs.into_iter().all(|(a, b)| (a - 0.5 * b).abs() < 1e-6));
+
+    // the things and edges it reads: the still box is there, and has an outline
+    shader(
+        "float box = 0.0; for (uint i = 0; i < PICTURE_PARTS; i++) { Part p = picturePart(int2(pixel), i); \
+         if (p.object == OBJECT_STILL_BOX) box += p.cover; } \
+         return float3(box, pictureEdges(int2(pixel)).outline < 1.0 ? 1.0 : 0.0, 0.0);",
+    );
+    let read = picture(&film.draw(24).unwrap());
+    let count = |channel: usize| read.chunks(3).filter(|c| c[channel] > 0.99).count();
+    assert!(count(0) > 1000, "{}", count(0));
+    assert!((200..20_000).contains(&count(1)), "{}", count(1));
+
+    // a mistake names the film's file and its line
+    shader("return no_such_thing;");
+    let error = film.draw(24).err().unwrap();
+    let place = error.place.expect("a place");
+    assert!(place.file.ends_with("own.slang"), "{}", place.file);
+    assert_eq!(place.line, 7);
+}
+
+#[test]
+fn every_style_of_the_engine_draws() {
+    let film = Copy::new();
+    let text = std::fs::read_to_string(film.path("scene.json")).unwrap();
+    let plain = film.draw(24).unwrap();
+    for style in &rendom_look::styles::STYLES {
+        let own = format!("\"film\": {{\"picture\": \"{}\", ", style.name);
+        film.write("scene.json", &text.replacen("\"film\": {", &own, 1));
+        let drawn = film.draw(24).unwrap();
+        let all = drawn.picture.pixels().as_f32().unwrap();
+        assert!(
+            all.iter().all(|v| (0.0..=1.0).contains(v)),
+            "{}",
+            style.name
+        );
+        assert_ne!(
+            all,
+            plain.picture.pixels().as_f32().unwrap(),
+            "{}",
+            style.name
+        );
+    }
+}

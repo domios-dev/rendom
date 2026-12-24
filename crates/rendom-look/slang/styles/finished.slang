@@ -54,6 +54,7 @@ public struct Part
     public uint seed;
     public uint row;
     public bool spared;        // the scene wants it bare: no line and no colour
+    public float away;         // 1: its piece is not at its place in the building, but on its way or fallen
     public float3 home;        // its place in the finished building in metres. It flies with the piece. Sky: the way there
     public float3 normal;      // where it is now, in the world; 0 for the sky
     public float depth;        // metres from the camera; 1 for the sky
@@ -69,10 +70,10 @@ public Part picturePart(int2 p, uint which)
     for (uint i = 0; i < PARTS; i++) all += cells[first + i].count;
     Cell c = cells[first + which];
     Part o;
-    if (c.count <= 0.0) return { 0, 0, NO_PIECE, 0, NO_PIECE, false, float3(0), float3(0), 1, 0, float3(0) };
+    if (c.count <= 0.0) return { 0, 0, NO_PIECE, 0, NO_PIECE, false, 0, float3(0), float3(0), 1, 0, float3(0) };
     float one = 1.0 / c.count;
     float long = length(c.normal);
-    o = { c.count / all, c.object, c.piece, c.seed, c.row, pictureSpared(c.object), c.home * one, long > 0.0 ? c.normal / long : float3(0.0),
+    o = { c.count / all, c.object, c.row == NO_PIECE ? NO_PIECE : rest[c.row].id, c.seed, c.row, pictureSpared(c.object), c.away * one, c.home * one, long > 0.0 ? c.normal / long : float3(0.0),
           c.depth * one, c.share * one, c.light * one };
     return o;
 }
@@ -88,7 +89,9 @@ public float3 picturePattern(Part part)
 
 // The first thing met in a pixel, without the rest of it; and whether it is the sky, a plane or a field.
 public uint pictureObject(int2 p) { return cells[PARTS * pictureIndex(p)].object; }
-public bool pictureFlat(int2 p) { return cells[PARTS * pictureIndex(p)].piece == NO_PIECE; }
+public bool pictureFlat(int2 p) { return cells[PARTS * pictureIndex(p)].row == NO_PIECE; }
+
+public float pictureAway(int2 p) { Cell c = cells[PARTS * pictureIndex(p)]; return c.count > 0.0 ? c.away / c.count : 0.0; }
 
 public struct Edges
 {
