@@ -1,0 +1,497 @@
+use crate::device::{Core, Fault, lock};
+use crate::{Device, Error, Result};
+use ash::vk;
+use std::sync::{Arc, Mutex};
+
+/// Where a buffer lies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Memory {
+    /// On the card: fast for shaders, not reachable from here.
+    Device,
+    /// In main memory, for writing from here ([`Buffer::write`]).
+    Upload,
+    /// In main memory, for reading here ([`Buffer::read`]).
+    Readback,
+}
+
+/// The format of an image. Colours are linear unless the name says otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Format {
+    Rgba32Float,
+    Rgba16Float,
+    Rgba8,
+    Rg32Float,
+    Rg16Float,
+    R32Float,
+    R16Float,
+    R32Uint,
+    R8,
+}
+
+impl Format {
+    pub fn bytes(self) -> u64 {
+        match self {
+            Format::Rgba32Float => 16,
+            Format::Rgba16Float | Format::Rg32Float => 8,
+            Format::Rgba8 | Format::Rg16Float | Format::R32Float | Format::R32Uint => 4,
+            Format::R16Float => 2,
+            Format::R8 => 1,
+        }
+    }
+    fn vk(self) -> vk::Format {
+        match self {
+            Format::Rgba32Float => vk::Format::R32G32B32A32_SFLOAT,
+            Format::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
+            Format::Rgba8 => vk::Format::R8G8B8A8_UNORM,
+            Format::Rg32Float => vk::Format::R32G32_SFLOAT,
+            Format::Rg16Float => vk::Format::R16G16_SFLOAT,
+            Format::R32Float => vk::Format::R32_SFLOAT,
+            Format::R16Float => vk::Format::R16_SFLOAT,
+            Format::R32Uint => vk::Format::R32_UINT,
+            Format::R8 => vk::Format::R8_UNORM,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ImageDesc {
+    pub width: u32,
+    pub height: u32,
+    pub format: Format,
+}
+
+impl ImageDesc {
+    pub fn new(width: u32, height: u32, format: Format) -> Self {
+        ImageDesc {
+            width,
+            height,
+            format,
+        }
+    }
+    pub fn bytes(&self) -> u64 {
+        self.width as u64 * self.height as u64 * self.format.bytes()
+    }
+}
+
+/// Who touched a resource last, in the order of recording. Barriers follow from it.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Touched {
+    write: (vk::PipelineStageFlags2, vk::AccessFlags2),
+    /// Stages and accesses that have seen the last write.
+    read: (vk::PipelineStageFlags2, vk::AccessFlags2),
+    /// Images only: brought into their layout.
+    pub ready: bool,
+    /// Something was written into it since it was made or taken for a new frame.
+    pub filled: bool,
+}
+
+pub(crate) type Barrier = (
+    vk::PipelineStageFlags2,
+    vk::AccessFlags2,
+    vk::PipelineStageFlags2,
+    vk::AccessFlags2,
+);
+
+impl Touched {
+    /// What must be waited for before this use.
+    pub fn touch(
+        &mut self,
+        stage: vk::PipelineStageFlags2,
+        access: vk::AccessFlags2,
+        write: bool,
+    ) -> Option<Barrier> {
+        if write {
+            let src = (self.write.0 | self.read.0, self.write.1);
+            self.write = (stage, access & WRITES);
+            self.read = Default::default();
+            self.filled = true;
+            (!src.0.is_empty()).then_some((src.0, src.1, stage, access))
+        } else {
+            let seen = self.read.0.contains(stage) && self.read.1.contains(access);
+            self.read = (self.read.0 | stage, self.read.1 | access);
+            (!seen && !self.write.0.is_empty()).then_some((
+                self.write.0,
+                self.write.1,
+                stage,
+                access,
+            ))
+        }
+    }
+}
+
+impl Touched {
+    /// An image was brought into its layout for reading at `stage`: later stages must wait for that.
+    pub fn arrived(&mut self, stage: vk::PipelineStageFlags2) {
+        self.write.0 |= stage;
+    }
+}
+
+const WRITES: vk::AccessFlags2 = vk::AccessFlags2::from_raw(
+    vk::AccessFlags2::SHADER_STORAGE_WRITE.as_raw()
+        | vk::AccessFlags2::TRANSFER_WRITE.as_raw()
+        | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR.as_raw(),
+);
+
+/// Bytes on the card or in main memory. Clones are the same buffer; it goes when the last clone and the last
+/// submission that uses it are gone.
+#[derive(Clone)]
+pub struct Buffer(pub(crate) Arc<BufferInner>);
+
+pub(crate) struct BufferInner {
+    core: Arc<Core>,
+    pub name: String,
+    pub buf: vk::Buffer,
+    mem: vk::DeviceMemory,
+    pub size: u64,
+    pub addr: u64,
+    pub ptr: *mut u8,
+    kind: Memory,
+    pub touched: Mutex<Touched>,
+}
+// SAFETY: `ptr` is mapped memory that lives as long as the buffer; Rust writes through it only in Buffer::write.
+unsafe impl Send for BufferInner {}
+unsafe impl Sync for BufferInner {}
+
+/// A picture on the card.
+#[derive(Clone)]
+pub struct Image(pub(crate) Arc<ImageInner>);
+
+pub(crate) struct ImageInner {
+    core: Arc<Core>,
+    pub name: String,
+    pub image: vk::Image,
+    pub view: vk::ImageView,
+    mem: vk::DeviceMemory,
+    pub desc: ImageDesc,
+    pub touched: Mutex<Touched>,
+}
+
+impl Core {
+    fn allocate(
+        &self,
+        what: &str,
+        req: vk::MemoryRequirements,
+        want: &[vk::MemoryPropertyFlags],
+        address: bool,
+    ) -> Result<vk::DeviceMemory> {
+        let local = want[0].contains(vk::MemoryPropertyFlags::DEVICE_LOCAL);
+        // Beyond the budget Windows moves memory of everybody to and fro: the desktop crawls. So refuse early.
+        if local {
+            let (used, budget) = self.budget();
+            if used + req.size > budget {
+                return Err(self.full(&format!("hold {what}"), req.size));
+            }
+        }
+        let ty = want
+            .iter()
+            .find_map(|w| {
+                (0..self.memory.memory_type_count).find(|i| {
+                    req.memory_type_bits >> i & 1 == 1
+                        && self.memory.memory_types[*i as usize]
+                            .property_flags
+                            .contains(*w)
+                })
+            })
+            .ok_or_else(|| {
+                self.error(
+                    &format!("find memory for {what}"),
+                    vk::Result::ERROR_FEATURE_NOT_PRESENT,
+                )
+            })?;
+        let mut flags =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut info = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(ty);
+        if address {
+            info = info.push_next(&mut flags);
+        }
+        let r = if self.fault(Fault::RefuseAllocation) {
+            Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
+        } else {
+            unsafe { self.dev.allocate_memory(&info, None) }
+        };
+        r.map_err(|r| match r {
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY => {
+                self.full(&format!("hold {what}"), req.size)
+            }
+            r => self.error(&format!("hold {what}"), r),
+        })
+    }
+}
+
+impl Device {
+    /// New buffer. The bytes are undefined until something writes them.
+    pub fn buffer(&self, name: &str, size: u64, memory: Memory) -> Result<Buffer> {
+        self.0
+            .core
+            .buffer(name, size, memory)
+            .map(|b| Buffer(Arc::new(b)))
+    }
+
+    /// New image. The pixels are undefined until something writes them.
+    pub fn image(&self, name: &str, desc: ImageDesc) -> Result<Image> {
+        self.0.core.image(name, desc).map(|i| Image(Arc::new(i)))
+    }
+}
+
+impl Core {
+    pub fn buffer(self: &Arc<Core>, name: &str, size: u64, kind: Memory) -> Result<BufferInner> {
+        use vk::BufferUsageFlags as U;
+        use vk::MemoryPropertyFlags as M;
+        self.alive()?;
+        // sizes are kept to whole 16 bytes, so that clearing and copying never meet a loose end
+        let size = size.max(16).next_multiple_of(16);
+        if size > self.max_buffer {
+            return Err(self.full(&format!("hold the buffer '{name}'"), size));
+        }
+        let mut usage = U::STORAGE_BUFFER
+            | U::UNIFORM_BUFFER
+            | U::TRANSFER_SRC
+            | U::TRANSFER_DST
+            | U::SHADER_DEVICE_ADDRESS
+            | U::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
+        if kind == Memory::Device {
+            usage |= U::ACCELERATION_STRUCTURE_STORAGE_KHR;
+        }
+        let want: &[M] = match kind {
+            Memory::Device => &[M::DEVICE_LOCAL],
+            Memory::Upload => &[M::from_raw(
+                M::HOST_VISIBLE.as_raw() | M::HOST_COHERENT.as_raw(),
+            )],
+            Memory::Readback => &[
+                M::from_raw(
+                    M::HOST_VISIBLE.as_raw() | M::HOST_COHERENT.as_raw() | M::HOST_CACHED.as_raw(),
+                ),
+                M::from_raw(M::HOST_VISIBLE.as_raw() | M::HOST_COHERENT.as_raw()),
+            ],
+        };
+        let what = format!("make the buffer '{name}'");
+        unsafe {
+            let buf = self
+                .dev
+                .create_buffer(
+                    &vk::BufferCreateInfo::default().size(size).usage(usage),
+                    None,
+                )
+                .map_err(|r| self.error(&what, r))?;
+            // from here on dropping `b` cleans up, whatever fails
+            let mut b = BufferInner {
+                core: self.clone(),
+                name: name.into(),
+                buf,
+                mem: vk::DeviceMemory::null(),
+                size,
+                addr: 0,
+                ptr: std::ptr::null_mut(),
+                kind,
+                touched: Mutex::default(),
+            };
+            b.mem = self.allocate(
+                &format!("the buffer '{name}'"),
+                self.dev.get_buffer_memory_requirements(buf),
+                want,
+                true,
+            )?;
+            self.dev
+                .bind_buffer_memory(buf, b.mem, 0)
+                .map_err(|r| self.error(&what, r))?;
+            if kind != Memory::Device {
+                b.ptr = self
+                    .dev
+                    .map_memory(b.mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+                    .map_err(|r| self.error(&what, r))?
+                    .cast();
+            }
+            b.addr = self
+                .dev
+                .get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf));
+            Ok(b)
+        }
+    }
+
+    fn image(self: &Arc<Core>, name: &str, desc: ImageDesc) -> Result<ImageInner> {
+        use vk::ImageUsageFlags as U;
+        self.alive()?;
+        let max = self.limits.max_image_dimension2_d;
+        if desc.width == 0 || desc.height == 0 || desc.width > max || desc.height > max {
+            return Err(Error::new(
+                "GPU_IMAGE_SIZE",
+                format!(
+                    "The image '{name}' would be {} x {} pixels",
+                    desc.width, desc.height
+                ),
+                format!("Each side must be 1 to {max} pixels."),
+            ));
+        }
+        let what = format!("make the image '{name}'");
+        unsafe {
+            let ci = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(desc.format.vk())
+                .extent(vk::Extent3D {
+                    width: desc.width,
+                    height: desc.height,
+                    depth: 1,
+                })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(U::STORAGE | U::SAMPLED | U::TRANSFER_SRC | U::TRANSFER_DST);
+            let image = self
+                .dev
+                .create_image(&ci, None)
+                .map_err(|r| self.error(&what, r))?;
+            let mut i = ImageInner {
+                core: self.clone(),
+                name: name.into(),
+                image,
+                view: vk::ImageView::null(),
+                mem: vk::DeviceMemory::null(),
+                desc,
+                touched: Mutex::default(),
+            };
+            i.mem = self.allocate(
+                &format!("the image '{name}'"),
+                self.dev.get_image_memory_requirements(image),
+                &[vk::MemoryPropertyFlags::DEVICE_LOCAL],
+                false,
+            )?;
+            self.dev
+                .bind_image_memory(image, i.mem, 0)
+                .map_err(|r| self.error(&what, r))?;
+            i.view = self
+                .dev
+                .create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(image)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(desc.format.vk())
+                        .subresource_range(WHOLE),
+                    None,
+                )
+                .map_err(|r| self.error(&what, r))?;
+            Ok(i)
+        }
+    }
+}
+
+pub(crate) const WHOLE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
+    aspect_mask: vk::ImageAspectFlags::COLOR,
+    base_mip_level: 0,
+    level_count: 1,
+    base_array_layer: 0,
+    layer_count: 1,
+};
+
+impl Buffer {
+    pub fn name(&self) -> &str {
+        &self.0.name
+    }
+    /// In bytes; at least what was asked for, rounded up to 16.
+    pub fn size(&self) -> u64 {
+        self.0.size
+    }
+    /// The address for shaders that follow pointers.
+    pub fn address(&self) -> u64 {
+        self.0.addr
+    }
+
+    /// Does anybody else hold it: another handle, or work on the card?
+    pub fn is_shared(&self) -> bool {
+        Arc::strong_count(&self.0) > 1
+    }
+
+    /// Writes into an upload buffer, from `offset` bytes on. The card must not be reading that part now.
+    pub fn write<T: bytemuck::NoUninit>(&self, offset: u64, data: &[T]) -> Result<()> {
+        let bytes: &[u8] = bytemuck::cast_slice(data);
+        if self.0.kind != Memory::Upload || offset + bytes.len() as u64 > self.0.size {
+            return Err(Error::new(
+                "GPU_BUFFER_WRITE",
+                format!(
+                    "Cannot write {} bytes at {offset} into '{}' ({} bytes, {:?})",
+                    bytes.len(),
+                    self.0.name,
+                    self.0.size,
+                    self.0.kind
+                ),
+                "Use a buffer with Memory::Upload that is large enough, or Device::upload for a buffer on the card.",
+            ));
+        }
+        // SAFETY: mapped, and the range was checked.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                self.0.ptr.add(offset as usize),
+                bytes.len(),
+            )
+        };
+        lock(&self.0.touched).filled = true;
+        Ok(())
+    }
+
+    /// The bytes of a readback buffer. Only sensible after the submission that filled it was waited for; the pass
+    /// list does that for you.
+    pub fn read(&self) -> Result<&[u8]> {
+        self.0.core.alive()?;
+        if self.0.kind != Memory::Readback {
+            return Err(Error::new(
+                "GPU_BUFFER_READ",
+                format!("'{}' cannot be read here ({:?})", self.0.name, self.0.kind),
+                "Copy it into a buffer with Memory::Readback.",
+            ));
+        }
+        // SAFETY: mapped for the whole size, for as long as self lives.
+        Ok(unsafe { std::slice::from_raw_parts(self.0.ptr, self.0.size as usize) })
+    }
+
+    /// Has anything been written into it yet?
+    pub fn is_filled(&self) -> bool {
+        lock(&self.0.touched).filled
+    }
+    /// Forget the content: what is read next must be written first.
+    pub fn forget(&self) {
+        lock(&self.0.touched).filled = false;
+    }
+}
+
+impl Image {
+    /// Are both handles of the same image?
+    pub fn is(&self, other: &Image) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+    pub fn name(&self) -> &str {
+        &self.0.name
+    }
+    pub fn desc(&self) -> ImageDesc {
+        self.0.desc
+    }
+    /// Has anything been written into it yet?
+    pub fn is_filled(&self) -> bool {
+        lock(&self.0.touched).filled
+    }
+    /// Forget the content: what is read next must be written first.
+    pub fn forget(&self) {
+        lock(&self.0.touched).filled = false;
+    }
+}
+
+impl Drop for BufferInner {
+    fn drop(&mut self) {
+        unsafe {
+            self.core.dev.destroy_buffer(self.buf, None);
+            self.core.dev.free_memory(self.mem, None);
+        }
+    }
+}
+
+impl Drop for ImageInner {
+    fn drop(&mut self) {
+        unsafe {
+            self.core.dev.destroy_image_view(self.view, None);
+            self.core.dev.destroy_image(self.image, None);
+            self.core.dev.free_memory(self.mem, None);
+        }
+    }
+}

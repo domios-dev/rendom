@@ -79,20 +79,20 @@ pub enum ImageError {
 }
 
 impl ImageError {
-    /// Stable machine-readable error code.
+    /// Stable machine-readable error code (lower case with a dot).
     pub fn code(&self) -> &'static str {
         match self {
-            Self::ZeroDimension { .. } => "IMAGE_ZERO_DIMENSION",
-            Self::SizeOverflow { .. } => "IMAGE_SIZE_OVERFLOW",
-            Self::SampleTypeMismatch { .. } => "IMAGE_SAMPLE_TYPE_MISMATCH",
-            Self::BufferLengthMismatch { .. } => "IMAGE_BUFFER_LENGTH_MISMATCH",
-            Self::InvalidByteLength { .. } => "IMAGE_INVALID_BYTE_LENGTH",
-            Self::IncompatibleLayerFormat { .. } => "IMAGE_INCOMPATIBLE_LAYER_FORMAT",
-            Self::InvalidColorSpaceForLayer { .. } => "IMAGE_INVALID_COLOR_SPACE_FOR_LAYER",
-            Self::LayerSizeMismatch { .. } => "IMAGE_LAYER_SIZE_MISMATCH",
-            Self::DuplicateLayerName { .. } => "IMAGE_DUPLICATE_LAYER_NAME",
-            Self::EmptyLayerName => "IMAGE_EMPTY_LAYER_NAME",
-            Self::UnsupportedConversion { .. } => "IMAGE_UNSUPPORTED_CONVERSION",
+            Self::ZeroDimension { .. } => "image.zero_dimension",
+            Self::SizeOverflow { .. } => "image.size_overflow",
+            Self::SampleTypeMismatch { .. } => "image.sample_type_mismatch",
+            Self::BufferLengthMismatch { .. } => "image.buffer_length_mismatch",
+            Self::InvalidByteLength { .. } => "image.invalid_byte_length",
+            Self::IncompatibleLayerFormat { .. } => "image.incompatible_layer_format",
+            Self::InvalidColorSpaceForLayer { .. } => "image.invalid_color_space_for_layer",
+            Self::LayerSizeMismatch { .. } => "image.layer_size_mismatch",
+            Self::DuplicateLayerName { .. } => "image.duplicate_layer_name",
+            Self::EmptyLayerName => "image.empty_layer_name",
+            Self::UnsupportedConversion { .. } => "image.unsupported_conversion",
         }
     }
 

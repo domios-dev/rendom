@@ -38,13 +38,13 @@ impl FrameMetadata {
     }
 
     /// Creates metadata for `frame_index` at an exact `(num, den)` frame rate,
-    /// computing `tick = frame_index * TICKS_PER_SECOND * den / num` (or `None` if `num == 0`).
+    /// rounding the tick UP so that every tick belongs to the first frame at or after it:
+    /// `tick = ceil(frame_index * TICKS_PER_SECOND * den / num)` (or `None` if `num == 0 || den == 0`).
     pub const fn at_frame_rate(frame_index: u32, num: u32, den: u32) -> Self {
         let tick = if num > 0 && den > 0 {
-            Some(
-                ((frame_index as i128 * TICKS_PER_SECOND as i128 * den as i128) / num as i128)
-                    as i64,
-            )
+            let numerator = frame_index as i128 * TICKS_PER_SECOND as i128 * den as i128;
+            let n = num as i128;
+            Some(((numerator + n - 1) / n) as i64)
         } else {
             None
         };
@@ -68,11 +68,13 @@ impl FrameMetadata {
         self.tick.map(|t| t as f64 / TICKS_PER_SECOND as f64)
     }
 
-    /// Returns the duration of one frame in whole ticks for `frame_rate`, if valid.
+    /// Returns the duration of one frame in whole ticks (rounded up) for `frame_rate`, if valid.
     pub const fn ticks_per_frame(&self) -> Option<i64> {
         match self.frame_rate {
             Some((num, den)) if num > 0 && den > 0 => {
-                Some(((TICKS_PER_SECOND as i128 * den as i128) / num as i128) as i64)
+                let numerator = TICKS_PER_SECOND as i128 * den as i128;
+                let n = num as i128;
+                Some(((numerator + n - 1) / n) as i64)
             }
             _ => None,
         }

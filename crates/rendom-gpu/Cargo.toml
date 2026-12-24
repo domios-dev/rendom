@@ -8,3 +8,12 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
+ash = { version = "0.38", default-features = false, features = ["loaded", "debug", "std"] }
+bytemuck = { version = "1", features = ["derive"] }
+rendom-shader = { path = "../rendom-shader" }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+rendom-graph = { path = "../rendom-graph" }
+serde_json = "1"
+sha2 = "0.10"

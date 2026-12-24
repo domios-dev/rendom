@@ -1,0 +1,541 @@
+use rendom_gpu::{Accel, Binding, Buffer, Error, Filter, Image, ImageDesc, Kernel, Result};
+use rendom_shader::ParamKind;
+use std::panic::Location;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// A buffer inside one [`Graph`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BufferId(pub(crate) Id);
+/// An image inside one [`Graph`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageId(pub(crate) Id);
+/// A ray structure inside one [`Graph`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AccelId(pub(crate) Id);
+
+/// Anything a pass can read or write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Id {
+    pub(crate) graph: u32,
+    pub(crate) index: u32,
+}
+impl From<BufferId> for Id {
+    fn from(i: BufferId) -> Id {
+        i.0
+    }
+}
+impl From<ImageId> for Id {
+    fn from(i: ImageId) -> Id {
+        i.0
+    }
+}
+impl From<AccelId> for Id {
+    fn from(i: AccelId) -> Id {
+        i.0
+    }
+}
+
+/// Something that comes back to main memory when the frame is finished.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Readback {
+    pub(crate) graph: u32,
+    pub(crate) index: u32,
+}
+
+pub(crate) enum Resource {
+    TempBuffer { name: String, size: u64 },
+    TempImage { name: String, desc: ImageDesc },
+    Buffer(Buffer),
+    Image(Image),
+    Accel(Accel),
+}
+
+impl Resource {
+    pub fn name(&self) -> &str {
+        match self {
+            Resource::TempBuffer { name, .. } | Resource::TempImage { name, .. } => name,
+            Resource::Buffer(b) => b.name(),
+            Resource::Image(i) => i.name(),
+            Resource::Accel(a) => a.name(),
+        }
+    }
+    pub fn is_temporary(&self) -> bool {
+        matches!(
+            self,
+            Resource::TempBuffer { .. } | Resource::TempImage { .. }
+        )
+    }
+    fn is_filled(&self) -> bool {
+        match self {
+            Resource::TempBuffer { .. } | Resource::TempImage { .. } => false,
+            Resource::Buffer(b) => b.is_filled(),
+            Resource::Image(i) => i.is_filled(),
+            Resource::Accel(a) => a.is_filled(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Use {
+    Read,
+    Write,
+    Update,
+}
+
+pub(crate) enum Input {
+    Resource(Id),
+    Value(Binding),
+}
+
+pub(crate) enum Work {
+    Dispatch {
+        kernel: Kernel,
+        inputs: Vec<(String, Input)>,
+        groups: [u32; 3],
+        whole: bool,
+    },
+    Build {
+        accel: Id,
+        instances: Option<(Id, u32)>,
+    },
+    Fill {
+        buffer: Id,
+        value: u32,
+    },
+    Clear {
+        image: Id,
+        colour: [f32; 4],
+    },
+    Upload {
+        buffer: Id,
+        bytes: Arc<[u8]>,
+    },
+    Copy {
+        from: Id,
+        to: Id,
+    },
+    ReadBack {
+        from: Id,
+        index: u32,
+    },
+}
+
+pub(crate) struct Pass {
+    pub name: String,
+    pub work: Work,
+    pub uses: Vec<(Id, Use)>,
+    pub place: &'static Location<'static>,
+}
+
+/// The work of one frame: passes in the order they are to be done, each with what it reads and writes.
+///
+/// Mistakes in the declaration are kept and reported by [`crate::Runner::start`], with the line of Rust that made them.
+pub struct Graph {
+    pub(crate) name: String,
+    pub(crate) id: u32,
+    pub(crate) resources: Vec<Resource>,
+    pub(crate) passes: Vec<Pass>,
+    pub(crate) readbacks: u32,
+    pub(crate) error: Option<Error>,
+}
+
+/// Fills in one compute pass. Finish it with [`PassBuilder::threads`].
+#[must_use = "a pass without .threads(...) does nothing"]
+pub struct PassBuilder<'g> {
+    graph: &'g mut Graph,
+    name: String,
+    kernel: Kernel,
+    inputs: Vec<(String, Input)>,
+    uses: Vec<(Id, Use)>,
+    whole: bool,
+    place: &'static Location<'static>,
+}
+
+impl Graph {
+    /// `name` appears in the report and in errors: "frame 120".
+    pub fn new(name: impl Into<String>) -> Graph {
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        Graph {
+            name: name.into(),
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            resources: vec![],
+            passes: vec![],
+            readbacks: 0,
+            error: None,
+        }
+    }
+
+    fn add(&mut self, r: Resource) -> Id {
+        self.resources.push(r);
+        Id {
+            graph: self.id,
+            index: self.resources.len() as u32 - 1,
+        }
+    }
+
+    /// The same lasting thing twice is one thing.
+    fn known(&self, same: impl Fn(&Resource) -> bool) -> Option<Id> {
+        self.resources.iter().position(same).map(|i| Id {
+            graph: self.id,
+            index: i as u32,
+        })
+    }
+
+    /// A buffer that lives only inside this frame. Its room is used again by others when nobody needs it any more.
+    pub fn temp_buffer(&mut self, name: &str, size: u64) -> BufferId {
+        BufferId(self.add(Resource::TempBuffer {
+            name: name.into(),
+            size: size.max(16).next_multiple_of(16),
+        }))
+    }
+    /// An image that lives only inside this frame.
+    pub fn temp_image(&mut self, name: &str, desc: ImageDesc) -> ImageId {
+        ImageId(self.add(Resource::TempImage {
+            name: name.into(),
+            desc,
+        }))
+    }
+    /// A buffer that stays from frame to frame.
+    pub fn buffer(&mut self, b: &Buffer) -> BufferId {
+        BufferId(
+            self.known(|r| matches!(r, Resource::Buffer(o) if o.address() == b.address()))
+                .unwrap_or_else(|| self.add(Resource::Buffer(b.clone()))),
+        )
+    }
+    /// An image that stays from frame to frame, such as a sum over samples.
+    pub fn image(&mut self, i: &Image) -> ImageId {
+        ImageId(
+            self.known(|r| matches!(r, Resource::Image(o) if o.is(i)))
+                .unwrap_or_else(|| self.add(Resource::Image(i.clone()))),
+        )
+    }
+    /// A ray structure, made with `Device::scene_accel` or `Device::mesh_accel`.
+    pub fn accel(&mut self, a: &Accel) -> AccelId {
+        AccelId(
+            self.known(|r| matches!(r, Resource::Accel(o) if o.address() == a.address()))
+                .unwrap_or_else(|| self.add(Resource::Accel(a.clone()))),
+        )
+    }
+
+    /// A compute pass. The inputs are given by their names in the shader.
+    #[track_caller]
+    pub fn pass<'g>(&'g mut self, name: &str, kernel: &Kernel) -> PassBuilder<'g> {
+        PassBuilder {
+            graph: self,
+            name: name.into(),
+            kernel: kernel.clone(),
+            inputs: vec![],
+            uses: vec![],
+            whole: false,
+            place: Location::caller(),
+        }
+    }
+
+    /// Builds the scene structure from `count` instances (`rendom_gpu::Instance`) in a buffer.
+    #[track_caller]
+    pub fn build_scene(&mut self, name: &str, accel: AccelId, instances: BufferId, count: u32) {
+        self.push(
+            name,
+            Work::Build {
+                accel: accel.0,
+                instances: Some((instances.0, count)),
+            },
+            vec![(instances.0, Use::Read), (accel.0, Use::Write)],
+            Location::caller(),
+        );
+    }
+    /// Builds a mesh structure again, after its corners have changed.
+    #[track_caller]
+    pub fn build_mesh(&mut self, name: &str, accel: AccelId) {
+        self.push(
+            name,
+            Work::Build {
+                accel: accel.0,
+                instances: None,
+            },
+            vec![(accel.0, Use::Write)],
+            Location::caller(),
+        );
+    }
+    /// Fills a buffer with one 32 bit pattern.
+    #[track_caller]
+    pub fn fill(&mut self, buffer: BufferId, value: u32) {
+        self.push(
+            "fill",
+            Work::Fill {
+                buffer: buffer.0,
+                value,
+            },
+            vec![(buffer.0, Use::Write)],
+            Location::caller(),
+        );
+    }
+    /// Fills an image with one colour.
+    #[track_caller]
+    pub fn clear(&mut self, image: ImageId, colour: [f32; 4]) {
+        self.push(
+            "clear",
+            Work::Clear {
+                image: image.0,
+                colour,
+            },
+            vec![(image.0, Use::Write)],
+            Location::caller(),
+        );
+    }
+    /// Bytes from here to the start of a buffer, as part of the frame: tables that change every frame.
+    #[track_caller]
+    pub fn upload<T: bytemuck::NoUninit>(&mut self, buffer: BufferId, data: &[T]) {
+        let bytes: Arc<[u8]> = bytemuck::cast_slice::<T, u8>(data).into();
+        self.push(
+            "upload",
+            Work::Upload {
+                buffer: buffer.0,
+                bytes,
+            },
+            vec![(buffer.0, Use::Write)],
+            Location::caller(),
+        );
+    }
+    /// Copies buffer to buffer, image to buffer, or buffer to image.
+    #[track_caller]
+    pub fn copy(&mut self, from: impl Into<Id>, to: impl Into<Id>) {
+        let (from, to) = (from.into(), to.into());
+        self.push(
+            "copy",
+            Work::Copy { from, to },
+            vec![(from, Use::Read), (to, Use::Write)],
+            Location::caller(),
+        );
+    }
+    /// Asks for a buffer or an image in main memory. The bytes are in the finished frame, and only there.
+    #[track_caller]
+    pub fn read_back(&mut self, from: impl Into<Id>) -> Readback {
+        let (from, index) = (from.into(), self.readbacks);
+        self.readbacks += 1;
+        self.push(
+            "read back",
+            Work::ReadBack { from, index },
+            vec![(from, Use::Read)],
+            Location::caller(),
+        );
+        Readback {
+            graph: self.id,
+            index,
+        }
+    }
+
+    fn push(
+        &mut self,
+        name: &str,
+        work: Work,
+        uses: Vec<(Id, Use)>,
+        place: &'static Location<'static>,
+    ) {
+        self.passes.push(Pass {
+            name: name.into(),
+            work,
+            uses,
+            place,
+        });
+    }
+
+    fn fail(&mut self, e: Error, place: &Location<'_>) {
+        self.error.get_or_insert(e.at(place));
+    }
+
+    /// Finds mistakes and passes nobody needs. Returns for each pass whether it is needed.
+    pub(crate) fn check(&mut self) -> Result<Vec<bool>> {
+        if let Some(e) = self.error.take() {
+            return Err(e);
+        }
+        for p in &self.passes {
+            for (i, (id, u)) in p.uses.iter().enumerate() {
+                if id.graph != self.id {
+                    return Err(Error::new("GRAPH_FOREIGN_ID", format!("Pass '{}' uses something that belongs to another graph", p.name), "Temporary things live in one graph. Declare it again, or make a lasting buffer or image with the device.").at(p.place));
+                }
+                let r = &self.resources[id.index as usize];
+                if p.uses[..i]
+                    .iter()
+                    .any(|(o, w)| o == id && (*w != Use::Read || *u != Use::Read))
+                {
+                    return Err(Error::new("GRAPH_ALIAS", format!("Pass '{}' uses '{}' under two names and writes it", p.name, r.name()), "Bind it once with .update(...), or write into another image and swap them.").at(p.place));
+                }
+            }
+        }
+        // from the end: a pass counts if somebody after it needs its result, or if the result stays
+        let mut needed = vec![false; self.resources.len()];
+        let mut live = vec![false; self.passes.len()];
+        for (i, p) in self.passes.iter().enumerate().rev() {
+            let writes = |id: &Id| {
+                needed[id.index as usize] || !self.resources[id.index as usize].is_temporary()
+            };
+            live[i] = matches!(p.work, Work::ReadBack { .. })
+                || p.uses.iter().any(|(id, u)| *u != Use::Read && writes(id));
+            if live[i] {
+                for (id, u) in &p.uses {
+                    needed[id.index as usize] = *u != Use::Write;
+                }
+            }
+        }
+        // from the start: nobody reads what was never written
+        let mut filled: Vec<bool> = self.resources.iter().map(|r| r.is_filled()).collect();
+        for (p, _) in self.passes.iter().zip(&live).filter(|(_, l)| **l) {
+            for (id, u) in &p.uses {
+                let i = id.index as usize;
+                if *u != Use::Write && !filled[i] {
+                    let r = &self.resources[i];
+                    return Err(Error::new("GRAPH_READ_BEFORE_WRITE", format!("Pass '{}' reads '{}', but nothing has been written there", p.name, r.name()), format!("Add a pass before it that writes '{}', or clear it first. The frame was not drawn.", r.name())).at(p.place));
+                }
+                filled[i] = true;
+            }
+        }
+        if !live.contains(&true) {
+            return Err(Error::new(
+                "GRAPH_EMPTY",
+                format!("'{}' has no pass with a lasting result", self.name),
+                "Ask for a result with read_back, or write into a lasting buffer or image.",
+            ));
+        }
+        Ok(live)
+    }
+}
+
+impl<'g> PassBuilder<'g> {
+    fn bind(mut self, param: &str, id: Id, u: Use) -> Self {
+        self.inputs.push((param.into(), Input::Resource(id)));
+        self.uses.push((id, u));
+        self
+    }
+
+    /// The pass only reads it.
+    pub fn read(self, param: &str, id: impl Into<Id>) -> Self {
+        self.bind(param, id.into(), Use::Read)
+    }
+    /// The pass writes all of it and does not care what was there before.
+    pub fn write(self, param: &str, id: impl Into<Id>) -> Self {
+        self.bind(param, id.into(), Use::Write)
+    }
+    /// The pass changes it, or writes only parts: what was there before counts.
+    pub fn update(self, param: &str, id: impl Into<Id>) -> Self {
+        self.bind(param, id.into(), Use::Update)
+    }
+    /// A `ConstantBuffer<T>`, push constant or not. The Rust struct is `#[repr(C)]` with the same fields.
+    pub fn constants<T: bytemuck::NoUninit>(mut self, param: &str, value: &T) -> Self {
+        self.inputs.push((
+            param.into(),
+            Input::Value(Binding::Constants(bytemuck::bytes_of(value).into())),
+        ));
+        self
+    }
+    /// A `SamplerState`.
+    pub fn sampler(mut self, param: &str, f: Filter) -> Self {
+        self.inputs
+            .push((param.into(), Input::Value(Binding::Sampler(f))));
+        self
+    }
+    /// Never cut this pass into parts. Only for shaders whose threads talk across groups; such a pass must be short,
+    /// or the desktop stutters.
+    pub fn whole(mut self) -> Self {
+        self.whole = true;
+        self
+    }
+
+    /// How many threads to run, normally the size of the image; ends the declaration. Rounded up to whole groups, so
+    /// the shader must check that it is inside.
+    pub fn threads(self, threads: [u32; 3]) {
+        let PassBuilder {
+            graph,
+            name,
+            kernel,
+            inputs,
+            uses,
+            whole,
+            place,
+        } = self;
+        let mut wrong = |code, m: String, next: String| {
+            graph.fail(Error::new(code, format!("Pass '{name}': {m}"), next), place)
+        };
+        if threads.contains(&0) {
+            wrong(
+                "GRAPH_NO_THREADS",
+                format!("it would run {threads:?} threads, that is nothing"),
+                "Leave the pass out when there is nothing to do.".into(),
+            );
+        }
+        let mut n = uses.iter();
+        for (param, input) in &inputs {
+            let used = if let Input::Resource(_) = input {
+                n.next().map(|u| u.1)
+            } else {
+                None
+            };
+            let Some(p) = kernel.layout().param(param) else {
+                let names: Vec<_> = kernel
+                    .layout()
+                    .params
+                    .iter()
+                    .map(|p| p.name.as_str())
+                    .collect();
+                wrong(
+                    "GRAPH_BINDING",
+                    format!("{} has no input '{param}'", kernel.name()),
+                    format!("Its inputs are: {}.", names.join(", ")),
+                );
+                continue;
+            };
+            let writable = matches!(
+                p.kind,
+                ParamKind::Buffer { writable: true } | ParamKind::Image
+            );
+            match used {
+                Some(Use::Read) if writable => wrong(
+                    "GRAPH_ACCESS",
+                    format!("'{param}' is declared as read, but the shader may write it"),
+                    format!(
+                        "Make '{param}' a StructuredBuffer or Texture2D in the shader, or declare it with .update(...)."
+                    ),
+                ),
+                Some(Use::Write | Use::Update) if !writable => wrong(
+                    "GRAPH_ACCESS",
+                    format!("'{param}' is declared as written, but the shader can only read it"),
+                    format!(
+                        "Make '{param}' a RWStructuredBuffer or RWTexture2D in the shader, or declare it with .read(...)."
+                    ),
+                ),
+                _ => {}
+            }
+        }
+        for p in &kernel.layout().params {
+            if !inputs.iter().any(|(n, _)| *n == p.name) {
+                wrong(
+                    "GRAPH_BINDING",
+                    format!(
+                        "{} wants '{}' ({:?}) and got nothing",
+                        kernel.name(),
+                        p.name,
+                        p.kind
+                    ),
+                    format!(
+                        "Add .read, .write, .update, .constants or .sampler for '{}'.",
+                        p.name
+                    ),
+                );
+            }
+        }
+        let t = kernel.layout().threads;
+        let groups = [0, 1, 2].map(|i| threads[i].div_ceil(t[i]));
+        graph.push(
+            &name,
+            Work::Dispatch {
+                kernel,
+                inputs,
+                groups,
+                whole,
+            },
+            uses,
+            place,
+        );
+    }
+}
