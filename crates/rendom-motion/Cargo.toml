@@ -20,4 +20,7 @@ serde = { version = "1", features = ["derive"] }
 gpu = ["dep:rendom-gpu", "dep:rendom-graph", "dep:rendom-shader"]
 
 [dev-dependencies]
+rendom-image = { path = "../rendom-image" }
+rendom-output = { path = "../rendom-output" }
+rendom-scene = { path = "../rendom-scene" }
 serde_json = "1"
