@@ -182,27 +182,27 @@ pub fn overview(json_mode: bool) -> Output {
     writeln!(text, "STEPS OF WORK").ok();
     writeln!(
         text,
-        "  1. Write scene.json and time.json in one folder (`rendom guide start`)."
+        "  1. Check GPU, ffmpeg, and disk (`rendom doctor`), then write scene.json + time.json (`rendom guide start`)."
     )
     .ok();
     writeln!(
         text,
-        "  2. Set sizes and places in metres (`rendom guide sizes`, `rendom guide places`)."
+        "  2. Set sizes, places, camera, and looks (`rendom guide sizes`, `places`, `camera`, `materials`)."
     )
     .ok();
     writeln!(
         text,
-        "  3. Frame the shot (`rendom guide camera`) and times (`rendom guide time`)."
+        "  3. Inspect stills: `rendom frame --scene scene.json --at 0f --out out/a.png` (creates out/, reads time.json beside --scene)."
     )
     .ok();
     writeln!(
         text,
-        "  4. Render a still: `rendom frame --scene scene.json --at 0f --out out/a.png` (loads time.json beside --scene; creates out/)."
+        "  4. Render or resume sequences (`rendom render draft` / `rendom render final`, check with `rendom job status`)."
     )
     .ok();
     writeln!(
         text,
-        "  5. Edit scene.json, render again, and check errors (`rendom guide errors`)."
+        "  5. Verify and export (`rendom film check`, then `rendom export clip`; see `rendom guide rendering`)."
     )
     .ok();
     writeln!(text).ok();

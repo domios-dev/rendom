@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const USAGE: &str = "rendom frame --scene FILE --at 20f|1.5|box.hit+0.2 [--time FILE] \
-                     [--quality draft|look|final] [--out FILE]";
+                     [--quality draft|look|final] [--samples N] [--out FILE] [--linear FILE]";
 
 /// Takes `frame ...`.
 pub fn run(words: &[String]) -> crate::Answer {
@@ -36,7 +36,9 @@ struct Asked {
     time: PathBuf,
     at: String,
     quality: String,
+    samples: Option<u32>,
     out: Option<PathBuf>,
+    linear: Option<PathBuf>,
 }
 
 fn usage(message: String) -> Error {
@@ -45,7 +47,8 @@ fn usage(message: String) -> Error {
 
 impl Asked {
     fn read(words: &[String]) -> Result<Self, Error> {
-        let (mut scene, mut time, mut at, mut quality, mut out) = (None, None, None, None, None);
+        let (mut scene, mut time, mut at, mut quality, mut samples, mut out, mut linear) =
+            (None, None, None, None, None, None, None);
         let mut words = words.iter();
         while let Some(word) = words.next() {
             let place = match word.as_str() {
@@ -53,7 +56,9 @@ impl Asked {
                 "--time" => &mut time,
                 "--at" => &mut at,
                 "--quality" => &mut quality,
+                "--samples" => &mut samples,
                 "--out" => &mut out,
+                "--linear" => &mut linear,
                 "--json" => continue, // the answer is always JSON
                 _ => return Err(usage(format!("unknown word \"{word}\""))),
             };
@@ -63,13 +68,24 @@ impl Asked {
                 return Err(usage(format!("{word} stands there twice")));
             }
         }
+        let samples = match samples {
+            None => None,
+            Some(raw) => Some(
+                raw.parse::<u32>()
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| usage(format!("--samples \"{raw}\" must be an integer >= 1")))?,
+            ),
+        };
         let scene = PathBuf::from(scene.ok_or_else(|| usage("--scene is missing".into()))?);
         Ok(Self {
             time: time.map_or_else(|| scene.with_file_name("time.json"), PathBuf::from),
             scene,
             at: at.ok_or_else(|| usage("--at is missing".into()))?,
             quality: quality.unwrap_or_else(|| Quality::DEFAULT.into()),
+            samples,
             out: out.map(PathBuf::from),
+            linear: linear.map(PathBuf::from),
         })
     }
 }
@@ -91,14 +107,25 @@ fn draw(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
         ),
     );
     let time = FilmTime::read(&shown(&asked.time), &text(&asked.time)?)?;
+    if let Some(err) = Error::all(scene.check_time(&time)) {
+        return Err(err);
+    }
     let frame = frame_at(&asked.at, &time)?;
     let open = time.rate.frame_to_tick(i64::from(frame));
     log(
         "core",
         format!("\"{}\" is frame {frame}, tick {}", asked.at, open.0),
     );
-    let quality = Quality::named(&asked.quality)?;
-    let out = target(asked.out.as_deref(), frame, quality.file)?;
+    let mut quality = Quality::named(&asked.quality)?;
+    if let Some(samples) = asked.samples {
+        quality.samples = samples;
+    }
+    let out = target("--out", asked.out.as_deref(), frame, quality.file)?;
+    let linear = asked
+        .linear
+        .as_deref()
+        .map(|path| target("--linear", Some(path), frame, FileFormat::Exr))
+        .transpose()?;
 
     let gpu = Device::new(DeviceOptions::default()).map_err(rendom_render::error::of_card)?;
     let info = gpu.info();
@@ -140,6 +167,10 @@ fn draw(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
     // Before the file: only here a value that is no number can still be seen.
     good(check_frame(&drawn.frame, expected))?;
     let ready = for_file(&drawn, quality.file)?;
+    let linear_ready = linear
+        .as_ref()
+        .map(|_| for_file(&drawn, FileFormat::Exr))
+        .transpose()?;
     log(
         "render",
         format!("frame {frame} with {} samples", quality.samples),
@@ -150,6 +181,16 @@ fn draw(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
     log("output", format!("wrote {}", shown(&out)));
     let metadata = drawn.frame.metadata();
     let check = good(check_frame_file(&out, Some(frame), metadata.tick, expected))?;
+    if let (Some(linear_path), Some(linear_ready)) = (&linear, linear_ready) {
+        write(linear_ready, linear_path, FileFormat::Exr)?;
+        log("output", format!("wrote {}", shown(linear_path)));
+        good(check_frame_file(
+            linear_path,
+            Some(frame),
+            metadata.tick,
+            expected,
+        ))?;
+    }
     log("check", format!("{}: good", check.check));
     log(
         "cli",
@@ -160,7 +201,7 @@ fn draw(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
     let passes: Vec<Value> = passes
         .map(|pass| json!({"name": pass.name, "ms": pass.ms, "runs": pass.runs}))
         .collect();
-    let data = json!({
+    let mut data = json!({
         "file": shown(&out),
         "frame": frame,
         "tick": open.0,
@@ -179,6 +220,9 @@ fn draw(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
         "card": {"name": info.name, "driver": info.driver},
         "check": check,
     });
+    if let Some(linear_path) = &linear {
+        data["linear"] = json!(shown(linear_path));
+    }
     Ok((data, Vec::new()))
 }
 
@@ -232,7 +276,7 @@ fn frame_at(at: &str, time: &FilmTime) -> Result<u32, Error> {
 }
 
 /// The file to write: asked for, or `out/f_00020.png`. Its ending must tell what is in it.
-fn target(asked: Option<&Path>, frame: u32, format: FileFormat) -> Result<PathBuf, Error> {
+fn target(flag: &str, asked: Option<&Path>, frame: u32, format: FileFormat) -> Result<PathBuf, Error> {
     let ending = match format {
         FileFormat::Png8Fast | FileFormat::Png16Small => "png",
         FileFormat::Exr => "exr",
@@ -245,7 +289,7 @@ fn target(asked: Option<&Path>, frame: u32, format: FileFormat) -> Result<PathBu
         .is_some_and(|own| own.eq_ignore_ascii_case(ending));
     if !fits || path.is_dir() {
         return Err(usage(format!(
-            "--out {} is not a .{ending} file",
+            "{flag} {} is not a .{ending} file",
             shown(path)
         )));
     }

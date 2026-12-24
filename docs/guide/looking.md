@@ -1,6 +1,6 @@
-# Looking at Your Scene
+# Looking at Your Scene and Checking Sequences
 
-Today you inspect a scene by rendering checked stills with `rendom frame`.
+Inspect individual moments with `rendom frame`, and validate whole rendered sequences with `rendom film check`.
 
 ## Example: render one checked still (needs GPU card)
 
@@ -16,18 +16,17 @@ Expected JSON envelope on stdout:
 {"ok": true, "command": "frame", "data": {"file": "out/look_0.png", "frame": 0, "tick": 0, "size": [540, 960], "samples": 32, "passes": [{"name": "camera"}], "check": {"verdict": "pass"}}, "next": []}
 ```
 
-## Reading the JSON answer
+## Reading the `rendom frame` answer
 
 - `data.file`: output path written on disk (missing parent folders are created automatically; the file appears only after all checks pass).
 - `data.frame`, `data.tick`, `data.seconds`, `data.shot`: resolved moment and active shot.
 - `data.size`, `data.samples`, `data.quality`: rendered image resolution and sample count (`draft` defaults to `540x960`, 32 samples).
-- `data.gpu_ms`, `data.wall_ms`, `data.passes`: per-pass GPU timings (`move`, `build`, `camera`, `trace`, `surface`, `ask`, `shadow`, `light`).
-- `data.card`: GPU name and driver string.
-- `data.check`: file integrity check (`verdict: "pass"`).
+- `data.gpu_ms`, `data.wall_ms`, `data.passes`: per-pass GPU timings.
+- `data.card` and `data.check`: GPU info and file integrity verdict (`"pass"`).
 
-Stderr logs one short progress line per pipeline stage (`scene`, `core`, `gpu`, `shader`, `motion`, `graph`, `render`, `image`, `output`, `check`, `cli`).
+Stderr logs one short progress line per pipeline stage.
 
-## Inspecting motion and edits
+## Checking motion and edits
 
 Render key moments with `--at` (frame, seconds, or strike offset):
 - Start: `--at 0f`
@@ -36,9 +35,14 @@ Render key moments with `--at` (frame, seconds, or strike offset):
 
 After editing `scene.json`, write to a new `--out` path (for example `out/v1.png`, `out/v2.png`) and inspect both PNGs.
 
-## Current CLI scope
+## Checking a rendered sequence (`rendom film check`)
 
-Run `rendom guide list commands` to see every command built into this binary:
+After `rendom render draft` (or `look` / `final`), check every rendered frame on disk without using the GPU:
+- Usage: `rendom film check --scene scene.json --dir out/draft [--time FILE] [--range A..B] [--check-regions]`
+- Checks: missing or unreadable frames, wrong dimensions, leftover temp files, dark/burnt exposure share, frozen still stretches, unexpected brightness jumps (allowing jumps on strikes and shot cuts), and optional single-frame `--check-regions` glitches.
+- Exits `0` when clean or `6` (`check.*`) with exact frame numbers and next steps.
+
+## All available commands
 
 ```sh
 rendom guide list commands --json
@@ -47,7 +51,5 @@ rendom guide list commands --json
 ```json expect
 {"ok": true, "command": "guide list", "data": {"kind": "commands", "items": [{"name": "frame"}]}}
 ```
-
-Note: Contact sheet, diff, and probe commands are not in `rendom` yet. Use `rendom frame` for stills today.
 
 Next: `rendom guide rendering`, `rendom guide errors`.

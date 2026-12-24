@@ -1,6 +1,6 @@
-# Start: Your First Still
+# Start: Your First Still and Film
 
-Create a folder with two files: `scene.json` and `time.json`. Then render one frame.
+Create a folder with two files: `scene.json` and `time.json`. Render one still, then a full clip.
 
 ## 1. Minimal scene (3 objects, no custom shaders)
 
@@ -37,7 +37,7 @@ Save beside it as `time.json` (24 fps, 2 s = 96,000 ticks):
 {"rate": [24, 1], "end": 96000, "strikes": {}}
 ```
 
-## 2. Render a still (needs GPU card)
+## 2. Render one still (needs GPU card)
 
 ```sh gpu
 rendom frame --scene scene.json --at 0f --out out/demo_0.png
@@ -53,18 +53,23 @@ Expected JSON envelope on stdout:
 - `--quality` defaults to `draft` (`540x960`, 32 samples — half the `[1080, 1920]` full size).
 - Progress lines go to stderr (one line per stage). Stdout holds only the JSON envelope.
 
-## 3. Move one object and look again
+## 3. Move one object, then render a full film
 
-Edit `"at"` on `"cube"` from `[1.0, 0.0, 0.5]` to `[0.4, -1.2, 0.5]` in `scene.json`.
-Run `rendom frame --scene scene.json --at 0f --out out/demo_1.png`, then inspect both PNGs.
+Edit `"at"` on `"cube"` from `[1.0, 0.0, 0.5]` to `[0.4, -1.2, 0.5]` in `scene.json` and run `rendom frame` again with `--out out/demo_1.png`.
+
+When your stills look right, go from scene to video clip:
+1. Check GPU, driver, ffmpeg, and disk space: `rendom doctor`.
+2. Render a draft sequence (resumes automatically if interrupted): `rendom render draft --scene scene.json --out out/draft`.
+3. Check the sequence for missing frames, exposure, or jumps: `rendom film check --scene scene.json --dir out/draft`.
+4. Encode a verified MP4 + `clip.json`: `rendom export clip --scene scene.json --dir out/draft --out out/draft/clip.mp4`.
+5. Repeat with `rendom render final` (full 1080x1920, 32 samples) or `rendom render look` (64 samples for hero frames).
 
 ## Defaults and key rules
 
-- Omitting `"build"` on an object creates a solid box of `"size"` (`{"kind": "solid"}`).
-- `focus` (default `1.0 m`), `aperture` (`0.0 m`, all sharp), `shift` (`[0, 0]`), and `ease` (`"line"`) are optional in camera keys.
-- `frame` must have a 9:16 ratio (`[1080, 1920]`) to match built-in qualities.
-- Every object needs `name` (no dots), `class`, `size` (full metres), `at` (box middle), `look`.
-- Look values: single numbers need no brackets (`"roughness": 0.6`); colours/vectors take 3 numbers (`[r, g, b]`). Use spelling `colour`.
-- `time.json` is loaded from the same folder as `--scene` unless you pass `--time FILE`.
+- Omitting `"build"` creates a solid box of `"size"` (`{"kind": "solid"}`).
+- `focus` (`1.0 m`), `aperture` (`0.0 m`, all sharp), `shift` (`[0, 0]`), and `ease` (`"line"`) are optional in camera keys.
+- `frame` must have a 9:16 ratio (`[1080, 1920]`). Object names cannot contain dots.
+- Look values: single numbers need no brackets (`"roughness": 0.6`); colours/vectors take 3 numbers. Use spelling `colour`.
+- `time.json` is loaded beside `--scene` by default; pass `--time FILE` to share one time file across several scenes.
 
-Next: `rendom guide places`, `rendom guide materials`, `rendom help frame`.
+Next: `rendom guide places`, `rendom guide materials`, `rendom guide rendering`.

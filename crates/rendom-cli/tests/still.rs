@@ -222,6 +222,11 @@ fn wrong_words_never_reach_the_card() {
     wrong("--scene SCENE --at 0f --at 1f", 2, "cli.usage");
     wrong("--scene SCENE --at 0f --fast", 2, "cli.usage");
     wrong("--scene SCENE --at 0f --out a.jpg", 2, "cli.usage");
+    wrong("--scene SCENE --at 0f --samples 0", 2, "cli.usage");
+    wrong("--scene SCENE --at 0f --samples abc", 2, "cli.usage");
+    wrong("--scene SCENE --at 0f --samples 4 --samples 8", 2, "cli.usage");
+    wrong("--scene SCENE --at 0f --linear a.png", 2, "cli.usage");
+    wrong("--scene SCENE --at 0f --linear a.exr --linear b.exr", 2, "cli.usage");
     wrong("--scene SCENE --at 0f --quality best", 2, "quality.unknown");
     wrong("--scene gone.json --at 0f", 3, "scene.missing");
     wrong("--scene SCENE --at 0f --time gone.json", 3, "cli.no_file");

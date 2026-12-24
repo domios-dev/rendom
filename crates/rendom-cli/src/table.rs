@@ -137,12 +137,28 @@ const FRAME_ARGS: &[Arg] = &[
         about: "Render quality preset (half-size 540x960, 32 samples by default; run `rendom guide list qualities`).",
     },
     Arg {
+        name: "--samples",
+        value: "N",
+        required: false,
+        unit: "count (>= 1)",
+        default: "from --quality",
+        about: "Override samples per pixel for this frame without changing the quality preset.",
+    },
+    Arg {
         name: "--out",
         value: "FILE",
         required: false,
         unit: "path (.png)",
         default: "out/f_NNNNN.png",
         about: "Output image path; missing parent folders are created automatically. Extension must match the quality format.",
+    },
+    Arg {
+        name: "--linear",
+        value: "FILE",
+        required: false,
+        unit: "path (.exr)",
+        default: "none (off)",
+        about: "Also write linear light before tone curve and grain as a half-float OpenEXR file.",
     },
     Arg {
         name: "--json",
@@ -372,7 +388,7 @@ const CORE_COMMANDS: &[Command] = &[
         path: &["frame"],
         topic: "looking",
         summary: "Render one checked PNG frame from a scene file.",
-        usage: "rendom frame --scene FILE --at 20f|1.5|box.hit+0.2 [--time FILE] [--quality NAME] [--out FILE]",
+        usage: "rendom frame --scene FILE --at 20f|1.5|box.hit+0.2 [--time FILE] [--quality NAME] [--samples N] [--out FILE] [--linear FILE]",
         args: FRAME_ARGS,
         example: Example {
             command: "rendom frame --scene scene.json --at 0f --out out/still.png",
