@@ -1,7 +1,21 @@
-//! What a ray has met: the same record for a piece, a plane and a distance field.
+//! A ray and what it has met: the same record for a piece, a plane and a distance field.
 
 use crate::math::Vec3;
 use bytemuck::{Pod, Zeroable};
+
+/// A question to the geometry. One pass writes rays, the trace pass reads them.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct Ray {
+    /// Where it starts, in the world.
+    pub from: Vec3,
+    /// How far it looks, in metres. 0: there is no ray.
+    pub farthest: f32,
+    /// Its direction, length 1.
+    pub way: Vec3,
+    /// Metres the light path has already gone from the camera to `from`; for the pixel size.
+    pub travelled: f32,
+}
 
 /// The answer of the geometry to one ray. `slang/hit.slang` declares the same.
 ///

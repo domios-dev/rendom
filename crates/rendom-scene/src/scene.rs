@@ -6,6 +6,7 @@ use rendom_core::{Camera, Column, Error, Failure, Name, ObjectId, Table, When};
 use rendom_motion::evaluate::engine_operators;
 use rendom_motion::{Graph, Operator};
 use serde::{Deserialize, Serialize};
+use serde_json::error::Category;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The schema this version reads.
@@ -128,39 +129,34 @@ pub struct Group {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Look {
-    /// `material.slate`, `light.key`, `air.fog`.
+    /// `material.slate`, `light.key`, `air.fog`; for a look with its own shader `material.film`.
     pub kind: Name,
-    /// Values that differ from the default of the kind.
+    /// A Slang file of the film with `film_surface`, relative to the scene file. It becomes a
+    /// pass of its own, so that a change in it compiles nothing else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<String>,
+    /// Values that differ from the default of the kind; all values of a look of the film.
     #[serde(default)]
     pub values: BTreeMap<Name, Vec<f32>>,
 }
 
-/// The shader functions a film can supply. Their signatures stand in `film.slang`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FilmFunction {
-    /// `film_distance`: the film's distance field.
-    Distance,
-    /// `film_surface`: material at a hit.
-    Surface,
-    /// `film_light`: replaces the light of the engine.
-    Light,
-    /// `film_air`: added to the engine's fog.
-    Air,
-}
-
-/// What the film brings along.
+/// What the film brings along besides the surfaces of its looks. Each function has its own
+/// Slang file, relative to the scene file; the signatures stand in `film.slang`. Without a
+/// file the engine's own is used.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Film {
-    /// The Slang file, relative to the scene file.
+    /// File with `film_distance`, the film's distance field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub file: Option<String>,
-    /// The functions it holds. The engine's own are used for all others.
-    #[serde(default)]
-    pub functions: BTreeSet<FilmFunction>,
+    pub distance: Option<String>,
+    /// File with `film_light`, which replaces the light of the engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light: Option<String>,
+    /// File with `film_air`, which is added to the engine's fog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub air: Option<String>,
     /// Operators of the film.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub operators: Vec<Operator>,
 }
 
@@ -264,9 +260,15 @@ impl Scene {
     /// Reads a scene and checks its form. A mistake in the text names file and line.
     pub fn read(file: &str, text: &str) -> Result<Self, Error> {
         let scene: Self = serde_json::from_str(text).map_err(|error| {
+            let message = error.to_string();
+            let code = match error.classify() {
+                Category::Data if message.starts_with("unknown field") => "scene.unknown_key",
+                Category::Data => "scene.invalid_value",
+                _ => "scene.invalid_json",
+            };
             refused(
-                "scene.unreadable",
-                error.to_string(),
+                code,
+                message,
                 "correct this line; docs/ARCHITECTURE.md, section 5, shows the form",
             )
             .at(file, error.line() as u32)
@@ -303,7 +305,7 @@ impl Scene {
         for name in all.chain(self.groups.iter().map(|g| &g.name)) {
             if !names.insert(name) {
                 errors.push(refused(
-                    "scene.name_twice",
+                    "scene.duplicate_name",
                     format!("\"{name}\" is used twice"),
                     "give each object and group its own name",
                 ));
@@ -322,6 +324,16 @@ impl Scene {
             }
             if !self.looks.contains_key(&object.look) {
                 errors.push(self.unknown("look", &object.look, self.looks.keys()));
+            }
+            if object.build == Build::Field && self.film.distance.is_none() {
+                errors.push(refused(
+                    "scene.no_field",
+                    format!(
+                        "\"{}\" is a field, but the film has no distance function",
+                        object.name
+                    ),
+                    "name its file under \"film\": {\"distance\": \"field.slang\"}",
+                ));
             }
             let mut operators = engine_operators();
             operators.extend(self.film.operators.iter().cloned());

@@ -1,7 +1,7 @@
 //! The state at a time, on the shared fixture.
 
 use rendom_core::math::{dot, sub};
-use rendom_core::{FilmTime, Tick};
+use rendom_core::{FilmTime, Name, Tick};
 use rendom_scene::{Build, FrameState, Scene, state_at};
 
 const FOLDER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/first");
@@ -93,7 +93,7 @@ fn a_solid_is_one_piece_and_a_wall_is_many() {
     assert_eq!(scene.object("floor").unwrap().build, Build::Plane);
     // The fixture's shader names the ball by its number.
     let ball = format!("BALL = {:#010x}u", scene.object("ball").unwrap().id().0);
-    assert!(text("film.slang").contains(&ball), "{ball}");
+    assert!(text("field.slang").contains(&ball), "{ball}");
 }
 
 #[test]
@@ -117,21 +117,23 @@ fn mistakes_are_named_with_their_line_and_all_at_once() {
     let error = Scene::read("scene.json", &broken).unwrap_err();
     assert_eq!(
         (error.code.as_str(), error.place.unwrap().line),
-        ("scene.unreadable", 4)
+        ("scene.unknown_key", 4)
     );
 
     let several = text("scene.json")
         .replace("\"name\": \"ball\"", "\"name\": \"floor\"")
         .replace("\"look\": \"dark_floor\"", "\"look\": \"gold\"")
-        .replace("\"operator\": \"arrival\"", "\"operator\": \"swirl\"");
+        .replace("\"operator\": \"arrival\"", "\"operator\": \"swirl\"")
+        .replace("\"distance\": \"field.slang\"", "");
     let error = Scene::read("scene.json", &several).unwrap_err();
     let mut codes = vec![error.code];
     codes.extend(error.more.into_iter().map(|e| e.code));
     assert_eq!(
         codes,
         [
-            "scene.name_twice",
+            "scene.duplicate_name",
             "scene.unknown_name",
+            "scene.no_field",
             "operator.unknown",
             "operator.unknown"
         ]
@@ -143,4 +145,22 @@ fn a_scene_survives_being_written() {
     let (scene, _) = fixture();
     let again = Scene::read("again", &serde_json::to_string(&scene).unwrap()).unwrap();
     assert_eq!(again, scene);
+}
+
+#[test]
+fn the_example_of_the_document_is_an_object() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/ARCHITECTURE.md");
+    let document = std::fs::read_to_string(path).unwrap();
+    let example = document
+        .split("```json")
+        .nth(1)
+        .unwrap()
+        .split("```")
+        .next()
+        .unwrap();
+    let (mut scene, _) = fixture();
+    let look = scene.looks.values().next().unwrap().clone();
+    scene.looks.insert(Name::new("slate_wall").unwrap(), look);
+    scene.objects.push(serde_json::from_str(example).unwrap());
+    assert_eq!(scene.check(), []);
 }

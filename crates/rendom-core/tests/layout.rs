@@ -1,6 +1,6 @@
 //! The place of each field in memory, in Rust and in Slang.
 
-use rendom_core::{Hit, PieceNow, PieceRest, PointNow, PointRest};
+use rendom_core::{Hit, PieceNow, PieceRest, PointNow, PointRest, Ray};
 use std::mem::offset_of;
 
 /// Name, first byte and Slang type of each field of a struct in a Slang file. All fields are
@@ -58,6 +58,7 @@ fn pieces_and_points() {
 
 #[test]
 fn a_hit_has_no_uv() {
+    check!("hit.slang", Ray, 32, from 0, farthest 12, way 16, travelled 28);
     // The list is complete: the size leaves no room for another field.
     check!("hit.slang", Hit, 80, place 0, distance 12, normal 16, object 28, pattern_point 32, piece 44,
         pattern_offset 48, seed 60, colour 64, row 76);

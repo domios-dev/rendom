@@ -2,7 +2,7 @@
 
 How the crates divide the work and talk to each other. Read it as a whole before you write in any crate. Sizes are in `docs/SCALE.md`, commands in `docs/AGENT_WORKFLOW.md`, times in `docs/measurements.md`.
 
-**What counts.** The types in the code count; this text explains them. Where they differ, tell Lovelace. `rendom-core`, `tests/fixtures/` and this file change only through Lovelace, because everybody builds on them. If a border does not fit your work, send a proposal and do not repair it silently.
+**What counts.** The types in the code; this text explains them. `rendom-core`, `tests/fixtures/` and this file change only through Lovelace, because everybody builds on them. If a border does not fit your work, send Lovelace a proposal; do not repair it silently.
 
 ## 1. The crates
 
@@ -34,25 +34,24 @@ rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-layout re
 
 | Crate | Owns | Does not own | Main public types | Error codes |
 |---|---|---|---|---|
-| `core` | shared words: names, time, camera, attributes, records of piece, point and hit, random numbers, digest, errors; the same in `slang/` | anything that acts | `Name`, `Tick`, `FilmTime`, `Table`, `PieceRest`, `PieceNow`, `Hit`, `Error` | `name.` `clock.` `attribute.` `digest.` |
+| `core` | shared words: names, time, camera, attributes, records of piece, point and hit, random numbers, digest, errors; the same in `slang/` | anything that acts | `Name`, `Tick`, `FilmTime`, `Table`, `PieceRest`, `PieceNow`, `Ray`, `Hit`, `Error` | `name.` `clock.` `attribute.` `digest.` |
 | `motion` | operators: declaration, graph, processor version, Slang | ray structures, drawing | `Operator`, `Graph`, `pieces_at`, `landed_rows` | `operator.` |
 | `scene` | objects, groups, shots, state at a time | relations, revisions, quality | `Scene`, `FrameState`, `state_at` | `scene.` |
 | `cache` | file format and reader of a bake | simulation | `Reader`, `Header` | `cache.` |
-| `geometry` * | ray structures, marching, hits, data layers | how pieces move, light | its passes, `trace.slang` | `geometry.` |
-| `look` * | light, fog, water, sampling plan, post in the frame | materials as such (`shading`) | its passes, `shade.slang` | `look.` |
+| `geometry` * | ray structures, marching, hits, data layers | how pieces move, light | its passes | `geometry.` |
+| `look` * | light, fog, water, sampling plan, post in the frame | materials as such (`shading`) | its passes | `look.` |
 | `dust` * | drawing points, after the tower | how points move | its passes | `dust.` |
 | `render` | joins the passes of a frame, reads back; quality, identity of a frame | files, queue | `Quality`, `FrameInputs` | `quality.` `render.` |
 | `layout` * | relations, solver, size classes, check, probe, camera by intent | the plain types | text to `Scene` | `size.` `place.` `block.` `scale.` `camera.` `probe.` |
-| `clock` | `clock.json`; hands out `FilmTime` | the type `Tick` | its own | `clock.` |
-| `store` | revisions, undo, dry run, variants on plain JSON | what the JSON means | its own | `store.` `variant.` |
+| `clock` | `clock.json`; hands out `FilmTime` | the type `Tick` | `Clock` | `clock.` |
+| `store` | revisions, undo, dry run, variants on plain JSON | what the JSON means | `SceneStore` | `scene.` `store.` `variant.` |
 | `sheet` | contact sheets, scale sheet, comparison, `clip.json` | drawing the frames | its own | `sheet.` `compare.` |
 | `cli` | words to calls, answers to JSON | any calculation | program `rendom` | `cli.` |
 
-\* Not there yet; its worker creates it. The rest of the list is in section 9.
+\* Not there yet; its worker creates it. The others are in section 9.
 
-- `cargo test` for core, motion, scene, cache, layout, clock, store and sheet needs neither a graphics card nor the Slang tools. Therefore the card part of `rendom-motion` sits behind its feature `gpu`, which `rendom-render` switches on.
-- `rendom-scene` does not depend on `rendom-render`. So no type of the scene can know how well a frame is drawn.
-- Light and post are one crate: one worker, the same constants.
+- Tests of core, motion, scene, cache, layout, clock, store and sheet need neither card nor Slang tools. Therefore the card part of `rendom-motion` sits behind its feature `gpu`, which `rendom-render` switches on.
+- `rendom-scene` does not depend on `rendom-render`, so it cannot know how well a frame is drawn.
 - One device per process. **No lock lets only one process use the card.**
 
 ## 2. Conventions
@@ -81,15 +80,15 @@ rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-layout re
 
 **2. Size.** `Object` has `size`, `class` and `size_reason`; `Group` has `scale`. They are carried here and judged only in `rendom-layout`.
 
-**3. Time.** `Tick(i64)`, 48,000 per second. `FrameRate` is a fraction. `frame_to_tick` rounds up; `tick_to_frame` gives the first frame at or after a tick, and an event belongs to this frame. These two functions are the only ones; nobody writes his own. `FilmTime` holds rate, end and `Strikes` (name to tick). `When` is a time as written in a scene: `"tower.hit+0.2"` or plain seconds. The scene never holds a finished time of a strike.
+**3. Time.** `Tick(i64)`, 48,000 per second. `FrameRate` is a fraction. `frame_to_tick` rounds up; `tick_to_frame` gives the first frame at or after a tick, and an event belongs to this frame. Nobody writes his own. `FilmTime` holds rate, end and `Strikes` (name to tick). `When` is a time as written in a scene: `"tower.hit+0.2"` or plain seconds. The scene never holds a finished time of a strike.
 
-**4. State at a time.** `state_at(&Scene, &Strikes, Tick) -> FrameState`: camera, the world box of every named object, and the values of all tracks. Pure, no card. A solid object is followed in flight. A thing of many pieces has the box it is built up to, at every moment: it is one object with one size.
+**4. State at a time.** `state_at(&Scene, &Strikes, Tick) -> FrameState`: camera, the world box of every named object, and the values of all tracks. Pure, no card. A solid object is followed in flight. A thing of many pieces has the box it is built up to, at every moment.
 
 **5. Quality** (`rendom-render`) has five fields: `size`, `samples`, `half_size` (names of passes), `denoise`, `file`. It is given to the renderer beside the scene. Preview and final are one path; nothing may ask which one is drawn. Proof: `git grep -nE '"(draft|final)"' -- 'crates/*/src'` finds only `quality.rs`. The sample counts there are first values for the tower proof to set.
 
 ## 4. Pieces, points and their attributes
 
-`Table` is the one data model: named, typed columns, one row per element. Types: `u32`, `i32`, `f32`, `vec3`, `vec4`, `turn`. It is what a scene file holds and what a script writes.
+`Table` is the one data model: named, typed columns, one row per element. Types: `u32`, `i32`, `f32`, `vec3`, `vec4`, `turn`.
 
 | Attribute | Type | Meaning | If left out |
 |---|---|---|---|
@@ -120,7 +119,7 @@ Memory from this layout, in MB of 1,000,000 bytes. The ray structures come from 
 | Instances for the ray structure (64 bytes) | 0.20 | 6.4 | 64 | - |
 | Ray structures, 90 % landed, with scratch | - | 30 | 213 | - |
 
-All of it together, a million pieces and two million points, is 0.6 GB. It fits the card many times.
+A million pieces and two million points together take 0.6 GB.
 
 ## 5. Patterns never stretch or swim
 
@@ -129,17 +128,17 @@ A block is a window into solid stone. Each piece has three values that never cha
 - The hit gives the **pattern point**: metres from the anchor, along the pattern's axes, in the block's own unturned space. `PieceRest::pattern_point` and `patternPoint` in Slang are the one definition. A place 20 cm from the anchor always shows the same stone.
 - The material gets `pattern_point + pattern_offset`. There is no UV, in no type.
 - The size at a moment is `PieceNow::size`. When a block grows, it grows out of its anchor (`PieceRest::middle`): faces that touch the anchor stand still, the others move outward through the stone. **Never divide the pattern point by a size.**
-- **Growing along one axis** keeps the other two sizes full from the start.
-- Parts of a broken piece keep the anchor and offset of their block, expressed in their own space. That is why the anchor has a turn. `rendom-core/tests/pattern.rs` shows it.
+- **Growing along one axis** keeps the other two sizes full.
+- Parts of a broken piece keep the anchor and offset of their block, expressed in their own space. That is why the anchor has a turn.
 - **A distance field** gives its own pattern point: the place in the field's space at rest, in metres. The film function undoes exactly the moves and turns it has made. A plane uses the space of its object, from the object's middle.
-- When two pieces swap places, each takes its values along, because they belong to the row and not to the place.
-- When a pattern has details finer than `pixel` (section 7), they must fade out.
+- Pieces that swap places take their values along.
+- Details finer than `pixel` (section 7) must fade out.
 
 ## 6. Operators
 
 An operator is a **named shader function**, built in or from the film, with declared attributes and parameters (`Operator`). It is a pure function of tick, attributes and parameters. It knows no other element, no other tick and no quality. So each frame can be drawn alone.
 
-A `Graph` is plain data: a list of nodes, each with a stable name, its operator, its inputs and its parameters. An input must stand earlier in the list, so a circle cannot be written. The last node is the result. A node view can later read and write the same data. There is no compiler for expressions.
+A `Graph` is plain data: a list of nodes, each with a stable name, its operator, its inputs and its parameters. An input must stand earlier in the list, so a circle cannot be written. The last node is the result. A node view stays possible; there is no compiler for expressions.
 
 - `Operator::check` and `Graph::check` name all mistakes at once.
 - Each engine operator has a plain version on the processor, against which the card is tested. `pieces_at` is the way in.
@@ -155,33 +154,44 @@ One file per object (`rendom-cache`; its first page describes each byte). The he
 - Between stored frames places and numbers go straight, turns go the shorter way at even speed, whole numbers keep the earlier value. Before the first and after the last frame the motion stands still.
 - Wrong or missing bytes: `cache.damaged`. Made from other values: `cache.outdated`. Another version: `cache.schema`. None of these gives data.
 - Place and turn take 28 bytes per piece: 100,000 pieces need 2.8 MB for each stored frame.
-- In the scene a baked object is a `pieces` object. Its reading node comes with the simulation task.
 
 ## 7. Hits and film shaders
 
 `Hit` (80 bytes, `hit.slang`) is the same for a piece, a plane and a field: place, distance, normal, object, pattern point, piece id, pattern offset, seed, colour, row. For a field or plane, piece and row are `NO_PIECE`, the seed is the object's id and the colour white.
 
-A film brings one Slang file and lists in its scene which functions it holds. `film.slang` has the signatures and types:
+**Tracing and looks are separate passes.** A pass writes `Ray` records (32 bytes), the trace pass turns them into `Hit` records, and all looks read the finished hits. The reason is the reload: one changed line costs 780 ms in one big shader, 190 ms in a pass with a quarter of the looks, 50 ms in a pass with one look (Volta, by Lovelace's message of 24 December 2026). So each film function has its own file, named in the scene, and becomes part of one pass:
 
-| Function | Gives | Without it |
-|---|---|---|
-| `film_distance(place, moment)` | distance, object and pattern point; never more than the true distance | no field |
-| `film_surface(hit, pixel, moment)` | colour, roughness, normal, metal, glow | material named by the object's `look` |
-| `film_light(hit, surface, view, moment)` | light that leaves the surface | light of the engine |
-| `film_air(place, moment)` | density and glow, added to the engine's fog | fog of the engine |
+| Function | File named in | Pass | Gives | Without it |
+|---|---|---|---|---|
+| `film_distance(place, moment)` | `film.distance` | trace, shadow | distance, object, pattern point; never more than the true distance | no field |
+| `film_surface(hit, pixel, moment)` | `looks.<name>.surface` | one for each such look | `Surface`: colour, roughness, normal, metal, glow | material of the look's kind |
+| `film_light(hit, surface, view, lit, light, moment)` | `film.light` | light | light that leaves the surface | light of the engine |
+| `film_air(place, moment)` | `film.air` | air | density and glow, added to the fog | fog of the engine |
 
-- `pixel` is the size of a pixel at the hit in metres, over the whole way including reflections (`Camera::pixel_size`).
-- `rendom-render` writes a small module `names` for each film: `OBJECT_BALL` for the object `ball`, `VALUE_WINDOW_LIGHT` for the track. Not there yet; the fixture writes the number itself.
-- The crates plug in through these Slang functions. The first frame supplies simple ones, geometry and look replace them:
-  - `trace.slang`: `bool trace(float3 from, float3 way, float farthest, FilmMoment moment, out Hit hit)` and `bool blocked(...)` with the same inputs, for shadows.
-  - `shade.slang`: `float3 shade(Hit hit, float3 view, float pixel, uint2 at, uint sample, FilmMoment moment)`.
+- Signatures and types stand in `film.slang`. Looks, light and air never trace: **no file of theirs imports the field or the ray structures.**
+- The surface pass of a look handles the hits whose object has this look, and writes `Surface`. Looks of the engine share one pass, or a few. `Surface` never leaves the card; its size comes from `rendom_shader::Layout`.
+- `pixel` is the size of a pixel at the hit in metres, over the whole way: `Camera::pixel_size(ray.travelled + hit.distance, height)`.
+- `rendom-render` writes a small module `names` for each film: `OBJECT_BALL` for the object `ball`, `VALUE_WINDOW_LIGHT` for a track, `LOOK_ROUGHNESS` for a value of the look at hand. Not there yet; the fixture writes the number itself.
+- The first frame brings simple passes; geometry and look replace them. The buffers between them are the border:
+
+| Pass | From | Reads | Writes |
+|---|---|---|---|
+| `trace` | geometry | `Ray` per pixel | `Hit` per pixel |
+| `shadow` | geometry | `Ray` per pixel | `uint` per pixel: 1 free, 0 blocked |
+| `camera` | look | camera, sample | `Ray` |
+| `surface.<look>` | look | `Hit`, `Ray` | `Surface` |
+| `light` | look | `Hit`, `Surface`, `Ray`, answers of `shadow` | light of the sample, and the next `Ray` for a reflection |
+| `air` | look | `Ray`, `Hit` | light of the sample |
+
 - **Materials and lights** are named blocks of numbers in the scene (`looks`: kind and values). `rendom-look` knows the kinds, their units and defaults, refuses unknown ones, and puts them into a buffer. So a new value needs no compile.
-- Shaders compile on another thread. The old pipeline stays in use until the new one is ready; a changed line takes 2.0 s (`docs/measurements.md`, question 5).
+- Shaders compile on another thread. The old pipeline stays in use until the new one is ready.
 
 ## 8. One frame
 
 ```text
-FrameState -> for each sample: move -> build -> trace -> shade -> points -> add
+FrameState -> for each sample: move -> build -> camera
+                -> (trace -> surface.* -> shadow -> light) again for each reflection
+                -> air -> points -> add
            -> divide -> half size up, denoise -> post -> read back -> writer
 ```
 
@@ -193,7 +203,7 @@ FrameState -> for each sample: move -> build -> trace -> shade -> points -> add
 
 **Pieces in ray structures.** Instances of one unit box, rebuilt for each sample. Landed pieces lie in a second structure that is rebuilt only when `landed_rows` at the shutter's opening has changed. Each instance carries its row in 24 bits. A piece may have bevels and chips by its seed, always inside its box.
 
-**Points** are drawn as splats against the depth of the same sample, by `rendom-dust`, after the tower. Each point is lit once per frame with one shadow ray. Its light is added in whole numbers. `rendom-render/src/points.rs` is the slot, so `rendom-dust` needs no file of others. Known limits: points are missing in water reflections and in glass, and they only add light. Room is left for a second splat pass through the mirrored camera and for a small set of larger points in the ray structure. Neither is built now.
+**Points** are drawn as splats against the depth of the same sample, by `rendom-dust`, after the tower. Each point is lit once per frame with one shadow ray. Its light is added in whole numbers. `rendom-render/src/points.rs` is the slot, so `rendom-dust` needs no file of others. Known limits: points are missing in water reflections and in glass, and they only add light. A second splat pass through the mirrored camera, and a few larger points in the ray structure, stay possible; neither is built now.
 
 **Overlap.** Frame 2 is drawn while frame 1 is read back and written. `Runner::start` returns at once, `finish` gives the pixels, the writer runs on its own threads. A frame counts as done only when its file has its final name.
 
@@ -202,13 +212,13 @@ FrameState -> for each sample: move -> build -> trace -> shade -> points -> add
 | Layer | Format | Content |
 |---|---|---|
 | `color` | PNG `Rgb8` or `Rgb16`, `Srgb`; EXR `Rgb16F`, `LinearSrgb` | the picture; EXR before tone curve and grain |
-| `depth` | `R32F` | metres along the view axis, sample 0; background: infinite |
+| `depth` | `R32F` | metres along the view axis, sample 0; background 0 |
 | `normals` | `Rgb16F` | in the world, sample 0 |
 | `motion` | `Rg16F` | way to the next frame in pixels, x right, y down |
 | `ids` | `Rg32U` | object id and piece id, sample 0; background 0, 0 |
 | `mask.<name>` | `R16F` | covered share by an object or group, all samples |
 
-**Identity.** `FrameInputs::identity()` is a SHA-256 over: frame number, scene, frame rate, strikes, all film and engine shaders, quality, caches, engine build, and the way of building and tracing. `rendom-jobs` gets its 32 bytes. Driver and card are written beside the frame, not into the identity. Consequence: a changed scene value or strike makes **every** frame of the film outdated.
+**Identity.** `FrameInputs::identity()` is a SHA-256 over: frame number, scene, frame rate, strikes, all film and engine shaders, quality, caches, engine build, and the way of building and tracing. `rendom-jobs` gets its 32 bytes. Driver and card are written beside the frame, not into the identity. So a changed scene value or strike makes **every** frame of the film outdated.
 
 **Errors.** `Error` has `code`, `message`, `next`, and `file` and `line` where they apply; `more` holds further failures of the same run. **Codes are lower case with a dot: `scene.unknown_name`.** `Envelope` writes `{ok, command, data, next}` or `{ok: false, command, error}`. Exit codes: 0 good, 2 usage, 3 not found, 4 conflict, 5 engine, 6 refused by a check. Crates without `rendom-core` have their own error types with code, message and next step; `rendom-render` and `rendom-cli` translate them, each in one file.
 
@@ -225,11 +235,11 @@ Median on the card, from `docs/measurements.md`, section 2 (3,000 boxes, instanc
 | trace with field, one shadow, one reflection | 0.90 ms | 0.636 ms | 0.358 ms |
 | **Frame** | 16.6 ms (16 samples) | 6.4 ms (8 samples) | 5.4 ms (8 samples) |
 
-More pieces trace faster there only because near stones cover the view. Do not compare columns. A pass above twice its budget is explained in the report.
+Do not compare columns: with more pieces, near stones cover the view. A pass above twice its budget is explained in the report.
 
 ## 9. Crates that exist
 
-As they are on main. Their own documentation has the details.
+As they are on main; details in their own documentation.
 
 | Crate | What you call | Not there yet |
 |---|---|---|
@@ -238,10 +248,11 @@ As they are on main. Their own documentation has the details.
 | `rendom-shader` | `Compiler::compile(&ShaderSource)`, `Error` with file, line, column; cache on disk | the same; compiling on another thread with the old kernel kept |
 | `rendom-image` | `Image`, `Layer`, `Frame`, `FrameMetadata` (tick, frame rate as fraction) | - |
 | `rendom-output` | `FrameWriter::submit(FrameWriteJob)`, `write_png`, `write_exr`, `VideoEncoder` | - |
-| `rendom-check` | functions on images and folders, each gives a `CheckResult`; strikes come in as a list of ticks | - |
-| `rendom-jobs` | in its lane, not on main: `JobQueue::open(folder, JobSpec)`, `run`, `progress`; `FrameSpec` with number and identity; `JobMode` full or gentle | tickets, so that a process has several frames under way and a frame is done only after its file is written; the question to the caller whether a recorded result is still there |
-| `rendom-shading` | empty | all |
-| `rendom-store`, `rendom-clock`, `rendom-sheet` | in work | all |
+| `rendom-check` | functions on images and folders, each gives a `CheckResult`; strikes come in as a list of ticks | more checks for damaged regions |
+| `rendom-jobs` | in its lane: `JobQueue::open(folder, JobSpec)`, `run`, `progress`; `FrameSpec` with number and identity; `JobMode` full or gentle | not on main; tickets: several frames under way in a process, each done only after its file is written; asking the caller whether a recorded result is still there |
+| `rendom-store` | `SceneStore`: revisions, dry run, undo, variants; `SceneHook` for a check before writing | - |
+| `rendom-clock` | `Clock`: lines, words, strikes, retakes, SRT; gives `FilmTime` | - |
+| `rendom-sheet`, `rendom-shading` | empty | all |
 
 ## 10. Who writes which file
 
@@ -252,7 +263,7 @@ first-frame: crates/rendom-render/** crates/rendom-cli/Cargo.toml crates/rendom-
 motion: crates/rendom-motion/** films/motion/**
 geometry: crates/rendom-geometry/**
 look: crates/rendom-look/**
-film: crates/rendom-scene/** films/tower/make_tower.py films/tower/tower.scene.json films/tower/time.json films/tower/film.slang
+film: crates/rendom-scene/** films/tower/make_tower.py films/tower/tower.scene.json films/tower/time.json films/tower/shaders/**
 operations: crates/rendom-cli/src/commands/** crates/rendom-cli/tests/commands/** crates/rendom-cli/tests/commands.rs
 layout: crates/rendom-layout/**
 clock-and-revisions: crates/rendom-clock/** crates/rendom-store/**
@@ -271,28 +282,29 @@ sheets: crates/rendom-sheet/**
 | clock and revisions | `cargo test -p rendom-store -p rendom-clock` | `FilmTime`, `When`, `Error` |
 | sheets | `cargo test -p rendom-sheet` | `Image`, layer `ids` |
 
-- The **fixture** `tests/fixtures/first/` is shared and read only: `scene.json`, `time.json`, `film.slang`. A plane, a ball as field, a resting and a flying box, a wall of four pieces, a cut.
+- The **fixture** `tests/fixtures/first/` is shared and read only: `scene.json`, `time.json`, `field.slang`, `grey_stone.slang`. A plane, a ball as field, a resting and a flying box, a wall of four pieces, a cut.
 - `Scene`, `state_at` and the operator types are contracts, too. Their owner may add to them, but tells Lovelace before changing what is there.
 - Crates never print. The CLI alone writes JSON to standard output.
 - Library crates offer functions; commands for them are written in `commands/`, one file per noun.
+- `rendom-cli/Cargo.toml` already names every crate that exists. Another library for `commands/`: ask Lovelace.
 
 ### Corrections the tasks need
 
-**First frame (AE-22).** The commands need a time file: `--time tests/fixtures/first/time.json`. Frame 0 shows the box still waiting; use frame 20 (in flight) and 24 (landed). Compare memory through `rendom_shader::Layout`; a comparison of the texts exists. Parts of a frame are core, motion, scene, shader, gpu, graph, render, image, output, check, cli; not cache and jobs. Simple `trace.slang` and `shade.slang` live in `rendom-render/slang/`. Leave `src/points.rs` as an empty slot. Create the module `names`.
+**First frame (AE-22).** The commands need a time file: `--time tests/fixtures/first/time.json`. Frame 0 shows the box still waiting; use frame 20 (in flight) and 24 (landed). Compare memory through `rendom_shader::Layout`; a comparison of the texts exists. Parts of a frame are core, motion, scene, shader, gpu, graph, render, image, output, check, cli; not cache and jobs. The simple passes of section 7 live in `rendom-render/slang/`: rays, hits and looks in separate shaders from the start. Leave `src/points.rs` as an empty slot. Create the module `names`.
 
 **Motion (AE-12).** Test command with `--features gpu`. The draft's arc and turn are now `lift` and `spin`. New: `landed_rows` must stay right for every motion, also for a fall after the landing. Arrival times are relative to a strike. The own film folder of the fixture is `films/motion/`. Copy to points writes a table before the film.
 
-**Geometry (AE-5).** Add: the second structure for landed pieces; the plane as a third kind of thing; bevels stay inside the box. "Time samples" are the samples of section 8. The mover of the fixtures is `pieces_at`. Also `blocked` for shadows.
+**Geometry (AE-5).** Add: the second structure for landed pieces; the plane as a third kind of thing; bevels stay inside the box. "Time samples" are the samples of section 8. The mover of the fixtures is `pieces_at`. Rays and hits are buffers between passes; a second pass answers shadow rays.
 
-**Look (AE-6).** One crate, `rendom-look`, instead of light and post. Stills cannot come through the CLI, which is written at the same time: use an example of the crate. It reads `looks` of the scene and owns the list of random dimensions from 4 on. Denoising is one switch in `Quality`.
+**Look (AE-6).** One crate, `rendom-look`, instead of light and post. It never traces: it writes rays and reads hits. Each look of a film is a pass. Stills cannot come through the CLI, which is written at the same time: use an example of the crate. It reads `looks` of the scene and owns the list of random dimensions from 4 on. Denoising is one switch in `Quality`.
 
-**Film (AE-7).** Revisions are gone from here; they are in `rendom-store`. `rendom scene validate` does not exist: use `Scene::read` in a test. From the layout tables: sort stones by arrival; write `arrive` as ticks before `tower.hit` (frame 96); one object for each of the three materials, together in the group `tower`; spin and lift as columns; panes as pieces with a track `window_light`; the core as a distance field that rises. The seven names of files are above; the tables belong to the layout designer. Strikes for the checks are a plain list of ticks.
+**Film (AE-7).** Revisions are gone from here; they are in `rendom-store`. `rendom scene validate` does not exist: use `Scene::read` in a test. From the layout tables: sort stones by arrival; write `arrive` as ticks before `tower.hit` (frame 96); one object for each of the three materials, together in the group `tower`; spin and lift as columns; panes as pieces with a track `window_light`; the core as a distance field that rises. The tables themselves belong to the layout designer. Strikes for the checks are a plain list of ticks.
 
-**Operations (AE-8).** Files `src/commands/` and tests only; `main.rs` calls them already. Every scene change makes all frames of a film outdated, not only some. Finish a frame's ticket after its file is written. The film clock may not be ready: read `FilmTime` as JSON until then.
+**Operations (AE-8).** Files `src/commands/` and tests only; `main.rs` calls them already. Every scene change makes all frames of a film outdated, not only some. Finish a frame's ticket after its file is written.
 
 **Layout (AE-24).** `Group` with `scale`, and the plain `Object`, exist in `rendom-scene`; own only relations and wishes. The result must have a `looks` entry for each `look`; the example in section 3 has none, so give defaults. `clock` in the example's text is not a key of the plain scene. A thing of many pieces has its built-up box at any time, so `place.floating` needs no knowledge of flights.
 
-**Clock and revisions (AE-23).** The result for the renderer is `FilmTime`. Use `When` for strikes with seconds added. Errors as in section 8.
+**Clock and revisions (AE-23).** On main and fitting; no correction.
 
 **Sheets (AE-25).** The id layer holds numbers; take a list of name and `ObjectId` for the names. Object is the first channel, piece the second. The size of the picture is `Quality::size`.
 
@@ -315,35 +327,28 @@ The scene, shortened. The stones of one material are one object:
 What happens for sample 3 of frame 40:
 
 1. `state_at` gives the camera; `sample_tick` the moment, tick 80,750 at half open shutter. No earlier frame is needed.
-2. `arrival` runs on the card for each row that has not landed: `PieceRest` and start in, `PieceNow` out. Stone 0 arrives at 192,000 - 137,934 = 54,066, so it has landed.
+2. `arrival` runs on the card for each row that has not landed: `PieceRest` and start in, `PieceNow` out. Stone 0 landed at 192,000 - 137,934 = 54,066.
 3. `landed_rows` says how many rows lie in the second structure. The others become instances and are built.
 4. `trace` answers with a `Hit`. A flying stone's pattern point is the same as in the wall.
-5. `shade` asks the material at pattern point plus offset. The sample is added.
+5. `surface.slate_wall` asks the material at pattern point plus offset, `light` lights it, the sample is added.
 
-When a new voice take moves `tower.hit`, all stones land later without a change in the scene. To let the tower collapse, only the node `fly` is replaced by one that reads a cache.
+A new voice take moves `tower.hit`, and all stones land later without a change in the scene.
 
-| The owner's need (`docs/BRIEF.md`) | Served by |
-|---|---|
-| 1. Scripted motion, 3,000 to 1 million | `Operator`, `arrival`, `landed_rows`; pure functions of the tick |
-| 2. Millions of points | `PointRest`, `PointNow`, splats, sums in whole numbers |
-| 3. Attributes and fields | `Table`, columns of the film, `Graph`, `film_distance` |
-| 4. Simulation with history | `rendom-cache`; any frame read alone |
-| 5. Pieces and fields in one world | one `Hit`, one `trace`, one `blocked` for both |
+Which of the owner's five needs (`docs/BRIEF.md`) is served by what:
+
+1. **Scripted motion of up to 1 million pieces:** `Operator`, `arrival`, `landed_rows`, pure functions of the tick.
+2. **Millions of points:** `PointRest`, `PointNow`, splats, sums in whole numbers.
+3. **Attributes and fields:** `Table` with columns of the film, `Graph`, `film_distance`.
+4. **Simulation with history:** `rendom-cache`, any frame read alone.
+5. **Pieces and fields in one world:** one `Hit`, one `trace` pass and one `shadow` pass for both.
 
 ## 12. Dependencies and licences
 
-All allow commercial use. The table names what our crates ask for themselves; what these bring along is under MIT, Apache-2.0, BSD, ISC, Zlib, 0BSD, Unlicense or Unicode-3.0 (`cargo tree --workspace -e all --format "{p} {l}"`).
+All allow commercial use. What these libraries bring along is under MIT, Apache-2.0, BSD, ISC, Zlib, 0BSD, Unlicense or Unicode-3.0 (`cargo tree --workspace --format "{p} {l}"`).
 
-| Library | Used by | Licence |
-|---|---|---|
-| serde, serde_json | all with text | MIT or Apache-2.0 |
-| bytemuck | core, motion, gpu, graph | Zlib, Apache-2.0 or MIT |
-| sha2 0.10 | core, shader, gpu (tests) | MIT or Apache-2.0 |
-| ash 0.38 | gpu | MIT or Apache-2.0 |
-| cc | shader, for building | MIT or Apache-2.0 |
-| half, thiserror | image, output | MIT or Apache-2.0 |
-| exr | output | BSD-3-Clause |
-| png, crossbeam-channel, tempfile | output, check | MIT or Apache-2.0 |
-| Slang 2026.24.2, a tool, not in the repository | shader | Apache-2.0 with LLVM exception |
+- MIT or Apache-2.0: serde, serde_json, sha2, ash, cc, half, thiserror, png, crossbeam-channel, tempfile
+- Zlib, Apache-2.0 or MIT: bytemuck
+- BSD-3-Clause: exr
+- Apache-2.0 with LLVM exception: Slang 2026.24.2, a tool outside the repository
 
 Foreign code: the mixing step of the random numbers follows the finalizer of MurmurHash3 (aappleby/smhasher, public domain), noted in both files.

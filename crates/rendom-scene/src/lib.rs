@@ -7,7 +7,6 @@ pub mod scene;
 pub mod state;
 
 pub use scene::{
-    Build, CameraKey, Ease, Film, FilmFunction, Group, Look, Object, SCHEMA, Scene, Shot, Track,
-    TrackKey,
+    Build, CameraKey, Ease, Film, Group, Look, Object, SCHEMA, Scene, Shot, Track, TrackKey,
 };
 pub use state::{FrameState, ObjectState, WorldBox, state_at};

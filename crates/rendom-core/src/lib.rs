@@ -19,7 +19,7 @@ pub use attribute::{Column, Kind, Table};
 pub use camera::Camera;
 pub use digest::Digest;
 pub use error::{Envelope, Error, Failure, Place};
-pub use hit::Hit;
+pub use hit::{Hit, Ray};
 pub use name::{Name, ObjectId};
 pub use piece::{PieceNow, PieceRest, PointNow, PointRest};
 pub use time::{FilmTime, FrameRate, Strikes, TICKS_PER_SECOND, Tick, When};

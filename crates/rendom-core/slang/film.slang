@@ -1,10 +1,14 @@
-// What a film shader gives and gets. A film's file imports this module and writes the functions
-// that its scene lists under "film". Signatures:
+// What a film's shader functions give and get. Each function has a file of its own, which the
+// scene names, and each file becomes part of one pass, so that a change compiles only that pass.
+// Signatures:
 //
-//   FieldPoint film_distance(float3 place, FilmMoment moment);
-//   Surface    film_surface(Hit hit, float pixel, FilmMoment moment);
-//   float3     film_light(Hit hit, Surface surface, float3 view, FilmMoment moment);
-//   Air        film_air(float3 place, FilmMoment moment);
+//   FieldPoint film_distance(float3 place, FilmMoment moment);               film.distance
+//   Surface    film_surface(Hit hit, float pixel, FilmMoment moment);        looks.<name>.surface
+//   float3     film_light(Hit hit, Surface surface, float3 view, float lit,
+//                         uint light, FilmMoment moment);                    film.light
+//   Air        film_air(float3 place, FilmMoment moment);                    film.air
+//
+// Only film_distance takes part in tracing. The others read a finished hit and never trace.
 module film;
 
 // The moment of the time sample. Functions depend on it and on their arguments only.
@@ -23,7 +27,8 @@ public struct FieldPoint
                                   // undo here exactly the moves and turns that `distance` makes
 };
 
-// What the light needs to know of a surface. `pixel` of film_surface is the size of one pixel
+// What the light needs to know of a surface. The surface passes write it, the light pass reads
+// it; it never leaves the card. `pixel` of film_surface is the size of one pixel
 // at the hit in metres; relief finer than that has to fade out.
 public struct Surface
 {

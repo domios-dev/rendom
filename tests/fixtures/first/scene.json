@@ -1,5 +1,5 @@
 {"schema": "rendom.scene/1", "name": "first", "frame": [1080, 1920], "seed": 11,
- "film": {"file": "film.slang", "functions": ["distance", "surface"]},
+ "film": {"distance": "field.slang"},
  "objects": [
   {"name": "floor", "class": "stage", "size": [40, 40, 0.2], "at": [0, 0, -0.1], "look": "dark_floor", "build": {"kind": "plane"}},
   {"name": "ball", "class": "rock", "size": [2, 2, 2], "at": [-0.9, 1.5, 1], "look": "grey_stone", "build": {"kind": "field"}},
@@ -20,7 +20,7 @@
  "groups": [{"name": "stones", "members": ["still_box", "flying_box", "wall"], "scale": 1}],
  "looks": {
   "dark_floor": {"kind": "material.plain", "values": {"colour": [0.05, 0.05, 0.06], "roughness": [0.4]}},
-  "grey_stone": {"kind": "material.plain", "values": {"colour": [0.3, 0.32, 0.35], "roughness": [0.8]}},
+  "grey_stone": {"kind": "material.film", "surface": "grey_stone.slang", "values": {"colour": [0.3, 0.32, 0.35], "roughness": [0.8]}},
   "sun": {"kind": "light.key", "values": {"direction": [-0.5, -0.6, 0.62], "colour": [3, 2.8, 2.5]}}},
  "tracks": {"window_light": [{"at": 0, "value": 0, "ease": "hold"}, {"at": "box.hit", "value": 1}]},
  "shots": [
