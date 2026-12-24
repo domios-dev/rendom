@@ -3,6 +3,7 @@
 //! [`Renderer`] draws, [`Quality`] says how well, [`FrameInputs`] recognises a finished frame.
 //! Who moves, who answers rays and who lights is chosen in [`parts::Parts::simple`].
 
+mod bake;
 pub mod error;
 pub mod frame;
 pub mod identity;

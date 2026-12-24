@@ -1,5 +1,6 @@
 //! Puts the passes of a frame together (`docs/ARCHITECTURE.md`, section 8).
 
+use crate::bake::Baker;
 use crate::error::{of_card, of_image, refused};
 use crate::memory::{Keeper, Plan, Remembered, Taken};
 use crate::parts::{Asked, Film, Moment, Parts, Pieces, World, card_tick};
@@ -34,6 +35,7 @@ pub struct Renderer<'a> {
     layers: Kernel,
     shaders: Vec<(String, Digest)>,
     keeper: Keeper,
+    baker: Baker,
 }
 
 /// A frame the card is working on.
@@ -88,6 +90,7 @@ impl<'a> Renderer<'a> {
         let parts = parts(&mut shaders, &world, film)?;
         Ok(Self {
             keeper: Keeper::new(gpu, film, &world)?,
+            baker: Baker::new(gpu),
             film,
             quality,
             runner: Runner::new(gpu),
@@ -109,6 +112,17 @@ impl<'a> Renderer<'a> {
         self.keeper.keep(samples);
     }
 
+    /// Without `on`, dull reflections are followed to their end instead of taking baked light. **This changes the
+    /// picture a little**, so it is for comparisons only: a film has one way for all its frames.
+    pub fn bake(&mut self, on: bool) {
+        self.baker.on = on;
+    }
+
+    /// What the bake takes on the card, in bytes.
+    pub fn baked_bytes(&self) -> u64 {
+        self.baker.bytes()
+    }
+
     /// Hands a frame to the card and returns. The next one may be started before this one is
     /// finished.
     pub fn start(&mut self, frame: u32) -> Result<Started, Error> {
@@ -118,6 +132,7 @@ impl<'a> Renderer<'a> {
         };
         // part of its passes may be on the card already, so what is kept is no longer known
         self.keeper.release();
+        self.baker.forget();
         if error.code != "gpu.out_of_memory" {
             return started;
         }
@@ -166,6 +181,16 @@ impl<'a> Renderer<'a> {
         let states: Vec<FrameState> = states
             .map(|tick| state_at(scene, &time.strikes, *tick))
             .collect::<Result<_, _>>()?;
+        let bake = self.baker.plan(
+            &self.parts.look,
+            self.film,
+            &self.world,
+            self.keeper.rest(),
+            &self.shaders,
+            frame,
+            &ticks,
+            &states,
+        )?;
         let mut plan = self.keeper.plan(
             &self.parts.look,
             self.film,
@@ -174,6 +199,7 @@ impl<'a> Renderer<'a> {
             &self.shaders,
             &ticks,
             &states,
+            bake,
         )?;
         for (sample, (tick, state)) in (0..).zip(ticks.iter().zip(&states)) {
             let moment = Moment {
@@ -265,11 +291,52 @@ impl<'a> Renderer<'a> {
             sample: moment.sample,
             size: moment.size,
         };
+        let bound = plan.bake.map(|bake| (bake, self.baker.bind(passes)));
+        if let Some((bake, bound)) = &bound
+            && bake.make
+            && moment.sample == 0
+        {
+            geometry.only_landed(true);
+            let size = rendom_look::bake_size(bound.cells.count);
+            let cells = Asked {
+                geometry: &**geometry,
+                moment: &Moment { size, ..*moment },
+            };
+            passes.fill(bound.baked.light, 0);
+            let mut state = moment.state.clone();
+            let layers: &[f32] = if bound.baked.dawn {
+                &[0.0, 1.0]
+            } else {
+                &[0.0]
+            };
+            for (layer, dawn) in (0..).zip(layers) {
+                if let Some(track) = look.dawn_track() {
+                    state.values.insert(track, *dawn);
+                }
+                let at = rendom_look::Moment {
+                    state: &state,
+                    size,
+                    ..at
+                };
+                let first = layer * bound.cells.count;
+                look.bake(
+                    passes,
+                    &at,
+                    rest,
+                    &cells,
+                    bound.cells,
+                    first,
+                    bound.baked.light,
+                )?;
+            }
+            geometry.only_landed(false);
+        }
         let asked = Asked {
             geometry: &**geometry,
             moment,
         };
-        let seen = look.sample_with(passes, &at, rest, sums, &asked, memory)?;
+        let baked = bound.map(|(_, bound)| bound.baked);
+        let seen = look.sample_with(passes, &at, rest, sums, &asked, memory, baked)?;
         look.add(passes, &seen, sums, &at)?;
         if let (Some(last), Some(kept)) = (last, kept) {
             last.gather(passes, &at, &seen, rest, kept);
@@ -302,6 +369,7 @@ impl<'a> Renderer<'a> {
         let drawn = self.finished(started);
         if drawn.is_err() {
             self.keeper.forget();
+            self.baker.forget();
         }
         // a failure of its own says more than that of the frame before it
         let drawn = drawn?;

@@ -25,15 +25,17 @@
 //! - **Panes are lights.** Each piece with a `material.pane` is also a small light, as bright as it looks.
 //! - **Styles** draw the finished picture anew, as ink and wash or as a print: [`styles`].
 //! - **Shaders of the film** replace the surface of a look or the light, or add to the air.
+mod bake;
 mod clusters;
 mod kinds;
 mod look;
 pub mod styles;
 
+pub use bake::first_cells;
 pub use kinds::{KINDS, LookKind, table};
 pub use look::{
-    Compile, DETAIL_ROWS, Film, Finished, Look, MEMORY_BYTES, Memory, Moment, Names, Rays, Seen,
-    Sums, Values,
+    BAKE_SAMPLES, Baked, BakedCells, Compile, DETAIL_ROWS, Film, Finished, Look, MEMORY_BYTES,
+    Memory, Moment, Names, Rays, Seen, Sums, Values, bake_size,
 };
 
 /// The folder with this crate's shaders.

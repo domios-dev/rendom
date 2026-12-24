@@ -42,6 +42,8 @@ struct LookFrame
     int kept_tick;
     uint memory;                          // MEMORY_OFF, MEMORY_STORE or MEMORY_READ
     uint clusters;                        // of lamps
+    uint baked;                           // how many cells a bake has, see bake.slang; 0: there is none
+    float dawn;                           // how far the light has gone from the first bake to the second
 };
 ConstantBuffer<LookFrame> frame;
 

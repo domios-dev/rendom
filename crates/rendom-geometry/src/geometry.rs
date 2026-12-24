@@ -185,6 +185,7 @@ pub struct Now {
     flying_ranges: Vec<Range>,
     version: u32,
     steps: u32,
+    only_landed: bool,
     pub(crate) moment: Option<Moment>,
     read: Option<[Readback; 2]>,
 }
@@ -521,6 +522,7 @@ impl Geometry {
             flying_ranges: up,
             version: l.version,
             steps: self.steps,
+            only_landed: false,
             moment: None,
             read: None,
         })
@@ -672,6 +674,12 @@ impl Now {
         Ok(())
     }
 
+    /// From now on rays meet only what has landed, planes and the field, until this is taken back. For light that is
+    /// calculated once and used while other things fly.
+    pub fn only_landed(&mut self, on: bool) {
+        self.only_landed = on;
+    }
+
     /// Turns a picture of [`Ray`]s, row by row, into [`Hit`]s. `mirror`: these rays come from a
     /// mirror and not from the camera, so they meet other objects ([`Seen`]).
     #[track_caller]
@@ -725,7 +733,7 @@ impl Now {
             steps: self.steps,
             field_high: moment.field[1],
             planes: self.plane_count,
-            has_flying: u32::from(!self.flying_ranges.is_empty()),
+            has_flying: u32::from(!self.only_landed && !self.flying_ranges.is_empty()),
             has_landed: u32::from(!self.landed_ranges.is_empty()),
             rays: count,
             pixel: moment.pixel,

@@ -1,5 +1,6 @@
 // Writes the list of shadow rays: for each pixel one place for each kind of light that is on.
 #include "fog.slang"
+#include "bake.slang"
 StructuredBuffer<Hit> hits;
 StructuredBuffer<Ray> rays;
 StructuredBuffer<LookStage> stage;
@@ -108,7 +109,7 @@ void main(uint3 id : SV_DispatchThreadID)
             }
         }
     }
-    if (h.distance < 0.0) return;
+    if (h.distance < 0.0 || ends_baked(h, paths[at].soft)) return;
 
     Far far_lights[2] = { stage[0].key, stage[0].rim };
     uint far_places[2] = { frame.place_key, frame.place_rim }, far_pairs[2] = { PAIR_KEY, PAIR_RIM };

@@ -9,6 +9,7 @@
 //! the bit drawn alone, in any order, by any process, with the memory on or off. A memory lives in one process: two
 //! cards never give equal bits, so it is neither written to disk nor sent.
 
+use crate::bake;
 use crate::identity::{ENGINE, FilmIdentity, FrameInputs, json};
 use crate::parts::{Film, Group, World};
 use crate::quality::Quality;
@@ -62,6 +63,7 @@ pub(crate) struct Keeper {
 pub(crate) struct Plan {
     keys: Vec<Digest>,
     pending: Vec<(usize, Digest)>,
+    pub bake: Option<bake::Plan>,
     pub done: Remembered,
 }
 
@@ -100,6 +102,11 @@ impl Keeper {
         self.slots.clear();
     }
 
+    /// The resting pieces of each group.
+    pub fn rest(&self) -> &[Vec<PieceRest>] {
+        &self.rest
+    }
+
     /// Makes the keys of a frame. `states` and `ticks` are those of its samples.
     #[allow(clippy::too_many_arguments)]
     pub fn plan(
@@ -111,10 +118,12 @@ impl Keeper {
         shaders: &[(String, Digest)],
         ticks: &[Tick],
         states: &[FrameState],
+        bake: Option<bake::Plan>,
     ) -> Result<Plan, Error> {
         let mut plan = Plan {
             keys: Vec::new(),
             pending: Vec::new(),
+            bake,
             done: Remembered::default(),
         };
         plan.done.why = if self.most == 0 {
@@ -144,10 +153,11 @@ impl Keeper {
                         inputs.film()
                     });
                     let film = film.frame(0);
+                    let bake = bake.map(|bake| bake.key);
                     plan.keys = states
                         .iter()
                         .enumerate()
-                        .map(|(sample, state)| key(&film, sample, state, &pieces))
+                        .map(|(sample, state)| key(&film, sample, state, &pieces, bake))
                         .collect();
                     ""
                 }
@@ -207,7 +217,7 @@ impl Keeper {
         }
         Taken {
             age: self.age,
-            read: plan.done.read > 0,
+            read: plan.done.read > 0 || plan.bake.is_some_and(|bake| !bake.make),
         }
     }
 
@@ -276,8 +286,15 @@ fn pieces(
 }
 
 /// Everything the light of a sample is made from.
-fn key(film: &Digest, sample: usize, state: &FrameState, pieces: &Digest) -> Digest {
+fn key(
+    film: &Digest,
+    sample: usize,
+    state: &FrameState,
+    pieces: &Digest,
+    bake: Option<Digest>,
+) -> Digest {
     Digest::of_parts([
+        ("bake", json(&bake).as_slice()),
         ("film", film.0.as_slice()),
         ("sample", (sample as u64).to_le_bytes().as_slice()),
         ("camera", json(&state.camera).as_slice()),
@@ -345,7 +362,7 @@ mod tests {
             tracing: "",
         };
         let state = state_at(&scene, &time.strikes, ticks[1]).unwrap();
-        Some(key(&inputs.film().frame(0), 1, &state, &pieces))
+        Some(key(&inputs.film().frame(0), 1, &state, &pieces, None))
     }
 
     #[test]
