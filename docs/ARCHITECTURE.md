@@ -243,13 +243,13 @@ As they are on main.
 
 | Crate | What you call | Not there yet |
 |---|---|---|
-| `rendom-gpu` | `Device` (one per process), `Kernel`, `Buffer`, `Image`, `Accel`, `Instance` (64 bytes), `unit_box`, `scene_accel` | codes in the new form (now `GPU_DEVICE_LOST`) |
-| `rendom-graph` | `Graph`: `pass(...).read().write().update().constants().threads()`, `build_scene`, `read_back`; `Runner`: `start`, `finish`; `Finished` with pixels and `Report` (time per pass); `Kernels::reload` between frames, keeps the last good version | the same; compiling on another thread |
-| `rendom-shader` | `Compiler::compile(&ShaderSource)`, `Error` with file, line, column; cache on disk; `Watched` | the same |
+| `rendom-gpu` | `Device` (one per process), `Kernel`, `Buffer`, `Image`, `Accel`, `Instance` (64 bytes), `unit_box`, `scene_accel` | - |
+| `rendom-graph` | `Graph`: `pass(...).read().write().update().constants().threads()`, `build_scene`, `read_back`; `Runner`: `start`, `finish`; `Finished` with pixels and `Report` (time per pass); `Kernels::reload` between frames, keeps the last good version | compiling on another thread |
+| `rendom-shader` | `Compiler::compile(&ShaderSource)`, `Error` with file, line, column; cache on disk; `Watched` | - |
 | `rendom-image` | `Image`, `Layer`, `Frame`, `FrameMetadata` (tick, frame rate as fraction) | - |
 | `rendom-output` | `FrameWriter::submit(FrameWriteJob)`, `write_png`, `write_exr`, `VideoEncoder` | - |
 | `rendom-check` | functions on images and folders, each gives a `CheckResult`; strikes come in as a list of ticks | more checks for damaged regions |
-| `rendom-jobs` | in its lane: `JobQueue::open(folder, JobSpec)`, `run`, `progress`; `FrameSpec` with number and identity; `JobMode` full or gentle | not on main; tickets: several frames under way in a process, each done only after its file is written; asking the caller whether a recorded result is still there |
+| `rendom-jobs` | `JobQueue::open_with_verify` (asks whether a recorded result is still there), `claim` gives a `FrameTicket`; several may be under way, `finish` it after the file is written; `FrameSpec` with number and identity; `JobMode` full or gentle | - |
 | `rendom-store` | `SceneStore`: revisions, dry run, undo, variants; `SceneHook` for a check before writing | - |
 | `rendom-clock` | `Clock`: lines, words, strikes, retakes, SRT; gives `FilmTime` | - |
 | `rendom-sheet` | `build_contact_sheet`, `build_strike_sheet`, `build_scale_sheet`, `build_variant_sheet`, `compare_images`, `ClipMetadata` | - |
