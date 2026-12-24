@@ -2,7 +2,7 @@
 #include "carve.slang"
 import hit;
 
-ConstantBuffer<float4> params;     // rays, pieces, pixel, greatest depth of the relief
+ConstantBuffer<float4> params;     // rays, pieces, pixel
 StructuredBuffer<PieceRest> rest;
 StructuredBuffer<PieceNow> now;
 StructuredBuffer<Ray> rays;
@@ -25,7 +25,7 @@ void main(uint3 id : SV_DispatchThreadID)
         float t = max(near.x, max(near.y, near.z)), end = min(far.x, min(far.y, far.z));
         if (t >= end) continue;
         float pixel = params.z * (ray.travelled + t);
-        Stone s = carvedStone(stones[0], carvedShare(params.w, pixel));
+        Stone s = carvedStone(stones[0], pixel);
         for (; t < end && (best.x < 0.0 || t < best.x); t += 0.05 * pixel)
         {
             float3 p = from + way * t, own = rotateBack(n.turn, ray.from + ray.way * t - n.place);

@@ -1,6 +1,8 @@
 // The last bit of the way to a stone: along the relief that rendom-shading gives it.
 // The relief is set into the box by its own reach, so the stone never leaves the box, and the ray
-// structures know all they must know. It fades with the size of a pixel, down to the plain box.
+// structures know all they must know. It fades with the size of a pixel, down to the plain box:
+// facets and grain first, then bevels and chips, which are deeper. What has faded here is still in
+// the picture as shade, because the look draws the whole relief in its normal.
 #include "rendom/shading/block.slang"
 import piece;
 
@@ -24,14 +26,18 @@ float carvedShare(float depth, float pixel)
     return pixel > 0.0 ? saturate(depth / pixel - 1.0) : 1.0;
 }
 
-Stone carvedStone(Stone s, float share)
+float edgeDepth(Stone s) { return max(s.bevel, s.chip_share > 0.0 ? s.chip_depth : 0.0); }
+
+// The stone as far as a picture with this pixel can show its shape.
+Stone carvedStone(Stone s, float pixel)
 {
-    s.bevel *= share;
-    s.chip_depth *= share;
-    s.hew_depth *= share;
-    s.layer_depth *= share;
-    s.grain_depth *= share;
-    s.pit_depth *= share;
+    float edges = carvedShare(edgeDepth(s), pixel), forms = carvedShare(stone_reach(s), pixel);
+    s.bevel *= edges;
+    s.chip_depth *= edges;
+    s.hew_depth *= forms;
+    s.layer_depth *= forms;
+    s.grain_depth *= forms;
+    s.pit_depth *= forms;
     return s;
 }
 
@@ -40,7 +46,11 @@ float3 stonePoint(Block b, float3 p) { return rotateBack(b.anchor_turn, p + b.to
 // `s` comes from carvedStone.
 float carvedDistance(Block b, Stone s, float3 p, float pixel)
 {
-    return block_distance(p, b.size, stonePoint(b, p), pixel, b.seed, s, CARVE_SETS) + stone_reach(s);
+    // as `block_distance`, and without facets and grain where they have faded: they are most of the work
+    float3 point = stonePoint(b, p);
+    float d = block_shape(p, b.size, point, b.seed, s), reach = stone_reach(s), split;
+    if (reach <= 0.0 || d > 2.0 * reach) return d;
+    return d - stone_relief(point, pixel, b.seed, s, CARVE_SETS, split).height + reach;
 }
 
 // Deeper than this under each side of its box a stone is solid, whatever its relief, bevels and
@@ -62,10 +72,11 @@ struct Carved
 };
 
 // The stone in its box between `t` and `end`. `face` is the normal of the plain box.
-Carved carve(Block b, Stone s, float share, float pixel, float3 from, float3 way, float t, float end, float3 face, bool any)
+Carved carve(Block b, Stone s, float pixel, float3 from, float3 way, float t, float end, float3 face, bool any)
 {
     Carved c = { false, false, t, face };
-    s = carvedStone(s, share);
+    float edges = carvedShare(edgeDepth(s), pixel);
+    s = carvedStone(s, pixel);
     // Each question to the relief is dear, so the ray goes no finer than a picture can show. A
     // ray that comes from outside stops a tenth of a pixel before the stone; one that starts in
     // the box starts on a stone and must really pass a surface, or it would meet its own.
@@ -122,7 +133,7 @@ Carved carve(Block b, Stone s, float share, float pixel, float3 from, float3 way
     }
     float3 p = from + way * c.t;
     float3 normal = block_normal(p, b.size, stonePoint(b, p), pixel, b.seed, s);
-    // where the relief begins, the normal comes in softly, too
-    c.normal = normalize(lerp(face, normal, saturate(4.0 * share)));
+    // where bevels and chips begin, the normal comes in softly, too
+    c.normal = normalize(lerp(face, normal, saturate(4.0 * edges)));
     return c;
 }

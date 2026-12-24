@@ -25,7 +25,8 @@
 //! - **Pieces** are instances of one box, built anew for each sample. Landed ones lie in a second structure, which is
 //!   built only when the landed rows change.
 //! - **Relief.** Near the camera a ray goes on inside the box, along the bevels, chips and relief of `rendom-shading`,
-//!   so outlines and shadows show them. It fades in from one to two pixels of depth; farther away the box is all.
+//!   so outlines and shadows show them. Bevels with chips, and facets with grain, each fade in from one to two
+//!   pixels of their depth; farther away the box is all.
 //!   `Hit::normal` holds bevels and chips but not the finer relief: a look of stone adds that itself.
 //! - **The field** is marched until its sign changes, so a hit is a place where the surface was passed.
 //! - **New rays** from a hit start at `leaveHit` (`import start;` from [`SLANG_FOLDER`]).
