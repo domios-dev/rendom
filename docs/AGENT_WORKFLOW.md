@@ -83,6 +83,40 @@ There is no "near" or "somewhere": the solver computes, it does not search. So i
 
 **Why JSON and not a program.** You may produce the text with Python. But the file that counts is the text, because `set`, `undo`, dry run and summary need names to hold on to.
 
+### Where a film lives (design, added after the council, not tried)
+
+```text
+films/castle/
+  scene.json      the text you read and change: names, sizes, relations, looks, light, shots
+  clock.json      lines, words, strikes
+  parts/          things used more than once, with parameters: tower.part.json
+  tables/         thousands of stones, one file for each object; made by a generator, never by hand
+  shaders/        looks and distance fields of this film
+  .scene.history/ revisions, written by the store
+  out/            pictures, never in git
+```
+
+- **scene.json stays short enough to be read as a whole.** No list of stones stands in it, only `"table": {"file": "tables/tower_wall.json"}`. The content of the file belongs to the identity of a frame, its text does not belong to the revision.
+- **A part** is a small scene text with parameters: `"part": "tower", "with": {"radius": 5.2, "height": 34, "windows": 30, "seed": 7}`. Ten towers are ten short objects. A change of the part changes all of them; a parameter changes one.
+- **Every table knows what made it**: script, parameters, and a digest of both. If one of them has changed, `scene check` says `table.stale` and names the command that makes it anew. So nobody draws old stones by mistake.
+
+**Arranging.** Besides `set`, `add`, `rm` and `scale` (section 7):
+
+| Command | Does |
+|---|---|
+| `rendom scene copy <name> <new> [--right-of X --gap 3 ...]` | a second one with a place of its own; also for a group, with all inside |
+| `rendom scene repeat <name> --count 6 --along x --gap 4` or `--around <name> --radius 20` | a row or a ring, as one entry, not as six |
+| `rendom scene move <name> --by 0 1.5 0` | moves by metres; if a relation holds the thing, its `gap` or `lift` changes, so the relation stays |
+| `rendom scene swap <a> <b>` | two things change places |
+| `rendom scene rename <name> <new>` | with everything that refers to it |
+| `rendom scene group <name> <members...>` | speak about many things with one word |
+| `rendom scene lock <name>[.<key>] --why "owner approved"` | refuses changes until `unlock`; the reason stands in every refusal |
+| `rendom scene apply <file>` | many changes as one revision: all of them or none |
+| `rendom scene find [--class tower] [--in-frame --at T] [--near X --within 5]` | names, not pictures |
+| `rendom pick --at T --screen 47 31` | what is at this point of the picture: object, stone, look, distance |
+
+All of them take `--dry-run` and `--expect-rev`, answer with what changed and what moved because of it, and can be undone.
+
 ## 4. Who gives way
 
 "Person at 82 percent" can be reached by moving the person or by turning the camera. The order is fixed:
