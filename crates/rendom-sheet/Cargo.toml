@@ -8,3 +8,9 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
+fontdue = "0.9"
+rendom-core = { path = "../rendom-core" }
+rendom-image = { path = "../rendom-image" }
+rendom-output = { path = "../rendom-output" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
