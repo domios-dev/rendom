@@ -13,11 +13,11 @@
 
 use rendom_core::FilmTime;
 use rendom_layout::{CLASSES, lookup_class};
+use rendom_look::KINDS as LOOK_KINDS;
 use rendom_motion::evaluate::engine_operators;
 use rendom_output::read_png;
 use rendom_render::Quality;
 use rendom_scene::Scene;
-use rendom_shading::params::{Look, ParamSet};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -114,7 +114,8 @@ fn parse_code_blocks(markdown: &str) -> Vec<CodeBlock> {
 
 /// Checks that `actual` has the shape shown in `expected`.
 /// Exact values are checked for key discriminant fields (`ok`, `command`, `code`, `kind`, `frame`,
-/// `tick`, `verdict`); arrays check non-emptiness when expected is empty/sample; objects recurse.
+/// `tick`, `verdict`); non-empty sample arrays check that `actual` is non-empty and contains a
+/// matching item; objects recurse.
 fn assert_json_shape(actual: &Value, expected: &Value, path: &str) {
     match (actual, expected) {
         (Value::Object(a), Value::Object(e)) => {
@@ -133,7 +134,15 @@ fn assert_json_shape(actual: &Value, expected: &Value, path: &str) {
                 }
             }
         }
-        (Value::Array(_), Value::Array(_)) => {}
+        (Value::Array(a), Value::Array(e)) => {
+            if let Some(sample) = e.first() {
+                assert!(
+                    !a.is_empty(),
+                    "expected non-empty array at {path}, got empty array"
+                );
+                assert_json_shape(&a[0], sample, &format!("{path}[0]"));
+            }
+        }
         (Value::String(_), Value::String(_)) => {}
         (Value::Number(_), Value::Number(_)) => {}
         (Value::Bool(_), Value::Bool(_)) => {}
@@ -223,6 +232,8 @@ fn is_dotted_error_code(s: &str) -> bool {
             | "variant"
             | "sheet"
             | "compare"
+            | "look"
+            | "knob"
     );
     known_prefix
         && suffix
@@ -475,34 +486,70 @@ fn guide_lists_are_generated_directly_from_engine_crates() {
         assert_eq!(listed_params, code_params, "params for {}", op.name);
     }
 
-    // 2. Materials from rendom-shading.
+    // 2. Materials: every kind from `rendom_look::KINDS`, one line each, plus detail by full or short name.
     let mat_text = run_rendom(&["guide", "list", "materials"], None);
     assert_eq!(mat_text.code, 0);
     assert_plain_no_ansi(&mat_text);
+    assert!(
+        mat_text.stdout.len() <= 6144,
+        "guide list materials too large: {} bytes",
+        mat_text.stdout.len()
+    );
     let mat_env = parse_envelope(&run_rendom(&["guide", "list", "materials", "--json"], None));
-    let listed_groups: Vec<&str> = mat_env["data"]["items"]
+    let listed_mats: Vec<&str> = mat_env["data"]["items"]
         .as_array()
         .unwrap()
         .iter()
         .map(|g| g["name"].as_str().unwrap())
         .collect();
-    let code_groups: Vec<&str> = Look::GROUPS.iter().map(|g| g.name).collect();
-    assert_eq!(listed_groups, code_groups);
-    for (item, group) in mat_env["data"]["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .zip(Look::GROUPS)
-    {
-        let listed_fields: Vec<&str> = item["parameters"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|f| f["name"].as_str().unwrap())
-            .collect();
-        let code_fields: Vec<&str> = group.fields.iter().map(|f| f.name).collect();
-        assert_eq!(listed_fields, code_fields, "fields for {}", group.name);
+    let code_mats: Vec<&str> = LOOK_KINDS.iter().map(|k| k.name).collect();
+    assert_eq!(listed_mats, code_mats);
+
+    // Every look kind has a <= 6 KB detail view by both full name and short suffix.
+    for k in &LOOK_KINDS {
+        let short = k.name.split_once('.').map_or(k.name, |(_, s)| s);
+        for query in [k.name, short] {
+            let t = run_rendom(&["guide", "list", "materials", query], None);
+            assert_eq!(t.code, 0, "guide list materials {query} failed: {}", t.stdout);
+            assert_plain_no_ansi(&t);
+            assert!(
+                t.stdout.len() <= 6144,
+                "guide list materials {query} is {} bytes (limit 6144)",
+                t.stdout.len()
+            );
+            let j = run_rendom(&["guide", "list", "materials", query, "--json"], None);
+            assert_eq!(j.code, 0);
+            let env = parse_envelope(&j);
+            assert_eq!(env["ok"], true);
+            assert_eq!(env["data"]["item"]["name"], k.name);
+        }
     }
+
+    // Detail view by name works for classes, qualities, errors, and operators too.
+    for (kind, item) in [
+        ("classes", "tower"),
+        ("classes", "furniture"),
+        ("qualities", "draft"),
+        ("errors", "scene.missing"),
+        ("operators", "arrival"),
+    ] {
+        let t = run_rendom(&["guide", "list", kind, item], None);
+        assert_eq!(t.code, 0, "guide list {kind} {item} failed: {}", t.stdout);
+        assert_plain_no_ansi(&t);
+        assert!(t.stdout.len() <= 6144);
+        let j = run_rendom(&["guide", "list", kind, item, "--json"], None);
+        assert_eq!(j.code, 0);
+        let env = parse_envelope(&j);
+        assert_eq!(env["ok"], true);
+        assert_eq!(env["data"]["kind"], kind);
+    }
+
+    // Unknown item in a list exits 3 with nearest names.
+    let bad_mat = run_rendom(&["guide", "list", "materials", "unobtanium", "--json"], None);
+    assert_eq!(bad_mat.code, 3);
+    let bad_mat_env = parse_envelope(&bad_mat);
+    assert_eq!(bad_mat_env["error"]["code"], "cli.unknown_item");
+    assert!(!bad_mat_env["error"]["next"].as_str().unwrap().is_empty());
 
     // 3. Size classes from rendom-layout.
     let cls_text = run_rendom(&["guide", "list", "classes"], None);
@@ -635,11 +682,39 @@ fn validate_guide_text(source: &str, text: &str, known: &KnownNames) -> Vec<Stri
                 Err(e) => issues.push(format!("{source}: invalid scene JSON: {e}")),
                 Ok(scene) => {
                     for obj in &scene.objects {
-                        if lookup_class(&obj.class).is_none() {
-                            issues.push(format!(
+                        match lookup_class(&obj.class) {
+                            None => issues.push(format!(
                                 "{source}: object \"{}\" uses unknown size class \"{}\"",
                                 obj.name, obj.class
-                            ));
+                            )),
+                            Some(cls) => {
+                                let has_reason = obj
+                                    .size_reason
+                                    .as_deref()
+                                    .is_some_and(|r| !r.trim().is_empty());
+                                if !has_reason {
+                                    let h = f64::from(obj.size[2]);
+                                    let side = f64::from(
+                                        obj.size[0].max(obj.size[1]).max(obj.size[2]),
+                                    );
+                                    if let Some((lo, hi)) = cls.height
+                                        && (h < lo || h > hi)
+                                    {
+                                        issues.push(format!(
+                                            "{source}: object \"{}\" height {h} m is outside class \"{}\" ({lo}..{hi} m)",
+                                            obj.name, cls.name
+                                        ));
+                                    }
+                                    if let Some((lo, hi)) = cls.side
+                                        && (side < lo || side > hi)
+                                    {
+                                        issues.push(format!(
+                                            "{source}: object \"{}\" side {side} m is outside class \"{}\" ({lo}..{hi} m)",
+                                            obj.name, cls.name
+                                        ));
+                                    }
+                                }
+                            }
                         }
                         if let Some((_, graph)) = obj.pieces() {
                             for node in &graph.nodes {
@@ -724,10 +799,11 @@ fn validate_guide_text(source: &str, text: &str, known: &KnownNames) -> Vec<Stri
             } else if trimmed.starts_with("material.")
                 || trimmed.starts_with("light.")
                 || trimmed.starts_with("air.")
+                || trimmed.starts_with("picture.")
             {
                 if !known.look_kinds.contains(trimmed) {
                     issues.push(format!(
-                        "{source}: look kind `{trimmed}` is not supported by rendom frame today"
+                        "{source}: look kind `{trimmed}` is not in rendom-look KINDS"
                     ));
                 }
             } else if is_dotted_error_code(trimmed) && !known.errors.contains(trimmed) {
@@ -765,10 +841,7 @@ fn known_names() -> (KnownNames, Value) {
             .into_iter()
             .map(|o| o.name.as_str().to_owned())
             .collect(),
-        look_kinds: ["material.plain", "material.film", "light.key"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect(),
+        look_kinds: LOOK_KINDS.iter().map(|k| k.name.to_owned()).collect(),
         errors: collect_all_crate_error_codes(),
     };
     (known, overview_env)
@@ -834,6 +907,121 @@ Also `material.unobtanium` and error `scene.totally_fake`.
     let bad_key_md = "```json scene\n{\"schema\":\"rendom.scene/1\",\"bogus_key\":1}\n```\n";
     let key_issues = validate_guide_text("bad_key.md", bad_key_md, &known);
     assert!(!key_issues.is_empty(), "unknown JSON key must be rejected");
+
+    let tall_block_md = r#"
+```json scene
+{
+  "schema": "rendom.scene/1",
+  "name": "tall",
+  "frame": [1080, 1920],
+  "seed": 1,
+  "objects": [
+    {"name": "pillar", "class": "block", "size": [0.8, 0.8, 2.0], "at": [0, 0, 1.0], "look": "m"}
+  ],
+  "looks": {
+    "m": {"kind": "material.plain"},
+    "sun": {"kind": "light.key", "values": {"direction": [0, 0, 1], "colour": [1, 1, 1]}}
+  },
+  "shots": [{"name": "s", "from": 0, "to": 1, "camera": [{"at": 0, "pos": [0, -5, 1], "target": [0, 0, 1], "vfov": 30}]}]
+}
+```
+"#;
+    let range_issues = validate_guide_text("tall_block.md", tall_block_md, &known);
+    assert!(
+        range_issues.iter().any(|i| i.contains("outside class \"block\"")),
+        "out-of-range class size must be rejected: {range_issues:?}"
+    );
+}
+
+#[test]
+fn every_guide_output_is_under_6kb_and_has_no_repo_paths_or_rust_jargon() {
+    const MAX_BYTES: usize = 6 * 1024;
+    let forbidden_paths_and_jargon = [
+        "tests/fixtures",
+        "crates/",
+        "docs/",
+        "films/",
+        "per crate",
+        "rendom-scene",
+        "rendom-layout",
+        "rendom-render",
+        "rendom-shading",
+        "rendom-cli",
+        "Slang struct",
+    ];
+
+    let overview_env = parse_envelope(&run_rendom(&["guide", "--json"], None));
+    let topics: Vec<String> = overview_env["data"]["topics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect();
+    let lists: Vec<String> = overview_env["data"]["lists"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["name"].as_str().unwrap().to_owned())
+        .collect();
+    let commands: Vec<String> = overview_env["data"]["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap().to_owned())
+        .collect();
+
+    let mut invocations: Vec<Vec<String>> = vec![
+        vec![],
+        vec!["guide".into()],
+        vec!["guide".into(), "list".into()],
+        vec!["help".into()],
+    ];
+    for t in &topics {
+        invocations.push(vec!["guide".into(), t.clone()]);
+    }
+    for l in &lists {
+        invocations.push(vec!["guide".into(), "list".into(), l.clone()]);
+    }
+    for k in &LOOK_KINDS {
+        invocations.push(vec!["guide".into(), "list".into(), "materials".into(), k.name.into()]);
+    }
+    for op in engine_operators() {
+        invocations.push(vec!["guide".into(), "list".into(), "operators".into(), op.name.as_str().into()]);
+    }
+    for c in &commands {
+        let mut args = vec!["help".into()];
+        args.extend(c.split_whitespace().map(str::to_owned));
+        invocations.push(args);
+    }
+
+    for inv in &invocations {
+        let refs: Vec<&str> = inv.iter().map(String::as_str).collect();
+        let out = run_rendom(&refs, None);
+        assert_eq!(out.code, 0, "failed: {refs:?}");
+        assert!(
+            out.stdout.len() <= MAX_BYTES,
+            "`rendom {}` output is {} bytes (limit {MAX_BYTES})",
+            refs.join(" "),
+            out.stdout.len()
+        );
+        for bad in forbidden_paths_and_jargon {
+            assert!(
+                !out.stdout.contains(bad),
+                "`rendom {}` contains forbidden repo/Rust text \"{bad}\":\n{}",
+                refs.join(" "),
+                out.stdout
+            );
+        }
+    }
+}
+
+fn seed_start_scene(dir: &Path) {
+    let raw = std::fs::read_to_string(guide_dir().join("start.md")).unwrap();
+    let blocks = parse_code_blocks(&raw);
+    let scene = blocks.iter().find(|b| b.tag == "json scene").unwrap();
+    let time = blocks.iter().find(|b| b.tag == "json time").unwrap();
+    std::fs::write(dir.join("scene.json"), &scene.body).unwrap();
+    std::fs::write(dir.join("time.json"), &time.body).unwrap();
 }
 
 fn split_cmd(line: &str) -> Vec<String> {
@@ -872,7 +1060,9 @@ fn every_non_gpu_example_in_guide_and_help_runs_and_matches_form() {
                 .expect("sh block has no command line");
             let args = split_cmd(cmd_line);
             let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            let out = run_rendom(&arg_refs, Some(&repo_root()));
+            let temp = tempfile::tempdir().unwrap();
+            seed_start_scene(temp.path());
+            let out = run_rendom(&arg_refs, Some(temp.path()));
             assert_eq!(
                 out.code, expected_code,
                 "{}: `{cmd_line}` exited {} (expected {expected_code})\nstdout: {}\nstderr: {}",
@@ -938,21 +1128,15 @@ fn every_gpu_example_in_guide_and_help_runs_on_card_and_matches_form() {
                 .find(|l| !l.is_empty() && !l.starts_with('#'))
                 .expect("sh gpu block has no command line");
             let temp = tempfile::tempdir().unwrap();
-            let mut args = split_cmd(cmd_line);
+            let args = split_cmd(cmd_line);
 
-            // If this topic defines inline `scene.json` + `time.json`, write them into `temp`
-            // so the exact example runs verbatim in isolation. Otherwise resolve repo fixture paths
-            // and keep output files inside `temp`.
+            // If this topic defines inline `scene.json` + `time.json`, write them into `temp`;
+            // otherwise seed `start.md`'s minimal scene so every example runs standalone.
             if let (Some(sb), Some(tb)) = (scene_block, time_block) {
                 std::fs::write(temp.path().join("scene.json"), &sb.body).unwrap();
                 std::fs::write(temp.path().join("time.json"), &tb.body).unwrap();
             } else {
-                for j in 0..args.len() {
-                    if args[j] == "--scene" && j + 1 < args.len() {
-                        let abs = repo_root().join(&args[j + 1]);
-                        args[j + 1] = abs.to_string_lossy().into_owned();
-                    }
-                }
+                seed_start_scene(temp.path());
             }
 
             let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -980,7 +1164,7 @@ fn every_gpu_example_in_guide_and_help_runs_on_card_and_matches_form() {
                 assert_json_shape(&actual, &expected, &format!("{}:{cmd_line}", path.display()));
             }
 
-            // For start.md, also verify step 3 (moving `crate` changes the rendered image).
+            // For start.md, also verify step 3 (moving `cube` changes the rendered image).
             if path.file_stem().and_then(|s| s.to_str()) == Some("start") {
                 let moved = scene_block
                     .unwrap()
@@ -993,7 +1177,7 @@ fn every_gpu_example_in_guide_and_help_runs_on_card_and_matches_form() {
                 );
                 assert_eq!(out2.code, 0, "moved render failed: {}", out2.stdout);
                 let img2 = read_png(&temp.path().join("out/demo_1.png")).unwrap();
-                assert!(img != img2, "moving crate must change the rendered picture");
+                assert!(img != img2, "moving cube must change the rendered picture");
             }
             ran_count += 1;
         }
@@ -1006,14 +1190,9 @@ fn every_gpu_example_in_guide_and_help_runs_on_card_and_matches_form() {
             continue;
         }
         let temp = tempfile::tempdir().unwrap();
+        seed_start_scene(temp.path());
         let line = cmd["example"]["command"].as_str().unwrap();
-        let mut args = split_cmd(line);
-        for j in 0..args.len() {
-            if args[j] == "--scene" && j + 1 < args.len() {
-                let abs = repo_root().join(&args[j + 1]);
-                args[j + 1] = abs.to_string_lossy().into_owned();
-            }
-        }
+        let args = split_cmd(line);
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let out = run_rendom(&arg_refs, Some(temp.path()));
         assert_eq!(
@@ -1028,4 +1207,110 @@ fn every_gpu_example_in_guide_and_help_runs_on_card_and_matches_form() {
     }
 
     assert!(ran_count >= 3, "expected at least 3 GPU examples, ran {ran_count}");
+}
+
+#[test]
+fn film_shader_resolves_for_bare_dot_folder_cyrillic_spaces_and_missing_include_has_own_hint() {
+    let scene_json = r#"{
+  "schema": "rendom.scene/1",
+  "name": "lantern_test",
+  "frame": [1080, 1920],
+  "seed": 1,
+  "objects": [
+    {"name": "floor", "class": "stage", "size": [40, 40, 0.2], "at": [0, 0, -0.1], "look": "ground", "build": {"kind": "plane"}},
+    {"name": "lantern", "class": "block", "size": [0.4, 0.4, 0.4], "at": [0, 0, 0.2], "look": "glow"}
+  ],
+  "looks": {
+    "ground": {"kind": "material.plain", "values": {"colour": [0.02, 0.02, 0.03], "roughness": [0.6]}},
+    "glow": {"kind": "material.film", "surface": "lantern.slang", "values": {"base": [0.7, 0.4, 0.1], "glow": [0.45, 0.2, 0.03]}},
+    "sun": {"kind": "light.key", "values": {"direction": [-0.5, -0.6, 0.62], "colour": [2.8, 2.6, 2.3]}}
+  },
+  "shots": [
+    {"name": "s1", "from": 0, "to": 1, "shutter": 0, "camera": [
+      {"at": 0, "pos": [0, -5, 1.4], "target": [0, 0, 0.2], "vfov": 34}
+    ]}
+  ]
+}"#;
+    let time_json = r#"{"rate": [24, 1], "end": 48000, "strikes": {}}"#;
+    let helper_slang = "float3 tint() { return float3(1.0, 0.95, 0.9); }\n";
+    let lantern_slang = r#"import film;
+import hit;
+import names;
+#include "tint.slang"
+
+Surface film_surface(Hit hit, float pixel, FilmMoment moment)
+{
+    Surface s = plainSurface(hit.colour * filmValue3(LOOK_BASE) * tint(), 0.5, hit.normal);
+    s.glow = filmValue3(LOOK_GLOW);
+    return s;
+}
+"#;
+
+    let write_film = |dir: &Path| {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("scene.json"), scene_json).unwrap();
+        std::fs::write(dir.join("time.json"), time_json).unwrap();
+        std::fs::write(dir.join("tint.slang"), helper_slang).unwrap();
+        std::fs::write(dir.join("lantern.slang"), lantern_slang).unwrap();
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let plain_dir = root.path().join("plain");
+    let sub_dir = root.path().join("sub folder");
+    let cyr_dir = root.path().join("тест сцена");
+    write_film(&plain_dir);
+    write_film(&sub_dir);
+    write_film(&cyr_dir);
+
+    // 1. Bare name (`--scene scene.json` in cwd)
+    // 2. Dot-slash (`--scene ./scene.json` in cwd)
+    // 3. Subfolder with space (`--scene "sub folder/scene.json"`)
+    // 4. Cyrillic + space folder from parent (`--scene "тест сцена/scene.json"`)
+    // 5. Bare name from inside Cyrillic + space folder (`--scene scene.json`)
+    let cases: &[(&Path, &str, &str)] = &[
+        (&plain_dir, "scene.json", "out/bare.png"),
+        (&plain_dir, "./scene.json", "out/dot.png"),
+        (root.path(), "sub folder/scene.json", "out/sub.png"),
+        (root.path(), "тест сцена/scene.json", "out/cyr_rel.png"),
+        (&cyr_dir, "scene.json", "out/cyr_bare.png"),
+    ];
+    for &(cwd, scene_arg, out_arg) in cases {
+        let out = run_rendom(&["frame", "--scene", scene_arg, "--at", "0f", "--out", out_arg], Some(cwd));
+        assert_eq!(
+            out.code, 0,
+            "failed for cwd={} scene={scene_arg}:\nstdout: {}\nstderr: {}",
+            cwd.display(),
+            out.stdout,
+            out.stderr
+        );
+        let env = parse_envelope(&out);
+        assert_eq!(env["ok"], true);
+        assert_eq!(env["data"]["check"]["verdict"], "pass");
+        assert!(cwd.join(out_arg).is_file());
+    }
+
+    // 6. Missing `#include` gets its own next step, not function-signature advice or repo paths.
+    let bad_dir = root.path().join("missing_inc");
+    write_film(&bad_dir);
+    std::fs::write(
+        bad_dir.join("lantern.slang"),
+        "import film;\nimport hit;\n#include \"does_not_exist.slang\"\nSurface film_surface(Hit h, float p, FilmMoment m) { return plainSurface(float3(1), 0.5, h.normal); }\n",
+    )
+    .unwrap();
+    let bad_out = run_rendom(
+        &["frame", "--scene", "scene.json", "--at", "0f", "--out", "out/bad.png"],
+        Some(&bad_dir),
+    );
+    assert_eq!(bad_out.code, 5, "stdout: {}", bad_out.stdout);
+    let env = parse_envelope(&bad_out);
+    assert_eq!(env["error"]["code"], "shader.compile");
+    let next = env["error"]["next"].as_str().unwrap();
+    assert!(
+        next.contains("#include") || next.contains("include"),
+        "missing include must get include-specific advice, got: {next}"
+    );
+    assert!(
+        !next.contains("signature") && !next.contains("crates/"),
+        "missing include must not give signature advice or repo paths, got: {next}"
+    );
 }

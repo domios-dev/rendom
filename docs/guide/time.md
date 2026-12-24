@@ -14,7 +14,7 @@ RENDOM measures time in whole **ticks**: `48,000 ticks = 1 second` (one 48 kHz a
 
 ## Three ways to write `--at` (or times in a scene)
 
-All three below render the exact same frame (`26f`) on `tests/fixtures/first/time.json`:
+All three below resolve to frame `26` with the `time.json` above (`box.hit = 48,000` ticks = `1.0 s`):
 - Frame number: `26f` (zero-based; `0f` is the first frame).
 - Seconds: `1.07` (rounded to nearest tick, then mapped to frame).
 - Strike expression: `box.hit+0.08` or `box.hit-0.25` (strike tick plus/minus seconds).
@@ -26,7 +26,7 @@ rendom help frame --json
 ```
 
 ```json expect
-{"ok": true, "command": "help", "data": {"name": "frame", "usage": "", "args": []}}
+{"ok": true, "command": "help", "data": {"name": "frame", "usage": "rendom frame ...", "args": [{"name": "--scene"}]}}
 ```
 
 ## Frame rounding rule

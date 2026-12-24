@@ -20,10 +20,10 @@ RENDOM uses a right-handed world in metres:
     {"name": "side_box", "class": "block", "size": [0.6, 0.6, 1.0], "at": [1.5, 0.0, 0.5], "look": "stone"}
   ],
   "looks": {
-    "dark": {"kind": "material.plain", "values": {"colour": [0.05, 0.05, 0.06], "roughness": [0.5]}},
-    "stone": {"kind": "material.plain", "values": {"colour": [0.30, 0.34, 0.40], "roughness": [0.8]}},
-    "warm": {"kind": "material.plain", "values": {"colour": [0.55, 0.35, 0.18], "roughness": [0.7]}},
-    "sun": {"kind": "light.key", "values": {"direction": [-0.5, -0.6, 0.62], "colour": [3, 2.8, 2.5]}}
+    "dark": {"kind": "material.plain", "values": {"colour": [0.03, 0.035, 0.045], "roughness": 0.5}},
+    "stone": {"kind": "material.slate"},
+    "warm": {"kind": "material.plain", "values": {"colour": [0.55, 0.35, 0.18], "roughness": 0.7}},
+    "sun": {"kind": "light.key", "values": {"direction": [-0.5, -0.6, 0.62], "colour": [1.0, 0.93, 0.84], "strength": 2.4}}
   },
   "shots": [
     {"name": "s1", "from": 0, "to": 1, "shutter": 0, "camera": [
@@ -33,6 +33,8 @@ RENDOM uses a right-handed world in metres:
 }
 ```
 
+Omitting `"build"` makes a solid box. Omitting `"focus"` in a camera key defaults to `1.0 m` (with `aperture: 0`, everything is sharp).
+
 ## Computing `at` (box middle)
 
 `at` is always the centre `[x, y, z]` of the object's box in metres:
@@ -41,14 +43,17 @@ RENDOM uses a right-handed world in metres:
 - Standing on `z = 0`: set `at[2] = size[2] / 2`. Example: `base` (`height = 0.8 m`) has `at[2] = 0.4 m`.
 - Stacking B on A: set `B.at[2] = A.at[2] + A.size[2] / 2 + B.size[2] / 2`.
   Example: `top_box` (`height = 0.6 m`) on `base` (`top = 0.8 m`) has `at[2] = 0.8 + 0.3 = 1.1 m`.
-- Placing B to the right of A with a `0.2 m` gap:
-  `B.at[0] = A.at[0] + A.size[0] / 2 + 0.2 + B.size[0] / 2`.
-  Example: `side_box` right of `base`: `0 + 1.0 + 0.2 + 0.3 = 1.5 m`.
+- Side-by-side (`yaw = 0`) with a `gap` in metres:
+  `B.at[0] = A.at[0] + A.size[0] / 2 + gap + B.size[0] / 2`.
+  Example: `side_box` right of `base` with `0.2 m` gap: `0 + 1.0 + 0.2 + 0.3 = 1.5 m`.
 
-## Turns (`yaw`) and object space
+## Turns (`yaw`) and rotated footprints
 
-- `yaw` turns an object around Z in degrees, counterclockwise when seen from above (`+Z`). Default is `0`.
-- For `pieces` and `points`, `rest_place`, `rest_turn`, and `start_place` in `table` are in object space (relative to `at`, unturned). Moving `at` or changing `yaw` moves all pieces and their flights together.
-- Note: Today `scene.json` uses explicit `at` and `yaw`. Relational placement keys (`on`, `right_of`, `gap`) belong to `rendom-layout`, which is not built yet.
+- `yaw` turns an object around Z in degrees, counterclockwise seen from above (`+Z`). Default is `0`.
+- When a box is turned (`yaw != 0`, `r = radians(yaw)`), its world half-width along X is:
+  `half_x = 0.5 * (size[0] * |cos(r)| + size[1] * |sin(r)|)`
+  and along Y is `half_y = 0.5 * (size[0] * |sin(r)| + size[1] * |cos(r)|)`.
+  Use `half_x` / `half_y` instead of `size[0] / 2` when placing a neighbour beside a turned box.
+- For `pieces` and `points`, `rest_place`, `rest_turn`, and `start_place` in `table` are in object space (relative to `at`, unturned). Moving `at` or changing `yaw` moves all pieces together.
 
 Next: `rendom guide camera`, `rendom guide looking`.

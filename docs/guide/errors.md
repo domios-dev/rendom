@@ -59,7 +59,7 @@ rendom guide list errors --json
 ```
 
 ```json expect
-{"ok": true, "command": "guide list", "data": {"kind": "errors", "items": []}}
+{"ok": true, "command": "guide list", "data": {"kind": "errors", "items": [{"code": "check.frame_nan_or_inf"}]}}
 ```
 
-Run `rendom guide list errors` (plain text) to view every documented error code and exit code.
+Run `rendom guide list errors` (plain text) for one line per error code, or `rendom guide list errors <code_name>` for details.

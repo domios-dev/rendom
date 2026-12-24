@@ -30,12 +30,12 @@ No earlier frame is needed, so any frame renders alone in any order.
     }
   ],
   "looks": {
-    "mat": {"kind": "material.plain", "values": {"colour": [0.35, 0.38, 0.42], "roughness": [0.8]}},
-    "sun": {"kind": "light.key", "values": {"direction": [-0.5, -0.6, 0.62], "colour": [3, 2.8, 2.5]}}
+    "mat": {"kind": "material.plain", "values": {"colour": [0.35, 0.38, 0.42], "roughness": 0.8}},
+    "sun": {"kind": "light.key", "values": {"direction": [-0.5, -0.6, 0.62], "colour": [1.0, 0.93, 0.84], "strength": 2.4}}
   },
   "shots": [
     {"name": "s1", "from": 0, "to": 2, "shutter": 0.5, "camera": [
-      {"at": 0, "pos": [0, -8, 2.2], "target": [0, 0, 1.2], "vfov": 34}
+      {"at": 0, "pos": [0, -8, 2.2], "target": [0, 0, 1.0], "vfov": 34}
     ]}
   ]
 }
@@ -48,10 +48,10 @@ rendom guide list operators --json
 ```
 
 ```json expect
-{"ok": true, "command": "guide list", "data": {"kind": "operators", "items": []}}
+{"ok": true, "command": "guide list", "data": {"kind": "operators", "items": [{"name": "arrival"}]}}
 ```
 
-Run `rendom guide list operators` (plain text) for every operator's parameters, units, and required columns.
+Run `rendom guide list operators` for one line per operator, or `rendom guide list operators arrival` for every parameter's unit, range, default, and visual meaning.
 
 ## Operator graph rules
 
@@ -59,7 +59,7 @@ Run `rendom guide list operators` (plain text) for every operator's parameters, 
 - `name`: unique node name in this graph.
 - `operator`: built-in name (from `rendom guide list operators`) or a film operator in `film.operators`.
 - `inputs` (optional): at most one earlier node name. Omitting it starts from the resting elements.
-- `set`: map setting every declared parameter (`number`, `vector`, `time`, or `span` in seconds).
+- `set`: map of parameters. Omitted parameters use their default; only required parameters (such as `land` or `at`) must be set. For `grow`, `axis` takes `"x"`, `"y"`, or `"z"` (default `"z"`).
 
 Rules checked when loading `scene.json`:
 - Cycles are impossible: an input must stand earlier in the list (`operator.input`).

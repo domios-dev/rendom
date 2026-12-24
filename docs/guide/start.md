@@ -14,18 +14,18 @@ Save as `scene.json`:
   "seed": 1,
   "objects": [
     {"name": "floor", "class": "stage", "size": [40, 40, 0.2], "at": [0, 0, -0.1], "look": "ground", "build": {"kind": "plane"}},
-    {"name": "pillar", "class": "block", "size": [0.8, 0.8, 2.0], "at": [-0.9, 0.5, 1.0], "yaw": 15, "look": "stone"},
-    {"name": "crate", "class": "block", "size": [1.0, 1.0, 1.0], "at": [1.0, 0.0, 0.5], "look": "warm"}
+    {"name": "pillar", "class": "block", "size": [0.8, 0.8, 1.4], "at": [-0.9, 0.5, 0.7], "yaw": 15, "look": "stone"},
+    {"name": "cube", "class": "block", "size": [1.0, 1.0, 1.0], "at": [1.0, 0.0, 0.5], "look": "warm"}
   ],
   "looks": {
-    "ground": {"kind": "material.plain", "values": {"colour": [0.06, 0.06, 0.07], "roughness": [0.6]}},
-    "stone": {"kind": "material.plain", "values": {"colour": [0.30, 0.34, 0.40], "roughness": [0.8]}},
-    "warm": {"kind": "material.plain", "values": {"colour": [0.55, 0.38, 0.20], "roughness": [0.7]}},
-    "sun": {"kind": "light.key", "values": {"direction": [-0.5, -0.6, 0.62], "colour": [3.0, 2.8, 2.5]}}
+    "ground": {"kind": "material.plain", "values": {"colour": [0.04, 0.045, 0.055], "roughness": 0.6}},
+    "stone": {"kind": "material.slate"},
+    "warm": {"kind": "material.plain", "values": {"colour": [0.55, 0.38, 0.20], "roughness": 0.7}},
+    "sun": {"kind": "light.key", "values": {"direction": [-0.5, -0.6, 0.62], "colour": [1.0, 0.92, 0.82], "strength": 2.4}}
   },
   "shots": [
     {"name": "main", "from": 0, "to": 2, "shutter": 0, "camera": [
-      {"at": 0, "pos": [0, -8, 2.2], "target": [0, 0, 1.0], "vfov": 34, "focus": 8}
+      {"at": 0, "pos": [0, -8, 2.2], "target": [0, 0, 0.8], "vfov": 34}
     ]}
   ]
 }
@@ -46,22 +46,25 @@ rendom frame --scene scene.json --at 0f --out out/demo_0.png
 Expected JSON envelope on stdout:
 
 ```json expect
-{"ok": true, "command": "frame", "data": {"file": "out/demo_0.png", "frame": 0, "tick": 0, "size": [540, 960], "samples": 8, "check": {"verdict": "pass"}}, "next": []}
+{"ok": true, "command": "frame", "data": {"file": "out/demo_0.png", "frame": 0, "tick": 0, "size": [540, 960], "samples": 32, "check": {"verdict": "pass"}}, "next": []}
 ```
 
-Progress lines go to stderr (one line per crate). Stdout holds only the JSON envelope.
+- Missing parent folders for `--out` (like `out/`) are created automatically.
+- `--quality` defaults to `draft` (`540x960`, 32 samples — half the `[1080, 1920]` full size).
+- Progress lines go to stderr (one line per stage). Stdout holds only the JSON envelope.
 
 ## 3. Move one object and look again
 
-Edit `"at"` on `"crate"` from `[1.0, 0.0, 0.5]` to `[0.4, -1.2, 0.5]` in `scene.json`.
-Run `rendom frame` again with `--out out/demo_1.png`, then inspect both PNGs.
+Edit `"at"` on `"cube"` from `[1.0, 0.0, 0.5]` to `[0.4, -1.2, 0.5]` in `scene.json`.
+Run `rendom frame --scene scene.json --at 0f --out out/demo_1.png`, then inspect both PNGs.
 
-## Key rules to avoid mistakes
+## Defaults and key rules
 
+- Omitting `"build"` on an object creates a solid box of `"size"` (`{"kind": "solid"}`).
+- `focus` (default `1.0 m`), `aperture` (`0.0 m`, all sharp), `shift` (`[0, 0]`), and `ease` (`"line"`) are optional in camera keys.
 - `frame` must have a 9:16 ratio (`[1080, 1920]`) to match built-in qualities.
 - Every object needs `name` (no dots), `class`, `size` (full metres), `at` (box middle), `look`.
-- A scene needs one `light.key` look; without it, `rendom frame` refuses (`render.no_light`).
-- Every entry in `looks.<name>.values` is a JSON array (`[0.8]`, not `0.8`). Use `colour`.
-- `time.json` is read from the same folder as `--scene` unless you pass `--time FILE`.
+- Look values: single numbers need no brackets (`"roughness": 0.6`); colours/vectors take 3 numbers (`[r, g, b]`). Use spelling `colour`.
+- `time.json` is loaded from the same folder as `--scene` unless you pass `--time FILE`.
 
-Next: `rendom guide places`, `rendom guide camera`, `rendom guide scene`.
+Next: `rendom guide places`, `rendom guide materials`, `rendom help frame`.
