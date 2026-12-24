@@ -35,7 +35,7 @@ mod world;
 
 pub use cut::{Cut, RANDOM, Scoop, Side};
 pub use geometry::{Counts, EVERYWHERE, Geometry, HIT_BYTES, Moment, Now, PIECE_BYTES, RAY_BYTES};
-pub use layers::{Layers, View, Wanted};
+pub use layers::{Layers, Next, View, Wanted};
 pub use world::{Field, MOST_PIECES, Pieces, Plane, World};
 
 /// The folder with this crate's shaders; `start.slang` and `cut.slang` are for others, too.

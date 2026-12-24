@@ -146,6 +146,8 @@ pub(crate) struct FrameKernels {
 pub struct Now {
     pub(crate) kernels: FrameKernels,
     pub(crate) graph_rest: BufferId,
+    /// First row and number of rows of each object.
+    pub(crate) objects: Vec<[u32; 2]>,
     pub(crate) landed_ranges: Vec<Range>,
     pub(crate) unused_now: Buffer,
     pub(crate) now: Option<BufferId>,
@@ -182,6 +184,32 @@ fn ranges(rows: impl Iterator<Item = (u32, u32, u32)>) -> Vec<Range> {
         start += rows;
     }
     out
+}
+
+/// The first `counts` rows of each object.
+pub(crate) fn top_ranges(objects: &[[u32; 2]], counts: &[usize]) -> Result<Vec<Range>> {
+    if counts.len() != objects.len() {
+        return refused(
+            "geometry.landed",
+            format!(
+                "landed rows for {} objects, the world has {}",
+                counts.len(),
+                objects.len()
+            ),
+            "Give one number for each object with pieces, in the order of the world.",
+        );
+    }
+    let pairs = || objects.iter().zip(counts).enumerate();
+    if let Some((i, ([_, rows], n))) = pairs().find(|(_, ([_, rows], n))| **n > *rows as usize) {
+        return refused(
+            "geometry.landed",
+            format!("{n} rows of object {i} are said to have landed, it has {rows}"),
+            "Use rendom_motion::Motion::landed with the table of the same object.",
+        );
+    }
+    Ok(ranges(
+        pairs().map(|(i, ([first, _], n))| (i as u32, *first, *n as u32)),
+    ))
 }
 
 fn full(path: &Path) -> Result<String> {
@@ -286,6 +314,11 @@ impl Geometry {
         self.objects.get(object).map(|o| o[0])
     }
 
+    /// The records at rest of all rows, for the passes that move the pieces.
+    pub fn rest(&self) -> &Buffer {
+        &self.rest
+    }
+
     /// Does the film have a distance field?
     pub fn has_field(&self) -> bool {
         self.has_field
@@ -302,31 +335,11 @@ impl Geometry {
         accels.into_iter().flatten().map(Accel::bytes).sum()
     }
 
-    /// Begins a frame. `landed` has for each object the number of rows, from the top, that
-    /// stand still from the opening of the shutter on (`rendom_motion::landed_rows`).
+    /// Begins a frame. `landed` has for each object the number of rows, from the top, that rest
+    /// while the shutter is open (`rendom_motion::Motion::landed`).
     pub fn frame(&mut self, g: &mut Graph, kernels: &Kernels, landed: &[usize]) -> Result<Now> {
-        if landed.len() != self.objects.len() {
-            return refused(
-                "geometry.landed",
-                format!(
-                    "landed rows for {} objects, the world has {}",
-                    landed.len(),
-                    self.objects.len()
-                ),
-                "Give one number for each object with pieces, in the order of the world.",
-            );
-        }
+        let down = top_ranges(&self.objects, landed)?;
         let objects = || self.objects.iter().zip(landed).enumerate();
-        if let Some((i, ([_, rows], n))) =
-            objects().find(|(_, ([_, rows], n))| **n > *rows as usize)
-        {
-            return refused(
-                "geometry.landed",
-                format!("{n} rows of object {i} are said to have landed, it has {rows}"),
-                "Use rendom_motion::landed_rows with the table of the same object.",
-            );
-        }
-        let down = ranges(objects().map(|(i, ([first, _], n))| (i as u32, *first, *n as u32)));
         let up = ranges(
             objects()
                 .map(|(i, ([first, rows], n))| (i as u32, first + *n as u32, rows - *n as u32)),
@@ -398,6 +411,7 @@ impl Geometry {
         Ok(Now {
             kernels,
             graph_rest,
+            objects: self.objects.clone(),
             landed_ranges: down,
             unused_now: self.rest.clone(),
             now: None,

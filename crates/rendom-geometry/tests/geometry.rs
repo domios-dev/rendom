@@ -11,7 +11,7 @@ use rendom_core::{
 use rendom_geometry::*;
 use rendom_gpu::{Device, DeviceOptions};
 use rendom_graph::{Graph, Kernels, Runner};
-use rendom_motion::{Node, Value, landed_rows, pieces_at};
+use rendom_motion::{Motion, Node, Value, pieces_at};
 use rendom_shader::Compiler;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
@@ -348,6 +348,12 @@ fn strikes() -> Strikes {
     Strikes([(Name::new("hit").unwrap(), Tick(48_000))].into())
 }
 
+/// The rows that rest from one tick to another.
+fn rests(table: &Table, graph: &rendom_motion::Graph, open: i64, close: i64) -> usize {
+    let motion = Motion::new(table, graph, &strikes()).unwrap();
+    motion.landed(Tick(open), Tick(close))
+}
+
 /// Stones side by side that fly in from above, one after the other, `apart` ticks.
 fn flock(dice: &mut Dice, count: usize, apart: i32) -> Table {
     let side = (count as f32).sqrt().ceil() as usize;
@@ -448,7 +454,7 @@ fn a_piece_is_where_the_motion_says_and_stops_dead() {
         30_000, 41_000, 44_123, 46_600, 47_999, 48_000, 48_001, 49_000, 60_000,
     ] {
         let now = pieces_at(&table, object, &graph, &strikes(), Tick(tick)).unwrap();
-        let landed = landed_rows(&table, &graph, &strikes(), Tick(tick)).unwrap();
+        let landed = rests(&table, &graph, tick, tick);
         let rays = looks(&now);
         let (hits, ..) = card.ask(&[landed], &now, moment(tick), &rays);
         for (i, hit) in hits.iter().enumerate() {
@@ -705,7 +711,7 @@ fn a_frame_does_not_depend_on_its_neighbours() {
     // the pixels of a frame of 4 samples, and the landed rows
     let draw = |card: &mut Card, frame: i64| {
         let open = -400_000 + frame * 2000;
-        let landed = landed_rows(&table, &graph, &strikes(), Tick(open)).unwrap();
+        let landed = rests(&table, &graph, open, open + 1000);
         let mut g = Graph::new(format!("frame {frame}"));
         let mut now = card
             .geometry
@@ -801,7 +807,18 @@ fn the_layers_tell_the_truth() {
     let still = camera([0.0, -9.0, 2.0], [0.0, 0.0, 2.0]);
     let pan = camera([0.1, -9.0, 2.0], [0.4, 0.0, 2.1]);
     let (tick, later) = (0, 2000);
-    for (camera, next_camera) in [(still, still), (still, pan)] {
+    for (camera, next_camera, falls) in [
+        (still, still, false),
+        (still, pan, false),
+        (still, still, true),
+    ] {
+        // the first of b rests while the shutter is open, and may have fallen a little after it
+        next[1].at_rest = u32::from(!falls);
+        next[1].place = if falls {
+            [0.2, 0.0, 0.95]
+        } else {
+            [f32::NAN; 3]
+        };
         let rays = camera_rays(&camera);
         let mut g = Graph::new("layers");
         let mut frame = card.geometry.frame(&mut g, &card.kernels, &[1, 1]).unwrap();
@@ -823,7 +840,16 @@ fn the_layers_tell_the_truth() {
             size: SIZE,
         };
         let layers = frame
-            .layers(&mut g, list, hits, Some(places_next), &view)
+            .layers(
+                &mut g,
+                list,
+                hits,
+                Some(Next {
+                    places: places_next,
+                    standing: &[1, usize::from(!falls)],
+                }),
+                &view,
+            )
             .unwrap();
         let share = g.temp_buffer("share", 4 * rays.len() as u64);
         let other = g.temp_buffer("other share", 4 * rays.len() as u64);
@@ -893,6 +919,7 @@ fn the_layers_tell_the_truth() {
                     let own = sub(place, wide(now[2].place));
                     add(wide(next[2].place), plain::rotate(next[2].turn, own))
                 }
+                (50, 50) if falls => add(place, [0.0, 0.0, f64::from(0.95f32) - 1.0]),
                 // rolls: 1 m and 1 rad each second
                 (103, _) => {
                     let part = 2000.0 / 48000.0;
@@ -903,7 +930,7 @@ fn the_layers_tell_the_truth() {
                 _ => place,
             };
             let there = pixel(&next_camera, then.map(|x| x as f32)).0;
-            if next_camera == camera && !matches!((hit.object, hit.piece), (50, 51) | (103, _)) {
+            if next_camera == camera && then == place {
                 assert_eq!(motion[i], [0.0, 0.0], "{hit:?}");
             }
             let far = (0..2)
@@ -928,6 +955,97 @@ fn the_layers_tell_the_truth() {
             "{seen:?}"
         );
     }
+}
+
+/// A box as a piece and the same box as a field: the same outline and the same shadow, to
+/// within a pixel. Parallel rays show both without any difference of perspective.
+#[test]
+fn a_box_is_the_same_as_piece_and_as_field() {
+    let turn = [0.18257418, 0.36514837, 0.5477226, 0.73029673];
+    let middle = [0.0, 0.0, 1.2];
+    let table = Table::default()
+        .with("id", Column::U32(vec![1]))
+        .with("rest_place", Column::Vec3(vec![middle]))
+        .with("full_size", Column::Vec3(vec![[1.4, 0.9, 0.6]]))
+        .with("rest_turn", Column::Turn(vec![turn]));
+    let rest = table.pieces(ObjectId(1)).unwrap();
+    let floor = Plane::new(
+        ObjectId(5),
+        [0.0; 3],
+        [0.0, 0.0, 0.0, 1.0],
+        [50.0, 50.0, 0.0],
+    );
+    let (size, wide_m) = (600u32, 4.0f32);
+    let step = wide_m / size as f32;
+    let way = normalize([0.3, 1.0, -0.8]);
+    let right = normalize(rendom_core::math::cross(way, [0.0, 0.0, 1.0]));
+    let up = rendom_core::math::cross(right, way);
+    let sun = normalize([-0.6, -0.3, 0.7]);
+    let rays: Vec<Ray> = (0..size * size)
+        .map(|i| {
+            let x = ((i % size) as f32 + 0.5 - size as f32 / 2.0) * step;
+            let y = (size as f32 / 2.0 - (i / size) as f32 - 0.5) * step;
+            let from: Vec3 =
+                std::array::from_fn(|k| middle[k] - 6.0 * way[k] + x * right[k] + y * up[k]);
+            ray(from, way)
+        })
+        .collect();
+    // 0 nothing or floor in light, 1 floor in shadow, 2 the box
+    let look = |as_piece: bool| -> Vec<u8> {
+        let pieces = Pieces {
+            rest: &rest,
+            cut: Cut::SHARP,
+        };
+        let mut card = card(&World {
+            pieces: if as_piece { vec![pieces] } else { vec![] },
+            planes: vec![floor],
+            field: if as_piece { None } else { field("box") },
+        });
+        let landed: &[usize] = if as_piece { &[1] } else { &[] };
+        let (hits, ..) = card.ask(landed, &[], moment(0), &rays);
+        let lights: Vec<Ray> = hits
+            .iter()
+            .map(|h| {
+                ray(
+                    std::array::from_fn(|k| h.place[k] + 1e-3 * h.normal[k]),
+                    sun,
+                )
+            })
+            .collect();
+        let (_, free, _) = card.ask(landed, &[], moment(0), &lights);
+        hits.iter()
+            .zip(free)
+            .map(|(h, free)| {
+                if h.object == 1 {
+                    2
+                } else {
+                    u8::from(free == 0)
+                }
+            })
+            .collect()
+    };
+    let (piece, field) = (look(true), look(false));
+    let n = size as usize;
+    let mut differ = 0;
+    for i in (0..n * n).filter(|i| piece[*i] != field[*i]) {
+        differ += 1;
+        let (x, y) = (i % n, i / n);
+        let near = |of: &[u8], what: u8| {
+            (y.saturating_sub(1)..(y + 2).min(n))
+                .any(|v| (x.saturating_sub(1)..(x + 2).min(n)).any(|u| of[v * n + u] == what))
+        };
+        assert!(
+            near(&field, piece[i]) && near(&piece, field[i]),
+            "more than a pixel at {x} {y}"
+        );
+    }
+    let count = |what: u8| piece.iter().filter(|p| **p == what).count();
+    println!(
+        "box {} pixels, shadow {}, different {differ}",
+        count(2),
+        count(1)
+    );
+    assert!(count(2) > 20_000 && count(1) > 5_000 && differ < 100);
 }
 
 /// Marches that ran out of steps are counted, and near the surface they do not leave a hole.

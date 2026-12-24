@@ -1,6 +1,6 @@
 //! Depth, normal, motion, ids and masks from finished hits.
 
-use crate::geometry::{Now, Range};
+use crate::geometry::{Now, Range, top_ranges};
 use crate::world::refused;
 use bytemuck::{Pod, Zeroable};
 use rendom_core::math::{Vec3, add, dot, scale, sub};
@@ -34,6 +34,16 @@ pub struct View {
     pub next_tick: Tick,
     /// Width and height in pixels.
     pub size: [u32; 2],
+}
+
+/// The pieces when the next frame begins.
+#[derive(Debug, Clone, Copy)]
+pub struct Next<'a> {
+    /// A [`rendom_core::PieceNow`] for each row of the world.
+    pub places: BufferId,
+    /// For each object the rows from the top that rest from the opening of this shutter until
+    /// the next frame begins (`rendom_motion::Motion::landed`). They are not read in `places`.
+    pub standing: &'a [usize],
 }
 
 /// What a mask covers: any of these objects, and pieces with any of these group bits.
@@ -87,7 +97,7 @@ struct LayerParams {
     next_tick: i32,
     landed_ranges: u32,
     same_eye: u32,
-    unused: u32,
+    standing_ranges: u32,
 }
 
 #[repr(C)]
@@ -101,15 +111,15 @@ struct MaskParams {
 }
 
 impl Now {
-    /// The data layers, right after the camera rays of sample 0 were traced. `next` holds the
-    /// [`rendom_core::PieceNow`] of each row when the next frame begins; it may only be left
-    /// out when all pieces have landed.
+    /// The data layers, right after the camera rays of sample 0 were traced. `next` tells where
+    /// the pieces are when the next frame begins; it may only be left out when all have landed
+    /// and none leaves before.
     pub fn layers(
         &self,
         g: &mut Graph,
         rays: BufferId,
         hits: BufferId,
-        next: Option<BufferId>,
+        next: Option<Next>,
         view: &View,
     ) -> Result<Layers> {
         let Some(moment) = self.moment else {
@@ -126,6 +136,10 @@ impl Now {
                 "Give the buffer of PieceNow for the tick at which the next frame begins.",
             );
         }
+        let standing = match next {
+            Some(next) => top_ranges(&self.objects, next.standing)?,
+            None => self.landed_ranges.clone(),
+        };
         let pixels = u64::from(view.size[0]) * u64::from(view.size[1]);
         let layers = Layers {
             depth: g.temp_buffer("depth", 4 * pixels),
@@ -143,20 +157,27 @@ impl Now {
             next_tick: view.next_tick.0 as i32,
             landed_ranges: self.landed_ranges.len() as u32,
             same_eye: u32::from(view.camera == view.next_camera),
-            unused: 0,
+            standing_ranges: standing.len() as u32,
         };
-        let mut ranges = self.landed_ranges.clone();
-        ranges.resize(ranges.len().max(1), Range::zeroed());
-        let landed = g.temp_buffer("landed rows", size_of_val(&ranges[..]) as u64);
-        g.upload(landed, &ranges);
+        let list = |g: &mut Graph, name: &str, ranges: &[Range]| {
+            let mut ranges = ranges.to_vec();
+            ranges.resize(ranges.len().max(1), Range::zeroed());
+            let list = g.temp_buffer(name, size_of_val(&ranges[..]) as u64);
+            g.upload(list, &ranges);
+            list
+        };
+        let landed = list(g, "landed rows", &self.landed_ranges);
+        let standing = list(g, "standing rows", &standing);
         let nobody = g.buffer(&self.unused_now);
         g.pass("layers", &self.kernels.layers)
             .constants("params", &params)
             .read("rays", rays)
             .read("hits", hits)
             .read("now", self.now.unwrap_or(nobody))
-            .read("next", next.unwrap_or(nobody))
+            .read("next", next.map_or(nobody, |n| n.places))
             .read("landed", landed)
+            .read("standing", standing)
+            .read("rest", self.graph_rest)
             .write("depth", layers.depth)
             .write("normals", layers.normals)
             .write("motion", layers.motion)

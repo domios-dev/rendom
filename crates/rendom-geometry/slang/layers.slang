@@ -30,9 +30,9 @@ struct LayerParams
     int tick;
     uint frame;
     int next_tick;
-    uint landed_ranges;
+    uint landed_ranges;  // rows at rest at this moment
     uint same_eye;       // the camera stands still
-    uint unused;
+    uint standing_ranges;   // rows that rest until the next frame begins
 };
 ConstantBuffer<LayerParams> params;
 StructuredBuffer<Ray> rays;
@@ -40,6 +40,8 @@ StructuredBuffer<Hit> hits;
 StructuredBuffer<PieceNow> now;
 StructuredBuffer<PieceNow> next;
 StructuredBuffer<RowRange> landed;
+StructuredBuffer<RowRange> standing;
+StructuredBuffer<PieceRest> rest;
 RWStructuredBuffer<float> depth;
 RWStructuredBuffer<float3> normals;
 RWStructuredBuffer<float2> motion;
@@ -54,10 +56,10 @@ bool onScreen(Eye eye, float3 way, out float2 at)
     return ahead > 0.0;
 }
 
-bool hasLanded(uint row)
+bool holds(StructuredBuffer<RowRange> ranges, uint count, uint row)
 {
-    if (params.landed_ranges == 0) return false;
-    RowRange range = landed[findRange(landed, params.landed_ranges, row, true)];
+    if (count == 0) return false;
+    RowRange range = ranges[findRange(ranges, count, row, true)];
     return row >= range.first_row && row - range.first_row < range.rows;
 }
 
@@ -66,8 +68,14 @@ float3 placeNext(Hit hit)
 {
     if (hit.row != NO_PIECE)
     {
-        if (hasLanded(hit.row)) return hit.place;
-        PieceNow a = now[hit.row], b = next[hit.row];
+        if (holds(standing, params.standing_ranges, hit.row)) return hit.place;
+        PieceNow b = next[hit.row], a;
+        if (holds(landed, params.landed_ranges, hit.row))
+        {
+            PieceRest r = rest[hit.row];
+            a = { r.rest_place, hit.row, r.rest_turn, r.full_size, 1 };
+        }
+        else a = now[hit.row];
         if (a.at_rest != 0 && b.at_rest != 0) return hit.place;   // bit for bit the same place
         return b.place + rotate(b.turn, rotateBack(a.turn, hit.place - a.place));
     }
