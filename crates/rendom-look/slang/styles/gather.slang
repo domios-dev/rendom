@@ -5,7 +5,7 @@ import hit;
 import piece;
 #include "records.slang"
 
-struct Gather { uint2 size; uint sample; float pixel; float4 right; float4 middle; float4 up; };
+struct Gather { uint2 size; uint sample; float pixel; uint4 spared; float4 right; float4 middle; float4 up; };
 ConstantBuffer<Gather> gather;
 StructuredBuffer<Hit> hits;
 StructuredBuffer<PieceRest> rest;
@@ -45,6 +45,8 @@ void border(Side a, uint2 to, uint way, inout Border sum)
     if (sky_a && sky_b) return;
     bool a_near = sky_b || (!sky_a && a.distance <= b.distance);
     Side near = a_near ? a : b;
+    // falling snow and the like has no line, or each flake becomes a black dot
+    if (near.object != 0 && any(gather.spared == near.object)) return;
     float jump = 1000.0, crease = 0.0;
     if (!sky_a && !sky_b)
     {

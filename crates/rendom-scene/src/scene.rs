@@ -283,6 +283,9 @@ pub struct Film {
     /// Values of the last pass that differ from their defaults. A track `picture.<value>` moves one.
     #[serde(default, with = "numbers", skip_serializing_if = "BTreeMap::is_empty")]
     pub picture_values: BTreeMap<Name, Vec<f32>>,
+    /// Objects the last pass leaves bare, without a line: falling snow. At most four.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub picture_spared: Vec<Name>,
     /// Operators of the film.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub operators: Vec<Operator>,
