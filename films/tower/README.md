@@ -7,13 +7,20 @@ Every dimension is in **metres** with **Z up**. No scene-format dependency.
 
 - **Tower center:** `(14.00, 4.00)` m; nominal shaft outer radius `5.20` m (diameter `10.40` m).
 - **Elevations:** lake surface `z = -13.00` m; rock plateau top `z = 0.00` m; shaft top `z = 34.00` m; corbel top `z = 35.20` m; spire tip `z = 50.90` m.
-- **Counts:** `3141` stones across `89` courses; `30` recessed window panes (`27` lit, `3` dark); `3` dark core frustum segments; `120` camera frames (`1080x1920`, `24 fps`, `5.0 s`).
-- **Reference scale:** person `1.75` m standing at `(21.45, 2.85, 0.00)` m; door `2.10` m; step `0.17` m.
+- **Rock crag profile (`rock.csv`):** narrow, steep sea-stack centered at `(14.00, 4.00)` m (`R = 7.40 m` plateau top, `R = 11.00 m` at lake shoreline `z = -13.0 m`, `R = 16.00 m` at `z = -22.0 m`) leaving open black mirror water in front for lower-window reflections. Turn into a radial SDF with up to `±0.45 m` crag noise (all flying stone paths stay at least `0.50 m` outside the profile).
+- **Counts:** `3141` stones across `89` courses; `30` recessed window panes (`27` lit, `3` dark); `3` dark core frustum segments; `6` build strikes; `9` rock profile rows; `120` camera frames (`1080x1920`, `24 fps`, `5.0 s`).
+- **Reference scale:** person `1.75` m standing at `(20.55, 3.15, 0.00)` m; door `2.10` m; step `0.17` m.
 - **Local stone frame:** `p_world = rest + R(rot_x, rot_y, rot_z, rot_w) * p_local`, where `p_local` spans `[-size_x/2, +size_x/2] x [-size_y/2, +size_y/2] x [-size_z/2, +size_z/2]` (`+X` outward normal, `+Y` tangent, `+Z` up).
 - **Solid 3D pattern rule (no UV stretching):** evaluate procedural/triplanar stone patterns at `p_pattern = (p_local - anchor) + pattern_offset` in real metres. Because `anchor` is fixed to the block and `pattern_offset` is unique per stone, grain size is identical on every block and never swims in flight or rotation.
-- **Flight law (pure function of time `t`):** for `t <= depart_s`, stone sits unseen under the lake at `start`; for `depart_s < t < arrive_s`, `u = (t - depart_s) / 0.62`, `e = u^2.2`, `pos(t) = start + (rest - start) * e + (0, 0, sin(pi * e) * arc_lift_m)`, `R(t) = R(rot) * R_zyx(spin_z*(1-e), spin_y*(1-e), spin_x*(1-e))`; for `t >= arrive_s`, locked dead-stop at `(rest, rot)`.
-- **Window & core timing:** frames `0..11` show only rock, water, and fog; the last spire stone arrives at exact frame `96` (`4.000000 s`), when all `is_lit = 1` window panes light up (`2200..2600 K`, warm halo). Each core segment clips vertically to the current built course elevation minus one course so the core never protrudes above rising masonry.
-- **Camera arc:** single straight slow arc (`1080x1920`, `60 mm` lens on `36 mm` vertical sensor, `vfov = 33.40 deg`), azimuth `-11 deg -> +6 deg`, distance `176 m -> 162 m`, eye `z = 9 m -> 12 m`, target `z = 7.5 m -> 9.0 m`.
+- **Flight law (pure function of time `t`):** for `t <= depart_s`, stone rests at least `2.0 m` below the lake surface (`start_z <= -15.0 m`); for `depart_s < t < arrive_s`, `u = (t - depart_s) / 0.62`, `e = u^2.2`, `pos(t) = start + (rest - start) * e + (0, 0, sin(pi * e) * arc_lift_m)`, `R(t) = R(rot) * R_zyx(spin_z*(1-e), spin_y*(1-e), spin_x*(1-e))`; for `t >= arrive_s`, locked dead-stop at `(rest, rot)`. Stones burst out of the black water all around the rock (including in front of the tower and foreground flybys) on steep arcs that never cross the rock or finished wall.
+- **Strike rhythm (`strikes.csv`):** frames `0..11` show only rock, water, and fog; the tower then assembles in **6 accelerating strikes** (gaps shorten `16, 15, 14, 13, 12` frames). Each strike lands its band of courses bottom-to-top within `2.6` frames (`<= 3` frames), followed by a dead stop while the next band rises from the lake. All `is_lit = 1` windows light up (`2200..2600 K`, warm halo) at strike 6 (exact frame `96`, `4.000000 s`):
+  - `strike_1_plinth_base`: frame `26` (`t = 1.083 s`)
+  - `strike_2_lower_shaft`: frame `42` (`t = 1.750 s`)
+  - `strike_3_mid_shaft`: frame `57` (`t = 2.375 s`)
+  - `strike_4_upper_shaft`: frame `71` (`t = 2.958 s`)
+  - `strike_5_corbel_eaves`: frame `84` (`t = 3.500 s`)
+  - `strike_6_spire_crown`: frame `96` (`t = 4.000 s`)
+- **Camera arc (`camera.csv`):** one straight slow arc (`1080x1920`, `67.5 mm` lens on `36 mm` vertical sensor, `vfov = 29.87 deg`), azimuth `-10 deg -> +6 deg`, distance `171.0 m -> 159.5 m`, eye `z = 5.2 m -> 7.0 m`, target `z = 8.9 m -> 9.7 m`. Tallest course reaches ~`1.44%` of frame width at frame `112` (`< 1.5%`) with the entire roof and full lower-window lake reflections in frame.
 
 ## Table Schemas
 
@@ -111,6 +118,20 @@ Every dimension is in **metres** with **Z up**. No scene-format dependency.
 | `width_px` | `px` | Output image width in pixels |
 | `height_px` | `px` | Output image height in pixels |
 
+### `strikes.csv`
+
+| Column | Unit | Description |
+|---|---|---|
+| `name` | `dimensionless` | Human-readable name of the build strike |
+| `frame` | `dimensionless` | Exact 24 fps frame index when this strike finishes dead-stop |
+
+### `rock.csv`
+
+| Column | Unit | Description |
+|---|---|---|
+| `z_m` | `m` | World elevation Z of the rock profile ring in metres (0 = plateau top, -13 = lake) |
+| `radius_m` | `m` | Horizontal rock radius around tower axis (14.0, 4.0) at z_m in metres |
+
 ## Verification & Drawings
 
 ```powershell
@@ -120,7 +141,7 @@ py -3.12 films/tower/layout.py --verify-only --out <dir>
 ```
 
 Drawings written to `films/tower/drawings/`:
-- `frame_048.png`, `frame_096.png`, `frame_112.png` (1080x1920 proof camera views)
-- `ortho_views.png` (front elevation & top plan with metric dimensions)
-- `wall_crop.png` (4 m full-size wall crop showing courses, jitter, tilt, joints, window & 1.75 m person)
-- `arrivals_plot.png` (stone arrivals vs time and elevation with 1.75 m scale reference)
+- `frame_048.png`, `frame_069.png` (2 frames before strike 4), `frame_071.png` (strike 4 dead stop), `frame_096.png` (strike 6 + windows lit), `frame_112.png` (1080x1920 proof camera views)
+- `ortho_views.png` (front elevation & top plan with steep rock profile and metric dimensions)
+- `wall_crop.png` (~4.5 m full-size wall crop showing courses, jitter, tilt, joints, window & 1.75 m person)
+- `arrivals_plot.png` (6-strike staircase arrivals vs time and elevation with 1.75 m scale reference)
