@@ -78,14 +78,14 @@ fn errors_name_the_line_of_the_author() {
     let e = c.compile(&f.source("film.slang")).unwrap_err();
     assert_eq!(
         (e.code, place(&e)),
-        ("SHADER_COMPILE", (f.path("film.slang").as_str(), 13))
+        ("shader.compile", (f.path("film.slang").as_str(), 13))
     );
     assert!(e.message.contains("wobble"), "{e}");
     let json: serde_json::Value =
         serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
     assert_eq!(json["place"]["file"], f.path("film.slang"));
     assert_eq!(json["place"]["line"], 13);
-    assert_eq!(json["code"], "SHADER_COMPILE");
+    assert_eq!(json["code"], "shader.compile");
     assert!(json["next_step"].as_str().unwrap().contains("line 13"));
 
     f.write("film.slang", MAIN);
@@ -143,7 +143,7 @@ fn missing_files_and_entry_points_are_named() {
     let f = Film::new();
     let c = f.compiler();
     let e = c.compile(&f.source("nothing.slang")).unwrap_err();
-    assert_eq!(e.code, "SHADER_FILE_MISSING");
+    assert_eq!(e.code, "shader.file_missing");
     f.write(
         "film.slang",
         &MAIN.replace("look/stone.slang", "look/wood.slang"),

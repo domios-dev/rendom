@@ -353,14 +353,14 @@ impl Graph {
         for p in &self.passes {
             for (i, (id, u)) in p.uses.iter().enumerate() {
                 if id.graph != self.id {
-                    return Err(Error::new("GRAPH_FOREIGN_ID", format!("Pass '{}' uses something that belongs to another graph", p.name), "Temporary things live in one graph. Declare it again, or make a lasting buffer or image with the device.").at(p.place));
+                    return Err(Error::new("graph.foreign_id", format!("Pass '{}' uses something that belongs to another graph", p.name), "Temporary things live in one graph. Declare it again, or make a lasting buffer or image with the device.").at(p.place));
                 }
                 let r = &self.resources[id.index as usize];
                 if p.uses[..i]
                     .iter()
                     .any(|(o, w)| o == id && (*w != Use::Read || *u != Use::Read))
                 {
-                    return Err(Error::new("GRAPH_ALIAS", format!("Pass '{}' uses '{}' under two names and writes it", p.name, r.name()), "Bind it once with .update(...), or write into another image and swap them.").at(p.place));
+                    return Err(Error::new("graph.alias", format!("Pass '{}' uses '{}' under two names and writes it", p.name, r.name()), "Bind it once with .update(...), or write into another image and swap them.").at(p.place));
                 }
             }
         }
@@ -386,14 +386,14 @@ impl Graph {
                 let i = id.index as usize;
                 if *u != Use::Write && !filled[i] {
                     let r = &self.resources[i];
-                    return Err(Error::new("GRAPH_READ_BEFORE_WRITE", format!("Pass '{}' reads '{}', but nothing has been written there", p.name, r.name()), format!("Add a pass before it that writes '{}', or clear it first. The frame was not drawn.", r.name())).at(p.place));
+                    return Err(Error::new("graph.read_before_write", format!("Pass '{}' reads '{}', but nothing has been written there", p.name, r.name()), format!("Add a pass before it that writes '{}', or clear it first. The frame was not drawn.", r.name())).at(p.place));
                 }
                 filled[i] = true;
             }
         }
         if !live.contains(&true) {
             return Err(Error::new(
-                "GRAPH_EMPTY",
+                "graph.empty",
                 format!("'{}' has no pass with a lasting result", self.name),
                 "Ask for a result with read_back, or write into a lasting buffer or image.",
             ));
@@ -459,7 +459,7 @@ impl<'g> PassBuilder<'g> {
         };
         if threads.contains(&0) {
             wrong(
-                "GRAPH_NO_THREADS",
+                "graph.no_threads",
                 format!("it would run {threads:?} threads, that is nothing"),
                 "Leave the pass out when there is nothing to do.".into(),
             );
@@ -479,7 +479,7 @@ impl<'g> PassBuilder<'g> {
                     .map(|p| p.name.as_str())
                     .collect();
                 wrong(
-                    "GRAPH_BINDING",
+                    "graph.binding",
                     format!("{} has no input '{param}'", kernel.name()),
                     format!("Its inputs are: {}.", names.join(", ")),
                 );
@@ -491,14 +491,14 @@ impl<'g> PassBuilder<'g> {
             );
             match used {
                 Some(Use::Read) if writable => wrong(
-                    "GRAPH_ACCESS",
+                    "graph.access",
                     format!("'{param}' is declared as read, but the shader may write it"),
                     format!(
                         "Make '{param}' a StructuredBuffer or Texture2D in the shader, or declare it with .update(...)."
                     ),
                 ),
                 Some(Use::Write | Use::Update) if !writable => wrong(
-                    "GRAPH_ACCESS",
+                    "graph.access",
                     format!("'{param}' is declared as written, but the shader can only read it"),
                     format!(
                         "Make '{param}' a RWStructuredBuffer or RWTexture2D in the shader, or declare it with .read(...)."
@@ -515,13 +515,13 @@ impl<'g> PassBuilder<'g> {
             if let Input::Value(Binding::Constants(b)) = input
                 && b.len() != size
             {
-                wrong("GRAPH_CONSTANTS_SIZE", format!("{} wants {size} bytes for '{param}' and got {}", kernel.name(), b.len()), "Give the Rust struct #[repr(C)] and the same fields in the same order as the Slang struct.".into());
+                wrong("graph.constants_size", format!("{} wants {size} bytes for '{param}' and got {}", kernel.name(), b.len()), "Give the Rust struct #[repr(C)] and the same fields in the same order as the Slang struct.".into());
             }
         }
         for p in &kernel.layout().params {
             if !inputs.iter().any(|(n, _)| *n == p.name) {
                 wrong(
-                    "GRAPH_BINDING",
+                    "graph.binding",
                     format!(
                         "{} wants '{}' ({:?}) and got nothing",
                         kernel.name(),

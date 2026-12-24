@@ -46,7 +46,7 @@ impl Layout {
     pub(crate) fn read(json: &str, entry: &str, path: &str) -> Result<Layout> {
         let bad = |m: String| {
             Error::new(
-                "SHADER_LAYOUT",
+                "shader.layout",
                 format!("{path}: {m}"),
                 "Declare every input as a global: a buffer, RWTexture2D, Texture2D, SamplerState, RaytracingAccelerationStructure, or ConstantBuffer<YourStruct>. Put loose numbers into one struct.",
             )

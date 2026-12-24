@@ -25,7 +25,7 @@ pub struct Diagnostic {
 /// The one error type of the GPU crates. `serde_json::to_string(&error)` gives what the command line prints.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Error {
-    /// Stable, for programs: `SHADER_COMPILE`, `GPU_DEVICE_LOST` and so on.
+    /// Stable, for programs: `shader.compile`, `gpu.device_lost` and so on.
     pub code: &'static str,
     pub message: String,
     /// What to do now.

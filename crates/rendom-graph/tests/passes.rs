@@ -246,7 +246,7 @@ fn a_frame_is_prepared_while_the_last_one_is_drawn() {
         hash(c.bytes(rc).unwrap()),
     ];
     assert_eq!(alone, hashes);
-    assert_eq!(a.bytes(rb).unwrap_err().code, "GRAPH_FOREIGN_ID");
+    assert_eq!(a.bytes(rb).unwrap_err().code, "graph.foreign_id");
 }
 
 const ADD: &str = r#"
@@ -386,7 +386,7 @@ fn mistakes_in_a_declaration_point_at_their_line() {
         .write("b", b)
         .threads([64, 1, 1]);
     g.read_back(b);
-    fails("GRAPH_READ_BEFORE_WRITE", "stones", line, g);
+    fails("graph.read_before_write", "stones", line, g);
 
     let (mut g, a, b) = new();
     g.fill(a, 0);
@@ -395,7 +395,7 @@ fn mistakes_in_a_declaration_point_at_their_line() {
         .read("a", a)
         .read("b", b)
         .threads([64, 1, 1]);
-    fails("GRAPH_ACCESS", "'b'", line, g);
+    fails("graph.access", "'b'", line, g);
 
     let (mut g, a, b) = new();
     let line = line!() + 1;
@@ -403,12 +403,12 @@ fn mistakes_in_a_declaration_point_at_their_line() {
         .write("a", a)
         .write("b", b)
         .threads([64, 1, 1]);
-    fails("GRAPH_ACCESS", "'a'", line, g);
+    fails("graph.access", "'a'", line, g);
 
     let (mut g, _, b) = new();
     let line = line!() + 1;
     g.pass("add", &add).write("b", b).threads([64, 1, 1]);
-    fails("GRAPH_BINDING", "'a'", line, g);
+    fails("graph.binding", "'a'", line, g);
 
     let (mut g, a, b) = new();
     let line = line!() + 1;
@@ -416,7 +416,7 @@ fn mistakes_in_a_declaration_point_at_their_line() {
         .read("c", a)
         .write("b", b)
         .threads([64, 1, 1]);
-    fails("GRAPH_BINDING", "'c'", line, g);
+    fails("graph.binding", "'c'", line, g);
 
     let (mut g, a, b) = new();
     g.fill(a, 0);
@@ -425,7 +425,7 @@ fn mistakes_in_a_declaration_point_at_their_line() {
         .read("a", a)
         .write("b", b)
         .threads([0, 1, 1]);
-    fails("GRAPH_NO_THREADS", "add", line, g);
+    fails("graph.no_threads", "add", line, g);
 
     let (mut g, a, _) = new();
     g.fill(a, 0);
@@ -435,7 +435,7 @@ fn mistakes_in_a_declaration_point_at_their_line() {
         .update("b", a)
         .threads([64, 1, 1]);
     g.read_back(a);
-    fails("GRAPH_ALIAS", "stones", line, g);
+    fails("graph.alias", "stones", line, g);
 
     // a kind that does not fit is found when the pass is recorded; the runner goes on working after it
     let (mut g, _, b) = new();
@@ -447,7 +447,7 @@ fn mistakes_in_a_declaration_point_at_their_line() {
         .write("b", b)
         .threads([64, 1, 1]);
     g.read_back(b);
-    fails("GPU_BINDING", "'a'", line, g);
+    fails("gpu.binding", "'a'", line, g);
 
     let s = Scene::new(gpu);
     let mut g = Graph::new("bad");
@@ -462,7 +462,7 @@ fn mistakes_in_a_declaration_point_at_their_line() {
         .write("sum", sum)
         .threads([8, 8, 1]);
     g.read_back(sum);
-    fails("GRAPH_CONSTANTS_SIZE", "12", line, g);
+    fails("graph.constants_size", "12", line, g);
 
     hash_of(&mut r, s.frame(0.0, 1));
 }

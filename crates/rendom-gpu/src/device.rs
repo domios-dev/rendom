@@ -132,7 +132,7 @@ impl Device {
     pub fn new(options: DeviceOptions) -> Result<Device> {
         if TAKEN.swap(true, SeqCst) {
             return Err(Error::new(
-                "GPU_DEVICE_EXISTS",
+                "gpu.device_exists",
                 "This process has a device already",
                 "Clone the Device you have. After a lost device drop everything made from it first: buffers, images, kernels, runners.",
             ));
@@ -170,7 +170,7 @@ impl Device {
         match lock(&COMPLAINTS).as_slice() {
             [] => Ok(()),
             all => Err(Error::new(
-                "GPU_VALIDATION",
+                "gpu.validation",
                 format!(
                     "The validation layer complained {} times. First: {}",
                     all.len(),
@@ -237,7 +237,7 @@ impl Core {
     fn open(options: DeviceOptions) -> Result<Core> {
         let bad = |what: &str, r: vk::Result| {
             Error::new(
-                "GPU_UNSUPPORTED",
+                "gpu.unsupported",
                 format!("Cannot {what}: {r}"),
                 "RENDOM needs a card with hardware ray queries and Vulkan 1.3. Update the graphics driver and look at `vulkaninfo`.",
             )
@@ -257,7 +257,7 @@ impl Core {
         unsafe {
             let entry = ash::Entry::load().map_err(|e| {
                 Error::new(
-                    "GPU_UNSUPPORTED",
+                    "gpu.unsupported",
                     format!("Vulkan does not load: {e}"),
                     "Install the graphics driver.",
                 )
@@ -279,7 +279,7 @@ impl Core {
             }
             let instance = entry.create_instance(&info, None).map_err(|r| {
                 if r == vk::Result::ERROR_LAYER_NOT_PRESENT {
-                    Error::new("TOOLS_MISSING", format!("The validation layer is not in {}", sdk.display()), "Install the Vulkan SDK 1.4.370.0 there, set RENDOM_TOOLS to the folder that holds it, or run without validation.")
+                    Error::new("tools.missing", format!("The validation layer is not in {}", sdk.display()), "Install the Vulkan SDK 1.4.370.0 there, set RENDOM_TOOLS to the folder that holds it, or run without validation.")
                 } else {
                     bad("start Vulkan", r)
                 }
@@ -480,7 +480,7 @@ impl Core {
     fn lost_error(&self, what: &str) -> Error {
         self.lost.store(true, SeqCst);
         Error::new(
-            "GPU_DEVICE_LOST",
+            "gpu.device_lost",
             format!("{what}. No frame that was under way is usable"),
             "Drop everything made from this device, or end the process; then open a new device and draw the frame again. If it comes back at the same pass, look there for a loop without an end; if it comes back anywhere, use gentle mode and look at `nvidia-smi`.",
         )
@@ -496,7 +496,7 @@ impl Core {
                 self.full(what, 0)
             }
             r => Error::new(
-                "GPU_CALL",
+                "gpu.call",
                 format!("The graphics card failed to {what}: {r}"),
                 "Run again with RENDOM_VALIDATION=1; the validation layer says which rule was broken.",
             ),
@@ -512,7 +512,7 @@ impl Core {
             String::new()
         };
         Error::new(
-            "GPU_OUT_OF_MEMORY",
+            "gpu.out_of_memory",
             format!(
                 "The graphics card has no room to {what}{size}: this process uses {} MB of the {} MB it may have",
                 mb(used),

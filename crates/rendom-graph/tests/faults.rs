@@ -53,7 +53,7 @@ fn failures_are_errors_and_never_pictures() {
     good(&mut r, &k);
     check(
         Device::new(DeviceOptions::default()).err().unwrap(),
-        "GPU_DEVICE_EXISTS",
+        "gpu.device_exists",
         &[],
     );
 
@@ -62,7 +62,7 @@ fn failures_are_errors_and_never_pictures() {
     let (g, _) = frame(&k, 8192);
     let e = r.start(g).err().unwrap();
     assert!(e.place.as_ref().unwrap().file.ends_with("faults.rs"));
-    check(e, "GPU_OUT_OF_MEMORY", &["frame 7", "stones", "MB"]);
+    check(e, "gpu.out_of_memory", &["frame 7", "stones", "MB"]);
     let (g, _) = frame(&k, 8192);
     r.run(g).unwrap();
     // more than the card has: refused before the driver is asked, so that Windows does not start to swap
@@ -70,7 +70,7 @@ fn failures_are_errors_and_never_pictures() {
         gpu.buffer("mountain", 1 << 40, Memory::Device)
             .err()
             .unwrap(),
-        "GPU_OUT_OF_MEMORY",
+        "gpu.out_of_memory",
         &["mountain", "1048576 MB"],
     );
     let (used, budget) = gpu.memory_use();
@@ -78,7 +78,7 @@ fn failures_are_errors_and_never_pictures() {
         gpu.buffer("hill", budget - used + (1 << 30), Memory::Device)
             .err()
             .unwrap(),
-        "GPU_OUT_OF_MEMORY",
+        "gpu.out_of_memory",
         &["hill"],
     );
     good(&mut r, &k);
@@ -89,21 +89,21 @@ fn failures_are_errors_and_never_pictures() {
     gpu.inject(Fault::LoseDeviceAtWait);
     check(
         r.finish(a).err().unwrap(),
-        "GPU_DEVICE_LOST",
+        "gpu.device_lost",
         &["frame 7", "fill"],
     );
-    check(r.finish(b).err().unwrap(), "GPU_DEVICE_LOST", &[]);
+    check(r.finish(b).err().unwrap(), "gpu.device_lost", &[]);
     check(
         r.start(frame(&k, 4096).0).err().unwrap(),
-        "GPU_DEVICE_LOST",
+        "gpu.device_lost",
         &[],
     );
     check(
         gpu.buffer("b", 16, Memory::Device).err().unwrap(),
-        "GPU_DEVICE_LOST",
+        "gpu.device_lost",
         &[],
     );
-    check(gpu.wait_idle().unwrap_err(), "GPU_DEVICE_LOST", &[]);
+    check(gpu.wait_idle().unwrap_err(), "gpu.device_lost", &[]);
 
     // the next step in the message works: drop everything, open again
     drop((gpu, k, r));
@@ -112,7 +112,7 @@ fn failures_are_errors_and_never_pictures() {
     gpu.inject(Fault::LoseDeviceAtSubmit);
     check(
         r.start(frame(&k, 4096).0).err().unwrap(),
-        "GPU_DEVICE_LOST",
+        "gpu.device_lost",
         &["frame 7"],
     );
     drop((gpu, k, r));
@@ -126,7 +126,7 @@ fn failures_are_errors_and_never_pictures() {
     gpu.submit(c).unwrap();
     check(
         r.run(frame(&k, 4096).0).err().unwrap(),
-        "GPU_VALIDATION",
+        "gpu.validation",
         &["vkCmdUpdateBuffer"],
     );
 }

@@ -316,7 +316,7 @@ impl Core {
         let max = self.limits.max_image_dimension2_d;
         if desc.width == 0 || desc.height == 0 || desc.width > max || desc.height > max {
             return Err(Error::new(
-                "GPU_IMAGE_SIZE",
+                "gpu.image_size",
                 format!(
                     "The image '{name}' would be {} x {} pixels",
                     desc.width, desc.height
@@ -408,7 +408,7 @@ impl Buffer {
         let bytes: &[u8] = bytemuck::cast_slice(data);
         if self.0.kind != Memory::Upload || offset + bytes.len() as u64 > self.0.size {
             return Err(Error::new(
-                "GPU_BUFFER_WRITE",
+                "gpu.buffer_write",
                 format!(
                     "Cannot write {} bytes at {offset} into '{}' ({} bytes, {:?})",
                     bytes.len(),
@@ -437,7 +437,7 @@ impl Buffer {
         self.0.core.alive()?;
         if self.0.kind != Memory::Readback {
             return Err(Error::new(
-                "GPU_BUFFER_READ",
+                "gpu.buffer_read",
                 format!("'{}' cannot be read here ({:?})", self.0.name, self.0.kind),
                 "Copy it into a buffer with Memory::Readback.",
             ));
