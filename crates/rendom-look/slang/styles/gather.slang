@@ -74,6 +74,12 @@ void border(Side a, uint2 to, uint way, inout Border sum)
         float3 size = rest[near.row].full_size;
         outline *= lerp(0.30, 1.0, smoothstep(6.0, 22.0, max(size.x, max(size.y, size.z)) / pixel));
     }
+    if (near.row != NO_PIECE && !sky_a && !sky_b && a.object == b.object)
+    {
+        // grass, thatch, leaves far away: no line between two of a kind, only around all of them
+        float alone = drawn_alone(width_of(rest[near.row].full_size) / pixel);
+        outline *= alone; joint *= alone; crease *= alone;
+    }
     float weight = outline + 0.05 * (joint + crease);
     if (weight <= 0.0) return;
     sum.outline[way] += outline;
@@ -100,11 +106,20 @@ void main(uint3 id : SV_DispatchThreadID)
 
     // the sky is a thing as well; its home is the way there
     uint object = sky ? 0 : h.object, row = sky ? NO_PIECE : h.row;
-    for (uint i = 0; i < PARTS; i++)
+    // In quick motion a pixel meets more pieces than it has room for. Those are added to their own kind, or to the last:
+    // leaving them out would let chance decide which three are seen, and that is grain.
+    uint place = PARTS, kind = PARTS;
+    for (uint i = 0; i < PARTS && place == PARTS; i++)
     {
         uint to = PARTS * at + i;
+        if (first || cells[to].count <= 0.0) { place = i; break; }
+        if (cells[to].object != object) continue;
+        if (cells[to].row == row) place = i; else if (kind == PARTS) kind = i;
+    }
+    if (place == PARTS) place = kind < PARTS ? kind : PARTS - 1;
+    {
+        uint to = PARTS * at + place;
         float count = first ? 0.0 : cells[to].count;
-        if (count > 0.0 && (cells[to].object != object || cells[to].row != row)) continue;
         Cell c;
         if (count > 0.0) c = cells[to];
         else c = { object, row, 0.0, sky ? 0 : hits[at].seed, float3(0), 0, float3(0), 0, float3(0), 0 };
@@ -116,7 +131,6 @@ void main(uint3 id : SV_DispatchThreadID)
         c.light += light[at];
         c.count += 1.0;
         cells[to] = c;
-        break;
     }
     if (first) for (uint i = 1; i < PARTS; i++) cells[PARTS * at + i].count = 0.0;
 

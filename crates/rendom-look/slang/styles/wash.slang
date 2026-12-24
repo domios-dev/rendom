@@ -69,18 +69,22 @@ Laid laid_on(int2 p, Part part, float3 way, float edge_near)
     float second = saturate(filmValue(LOOK_SECOND) * (0.45 + 1.1 * broad + 1.3 * near));
     // a warm sky is dawn: rose above, gold at the horizon
     float dawn = sky ? smoothstep(0.02, 0.35, (t.light.r - t.light.b) / max(t.light.r + t.light.b, 1e-4)) : 0.0;
-    float gold = dawn * (1.0 - smoothstep(0.02, 0.26, part.home.z + 0.10 * blot));
+    float sunrise = dawn * (1.0 - smoothstep(0.02, 0.26, part.home.z + 0.10 * blot));
     float cold = pigment * (1.0 - 0.85 * warm) * (1.0 - 0.75 * dawn);
     l.cold = cold * (1.0 - second);
     l.second = cold * second;
-    l.dawn = dawn * (0.55 + 0.7 * pigment) * (1.0 - 0.8 * gold);
-    l.warm = max(gold * (0.45 + 0.25 * blot), (sky ? 0.0 : warm) * lerp(0.55, 1.1, dark));
+    l.dawn = dawn * (0.55 + 0.7 * pigment) * (1.0 - 0.8 * sunrise);
+    l.warm = max(sunrise * (0.45 + 0.25 * blot), (sky ? 0.0 : warm) * lerp(0.55, 1.1, dark));
     if (!sky && solid <= 0.0)
     {
         // On water candle light is laid as two washes as well: broken by the waves, each with its dried edge.
         float gold_wet = warm * smoothstep(0.15, 0.75, tone) + 0.20 * blot + 0.20 * strokes(part, way, 0.5 * wide, 13);
         static const float AT[2] = { 0.24, 0.62 }, LOAD[2] = { 0.26, 0.42 };
         l.warm = 0.0;
+        // where gold lies there is no blue below it, up to its edge and not in a soft ring around it
+        float gold = smoothstep(-0.02, 0.02, gold_wet - AT[0]) * warm;
+        l.cold = pigment * (1.0 - 0.85 * gold) * (1.0 - second);
+        l.second = pigment * (1.0 - 0.85 * gold) * second;
         for (uint i = 0; i < 2; i++)
         {
             float over = gold_wet - AT[i], body = smoothstep(-0.02, 0.02, over);

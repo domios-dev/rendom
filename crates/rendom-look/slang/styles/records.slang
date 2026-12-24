@@ -19,5 +19,10 @@ struct Border
     float2 crease;    float jump;    float depth;
     float3 home;      float weight;  // home, jump and depth of the nearer side, times the weight
 };
+// The width at which a piece shows: its middle side. A blade is as wide as it is wide, however long.
+float width_of(float3 size) { return max(min(size.x, size.y), min(max(size.x, size.y), size.z)); }
+// 0 for a piece narrower than about 3 pixels, 1 from 8 on. `pixels`: its width in the picture.
+float drawn_alone(float pixels) { return smoothstep(3.0, 8.0, pixels); }
+
 struct Air2 { float clear; float light; };
 #endif
