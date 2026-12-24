@@ -74,6 +74,6 @@ fn pieces_and_points() {
 fn a_hit_has_no_uv() {
     check!("hit.slang", Ray, 32, from 0, farthest 12, way 16, travelled 28);
     // The list is complete: the size leaves no room for another field.
-    check!("hit.slang", Hit, 80, place 0, distance 12, normal 16, object 28, pattern_point 32, piece 44,
-        pattern_offset 48, seed 60, colour 64, row 76);
+    check!("hit.slang", Hit, 96, place 0, distance 12, normal 16, object 28, pattern_point 32, piece 44,
+        pattern_offset 48, seed 60, colour 64, row 76, turn 80);
 }

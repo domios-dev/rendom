@@ -177,20 +177,22 @@ One file per object (`rendom-cache`; its first page describes each byte). The he
 
 ## 7. Hits and film shaders
 
-`Hit` (80 bytes, `hit.slang`) is the same for a piece, a plane and a field: place, distance, normal, object, pattern point, piece id, pattern offset, seed, colour, row. For a field or plane, piece and row are `NO_PIECE`, the seed is the object's id and the colour white.
+`Hit` (96 bytes, `hit.slang`) is the same for a piece, a plane and a field: place, distance, normal, object, pattern point, piece id, pattern offset, seed, colour, row, turn. For a field or plane, piece and row are `NO_PIECE`, the seed is the object's id and the colour white. `turn` leads from the axes of the pattern to the world (piece: its turn now with that of its anchor; plane: that of its object; field: none). A material asks for normal and "up" in the pattern's axes and gives its normal back in them.
 
 **Tracing and looks are separate passes.** A pass writes `Ray` records (32 bytes), the trace pass turns them into `Hit` records, and all looks read the finished hits. The reason is the reload: one changed line costs 780 ms in one big shader, 190 ms in a pass with a quarter of the looks, 50 ms in a pass with one look (Volta, by Lovelace's message of 24 December 2026). So each film function has its own file, named in the scene, and becomes part of one pass:
 
 | Function | File named in | Pass | Gives | Without it |
 |---|---|---|---|---|
 | `film_distance(place, moment)` | `film.distance` | trace, shadow | distance, object, pattern point; never more than the true distance | no field |
-| `film_surface(hit, pixel, moment)` | `looks.<name>.surface` | one for each such look | `Surface`: colour, roughness, normal, metal, glow | material of the look's kind |
+| `film_surface(hit, pixel, moment)` | `looks.<name>.surface` | one for each such look | `Surface`: colour, roughness, normal, metal, glow, mirror, chalk; `plainSurface(colour, roughness, normal)` fills in the rest | material of the look's kind |
 | `film_light(hit, surface, view, lit, light, moment)` | `film.light` | light | light that leaves the surface, for one `Light`: way to it, index, colour | light of the engine |
 | `film_air(place, moment)` | `film.air` | air | density and glow, added to the fog | fog of the engine |
 
 - Signatures and types stand in `film.slang`. Looks, light and air never trace: **no file of theirs imports the field or the ray structures.**
 - The surface pass of a look handles the hits whose object has this look, and writes `Surface`. Looks of the engine share one pass, or a few. `Surface` never leaves the card; its size is the `stride` of the buffer in `rendom_shader::Layout`.
 - `pixel` is the size of a pixel at the hit in metres, over the whole way: `Camera::pixel_size(ray.travelled + hit.distance, height)`.
+- **A track named `<look>.<value>`** replaces this value at every moment: `tower_pane.glow` lights the windows. It works for every value of an engine look that is one number, without a shader.
+- **Panes are lights.** Each piece whose look is `material.pane` is also a small light, as bright as it looks; the scene lists none of them. Its value `cast` makes this light stronger, weaker, or 0.
 - `rendom-render` writes a small module `names` for each film; a film function says `import names;`. `OBJECT_BALL` is the id of the object `ball`. `VALUE_WINDOW_LIGHT` for a track and `LOOK_ROUGHNESS` for a value of the look at hand are **places** in one small buffer: `filmValue(VALUE_WINDOW_LIGHT)`, `filmValue3(LOOK_COLOUR)`. So a new value needs no compile. The fixture writes the number of its ball itself.
 - The first frame brings simple passes; geometry and look replace them. The buffers between them are the border:
 
@@ -202,9 +204,9 @@ One file per object (`rendom-cache`; its first page describes each byte). The he
 | `surface.<look>` | look | `Hit`, `Ray` | `Surface` |
 | `ask` | look | `Hit`, `Ray`, lights, sample | the list of shadow rays |
 | `light` | look | `Hit`, `Surface`, `Ray`, answers of `shadow` | light of the sample: `float3` per pixel, 12 bytes, linear; and the next `Ray` for a reflection |
-| `air` | look | `Ray`, `Hit`, answers of `shadow` | light of the sample |
+| `air` | look | `Ray`, `Hit`, answers of `shadow` | light of the sample; runs before `light` on each part of the way, because fog also lies before a mirror image |
 
-- **Shadow rays.** `shadow` knows neither pixels nor lights: it answers a list. `ask` also moves the start off the surface along the normal, by a way that grows with `pixel`: 2 mm are too little at 170 m and too much beside the lens. `ask` gives each pixel a fixed number of places in it. First value: 4 for each pixel and sample, for the key light, the rim light, one small light, and one point in the fog towards the spot. The small light is chosen anew for each sample by the random numbers of section 8 and weighted by its share, so hundreds of windows cost one ray. An unused place holds a ray of length 0; its answer is 1. `rendom-look` owns the number of places. `film_light` is called once for each light.
+- **Shadow rays.** `shadow` knows neither pixels nor lights: it answers a list. `ask` also moves the start off the surface along the normal, by a way that grows with `pixel`: 2 mm are too little at 170 m and too much beside the lens. `ask` gives each pixel a fixed number of places in it. First value: 4 for each pixel and sample, for the key light, the rim light, one small light, and one point in the fog towards the spot. The small light is chosen anew for each sample by the random numbers of section 8 and weighted by its share, so hundreds of windows cost one ray. An unused place holds a ray of length 0; its answer is 1. Every ray, also one for a shadow, carries in `travelled` the way from the camera to its start: the geometry chooses the fineness of its relief by it. `rendom-look` owns the number of places. `film_light` is called once for each light.
 - **Materials and lights** are named blocks of numbers in the scene (`looks`: kind and values). `rendom-look` knows the kinds, their units and defaults, refuses unknown ones, and puts them into a buffer. So a new value needs no compile.
 - Shaders compile on another thread. The old pipeline stays in use until the new one is ready.
 
@@ -212,8 +214,8 @@ One file per object (`rendom-cache`; its first page describes each byte). The he
 
 ```text
 FrameState -> for each sample: move -> build -> camera
-                -> (trace -> surface.* -> ask -> shadow -> light) again for each reflection
-                -> air -> points -> add
+                -> (trace -> surface.* -> ask -> shadow -> air -> light) again for each reflection
+                -> points -> add
            -> divide -> half size up, denoise -> post -> read back -> writer
 ```
 
