@@ -483,11 +483,13 @@ dependencies = [
  "rendom-graph",
  "rendom-image",
  "rendom-jobs",
+ "rendom-layout",
  "rendom-motion",
  "rendom-output",
  "rendom-render",
  "rendom-scene",
  "rendom-shader",
+ "rendom-shading",
  "rendom-sheet",
  "rendom-store",
  "serde_json",
@@ -559,6 +561,9 @@ dependencies = [
 [[package]]
 name = "rendom-jobs"
 version = "0.1.0"
+dependencies = [
+ "rendom-files",
+]
 
 [[package]]
 name = "rendom-layout"
