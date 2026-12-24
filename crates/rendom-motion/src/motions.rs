@@ -338,10 +338,10 @@ pub(crate) fn swap<'a>(needs: &Needs<'a>) -> Result<Step<'a>, Error> {
             && turns[row] == rest_turns.map_or(rendom_core::math::UPRIGHT, |turns| turns[row])
     };
     let start = i64::from(land) - i64::from(flight) + 1;
-    let starts = (0..rests.len()).map(|row| if stays(row) { i32::MAX } else { 0 });
+    let starts = (0..rests.len()).map(|row| if stays(row) { i64::MAX } else { start });
     Ok(Step::new(
         Window {
-            from: Ticks::own(starts.collect(), start),
+            from: Ticks::Own(starts.collect()),
             ..Window::default()
         },
         move |row, rest, mut now, tick| {
@@ -436,7 +436,7 @@ pub fn grow_operator() -> Operator {
 }
 
 pub(crate) fn grow<'a>(needs: &Needs<'a>) -> Result<Step<'a>, Error> {
-    let arrive = needs.i32s("arrive")?;
+    let arrive = needs.arrive()?;
     let (land, flight) = (needs.tick("land"), needs.tick("flight"));
     let (power, axis) = (needs.number("power"), needs.number("axis") as usize);
     Ok(Step::new(

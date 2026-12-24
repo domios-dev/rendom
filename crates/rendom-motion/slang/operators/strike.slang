@@ -4,7 +4,7 @@ import motion;
 StrikeOut strike(StrikeIn my)
 {
     StrikeOut to = { my.place, my.turn, my.size };
-    int left = my.land - my.tick;
+    int64_t left = int64_t(my.land) - my.tick;
     if (left <= 0)
     {
         to.place = my.rest_place;

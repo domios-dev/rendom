@@ -10,7 +10,7 @@ pub mod state;
 mod transform;
 
 pub use scene::{
-    Build, CameraKey, Ease, Film, Group, Look, Object, SCHEMA, Scene, Shot, TABLE_SCHEMA,
+    Build, CameraKey, Ease, Film, Group, Look, Object, SCHEMA, Scene, Seen, Shot, TABLE_SCHEMA,
     TableFile, TableMaker, Track, TrackKey,
 };
 pub use state::{FrameState, ObjectState, WorldBox, event_ticks, state_at};

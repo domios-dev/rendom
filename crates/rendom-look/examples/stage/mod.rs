@@ -114,9 +114,9 @@ pub struct Player<'a> {
 struct Met<'a>(&'a Now);
 
 impl Rays for Met<'_> {
-    fn trace(&self, g: &mut Graph, rays: BufferId, size: [u32; 2]) -> BufferId {
+    fn trace(&self, g: &mut Graph, rays: BufferId, size: [u32; 2], mirror: bool) -> BufferId {
         let hits = g.temp_buffer("hits", HIT_BYTES * u64::from(size[0] * size[1]));
-        self.0.trace(g, rays, hits, size);
+        self.0.trace(g, rays, hits, size, mirror);
         hits
     }
     fn shadow(&self, g: &mut Graph, rays: BufferId, count: u32) -> BufferId {
@@ -231,6 +231,7 @@ impl<'a> Player<'a> {
                 .map(|o| Pieces {
                     rest: &o.rest,
                     stone: o.stone,
+                    seen: Default::default(),
                 })
                 .collect(),
             planes,

@@ -4,7 +4,7 @@ import motion;
 FallOut fall(FallIn my)
 {
     FallOut to = { my.place, my.turn };
-    int since = my.tick - my.at - my.fall_after;
+    int64_t since = int64_t(my.tick) - my.at - my.fall_after;
     if (since <= 0) return to;
     float q = float(since) / TICKS_PER_SECOND;
 

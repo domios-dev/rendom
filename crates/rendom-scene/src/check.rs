@@ -1,6 +1,6 @@
 //! Semantic and timeline validation for [`Scene`].
 
-use crate::scene::{Build, Group, SCHEMA, Scene};
+use crate::scene::{Build, Group, SCHEMA, Scene, Seen};
 use rendom_core::math::{cross, dot, sub};
 use rendom_core::{Camera, Error, Failure, FilmTime, Name, Tick};
 use rendom_motion::Value;
@@ -68,7 +68,10 @@ fn files(scene: &Scene) -> Vec<(String, &str)> {
         ("light", &film.light),
         ("air", &film.air),
     ] {
-        files.extend(file.iter().map(|file| (format!("/film/{key}"), file.as_str())));
+        files.extend(
+            file.iter()
+                .map(|file| (format!("/film/{key}"), file.as_str())),
+        );
     }
     for (i, operator) in film.operators.iter().enumerate() {
         files.push((format!("/film/operators/{i}/file"), &operator.file));
@@ -139,7 +142,11 @@ pub(crate) fn check_located(
             },
         };
         let message = format!("the path \"{path}\" {what}");
-        errors.push(locate(refused("scene.path", message, &next), &place, "/film"));
+        errors.push(locate(
+            refused("scene.path", message, &next),
+            &place,
+            "/film",
+        ));
     }
 
     let mut names = BTreeSet::new();
@@ -281,6 +288,26 @@ pub(crate) fn check_located(
                 &obj_path,
             ));
         }
+        // One function answers for the whole field, and points are drawn without rays.
+        let wrong = match object.build {
+            Build::Field => !object.seen.is_both(),
+            Build::Points { .. } => object.seen == Seen::Mirror,
+            _ => false,
+        };
+        if wrong {
+            errors.push(locate(
+                refused(
+                    "scene.seen",
+                    format!(
+                        "\"{}\" is part of a distance field or made of points and cannot be hidden from some rays",
+                        object.name
+                    ),
+                    "remove \"seen\", or build this object of pieces, as a solid or as a plane",
+                ),
+                &format!("{obj_path}/seen"),
+                &obj_path,
+            ));
+        }
         if object.build == Build::Field && scene.film.distance.is_none() {
             errors.push(locate(
                 refused(
@@ -302,32 +329,28 @@ pub(crate) fn check_located(
                 locate(err, path, &obj_path)
             }
         };
-        if let Some((table, graph)) = object.pieces() {
-            let table_path = format!("{obj_path}/build/table");
-            let ops_path = format!("{obj_path}/build/operators");
-            for err in table.check_pieces() {
-                errors.push(locate_table_err(err, &table_path));
+        // Tables are looked at as they are written: `at` and `yaw` change nothing that is judged,
+        // and a copy of a large one would cost its memory again.
+        let solid;
+        let (table, graph, wrong) = match &object.build {
+            Build::Solid { operators, .. } => {
+                solid = object.pieces().expect("a solid object has one piece").0;
+                (&solid, operators, solid.check_pieces())
             }
-            for err in graph.check(&operators, &table) {
-                if err.code == "operator.missing_attribute" && table_sources.contains_key(&i) {
-                    errors.push(locate_table_err(err, &table_path));
-                } else {
-                    errors.push(locate(err, &ops_path, &obj_path));
-                }
-            }
+            Build::Pieces { table, operators } => (table, operators, table.check_pieces()),
+            Build::Points { table, operators } => (table, operators, table.check_points()),
+            Build::Plane | Build::Field => continue,
+        };
+        let table_path = format!("{obj_path}/build/table");
+        let ops_path = format!("{obj_path}/build/operators");
+        for err in wrong {
+            errors.push(locate_table_err(err, &table_path));
         }
-        if let Some((table, graph)) = object.points() {
-            let table_path = format!("{obj_path}/build/table");
-            let ops_path = format!("{obj_path}/build/operators");
-            for err in table.check_points() {
+        for err in graph.check(&operators, table) {
+            if err.code == "operator.missing_attribute" && table_sources.contains_key(&i) {
                 errors.push(locate_table_err(err, &table_path));
-            }
-            for err in graph.check(&operators, &table) {
-                if err.code == "operator.missing_attribute" && table_sources.contains_key(&i) {
-                    errors.push(locate_table_err(err, &table_path));
-                } else {
-                    errors.push(locate(err, &ops_path, &obj_path));
-                }
+            } else {
+                errors.push(locate(err, &ops_path, &obj_path));
             }
         }
     }
@@ -501,14 +524,7 @@ pub(crate) fn check_time(scene: &Scene, time: &FilmTime) -> Vec<Error> {
                     if let Some(prev) = prev_tick
                         && tick <= prev
                     {
-                        errors.push(refused(
-                            "scene.key_order",
-                            format!(
-                                "camera keys in shot \"{}\" are not strictly increasing (tick {} after {})",
-                                shot.name, tick.0, prev.0
-                            ),
-                            "order camera keys in strictly increasing time",
-                        ));
+                        errors.push(key_order(&camera_of(&shot.name), tick, prev));
                     }
                     prev_tick = Some(tick);
                 }
@@ -538,14 +554,7 @@ pub(crate) fn check_time(scene: &Scene, time: &FilmTime) -> Vec<Error> {
                     if let Some(prev) = prev_tick
                         && tick <= prev
                     {
-                        errors.push(refused(
-                            "scene.key_order",
-                            format!(
-                                "track \"{name}\" keys are not strictly increasing (tick {} after {})",
-                                tick.0, prev.0
-                            ),
-                            "order track keys in strictly increasing time",
-                        ));
+                        errors.push(key_order(&track_of(name), tick, prev));
                     }
                     prev_tick = Some(tick);
                 }
@@ -577,7 +586,29 @@ pub(crate) fn check_time(scene: &Scene, time: &FilmTime) -> Vec<Error> {
     errors
 }
 
-fn check_camera(cam: &Camera) -> Option<&'static str> {
+pub(crate) fn camera_of(shot: &Name) -> String {
+    format!("the camera of shot \"{shot}\"")
+}
+
+pub(crate) fn track_of(name: &Name) -> String {
+    format!("track \"{name}\"")
+}
+
+/// Two keys that do not follow each other in time. In the text they may be in order: a retake of
+/// the voice can make two strikes change places.
+pub(crate) fn key_order(of: &str, tick: Tick, before: Tick) -> Error {
+    refused(
+        "scene.key_order",
+        format!(
+            "the keys of {of} are not strictly increasing (tick {} after {})",
+            tick.0, before.0
+        ),
+        "order the keys in strictly increasing time; if a retake moved their strikes, hang them on others",
+    )
+}
+
+/// What is wrong with a camera, if anything.
+pub(crate) fn check_camera(cam: &Camera) -> Option<&'static str> {
     if cam.pos.iter().any(|x| !x.is_finite()) || cam.target.iter().any(|x| !x.is_finite()) {
         return Some("pos or target is not finite");
     }

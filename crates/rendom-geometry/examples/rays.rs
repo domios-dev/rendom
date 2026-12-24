@@ -1,6 +1,6 @@
 //! Pictures and timings of the geometry, with a plain light of their own.
 //!
-//! `cargo run --release -p rendom-geometry --example stills -- four --out out/geometry`
+//! `cargo run --release -p rendom-geometry --example rays -- four --out out/geometry`
 use rendom_core::math::{Turn, Vec3, add, cross, normalize, scale, sub, turn_around};
 use rendom_core::random::{of_element, unit};
 use rendom_core::time::sample_tick;
@@ -19,7 +19,7 @@ use rendom_shading::{Look, Stone};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
-const HELP: &str = "stills SCENE [options]
+const HELP: &str = "rays SCENE [options]
   SCENE
     first     tests/fixtures/first, the scene all crates share
     twin      one box as piece (left) and as field (right), parallel rays
@@ -669,6 +669,7 @@ impl<'a> Player<'a> {
                 .map(|(rest, o)| Pieces {
                     rest,
                     stone: o.stone,
+                    seen: Seen::Both,
                 })
                 .collect(),
             planes: stage.planes.clone(),
@@ -792,7 +793,7 @@ impl<'a> Player<'a> {
                         .threads(threads);
                 }
                 let hits = g.temp_buffer("hits", HIT_BYTES * pixels);
-                now.trace(&mut g, rays, hits, a.size);
+                now.trace(&mut g, rays, hits, a.size, bounce > 0);
                 if a.layers && keep && bounce == 0 {
                     if sample == 0 {
                         let standing = self.landed(open, next_open);

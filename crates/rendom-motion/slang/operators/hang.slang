@@ -5,11 +5,11 @@ import random;
 HangOut hang(HangIn my)
 {
     HangOut to = { my.place };
-    int since = my.tick - my.at;
+    int64_t since = int64_t(my.tick) - my.at;
     if (since > 0)
     {
-        float up = my.rise > 0 ? min(float(since) / float(my.rise), 1.0) : 1.0;
-        float beat = float(since % my.period) / float(my.period);
+        float up = since < my.rise ? float(int(since)) / float(my.rise) : 1.0;
+        float beat = float(int(since % my.period)) / float(my.period);
         float3 phase = float3(randomUnit(randomOfElement(my.seed, 8)),
                               randomUnit(randomOfElement(my.seed, 9)),
                               randomUnit(randomOfElement(my.seed, 10)));

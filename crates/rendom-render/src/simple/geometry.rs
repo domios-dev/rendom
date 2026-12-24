@@ -6,7 +6,7 @@ use crate::shaders::{Shaders, names, values};
 use rendom_core::math::Vec3;
 use rendom_core::{Error, Tick};
 use rendom_geometry::{
-    Compile, Counts, Field, HIT_BYTES, Now, Pieces as Stones, Plane, World as There, stone_of,
+    Compile, Counts, Field, HIT_BYTES, Now, Pieces as Stones, Plane, Seen, World as There, stone_of,
 };
 use rendom_gpu::Kernel;
 use rendom_graph::{BufferId, Finished, Graph as Passes};
@@ -42,6 +42,15 @@ impl Compile for With<'_> {
     }
 }
 
+/// The word of the scene for the geometry.
+fn seen(word: rendom_scene::Seen) -> Seen {
+    match word {
+        rendom_scene::Seen::Both => Seen::Both,
+        rendom_scene::Seen::Direct => Seen::Direct,
+        rendom_scene::Seen::Mirror => Seen::Mirror,
+    }
+}
+
 impl Geometry {
     /// Compiles the passes, the film's distance function in three of them.
     pub fn new(shaders: &mut Shaders, world: &World, film: Film) -> Result<Self, Error> {
@@ -55,6 +64,7 @@ impl Geometry {
             let look = object.and_then(|object| scene.looks.get(&object.look));
             pieces.push(Stones {
                 rest,
+                seen: object.map_or(Seen::Both, |object| seen(object.seen)),
                 stone: look.map_or(Ok(None), |look| stone_of(look.kind.as_str(), &look.values))?,
             });
         }
@@ -70,7 +80,7 @@ impl Geometry {
         let there = There {
             pieces,
             planes: planes
-                .map(|o| Plane::new(o.id(), o.at, o.turn(), o.size))
+                .map(|o| Plane::new(o.id(), o.at, o.turn(), o.size).seen_by(seen(o.seen)))
                 .collect(),
             field,
             joined: Some(world.rest.clone()),
@@ -141,15 +151,15 @@ impl parts::Geometry for Geometry {
         now.sample(passes, Some(pieces.now), at).map_err(of_card)
     }
 
-    fn trace(&self, passes: &mut Passes, rays: BufferId, count: u32, moment: &Moment) -> BufferId {
-        let hits = passes.temp_buffer("hits", HIT_BYTES * u64::from(count));
-        // neighbours in the picture together, when the rays are a picture
-        let size = if count == moment.pixels() {
-            moment.size
-        } else {
-            [count, 1]
-        };
-        self.now().trace(passes, rays, hits, size);
+    fn trace(
+        &self,
+        passes: &mut Passes,
+        rays: BufferId,
+        moment: &Moment,
+        mirror: bool,
+    ) -> BufferId {
+        let hits = passes.temp_buffer("hits", HIT_BYTES * u64::from(moment.pixels()));
+        self.now().trace(passes, rays, hits, moment.size, mirror);
         hits
     }
 

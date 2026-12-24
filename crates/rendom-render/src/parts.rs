@@ -165,8 +165,10 @@ pub trait Geometry {
     ) -> Result<(), Error>;
     /// Gets ready for the rays of one sample: ray structures, boxes of planes and fields.
     fn build(&mut self, passes: &mut Passes, pieces: Pieces, moment: &Moment) -> Result<(), Error>;
-    /// One `Hit` for each of `count` rays.
-    fn trace(&self, passes: &mut Passes, rays: BufferId, count: u32, moment: &Moment) -> BufferId;
+    /// One `Hit` for each ray of a picture. `mirror`: the rays come from a mirror, not from the
+    /// camera, and so they meet other objects (`"seen"` in the scene).
+    fn trace(&self, passes: &mut Passes, rays: BufferId, moment: &Moment, mirror: bool)
+    -> BufferId;
     /// One `uint` for each of `count` rays: 1 free, 0 blocked. A ray of length 0 is free.
     fn shadow(&self, passes: &mut Passes, rays: BufferId, count: u32, moment: &Moment) -> BufferId;
     /// Ends a frame, after its last sample. What it gives belongs to [`Geometry::finish`].
@@ -182,9 +184,8 @@ pub(crate) struct Asked<'a> {
 }
 
 impl rendom_look::Rays for Asked<'_> {
-    fn trace(&self, passes: &mut Passes, rays: BufferId, size: [u32; 2]) -> BufferId {
-        self.geometry
-            .trace(passes, rays, size[0] * size[1], self.moment)
+    fn trace(&self, passes: &mut Passes, rays: BufferId, _: [u32; 2], mirror: bool) -> BufferId {
+        self.geometry.trace(passes, rays, self.moment, mirror)
     }
     fn shadow(&self, passes: &mut Passes, rays: BufferId, count: u32) -> BufferId {
         self.geometry.shadow(passes, rays, count, self.moment)

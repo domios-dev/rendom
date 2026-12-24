@@ -82,6 +82,21 @@ impl<'a> Needs<'a> {
     column!(f32s, f32, F32);
     column!(turns, Turn, Turn);
 
+    /// The column `arrive`. Whoever counts the landed pieces relies on its order, so another one
+    /// is refused.
+    pub fn arrive(&self) -> Result<&'a [i32], Error> {
+        let arrive = self.i32s("arrive")?;
+        if arrive.is_sorted() {
+            return Ok(arrive);
+        }
+        Err(Error::new(
+            Failure::Refused,
+            "attribute.order",
+            format!("\"{}\": the pieces are not sorted by \"arrive\"", self.name),
+            "sort the rows by arrive, then by id",
+        ))
+    }
+
     fn get(&self, name: &str) -> Finished {
         self.set[&Name::new(name).expect("a valid name")]
     }
@@ -146,47 +161,41 @@ impl Default for Window<'_> {
 }
 
 /// One tick for each row.
-pub(crate) struct Ticks<'a> {
-    column: std::borrow::Cow<'a, [i32]>,
-    plus: i64,
-    sorted: bool,
+pub(crate) enum Ticks<'a> {
+    /// The same for all.
+    One(i64),
+    /// A column, sorted or not, and a tick added to it.
+    Column(&'a [i32], i64, bool),
+    /// Made for this. `i64::MAX` is never.
+    Own(Vec<i64>),
 }
 
 impl<'a> Ticks<'a> {
     /// The same for all.
     pub fn at(tick: i64) -> Self {
-        Self::column(&[], tick, true)
+        Self::One(tick)
     }
     /// A column and a tick added to it.
     pub fn column(column: &'a [i32], plus: i64, sorted: bool) -> Self {
-        Self {
-            column: column.into(),
-            plus,
-            sorted,
-        }
-    }
-    /// The same with a column made for this.
-    pub fn own(column: Vec<i32>, plus: i64) -> Self {
-        Self {
-            column: column.into(),
-            plus,
-            sorted: false,
-        }
+        Self::Column(column, plus, sorted)
     }
 
     /// The end of the rows from `first` on that all are good. `good` splits time in two halves.
     fn run(&self, first: usize, rows: usize, good: impl Fn(i64) -> bool) -> usize {
-        let good = |tick: &i32| good(i64::from(*tick) + self.plus);
-        let column = &self.column[first.min(self.column.len())..];
-        match column.first() {
-            None if good(&0) => rows,
-            None => first,
-            Some(tick) if !good(tick) => first,
-            Some(_) if self.sorted => first + column.partition_point(good),
-            Some(_) => column
-                .iter()
-                .position(|tick| !good(tick))
-                .map_or(rows, |n| first + n),
+        let end = |bad: Option<usize>| bad.map_or(rows, |n| first + n);
+        match self {
+            Self::One(tick) if good(*tick) => rows,
+            Self::One(_) => first,
+            Self::Column(column, plus, sorted) => {
+                let good = |tick: &i32| good(i64::from(*tick) + plus);
+                let column = &column[first..];
+                match column.first() {
+                    Some(tick) if !good(tick) => first,
+                    Some(_) if *sorted => first + column.partition_point(good),
+                    _ => end(column.iter().position(|tick| !good(tick))),
+                }
+            }
+            Self::Own(column) => end(column[first..].iter().position(|tick| !good(*tick))),
         }
     }
 }

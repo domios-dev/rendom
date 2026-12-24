@@ -115,6 +115,19 @@ pub(crate) enum Finished {
     Tick(i32),
 }
 
+/// `tower.sway` as a name in Slang.
+pub(crate) fn ident(name: &Name) -> String {
+    name.as_str().replace('.', "_")
+}
+
+/// `tower.sway` as the beginning of a type: `TowerSway`.
+pub(crate) fn pascal(name: &Name) -> String {
+    let words = name.as_str().split(['.', '_']);
+    words
+        .filter_map(|word| Some(word.get(..1)?.to_uppercase() + &word[1..]))
+        .collect()
+}
+
 fn refused(code: &str, message: String, next: &str) -> Error {
     Error::new(Failure::Refused, code, message, next)
 }
@@ -317,14 +330,14 @@ impl Operator {
             }
         }
         // In the shader all of them are fields of one struct, beside tick, row and inputs.
-        let mut fields = BTreeSet::from(["tick", "row", "inputs"]);
+        let mut fields = BTreeSet::from(["tick", "row", "inputs"].map(str::to_owned));
         let names = self.reads.iter().map(|port| &port.name);
         for name in names.chain(self.parameters.keys()) {
-            if !fields.insert(name.as_str()) {
+            if !fields.insert(ident(name)) {
                 errors.push(refused(
                     "operator.name_twice",
                     format!("\"{}\" would get two values \"{name}\"", self.name),
-                    "give parameters other names than attributes, and not tick, row or inputs",
+                    "give parameters other names than attributes, and not tick, row or inputs; a dot and an underscore are the same in shaders",
                 ));
             }
         }
@@ -355,7 +368,7 @@ impl Operator {
                 ));
             }
         }
-        let written: BTreeSet<_> = self.writes.iter().map(|port| &port.name).collect();
+        let written: BTreeSet<_> = self.writes.iter().map(|port| ident(&port.name)).collect();
         if written.len() != self.writes.len() || written.is_empty() {
             errors.push(refused(
                 "operator.writes",
@@ -395,16 +408,36 @@ impl Graph {
         for (i, operator) in operators.iter().enumerate() {
             if operators[..i]
                 .iter()
-                .any(|other| other.name == operator.name)
+                .any(|other| pascal(&other.name) == pascal(&operator.name))
             {
                 errors.push(refused(
                     "operator.twice",
-                    format!("two operators are called \"{}\"", operator.name),
-                    "give the film's operator a name the engine does not use",
+                    format!("two operators are called \"{}\" in shaders", operator.name),
+                    "give the film's operator a name the engine does not use; dots and underscores do not count",
                 ));
             }
         }
-        let points = table.column("rest_radius").is_some();
+        let points = table.is_points();
+        // In the shader of the graph each attribute is one buffer.
+        let mut words: BTreeMap<String, &Name> = BTreeMap::new();
+        let used = |operator: &&Operator| self.nodes.iter().any(|n| n.operator == operator.name);
+        for operator in operators.iter().filter(used) {
+            for port in operator.reads.iter().chain(&operator.writes) {
+                let before = words.entry(ident(&port.name)).or_insert(&port.name);
+                // Twice in one operator: its own check has said so.
+                let own = operator.reads.iter().any(|read| read.name == **before);
+                if **before != port.name && !own {
+                    errors.push(refused(
+                        "operator.name_twice",
+                        format!(
+                            "\"{before}\" and \"{}\" become one name in shaders",
+                            port.name
+                        ),
+                        "rename one of the two attributes; a dot and an underscore look the same there",
+                    ));
+                }
+            }
+        }
         for (i, node) in self.nodes.iter().enumerate() {
             let before = &self.nodes[..i];
             if before.iter().any(|other| other.name == node.name) {
@@ -441,7 +474,9 @@ impl Graph {
             } else {
                 (PIECE_STATIC, PIECE_MOVING)
             };
-            for port in operator.reads.iter().chain(&operator.writes) {
+            // An attribute of the film may be called as one of the other kind of element.
+            let own = |port: &&Port| table.column(port.name.as_str()).is_none();
+            for port in operator.reads.iter().filter(own).chain(&operator.writes) {
                 let name = port.name.as_str();
                 let has = |list: &[(&str, Kind)]| list.iter().any(|(n, _)| *n == name);
                 let known = [PIECE_STATIC, PIECE_MOVING, POINT_STATIC, POINT_MOVING];

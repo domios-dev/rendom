@@ -6,7 +6,7 @@ ArrivalOut arrival(ArrivalIn my)
 {
     ArrivalOut to = { my.place, my.turn, my.size };
     // With an input the piece does what the input says until it takes off.
-    if (my.inputs > 0 && my.land + my.arrive - my.tick >= my.flight) return to;
+    if (my.inputs > 0 && int64_t(my.land) + my.arrive - my.tick >= my.flight) return to;
     PieceRest rest;
     rest.rest_place = my.rest_place;
     rest.rest_turn = my.rest_turn;

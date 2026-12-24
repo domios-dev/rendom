@@ -54,8 +54,22 @@ pub fn copy_to_points(pieces: &Table, points: &Table) -> Result<Table, Error> {
     let turn = |point: usize| turns.map_or(UPRIGHT, |turns| turns[point]);
     let arrive = |point: usize, piece: usize| {
         let get = |table: &Table, row: usize| table.i32s("arrive").map_or(0, |a| a[row]);
-        get(points, point).saturating_add(get(pieces, piece))
+        get(points, point) + get(pieces, piece)
     };
+
+    let ends = |table: &Table| -> [i64; 2] {
+        let arrive = table.i32s("arrive").unwrap_or_default();
+        [arrive.iter().min(), arrive.iter().max()].map(|end| end.map_or(0, |tick| (*tick).into()))
+    };
+    let (a, b) = (ends(points), ends(pieces));
+    if (0..2).any(|i| i32::try_from(a[i] + b[i]).is_err()) {
+        return Err(Error::new(
+            Failure::Refused,
+            "clock.outside",
+            "\"arrive\" of a point and of a piece together are more than twelve hours",
+            "give the points or the pieces earlier arrivals",
+        ));
+    }
 
     let mut rows: Vec<(usize, usize)> = (0..spots.len())
         .flat_map(|point| (0..still.len()).map(move |piece| (point, piece)))

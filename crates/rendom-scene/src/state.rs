@@ -1,8 +1,9 @@
 //! The state of the film at one tick: a pure function, no graphics card.
 
+use crate::check::{camera_of, check_camera, key_order, track_of};
 use crate::scene::{Build, Ease, Object, Scene, Shot};
 use rendom_core::math::{Turn, Vec3, add, rotate};
-use rendom_core::{Camera, Error, Failure, FilmTime, Name, ObjectId, Strikes, Tick};
+use rendom_core::{Camera, Error, Failure, FilmTime, Name, ObjectId, Strikes, Tick, When};
 use rendom_motion::evaluate::engine_operators;
 use rendom_motion::{Motion, Node, pieces_at};
 use std::collections::{BTreeMap, BTreeSet};
@@ -78,18 +79,19 @@ pub struct FrameState {
 /// [`ObjectState::space`].
 pub fn state_at(scene: &Scene, strikes: &Strikes, tick: Tick) -> Result<FrameState, Error> {
     let (shot, shot_end) = shot_at(scene, strikes, tick)?;
-    let cam_keys: Vec<(Tick, Ease, [f64; 11])> = shot
-        .camera
-        .iter()
-        .map(|key| {
-            Ok((
-                key.at.resolve(strikes)?,
-                key.ease,
-                camera_to_array(&key.camera),
-            ))
-        })
-        .collect::<Result<_, Error>>()?;
-    let camera = array_to_camera(eval_keys(&cam_keys, tick)?);
+    let of = camera_of(&shot.name);
+    let keys = shot.camera.iter();
+    let keys = keys.map(|key| (&key.at, key.ease, camera_to_array(&key.camera)));
+    let camera = array_to_camera(eval_keys(&in_order(&of, keys, strikes)?, tick)?);
+    // Each key is good, and still the way between two may lead through the target.
+    if let Some(fault) = check_camera(&camera) {
+        return Err(Error::new(
+            Failure::Refused,
+            "scene.bad_camera",
+            format!("{of} at tick {}: {fault}", tick.0),
+            "add a key, so that the camera goes around its target",
+        ));
+    }
     let objects = scene
         .objects
         .iter()
@@ -105,11 +107,9 @@ pub fn state_at(scene: &Scene, strikes: &Strikes, tick: Tick) -> Result<FrameSta
         .tracks
         .iter()
         .map(|(name, track)| {
-            let keys: Vec<(Tick, Ease, [f64; 1])> = track
-                .keys
-                .iter()
-                .map(|key| Ok((key.at.resolve(strikes)?, key.ease, [f64::from(key.value)])))
-                .collect::<Result<_, Error>>()?;
+            let keys = track.keys.iter();
+            let keys = keys.map(|key| (&key.at, key.ease, [f64::from(key.value)]));
+            let keys = in_order(&track_of(name), keys, strikes)?;
             let value = eval_keys(&keys, tick)?[0] as f32;
             Ok((name.clone(), value))
         })
@@ -222,6 +222,25 @@ fn space_at(
         turn: now.turn,
         size: now.size,
     }))
+}
+
+/// Keys with their finished ticks. They must stand in the order of time.
+fn in_order<'a, const N: usize>(
+    of: &str,
+    keys: impl Iterator<Item = (&'a When, Ease, [f64; N])>,
+    strikes: &Strikes,
+) -> Result<Vec<(Tick, Ease, [f64; N])>, Error> {
+    let mut all: Vec<(Tick, Ease, [f64; N])> = Vec::new();
+    for (at, ease, value) in keys {
+        let tick = at.resolve(strikes)?;
+        if let Some((before, ..)) = all.last()
+            && tick <= *before
+        {
+            return Err(key_order(of, tick, *before));
+        }
+        all.push((tick, ease, value));
+    }
+    Ok(all)
 }
 
 fn camera_to_array(c: &Camera) -> [f64; 11] {

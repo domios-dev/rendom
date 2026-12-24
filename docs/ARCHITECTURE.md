@@ -165,7 +165,7 @@ A `Graph` is plain data: a list of nodes, each with a stable name, its operator,
 | `strike` | drives all home from where they are; dead stop at `land` | - |
 | `stop` | at rest from `at` on, whatever moved it | - |
 | `fall` | thrown off, pulled down, lies still on `floor` | `fall_after` (ticks), `fall_speed`, `tumble` |
-| `swap` | flies to another piece's place; `with_swaps` fills the columns. It never counts as landed | `swap_place`, `swap_turn` |
+| `swap` | flies to another piece's place; `with_swaps` fills the columns. Who flies never counts as landed, who stays does | `swap_place`, `swap_turn` |
 | `grow` | opens along one `axis` out of the anchor, full at `land + arrive` | `arrive` |
 | `noise` | pushes neighbours about alike; also for points | - |
 
@@ -178,9 +178,9 @@ A `Graph` is plain data: a list of nodes, each with a stable name, its operator,
 
 One file per object (`rendom-cache`; its first page describes each byte). The header says: object, digest of everything it was made from, maker, first tick, step, number of rows, columns, and place and SHA-256 of each stored frame. Columns that do not change are stored once.
 
-- `Reader::open` reads the header only. `stored(7)` reads frame 7 and no other. `at(tick)` reads at most two.
+- `Reader::open` reads the header only. `stored(7)` reads frame 7 and no other. `at(tick)` reads at most two and keeps the last four, so that the samples of a picture read each frame once.
 - Between stored frames places and numbers go straight, turns go the shorter way at even speed, whole numbers keep the earlier value. Before the first and after the last frame the motion stands still.
-- Wrong or missing bytes: `cache.damaged`. Made from other values: `cache.outdated`. Another version: `cache.schema`. None of these gives data.
+- Wrong or missing bytes, a column twice, or a turn whose length is not 1: `cache.damaged`. Made from other values: `cache.outdated`. Another version: `cache.schema`. None of these gives data.
 - Place and turn take 28 bytes per piece: 100,000 pieces need 2.8 MB for each stored frame.
 
 ## 7. Hits and film shaders
@@ -250,7 +250,7 @@ FrameState -> for each sample: move -> build -> camera
 | `ids` | `Rg32U` | object id and piece id, sample 0; background 0, 0 |
 | `mask.<name>` | `R16F` | covered share by an object or group, all samples |
 
-**Identity.** `FrameInputs::identity()` is a SHA-256 over: frame number, scene, frame rate, strikes, all film and engine shaders, quality, caches, engine, and the way of building and tracing. The engine is named by `rendom_render::ENGINE`, a digest of its source files, not of a program; so two machines with one source find each other's frames good. For the same reason every path in a scene is relative to it, with `/`, and spelled as the file is (`scene.path`). `rendom-jobs` gets its 32 bytes. Driver and card are written beside the frame, not into the identity. So a changed scene value or strike makes **every** frame of the film outdated.
+**Identity.** `FrameInputs::identity()` is a SHA-256 over: frame number, scene, frame rate, strikes, all film and engine shaders, quality, caches, engine, and the way of building and tracing. The engine is named by `rendom_render::ENGINE`, a digest of its source files, not of a program; so two machines with one source find each other's frames good. For the same reason every path in a scene is relative to it, with `/`, and spelled as the file is (`scene.path`). `rendom-jobs` gets its 32 bytes. For many frames ask `FrameInputs::film()` once and it for each `frame(number)`: the same values, but the scene is read only once. Driver and card are written beside the frame, not into the identity. So a changed scene value or strike makes **every** frame of the film outdated.
 
 **Errors.** `Error` has `code`, `message`, `next`, and `file` and `line` where they apply; `more` holds further failures of the same run. **Codes are lower case with a dot: `scene.unknown_name`.** One exception on standard output: `rendom` alone, `guide` and `help` print plain text, and the envelope with `--json`. `Envelope` writes `{ok, command, data, next}` or `{ok: false, command, error}`. Exit codes: 0 good, 2 usage, 3 not found, 4 conflict, 5 engine, 6 refused by a check. Crates without `rendom-core` have their own error types with code, message and next step; `rendom-render` and `rendom-cli` translate them, each in one file.
 

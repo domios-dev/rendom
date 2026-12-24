@@ -4,7 +4,7 @@ import motion;
 SwapOut swap(SwapIn my)
 {
     SwapOut to = { my.place, my.turn };
-    int left = my.land - my.tick;
+    int64_t left = int64_t(my.land) - my.tick;
     bool stays = all(my.swap_place == my.rest_place) && all(my.swap_turn == my.rest_turn);
     if (stays || left >= my.flight) return to;
     if (left <= 0) return { my.swap_place, my.swap_turn };
