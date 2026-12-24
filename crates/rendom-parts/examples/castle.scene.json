@@ -1,0 +1,20 @@
+{"schema": "rendom.scene/1", "name": "castle", "frame": [1920, 1080], "seed": 11,
+ "parts": {
+  "tower": {
+   "with": {"roof": {"unit": "m", "range": [3, 12], "default": 7, "see": "how tall the roof is"}},
+   "objects": [
+    {"name": "wall", "class": "tower", "size": ["self-1", "self-1", "self-$roof"], "look": "slate"},
+    {"name": "roof", "class": "wall", "size": ["self", "self", "$roof"], "on": "wall", "look": "tile"}]}},
+ "objects": [
+  {"name": "sea", "class": "stage", "size": [600, 600, 1], "at": [0, 0, -0.5], "look": "sea"},
+  {"name": "rock", "class": "rock", "size": [90, 90, 10], "on": "sea", "look": "slate"},
+  {"name": "west_tower", "class": "tower", "size": [10, 10, 41], "on": "rock", "inside": {"left": 20, "back": 40}, "part": "tower"},
+  {"name": "main_tower", "class": "tower", "size": [14, 14, 60], "on": "rock", "right_of": "west_tower", "gap": 3, "part": "tower", "with": {"roof": 12}},
+  {"name": "gate_tower", "class": "tower", "size": [8, 8, 30], "on": "rock", "right_of": "main_tower", "gap": 3, "part": "tower"},
+  {"name": "tower", "class": "tower", "size": [6, 6, 25], "on": "rock", "part": "tower", "repeat": {"count": 6, "around": "rock", "radius": 38}}],
+ "groups": [{"name": "castle", "members": ["west_tower", "main_tower", "gate_tower", "tower"]}],
+ "looks": {
+  "slate": {"kind": "material.slate"}, "tile": {"kind": "material.honey"}, "gold": {"kind": "material.metal"},
+  "sea": {"kind": "material.plain", "values": {"colour": [0.05, 0.08, 0.1], "roughness": 0.5}},
+  "sun": {"kind": "light.key", "values": {"direction": [-0.5, -0.6, 0.62], "colour": [3, 2.8, 2.5]}}},
+ "shots": [{"name": "wide", "from": 0, "to": 4, "camera": {"pos": [0, -170, 70], "target": [0, 0, 25], "vfov": 30, "focus": 170}}]}

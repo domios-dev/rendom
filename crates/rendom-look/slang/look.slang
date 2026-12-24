@@ -37,10 +37,11 @@ struct LookFrame
     uint place_spot;
     uint place_beam;
     float strongest;                      // what the brightest lamp shows on a white matte face
-    uint kept_frame;                      // frame and time for all that may be kept: the same in every frame of a
+    uint kept_frame;                     // frame and time for all that may be kept: the same in every frame of a
     float kept_time;                      // shot whose camera stands still, otherwise those of this frame
     int kept_tick;
     uint memory;                          // MEMORY_OFF, MEMORY_STORE or MEMORY_READ
+    uint clusters;                        // of lamps
 };
 ConstantBuffer<LookFrame> frame;
 
@@ -59,6 +60,7 @@ struct Remembered
 };
 static const uint NOT_KEPT = 0xffffffffu;  // the bits of `far` where the path was not dry
 static const float SKY = 1e30;
+static const float NO_SAMPLE = -1.0;       // in the fourth number of `veil`: this pixel takes no sample here
 bool is_kept(Remembered r) { return asuint(r.far) != NOT_KEPT; }
 
 // Does this path run with the time? Set it before the first random number.
@@ -102,6 +104,20 @@ struct Lamp
     float3 across;    float radius;       // half the pane along its two sides; 0 for a ball
     float3 along;     float thick;        // half the thickness
     float3 power;     float area;         // colour * brightness * area
+};
+
+// What every point asks of every lamp, and nothing more: with a hundred windows this is read most of all.
+struct Brief
+{
+    float3 place;     float radius;
+    float3 normal;    float bright;       // normal 0 for a ball
+};
+
+// Lamps that lie side by side, such as the panes of one window: from far away they count as one.
+struct Cluster
+{
+    float3 middle;    float reach;        // a ball around all of them
+    float bright;     uint first; uint count; uint unused;
 };
 
 struct Pick { uint lamp; float weight; }; // the lamp chosen for a pixel, and its mean brightness times this is its light

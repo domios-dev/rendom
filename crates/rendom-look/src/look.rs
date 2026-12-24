@@ -1,6 +1,7 @@
 //! The passes of the look, in the order of `docs/ARCHITECTURE.md`, section 8.
 
 use crate::SLANG_FOLDER;
+use crate::clusters::{Cluster, clusters};
 use crate::kinds::{self, Block, LookStage, Own};
 use bytemuck::{NoUninit, Pod, Zeroable};
 use rendom_core::math::{Turn, Vec3, dot, mix};
@@ -74,7 +75,8 @@ pub enum Memory {
     Off,
     /// Everything is calculated; what does not run with the time is kept here.
     Store(BufferId),
-    /// Only the rest is calculated. [`Seen::hits`] and [`Seen::share`] then hold the rest alone.
+    /// Only the rest is calculated; a pixel whose tile took no sample so far is filled in. [`Seen::hits`] and
+    /// [`Seen::share`] then hold the rest alone.
     Read(BufferId),
 }
 
@@ -110,15 +112,21 @@ pub struct Sums {
     /// Of the light, for others that add to it, such as dust: `float3` for each pixel.
     pub light: BufferId,
     share: BufferId,
+    moments: BufferId,
+    resting: BufferId,
 }
 
 impl Sums {
     /// Empty sums for a picture of this size.
     pub fn new(g: &mut Graph, size: [u32; 2]) -> Self {
         let pixels = u64::from(size[0] * size[1]);
+        let resting = g.temp_buffer("tiles at rest", 4 * tiles(size));
+        g.fill(resting, 0);
         Self {
             light: g.temp_buffer("sum", 12 * pixels),
             share: g.temp_buffer("sum of shares", 4 * pixels),
+            moments: g.temp_buffer("moments", 8 * pixels),
+            resting,
         }
     }
 }
@@ -156,17 +164,19 @@ struct LookFrame {
     kept_time: f32,
     kept_tick: i32,
     memory: u32,
+    clusters: u32,
 }
 
 const NONE: u32 = u32::MAX;
 /// Patterns fade where they are finer than a pixel of a picture with so many rows, also when a smaller one is drawn.
 /// Otherwise a preview shows other ripples and other splits than the final, and no number of samples repairs that.
 pub const DETAIL_ROWS: u32 = 1920;
-/// Bytes of `Shown`, `Path`, `Pick` and `Lamp` in slang/look.slang; a test compares them.
+/// Bytes of `Shown`, `Path`, `Pick`, `Lamp` and `Brief` in slang/look.slang; a test compares them.
 const SHOWN: u64 = 56;
 const PATH: u64 = 32;
 const PICK: u64 = 8;
 const LAMP: u64 = 64;
+const BRIEF: u64 = 32;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -201,6 +211,21 @@ struct Finish {
     frame: u32,
     share: f32,
     way: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, NoUninit)]
+struct Resting {
+    size: [u32; 2],
+    samples: u32,
+    noise: f32,
+}
+
+/// Pixels along a side of a tile, as in slang/tiles.slang.
+const TILE: u32 = 8;
+
+fn tiles(size: [u32; 2]) -> u64 {
+    u64::from(size[0].div_ceil(TILE) * size[1].div_ceil(TILE))
 }
 
 /// The families of materials that share a pass. The number is that in slang/look.slang.
@@ -260,6 +285,7 @@ struct Panes {
 struct OurKernels {
     camera: Kernel,
     lamps: Kernel,
+    clusters: Kernel,
     ask: Kernel,
     air: Kernel,
     /// Keeps the fog for a last pass of the film.
@@ -269,6 +295,8 @@ struct OurKernels {
     join: [Kernel; 2],
     add: Kernel,
     divide: Kernel,
+    noise: Kernel,
+    rest: Kernel,
     small: Kernel,
     blur: Kernel,
     last: Kernel,
@@ -368,6 +396,7 @@ struct Buffers {
     film: Vec<BufferId>,
     film_all: BufferId,
     places: Vec<LampAt>,
+    clusters: Vec<Cluster>,
     objects: u32,
     spot_count: u32,
     brightest_spot: f32,
@@ -486,7 +515,8 @@ impl<'a> Look<'a> {
         };
         let ours = OurKernels {
             camera: add(source("camera"))?,
-            lamps: add(source("lamps"))?,
+            lamps: add(source("lamps").define("CLUSTERS", 0))?,
+            clusters: add(source("lamps").define("CLUSTERS", 1))?,
             ask: add(source("ask"))?,
             air: add(air)?,
             fog: match films.picture {
@@ -495,10 +525,12 @@ impl<'a> Look<'a> {
             },
             light: add(light)?,
             join: [
-                add(source("join").define("STORE", 0))?,
-                add(source("join").define("STORE", 1))?,
+                add(source("join").define("KEEP", 0))?,
+                add(source("join").define("KEEP", 1))?,
             ],
             add: add(source("add"))?,
+            noise: add(source("rest").define("TILE", 1))?,
+            rest: add(source("rest").define("TILE", 0))?,
             divide: add(finish("DIVIDE"))?,
             small: add(finish("SMALL"))?,
             blur: add(finish("BLUR"))?,
@@ -670,6 +702,10 @@ impl<'a> Look<'a> {
             }
             lights += panes.rest.len() as u32;
         }
+        let clusters = clusters(&mut places, |l| {
+            let corner = l.size.iter().map(|s| s * s).sum::<f32>().sqrt();
+            (l.place, l.radius.max(0.5 * corner))
+        });
         // night and dawn are two sets of colours; everything after this knows only one
         // squared, so that light seems to rise evenly
         let dawn = set.sky.dawn * set.sky.dawn;
@@ -713,6 +749,7 @@ impl<'a> Look<'a> {
             film,
             film_all: list(g, "film values", &(self.film.values)(m.state, None)),
             places,
+            clusters,
             spot_count: spots.len() as u32,
             brightest_spot: spots
                 .iter()
@@ -728,9 +765,10 @@ impl<'a> Look<'a> {
         g: &mut Graph,
         m: &Moment,
         rest: BufferId,
+        sums: Sums,
         geometry: &impl Rays,
     ) -> Result<Seen, Error> {
-        self.sample_with(g, m, rest, geometry, Memory::Off)
+        self.sample_with(g, m, rest, sums, geometry, Memory::Off)
     }
 
     /// The same with a memory. Only where [`Look::repeats`] says so; elsewhere it must be `Off`.
@@ -739,6 +777,7 @@ impl<'a> Look<'a> {
         g: &mut Graph,
         m: &Moment,
         rest: BufferId,
+        sums: Sums,
         geometry: &impl Rays,
         memory: Memory,
     ) -> Result<Seen, Error> {
@@ -814,23 +853,40 @@ impl<'a> Look<'a> {
                 Memory::Store(_) => 1,
                 Memory::Read(_) => 2,
             },
+            clusters: v.clusters.len() as u32,
         };
         let known = match memory {
             Memory::Read(kept) => kept,
             // a buffer has to be there; nobody reads it
             _ => list(g, "no memory", &[0u32; 4]),
         };
-        let lamps = g.temp_buffer("lamps", LAMP * v.places.len().max(1) as u64);
+        let count = v.places.len().max(1) as u64;
+        let lamps = g.temp_buffer("lamps", LAMP * count);
+        let briefs = g.temp_buffer("briefs of lamps", BRIEF * count);
+        let clusters = g.temp_buffer(
+            "clusters of lamps",
+            size_of::<Cluster>() as u64 * v.clusters.len().max(1) as u64,
+        );
         if v.places.is_empty() {
             g.fill(lamps, 0);
+            g.fill(briefs, 0);
+            g.fill(clusters, 0);
         } else {
             let at = list_lamps(g, &v.places);
+            let balls = list(g, "cluster places", &v.clusters);
             Bind::new(g, "lamps", &self.ours.lamps)
                 .constants("frame", &frame)
                 .read("places", at)
                 .read("panes", v.slots[&3])
                 .write("lamps", lamps)
+                .write("briefs", briefs)
                 .threads([frame.lamps, 1]);
+            Bind::new(g, "lamps", &self.ours.clusters)
+                .constants("frame", &frame)
+                .read("cluster_places", balls)
+                .read("briefs", briefs)
+                .write("clusters", clusters)
+                .threads([frame.clusters, 1]);
         }
 
         let per_pixel =
@@ -843,6 +899,7 @@ impl<'a> Look<'a> {
         Bind::new(g, "camera", &self.ours.camera)
             .constants("frame", &frame)
             .read("memory", known)
+            .read("resting", sums.resting)
             .write("rays", rays)
             .write("paths", paths)
             .write("light", light)
@@ -893,6 +950,8 @@ impl<'a> Look<'a> {
                 .read("rays", rays)
                 .read("stage", v.stage)
                 .read("lamps", lamps)
+                .read("briefs", briefs)
+                .read("clusters", clusters)
                 .read("spots", v.spots)
                 .read("paths", paths)
                 .write("asked", asked)
@@ -907,6 +966,8 @@ impl<'a> Look<'a> {
                     .read("rays", rays)
                     .read("stage", v.stage)
                     .read("lamps", lamps)
+                    .read("briefs", briefs)
+                    .read("clusters", clusters)
                     .read("spots", v.spots)
                     .read("free", free)
                     .read("film_values", v.film_all)
@@ -944,18 +1005,18 @@ impl<'a> Look<'a> {
         }
         let hits = first.expect("the camera's rays are always traced");
         let free = first_free.expect("their shadows are always asked for");
-        let store = matches!(memory, Memory::Store(_));
-        let join = Bind::new(g, "join", &self.ours.join[usize::from(store)])
+        let keeps = !matches!(memory, Memory::Off);
+        let join = Bind::new(g, "join", &self.ours.join[usize::from(keeps)])
             .constants("frame", &frame)
             .read("veil", veil)
-            .read("memory", known)
             .read("hits", hits)
             .read("free", free)
             .read("paths", paths)
             .update("light", light);
         match memory {
-            Memory::Store(kept) => join.write("kept", kept),
-            _ => join,
+            Memory::Off => join,
+            Memory::Store(kept) => join.write("memory", kept),
+            Memory::Read(kept) => join.update("memory", kept),
         }
         .threads(m.size);
         Ok(Seen {
@@ -966,20 +1027,71 @@ impl<'a> Look<'a> {
         })
     }
 
-    /// Adds a sample to the sums of the frame. Samples in the order 0, 1, 2 ...
-    pub fn add(&self, g: &mut Graph, seen: &Seen, sums: Sums, m: &Moment) {
-        let pixels = m.size[0] * m.size[1];
+    fn finish_values(
+        &self,
+        state: &FrameState,
+    ) -> Result<(rendom_shading::Post, kinds::Sampling), Error> {
+        let looks = &self.film.scene.looks;
+        let found = looks.iter().find(|l| l.1.kind.as_str() == "picture.finish");
+        let Some((name, look)) = found else {
+            let shading = rendom_shading::Look::default();
+            return Ok((shading.post, Own::default().finish));
+        };
+        let block = kinds::block(name, look, &state.values)?;
+        Ok((block.shading.post, block.own.finish))
+    }
+
+    /// Adds a sample to the sums of the frame. Samples in the order 0, 1, 2 ... After 8, 12, 16, 24, 32 ... of them the
+    /// calm parts of the picture go to rest: they take no more samples, and add their mean instead.
+    pub fn add(&self, g: &mut Graph, seen: &Seen, sums: Sums, m: &Moment) -> Result<(), Error> {
         let pass = Bind::new(g, "add", &self.ours.add)
-            .constants("add", &[pixels, m.sample])
+            .constants("add", &[m.size[0], m.size[1], m.sample])
             .read("light", seen.light)
-            .read("share", seen.share);
+            .read("share", seen.share)
+            .read("resting", sums.resting);
         if m.sample == 0 {
-            pass.write("sum", sums.light).write("share_sum", sums.share)
+            pass.write("sum", sums.light)
+                .write("share_sum", sums.share)
+                .write("moments", sums.moments)
         } else {
             pass.update("sum", sums.light)
                 .update("share_sum", sums.share)
+                .update("moments", sums.moments)
         }
-        .threads([pixels, 1]);
+        .threads(m.size);
+        let samples = m.sample + 1;
+        if samples < 8
+            || !(samples.is_power_of_two()
+                || samples.is_multiple_of(3) && (samples / 3).is_power_of_two())
+        {
+            return Ok(());
+        }
+        let (post, sampling) = self.finish_values(m.state)?;
+        if sampling.noise <= 0.0 {
+            return Ok(());
+        }
+        let rest = Resting {
+            size: m.size,
+            samples,
+            // Doubling the samples of a calm part helps less than doubling those of a noisy one. For the smallest
+            // error of the whole picture they stand like its noise, so noisy parts may keep a little more of it.
+            noise: sampling.noise * (samples as f32 / 32.0).sqrt(),
+        };
+        let post = list(g, "post", &[post]);
+        let noise = g.temp_buffer("noise of tiles", 4 * tiles(m.size));
+        let threads = m.size.map(|n| n.div_ceil(TILE));
+        Bind::new(g, "rest", &self.ours.noise)
+            .constants("rest", &rest)
+            .read("moments", sums.moments)
+            .read("post", post)
+            .write("noise", noise)
+            .threads(threads);
+        Bind::new(g, "rest", &self.ours.rest)
+            .constants("rest", &rest)
+            .read("noise", noise)
+            .update("resting", sums.resting)
+            .threads(threads);
+        Ok(())
     }
 
     /// From the sum of `samples` samples to the picture. `state` is that at the frame's own tick.
@@ -993,11 +1105,7 @@ impl<'a> Look<'a> {
         samples: u32,
         frame: u32,
     ) -> Result<Finished, Error> {
-        let looks = &self.film.scene.looks;
-        let mut post = rendom_shading::Look::default().post;
-        if let Some((name, look)) = looks.iter().find(|l| l.1.kind.as_str() == "picture.finish") {
-            post = kinds::block(name, look, &state.values)?.shading.post;
-        }
+        let post = self.finish_values(state)?.0;
         // the glow is made in a picture of 480 rows at every size, so it is the same at every size
         let rows = 480.min(size[1]);
         let small = [

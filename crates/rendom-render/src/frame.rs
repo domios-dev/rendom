@@ -269,8 +269,8 @@ impl<'a> Renderer<'a> {
             geometry: &**geometry,
             moment,
         };
-        let seen = look.sample_with(passes, &at, rest, &asked, memory)?;
-        look.add(passes, &seen, sums, &at);
+        let seen = look.sample_with(passes, &at, rest, sums, &asked, memory)?;
+        look.add(passes, &seen, sums, &at)?;
         if let (Some(last), Some(kept)) = (last, kept) {
             last.gather(passes, &at, &seen, rest, kept);
         }

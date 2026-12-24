@@ -43,6 +43,16 @@ float carvedDistance(Block b, Stone s, float3 p, float pixel)
     return block_distance(p, b.size, stonePoint(b, p), pixel, b.seed, s, CARVE_SETS) + stone_reach(s);
 }
 
+// Deeper than this under each side of its box a stone is solid, whatever its relief, bevels and
+// chips do. The numbers are what the patterns of rendom-shading reach at most, rounded up.
+float solidDepth(Stone s)
+{
+    float strong = max(1.0, 1.3 * s.calm);
+    float relief = strong * (s.hew_depth * (2.1 + s.split_gap) + 0.67 * s.layer_depth) + 1.25 * s.grain_depth + 2.0 * s.pit_depth;
+    float deep = relief + stone_reach(s);
+    return max(s.bevel, max(deep, 0.7072 * (deep + 1.7 * s.chip_depth)));
+}
+
 struct Carved
 {
     bool hit;
@@ -56,46 +66,59 @@ Carved carve(Block b, Stone s, float share, float pixel, float3 from, float3 way
 {
     Carved c = { false, false, t, face };
     s = carvedStone(s, share);
-    float d = carvedDistance(b, s, from + way * t, pixel), before = t;
-    float side = d < 0.0 && t <= 0.0 ? -1.0 : 1.0;      // a start in the stone looks for the way out
-    d *= side;
     // Each question to the relief is dear, so the ray goes no finer than a picture can show. A
     // ray that comes from outside stops a tenth of a pixel before the stone; one that starts in
     // the box starts on a stone and must really pass a surface, or it would meet its own.
-    float speed = c.t > 0.0 ? -dot(face, way) : 0.0;
+    float speed = t > 0.0 ? -dot(face, way) : 0.0;
     float fine = max(1e-4, 0.1 * pixel), stop = t > 0.0 ? fine : 0.0;
-    if (d < stop) c.hit = true;                         // or the box itself cuts the stone here
-    for (uint i = 0; i < CARVE_STEPS && !c.hit; i++)
+    float d = 0.0, before = t, last = 0.0, side = 1.0;
+    uint steps = 0, halves = 0;
+    // The relief is asked in one place only, whatever the ray is about to do: it is long, and
+    // neighbours that stand in two copies of it wait for each other.
+    while (true)
     {
+        bool halving = halves > 0;
+        float at = halving ? 0.5 * (before + t) : t;
+        float there = side * carvedDistance(b, s, from + way * at, pixel);
+        if (halving)
+        {
+            if (there < 0.0) { t = at; d = there; } else { before = at; last = there; }
+        }
+        else
+        {
+            if (steps == 0 && there < 0.0 && t <= 0.0) { side = -1.0; there = -there; }  // a start in the stone looks for the way out
+            d = there;
+            if (steps > 0) speed = (last - d) / max(t - before, 1e-9);
+        }
+        if (d < stop)
+        {
+            c.hit = true;
+            c.t = t;
+            if (steps == 0) break;                          // the box itself cuts the stone here
+            // stepped over a ledge: go back to its face
+            if (d < -fine && halves < 6) { halves++; continue; }
+            // the last bit is straight
+            if (d < 0.0) c.t = before + (t - before) * last / (last - d);
+            break;
+        }
+        if (steps == CARVE_STEPS)
+        {
+            c.ran_out = t < end;
+            c.hit = c.ran_out && d < max(5e-4, pixel);
+            c.t = t;
+            if (c.hit) break;
+            return c;
+        }
         if (t >= end) return c;
         before = t;
+        last = d;
         // By the speed at which the stone came nearer in the last step: on a flat face that is the
         // whole way. A step of a part of a pixel at least, and longer ones for a ray that runs
         // along the stone for long. A shadow need not know the finest ledges.
-        float last = d, patience = clamp(0.25 * float(i) - 1.0, 1.0, 5.0);
+        float patience = clamp(0.25 * float(steps) - 1.0, 1.0, 5.0);
         float ahead = clamp(0.9 * d / max(speed, 0.36), 0.7 * d, 2.5 * d);
         t = min(t + max(ahead, (any ? 5.0 : 2.0) * patience * fine), end);
-        d = side * carvedDistance(b, s, from + way * t, pixel);
-        speed = (last - d) / max(t - before, 1e-9);
-        if (d < stop)
-        {
-            // stepped over a ledge: go back to its face
-            for (uint k = 0; k < 6 && d < -fine; k++)
-            {
-                float middle = 0.5 * (before + t), there = side * carvedDistance(b, s, from + way * middle, pixel);
-                if (there < 0.0) { t = middle; d = there; } else { before = middle; last = there; }
-            }
-            // the last bit is straight
-            c.t = d < 0.0 ? before + (t - before) * last / (last - d) : t;
-            c.hit = true;
-        }
-    }
-    if (!c.hit)
-    {
-        c.ran_out = t < end;
-        c.hit = c.ran_out && d < max(5e-4, pixel);
-        c.t = t;
-        if (!c.hit) return c;
+        steps++;
     }
     float3 p = from + way * c.t;
     float3 normal = block_normal(p, b.size, stonePoint(b, p), pixel, b.seed, s);
