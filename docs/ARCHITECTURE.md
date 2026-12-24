@@ -226,7 +226,7 @@ FrameState -> for each sample: move -> build -> camera
 
 ### Time budget for the tower
 
-Median on the card, from `docs/measurements.md`, section 2 (3,000 boxes, instances with fast build, 8 and 16 samples) and question 9a (90 % landed). **It is a bare scene at 1080x1920 with one shadow and one reflection ray, without our light, fog and materials.** Those have no numbers yet; the tower proof brings them.
+Medians from `docs/measurements.md`, section 2 (3,000 boxes, instances with fast build, 8 and 16 samples) and question 9a (90 % landed). **It is a bare scene at 1080x1920 with one shadow and one reflection ray, without our light, fog and materials.** The tower proof brings their numbers.
 
 | Pass | 3,000 boxes, per sample | 100,000, 90 % landed | 1,000,000, 90 % landed |
 |---|---|---|---|
@@ -239,7 +239,7 @@ Do not compare columns: with more pieces, near stones cover the view. A pass abo
 
 ## 9. Crates that exist
 
-As they are on main; details in their own documentation.
+As they are on main.
 
 | Crate | What you call | Not there yet |
 |---|---|---|
