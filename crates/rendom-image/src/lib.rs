@@ -35,7 +35,7 @@ mod tests {
         let size = Extent2D::new(4, 3).unwrap();
         let err = Image::from_u8(size, PixelFormat::Rgb8, ColorSpace::Srgb, vec![0; 10])
             .unwrap_err();
-        assert_eq!(err.code(), "IMAGE_BUFFER_LENGTH_MISMATCH");
+        assert_eq!(err.code(), "image.buffer_length_mismatch");
 
         let img = Image::from_u8(size, PixelFormat::Rgb8, ColorSpace::Srgb, vec![128; 4 * 3 * 3])
             .unwrap();
@@ -162,5 +162,20 @@ mod tests {
             let r709 = rec709_to_linear(linear_to_rec709(v));
             assert!((r709 - v).abs() < 1e-4, "rec709 round trip failed at {v}: {r709}");
         }
+    }
+
+    #[test]
+    fn frame_metadata_at_frame_rate_rounds_tick_up() {
+        // Exact integer divisors: 24, 25, 30, 60 fps
+        assert_eq!(FrameMetadata::at_frame_rate(0, 24, 1).tick, Some(0));
+        assert_eq!(FrameMetadata::at_frame_rate(1, 24, 1).tick, Some(2_000));
+        assert_eq!(FrameMetadata::at_frame_rate(1, 25, 1).tick, Some(1_920));
+        assert_eq!(FrameMetadata::at_frame_rate(1, 30, 1).tick, Some(1_600));
+        assert_eq!(FrameMetadata::at_frame_rate(1, 60, 1).tick, Some(800));
+
+        // Fractional broadcast rates round up (ceil)
+        assert_eq!(FrameMetadata::at_frame_rate(1, 24_000, 1_001).tick, Some(2_002));
+        assert_eq!(FrameMetadata::at_frame_rate(1, 30_000, 1_001).tick, Some(1_602));
+        assert_eq!(FrameMetadata::at_frame_rate(0, 30_000, 1_001).tick, Some(0));
     }
 }
