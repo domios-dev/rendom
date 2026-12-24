@@ -82,7 +82,8 @@ fn acquire_with_timeout(
                 }
                 let remaining = deadline.saturating_duration_since(now);
                 std::thread::sleep(Duration::from_millis(backoff_ms).min(remaining));
-                backoff_ms = (backoff_ms * 2).min(16);
+                // Who has waited long must not ask less often than who comes back at once.
+                backoff_ms = 2;
             }
             Err(TryLockError::Error(err)) => {
                 return Err(StoreError::io("acquire scene file lock", err));

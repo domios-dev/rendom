@@ -4,6 +4,7 @@ use crate::path::{
     nearest_names, split_member_ref,
 };
 use crate::store::MovedEntry;
+use crate::writers::is_unnamed;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -20,6 +21,109 @@ pub struct SceneLock {
     pub key: Option<String>,
     /// Human-readable reason shown in every refusal.
     pub why: String,
+    /// A hold: this name may still change the target, nobody else. Without it the lock is for all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_by: Option<String>,
+}
+
+impl SceneLock {
+    /// Whether it stops this writer.
+    fn stops(&self, by: &str) -> bool {
+        self.held_by.as_deref() != Some(by)
+    }
+
+    fn refusal(&self, how: impl Into<String>) -> StoreError {
+        match &self.held_by {
+            Some(name) => StoreError::held(&self.target, name, &self.why, how),
+            None => StoreError::locked(&self.target, &self.why, how),
+        }
+    }
+
+    /// The things it protects: its own, and the members if that is a group.
+    fn protects(&self, scene: &Value) -> BTreeSet<String> {
+        let mut names = BTreeSet::from([self.entity.clone()]);
+        if self.key.is_none() {
+            names.extend(expand_group_members(scene, &self.entity));
+        }
+        names
+    }
+
+    fn meets(&self, other: &Self, scene: &Value) -> bool {
+        let keys = match (&self.key, &other.key) {
+            (Some(a), Some(b)) => path_overlaps(a, b),
+            _ => true,
+        };
+        keys && !self.protects(scene).is_disjoint(&other.protects(scene))
+    }
+}
+
+/// Locks `target` for all, or holds it for `by`.
+pub(crate) fn put_lock(
+    locks: &mut Vec<SceneLock>,
+    scene: &Value,
+    target: &str,
+    why: &str,
+    hold: bool,
+    by: &str,
+) -> Result<(), StoreError> {
+    if why.trim().is_empty() {
+        return Err(StoreError::invalid_value(
+            "why",
+            "lock reason must not be empty",
+            "provide a reason with --why \"<reason>\"",
+        ));
+    }
+    if hold && is_unnamed(by) {
+        return Err(StoreError::invalid_value(
+            "by",
+            "a hold needs the name of the one it is for",
+            "say who you are with --by <name>",
+        ));
+    }
+    let (entity, key) = parse_lock_target(scene, target)?;
+    let new = SceneLock {
+        target: match &key {
+            Some(k) => format!("{entity}.{k}"),
+            None => entity.clone(),
+        },
+        entity,
+        key,
+        why: why.to_string(),
+        held_by: hold.then(|| by.to_string()),
+    };
+    // A lock over another one's hold would shut out the one it is held for.
+    if let Some(theirs) = locks
+        .iter()
+        .find(|l| l.held_by.is_some() && l.stops(by) && l.meets(&new, scene))
+    {
+        return Err(theirs.refusal(format!("cannot lock {}", new.target)));
+    }
+    match locks.iter_mut().find(|l| l.target == new.target) {
+        Some(old) if hold && old.held_by.is_none() => {
+            return Err(old.refusal("cannot hold what is locked for all"));
+        }
+        Some(old) => *old = new,
+        None => locks.push(new),
+    }
+    locks.sort_by(|a, b| a.target.cmp(&b.target));
+    Ok(())
+}
+
+/// Takes a lock or a hold away. A hold can only be released by the one it is for.
+pub(crate) fn take_lock(
+    locks: &mut Vec<SceneLock>,
+    target: &str,
+    by: &str,
+) -> Result<(), StoreError> {
+    let target = target.trim();
+    if let Some(theirs) = locks
+        .iter()
+        .find(|l| l.target == target && l.held_by.is_some() && l.stops(by))
+    {
+        return Err(theirs.refusal("only the one it is held for can release it"));
+    }
+    locks.retain(|l| l.target != target);
+    Ok(())
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +201,8 @@ pub(crate) fn expand_group_members(scene: &Value, group_name: &str) -> BTreeSet<
 /// entities (e.g. `hall.right_of` updating from `old` to `new`) do not violate a lock on `hall`,
 /// and a single-key lock `old.<key>` (other than `name`) allows the rename as long as `<key>`'s
 /// value is unchanged (the lock itself is then migrated to `new.<key>`).
+///
+/// What is held for `by` does not stop them.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_locks(
     locks: &[SceneLock],
@@ -106,12 +212,13 @@ pub(crate) fn check_locks(
     moved: &[MovedEntry],
     rename_pair: Option<(&str, &str)>,
     is_undo: bool,
+    by: &str,
 ) -> Result<(), StoreError> {
     if locks.is_empty() {
         return Ok(());
     }
 
-    for lock in locks {
+    for lock in locks.iter().filter(|l| l.stops(by)) {
         match &lock.key {
             None => {
                 // Whole object, group, or shot lock.
@@ -136,7 +243,7 @@ pub(crate) fn check_locks(
                     } else {
                         format!("cannot change {}", ch.what)
                     };
-                    return Err(StoreError::locked(&lock.target, &lock.why, how));
+                    return Err(lock.refusal(how));
                 }
 
                 for mv in moved {
@@ -146,7 +253,7 @@ pub(crate) fn check_locks(
                         } else {
                             format!("would move '{}' (because {})", mv.name, mv.because)
                         };
-                        return Err(StoreError::locked(&lock.target, &lock.why, how));
+                        return Err(lock.refusal(how));
                     }
                 }
             }
@@ -158,20 +265,14 @@ pub(crate) fn check_locks(
                     && old == lock.entity
                 {
                     if key == "name" {
-                        return Err(StoreError::locked(
-                            &lock.target,
-                            &lock.why,
-                            format!("cannot rename '{old}' while {locked_path} is locked"),
-                        ));
+                        return Err(lock.refusal(format!(
+                            "cannot rename '{old}' while {locked_path} is locked"
+                        )));
                     }
                     let before_val = get_path(before, &locked_path).ok().flatten();
                     let after_val = get_path(after, &format!("{new}.{key}")).ok().flatten();
                     if before_val != after_val {
-                        return Err(StoreError::locked(
-                            &lock.target,
-                            &lock.why,
-                            format!("rename would change {locked_path}"),
-                        ));
+                        return Err(lock.refusal(format!("rename would change {locked_path}")));
                     }
                     // Otherwise key value is preserved and lock migrates to `new.<key>`.
                 } else {
@@ -190,7 +291,7 @@ pub(crate) fn check_locks(
                         } else {
                             format!("cannot change {}", ch.what)
                         };
-                        return Err(StoreError::locked(&lock.target, &lock.why, how));
+                        return Err(lock.refusal(how));
                     }
                 }
 
@@ -205,7 +306,7 @@ pub(crate) fn check_locks(
                         } else {
                             format!("would move '{}' (because {})", mv.name, mv.because)
                         };
-                        return Err(StoreError::locked(&lock.target, &lock.why, how));
+                        return Err(lock.refusal(how));
                     }
                 }
             }
@@ -237,7 +338,7 @@ pub(crate) fn rename_locks(
     updated
 }
 
-fn path_overlaps(changed_path: &str, locked_path: &str) -> bool {
+pub(crate) fn path_overlaps(changed_path: &str, locked_path: &str) -> bool {
     if changed_path == locked_path {
         return true;
     }

@@ -692,6 +692,7 @@ dependencies = [
 name = "rendom-store"
 version = "0.1.0"
 dependencies = [
+ "rendom-files",
  "serde",
  "serde_json",
  "sha2",
