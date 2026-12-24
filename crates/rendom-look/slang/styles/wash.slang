@@ -50,7 +50,7 @@ Laid laid_on(int2 p, Part part, float3 way, float edge_near)
         // the share of the lamp makes the light and the picture beneath only leans it: dark stone can be bare paper
         open = tone * lerp(1.45, 0.95, t.clear) + 0.85 * solid * smoothstep(0.05, 0.28, t.share) + lerp(0.0, 0.6, saturate(1.8 * tone - 0.3)) * glow;
         if (solid <= 0.0) open = 1.75 * tone;
-        spread = lerp(0.34, 0.20, solid) * (1.0 - 0.75 * glow);
+        spread = lerp(0.28, 0.20, solid) * (1.0 - 0.75 * glow);
     }
     float dark = saturate(1.0 - open / max(1.22 - filmValue(LOOK_BARE), 0.2));
     // one stone takes a little more than the next

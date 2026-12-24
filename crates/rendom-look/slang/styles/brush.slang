@@ -83,14 +83,26 @@ static const float2 DISC[16] = {
 // Light and share around a pixel, only from the same thing: takes the noise of few samples away and keeps its edges.
 Tone calm(int2 p, Part part, float reach)
 {
-    // a mirror is seen by single chance rays, so it asks further, along its waves
-    bool plane = part.object != 0 && part.piece == NO_PIECE;
+    if (part.object != 0 && part.piece == NO_PIECE)
+    {
+        // A mirror is seen by single chance rays: a wide bell along its waves.
+        float3 light = float3(0.0);
+        float clear = 0.0, all = 0.0;
+        for (int y = -6; y <= 6; y++)
+            for (int x = -11; x <= 11; x++)
+            {
+                int2 q = p + int2(round(picture.unit * float2(x, y)));
+                if (pictureObject(q) != part.object) continue;
+                float w = exp(-float(x * x) / 60.0 - float(y * y) / 18.0);
+                light += w * pictureLight(q); clear += w * pictureClear(q); all += w;
+            }
+        if (all > 0.0) return { part.share, light / all, clear / all };
+    }
     Tone t = { part.share, part.light, pictureClear(p) };
     float sum = 1.0;
-    for (uint i = 0; i < (plane ? 32 : 16); i++)
+    for (uint i = 0; i < 16; i++)
     {
-        float2 d = i < 16 ? DISC[i] : 1.9 * DISC[i - 16].yx;
-        int2 q = p + int2(round((plane ? d * float2(1.5, 0.7) : d) * reach * picture.unit));
+        int2 q = p + int2(round(DISC[i] * reach * picture.unit));
         Part other = picturePart(q, 0);
         // a flying stone has the light of its own faces only
         if (other.object != part.object || (part.away > 0.5 && other.row != part.row)) continue;
