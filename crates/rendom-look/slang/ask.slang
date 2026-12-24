@@ -8,6 +8,8 @@ StructuredBuffer<Spot> spots;
 RWStructuredBuffer<Ray> asked;
 RWStructuredBuffer<Pick> picks;
 
+static const uint LAMP_GROUPS = 32;
+
 // How much a lamp may give here, roughly; never 0 where it gives something.
 float guess(Lamp l, float3 p, float3 n)
 {
@@ -119,17 +121,27 @@ void main(uint3 id : SV_DispatchThreadID)
     {
         // one lamp of all, chosen by what it may give here
         float sum = 0.0;
-        for (uint i = 0; i < frame.lamps; i++) sum += guess(lamps[i], h.place, h.normal);
-        float left = even_here(id.xy, PAIR_CHOICE).x * sum, own = 0.0;
-        uint which = NONE;
-        for (uint i = 0; i < frame.lamps && sum > 0.0; i++)
+        // The sum before every group is kept, so the choice looks into one group only.
+        float before[LAMP_GROUPS];
+        uint group = max((frame.lamps + LAMP_GROUPS - 1) / LAMP_GROUPS, 1);
+        for (uint i = 0; i < frame.lamps; i++)
+        {
+            if (i % group == 0) before[i / group] = sum;
+            sum += guess(lamps[i], h.place, h.normal);
+        }
+        if (sum <= 0.0) return;
+        float wanted = even_here(id.xy, PAIR_CHOICE).x * sum, own = 0.0;
+        uint which = NONE, start = 0;
+        for (uint g = 0; g * group < frame.lamps && before[g] <= wanted && before[g] < sum; g++) start = g;
+        float passed = before[start];
+        for (uint i = start * group; i < frame.lamps; i++)
         {
             float g = guess(lamps[i], h.place, h.normal);
             if (g <= 0.0) continue;
             which = i;
             own = g;
-            left -= g;
-            if (left < 0.0) break;
+            passed += g;
+            if (passed > wanted) break;
         }
         if (which == NONE) return;
         Lamp l = lamps[which];

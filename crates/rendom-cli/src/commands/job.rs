@@ -76,12 +76,12 @@ const JOB_STATUS_ERRORS: &[ErrorDoc] = &[
 
 pub const COMMANDS: &[Command] = &[Command {
     path: &["job", "status"],
-    topic: "jobs",
+    topic: "rendering",
     summary: "Read-only progress, throughput, ETA, active workers, and failed-frame report for a render job.",
     usage: "rendom job status [--job DIR] [--out DIR] [--scene FILE] [--json]",
     args: JOB_STATUS_ARGS,
     example: Example {
-        command: "rendom job status --out out/final",
+        command: "rendom job status --out out/draft",
         needs_gpu: false,
         expect: "JSON envelope with ok=true, data.state, data.progress (done/open/in_flight/failed, frames_per_hour, time_left_secs), and data.failed_frames.",
     },

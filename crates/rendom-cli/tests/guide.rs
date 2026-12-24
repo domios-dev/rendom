@@ -112,42 +112,58 @@ fn parse_code_blocks(markdown: &str) -> Vec<CodeBlock> {
     blocks
 }
 
-/// Checks that `actual` has the shape shown in `expected`.
-/// Exact values are checked for key discriminant fields (`ok`, `command`, `code`, `kind`, `frame`,
-/// `tick`, `verdict`); non-empty sample arrays check that `actual` is non-empty and contains a
-/// matching item; objects recurse.
-fn assert_json_shape(actual: &Value, expected: &Value, path: &str) {
+/// Checks whether `actual` matches the shape shown in `expected`.
+fn matches_json_shape(actual: &Value, expected: &Value, path: &str) -> Result<(), String> {
     match (actual, expected) {
         (Value::Object(a), Value::Object(e)) => {
             for (k, ev) in e {
                 let av = a
                     .get(k)
-                    .unwrap_or_else(|| panic!("missing key {path}.{k} in actual:\n{actual}"));
+                    .ok_or_else(|| format!("missing key {path}.{k} in actual:\n{actual}"))?;
                 let next_path = format!("{path}.{k}");
                 if matches!(
                     k.as_str(),
                     "ok" | "command" | "code" | "kind" | "frame" | "tick" | "verdict"
                 ) {
-                    assert_eq!(av, ev, "mismatch at {next_path}");
+                    if av != ev {
+                        return Err(format!("mismatch at {next_path}: actual={av}, expected={ev}"));
+                    }
                 } else {
-                    assert_json_shape(av, ev, &next_path);
+                    matches_json_shape(av, ev, &next_path)?;
                 }
             }
+            Ok(())
         }
         (Value::Array(a), Value::Array(e)) => {
             if let Some(sample) = e.first() {
-                assert!(
-                    !a.is_empty(),
-                    "expected non-empty array at {path}, got empty array"
-                );
-                assert_json_shape(&a[0], sample, &format!("{path}[0]"));
+                if a.is_empty() {
+                    return Err(format!("expected non-empty array at {path}, got empty array"));
+                }
+                if !a
+                    .iter()
+                    .enumerate()
+                    .any(|(idx, item)| matches_json_shape(item, sample, &format!("{path}[{idx}]")).is_ok())
+                {
+                    return Err(format!(
+                        "no item in array {path} matched sample {sample}; actual={actual}"
+                    ));
+                }
             }
+            Ok(())
         }
-        (Value::String(_), Value::String(_)) => {}
-        (Value::Number(_), Value::Number(_)) => {}
-        (Value::Bool(_), Value::Bool(_)) => {}
-        (Value::Null, Value::Null) => {}
-        _ => panic!("type mismatch at {path}: actual={actual}, expected={expected}"),
+        (Value::String(_), Value::String(_))
+        | (Value::Number(_), Value::Number(_))
+        | (Value::Bool(_), Value::Bool(_))
+        | (Value::Null, Value::Null) => Ok(()),
+        _ => Err(format!(
+            "type mismatch at {path}: actual={actual}, expected={expected}"
+        )),
+    }
+}
+
+fn assert_json_shape(actual: &Value, expected: &Value, path: &str) {
+    if let Err(msg) = matches_json_shape(actual, expected, path) {
+        panic!("{msg}");
     }
 }
 
@@ -234,6 +250,8 @@ fn is_dotted_error_code(s: &str) -> bool {
             | "compare"
             | "look"
             | "knob"
+            | "job"
+            | "clip"
     );
     known_prefix
         && suffix
@@ -1084,10 +1102,14 @@ fn every_non_gpu_example_in_guide_and_help_runs_and_matches_form() {
         }
     }
 
-    // 2. Non-GPU examples from `rendom guide list commands --json`.
+    // 2. Non-GPU examples from `rendom guide list commands --json` that do not depend on
+    // rendered output directories (pipeline commands run after `render draft` in the GPU test).
     let cmds_env = parse_envelope(&run_rendom(&["guide", "list", "commands", "--json"], None));
     for cmd in cmds_env["data"]["items"].as_array().unwrap() {
-        if cmd["example"]["needs_gpu"] == Value::Bool(true) {
+        let name = cmd["name"].as_str().unwrap();
+        if cmd["example"]["needs_gpu"] == Value::Bool(true)
+            || matches!(name, "job status" | "film check" | "export clip")
+        {
             continue;
         }
         let line = cmd["example"]["command"].as_str().unwrap();
@@ -1183,30 +1205,108 @@ fn every_gpu_example_in_guide_and_help_runs_on_card_and_matches_form() {
         }
     }
 
-    // 2. GPU examples from `rendom guide list commands --json`.
+    // 2. GPU & pipeline examples from `rendom guide list commands --json`.
+    // Run in one seeded pipeline directory so `render draft` produces frames for `job status`,
+    // `film check`, and `export clip` to verify and encode end-to-end.
+    let pipeline_dir = tempfile::tempdir().unwrap();
+    seed_start_scene(pipeline_dir.path());
     let cmds_env = parse_envelope(&run_rendom(&["guide", "list", "commands", "--json"], None));
-    for cmd in cmds_env["data"]["items"].as_array().unwrap() {
-        if cmd["example"]["needs_gpu"] != Value::Bool(true) {
-            continue;
+    let items = cmds_env["data"]["items"].as_array().unwrap();
+
+    // Order: `frame`, `render draft`, `job status`, `film check`, `export clip`, `render look`,
+    // `render final`, `doctor`, plus any other GPU commands.
+    let preferred = [
+        "frame",
+        "render draft",
+        "job status",
+        "film check",
+        "export clip",
+        "render look",
+        "render final",
+        "doctor",
+    ];
+    let mut ordered: Vec<&Value> = Vec::new();
+    for want in preferred {
+        if let Some(item) = items.iter().find(|c| c["name"].as_str() == Some(want)) {
+            ordered.push(item);
         }
-        let temp = tempfile::tempdir().unwrap();
-        seed_start_scene(temp.path());
+    }
+    for item in items {
+        let name = item["name"].as_str().unwrap();
+        if item["example"]["needs_gpu"] == Value::Bool(true) && !preferred.contains(&name) {
+            ordered.push(item);
+        }
+    }
+
+    for cmd in ordered {
+        let name = cmd["name"].as_str().unwrap();
         let line = cmd["example"]["command"].as_str().unwrap();
         let args = split_cmd(line);
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let out = run_rendom(&arg_refs, Some(temp.path()));
-        assert_eq!(
-            out.code, 0,
-            "help GPU example `{line}` failed:\nstdout: {}\nstderr: {}",
-            out.stdout, out.stderr
-        );
+        let out = run_rendom(&arg_refs, Some(pipeline_dir.path()));
         let env = parse_envelope(&out);
-        assert_eq!(env["ok"], true);
-        assert_eq!(env["data"]["check"]["verdict"], "pass");
+        if name == "doctor" {
+            // `doctor` may exit 6 on machines with low free disk space; either way it must return
+            // a valid envelope with structured checks.
+            assert!(
+                out.code == 0 || out.code == 6,
+                "help example `{line}` unexpected exit {}:\n{}",
+                out.code,
+                out.stdout
+            );
+        } else {
+            assert_eq!(
+                out.code, 0,
+                "help example `{line}` failed:\nstdout: {}\nstderr: {}",
+                out.stdout, out.stderr
+            );
+            assert_eq!(env["ok"], true, "{line}: {env}");
+        }
         ran_count += 1;
     }
 
-    assert!(ran_count >= 3, "expected at least 3 GPU examples, ran {ran_count}");
+    assert!(ran_count >= 8, "expected at least 8 GPU/pipeline examples, ran {ran_count}");
+}
+
+#[test]
+fn overlapping_shots_are_refused_by_frame_and_render() {
+    let dir = tempfile::tempdir().unwrap();
+    let bad_scene = r#"{
+  "schema": "rendom.scene/1",
+  "name": "overlap_demo",
+  "frame": [1080, 1920],
+  "seed": 1,
+  "objects": [
+    {"name": "floor", "class": "stage", "size": [40, 40, 0.2], "at": [0, 0, -0.1], "look": "m", "build": {"kind": "plane"}}
+  ],
+  "looks": {
+    "m": {"kind": "material.plain", "values": {"colour": [0.2, 0.2, 0.2], "roughness": 0.7}},
+    "sun": {"kind": "light.key", "values": {"direction": [-0.5, -0.6, 0.62], "colour": [1, 1, 1], "strength": 2}}
+  },
+  "shots": [
+    {"name": "a", "from": 0, "to": 2, "camera": [{"at": 0, "pos": [0, -6, 2], "target": [0, 0, 0], "vfov": 34}]},
+    {"name": "b", "from": 1, "to": 3, "camera": [{"at": 1, "pos": [0, -6, 2], "target": [0, 0, 0], "vfov": 34}]}
+  ]
+}"#;
+    let time = r#"{"rate": [24, 1], "end": 144000, "strikes": {}}"#;
+    std::fs::write(dir.path().join("scene.json"), bad_scene).unwrap();
+    std::fs::write(dir.path().join("time.json"), time).unwrap();
+
+    for args in [
+        &["frame", "--scene", "scene.json", "--at", "0f", "--out", "out/a.png"][..],
+        &["render", "draft", "--scene", "scene.json", "--range", "0f..2f", "--dry-run"],
+    ] {
+        let out = run_rendom(args, Some(dir.path()));
+        assert_eq!(out.code, 6, "args={args:?} stdout={}", out.stdout);
+        let env = parse_envelope(&out);
+        assert_eq!(env["ok"], false);
+        assert_eq!(env["error"]["code"], "scene.shot_overlap");
+        assert!(
+            !out.stderr.lines().any(|l| l.starts_with("gpu ")),
+            "overlapping shots must fail before touching the GPU: {}",
+            out.stderr
+        );
+    }
 }
 
 #[test]

@@ -4,6 +4,7 @@
 #[path = "stage/mod.rs"]
 mod stage;
 
+use rendom_image::{ColorSpace, Extent2D, Image, PixelFormat};
 use rendom_output::{PngWriteOptions, write_png};
 use rendom_render::Quality;
 use stage::{Any, Player, card, load};
@@ -19,6 +20,7 @@ const HELP: &str = "stills SCENE [options]
   --frames N      so many frames, one file each (1)
   --set L.V=N     another value of a look, as often as you like: fog.dense=0.1, moon.colour=1,0.8,0.5
   --watch         draw again whenever the scene file changes
+  --share         also write the share of light at what is seen, as share_NAME.png
   --times         time of each pass; with --repeat N the median of N frames
   --repeat N      draw the same frame N times
   --values        print all kinds of looks and their values
@@ -33,6 +35,7 @@ struct Args {
     frames: u32,
     set: Vec<String>,
     watch: bool,
+    share: bool,
     times: bool,
     repeat: u32,
     out: PathBuf,
@@ -60,6 +63,7 @@ fn args() -> Any<Args> {
         frames: 1,
         set: vec![],
         watch: false,
+        share: false,
         times: false,
         repeat: 1,
         out: "out/look".into(),
@@ -82,6 +86,7 @@ fn args() -> Any<Args> {
             "--repeat" => a.repeat = next()?.parse()?,
             "--set" => a.set.push(next()?),
             "--watch" => a.watch = true,
+            "--share" => a.share = true,
             "--times" => a.times = true,
             "--out" => a.out = next()?.into(),
             "--name" => a.name = next()?,
@@ -125,6 +130,21 @@ fn run(a: &Args) -> Any<()> {
                         &picture.image()?,
                         PngWriteOptions::default(),
                     )?;
+                    if a.share {
+                        let grey = picture.share.iter().map(|v| (v * 255.0 + 0.5) as u8);
+                        let size = Extent2D::new(a.size[0], a.size[1])?;
+                        let image = Image::from_u8(
+                            size,
+                            PixelFormat::R8,
+                            ColorSpace::Data,
+                            grey.collect(),
+                        )?;
+                        write_png(
+                            &a.out.join(format!("share_{name}")),
+                            &image,
+                            PngWriteOptions::default(),
+                        )?;
+                    }
                     eprintln!(
                         "{name}: card {:.0} ms, {:.0} ms since the start",
                         picture.report.gpu_ms,
@@ -138,8 +158,13 @@ fn run(a: &Args) -> Any<()> {
                 println!(
                     "| Pass | ms per frame, median | 95 % | ms per sample |\n|---|---|---|---|"
                 );
-                for (i, pass) in reports[0].passes.iter().enumerate() {
-                    let [m, high] = median(reports.iter().map(|r| r.passes[i].ms).collect());
+                // The first frame also places what it holds, so passes are met by name.
+                for pass in &reports[0].passes {
+                    let time = |r: &rendom_graph::Report| {
+                        let found = r.passes.iter().find(|p| p.name == pass.name);
+                        found.map_or(0.0, |p| p.ms)
+                    };
+                    let [m, high] = median(reports.iter().map(time).collect());
                     println!(
                         "| {} | {m:.2} | {high:.2} | {:.3} |",
                         pass.name,

@@ -3,6 +3,7 @@
 RWStructuredBuffer<Ray> rays;
 RWStructuredBuffer<Path> paths;
 RWStructuredBuffer<float3> light;
+RWStructuredBuffer<float> share;
 
 // A place around the middle of the pixel, near ones more often: soft edges, and no steps on bright ones.
 float tent(float u) { return u < 0.5 ? sqrt(2.0 * u) - 1.0 : 1.0 - sqrt(2.0 - 2.0 * u); }
@@ -20,4 +21,5 @@ void main(uint3 id : SV_DispatchThreadID)
     rays[at] = { frame.eye + lens, FARTHEST, normalize(way * frame.focus - lens), 0.0 };
     paths[at] = { float3(1.0), 0.0, float3(1.0), 0.0 };
     light[at] = float3(0.0);
+    share[at] = 0.0;
 }

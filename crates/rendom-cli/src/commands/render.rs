@@ -184,7 +184,7 @@ pub const COMMANDS: &[Command] = &[
         usage: "rendom render draft --scene FILE [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
-            command: "rendom render draft --scene tests/fixtures/first/scene.json --range 0f..8f --out out/draft",
+            command: "rendom render draft --scene scene.json --range 0f..2f --out out/draft",
             needs_gpu: true,
             expect: "JSON envelope with ok=true, data.progress, data.plan, data.gpu_idle_share, and next commands.",
         },
@@ -200,7 +200,7 @@ pub const COMMANDS: &[Command] = &[
         usage: "rendom render look --scene FILE [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
-            command: "rendom render look --scene tests/fixtures/first/scene.json --range 20f..25f --out out/look",
+            command: "rendom render look --scene scene.json --range 0f..1f --out out/look",
             needs_gpu: true,
             expect: "JSON envelope with ok=true, data.progress, data.plan, data.gpu_idle_share, and next commands.",
         },
@@ -216,7 +216,7 @@ pub const COMMANDS: &[Command] = &[
         usage: "rendom render final --scene FILE [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
-            command: "rendom render final --scene tests/fixtures/first/scene.json --range 0f..48f --out out/final",
+            command: "rendom render final --scene scene.json --range 0f..2f --out out/final",
             needs_gpu: true,
             expect: "JSON envelope with ok=true, data.progress, data.plan, data.gpu_idle_share, and next commands.",
         },
@@ -372,6 +372,9 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
     let scene = Scene::load_file(&asked.scene)?;
     let loaded_time = load_time(Some(&asked.scene), asked.time.as_deref(), usage)?;
     let time = &loaded_time.time;
+    if let Some(err) = Error::all(scene.check_time(time)) {
+        return Err(err);
+    }
     let quality = Quality::named(quality_name)?;
     if let Some(err) = Error::all(quality.check(&scene)) {
         return Err(err);
