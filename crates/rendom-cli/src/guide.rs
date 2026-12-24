@@ -45,6 +45,11 @@ pub const TOPICS: &[Topic] = &[
         markdown: include_str!("../../../docs/guide/places.md"),
     },
     Topic {
+        name: "parts",
+        summary: "Relations instead of numbers, one thing used many times, rows and rings, made tables",
+        markdown: include_str!("../../../docs/guide/parts.md"),
+    },
+    Topic {
         name: "camera",
         summary: "Shots, camera keyframes, lens, shift, easing, framing",
         markdown: include_str!("../../../docs/guide/camera.md"),

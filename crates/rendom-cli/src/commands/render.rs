@@ -23,7 +23,7 @@ use rendom_output::{
     PngCompression, PngWriteOptions, cleanup_temp_files, write_atomically,
 };
 use rendom_render::{FileFormat, Film, FrameInputs, Quality, Renderer, Started, for_file};
-use rendom_scene::Scene;
+use crate::load::{self, Loaded};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
@@ -122,6 +122,21 @@ const RENDER_ARGS: &[Arg] = &[
 ];
 
 const RENDER_ERRORS: &[ErrorDoc] = &[
+    ErrorDoc {
+        code: "table.stale",
+        failure: Failure::Refused,
+        when: "Script, parameters or size of an object have changed since its table was made; the answer names the command.",
+    },
+    ErrorDoc {
+        code: "place.twice",
+        failure: Failure::Refused,
+        when: "Two keys fix one direction of an object; layout errors name file and line.",
+    },
+    ErrorDoc {
+        code: "part.box",
+        failure: Failure::Refused,
+        when: "The members of a part do not fill the size that the object gives.",
+    },
     ErrorDoc {
         code: "cli.usage",
         failure: Failure::Usage,
@@ -369,14 +384,16 @@ enum WriteOutcome {
 
 fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec<String>), Error> {
     let wall_start = Instant::now();
-    let scene = Scene::load_file(&asked.scene)?;
-    let loaded_time = load_time(Some(&asked.scene), asked.time.as_deref(), usage)?;
+    let read_time = || load_time(Some(&asked.scene), asked.time.as_deref(), usage);
+    let loaded = load::scene(&asked.scene, || Ok(read_time()?.time.strikes))?;
+    let scene = &loaded.scene;
+    let loaded_time = read_time()?;
     let time = &loaded_time.time;
     if let Some(err) = Error::all(scene.check_time(time)) {
         return Err(err);
     }
     let quality = Quality::named(quality_name)?;
-    if let Some(err) = Error::all(quality.check(&scene)) {
+    if let Some(err) = Error::all(quality.check(scene)) {
         return Err(err);
     }
 
@@ -389,6 +406,7 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
     if asked.dry_run {
         return dry_run_answer(
             asked,
+            &loaded,
             quality_name,
             &quality,
             &loaded_time,
@@ -428,7 +446,7 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
 
     let folder = asked.scene.parent().unwrap_or(Path::new("."));
     let film = Film {
-        scene: &scene,
+        scene,
         time,
         folder,
     };
@@ -440,7 +458,7 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
     for frame in start_frame..end_frame {
         let identity = FrameInputs {
             frame,
-            scene: &scene,
+            scene,
             time,
             shaders: &shaders,
             quality: &quality,
@@ -490,7 +508,7 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         );
         log("cli", &message);
         let next = next_commands(asked, quality_name, start_frame, end_frame);
-        let data = json!({
+        let mut data = json!({
             "dry_run": false,
             "scene": shown(&asked.scene),
             "time": shown(&loaded_time.path),
@@ -518,6 +536,7 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
             "passes": [],
             "card": {"name": card_info.name, "driver": card_info.driver},
         });
+        loaded.tell(&mut data);
         return Ok((data, next));
     }
 
@@ -849,7 +868,7 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
     log("cli", &status_message);
 
     let next = next_commands(asked, quality_name, start_frame, end_frame);
-    let data = json!({
+    let mut data = json!({
         "dry_run": false,
         "scene": shown(&asked.scene),
         "time": shown(&loaded_time.path),
@@ -878,6 +897,7 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         "passes": passes,
         "card": {"name": card_info.name, "driver": card_info.driver},
     });
+    loaded.tell(&mut data);
     Ok((data, next))
 }
 
@@ -1031,6 +1051,7 @@ fn verify_existing_frame(out_dir: &Path, frame: u32, format: FileFormat) -> Outp
 /// any directories, files, or caches.
 fn dry_run_answer(
     asked: &Asked,
+    loaded: &Loaded,
     quality_name: &str,
     quality: &Quality,
     loaded_time: &crate::commands::LoadedTime,
@@ -1046,7 +1067,7 @@ fn dry_run_answer(
         }
     }
     let resume_cmd = resume_command_line(asked, quality_name, start_frame, end_frame);
-    let data = json!({
+    let mut data = json!({
         "dry_run": true,
         "scene": shown(&asked.scene),
         "time": shown(&loaded_time.path),
@@ -1064,6 +1085,7 @@ fn dry_run_answer(
         "samples": quality.samples,
         "format": format_extension(quality.file),
     });
+    loaded.tell(&mut data);
     Ok((data, vec![resume_cmd]))
 }
 

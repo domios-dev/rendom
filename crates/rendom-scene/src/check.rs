@@ -38,7 +38,7 @@ pub fn path_fault(path: &str) -> Option<&'static str> {
 
 /// How a file is really spelled, if that differs from `path`. Windows opens it all the same,
 /// other systems do not. `None` also if there is no such file: whoever reads it will say so.
-pub(crate) fn other_spelling(folder: &Path, path: &str) -> Option<String> {
+pub fn other_spelling(folder: &Path, path: &str) -> Option<String> {
     let mut at = folder.to_path_buf();
     let mut real = Vec::new();
     for part in path.split('/') {

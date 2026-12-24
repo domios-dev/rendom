@@ -12,8 +12,8 @@ use crate::{entries, name_of, refused, unknown};
 use rendom_core::random::of_element;
 use rendom_core::{Column, Digest, Error, Failure, Table, Tick, When};
 use rendom_scene::{
-    Build, CameraKey, Object, Scene, Shot, TABLE_BIN_SCHEMA, TableFile, TableMaker, path_fault,
-    read_table_ref,
+    Build, CameraKey, Object, Scene, Shot, TABLE_BIN_SCHEMA, TableFile, TableMaker, other_spelling,
+    path_fault, read_table_ref,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -120,6 +120,9 @@ impl Unfolded {
 
     fn file_in(&self, rel: &str) -> Result<Vec<u8>, String> {
         let folder = self.folder().map_err(|error| error.message)?;
+        if let Some(real) = other_spelling(folder, rel) {
+            return Err(format!("on the disk it is spelled \"{real}\""));
+        }
         std::fs::read(folder.join(rel)).map_err(|error| error.to_string())
     }
 
@@ -315,6 +318,26 @@ impl Unfolded {
             changed.push(format!("the script \"{}\" has changed", maker.script));
         }
         format!("is out of date: {}", changed.join(", "))
+    }
+
+    /// The file that holds the table of each object, for those that have one, and whether a script
+    /// makes it.
+    pub fn table_files(&self) -> Result<BTreeMap<String, (String, bool)>, Error> {
+        let mut files = BTreeMap::new();
+        for (name, wanted) in self.wanted()? {
+            if let Some((file, _)) = self.listed(&wanted.key)? {
+                files.insert(name, (file.to_owned(), true));
+            }
+        }
+        for object in entries(&self.scene, "objects") {
+            let file = object
+                .get("build")
+                .and_then(|build| build.pointer("/table/file"));
+            if let Some(file) = file.and_then(Value::as_str) {
+                files.insert(name_of(object).to_owned(), (file.to_owned(), false));
+            }
+        }
+        Ok(files)
     }
 
     /// All table files of the scene, by the names of their objects. All mistakes come at once.

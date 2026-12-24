@@ -13,7 +13,6 @@ use rendom_output::{
     PngCompression, PngWriteOptions,
 };
 use rendom_render::{FileFormat, Film, Quality, Renderer, for_file};
-use rendom_scene::Scene;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -97,16 +96,14 @@ fn log(who: &str, what: String) {
 
 fn draw(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
     let start = Instant::now();
-    let scene = Scene::load_file(&asked.scene)?;
+    let read_time = || FilmTime::read(&shown(&asked.time), &text(&asked.time)?);
+    let loaded = crate::load::scene(&asked.scene, || Ok(read_time()?.strikes))?;
+    let scene = &loaded.scene;
     log(
         "scene",
-        format!(
-            "read {}: {} objects",
-            shown(&asked.scene),
-            scene.objects.len()
-        ),
+        format!("read {}: {}", shown(&asked.scene), loaded.words()),
     );
-    let time = FilmTime::read(&shown(&asked.time), &text(&asked.time)?)?;
+    let time = read_time()?;
     if let Some(err) = Error::all(scene.check_time(&time)) {
         return Err(err);
     }
@@ -132,7 +129,7 @@ fn draw(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
     log("gpu", format!("{}, driver {}", info.name, info.driver));
     let folder = asked.scene.parent().unwrap_or(Path::new("."));
     let film = Film {
-        scene: &scene,
+        scene,
         time: &time,
         folder,
     };
@@ -220,6 +217,7 @@ fn draw(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
         "card": {"name": info.name, "driver": info.driver},
         "check": check,
     });
+    loaded.tell(&mut data);
     if let Some(linear_path) = &linear {
         data["linear"] = json!(shown(linear_path));
     }

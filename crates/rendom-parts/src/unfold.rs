@@ -14,7 +14,7 @@ use rendom_layout::{
 };
 use rendom_scene::Build;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Most copies of one repeat. More things than this are pieces of one object.
@@ -61,7 +61,61 @@ pub struct Unfolded {
     /// Where scripts and tables lie.
     pub(crate) folder: Option<PathBuf>,
     lines: BTreeMap<String, u32>,
+    /// The line on which each text in quotes stands first, for names that nothing has.
+    quoted: BTreeMap<String, u32>,
     wholes: Vec<Whole>,
+}
+
+/// What a written scene was made of.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counts {
+    /// Uses of parts; each copy of a repeat counts.
+    pub parts: usize,
+    /// Objects that repeat.
+    pub repeats: usize,
+    /// Table files.
+    pub tables: usize,
+}
+
+/// Does the text of a scene need a solver: relations, parts, repeats, camera wishes or tables that
+/// scripts make? Otherwise it is a plain scene, which `rendom_scene::Scene` reads.
+pub fn is_written(scene: &Value) -> bool {
+    let has = |entry: &Entry, keys: &[&str]| keys.iter().any(|key| entry.contains_key(*key));
+    let object = |entry: &Entry| {
+        let texts = |value: &Value| {
+            value
+                .as_array()
+                .is_some_and(|v| v.iter().any(Value::is_string))
+        };
+        has(entry, &PLACE[1..])
+            || has(entry, &["part", "with", "repeat", "land", "hangs", "into"])
+            || entry.get("size").is_some_and(texts)
+            || entry
+                .get("at")
+                .and_then(Value::as_array)
+                .is_some_and(|at| at.len() == 2)
+            || entry
+                .get("build")
+                .is_some_and(|b| b.pointer("/table/made_by").is_some())
+    };
+    let wish = |camera: &Value| {
+        let keys = camera.as_object();
+        keys.is_some_and(|keys| has(keys, &["want", "eye_z", "round"]))
+    };
+    let shot = |entry: &Entry| {
+        entry.contains_key("show")
+            || match entry.get("camera") {
+                Some(Value::Array(keys)) => keys.iter().any(wish),
+                Some(Value::Object(_)) => true,
+                _ => false,
+            }
+    };
+    scene
+        .as_object()
+        .is_some_and(|root| has(root, &["parts", "tables", "clock"]))
+        || entries(scene, "objects").any(object)
+        || entries(scene, "groups").any(|group| has(group, &["centre_x", "lift"]))
+        || entries(scene, "shots").any(shot)
 }
 
 /// Reads a scene text and unfolds it. A text without parts and repeats comes through unchanged.
@@ -75,7 +129,9 @@ pub fn unfold(file: &str, text: &str) -> Result<Unfolded, Error> {
         )
         .at(file, error.line() as u32)
     })?;
-    Work::new(file, lines_of_names(text)).run(&scene)
+    let mut unfolded = Work::new(file, lines_of_names(text)).run(&scene)?;
+    unfolded.quoted = lines_of_texts(text);
+    Ok(unfolded)
 }
 
 /// The same for a scene that is already read, such as one from the store.
@@ -98,7 +154,61 @@ fn lines_of_names(text: &str) -> BTreeMap<String, u32> {
     lines
 }
 
+/// The line of each text in quotes; of `"lawn+0.3"` also that of `lawn`.
+fn lines_of_texts(text: &str) -> BTreeMap<String, u32> {
+    let mut lines = BTreeMap::new();
+    for (i, line) in text.lines().enumerate() {
+        for quoted in line.split('"').skip(1).step_by(2) {
+            let name = quoted.split(['+', '-']).next().unwrap_or_default();
+            for text in [quoted, name.trim()] {
+                lines.entry(text.to_owned()).or_insert(i as u32 + 1);
+            }
+        }
+    }
+    lines
+}
+
 impl Unfolded {
+    /// What the scene was made of.
+    pub fn counts(&self) -> Result<Counts, Error> {
+        let origins = self.made.values().filter(|origin| origin.part.is_some());
+        let parts: BTreeSet<_> = origins
+            .map(|origin| (&origin.object, origin.copy))
+            .collect();
+        let copies = self.made.values().filter(|origin| origin.copy == Some(1));
+        let repeats: BTreeSet<_> = copies.map(|origin| &origin.object).collect();
+        let files = self.table_files()?;
+        let tables: BTreeSet<_> = files.values().map(|(file, _)| file).collect();
+        Ok(Counts {
+            parts: parts.len(),
+            repeats: repeats.len(),
+            tables: tables.len(),
+        })
+    }
+
+    /// Gives an error of the solver or the check, and those inside it, the line of the text it
+    /// speaks about: that of the unknown name, else that of the first thing it names.
+    fn placed(&self, mut error: Error) -> Error {
+        let more = std::mem::take(&mut error.more);
+        if error.place.is_none() {
+            let word = |c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '/'));
+            let line = match error.code.as_str() {
+                "scene.unknown_name" => {
+                    let name = error.message.split('"').nth(1).unwrap_or_default();
+                    self.quoted.get(name)
+                }
+                _ => error.message.split(word).find_map(|name| {
+                    let object = self.made.get(name).map_or(name, |origin| &origin.object);
+                    self.lines.get(object)
+                }),
+            };
+            let line = line.copied().unwrap_or(1);
+            error = error.at(&self.file, line);
+        }
+        error.more = more.into_iter().map(|error| self.placed(error)).collect();
+        error
+    }
+
     /// Tells the folder of the film. A scene with table files cannot be solved without it.
     pub fn in_folder(mut self, folder: impl AsRef<Path>) -> Self {
         self.folder = Some(folder.as_ref().to_owned());
@@ -154,7 +264,7 @@ impl Unfolded {
 
     /// Solves all places, sizes and cameras.
     pub fn solve(&self, strikes: &Strikes) -> Result<SolvedLayout, Error> {
-        rendom_layout::solve(&self.layout()?, strikes)
+        rendom_layout::solve(&self.layout()?, strikes).map_err(|error| self.placed(error))
     }
 
     /// The check of the layout, and in the same way the class and size of each use as a whole,
@@ -197,6 +307,14 @@ impl Unfolded {
         // Two scales are already said of the members.
         let own = |e: &Error| e.code.starts_with("size.") && e.code != "size.scale_twice";
         report.errors.extend(sizes.filter(own));
+        let placed = |errors: &mut Vec<Error>| {
+            *errors = std::mem::take(errors)
+                .into_iter()
+                .map(|e| self.placed(e))
+                .collect();
+        };
+        placed(&mut report.errors);
+        placed(&mut report.warnings);
         report
     }
 
@@ -331,6 +449,7 @@ impl Work {
             file: self.file.clone(),
             folder: None,
             lines: self.lines.clone(),
+            quoted: BTreeMap::new(),
             wholes: Vec::new(),
         };
         let mut objects = Vec::new();
