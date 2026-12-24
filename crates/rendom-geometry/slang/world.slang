@@ -31,7 +31,8 @@ struct WorldParams
     uint rays;
     float pixel;         // size of a pixel one metre away
     uint seen;           // the bit of these rays: 1 camera, 2 mirror, 4 shadow
-    uint3 unused;
+    uint each;           // rays of one pixel in a list for shadow
+    uint2 unused;
 };
 [[vk::push_constant]] ConstantBuffer<WorldParams> params;
 

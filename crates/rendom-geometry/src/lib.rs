@@ -31,7 +31,7 @@
 //! - **New rays** from a hit start at `leaveHit` (`import start;` from [`SLANG_FOLDER`]).
 //! - **Seen.** An object may be met by the camera's rays only or by a mirror's only ([`Seen`]); shadow rays never meet
 //!   what only a mirror shows.
-//! - **Shadows** ([`Now::shadow`]) take any list of rays and know neither pixels nor lights.
+//! - **Shadows** ([`Now::shadow`]) take any list of rays and know no lights.
 //! - A ray that starts inside a stone or a field finds the way out. The normal always points out of the solid.
 mod geometry;
 mod layers;

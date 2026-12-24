@@ -23,7 +23,6 @@ pub const EVERYWHERE: [Vec3; 2] = [[-1e5; 3], [1e5; 3]];
 /// The buffer a film's field may read, by the module `names` of the renderer.
 pub(crate) const VALUES: &str = "film_values";
 /// The length of a row of shadow rays: the card takes at most 65,535 groups in one direction.
-const SHADOW_ROW: u32 = 4096;
 
 /// The time of one sample.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -112,7 +111,8 @@ struct WorldParams {
     rays: u32,
     pixel: f32,
     seen: u32,
-    unused: [u32; 3],
+    each: u32,
+    unused: [u32; 2],
 }
 
 /// Everything rays can meet, on the card.
@@ -691,14 +691,18 @@ impl Now {
             .threads(threads);
     }
 
-    /// Answers a list of `count` [`Ray`]s with one `u32` each: 1 the way is free, 0 it is not.
+    /// Answers a list of [`Ray`]s with one `u32` each: 1 the way is free, 0 it is not.
     /// A ray of length 0 gets 1.
+    ///
+    /// The list has `each` rays for every pixel of a picture of this `size`, those of one pixel
+    /// together. That decides only in which order the card works, never an answer; any other list
+    /// is a picture of one row with one ray for each pixel.
     #[track_caller]
-    pub fn shadow(&self, g: &mut Graph, rays: BufferId, free: BufferId, count: u32) {
-        let row = SHADOW_ROW.min(count);
-        let threads = [row, count.div_ceil(SHADOW_ROW), 1];
+    pub fn shadow(&self, g: &mut Graph, rays: BufferId, free: BufferId, size: [u32; 2], each: u32) {
+        let threads = [size[0], size[1] * each, 1];
+        let count = size[0] * size[1] * each;
         let kernel = self.kernels.shadow.clone();
-        self.ask(g, "shadow", &kernel, rays, [row, threads[1]], count, SHADOW)
+        self.ask(g, "shadow", &kernel, rays, size, count, SHADOW)
             .write("free", free)
             .threads(threads);
     }
@@ -730,7 +734,8 @@ impl Now {
             rays: count,
             pixel: moment.pixel,
             seen,
-            unused: [0; 3],
+            each: count / (size[0] * size[1]).max(1),
+            unused: [0; 2],
         };
         let pass = g.pass(name, kernel);
         let pass = match moment.values {
