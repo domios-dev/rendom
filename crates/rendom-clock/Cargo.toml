@@ -1,0 +1,10 @@
+[package]
+name = "rendom-clock"
+description = "The film clock: lines, words, strikes and retakes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]

@@ -7,6 +7,10 @@ name = "rendom-check"
 version = "0.1.0"
 
 [[package]]
+name = "rendom-clock"
+version = "0.1.0"
+
+[[package]]
 name = "rendom-gpu"
 version = "0.1.0"
 
@@ -32,4 +36,12 @@ version = "0.1.0"
 
 [[package]]
 name = "rendom-shading"
+version = "0.1.0"
+
+[[package]]
+name = "rendom-sheet"
+version = "0.1.0"
+
+[[package]]
+name = "rendom-store"
 version = "0.1.0"

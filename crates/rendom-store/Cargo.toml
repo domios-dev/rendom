@@ -1,0 +1,10 @@
+[package]
+name = "rendom-store"
+description = "Scene text with revisions, dry run, undo and variants."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
