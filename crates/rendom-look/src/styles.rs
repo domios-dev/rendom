@@ -251,10 +251,10 @@ const PLATES: &[Knob] = &[
     .fine(),
     Knob::number(
         "small",
-        "log2 of 1 + m",
-        [-1.0, 8.0],
-        1.3,
-        "steps smaller than this have no line, so that the great shapes carry the picture",
+        "m",
+        [0.0, 200.0],
+        1.5,
+        "edges less deep than this have no line, so that the great shapes carry the picture",
     )
     .fine(),
     Knob::number(
@@ -471,11 +471,10 @@ fn settings(scene: &Scene, tracks: &BTreeMap<Name, f32>) -> Result<Option<Look>,
                     format!("give \"{name}\" {}", knob.allowed()),
                 )),
             });
-            let own = style.own.iter().find(|(own, _)| *own == knob.name);
-            let own = own.map(|(_, value)| value.clone());
+            let default = style.default_of(knob);
             match given
                 .transpose()
-                .and_then(|given| knob.setting(given.or(own)))
+                .and_then(|given| knob.setting(given.or(default)))
             {
                 Ok(Setting::Number(x)) => drop(values.insert(name, vec![x])),
                 Ok(Setting::Three(v)) => drop(values.insert(name, v.to_vec())),
@@ -584,6 +583,15 @@ fn spared(scene: &Scene) -> [u32; 4] {
 fn axes(state: &FrameState, size: [u32; 2]) -> [[f32; 4]; 3] {
     let shape = size[0] as f32 / size[1] as f32;
     state.camera.frame(shape).map(|[x, y, z]| [x, y, z, 0.0])
+}
+
+impl Style {
+    /// The value of a knob when nobody gives one, in this style.
+    pub fn default_of(&self, knob: &Knob) -> Option<Setting> {
+        let own = self.own.iter().find(|(name, _)| *name == knob.name);
+        own.map(|(_, value)| value.clone())
+            .or_else(|| knob.default.clone())
+    }
 }
 
 impl<'a> Last<'a> {
@@ -739,5 +747,80 @@ impl<'a> Last<'a> {
             picture,
             share: done.share,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scene(film: &str) -> Scene {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/first");
+        let text = std::fs::read_to_string(format!("{folder}/scene.json")).unwrap();
+        let from = "\"film\": {\"distance\": \"field.slang\"}";
+        assert!(text.contains(from));
+        Scene::read(
+            "scene.json",
+            &text.replace(
+                from,
+                &format!("\"film\": {{\"distance\": \"field.slang\", {}", &film[1..]),
+            ),
+        )
+        .unwrap()
+    }
+
+    fn wrong(film: &str) -> String {
+        let errors = check(&scene(film));
+        assert_eq!(errors.len(), 1, "{film}: {errors:?}");
+        format!("{} {}", errors[0].message, errors[0].next)
+    }
+
+    #[test]
+    fn every_knob_of_every_style_is_sound() {
+        for style in &STYLES {
+            assert!(style.knobs.iter().filter(|k| !k.fine).count() <= 7);
+            for knob in style.knobs {
+                assert_eq!(knob.check(), vec![], "{} {}", style.name, knob.name);
+                assert!(knob.setting(style.default_of(knob)).is_ok());
+                assert!(!knob.unit.is_empty());
+            }
+            let known = |name: &str| style.knobs.iter().any(|k| k.name == name);
+            assert!(style.own.iter().all(|(name, _)| known(name)));
+            let film = format!("{{\"picture\": \"{}\"}}", style.name);
+            assert_eq!(check(&scene(&film)), vec![]);
+        }
+    }
+
+    #[test]
+    fn a_wrong_name_or_value_is_refused_with_the_right_one() {
+        assert!(wrong(r#"{"picture": "wsh"}"#).contains("\"wash\""));
+        let value = r#"{"picture": "wash", "picture_values": {"lines": 3}}"#;
+        assert!(wrong(value).contains("nearest names: line"));
+        let outside = r#"{"picture": "wash", "picture_values": {"bare": 7}}"#;
+        assert!(wrong(outside).contains("0 to 1 share"));
+        assert!(wrong(r#"{"picture_values": {"bare": 1}}"#).contains("without film.picture"));
+        let spared = r#"{"picture": "wash", "picture_spared": ["still_bax"]}"#;
+        assert!(wrong(spared).contains("nearest names: still_box"));
+    }
+
+    #[test]
+    fn a_track_moves_a_value_and_plates_hold_it_on_twos() {
+        let scene = scene(r#"{"picture": "plates"}"#);
+        let name = |name: &str| Name::new(name).unwrap();
+        let state = |x: f32| {
+            let time =
+                r#"{"rate": [24, 1], "end": 240000, "strikes": {"box.hit": 48000, "cut": 96000}}"#;
+            let time = rendom_core::FilmTime::read("time.json", time).unwrap();
+            let mut state =
+                rendom_scene::state_at(&scene, &time.strikes, rendom_core::Tick(0)).unwrap();
+            state.values =
+                BTreeMap::from([(name("picture.slide_x"), x), (name("picture.light"), x)]);
+            state
+        };
+        let tracks = Last::tracks(&state(0.2), &state(0.1));
+        let look = settings(&scene, &tracks).unwrap().unwrap();
+        assert_eq!(look.values[&name("slide_x")], [0.1]);
+        assert_eq!(look.values[&name("light")], [0.2]);
+        assert_eq!(look.values[&name("dot")], [10.0]);
     }
 }

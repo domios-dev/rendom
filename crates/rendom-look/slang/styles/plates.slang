@@ -8,6 +8,31 @@ import names;
 
 struct Shape { float light; float candle; };
 
+// How much of the first and of the second ink one pixel asks for. The sky is never solid: it has its dots.
+float2 light_of(int2 q)
+{
+    uint object = pictureObject(q);
+    if (pictureSpared(object)) return float2(1.0, 0.0);
+    float3 c = pictureLight(q);
+    float tone = as_seen(bright_of(c)), warm = warmth(c), share = pictureFlat(q) ? 0.0 : pictureShare(q), light = 0.0;
+    if (object != 0) light = max(0.9 * tone + 0.12 * glows(tone, share), lerp(1.9, 3.2, pictureAway(q)) * share * smoothstep(0.05, 0.3, pictureClear(q)));
+    return float2(light * (1.0 - warm), tone * warm);
+}
+
+// Whether a black thing needs a light line here: not where light lies beside it, for then it is a cut-out already.
+float all_dark(int2 p, float edge)
+{
+    float most = 0.0;
+    for (uint i = 0; i < 8; i++)
+    {
+        int2 q = p + int2(round(DISC[i + 8] / length(DISC[i + 8]) * 5.0 * picture.unit));
+        if (pictureObject(q) == 0) return 0.0;
+        float light = light_of(q).x * (pictureFlat(q) ? 3.0 * filmValue(LOOK_WATER) : 1.0);
+        most = max(most, light);
+    }
+    return 1.0 - smoothstep(edge - 0.15, edge - 0.02, most);
+}
+
 // The mean around any place, also between pixels. Shapes are cut from this smooth number: so their edge follows it to a
 // fraction of a pixel, and the noise of few samples cannot fray it. Water is smoothed along its waves.
 Shape around(float2 at)
@@ -26,16 +51,8 @@ Shape around(float2 at)
             int2 q = middle + int2(x, y);
             float2 d = (float2(q) - at) / wide;
             float w = exp(-0.5 * dot(d, d));
-            float3 c = pictureLight(q);
-            float tone = as_seen(bright_of(c)), warm = warmth(c), share = pictureShare(q);
-            uint object = pictureObject(q);
-            bool flat = object == 0 || pictureFlat(q);
-            // the sky is never solid: it has its dots
-            float lit = object == 0 ? 0.0 : flat ? 0.0 : 1.9 * share * smoothstep(0.05, 0.3, pictureClear(q));
-            float plain = object == 0 ? 0.0 : 0.9 * tone + 0.12 * glows(tone, flat ? 0.0 : share);
-            if (pictureSpared(object)) { sum.light += w; all += w; continue; }
-            sum.light += w * max(plain, lit) * (1.0 - warm);
-            sum.candle += w * tone * warm;
+            float2 one = light_of(q);
+            sum.light += w * one.x; sum.candle += w * one.y;
             all += w;
         }
     if (water)
@@ -132,13 +149,16 @@ float3 film_picture(uint2 pixel, FilmMoment moment)
     Edges e = pictureEdges(p);
     float hand = e.outline < 20.0 ? strokes(near_side(e), float3(0, 1, 0), 80.0, 31) : 0.0;
     // small steps have no line at all, so that the great shapes carry the picture
-    float great = smoothstep(filmValue(LOOK_SMALL) - 1.0, filmValue(LOOK_SMALL) + 1.0, e.jump);
+    float least = log2(1.0 + filmValue(LOOK_SMALL)), great = smoothstep(least - 1.0, least + 1.0, e.jump + (least <= 0.0 ? 1.0 : 0.0));
     float half = pen(e, filmValue(LOOK_LINE), filmValue(LOOK_FAR), hand, 0.6, 0.5) * great * (1.0 - 0.75 * smoothstep(0.14, 0.32, e.crowd));
     float outline = stroke_ink(half, e.outline);
     float joints = filmValue(LOOK_JOINTS) * (1.0 - smoothstep(0.15, 0.21, e.grid));
     float cut = stroke_ink(0.5 * joints, min(e.joint, e.crease));
     float edge = 1.0 - filmValue(LOOK_LIGHT), lit = smoothstep(edge - 0.10, edge, one.light);
-    first = lerp(first, 1.0 - lit, outline);
+    first *= 1.0 - outline * lit;
+    // a stone in flight shows its lit faces and no line
+    float dark_line = outline * (1.0 - lit) * (1.0 - pictureAway(p));
+    if (dark_line > 0.0) first = max(first, dark_line * all_dark(p, edge) * smoothstep(0.30, 0.55, half));
     first *= 1.0 - cut * lit * smoothstep(0.02, 0.10, pictureShare(p));
 
     float3 stock = filmValue3(LOOK_STOCK);

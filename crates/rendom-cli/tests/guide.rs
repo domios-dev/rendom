@@ -13,6 +13,7 @@
 
 use rendom_core::FilmTime;
 use rendom_layout::{CLASSES, lookup_class};
+use rendom_look::styles::STYLES;
 use rendom_look::KINDS as LOOK_KINDS;
 use rendom_motion::evaluate::engine_operators;
 use rendom_output::read_png;
@@ -304,7 +305,7 @@ fn overview_fits_one_screen_and_names_capabilities_steps_and_topics() {
         assert_eq!(env["command"], "guide");
         assert_eq!(env["data"]["topic"], "overview");
         assert!(env["data"]["commands"].as_array().is_some_and(|a| !a.is_empty()));
-        assert_eq!(env["data"]["topics"].as_array().unwrap().len(), 12);
+        assert_eq!(env["data"]["topics"].as_array().unwrap().len(), 13);
     }
 }
 
@@ -503,6 +504,22 @@ fn guide_lists_are_generated_directly_from_engine_crates() {
         let code_params: BTreeSet<&str> = op.parameters.keys().map(|n| n.as_str()).collect();
         assert_eq!(listed_params, code_params, "params for {}", op.name);
     }
+
+    // Styles: every one with all its values, and the defaults that are its own.
+    let list = parse_envelope(&run_rendom(&["guide", "list", "pictures", "--json"], None));
+    assert_eq!(list["data"]["items"].as_array().unwrap().len(), STYLES.len());
+    for style in &STYLES {
+        let query = ["guide", "list", "pictures", style.name];
+        let shown = run_rendom(&query, None);
+        assert_eq!(shown.code, 0);
+        assert_plain_no_ansi(&shown);
+        assert!(shown.stdout.len() <= 6144, "{}", shown.stdout.len());
+        assert!(style.knobs.iter().all(|k| shown.stdout.contains(&format!("  {}: ", k.name))));
+        let own = |(_, value): &(&str, rendom_core::Setting)| shown.stdout.contains(&value.to_string());
+        assert!(style.own.iter().all(own), "{}", shown.stdout);
+    }
+    let bad = run_rendom(&["guide", "list", "pictures", "wsh"], None);
+    assert!(bad.code != 0 && bad.stdout.contains("wash"));
 
     // 2. Materials: every kind from `rendom_look::KINDS`, one line each, plus detail by full or short name.
     let mat_text = run_rendom(&["guide", "list", "materials"], None);
@@ -819,7 +836,12 @@ fn validate_guide_text(source: &str, text: &str, known: &KnownNames) -> Vec<Stri
                 || trimmed.starts_with("air.")
                 || trimmed.starts_with("picture.")
             {
-                if !known.look_kinds.contains(trimmed) {
+                // a track of the last pass: `picture.bare`
+                let of_style = trimmed.strip_prefix("picture.").is_some_and(|value| {
+                    let mut knobs = STYLES.iter().flat_map(|style| style.knobs);
+                    knobs.any(|knob| knob.name == value)
+                });
+                if !of_style && !known.look_kinds.contains(trimmed) {
                     issues.push(format!(
                         "{source}: look kind `{trimmed}` is not in rendom-look KINDS"
                     ));
