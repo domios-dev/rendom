@@ -1,0 +1,10 @@
+[package]
+name = "rendom-shading"
+description = "Materials, noise, relief, water and post as Slang functions."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
