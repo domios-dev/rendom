@@ -545,6 +545,9 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "rendom-core",
+ "rendom-gpu",
+ "rendom-graph",
+ "rendom-shader",
  "serde",
  "serde_json",
 ]
