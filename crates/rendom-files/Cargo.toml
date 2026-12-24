@@ -1,0 +1,11 @@
+[package]
+name = "rendom-files"
+description = "Moves a finished file onto its final name, also while another program holds the old one for a moment."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

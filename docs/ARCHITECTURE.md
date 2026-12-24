@@ -11,15 +11,16 @@ Dependencies point one way. `rendom-core/tests/borders.rs` compares this list wi
 ```text dependencies
 rendom-core:
 rendom-image:
-rendom-jobs:
-rendom-store:
+rendom-files:
+rendom-jobs: rendom-files
+rendom-store: rendom-files
 rendom-shader:
 rendom-shading: rendom-core
 rendom-gpu: rendom-shader
 rendom-graph: rendom-gpu rendom-shader
-rendom-output: rendom-image
+rendom-output: rendom-files rendom-image
 rendom-check: rendom-image rendom-output
-rendom-clock: rendom-core
+rendom-clock: rendom-core rendom-files
 rendom-cache: rendom-core
 rendom-motion: rendom-core rendom-gpu rendom-shader rendom-graph
 rendom-scene: rendom-core rendom-motion
@@ -35,7 +36,8 @@ rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-layout re
 | Crate | Owns | Does not own | Main public types | Error codes |
 |---|---|---|---|---|
 | `core` | shared words: names, time, camera, attributes, records of piece, point and hit, random numbers, digest, errors; the same in `slang/` | anything that acts | `Name`, `Tick`, `FilmTime`, `Table`, `PieceRest`, `PieceNow`, `Ray`, `Hit`, `Error` | `name.` `clock.` `attribute.` `digest.` |
-| `motion` | operators: declaration, graph, processor version, Slang | ray structures, drawing | `Operator`, `Graph`, `pieces_at`, `landed_rows` | `operator.` |
+| `files` | moving a finished file onto its final name, patient with other programs | anything else | `replace` | - |
+| `motion` | operators: declaration, graph, processor version, Slang | ray structures, drawing | `Operator`, `Graph`, `Motion`, `pieces_at`, `card::Mover`, `copy_to_points` | `operator.` |
 | `scene` | objects, groups, shots, state at a time | relations, revisions, quality | `Scene`, `FrameState`, `state_at` | `scene.` |
 | `cache` | file format and reader of a bake | simulation | `Reader`, `Header` | `cache.` |
 | `geometry` * | ray structures, marching, hits, data layers | how pieces move, light | its passes | `geometry.` |
@@ -85,7 +87,7 @@ rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-layout re
 
 **4. State at a time.** `state_at(&Scene, &Strikes, Tick) -> FrameState`: camera, the world box of every named object, and the values of all tracks. Pure, no card. A solid object is followed in flight. A thing of many pieces has the box it is built up to, at every moment.
 
-**5. Quality** (`rendom-render`) has five fields: `size`, `samples`, `half_size` (names of passes), `denoise`, `file`. Preview and final are one path; nothing may ask which one is drawn. Proof: `git grep -nE '"(draft|final)"' -- 'crates/*/src'` finds only `quality.rs`. The sample counts there are first values for the tower proof to set.
+**5. Quality** (`rendom-render`) has five fields: `size`, `samples`, `half_size` (names of passes), `denoise`, `file`. Preview and final are one path; nothing may ask which one is drawn. Proof: `git grep -nE '"(draft|final)"' -- 'crates/*/src/*' ':!crates/rendom-render/src/quality.rs'` finds nothing; a test in `rendom-render` runs the same search. The sample counts there are first values for the tower proof to set.
 
 ## 4. Pieces, points and their attributes
 
@@ -106,9 +108,11 @@ rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-layout re
 
 - All of these are **static**. An operator writes only `place`, `turn`, `size` (points: `place`, `radius`) and attributes of the film. A declaration that wants to write a static one is refused (`operator.writes_static`).
 - Points have the same, without size, turn and anchor, but with `rest_radius`.
+- **Object space.** In a scene or external table file, `rest_place`, `rest_turn` and `start_place` (and the places of points) count from the object's own middle (`at`), unturned (`yaw = 0`). `Object::pieces()` and `Object::points()` add `at` and `yaw` once on the processor, so moving or turning an object carries every piece and its flight along; `lift` stays upright, and `anchor_place`, `anchor_turn` and `pattern_offset` stay in the piece's own space. Motion, geometry and the card always receive places in the world.
+- **External tables.** `table` of pieces or points may be inline or `{"file": "tables/tower_wall.<digest8>.json", "digest": "<sha256>"}` (schema `rendom.table/1`, holding `maker` and `columns`). `Scene::load` loads them through a caller-provided reader and checks `digest` when present.
 - **A film adds a value** by adding a column with a new name. It goes to the card as its own buffer without gaps, with the row as index.
 - **The row on the card** counts through the pieces of all objects, joined in the order of the scene; columns of a film are joined in the same order. `pieces_at` answers for one object and counts from 0.
-- **Order.** Rows of pieces are sorted by `arrive`, so the landed ones are always the first so many: `landed_rows(table, graph, strikes, tick)`. The row is therefore not a name. Whatever has to stay the same from frame to frame uses `id` or `seed`.
+- **Order.** Rows of pieces are sorted by `arrive`, so the landed ones are always the first so many: `Motion::new(table, graph, strikes)?.landed(open, close)` counts the rows that are exactly at rest at every tick from `open` to `close`. The row is therefore not a name. Whatever has to stay the same from frame to frame uses `id` or `seed`.
 - **On the card** the built-in columns are packed: `PieceRest` (112 bytes, uploaded once), `PieceNow` (48 bytes, one per time sample), `PointRest` (48), `PointNow` (16). Size 0 means: not there. Ticks have 32 bits there, enough for twelve hours.
 
 Memory from this layout, in MB of 1,000,000 bytes. The ray structures come from `docs/measurements.md`, questions 2 and 9a.
@@ -144,7 +148,21 @@ A `Graph` is plain data: a list of nodes, each with a stable name, its operator,
 
 - `Operator::check` and `Graph::check` name all mistakes at once.
 - Each engine operator has a plain version on the processor, against which the card is tested. `pieces_at` is the way in.
-- **`arrival` exists.** A piece waits at `start_place`, flies for `flight` seconds with progress `u ^ power`, loses its `spin` on the way and stops dead at `land + arrive`. `lift` is the height of its arc. From that tick on it is at rest bit for bit.
+- `arrival` ("assemble"): a piece waits at `start_place`, flies for `flight` seconds with progress `u ^ power`, loses its `spin` on the way and stops dead at `land + arrive`. `lift` is the height of its arc. From that tick on it is at rest bit for bit.
+- The others follow a node named in `inputs` and need these columns:
+
+| Operator | Does | Columns of its own |
+|---|---|---|
+| `hang` | from `at` on in the air beside its rest, swaying | `hang_offset` |
+| `strike` | drives all home from where they are; dead stop at `land` | - |
+| `stop` | at rest from `at` on, whatever moved it | - |
+| `fall` | thrown off, pulled down, lies still on `floor` | `fall_after` (ticks), `fall_speed`, `tumble` |
+| `swap` | flies to another piece's place; `with_swaps` fills the columns. It never counts as landed | `swap_place`, `swap_turn` |
+| `grow` | opens along one `axis` out of the anchor, full at `land + arrive` | `arrive` |
+| `noise` | pushes neighbours about alike; also for points | - |
+
+- **On the card** `card::Mover` (feature `gpu`) makes one shader of a whole graph and writes the asked rows into the joined `PieceNow` buffer. The first page of `card.rs` shows it, and how a film writes an operator of its own; `films/motion/` is an example.
+- A film's operator has no plain version: `pieces_at` answers `operator.no_cpu_version`, and its pieces count as never landed until a `strike` or `stop` after it.
 - Operators that **create** elements (scatter, fracture, copy to points) run once, before the film, and write a new `Table`. They may fill static attributes; those in a graph may not.
 - What needs history is baked, see below.
 
@@ -205,7 +223,7 @@ FrameState -> for each sample: move -> build -> camera
 
 **Adding up.** Samples are added in the order 0, 1, 2 ... in 32 bit floats, never split over processes. Where several threads add to one pixel, they add whole numbers (`docs/measurements.md`, question 8).
 
-**Pieces in ray structures.** Instances of one unit box, rebuilt for each sample. Landed pieces lie in a second structure that is rebuilt only when `landed_rows` at the shutter's opening has changed. Each instance carries its row in 24 bits. A piece may have bevels and chips by its seed, always inside its box.
+**Pieces in ray structures.** Instances of one unit box, rebuilt for each sample. Landed pieces lie in a second structure that is rebuilt only when `Motion::landed(open, close)`, asked with the first and last moment of the shutter, has changed. Each instance carries its row in 24 bits. A piece may have bevels and chips by its seed, always inside its box.
 
 **Points** are drawn as splats against the depth of the same sample, by `rendom-dust`, after the tower. Each point is lit once per frame with one shadow ray. Its light is added in whole numbers. `rendom-render/src/points.rs` is the slot, so `rendom-dust` needs no file of others. Known limits: points are missing in water reflections and in glass, and they only add light. A second splat pass through the mirrored camera, and a few larger points in the ray structure, stay possible; neither is built now.
 
@@ -258,6 +276,8 @@ As they are on main.
 | `rendom-clock` | `Clock`: lines, words, strikes, retakes, SRT; gives `FilmTime` | - |
 | `rendom-sheet` | `build_contact_sheet`, `build_strike_sheet`, `build_scale_sheet`, `build_variant_sheet`, `compare_images`, `ClipMetadata` | - |
 | `rendom-shading` | empty | all |
+| `rendom-render` | `Renderer::new(gpu, film, quality)`, `start(frame)`, `finish` gives a `Frame` (`color` linear, `ids`, `depth`) and the times; check it, then `for_file`; `shaders()` for `FrameInputs`. `parts.rs`: the borders `Mover`, `Geometry`, `Look`, and `Parts::simple`, the one place where each is plugged in | reflections, air, points, half size, denoising, tone curve, layers `normals`, `motion`, `mask`; geometry and look are simple ones |
+| `rendom-cli` | `rendom frame --scene FILE --at 20f\|1.5\|box.hit+0.2 [--time FILE] [--quality NAME] [--out FILE]` | all other commands |
 
 ## 10. Who writes which file
 
@@ -297,7 +317,7 @@ sheets: crates/rendom-sheet/**
 
 **First frame (AE-22).** The command is `rendom frame`. It needs a time file: `--time FILE`, or `time.json` beside the scene. Frame 0 shows the box still waiting; use frame 20 (in flight) and 24 (landed). Compare memory through the `fields` in `rendom_shader::Layout`. Parts of a frame are core, motion, scene, shader, gpu, graph, render, image, output, check, cli; not cache and jobs. The simple passes of section 7 live in `rendom-render/slang/`: rays, hits and looks in separate shaders from the start. Leave `src/points.rs` as an empty slot. Create `names`.
 
-**Motion (AE-12).** Test command with `--features gpu`. The draft's arc and turn are now `lift` and `spin`. New: `landed_rows` must stay right for every motion, also for a fall after the landing. Arrival times are relative to a strike. The own film folder of the fixture is `films/motion/`. Copy to points writes a table before the film.
+**Motion (AE-12).** Test command with `--features gpu`. The draft's arc and turn are now `lift` and `spin`. `Motion::landed(open, close)` is right for every motion, also for a fall after the landing; `landed_rows` means "for the rest of the film". Arrival times are relative to a strike. The own film folder of the fixture is `films/motion/`. Copy to points writes a table before the film.
 
 **Geometry (AE-5).** Add: the second structure for landed pieces; the plane as a third kind of thing; bevels stay inside the box. "Time samples" are the samples of section 8. The mover of the fixtures is `pieces_at`. Rays and hits are buffers between passes; a second pass answers shadow rays.
 
@@ -323,17 +343,19 @@ The scene, shortened. The stones of one material are one object:
 {"name": "tower_wall", "class": "tower", "size": [11.4, 11.4, 35.2], "at": [14, 4, 17.6], "look": "slate_wall",
  "build": {"kind": "pieces",
   "table": {"id": {"u32": [0, 1]}, "seed": {"u32": [2086981357, 1118887812]},
-   "rest_place": {"vec3": [[19.04, 4.77, 0.34], [18.89, 5.51, 0.33]]}, "full_size": {"vec3": [[0.43, 0.62, 0.65], [0.44, 0.81, 0.65]]},
-   "start_place": {"vec3": [[70.7, -1.0, -18.4], [80.4, 41.0, -24.0]]}, "spin": {"vec3": [[2.4, -3.4, 0.1], [0.5, -2.8, 0.2]]},
+   "rest_place": {"vec3": [[5.04, 0.77, -17.26], [4.89, 1.51, -17.27]]}, "full_size": {"vec3": [[0.43, 0.62, 0.65], [0.44, 0.81, 0.65]]},
+   "start_place": {"vec3": [[56.7, -5.0, -36.0], [66.4, 37.0, -41.6]]}, "spin": {"vec3": [[2.4, -3.4, 0.1], [0.5, -2.8, 0.2]]},
    "lift": {"f32": [5.2, 7.0]}, "arrive": {"i32": [-137934, -137286]}},
   "operators": [{"name": "fly", "operator": "arrival", "set": {"land": "tower.hit", "flight": 0.62, "power": 2.2}}]}}
 ```
+
+In a real film scene, `"table"` points to an external file `{"file": "tables/tower_wall.<digest8>.json", "digest": "<sha256>"}` so the scene text stays short. Places in the table count from `at` (`[14, 4, 17.6]`), unturned, and `Object::pieces()` places them in the world.
 
 What happens for sample 3 of frame 40:
 
 1. `state_at` gives the camera; `sample_tick` the moment, tick 80,750 at half open shutter. No earlier frame is needed.
 2. `arrival` runs on the card for each row that has not landed: `PieceRest` and start in, `PieceNow` out. Stone 0 landed at 192,000 - 137,934 = 54,066.
-3. `landed_rows` says how many rows lie in the second structure. The others become instances and are built.
+3. `Motion::landed` says how many rows lie in the second structure. The others become instances and are built.
 4. `trace` answers with a `Hit`. A flying stone's pattern point is the same as in the wall.
 5. `surface.slate_wall` asks the material at pattern point plus offset, `light` lights it, the sample is added.
 
@@ -341,7 +363,7 @@ A new voice take moves `tower.hit`, and all stones land later without a change i
 
 Which of the owner's five needs (`docs/BRIEF.md`) is served by what:
 
-1. **Scripted motion of up to 1 million pieces:** `Operator`, `arrival`, `landed_rows`, pure functions of the tick.
+1. **Scripted motion of up to 1 million pieces:** `Operator`, `arrival`, `Motion::landed`, pure functions of the tick.
 2. **Millions of points:** `PointRest`, `PointNow`, splats, sums in whole numbers.
 3. **Attributes and fields:** `Table` with columns of the film, `Graph`, `film_distance`.
 4. **Simulation with history:** `rendom-cache`, any frame read alone.

@@ -1,0 +1,168 @@
+//! Compiles the shaders of a film: the engine's passes, with the film's own functions in them,
+//! and the module `names`.
+
+use crate::error::{of_card, refused};
+use rendom_core::{Digest, Error, Failure, Name};
+use rendom_gpu::{Device, Kernel};
+use rendom_scene::{FrameState, Look, Scene};
+use rendom_shader::{Compiler, ShaderSource};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+const ENGINE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/slang");
+
+/// Makes kernels and remembers every file they were made of.
+pub struct Shaders {
+    gpu: Device,
+    compiler: Compiler,
+    folder: PathBuf,
+    files: BTreeMap<String, Digest>,
+}
+
+impl Shaders {
+    /// `folder` holds the scene file; the film's own files are named relative to it.
+    pub fn new(gpu: &Device, folder: &Path) -> Self {
+        Self {
+            gpu: gpu.clone(),
+            compiler: Compiler::new()
+                .include_dir(rendom_core::SLANG_FOLDER)
+                .include_dir(rendom_motion::SLANG_FOLDER),
+            folder: std::path::absolute(folder).unwrap_or_else(|_| folder.into()),
+            files: BTreeMap::new(),
+        }
+    }
+
+    /// The card.
+    pub fn gpu(&self) -> &Device {
+        &self.gpu
+    }
+
+    /// One of the simple passes in `rendom-render/slang/`.
+    pub fn engine(&self, file: &str) -> ShaderSource {
+        ShaderSource::file(format!("{ENGINE}/{file}"))
+    }
+
+    /// Puts a file of the film where a pass says `#include "<name>"`. The file keeps its own
+    /// place, so errors name it, and what it includes is found beside it.
+    pub fn with_film(
+        &self,
+        source: ShaderSource,
+        name: &str,
+        file: &str,
+    ) -> Result<ShaderSource, Error> {
+        let path = self.folder.join(file);
+        if !path.is_file() {
+            return Err(Error::new(
+                Failure::NotFound,
+                "render.no_shader",
+                format!(
+                    "the scene names \"{file}\", but {} is not there",
+                    path.display()
+                ),
+                "write the file, or correct its name in the scene; it is relative to the scene file",
+            ));
+        }
+        let path = path.to_string_lossy().replace('\\', "/");
+        Ok(source.with_file(name, format!("#include \"{path}\"\n")))
+    }
+
+    /// Compiles and hands the shader to the driver.
+    pub fn kernel(&mut self, source: &ShaderSource) -> Result<Kernel, Error> {
+        let shader = self.compiler.compile(source).map_err(|error| {
+            let mut error = of_card(error);
+            // The engine's own passes compile, so a mistake there is a film function that is
+            // missing or has another signature. The author must not repair the engine.
+            let place = error.place.as_ref();
+            if place.is_some_and(|place| place.file.starts_with(&ENGINE.replace('\\', "/"))) {
+                error.next = "write the film's function with its name and signature as they stand \
+                              in crates/rendom-core/slang/film.slang"
+                    .into();
+            }
+            error
+        })?;
+        for path in &shader.files {
+            let bytes = std::fs::read(path).map_err(|error| {
+                let message = format!("{} cannot be read: {error}", path.display());
+                Error::new(Failure::Engine, "render.no_shader", message, "try again")
+            })?;
+            self.files.insert(self.short(path), Digest::of(&bytes));
+        }
+        self.gpu.kernel(&shader).map_err(of_card)
+    }
+
+    /// Path and content of every file that was compiled, sorted, for
+    /// [`crate::FrameInputs::shaders`]. The paths do not depend on where the film lies.
+    pub fn files(&self) -> Vec<(String, Digest)> {
+        let files = self.files.iter();
+        files
+            .map(|(path, digest)| (path.clone(), *digest))
+            .collect()
+    }
+
+    fn short(&self, path: &Path) -> String {
+        let roots = [
+            (self.folder.as_path(), "film"),
+            (Path::new(ENGINE), "render"),
+            (Path::new(rendom_core::SLANG_FOLDER), "core"),
+            (Path::new(rendom_motion::SLANG_FOLDER), "motion"),
+        ];
+        let inside = roots.iter().find_map(|(root, name)| {
+            let root = std::path::absolute(root).ok()?;
+            Some(Path::new(name).join(path.strip_prefix(root).ok()?))
+        });
+        let short = inside.unwrap_or_else(|| path.into());
+        short.to_string_lossy().replace('\\', "/")
+    }
+}
+
+/// Text of the module `names`: ids of the objects, and places in the buffer `film_values`. The
+/// values of `look` are there only in the pass of this look.
+pub fn names(scene: &Scene, look: Option<&Look>) -> Result<String, Error> {
+    let mut lines = BTreeMap::new();
+    let mut add = |prefix: &str, name: &Name, value: String| {
+        let word = format!(
+            "{prefix}_{}",
+            name.as_str().replace('.', "_").to_uppercase()
+        );
+        match lines.insert(word.clone(), value) {
+            None => Ok(()),
+            Some(_) => Err(refused(
+                "render.name_twice",
+                format!("two names become {word} in shaders"),
+                "rename one of them; a dot and an underscore look the same there",
+            )),
+        }
+    };
+    for object in &scene.objects {
+        add("OBJECT", &object.name, format!("{:#010x}", object.id().0))?;
+    }
+    let mut place = 0;
+    for name in scene.tracks.keys() {
+        add("VALUE", name, place.to_string())?;
+        place += 1;
+    }
+    for (name, numbers) in look.iter().flat_map(|look| &look.values) {
+        add("LOOK", name, place.to_string())?;
+        place += numbers.len();
+    }
+    let mut text = String::from("module names;\n");
+    for (word, value) in lines {
+        text += &format!("public static const uint {word} = {value};\n");
+    }
+    text += "public StructuredBuffer<float> film_values;\n\
+             public float filmValue(uint place) { return film_values[place]; }\n\
+             public float3 filmValue3(uint place)\n\
+             { return float3(film_values[place], film_values[place + 1], film_values[place + 2]); }\n";
+    Ok(text)
+}
+
+/// The numbers behind [`names`] at one moment, never none.
+pub fn values(state: &FrameState, look: Option<&Look>) -> Vec<f32> {
+    let tracks = state.values.values().copied();
+    let own = look.iter().flat_map(|look| look.values.values().flatten());
+    let mut all: Vec<f32> = tracks.chain(own.copied()).collect();
+    if all.is_empty() {
+        all.push(0.0);
+    }
+    all
+}

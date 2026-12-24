@@ -158,3 +158,20 @@ Animo's explanation, a rule for the contracts:
 - Tests: one block at rest and in flight has the same pattern; a long and a short block have the same grain size.
 
 Also fixed: the owner approved light and stone of the look stills in general.
+
+## Addition of 24 December 2026: stylised, painted, not photoreal
+
+The owner's words, directly to the team: "да пох мы не под фотлриализм а в стилизацию, а мож как в аркейне лверпейнты еще как то можнл будет делать в нем прям покадрово удобно для агентлв чтоб рисовать как кистью прям по моделям?"
+
+What that means for us:
+1. The aim is a stylised picture with a hand in it, not photorealism. Clear shapes, chosen colours, visible decisions. Physical exactness counts only where it helps the picture. The approved stills and LOOK.md stay the starting point for the tower.
+2. Overpaint, as in Arcane: paint directly on the models and over single frames, and make this easy for AI agents.
+3. Paint sticks to the thing. It is kept in the space of the piece, in metres, like the stone's pattern, never through UV. So a painted tower can fly in stone by stone, and every stone carries its part of the painting.
+
+First idea, not decided: an agent takes a still, paints over it by itself or with a picture model, and `rendom paint project` lays the painting from that camera onto the pieces; several stills from different sides are blended. Single strokes and whole layers can be changed, hidden and undone by name. A second kind of layer belongs to frames and not to things: drawn sparks, smoke and strokes, also held for two or three frames, placed in depth.
+
+## Addition of 24 December 2026: a manual inside the command line
+
+The owner's words: "доку надо ток писать да гдетт в cli как этим всем пользовать аген у чтьб он понимаь че можно да" and "все по англ".
+
+What that means for us: an agent that has never seen RENDOM asks the program itself and learns what it can do and how. All of it in English, inside the binary, short, by topic, with examples that a test runs. It never promises a command that does not exist yet.

@@ -1,0 +1,232 @@
+//! `rendom frame` as a user calls it: the program, its envelope, its exit code and its file.
+
+use rendom_output::read_png;
+use serde_json::Value;
+use std::path::Path;
+use std::process::Command;
+
+const FOLDER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/first");
+
+struct Answer {
+    code: i32,
+    envelope: Value,
+    log: String,
+}
+
+fn rendom(words: &[&str]) -> Answer {
+    let program = env!("CARGO_BIN_EXE_rendom");
+    let output = Command::new(program).args(words).output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        text.lines().count(),
+        1,
+        "one envelope and nothing else: {text}"
+    );
+    Answer {
+        code: output.status.code().unwrap(),
+        envelope: serde_json::from_str(&text).unwrap(),
+        log: String::from_utf8(output.stderr).unwrap(),
+    }
+}
+
+/// A copy of the fixture in a new folder, with one file changed.
+fn copy(file: &str, from: &str, to: &str) -> tempfile::TempDir {
+    let folder = tempfile::tempdir().unwrap();
+    for entry in std::fs::read_dir(FOLDER).unwrap() {
+        let entry = entry.unwrap();
+        let mut text = std::fs::read_to_string(entry.path()).unwrap();
+        if entry.file_name() == file {
+            assert!(text.contains(from), "{from}");
+            text = text.replacen(from, to, 1);
+        }
+        std::fs::write(folder.path().join(entry.file_name()), text).unwrap();
+    }
+    folder
+}
+
+fn frame(folder: &Path, at: &str, out: &Path) -> Answer {
+    let scene = folder.join("scene.json");
+    let [scene, out] = [scene.to_str().unwrap(), out.to_str().unwrap()];
+    rendom(&["frame", "--scene", scene, "--at", at, "--out", out])
+}
+
+#[test]
+fn one_command_gives_a_checked_picture_and_two_processes_the_same() {
+    let folder = tempfile::tempdir().unwrap();
+    let files = ["a.png", "b.png"].map(|name| folder.path().join("new/folder").join(name));
+    let answers = files
+        .each_ref()
+        .map(|out| frame(Path::new(FOLDER), "22f", out));
+    let passes = "move build camera trace surface surface.grey_stone ask shadow light";
+    let crates = "core motion scene shader gpu graph render image output check cli";
+    for answer in &answers {
+        let data = &answer.envelope["data"];
+        assert_eq!(answer.code, 0, "{}", answer.envelope);
+        assert_eq!(answer.envelope["ok"], true);
+        assert_eq!(answer.envelope["command"], "frame");
+        assert_eq!(
+            (&data["frame"], &data["tick"]),
+            (&22.into(), &44_000.into())
+        );
+        assert_eq!(data["check"]["verdict"], "pass");
+        let times = data["passes"].as_array().unwrap();
+        for name in passes.split(' ') {
+            let pass = times.iter().find(|pass| pass["name"] == name);
+            let ms = pass.and_then(|pass| pass["ms"].as_f64());
+            assert!(ms.is_some_and(|ms| ms > 0.0), "{name}");
+        }
+        for part in crates.split(' ') {
+            let mut said = answer.log.lines().map(|line| line.split(' ').next());
+            assert!(
+                said.any(|who| who == Some(part)),
+                "{part} is not in: {}",
+                answer.log
+            );
+        }
+        assert!(answer.log.contains("motion/arrival.slang"));
+    }
+    let [a, b] = files.map(|file| read_png(&file).unwrap());
+    assert_eq!((a.width(), a.height()), (540, 960));
+    assert!(a == b, "two processes, two pictures");
+}
+
+#[test]
+fn the_three_ways_to_write_a_time_mean_the_same_frame() {
+    let folder = tempfile::tempdir().unwrap();
+    for at in ["26f", "box.hit+0.08", "1.07"] {
+        let answer = frame(Path::new(FOLDER), at, &folder.path().join("a.png"));
+        assert_eq!(answer.envelope["data"]["frame"], 26, "{at}");
+    }
+}
+
+/// Exit code, error code and next step, and no file, not even half of one.
+fn fails(answer: &Answer, code: i32, error: &str, out: &Path) {
+    let envelope = &answer.envelope;
+    assert_eq!(
+        (answer.code, envelope["error"]["code"].as_str()),
+        (code, Some(error)),
+        "{envelope}"
+    );
+    assert_eq!(envelope["ok"], false);
+    assert!(!envelope["error"]["message"].as_str().unwrap().is_empty());
+    assert!(!envelope["error"]["next"].as_str().unwrap().is_empty());
+    assert!(!out.exists());
+    let left = out.parent().unwrap().read_dir().into_iter().flatten();
+    let left = left.map(|file| file.unwrap().file_name().into_string().unwrap());
+    let left: Vec<_> = left.filter(|name| name.ends_with("png")).collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn a_mistake_in_the_scene_names_its_line() {
+    let folder = copy("scene.json", "\"seed\": 11", "\"seeds\": 11");
+    let out = folder.path().join("a.png");
+    let answer = frame(folder.path(), "22f", &out);
+    fails(&answer, 6, "scene.unknown_key", &out);
+    assert_eq!(answer.envelope["error"]["line"], 1);
+    let folder = copy(
+        "scene.json",
+        "\"look\": \"dark_floor\"",
+        "\"look\": \"dark_flor\"",
+    );
+    let out = folder.path().join("a.png");
+    fails(
+        &frame(folder.path(), "22f", &out),
+        3,
+        "scene.unknown_name",
+        &out,
+    );
+}
+
+#[test]
+fn a_mistake_in_a_shader_names_file_and_line() {
+    for (file, from, to) in [
+        ("field.slang", "length(own)", "lenght(own)"),
+        ("grey_stone.slang", "hit.normal", "hit.norml"),
+    ] {
+        let folder = copy(file, from, to);
+        let text = std::fs::read_to_string(folder.path().join(file)).unwrap();
+        let line = 1 + text.lines().position(|line| line.contains(to)).unwrap();
+        let out = folder.path().join("a.png");
+        let answer = frame(folder.path(), "22f", &out);
+        fails(&answer, 5, "shader.compile", &out);
+        let error = &answer.envelope["error"];
+        assert!(error["file"].as_str().unwrap().ends_with(file), "{error}");
+        assert_eq!(error["line"], line, "{error}");
+    }
+}
+
+#[test]
+fn a_missing_film_function_does_not_send_the_author_into_the_engine() {
+    let folder = copy("field.slang", "film_distance", "film_dist");
+    let out = folder.path().join("a.png");
+    let answer = frame(folder.path(), "22f", &out);
+    fails(&answer, 5, "shader.compile", &out);
+    let error = &answer.envelope["error"];
+    assert!(error["message"].as_str().unwrap().contains("film_distance"));
+    assert!(
+        error["next"].as_str().unwrap().contains("film.slang"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_surface_that_gives_no_number_ends_in_the_check() {
+    let folder = copy("grey_stone.slang", "0.35 * dark", "sqrt(-dark)");
+    let out = folder.path().join("a.png");
+    let answer = frame(folder.path(), "22f", &out);
+    fails(&answer, 6, "check.frame_nan_or_inf", &out);
+}
+
+#[test]
+fn a_mark_in_front_of_the_text_does_no_harm() {
+    let folder = copy("time.json", "{", "\u{feff}{");
+    let answer = frame(folder.path(), "22f", &folder.path().join("a.png"));
+    assert_eq!(answer.code, 0, "{}", answer.envelope);
+}
+
+#[test]
+fn a_folder_that_cannot_be_written_is_an_error() {
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("file"), "in the way").unwrap();
+    let out = folder.path().join("file").join("a.png");
+    let answer = frame(Path::new(FOLDER), "22f", &out);
+    fails(&answer, 5, "output.io_error", &out);
+}
+
+#[test]
+fn wrong_words_never_reach_the_card() {
+    let scene = &format!("{FOLDER}/scene.json");
+    let nowhere = tempfile::tempdir().unwrap();
+    let wrong = |more: &str, code, error| {
+        let words: Vec<&str> = ["frame"]
+            .into_iter()
+            .chain(more.split_whitespace())
+            .collect();
+        let words: Vec<&str> = words
+            .iter()
+            .map(|w| if *w == "SCENE" { scene.as_str() } else { *w })
+            .collect();
+        let answer = rendom(&words);
+        fails(&answer, code, error, &nowhere.path().join("a.png"));
+        let mut log = answer.log.lines();
+        assert!(
+            !log.any(|line| line.starts_with("gpu ")),
+            "{more}: {}",
+            answer.log
+        );
+    };
+    wrong("", 2, "cli.usage");
+    wrong("--scene SCENE", 2, "cli.usage");
+    wrong("--scene --at 0f", 2, "cli.usage");
+    wrong("--scene SCENE --at 0f --at 1f", 2, "cli.usage");
+    wrong("--scene SCENE --at 0f --fast", 2, "cli.usage");
+    wrong("--scene SCENE --at 0f --out a.jpg", 2, "cli.usage");
+    wrong("--scene SCENE --at 0f --quality best", 2, "quality.unknown");
+    wrong("--scene gone.json --at 0f", 3, "scene.missing");
+    wrong("--scene SCENE --at 0f --time gone.json", 3, "cli.no_file");
+    wrong("--scene SCENE --at -1f", 3, "clock.outside");
+    wrong("--scene SCENE --at 120f", 3, "clock.outside");
+    wrong("--scene SCENE --at tower.hit", 3, "clock.unknown_strike");
+    wrong("--scene SCENE --at NaN", 6, "clock.bad_time");
+}

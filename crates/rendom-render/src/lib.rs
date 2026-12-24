@@ -1,8 +1,20 @@
-//! Joins the passes of a frame. So far only how well a frame is drawn and how a finished one is
-//! recognised; the first frame adds the drawing.
+//! Joins the passes of a frame.
+//!
+//! [`Renderer`] draws, [`Quality`] says how well, [`FrameInputs`] recognises a finished frame.
+//! Who moves, who answers rays and who lights is chosen in [`parts::Parts::simple`].
 
+pub mod error;
+pub mod frame;
 pub mod identity;
+pub mod parts;
+pub mod picture;
+pub mod points;
 pub mod quality;
+pub mod shaders;
+pub mod simple;
 
+pub use frame::{Drawn, Renderer, Started};
 pub use identity::FrameInputs;
+pub use parts::{Film, Parts};
+pub use picture::for_file;
 pub use quality::{FileFormat, Quality};
