@@ -60,7 +60,8 @@ void main(uint3 id : SV_DispatchThreadID)
 
     if (h.distance < 0.0)
     {
-        float3 c = path.carry * sky_light(st.sky, ray.way);
+        // the disc is seen, and mirrored; its light on dull faces is that of the key
+        float3 c = path.carry * (sky_light(st.sky, ray.way) + moon_glow(st.moon, ray.way)) + path.shine * moon_disc(st.moon, ray.way);
         for (uint i = 0; i < 2 && path.last > 0.0; i++)
         {
             Far l = far_lights[i];
