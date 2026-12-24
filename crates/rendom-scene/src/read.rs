@@ -10,6 +10,7 @@ use std::path::Path;
 /// Keys belonging to `rendom-layout` relations rather than a plain scene.
 const OBJECT_RELATION_KEYS: &[&str] = &[
     "on", "lift", "left_of", "right_of", "front_of", "behind", "gap", "align", "inside", "screen",
+    "aside",
 ];
 const GROUP_RELATION_KEYS: &[&str] = &["centre_x", "center_x"];
 const CAMERA_WISH_KEYS: &[&str] = &["want", "eye_z", "round"];

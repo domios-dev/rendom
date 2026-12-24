@@ -371,6 +371,7 @@ fn is_placement_key(key: &str) -> bool {
             | "align"
             | "inside"
             | "screen"
+            | "aside"
             | "centre_x"
             | "centre_y"
     )
