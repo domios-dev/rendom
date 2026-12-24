@@ -84,7 +84,8 @@ fn failures_are_errors_and_never_pictures() {
     good(&mut r, &k);
 
     // lost while a frame is waited for, with another one behind it
-    let (a, b) = (frame(&k, 4096).0, frame(&k, 4096).0);
+    // large enough that the card is still busy when `finish` asks: a frame that is done is not waited for
+    let (a, b) = (frame(&k, 1 << 23).0, frame(&k, 4096).0);
     let (a, b) = (r.start(a).unwrap(), r.start(b).unwrap());
     gpu.inject(Fault::LoseDeviceAtWait);
     check(
