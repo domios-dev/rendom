@@ -7,6 +7,8 @@
 //   float3     film_light(Hit hit, Surface surface, float3 view, float lit,
 //                         Light light, FilmMoment moment);                   film.light, once per light
 //   Air        film_air(float3 place, FilmMoment moment);                    film.air
+//   float3     film_picture(uint2 pixel, FilmMoment moment);                 film.picture, after all others;
+//                                                                            what it may read: finished.slang
 //
 // Only film_distance takes part in tracing. The others read a finished hit and never trace.
 // `view` is the unit vector from the hit to the camera, `lit` the answer of the shadow ray.

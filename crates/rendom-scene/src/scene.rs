@@ -215,6 +215,14 @@ pub struct Look {
     pub values: BTreeMap<Name, Vec<f32>>,
 }
 
+impl Film {
+    /// The Slang file of the film's own last pass; `None` for a style of the engine, which has a
+    /// name without `.slang`.
+    pub fn picture_file(&self) -> Option<&str> {
+        self.picture.as_deref().filter(|p| p.ends_with(".slang"))
+    }
+}
+
 /// One number as `0.8`, several as `[1, 0.8, 0.6]`.
 mod numbers {
     use rendom_core::Name;
@@ -268,6 +276,13 @@ pub struct Film {
     /// File with `film_air`, which is added to the engine's fog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub air: Option<String>,
+    /// The last pass over the finished picture: a style of the engine by name, `"wash"`, or a Slang
+    /// file of the film with `film_picture`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<String>,
+    /// Values of the last pass that differ from their defaults. A track `picture.<value>` moves one.
+    #[serde(default, with = "numbers", skip_serializing_if = "BTreeMap::is_empty")]
+    pub picture_values: BTreeMap<Name, Vec<f32>>,
     /// Operators of the film.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub operators: Vec<Operator>,

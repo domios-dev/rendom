@@ -438,7 +438,7 @@ fn set(block: &mut Block, group: &str, name: &str, numbers: &[f32]) -> Result<()
 }
 
 /// Length of the longest common part, for the nearest names.
-fn alike(a: &str, b: &str) -> usize {
+pub(crate) fn alike(a: &str, b: &str) -> usize {
     let start = a.bytes().zip(b.bytes()).take_while(|(a, b)| a == b).count();
     let part = b
         .split('_')
