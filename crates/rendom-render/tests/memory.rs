@@ -46,7 +46,7 @@ fn records_agree_field_by_field() {
         rust!(PieceNow: place, row, turn, size, at_rest),
         rust!(Ray: from, farthest, way, travelled),
         rust!(Hit: place, distance, normal, object, pattern_point, piece, pattern_offset, seed,
-            colour, row),
+            colour, row, turn),
     ];
     for (name, rust) in records {
         assert_eq!(slang(name, |text| text), rust, "{name}");
