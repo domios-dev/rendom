@@ -21,7 +21,7 @@ Measured on 25 December 2026 on a 12th Gen Intel Core i9-12900K (16C / 24T), 63.
 | — real JSON cost (`fs::read` + SHA-256 + `serde_json` + `check_pieces`) | 40.9 | 1.4 % | 4.1 ms warm I/O (12.3 ms cold) + 6.1 ms SHA-256 + 26.5 ms parse + 1.4 ms `check_pieces` |
 | `World::new` CPU prep (`Object::pieces` + `Table::pieces`) | 64.8 | 2.2 % | Clones tables, transforms to world, re-runs `check_pieces`, packs 8.52 MB `PieceRest` |
 | `state_at` (1 frame) | 0.004 | 0.0 % | Pure camera/track lookup |
-| Remaining GPU/output steps (not run) | ~1,800 | ~60 % | Vulkan init, shader/pipeline cache, GPU draw, readback, PNG encode/check |
+| Remaining GPU/output steps (estimated, not measured) | ~1,800 (est.) | ~60 % (est.) | Remainder of 3 s: Vulkan init, shader/pipeline cache, GPU draw, readback, PNG encode/check |
 
 ## Format comparison on `beat12` (15 tables, 76,051 pieces)
 
