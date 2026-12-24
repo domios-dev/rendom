@@ -64,6 +64,157 @@ impl StoreError {
         self
     }
 
+    /// Attach a 1-based line number from an `apply` batch file to this error.
+    pub fn at_line(mut self, line: usize) -> Self {
+        self.message = format!("line {line}: {}", self.message);
+        match &mut self.details {
+            Some(Value::Object(map)) => {
+                map.insert("line".to_string(), Value::from(line));
+            }
+            Some(other) => {
+                let prev = other.clone();
+                self.details = Some(serde_json::json!({
+                    "line": line,
+                    "detail": prev,
+                }));
+            }
+            None => {
+                self.details = Some(serde_json::json!({ "line": line }));
+            }
+        }
+        self
+    }
+
+    pub fn invalid_name(kind: &str, name: &str, reason: &str, next: impl Into<String>) -> Self {
+        Self::new(
+            "scene.invalid_name",
+            format!("invalid {kind} name '{name}': {reason}"),
+            next,
+            ExitCode::Usage,
+        )
+        .with_details(serde_json::json!({
+            "kind": kind,
+            "name": name,
+        }))
+    }
+
+    pub fn use_rename(entity: &str, path: &str, suggested_new: Option<&str>) -> Self {
+        let new_arg = suggested_new.unwrap_or("<new_name>");
+        Self::new(
+            "scene.use_rename",
+            format!(
+                "cannot rename '{entity}' via set '{path}'; changing a name directly would leave references behind"
+            ),
+            format!("use: rendom scene rename {entity} {new_arg}"),
+            ExitCode::Usage,
+        )
+        .with_details(serde_json::json!({
+            "entity": entity,
+            "path": path,
+        }))
+    }
+
+    pub fn place_held(name: &str, axis: &str, key: &str, way_out: impl Into<String>) -> Self {
+        let way_out = way_out.into();
+        Self::new(
+            "place.held",
+            format!("cannot move '{name}' along {axis}: held by {key}"),
+            way_out,
+            ExitCode::RefusedByCheck,
+        )
+        .with_details(serde_json::json!({
+            "name": name,
+            "axis": axis,
+            "key": key,
+        }))
+    }
+
+    pub fn locked(target: &str, why: &str, how: impl Into<String>) -> Self {
+        let how = how.into();
+        Self::new(
+            "scene.locked",
+            format!("'{target}' is locked ({why}): {how}"),
+            format!("unlock first with: rendom scene unlock {target}"),
+            ExitCode::RefusedByCheck,
+        )
+        .with_details(serde_json::json!({
+            "target": target,
+            "why": why,
+            "how": how,
+        }))
+    }
+
+    pub fn shader_uses_name(
+        old_name: &str,
+        new_name: &str,
+        identifier: &str,
+        files: &[Value],
+    ) -> Self {
+        let file_names: Vec<String> = files
+            .iter()
+            .filter_map(|v| {
+                let file = v.get("file")?.as_str()?;
+                let lines = v
+                    .get("lines")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_u64)
+                            .map(|n| n.to_string())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .unwrap_or_default();
+                if lines.is_empty() {
+                    Some(file.to_string())
+                } else {
+                    Some(format!("{file}:{lines}"))
+                }
+            })
+            .collect();
+        Self::new(
+            "scene.shader_uses_name",
+            format!(
+                "cannot rename '{old_name}' to '{new_name}' without confirmation: shader files use {identifier}: {}",
+                file_names.join(", ")
+            ),
+            format!(
+                "update {identifier} in those shader files, or repeat with confirm_shaders (--confirm): rendom scene rename {old_name} {new_name} --confirm"
+            ),
+            ExitCode::RefusedByCheck,
+        )
+        .with_details(serde_json::json!({
+            "old_name": old_name,
+            "new_name": new_name,
+            "identifier": identifier,
+            "files": files,
+        }))
+    }
+
+    pub fn apply_syntax(line: usize, reason: &str, next: impl Into<String>) -> Self {
+        Self::new(
+            "scene.apply_syntax",
+            format!("line {line}: {reason}"),
+            next,
+            ExitCode::Usage,
+        )
+        .with_details(serde_json::json!({
+            "line": line,
+        }))
+    }
+
+    pub fn invalid_value(what: &str, reason: &str, next: impl Into<String>) -> Self {
+        Self::new(
+            "scene.invalid_value",
+            format!("invalid value for '{what}': {reason}"),
+            next,
+            ExitCode::Usage,
+        )
+        .with_details(serde_json::json!({
+            "what": what,
+        }))
+    }
+
     pub fn io(context: &str, err: std::io::Error) -> Self {
         Self::new(
             "store.io",

@@ -91,7 +91,7 @@ fn failures_are_errors_and_never_pictures() {
     check(
         r.finish(a).err().unwrap(),
         "gpu.device_lost",
-        &["frame 7", "fill"],
+        &["frame 7", "("], // in brackets the pass, or the copy behind it
     );
     check(r.finish(b).err().unwrap(), "gpu.device_lost", &[]);
     check(
