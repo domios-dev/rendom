@@ -71,6 +71,8 @@ pub struct Seen {
     pub share: BufferId,
     /// The hits of the camera's rays, for the layers and for dust.
     pub hits: BufferId,
+    /// What the fog did before these hits; only when the film has a last pass of its own.
+    pub(crate) fog: Option<BufferId>,
 }
 
 /// The finished frame.
@@ -240,6 +242,8 @@ struct OurKernels {
     lamps: Kernel,
     ask: Kernel,
     air: Kernel,
+    /// Keeps the fog for a last pass of the film.
+    fog: Option<Kernel>,
     light: Kernel,
     add: Kernel,
     divide: Kernel,
@@ -259,7 +263,7 @@ pub struct Look<'a> {
     panes: Vec<Panes>,
 }
 
-fn include(text: &Path) -> String {
+pub(crate) fn include(text: &Path) -> String {
     let path = std::path::absolute(text).unwrap_or_else(|_| text.into());
     format!(
         "#include \"{}\"\n",
@@ -268,13 +272,13 @@ fn include(text: &Path) -> String {
 }
 
 /// Binds what the shader really uses; the compiler drops the rest.
-struct Bind<'g, 'k> {
+pub(crate) struct Bind<'g, 'k> {
     pass: PassBuilder<'g>,
     kernel: &'k Kernel,
 }
 
 impl<'g, 'k> Bind<'g, 'k> {
-    fn new(g: &'g mut Graph, name: &str, kernel: &'k Kernel) -> Self {
+    pub(crate) fn new(g: &'g mut Graph, name: &str, kernel: &'k Kernel) -> Self {
         Bind {
             pass: g.pass(name, kernel),
             kernel,
@@ -283,29 +287,29 @@ impl<'g, 'k> Bind<'g, 'k> {
     fn wants(&self, name: &str) -> bool {
         self.kernel.layout().param(name).is_some()
     }
-    fn constants<T: NoUninit>(mut self, name: &str, value: &T) -> Self {
+    pub(crate) fn constants<T: NoUninit>(mut self, name: &str, value: &T) -> Self {
         if self.wants(name) {
             self.pass = self.pass.constants(name, value);
         }
         self
     }
-    fn read(mut self, name: &str, id: impl Into<Id>) -> Self {
+    pub(crate) fn read(mut self, name: &str, id: impl Into<Id>) -> Self {
         if self.wants(name) {
             self.pass = self.pass.read(name, id);
         }
         self
     }
-    fn write(mut self, name: &str, id: impl Into<Id>) -> Self {
+    pub(crate) fn write(mut self, name: &str, id: impl Into<Id>) -> Self {
         self.pass = self.pass.write(name, id);
         self
     }
-    fn update(mut self, name: &str, id: impl Into<Id>) -> Self {
+    pub(crate) fn update(mut self, name: &str, id: impl Into<Id>) -> Self {
         if self.wants(name) {
             self.pass = self.pass.update(name, id);
         }
         self
     }
-    fn threads(self, size: [u32; 2]) {
+    pub(crate) fn threads(self, size: [u32; 2]) {
         self.pass.threads([size[0], size[1], 1]);
     }
 }
@@ -326,7 +330,7 @@ struct Buffers {
     set: LookStage,
 }
 
-fn list<T: NoUninit + Zeroable>(g: &mut Graph, name: &str, data: &[T]) -> BufferId {
+pub(crate) fn list<T: NoUninit + Zeroable>(g: &mut Graph, name: &str, data: &[T]) -> BufferId {
     // a buffer cannot be empty
     let nothing = [T::zeroed()];
     let data = if data.is_empty() { &nothing } else { data };
@@ -441,6 +445,10 @@ impl<'a> Look<'a> {
             lamps: add(source("lamps"))?,
             ask: add(source("ask"))?,
             air: add(air)?,
+            fog: match films.picture {
+                Some(_) => Some(add(source("styles/air"))?),
+                None => None,
+            },
             light: add(light)?,
             add: add(source("add"))?,
             divide: add(finish("DIVIDE"))?,
@@ -740,7 +748,7 @@ impl<'a> Look<'a> {
             .write("share", share)
             .threads(m.size);
 
-        let mut first = None;
+        let (mut first, mut fog) = (None, None);
         for bounce in 0..=frame.bounces {
             frame.bounce = bounce;
             let hits = geometry.trace(g, rays, m.size, bounce > 0);
@@ -801,6 +809,16 @@ impl<'a> Look<'a> {
                     .update("light", light)
                     .threads(m.size);
             }
+            if let (0, Some(kernel)) = (bounce, &self.ours.fog) {
+                let kept = per_pixel(g, "fog", crate::styles::FOG);
+                Bind::new(g, "picture.fog", kernel)
+                    .constants("frame", &frame)
+                    .read("paths", paths)
+                    .read("light", light)
+                    .write("fog", kept)
+                    .threads(m.size);
+                fog = Some(kept);
+            }
             Bind::new(g, "light", &self.ours.light)
                 .constants("frame", &frame)
                 .read("hits", hits)
@@ -822,6 +840,7 @@ impl<'a> Look<'a> {
             light,
             share,
             hits: first.expect("the camera's rays are always traced"),
+            fog,
         })
     }
 

@@ -11,7 +11,7 @@ use rendom_core::{Digest, Error, Failure, PieceNow, Tick};
 use rendom_gpu::{Device, Kernel};
 use rendom_graph::{BufferId, Graph as Passes, Readback, Report, Runner};
 use rendom_image::{ColorSpace, Frame, FrameMetadata, Image, ImageDescriptor, Layer, PixelFormat};
-use rendom_look::Sums;
+use rendom_look::{Sums, styles::Kept};
 use rendom_scene::state_at;
 
 /// `Params` in `layers.slang`.
@@ -123,6 +123,8 @@ impl<'a> Renderer<'a> {
         let mut passes = Passes::new(format!("frame {frame}"));
         let rest = passes.buffer(&self.world.rest);
         let sums = Sums::new(&mut passes, self.quality.size);
+        let last = self.parts.last.as_ref();
+        let kept = last.map(|last| last.keep(&mut passes, self.quality.size));
         let mut layers = None;
         let close = open + length;
         self.parts
@@ -139,7 +141,7 @@ impl<'a> Renderer<'a> {
                 sample,
                 size: self.quality.size,
             };
-            let hits = self.sample(&mut passes, rest, sums, &moment)?;
+            let hits = self.sample(&mut passes, rest, sums, kept, &moment)?;
             if sample == 0 {
                 layers = Some(self.layers(&mut passes, hits, &moment));
             }
@@ -151,6 +153,19 @@ impl<'a> Renderer<'a> {
             .parts
             .look
             .finish(&mut passes, sums, &first, size, samples, frame)?;
+        let finished = match (&self.parts.last, kept) {
+            (Some(last), Some(kept)) => last.finish(
+                &mut passes,
+                finished,
+                kept,
+                rest,
+                &first,
+                size,
+                samples,
+                frame,
+            )?,
+            _ => finished,
+        };
         let colour = passes.read_back(finished.linear);
         let picture = passes.read_back(finished.picture);
         let mut metadata = FrameMetadata::new(frame);
@@ -176,12 +191,14 @@ impl<'a> Renderer<'a> {
         passes: &mut Passes,
         rest: BufferId,
         sums: Sums,
+        kept: Option<Kept>,
         moment: &Moment,
     ) -> Result<BufferId, Error> {
         let Parts {
             movers,
             geometry,
             look,
+            last,
         } = &mut self.parts;
         let rows = self.world.rows;
         let now = passes.temp_buffer("pieces now", size_of::<PieceNow>() as u64 * u64::from(rows));
@@ -204,6 +221,9 @@ impl<'a> Renderer<'a> {
         };
         let seen = look.sample(passes, &at, rest, &asked)?;
         look.add(passes, &seen, sums, &at);
+        if let (Some(last), Some(kept)) = (last, kept) {
+            last.gather(passes, &at, &seen, rest, kept);
+        }
         Ok(seen.hits)
     }
 

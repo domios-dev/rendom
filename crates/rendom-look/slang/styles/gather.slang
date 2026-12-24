@@ -1,0 +1,117 @@
+// Adds one sample to what the last pass reads: the things in each pixel, and the borders between pixels.
+// Borders are looked for in every sample and not in the finished picture. Their sum is a smooth number that follows an
+// edge through the pixels, and it blurs with a moving stone; so a line drawn from it neither steps nor flickers.
+import hit;
+import piece;
+#include "records.slang"
+
+struct Gather { uint2 size; uint sample; float pixel; float4 right; float4 middle; float4 up; };
+ConstantBuffer<Gather> gather;
+StructuredBuffer<Hit> hits;
+StructuredBuffer<PieceRest> rest;
+StructuredBuffer<float3> light;
+StructuredBuffer<float> share;
+StructuredBuffer<Air2> fog;
+RWStructuredBuffer<Cell> cells;
+RWStructuredBuffer<Border> borders;
+RWStructuredBuffer<Air2> fog_sum;
+
+// The place in the finished building, in metres: the same for all stones of a wall, and it flies with each stone.
+float3 home_of(Hit h)
+{
+    if (h.row == NO_PIECE) return h.pattern_point;
+    PieceRest r = rest[h.row];
+    return r.rest_place + rotate(r.rest_turn, r.anchor_place + rotate(r.anchor_turn, h.pattern_point));
+}
+
+float3 way_there(uint2 pixel)
+{
+    float2 at = (float2(pixel) + 0.5) / float2(gather.size);
+    return normalize(gather.middle.xyz + gather.right.xyz * (2.0 * at.x - 1.0) + gather.up.xyz * (1.0 - 2.0 * at.y));
+}
+
+// Only what a border needs of a hit: this runs for every sample.
+struct Side { float3 place; float distance; float3 normal; uint object; uint row; uint at; };
+Side side_of(uint at)
+{
+    return { hits[at].place, hits[at].distance, hits[at].normal, hits[at].object, hits[at].row, at };
+}
+
+void border(Side a, uint2 to, uint way, inout Border sum)
+{
+    if (any(to >= gather.size)) return;
+    Side b = side_of(to.y * gather.size.x + to.x);
+    bool sky_a = a.distance < 0.0, sky_b = b.distance < 0.0;
+    if (sky_a && sky_b) return;
+    bool a_near = sky_b || (!sky_a && a.distance <= b.distance);
+    Side near = a_near ? a : b;
+    float jump = 1000.0, crease = 0.0;
+    if (!sky_a && !sky_b)
+    {
+        // off the plane of the one and of the other: 0 along a wall seen from the side, however far the places are apart
+        float3 d = b.place - a.place;
+        jump = min(abs(dot(a.normal, d)), abs(dot(b.normal, d)));
+        crease = smoothstep(0.15, 0.45, 1.0 - dot(a.normal, b.normal));
+    }
+    float pixel = gather.pixel * near.distance;
+    float outline = smoothstep(1.5 * pixel, 5.0 * pixel, jump);
+    float joint = a.row != b.row || a.object != b.object ? 1.0 - outline : 0.0;
+    crease *= 1.0 - outline;
+    float weight = outline + 0.05 * (joint + crease);
+    if (weight <= 0.0) return;
+    sum.outline[way] += outline;
+    sum.joint[way] += joint;
+    sum.crease[way] += crease;
+    sum.jump += weight * log2(1.0 + jump);
+    sum.depth += weight * near.distance;
+    sum.home += weight * home_of(hits[near.at]);
+    sum.weight += weight;
+}
+
+[shader("compute")] [numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= gather.size)) return;
+    uint at = id.y * gather.size.x + id.x;
+    bool first = gather.sample == 0;
+    Side h = side_of(at);
+    bool sky = h.distance < 0.0;
+
+    Air2 air = fog[at];
+    if (!first) { air.clear += fog_sum[at].clear; air.light += fog_sum[at].light; }
+    fog_sum[at] = air;
+
+    // the sky is a thing as well; its home is the way there
+    uint object = sky ? 0 : h.object, row = sky ? NO_PIECE : h.row;
+    for (uint i = 0; i < PARTS; i++)
+    {
+        uint to = PARTS * at + i;
+        float count = first ? 0.0 : cells[to].count;
+        if (count > 0.0 && (cells[to].object != object || cells[to].row != row)) continue;
+        Cell c;
+        if (count > 0.0) c = cells[to];
+        else c = { object, row, sky ? NO_PIECE : hits[at].piece, sky ? 0 : hits[at].seed, float3(0), 0, float3(0), 0, float3(0), 0 };
+        c.home += sky ? way_there(id.xy) : home_of(hits[at]);
+        c.share += share[at];
+        c.normal += sky ? float3(0.0) : h.normal;
+        c.depth += sky ? 1.0 : h.distance;
+        c.light += light[at];
+        c.count += 1.0;
+        cells[to] = c;
+        break;
+    }
+    if (first) for (uint i = 1; i < PARTS; i++) cells[PARTS * at + i].count = 0.0;
+
+    Border b = { float2(0), float2(0), float2(0), 0, 0, float3(0), 0 };
+    border(h, id.xy + uint2(1, 0), 0, b);
+    border(h, id.xy + uint2(0, 1), 1, b);
+    if (first) borders[at] = b;
+    else if (b.weight > 0.0)
+    {
+        // most pixels lie on no border and end before this
+        Border s = borders[at];
+        s.outline += b.outline; s.joint += b.joint; s.crease += b.crease;
+        s.jump += b.jump; s.depth += b.depth; s.home += b.home; s.weight += b.weight;
+        borders[at] = s;
+    }
+}

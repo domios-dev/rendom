@@ -83,7 +83,7 @@ pub fn scan_shader_references(
 
     // 1. Explicitly named shader files in the scene document.
     if let Some(film) = scene.get("film").and_then(Value::as_object) {
-        for key in ["distance", "light", "air"] {
+        for key in ["distance", "light", "air", "picture"] {
             if let Some(rel) = film.get(key).and_then(Value::as_str) {
                 let p = base_dir.join(rel);
                 if p.is_file() {

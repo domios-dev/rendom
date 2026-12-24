@@ -35,7 +35,14 @@ const CAMERA_KEY_KEYS: &[&str] = &[
 ];
 const TRACK_KEY_KEYS: &[&str] = &["at", "value", "ease"];
 const LOOK_KEYS: &[&str] = &["kind", "surface", "values"];
-const FILM_KEYS: &[&str] = &["distance", "light", "air", "operators"];
+const FILM_KEYS: &[&str] = &[
+    "distance",
+    "light",
+    "air",
+    "picture",
+    "picture_values",
+    "operators",
+];
 
 fn refused(code: &str, message: String, next: &str) -> Error {
     Error::new(Failure::Refused, code, message, next)
@@ -165,9 +172,7 @@ pub(crate) fn load_scene(
                 pre_errors.push(
                     refused(
                         "scene.invalid_value",
-                        format!(
-                            "object \"{label}\" table \"file\" must be a relative path string"
-                        ),
+                        format!("object \"{label}\" table \"file\" must be a relative path string"),
                         "write \"table\": {\"file\": \"tables/name.<digest8>.json\"}",
                     )
                     .at(file, line),
