@@ -223,27 +223,9 @@ pub struct LayoutGroup {
     pub lift: Option<f64>,
 }
 
-/// Ease mode in layout camera keys. `"stop"` maps to `Ease::Line` on the key that stops a move.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LayoutEase {
-    /// Linear interpolation to the next key.
-    #[default]
-    Line,
-    /// Hold until the next key.
-    Hold,
-    /// Stop at this key (maps to `Ease::Line`).
-    Stop,
-}
-
-impl From<LayoutEase> for Ease {
-    fn from(ease: LayoutEase) -> Self {
-        match ease {
-            LayoutEase::Line | LayoutEase::Stop => Ease::Line,
-            LayoutEase::Hold => Ease::Hold,
-        }
-    }
-}
+/// Ease mode in layout camera keys (re-exported from `rendom_scene::Ease`, which accepts `"stop"`
+/// as an alias for `Out`).
+pub type LayoutEase = Ease;
 
 /// Camera specification: either a single camera or a timed list of camera keys.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -273,6 +255,9 @@ pub struct CameraSpec {
     /// Lens aperture diameter in metres (defaults to 0.0).
     #[serde(default)]
     pub aperture: f32,
+    /// Lens shift `[sideways, up]` in shares of the picture height (defaults to `[0, 0]`).
+    #[serde(default)]
+    pub shift: [f32; 2],
     /// Camera eye height in metres for camera-by-intent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eye_z: Option<f64>,
@@ -307,6 +292,9 @@ pub struct LayoutCameraKey {
     /// Lens aperture diameter in metres.
     #[serde(default)]
     pub aperture: f32,
+    /// Lens shift `[sideways, up]` in shares of the picture height (defaults to `[0, 0]`).
+    #[serde(default)]
+    pub shift: [f32; 2],
     /// Camera eye height in metres for camera-by-intent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eye_z: Option<f64>,
@@ -327,6 +315,7 @@ impl LayoutCameraKey {
             vfov: self.vfov,
             focus: self.focus,
             aperture: self.aperture,
+            shift: self.shift,
             eye_z: self.eye_z,
             round: self.round,
             want: self.want.clone(),
@@ -356,6 +345,8 @@ pub struct CameraIntent {
     pub focus: Option<f32>,
     /// Lens aperture.
     pub aperture: f32,
+    /// Lens shift `[sideways, up]` in shares of the picture height.
+    pub shift: [f32; 2],
     /// Subject object or group name.
     pub subject: Name,
     /// Desired projected height in points (0..100).
@@ -385,6 +376,23 @@ impl CameraSpec {
             ));
         }
 
+        if !self.shift.iter().all(|v| v.is_finite()) {
+            return Err(Error::new(
+                Failure::Refused,
+                "camera.no_answer",
+                format!("camera shift {:?} contains a non-finite number", self.shift),
+                "give finite numbers for shift: [sideways, up]",
+            ));
+        }
+        if !self.aperture.is_finite() || self.focus.is_some_and(|f| !f.is_finite()) {
+            return Err(Error::new(
+                Failure::Refused,
+                "camera.no_answer",
+                "camera focus or aperture is not finite",
+                "give finite numbers for focus and aperture",
+            ));
+        }
+
         if has_plain {
             let (Some(pos), Some(target)) = (self.pos, self.target) else {
                 return Err(Error::new(
@@ -394,6 +402,14 @@ impl CameraSpec {
                     "give pos: [x, y, z] and target: [x, y, z]",
                 ));
             };
+            if !pos.iter().all(|v| v.is_finite()) || !target.iter().all(|v| v.is_finite()) {
+                return Err(Error::new(
+                    Failure::Refused,
+                    "camera.no_answer",
+                    "plain camera pos or target contains a non-finite number",
+                    "give finite metres for pos and target",
+                ));
+            }
             if !self.vfov.is_finite() || self.vfov <= 0.0 || self.vfov >= 180.0 {
                 return Err(Error::new(
                     Failure::Refused,
@@ -408,6 +424,7 @@ impl CameraSpec {
                 vfov: self.vfov as f32,
                 focus: self.focus.unwrap_or(1.0),
                 aperture: self.aperture,
+                shift: self.shift,
             }));
         }
 
@@ -560,6 +577,7 @@ impl CameraSpec {
             round: self.round,
             focus: self.focus,
             aperture: self.aperture,
+            shift: self.shift,
             subject,
             height,
             x: x.unwrap_or(50.0),

@@ -74,6 +74,9 @@ pub struct CameraSolveReport {
     pub target: [f32; 3],
     /// Vertical field of view in degrees.
     pub vfov: f32,
+    /// Lens shift `[sideways, up]` in shares of the picture height.
+    #[serde(default)]
+    pub shift: [f32; 2],
     /// Asked and achieved value for each wish.
     pub wishes: Vec<WishResult>,
 }
@@ -102,7 +105,8 @@ pub fn project_boxes_camera(boxes: &[WorldBox], camera: &Camera, aspect: f32) ->
     Some(ScreenBox { x0, y0, x1, y1 })
 }
 
-/// Horizon Y in screen points (0 top to 100 bottom) for a `rendom_core::Camera`.
+/// Horizon Y in screen points (0 top to 100 bottom) for a `rendom_core::Camera`, including
+/// vertical lens shift `camera.shift[1]`.
 pub fn horizon_y_camera(camera: &Camera) -> f64 {
     let [_right, forward, up] = camera.axes();
     let fx = f64::from(forward[0]);
@@ -115,7 +119,7 @@ pub fn horizon_y_camera(camera: &Camera) -> f64 {
     let depth = flat[0] * f64::from(forward[0]) + flat[1] * f64::from(forward[1]);
     let up_dot = flat[0] * f64::from(up[0]) + flat[1] * f64::from(up[1]);
     let half = (f64::from(camera.vfov).to_radians() * 0.5).tan() * depth;
-    50.0 - 50.0 * up_dot / half
+    50.0 - 50.0 * up_dot / half + 100.0 * f64::from(camera.shift[1])
 }
 
 /// Exact `f64` camera basis and projection, matching `rendom_core::Camera::screen`.
@@ -124,6 +128,7 @@ struct Cam64 {
     pos: [f64; 3],
     target: [f64; 3],
     vfov: f64,
+    shift: [f64; 2],
     right: [f64; 3],
     forward: [f64; 3],
     up: [f64; 3],
@@ -131,7 +136,17 @@ struct Cam64 {
 }
 
 impl Cam64 {
-    fn from_params(mid: [f64; 3], eye_z: f64, az: f64, d: f64, yaw: f64, pit: f64, vfov: f64) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    fn from_params(
+        mid: [f64; 3],
+        eye_z: f64,
+        az: f64,
+        d: f64,
+        yaw: f64,
+        pit: f64,
+        vfov: f64,
+        shift: [f64; 2],
+    ) -> Self {
         let pos = [mid[0] + d * az.sin(), mid[1] - d * az.cos(), eye_z];
         let h = yaw - az;
         let cp = pit.cos();
@@ -153,6 +168,7 @@ impl Cam64 {
             pos,
             target,
             vfov,
+            shift,
             right,
             forward,
             up,
@@ -176,8 +192,8 @@ impl Cam64 {
             let half = self.half_h * depth;
             let rx = wx * self.right[0] + wy * self.right[1] + wz * self.right[2];
             let ry = wx * self.up[0] + wy * self.up[1] + wz * self.up[2];
-            let px = 50.0 + 50.0 * rx / (half * aspect);
-            let py = 50.0 - 50.0 * ry / half;
+            let px = 50.0 + 50.0 * rx / (half * aspect) - 100.0 * self.shift[0] / aspect;
+            let py = 50.0 - 50.0 * ry / half + 100.0 * self.shift[1];
             x0 = x0.min(px);
             y0 = y0.min(py);
             x1 = x1.max(px);
@@ -197,6 +213,7 @@ impl Cam64 {
             vfov: self.vfov as f32,
             focus: focus.unwrap_or(1.0),
             aperture,
+            shift: [self.shift[0] as f32, self.shift[1] as f32],
         }
     }
 }
@@ -230,9 +247,16 @@ fn try_solve_with_vfov(
     vfov: f64,
     aspect: f64,
 ) -> Result<Cam64, Option<Box<Cam64>>> {
-    if intent.height <= 0.0 || intent.height > 100.0 || !vfov.is_finite() || vfov <= 0.0 || vfov >= 180.0 {
+    if intent.height <= 0.0
+        || intent.height > 100.0
+        || !vfov.is_finite()
+        || vfov <= 0.0
+        || vfov >= 180.0
+        || !intent.shift.iter().all(|v| v.is_finite())
+    {
         return Err(None);
     }
+    let shift = [f64::from(intent.shift[0]), f64::from(intent.shift[1])];
     let mid = [
         0.5 * (lo[0] + hi[0]),
         0.5 * (lo[1] + hi[1]),
@@ -241,9 +265,9 @@ fn try_solve_with_vfov(
     let az = intent.round.to_radians();
     let half_h = (vfov.to_radians() * 0.5).tan();
 
-    // Closed-form pitch from horizon_y:
-    // horizon_y = 50 + 50 * tan(pit) / tan(vfov/2)
-    let tan_pit = ((intent.horizon_y - 50.0) / 50.0) * half_h;
+    // Closed-form pitch from horizon_y, accounting for vertical lens shift[1]:
+    // horizon_y = 50 + 50 * tan(pit) / tan(vfov/2) + 100 * shift[1]
+    let tan_pit = ((intent.horizon_y - 50.0 - 100.0 * shift[1]) / 50.0) * half_h;
     let pit = tan_pit.atan();
     if pit.abs() >= std::f64::consts::FRAC_PI_2 - 1e-4 {
         return Err(None);
@@ -252,14 +276,14 @@ fn try_solve_with_vfov(
     let subject_h = (hi[2] - lo[2]).max(1e-4);
     let subject_r = 0.5 * ((hi[0] - lo[0]).hypot(hi[1] - lo[1]));
     let d0 = (subject_h / (intent.height / 100.0) / (2.0 * half_h)).max(subject_r + 1.0);
-    // Initial yaw estimate: to put subject at screen x, turn camera by roughly -atan((x-50)/50 * half_h * aspect)
-    let yaw0 = -(((intent.x - 50.0) / 50.0) * half_h * aspect).atan();
+    // Initial yaw estimate, accounting for horizontal lens shift[0]:
+    let yaw0 = -(((intent.x - 50.0 + 100.0 * shift[0] / aspect) / 50.0) * half_h * aspect).atan();
 
     let eval_2d = |d: f64, yaw: f64| -> Option<(Cam64, [f64; 2])> {
         if d <= 1e-4 || !d.is_finite() || !yaw.is_finite() || yaw.abs() > 1.55 {
             return None;
         }
-        let cam = Cam64::from_params(mid, intent.eye_z, az, d, yaw, pit, vfov);
+        let cam = Cam64::from_params(mid, intent.eye_z, az, d, yaw, pit, vfov, shift);
         let sb = cam.project_corners(corners, aspect)?;
         Some((cam, [sb.height() - intent.height, sb.mid_x() - intent.x]))
     };
@@ -303,7 +327,7 @@ fn try_solve_with_vfov(
         for _ in 0..50 {
             let max_e = e[0].abs().max(e[1].abs());
             if max_e < 1e-6 {
-                let cam = Cam64::from_params(mid, intent.eye_z, az, d, yaw, pit, vfov);
+                let cam = Cam64::from_params(mid, intent.eye_z, az, d, yaw, pit, vfov, shift);
                 return Ok(cam);
             }
 
@@ -353,7 +377,7 @@ fn try_solve_with_vfov(
             }
         }
         if e[0].abs().max(e[1].abs()) < 1e-5 {
-            return Ok(Cam64::from_params(mid, intent.eye_z, az, d, yaw, pit, vfov));
+            return Ok(Cam64::from_params(mid, intent.eye_z, az, d, yaw, pit, vfov, shift));
         }
     }
 
@@ -434,6 +458,7 @@ pub fn solve_camera_intent(
                         pos: camera.pos,
                         target: camera.target,
                         vfov: camera.vfov,
+                        shift: camera.shift,
                         wishes,
                     };
                     return Ok((camera, report));
@@ -588,7 +613,8 @@ pub fn solve_screen_x(
 
     let [r, f, _u] = camera.axes();
     let half_h = (f64::from(camera.vfov).to_radians() * 0.5).tan();
-    let u = ((target_screen_x - 50.0) / 50.0) * half_h * aspect;
+    let u = ((target_screen_x - 50.0) / 50.0) * half_h * aspect
+        + 2.0 * f64::from(camera.shift[0]) * half_h;
     // Solve dot([x, y, z] - cam.pos, right - u * forward) = 0 for x.
     let n = [
         f64::from(r[0]) - u * f64::from(f[0]),

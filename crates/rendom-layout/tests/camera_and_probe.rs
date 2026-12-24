@@ -127,6 +127,7 @@ fn camera_errors_no_answer_too_many_and_circle() {
             round: 0.0,
             focus: None,
             aperture: 0.0,
+            shift: [0.0, 0.0],
             subject: Name::new("castle").unwrap(),
             height: 80.0,
             x: 40.0,
@@ -185,6 +186,7 @@ fn camera_solver_never_returns_result_missing_wish_by_more_than_0_1_point() {
                         round,
                         focus: None,
                         aperture: 0.0,
+                        shift: [0.0, 0.0],
                         subject: Name::new("castle").unwrap(),
                         height,
                         x,
@@ -342,6 +344,7 @@ fn range_probe_catches_mid_shot_out_of_frame_on_castle_draft() {
                 vfov,
                 focus: 1.0,
                 aperture: 0.0,
+                shift: [0.0, 0.0],
             },
         });
     }
@@ -520,4 +523,109 @@ fn linear_range_probe_reports_exact_first_and_last_bad_frame() {
     assert_eq!(r.worst.frame, Some(24)); // worst at exactly t = 1.0 s (frame 24)
     assert!(r.first_bad_frame.unwrap() > 0 && r.first_bad_frame.unwrap() < 24);
     assert!(r.last_bad_frame.unwrap() > 24 && r.last_bad_frame.unwrap() < 48);
+}
+
+#[test]
+fn camera_shift_horizon_plain_mixing_intent_and_screen_placement() {
+    let aspect = 9.0_f32 / 16.0;
+
+    // 1. horizon_y_camera matches Camera::screen of a very far point at eye height,
+    // with shift = [0.1, 0.2] (tested both level and pitched).
+    for target in [[0.0_f32, 10.0, 7.0], [2.5, 10.0, 5.2], [-3.0, 8.0, 9.4]] {
+        let cam = Camera {
+            pos: [0.0, -20.0, 7.0],
+            target,
+            vfov: 30.0,
+            focus: 1.0,
+            aperture: 0.0,
+            shift: [0.1, 0.2],
+        };
+        let [_r, forward, _u] = cam.axes();
+        let hlen = forward[0].hypot(forward[1]);
+        let far_at_eye_height = [
+            cam.pos[0] + (forward[0] / hlen) * 1.0e6,
+            cam.pos[1] + (forward[1] / hlen) * 1.0e6,
+            cam.pos[2],
+        ];
+        let ([_sx, sy], _depth) = cam.screen(far_at_eye_height, aspect).expect("far point");
+        let hz = horizon_y_camera(&cam);
+        assert!(
+            (hz - f64::from(sy) * 100.0).abs() < 1e-3,
+            "horizon_y_camera {hz} != Camera::screen far y {}",
+            f64::from(sy) * 100.0
+        );
+    }
+
+    // 2. Plain camera passes shift through and mixes shift between keys; screen placement at
+    // midpoint sees the exact mixed shift [0.05, 0.1].
+    let plain_mix = r#"{
+        "schema": "rendom.scene/1", "name": "shift_mix", "frame": [1080, 1920], "seed": 1,
+        "objects": [
+            {"name": "table", "class": "stage", "size": [60, 60, 0.2], "at": [0, 0, -0.1]},
+            {"name": "person", "class": "person", "size": [0.5, 0.35, 1.75], "on": "table",
+             "front_of": "table", "gap": -25, "screen": {"x": 75, "at": 1}}
+        ],
+        "shots": [
+            {"name": "s1", "from": 0, "to": 2.1,
+             "camera": [
+                {"at": 0, "pos": [0, -20, 2], "target": [0, 0, 2], "vfov": 35, "shift": [0.0, 0.0]},
+                {"at": 2, "pos": [0, -20, 2], "target": [0, 0, 2], "vfov": 35, "shift": [0.1, 0.2]}
+             ]}
+        ]
+    }"#;
+    let strikes = Strikes::default();
+    let solved_mix = solve(&LayoutScene::read("shift_mix", plain_mix).unwrap(), &strikes).unwrap();
+    assert_eq!(solved_mix.scene.shots[0].camera[0].camera.shift, [0.0, 0.0]);
+    assert_eq!(solved_mix.scene.shots[0].camera[1].camera.shift, [0.1, 0.2]);
+    let state_mid =
+        rendom_scene::state_at(&solved_mix.scene, &strikes, Tick::from_seconds(1.0)).unwrap();
+    assert!((state_mid.camera.shift[0] - 0.05).abs() < 1e-6);
+    assert!((state_mid.camera.shift[1] - 0.1).abs() < 1e-6);
+    let person_mid = state_mid.object("person").unwrap();
+    let sb_mid = project_boxes_camera(&[person_mid.space], &state_mid.camera, aspect).unwrap();
+    assert!(
+        (sb_mid.mid_x() - 75.0).abs() <= MAX_WISH_ERROR,
+        "midpoint shifted screen.x got {}, expected 75.0",
+        sb_mid.mid_x()
+    );
+
+    // 3. Camera by intent with non-zero shift keeps all 3 wishes AND screen-placed person exact.
+    let time = castle_time();
+    let mut shifted_castle = doc_scene();
+    if let rendom_layout::ShotCamera::Single(ref mut cam) = shifted_castle.shots[0].camera {
+        cam.shift = [0.1, 0.2];
+    }
+    let solved_sh = solve(&shifted_castle, &time.strikes).unwrap();
+    let cam_sh = &solved_sh.scene.shots[0].camera[0].camera;
+    assert_eq!(cam_sh.shift, [0.1, 0.2]);
+    let report = &solved_sh.camera_reports[&Name::new("model_shot").unwrap()][0];
+    assert_eq!(report.shift, [0.1, 0.2]);
+    for w in &report.wishes {
+        assert!(
+            w.missing.abs() <= MAX_WISH_ERROR,
+            "shifted wish {} missed by {}",
+            w.what,
+            w.missing
+        );
+    }
+    let person_sh = solved_sh.scene.object("person").unwrap();
+    let pb = project_boxes_camera(
+        &[rendom_layout::object_world_box(person_sh)],
+        cam_sh,
+        aspect,
+    )
+    .unwrap();
+    assert!(
+        (pb.mid_x() - 82.0).abs() <= MAX_WISH_ERROR,
+        "shifted person screen.x got {}, expected 82.0",
+        pb.mid_x()
+    );
+
+    // 4. Non-finite shift is refused cleanly.
+    let mut bad_shift = doc_scene();
+    if let rendom_layout::ShotCamera::Single(ref mut cam) = bad_shift.shots[0].camera {
+        cam.shift = [f32::NAN, 0.0];
+    }
+    let err = solve(&bad_shift, &time.strikes).unwrap_err();
+    assert_eq!(err.code, "camera.no_answer");
 }

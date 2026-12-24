@@ -606,6 +606,13 @@ fn check_internal(
         9.0 / 16.0
     };
 
+    let any_moving_solid = objs.iter().any(|o| {
+        matches!(
+            &o.build,
+            Build::Solid { operators, .. } if !operators.nodes.is_empty()
+        )
+    });
+
     for shot in &scene.shots {
         let (Ok(from), Ok(to)) = (shot.from.resolve(strikes), shot.to.resolve(strikes)) else {
             continue;
@@ -613,23 +620,26 @@ fn check_internal(
         if to <= from {
             continue;
         }
-        // Sample start, midpoint and end of the shot (plus every camera key tick).
+        // Sample start, midpoint and end (plus camera keys) when camera or solids move;
+        // for a static single-key shot with static solids, one sample suffices.
         let mut ticks = vec![from];
-        let mid = rendom_core::Tick((from.0 + to.0) / 2);
-        if mid > from && mid < to {
-            ticks.push(mid);
-        }
-        let end = rendom_core::Tick(to.0 - 1);
-        if end > from {
-            ticks.push(end);
-        }
-        for key in &shot.camera {
-            if let Ok(t) = key.at.resolve(strikes)
-                && t >= from
-                && t < to
-                && !ticks.contains(&t)
-            {
-                ticks.push(t);
+        if shot.camera.len() > 1 || any_moving_solid {
+            let mid = rendom_core::Tick((from.0 + to.0) / 2);
+            if mid > from && mid < to {
+                ticks.push(mid);
+            }
+            let end = rendom_core::Tick(to.0 - 1);
+            if end > from {
+                ticks.push(end);
+            }
+            for key in &shot.camera {
+                if let Ok(t) = key.at.resolve(strikes)
+                    && t >= from
+                    && t < to
+                    && !ticks.contains(&t)
+                {
+                    ticks.push(t);
+                }
             }
         }
 
@@ -637,22 +647,34 @@ fn check_internal(
         let mut worst_block: BTreeMap<Name, (f64, f64)> = BTreeMap::new(); // obj -> (max_pct, depth)
 
         for tick in ticks {
-            let Ok(fs) = state_at(scene, strikes, tick) else {
-                continue;
+            let dyn_state = if any_moving_solid {
+                state_at(scene, strikes, tick).ok()
+            } else {
+                None
             };
-            let cam = &fs.camera;
+            let cam = if let Some(ref fs) = dyn_state {
+                fs.camera
+            } else {
+                let Ok(c) = crate::solve::camera_at_tick(&scene.shots, strikes, tick) else {
+                    continue;
+                };
+                c
+            };
             for o in &objs {
+                let space = dyn_state
+                    .as_ref()
+                    .and_then(|fs| fs.object(o.name.as_str()).map(|os| os.space))
+                    .unwrap_or_else(|| object_world_box(o));
+
                 if lookup_class(o.class.as_str()).is_some_and(|c| c.is_reference)
-                    && let Some(os) = fs.object(o.name.as_str())
-                    && box_touches_frame(&os.space, cam, aspect as f32)
+                    && box_touches_frame(&space, &cam, aspect as f32)
                 {
                     has_reference_in_shot = true;
                 }
 
                 // Check block.too_large on `class == "block"` solids and `Build::Pieces` stones.
                 if o.class == "block"
-                    && let Some(os) = fs.object(o.name.as_str())
-                    && let Some((pct, depth)) = block_width_pct(os.space.middle, os.space.size, cam, aspect)
+                    && let Some((pct, depth)) = block_width_pct(space.middle, space.size, &cam, aspect)
                     && pct > MAX_BLOCK_FRAME_PCT
                 {
                     let entry = worst_block.entry(o.name.clone()).or_insert((0.0, depth));
@@ -665,7 +687,8 @@ fn check_internal(
                         (table.column("rest_place"), table.column("full_size"))
                 {
                     for (&p, &sz) in places.iter().zip(fsizes.iter()) {
-                        if let Some((pct, depth)) = block_width_pct(p, sz, cam, aspect)
+                        let world_p = rendom_core::math::add(o.at, rotate(o.turn(), p));
+                        if let Some((pct, depth)) = block_width_pct(world_p, sz, &cam, aspect)
                             && pct > MAX_BLOCK_FRAME_PCT
                         {
                             let entry = worst_block.entry(o.name.clone()).or_insert((0.0, depth));
@@ -846,6 +869,20 @@ pub fn footprint_overlap_share(top: &WorldBox, support: &WorldBox) -> f64 {
     let top_area = f64::from(top.size[0]) * f64::from(top.size[1]);
     if top_area <= 1e-12 {
         return 0.0;
+    }
+    // Zero-allocation fast path for unrotated boxes (the common case).
+    if top.turn == rendom_core::math::UPRIGHT && support.turn == rendom_core::math::UPRIGHT {
+        let ox = ((f64::from(top.middle[0]) + 0.5 * f64::from(top.size[0]))
+            .min(f64::from(support.middle[0]) + 0.5 * f64::from(support.size[0]))
+            - (f64::from(top.middle[0]) - 0.5 * f64::from(top.size[0]))
+                .max(f64::from(support.middle[0]) - 0.5 * f64::from(support.size[0])))
+        .max(0.0);
+        let oy = ((f64::from(top.middle[1]) + 0.5 * f64::from(top.size[1]))
+            .min(f64::from(support.middle[1]) + 0.5 * f64::from(support.size[1]))
+            - (f64::from(top.middle[1]) - 0.5 * f64::from(top.size[1]))
+                .max(f64::from(support.middle[1]) - 0.5 * f64::from(support.size[1])))
+        .max(0.0);
+        return ((ox * oy) / top_area).clamp(0.0, 1.0);
     }
     let clip_rect = xy_polygon(support);
     let mut poly = xy_polygon(top).to_vec();

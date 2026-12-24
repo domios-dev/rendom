@@ -463,6 +463,7 @@ fn find_on_200_object_scene() {
                 vfov: 40.0,
                 focus: None,
                 aperture: 0.0,
+                shift: [0.0, 0.0],
                 eye_z: None,
                 round: 0.0,
                 want: None,

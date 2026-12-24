@@ -311,6 +311,8 @@ fn camera_changed(a: &Camera, b: &Camera) -> bool {
     vec3_changed(a.pos, b.pos)
         || vec3_changed(a.target, b.target)
         || (a.vfov - b.vfov).abs() > 1e-3
+        || (a.shift[0] - b.shift[0]).abs() > 1e-4
+        || (a.shift[1] - b.shift[1]).abs() > 1e-4
 }
 
 fn screen_changed(a: ScreenBox, b: ScreenBox) -> bool {

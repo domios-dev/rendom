@@ -307,6 +307,7 @@ fn build_200_object_scene() -> LayoutScene {
                 vfov: 35.0,
                 focus: None,
                 aperture: 0.0,
+                shift: [0.0, 0.0],
                 eye_z: Some(10.0),
                 round: 0.0,
                 want: Some(want),
