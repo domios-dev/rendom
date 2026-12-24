@@ -14,12 +14,15 @@
 //!   and generated text as well. They can be written as JSON.
 //! - **Memory layout.** Structures lie in memory as in C (scalar layout), so a `#[repr(C)]` Rust struct of the same
 //!   fields fits.
+//! - **Numbers.** Infinities and NaN are kept: the driver may not calculate as if they never occurred, so a broken pixel
+//!   reaches the check of the frame.
 //! - **Images** have no format in the shader; the engine decides it.
 mod cache;
 mod compiler;
 mod error;
 mod layout;
 mod slang;
+mod spirv;
 mod watch;
 
 pub use cache::write_atomic;
