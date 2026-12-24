@@ -1,192 +1,169 @@
-//! Hits and shadows: one ray structure rebuilt for each sample, planes by formula, the field by
-//! walking through it.
+//! The geometry of `rendom-geometry` behind the border of a frame.
 
 use crate::error::of_card;
-use crate::parts::{self, Film, FilmMoment, Moment, Pieces, World};
+use crate::parts::{self, Film, Moment, Pieces, World};
 use crate::shaders::{Shaders, names, values};
-use rendom_core::math::{Turn, Vec3};
-use rendom_core::{Error, Hit};
-use rendom_gpu::{Accel, Instance, Kernel};
-use rendom_graph::{AccelId, BufferId, Graph as Passes, PassBuilder};
-use rendom_scene::Build;
+use rendom_core::math::Vec3;
+use rendom_core::{Error, Tick};
+use rendom_geometry::{
+    Compile, Counts, Field, HIT_BYTES, Now, Pieces as Stones, Plane, World as There, stone_of,
+};
+use rendom_gpu::Kernel;
+use rendom_graph::{BufferId, Finished, Graph as Passes};
+use rendom_motion::Motion;
+use rendom_scene::{Build, FrameState, Scene};
+use rendom_shader::ShaderSource;
 
-/// `Space` in `world.slang`.
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct Space {
-    middle: Vec3,
-    object: u32,
-    turn: Turn,
-    size: Vec3,
-    kind: u32,
-}
+/// Room around the boxes of the field's objects, in metres: a surface may lie exactly on them.
+const ROOM: f32 = 0.01;
 
-/// `World` in `world.slang`.
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::NoUninit)]
-struct Constants {
-    moment: FilmMoment,
-    rays: u32,
-    spaces: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::NoUninit)]
-struct Place {
-    shape: u64,
-    count: u32,
-    unused: u32,
-}
-
-/// What [`parts::Geometry::build`] leaves for the rays of the same sample.
-#[derive(Clone, Copy)]
-struct Built {
-    pieces: Pieces,
-    scene: AccelId,
-    spaces: BufferId,
-    values: BufferId,
-    count: u32,
-}
-
-/// The simple geometry.
+/// Hits and shadows of a film.
 pub struct Geometry {
-    place: Kernel,
-    trace: Kernel,
-    shadow: Kernel,
-    shape: Accel,
-    scene: Accel,
-    built: Option<Built>,
+    own: rendom_geometry::Geometry,
+    groups: Vec<parts::Group>,
+    /// The frame whose passes are being written.
+    now: Option<Now>,
+}
+
+/// Lets the geometry compile with the compiler of the film, which remembers every file. Its
+/// errors say more than those of the card, so they are kept.
+struct With<'a> {
+    shaders: &'a mut Shaders,
+    error: Option<Error>,
+}
+
+impl Compile for With<'_> {
+    fn kernel(&mut self, source: &ShaderSource) -> rendom_gpu::Result<Kernel> {
+        self.shaders.kernel(source).map_err(|error| {
+            let same = rendom_gpu::Error::new("render.shader", &error.message, &error.next);
+            self.error = Some(error);
+            same
+        })
+    }
 }
 
 impl Geometry {
-    /// Compiles the passes, the film's distance function in two of them.
+    /// Compiles the passes, the film's distance function in three of them.
     pub fn new(shaders: &mut Shaders, world: &World, film: Film) -> Result<Self, Error> {
-        let mut with_field = |file: &str| {
-            let source = shaders.engine(file);
-            let source = match &film.scene.film.distance {
-                None => source.define("FIELD", 0),
-                Some(own) => shaders
-                    .with_film(source.define("FIELD", 1), "film_distance.slang", own)?
-                    .with_file("names.slang", names(film.scene, None)?),
-            };
-            shaders.kernel(&source)
+        let scene = film.scene;
+        let rest = world.groups.iter();
+        let rest = rest.map(|group| group.table.pieces(group.object));
+        let rest = rest.collect::<Result<Vec<_>, _>>()?;
+        let mut pieces = Vec::new();
+        for (rest, group) in rest.iter().zip(&world.groups) {
+            let object = scene.objects.iter().find(|o| o.id() == group.object);
+            let look = object.and_then(|object| scene.looks.get(&object.look));
+            pieces.push(Stones {
+                rest,
+                stone: look.map_or(Ok(None), |look| stone_of(look.kind.as_str(), &look.values))?,
+            });
+        }
+        let planes = scene.objects.iter();
+        let planes = planes.filter(|object| matches!(object.build, Build::Plane));
+        let field = match &scene.film.distance {
+            None => None,
+            Some(file) => Some(Field {
+                files: vec![("names.slang".into(), names(scene, None)?)],
+                ..Field::new(shaders.film_file(file)?)
+            }),
         };
-        let (trace, shadow) = (with_field("trace.slang")?, with_field("shadow.slang")?);
-        let place = shaders.kernel(&shaders.engine("place.slang"))?;
-        let gpu = shaders.gpu();
-        let shape = gpu.unit_box().map_err(of_card)?;
-        let scene = gpu
-            .scene_accel("pieces", world.rows, std::slice::from_ref(&shape))
-            .map_err(of_card)?;
+        let there = There {
+            pieces,
+            planes: planes
+                .map(|o| Plane::new(o.id(), o.at, o.turn(), o.size))
+                .collect(),
+            field,
+            joined: Some(world.rest.clone()),
+        };
+        let gpu = shaders.gpu().clone();
+        let mut with = With {
+            shaders,
+            error: None,
+        };
+        let own = rendom_geometry::Geometry::new(&gpu, &mut with, &there);
         Ok(Self {
-            place,
-            trace,
-            shadow,
-            shape,
-            scene,
-            built: None,
+            own: own.map_err(|error| with.error.take().unwrap_or_else(|| of_card(error)))?,
+            groups: world.groups.clone(),
+            now: None,
         })
     }
 
-    fn built(&self) -> &Built {
-        self.built.as_ref().expect("build comes before the rays")
-    }
-
-    /// What both ray passes read.
-    fn rays<'p>(
-        &self,
-        passes: &'p mut Passes,
-        name: &str,
-        kernel: &Kernel,
-        (rays, count): (BufferId, u32),
-        moment: &Moment,
-    ) -> PassBuilder<'p> {
-        let built = self.built();
-        let constants = Constants {
-            moment: moment.for_film(),
-            rays: count,
-            spaces: built.count,
-        };
-        let pass = passes
-            .pass(name, kernel)
-            .constants("world", &constants)
-            .read("scene", built.scene)
-            .read("spaces", built.spaces)
-            .read("rays", rays);
-        // There only if the film's function asks for names.
-        if kernel.layout().param("film_values").is_some() {
-            pass.read("film_values", built.values)
-        } else {
-            pass
-        }
+    fn now(&self) -> &Now {
+        self.now.as_ref().expect("begin comes before the rays")
     }
 }
 
-impl parts::Geometry for Geometry {
-    fn build(&mut self, passes: &mut Passes, pieces: Pieces, moment: &Moment) -> Result<(), Error> {
-        let size = size_of::<Instance>() as u64 * u64::from(pieces.rows);
-        let instances = passes.temp_buffer("instances", size);
-        let place = Place {
-            shape: self.shape.address(),
-            count: pieces.rows,
-            unused: 0,
-        };
-        passes
-            .pass("place", &self.place)
-            .constants("params", &place)
-            .read("rest", pieces.rest)
-            .read("now", pieces.now)
-            .write("instances", instances)
-            .threads([pieces.rows, 1, 1]);
-        let scene = passes.accel(&self.scene);
-        passes.build_scene("build", scene, instances, pieces.rows);
+/// The box around all objects that are parts of the field.
+fn field_box(scene: &Scene, state: &FrameState) -> [Vec3; 2] {
+    let objects = scene.objects.iter().zip(&state.objects);
+    let parts = objects.filter(|(object, _)| matches!(object.build, Build::Field));
+    let corners: Vec<Vec3> = parts.flat_map(|(_, s)| s.space.corners()).collect();
+    if corners.is_empty() {
+        return [[0.0; 3]; 2];
+    }
+    let of = |i: usize, pick: fn(f32, f32) -> f32| corners.iter().map(|c| c[i]).reduce(pick);
+    [
+        std::array::from_fn(|i| of(i, f32::min).unwrap_or(0.0) - ROOM),
+        std::array::from_fn(|i| of(i, f32::max).unwrap_or(0.0) + ROOM),
+    ]
+}
 
-        let objects = moment.film.scene.objects.iter().zip(&moment.state.objects);
-        let mut spaces: Vec<Space> = objects
-            .filter_map(|(object, state)| {
-                let kind = match object.build {
-                    Build::Plane => 0,
-                    Build::Field => 1,
-                    _ => return None,
-                };
-                Some(Space {
-                    middle: state.space.middle,
-                    object: state.id.0,
-                    turn: state.space.turn,
-                    size: state.space.size,
-                    kind,
-                })
-            })
-            .collect();
-        let count = spaces.len() as u32;
-        spaces.resize(spaces.len().max(1), bytemuck::Zeroable::zeroed());
-        self.built = Some(Built {
-            pieces,
-            scene,
-            spaces: upload(passes, "spaces", &spaces),
-            values: upload(passes, "values", &values(moment.state, None)),
-            count,
+impl parts::Geometry for Geometry {
+    fn begin(
+        &mut self,
+        passes: &mut Passes,
+        film: Film,
+        open: Tick,
+        close: Tick,
+    ) -> Result<(), Error> {
+        let groups = self.groups.iter();
+        let landed = groups.map(|group| {
+            let motion = Motion::new(&group.table, &group.graph, &film.time.strikes)?;
+            Ok(motion.landed(open, close))
         });
+        let landed = landed.collect::<Result<Vec<_>, Error>>()?;
+        self.now = Some(self.own.frame(passes, &landed).map_err(of_card)?);
         Ok(())
     }
 
+    fn build(&mut self, passes: &mut Passes, pieces: Pieces, moment: &Moment) -> Result<(), Error> {
+        let at = rendom_geometry::Moment {
+            tick: Tick(i64::from(moment.tick)),
+            frame: moment.frame,
+            field: field_box(moment.film.scene, moment.state),
+            pixel: moment.pixel_size(),
+            values: Some(upload(passes, "values", &values(moment.state, None))),
+        };
+        let now = self.now.as_mut().expect("begin comes before the samples");
+        now.sample(passes, Some(pieces.now), at).map_err(of_card)
+    }
+
     fn trace(&self, passes: &mut Passes, rays: BufferId, count: u32, moment: &Moment) -> BufferId {
-        let hits = passes.temp_buffer("hits", size_of::<Hit>() as u64 * u64::from(count));
-        let pieces = self.built().pieces;
-        self.rays(passes, "trace", &self.trace, (rays, count), moment)
-            .read("rest", pieces.rest)
-            .read("now", pieces.now)
-            .write("hits", hits)
-            .threads([count, 1, 1]);
+        let hits = passes.temp_buffer("hits", HIT_BYTES * u64::from(count));
+        // neighbours in the picture together, when the rays are a picture
+        let size = if count == moment.pixels() {
+            moment.size
+        } else {
+            [count, 1]
+        };
+        self.now().trace(passes, rays, hits, size);
         hits
     }
 
-    fn shadow(&self, passes: &mut Passes, rays: BufferId, count: u32, moment: &Moment) -> BufferId {
+    fn shadow(&self, passes: &mut Passes, rays: BufferId, count: u32, _: &Moment) -> BufferId {
         let free = passes.temp_buffer("free", 4 * u64::from(count));
-        self.rays(passes, "shadow", &self.shadow, (rays, count), moment)
-            .write("free", free)
-            .threads([count, 1, 1]);
+        self.now().shadow(passes, rays, free, count);
         free
+    }
+
+    fn end(&mut self, passes: &mut Passes) -> Option<Now> {
+        let mut now = self.now.take()?;
+        now.end(passes);
+        Some(now)
+    }
+
+    fn finish(&mut self, done: &Finished, now: Now) -> Result<Counts, Error> {
+        self.own.finish(done, now).map_err(of_card)
     }
 }
 

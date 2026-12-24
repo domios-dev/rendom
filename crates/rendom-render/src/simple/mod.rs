@@ -1,5 +1,5 @@
-//! The parts of the first frame. The mover is that of `rendom-motion`; geometry and look are
-//! simple ones, honest and slow, and go when their crates come: see
+//! The parts of a frame. The mover is that of `rendom-motion`, the geometry that of
+//! `rendom-geometry`; the look is a simple one and goes when its crate comes: see
 //! [`crate::parts::Parts::simple`].
 
 pub mod geometry;

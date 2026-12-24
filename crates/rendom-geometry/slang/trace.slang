@@ -1,0 +1,90 @@
+// One hit for each ray: the nearest of pieces, planes and field.
+#include "world.slang"
+RWStructuredBuffer<Hit> hits;
+
+// First `b`, then `a`.
+float4 turnAfter(float4 a, float4 b)
+{
+    return float4(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz));
+}
+
+[shader("compute")] [numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    uint at = id.y * params.size.x + id.x;
+    bool inside = all(id.xy < params.size) && at < params.rays;
+    Ray ray = { float3(0.0), 0.0, float3(0, 0, 1), 0.0 };
+    if (inside) ray = rays[at];
+    uint kind = kindOf(ray);
+    Hit hit = { float3(0.0), -1.0, float3(0.0), 0, float3(0.0), NO_PIECE, float3(0.0), 0, float3(0.0), NO_PIECE, float4(0, 0, 0, 1) };
+    bool marched = false, ran_out = false;
+    Carving carving = { false, false };
+    if (kind == 1)
+    {
+        Found piece = nearestPieces(ray, false, carving);
+        float most = piece.t;
+        uint plane = 0xffffffffu;
+        for (uint i = 0; i < params.planes; i++)
+        {
+            float t;
+            if (meetPlane(planes[i], ray, most, t)) { most = t; plane = i; }
+        }
+        bool field = false;
+#if FIELD
+        Marched m = march(ray, most);
+        marched = m.started;
+        ran_out = m.ran_out;
+        field = m.hit;
+        if (field) most = m.t;
+#endif
+        float3 place = ray.from + ray.way * most;
+        if (field)
+        {
+#if FIELD
+            FieldPoint point = fieldAt(place, momentNow());
+            hit.normal = fieldNormal(place, ray.travelled + most);
+            hit.object = point.object;
+            hit.pattern_point = point.pattern_point;
+#endif
+        }
+        else if (plane != 0xffffffffu)
+        {
+            PlaneRest p = planes[plane];
+            hit.normal = rotate(p.turn, float3(0, 0, 1));
+            hit.object = p.object;
+            hit.pattern_point = rotateBack(p.turn, place - p.middle);
+            hit.turn = p.turn;
+        }
+        else if (piece.row != NO_PIECE)
+        {
+            PieceRest r = rest[piece.row];
+            PieceNow n = pieceAt(piece.row, piece.at_rest);
+            hit.normal = rotate(n.turn, piece.normal);
+            hit.object = r.object;
+            hit.pattern_point = patternPoint(r, n, place);
+            hit.piece = r.id;
+            hit.pattern_offset = r.pattern_offset;
+            hit.seed = r.seed;
+            hit.colour = r.colour;
+            hit.row = piece.row;
+            hit.turn = turnAfter(n.turn, r.anchor_turn);
+        }
+        if (field || plane != 0xffffffffu || piece.row != NO_PIECE)
+        {
+            hit.place = place;
+            hit.distance = most;
+            if (hit.row == NO_PIECE)
+            {
+                hit.seed = hit.object;
+                hit.colour = float3(1.0);
+            }
+        }
+    }
+    if (inside) hits[at] = hit;
+    count(COUNT_RAYS, kind == 1);
+    count(COUNT_MARCHED, marched);
+    count(COUNT_RAN_OUT, ran_out);
+    count(COUNT_REFUSED, kind == 2);
+    count(COUNT_CARVED, carving.any);
+    count(COUNT_CARVED_OUT, carving.ran_out);
+}

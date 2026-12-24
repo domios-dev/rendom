@@ -41,6 +41,7 @@ pub struct Started {
     colour: Readback,
     ids: Readback,
     depth: Readback,
+    asked: Option<rendom_geometry::Now>,
 }
 
 /// A finished frame.
@@ -50,6 +51,8 @@ pub struct Drawn {
     pub frame: Frame,
     /// Time of each pass on the card.
     pub report: Report,
+    /// How many rays were traced, and how many marches ran out of steps.
+    pub rays: rendom_geometry::Counts,
 }
 
 impl<'a> Renderer<'a> {
@@ -120,6 +123,10 @@ impl<'a> Renderer<'a> {
         let pixels = self.quality.size[0] * self.quality.size[1];
         let sum = passes.temp_buffer("sum", 12 * u64::from(pixels));
         let mut layers = None;
+        let close = open + length;
+        self.parts
+            .geometry
+            .begin(&mut passes, self.film, open, close)?;
         for sample in 0..self.quality.samples {
             let tick = sample_tick(open, length, sample);
             let state = state_at(scene, &time.strikes, tick)?;
@@ -137,6 +144,7 @@ impl<'a> Renderer<'a> {
             }
         }
         let (ids, depth) = layers.expect("Quality::check asks for one sample at least");
+        let asked = self.parts.geometry.end(&mut passes);
         let colour = passes.read_back(sum);
         let mut metadata = FrameMetadata::new(frame);
         metadata.tick = Some(open.0);
@@ -150,6 +158,7 @@ impl<'a> Renderer<'a> {
             colour,
             ids,
             depth,
+            asked,
         })
     }
 
@@ -221,6 +230,10 @@ impl<'a> Renderer<'a> {
     /// Waits for a frame. An error means there is no picture.
     pub fn finish(&mut self, started: Started) -> Result<Drawn, Error> {
         let done = self.runner.finish(started.frame).map_err(of_card)?;
+        let rays = match started.asked {
+            Some(asked) => self.parts.geometry.finish(&done, asked)?,
+            None => rendom_geometry::Counts::default(),
+        };
         let [width, height] = self.quality.size;
         let image = |back: Readback, format: PixelFormat, space: ColorSpace| {
             let form = ImageDescriptor::new(width, height, format, space).map_err(of_image)?;
@@ -239,6 +252,7 @@ impl<'a> Renderer<'a> {
         Ok(Drawn {
             frame,
             report: done.report,
+            rays,
         })
     }
 }

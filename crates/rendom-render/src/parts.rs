@@ -7,8 +7,9 @@ use crate::error::refused;
 use crate::shaders::Shaders;
 use crate::simple::{geometry, look, mover};
 use rendom_core::{Camera, Error, Failure, FilmTime, ObjectId, PieceRest, Table, Tick};
+use rendom_geometry::{Counts, Now};
 use rendom_gpu::Buffer;
-use rendom_graph::{BufferId, Graph as Passes};
+use rendom_graph::{BufferId, Finished, Graph as Passes};
 use rendom_motion::Graph;
 use rendom_scene::{FrameState, Scene};
 use std::path::Path;
@@ -166,12 +167,25 @@ pub trait Mover {
 
 /// Answers rays.
 pub trait Geometry {
+    /// Begins a frame, before its first sample. No piece that rests from `open` to `close`, the
+    /// first and last moment of the shutter, moves in it.
+    fn begin(
+        &mut self,
+        passes: &mut Passes,
+        film: Film,
+        open: Tick,
+        close: Tick,
+    ) -> Result<(), Error>;
     /// Gets ready for the rays of one sample: ray structures, boxes of planes and fields.
     fn build(&mut self, passes: &mut Passes, pieces: Pieces, moment: &Moment) -> Result<(), Error>;
     /// One `Hit` for each of `count` rays.
     fn trace(&self, passes: &mut Passes, rays: BufferId, count: u32, moment: &Moment) -> BufferId;
     /// One `uint` for each of `count` rays: 1 free, 0 blocked. A ray of length 0 is free.
     fn shadow(&self, passes: &mut Passes, rays: BufferId, count: u32, moment: &Moment) -> BufferId;
+    /// Ends a frame, after its last sample. What it gives belongs to [`Geometry::finish`].
+    fn end(&mut self, passes: &mut Passes) -> Option<Now>;
+    /// Proves that the finished frame saw its own pieces, and tells what its rays did.
+    fn finish(&mut self, done: &Finished, now: Now) -> Result<Counts, Error>;
 }
 
 /// Writes rays, reads hits, gives light. Never traces.
