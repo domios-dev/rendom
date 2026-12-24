@@ -23,7 +23,7 @@ void main(uint3 id : SV_DispatchThreadID)
         if (hit.distance < 0.0) light = weights[i] * sky;
         else
         {
-            Paint paint = { 0, 0.0, 0.0, 0.0, float3(0.5), 0.0 };
+            Paint paint = { 0, 0.0, 0.0, 0.5, float3(0.5), 0.0 };
             for (uint k = 0; k < params.paints; k++) if (paints[k].object == hit.object) paint = paints[k];
             float3 colour = paint.colour * hit.colour;
             if (paint.check > 0.0)
@@ -31,7 +31,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 float3 p = floor((hit.pattern_point + hit.pattern_offset) / paint.check);
                 if (fmod(abs(p.x + p.y + p.z), 2.0) >= 1.0) colour *= 0.7;
             }
-            if (hit.row != NO_PIECE) colour *= 0.75 + 0.5 * randomUnit(randomOfElement(hit.seed, 70));
+            if (hit.row != NO_PIECE) colour *= 1.0 + paint.tint * (randomUnit(randomOfElement(hit.seed, 70)) - 0.5);
             float sun = max(0.0, dot(hit.normal, params.sun)) * float(free[i]);
             float3 lit = colour * (sun * float3(2.4, 2.1, 1.7) + float3(0.13, 0.16, 0.22) * (0.65 + 0.35 * hit.normal.z));
             float mirror = params.last != 0 ? 0.0 : paint.mirror;

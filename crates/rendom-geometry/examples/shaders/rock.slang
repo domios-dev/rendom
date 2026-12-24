@@ -2,6 +2,7 @@
 import film;
 import random;
 
+// The two primes are those of the spatial hash of Teschner and others, 2003.
 float corner(int3 p)
 {
     return randomUnit(randomOfElement(uint(p.x) * 73856093u ^ uint(p.y) * 19349663u, uint(p.z)));

@@ -7,7 +7,7 @@ struct Paint
     uint object;
     float mirror;      // share of the light that is reflected
     float check;       // edge of a check pattern in the stone, 0: none
-    float unused;
+    float tint;        // how much one piece differs from the next
     float3 colour;
     float unused2;
 };

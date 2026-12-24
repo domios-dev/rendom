@@ -126,7 +126,7 @@ struct Paint {
     object: u32,
     mirror: f32,
     check: f32,
-    unused: f32,
+    tint: f32,
     colour: Vec3,
     unused2: f32,
 }
@@ -136,7 +136,7 @@ fn paint(object: ObjectId, colour: Vec3, check: f32, mirror: f32) -> Paint {
         object: object.0,
         mirror,
         check,
-        unused: 0.0,
+        tint: 0.5,
         colour,
         unused2: 0.0,
     }
@@ -321,11 +321,16 @@ fn twin() -> Stage {
         field_box: [[0.3, -0.8, -0.01], [1.7, 0.8, 1.0]],
         strikes: Strikes::default(),
         camera: fixed(sub(target, scale(way, 9.0)), target, 30.0),
-        parallel: Some(3.6),
-        sun: normalize([-0.7, -0.35, 0.6]),
+        // 2 m from one box to the other are then exactly 500 pixels of 1920
+        parallel: Some(3.84),
+        // steep, so that the shadow of the left box does not reach the right one
+        sun: normalize([-0.55, -0.35, 1.0]),
         paints: vec![
-            paint(ObjectId(1), [0.45, 0.42, 0.38], 0.15, 0.0),
-            paint(ObjectId(78), [0.45, 0.42, 0.38], 0.15, 0.0),
+            Paint {
+                tint: 0.0,
+                ..paint(ObjectId(1), [0.45, 0.42, 0.38], 0.0, 0.0)
+            },
+            paint(ObjectId(78), [0.45, 0.42, 0.38], 0.0, 0.0),
             paint(ObjectId(5), [0.3, 0.3, 0.32], 0.0, 0.0),
         ],
         shutter: 0,

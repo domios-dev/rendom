@@ -31,7 +31,6 @@ const FAR: [Vec3; 2] = [[-20.0; 3], [20.0; 3]];
 /// The card with one world on it.
 struct Card {
     geometry: Geometry,
-    kernels: Kernels,
     runner: Runner,
     _one: MutexGuard<'static, ()>,
 }
@@ -41,7 +40,6 @@ fn card(world: &World) -> Card {
     let mut kernels = Kernels::new(&GPU, Compiler::new());
     Card {
         geometry: Geometry::new(&GPU, &mut kernels, world).unwrap(),
-        kernels,
         runner: Runner::new(&GPU),
         _one: one,
     }
