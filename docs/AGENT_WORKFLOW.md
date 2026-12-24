@@ -2,7 +2,7 @@
 
 You are an AI agent. You see numbers and still pictures, never the running film. This document is the way of work from the story to the final film. Read it and `docs/SCALE.md` as a whole before you start; together under 7000 words.
 
-**State on 24 December 2026.** The commands below are a specification; the CLI does not exist yet. A council of three models wrote it. What was tried in a small trial is marked **[tried]**, the rest is a design. Section 11 has the evidence, section 12 what the contracts need now.
+**State on 24 December 2026.** The commands below are a specification; the CLI does not exist yet. A council of three models wrote it. What was tried in a small trial is marked **[tried]**, the rest is a design. The evidence is in `docs/council-agent-workflow.md`, section 12 says what the contracts needed first.
 
 ## 1. Five rules
 
@@ -87,35 +87,62 @@ There is no "near" or "somewhere": the solver computes, it does not search. So i
 
 ```text
 films/castle/
-  scene.json      the text you read and change: names, sizes, relations, looks, light, shots
-  clock.json      lines, words, strikes
-  parts/          things used more than once, with parameters: tower.part.json
+  scene.json      the text you read and change: names, sizes, relations, parts, looks, light, shots
+  clock.json      lines, words, strikes; the only file with times
   tables/         thousands of stones, one file for each object; made by a generator, never by hand
   shaders/        looks and distance fields of this film
   .scene.history/ revisions, written by the store
   out/            pictures, never in git
 ```
 
-- **scene.json stays short enough to be read as a whole.** No list of stones stands in it, only `"table": {"file": "tables/tower_wall.json"}`. The content of the file belongs to the identity of a frame, its text does not belong to the revision.
-- **A part** is a small scene text with parameters: `"part": "tower", "with": {"radius": 5.2, "height": 34, "windows": 30, "seed": 7}`. Ten towers are ten short objects. A change of the part changes all of them; a parameter changes one.
-- **Every table knows what made it**: script, parameters, and a digest of both. If one of them has changed, `scene check` says `table.stale` and names the command that makes it anew. So nobody draws old stones by mistake.
+(Until the tower proof is done, `films/tower/` still has a `time.json` with typed strikes. After it `clock.json` takes its place; it can hold fixed strikes too.)
+
+**Names** of objects and groups have no dots, because a dot leads to a key: `person.screen.x`.
+
+**Parts.** A thing used more than once stands once under `parts` in scene.json, so there is one file, one history and one undo:
+
+```json
+"parts": {"tower": {"with": {"windows": 30, "seed": 7}, "objects": [
+  {"name": "wall", "class": "tower", "size": ["self", "self", "self-7"], "look": "slate"},
+  {"name": "roof", "class": "tower", "size": ["self", "self", 7], "on": "wall", "look": "slate"}]}}
+```
+
+- An object uses it: `{"name": "west_tower", "class": "tower", "size": [10, 10, 41], "on": "rock", "part": "tower", "with": {"windows": 12}}`. Ten towers are ten short lines.
+- **Measures come from the object's `size` only** (`self`). `with` holds what `size` cannot say. Nothing stands in two places.
+- A change of the part changes all its uses, a parameter changes one. There are no parts inside parts.
+
+**Repeats.** `"repeat": {"count": 6, "along": "x", "gap": 4}`, or as a ring `{"count": 6, "around": "rock", "radius": 20}`. One entry; the name then stands for the whole, like a group.
+
+**Members** have a stroke in their name: `west_tower/roof`, `tower/3`. You can probe and find them, stand things beside them and point the camera at them. **You cannot change one alone.** Change the part or a parameter, or use `scene split`, which makes ordinary objects of them, once and for all, without changing the picture.
+
+**Tables.** No list of stones stands in scene.json, only the file and what made it:
+
+```json
+"table": {"file": "tables/tower_wall.3fa9c2e1.json", "made_by": {"script": "layout.py", "with": {"seed": 42}}}
+```
+
+- Places in a table count from the middle of the object, unturned. So its stones and their starting places come along when the object is moved, turned, copied or swapped.
+- The name of the file carries the digest of its content. Making a table anew writes a new file and a new revision; the old file stays. So undo finds the old stones.
+- If script, parameters or the object's size have changed, `scene check` says `table.stale` and names the command that makes the table anew. If the content does not fit the name, it says `table.changed`. The check itself runs nothing.
 
 **Arranging.** Besides `set`, `add`, `rm` and `scale` (section 7):
 
 | Command | Does |
 |---|---|
-| `rendom scene copy <name> <new> [--right-of X --gap 3 ...]` | a second one with a place of its own; also for a group, with all inside |
-| `rendom scene repeat <name> --count 6 --along x --gap 4` or `--around <name> --radius 20` | a row or a ring, as one entry, not as six |
-| `rendom scene move <name> --by 0 1.5 0` | moves by metres; if a relation holds the thing, its `gap` or `lift` changes, so the relation stays |
-| `rendom scene swap <a> <b>` | two things change places |
-| `rendom scene rename <name> <new>` | with everything that refers to it |
-| `rendom scene group <name> <members...>` | speak about many things with one word |
-| `rendom scene lock <name>[.<key>] --why "owner approved"` | refuses changes until `unlock`; the reason stands in every refusal |
-| `rendom scene apply <file>` | many changes as one revision: all of them or none |
+| `rendom scene copy <name> <new> --set right_of=X gap=3` | a second one; its place in the same words as in the scene. Of a group everything inside is copied too, with the new name in front: `castle2_hall` |
+| `rendom scene repeat <name> --count 6 --along x --gap 4` or `--around <name> --radius 20` | writes `repeat` |
+| `rendom scene split <name>` | makes ordinary objects of the members of a part or a repeat |
+| `rendom scene move <name> --by 0 1.5 0` | moves by metres. If a relation holds the thing, its `gap` or `lift` changes and the relation stays. If there is no number to change (`align`, `inside`, `screen`, the middle of a neighbour): `place.held`, with the key |
+| `rendom scene swap <a> <b>` | the two exchange their places, and in the relations of all others the two names are exchanged. So the neighbours stay, apart from what differs in size |
+| `rendom scene rename <name> <new>` | with everything that refers to it. The old seed is written down, so the stones stay the same. Shader files that use the name are listed first |
+| `rendom scene lock <name>[.<key>] --why "owner approved"`, `scene unlock` | refuses every change of the thing, also when something below it would move it, and an undo that would change it. The reason stands in every refusal |
+| `rendom scene apply <file>` | one change per line, in the words of these commands; one revision, all or none |
 | `rendom scene find [--class tower] [--in-frame --at T] [--near X --within 5]` | names, not pictures |
 | `rendom pick --at T --screen 47 31` | what is at this point of the picture: object, stone, look, distance |
+| `rendom table make <name>` | makes the table of an object anew |
+| `rendom table clean` | shows how much room old tables take, and removes only those that no revision and no variant refers to. First with `--dry-run` |
 
-All of them take `--dry-run` and `--expect-rev`, answer with what changed and what moved because of it, and can be undone.
+To speak about many things with one word, add a group with `scene add`. All commands that change something take `--dry-run` and `--expect-rev` and answer with what changed and what moved because of it. All changes of the scene can be undone; a table that `table clean` has removed can only be made anew.
 
 ## 4. Who gives way
 
@@ -315,65 +342,8 @@ Everything else is the scene: objects, number and shape of stones, dust, camera,
 
 ## 11. How this was decided
 
-Socrates (Opus 5.6, chair), Hypatia (Gemini Neon), Euler (Codex gpt-6.2-sol). Papers and trial: `C:/Developer/art-engine-refs/council/` (`r1-*`, `r2-*`, `trial/`).
-
-**Trial.** The shot of section 3 as an order in words, written in three forms: `raw` (coordinates), `prog` (Python computing coordinates), `rel` (relations, solved). First tries by hand, checked by `trial/trial.py`: 71 checks of size, contact, overlap, place, person in frame and places on the screen; 72 for the last order.
-Change 1: person from 82 to 72, castle 4/3 larger. Change 2: hall 1 m longer, camera walks 30 degrees round.
-Each cell: failed checks at the first try / corrections needed / length in tokens (for a change: tokens changed).
-
-| Form | Model | First order | Change 1 | Change 2 |
-|---|---|---|---|---|
-| raw | Opus | 2 / 1 / 607 | 0 / 0 / 35 | 2 / 2 / 10 |
-| raw | Neon | 0 / 0 / 607 | 0 / 0 / 37 | 0 / 0 / 11 |
-| raw | Codex | 0 / 0 / 607 | 0 / 0 / 35 | 0 / 0 / 10 |
-| prog | Opus | 0 / 0 / 709 | 0 / 0 / 5 | 1 / 1 / 230 |
-| prog | Neon | 0 / 0 / 1449 | 0 / 0 / 85 | 0 / 0 / 1073 |
-| prog | Codex | 0 / 0 / 630 | 0 / 0 / 31 | 0 / 0 / 613 |
-| rel | Opus | 0 / 0 / 759 | 0 / 0 / 8 | 0 / 0 / 7 |
-| rel | Neon | 0 / 0 / 795 | 0 / 0 / 3 | 0 / 0 / 7 |
-| rel | Codex | 0 / 0 / 835 | 0 / 0 / 8 | 0 / 0 / 7 |
-
-**What it says, and what not.**
-- **It does not show that relations are more often right.** All three of us had expected coordinates to fail, as in the papers. Two of three models wrote them without a fault, in raw even with the camera walked round. Relations are also longer than coordinates at the start, in all three.
-- Relations win on **change**: 3 to 8 tokens each time. In raw, change 1 rewrote ten of twelve objects by hand. In raw, change 2 is short only because the model did the camera geometry in its head; Neon: "doing that across 17 moving shots is unsustainable". The programs had to grow a camera solver of their own.
-- Limits: twelve boxes, one run per model, and the chair wrote grammar and checks. Euler's log shows that the files were written before the first run; for Hypatia we have only a report. A wrong class range of the chair's, for `hall`, was corrected for all.
-
-**The documents were tried too.** Hypatia and Euler wrote a changed shot (lawn before the gate, camera 20 degrees to the left) from this text alone: 25 of 25 general checks at the first try, both. With the person moved to 108 the check printed `in_frame: person: screen box [106.1, 63.2, 109.9, 69.4]`, and both named the right repair, `rendom scene set person.screen.x 82`.
-
-**What changed because of the council**
-
-| Before | After | Because of |
-|---|---|---|
-| Socrates: size in real metres, scale divides | size in scene metres, scale only for the check | round 2, own second thought; Euler agreed |
-| scale can never move anything | a shot can `show` a group at another scale | Hypatia: the film shows the same castle as a model and as a real place |
-| Euler: a size outside its class only warns | refused without a reason | Socrates and Hypatia: the 8.2 m person stood in three drafts |
-| Hypatia: fine stone detail may differ in the draft | same geometry | Socrates: that was the fault of `still.py` |
-| Hypatia: the audio side owns the clock; Euler: computed times are stored | `rendom clock` writes, only bindings are stored | Euler: moving a line makes a stored time stale though the take's hash is the same |
-| new take, later lines not thought of | overrun refused, `--ripple` | Socrates asked, Euler measured: only 0.28 to 0.77 s free between the lines |
-| things placed by the screen follow the camera | solved at one time, then stand still | Hypatia |
-| `covered_by` from boxes | `maybe_covered_by`; the truth needs a picture | Euler |
-| relations had `shift` and a lasting `grow` | both gone; `scale` is a command; sizes may refer to others | trial: with `grow`, "one metre longer" had to be written as 0.75; `shift` undoes a contact silently |
-| two keys for one direction: the later wins | refused | Euler |
-
-**Objections.** In the last round Hypatia agreed to all sections. Euler objected to three: the camera's promise of one answer (5), `covered: 0.0` without a picture (6), no command for the start of a line and no pinned mix (8), and found three faults in the way to Video Studio (9). All are taken over above. None remains.
-
-**The wishes of the brief (point 3) and where they are**
-
-| Wish | Command |
-|---|---|
-| in frame, box on the screen, on the ground, size against another thing | `probe` |
-| covered by what, contrast to the background | `probe --picture`; from boxes only a suspicion |
-| camera by intent, kept over a time range | `camera` with `want`, section 5; between two times it is checked, not forced |
-| sheets by time, strikes, shot | `sheet` |
-| difference picture of two versions | `compare` |
-| one frame at any time in under a second | `frame`; the time is a goal, it must be measured |
-| exposure and black share, still stretches, jumps | `film check`; for one frame `probe --picture` |
-| times from words, new take moves the picture | `clock` |
-| change by name, undo, dry run | `scene set`, `scene undo`, `--dry-run` |
-| variants side by side | `variant` |
-| short text and summary | section 3, `scene show` |
-
-**Open, to be decided by rendering:** lowest good contrast; limits of `film check`; whether half size can be seen; time of one frame; camera solved per frame or only at its keys; grain when a model is shown at 1:1; largest number of stones and dust in a draft.
+By a council of three models with a small trial. Relations were not more often right than coordinates at the first try, but a change costs only 3 to 8 tokens each time, so they are the form of the scene text.
+The trial, the objections, the wishes of the brief and what rendering still has to decide: `docs/council-agent-workflow.md`.
 
 ## 12. For the contracts
 
