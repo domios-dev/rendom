@@ -1,0 +1,338 @@
+{
+ "boxes": 3000,
+ "inst: shader against accel": {
+  "by_more_than_1/255": 5343,
+  "largest": 0.34973713755607605,
+  "pixels": 5428
+ },
+ "question": 4,
+ "time_samples": 16,
+ "variants": [
+  {
+   "cpu_record_ms": {
+    "max": 0.3316,
+    "median": 0.1485,
+    "min": 0.1272,
+    "n": 60,
+    "p95": 0.1981
+   },
+   "frame_gpu_ms": {
+    "max": 20.0637,
+    "median": 16.5985,
+    "min": 15.7929,
+    "n": 60,
+    "p95": 20.0109
+   },
+   "frame_wall_ms": {
+    "max": 21.8295,
+    "median": 17.1512,
+    "min": 16.1219,
+    "n": 60,
+    "p95": 20.4093
+   },
+   "memory_bytes": {
+    "blas": 3584,
+    "blas_scratch": 1920,
+    "geometry": 192000,
+    "tlas": 522496,
+    "tlas_scratch": 248832
+   },
+   "ms_per_time_sample": {
+    "build": {
+     "max": 0.3227,
+     "median": 0.1327,
+     "min": 0.1318,
+     "n": 60,
+     "p95": 0.1644
+    },
+    "move": {
+     "max": 0.0048,
+     "median": 0.0042,
+     "min": 0.0041,
+     "n": 60,
+     "p95": 0.0046
+    },
+    "trace": {
+     "max": 1.1144,
+     "median": 0.8977,
+     "min": 0.8489,
+     "n": 60,
+     "p95": 1.1118
+    }
+   },
+   "variant": "inst, field in shader"
+  },
+  {
+   "cpu_record_ms": {
+    "max": 0.706,
+    "median": 0.1425,
+    "min": 0.1209,
+    "n": 60,
+    "p95": 0.201
+   },
+   "frame_gpu_ms": {
+    "max": 20.2174,
+    "median": 16.7201,
+    "min": 16.3057,
+    "n": 60,
+    "p95": 20.1024
+   },
+   "frame_wall_ms": {
+    "max": 20.9383,
+    "median": 17.1765,
+    "min": 16.631,
+    "n": 60,
+    "p95": 20.5366
+   },
+   "memory_bytes": {
+    "blas": 3584,
+    "blas_scratch": 1920,
+    "geometry": 192000,
+    "tlas": 522624,
+    "tlas_scratch": 249088
+   },
+   "ms_per_time_sample": {
+    "build": {
+     "max": 0.1666,
+     "median": 0.1349,
+     "min": 0.1343,
+     "n": 60,
+     "p95": 0.1358
+    },
+    "move": {
+     "max": 0.0057,
+     "median": 0.0042,
+     "min": 0.0041,
+     "n": 60,
+     "p95": 0.0046
+    },
+    "trace": {
+     "max": 1.1232,
+     "median": 0.9039,
+     "min": 0.8791,
+     "n": 60,
+     "p95": 1.1116
+    }
+   },
+   "variant": "inst, field in accel"
+  },
+  {
+   "cpu_record_ms": {
+    "max": 0.4544,
+    "median": 0.2063,
+    "min": 0.1855,
+    "n": 60,
+    "p95": 0.2623
+   },
+   "frame_gpu_ms": {
+    "max": 56.1382,
+    "median": 21.0967,
+    "min": 17.8352,
+    "n": 60,
+    "p95": 33.3623
+   },
+   "frame_wall_ms": {
+    "max": 56.5416,
+    "median": 21.5302,
+    "min": 18.2331,
+    "n": 60,
+    "p95": 33.7881
+   },
+   "memory_bytes": {
+    "blas": 1958912,
+    "blas_scratch": 294144,
+    "geometry": 288000,
+    "indices": 432000,
+    "tlas": 2048,
+    "tlas_scratch": 2176
+   },
+   "ms_per_time_sample": {
+    "build": {
+     "max": 0.45,
+     "median": 0.253,
+     "min": 0.2513,
+     "n": 60,
+     "p95": 0.2846
+    },
+    "move": {
+     "max": 0.0072,
+     "median": 0.005,
+     "min": 0.005,
+     "n": 60,
+     "p95": 0.0054
+    },
+    "trace": {
+     "max": 3.2497,
+     "median": 0.9254,
+     "min": 0.8566,
+     "n": 60,
+     "p95": 1.8117
+    }
+   },
+   "variant": "mesh, field in shader"
+  },
+  {
+   "cpu_record_ms": {
+    "max": 0.3433,
+    "median": 0.2106,
+    "min": 0.183,
+    "n": 60,
+    "p95": 0.2469
+   },
+   "frame_gpu_ms": {
+    "max": 22.0865,
+    "median": 18.5257,
+    "min": 18.0312,
+    "n": 60,
+    "p95": 21.9846
+   },
+   "frame_wall_ms": {
+    "max": 22.5014,
+    "median": 18.9339,
+    "min": 18.4244,
+    "n": 60,
+    "p95": 22.3783
+   },
+   "memory_bytes": {
+    "blas": 1958912,
+    "blas_scratch": 294144,
+    "geometry": 288000,
+    "indices": 432000,
+    "tlas": 2048,
+    "tlas_scratch": 2176
+   },
+   "ms_per_time_sample": {
+    "build": {
+     "max": 0.4447,
+     "median": 0.2531,
+     "min": 0.2497,
+     "n": 60,
+     "p95": 0.4362
+    },
+    "move": {
+     "max": 0.0053,
+     "median": 0.0049,
+     "min": 0.0049,
+     "n": 60,
+     "p95": 0.0052
+    },
+    "trace": {
+     "max": 1.1188,
+     "median": 0.8921,
+     "min": 0.8681,
+     "n": 60,
+     "p95": 1.1087
+    }
+   },
+   "variant": "mesh, field in accel"
+  },
+  {
+   "cpu_record_ms": {
+    "max": 0.4414,
+    "median": 0.2074,
+    "min": 0.1855,
+    "n": 60,
+    "p95": 0.2511
+   },
+   "frame_gpu_ms": {
+    "max": 20.9239,
+    "median": 17.0947,
+    "min": 16.889,
+    "n": 60,
+    "p95": 20.7279
+   },
+   "frame_wall_ms": {
+    "max": 21.7192,
+    "median": 17.6527,
+    "min": 17.2876,
+    "n": 60,
+    "p95": 21.1825
+   },
+   "memory_bytes": {
+    "blas": 76800,
+    "blas_scratch": 230528,
+    "geometry": 72000,
+    "tlas": 2048,
+    "tlas_scratch": 2176
+   },
+   "ms_per_time_sample": {
+    "build": {
+     "max": 0.3425,
+     "median": 0.1644,
+     "min": 0.1629,
+     "n": 60,
+     "p95": 0.179
+    },
+    "move": {
+     "max": 0.1989,
+     "median": 0.0031,
+     "min": 0.0031,
+     "n": 60,
+     "p95": 0.0035
+    },
+    "trace": {
+     "max": 1.1319,
+     "median": 0.8998,
+     "min": 0.8875,
+     "n": 60,
+     "p95": 1.1167
+    }
+   },
+   "variant": "aabb, field in shader"
+  },
+  {
+   "cpu_record_ms": {
+    "max": 0.7026,
+    "median": 0.2012,
+    "min": 0.1772,
+    "n": 60,
+    "p95": 0.2869
+   },
+   "frame_gpu_ms": {
+    "max": 62.1841,
+    "median": 21.282,
+    "min": 18.0022,
+    "n": 60,
+    "p95": 33.492
+   },
+   "frame_wall_ms": {
+    "max": 62.5614,
+    "median": 21.6377,
+    "min": 18.3749,
+    "n": 60,
+    "p95": 34.0933
+   },
+   "memory_bytes": {
+    "blas": 76800,
+    "blas_scratch": 230528,
+    "geometry": 72000,
+    "tlas": 2048,
+    "tlas_scratch": 2176
+   },
+   "ms_per_time_sample": {
+    "build": {
+     "max": 0.1966,
+     "median": 0.1637,
+     "min": 0.1627,
+     "n": 60,
+     "p95": 0.1802
+    },
+    "move": {
+     "max": 0.0036,
+     "median": 0.0031,
+     "min": 0.0031,
+     "n": 60,
+     "p95": 0.0035
+    },
+    "trace": {
+     "max": 3.7183,
+     "median": 1.1601,
+     "min": 0.957,
+     "n": 60,
+     "p95": 1.9255
+    }
+   },
+   "variant": "aabb, field in accel"
+  }
+ ]
+}

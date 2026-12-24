@@ -1,0 +1,170 @@
+{
+ "film_lines": 616,
+ "languages": [
+  {
+   "driver_cache_ms": {
+    "max": 1.6669,
+    "median": 0.9544,
+    "min": 0.9043,
+    "n": 20,
+    "p95": 1.063
+   },
+   "driver_cold_ms": {
+    "max": 2161.1051,
+    "median": 1917.7164,
+    "min": 1815.1833,
+    "n": 20,
+    "p95": 2004.2218
+   },
+   "driver_cold_no_optimizer_ms": {
+    "max": 3067.7069,
+    "median": 1902.1051,
+    "min": 1832.9688,
+    "n": 20,
+    "p95": 2083.7861
+   },
+   "language": "slang",
+   "one_line_change_to_pipeline_ms": {
+    "max": 2248.0181,
+    "median": 2002.9601,
+    "min": 1898.8994,
+    "n": 20,
+    "p95": 2108.0673
+   },
+   "optimize": 1,
+   "own_cache_file_ms": {
+    "max": 1.7592,
+    "median": 1.1968,
+    "min": 1.1255,
+    "n": 20,
+    "p95": 1.6888
+   },
+   "source_to_spirv_ms": {
+    "max": 103.8455,
+    "median": 86.9392,
+    "min": 83.7161,
+    "n": 20,
+    "p95": 91.6227
+   },
+   "spirv_bytes": 85708
+  },
+  {
+   "driver_cache_ms": {
+    "max": 1.1917,
+    "median": 0.9668,
+    "min": 0.9391,
+    "n": 20,
+    "p95": 1.0618
+   },
+   "driver_cold_ms": {
+    "max": 2235.2657,
+    "median": 2149.109,
+    "min": 2002.2674,
+    "n": 20,
+    "p95": 2228.9013
+   },
+   "driver_cold_no_optimizer_ms": {
+    "max": 2217.0227,
+    "median": 2112.8864,
+    "min": 2035.7545,
+    "n": 20,
+    "p95": 2209.9422
+   },
+   "language": "glsl",
+   "one_line_change_to_pipeline_ms": {
+    "max": 2246.3884,
+    "median": 2159.6228,
+    "min": 2075.512,
+    "n": 20,
+    "p95": 2240.6681
+   },
+   "optimize": 0,
+   "own_cache_file_ms": {
+    "max": 1.5685,
+    "median": 1.1514,
+    "min": 1.0675,
+    "n": 20,
+    "p95": 1.3798
+   },
+   "source_to_spirv_ms": {
+    "max": 95.7206,
+    "median": 11.517,
+    "min": 10.4081,
+    "n": 20,
+    "p95": 13.192
+   },
+   "spirv_bytes": 120560
+  },
+  {
+   "driver_cache_ms": {
+    "max": 2.2423,
+    "median": 1.485,
+    "min": 1.3667,
+    "n": 20,
+    "p95": 1.9012
+   },
+   "driver_cold_ms": {
+    "max": 1836.5278,
+    "median": 1615.5525,
+    "min": 1501.9086,
+    "n": 20,
+    "p95": 1805.9837
+   },
+   "driver_cold_no_optimizer_ms": {
+    "max": 1868.394,
+    "median": 1634.2535,
+    "min": 1469.1618,
+    "n": 20,
+    "p95": 1737.8721
+   },
+   "language": "glsl",
+   "one_line_change_to_pipeline_ms": {
+    "max": 4009.5984,
+    "median": 3589.0715,
+    "min": 3332.9751,
+    "n": 20,
+    "p95": 3918.7996
+   },
+   "optimize": 1,
+   "own_cache_file_ms": {
+    "max": 2.927,
+    "median": 2.0141,
+    "min": 1.781,
+    "n": 20,
+    "p95": 2.2217
+   },
+   "source_to_spirv_ms": {
+    "max": 2173.0706,
+    "median": 1950.875,
+    "min": 1831.0665,
+    "n": 20,
+    "p95": 2112.8159
+   },
+   "spirv_bytes": 1359560
+  }
+ ],
+ "lines": 934,
+ "mistakes": [
+  {
+   "glsl": "C:\\Developer\\art-engine-worktrees\\pl-02xpru-task-rih8yd-679d685d\\probes\\out/compile/film.inc:68: error: 'wobble' : undeclared identifier\n",
+   "mistake": "unknown name",
+   "really_at": "film.inc:68",
+   "slang": "error[E30015]: undefined identifier\n  --> C:/Developer/art-engine-worktrees/pl-02xpru-task-rih8yd-679d685d/probes/out/compile/film.inc:68:16\n   |\n68 | float seam = wobble * smoothstep(0.483 * 0.1, 0.12, ring);\n   |              ^^^^^^ undefined identifier 'wobble'.\n---'\nwarning[E41012]: profile implicitly upgraded\n   --> C:/Developer/art-engine-worktrees/pl-02xpru-task-rih8yd-679d685d/probes/out/compile/trace.slang:124:6\n    |\n124 | void main(uint3 id : SV_DispatchThreadID) {\n    |      ^^^^ entry point 'main' uses additional capabilities that are not part of the specified profile 'spirv_1_5'. The profile setting is automatically updated to include these capabilities: 'spvRayQueryKHR'\n----'\nerror[E39999]: import failed due to compilation error\nfatal error[E40003]: compilation ceased\nabort compilation: fatal error[E40003]: compilation ceased\n"
+  },
+  {
+   "glsl": "C:\\Developer\\art-engine-worktrees\\pl-02xpru-task-rih8yd-679d685d\\probes\\out/compile/film.inc:67: error: '=' :  cannot convert from ' temp highp 3-component vector of float' to ' temp highp float'\n",
+   "mistake": "wrong type",
+   "really_at": "film.inc:67",
+   "slang": "error[E30019]: type mismatch in expression\n  --> C:/Developer/art-engine-worktrees/pl-02xpru-task-rih8yd-679d685d/probes/out/compile/film.inc:67:18\n   |\n67 | float ring = p + abs(fract(length(q.xz) * 4.145 + b) - 0.5);\n   |                ^ expected an expression of type 'float', got 'vector<float,3>'\n---'\nwarning[E41012]: profile implicitly upgraded\n   --> C:/Developer/art-engine-worktrees/pl-02xpru-task-rih8yd-679d685d/probes/out/compile/trace.slang:124:6\n    |\n124 | void main(uint3 id : SV_DispatchThreadID) {\n    |      ^^^^ entry point 'main' uses additional capabilities that are not part of the specified profile 'spirv_1_5'. The profile setting is automatically updated to include these capabilities: 'spvRayQueryKHR'\n----'\nerror[E39999]: import failed due to compilation error\nfatal error[E40003]: compilation ceased\nabort compilation: fatal error[E40003]: compilation ceased\n"
+  },
+  {
+   "glsl": "C:\\Developer\\art-engine-worktrees\\pl-02xpru-task-rih8yd-679d685d\\probes\\out/compile/film.inc:69: error: '' :  syntax error, unexpected VEC3, expecting COMMA or SEMICOLON\n",
+   "mistake": "missing semicolon",
+   "really_at": "film.inc:68",
+   "slang": "error[E20001]: unexpected token\n  --> C:/Developer/art-engine-worktrees/pl-02xpru-task-rih8yd-679d685d/probes/out/compile/film.inc:69:3\n   |\n69 | vec3 tint = mix(base, vec3(0.837, 0.115, 0.364), a * seam);\n   | ^^^^ unexpected identifier, expected ';'\n---'\nwarning[E41012]: profile implicitly upgraded\n   --> C:/Developer/art-engine-worktrees/pl-02xpru-task-rih8yd-679d685d/probes/out/compile/trace.slang:124:6\n    |\n124 | void main(uint3 id : SV_DispatchThreadID) {\n    |      ^^^^ entry point 'main' uses additional capabilities that are not part of the specified profile 'spirv_1_5'. The profile setting is automatically updated to include these capabilities: 'spvRayQueryKHR'\n----'\nerror[E39999]: import failed due to compilation error\nfatal error[E40003]: compilation ceased\nabort compilation: fatal error[E40003]: compilation ceased\n"
+  }
+ ],
+ "open_shaderc_ms": 0.6692,
+ "open_slang_ms": 81.2076,
+ "question": 5
+}

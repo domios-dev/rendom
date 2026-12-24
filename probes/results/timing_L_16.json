@@ -1,0 +1,77 @@
+{
+ "boxes": 100000,
+ "passes_ms": {
+  "clear": {
+   "max": 0.019,
+   "median": 0.017,
+   "min": 0.0165,
+   "n": 60,
+   "p95": 0.0175
+  },
+  "move": {
+   "max": 0.5261,
+   "median": 0.3252,
+   "min": 0.3215,
+   "n": 60,
+   "p95": 0.33
+  },
+  "tlas": {
+   "max": 7.9356,
+   "median": 4.485,
+   "min": 4.319,
+   "n": 60,
+   "p95": 7.5499
+  },
+  "trace": {
+   "max": 14.6302,
+   "median": 10.5042,
+   "min": 9.5589,
+   "n": 60,
+   "p95": 13.6517
+  }
+ },
+ "question": 6,
+ "sum_of_passes_ms": {
+  "max": 19.5423,
+  "median": 15.4441,
+  "min": 14.2296,
+  "n": 60,
+  "p95": 18.8813
+ },
+ "time_samples": 16,
+ "wall_minus_gpu_ms": {
+  "max": 10.138,
+  "median": 0.2567,
+  "min": 0.1788,
+  "n": 60,
+  "p95": 7.2454
+ },
+ "wall_with_all_timestamps_ms": {
+  "max": 21.9842,
+  "median": 15.6686,
+  "min": 14.4834,
+  "n": 60,
+  "p95": 19.4838
+ },
+ "wall_with_two_ms": {
+  "max": 26.1658,
+  "median": 15.8913,
+  "min": 14.5143,
+  "n": 60,
+  "p95": 23.3369
+ },
+ "wall_without_timestamps_ms": {
+  "max": 19.8726,
+  "median": 15.7738,
+  "min": 14.5349,
+  "n": 60,
+  "p95": 19.3708
+ },
+ "whole_with_two_timestamps_only_ms": {
+  "max": 19.4889,
+  "median": 15.3108,
+  "min": 14.27,
+  "n": 60,
+  "p95": 19.1058
+ }
+}
