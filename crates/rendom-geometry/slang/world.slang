@@ -114,81 +114,120 @@ struct Carving
     bool ran_out;
 };
 
-// The nearest piece of one structure before `best.t`. The hardware finds the box. Far away the
-// box is the answer. Near by the ray goes on along the relief in the box, and when it comes out
-// again without a hit, or another box begins before that hit, the next box is asked.
-void nearestPiece(RaytracingAccelerationStructure pieces, bool at_rest, Ray ray, bool any, inout Found best, inout Carving carving)
+// True when the ray goes through the part of the box that is solid stone under any relief.
+bool meetsSolid(OwnRay own, Stone stone, float most)
 {
-    float start = 0.0;
-    uint passed = NO_PIECE;
-    bool in_order = !any;
-    for (uint event = 0; event < 48; event++)
-    {
-        RayDesc desc = { ray.from, start, ray.way, best.t };
-        RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
-        q.TraceRayInline(pieces, in_order ? RAY_FLAG_NONE : RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, params.seen, desc);
-        q.Proceed();
-        if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return;
-        uint row = q.CommittedInstanceID(), object = q.CommittedInstanceContributionToHitGroupIndex();
-        float depth = depths[object], way_there = ray.travelled + q.CommittedRayT();
-        bool plain = carvedShare(depth, params.pixel * way_there) <= 0.0;
-        if (plain && any)
-        {
-            best.row = row;
-            return;
-        }
-        if (!plain && !in_order)
-        {
-            in_order = true;               // any box is not enough here: from the first one on
-            continue;
-        }
-        OwnRay own = ownRay(ray, row, at_rest);
-        // the unit box has two triangles for each side: -x +x -y +y -z +z
-        uint side = q.CommittedPrimitiveIndex() / 2, axis = side / 2;
-        float3 face = float3(0.0), half_size = 0.5 * own.block.size;
-        face[axis] = (side & 1) != 0 ? 1.0 : -1.0;
-        float t = max((face[axis] * half_size[axis] - own.from[axis]) / own.way[axis], 0.0);
-        if (plain)
-        {
-            best.t = min(t, best.t);
-            best.row = row;
-            best.at_rest = at_rest;
-            best.normal = face;
-            return;
-        }
-        if (row != passed)
-        {
-            passed = row;
-            float3 safe = select(abs(own.way) < 1e-9, float3(1e-9), own.way);
-            float3 a = (-half_size - own.from) / safe, b = (half_size - own.from) / safe;
-            float3 near = min(a, b), far = max(a, b);
-            float enter = max(0.0, max(near.x, max(near.y, near.z)));
-            float leave = min(best.t, min(far.x, min(far.y, far.z)));
-            float pixel = params.pixel * (ray.travelled + enter);
-            Carved c = carve(own.block, stones[object], carvedShare(depth, pixel), pixel, own.from, own.way, enter, leave, face, any);
-            carving.any = true;
-            carving.ran_out = carving.ran_out || c.ran_out;
-            if (c.hit && c.t < best.t)
-            {
-                best.t = c.t;
-                best.row = row;
-                best.at_rest = at_rest;
-                best.normal = c.normal;
-                if (any) return;
-            }
-        }
-        start = q.CommittedRayT() * (1.0 + 5e-7) + 1e-5;
-        if (start >= best.t) return;
-    }
-    carving.ran_out = true;
+    float3 half_size = 0.5 * own.block.size - solidDepth(stone);
+    if (any(half_size <= 0.0)) return false;
+    float3 safe = select(abs(own.way) < 1e-9, float3(1e-9), own.way);
+    float3 a = (-half_size - own.from) / safe, b = (half_size - own.from) / safe;
+    float3 near = min(a, b), far = max(a, b);
+    return max(0.0, max(near.x, max(near.y, near.z))) < min(most, min(far.x, min(far.y, far.z)));
 }
 
+// For rays that only ask whether something stands in the way: 0 no, 1 yes, 2 only the relief can
+// tell. Boxes come in any order, and most stones in the way are met in their solid middle, so
+// only rays that graze stones and nothing else have to walk along a relief.
+uint anyPiece(RaytracingAccelerationStructure pieces, bool at_rest, Ray ray)
+{
+    RayDesc desc = { ray.from, 0.0, ray.way, ray.farthest };
+    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q;
+    q.TraceRayInline(pieces, RAY_FLAG_NONE, params.seen, desc);
+    uint answer = 0, seen_row = NO_PIECE;
+    while (q.Proceed())
+    {
+        uint row = q.CandidateInstanceID();
+        if (row == seen_row) continue;
+        seen_row = row;
+        uint object = q.CandidateInstanceContributionToHitGroupIndex();
+        float depth = depths[object];
+        bool plain = carvedShare(depth, params.pixel * (ray.travelled + q.CandidateTriangleRayT())) <= 0.0;
+        if (plain || meetsSolid(ownRay(ray, row, at_rest), stones[object], ray.farthest)) { answer = 1; q.Abort(); break; }
+        answer = 2;
+    }
+    return answer;
+}
+
+// The nearest piece before `ray.farthest`. The hardware finds the box. Far away the box is the
+// answer. Near by the ray goes on along the relief in the box, and when it comes out again
+// without a hit, or another box begins before that hit, the next box is asked.
+//
+// Flying and landed pieces go through the same lines, one after the other: the relief is long, and
+// neighbours that stand in two copies of it wait for each other.
 Found nearestPieces(Ray ray, bool any, inout Carving carving)
 {
     Found best = { ray.farthest, NO_PIECE, false, float3(0.0) };
-    if (params.has_flying != 0) nearestPiece(flying, false, ray, any, best, carving);
-    if (params.has_landed != 0 && !(any && best.row != NO_PIECE)) nearestPiece(landed, true, ray, any, best, carving);
-    return best;
+    bool at_rest = params.has_flying == 0;
+    if (at_rest && params.has_landed == 0) return best;
+    float start = 0.0;
+    uint passed = NO_PIECE, event = 0;
+    while (true)
+    {
+        RayDesc desc = { ray.from, start, ray.way, best.t };
+        RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
+        if (at_rest) q.TraceRayInline(landed, RAY_FLAG_NONE, params.seen, desc);
+        else q.TraceRayInline(flying, RAY_FLAG_NONE, params.seen, desc);
+        q.Proceed();
+        bool done = q.CommittedStatus() != COMMITTED_TRIANGLE_HIT;
+        if (!done)
+        {
+            uint row = q.CommittedInstanceID(), object = q.CommittedInstanceContributionToHitGroupIndex();
+            float depth = depths[object], way_there = ray.travelled + q.CommittedRayT();
+            bool plain = carvedShare(depth, params.pixel * way_there) <= 0.0;
+            if (plain && any)
+            {
+                best.row = row;
+                return best;
+            }
+            OwnRay own = ownRay(ray, row, at_rest);
+            // the unit box has two triangles for each side: -x +x -y +y -z +z
+            uint side = q.CommittedPrimitiveIndex() / 2, axis = side / 2;
+            float3 face = float3(0.0), half_size = 0.5 * own.block.size;
+            face[axis] = (side & 1) != 0 ? 1.0 : -1.0;
+            if (plain)
+            {
+                float t = max((face[axis] * half_size[axis] - own.from[axis]) / own.way[axis], 0.0);
+                best.t = min(t, best.t);
+                best.row = row;
+                best.at_rest = at_rest;
+                best.normal = face;
+                done = true;
+            }
+            else
+            {
+                if (row != passed)
+                {
+                    passed = row;
+                    float3 safe = select(abs(own.way) < 1e-9, float3(1e-9), own.way);
+                    float3 a = (-half_size - own.from) / safe, b = (half_size - own.from) / safe;
+                    float3 near = min(a, b), far = max(a, b);
+                    float enter = max(0.0, max(near.x, max(near.y, near.z)));
+                    float leave = min(best.t, min(far.x, min(far.y, far.z)));
+                    float pixel = params.pixel * (ray.travelled + enter);
+                    Carved c = carve(own.block, stones[object], carvedShare(depth, pixel), pixel, own.from, own.way, enter, leave, face, any);
+                    carving.any = true;
+                    carving.ran_out = carving.ran_out || c.ran_out;
+                    if (c.hit && c.t < best.t)
+                    {
+                        best.t = c.t;
+                        best.row = row;
+                        best.at_rest = at_rest;
+                        best.normal = c.normal;
+                        if (any) return best;
+                    }
+                }
+                start = q.CommittedRayT() * (1.0 + 5e-7) + 1e-5;
+                done = start >= best.t;
+                if (!done && ++event == 48) { carving.ran_out = true; done = true; }
+            }
+        }
+        if (!done) continue;
+        if (at_rest || params.has_landed == 0) return best;
+        at_rest = true;
+        start = 0.0;
+        passed = NO_PIECE;
+        event = 0;
+    }
 }
 
 // ------------------------------------------------------------------------------ planes
