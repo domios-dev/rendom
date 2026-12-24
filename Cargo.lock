@@ -491,6 +491,7 @@ dependencies = [
  "rendom-sheet",
  "rendom-store",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -593,10 +594,17 @@ dependencies = [
 name = "rendom-render"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "rendom-core",
+ "rendom-gpu",
+ "rendom-graph",
+ "rendom-image",
+ "rendom-motion",
  "rendom-scene",
+ "rendom-shader",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
