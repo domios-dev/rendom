@@ -1,0 +1,10 @@
+[package]
+name = "rendom-shader"
+description = "Slang compiling, cache on disk, reload, and errors with file and line."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]

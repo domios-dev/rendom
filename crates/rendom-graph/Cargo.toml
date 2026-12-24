@@ -1,0 +1,10 @@
+[package]
+name = "rendom-graph"
+description = "Passes with declared inputs and outputs, barriers and temporary images."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
