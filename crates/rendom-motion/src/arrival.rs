@@ -2,11 +2,13 @@
 //!
 //! `slang/arrival.slang` holds the same function for the card.
 
-use crate::operator::{Operator, ParameterKind, Port};
+use crate::evaluate::{Needs, Step, Ticks, Window};
+use crate::motions::{turn_after, way_gone};
+use crate::operator::{Finished, Node, Operator, ParameterKind as P};
 use bytemuck::{Pod, Zeroable};
 use rendom_core::attribute::Kind;
-use rendom_core::math::{Turn, Vec3, mix, turn_around};
-use rendom_core::{Name, PieceNow, PieceRest};
+use rendom_core::math::{Vec3, mix, turn_around};
+use rendom_core::{Error, Name, PieceNow, PieceRest, Strikes};
 use std::f32::consts::PI;
 
 /// The parameters of an arrival with all times as finished ticks.
@@ -34,53 +36,86 @@ pub struct Start {
     pub arrive: i32,
 }
 
-/// What the operator says about itself.
-pub fn operator() -> Operator {
-    let name = |text: &str| Name::new(text).expect("a valid name");
-    let port = |text: &str, kind| Port {
-        name: name(text),
-        kind,
-    };
-    Operator {
-        name: name("arrival"),
-        about: "Flies from its start to its rest and stops dead. land: strike; flight: seconds; \
-                power: 2.2 speeds up"
-            .into(),
-        file: "arrival.slang".into(),
-        reads: vec![
-            port("rest_place", Kind::Vec3),
-            port("rest_turn", Kind::Turn),
-            port("full_size", Kind::Vec3),
-            port("birth", Kind::I32),
-            port("arrive", Kind::I32),
-            port("start_place", Kind::Vec3),
-            port("spin", Kind::Vec3),
-            port("lift", Kind::F32),
-        ],
-        writes: vec![
-            port("place", Kind::Vec3),
-            port("turn", Kind::Turn),
-            port("size", Kind::Vec3),
-        ],
-        parameters: [
-            (name("land"), ParameterKind::Time),
-            (name("flight"), ParameterKind::Number),
-            (name("power"), ParameterKind::Number),
-        ]
-        .into(),
+impl Arrival {
+    /// The finished parameters of a node: strikes looked up, seconds as ticks. The one place that
+    /// knows what is allowed for `land`, `flight` and `power`.
+    pub fn of(node: &Node, strikes: &Strikes) -> Result<Self, Error> {
+        let set = operator().finish(node, strikes)?;
+        let get = |name: &str| set[&Name::new(name).expect("a valid name")];
+        let (Finished::Tick(land), Finished::Tick(flight), Finished::Number(power)) =
+            (get("land"), get("flight"), get("power"))
+        else {
+            unreachable!("the kinds are declared below")
+        };
+        Ok(Self {
+            land,
+            flight,
+            power,
+        })
     }
 }
 
-/// `a` after `b`.
-fn turn_after(a: Turn, b: Turn) -> Turn {
-    let [ax, ay, az, aw] = a;
-    let [bx, by, bz, bw] = b;
-    [
-        aw * bx + ax * bw + ay * bz - az * by,
-        aw * by - ax * bz + ay * bw + az * bx,
-        aw * bz + ax * by - ay * bx + az * bw,
-        aw * bw - ax * bx - ay * by - az * bz,
-    ]
+/// What the operator says about itself.
+pub fn operator() -> Operator {
+    Operator::engine(
+        "arrival",
+        "Flies from its start to its rest and stops dead. land: strike; flight: seconds; \
+         power: 2.2 speeds up. With an input it does what the input says until it takes off",
+        &[
+            ("place", Kind::Vec3),
+            ("turn", Kind::Turn),
+            ("size", Kind::Vec3),
+            ("rest_place", Kind::Vec3),
+            ("rest_turn", Kind::Turn),
+            ("full_size", Kind::Vec3),
+            ("birth", Kind::I32),
+            ("arrive", Kind::I32),
+            ("start_place", Kind::Vec3),
+            ("spin", Kind::Vec3),
+            ("lift", Kind::F32),
+        ],
+        &[
+            ("place", Kind::Vec3),
+            ("turn", Kind::Turn),
+            ("size", Kind::Vec3),
+        ],
+        &[("land", P::Time), ("flight", P::Span), ("power", P::Number)],
+    )
+}
+
+pub(crate) fn step<'a>(needs: &Needs<'a>) -> Result<Step<'a>, Error> {
+    let with = Arrival {
+        land: needs.tick("land"),
+        flight: needs.tick("flight"),
+        power: needs.number("power"),
+    };
+    let (places, spins) = (needs.vec3s("start_place")?, needs.vec3s("spin")?);
+    let (lifts, arrive) = (needs.f32s("lift")?, needs.i32s("arrive")?);
+    let follows = needs.inputs > 0;
+    let (land, flight) = (i64::from(with.land), i64::from(with.flight));
+    Ok(Step::new(
+        Window {
+            from: if follows {
+                Ticks::column(arrive, land - flight + 1, true)
+            } else {
+                Ticks::at(i64::MIN)
+            },
+            rest: Ticks::column(arrive, land, true),
+            ..Window::default()
+        },
+        move |row, rest, now, tick| {
+            if follows && land + i64::from(arrive[row]) - i64::from(tick) >= flight {
+                return now;
+            }
+            let start = Start {
+                start_place: places[row],
+                spin: spins[row],
+                lift: lifts[row],
+                arrive: arrive[row],
+            };
+            arrival(rest, row as u32, &start, &with, tick)
+        },
+    ))
 }
 
 /// The piece at a tick. From its arrival on it is exactly at rest, bit for bit.
@@ -89,8 +124,7 @@ pub fn arrival(rest: &PieceRest, row: u32, start: &Start, with: &Arrival, tick: 
     let left = i64::from(with.land) + i64::from(start.arrive) - i64::from(tick);
     let mut now = rest.resting(row);
     if left > 0 {
-        let gone = 1.0 - (left as f32 / with.flight as f32).min(1.0);
-        let way = gone.powf(with.power);
+        let way = way_gone(left, with.flight, with.power);
         let spin = |axis: Vec3, i: usize| turn_around(axis, start.spin[i] * (1.0 - way));
         let zy = turn_after(spin([0.0, 0.0, 1.0], 2), spin([0.0, 1.0, 0.0], 1));
         now.place = mix(start.start_place, rest.rest_place, way);

@@ -1,0 +1,17 @@
+{"schema": "rendom.scene/1", "name": "motion", "frame": [1080, 1920], "seed": 3,
+ "film": {"operators": [
+  {"name": "gust", "about": "Leans a piece by push / weight metres and back. at: beginning; lasts: seconds; push: metres for weight 1",
+   "file": "gust.slang",
+   "reads": [{"name": "place", "kind": "vec3"}, {"name": "weight", "kind": "f32"}, {"name": "warmth", "kind": "f32"}],
+   "writes": [{"name": "place", "kind": "vec3"}, {"name": "warmth", "kind": "f32"}],
+   "parameters": {"at": "time", "lasts": "span", "push": "vector"}}]},
+ "objects": [
+  {"name": "banners", "class": "wall", "size": [4, 0.2, 2], "at": [0, 0, 1], "look": "cloth",
+   "build": {"kind": "pieces",
+    "table": {"id": {"u32": [1, 2, 3]}, "rest_place": {"vec3": [[-1.5, 0, 1], [0, 0, 1], [1.5, 0, 1]]},
+     "full_size": {"vec3": [[1, 0.1, 2], [1, 0.1, 2], [1, 0.1, 2]]},
+     "weight": {"f32": [1, 2, 4]}, "warmth": {"f32": [0, 0, 0.5]}},
+    "operators": [{"name": "blow", "operator": "gust", "set": {"at": "wind.rises", "lasts": 2, "push": [0, 1, 0.25]}},
+     {"name": "calm", "operator": "stop", "inputs": ["blow"], "set": {"at": "wind.rises+2"}}]}}],
+ "looks": {"cloth": {"kind": "material.plain"}},
+ "shots": [{"name": "all", "from": 0, "to": 4, "camera": [{"at": 0, "pos": [0, -9, 2], "target": [0, 0, 1], "vfov": 30, "focus": 9}]}]}

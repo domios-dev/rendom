@@ -1,0 +1,4 @@
+id,name,shape,center_x,center_y,z_bottom,z_top,r_bottom,r_top,material,reveal_start_s,reveal_end_s
+0,core_shaft,frustum,14.000000,4.000000,0.000000,34.000000,4.780000,4.780000,core_dark_mortar,0.977060,3.433949
+1,core_corbel,frustum,14.000000,4.000000,34.000000,35.200000,4.780000,5.060000,core_dark_mortar,3.436050,3.448420
+2,core_roof,frustum,14.000000,4.000000,35.200000,50.760000,5.060000,0.120000,core_dark_mortar,3.450747,4.000000

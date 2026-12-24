@@ -1,0 +1,511 @@
+//! Motion on the graphics card: one generated shader for a whole graph.
+//!
+//! ```no_run
+//! # use rendom_motion::card::*; use rendom_motion::Graph; use rendom_core::*;
+//! # fn f(gpu: &rendom_gpu::Device, table: &Table, graph: &Graph, strikes: &Strikes, rest: &[PieceRest])
+//! # -> Result<(), Box<dyn std::error::Error>> {
+//! let mover = Mover::new(gpu, table, graph, &Film::default())?;
+//! let mut kernels = rendom_graph::Kernels::new(gpu, rendom_shader::Compiler::new());
+//! let kernel = kernels.add(mover.source().clone())?; // a mistake names the author's file and line
+//! let rest = gpu.upload("rest", rest)?;
+//! let now = gpu.buffer("now", 48 * mover.rows() as u64, rendom_gpu::Memory::Device)?;
+//! // for each time sample:
+//! let mut frame = rendom_graph::Graph::new("frame 40");
+//! let to = Joined { rest: frame.buffer(&rest), now: frame.buffer(&now), rows: mover.rows(), first: 0, values: &[] };
+//! mover.pass(&mut frame, kernels.get(kernel), &to, strikes, Tick(80_750), 0..mover.rows())?;
+//! # Ok(()) }
+//! ```
+//!
+//! # An operator of a film
+//!
+//! It is declared as an [`Operator`] in the scene, and its `file` holds one function. For
+//! `"name": "tower.sway"` the engine writes the types `TowerSwayIn` and `TowerSwayOut`, with a field
+//! for each attribute and parameter by its name (a dot becomes `_`), and the film writes:
+//!
+//! ```text
+//! TowerSwayOut tower_sway(TowerSwayIn my)
+//! {
+//!     return { my.place + float3(my.amount * my.weight, 0, 0) };
+//! }
+//! ```
+//!
+//! `my` also has `tick`, `row` (in the table of the object) and `inputs`, the number of nodes it
+//! takes from. A time arrives as a finished tick, a span as whole ticks. `import motion;` and
+//! `import random;` give what the engine's own operators use.
+
+use crate::operator::{Finished, Graph, Node, Operator, Port};
+use crate::{SLANG_FOLDER, evaluate::engine_operators, evaluate::small};
+use rendom_core::attribute::{Kind, PIECE_MOVING, PIECE_STATIC, POINT_MOVING, POINT_STATIC, Table};
+use rendom_core::{Digest, Error, Failure, Name, Strikes, Tick};
+use rendom_gpu::{Buffer, Device, Kernel};
+use rendom_graph::BufferId;
+use rendom_shader::{ShaderSource, line_mark};
+use std::collections::BTreeSet;
+use std::fmt::Write;
+use std::ops::Range;
+use std::path::Path;
+
+/// Room for tick, rows and all parameters of a graph, in words of 4 bytes.
+const WORDS: usize = 128;
+
+/// The operators a film brings along.
+#[derive(Debug, Clone, Copy)]
+pub struct Film<'a> {
+    /// Their declarations.
+    pub operators: &'a [Operator],
+    /// The folder their files are relative to.
+    pub folder: &'a Path,
+}
+
+impl Default for Film<'_> {
+    fn default() -> Self {
+        Self {
+            operators: &[],
+            folder: Path::new("."),
+        }
+    }
+}
+
+/// The buffers of all objects joined in the order of the scene, and where this object lies.
+#[derive(Debug, Clone, Copy)]
+pub struct Joined<'a> {
+    /// `PieceRest` or `PointRest` of all rows.
+    pub rest: BufferId,
+    /// `PieceNow` or `PointNow` of all rows. When a pass writes only some of them the others keep
+    /// what they have, so the buffer has to be filled before.
+    pub now: BufferId,
+    /// Rows of these buffers.
+    pub rows: u32,
+    /// The first row of this object.
+    pub first: u32,
+    /// One buffer for each of [`Mover::values`], in the same order, joined the same way.
+    pub values: &'a [BufferId],
+}
+
+/// The motion of one object on the card.
+pub struct Mover {
+    source: ShaderSource,
+    rows: u32,
+    /// Columns only the operators need, under their names in the shader.
+    columns: Vec<(String, Buffer)>,
+    values: Vec<Port>,
+    chain: Vec<(Node, Operator)>,
+}
+
+impl Mover {
+    /// Checks the graph, writes its shader and uploads the columns the operators read. Times are
+    /// not looked up here, so a moved strike needs no new mover.
+    pub fn new(gpu: &Device, table: &Table, graph: &Graph, film: &Film) -> Result<Self, Error> {
+        let mut operators = engine_operators();
+        operators.extend_from_slice(film.operators);
+        if let Some(error) = Error::all(graph.check(&operators, table)) {
+            return Err(error);
+        }
+        let points = table.column("rest_radius").is_some();
+        let wrong = if points {
+            table.check_points()
+        } else {
+            table.check_pieces()
+        };
+        if let Some(error) = Error::all(wrong) {
+            return Err(error);
+        }
+        let find = |node: &Node| operators.iter().find(|o| o.name == node.operator);
+        let chain: Vec<(Node, Operator)> = graph
+            .chain()?
+            .into_iter()
+            .filter_map(|node| Some((node.clone(), find(node)?.clone())))
+            .collect();
+        let writer = Writer::new(table, points, &chain);
+        let text = writer.text(film)?;
+        let columns = writer
+            .columns
+            .iter()
+            .filter_map(|port| Some((port, table.column(port.name.as_str())?)))
+            .map(|(port, column)| {
+                let words: &[u32] = bytemuck::cast_slice(column.bytes());
+                let words = if words.is_empty() { &[0; 4] } else { words };
+                let name = format!("column_{}", ident(&port.name));
+                let buffer = gpu.upload(&name, words).map_err(translate)?;
+                Ok((name, buffer))
+            })
+            .collect::<Result<_, Error>>()?;
+        let name = Digest::of(text.as_bytes()).0[..6]
+            .iter()
+            .fold("motion-".to_owned(), |name, byte| {
+                format!("{name}{byte:02x}")
+            });
+        Ok(Self {
+            source: ShaderSource::text(&format!("{name}.slang"), text)
+                .include_dir(SLANG_FOLDER)
+                .include_dir(rendom_core::SLANG_FOLDER),
+            rows: table.rows() as u32,
+            columns,
+            values: writer.values,
+            chain,
+        })
+    }
+
+    /// The shader, for `rendom_graph::Kernels` or a compiler. The same graph gives the same.
+    pub fn source(&self) -> &ShaderSource {
+        &self.source
+    }
+
+    /// Number of pieces or points.
+    pub fn rows(&self) -> u32 {
+        self.rows
+    }
+
+    /// The attributes of the film that its operators write for each time sample.
+    pub fn values(&self) -> &[Port] {
+        &self.values
+    }
+
+    /// Bytes on the card that belong to this mover alone.
+    pub fn bytes(&self) -> u64 {
+        self.columns.iter().map(|(_, buffer)| buffer.size()).sum()
+    }
+
+    /// Adds one pass that calculates the given rows of the object at a tick. For the pieces that
+    /// have not landed these are `landed..rows`, with [`crate::Motion::landed`].
+    #[track_caller]
+    pub fn pass(
+        &self,
+        frame: &mut rendom_graph::Graph,
+        kernel: &Kernel,
+        to: &Joined,
+        strikes: &Strikes,
+        tick: Tick,
+        rows: Range<u32>,
+    ) -> Result<(), Error> {
+        let engine = |message: String, next: &str| {
+            Error::new(Failure::Engine, "operator.rows", message, next)
+        };
+        let end = u64::from(to.first) + u64::from(self.rows);
+        if rows.end > self.rows || end > u64::from(to.rows) {
+            return Err(engine(
+                format!(
+                    "rows {rows:?} from row {} do not fit: the object has {}, the buffers {}",
+                    to.first, self.rows, to.rows
+                ),
+                "ask for rows of the object, and give the row where it begins",
+            ));
+        }
+        if to.values.len() != self.values.len() {
+            return Err(engine(
+                format!(
+                    "{} buffers for {} attributes of the film",
+                    to.values.len(),
+                    self.values.len()
+                ),
+                "give one buffer for each of Mover::values",
+            ));
+        }
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let count = rows.end - rows.start;
+        let mut words = vec![small(tick)? as u32, to.first, rows.start, count];
+        for (node, operator) in &self.chain {
+            for value in operator.finish(node, strikes)?.into_values() {
+                match value {
+                    Finished::Number(x) => words.push(x.to_bits()),
+                    Finished::Vector(v) => words.extend(v.map(f32::to_bits)),
+                    Finished::Tick(tick) => words.push(tick as u32),
+                }
+            }
+        }
+        let mut moment = [0_u32; WORDS];
+        moment[..words.len()].copy_from_slice(&words);
+        let columns: Vec<BufferId> = self.columns.iter().map(|(_, b)| frame.buffer(b)).collect();
+        let mut pass = frame
+            .pass("move", kernel)
+            .constants("moment", &moment)
+            .read("rest", to.rest);
+        for ((name, _), id) in self.columns.iter().zip(columns) {
+            pass = pass.read(name, id);
+        }
+        let all = count == to.rows;
+        let values = self
+            .values
+            .iter()
+            .map(|port| format!("value_{}", ident(&port.name)));
+        let written = std::iter::once(("now".to_owned(), to.now));
+        for (name, id) in written.chain(values.zip(to.values.iter().copied())) {
+            pass = if all {
+                pass.write(&name, id)
+            } else {
+                pass.update(&name, id)
+            };
+        }
+        pass.threads([count, 1, 1]);
+        Ok(())
+    }
+}
+
+/// Puts the shader together.
+struct Writer<'a> {
+    points: bool,
+    chain: &'a [(Node, Operator)],
+    /// Columns of the table that are read but not part of the record at rest.
+    columns: Vec<Port>,
+    /// Attributes of the film that operators write.
+    values: Vec<Port>,
+}
+
+impl<'a> Writer<'a> {
+    fn new(table: &Table, points: bool, chain: &'a [(Node, Operator)]) -> Self {
+        let mut writer = Self {
+            points,
+            chain,
+            columns: vec![],
+            values: vec![],
+        };
+        let known = |port: &Port| in_record(points, port);
+        let all = |ports: fn(&Operator) -> &Vec<Port>| {
+            let mut seen = BTreeSet::new();
+            let mut list: Vec<Port> = chain.iter().flat_map(|(_, o)| ports(o)).cloned().collect();
+            list.retain(|port| !known(port) && seen.insert(port.name.clone()));
+            list
+        };
+        writer.values = all(|operator| &operator.writes);
+        writer.columns = all(|operator| &operator.reads);
+        // A value that is written begins with the table's column, if there is one.
+        for port in &writer.values {
+            if !writer.columns.iter().any(|column| column.name == port.name) {
+                writer.columns.push(port.clone());
+            }
+        }
+        writer
+            .columns
+            .retain(|port| table.column(port.name.as_str()).is_some());
+        writer
+    }
+
+    /// Where the shader finds an attribute.
+    fn source(&self, name: &Name) -> String {
+        let is = |list: &[(&str, Kind)]| list.iter().any(|(n, _)| *n == name.as_str());
+        let field = ident(name);
+        if is(self.moving()) {
+            format!("now_{field}")
+        } else if self.points && name.as_str() == "rest_radius" {
+            "still.radius".into()
+        } else if is(self.fixed()) && name.as_str() != "arrive" {
+            format!("still.{field}")
+        } else if self.values.iter().any(|port| port.name == *name) {
+            format!("film_{field}")
+        } else {
+            format!("column_{field}[row]")
+        }
+    }
+
+    fn moving(&self) -> &'static [(&'static str, Kind)] {
+        if self.points {
+            POINT_MOVING
+        } else {
+            PIECE_MOVING
+        }
+    }
+
+    fn fixed(&self) -> &'static [(&'static str, Kind)] {
+        if self.points {
+            POINT_STATIC
+        } else {
+            PIECE_STATIC
+        }
+    }
+
+    fn text(&self, film: &Film) -> Result<String, Error> {
+        let element = if self.points { "Point" } else { "Piece" };
+        let mut constants =
+            String::from("    int tick;\n    uint base;\n    uint first;\n    uint count;\n");
+        let mut words = 4;
+        let mut operators = String::new();
+        let mut calls = String::new();
+        let (mut done, mut files) = (BTreeSet::new(), BTreeSet::new());
+        for (i, (node, operator)) in self.chain.iter().enumerate() {
+            let (function, types) = (ident(&operator.name), pascal(&operator.name));
+            let ours = !film.operators.iter().any(|o| o.name == operator.name);
+            let path = if ours {
+                Path::new(SLANG_FOLDER).join(&operator.file)
+            } else {
+                film.folder.join(&operator.file)
+            };
+            let path = std::path::absolute(&path).unwrap_or(path);
+            let file = path.to_string_lossy().replace('\\', "/");
+            if !path.is_file() {
+                return Err(Error::new(
+                    Failure::NotFound,
+                    "operator.file_missing",
+                    format!("the operator \"{}\" has no file {file}", operator.name),
+                    "write the file, relative to the film's folder",
+                ));
+            }
+            // A wrong name or type of the function shows in the author's file, line 1.
+            let mark = line_mark(1, &file);
+            if done.insert(operator.name.clone()) {
+                write!(
+                    operators,
+                    "{mark}struct {types}In {{ int tick; uint row; uint inputs;"
+                )
+                .ok();
+                for port in &operator.reads {
+                    write!(operators, " {} {};", slang(port.kind), ident(&port.name)).ok();
+                }
+                for (name, kind) in &operator.parameters {
+                    write!(operators, " {} {};", kind.slang(), ident(name)).ok();
+                }
+                write!(operators, " }}; struct {types}Out {{").ok();
+                for port in &operator.writes {
+                    write!(operators, " {} {};", slang(port.kind), ident(&port.name)).ok();
+                }
+                operators.push_str(" };\n");
+                if files.insert(file.clone()) {
+                    writeln!(operators, "#include \"{file}\"").ok();
+                }
+            }
+            write!(
+                calls,
+                "{mark}{{ {types}In my; my.tick = moment.tick; my.row = row; my.inputs = {};",
+                node.inputs.len()
+            )
+            .ok();
+            for port in &operator.reads {
+                write!(
+                    calls,
+                    " my.{} = {};",
+                    ident(&port.name),
+                    self.source(&port.name)
+                )
+                .ok();
+            }
+            for (name, kind) in &operator.parameters {
+                let field = ident(name);
+                writeln!(constants, "    {} n{i}_{field};", kind.slang()).ok();
+                words += kind.words();
+                write!(calls, " my.{field} = moment.n{i}_{field};").ok();
+            }
+            write!(calls, " {types}Out to = {function}(my);").ok();
+            for port in &operator.writes {
+                write!(
+                    calls,
+                    " {} = to.{};",
+                    self.source(&port.name),
+                    ident(&port.name)
+                )
+                .ok();
+            }
+            calls.push_str(" }\n");
+        }
+        if words > WORDS {
+            return Err(Error::new(
+                Failure::Refused,
+                "operator.too_many",
+                format!("the graph has {words} words of parameters, {WORDS} fit"),
+                "use fewer nodes, or put values that belong together into columns",
+            ));
+        }
+        if words < WORDS {
+            writeln!(constants, "    uint unused[{}];", WORDS - words).ok();
+        }
+
+        let back = line_mark(1, "the generated end of the motion shader");
+        let mut inputs = String::new();
+        for port in &self.columns {
+            let (kind, name) = (slang(port.kind), ident(&port.name));
+            writeln!(inputs, "StructuredBuffer<{kind}> column_{name};").ok();
+        }
+        let (mut begin, mut end) = (String::new(), String::new());
+        for port in &self.values {
+            let (kind, name) = (slang(port.kind), ident(&port.name));
+            writeln!(inputs, "RWStructuredBuffer<{kind}> value_{name};").ok();
+            let first = if self.columns.iter().any(|column| column.name == port.name) {
+                format!("column_{name}[row]")
+            } else {
+                format!("{kind}(0)")
+            };
+            writeln!(begin, "    {kind} film_{name} = {first};").ok();
+            writeln!(end, "    value_{name}[moment.base + row] = film_{name};").ok();
+        }
+        let (start, finish) = if self.points {
+            (
+                "    float3 now_place = still.rest_place;\n    float now_radius = still.radius;\n",
+                "    if (moment.tick < still.birth) now_radius = 0.0;
+    PointNow result = { now_place, now_radius };\n",
+            )
+        } else {
+            (
+                "    float3 now_place = still.rest_place;
+    float4 now_turn = still.rest_turn;
+    float3 now_size = still.full_size;\n",
+                "    if (moment.tick < still.birth) now_size = float3(0.0);
+    bool rests = all(asuint(now_place) == asuint(still.rest_place))
+        && all(asuint(now_turn) == asuint(still.rest_turn))
+        && all(asuint(now_size) == asuint(still.full_size));
+    PieceNow result = { now_place, moment.base + row, now_turn, now_size, rests ? 1 : 0 };\n",
+            )
+        };
+        Ok(format!(
+            "import piece;
+{operators}{back}struct Moment
+{{
+{constants}}};
+ConstantBuffer<Moment> moment;
+StructuredBuffer<{element}Rest> rest;
+RWStructuredBuffer<{element}Now> now;
+{inputs}
+[shader(\"compute\")] [numthreads(256, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{{
+    if (id.x >= moment.count) return;
+    uint row = moment.first + id.x;
+    {element}Rest still = rest[moment.base + row];
+{start}{begin}{calls}{back}{finish}{end}    now[moment.base + row] = result;
+}}
+"
+        ))
+    }
+}
+
+/// Is it part of the packed records?
+fn in_record(points: bool, port: &Port) -> bool {
+    let lists = if points {
+        [POINT_STATIC, POINT_MOVING]
+    } else {
+        [PIECE_STATIC, PIECE_MOVING]
+    };
+    let mut known = lists.into_iter().flatten();
+    port.name.as_str() != "arrive" && known.any(|(name, _)| *name == port.name.as_str())
+}
+
+fn slang(kind: Kind) -> &'static str {
+    match kind {
+        Kind::U32 => "uint",
+        Kind::I32 => "int",
+        Kind::F32 => "float",
+        Kind::Vec3 => "float3",
+        Kind::Vec4 | Kind::Turn => "float4",
+    }
+}
+
+/// `tower.sway` as a name in Slang.
+fn ident(name: &Name) -> String {
+    name.as_str().replace('.', "_")
+}
+
+/// `tower.sway` as the beginning of a type: `TowerSway`.
+fn pascal(name: &Name) -> String {
+    let words = name.as_str().split(['.', '_']);
+    words
+        .filter_map(|word| Some(word.get(..1)?.to_uppercase() + &word[1..]))
+        .collect()
+}
+
+/// An error of the GPU crates in the form of this one, with file and line.
+pub fn translate(error: rendom_shader::Error) -> Error {
+    let ours = Error::new(Failure::Engine, error.code, error.message, error.next_step);
+    match error.place {
+        Some(place) => ours.at(place.file, place.line),
+        None => ours,
+    }
+}

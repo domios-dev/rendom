@@ -774,7 +774,7 @@ impl Commands {
                         }]));
                     }
                 }
-                (ParamKind::Buffer { writable }, Binding::Buffer(b)) => {
+                (ParamKind::Buffer { writable, .. }, Binding::Buffer(b)) => {
                     let access = if writable {
                         A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE
                     } else {
