@@ -4,11 +4,11 @@
 mod common;
 
 use common::*;
-use rendom_core::{PieceNow, PieceRest, Strikes, Table, Tick};
+use rendom_core::{Column, Name, PieceNow, PieceRest, Strikes, Table, Tick};
 use rendom_gpu::{Device, DeviceOptions, Memory};
 use rendom_graph::{Graph as Frame, Kernels, Runner};
 use rendom_motion::card::{Film, Joined, Mover};
-use rendom_motion::{Graph, pieces_at};
+use rendom_motion::{Graph, Motion, pieces_at};
 use rendom_shader::Compiler;
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
@@ -112,6 +112,11 @@ fn the_card_agrees_with_the_plain_version() {
                     );
                     resting += 1;
                 }
+                // `max` would pass over what is no number.
+                assert!(
+                    apart(plain.place, card.place).is_finite(),
+                    "{name}: {card:?}"
+                );
                 place = place.max(apart(plain.place, card.place));
                 turn = turn.max(angle(plain.turn, card.turn));
                 size = size.max(apart(plain.size, card.size));
@@ -175,6 +180,92 @@ fn objects_share_joined_buffers_and_only_the_asked_rows_are_written() {
         }
         if row >= 400 {
             assert!(apart(now.place, plain[row - 300].place) < 0.25e-3);
+        }
+    }
+}
+
+/// The card counts in 32 bits. Where strike, arrival and tick lie far apart their difference does
+/// not fit into them, and the card has to agree all the same.
+#[test]
+fn the_card_agrees_at_the_ends_of_its_ticks() {
+    let (_one, gpu) = gpu();
+    const FAR: i32 = 1_209_600_000; // seven hours
+    let rows = 64;
+    let spread = |i: i32| match i % 8 {
+        0 => i32::MIN,
+        1 => -FAR,
+        2 => -100_000,
+        3 => -1,
+        4 => 0,
+        5 => 20_000,
+        6 => FAR,
+        _ => i32::MAX,
+    };
+    let mut arrive: Vec<i32> = (0..rows).map(spread).collect();
+    arrive.sort();
+    let table = pieces(rows as usize)
+        .with("arrive", Column::I32(arrive))
+        .with("fall_after", Column::I32((0..rows).map(spread).collect()));
+    let ends = [i32::MIN, -FAR, 0, FAR, i32::MAX].map(i64::from);
+    let mut ticks: Vec<Tick> = Vec::new();
+    for end in ends {
+        for near in [-20_000, -100, -1, 0, 1, 100, 20_000] {
+            let tick = end + near;
+            if i32::try_from(tick).is_ok() {
+                ticks.push(Tick(tick));
+            }
+        }
+    }
+    let one = |operator: &str, set: &str| {
+        graph(&format!(
+            r#"[{{"name": "a", "operator": "{operator}", "set": {{{set}}}}}]"#
+        ))
+    };
+    for (operator, set) in [
+        ("arrival", r#""land": "end""#),
+        ("arrival", r#""land": "end", "flight": 600"#),
+        ("hang", r#""at": "end""#),
+        ("hang", r#""at": "end", "period": 600, "rise": 60"#),
+        ("strike", r#""land": "end""#),
+        ("stop", r#""at": "end""#),
+        ("fall", r#""at": "end", "floor": -150"#),
+        ("swap", r#""land": "end""#),
+        ("grow", r#""land": "end""#),
+        ("noise", r#""period": 0.05"#),
+        ("noise", r#""period": 599.9"#),
+    ] {
+        let mut graph = one(operator, set);
+        if operator == "arrival" {
+            // The same with something before it, which it follows until it takes off.
+            let before = one("noise", "").nodes.remove(0);
+            graph.nodes[0].name = Name::new("b").unwrap();
+            graph.nodes[0].inputs = vec![before.name.clone()];
+            graph.nodes.insert(0, before);
+        }
+        for end in ends {
+            let strikes = Strikes([(Name::new("end").unwrap(), Tick(end))].into());
+            let card = on_card(gpu, &table, &graph, &strikes, &ticks);
+            for (tick, card) in ticks.iter().zip(&card) {
+                let plain = pieces_at(&table, object(), &graph, &strikes, *tick).unwrap();
+                // Whoever is counted as landed is not built again: bit for bit at rest here, too.
+                let motion = Motion::new(&table, &graph, &strikes).unwrap();
+                let landed = motion.landed(*tick, *tick);
+                assert!(
+                    card[..landed].iter().all(|card| card.at_rest == 1),
+                    "{operator} {set}"
+                );
+                for (plain, card) in plain.iter().zip(card) {
+                    let off = (
+                        apart(plain.place, card.place),
+                        angle(plain.turn, card.turn),
+                        apart(plain.size, card.size),
+                    );
+                    assert!(
+                        off.0 <= 0.25e-3 && off.1 <= 2e-4 && off.2 <= 0.25e-3,
+                        "{operator} {set} end {end} {tick:?}: {off:?}\n{plain:?}\n{card:?}"
+                    );
+                }
+            }
         }
     }
 }

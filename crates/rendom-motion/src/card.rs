@@ -30,10 +30,11 @@
 //! ```
 //!
 //! `my` also has `tick`, `row` (in the table of the object) and `inputs`, the number of nodes it
-//! takes from. A time arrives as a finished tick, a span as whole ticks. `import motion;` and
+//! takes from. A time arrives as a finished tick, a span as whole ticks. The distance between two
+//! ticks does not always fit into `int`: write `int64_t(my.tick) - my.at`. `import motion;` and
 //! `import random;` give what the engine's own operators use.
 
-use crate::operator::{Finished, Graph, Node, Operator, Port};
+use crate::operator::{Finished, Graph, Node, Operator, Port, ident, pascal};
 use crate::{SLANG_FOLDER, evaluate::engine_operators, evaluate::small};
 use rendom_core::attribute::{Kind, PIECE_MOVING, PIECE_STATIC, POINT_MOVING, POINT_STATIC, Table};
 use rendom_core::{Digest, Error, Failure, Name, Strikes, Tick};
@@ -101,7 +102,7 @@ impl Mover {
         if let Some(error) = Error::all(graph.check(&operators, table)) {
             return Err(error);
         }
-        let points = table.column("rest_radius").is_some();
+        let points = table.is_points();
         let wrong = if points {
             table.check_points()
         } else {
@@ -486,19 +487,6 @@ fn slang(kind: Kind) -> &'static str {
         Kind::Vec3 => "float3",
         Kind::Vec4 | Kind::Turn => "float4",
     }
-}
-
-/// `tower.sway` as a name in Slang.
-fn ident(name: &Name) -> String {
-    name.as_str().replace('.', "_")
-}
-
-/// `tower.sway` as the beginning of a type: `TowerSway`.
-fn pascal(name: &Name) -> String {
-    let words = name.as_str().split(['.', '_']);
-    words
-        .filter_map(|word| Some(word.get(..1)?.to_uppercase() + &word[1..]))
-        .collect()
 }
 
 /// An error of the GPU crates in the form of this one, with file and line.

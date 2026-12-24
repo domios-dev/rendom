@@ -29,11 +29,13 @@ float4 turnAfter(float4 a, float4 b)
 
 public PieceNow arrival(PieceRest rest, uint row, ArrivalStart start, Arrival with, int tick)
 {
-    int left = with.land + start.arrive - tick;
+    // The sum of three ticks does not fit into 32 bits.
+    int64_t left = int64_t(with.land) + start.arrive - tick;
     PieceNow now = { rest.rest_place, row, rest.rest_turn, rest.full_size, 1 };
     if (left > 0)
     {
-        float gone = 1.0 - min(float(left) / float(with.flight), 1.0);
+        // The outer min stays: on the card x / x may be a little above 1, and pow gives NaN below 0.
+        float gone = 1.0 - min(float(int(min(left, int64_t(with.flight)))) / float(with.flight), 1.0);
         float way = pow(gone, with.power);
         float3 spin = start.spin * (1.0 - way);
         float4 zy = turnAfter(turnAround(float3(0, 0, 1), spin.z), turnAround(float3(0, 1, 0), spin.y));

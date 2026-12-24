@@ -5,8 +5,9 @@ NoiseOut noise(NoiseIn my)
 {
     float3 at = my.rest_place / my.swirl;
     float3 whole = floor(at);
-    int beats = periods(my.tick, my.period);
-    float beat = float(my.tick - beats * my.period) / float(my.period);
+    int rest;
+    int beats = periods(my.tick, my.period, rest);
+    float beat = float(rest) / float(my.period);
     float3 push = noiseVector(asuint(my.which), int4(int3(whole), beats), float4(at - whole, beat));
     return { my.place + my.amount * push };
 }

@@ -165,7 +165,7 @@ A `Graph` is plain data: a list of nodes, each with a stable name, its operator,
 | `strike` | drives all home from where they are; dead stop at `land` | - |
 | `stop` | at rest from `at` on, whatever moved it | - |
 | `fall` | thrown off, pulled down, lies still on `floor` | `fall_after` (ticks), `fall_speed`, `tumble` |
-| `swap` | flies to another piece's place; `with_swaps` fills the columns. It never counts as landed | `swap_place`, `swap_turn` |
+| `swap` | flies to another piece's place; `with_swaps` fills the columns. Who flies never counts as landed, who stays does | `swap_place`, `swap_turn` |
 | `grow` | opens along one `axis` out of the anchor, full at `land + arrive` | `arrive` |
 | `noise` | pushes neighbours about alike; also for points | - |
 

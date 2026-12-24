@@ -117,6 +117,9 @@ fn too_many_ids_and_wrong_tables_are_refused() {
     let far = points(2).with("id", Column::U32(vec![0, u32::MAX]));
     let error = copy_to_points(&pieces(3), &far).unwrap_err();
     assert_eq!(error.code, "operator.too_many_ids");
+    let late = points(2).with("arrive", Column::I32(vec![i32::MIN, 0]));
+    let error = copy_to_points(&pieces(3), &late).unwrap_err();
+    assert_eq!(error.code, "clock.outside");
     let error = copy_to_points(&points(2), &pieces(3)).unwrap_err();
     assert_eq!(error.code, "attribute.missing");
 }
