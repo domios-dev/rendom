@@ -561,6 +561,9 @@ dependencies = [
 [[package]]
 name = "rendom-jobs"
 version = "0.1.0"
+dependencies = [
+ "rendom-files",
+]
 
 [[package]]
 name = "rendom-layout"

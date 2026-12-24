@@ -9,11 +9,11 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::crc::crc32;
+use crate::sys::write_all;
 use crate::types::{CorruptRecord, ErrorCode, FailedFrame, FrameRecord, HangEvent, JobError};
 
 const REC_MAGIC: &[u8; 4] = b"RJR1";
@@ -63,10 +63,20 @@ pub(crate) fn encode_record(rec: &FrameRecord) -> Vec<u8> {
     buf
 }
 
-/// Append one encoded record to an already-open `records.log` file handle.
-pub(crate) fn append_record_to_file(file: &mut File, rec: &FrameRecord) -> Result<(), JobError> {
+/// Append one encoded record to an already-open `records.log` file handle. If that fails, for
+/// example on a full disk, a part that was written is cut off again.
+pub(crate) fn append_record_to_file(
+    file: &mut File,
+    log_path: &Path,
+    rec: &FrameRecord,
+) -> Result<(), JobError> {
     let buf = encode_record(rec);
-    file.write_all(&buf).map_err(|e| {
+    write_all(file, &buf).map_err(|e| {
+        if let Ok(scan) = scan_records_log(log_path)
+            && scan.needs_truncate
+        {
+            let _ = truncate_records_log(log_path, scan.valid_end_offset);
+        }
         JobError::io(
             "Failed to append frame record to records.log",
             e,
@@ -90,11 +100,10 @@ pub(crate) struct RecordsLogScan {
 /// Scan and validate all CRC32-framed entries in `records.log`.
 ///
 /// - Valid entries are collected into `records` (latest valid entry per frame wins).
-/// - If a single entry has a checksum error but a valid length followed by another `RJR1`
-///   header, only that one entry is reported as damaged and subsequent entries are preserved.
-/// - If the file was cut off in the middle of an entry at EOF, all earlier complete entries
-///   are preserved, the cut-off entry is reported as `CorruptRecord` (`job.record_damaged`),
-///   and `needs_truncate = true` marks the exact offset to heal the tail.
+/// - A damaged entry, whole or only a part of one, is reported as `CorruptRecord`
+///   (`job.record_damaged`), and reading goes on at the next entry header.
+/// - If nothing valid follows the damage, as when the last entry was cut off,
+///   `needs_truncate = true` and `valid_end_offset` mark where to cut the file.
 pub(crate) fn scan_records_log(log_path: &Path) -> Result<RecordsLogScan, JobError> {
     let bytes = match fs::read(log_path) {
         Ok(b) => b,
@@ -119,7 +128,6 @@ pub(crate) fn scan_records_log(log_path: &Path) -> Result<RecordsLogScan, JobErr
     let mut corrupt = Vec::new();
     let mut pos = 0usize;
     let mut valid_end_offset = 0u64;
-    let mut needs_truncate = false;
 
     while pos < bytes.len() {
         let remaining = bytes.len() - pos;
@@ -141,8 +149,13 @@ pub(crate) fn scan_records_log(log_path: &Path) -> Result<RecordsLogScan, JobErr
                     "record entry cut off at byte {pos}: expected at least {REC_MIN_LEN} bytes, found {remaining}"
                 ),
             });
-            needs_truncate = true;
-            break;
+            match next_record_start(&bytes, pos + 1) {
+                Some(next) => {
+                    pos = next;
+                    continue;
+                }
+                None => break,
+            }
         }
 
         if &bytes[pos..pos + 4] != REC_MAGIC {
@@ -153,8 +166,13 @@ pub(crate) fn scan_records_log(log_path: &Path) -> Result<RecordsLogScan, JobErr
                 code: ErrorCode::RecordDamaged,
                 reason: format!("invalid record magic at byte {pos}"),
             });
-            needs_truncate = true;
-            break;
+            match next_record_start(&bytes, pos + 1) {
+                Some(next) => {
+                    pos = next;
+                    continue;
+                }
+                None => break,
+            }
         }
 
         let version = u16::from_le_bytes([bytes[pos + 4], bytes[pos + 5]]);
@@ -167,8 +185,13 @@ pub(crate) fn scan_records_log(log_path: &Path) -> Result<RecordsLogScan, JobErr
                 code: ErrorCode::RecordDamaged,
                 reason: format!("unsupported record version {version} at byte {pos}"),
             });
-            needs_truncate = true;
-            break;
+            match next_record_start(&bytes, pos + 1) {
+                Some(next) => {
+                    pos = next;
+                    continue;
+                }
+                None => break,
+            }
         }
 
         let attempt = u32::from_le_bytes(bytes[pos + 12..pos + 16].try_into().unwrap());
@@ -190,8 +213,13 @@ pub(crate) fn scan_records_log(log_path: &Path) -> Result<RecordsLogScan, JobErr
                 code: ErrorCode::RecordDamaged,
                 reason: format!("overflowing identity length at byte {pos}"),
             });
-            needs_truncate = true;
-            break;
+            match next_record_start(&bytes, pos + 1) {
+                Some(next) => {
+                    pos = next;
+                    continue;
+                }
+                None => break,
+            }
         };
         let Some(entry_end) = payload_end.checked_add(4) else {
             corrupt.push(CorruptRecord {
@@ -201,8 +229,13 @@ pub(crate) fn scan_records_log(log_path: &Path) -> Result<RecordsLogScan, JobErr
                 code: ErrorCode::RecordDamaged,
                 reason: format!("overflowing entry length at byte {pos}"),
             });
-            needs_truncate = true;
-            break;
+            match next_record_start(&bytes, pos + 1) {
+                Some(next) => {
+                    pos = next;
+                    continue;
+                }
+                None => break,
+            }
         };
 
         if entry_end > bytes.len() {
@@ -217,8 +250,13 @@ pub(crate) fn scan_records_log(log_path: &Path) -> Result<RecordsLogScan, JobErr
                     remaining
                 ),
             });
-            needs_truncate = true;
-            break;
+            match next_record_start(&bytes, pos + 1) {
+                Some(next) => {
+                    pos = next;
+                    continue;
+                }
+                None => break,
+            }
         }
 
         let stored_crc = u32::from_le_bytes(bytes[payload_end..entry_end].try_into().unwrap());
@@ -233,13 +271,13 @@ pub(crate) fn scan_records_log(log_path: &Path) -> Result<RecordsLogScan, JobErr
                     "checksum mismatch for frame {frame} at byte {pos} (stored {stored_crc:#010x}, computed {computed_crc:#010x})"
                 ),
             });
-            // If another valid entry header starts right after this damaged entry, skip only this entry.
-            if entry_end + 4 <= bytes.len() && &bytes[entry_end..entry_end + 4] == REC_MAGIC {
-                pos = entry_end;
-                continue;
+            match next_record_start(&bytes, pos + 1) {
+                Some(next) => {
+                    pos = next;
+                    continue;
+                }
+                None => break,
             }
-            needs_truncate = true;
-            break;
         }
 
         let rec = FrameRecord {
@@ -260,8 +298,25 @@ pub(crate) fn scan_records_log(log_path: &Path) -> Result<RecordsLogScan, JobErr
         records,
         corrupt,
         valid_end_offset,
-        needs_truncate,
+        needs_truncate: valid_end_offset < bytes.len() as u64,
     })
+}
+
+/// Position of the next record header at or after `from`. The length written in a damaged
+/// record cannot be trusted, so the search looks for the first eight bytes of a header: magic,
+/// version and two zero bytes. Whether a whole record stands there is checked by its CRC.
+fn next_record_start(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut start = [0u8; 8];
+    start[..4].copy_from_slice(REC_MAGIC);
+    start[4..6].copy_from_slice(&REC_VERSION.to_le_bytes());
+    find(bytes, from, &start)
+}
+
+fn find(bytes: &[u8], from: usize, what: &[u8]) -> Option<usize> {
+    let rest = bytes.get(from..)?;
+    rest.windows(what.len())
+        .position(|w| w == what)
+        .map(|i| from + i)
 }
 
 /// Truncate a damaged tail from `records.log` back to `valid_end_offset`.
@@ -444,7 +499,7 @@ pub(crate) fn append_event(events_path: &Path, event: &PersistedEvent) -> Result
                 "Check write permissions for the job directory.",
             )
         })?;
-    file.write_all(&frame_buf).map_err(|e| {
+    write_all(&mut file, &frame_buf).map_err(|e| {
         JobError::io(
             format!("Failed to append event to {}", events_path.display()),
             e,
@@ -465,23 +520,22 @@ pub(crate) fn read_events(events_path: &Path, from_offset: usize) -> Vec<Persist
     let mut out = Vec::new();
     let mut pos = from_offset;
     while pos + 13 <= bytes.len() {
-        if &bytes[pos..pos + 4] != EVENT_MAGIC {
-            break;
-        }
         let kind = bytes[pos + 4];
         let len = u32::from_le_bytes(bytes[pos + 5..pos + 9].try_into().unwrap()) as usize;
-        let Some(end_payload) = pos.checked_add(9).and_then(|v| v.checked_add(len)) else {
-            break;
-        };
-        let Some(end_entry) = end_payload.checked_add(4) else {
-            break;
-        };
-        if end_entry > bytes.len() {
-            break;
-        }
-        let stored_crc = u32::from_le_bytes(bytes[end_payload..end_entry].try_into().unwrap());
-        if stored_crc != crc32(&bytes[pos..end_payload]) {
-            break;
+        let end_payload = (pos + 9).saturating_add(len);
+        let end_entry = end_payload.saturating_add(4);
+        let valid = &bytes[pos..pos + 4] == EVENT_MAGIC
+            && end_entry <= bytes.len()
+            && bytes[end_payload..end_entry] == crc32(&bytes[pos..end_payload]).to_le_bytes();
+        if !valid {
+            // A process died while writing this event; the ones after it are still good.
+            match find(&bytes, pos + 1, EVENT_MAGIC) {
+                Some(next) => {
+                    pos = next;
+                    continue;
+                }
+                None => break,
+            }
         }
 
         let p = &bytes[pos + 9..end_payload];

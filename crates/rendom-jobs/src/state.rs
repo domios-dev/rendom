@@ -4,10 +4,11 @@
 //! frame updates only 80 bytes + 160-byte header under the short `queue.lock`.
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::crc::crc32;
+use crate::sys::write_all;
 use crate::types::{JobError, JobMode};
 
 const STATE_MAGIC: &[u8; 4] = b"RJQ1";
@@ -132,6 +133,9 @@ impl QueueHeader {
 pub(crate) struct FrameSlot {
     pub(crate) frame: u32,
     pub(crate) state: SlotState,
+    /// How often a holder of this frame was reported as hung: after the first time the frame
+    /// goes to another worker, after the second it stays where it is.
+    pub(crate) hangs: u8,
     pub(crate) pid: u32,
     pub(crate) draw_failures: u32,
     pub(crate) claim_token: u64,
@@ -149,6 +153,7 @@ impl FrameSlot {
         Self {
             frame,
             state: SlotState::Open,
+            hangs: 0,
             pid: 0,
             draw_failures: 0,
             claim_token: 0,
@@ -173,6 +178,7 @@ impl FrameSlot {
         Self {
             frame,
             state: SlotState::Done,
+            hangs: 0,
             pid,
             draw_failures: 0,
             claim_token: 0,
@@ -190,6 +196,7 @@ impl FrameSlot {
         let mut buf = [0u8; SLOT_SIZE];
         buf[0..4].copy_from_slice(&self.frame.to_le_bytes());
         buf[4] = self.state as u8;
+        buf[5] = self.hangs;
         buf[8..12].copy_from_slice(&self.pid.to_le_bytes());
         buf[12..16].copy_from_slice(&self.draw_failures.to_le_bytes());
         buf[16..24].copy_from_slice(&self.claim_token.to_le_bytes());
@@ -217,6 +224,7 @@ impl FrameSlot {
         Some(Self {
             frame: u32::from_le_bytes(buf[0..4].try_into().ok()?),
             state,
+            hangs: buf[5],
             pid: u32::from_le_bytes(buf[8..12].try_into().ok()?),
             draw_failures: u32::from_le_bytes(buf[12..16].try_into().ok()?),
             claim_token: u64::from_le_bytes(buf[16..24].try_into().ok()?),
@@ -255,7 +263,7 @@ pub(crate) fn write_full_state_in_place(
             "Check disk space and write permissions in the job directory.",
         )
     })?;
-    file.write_all(&buf).map_err(|e| {
+    write_all(file, &buf).map_err(|e| {
         JobError::io(
             "Failed to write queue.state",
             e,
@@ -316,9 +324,22 @@ pub(crate) fn read_slot(file: &mut File, slot_index: usize) -> Result<Option<Fra
 
 pub(crate) type FullState = (QueueHeader, Vec<Option<FrameSlot>>);
 
-/// Read raw `queue.state` bytes and decode+validate the header only.
-/// Callers can inspect individual slots lazily with [`FrameSlot::decode`] for O(active) CRC work.
-pub(crate) fn read_raw_state(file: &mut File) -> Result<Option<(QueueHeader, Vec<u8>)>, JobError> {
+/// Number of done, failed and claimed frames, counted from the slots of `queue.state`.
+pub(crate) fn count_slots(state: &[u8]) -> (u64, u64, u64) {
+    let (mut done, mut failed, mut claimed) = (0, 0, 0);
+    for slot in state[HEADER_SIZE..].as_chunks::<SLOT_SIZE>().0 {
+        match SlotState::from_u8(slot[4]) {
+            Some(SlotState::Done) => done += 1,
+            Some(SlotState::Failed) => failed += 1,
+            Some(SlotState::Claimed) => claimed += 1,
+            Some(SlotState::Open) | None => {}
+        }
+    }
+    (done, failed, claimed)
+}
+
+/// Read all bytes of `queue.state`, whatever they hold.
+pub(crate) fn read_state_bytes(file: &mut File) -> Result<Vec<u8>, JobError> {
     file.seek(SeekFrom::Start(0)).map_err(|e| {
         JobError::io(
             "Failed to seek queue.state",
@@ -334,6 +355,13 @@ pub(crate) fn read_raw_state(file: &mut File) -> Result<Option<(QueueHeader, Vec
             "Check disk health and permissions in the job directory.",
         )
     })?;
+    Ok(bytes)
+}
+
+/// Read raw `queue.state` bytes and decode+validate the header only.
+/// Callers can inspect individual slots lazily with [`FrameSlot::decode`] for O(active) CRC work.
+pub(crate) fn read_raw_state(file: &mut File) -> Result<Option<(QueueHeader, Vec<u8>)>, JobError> {
+    let bytes = read_state_bytes(file)?;
     if bytes.len() < HEADER_SIZE {
         return Ok(None);
     }
@@ -370,7 +398,7 @@ pub(crate) fn write_header(file: &mut File, header: &QueueHeader) -> Result<(), 
             "Check disk space and permissions in the job directory.",
         )
     })?;
-    file.write_all(&header.encode()).map_err(|e| {
+    write_all(file, &header.encode()).map_err(|e| {
         JobError::io(
             "Failed to write queue.state header",
             e,
@@ -393,7 +421,7 @@ pub(crate) fn write_slot(
                 "Check disk space and permissions in the job directory.",
             )
         })?;
-    file.write_all(&slot.encode()).map_err(|e| {
+    write_all(file, &slot.encode()).map_err(|e| {
         JobError::io(
             "Failed to write queue.state slot",
             e,
