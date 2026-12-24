@@ -46,7 +46,9 @@ pub struct PieceRest {
 pub struct PieceNow {
     /// Place of the piece's own zero, in the world.
     pub place: Vec3,
-    /// Row of its [`PieceRest`].
+    /// Row of its [`PieceRest`]. On the card the pieces of all objects lie in one buffer, objects
+    /// in the order of the scene, and the row counts through it; `pieces_at`, which is asked for
+    /// one object, counts from 0.
     pub row: u32,
     /// Turn from the piece's own space to the world.
     pub turn: Turn,

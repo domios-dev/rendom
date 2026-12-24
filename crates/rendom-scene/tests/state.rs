@@ -34,6 +34,27 @@ fn asked_alone_in_order_and_at_random_the_state_is_the_same() {
 }
 
 #[test]
+fn the_shift_of_the_lens_moves_with_the_camera() {
+    let (mut scene, time) = fixture();
+    scene.shots[0].camera[1].camera.shift = [0.0, 0.5];
+    let middle = Tick(time.strikes.0[&Name::new("cut").unwrap()].0 / 2);
+    let state = state_at(&scene, &time.strikes, middle).unwrap();
+    assert_eq!(state.camera.shift, [0.0, 0.25]);
+}
+
+#[test]
+fn a_mistake_in_a_scene_points_to_the_section_with_the_form() {
+    let error = Scene::read("scene.json", "{").unwrap_err();
+    let document = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/ARCHITECTURE.md");
+    let document = std::fs::read_to_string(document).unwrap();
+    let number = error.next.split("section ").nth(1).unwrap();
+    let number = number.split(',').next().unwrap();
+    let section = document.split(&format!("\n## {number}. ")).nth(1).unwrap();
+    let section = section.split("\n## ").next().unwrap();
+    assert!(section.contains("```json"), "{}", error.next);
+}
+
+#[test]
 fn every_named_object_has_a_box() {
     let (scene, _) = fixture();
     let state = at(48_000);

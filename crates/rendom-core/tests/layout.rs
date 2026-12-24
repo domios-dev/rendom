@@ -35,6 +35,20 @@ fn slang(file: &str, name: &str) -> (Vec<(String, usize)>, usize) {
     (fields, at)
 }
 
+/// What a film function gets and gives exists in Slang only. Its places are part of the contract.
+#[test]
+fn film_functions_know_the_light() {
+    let field = |(name, at): (&str, usize)| (name.to_owned(), at);
+    let light = [("way", 0), ("index", 12), ("colour", 16)].map(field);
+    assert_eq!(slang("film.slang", "Light"), (light.to_vec(), 28));
+    let text = std::fs::read_to_string(format!("{}/film.slang", rendom_core::SLANG_FOLDER));
+    let signature = text.unwrap().replace("//", "");
+    let signature: Vec<&str> = signature.split_whitespace().collect();
+    let wanted = "float3 film_light(Hit hit, Surface surface, float3 view, float lit, \
+                  Light light, FilmMoment moment);";
+    assert!(signature.join(" ").contains(wanted));
+}
+
 /// Compares a Rust record with stored places and with the Slang file.
 macro_rules! check {
     ($file:literal, $type:ident, $size:literal, $($field:ident $at:literal),+) => {
