@@ -180,7 +180,7 @@ fn a_surface_that_gives_no_number_ends_in_the_check() {
 
 #[test]
 fn a_mark_in_front_of_the_text_does_no_harm() {
-    let folder = copy("scene.json", "{", "\u{feff}{");
+    let folder = copy("time.json", "{", "\u{feff}{");
     let answer = frame(folder.path(), "22f", &folder.path().join("a.png"));
     assert_eq!(answer.code, 0, "{}", answer.envelope);
 }
@@ -223,7 +223,7 @@ fn wrong_words_never_reach_the_card() {
     wrong("--scene SCENE --at 0f --fast", 2, "cli.usage");
     wrong("--scene SCENE --at 0f --out a.jpg", 2, "cli.usage");
     wrong("--scene SCENE --at 0f --quality best", 2, "quality.unknown");
-    wrong("--scene gone.json --at 0f", 3, "cli.no_file");
+    wrong("--scene gone.json --at 0f", 3, "scene.missing");
     wrong("--scene SCENE --at 0f --time gone.json", 3, "cli.no_file");
     wrong("--scene SCENE --at -1f", 3, "clock.outside");
     wrong("--scene SCENE --at 120f", 3, "clock.outside");

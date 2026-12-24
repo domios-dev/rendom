@@ -81,7 +81,7 @@ fn log(who: &str, what: String) {
 
 fn draw(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
     let start = Instant::now();
-    let scene = Scene::read(&shown(&asked.scene), &text(&asked.scene)?)?;
+    let scene = Scene::load_file(&asked.scene)?;
     log(
         "scene",
         format!(
