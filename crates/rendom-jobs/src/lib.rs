@@ -1,1 +1,27 @@
-//! A queue of frames for several processes that survives crashes.
+//! A crash-safe, multi-process frame job queue with pipelined tickets and zero fixed waits.
+//!
+//! `rendom-jobs` knows only frame numbers, opaque caller-supplied frame identity bytes,
+//! a job mode (`Full` or `Gentle`), and a drawing function (or lower-layer [`FrameTicket`]s).
+//! It has no dependency on any other `rendom-*` crate and knows no image, scene, or GPU types.
+//!
+//! # Two layers
+//! - **Pipelined ticket layer** ([`JobQueue::claim`], [`JobQueue::try_claim`], [`FrameTicket`]):
+//!   allows one process to hold up to `max_in_flight_per_worker` (default 3) frames under way
+//!   at once and send tickets across threads so GPU drawing overlaps readback and disk I/O.
+//! - **Simple loop layer** ([`JobQueue::run`], [`JobQueue::run_with_observer`]):
+//!   built on top of the ticket layer for straightforward one-frame-at-a-time callers.
+
+mod crc;
+mod order;
+mod queue;
+mod record;
+mod state;
+mod sys;
+mod types;
+
+pub use crate::queue::{ClaimStatus, FrameTicket, JobQueue};
+pub use crate::types::{
+    CorruptRecord, DrawContext, DrawError, ErrorCode, FailedFrame, FrameOrder, FrameRecord,
+    FrameSpec, HangEvent, JobConfig, JobError, JobEvent, JobMode, JobPlan, JobSpec, MissingOutput,
+    OutputCheck, Progress, QueueTiming, RunReport, StopHandle, TicketFail, TicketFinish,
+};
