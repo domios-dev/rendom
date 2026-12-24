@@ -1,9 +1,11 @@
 //! What an operator says about itself, and how operators are joined.
 
+use crate::evaluate::small;
 use rendom_core::attribute::{Kind, PIECE_MOVING, PIECE_STATIC, POINT_MOVING, POINT_STATIC, Table};
-use rendom_core::{Error, Failure, Name, When};
+use rendom_core::math::Vec3;
+use rendom_core::{Error, Failure, Name, Strikes, Tick, When};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// An attribute an operator reads or writes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +27,22 @@ pub enum ParameterKind {
     Vector,
     /// A moment: a strike with seconds added. The shader gets the finished tick.
     Time,
+    /// A length of time in seconds. The shader gets whole ticks.
+    Span,
+}
+
+#[cfg(feature = "gpu")]
+impl ParameterKind {
+    pub(crate) fn slang(self) -> &'static str {
+        match self {
+            Self::Number => "float",
+            Self::Vector => "float3",
+            Self::Time | Self::Span => "int",
+        }
+    }
+    pub(crate) fn words(self) -> usize {
+        if self == Self::Vector { 3 } else { 1 }
+    }
 }
 
 /// What an operator declares. The function itself is written in Slang and is a pure function
@@ -84,11 +102,129 @@ pub struct Graph {
     pub nodes: Vec<Node>,
 }
 
+/// A parameter as the calculation gets it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Finished {
+    Number(f32),
+    Vector(Vec3),
+    Tick(i32),
+}
+
+fn wrong(node: &Node, parameter: &Name, what: &str) -> Error {
+    refused(
+        "operator.parameter",
+        format!("\"{parameter}\" of \"{}\" {what}", node.name),
+        "correct it in the node; the operator's \"about\" names the units",
+    )
+}
+
 fn refused(code: &str, message: String, next: &str) -> Error {
     Error::new(Failure::Refused, code, message, next)
 }
 
+fn not_before(node: &Node, input: &Name) -> Error {
+    refused(
+        "operator.input",
+        format!(
+            "\"{}\" takes from \"{input}\", which does not stand before it",
+            node.name
+        ),
+        "name an earlier node, or move this one down",
+    )
+}
+
+fn too_many(node: &Node) -> Error {
+    refused(
+        "operator.inputs",
+        format!("\"{}\" takes from more than one node", node.name),
+        "an element comes from one node only: put the nodes in a row",
+    )
+}
+
 impl Operator {
+    /// A declaration of the engine. Its shader lies in `slang/operators/` under its name.
+    pub(crate) fn engine(
+        name: &str,
+        about: &str,
+        reads: &[(&str, Kind)],
+        writes: &[(&str, Kind)],
+        parameters: &[(&str, ParameterKind)],
+    ) -> Self {
+        let valid = |text: &str| Name::new(text).expect("a valid name");
+        let ports = |list: &[(&str, Kind)]| {
+            let port = |(text, kind): &(&str, Kind)| Port {
+                name: valid(text),
+                kind: *kind,
+            };
+            list.iter().map(port).collect()
+        };
+        Self {
+            name: valid(name),
+            about: about.into(),
+            file: format!("operators/{name}.slang"),
+            reads: ports(reads),
+            writes: ports(writes),
+            parameters: parameters.iter().map(|(n, k)| (valid(n), *k)).collect(),
+        }
+    }
+
+    /// The parameters of a node as the calculation wants them: strikes looked up, seconds as
+    /// ticks. The one place that knows which values an operator of the engine allows.
+    pub(crate) fn finish(
+        &self,
+        node: &Node,
+        strikes: &Strikes,
+    ) -> Result<BTreeMap<Name, Finished>, Error> {
+        let one = |(name, kind): (&Name, &ParameterKind)| {
+            let value = node
+                .set
+                .get(name)
+                .ok_or_else(|| wrong(node, name, "is missing"))?;
+            let finished = match (kind, value) {
+                (ParameterKind::Number, Value::Number(x)) => Finished::Number(*x as f32),
+                (ParameterKind::Vector, Value::Vector(v)) => Finished::Vector(*v),
+                (ParameterKind::Time, Value::Time(when)) => {
+                    Finished::Tick(small(when.resolve(strikes)?)?)
+                }
+                (ParameterKind::Time | ParameterKind::Span, Value::Number(x)) => {
+                    Finished::Tick(small(Tick::from_seconds(*x))?)
+                }
+                _ => return Err(wrong(node, name, &format!("is no {kind:?}"))),
+            };
+            match self.fault(name, finished) {
+                Some(rule) => Err(wrong(node, name, rule)),
+                None => Ok((name.clone(), finished)),
+            }
+        };
+        self.parameters.iter().map(one).collect()
+    }
+
+    /// What a finished value breaks, if anything.
+    fn fault(&self, name: &Name, value: Finished) -> Option<&'static str> {
+        let (number, finite) = match value {
+            Finished::Number(x) => (x, x.is_finite()),
+            Finished::Tick(tick) => (tick as f32, true),
+            Finished::Vector(v) => (0.0, v.iter().all(|x| x.is_finite())),
+        };
+        if !finite {
+            return Some("is no number the card can hold");
+        }
+        if self.parameters.get(name) == Some(&ParameterKind::Span) && number < 0.0 {
+            return Some("must not be below 0 seconds");
+        }
+        // A film's operator says itself what it allows.
+        if self.file != format!("operators/{}.slang", self.name) {
+            return None;
+        }
+        match name.as_str() {
+            "flight" | "period" if number <= 0.0 => Some("must be at least one tick, 1/48000 s"),
+            "power" | "gravity" | "swirl" if number <= 0.0 => Some("must be above 0"),
+            "drag" if number < 0.0 => Some("must not be below 0"),
+            "axis" if ![0.0, 1.0, 2.0].contains(&number) => Some("must be 0, 1 or 2"),
+            _ => None,
+        }
+    }
+
     /// Everything that is wrong with the declaration itself. A static attribute of the engine
     /// can never be written: anchor, pattern offset and full size stay as they are.
     pub fn check(&self) -> Vec<Error> {
@@ -126,14 +262,68 @@ impl Operator {
                 ));
             }
         }
+        // In the shader all of them are fields of one struct, beside tick, row and inputs.
+        let mut fields = BTreeSet::from(["tick", "row", "inputs"]);
+        let names = self.reads.iter().map(|port| &port.name);
+        for name in names.chain(self.parameters.keys()) {
+            if !fields.insert(name.as_str()) {
+                errors.push(refused(
+                    "operator.name_twice",
+                    format!("\"{}\" would get two values \"{name}\"", self.name),
+                    "give parameters other names than attributes, and not tick, row or inputs",
+                ));
+            }
+        }
+        let written: BTreeSet<_> = self.writes.iter().map(|port| &port.name).collect();
+        if written.len() != self.writes.len() || written.is_empty() {
+            errors.push(refused(
+                "operator.writes",
+                format!("\"{}\" writes nothing, or one attribute twice", self.name),
+                "name each attribute it writes once",
+            ));
+        }
         errors
     }
 }
 
 impl Graph {
+    /// The nodes that make the result, the first one first: from the last node back along the
+    /// inputs.
+    pub(crate) fn chain(&self) -> Result<Vec<&Node>, Error> {
+        let mut chain = Vec::new();
+        let mut at = self.nodes.len().checked_sub(1);
+        while let Some(i) = at {
+            let node = &self.nodes[i];
+            at = match node.inputs.as_slice() {
+                [] => None,
+                [input] => match self.nodes[..i].iter().position(|n| n.name == *input) {
+                    Some(before) => Some(before),
+                    None => return Err(not_before(node, input)),
+                },
+                _ => return Err(too_many(node)),
+            };
+            chain.push(node);
+        }
+        chain.reverse();
+        Ok(chain)
+    }
+
     /// Everything that is wrong with the graph for this table and these operators.
     pub fn check(&self, operators: &[Operator], table: &Table) -> Vec<Error> {
         let mut errors: Vec<Error> = operators.iter().flat_map(Operator::check).collect();
+        for (i, operator) in operators.iter().enumerate() {
+            if operators[..i]
+                .iter()
+                .any(|other| other.name == operator.name)
+            {
+                errors.push(refused(
+                    "operator.twice",
+                    format!("two operators are called \"{}\"", operator.name),
+                    "give the film's operator a name the engine does not use",
+                ));
+            }
+        }
+        let points = table.column("rest_radius").is_some();
         for (i, node) in self.nodes.iter().enumerate() {
             let before = &self.nodes[..i];
             if before.iter().any(|other| other.name == node.name) {
@@ -145,15 +335,11 @@ impl Graph {
             }
             for input in &node.inputs {
                 if !before.iter().any(|other| other.name == *input) {
-                    errors.push(refused(
-                        "operator.input",
-                        format!(
-                            "\"{}\" takes from \"{input}\", which does not stand before it",
-                            node.name
-                        ),
-                        "name an earlier node, or move this one down",
-                    ));
+                    errors.push(not_before(node, input));
                 }
+            }
+            if node.inputs.len() > 1 {
+                errors.push(too_many(node));
             }
             let Some(operator) = operators.iter().find(|o| o.name == node.operator) else {
                 let known: Vec<&str> = operators.iter().map(|o| o.name.as_str()).collect();
@@ -169,6 +355,32 @@ impl Graph {
                 continue;
             };
             errors.extend(parameters(node, operator));
+            let (fits, moving) = if points {
+                (POINT_STATIC, POINT_MOVING)
+            } else {
+                (PIECE_STATIC, PIECE_MOVING)
+            };
+            for port in operator.reads.iter().chain(&operator.writes) {
+                let name = port.name.as_str();
+                let has = |list: &[(&str, Kind)]| list.iter().any(|(n, _)| *n == name);
+                let known = [PIECE_STATIC, PIECE_MOVING, POINT_STATIC, POINT_MOVING];
+                if known.iter().any(|list| has(list))
+                    && !has(fits)
+                    && !has(moving)
+                    && name != "arrive"
+                {
+                    errors.push(refused(
+                        "operator.wrong_element",
+                        format!(
+                            "\"{}\" uses \"{name}\", which {} do not have",
+                            node.name,
+                            if points { "points" } else { "pieces" }
+                        ),
+                        "use an operator made for this kind of element",
+                    ));
+                    break;
+                }
+            }
             for port in &operator.reads {
                 let name = port.name.as_str();
                 let own = PIECE_STATIC
@@ -191,6 +403,22 @@ impl Graph {
                 }
             }
         }
+        if errors.is_empty()
+            && let Ok(chain) = self.chain()
+        {
+            for node in &self.nodes {
+                if !chain.iter().any(|used| used.name == node.name) {
+                    errors.push(refused(
+                        "operator.unused",
+                        format!(
+                            "nothing takes from \"{}\", so it would do nothing",
+                            node.name
+                        ),
+                        "name it under \"inputs\" of the next node, or remove it",
+                    ));
+                }
+            }
+        }
         errors
     }
 }
@@ -203,7 +431,21 @@ fn parameters(node: &Node, operator: &Operator) -> Vec<Error> {
             (ParameterKind::Number, Some(Value::Number(_)))
                 | (ParameterKind::Vector, Some(Value::Vector(_)))
                 | (ParameterKind::Time, Some(Value::Time(_) | Value::Number(_)))
+                | (ParameterKind::Span, Some(Value::Number(_)))
         );
+        // Without a strike the value can be judged at once.
+        let finished = match (kind, node.set.get(name)) {
+            (ParameterKind::Number, Some(Value::Number(x))) => Some(Finished::Number(*x as f32)),
+            (ParameterKind::Vector, Some(Value::Vector(v))) => Some(Finished::Vector(*v)),
+            (ParameterKind::Span, Some(Value::Number(x))) => {
+                let ticks = Tick::from_seconds(*x).0;
+                Some(Finished::Tick(ticks.clamp(-1, i64::from(i32::MAX)) as i32))
+            }
+            _ => None,
+        };
+        if let Some(rule) = finished.and_then(|value| operator.fault(name, value)) {
+            errors.push(wrong(node, name, rule));
+        }
         if !fits {
             errors.push(refused(
                 "operator.parameter",
