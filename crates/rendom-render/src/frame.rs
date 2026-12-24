@@ -11,6 +11,7 @@ use rendom_core::{Digest, Error, Failure, PieceNow, Tick};
 use rendom_gpu::{Device, Kernel};
 use rendom_graph::{BufferId, Graph as Passes, Readback, Report, Runner};
 use rendom_image::{ColorSpace, Frame, FrameMetadata, Image, ImageDescriptor, Layer, PixelFormat};
+use rendom_look::Sums;
 use rendom_scene::state_at;
 
 /// `Params` in `layers.slang`.
@@ -121,8 +122,7 @@ impl<'a> Renderer<'a> {
 
         let mut passes = Passes::new(format!("frame {frame}"));
         let rest = passes.buffer(&self.world.rest);
-        let pixels = self.quality.size[0] * self.quality.size[1];
-        let sum = passes.temp_buffer("sum", 12 * u64::from(pixels));
+        let sums = Sums::new(&mut passes, self.quality.size);
         let mut layers = None;
         let close = open + length;
         self.parts
@@ -139,7 +139,7 @@ impl<'a> Renderer<'a> {
                 sample,
                 size: self.quality.size,
             };
-            let hits = self.sample(&mut passes, rest, sum, &moment)?;
+            let hits = self.sample(&mut passes, rest, sums, &moment)?;
             if sample == 0 {
                 layers = Some(self.layers(&mut passes, hits, &moment));
             }
@@ -150,7 +150,7 @@ impl<'a> Renderer<'a> {
         let finished = self
             .parts
             .look
-            .finish(&mut passes, sum, &first, size, samples, frame)?;
+            .finish(&mut passes, sums, &first, size, samples, frame)?;
         let colour = passes.read_back(finished.linear);
         let picture = passes.read_back(finished.picture);
         let mut metadata = FrameMetadata::new(frame);
@@ -175,7 +175,7 @@ impl<'a> Renderer<'a> {
         &mut self,
         passes: &mut Passes,
         rest: BufferId,
-        sum: BufferId,
+        sums: Sums,
         moment: &Moment,
     ) -> Result<BufferId, Error> {
         let Parts {
@@ -203,7 +203,7 @@ impl<'a> Renderer<'a> {
             moment,
         };
         let seen = look.sample(passes, &at, rest, &asked)?;
-        look.add(passes, seen.light, sum, &at);
+        look.add(passes, &seen, sums, &at);
         Ok(seen.hits)
     }
 

@@ -90,6 +90,7 @@ pub fn table(file: &str) -> Any<String> {
         ["made", "bars"] => bars(),
         ["made", "front"] => front(),
         ["made", "front_panes"] => front_panes(),
+        ["made", "panes", count] => many_panes(count.parse()?),
         ["made", "blocks"] => blocks(),
         _ => return Err(format!("no table {file}").into()),
     };
@@ -213,6 +214,17 @@ fn front_panes() -> Value {
     let mut s = Stones::default();
     for (place, size) in windows() {
         s.lay(place, 0.0, 0.0, size);
+    }
+    s.columns()
+}
+
+/// So many small windows in rows of 34, set into the face of a solid wall: to measure what they cost.
+fn many_panes(count: usize) -> Value {
+    let mut s = Stones::default();
+    for i in 0..count {
+        let (row, column) = (i / 34, i % 34);
+        let at = [(column as f32 - 16.5) * 0.8, -0.02, 0.9 + 1.15 * row as f32];
+        s.lay(at, 0.0, 0.0, [0.34, 0.06, 0.72]);
     }
     s.columns()
 }

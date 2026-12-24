@@ -8,14 +8,14 @@
 //! #   geometry: &impl Rays, rest: &rendom_gpu::Buffer) -> Result<(), rendom_core::Error> {
 //! let look = Look::new(film, compile)?;                          // once for a film
 //! let mut g = rendom_graph::Graph::new("frame 40");
-//! let sum = g.temp_buffer("sum", 12 * 1080 * 1920);
+//! let sums = Sums::new(&mut g, [1080, 1920]);
 //! let rest = g.buffer(rest);
 //! for sample in 0..64 {
 //!     let moment = Moment { state, tick: 80_750, frame: 40, sample, size: [1080, 1920] };
 //!     let seen = look.sample(&mut g, &moment, rest, geometry)?;   // light of this sample
-//!     look.add(&mut g, seen.light, sum, &moment);
+//!     look.add(&mut g, &seen, sums, &moment);
 //! }
-//! let done = look.finish(&mut g, sum, state, [1080, 1920], 64, 40)?;  // done.picture: 0 to 1, as a PNG holds it
+//! let done = look.finish(&mut g, sums, state, [1080, 1920], 64, 40)?;  // done.picture: 0 to 1, as a PNG holds it
 //! # Ok(()) }
 //! ```
 //!
@@ -28,7 +28,9 @@ mod kinds;
 mod look;
 
 pub use kinds::{KINDS, LookKind, table};
-pub use look::{Compile, DETAIL_ROWS, Film, Finished, Look, Moment, Names, Rays, Seen, Values};
+pub use look::{
+    Compile, DETAIL_ROWS, Film, Finished, Look, Moment, Names, Rays, Seen, Sums, Values,
+};
 
 /// The folder with this crate's shaders.
 pub const SLANG_FOLDER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/slang");
