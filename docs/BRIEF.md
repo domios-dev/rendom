@@ -119,3 +119,28 @@ The owner's words: "забей на лицензию мы вдохновляем
 - From Apache-2.0, MIT and BSD projects code may be ported directly, with the short notice they ask for at the place where it is used.
 - From projects under GPL or MPL, or without a licence: no copied files and no line by line translation. Work from notes, not with their source open beside ours.
 - Libraries we link as dependencies must still allow commercial use.
+
+## Addition of 24 December 2026: the engine is operated by AI agents
+
+The owner's words:
+
+> "внутри гдето в доке енжина сразу зашить что нужно всегда устанавливать размеры да и как что выглядит по сравнению с чем ... поищи на эту тему инфу как правильно с нейронками с ллм сцены составлять перемолите и это учтите пайплайн наш тоже ... самые удобные для вас cli использовать ... может с аудио или видео студии как то это придумать как делать как работать с этим как это все совмещать и как манипулировать в сценах вам быстрее изучите и сделайте консилиумом"
+>
+> "на основании там как сделали делайте ролик потом заодно все протестируете"
+
+Animo's explanation: the castle film is built on Rendom and is its real test. The engine is operated by AI agents who see only numbers and still pictures. That is a design goal.
+
+1. SIZES. Everything in metres. Every object declares its real size and what it is compared with (person 1.75 m, door 2.1 m, step 0.17 m). A document docs/SCALE.md with a table of reference sizes. A check that refuses or warns: object without size, size outside its class, block size against frame width, model scale (ours: 1:24) kept apart from world scale. A command that draws a scale sheet: the object beside a person, front, side and top, with measures.
+2. RESEARCH how language models compose 3D scenes well, take what is proven, note sources in docs/references.md: relations and constraints instead of raw coordinates ("stands on", "left of", "faces", "touches", "20 percent of frame width"), scene graphs, layout solvers, programs as scenes, render, look, correct loops, checks for overlap and floating things.
+3. COMMANDS WE NEED, from the work on the castle draft (C:/Developer/domios-promo/film/hogwarts/mock/mock3.py, still.py; drafts HOG_v1 to v3.mp4). These cost most of the time:
+   - A person was out of frame or black on black, and it was only found by looking at pictures. Wanted: `probe` numbers per object and time: in frame yes or no, screen box in per cent, covered by what, contrast to its background, on the ground or floating, size against a named object.
+   - Camera by intent: "castle 45 percent of frame height, person at x 82 percent, horizon at 60 percent" solved into a camera, kept over a time range.
+   - Contact sheets by time, strike list or shot; a difference picture of two versions; one frame at any time in under a second; exposure and black share as numbers; still stretches and jumps over the film.
+   - Strikes and words: motion times taken from the voice file by word ("on 'tall tower' + 0.2 s"), so that a new voice take moves the picture.
+   - Change by name with undo and dry run, not by editing a script; variants side by side.
+   - Text of the scene short enough for an agent to read as a whole, with a summary command (what is where, how large, when it moves).
+4. STUDIOS. Learn from and connect to our own tools instead of inventing twice: Audio Studio (`aus --help`: voice, strikes, stems, times of words) and Video Studio (`vs --help`: tracks, overlays, subtitles, export). Decide who owns the film clock and in which file format it travels. Rendom should give frames or a clip that Video Studio reads, and take strikes and word times from Audio Studio.
+5. OUR WAY OF WORKING, to be supported and bettered: story and facts, voice, rough moving draft with the true timing, council on the video, look stills at full size, then final. The draft and the final must be the SAME scene file with different quality, not two scenes. For the draft the look had to be built in a second script; exactly this must not be necessary.
+
+The look recipe we aim at: C:/Developer/domios-promo/film/hogwarts/LOOK.md, first stills in mock/look/.
+A council of the team (different models, several rounds) settles this; the result goes into docs/AGENT_WORKFLOW.md. The tower proof stays first in time; these points shape the contracts now and come alive with the CLI crate.
