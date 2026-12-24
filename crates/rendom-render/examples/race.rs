@@ -12,6 +12,9 @@ use rendom_render::{Drawn, Film, Quality, Renderer};
 use rendom_scene::Scene;
 use std::path::Path;
 
+/// `still` and `bake`. The variable `ONLY`, such as `10`, takes one of them when times are asked.
+const SWITCHES: [(u32, u32); 4] = [(0, 0), (1, 0), (0, 1), (1, 1)];
+
 /// The scene with other values of its finish.
 fn scene_of(path: &Path, values: &[(&str, u32)]) -> Scene {
     let text = std::fs::read_to_string(path).unwrap();
@@ -96,7 +99,10 @@ fn main() {
 
 fn times(gpu: &Device, quality: &Quality, path: &Path, frame: u32) {
     let time = time_of(path);
-    for (still, bake) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+    for (still, bake) in SWITCHES {
+        if std::env::var("ONLY").is_ok_and(|only| only != format!("{still}{bake}")) {
+            continue;
+        }
         let scene = scene_of(path, &[("still", still), ("bake", bake)]);
         let film = Film {
             scene: &scene,
@@ -196,7 +202,7 @@ fn error(gpu: &Device, quality: &Quality, folder: &Path, path: &Path, frame: u32
     let words = bytes.as_chunks::<4>().0.iter();
     let all: Vec<f32> = words.map(|word| f32::from_le_bytes(*word)).collect();
     let (linear, picture) = all.split_at(all.len() / 2);
-    for (still, bake) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+    for (still, bake) in SWITCHES {
         let scene = scene_of(path, &[("still", still), ("bake", bake)]);
         let mut r = Renderer::new(gpu, film_of(&scene, &time, path), quality).unwrap();
         r.remember(0);
