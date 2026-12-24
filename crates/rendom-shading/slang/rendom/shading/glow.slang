@@ -24,8 +24,9 @@ float pane_light(uint seed, Pane p)
     return piece_random(seed, 61) < p.dark_share ? 0.0 : p.glow * (1.0 - p.glow_spread * piece_random(seed, 62));
 }
 
-// A pane at one point. point, normal, pixel and seed as for `stone`.
-Skin pane(float3 point, float3 normal, float pixel, uint seed, Pane p)
+// A pane at one point. point, normal, pixel and seed as for `stone`. from_middle: metres from the middle of the pane, in
+// its own unturned space with z up. The light is that of a flame behind the glass, a little below the middle.
+Skin pane(float3 point, float3 from_middle, float3 normal, float pixel, uint seed, Pane p)
 {
     Relief wave = bumps(point, p.wave_size, 0.35, 0.0, 2, pixel, 601) * p.wave_depth;
     float cloud = bumps(point, p.cloud_size, 0.45, 0.0, 3, pixel, 611).height;
@@ -35,8 +36,13 @@ Skin pane(float3 point, float3 normal, float pixel, uint seed, Pane p)
     o.mirror = float3(p.mirror);
     o.roughness = widen(p.roughness, wave.lost);
     o.chalk = 0.0;
-    float kelvin = p.warmth + p.warmth_spread * (2.0 * piece_random(seed, 63) - 1.0);
-    o.glow = glowing(max(kelvin, 1500.0)) * (pane_light(seed, p) * max(0.0, 1.0 + p.cloud * cloud));
+    float3 q = from_middle + float3(0, 0, p.flame_low);
+    q -= normal * dot(q, normal);       // only along the glass
+    // a flame reaches further up than down
+    q.z *= q.z > 0.0 ? 0.65 : 1.0;
+    float near = exp(-dot(q, q) / (p.flame_size * p.flame_size));
+    float kelvin = p.warmth - p.warmth_fall * (1.0 - near) + p.warmth_spread * (2.0 * piece_random(seed, 63) - 1.0);
+    o.glow = glowing(max(kelvin, 1500.0)) * (pane_light(seed, p) * lerp(p.flame_rest, 1.0, near) * max(0.0, 1.0 + p.cloud * cloud));
     return o;
 }
 #endif

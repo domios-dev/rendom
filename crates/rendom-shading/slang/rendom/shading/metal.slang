@@ -8,7 +8,12 @@
 // Metal at one point. point, normal, pixel and seed as for `stone`.
 Skin metal(float3 point, float3 normal, float pixel, uint seed, Metal m)
 {
-    Relief marks = facets(point, m.hammer_size, m.hammer_edge, pixel, 701) * m.hammer_depth;
+    // blows over blows: large marks with smaller ones across them
+    static const float3 UP = float3(0, 0, 1);
+    float none;
+    Relief marks = bent_facets(point, m.hammer_size, m.hammer_edge, 0.0, UP, 1.0, pixel, 701, none) * (0.65 * m.hammer_depth)
+        + bent_facets(point + 3.3, 0.57 * m.hammer_size, m.hammer_edge, 0.0, UP, 1.0, pixel, 721, none) * (0.35 * m.hammer_depth)
+        + bumps(point, 0.4 * m.hammer_size, 0.5, 0.3, 6, pixel, 741) * (0.05 * m.hammer_depth);
     float cloud = bumps(point, m.scale_size, 0.6, 0.0, 6, pixel, 711).height;
     // scale stays in the hollows, the high places are rubbed bare
     float hollow = -marks.height / max(1e-6, m.hammer_depth);

@@ -101,36 +101,55 @@ Relief bumps(float3 p, float size, float rough, float ridge, int sets, float pix
 }
 
 // Flat facets at chance angles, as a chisel or a break leaves them; heights about -1 to 1.
-// `edge`: how sharp two facets meet.
-Relief facets(float3 p, float size, float edge, float pixel, uint salt)
+// `edge`: how sharp two facets meet. `gap`: depth of the split where one facet stands over the next; two facets of the
+// same height have none. `split`: 0 on a facet, 1 in the middle of a deep split.
+Relief facets(float3 p, float size, float edge, float gap, float pixel, uint salt, out float split)
 {
+    split = 0.0;
     float seen = visible(size, pixel);
     if (seen <= 0.0) return relief(0.0, float3(0.0), 0.8 / (size * size));
     // the crease between two facets is much finer than a facet: it is never drawn sharper than a pixel
-    edge = min(edge, size / max(pixel, 1e-9));
+    float sharp = min(edge, size / max(pixel, 1e-9));
     float3 q = p / size, cell = floor(q);
-    float total = 0.0, high = 0.0;
-    float3 slope = float3(0.0), pull = float3(0.0), pull_high = float3(0.0);
+    float total = 0.0, high = 0.0, square = 0.0;
+    float3 pull = float3(0.0), d_high = float3(0.0), d_square = float3(0.0);
     for (int i = 0; i < 27; i++)
     {
         int3 c = int3(cell) + int3(i % 3, (i / 3) % 3, i / 9) - 1;
         // a facet that cannot come near enough to count is not looked at
         float3 off = max(abs(q - float3(c) - 0.5) - 0.35, 0.0);
-        if (dot(off, off) * edge > 9.0) continue;
+        if (dot(off, off) * sharp > 9.0) continue;
         uint h = hash(c, salt);
         float3 d = q - (float3(c) + 0.15 + 0.7 * unit3(h));
-        float w = exp(-edge * dot(d, d));
-        float3 tilt = (unit3(mix_bits(h + 1u)) - 0.5) * 2.2;
+        float w = exp(-sharp * dot(d, d));
+        float3 tilt = (unit3(mix_bits(h + 1u)) - 0.5) * 2.2, dw = -2.0 * sharp * w * d;
         float v = dot(tilt, d) + 1.1 * (unit(mix_bits(h + 2u)) - 0.5);
-        total += w;
-        high += w * v;
-        slope += w * tilt;
-        pull += -2.0 * edge * w * d;
-        pull_high += -2.0 * edge * w * v * d;
+        total += w; high += w * v; square += w * v * v;
+        pull += dw; d_high += dw * v + w * tilt; d_square += dw * v * v + 2.0 * w * v * tilt;
     }
-    float v = high / total;
-    Relief r = relief(v, (slope + pull_high - v * pull) / (total * size), 0.0) * seen;
+    // how far the facets that meet here differ: the spread of their heights, 0 where one rules alone
+    float v = high / total, step = max(0.0, square / total - v * v);
+    float3 dv = (d_high - v * pull) / total;
+    float3 d_step = (d_square - (square / total) * pull) / total - 2.0 * v * dv;
+    float deep = step / (step + 0.09);
+    // blunted creases are wider: the split pales by as much, so the wall keeps its brightness
+    split = deep * seen * (sharp / edge);
+    Relief r = relief(v - gap * deep, (dv - gap * d_step * (0.09 / ((step + 0.09) * (step + 0.09)))) / size) * seen;
     r.lost = (1.0 - seen * seen) * 0.8 / (size * size);
+    return r;
+}
+
+// Facets bent out of their even grid, or they would look like a honeycomb. `flat`: how much flatter they lie across
+// `up`; 1 is even. Each step is undone for the slope: it is carried back from the bent point to the point itself.
+Relief bent_facets(float3 p, float size, float edge, float gap, float3 up, float flat, float pixel, uint salt, out float split)
+{
+    static const float3 A = float3(0.62, -0.35, 0.70), B = float3(-0.55, -0.80, 0.24);
+    float bend = 0.55 * size, wide = 1.3 * size, narrow = 0.8 * size;
+    Relief a = smooth_noise(p / wide, salt + 10), b = smooth_noise(p / narrow + 7.7, salt + 11);
+    float3 q = p + bend * (A * a.height + B * b.height);
+    Relief r = facets(q + up * (dot(q, up) * (flat - 1.0)), size, edge, gap, pixel, salt, split);
+    r.slope += up * (dot(r.slope, up) * (flat - 1.0));
+    r.slope += bend * (a.slope * (dot(A, r.slope) / wide) + b.slope * (dot(B, r.slope) / narrow));
     return r;
 }
 

@@ -24,6 +24,7 @@ struct Frame
     uint white;                           // 1: even white light, and nothing takes light away
     uint pattern;                         // 0 right; mistakes on purpose for the tests: 1 world space, 2 divided by the size
     uint fade;                            // 0: relief finer than a pixel is drawn all the same
+    float stage;                          // the pools of light are larger by this factor
     uint plain;                           // 1: plain boxes, relief only in the light
 };
 ConstantBuffer<Frame> frame;
@@ -66,7 +67,7 @@ float pool(uint i, float3 p, float3 way)
 {
     StudioLight l = i == 0 ? studio[0].key : studio[0].rim;
     float3 q = p - float3(0, 0, 0.3);
-    return 1.0 - smoothstep(0.45, 1.0, length(q - way * dot(q, way)) / l.pool);
+    return 1.0 - smoothstep(0.45, 1.0, length(q - way * dot(q, way)) / (l.pool * frame.stage));
 }
 float3 sky(float3 d)
 {
@@ -94,8 +95,8 @@ float shape_distance(Object o, Stone s, float3 p, float pixel)
 {
     float3 at = point_of(o, p);
     if (o.shape == 0) return block_distance(p, 2.0 * o.size_half, at, pixel, o.seed, s, SETS);
-    float d = length(p) - o.size_half.x, reach = stone_reach(s);
-    return d > 2.0 * reach ? d - reach : d - stone_relief(at, pixel, o.seed, s, SETS).height;
+    float d = length(p) - o.size_half.x, reach = stone_reach(s), split;
+    return d > 2.0 * reach ? d - reach : d - stone_relief(at, pixel, o.seed, s, SETS, split).height;
 }
 
 struct Hit { float t; uint object; float3 p; };
@@ -195,7 +196,7 @@ Skin surface_at(Hit h, float3 to_eye, float path, out float3 plain)
             // on a ball the ripples lie along the skin
             if (o.shape != 2) { float3 a, b; frame_of(n, a, b); s.normal = normalize(a * s.normal.x + b * s.normal.y + n * s.normal.z); }
             break;
-        case 4: s = pane(at, n, pixel, o.seed, look[0].pane); break;
+        case 4: s = pane(at, h.p, n, pixel, o.seed, look[0].pane); break;
         case 5: s = metal(at, n, pixel, o.seed, look[0].metal); break;
         default: s = stone(at, n, up, edge, pixel, o.seed, stone_of(o.material)); break;
     }

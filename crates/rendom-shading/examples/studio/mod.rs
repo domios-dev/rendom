@@ -12,7 +12,7 @@ param_block! {
     /// One light, far away.
     StudioLight {
         //                  unit                    range              key     rim
-        azimuth:   number "degrees", -360.0 to 360.0, [-46.0, 150.0], "from where: 0 is behind the camera, 90 is right";
+        azimuth:   number "degrees", -360.0 to 360.0, [-54.0, 150.0], "from where: 0 is behind the camera, 90 is right";
         elevation: number "degrees", -90.0 to 90.0, [43.0, 21.0], "how high it stands";
         size:      number "degrees", 0.1 to 90.0, [3.2, 7.0], "how wide it looks; wide lights give soft shadows";
         color:     colour "linear", 0.0 to 1.0, [[1.0, 0.88, 0.73], [0.50, 0.70, 1.0]], "colour of the light";
@@ -171,6 +171,8 @@ pub struct Shot {
     pub pattern: u32,
     pub fade: bool,
     pub plain: bool,
+    /// The pools of light are larger by this factor.
+    pub stage: f32,
 }
 
 impl Shot {
@@ -187,7 +189,14 @@ impl Shot {
             pattern: 0,
             fade: true,
             plain: false,
+            stage: 1.0,
         }
+    }
+
+    /// The camera further away from what it looks at, by a factor.
+    pub fn away(mut self, factor: f32) -> Self {
+        self.camera.eye = self.camera.eye.map(|v| v * factor);
+        self
     }
 }
 
@@ -208,6 +217,7 @@ struct FrameData {
     white: u32,
     pattern: u32,
     fade: u32,
+    stage: f32,
     plain: u32,
 }
 
@@ -402,6 +412,7 @@ impl Studio {
                 white: shot.white as u32,
                 pattern: shot.pattern,
                 fade: shot.fade as u32,
+                stage: shot.stage,
                 plain: shot.plain as u32,
             };
             let p = g
@@ -581,7 +592,90 @@ pub fn scene(name: &str) -> Option<Shot> {
             place(SLATE, 37, [0.50, 0.35, 0.262], -0.17, 0.010, 0.562, 1.1);
             place(HONEY, 38, [0.38, 0.38, 0.40], 0.38, 0.0, 0.562, -3.5);
             place(SLATE, 39, [0.40, 0.33, 0.255], -0.42, -0.62, 0.002, 24.0);
-            shot(o, [0.55, -4.7, 1.30], [0.03, 0.0, 0.46], 37.0)
+            shot(o, [0.45, -4.9, 1.30], [-0.05, 0.0, 0.46], 40.0)
+        }
+        // a wall, for the clip in which the camera moves away; `Shot::away` moves it
+        "away" | "away-honey" => {
+            let m = if name == "away" { SLATE } else { HONEY };
+            shot(
+                vec![Object::block(m, 6, [40.0, 0.4, 40.0], [0.0, 0.2, 0.0])],
+                [0.0, -1.0, 0.0],
+                [0.0; 3],
+                32.0,
+            )
+        }
+        // 20 by 20 stones as large in the picture as those of the tower: one is 1.2 percent of the width high
+        "wall" => {
+            let mut o = vec![stage()];
+            for i in 0..400u32 {
+                let (column, row) = (i % 20, i / 20);
+                let chance = |k: u32| {
+                    let h = (i * 7 + k).wrapping_mul(0x9E37_79B1) ^ (i + 31 * k);
+                    ((h ^ (h >> 15)).wrapping_mul(0x85EB_CA6B) >> 8) as f32 / 16_777_216.0 - 0.5
+                };
+                let shift = if row % 2 == 0 { 0.0 } else { 0.4 };
+                let long = 0.785 + 0.30 * (chance(1) - chance(8)) * 0.5;
+                o.push(
+                    Object::block(
+                        SLATE,
+                        1000 + i,
+                        [long, 0.45, 0.385 + 0.012 * chance(2)],
+                        [
+                            (column as f32 - 9.75) * 0.8 + shift + 0.04 * chance(3),
+                            0.06 * chance(4),
+                            0.2 + 0.4 * row as f32,
+                        ],
+                    )
+                    .turn(turned(
+                        3.0 * chance(5),
+                        2.0 * chance(6),
+                        1.6 * chance(7),
+                    )),
+                );
+            }
+            let mut s = Shot::new(o, Camera::look([6.0, -62.0, 9.0], [0.0, 0.0, 4.4], 50.6));
+            s.stage = 6.0;
+            Some(s)
+        }
+        // the ground from straight above
+        "ground" => shot(vec![stage()], [0.0, 0.0, 4.0], [0.0; 3], 32.0),
+        // three windows in a wall
+        "window" => {
+            let mut o = vec![stage()];
+            for i in 0..3u32 {
+                let x = i as f32 * 0.72 - 0.72;
+                o.push(Object::block(
+                    PANE,
+                    [2, 6, 9][i as usize],
+                    [0.34, 0.04, 1.0],
+                    [x, 0.10, 0.92],
+                ));
+            }
+            for i in 0..4u32 {
+                for row in 0..3u32 {
+                    let z = 0.42 + 0.335 * row as f32;
+                    let half = [0.0, 0.004, -0.004][((i + row) % 3) as usize];
+                    let at = [i as f32 * 0.72 - 1.08, 0.0 + half, z + 0.165];
+                    o.push(Object::block(
+                        SLATE,
+                        300 + 4 * row + i,
+                        [0.37, 0.36, 0.322],
+                        at,
+                    ));
+                }
+            }
+            for i in 0..4u32 {
+                for z in [0.0, 1.43] {
+                    let at = [i as f32 * 0.66 - 0.99, 0.0, z + 0.205];
+                    o.push(Object::block(
+                        SLATE,
+                        340 + i + (z * 9.0) as u32,
+                        [0.645, 0.37, 0.40],
+                        at,
+                    ));
+                }
+            }
+            shot(o, [0.5, -5.2, 1.25], [0.0, 0.0, 0.92], 32.0)
         }
         "balls" => {
             let mut o = vec![Object::lake(3)];
@@ -608,4 +702,4 @@ pub fn scene(name: &str) -> Option<Shot> {
     }
 }
 
-pub const SCENES: &str = "slate, honey, stack, balls, ball-slate, ball-honey, ball-rock, ball-water, ball-pane, ball-metal";
+pub const SCENES: &str = "slate, honey, stack, balls, wall, window, ground, away, away-honey, ball-slate, ball-honey, ball-rock, ball-water, ball-pane, ball-metal";

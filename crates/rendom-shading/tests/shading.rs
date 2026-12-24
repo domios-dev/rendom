@@ -155,10 +155,16 @@ fn rust_and_slang_lay_the_parameters_out_the_same_way() {
     // the bytes go through the Rust struct: a field at another place would show
     let looks: &[Look] = bytemuck::cast_slice(&wanted);
     let b = c.gpu.upload("looks", looks).unwrap();
-    assert_eq!(
-        c.compute::<f32>(&k, 2 * words as u32, &[("look", &b)])
-            .unwrap(),
-        wanted
+    let got = c
+        .compute::<f32>(&k, 2 * words as u32, &[("look", &b)])
+        .unwrap();
+    let wrong: Vec<_> = (0..2 * words)
+        .filter(|i| got[*i] != wanted[*i])
+        .map(|i| (i, got[i]))
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "of {words} words these are read from another place: {wrong:?}"
     );
     for r in rows::<Look>() {
         let got = match looks[0].get(&r.name()).unwrap() {
@@ -637,6 +643,10 @@ fn every_value_changes_the_picture_and_none_needs_a_compile() {
             ("chip_share", 1.0),
             ("pit_share", 0.5),
             ("wear", 0.5),
+            ("layer_depth", 0.003),
+            ("layer_color", 0.3),
+            ("split_share", 0.05),
+            ("far", 0.003),
         ] {
             for g in ["slate", "honey", "rock"] {
                 base.set(&format!("{g}.{name}"), v).unwrap();

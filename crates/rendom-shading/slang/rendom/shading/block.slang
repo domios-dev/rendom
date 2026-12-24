@@ -18,6 +18,7 @@ float block_shape(float3 p, float3 size, float3 point, uint seed, Stone s)
     float3 q = abs(p) - 0.5 * size;
     float r = min(s.bevel, 0.5 * min(size.x, min(size.y, size.z)));
     float d = length(max(q + r, 0.0)) + min(max(q.x, max(q.y, q.z)) + r, 0.0) - r;
+    float none;
     uint3 side = uint3(p > 0.0);
     for (uint i = 0; i < 3; i++)
     {
@@ -28,7 +29,7 @@ float block_shape(float3 p, float3 size, float3 point, uint seed, Stone s)
         // a break comes and goes along the edge and is made of facets itself
         float where = smoothstep(-0.05, 0.45, smooth_noise(point / s.chip_size, 301).height);
         if (where <= 0.0) continue;
-        float cut = where * (1.0 + 0.35 * facets(point, s.chip_size * 0.45, 14.0, 0.0, 311).height);
+        float cut = where * (1.0 + 0.35 * facets(point, s.chip_size * 0.45, 14.0, 0.0, 0.0, 311, none).height);
         d = max(d, corner + s.chip_depth * cut);
     }
     return d;
@@ -38,8 +39,8 @@ float block_shape(float3 p, float3 size, float3 point, uint seed, Stone s)
 // The relief makes it steeper than a true distance: go 0.7 of it at a time.
 float block_distance(float3 p, float3 size, float3 point, float pixel, uint seed, Stone s, int sets)
 {
-    float d = block_shape(p, size, point, seed, s), reach = stone_reach(s);
-    return d > 2.0 * reach ? d - reach : d - stone_relief(point, pixel, seed, s, sets).height;
+    float d = block_shape(p, size, point, seed, s), reach = stone_reach(s), split;
+    return d > 2.0 * reach ? d - reach : d - stone_relief(point, pixel, seed, s, sets, split).height;
 }
 
 // The normal of the block without relief, as `stone` wants it. It also rounds the edges of a plain box.

@@ -12,39 +12,40 @@ float3 stone_bed(uint seed, Stone s)
     return float3(sin(t) * cos(a), sin(t) * sin(a), cos(t));
 }
 
-// The large forms, in metres: facets and layers. A shape may carry them out in full, see `block_distance`.
-Relief stone_forms(float3 point, float pixel, uint seed, Stone s)
+// How strongly this piece is split, 0 to 1: a few pieces much, the others little, and all less from far away. So one
+// block near the lens is rich, and a wall of thousands is calm.
+float stone_split(float pixel, uint seed, Stone s)
 {
-    // The facets are bent out of their even grid and lie flatter along the layers. Each step of that is undone for the
-    // slope: the slope at the bent point is carried back to the point itself.
+    float own = piece_random(seed, 23) < s.split_share ? 1.0 : s.calm * (0.7 + 0.6 * piece_random(seed, 24));
+    return own * lerp(1.0, s.calm_far, smoothstep(0.1, 1.0, pixel / s.far));
+}
+
+// The large forms, in metres: facets and layers. A shape may carry them out in full, see `block_distance`.
+Relief stone_forms(float3 point, float pixel, uint seed, Stone s, out float split)
+{
     float3 bed = stone_bed(seed, s);
-    static const float3 A = float3(0.62, -0.35, 0.70), B = float3(-0.55, -0.80, 0.24);
-    float bend = 0.55 * s.hew_size;
-    Relief a = smooth_noise(point / (1.3 * s.hew_size), 111), b = smooth_noise(point / (0.8 * s.hew_size) + 7.7, 112);
-    float3 q = point + bend * (A * a.height + B * b.height);
-    float flat = s.hew_flat - 1.0;
-    Relief r = facets(q + bed * (dot(q, bed) * flat), s.hew_size, s.hew_edge, pixel, 101) * s.hew_depth;
-    r.slope += bed * (dot(r.slope, bed) * flat);
-    r.slope += bend * (a.slope * (dot(A, r.slope) / (1.3 * s.hew_size)) + b.slope * (dot(B, r.slope) / (0.8 * s.hew_size)));
+    Relief r = bent_facets(point, s.hew_size, s.hew_edge, s.split_gap, bed, s.hew_flat, pixel, 101, split) * s.hew_depth;
     if (s.layer_depth > 0.0)
     {
         // thick layers, and thin ones inside them
         r = r + layers(point, bed, s.layer_size, s.layer_length, pixel, 131) * (0.5 * s.layer_depth);
         r = r + layers(point, bed, s.layer_size * 0.29, s.layer_length * 1.6, pixel, 137) * (0.17 * s.layer_depth);
     }
-    return r;
+    float strong = stone_split(pixel, seed, s);
+    split *= strong;
+    return r * strong;
 }
 
 // The whole surface of the stone, in metres. `sets`: how many sets of bumps, each half as large as the one before.
-Relief stone_relief(float3 point, float pixel, uint seed, Stone s, int sets)
+Relief stone_relief(float3 point, float pixel, uint seed, Stone s, int sets, out float split)
 {
-    return stone_forms(point, pixel, seed, s)
+    return stone_forms(point, pixel, seed, s, split)
         + bumps(point, s.grain_size, s.grain_rough, s.grain_ridge, sets, pixel, 151) * (0.5 * s.grain_depth)
         + pits(point, s.pit_size, s.pit_share, pixel, 181) * s.pit_depth;
 }
 
 // The most a stone can stand out from its plain shape, in metres.
-float stone_reach(Stone s) { return s.hew_depth * 1.2 + s.layer_depth * 0.5 + s.grain_depth * 0.8; }
+float stone_reach(Stone s) { return s.hew_depth * 1.2 + s.layer_depth * 0.67 + s.grain_depth * 0.8; }
 
 // Stone at one point.
 // point: pattern point plus pattern offset of the piece, in metres (docs/ARCHITECTURE.md, section 5); never divided by
@@ -53,7 +54,8 @@ float stone_reach(Stone s) { return s.hew_depth * 1.2 + s.layer_depth * 0.5 + s.
 // the piece, 1e9 without edges. pixel: `pixel_size` at this point. seed: of the piece.
 Skin stone(float3 point, float3 normal, float3 up, float edge, float pixel, uint seed, Stone s)
 {
-    Relief r = stone_relief(point, pixel, seed, s, 8);
+    float split;
+    Relief r = stone_relief(point, pixel, seed, s, 8, split);
     float low = clamp(r.height / max(1e-6, 0.7 * (s.hew_depth + 0.5 * s.layer_depth + 0.5 * s.grain_depth)), -1.0, 1.0);
 
     // water stands on faces that look up, first in the low places
@@ -65,11 +67,13 @@ Skin stone(float3 point, float3 normal, float3 up, float edge, float pixel, uint
     }
 
     float grain = speckles(point, s.speckle_size, pixel, 231) - 0.5;
-    float cloud = bumps(point, s.mottle_size, 0.55, 0.0, 5, pixel, 241).height;
+    float cloud = bumps(point, s.mottle_size, s.mottle_rough, 0.0, 6, pixel, 241).height;
     float bed = layers(point + 0.31, stone_bed(seed, s), s.layer_size * 1.7, s.layer_length * 1.5, pixel, 251).height;
     float3 color = lerp(s.color_dark, s.color_light, saturate(0.5 + 0.8 * s.mottle * cloud + 0.4 * s.layer_color * bed));
     color *= 1.0 + 1.6 * s.speckle * grain;
     color *= 1.0 + s.cavity * min(low, 0.35);
+
+    color *= 1.0 - s.split_dark * split;
 
     // each piece has its own tone
     float warm = s.warm_spread * (2.0 * piece_random(seed, 12) - 1.0);

@@ -16,6 +16,7 @@ const HELP: &str = "still: one block, a stack or spheres under one key light and
   --out FILE       (still.png)
   --size WxH       (540x960)
   --samples N      paths for each pixel (16)
+  --frames N       a clip: out_0000.png and so on, 24 for each second; ripples run, and the camera leaves the wall of `away`
   --watch          stay, and draw again each time the file of parameters changes
   --table          print the table of all parameters
   --defaults       print a file with all defaults
@@ -27,6 +28,7 @@ struct Args {
     out: PathBuf,
     size: (u32, u32),
     samples: u32,
+    frames: u32,
     watch: bool,
     gentle: bool,
 }
@@ -44,6 +46,7 @@ fn args() -> Result<Args, Error> {
         out: "still.png".into(),
         size: (540, 960),
         samples: 16,
+        frames: 0,
         watch: false,
         gentle: false,
     };
@@ -69,6 +72,12 @@ fn args() -> Result<Args, Error> {
                     .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
                     .filter(|(w, h)| (1..=8192).contains(w) && (1..=8192).contains(h))
                     .ok_or_else(|| bad(format!("{v} is no size")))?
+            }
+            "--frames" => {
+                let v = next()?;
+                a.frames = v
+                    .parse()
+                    .map_err(|_| bad(format!("{v} is no number of frames")))?
             }
             "--watch" => a.watch = true,
             "--gentle" => a.gentle = true,
@@ -129,6 +138,26 @@ fn run(a: &Args) -> Outcome<()> {
     // mistakes in the file are told before the card is opened
     let (mut look, mut light) = read(a.params.as_deref())?;
     let mut studio = Studio::open(if a.gentle { Speed::Gentle } else { Speed::Full }, None)?;
+    if a.frames > 0 {
+        let name = a.out.with_extension("");
+        for f in 0..a.frames {
+            let mut s = shot.clone();
+            (s.time, s.film_frame) = (f as f32 / 24.0, f);
+            if a.scene.starts_with("away") {
+                // the same share further with each frame, 16 times in all
+                s = s.away(16f32.powf(f as f32 / a.frames as f32));
+            }
+            let file = format!("{}_{f:04}.png", name.display());
+            studio
+                .draw(&s, &look, &light, false)?
+                .save(Path::new(&file))?;
+        }
+        println!(
+            "{}",
+            serde_json::json!({"frames": a.frames, "first": format!("{}_0000.png", name.display()), "ms": start.elapsed().as_secs_f64() * 1e3})
+        );
+        return Ok(());
+    }
     let mut begun = start;
     let mut seen = a.params.as_deref().and_then(changed);
     loop {
