@@ -198,6 +198,11 @@ All repository paths below are relative to `C:/Developer/art-engine-refs/` and w
 
 ## Part 3: Recommendations for RENDOM
 
+> **Decisions at acceptance (Lovelace, 24 December 2026); they take precedence over the text below:**
+> - No compiler that fuses expression trees (`ExprModule`, `FieldExpr`) for now. An operator is a named shader function, built in or supplied by the film, with declared attributes it reads and writes. The operator graph stays plain data, with room for expressions later.
+> - All times in this part are estimates. Only `docs/measurements.md` counts.
+> - Memory sizes are computed from the final layout in the contracts, not taken from here.
+
 ### 1. How points and their attributes are stored (CPU and GPU)
 
 **Recommendation:** Use a **typed columnar SoA table (`AttributeTable`) with explicit domains, single-value compression, stable monotonic IDs, and bitmask groups** on CPU and in GPU compute stages, then run a final **pack pass into tight AoS render/TLAS structs** right before ray tracing or point drawing.
@@ -319,7 +324,7 @@ This shows how the recommended attribute and operator contracts express our firs
   - `t_depart: f32`, `t_arrive: f32` — exact beat-locked launch and dead-stop arrival times (seconds)
 - **Dynamic columns (recomputed on GPU at any shutter sample time `t_s`, never cached):**
   - `pos: vec3f`, `rot: quat`, `settled: u32` (0 = flying, 1 = locked dead-stop)
-- **GPU memory:** Static = `68 B × N` (**204 KB** at 3k stones; **6.8 MB** at 100k). Dynamic + packed `VkAccelerationStructureInstanceKHR` (64 B) = `96 B × N` (**288 KB** at 3k; **9.6 MB** at 100k).
+- **GPU memory:** Static = `76 B × N` (**228 KB** at 3k stones; **7.6 MB** at 100k). Dynamic + packed `VkAccelerationStructureInstanceKHR` (64 B) = `96 B × N` (**288 KB** at 3k; **9.6 MB** at 100k).
 
 ### 2. Operator Graph (plain JSON / Rust IR; renders identically in a future node UI)
 
