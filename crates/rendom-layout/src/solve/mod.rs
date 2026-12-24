@@ -1,0 +1,536 @@
+//! Deterministic relation solver (`docs/AGENT_WORKFLOW.md`, sections 3 and 4).
+//!
+//! Order of solving ("Who gives way", section 4):
+//! 1. Sizes (including cross-object references) and scene-placed objects, plus group `centre_x`.
+//! 2. Camera wishes on those objects.
+//! 3. Objects placed by `screen` (and anything depending on them), from the finished camera at one time.
+//!
+//! Pure calculation: never searches, and gives identical places regardless of input object order.
+
+mod groups;
+pub(crate) mod keys;
+mod places;
+mod screen;
+mod sizes;
+
+pub(crate) use keys::camera_at_tick;
+
+use crate::camera::{CameraSolveReport, solve_camera_intent};
+use crate::spec::{
+    CameraSpec, LayoutGroup, LayoutObject, LayoutScene, ParsedCamera, ShotCamera, SizeValue,
+};
+use rendom_core::math::turn_around;
+use rendom_core::{Error, Failure, Name, Strikes, When};
+use rendom_scene::{CameraKey, Ease, Group, Look, Object, SCHEMA, Scene, Shot, WorldBox};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// A solved scene together with layout metadata needed by `check`, `probe`, `diff` and `show`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SolvedLayout {
+    /// The plain `rendom_scene::Scene`, ready for `state_at` and rendering.
+    pub scene: Scene,
+    /// Inherited scale factor per object (default 1.0 when not in any scaled group).
+    pub scales: BTreeMap<Name, f32>,
+    /// All scale factors inherited by each object (used to detect `size.scale_twice`).
+    pub inherited_scales: BTreeMap<Name, Vec<(Name, f32)>>,
+    /// The object/group each object declared it stands `on`, if any.
+    pub stands_on: BTreeMap<Name, Name>,
+    /// Objects/groups each object is intentionally allowed to overlap (`into`).
+    pub into: BTreeMap<Name, Vec<Name>>,
+    /// Optional `hangs` reason per object.
+    pub hangs: BTreeMap<Name, String>,
+    /// Names of objects placed by `screen` (or depending on a screen-placed object).
+    pub screen_placed: BTreeSet<Name>,
+    /// Camera solve reports per shot (one per camera key).
+    pub camera_reports: BTreeMap<Name, Vec<CameraSolveReport>>,
+    /// Subjects referenced in camera `want` clauses across all shots.
+    pub wanted_subjects: Vec<Name>,
+    /// Expanded member object names for every group (including nested groups).
+    pub group_members: BTreeMap<Name, Vec<Name>>,
+    /// Dependency edges: `object -> list of (source_name, relation_label)` explaining what drives it.
+    pub causes: BTreeMap<Name, Vec<(Name, String)>>,
+    /// Groups that have `centre_x` applied: `group_name -> target_name`.
+    pub group_centres: BTreeMap<Name, Name>,
+    /// Objects with missing or non-positive sizes deferred to `check_layout` as `size.missing`.
+    pub authored_missing_size: BTreeSet<Name>,
+}
+
+/// Finds the closest known names to `needle` for actionable `scene.unknown_name` messages.
+pub fn nearest_names<'a>(
+    needle: &str,
+    known: impl IntoIterator<Item = &'a str>,
+    max: usize,
+) -> Vec<String> {
+    let mut ranked: Vec<(usize, &str)> = known
+        .into_iter()
+        .map(|k| (edit_distance(needle, k), k))
+        .collect();
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    ranked.into_iter().take(max).map(|(_, s)| s.to_owned()).collect()
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+pub(crate) fn unknown_name_error<'a>(
+    what: &str,
+    name: &str,
+    known: impl IntoIterator<Item = &'a str>,
+) -> Error {
+    let near = nearest_names(name, known, 5);
+    Error::new(
+        Failure::NotFound,
+        "scene.unknown_name",
+        format!("no {what} \"{name}\"; nearest: {}", near.join(", ")),
+        "rendom scene show",
+    )
+}
+
+/// Half-extents of a Z-rotated box along world X, Y, Z.
+pub(crate) fn world_half_extents(size: [f64; 3], yaw_deg: f32) -> [f64; 3] {
+    let r = f64::from(yaw_deg).to_radians();
+    let c = r.cos().abs();
+    let s = r.sin().abs();
+    [
+        0.5 * (size[0] * c + size[1] * s),
+        0.5 * (size[0] * s + size[1] * c),
+        0.5 * size[2],
+    ]
+}
+
+/// Scales the written sizes of an object or all objects in a group once by `factor`, matching
+/// `rendom scene scale <name> <factor>`.
+pub fn scale_written(scene: &mut LayoutScene, name: &str, factor: f64) -> Result<(), Error> {
+    if !factor.is_finite() || factor <= 0.0 {
+        return Err(Error::new(
+            Failure::Refused,
+            "size.invalid_value",
+            format!("scale factor {factor} must be finite and above zero"),
+            "give a positive scale factor such as 4/3 or 1.5",
+        ));
+    }
+    let grp_map: BTreeMap<&str, &LayoutGroup> = scene
+        .groups
+        .iter()
+        .map(|g| (g.name.as_str(), g))
+        .collect();
+    let mut targets = BTreeSet::new();
+    if grp_map.contains_key(name) {
+        let mut stack = vec![name];
+        let mut visited = BTreeSet::new();
+        while let Some(gname) = stack.pop() {
+            if !visited.insert(gname) {
+                continue;
+            }
+            if let Some(g) = grp_map.get(gname) {
+                for m in &g.members {
+                    if grp_map.contains_key(m.as_str()) {
+                        stack.push(m.as_str());
+                    } else {
+                        targets.insert(m.as_str().to_owned());
+                    }
+                }
+            }
+        }
+    } else if scene.objects.iter().any(|o| o.name.as_str() == name) {
+        targets.insert(name.to_owned());
+    } else {
+        let all: Vec<&str> = scene
+            .objects
+            .iter()
+            .map(|o| o.name.as_str())
+            .chain(scene.groups.iter().map(|g| g.name.as_str()))
+            .collect();
+        return Err(unknown_name_error("object or group", name, all));
+    }
+
+    for obj in &mut scene.objects {
+        if targets.contains(obj.name.as_str())
+            && let Some(ref mut sz) = obj.size
+        {
+            for val in sz.iter_mut() {
+                if let SizeValue::Number(n) = val {
+                    *n *= factor;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Solves all relations, group `centre_x`, camera wishes, and `screen` placements.
+///
+/// The result is deterministic and independent of the order of objects in `layout.objects`.
+pub fn solve(layout: &LayoutScene, strikes: &Strikes) -> Result<SolvedLayout, Error> {
+    let mut errors: Vec<Error> = Vec::new();
+    if layout.schema != SCHEMA {
+        errors.push(Error::new(
+            Failure::Refused,
+            "scene.schema",
+            format!("schema \"{}\" is not \"{SCHEMA}\"", layout.schema),
+            "write \"schema\": \"rendom.scene/1\"",
+        ));
+    }
+    if layout.frame.contains(&0) {
+        errors.push(Error::new(
+            Failure::Refused,
+            "scene.frame",
+            format!("{:?} is not a picture", layout.frame),
+            "write width and height above zero: [1080, 1920]",
+        ));
+    }
+
+    let mut obj_map: BTreeMap<Name, &LayoutObject> = BTreeMap::new();
+    let mut grp_map: BTreeMap<Name, &LayoutGroup> = BTreeMap::new();
+    let mut all_names: BTreeSet<Name> = BTreeSet::new();
+
+    for o in &layout.objects {
+        if !all_names.insert(o.name.clone()) {
+            errors.push(Error::new(
+                Failure::Refused,
+                "scene.duplicate_name",
+                format!("\"{}\" is used twice", o.name),
+                "give each object and group its own name",
+            ));
+        } else {
+            obj_map.insert(o.name.clone(), o);
+        }
+    }
+    for g in &layout.groups {
+        if !all_names.insert(g.name.clone()) {
+            errors.push(Error::new(
+                Failure::Refused,
+                "scene.duplicate_name",
+                format!("\"{}\" is used twice", g.name),
+                "give each object and group its own name",
+            ));
+        } else {
+            grp_map.insert(g.name.clone(), g);
+        }
+    }
+
+    let known_strs: Vec<&str> = all_names.iter().map(Name::as_str).collect();
+    groups::validate_groups(&layout.groups, &all_names, &known_strs, &mut errors);
+    if let Some(err) = Error::all(errors) {
+        return Err(err);
+    }
+
+    // Expand groups and inherit per-object scale and lift.
+    let group_members = groups::expand_all_groups(&grp_map)?;
+    let (inherited_scales, scales, inherited_lifts) =
+        groups::inherit_group_props(&obj_map, &grp_map, &group_members);
+
+    // Phase 1a: Resolve all sizes (order-independent, cycle-checked, no groups).
+    let (sizes, mut causes, authored_missing_size) =
+        sizes::resolve_all_sizes(&obj_map, &grp_map, &known_strs)?;
+
+    // Phase 1b: Validate placement sources on every object.
+    let mut place_errors = Vec::new();
+    for (oname, o) in &obj_map {
+        places::validate_object_relations(oname, o, &all_names, &known_strs, &mut place_errors);
+    }
+    if let Some(err) = Error::all(place_errors) {
+        return Err(err);
+    }
+
+    let screen_placed = screen::find_screen_dependent(&obj_map, &group_members);
+    let (stands_on, into, hangs, group_centres) =
+        places::collect_layout_metadata(&obj_map, &grp_map, &mut causes);
+
+    // Phase 1c: Solve group `centre_x` shifts and all scene-placed objects.
+    let mut centres: BTreeMap<Name, [f64; 3]> = BTreeMap::new();
+    let x_shifts = groups::apply_centre_x(
+        &obj_map,
+        &grp_map,
+        &group_members,
+        &sizes,
+        &inherited_lifts,
+        &screen_placed,
+        &mut centres,
+    )?;
+    for oname in obj_map.keys() {
+        if !screen_placed.contains(oname) {
+            let mut stack = Vec::new();
+            places::solve_object_phase1(
+                oname,
+                &obj_map,
+                &group_members,
+                &sizes,
+                &x_shifts,
+                &inherited_lifts,
+                &screen_placed,
+                &mut stack,
+                &mut centres,
+            )?;
+        }
+    }
+
+    // Phase 2: Solve shot cameras.
+    let aspect = layout.aspect();
+    let (solved_shots, camera_reports, wanted_subjects) = solve_all_shots(
+        &layout.shots,
+        &all_names,
+        &known_strs,
+        &obj_map,
+        &group_members,
+        &centres,
+        &sizes,
+        &screen_placed,
+        strikes,
+        aspect,
+    )?;
+
+    // Phase 3: Solve screen-placed objects (and anything depending on them).
+    for oname in &screen_placed {
+        let mut stack = Vec::new();
+        screen::solve_object_phase3(
+            oname,
+            &obj_map,
+            &group_members,
+            &sizes,
+            &x_shifts,
+            &inherited_lifts,
+            &solved_shots,
+            strikes,
+            aspect,
+            &mut stack,
+            &mut centres,
+        )?;
+    }
+
+    // Assemble plain `rendom_scene::Scene`, synthesizing default looks where needed.
+    let default_look_name = Name::new("default").expect("valid literal name");
+    let mut looks = layout.looks.clone();
+    let mut plain_objects = Vec::with_capacity(layout.objects.len());
+
+    for o in &layout.objects {
+        let look_name = o.look.clone().unwrap_or_else(|| default_look_name.clone());
+        looks.entry(look_name.clone()).or_insert_with(|| Look {
+            kind: Name::new("material.plain").expect("valid literal name"),
+            surface: None,
+            values: BTreeMap::new(),
+        });
+        let c = centres[&o.name];
+        let s = sizes[&o.name];
+        plain_objects.push(Object {
+            name: o.name.clone(),
+            class: o.class.clone().unwrap_or_default(),
+            size: [s[0] as f32, s[1] as f32, s[2] as f32],
+            size_reason: o.size_reason.clone(),
+            at: [c[0] as f32, c[1] as f32, c[2] as f32],
+            yaw: o.yaw,
+            look: look_name,
+            build: o.build.clone(),
+        });
+    }
+
+    let plain_groups: Vec<Group> = layout
+        .groups
+        .iter()
+        .map(|g| Group {
+            name: g.name.clone(),
+            members: g.members.clone(),
+            scale: g.scale,
+        })
+        .collect();
+
+    let scene = Scene {
+        schema: layout.schema.clone(),
+        name: layout.name.clone(),
+        frame: layout.frame,
+        seed: layout.seed,
+        film: layout.film.clone(),
+        objects: plain_objects,
+        groups: plain_groups,
+        looks,
+        tracks: layout.tracks.clone(),
+        shots: solved_shots,
+    };
+
+    // Defer `attribute.no_size` / `scene.bad_size` for objects already flagged in
+    // `authored_missing_size` so `check_layout` reports `size.missing` together with all faults.
+    let contract_errors: Vec<Error> = scene
+        .check()
+        .into_iter()
+        .filter(|e| {
+            !((e.code == "attribute.no_size" || e.code == "scene.bad_size")
+                && !authored_missing_size.is_empty())
+        })
+        .collect();
+    if let Some(err) = Error::all(contract_errors) {
+        return Err(err);
+    }
+
+    Ok(SolvedLayout {
+        scene,
+        scales,
+        inherited_scales,
+        stands_on,
+        into,
+        hangs,
+        screen_placed,
+        camera_reports,
+        wanted_subjects,
+        group_members,
+        causes,
+        group_centres,
+        authored_missing_size,
+    })
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn solve_all_shots(
+    shots: &[crate::spec::LayoutShot],
+    all_names: &BTreeSet<Name>,
+    known_strs: &[&str],
+    obj_map: &BTreeMap<Name, &LayoutObject>,
+    group_members: &BTreeMap<Name, Vec<Name>>,
+    centres: &BTreeMap<Name, [f64; 3]>,
+    sizes: &BTreeMap<Name, [f64; 3]>,
+    screen_placed: &BTreeSet<Name>,
+    strikes: &Strikes,
+    aspect: f64,
+) -> Result<(Vec<Shot>, BTreeMap<Name, Vec<CameraSolveReport>>, Vec<Name>), Error> {
+    let mut solved_shots = Vec::with_capacity(shots.len());
+    let mut camera_reports = BTreeMap::new();
+    let mut wanted_subjects = Vec::new();
+
+    for shot in shots {
+        let raw_keys: Vec<(When, Ease, CameraSpec)> = match &shot.camera {
+            ShotCamera::Single(spec) => vec![(shot.from.clone(), Ease::Line, (**spec).clone())],
+            ShotCamera::Keys(keys) => {
+                if keys.is_empty() {
+                    return Err(Error::new(
+                        Failure::Refused,
+                        "scene.no_camera",
+                        format!("shot \"{}\" has no camera keys", shot.name),
+                        "give the shot a camera or at least one camera key",
+                    ));
+                }
+                keys.iter()
+                    .map(|k| (k.at.clone(), k.ease, k.spec()))
+                    .collect()
+            }
+        };
+
+        let mut solved_keys = Vec::with_capacity(raw_keys.len());
+        let mut reports = Vec::with_capacity(raw_keys.len());
+
+        for (at, ease, spec) in raw_keys {
+            let _ = at.resolve(strikes)?;
+            match spec.parse()? {
+                ParsedCamera::Plain(cam) => {
+                    reports.push(CameraSolveReport {
+                        pos: cam.pos,
+                        target: cam.target,
+                        vfov: cam.vfov,
+                        shift: cam.shift,
+                        wishes: Vec::new(),
+                    });
+                    solved_keys.push(CameraKey {
+                        at,
+                        ease,
+                        camera: cam,
+                    });
+                }
+                ParsedCamera::Intent(intent) => {
+                    if !all_names.contains(&intent.subject) {
+                        return Err(unknown_name_error(
+                            "object or group",
+                            intent.subject.as_str(),
+                            known_strs.iter().copied(),
+                        ));
+                    }
+                    if screen::is_screen_entity(&intent.subject, screen_placed, group_members) {
+                        let offender =
+                            screen::first_screen_member(&intent.subject, screen_placed, group_members);
+                        return Err(Error::new(
+                            Failure::Refused,
+                            "place.circle",
+                            format!(
+                                "circle: camera -> {} -> screen -> camera",
+                                if offender == intent.subject {
+                                    offender.to_string()
+                                } else {
+                                    format!("{} -> {}", intent.subject, offender)
+                                }
+                            ),
+                            format!(
+                                "give {offender} a place in the scene, or take {} out of want",
+                                intent.subject
+                            ),
+                        ));
+                    }
+                    if !wanted_subjects.contains(&intent.subject) {
+                        wanted_subjects.push(intent.subject.clone());
+                    }
+                    let subject_boxes = world_boxes_for_entity(
+                        &intent.subject,
+                        obj_map,
+                        group_members,
+                        centres,
+                        sizes,
+                    );
+                    let (cam, report) = solve_camera_intent(&intent, &subject_boxes, aspect)?;
+                    reports.push(report);
+                    solved_keys.push(CameraKey {
+                        at,
+                        ease,
+                        camera: cam,
+                    });
+                }
+            }
+        }
+
+        let _ = shot.from.resolve(strikes)?;
+        let _ = shot.to.resolve(strikes)?;
+
+        camera_reports.insert(shot.name.clone(), reports);
+        solved_shots.push(Shot {
+            name: shot.name.clone(),
+            from: shot.from.clone(),
+            to: shot.to.clone(),
+            shutter: shot.shutter,
+            camera: solved_keys,
+        });
+    }
+
+    Ok((solved_shots, camera_reports, wanted_subjects))
+}
+
+fn world_boxes_for_entity(
+    name: &Name,
+    obj_map: &BTreeMap<Name, &LayoutObject>,
+    group_members: &BTreeMap<Name, Vec<Name>>,
+    centres: &BTreeMap<Name, [f64; 3]>,
+    sizes: &BTreeMap<Name, [f64; 3]>,
+) -> Vec<WorldBox> {
+    let make = |n: &Name| {
+        let c = centres[n];
+        let s = sizes[n];
+        let yaw = obj_map[n].yaw;
+        WorldBox {
+            middle: [c[0] as f32, c[1] as f32, c[2] as f32],
+            turn: turn_around([0.0, 0.0, 1.0], yaw.to_radians()),
+            size: [s[0] as f32, s[1] as f32, s[2] as f32],
+        }
+    };
+    if let Some(members) = group_members.get(name) {
+        members.iter().map(make).collect()
+    } else {
+        vec![make(name)]
+    }
+}
