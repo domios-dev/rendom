@@ -253,7 +253,7 @@ const PLATES: &[Knob] = &[
         "small",
         "m",
         [0.0, 200.0],
-        1.5,
+        0.7,
         "edges less deep than this have no line, so that the great shapes carry the picture",
     )
     .fine(),
