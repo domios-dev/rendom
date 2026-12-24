@@ -14,7 +14,7 @@ rendom-image:
 rendom-jobs:
 rendom-store:
 rendom-shader:
-rendom-shading:
+rendom-shading: rendom-core
 rendom-gpu: rendom-shader
 rendom-graph: rendom-gpu rendom-shader
 rendom-output: rendom-image
@@ -25,7 +25,7 @@ rendom-motion: rendom-core rendom-gpu rendom-shader rendom-graph
 rendom-scene: rendom-core rendom-motion
 rendom-layout: rendom-core rendom-scene
 rendom-sheet: rendom-core rendom-image rendom-output
-rendom-geometry: rendom-core rendom-gpu rendom-shader rendom-graph
+rendom-geometry: rendom-core rendom-gpu rendom-shader rendom-graph rendom-shading
 rendom-look: rendom-core rendom-scene rendom-gpu rendom-shader rendom-graph rendom-shading
 rendom-dust: rendom-core rendom-gpu rendom-shader rendom-graph
 rendom-render: rendom-core rendom-scene rendom-motion rendom-cache rendom-geometry rendom-look rendom-dust rendom-gpu rendom-shader rendom-graph rendom-image

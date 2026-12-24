@@ -405,6 +405,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "png"
+version = "0.18.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60769b8b31b2a9f263dae2776c37b1b28ae246943cf719eb6946a1db05128a61"
+dependencies = [
+ "bitflags 2.13.2",
+ "crc32fast",
+ "fdeflate",
+ "flate2",
+ "miniz_oxide 0.8.9",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -558,7 +571,7 @@ version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
  "exr",
- "png",
+ "png 0.17.16",
  "rendom-image",
  "serde",
  "serde_json",
@@ -599,6 +612,15 @@ dependencies = [
 [[package]]
 name = "rendom-shading"
 version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "png 0.18.1",
+ "rendom-core",
+ "rendom-gpu",
+ "rendom-graph",
+ "rendom-shader",
+ "serde_json",
+]
 
 [[package]]
 name = "rendom-sheet"
