@@ -1,0 +1,16 @@
+[package]
+name = "rendom-cli"
+description = "The command line of RENDOM."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "rendom"
+path = "src/main.rs"
+
+[dependencies]
+rendom-core = { path = "../rendom-core" }
+serde_json = "1"
