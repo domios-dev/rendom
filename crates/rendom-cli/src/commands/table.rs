@@ -2,9 +2,10 @@
 //! `rendom-store`), and convert piece/point tables (`.rtab` and legacy `.json`).
 
 use crate::commands::{shown, usage_error};
+use crate::load;
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use rendom_core::{Column, Digest, Envelope, Error, Failure, Kind, Name, Table};
-use rendom_scene::{Scene, TABLE_BIN_SCHEMA, TABLE_EXT, TableFile, TableMaker};
+use rendom_scene::{TABLE_BIN_SCHEMA, TABLE_EXT, TableFile, TableMaker};
 use rendom_store::{ExitCode, MutateOptions, NoopHook, SceneStore, StoreError};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -586,7 +587,8 @@ struct LoadedSource {
     external_rel: Option<String>,
 }
 
-fn load_source(source: &TableSource) -> Result<LoadedSource, Error> {
+/// `to_change`: refuse rows that the scene does not hold itself.
+fn load_source(source: &TableSource, to_change: bool) -> Result<LoadedSource, Error> {
     match source {
         TableSource::File(path) => {
             let bytes = std::fs::read(path).map_err(|e| {
@@ -621,53 +623,9 @@ fn load_source(source: &TableSource) -> Result<LoadedSource, Error> {
             })
         }
         TableSource::SceneObject { scene, object } => {
-            let scene_text = std::fs::read_to_string(scene).map_err(|e| {
-                let failure = if e.kind() == std::io::ErrorKind::NotFound {
-                    Failure::NotFound
-                } else {
-                    Failure::Engine
-                };
-                Error::new(
-                    failure,
-                    "scene.missing",
-                    format!("cannot read scene \"{}\": {e}", shown(scene)),
-                    "check the path to the scene file",
-                )
-            })?;
-            let raw_val: Value = serde_json::from_str(scene_text.trim_start_matches('\u{feff}'))
-                .map_err(|e| {
-                    Error::new(
-                        Failure::Refused,
-                        "scene.invalid_json",
-                        e.to_string(),
-                        "fix the scene JSON file",
-                    )
-                    .at(&shown(scene), e.line() as u32)
-                })?;
-
-            // Locate raw object entry to learn whether its table is external or inline.
-            let raw_obj = raw_val
-                .get("objects")
-                .and_then(Value::as_array)
-                .and_then(|arr| {
-                    arr.iter()
-                        .find(|o| o.get("name").and_then(Value::as_str) == Some(object.as_str()))
-                });
-
-            let external_rel = raw_obj
-                .and_then(|o| o.get("build"))
-                .and_then(|b| b.get("table"))
-                .and_then(|t| t.get("file"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-
-            let loaded_scene = Scene::load_file(scene)?;
-            let Some(obj) = loaded_scene.object(object) else {
-                let known: Vec<&str> = loaded_scene
-                    .objects
-                    .iter()
-                    .map(|o| o.name.as_str())
-                    .collect();
+            let mut objects = load::builds(scene)?;
+            let Some(at) = objects.iter().position(|o| o.name == *object) else {
+                let known: Vec<&str> = objects.iter().map(|o| o.name.as_str()).collect();
                 return Err(Error::new(
                     Failure::NotFound,
                     "scene.unknown_name",
@@ -675,6 +633,11 @@ fn load_source(source: &TableSource) -> Result<LoadedSource, Error> {
                     "pass an existing object name to --object",
                 ));
             };
+            let obj = objects.swap_remove(at);
+            if to_change {
+                load::may_change_rows(scene, &obj)?;
+            }
+            let external_rel = obj.file.clone();
 
             let (table, is_points) = match &obj.build {
                 rendom_scene::Build::Pieces { table, .. } => (table.clone(), false),
@@ -1445,7 +1408,7 @@ fn exec_show(words: &[String]) -> Result<(Value, Vec<String>), Error> {
             .map_err(|_| usage_error(format!("invalid --limit \"{s}\""), SHOW_USAGE))?,
     };
 
-    let loaded = load_source(&source)?;
+    let loaded = load_source(&source, false)?;
     let cols = select_columns(&loaded.table, columns.as_deref(), SHOW_USAGE)?;
     let total = loaded.table.rows();
 
@@ -1570,7 +1533,7 @@ fn exec_filter(words: &[String]) -> Result<(Value, Vec<String>), Error> {
         .map(|expr| parse_predicate(expr, FILTER_USAGE))
         .collect::<Result<_, _>>()?;
 
-    let loaded = load_source(&source)?;
+    let loaded = load_source(&source, false)?;
     let cols = select_columns(&loaded.table, columns.as_deref(), FILTER_USAGE)?;
     let total = loaded.table.rows();
 
@@ -1719,7 +1682,7 @@ fn exec_set(words: &[String]) -> Result<(Value, Vec<String>), Error> {
     let mut loaded = load_source(&TableSource::SceneObject {
         scene: scene_path.clone(),
         object: object_name.clone(),
-    })?;
+    }, true)?;
     let total = loaded.table.rows();
 
     // Compute selected row indices (intersection of all specified selectors).
@@ -2037,7 +2000,7 @@ fn convert_scene_entry(
     })?;
 
     // Validate the source scene (including digests and tables) before converting anything.
-    let _validated = Scene::load_file(scene_src)?;
+    load::builds(scene_src)?;
 
     let src_folder = scene_src.parent().unwrap_or(Path::new("."));
     let mut entries = Vec::new();

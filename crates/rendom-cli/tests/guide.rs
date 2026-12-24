@@ -305,7 +305,7 @@ fn overview_fits_one_screen_and_names_capabilities_steps_and_topics() {
         assert_eq!(env["command"], "guide");
         assert_eq!(env["data"]["topic"], "overview");
         assert!(env["data"]["commands"].as_array().is_some_and(|a| !a.is_empty()));
-        assert_eq!(env["data"]["topics"].as_array().unwrap().len(), 13);
+        assert_eq!(env["data"]["topics"].as_array().unwrap().len(), 14);
     }
 }
 
@@ -713,7 +713,15 @@ fn validate_guide_text(source: &str, text: &str, known: &KnownNames) -> Vec<Stri
     let mut issues = Vec::new();
     for block in parse_code_blocks(text) {
         if block.tag == "json scene" {
-            match Scene::read(source, &block.body) {
+            // The written form is a scene as well, once it is solved.
+            let written = serde_json::from_str(&block.body).is_ok_and(|v| rendom_parts::is_written(&v));
+            let scene = match written {
+                false => Scene::read(source, &block.body),
+                true => rendom_parts::unfold(source, &block.body)
+                    .and_then(|unfolded| unfolded.solve(&Default::default()))
+                    .map(|solved| solved.scene),
+            };
+            match scene {
                 Err(e) => issues.push(format!("{source}: invalid scene JSON: {e}")),
                 Ok(scene) => {
                     for obj in &scene.objects {

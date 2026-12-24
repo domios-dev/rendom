@@ -56,4 +56,6 @@ Omitting `"build"` makes a solid box. Omitting `"focus"` in a camera key default
   Use `half_x` / `half_y` instead of `size[0] / 2` when placing a neighbour beside a turned box.
 - For `pieces` and `points`, `rest_place`, `rest_turn`, and `start_place` in `table` are in object space (relative to `at`, unturned). Moving `at` or changing `yaw` moves all pieces together.
 
+To let the engine do this arithmetic, write relations: `rendom guide parts`.
+
 Next: `rendom guide camera`, `rendom guide looking`.

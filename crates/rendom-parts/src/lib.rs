@@ -59,7 +59,7 @@ pub use changes::{Changes, OwnChange, PartChange, changes, guard};
 pub use part::{Part, read_parts};
 pub use split::{Split, split, split_in};
 pub use tables::{Cleaned, Job, Made, OldTable, Plan, clean, plan};
-pub use unfold::{Origin, Unfolded, unfold, unfold_value};
+pub use unfold::{Counts, Origin, Unfolded, is_written, unfold, unfold_value};
 
 use rendom_core::{Error, Failure};
 use serde_json::{Map, Value};
