@@ -257,7 +257,10 @@ fn array_to_camera(a: [f64; 11]) -> Camera {
 /// `Ease::Spline` evaluates a Fritsch-Butland monotone cubic Hermite (PCHIP) spline across the
 /// contiguous spline run: position and velocity are continuous across interior keys, and the
 /// curve never overshoots its keys.
-fn eval_keys<const N: usize>(keys: &[(Tick, Ease, [f64; N])], tick: Tick) -> Result<[f64; N], Error> {
+fn eval_keys<const N: usize>(
+    keys: &[(Tick, Ease, [f64; N])],
+    tick: Tick,
+) -> Result<[f64; N], Error> {
     if keys.is_empty() {
         return Err(Error::new(
             Failure::Refused,

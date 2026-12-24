@@ -55,14 +55,8 @@ fn moving_by_10m_and_turning_90deg_moves_every_stone_at_rest_and_in_flight() {
         *table = table
             .clone()
             .with("rest_turn", Column::Turn(vec![q0, q1, q0, q1]))
-            .with(
-                "anchor_place",
-                Column::Vec3(vec![[0.1, 0.0, -0.1]; 4]),
-            )
-            .with(
-                "pattern_offset",
-                Column::Vec3(vec![[11.0, 22.0, 33.0]; 4]),
-            );
+            .with("anchor_place", Column::Vec3(vec![[0.1, 0.0, -0.1]; 4]))
+            .with("pattern_offset", Column::Vec3(vec![[11.0, 22.0, 33.0]; 4]));
     }
 
     let mut moved_wall = base_wall.clone();
@@ -71,7 +65,12 @@ fn moving_by_10m_and_turning_90deg_moves_every_stone_at_rest_and_in_flight() {
     let obj_turn = moved_wall.turn();
 
     // Anchor and pattern_offset belong to the stone and must stay unchanged in PieceRest.
-    let base_rest = base_wall.pieces().unwrap().0.pieces(base_wall.id()).unwrap();
+    let base_rest = base_wall
+        .pieces()
+        .unwrap()
+        .0
+        .pieces(base_wall.id())
+        .unwrap();
     let moved_rest = moved_wall
         .pieces()
         .unwrap()
@@ -154,14 +153,30 @@ fn swap_of_two_stones_in_moved_and_turned_object_lands_on_each_others_rest() {
     // After object placement, stone 0's swap target equals stone 1's world rest pose and vice versa.
     let d01 = sub(swap_p[0], rest_p[1]);
     let d10 = sub(swap_p[1], rest_p[0]);
-    assert!(dot(d01, d01).sqrt() < 1e-5, "{:?} vs {:?}", swap_p[0], rest_p[1]);
-    assert!(dot(d10, d10).sqrt() < 1e-5, "{:?} vs {:?}", swap_p[1], rest_p[0]);
+    assert!(
+        dot(d01, d01).sqrt() < 1e-5,
+        "{:?} vs {:?}",
+        swap_p[0],
+        rest_p[1]
+    );
+    assert!(
+        dot(d10, d10).sqrt() < 1e-5,
+        "{:?} vs {:?}",
+        swap_p[1],
+        rest_p[0]
+    );
     assert!(quat_close(swap_q[0], rest_q[1], 1e-5));
     assert!(quat_close(swap_q[1], rest_q[0], 1e-5));
 
     // Anchor place and turn belong to the stone and must NOT move or turn with the object.
-    assert_eq!(world.vec3s("anchor_place").unwrap(), &[[0.0, 0.0, -0.25]; 2]);
-    assert_eq!(world.turns("anchor_turn").unwrap(), &[[0.0, 0.0, 0.0, 1.0]; 2]);
+    assert_eq!(
+        world.vec3s("anchor_place").unwrap(),
+        &[[0.0, 0.0, -0.25]; 2]
+    );
+    assert_eq!(
+        world.turns("anchor_turn").unwrap(),
+        &[[0.0, 0.0, 0.0, 1.0]; 2]
+    );
 }
 
 #[test]
@@ -194,8 +209,14 @@ fn two_copies_at_different_places_and_yaws_fly_alike() {
     copy_b.yaw = -125.0;
 
     for tick in [0, 18_000, 32_000, 45_000, 48_000] {
-        let a_now = copy_a.pieces_at(&time.strikes, Tick(tick)).unwrap().unwrap();
-        let b_now = copy_b.pieces_at(&time.strikes, Tick(tick)).unwrap().unwrap();
+        let a_now = copy_a
+            .pieces_at(&time.strikes, Tick(tick))
+            .unwrap()
+            .unwrap();
+        let b_now = copy_b
+            .pieces_at(&time.strikes, Tick(tick))
+            .unwrap()
+            .unwrap();
         for (a, b) in a_now.iter().zip(&b_now) {
             let a_local_p = rotate_back(copy_a.turn(), sub(a.place, copy_a.at));
             let b_local_p = rotate_back(copy_b.turn(), sub(b.place, copy_b.at));
@@ -223,7 +244,10 @@ fn points_transform_by_object_at_and_yaw() {
     dust.yaw = 90.0;
     let local_table = Table::default()
         .with("id", Column::U32(vec![1, 2]))
-        .with("rest_place", Column::Vec3(vec![[1.0, 0.0, 0.5], [0.0, 2.0, -1.0]]))
+        .with(
+            "rest_place",
+            Column::Vec3(vec![[1.0, 0.0, 0.5], [0.0, 2.0, -1.0]]),
+        )
         .with("rest_radius", Column::F32(vec![0.05, 0.08]));
     dust.build = Build::Points {
         table: local_table,
@@ -244,13 +268,15 @@ fn points_transform_by_object_at_and_yaw() {
 
 #[test]
 fn dots_are_refused_in_object_and_group_names_but_allowed_in_strikes() {
-    let dotted_obj = fixture_text("scene.json").replace("\"name\": \"wall\"", "\"name\": \"tower.wall\"");
+    let dotted_obj =
+        fixture_text("scene.json").replace("\"name\": \"wall\"", "\"name\": \"tower.wall\"");
     let err = Scene::read("scene.json", &dotted_obj).unwrap_err();
     assert_eq!(err.code, "scene.dotted_name");
     assert!(err.place.is_some());
     assert!(err.next.contains("tower_wall"), "{}", err.next);
 
-    let dotted_grp = fixture_text("scene.json").replace("\"name\": \"stones\"", "\"name\": \"tower.stones\"");
+    let dotted_grp =
+        fixture_text("scene.json").replace("\"name\": \"stones\"", "\"name\": \"tower.stones\"");
     let err = Scene::read("scene.json", &dotted_grp).unwrap_err();
     assert_eq!(err.code, "scene.dotted_name");
     assert!(err.place.is_some());
@@ -263,11 +289,23 @@ fn dots_are_refused_in_object_and_group_names_but_allowed_in_strikes() {
         .replace("\"wall\"", "\"wall/3\"")
         .replace("\"class\": \"wall/3\"", "\"class\": \"wall\"");
     let err = Scene::read("scene.json", &stroke).unwrap_err();
-    assert_eq!((err.code.as_str(), err.more.len()), ("scene.stroke_name", 1), "{err:?}");
-    assert!(err.place.is_some() && err.next.contains("wall_3"), "{}", err.next);
+    assert_eq!(
+        (err.code.as_str(), err.more.len()),
+        ("scene.stroke_name", 1),
+        "{err:?}"
+    );
+    assert!(
+        err.place.is_some() && err.next.contains("wall_3"),
+        "{}",
+        err.next
+    );
     let (mut unfolded, _) = fixture();
     let member = Name::new("wall/3").unwrap();
-    let wall = unfolded.objects.iter_mut().find(|o| o.name.as_str() == "wall").unwrap();
+    let wall = unfolded
+        .objects
+        .iter_mut()
+        .find(|o| o.name.as_str() == "wall")
+        .unwrap();
     wall.name = member.clone();
     unfolded.groups[0].members[2] = member;
     assert_eq!(unfolded.check(), []);
@@ -447,8 +485,14 @@ fn careless_user_and_crash_inputs_fail_cleanly_without_panicking() {
         .into_iter()
         .map(|e| e.code)
         .collect();
-    assert!(time_errs.contains(&"scene.shot_overlap".to_owned()), "{time_errs:?}");
-    assert!(time_errs.contains(&"scene.key_order".to_owned()), "{time_errs:?}");
+    assert!(
+        time_errs.contains(&"scene.shot_overlap".to_owned()),
+        "{time_errs:?}"
+    );
+    assert!(
+        time_errs.contains(&"scene.key_order".to_owned()),
+        "{time_errs:?}"
+    );
 
     // 5. Out-of-bounds tick returns clock.outside cleanly.
     assert_eq!(

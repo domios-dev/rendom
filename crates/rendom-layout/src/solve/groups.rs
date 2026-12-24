@@ -45,7 +45,10 @@ pub(crate) fn validate_groups(
             errors.push(Error::new(
                 Failure::Refused,
                 "size.invalid_value",
-                format!("group \"{}\": scale {sc} must be finite and above zero", g.name),
+                format!(
+                    "group \"{}\": scale {sc} must be finite and above zero",
+                    g.name
+                ),
                 format!("set a positive scale on group \"{}\"", g.name),
             ));
         }

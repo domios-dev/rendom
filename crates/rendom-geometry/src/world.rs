@@ -21,6 +21,37 @@ pub struct World<'a> {
     pub joined: Option<Buffer>,
 }
 
+/// Which rays meet a thing. Shadow rays meet what the camera sees directly, never what only a
+/// mirror shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Seen {
+    /// All.
+    #[default]
+    Both,
+    /// The camera's and those towards lights, but no mirror's.
+    Direct,
+    /// Only those that a mirror sends.
+    Mirror,
+}
+
+/// The camera's rays.
+pub(crate) const CAMERA: u32 = 1;
+/// Rays that a mirror sends.
+pub(crate) const MIRROR: u32 = 2;
+/// Rays towards lights.
+pub(crate) const SHADOW: u32 = 4;
+
+impl Seen {
+    /// The mask of the hardware: a ray passes by what has not its bit.
+    pub(crate) const fn bits(self) -> u32 {
+        match self {
+            Self::Both => CAMERA | MIRROR | SHADOW,
+            Self::Direct => CAMERA | SHADOW,
+            Self::Mirror => MIRROR,
+        }
+    }
+}
+
 /// The pieces of one object in the order of its table.
 #[derive(Debug, Clone, Copy)]
 pub struct Pieces<'a> {
@@ -29,6 +60,8 @@ pub struct Pieces<'a> {
     /// The stone whose bevels, chips and relief they carry, set into their boxes. `None`: plain
     /// boxes. Give the look of the object the same values.
     pub stone: Option<Stone>,
+    /// Which rays meet them.
+    pub seen: Seen,
 }
 
 /// The flat top of an object's box. It is met from both sides, its normal points up.
@@ -39,7 +72,7 @@ pub struct Plane {
     object: u32,
     turn: Turn,
     size: Vec3,
-    unused: u32,
+    seen: u32,
 }
 
 impl Plane {
@@ -50,7 +83,15 @@ impl Plane {
             object: object.0,
             turn,
             size,
-            unused: 0,
+            seen: Seen::Both.bits(),
+        }
+    }
+
+    /// The same plane for some rays only.
+    pub fn seen_by(self, seen: Seen) -> Self {
+        Self {
+            seen: seen.bits(),
+            ..self
         }
     }
 }

@@ -2,7 +2,7 @@
 
 use rendom_core::math::{dot, sub};
 use rendom_core::{FilmTime, Name, Tick};
-use rendom_scene::{Build, FrameState, Scene, state_at};
+use rendom_scene::{Build, FrameState, Scene, Seen, state_at};
 
 const FOLDER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/first");
 
@@ -241,12 +241,18 @@ fn a_path_means_the_same_file_on_every_system() {
         "reads": [], "writes": [{"name": "place", "kind": "vec3"}], "parameters": {}}]}"#;
     let wrong = good
         .replace("\"field.slang\"}", operator)
-        .replace("\"distance\": \"field.slang\"", "\"distance\": \"C:/film/field.slang\"")
+        .replace(
+            "\"distance\": \"field.slang\"",
+            "\"distance\": \"C:/film/field.slang\"",
+        )
         .replace("\"grey_stone.slang\"", "\"../grey_stone.slang\"");
     let error = Scene::read("scene.json", &wrong).unwrap_err();
     let all: Vec<_> = std::iter::once(&error).chain(&error.more).collect();
     assert_eq!(all.len(), 3, "{all:?}");
-    assert!(all.iter().all(|e| e.code == "scene.path" && e.place.is_some()));
+    assert!(
+        all.iter()
+            .all(|e| e.code == "scene.path" && e.place.is_some())
+    );
 
     // Windows would open these files, other systems would not.
     let folder = std::env::temp_dir().join(format!("rendom-spelling-{}", std::process::id()));
@@ -263,4 +269,36 @@ fn a_path_means_the_same_file_on_every_system() {
     assert_eq!(right, Ok(()));
     assert_eq!((other.code.as_str(), other.more.len()), ("scene.path", 0));
     assert!(other.next.contains("shaders/field.slang"), "{}", other.next);
+}
+
+#[test]
+fn an_object_may_be_for_the_camera_or_for_mirrors_only() {
+    let word = |from: &str, seen: &str| {
+        let changed =
+            text("scene.json").replacen(from, &format!("{from}, \"seen\": \"{seen}\""), 1);
+        Scene::read("scene.json", &changed)
+    };
+    let box_name = "\"name\": \"still_box\"";
+    for (seen, meant) in [
+        ("direct", Seen::Direct),
+        ("mirror", Seen::Mirror),
+        ("both", Seen::Both),
+    ] {
+        let scene = word(box_name, seen).unwrap();
+        assert_eq!(scene.object("still_box").unwrap().seen, meant);
+        let written = serde_json::to_string(&scene).unwrap();
+        // the usual case is not written, so old scenes keep their identity
+        assert_eq!(written.contains("\"seen\""), meant != Seen::Both);
+        assert_eq!(Scene::read("again", &written).unwrap(), scene);
+    }
+    let field = word("\"name\": \"ball\"", "mirror").unwrap_err();
+    assert_eq!(
+        (field.code.as_str(), field.place.is_some()),
+        ("scene.seen", true)
+    );
+    assert!(word("\"name\": \"ball\"", "both").is_ok());
+    assert_eq!(
+        word(box_name, "never").unwrap_err().code,
+        "scene.invalid_value"
+    );
 }

@@ -107,9 +107,33 @@ pub struct Object {
     pub yaw: f32,
     /// Name of its material in [`Scene::looks`].
     pub look: Name,
+    /// Which rays meet it. A distance field is always seen by both.
+    #[serde(default, skip_serializing_if = "Seen::is_both")]
+    pub seen: Seen,
     /// What it is made of.
     #[serde(default)]
     pub build: Build,
+}
+
+/// Which rays meet an object. Shadow rays, also those of light in fog, meet what the camera sees
+/// directly and never what only a mirror shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Seen {
+    /// Everybody's.
+    #[default]
+    Both,
+    /// The camera's, but no mirror's: it has no reflection.
+    Direct,
+    /// Only a mirror's: a reflection of something that is not there.
+    Mirror,
+}
+
+impl Seen {
+    /// The usual case, which is not written.
+    pub fn is_both(&self) -> bool {
+        *self == Self::Both
+    }
 }
 
 /// What an object is made of.

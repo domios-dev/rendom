@@ -24,6 +24,7 @@ const OBJECT_KEYS: &[&str] = &[
     "size_reason",
     "at",
     "yaw",
+    "seen",
     "look",
     "build",
 ];
@@ -157,9 +158,7 @@ pub(crate) fn load_scene(
                 pre_errors.push(
                     refused(
                         "scene.invalid_value",
-                        format!(
-                            "object \"{label}\" table \"file\" must be a relative path string"
-                        ),
+                        format!("object \"{label}\" table \"file\" must be a relative path string"),
                         "write \"table\": {\"file\": \"tables/name.<digest8>.json\"}",
                     )
                     .at(file, line),

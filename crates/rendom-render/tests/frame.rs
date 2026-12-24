@@ -513,3 +513,51 @@ fn the_list_of_shaders_does_not_depend_on_the_folder() {
     film.change("field.slang", "- 1.0,", "- 0.9,");
     assert_ne!(here, list(film.0.path()));
 }
+
+#[test]
+fn a_reflection_may_show_what_the_camera_does_not_see() {
+    let film = Copy::new();
+    film.change(
+        "scene.json",
+        "\"material.plain\", \"values\": {\"colour\": [0.05, 0.05, 0.06], \"roughness\": [0.4]}",
+        "\"material.water\"",
+    );
+    let text = std::fs::read_to_string(film.path("scene.json")).unwrap();
+    let id = Name::new("still_box").unwrap().object_id().0;
+    // the picture, and the pixels in which the camera sees the box itself
+    let seen = |word: &str| {
+        let changed = text.replacen(
+            "\"name\": \"still_box\"",
+            &format!("\"name\": \"still_box\", \"seen\": \"{word}\""),
+            1,
+        );
+        film.write("scene.json", &changed);
+        let drawn = film.draw(24).unwrap();
+        let ids = drawn.frame.layer("ids").unwrap().image().pixels();
+        let own = ids
+            .as_u32()
+            .unwrap()
+            .chunks(2)
+            .map(|i| i[0] == id)
+            .collect::<Vec<_>>();
+        (colour(&drawn).to_vec(), own)
+    };
+    let (both, direct, mirror) = (seen("both"), seen("direct"), seen("mirror"));
+    let count = |own: &[bool]| own.iter().filter(|own| **own).count();
+    assert!(count(&both.1) > 1000 && both.1 == direct.1);
+    assert_eq!(count(&mirror.1), 0);
+    // Below the box the water shows it with "both" and "mirror", and not with "direct".
+    let (width, foot) = (270, both.1.iter().rposition(|own| *own).unwrap());
+    let differ = |a: &[f32], b: &[f32]| {
+        let below = 3 * (foot / width + 2) * width;
+        let pairs = a[below..].iter().zip(&b[below..]);
+        pairs.filter(|(a, b)| (*a - *b).abs() > 0.02).count()
+    };
+    println!(
+        "water: direct {} mirror {}",
+        differ(&both.0, &direct.0),
+        differ(&both.0, &mirror.0)
+    );
+    assert!(differ(&both.0, &direct.0) > 300);
+    assert!(differ(&both.0, &mirror.0) < differ(&both.0, &direct.0) / 4);
+}

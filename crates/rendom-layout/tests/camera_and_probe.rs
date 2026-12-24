@@ -6,8 +6,8 @@ use rendom_core::math::UPRIGHT;
 use rendom_core::{Camera, FilmTime, FrameRate, Name, Strikes, Tick, When};
 use rendom_layout::{
     CameraIntent, InFrame, LayoutScene, MAX_WISH_ERROR, NULL_BECAUSE_NO_PICTURE, horizon_y_camera,
-    probe_at, probe_range, probe_scene_range, probe_shot, project_boxes_camera,
-    solve, solve_camera_intent,
+    probe_at, probe_range, probe_scene_range, probe_shot, project_boxes_camera, solve,
+    solve_camera_intent,
 };
 use rendom_scene::{CameraKey, Ease, Look, Object, SCHEMA, Scene, Shot, WorldBox};
 use std::collections::BTreeMap;
@@ -226,8 +226,14 @@ fn camera_solver_never_returns_result_missing_wish_by_more_than_0_1_point() {
             }
         }
     }
-    assert!(solved_count > 100, "expected many solvable cases, got {solved_count}");
-    assert!(refused_count > 40, "expected unsolvable cases refused, got {refused_count}");
+    assert!(
+        solved_count > 100,
+        "expected many solvable cases, got {solved_count}"
+    );
+    assert!(
+        refused_count > 40,
+        "expected unsolvable cases refused, got {refused_count}"
+    );
 }
 
 #[test]
@@ -374,6 +380,7 @@ fn range_probe_catches_mid_shot_out_of_frame_on_castle_draft() {
                 at: [0.0, 0.0, -13.1],
                 yaw: 0.0,
                 look: Name::new("dark").unwrap(),
+                seen: Default::default(),
                 build: Default::default(),
             },
             Object {
@@ -384,6 +391,7 @@ fn range_probe_catches_mid_shot_out_of_frame_on_castle_draft() {
                 at: [62.0, -34.0, -13.0 + 4.1],
                 yaw: 0.0,
                 look: Name::new("dark").unwrap(),
+                seen: Default::default(),
                 build: Default::default(),
             },
         ],
@@ -574,7 +582,11 @@ fn camera_shift_horizon_plain_mixing_intent_and_screen_placement() {
         ]
     }"#;
     let strikes = Strikes::default();
-    let solved_mix = solve(&LayoutScene::read("shift_mix", plain_mix).unwrap(), &strikes).unwrap();
+    let solved_mix = solve(
+        &LayoutScene::read("shift_mix", plain_mix).unwrap(),
+        &strikes,
+    )
+    .unwrap();
     assert_eq!(solved_mix.scene.shots[0].camera[0].camera.shift, [0.0, 0.0]);
     assert_eq!(solved_mix.scene.shots[0].camera[1].camera.shift, [0.1, 0.2]);
     let state_mid =
@@ -582,7 +594,8 @@ fn camera_shift_horizon_plain_mixing_intent_and_screen_placement() {
     assert!((state_mid.camera.shift[0] - 0.05).abs() < 1e-6);
     assert!((state_mid.camera.shift[1] - 0.1).abs() < 1e-6);
     let person_mid = state_mid.object("person").unwrap();
-    let sb_mid = project_boxes_camera(&[person_mid.space().unwrap()], &state_mid.camera, aspect).unwrap();
+    let sb_mid =
+        project_boxes_camera(&[person_mid.space().unwrap()], &state_mid.camera, aspect).unwrap();
     assert!(
         (sb_mid.mid_x() - 75.0).abs() <= MAX_WISH_ERROR,
         "midpoint shifted screen.x got {}, expected 75.0",
@@ -659,7 +672,11 @@ fn a_place_known_only_on_the_card_shows_in_probe_and_find() {
     let of = |name: &str| &early[&Name::new(name).unwrap()];
     assert_eq!(of("post").in_frame, InFrame::Yes);
     for name in ["post", "banner", "both"] {
-        assert_eq!(names(&of(name).known_only_on_the_card), ["banner"], "{name}");
+        assert_eq!(
+            names(&of(name).known_only_on_the_card),
+            ["banner"],
+            "{name}"
+        );
     }
     for name in ["banner", "both"] {
         assert_eq!(of(name).in_frame, InFrame::Unknown, "{name}");
@@ -677,10 +694,12 @@ fn a_place_known_only_on_the_card_shows_in_probe_and_find() {
         end: Tick(96_000),
         strikes: strikes.clone(),
     };
-    let range =
-        rendom_layout::probe_scene_range(&scene, &time, Tick(0), Tick(96_000), &["banner"]);
+    let range = rendom_layout::probe_scene_range(&scene, &time, Tick(0), Tick(96_000), &["banner"]);
     let range = &range.unwrap()[&Name::new("banner").unwrap()];
-    assert_eq!((range.unknown_frames, range.bad_frames, range.total_frames), (24, 0, 48));
+    assert_eq!(
+        (range.unknown_frames, range.bad_frames, range.total_frames),
+        (24, 0, 48)
+    );
     assert_eq!(range.worst.in_frame, InFrame::Yes);
 
     let near = |of: &str| FindQuery {

@@ -13,7 +13,7 @@
 //! let pieces = g.temp_buffer("pieces now", 48 * geometry.rows() as u64);
 //! g.upload(pieces, places);                                          // or a pass of rendom-motion
 //! now.sample(&mut g, Some(pieces), Moment { tick: Tick(80_750), frame: 40, field: EVERYWHERE, pixel: 3e-4, values: None })?;
-//! now.trace(&mut g, rays, hits, [1080, 1920]);                       // Ray -> Hit
+//! now.trace(&mut g, rays, hits, [1080, 1920], false);                   // Ray -> Hit
 //! let hits = g.read_back(hits);
 //! now.end(&mut g);
 //! let frame = runner.start(g)?;
@@ -29,6 +29,8 @@
 //!   `Hit::normal` holds bevels and chips but not the finer relief: a look of stone adds that itself.
 //! - **The field** is marched until its sign changes, so a hit is a place where the surface was passed.
 //! - **New rays** from a hit start at `leaveHit` (`import start;` from [`SLANG_FOLDER`]).
+//! - **Seen.** An object may be met by the camera's rays only or by a mirror's only ([`Seen`]); shadow rays never meet
+//!   what only a mirror shows.
 //! - **Shadows** ([`Now::shadow`]) take any list of rays and know neither pixels nor lights.
 //! - A ray that starts inside a stone or a field finds the way out. The normal always points out of the solid.
 mod geometry;
@@ -41,7 +43,7 @@ pub use geometry::{
 };
 pub use layers::{Layers, Next, View, Wanted};
 pub use stone::stone_of;
-pub use world::{Field, MOST_PIECES, Pieces, Plane, World};
+pub use world::{Field, MOST_PIECES, Pieces, Plane, Seen, World};
 
 /// The folder with this crate's shaders; `start.slang` is for others, too.
 pub const SLANG_FOLDER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/slang");

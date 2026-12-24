@@ -7,6 +7,7 @@ public struct RowRange
     public uint first_row;
     public uint rows;
     public uint object;     // number of the object in the world
+    public uint seen;       // bits of the rays that meet it: 1 camera, 2 mirror, 4 shadow
 };
 
 // The last range whose `start` (or, by row, whose `first_row`) is not above `value`.

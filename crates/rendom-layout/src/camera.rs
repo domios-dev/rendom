@@ -377,7 +377,16 @@ fn try_solve_with_vfov(
             }
         }
         if e[0].abs().max(e[1].abs()) < 1e-5 {
-            return Ok(Cam64::from_params(mid, intent.eye_z, az, d, yaw, pit, vfov, shift));
+            return Ok(Cam64::from_params(
+                mid,
+                intent.eye_z,
+                az,
+                d,
+                yaw,
+                pit,
+                vfov,
+                shift,
+            ));
         }
     }
 
@@ -566,13 +575,12 @@ fn build_no_answer_error(
     .filter(|&v| v > intent.vfov && v < 150.0)
     .find(|&v| {
         try_solve_with_vfov(corners, lo, hi, intent, v, aspect).is_ok_and(|c| {
-            c.project_corners(corners, aspect)
-                .is_some_and(|sb| {
-                    sb.y0 >= -MAX_WISH_ERROR
-                        && sb.y1 <= 100.0 + MAX_WISH_ERROR
-                        && sb.x1 > 0.0
-                        && sb.x0 < 100.0
-                })
+            c.project_corners(corners, aspect).is_some_and(|sb| {
+                sb.y0 >= -MAX_WISH_ERROR
+                    && sb.y1 <= 100.0 + MAX_WISH_ERROR
+                    && sb.x1 > 0.0
+                    && sb.x0 < 100.0
+            })
         })
     });
 

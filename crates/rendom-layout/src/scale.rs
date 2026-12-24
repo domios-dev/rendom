@@ -276,11 +276,8 @@ pub fn check_scene(scene: &Scene, strikes: &Strikes) -> CheckReport {
 }
 
 fn expand_scene_groups(scene: &Scene) -> BTreeMap<Name, Vec<Name>> {
-    let grp_map: BTreeMap<&Name, &Vec<Name>> = scene
-        .groups
-        .iter()
-        .map(|g| (&g.name, &g.members))
-        .collect();
+    let grp_map: BTreeMap<&Name, &Vec<Name>> =
+        scene.groups.iter().map(|g| (&g.name, &g.members)).collect();
     let mut out = BTreeMap::new();
     for g in &scene.groups {
         let mut flat = Vec::new();
@@ -328,7 +325,10 @@ fn check_internal(
 
     // 1. size.missing, size.scale_twice, size.outside_class
     for o in &objs {
-        let scales = inherited_scales.get(&o.name).map(Vec::as_slice).unwrap_or(&[]);
+        let scales = inherited_scales
+            .get(&o.name)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         if scales.len() > 1 {
             let desc: Vec<String> = scales.iter().map(|(g, s)| format!("{g}={s}")).collect();
             errors.push(Error::new(
@@ -340,7 +340,10 @@ fn check_internal(
                     scales.len(),
                     desc.join(", ")
                 ),
-                format!("remove the duplicate scale on one of the groups containing {}", o.name),
+                format!(
+                    "remove the duplicate scale on one of the groups containing {}",
+                    o.name
+                ),
             ));
         }
 
@@ -408,10 +411,7 @@ fn check_internal(
             errors.push(Error::new(
                 Failure::Refused,
                 "size.outside_class",
-                format!(
-                    "{}: size_reason is empty; write a real explanation",
-                    o.name
-                ),
+                format!("{}: size_reason is empty; write a real explanation", o.name),
                 format!("write a non-empty \"size_reason\" on {}", o.name),
             ));
         } else if class_def.needs_reason && !valid_reason {
@@ -469,8 +469,14 @@ fn check_internal(
                 errors.push(Error::new(
                     Failure::Refused,
                     "place.floating",
-                    format!("{}: hangs reason is empty; write a real explanation", o.name),
-                    format!("write a non-empty \"hangs\": \"why\" on {}, or place it on a surface", o.name),
+                    format!(
+                        "{}: hangs reason is empty; write a real explanation",
+                        o.name
+                    ),
+                    format!(
+                        "write a non-empty \"hangs\": \"why\" on {}, or place it on a surface",
+                        o.name
+                    ),
                 ));
             }
             continue;
@@ -496,7 +502,9 @@ fn check_internal(
         } else {
             objs.iter()
                 .copied()
-                .filter(|cand| cand.name != o.name && cand.size.iter().all(|&v| v.is_finite() && v > 0.0))
+                .filter(|cand| {
+                    cand.name != o.name && cand.size.iter().all(|&v| v.is_finite() && v > 0.0)
+                })
                 .collect()
         };
 
@@ -675,7 +683,8 @@ fn check_internal(
 
                 // Check block.too_large on `class == "block"` solids and `Build::Pieces` stones.
                 if o.class == "block"
-                    && let Some((pct, depth)) = block_width_pct(space.middle, space.size, &cam, aspect)
+                    && let Some((pct, depth)) =
+                        block_width_pct(space.middle, space.size, &cam, aspect)
                     && pct > MAX_BLOCK_FRAME_PCT
                 {
                     let entry = worst_block.entry(o.name.clone()).or_insert((0.0, depth));
@@ -807,7 +816,12 @@ pub fn world_box_aabb(wb: &WorldBox) -> ([f64; 3], [f64; 3]) {
 fn xy_polygon(wb: &WorldBox) -> [[f64; 2]; 4] {
     let hx = wb.size[0] * 0.5;
     let hy = wb.size[1] * 0.5;
-    let local = [[-hx, -hy, 0.0], [hx, -hy, 0.0], [hx, hy, 0.0], [-hx, hy, 0.0]];
+    let local = [
+        [-hx, -hy, 0.0],
+        [hx, -hy, 0.0],
+        [hx, hy, 0.0],
+        [-hx, hy, 0.0],
+    ];
     local.map(|p| {
         let w = rotate(wb.turn, p);
         [
