@@ -22,12 +22,19 @@ pub struct Shaders {
 impl Shaders {
     /// `folder` holds the scene file; the film's own files are named relative to it.
     pub fn new(gpu: &Device, folder: &Path) -> Self {
+        let base = if folder.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            folder
+        };
+        let folder = std::path::absolute(base).unwrap_or_else(|_| base.into());
         Self {
             gpu: gpu.clone(),
             compiler: Compiler::new()
                 .include_dir(rendom_core::SLANG_FOLDER)
-                .include_dir(rendom_motion::SLANG_FOLDER),
-            folder: std::path::absolute(folder).unwrap_or_else(|_| folder.into()),
+                .include_dir(rendom_motion::SLANG_FOLDER)
+                .include_dir(&folder),
+            folder,
             files: BTreeMap::new(),
         }
     }
@@ -76,6 +83,8 @@ impl Shaders {
     pub fn kernel(&mut self, source: &ShaderSource) -> Result<Kernel, Error> {
         let shader = self.compiler.compile(source).map_err(|error| {
             let mut error = of_card(error);
+            let missing_include = error.message.contains("include file not found")
+                || error.message.contains("E15300");
             // The engine's own passes compile, so a mistake there is a film function that is
             // missing or has another signature. The author must not repair the engine.
             let place = error.place.as_ref();
@@ -85,9 +94,15 @@ impl Shaders {
                 rendom_look::SLANG_FOLDER,
             ]
             .map(|f| f.replace('\\', "/"));
-            if place.is_some_and(|place| ours.iter().any(|folder| place.file.starts_with(folder))) {
-                error.next = "write the film's function with its name and signature as they stand \
-                              in crates/rendom-core/slang/film.slang"
+            if missing_include {
+                error.next = "check the #include path; shader includes resolve relative to the \
+                              shader file and the scene folder"
+                    .into();
+            } else if place
+                .is_some_and(|place| ours.iter().any(|folder| place.file.starts_with(folder)))
+            {
+                error.next = "write the film's function with its name and signature as shown in \
+                              `rendom guide shaders` (film.slang)"
                     .into();
             }
             error

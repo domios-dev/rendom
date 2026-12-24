@@ -16,8 +16,8 @@ A scene file is one JSON object. Unknown keys are refused with file and line (`s
   ],
   "groups": [{"name": "all_boxes", "members": ["box_a"], "scale": 1}],
   "looks": {
-    "mat": {"kind": "material.plain", "values": {"colour": [0.4, 0.4, 0.4], "roughness": [0.8]}},
-    "sun": {"kind": "light.key", "values": {"direction": [-0.5, -0.6, 0.62], "colour": [3, 2.8, 2.5]}}
+    "mat": {"kind": "material.plain", "values": {"colour": [0.4, 0.4, 0.4], "roughness": 0.8}},
+    "sun": {"kind": "light.key", "values": {"direction": [-0.5, -0.6, 0.62], "colour": [1.0, 0.93, 0.84], "strength": 2.5}}
   },
   "tracks": {"pulse": [{"at": 0, "value": 0}, {"at": 1, "value": 1, "ease": "smooth"}]},
   "shots": [
@@ -37,17 +37,17 @@ A scene file is one JSON object. Unknown keys are refused with file and line (`s
 - `film` (optional): `{distance, light, air, operators}` for custom Slang shaders and operators.
 - `objects` (required): list of visible objects.
 - `groups` (optional): list of `{name, members, scale}`.
-- `looks` (optional in schema, required to render): map of name to `{kind, surface, values}`.
+- `looks` (optional in schema, required for object materials): map of name to `{kind, surface, values}`.
 - `tracks` (optional): map of name to list of `{at, value, ease}`.
 - `shots` (required): ordered, non-overlapping list of `{name, from, to, shutter, camera}`.
 
 ## Object keys and `build.kind`
 
 Required: `name` (no dots), `class` (string), `size` (`[x, y, z]` in metres, all > 0), `at` (`[x, y, z]` in metres), `look` (key in `looks`).
-Optional: `yaw` (degrees around Z, default `0`), `size_reason` (string), `build` (default `solid`).
+Optional: `yaw` (degrees around Z, default `0`), `size_reason` (string), `build` (default `{"kind": "solid"}`, a box of `size`).
 
 Five `build.kind` values:
-- `"solid"`: one box of `size`. Optional `extra` (1-row attribute table) and `operators` (graph).
+- `"solid"` (default when `"build"` is omitted): one box of `size`. Optional `extra` (1-row attribute table) and `operators`.
 - `"pieces"`: many boxes in `table` (inline or external file), optional `operators`.
 - `"points"`: many points in `table`, optional `operators`.
 - `"plane"`: flat horizontal top face of the object's box (`z = at[2] + size[2] / 2`).

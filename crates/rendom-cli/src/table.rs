@@ -134,15 +134,15 @@ const FRAME_ARGS: &[Arg] = &[
         required: false,
         unit: "quality preset name",
         default: Quality::DEFAULT,
-        about: "Render quality preset (run `rendom guide list qualities`).",
+        about: "Render quality preset (half-size 540x960, 32 samples by default; run `rendom guide list qualities`).",
     },
     Arg {
         name: "--out",
         value: "FILE",
         required: false,
-        unit: "path (.png or .exr)",
-        default: "out/f_NNNNN.<ext>",
-        about: "Output image path; extension must match the quality format.",
+        unit: "path (.png)",
+        default: "out/f_NNNNN.png",
+        about: "Output image path; missing parent folders are created automatically. Extension must match the quality format.",
     },
     Arg {
         name: "--json",
@@ -199,6 +199,46 @@ const FRAME_ERRORS: &[ErrorDoc] = &[
         code: "clock.bad_time",
         failure: Failure::Refused,
         when: "The --at value is not a valid frame, number, or strike expression.",
+    },
+    ErrorDoc {
+        code: "look.unknown_kind",
+        failure: Failure::NotFound,
+        when: "A look names an unknown kind (see `rendom guide list materials`).",
+    },
+    ErrorDoc {
+        code: "look.unknown_value",
+        failure: Failure::NotFound,
+        when: "A look sets an unknown knob name.",
+    },
+    ErrorDoc {
+        code: "look.wrong_form",
+        failure: Failure::Refused,
+        when: "A look knob received the wrong number of floats (1 vs 3).",
+    },
+    ErrorDoc {
+        code: "look.outside_range",
+        failure: Failure::Refused,
+        when: "A look knob value lies outside its allowed range.",
+    },
+    ErrorDoc {
+        code: "look.surface",
+        failure: Failure::Refused,
+        when: "material.film is missing `surface`, or another kind sets `surface`.",
+    },
+    ErrorDoc {
+        code: "look.twice",
+        failure: Failure::Refused,
+        when: "Two looks share a single-instance kind (light.key, light.rim, light.sky, light.moon, air.fog, picture.finish).",
+    },
+    ErrorDoc {
+        code: "look.no_material",
+        failure: Failure::Refused,
+        when: "An object refers to a look whose kind does not start with `material.`.",
+    },
+    ErrorDoc {
+        code: "render.no_shader",
+        failure: Failure::NotFound,
+        when: "A film shader file named in the scene does not exist beside scene.json.",
     },
     ErrorDoc {
         code: "shader.compile",
@@ -259,6 +299,14 @@ const GUIDE_LIST_ARGS: &[Arg] = &[
         about: "What to list from code: commands, operators, materials, classes, qualities, or errors.",
     },
     Arg {
+        name: "[name]",
+        value: "",
+        required: false,
+        unit: "item name",
+        default: "all items (one line each)",
+        about: "Optional item name for detailed knobs or fields (for example `material.plain` or `tower`).",
+    },
+    Arg {
         name: "--json",
         value: "",
         required: false,
@@ -272,12 +320,17 @@ const GUIDE_LIST_ERRORS: &[ErrorDoc] = &[
     ErrorDoc {
         code: "cli.usage",
         failure: Failure::Usage,
-        when: "Unknown flag or more than one list kind argument.",
+        when: "Unknown flag or more than two positional arguments.",
     },
     ErrorDoc {
         code: "cli.unknown_list",
         failure: Failure::NotFound,
         when: "List kind does not exist; answer suggests the nearest list kinds.",
+    },
+    ErrorDoc {
+        code: "cli.unknown_item",
+        failure: Failure::NotFound,
+        when: "Requested item name does not exist in that list; answer suggests the nearest names.",
     },
 ];
 
@@ -318,13 +371,13 @@ const CORE_COMMANDS: &[Command] = &[
     Command {
         path: &["frame"],
         topic: "looking",
-        summary: "Render one checked frame from a scene and write a PNG or EXR file.",
+        summary: "Render one checked PNG frame from a scene file.",
         usage: "rendom frame --scene FILE --at 20f|1.5|box.hit+0.2 [--time FILE] [--quality NAME] [--out FILE]",
         args: FRAME_ARGS,
         example: Example {
-            command: "rendom frame --scene tests/fixtures/first/scene.json --at 22f --out out/first.png",
+            command: "rendom frame --scene scene.json --at 0f --out out/still.png",
             needs_gpu: true,
-            expect: "JSON envelope with ok=true, data.file, data.frame=22, data.size, data.passes, and data.check.verdict=\"pass\".",
+            expect: "JSON envelope with ok=true, data.file, data.frame=0, data.size=[540,960], data.passes, and data.check.verdict=\"pass\".",
         },
         errors: FRAME_ERRORS,
         next: "Inspect the rendered image at data.file, or render another moment with --at.",
@@ -350,8 +403,8 @@ const CORE_COMMANDS: &[Command] = &[
     Command {
         path: &["guide", "list"],
         topic: "start",
-        summary: "List live engine choices (commands, operators, materials, classes, qualities, errors).",
-        usage: "rendom guide list [kind] [--json]",
+        summary: "List live engine choices (one line each; pass a name for details).",
+        usage: "rendom guide list [kind] [name] [--json]",
         args: GUIDE_LIST_ARGS,
         example: Example {
             command: "rendom guide list operators --json",
