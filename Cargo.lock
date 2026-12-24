@@ -515,6 +515,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rendom-files"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+]
+
+[[package]]
 name = "rendom-gpu"
 version = "0.1.0"
 dependencies = [

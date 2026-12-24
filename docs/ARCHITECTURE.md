@@ -11,15 +11,16 @@ Dependencies point one way. `rendom-core/tests/borders.rs` compares this list wi
 ```text dependencies
 rendom-core:
 rendom-image:
-rendom-jobs:
-rendom-store:
+rendom-files:
+rendom-jobs: rendom-files
+rendom-store: rendom-files
 rendom-shader:
 rendom-shading: rendom-core
 rendom-gpu: rendom-shader
 rendom-graph: rendom-gpu rendom-shader
-rendom-output: rendom-image
+rendom-output: rendom-files rendom-image
 rendom-check: rendom-image rendom-output
-rendom-clock: rendom-core
+rendom-clock: rendom-core rendom-files
 rendom-cache: rendom-core
 rendom-motion: rendom-core rendom-gpu rendom-shader rendom-graph
 rendom-scene: rendom-core rendom-motion
@@ -35,6 +36,7 @@ rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-layout re
 | Crate | Owns | Does not own | Main public types | Error codes |
 |---|---|---|---|---|
 | `core` | shared words: names, time, camera, attributes, records of piece, point and hit, random numbers, digest, errors; the same in `slang/` | anything that acts | `Name`, `Tick`, `FilmTime`, `Table`, `PieceRest`, `PieceNow`, `Ray`, `Hit`, `Error` | `name.` `clock.` `attribute.` `digest.` |
+| `files` | moving a finished file onto its final name, patient with other programs | anything else | `replace` | - |
 | `motion` | operators: declaration, graph, processor version, Slang | ray structures, drawing | `Operator`, `Graph`, `Motion`, `pieces_at`, `card::Mover`, `copy_to_points` | `operator.` |
 | `scene` | objects, groups, shots, state at a time | relations, revisions, quality | `Scene`, `FrameState`, `state_at` | `scene.` |
 | `cache` | file format and reader of a bake | simulation | `Reader`, `Header` | `cache.` |
