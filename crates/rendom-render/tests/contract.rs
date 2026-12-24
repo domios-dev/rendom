@@ -21,6 +21,29 @@ fn quality_has_exactly_five_fields() {
     assert_eq!(Quality::named("best").unwrap_err().code, "quality.unknown");
 }
 
+/// The search of `docs/ARCHITECTURE.md`, section 3, point 5, taken from there.
+#[test]
+fn nobody_else_asks_which_quality_is_drawn() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let document = std::fs::read_to_string(format!("{root}/docs/ARCHITECTURE.md")).unwrap();
+    let start = document.find("git grep -nE").unwrap();
+    let command = document[start..].split('`').next().unwrap();
+    let words: Vec<&str> = command
+        .split(' ')
+        .map(|word| word.trim_matches('\''))
+        .collect();
+    let search = |words: &[&str]| {
+        let mut git = std::process::Command::new("git");
+        let output = git.args(words).current_dir(root).output().unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(search(&words[1..]), "");
+    // Without the exception it finds the one file, so it does look somewhere.
+    let all = search(&words[1..words.len() - 1]);
+    let one = |line: &str| line.starts_with("crates/rendom-render/src/quality.rs:");
+    assert!(!all.is_empty() && all.lines().all(one), "{all}");
+}
+
 #[test]
 fn a_quality_must_fit_the_shape_of_the_scene() {
     let (scene, _) = fixture();

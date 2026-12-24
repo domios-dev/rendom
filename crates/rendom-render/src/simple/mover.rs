@@ -1,37 +1,17 @@
-//! Moves pieces on the card: at rest, or by one `arrival`.
+//! The movers of `rendom-motion`, one for each object, behind the border of a frame.
 
-use crate::error::{of_card, refused};
+use crate::error::refused;
 use crate::parts::{Film, Group, Moment, Mover, Pieces, World};
 use crate::shaders::Shaders;
-use rendom_core::{Column, Error};
-use rendom_gpu::{Buffer, Kernel};
+use rendom_core::{Error, Tick};
+use rendom_gpu::Kernel;
 use rendom_graph::Graph as Passes;
-use rendom_motion::arrival::Arrival;
+use rendom_motion::card;
 
-/// The columns of the table that the operator reads, under their names in the shader.
-const COLUMNS: [&str; 4] = ["start_place", "spin", "lift", "arrive"];
-
-struct Simple {
+struct Object {
+    mover: card::Mover,
     kernel: Kernel,
     first: u32,
-    count: u32,
-    /// Parameters and columns of the arrival.
-    arrival: Option<(Arrival, Vec<Buffer>)>,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::NoUninit)]
-struct Rows {
-    first: u32,
-    count: u32,
-    tick: i32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::NoUninit)]
-struct Flight {
-    rows: Rows,
-    with: Arrival,
 }
 
 /// One mover for each object.
@@ -42,69 +22,46 @@ pub fn movers(
 ) -> Result<Vec<Box<dyn Mover>>, Error> {
     let groups = world.groups.iter();
     groups
-        .map(|group| Ok(Box::new(mover(shaders, group, film)?) as Box<dyn Mover>))
+        .map(|group| Ok(Box::new(object(shaders, group, film)?) as Box<dyn Mover>))
         .collect()
 }
 
-fn mover(shaders: &mut Shaders, group: &Group, film: Film) -> Result<Simple, Error> {
-    let arrival = match group.graph.nodes.as_slice() {
-        [] => None,
-        [node] if node.operator.as_str() == "arrival" => {
-            let columns = COLUMNS.iter().map(|name| {
-                // The scene has been checked: the columns are there and have their type.
-                let column = group.table.column(name).map_or(&[][..], Column::bytes);
-                shaders.gpu().upload(name, column).map_err(of_card)
-            });
-            let columns = columns.collect::<Result<_, _>>()?;
-            Some((Arrival::of(node, &film.time.strikes)?, columns))
-        }
-        nodes => {
-            return Err(refused(
-                "render.no_mover",
-                format!(
-                    "\"{}\" cannot be calculated on the card yet",
-                    nodes[nodes.len() - 1].name
-                ),
-                "use one arrival, or no operator",
-            ));
-        }
+fn object(shaders: &mut Shaders, group: &Group, film: Film) -> Result<Object, Error> {
+    let own = card::Film {
+        operators: &film.scene.film.operators,
+        folder: film.folder,
     };
-    let source = shaders.engine("move.slang");
-    let source = source.define("ARRIVAL", u32::from(arrival.is_some()));
-    Ok(Simple {
-        kernel: shaders.kernel(&source)?,
+    let mover = card::Mover::new(shaders.gpu(), &group.table, &group.graph, &own)?;
+    // No look can read such a value yet. Better no picture than one where it is missing.
+    if let Some(value) = mover.values().first() {
+        return Err(refused(
+            "render.not_there_yet",
+            format!(
+                "an operator writes \"{}\", which no look can read yet",
+                value.name
+            ),
+            "write place, turn or size only",
+        ));
+    }
+    Ok(Object {
+        kernel: shaders.kernel(mover.source())?,
+        mover,
         first: group.first,
-        count: group.table.rows() as u32,
-        arrival,
     })
 }
 
-impl Mover for Simple {
+impl Mover for Object {
     fn record(&self, passes: &mut Passes, pieces: Pieces, moment: &Moment) -> Result<(), Error> {
-        let rows = Rows {
+        let to = card::Joined {
+            rest: pieces.rest,
+            now: pieces.now,
+            rows: pieces.rows,
             first: self.first,
-            count: self.count,
-            tick: moment.tick,
+            values: &[],
         };
-        let with = self.arrival.as_ref();
-        let columns: Vec<_> = with
-            .iter()
-            .flat_map(|(_, columns)| columns)
-            .map(|column| passes.buffer(column))
-            .collect();
-        let pass = passes
-            .pass("move", &self.kernel)
-            .read("rest", pieces.rest)
-            .update("now", pieces.now);
-        let pass = match with {
-            None => pass.constants("params", &rows),
-            Some((with, _)) => pass.constants("params", &Flight { rows, with: *with }),
-        };
-        COLUMNS
-            .iter()
-            .zip(columns)
-            .fold(pass, |pass, (name, column)| pass.read(name, column))
-            .threads([self.count, 1, 1]);
-        Ok(())
+        let (strikes, tick) = (&moment.film.time.strikes, Tick(i64::from(moment.tick)));
+        let rows = 0..self.mover.rows();
+        self.mover
+            .pass(passes, &self.kernel, &to, strikes, tick, rows)
     }
 }

@@ -157,6 +157,35 @@ fn a_mistake_in_a_shader_names_file_and_line() {
 }
 
 #[test]
+fn a_missing_film_function_does_not_send_the_author_into_the_engine() {
+    let folder = copy("field.slang", "film_distance", "film_dist");
+    let out = folder.path().join("a.png");
+    let answer = frame(folder.path(), "22f", &out);
+    fails(&answer, 5, "shader.compile", &out);
+    let error = &answer.envelope["error"];
+    assert!(error["message"].as_str().unwrap().contains("film_distance"));
+    assert!(
+        error["next"].as_str().unwrap().contains("film.slang"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_surface_that_gives_no_number_ends_in_the_check() {
+    let folder = copy("grey_stone.slang", "0.35 * dark", "sqrt(-dark)");
+    let out = folder.path().join("a.png");
+    let answer = frame(folder.path(), "22f", &out);
+    fails(&answer, 6, "check.frame_nan_or_inf", &out);
+}
+
+#[test]
+fn a_mark_in_front_of_the_text_does_no_harm() {
+    let folder = copy("scene.json", "{", "\u{feff}{");
+    let answer = frame(folder.path(), "22f", &folder.path().join("a.png"));
+    assert_eq!(answer.code, 0, "{}", answer.envelope);
+}
+
+#[test]
 fn a_folder_that_cannot_be_written_is_an_error() {
     let folder = tempfile::tempdir().unwrap();
     std::fs::write(folder.path().join("file"), "in the way").unwrap();

@@ -68,7 +68,7 @@ impl Asked {
             time: time.map_or_else(|| scene.with_file_name("time.json"), PathBuf::from),
             scene,
             at: at.ok_or_else(|| usage("--at is missing".into()))?,
-            quality: quality.unwrap_or_else(|| "draft".into()),
+            quality: quality.unwrap_or_else(|| Quality::DEFAULT.into()),
             out: out.map(PathBuf::from),
         })
     }
@@ -186,7 +186,7 @@ fn shown(path: &Path) -> String {
 }
 
 fn text(path: &Path) -> Result<String, Error> {
-    std::fs::read_to_string(path).map_err(|error| {
+    let text = std::fs::read_to_string(path).map_err(|error| {
         let kind = match error.kind() {
             std::io::ErrorKind::NotFound => Failure::NotFound,
             _ => Failure::Engine,
@@ -198,7 +198,9 @@ fn text(path: &Path) -> Result<String, Error> {
             message,
             format!("correct the path; {USAGE}"),
         )
-    })
+    })?;
+    // Some Windows editors put this mark in front.
+    Ok(text.trim_start_matches('\u{feff}').to_owned())
 }
 
 /// `20f` is a frame; everything else is a time, which belongs to the first frame at or after it.

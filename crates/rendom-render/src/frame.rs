@@ -259,11 +259,6 @@ fn not_there_yet(film: Film, quality: &Quality) -> Vec<Error> {
     let own = &film.scene.film;
     missing(own.air.is_some(), "the film's own air", "remove film.air");
     missing(
-        !own.operators.is_empty(),
-        "operators of the film",
-        "remove film.operators",
-    );
-    missing(
         !quality.half_size.is_empty(),
         "passes at half size",
         "leave half_size empty",

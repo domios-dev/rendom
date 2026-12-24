@@ -13,7 +13,7 @@ rendom-core = { path = "../rendom-core" }
 rendom-gpu = { path = "../rendom-gpu" }
 rendom-graph = { path = "../rendom-graph" }
 rendom-image = { path = "../rendom-image" }
-rendom-motion = { path = "../rendom-motion" }
+rendom-motion = { path = "../rendom-motion", features = ["gpu"] }
 rendom-scene = { path = "../rendom-scene" }
 rendom-shader = { path = "../rendom-shader" }
 serde = { version = "1", features = ["derive"] }

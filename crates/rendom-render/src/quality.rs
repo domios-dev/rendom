@@ -37,6 +37,9 @@ pub struct Quality {
 }
 
 impl Quality {
+    /// The name to take when nobody gives one.
+    pub const DEFAULT: &str = "draft";
+
     /// The named settings of the command line: `draft`, `look` and `final`. The sample counts
     /// are first values, to be set by the tower proof.
     pub fn named(name: &str) -> Result<Self, Error> {

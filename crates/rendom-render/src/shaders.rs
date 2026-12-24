@@ -68,7 +68,18 @@ impl Shaders {
 
     /// Compiles and hands the shader to the driver.
     pub fn kernel(&mut self, source: &ShaderSource) -> Result<Kernel, Error> {
-        let shader = self.compiler.compile(source).map_err(of_card)?;
+        let shader = self.compiler.compile(source).map_err(|error| {
+            let mut error = of_card(error);
+            // The engine's own passes compile, so a mistake there is a film function that is
+            // missing or has another signature. The author must not repair the engine.
+            let place = error.place.as_ref();
+            if place.is_some_and(|place| place.file.starts_with(&ENGINE.replace('\\', "/"))) {
+                error.next = "write the film's function with its name and signature as they stand \
+                              in crates/rendom-core/slang/film.slang"
+                    .into();
+            }
+            error
+        })?;
         for path in &shader.files {
             let bytes = std::fs::read(path).map_err(|error| {
                 let message = format!("{} cannot be read: {error}", path.display());

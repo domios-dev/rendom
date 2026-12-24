@@ -384,6 +384,39 @@ fn film_functions_know_names_tracks_and_values() {
 }
 
 #[test]
+fn an_operator_of_the_film_moves_a_box() {
+    let film = Copy::new();
+    film.write(
+        "sink.slang",
+        "SinkOut sink(SinkIn my)\n{\n    return { my.place - float3(0, 0, my.depth) };\n}\n",
+    );
+    film.change(
+        "scene.json",
+        "\"field.slang\"}",
+        "\"field.slang\", \"operators\": [{\"name\": \"sink\", \"about\": \"down by depth metres\", \"file\": \"sink.slang\", \
+          \"reads\": [{\"name\": \"place\", \"kind\": \"vec3\"}], \"writes\": [{\"name\": \"place\", \"kind\": \"vec3\"}], \
+          \"parameters\": {\"depth\": \"number\"}}]}",
+    );
+    // The wall, because a solid object is also asked for on the processor, by `state_at`.
+    let text = std::fs::read_to_string(film.path("scene.json")).unwrap();
+    let last = text.rfind("\"operators\": [").unwrap();
+    let end = last + text[last..].find("}}]").unwrap() + 3;
+    let sink = r#""operators": [{"name": "down", "operator": "sink", "set": {"depth": 0.0}}]"#;
+    film.write("scene.json", &[&text[..last], sink, &text[end..]].concat());
+    let top = |drawn: &Drawn| {
+        let ids = drawn.frame.layer("ids").unwrap().image().pixels();
+        let own = Name::new("wall").unwrap().object_id().0;
+        let first = ids.as_u32().unwrap().chunks(2).position(|id| id[0] == own);
+        first.unwrap() / 270
+    };
+    let before = top(&film.draw(20).unwrap());
+    film.change("scene.json", "\"depth\": 0.0", "\"depth\": 0.4");
+    let after = top(&film.draw(20).unwrap());
+    // 0.4 m at 8 m under 34 degrees are 39 of 480 pixels.
+    assert!((35..43).contains(&(after - before)), "{before} {after}");
+}
+
+#[test]
 fn what_cannot_be_drawn_is_refused_and_not_left_out() {
     let refused = |from: &str, to: &str| {
         let film = Copy::new();
