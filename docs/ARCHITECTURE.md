@@ -85,7 +85,7 @@ rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-layout re
 
 ## 3. The five items of the council
 
-**1. Name and id.** `Name` is lower case with dots: `tower.hit`. Objects and groups share one set of names. `Name::object_id()` is calculated from the name alone, so adding or moving other objects changes no id; 0 is the background. Two names with one number are refused (`scene.id_twice`). Each piece carries `object` and its own `id` within the object.
+**1. Name and id.** `Name` is lower case with dots: `tower.hit`. Objects and groups share one set of names. The engine names the members of parts and repeats with one stroke, `west_tower/roof`, `tower/3`; a scene text may not hold such a name for an object or group (`scene.stroke_name`), an unfolded `Scene` may. In shaders the stroke is `_part_`: `OBJECT_TOWER_part_3`. `Name::object_id()` is calculated from the name alone, so adding or moving other objects changes no id; 0 is the background. Two names with one number are refused (`scene.id_twice`). Each piece carries `object` and its own `id` within the object.
 
 **2. Size.** `Object` has `size`, `class` and `size_reason`; `Group` has `scale`. They are carried here and judged only in `rendom-layout`.
 

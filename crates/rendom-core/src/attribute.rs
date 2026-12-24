@@ -228,6 +228,13 @@ impl Table {
                     "give every attribute one value for each element",
                 ));
             }
+            if name.is_member() {
+                errors.push(refused(
+                    "attribute.name",
+                    format!("the attribute \"{name}\" has a stroke in its name"),
+                    "strokes are for members of parts and repeats; write an underscore",
+                ));
+            }
             if name.as_str() == "object" || moving.iter().any(|(n, _)| *n == name.as_str()) {
                 errors.push(refused(
                     "attribute.reserved",

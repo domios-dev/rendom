@@ -50,6 +50,10 @@ fn a_table_is_packed_and_mistakes_are_all_named() {
         ["attribute.reserved"]
     );
     assert_eq!(
+        codes(good().with("wear/3", Column::F32(vec![0.0; 2]))),
+        ["attribute.name"]
+    );
+    assert_eq!(
         codes(good().with("film_wear", Column::F32(vec![f32::NAN, 0.0]))),
         ["attribute.not_a_number"]
     );

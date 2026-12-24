@@ -449,6 +449,9 @@ fn mistakes_in_a_graph_are_named() {
     all.push(own.clone());
     let twice = Graph::default().check(&all, &table);
     assert_eq!(twice[0].code, "operator.twice");
+    let mut stroke = own.clone();
+    stroke.name = rendom_core::Name::new("tower/sway").unwrap();
+    assert!(stroke.check().iter().any(|e| e.code == "operator.name"));
     own.reads[0].name = rendom_core::Name::new("at").unwrap();
     assert!(own.check().iter().any(|e| e.code == "operator.name_twice"));
     // The same mistakes are errors, not crashes, for those who skip the check.

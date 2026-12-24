@@ -256,6 +256,22 @@ fn dots_are_refused_in_object_and_group_names_but_allowed_in_strikes() {
     assert!(err.place.is_some());
     assert!(err.next.contains("tower_stones"), "{}", err.next);
 
+    // A stroke is for the members that the engine makes of parts and repeats. In a text it is refused,
+    // for objects and groups together; in an unfolded scene it is good.
+    let stroke = fixture_text("scene.json")
+        .replace("\"name\": \"stones\"", "\"name\": \"stones/a\"")
+        .replace("\"wall\"", "\"wall/3\"")
+        .replace("\"class\": \"wall/3\"", "\"class\": \"wall\"");
+    let err = Scene::read("scene.json", &stroke).unwrap_err();
+    assert_eq!((err.code.as_str(), err.more.len()), ("scene.stroke_name", 1), "{err:?}");
+    assert!(err.place.is_some() && err.next.contains("wall_3"), "{}", err.next);
+    let (mut unfolded, _) = fixture();
+    let member = Name::new("wall/3").unwrap();
+    let wall = unfolded.objects.iter_mut().find(|o| o.name.as_str() == "wall").unwrap();
+    wall.name = member.clone();
+    unfolded.groups[0].members[2] = member;
+    assert_eq!(unfolded.check(), []);
+
     // Strikes with dots (e.g. "box.hit") remain valid.
     let (scene, time) = fixture();
     assert!(scene.check().is_empty());

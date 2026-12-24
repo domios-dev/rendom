@@ -232,6 +232,16 @@ impl Operator {
             list.iter().any(|(name, _)| *name == port.name.as_str())
         };
         let mut errors = Vec::new();
+        let ports = self.reads.iter().chain(&self.writes).map(|port| &port.name);
+        for name in ports.chain(self.parameters.keys()).chain([&self.name]) {
+            if name.is_member() {
+                errors.push(refused(
+                    "operator.name",
+                    format!("\"{name}\" of \"{}\" has a stroke in its name", self.name),
+                    "strokes are for members of parts and repeats; write an underscore",
+                ));
+            }
+        }
         for port in &self.writes {
             let moving = known(PIECE_MOVING, port) || known(POINT_MOVING, port);
             if !moving && (known(PIECE_STATIC, port) || known(POINT_STATIC, port)) {
