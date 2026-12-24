@@ -489,6 +489,8 @@ dependencies = [
  "rendom-gpu",
  "rendom-shader",
  "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

@@ -112,7 +112,9 @@ pub fn line_mark(line: u32, file: &str) -> String {
 /// A compiled shader, ready to be made into a kernel by `rendom-gpu`.
 #[derive(Clone, Debug)]
 pub struct Shader {
+    /// File and entry point, for people.
     pub name: String,
+    pub entry: String,
     pub spirv: Arc<[u32]>,
     pub layout: Layout,
     /// SHA-256 of the SPIR-V.
@@ -122,8 +124,6 @@ pub struct Shader {
     pub warnings: Vec<Diagnostic>,
     pub from_cache: bool,
     pub time: Duration,
-    /// Files and hashes, the ones looked for in vain included.
-    pub(crate) seen: Vec<(String, Option<String>)>,
 }
 
 /// Compiles Slang to SPIR-V, with a cache on disk.
@@ -175,6 +175,9 @@ impl Compiler {
 
     fn load(&self, s: &ShaderSource, path: &str) -> Option<Arc<[u8]>> {
         let bytes = |t: &Arc<str>| Arc::from(t.as_bytes());
+        if let Some(t) = s.text.as_ref().filter(|_| path == s.path) {
+            return Some(bytes(t));
+        }
         if let Some(t) = self.library.get(path) {
             return Some(bytes(t));
         }
@@ -224,46 +227,37 @@ impl Compiler {
 
     /// Compiles, or takes the result from the cache.
     pub fn compile(&self, s: &ShaderSource) -> Result<Shader> {
+        self.attempt(s).1
+    }
+
+    /// Also tells which files were looked at, whatever came of it.
+    pub(crate) fn attempt(&self, s: &ShaderSource) -> (Seen, Result<Shader>) {
+        let mut seen: Seen = vec![];
+        let r = self.build(s, &mut seen);
+        (seen, r)
+    }
+
+    fn build(&self, s: &ShaderSource, seen: &mut Seen) -> Result<Shader> {
         let start = Instant::now();
         let mut known: HashMap<String, Option<Arc<[u8]>>> = HashMap::new();
         let mut read = |path: &str| -> Option<Arc<[u8]>> {
             let path = clean(path);
-            if path == s.path
-                && let Some(t) = &s.text
-            {
-                return Some(Arc::from(t.as_bytes()));
-            }
             known
                 .entry(path.clone())
                 .or_insert_with(|| self.load(s, &path))
                 .clone()
         };
-        let digest = |b: Arc<[u8]>| cache::hash([&b[..]]);
-        let files = |seen: &[(String, Option<String>)]| {
-            seen.iter()
-                .filter(|(p, h)| h.is_some() && Path::new(p).is_file())
-                .map(|(p, _)| p.into())
-                .collect()
-        };
-
         let request = self.request(s);
         if let Some(dir) = &self.cache
             && let Some((v, spirv)) = cache::find(dir, &request, |p| read(p).map(digest))
         {
-            return Ok(Shader {
-                name: s.name(),
-                spirv: spirv.into(),
-                layout: v.layout,
-                hash: v.spirv,
-                files: files(&v.files),
-                warnings: v.warnings,
-                from_cache: true,
-                time: start.elapsed(),
-                seen: v.files,
-            });
+            seen.clone_from(&v.files);
+            return Ok(Shader::new(s, spirv, v, true, start));
         }
 
-        let main = read(&s.path).ok_or_else(|| {
+        let main = read(&s.path);
+        seen.push((s.path.clone(), main.clone().map(digest)));
+        let main = main.ok_or_else(|| {
             Error::new(
                 "SHADER_FILE_MISSING",
                 format!("The shader file {} cannot be read", s.path),
@@ -271,8 +265,6 @@ impl Compiler {
             )
         })?;
         let text = String::from_utf8_lossy(&main);
-        let mut seen: Vec<(String, Option<String>)> =
-            vec![(s.path.clone(), Some(digest(main.clone())))];
         let mut dirs: Vec<String> = s.dirs.iter().chain(&self.dirs).cloned().collect();
         dirs.push(LIBRARY.into());
         let input = Input {
@@ -303,20 +295,20 @@ impl Compiler {
         let layout = Layout::read(&out.reflection, &s.entry, &s.path)?;
         let bytes: Vec<u8> = out.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
         // Slang remarks that ray queries raise the profile; nobody can do anything about it
-        let mut warnings: Vec<_> = diagnostics
+        let warnings = diagnostics
             .into_iter()
             .filter(|d| d.code != "E41012")
             .collect();
         let mut version = Version {
-            files: seen,
+            files: seen.clone(),
             spirv: cache::hash([&bytes[..]]),
             layout,
-            warnings: warnings.clone(),
+            warnings,
         };
         if let Some(dir) = &self.cache
             && let Err(e) = cache::store(dir, &request, &version, &bytes)
         {
-            warnings.push(Diagnostic {
+            version.warnings.push(Diagnostic {
                 code: "CACHE".into(),
                 severity: "warning".into(),
                 message: format!(
@@ -326,30 +318,46 @@ impl Compiler {
                 place: None,
             });
         }
-        version.warnings = warnings;
-        Ok(Shader {
+        Ok(Shader::new(s, out.spirv, version, false, start))
+    }
+
+    /// Would a compile now see other text than before?
+    pub(crate) fn differs(&self, s: &ShaderSource, seen: &Seen) -> bool {
+        seen.iter().any(|(p, h)| self.load(s, p).map(digest) != *h)
+    }
+}
+
+/// Files and the hashes of their text, the ones looked for in vain included.
+pub(crate) type Seen = Vec<(String, Option<String>)>;
+
+fn digest(b: Arc<[u8]>) -> String {
+    cache::hash([&b[..]])
+}
+
+impl Shader {
+    fn new(
+        s: &ShaderSource,
+        spirv: Vec<u32>,
+        v: Version,
+        from_cache: bool,
+        start: Instant,
+    ) -> Shader {
+        Shader {
             name: s.name(),
-            spirv: out.spirv.into(),
-            layout: version.layout,
-            hash: version.spirv,
-            files: files(&version.files),
-            warnings: version.warnings,
-            from_cache: false,
+            entry: s.entry.clone(),
+            spirv: spirv.into(),
+            layout: v.layout,
+            hash: v.spirv,
+            files: v
+                .files
+                .iter()
+                .filter(|(p, h)| h.is_some() && Path::new(p).is_file())
+                .map(|(p, _)| p.into())
+                .collect(),
+            warnings: v.warnings,
+            from_cache,
             time: start.elapsed(),
-            seen: version.files,
-        })
-    }
-
-    /// Would a compile now see other text than the one `shader` was made of?
-    pub fn is_stale(&self, s: &ShaderSource, shader: &Shader) -> bool {
-        self.differs(s, &shader.seen)
-    }
-
-    fn differs(&self, s: &ShaderSource, seen: &[(String, Option<String>)]) -> bool {
-        seen.iter().any(|(p, h)| {
-            !(s.text.is_some() && *p == s.path)
-                && self.load(s, p).map(|b| cache::hash([&b[..]])) != *h
-        })
+        }
     }
 }
 

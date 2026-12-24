@@ -87,6 +87,8 @@ pub struct Frame {
 }
 
 struct Record {
+    /// Why this frame has no picture.
+    failed: Option<Error>,
     report: Report,
     start: Instant,
     ticks: Option<(u64, u64)>,
@@ -162,6 +164,13 @@ impl Runner {
         self.pace = p;
     }
 
+    /// Room on the card that temporary things share.
+    pub fn temporary_bytes(&self) -> u64 {
+        let buffers: u64 = self.buffers.iter().map(|b| b.0.size()).sum();
+        let images: u64 = self.images.iter().map(|i| i.0.desc().bytes()).sum();
+        buffers + images
+    }
+
     /// Draws a frame and waits for it.
     pub fn run(&mut self, g: Graph) -> Result<Finished> {
         let f = self.start(g)?;
@@ -220,6 +229,7 @@ impl Runner {
             slots.push(i);
         }
         let record = Arc::new(Mutex::new(Record {
+            failed: None,
             report,
             start,
             ticks: None,
@@ -266,7 +276,17 @@ impl Runner {
 
     /// Waits for a frame. An error means there is no picture: a lost device, a broken rule, a copy that never arrived.
     pub fn finish(&mut self, f: Frame) -> Result<Finished> {
-        while lock(&f.record).left > 0 {
+        loop {
+            let (left, failed) = {
+                let r = lock(&f.record);
+                (r.left, r.failed.clone())
+            };
+            if let Some(e) = failed {
+                return Err(e);
+            }
+            if left == 0 {
+                break;
+            }
             self.settle()?;
         }
         self.gpu.check()?;
@@ -312,7 +332,9 @@ impl Runner {
         let Some(f) = self.flying.pop_front() else {
             return Ok(());
         };
-        let ticks = self.gpu.wait(&f.submission, &f.what)?;
+        let ticks = self.gpu.wait(&f.submission, &f.what).inspect_err(|e| {
+            lock(&f.record).failed = Some(e.clone());
+        })?;
         let ms = |a: u64, b: u64| b.saturating_sub(a) as f64 * self.gpu.tick_ms();
         let (first, last) = (ticks[0], ticks[ticks.len() - 1]);
         let r = &mut *lock(&f.record);
@@ -412,29 +434,38 @@ impl Runner {
         );
 
         for (i, p) in g.passes.iter().enumerate().filter(|(i, _)| live[*i]) {
-            for (id, _) in &p.uses {
-                let at = id.index as usize;
-                if span[at].is_some_and(|s| s.0 == i) {
-                    match &g.resources[at] {
-                        Resource::TempBuffer { name, size } => {
-                            real[at] =
-                                Real::Buffer(self.temp_buffer(&mut free_buffers, name, *size)?)
-                        }
-                        Resource::TempImage { name, desc } => {
-                            real[at] =
-                                Real::Image(self.temp_image(&mut free_images, name, *desc)?)
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            self.pass(g, i, &real, record, list).map_err(|e| {
+            // an error of the card itself has no line; everything else belongs to the pass
+            let here = |e: Error| {
                 if e.code == "GPU_DEVICE_LOST" {
                     e
                 } else {
                     e.at(p.place)
                 }
-            })?;
+            };
+            for (id, _) in &p.uses {
+                let at = id.index as usize;
+                if span[at].is_some_and(|s| s.0 == i) {
+                    match &g.resources[at] {
+                        Resource::TempBuffer { name, size } => {
+                            real[at] = Real::Buffer(
+                                self.temp_buffer(&mut free_buffers, name, *size)
+                                    .map_err(here)?,
+                            )
+                        }
+                        Resource::TempImage { name, desc } => {
+                            real[at] = Real::Image(
+                                self.temp_image(&mut free_images, name, *desc)
+                                    .map_err(here)?,
+                            )
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if self.gpu.has_validation() {
+                self.spoil(g, i, &span, &real, list)?;
+            }
+            self.pass(g, i, &real, record, list).map_err(here)?;
             for (id, _) in &p.uses {
                 let at = id.index as usize;
                 if g.resources[at].is_temporary() && span[at].is_some_and(|s| s.1 == i) {
@@ -488,6 +519,31 @@ impl Runner {
         Ok(i)
     }
 
+    /// Under validation, temporary things start as not-a-number: a pass that says `write` but leaves pixels out shows
+    /// up at once, instead of now and then showing what another pass left there.
+    fn spoil(
+        &mut self,
+        g: &Graph,
+        pass: usize,
+        span: &[Option<(usize, usize)>],
+        real: &[Real],
+        list: &mut List,
+    ) -> Result<()> {
+        for (id, _) in &g.passes[pass].uses {
+            let at = id.index as usize;
+            if !g.resources[at].is_temporary() || span[at].is_none_or(|s| s.0 != pass) {
+                continue;
+            }
+            let c = list.open(&self.gpu)?;
+            match &real[at] {
+                Real::Buffer(b) => c.fill(b, f32::NAN.to_bits()),
+                Real::Image(i) => c.clear(i, [f32::NAN; 4]),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Puts one pass into the lists, cut where the target is reached.
     fn pass(
         &mut self,
@@ -532,13 +588,7 @@ impl Runner {
                 self.send(list, record)?;
                 continue;
             }
-            if list.commands.is_none() {
-                let mut c = self.gpu.commands()?;
-                let r = c.stamp();
-                list.commands = Some(c);
-                r?;
-            }
-            let c = list.commands.as_mut().unwrap();
+            let c = list.open(&self.gpu)?;
             match &p.work {
                 Work::Dispatch {
                     kernel,
@@ -698,6 +748,16 @@ struct List {
     commands: Option<Commands>,
     parts: Vec<Part>,
     planned: f64,
+}
+
+impl List {
+    fn open(&mut self, gpu: &Device) -> Result<&mut Commands> {
+        if self.commands.is_none() {
+            let c = self.commands.insert(gpu.commands()?);
+            c.stamp()?;
+        }
+        Ok(self.commands.as_mut().expect("just opened"))
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

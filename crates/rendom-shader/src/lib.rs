@@ -20,11 +20,13 @@ mod compiler;
 mod error;
 mod layout;
 mod slang;
+mod watch;
 
 pub use cache::write_atomic;
 pub use compiler::{Compiler, Optimize, Shader, ShaderSource, line_mark};
 pub use error::{Diagnostic, Error, Place, Result};
 pub use layout::{Layout, Param, ParamKind};
+pub use watch::Watched;
 
 use std::path::PathBuf;
 
