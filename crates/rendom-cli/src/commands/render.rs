@@ -88,6 +88,14 @@ const RENDER_ARGS: &[Arg] = &[
         about: "GPU pacing mode: full speed or gentle to keep the desktop responsive.",
     },
     Arg {
+        name: "--memory",
+        value: "WHAT",
+        required: false,
+        unit: "on or off",
+        default: "on",
+        about: "Keep the light of resting things on the card between frames of a shot with a still camera (about 1 GB at final quality). Every frame is the same with it and without it; off only takes longer.",
+    },
+    Arg {
         name: "--order",
         value: "ORDER",
         required: false,
@@ -181,7 +189,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["render", Quality::NAMES[0]],
         topic: "rendering",
         summary: "Render or resume a draft-quality frame sequence through the crash-safe job queue.",
-        usage: "rendom render draft --scene FILE [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        usage: "rendom render draft --scene FILE [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
             command: "rendom render draft --scene scene.json --range 0f..2f --out out/draft",
@@ -197,7 +205,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["render", Quality::NAMES[1]],
         topic: "rendering",
         summary: "Render or resume a look-quality frame sequence through the crash-safe job queue.",
-        usage: "rendom render look --scene FILE [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        usage: "rendom render look --scene FILE [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
             command: "rendom render look --scene scene.json --range 0f..1f --out out/look",
@@ -213,7 +221,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["render", Quality::NAMES[2]],
         topic: "rendering",
         summary: "Render or resume a final-quality frame sequence through the crash-safe job queue.",
-        usage: "rendom render final --scene FILE [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        usage: "rendom render final --scene FILE [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
             command: "rendom render final --scene scene.json --range 0f..2f --out out/final",
@@ -246,6 +254,7 @@ struct Asked {
     mode: JobMode,
     order: FrameOrder,
     max_attempts: u32,
+    memory: bool,
     dry_run: bool,
 }
 
@@ -259,6 +268,7 @@ impl Asked {
         let mut mode_str: Option<String> = None;
         let mut order_str: Option<String> = None;
         let mut max_attempts_str: Option<String> = None;
+        let mut memory: Option<String> = None;
         let mut dry_run = false;
 
         let mut iter = words.iter();
@@ -280,6 +290,7 @@ impl Asked {
                 "--mode" => &mut mode_str,
                 "--order" => &mut order_str,
                 "--max-attempts" => &mut max_attempts_str,
+                "--memory" => &mut memory,
                 _ => return Err(usage_error(format!("unknown flag \"{word}\""), usage)),
             };
             let value = iter
@@ -334,7 +345,19 @@ impl Asked {
                 })?,
         };
 
+        let memory = match memory.as_deref() {
+            None | Some("on") => true,
+            Some("off") => false,
+            Some(other) => {
+                return Err(usage_error(
+                    format!("unknown --memory \"{other}\" (expected on or off)"),
+                    usage,
+                ));
+            }
+        };
+
         Ok(Self {
+            memory,
             scene,
             time: time.map(PathBuf::from),
             range,
@@ -433,6 +456,9 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         folder,
     };
     let mut renderer = Renderer::new(&gpu, film, &quality)?;
+    if !asked.memory {
+        renderer.remember(0);
+    }
     let shaders = renderer.shaders().to_vec();
     log("shader", format!("compiled from {} files", shaders.len()));
 
@@ -533,6 +559,8 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
     let mut drawn_by_this_worker: u64 = 0;
     let mut late_ignored: u64 = 0;
     let mut total_gpu_ms: f64 = 0.0;
+    // frames that read something from the memory, the samples they read, and the most bytes it took
+    let mut remembered: (u64, u64, u64) = (0, 0, 0);
     let mut pass_totals: BTreeMap<String, (f64, u64)> = BTreeMap::new();
     let mut first_gpu_start: Option<Instant> = None;
     let mut last_gpu_finish: Option<Instant> = None;
@@ -611,6 +639,9 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
                 Ok(drawn) => {
                     last_gpu_finish = Some(Instant::now());
                     total_gpu_ms += drawn.report.gpu_ms;
+                    remembered.0 += u64::from(drawn.remembered.read > 0);
+                    remembered.1 += u64::from(drawn.remembered.read);
+                    remembered.2 = remembered.2.max(drawn.remembered.bytes);
                     for p in &drawn.report.passes {
                         let entry = pass_totals.entry(p.name.clone()).or_insert((0.0, 0));
                         entry.0 += p.ms;
@@ -870,6 +901,7 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         "late_results_ignored": late_ignored,
         "plan": plan_json(&plan),
         "progress": progress_json(&progress),
+        "remembered": {"frames": remembered.0, "samples": remembered.1, "bytes": remembered.2},
         "gpu_ms": total_gpu_ms,
         "gpu_idle_ms": gpu_idle_ms,
         "loop_wall_ms": loop_wall_ms,
@@ -1162,6 +1194,9 @@ fn resume_command_line(
     }
     if asked.mode == JobMode::Gentle {
         parts.push("--mode gentle".to_owned());
+    }
+    if !asked.memory {
+        parts.push("--memory off".to_owned());
     }
     parts.join(" ")
 }
