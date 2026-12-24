@@ -184,6 +184,10 @@ pub struct LayoutObject {
     /// Horizontal placement in screen points at one time, solved after the camera.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen: Option<ScreenSpec>,
+    /// Metres `[to the right, to the back]` away from the place that the other keys give: one of a
+    /// ring is the middle of the ring plus this. It fixes no direction by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aside: Option<[f64; 2]>,
     /// Turn around Z in degrees, counterclockwise seen from above.
     #[serde(default)]
     pub yaw: f32,

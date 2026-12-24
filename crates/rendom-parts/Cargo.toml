@@ -1,0 +1,20 @@
+[package]
+name = "rendom-parts"
+description = "Parts and repeats, unfolded into plain objects and groups before the solver runs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+rendom-core = { path = "../rendom-core" }
+rendom-layout = { path = "../rendom-layout" }
+rendom-scene = { path = "../rendom-scene" }
+serde_json = "1"
+
+[dev-dependencies]
+rendom-gpu = { path = "../rendom-gpu" }
+rendom-render = { path = "../rendom-render" }
+rendom-store = { path = "../rendom-store" }
+tempfile = "3"
