@@ -153,7 +153,9 @@ fn eight_processes_with_fifty_changes_each_and_a_reader_that_follows() {
     let mut seen = Vec::new();
     let mut rev = base;
     let mut answers = 0;
+    let start = std::time::Instant::now();
     while rev < base + 400 {
+        assert!(start.elapsed().as_secs() < 60, "a writer has given up at revision {rev}");
         let news = store.changes_since(rev).unwrap();
         assert_eq!(news.since, rev);
         rev = news.rev;
