@@ -19,7 +19,9 @@ pub const HIT_BYTES: u64 = size_of::<Hit>() as u64;
 /// Bytes of a [`PieceNow`] on the card.
 pub const PIECE_BYTES: u64 = size_of::<PieceNow>() as u64;
 /// A box for [`Moment::field`] when nobody knows where the field ends. Slower than a true one.
-pub const EVERYWHERE: [Vec3; 2] = [[-1e5; 3], [1e5; 3]];
+pub const EVERYWHERE: &[[Vec3; 2]] = &[[[-1e5; 3], [1e5; 3]]];
+/// The most boxes of a field.
+const MOST_BOXES: usize = 64;
 /// The buffer a film's field may read, by the module `names` of the renderer.
 pub(crate) const VALUES: &str = "film_values";
 /// The length of a row of shadow rays: the card takes at most 65,535 groups in one direction.
@@ -27,18 +29,28 @@ const SHADOW_ROW: u32 = 4096;
 
 /// The time of one sample.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Moment {
+pub struct Moment<'a> {
     /// From `sample_tick`.
     pub tick: Tick,
     /// Number of the frame.
     pub frame: u32,
-    /// Two corners of a box, along the world's axes, that holds the whole field at this moment.
-    /// What sticks out of it is cut off.
-    pub field: [Vec3; 2],
+    /// Boxes along the world's axes, each by its lowest and highest corner, that together hold
+    /// the field at this moment: best one for each of its objects. What sticks out is cut off.
+    pub field: &'a [[Vec3; 2]],
     /// Size of a pixel one metre in front of the camera: `Camera::pixel_size(1.0, height)`. It
-    /// decides how far away stones still carry their relief. 0: everywhere, which is slow.
+    /// decides how far away stones still carry their relief, and how exactly the field is met.
+    /// 0: relief everywhere and the greatest exactness, which is slow.
     pub pixel: f32,
     /// The buffer `film_values`, if the field asks for one.
+    pub values: Option<BufferId>,
+}
+
+/// A [`Moment`] without its boxes.
+#[derive(Clone, Copy)]
+pub(crate) struct At {
+    pub tick: i32,
+    pub frame: u32,
+    pub pixel: f32,
     pub values: Option<BufferId>,
 }
 
@@ -70,6 +82,8 @@ pub struct Counts {
     pub carved: u64,
     /// Those of them that had no steps left.
     pub carved_ran_out: u64,
+    /// How often the film's field was asked for a distance by marching rays.
+    pub field_asked: u64,
 }
 
 impl Counts {
@@ -102,10 +116,10 @@ struct WorldParams {
     size: [u32; 2],
     tick: i32,
     frame: u32,
-    field_low: Vec3,
     steps: u32,
-    field_high: Vec3,
     planes: u32,
+    boxes: u32,
+    unused: u32,
     has_flying: u32,
     has_landed: u32,
     rays: u32,
@@ -181,7 +195,9 @@ pub struct Now {
     flying_ranges: Vec<Range>,
     version: u32,
     steps: u32,
-    pub(crate) moment: Option<Moment>,
+    pub(crate) moment: Option<At>,
+    boxes: BufferId,
+    box_count: u32,
     read: Option<[Readback; 2]>,
 }
 
@@ -492,7 +508,7 @@ impl Geometry {
             }
             g.fill(stamp, l.version);
         }
-        let counts = g.temp_buffer("ray counts", 48);
+        let counts = g.temp_buffer("ray counts", 64);
         g.fill(counts, 0);
         Ok(Now {
             kernels,
@@ -513,6 +529,8 @@ impl Geometry {
             version: l.version,
             steps: self.steps,
             moment: None,
+            boxes: counts,
+            box_count: 0,
             read: None,
         })
     }
@@ -550,6 +568,7 @@ impl Geometry {
             refused: words[3],
             carved: words[4],
             carved_ran_out: words[5],
+            field_asked: words[6],
         })
     }
 }
@@ -627,19 +646,28 @@ impl Now {
                 "Give the buffer of PieceNow that the operators wrote.",
             );
         }
-        if i32::try_from(moment.tick.0).is_err() {
+        let Ok(tick) = i32::try_from(moment.tick.0) else {
             return refused(
                 "geometry.tick",
                 format!("tick {} is more than twelve hours away", moment.tick.0),
                 "Give the tick from sample_tick.",
             );
-        }
-        let [low, high] = moment.field;
-        if !(0..3).all(|i| low[i] <= high[i] && low[i].is_finite() && high[i].is_finite()) {
+        };
+        let good = |[low, high]: &[Vec3; 2]| {
+            (0..3).all(|i| low[i] <= high[i] && low[i].is_finite() && high[i].is_finite())
+        };
+        if let Some([low, high]) = moment.field.iter().find(|b| !good(b)) {
             return refused(
                 "geometry.field_box",
                 format!("{low:?} to {high:?} is no box for the field"),
                 "Give the lowest corner first, or EVERYWHERE.",
+            );
+        }
+        if moment.field.len() > MOST_BOXES {
+            return refused(
+                "geometry.field_box",
+                format!("{} boxes for the field", moment.field.len()),
+                "Give at most 64: put neighbours into one.",
             );
         }
         if !(moment.pixel >= 0.0 && moment.pixel.is_finite()) {
@@ -659,7 +687,23 @@ impl Now {
             build.add(g, self.graph_rest, places, self.flying);
         }
         self.now = places;
-        self.moment = Some(moment);
+        let pad = |[low, high]: &[Vec3; 2]| {
+            [
+                [low[0], low[1], low[2], 0.0],
+                [high[0], high[1], high[2], 0.0],
+            ]
+        };
+        let mut boxes: Vec<[[f32; 4]; 2]> = moment.field.iter().map(pad).collect();
+        boxes.resize(boxes.len().max(1), [[0.0; 4]; 2]);
+        self.box_count = moment.field.len() as u32;
+        self.boxes = g.temp_buffer("boxes of the field", size_of_val(&boxes[..]) as u64);
+        g.upload(self.boxes, &boxes);
+        self.moment = Some(At {
+            tick,
+            frame: moment.frame,
+            pixel: moment.pixel,
+            values: moment.values,
+        });
         Ok(())
     }
 
@@ -699,12 +743,12 @@ impl Now {
         let now = self.now.unwrap_or_else(|| g.buffer(&self.unused_now));
         let params = WorldParams {
             size,
-            tick: moment.tick.0 as i32,
+            tick: moment.tick,
             frame: moment.frame,
-            field_low: moment.field[0],
             steps: self.steps,
-            field_high: moment.field[1],
             planes: self.plane_count,
+            boxes: self.box_count,
+            unused: 0,
             has_flying: u32::from(!self.flying_ranges.is_empty()),
             has_landed: u32::from(!self.landed_ranges.is_empty()),
             rays: count,
@@ -714,6 +758,12 @@ impl Now {
         let pass = match moment.values {
             Some(values) if kernel.layout().param(VALUES).is_some() => pass.read(VALUES, values),
             _ => pass,
+        };
+        // shaders of a film without a field do not ask for them
+        let pass = if kernel.layout().param("boxes").is_some() {
+            pass.read("boxes", self.boxes)
+        } else {
+            pass
         };
         pass.constants("params", &params)
             .read("flying", self.flying)

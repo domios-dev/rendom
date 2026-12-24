@@ -12,7 +12,7 @@ bool isFree(Ray ray, inout Carving carving, inout bool marched, inout bool ran_o
     }
     if (nearestPieces(ray, true, carving).row != NO_PIECE) return false;
 #if FIELD
-    Marched m = march(ray, ray.farthest);
+    Marched m = march(ray, ray.farthest, 0.25);
     marched = m.started;
     ran_out = m.ran_out;
     return !m.hit;
@@ -37,6 +37,9 @@ void main(uint3 id : SV_DispatchThreadID)
     count(COUNT_MARCHED, marched);
     count(COUNT_RAN_OUT, ran_out);
     count(COUNT_REFUSED, kind == 2);
+#if FIELD
+    countUp(COUNT_ASKED, WaveActiveSum(field_asked));
+#endif
     count(COUNT_CARVED, carving.any);
     count(COUNT_CARVED_OUT, carving.ran_out);
 }

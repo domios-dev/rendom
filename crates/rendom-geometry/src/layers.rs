@@ -152,7 +152,7 @@ impl Now {
             now: Eye::new(&view.camera, aspect),
             next: Eye::new(&view.next_camera, aspect),
             size: view.size,
-            tick: moment.tick.0 as i32,
+            tick: moment.tick,
             frame: moment.frame,
             next_tick: view.next_tick.0 as i32,
             landed_ranges: self.landed_ranges.len() as u32,

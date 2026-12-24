@@ -17,15 +17,24 @@ struct PlaneRest
     uint unused;
 };
 
+// A part of the field lies in it.
+struct FieldBox
+{
+    float3 low;
+    float unused;
+    float3 high;
+    float unused2;
+};
+
 struct WorldParams
 {
     uint2 size;          // rays in a row, rows
     int tick;
     uint frame;
-    float3 field_low;    // the box the field lies in
     uint steps;          // most steps of a march
-    float3 field_high;
     uint planes;
+    uint boxes;          // of the field
+    uint unused;
     uint has_flying;
     uint has_landed;
     uint rays;
@@ -41,14 +50,18 @@ StructuredBuffer<float> depths;      // of the relief of each object, 0: plain b
 StructuredBuffer<Stone> stones;
 StructuredBuffer<PlaneRest> planes;
 StructuredBuffer<Ray> rays;
+StructuredBuffer<FieldBox> boxes;
 RWStructuredBuffer<uint> counts;     // two words for each number, the low one first
 
 static const uint COUNT_RAYS = 0, COUNT_MARCHED = 1, COUNT_RAN_OUT = 2, COUNT_REFUSED = 3,
-                  COUNT_CARVED = 4, COUNT_CARVED_OUT = 5;
+                  COUNT_CARVED = 4, COUNT_CARVED_OUT = 5, COUNT_ASKED = 6;
 
-void count(uint which, bool yes)
+void countUp(uint which, uint more);
+void count(uint which, bool yes) { countUp(which, WaveActiveCountBits(yes)); }
+
+// `more` is the sum over the wave.
+void countUp(uint which, uint more)
 {
-    uint more = WaveActiveCountBits(yes);
     if (more == 0 || !WaveIsFirstLane()) return;
     uint before;
     InterlockedAdd(counts[2 * which], more, before);
@@ -217,65 +230,113 @@ struct Marched
     float t;
 };
 
-// Goes along the ray by the distance to the field until the sign changes, then finds the
-// place between the last two. So a hit is a place where the surface was really passed, not a place near it.
-Marched march(Ray ray, float most)
+static uint field_asked = 0;       // by this ray
+static const float FAR_SHARE = 128.0;   // closer than so many exactnesses is the last bit
+
+// The first stretch of the ray after `after` that lies in boxes of the field. Boxes that touch
+// or overlap make one stretch.
+bool nextStretch(Ray ray, float after, float most, out float start, out float end)
+{
+    start = end = most;
+    for (uint pass = 0; pass <= params.boxes; pass++)
+    {
+        float before = end;
+        for (uint i = 0; i < params.boxes; i++)
+        {
+            float near = after, far = most;
+            for (uint k = 0; k < 3; k++)
+            {
+                float low = boxes[i].low[k] - ray.from[k], high = boxes[i].high[k] - ray.from[k];
+                if (ray.way[k] == 0.0) { if (low > 0.0 || high < 0.0) far = -1.0; continue; }
+                float a = low / ray.way[k], b = high / ray.way[k];
+                near = max(near, min(a, b));
+                far = min(far, max(a, b));
+            }
+            if (near >= far) continue;
+            if (pass == 0) { if (near < start) { start = near; end = far; } }
+            else if (near <= end) end = max(end, far);
+        }
+        if (start >= most || (pass > 0 && end == before)) break;
+    }
+    return start < most;
+}
+
+// Goes along the ray until the field is met. `share` of a pixel is the exactness; near by it is
+// 0.2 mm. The answer is always the last place that was seen to lie before the surface, so a ray
+// that starts there starts outside.
+//
+// Neighbours go together: first all of them through the empty space, then all of them through the
+// last bit, where a field is mostly dearest. This changes the time, never the answer.
+Marched march(Ray ray, float most, float share)
 {
     Marched m = { false, false, false, 0.0 };
-    float3 a = (params.field_low - ray.from) / ray.way, b = (params.field_high - ray.from) / ray.way;
-    float3 near = min(a, b), far = max(a, b);
-    for (uint i = 0; i < 3; i++)
-        if (ray.way[i] == 0.0)
-        {
-            bool within = ray.from[i] >= params.field_low[i] && ray.from[i] <= params.field_high[i];
-            near[i] = within ? -1e30 : 1e30;
-            far[i] = 1e30;
-        }
-    float t = max(0.0, max(near.x, max(near.y, near.z)));
-    float end = min(most, min(far.x, min(far.y, far.z)));
-    if (t >= end) return m;
+    float t = 0.0, d = 0.0;              // the last place seen before the surface, and its distance
+    float next, end;
+    if (!nextStretch(ray, 0.0, most, next, end)) return m;
     m.started = true;
-
     FilmMoment moment = momentNow();
-    float d = fieldAt(ray.from + ray.way * t, moment).distance;
-    if (d < 0.0 && t > 0.0)          // the field sticks out of its box: show it cut, not hollow
+    float side = 1.0;                    // -1: a start inside, which looks for the way out
+    uint steps = 0;
+    bool more = true;
+    while (more && steps < params.steps)
     {
-        m.hit = true;
-        m.t = t;
-        return m;
-    }
-    float side = d < 0.0 ? -1.0 : 1.0;   // a start inside looks for the way out
-    d *= side;
-    float before = t;
-    for (uint i = 0; i < params.steps; i++)
-    {
-        if (t >= end) return m;
-        before = t;
-        // At least a tenth of a pixel of a normal lens, and up to a whole one for a ray that
-        // runs along the surface for long. Only a corner thinner than this can be stepped over.
-        float patience = clamp(exp2((float(i) - 64.0) / 32.0), 1.0, 10.0);
-        float last = d, shortest = patience * max(1e-4, 3e-5 * (ray.travelled + t));
-        t = min(t + max(d, shortest), end);
-        d = side * fieldAt(ray.from + ray.way * t, moment).distance;
-        if (d < 0.0)
+        float speed = 0.0;               // how fast the field came nearer in the last step
+        float inside = 1e30;             // the nearest place seen behind the surface
+        bool first = true;
+        float exact = max(2e-4, share * params.pixel * (ray.travelled + next));
+        for (; steps < params.steps; steps++)
         {
-            // after a long step, which only a field makes that promises too much, look closer
-            for (uint k = 0; k < 24 && t - before > 5.0 * shortest; k++)
+            float there = side * fieldAt(ray.from + ray.way * next, moment).distance;
+            if (first && there < 0.0 && next <= 0.0) { side = -1.0; there = -there; }
+            if (there < 0.0)
             {
-                float middle = 0.5 * (before + t), there = side * fieldAt(ray.from + ray.way * middle, moment).distance;
-                if (there < 0.0) { t = middle; d = there; } else { before = middle; last = there; }
+                // At once: the field sticks out of its box; show it cut, not hollow.
+                if (first) t = next;
+                inside = next;
+                break;
             }
-            m.hit = true;
-            m.t = before + (t - before) * last / (last - d);     // the last bit is straight
-            return m;
+            if (!first) speed = (d - there) / max(next - t, 1e-9);
+            first = false;
+            t = next;
+            d = there;
+            if (d < FAR_SHARE * exact || t >= end) break;
+            next = min(t + d, end);
+        }
+        for (; steps < params.steps; steps++)
+        {
+            exact = max(2e-4, share * params.pixel * (ray.travelled + t));
+            // A step has the length of the exactness at least, and up to ten times that for a ray
+            // that runs along the surface for long. Only a corner thinner than this is stepped over.
+            float shortest = exact * clamp(exp2((float(steps) - 64.0) / 32.0), 1.0, 10.0);
+            // Met: the surface lies within the exactness, by the speed of the last step or because
+            // it was passed. A ray that starts on a surface may be leaving it and has no speed yet.
+            if ((speed > 0.1 && d < speed * exact) || inside - t <= shortest) { m.hit = true; break; }
+            if (inside >= 1e30 && t >= end) break;
+            // passed by a long step, which only a field makes that promises too much: look closer
+            next = inside < 1e30 ? 0.5 * (t + inside) : min(t + max(d, shortest), end);
+            float there = side * fieldAt(ray.from + ray.way * next, moment).distance;
+            if (there < 0.0) { inside = next; continue; }
+            speed = (d - there) / max(next - t, 1e-9);
+            t = next;
+            d = there;
+        }
+        more = !m.hit && steps < params.steps;
+        if (more)
+        {
+            float after = end;
+            more = nextStretch(ray, after, most, next, end);
+            if (!more) { m.t = t; field_asked = steps; return m; }
         }
     }
-    if (t >= end) return m;
-    // Out of steps. Within some pixels of the surface it counts as met: a wrong hit there is
-    // less bad than a hole.
-    m.ran_out = true;
-    m.hit = d < 0.001 + 0.002 * (ray.travelled + t);
+    field_asked = steps;
     m.t = t;
+    if (!m.hit)
+    {
+        // Out of steps. Within some pixels of the surface it counts as met: a wrong hit there is
+        // less bad than a hole.
+        m.ran_out = true;
+        m.hit = d < 0.001 + 0.002 * (ray.travelled + t);
+    }
     return m;
 }
 

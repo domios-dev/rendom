@@ -26,7 +26,7 @@ static GPU: LazyLock<Device> = LazyLock::new(|| {
 });
 static ONE: Mutex<()> = Mutex::new(());
 
-const FAR: [Vec3; 2] = [[-20.0; 3], [20.0; 3]];
+const FAR: &[[Vec3; 2]] = &[[[-20.0; 3], [20.0; 3]]];
 
 /// The card with one world on it.
 struct Card {
@@ -45,7 +45,7 @@ fn card(world: &World) -> Card {
     }
 }
 
-fn moment(tick: i64) -> Moment {
+fn moment(tick: i64) -> Moment<'static> {
     Moment {
         tick: Tick(tick),
         frame: 0,
@@ -1226,7 +1226,7 @@ fn marches_that_run_out_are_counted() {
     assert!((hits[0].distance - 3.0).abs() < 1e-3, "{:?}", hits[0]);
     // beside the box of the field nothing is marched
     let beside = Moment {
-        field: [[-1.0; 3], [1.0; 3]],
+        field: &[[[-1.0; 3], [1.0; 3]]],
         ..moment(0)
     };
     let (_, _, counts) = card.ask(&[], &[], beside, &[ray([5.0, 0.0, 3.0], [0.0, 0.0, -1.0])]);

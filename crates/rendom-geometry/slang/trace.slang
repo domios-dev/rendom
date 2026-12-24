@@ -31,7 +31,7 @@ void main(uint3 id : SV_DispatchThreadID)
         }
         bool field = false;
 #if FIELD
-        Marched m = march(ray, most);
+        Marched m = march(ray, most, 0.1);
         marched = m.started;
         ran_out = m.ran_out;
         field = m.hit;
@@ -85,6 +85,9 @@ void main(uint3 id : SV_DispatchThreadID)
     count(COUNT_MARCHED, marched);
     count(COUNT_RAN_OUT, ran_out);
     count(COUNT_REFUSED, kind == 2);
+#if FIELD
+    countUp(COUNT_ASKED, WaveActiveSum(field_asked));
+#endif
     count(COUNT_CARVED, carving.any);
     count(COUNT_CARVED_OUT, carving.ran_out);
 }

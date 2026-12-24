@@ -35,6 +35,7 @@ const HELP: &str = "stills SCENE [options]
   --sharp         plain boxes, without the relief of slate
   --bounces N     reflections (first, twin, four: 2, many: 1)
   --size WxH      (1080x1920)
+  --field FILE    another distance field for 'tower' (films/tower/shaders/field.slang)
   --near          look at the stones from close by
   --layers        also write depth, normals, motion, ids and a mask as pictures
   --validate      with the validation layer
@@ -56,6 +57,7 @@ struct Args {
     bounces: Option<u32>,
     size: [u32; 2],
     near: bool,
+    field: Option<PathBuf>,
     layers: bool,
     validate: bool,
     out: Option<PathBuf>,
@@ -82,6 +84,7 @@ fn args() -> Any<Args> {
         bounces: None,
         size: [1080, 1920],
         near: false,
+        field: None,
         layers: false,
         validate: false,
         out: None,
@@ -107,6 +110,7 @@ fn args() -> Any<Args> {
             "--pile" => a.pile = true,
             "--sharp" => a.sharp = true,
             "--near" => a.near = true,
+            "--field" => a.field = Some(next()?.into()),
             "--layers" => a.layers = true,
             "--validate" => a.validate = true,
             "--json" => a.json = true,
@@ -174,7 +178,8 @@ struct Stage {
     objects: Vec<Object>,
     planes: Vec<Plane>,
     field: Option<Field>,
-    field_box: [Vec3; 2],
+    /// One for each object of the field.
+    field_boxes: Vec<[Vec3; 2]>,
     strikes: Strikes,
     camera: CameraAt,
     /// Metres from the middle to the upper edge, for parallel rays.
@@ -247,7 +252,7 @@ fn first(a: &Args, cut: Option<Stone>) -> Any<Stage> {
     let scene = Scene::read("scene.json", &text)?;
     let time: FilmTime = serde_json::from_str(&std::fs::read_to_string(folder.join("time.json"))?)?;
     let (mut objects, mut planes, mut paints) = (vec![], vec![], vec![]);
-    let mut field_box = [[f32::INFINITY; 3], [f32::NEG_INFINITY; 3]];
+    let mut field_boxes = vec![];
     for object in &scene.objects {
         let grey = |mirror| paint(object.id(), [0.32, 0.34, 0.38], 0.25, mirror);
         match &object.build {
@@ -261,11 +266,8 @@ fn first(a: &Args, cut: Option<Stone>) -> Any<Stage> {
                 paints.push(paint(object.id(), [0.07, 0.07, 0.08], 0.0, 0.25));
             }
             Build::Field => {
-                for i in 0..3 {
-                    let half = 0.5 * object.size[i] + 0.01;
-                    field_box[0][i] = field_box[0][i].min(object.at[i] - half);
-                    field_box[1][i] = field_box[1][i].max(object.at[i] + half);
-                }
+                let half = object.size.map(|x| 0.5 * x + 0.01);
+                field_boxes.push([sub(object.at, half), add(object.at, half)]);
                 paints.push(grey(0.0));
             }
             _ => {
@@ -295,7 +297,7 @@ fn first(a: &Args, cut: Option<Stone>) -> Any<Stage> {
         objects,
         planes,
         field,
-        field_box,
+        field_boxes,
         strikes,
         camera,
         parallel: None,
@@ -318,7 +320,7 @@ fn twin() -> Stage {
         )],
         planes: vec![floor(5)],
         field: Some(Field::new(shader("twin"))),
-        field_box: [[0.3, -0.8, -0.01], [1.7, 0.8, 1.0]],
+        field_boxes: vec![[[0.3, -0.8, -0.01], [1.7, 0.8, 1.0]]],
         strikes: Strikes::default(),
         camera: fixed(sub(target, scale(way, 9.0)), target, 30.0),
         // 2 m from one box to the other are then exactly 500 pixels of 1920
@@ -375,7 +377,10 @@ fn four(cut: Option<Stone>) -> Stage {
         ],
         planes: vec![floor(5)],
         field: Some(Field::new(shader("four"))),
-        field_box: [[-1.7, -0.55, -0.05], [1.55, 1.7, 3.15]],
+        field_boxes: vec![
+            [[-1.66, -0.51, -0.01], [-0.04, 1.11, 1.61]],
+            [[-0.01, 0.14, 1.59], [1.51, 1.66, 3.11]],
+        ],
         strikes: Strikes::default(),
         camera: fixed([0.1, -8.0, 2.2], [0.0, 0.4, 1.55], 34.0),
         parallel: None,
@@ -489,7 +494,7 @@ fn many(a: &Args, cut: Option<Stone>) -> Stage {
         }],
         planes: vec![floor(5)],
         field: Some(Field::new(shader("rock"))),
-        field_box: [[-15.0, -12.5, -8.0], [15.0, 12.5, 5.2]],
+        field_boxes: vec![[[-15.0, -12.5, -8.0], [15.0, 12.5, 5.2]]],
         strikes: Strikes::default(),
         camera,
         parallel: None,
@@ -519,6 +524,7 @@ fn tower(a: &Args, cut: Option<Stone>) -> Any<Stage> {
         };
         Ok(lines.map(row).collect())
     };
+    let name = |text: &str| Name::new(text).expect("a name");
     let mut rows = table("stones.csv")?;
     rows.sort_by(|a, b| {
         a["arrive_s"]
@@ -584,7 +590,7 @@ fn tower(a: &Args, cut: Option<Stone>) -> Any<Stage> {
         }
         Ok(camera)
     });
-    let name = |text: &str| Name::new(text).expect("a name");
+    let id = |text: &str| name(text).object_id();
     let fly = Node {
         name: name("fly"),
         operator: name("arrival"),
@@ -609,16 +615,23 @@ fn tower(a: &Args, cut: Option<Stone>) -> Any<Stage> {
             yaw(0.0),
             [2000.0, 2000.0, 0.2],
         )],
-        field: Some(Field::new(shader("tower"))),
-        field_box: [[-3.0, -13.0, -22.0], [31.0, 21.0, 51.0]],
+        field: Some(Field::new(match &a.field {
+            Some(file) => file.clone(),
+            None => folder.join("shaders/field.slang"),
+        })),
+        // the boxes of rock and tower_core in films/tower/tower.scene.json
+        field_boxes: vec![
+            [[-2.46, -12.46, -22.01], [30.46, 20.46, 0.01]],
+            [[8.93, -1.07, -0.01], [19.07, 9.07, 50.77]],
+        ],
         strikes: Strikes::default(),
         camera,
         parallel: None,
         sun: normalize([-0.55, -0.62, 0.5]),
         paints: vec![
             paint(ObjectId(1), [0.32, 0.36, 0.42], 0.0, 0.0),
-            paint(ObjectId(77), [0.16, 0.17, 0.19], 0.0, 0.0),
-            paint(ObjectId(76), [0.05, 0.05, 0.05], 0.0, 0.0),
+            paint(id("rock"), [0.16, 0.17, 0.19], 0.0, 0.0),
+            paint(id("tower_core"), [0.05, 0.05, 0.05], 0.0, 0.0),
             paint(ObjectId(5), [0.02, 0.03, 0.04], 0.0, 0.6),
         ],
         shutter: 1000,
@@ -754,7 +767,7 @@ impl<'a> Player<'a> {
             let moment = Moment {
                 tick,
                 frame: n,
-                field: stage.field_box,
+                field: &stage.field_boxes,
                 pixel: stage.parallel.map_or(camera.pixel_size(1.0, h), |_| 0.0),
                 values: None,
             };

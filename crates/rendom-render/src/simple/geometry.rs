@@ -93,22 +93,22 @@ impl Geometry {
     }
 }
 
-/// The box around all objects that are parts of the field.
-fn field_box(scene: &Scene, state: &FrameState) -> Result<[Vec3; 2], Error> {
+/// The box around each object that is a part of the field, so that rays skip what lies between.
+fn field_boxes(scene: &Scene, state: &FrameState) -> Result<Vec<[Vec3; 2]>, Error> {
     let objects = scene.objects.iter().zip(&state.objects);
     let parts = objects.filter(|(object, _)| matches!(object.build, Build::Field));
-    let mut corners: Vec<Vec3> = Vec::new();
-    for (_, state) in parts {
-        corners.extend(state.space()?.corners());
-    }
-    if corners.is_empty() {
-        return Ok([[0.0; 3]; 2]);
-    }
-    let of = |i: usize, pick: fn(f32, f32) -> f32| corners.iter().map(|c| c[i]).reduce(pick);
-    Ok([
-        std::array::from_fn(|i| of(i, f32::min).unwrap_or(0.0) - ROOM),
-        std::array::from_fn(|i| of(i, f32::max).unwrap_or(0.0) + ROOM),
-    ])
+    let around = |corners: [Vec3; 8]| {
+        let of = |i: usize, start: f32, pick: fn(f32, f32) -> f32| {
+            corners.iter().map(|c| c[i]).fold(start, pick)
+        };
+        [
+            std::array::from_fn(|i| of(i, f32::INFINITY, f32::min) - ROOM),
+            std::array::from_fn(|i| of(i, f32::NEG_INFINITY, f32::max) + ROOM),
+        ]
+    };
+    parts
+        .map(|(_, state)| Ok(around(state.space()?.corners())))
+        .collect()
 }
 
 impl parts::Geometry for Geometry {
@@ -130,10 +130,11 @@ impl parts::Geometry for Geometry {
     }
 
     fn build(&mut self, passes: &mut Passes, pieces: Pieces, moment: &Moment) -> Result<(), Error> {
+        let boxes = field_boxes(moment.film.scene, moment.state)?;
         let at = rendom_geometry::Moment {
             tick: Tick(i64::from(moment.tick)),
             frame: moment.frame,
-            field: field_box(moment.film.scene, moment.state)?,
+            field: &boxes,
             pixel: moment.pixel_size(),
             values: Some(upload(passes, "values", &values(moment.state, None))),
         };
