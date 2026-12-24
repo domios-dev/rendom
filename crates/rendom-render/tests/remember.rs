@@ -44,7 +44,8 @@ fn film() -> (Value, FilmTime) {
             "moon": {"kind": "light.key", "values": {"direction": [-0.6, -0.8, 0.7], "strength": 1}},
             "lamp": {"kind": "light.spot", "values": {"place": [-3, -2, 5], "target": [0, 0, 1], "strength": 2, "angle": 40, "size": 0.05, "beam": 1}},
             "night": {"kind": "light.sky", "values": {"fill": [0.02, 0.03, 0.05]}},
-            "fog": {"kind": "air.fog", "values": {"dense": 0.05, "height": 1, "patches": 1, "patch_size": 2, "haze": 0.002}}},
+            "fog": {"kind": "air.fog", "values": {"dense": 0.05, "height": 1, "patches": 1, "patch_size": 2, "haze": 0.002}},
+            "finish": {"kind": "picture.finish", "values": {"still": 1}}},
         "tracks": {"pane.glow": [{"at": 0, "value": 1}, {"at": 1.5, "value": 1}, {"at": 1.6, "value": 5}, {"at": 1.75, "value": 2}]},
         "shots": [{"name": "s", "from": 0, "to": 2, "shutter": 0.5,
             "camera": [{"at": 0, "pos": [0, -9, 1.6], "target": [0, 0, 1.4], "vfov": 38, "focus": 9, "aperture": 0.02}]}]});

@@ -167,6 +167,8 @@ struct LookFrame {
     clusters: u32,
     baked: u32,
     dawn: f32,
+    keeps_water: u32,
+    splits: u32,
 }
 
 /// Samples for each cell of a bake.
@@ -359,6 +361,7 @@ struct OurKernels {
     join: [Kernel; 2],
     bake_start: Kernel,
     bake_sum: Kernel,
+    recall: Kernel,
     add: Kernel,
     divide: Kernel,
     noise: Kernel,
@@ -603,6 +606,7 @@ impl<'a> Look<'a> {
             ],
             bake_start: add(source("bake_start"))?,
             bake_sum: add(source("bake_sum"))?,
+            recall: add(source("recall"))?,
             add: add(source("add"))?,
             noise: add(source("rest").define("TILE", 1))?,
             rest: add(source("rest").define("TILE", 0))?,
@@ -921,10 +925,11 @@ impl<'a> Look<'a> {
         })
     }
 
-    /// Can light be baked for this film? Not where the film has a light or a field of its own, or a shader that asks
-    /// for the time.
-    pub fn can_bake(&self) -> bool {
-        self.timeless && self.film.scene.film.light.is_none()
+    /// Is light baked at this moment? Only when the value `bake` of the finish wants it, and not where the film has a
+    /// light or a field of its own, or a shader that asks for the time.
+    pub fn bakes(&self, state: &FrameState) -> bool {
+        let wanted = self.finish_values(state).is_ok_and(|v| v.1.bake >= 0.5);
+        wanted && self.timeless && self.film.scene.film.light.is_none()
     }
 
     /// The name of the track that moves the light from night to dawn. All other lights must stand still for a bake,
@@ -1056,6 +1061,8 @@ impl<'a> Look<'a> {
             clusters: v.clusters.len() as u32,
             baked: 0,
             dawn: 0.0,
+            keeps_water: u32::from(self.film.scene.film.light.is_none()),
+            splits: u32::from(repeats),
         }
     }
 
@@ -1158,6 +1165,16 @@ impl<'a> Look<'a> {
                 None => geometry.trace(g, rays, size, bounce > 0),
             };
             all_hits.push(hits);
+            if bounce == 0 && made.is_none() && frame.splits != 0 {
+                Bind::new(g, "recall", &self.ours.recall)
+                    .constants("frame", frame)
+                    .read("named", v.named)
+                    .read("memory", known)
+                    .read("veil", veil)
+                    .update("rays", rays)
+                    .update("hits", hits)
+                    .threads(size);
+            }
 
             let shown = made.map_or_else(|| per_pixel(g, "shown", SHOWN), |[_, shown]| shown);
             for (family, kernel) in &self.surfaces {
@@ -1196,6 +1213,7 @@ impl<'a> Look<'a> {
             Bind::new(g, "ask", &self.ours.ask)
                 .constants("frame", frame)
                 .read("bake_first", bake_first)
+                .read("memory", known)
                 .read("hits", hits)
                 .read("rays", rays)
                 .read("stage", v.stage)
@@ -1231,6 +1249,8 @@ impl<'a> Look<'a> {
                 let kept = per_pixel(g, "fog", crate::styles::FOG);
                 Bind::new(g, "picture.fog", kernel)
                     .constants("frame", frame)
+                    .read("paths", paths)
+                    .read("light", light)
                     .read("veil", veil)
                     .write("fog", kept)
                     .threads(size);

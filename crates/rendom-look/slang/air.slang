@@ -70,8 +70,8 @@ void main(uint3 id : SV_DispatchThreadID)
     bool beam_free = false;
     if (known)
     {
-        float far = memory[at].far;
-        beam_free = far >= 0.0;
+        float far = asfloat(memory[at].far);
+        beam_free = far > 0.0;
         thing = abs(far) >= SKY ? -1.0 : abs(far);
     }
     else
@@ -153,7 +153,7 @@ void main(uint3 id : SV_DispatchThreadID)
         }
 
     float left = exp(-taken);
-    if (frame.bounce == 0)
+    if (frame.bounce == 0 && frame.splits != 0)
     {
         // the pass `join` lays it before the light of the path
         veil[at] = float4(sum, left);

@@ -1,8 +1,7 @@
 // The surface at each hit, one pass for each family of looks. A pixel without a hit keeps what it had; nobody reads it.
-#include "look.slang"
+#include "named.slang"
 StructuredBuffer<Hit> hits;
 StructuredBuffer<Ray> rays;
-StructuredBuffer<Named> named;
 #if FAMILY == 2 || FAMILY == 5
 StructuredBuffer<Path> paths;
 #endif
@@ -91,18 +90,6 @@ void snow_over(inout Shown s, Hit h, float amount, float pixel)
 // `h.object`, `h.piece` and `h.pattern_point`, with the size of a pixel there. Paint may contain light: that goes into
 // `glow`. Nothing is painted yet.
 void paint_over(inout Shown s, Hit h, float pixel) {}
-
-bool find(uint object, out Named n)
-{
-    uint low = 0, high = frame.objects;
-    while (low < high)
-    {
-        uint middle = (low + high) / 2;
-        if (named[middle].object < object) low = middle + 1; else high = middle;
-    }
-    n = named[min(low, frame.objects - 1)];
-    return n.object == object;
-}
 
 [shader("compute")] [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)

@@ -112,12 +112,6 @@ impl<'a> Renderer<'a> {
         self.keeper.keep(samples);
     }
 
-    /// Without `on`, dull reflections are followed to their end instead of taking baked light. **This changes the
-    /// picture a little**, so it is for comparisons only: a film has one way for all its frames.
-    pub fn bake(&mut self, on: bool) {
-        self.baker.on = on;
-    }
-
     /// What the bake takes on the card, in bytes.
     pub fn baked_bytes(&self) -> u64 {
         self.baker.bytes()

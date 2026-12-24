@@ -1,20 +1,28 @@
-//! Time and error of a frame with and without memory and bake, for the race in the speed of the film.
+//! Time, error and sameness of frames with and without the memory and the bake, for the speed of the film.
 //!
-//! `race compile SCENE...` makes all shaders and draws nothing. `race time SCENE FRAME...` gives milliseconds on the
-//! card: whole, whole with a bake to use, and with a memory of the frame before. `race error REF_FOLDER SCENE FRAME...`
-//! compares with 1,024 samples without either; the reference is kept in the folder.
+//! - `race time SCENE FRAME...`: milliseconds on the card, alone and with a memory of the frame before.
+//! - `race same SCENE A..B[/STEP]...`: draws these frames in a row with the memory and without it, and counts bits.
+//! - `race error REF_FOLDER SCENE FRAME...`: against 1,024 samples, which are kept in the folder.
+//!
+//! The variable `QUALITY` names another quality than `final`. The switches `still` and `bake` of the scene are set
+//! here; the file stays as it is.
 use rendom_core::FilmTime;
 use rendom_gpu::{Device, DeviceOptions};
 use rendom_render::{Drawn, Film, Quality, Renderer};
 use rendom_scene::Scene;
 use std::path::Path;
 
-fn scene_of(path: &Path, change: impl Fn(&mut serde_json::Value)) -> Scene {
-    let mut json: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    change(&mut json);
-    if json["film"].is_null() {
-        json.as_object_mut().unwrap().remove("film");
+/// The scene with other values of its finish.
+fn scene_of(path: &Path, values: &[(&str, u32)]) -> Scene {
+    let text = std::fs::read_to_string(path).unwrap();
+    let mut json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let looks = json["looks"].as_object_mut().unwrap();
+    for look in looks.values_mut() {
+        if look["kind"] == "picture.finish" {
+            for (name, value) in values {
+                look["values"][*name] = (*value).into();
+            }
+        }
     }
     // beside the scene, because its paths are relative to it
     let own = path.with_extension(format!("{}.tmp", std::process::id()));
@@ -24,12 +32,29 @@ fn scene_of(path: &Path, change: impl Fn(&mut serde_json::Value)) -> Scene {
     scene.unwrap()
 }
 
-fn floats(drawn: &Drawn) -> [Vec<f32>; 2] {
+fn time_of(scene: &Path) -> FilmTime {
+    let file = scene.with_file_name("time.json");
+    FilmTime::read("time.json", &std::fs::read_to_string(file).unwrap()).unwrap()
+}
+
+fn film_of<'a>(scene: &'a Scene, time: &'a FilmTime, path: &'a Path) -> Film<'a> {
+    Film {
+        scene,
+        time,
+        folder: path.parent().unwrap(),
+    }
+}
+
+fn draw(r: &mut Renderer, frame: u32) -> Drawn {
+    let started = r.start(frame).unwrap();
+    r.finish(started).unwrap()
+}
+
+/// The light, and the finished picture.
+fn floats(drawn: &Drawn) -> [&[f32]; 2] {
     let linear = drawn.frame.color().unwrap().image().pixels();
-    [
-        linear.as_f32().unwrap().to_vec(),
-        drawn.picture.pixels().as_f32().unwrap().to_vec(),
-    ]
+    let picture = drawn.picture.pixels();
+    [linear.as_f32().unwrap(), picture.as_f32().unwrap()]
 }
 
 fn rms(a: &[f32], b: &[f32]) -> f64 {
@@ -48,130 +73,141 @@ fn median(mut all: Vec<f64>) -> f64 {
 
 fn main() {
     let words: Vec<String> = std::env::args().skip(1).collect();
-    let gpu = Device::new(DeviceOptions::default()).unwrap();
-    let time_of = |scene: &Path| {
-        let file = scene.with_file_name("time.json");
-        FilmTime::read("time.json", &std::fs::read_to_string(file).unwrap()).unwrap()
-    };
-    let quality = Quality::named("final").unwrap();
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let gpu = Device::new(DeviceOptions::default()).unwrap();
+    let quality = std::env::var("QUALITY").unwrap_or("final".into());
+    let quality = Quality::named(&quality).unwrap();
     match &words[..] {
-        ["compile", scenes @ ..] => {
-            for path in scenes.iter().map(Path::new) {
-                let (scene, time) = (Scene::load_file(path).unwrap(), time_of(path));
-                let folder = path.parent().unwrap();
-                let film = Film {
-                    scene: &scene,
-                    time: &time,
-                    folder,
-                };
-                let made = Renderer::new(&gpu, film, &quality);
-                println!("{} {:?}", path.display(), made.err());
-            }
-        }
         ["time", path, frames @ ..] => {
-            let path = Path::new(path);
-            let (scene, time) = (Scene::load_file(path).unwrap(), time_of(path));
-            let film = Film {
-                scene: &scene,
-                time: &time,
-                folder: path.parent().unwrap(),
-            };
-            for frame in frames.iter().map(|f| f.parse::<u32>().unwrap()) {
-                let mut r = Renderer::new(&gpu, film, &quality).unwrap();
-                let mut draw = |r: &mut Renderer, frame| {
-                    let started = r.start(frame).unwrap();
-                    r.finish(started).unwrap()
-                };
-                let mut five = |r: &mut Renderer| {
-                    let ms = (0..5).map(|_| draw(r, frame).report.gpu_ms).collect();
-                    median(ms)
-                };
-                r.remember(0);
-                r.bake(false);
-                draw_once(&mut r, frame);
-                let plain = five(&mut r);
-                r.bake(true);
-                let first = draw_once(&mut r, frame);
-                let make: f64 = first.report.gpu_ms;
-                let baked = five(&mut r);
-                r.remember(u32::MAX);
-                let store = draw_once(&mut r, frame);
-                let last = draw_once(&mut r, frame);
-                let both = five(&mut r);
-                let passes = last.report.passes.iter().filter(|p| p.ms > 0.01 * both);
-                println!(
-                    "{frame}: plain {plain:.0} ms, baked {baked:.0} (the first with its bake {make:.0}, {:.1} MB), storing {:.0}, remembered {both:.0} ({} samples, {:.0} MB) {}",
-                    r.baked_bytes() as f64 / 1e6,
-                    store.report.gpu_ms,
-                    last.remembered.read,
-                    last.remembered.bytes as f64 / 1e6,
-                    passes
-                        .map(|p| format!("{} {:.0}", p.name, p.ms))
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                );
+            for frame in frames {
+                times(&gpu, &quality, Path::new(path), frame.parse().unwrap());
             }
         }
+        ["same", path, ranges @ ..] => same(&gpu, &quality, Path::new(path), ranges),
         ["error", folder, path, frames @ ..] => {
-            let (folder, path) = (Path::new(folder), Path::new(path));
-            let time = time_of(path);
-            let name = path.file_name().unwrap().to_string_lossy();
-            let plain = Scene::load_file(path).unwrap();
-            // no tile may rest in the reference
-            let still = scene_of(path, |json| {
-                for look in json["looks"].as_object_mut().unwrap().values_mut() {
-                    if look["kind"] == "picture.finish" {
-                        look["values"]["noise"] = 0.into();
-                    }
-                }
-            });
-            let many = Quality {
-                samples: 1024,
-                ..quality.clone()
-            };
-            for frame in frames.iter().map(|f| f.parse::<u32>().unwrap()) {
-                let file = folder.join(format!("{name}-{frame}.f32"));
-                let film = |scene| Film {
-                    scene,
-                    time: &time,
-                    folder: path.parent().unwrap(),
-                };
-                if !file.is_file() {
-                    let mut r = Renderer::new(&gpu, film(&still), &many).unwrap();
-                    r.remember(0);
-                    r.bake(false);
-                    let all = floats(&draw_once(&mut r, frame)).concat();
-                    std::fs::write(&file, bytemuck::cast_slice(&all)).unwrap();
-                }
-                let bytes = std::fs::read(&file).unwrap();
-                let all = bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|b| f32::from_le_bytes(*b))
-                    .collect::<Vec<f32>>();
-                let (linear, picture) = all.split_at(all.len() / 2);
-                for bake in [false, true] {
-                    let mut r = Renderer::new(&gpu, film(&plain), &quality).unwrap();
-                    r.remember(0);
-                    r.bake(bake);
-                    let [l, p] = floats(&draw_once(&mut r, frame));
-                    println!(
-                        "{name} {frame} bake {bake}: rms linear {:.5} picture {:.5}; mean linear {:+.3} % of {:.5}",
-                        rms(&l, linear),
-                        rms(&p, picture),
-                        100.0 * (mean(&l) / mean(linear) - 1.0),
-                        mean(linear),
-                    );
-                }
+            for frame in frames {
+                let frame = frame.parse().unwrap();
+                error(&gpu, &quality, Path::new(folder), Path::new(path), frame);
             }
         }
-        _ => panic!("compile | time | error"),
+        _ => panic!("time | same | error"),
     }
 }
 
-fn draw_once(r: &mut Renderer, frame: u32) -> Drawn {
-    let started = r.start(frame).unwrap();
-    r.finish(started).unwrap()
+fn times(gpu: &Device, quality: &Quality, path: &Path, frame: u32) {
+    let time = time_of(path);
+    for (still, bake) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+        let scene = scene_of(path, &[("still", still), ("bake", bake)]);
+        let film = Film {
+            scene: &scene,
+            time: &time,
+            folder: path.parent().unwrap(),
+        };
+        let mut r = Renderer::new(gpu, film, quality).unwrap();
+        r.remember(0);
+        // it also tells the runner what the passes cost
+        let first = draw(&mut r, frame).report.gpu_ms;
+        let alone = median((0..5).map(|_| draw(&mut r, frame).report.gpu_ms).collect());
+        r.remember(u32::MAX);
+        let store = draw(&mut r, frame).report.gpu_ms;
+        let later: Vec<Drawn> = (0..5).map(|_| draw(&mut r, frame)).collect();
+        let ms = median(later.iter().map(|d| d.report.gpu_ms).collect());
+        let last = &later[4];
+        let passes = last.report.passes.iter().filter(|p| p.ms > 0.02 * ms);
+        let passes: Vec<String> = passes.map(|p| format!("{} {:.0}", p.name, p.ms)).collect();
+        println!(
+            "{frame} still {still} bake {bake}: alone {alone:.0} ms (the very first {first:.0}), storing {store:.0}, \
+             later {ms:.0} with {} samples read, {:.0} + {:.0} MB, {:.1} M rays; {}",
+            last.remembered.read,
+            last.remembered.bytes as f64 / 1e6,
+            r.baked_bytes() as f64 / 1e6,
+            last.rays.rays as f64 / 1e6,
+            passes.join(", "),
+        );
+    }
+}
+
+fn same(gpu: &Device, quality: &Quality, path: &Path, ranges: &[&str]) {
+    let time = time_of(path);
+    let scene = scene_of(path, &[("still", 1)]);
+    let film = Film {
+        scene: &scene,
+        time: &time,
+        folder: path.parent().unwrap(),
+    };
+    let mut with = Renderer::new(gpu, film, quality).unwrap();
+    let mut without = Renderer::new(gpu, film, quality).unwrap();
+    without.remember(0);
+    let (mut frames, mut read, mut other) = (0, 0, 0);
+    let (mut ms, mut whole) = (0.0, 0.0);
+    for range in ranges {
+        let (range, step) = range.split_once('/').unwrap_or((range, "1"));
+        let (a, b) = range.split_once("..").unwrap();
+        let all = a.parse::<u32>().unwrap()..b.parse().unwrap();
+        for frame in all.step_by(step.parse().unwrap()) {
+            let (a, b) = (draw(&mut with, frame), draw(&mut without, frame));
+            let bits = |d: &Drawn| {
+                floats(d)
+                    .concat()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            };
+            let differ = bits(&a)
+                .iter()
+                .zip(bits(&b))
+                .filter(|(a, b)| **a != *b)
+                .count();
+            if differ > 0 {
+                println!(
+                    "frame {frame}: {differ} numbers differ, {} samples read",
+                    a.remembered.read
+                );
+                other += 1;
+            }
+            frames += 1;
+            read += u32::from(a.remembered.read > 0);
+            ms += a.report.gpu_ms;
+            whole += b.report.gpu_ms;
+        }
+    }
+    println!(
+        "{}: {frames} frames, {read} with a memory, {other} differ; {whole:.0} -> {ms:.0} ms on the card",
+        path.display()
+    );
+}
+
+fn error(gpu: &Device, quality: &Quality, folder: &Path, path: &Path, frame: u32) {
+    let time = time_of(path);
+    let name = path.file_name().unwrap().to_string_lossy();
+    let file = folder.join(format!("{name}-{frame}-{}.f32", quality.size[0]));
+    if !file.is_file() {
+        // all tiles take all samples
+        let scene = scene_of(path, &[("still", 0), ("bake", 0), ("noise", 0)]);
+        let many = Quality {
+            samples: 1024,
+            ..quality.clone()
+        };
+        let mut r = Renderer::new(gpu, film_of(&scene, &time, path), &many).unwrap();
+        let drawn = draw(&mut r, frame);
+        std::fs::write(&file, bytemuck::cast_slice(&floats(&drawn).concat())).unwrap();
+    }
+    let bytes = std::fs::read(&file).unwrap();
+    let words = bytes.as_chunks::<4>().0.iter();
+    let all: Vec<f32> = words.map(|word| f32::from_le_bytes(*word)).collect();
+    let (linear, picture) = all.split_at(all.len() / 2);
+    for (still, bake) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+        let scene = scene_of(path, &[("still", still), ("bake", bake)]);
+        let mut r = Renderer::new(gpu, film_of(&scene, &time, path), quality).unwrap();
+        r.remember(0);
+        let drawn = draw(&mut r, frame);
+        let [l, p] = floats(&drawn);
+        println!(
+            "{name} {frame} still {still} bake {bake}: rms linear {:.5} picture {:.5}; mean {:+.3} % of {:.5}",
+            rms(l, linear),
+            rms(p, picture),
+            100.0 * (mean(l) / mean(linear) - 1.0),
+            mean(linear),
+        );
+    }
 }

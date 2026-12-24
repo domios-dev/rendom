@@ -28,7 +28,6 @@ struct Made {
 
 pub(crate) struct Baker {
     gpu: Device,
-    pub on: bool,
     film: Option<FilmIdentity>,
     made: Option<Made>,
 }
@@ -51,7 +50,6 @@ impl Baker {
     pub fn new(gpu: &Device) -> Self {
         Self {
             gpu: gpu.clone(),
-            on: true,
             film: None,
             made: None,
         }
@@ -70,7 +68,7 @@ impl Baker {
         ticks: &[Tick],
         states: &[FrameState],
     ) -> Result<Option<Plan>, Error> {
-        if !self.on || !look.can_bake() {
+        if !states.iter().all(|state| look.bakes(state)) {
             return Ok(None);
         }
         let dawn = look.dawn_track();

@@ -44,6 +44,8 @@ struct LookFrame
     uint clusters;                        // of lamps
     uint baked;                           // how many cells a bake has, see bake.slang; 0: there is none
     float dawn;                           // how far the light has gone from the first bake to the second
+    uint keeps_water;                     // 0: a light of the film may shine where no lamp does
+    uint splits;                          // 1: the fog before the first thing stays apart until the pass `join`
 };
 ConstantBuffer<LookFrame> frame;
 
@@ -54,16 +56,23 @@ ConstantBuffer<LookFrame> frame;
 // thing is never kept.
 static const uint MEMORY_OFF = 0, MEMORY_STORE = 1, MEMORY_READ = 2;
 
-// One sample of one pixel.
+// One sample of one pixel. A dry path keeps its light. Water keeps what of it stands still: where the ray meets it, and
+// which lamps reach it; its ripples, and all that is seen in them, are asked anew.
 struct Remembered
 {
-    float far;        // way to the first thing, SKY where there is none; its sign: the beam's point lies in shadow
-    float3 light;     // what comes from there, before the fog
+    uint far;         // bits of a float: way to the first thing, SKY where there is none; its sign: the beam's point lies in shadow
+    uint3 light;      // dry: bits of the light that comes from there, before the fog; water: IS_WATER, object, lamps
 };
-static const uint NOT_KEPT = 0xffffffffu;  // the bits of `far` where the path was not dry
+static const uint NOT_KEPT = 0xffffffffu;  // in `far`: nothing is known of this sample
+static const uint IS_WATER = 0xffffffffu;  // no light has these bits
+static const uint LIT_KEY = 1, LIT_RIM = 2, LIT_SPOT = 4, LIT_LAMP = 8;
 static const float SKY = 1e30;
 static const float NO_SAMPLE = -1.0;       // in the fourth number of `veil`: this pixel takes no sample here
-bool is_kept(Remembered r) { return asuint(r.far) != NOT_KEPT; }
+bool is_kept(Remembered r) { return r.far != NOT_KEPT; }
+bool is_water(Remembered r) { return is_kept(r) && r.light.x == IS_WATER; }
+bool is_dry(Remembered r) { return is_kept(r) && r.light.x != IS_WATER; }
+// Water that can be kept: a level plane, not a piece.
+bool is_level(Hit h) { return h.distance > 0.0 && h.row == NO_PIECE && all(h.normal == float3(0, 0, 1)); }
 
 // Does this path run with the time? Set it before the first random number.
 static bool running = false;
