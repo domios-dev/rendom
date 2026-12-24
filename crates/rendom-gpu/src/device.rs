@@ -155,6 +155,10 @@ impl Device {
         self.0.core.options.speed
     }
 
+    pub fn has_validation(&self) -> bool {
+        self.0.core.options.validation
+    }
+
     /// What the validation layer has said so far. Always empty without validation.
     pub fn complaints(&self) -> Vec<String> {
         lock(&COMPLAINTS).clone()

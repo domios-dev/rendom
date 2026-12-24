@@ -142,8 +142,7 @@ impl Device {
                     .stage(vk::ShaderStageFlags::COMPUTE)
                     .module(m)
                     .name(c"main");
-                let name = std::ffi::CString::new(s.name.rsplit(':').next().unwrap_or("main"))
-                    .unwrap_or_default();
+                let name = std::ffi::CString::new(s.entry.as_str()).unwrap_or_default();
                 // DISPATCH_BASE: a pass can be cut into parts that keep the thread numbers of the whole
                 let ci = vk::ComputePipelineCreateInfo::default()
                     .layout(k.pipe_layout)

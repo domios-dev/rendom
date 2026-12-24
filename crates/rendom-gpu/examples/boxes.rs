@@ -13,6 +13,8 @@ const HELP: &str = "boxes: falling boxes, drawn with ray queries
   --frames N     frames to draw; the last one is written (3)
   --size WxH     (540x960)
   --time S       film time of the first frame in seconds (1.5)
+  --target MS    planned length of one submission
+  --share S      largest share of the card, 0 to 1
   --gentle       short submissions and low priority
   --validate     with the validation layer
   --out FILE     write the last frame as PPM
@@ -36,6 +38,8 @@ struct Args {
     frames: u32,
     size: (u32, u32),
     time: f32,
+    target: Option<f64>,
+    share: Option<f64>,
     gentle: bool,
     validate: bool,
     json: bool,
@@ -49,6 +53,8 @@ fn args() -> Result<Args> {
         frames: 3,
         size: (540, 960),
         time: 1.5,
+        target: None,
+        share: None,
         gentle: false,
         validate: false,
         json: false,
@@ -70,6 +76,8 @@ fn args() -> Result<Args> {
                         .ok_or_else(|| bad(&v))
                 })?
             }
+            "--target" => a.target = Some(next().and_then(|v| v.parse().map_err(|_| bad(&v)))?),
+            "--share" => a.share = Some(next().and_then(|v| v.parse().map_err(|_| bad(&v)))?),
             "--out" => a.out = Some(next()?),
             "--gentle" => a.gentle = true,
             "--validate" => a.validate = true,
@@ -128,6 +136,11 @@ fn draw(a: &Args) -> Result<()> {
     let shape = gpu.unit_box()?;
     let scene = gpu.scene_accel("boxes", a.boxes, std::slice::from_ref(&shape))?;
     let mut runner = Runner::new(&gpu);
+    let mut pace = runner.pace();
+    pace.target_ms = a.target.unwrap_or(pace.target_ms);
+    pace.share = a.share.unwrap_or(pace.share);
+    runner.set_pace(pace);
+    let (mut gpu_ms, mut wall_ms, mut longest) = (vec![], vec![], vec![]);
     let (w, h) = a.size;
     let mut last = vec![];
     for f in 0..a.frames {
@@ -192,7 +205,24 @@ fn draw(a: &Args) -> Result<()> {
                 r.longest_submission_ms
             );
         }
+        gpu_ms.push(r.gpu_ms);
+        wall_ms.push(r.wall_ms);
+        longest.push(r.longest_submission_ms);
         last = done.values::<[f32; 4]>(pixels)?;
+    }
+    let show = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        let at = |p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
+        format!("{:.2} / {:.2} / {:.2}", at(0.5), at(0.95), at(1.0))
+    };
+    if a.frames > 0 {
+        eprintln!(
+            "{} frames, median / 95th / largest in ms: GPU {}, wall {}, longest submission {}",
+            a.frames,
+            show(gpu_ms),
+            show(wall_ms),
+            show(longest)
+        );
     }
     if let Some(out) = &a.out {
         let mut file = format!("P6\n{w} {h}\n255\n").into_bytes();

@@ -12,3 +12,7 @@ bytemuck = "1"
 rendom-gpu = { path = "../rendom-gpu" }
 rendom-shader = { path = "../rendom-shader" }
 serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"
+sha2 = "0.10"
