@@ -129,6 +129,25 @@ pub struct FilmTime {
     pub strikes: Strikes,
 }
 
+impl FilmTime {
+    /// Reads a time file. A mistake in the text names file and line.
+    pub fn read(file: &str, text: &str) -> Result<Self, Error> {
+        serde_json::from_str(text).map_err(|error| {
+            let code = match error.classify() {
+                serde_json::error::Category::Data => "clock.invalid_value",
+                _ => "clock.invalid_json",
+            };
+            Error::new(
+                Failure::Refused,
+                code,
+                error.to_string(),
+                "correct this line; the form: {\"rate\": [24, 1], \"end\": 240000, \"strikes\": {\"tower.hit\": 48000}}",
+            )
+            .at(file, error.line() as u32)
+        })
+    }
+}
+
 /// A time as it is written in a scene: `"tower.hit"`, `"tower.hit+0.2"`, `"tower.hit-1"`,
 /// or plain seconds as a number.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -78,6 +78,7 @@ pub fn state_at(scene: &Scene, strikes: &Strikes, tick: Tick) -> Result<FrameSta
             vfov: number(a.vfov, b.vfov),
             focus: number(a.focus, b.focus),
             aperture: number(a.aperture, b.aperture),
+            shift: std::array::from_fn(|i| number(a.shift[i], b.shift[i])),
         }
     })?;
     let objects = scene
