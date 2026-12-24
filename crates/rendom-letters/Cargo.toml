@@ -1,0 +1,24 @@
+[package]
+name = "rendom-letters"
+description = "Fonts and text to sharp distance layers, hand-ordered paths, point tables and legibility warnings."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+rendom-core = { path = "../rendom-core" }
+rendom-files = { path = "../rendom-files" }
+rendom-image = { path = "../rendom-image" }
+rustybuzz = { version = "0.20", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ttf-parser = "0.25"
+unic-ucd-name = "0.9"
+
+[dev-dependencies]
+rendom-output = { path = "../rendom-output" }
+rendom-scene = { path = "../rendom-scene" }
+rendom-sheet = { path = "../rendom-sheet" }
+tempfile = "3"
