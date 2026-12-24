@@ -172,3 +172,28 @@ fn a_graph_is_text_and_its_mistakes_are_all_named() {
         ]
     );
 }
+
+#[test]
+fn finished_parameters_are_public_and_refuse_nonsense() {
+    let with = |set: &str| {
+        let text = format!(r#"[{{"name": "fly", "operator": "arrival", "set": {set}}}]"#);
+        let graph: Graph = serde_json::from_str(&text).unwrap();
+        arrival::Arrival::of(&graph.nodes[0], &strikes(192_000))
+    };
+    assert_eq!(
+        with(r#"{"land": "tower.hit-1", "flight": 0.62, "power": 2.2}"#).unwrap(),
+        arrival::Arrival {
+            land: 144_000,
+            flight: 29_760,
+            power: 2.2
+        }
+    );
+    for bad in [
+        r#"{"land": 1, "flight": 0, "power": 2.2}"#,
+        r#"{"land": 1, "flight": 0.000001, "power": 2.2}"#,
+        r#"{"land": 1, "flight": 0.62, "power": -1}"#,
+        r#"{"flight": 0.62, "power": 2.2}"#,
+    ] {
+        assert_eq!(with(bad).unwrap_err().code, "operator.parameter", "{bad}");
+    }
+}
