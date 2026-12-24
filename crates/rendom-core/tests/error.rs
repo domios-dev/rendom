@@ -48,3 +48,35 @@ fn names_are_checked_and_ids_come_from_the_name_alone() {
     // Stored: a changed function would change every id layer and every seed.
     assert_eq!(Name::new("a").unwrap().object_id().0, 0xe40c_292c);
 }
+
+#[test]
+fn a_member_has_one_stroke_and_its_own_word_in_shaders() {
+    for good in ["west_tower/roof", "tower/3", "tower/3.glow", "row_2/3b"] {
+        let name = Name::new(good).unwrap();
+        assert!(name.is_member() && name.as_str() == good);
+    }
+    for bad in [
+        "tower/",
+        "/3",
+        "tower//3",
+        "tower/3/4",
+        "tower/_a",
+        "tower/A",
+        "tower.a/3",
+        "3/tower",
+        "tower/3.4",
+        "tower/3.",
+        "tower/-1",
+        "a\\b",
+    ] {
+        assert_eq!(Name::new(bad).unwrap_err().code, "name.invalid", "{bad}");
+    }
+    let word = |text| Name::new(text).unwrap().in_shader();
+    assert_eq!(word("west_tower/roof"), "WEST_TOWER_part_ROOF");
+    assert_eq!(word("tower/3.glow"), "TOWER_part_3_GLOW");
+    // Names that a person may write beside the member never become the same word.
+    for other in ["tower_3", "tower_part_3", "tower__3", "tower.part_3"] {
+        assert_ne!(word("tower/3"), word(other), "{other}");
+    }
+    assert!(!Name::new("tower.hit").unwrap().is_member());
+}

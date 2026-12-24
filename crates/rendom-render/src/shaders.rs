@@ -128,10 +128,7 @@ impl Shaders {
 pub fn names(scene: &Scene, look: Option<&Look>) -> Result<String, Error> {
     let mut lines = BTreeMap::new();
     let mut add = |prefix: &str, name: &Name, value: String| {
-        let word = format!(
-            "{prefix}_{}",
-            name.as_str().replace('.', "_").to_uppercase()
-        );
+        let word = format!("{prefix}_{}", name.in_shader());
         match lines.insert(word.clone(), value) {
             None => Ok(()),
             Some(_) => Err(refused(

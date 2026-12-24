@@ -130,9 +130,10 @@ pub struct FilmTime {
 }
 
 impl FilmTime {
-    /// Reads a time file. A mistake in the text names file and line.
+    /// Reads a time file. A mistake in the text names file and line. The mark that some Windows
+    /// editors put in front of a text does no harm.
     pub fn read(file: &str, text: &str) -> Result<Self, Error> {
-        serde_json::from_str(text).map_err(|error| {
+        serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|error| {
             let code = match error.classify() {
                 serde_json::error::Category::Data => "clock.invalid_value",
                 _ => "clock.invalid_json",
@@ -193,13 +194,24 @@ impl When {
         })
     }
 
-    /// The finished tick.
+    /// The finished tick. A moment that the card cannot count to, more than twelve hours before or
+    /// after the start of the film, is refused.
     pub fn resolve(&self, strikes: &Strikes) -> Result<Tick, Error> {
         let start = match &self.strike {
             Some(name) => strikes.get(name)?,
             None => Tick(0),
         };
-        Ok(start + self.plus)
+        let tick = start.0.checked_add(self.plus.0);
+        let small = tick.filter(|tick| i32::try_from(*tick).is_ok());
+        small.map(Tick).ok_or_else(|| {
+            let written = serde_json::to_string(self).unwrap_or_default();
+            Error::new(
+                Failure::Refused,
+                "clock.outside",
+                format!("{written} is more than twelve hours from the start of the film"),
+                "write an earlier time; rendom clock show lists the strikes",
+            )
+        })
     }
 }
 

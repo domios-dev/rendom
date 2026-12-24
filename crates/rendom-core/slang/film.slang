@@ -13,7 +13,8 @@
 //
 // Names of the film: `import names;` gives OBJECT_BALL, the id of the object `ball`, and places in a
 // small buffer of numbers, read with filmValue(VALUE_WINDOW_LIGHT) for a track at this moment, and in
-// film_surface with filmValue3(LOOK_COLOUR) for a value of the look at hand.
+// film_surface with filmValue3(LOOK_COLOUR) for a value of the look at hand. Names are in capitals; a
+// member of a part or repeat, `west_tower/roof`, is OBJECT_WEST_TOWER_part_ROOF.
 module film;
 
 // The moment of the time sample. Functions depend on it and on their arguments only.

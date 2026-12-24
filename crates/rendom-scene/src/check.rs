@@ -80,6 +80,21 @@ pub(crate) fn check_located(
                 &format!("/objects/{i}"),
             ));
         }
+        // The engine makes such names when it unfolds parts and repeats; a text holds none.
+        if located.is_some() && object.name.is_member() {
+            errors.push(locate(
+                refused(
+                    "scene.stroke_name",
+                    format!(
+                        "object name \"{}\" must not contain a stroke (strokes are for members of parts and repeats)",
+                        object.name
+                    ),
+                    &format!("write \"{}\"", object.name.as_str().replace('/', "_")),
+                ),
+                &format!("/objects/{i}/name"),
+                &format!("/objects/{i}"),
+            ));
+        }
         if !names.insert(&object.name) {
             errors.push(locate(
                 refused(
@@ -103,6 +118,21 @@ pub(crate) fn check_located(
                         group.name
                     ),
                     &format!("rename \"{}\" to \"{suggested}\"", group.name),
+                ),
+                &format!("/groups/{j}/name"),
+                &format!("/groups/{j}"),
+            ));
+        }
+        // The engine makes such names when it unfolds parts and repeats; a text holds none.
+        if located.is_some() && group.name.is_member() {
+            errors.push(locate(
+                refused(
+                    "scene.stroke_name",
+                    format!(
+                        "group name \"{}\" must not contain a stroke (strokes are for members of parts and repeats)",
+                        group.name
+                    ),
+                    &format!("write \"{}\"", group.name.as_str().replace('/', "_")),
                 ),
                 &format!("/groups/{j}/name"),
                 &format!("/groups/{j}"),
