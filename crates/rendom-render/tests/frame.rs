@@ -500,7 +500,7 @@ fn the_list_of_shaders_does_not_depend_on_the_folder() {
     for path in [
         "film/field.slang",
         "film/grey_stone.slang",
-        "render/trace.slang",
+        "geometry/trace.slang",
         "core/hit.slang",
         "motion/arrival.slang",
     ] {

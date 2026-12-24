@@ -53,6 +53,7 @@ fn moment(tick: i64) -> Moment {
         frame: 0,
         field: FAR,
         pixel: 0.001,
+        values: None,
     }
 }
 
@@ -70,7 +71,7 @@ impl Card {
         rays: &[Ray],
     ) -> (Vec<Hit>, Vec<u32>, Counts) {
         let mut g = Graph::new(format!("tick {}", at.tick.0));
-        let mut frame = self.geometry.frame(&mut g, &self.kernels, landed).unwrap();
+        let mut frame = self.geometry.frame(&mut g, landed).unwrap();
         let places = (!now.is_empty()).then(|| {
             let places = g.temp_buffer("places", PIECE_BYTES * now.len() as u64);
             g.upload(places, now);
@@ -202,6 +203,7 @@ fn compare_with_plain(shift: f32) {
             ],
             planes: vec![floor],
             field: field("balls"),
+            ..World::default()
         });
         // the first of each object have landed, all others are somewhere else at this moment
         let landed = [30, 60];
@@ -621,6 +623,11 @@ fn the_pattern_stays_with_the_block() {
         let (hits, ..) = card.ask(&[0], now, moment(0), &aim(now));
         for ((i, _, spot), (a, b)) in spots.iter().zip(base.iter().zip(&hits)) {
             assert_eq!((a.piece, b.piece), (rest[*i].id, rest[*i].id));
+            // the turn of the hit leads from the pattern's axes to the world
+            let from_anchor = plain::rotate(b.turn, wide(b.pattern_point));
+            let own = plain::rotate_back(now[*i].turn, sub(wide(b.place), wide(now[*i].place)));
+            let there = plain::rotate(now[*i].turn, sub(own, wide(anchors[*i])));
+            assert!(length(sub(from_anchor, there)) < 1e-4, "{b:?}");
             // by hand: metres from the anchor, along its axes
             let own: plain::V = std::array::from_fn(|k| {
                 f64::from(spot[k]) * 0.5 * f64::from(sizes[*i][k]) - f64::from(anchors[*i][k])
@@ -715,6 +722,7 @@ fn a_frame_does_not_depend_on_its_neighbours() {
         }],
         planes: vec![],
         field: field("balls"),
+        ..World::default()
     };
     let rays = camera_rays(&camera([0.0, -20.0, 9.0], [0.0, 6.0, 1.0]));
     // the pixels of a frame of 4 samples, and the landed rows
@@ -722,10 +730,7 @@ fn a_frame_does_not_depend_on_its_neighbours() {
         let open = -400_000 + frame * 2000;
         let landed = rests(&table, &graph, open, open + 1000);
         let mut g = Graph::new(format!("frame {frame}"));
-        let mut now = card
-            .geometry
-            .frame(&mut g, &card.kernels, &[landed])
-            .unwrap();
+        let mut now = card.geometry.frame(&mut g, &[landed]).unwrap();
         let list = g.temp_buffer("rays", RAY_BYTES * rays.len() as u64);
         g.upload(list, &rays);
         let mut read = vec![];
@@ -806,6 +811,7 @@ fn the_layers_tell_the_truth() {
         ],
         planes: vec![],
         field: field("balls"),
+        ..World::default()
     });
     // the second of b flies: 3 cm to the right, 6 cm down and a turn until the next frame
     let mut now = resting(&[a.clone(), b.clone()].concat());
@@ -830,7 +836,7 @@ fn the_layers_tell_the_truth() {
         };
         let rays = camera_rays(&camera);
         let mut g = Graph::new("layers");
-        let mut frame = card.geometry.frame(&mut g, &card.kernels, &[1, 1]).unwrap();
+        let mut frame = card.geometry.frame(&mut g, &[1, 1]).unwrap();
         let upload = |g: &mut Graph, v: &[PieceNow]| {
             let id = g.temp_buffer("places", 48 * v.len() as u64);
             g.upload(id, v);
@@ -1009,6 +1015,7 @@ fn a_box_is_the_same_as_piece_and_as_field() {
             pieces: if as_piece { vec![pieces] } else { vec![] },
             planes: vec![floor],
             field: if as_piece { None } else { field("box") },
+            ..World::default()
         });
         let landed: &[usize] = if as_piece { &[1] } else { &[] };
         let (hits, ..) = card.ask(landed, &[], moment(0), &rays);
@@ -1173,7 +1180,7 @@ fn near_stones_carry_their_relief() {
         hits.len(),
         deep * 1e3
     );
-    assert!(other < 80, "{other}");
+    assert!(other < 15, "{other}");
     assert!(shown > 1000 && deep > 0.01);
 
     // far away the box is all, and in between the relief comes in without a jump
@@ -1244,15 +1251,9 @@ fn careless_calls_are_named() {
     let code = |r: rendom_gpu::Result<Now>| r.err().unwrap().code;
 
     let mut g = Graph::new("wrong");
-    assert_eq!(
-        code(card.geometry.frame(&mut g, &card.kernels, &[])),
-        "geometry.landed"
-    );
-    assert_eq!(
-        code(card.geometry.frame(&mut g, &card.kernels, &[11])),
-        "geometry.landed"
-    );
-    let mut now = card.geometry.frame(&mut g, &card.kernels, &[5]).unwrap();
+    assert_eq!(code(card.geometry.frame(&mut g, &[])), "geometry.landed");
+    assert_eq!(code(card.geometry.frame(&mut g, &[11])), "geometry.landed");
+    let mut now = card.geometry.frame(&mut g, &[5]).unwrap();
     assert_eq!(
         now.sample(&mut g, None, moment(0)).unwrap_err().code,
         "geometry.no_places"
@@ -1306,10 +1307,7 @@ fn careless_calls_are_named() {
     let mut graphs = Vec::new();
     for landed in [4, 7] {
         let mut g = Graph::new(format!("{landed} landed"));
-        let mut now = card
-            .geometry
-            .frame(&mut g, &card.kernels, &[landed])
-            .unwrap();
+        let mut now = card.geometry.frame(&mut g, &[landed]).unwrap();
         now.end(&mut g);
         graphs.push((g, now));
     }
@@ -1318,7 +1316,7 @@ fn careless_calls_are_named() {
     let done = card.runner.run(late).unwrap();
     card.geometry.finish(&done, late_now).unwrap();
     let mut g = Graph::new("7 landed again");
-    let mut again = card.geometry.frame(&mut g, &card.kernels, &[7]).unwrap();
+    let mut again = card.geometry.frame(&mut g, &[7]).unwrap();
     again.end(&mut g);
     let done = card.runner.run(early).unwrap();
     card.geometry.finish(&done, early_now).unwrap();

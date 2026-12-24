@@ -3,13 +3,13 @@
 use bytemuck::{Pod, Zeroable};
 use rendom_core::math::{Turn, Vec3};
 use rendom_core::{ObjectId, PieceRest};
-use rendom_gpu::{Error, Result};
+use rendom_gpu::{Buffer, Error, Result};
 use rendom_shading::Stone;
 use std::path::{Path, PathBuf};
 
 /// Everything rays can meet during a film. Only the places of flying pieces and the field
 /// change with time.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct World<'a> {
     /// The pieces, object by object. The rows of all objects are counted on, in this order.
     pub pieces: Vec<Pieces<'a>>,
@@ -17,6 +17,8 @@ pub struct World<'a> {
     pub planes: Vec<Plane>,
     /// The distance field of the film.
     pub field: Option<Field>,
+    /// The records of all pieces, joined in this order, if they lie on the card already.
+    pub joined: Option<Buffer>,
 }
 
 /// The pieces of one object in the order of its table.
@@ -60,6 +62,8 @@ pub struct Field {
     pub file: PathBuf,
     /// Folders for what it imports, besides its own and that of `rendom-core`.
     pub folders: Vec<PathBuf>,
+    /// Generated files it may import: name and text, such as `names.slang`.
+    pub files: Vec<(String, String)>,
 }
 
 impl Field {
@@ -68,6 +72,7 @@ impl Field {
         Self {
             file: file.as_ref().into(),
             folders: Vec::new(),
+            files: Vec::new(),
         }
     }
 }
@@ -87,6 +92,15 @@ impl World<'_> {
                 "geometry.too_many_pieces",
                 format!("{rows} pieces; a world holds at most {MOST_PIECES}"),
                 "Make fewer and larger pieces, or draw the smallest as points.",
+            );
+        }
+        if let Some(joined) = &self.joined
+            && joined.size() < (rows * size_of::<PieceRest>()) as u64
+        {
+            return refused(
+                "geometry.joined",
+                format!("'{}' is too small for {rows} pieces", joined.name()),
+                "Join the tables of all objects in the order of World::pieces.",
             );
         }
         for (i, pieces) in self.pieces.iter().enumerate() {

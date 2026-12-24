@@ -1,6 +1,6 @@
 //! Depth, normal, motion, ids and masks from finished hits.
 
-use crate::geometry::{Now, Range, top_ranges};
+use crate::geometry::{Now, Range, VALUES, top_ranges};
 use crate::world::refused;
 use bytemuck::{Pod, Zeroable};
 use rendom_core::math::{Vec3, add, dot, scale, sub};
@@ -169,8 +169,13 @@ impl Now {
         let landed = list(g, "landed rows", &self.landed_ranges);
         let standing = list(g, "standing rows", &standing);
         let nobody = g.buffer(&self.unused_now);
-        g.pass("layers", &self.kernels.layers)
-            .constants("params", &params)
+        let kernel = &self.kernels.layers;
+        let pass = g.pass("layers", kernel);
+        let pass = match moment.values {
+            Some(values) if kernel.layout().param(VALUES).is_some() => pass.read(VALUES, values),
+            _ => pass,
+        };
+        pass.constants("params", &params)
             .read("rays", rays)
             .read("hits", hits)
             .read("now", self.now.unwrap_or(nobody))

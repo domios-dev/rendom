@@ -8,11 +8,11 @@
 //! let mut geometry = Geometry::new(gpu, kernels, &world)?;           // once for a film
 //!
 //! let mut g = rendom_graph::Graph::new("frame 40");
-//! let mut now = geometry.frame(&mut g, kernels, landed)?;            // landed rows of each object
+//! let mut now = geometry.frame(&mut g, landed)?;                     // landed rows of each object
 //! let (rays, hits) = (g.buffer(camera_rays), g.temp_buffer("hits", 1080 * 1920 * HIT_BYTES));
 //! let pieces = g.temp_buffer("pieces now", 48 * geometry.rows() as u64);
 //! g.upload(pieces, places);                                          // or a pass of rendom-motion
-//! now.sample(&mut g, Some(pieces), Moment { tick: Tick(80_750), frame: 40, field: EVERYWHERE, pixel: 3e-4 })?;
+//! now.sample(&mut g, Some(pieces), Moment { tick: Tick(80_750), frame: 40, field: EVERYWHERE, pixel: 3e-4, values: None })?;
 //! now.trace(&mut g, rays, hits, [1080, 1920]);                       // Ray -> Hit
 //! let hits = g.read_back(hits);
 //! now.end(&mut g);
@@ -33,10 +33,14 @@
 //! - A ray that starts inside a stone or a field finds the way out. The normal always points out of the solid.
 mod geometry;
 mod layers;
+mod stone;
 mod world;
 
-pub use geometry::{Counts, EVERYWHERE, Geometry, HIT_BYTES, Moment, Now, PIECE_BYTES, RAY_BYTES};
+pub use geometry::{
+    Compile, Counts, EVERYWHERE, Geometry, HIT_BYTES, Moment, Now, PIECE_BYTES, RAY_BYTES,
+};
 pub use layers::{Layers, Next, View, Wanted};
+pub use stone::stone_of;
 pub use world::{Field, MOST_PIECES, Pieces, Plane, World};
 
 /// The folder with this crate's shaders; `start.slang` is for others, too.

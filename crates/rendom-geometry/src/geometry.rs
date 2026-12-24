@@ -6,7 +6,7 @@ use bytemuck::{Pod, Zeroable};
 use rendom_core::math::Vec3;
 use rendom_core::{Hit, PieceNow, PieceRest, Ray, Tick};
 use rendom_gpu::{Accel, Buffer, Device, Instance, Kernel, Memory, Result};
-use rendom_graph::{AccelId, BufferId, Finished, Graph, KernelId, Kernels, Readback};
+use rendom_graph::{AccelId, BufferId, Finished, Graph, Kernels, Readback};
 use rendom_shader::ShaderSource;
 use rendom_shading::Stone;
 use serde::Serialize;
@@ -20,6 +20,8 @@ pub const HIT_BYTES: u64 = size_of::<Hit>() as u64;
 pub const PIECE_BYTES: u64 = size_of::<PieceNow>() as u64;
 /// A box for [`Moment::field`] when nobody knows where the field ends. Slower than a true one.
 pub const EVERYWHERE: [Vec3; 2] = [[-1e5; 3], [1e5; 3]];
+/// The buffer a film's field may read, by the module `names` of the renderer.
+pub(crate) const VALUES: &str = "film_values";
 /// The length of a row of shadow rays: the card takes at most 65,535 groups in one direction.
 const SHADOW_ROW: u32 = 4096;
 
@@ -36,6 +38,21 @@ pub struct Moment {
     /// Size of a pixel one metre in front of the camera: `Camera::pixel_size(1.0, height)`. It
     /// decides how far away stones still carry their relief. 0: everywhere, which is slow.
     pub pixel: f32,
+    /// The buffer `film_values`, if the field asks for one.
+    pub values: Option<BufferId>,
+}
+
+/// Makes kernels of shaders: [`Kernels`], or what a renderer has of its own.
+pub trait Compile {
+    /// The last good version, if this source has been compiled before.
+    fn kernel(&mut self, source: &ShaderSource) -> Result<Kernel>;
+}
+
+impl Compile for Kernels {
+    fn kernel(&mut self, source: &ShaderSource) -> Result<Kernel> {
+        let id = self.add(source.clone())?;
+        Ok(self.get(id).clone())
+    }
 }
 
 /// What a frame has asked, and how the marches ended.
@@ -101,7 +118,8 @@ struct WorldParams {
 /// [`Geometry::finish`] notices when they were not.
 pub struct Geometry {
     gpu: Device,
-    ids: KernelIds,
+    sources: [ShaderSource; 6],
+    kernels: FrameKernels,
     shape: Accel,
     empty: Accel,
     rest: Buffer,
@@ -116,15 +134,6 @@ pub struct Geometry {
     flying: Option<Accel>,
     landed: Landed,
     steps: u32,
-}
-
-struct KernelIds {
-    flying: KernelId,
-    landed: KernelId,
-    trace: KernelId,
-    shadow: KernelId,
-    layers: KernelId,
-    mask: KernelId,
 }
 
 /// The second structure, and what is known of its content.
@@ -282,30 +291,52 @@ fn with_field(source: ShaderSource, field: Option<&Field>) -> Result<ShaderSourc
     for folder in &field.folders {
         source = source.include_dir(folder);
     }
+    for (name, text) in &field.files {
+        source = source.with_file(name, text.as_str());
+    }
     Ok(source)
+}
+
+impl FrameKernels {
+    fn new(sources: &[ShaderSource; 6], compile: &mut dyn Compile) -> Result<Self> {
+        let [flying, landed, trace, shadow, layers, mask] = sources;
+        Ok(Self {
+            flying: compile.kernel(flying)?,
+            landed: compile.kernel(landed)?,
+            trace: compile.kernel(trace)?,
+            shadow: compile.kernel(shadow)?,
+            layers: compile.kernel(layers)?,
+            mask: compile.kernel(mask)?,
+        })
+    }
 }
 
 impl Geometry {
     /// Brings a world to the card and compiles the shaders, the film's field among them.
-    pub fn new(gpu: &Device, kernels: &mut Kernels, world: &World) -> Result<Self> {
+    pub fn new(gpu: &Device, compile: &mut dyn Compile, world: &World) -> Result<Self> {
         world.check()?;
         let source = |name: &str| ShaderSource::file(format!("{SLANG_FOLDER}/{name}.slang"));
         let plain = |name: &str| source(name).include_dir(rendom_core::SLANG_FOLDER);
         let field = world.field.as_ref();
-        let ids = KernelIds {
-            flying: kernels.add(plain("instances").define("LANDED", 0))?,
-            landed: kernels.add(plain("instances").define("LANDED", 1))?,
-            trace: kernels.add(with_field(source("trace"), field)?)?,
-            shadow: kernels.add(with_field(source("shadow"), field)?)?,
-            layers: kernels.add(with_field(source("layers"), field)?)?,
-            mask: kernels.add(plain("mask"))?,
-        };
+        let sources = [
+            plain("instances").define("LANDED", 0),
+            plain("instances").define("LANDED", 1),
+            with_field(source("trace"), field)?,
+            with_field(source("shadow"), field)?,
+            with_field(source("layers"), field)?,
+            plain("mask"),
+        ];
+        let kernels = FrameKernels::new(&sources, compile)?;
 
         let mut rest: Vec<PieceRest> = Vec::new();
         let mut objects = Vec::new();
+        let mut rows = 0;
         for pieces in &world.pieces {
-            objects.push([rest.len() as u32, pieces.rest.len() as u32]);
-            rest.extend_from_slice(pieces.rest);
+            objects.push([rows, pieces.rest.len() as u32]);
+            rows += pieces.rest.len() as u32;
+            if world.joined.is_none() {
+                rest.extend_from_slice(pieces.rest);
+            }
         }
         let stones: Vec<Option<Stone>> = world.pieces.iter().map(|p| p.stone).collect();
         let mut planes = world.planes.clone();
@@ -320,10 +351,14 @@ impl Geometry {
         commands.build(&empty, Some((&nothing, 1)))?;
         gpu.submit(commands)?;
         Ok(Self {
-            ids,
+            sources,
+            kernels,
             shape,
             empty,
-            rest: gpu.upload("pieces at rest", &rest)?,
+            rest: match &world.joined {
+                Some(joined) => joined.clone(),
+                None => gpu.upload("pieces at rest", &rest)?,
+            },
             relief: relief(gpu, &stones)?,
             stones,
             planes: gpu.upload("planes", &planes)?,
@@ -341,6 +376,12 @@ impl Geometry {
             steps: 256,
             gpu: gpu.clone(),
         })
+    }
+
+    /// Takes the newest good kernels, after `Kernels::reload`. Frames under way keep theirs.
+    pub fn reload(&mut self, compile: &mut dyn Compile) -> Result<()> {
+        self.kernels = FrameKernels::new(&self.sources, compile)?;
+        Ok(())
     }
 
     /// The rows of all objects together: the length of the buffer of [`PieceNow`].
@@ -390,7 +431,7 @@ impl Geometry {
 
     /// Begins a frame. `landed` has for each object the number of rows, from the top, that rest
     /// while the shutter is open (`rendom_motion::Motion::landed`).
-    pub fn frame(&mut self, g: &mut Graph, kernels: &Kernels, landed: &[usize]) -> Result<Now> {
+    pub fn frame(&mut self, g: &mut Graph, landed: &[usize]) -> Result<Now> {
         let down = top_ranges(&self.objects, landed)?;
         let objects = || self.objects.iter().zip(landed).enumerate();
         let up = ranges(
@@ -398,15 +439,7 @@ impl Geometry {
                 .map(|(i, ([first, rows], n))| (i as u32, first + *n as u32, rows - *n as u32)),
         );
         let all = self.rows();
-        let get = |id| kernels.get(id).clone();
-        let kernels = FrameKernels {
-            flying: get(self.ids.flying),
-            landed: get(self.ids.landed),
-            trace: get(self.ids.trace),
-            shadow: get(self.ids.shadow),
-            layers: get(self.ids.layers),
-            mask: get(self.ids.mask),
-        };
+        let kernels = self.kernels.clone();
 
         let flying = match total(&up) {
             0 => self.empty.clone(),
@@ -677,8 +710,12 @@ impl Now {
             rays: count,
             pixel: moment.pixel,
         };
-        g.pass(name, kernel)
-            .constants("params", &params)
+        let pass = g.pass(name, kernel);
+        let pass = match moment.values {
+            Some(values) if kernel.layout().param(VALUES).is_some() => pass.read(VALUES, values),
+            _ => pass,
+        };
+        pass.constants("params", &params)
             .read("flying", self.flying)
             .read("landed", self.landed)
             .read("rest", self.graph_rest)

@@ -2,6 +2,12 @@
 #include "world.slang"
 RWStructuredBuffer<Hit> hits;
 
+// First `b`, then `a`.
+float4 turnAfter(float4 a, float4 b)
+{
+    return float4(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz));
+}
+
 [shader("compute")] [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
@@ -10,7 +16,7 @@ void main(uint3 id : SV_DispatchThreadID)
     Ray ray = { float3(0.0), 0.0, float3(0, 0, 1), 0.0 };
     if (inside) ray = rays[at];
     uint kind = kindOf(ray);
-    Hit hit = { float3(0.0), -1.0, float3(0.0), 0, float3(0.0), NO_PIECE, float3(0.0), 0, float3(0.0), NO_PIECE };
+    Hit hit = { float3(0.0), -1.0, float3(0.0), 0, float3(0.0), NO_PIECE, float3(0.0), 0, float3(0.0), NO_PIECE, float4(0, 0, 0, 1) };
     bool marched = false, ran_out = false;
     Carving carving = { false, false };
     if (kind == 1)
@@ -47,6 +53,7 @@ void main(uint3 id : SV_DispatchThreadID)
             hit.normal = rotate(p.turn, float3(0, 0, 1));
             hit.object = p.object;
             hit.pattern_point = rotateBack(p.turn, place - p.middle);
+            hit.turn = p.turn;
         }
         else if (piece.row != NO_PIECE)
         {
@@ -60,6 +67,7 @@ void main(uint3 id : SV_DispatchThreadID)
             hit.seed = r.seed;
             hit.colour = r.colour;
             hit.row = piece.row;
+            hit.turn = turnAfter(n.turn, r.anchor_turn);
         }
         if (field || plane != 0xffffffffu || piece.row != NO_PIECE)
         {

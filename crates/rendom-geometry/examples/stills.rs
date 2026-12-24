@@ -668,6 +668,7 @@ impl<'a> Player<'a> {
                 .collect(),
             planes: stage.planes.clone(),
             field: stage.field.clone(),
+            ..World::default()
         };
         let mut kernels = Kernels::new(gpu, Compiler::new());
         let geometry = Geometry::new(gpu, &mut kernels, &world)?;
@@ -734,7 +735,7 @@ impl<'a> Player<'a> {
         let next_open = Tick(open.0 + a.step);
         let landed = self.landed(open, Tick(open.0 + stage.shutter));
         let mut g = Graph::new(format!("frame {n}"));
-        let mut now = self.geometry.frame(&mut g, &self.kernels, &landed)?;
+        let mut now = self.geometry.frame(&mut g, &landed)?;
         let [w, h] = a.size;
         let pixels = u64::from(w) * u64::from(h);
         let sum = g.temp_image("sum", ImageDesc::new(w, h, Format::Rgba32Float));
@@ -750,6 +751,7 @@ impl<'a> Player<'a> {
                 frame: n,
                 field: stage.field_box,
                 pixel: stage.parallel.map_or(camera.pixel_size(1.0, h), |_| 0.0),
+                values: None,
             };
             now.sample(&mut g, Some(places), moment)?;
             let [mut right, middle, mut up] = camera.frame(w as f32 / h as f32);

@@ -50,6 +50,13 @@ impl Shaders {
         name: &str,
         file: &str,
     ) -> Result<ShaderSource, Error> {
+        let path = self.film_file(file)?;
+        let path = path.to_string_lossy().replace('\\', "/");
+        Ok(source.with_file(name, format!("#include \"{path}\"\n")))
+    }
+
+    /// Where a file lies that the scene names.
+    pub fn film_file(&self, file: &str) -> Result<PathBuf, Error> {
         let path = self.folder.join(file);
         if !path.is_file() {
             return Err(Error::new(
@@ -62,8 +69,7 @@ impl Shaders {
                 "write the file, or correct its name in the scene; it is relative to the scene file",
             ));
         }
-        let path = path.to_string_lossy().replace('\\', "/");
-        Ok(source.with_file(name, format!("#include \"{path}\"\n")))
+        Ok(path)
     }
 
     /// Compiles and hands the shader to the driver.
@@ -73,7 +79,8 @@ impl Shaders {
             // The engine's own passes compile, so a mistake there is a film function that is
             // missing or has another signature. The author must not repair the engine.
             let place = error.place.as_ref();
-            if place.is_some_and(|place| place.file.starts_with(&ENGINE.replace('\\', "/"))) {
+            let ours = [ENGINE, rendom_geometry::SLANG_FOLDER].map(|f| f.replace('\\', "/"));
+            if place.is_some_and(|place| ours.iter().any(|folder| place.file.starts_with(folder))) {
                 error.next = "write the film's function with its name and signature as they stand \
                               in crates/rendom-core/slang/film.slang"
                     .into();
@@ -105,6 +112,7 @@ impl Shaders {
             (Path::new(ENGINE), "render"),
             (Path::new(rendom_core::SLANG_FOLDER), "core"),
             (Path::new(rendom_motion::SLANG_FOLDER), "motion"),
+            (Path::new(rendom_geometry::SLANG_FOLDER), "geometry"),
         ];
         let inside = roots.iter().find_map(|(root, name)| {
             let root = std::path::absolute(root).ok()?;
