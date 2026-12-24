@@ -1,0 +1,661 @@
+use crate::error::{ExitCode, StoreError};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Standard named collections inside a RENDOM scene document (`docs/AGENT_WORKFLOW.md`, section 3).
+pub const COLLECTIONS: [&str; 3] = ["objects", "groups", "shots"];
+
+/// Kind of change in a revision diff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeOp {
+    Added,
+    Removed,
+    Changed,
+}
+
+/// One structured field or item change between two scene revisions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FieldChange {
+    pub op: ChangeOp,
+    pub what: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to: Option<Value>,
+}
+
+impl FieldChange {
+    /// Human-readable one-line description of this change.
+    pub fn in_words(&self) -> String {
+        match self.op {
+            ChangeOp::Added => match &self.to {
+                Some(Value::Object(_)) => format!("added {}", self.what),
+                Some(v) => format!("added {} = {}", self.what, compact_val(v)),
+                None => format!("added {}", self.what),
+            },
+            ChangeOp::Removed => match &self.from {
+                Some(Value::Object(_)) => format!("removed {}", self.what),
+                Some(v) => format!("removed {} (was {})", self.what, compact_val(v)),
+                None => format!("removed {}", self.what),
+            },
+            ChangeOp::Changed => format!(
+                "changed {} from {} to {}",
+                self.what,
+                self.from
+                    .as_ref()
+                    .map(compact_val)
+                    .unwrap_or_else(|| "none".to_string()),
+                self.to
+                    .as_ref()
+                    .map(compact_val)
+                    .unwrap_or_else(|| "none".to_string()),
+            ),
+        }
+    }
+}
+
+fn compact_val(v: &Value) -> String {
+    serde_json::to_string(v).unwrap_or_else(|_| format!("{v:?}"))
+}
+
+/// Collect all known entity names across `objects`, `groups`, `shots`, plus top-level keys.
+pub fn known_names(scene: &Value) -> Vec<String> {
+    let mut names = BTreeSet::new();
+    if let Some(root) = scene.as_object() {
+        for coll in COLLECTIONS {
+            if let Some(v) = root.get(coll) {
+                match v {
+                    Value::Array(items) => {
+                        for item in items {
+                            if let Some(n) = item.get("name").and_then(Value::as_str) {
+                                names.insert(n.to_string());
+                            }
+                        }
+                    }
+                    Value::Object(map) => {
+                        for k in map.keys() {
+                            names.insert(k.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    names.into_iter().collect()
+}
+
+/// Suggest up to `limit` nearest names by normalized Levenshtein distance / prefix match.
+pub fn nearest_names(query: &str, candidates: &[String], limit: usize) -> Vec<String> {
+    let q = query.to_lowercase();
+    let mut scored: Vec<(usize, &String)> = candidates
+        .iter()
+        .filter_map(|cand| {
+            let c = cand.to_lowercase();
+            let dist = levenshtein(&q, &c);
+            let max_len = q.len().max(c.len()).max(1);
+            let is_sub = c.contains(&q) || q.contains(&c);
+            if is_sub || dist * 2 <= max_len + 1 {
+                Some((dist, cand))
+            } else {
+                None
+            }
+        })
+        .collect();
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, s)| s.clone())
+        .collect()
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0usize; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+enum TargetLocation {
+    ArrayItem { coll: &'static str, index: usize },
+    MapItem { coll: &'static str, key: String },
+    TopLevel { key: String },
+}
+
+fn locate_root(scene: &Value, first_segment: &str) -> Option<TargetLocation> {
+    let root = scene.as_object()?;
+    for coll in COLLECTIONS {
+        if let Some(v) = root.get(coll) {
+            match v {
+                Value::Array(items) => {
+                    if let Some(idx) = items
+                        .iter()
+                        .position(|item| item.get("name").and_then(Value::as_str) == Some(first_segment))
+                    {
+                        return Some(TargetLocation::ArrayItem { coll, index: idx });
+                    }
+                }
+                Value::Object(map)
+                    if map.contains_key(first_segment) => {
+                        return Some(TargetLocation::MapItem {
+                            coll,
+                            key: first_segment.to_string(),
+                        });
+                    }
+                _ => {}
+            }
+        }
+    }
+    if root.contains_key(first_segment) {
+        return Some(TargetLocation::TopLevel {
+            key: first_segment.to_string(),
+        });
+    }
+    None
+}
+
+fn parse_path(path: &str) -> Result<Vec<&str>, StoreError> {
+    let segs: Vec<&str> = path.split('.').collect();
+    if segs.is_empty() || segs.iter().any(|s| s.is_empty()) {
+        return Err(StoreError::new(
+            "scene.unknown_key",
+            format!("invalid path '{path}'"),
+            "use <name>.<key> (for example: person.screen.x)",
+            ExitCode::Usage,
+        ));
+    }
+    Ok(segs)
+}
+
+/// Read the value at a dot-separated `<name>.<key>[.<subkey>...]` path.
+/// Returns `Ok(None)` if the entity exists but the nested key is absent.
+pub fn get_path(scene: &Value, path: &str) -> Result<Option<Value>, StoreError> {
+    let segs = parse_path(path)?;
+    let Some(loc) = locate_root(scene, segs[0]) else {
+        let near = nearest_names(segs[0], &known_names(scene), 3);
+        return Err(StoreError::unknown_name(segs[0], &near));
+    };
+
+    let mut cur: &Value = match &loc {
+        TargetLocation::ArrayItem { coll, index } => &scene[coll][*index],
+        TargetLocation::MapItem { coll, key } => &scene[coll][key],
+        TargetLocation::TopLevel { key } => &scene[key],
+    };
+
+    for &seg in &segs[1..] {
+        match cur {
+            Value::Object(map) => match map.get(seg) {
+                Some(next) => cur = next,
+                None => return Ok(None),
+            },
+            _ => {
+                return Err(StoreError::unknown_key(path, &[]));
+            }
+        }
+    }
+
+    Ok(Some(cur.clone()))
+}
+
+/// Set a dot-separated `<name>.<key>[.<subkey>...]` path on `scene`.
+pub fn set_path(scene: &mut Value, path: &str, value: Value) -> Result<(), StoreError> {
+    let segs = parse_path(path)?;
+    let Some(loc) = locate_root(scene, segs[0]) else {
+        let near = nearest_names(segs[0], &known_names(scene), 3);
+        return Err(StoreError::unknown_name(segs[0], &near));
+    };
+
+    if segs.len() == 1 {
+        match loc {
+            TargetLocation::TopLevel { key } => {
+                if let Some(root) = scene.as_object_mut() {
+                    root.insert(key, value);
+                    return Ok(());
+                }
+                return Err(StoreError::unknown_key(path, &[]));
+            }
+            _ => {
+                return Err(StoreError::unknown_key(
+                    path,
+                    &["specify <name>.<key> to edit a field".to_string()],
+                ));
+            }
+        }
+    }
+
+    // Disallow renaming an entity through `set <name>.name ...` to empty/non-string or conflicting name.
+    if segs.len() == 2 && segs[1] == "name" {
+        let Some(new_name) = value.as_str() else {
+            return Err(StoreError::unknown_key(
+                path,
+                &["name must be a non-empty string".to_string()],
+            ));
+        };
+        if new_name.trim().is_empty() {
+            return Err(StoreError::unknown_key(
+                path,
+                &["name must be a non-empty string".to_string()],
+            ));
+        }
+        if new_name != segs[0] && locate_root(scene, new_name).is_some() {
+            return Err(StoreError::duplicate_name(new_name));
+        }
+    }
+
+    let mut cur: &mut Value = match loc {
+        TargetLocation::ArrayItem { coll, index } => &mut scene[coll][index],
+        TargetLocation::MapItem { coll, key } => &mut scene[coll][key],
+        TargetLocation::TopLevel { key } => &mut scene[key],
+    };
+
+    for &seg in &segs[1..segs.len() - 1] {
+        match cur {
+            Value::Object(map) => {
+                cur = map
+                    .entry(seg.to_string())
+                    .or_insert_with(|| Value::Object(Map::new()));
+            }
+            _ => {
+                return Err(StoreError::unknown_key(path, &[]));
+            }
+        }
+    }
+
+    let last = *segs.last().unwrap();
+    match cur {
+        Value::Object(map) => {
+            map.insert(last.to_string(), value);
+            Ok(())
+        }
+        _ => Err(StoreError::unknown_key(path, &[])),
+    }
+}
+
+/// Add a named JSON object into `collection` (`"objects"`, `"groups"`, or `"shots"`).
+/// Returns `Ok(true)` if added, `Ok(false)` if an identical entry already existed (idempotent noop).
+pub fn add_item(scene: &mut Value, collection: &str, item: Value) -> Result<bool, StoreError> {
+    if !COLLECTIONS.contains(&collection) {
+        return Err(StoreError::unknown_key(
+            collection,
+            &COLLECTIONS.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        ));
+    }
+    let Some(item_obj) = item.as_object() else {
+        return Err(StoreError::new(
+            "scene.unknown_key",
+            "added entry must be a JSON object with a 'name' field",
+            "provide a JSON object such as {\"name\": \"lamp\", \"class\": \"prop\", \"size\": [0.3, 0.3, 0.5]}",
+            ExitCode::Usage,
+        ));
+    };
+    let Some(name) = item_obj.get("name").and_then(Value::as_str) else {
+        return Err(StoreError::new(
+            "scene.unknown_key",
+            "added entry is missing a string 'name' field",
+            "include \"name\": \"<unique_name>\" in the object",
+            ExitCode::Usage,
+        ));
+    };
+    if name.trim().is_empty() {
+        return Err(StoreError::new(
+            "scene.unknown_key",
+            "added entry has an empty 'name' field",
+            "provide a non-empty string for \"name\"",
+            ExitCode::Usage,
+        ));
+    }
+
+    // Check across all collections for an existing entity of the same name.
+    if let Some(loc) = locate_root(scene, name) {
+        match loc {
+            TargetLocation::ArrayItem { coll, index } if coll == collection => {
+                if scene[coll][index] == item {
+                    return Ok(false);
+                }
+                return Err(StoreError::duplicate_name(name));
+            }
+            TargetLocation::MapItem { coll, key } if coll == collection => {
+                if scene[coll][&key] == item {
+                    return Ok(false);
+                }
+                return Err(StoreError::duplicate_name(name));
+            }
+            _ => return Err(StoreError::duplicate_name(name)),
+        }
+    }
+
+    let root = scene.as_object_mut().ok_or_else(|| {
+        StoreError::new(
+            "scene.invalid_json",
+            "scene root must be a JSON object",
+            "restore with: rendom scene undo",
+            ExitCode::Engine,
+        )
+    })?;
+    let entry = root
+        .entry(collection.to_string())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    match entry {
+        Value::Array(items) => {
+            items.push(item);
+            Ok(true)
+        }
+        Value::Object(map) => {
+            map.insert(name.to_string(), item);
+            Ok(true)
+        }
+        _ => Err(StoreError::unknown_key(
+            collection,
+            &COLLECTIONS.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        )),
+    }
+}
+
+/// Find every other entity in `scene` that references `name` (stands on it, aligns to it,
+/// sizes from it, includes it in a group, or targets it in a camera wish).
+pub fn find_dependents(scene: &Value, name: &str) -> Vec<String> {
+    let mut deps = BTreeSet::new();
+    let Some(root) = scene.as_object() else {
+        return Vec::new();
+    };
+
+    // Scan objects
+    if let Some(objs) = root.get("objects") {
+        let iter_objs: Vec<(&str, &Map<String, Value>)> = match objs {
+            Value::Array(arr) => arr
+                .iter()
+                .filter_map(|v| {
+                    let obj = v.as_object()?;
+                    let n = obj.get("name")?.as_str()?;
+                    Some((n, obj))
+                })
+                .collect(),
+            Value::Object(map) => map
+                .iter()
+                .filter_map(|(k, v)| Some((k.as_str(), v.as_object()?)))
+                .collect(),
+            _ => Vec::new(),
+        };
+        for (other, obj) in iter_objs {
+            if other == name {
+                continue;
+            }
+            for rel in ["on", "left_of", "right_of", "front_of", "behind"] {
+                if obj.get(rel).and_then(Value::as_str) == Some(name) {
+                    deps.insert(format!("{other} ({rel})"));
+                }
+            }
+            if let Some(align) = obj.get("align").and_then(Value::as_object) {
+                for (edge, target) in align {
+                    if target.as_str() == Some(name) {
+                        deps.insert(format!("{other} (align.{edge})"));
+                    }
+                }
+            }
+            if let Some(size) = obj.get("size").and_then(Value::as_array) {
+                for dim in size {
+                    if let Some(expr) = dim.as_str()
+                        && size_expr_refs(expr, name) {
+                            deps.insert(format!("{other} (size)"));
+                        }
+                }
+            }
+        }
+    }
+
+    // Scan groups
+    if let Some(groups) = root.get("groups") {
+        let iter_groups: Vec<(&str, &Map<String, Value>)> = match groups {
+            Value::Array(arr) => arr
+                .iter()
+                .filter_map(|v| {
+                    let obj = v.as_object()?;
+                    let n = obj.get("name")?.as_str()?;
+                    Some((n, obj))
+                })
+                .collect(),
+            Value::Object(map) => map
+                .iter()
+                .filter_map(|(k, v)| Some((k.as_str(), v.as_object()?)))
+                .collect(),
+            _ => Vec::new(),
+        };
+        for (other, grp) in iter_groups {
+            if other == name {
+                continue;
+            }
+            if let Some(members) = grp.get("members").and_then(Value::as_array)
+                && members.iter().any(|m| m.as_str() == Some(name)) {
+                    deps.insert(format!("{other} (members)"));
+                }
+            for key in ["centre_x", "centre_y"] {
+                if grp.get(key).and_then(Value::as_str) == Some(name) {
+                    deps.insert(format!("{other} ({key})"));
+                }
+            }
+        }
+    }
+
+    // Scan shots
+    if let Some(shots) = root.get("shots") {
+        let iter_shots: Vec<(&str, &Map<String, Value>)> = match shots {
+            Value::Array(arr) => arr
+                .iter()
+                .filter_map(|v| {
+                    let obj = v.as_object()?;
+                    let n = obj.get("name")?.as_str()?;
+                    Some((n, obj))
+                })
+                .collect(),
+            Value::Object(map) => map
+                .iter()
+                .filter_map(|(k, v)| Some((k.as_str(), v.as_object()?)))
+                .collect(),
+            _ => Vec::new(),
+        };
+        for (shot_name, shot) in iter_shots {
+            if shot_name == name {
+                continue;
+            }
+            if let Some(cam) = shot.get("camera")
+                && camera_wants_name(cam, name) {
+                    deps.insert(format!("{shot_name} (camera.want)"));
+                }
+        }
+    }
+
+    deps.into_iter().collect()
+}
+
+fn size_expr_refs(expr: &str, name: &str) -> bool {
+    let trimmed = expr.trim();
+    if trimmed == name {
+        return true;
+    }
+    if let Some(rest) = trimmed.strip_prefix(name) {
+        return rest.starts_with('+') || rest.starts_with('-');
+    }
+    false
+}
+
+fn camera_wants_name(cam: &Value, name: &str) -> bool {
+    match cam {
+        Value::Object(map) => map
+            .get("want")
+            .and_then(Value::as_object)
+            .is_some_and(|w| w.contains_key(name)),
+        Value::Array(keyframes) => keyframes.iter().any(|kf| camera_wants_name(kf, name)),
+        _ => false,
+    }
+}
+
+/// Remove a named entity from `objects`, `groups`, or `shots`.
+/// Refuses with `scene.in_use` if anything still references it.
+pub fn remove_item(scene: &mut Value, name: &str) -> Result<(), StoreError> {
+    let Some(loc) = locate_root(scene, name) else {
+        let near = nearest_names(name, &known_names(scene), 3);
+        return Err(StoreError::unknown_name(name, &near));
+    };
+
+    if matches!(loc, TargetLocation::TopLevel { .. }) {
+        let near = nearest_names(name, &known_names(scene), 3);
+        return Err(StoreError::unknown_name(name, &near));
+    }
+
+    let dependents = find_dependents(scene, name);
+    if !dependents.is_empty() {
+        return Err(StoreError::in_use(name, &dependents));
+    }
+
+    match loc {
+        TargetLocation::ArrayItem { coll, index } => {
+            if let Some(arr) = scene[coll].as_array_mut() {
+                arr.remove(index);
+            }
+        }
+        TargetLocation::MapItem { coll, key } => {
+            if let Some(map) = scene[coll].as_object_mut() {
+                map.remove(&key);
+            }
+        }
+        TargetLocation::TopLevel { .. } => unreachable!(),
+    }
+
+    Ok(())
+}
+
+/// Compute structured field- and entity-level differences between two scene JSON values.
+pub fn diff_scenes(before: &Value, after: &Value) -> Vec<FieldChange> {
+    let mut out = Vec::new();
+    match (before, after) {
+        (Value::Object(bm), Value::Object(am)) => {
+            let mut keys: BTreeSet<&str> = BTreeSet::new();
+            keys.extend(bm.keys().map(String::as_str));
+            keys.extend(am.keys().map(String::as_str));
+
+            for key in keys {
+                let bv = bm.get(key);
+                let av = am.get(key);
+                if bv == av {
+                    continue;
+                }
+                if COLLECTIONS.contains(&key) {
+                    diff_collection(bv, av, &mut out);
+                } else {
+                    diff_value(key, bv, av, &mut out);
+                }
+            }
+        }
+        _ => {
+            if before != after {
+                out.push(FieldChange {
+                    op: ChangeOp::Changed,
+                    what: "scene".to_string(),
+                    from: Some(before.clone()),
+                    to: Some(after.clone()),
+                });
+            }
+        }
+    }
+    out
+}
+
+fn named_entries(val: Option<&Value>) -> BTreeMap<String, &Value> {
+    let mut map = BTreeMap::new();
+    if let Some(v) = val {
+        match v {
+            Value::Array(arr) => {
+                for item in arr {
+                    if let Some(name) = item.get("name").and_then(Value::as_str) {
+                        map.insert(name.to_string(), item);
+                    }
+                }
+            }
+            Value::Object(obj) => {
+                for (k, item) in obj {
+                    map.insert(k.clone(), item);
+                }
+            }
+            _ => {}
+        }
+    }
+    map
+}
+
+fn diff_collection(before: Option<&Value>, after: Option<&Value>, out: &mut Vec<FieldChange>) {
+    let bm = named_entries(before);
+    let am = named_entries(after);
+    let mut names: BTreeSet<&str> = BTreeSet::new();
+    names.extend(bm.keys().map(String::as_str));
+    names.extend(am.keys().map(String::as_str));
+
+    for name in names {
+        match (bm.get(name), am.get(name)) {
+            (None, Some(av)) => out.push(FieldChange {
+                op: ChangeOp::Added,
+                what: name.to_string(),
+                from: None,
+                to: Some((*av).clone()),
+            }),
+            (Some(bv), None) => out.push(FieldChange {
+                op: ChangeOp::Removed,
+                what: name.to_string(),
+                from: Some((*bv).clone()),
+                to: None,
+            }),
+            (Some(bv), Some(av)) if bv != av => {
+                diff_value(name, Some(*bv), Some(*av), out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn diff_value(prefix: &str, before: Option<&Value>, after: Option<&Value>, out: &mut Vec<FieldChange>) {
+    match (before, after) {
+        (None, Some(av)) => out.push(FieldChange {
+            op: ChangeOp::Added,
+            what: prefix.to_string(),
+            from: None,
+            to: Some(av.clone()),
+        }),
+        (Some(bv), None) => out.push(FieldChange {
+            op: ChangeOp::Removed,
+            what: prefix.to_string(),
+            from: Some(bv.clone()),
+            to: None,
+        }),
+        (Some(Value::Object(bm)), Some(Value::Object(am))) => {
+            let mut keys: BTreeSet<&str> = BTreeSet::new();
+            keys.extend(bm.keys().map(String::as_str));
+            keys.extend(am.keys().map(String::as_str));
+            for key in keys {
+                let path = format!("{prefix}.{key}");
+                let bv = bm.get(key);
+                let av = am.get(key);
+                if bv != av {
+                    diff_value(&path, bv, av, out);
+                }
+            }
+        }
+        (Some(bv), Some(av)) if bv != av => out.push(FieldChange {
+            op: ChangeOp::Changed,
+            what: prefix.to_string(),
+            from: Some(bv.clone()),
+            to: Some(av.clone()),
+        }),
+        _ => {}
+    }
+}
