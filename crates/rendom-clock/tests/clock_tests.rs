@@ -1,9 +1,12 @@
-use rendom_clock::{Clock, RetakeOptions, StrikeEdge};
+use rendom_clock::{Clock, ClockStore, RetakeOptions, StrikeEdge};
 use rendom_core::{Failure, FrameRate, Name, Tick};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 use tempfile::TempDir;
 
 const R4_LINES: &str = "C:/Developer/domios-promo/film/hogwarts/sound/r4/lines.json";
@@ -590,4 +593,201 @@ fn retake_from_real_audio_and_alignment_files_updates_hash_and_moves_bound_strik
     assert_eq!(report.bound_strikes[0].old_tick, Tick(67_200));
     assert_eq!(report.bound_strikes[0].new_tick, Tick(79_200)); // 1.65 s
     clock.verify_takes(&takes_dir).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Cross-process OS file-lock tests for clock.json
+// ---------------------------------------------------------------------------
+
+#[test]
+fn clock_conc_worker_entry() {
+    if std::env::var("RENDOM_CLOCK_CONC_WORKER").ok().as_deref() != Some("1") {
+        return;
+    }
+    let clock_path = PathBuf::from(std::env::var("RENDOM_CLOCK_PATH").unwrap());
+    let mode = std::env::var("RENDOM_CLOCK_MODE").unwrap();
+    let store = ClockStore::open(&clock_path);
+
+    if mode == "hold_lock" {
+        let _ = store.update(|_clock| {
+            println!("HOLDING_CLOCK_LOCK");
+            let _ = std::io::stdout().flush();
+            std::thread::sleep(Duration::from_secs(30));
+            Ok(())
+        });
+        return;
+    }
+
+    println!("READY");
+    let _ = std::io::stdout().flush();
+    let mut go = String::new();
+    std::io::stdin().read_line(&mut go).unwrap();
+
+    match mode.as_str() {
+        "strikes" => {
+            for i in 1..=20u32 {
+                let sname = format!("beat.s{i:02}");
+                store
+                    .update(|c| {
+                        c.set_bound_strike(
+                            &sname,
+                            "a08",
+                            "tall tower",
+                            StrikeEdge::Start,
+                            None,
+                            Tick(i as i64 * 48),
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap_or_else(|e| panic!("strike worker {i} failed: {e}"));
+            }
+            println!("DONE|strikes");
+        }
+        "line_starts" => {
+            for i in 1..=20u32 {
+                // Shift a08 start incrementally up to +50 ms (39.400 -> 39.450 s, well below a09).
+                let start = Tick::from_seconds(39.4) + Tick(i as i64 * 120);
+                store
+                    .update(|c| {
+                        c.set_line_start("a08", start)?;
+                        Ok(())
+                    })
+                    .unwrap_or_else(|e| panic!("line_start worker {i} failed: {e}"));
+            }
+            println!("DONE|line_starts");
+        }
+        other => panic!("unknown worker mode {other}"),
+    }
+    let _ = std::io::stdout().flush();
+}
+
+fn kill_exact_pid(pid: u32) {
+    #[cfg(windows)]
+    {
+        let status = Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("failed to invoke taskkill");
+        assert!(status.success(), "taskkill failed for PID {pid}");
+    }
+    #[cfg(not(windows))]
+    {
+        let status = Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .status()
+            .expect("failed to invoke kill");
+        assert!(status.success(), "kill -9 failed for PID {pid}");
+    }
+}
+
+fn wait_for_clock_line(reader: &mut BufReader<impl std::io::Read>, expected: &str) {
+    let mut line = String::new();
+    while reader.read_line(&mut line).unwrap() > 0 {
+        if line.trim() == expected {
+            return;
+        }
+        line.clear();
+    }
+    panic!("child exited before printing '{expected}'");
+}
+
+#[test]
+fn two_processes_updating_clock_preserve_both_strikes_and_line_starts_and_recover_killed_lock() {
+    let dir = TempDir::new().unwrap();
+    let clock_path = dir.path().join("clock.json");
+    let initial = import_castle_clock();
+    let store = ClockStore::open(&clock_path);
+    store.save(&initial).unwrap();
+    let exe = std::env::current_exe().unwrap();
+
+    // Part A: two real processes concurrently updating strikes vs line starts (20 updates each).
+    let spawn_mode = |mode: &str| {
+        Command::new(&exe)
+            .args(["--exact", "clock_conc_worker_entry", "--nocapture"])
+            .env("RENDOM_CLOCK_CONC_WORKER", "1")
+            .env("RENDOM_CLOCK_PATH", &clock_path)
+            .env("RENDOM_CLOCK_MODE", mode)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn clock worker")
+    };
+
+    let mut c1 = spawn_mode("strikes");
+    let mut c2 = spawn_mode("line_starts");
+
+    let mut r1 = BufReader::new(c1.stdout.take().unwrap());
+    let mut r2 = BufReader::new(c2.stdout.take().unwrap());
+    wait_for_clock_line(&mut r1, "READY");
+    wait_for_clock_line(&mut r2, "READY");
+
+    writeln!(c1.stdin.as_mut().unwrap(), "GO").unwrap();
+    writeln!(c2.stdin.as_mut().unwrap(), "GO").unwrap();
+    drop(c1.stdin.take());
+    drop(c2.stdin.take());
+
+    wait_for_clock_line(&mut r1, "DONE|strikes");
+    wait_for_clock_line(&mut r2, "DONE|line_starts");
+    assert!(c1.wait().unwrap().success());
+    assert!(c2.wait().unwrap().success());
+
+    let final_clock = store.load().unwrap();
+    // Line a08 must have process 2's final start (+2400 ticks = +50 ms).
+    let expected_a08_start = Tick::from_seconds(39.4) + Tick(2_400);
+    let a08 = final_clock.lines.iter().find(|l| l.id == "a08").unwrap();
+    assert_eq!(a08.start, expected_a08_start);
+
+    // Every single one of process 1's 20 bound strikes must be present and resolve against a08's new start!
+    for i in 1..=20u32 {
+        let name = Name::new(&format!("beat.s{i:02}")).unwrap();
+        let resolved = final_clock.resolve_strike(&name).unwrap();
+        assert_eq!(resolved, expected_a08_start + Tick(115_200) + Tick(i as i64 * 48));
+    }
+
+    // Part B: killed lock holder produces `clock.busy` while alive and does not block after death.
+    let mut holder = Command::new(&exe)
+        .args(["--exact", "clock_conc_worker_entry", "--nocapture"])
+        .env("RENDOM_CLOCK_CONC_WORKER", "1")
+        .env("RENDOM_CLOCK_PATH", &clock_path)
+        .env("RENDOM_CLOCK_MODE", "hold_lock")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn clock lock holder");
+    let pid = holder.id();
+    let mut rh = BufReader::new(holder.stdout.take().unwrap());
+    wait_for_clock_line(&mut rh, "HOLDING_CLOCK_LOCK");
+
+    let busy_err = ClockStore::open(&clock_path)
+        .with_lock_timeout(Duration::from_millis(120))
+        .update(|c| {
+            c.set_fixed_strike("after.kill", Tick::from_seconds(1.0))?;
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(busy_err.code, "clock.busy");
+    assert_eq!(busy_err.failure, Failure::Conflict);
+    assert!(!busy_err.next.is_empty());
+
+    kill_exact_pid(pid);
+    assert!(!holder.wait().unwrap().success());
+
+    // Immediately succeeds once holder is dead.
+    ClockStore::open(&clock_path)
+        .with_lock_timeout(Duration::from_millis(500))
+        .update(|c| {
+            c.set_fixed_strike("after.kill", Tick::from_seconds(1.0))?;
+            Ok(())
+        })
+        .unwrap();
+    let reloaded = store.load().unwrap();
+    assert_eq!(
+        reloaded
+            .resolve_strike(&Name::new("after.kill").unwrap())
+            .unwrap(),
+        Tick::from_seconds(1.0)
+    );
 }
