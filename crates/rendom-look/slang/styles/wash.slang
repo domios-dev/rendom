@@ -75,8 +75,18 @@ Laid laid_on(int2 p, Part part, float3 way, float edge_near)
     l.second = cold * second;
     l.dawn = dawn * (0.55 + 0.7 * pigment) * (1.0 - 0.8 * gold);
     l.warm = max(gold * (0.45 + 0.25 * blot), (sky ? 0.0 : warm) * lerp(0.55, 1.1, dark));
-    // on water candle light lies in shapes with an edge as well
-    if (!sky && solid <= 0.0) l.warm = warm * 0.62 * smoothstep(0.40, 0.46, warm + 0.35 * blot) * (0.45 + 0.75 * smoothstep(0.80, 0.86, warm + 0.4 * blot));
+    if (!sky && solid <= 0.0)
+    {
+        // On water candle light is laid as two washes as well: broken by the waves, each with its dried edge.
+        float gold_wet = warm * smoothstep(0.15, 0.75, tone) + 0.20 * blot + 0.20 * strokes(part, way, 0.5 * wide, 13);
+        static const float AT[2] = { 0.24, 0.62 }, LOAD[2] = { 0.26, 0.42 };
+        l.warm = 0.0;
+        for (uint i = 0; i < 2; i++)
+        {
+            float over = gold_wet - AT[i], body = smoothstep(-0.02, 0.02, over);
+            l.warm += warm * LOAD[i] * body * (1.0 + 0.9 * edge * exp(-over * over / 0.0016));
+        }
+    }
     l.dark = dark;
     return l;
 }
