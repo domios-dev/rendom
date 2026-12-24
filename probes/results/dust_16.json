@@ -1,0 +1,324 @@
+{
+ "boxes": 100000,
+ "looks": [
+  {
+   "drawn_twice_identical": true,
+   "dust": "None",
+   "mean_brightness": 0.13365271878752039,
+   "rms_against_128_samples": 0.014454262762164122,
+   "rms_between_two_seeds": 0.01859126195077758
+  },
+  {
+   "drawn_twice_identical": true,
+   "dust": "Splat",
+   "mean_brightness": 0.15602456789892066,
+   "rms_against_128_samples": 0.014785791141238198,
+   "rms_between_two_seeds": 0.01862151326256845
+  },
+  {
+   "drawn_twice_identical": true,
+   "dust": "Accel",
+   "mean_brightness": 0.1544903560996752,
+   "rms_against_128_samples": 0.030280001938866416,
+   "rms_between_two_seeds": 0.039860208639209346
+  }
+ ],
+ "points": 2000000,
+ "question": "9b, 9c",
+ "time_samples": 16,
+ "variants": [
+  {
+   "cpu_record_ms": {
+    "max": 0.7759,
+    "median": 0.1589,
+    "min": 0.1473,
+    "n": 60,
+    "p95": 0.2106
+   },
+   "frame_gpu_ms": {
+    "max": 18.9165,
+    "median": 14.9848,
+    "min": 14.5948,
+    "n": 60,
+    "p95": 18.4953
+   },
+   "frame_wall_ms": {
+    "max": 19.3159,
+    "median": 15.5224,
+    "min": 14.9614,
+    "n": 60,
+    "p95": 18.8894
+   },
+   "memory_bytes": {
+    "dust_data": 1024,
+    "moving_scratch": 8235776,
+    "moving_structure": 17346432,
+    "piece_data": 11200000
+   },
+   "ms_per_time_sample": {
+    "build": {
+     "max": 0.4701,
+     "median": 0.2711,
+     "min": 0.2698,
+     "n": 60,
+     "p95": 0.4388
+    },
+    "move": {
+     "max": 0.0408,
+     "median": 0.0396,
+     "min": 0.0393,
+     "n": 60,
+     "p95": 0.0399
+    },
+    "trace": {
+     "max": 0.854,
+     "median": 0.6083,
+     "min": 0.6007,
+     "n": 60,
+     "p95": 0.838
+    }
+   },
+   "passes_ms_per_frame": {
+    "build": {
+     "max": 7.5222,
+     "median": 4.3379,
+     "min": 4.3171,
+     "n": 60,
+     "p95": 7.0214
+    },
+    "clear": {
+     "max": 0.022,
+     "median": 0.0208,
+     "min": 0.0183,
+     "n": 60,
+     "p95": 0.0215
+    },
+    "move": {
+     "max": 0.6521,
+     "median": 0.6334,
+     "min": 0.6283,
+     "n": 60,
+     "p95": 0.6389
+    },
+    "trace": {
+     "max": 13.6645,
+     "median": 9.7327,
+     "min": 9.6116,
+     "n": 60,
+     "p95": 13.4077
+    }
+   },
+   "variant": "dust none"
+  },
+  {
+   "cpu_record_ms": {
+    "max": 0.337,
+    "median": 0.171,
+    "min": 0.1487,
+    "n": 60,
+    "p95": 0.2134
+   },
+   "frame_gpu_ms": {
+    "max": 40.5245,
+    "median": 17.7798,
+    "min": 16.5972,
+    "n": 60,
+    "p95": 23.3746
+   },
+   "frame_wall_ms": {
+    "max": 40.8752,
+    "median": 18.1726,
+    "min": 16.9429,
+    "n": 60,
+    "p95": 23.836
+   },
+   "memory_bytes": {
+    "dust_data": 41177856,
+    "moving_scratch": 8235776,
+    "moving_structure": 17346432,
+    "piece_data": 11200000
+   },
+   "ms_per_time_sample": {
+    "build": {
+     "max": 0.4741,
+     "median": 0.2752,
+     "min": 0.2738,
+     "n": 60,
+     "p95": 0.4718
+    },
+    "move": {
+     "max": 0.0721,
+     "median": 0.0398,
+     "min": 0.0396,
+     "n": 60,
+     "p95": 0.0402
+    },
+    "trace": {
+     "max": 2.0644,
+     "median": 0.6261,
+     "min": 0.6024,
+     "n": 60,
+     "p95": 1.0319
+    }
+   },
+   "passes_ms_per_frame": {
+    "build": {
+     "max": 7.5862,
+     "median": 4.4024,
+     "min": 4.3809,
+     "n": 60,
+     "p95": 7.549
+    },
+    "clear": {
+     "max": 0.048,
+     "median": 0.0454,
+     "min": 0.0348,
+     "n": 60,
+     "p95": 0.0465
+    },
+    "dust add": {
+     "max": 0.0484,
+     "median": 0.0371,
+     "min": 0.0366,
+     "n": 60,
+     "p95": 0.0423
+    },
+    "dust light": {
+     "max": 3.5342,
+     "median": 0.3344,
+     "min": 0.3169,
+     "n": 60,
+     "p95": 0.6182
+    },
+    "dust splat": {
+     "max": 4.6955,
+     "median": 1.5254,
+     "min": 1.3969,
+     "n": 60,
+     "p95": 2.0444
+    },
+    "move": {
+     "max": 1.1536,
+     "median": 0.6375,
+     "min": 0.6333,
+     "n": 60,
+     "p95": 0.6435
+    },
+    "trace": {
+     "max": 33.0307,
+     "median": 10.0174,
+     "min": 9.6381,
+     "n": 60,
+     "p95": 16.5103
+    }
+   },
+   "variant": "dust splat"
+  },
+  {
+   "cpu_record_ms": {
+    "max": 0.7755,
+    "median": 0.3462,
+    "min": 0.3161,
+    "n": 60,
+    "p95": 0.4742
+   },
+   "frame_gpu_ms": {
+    "max": 122.7935,
+    "median": 77.3465,
+    "min": 73.5661,
+    "n": 60,
+    "p95": 97.3007
+   },
+   "frame_wall_ms": {
+    "max": 123.343,
+    "median": 77.9319,
+    "min": 74.1077,
+    "n": 60,
+    "p95": 97.8224
+   },
+   "memory_bytes": {
+    "dust_data": 89177600,
+    "dust_scratch": 152314624,
+    "dust_structure": 50189056,
+    "moving_scratch": 8236288,
+    "moving_structure": 17347840,
+    "piece_data": 11200000
+   },
+   "ms_per_time_sample": {
+    "build": {
+     "max": 0.4785,
+     "median": 0.2804,
+     "min": 0.2794,
+     "n": 60,
+     "p95": 0.2987
+    },
+    "move": {
+     "max": 0.2379,
+     "median": 0.0403,
+     "min": 0.0399,
+     "n": 60,
+     "p95": 0.041
+    },
+    "trace": {
+     "max": 4.6229,
+     "median": 1.7745,
+     "min": 1.5267,
+     "n": 60,
+     "p95": 3.0171
+    }
+   },
+   "passes_ms_per_frame": {
+    "build": {
+     "max": 7.6557,
+     "median": 4.486,
+     "min": 4.4698,
+     "n": 60,
+     "p95": 4.7788
+    },
+    "clear": {
+     "max": 0.0577,
+     "median": 0.0452,
+     "min": 0.0354,
+     "n": 60,
+     "p95": 0.0463
+    },
+    "dust build": {
+     "max": 46.3401,
+     "median": 42.6011,
+     "min": 38.9212,
+     "n": 60,
+     "p95": 45.8349
+    },
+    "dust light": {
+     "max": 0.6092,
+     "median": 0.3729,
+     "min": 0.3564,
+     "n": 60,
+     "p95": 0.3882
+    },
+    "dust move": {
+     "max": 1.1534,
+     "median": 0.8809,
+     "min": 0.8778,
+     "n": 60,
+     "p95": 0.8871
+    },
+    "move": {
+     "max": 3.8064,
+     "median": 0.6455,
+     "min": 0.6382,
+     "n": 60,
+     "p95": 0.6554
+    },
+    "trace": {
+     "max": 73.9669,
+     "median": 28.3914,
+     "min": 24.4273,
+     "n": 60,
+     "p95": 48.2729
+    }
+   },
+   "variant": "dust accel"
+  }
+ ]
+}

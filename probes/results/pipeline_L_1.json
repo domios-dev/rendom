@@ -1,0 +1,334 @@
+{
+ "boxes": 100000,
+ "question": 3,
+ "time_samples": 1,
+ "variants": [
+  {
+   "cpu_record_ms": {
+    "max": 0.2572,
+    "median": 0.0355,
+    "min": 0.0211,
+    "n": 60,
+    "p95": 0.0711
+   },
+   "frame_gpu_ms": {
+    "max": 6.2667,
+    "median": 1.6534,
+    "min": 1.5924,
+    "n": 60,
+    "p95": 1.7299
+   },
+   "frame_wall_ms": {
+    "max": 10.2331,
+    "median": 1.931,
+    "min": 1.8349,
+    "n": 60,
+    "p95": 5.7144
+   },
+   "memory_bytes": {
+    "blas": 3584,
+    "blas_scratch": 1920,
+    "geometry": 6400000,
+    "tlas": 17346432,
+    "tlas_scratch": 8235776
+   },
+   "ms_per_time_sample": {
+    "build": {
+     "max": 0.6896,
+     "median": 0.3987,
+     "min": 0.3913,
+     "n": 60,
+     "p95": 0.407
+    },
+    "move": {
+     "max": 0.0647,
+     "median": 0.0507,
+     "min": 0.049,
+     "n": 60,
+     "p95": 0.0533
+    },
+    "trace": {
+     "max": 5.5041,
+     "median": 1.1869,
+     "min": 1.1243,
+     "n": 60,
+     "p95": 1.2508
+    }
+   },
+   "variant": "inst query"
+  },
+  {
+   "cpu_record_ms": {
+    "max": 0.1791,
+    "median": 0.036,
+    "min": 0.0247,
+    "n": 60,
+    "p95": 0.0632
+   },
+   "frame_gpu_ms": {
+    "max": 6.0648,
+    "median": 1.7044,
+    "min": 1.6067,
+    "n": 60,
+    "p95": 2.1372
+   },
+   "frame_wall_ms": {
+    "max": 11.5211,
+    "median": 1.9628,
+    "min": 1.884,
+    "n": 60,
+    "p95": 6.2897
+   },
+   "memory_bytes": {
+    "blas": 3584,
+    "blas_scratch": 1920,
+    "geometry": 6400000,
+    "tlas": 17346432,
+    "tlas_scratch": 8235776
+   },
+   "ms_per_time_sample": {
+    "build": {
+     "max": 1.7723,
+     "median": 0.4036,
+     "min": 0.3881,
+     "n": 60,
+     "p95": 0.4135
+    },
+    "move": {
+     "max": 0.0552,
+     "median": 0.051,
+     "min": 0.0491,
+     "n": 60,
+     "p95": 0.0528
+    },
+    "trace": {
+     "max": 5.5891,
+     "median": 1.2289,
+     "min": 1.1475,
+     "n": 60,
+     "p95": 1.2985
+    }
+   },
+   "variant": "inst pipeline"
+  },
+  {
+   "cpu_record_ms": {
+    "max": 1.1189,
+    "median": 0.0379,
+    "min": 0.0283,
+    "n": 60,
+    "p95": 0.0634
+   },
+   "frame_gpu_ms": {
+    "max": 7.3348,
+    "median": 2.1885,
+    "min": 2.0601,
+    "n": 60,
+    "p95": 6.7876
+   },
+   "frame_wall_ms": {
+    "max": 11.7546,
+    "median": 2.4506,
+    "min": 2.2915,
+    "n": 60,
+    "p95": 7.4176
+   },
+   "memory_bytes": {
+    "blas": 3584,
+    "blas_scratch": 1920,
+    "geometry": 6400000,
+    "tlas": 17346432,
+    "tlas_scratch": 8235776
+   },
+   "ms_per_time_sample": {
+    "build": {
+     "max": 2.0047,
+     "median": 0.3991,
+     "min": 0.3877,
+     "n": 60,
+     "p95": 0.4097
+    },
+    "move": {
+     "max": 0.0544,
+     "median": 0.0508,
+     "min": 0.0487,
+     "n": 60,
+     "p95": 0.0534
+    },
+    "trace": {
+     "max": 6.8639,
+     "median": 1.7165,
+     "min": 1.6006,
+     "n": 60,
+     "p95": 6.1162
+    }
+   },
+   "variant": "inst reorder"
+  },
+  {
+   "cpu_record_ms": {
+    "max": 0.089,
+    "median": 0.0402,
+    "min": 0.0303,
+    "n": 60,
+    "p95": 0.0569
+   },
+   "frame_gpu_ms": {
+    "max": 7.988,
+    "median": 3.1796,
+    "min": 3.0161,
+    "n": 60,
+    "p95": 3.3045
+   },
+   "frame_wall_ms": {
+    "max": 8.2383,
+    "median": 3.4429,
+    "min": 3.2479,
+    "n": 60,
+    "p95": 3.8326
+   },
+   "memory_bytes": {
+    "blas": 65130752,
+    "blas_scratch": 9751552,
+    "geometry": 9600000,
+    "indices": 14400000,
+    "tlas": 2048,
+    "tlas_scratch": 2176
+   },
+   "ms_per_time_sample": {
+    "build": {
+     "max": 6.6894,
+     "median": 1.8703,
+     "min": 1.7717,
+     "n": 60,
+     "p95": 1.9444
+    },
+    "move": {
+     "max": 0.0824,
+     "median": 0.0789,
+     "min": 0.0762,
+     "n": 60,
+     "p95": 0.0808
+    },
+    "trace": {
+     "max": 1.2659,
+     "median": 1.2094,
+     "min": 1.1464,
+     "n": 60,
+     "p95": 1.2518
+    }
+   },
+   "variant": "mesh query"
+  },
+  {
+   "cpu_record_ms": {
+    "max": 0.1941,
+    "median": 0.0437,
+    "min": 0.0311,
+    "n": 60,
+    "p95": 0.0684
+   },
+   "frame_gpu_ms": {
+    "max": 8.1767,
+    "median": 3.24,
+    "min": 3.0658,
+    "n": 60,
+    "p95": 7.7334
+   },
+   "frame_wall_ms": {
+    "max": 23.128,
+    "median": 3.5143,
+    "min": 3.2959,
+    "n": 60,
+    "p95": 10.7607
+   },
+   "memory_bytes": {
+    "blas": 65130752,
+    "blas_scratch": 9751552,
+    "geometry": 9600000,
+    "indices": 14400000,
+    "tlas": 2048,
+    "tlas_scratch": 2176
+   },
+   "ms_per_time_sample": {
+    "build": {
+     "max": 6.5448,
+     "median": 1.8755,
+     "min": 1.7934,
+     "n": 60,
+     "p95": 2.1117
+    },
+    "move": {
+     "max": 0.0864,
+     "median": 0.0819,
+     "min": 0.0794,
+     "n": 60,
+     "p95": 0.0838
+    },
+    "trace": {
+     "max": 5.8629,
+     "median": 1.2578,
+     "min": 1.1694,
+     "n": 60,
+     "p95": 1.7131
+    }
+   },
+   "variant": "mesh pipeline"
+  },
+  {
+   "cpu_record_ms": {
+    "max": 1.578,
+    "median": 0.0472,
+    "min": 0.0306,
+    "n": 60,
+    "p95": 0.0903
+   },
+   "frame_gpu_ms": {
+    "max": 8.3452,
+    "median": 3.3594,
+    "min": 3.1896,
+    "n": 60,
+    "p95": 4.8188
+   },
+   "frame_wall_ms": {
+    "max": 13.6959,
+    "median": 3.6169,
+    "min": 3.4823,
+    "n": 60,
+    "p95": 8.2215
+   },
+   "memory_bytes": {
+    "blas": 65130752,
+    "blas_scratch": 9751552,
+    "geometry": 9600000,
+    "indices": 14400000,
+    "tlas": 2048,
+    "tlas_scratch": 2176
+   },
+   "ms_per_time_sample": {
+    "build": {
+     "max": 3.5188,
+     "median": 1.8675,
+     "min": 1.7919,
+     "n": 60,
+     "p95": 3.262
+    },
+    "move": {
+     "max": 0.0819,
+     "median": 0.0788,
+     "min": 0.0758,
+     "n": 60,
+     "p95": 0.0817
+    },
+    "trace": {
+     "max": 6.3293,
+     "median": 1.3826,
+     "min": 1.2982,
+     "n": 60,
+     "p95": 1.4416
+    }
+   },
+   "variant": "mesh reorder"
+  }
+ ]
+}

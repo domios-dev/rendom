@@ -1,0 +1,156 @@
+{
+ "boxes": 100000,
+ "cases": [
+  {
+   "case": "reference: film time 2.0, whole",
+   "sha256": "7ea77a802ca5aac5c8a296cedba201f9edaf98a6154219d576dec20b165e2630"
+  },
+  {
+   "apart": {
+    "by_more_than_1/255": 0,
+    "largest": 0.0,
+    "pixels": 0
+   },
+   "case": "1 drawn twice in one process",
+   "identical": true,
+   "sha256": "7ea77a802ca5aac5c8a296cedba201f9edaf98a6154219d576dec20b165e2630"
+  },
+  {
+   "case": "2 in a second process",
+   "identical": true,
+   "sha256": "7ea77a802ca5aac5c8a296cedba201f9edaf98a6154219d576dec20b165e2630"
+  },
+  {
+   "apart": {
+    "by_more_than_1/255": 0,
+    "largest": 0.0,
+    "pixels": 0
+   },
+   "case": "3a after frames 3, 1, 2 (another order of frames)",
+   "identical": true,
+   "sha256": "7ea77a802ca5aac5c8a296cedba201f9edaf98a6154219d576dec20b165e2630"
+  },
+  {
+   "apart": {
+    "by_more_than_1/255": 0,
+    "largest": 0.0,
+    "pixels": 0
+   },
+   "case": "3b bands from bottom to top",
+   "identical": true,
+   "sha256": "7ea77a802ca5aac5c8a296cedba201f9edaf98a6154219d576dec20b165e2630"
+  },
+  {
+   "apart": {
+    "by_more_than_1/255": 0,
+    "largest": 0.0,
+    "pixels": 0
+   },
+   "case": "4 in 50 submissions of bands of 64 rows",
+   "identical": true,
+   "sha256": "7ea77a802ca5aac5c8a296cedba201f9edaf98a6154219d576dec20b165e2630"
+  },
+  {
+   "apart": {
+    "by_more_than_1/255": 0,
+    "largest": 0.0,
+    "pixels": 0
+   },
+   "case": "4b cut by time, two submissions waiting",
+   "identical": true,
+   "sha256": "7ea77a802ca5aac5c8a296cedba201f9edaf98a6154219d576dec20b165e2630"
+  },
+  {
+   "apart": {
+    "by_more_than_1/255": 0,
+    "largest": 0.0,
+    "pixels": 0
+   },
+   "case": "5 acceleration structures (and device) made anew",
+   "identical": true,
+   "sha256": "7ea77a802ca5aac5c8a296cedba201f9edaf98a6154219d576dec20b165e2630"
+  },
+  {
+   "apart": {
+    "by_more_than_1/255": 0,
+    "largest": 2.384185791015625e-07,
+    "pixels": 1785755
+   },
+   "case": "extra: time samples summed in reverse",
+   "identical": false,
+   "sha256": "111654e9e2ad4414f83e5cf2e917fb262567a12b490be98dad23131caa7a559d"
+  },
+  {
+   "apart": {
+    "by_more_than_1/255": 0,
+    "largest": 0.0,
+    "pixels": 0
+   },
+   "case": "extra: fast trace build",
+   "identical": true,
+   "sha256": "7ea77a802ca5aac5c8a296cedba201f9edaf98a6154219d576dec20b165e2630"
+  },
+  {
+   "apart": {
+    "by_more_than_1/255": 1,
+    "largest": 0.01908057928085327,
+    "pixels": 3
+   },
+   "case": "extra: refit within the frame",
+   "identical": false,
+   "sha256": "c28cec64f1bf73f717bd2e1424f1178e81c1f65a4743236541144c977f460dad"
+  },
+  {
+   "apart": {
+    "by_more_than_1/255": 186,
+    "largest": 0.14560343325138092,
+    "pixels": 459671
+   },
+   "case": "extra: mesh instead of instances",
+   "identical": false,
+   "sha256": "711a7236a4e4eea801d3f79b5096fb51dfa9353e6b5862db03a49bcecccf0d63"
+  },
+  {
+   "apart": {
+    "by_more_than_1/255": 160,
+    "largest": 0.14355839788913727,
+    "pixels": 1328690
+   },
+   "case": "extra: ray tracing pipeline",
+   "identical": false,
+   "sha256": "c8e88ad67218cb902e04eef0fbe4714c649db9615327e419917cdc4eb2e4a1a9"
+  },
+  {
+   "apart": {
+    "by_more_than_1/255": 0,
+    "largest": 0.0,
+    "pixels": 0
+   },
+   "case": "extra: GLSL instead of Slang",
+   "identical": true,
+   "sha256": "7ea77a802ca5aac5c8a296cedba201f9edaf98a6154219d576dec20b165e2630"
+  },
+  {
+   "apart": {
+    "by_more_than_1/255": 0,
+    "largest": 0.0,
+    "pixels": 0
+   },
+   "case": "extra: compute queue",
+   "identical": true,
+   "sha256": "7ea77a802ca5aac5c8a296cedba201f9edaf98a6154219d576dec20b165e2630"
+  },
+  {
+   "apart": {
+    "by_more_than_1/255": 0,
+    "largest": 0.0,
+    "pixels": 0
+   },
+   "case": "extra: refit against refit, new device, after another frame",
+   "identical": true,
+   "sha256": "c28cec64f1bf73f717bd2e1424f1178e81c1f65a4743236541144c977f460dad"
+  }
+ ],
+ "question": 8,
+ "time_samples": 8
+}

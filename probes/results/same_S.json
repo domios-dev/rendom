@@ -1,0 +1,156 @@
+{
+ "boxes": 3000,
+ "cases": [
+  {
+   "case": "reference: film time 2.0, whole",
+   "sha256": "b5fb4c3b8b4d20275a750d80912e1d80a881566d3afde896cef69594a1823320"
+  },
+  {
+   "apart": {
+    "by_more_than_1/255": 0,
+    "largest": 0.0,
+    "pixels": 0
+   },
+   "case": "1 drawn twice in one process",
+   "identical": true,
+   "sha256": "b5fb4c3b8b4d20275a750d80912e1d80a881566d3afde896cef69594a1823320"
+  },
+  {
+   "case": "2 in a second process",
+   "identical": true,
+   "sha256": "b5fb4c3b8b4d20275a750d80912e1d80a881566d3afde896cef69594a1823320"
+  },
+  {
+   "apart": {
+    "by_more_than_1/255": 0,
+    "largest": 0.0,
+    "pixels": 0
+   },
+   "case": "3a after frames 3, 1, 2 (another order of frames)",
+   "identical": true,
+   "sha256": "b5fb4c3b8b4d20275a750d80912e1d80a881566d3afde896cef69594a1823320"
+  },
+  {
+   "apart": {
+    "by_more_than_1/255": 0,
+    "largest": 0.0,
+    "pixels": 0
+   },
+   "case": "3b bands from bottom to top",
+   "identical": true,
+   "sha256": "b5fb4c3b8b4d20275a750d80912e1d80a881566d3afde896cef69594a1823320"
+  },
+  {
+   "apart": {
+    "by_more_than_1/255": 0,
+    "largest": 0.0,
+    "pixels": 0
+   },
+   "case": "4 in 50 submissions of bands of 64 rows",
+   "identical": true,
+   "sha256": "b5fb4c3b8b4d20275a750d80912e1d80a881566d3afde896cef69594a1823320"
+  },
+  {
+   "apart": {
+    "by_more_than_1/255": 0,
+    "largest": 0.0,
+    "pixels": 0
+   },
+   "case": "4b cut by time, two submissions waiting",
+   "identical": true,
+   "sha256": "b5fb4c3b8b4d20275a750d80912e1d80a881566d3afde896cef69594a1823320"
+  },
+  {
+   "apart": {
+    "by_more_than_1/255": 0,
+    "largest": 0.0,
+    "pixels": 0
+   },
+   "case": "5 acceleration structures (and device) made anew",
+   "identical": true,
+   "sha256": "b5fb4c3b8b4d20275a750d80912e1d80a881566d3afde896cef69594a1823320"
+  },
+  {
+   "apart": {
+    "by_more_than_1/255": 0,
+    "largest": 2.384185791015625e-07,
+    "pixels": 1786841
+   },
+   "case": "extra: time samples summed in reverse",
+   "identical": false,
+   "sha256": "ad9839df0bae45f71e788398a04f5990fd2ddd7c911f900cbaf68ffa9120a35d"
+  },
+  {
+   "apart": {
+    "by_more_than_1/255": 0,
+    "largest": 0.0,
+    "pixels": 0
+   },
+   "case": "extra: fast trace build",
+   "identical": true,
+   "sha256": "b5fb4c3b8b4d20275a750d80912e1d80a881566d3afde896cef69594a1823320"
+  },
+  {
+   "apart": {
+    "by_more_than_1/255": 0,
+    "largest": 0.0,
+    "pixels": 0
+   },
+   "case": "extra: refit within the frame",
+   "identical": true,
+   "sha256": "b5fb4c3b8b4d20275a750d80912e1d80a881566d3afde896cef69594a1823320"
+  },
+  {
+   "apart": {
+    "by_more_than_1/255": 89,
+    "largest": 0.13701337575912476,
+    "pixels": 183312
+   },
+   "case": "extra: mesh instead of instances",
+   "identical": false,
+   "sha256": "b01fb829b6f5d6af4c522b1516d03fce1115c32a99a0164391d1d593fc14565f"
+  },
+  {
+   "apart": {
+    "by_more_than_1/255": 91,
+    "largest": 0.13701337575912476,
+    "pixels": 1572237
+   },
+   "case": "extra: ray tracing pipeline",
+   "identical": false,
+   "sha256": "532091ab25b30b4318d36431cb5a9f2255202e342b8a348381d3b38f65028b4a"
+  },
+  {
+   "apart": {
+    "by_more_than_1/255": 0,
+    "largest": 0.0,
+    "pixels": 0
+   },
+   "case": "extra: GLSL instead of Slang",
+   "identical": true,
+   "sha256": "b5fb4c3b8b4d20275a750d80912e1d80a881566d3afde896cef69594a1823320"
+  },
+  {
+   "apart": {
+    "by_more_than_1/255": 0,
+    "largest": 0.0,
+    "pixels": 0
+   },
+   "case": "extra: compute queue",
+   "identical": true,
+   "sha256": "b5fb4c3b8b4d20275a750d80912e1d80a881566d3afde896cef69594a1823320"
+  },
+  {
+   "apart": {
+    "by_more_than_1/255": 0,
+    "largest": 0.0,
+    "pixels": 0
+   },
+   "case": "extra: refit against refit, new device, after another frame",
+   "identical": true,
+   "sha256": "b5fb4c3b8b4d20275a750d80912e1d80a881566d3afde896cef69594a1823320"
+  }
+ ],
+ "question": 8,
+ "time_samples": 8
+}

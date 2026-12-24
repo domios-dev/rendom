@@ -1,0 +1,32 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#include "dialect_glsl.inc"
+#include "scene.inc"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform accelerationStructureEXT scene;
+layout(set = 0, binding = 1, std430) readonly buffer B { Box boxes[]; };
+layout(set = 0, binding = 2, std430) buffer A { vec4 accum[]; };
+Box box(uint i) { return boxes[i]; }
+void addPixel(uint i, vec4 v) { accum[i] += v; }                 // cleared at the start of a frame
+bool query(vec3 o, vec3 d, float t0, inout float t, out uint id, uint flags) {
+  rayQueryEXT q;
+  id = 0u;
+  rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT | flags, 255u, o, t0, d, t);
+  rayQueryProceedEXT(q);
+  if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT) return false;
+  t = rayQueryGetIntersectionTEXT(q, true);
+#ifdef BOX_INST
+  id = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true));
+#else
+  id = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)) / 12u;
+#endif
+  return true;
+}
+bool boxesHit(vec3 o, vec3 d, float t0, inout float t, out uint id) { return query(o, d, t0, t, id, 0u); }
+bool anyHit(vec3 o, vec3 d, float t0, float t1) { uint id; return query(o, d, t0, t1, id, gl_RayFlagsTerminateOnFirstHitEXT); }
+#include "trace.inc"
+void main() {
+  uvec2 at = gl_GlobalInvocationID.xy + uvec2(P.x0, P.y0);
+  if (at.x < P.x1 && at.y < P.y1) pixel(at);
+}

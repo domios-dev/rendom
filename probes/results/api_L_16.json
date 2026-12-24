@@ -1,0 +1,393 @@
+{
+ "boxes": 100000,
+ "pictures": [
+  {
+   "against the same strategy on ash": {
+    "by_more_than_1/255": 5497,
+    "largest": 0.15119117498397827,
+    "pixels": 1524825
+   },
+   "variant": "wgpu inst (cpu) spirv"
+  },
+  {
+   "against the same strategy on ash": {
+    "by_more_than_1/255": 0,
+    "largest": 0.0,
+    "pixels": 0
+   },
+   "variant": "wgpu mesh spirv"
+  },
+  {
+   "against the same strategy on ash": {
+    "by_more_than_1/255": 38,
+    "largest": 0.06275427341461182,
+    "pixels": 222565
+   },
+   "variant": "wgpu mesh wgslchecked"
+  },
+  {
+   "against the same strategy on ash": {
+    "by_more_than_1/255": 38,
+    "largest": 0.06275427341461182,
+    "pixels": 222565
+   },
+   "variant": "wgpu mesh wgslunchecked"
+  },
+  {
+   "against the same strategy on ash": {
+    "by_more_than_1/255": 5513,
+    "largest": 0.15119117498397827,
+    "pixels": 1689682
+   },
+   "variant": "wgpu inst (cpu) wgslchecked"
+  }
+ ],
+ "question": 1,
+ "time_samples": 16,
+ "variants": [
+  {
+   "cpu_record_ms": {
+    "max": 0.4408,
+    "median": 0.1577,
+    "min": 0.1316,
+    "n": 60,
+    "p95": 0.2234
+   },
+   "frame_gpu_ms": {
+    "max": 36.1662,
+    "median": 28.0502,
+    "min": 20.0548,
+    "n": 60,
+    "p95": 33.4014
+   },
+   "frame_wall_ms": {
+    "max": 38.0255,
+    "median": 29.3798,
+    "min": 20.7306,
+    "n": 60,
+    "p95": 34.8707
+   },
+   "memory_bytes": {
+    "blas": 3584,
+    "blas_scratch": 1920,
+    "geometry": 6400000,
+    "tlas": 17346432,
+    "tlas_scratch": 8235776
+   },
+   "ms_per_time_sample": {
+    "build": {
+     "max": 0.75,
+     "median": 0.404,
+     "min": 0.3092,
+     "n": 60,
+     "p95": 0.692
+    },
+    "move": {
+     "max": 0.3301,
+     "median": 0.0495,
+     "min": 0.0406,
+     "n": 60,
+     "p95": 0.0513
+    },
+    "trace": {
+     "max": 1.7449,
+     "median": 1.2657,
+     "min": 0.8769,
+     "n": 60,
+     "p95": 1.6036
+    }
+   },
+   "variant": "ash inst (GPU)"
+  },
+  {
+   "cpu_record_ms": {
+    "max": 4.5478,
+    "median": 0.222,
+    "min": 0.1933,
+    "n": 60,
+    "p95": 0.2991
+   },
+   "frame_gpu_ms": {
+    "max": 64.7701,
+    "median": 55.1807,
+    "min": 40.7954,
+    "n": 60,
+    "p95": 63.636
+   },
+   "frame_wall_ms": {
+    "max": 65.2289,
+    "median": 56.0858,
+    "min": 41.2006,
+    "n": 60,
+    "p95": 64.1465
+   },
+   "memory_bytes": {
+    "blas": 65130752,
+    "blas_scratch": 9751552,
+    "geometry": 9600000,
+    "indices": 14400000,
+    "tlas": 2048,
+    "tlas_scratch": 2176
+   },
+   "ms_per_time_sample": {
+    "build": {
+     "max": 2.7154,
+     "median": 2.0346,
+     "min": 1.4096,
+     "n": 60,
+     "p95": 2.569
+    },
+    "move": {
+     "max": 0.1307,
+     "median": 0.0779,
+     "min": 0.0645,
+     "n": 60,
+     "p95": 0.1024
+    },
+    "trace": {
+     "max": 1.9143,
+     "median": 1.2943,
+     "min": 0.9148,
+     "n": 60,
+     "p95": 1.6663
+    }
+   },
+   "variant": "ash mesh"
+  },
+  {
+   "cpu_record_ms": {
+    "max": 280.6753,
+    "median": 250.4124,
+    "min": 240.603,
+    "n": 60,
+    "p95": 263.0718
+   },
+   "frame_gpu_ms": {
+    "max": 37.3811,
+    "median": 30.4794,
+    "min": 21.9392,
+    "n": 60,
+    "p95": 35.1764
+   },
+   "frame_wall_ms": {
+    "max": 328.1513,
+    "median": 295.1645,
+    "min": 280.0966,
+    "n": 60,
+    "p95": 312.4098
+   },
+   "ms_per_time_sample": {
+    "build": {
+     "max": 0.8149,
+     "median": 0.4435,
+     "min": 0.383,
+     "n": 60,
+     "p95": 0.7456
+    },
+    "move": {
+     "max": 0.3292,
+     "median": 0.082,
+     "min": 0.0771,
+     "n": 60,
+     "p95": 0.1053
+    },
+    "trace": {
+     "max": 1.7094,
+     "median": 1.304,
+     "min": 0.8764,
+     "n": 60,
+     "p95": 1.6016
+    }
+   },
+   "variant": "wgpu inst (cpu) spirv"
+  },
+  {
+   "cpu_record_ms": {
+    "max": 4.5114,
+    "median": 1.294,
+    "min": 0.6941,
+    "n": 60,
+    "p95": 2.0047
+   },
+   "frame_gpu_ms": {
+    "max": 72.8719,
+    "median": 58.1929,
+    "min": 44.5778,
+    "n": 60,
+    "p95": 64.3707
+   },
+   "frame_wall_ms": {
+    "max": 76.9623,
+    "median": 64.6618,
+    "min": 50.8681,
+    "n": 60,
+    "p95": 69.4911
+   },
+   "ms_per_time_sample": {
+    "build": {
+     "max": 2.7231,
+     "median": 2.1571,
+     "min": 1.7342,
+     "n": 60,
+     "p95": 2.547
+    },
+    "move": {
+     "max": 0.3829,
+     "median": 0.082,
+     "min": 0.0787,
+     "n": 60,
+     "p95": 0.087
+    },
+    "trace": {
+     "max": 2.1203,
+     "median": 1.3433,
+     "min": 0.924,
+     "n": 60,
+     "p95": 1.8669
+    }
+   },
+   "variant": "wgpu mesh spirv"
+  },
+  {
+   "cpu_record_ms": {
+    "max": 3.171,
+    "median": 1.3374,
+    "min": 0.6815,
+    "n": 60,
+    "p95": 2.3884
+   },
+   "frame_gpu_ms": {
+    "max": 75.0643,
+    "median": 59.1247,
+    "min": 44.8932,
+    "n": 60,
+    "p95": 70.186
+   },
+   "frame_wall_ms": {
+    "max": 79.1548,
+    "median": 63.3807,
+    "min": 49.353,
+    "n": 60,
+    "p95": 76.6203
+   },
+   "ms_per_time_sample": {
+    "build": {
+     "max": 2.8218,
+     "median": 2.0644,
+     "min": 1.5188,
+     "n": 60,
+     "p95": 2.62
+    },
+    "move": {
+     "max": 0.3196,
+     "median": 0.0768,
+     "min": 0.0724,
+     "n": 60,
+     "p95": 0.1052
+    },
+    "trace": {
+     "max": 2.02,
+     "median": 1.381,
+     "min": 0.9141,
+     "n": 60,
+     "p95": 1.8762
+    }
+   },
+   "variant": "wgpu mesh wgslchecked"
+  },
+  {
+   "cpu_record_ms": {
+    "max": 11.2065,
+    "median": 1.3153,
+    "min": 0.7336,
+    "n": 60,
+    "p95": 2.5594
+   },
+   "frame_gpu_ms": {
+    "max": 70.526,
+    "median": 57.6461,
+    "min": 42.7725,
+    "n": 60,
+    "p95": 68.6162
+   },
+   "frame_wall_ms": {
+    "max": 76.7267,
+    "median": 62.8406,
+    "min": 46.5237,
+    "n": 60,
+    "p95": 73.9721
+   },
+   "ms_per_time_sample": {
+    "build": {
+     "max": 2.6193,
+     "median": 2.1132,
+     "min": 1.4543,
+     "n": 60,
+     "p95": 2.4764
+    },
+    "move": {
+     "max": 0.3032,
+     "median": 0.0817,
+     "min": 0.074,
+     "n": 60,
+     "p95": 0.1285
+    },
+    "trace": {
+     "max": 2.0225,
+     "median": 1.316,
+     "min": 0.902,
+     "n": 60,
+     "p95": 1.8025
+    }
+   },
+   "variant": "wgpu mesh wgslunchecked"
+  },
+  {
+   "cpu_record_ms": {
+    "max": 269.0295,
+    "median": 248.6821,
+    "min": 242.9283,
+    "n": 60,
+    "p95": 257.0847
+   },
+   "frame_gpu_ms": {
+    "max": 38.0836,
+    "median": 29.9479,
+    "min": 19.8687,
+    "n": 60,
+    "p95": 36.2445
+   },
+   "frame_wall_ms": {
+    "max": 317.4707,
+    "median": 295.3303,
+    "min": 279.1243,
+    "n": 60,
+    "p95": 305.8115
+   },
+   "ms_per_time_sample": {
+    "build": {
+     "max": 0.7377,
+     "median": 0.4374,
+     "min": 0.3258,
+     "n": 60,
+     "p95": 0.6669
+    },
+    "move": {
+     "max": 0.2935,
+     "median": 0.0769,
+     "min": 0.0648,
+     "n": 60,
+     "p95": 0.0829
+    },
+    "trace": {
+     "max": 1.8196,
+     "median": 1.3568,
+     "min": 0.8487,
+     "n": 60,
+     "p95": 1.7137
+    }
+   },
+   "variant": "wgpu inst (cpu) wgslchecked"
+  }
+ ]
+}

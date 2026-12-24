@@ -1,0 +1,338 @@
+{
+ "boxes": 3000,
+ "inst: shader against accel": {
+  "by_more_than_1/255": 3821,
+  "largest": 0.3476819097995758,
+  "pixels": 3842
+ },
+ "question": 4,
+ "time_samples": 1,
+ "variants": [
+  {
+   "cpu_record_ms": {
+    "max": 0.0681,
+    "median": 0.0433,
+    "min": 0.0183,
+    "n": 60,
+    "p95": 0.0576
+   },
+   "frame_gpu_ms": {
+    "max": 4.4215,
+    "median": 1.1232,
+    "min": 1.0661,
+    "n": 60,
+    "p95": 1.198
+   },
+   "frame_wall_ms": {
+    "max": 4.6425,
+    "median": 1.3449,
+    "min": 1.2321,
+    "n": 60,
+    "p95": 1.7032
+   },
+   "memory_bytes": {
+    "blas": 3584,
+    "blas_scratch": 1920,
+    "geometry": 192000,
+    "tlas": 522496,
+    "tlas_scratch": 248832
+   },
+   "ms_per_time_sample": {
+    "build": {
+     "max": 0.1513,
+     "median": 0.1447,
+     "min": 0.1397,
+     "n": 60,
+     "p95": 0.1492
+    },
+    "move": {
+     "max": 0.0052,
+     "median": 0.0047,
+     "min": 0.0041,
+     "n": 60,
+     "p95": 0.0051
+    },
+    "trace": {
+     "max": 4.2515,
+     "median": 0.9552,
+     "min": 0.903,
+     "n": 60,
+     "p95": 1.0239
+    }
+   },
+   "variant": "inst, field in shader"
+  },
+  {
+   "cpu_record_ms": {
+    "max": 0.0686,
+    "median": 0.0408,
+    "min": 0.0173,
+    "n": 60,
+    "p95": 0.0569
+   },
+   "frame_gpu_ms": {
+    "max": 1.574,
+    "median": 1.1483,
+    "min": 1.0906,
+    "n": 60,
+    "p95": 1.2095
+   },
+   "frame_wall_ms": {
+    "max": 1.8826,
+    "median": 1.3639,
+    "min": 1.2576,
+    "n": 60,
+    "p95": 1.4351
+   },
+   "memory_bytes": {
+    "blas": 3584,
+    "blas_scratch": 1920,
+    "geometry": 192000,
+    "tlas": 522624,
+    "tlas_scratch": 249088
+   },
+   "ms_per_time_sample": {
+    "build": {
+     "max": 0.1568,
+     "median": 0.1457,
+     "min": 0.1416,
+     "n": 60,
+     "p95": 0.1509
+    },
+    "move": {
+     "max": 0.0364,
+     "median": 0.0047,
+     "min": 0.0042,
+     "n": 60,
+     "p95": 0.005
+    },
+    "trace": {
+     "max": 1.3966,
+     "median": 0.9779,
+     "min": 0.924,
+     "n": 60,
+     "p95": 1.0365
+    }
+   },
+   "variant": "inst, field in accel"
+  },
+  {
+   "cpu_record_ms": {
+    "max": 0.0902,
+    "median": 0.0538,
+    "min": 0.0331,
+    "n": 60,
+    "p95": 0.0737
+   },
+   "frame_gpu_ms": {
+    "max": 4.6658,
+    "median": 1.2553,
+    "min": 1.198,
+    "n": 60,
+    "p95": 1.3347
+   },
+   "frame_wall_ms": {
+    "max": 4.8937,
+    "median": 1.4821,
+    "min": 1.3817,
+    "n": 60,
+    "p95": 1.5694
+   },
+   "memory_bytes": {
+    "blas": 1958912,
+    "blas_scratch": 294144,
+    "geometry": 288000,
+    "indices": 432000,
+    "tlas": 2048,
+    "tlas_scratch": 2176
+   },
+   "ms_per_time_sample": {
+    "build": {
+     "max": 0.3053,
+     "median": 0.2802,
+     "min": 0.2643,
+     "n": 60,
+     "p95": 0.2969
+    },
+    "move": {
+     "max": 0.0058,
+     "median": 0.0054,
+     "min": 0.0049,
+     "n": 60,
+     "p95": 0.0056
+    },
+    "trace": {
+     "max": 4.3562,
+     "median": 0.9516,
+     "min": 0.9083,
+     "n": 60,
+     "p95": 1.0177
+    }
+   },
+   "variant": "mesh, field in shader"
+  },
+  {
+   "cpu_record_ms": {
+    "max": 0.0788,
+    "median": 0.0488,
+    "min": 0.0308,
+    "n": 60,
+    "p95": 0.0634
+   },
+   "frame_gpu_ms": {
+    "max": 4.4479,
+    "median": 1.2866,
+    "min": 1.2141,
+    "n": 60,
+    "p95": 3.9196
+   },
+   "frame_wall_ms": {
+    "max": 4.77,
+    "median": 1.5126,
+    "min": 1.4015,
+    "n": 60,
+    "p95": 4.1405
+   },
+   "memory_bytes": {
+    "blas": 1958912,
+    "blas_scratch": 294144,
+    "geometry": 288000,
+    "indices": 432000,
+    "tlas": 2048,
+    "tlas_scratch": 2176
+   },
+   "ms_per_time_sample": {
+    "build": {
+     "max": 0.3018,
+     "median": 0.2805,
+     "min": 0.2683,
+     "n": 60,
+     "p95": 0.2931
+    },
+    "move": {
+     "max": 0.0058,
+     "median": 0.0053,
+     "min": 0.0049,
+     "n": 60,
+     "p95": 0.0056
+    },
+    "trace": {
+     "max": 4.1409,
+     "median": 0.9851,
+     "min": 0.9205,
+     "n": 60,
+     "p95": 3.612
+    }
+   },
+   "variant": "mesh, field in accel"
+  },
+  {
+   "cpu_record_ms": {
+    "max": 0.0849,
+    "median": 0.0499,
+    "min": 0.0317,
+    "n": 60,
+    "p95": 0.0677
+   },
+   "frame_gpu_ms": {
+    "max": 4.0086,
+    "median": 1.2007,
+    "min": 1.1432,
+    "n": 60,
+    "p95": 1.6312
+   },
+   "frame_wall_ms": {
+    "max": 4.5473,
+    "median": 1.4367,
+    "min": 1.3372,
+    "n": 60,
+    "p95": 1.8548
+   },
+   "memory_bytes": {
+    "blas": 76800,
+    "blas_scratch": 230528,
+    "geometry": 72000,
+    "tlas": 2048,
+    "tlas_scratch": 2176
+   },
+   "ms_per_time_sample": {
+    "build": {
+     "max": 0.1912,
+     "median": 0.1809,
+     "min": 0.1726,
+     "n": 60,
+     "p95": 0.187
+    },
+    "move": {
+     "max": 0.0043,
+     "median": 0.0036,
+     "min": 0.0032,
+     "n": 60,
+     "p95": 0.0041
+    },
+    "trace": {
+     "max": 3.8068,
+     "median": 0.9993,
+     "min": 0.9429,
+     "n": 60,
+     "p95": 1.4236
+    }
+   },
+   "variant": "aabb, field in shader"
+  },
+  {
+   "cpu_record_ms": {
+    "max": 0.0978,
+    "median": 0.0511,
+    "min": 0.031,
+    "n": 60,
+    "p95": 0.0754
+   },
+   "frame_gpu_ms": {
+    "max": 4.9819,
+    "median": 1.2832,
+    "min": 1.2144,
+    "n": 60,
+    "p95": 4.0408
+   },
+   "frame_wall_ms": {
+    "max": 5.2108,
+    "median": 1.5083,
+    "min": 1.3917,
+    "n": 60,
+    "p95": 4.3125
+   },
+   "memory_bytes": {
+    "blas": 76800,
+    "blas_scratch": 230528,
+    "geometry": 72000,
+    "tlas": 2048,
+    "tlas_scratch": 2176
+   },
+   "ms_per_time_sample": {
+    "build": {
+     "max": 0.2315,
+     "median": 0.1816,
+     "min": 0.1715,
+     "n": 60,
+     "p95": 0.1908
+    },
+    "move": {
+     "max": 0.0056,
+     "median": 0.0037,
+     "min": 0.0032,
+     "n": 60,
+     "p95": 0.0041
+    },
+    "trace": {
+     "max": 4.77,
+     "median": 1.0823,
+     "min": 1.0167,
+     "n": 60,
+     "p95": 3.8364
+    }
+   },
+   "variant": "aabb, field in accel"
+  }
+ ]
+}

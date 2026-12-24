@@ -1,0 +1,26 @@
+[package]
+name = "probes"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Throwaway measurements. Never a dependency of the engine.
+[workspace]
+
+[dependencies]
+anyhow = "1"
+ash = { version = "0.38", features = ["loaded", "debug", "std"], default-features = false }
+bytemuck = { version = "1", features = ["derive"] }
+clap = { version = "4", features = ["derive"] }
+log = "0.4"
+png = "0.18"
+pollster = "0.4"
+serde_json = "1"
+sha2 = "0.10"
+wgpu = { version = "31", default-features = false, features = ["vulkan", "wgsl", "std"] }
+
+[profile.release]
+debug = 1
+
+[build-dependencies]
+cc = "1"
