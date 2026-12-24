@@ -1,8 +1,8 @@
 //! Quality has five fields, and the identity of a frame notices every change.
 
-use rendom_core::{Digest, FilmTime, Tick};
+use rendom_core::{Column, Digest, FilmTime, Table, Tick};
 use rendom_render::{FrameInputs, Quality};
-use rendom_scene::Scene;
+use rendom_scene::{Build, Scene};
 
 const FOLDER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/first");
 
@@ -129,6 +129,9 @@ fn every_change_gives_another_identity() {
             ..first
         },
     ];
+    for inputs in &changed {
+        assert_eq!(inputs.film().frame(inputs.frame), inputs.identity());
+    }
     let mut all: Vec<_> = changed.iter().map(FrameInputs::identity).collect();
     all.push(first.identity());
     all.sort();
@@ -147,4 +150,68 @@ fn every_change_gives_another_identity() {
         .identity(),
         first.identity()
     );
+}
+
+/// Each frame wrote the whole scene anew before: minutes for a film of 100,000 pieces.
+#[test]
+fn the_identities_of_a_long_film_take_less_than_a_second() {
+    const PIECES: usize = 100_000;
+    let (mut scene, time) = fixture();
+    let some = |seed: usize| move |i: usize| ((i * 7919 + seed) % 100_003) as f32 * 0.00137;
+    let vec3 = |seed: usize| {
+        let row = |i| [some(seed)(i), some(seed + 1)(i), some(seed + 2)(i)];
+        Column::Vec3((0..PIECES).map(row).collect())
+    };
+    let table = Table::default()
+        .with("id", Column::U32((0..PIECES as u32).collect()))
+        .with("rest_place", vec3(1))
+        .with("full_size", vec3(4))
+        .with("start_place", vec3(7))
+        .with("spin", vec3(10))
+        .with("lift", Column::F32((0..PIECES).map(some(13)).collect()))
+        .with("arrive", Column::I32((0..PIECES as i32).collect()));
+    scene.objects[4].build = Build::Pieces {
+        table,
+        operators: Default::default(),
+    };
+    let quality = Quality::named("final").unwrap();
+    let inputs = FrameInputs {
+        frame: 0,
+        scene: &scene,
+        time: &time,
+        shaders: &[],
+        quality: &quality,
+        caches: &[],
+        engine: rendom_render::ENGINE,
+        tracing: "instances, rebuild, query",
+    };
+    let start = std::time::Instant::now();
+    let film = inputs.film();
+    let all: std::collections::BTreeSet<_> = (0..2_600).map(|frame| film.frame(frame)).collect();
+    let took = start.elapsed();
+    println!("{took:?}");
+    assert_eq!(all.len(), 2_600);
+    // Without optimisation the same takes many times longer and says nothing.
+    assert!(
+        cfg!(debug_assertions) || took.as_secs_f64() < 1.0,
+        "{took:?}"
+    );
+    // One value of one piece changes them all.
+    let mut other = scene.clone();
+    let Build::Pieces { table, .. } = &mut other.objects[4].build else {
+        unreachable!()
+    };
+    let Some(Column::F32(lift)) = table
+        .columns
+        .values_mut()
+        .find(|c| matches!(c, Column::F32(_)))
+    else {
+        unreachable!()
+    };
+    lift[77_777] += 0.001;
+    let inputs = FrameInputs {
+        scene: &other,
+        ..inputs
+    };
+    assert_ne!(inputs.film(), film);
 }

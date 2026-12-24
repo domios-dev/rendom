@@ -32,15 +32,34 @@ pub struct FrameInputs<'a> {
     pub tracing: &'a str,
 }
 
+/// Everything the frames of a film have in common, read once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilmIdentity(Digest);
+
+impl FilmIdentity {
+    /// The identity of one frame, the same as [`FrameInputs::identity`].
+    pub fn frame(&self, number: u32) -> Digest {
+        Digest::of_parts([
+            ("frame", number.to_le_bytes().as_slice()),
+            ("film", &self.0.0),
+        ])
+    }
+}
+
 impl FrameInputs<'_> {
-    /// The identity. `rendom-jobs` gets its 32 bytes.
+    /// The identity. `rendom-jobs` gets its 32 bytes. For all frames of a film take
+    /// [`FrameInputs::film`] once: reading a large scene takes much longer than all the rest.
     ///
     /// Driver and card are not in it: they may change pixels too, and are written beside the
     /// frame, but a new driver does not make a film outdated.
     pub fn identity(&self) -> Digest {
-        Digest::of_parts([
-            ("frame", self.frame.to_le_bytes().as_slice()),
-            ("scene", &json(self.scene)),
+        self.film().frame(self.frame)
+    }
+
+    /// The part of the identity that all frames share. The number of the frame plays no part.
+    pub fn film(&self) -> FilmIdentity {
+        FilmIdentity(Digest::of_parts([
+            ("scene", json(self.scene).as_slice()),
             ("rate", &json(&self.time.rate)),
             ("strikes", &json(&self.time.strikes)),
             ("shaders", &json(&self.shaders)),
@@ -48,7 +67,7 @@ impl FrameInputs<'_> {
             ("caches", &json(&self.caches)),
             ("engine", self.engine.as_bytes()),
             ("tracing", self.tracing.as_bytes()),
-        ])
+        ]))
     }
 }
 
