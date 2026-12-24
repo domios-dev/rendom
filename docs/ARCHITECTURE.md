@@ -60,7 +60,8 @@ rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-layout re
 - **Turns.** Unit quaternion `[x, y, z, w]`, from the thing's own axes to the world, positive counterclockwise seen from the tip of the axis. `yaw` in the scene text is in degrees around Z.
 - **Size** is always full width, depth and height, never half.
 - **Colour.** Linear, Rec.709 primaries, everywhere up to the tone curve. PNG is written as sRGB, video as BT.709.
-- **Picture.** x from 0 left to 1 right, y from 0 top to 1 bottom. `Camera::direction` and `Camera::screen` are the only definitions.
+- **Light.** A white matte surface that faces a light of colour 1 shows exactly 1. The colour of a light is what arrives at the hit, after falloff. `direction` of a `light.key` points **to** the light.
+- **Picture.** x from 0 left to 1 right, y from 0 top to 1 bottom. `Camera::direction`, `Camera::screen` and `Camera::frame` (the same for shaders) are the only definitions. `shift` slides the picture sideways and up, in shares of its height, without turning the camera: walls stay upright.
 - **Memory.** Records consist of 4 byte words in groups of 16 bytes. Rust `repr(C)`, Slang scalar layout and std430 agree. `rendom-core/tests/layout.rs` compares place and size of each field with stored numbers and with the Slang text.
 
 **Tolerances**, for places up to 250 m from the zero of the world:
@@ -106,6 +107,7 @@ rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-layout re
 - All of these are **static**. An operator writes only `place`, `turn`, `size` (points: `place`, `radius`) and attributes of the film. A declaration that wants to write a static one is refused (`operator.writes_static`).
 - Points have the same, without size, turn and anchor, but with `rest_radius`.
 - **A film adds a value** by adding a column with a new name. It goes to the card as its own buffer without gaps, with the row as index.
+- **The row on the card** counts through the pieces of all objects, joined in the order of the scene; columns of a film are joined in the same order. `pieces_at` answers for one object and counts from 0.
 - **Order.** Rows of pieces are sorted by `arrive`, so the landed ones are always the first so many: `landed_rows(table, graph, strikes, tick)`. The row is therefore not a name. Whatever has to stay the same from frame to frame uses `id` or `seed`.
 - **On the card** the built-in columns are packed: `PieceRest` (112 bytes, uploaded once), `PieceNow` (48 bytes, one per time sample), `PointRest` (48), `PointNow` (16). Size 0 means: not there. Ticks have 32 bits there, enough for twelve hours.
 
@@ -165,24 +167,26 @@ One file per object (`rendom-cache`; its first page describes each byte). The he
 |---|---|---|---|---|
 | `film_distance(place, moment)` | `film.distance` | trace, shadow | distance, object, pattern point; never more than the true distance | no field |
 | `film_surface(hit, pixel, moment)` | `looks.<name>.surface` | one for each such look | `Surface`: colour, roughness, normal, metal, glow | material of the look's kind |
-| `film_light(hit, surface, view, lit, light, moment)` | `film.light` | light | light that leaves the surface | light of the engine |
+| `film_light(hit, surface, view, lit, light, moment)` | `film.light` | light | light that leaves the surface, for one `Light`: way to it, index, colour | light of the engine |
 | `film_air(place, moment)` | `film.air` | air | density and glow, added to the fog | fog of the engine |
 
 - Signatures and types stand in `film.slang`. Looks, light and air never trace: **no file of theirs imports the field or the ray structures.**
-- The surface pass of a look handles the hits whose object has this look, and writes `Surface`. Looks of the engine share one pass, or a few. `Surface` never leaves the card; its size comes from `rendom_shader::Layout`.
+- The surface pass of a look handles the hits whose object has this look, and writes `Surface`. Looks of the engine share one pass, or a few. `Surface` never leaves the card; its size is the `stride` of the buffer in `rendom_shader::Layout`.
 - `pixel` is the size of a pixel at the hit in metres, over the whole way: `Camera::pixel_size(ray.travelled + hit.distance, height)`.
-- `rendom-render` writes a small module `names` for each film: `OBJECT_BALL` for the object `ball`, `VALUE_WINDOW_LIGHT` for a track, `LOOK_ROUGHNESS` for a value of the look at hand. Not there yet; the fixture writes the number itself.
+- `rendom-render` writes a small module `names` for each film; a film function says `import names;`. `OBJECT_BALL` is the id of the object `ball`. `VALUE_WINDOW_LIGHT` for a track and `LOOK_ROUGHNESS` for a value of the look at hand are **places** in one small buffer: `filmValue(VALUE_WINDOW_LIGHT)`, `filmValue3(LOOK_COLOUR)`. So a new value needs no compile. The fixture writes the number of its ball itself.
 - The first frame brings simple passes; geometry and look replace them. The buffers between them are the border:
 
 | Pass | From | Reads | Writes |
 |---|---|---|---|
 | `trace` | geometry | `Ray` per pixel | `Hit` per pixel |
-| `shadow` | geometry | `Ray` per pixel | `uint` per pixel: 1 free, 0 blocked |
+| `shadow` | geometry | a list of `Ray` and their number | one `uint` per ray: 1 free, 0 blocked |
 | `camera` | look | camera, sample | `Ray` |
 | `surface.<look>` | look | `Hit`, `Ray` | `Surface` |
-| `light` | look | `Hit`, `Surface`, `Ray`, answers of `shadow` | light of the sample, and the next `Ray` for a reflection |
-| `air` | look | `Ray`, `Hit` | light of the sample |
+| `ask` | look | `Hit`, `Ray`, lights, sample | the list of shadow rays |
+| `light` | look | `Hit`, `Surface`, `Ray`, answers of `shadow` | light of the sample: `float3` per pixel, 12 bytes, linear; and the next `Ray` for a reflection |
+| `air` | look | `Ray`, `Hit`, answers of `shadow` | light of the sample |
 
+- **Shadow rays.** `shadow` knows neither pixels nor lights: it answers a list. `ask` also moves the start off the surface along the normal, by a way that grows with `pixel`: 2 mm are too little at 170 m and too much beside the lens. `ask` gives each pixel a fixed number of places in it. First value: 4 for each pixel and sample, for the key light, the rim light, one small light, and one point in the fog towards the spot. The small light is chosen anew for each sample by the random numbers of section 8 and weighted by its share, so hundreds of windows cost one ray. An unused place holds a ray of length 0; its answer is 1. `rendom-look` owns the number of places. `film_light` is called once for each light.
 - **Materials and lights** are named blocks of numbers in the scene (`looks`: kind and values). `rendom-look` knows the kinds, their units and defaults, refuses unknown ones, and puts them into a buffer. So a new value needs no compile.
 - Shaders compile on another thread. The old pipeline stays in use until the new one is ready.
 
@@ -190,7 +194,7 @@ One file per object (`rendom-cache`; its first page describes each byte). The he
 
 ```text
 FrameState -> for each sample: move -> build -> camera
-                -> (trace -> surface.* -> shadow -> light) again for each reflection
+                -> (trace -> surface.* -> ask -> shadow -> light) again for each reflection
                 -> air -> points -> add
            -> divide -> half size up, denoise -> post -> read back -> writer
 ```
@@ -291,7 +295,7 @@ sheets: crates/rendom-sheet/**
 
 ### Corrections the tasks need
 
-**First frame (AE-22).** The commands need a time file: `--time tests/fixtures/first/time.json`. Frame 0 shows the box still waiting; use frame 20 (in flight) and 24 (landed). Compare memory through `rendom_shader::Layout`. Parts of a frame are core, motion, scene, shader, gpu, graph, render, image, output, check, cli; not cache and jobs. The simple passes of section 7 live in `rendom-render/slang/`: rays, hits and looks in separate shaders from the start. Leave `src/points.rs` as an empty slot. Create `names`.
+**First frame (AE-22).** The command is `rendom frame`. It needs a time file: `--time FILE`, or `time.json` beside the scene. Frame 0 shows the box still waiting; use frame 20 (in flight) and 24 (landed). Compare memory through the `fields` in `rendom_shader::Layout`. Parts of a frame are core, motion, scene, shader, gpu, graph, render, image, output, check, cli; not cache and jobs. The simple passes of section 7 live in `rendom-render/slang/`: rays, hits and looks in separate shaders from the start. Leave `src/points.rs` as an empty slot. Create `names`.
 
 **Motion (AE-12).** Test command with `--features gpu`. The draft's arc and turn are now `lift` and `spin`. New: `landed_rows` must stay right for every motion, also for a fall after the landing. Arrival times are relative to a strike. The own film folder of the fixture is `films/motion/`. Copy to points writes a table before the film.
 

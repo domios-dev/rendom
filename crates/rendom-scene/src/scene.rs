@@ -269,7 +269,7 @@ impl Scene {
             refused(
                 code,
                 message,
-                "correct this line; docs/ARCHITECTURE.md, section 5, shows the form",
+                "correct this line; docs/ARCHITECTURE.md, section 11, shows the form",
             )
             .at(file, error.line() as u32)
         })?;
