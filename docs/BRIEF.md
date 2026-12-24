@@ -89,3 +89,24 @@ If the measurement says that part of this plan brings nothing, say so plainly.
 ## When to write to me (tab 917bf17a, Animo)
 
 Only three times, short: (1) the crate map and contracts are fixed, with a link to the document; (2) the tower proof: a video, stills and the numbers; (3) you are blocked by something only the owner can decide. I pass results on to the owner in Russian.
+
+## Addition of 24 December 2026: very many particles and moving pieces
+
+The owner's words:
+
+> "смотрите может в гитхабе аналог гудини есть опенсорсный для большого кол-ва частиц и прочего если у нас нет вдохновляемся к нам в раст затягиваем ок, делаем прям круто делаем мощно делаем так чтоб максимально оптимизировано без тормозов ... реймарчинг не забываем"
+
+Animo's explanation: the engine also needs a Houdini-like part for very many particles and moving pieces, on the graphics card, designed in from the start. Raymarching stays the heart; both must live in one picture.
+
+What our films need, in this order:
+1. Scripted motion of 3 thousand to 1 million pieces with exact arrival time and place (assemble, hang and wait, strike, dead stop, fall, swap), a pure function of film time wherever possible: any frame can be drawn alone, in any order, with no simulation history. This is the main case and must cost next to nothing.
+2. Points and dust in the millions: snow, sparks, spray, embers, lit by the scene and in the fog, with motion blur, sorted or not as it looks right, no flicker.
+3. Attributes and fields as in Houdini: every piece carries values (id, birth, group, colour, seed), and small operators work on them: scatter on a surface, noise, attract, follow a distance field, fracture into pieces, copy to points. Distance fields as forces and colliders are where raymarching and particles meet.
+4. Real simulation with history only as an option: rigid pieces that collide and pile up, water splash, smoke. Baked to a cache on disk that any frame can read, deterministic.
+5. Pieces enter the hardware ray structure and the distance field world together: same shadows, reflections, fog. Say early where the limit is (pieces, memory, rebuild time per frame) and measure it.
+
+No node editor window now. A text or Rust description of the operator graph is enough; keep a node view possible later.
+
+Projects named by Animo (verify each licence before taking code, note each source): zenustech/zeno (MPL-2.0: prefer ideas, copied files stay under MPL), dimforge/nexus, dimforge/khal, dimforge/rapier, dimforge/salva, wgsparkl (licence unclear: read only), djeedai/bevy_hanabi, AcademySoftwareFoundation/openvdb with NanoVDB, NVIDIA/warp, newton, PhysX, SPlisHSPlasH, taichi.
+
+Hard case to measure beside the tower: 100 thousand flying stones and 2 million lit dust points in one 1080x1920 frame. The first proof stays the tower; the simulation part must not delay it.
