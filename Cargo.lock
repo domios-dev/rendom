@@ -398,6 +398,13 @@ dependencies = [
 [[package]]
 name = "rendom-clock"
 version = "0.1.0"
+dependencies = [
+ "rendom-core",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
 
 [[package]]
 name = "rendom-core"
@@ -478,6 +485,12 @@ version = "0.1.0"
 [[package]]
 name = "rendom-store"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
 
 [[package]]
 name = "rustix"
