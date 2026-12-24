@@ -3,7 +3,7 @@
 use crate::SLANG_FOLDER;
 use crate::kinds::{self, Block, LookStage, Own};
 use bytemuck::{NoUninit, Pod, Zeroable};
-use rendom_core::math::{Turn, Vec3};
+use rendom_core::math::{Turn, Vec3, mix};
 use rendom_core::{
     Error, Failure, Name, PieceNow, PieceRest, Ray, Strikes, TICKS_PER_SECOND, Tick,
 };
@@ -490,6 +490,7 @@ impl<'a> Look<'a> {
                 "light.key" => set.key = own.key,
                 "light.rim" => set.rim = own.rim,
                 "light.sky" => set.sky = own.sky,
+                "light.moon" => set.moon = own.moon,
                 "air.fog" => set.fog = own.fog,
                 "picture.finish" => set.sampling = own.finish,
                 "light.spot" => {
@@ -551,6 +552,16 @@ impl<'a> Look<'a> {
             }
             lights += panes.rest.len() as u32;
         }
+        // night and dawn are two sets of colours; everything after this knows only one
+        // squared, so that light seems to rise evenly
+        let dawn = set.sky.dawn * set.sky.dawn;
+        let sky = &mut set.sky;
+        let toward = |night: &mut Vec3, day: Vec3| *night = mix(*night, day, dawn);
+        toward(&mut sky.low, sky.dawn_low);
+        toward(&mut sky.high, sky.dawn_high);
+        toward(&mut sky.glow, sky.dawn_glow);
+        toward(&mut sky.fill, sky.dawn_fill);
+        toward(&mut set.fog.colour, set.fog.dawn_colour);
         let mut named: Vec<Named> = scene
             .objects
             .iter()

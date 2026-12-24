@@ -66,12 +66,30 @@ param_block! {
         glow_size: number "degrees", 0.5 to 180.0, [22.0], "radius of this glow";
         fill:      colour "linear", 0.0 to 100.0, [[0.0, 0.0, 0.0]], "light from everywhere that colours the shadows";
         fill_up:   number "share", 0.0 to 1.0, [0.6], "how much more of it comes from above than from below";
+        dawn:      number "share", 0.0 to 1.0, [0.0], "0 is the night of the values above, 1 the dawn of those below; made for a track";
+        dawn_low:  colour "linear", 0.0 to 100.0, [[0.21, 0.120, 0.070]], "at the horizon, at dawn";
+        dawn_high: colour "linear", 0.0 to 100.0, [[0.012, 0.030, 0.080]], "straight above, at dawn";
+        dawn_glow: colour "linear", 0.0 to 100.0, [[0.62, 0.27, 0.075]], "the wide glow, at dawn";
+        dawn_fill: colour "linear", 0.0 to 100.0, [[0.026, 0.034, 0.060]], "light from everywhere, at dawn";
+    }
+}
+param_block! {
+    /// The moon: a glowing disc in the sky, behind the fog. It is only seen; its light is that of the key.
+    Moon {
+        bright: number "1", 0.0 to 100.0, [0.0], "brightness of the disc";
+        way:    colour "1", -1000.0 to 1000.0, [[-0.25, 1.0, 0.30]], "points to the moon; any length; give the key the same direction to light the scene from there";
+        size:   number "degrees", 0.05 to 60.0, [2.4], "how wide the disc looks; the real one has 0.5";
+        colour: colour "linear", 0.0 to 100.0, [[0.86, 0.93, 1.0]], "colour of the disc and its glow";
+        marks:  number "share", 0.0 to 1.0, [0.35], "how clear the grey plains on it are";
+        halo:   number "share", 0.0 to 10.0, [0.06], "the glow around it in the sky and in the fog, against the disc";
+        halo_size: number "degrees", 0.1 to 180.0, [9.0], "radius of this glow";
     }
 }
 param_block! {
     /// Fog. Densities are the share of light lost for each metre.
     Fog {
         colour:     colour "linear", 0.0 to 100.0, [[0.0150, 0.0230, 0.0370]], "what thick fog shows without any lamp";
+        dawn_colour: colour "linear", 0.0 to 100.0, [[0.050, 0.046, 0.058]], "the same at dawn; `dawn` of the sky leads there";
         haze:       number "1/m", 0.0 to 100.0, [0.0004], "density everywhere, so that far things fade";
         floor:      number "m", -100000.0 to 100000.0, [0.0], "height of the water or ground the dense layer lies on";
         dense:      number "1/m", 0.0 to 100.0, [0.02], "density of the dense layer at its foot";
@@ -116,6 +134,7 @@ param_set! {
         spot: Spot[0],
         small: Small[0],
         sky: Sky[0],
+        moon: Moon[0],
         fog: Fog[0],
         pane: Cast[0],
         finish: Sampling[0],
@@ -123,7 +142,7 @@ param_set! {
 }
 param_set! {
     /// Light and air of one moment, in one buffer.
-    LookStage { key: Far[0], rim: Far[1], sky: Sky[0], fog: Fog[0], sampling: Sampling[0] }
+    LookStage { key: Far[0], rim: Far[1], sky: Sky[0], moon: Moon[0], fog: Fog[0], sampling: Sampling[0] }
 }
 
 /// The values of one look: this crate's and those of `rendom-shading`, of which only the groups of its kind count.
@@ -160,7 +179,7 @@ const fn kind(
 }
 
 /// Every kind.
-pub const KINDS: [LookKind; 15] = [
+pub const KINDS: [LookKind; 16] = [
     kind(
         "material.slate",
         "slate",
@@ -283,6 +302,20 @@ pub const KINDS: [LookKind; 15] = [
         "sky",
         "what is behind everything; at most one",
         &["low", "high", "glow", "glow_way", "glow_size", "fill"],
+    ),
+    kind(
+        "light.moon",
+        "moon",
+        "a glowing disc in the sky; at most one",
+        &[
+            "bright",
+            "way",
+            "size",
+            "colour",
+            "halo",
+            "halo_size",
+            "marks",
+        ],
     ),
     kind(
         "air.fog",
@@ -433,11 +466,16 @@ pub fn block(name: &Name, look: &Look, tracks: &BTreeMap<Name, f32>) -> Result<B
         }
     }
     let (far, spot) = (
-        if group == "rim" { block.own.rim } else { block.own.key },
+        if group == "rim" {
+            block.own.rim
+        } else {
+            block.own.key
+        },
         block.own.spot,
     );
     let nowhere = match group {
         "key" | "rim" => (far.direction == [0.0; 3]).then_some("direction"),
+        "moon" => (block.own.moon.way == [0.0; 3]).then_some("way"),
         "sky" => (block.own.sky.glow_way == [0.0; 3]).then_some("glow_way"),
         "spot" => (spot.place == spot.target).then_some("target"),
         _ => None,
@@ -445,7 +483,10 @@ pub fn block(name: &Name, look: &Look, tracks: &BTreeMap<Name, f32>) -> Result<B
     if let Some(value) = nowhere {
         errors.push(refused(
             "look.no_direction",
-            format!("look \"{name}\" ({}): \"{value}\" points nowhere", look.kind),
+            format!(
+                "look \"{name}\" ({}): \"{value}\" points nowhere",
+                look.kind
+            ),
             "give a way or a place that leads somewhere, such as [-0.5, -0.6, 0.62]".into(),
         ));
     }
@@ -483,6 +524,7 @@ pub fn check(scene: &Scene) -> Vec<Error> {
             "light.key",
             "light.rim",
             "light.sky",
+            "light.moon",
             "air.fog",
             "picture.finish",
         ];

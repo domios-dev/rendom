@@ -28,8 +28,7 @@ mod kinds;
 mod look;
 
 pub use kinds::{KINDS, LookKind, table};
-pub use look::{
-    Compile, DETAIL_ROWS, Film, Finished, Look, Moment, Names, Rays, Seen, Values};
+pub use look::{Compile, DETAIL_ROWS, Film, Finished, Look, Moment, Names, Rays, Seen, Values};
 
 /// The folder with this crate's shaders.
 pub const SLANG_FOLDER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/slang");
