@@ -68,6 +68,7 @@ JSON, one object per line. This is the full example: the opening shot of the cas
 | `align` | `{"back": "hall"}` same back face (also `front`, `left`, `right`); `{"x": "hall"}` same middle |
 | `inside` | `{"back": 1}` one metre in from that edge of the thing it stands on |
 | `screen` | `{"x": 82, "at": "light.on"}` x on the screen in points at that time. Solved once, then the thing stands still in the scene |
+| `aside` | `[1, -2]` one metre to the right and two to the front of the place that the other keys give. It fixes nothing by itself |
 | `at` | `[x, y]` or `[x, y, z]`, the plain middle. For the first object, or as a way out |
 | `size` | numbers, or another object's measure on the same axis, plus or minus metres: `"lawn"`, `"lawn+0.3"`, `"hall-1"`. Nothing else, and no groups |
 | `look` | name of a material. Materials and light are data of the same file; their form is not settled here |
@@ -102,16 +103,20 @@ films/castle/
 **Parts.** A thing used more than once stands once under `parts` in scene.json, so there is one file, one history and one undo:
 
 ```json
-"parts": {"tower": {"with": {"windows": 30, "seed": 7}, "objects": [
-  {"name": "wall", "class": "tower", "size": ["self", "self", "self-7"], "look": "slate"},
-  {"name": "roof", "class": "tower", "size": ["self", "self", 7], "on": "wall", "look": "slate"}]}}
+"parts": {"tower": {
+  "with": {"roof": {"unit": "m", "range": [3, 12], "default": 7, "see": "how tall the pointed roof is"}},
+  "objects": [
+   {"name": "wall", "class": "tower", "size": ["self", "self", "self-$roof"], "look": "slate"},
+   {"name": "roof", "class": "wall", "size": ["self", "self", "$roof"], "on": "wall", "look": "slate"}]}}
 ```
 
-- An object uses it: `{"name": "west_tower", "class": "tower", "size": [10, 10, 41], "on": "rock", "part": "tower", "with": {"windows": 12}}`. Ten towers are ten short lines.
+- An object uses it: `{"name": "west_tower", "class": "tower", "size": [10, 10, 41], "on": "rock", "part": "tower", "with": {"roof": 9}}`. Ten towers are ten short lines.
 - **Measures come from the object's `size` only** (`self`). `with` holds what `size` cannot say. Nothing stands in two places.
+- **`self`** is the box that this size gives; the members together fill it. A member that names no support stands on its floor, in the middle; `on`, `align` and `inside` may name `self`.
+- **Each parameter is a knob** with range, default and one sentence; `$roof` in a member takes its value. The knob `seed` is special: left out, every copy gets its own stones; given, all copies share them.
 - A change of the part changes all its uses, a parameter changes one. There are no parts inside parts.
 
-**Repeats.** `"repeat": {"count": 6, "along": "x", "gap": 4}`, or as a ring `{"count": 6, "around": "rock", "radius": 20}`. One entry; the name then stands for the whole, like a group.
+**Repeats.** `"repeat": {"count": 6, "along": "x", "gap": 4}`, or as a ring `{"count": 6, "around": "rock", "radius": 20}`. One entry; the name then stands for the whole, like a group. The relations place the whole row. The first of a ring stands to the right of the middle, the others follow counterclockwise seen from above.
 
 **Members** have a stroke in their name: `west_tower/roof`, `tower/3`. You can probe and find them, stand things beside them and point the camera at them. **You cannot change one alone.** Change the part or a parameter, or use `scene split`, which makes ordinary objects of them, once and for all, without changing the picture.
 
@@ -123,7 +128,7 @@ films/castle/
 
 - Places in a table count from the middle of the object, unturned. So its stones and their starting places come along when the object is moved, turned, copied or swapped.
 - The name of the file carries the digest of its content. Making a table anew writes a new file and a new revision; the old file stays. So undo finds the old stones.
-- If script, parameters or the object's size have changed, `scene check` says `table.stale` and names the command that makes the table anew. If the content does not fit the name, it says `table.changed`. The check itself runs nothing.
+- If script, parameters or the object's size have changed, `scene check` says `table.stale` and names the command that makes the table anew. If the content does not fit the name, it says `table.digest_mismatch`. The check itself runs nothing.
 
 **Arranging.** Besides `set`, `add`, `rm` and `scale` (section 7):
 

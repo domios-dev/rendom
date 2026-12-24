@@ -1,5 +1,5 @@
 use crate::arrange::{
-    ShaderReference, copy_in_scene, move_in_scene, rename_in_scene, rename_in_variant,
+    KeptSeed, ShaderReference, copy_in_scene, move_in_scene, rename_in_scene, rename_in_variant,
     scale_in_scene, scan_shader_references, swap_in_scene,
 };
 use crate::atomic::{AtomicWriteObserver, atomic_write, atomic_write_if};
@@ -144,9 +144,13 @@ pub struct RenameOptions {
 pub struct RenameResult {
     #[serde(flatten)]
     pub mutation: MutationResult,
-    /// Seed written down onto the renamed object (when it previously had no explicit seed).
+    /// If the seeds of the old name were written down in the object, so that its stones stay: the
+    /// number of the old name, from which they come.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub written_seed: Option<u32>,
+    /// Why the seeds of the old name could not be written down, so that the pattern may change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_lost: Option<String>,
     /// Film shader files referencing `OBJECT_<UPPER_OLD_NAME>`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shader_files: Vec<ShaderReference>,
@@ -698,8 +702,13 @@ impl SceneStore {
                 ));
             }
 
-            let written_seed = rename_in_scene(&mut after, old_name, new_name)
+            let kept = rename_in_scene(&mut after, old_name, new_name)
                 .map_err(|e| present.explain_duplicate(e, new_name, None))?;
+            let (written_seed, seed_lost) = match kept {
+                KeptSeed::Nothing => (None, None),
+                KeptSeed::Written(seed) => (Some(seed), None),
+                KeptSeed::Lost(why) => (None, Some(why)),
+            };
             let changed = diff_scenes(before, &after);
             if changed.is_empty() {
                 return Ok(RenameResult {
@@ -713,6 +722,7 @@ impl SceneStore {
                         check: CheckSummary::ok(),
                     },
                     written_seed: None,
+                    seed_lost: None,
                     shader_files,
                     updated_variants: Vec::new(),
                     updated_locks: Vec::new(),
@@ -761,6 +771,7 @@ impl SceneStore {
                         check: outcome.check,
                     },
                     written_seed,
+                    seed_lost,
                     shader_files,
                     updated_variants,
                     updated_locks,
@@ -796,6 +807,7 @@ impl SceneStore {
                     check: outcome.check,
                 },
                 written_seed,
+                seed_lost,
                 shader_files,
                 updated_variants,
                 updated_locks,
@@ -2019,10 +2031,7 @@ fn last_ten_revs(log: &[LogEntry]) -> Vec<u64> {
 }
 
 fn serialize_scene(scene: &Value) -> Result<Vec<u8>, StoreError> {
-    let mut bytes = serde_json::to_vec_pretty(scene)
-        .map_err(|e| StoreError::invalid_json("serialize scene", e))?;
-    bytes.push(b'\n');
-    Ok(bytes)
+    Ok(crate::write::scene_text(scene).into_bytes())
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
