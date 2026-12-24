@@ -98,7 +98,11 @@ pub struct JobConfig {
     pub max_attempts: u32,
     /// Time without completion or heartbeat before a live process holding a frame is
     /// reported as hung and its frame is handed to another worker. The hung process is
-    /// never killed by the queue. Defaults to 120 seconds.
+    /// never killed by the queue, and its result still counts if it comes first.
+    ///
+    /// A frame is handed on for this reason only once: if the second worker is slow as well,
+    /// that is reported, and the queue waits until one of the two finishes or its process
+    /// ends. Otherwise slow frames would be drawn again and again. Defaults to 120 seconds.
     pub hang_timeout: Duration,
     /// Maximum number of frames one process may hold under way at once via [`crate::FrameTicket`]s.
     /// Defaults to `3` so rendering frame N+1 can overlap readback and disk write of frame N.
@@ -546,7 +550,8 @@ pub struct JobPlan {
 pub enum TicketFinish {
     /// Frame was recorded as done and counted once.
     Committed { progress: Progress },
-    /// Frame had already been reassigned (e.g. after hang timeout); late result was ignored.
+    /// Another worker had finished the frame first (e.g. after hang timeout); this result was
+    /// ignored. A late result of a frame that is not done yet is `Committed`.
     LateIgnored,
 }
 

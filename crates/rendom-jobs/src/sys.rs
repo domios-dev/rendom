@@ -6,6 +6,8 @@
 //!   on live peer PIDs, cross-process completion events, local stop events, and exact hang deadlines
 //!   with zero fixed polling sleeps.
 
+use std::fs::File;
+use std::io::{self, Write};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -17,6 +19,14 @@ pub(crate) fn now_unix_ns() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as u64
+}
+
+/// Writes `buf` to a file of the job. All writes of a claim or a finish come through here, so
+/// that the crash tests can stop a process before or in the middle of each of them.
+pub(crate) fn write_all(file: &mut File, buf: &[u8]) -> io::Result<()> {
+    #[cfg(test)]
+    crate::crash_tests::before_write(file, buf)?;
+    file.write_all(buf)
 }
 
 /// Returns a stable creation-time identifier for the current process to prevent PID reuse confusion.

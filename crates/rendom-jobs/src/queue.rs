@@ -1,6 +1,6 @@
 //! Core multi-process crash-safe frame queue with pipelined [`FrameTicket`]s and high-level `run`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -14,11 +14,13 @@ use crate::record::{
     truncate_records_log,
 };
 use crate::state::{
-    FrameSlot, HEADER_SIZE, QueueHeader, SLOT_SIZE, SlotState, open_state_rw, read_full_state,
-    read_header_only, read_raw_state, read_slot, write_full_state_in_place, write_header,
-    write_slot,
+    FrameSlot, HEADER_SIZE, QueueHeader, SLOT_SIZE, SlotState, count_slots, open_state_rw,
+    read_full_state, read_header_only, read_raw_state, read_slot, read_state_bytes,
+    write_full_state_in_place, write_header, write_slot,
 };
-use crate::sys::{JobNotifyEvent, current_process_start_time, is_process_alive, now_unix_ns};
+use crate::sys::{
+    JobNotifyEvent, current_process_start_time, is_process_alive, now_unix_ns, write_all,
+};
 use crate::types::{
     DrawContext, DrawError, ErrorCode, FailedFrame, FrameRecord, FrameSpec, HangEvent, JobError,
     JobEvent, JobMode, JobPlan, JobSpec, MissingOutput, OutputCheck, Progress, QueueTiming,
@@ -42,17 +44,64 @@ pub enum ClaimStatus {
     Stopped,
 }
 
-/// RAII guard holding this worker's exclusive OS lock while at least one ticket is held or `run` is active.
-/// Automatically released by the OS kernel the moment the process exits or is killed.
-struct ActiveWorkerGuard {
-    lock_file: File,
-    lock_path: PathBuf,
+/// This worker's `workers/w<id>.lock`, locked while at least one ticket is held or `run` is
+/// active. The OS releases the lock the moment the process exits or is killed.
+///
+/// The file stays between two tickets and is deleted only together with the queue handle:
+/// others keep it open to see whether this worker lives, and a lock on a new file of the same
+/// name would not reach them.
+struct WorkerLock {
+    path: PathBuf,
+    file: Option<File>,
+    held: bool,
 }
 
-impl Drop for ActiveWorkerGuard {
+impl WorkerLock {
+    /// Must be called while holding `queue.lock`.
+    fn acquire(&mut self) -> Result<(), JobError> {
+        if self.held {
+            return Ok(());
+        }
+        // Whoever opens the job deletes the files of idle workers, and a lock on a deleted
+        // file protects nothing.
+        let file = match self.file.take() {
+            Some(file) if self.path.exists() => file,
+            _ => OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&self.path)
+                .map_err(|e| {
+                    JobError::io(
+                        format!("Failed to create worker lock file {}", self.path.display()),
+                        e,
+                        "Check write permissions in the job directory.",
+                    )
+                })?,
+        };
+        lock_file(&file)?;
+        self.file = Some(file);
+        self.held = true;
+        Ok(())
+    }
+
+    fn release(&mut self) {
+        if self.held
+            && let Some(file) = &self.file
+        {
+            let _ = file.unlock();
+        }
+        self.held = false;
+    }
+}
+
+impl Drop for WorkerLock {
     fn drop(&mut self) {
-        let _ = self.lock_file.unlock();
-        let _ = fs::remove_file(&self.lock_path);
+        self.release();
+        if self.file.take().is_some() {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -66,9 +115,10 @@ struct LocalWorkerState {
     /// True while `JobQueue::run_with_observer` is active.
     run_active: bool,
     /// Exclusive OS worker lock held whenever `held_tickets > 0 || run_active`.
-    worker_guard: Option<ActiveWorkerGuard>,
+    worker_lock: WorkerLock,
     /// Cached open handles to peer `workers/w<id>.lock` files so checking peer liveness
-    /// uses a single in-memory `try_lock()` without per-frame NTFS opens.
+    /// uses a single in-memory `try_lock()` without per-frame NTFS opens. A handle on which
+    /// the lock is held proves that the peer lives; a free one proves nothing.
     peer_lock_handles: HashMap<u64, File>,
 }
 
@@ -526,6 +576,11 @@ impl JobQueue {
 
         let (worker_id, plan_at_start, events_start_offset, state_file, records_file) = open_res?;
 
+        let worker_lock = WorkerLock {
+            path: worker_lock_file_path(&workers_dir, worker_id),
+            file: None,
+            held: false,
+        };
         let inner = Arc::new(SharedQueue {
             dir,
             records_log_path,
@@ -548,7 +603,7 @@ impl JobQueue {
                 records_file,
                 held_tickets: 0,
                 run_active: false,
-                worker_guard: None,
+                worker_lock,
                 peer_lock_handles: HashMap::new(),
             }),
         });
@@ -598,12 +653,10 @@ impl JobQueue {
         let mut local = self.inner.local.lock().unwrap();
         lock_file(&self.inner.queue_lock_file)?;
         let res = (|| -> Result<(), JobError> {
-            if let Some(mut header) = read_header_only(&mut local.state_file)? {
-                header.job_stop_requested = true;
-                header.state_gen = header.state_gen.wrapping_add(1);
-                write_header(&mut local.state_file, &header)?;
-            }
-            Ok(())
+            let mut header = self.inner.load_header(&mut local.state_file)?;
+            header.job_stop_requested = true;
+            header.state_gen = header.state_gen.wrapping_add(1);
+            write_header(&mut local.state_file, &header)
         })();
         let _ = self.inner.queue_lock_file.unlock();
         self.inner.notify_event.notify();
@@ -695,13 +748,15 @@ impl JobQueue {
         let mut local = self.inner.local.lock().unwrap();
         lock_file(&self.inner.queue_lock_file)?;
         let res = (|| -> Result<Progress, JobError> {
-            let Some(header) = read_header_only(&mut local.state_file)? else {
-                return Err(JobError::new(
-                    ErrorCode::StateDamaged,
-                    "queue.state header could not be read.",
-                    "Re-open the job once no workers are running to rebuild queue.state.",
-                ));
-            };
+            let mut header = self.inner.load_header(&mut local.state_file)?;
+            // The slots count: a process may have died before it wrote the header.
+            if let Some((_, bytes)) = read_raw_state(&mut local.state_file)? {
+                (
+                    header.done_count,
+                    header.failed_count,
+                    header.in_flight_count,
+                ) = count_slots(&bytes);
+            }
             Ok(compute_progress(&header, now_unix_ns()))
         })();
         let _ = self.inner.queue_lock_file.unlock();
@@ -729,9 +784,19 @@ impl JobQueue {
 
     /// Read all permanently failed frame reports stored in `failures/`, sorted by frame number.
     pub fn failed_frames(&self) -> Result<Vec<FailedFrame>, JobError> {
-        let _local = self.inner.local.lock().unwrap();
+        let mut local = self.inner.local.lock().unwrap();
         lock_file(&self.inner.queue_lock_file)?;
         let res = (|| -> Result<Vec<FailedFrame>, JobError> {
+            // A report may be left over from a process that died before it marked the frame,
+            // or a late result may have come in after it.
+            let not_failed: HashSet<u32> = read_full_state(&mut local.state_file)?
+                .map(|(_, slots)| slots)
+                .unwrap_or_default()
+                .into_iter()
+                .flatten()
+                .filter(|slot| slot.state != SlotState::Failed)
+                .map(|slot| slot.frame)
+                .collect();
             let mut out = Vec::new();
             let entries = fs::read_dir(&self.inner.failures_dir).map_err(|e| {
                 JobError::io(
@@ -745,6 +810,7 @@ impl JobQueue {
                 if path.extension().and_then(|s| s.to_str()) == Some("fail")
                     && let Ok(bytes) = fs::read(&path)
                     && let Some(fail) = decode_failure(&bytes)
+                    && !not_failed.contains(&fail.frame)
                 {
                     out.push(fail);
                 }
@@ -830,15 +896,14 @@ impl JobQueue {
                 let mut local = self.0.local.lock().unwrap();
                 local.run_active = false;
                 if local.held_tickets == 0 {
-                    local.worker_guard = None;
+                    local.worker_lock.release();
                 }
             }
         }
         {
             let mut local = self.inner.local.lock().unwrap();
             lock_file(&self.inner.queue_lock_file)?;
-            let guard_res =
-                ensure_worker_guard(&mut local, &self.inner.workers_dir, self.inner.worker_id);
+            let guard_res = local.worker_lock.acquire();
             let _ = self.inner.queue_lock_file.unlock();
             guard_res?;
             local.run_active = true;
@@ -1084,13 +1149,7 @@ impl SharedQueue {
         local: &mut LocalWorkerState,
         t_claim: Instant,
     ) -> Result<InternalClaim, JobError> {
-        let Some(mut header) = read_header_only(&mut local.state_file)? else {
-            return Err(JobError::new(
-                ErrorCode::StateDamaged,
-                "queue.state header is missing or damaged during claim.",
-                "Stop active workers and re-open the job to rebuild queue.state from records.log.",
-            ));
-        };
+        let mut header = self.load_header(&mut local.state_file)?;
 
         if header.spec_hash_lo != self.spec_hash_lo || header.spec_hash_hi != self.spec_hash_hi {
             return Err(JobError::new(
@@ -1117,17 +1176,20 @@ impl SharedQueue {
 
         // Fast path: 0 frames in flight across the entire job -> read only 1 slot from `next_scan_cursor`!
         if header.in_flight_count == 0 {
-            let mut cursor = (header.next_scan_cursor as usize).min(num_frames);
-            for pass in 0..2 {
+            let cursor = (header.next_scan_cursor as usize).min(num_frames);
+            'search: for pass in 0..2 {
                 let start = if pass == 0 { cursor } else { 0 };
                 let end = if pass == 0 { num_frames } else { cursor };
                 for idx in start..end {
                     let mut slot = match read_slot(&mut local.state_file, idx)? {
                         Some(s) => s,
-                        None => self.recover_corrupt_slot(idx)?,
+                        None => self.recover_corrupt_slot(idx, &header)?,
                     };
+                    if slot.state == SlotState::Claimed {
+                        break 'search;
+                    }
                     if slot.state == SlotState::Open {
-                        ensure_worker_guard(local, &self.workers_dir, self.worker_id)?;
+                        local.worker_lock.acquire()?;
 
                         let claim_token = header.next_claim_token.max(1);
                         header.next_claim_token = claim_token + 1;
@@ -1171,14 +1233,12 @@ impl SharedQueue {
                         });
                     }
                 }
-                cursor = 0;
             }
-            return Ok(InternalClaim::AllFinished {
-                reclaimed_events: Vec::new(),
-            });
+            // Nothing is open, or a slot is claimed although the header knows of none: its
+            // process died before it wrote the header. Only the slots can say what is left.
         }
 
-        // General path: at least one frame is in flight (either ours or peers').
+        // General path: at least one frame is in flight (either ours or peers'), or none is open.
         // Read raw bytes once and decode+CRC only active `Claimed` slots and the chosen `Open` slot.
         let Some((mut header, raw_bytes)) = read_raw_state(&mut local.state_file)? else {
             return Err(JobError::new(
@@ -1220,7 +1280,7 @@ impl SharedQueue {
                     let slot = match FrameSlot::decode(slice) {
                         Some(s) => s,
                         None => {
-                            let recovered = self.recover_corrupt_slot(idx)?;
+                            let recovered = self.recover_corrupt_slot(idx, &header)?;
                             modified_slots.push((idx, recovered.clone()));
                             recovered
                         }
@@ -1238,7 +1298,7 @@ impl SharedQueue {
             let mut slot = match FrameSlot::decode(slice) {
                 Some(s) => s,
                 None => {
-                    let recovered = self.recover_corrupt_slot(idx)?;
+                    let recovered = self.recover_corrupt_slot(idx, &header)?;
                     modified_slots.push((idx, recovered.clone()));
                     recovered
                 }
@@ -1246,7 +1306,8 @@ impl SharedQueue {
 
             if slot.state == SlotState::Claimed {
                 let alive = if slot.worker_id == self.worker_id {
-                    true
+                    // Without a ticket nobody here works on it: an earlier write has failed.
+                    local.held_tickets > 0
                 } else {
                     *worker_alive_cache.entry(slot.worker_id).or_insert_with(|| {
                         is_worker_alive_cached(
@@ -1261,7 +1322,8 @@ impl SharedQueue {
 
                 if !alive {
                     // Dead worker! Check `records.log` first in case it crashed between
-                    // record append and queue.state update.
+                    // record append and queue.state update. A record older than the claim does
+                    // not count: its output may be the missing one that is being redrawn.
                     let dead_worker_id = slot.worker_id;
                     let dead_pid = slot.pid;
                     let rec_map = match records_cache.as_ref() {
@@ -1274,6 +1336,7 @@ impl SharedQueue {
                     };
                     if let Some(rec) = rec_map.get(&slot.frame)
                         && rec.identity == self.ordered_specs[idx].identity
+                        && rec.finished_unix_ns >= slot.claimed_at_unix_ns
                     {
                         slot.state = SlotState::Done;
                         slot.worker_id = rec.worker_id;
@@ -1288,6 +1351,8 @@ impl SharedQueue {
                         slot.worker_id = 0;
                         slot.pid = 0;
                         slot.process_start_time = 0;
+                        // The next worker may be reported as hung again.
+                        slot.hangs = slot.hangs.min(1);
                         header.reclaimed_from_dead += 1;
                         let _ = append_event(
                             &self.events_path,
@@ -1307,7 +1372,8 @@ impl SharedQueue {
                     }
                 } else {
                     let elapsed_ns = now.saturating_sub(slot.last_heartbeat_unix_ns);
-                    if elapsed_ns >= header.hang_timeout_ns {
+                    let hung = elapsed_ns >= header.hang_timeout_ns;
+                    if hung && slot.hangs < 2 {
                         // Live worker hung past timeout: report and reclaim without killing!
                         let hang = HangEvent {
                             frame: slot.frame,
@@ -1322,22 +1388,32 @@ impl SharedQueue {
                             append_event(&self.events_path, &PersistedEvent::Hang(hang.clone()));
                         reclaimed_events.push(JobEvent::HangDetected(hang));
 
-                        slot.state = SlotState::Open;
-                        slot.worker_id = 0;
-                        slot.pid = 0;
-                        slot.process_start_time = 0;
+                        // Hand the frame on once. If the second worker is slow too, the frame
+                        // takes that long, and a third one would not be faster.
+                        slot.hangs += 1;
+                        if slot.hangs == 1 {
+                            slot.state = SlotState::Open;
+                            slot.worker_id = 0;
+                            slot.pid = 0;
+                            slot.process_start_time = 0;
+                        }
                         modified_slots.push((idx, slot.clone()));
+                    }
+                    if slot.state == SlotState::Open {
+                        // Handed on.
                     } else if slot.worker_id == self.worker_id {
                         own_in_flight += 1;
                     } else {
                         peer_in_flight += 1;
-                        let deadline = slot
-                            .last_heartbeat_unix_ns
-                            .saturating_add(header.hang_timeout_ns);
-                        earliest_peer_deadline_ns = Some(match earliest_peer_deadline_ns {
-                            Some(cur) => cur.min(deadline),
-                            None => deadline,
-                        });
+                        if !hung {
+                            let deadline = slot
+                                .last_heartbeat_unix_ns
+                                .saturating_add(header.hang_timeout_ns);
+                            earliest_peer_deadline_ns = Some(match earliest_peer_deadline_ns {
+                                Some(cur) => cur.min(deadline),
+                                None => deadline,
+                            });
+                        }
                         if slot.pid != self.pid && !live_peer_pids.contains(&slot.pid) {
                             live_peer_pids.push(slot.pid);
                         }
@@ -1357,12 +1433,17 @@ impl SharedQueue {
             }
         }
 
+        let counts_were_wrong = (
+            header.done_count,
+            header.failed_count,
+            header.in_flight_count,
+        ) != (actual_done, actual_failed, actual_in_flight);
         header.done_count = actual_done;
         header.failed_count = actual_failed;
         header.in_flight_count = actual_in_flight;
 
         if let Some((idx, mut slot)) = first_open {
-            ensure_worker_guard(local, &self.workers_dir, self.worker_id)?;
+            local.worker_lock.acquire()?;
 
             let claim_token = header.next_claim_token.max(1);
             header.next_claim_token = claim_token + 1;
@@ -1411,7 +1492,7 @@ impl SharedQueue {
             });
         }
 
-        if !modified_slots.is_empty() {
+        if counts_were_wrong || !modified_slots.is_empty() {
             header.state_gen = header.state_gen.wrapping_add(1);
             for (m_idx, m_slot) in modified_slots {
                 write_slot(&mut local.state_file, m_idx, &m_slot)?;
@@ -1442,12 +1523,29 @@ impl SharedQueue {
         })
     }
 
-    fn recover_corrupt_slot(&self, slot_index: usize) -> Result<FrameSlot, JobError> {
+    /// Reads the header; if a process died while writing it, makes it anew from the slots.
+    /// Must be called while holding `queue.lock`.
+    fn load_header(&self, state_file: &mut File) -> Result<QueueHeader, JobError> {
+        match read_header_only(state_file)? {
+            Some(header) => Ok(header),
+            None => rebuild_header(state_file, self),
+        }
+    }
+
+    /// Makes a damaged slot anew from `records.log`. Only a record of the running session
+    /// counts: the output of an older one may be missing, and the slot can no longer tell.
+    fn recover_corrupt_slot(
+        &self,
+        slot_index: usize,
+        header: &QueueHeader,
+    ) -> Result<FrameSlot, JobError> {
         let fspec = &self.ordered_specs[slot_index];
         let id_hash = self.identity_hashes[slot_index];
         let scan = scan_records_log(&self.records_log_path)?;
         if let Some(rec) = scan.records.get(&fspec.frame)
             && rec.identity == fspec.identity
+            && header.session_start_unix_ns > 0
+            && rec.finished_unix_ns >= header.session_start_unix_ns
         {
             return Ok(FrameSlot::new_done(
                 fspec.frame,
@@ -1482,8 +1580,8 @@ impl SharedQueue {
         let mut local = self.local.lock().unwrap();
         lock_file(&self.queue_lock_file)?;
         let res = (|| -> Result<(), JobError> {
-            if let Some(mut header) = read_header_only(&mut local.state_file)?
-                && let Some(mut slot) = read_slot(&mut local.state_file, slot_index)?
+            let mut header = self.load_header(&mut local.state_file)?;
+            if let Some(mut slot) = read_slot(&mut local.state_file, slot_index)?
                 && slot.state == SlotState::Claimed
                 && slot.claim_token == claim_token
             {
@@ -1517,37 +1615,33 @@ impl SharedQueue {
         draw_duration: Duration,
     ) -> Result<(TicketFinish, u64), JobError> {
         let t_commit = Instant::now();
-        let finished_unix_ns = now_unix_ns();
-        let rec = FrameRecord {
+        let mut rec = FrameRecord {
             frame,
             identity: self.ordered_specs[slot_index].identity.clone(),
             attempt,
             duration: draw_duration,
-            finished_unix_ns,
+            finished_unix_ns: 0,
             worker_id: self.worker_id,
             pid: self.pid,
         };
 
         let mut local = self.local.lock().unwrap();
         lock_file(&self.queue_lock_file)?;
+        // Taken under the lock, so that it is never earlier than the claim it belongs to.
+        let finished_unix_ns = now_unix_ns();
+        rec.finished_unix_ns = finished_unix_ns;
         let res = (|| -> Result<TicketFinish, JobError> {
-            let Some(mut header) = read_header_only(&mut local.state_file)? else {
-                return Err(JobError::new(
-                    ErrorCode::StateDamaged,
-                    "queue.state header missing during commit.",
-                    "Stop active workers and re-open the job to rebuild queue.state.",
-                ));
-            };
-            let Some(mut slot) = read_slot(&mut local.state_file, slot_index)? else {
-                return Err(JobError::new(
-                    ErrorCode::StateDamaged,
-                    format!("queue.state slot for frame {frame} is damaged during commit."),
-                    "Stop active workers and re-open the job to rebuild queue.state.",
-                ));
+            let mut header = self.load_header(&mut local.state_file)?;
+            let mut slot = match read_slot(&mut local.state_file, slot_index)? {
+                Some(slot) => slot,
+                None => self.recover_corrupt_slot(slot_index, &header)?,
             };
 
-            // Fencing token check: ONLY the current claim holder may commit this frame.
-            if slot.state != SlotState::Claimed || slot.claim_token != claim_token {
+            // The first result of a frame counts, also from a worker that was given up as hung:
+            // with the same JobSpec it is the same picture. Every later one is ignored.
+            let same_job = header.spec_hash_lo == self.spec_hash_lo
+                && header.spec_hash_hi == self.spec_hash_hi;
+            if slot.state == SlotState::Done || !same_job {
                 header.late_results_ignored += 1;
                 header.state_gen = header.state_gen.wrapping_add(1);
                 write_header(&mut local.state_file, &header)?;
@@ -1563,13 +1657,47 @@ impl SharedQueue {
                 return Ok(TicketFinish::LateIgnored);
             }
 
+            let before = slot.clone();
+            let late = slot.state != SlotState::Claimed || slot.claim_token != claim_token;
+            if late {
+                // Take the frame back first. If this process dies right after the record is
+                // written, the others look for a record only where a dead worker holds a frame.
+                slot.state = SlotState::Claimed;
+                slot.worker_id = self.worker_id;
+                slot.pid = self.pid;
+                slot.process_start_time = self.process_start_time;
+                slot.claim_token = claim_token;
+                slot.claimed_at_unix_ns = finished_unix_ns;
+                slot.last_heartbeat_unix_ns = finished_unix_ns;
+                write_slot(&mut local.state_file, slot_index, &slot)?;
+            }
+
             // Append CRC32-framed record to already-open records.log (~10 us!).
-            append_record_to_file(&mut local.records_file, &rec)?;
+            if let Err(error) =
+                append_record_to_file(&mut local.records_file, &self.records_log_path, &rec)
+            {
+                // Nobody works on the frame any more, unless it had gone to another worker.
+                if late {
+                    slot = before;
+                } else {
+                    slot.state = SlotState::Open;
+                    header.in_flight_count = header.in_flight_count.saturating_sub(1);
+                }
+                write_slot(&mut local.state_file, slot_index, &slot)?;
+                write_header(&mut local.state_file, &header)?;
+                return Err(error);
+            }
 
             slot.state = SlotState::Done;
             slot.duration_ns = draw_duration.as_nanos() as u64;
             header.done_count += 1;
-            header.in_flight_count = header.in_flight_count.saturating_sub(1);
+            match before.state {
+                SlotState::Claimed => {
+                    header.in_flight_count = header.in_flight_count.saturating_sub(1);
+                }
+                SlotState::Failed => header.failed_count = header.failed_count.saturating_sub(1),
+                SlotState::Open | SlotState::Done => {}
+            }
             header.session_done_count += 1;
             header.session_last_done_unix_ns = finished_unix_ns;
             header.state_gen = header.state_gen.wrapping_add(1);
@@ -1601,19 +1729,10 @@ impl SharedQueue {
         let mut local = self.local.lock().unwrap();
         lock_file(&self.queue_lock_file)?;
         let res = (|| -> Result<TicketFail, JobError> {
-            let Some(mut header) = read_header_only(&mut local.state_file)? else {
-                return Err(JobError::new(
-                    ErrorCode::StateDamaged,
-                    "queue.state header missing during failure commit.",
-                    "Stop active workers and re-open the job to rebuild queue.state.",
-                ));
-            };
-            let Some(mut slot) = read_slot(&mut local.state_file, slot_index)? else {
-                return Err(JobError::new(
-                    ErrorCode::StateDamaged,
-                    format!("queue.state slot for frame {frame} is damaged."),
-                    "Stop active workers and re-open the job to rebuild queue.state.",
-                ));
+            let mut header = self.load_header(&mut local.state_file)?;
+            let mut slot = match read_slot(&mut local.state_file, slot_index)? {
+                Some(slot) => slot,
+                None => self.recover_corrupt_slot(slot_index, &header)?,
             };
 
             if slot.state != SlotState::Claimed || slot.claim_token != claim_token {
@@ -1633,6 +1752,7 @@ impl SharedQueue {
             }
 
             slot.draw_failures = slot.draw_failures.saturating_add(1);
+            slot.hangs = 0;
             header.in_flight_count = header.in_flight_count.saturating_sub(1);
             header.state_gen = header.state_gen.wrapping_add(1);
 
@@ -1651,14 +1771,7 @@ impl SharedQueue {
                 };
                 let tmp = fail_temp_path(&self.failures_dir, frame, self.worker_id, claim_token);
                 let dst = fail_path(&self.failures_dir, frame);
-                fs::write(&tmp, encode_failure(&failed)).map_err(|e| {
-                    JobError::io(
-                        format!("Failed to write failure record {}", tmp.display()),
-                        e,
-                        "Check free disk space and permissions in the job directory.",
-                    )
-                })?;
-                atomic_rename(&tmp, &dst)?;
+                write_failure_report(&tmp, &dst, &failed)?;
 
                 write_slot(&mut local.state_file, slot_index, &slot)?;
                 write_header(&mut local.state_file, &header)?;
@@ -1688,40 +1801,10 @@ impl SharedQueue {
     }
 }
 
-fn ensure_worker_guard(
-    local: &mut LocalWorkerState,
-    workers_dir: &Path,
-    worker_id: u64,
-) -> Result<(), JobError> {
-    if local.worker_guard.is_some() {
-        return Ok(());
-    }
-    let lock_path = worker_lock_file_path(workers_dir, worker_id);
-    let lock_handle = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .map_err(|e| {
-            JobError::io(
-                format!("Failed to create worker lock file {}", lock_path.display()),
-                e,
-                "Check write permissions in the job directory.",
-            )
-        })?;
-    lock_file(&lock_handle)?;
-    local.worker_guard = Some(ActiveWorkerGuard {
-        lock_file: lock_handle,
-        lock_path,
-    });
-    Ok(())
-}
-
 fn release_local_ticket(local: &mut LocalWorkerState) {
     local.held_tickets = local.held_tickets.saturating_sub(1);
     if local.held_tickets == 0 && !local.run_active {
-        local.worker_guard = None;
+        local.worker_lock.release();
     }
 }
 
@@ -1824,16 +1907,15 @@ fn is_worker_alive_cached(
     process_start_time: u64,
 ) -> bool {
     if let Some(file) = cache.get(&worker_id) {
-        return match file.try_lock() {
-            Err(TryLockError::WouldBlock) => true,
+        match file.try_lock() {
+            Err(TryLockError::WouldBlock) => return true,
             Ok(()) => {
+                // Dead, or the file was deleted and made anew: the file of that name decides.
                 let _ = file.unlock();
                 cache.remove(&worker_id);
-                let _ = fs::remove_file(worker_lock_file_path(workers_dir, worker_id));
-                false
             }
-            Err(_) => is_process_alive(pid, process_start_time),
-        };
+            Err(_) => return is_process_alive(pid, process_start_time),
+        }
     }
 
     let path = worker_lock_file_path(workers_dir, worker_id);
@@ -1919,31 +2001,82 @@ fn lock_file(file: &File) -> Result<(), JobError> {
     })
 }
 
-fn atomic_rename(from: &Path, to: &Path) -> Result<(), JobError> {
-    let mut last_err = None;
-    for _ in 0..8 {
-        match fs::rename(from, to) {
-            Ok(()) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                last_err = Some(e);
-                std::thread::yield_now();
-            }
-            Err(e) => {
-                let _ = fs::remove_file(from);
-                return Err(JobError::io(
-                    format!("Failed to move {} to {}", from.display(), to.display()),
-                    e,
-                    "Check permissions and antivirus exclusions for the job directory.",
-                ));
-            }
-        }
+/// Writes the report of a failed frame, whole or not at all.
+fn write_failure_report(tmp: &Path, dst: &Path, failed: &FailedFrame) -> Result<(), JobError> {
+    let write = || {
+        write_all(&mut File::create(tmp)?, &encode_failure(failed))?;
+        #[cfg(test)]
+        crate::crash_tests::before_rename()?;
+        rendom_files::replace(tmp, dst)
+    };
+    write().map_err(|e| {
+        let _ = fs::remove_file(tmp);
+        JobError::io(
+            format!("Failed to write failure record {}", dst.display()),
+            e,
+            "Check free disk space and permissions, and whether another program holds the file.",
+        )
+    })
+}
+
+/// Makes a new header from the slots after a process died while writing the old one.
+/// Must be called while holding `queue.lock`.
+fn rebuild_header(file: &mut File, queue: &SharedQueue) -> Result<QueueHeader, JobError> {
+    let bytes = read_state_bytes(file)?;
+    let frames = &queue.ordered_specs;
+    let slots: Vec<Option<FrameSlot>> = bytes
+        .get(HEADER_SIZE..)
+        .unwrap_or_default()
+        .chunks(SLOT_SIZE)
+        .map(FrameSlot::decode)
+        .collect();
+    // The digest of the job was in the lost header, so the slots must show that it is ours.
+    let ours = slots.len() == frames.len()
+        && slots.iter().any(Option::is_some)
+        && slots.iter().enumerate().all(|(i, slot)| {
+            slot.as_ref().is_none_or(|s| {
+                s.frame == frames[i].frame && s.identity_hash == queue.identity_hashes[i]
+            })
+        });
+    if !ours {
+        return Err(JobError::new(
+            ErrorCode::StateDamaged,
+            "queue.state header is missing or damaged, and its slots do not belong to this JobSpec.",
+            "Stop active workers and re-open the job to rebuild queue.state from records.log.",
+        ));
     }
-    let _ = fs::remove_file(from);
-    Err(JobError::io(
-        format!("Failed to move {} to {}", from.display(), to.display()),
-        last_err.unwrap(),
-        "Another process may be holding the target file open; close it and retry.",
-    ))
+
+    let now = now_unix_ns();
+    let claims = || slots.iter().flatten().filter(|s| s.claimed_at_unix_ns > 0);
+    let session_start = claims().map(|s| s.claimed_at_unix_ns).min().unwrap_or(0);
+    let done_now = claims().filter(|s| s.state == SlotState::Done).count() as u64;
+    let (done_count, failed_count, in_flight_count) = count_slots(&bytes);
+    let config = &queue.spec.config;
+    let header = QueueHeader {
+        mode: config.mode,
+        job_stop_requested: false,
+        num_frames: frames.len() as u32,
+        max_attempts: config.max_attempts,
+        hang_timeout_ns: config.hang_timeout.as_nanos() as u64,
+        spec_hash_lo: queue.spec_hash_lo,
+        spec_hash_hi: queue.spec_hash_hi,
+        state_gen: 1,
+        // The clock in nanoseconds is far above every number counted up from 1.
+        next_worker_id: now,
+        next_claim_token: now,
+        done_count,
+        failed_count,
+        in_flight_count,
+        session_start_unix_ns: session_start,
+        session_last_done_unix_ns: if done_now > 0 { now } else { 0 },
+        session_done_count: done_now,
+        late_results_ignored: 0,
+        reclaimed_from_dead: 0,
+        hang_events_count: 0,
+        next_scan_cursor: 0,
+    };
+    write_header(file, &header)?;
+    Ok(header)
 }
 
 fn build_plan_summary(
