@@ -149,15 +149,15 @@ impl parts::Geometry for Geometry {
                     Build::Field => 1,
                     _ => return None,
                 };
-                Some(Space {
-                    middle: state.space.middle,
+                Some(state.space().map(|space| Space {
+                    middle: space.middle,
                     object: state.id.0,
-                    turn: state.space.turn,
-                    size: state.space.size,
+                    turn: space.turn,
+                    size: space.size,
                     kind,
-                })
+                }))
             })
-            .collect();
+            .collect::<Result<_, Error>>()?;
         let count = spaces.len() as u32;
         spaces.resize(spaces.len().max(1), bytemuck::Zeroable::zeroed());
         self.built = Some(Built {

@@ -63,21 +63,70 @@ fn every_named_object_has_a_box() {
         let there = state.object(object.name.as_str()).unwrap();
         assert_eq!(there.id, object.id());
         // From the strike on everything is where the scene says.
-        assert_eq!(
-            (there.space.middle, there.space.size),
-            (object.at, object.size)
-        );
+        let space = there.space().unwrap();
+        assert_eq!((space.middle, space.size), (object.at, object.size));
     }
-    let flying = at(47_000).object("flying_box").unwrap().space;
+    let flying = at(47_000).object("flying_box").unwrap().space().unwrap();
     assert_ne!(flying.middle, [0.9, 0.6, 1.65]);
-    let flying_start = at(0).object("flying_box").unwrap().space.middle;
+    let flying_start = at(0).object("flying_box").unwrap().space();
+    let flying_start = flying_start.unwrap().middle;
     let delta = sub(flying_start, [2.5, -1.5, 5.0]);
     assert!(dot(delta, delta).sqrt() < 1e-5, "{flying_start:?}");
 
-    let [low, high] = state.bounds(["wall"]).unwrap();
+    let [low, high] = state.bounds(["wall"]).unwrap().unwrap();
     assert!(dot(sub(low, [-1.2, -1.0, 0.0]), [1.0; 3]).abs() < 1e-6);
     assert!(dot(sub(high, [0.4, -0.6, 0.8]), [1.0; 3]).abs() < 1e-6);
-    assert_eq!(state.bounds(["nobody"]), None);
+    assert_eq!(state.bounds(["nobody"]), Ok(None));
+}
+
+/// The fixture with another motion for the flying box, and an operator "sink" of the film.
+fn with_motion(operators: &str) -> Scene {
+    let text = text("scene.json").replace(
+        "\"field.slang\"}",
+        "\"field.slang\", \"operators\": [{\"name\": \"sink\", \"about\": \"down\", \"file\": \"sink.slang\", \
+          \"reads\": [{\"name\": \"place\", \"kind\": \"vec3\"}], \"writes\": [{\"name\": \"place\", \"kind\": \"vec3\"}], \
+          \"parameters\": {}}]}",
+    );
+    let start = text.find("\"operators\": [{\"name\": \"fly\"").unwrap();
+    let end = start + text[start..].find("}}]").unwrap() + 3;
+    let own = format!("\"operators\": [{operators}]");
+    Scene::read("scene.json", &[&text[..start], &own, &text[end..]].concat()).unwrap()
+}
+
+#[test]
+fn a_solid_that_the_film_moves_is_answered_and_only_its_place_is_unknown() {
+    let (_, time) = fixture();
+    let scene = with_motion(
+        r#"{"name": "down", "operator": "sink"},
+           {"name": "still", "operator": "stop", "inputs": ["down"], "set": {"at": "box.hit"}}"#,
+    );
+    let at = |tick| state_at(&scene, &time.strikes, Tick(tick)).unwrap();
+    let before = at(47_999);
+    let unknown = before.object("flying_box").unwrap().space().unwrap_err();
+    assert_eq!(unknown.code, "operator.no_cpu_version");
+    for word in ["flying_box", "sink", "known only on the card"] {
+        assert!(unknown.message.contains(word), "{unknown}");
+    }
+    assert!(before.object("still_box").unwrap().space().is_ok());
+    assert!(before.bounds(["still_box"]).unwrap().is_some());
+    assert_eq!(before.bounds(["still_box", "flying_box"]), Err(unknown));
+    // From the stop on the processor knows it, too.
+    let box_ = scene.object("flying_box").unwrap();
+    let space = at(48_000).object("flying_box").unwrap().space().unwrap();
+    assert_eq!((space.middle, space.turn), (box_.at, box_.turn()));
+    assert_eq!(space.size, box_.size);
+}
+
+#[test]
+fn what_has_no_height_yet_is_not_there() {
+    let (_, time) = fixture();
+    let scene = with_motion(
+        r#"{"name": "in", "operator": "grow", "set": {"land": "box.hit", "flight": 0.5, "power": 1, "axis": 2}}"#,
+    );
+    let state = state_at(&scene, &time.strikes, Tick(0)).unwrap();
+    let size = state.object("flying_box").unwrap().space().unwrap().size;
+    assert_eq!(size, [0.8, 0.6, 0.0]);
+    assert_eq!(state.bounds(["flying_box"]), Ok(None));
 }
 
 #[test]

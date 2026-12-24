@@ -7,8 +7,9 @@ use crate::camera::project_boxes_camera;
 use crate::scale::{lookup_class, object_world_box, world_box_aabb};
 use crate::solve::{SolvedLayout, nearest_names};
 use rendom_core::{Camera, Error, Failure, Name, Strikes, When};
-use rendom_scene::{Scene, WorldBox, state_at};
+use rendom_scene::{ObjectState, Scene, WorldBox, state_at};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Spatial proximity filter: objects within `within_m` metres (surface-to-surface) of `of`.
@@ -53,6 +54,10 @@ pub struct FindResult {
     /// When `names` is empty, the exact condition that reduced the remaining set to zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emptied_by: Option<String>,
+    /// Objects that `near` or `in_frame` could not judge, because an operator of the film moves
+    /// them: their place is known only on the card. They are not among `names`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known_only_on_the_card: Vec<Name>,
 }
 
 /// Finds matching object names in a [`SolvedLayout`] according to `query`.
@@ -154,6 +159,7 @@ fn find_internal(
     let mut current: Vec<Name> = scene.objects.iter().map(|o| o.name.clone()).collect();
     current.sort();
 
+    let unknown: RefCell<BTreeSet<Name>> = RefCell::default();
     let mut trace: Vec<(String, usize)> = Vec::new();
     let mut emptied_by: Option<String> = if current.is_empty() {
         Some("scene has no objects".to_owned())
@@ -203,11 +209,11 @@ fn find_internal(
 
     // 4. Proximity filter (`near` another thing within `within_m` metres, box-to-box surface distance).
     if let Some(ref nf) = query.near {
-        let box_of = |name: &Name| -> Option<WorldBox> {
+        let box_of = |name: &Name| -> Option<Result<WorldBox, Error>> {
             if let Some(ref st) = near_state {
-                st.object(name.as_str()).map(|os| os.space)
+                st.object(name.as_str()).map(ObjectState::space)
             } else {
-                scene.object(name.as_str()).map(object_world_box)
+                scene.object(name.as_str()).map(object_world_box).map(Ok)
             }
         };
 
@@ -218,8 +224,8 @@ fn find_internal(
         let ref_set: BTreeSet<&Name> = ref_members.iter().collect();
         let ref_aabbs: Vec<([f64; 3], [f64; 3])> = ref_members
             .iter()
-            .filter_map(|m| box_of(m).map(|wb| world_box_aabb(&wb)))
-            .collect();
+            .filter_map(|m| box_of(m).map(|wb| Ok(world_box_aabb(&wb?))))
+            .collect::<Result<_, Error>>()?;
 
         let label = format!("near \"{}\" within {} m", nf.of, nf.within_m);
         let limit = nf.within_m + 1e-6;
@@ -227,8 +233,13 @@ fn find_internal(
             if ref_set.contains(name) {
                 return false;
             }
-            let Some(wb) = box_of(name) else {
-                return false;
+            let wb = match box_of(name) {
+                Some(Ok(wb)) => wb,
+                Some(Err(_)) => {
+                    unknown.borrow_mut().insert(name.clone());
+                    return false;
+                }
+                None => return false,
             };
             let (lo, hi) = world_box_aabb(&wb);
             ref_aabbs
@@ -246,8 +257,14 @@ fn find_internal(
         };
         let label = format!("in_frame at {when_label}");
         apply(label, &|name| {
-            st.object(name.as_str())
-                .is_some_and(|os| is_visible_in_frame(&os.space, &st.camera, aspect))
+            match st.object(name.as_str()).map(ObjectState::space) {
+                Some(Ok(wb)) => is_visible_in_frame(&wb, &st.camera, aspect),
+                Some(Err(_)) => {
+                    unknown.borrow_mut().insert(name.clone());
+                    false
+                }
+                None => false,
+            }
         });
     }
 
@@ -255,6 +272,7 @@ fn find_internal(
         names: current,
         trace,
         emptied_by,
+        known_only_on_the_card: unknown.into_inner().into_iter().collect(),
     })
 }
 

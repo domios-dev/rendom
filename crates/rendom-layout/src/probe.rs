@@ -27,6 +27,8 @@ pub enum InFrame {
     Part,
     /// Completely outside `[0, 100] x [0, 100]` or behind the camera.
     No,
+    /// Nobody can say without the card: see [`ObjectProbe::known_only_on_the_card`].
+    Unknown,
 }
 
 /// Probe result for one object or group at one moment (`docs/AGENT_WORKFLOW.md`, section 6).
@@ -63,6 +65,11 @@ pub struct ObjectProbe {
     pub contrast: Option<f64>,
     /// Explains why `covered` and `contrast` are `null`.
     pub null_because: String,
+    /// Objects whose place is known only on the card, because an operator of the film moves them.
+    /// If the target is one of them, `in_frame` is `unknown` and its numbers are zero or `null`;
+    /// the others were left out of `stands_on` and `maybe_covered_by`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known_only_on_the_card: Vec<Name>,
     /// Suggested next commands when something is out of frame or floating.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub next: Vec<String>,
@@ -83,8 +90,15 @@ pub struct RangeProbe {
     pub last_bad_tick: Option<Tick>,
     /// Total number of frames where `in_frame != InFrame::Yes`.
     pub bad_frames: usize,
+    /// Frames in which the place is known only on the card; they count neither as good nor as bad.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unknown_frames: usize,
     /// Total number of frames sampled.
     pub total_frames: usize,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 /// Resolves default probe targets when the caller passes an empty list:
@@ -264,6 +278,7 @@ fn probe_range_internal(
         last_bad_frame: Option<i64>,
         last_bad_tick: Option<Tick>,
         bad_frames: usize,
+        unknown_frames: usize,
         total_frames: usize,
     }
 
@@ -279,6 +294,7 @@ fn probe_range_internal(
                     last_bad_frame: None,
                     last_bad_tick: None,
                     bad_frames: 0,
+                    unknown_frames: 0,
                     total_frames: 0,
                 },
             )
@@ -293,7 +309,9 @@ fn probe_range_internal(
                 probe_entity_in_state(scene, layout, &state, name, &label, Some(frame_num), aspect);
             let acc = accs.get_mut(name).unwrap();
             acc.total_frames += 1;
-            if sample.in_frame != InFrame::Yes {
+            if sample.in_frame == InFrame::Unknown {
+                acc.unknown_frames += 1;
+            } else if sample.in_frame != InFrame::Yes {
                 acc.bad_frames += 1;
                 if acc.first_bad_frame.is_none() {
                     acc.first_bad_frame = Some(frame_num);
@@ -323,6 +341,7 @@ fn probe_range_internal(
                 last_bad_frame: acc.last_bad_frame,
                 last_bad_tick: acc.last_bad_tick,
                 bad_frames: acc.bad_frames,
+                unknown_frames: acc.unknown_frames,
                 total_frames: acc.total_frames,
             },
         );
@@ -332,6 +351,11 @@ fn probe_range_internal(
 
 /// True when `a` is strictly worse in framing than `b`.
 fn worse_than(a: &ObjectProbe, b: &ObjectProbe) -> bool {
+    // A moment nobody can judge says nothing: any other one is taken before it.
+    let unknown = [a, b].map(|probe| probe.in_frame == InFrame::Unknown);
+    if unknown != [false; 2] {
+        return unknown == [false, true];
+    }
     // 1. Lower inside_share is worse.
     if (a.inside_share - b.inside_share).abs() > 1e-6 {
         return a.inside_share < b.inside_share;
@@ -462,8 +486,35 @@ fn probe_entity_in_state(
     let member_set: BTreeSet<&Name> = members.iter().collect();
     let boxes: Vec<WorldBox> = members
         .iter()
-        .filter_map(|m| state.object(m.as_str()).map(|os| os.space))
+        .filter_map(|m| state.object(m.as_str())?.space().ok())
         .collect();
+    let known_only_on_the_card: Vec<Name> = state
+        .objects
+        .iter()
+        .filter(|os| os.space().is_err())
+        .map(|os| os.name.clone())
+        .collect();
+    if known_only_on_the_card.iter().any(|n| member_set.contains(n)) {
+        return ObjectProbe {
+            at: at_label.to_owned(),
+            tick: state.tick,
+            frame,
+            in_frame: InFrame::Unknown,
+            inside_share: 0.0,
+            screen: None,
+            depth_m: 0.0,
+            stands_on: None,
+            gap_m: None,
+            covered: None,
+            maybe_covered_by: Vec::new(),
+            size_m: [0.0; 3],
+            as_high_as: BTreeMap::new(),
+            contrast: None,
+            null_because: "known only on the card".to_owned(),
+            known_only_on_the_card,
+            next: vec!["draw the frame, or ask for a moment after a stop or strike".to_owned()],
+        };
+    }
 
     // Combined AABB and size.
     let mut lo = [f64::INFINITY; 3];
@@ -570,6 +621,7 @@ fn probe_entity_in_state(
         as_high_as,
         contrast: None,
         null_because: NULL_BECAUSE_NO_PICTURE.to_owned(),
+        known_only_on_the_card,
         next,
     }
 }
@@ -648,8 +700,8 @@ fn find_support(
         && let Some(on_name) = l.stands_on.get(name)
         && let Some(os) = state.object(on_name.as_str())
     {
-        let (_clo, chi) = world_box_aabb(&os.space);
-        return (Some(on_name.clone()), Some(lo[2] - chi[2]));
+        let gap = |space: WorldBox| lo[2] - world_box_aabb(&space).1[2];
+        return (Some(on_name.clone()), os.space().ok().map(gap));
     }
 
     let primary = boxes[0];
@@ -658,9 +710,11 @@ fn find_support(
         if member_set.contains(&os.name) {
             continue;
         }
-        let share = footprint_overlap_share(&primary, &os.space);
+        // Whoever is left out here stands in `known_only_on_the_card`.
+        let Ok(space) = os.space() else { continue };
+        let share = footprint_overlap_share(&primary, &space);
         if share > 1e-6 {
-            let (_clo, chi) = world_box_aabb(&os.space);
+            let (_clo, chi) = world_box_aabb(&space);
             let gap = lo[2] - chi[2];
             if best.as_ref().is_none_or(|(bg, _, _)| gap.abs() < *bg) {
                 best = Some((gap.abs(), gap, os.name.clone()));
@@ -706,7 +760,8 @@ fn candidate_blockers(
                 if target_members.contains(&other.name) || blockers.contains(&other.name) {
                     continue;
                 }
-                if segment_hits_box(cam_pos, q, &other.space) {
+                let space = other.space();
+                if space.is_ok_and(|space| segment_hits_box(cam_pos, q, &space)) {
                     blockers.insert(other.name.clone());
                 }
             }

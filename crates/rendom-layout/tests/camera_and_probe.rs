@@ -582,7 +582,7 @@ fn camera_shift_horizon_plain_mixing_intent_and_screen_placement() {
     assert!((state_mid.camera.shift[0] - 0.05).abs() < 1e-6);
     assert!((state_mid.camera.shift[1] - 0.1).abs() < 1e-6);
     let person_mid = state_mid.object("person").unwrap();
-    let sb_mid = project_boxes_camera(&[person_mid.space], &state_mid.camera, aspect).unwrap();
+    let sb_mid = project_boxes_camera(&[person_mid.space().unwrap()], &state_mid.camera, aspect).unwrap();
     assert!(
         (sb_mid.mid_x() - 75.0).abs() <= MAX_WISH_ERROR,
         "midpoint shifted screen.x got {}, expected 75.0",
@@ -628,4 +628,79 @@ fn camera_shift_horizon_plain_mixing_intent_and_screen_placement() {
     }
     let err = solve(&bad_shift, &time.strikes).unwrap_err();
     assert_eq!(err.code, "camera.no_answer");
+}
+
+/// An operator of the film moves the banner until 1 s: only the card knows its place until then.
+#[test]
+fn a_place_known_only_on_the_card_shows_in_probe_and_find() {
+    use rendom_layout::{FindQuery, NearFilter, find_in_scene};
+    let text = r#"{
+      "schema": "rendom.scene/1", "name": "gusts", "frame": [1080, 1920], "seed": 1,
+      "film": {"operators": [{"name": "gust", "about": "pushes", "file": "gust.slang",
+        "reads": [{"name": "place", "kind": "vec3"}], "writes": [{"name": "place", "kind": "vec3"}], "parameters": {}}]},
+      "looks": {"cloth": {"kind": "material.plain"}},
+      "objects": [
+        {"name": "post", "class": "wall", "size": [1, 1, 1], "at": [0, 0, 0.5], "look": "cloth"},
+        {"name": "banner", "class": "wall", "size": [1, 1, 1], "at": [0, 0, 1.5], "look": "cloth",
+         "build": {"kind": "solid", "operators": [{"name": "blow", "operator": "gust"},
+           {"name": "calm", "operator": "stop", "inputs": ["blow"], "set": {"at": 1}}]}}],
+      "groups": [{"name": "both", "members": ["post", "banner"]}],
+      "shots": [{"name": "all", "from": 0, "to": 2,
+        "camera": [{"at": 0, "pos": [0, -12, 1], "target": [0, 0, 1], "vfov": 40}]}]
+    }"#;
+    let scene = Scene::read("gusts.json", text).unwrap();
+    let strikes = Strikes::default();
+    let names = |names: &[Name]| names.iter().map(Name::to_string).collect::<Vec<_>>();
+    let probe = |tick| {
+        let targets = ["post", "banner", "both"];
+        rendom_layout::probe_scene_at(&scene, &strikes, Tick(tick), None, None, &targets).unwrap()
+    };
+    let early = probe(0);
+    let of = |name: &str| &early[&Name::new(name).unwrap()];
+    assert_eq!(of("post").in_frame, InFrame::Yes);
+    for name in ["post", "banner", "both"] {
+        assert_eq!(names(&of(name).known_only_on_the_card), ["banner"], "{name}");
+    }
+    for name in ["banner", "both"] {
+        assert_eq!(of(name).in_frame, InFrame::Unknown, "{name}");
+        assert_eq!(of(name).null_because, "known only on the card");
+    }
+    let late = probe(48_000);
+    let banner = &late[&Name::new("banner").unwrap()];
+    assert_eq!(banner.in_frame, InFrame::Yes);
+    assert_eq!(banner.stands_on, Some(Name::new("post").unwrap()));
+    assert!(banner.known_only_on_the_card.is_empty());
+
+    // Over the whole shot the worst moment is one that somebody can judge.
+    let time = FilmTime {
+        rate: FrameRate::new(24, 1).unwrap(),
+        end: Tick(96_000),
+        strikes: strikes.clone(),
+    };
+    let range =
+        rendom_layout::probe_scene_range(&scene, &time, Tick(0), Tick(96_000), &["banner"]);
+    let range = &range.unwrap()[&Name::new("banner").unwrap()];
+    assert_eq!((range.unknown_frames, range.bad_frames, range.total_frames), (24, 0, 48));
+    assert_eq!(range.worst.in_frame, InFrame::Yes);
+
+    let near = |of: &str| FindQuery {
+        near: Some(NearFilter {
+            of: Name::new(of).unwrap(),
+            within_m: 5.0,
+            at: Some(When::tick(Tick(0))),
+        }),
+        ..Default::default()
+    };
+    let in_frame = FindQuery {
+        in_frame_at: Some(When::tick(Tick(0))),
+        ..Default::default()
+    };
+    let seen = find_in_scene(&scene, &strikes, &in_frame).unwrap();
+    assert_eq!(names(&seen.names), ["post"]);
+    assert_eq!(names(&seen.known_only_on_the_card), ["banner"]);
+    let around = find_in_scene(&scene, &strikes, &near("post")).unwrap();
+    assert_eq!(names(&around.known_only_on_the_card), ["banner"]);
+    // Whoever asks from this very place cannot be answered.
+    let from = find_in_scene(&scene, &strikes, &near("banner")).unwrap_err();
+    assert_eq!(from.code, "operator.no_cpu_version");
 }
