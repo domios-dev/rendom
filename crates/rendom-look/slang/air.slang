@@ -7,12 +7,15 @@ StructuredBuffer<Hit> hits;
 StructuredBuffer<Ray> rays;
 StructuredBuffer<LookStage> stage;
 StructuredBuffer<Lamp> lamps;
+StructuredBuffer<Brief> briefs;
+StructuredBuffer<Cluster> clusters;
 StructuredBuffer<Spot> spots;
 StructuredBuffer<uint> free;
 RWStructuredBuffer<Path> paths;
 RWStructuredBuffer<float3> light;
 
 static const uint STEPS = 10;
+static const float HALO_SIZES = 4.0;       // beyond so many sizes the glow is under a millionth
 
 // Light of the far lamps and of the sky that fog at p sends along `way`, for each unit of what it takes. `body`: the
 // share of layer and bands in it; haze shows only its own colour, or the whole night would turn grey under a lamp.
@@ -24,30 +27,29 @@ float3 fog_shows(LookStage s, float3 p, float3 way, float body)
     return c;
 }
 
-// The glow around a lamp, as if the fog there had the density `halo`. A chosen value: a lamp high above the layer
+// The glow around a lamp for its power, as if the fog there had the density `halo`. A chosen value: a lamp high above the layer
 // keeps its glow.
-float3 halo(Lamp l, Fog f, float3 from, float3 way, float limit)
+float halo(Brief l, Fog f, float3 from, float3 way, float limit)
 {
     float near = 0.0, far = limit;
     float3 to = l.place - from;
     float t = dot(to, way);
-    // most of many lamps are too far beside the ray to show: beyond 4 sizes the glow is under a millionth
+    // most of many lamps are too far beside the ray to show
     float d2 = max(dot(to, to) - t * t, 0.0) + 0.3 * l.radius * l.radius;
-    if (d2 > 16.0 * f.halo_size * f.halo_size) return float3(0.0);
-    if (any(l.across != 0.0))
+    if (d2 > HALO_SIZES * HALO_SIZES * f.halo_size * f.halo_size) return 0.0;
+    if (any(l.normal != 0.0))
     {
         // only on the side of the pane the eye is on
-        float3 n = normalize(cross(l.across, l.along));
-        float h = -dot(n, to), v = dot(n, way);
+        float h = -dot(l.normal, to), v = dot(l.normal, way);
         if (h < 0.0) { h = -h; v = -v; }
-        if (h + v * near <= 0.0) return float3(0.0);
+        if (h + v * near <= 0.0) return 0.0;
         if (v < 0.0) far = min(far, -h / v);
     }
-    if (near >= far) return float3(0.0);
+    if (near >= far) return 0.0;
     float d = sqrt(d2);
     float sum = (atan((far - t) / d) - atan((near - t) / d)) / d;
     float reach = d / f.halo_size;
-    return l.power * (sum * f.halo / (4.0 * PI) * exp(-reach * reach));
+    return sum * f.halo / (4.0 * PI) * exp(-reach * reach);
 }
 
 [shader("compute")] [numthreads(8, 8, 1)]
@@ -116,7 +118,19 @@ void main(uint3 id : SV_DispatchThreadID)
             * fog_density(f, p, frame.time) * fog_phase(f, dot(ray.way, normalize(spot.place - p))));
     }
     if (f.halo > 0.0)
-        for (uint i = 0; i < frame.lamps; i++) sum += halo(lamps[i], f, ray.from, ray.way, limit);
+        for (uint c = 0; c < frame.clusters; c++)
+        {
+            Cluster k = clusters[c];
+            if (k.bright <= 0.0) continue;
+            float3 to = k.middle - ray.from;
+            float t = dot(to, ray.way), wide = k.reach + HALO_SIZES * f.halo_size;
+            if (dot(to, to) - t * t > wide * wide) continue;
+            for (uint i = k.first; i < k.first + k.count; i++)
+            {
+                float glow = halo(briefs[i], f, ray.from, ray.way, limit);
+                if (glow > 0.0) sum += lamps[i].power * glow;
+            }
+        }
 
     light[at] += path.carry * sum;
     float left = exp(-taken);

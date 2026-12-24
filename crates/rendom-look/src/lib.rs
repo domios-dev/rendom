@@ -12,8 +12,8 @@
 //! let rest = g.buffer(rest);
 //! for sample in 0..64 {
 //!     let moment = Moment { state, tick: 80_750, frame: 40, sample, size: [1080, 1920] };
-//!     let seen = look.sample(&mut g, &moment, rest, geometry)?;   // light of this sample
-//!     look.add(&mut g, &seen, sums, &moment);
+//!     let seen = look.sample(&mut g, &moment, rest, sums, geometry)?;   // light of this sample
+//!     look.add(&mut g, &seen, sums, &moment)?;
 //! }
 //! let done = look.finish(&mut g, sums, state, [1080, 1920], 64, 40)?;  // done.picture: 0 to 1, as a PNG holds it
 //! # Ok(()) }
@@ -23,9 +23,12 @@
 //!   They lie in buffers, so a changed value needs no compile: [`Look::update`].
 //! - **Moving values.** A track named `<look>.<value>` replaces that value at every moment.
 //! - **Panes are lights.** Each piece with a `material.pane` is also a small light, as bright as it looks.
+//! - **Styles** draw the finished picture anew, as ink and wash or as a print: [`styles`].
 //! - **Shaders of the film** replace the surface of a look or the light, or add to the air.
+mod clusters;
 mod kinds;
 mod look;
+pub mod styles;
 
 pub use kinds::{KINDS, LookKind, table};
 pub use look::{

@@ -38,6 +38,10 @@ pub fn load(name: &str, set: &[String]) -> Any<Play> {
     let text = std::fs::read_to_string(&file)
         .map_err(|e| format!("no scene {name}: {} ({e})", file.display()))?;
     let mut value: serde_json::Value = serde_json::from_str(&text)?;
+    if name.contains(['/', '\\']) {
+        // a scene of a film by its path, without .json
+        value = serde_json::json!({"base": file});
+    }
     let mut time = value["time"].take();
     value.as_object_mut().ok_or("no scene")?.remove("time");
     if let Some(base) = value["base"].as_str() {
@@ -319,8 +323,8 @@ impl<'a> Player<'a> {
                 sample,
                 size,
             };
-            let seen = self.look.sample(&mut g, &moment, rest, &Met(&met, size))?;
-            self.look.add(&mut g, &seen, sums, &moment);
+            let seen = self.look.sample(&mut g, &moment, rest, sums, &Met(&met, size))?;
+            self.look.add(&mut g, &seen, sums, &moment)?;
         }
         let done = self
             .look
@@ -337,7 +341,9 @@ impl<'a> Player<'a> {
         let read = |id| -> Any<Vec<[f32; 3]>> {
             let words = done.values::<f32>(id)?;
             Ok(words[..3 * pixels]
-                .as_chunks::<3>().0.iter()
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .map(|c| [c[0], c[1], c[2]])
                 .collect())
         };

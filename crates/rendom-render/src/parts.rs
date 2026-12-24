@@ -10,7 +10,7 @@ use rendom_core::{Camera, Error, Failure, FilmTime, ObjectId, PieceRest, Table, 
 use rendom_geometry::{Counts, Now};
 use rendom_gpu::Buffer;
 use rendom_graph::{BufferId, Finished, Graph as Passes};
-use rendom_look::Look;
+use rendom_look::{Look, styles::Last};
 use rendom_motion::Graph;
 use rendom_scene::{FrameState, Scene};
 use std::path::Path;
@@ -200,25 +200,26 @@ pub struct Parts<'a> {
     pub geometry: Box<dyn Geometry>,
     /// Camera, surfaces, light, air and finish.
     pub look: Look<'a>,
+    /// The last pass over the finished picture, if the film names one.
+    pub last: Option<Last<'a>>,
 }
 
 impl<'a> Parts<'a> {
     /// The parts in use. **Here each one is plugged in**: `rendom-motion` in the first line,
     /// `rendom-geometry` in the second, `rendom-look` in the third.
     pub fn simple(shaders: &mut Shaders, world: &World, film: Film<'a>) -> Result<Self, Error> {
+        let own = rendom_look::Film {
+            scene: film.scene,
+            strikes: &film.time.strikes,
+            folder: film.folder,
+            names,
+            values,
+        };
         Ok(Self {
             movers: mover::movers(shaders, world, film)?,
             geometry: Box::new(geometry::Geometry::new(shaders, world, film)?),
-            look: Look::new(
-                rendom_look::Film {
-                    scene: film.scene,
-                    strikes: &film.time.strikes,
-                    folder: film.folder,
-                    names,
-                    values,
-                },
-                &mut |source| shaders.kernel(source),
-            )?,
+            look: Look::new(own, &mut |source| shaders.kernel(source))?,
+            last: Last::new(own, &mut |source| shaders.kernel(source))?,
         })
     }
 }

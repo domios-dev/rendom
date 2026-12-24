@@ -1,0 +1,988 @@
+//! Parts and repeats become ordinary objects and groups.
+
+use crate::measure::{Measure, number};
+use crate::part::{PLACE, Part, read_parts, turn_knobs};
+use crate::place::{
+    Inner, Solved, Within, carry, half_box, place_of, short, solve_inside, sources,
+    stands_on_floor, way,
+};
+use crate::{Entry, entries, name_of, refused, unknown};
+use rendom_core::{Error, Name, Strikes};
+use rendom_layout::{
+    CheckReport, LayoutObject, LayoutScene, SolvedLayout, check_layout, check_scene,
+};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+/// Most copies of one repeat. More things than this are pieces of one object.
+const MOST_COPIES: u64 = 1000;
+
+/// Where an unfolded object or group comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin {
+    /// The object of the scene text.
+    pub object: String,
+    /// The part it uses.
+    pub part: Option<String>,
+    /// The number of the copy, from 1, if the object repeats.
+    pub copy: Option<u32>,
+    /// The member of the part; `None` for a whole copy.
+    pub member: Option<String>,
+}
+
+/// The box of one use of a part, which is no object of its own.
+#[derive(Debug, Clone, PartialEq)]
+struct Whole {
+    object: Entry,
+    size: [f64; 3],
+    first: Name,
+}
+
+/// A scene without parts and repeats.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Unfolded {
+    /// The scene text as a layout, only with ordinary objects and groups. Names of members have
+    /// a stroke.
+    pub scene: Value,
+    /// Every name that was made here, with its origin.
+    pub made: BTreeMap<String, Origin>,
+    /// For the name of each use: the object that is as large on x, y and z, and metres to add.
+    pub(crate) like: BTreeMap<String, [Measure; 3]>,
+    /// For each object of the text: what it became, first and behind the last.
+    pub(crate) became: Vec<std::ops::Range<usize>>,
+    file: String,
+    lines: BTreeMap<String, u32>,
+    wholes: Vec<Whole>,
+}
+
+/// Reads a scene text and unfolds it. A text without parts and repeats comes through unchanged.
+pub fn unfold(file: &str, text: &str) -> Result<Unfolded, Error> {
+    let text = text.trim_start_matches('\u{feff}');
+    let scene: Value = serde_json::from_str(text).map_err(|error| {
+        refused(
+            "scene.invalid_json",
+            error.to_string(),
+            "correct this line; docs/AGENT_WORKFLOW.md, section 3, shows the form",
+        )
+        .at(file, error.line() as u32)
+    })?;
+    Work::new(file, lines_of_names(text)).run(&scene)
+}
+
+/// The same for a scene that is already read, such as one from the store.
+pub fn unfold_value(scene: &Value) -> Result<Unfolded, Error> {
+    Work::new("scene.json", BTreeMap::new()).run(scene)
+}
+
+/// The line on which each `"name": "..."` stands first.
+fn lines_of_names(text: &str) -> BTreeMap<String, u32> {
+    let mut lines = BTreeMap::new();
+    for (i, line) in text.lines().enumerate() {
+        for rest in line.split("\"name\"").skip(1) {
+            let name = rest.trim_start().strip_prefix(':').map(str::trim_start);
+            let name = name.and_then(|rest| rest.strip_prefix('"')?.split('"').next());
+            if let Some(name) = name {
+                lines.entry(name.to_owned()).or_insert(i as u32 + 1);
+            }
+        }
+    }
+    lines
+}
+
+impl Unfolded {
+    /// The scene as the solver takes it.
+    pub fn layout(&self) -> Result<LayoutScene, Error> {
+        serde_json::from_value(self.scene.clone()).map_err(|error| {
+            // The line of the unfolded text helps nobody; the object at fault does.
+            for entry in entries(&self.scene, "objects") {
+                let one = serde_json::from_value::<LayoutObject>(Value::Object(entry.clone()));
+                if let Err(one) = one {
+                    let name = name_of(entry);
+                    let object = self.made.get(name).map_or(name, |origin| &origin.object);
+                    let found = not_a_scene(format!("{name}: {one}"), &one);
+                    return located(found, &self.file, self.lines.get(object));
+                }
+            }
+            not_a_scene(error.to_string(), &error)
+        })
+    }
+
+    /// Solves all places, sizes and cameras.
+    pub fn solve(&self, strikes: &Strikes) -> Result<SolvedLayout, Error> {
+        rendom_layout::solve(&self.layout()?, strikes)
+    }
+
+    /// The check of the layout, and in the same way the class and size of each use as a whole,
+    /// which is a group by now and so has neither.
+    pub fn check(&self, solved: &SolvedLayout, strikes: &Strikes) -> CheckReport {
+        let mut report = check_layout(solved, strikes);
+        let mut scene = solved.scene.clone();
+        scene.objects.clear();
+        scene.groups.clear();
+        for whole in &self.wholes {
+            let text = |key: &str| Some(whole.object.get(key)?.as_str()?.to_owned());
+            let Some(like) = solved.scene.object(whole.first.as_str()) else {
+                continue;
+            };
+            let Ok(name) = Name::new(name_of(&whole.object)) else {
+                continue;
+            };
+            for (_, scale) in solved
+                .inherited_scales
+                .get(&whole.first)
+                .into_iter()
+                .flatten()
+            {
+                scene.groups.push(rendom_scene::Group {
+                    name: like.name.clone(),
+                    members: vec![name.clone()],
+                    scale: Some(*scale),
+                });
+            }
+            scene.objects.push(rendom_scene::Object {
+                name,
+                class: text("class").unwrap_or_default(),
+                size: whole.size.map(|x| x as f32),
+                size_reason: text("size_reason"),
+                build: rendom_scene::Build::default(),
+                ..like.clone()
+            });
+        }
+        let sizes = check_scene(&scene, strikes).errors.into_iter();
+        // Two scales are already said of the members.
+        let own = |e: &Error| e.code.starts_with("size.") && e.code != "size.scale_twice";
+        report.errors.extend(sizes.filter(own));
+        report
+    }
+
+    /// Names of the objects, without groups, that an object of the text became.
+    pub fn members(&self, object: &str) -> Vec<String> {
+        let names = entries(&self.scene, "objects").map(name_of);
+        let of = |name: &&str| self.made.get(*name).is_some_and(|o| o.object == object);
+        names.filter(of).map(str::to_owned).collect()
+    }
+}
+
+fn not_a_scene(message: String, error: &serde_json::Error) -> Error {
+    let code = match error.to_string().starts_with("unknown field") {
+        true => "scene.unknown_key",
+        false => "scene.invalid_value",
+    };
+    let next = "correct this; docs/AGENT_WORKFLOW.md, section 3, lists the allowed keys, in an object also \"part\", \"with\" and \"repeat\"";
+    refused(code, message, next)
+}
+
+fn located(error: Error, file: &str, line: Option<&u32>) -> Error {
+    match line {
+        Some(line) if error.place.is_none() => error.at(file, *line),
+        _ => error,
+    }
+}
+
+/// One use of a part: `west_tower`, or `tower/3` in a repeat.
+struct Use<'a> {
+    name: String,
+    part: &'a Part,
+    settings: BTreeMap<String, Value>,
+    /// Sizes of the members as they stand in the part, with the knobs put in.
+    sizes: Vec<[Measure; 3]>,
+}
+
+impl Use<'_> {
+    /// `west_tower/wall`, `tower/3_wall`: a name has one stroke only.
+    fn member(&self, member: &str) -> String {
+        let join = if self.name.contains('/') { '_' } else { '/' };
+        format!("{}{join}{member}", self.name)
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.part
+            .objects
+            .iter()
+            .any(|member| name_of(member) == name)
+    }
+}
+
+/// One copy of an object, or the object itself.
+struct Copy<'a> {
+    name: String,
+    number: Option<u32>,
+    /// What this copy is, if the object uses a part.
+    uses: Option<Use<'a>>,
+}
+
+struct Work {
+    file: String,
+    lines: BTreeMap<String, u32>,
+    /// The size of every object there will be.
+    sizes: BTreeMap<String, [Measure; 3]>,
+    solved: Solved,
+}
+
+impl Work {
+    fn new(file: &str, lines: BTreeMap<String, u32>) -> Self {
+        Self {
+            file: file.to_owned(),
+            lines,
+            sizes: BTreeMap::new(),
+            solved: Solved::new(),
+        }
+    }
+
+    fn run(mut self, scene: &Value) -> Result<Unfolded, Error> {
+        let parts = read_parts(scene)?;
+        if scene
+            .get("objects")
+            .is_some_and(|objects| !objects.is_array())
+        {
+            return Err(refused(
+                "scene.invalid_value",
+                "\"objects\" is not a list",
+                "write \"objects\": [{...}, {...}]",
+            ));
+        }
+        let mut errors = Vec::new();
+        for group in entries(scene, "groups").filter(|group| name_of(group).contains('/')) {
+            errors.push(self.at(stroke("group", name_of(group)), name_of(group)));
+        }
+        // First who is who, then how large, then where.
+        let mut all = Vec::new();
+        for entry in entries(scene, "objects") {
+            match copies(entry, &parts) {
+                Ok(copies) => all.push((entry, copies)),
+                Err(error) => {
+                    let error = self.at(error, name_of(entry));
+                    errors.extend(flat(error));
+                }
+            }
+        }
+        if let Some(error) = Error::all(errors) {
+            return Err(error);
+        }
+        let like = all_like(&all);
+        let mut own_sizes = Vec::new();
+        for (entry, copies) in &all {
+            let own = own_size(entry, &like).map_err(|error| self.at(error, name_of(entry)))?;
+            if let Some(own) = &own {
+                self.note_sizes(copies, own);
+            }
+            own_sizes.push(own);
+        }
+
+        let mut errors = Vec::new();
+        let mut out = Unfolded {
+            scene: Value::Null,
+            made: BTreeMap::new(),
+            like,
+            became: Vec::new(),
+            file: self.file.clone(),
+            lines: self.lines.clone(),
+            wholes: Vec::new(),
+        };
+        let mut objects = Vec::new();
+        let mut groups = Vec::new();
+        for ((entry, copies), own) in all.iter().zip(&own_sizes) {
+            let start = objects.len();
+            let made = self.place(entry, copies, own.as_ref(), &mut out, &mut groups);
+            match made {
+                Ok(made) => objects.extend(made),
+                Err(error) => errors.extend(flat(self.at(error, name_of(entry)))),
+            }
+            out.became.push(start..objects.len());
+        }
+        if let Some(error) = Error::all(errors) {
+            return Err(error);
+        }
+
+        let mut scene = scene.clone();
+        if let Some(root) = scene.as_object_mut() {
+            root.remove("parts");
+            root.insert("objects".into(), objects.into());
+            if !groups.is_empty() {
+                let list = root.entry("groups").or_insert_with(|| json!([]));
+                if let Some(list) = list.as_array_mut() {
+                    list.extend(groups);
+                }
+            }
+        }
+        out.scene = scene;
+        Ok(out)
+    }
+
+    fn at(&self, error: Error, name: &str) -> Error {
+        located(error, &self.file, self.lines.get(name))
+    }
+
+    fn note_sizes(&mut self, copies: &[Copy], own: &[Measure; 3]) {
+        for copy in copies {
+            let Some(uses) = &copy.uses else {
+                self.sizes.insert(copy.name.clone(), own.clone());
+                continue;
+            };
+            for (member, size) in uses.part.objects.iter().zip(&uses.sizes) {
+                let size = std::array::from_fn(|axis| match size[axis].of.as_deref() {
+                    Some("self") => size[axis].on(&own[axis]),
+                    Some(other) => Measure {
+                        of: Some(uses.member(other)),
+                        add: size[axis].add,
+                    },
+                    None => size[axis].clone(),
+                });
+                self.sizes.insert(uses.member(name_of(member)), size);
+            }
+        }
+    }
+
+    /// A measure in metres.
+    fn metres(&self, who: &str, measure: &Measure, axis: usize) -> Result<f64, Error> {
+        let mut metres = measure.add;
+        let mut at = measure;
+        // A longer chain than there are things is a circle.
+        for _ in 0..=self.sizes.len() {
+            let Some(name) = &at.of else {
+                return Ok(metres);
+            };
+            let Some(next) = self.sizes.get(name) else {
+                return Err(unknown(
+                    "object",
+                    name,
+                    self.sizes.keys().map(String::as_str),
+                    format!(
+                        "correct the size of {who}; a repeat as a whole has no size to take over, a copy has"
+                    ),
+                ));
+            };
+            at = &next[axis];
+            metres += at.add;
+        }
+        Err(refused(
+            "place.circle",
+            format!("the size of {who} leads back to itself"),
+            "give one of these objects a plain number for its size",
+        ))
+    }
+
+    fn all_metres(&self, who: &str, size: &[Measure; 3]) -> Result<[f64; 3], Error> {
+        Ok([
+            self.metres(who, &size[0], 0)?,
+            self.metres(who, &size[1], 1)?,
+            self.metres(who, &size[2], 2)?,
+        ])
+    }
+
+    /// The objects that one entry becomes.
+    fn place(
+        &mut self,
+        entry: &Entry,
+        copies: &[Copy],
+        own: Option<&[Measure; 3]>,
+        out: &mut Unfolded,
+        groups: &mut Vec<Value>,
+    ) -> Result<Vec<Value>, Error> {
+        let name = name_of(entry);
+        let [first, ..] = copies else {
+            return Ok(Vec::new());
+        };
+        if first.number.is_none() && first.uses.is_none() {
+            let mut entry = entry.clone();
+            let named = |name: &str| out.like.contains_key(name);
+            if let Some(own) = own.filter(|_| names_in_size(&entry).any(named)) {
+                entry.insert("size".into(), own.iter().map(Measure::write).collect());
+            }
+            return Ok(vec![entry.into()]);
+        }
+        let own = own.ok_or_else(|| {
+            refused(
+                "size.missing",
+                format!("{name}: missing size"),
+                format!("write \"size\": [width, depth, height] in metres for {name}"),
+            )
+        })?;
+        let size = self.all_metres(name, own)?;
+        let yaw = entry.get("yaw").and_then(Value::as_f64).unwrap_or(0.0);
+        let half = half_box(size, yaw);
+        let place = place_of(entry);
+        let (place, spots) = match entry.get("repeat") {
+            None => (place, vec![Within::default()]),
+            Some(repeat) => spots(name, &place, repeat, copies.len(), half)?,
+        };
+
+        let mut objects = Vec::new();
+        for (copy, spot) in copies.iter().zip(&spots) {
+            let origin = |member: Option<&str>| Origin {
+                object: name.to_owned(),
+                part: copy.uses.as_ref().map(|uses| uses.part.name.clone()),
+                copy: copy.number,
+                member: member.map(str::to_owned),
+            };
+            if copy.number.is_some() {
+                out.made.insert(copy.name.clone(), origin(None));
+            }
+            let Some(uses) = &copy.uses else {
+                let mut one = entry.clone();
+                one.remove("repeat");
+                one.insert("name".into(), copy.name.as_str().into());
+                one.insert("size".into(), own.iter().map(Measure::write).collect());
+                PLACE.iter().for_each(|key| drop(one.remove(*key)));
+                one.extend(carry(&place, spot));
+                objects.push(one.into());
+                continue;
+            };
+            let made = self.place_members(entry, &place, uses, spot, size, yaw)?;
+            let names: Vec<&str> = made.iter().map(name_of).collect();
+            for (full, member) in names.iter().zip(&uses.part.objects) {
+                out.made
+                    .insert((*full).to_owned(), origin(Some(name_of(member))));
+            }
+            if copy.number.is_none_or(|number| number == 1) {
+                out.wholes.push(Whole {
+                    object: entry.clone(),
+                    size,
+                    first: Name::new(names[0])?,
+                });
+            }
+            groups.push(json!({"name": copy.name, "members": names}));
+            objects.extend(made.into_iter().map(Value::Object));
+        }
+        if first.number.is_some() {
+            let names: Vec<&str> = copies.iter().map(|copy| copy.name.as_str()).collect();
+            groups.push(json!({"name": name, "members": names}));
+        }
+        Ok(objects)
+    }
+
+    /// The members of one use of a part.
+    fn place_members(
+        &mut self,
+        entry: &Entry,
+        place: &Entry,
+        uses: &Use,
+        spot: &Within,
+        size: [f64; 3],
+        yaw: f64,
+    ) -> Result<Vec<Entry>, Error> {
+        // The members with the knobs put in.
+        let mut members = Vec::new();
+        for member in &uses.part.objects {
+            let mut member = member.clone();
+            member.remove("size");
+            let mut value = Value::Object(member);
+            turn_knobs(&mut value, &uses.settings);
+            let Value::Object(member) = value else {
+                unreachable!("an object stays one")
+            };
+            let full = uses.member(name_of(&member));
+            let written = &self.sizes[&full];
+            let own = member.get("yaw").and_then(Value::as_f64).unwrap_or(0.0);
+            let inner = Inner {
+                name: name_of(&member).to_owned(),
+                size: self.all_metres(&full, written)?,
+                yaw: own,
+                place: place_of(&member),
+            };
+            let written: Value = written.iter().map(Measure::write).collect();
+            members.push((member, full, written, inner));
+        }
+        let inner: Vec<&Inner> = members.iter().map(|(.., inner)| inner).collect();
+        let middles = solve_inside(&uses.part.name, &uses.name, size, &inner, &mut self.solved)?;
+
+        // Each one in the box as it stands in the world, turned.
+        let [cos, sin] = way(yaw);
+        let whole = half_box(size, yaw);
+        let within = |inner: &Inner| {
+            let [x, y, z] = middles[&inner.name];
+            let mid = [cos * x - sin * y, sin * x + cos * y, z];
+            Within::new(whole, half_box(inner.size, yaw + inner.yaw), mid)
+        };
+        let alone: Vec<bool> = inner
+            .iter()
+            .map(|inner| !leans(&inner.place, uses))
+            .collect();
+        let screen = place.contains_key("screen");
+        let fits = |inner: &Inner| {
+            let in_box = within(inner);
+            (0..2).all(|axis| in_box.low[axis] == 0.0 && in_box.high[axis] == 0.0)
+        };
+        let anchor = (0..inner.len()).find(|&i| alone[i] && (!screen || fits(inner[i])));
+        let Some(anchor) = anchor else {
+            return Err(refused(
+                "part.screen",
+                format!(
+                    "{} is placed by the screen, and no member of part \"{}\" that leans on no other fills its width and depth",
+                    uses.name, uses.part.name
+                ),
+                "place it by \"at\" or a neighbour, or give the part a foot as wide and deep as \"self\"",
+            ));
+        };
+        let anchor_mid = within(inner[anchor]).mid;
+        let anchor_name = uses.member(&inner[anchor].name);
+
+        let mut made = Vec::new();
+        for (i, (member, full, written, own)) in members.iter().enumerate() {
+            let in_box = within(own);
+            let from_anchor = [0, 1].map(|axis| short(in_box.mid[axis] - anchor_mid[axis]));
+            let keys = if alone[i] && !(screen && i != anchor) {
+                carry(place, &spot.then(&in_box))
+            } else {
+                beside_siblings(
+                    own,
+                    uses,
+                    place,
+                    &spot.then(&in_box),
+                    &anchor_name,
+                    from_anchor,
+                    yaw != 0.0,
+                )
+            };
+            let mut one = member.clone();
+            PLACE.iter().for_each(|key| drop(one.remove(*key)));
+            one.insert("name".into(), full.as_str().into());
+            one.insert("size".into(), written.clone());
+            let turned = yaw + own.yaw;
+            if turned != 0.0 {
+                one.insert("yaw".into(), number(turned));
+            }
+            for name in one
+                .get_mut("into")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                rename_sibling(name, uses)?;
+            }
+            one.extend(keys);
+            hand_down(entry, &mut one, stands_on_floor(&own.place));
+            made.push(one);
+        }
+        Ok(made)
+    }
+}
+
+/// Every error by itself, without the others inside.
+fn flat(mut error: Error) -> Vec<Error> {
+    let more = std::mem::take(&mut error.more);
+    std::iter::once(error).chain(more).collect()
+}
+
+fn stroke(what: &str, name: &str) -> Error {
+    refused(
+        "scene.stroke_name",
+        format!(
+            "{what} name \"{name}\" must not contain a stroke (strokes are for members of parts and repeats)"
+        ),
+        format!("write \"{}\"", name.replace('/', "_")),
+    )
+}
+
+/// Which copies and members an object of the text will have.
+fn copies<'a>(entry: &Entry, parts: &'a BTreeMap<String, Part>) -> Result<Vec<Copy<'a>>, Error> {
+    let name = name_of(entry);
+    if name.contains('/') {
+        return Err(stroke("object", name));
+    }
+    let mut plain = entry.clone();
+    for key in ["part", "with", "repeat", "build"] {
+        plain.remove(key);
+    }
+    serde_json::from_value::<LayoutObject>(plain.into())
+        .map_err(|error| not_a_scene(format!("{name}: {error}"), &error))?;
+    let part = match entry.get("part") {
+        None => None,
+        Some(part) => {
+            let part = part.as_str().unwrap_or_default();
+            let known = parts.keys().map(String::as_str);
+            let next = "take a part that stands under \"parts\", or add it there";
+            Some(
+                parts
+                    .get(part)
+                    .ok_or_else(|| unknown("part", part, known, next))?,
+            )
+        }
+    };
+    let wrong = match part {
+        None => entry
+            .contains_key("with")
+            .then_some(("with", "name the part it is for: \"part\": \"tower\"")),
+        Some(_) => entry.contains_key("build").then_some((
+            "build",
+            "a part is built by its members: write \"build\" there",
+        )),
+    };
+    if let Some((key, next)) = wrong {
+        return Err(refused(
+            "scene.unknown_key",
+            format!("\"{key}\" does not belong to \"{name}\""),
+            next,
+        ));
+    }
+    let count = match entry.get("repeat") {
+        None => None,
+        Some(repeat) => Some(count(name, repeat)?),
+    };
+    let numbers: Vec<Option<u32>> = match count {
+        None => vec![None],
+        Some(count) => (1..=count).map(Some).collect(),
+    };
+    let with = entry.get("with");
+    let copy = |number: Option<u32>| {
+        let name = number.map_or(name.to_owned(), |number| format!("{name}/{number}"));
+        let uses = part.map(|part| {
+            let settings = part.settings(&name, with)?;
+            let knob = |knob: &str| {
+                settings.get(knob).and_then(Value::as_f64).ok_or_else(|| {
+                    refused(
+                        "size.invalid_ref",
+                        format!(
+                            "the knob \"{knob}\" of part \"{}\" is no number of metres",
+                            part.name
+                        ),
+                        "take a knob with one number for a size",
+                    )
+                })
+            };
+            let read = |member: &Entry| member_size(part, member, knob);
+            let sizes = part
+                .objects
+                .iter()
+                .map(read)
+                .collect::<Result<_, Error>>()?;
+            Ok::<_, Error>(Use {
+                name: name.clone(),
+                part,
+                settings,
+                sizes,
+            })
+        });
+        Ok(Copy {
+            number,
+            uses: uses.transpose()?,
+            name,
+        })
+    };
+    numbers.into_iter().map(copy).collect()
+}
+
+fn three(who: &str, size: Option<&Value>) -> Result<[Value; 3], Error> {
+    let size = size.and_then(Value::as_array).cloned().unwrap_or_default();
+    size.try_into().map_err(|_| {
+        refused(
+            "size.missing",
+            format!("{who}: size must have 3 values [x, y, z]"),
+            format!("write \"size\": [width, depth, height] for {who}"),
+        )
+    })
+}
+
+fn member_size(
+    part: &Part,
+    member: &Entry,
+    knob: impl Fn(&str) -> Result<f64, Error>,
+) -> Result<[Measure; 3], Error> {
+    let who = format!("member \"{}\" of part \"{}\"", name_of(member), part.name);
+    let [x, y, z] = three(&who, member.get("size"))?;
+    let read = |value: &Value| {
+        let size = Measure::read(value, &knob)?;
+        let siblings = || part.objects.iter().map(name_of);
+        match size.of.as_deref() {
+            Some(name) if name != "self" && !siblings().any(|own| own == name) => Err(unknown(
+                "member",
+                name,
+                siblings().chain(["self"]),
+                "a part knows only its own members: name one of them, or \"self\"",
+            )),
+            _ => Ok(size),
+        }
+    };
+    Ok([read(&x)?, read(&y)?, read(&z)?])
+}
+
+/// Which object is as large as each use. A size may name a use as if it were an object.
+fn all_like(all: &[(&Entry, Vec<Copy>)]) -> BTreeMap<String, [Measure; 3]> {
+    let mut like = BTreeMap::new();
+    for uses in all
+        .iter()
+        .flat_map(|(_, copies)| copies)
+        .filter_map(|c| c.uses.as_ref())
+    {
+        let measure = |axis: usize| {
+            let members = uses.part.objects.iter().zip(&uses.sizes);
+            let mut own = members.filter(|(_, size)| size[axis].of.as_deref() == Some("self"));
+            let (member, size) = own.next().expect("checked: one member has it from self");
+            Measure {
+                of: Some(uses.member(name_of(member))),
+                add: 0.0 - size[axis].add,
+            }
+        };
+        like.insert(uses.name.clone(), std::array::from_fn(measure));
+    }
+    like
+}
+
+/// The things whose measures the size of an entry takes over.
+fn names_in_size(entry: &Entry) -> impl Iterator<Item = &str> {
+    let size = entry.get("size").and_then(Value::as_array);
+    let texts = size.into_iter().flatten().filter_map(Value::as_str);
+    texts.map(|text| text.split(['+', '-']).next().unwrap_or_default().trim())
+}
+
+/// The size that an object of the text says itself.
+fn own_size(
+    entry: &Entry,
+    like: &BTreeMap<String, [Measure; 3]>,
+) -> Result<Option<[Measure; 3]>, Error> {
+    if !entry.contains_key("size") {
+        return Ok(None);
+    }
+    let values = three(name_of(entry), entry.get("size"))?;
+    let mut size = [const { Measure { of: None, add: 0.0 } }; 3];
+    for (axis, value) in values.iter().enumerate() {
+        size[axis] = through(Measure::read(value, no_knob)?, axis, like);
+    }
+    Ok(Some(size))
+}
+
+fn no_knob(name: &str) -> Result<f64, Error> {
+    Err(refused(
+        "size.invalid_ref",
+        format!("\"${name}\" stands outside a part"),
+        "write metres; knobs are for members of a part",
+    ))
+}
+
+/// A measure of a use becomes the measure of its member that is as large.
+pub(crate) fn through(
+    size: Measure,
+    axis: usize,
+    like: &BTreeMap<String, [Measure; 3]>,
+) -> Measure {
+    match size.of.as_ref().and_then(|name| like.get(name)) {
+        Some(like) => size.on(&like[axis]),
+        None => size,
+    }
+}
+
+const HOW_TO_REPEAT: &str = "write \"repeat\": {\"count\": 6, \"along\": \"x\", \"gap\": 4}, or as a ring \
+                             {\"count\": 6, \"around\": \"rock\", \"radius\": 20}";
+
+fn count(name: &str, repeat: &Value) -> Result<u32, Error> {
+    let wrong = |what: String| refused("repeat.invalid", format!("{name}: {what}"), HOW_TO_REPEAT);
+    let count = repeat.get("count").and_then(Value::as_u64);
+    let count = count.filter(|count| (1..=MOST_COPIES).contains(count));
+    let count = count.ok_or_else(|| wrong(format!("count must be 1 to {MOST_COPIES}")))?;
+    let keys = repeat.as_object().into_iter().flat_map(|map| map.keys());
+    let keys: Vec<&str> = keys
+        .map(String::as_str)
+        .filter(|key| *key != "count")
+        .collect();
+    let has = |wanted: [&str; 2]| keys.len() == 2 && wanted.iter().all(|key| keys.contains(key));
+    if !has(["along", "gap"]) && !has(["around", "radius"]) {
+        return Err(wrong(format!(
+            "a repeat has not the keys {}",
+            keys.join(", ")
+        )));
+    }
+    Ok(count as u32)
+}
+
+/// The places of the copies, and the relations of the whole that they start from.
+fn spots(
+    name: &str,
+    place: &Entry,
+    repeat: &Value,
+    count: usize,
+    half: [f64; 3],
+) -> Result<(Entry, Vec<Within>), Error> {
+    let wrong = |what: &str| refused("repeat.invalid", format!("{name}: {what}"), HOW_TO_REPEAT);
+    let metres = |key: &str| repeat.get(key).and_then(Value::as_f64);
+    let mut spots = vec![Within::default(); count];
+    if place.contains_key("screen") {
+        return Err(refused(
+            "place.twice",
+            format!("{name}: one point of the screen cannot place {count} copies"),
+            "place the repeat by \"at\", \"on\" or a neighbour",
+        ));
+    }
+    if let Some(around) = repeat.get("around") {
+        let radius = metres("radius").filter(|radius| *radius > 0.0);
+        let radius = radius.ok_or_else(|| wrong("the radius must be above zero"))?;
+        if !around.is_string() {
+            return Err(wrong(
+                "\"around\" must be the name of the thing in the middle",
+            ));
+        }
+        for (axis, found) in ["x", "y"].iter().zip(sources(place)) {
+            if let [other, ..] = &found[..] {
+                return Err(refused(
+                    "place.twice",
+                    format!("{name}: {axis} is fixed by {other} and repeat.around; remove one"),
+                    format!("remove one of {other}, repeat.around on {name}"),
+                ));
+            }
+        }
+        let mut place = place.clone();
+        if place.get("on") != Some(around) {
+            place.insert("align".into(), json!({"x": around, "y": around}));
+        }
+        for (i, spot) in spots.iter_mut().enumerate() {
+            let [cos, sin] = way(360.0 * i as f64 / count as f64);
+            spot.mid = [radius * cos, radius * sin, 0.0];
+        }
+        return Ok((place, spots));
+    }
+    let axis = match repeat.get("along").and_then(Value::as_str) {
+        Some("x") => 0,
+        Some("y") => 1,
+        _ => return Err(wrong("\"along\" is x or y")),
+    };
+    let gap = metres("gap").ok_or_else(|| wrong("\"gap\" must be a number of metres"))?;
+    let step = 2.0 * half[axis] + gap;
+    for (i, spot) in spots.iter_mut().enumerate() {
+        let (i, last) = (i as f64, count as f64 - 1.0);
+        spot.low[axis] = i * step;
+        spot.mid[axis] = (i - 0.5 * last) * step;
+        spot.high[axis] = (last - i) * step;
+    }
+    Ok((place.clone(), spots))
+}
+
+/// Does a member say its place by another member?
+fn leans(place: &Entry, uses: &Use) -> bool {
+    let named = place.iter().flat_map(|(_, value)| match value {
+        Value::Object(map) => map.values().collect(),
+        value => vec![value],
+    });
+    named.filter_map(Value::as_str).any(|name| uses.has(name))
+}
+
+/// The relations of a member that leans on others. What it says by them stays as it is, only
+/// with their full names; the rest is said by the middle of the member `anchor`.
+fn beside_siblings(
+    own: &Inner,
+    uses: &Use,
+    whole: &Entry,
+    in_whole: &Within,
+    anchor: &str,
+    from_anchor: [f64; 2],
+    turned: bool,
+) -> Entry {
+    // Its height comes from the box, not from a sibling.
+    let floor = own.place.get("on").is_none_or(|on| on == "self");
+    // Nothing but `at` can say this height then, and `at` says the other two directions as well.
+    if floor && !whole.contains_key("on") {
+        return carry(whole, in_whole);
+    }
+    let sibling = |name: &Value| {
+        let name = name.as_str().filter(|name| uses.has(name))?;
+        Some(Value::from(uses.member(name)))
+    };
+    let mut keys = Entry::new();
+    let mut aside = [0.0; 2];
+    let mut align = Entry::new();
+    let authored = [0, 1].map(|axis| {
+        let one = own.place.get("aside").and_then(|v| v.get(axis)?.as_f64());
+        one.unwrap_or(0.0)
+    });
+    // Standing on a sibling, or beside one, gives a middle where nothing else is said.
+    let neighbour = ["left_of", "right_of", "front_of", "behind"]
+        .iter()
+        .any(|key| own.place.get(*key).is_some());
+    let middle = neighbour || !floor;
+    for (axis, sources) in sources(&own.place).iter().enumerate() {
+        let by_sibling = match sources
+            .first()
+            .map(|source| (source, source.split_once('.')))
+        {
+            None => middle,
+            Some((_, Some(("align", side)))) => {
+                own.place["align"].get(side).and_then(sibling).is_some()
+            }
+            Some((_, Some(_))) => !floor,
+            Some((key, None)) => own.place.get(key).and_then(sibling).is_some(),
+        };
+        if turned || !by_sibling {
+            align.insert(["x", "y"][axis].into(), anchor.into());
+            aside[axis] = from_anchor[axis];
+            continue;
+        }
+        aside[axis] = authored[axis];
+        match sources
+            .first()
+            .map(|source| (source, source.split_once('.')))
+        {
+            Some((_, Some(("align", side)))) => {
+                let name = own.place["align"].get(side).and_then(sibling);
+                align.insert(side.into(), name.unwrap_or_default());
+            }
+            Some((_, Some((_, side)))) => {
+                let inside = keys.entry("inside").or_insert_with(|| json!({}));
+                inside[side] = own.place["inside"][side].clone();
+            }
+            Some((key, None)) => {
+                let name = own.place.get(key).and_then(sibling);
+                keys.insert(key.clone(), name.unwrap_or_default());
+                if let Some(gap) = own.place.get("gap") {
+                    keys.insert("gap".into(), gap.clone());
+                }
+            }
+            None => {}
+        }
+    }
+    if floor {
+        let z = carry(whole, in_whole);
+        let z = z
+            .into_iter()
+            .filter(|(key, _)| key == "on" || key == "lift");
+        keys.extend(z);
+    } else {
+        for key in ["on", "lift"] {
+            if let Some(value) = own.place.get(key) {
+                keys.insert(key.into(), sibling(value).unwrap_or_else(|| value.clone()));
+            }
+        }
+    }
+    if !align.is_empty() {
+        keys.insert("align".into(), align.into());
+    }
+    if aside != [0.0; 2] {
+        keys.insert("aside".into(), aside.map(number).to_vec().into());
+    }
+    keys
+}
+
+fn rename_sibling(name: &mut Value, uses: &Use) -> Result<(), Error> {
+    let text = name.as_str().unwrap_or_default();
+    if !uses.has(text) {
+        return Err(unknown(
+            "member",
+            text,
+            uses.part.objects.iter().map(name_of),
+            "\"into\" in a part names its own members; for other things write it at the object",
+        ));
+    }
+    *name = uses.member(text).into();
+    Ok(())
+}
+
+/// The keys of the object that uses the part, for one member.
+fn hand_down(entry: &Entry, member: &mut Entry, on_floor: bool) {
+    for (key, value) in entry {
+        match key.as_str() {
+            "name" | "class" | "size" | "part" | "with" | "repeat" | "yaw" => {}
+            key if PLACE.contains(&key) => {}
+            // Why the whole hangs says nothing of what stands on its members.
+            "hangs" if !on_floor => {}
+            "hangs" | "size_reason" => {
+                member.entry(key.as_str()).or_insert_with(|| value.clone());
+            }
+            "into" => {
+                let own = member.entry("into").or_insert_with(|| json!([]));
+                if let (Some(own), Some(more)) = (own.as_array_mut(), value.as_array()) {
+                    own.extend(more.iter().cloned());
+                }
+            }
+            _ => {
+                member.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}

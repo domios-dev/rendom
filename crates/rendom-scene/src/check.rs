@@ -73,6 +73,10 @@ fn files(scene: &Scene) -> Vec<(String, &str)> {
                 .map(|file| (format!("/film/{key}"), file.as_str())),
         );
     }
+    files.extend(
+        film.picture_file()
+            .map(|file| ("/film/picture".into(), file)),
+    );
     for (i, operator) in film.operators.iter().enumerate() {
         files.push((format!("/film/operators/{i}/file"), &operator.file));
     }

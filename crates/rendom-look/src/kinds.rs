@@ -129,6 +129,7 @@ param_block! {
     Sampling {
         bounces: number "count", 0.0 to 6.0, [2.0], "reflections of each path";
         dots:    number "1", 0.01 to 1000000.0, [3.0], "the brightest light one path may bring over a reflection; takes single bright dots away";
+        noise:   number "of 255", 0.0 to 20.0, [0.0], "noise nobody sees: parts of the picture calmer than this take no more samples; 0: all parts take all";
     }
 }
 
@@ -438,7 +439,7 @@ fn set(block: &mut Block, group: &str, name: &str, numbers: &[f32]) -> Result<()
 }
 
 /// Length of the longest common part, for the nearest names.
-fn alike(a: &str, b: &str) -> usize {
+pub(crate) fn alike(a: &str, b: &str) -> usize {
     let start = a.bytes().zip(b.bytes()).take_while(|(a, b)| a == b).count();
     let part = b
         .split('_')
