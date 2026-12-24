@@ -3,7 +3,7 @@
 use crate::SLANG_FOLDER;
 use crate::kinds::{self, Block, LookStage, Own};
 use bytemuck::{NoUninit, Pod, Zeroable};
-use rendom_core::math::{Turn, Vec3, mix};
+use rendom_core::math::{Turn, Vec3, dot, mix};
 use rendom_core::{
     Error, Failure, Name, PieceNow, PieceRest, Ray, Strikes, TICKS_PER_SECOND, Tick,
 };
@@ -66,6 +66,8 @@ pub struct Moment<'a> {
 pub struct Seen {
     /// Its light: `float3` for each pixel, linear.
     pub light: BufferId,
+    /// How much light arrives at what the camera sees, `float` for each pixel: see [`Finished::share`].
+    pub share: BufferId,
     /// The hits of the camera's rays, for the layers and for dust.
     pub hits: BufferId,
 }
@@ -77,6 +79,29 @@ pub struct Finished {
     pub linear: BufferId,
     /// The picture: `float3` for each pixel, 0 to 1, as sRGB numbers of a PNG.
     pub picture: BufferId,
+    /// The share of light at what the camera sees, `float` for each pixel, 0 to 1, without the colour of
+    /// the thing: 1 is as bright as the strongest lamp makes a face turned to it, 0 is deep shadow or sky.
+    /// For a last pass that draws hard shapes, halftone or outlines over the same scene.
+    pub share: BufferId,
+}
+
+/// The sums over the samples of a frame, filled by [`Look::add`].
+#[derive(Clone, Copy)]
+pub struct Sums {
+    /// Of the light, for others that add to it, such as dust: `float3` for each pixel.
+    pub light: BufferId,
+    share: BufferId,
+}
+
+impl Sums {
+    /// Empty sums for a picture of this size.
+    pub fn new(g: &mut Graph, size: [u32; 2]) -> Self {
+        let pixels = u64::from(size[0] * size[1]);
+        Self {
+            light: g.temp_buffer("sum", 12 * pixels),
+            share: g.temp_buffer("sum of shares", 4 * pixels),
+        }
+    }
 }
 
 /// The same fields as `LookFrame` in slang/look.slang.
@@ -107,6 +132,7 @@ struct LookFrame {
     place_lamp: u32,
     place_spot: u32,
     place_beam: u32,
+    strongest: f32,
 }
 
 const NONE: u32 = u32::MAX;
@@ -295,6 +321,7 @@ struct Buffers {
     places: Vec<LampAt>,
     objects: u32,
     spot_count: u32,
+    brightest_spot: f32,
     set: LookStage,
 }
 
@@ -606,6 +633,10 @@ impl<'a> Look<'a> {
             film_all: list(g, "film values", &(self.film.values)(m.state, None)),
             places,
             spot_count: spots.len() as u32,
+            brightest_spot: spots
+                .iter()
+                .map(|s| s.strength * dot(s.colour, [0.2126, 0.7152, 0.0722]))
+                .fold(0.0, f32::max),
             set,
         })
     }
@@ -641,6 +672,14 @@ impl<'a> Look<'a> {
         let place_beam = place(v.spot_count > 0 && foggy);
         let places = places.max(1);
 
+        let bright = |colour: Vec3, strength: f32| strength * dot(colour, [0.2126, 0.7152, 0.0722]);
+        let far = [v.set.key, v.set.rim].map(|l| bright(l.colour, l.strength));
+        let strongest = far
+            .into_iter()
+            .chain([v.brightest_spot])
+            .fold(0.0, f32::max);
+        // only small lamps: a face half a metre from an ordinary window counts as fully lit
+        let strongest = if strongest > 0.0 { strongest } else { 1.0 };
         let seed = self.film.scene.seed;
         let mut frame = LookFrame {
             eye: camera.pos,
@@ -667,6 +706,7 @@ impl<'a> Look<'a> {
             place_lamp,
             place_spot,
             place_beam,
+            strongest,
         };
         let lamps = g.temp_buffer("lamps", LAMP * v.places.len().max(1) as u64);
         if v.places.is_empty() {
@@ -686,11 +726,13 @@ impl<'a> Look<'a> {
         let rays = per_pixel(g, "rays", size_of::<Ray>() as u64);
         let paths = per_pixel(g, "paths", PATH);
         let light = per_pixel(g, "light", 12);
+        let share = per_pixel(g, "share", 4);
         Bind::new(g, "camera", &self.ours.camera)
             .constants("frame", &frame)
             .write("rays", rays)
             .write("paths", paths)
             .write("light", light)
+            .write("share", share)
             .threads(m.size);
 
         let mut first = None;
@@ -768,24 +810,28 @@ impl<'a> Look<'a> {
                 .update("rays", rays)
                 .update("paths", paths)
                 .update("light", light)
+                .update("share", share)
                 .threads(m.size);
         }
         Ok(Seen {
             light,
+            share,
             hits: first.expect("the camera's rays are always traced"),
         })
     }
 
-    /// Adds the light of a sample to the sum of the frame, 12 bytes for each pixel. Samples in the order 0, 1, 2 ...
-    pub fn add(&self, g: &mut Graph, light: BufferId, sum: BufferId, m: &Moment) {
+    /// Adds a sample to the sums of the frame. Samples in the order 0, 1, 2 ...
+    pub fn add(&self, g: &mut Graph, seen: &Seen, sums: Sums, m: &Moment) {
         let pixels = m.size[0] * m.size[1];
         let pass = Bind::new(g, "add", &self.ours.add)
             .constants("add", &[pixels, m.sample])
-            .read("light", light);
+            .read("light", seen.light)
+            .read("share", seen.share);
         if m.sample == 0 {
-            pass.write("sum", sum)
+            pass.write("sum", sums.light).write("share_sum", sums.share)
         } else {
-            pass.update("sum", sum)
+            pass.update("sum", sums.light)
+                .update("share_sum", sums.share)
         }
         .threads([pixels, 1]);
     }
@@ -795,7 +841,7 @@ impl<'a> Look<'a> {
     pub fn finish(
         &self,
         g: &mut Graph,
-        sum: BufferId,
+        sums: Sums,
         state: &FrameState,
         size: [u32; 2],
         samples: u32,
@@ -823,10 +869,13 @@ impl<'a> Look<'a> {
         let whole = ImageDesc::new(size[0], size[1], Format::Rgba32Float);
         let tiny = ImageDesc::new(small[0], small[1], Format::Rgba32Float);
         let picture = g.temp_image("mean", whole);
+        let share = g.temp_buffer("share", 4 * u64::from(size[0] * size[1]));
         let linear = g.temp_buffer("linear", 12 * u64::from(size[0] * size[1]));
         Bind::new(g, "divide", &self.ours.divide)
             .constants("finish", &f)
-            .read("sum", sum)
+            .read("sum", sums.light)
+            .read("share_sum", sums.share)
+            .write("share", share)
             .write("result", picture)
             .write("linear", linear)
             .threads(size);
@@ -866,6 +915,7 @@ impl<'a> Look<'a> {
         Ok(Finished {
             linear,
             picture: out,
+            share,
         })
     }
 }

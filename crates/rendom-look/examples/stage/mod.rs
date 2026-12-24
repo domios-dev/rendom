@@ -10,7 +10,7 @@ use rendom_geometry::{Field, Geometry, HIT_BYTES, Now, Pieces, Plane, World, sto
 use rendom_gpu::{Buffer, Device, DeviceOptions, Kernel};
 use rendom_graph::{BufferId, Graph, Kernels, Report, Runner};
 use rendom_image::{ColorSpace, Extent2D, Image, PixelFormat};
-use rendom_look::{Film, Look, Moment, Rays};
+use rendom_look::{Film, Look, Moment, Rays, Sums};
 use rendom_motion::Motion;
 use rendom_motion::card::{Joined, Mover};
 use rendom_scene::{Build, Scene, state_at};
@@ -132,6 +132,8 @@ pub struct Picture {
     pub linear: Vec<[f32; 3]>,
     /// 0 to 1, as in the PNG.
     pub picture: Vec<[f32; 3]>,
+    /// Share of light at what is seen, 0 to 1.
+    pub share: Vec<f32>,
     pub report: Report,
 }
 
@@ -281,7 +283,7 @@ impl<'a> Player<'a> {
             .collect::<Any<_>>()?;
         let mut g = Graph::new(format!("frame {frame}"));
         let mut met = self.geometry.frame(&mut g, &landed)?;
-        let sum = g.temp_buffer("sum", 12 * u64::from(size[0] * size[1]));
+        let sums = Sums::new(&mut g, size);
         let rest = g.buffer(self.geometry.rest());
         for sample in 0..samples {
             let tick = sample_tick(open, length, sample);
@@ -316,12 +318,13 @@ impl<'a> Player<'a> {
                 size,
             };
             let seen = self.look.sample(&mut g, &moment, rest, &Met(&met))?;
-            self.look.add(&mut g, seen.light, sum, &moment);
+            self.look.add(&mut g, &seen, sums, &moment);
         }
         let done = self
             .look
-            .finish(&mut g, sum, &first, size, samples, frame)?;
+            .finish(&mut g, sums, &first, size, samples, frame)?;
         let (linear, picture) = (g.read_back(done.linear), g.read_back(done.picture));
+        let share = g.read_back(done.share);
         met.end(&mut g);
         let done = self.runner.run(g)?;
         let counts = self.geometry.finish(&done, met)?;
@@ -354,6 +357,7 @@ impl<'a> Player<'a> {
             size,
             linear: light,
             picture: read(picture)?,
+            share: done.values::<f32>(share)?[..pixels].to_vec(),
             report: done.report,
         })
     }
