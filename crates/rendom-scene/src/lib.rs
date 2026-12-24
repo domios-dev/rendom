@@ -3,8 +3,11 @@
 //! The scene knows nothing of the graphics card, of picture sizes, samples or files. It does
 //! not depend on `rendom-render`, so nothing here can ask how well a frame is to be drawn.
 
+mod check;
+mod read;
 pub mod scene;
 pub mod state;
+mod transform;
 
 pub use scene::{
     Build, CameraKey, Ease, Film, Group, Look, Object, SCHEMA, Scene, Shot, TABLE_SCHEMA,

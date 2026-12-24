@@ -1,0 +1,854 @@
+//! Reading scene and external table JSON files with line-accurate error locations.
+
+use crate::check::check_located;
+use crate::scene::{Scene, TABLE_SCHEMA, TableFile};
+use rendom_core::{Digest, Error, Failure};
+use serde_json::error::Category;
+use std::collections::BTreeMap;
+use std::path::{Component, Path};
+
+/// Keys belonging to `rendom-layout` relations rather than a plain scene.
+const OBJECT_RELATION_KEYS: &[&str] = &[
+    "on", "lift", "left_of", "right_of", "front_of", "behind", "gap", "align", "inside", "screen",
+];
+const GROUP_RELATION_KEYS: &[&str] = &["centre_x", "center_x"];
+const CAMERA_WISH_KEYS: &[&str] = &["want", "eye_z", "round"];
+
+const ROOT_KEYS: &[&str] = &[
+    "schema", "name", "frame", "seed", "film", "objects", "groups", "looks", "tracks", "shots",
+];
+const OBJECT_KEYS: &[&str] = &[
+    "name",
+    "class",
+    "size",
+    "size_reason",
+    "at",
+    "yaw",
+    "look",
+    "build",
+];
+const GROUP_KEYS: &[&str] = &["name", "members", "scale"];
+const SHOT_KEYS: &[&str] = &["name", "from", "to", "shutter", "camera"];
+const CAMERA_KEY_KEYS: &[&str] = &[
+    "at", "ease", "pos", "target", "vfov", "focus", "aperture", "shift",
+];
+const TRACK_KEY_KEYS: &[&str] = &["at", "value", "ease"];
+const LOOK_KEYS: &[&str] = &["kind", "surface", "values"];
+const FILM_KEYS: &[&str] = &["distance", "light", "air", "operators"];
+
+fn refused(code: &str, message: String, next: &str) -> Error {
+    Error::new(Failure::Refused, code, message, next)
+}
+
+pub(crate) fn read_table_file(file: &str, text: &str) -> Result<TableFile, Error> {
+    let table: TableFile = serde_json::from_str(text).map_err(|error| {
+        let message = error.to_string();
+        let code = match error.classify() {
+            Category::Data if message.starts_with("unknown field") => "table.unknown_key",
+            Category::Data => "table.invalid_value",
+            _ => "table.invalid_json",
+        };
+        refused(
+            code,
+            message,
+            "regenerate the table file or repair this line; schema is rendom.table/1",
+        )
+        .at(file, error.line() as u32)
+    })?;
+    let lines = scan_json_lines(text);
+    let line_of = |path: &str| lines.get(path).copied().unwrap_or(1);
+    let mut errors = Vec::new();
+    if table.schema != TABLE_SCHEMA {
+        errors.push(
+            refused(
+                "table.schema",
+                format!(
+                    "table schema \"{}\" is not \"{TABLE_SCHEMA}\"",
+                    table.schema
+                ),
+                "write \"schema\": \"rendom.table/1\" or regenerate the table",
+            )
+            .at(file, line_of("/schema")),
+        );
+    }
+    if table.maker.script.trim().is_empty() {
+        errors.push(
+            refused(
+                "table.maker",
+                "table maker \"script\" is empty".into(),
+                "record the script that generated this table under \"maker\"",
+            )
+            .at(file, line_of("/maker/script")),
+        );
+    }
+    Error::all(errors).map_or(Ok(table), Err)
+}
+
+pub(crate) fn load_scene(
+    file: &str,
+    text: &str,
+    mut read_file: Option<&mut dyn FnMut(&str) -> Result<String, String>>,
+) -> Result<Scene, Error> {
+    let mut value: serde_json::Value = serde_json::from_str(text).map_err(|error| {
+        refused(
+            "scene.invalid_json",
+            error.to_string(),
+            "correct this line; docs/ARCHITECTURE.md, section 11, shows the form",
+        )
+        .at(file, error.line() as u32)
+    })?;
+    let lines = scan_json_lines(text);
+
+    let mut pre_errors = check_raw_value(file, &value, &lines);
+    let mut table_sources: BTreeMap<usize, String> = BTreeMap::new();
+    let mut resolved_any = false;
+
+    if let Some(objects) = value.get_mut("objects").and_then(|v| v.as_array_mut()) {
+        for (i, obj_val) in objects.iter_mut().enumerate() {
+            let obj_path = format!("/objects/{i}");
+            let table_path = format!("{obj_path}/build/table");
+            let line = lines
+                .get(&table_path)
+                .or_else(|| lines.get(&obj_path))
+                .copied()
+                .unwrap_or(1);
+            let Some(obj) = obj_val.as_object_mut() else {
+                continue;
+            };
+            let label = obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("<unnamed>")
+                .to_owned();
+            let Some(build) = obj.get_mut("build").and_then(|v| v.as_object_mut()) else {
+                continue;
+            };
+            let is_table_build = matches!(
+                build.get("kind").and_then(|v| v.as_str()),
+                Some("pieces" | "points")
+            );
+            if !is_table_build {
+                continue;
+            }
+            let Some(table_obj) = build.get("table").and_then(|v| v.as_object()) else {
+                continue;
+            };
+            if !table_obj.contains_key("file") {
+                continue;
+            }
+            let mut bad_ref = false;
+            for key in table_obj.keys() {
+                if key != "file" && key != "digest" {
+                    pre_errors.push(
+                        refused(
+                            "scene.unknown_key",
+                            format!(
+                                "unknown field `{key}` in table reference of object \"{label}\"; allowed: file, digest"
+                            ),
+                            "write \"table\": {\"file\": \"tables/name.<digest8>.json\", \"digest\": \"...\"}",
+                        )
+                        .at(file, line),
+                    );
+                    bad_ref = true;
+                }
+            }
+            let Some(rel) = table_obj.get("file").and_then(|v| v.as_str()) else {
+                pre_errors.push(
+                    refused(
+                        "scene.invalid_value",
+                        format!(
+                            "object \"{label}\" table \"file\" must be a relative path string"
+                        ),
+                        "write \"table\": {\"file\": \"tables/name.<digest8>.json\"}",
+                    )
+                    .at(file, line),
+                );
+                continue;
+            };
+            if rel.trim().is_empty()
+                || rel.starts_with('/')
+                || rel.starts_with('\\')
+                || Path::new(rel).is_absolute()
+                || Path::new(rel).components().any(|c| {
+                    matches!(
+                        c,
+                        Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                    )
+                })
+            {
+                pre_errors.push(
+                    refused(
+                        "table.invalid_path",
+                        format!(
+                            "object \"{label}\" table path \"{rel}\" must be a non-empty relative path inside the film folder"
+                        ),
+                        "write a relative path such as \"tables/tower_wall.5a46bf0d.json\"",
+                    )
+                    .at(file, line),
+                );
+                continue;
+            }
+            let expected_digest = match table_obj.get("digest") {
+                None => None,
+                Some(v) => match v.as_str() {
+                    Some(s) => match Digest::try_from(s.to_owned()) {
+                        Ok(d) => Some(d),
+                        Err(err) => {
+                            pre_errors.push(err.at(file, line));
+                            bad_ref = true;
+                            None
+                        }
+                    },
+                    None => {
+                        pre_errors.push(
+                            refused(
+                                "table.invalid_value",
+                                format!(
+                                    "object \"{label}\" table \"digest\" must be a 64-digit hex string"
+                                ),
+                                "write the SHA-256 hex digest of the table file",
+                            )
+                            .at(file, line),
+                        );
+                        bad_ref = true;
+                        None
+                    }
+                },
+            };
+            if bad_ref {
+                continue;
+            }
+            let rel = rel.to_owned();
+            let Some(reader) = read_file.as_deref_mut() else {
+                pre_errors.push(
+                    refused(
+                        "scene.external_table",
+                        format!(
+                            "object \"{label}\" stores its table in \"{rel}\"; Scene::read handles pure text only"
+                        ),
+                        "load the scene with Scene::load or Scene::load_file",
+                    )
+                    .at(file, line),
+                );
+                continue;
+            };
+            match reader(&rel) {
+                Err(reason) => {
+                    pre_errors.push(
+                        Error::new(
+                            Failure::NotFound,
+                            "table.missing",
+                            format!(
+                                "cannot read table file \"{rel}\" for object \"{label}\": {reason}"
+                            ),
+                            format!("generate or restore \"{rel}\", or check the path in {file}"),
+                        )
+                        .at(file, line),
+                    );
+                }
+                Ok(table_text) => {
+                    if let Some(expected) = expected_digest {
+                        let actual = Digest::of(table_text.as_bytes());
+                        if actual != expected {
+                            pre_errors.push(
+                                refused(
+                                    "table.digest_mismatch",
+                                    format!(
+                                        "table file \"{rel}\" has digest {actual}, but {file} expects {expected}"
+                                    ),
+                                    &format!(
+                                        "restore the matching table file for {expected}, or regenerate the scene"
+                                    ),
+                                )
+                                .at(file, line),
+                            );
+                            continue;
+                        }
+                    }
+                    match TableFile::read(&rel, &table_text) {
+                        Err(err) => {
+                            pre_errors.push(Error {
+                                more: Vec::new(),
+                                ..err.clone()
+                            });
+                            pre_errors.extend(err.more);
+                        }
+                        Ok(tf) => {
+                            let cols = serde_json::to_value(&tf.columns).map_err(|e| {
+                                refused(
+                                    "table.invalid_value",
+                                    e.to_string(),
+                                    "regenerate the table file",
+                                )
+                                .at(&rel, 1)
+                            })?;
+                            build.insert("table".to_owned(), cols);
+                            table_sources.insert(i, rel);
+                            resolved_any = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(error) = Error::all(pre_errors) {
+        return Err(error);
+    }
+
+    let scene: Scene = if resolved_any {
+        serde_json::from_value(value).map_err(|error| {
+            let message = error.to_string();
+            let code = match error.classify() {
+                Category::Data if message.starts_with("unknown field") => "scene.unknown_key",
+                Category::Data => "scene.invalid_value",
+                _ => "scene.invalid_json",
+            };
+            refused(
+                code,
+                message,
+                "correct this line; docs/ARCHITECTURE.md, section 11, shows the form",
+            )
+            .at(file, 1)
+        })?
+    } else {
+        serde_json::from_str(text).map_err(|error| {
+            let message = error.to_string();
+            let code = match error.classify() {
+                Category::Data if message.starts_with("unknown field") => "scene.unknown_key",
+                Category::Data => "scene.invalid_value",
+                _ => "scene.invalid_json",
+            };
+            refused(
+                code,
+                message,
+                "correct this line; docs/ARCHITECTURE.md, section 11, shows the form",
+            )
+            .at(file, error.line() as u32)
+        })?
+    };
+    Error::all(check_located(&scene, Some((file, &lines)), &table_sources)).map_or(Ok(scene), Err)
+}
+
+/// Checks raw JSON for unsolved layout/camera-wish keys and unknown keys, reporting all of them
+/// with their exact file and line number in a single pass.
+fn check_raw_value(
+    file: &str,
+    value: &serde_json::Value,
+    lines: &BTreeMap<String, u32>,
+) -> Vec<Error> {
+    let mut errors = Vec::new();
+    let line_of = |path: &str, fallback: &str| {
+        lines
+            .get(path)
+            .or_else(|| lines.get(fallback))
+            .copied()
+            .unwrap_or(1)
+    };
+
+    let Some(root) = value.as_object() else {
+        errors.push(
+            refused(
+                "scene.invalid_value",
+                "scene root must be a JSON object".into(),
+                "correct this line; docs/ARCHITECTURE.md, section 11, shows the form",
+            )
+            .at(file, 1),
+        );
+        return errors;
+    };
+
+    for key in root.keys() {
+        let path = format!("/{key}");
+        if key == "clock" {
+            errors.push(
+                refused(
+                    "scene.unsolved_layout",
+                    "\"clock\" is not a key of a plain scene; pass time.json beside the scene"
+                        .into(),
+                    "remove \"clock\" from the plain scene or solve with rendom-layout first",
+                )
+                .at(file, line_of(&path, "")),
+            );
+        } else if !ROOT_KEYS.contains(&key.as_str()) {
+            errors.push(
+                refused(
+                    "scene.unknown_key",
+                    format!(
+                        "unknown field `{key}` at scene root; allowed: {}",
+                        ROOT_KEYS.join(", ")
+                    ),
+                    "correct this line; docs/ARCHITECTURE.md, section 11, shows the form",
+                )
+                .at(file, line_of(&path, "")),
+            );
+        }
+    }
+
+    if let Some(film) = root.get("film").and_then(|v| v.as_object()) {
+        for key in film.keys() {
+            if !FILM_KEYS.contains(&key.as_str()) {
+                let path = format!("/film/{key}");
+                errors.push(
+                    refused(
+                        "scene.unknown_key",
+                        format!(
+                            "unknown field `{key}` in film; allowed: {}",
+                            FILM_KEYS.join(", ")
+                        ),
+                        "correct this line; docs/ARCHITECTURE.md, section 11, shows the form",
+                    )
+                    .at(file, line_of(&path, "/film")),
+                );
+            }
+        }
+    }
+
+    if let Some(objects) = root.get("objects").and_then(|v| v.as_array()) {
+        for (i, obj_val) in objects.iter().enumerate() {
+            let obj_path = format!("/objects/{i}");
+            let Some(obj) = obj_val.as_object() else {
+                continue;
+            };
+            let label = obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("<unnamed>");
+            for key in obj.keys() {
+                let path = format!("{obj_path}/{key}");
+                if OBJECT_RELATION_KEYS.contains(&key.as_str()) {
+                    errors.push(
+                        refused(
+                            "scene.unsolved_layout",
+                            format!(
+                                "object \"{label}\" uses layout relation key \"{key}\"; plain scenes require plain \"at\""
+                            ),
+                            "solve relations with rendom-layout before loading into rendom-scene",
+                        )
+                        .at(file, line_of(&path, &obj_path)),
+                    );
+                } else if !OBJECT_KEYS.contains(&key.as_str()) {
+                    errors.push(
+                        refused(
+                            "scene.unknown_key",
+                            format!(
+                                "unknown field `{key}` on object \"{label}\"; allowed: {}",
+                                OBJECT_KEYS.join(", ")
+                            ),
+                            "correct this line; docs/ARCHITECTURE.md, section 11, shows the form",
+                        )
+                        .at(file, line_of(&path, &obj_path)),
+                    );
+                }
+            }
+            if let Some(size_arr) = obj.get("size").and_then(|v| v.as_array())
+                && size_arr.iter().any(|v| v.is_string())
+            {
+                let path = format!("{obj_path}/size");
+                errors.push(
+                    refused(
+                        "scene.unsolved_layout",
+                        format!(
+                            "object \"{label}\" uses a relative size expression; plain scenes need three numbers in metres"
+                        ),
+                        "solve relative sizes with rendom-layout before loading into rendom-scene",
+                    )
+                    .at(file, line_of(&path, &obj_path)),
+                );
+            }
+        }
+    }
+
+    if let Some(groups) = root.get("groups").and_then(|v| v.as_array()) {
+        for (j, grp_val) in groups.iter().enumerate() {
+            let grp_path = format!("/groups/{j}");
+            let Some(grp) = grp_val.as_object() else {
+                continue;
+            };
+            let label = grp
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("<unnamed>");
+            for key in grp.keys() {
+                let path = format!("{grp_path}/{key}");
+                if GROUP_RELATION_KEYS.contains(&key.as_str()) {
+                    errors.push(
+                        refused(
+                            "scene.unsolved_layout",
+                            format!(
+                                "group \"{label}\" uses layout relation key \"{key}\"; plain scenes take solved places only"
+                            ),
+                            "solve relations with rendom-layout before loading into rendom-scene",
+                        )
+                        .at(file, line_of(&path, &grp_path)),
+                    );
+                } else if !GROUP_KEYS.contains(&key.as_str()) {
+                    errors.push(
+                        refused(
+                            "scene.unknown_key",
+                            format!(
+                                "unknown field `{key}` on group \"{label}\"; allowed: {}",
+                                GROUP_KEYS.join(", ")
+                            ),
+                            "correct this line; docs/ARCHITECTURE.md, section 11, shows the form",
+                        )
+                        .at(file, line_of(&path, &grp_path)),
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(looks) = root.get("looks").and_then(|v| v.as_object()) {
+        for (name, look_val) in looks {
+            let look_path = format!("/looks/{name}");
+            let Some(look) = look_val.as_object() else {
+                continue;
+            };
+            for key in look.keys() {
+                if !LOOK_KEYS.contains(&key.as_str()) {
+                    let path = format!("{look_path}/{key}");
+                    errors.push(
+                        refused(
+                            "scene.unknown_key",
+                            format!(
+                                "unknown field `{key}` on look \"{name}\"; allowed: {}",
+                                LOOK_KEYS.join(", ")
+                            ),
+                            "correct this line; docs/ARCHITECTURE.md, section 11, shows the form",
+                        )
+                        .at(file, line_of(&path, &look_path)),
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(tracks) = root.get("tracks").and_then(|v| v.as_object()) {
+        for (name, track_val) in tracks {
+            let track_path = format!("/tracks/{name}");
+            let Some(arr) = track_val.as_array() else {
+                continue;
+            };
+            for (k, key_val) in arr.iter().enumerate() {
+                let kp = format!("{track_path}/{k}");
+                let Some(obj) = key_val.as_object() else {
+                    continue;
+                };
+                for key in obj.keys() {
+                    if !TRACK_KEY_KEYS.contains(&key.as_str()) {
+                        let path = format!("{kp}/{key}");
+                        errors.push(
+                            refused(
+                                "scene.unknown_key",
+                                format!(
+                                    "unknown field `{key}` on track \"{name}\" key {k}; allowed: {}",
+                                    TRACK_KEY_KEYS.join(", ")
+                                ),
+                                "correct this line; docs/ARCHITECTURE.md, section 11, shows the form",
+                            )
+                            .at(file, line_of(&path, &kp)),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(shots) = root.get("shots").and_then(|v| v.as_array()) {
+        for (s, shot_val) in shots.iter().enumerate() {
+            let shot_path = format!("/shots/{s}");
+            let Some(shot) = shot_val.as_object() else {
+                continue;
+            };
+            let label = shot
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("<unnamed>");
+            for key in shot.keys() {
+                let path = format!("{shot_path}/{key}");
+                if !SHOT_KEYS.contains(&key.as_str()) {
+                    errors.push(
+                        refused(
+                            "scene.unknown_key",
+                            format!(
+                                "unknown field `{key}` on shot \"{label}\"; allowed: {}",
+                                SHOT_KEYS.join(", ")
+                            ),
+                            "correct this line; docs/ARCHITECTURE.md, section 11, shows the form",
+                        )
+                        .at(file, line_of(&path, &shot_path)),
+                    );
+                }
+            }
+            if let Some(cam_val) = shot.get("camera") {
+                let cam_path = format!("{shot_path}/camera");
+                if let Some(cam_obj) = cam_val.as_object() {
+                    let has_wish = cam_obj
+                        .keys()
+                        .any(|k| CAMERA_WISH_KEYS.contains(&k.as_str()));
+                    if has_wish {
+                        errors.push(
+                            refused(
+                                "scene.unsolved_layout",
+                                format!(
+                                    "shot \"{label}\" uses camera wishes (want/eye_z/round); plain scenes need a list of pos/target/vfov keys"
+                                ),
+                                "solve camera wishes with rendom-layout before loading into rendom-scene",
+                            )
+                            .at(file, line_of(&cam_path, &shot_path)),
+                        );
+                    } else {
+                        errors.push(
+                            refused(
+                                "scene.invalid_value",
+                                format!("shot \"{label}\" camera must be a list of camera keys"),
+                                "wrap the camera key in a JSON array: \"camera\": [{...}]",
+                            )
+                            .at(file, line_of(&cam_path, &shot_path)),
+                        );
+                    }
+                } else if let Some(cam_arr) = cam_val.as_array() {
+                    for (k, ck_val) in cam_arr.iter().enumerate() {
+                        let ck_path = format!("{cam_path}/{k}");
+                        let Some(ck) = ck_val.as_object() else {
+                            continue;
+                        };
+                        for key in ck.keys() {
+                            let path = format!("{ck_path}/{key}");
+                            if CAMERA_WISH_KEYS.contains(&key.as_str()) {
+                                errors.push(
+                                    refused(
+                                        "scene.unsolved_layout",
+                                        format!(
+                                            "shot \"{label}\" camera key {k} uses camera wish key \"{key}\"; plain scenes need pos, target and vfov"
+                                        ),
+                                        "solve camera wishes with rendom-layout before loading into rendom-scene",
+                                    )
+                                    .at(file, line_of(&path, &ck_path)),
+                                );
+                            } else if !CAMERA_KEY_KEYS.contains(&key.as_str()) {
+                                errors.push(
+                                    refused(
+                                        "scene.unknown_key",
+                                        format!(
+                                            "unknown field `{key}` on shot \"{label}\" camera key {k}; allowed: {}",
+                                            CAMERA_KEY_KEYS.join(", ")
+                                        ),
+                                        "correct this line; docs/ARCHITECTURE.md, section 11, shows the form",
+                                    )
+                                    .at(file, line_of(&path, &ck_path)),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    errors
+}
+
+/// Scans valid JSON text to record the 1-based line number of every JSON path up to depth 5,
+/// enough to locate root fields, objects, groups, looks, tracks, shots, builds and camera keys.
+pub(crate) fn scan_json_lines(text: &str) -> BTreeMap<String, u32> {
+    struct Scanner<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+        line: u32,
+        out: BTreeMap<String, u32>,
+    }
+
+    impl<'a> Scanner<'a> {
+        fn skip_ws(&mut self) {
+            while self.pos < self.bytes.len() {
+                match self.bytes[self.pos] {
+                    b' ' | b'\t' | b'\r' => self.pos += 1,
+                    b'\n' => {
+                        self.pos += 1;
+                        self.line += 1;
+                    }
+                    _ => break,
+                }
+            }
+        }
+
+        fn parse_string(&mut self) -> String {
+            let mut s = String::new();
+            if self.pos >= self.bytes.len() || self.bytes[self.pos] != b'"' {
+                return s;
+            }
+            self.pos += 1;
+            while self.pos < self.bytes.len() {
+                let b = self.bytes[self.pos];
+                self.pos += 1;
+                match b {
+                    b'"' => break,
+                    b'\\' if self.pos < self.bytes.len() => {
+                        let esc = self.bytes[self.pos];
+                        self.pos += 1;
+                        match esc {
+                            b'"' => s.push('"'),
+                            b'\\' => s.push('\\'),
+                            b'/' => s.push('/'),
+                            b'n' => s.push('\n'),
+                            b'r' => s.push('\r'),
+                            b't' => s.push('\t'),
+                            b'u' => {
+                                self.pos = (self.pos + 4).min(self.bytes.len());
+                            }
+                            other => s.push(other as char),
+                        }
+                    }
+                    b'\n' => {
+                        self.line += 1;
+                        s.push('\n');
+                    }
+                    other => s.push(other as char),
+                }
+            }
+            s
+        }
+
+        fn skip_string(&mut self) {
+            if self.pos >= self.bytes.len() || self.bytes[self.pos] != b'"' {
+                return;
+            }
+            self.pos += 1;
+            while self.pos < self.bytes.len() {
+                let b = self.bytes[self.pos];
+                self.pos += 1;
+                match b {
+                    b'"' => break,
+                    b'\\' if self.pos < self.bytes.len() => {
+                        if self.bytes[self.pos] == b'\n' {
+                            self.line += 1;
+                        }
+                        self.pos += 1;
+                    }
+                    b'\n' => self.line += 1,
+                    _ => {}
+                }
+            }
+        }
+
+        fn skip_value(&mut self) {
+            self.skip_ws();
+            if self.pos >= self.bytes.len() {
+                return;
+            }
+            match self.bytes[self.pos] {
+                b'"' => self.skip_string(),
+                b'{' | b'[' => {
+                    let mut depth = 0usize;
+                    while self.pos < self.bytes.len() {
+                        match self.bytes[self.pos] {
+                            b'"' => self.skip_string(),
+                            b'{' | b'[' => {
+                                depth += 1;
+                                self.pos += 1;
+                            }
+                            b'}' | b']' => {
+                                depth = depth.saturating_sub(1);
+                                self.pos += 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            b'\n' => {
+                                self.line += 1;
+                                self.pos += 1;
+                            }
+                            _ => self.pos += 1,
+                        }
+                    }
+                }
+                _ => {
+                    while self.pos < self.bytes.len()
+                        && !matches!(
+                            self.bytes[self.pos],
+                            b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'
+                        )
+                    {
+                        self.pos += 1;
+                    }
+                }
+            }
+        }
+
+        fn scan(&mut self, path: &str, depth: usize) {
+            self.skip_ws();
+            if self.pos >= self.bytes.len() {
+                return;
+            }
+            let start_line = self.line;
+            self.out.entry(path.to_owned()).or_insert(start_line);
+            if depth >= 5 {
+                self.skip_value();
+                return;
+            }
+            match self.bytes[self.pos] {
+                b'{' => {
+                    self.pos += 1;
+                    loop {
+                        self.skip_ws();
+                        if self.pos >= self.bytes.len() || self.bytes[self.pos] == b'}' {
+                            if self.pos < self.bytes.len() {
+                                self.pos += 1;
+                            }
+                            break;
+                        }
+                        let key_line = self.line;
+                        let key = self.parse_string();
+                        self.skip_ws();
+                        if self.pos < self.bytes.len() && self.bytes[self.pos] == b':' {
+                            self.pos += 1;
+                        }
+                        let child = format!("{path}/{key}");
+                        self.out.entry(child.clone()).or_insert(key_line);
+                        if (key == "table" || key == "columns") && depth >= 1 {
+                            self.skip_value();
+                        } else {
+                            self.scan(&child, depth + 1);
+                        }
+                        self.skip_ws();
+                        if self.pos < self.bytes.len() && self.bytes[self.pos] == b',' {
+                            self.pos += 1;
+                        }
+                    }
+                }
+                b'[' => {
+                    self.pos += 1;
+                    let mut idx = 0usize;
+                    loop {
+                        self.skip_ws();
+                        if self.pos >= self.bytes.len() || self.bytes[self.pos] == b']' {
+                            if self.pos < self.bytes.len() {
+                                self.pos += 1;
+                            }
+                            break;
+                        }
+                        let child = format!("{path}/{idx}");
+                        self.scan(&child, depth + 1);
+                        idx += 1;
+                        self.skip_ws();
+                        if self.pos < self.bytes.len() && self.bytes[self.pos] == b',' {
+                            self.pos += 1;
+                        }
+                    }
+                }
+                _ => self.skip_value(),
+            }
+        }
+    }
+
+    let mut scanner = Scanner {
+        bytes: text.as_bytes(),
+        pos: 0,
+        line: 1,
+        out: BTreeMap::new(),
+    };
+    scanner.scan("", 0);
+    scanner.out
+}

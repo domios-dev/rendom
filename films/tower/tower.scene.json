@@ -1,0 +1,72 @@
+{
+  "schema": "rendom.scene/1", "name": "tower", "frame": [1080, 1920], "seed": 42,
+  "film": {"distance": "shaders/field.slang"},
+  "objects": [
+    {"name": "lake", "class": "water", "size": [1400.0, 1400.0, 0.2], "at": [14.0, 4.0, -13.1], "look": "black_water", "build": {"kind": "plane"}},
+    {"name": "rock", "class": "rock", "size": [32.9, 32.9, 22.0], "at": [14.0, 4.0, -11.0], "look": "wet_rock", "build": {"kind": "field"}},
+    {"name": "tower_core", "class": "tower", "size": [10.12, 10.12, 50.76], "at": [14.0, 4.0, 25.38], "look": "core_dark_mortar", "build": {"kind": "field"}},
+    {"name": "tower_plinth", "class": "tower", "size": [10.674714, 10.665173, 1.297381], "at": [13.997418, 4.008906, 0.64669], "look": "slate_plinth", "build": {"kind": "pieces", "table": {"file": "tables/tower_plinth.2de8d0de.json", "digest": "2de8d0deb57bb98b7a6ca69c767bd20b1a6dcd2008bab18c8a997d70c8797627"}, "operators": [{"name": "fly", "operator": "arrival", "set": {"land": "tower.hit", "flight": 0.62, "power": 2.2}}]}},
+    {"name": "tower_wall", "class": "tower", "size": [11.273481, 11.257545, 33.948322], "at": [14.008804, 3.984443, 18.228283], "look": "slate_wall", "build": {"kind": "pieces", "table": {"file": "tables/tower_wall.90d45056.json", "digest": "90d4505613a2eb8ce9357f455aeff3636e6157247f7c94f4281505aa6fb1ad0b"}, "operators": [{"name": "fly", "operator": "arrival", "set": {"land": "tower.hit", "flight": 0.62, "power": 2.2}}]}},
+    {"name": "tower_roof", "class": "tower", "size": [11.087512, 11.083197, 15.722999], "at": [13.998723, 3.99858, 43.041622], "look": "slate_roof", "build": {"kind": "pieces", "table": {"file": "tables/tower_roof.c3fa3424.json", "digest": "c3fa3424f423691db457576ba3cdf334649e546c8fa0b750d5dc22327c6619ed"}, "operators": [{"name": "fly", "operator": "arrival", "set": {"land": "tower.hit", "flight": 0.62, "power": 2.2}}]}},
+    {"name": "tower_windows_lit", "class": "window", "size": [9.480934, 9.710764, 27.989002], "at": [13.978925, 4.000085, 17.127473], "look": "tower_pane", "build": {"kind": "pieces", "table": {"file": "tables/tower_windows_lit.05e41354.json", "digest": "05e413549313e336228db315e42d3612882af673f4e9e9b627b709a3dc6b43df"}, "operators": []}},
+    {"name": "tower_windows_dark", "class": "window", "size": [5.291085, 3.784091, 18.355202], "at": [11.91221, 1.037216, 12.310573], "look": "window_dark", "build": {"kind": "pieces", "table": {"file": "tables/tower_windows_dark.f0763bc5.json", "digest": "f0763bc5d4507fbaece69cffca60b6f791a719f73448884d6f5f4674c801cf0a"}, "operators": []}}
+  ],
+  "groups": [
+    {"name": "tower_stones", "members": ["tower_plinth", "tower_wall", "tower_roof"]},
+    {"name": "tower_windows", "members": ["tower_windows_lit", "tower_windows_dark"]},
+    {"name": "tower", "members": ["tower_plinth", "tower_wall", "tower_roof", "tower_windows_lit", "tower_windows_dark", "tower_core"]}
+  ],
+  "looks": {
+    "slate_plinth": {"kind": "material.slate", "values": {"colour": [0.016, 0.023, 0.036], "roughness": [0.72], "wet_up": [0.35]}},
+    "slate_wall": {"kind": "material.slate", "values": {"colour": [0.024, 0.036, 0.058], "roughness": [0.78], "wet_up": [0.25]}},
+    "slate_roof": {"kind": "material.slate", "values": {"colour": [0.018, 0.028, 0.048], "roughness": [0.7], "wet_up": [0.4]}},
+    "core_dark_mortar": {"kind": "material.plain", "values": {"colour": [0.004, 0.005, 0.006], "roughness": [0.95]}},
+    "tower_pane": {"kind": "material.pane", "values": {"colour": [0.008, 0.009, 0.012], "roughness": [0.18], "glow": [0.0]}},
+    "window_dark": {"kind": "material.plain", "values": {"colour": [0.006, 0.008, 0.011], "roughness": [0.22]}},
+    "wet_rock": {"kind": "material.rock", "values": {"colour": [0.012, 0.014, 0.018], "roughness": [0.75], "wet_up": [0.45]}},
+    "black_water": {"kind": "material.water", "values": {"colour": [0.002, 0.003, 0.005], "roughness": [0.04], "ripple_scale": [0.35], "ripple_height": [0.015]}},
+    "key_light": {"kind": "light.key", "values": {"direction": [-0.665, 0.665, 0.342], "colour": [1.6, 2.0, 2.8]}},
+    "rim_light": {"kind": "light.rim", "values": {"direction": [0.72, 0.6, 0.35], "colour": [0.35, 0.42, 0.55]}},
+    "fill_light": {"kind": "light.fill", "values": {"colour": [0.015, 0.022, 0.035]}},
+    "lake_fog": {"kind": "air.fog", "values": {"base_z": [-13.0], "layer_height": [8.0], "density": [0.0045], "band_density": [0.0012], "colour": [0.02, 0.03, 0.048]}}
+  },
+  "tracks": {
+    "tower_pane.glow": [{"at": 0, "value": 0.0, "ease": "hold"}, {"at": "tower.hit", "value": 12.0}]
+  },
+  "shots": [
+    {"name": "main", "from": 0, "to": 5.0, "shutter": 0.5, "camera": [
+      {"at": 0.0, "ease": "spline", "pos": [-15.693838, -164.402126, 5.2], "target": [14.35, 4.0, 8.9], "vfov": 29.862834, "focus": 171.1011},
+      {"at": 0.166666667, "ease": "spline", "pos": [-14.048274, -164.292133, 5.260504], "target": [14.338235, 4.0, 8.926891], "vfov": 29.862834, "focus": 170.7088},
+      {"at": 0.333333333, "ease": "spline", "pos": [-12.407397, -164.166119, 5.321008], "target": [14.326471, 4.0, 8.953782], "vfov": 29.862834, "focus": 170.3166},
+      {"at": 0.5, "ease": "spline", "pos": [-10.771362, -164.024163, 5.381513], "target": [14.314706, 4.0, 8.980672], "vfov": 29.862834, "focus": 169.9246},
+      {"at": 0.666666667, "ease": "spline", "pos": [-9.140323, -163.866344, 5.442017], "target": [14.302941, 4.0, 9.007563], "vfov": 29.862834, "focus": 169.5329},
+      {"at": 0.833333333, "ease": "spline", "pos": [-7.514435, -163.692744, 5.502521], "target": [14.291176, 4.0, 9.034454], "vfov": 29.862834, "focus": 169.1414},
+      {"at": 1.0, "ease": "spline", "pos": [-5.893848, -163.503445, 5.563025], "target": [14.279412, 4.0, 9.061345], "vfov": 29.862834, "focus": 168.7501},
+      {"at": 1.166666667, "ease": "spline", "pos": [-4.278715, -163.298531, 5.623529], "target": [14.267647, 4.0, 9.088235], "vfov": 29.862834, "focus": 168.3591},
+      {"at": 1.333333333, "ease": "spline", "pos": [-2.669186, -163.078089, 5.684034], "target": [14.255882, 4.0, 9.115126], "vfov": 29.862834, "focus": 167.9682},
+      {"at": 1.5, "ease": "spline", "pos": [-1.065408, -162.842206, 5.744538], "target": [14.244118, 4.0, 9.142017], "vfov": 29.862834, "focus": 167.5776},
+      {"at": 1.666666667, "ease": "spline", "pos": [0.532469, -162.59097, 5.805042], "target": [14.232353, 4.0, 9.168908], "vfov": 29.862834, "focus": 167.1872},
+      {"at": 1.833333333, "ease": "spline", "pos": [2.1243, -162.324471, 5.865546], "target": [14.220588, 4.0, 9.195798], "vfov": 29.862834, "focus": 166.797},
+      {"at": 2.0, "ease": "spline", "pos": [3.709939, -162.0428, 5.92605], "target": [14.208824, 4.0, 9.222689], "vfov": 29.862834, "focus": 166.407},
+      {"at": 2.166666667, "ease": "spline", "pos": [5.289241, -161.746051, 5.986555], "target": [14.197059, 4.0, 9.24958], "vfov": 29.862834, "focus": 166.0173},
+      {"at": 2.333333333, "ease": "spline", "pos": [6.862064, -161.434318, 6.047059], "target": [14.185294, 4.0, 9.276471], "vfov": 29.862834, "focus": 165.6278},
+      {"at": 2.5, "ease": "spline", "pos": [8.428267, -161.107695, 6.107563], "target": [14.173529, 4.0, 9.303361], "vfov": 29.862834, "focus": 165.2385},
+      {"at": 2.666666667, "ease": "spline", "pos": [9.987707, -160.766281, 6.168067], "target": [14.161765, 4.0, 9.330252], "vfov": 29.862834, "focus": 164.8495},
+      {"at": 2.833333333, "ease": "spline", "pos": [11.540246, -160.410172, 6.228571], "target": [14.15, 4.0, 9.357143], "vfov": 29.862834, "focus": 164.4606},
+      {"at": 3.0, "ease": "spline", "pos": [13.085746, -160.039469, 6.289076], "target": [14.138235, 4.0, 9.384034], "vfov": 29.862834, "focus": 164.072},
+      {"at": 3.166666667, "ease": "spline", "pos": [14.62407, -159.654272, 6.34958], "target": [14.126471, 4.0, 9.410924], "vfov": 29.862834, "focus": 163.6837},
+      {"at": 3.333333333, "ease": "spline", "pos": [16.155082, -159.254684, 6.410084], "target": [14.114706, 4.0, 9.437815], "vfov": 29.862834, "focus": 163.2955},
+      {"at": 3.5, "ease": "spline", "pos": [17.678648, -158.840807, 6.470588], "target": [14.102941, 4.0, 9.464706], "vfov": 29.862834, "focus": 162.9076},
+      {"at": 3.666666667, "ease": "spline", "pos": [19.194635, -158.412747, 6.531092], "target": [14.091176, 4.0, 9.491597], "vfov": 29.862834, "focus": 162.5199},
+      {"at": 3.833333333, "ease": "spline", "pos": [20.702911, -157.970608, 6.591597], "target": [14.079412, 4.0, 9.518487], "vfov": 29.862834, "focus": 162.1324},
+      {"at": 4.0, "ease": "spline", "pos": [22.203346, -157.514499, 6.652101], "target": [14.067647, 4.0, 9.545378], "vfov": 29.862834, "focus": 161.7452},
+      {"at": 4.166666667, "ease": "spline", "pos": [23.695811, -157.044527, 6.712605], "target": [14.055882, 4.0, 9.572269], "vfov": 29.862834, "focus": 161.3581},
+      {"at": 4.333333333, "ease": "spline", "pos": [25.180178, -156.560801, 6.773109], "target": [14.044118, 4.0, 9.59916], "vfov": 29.862834, "focus": 160.9713},
+      {"at": 4.5, "ease": "spline", "pos": [26.65632, -156.063433, 6.833613], "target": [14.032353, 4.0, 9.62605], "vfov": 29.862834, "focus": 160.5848},
+      {"at": 4.666666667, "ease": "spline", "pos": [28.124114, -155.552534, 6.894118], "target": [14.020588, 4.0, 9.652941], "vfov": 29.862834, "focus": 160.1984},
+      {"at": 4.833333333, "ease": "spline", "pos": [29.583434, -155.028217, 6.954622], "target": [14.008824, 4.0, 9.679832], "vfov": 29.862834, "focus": 159.8123},
+      {"at": 4.958333333, "ease": "spline", "pos": [30.67229, -154.626242, 7.0], "target": [14.0, 4.0, 9.7], "vfov": 29.862834, "focus": 159.5229},
+      {"at": 5.0, "ease": "spline", "pos": [31.034162, -154.490595, 7.015126], "target": [13.997059, 4.0, 9.706724], "vfov": 29.862834, "focus": 159.4264}
+    ]}
+  ]
+}
