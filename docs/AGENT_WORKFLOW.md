@@ -1,6 +1,6 @@
 # How an agent makes a film with RENDOM
 
-You are an AI agent. You see numbers and still pictures, never the running film. This document is the way of work from the story to the final film. Read it and `docs/SCALE.md` as a whole before you start; together under 7000 words.
+You are an AI agent. You see numbers and still pictures, never the running film. This document is the way of work from the story to the final film. Read it and `docs/SCALE.md` as a whole before you start; together about 7500 words.
 
 **State on 24 December 2026.** The commands below are a specification; the CLI does not exist yet. A council of three models wrote it. What was tried in a small trial is marked **[tried]**, the rest is a design. Section 11 has the evidence, section 12 what the contracts need now.
 
@@ -82,6 +82,67 @@ There is no "near" or "somewhere": the solver computes, it does not search. So i
 **Time.** Where a time is wanted, write a strike name, with seconds added if needed (`"tower.hit+0.2"`), or plain seconds.
 
 **Why JSON and not a program.** You may produce the text with Python. But the file that counts is the text, because `set`, `undo`, dry run and summary need names to hold on to.
+
+### Where a film lives (design, added after the council, not tried)
+
+```text
+films/castle/
+  scene.json      the text you read and change: names, sizes, relations, parts, looks, light, shots
+  clock.json      lines, words, strikes; the only file with times
+  tables/         thousands of stones, one file for each object; made by a generator, never by hand
+  shaders/        looks and distance fields of this film
+  .scene.history/ revisions, written by the store
+  out/            pictures, never in git
+```
+
+(Until the tower proof is done, `films/tower/` still has a `time.json` with typed strikes. After it `clock.json` takes its place; it can hold fixed strikes too.)
+
+**Names** of objects and groups have no dots, because a dot leads to a key: `person.screen.x`.
+
+**Parts.** A thing used more than once stands once under `parts` in scene.json, so there is one file, one history and one undo:
+
+```json
+"parts": {"tower": {"with": {"windows": 30, "seed": 7}, "objects": [
+  {"name": "wall", "class": "tower", "size": ["self", "self", "self-7"], "look": "slate"},
+  {"name": "roof", "class": "tower", "size": ["self", "self", 7], "on": "wall", "look": "slate"}]}}
+```
+
+- An object uses it: `{"name": "west_tower", "class": "tower", "size": [10, 10, 41], "on": "rock", "part": "tower", "with": {"windows": 12}}`. Ten towers are ten short lines.
+- **Measures come from the object's `size` only** (`self`). `with` holds what `size` cannot say. Nothing stands in two places.
+- A change of the part changes all its uses, a parameter changes one. There are no parts inside parts.
+
+**Repeats.** `"repeat": {"count": 6, "along": "x", "gap": 4}`, or as a ring `{"count": 6, "around": "rock", "radius": 20}`. One entry; the name then stands for the whole, like a group.
+
+**Members** have a stroke in their name: `west_tower/roof`, `tower/3`. You can probe and find them, stand things beside them and point the camera at them. **You cannot change one alone.** Change the part or a parameter, or use `scene split`, which makes ordinary objects of them, once and for all, without changing the picture.
+
+**Tables.** No list of stones stands in scene.json, only the file and what made it:
+
+```json
+"table": {"file": "tables/tower_wall.3fa9c2e1.json", "made_by": {"script": "layout.py", "with": {"seed": 42}}}
+```
+
+- Places in a table count from the middle of the object, unturned. So its stones and their starting places come along when the object is moved, turned, copied or swapped.
+- The name of the file carries the digest of its content. Making a table anew writes a new file and a new revision; the old file stays. So undo finds the old stones.
+- If script, parameters or the object's size have changed, `scene check` says `table.stale` and names the command that makes the table anew. If the content does not fit the name, it says `table.changed`. The check itself runs nothing.
+
+**Arranging.** Besides `set`, `add`, `rm` and `scale` (section 7):
+
+| Command | Does |
+|---|---|
+| `rendom scene copy <name> <new> --set right_of=X gap=3` | a second one; its place in the same words as in the scene. Of a group everything inside is copied too, with the new name in front: `castle2_hall` |
+| `rendom scene repeat <name> --count 6 --along x --gap 4` or `--around <name> --radius 20` | writes `repeat` |
+| `rendom scene split <name>` | makes ordinary objects of the members of a part or a repeat |
+| `rendom scene move <name> --by 0 1.5 0` | moves by metres. If a relation holds the thing, its `gap` or `lift` changes and the relation stays. If there is no number to change (`align`, `inside`, `screen`, the middle of a neighbour): `place.held`, with the key |
+| `rendom scene swap <a> <b>` | the two exchange their places, and in the relations of all others the two names are exchanged. So the neighbours stay, apart from what differs in size |
+| `rendom scene rename <name> <new>` | with everything that refers to it. The old seed is written down, so the stones stay the same. Shader files that use the name are listed first |
+| `rendom scene lock <name>[.<key>] --why "owner approved"`, `scene unlock` | refuses every change of the thing, also when something below it would move it, and an undo that would change it. The reason stands in every refusal |
+| `rendom scene apply <file>` | one change per line, in the words of these commands; one revision, all or none |
+| `rendom scene find [--class tower] [--in-frame --at T] [--near X --within 5]` | names, not pictures |
+| `rendom pick --at T --screen 47 31` | what is at this point of the picture: object, stone, look, distance |
+| `rendom table make <name>` | makes the table of an object anew |
+| `rendom table clean` | shows how much room old tables take, and removes only those that no revision and no variant refers to. First with `--dry-run` |
+
+To speak about many things with one word, add a group with `scene add`. All commands that change something take `--dry-run` and `--expect-rev` and answer with what changed and what moved because of it. All changes of the scene can be undone; a table that `table clean` has removed can only be made anew.
 
 ## 4. Who gives way
 

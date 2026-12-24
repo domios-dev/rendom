@@ -2,13 +2,18 @@
 //!
 //! An operator is a named shader function with declared attributes; a graph of operators is
 //! plain data. Each operator of the engine also has a plain version on the processor, which
-//! the fast one is tested against. This crate needs no graphics card.
+//! the fast one is tested against. Only the feature `gpu` needs a graphics card: `card` puts a
+//! whole graph into one shader.
 
 pub mod arrival;
+#[cfg(feature = "gpu")]
+pub mod card;
 pub mod evaluate;
+pub mod motions;
+pub mod noise;
 pub mod operator;
 
-pub use evaluate::{landed_rows, pieces_at};
+pub use evaluate::{Motion, landed_rows, pieces_at, points_at};
 pub use operator::{Graph, Node, Operator, Value};
 
 /// The folder with the operators as Slang functions.
