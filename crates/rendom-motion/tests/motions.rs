@@ -306,6 +306,110 @@ fn landed_rows_are_right_for_every_motion_also_with_a_later_fall() {
 }
 
 #[test]
+fn a_moving_piece_is_never_among_the_landed() {
+    let few = |arrive: Vec<i32>| {
+        let rows = arrive.len();
+        pieces(rows).with("arrive", Column::I32(arrive))
+    };
+    // Row 1 flies until 200,000. Half the search would have jumped over it.
+    let unsorted = few(vec![0, 200_000, -100_000, -100_000]);
+    for text in [
+        r#"[{"name": "fly", "operator": "arrival", "set": {"land": 0, "flight": 1}}]"#,
+        r#"[{"name": "in", "operator": "grow", "set": {"land": 0, "flight": 1}}]"#,
+    ] {
+        let error = Motion::new(&unsorted, &graph(text), &strikes())
+            .err()
+            .unwrap();
+        assert_eq!(error.code, "attribute.order", "{text}");
+        let error = landed_rows(&unsorted, &graph(text), &strikes(), Tick(50_000)).unwrap_err();
+        assert_eq!(error.code, "attribute.order", "{text}");
+    }
+    // A swap at any time: who stays is landed for ever, who flies is not.
+    for (land, flight) in [
+        (0.5, 1.0),
+        (0.0, 600.0),
+        (-40_000.0, 600.0),
+        (40_000.0, 1.0),
+    ] {
+        let swap = graph(&format!(
+            r#"[{{"name": "s", "operator": "swap", "set": {{"land": {land}, "flight": {flight}}}}}]"#
+        ));
+        let table = few(vec![0; 6]);
+        let ids = table.u32s("id").unwrap().to_vec();
+        let nobody = with_swaps(table.clone(), &[]).unwrap();
+        let last = with_swaps(table, &[[ids[4], ids[5]]]).unwrap();
+        for tick in [
+            i64::from(i32::MIN),
+            -100_000,
+            0,
+            23_000,
+            i64::from(i32::MAX),
+        ] {
+            let landed = |table: &Table| landed_rows(table, &swap, &strikes(), Tick(tick)).unwrap();
+            assert_eq!(landed(&nobody), 6, "{land} {flight} {tick}");
+            assert_eq!(landed(&last), 4, "{land} {flight} {tick}");
+        }
+    }
+}
+
+#[test]
+fn the_size_tells_pieces_from_points_and_names_stay_apart_in_the_shader() {
+    // A film's own attribute may be called as one of points.
+    let table = pieces(4).with("rest_radius", Column::F32(vec![0.5; 4]));
+    let grow = graph(r#"[{"name": "in", "operator": "grow", "set": {"land": 1}}]"#);
+    assert_eq!(grow.check(&engine_operators(), &table), []);
+    assert_eq!(at(&table, &grow, 48_000)[0].at_rest, 1);
+
+    let port = |name: &str| format!(r#"{{"name": "{name}", "kind": "f32"}}"#);
+    let operator = |name: &str, reads: &[&str], parameters: &str| -> Operator {
+        let reads: Vec<_> = reads.iter().map(|name| port(name)).collect();
+        serde_json::from_str(&format!(
+            r#"{{"name": "{name}", "about": "", "file": "a.slang", "reads": [{}],
+                "writes": [{{"name": "place", "kind": "vec3"}}], "parameters": {{{parameters}}}}}"#,
+            reads.join(", ")
+        ))
+        .unwrap()
+    };
+    let twice = |operator: &Operator| {
+        let errors = operator.check();
+        errors
+            .iter()
+            .any(|error| error.code == "operator.name_twice")
+    };
+    // A dot becomes an underscore in shaders.
+    assert!(twice(&operator("a", &["a.b"], r#""a_b": "number""#)));
+    assert!(twice(&operator("a", &["a.b", "a_b"], "")));
+    assert!(!twice(&operator("a", &["a.b"], r#""a_c": "number""#)));
+    // The same between two operators of one film: their names, types and attributes.
+    let table = pieces(4)
+        .with("rest_radius", Column::F32(vec![0.5; 4]))
+        .with("wear.top", Column::F32(vec![0.0; 4]))
+        .with("wear_top", Column::F32(vec![0.0; 4]));
+    let codes = |a: &Operator, b: &Operator| -> Vec<String> {
+        let row = format!(
+            r#"[{{"name": "a", "operator": "{}"}}, {{"name": "b", "operator": "{}", "inputs": ["a"]}}]"#,
+            a.name, b.name
+        );
+        let errors = graph(&row).check(&[a.clone(), b.clone()], &table);
+        errors.into_iter().map(|error| error.code).collect()
+    };
+    let none = operator("push", &[], "");
+    assert_eq!(
+        codes(&none, &operator("pull", &["rest_radius"], "")),
+        [""; 0]
+    );
+    for (a, b) in [("tower.sway", "tower_sway"), ("a.bc", "a_bc")] {
+        let codes = codes(&operator(a, &[], ""), &operator(b, &[], ""));
+        assert_eq!(codes, ["operator.twice"], "{a} {b}");
+    }
+    let (a, b) = (
+        operator("push", &["wear.top"], ""),
+        operator("pull", &["wear_top"], ""),
+    );
+    assert_eq!(codes(&a, &b), ["operator.name_twice"]);
+}
+
+#[test]
 fn anchor_offset_and_full_size_stay_bit_for_bit() {
     let table = pieces(500);
     let before = table.pieces(object()).unwrap();

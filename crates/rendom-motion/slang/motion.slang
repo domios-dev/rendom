@@ -6,10 +6,12 @@ public static const float PI = 3.14159265;
 public static const float TICKS_PER_SECOND = 48000.0;
 
 // Progress of a flight that ends in `left` ticks: 0 at its start, 1 at its end. A power above 1
-// speeds up.
-public float wayGone(int left, int flight, float power)
+// speeds up. The distance between two ticks does not fit into 32 bits, but no more than `flight` counts.
+public float wayGone(int64_t left, int flight, float power)
 {
-    return pow(1.0 - min(float(left) / float(flight), 1.0), power);
+    // The outer min stays: on the card x / x may be a little above 1, and pow gives NaN below 0.
+    float share = min(float(int(min(left, int64_t(flight)))) / float(flight), 1.0);
+    return pow(1.0 - share, power);
 }
 
 public float3 straight(float3 a, float3 b, float t)
@@ -43,11 +45,14 @@ public float4 turnBetween(float4 a, float4 b, float t)
     return normalize(a * w.x + b * (w.y * s));
 }
 
-// Whole periods before a tick, rounded down.
-public int periods(int tick, int period)
+// Whole periods before a tick, rounded down. `rest`: the ticks since then, from 0 to period - 1.
+public int periods(int tick, int period, out int rest)
 {
     int whole = tick / period;
-    return whole * period > tick ? whole - 1 : whole;
+    rest = tick - whole * period;
+    if (rest >= 0) return whole;
+    rest += period;
+    return whole - 1;
 }
 
 float3 noiseCorner(uint which, int4 cell)

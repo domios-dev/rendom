@@ -41,7 +41,13 @@ fn refused(code: &str, message: String, next: &str) -> Error {
     Error::new(Failure::Refused, code, message, next)
 }
 
+/// Some Windows editors put a byte order mark in front of a text. It says nothing.
+fn without_mark(text: &str) -> &str {
+    text.trim_start_matches('\u{feff}')
+}
+
 pub(crate) fn read_table_file(file: &str, text: &str) -> Result<TableFile, Error> {
+    let text = without_mark(text);
     let table: TableFile = serde_json::from_str(text).map_err(|error| {
         let message = error.to_string();
         let code = match error.classify() {
@@ -91,6 +97,7 @@ pub(crate) fn load_scene(
     mut read_file: Option<&mut dyn FnMut(&str) -> Result<String, String>>,
     folder: Option<&Path>,
 ) -> Result<Scene, Error> {
+    let text = without_mark(text);
     let mut value: serde_json::Value = serde_json::from_str(text).map_err(|error| {
         refused(
             "scene.invalid_json",

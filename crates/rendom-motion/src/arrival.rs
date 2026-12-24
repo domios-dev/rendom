@@ -96,7 +96,7 @@ pub(crate) fn step<'a>(needs: &Needs<'a>) -> Result<Step<'a>, Error> {
         power: needs.number("power"),
     };
     let (places, spins) = (needs.vec3s("start_place")?, needs.vec3s("spin")?);
-    let (lifts, arrive) = (needs.f32s("lift")?, needs.i32s("arrive")?);
+    let (lifts, arrive) = (needs.f32s("lift")?, needs.arrive()?);
     let follows = needs.inputs > 0;
     let (land, flight) = (i64::from(with.land), i64::from(with.flight));
     Ok(Step::new(

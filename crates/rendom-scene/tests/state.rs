@@ -1,7 +1,7 @@
 //! The state at a time, on the shared fixture.
 
 use rendom_core::math::{dot, sub};
-use rendom_core::{FilmTime, Name, Tick};
+use rendom_core::{Error, FilmTime, Name, Strikes, Tick};
 use rendom_scene::{Build, FrameState, Scene, Seen, state_at};
 
 const FOLDER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/first");
@@ -301,4 +301,142 @@ fn an_object_may_be_for_the_camera_or_for_mirrors_only() {
         word(box_name, "never").unwrap_err().code,
         "scene.invalid_value"
     );
+}
+
+fn keys_whose_strikes_have_changed_places_are_an_error_and_no_value() {
+    let read = |tracks: &str, camera: &str| {
+        let text = text("scene.json")
+            .replace(r#"[{"at": 0, "value": 0, "ease": "hold"}, {"at": "box.hit", "value": 1}]"#, tracks)
+            .replace(r#"{"at": "cut", "pos": [0.5"#, &format!(r#"{{"at": {camera}, "pos": [0.5"#));
+        Scene::read("scene.json", &text).unwrap()
+    };
+    let strikes = |a, b| {
+        let (_, time) = fixture();
+        let mut strikes = time.strikes;
+        strikes.0.insert(Name::new("s.a").unwrap(), Tick(a));
+        strikes.0.insert(Name::new("s.b").unwrap(), Tick(b));
+        strikes
+    };
+    let keys = r#"[{"at": "s.a", "value": 10}, {"at": "s.b", "value": 20}]"#;
+    let good = r#"[{"at": 0, "value": 10}]"#;
+    let track = read(keys, "\"cut\"");
+    let value = |strikes: &Strikes| state_at(&track, strikes, Tick(75_000)).map(|state| state.values);
+    let middle = value(&strikes(50_000, 100_000)).unwrap();
+    assert_eq!(middle.values().next(), Some(&15.0));
+    // The voice was spoken anew: now s.b comes first, or both at once.
+    for (a, b) in [(100_000, 50_000), (60_000, 60_000)] {
+        let error = value(&strikes(a, b)).unwrap_err();
+        assert_eq!(error.code, "scene.key_order");
+        assert!(error.message.contains("window_light"), "{error}");
+        let camera = read(good, "\"s.b-3\"");
+        let error = state_at(&camera, &strikes(0, 100_000), Tick(0)).unwrap_err();
+        assert_eq!(error.code, "scene.key_order");
+        assert!(error.message.contains("near"), "{error}");
+    }
+}
+
+#[test]
+fn a_camera_that_passes_its_target_between_two_keys_is_an_error() {
+    let (mut scene, time) = fixture();
+    // Both keys are good. Half way the camera stands in its target.
+    scene.shots[0].camera[0].camera.pos = [0.0, -9.0, 1.2];
+    scene.shots[0].camera[1].camera.pos = [0.0, 9.0, 1.2];
+    assert_eq!(scene.check(), []);
+    let cut = time.strikes.0[&Name::new("cut").unwrap()].0;
+    assert!(state_at(&scene, &time.strikes, Tick(0)).is_ok());
+    let error = state_at(&scene, &time.strikes, Tick(cut / 2)).unwrap_err();
+    assert_eq!(error.code, "scene.bad_camera");
+}
+
+#[test]
+fn everything_invalid_is_found_in_one_run() {
+    let (mut scene, _) = fixture();
+    let name = |text: &str| Name::new(text).unwrap();
+    let mut dust: rendom_scene::Object = serde_json::from_str(
+        r#"{"name": "dust", "class": "dust", "size": [1, 1, 1], "at": [0, 0, 0], "look": "grey_stone",
+            "build": {"kind": "points", "table": {"id": {"u32": [1]}, "rest_place": {"vec3": [[0, 0, 0]]},
+             "rest_radius": {"f32": [-0.1]}}}}"#,
+    )
+    .unwrap();
+    scene.objects.push(dust.clone());
+    dust.name = name("smoke");
+    if let Build::Points { table, .. } = &mut dust.build {
+        *table = std::mem::take(table).with("rest_radius", rendom_core::Column::F32(vec![0.0]));
+    }
+    scene.objects.push(dust);
+    let wall = scene.objects.iter_mut().find(|o| o.name.as_str() == "wall");
+    let Build::Pieces { table, .. } = &mut wall.unwrap().build else {
+        unreachable!()
+    };
+    let turns = vec![[1.0, 0.0, 0.0, 1.0]; 4];
+    *table = std::mem::take(table).with("rest_turn", rendom_core::Column::Turn(turns));
+    scene.objects[0].size = [0.0, 1.0, 1.0];
+    scene.objects[1].size = [1.0, -1.0, 1.0];
+    scene.objects[2].size = [1.0, 1.0, f32::NAN];
+    let ring = |own: &str, member: &str| rendom_scene::Group {
+        name: name(own),
+        members: vec![name(member)],
+        scale: None,
+    };
+    scene.groups.extend([ring("a", "b"), ring("b", "a"), ring("c", "c")]);
+    scene.tracks.values_mut().next().unwrap().keys.clear();
+    scene.shots[0].shutter = -0.5;
+    scene.shots[1].shutter = 1.5;
+    let key = scene.shots[0].camera[0].clone();
+    type Change = fn(&mut rendom_core::Camera);
+    let changes: [Change; 7] = [
+        |camera| camera.pos = camera.target,
+        |camera| camera.pos = [camera.target[0], camera.target[1], 9.0],
+        |camera| camera.vfov = 0.0,
+        |camera| camera.vfov = 180.0,
+        |camera| camera.vfov = f32::NAN,
+        |camera| camera.focus = 0.0,
+        |camera| camera.aperture = -1.0,
+    ];
+    let cameras = changes.map(|change| {
+        let mut key = key.clone();
+        change(&mut key.camera);
+        key
+    });
+    scene.shots[0].camera = cameras.to_vec();
+    let mut found = std::collections::BTreeMap::new();
+    for error in scene.check() {
+        assert!(!error.next.is_empty());
+        *found.entry(error.code).or_insert(0) += 1;
+    }
+    let found: Vec<(&str, i32)> = found.iter().map(|(code, n)| (code.as_str(), *n)).collect();
+    assert_eq!(
+        found,
+        [
+            ("attribute.no_size", 2),
+            ("attribute.no_turn", 1),
+            // The solid with the size that is no number, as a table of one piece.
+            ("attribute.not_a_number", 1),
+            ("scene.bad_camera", 7),
+            ("scene.bad_shutter", 2),
+            ("scene.bad_size", 3),
+            ("scene.group_cycle", 3),
+            ("scene.no_keys", 1),
+        ]
+    );
+}
+
+#[test]
+fn a_mark_in_front_of_scene_or_table_does_no_harm() {
+    let marked = |text: &str| format!("\u{feff}{text}");
+    let (scene, _) = fixture();
+    assert_eq!(Scene::read("scene.json", &marked(&text("scene.json"))).unwrap(), scene);
+    // Lines are counted as before.
+    let broken = marked(&text("scene.json").replace("\"class\": \"stage\"", "\"klass\": 1"));
+    let place = Scene::read("scene.json", &broken).unwrap_err().place;
+    assert_eq!(place.unwrap().line, 4);
+
+    let table = r#"{"schema": "rendom.table/1", "maker": {"script": "a.py", "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
+        "columns": {"id": {"u32": [1]}, "rest_place": {"vec3": [[0, 0, 0]]}, "full_size": {"vec3": [[1, 1, 1]]}}}"#;
+    let mut value: serde_json::Value = serde_json::from_str(&text("scene.json")).unwrap();
+    value["objects"][4]["build"] = serde_json::json!({"kind": "pieces", "table": {"file": "wall.json"}});
+    let load = |table: String| -> Result<Scene, Error> {
+        Scene::load("scene.json", &value.to_string(), |_| Ok(table.clone()))
+    };
+    assert_eq!(load(marked(table)).unwrap(), load(table.into()).unwrap());
 }
