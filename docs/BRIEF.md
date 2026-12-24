@@ -144,3 +144,17 @@ Animo's explanation: the castle film is built on Rendom and is its real test. Th
 
 The look recipe we aim at: C:/Developer/domios-promo/film/hogwarts/LOOK.md, first stills in mock/look/.
 A council of the team (different models, several rounds) settles this; the result goes into docs/AGENT_WORKFLOW.md. The tower proof stays first in time; these points shape the contracts now and come alive with the CLI crate.
+
+## Addition of 24 December 2026: material patterns never stretch or swim
+
+The owner's words: "аккуратно не тяни там по uv".
+
+Animo's explanation, a rule for the contracts:
+- No dependence on UV unwrapping. Patterns are solid 3D patterns in real metres.
+- Every piece has its own rest space and its own offset, stored with the piece. The grain has the same size on every block whatever its shape, and stays fixed to the block while it flies, turns, breaks or is scaled in.
+- Scaling a piece must not scale its grain.
+- Image textures only through projection from three sides, in metres.
+- For broken pieces the pattern continues through the cut.
+- Tests: one block at rest and in flight has the same pattern; a long and a short block have the same grain size.
+
+Also fixed: the owner approved light and stone of the look stills in general.
