@@ -14,7 +14,7 @@ rendom-image:
 rendom-jobs:
 rendom-store:
 rendom-shader:
-rendom-shading:
+rendom-shading: rendom-core
 rendom-gpu: rendom-shader
 rendom-graph: rendom-gpu rendom-shader
 rendom-output: rendom-image
