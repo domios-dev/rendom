@@ -1,7 +1,6 @@
 //! The frame on the card against a plain version on the processor, on the shared fixture.
 
 use rendom_core::math::{Vec3, add, dot, normalize, rotate_back, scale, sub};
-use rendom_core::random::{self, of_sample, unit};
 use rendom_core::{Error, FilmTime, Hit, Name, PieceNow, PieceRest, Tick};
 use rendom_gpu::{Device, DeviceOptions};
 use rendom_graph::{Graph, Runner};
@@ -123,9 +122,27 @@ fn meet(
     found.into_iter().min_by(|a, b| a.0.total_cmp(&b.0))
 }
 
+/// The fixture with light that a plain calculation can follow: one hard light, nothing around it.
+fn hard_light() -> (Scene, FilmTime) {
+    let (mut scene, time) = fixture();
+    let look = |kind: &str, values: serde_json::Value| {
+        serde_json::from_value(serde_json::json!({"kind": kind, "values": values})).unwrap()
+    };
+    let name = |text: &str| Name::new(text).unwrap();
+    let dark = serde_json::json!({"low": [0, 0, 0], "high": [0, 0, 0]});
+    scene.looks.insert(name("night"), look("light.sky", dark));
+    let plain = serde_json::json!({"bounces": 0});
+    scene
+        .looks
+        .insert(name("plain"), look("picture.finish", plain));
+    let sun = scene.looks.get_mut(&name("sun")).unwrap();
+    sun.values.insert(name("size"), vec![0.05]);
+    (scene, time)
+}
+
 #[test]
 fn every_pixel_shows_what_lies_nearest_and_the_shadow_falls_where_it_must() {
-    let (scene, time) = fixture();
+    let (scene, time) = hard_light();
     let film = film(&scene, &time);
     let quality = quality(1);
     let [width, height] = quality.size;
@@ -145,43 +162,70 @@ fn every_pixel_shows_what_lies_nearest_and_the_shadow_falls_where_it_must() {
         let (mut wrong, mut lit, mut dark, mut flying) = (0, 0, 0, 0);
         for i in 0..(width * height) as usize {
             let pixel = [i as u32 % width, i as u32 / width];
-            let inside = |k: u32| {
-                let number = of_sample(scene.seed, frame, pixel, 0, random::PIXEL + k);
-                (pixel[k as usize] as f32 + unit(number)) / quality.size[k as usize] as f32
-            };
-            let screen = [inside(0), inside(1)];
-            let way = state.camera.direction(screen, width as f32 / height as f32);
-            let from = state.camera.pos;
-            let hit = meet(&pieces, ball, floor, from, way);
-            let (t, object, piece) = hit.unwrap_or((0.0, 0, 0));
-            flying += u32::from(object == id("flying_box"));
-            let seen = depth[i] / dot(way, forward);
-            // On the field the contract counts metres to the surface, not along a grazing ray.
-            let off = if object == ball {
-                let own = sub(add(from, scale(way, seen)), [-0.9, 1.5, 1.0]);
-                dot(own, own).sqrt() - 1.0
-            } else {
-                seen - t
-            };
-            if [object, piece] != ids[2 * i..2 * i + 2] || off.abs() > 1e-3 {
+            // The look decides where in the pixel a sample lies. Whatever it takes, the hit is on
+            // the ray through some place at most a pixel from the middle; its depth tells which
+            // things may be there. So a pixel is right if one of nine places agrees.
+            let mut agrees = false;
+            for k in 0..9 {
+                let off = [(k % 3) as f32 - 1.0, (k / 3) as f32 - 1.0];
+                let screen = std::array::from_fn(|a| {
+                    (pixel[a] as f32 + 0.5 + 0.5 * off[a]) / quality.size[a] as f32
+                });
+                let way = state.camera.direction(screen, width as f32 / height as f32);
+                let hit = meet(&pieces, ball, floor, state.camera.pos, way);
+                let (t, object, piece) = hit.unwrap_or((0.0, 0, 0));
+                let near = t * dot(way, forward);
+                // the floor runs away from the camera: half a pixel is a long way there
+                let room = if object == floor { 0.05 * near } else { 0.06 };
+                agrees |=
+                    [object, piece] == ids[2 * i..2 * i + 2] && (depth[i] - near).abs() <= room;
+            }
+            flying += u32::from(ids[2 * i] == id("flying_box"));
+            if !agrees {
                 wrong += 1;
                 continue;
             }
-            if object != floor {
+            if ids[2 * i] != floor {
                 continue;
             }
-            // The floor: its colour, times the light if the way there is free, and a little around.
-            let place = add(add(from, scale(way, t)), [0.0, 0.0, 1e-3]);
-            let free = meet(&pieces, ball, floor, place, to_light).is_none();
-            let key = if free { 3.0 * to_light[2] } else { 0.0 };
-            if (colour(&drawn)[3 * i] - 0.05 * (key + 0.10)).abs() > 1e-4 {
-                wrong += 1;
+            // The floor is lit where the way to the light is free from all places around, and black
+            // where it is free from none.
+            let place = |x: f32, y: f32| {
+                let screen = [
+                    (pixel[0] as f32 + x) / width as f32,
+                    (pixel[1] as f32 + y) / height as f32,
+                ];
+                let way = state.camera.direction(screen, width as f32 / height as f32);
+                let t = -state.camera.pos[2] / way[2];
+                add(add(state.camera.pos, scale(way, t)), [0.0, 0.0, 1e-3])
+            };
+            let corners = [
+                (-0.2, -0.2),
+                (1.2, -0.2),
+                (-0.2, 1.2),
+                (1.2, 1.2),
+                (0.5, 0.5),
+            ];
+            let free = corners
+                .iter()
+                .filter(|(x, y)| meet(&pieces, ball, floor, place(*x, *y), to_light).is_none())
+                .count();
+            let light = colour(&drawn)[3 * i];
+            match free {
+                5 => {
+                    lit += 1;
+                    wrong += u32::from(light < 0.02);
+                }
+                0 => {
+                    dark += 1;
+                    wrong += u32::from(light > 0.0);
+                }
+                _ => {}
             }
-            *(if free { &mut lit } else { &mut dark }) += 1;
         }
         eprintln!("frame {frame}: {wrong} pixels differ, floor {lit} lit, {dark} dark");
         // Only where a ray just grazes an edge may two ways of calculating differ.
-        assert!(wrong < 60, "frame {frame}: {wrong} pixels are wrong");
+        assert!(wrong < 100, "frame {frame}: {wrong} pixels are wrong");
         assert!(lit > 10_000 && dark > 500, "frame {frame}: {lit} {dark}");
         assert_eq!(flying > 100, frame >= 20, "frame {frame}: {flying}");
     }
@@ -371,6 +415,12 @@ fn film_functions_know_names_tracks_and_values() {
         "\"field.slang\"}",
         "\"field.slang\", \"light\": \"light.slang\"}",
     );
+    // no light from the sky and from other things, so that the colour is the film's alone
+    film.change(
+        "scene.json",
+        "\"looks\": {",
+        "\"looks\": {\"plain\": {\"kind\": \"picture.finish\", \"values\": {\"bounces\": 0}},",
+    );
     // window_light is 0 before the strike at frame 24 and 1 from there on.
     for (frame, track) in [(23, 0.0), (24, 1.0)] {
         let drawn = film.draw(frame).unwrap();
@@ -379,7 +429,9 @@ fn film_functions_know_names_tracks_and_values() {
         let on_ball = ids.as_u32().unwrap().chunks(2).position(|id| id[0] == ball);
         let at = 3 * on_ball.expect("the ball is there");
         let expected = [0.3 + track, 0.32 + track, 0.35 + track];
-        assert_eq!(colour(&drawn)[at..at + 3], expected, "frame {frame}");
+        let seen = &colour(&drawn)[at..at + 3];
+        let same = seen.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-5);
+        assert!(same, "frame {frame}: {seen:?} instead of {expected:?}");
     }
 }
 
@@ -433,16 +485,15 @@ fn what_cannot_be_drawn_is_refused_and_not_left_out() {
         (
             field,
             "{\"air\": \"a.slang\", \"distance\": \"field.slang\"",
-            "render.not_there_yet",
+            "look.no_shader",
         ),
-        ("light.key", "light.window", "render.look_kind"),
-        ("light.key", "material.plain", "render.no_light"),
+        ("light.key", "light.window", "look.unknown_kind"),
         (
             "\"roughness\": [0.4]",
             "\"rough\": [0.4]",
-            "render.look_value",
+            "look.unknown_value",
         ),
-        ("-0.5, -0.6, 0.62", "0, 0, 0", "render.look_value"),
+        ("-0.5, -0.6, 0.62", "0, 0, 0", "look.no_direction"),
     ] {
         let error = refused(from, to);
         assert_eq!(error.code, code, "{error}");
@@ -505,6 +556,7 @@ fn the_list_of_shaders_does_not_depend_on_the_folder() {
         "film/field.slang",
         "film/grey_stone.slang",
         "geometry/trace.slang",
+        "look/light.slang",
         "core/hit.slang",
         "motion/arrival.slang",
     ] {

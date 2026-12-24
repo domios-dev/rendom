@@ -40,7 +40,7 @@ struct LookFrame
 ConstantBuffer<LookFrame> frame;
 
 // Which look an object has. Sorted by object.
-struct Named { uint object; uint family; uint slot; uint unused; };
+struct Named { uint object; uint family; uint slot; float snow; };
 static const uint PLAIN = 0, STONE = 1, WATER = 2, PANE = 3, METAL = 4;       // from 5 on: looks of the film
 
 // A surface between the passes.

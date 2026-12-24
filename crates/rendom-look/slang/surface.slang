@@ -60,6 +60,30 @@ Shown shown_of(Skin k, float3 tint, float metal)
     return s;
 }
 
+// Snow on what looks up. It lies on the piece as the piece lies now, so it is made for things that stand still.
+void snow_over(inout Shown s, Hit h, float amount, float pixel)
+{
+    if (amount <= 0.0) return;
+    // thick and thin places, in the world, so that drifts run on from stone to stone
+    Relief drift = bumps(h.place, 0.9, 0.55, 0.0, 5, pixel, 951);
+    float line = lerp(1.25, 0.16, amount), up = h.normal.z + 0.30 * drift.height;
+    // an upright wall stays bare however much falls
+    float lies = smoothstep(line - 0.07, line + 0.07, up) * smoothstep(0.03, 0.16, h.normal.z);
+    if (lies <= 0.0) return;
+    Relief fine = bumps(h.place, 0.05, 0.6, 0.0, 4, pixel, 961);
+    float3 n = h.normal;
+    float3 slope = drift.slope * 0.04 + fine.slope * 0.0018;
+    // it fills the relief and rounds what is under it
+    n = normalize(n + float3(0, 0, 0.35) - (slope - n * dot(n, slope)));
+    s.surface.colour = lerp(s.surface.colour, float3(0.70, 0.78, 0.88) * (1.0 + 0.06 * fine.height), lies);
+    s.surface.normal = normalize(lerp(s.surface.normal, n, lies));
+    s.surface.roughness = lerp(s.surface.roughness, 0.92, lies);
+    s.surface.metal *= 1.0 - lies;
+    s.surface.mirror = lerp(s.surface.mirror, 0.02, lies);
+    s.surface.chalk = lerp(s.surface.chalk, 0.8, lies);
+    s.surface.glow *= 1.0 - lies;
+}
+
 // The one place where paint that belongs to a piece can later lie over its material: colour, roughness and glow from
 // `h.object`, `h.piece` and `h.pattern_point`, with the size of a pixel there. Paint may contain light: that goes into
 // `glow`. Nothing is painted yet.
@@ -120,6 +144,9 @@ void main(uint3 id : SV_DispatchThreadID)
 #else
     s.surface = film_surface(h, flat_pixel, frame.moment);
     s.is_lamp = 0;
+#endif
+#if FAMILY == 0 || FAMILY == 1 || FAMILY == 4
+    snow_over(s, h, n.snow, pixel);
 #endif
     paint_over(s, h, pixel);
     s.surface.normal = face_eye(s.surface.normal, view);

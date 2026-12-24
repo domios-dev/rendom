@@ -125,7 +125,7 @@ struct Named {
     object: u32,
     family: u32,
     slot: u32,
-    unused: u32,
+    snow: f32,
 }
 
 /// A lamp before its brightness is known: `LampAt` in slang/lamps.slang.
@@ -466,6 +466,7 @@ impl<'a> Look<'a> {
         let (mut spots, mut plains, mut stones) = (vec![], vec![], vec![]);
         let (mut waters, mut pane_values, mut metals, mut casts) = (vec![], vec![], vec![], vec![]);
         let mut slots: BTreeMap<&Name, u32> = BTreeMap::new();
+        let mut snow: BTreeMap<&Name, f32> = BTreeMap::new();
         let mut places = Vec::new();
         let mut lights = 2;
         for (name, block) in &blocks {
@@ -476,6 +477,15 @@ impl<'a> Look<'a> {
                     $list.push($value);
                 }};
             }
+            let own_snow = match scene.looks[*name].kind.as_str() {
+                "material.slate" => own.slate.snow,
+                "material.honey" => own.honey.snow,
+                "material.rock" => own.rock.snow,
+                "material.metal" => own.metal.snow,
+                "material.plain" => own.plain.snow,
+                _ => 0.0,
+            };
+            snow.insert(*name, own_snow);
             match scene.looks[*name].kind.as_str() {
                 "material.slate" => slot!(stones, shading.slate),
                 "material.honey" => slot!(stones, shading.honey),
@@ -570,7 +580,7 @@ impl<'a> Look<'a> {
                     object: o.id().0,
                     family: self.families.get(&o.look)?.number(),
                     slot: slots.get(&o.look).copied().unwrap_or(0),
-                    unused: 0,
+                    snow: snow.get(&o.look).copied().unwrap_or(0.0),
                 })
             })
             .collect();
