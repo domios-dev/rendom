@@ -15,6 +15,8 @@ RWStructuredBuffer<Ray> rays;
 RWStructuredBuffer<Path> paths;
 RWStructuredBuffer<float3> light;
 RWStructuredBuffer<float> share;
+RWStructuredBuffer<float3> bounced;     // the part of `light` that soften.slang may smooth
+RWStructuredBuffer<float4> dull;        // colour of the first face; w: share of the path that went on from it as from a matte one
 
 float3 leaves(Hit h, Shown s, Skin k, float3 view, float lit, float3 way, uint index, float3 colour)
 {
@@ -73,7 +75,9 @@ void main(uint3 id : SV_DispatchThreadID)
         }
         // dull faces also get the light from everywhere, where nothing stands before it
         if (path.last > 0.0) c += (path.carry - path.shine) * st.sky.fill * lerp(1.0, 0.5 + 0.5 * ray.way.z, st.sky.fill_up);
-        light[at] += no_dot(c, st.sampling.dots);
+        c = no_dot(c, st.sampling.dots);
+        light[at] += c;
+        bounced[at] += c * dull[at].w;
         return;
     }
 
@@ -130,7 +134,10 @@ void main(uint3 id : SV_DispatchThreadID)
 #endif
         sum += path.carry * max(all, 0.0);
     }
-    light[at] += no_dot(sum, st.sampling.dots);
+    sum = no_dot(sum, st.sampling.dots);
+    light[at] += sum;
+    bounced[at] += sum * dull[at].w;
+    if (frame.bounce == 0) dull[at] = float4(k.colour + 0.002, 0.0);
     if (frame.bounce == 0) share[at] = saturate(arrives / frame.strongest);
     if (frame.bounce >= frame.bounces) return;
 
@@ -138,10 +145,11 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 way = chosen_way(k, view, fate.x, even_here(id.xy, PAIR_NEXT));
     float chance = chance_of(k, way, view);
     if (chance <= 0.0) return;
-    float3 all = surface_light(k, way, view) / (PI * chance);
+    float3 whole = surface_light(k, way, view), all = whole / (PI * chance);
     Skin only = k;
     only.colour = float3(0.0);
-    float3 shine = surface_light(only, way, view) * ((1.0 - from_here(k.roughness)) / (PI * chance));
+    float3 mirror = surface_light(only, way, view), shine = mirror * ((1.0 - from_here(k.roughness)) / (PI * chance));
+    if (frame.bounce == 0 && k.roughness > 0.3) dull[at].w = saturate(1.0 - brightness(mirror) / max(brightness(whole), 1e-9));
     Path next = { path.carry * all, chance, path.carry * shine, max(path.soft, k.roughness) };
     // a ripple can throw light below the level of the water; it comes up again
     float under = dot(way, h.normal);

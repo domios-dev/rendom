@@ -74,6 +74,8 @@ pub struct Seen {
     pub hits: BufferId,
     /// What the fog did before these hits; only when the film has a last pass of its own.
     pub(crate) fog: Option<BufferId>,
+    bounced: BufferId,
+    dull: BufferId,
 }
 
 /// The finished frame.
@@ -97,6 +99,10 @@ pub struct Sums {
     share: BufferId,
     moments: BufferId,
     resting: BufferId,
+    bounced: BufferId,
+    tint: BufferId,
+    place: BufferId,
+    normal: BufferId,
 }
 
 impl Sums {
@@ -110,6 +116,10 @@ impl Sums {
             share: g.temp_buffer("sum of shares", 4 * pixels),
             moments: g.temp_buffer("moments", 8 * pixels),
             resting,
+            bounced: g.temp_buffer("sum of dull light", 12 * pixels),
+            tint: g.temp_buffer("sum of colours", 16 * pixels),
+            place: g.temp_buffer("sum of places", 12 * pixels),
+            normal: g.temp_buffer("sum of normals", 12 * pixels),
         }
     }
 }
@@ -200,6 +210,25 @@ struct Resting {
     noise: f32,
 }
 
+/// `Add` in slang/add.slang.
+#[repr(C)]
+#[derive(Clone, Copy, NoUninit)]
+struct Adding {
+    size: [u32; 2],
+    sample: u32,
+    softened: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, NoUninit)]
+struct Soften {
+    size: [u32; 2],
+    far: u32,
+    pixel: f32,
+    eye: Vec3,
+    share: f32,
+}
+
 /// Pixels along a side of a tile, as in slang/tiles.slang.
 const TILE: u32 = 8;
 
@@ -274,6 +303,9 @@ struct OurKernels {
     divide: Kernel,
     noise: Kernel,
     rest: Kernel,
+    soften_start: Kernel,
+    soften_step: Kernel,
+    soften_end: Kernel,
     small: Kernel,
     blur: Kernel,
     last: Kernel,
@@ -461,6 +493,11 @@ impl<'a> Look<'a> {
         let air = with("air", "film_air.slang", "FILM_AIR", &films.air)?;
         let light = with("light", "film_light.slang", "FILM_LIGHT", &films.light)?;
         let mut add = |s: ShaderSource| compile(&s);
+        let soften = |part: &str| {
+            ["START", "STEP", "END"]
+                .into_iter()
+                .fold(source("soften"), |s, p| s.define(p, u32::from(p == part)))
+        };
         let finish = |part: &str| {
             let mut s = source("finish");
             for p in ["DIVIDE", "SMALL", "BLUR", "LAST"] {
@@ -482,6 +519,9 @@ impl<'a> Look<'a> {
             add: add(source("add"))?,
             noise: add(source("rest").define("TILE", 1))?,
             rest: add(source("rest").define("TILE", 0))?,
+            soften_start: add(soften("START"))?,
+            soften_step: add(soften("STEP"))?,
+            soften_end: add(soften("END"))?,
             divide: add(finish("DIVIDE"))?,
             small: add(finish("SMALL"))?,
             blur: add(finish("BLUR"))?,
@@ -794,6 +834,8 @@ impl<'a> Look<'a> {
         let paths = per_pixel(g, "paths", PATH);
         let light = per_pixel(g, "light", 12);
         let share = per_pixel(g, "share", 4);
+        let bounced = per_pixel(g, "dull light", 12);
+        let dull = per_pixel(g, "dull faces", 16);
         Bind::new(g, "camera", &self.ours.camera)
             .constants("frame", &frame)
             .read("resting", sums.resting)
@@ -801,6 +843,8 @@ impl<'a> Look<'a> {
             .write("paths", paths)
             .write("light", light)
             .write("share", share)
+            .write("bounced", bounced)
+            .write("dull", dull)
             .threads(m.size);
 
         let (mut first, mut fog) = (None, None);
@@ -866,6 +910,8 @@ impl<'a> Look<'a> {
                     .read("film_values", v.film_all)
                     .update("paths", paths)
                     .update("light", light)
+                    .update("bounced", bounced)
+                    .read("dull", dull)
                     .threads(m.size);
             }
             if let (0, Some(kernel)) = (bounce, &self.ours.fog) {
@@ -893,11 +939,15 @@ impl<'a> Look<'a> {
                 .update("paths", paths)
                 .update("light", light)
                 .update("share", share)
+                .update("bounced", bounced)
+                .update("dull", dull)
                 .threads(m.size);
         }
         Ok(Seen {
             light,
             share,
+            bounced,
+            dull,
             hits: first.expect("the camera's rays are always traced"),
             fog,
         })
@@ -914,14 +964,28 @@ impl<'a> Look<'a> {
             return Ok((shading.post, Own::default().finish));
         };
         let block = kinds::block(name, look, &state.values)?;
-        Ok((block.shading.post, block.own.finish))
+        let mut sampling = block.own.finish;
+        if self.film.scene.film.picture.is_some() {
+            // a last pass of the film counts the things in each pixel and wants every sample as it is
+            (sampling.noise, sampling.soften) = (0.0, 0.0);
+        }
+        Ok((block.shading.post, sampling))
     }
 
     /// Adds a sample to the sums of the frame. Samples in the order 0, 1, 2 ... After 8, 12, 16, 24, 32 ... of them the
     /// calm parts of the picture go to rest: they take no more samples, and add their mean instead.
     pub fn add(&self, g: &mut Graph, seen: &Seen, sums: Sums, m: &Moment) -> Result<(), Error> {
+        let (post, sampling) = self.finish_values(m.state)?;
+        let add = Adding {
+            size: m.size,
+            sample: m.sample,
+            softened: 0.7 * sampling.soften,
+        };
         let pass = Bind::new(g, "add", &self.ours.add)
-            .constants("add", &[m.size[0], m.size[1], m.sample])
+            .constants("add", &add)
+            .read("bounced", seen.bounced)
+            .read("dull", seen.dull)
+            .read("hits", seen.hits)
             .read("light", seen.light)
             .read("share", seen.share)
             .read("resting", sums.resting);
@@ -929,10 +993,18 @@ impl<'a> Look<'a> {
             pass.write("sum", sums.light)
                 .write("share_sum", sums.share)
                 .write("moments", sums.moments)
+                .write("bounced_sum", sums.bounced)
+                .write("tint", sums.tint)
+                .write("place_sum", sums.place)
+                .write("normal_sum", sums.normal)
         } else {
             pass.update("sum", sums.light)
                 .update("share_sum", sums.share)
                 .update("moments", sums.moments)
+                .update("bounced_sum", sums.bounced)
+                .update("tint", sums.tint)
+                .update("place_sum", sums.place)
+                .update("normal_sum", sums.normal)
         }
         .threads(m.size);
         let samples = m.sample + 1;
@@ -942,7 +1014,6 @@ impl<'a> Look<'a> {
         {
             return Ok(());
         }
-        let (post, sampling) = self.finish_values(m.state)?;
         if sampling.noise <= 0.0 {
             return Ok(());
         }
@@ -970,6 +1041,45 @@ impl<'a> Look<'a> {
         Ok(())
     }
 
+    /// Smooths the light that dull faces get from all around: see slang/soften.slang.
+    fn soften(&self, g: &mut Graph, sums: Sums, state: &FrameState, size: [u32; 2], share: f32) {
+        let mut soften = Soften {
+            size,
+            far: 1,
+            pixel: state.camera.pixel_size(1.0, size[1]),
+            eye: state.camera.pos,
+            share,
+        };
+        let pixels = u64::from(size[0] * size[1]);
+        let mut from = g.temp_buffer("dull light", 16 * pixels);
+        Bind::new(g, "soften", &self.ours.soften_start)
+            .constants("soften", &soften)
+            .read("bounced", sums.bounced)
+            .read("tint", sums.tint)
+            .write("result", from)
+            .threads(size);
+        for far in [1, 2, 4] {
+            soften.far = far;
+            let to = g.temp_buffer("dull light", 16 * pixels);
+            Bind::new(g, "soften", &self.ours.soften_step)
+                .constants("soften", &soften)
+                .read("tint", sums.tint)
+                .read("place_sum", sums.place)
+                .read("normal_sum", sums.normal)
+                .read("from", from)
+                .write("result", to)
+                .threads(size);
+            from = to;
+        }
+        Bind::new(g, "soften", &self.ours.soften_end)
+            .constants("soften", &soften)
+            .read("bounced", sums.bounced)
+            .read("tint", sums.tint)
+            .read("from", from)
+            .update("sum", sums.light)
+            .threads(size);
+    }
+
     /// From the sum of `samples` samples to the picture. `state` is that at the frame's own tick.
     #[allow(clippy::too_many_arguments)]
     pub fn finish(
@@ -981,7 +1091,10 @@ impl<'a> Look<'a> {
         samples: u32,
         frame: u32,
     ) -> Result<Finished, Error> {
-        let post = self.finish_values(state)?.0;
+        let (post, sampling) = self.finish_values(state)?;
+        if sampling.soften > 0.0 {
+            self.soften(g, sums, state, size, sampling.soften);
+        }
         // the glow is made in a picture of 480 rows at every size, so it is the same at every size
         let rows = 480.min(size[1]);
         let small = [
