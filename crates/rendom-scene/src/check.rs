@@ -23,7 +23,7 @@ fn unknown<'a>(what: &str, name: &Name, known: impl Iterator<Item = &'a Name>) -
 }
 
 /// What keeps a path from being the same file on every system: scenes travel between them.
-pub(crate) fn path_fault(path: &str) -> Option<&'static str> {
+pub fn path_fault(path: &str) -> Option<&'static str> {
     if path.contains('\\') {
         return Some("has a \\, which other systems do not take for a folder");
     }

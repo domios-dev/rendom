@@ -30,6 +30,20 @@
 //! - Keys of the object that are not used up here (`seen`, `look`, `into`, ...) go on to every
 //!   member and win over what the part says.
 //!
+//! # Tables of stones
+//!
+//! ```json
+//! "build": {"kind": "pieces", "table": {"made_by": {"script": "stones.py", "with": {"seed": "$seed"}}}}
+//! ```
+//!
+//! The script lies in the folder of the film and holds a function `table(size, **with)`, which
+//! gives the columns: `{"id": ("u32", [...]), "rest_place": ("vec3", [...]), ...}`. The size comes
+//! from the object and nowhere else. The scene lists each table that was made under `tables`, on
+//! one line, by the digest of script, parameters and size. An object whose digest is not in the
+//! list is refused as `table.stale`: nobody draws old stones. [`plan`] makes what is missing, and
+//! [`clean`] removes files that nothing speaks of any more. A copy in a repeat without a part gets
+//! a `seed` of its own, if none is given.
+//!
 //! [`unfold`] does this, [`split`] writes the result into the scene for good, [`changes`] tells
 //! which uses a change has reached, and [`guard`] refuses to change one member alone.
 
@@ -38,11 +52,13 @@ mod measure;
 mod part;
 mod place;
 mod split;
+mod tables;
 mod unfold;
 
 pub use changes::{Changes, OwnChange, PartChange, changes, guard};
 pub use part::{Part, read_parts};
-pub use split::{Split, split};
+pub use split::{Split, split, split_in};
+pub use tables::{Cleaned, Job, Made, OldTable, Plan, clean, plan};
 pub use unfold::{Origin, Unfolded, unfold, unfold_value};
 
 use rendom_core::{Error, Failure};

@@ -120,6 +120,36 @@ pub(crate) fn read_table_bytes(file: &str, bytes: &[u8]) -> Result<TableFile, Er
     read_table_file(file, text)
 }
 
+/// Reads the table file `rel` that `object` of the scene `file` refers to, and refuses it if it is
+/// not there or is not the one with this digest. Everything that loads tables goes through here.
+pub fn read_table_ref(
+    object: &str,
+    file: &str,
+    rel: &str,
+    digest: Option<Digest>,
+    read: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
+) -> Result<TableFile, Error> {
+    let bytes = read(rel).map_err(|reason| {
+        Error::new(
+            Failure::NotFound,
+            "table.missing",
+            format!("cannot read table file \"{rel}\" for object \"{object}\": {reason}"),
+            format!("generate or restore \"{rel}\", or check the path in {file}"),
+        )
+    })?;
+    if let Some(expected) = digest {
+        let actual = Digest::of(&bytes);
+        if actual != expected {
+            return Err(refused(
+                "table.digest_mismatch",
+                format!("table file \"{rel}\" has digest {actual}, but {file} expects {expected}"),
+                &format!("restore the matching table file for {expected}, or regenerate the scene"),
+            ));
+        }
+    }
+    TableFile::read_bytes(rel, &bytes)
+}
+
 pub(crate) fn load_scene(
     file: &str,
     text: &str,
@@ -259,57 +289,26 @@ pub(crate) fn load_scene(
                 );
                 continue;
             };
-            match reader(&rel) {
-                Err(reason) => {
-                    pre_errors.push(
-                        Error::new(
-                            Failure::NotFound,
-                            "table.missing",
-                            format!(
-                                "cannot read table file \"{rel}\" for object \"{label}\": {reason}"
-                            ),
-                            format!("generate or restore \"{rel}\", or check the path in {file}"),
-                        )
-                        .at(file, line),
-                    );
+            match read_table_ref(&label, file, &rel, expected_digest, reader) {
+                Err(error) => {
+                    let placed = |error: Error| match error.place {
+                        None => error.at(file, line),
+                        Some(_) => error,
+                    };
+                    pre_errors.push(placed(Error {
+                        more: Vec::new(),
+                        ..error.clone()
+                    }));
+                    pre_errors.extend(error.more);
                 }
-                Ok(table_bytes) => {
-                    if let Some(expected) = expected_digest {
-                        let actual = Digest::of(&table_bytes);
-                        if actual != expected {
-                            pre_errors.push(
-                                refused(
-                                    "table.digest_mismatch",
-                                    format!(
-                                        "table file \"{rel}\" has digest {actual}, but {file} expects {expected}"
-                                    ),
-                                    &format!(
-                                        "restore the matching table file for {expected}, or regenerate the scene"
-                                    ),
-                                )
-                                .at(file, line),
-                            );
-                            continue;
-                        }
-                    }
-                    match TableFile::read_bytes(&rel, &table_bytes) {
-                        Err(err) => {
-                            pre_errors.push(Error {
-                                more: Vec::new(),
-                                ..err.clone()
-                            });
-                            pre_errors.extend(err.more);
-                        }
-                        Ok(tf) => {
-                            build.insert(
-                                "table".to_owned(),
-                                serde_json::Value::Object(serde_json::Map::new()),
-                            );
-                            external_tables.insert(i, tf.columns);
-                            table_sources.insert(i, rel);
-                            resolved_any = true;
-                        }
-                    }
+                Ok(tf) => {
+                    build.insert(
+                        "table".to_owned(),
+                        serde_json::Value::Object(serde_json::Map::new()),
+                    );
+                    external_tables.insert(i, tf.columns);
+                    table_sources.insert(i, rel);
+                    resolved_any = true;
                 }
             }
         }
