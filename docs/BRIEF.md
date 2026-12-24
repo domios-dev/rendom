@@ -79,7 +79,7 @@ If the measurement says that part of this plan brings nothing, say so plainly.
 
 ## Rules
 
-- Repository: `C:/Developer/art-engine`, git, local commits are allowed (batch them: one per finished task or wave). NO push and no remote repository without the owner's word.
+- Repository: `C:/Developer/art-engine`, git, local commits are allowed (batch them: one per finished task or wave). The engine is called RENDOM (crates `rendom-*`, command `rendom`). Its only remote is the PRIVATE repository https://github.com/domios-dev/rendom; main and working branches may be pushed there. Not without the owner's word: making it public, publishing or reserving crates on crates.io, releases, force pushes to main. Before each push check: no secrets, no large renders, no third-party code without a fitting licence, nothing copied from reference projects without a note. (Changed by the owner on 24 December 2026; before that no push was allowed.)
 - Never stop or reconfigure the running Domios or the Qwen servers. Stop only processes you started, by exact PID.
 - Keep at least 35 GB free on C. Look at `nvidia-smi` before heavy work: others use the card.
 - No secrets in files or logs. No paid cloud. Licences must allow commercial use.
