@@ -395,3 +395,59 @@ fn damaged_rtab_file_is_refused_with_file_and_next_step_by_cli() {
     );
     assert!(!env["error"]["next"].as_str().unwrap().is_empty());
 }
+
+/// The command that `table.stale` names works, shows first what it will do, and leaves the scene
+/// alone if the script fails; the clean-up removes only with `--yes`.
+#[test]
+fn make_and_clean() {
+    let folder = TempDir::new().unwrap();
+    let scene = folder.path().join("scene.json");
+    let script = |cut: &str| {
+        let text = format!(
+            "def table(size, seed):\n    w, d, h = size\n    return {{'id': ('u32', [1, 2]), \
+             'rest_place': ('vec3', [(-w / 4, 0, 0), (w / 4, 0, 0)]), 'full_size': ('vec3', [(w / {cut}, d, h)] * 2)}}\n"
+        );
+        std::fs::write(folder.path().join("stones.py"), text).unwrap();
+    };
+    script("2");
+    let text = json!({
+        "schema": "rendom.scene/1", "name": "a", "frame": [16, 9], "seed": 1,
+        "objects": [{"name": "wall", "class": "wall", "size": [4, 1, 2], "at": [0, 0, 1],
+                     "build": {"kind": "pieces", "table": {"made_by": {"script": "stones.py", "with": {"seed": 1}}}}}],
+        "shots": [{"name": "s", "from": 0, "to": 1, "camera": {"pos": [0, -9, 2], "target": [0, 0, 1], "vfov": 30}}]
+    });
+    SceneStore::create(&scene, text, &NoopHook).unwrap();
+    let path = scene.to_str().unwrap();
+    let make = |more: &[&str]| {
+        let out = run_rendom(&[&["table", "make", "wall", "--scene", path], more].concat());
+        (out.code, parse_env(&out))
+    };
+    let tables = || std::fs::read_dir(folder.path().join("tables")).map_or(0, Iterator::count);
+
+    let (code, dry) = make(&["--dry-run"]);
+    assert_eq!((code, tables()), (0, 0));
+    assert_eq!(dry["data"]["commands"][0][3], "stones.py");
+    assert_eq!(dry["data"]["tables"][0]["code"], "table.stale");
+    let (code, made) = make(&[]);
+    assert_eq!((code, &made["data"]["revision"], tables()), (0, &json!(2), 1), "{made}");
+    let (code, again) = make(&[]);
+    assert_eq!((code, &again["data"]["tables"], &again["data"]["revision"]), (0, &json!([]), &json!(2)));
+
+    let before = std::fs::read(&scene).unwrap();
+    script("0");
+    let (code, failed) = make(&[]);
+    assert_eq!((code, &failed["error"]["code"]), (5, &json!("table.maker_failed")));
+    assert_eq!((std::fs::read(&scene).unwrap(), tables()), (before, 1));
+
+    let alone = folder.path().join("tables/wall.0123abcd.rtab");
+    std::fs::write(&alone, "old").unwrap();
+    let file = std::fs::File::options().write(true).open(&alone).unwrap();
+    file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600)).unwrap();
+    drop(file);
+    let clean = |more: &[&str]| parse_env(&run_rendom(&[&["table", "clean", "--scene", path], more].concat()));
+    let shown = clean(&[]);
+    assert_eq!((&shown["data"]["old_bytes"], &shown["data"]["removed"]), (&json!(3), &json!(false)));
+    assert!(alone.exists());
+    assert_eq!(clean(&["--yes"])["data"]["old"][0]["file"], "tables/wall.0123abcd.rtab");
+    assert_eq!((alone.exists(), tables()), (false, 1));
+}

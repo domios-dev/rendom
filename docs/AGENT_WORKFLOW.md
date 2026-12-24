@@ -120,11 +120,17 @@ films/castle/
 
 **Members** have a stroke in their name: `west_tower/roof`, `tower/3`. You can probe and find them, stand things beside them and point the camera at them. **You cannot change one alone.** Change the part or a parameter, or use `scene split`, which makes ordinary objects of them, once and for all, without changing the picture.
 
-**Tables.** No list of stones stands in scene.json, only the file and what made it:
+**Tables.** No list of stones stands in scene.json. The object says what makes its table, and the scene lists the tables that were made:
 
 ```json
-"table": {"file": "tables/tower_wall.3fa9c2e1.json", "made_by": {"script": "layout.py", "with": {"seed": 42}}}
+"build": {"kind": "pieces", "table": {"made_by": {"script": "stones.py", "with": {"seed": 42}}}}
+
+"tables": {
+  "5b1f0c9e27aa4d10": {"file": "tables/tower_wall.3fa9c2e1.rtab", "digest": "3fa9c2e1..."}}
 ```
+
+- The script lies in the folder of the film and holds `def table(size, seed): ...`, which gives the columns: `{"id": ("u32", [...]), "rest_place": ("vec3", [...]), ...}`. The size comes from the object. In a part write `"seed": "$seed"`; in a repeat without a part every copy gets its own `seed`.
+- The list `tables` at the top of the scene is written by `table make`, one line for each table, found by the digest of script, parameters and size. Copies made from the same values share a line and a file. Only the script counts, not what it imports.
 
 - Places in a table count from the middle of the object, unturned. So its stones and their starting places come along when the object is moved, turned, copied or swapped.
 - The name of the file carries the digest of its content. Making a table anew writes a new file and a new revision; the old file stays. So undo finds the old stones.
@@ -144,8 +150,8 @@ films/castle/
 | `rendom scene apply <file>` | one change per line, in the words of these commands; one revision, all or none |
 | `rendom scene find [--class tower] [--in-frame --at T] [--near X --within 5]` | names, not pictures |
 | `rendom pick --at T --screen 47 31` | what is at this point of the picture: object, stone, look, distance |
-| `rendom table make <name>` | makes the table of an object anew |
-| `rendom table clean` | shows how much room old tables take, and removes only those that no revision and no variant refers to. First with `--dry-run` |
+| `rendom table make [<name>...]` | makes the tables anew that are out of date, as one revision. `--dry-run` shows the program it will start. If the script fails or its table does not pass the check, the scene stays as it was |
+| `rendom table clean` | shows how much room old tables take, and with `--yes` removes those that no revision, no variant and no other text of the film speaks of. Without `--yes` it removes nothing |
 
 To speak about many things with one word, add a group with `scene add`. All commands that change something take `--dry-run` and `--expect-rev` and answer with what changed and what moved because of it. All changes of the scene can be undone; a table that `table clean` has removed can only be made anew.
 

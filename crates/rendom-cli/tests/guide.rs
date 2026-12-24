@@ -1065,10 +1065,19 @@ fn seed_start_scene(dir: &Path) {
 }
 
 fn split_cmd(line: &str) -> Vec<String> {
-    let mut args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
-    assert_eq!(args.first().map(String::as_str), Some("rendom"));
-    args.remove(0);
-    args
+    let mut words = Vec::new();
+    let mut quoted = false;
+    let trimmed = line.trim();
+    let line = trimmed.strip_prefix("rendom").unwrap_or(trimmed);
+    // What stands between quotes is one word, as in a shell.
+    let pieces = line.split(|c: char| {
+        quoted ^= c == '"';
+        c == ' ' && !quoted
+    });
+    for piece in pieces.filter(|piece| !piece.is_empty()) {
+        words.push(piece.replace('"', ""));
+    }
+    words
 }
 
 #[test]
@@ -1137,7 +1146,13 @@ fn every_non_gpu_example_in_guide_and_help_runs_and_matches_form() {
         let line = cmd["example"]["command"].as_str().unwrap();
         let args = split_cmd(line);
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let out = run_rendom(&arg_refs, Some(&repo_root()));
+        // A film folder, as the reader of the help stands in one.
+        let film = tempfile::tempdir().unwrap();
+        let fixture = repo_root().join("tests/fixtures/first");
+        for file in std::fs::read_dir(fixture).unwrap().map(|file| file.unwrap().path()) {
+            std::fs::copy(&file, film.path().join(file.file_name().unwrap())).unwrap();
+        }
+        let out = run_rendom(&arg_refs, Some(film.path()));
         assert_eq!(out.code, 0, "help example `{line}` failed:\n{}", out.stdout);
         ran_count += 1;
     }

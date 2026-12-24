@@ -1,18 +1,21 @@
 //! Parts and repeats become ordinary objects and groups.
 
 use crate::measure::{Measure, number};
-use crate::part::{PLACE, Part, read_parts, turn_knobs};
+use crate::part::{PLACE, Part, SEED, read_parts, turn_knobs};
 use crate::place::{
     Inner, Solved, Within, carry, half_box, place_of, short, solve_inside, sources,
     stands_on_floor, way,
 };
 use crate::{Entry, entries, name_of, refused, unknown};
+use rendom_core::Table;
 use rendom_core::{Error, Name, Strikes};
 use rendom_layout::{
     CheckReport, LayoutObject, LayoutScene, SolvedLayout, check_layout, check_scene,
 };
+use rendom_scene::Build;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 /// Most copies of one repeat. More things than this are pieces of one object.
 const MOST_COPIES: u64 = 1000;
@@ -50,7 +53,13 @@ pub struct Unfolded {
     pub(crate) like: BTreeMap<String, [Measure; 3]>,
     /// For each object of the text: what it became, first and behind the last.
     pub(crate) became: Vec<std::ops::Range<usize>>,
-    file: String,
+    /// The size in metres of each object with a table that a script makes.
+    pub(crate) metres: BTreeMap<String, [f64; 3]>,
+    /// The tables that were made, as the scene lists them.
+    pub(crate) tables: Value,
+    pub(crate) file: String,
+    /// Where scripts and tables lie.
+    pub(crate) folder: Option<PathBuf>,
     lines: BTreeMap<String, u32>,
     wholes: Vec<Whole>,
 }
@@ -90,9 +99,45 @@ fn lines_of_names(text: &str) -> BTreeMap<String, u32> {
 }
 
 impl Unfolded {
-    /// The scene as the solver takes it.
+    /// Tells the folder of the film. A scene with table files cannot be solved without it.
+    pub fn in_folder(mut self, folder: impl AsRef<Path>) -> Self {
+        self.folder = Some(folder.as_ref().to_owned());
+        self
+    }
+
+    /// The scene as the solver takes it, with its tables. If a table is not the one that script,
+    /// parameters and size ask for (`table.stale`), or its file is not the one that was made,
+    /// nothing is given.
     pub fn layout(&self) -> Result<LayoutScene, Error> {
-        serde_json::from_value(self.scene.clone()).map_err(|error| {
+        self.with_tables(self.read_tables()?)
+    }
+
+    /// The scene with these tables, by the names of their objects.
+    pub(crate) fn with_tables(
+        &self,
+        mut tables: BTreeMap<String, Table>,
+    ) -> Result<LayoutScene, Error> {
+        let mut scene = self.scene.clone();
+        let objects = scene.get_mut("objects").and_then(Value::as_array_mut);
+        for object in objects.into_iter().flatten() {
+            let name = object["name"].as_str().unwrap_or_default();
+            if tables.contains_key(name) {
+                object["build"]["table"] = json!({});
+            }
+        }
+        let mut layout = self.typed(scene)?;
+        for object in &mut layout.objects {
+            if let (Some(own), Build::Pieces { table, .. } | Build::Points { table, .. }) =
+                (tables.remove(object.name.as_str()), &mut object.build)
+            {
+                *table = own;
+            }
+        }
+        Ok(layout)
+    }
+
+    fn typed(&self, scene: Value) -> Result<LayoutScene, Error> {
+        serde_json::from_value(scene).map_err(|error| {
             // The line of the unfolded text helps nobody; the object at fault does.
             for entry in entries(&self.scene, "objects") {
                 let one = serde_json::from_value::<LayoutObject>(Value::Object(entry.clone()));
@@ -144,7 +189,7 @@ impl Unfolded {
                 class: text("class").unwrap_or_default(),
                 size: whole.size.map(|x| x as f32),
                 size_reason: text("size_reason"),
-                build: rendom_scene::Build::default(),
+                build: Build::default(),
                 ..like.clone()
             });
         }
@@ -153,6 +198,12 @@ impl Unfolded {
         let own = |e: &Error| e.code.starts_with("size.") && e.code != "size.scale_twice";
         report.errors.extend(sizes.filter(own));
         report
+    }
+
+    /// The error with the line of the object it speaks about.
+    pub(crate) fn at(&self, error: Error, name: &str) -> Error {
+        let object = self.made.get(name).map_or(name, |origin| &origin.object);
+        located(error, &self.file, self.lines.get(object))
     }
 
     /// Names of the objects, without groups, that an object of the text became.
@@ -172,7 +223,7 @@ fn not_a_scene(message: String, error: &serde_json::Error) -> Error {
     refused(code, message, next)
 }
 
-fn located(error: Error, file: &str, line: Option<&u32>) -> Error {
+pub(crate) fn located(error: Error, file: &str, line: Option<&u32>) -> Error {
     match line {
         Some(line) if error.place.is_none() => error.at(file, *line),
         _ => error,
@@ -275,7 +326,10 @@ impl Work {
             made: BTreeMap::new(),
             like,
             became: Vec::new(),
+            metres: BTreeMap::new(),
+            tables: scene.get("tables").cloned().unwrap_or(Value::Null),
             file: self.file.clone(),
+            folder: None,
             lines: self.lines.clone(),
             wholes: Vec::new(),
         };
@@ -294,9 +348,22 @@ impl Work {
             return Err(error);
         }
 
+        for object in objects
+            .iter()
+            .filter(|o| o.pointer("/build/table/made_by").is_some())
+        {
+            let name = object["name"].as_str().unwrap_or_default();
+            // Without a size the check has more to say than this.
+            if let Some(size) = self.sizes.get(name) {
+                out.metres
+                    .insert(name.to_owned(), self.all_metres(name, size)?.map(short));
+            }
+        }
+
         let mut scene = scene.clone();
         if let Some(root) = scene.as_object_mut() {
             root.remove("parts");
+            root.remove("tables");
             root.insert("objects".into(), objects.into());
             if !groups.is_empty() {
                 let list = root.entry("groups").or_insert_with(|| json!([]));
@@ -425,7 +492,9 @@ impl Work {
                 one.insert("size".into(), own.iter().map(Measure::write).collect());
                 PLACE.iter().for_each(|key| drop(one.remove(*key)));
                 one.extend(carry(&place, spot));
-                objects.push(one.into());
+                let mut one = Value::Object(one);
+                own_stones(&mut one, &copy.name)?;
+                objects.push(one);
                 continue;
             };
             let made = self.place_members(entry, &place, uses, spot, size, yaw)?;
@@ -556,6 +625,24 @@ impl Work {
         }
         Ok(made)
     }
+}
+
+/// A copy without a part has no knob `seed`, so its table gets one here.
+fn own_stones(copy: &mut Value, name: &str) -> Result<(), Error> {
+    if let Some(made_by) = copy
+        .pointer_mut("/build/table/made_by")
+        .and_then(Value::as_object_mut)
+        && let Some(with) = made_by
+            .entry("with")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+        && !with.contains_key(SEED)
+    {
+        // As large as a knob can hold, so that a script gets the same kind of number everywhere.
+        let seed = Name::new(name)?.object_id().0 % (1 << 24);
+        with.insert(SEED.into(), seed.into());
+    }
+    Ok(())
 }
 
 /// Every error by itself, without the others inside.
