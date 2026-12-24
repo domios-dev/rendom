@@ -2,14 +2,14 @@
   "schema": "rendom.scene/1", "name": "tower", "frame": [1080, 1920], "seed": 42,
   "film": {"distance": "shaders/field.slang"},
   "objects": [
-    {"name": "lake", "class": "water", "size": [1400.0, 1400.0, 0.2], "at": [14.0, 4.0, -13.1], "look": "black_water", "build": {"kind": "plane"}},
+    {"name": "lake", "class": "water", "size": [6000.0, 6000.0, 0.2], "at": [14.0, 4.0, -13.1], "look": "black_water", "build": {"kind": "plane"}},
     {"name": "rock", "class": "rock", "size": [32.9, 32.9, 22.0], "at": [14.0, 4.0, -11.0], "look": "wet_rock", "build": {"kind": "field"}},
     {"name": "tower_core", "class": "tower", "size": [10.12, 10.12, 50.76], "at": [14.0, 4.0, 25.38], "look": "core_dark_mortar", "build": {"kind": "field"}},
-    {"name": "tower_plinth", "class": "tower", "size": [10.674714, 10.665173, 1.297381], "at": [13.997418, 4.008906, 0.64669], "look": "slate_plinth", "build": {"kind": "pieces", "table": {"file": "tables/tower_plinth.47bbdfe5.json", "digest": "47bbdfe542f5a41e3fef59564d6d248dc10b4ed8a3269a9006ab9750b086140b"}, "operators": [{"name": "fly", "operator": "arrival", "set": {"land": "tower.hit", "flight": 0.62, "power": 2.2}}]}},
-    {"name": "tower_wall", "class": "tower", "size": [11.273481, 11.257545, 33.948322], "at": [14.008804, 3.984443, 18.228283], "look": "slate_wall", "build": {"kind": "pieces", "table": {"file": "tables/tower_wall.27e1d65d.json", "digest": "27e1d65dcc69c0ebc50a254a66bb37d953cd409daec42902b3879aade67b3b2f"}, "operators": [{"name": "fly", "operator": "arrival", "set": {"land": "tower.hit", "flight": 0.62, "power": 2.2}}]}},
-    {"name": "tower_roof", "class": "tower", "size": [11.087512, 11.083197, 15.722999], "at": [13.998723, 3.99858, 43.041622], "look": "slate_roof", "build": {"kind": "pieces", "table": {"file": "tables/tower_roof.70b586bd.json", "digest": "70b586bdaf779878a8c457b7b6ab7d667441adc834924eaefde259bc59ef57e8"}, "operators": [{"name": "fly", "operator": "arrival", "set": {"land": "tower.hit", "flight": 0.62, "power": 2.2}}]}},
-    {"name": "tower_windows_lit", "class": "window", "size": [9.480934, 9.710764, 27.989002], "at": [13.978925, 4.000085, 17.127473], "look": "tower_pane", "build": {"kind": "pieces", "table": {"file": "tables/tower_windows_lit.2aab99f5.json", "digest": "2aab99f584e3713f5343b88512f4e8e0dc873f1d5e3fdc6fabd5d19629e88679"}, "operators": []}},
-    {"name": "tower_windows_dark", "class": "window", "size": [5.291085, 3.784091, 18.355202], "at": [11.91221, 1.037216, 12.310573], "look": "window_dark", "build": {"kind": "pieces", "table": {"file": "tables/tower_windows_dark.e40c53b1.json", "digest": "e40c53b1f29cf46cce8a07a68bc1ab13472ff2e502528f181a3ca34338fd47c7"}, "operators": []}}
+    {"name": "tower_plinth", "class": "tower", "size": [10.674714, 10.665173, 1.297381], "at": [13.997418, 4.008906, 0.64669], "look": "slate_plinth", "build": {"kind": "pieces", "table": {"file": "tables/tower_plinth.0020c866.json", "digest": "0020c86638303d2c1d1337c7c5d95b23a643af96dbfaae0f1d28ac4e8e432d36"}, "operators": [{"name": "fly", "operator": "arrival", "set": {"land": "tower.hit", "flight": 0.62, "power": 2.2}}]}},
+    {"name": "tower_wall", "class": "tower", "size": [11.273481, 11.257545, 33.948322], "at": [14.008804, 3.984443, 18.228283], "look": "slate_wall", "build": {"kind": "pieces", "table": {"file": "tables/tower_wall.81b28e89.json", "digest": "81b28e8922e3916f450351d656a65a90f3644868bc572cc7b4ddde5dc94fd00d"}, "operators": [{"name": "fly", "operator": "arrival", "set": {"land": "tower.hit", "flight": 0.62, "power": 2.2}}]}},
+    {"name": "tower_roof", "class": "tower", "size": [11.087512, 11.083197, 15.722999], "at": [13.998723, 3.99858, 43.041622], "look": "slate_roof", "build": {"kind": "pieces", "table": {"file": "tables/tower_roof.d1e936eb.json", "digest": "d1e936eb1be94498fb3491352f46d042a3d2f19b4b5203b79900295e3a49c8e7"}, "operators": [{"name": "fly", "operator": "arrival", "set": {"land": "tower.hit", "flight": 0.62, "power": 2.2}}]}},
+    {"name": "tower_windows_lit", "class": "window", "size": [9.480934, 9.710764, 27.989002], "at": [13.978925, 4.000085, 17.127473], "look": "tower_pane", "build": {"kind": "pieces", "table": {"file": "tables/tower_windows_lit.ef86febd.json", "digest": "ef86febd5bab5e1036637f870c50649b2097a5f5bb717b6f4768d52307938af5"}, "operators": []}},
+    {"name": "tower_windows_dark", "class": "window", "size": [5.291085, 3.784091, 18.355202], "at": [11.91221, 1.037216, 12.310573], "look": "window_dark", "build": {"kind": "pieces", "table": {"file": "tables/tower_windows_dark.9aef8c92.json", "digest": "9aef8c924265ecb5db1c210df8e73780de5718bdeafe32cc457603fb2c24bcc4"}, "operators": []}}
   ],
   "groups": [
     {"name": "tower_stones", "members": ["tower_plinth", "tower_wall", "tower_roof"]},
@@ -17,21 +17,22 @@
     {"name": "tower", "members": ["tower_plinth", "tower_wall", "tower_roof", "tower_windows_lit", "tower_windows_dark", "tower_core"]}
   ],
   "looks": {
-    "slate_plinth": {"kind": "material.slate", "values": {"colour": [0.016, 0.023, 0.036], "roughness": [0.72], "wet_up": [0.35]}},
-    "slate_wall": {"kind": "material.slate", "values": {"colour": [0.024, 0.036, 0.058], "roughness": [0.78], "wet_up": [0.25]}},
-    "slate_roof": {"kind": "material.slate", "values": {"colour": [0.018, 0.028, 0.048], "roughness": [0.7], "wet_up": [0.4]}},
-    "core_dark_mortar": {"kind": "material.plain", "values": {"colour": [0.004, 0.005, 0.006], "roughness": [0.95]}},
-    "tower_pane": {"kind": "material.pane", "values": {"colour": [0.008, 0.009, 0.012], "roughness": [0.18], "glow": [0.0]}},
-    "window_dark": {"kind": "material.plain", "values": {"colour": [0.006, 0.008, 0.011], "roughness": [0.22]}},
-    "wet_rock": {"kind": "material.rock", "values": {"colour": [0.012, 0.014, 0.018], "roughness": [0.75], "wet_up": [0.45]}},
-    "black_water": {"kind": "material.water", "values": {"colour": [0.002, 0.003, 0.005], "roughness": [0.04], "ripple_scale": [0.35], "ripple_height": [0.015]}},
-    "key_light": {"kind": "light.key", "values": {"direction": [-0.665, 0.665, 0.342], "colour": [1.6, 2.0, 2.8]}},
-    "rim_light": {"kind": "light.rim", "values": {"direction": [0.72, 0.6, 0.35], "colour": [0.35, 0.42, 0.55]}},
-    "fill_light": {"kind": "light.fill", "values": {"colour": [0.015, 0.022, 0.035]}},
-    "lake_fog": {"kind": "air.fog", "values": {"base_z": [-13.0], "layer_height": [8.0], "density": [0.0045], "band_density": [0.0012], "colour": [0.02, 0.03, 0.048]}}
+    "black_water": {"kind": "material.water"},
+    "wet_rock": {"kind": "material.rock"},
+    "core_dark_mortar": {"kind": "material.plain", "values": {"colour": [0.006, 0.007, 0.009], "roughness": 0.9}},
+    "slate_plinth": {"kind": "material.slate"},
+    "slate_wall": {"kind": "material.slate"},
+    "slate_roof": {"kind": "material.slate"},
+    "tower_pane": {"kind": "material.pane", "values": {"dark_share": 0, "warmth": 5200, "flame_size": 0.7, "warmth_fall": 700, "warmth_spread": 0}},
+    "key_light": {"kind": "light.key", "values": {"direction": [-0.9, 0.22, 0.36], "colour": [0.62, 0.8, 1.0], "strength": 3, "size": 2.5, "shape": 0.7}},
+    "rim_light": {"kind": "light.rim", "values": {"direction": [0.45, 0.88, 0.2], "colour": [0.42, 0.66, 1.0], "strength": 0.9, "size": 5, "draw": 2, "draw_wide": 0.6}},
+    "night": {"kind": "light.sky", "values": {"low": [0.0055, 0.009, 0.0165], "high": [0.0004, 0.0008, 0.0018], "glow": [0.022, 0.037, 0.062], "glow_way": [0.17, 1, 0.03], "glow_size": 9, "fill": [0.01, 0.016, 0.034], "fall": 0.4}},
+    "fog": {"kind": "air.fog", "values": {"floor": -13.0, "dense": 0.026, "height": 1.2, "haze": 0.0003, "patches": 1, "patch_size": 30, "bands": 0.004, "band_low": 4, "band_high": 16, "band_thick": 2.5, "band_size": 60, "colour": [0.006, 0.0105, 0.019], "key": 0.12, "halo": 0.03, "halo_size": 4}},
+    "finish": {"kind": "picture.finish"},
+    "window_dark": {"kind": "material.plain", "values": {"colour": [0.006, 0.008, 0.011], "roughness": 0.22}}
   },
   "tracks": {
-    "tower_pane.glow": [{"at": 0, "value": 0.0, "ease": "hold"}, {"at": "tower.hit", "value": 12.0}]
+    "tower_pane.glow": [{"at": 0, "value": 0, "ease": "hold"}, {"at": "tower.hit", "value": 2.2}]
   },
   "shots": [
     {"name": "main", "from": 0, "to": 5.0, "shutter": 0.5, "camera": [

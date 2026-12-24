@@ -32,7 +32,7 @@ Skin water(float2 point, float time, float pixel, uint seed, Water w)
     }
     Skin o;
     o.normal = normalize(float3(-slope, 1.0));
-    o.color = w.color;
+    o.colour = w.colour;
     o.mirror = float3(w.mirror);
     o.roughness = widen(w.roughness, lost);
     o.chalk = 0.0;

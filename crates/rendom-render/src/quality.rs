@@ -47,7 +47,7 @@ impl Quality {
     /// are first values, to be set by the tower proof.
     pub fn named(name: &str) -> Result<Self, Error> {
         let (size, samples, file) = match name {
-            "draft" => ([540, 960], 8, FileFormat::Png8Fast),
+            "draft" => ([540, 960], 32, FileFormat::Png8Fast),
             "look" => ([1080, 1920], 64, FileFormat::Png16Small),
             "final" => ([1080, 1920], 64, FileFormat::Png16Small),
             _ => {

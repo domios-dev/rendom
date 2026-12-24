@@ -7,7 +7,7 @@
 struct Skin
 {
     float3 normal;
-    float3 color;       // share of the light that comes back from inside, for each colour
+    float3 colour;       // share of the light that comes back from inside, for each colour
     float3 mirror;      // share that is mirrored, seen from straight above
     float roughness;    // of the mirror: 0.03 to 1
     float chalk;        // 0 smooth and even, 1 dusty: brighter from the side
@@ -96,8 +96,8 @@ float3 surface_light(Skin s, float3 to_light, float3 to_eye)
     float even = k * (1.0 + (2.0 / 3.0 - 56.0 / (15.0 * TURN)) * s.chalk);
     float out_v = 1.0 - k * (1.0 + s.chalk * (2.0 / TURN) * side_share(nv));
     float out_l = 1.0 - k * (1.0 + s.chalk * (2.0 / TURN) * side_share(nl));
-    float3 again = s.color * s.color * even / (1.0 - s.color * (1.0 - even));
-    float3 inside = s.color * once + again * (max(0.0, out_v) * max(0.0, out_l) / max(1e-6, 1.0 - even));
+    float3 again = s.colour * s.colour * even / (1.0 - s.colour * (1.0 - even));
+    float3 inside = s.colour * once + again * (max(0.0, out_v) * max(0.0, out_l) / max(1e-6, 1.0 - even));
     return (light + (1.0 - share) * inside) * nl;
 }
 #endif

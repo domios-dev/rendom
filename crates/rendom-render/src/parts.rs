@@ -4,12 +4,13 @@
 //! [`Parts::simple`] is the one place where a part is chosen.
 
 use crate::error::refused;
-use crate::shaders::Shaders;
-use crate::simple::{geometry, look, mover};
+use crate::shaders::{Shaders, names, values};
+use crate::simple::{geometry, mover};
 use rendom_core::{Camera, Error, Failure, FilmTime, ObjectId, PieceRest, Table, Tick};
 use rendom_geometry::{Counts, Now};
 use rendom_gpu::Buffer;
 use rendom_graph::{BufferId, Finished, Graph as Passes};
+use rendom_look::Look;
 use rendom_motion::Graph;
 use rendom_scene::{FrameState, Scene};
 use std::path::Path;
@@ -42,14 +43,6 @@ pub struct Moment<'a> {
     pub size: [u32; 2],
 }
 
-/// The same in Slang: `FilmMoment` in `film.slang`.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, bytemuck::NoUninit)]
-pub struct FilmMoment {
-    tick: i32,
-    frame: u32,
-}
-
 impl Moment<'_> {
     /// Rays from the camera in a sample.
     pub fn pixels(&self) -> u32 {
@@ -61,17 +54,11 @@ impl Moment<'_> {
         &self.state.camera
     }
 
-    /// Height of a pixel one metre away.
+    /// Height of a pixel one metre away, for the fineness of relief. A small picture has the relief
+    /// of the final, or a preview would show other stones.
     pub fn pixel_size(&self) -> f32 {
-        self.camera().pixel_size(1.0, self.size[1])
-    }
-
-    /// What film functions get.
-    pub fn for_film(&self) -> FilmMoment {
-        FilmMoment {
-            tick: self.tick,
-            frame: self.frame,
-        }
+        let rows = self.size[1].max(rendom_look::DETAIL_ROWS);
+        self.camera().pixel_size(1.0, rows)
     }
 }
 
@@ -188,59 +175,48 @@ pub trait Geometry {
     fn finish(&mut self, done: &Finished, now: Now) -> Result<Counts, Error>;
 }
 
-/// Writes rays, reads hits, gives light. Never traces.
-pub trait Look {
-    /// One `Ray` for each pixel.
-    fn camera(&self, passes: &mut Passes, moment: &Moment) -> BufferId;
-    /// One `Surface` for each pixel.
-    fn surfaces(
-        &self,
-        passes: &mut Passes,
-        rays: BufferId,
-        hits: BufferId,
-        moment: &Moment,
-    ) -> BufferId;
-    /// The list of shadow rays and its length.
-    fn ask(
-        &self,
-        passes: &mut Passes,
-        rays: BufferId,
-        hits: BufferId,
-        moment: &Moment,
-    ) -> (BufferId, u32);
-    /// The light of the sample: `float3` for each pixel, linear. `free` answers [`Look::ask`].
-    fn light(&self, passes: &mut Passes, seen: Seen, free: BufferId, moment: &Moment) -> BufferId;
+/// The geometry at one moment, as the look asks it.
+pub(crate) struct Asked<'a> {
+    pub geometry: &'a dyn Geometry,
+    pub moment: &'a Moment<'a>,
 }
 
-/// What is known of each pixel before it gets light.
-#[derive(Debug, Clone, Copy)]
-pub struct Seen {
-    /// `Ray` of the camera.
-    pub rays: BufferId,
-    /// `Hit`.
-    pub hits: BufferId,
-    /// `Surface`.
-    pub surfaces: BufferId,
+impl rendom_look::Rays for Asked<'_> {
+    fn trace(&self, passes: &mut Passes, rays: BufferId, size: [u32; 2]) -> BufferId {
+        self.geometry.trace(passes, rays, size[0] * size[1], self.moment)
+    }
+    fn shadow(&self, passes: &mut Passes, rays: BufferId, count: u32) -> BufferId {
+        self.geometry.shadow(passes, rays, count, self.moment)
+    }
 }
 
 /// The parts that draw a film.
-pub struct Parts {
+pub struct Parts<'a> {
     /// One for each of [`World::groups`].
     pub movers: Vec<Box<dyn Mover>>,
     /// Hits and shadows.
     pub geometry: Box<dyn Geometry>,
-    /// Camera, surfaces and light.
-    pub look: Box<dyn Look>,
+    /// Camera, surfaces, light, air and finish.
+    pub look: Look<'a>,
 }
 
-impl Parts {
+impl<'a> Parts<'a> {
     /// The parts in use. **Here each one is plugged in**: `rendom-motion` in the first line,
     /// `rendom-geometry` in the second, `rendom-look` in the third.
-    pub fn simple(shaders: &mut Shaders, world: &World, film: Film) -> Result<Self, Error> {
+    pub fn simple(shaders: &mut Shaders, world: &World, film: Film<'a>) -> Result<Self, Error> {
         Ok(Self {
             movers: mover::movers(shaders, world, film)?,
             geometry: Box::new(geometry::Geometry::new(shaders, world, film)?),
-            look: Box::new(look::Look::new(shaders, film)?),
+            look: Look::new(
+                rendom_look::Film {
+                    scene: film.scene,
+                    strikes: &film.time.strikes,
+                    folder: film.folder,
+                    names,
+                    values,
+                },
+                &mut |source| shaders.kernel(source),
+            )?,
         })
     }
 }

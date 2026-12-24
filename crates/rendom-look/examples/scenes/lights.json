@@ -1,0 +1,20 @@
+{"schema": "rendom.scene/1", "name": "look_lights", "frame": [1080, 1920], "seed": 9,
+ "time": {"rate": [24, 1], "end": 240000, "strikes": {}},
+ "objects": [
+  {"name": "back", "class": "wall", "size": [28, 0.1, 10.8], "at": [0, 0.31, 5.4], "look": "mortar"},
+  {"name": "ground", "class": "stage", "size": [400, 400, 0.2], "at": [0, 0, -0.1], "look": "yard", "build": {"kind": "plane"}},
+  {"name": "wall", "class": "wall", "size": [28, 2, 11], "at": [0, 0, 0], "look": "slate", "build": {"kind": "pieces", "table": {"file": "made/front"}}},
+  {"name": "panes", "class": "window", "size": [28, 1, 11], "at": [0, 0, 0], "look": "flame", "build": {"kind": "pieces", "table": {"file": "made/front_panes"}}}],
+ "looks": {
+  "mortar": {"kind": "material.plain", "values": {"colour": [0.01, 0.011, 0.013], "roughness": 0.95}},
+  "slate": {"kind": "material.slate", "values": {}},
+  "yard": {"kind": "material.plain", "values": {"colour": [0.16, 0.15, 0.14], "roughness": 0.55}},
+  "flame": {"kind": "material.pane", "values": {"dark_share": 0, "glow": 2, "warmth": 2350, "flame_size": 0.5, "cast": 6}},
+  "moon": {"kind": "light.key", "values": {"direction": [-0.8, -0.45, 0.5], "strength": 0.22, "size": 1.5, "shape": 0.4}},
+  "edge": {"kind": "light.rim", "values": {"direction": [0.93, -0.06, 0.34], "strength": 0.6, "size": 4, "draw": 0}},
+  "night": {"kind": "light.sky", "values": {"low": [0.006, 0.01, 0.018], "high": [0.0008, 0.0014, 0.003], "fill": [0.004, 0.007, 0.014]}},
+  "finish": {"kind": "picture.finish"}},
+ "tracks": {},
+ "shots": [{"name": "one", "from": 0, "to": 5, "shutter": 0, "camera": [
+  {"at": 0, "pos": [10, -22, 4.0], "target": [0.5, 0, 4.2], "vfov": 38, "focus": 23},
+  {"at": 5, "pos": [7, -22, 4.0], "target": [0.5, 0, 4.2], "vfov": 38, "focus": 23}]}]}

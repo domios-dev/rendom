@@ -1,0 +1,20 @@
+{"schema": "rendom.scene/1", "name": "look_stone", "frame": [1080, 1920], "seed": 3,
+ "time": {"rate": [24, 1], "end": 240000, "strikes": {}},
+ "objects": [
+  {"name": "core", "class": "wall", "size": [3.9, 0.9, 0.5], "at": [0, 0.35, 0.25], "look": "mortar"},
+  {"name": "core_low", "class": "wall", "size": [3.9, 0.5, 0.22], "at": [0, -0.55, 0.11], "look": "mortar"},
+  {"name": "ground", "class": "stage", "size": [4.6, 3.2, 0.2], "at": [0, 0, -0.1], "look": "bedrock", "build": {"kind": "plane"}},
+  {"name": "wall", "class": "wall", "size": [3.2, 1, 1.9], "at": [0, 0, 0], "look": "slate", "build": {"kind": "pieces", "table": {"file": "made/ledge"}}}],
+ "looks": {
+  "mortar": {"kind": "material.plain", "values": {"colour": [0.004, 0.0045, 0.005], "roughness": 0.95}},
+  "slate": {"kind": "material.slate", "values": {"wet_patches": 0.4, "wet_roughness": 0.14, "wet": 1, "chip_depth": 0.016, "chip_size": 0.06, "grain_depth": 0.0016, "layer_depth": 0.0015, "split_share": 0.15, "calm": 0.3}},
+  "bedrock": {"kind": "material.rock"},
+  "moon": {"kind": "light.key", "values": {"direction": [-0.84, -0.34, 0.44], "strength": 2.1, "size": 1.6, "shape": 0, "aim": [-0.25, 0, 0.72], "pool": 1.3, "pool_edge": 1, "colour": [0.7, 0.84, 1]}},
+  "lamp": {"kind": "light.small", "values": {"place": [1.1, -1.15, 0.55], "colour": [1.0, 0.5, 0.2], "strength": 0.28, "size": 0.05}},
+  "edge": {"kind": "light.rim", "values": {"direction": [0.5, 0.8, 0.35], "strength": 0.35, "size": 3, "draw": 0}},
+  "night": {"kind": "light.sky", "values": {"low": [0.0016, 0.0026, 0.0046], "high": [0.0006, 0.001, 0.002], "fill": [0.003, 0.004, 0.008], "glow": [0.62, 0.9, 1.3], "glow_way": [-0.4, 1, 0.62], "glow_size": 17}},
+  "finish": {"kind": "picture.finish"}},
+ "tracks": {},
+ "shots": [{"name": "one", "from": 0, "to": 5, "shutter": 0, "camera": [
+  {"at": 0, "pos": [0.60, -2.75, 2.15], "target": [-0.05, -0.05, 0.56], "vfov": 34, "focus": 3.1, "aperture": 0.03},
+  {"at": 5, "pos": [1.00, -2.75, 2.15], "target": [0.05, -0.05, 0.56], "vfov": 34, "focus": 3.1, "aperture": 0.03}]}]}

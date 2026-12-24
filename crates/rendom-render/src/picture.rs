@@ -1,19 +1,21 @@
-//! From the finished sum to what a file holds.
+//! From a drawn frame to what a file holds.
 
+use crate::Drawn;
 use crate::error::of_image;
 use crate::quality::FileFormat;
 use rendom_core::Error;
 use rendom_image::{ColorSpace, Frame, Image, PixelFormat, f16};
 
-/// The frame with its colour in the numbers of the file: sRGB with 8 or 16 bits for a PNG,
-/// linear half floats for an EXR. The other layers stay as they are.
+/// The frame with its colour in the numbers of the file: the finished picture with 8 or 16 bits for
+/// a PNG, the light before tone curve and grain as half floats for an EXR. The other layers stay as they are.
 ///
 /// Check a frame before this step: whole numbers cannot say that a value was no number.
-pub fn for_file(frame: &Frame, file: FileFormat) -> Result<Frame, Error> {
+pub fn for_file(drawn: &Drawn, file: FileFormat) -> Result<Frame, Error> {
+    let frame = &drawn.frame;
     let convert = |colour: &Image| match file {
-        FileFormat::Png8Fast => colour.to_srgb_rgb8(),
+        FileFormat::Png8Fast => drawn.picture.to_srgb_rgb8(),
         FileFormat::Png16Small => {
-            let values = colour.to_srgb_rgb_f32()?;
+            let values = drawn.picture.to_srgb_rgb_f32()?;
             let whole = |x: &f32| (x.clamp(0.0, 1.0) * 65535.0).round() as u16;
             let values = values.iter().flatten().map(whole).collect();
             Image::from_u16(colour.size(), PixelFormat::Rgb16, ColorSpace::Srgb, values)

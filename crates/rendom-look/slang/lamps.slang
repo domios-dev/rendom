@@ -1,0 +1,46 @@
+// Turns the panes and the small lights of the scene into one list of lamps, with their brightness at this moment.
+#include "look.slang"
+
+struct LampAt
+{
+    float3 place;   uint seed;
+    float4 turn;
+    float3 size;    uint pane;        // slot of its look among the panes; NONE: a ball
+    float3 colour;  uint index;
+    float radius;   float cast; float2 unused;
+};
+StructuredBuffer<LampAt> places;
+StructuredBuffer<Pane> panes;
+RWStructuredBuffer<Lamp> lamps;
+
+[shader("compute")] [numthreads(16, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= frame.lamps) return;
+    LampAt l = places[id.x];
+    Lamp o = { l.place, l.index, float3(0.0), l.radius, float3(0.0), 0.0, l.colour * PI, PI * max(l.radius * l.radius, 1e-8) };
+    if (l.pane != NONE)
+    {
+        Pane p = panes[l.pane];
+        // the thinnest side is the thickness
+        uint thin = l.size.x <= l.size.y && l.size.x <= l.size.z ? 0 : l.size.y <= l.size.z ? 1 : 2;
+        float3 a = float3(0.0), b = float3(0.0);
+        a[(thin + 1) % 3] = 0.5 * l.size[(thin + 1) % 3];
+        b[(thin + 2) % 3] = 0.5 * l.size[(thin + 2) % 3];
+        // the mean of the glow over the pane, from a few places on it
+        float3 sum = float3(0.0), n = float3(0.0);
+        n[thin] = 1.0;
+        for (uint i = 0; i < 24; i++)
+        {
+            float3 q = a * ((float(i % 4) + 0.5) / 2.0 - 1.0) + b * ((float(i / 4) + 0.5) / 3.0 - 1.0);
+            sum += pane(q, q, n, 0.05, l.seed, p).glow;
+        }
+        o.across = rotate(l.turn, a);
+        o.along = rotate(l.turn, b);
+        o.radius = length(a + b);
+        o.thick = 0.5 * l.size[thin];
+        o.area = 4.0 * length(a) * length(b);
+        o.power = sum / 24.0 * (l.colour * l.cast * o.area);
+    }
+    lamps[id.x] = o;
+}

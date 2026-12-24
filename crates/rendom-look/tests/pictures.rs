@@ -1,0 +1,274 @@
+//! What the passes draw. One card for all tests of this file.
+#[path = "../examples/stage/mod.rs"]
+mod stage;
+
+use rendom_check::{PreviewFinalConfig, Verdict, check_preview_vs_final};
+use serde_json::{Value, json};
+use stage::{Play, Player, card, load, play};
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, MutexGuard};
+
+static CARD: LazyLock<Mutex<rendom_gpu::Device>> = LazyLock::new(|| Mutex::new(card().unwrap()));
+
+fn gpu() -> MutexGuard<'static, rendom_gpu::Device> {
+    CARD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A white matte floor seen from above, with these looks.
+fn floor(looks: Value, more: &[Value]) -> Play {
+    let mut all = json!({
+        "white": {"kind": "material.plain", "values": {"colour": [1, 1, 1], "roughness": [1], "mirror": [0], "chalk": [0]}},
+        "none": {"kind": "light.sky", "values": {"low": [0, 0, 0], "high": [0, 0, 0]}},
+        "plain": {"kind": "picture.finish", "values": {"bounces": [0]}}});
+    all.as_object_mut()
+        .unwrap()
+        .extend(looks.as_object().unwrap().clone());
+    let mut objects = vec![
+        json!({"name": "floor", "class": "stage", "size": [40, 40, 0.2], "at": [0, 0, -0.1], "look": "white", "build": {"kind": "plane"}}),
+    ];
+    objects.extend_from_slice(more);
+    let scene = json!({"schema": "rendom.scene/1", "name": "t", "frame": [1, 1], "seed": 1, "objects": objects, "looks": all,
+        "shots": [{"name": "s", "from": 0, "to": 5, "camera": [{"at": 0, "pos": [0, -0.5, 9], "target": [0, 0, 0], "vfov": 2}]}]});
+    let time = json!({"rate": [24, 1], "end": 240000, "strikes": {}});
+    play(scene, time, stage::scenes(), Path::new("t.json")).unwrap()
+}
+
+/// Mean light in the picture.
+fn light(play: &Play, samples: u32) -> [f32; 3] {
+    let gpu = gpu();
+    let picture = Player::new(&gpu, play)
+        .unwrap()
+        .draw(0, [32, 32], samples)
+        .unwrap();
+    let n = picture.linear.len() as f32;
+    [0, 1, 2].map(|i| picture.linear.iter().map(|p| p[i]).sum::<f32>() / n)
+}
+
+fn near(is: [f32; 3], wanted: [f32; 3], off: f32) {
+    let good = is
+        .iter()
+        .zip(wanted)
+        .all(|(a, b)| (a - b).abs() <= off * b.max(1e-3));
+    assert!(good, "{is:?} instead of {wanted:?}");
+}
+
+/// The unit of light of the contract: a white matte face turned to a light of colour 1 shows 1.
+#[test]
+fn a_light_of_one_shows_one() {
+    let up = |kind: &str| json!({"it": {"kind": kind, "values": {"direction": [0, 0, 1], "colour": [1, 0.5, 0.25], "strength": [1], "size": [0.1]}}});
+    near(
+        light(&floor(up("light.key"), &[]), 8),
+        [1.0, 0.5, 0.25],
+        0.01,
+    );
+    near(
+        light(&floor(up("light.rim"), &[]), 8),
+        [1.0, 0.5, 0.25],
+        0.01,
+    );
+    let small = json!({"it": {"kind": "light.small", "values": {"place": [0, 0, 2], "colour": [1, 1, 1], "strength": [4], "size": [0.01]}}});
+    near(light(&floor(small, &[]), 8), [1.0; 3], 0.01);
+    let spot = json!({"it": {"kind": "light.spot", "values": {"place": [0, 0, 3], "target": [0, 0, 0], "colour": [1, 1, 1], "strength": [1], "size": [0]}}});
+    near(light(&floor(spot, &[]), 8), [1.0; 3], 0.01);
+}
+
+/// A pane as a lamp gives as much light as the glowing thing that is seen, however the light is counted.
+#[test]
+fn a_pane_gives_the_light_it_shows() {
+    let pane = json!({"name": "pane", "class": "window", "size": [3, 3, 0.02], "at": [0, 0, 2], "look": "flame"});
+    let looks = |cast: f32| {
+        json!({"flame": {"kind": "material.pane", "values": {"dark_share": [0], "glow_spread": [0], "cloud": [0], "flame_size": [20], "cast": [cast]}},
+               "plain": {"kind": "picture.finish", "values": {"bounces": [1], "dots": [1000]}}})
+    };
+    // the camera stands under the pane, or it would see only that
+    let mut lamp = floor(looks(1.0), &[pane.clone()]);
+    let mut seen = floor(looks(0.0), &[pane]);
+    for p in [&mut lamp, &mut seen] {
+        p.scene.shots[0].camera[0].camera.pos = [0.0, -0.4, 1.5];
+        p.scene.shots[0].camera[0].camera.vfov = 4.0;
+    }
+    let (a, b) = (light(&lamp, 64), light(&seen, 1024));
+    assert!(b[0] > 0.2, "{b:?}");
+    near(a, b, 0.03);
+}
+
+#[test]
+fn shadows_come_from_every_kind_of_light() {
+    let block = json!({"name": "block", "class": "block", "size": [2, 2, 0.3], "at": [0, 0, 5.5], "look": "white"});
+    let mut dark = |looks: Value| {
+        let mut p = floor(looks, std::slice::from_ref(&block));
+        // under the block, looking down
+        p.scene.shots[0].camera[0].camera.pos = [0.0, -0.4, 4.0];
+        let sum: f32 = light(&p, 8).iter().sum();
+        assert_eq!(sum, 0.0);
+    };
+    dark(json!({"it": {"kind": "light.key", "values": {"direction": [0, 0, 1]}}}));
+    dark(json!({"it": {"kind": "light.rim", "values": {"direction": [0, 0, 1]}}}));
+    dark(json!({"it": {"kind": "light.small", "values": {"place": [0, 0, 8]}}}));
+    dark(
+        json!({"it": {"kind": "light.spot", "values": {"place": [0, 0, 8], "target": [0, 0, 0]}}}),
+    );
+}
+
+/// Bit for bit, in any order: the rule of docs/ARCHITECTURE.md, section 2.
+#[test]
+fn the_same_frame_is_the_same() {
+    let gpu = gpu();
+    let tower = load("tower", &[]).unwrap();
+    let size = [270, 480];
+    let mut one = Player::new(&gpu, &tower).unwrap();
+    let a = one.draw(69, size, 4).unwrap();
+    let other = one.draw(112, size, 4).unwrap();
+    let again = one.draw(69, size, 4).unwrap();
+    assert!(a.linear == again.linear && a.picture == again.picture);
+    assert!(a.linear != other.linear);
+    // a new process begins with the later frame
+    let mut two = Player::new(&gpu, &tower).unwrap();
+    assert!(two.draw(112, size, 4).unwrap().picture == other.picture);
+    assert!(two.draw(69, size, 4).unwrap().picture == a.picture);
+}
+
+/// The preview tells the truth: `draft` against `final` of rendom-render. The same check notices missing fog.
+#[test]
+fn preview_and_final_agree() {
+    let gpu = gpu();
+    let draft = rendom_render::Quality::named("draft").unwrap();
+    let last = rendom_render::Quality::named("final").unwrap();
+    for (name, frame) in [("tower", 112), ("water", 0), ("window", 0), ("beam", 0)] {
+        let there = load(name, &[]).unwrap();
+        let mut player = Player::new(&gpu, &there).unwrap();
+        let small = player
+            .draw(frame, draft.size, draft.samples)
+            .unwrap()
+            .image()
+            .unwrap();
+        let large = player
+            .draw(frame, last.size, last.samples)
+            .unwrap()
+            .image()
+            .unwrap();
+        let result = check_preview_vs_final(&small, &large, PreviewFinalConfig::default());
+        println!(
+            "{name}: mean {:.2}, worst block {:.2} of 255",
+            result.metrics.mean_diff_255, result.metrics.max_block_diff_255
+        );
+        assert_eq!(
+            result.verdict,
+            Verdict::Pass,
+            "{name}: {}",
+            result.to_json()
+        );
+        if name == "water" {
+            continue;
+        }
+        let off: Vec<String> = ["dense", "haze", "bands", "halo"]
+            .iter()
+            .map(|v| format!("fog.{v}=0"))
+            .collect();
+        let without = load(name, &off).unwrap();
+        let mut player = Player::new(&gpu, &without).unwrap();
+        let small = player
+            .draw(frame, draft.size, draft.samples)
+            .unwrap()
+            .image()
+            .unwrap();
+        let result = check_preview_vs_final(&small, &large, PreviewFinalConfig::default());
+        assert_eq!(
+            result.verdict,
+            Verdict::Fail,
+            "{name}: nobody noticed that the fog is missing"
+        );
+    }
+}
+
+/// Still things under a slow camera: the brightness follows its trend and never jumps.
+#[test]
+fn a_slow_camera_is_calm() {
+    let gpu = gpu();
+    for name in ["lights", "window"] {
+        let there = load(name, &[]).unwrap();
+        let mut player = Player::new(&gpu, &there).unwrap();
+        let mean: Vec<f64> = (0..24)
+            .map(|frame| {
+                let p = player.draw(frame, [540, 960], 8).unwrap().picture;
+                let sum: f64 = p
+                    .iter()
+                    .map(|c| f64::from(0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]))
+                    .sum();
+                255.0 * sum / p.len() as f64
+            })
+            .collect();
+        let trend = (mean[23] - mean[0]) / 23.0;
+        let most = mean
+            .windows(2)
+            .map(|w| (w[1] - w[0] - trend).abs())
+            .fold(0.0, f64::max);
+        println!("{name}: trend {trend:.4}, largest step beside it {most:.4} of 255");
+        assert!(most <= 0.5, "{name}: {mean:?}");
+    }
+}
+
+/// A film brings its own surface, light and air; without them the engine's are used.
+#[test]
+fn shaders_of_the_film_take_part() {
+    let folder = std::env::temp_dir().join("rendom-look-film-test");
+    std::fs::create_dir_all(&folder).unwrap();
+    let write = |name: &str, text: &str| std::fs::write(folder.join(name), text).unwrap();
+    write(
+        "red.slang",
+        "import film; import hit; import names;\nSurface film_surface(Hit hit, float pixel, FilmMoment moment)\n{ return plainSurface(filmValue3(LOOK_COLOUR), 1.0, hit.normal); }\n",
+    );
+    write(
+        "flat.slang",
+        "import film; import hit; import names;\nfloat3 film_light(Hit hit, Surface surface, float3 view, float lit, Light light, FilmMoment moment)\n{ return surface.colour * light.colour * lit * filmValue(VALUE_HALF); }\n",
+    );
+    write(
+        "glow.slang",
+        "import film;\nAir film_air(float3 place, FilmMoment moment)\n{ Air a = { 0.0, float3(0, 0, place.z > 1.0 && place.z < 2.0 ? 0.5 : 0.0) }; return a; }\n",
+    );
+    let own = |light: Option<&str>, air: Option<&str>| {
+        let mut p = floor(
+            json!({"white": {"kind": "material.film", "surface": "red.slang", "values": {"colour": [0.8, 0.2, 0.1]}},
+                                 "it": {"kind": "light.key", "values": {"direction": [0, 0, 1], "colour": [1, 1, 1], "size": [0.1]}}}),
+            &[],
+        );
+        p.folder = PathBuf::from(&folder);
+        p.scene.film.light = light.map(Into::into);
+        p.scene.film.air = air.map(Into::into);
+        let track = json!({"half": [{"at": 0, "value": 0.5}]});
+        p.scene.tracks = serde_json::from_value(track).unwrap();
+        p
+    };
+    let plain = light(&own(None, None), 8);
+    assert!(plain[0] > 0.7 && plain[1] < 0.25, "{plain:?}");
+    near(
+        light(&own(Some("flat.slang"), None), 8),
+        [0.4, 0.1, 0.05],
+        0.01,
+    );
+    // one metre of blue air
+    let blue = light(&own(None, Some("glow.slang")), 64);
+    near([blue[2] - plain[2]; 3], [0.5; 3], 0.05);
+}
+
+/// The author of a film gets file and line of the film, not of the engine.
+#[test]
+fn a_film_shader_with_a_mistake_names_its_own_line() {
+    let folder = std::env::temp_dir().join("rendom-look-film-mistake");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("bad.slang"), "import film; import hit;\nSurface film_surface(Hit hit, float pixel, FilmMoment moment)\n{ return plainSurface(hit.colour, rough, hit.normal); }\n").unwrap();
+    let mut p = floor(
+        json!({"white": {"kind": "material.film", "surface": "bad.slang"}}),
+        &[],
+    );
+    p.folder = folder;
+    let error = Player::new(&gpu(), &p).err().expect("the shader is wrong");
+    let error = error
+        .downcast::<rendom_core::Error>()
+        .expect("an error of the engine");
+    let place = error.place.as_ref().expect("a place");
+    assert!(
+        place.file.ends_with("bad.slang") && place.line == 3,
+        "{place:?} {error}"
+    );
+}

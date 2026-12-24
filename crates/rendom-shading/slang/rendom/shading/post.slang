@@ -45,12 +45,12 @@ float3 bloom_weights(Post p)
 }
 
 // The light that spreads is taken away where it came from: bloom adds no light.
-float3 with_bloom(float3 color, float3 glow, Post p) { return lerp(color, glow, p.bloom); }
+float3 with_bloom(float3 colour, float3 glow, Post p) { return lerp(colour, glow, p.bloom); }
 
 // Light of the scene to light of the screen, 0 to `white`. Black stays black, and nothing reaches `white`.
-float3 tone_curve(float3 color, Post p)
+float3 tone_curve(float3 colour, Post p)
 {
-    float3 x = max(color, 0.0) * exp2(p.exposure);
+    float3 x = max(colour, 0.0) * exp2(p.exposure);
     float grey = dot(x, float3(0.2126, 0.7152, 0.0722));
     x = max(lerp(float3(grey), x, p.saturation), 0.0);
     // y = x^c / (x^c / white + k), with k such that middle_in becomes middle_out

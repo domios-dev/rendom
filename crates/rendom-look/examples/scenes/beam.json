@@ -1,0 +1,16 @@
+{"schema": "rendom.scene/1", "name": "look_beam", "frame": [1080, 1920], "seed": 13,
+ "time": {"rate": [24, 1], "end": 240000, "strikes": {}},
+ "objects": [
+  {"name": "ground", "class": "stage", "size": [400, 400, 0.2], "at": [0, 0, -0.1], "look": "yard", "build": {"kind": "plane"}},
+  {"name": "blocks", "class": "block", "size": [5, 5, 4], "at": [0, 0, 0], "look": "honey", "build": {"kind": "pieces", "table": {"file": "made/blocks"}}}],
+ "looks": {
+  "honey": {"kind": "material.honey", "values": {}},
+  "yard": {"kind": "material.rock", "values": {}},
+  "lamp": {"kind": "light.spot", "values": {"place": [-2.6, 1.6, 8.2], "target": [0.3, -0.1, 1.0], "strength": 1.8, "angle": 21, "size": 0.06, "beam": 1.3}},
+  "night": {"kind": "light.sky", "values": {"low": [0.0025, 0.004, 0.007], "high": [0.0006, 0.001, 0.002], "fill": [0.006, 0.01, 0.022]}},
+  "fog": {"kind": "air.fog", "values": {"dense": 0.05, "height": 1.2, "patches": 0.8, "patch_size": 3, "haze": 0.035, "colour": [0.003, 0.005, 0.009], "forward": 0.3}},
+  "finish": {"kind": "picture.finish"}},
+ "tracks": {},
+ "shots": [{"name": "one", "from": 0, "to": 5, "shutter": 0, "camera": [
+  {"at": 0, "pos": [2.6, -10.5, 2.3], "target": [-0.35, 0, 2.95], "vfov": 38, "focus": 10.5},
+  {"at": 5, "pos": [1.8, -10.5, 2.3], "target": [-0.35, 0, 2.95], "vfov": 38, "focus": 10.5}]}]}

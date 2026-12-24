@@ -1,0 +1,26 @@
+{"schema": "rendom.scene/1", "name": "look_window", "frame": [1080, 1920], "seed": 5,
+ "time": {"rate": [24, 1], "end": 240000, "strikes": {}},
+ "objects": [
+  {"name": "core_left", "class": "wall", "size": [4.6, 0.5, 7.8], "at": [-2.7, 0.02, 3.9], "look": "mortar"},
+  {"name": "core_right", "class": "wall", "size": [4.6, 0.5, 7.8], "at": [2.7, 0.02, 3.9], "look": "mortar"},
+  {"name": "core_low", "class": "wall", "size": [1.0, 0.5, 2.4], "at": [0, 0.02, 1.2], "look": "mortar"},
+  {"name": "core_high", "class": "wall", "size": [1.0, 0.5, 2.7], "at": [0, 0.02, 6.45], "look": "mortar"},
+  {"name": "back", "class": "wall", "size": [2.2, 0.02, 3.4], "at": [0, 0.3, 3.78], "look": "mortar"},
+  {"name": "bars", "class": "window", "size": [0.72, 0.05, 2.52], "at": [0, 0, 0], "look": "iron", "build": {"kind": "pieces", "table": {"file": "made/bars"}}},
+  {"name": "ground", "class": "stage", "size": [600, 600, 0.2], "at": [0, 0, -0.1], "look": "bedrock", "build": {"kind": "plane"}},
+  {"name": "wall", "class": "wall", "size": [10, 1, 8], "at": [0, 0, 0], "look": "slate", "build": {"kind": "pieces", "table": {"file": "made/slit"}}},
+  {"name": "pane", "class": "window", "size": [0.72, 0.04, 2.52], "at": [0, 0.16, 3.78], "look": "flame"}],
+ "looks": {
+  "mortar": {"kind": "material.plain", "values": {"colour": [0.01, 0.011, 0.013], "roughness": 0.95}},
+  "iron": {"kind": "material.metal", "values": {"scale": 0.9}},
+  "slate": {"kind": "material.slate", "values": {}},
+  "bedrock": {"kind": "material.rock"},
+  "flame": {"kind": "material.pane", "values": {"dark_share": 0, "glow": 2.4, "warmth": 2300, "flame_size": 0.75, "flame_rest": 0.22, "cast": 2}},
+  "moon": {"kind": "light.key", "values": {"direction": [-0.92, -0.1, 0.4], "strength": 1.7, "size": 2, "shape": 0.4}},
+  "night": {"kind": "light.sky", "values": {"low": [0.006, 0.01, 0.018], "high": [0.0012, 0.002, 0.004], "fill": [0.008, 0.012, 0.022]}},
+  "fog": {"kind": "air.fog", "values": {"dense": 0.12, "height": 1.3, "patches": 1, "patch_size": 3.5, "haze": 0.003, "colour": [0.004, 0.007, 0.013], "key": 0.14, "halo": 0.05, "halo_size": 1.6}},
+  "finish": {"kind": "picture.finish"}},
+ "tracks": {},
+ "shots": [{"name": "one", "from": 0, "to": 5, "shutter": 0, "camera": [
+  {"at": 0, "pos": [-2.4, -10.5, 1.9], "target": [0, 0, 3.35], "vfov": 34, "focus": 10.6, "aperture": 0.03},
+  {"at": 5, "pos": [-1.4, -10.5, 1.9], "target": [0, 0, 3.35], "vfov": 34, "focus": 10.6, "aperture": 0.03}]}]}

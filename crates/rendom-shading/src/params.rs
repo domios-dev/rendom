@@ -140,7 +140,7 @@ pub trait ParamSet: Pod {
         Ok(())
     }
 
-    /// Takes over the values of a file, `{"slate": {"roughness": 0.8, "color_light": "#3A4A5E"}}`. What the file does
+    /// Takes over the values of a file, `{"slate": {"roughness": 0.8, "colour_light": "#3A4A5E"}}`. What the file does
     /// not name stays as it is. When anything is wrong all mistakes are reported and nothing changes.
     fn read_json(&mut self, text: &str) -> Result<(), Error> {
         let file: Map<String, Json> = serde_json::from_str(text).map_err(|e| {
@@ -433,8 +433,8 @@ param_block! {
     /// A solid stone: slate, honey sandstone, the rock of the island. All sizes are in the metres of the stone itself.
     Stone {
         //                          unit        range            slate               honey               rock
-        color_dark:       colour "linear", 0.0 to 1.0, [[0.018, 0.034, 0.064], [0.360, 0.238, 0.128], [0.020, 0.024, 0.031]], "colour of the darker parts";
-        color_light:      colour "linear", 0.0 to 1.0, [[0.062, 0.115, 0.212], [0.710, 0.515, 0.305], [0.070, 0.082, 0.100]], "colour of the lighter parts";
+        colour_dark:       colour "linear", 0.0 to 1.0, [[0.018, 0.034, 0.064], [0.360, 0.238, 0.128], [0.020, 0.024, 0.031]], "colour of the darker parts";
+        colour_light:      colour "linear", 0.0 to 1.0, [[0.062, 0.115, 0.212], [0.710, 0.515, 0.305], [0.070, 0.082, 0.100]], "colour of the lighter parts";
         tone_spread:      number "share", 0.0 to 1.0, [0.34, 0.32, 0.15], "how much brighter or darker one piece may be than the next";
         warm_spread:      number "share", 0.0 to 0.5, [0.05, 0.08, 0.03], "how much warmer or colder one piece may be than the next";
         mottle:           number "share", 0.0 to 2.0, [0.75, 0.80, 1.1], "strength of the soft clouds of colour";
@@ -459,7 +459,7 @@ param_block! {
         layer_size:       number "m", 0.002 to 5.0, [0.019, 0.045, 0.16], "thickness of the layers the stone was laid down in";
         layer_length:     number "1", 1.0 to 40.0, [9.0, 7.0, 6.0], "length of a layer against its thickness";
         layer_depth:      number "m", 0.0 to 0.3, [0.0028, 0.0007, 0.0], "how far one layer stands out over the next";
-        layer_color:      number "share", 0.0 to 1.0, [0.22, 0.20, 0.0], "how much the colour follows the layers";
+        layer_colour:      number "share", 0.0 to 1.0, [0.22, 0.20, 0.0], "how much the colour follows the layers";
         layer_tilt:       number "degrees", 0.0 to 90.0, [7.0, 4.0, 16.0], "largest tilt of the layers in one piece";
         pit_size:         number "m", 0.001 to 2.0, [0.020, 0.012, 0.05], "distance between the small holes";
         pit_depth:        number "m", 0.0 to 0.2, [0.0006, 0.0011, 0.003], "depth of the small holes";
@@ -489,7 +489,7 @@ param_block! {
 param_block! {
     /// Black water with fine ripples.
     Water {
-        color:         colour "linear", 0.0 to 1.0, [[0.0010, 0.0018, 0.0028]], "what little comes back out of the depth";
+        colour:         colour "linear", 0.0 to 1.0, [[0.0010, 0.0018, 0.0028]], "what little comes back out of the depth";
         mirror:        number "share", 0.0 to 0.2, [0.02], "how much it mirrors, seen from straight above";
         roughness:     number "share", 0.03 to 1.0, [0.035], "roughness between the ripples";
         ripple_size:   number "m", 0.005 to 50.0, [0.16], "length of the longest ripples";
@@ -526,7 +526,7 @@ param_block! {
 param_block! {
     /// Forged iron, dark and worn.
     Metal {
-        color:            colour "linear", 0.0 to 1.0, [[0.46, 0.43, 0.40]], "colour of the bare metal";
+        colour:            colour "linear", 0.0 to 1.0, [[0.46, 0.43, 0.40]], "colour of the bare metal";
         roughness:        number "share", 0.03 to 1.0, [0.30], "roughness of the bare metal";
         roughness_spread: number "share", 0.0 to 0.5, [0.10], "how much the roughness changes from place to place";
         hammer_size:      number "m", 0.002 to 5.0, [0.045], "size of the marks of the hammer";
@@ -534,7 +534,7 @@ param_block! {
         hammer_edge:      number "1", 2.0 to 40.0, [5.0], "how sharp the marks meet";
         scale:            number "share", 0.0 to 1.0, [0.45], "how much of it is covered with dark scale";
         scale_size:       number "m", 0.002 to 10.0, [0.055], "size of the patches of scale";
-        scale_color:      colour "linear", 0.0 to 1.0, [[0.020, 0.018, 0.017]], "colour of the scale";
+        scale_colour:      colour "linear", 0.0 to 1.0, [[0.020, 0.018, 0.017]], "colour of the scale";
         scale_roughness:  number "share", 0.03 to 1.0, [0.55], "roughness of the scale";
         tone_spread:      number "share", 0.0 to 1.0, [0.12], "how much brighter or darker one piece may be than the next";
     }

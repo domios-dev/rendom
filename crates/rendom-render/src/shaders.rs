@@ -79,7 +79,12 @@ impl Shaders {
             // The engine's own passes compile, so a mistake there is a film function that is
             // missing or has another signature. The author must not repair the engine.
             let place = error.place.as_ref();
-            let ours = [ENGINE, rendom_geometry::SLANG_FOLDER].map(|f| f.replace('\\', "/"));
+            let ours = [
+                ENGINE,
+                rendom_geometry::SLANG_FOLDER,
+                rendom_look::SLANG_FOLDER,
+            ]
+            .map(|f| f.replace('\\', "/"));
             if place.is_some_and(|place| ours.iter().any(|folder| place.file.starts_with(folder))) {
                 error.next = "write the film's function with its name and signature as they stand \
                               in crates/rendom-core/slang/film.slang"
@@ -110,6 +115,7 @@ impl Shaders {
         let roots = [
             (self.folder.as_path(), "film"),
             (Path::new(ENGINE), "render"),
+            (Path::new(rendom_look::SLANG_FOLDER), "look"),
             (Path::new(rendom_core::SLANG_FOLDER), "core"),
             (Path::new(rendom_motion::SLANG_FOLDER), "motion"),
             (Path::new(rendom_geometry::SLANG_FOLDER), "geometry"),
