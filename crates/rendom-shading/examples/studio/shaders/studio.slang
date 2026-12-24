@@ -58,7 +58,7 @@ Lamp lamp(uint i)
 {
     StudioLight l = i == 0 ? studio[0].key : studio[0].rim;
     float a = radians(l.azimuth), e = radians(l.elevation);
-    Lamp o = { float3(cos(e) * sin(a), -cos(e) * cos(a), sin(e)), cos(radians(0.5 * l.size)), l.color * l.strength };
+    Lamp o = { float3(cos(e) * sin(a), -cos(e) * cos(a), sin(e)), cos(radians(0.5 * l.size)), l.colour * l.strength };
     return o;
 }
 float solid(float cone) { return TURN * (1.0 - cone); }
@@ -206,7 +206,7 @@ Skin surface_at(Hit h, float3 to_eye, float path, out float3 plain)
     if (frame.white != 0)
     {
         s.glow = float3(0.0);
-        if (o.material == 5) s.mirror = float3(1.0); else s.color = float3(1.0);
+        if (o.material == 5) s.mirror = float3(1.0); else s.colour = float3(1.0);
     }
     return s;
 }
@@ -215,7 +215,7 @@ Skin surface_at(Hit h, float3 to_eye, float path, out float3 plain)
 float mirror_part(Skin s, float nv)
 {
     float3 m = mirrored(s.mirror, nv, s.roughness);
-    float a = max(m.r, max(m.g, m.b)), b = max(s.color.r, max(s.color.g, s.color.b)) * (1.0 - a);
+    float a = max(m.r, max(m.g, m.b)), b = max(s.colour.r, max(s.colour.g, s.colour.b)) * (1.0 - a);
     return clamp(a / max(a + b, 1e-6), 0.15, 0.95);
 }
 float taken(Skin s, float3 l, float3 v)

@@ -1,0 +1,872 @@
+//! The passes of the look, in the order of `docs/ARCHITECTURE.md`, section 8.
+
+use crate::SLANG_FOLDER;
+use crate::kinds::{self, Block, LookStage, Own};
+use bytemuck::{NoUninit, Pod, Zeroable};
+use rendom_core::math::{Turn, Vec3};
+use rendom_core::{
+    Error, Failure, Hit, Name, PieceNow, PieceRest, Ray, Strikes, TICKS_PER_SECOND, Tick,
+};
+use rendom_gpu::{Format, ImageDesc, Kernel};
+use rendom_graph::{BufferId, Graph, Id, PassBuilder};
+use rendom_scene::{FrameState, Look as SceneLook, Object, Scene};
+use rendom_shader::ShaderSource;
+use rendom_shading::params;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// Text of the module `names` for a film function, and for one look the places of its values.
+pub type Names = fn(&Scene, Option<&SceneLook>) -> Result<String, Error>;
+/// The numbers behind [`Names`] at one moment, never none.
+pub type Values = fn(&FrameState, Option<&SceneLook>) -> Vec<f32>;
+
+/// Makes a kernel of a shader; the caller keeps what is compiled already.
+pub type Compile<'c> = &'c mut dyn FnMut(&ShaderSource) -> Result<Kernel, Error>;
+
+/// What the look needs to know of a film.
+#[derive(Clone, Copy)]
+pub struct Film<'a> {
+    /// The scene; its `looks` are the values.
+    pub scene: &'a Scene,
+    /// When things happen, for panes that move.
+    pub strikes: &'a Strikes,
+    /// The folder of the scene file; the film's shaders are named relative to it.
+    pub folder: &'a Path,
+    /// Writes the module `names`.
+    pub names: Names,
+    /// Fills the buffer behind it.
+    pub values: Values,
+}
+
+/// Who answers rays. The buffers hold the records of `rendom-core`.
+pub trait Rays {
+    /// One `Hit` for each `Ray` of a picture, row by row.
+    fn trace(&self, g: &mut Graph, rays: BufferId, hits: BufferId, size: [u32; 2]);
+    /// One `u32` for each of `count` rays: 1 free, 0 blocked. A ray of length 0 is free.
+    fn shadow(&self, g: &mut Graph, rays: BufferId, free: BufferId, count: u32);
+}
+
+/// One sample of a frame.
+#[derive(Clone, Copy)]
+pub struct Moment<'a> {
+    /// Camera and tracks at this very tick.
+    pub state: &'a FrameState,
+    /// The tick as the card counts.
+    pub tick: i32,
+    /// Number of the frame.
+    pub frame: u32,
+    /// Number of the sample.
+    pub sample: u32,
+    /// Width and height of the picture in pixels.
+    pub size: [u32; 2],
+}
+
+/// What a sample leaves behind.
+#[derive(Clone, Copy)]
+pub struct Seen {
+    /// Its light: `float3` for each pixel, linear.
+    pub light: BufferId,
+    /// The hits of the camera's rays, for the layers and for dust.
+    pub hits: BufferId,
+}
+
+/// The finished frame.
+#[derive(Clone, Copy)]
+pub struct Finished {
+    /// The mean of all samples: `float3` for each pixel, linear, before tone curve and grain.
+    pub linear: BufferId,
+    /// The picture: `float3` for each pixel, 0 to 1, as sRGB numbers of a PNG.
+    pub picture: BufferId,
+}
+
+/// The same fields as `LookFrame` in slang/look.slang.
+#[repr(C)]
+#[derive(Clone, Copy, NoUninit)]
+struct LookFrame {
+    eye: Vec3,
+    lens: f32,
+    right: Vec3,
+    focus: f32,
+    middle: Vec3,
+    pixel: f32,
+    up: Vec3,
+    sample: u32,
+    size: [u32; 2],
+    seed: [u32; 2],
+    tick: i32,
+    frame: u32,
+    time: f32,
+    bounce: u32,
+    bounces: u32,
+    objects: u32,
+    lamps: u32,
+    spots: u32,
+    places: u32,
+    place_key: u32,
+    place_rim: u32,
+    place_lamp: u32,
+    place_spot: u32,
+    place_beam: u32,
+}
+
+const NONE: u32 = u32::MAX;
+/// Patterns fade where they are finer than a pixel of a picture with so many rows, also when a smaller one is drawn.
+/// Otherwise a preview shows other ripples and other splits than the final, and no number of samples repairs that.
+pub const DETAIL_ROWS: u32 = 1920;
+/// Bytes of `Shown`, `Path`, `Pick` and `Lamp` in slang/look.slang; a test compares them.
+const SHOWN: u64 = 56;
+const PATH: u64 = 32;
+const PICK: u64 = 8;
+const LAMP: u64 = 64;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Named {
+    object: u32,
+    family: u32,
+    slot: u32,
+    unused: u32,
+}
+
+/// A lamp before its brightness is known: `LampAt` in slang/lamps.slang.
+#[repr(C)]
+#[derive(Clone, Copy, NoUninit)]
+struct LampAt {
+    place: Vec3,
+    seed: u32,
+    turn: Turn,
+    size: Vec3,
+    pane: u32,
+    colour: Vec3,
+    index: u32,
+    radius: f32,
+    cast: f32,
+    unused: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, NoUninit)]
+struct Finish {
+    size: [u32; 2],
+    small: [u32; 2],
+    frame: u32,
+    share: f32,
+    way: u32,
+}
+
+/// The families of materials that share a pass. The number is that in slang/look.slang.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Family {
+    Plain,
+    Stone,
+    Water,
+    Pane,
+    Metal,
+    /// A look of the film with its own shader: place in the list of these looks.
+    Film(u32),
+}
+
+impl Family {
+    fn number(self) -> u32 {
+        match self {
+            Family::Plain => 0,
+            Family::Stone => 1,
+            Family::Water => 2,
+            Family::Pane => 3,
+            Family::Metal => 4,
+            Family::Film(i) => 5 + i,
+        }
+    }
+    fn pass(self) -> &'static str {
+        match self {
+            Family::Plain => "surface.plain",
+            Family::Stone => "surface.stone",
+            Family::Water => "surface.water",
+            Family::Pane => "surface.pane",
+            Family::Metal => "surface.metal",
+            Family::Film(_) => "surface.film",
+        }
+    }
+}
+
+fn family(kind: &str) -> Option<Family> {
+    Some(match kind {
+        "material.plain" => Family::Plain,
+        "material.slate" | "material.honey" | "material.rock" => Family::Stone,
+        "material.water" => Family::Water,
+        "material.pane" => Family::Pane,
+        "material.metal" => Family::Metal,
+        _ => return None,
+    })
+}
+
+/// Pieces of one object made of a `material.pane`.
+struct Panes {
+    object: usize,
+    look: Name,
+    rest: Vec<PieceRest>,
+    moves: bool,
+}
+
+struct OurKernels {
+    camera: Kernel,
+    lamps: Kernel,
+    ask: Kernel,
+    air: Kernel,
+    light: Kernel,
+    add: Kernel,
+    divide: Kernel,
+    small: Kernel,
+    blur: Kernel,
+    last: Kernel,
+}
+
+/// The look of a film: its shaders, and what they need.
+pub struct Look<'a> {
+    film: Film<'a>,
+    ours: OurKernels,
+    surfaces: Vec<(Family, Kernel)>,
+    /// Each material look with its family.
+    families: BTreeMap<Name, Family>,
+    film_looks: Vec<Name>,
+    panes: Vec<Panes>,
+}
+
+fn include(text: &Path) -> String {
+    let path = std::path::absolute(text).unwrap_or_else(|_| text.into());
+    format!(
+        "#include \"{}\"\n",
+        path.to_string_lossy().replace('\\', "/")
+    )
+}
+
+/// Binds what the shader really uses; the compiler drops the rest.
+struct Bind<'g, 'k> {
+    pass: PassBuilder<'g>,
+    kernel: &'k Kernel,
+}
+
+impl<'g, 'k> Bind<'g, 'k> {
+    fn new(g: &'g mut Graph, name: &str, kernel: &'k Kernel) -> Self {
+        Bind {
+            pass: g.pass(name, kernel),
+            kernel,
+        }
+    }
+    fn wants(&self, name: &str) -> bool {
+        self.kernel.layout().param(name).is_some()
+    }
+    fn constants<T: NoUninit>(mut self, name: &str, value: &T) -> Self {
+        if self.wants(name) {
+            self.pass = self.pass.constants(name, value);
+        }
+        self
+    }
+    fn read(mut self, name: &str, id: impl Into<Id>) -> Self {
+        if self.wants(name) {
+            self.pass = self.pass.read(name, id);
+        }
+        self
+    }
+    fn write(mut self, name: &str, id: impl Into<Id>) -> Self {
+        self.pass = self.pass.write(name, id);
+        self
+    }
+    fn update(mut self, name: &str, id: impl Into<Id>) -> Self {
+        if self.wants(name) {
+            self.pass = self.pass.update(name, id);
+        }
+        self
+    }
+    fn threads(self, size: [u32; 2]) {
+        self.pass.threads([size[0], size[1], 1]);
+    }
+}
+
+/// The values of all looks at one moment, in the buffers of the frame.
+struct Buffers {
+    stage: BufferId,
+    named: BufferId,
+    slots: BTreeMap<u32, BufferId>,
+    casts: BufferId,
+    spots: BufferId,
+    film: Vec<BufferId>,
+    film_all: BufferId,
+    places: Vec<LampAt>,
+    objects: u32,
+    spot_count: u32,
+    set: LookStage,
+}
+
+fn list<T: NoUninit + Zeroable>(g: &mut Graph, name: &str, data: &[T]) -> BufferId {
+    // a buffer cannot be empty
+    let nothing = [T::zeroed()];
+    let data = if data.is_empty() { &nothing } else { data };
+    let id = g.temp_buffer(name, size_of_val(data) as u64);
+    g.upload(id, data);
+    id
+}
+
+/// The values of a look of stone at rest, for the geometry, which carves its relief. `None`: it is no stone.
+pub fn stone_of(scene: &Scene, look: &Name) -> Result<Option<rendom_shading::Stone>, Error> {
+    let Some(found) = scene.looks.get(look) else {
+        return Ok(None);
+    };
+    let shading = kinds::block(look, found, &BTreeMap::new())?.shading;
+    Ok(match found.kind.as_str() {
+        "material.slate" => Some(shading.slate),
+        "material.honey" => Some(shading.honey),
+        "material.rock" => Some(shading.rock),
+        _ => None,
+    })
+}
+
+impl<'a> Look<'a> {
+    /// Everything that is wrong with the looks of a scene; asks no card.
+    pub fn check(scene: &Scene) -> Vec<Error> {
+        kinds::check(scene)
+    }
+
+    /// Checks the looks and compiles the shaders they need, the film's own among them.
+    pub fn new(film: Film<'a>, compile: Compile) -> Result<Self, Error> {
+        if let Some(error) = Error::all(kinds::check(film.scene)) {
+            return Err(error);
+        }
+        let library: Vec<(&str, String)> = rendom_shading::slang_files();
+        let own = params::slang_file::<Own>("LOOK_OWN");
+        // both sets are made of the same structs, so the second gives only its own
+        let stage = params::slang_file::<LookStage>("LOOK_STAGE");
+        let stage = stage
+            .split("struct LookStage")
+            .nth(1)
+            .map(|body| format!("struct LookStage{}", body.replace("#endif", "")))
+            .unwrap_or_default();
+        let own = own.replace("#endif", &format!("{stage}\n#endif"));
+        let source = |file: &str| {
+            let mut source = ShaderSource::file(format!("{SLANG_FOLDER}/{file}.slang"))
+                .include_dir(rendom_core::SLANG_FOLDER)
+                .include_dir(SLANG_FOLDER)
+                .with_file("look_params.slang", own.as_str());
+            for (name, text) in &library {
+                source = source.with_file(name, text.as_str());
+            }
+            source
+        };
+        let theirs = |source: ShaderSource, name: &str, file: &str, look| {
+            let path: PathBuf = film.folder.join(file);
+            if !path.is_file() {
+                return Err(Error::new(
+                    Failure::NotFound,
+                    "look.no_shader",
+                    format!(
+                        "the scene names \"{file}\", but {} is not there",
+                        path.display()
+                    ),
+                    "write the file, or correct its name; it is relative to the scene file",
+                ));
+            }
+            let names = (film.names)(film.scene, look)?;
+            Ok(source
+                .with_file(name, include(&path))
+                .with_file("names.slang", names)
+                .include_dir(path.parent().unwrap_or(film.folder)))
+        };
+
+        let mut families = BTreeMap::new();
+        let mut film_looks = Vec::new();
+        for (name, look) in &film.scene.looks {
+            if let Some(f) = family(look.kind.as_str()) {
+                families.insert(name.clone(), f);
+            } else if look.surface.is_some() {
+                families.insert(name.clone(), Family::Film(film_looks.len() as u32));
+                film_looks.push(name.clone());
+            }
+        }
+        // each hit belongs to one family; the first pass stands for the buffer being written
+        let mut used: Vec<Family> = vec![Family::Plain];
+        used.extend(
+            film.scene
+                .objects
+                .iter()
+                .filter_map(|o| families.get(&o.look)),
+        );
+        used.sort();
+        used.dedup();
+        let mut surfaces = Vec::new();
+        for f in used {
+            let mut s = source("surface")
+                .define("FAMILY", f.number().min(5))
+                .define("FAMILY_NUMBER", format!("{}u", f.number()));
+            if let Family::Film(i) = f {
+                let look = &film.scene.looks[&film_looks[i as usize]];
+                let file = look.surface.as_deref().unwrap_or_default();
+                s = theirs(s, "film_surface.slang", file, Some(look))?;
+            }
+            surfaces.push((f, compile(&s)?));
+        }
+        let with = |file: &str, name: &str, define: &str, own: &Option<String>| {
+            let s = source(file).define(define, u32::from(own.is_some()));
+            match own {
+                Some(path) => theirs(s, name, path, None),
+                None => Ok(s),
+            }
+        };
+        let films = &film.scene.film;
+        let air = with("air", "film_air.slang", "FILM_AIR", &films.air)?;
+        let light = with("light", "film_light.slang", "FILM_LIGHT", &films.light)?;
+        let mut add = |s: ShaderSource| compile(&s);
+        let finish = |part: &str| {
+            let mut s = source("finish");
+            for p in ["DIVIDE", "SMALL", "BLUR", "LAST"] {
+                s = s.define(p, u32::from(p == part));
+            }
+            s
+        };
+        let ours = OurKernels {
+            camera: add(source("camera"))?,
+            lamps: add(source("lamps"))?,
+            ask: add(source("ask"))?,
+            air: add(air)?,
+            light: add(light)?,
+            add: add(source("add"))?,
+            divide: add(finish("DIVIDE"))?,
+            small: add(finish("SMALL"))?,
+            blur: add(finish("BLUR"))?,
+            last: add(finish("LAST"))?,
+        };
+        let mut panes = Vec::new();
+        for (i, object) in film.scene.objects.iter().enumerate() {
+            if families.get(&object.look) != Some(&Family::Pane) {
+                continue;
+            }
+            if let Some((table, graph)) = object.pieces() {
+                panes.push(Panes {
+                    object: i,
+                    look: object.look.clone(),
+                    rest: table.pieces(object.id())?,
+                    moves: *graph != Default::default(),
+                });
+            }
+        }
+        Ok(Self {
+            film,
+            ours,
+            surfaces,
+            families,
+            film_looks,
+            panes,
+        })
+    }
+
+    /// Takes over a changed scene. When `compile` keeps its kernels, other values cost next to nothing.
+    pub fn update(&mut self, film: Film<'a>, compile: Compile) -> Result<(), Error> {
+        *self = Self::new(film, compile)?;
+        Ok(())
+    }
+
+    fn blocks(&self, state: &FrameState) -> Result<BTreeMap<&'a Name, Block>, Error> {
+        let looks = self.film.scene.looks.iter();
+        looks
+            .map(|(name, look)| Ok((name, kinds::block(name, look, &state.values)?)))
+            .collect()
+    }
+
+    fn values(&self, g: &mut Graph, m: &Moment) -> Result<Buffers, Error> {
+        let blocks = self.blocks(m.state)?;
+        let scene = self.film.scene;
+        let mut set = LookStage::default();
+        (set.key.strength, set.rim.strength) = (0.0, 0.0);
+        (set.fog.haze, set.fog.dense, set.fog.bands) = (0.0, 0.0, 0.0);
+        let (mut spots, mut plains, mut stones) = (vec![], vec![], vec![]);
+        let (mut waters, mut pane_values, mut metals, mut casts) = (vec![], vec![], vec![], vec![]);
+        let mut slots: BTreeMap<&Name, u32> = BTreeMap::new();
+        let mut places = Vec::new();
+        let mut lights = 2;
+        for (name, block) in &blocks {
+            let (own, shading) = (&block.own, &block.shading);
+            macro_rules! slot {
+                ($list:ident, $value:expr) => {{
+                    slots.insert(*name, $list.len() as u32);
+                    $list.push($value);
+                }};
+            }
+            match scene.looks[*name].kind.as_str() {
+                "material.slate" => slot!(stones, shading.slate),
+                "material.honey" => slot!(stones, shading.honey),
+                "material.rock" => slot!(stones, shading.rock),
+                "material.water" => slot!(waters, shading.water),
+                "material.metal" => slot!(metals, shading.metal),
+                "material.plain" => slot!(plains, own.plain),
+                "material.pane" => {
+                    casts.push(own.pane);
+                    slot!(pane_values, shading.pane);
+                }
+                "light.key" => set.key = own.key,
+                "light.rim" => set.rim = own.rim,
+                "light.sky" => set.sky = own.sky,
+                "air.fog" => set.fog = own.fog,
+                "picture.finish" => set.sampling = own.finish,
+                "light.spot" => {
+                    spots.push(own.spot);
+                    lights += 1;
+                }
+                _ => {}
+            }
+        }
+        for (name, block) in &blocks {
+            if scene.looks[*name].kind.as_str() == "light.small" {
+                let s = block.own.small;
+                places.push(LampAt {
+                    place: s.place,
+                    seed: 0,
+                    turn: [0.0, 0.0, 0.0, 1.0],
+                    size: [0.0; 3],
+                    pane: NONE,
+                    colour: s.colour.map(|c| c * s.strength),
+                    index: lights,
+                    radius: s.size,
+                    cast: 1.0,
+                    unused: [0.0; 2],
+                });
+                lights += 1;
+            }
+        }
+        for panes in &self.panes {
+            let block = &blocks[&panes.look];
+            let cast = block.own.pane.cast;
+            if cast <= 0.0 || block.shading.pane.glow <= 0.0 {
+                continue;
+            }
+            let object: &Object = &scene.objects[panes.object];
+            let now: Option<Vec<PieceNow>> = if panes.moves {
+                object.pieces_at(self.film.strikes, Tick(m.tick.into()))?
+            } else {
+                None
+            };
+            for (row, rest) in panes.rest.iter().enumerate() {
+                let now = now
+                    .as_ref()
+                    .map_or_else(|| rest.resting(row as u32), |now| now[row]);
+                if now.size.contains(&0.0) {
+                    continue;
+                }
+                places.push(LampAt {
+                    place: rest.middle(&now),
+                    seed: rest.seed,
+                    turn: now.turn,
+                    size: now.size,
+                    pane: slots[&panes.look],
+                    colour: rest.colour,
+                    index: lights + row as u32,
+                    radius: 0.0,
+                    cast,
+                    unused: [0.0; 2],
+                });
+            }
+            lights += panes.rest.len() as u32;
+        }
+        let mut named: Vec<Named> = scene
+            .objects
+            .iter()
+            .filter_map(|o| {
+                Some(Named {
+                    object: o.id().0,
+                    family: self.families.get(&o.look)?.number(),
+                    slot: slots.get(&o.look).copied().unwrap_or(0),
+                    unused: 0,
+                })
+            })
+            .collect();
+        named.sort_by_key(|n| n.object);
+        let film_looks = self.film_looks.iter().map(|name| &scene.looks[name]);
+        let film: Vec<BufferId> = film_looks
+            .map(|look| list(g, "film values", &(self.film.values)(m.state, Some(look))))
+            .collect();
+        Ok(Buffers {
+            stage: list(g, "stage", &[set]),
+            objects: named.len() as u32,
+            named: list(g, "named", &named),
+            slots: BTreeMap::from([
+                (0, list(g, "plains", &plains)),
+                (1, list(g, "stones", &stones)),
+                (2, list(g, "waters", &waters)),
+                (3, list(g, "panes", &pane_values)),
+                (4, list(g, "metals", &metals)),
+            ]),
+            casts: list(g, "casts", &casts),
+            spots: list(g, "spots", &spots),
+            film,
+            film_all: list(g, "film values", &(self.film.values)(m.state, None)),
+            places,
+            spot_count: spots.len() as u32,
+            set,
+        })
+    }
+
+    /// The passes of one sample. `rest` holds the `PieceRest` of all rows; the geometry must stand at the same moment.
+    pub fn sample(
+        &self,
+        g: &mut Graph,
+        m: &Moment,
+        rest: BufferId,
+        geometry: &impl Rays,
+    ) -> Result<Seen, Error> {
+        let v = self.values(g, m)?;
+        let [width, height] = m.size;
+        let pixels = width * height;
+        let camera = &m.state.camera;
+        let [right, middle, up] = camera.frame(width as f32 / height as f32);
+
+        // a place in the list of shadow rays only for lights that are on
+        let mut places = 0;
+        let mut place = |on: bool| {
+            let at = if on { places } else { NONE };
+            places += u32::from(on);
+            at
+        };
+        let fog = &v.set.fog;
+        let foggy = fog.haze > 0.0 || fog.dense > 0.0 || fog.bands > 0.0;
+        let film_air = self.film.scene.film.air.is_some();
+        let place_key = place(v.set.key.strength > 0.0);
+        let place_rim = place(v.set.rim.strength > 0.0);
+        let place_lamp = place(!v.places.is_empty());
+        let place_spot = place(v.spot_count > 0);
+        let place_beam = place(v.spot_count > 0 && foggy);
+        let places = places.max(1);
+
+        let seed = self.film.scene.seed;
+        let mut frame = LookFrame {
+            eye: camera.pos,
+            lens: 0.5 * camera.aperture,
+            right,
+            focus: camera.focus,
+            middle,
+            pixel: camera.pixel_size(1.0, height.max(DETAIL_ROWS)),
+            up,
+            sample: m.sample,
+            size: m.size,
+            seed: [seed as u32, (seed >> 32) as u32],
+            tick: m.tick,
+            frame: m.frame,
+            time: (f64::from(m.tick) / TICKS_PER_SECOND as f64) as f32,
+            bounce: 0,
+            bounces: v.set.sampling.bounces.round() as u32,
+            objects: v.objects,
+            lamps: v.places.len() as u32,
+            spots: v.spot_count,
+            places,
+            place_key,
+            place_rim,
+            place_lamp,
+            place_spot,
+            place_beam,
+        };
+        let lamps = g.temp_buffer("lamps", LAMP * v.places.len().max(1) as u64);
+        if v.places.is_empty() {
+            g.fill(lamps, 0);
+        } else {
+            let at = list_lamps(g, &v.places);
+            Bind::new(g, "lamps", &self.ours.lamps)
+                .constants("frame", &frame)
+                .read("places", at)
+                .read("panes", v.slots[&3])
+                .write("lamps", lamps)
+                .threads([frame.lamps, 1]);
+        }
+
+        let per_pixel =
+            |g: &mut Graph, name: &str, bytes: u64| g.temp_buffer(name, bytes * u64::from(pixels));
+        let rays = per_pixel(g, "rays", size_of::<Ray>() as u64);
+        let paths = per_pixel(g, "paths", PATH);
+        let light = per_pixel(g, "light", 12);
+        Bind::new(g, "camera", &self.ours.camera)
+            .constants("frame", &frame)
+            .write("rays", rays)
+            .write("paths", paths)
+            .write("light", light)
+            .threads(m.size);
+
+        let mut first = None;
+        for bounce in 0..=frame.bounces {
+            frame.bounce = bounce;
+            let hits = per_pixel(g, "hits", size_of::<Hit>() as u64);
+            geometry.trace(g, rays, hits, m.size);
+            first.get_or_insert(hits);
+
+            let shown = per_pixel(g, "shown", SHOWN);
+            for (family, kernel) in &self.surfaces {
+                let values = match family {
+                    Family::Film(i) => v.film[*i as usize],
+                    _ => v.film_all,
+                };
+                let mut pass = Bind::new(g, family.pass(), kernel)
+                    .constants("frame", &frame)
+                    .read("hits", hits)
+                    .read("rays", rays)
+                    .read("named", v.named)
+                    .read("rest", rest)
+                    .read("casts", v.casts)
+                    .read("film_values", values);
+                for (number, name) in ["plains", "stones", "waters", "panes", "metals"]
+                    .iter()
+                    .enumerate()
+                {
+                    pass = pass.read(name, v.slots[&(number as u32)]);
+                }
+                if *family == Family::Plain {
+                    pass.write("shown", shown)
+                } else {
+                    pass.update("shown", shown)
+                }
+                .threads(m.size);
+            }
+
+            let asked = per_pixel(g, "asked", size_of::<Ray>() as u64 * u64::from(places));
+            let picks = per_pixel(g, "picks", PICK);
+            Bind::new(g, "ask", &self.ours.ask)
+                .constants("frame", &frame)
+                .read("hits", hits)
+                .read("rays", rays)
+                .read("stage", v.stage)
+                .read("lamps", lamps)
+                .read("spots", v.spots)
+                .write("asked", asked)
+                .write("picks", picks)
+                .threads(m.size);
+            let free = per_pixel(g, "free", 4 * u64::from(places));
+            geometry.shadow(g, asked, free, pixels * places);
+            if foggy || film_air {
+                Bind::new(g, "air", &self.ours.air)
+                    .constants("frame", &frame)
+                    .read("hits", hits)
+                    .read("rays", rays)
+                    .read("stage", v.stage)
+                    .read("lamps", lamps)
+                    .read("spots", v.spots)
+                    .read("free", free)
+                    .read("film_values", v.film_all)
+                    .update("paths", paths)
+                    .update("light", light)
+                    .threads(m.size);
+            }
+            Bind::new(g, "light", &self.ours.light)
+                .constants("frame", &frame)
+                .read("hits", hits)
+                .read("shown", shown)
+                .read("stage", v.stage)
+                .read("lamps", lamps)
+                .read("spots", v.spots)
+                .read("asked", asked)
+                .read("free", free)
+                .read("picks", picks)
+                .read("film_values", v.film_all)
+                .update("rays", rays)
+                .update("paths", paths)
+                .update("light", light)
+                .threads(m.size);
+        }
+        Ok(Seen {
+            light,
+            hits: first.expect("the camera's rays are always traced"),
+        })
+    }
+
+    /// Adds the light of a sample to the sum of the frame, 12 bytes for each pixel. Samples in the order 0, 1, 2 ...
+    pub fn add(&self, g: &mut Graph, light: BufferId, sum: BufferId, m: &Moment) {
+        let pixels = m.size[0] * m.size[1];
+        let pass = Bind::new(g, "add", &self.ours.add)
+            .constants("add", &[pixels, m.sample])
+            .read("light", light);
+        if m.sample == 0 {
+            pass.write("sum", sum)
+        } else {
+            pass.update("sum", sum)
+        }
+        .threads([pixels, 1]);
+    }
+
+    /// From the sum of `samples` samples to the picture. `state` is that at the frame's own tick.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish(
+        &self,
+        g: &mut Graph,
+        sum: BufferId,
+        state: &FrameState,
+        size: [u32; 2],
+        samples: u32,
+        frame: u32,
+    ) -> Result<Finished, Error> {
+        let looks = &self.film.scene.looks;
+        let mut post = rendom_shading::Look::default().post;
+        if let Some((name, look)) = looks.iter().find(|l| l.1.kind.as_str() == "picture.finish") {
+            post = kinds::block(name, look, &state.values)?.shading.post;
+        }
+        // the glow is made in a picture of 480 rows at every size, so it is the same at every size
+        let rows = 480.min(size[1]);
+        let small = [
+            ((size[0] * rows) as f32 / size[1] as f32).round().max(1.0) as u32,
+            rows,
+        ];
+        let f = Finish {
+            size,
+            small,
+            frame,
+            share: 1.0 / samples as f32,
+            way: 0,
+        };
+        let post = list(g, "post", &[post]);
+        let whole = ImageDesc::new(size[0], size[1], Format::Rgba32Float);
+        let tiny = ImageDesc::new(small[0], small[1], Format::Rgba32Float);
+        let picture = g.temp_image("mean", whole);
+        let linear = g.temp_buffer("linear", 12 * u64::from(size[0] * size[1]));
+        Bind::new(g, "divide", &self.ours.divide)
+            .constants("finish", &f)
+            .read("sum", sum)
+            .write("result", picture)
+            .write("linear", linear)
+            .threads(size);
+        let start = g.temp_image("small", tiny);
+        Bind::new(g, "bloom", &self.ours.small)
+            .constants("finish", &f)
+            .read("picture", picture)
+            .write("result", start)
+            .threads(small);
+        let mut glows = Vec::new();
+        for ring in 0..3 {
+            let (half, full) = (g.temp_image("blur", tiny), g.temp_image("glow", tiny));
+            for (way, from, to) in [(0, start, half), (1, half, full)] {
+                let f = Finish {
+                    way: ring * 2 + way,
+                    ..f
+                };
+                Bind::new(g, "bloom", &self.ours.blur)
+                    .constants("finish", &f)
+                    .read("post", post)
+                    .read("picture", from)
+                    .write("result", to)
+                    .threads(small);
+            }
+            glows.push(full);
+        }
+        let out = g.temp_buffer("picture", 12 * u64::from(size[0] * size[1]));
+        Bind::new(g, "finish", &self.ours.last)
+            .constants("finish", &f)
+            .read("post", post)
+            .read("picture", picture)
+            .read("glow0", glows[0])
+            .read("glow1", glows[1])
+            .read("glow2", glows[2])
+            .write("result", out)
+            .threads(size);
+        Ok(Finished {
+            linear,
+            picture: out,
+        })
+    }
+}
+
+fn list_lamps(g: &mut Graph, places: &[LampAt]) -> BufferId {
+    let id = g.temp_buffer("lamp places", size_of_val(places) as u64);
+    g.upload(id, places);
+    id
+}

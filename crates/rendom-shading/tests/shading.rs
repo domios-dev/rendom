@@ -76,12 +76,12 @@ fn every_default_is_in_range_and_every_name_is_there_once() {
 #[test]
 fn a_file_changes_values_and_mistakes_are_refused_together() {
     let mut look = Look::default();
-    look.read_json(r##"{"slate": {"roughness": 0.5, "color_light": "#FFFFFF"}, "honey": {"color_dark": [0.1, 0.2, 0.3]}}"##).unwrap();
+    look.read_json(r##"{"slate": {"roughness": 0.5, "colour_light": "#FFFFFF"}, "honey": {"colour_dark": [0.1, 0.2, 0.3]}}"##).unwrap();
     assert_eq!(
         (
             look.slate.roughness,
-            look.slate.color_light,
-            look.honey.color_dark
+            look.slate.colour_light,
+            look.honey.colour_dark
         ),
         (0.5, [1.0; 3], [0.1, 0.2, 0.3])
     );
@@ -177,10 +177,10 @@ fn rust_and_slang_lay_the_parameters_out_the_same_way() {
     let at = |v: &f32| (v as *const f32 as usize - looks.as_ptr() as usize) / 4;
     let word = |n: &str| rows::<Look>().find(|r| r.name() == n).unwrap().word;
     assert_eq!(at(&looks[0].slate.wet_flat), word("slate.wet_flat"));
-    assert_eq!(at(&looks[0].rock.color_light[0]), word("rock.color_light"));
+    assert_eq!(at(&looks[0].rock.colour_light[0]), word("rock.colour_light"));
     assert_eq!(
-        at(&looks[0].metal.scale_color[0]),
-        word("metal.scale_color")
+        at(&looks[0].metal.scale_colour[0]),
+        word("metal.scale_colour")
     );
     assert_eq!(at(&looks[0].post.grain_shadow), word("post.grain_shadow"));
 }
@@ -644,7 +644,7 @@ fn every_value_changes_the_picture_and_none_needs_a_compile() {
             ("pit_share", 0.5),
             ("wear", 0.5),
             ("layer_depth", 0.003),
-            ("layer_color", 0.3),
+            ("layer_colour", 0.3),
             ("split_share", 0.05),
             ("far", 0.003),
         ] {

@@ -69,22 +69,22 @@ Skin stone(float3 point, float3 normal, float3 up, float edge, float pixel, uint
     float grain = speckles(point, s.speckle_size, pixel, 231) - 0.5;
     float cloud = bumps(point, s.mottle_size, s.mottle_rough, 0.0, 6, pixel, 241).height;
     float bed = layers(point + 0.31, stone_bed(seed, s), s.layer_size * 1.7, s.layer_length * 1.5, pixel, 251).height;
-    float3 color = lerp(s.color_dark, s.color_light, saturate(0.5 + 0.8 * s.mottle * cloud + 0.4 * s.layer_color * bed));
-    color *= 1.0 + 1.6 * s.speckle * grain;
-    color *= 1.0 + s.cavity * min(low, 0.35);
+    float3 colour = lerp(s.colour_dark, s.colour_light, saturate(0.5 + 0.8 * s.mottle * cloud + 0.4 * s.layer_colour * bed));
+    colour *= 1.0 + 1.6 * s.speckle * grain;
+    colour *= 1.0 + s.cavity * min(low, 0.35);
 
-    color *= 1.0 - s.split_dark * split;
+    colour *= 1.0 - s.split_dark * split;
 
     // each piece has its own tone
     float warm = s.warm_spread * (2.0 * piece_random(seed, 12) - 1.0);
-    color *= (1.0 + s.tone_spread * (2.0 * piece_random(seed, 11) - 1.0)) * float3(1.0 + warm, 1.0, 1.0 - warm);
+    colour *= (1.0 + s.tone_spread * (2.0 * piece_random(seed, 11) - 1.0)) * float3(1.0 + warm, 1.0, 1.0 - warm);
 
     // edges are rubbed pale, unevenly
     float rub = s.wear_size * (1.0 + 0.9 * cloud + 0.5 * low);
-    color *= 1.0 + s.wear * visible(s.wear_size * 2.0, pixel) * (1.0 - smoothstep(0.2 * rub, max(rub, 1e-5), edge));
+    colour *= 1.0 + s.wear * visible(s.wear_size * 2.0, pixel) * (1.0 - smoothstep(0.2 * rub, max(rub, 1e-5), edge));
 
     Skin o;
-    o.color = saturate(color * (1.0 - s.wet_dark * wet));
+    o.colour = saturate(colour * (1.0 - s.wet_dark * wet));
     float kept = 1.0 - s.wet_flat * wet;                    // of the relief, above the water in it
     float3 slope = r.slope * kept;
     o.normal = normalize(normal - (slope - normal * dot(normal, slope)));

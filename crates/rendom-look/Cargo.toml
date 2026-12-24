@@ -1,0 +1,26 @@
+[package]
+name = "rendom-look"
+description = "Light, fog, water, sampling and finish of a frame. Writes rays and reads hits; never traces."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+rendom-core = { path = "../rendom-core" }
+rendom-gpu = { path = "../rendom-gpu" }
+rendom-graph = { path = "../rendom-graph" }
+rendom-scene = { path = "../rendom-scene" }
+rendom-shader = { path = "../rendom-shader" }
+rendom-shading = { path = "../rendom-shading" }
+serde_json = "1"
+
+[dev-dependencies]
+rendom-check = { path = "../rendom-check" }
+rendom-geometry = { path = "../rendom-geometry" }
+rendom-image = { path = "../rendom-image" }
+rendom-motion = { path = "../rendom-motion", features = ["gpu"] }
+rendom-output = { path = "../rendom-output" }
+rendom-render = { path = "../rendom-render" }

@@ -21,8 +21,8 @@ Skin metal(float3 point, float3 normal, float pixel, uint seed, Metal m)
     Skin o;
     o.normal = normalize(normal - (marks.slope - normal * dot(normal, marks.slope)));
     float tone = 1.0 + m.tone_spread * (2.0 * piece_random(seed, 11) - 1.0);
-    o.color = m.scale_color * (tone * covered);
-    o.mirror = saturate(lerp(m.color * tone, float3(0.045), covered));
+    o.colour = m.scale_colour * (tone * covered);
+    o.mirror = saturate(lerp(m.colour * tone, float3(0.045), covered));
     o.roughness = widen(clamp(lerp(m.roughness, m.scale_roughness, covered) + m.roughness_spread * cloud, 0.03, 1.0), marks.lost);
     o.chalk = 0.3 * covered;
     o.glow = float3(0.0);
