@@ -109,10 +109,18 @@ pub fn diff_layouts(
     let aspect_before = aspect_of(&before.scene);
     let aspect_after = aspect_of(&after.scene);
 
-    let before_map: BTreeMap<&Name, &Object> =
-        before.scene.objects.iter().map(|o| (&o.name, o)).collect();
-    let after_map: BTreeMap<&Name, &Object> =
-        after.scene.objects.iter().map(|o| (&o.name, o)).collect();
+    let before_map: BTreeMap<&Name, &Object> = before
+        .scene
+        .objects
+        .iter()
+        .map(|o| (&o.name, o))
+        .collect();
+    let after_map: BTreeMap<&Name, &Object> = after
+        .scene
+        .objects
+        .iter()
+        .map(|o| (&o.name, o))
+        .collect();
 
     let added: Vec<Name> = after_map
         .keys()
@@ -158,11 +166,15 @@ pub fn diff_layouts(
         let Some(&obj_b) = before_map.get(name) else {
             continue;
         };
-        let place = place_changed.contains(name).then_some((obj_b.at, obj_a.at));
+        let place = place_changed
+            .contains(name)
+            .then_some((obj_b.at, obj_a.at));
         let size = size_changed
             .contains(name)
             .then_some((obj_b.size, obj_a.size));
-        let yaw = yaw_changed.contains(name).then_some((obj_b.yaw, obj_a.yaw));
+        let yaw = yaw_changed
+            .contains(name)
+            .then_some((obj_b.yaw, obj_a.yaw));
 
         let sb_b = cam_before
             .as_ref()

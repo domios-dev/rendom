@@ -3,8 +3,8 @@
 
 use rendom_core::{FilmTime, FrameRate, Name, Strikes, Tick, When};
 use rendom_layout::{
-    CLASSES, CameraSpec, LayoutGroup, LayoutObject, LayoutScene, LayoutShot, ShotCamera, SizeValue,
-    check_layout, lookup_class, solve,
+    CLASSES, CameraSpec, LayoutGroup, LayoutObject, LayoutScene, LayoutShot, ShotCamera,
+    SizeValue, check_layout, lookup_class, solve,
 };
 use std::collections::BTreeMap;
 
@@ -125,27 +125,10 @@ fn class_table_matches_docs_scale_md() {
 
     for (doc_row, code_row) in parsed.iter().zip(CLASSES.iter()) {
         assert_eq!(doc_row.0, code_row.name, "class name mismatch");
-        assert_eq!(
-            doc_row.1.as_deref(),
-            code_row.alias,
-            "alias mismatch for {}",
-            code_row.name
-        );
-        assert_eq!(
-            doc_row.2, code_row.height,
-            "height range mismatch for {}",
-            code_row.name
-        );
-        assert_eq!(
-            doc_row.3, code_row.side,
-            "side range mismatch for {}",
-            code_row.name
-        );
-        assert_eq!(
-            doc_row.4, code_row.needs_reason,
-            "needs_reason mismatch for {}",
-            code_row.name
-        );
+        assert_eq!(doc_row.1.as_deref(), code_row.alias, "alias mismatch for {}", code_row.name);
+        assert_eq!(doc_row.2, code_row.height, "height range mismatch for {}", code_row.name);
+        assert_eq!(doc_row.3, code_row.side, "side range mismatch for {}", code_row.name);
+        assert_eq!(doc_row.4, code_row.needs_reason, "needs_reason mismatch for {}", code_row.name);
     }
 
     // Verify alias lookup works too.
@@ -321,11 +304,7 @@ fn each_of_the_seven_scale_codes_is_caught() {
         assert!(rep.errors.iter().any(|e| e.code == "place.overlap"));
 
         // Adding `into: ["person"]` clears the overlap error.
-        s.objects
-            .last_mut()
-            .unwrap()
-            .into
-            .push(Name::new("person").unwrap());
+        s.objects.last_mut().unwrap().into.push(Name::new("person").unwrap());
         let solved2 = solve(&s, &time.strikes).unwrap();
         let rep2 = check_layout(&solved2, &time.strikes);
         assert!(rep2.errors.is_empty(), "{:?}", rep2.errors);
@@ -407,10 +386,7 @@ fn each_of_the_seven_scale_codes_is_caught() {
         let solved_near = solve(&s, &time.strikes).unwrap();
         let rep_near = check_layout(&solved_near, &time.strikes);
         assert!(
-            rep_near
-                .warnings
-                .iter()
-                .any(|w| w.code == "block.too_large"),
+            rep_near.warnings.iter().any(|w| w.code == "block.too_large"),
             "63 m stone should warn block.too_large, got {:?}",
             rep_near.warnings
         );
@@ -482,12 +458,7 @@ fn five_simultaneous_faults_are_all_reported_at_once() {
             codes
         );
     }
-    assert_eq!(
-        rep.errors.len(),
-        5,
-        "expected exactly 5 faults, got {:?}",
-        codes
-    );
+    assert_eq!(rep.errors.len(), 5, "expected exactly 5 faults, got {:?}", codes);
     for err in &rep.errors {
         assert!(!err.next.is_empty(), "empty next step for {}", err.code);
     }

@@ -433,11 +433,7 @@ pub fn block(name: &Name, look: &Look, tracks: &BTreeMap<Name, f32>) -> Result<B
         }
     }
     let (far, spot) = (
-        if group == "rim" {
-            block.own.rim
-        } else {
-            block.own.key
-        },
+        if group == "rim" { block.own.rim } else { block.own.key },
         block.own.spot,
     );
     let nowhere = match group {
@@ -449,10 +445,7 @@ pub fn block(name: &Name, look: &Look, tracks: &BTreeMap<Name, f32>) -> Result<B
     if let Some(value) = nowhere {
         errors.push(refused(
             "look.no_direction",
-            format!(
-                "look \"{name}\" ({}): \"{value}\" points nowhere",
-                look.kind
-            ),
+            format!("look \"{name}\" ({}): \"{value}\" points nowhere", look.kind),
             "give a way or a place that leads somewhere, such as [-0.5, -0.6, 0.62]".into(),
         ));
     }

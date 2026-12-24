@@ -24,8 +24,8 @@ pub use probe::{
     probe_range, probe_scene_at, probe_scene_range, probe_shot,
 };
 pub use scale::{
-    CLASSES, CONTACT_TOLERANCE_M, CheckReport, MAX_BLOCK_FRAME_PCT, OVERLAP_TOLERANCE_M, SizeClass,
-    box_overlap_depth, check_layout, check_scene, footprint_overlap_share, lookup_class,
+    CLASSES, CONTACT_TOLERANCE_M, CheckReport, MAX_BLOCK_FRAME_PCT, OVERLAP_TOLERANCE_M,
+    SizeClass, box_overlap_depth, check_layout, check_scene, footprint_overlap_share, lookup_class,
     object_world_box, world_box_aabb,
 };
 pub use show::{ObjectSummary, SceneSummary, summarize};

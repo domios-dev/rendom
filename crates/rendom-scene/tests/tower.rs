@@ -118,11 +118,7 @@ fn tower_scene_is_short_validates_and_matches_tables_row_by_row() {
         let p = &world_rests[obj_name][*r];
 
         assert_eq!(p.id, id);
-        assert_eq!(
-            p.seed,
-            u32_col(csv_row, "seed"),
-            "seed mismatch for stone {id}"
-        );
+        assert_eq!(p.seed, u32_col(csv_row, "seed"), "seed mismatch for stone {id}");
 
         let csv_rest = [
             f32_col(csv_row, "rest_x"),
@@ -156,20 +152,14 @@ fn tower_scene_is_short_validates_and_matches_tables_row_by_row() {
             f32_col(csv_row, "size_y"),
             f32_col(csv_row, "size_z"),
         ];
-        assert!(
-            dist3(p.full_size, csv_size) < 1e-5,
-            "stone {id} size mismatch"
-        );
+        assert!(dist3(p.full_size, csv_size) < 1e-5, "stone {id} size mismatch");
 
         let csv_anchor = [
             f32_col(csv_row, "anchor_x"),
             f32_col(csv_row, "anchor_y"),
             f32_col(csv_row, "anchor_z"),
         ];
-        assert!(
-            dist3(p.anchor_place, csv_anchor) < 1e-5,
-            "stone {id} anchor mismatch"
-        );
+        assert!(dist3(p.anchor_place, csv_anchor) < 1e-5, "stone {id} anchor mismatch");
 
         let csv_pat = [
             f32_col(csv_row, "pattern_offset_x"),
@@ -222,11 +212,7 @@ fn tower_scene_is_short_validates_and_matches_tables_row_by_row() {
         let (table, _) = obj.pieces().unwrap();
         let rest = table.pieces(obj.id()).unwrap();
         for (row_idx, &id) in table.u32s("id").unwrap().iter().enumerate() {
-            assert!(
-                seen_panes
-                    .insert(id, (obj_name.to_owned(), row_idx))
-                    .is_none()
-            );
+            assert!(seen_panes.insert(id, (obj_name.to_owned(), row_idx)).is_none());
         }
         pane_tables.insert(obj_name.to_owned(), table);
         pane_rests.insert(obj_name.to_owned(), rest);
@@ -250,10 +236,7 @@ fn tower_scene_is_short_validates_and_matches_tables_row_by_row() {
             f32_col(csv_row, "center_y"),
             f32_col(csv_row, "center_z"),
         ];
-        assert!(
-            dist3(p.rest_place, csv_c) < 1e-4,
-            "pane {id} center mismatch"
-        );
+        assert!(dist3(p.rest_place, csv_c) < 1e-4, "pane {id} center mismatch");
         let csv_s = [
             f32_col(csv_row, "size_x"),
             f32_col(csv_row, "size_y"),
@@ -371,9 +354,7 @@ fn twenty_random_moments_evaluated_alone_match_in_order_evaluation() {
     let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
     let mut random_ticks = Vec::with_capacity(20);
     for _ in 0..20 {
-        state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         let tick = ((state >> 16) % (time.end.0 as u64)) as i64;
         random_ticks.push(Tick(tick));
     }
@@ -470,12 +451,7 @@ fn camera_path_has_continuous_position_and_speed_and_never_overshoots_keys() {
     let dt_ticks = time.end.0 / n_samples;
     let dt_s = dt_ticks as f64 / TICKS_PER_SECOND as f64;
     let positions: Vec<Vec3> = (0..n_samples)
-        .map(|k| {
-            state_at(&scene, &time.strikes, Tick(k * dt_ticks))
-                .unwrap()
-                .camera
-                .pos
-        })
+        .map(|k| state_at(&scene, &time.strikes, Tick(k * dt_ticks)).unwrap().camera.pos)
         .collect();
     let velocities: Vec<[f64; 3]> = positions
         .windows(2)
@@ -524,11 +500,11 @@ fn camera_path_has_continuous_position_and_speed_and_never_overshoots_keys() {
     let mut stress = scene.clone();
     let stress_keys = vec![
         (0.0, [0.0, -50.0, 5.0]),
-        (0.5, [0.0, -50.0, 5.0]),   // flat plateau
-        (1.0, [20.0, -30.0, 15.0]), // steep jump up
-        (2.5, [20.0, -30.0, 15.0]), // flat top (classic overshoot trap for Catmull-Rom!)
-        (3.2, [5.0, -45.0, 2.0]),   // reversal down
-        (5.0, [18.0, -60.0, 8.0]),  // reversal back up
+        (0.5, [0.0, -50.0, 5.0]),    // flat plateau
+        (1.0, [20.0, -30.0, 15.0]),  // steep jump up
+        (2.5, [20.0, -30.0, 15.0]),  // flat top (classic overshoot trap for Catmull-Rom!)
+        (3.2, [5.0, -45.0, 2.0]),    // reversal down
+        (5.0, [18.0, -60.0, 8.0]),   // reversal back up
     ];
     stress.shots = vec![Shot {
         name: Name::new("stress").unwrap(),
@@ -581,10 +557,7 @@ fn camera_path_has_continuous_position_and_speed_and_never_overshoots_keys() {
             .unwrap()
             .camera
             .pos;
-        let p_mid = state_at(&stress, &time.strikes, Tick(tk))
-            .unwrap()
-            .camera
-            .pos;
+        let p_mid = state_at(&stress, &time.strikes, Tick(tk)).unwrap().camera.pos;
         let p_plus = state_at(&stress, &time.strikes, Tick(tk + eps_ticks))
             .unwrap()
             .camera
@@ -626,10 +599,7 @@ fn five_different_mistakes_are_all_reported_in_one_run_with_place_and_next_step(
 
     let codes: Vec<&str> = all.iter().map(|e| e.code.as_str()).collect();
     // Expect all 7 distinct mistakes in one run (exceeds the 5-mistake criterion!).
-    assert!(
-        all.len() >= 5,
-        "expected at least 5 mistakes, got {codes:?}"
-    );
+    assert!(all.len() >= 5, "expected at least 5 mistakes, got {codes:?}");
     for expected_code in [
         "scene.schema",
         "scene.frame",
@@ -651,11 +621,7 @@ fn five_different_mistakes_are_all_reported_in_one_run_with_place_and_next_step(
             .unwrap_or_else(|| panic!("error {} has no place", e.code));
         assert_eq!(place.file, "broken.scene.json");
         assert!(place.line >= 2, "error {} had line {}", e.code, place.line);
-        assert!(
-            !e.next.trim().is_empty(),
-            "error {} has empty next step",
-            e.code
-        );
+        assert!(!e.next.trim().is_empty(), "error {} has empty next step", e.code);
     }
 
     // Also verify layout relations & camera wishes are refused together with clear messages.
@@ -701,10 +667,7 @@ fn timeline_gives_strikes_and_cuts_as_plain_ticks_including_frame_96() {
     let (scene, time) = load_tower();
     let ticks: Vec<i64> = event_ticks(&scene, &time).unwrap();
     let frame96 = time.rate.frame_to_tick(96).0;
-    assert!(
-        ticks.contains(&frame96),
-        "frame 96 ({frame96}) missing from {ticks:?}"
-    );
+    assert!(ticks.contains(&frame96), "frame 96 ({frame96}) missing from {ticks:?}");
 
     // Compare against strikes.csv: all 6 build strikes must appear in exact sorted order.
     let strikes_csv = read_csv("strikes.csv");
@@ -765,26 +728,11 @@ fn parse_field_slang(text: &str) -> ParsedField {
     };
     let parse_const_f32 = |prefix: &str| -> f32 {
         let line = text.lines().find(|l| l.contains(prefix)).unwrap();
-        line.split('=')
-            .nth(1)
-            .unwrap()
-            .trim()
-            .trim_end_matches(';')
-            .parse()
-            .unwrap()
+        line.split('=').nth(1).unwrap().trim().trim_end_matches(';').parse().unwrap()
     };
     let axis_line = text.lines().find(|l| l.contains("TOWER_AXIS")).unwrap();
-    let axis_inner = axis_line
-        .split("float2(")
-        .nth(1)
-        .unwrap()
-        .split(')')
-        .next()
-        .unwrap();
-    let axis_parts: Vec<f32> = axis_inner
-        .split(',')
-        .map(|s| s.trim().parse().unwrap())
-        .collect();
+    let axis_inner = axis_line.split("float2(").nth(1).unwrap().split(')').next().unwrap();
+    let axis_parts: Vec<f32> = axis_inner.split(',').map(|s| s.trim().parse().unwrap()).collect();
 
     let parse_frustums = |marker: &str| -> Vec<FrustumSeg> {
         let mut out = Vec::new();
@@ -798,15 +746,8 @@ fn parse_field_slang(text: &str) -> ParsedField {
                 if line.trim().starts_with("};") {
                     break;
                 }
-                let inner = line
-                    .trim()
-                    .trim_start_matches('{')
-                    .trim_end_matches("},")
-                    .trim();
-                let nums: Vec<f32> = inner
-                    .split(',')
-                    .map(|s| s.trim().parse().unwrap())
-                    .collect();
+                let inner = line.trim().trim_start_matches('{').trim_end_matches("},").trim();
+                let nums: Vec<f32> = inner.split(',').map(|s| s.trim().parse().unwrap()).collect();
                 out.push(FrustumSeg {
                     z_bot: nums[0],
                     z_top: nums[1],
@@ -829,11 +770,7 @@ fn parse_field_slang(text: &str) -> ParsedField {
             if line.trim().starts_with("};") {
                 break;
             }
-            let inner = line
-                .trim()
-                .trim_start_matches('{')
-                .trim_end_matches("},")
-                .trim();
+            let inner = line.trim().trim_start_matches('{').trim_end_matches("},").trim();
             let parts: Vec<&str> = inner.split(',').collect();
             core_steps.push((
                 parts[0].trim().parse::<i32>().unwrap(),
@@ -954,10 +891,7 @@ fn core_never_stands_above_built_wall_and_field_distance_never_overestimates() {
     let field = parse_field_slang(&slang_text);
 
     // Shader object IDs must match the scene's object IDs.
-    assert_eq!(
-        field.tower_core_id,
-        scene.object("tower_core").unwrap().id().0
-    );
+    assert_eq!(field.tower_core_id, scene.object("tower_core").unwrap().id().0);
     assert_eq!(field.rock_id, scene.object("rock").unwrap().id().0);
 
     // 1. Check EVERY ONE of the 120 frames: core never stands above the built wall.
@@ -1040,14 +974,8 @@ fn core_never_stands_above_built_wall_and_field_distance_never_overestimates() {
                 field.axis[1] + (next_f() * 2.0 - 1.0) * 14.0,
                 -5.0 + next_f() * 62.0,
             ];
-            let dir = [
-                next_f() * 2.0 - 1.0,
-                next_f() * 2.0 - 1.0,
-                next_f() * 2.0 - 1.0,
-            ];
-            let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2])
-                .sqrt()
-                .max(1e-4);
+            let dir = [next_f() * 2.0 - 1.0, next_f() * 2.0 - 1.0, next_f() * 2.0 - 1.0];
+            let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt().max(1e-4);
             let step = 0.02 + next_f() * 1.5;
             let q = [
                 p[0] + dir[0] / len * step,
@@ -1103,14 +1031,8 @@ fn core_never_stands_above_built_wall_and_field_distance_never_overestimates() {
             field.axis[1] + (next_f() * 2.0 - 1.0) * 22.0,
             -26.0 + next_f() * 32.0,
         ];
-        let dir = [
-            next_f() * 2.0 - 1.0,
-            next_f() * 2.0 - 1.0,
-            next_f() * 2.0 - 1.0,
-        ];
-        let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2])
-            .sqrt()
-            .max(1e-4);
+        let dir = [next_f() * 2.0 - 1.0, next_f() * 2.0 - 1.0, next_f() * 2.0 - 1.0];
+        let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt().max(1e-4);
         let step = 0.02 + next_f() * 1.5;
         let q = [
             p[0] + dir[0] / len * step,
@@ -1126,10 +1048,7 @@ fn core_never_stands_above_built_wall_and_field_distance_never_overestimates() {
 
     // Verify top plateau at z = 0 is flat (inside radius 7.4 m) and cliff below has ledges/cracks.
     let d_top_center = field.sd_rock([field.axis[0], field.axis[1], 0.0]);
-    assert!(
-        d_top_center.abs() < 1e-4,
-        "rock top should sit at z=0, got {d_top_center}"
-    );
+    assert!(d_top_center.abs() < 1e-4, "rock top should sit at z=0, got {d_top_center}");
 
     // Sample azimuth around cliff at z = -6.5 m (profile r = 8.95 m): non-zero variation <= 0.45 m.
     let mut min_r = f32::INFINITY;
@@ -1140,11 +1059,7 @@ fn core_never_stands_above_built_wall_and_field_distance_never_overestimates() {
         let (mut lo, mut hi) = (7.5_f32, 10.5_f32);
         for _ in 0..24 {
             let mid = 0.5 * (lo + hi);
-            let pt = [
-                field.axis[0] + mid * a.cos(),
-                field.axis[1] + mid * a.sin(),
-                -6.5,
-            ];
+            let pt = [field.axis[0] + mid * a.cos(), field.axis[1] + mid * a.sin(), -6.5];
             if field.sd_rock(pt) < 0.0 {
                 lo = mid;
             } else {

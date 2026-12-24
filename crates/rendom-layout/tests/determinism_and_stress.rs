@@ -56,9 +56,7 @@ fn identical_places_across_all_permutations_and_runs() {
             perm.groups[1].members.reverse();
         } else {
             // Deterministic Fisher-Yates shuffle using LCG.
-            let mut state = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
+            let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             for i in (1..n).rev() {
                 state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
                 let j = ((state >> 33) as usize) % (i + 1);
@@ -80,11 +78,7 @@ fn identical_places_across_all_permutations_and_runs() {
         for o in &solved.scene.objects {
             let (exp_at, exp_sz) = ref_places[&o.name];
             assert_eq!(o.at, exp_at, "at differed for {} on perm {seed}", o.name);
-            assert_eq!(
-                o.size, exp_sz,
-                "size differed for {} on perm {seed}",
-                o.name
-            );
+            assert_eq!(o.size, exp_sz, "size differed for {} on perm {seed}", o.name);
         }
     }
 }
@@ -474,11 +468,7 @@ fn careless_user_and_adversarial_inputs_are_refused_cleanly() {
         ],
         "shots": []
     }"#;
-    let err = solve(
-        &LayoutScene::read("size_cycle", size_cycle).unwrap(),
-        &strikes,
-    )
-    .unwrap_err();
+    let err = solve(&LayoutScene::read("size_cycle", size_cycle).unwrap(), &strikes).unwrap_err();
     assert_eq!(err.code, "place.circle");
 
     // 9. Group membership cycle -> place.circle
@@ -491,11 +481,7 @@ fn careless_user_and_adversarial_inputs_are_refused_cleanly() {
         ],
         "shots": []
     }"#;
-    let err = solve(
-        &LayoutScene::read("grp_cycle", grp_cycle).unwrap(),
-        &strikes,
-    )
-    .unwrap_err();
+    let err = solve(&LayoutScene::read("grp_cycle", grp_cycle).unwrap(), &strikes).unwrap_err();
     assert_eq!(err.code, "place.circle");
 
     // 10. Zero frame dimension -> scene.frame
@@ -504,11 +490,7 @@ fn careless_user_and_adversarial_inputs_are_refused_cleanly() {
         "objects": [{"name": "t", "class": "stage", "size": [10, 10, 0.2], "at": [0, 0, 0]}],
         "shots": []
     }"#;
-    let err = solve(
-        &LayoutScene::read("bad_frame", bad_frame).unwrap(),
-        &strikes,
-    )
-    .unwrap_err();
+    let err = solve(&LayoutScene::read("bad_frame", bad_frame).unwrap(), &strikes).unwrap_err();
     assert_eq!(err.code, "scene.frame");
 
     // 11. Screen placement outside any shot -> clock.outside
@@ -520,11 +502,8 @@ fn careless_user_and_adversarial_inputs_are_refused_cleanly() {
         ],
         "shots": [{"name": "s", "from": 0, "to": 2, "camera": {"pos": [0, -10, 2], "target": [0, 0, 1], "vfov": 30}}]
     }"#;
-    let err = solve(
-        &LayoutScene::read("outside_screen", outside_screen).unwrap(),
-        &strikes,
-    )
-    .unwrap_err();
+    let err = solve(&LayoutScene::read("outside_screen", outside_screen).unwrap(), &strikes)
+        .unwrap_err();
     assert_eq!(err.code, "clock.outside");
 
     // 12. Negative group scale -> size.invalid_value
@@ -534,11 +513,7 @@ fn careless_user_and_adversarial_inputs_are_refused_cleanly() {
         "groups": [{"name": "g", "members": ["t"], "scale": -5}],
         "shots": []
     }"#;
-    let err = solve(
-        &LayoutScene::read("neg_scale", neg_scale).unwrap(),
-        &strikes,
-    )
-    .unwrap_err();
+    let err = solve(&LayoutScene::read("neg_scale", neg_scale).unwrap(), &strikes).unwrap_err();
     assert_eq!(err.code, "size.invalid_value");
 
     // 13. All error codes are lower case with a dot.
