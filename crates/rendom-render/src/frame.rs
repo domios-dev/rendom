@@ -153,6 +153,12 @@ impl<'a> Renderer<'a> {
             .parts
             .look
             .finish(&mut passes, sums, &first, size, samples, frame)?;
+        // what a style holds on twos is taken from the last even frame, but never from before a cut
+        let even = time.rate.frame_to_tick(i64::from(frame & !1));
+        let mut held = state_at(scene, &time.strikes, even)?;
+        if held.shot != first.shot {
+            held = first.clone();
+        }
         let finished = match (&self.parts.last, kept) {
             (Some(last), Some(kept)) => last.finish(
                 &mut passes,
@@ -160,6 +166,7 @@ impl<'a> Renderer<'a> {
                 kept,
                 rest,
                 &first,
+                &held,
                 size,
                 samples,
                 frame,

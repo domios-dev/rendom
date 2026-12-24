@@ -25,6 +25,15 @@ float strokes_at(float3 home, float size, uint salt)
     return sum / sqrt(part * part + (1.0 - part) * (1.0 - part));
 }
 
+// Washes of the sky: broad and lying across. `home` is the way there, so they stay in the sky when the camera turns.
+// `size`: how high a stroke is, in pixels of a picture of 1920 rows.
+float strokes_sky(float3 home, float size, uint salt)
+{
+    float s = size * picture.pixel;
+    float3 q = float3(home.xy / (3.6 * s), (home.z + 0.05 * home.x) / s);
+    return 1.3 * smooth_noise(q, salt).height + 0.5 * smooth_noise(q * 2.1 + 3.7, salt + 1u).height + 0.22 * smooth_noise(q * 4.7 + 9.1, salt + 2u).height;
+}
+
 // The same on a floor or on water. Seen from the side a pixel covers a long stretch of it, so both directions have a
 // size of their own, or the strokes far away would be finer than a pixel and glitter.
 float strokes_flat(float2 home, float2 size, uint salt)
@@ -74,13 +83,29 @@ static const float2 DISC[16] = {
 // Light and share around a pixel, only from the same thing: takes the noise of few samples away and keeps its edges.
 Tone calm(int2 p, Part part, float reach)
 {
+    if (part.object != 0 && part.piece == NO_PIECE)
+    {
+        // A mirror is seen by single chance rays: a wide bell along its waves.
+        float3 light = float3(0.0);
+        float clear = 0.0, all = 0.0;
+        for (int y = -6; y <= 6; y++)
+            for (int x = -11; x <= 11; x++)
+            {
+                int2 q = p + int2(round(picture.unit * float2(x, y)));
+                if (pictureObject(q) != part.object) continue;
+                float w = exp(-float(x * x) / 60.0 - float(y * y) / 18.0);
+                light += w * pictureLight(q); clear += w * pictureClear(q); all += w;
+            }
+        if (all > 0.0) return { part.share, light / all, clear / all };
+    }
     Tone t = { part.share, part.light, pictureClear(p) };
     float sum = 1.0;
     for (uint i = 0; i < 16; i++)
     {
         int2 q = p + int2(round(DISC[i] * reach * picture.unit));
         Part other = picturePart(q, 0);
-        if (other.object != part.object) continue;
+        // a flying stone has the light of its own faces only
+        if (other.object != part.object || (part.away > 0.5 && other.row != part.row)) continue;
         float w = other.cover * saturate(1.0 - 4.0 * (1.0 - (part.object == 0 ? 1.0 : dot(other.normal, part.normal))));
         t.share += w * other.share; t.light += w * other.light; t.clear += w * pictureClear(q);
         sum += w;
@@ -89,6 +114,24 @@ Tone calm(int2 p, Part part, float reach)
 }
 
 float bright_of(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+// A line by its pressure, its place and its company: far things and small steps are drawn thinner, a crowd of lines much
+// thinner, and what is several times further away than `far` has none. Widths in pixels of a picture of 1920 rows.
+float pen(Edges e, float line, float far, float hand, float press, float small)
+{
+    float depth = e.depth / max(far, 1.0);
+    float place = pow(1.0 / max(depth, 1.0), 0.6) * (1.0 - smoothstep(2.6, 3.4, depth));
+    float step = lerp(small, 1.0, saturate(e.jump / 4.0));
+    float room = lerp(1.0, 0.22, smoothstep(0.12, 0.30, e.crowd));
+    return 0.5 * line * step * place * room * max(1.0 + press * hand, 0.4);
+}
+// Ink of a line of this half width at this distance. No width, no ink.
+float stroke_ink(float half, float distance) { return saturate((half - distance) * picture.unit + 0.5) * smoothstep(0.0, 0.25, half); }
+Part near_side(Edges e)
+{
+    Part p = { 1.0, 1, 0, 0, NO_PIECE, false, 0.0, e.home, float3(0.0), e.depth, 0.0, float3(0.0) };
+    return p;
+}
+
 // What shines by itself: bright, though no lamp lights it.
 float glows(float tone, float share) { return smoothstep(0.22, 0.40, tone) * (1.0 - smoothstep(0.1, 0.4, share)); }
 // Water and other planes mostly mirror: what a lamp gives them is not seen, only what they mirror.
