@@ -780,3 +780,14 @@ Thu Dec 24 21:12:23 2026
 +-----------------------------------------------------------------------------------------+
 ```
 <!-- /smi_after -->
+
+## The race for speed
+
+Judged by Argus (`tools/bench/bench.py`) under `C:/Developer/art-engine-refs/bench/RULES.md`.
+Frozen test film: `C:/Developer/art-engine-refs/bench/film`, quality `final` (1080x1920, 32 samples baseline), warm `gpu_ms` median of 5 alone on the card (`card.py alone`, turns under 60 s, never while `film-renders.txt` exists).
+References: 1,024 samples (16-bit sRGB PNG + half-float linear EXR) of all four frames and their right neighbours, stored outside the repository at `C:/Developer/art-engine-refs/bench/refs/`.
+
+| Round | Side | Commit | Idea | beat03 10.0s (240f) ms | beat03 13.7s (329f) ms | beat06b 31.0s (744f) ms | beat12 66.0s (1584f) ms | Sum ms (vs base) | Worst RMS sRGB / lin | Worst neighbour sRGB | Bit-same (alone/row/order/resume) | Bake (ms / MB / payback) | Verdict | Notes / why failed |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 0 | main | `pending` | baseline (awaiting `film-renders.txt` to clear) | - | - | - | - | - | - | - | - | - | PENDING | References and baseline blocked while Animo's castle film draft renders |
+
