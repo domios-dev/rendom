@@ -87,7 +87,7 @@ rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-layout re
 
 **4. State at a time.** `state_at(&Scene, &Strikes, Tick) -> FrameState`: camera, the world box of every named object, and the values of all tracks. Pure, no card. A solid object is followed in flight. A thing of many pieces has the box it is built up to, at every moment.
 
-**5. Quality** (`rendom-render`) has five fields: `size`, `samples`, `half_size` (names of passes), `denoise`, `file`. Preview and final are one path; nothing may ask which one is drawn. Proof: `git grep -nE '"(draft|final)"' -- 'crates/*/src'` finds only `quality.rs`. The sample counts there are first values for the tower proof to set.
+**5. Quality** (`rendom-render`) has five fields: `size`, `samples`, `half_size` (names of passes), `denoise`, `file`. Preview and final are one path; nothing may ask which one is drawn. Proof: `git grep -nE '"(draft|final)"' -- 'crates/*/src/*' ':!crates/rendom-render/src/quality.rs'` finds nothing; a test in `rendom-render` runs the same search. The sample counts there are first values for the tower proof to set.
 
 ## 4. Pieces, points and their attributes
 
@@ -276,6 +276,8 @@ As they are on main.
 | `rendom-clock` | `Clock`: lines, words, strikes, retakes, SRT; gives `FilmTime` | - |
 | `rendom-sheet` | `build_contact_sheet`, `build_strike_sheet`, `build_scale_sheet`, `build_variant_sheet`, `compare_images`, `ClipMetadata` | - |
 | `rendom-shading` | empty | all |
+| `rendom-render` | `Renderer::new(gpu, film, quality)`, `start(frame)`, `finish` gives a `Frame` (`color` linear, `ids`, `depth`) and the times; check it, then `for_file`; `shaders()` for `FrameInputs`. `parts.rs`: the borders `Mover`, `Geometry`, `Look`, and `Parts::simple`, the one place where each is plugged in | reflections, air, points, half size, denoising, tone curve, layers `normals`, `motion`, `mask`; geometry and look are simple ones |
+| `rendom-cli` | `rendom frame --scene FILE --at 20f\|1.5\|box.hit+0.2 [--time FILE] [--quality NAME] [--out FILE]` | all other commands |
 
 ## 10. Who writes which file
 

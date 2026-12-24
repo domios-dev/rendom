@@ -1,7 +1,6 @@
 //! The command line of RENDOM: one JSON envelope on standard output, nothing else there.
 //!
-//! No command exists yet. `still.rs` belongs to the first frame, `commands/` to operations, so
-//! that the two never meet in a file (`docs/ARCHITECTURE.md`, section 10).
+//! `still.rs` holds `rendom frame`, `commands/` everything else (`docs/ARCHITECTURE.md`, section 10).
 
 mod commands;
 mod still;
