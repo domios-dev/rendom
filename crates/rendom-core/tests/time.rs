@@ -45,6 +45,30 @@ fn a_frame_rate_of_zero_is_refused() {
 }
 
 #[test]
+fn a_mistake_in_a_time_file_names_file_and_line() {
+    let good = "{\"rate\": [24, 1],\n \"end\": 240000,\n \"strikes\": {\"box.hit\": 48000}}";
+    assert_eq!(
+        FilmTime::read("time.json", good).unwrap().end,
+        Tick(240_000)
+    );
+    for (from, to, code, line) in [
+        ("240000", "\"long\"", "clock.invalid_value", 2),
+        ("\"end\"", "\"ende\"", "clock.invalid_value", 2),
+        ("box.hit", "Box", "clock.invalid_value", 3),
+        ("240000,", "240000", "clock.invalid_json", 3),
+    ] {
+        let error = FilmTime::read("time.json", &good.replace(from, to)).unwrap_err();
+        let place = error.place.clone().unwrap();
+        assert_eq!(
+            (error.code.as_str(), place.file.as_str(), place.line),
+            (code, "time.json", line),
+            "{error}"
+        );
+        assert!(!error.next.is_empty());
+    }
+}
+
+#[test]
 fn a_time_is_written_as_strike_and_seconds() {
     let time: FilmTime = serde_json::from_str(
         r#"{"rate": [24, 1], "end": 3120000, "strikes": {"tower.hit": 2016000}}"#,

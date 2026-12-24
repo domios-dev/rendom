@@ -5,10 +5,15 @@
 //   FieldPoint film_distance(float3 place, FilmMoment moment);               film.distance
 //   Surface    film_surface(Hit hit, float pixel, FilmMoment moment);        looks.<name>.surface
 //   float3     film_light(Hit hit, Surface surface, float3 view, float lit,
-//                         uint light, FilmMoment moment);                    film.light
+//                         Light light, FilmMoment moment);                   film.light, once per light
 //   Air        film_air(float3 place, FilmMoment moment);                    film.air
 //
 // Only film_distance takes part in tracing. The others read a finished hit and never trace.
+// `view` is the unit vector from the hit to the camera, `lit` the answer of the shadow ray.
+//
+// Names of the film: `import names;` gives OBJECT_BALL, the id of the object `ball`, and places in a
+// small buffer of numbers, read with filmValue(VALUE_WINDOW_LIGHT) for a track at this moment, and in
+// film_surface with filmValue3(LOOK_COLOUR) for a value of the look at hand.
 module film;
 
 // The moment of the time sample. Functions depend on it and on their arguments only.
@@ -37,6 +42,15 @@ public struct Surface
     public float3 normal;     // in the world, relief included
     public float metal;       // 0 or 1, between only at borders
     public float3 glow;       // light it gives off by itself
+};
+
+// One light as it arrives at a hit. A white matte surface that faces a light of colour 1 shows
+// exactly 1; a function that needs the light itself multiplies by pi.
+public struct Light
+{
+    public float3 way;        // length 1, from the hit to the light
+    public uint index;        // which light: the lights of the scene in the order of their names
+    public float3 colour;     // linear, after falloff, without shadow
 };
 
 // What fills the space at a place.

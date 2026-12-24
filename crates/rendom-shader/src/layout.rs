@@ -17,6 +17,19 @@ pub struct Param {
     pub set: u32,
     pub binding: u32,
     pub kind: ParamKind,
+    /// The fields of the structure in a buffer or in constants, in their order in memory. Empty
+    /// for a buffer of plain numbers.
+    pub fields: Vec<Field>,
+}
+
+/// One field of a structure as the shader reads it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Field {
+    pub name: String,
+    /// First byte.
+    pub offset: u32,
+    /// Bytes without the gap that may follow.
+    pub size: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,9 +43,11 @@ pub enum ParamKind {
     Constants {
         size: u32,
     },
-    /// `StructuredBuffer`, `ByteAddressBuffer`; writable for the `RW` forms.
+    /// `StructuredBuffer`, `ByteAddressBuffer`; writable for the `RW` forms. `stride` is the
+    /// distance from one element to the next in bytes, 0 for a `ByteAddressBuffer`.
     Buffer {
         writable: bool,
+        stride: u32,
     },
     /// `RWTexture2D`: read and written pixel by pixel.
     Image,
@@ -69,12 +84,13 @@ impl Layout {
                 )));
             }
         }
-        let size = |t: &Value| {
-            t["elementType"]["sizes"]
+        let uniform = |t: &Value, key: &str| {
+            t["sizes"]
                 .as_array()
                 .and_then(|s| s.iter().find(|s| s["kind"] == "uniform"))
-                .map_or(0, |s| n(&s["value"]))
+                .map_or(0, |s| n(&s[key]))
         };
+        let size = |t: &Value| uniform(&t["elementType"], "value");
         let mut params = vec![];
         for p in v["parameters"].as_array().into_iter().flatten() {
             let (name, t, b) = (
@@ -92,7 +108,14 @@ impl Layout {
                 }
                 ("constantBuffer", _) => ParamKind::Constants { size: size(t) },
                 ("resource", "structuredBuffer" | "byteAddressBuffer") => {
-                    ParamKind::Buffer { writable }
+                    let (size, step) = (
+                        uniform(&t["resultType"], "value"),
+                        uniform(&t["resultType"], "alignment"),
+                    );
+                    ParamKind::Buffer {
+                        writable,
+                        stride: size.next_multiple_of(step.max(1)),
+                    }
                 }
                 ("resource", "texture2D") if writable => ParamKind::Image,
                 ("resource", "texture2D") => ParamKind::Texture,
@@ -104,11 +127,23 @@ impl Layout {
                     )));
                 }
             };
+            // of a buffer or of constants; everything else has neither
+            let inside = [&t["resultType"], &t["elementType"]];
+            let fields = inside
+                .iter()
+                .flat_map(|t| t["fields"].as_array().into_iter().flatten())
+                .map(|f| Field {
+                    name: f["name"].as_str().unwrap_or("?").to_string(),
+                    offset: n(&f["binding"]["offset"]),
+                    size: n(&f["binding"]["size"]),
+                })
+                .collect();
             params.push(Param {
                 name,
                 set: n(&b["space"]),
                 binding: n(&b["index"]),
                 kind,
+                fields,
             });
         }
         let t = &e["threadGroupSize"];

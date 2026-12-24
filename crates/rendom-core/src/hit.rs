@@ -41,7 +41,8 @@ pub struct Hit {
     pub seed: u32,
     /// Colour of the piece; white for fields and planes.
     pub colour: Vec3,
-    /// Row in the piece table, for attributes a film adds; [`Hit::NO_PIECE`] without a piece.
+    /// Row in the joined buffer of all pieces, as in [`crate::PieceNow`], for attributes a film
+    /// adds; [`Hit::NO_PIECE`] without a piece.
     pub row: u32,
 }
 

@@ -177,12 +177,55 @@ fn the_layout_is_that_of_the_shader() {
         [
             ("params", Push { size: 32 }),
             ("more", Constants { size: 32 }),
-            ("stones", Buffer { writable: false }),
+            (
+                "stones",
+                Buffer {
+                    writable: false,
+                    stride: 16
+                }
+            ),
             ("picture", Image),
             ("before", Texture),
             ("smooth", Sampler),
             ("scene", Accel)
         ]
+    );
+}
+
+#[test]
+fn the_layout_shows_the_fields_of_a_buffer() {
+    let f = Film::new();
+    // b must lie on 8 bytes, so 4 stay free before it and 4 at the end of each element
+    let text = "struct Stone { float3 a; uint64_t b; float c; };\nStructuredBuffer<Stone> stones; ByteAddressBuffer raw; RWStructuredBuffer<float3> o;\n[shader(\"compute\")] [numthreads(1,1,1)] void main(uint3 i : SV_DispatchThreadID) { o[0] = stones[i.x].a + stones[i.x].c + raw.Load(0); }";
+    let source = ShaderSource::text("made.slang", text);
+    let first = f.compiler().compile(&source).unwrap();
+    let again = f.compiler().compile(&source).unwrap();
+    assert!(again.from_cache && again.layout == first.layout);
+    let stones = first.layout.param("stones").unwrap();
+    let fields: Vec<_> = stones
+        .fields
+        .iter()
+        .map(|f| (f.name.as_str(), f.offset, f.size))
+        .collect();
+    assert_eq!(fields, [("a", 0, 12), ("b", 16, 8), ("c", 24, 4)]);
+    let stride = |name: &str| match first.layout.param(name).unwrap().kind {
+        ParamKind::Buffer { stride, .. } => stride,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!((stride("stones"), stride("raw"), stride("o")), (32, 0, 12));
+
+    // the same fields the other way round are seen, though the size stays
+    let swapped = text.replace(
+        "float3 a; uint64_t b; float c;",
+        "float c; uint64_t b; float3 a;",
+    );
+    let swapped = f
+        .compiler()
+        .compile(&ShaderSource::text("made.slang", swapped))
+        .unwrap();
+    assert_ne!(
+        swapped.layout.param("stones").unwrap().fields,
+        stones.fields
     );
 }
 

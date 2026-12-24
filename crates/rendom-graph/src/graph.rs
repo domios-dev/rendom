@@ -487,7 +487,7 @@ impl<'g> PassBuilder<'g> {
             };
             let writable = matches!(
                 p.kind,
-                ParamKind::Buffer { writable: true } | ParamKind::Image
+                ParamKind::Buffer { writable: true, .. } | ParamKind::Image
             );
             match used {
                 Some(Use::Read) if writable => wrong(

@@ -1,6 +1,6 @@
 //! Tables of attributes, the camera and digests.
 
-use rendom_core::math::{Vec3, add, scale};
+use rendom_core::math::{Vec3, add, dot, normalize, scale, sub};
 use rendom_core::{Camera, Column, Digest, Error, Kind, Name, Table};
 
 fn good() -> Table {
@@ -91,6 +91,7 @@ fn the_camera_sees_x_right_and_z_up_looking_along_y() {
         vfov: 90.0,
         focus: 10.0,
         aperture: 0.0,
+        shift: [0.0; 2],
     };
     let axes: [Vec3; 3] = camera.axes();
     assert_eq!(axes, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
@@ -104,6 +105,46 @@ fn the_camera_sees_x_right_and_z_up_looking_along_y() {
     assert!(right_and_high[0] > 0.5 && right_and_high[1] < 0.5 && (depth - 10.0).abs() < 1e-5);
     assert_eq!(camera.screen([0.0, -20.0, 2.0], aspect), None);
     assert!((camera.pixel_size(10.0, 1000) - 0.02).abs() < 1e-7);
+}
+
+#[test]
+fn a_shifted_picture_slides_and_does_not_turn() {
+    let straight = Camera {
+        pos: [3.0, -10.0, 2.0],
+        target: [0.0, 0.0, 4.0],
+        vfov: 40.0,
+        focus: 10.0,
+        aperture: 0.0,
+        shift: [0.0; 2],
+    };
+    let shifted = Camera {
+        shift: [0.1, 0.25],
+        ..straight
+    };
+    assert_eq!(shifted.axes(), straight.axes());
+    let aspect = 1080.0 / 1920.0;
+    for place in [[0.0, 0.0, 4.0], [1.0, 5.0, 9.0], [2.0, -3.0, 0.0]] {
+        let (before, depth) = straight.screen(place, aspect).unwrap();
+        let (after, same_depth) = shifted.screen(place, aspect).unwrap();
+        // A quarter of the height more above: everything moves down by it, and to the left by a
+        // tenth of the height, which is a larger share of the narrow width.
+        assert!((after[0] - (before[0] - 0.1 / aspect)).abs() < 1e-5);
+        assert!((after[1] - (before[1] + 0.25)).abs() < 1e-5);
+        assert_eq!(depth, same_depth);
+        // `direction` and `screen` say the same, and `frame` is what `direction` is made of.
+        let way = shifted.direction(after, aspect);
+        let straight_way = sub(place, shifted.pos);
+        let off = sub(way, normalize(straight_way));
+        assert!(dot(off, off).sqrt() < 1e-5);
+    }
+    let [right, middle, up] = shifted.frame(aspect);
+    let corner = normalize(add(middle, add(right, up)));
+    assert_eq!(shifted.direction([1.0, 0.0], aspect), corner);
+    assert!((dot(middle, shifted.axes()[1]) - 1.0).abs() < 1e-6);
+    // A scene that does not speak of it has none.
+    let written = r#"{"pos": [0, 0, 0], "target": [0, 1, 0], "vfov": 30}"#;
+    let read: Camera = serde_json::from_str(written).unwrap();
+    assert_eq!(read.shift, [0.0; 2]);
 }
 
 #[test]
