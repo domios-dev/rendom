@@ -1,0 +1,276 @@
+//! No safe call can harm memory, and a call that fails changes nothing. On the real card with the validation layer: it
+//! must stay silent whatever is asked for.
+use rendom_gpu::*;
+use rendom_shader::{Compiler, ShaderSource};
+use std::sync::{LazyLock, Mutex, MutexGuard};
+
+static GPU: LazyLock<Device> = LazyLock::new(|| {
+    Device::new(DeviceOptions {
+        validation: true,
+        ..Default::default()
+    })
+    .unwrap()
+});
+static ONE: Mutex<()> = Mutex::new(());
+
+/// One test at a time, so that a complaint belongs to the test that finds it.
+fn gpu() -> (MutexGuard<'static, ()>, &'static Device) {
+    (ONE.lock().unwrap_or_else(|e| e.into_inner()), &GPU)
+}
+
+fn kernel(text: &str) -> Result<Kernel> {
+    GPU.kernel(&Compiler::new().compile(&ShaderSource::text("test.slang", text))?)
+}
+
+fn run(work: impl FnOnce(&mut Commands) -> Result<()>) {
+    let mut c = GPU.commands().unwrap();
+    work(&mut c).unwrap();
+    let s = GPU.submit(c).unwrap();
+    GPU.wait(&s, "test").unwrap();
+    GPU.check().unwrap();
+}
+
+fn code<T>(r: Result<T>) -> &'static str {
+    r.err().map_or("no error", |e| {
+        assert!(!e.next_step.is_empty());
+        e.code
+    })
+}
+
+#[test]
+fn no_offset_and_no_size_leads_outside() {
+    let (_one, gpu) = gpu();
+    let up = gpu.buffer("up", 64, Memory::Upload).unwrap();
+    let on_card = gpu.buffer("on card", 64, Memory::Device).unwrap();
+    let mut c = gpu.commands().unwrap();
+    for at in [u64::MAX, u64::MAX - 3, u64::MAX - 7, 1 << 63, 65, 64, 61] {
+        assert_eq!(code(up.write(at, &[1u8; 4])), "gpu.buffer_write", "{at}");
+        assert_eq!(
+            code(c.upload(&on_card, at, &[1u8; 4])),
+            "gpu.buffer_write",
+            "{at}"
+        );
+    }
+    for at in [u64::MAX, u64::MAX - 3, u64::MAX - 7, 1 << 63, 64, 60, 2, 1] {
+        assert_eq!(code(c.mark(&on_card, at, 1)), "gpu.buffer_write", "{at}");
+    }
+    assert_eq!(code(c.copy_buffer(&on_card, &on_card)), "gpu.copy_self");
+    assert_eq!(
+        code(c.copy_buffer(&on_card, &on_card.clone())),
+        "gpu.copy_self"
+    );
+    for size in [u64::MAX, u64::MAX - 14, u64::MAX - 15, 1 << 63] {
+        let r = gpu.buffer("x", size, Memory::Device);
+        assert_eq!(code(r), "gpu.out_of_memory", "{size}");
+    }
+
+    // the last places that are allowed, and the list is still good
+    up.write(60, &[1u8; 4]).unwrap();
+    up.write(64, &[0u8; 0]).unwrap();
+    c.upload(&on_card, 60, &[7u8; 4]).unwrap();
+    c.mark(&on_card, 48, u64::MAX).unwrap();
+    let back = gpu.buffer("back", 64, Memory::Readback).unwrap();
+    c.copy_buffer(&on_card, &back).unwrap();
+    let s = gpu.submit(c).unwrap();
+    gpu.wait(&s, "test").unwrap();
+    let back = back.read().unwrap();
+    assert_eq!((&back[48..56], &back[60..]), (&[255; 8][..], &[7; 4][..]));
+    gpu.check().unwrap();
+}
+
+#[test]
+fn threads_and_the_card_never_meet_in_the_same_memory() {
+    let (_one, gpu) = gpu();
+    // two threads write all of one buffer: at the end it holds what one of them wrote, not a mixture
+    let up = gpu.buffer("shared", 1 << 20, Memory::Upload).unwrap();
+    let back = gpu.buffer("back", 1 << 20, Memory::Readback).unwrap();
+    for _ in 0..20 {
+        std::thread::scope(|s| {
+            for value in [1u8, 2, 3, 4] {
+                let up = up.clone();
+                s.spawn(move || up.write(0, &vec![value; 1 << 20]).unwrap());
+            }
+        });
+        run(|c| c.copy_buffer(&up, &back));
+        let b = back.read().unwrap();
+        assert!(b.iter().all(|x| *x == b[0]), "a mixture of two writes");
+    }
+
+    // while a list uses a buffer it is closed from here
+    let mut c = gpu.commands().unwrap();
+    c.copy_buffer(&up, &back).unwrap();
+    assert_eq!(code(up.write(0, &[9u8])), "gpu.buffer_busy");
+    assert_eq!(code(back.read()), "gpu.buffer_busy");
+    let s = gpu.submit(c).unwrap();
+    gpu.wait(&s, "test").unwrap();
+    up.write(0, &[9u8]).unwrap();
+
+    // while it is read here, the card may read it too, but not write
+    let bytes = back.read().unwrap();
+    let before = bytes.to_vec();
+    let mut c = gpu.commands().unwrap();
+    assert_eq!(code(c.fill(&back, 0)), "gpu.buffer_busy");
+    assert_eq!(code(c.mark(&back, 0, 0)), "gpu.buffer_busy");
+    assert_eq!(code(c.upload(&back, 0, &[0; 4])), "gpu.buffer_busy");
+    assert_eq!(code(c.copy_buffer(&up, &back)), "gpu.buffer_busy");
+    let other = gpu.buffer("other", 1 << 20, Memory::Device).unwrap();
+    c.copy_buffer(&back, &other).unwrap();
+    let s = gpu.submit(c).unwrap();
+    gpu.wait(&s, "test").unwrap();
+    assert!(bytes[..] == before);
+    drop(bytes);
+    run(|c| c.fill(&back, 0));
+    assert_eq!(back.read().unwrap()[0], 0);
+
+    // a list that is dropped lets go of everything
+    let mut c = gpu.commands().unwrap();
+    c.copy_buffer(&up, &back).unwrap();
+    drop(c);
+    up.write(0, &[9u8]).unwrap();
+    back.read().unwrap();
+}
+
+const TWO: &str = "struct P { uint a; }; ConstantBuffer<P> p; RWTexture2D<float4> image; RWStructuredBuffer<uint> o;
+[shader(\"compute\")] [numthreads(4, 1, 1)] void main(uint3 i : SV_DispatchThreadID) { image[i.xy] = p.a; o[i.x] = p.a + i.x; }";
+
+#[test]
+fn a_failed_dispatch_leaves_everything_as_it_was() {
+    let (_one, gpu) = gpu();
+    let k = kernel(TWO).unwrap();
+    let one = Binding::Constants([1, 0, 0, 0].into());
+    // each fails later than the image, which is touched first
+    type Wrong = fn(&Buffer) -> Vec<(&'static str, Binding)>;
+    let wrong: [(&str, Wrong); 4] = [
+        ("gpu.binding", |_| vec![]),
+        ("gpu.binding", |_| {
+            vec![("o", Binding::Sampler(Filter::Linear))]
+        }),
+        ("gpu.binding", |b| {
+            vec![
+                ("o", Binding::Buffer(b.clone())),
+                ("more", Binding::Buffer(b.clone())),
+            ]
+        }),
+        ("gpu.constants_size", |b| {
+            vec![
+                ("o", Binding::Buffer(b.clone())),
+                ("p", Binding::Constants([1, 0].into())),
+            ]
+        }),
+    ];
+    for hand_in in [true, false] {
+        for (expected, more) in wrong {
+            let image = gpu
+                .image("fresh", ImageDesc::new(4, 1, Format::Rgba32Float))
+                .unwrap();
+            let b = gpu.buffer("o", 16, Memory::Device).unwrap();
+            let mut c = gpu.commands().unwrap();
+            let mut bindings = vec![("image", Binding::Image(image.clone()))];
+            bindings.extend(more(&b));
+            if !bindings.iter().any(|(n, _)| *n == "p") {
+                bindings.push(("p", one.clone()));
+            }
+            assert_eq!(code(c.dispatch(&k, &bindings, [0; 3], [1; 3])), expected);
+            assert!(!image.is_filled() && !b.is_filled());
+            if hand_in {
+                gpu.submit(c).unwrap();
+            } else {
+                drop(c);
+            }
+            works(gpu, &k, &one, &image, &b);
+        }
+    }
+}
+
+/// The kernel runs and what it wrote arrives.
+fn works(gpu: &Device, k: &Kernel, one: &Binding, image: &Image, b: &Buffer) {
+    let pixels = gpu.buffer("pixels", 64, Memory::Readback).unwrap();
+    let back = gpu.buffer("back", 16, Memory::Readback).unwrap();
+    run(|c| {
+        let all = [
+            ("image", Binding::Image(image.clone())),
+            ("o", Binding::Buffer(b.clone())),
+            ("p", one.clone()),
+        ];
+        c.dispatch(k, &all, [0; 3], [1; 3])?;
+        c.copy_image_to_buffer(image, &pixels)?;
+        c.copy_buffer(b, &back)
+    });
+    let bytes = back.read().unwrap();
+    let numbers: &[u32] = bytemuck::cast_slice(&bytes);
+    assert_eq!(numbers, [1, 2, 3, 4]);
+    let bytes = pixels.read().unwrap();
+    let numbers: &[f32] = bytemuck::cast_slice(&bytes);
+    assert_eq!(numbers, [1.0; 16]);
+}
+
+#[test]
+fn a_list_that_is_dropped_never_happened() {
+    let (_one, gpu) = gpu();
+    let k = kernel(TWO).unwrap();
+    let one = Binding::Constants([1, 0, 0, 0].into());
+    let image = gpu
+        .image("fresh", ImageDesc::new(4, 1, Format::Rgba32Float))
+        .unwrap();
+    // a real write by a copy, then a good dispatch that is never handed in, then the next use
+    let b = gpu.upload("o", &[0u32; 4]).unwrap();
+    let mut c = gpu.commands().unwrap();
+    let all = [
+        ("image", Binding::Image(image.clone())),
+        ("o", Binding::Buffer(b.clone())),
+        ("p", one.clone()),
+    ];
+    c.dispatch(&k, &all, [0; 3], [1; 3]).unwrap();
+    drop(c);
+    assert!(!image.is_filled(), "nobody wrote into it");
+    works(gpu, &k, &one, &image, &b);
+}
+
+#[test]
+fn a_refused_buffer_leaves_a_list_that_goes_on() {
+    let (_one, gpu) = gpu();
+    let b = gpu.buffer("b", 4 << 20, Memory::Device).unwrap();
+    let mut c = gpu.commands().unwrap();
+    gpu.inject(Fault::RefuseAllocation);
+    // large enough to need room of its own
+    let bytes = vec![5u8; 4 << 20];
+    assert_eq!(code(c.upload(&b, 0, &bytes)), "gpu.out_of_memory");
+    assert!(!b.is_filled());
+    c.upload(&b, 0, &bytes).unwrap();
+    let back = gpu.buffer("back", 4 << 20, Memory::Readback).unwrap();
+    c.copy_buffer(&b, &back).unwrap();
+    let s = gpu.submit(c).unwrap();
+    gpu.wait(&s, "test").unwrap();
+    assert!(back.read().unwrap().iter().all(|x| *x == 5));
+    gpu.check().unwrap();
+}
+
+#[test]
+fn push_constants_of_every_size_arrive() {
+    let (_one, gpu) = gpu();
+    let back = gpu.buffer("back", 16, Memory::Readback).unwrap();
+    for n in 1..=9u8 {
+        let k = kernel(&format!(
+            "struct P {{ uint8_t a[{n}]; }}; [[vk::push_constant]] ConstantBuffer<P> p; RWStructuredBuffer<uint> o;
+[shader(\"compute\")] [numthreads(1, 1, 1)] void main() {{ uint sum = 0; for (uint i = 0; i < {n}; i++) sum = sum * 3 + p.a[i]; o[0] = sum; }}"
+        ))
+        .unwrap();
+        let bytes: Vec<u8> = (1..=n).collect();
+        // also written by a shader straight into main memory
+        run(|c| {
+            let all = [
+                ("p", Binding::Constants(bytes[..].into())),
+                ("o", Binding::Buffer(back.clone())),
+            ];
+            c.dispatch(&k, &all, [0; 3], [1; 3])
+        });
+        let sum = bytes.iter().fold(0u32, |s, b| s * 3 + *b as u32);
+        assert_eq!(back.read().unwrap()[..4], sum.to_le_bytes(), "{n} bytes");
+    }
+    let large = kernel(
+        "struct P { uint a[2000]; }; [[vk::push_constant]] ConstantBuffer<P> p; RWStructuredBuffer<uint> o;
+[shader(\"compute\")] [numthreads(1, 1, 1)] void main(uint3 i : SV_DispatchThreadID) { o[0] = p.a[i.x]; }",
+    );
+    assert_eq!(code(large), "gpu.constants_size");
+    gpu.check().unwrap();
+}

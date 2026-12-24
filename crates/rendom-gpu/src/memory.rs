@@ -83,6 +83,10 @@ pub(crate) struct Touched {
     pub ready: bool,
     /// Something was written into it since it was made or taken for a new frame.
     pub filled: bool,
+    /// How many unfinished lists use the buffer, how many of them write it, and how many [`Bytes`] are open here.
+    used: u32,
+    written: u32,
+    open: u32,
 }
 
 pub(crate) type Barrier = (
@@ -124,6 +128,71 @@ impl Touched {
     pub fn arrived(&mut self, stage: vk::PipelineStageFlags2) {
         self.write.0 |= stage;
     }
+
+    /// A list that counted here never ran: whoever comes next waits for everything before it.
+    pub fn doubt(&mut self) {
+        self.write = (
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+            vk::AccessFlags2::MEMORY_WRITE,
+        );
+        self.read = Default::default();
+    }
+}
+
+/// An unfinished list uses the buffer. While this lives the memory stays, and nobody here touches it in a way that
+/// clashes with the card.
+pub(crate) struct Use {
+    pub buffer: Arc<BufferInner>,
+    write: bool,
+}
+
+impl Use {
+    pub fn new(b: &Buffer, write: bool) -> Result<Use> {
+        let mut t = lock(&b.0.touched);
+        if write && t.open > 0 {
+            return Err(Error::new(
+                "gpu.buffer_busy",
+                format!(
+                    "The card would write into '{}' while it is read here",
+                    b.0.name
+                ),
+                "Drop what Buffer::read gave before the buffer is written again, or use another buffer.",
+            ));
+        }
+        t.used += 1;
+        t.written += write as u32;
+        Ok(Use {
+            buffer: b.0.clone(),
+            write,
+        })
+    }
+}
+
+impl Drop for Use {
+    fn drop(&mut self) {
+        let mut t = lock(&self.buffer.touched);
+        t.used -= 1;
+        t.written -= self.write as u32;
+    }
+}
+
+/// The bytes of a readback buffer. While it lives the card is not allowed to write there.
+pub struct Bytes(Buffer);
+
+impl std::ops::Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        let b = &self.0.0;
+        // SAFETY: mapped for the whole size, for as long as the buffer lives. Nobody writes: `Buffer::read` saw no
+        // unfinished list that does, `Use::new` lets none begin, and `Buffer::write` takes no readback buffer.
+        unsafe { std::slice::from_raw_parts(b.ptr, b.size as usize) }
+    }
+}
+
+impl Drop for Bytes {
+    fn drop(&mut self) {
+        lock(&self.0.0.touched).open -= 1;
+    }
 }
 
 const WRITES: vk::AccessFlags2 = vk::AccessFlags2::from_raw(
@@ -148,7 +217,8 @@ pub(crate) struct BufferInner {
     kind: Memory,
     pub touched: Mutex<Touched>,
 }
-// SAFETY: `ptr` is mapped memory that lives as long as the buffer; Rust writes through it only in Buffer::write.
+// SAFETY: `ptr` is mapped memory that lives as long as the buffer. A shared buffer is written through it only in
+// Buffer::write, under the lock of `touched`, and read only through Bytes; the room of a list belongs to that list.
 unsafe impl Send for BufferInner {}
 unsafe impl Sync for BufferInner {}
 
@@ -241,10 +311,11 @@ impl Core {
         use vk::MemoryPropertyFlags as M;
         self.alive()?;
         // sizes are kept to whole 16 bytes, so that clearing and copying never meet a loose end
-        let size = size.max(16).next_multiple_of(16);
-        if size > self.max_buffer {
-            return Err(self.full(&format!("hold the buffer '{name}'"), size));
-        }
+        let size = size
+            .max(16)
+            .checked_next_multiple_of(16)
+            .filter(|s| *s <= self.max_buffer)
+            .ok_or_else(|| self.full(&format!("hold the buffer '{name}'"), size))?;
         let mut usage = U::STORAGE_BUFFER
             | U::UNIFORM_BUFFER
             | U::TRANSFER_SRC
@@ -403,10 +474,17 @@ impl Buffer {
         Arc::strong_count(&self.0) > 1
     }
 
-    /// Writes into an upload buffer, from `offset` bytes on. The card must not be reading that part now.
+    /// Do `len` bytes from `offset` on lie inside?
+    pub(crate) fn holds(&self, offset: u64, len: u64) -> bool {
+        offset
+            .checked_add(len)
+            .is_some_and(|end| end <= self.0.size)
+    }
+
+    /// Writes into an upload buffer, from `offset` bytes on. Refused while an unfinished list uses the buffer.
     pub fn write<T: bytemuck::NoUninit>(&self, offset: u64, data: &[T]) -> Result<()> {
         let bytes: &[u8] = bytemuck::cast_slice(data);
-        if self.0.kind != Memory::Upload || offset + bytes.len() as u64 > self.0.size {
+        if self.0.kind != Memory::Upload || !self.holds(offset, bytes.len() as u64) {
             return Err(Error::new(
                 "gpu.buffer_write",
                 format!(
@@ -419,7 +497,12 @@ impl Buffer {
                 "Use a buffer with Memory::Upload that is large enough, or Device::upload for a buffer on the card.",
             ));
         }
-        // SAFETY: mapped, and the range was checked.
+        // held to the end: two threads may write at once
+        let mut t = lock(&self.0.touched);
+        if t.used > 0 {
+            return Err(self.busy());
+        }
+        // SAFETY: mapped, the range was checked, the card is done with it, and the lock keeps other threads out.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 bytes.as_ptr(),
@@ -427,13 +510,21 @@ impl Buffer {
                 bytes.len(),
             )
         };
-        lock(&self.0.touched).filled = true;
+        t.filled = true;
         Ok(())
     }
 
-    /// The bytes of a readback buffer. Only sensible after the submission that filled it was waited for; the pass
-    /// list does that for you.
-    pub fn read(&self) -> Result<&[u8]> {
+    fn busy(&self) -> Error {
+        Error::new(
+            "gpu.buffer_busy",
+            format!("The card may still be working with '{}'", self.0.name),
+            "Submit the list of commands that uses it and wait for it with Device::wait, or use another buffer.",
+        )
+    }
+
+    /// The bytes of a readback buffer. Refused until the submission that fills it was waited for; the pass list does
+    /// that for you.
+    pub fn read(&self) -> Result<Bytes> {
         self.0.core.alive()?;
         if self.0.kind != Memory::Readback {
             return Err(Error::new(
@@ -442,8 +533,12 @@ impl Buffer {
                 "Copy it into a buffer with Memory::Readback.",
             ));
         }
-        // SAFETY: mapped for the whole size, for as long as self lives.
-        Ok(unsafe { std::slice::from_raw_parts(self.0.ptr, self.0.size as usize) })
+        let mut t = lock(&self.0.touched);
+        if t.written > 0 {
+            return Err(self.busy());
+        }
+        t.open += 1;
+        Ok(Bytes(self.clone()))
     }
 
     /// Has anything been written into it yet?
