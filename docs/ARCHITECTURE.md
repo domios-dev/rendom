@@ -178,9 +178,9 @@ A `Graph` is plain data: a list of nodes, each with a stable name, its operator,
 
 One file per object (`rendom-cache`; its first page describes each byte). The header says: object, digest of everything it was made from, maker, first tick, step, number of rows, columns, and place and SHA-256 of each stored frame. Columns that do not change are stored once.
 
-- `Reader::open` reads the header only. `stored(7)` reads frame 7 and no other. `at(tick)` reads at most two.
+- `Reader::open` reads the header only. `stored(7)` reads frame 7 and no other. `at(tick)` reads at most two and keeps the last four, so that the samples of a picture read each frame once.
 - Between stored frames places and numbers go straight, turns go the shorter way at even speed, whole numbers keep the earlier value. Before the first and after the last frame the motion stands still.
-- Wrong or missing bytes: `cache.damaged`. Made from other values: `cache.outdated`. Another version: `cache.schema`. None of these gives data.
+- Wrong or missing bytes, a column twice, or a turn whose length is not 1: `cache.damaged`. Made from other values: `cache.outdated`. Another version: `cache.schema`. None of these gives data.
 - Place and turn take 28 bytes per piece: 100,000 pieces need 2.8 MB for each stored frame.
 
 ## 7. Hits and film shaders

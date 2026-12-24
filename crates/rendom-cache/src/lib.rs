@@ -14,9 +14,10 @@
 //! gaps. The rows are the same elements in the same order in every stored frame. The writer
 //! comes with the simulation; it writes to a temporary file and renames it.
 
-use rendom_core::math::{Vec3, mix, slerp};
+use rendom_core::math::{Vec3, is_turn, mix, slerp};
 use rendom_core::{Column, Digest, Error, Failure, Kind, Name, Table, Tick};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::io::{Read, Seek, SeekFrom};
 
 /// The first bytes of every cache.
@@ -82,7 +83,13 @@ pub struct Reader<R> {
     header: Header,
     identity: Digest,
     blobs_start: u64,
+    /// The frames [`Reader::at`] read last, the latest one at the end.
+    kept: Vec<(usize, Table)>,
 }
+
+/// So many stored frames stay in memory. The samples of one picture go to and fro in the time of
+/// its shutter, which touches two frames, or three if one of them lies in it.
+const KEPT: usize = 4;
 
 fn damaged(what: impl std::fmt::Display) -> Error {
     Error::new(
@@ -143,11 +150,18 @@ impl<R: Read + Seek> Reader<R> {
         if header.frames.is_empty() || header.step.0 <= 0 {
             return Err(damaged("it holds no frames"));
         }
+        let mut names = BTreeSet::new();
+        for column in header.fixed.iter().chain(&header.moving) {
+            if !names.insert(&column.name) {
+                return Err(damaged(format!("it has \"{}\" twice", column.name)));
+            }
+        }
         Ok(Self {
             file,
             header,
             identity,
             blobs_start: HEADER_START + length,
+            kept: Vec::new(),
         })
     }
 
@@ -184,20 +198,37 @@ impl<R: Read + Seek> Reader<R> {
 
     /// The moving columns at a tick, from at most two stored frames. Before the first and after
     /// the last one the motion stands still. Between two, numbers and places go straight, turns
-    /// go the shorter way at even speed, whole numbers keep the earlier value.
+    /// go the shorter way at even speed, whole numbers keep the earlier value. The frames read last
+    /// are kept, so that the samples of one picture read each frame once.
     pub fn at(&mut self, tick: Tick) -> Result<Table, Error> {
         let last = self.header.frames.len() - 1;
-        let gone = (tick.0 - self.header.first.0).clamp(0, last as i64 * self.header.step.0);
-        let frame = (gone / self.header.step.0) as usize;
-        let share = (gone % self.header.step.0) as f64 / self.header.step.0 as f64;
-        let mut table = self.stored(frame)?;
+        // Ticks fill 64 bits, their distance may need more.
+        let [tick, first, step] =
+            [tick, self.header.first, self.header.step].map(|t| i128::from(t.0));
+        let gone = (tick - first).clamp(0, last as i128 * step);
+        let frame = (gone / step) as usize;
+        let share = (gone % step) as f64 / step as f64;
+        let mut table = self.keep(frame)?.clone();
         if share > 0.0 {
-            let next = self.stored(frame + 1)?;
+            let next = self.keep(frame + 1)?;
             for (name, column) in &mut table.columns {
                 blend(column, &next.columns[name], share as f32);
             }
         }
         Ok(table)
+    }
+
+    /// A stored frame out of the kept ones, read only if it is not among them.
+    fn keep(&mut self, frame: usize) -> Result<&Table, Error> {
+        let kept = match self.kept.iter().position(|(own, _)| *own == frame) {
+            Some(at) => self.kept.remove(at),
+            None => (frame, self.stored(frame)?),
+        };
+        if self.kept.len() == KEPT {
+            self.kept.remove(0);
+        }
+        self.kept.push(kept);
+        Ok(&self.kept[self.kept.len() - 1].1)
     }
 
     fn table(&mut self, columns: &[ColumnInfo], blob: &Blob, what: &str) -> Result<Table, Error> {
@@ -217,6 +248,14 @@ impl<R: Read + Seek> Reader<R> {
         for column in columns {
             let (own, others) = rest.split_at(self.header.rows as usize * column.kind.bytes());
             let values = Column::from_bytes(column.kind, own).expect("the length was calculated");
+            if let Column::Turn(turns) = &values
+                && !turns.iter().all(|turn| is_turn(*turn))
+            {
+                return Err(damaged(format!(
+                    "\"{}\" in {what} holds a quaternion that is no turn",
+                    column.name
+                )));
+            }
             table.columns.insert(column.name.clone(), values);
             rest = others;
         }
