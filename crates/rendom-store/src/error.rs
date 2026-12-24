@@ -1,3 +1,4 @@
+use crate::writers::FieldConflict;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
@@ -142,6 +143,135 @@ impl StoreError {
             "why": why,
             "how": how,
         }))
+    }
+
+    /// Somebody else holds what the change would touch.
+    pub fn held(target: &str, held_by: &str, why: &str, how: impl Into<String>) -> Self {
+        let how = how.into();
+        Self::new(
+            "scene.held",
+            format!("'{target}' is held by {held_by} ({why}): {how}"),
+            format!(
+                "leave it as it is, or ask {held_by} to release it: rendom scene release {target}"
+            ),
+            ExitCode::RefusedByCheck,
+        )
+        .with_details(serde_json::json!({
+            "target": target,
+            "held_by": held_by,
+            "why": why,
+            "how": how,
+        }))
+    }
+
+    /// Two writers have changed the same field since the base of the refused change.
+    pub fn conflict(conflicts: &[FieldConflict]) -> Self {
+        let words: Vec<String> = conflicts
+            .iter()
+            .map(|c| {
+                format!(
+                    "{}: {} wrote {} in revision {}, you want {} (it was {})",
+                    c.field, c.their_name, c.their_value, c.their_rev, c.your_value, c.base_value
+                )
+            })
+            .collect();
+        Self::new(
+            "scene.conflict",
+            format!("changed by somebody else since your base: {}", words.join("; ")),
+            "read the scene again, decide between the two values, and repeat on the present revision",
+            ExitCode::Conflict,
+        )
+        .with_details(serde_json::json!({ "conflicts": conflicts }))
+    }
+
+    /// The thing a change speaks about has been removed or renamed since its base.
+    pub fn gone(name: &str, renamed_to: Option<&str>, by: &str, rev: u64) -> Self {
+        let (message, next) = match renamed_to {
+            Some(new) => (
+                format!("'{name}' is called '{new}' now: renamed by {by} in revision {rev}"),
+                format!("read the scene again and repeat for '{new}'"),
+            ),
+            None => (
+                format!("'{name}' is gone: removed by {by} in revision {rev}"),
+                format!("read the scene again; look at it before with: rendom scene diff {} {rev}", rev - 1),
+            ),
+        };
+        Self::new("scene.conflict", message, next, ExitCode::Conflict).with_details(
+            serde_json::json!({
+                "name": name,
+                "renamed_to": renamed_to,
+                "removed": renamed_to.is_none(),
+                "their_name": by,
+                "their_rev": rev,
+            }),
+        )
+    }
+
+    /// An undo would take back what others have done. `lost` is a list of `(field, name, rev)`.
+    pub fn undo_others(target: u64, lost: &[(&str, &str, u64)]) -> Self {
+        let mut names: Vec<&str> = lost.iter().map(|(_, by, _)| *by).collect();
+        names.sort_unstable();
+        names.dedup();
+        let words: Vec<String> = lost
+            .iter()
+            .map(|(field, by, rev)| format!("{field} ({by}, revision {rev})"))
+            .collect();
+        let changes: Vec<Value> = lost
+            .iter()
+            .map(|(field, by, rev)| serde_json::json!({"field": field, "by": by, "rev": rev}))
+            .collect();
+        Self::new(
+            "scene.undo_others",
+            format!(
+                "going back to revision {target} would also take back changes of others: {}",
+                words.join(", ")
+            ),
+            format!(
+                "set only your own fields back, or say that theirs shall go too: rendom scene undo --to {target} --including {}",
+                names.join(",")
+            ),
+            ExitCode::Conflict,
+        )
+        .with_details(serde_json::json!({
+            "target_rev": target,
+            "names": names,
+            "changes": changes,
+        }))
+    }
+
+    /// There is a film at this path already.
+    pub fn exists(path: &std::path::Path, history: &std::path::Path) -> Self {
+        Self::new(
+            "scene.exists",
+            format!(
+                "there is a film already: {} or its history {}",
+                path.display(),
+                history.display()
+            ),
+            "choose another name, or change the film that is there",
+            ExitCode::Conflict,
+        )
+    }
+
+    /// A line in the middle of the log cannot be read.
+    pub fn log_gap(path: &std::path::Path, rev: u64) -> Self {
+        Self::new(
+            "store.log_gap",
+            format!("{} has no readable line for revision {rev}", path.display()),
+            format!("compare the revisions themselves: rendom scene diff {} {rev}", rev - 1),
+            ExitCode::Engine,
+        )
+        .with_details(serde_json::json!({ "rev": rev }))
+    }
+
+    /// Another program has written the scene file between reading and writing.
+    pub fn changed_meanwhile(path: &std::path::Path) -> Self {
+        Self::new(
+            "scene.busy",
+            format!("{} was changed by another program just now", path.display()),
+            "nothing was written; repeat the change",
+            ExitCode::Conflict,
+        )
     }
 
     pub fn shader_uses_name(
