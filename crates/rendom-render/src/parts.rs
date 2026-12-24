@@ -183,7 +183,8 @@ pub(crate) struct Asked<'a> {
 
 impl rendom_look::Rays for Asked<'_> {
     fn trace(&self, passes: &mut Passes, rays: BufferId, size: [u32; 2]) -> BufferId {
-        self.geometry.trace(passes, rays, size[0] * size[1], self.moment)
+        self.geometry
+            .trace(passes, rays, size[0] * size[1], self.moment)
     }
     fn shadow(&self, passes: &mut Passes, rays: BufferId, count: u32) -> BufferId {
         self.geometry.shadow(passes, rays, count, self.moment)

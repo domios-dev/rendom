@@ -15,6 +15,7 @@ param_block! {
         mirror:    number "share", 0.0 to 0.2, [0.04], "how much it mirrors, seen from straight above";
         chalk:     number "share", 0.0 to 1.0, [0.3], "how flat and dusty the colour looks from the side";
         glow:      colour "linear", 0.0 to 1000.0, [[0.0, 0.0, 0.0]], "light of its own";
+        snow:      number "share", 0.0 to 1.0, [0.0], "snow on what looks up: 0 none, 0.5 on flat places, 1 on roofs as well";
     }
 }
 param_block! {
@@ -118,6 +119,12 @@ param_block! {
     }
 }
 param_block! {
+    /// What lies on a material.
+    Cover {
+        snow: number "share", 0.0 to 1.0, [0.0], "snow on what looks up: 0 none, 0.5 on flat places, 1 on roofs as well";
+    }
+}
+param_block! {
     /// How the light paths are followed.
     Sampling {
         bounces: number "count", 0.0 to 6.0, [2.0], "reflections of each path";
@@ -129,6 +136,10 @@ param_set! {
     /// The values of this crate; those of the materials and of the finish are in `rendom_shading::Look`.
     Own {
         plain: Plain[0],
+        slate: Cover[0],
+        honey: Cover[0],
+        rock: Cover[0],
+        metal: Cover[0],
         key: Far[0],
         rim: Far[1],
         spot: Spot[0],
@@ -191,7 +202,7 @@ pub const KINDS: [LookKind; 16] = [
             "wet",
             "hew_depth",
             "split_dark",
-            "chip_share",
+            "snow",
         ],
     ),
     kind(
@@ -205,6 +216,7 @@ pub const KINDS: [LookKind; 16] = [
             "mottle",
             "hew_depth",
             "chip_share",
+            "snow",
         ],
     ),
     kind(
@@ -217,6 +229,7 @@ pub const KINDS: [LookKind; 16] = [
             "wet",
             "hew_size",
             "hew_depth",
+            "snow",
         ],
     ),
     kind(
