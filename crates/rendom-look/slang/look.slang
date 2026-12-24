@@ -69,6 +69,13 @@ struct Lamp
     float3 power;     float area;         // colour * brightness * area
 };
 
+// What every point asks of every lamp, and nothing more: with a hundred windows this is read most of all.
+struct Brief
+{
+    float3 place;     float radius;
+    float3 normal;    float bright;       // normal 0 for a ball
+};
+
 struct Pick { uint lamp; float weight; }; // the lamp chosen for a pixel, and its mean brightness times this is its light
 
 uint index_of(uint2 pixel) { return pixel.y * frame.size.x + pixel.x; }

@@ -12,6 +12,7 @@ struct LampAt
 StructuredBuffer<LampAt> places;
 StructuredBuffer<Pane> panes;
 RWStructuredBuffer<Lamp> lamps;
+RWStructuredBuffer<Brief> briefs;
 
 [shader("compute")] [numthreads(16, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID)
@@ -43,4 +44,6 @@ void main(uint3 id : SV_DispatchThreadID)
         o.power = sum / 24.0 * (l.colour * l.cast * o.area);
     }
     lamps[id.x] = o;
+    float3 normal = l.pane != NONE ? normalize(cross(o.across, o.along)) : float3(0.0);
+    briefs[id.x] = { o.place, o.radius, normal, brightness(o.power) };
 }

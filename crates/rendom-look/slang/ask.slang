@@ -4,6 +4,7 @@ StructuredBuffer<Hit> hits;
 StructuredBuffer<Ray> rays;
 StructuredBuffer<LookStage> stage;
 StructuredBuffer<Lamp> lamps;
+StructuredBuffer<Brief> briefs;
 StructuredBuffer<Spot> spots;
 RWStructuredBuffer<Ray> asked;
 RWStructuredBuffer<Pick> picks;
@@ -11,15 +12,15 @@ RWStructuredBuffer<Pick> picks;
 static const uint LAMP_GROUPS = 32;
 
 // How much a lamp may give here, roughly; never 0 where it gives something.
-float guess(Lamp l, float3 p, float3 n)
+float guess(Brief l, float3 p, float3 n)
 {
     float3 to = l.place - p;
     float d2 = dot(to, to), d = sqrt(d2), open = l.radius / max(d, 1e-4);
     float here = dot(n, to) / max(d, 1e-4) + open;
     if (here <= 0.0) return 0.0;
     float there = 1.0;
-    if (any(l.across != 0.0)) there = min(1.0, abs(dot(normalize(cross(l.across, l.along)), to)) / max(d, 1e-4) + 0.25 * open + 0.02);
-    return brightness(l.power) * min(here, 1.0) * there / (d2 + 0.25 * l.radius * l.radius);
+    if (any(l.normal != 0.0)) there = min(1.0, abs(dot(l.normal, to)) / max(d, 1e-4) + 0.25 * open + 0.02);
+    return l.bright * min(here, 1.0) * there / (d2 + 0.25 * l.radius * l.radius);
 }
 
 // A pane as seen from a point: a patch on the sphere of all directions. Directions spread evenly over this patch give
@@ -127,7 +128,7 @@ void main(uint3 id : SV_DispatchThreadID)
         for (uint i = 0; i < frame.lamps; i++)
         {
             if (i % group == 0) before[i / group] = sum;
-            sum += guess(lamps[i], h.place, h.normal);
+            sum += guess(briefs[i], h.place, h.normal);
         }
         if (sum <= 0.0) return;
         float wanted = even_here(id.xy, PAIR_CHOICE).x * sum, own = 0.0;
@@ -136,7 +137,7 @@ void main(uint3 id : SV_DispatchThreadID)
         float passed = before[start];
         for (uint i = start * group; i < frame.lamps; i++)
         {
-            float g = guess(lamps[i], h.place, h.normal);
+            float g = guess(briefs[i], h.place, h.normal);
             if (g <= 0.0) continue;
             which = i;
             own = g;

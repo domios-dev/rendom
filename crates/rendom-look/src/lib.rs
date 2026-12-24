@@ -12,8 +12,8 @@
 //! let rest = g.buffer(rest);
 //! for sample in 0..64 {
 //!     let moment = Moment { state, tick: 80_750, frame: 40, sample, size: [1080, 1920] };
-//!     let seen = look.sample(&mut g, &moment, rest, geometry)?;   // light of this sample
-//!     look.add(&mut g, &seen, sums, &moment);
+//!     let seen = look.sample(&mut g, &moment, rest, sums, geometry)?;   // light of this sample
+//!     look.add(&mut g, &seen, sums, &moment)?;
 //! }
 //! let done = look.finish(&mut g, sums, state, [1080, 1920], 64, 40)?;  // done.picture: 0 to 1, as a PNG holds it
 //! # Ok(()) }
