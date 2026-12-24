@@ -2,10 +2,10 @@
 #ifndef RENDOM_STYLE_RECORDS
 #define RENDOM_STYLE_RECORDS
 
-// One thing in one pixel, as sums over the samples that met it. A pixel keeps the first PARTS things.
+// One thing in one pixel. `away`: how often its piece was not at its place in the building., as sums over the samples that met it. A pixel keeps the first PARTS things.
 struct Cell
 {
-    uint object;      uint row;      uint piece;     uint seed;
+    uint object;      uint row;      float away;     uint seed;
     float3 home;      float share;
     float3 normal;    float depth;
     float3 light;     float count;   // 0: nothing here

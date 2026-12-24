@@ -225,7 +225,8 @@ pub struct LayoutGroup {
     /// Scale factor for size checks: real size = scene size * scale.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale: Option<f32>,
-    /// Optional vertical lift in metres inherited by all members of the group.
+    /// Metres by which the whole group is lifted: every member that stands on something outside the
+    /// group takes them, and what stands on members comes along.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lift: Option<f64>,
 }

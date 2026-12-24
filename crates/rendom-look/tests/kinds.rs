@@ -190,9 +190,17 @@ fn looks_never_trace() {
         "rendom_geometry",
         "rendom-geometry",
     ];
-    for part in ["src", "slang"] {
+    for part in ["src", "slang", "slang/styles"] {
         for file in std::fs::read_dir(folder.join(part)).unwrap() {
             let path = file.unwrap().path();
+            if path.is_dir() {
+                assert!(
+                    path.ends_with("slang/styles"),
+                    "{} is not looked at",
+                    path.display()
+                );
+                continue;
+            }
             let text = std::fs::read_to_string(&path).unwrap();
             for word in words {
                 assert!(!text.contains(word), "{} names {word}", path.display());

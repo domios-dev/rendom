@@ -24,12 +24,15 @@ pub(crate) const FOG: u64 = 8;
 /// A style that every film can name.
 #[derive(Debug)]
 pub struct Style {
-    /// Its name in `film.picture`, and that of its file in slang/styles.
+    /// Its name in `film.picture`.
     pub name: &'static str,
     /// What it looks like.
     pub about: &'static str,
+    file: &'static str,
     /// Its values; those that matter first.
     pub knobs: &'static [Knob],
+    /// Defaults that differ from those of its knobs: a style may be another with other values.
+    pub own: &'static [(&'static str, Setting)],
 }
 
 const WASH: &[Knob] = &[
@@ -37,7 +40,7 @@ const WASH: &[Knob] = &[
         "line",
         "px of 1920",
         [0.0, 6.0],
-        3.4,
+        3.2,
         "how wide the ink outline is where it is widest; 0 draws none",
     ),
     Knob::number(
@@ -51,29 +54,36 @@ const WASH: &[Knob] = &[
         "dark",
         "share",
         [0.2, 2.0],
-        1.0,
+        0.95,
         "how much pigment lies in the shadows",
     ),
     Knob::number(
         "bare",
         "share",
         [0.0, 1.0],
-        0.5,
+        0.6,
         "how much of the picture stays bare paper",
     ),
     Knob::number(
         "stroke",
         "px of 1920",
         [8.0, 120.0],
-        34.0,
-        "how wide the brush strokes are",
+        40.0,
+        "how wide the brush strokes are; those of the sky are five times as high",
     ),
     Knob::number(
         "edge",
         "share",
         [0.0, 1.0],
-        0.55,
-        "how much pigment gathers in a dark rim where a wash ends",
+        0.6,
+        "how dark the dried rim is where a wash ends",
+    ),
+    Knob::number(
+        "second",
+        "share",
+        [0.0, 1.0],
+        0.6,
+        "how much of the second colour lies in the shadows, most of all near candles",
     ),
     Knob::number(
         "grain",
@@ -81,7 +91,8 @@ const WASH: &[Knob] = &[
         [0.0, 1.0],
         0.5,
         "how much the tooth of the paper shows",
-    ),
+    )
+    .fine(),
     Knob::number(
         "rough",
         "share",
@@ -95,7 +106,7 @@ const WASH: &[Knob] = &[
         "share",
         [0.0, 1.0],
         0.5,
-        "how clearly single stones are drawn inside the outline",
+        "how clearly single stones are drawn near the edge of the light",
     )
     .fine(),
     Knob::number(
@@ -103,7 +114,7 @@ const WASH: &[Knob] = &[
         "m",
         [1.0, 100000.0],
         160.0,
-        "things further away than this get a thinner outline",
+        "things further away than this get a thinner outline, three times as far away none",
     )
     .fine(),
     Knob::number(
@@ -134,8 +145,16 @@ const WASH: &[Knob] = &[
         "shadow",
         "sRGB",
         [0.0, 1.0],
-        [0.330, 0.400, 0.560],
+        [0.340, 0.420, 0.580],
         "colour of one wash in the shadows",
+    )
+    .fine(),
+    Knob::three(
+        "shadow_two",
+        "sRGB",
+        [0.0, 1.0],
+        [0.520, 0.440, 0.500],
+        "the second colour in the shadows",
     )
     .fine(),
     Knob::three(
@@ -143,7 +162,15 @@ const WASH: &[Knob] = &[
         "sRGB",
         [0.0, 1.0],
         [0.980, 0.700, 0.300],
-        "colour of the wash where candles shine",
+        "colour of the wash where candles shine, and of the horizon at dawn",
+    )
+    .fine(),
+    Knob::three(
+        "dawn",
+        "sRGB",
+        [0.0, 1.0],
+        [0.900, 0.600, 0.580],
+        "colour of a warm sky above the horizon",
     )
     .fine(),
 ];
@@ -157,25 +184,25 @@ const PLATES: &[Knob] = &[
         "how much of the picture is solid first ink; the rest stays black",
     ),
     Knob::number(
-        "half",
+        "water",
         "share",
         [0.0, 1.0],
-        0.5,
-        "how far the dots of the half shadow reach into the dark; 0 leaves hard shapes only",
+        0.45,
+        "how much of the mirror in the water is printed",
     ),
     Knob::number(
         "fog",
         "share",
         [0.0, 2.0],
         1.0,
-        "how large the dots in fog and night air are",
+        "how large the dots in fog and night air are; there are three sizes",
     ),
     Knob::number(
-        "dot",
-        "px of 1920",
-        [4.0, 40.0],
-        9.0,
-        "how far the dots stand apart",
+        "half",
+        "share",
+        [0.0, 1.0],
+        0.3,
+        "how far the dots of the half shadow reach into the dark; 0 leaves hard shapes only",
     ),
     Knob::number(
         "line",
@@ -186,18 +213,50 @@ const PLATES: &[Knob] = &[
     ),
     Knob::number(
         "slide_x",
-        "px of 1920",
-        [-200.0, 200.0],
+        "share of width",
+        [-0.5, 0.5],
         0.0,
-        "how far the second ink lies to the right of its place; made for a track",
+        "how far the plate of the second ink lies to the right of its place; made for a track, and held on twos",
     ),
     Knob::number(
         "slide_y",
-        "px of 1920",
-        [-200.0, 200.0],
+        "share of width",
+        [-0.5, 0.5],
         0.0,
-        "how far the second ink lies below its place; made for a track",
+        "how far the plate of the second ink lies below its place; made for a track, and held on twos",
     ),
+    Knob::number(
+        "blue_x",
+        "share of width",
+        [-0.5, 0.5],
+        0.0,
+        "the same as slide_x for the plate of the first ink; the black lines stay",
+    )
+    .fine(),
+    Knob::number(
+        "blue_y",
+        "share of width",
+        [-0.5, 0.5],
+        0.0,
+        "the same as slide_y for the plate of the first ink; the black lines stay",
+    )
+    .fine(),
+    Knob::number(
+        "dot",
+        "px of 1920",
+        [4.0, 40.0],
+        10.0,
+        "how far the dots stand apart",
+    )
+    .fine(),
+    Knob::number(
+        "small",
+        "m",
+        [0.0, 200.0],
+        0.7,
+        "edges less deep than this have no line, so that the great shapes carry the picture",
+    )
+    .fine(),
     Knob::number(
         "joints",
         "px of 1920",
@@ -210,7 +269,7 @@ const PLATES: &[Knob] = &[
         "round",
         "px of 1920",
         [0.5, 5.0],
-        1.6,
+        1.8,
         "how much corners are rounded and small bits left out",
     )
     .fine(),
@@ -219,15 +278,15 @@ const PLATES: &[Knob] = &[
         "m",
         [1.0, 100000.0],
         160.0,
-        "things further away than this get thinner lines",
+        "things further away than this get thinner lines, three times as far away none",
     )
     .fine(),
     Knob::number(
         "grain",
         "share",
         [0.0, 1.0],
-        0.4,
-        "how much the tooth of the sheet shows in solid ink",
+        0.5,
+        "how much the tooth of the sheet shows",
     )
     .fine(),
     Knob::three(
@@ -256,19 +315,112 @@ const PLATES: &[Knob] = &[
     .fine(),
 ];
 
+const PENCIL: &[Knob] = &[
+    Knob::number(
+        "line",
+        "px of 1920",
+        [0.0, 6.0],
+        2.2,
+        "how wide the pencil line is where it is widest",
+    ),
+    Knob::number(
+        "dark",
+        "share",
+        [0.0, 2.0],
+        1.0,
+        "how dark the shading is; 0 leaves the lines alone",
+    ),
+    Knob::number(
+        "bare",
+        "share",
+        [0.0, 1.0],
+        0.6,
+        "how much of the picture stays bare paper",
+    ),
+    Knob::number(
+        "hatch",
+        "px of 1920",
+        [4.0, 40.0],
+        9.0,
+        "how far the lines of the hatching stand apart",
+    ),
+    Knob::number(
+        "joints",
+        "share",
+        [0.0, 1.0],
+        0.7,
+        "how clearly single stones are drawn inside the outline",
+    ),
+    Knob::number(
+        "grain",
+        "share",
+        [0.0, 1.0],
+        0.7,
+        "how much the lead catches on the tooth of the paper",
+    ),
+    Knob::number(
+        "far",
+        "m",
+        [1.0, 100000.0],
+        160.0,
+        "things further away than this get a thinner line, three times as far away none",
+    )
+    .fine(),
+    Knob::three(
+        "paper",
+        "sRGB",
+        [0.0, 1.0],
+        [0.945, 0.915, 0.850],
+        "colour of the paper",
+    )
+    .fine(),
+    Knob::three(
+        "lead",
+        "sRGB",
+        [0.0, 1.0],
+        [0.200, 0.200, 0.220],
+        "colour of the pencil",
+    )
+    .fine(),
+];
+
 /// Every style of the engine.
-pub const STYLES: [Style; 2] = [
+pub const STYLES: [Style; 4] = [
     Style {
         name: "wash",
         about: "ink outline and washes on paper; bare paper is the light",
+        file: "wash",
         knobs: WASH,
+        own: &[],
+    },
+    Style {
+        name: "pencil",
+        about: "pencil line and hatching on the same paper, for plans and work in progress",
+        file: "pencil",
+        knobs: PENCIL,
+        own: &[],
     },
     Style {
         name: "plates",
         about: "two flat inks on black, hard shapes of light, dots in fog and half shadow",
+        file: "plates",
         knobs: PLATES,
+        own: &[],
+    },
+    Style {
+        name: "black_plate",
+        about: "the black plate of the same print alone, on pale paper, for plans and work in progress",
+        file: "plates",
+        knobs: PLATES,
+        own: &[
+            ("ink_one", Setting::Three([0.860, 0.850, 0.810])),
+            ("ink_two", Setting::Three([0.860, 0.850, 0.810])),
+        ],
     },
 ];
+
+/// Values that are held for two frames each, as a hand would move a plate.
+const ON_TWOS: [&str; 4] = ["slide_x", "slide_y", "blue_x", "blue_y"];
 
 /// The start of the name of a track that moves a value of the last pass.
 const TRACK: &str = "picture.";
@@ -319,7 +471,11 @@ fn settings(scene: &Scene, tracks: &BTreeMap<Name, f32>) -> Result<Option<Look>,
                     format!("give \"{name}\" {}", knob.allowed()),
                 )),
             });
-            match given.transpose().and_then(|given| knob.setting(given)) {
+            let default = style.default_of(knob);
+            match given
+                .transpose()
+                .and_then(|given| knob.setting(given.or(default)))
+            {
                 Ok(Setting::Number(x)) => drop(values.insert(name, vec![x])),
                 Ok(Setting::Three(v)) => drop(values.insert(name, v.to_vec())),
                 Ok(Setting::Word(_)) => {}
@@ -350,6 +506,22 @@ pub fn check(scene: &Scene) -> Vec<Error> {
         .err()
         .into_iter()
         .collect();
+    let spared = &scene.film.picture_spared;
+    for name in spared.iter().filter(|n| scene.object(n.as_str()).is_none()) {
+        let mut near: Vec<&str> = scene.objects.iter().map(|o| o.name.as_str()).collect();
+        near.sort_by_key(|k| std::cmp::Reverse(crate::kinds::alike(k, name.as_str())));
+        near.truncate(4);
+        errors.push(refused(
+            &format!("film.picture_spared names \"{name}\", and there is no such object"),
+            format!("nearest names: {}", near.join(", ")),
+        ));
+    }
+    if spared.len() > 4 {
+        errors.push(refused(
+            &format!("film.picture_spared names {} objects", spared.len()),
+            "name four at most".into(),
+        ));
+    }
     if errors.is_empty() {
         for (track, keys) in &scene.tracks {
             if !track.as_str().starts_with(TRACK) || scene.film.picture.is_none() {
@@ -368,6 +540,7 @@ struct Gather {
     size: [u32; 2],
     sample: u32,
     pixel: f32,
+    spared: [u32; 4],
     axes: [[f32; 4]; 3],
 }
 
@@ -382,6 +555,7 @@ struct PictureFrame {
     tick: i32,
     frame: u32,
     time: f32,
+    spared: [u32; 4],
     unit: f32,
 }
 
@@ -400,9 +574,24 @@ pub struct Last<'a> {
     last: Kernel,
 }
 
+/// The numbers of the objects without a line.
+fn spared(scene: &Scene) -> [u32; 4] {
+    let mut ids = scene.film.picture_spared.iter().map(|n| n.object_id().0);
+    std::array::from_fn(|_| ids.next().unwrap_or(0))
+}
+
 fn axes(state: &FrameState, size: [u32; 2]) -> [[f32; 4]; 3] {
     let shape = size[0] as f32 / size[1] as f32;
     state.camera.frame(shape).map(|[x, y, z]| [x, y, z, 0.0])
+}
+
+impl Style {
+    /// The value of a knob when nobody gives one, in this style.
+    pub fn default_of(&self, knob: &Knob) -> Option<Setting> {
+        let own = self.own.iter().find(|(name, _)| *name == knob.name);
+        own.map(|(_, value)| value.clone())
+            .or_else(|| knob.default.clone())
+    }
 }
 
 impl<'a> Last<'a> {
@@ -427,7 +616,9 @@ impl<'a> Last<'a> {
             Some(file) => film.folder.join(file),
             None => {
                 let name = film.scene.film.picture.as_deref().unwrap_or_default();
-                format!("{SLANG_FOLDER}/styles/{name}.slang").into()
+                let style = STYLES.iter().find(|s| s.name == name);
+                let file = style.expect("settings has seen it").file;
+                format!("{SLANG_FOLDER}/styles/{file}.slang").into()
             }
         };
         if !path.is_file() {
@@ -467,6 +658,7 @@ impl<'a> Last<'a> {
             size: m.size,
             sample: m.sample,
             pixel: m.state.camera.pixel_size(1.0, m.size[1]),
+            spared: spared(self.film.scene),
             axes: axes(m.state, m.size),
         };
         let fog = seen
@@ -493,7 +685,20 @@ impl<'a> Last<'a> {
         pass.threads(m.size);
     }
 
+    /// The tracks at this frame, with those of the plates as they were at the last even one.
+    fn tracks(state: &FrameState, held: &FrameState) -> BTreeMap<Name, f32> {
+        let mut values = state.values.clone();
+        for (name, value) in &mut values {
+            let own = name.as_str().strip_prefix(TRACK);
+            if own.is_some_and(|own| ON_TWOS.contains(&own)) {
+                *value = held.values.get(name).copied().unwrap_or(*value);
+            }
+        }
+        values
+    }
+
     /// The picture in its style, in place of the finished one. `linear` holds the same picture as light.
+    /// `held` is the state at the last even frame of the shot.
     #[allow(clippy::too_many_arguments)]
     pub fn finish(
         &self,
@@ -502,11 +707,13 @@ impl<'a> Last<'a> {
         kept: Kept,
         rest: BufferId,
         state: &FrameState,
+        held: &FrameState,
         size: [u32; 2],
         samples: u32,
         frame: u32,
     ) -> Result<Finished, Error> {
-        let look = settings(self.film.scene, &state.values)?.expect("Last::new has seen it");
+        let look =
+            settings(self.film.scene, &Self::tracks(state, held))?.expect("Last::new has seen it");
         let values = list(g, "film values", &(self.film.values)(state, Some(&look)));
         let constants = PictureFrame {
             size,
@@ -516,6 +723,7 @@ impl<'a> Last<'a> {
             tick: state.tick.0 as i32,
             frame,
             time: (state.tick.0 as f64 / TICKS_PER_SECOND as f64) as f32,
+            spared: spared(self.film.scene),
             unit: size[1] as f32 / DETAIL_ROWS as f32,
         };
         let bytes = 12 * u64::from(size[0]) * u64::from(size[1]);
@@ -539,5 +747,80 @@ impl<'a> Last<'a> {
             picture,
             share: done.share,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scene(film: &str) -> Scene {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/first");
+        let text = std::fs::read_to_string(format!("{folder}/scene.json")).unwrap();
+        let from = "\"film\": {\"distance\": \"field.slang\"}";
+        assert!(text.contains(from));
+        Scene::read(
+            "scene.json",
+            &text.replace(
+                from,
+                &format!("\"film\": {{\"distance\": \"field.slang\", {}", &film[1..]),
+            ),
+        )
+        .unwrap()
+    }
+
+    fn wrong(film: &str) -> String {
+        let errors = check(&scene(film));
+        assert_eq!(errors.len(), 1, "{film}: {errors:?}");
+        format!("{} {}", errors[0].message, errors[0].next)
+    }
+
+    #[test]
+    fn every_knob_of_every_style_is_sound() {
+        for style in &STYLES {
+            assert!(style.knobs.iter().filter(|k| !k.fine).count() <= 7);
+            for knob in style.knobs {
+                assert_eq!(knob.check(), vec![], "{} {}", style.name, knob.name);
+                assert!(knob.setting(style.default_of(knob)).is_ok());
+                assert!(!knob.unit.is_empty());
+            }
+            let known = |name: &str| style.knobs.iter().any(|k| k.name == name);
+            assert!(style.own.iter().all(|(name, _)| known(name)));
+            let film = format!("{{\"picture\": \"{}\"}}", style.name);
+            assert_eq!(check(&scene(&film)), vec![]);
+        }
+    }
+
+    #[test]
+    fn a_wrong_name_or_value_is_refused_with_the_right_one() {
+        assert!(wrong(r#"{"picture": "wsh"}"#).contains("\"wash\""));
+        let value = r#"{"picture": "wash", "picture_values": {"lines": 3}}"#;
+        assert!(wrong(value).contains("nearest names: line"));
+        let outside = r#"{"picture": "wash", "picture_values": {"bare": 7}}"#;
+        assert!(wrong(outside).contains("0 to 1 share"));
+        assert!(wrong(r#"{"picture_values": {"bare": 1}}"#).contains("without film.picture"));
+        let spared = r#"{"picture": "wash", "picture_spared": ["still_bax"]}"#;
+        assert!(wrong(spared).contains("nearest names: still_box"));
+    }
+
+    #[test]
+    fn a_track_moves_a_value_and_plates_hold_it_on_twos() {
+        let scene = scene(r#"{"picture": "plates"}"#);
+        let name = |name: &str| Name::new(name).unwrap();
+        let state = |x: f32| {
+            let time =
+                r#"{"rate": [24, 1], "end": 240000, "strikes": {"box.hit": 48000, "cut": 96000}}"#;
+            let time = rendom_core::FilmTime::read("time.json", time).unwrap();
+            let mut state =
+                rendom_scene::state_at(&scene, &time.strikes, rendom_core::Tick(0)).unwrap();
+            state.values =
+                BTreeMap::from([(name("picture.slide_x"), x), (name("picture.light"), x)]);
+            state
+        };
+        let tracks = Last::tracks(&state(0.2), &state(0.1));
+        let look = settings(&scene, &tracks).unwrap().unwrap();
+        assert_eq!(look.values[&name("slide_x")], [0.1]);
+        assert_eq!(look.values[&name("light")], [0.2]);
+        assert_eq!(look.values[&name("dot")], [10.0]);
     }
 }

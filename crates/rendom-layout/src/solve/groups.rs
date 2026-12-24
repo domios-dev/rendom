@@ -108,6 +108,31 @@ fn expand_group(
     Ok(())
 }
 
+/// Does what an object stands on, directly or further down, belong to the group? Then it is lifted
+/// along and must not be lifted again.
+fn stands_inside(
+    name: &Name,
+    members: &[Name],
+    obj_map: &BTreeMap<Name, &LayoutObject>,
+    group_members: &BTreeMap<Name, Vec<Name>>,
+) -> bool {
+    let mut stack = vec![name];
+    let mut seen = BTreeSet::new();
+    while let Some(at) = stack.pop() {
+        let Some(on) = obj_map.get(at).and_then(|o| o.on.as_ref()) else {
+            continue;
+        };
+        let below = group_members.get(on).map_or(std::slice::from_ref(on), Vec::as_slice);
+        for thing in below.iter().filter(|thing| seen.insert(*thing)) {
+            if members.contains(thing) {
+                return true;
+            }
+            stack.push(thing);
+        }
+    }
+    false
+}
+
 /// Computes inherited scales and lifts for every object across all enclosing groups.
 pub(crate) fn inherit_group_props(
     obj_map: &BTreeMap<Name, &LayoutObject>,
@@ -131,6 +156,7 @@ pub(crate) fn inherit_group_props(
             }
             if let Some(l) = g.lift
                 && l != 0.0
+                && !stands_inside(oname, members, obj_map, group_members)
             {
                 *inherited_lifts.entry(oname.clone()).or_insert(0.0) += l;
             }

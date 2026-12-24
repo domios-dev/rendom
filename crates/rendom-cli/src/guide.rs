@@ -6,6 +6,7 @@
 use crate::table::{self, Command, Output, edit_distance};
 use rendom_core::{Envelope, Error, Failure};
 use rendom_layout::CLASSES;
+use rendom_look::styles::STYLES;
 use rendom_look::{KINDS as LOOK_KINDS, LookKind, table as look_table};
 use rendom_motion::evaluate::engine_operators;
 use rendom_motion::operator::ParameterKind;
@@ -64,6 +65,11 @@ pub const TOPICS: &[Topic] = &[
         markdown: include_str!("../../../docs/guide/materials.md"),
     },
     Topic {
+        name: "pictures",
+        summary: "The same film as ink and wash, pencil or two-ink print; a last pass of your own",
+        markdown: include_str!("../../../docs/guide/pictures.md"),
+    },
+    Topic {
         name: "shaders",
         summary: "Film Slang shaders (distance, surface, light, air) and film operators",
         markdown: include_str!("../../../docs/guide/shaders.md"),
@@ -104,6 +110,10 @@ pub const LIST_KINDS: &[ListKind] = &[
     ListKind {
         name: "materials",
         summary: "Built-in materials, lights, sky, fog, and finish (pass a name for knobs)",
+    },
+    ListKind {
+        name: "pictures",
+        summary: "Styles for film.picture (pass a name for knobs)",
     },
     ListKind {
         name: "classes",
@@ -408,6 +418,7 @@ pub fn run_list(args: &[String], json_mode: bool) -> Output {
         "commands" => list_commands(),
         "operators" => list_operators(),
         "materials" => list_materials(),
+        "pictures" => list_pictures(),
         "classes" => list_classes(),
         "qualities" => list_qualities(),
         "errors" => list_errors(),
@@ -442,6 +453,7 @@ fn run_list_detail(kind: &str, name: &str, json_mode: bool) -> Output {
     let result = match kind {
         "commands" => return help_by_words(&[name.to_owned()], json_mode),
         "materials" => detail_material(name),
+        "pictures" => detail_picture(name),
         "operators" => detail_operator(name),
         "classes" => detail_class(name),
         "qualities" => detail_quality(name),
@@ -751,7 +763,14 @@ fn list_operators() -> (String, Value, Vec<String>) {
     let mut items = Vec::with_capacity(ops.len());
     for op in &ops {
         let knobs: Vec<&str> = op.knobs.iter().map(|k| k.name.as_ref()).collect();
-        writeln!(text, "  {:<10} {} ({})", op.name, op.about, knobs.join(", ")).ok();
+        writeln!(
+            text,
+            "  {:<10} {} ({})",
+            op.name,
+            op.about,
+            knobs.join(", ")
+        )
+        .ok();
         let params_json: Vec<Value> = op
             .knobs
             .iter()
@@ -873,11 +892,7 @@ fn parsed_look_knobs() -> BTreeMap<String, Vec<(String, String, String, String, 
             current = Some(kind);
         } else if line.starts_with("| ") && !line.starts_with("| Value |") {
             let Some(kind) = &current else { continue };
-            let cols: Vec<&str> = line
-                .trim_matches('|')
-                .split('|')
-                .map(str::trim)
-                .collect();
+            let cols: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
             if cols.len() >= 5 {
                 let primary = cols[0].starts_with("**");
                 let name = cols[0].trim_matches(|c| c == '*' || c == '`').to_owned();
@@ -1001,6 +1016,58 @@ fn detail_material(asked: &str) -> Result<(String, Value, Vec<String>), Error> {
         "parameters": params_json,
     });
     Ok((text, item, vec!["rendom guide materials".into()]))
+}
+
+fn list_pictures() -> (String, Value, Vec<String>) {
+    let mut text = format!(
+        "STYLES FOR film.picture ({}) — run `rendom guide list pictures <name>` for knobs\n\n",
+        STYLES.len()
+    );
+    let mut items = Vec::new();
+    for style in &STYLES {
+        writeln!(text, "  {:<12} {}", style.name, style.about).ok();
+        items.push(json!({"name": style.name, "about": style.about}));
+    }
+    let next = ["rendom guide list pictures wash", "rendom guide pictures"];
+    (text, Value::Array(items), next.map(String::from).to_vec())
+}
+
+fn detail_picture(asked: &str) -> Result<(String, Value, Vec<String>), Error> {
+    let Some(style) = STYLES.iter().find(|style| style.name == asked) else {
+        let near = nearest_from(asked, STYLES.iter().map(|style| style.name), 3);
+        return Err(Error::new(
+            Failure::NotFound,
+            "cli.unknown_item",
+            format!("no style \"{asked}\""),
+            format!(
+                "nearest styles: {}; run `rendom guide list pictures` to see all",
+                near.join(", ")
+            ),
+        ));
+    };
+    let mut text = format!("{} - {}\n\nMAIN KNOBS\n", style.name, style.about);
+    let mut rows = Vec::new();
+    for fine in [false, true] {
+        if fine {
+            text += "\nFINE TUNING\n";
+        }
+        for knob in style.knobs.iter().filter(|knob| knob.fine == fine) {
+            let default = style.default_of(knob);
+            let shown = default.as_ref().map_or("none".into(), |d| d.to_string());
+            let (name, allowed, see) = (&knob.name, knob.allowed(), &knob.see);
+            writeln!(text, "  {name}: {allowed}, default {shown} — {see}").ok();
+            rows.push(json!({
+                "name": name,
+                "unit": knob.unit,
+                "range": knob.range,
+                "default": default,
+                "meaning": see,
+                "primary": !fine,
+            }));
+        }
+    }
+    let item = json!({"name": style.name, "about": style.about, "parameters": rows});
+    Ok((text, item, vec!["rendom guide pictures".into()]))
 }
 
 fn list_classes() -> (String, Value, Vec<String>) {
@@ -1247,7 +1314,11 @@ fn list_errors() -> (String, Value, Vec<String>) {
             "when": when,
         }));
     }
-    (text, Value::Array(items), vec!["rendom guide errors".into()])
+    (
+        text,
+        Value::Array(items),
+        vec!["rendom guide errors".into()],
+    )
 }
 
 fn detail_error(code: &str) -> Result<(String, Value, Vec<String>), Error> {

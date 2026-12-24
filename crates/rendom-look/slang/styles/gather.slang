@@ -5,7 +5,7 @@ import hit;
 import piece;
 #include "records.slang"
 
-struct Gather { uint2 size; uint sample; float pixel; float4 right; float4 middle; float4 up; };
+struct Gather { uint2 size; uint sample; float pixel; uint4 spared; float4 right; float4 middle; float4 up; };
 ConstantBuffer<Gather> gather;
 StructuredBuffer<Hit> hits;
 StructuredBuffer<PieceRest> rest;
@@ -37,6 +37,9 @@ Side side_of(uint at)
     return { hits[at].place, hits[at].distance, hits[at].normal, hits[at].object, hits[at].row, at };
 }
 
+// A piece on its way, or fallen: not where it belongs in the finished building.
+bool is_away(uint at) { return hits[at].row != NO_PIECE && distance(home_of(hits[at]), hits[at].place) > 0.05; }
+
 void border(Side a, uint2 to, uint way, inout Border sum)
 {
     if (any(to >= gather.size)) return;
@@ -45,6 +48,8 @@ void border(Side a, uint2 to, uint way, inout Border sum)
     if (sky_a && sky_b) return;
     bool a_near = sky_b || (!sky_a && a.distance <= b.distance);
     Side near = a_near ? a : b;
+    // falling snow and the like has no line, or each flake becomes a black dot
+    if (near.object != 0 && any(gather.spared == near.object)) return;
     float jump = 1000.0, crease = 0.0;
     if (!sky_a && !sky_b)
     {
@@ -57,6 +62,18 @@ void border(Side a, uint2 to, uint way, inout Border sum)
     float outline = smoothstep(1.5 * pixel, 5.0 * pixel, jump);
     float joint = a.row != b.row || a.object != b.object ? 1.0 - outline : 0.0;
     crease *= 1.0 - outline;
+    if ((joint > 0.0 || crease > 0.0 || outline > 0.0) && !sky_a && !sky_b && is_away(near.at))
+    {
+        // stones in flight are drawn whole: no joints, and a line only where one flies well before the next
+        joint = crease = 0.0;
+        outline *= smoothstep(0.6, 2.5, jump);
+    }
+    if (outline > 0.0 && near.row != NO_PIECE && is_away(near.at))
+    {
+        // the smaller it looks, the thinner its line: many small full lines would close to a dark lump
+        float3 size = rest[near.row].full_size;
+        outline *= lerp(0.30, 1.0, smoothstep(6.0, 22.0, max(size.x, max(size.y, size.z)) / pixel));
+    }
     float weight = outline + 0.05 * (joint + crease);
     if (weight <= 0.0) return;
     sum.outline[way] += outline;
@@ -90,8 +107,9 @@ void main(uint3 id : SV_DispatchThreadID)
         if (count > 0.0 && (cells[to].object != object || cells[to].row != row)) continue;
         Cell c;
         if (count > 0.0) c = cells[to];
-        else c = { object, row, sky ? NO_PIECE : hits[at].piece, sky ? 0 : hits[at].seed, float3(0), 0, float3(0), 0, float3(0), 0 };
+        else c = { object, row, 0.0, sky ? 0 : hits[at].seed, float3(0), 0, float3(0), 0, float3(0), 0 };
         c.home += sky ? way_there(id.xy) : home_of(hits[at]);
+        c.away += !sky && is_away(at) ? 1.0 : 0.0;
         c.share += share[at];
         c.normal += sky ? float3(0.0) : h.normal;
         c.depth += sky ? 1.0 : h.distance;
