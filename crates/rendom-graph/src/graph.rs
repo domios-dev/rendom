@@ -507,6 +507,17 @@ impl<'g> PassBuilder<'g> {
                 _ => {}
             }
         }
+        for (param, input) in &inputs {
+            let size = match kernel.layout().param(param).map(|p| p.kind) {
+                Some(ParamKind::Push { size } | ParamKind::Constants { size }) => size as usize,
+                _ => continue,
+            };
+            if let Input::Value(Binding::Constants(b)) = input
+                && b.len() != size
+            {
+                wrong("GRAPH_CONSTANTS_SIZE", format!("{} wants {size} bytes for '{param}' and got {}", kernel.name(), b.len()), "Give the Rust struct #[repr(C)] and the same fields in the same order as the Slang struct.".into());
+            }
+        }
         for p in &kernel.layout().params {
             if !inputs.iter().any(|(n, _)| *n == p.name) {
                 wrong(

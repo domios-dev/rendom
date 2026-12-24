@@ -1,0 +1,283 @@
+//! Without a graphics card: lines in errors, the cache, and what an edit touches.
+use rendom_shader::*;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+struct Film(PathBuf);
+
+impl Film {
+    /// A film shader with its own include, and one that stands alone.
+    fn new() -> Film {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rendom-shader-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(dir.join("look")).unwrap();
+        let f = Film(dir);
+        f.write("film.slang", MAIN);
+        f.write("look/stone.slang", STONE);
+        f.write("alone.slang", "RWStructuredBuffer<float> o;\n[shader(\"compute\")] [numthreads(1, 1, 1)]\nvoid main(uint3 i : SV_DispatchThreadID) { o[i.x] = 1.0; }\n");
+        f
+    }
+    fn write(&self, name: &str, text: &str) {
+        fs::write(self.0.join(name), text).unwrap();
+    }
+    fn path(&self, name: &str) -> String {
+        self.0.join(name).to_string_lossy().replace('\\', "/")
+    }
+    fn source(&self, name: &str) -> ShaderSource {
+        ShaderSource::file(self.0.join(name))
+    }
+    fn compiler(&self) -> Compiler {
+        Compiler::new().cache_dir(Some(self.0.join("cache")))
+    }
+}
+impl Drop for Film {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).ok();
+    }
+}
+
+const MAIN: &str = r#"#include "look/stone.slang"
+struct Params { uint2 size; float3 sun; float time; uint64_t address; };
+[[vk::push_constant]] ConstantBuffer<Params> params;
+ConstantBuffer<Params> more;
+StructuredBuffer<float4> stones;
+RWTexture2D<float4> picture;
+Texture2D<float4> before;
+SamplerState smooth;
+RaytracingAccelerationStructure scene;
+[shader("compute")] [numthreads(8, 4, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    float3 colour = stone(params.time) * params.sun;
+    picture[id.xy] = float4(colour, 1) + stones[id.x] + more.time + before.SampleLevel(smooth, float2(0.5), 0);
+}
+"#;
+
+const STONE: &str = "// the look of stone\nfloat3 stone(float t)\n{\n    float seam = frac(t);\n    return float3(seam);\n}\n";
+
+fn place(e: &Error) -> (&str, u32) {
+    let p = e.place.as_ref().expect("the error has no place");
+    (&p.file, p.line)
+}
+
+#[test]
+fn errors_name_the_line_of_the_author() {
+    let f = Film::new();
+    let c = f.compiler();
+    c.compile(&f.source("film.slang")).unwrap();
+
+    f.write(
+        "film.slang",
+        &MAIN.replace("stone(params.time)", "wobble * stone(params.time)"),
+    );
+    let e = c.compile(&f.source("film.slang")).unwrap_err();
+    assert_eq!(
+        (e.code, place(&e)),
+        ("SHADER_COMPILE", (f.path("film.slang").as_str(), 13))
+    );
+    assert!(e.message.contains("wobble"), "{e}");
+    let json: serde_json::Value =
+        serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
+    assert_eq!(json["place"]["file"], f.path("film.slang"));
+    assert_eq!(json["place"]["line"], 13);
+    assert_eq!(json["code"], "SHADER_COMPILE");
+    assert!(json["next_step"].as_str().unwrap().contains("line 13"));
+
+    f.write("film.slang", MAIN);
+    f.write(
+        "look/stone.slang",
+        &STONE.replace("frac(t);", "frac(t) + cracks;"),
+    );
+    let e = c.compile(&f.source("film.slang")).unwrap_err();
+    assert_eq!(place(&e), (f.path("look/stone.slang").as_str(), 4));
+    let json = serde_json::to_value(&e).unwrap();
+    assert_eq!(
+        (
+            json["place"]["file"].as_str().unwrap(),
+            json["place"]["line"].as_u64().unwrap()
+        ),
+        (f.path("look/stone.slang").as_str(), 4)
+    );
+
+    // a mistake of the grammar, where compilers like to point elsewhere
+    f.write(
+        "look/stone.slang",
+        &STONE.replace("return float3(seam);", "return float3(seam;"),
+    );
+    let e = c.compile(&f.source("film.slang")).unwrap_err();
+    assert_eq!(place(&e), (f.path("look/stone.slang").as_str(), 5));
+}
+
+#[test]
+fn errors_in_generated_code_name_the_file_it_came_from() {
+    let f = Film::new();
+    let made = format!(
+        "static const int TABLE = 3;\n{}{}\n{}{}",
+        line_mark(40, "C:/film/castle.toml"),
+        "float height() { return towr; }",
+        line_mark(1, &f.path("film.slang")),
+        MAIN
+    );
+    let e = f
+        .compiler()
+        .compile(&ShaderSource::text(&f.path("made.slang"), made))
+        .unwrap_err();
+    assert_eq!(place(&e), ("C:/film/castle.toml", 40));
+
+    // a generated include, given under a name
+    let src = f.source("film.slang").with_file(
+        "look/stone.slang",
+        "float3 stone(float t)\n{\n  return bad; }\n",
+    );
+    let e = f.compiler().compile(&src).unwrap_err();
+    assert_eq!(place(&e), (f.path("look/stone.slang").as_str(), 3));
+}
+
+#[test]
+fn missing_files_and_entry_points_are_named() {
+    let f = Film::new();
+    let c = f.compiler();
+    let e = c.compile(&f.source("nothing.slang")).unwrap_err();
+    assert_eq!(e.code, "SHADER_FILE_MISSING");
+    f.write(
+        "film.slang",
+        &MAIN.replace("look/stone.slang", "look/wood.slang"),
+    );
+    let e = c.compile(&f.source("film.slang")).unwrap_err();
+    assert_eq!(place(&e), (f.path("film.slang").as_str(), 1));
+    let e = c
+        .compile(&f.source("alone.slang").entry("shade"))
+        .unwrap_err();
+    assert!(
+        e.message.contains("shade") && !e.next_step.is_empty(),
+        "{e}"
+    );
+}
+
+#[test]
+fn the_layout_is_that_of_the_shader() {
+    let f = Film::new();
+    let s = f.compiler().compile(&f.source("film.slang")).unwrap();
+    use ParamKind::*;
+    assert_eq!(s.layout.threads, [8, 4, 1]);
+    // uint2 + float3 + float + uint64 without gaps, as #[repr(C)] in Rust: 8 + 12 + 4 + 8
+    let kinds: Vec<_> = s
+        .layout
+        .params
+        .iter()
+        .map(|p| (p.name.as_str(), p.kind))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("params", Push { size: 32 }),
+            ("more", Constants { size: 32 }),
+            ("stones", Buffer { writable: false }),
+            ("picture", Image),
+            ("before", Texture),
+            ("smooth", Sampler),
+            ("scene", Accel)
+        ]
+    );
+}
+
+#[test]
+fn the_cache_knows_what_a_shader_is_made_of() {
+    let f = Film::new();
+    let (c, film, alone) = (
+        f.compiler(),
+        f.source("film.slang"),
+        f.source("alone.slang"),
+    );
+    let first = c.compile(&film).unwrap();
+    c.compile(&alone).unwrap();
+    let again = c.compile(&film).unwrap();
+    assert!(!first.from_cache && again.from_cache);
+    assert_eq!(
+        (&first.spirv, &first.layout, &first.hash),
+        (&again.spirv, &again.layout, &again.hash)
+    );
+    assert_eq!(first.files, again.files);
+
+    // the include belongs to one of them only
+    f.write(
+        "look/stone.slang",
+        &STONE.replace("frac(t)", "frac(t * 2.0)"),
+    );
+    let changed = c.compile(&film).unwrap();
+    assert!(!changed.from_cache && changed.hash != first.hash);
+    assert!(c.compile(&alone).unwrap().from_cache);
+
+    // back to the old text: that version is still there
+    f.write("look/stone.slang", STONE);
+    let back = c.compile(&film).unwrap();
+    assert!(back.from_cache && back.hash == first.hash);
+
+    // options and entry are part of the key
+    assert!(!c.compile(&film.clone().define("X", 1)).unwrap().from_cache);
+    assert!(
+        !c.compile(&film.clone().optimize(Optimize::High))
+            .unwrap()
+            .from_cache
+    );
+
+    // a file that would now be found first
+    fs::create_dir_all(f.0.join("lib/look")).unwrap();
+    let with_lib = ShaderSource::text("made.slang", "#include \"look/stone.slang\"\nRWStructuredBuffer<float3> o;\n[shader(\"compute\")] [numthreads(1,1,1)] void main(uint3 i : SV_DispatchThreadID) { o[0] = stone(1.5); }")
+        .include_dir(f.0.join("lib")).include_dir(&f.0);
+    let from_film = c.compile(&with_lib).unwrap();
+    assert!(c.compile(&with_lib).unwrap().from_cache);
+    f.write(
+        "lib/look/stone.slang",
+        &STONE.replace("frac(t)", "frac(t * 3.0)"),
+    );
+    let from_lib = c.compile(&with_lib).unwrap();
+    assert!(!from_lib.from_cache && from_lib.hash != from_film.hash);
+
+    // a damaged file is not handed out
+    let spv = f.0.join("cache").join(format!("{}.spv", first.hash));
+    let mut bytes = fs::read(&spv).unwrap();
+    bytes[100] ^= 1;
+    fs::write(&spv, bytes).unwrap();
+    let healed = c.compile(&film).unwrap();
+    assert!(!healed.from_cache && healed.hash == first.hash);
+    assert!(c.compile(&film).unwrap().from_cache);
+}
+
+#[test]
+fn a_broken_edit_keeps_the_last_good_version() {
+    let f = Film::new();
+    let c = f.compiler();
+    let mut film = Watched::new(&c, f.source("film.slang")).unwrap();
+    let mut alone = Watched::new(&c, f.source("alone.slang")).unwrap();
+    let first = film.shader().hash.clone();
+    assert!(film.poll(&c).is_none() && alone.poll(&c).is_none());
+
+    f.write("look/stone.slang", &STONE.replace("frac(t);", "frac(;"));
+    assert!(film.poll(&c).unwrap().is_err());
+    assert!(alone.poll(&c).is_none());
+    assert_eq!(film.shader().hash, first);
+    assert_eq!(place(film.error().unwrap()).1, 4);
+    assert!(film.poll(&c).is_none(), "the same mistake is reported once");
+
+    f.write(
+        "look/stone.slang",
+        &STONE.replace("frac(t)", "frac(t * 0.5)"),
+    );
+    assert!(film.poll(&c).unwrap().is_ok());
+    assert!(film.error().is_none() && film.shader().hash != first);
+
+    // an include that is not there yet
+    f.write(
+        "film.slang",
+        &MAIN.replace("look/stone.slang", "look/wood.slang"),
+    );
+    assert!(film.poll(&c).unwrap().is_err());
+    f.write("look/wood.slang", STONE);
+    assert!(film.poll(&c).unwrap().is_ok());
+}
