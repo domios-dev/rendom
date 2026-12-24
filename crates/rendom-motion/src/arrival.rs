@@ -2,11 +2,12 @@
 //!
 //! `slang/arrival.slang` holds the same function for the card.
 
-use crate::operator::{Operator, ParameterKind, Port};
+use crate::evaluate::small;
+use crate::operator::{Node, Operator, ParameterKind, Port, Value};
 use bytemuck::{Pod, Zeroable};
 use rendom_core::attribute::Kind;
 use rendom_core::math::{Turn, Vec3, mix, turn_around};
-use rendom_core::{Name, PieceNow, PieceRest};
+use rendom_core::{Error, Failure, Name, PieceNow, PieceRest, Strikes, Tick};
 use std::f32::consts::PI;
 
 /// The parameters of an arrival with all times as finished ticks.
@@ -32,6 +33,40 @@ pub struct Start {
     pub lift: f32,
     /// Ticks from the strike to the arrival of this piece; mostly below 0.
     pub arrive: i32,
+}
+
+impl Arrival {
+    /// The finished parameters of a node: strikes looked up, seconds as ticks. The one place that
+    /// knows what is allowed for `land`, `flight` and `power`.
+    pub fn of(node: &Node, strikes: &Strikes) -> Result<Self, Error> {
+        let wrong = |name: &str| {
+            Error::new(
+                Failure::Refused,
+                "operator.parameter",
+                format!("\"{}\" needs a good \"{name}\"", node.name),
+                "land: a strike or seconds; flight: seconds above 0; power: above 0",
+            )
+        };
+        let get = |name: &str| node.set.get(&Name::new(name).expect("a valid name"));
+        let above_zero = |name: &str| match get(name) {
+            Some(Value::Number(x)) if x.is_finite() && *x > 0.0 => Ok(*x),
+            _ => Err(wrong(name)),
+        };
+        let land = match get("land") {
+            Some(Value::Time(when)) => when.resolve(strikes)?,
+            Some(Value::Number(seconds)) => Tick::from_seconds(*seconds),
+            _ => return Err(wrong("land")),
+        };
+        let flight = small(Tick::from_seconds(above_zero("flight")?))?;
+        if flight == 0 {
+            return Err(wrong("flight"));
+        }
+        Ok(Self {
+            land: small(land)?,
+            flight,
+            power: above_zero("power")? as f32,
+        })
+    }
 }
 
 /// What the operator says about itself.
