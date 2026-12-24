@@ -1,5 +1,5 @@
 // src/arrival.rs
-import arrival;
+import "../arrival.slang";
 import piece;
 
 ArrivalOut arrival(ArrivalIn my)

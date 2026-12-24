@@ -36,7 +36,9 @@ fn on_card(
     let mover = Mover::new(gpu, table, graph, &Film::default()).unwrap();
     let mut kernels = Kernels::new(gpu, Compiler::new());
     let kernel = kernels.add(mover.source().clone()).unwrap();
-    let rest = gpu.upload("rest", &table.pieces(object()).unwrap()).unwrap();
+    let rest = gpu
+        .upload("rest", &table.pieces(object()).unwrap())
+        .unwrap();
     let mut runner = Runner::new(gpu);
     let one = |tick: &Tick| {
         let mut frame = Frame::new("test");
@@ -84,14 +86,30 @@ fn the_card_agrees_with_the_plain_version() {
     let ticks = ticks(40);
     for (name, graph) in graphs() {
         let card = on_card(gpu, &table, &graph, &strikes(), &ticks);
+        let plain: Vec<_> = std::thread::scope(|scope| {
+            let (table, graph) = (&table, &graph);
+            let one = |tick: &Tick| {
+                let tick = *tick;
+                scope.spawn(move || pieces_at(table, object(), graph, &strikes(), tick).unwrap())
+            };
+            let all: Vec<_> = ticks.iter().map(one).collect();
+            all.into_iter().map(|one| one.join().unwrap()).collect()
+        });
         let (mut place, mut turn, mut size, mut resting) = (0.0_f64, 0.0_f64, 0.0_f64, 0);
-        for (tick, card) in ticks.iter().zip(&card) {
-            let plain = pieces_at(&table, object(), &graph, &strikes(), *tick).unwrap();
+        for (plain, card) in plain.iter().zip(&card) {
             assert_eq!(plain.len(), card.len());
             for (plain, card) in plain.iter().zip(card) {
-                assert_eq!((plain.row, plain.at_rest), (card.row, card.at_rest), "{name}");
+                assert_eq!(
+                    (plain.row, plain.at_rest),
+                    (card.row, card.at_rest),
+                    "{name}"
+                );
                 if plain.at_rest == 1 {
-                    assert_eq!(bytemuck::bytes_of(plain), bytemuck::bytes_of(card), "{name}");
+                    assert_eq!(
+                        bytemuck::bytes_of(plain),
+                        bytemuck::bytes_of(card),
+                        "{name}"
+                    );
                     resting += 1;
                 }
                 place = place.max(apart(plain.place, card.place));
@@ -104,7 +122,10 @@ fn the_card_agrees_with_the_plain_version() {
             place * 1e3,
             size * 1e3
         );
-        assert!(place <= 0.25e-3 && turn <= 1e-4 && size <= 0.25e-3, "{name}");
+        assert!(
+            place <= 0.25e-3 && turn <= 1e-4 && size <= 0.25e-3,
+            "{name}"
+        );
     }
 }
 

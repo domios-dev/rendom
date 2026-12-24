@@ -53,12 +53,17 @@ pub fn pieces(rows: usize) -> Table {
         .map(|_| dice.between(-300_000.0, 0.0) as i32)
         .collect();
     arrive.sort();
-    let after = (0..rows).map(|_| dice.between(0.0, 24_000.0) as i32);
+    let after = (0..rows)
+        .map(|_| dice.between(0.0, 24_000.0) as i32)
+        .collect();
     let lift = (0..rows).map(|_| dice.between(0.0, 9.0)).collect();
     let table = table
-        .with("fall_after", Column::I32(after.collect()))
+        .with("fall_after", Column::I32(after))
         .with("lift", Column::F32(lift))
-        .with("id", Column::U32((0..rows as u32).map(|i| i * 7 + 1).collect()))
+        .with(
+            "id",
+            Column::U32((0..rows as u32).map(|i| i * 7 + 1).collect()),
+        )
         .with("arrive", Column::I32(arrive));
     let pairs: Vec<[u32; 2]> = (0..rows as u32 / 6)
         .map(|i| [i * 7 + 1, (rows as u32 - 1 - i) * 7 + 1])
@@ -82,33 +87,54 @@ pub fn graphs() -> Vec<(&'static str, Graph)> {
     vec![
         ("nothing", Graph::default()),
         ("arrival", graph(&format!("[{ARRIVAL}]"))),
-        ("hang and strike", after(
-            r#"{"name": "wait", "operator": "hang", "inputs": ["fly"], "set": {"at": 0, "rise": 0, "sway": [0.2, 0.1, 0.4], "period": 3}},
+        (
+            "hang and strike",
+            after(
+                r#"{"name": "wait", "operator": "hang", "inputs": ["fly"], "set": {"at": 0, "rise": 0, "sway": [0.2, 0.1, 0.4], "period": 3}},
                {"name": "home", "operator": "strike", "inputs": ["wait"], "set": {"land": "tower.hit", "flight": 0.4, "power": 3}}"#,
-        )),
-        ("fall", after(
-            r#"{"name": "down", "operator": "fall", "inputs": ["fly"], "set": {"at": "tower.hit", "gravity": 9.81, "drag": 1.6, "floor": -30}}"#,
-        )),
-        ("swap", after(
-            r#"{"name": "change", "operator": "swap", "inputs": ["fly"], "set": {"land": "tower.end", "flight": 1, "power": 2, "side": 4}}"#,
-        )),
-        ("grow", after(
-            r#"{"name": "in", "operator": "grow", "inputs": ["fly"], "set": {"land": "tower.hit+1", "flight": 5, "power": 1, "axis": 1}}"#,
-        )),
-        ("noise and stop", after(
-            r#"{"name": "push", "operator": "noise", "inputs": ["fly"], "set": {"amount": 2, "swirl": 9, "period": 1.5, "which": 4}},
+            ),
+        ),
+        (
+            "fall",
+            after(
+                r#"{"name": "down", "operator": "fall", "inputs": ["fly"], "set": {"at": "tower.hit", "gravity": 9.81, "drag": 1.6, "floor": -150}}"#,
+            ),
+        ),
+        (
+            "swap",
+            after(
+                r#"{"name": "change", "operator": "swap", "inputs": ["fly"], "set": {"land": "tower.end", "flight": 1, "power": 2, "side": 4}}"#,
+            ),
+        ),
+        (
+            "grow",
+            after(
+                r#"{"name": "in", "operator": "grow", "inputs": ["fly"], "set": {"land": "tower.hit+1", "flight": 5, "power": 1, "axis": 1}}"#,
+            ),
+        ),
+        (
+            "noise and stop",
+            after(
+                r#"{"name": "push", "operator": "noise", "inputs": ["fly"], "set": {"amount": 2, "swirl": 9, "period": 1.5, "which": 4}},
                {"name": "still", "operator": "stop", "inputs": ["push"], "set": {"at": "tower.end"}}"#,
-        )),
-        ("noise", graph(
-            r#"[{"name": "push", "operator": "noise", "set": {"amount": 2, "swirl": 9, "period": 1.5, "which": 4}}]"#,
-        )),
-        ("everything", after(
-            r#"{"name": "wait", "operator": "hang", "inputs": ["fly"], "set": {"at": 0, "rise": 1, "sway": [0.2, 0.1, 0.4], "period": 3}},
+            ),
+        ),
+        (
+            "noise",
+            graph(
+                r#"[{"name": "push", "operator": "noise", "set": {"amount": 2, "swirl": 9, "period": 1.5, "which": 4}}]"#,
+            ),
+        ),
+        (
+            "everything",
+            after(
+                r#"{"name": "wait", "operator": "hang", "inputs": ["fly"], "set": {"at": 0, "rise": 1, "sway": [0.2, 0.1, 0.4], "period": 3}},
                {"name": "home", "operator": "strike", "inputs": ["wait"], "set": {"land": "tower.hit", "flight": 0.4, "power": 3}},
                {"name": "change", "operator": "swap", "inputs": ["home"], "set": {"land": "tower.hit+1", "flight": 0.8, "power": 2, "side": 2}},
                {"name": "down", "operator": "fall", "inputs": ["change"], "set": {"at": "tower.end", "gravity": 9.81, "drag": 0, "floor": -150}},
                {"name": "again", "operator": "arrival", "inputs": ["down"], "set": {"land": "tower.end+12", "flight": 0.62, "power": 2.2}}"#,
-        )),
+            ),
+        ),
     ]
 }
 
