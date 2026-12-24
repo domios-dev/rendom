@@ -25,6 +25,6 @@ pub use video::{
     encode_png_sequence_to_video, probe_video,
 };
 pub use writer::{
-    DiskWriteBackend, FrameWriteJob, FrameWriter, FrameWriterConfig, FrameWriterStats,
-    OutputTarget, WriteBackend,
+    DiskWriteBackend, FrameWriteJob, FrameWriteReceipt, FrameWriter, FrameWriterConfig,
+    FrameWriterStats, OutputTarget, WriteBackend,
 };

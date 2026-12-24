@@ -65,6 +65,9 @@ pub struct VideoConfig {
     pub pixel_format: String,
     pub color_tags: VideoColorTags,
     pub ffmpeg_bin: PathBuf,
+    /// Optional exact number of frames the video must receive/encode.
+    #[serde(default)]
+    pub expected_frames: Option<usize>,
 }
 
 impl VideoConfig {
@@ -79,7 +82,15 @@ impl VideoConfig {
             pixel_format: "yuv420p".to_string(),
             color_tags: VideoColorTags::bt709(),
             ffmpeg_bin: PathBuf::from("ffmpeg"),
+            expected_frames: None,
         }
+    }
+
+    /// Tells the encoder the exact number of frames it must get; fewer or more fails before replacing
+    /// the destination film.
+    pub fn with_expected_frames(mut self, count: usize) -> Self {
+        self.expected_frames = Some(count);
+        self
     }
 
     fn frame_rate_arg(&self) -> String {
@@ -119,6 +130,14 @@ impl VideoConfig {
                     self.width, self.height
                 ),
                 "Use even width and height or select yuv444p.",
+                Some(output_path.to_path_buf()),
+            ));
+        }
+        if self.expected_frames == Some(0) {
+            return Err(OutputError::new(
+                OutputErrorCode::OutputInvalidImage,
+                "video expected_frames must be at least 1, got 0",
+                "Set VideoConfig::expected_frames to a positive frame count or None.",
                 Some(output_path.to_path_buf()),
             ));
         }
@@ -341,6 +360,24 @@ impl VideoEncoder {
                 Some(self.final_path.clone()),
             ));
         }
+        if let Some(expected) = self.config.expected_frames
+            && self.frames_written != expected
+        {
+            let got = self.frames_written;
+            self.abort_cleanup();
+            return Err(OutputError::new(
+                OutputErrorCode::OutputInvalidImage,
+                format!(
+                    "video '{}' expected {} frames, but received {} (missing frame {})",
+                    self.final_path.display(),
+                    expected,
+                    got,
+                    got
+                ),
+                "Supply every expected frame before calling VideoEncoder::finish().",
+                Some(self.final_path.clone()),
+            ));
+        }
 
         drop(self.stdin.take());
         let child = self.child.take().ok_or_else(|| {
@@ -372,10 +409,7 @@ impl VideoEncoder {
             ));
         }
 
-        fs::rename(&self.tmp_path, &self.final_path).map_err(|e| {
-            let _ = fs::remove_file(&self.tmp_path);
-            OutputError::from_io(e, &self.final_path, "atomic rename of encoded video")
-        })?;
+        replace_finished_video(&self.tmp_path, &self.final_path)?;
 
         Ok(VideoEncodeSummary {
             output_path: self.final_path.clone(),
@@ -402,6 +436,10 @@ impl Drop for VideoEncoder {
 }
 
 /// Encodes an existing numbered PNG sequence (e.g. `dir/f_%05d.png`) into a video file atomically.
+///
+/// Verifies there are no missing frames (gaps) in the sequence, matches [`VideoConfig::expected_frames`]
+/// when set, probes the newly encoded temporary video BEFORE replacing `output_path`, and keeps the
+/// newly encoded file on disk if another program holds `output_path`.
 pub fn encode_png_sequence_to_video(
     input_pattern: &Path,
     start_number: u32,
@@ -409,6 +447,15 @@ pub fn encode_png_sequence_to_video(
     config: VideoConfig,
 ) -> Result<VideoEncodeSummary, OutputError> {
     config.validate(output_path)?;
+
+    let parsed_pattern = parse_sequence_pattern(input_pattern);
+    let expected_count = verify_sequence_files(
+        input_pattern,
+        parsed_pattern.as_ref(),
+        start_number,
+        config.expected_frames,
+    )?;
+
     let tmp_path = temp_path_for(output_path)?;
     let parent = tmp_path.parent().unwrap_or_else(|| Path::new("."));
     if !parent.as_os_str().is_empty() && !parent.exists() {
@@ -430,6 +477,9 @@ pub fn encode_png_sequence_to_video(
         "-i",
     ]);
     cmd.arg(input_pattern);
+    if let Some(exact) = config.expected_frames {
+        cmd.args(["-frames:v", &exact.to_string()]);
+    }
     config.push_codec_and_color_args(&mut cmd, output_path);
     cmd.arg(&tmp_path);
 
@@ -452,16 +502,242 @@ pub fn encode_png_sequence_to_video(
         ));
     }
 
-    fs::rename(&tmp_path, output_path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        OutputError::from_io(e, output_path, "atomic rename of encoded video")
-    })?;
+    // Probe the newly encoded temp file BEFORE touching any existing output_path.
+    let probed = match probe_video(&tmp_path, None) {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
 
-    let probed = probe_video(output_path, None)?;
+    if let Some(expected) = expected_count
+        && probed.frame_count != expected as u64
+    {
+        let _ = fs::remove_file(&tmp_path);
+        let missing_frame = start_number as u64 + probed.frame_count;
+        let missing_detail = parsed_pattern
+            .as_ref()
+            .and_then(|p| u32::try_from(missing_frame).ok().map(|n| p.path_for(n)))
+            .map(|p| format!(" ('{}')", p.display()))
+            .unwrap_or_default();
+        return Err(OutputError::new(
+            OutputErrorCode::OutputInvalidImage,
+            format!(
+                "encoded {} frames from '{}', expected {} (missing or unreadable frame {missing_frame}{missing_detail})",
+                probed.frame_count,
+                input_pattern.display(),
+                expected
+            ),
+            "Render the missing frame(s) and re-run video encoding; the previous film was kept unchanged.",
+            Some(output_path.to_path_buf()),
+        ));
+    }
+
+    replace_finished_video(&tmp_path, output_path)?;
+
     Ok(VideoEncodeSummary {
         output_path: output_path.to_path_buf(),
         frames_written: probed.frame_count as usize,
     })
+}
+
+/// Moves a finished temporary video into `final_path` using [`rendom_files::replace`].
+/// If another program holds `final_path`, keeps `tmp_path` on disk and names it in the error.
+fn replace_finished_video(tmp_path: &Path, final_path: &Path) -> Result<(), OutputError> {
+    if let Err(err) = rendom_files::replace(tmp_path, final_path) {
+        let mapped = OutputError::from_io(err, final_path, "atomic rename of encoded video");
+        return Err(OutputError::new(
+            mapped.code,
+            format!(
+                "{}; newly encoded video was kept at '{}'",
+                mapped.message,
+                tmp_path.display()
+            ),
+            format!(
+                "Close any program holding '{}' and move '{}' into place, or retry.",
+                final_path.display(),
+                tmp_path.display()
+            ),
+            Some(tmp_path.to_path_buf()),
+        ));
+    }
+    Ok(())
+}
+
+struct SequencePattern {
+    dir: PathBuf,
+    prefix: String,
+    width: usize,
+    zero_pad: bool,
+    suffix: String,
+}
+
+impl SequencePattern {
+    fn path_for(&self, frame: u32) -> PathBuf {
+        let num = if self.width > 0 && self.zero_pad {
+            format!("{:0width$}", frame, width = self.width)
+        } else if self.width > 0 {
+            format!("{:width$}", frame, width = self.width)
+        } else {
+            frame.to_string()
+        };
+        self.dir.join(format!("{}{}{}", self.prefix, num, self.suffix))
+    }
+
+    fn parse_frame_number(&self, file_name: &str) -> Option<u32> {
+        let rest = file_name.strip_prefix(&self.prefix)?;
+        let num_str = rest.strip_suffix(&self.suffix)?;
+        if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if self.zero_pad && self.width > 0 && num_str.len() < self.width {
+            return None;
+        }
+        num_str.parse::<u32>().ok()
+    }
+}
+
+fn parse_sequence_pattern(input_pattern: &Path) -> Option<SequencePattern> {
+    let file_name = input_pattern.file_name()?.to_str()?;
+    let bytes = file_name.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'%' {
+                i += 2;
+                continue;
+            }
+            let prefix = file_name[..i].replace("%%", "%");
+            let mut j = i + 1;
+            let zero_pad = j < bytes.len() && bytes[j] == b'0';
+            if zero_pad {
+                j += 1;
+            }
+            let width_start = j;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'd' {
+                let width = if j > width_start {
+                    file_name[width_start..j].parse::<usize>().ok()?
+                } else {
+                    0
+                };
+                let suffix = file_name[j + 1..].replace("%%", "%");
+                let dir = input_pattern
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf();
+                return Some(SequencePattern {
+                    dir,
+                    prefix,
+                    width,
+                    zero_pad,
+                    suffix,
+                });
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn verify_sequence_files(
+    input_pattern: &Path,
+    pattern: Option<&SequencePattern>,
+    start_number: u32,
+    expected_frames: Option<usize>,
+) -> Result<Option<usize>, OutputError> {
+    let Some(pat) = pattern else {
+        return Ok(expected_frames);
+    };
+
+    if let Some(expected) = expected_frames {
+        for offset in 0..expected {
+            let frame_num = start_number.checked_add(offset as u32).ok_or_else(|| {
+                OutputError::new(
+                    OutputErrorCode::OutputInvalidImage,
+                    format!("frame index overflow starting at {start_number} with {expected} frames"),
+                    "Use a smaller start_number or expected_frames.",
+                    Some(input_pattern.to_path_buf()),
+                )
+            })?;
+            let path = pat.path_for(frame_num);
+            match fs::metadata(&path) {
+                Ok(meta) if meta.is_file() && meta.len() > 0 => {}
+                _ => {
+                    return Err(OutputError::new(
+                        OutputErrorCode::OutputInvalidImage,
+                        format!(
+                            "PNG sequence '{}' is missing frame {} ('{}') of {} expected frames ({}..{})",
+                            input_pattern.display(),
+                            frame_num,
+                            path.display(),
+                            expected,
+                            start_number,
+                            start_number as u64 + expected as u64
+                        ),
+                        "Render the missing frame before encoding; the previous film was kept unchanged.",
+                        Some(path),
+                    ));
+                }
+            }
+        }
+        return Ok(Some(expected));
+    }
+
+    // No explicit expected_frames: scan the directory so a gap between start_number and the highest
+    // numbered frame on disk still fails instead of silently truncating the video.
+    let entries = fs::read_dir(&pat.dir)
+        .map_err(|e| OutputError::from_io(e, &pat.dir, "read PNG sequence directory"))?;
+    let mut present = std::collections::BTreeSet::new();
+    for entry in entries.flatten() {
+        if let Some(name) = entry.file_name().to_str()
+            && let Some(num) = pat.parse_frame_number(name)
+            && num >= start_number
+            && entry.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+        {
+            present.insert(num);
+        }
+    }
+
+    let Some(&max_frame) = present.iter().next_back() else {
+        let first_path = pat.path_for(start_number);
+        return Err(OutputError::new(
+            OutputErrorCode::OutputInvalidImage,
+            format!(
+                "PNG sequence '{}' has no frames starting at frame {} ('{}')",
+                input_pattern.display(),
+                start_number,
+                first_path.display()
+            ),
+            "Verify the PNG sequence path and start_number, then retry.",
+            Some(first_path),
+        ));
+    };
+
+    for frame_num in start_number..=max_frame {
+        if !present.contains(&frame_num) {
+            let missing_path = pat.path_for(frame_num);
+            return Err(OutputError::new(
+                OutputErrorCode::OutputInvalidImage,
+                format!(
+                    "PNG sequence '{}' has a gap: missing frame {} ('{}') in range {}..={}",
+                    input_pattern.display(),
+                    frame_num,
+                    missing_path.display(),
+                    start_number,
+                    max_frame
+                ),
+                "Render the missing frame(s) or set VideoConfig::expected_frames; the previous film was kept unchanged.",
+                Some(missing_path),
+            ));
+        }
+    }
+
+    Ok(Some((max_frame - start_number + 1) as usize))
 }
 
 /// Probed metadata of an encoded video stream reported by `ffprobe`.

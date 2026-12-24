@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Configuration for frame integrity checks (missing, empty, unreadable, wrong size, single-colour, NaN/Inf).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -150,6 +151,36 @@ pub fn check_frame(
 ) -> CheckResult<FrameIntegrityMetrics> {
     let frame_index = Some(frame.metadata().frame_index);
     let tick = frame.metadata().tick;
+
+    if frame.layers().is_empty() {
+        return CheckResult {
+            check: "frame_integrity".to_string(),
+            verdict: Verdict::Fail,
+            metrics: FrameIntegrityMetrics {
+                path: None,
+                exists: true,
+                file_bytes: None,
+                decoded: true,
+                width: Some(frame.size().width),
+                height: Some(frame.size().height),
+                nan_count: 0,
+                inf_count: 0,
+                max_channel_stddev: None,
+                luma_stddev: None,
+                mean_brightness: None,
+            },
+            findings: vec![CheckFinding {
+                check: "frame_integrity".to_string(),
+                code: "check.frame_empty".to_string(),
+                frame_index,
+                tick,
+                message: "frame contains zero layers".to_string(),
+                next_step: "Attach at least one layer (such as Layer::color) before checking the frame.".to_string(),
+                measured: Some(0.0),
+                limit: Some(1.0),
+            }],
+        };
+    }
 
     let mut total_nan = 0usize;
     let mut total_inf = 0usize;
@@ -388,28 +419,14 @@ pub struct SequenceIntegrityMetrics {
     pub per_frame: Vec<FrameIntegrityMetrics>,
 }
 
-/// Checks an ordered list of `(frame_index, tick, path)` entries and scans `dir` for leftover temp files.
+/// Checks an ordered list of `(frame_index, tick, path)` entries across at most half of the
+/// processor threads and scans `dir` for leftover temp files, returning metrics and findings
+/// strictly in the order of `frames`.
 pub fn check_sequence_integrity(
     dir: &Path,
     frames: &[(u32, i64, std::path::PathBuf)],
     config: IntegrityConfig,
 ) -> CheckResult<SequenceIntegrityMetrics> {
-    let mut findings = Vec::new();
-    let mut per_frame = Vec::with_capacity(frames.len());
-    let mut passed = 0usize;
-    let mut failed = 0usize;
-
-    for (idx, tick, path) in frames {
-        let r = check_frame_file(path, Some(*idx), Some(*tick), config);
-        if r.passed() {
-            passed += 1;
-        } else {
-            failed += 1;
-            findings.extend(r.findings);
-        }
-        per_frame.push(r.metrics);
-    }
-
     let mut leftover_temp_files = 0usize;
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
@@ -419,6 +436,88 @@ pub fn check_sequence_integrity(
                 leftover_temp_files += 1;
             }
         }
+    }
+
+    if frames.is_empty() {
+        return CheckResult {
+            check: "sequence_integrity".to_string(),
+            verdict: Verdict::Fail,
+            metrics: SequenceIntegrityMetrics {
+                frames_expected: 0,
+                frames_passed: 0,
+                frames_failed: 0,
+                leftover_temp_files,
+                per_frame: Vec::new(),
+            },
+            findings: vec![CheckFinding {
+                check: "sequence_integrity".to_string(),
+                code: "check.empty_sequence".to_string(),
+                frame_index: None,
+                tick: None,
+                message: "no frames supplied to sequence integrity check".to_string(),
+                next_step: "Provide at least one frame to check_sequence_integrity.".to_string(),
+                measured: Some(0.0),
+                limit: Some(1.0),
+            }],
+        };
+    }
+
+    let hw_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    let max_workers = (hw_threads / 2).max(1);
+    let worker_count = frames.len().min(max_workers).max(1);
+
+    let mut ordered: Vec<Option<CheckResult<FrameIntegrityMetrics>>> =
+        (0..frames.len()).map(|_| None).collect();
+
+    if worker_count <= 1 {
+        for (slot, (idx, tick, path)) in ordered.iter_mut().zip(frames.iter()) {
+            *slot = Some(check_frame_file(path, Some(*idx), Some(*tick), config));
+        }
+    } else {
+        let next_idx = AtomicUsize::new(0);
+        let worker_batches: Vec<Vec<(usize, CheckResult<FrameIntegrityMetrics>)>> =
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..worker_count)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            let mut local = Vec::new();
+                            loop {
+                                let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                                if i >= frames.len() {
+                                    break;
+                                }
+                                let (idx, tick, path) = &frames[i];
+                                let r = check_frame_file(path, Some(*idx), Some(*tick), config);
+                                local.push((i, r));
+                            }
+                            local
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+        for batch in worker_batches {
+            for (i, r) in batch {
+                ordered[i] = Some(r);
+            }
+        }
+    }
+
+    let mut findings = Vec::new();
+    let mut per_frame = Vec::with_capacity(frames.len());
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+
+    for r in ordered.into_iter().flatten() {
+        if r.passed() {
+            passed += 1;
+        } else {
+            failed += 1;
+            findings.extend(r.findings);
+        }
+        per_frame.push(r.metrics);
     }
 
     let verdict = if findings.is_empty() {

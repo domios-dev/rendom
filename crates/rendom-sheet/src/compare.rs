@@ -169,12 +169,25 @@ pub fn compare_images(
             "use a positive amplification factor such as 8.0",
         ));
     }
-    if options.panel_max_width < 120 {
+    if options.panel_max_width < 240 {
         return Err(Error::new(
             Failure::Usage,
             "sheet.invalid_option",
             format!("panel_max_width {} is too small", options.panel_max_width),
-            "use panel_max_width >= 120 (default 560)",
+            "use panel_max_width >= 240 (default 560)",
+        ));
+    }
+
+    let (nan_a, inf_a) = image_a.count_non_finite();
+    let (nan_b, inf_b) = image_b.count_non_finite();
+    if nan_a > 0 || inf_a > 0 || nan_b > 0 || inf_b > 0 {
+        return Err(Error::new(
+            Failure::Refused,
+            "compare.non_finite",
+            format!(
+                "cannot compare images with non-finite values: image A ({nan_a} NaN, {inf_a} Inf), image B ({nan_b} NaN, {inf_b} Inf)"
+            ),
+            "fix NaN/Inf pixels in the rendered images before comparing",
         ));
     }
 
