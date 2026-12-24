@@ -336,7 +336,9 @@ impl<'a> Player<'a> {
         let read = |id| -> Any<Vec<[f32; 3]>> {
             let words = done.values::<f32>(id)?;
             Ok(words[..3 * pixels]
-                .as_chunks::<3>().0.iter()
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .map(|c| [c[0], c[1], c[2]])
                 .collect())
         };
