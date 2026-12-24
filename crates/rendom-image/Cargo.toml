@@ -8,3 +8,6 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
+half = { version = "2", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
