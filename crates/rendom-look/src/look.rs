@@ -1,6 +1,7 @@
 //! The passes of the look, in the order of `docs/ARCHITECTURE.md`, section 8.
 
 use crate::SLANG_FOLDER;
+use crate::clusters::{Cluster, clusters};
 use crate::kinds::{self, Block, LookStage, Own};
 use bytemuck::{NoUninit, Pod, Zeroable};
 use rendom_core::math::{Turn, Vec3, dot, mix};
@@ -140,6 +141,7 @@ struct LookFrame {
     place_spot: u32,
     place_beam: u32,
     strongest: f32,
+    clusters: u32,
 }
 
 const NONE: u32 = u32::MAX;
@@ -260,6 +262,7 @@ struct Panes {
 struct OurKernels {
     camera: Kernel,
     lamps: Kernel,
+    clusters: Kernel,
     ask: Kernel,
     air: Kernel,
     light: Kernel,
@@ -344,6 +347,7 @@ struct Buffers {
     film: Vec<BufferId>,
     film_all: BufferId,
     places: Vec<LampAt>,
+    clusters: Vec<Cluster>,
     objects: u32,
     spot_count: u32,
     brightest_spot: f32,
@@ -462,7 +466,8 @@ impl<'a> Look<'a> {
         };
         let ours = OurKernels {
             camera: add(source("camera"))?,
-            lamps: add(source("lamps"))?,
+            lamps: add(source("lamps").define("CLUSTERS", 0))?,
+            clusters: add(source("lamps").define("CLUSTERS", 1))?,
             ask: add(source("ask"))?,
             air: add(air)?,
             light: add(light)?,
@@ -620,6 +625,10 @@ impl<'a> Look<'a> {
             }
             lights += panes.rest.len() as u32;
         }
+        let clusters = clusters(&mut places, |l| {
+            let corner = l.size.iter().map(|s| s * s).sum::<f32>().sqrt();
+            (l.place, l.radius.max(0.5 * corner))
+        });
         // night and dawn are two sets of colours; everything after this knows only one
         // squared, so that light seems to rise evenly
         let dawn = set.sky.dawn * set.sky.dawn;
@@ -663,6 +672,7 @@ impl<'a> Look<'a> {
             film,
             film_all: list(g, "film values", &(self.film.values)(m.state, None)),
             places,
+            clusters,
             spot_count: spots.len() as u32,
             brightest_spot: spots
                 .iter()
@@ -739,15 +749,22 @@ impl<'a> Look<'a> {
             place_spot,
             place_beam,
             strongest,
+            clusters: v.clusters.len() as u32,
         };
         let count = v.places.len().max(1) as u64;
         let lamps = g.temp_buffer("lamps", LAMP * count);
         let briefs = g.temp_buffer("briefs of lamps", BRIEF * count);
+        let clusters = g.temp_buffer(
+            "clusters of lamps",
+            size_of::<Cluster>() as u64 * v.clusters.len().max(1) as u64,
+        );
         if v.places.is_empty() {
             g.fill(lamps, 0);
             g.fill(briefs, 0);
+            g.fill(clusters, 0);
         } else {
             let at = list_lamps(g, &v.places);
+            let balls = list(g, "cluster places", &v.clusters);
             Bind::new(g, "lamps", &self.ours.lamps)
                 .constants("frame", &frame)
                 .read("places", at)
@@ -755,6 +772,12 @@ impl<'a> Look<'a> {
                 .write("lamps", lamps)
                 .write("briefs", briefs)
                 .threads([frame.lamps, 1]);
+            Bind::new(g, "lamps", &self.ours.clusters)
+                .constants("frame", &frame)
+                .read("cluster_places", balls)
+                .read("briefs", briefs)
+                .write("clusters", clusters)
+                .threads([frame.clusters, 1]);
         }
 
         let per_pixel =
@@ -815,6 +838,7 @@ impl<'a> Look<'a> {
                 .read("stage", v.stage)
                 .read("lamps", lamps)
                 .read("briefs", briefs)
+                .read("clusters", clusters)
                 .read("spots", v.spots)
                 .write("asked", asked)
                 .write("picks", picks)
@@ -828,6 +852,7 @@ impl<'a> Look<'a> {
                     .read("stage", v.stage)
                     .read("lamps", lamps)
                     .read("briefs", briefs)
+                    .read("clusters", clusters)
                     .read("spots", v.spots)
                     .read("free", free)
                     .read("film_values", v.film_all)
@@ -893,7 +918,8 @@ impl<'a> Look<'a> {
         .threads(m.size);
         let samples = m.sample + 1;
         if samples < 8
-            || !(samples.is_power_of_two() || samples % 3 == 0 && (samples / 3).is_power_of_two())
+            || !(samples.is_power_of_two()
+                || samples.is_multiple_of(3) && (samples / 3).is_power_of_two())
         {
             return Ok(());
         }

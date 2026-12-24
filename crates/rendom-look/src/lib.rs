@@ -24,6 +24,7 @@
 //! - **Moving values.** A track named `<look>.<value>` replaces that value at every moment.
 //! - **Panes are lights.** Each piece with a `material.pane` is also a small light, as bright as it looks.
 //! - **Shaders of the film** replace the surface of a look or the light, or add to the air.
+mod clusters;
 mod kinds;
 mod look;
 
