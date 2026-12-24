@@ -1,0 +1,89 @@
+//! Compiled shaders on disk. One small record per request lists the last few versions of the source: for each the
+//! files it was made of, with their hashes, and the name of the SPIR-V. Files that were looked for and not found are
+//! listed too: when one appears, it would be found first, so the record no longer holds.
+use crate::{Diagnostic, Layout};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+const VERSIONS: usize = 16;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Version {
+    pub files: Vec<(String, Option<String>)>,
+    pub spirv: String,
+    pub layout: Layout,
+    pub warnings: Vec<Diagnostic>,
+}
+
+pub(crate) fn hash<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> String {
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update((p.len() as u64).to_le_bytes());
+        h.update(p);
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Writes beside the target and renames: another process sees the old file or the new one, never half of one.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static N: AtomicU32 = AtomicU32::new(0);
+    std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
+    let temp = path.with_extension(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&temp, bytes)?;
+    std::fs::rename(&temp, path).inspect_err(|_| {
+        std::fs::remove_file(&temp).ok();
+    })
+}
+
+fn versions(dir: &Path, request: &str) -> Vec<Version> {
+    std::fs::read(dir.join(format!("{request}.json")))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn find(
+    dir: &Path,
+    request: &str,
+    mut hash_of: impl FnMut(&str) -> Option<String>,
+) -> Option<(Version, Vec<u32>)> {
+    let v = versions(dir, request)
+        .into_iter()
+        .find(|v| v.files.iter().all(|(path, h)| hash_of(path) == *h))?;
+    let bytes = std::fs::read(dir.join(format!("{}.spv", v.spirv))).ok()?;
+    // a damaged file is as good as none
+    (hash([&bytes[..]]) == v.spirv).then(|| {
+        (
+            v,
+            bytes
+                .as_chunks()
+                .0
+                .iter()
+                .map(|b| u32::from_le_bytes(*b))
+                .collect(),
+        )
+    })
+}
+
+pub(crate) fn store(
+    dir: &Path,
+    request: &str,
+    version: &Version,
+    spirv: &[u8],
+) -> std::io::Result<()> {
+    write_atomic(&dir.join(format!("{}.spv", version.spirv)), spirv)?;
+    let mut all = versions(dir, request);
+    all.retain(|v| v.files != version.files);
+    all.insert(0, version.clone());
+    all.truncate(VERSIONS);
+    write_atomic(
+        &dir.join(format!("{request}.json")),
+        &serde_json::to_vec(&all).map_err(std::io::Error::other)?,
+    )
+}

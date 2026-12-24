@@ -1,0 +1,859 @@
+use crate::accel::Kind;
+use crate::device::{Core, Fault, lock};
+use crate::kernel::descriptor;
+use crate::memory::{BufferInner, Memory, Touched, WHOLE};
+use crate::{Accel, Buffer, Device, Error, Image, Kernel, Result};
+use ash::vk;
+use rendom_shader::ParamKind;
+use std::any::Any;
+use std::sync::atomic::Ordering::SeqCst;
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// How a `SamplerState` reads a texture. Outside the picture the edge goes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Filter {
+    Nearest,
+    Linear,
+}
+
+/// What is handed to one name of a shader.
+#[derive(Clone)]
+pub enum Binding {
+    Buffer(Buffer),
+    Image(Image),
+    Accel(Accel),
+    Sampler(Filter),
+    /// The bytes of a `ConstantBuffer`, as push constant or not: the shader decides.
+    Constants(Arc<[u8]>),
+}
+
+type S = vk::PipelineStageFlags2;
+type A = vk::AccessFlags2;
+
+const QUERIES: u32 = 2048;
+const ARENA: u64 = 256 << 10;
+
+/// A list of work for the card. Whatever a command touches is waited for as needed: nobody writes a barrier.
+/// The order of the commands is the order of the work. Hand every list you began to [`Device::submit`], also after a
+/// command failed: the lists after it count on what it did.
+pub struct Commands {
+    core: Arc<Core>,
+    pool: vk::CommandPool,
+    pub(crate) cb: vk::CommandBuffer,
+    queries: vk::QueryPool,
+    stamps: u32,
+    descriptors: Vec<vk::DescriptorPool>,
+    used_pools: usize,
+    arena: Vec<BufferInner>,
+    arena_at: (usize, u64),
+    keep: Vec<Box<dyn Any + Send + Sync>>,
+    waits: Vec<crate::memory::Barrier>,
+    images: Vec<vk::ImageMemoryBarrier2<'static>>,
+}
+
+/// Work that was handed to the card.
+pub struct Submission {
+    value: u64,
+    commands: Mutex<Option<Commands>>,
+    ticks: OnceLock<Result<Vec<u64>>>,
+}
+
+impl Device {
+    /// A new, empty list.
+    pub fn commands(&self) -> Result<Commands> {
+        self.0.core.alive()?;
+        self.collect();
+        let c = lock(&self.0.free).pop();
+        let mut c = match c {
+            Some(c) => c,
+            None => Commands::new(&self.0.core)?,
+        };
+        c.begin()?;
+        Ok(c)
+    }
+
+    /// Hands the list to the card and returns at once.
+    pub fn submit(&self, mut c: Commands) -> Result<Arc<Submission>> {
+        let core = &self.0.core;
+        core.alive()?;
+        c.flush(); // a command that failed half way may have left waits behind
+        c.touch_host();
+        unsafe {
+            core.dev
+                .end_command_buffer(c.cb)
+                .map_err(|r| core.error("close a list of commands", r))?;
+            if core.fault(Fault::LoseDeviceAtSubmit) {
+                return Err(core.error("start work", vk::Result::ERROR_DEVICE_LOST));
+            }
+            let queue = lock(&core.queue);
+            let value = core.next.load(SeqCst);
+            let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(c.cb)];
+            let signal = [vk::SemaphoreSubmitInfo::default()
+                .semaphore(core.timeline)
+                .value(value)
+                .stage_mask(S::ALL_COMMANDS)];
+            let info = [vk::SubmitInfo2::default()
+                .command_buffer_infos(&cbs)
+                .signal_semaphore_infos(&signal)];
+            core.next.store(value + 1, SeqCst);
+            core.dev
+                .queue_submit2(*queue, &info, vk::Fence::null())
+                .map_err(|r| {
+                    core.next.store(value, SeqCst);
+                    core.error("start work", r)
+                })?;
+            drop(queue);
+            let s = Arc::new(Submission {
+                value,
+                commands: Mutex::new(Some(c)),
+                ticks: OnceLock::new(),
+            });
+            lock(&self.0.flying).push(s.clone());
+            Ok(s)
+        }
+    }
+
+    /// Milliseconds of one tick of the card's clock.
+    pub fn tick_ms(&self) -> f64 {
+        self.0.core.tick_ms
+    }
+
+    /// Waits for the work and gives the readings of the card's clock, one for each [`Commands::stamp`].
+    pub fn wait(&self, s: &Submission, what: &str) -> Result<Vec<u64>> {
+        if s.ticks.get().is_none() {
+            self.0.core.wait(s.value, what)?;
+            if let Some(c) = s.finish(&self.0.core) {
+                lock(&self.0.free).push(c);
+            }
+        }
+        // whoever took the list has stored the readings before letting go of its lock
+        s.ticks
+            .get()
+            .cloned()
+            .unwrap_or_else(|| Err(self.0.core.error(what, vk::Result::NOT_READY)))
+    }
+
+    /// Has the card finished it?
+    pub fn is_done(&self, s: &Submission) -> Result<bool> {
+        Ok(self.0.core.done()? >= s.value)
+    }
+}
+
+impl Submission {
+    pub(crate) fn value(&self) -> u64 {
+        self.value
+    }
+
+    /// Only after the card has finished: reads the clock and gives the list back for new work.
+    pub(crate) fn finish(&self, core: &Core) -> Option<Commands> {
+        let mut guard = lock(&self.commands);
+        let mut c = guard.take()?;
+        let mut ticks = vec![0u64; c.stamps as usize];
+        let r = if ticks.is_empty() {
+            Ok(())
+        } else {
+            unsafe {
+                core.dev.get_query_pool_results(
+                    c.queries,
+                    0,
+                    &mut ticks,
+                    vk::QueryResultFlags::TYPE_64,
+                )
+            }
+        };
+        // no WAIT flag: a missing reading means the work did not run to its end
+        self.ticks
+            .set(
+                r.map(|_| ticks)
+                    .map_err(|r| core.error("report its clock", r)),
+            )
+            .ok();
+        c.keep.clear();
+        Some(c)
+    }
+}
+
+impl Commands {
+    fn new(core: &Arc<Core>) -> Result<Commands> {
+        let err = |r| core.error("prepare a list of commands", r);
+        unsafe {
+            let pool = core
+                .dev
+                .create_command_pool(
+                    &vk::CommandPoolCreateInfo::default()
+                        .queue_family_index(core.family)
+                        .flags(vk::CommandPoolCreateFlags::TRANSIENT),
+                    None,
+                )
+                .map_err(err)?;
+            let mut c = Commands {
+                core: core.clone(),
+                pool,
+                cb: vk::CommandBuffer::null(),
+                queries: vk::QueryPool::null(),
+                stamps: 0,
+                descriptors: vec![],
+                used_pools: 0,
+                arena: vec![],
+                arena_at: (0, 0),
+                keep: vec![],
+                waits: vec![],
+                images: vec![],
+            };
+            c.cb = core
+                .dev
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1),
+                )
+                .map_err(err)?[0];
+            c.queries = core
+                .dev
+                .create_query_pool(
+                    &vk::QueryPoolCreateInfo::default()
+                        .query_type(vk::QueryType::TIMESTAMP)
+                        .query_count(QUERIES),
+                    None,
+                )
+                .map_err(err)?;
+            Ok(c)
+        }
+    }
+
+    fn begin(&mut self) -> Result<()> {
+        let core = self.core.clone();
+        let err = |r| core.error("begin a list of commands", r);
+        unsafe {
+            core.dev
+                .reset_command_pool(self.pool, vk::CommandPoolResetFlags::empty())
+                .map_err(err)?;
+            for p in &self.descriptors {
+                core.dev
+                    .reset_descriptor_pool(*p, vk::DescriptorPoolResetFlags::empty())
+                    .map_err(err)?;
+            }
+            core.dev.reset_query_pool(self.queries, 0, QUERIES);
+            core.dev
+                .begin_command_buffer(
+                    self.cb,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .map_err(err)?;
+        }
+        (self.stamps, self.used_pools, self.arena_at) = (0, 0, (0, 0));
+        Ok(())
+    }
+
+    fn hold<T: Any + Send + Sync>(&mut self, t: &Arc<T>) {
+        self.keep.push(Box::new(t.clone()));
+    }
+
+    fn touch(&mut self, t: &Mutex<Touched>, stage: S, access: A, write: bool) {
+        self.waits.extend(lock(t).touch(stage, access, write));
+    }
+    fn touch_buffer(&mut self, b: &Buffer, stage: S, access: A, write: bool) {
+        self.touch(&b.0.touched, stage, access, write);
+        self.hold(&b.0);
+    }
+    fn touch_image(&mut self, i: &Image, stage: S, access: A, write: bool) {
+        // One layout for everything: all uses are compute or copies, and this card has nothing to gain from others.
+        let first = !std::mem::replace(&mut lock(&i.0.touched).ready, true);
+        if first {
+            self.images.push(
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(S::NONE)
+                    .dst_stage_mask(stage)
+                    .dst_access_mask(access)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .image(i.0.image)
+                    .subresource_range(WHOLE)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED),
+            );
+        }
+        self.touch(&i.0.touched, stage, access, write);
+        if first && !write {
+            lock(&i.0.touched).arrived(stage);
+        }
+        self.hold(&i.0);
+    }
+    fn touch_accel(&mut self, a: &Accel, stage: S, access: A, write: bool) {
+        self.touch(&a.0.touched, stage, access, write);
+        if let Kind::Instances { shapes, .. } = &a.0.kind {
+            for s in shapes {
+                self.touch(
+                    &s.0.touched,
+                    stage,
+                    A::ACCELERATION_STRUCTURE_READ_KHR,
+                    false,
+                );
+            }
+        }
+        self.hold(&a.0);
+    }
+
+    fn flush(&mut self) {
+        if self.waits.is_empty() && self.images.is_empty() {
+            return;
+        }
+        let mut m = vk::MemoryBarrier2::default();
+        for (a, b, c, d) in self.waits.drain(..) {
+            m.src_stage_mask |= a;
+            m.src_access_mask |= b;
+            m.dst_stage_mask |= c;
+            m.dst_access_mask |= d;
+        }
+        let m: &[_] = if m.src_stage_mask.is_empty() {
+            &[]
+        } else {
+            &[m]
+        };
+        let info = vk::DependencyInfo::default()
+            .memory_barriers(m)
+            .image_memory_barriers(&self.images);
+        unsafe { self.core.dev.cmd_pipeline_barrier2(self.cb, &info) };
+        self.images.clear();
+    }
+
+    /// Before the end of a list: what was copied to main memory becomes visible there.
+    fn touch_host(&mut self) {
+        let m = [vk::MemoryBarrier2::default()
+            .src_stage_mask(S::ALL_TRANSFER)
+            .src_access_mask(A::TRANSFER_WRITE)
+            .dst_stage_mask(S::HOST)
+            .dst_access_mask(A::HOST_READ)];
+        unsafe {
+            self.core
+                .dev
+                .cmd_pipeline_barrier2(self.cb, &vk::DependencyInfo::default().memory_barriers(&m))
+        };
+    }
+
+    /// Room for `n` more clock readings.
+    pub fn has_stamps(&self, n: u32) -> bool {
+        self.stamps + n <= QUERIES
+    }
+
+    /// Reads the card's clock when everything before has finished. Returns the number of the reading.
+    pub fn stamp(&mut self) -> Result<u32> {
+        if !self.has_stamps(1) {
+            return Err(Error::new(
+                "GPU_TOO_MANY_STAMPS",
+                format!("One submission has more than {QUERIES} clock readings"),
+                "Split the work into several submissions.",
+            ));
+        }
+        unsafe {
+            self.core
+                .dev
+                .cmd_write_timestamp2(self.cb, S::ALL_COMMANDS, self.queries, self.stamps)
+        };
+        self.stamps += 1;
+        Ok(self.stamps - 1)
+    }
+
+    /// Room in main memory that lives until this list is finished.
+    fn arena(&mut self, bytes: &[u8]) -> Result<(vk::Buffer, u64)> {
+        let len = bytes.len() as u64;
+        loop {
+            let (i, at) = self.arena_at;
+            match self.arena.get(i) {
+                Some(b) if at + len <= b.size => {
+                    // SAFETY: mapped, inside the buffer, and the card reads it only after the submission.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            bytes.as_ptr(),
+                            b.ptr.add(at as usize),
+                            bytes.len(),
+                        )
+                    };
+                    self.arena_at.1 = (at + len).next_multiple_of(256);
+                    return Ok((b.buf, at));
+                }
+                Some(_) => self.arena_at = (i + 1, 0),
+                None => {
+                    self.arena
+                        .push(self.core.buffer("arena", len.max(ARENA), Memory::Upload)?)
+                }
+            }
+        }
+    }
+
+    /// Copies bytes from here into a buffer on the card.
+    pub fn upload(&mut self, to: &Buffer, offset: u64, bytes: &[u8]) -> Result<()> {
+        if offset + bytes.len() as u64 > to.size() || !offset.is_multiple_of(4) {
+            return Err(Error::new(
+                "GPU_BUFFER_WRITE",
+                format!(
+                    "Cannot write {} bytes at {offset} into '{}' of {} bytes",
+                    bytes.len(),
+                    to.name(),
+                    to.size()
+                ),
+                "Make the buffer larger; offsets are multiples of 4.",
+            ));
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let (src, at) = if bytes.len() as u64 > 4 * ARENA {
+            // a large one gets its own room, which goes when the work is done
+            let b = Buffer(Arc::new(self.core.buffer(
+                &format!("{} (upload)", to.name()),
+                bytes.len() as u64,
+                Memory::Upload,
+            )?));
+            b.write(0, bytes)?;
+            self.hold(&b.0);
+            (b.0.buf, 0)
+        } else {
+            self.arena(bytes)?
+        };
+        self.touch_buffer(to, S::ALL_TRANSFER, A::TRANSFER_WRITE, true);
+        self.flush();
+        unsafe {
+            self.core.dev.cmd_copy_buffer(
+                self.cb,
+                src,
+                to.0.buf,
+                &[vk::BufferCopy::default()
+                    .src_offset(at)
+                    .dst_offset(offset)
+                    .size(bytes.len() as u64)],
+            )
+        };
+        Ok(())
+    }
+
+    /// Fills a buffer with one 32 bit pattern.
+    pub fn fill(&mut self, b: &Buffer, value: u32) {
+        self.touch_buffer(b, S::ALL_TRANSFER, A::TRANSFER_WRITE, true);
+        self.flush();
+        unsafe {
+            self.core
+                .dev
+                .cmd_fill_buffer(self.cb, b.0.buf, 0, vk::WHOLE_SIZE, value)
+        };
+    }
+
+    /// Writes a number into a buffer after everything before: proof that the card came this far.
+    pub fn mark(&mut self, b: &Buffer, offset: u64, value: u64) {
+        self.touch_buffer(b, S::ALL_TRANSFER, A::TRANSFER_WRITE, true);
+        self.flush();
+        unsafe {
+            self.core
+                .dev
+                .cmd_update_buffer(self.cb, b.0.buf, offset, &value.to_le_bytes())
+        };
+    }
+
+    /// Fills an image with one colour.
+    pub fn clear(&mut self, i: &Image, colour: [f32; 4]) {
+        self.touch_image(i, S::ALL_TRANSFER, A::TRANSFER_WRITE, true);
+        self.flush();
+        let value = if i.desc().format == crate::Format::R32Uint {
+            vk::ClearColorValue {
+                uint32: colour.map(|c| c as u32),
+            }
+        } else {
+            vk::ClearColorValue { float32: colour }
+        };
+        unsafe {
+            self.core.dev.cmd_clear_color_image(
+                self.cb,
+                i.0.image,
+                vk::ImageLayout::GENERAL,
+                &value,
+                &[WHOLE],
+            )
+        };
+    }
+
+    /// Copies the first bytes that fit into both.
+    pub fn copy_buffer(&mut self, from: &Buffer, to: &Buffer) {
+        self.touch_buffer(from, S::ALL_TRANSFER, A::TRANSFER_READ, false);
+        self.touch_buffer(to, S::ALL_TRANSFER, A::TRANSFER_WRITE, true);
+        self.flush();
+        unsafe {
+            self.core.dev.cmd_copy_buffer(
+                self.cb,
+                from.0.buf,
+                to.0.buf,
+                &[vk::BufferCopy::default().size(from.size().min(to.size()))],
+            )
+        };
+    }
+
+    fn whole_image(i: &Image) -> [vk::BufferImageCopy; 1] {
+        let d = i.desc();
+        [vk::BufferImageCopy::default()
+            .image_extent(vk::Extent3D {
+                width: d.width,
+                height: d.height,
+                depth: 1,
+            })
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            })]
+    }
+
+    fn fits(i: &Image, b: &Buffer) -> Result<()> {
+        if b.size() >= i.desc().bytes() {
+            Ok(())
+        } else {
+            Err(Error::new(
+                "GPU_BUFFER_SIZE",
+                format!(
+                    "'{}' has {} bytes, the image '{}' needs {}",
+                    b.name(),
+                    b.size(),
+                    i.name(),
+                    i.desc().bytes()
+                ),
+                "Make the buffer as large as ImageDesc::bytes().",
+            ))
+        }
+    }
+
+    /// The pixels, row by row from the top, without gaps.
+    pub fn copy_image_to_buffer(&mut self, from: &Image, to: &Buffer) -> Result<()> {
+        Self::fits(from, to)?;
+        self.touch_image(from, S::ALL_TRANSFER, A::TRANSFER_READ, false);
+        self.touch_buffer(to, S::ALL_TRANSFER, A::TRANSFER_WRITE, true);
+        self.flush();
+        unsafe {
+            self.core.dev.cmd_copy_image_to_buffer(
+                self.cb,
+                from.0.image,
+                vk::ImageLayout::GENERAL,
+                to.0.buf,
+                &Self::whole_image(from),
+            )
+        };
+        Ok(())
+    }
+
+    pub fn copy_buffer_to_image(&mut self, from: &Buffer, to: &Image) -> Result<()> {
+        Self::fits(to, from)?;
+        self.touch_buffer(from, S::ALL_TRANSFER, A::TRANSFER_READ, false);
+        self.touch_image(to, S::ALL_TRANSFER, A::TRANSFER_WRITE, true);
+        self.flush();
+        unsafe {
+            self.core.dev.cmd_copy_buffer_to_image(
+                self.cb,
+                from.0.buf,
+                to.0.image,
+                vk::ImageLayout::GENERAL,
+                &Self::whole_image(to),
+            )
+        };
+        Ok(())
+    }
+
+    /// Builds a ray structure: a mesh without `instances`, a scene from a buffer of [`crate::Instance`] and their number.
+    pub fn build(&mut self, a: &Accel, instances: Option<(&Buffer, u32)>) -> Result<()> {
+        let wrong = |m: String, next: &str| Err(Error::new("GPU_ACCEL_BUILD", m, next));
+        let build = S::ACCELERATION_STRUCTURE_BUILD_KHR;
+        let (input, count) = match (&a.0.kind, instances) {
+            (Kind::Mesh(m), None) => {
+                self.touch_buffer(&m.corners, build, A::SHADER_READ, false);
+                self.touch_buffer(&m.indices, build, A::SHADER_READ, false);
+                (0, m.triangles)
+            }
+            (Kind::Instances { most, shapes }, Some((b, n))) => {
+                if n > *most || b.size() < n as u64 * 64 {
+                    return wrong(
+                        format!(
+                            "'{}' holds at most {most} instances and '{}' has room for {}, but {n} are wanted",
+                            a.name(),
+                            b.name(),
+                            b.size() / 64
+                        ),
+                        "Make the structure and the buffer for the largest number of pieces.",
+                    );
+                }
+                self.touch_buffer(b, build, A::SHADER_READ, false);
+                for s in shapes {
+                    self.touch(
+                        &s.0.touched,
+                        build,
+                        A::ACCELERATION_STRUCTURE_READ_KHR,
+                        false,
+                    );
+                }
+                (b.address(), n)
+            }
+            (Kind::Mesh(_), Some(_)) => {
+                return wrong(
+                    format!("'{}' is a mesh, but instances were given", a.name()),
+                    "Build it without instances.",
+                );
+            }
+            (Kind::Instances { .. }, None) => {
+                return wrong(
+                    format!("'{}' needs instances", a.name()),
+                    "Give the buffer of instances and their number.",
+                );
+            }
+        };
+        // the scratch room is used by one build at a time, so it shares the state of the structure
+        self.touch(
+            &a.0.touched,
+            build,
+            A::ACCELERATION_STRUCTURE_WRITE_KHR | A::ACCELERATION_STRUCTURE_READ_KHR,
+            true,
+        );
+        self.hold(&a.0);
+        self.flush();
+        let g = [a.0.kind.geometry(input)];
+        let scratch = a.0.scratch.addr.next_multiple_of(self.core.scratch_align);
+        let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+            .ty(a.0.kind.ty())
+            .flags(a.0.kind.flags())
+            .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
+            .geometries(&g)
+            .dst_acceleration_structure(a.0.handle)
+            .scratch_data(vk::DeviceOrHostAddressKHR {
+                device_address: scratch,
+            });
+        unsafe {
+            self.core.accel.cmd_build_acceleration_structures(
+                self.cb,
+                &[info],
+                &[
+                    &[
+                        vk::AccelerationStructureBuildRangeInfoKHR::default()
+                            .primitive_count(count),
+                    ],
+                ],
+            )
+        };
+        Ok(())
+    }
+
+    fn descriptor_set(&mut self, layout: vk::DescriptorSetLayout) -> Result<vk::DescriptorSet> {
+        use vk::DescriptorType as D;
+        let core = self.core.clone();
+        let err = |r| core.error("make room for the inputs of a pass", r);
+        loop {
+            if let Some(p) = self.descriptors.get(self.used_pools) {
+                let ls = [layout];
+                match unsafe {
+                    core.dev.allocate_descriptor_sets(
+                        &vk::DescriptorSetAllocateInfo::default()
+                            .descriptor_pool(*p)
+                            .set_layouts(&ls),
+                    )
+                } {
+                    Ok(s) => return Ok(s[0]),
+                    Err(
+                        vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL,
+                    ) => self.used_pools += 1,
+                    Err(r) => return Err(err(r)),
+                }
+            } else {
+                let sizes = [
+                    (D::STORAGE_BUFFER, 1024),
+                    (D::UNIFORM_BUFFER, 256),
+                    (D::STORAGE_IMAGE, 512),
+                    (D::SAMPLED_IMAGE, 512),
+                    (D::SAMPLER, 256),
+                    (D::ACCELERATION_STRUCTURE_KHR, 256),
+                ]
+                .map(|(ty, descriptor_count)| vk::DescriptorPoolSize {
+                    ty,
+                    descriptor_count,
+                });
+                self.descriptors.push(
+                    unsafe {
+                        core.dev.create_descriptor_pool(
+                            &vk::DescriptorPoolCreateInfo::default()
+                                .max_sets(256)
+                                .pool_sizes(&sizes),
+                            None,
+                        )
+                    }
+                    .map_err(err)?,
+                );
+            }
+        }
+    }
+
+    /// Runs a kernel over the groups `from .. from + count`. The thread numbers in the shader are those of the whole,
+    /// so a pass can be cut into several calls without the shader knowing.
+    pub fn dispatch(
+        &mut self,
+        k: &Kernel,
+        bindings: &[(&str, Binding)],
+        from: [u32; 3],
+        count: [u32; 3],
+    ) -> Result<()> {
+        let max = self.core.limits.max_compute_work_group_count;
+        if (0..3).any(|i| from[i] as u64 + count[i] as u64 > max[i] as u64) {
+            return Err(Error::new(
+                "GPU_DISPATCH_SIZE",
+                format!(
+                    "{} would run {count:?} groups; the card takes at most {max:?}",
+                    k.name()
+                ),
+                "Spread the threads over two axes, or use larger groups in [numthreads].",
+            ));
+        }
+        if count.contains(&0) {
+            return Ok(());
+        }
+        let stage = S::COMPUTE_SHADER;
+        let sets =
+            k.0.sets
+                .iter()
+                .map(|l| self.descriptor_set(*l))
+                .collect::<Result<Vec<_>>>()?;
+        let core = self.core.clone();
+        for p in &k.layout().params {
+            let missing = |has: &str| {
+                Error::new(
+                    "GPU_BINDING",
+                    format!("{} wants '{}' ({:?}) and {has}", k.name(), p.name, p.kind),
+                    format!("Give it a value under the name '{}'.", p.name),
+                )
+            };
+            let given = bindings
+                .iter()
+                .find(|(n, _)| *n == p.name)
+                .map(|(_, b)| b)
+                .ok_or_else(|| missing("got nothing"))?;
+            let write = vk::WriteDescriptorSet::default()
+                .dst_binding(p.binding)
+                .descriptor_count(1);
+            let write = match (descriptor(p.kind), sets.get(p.set as usize)) {
+                (Some(t), Some(s)) => write.dst_set(*s).descriptor_type(t),
+                _ => write,
+            };
+            let done =
+                |w: vk::WriteDescriptorSet| unsafe { core.dev.update_descriptor_sets(&[w], &[]) };
+            match (p.kind, given) {
+                (
+                    ParamKind::Push { size } | ParamKind::Constants { size },
+                    Binding::Constants(bytes),
+                ) => {
+                    if bytes.len() != size as usize {
+                        return Err(Error::new(
+                            "GPU_CONSTANTS_SIZE",
+                            format!(
+                                "{} wants {size} bytes for '{}' and got {}",
+                                k.name(),
+                                p.name,
+                                bytes.len()
+                            ),
+                            "Give the Rust struct #[repr(C)] and the same fields in the same order as the Slang struct.",
+                        ));
+                    }
+                    if let ParamKind::Push { .. } = p.kind {
+                        unsafe {
+                            core.dev.cmd_push_constants(
+                                self.cb,
+                                k.0.pipe_layout,
+                                vk::ShaderStageFlags::COMPUTE,
+                                0,
+                                bytes,
+                            )
+                        };
+                    } else {
+                        let (buffer, offset) = self.arena(bytes)?;
+                        done(write.buffer_info(&[vk::DescriptorBufferInfo {
+                            buffer,
+                            offset,
+                            range: size as u64,
+                        }]));
+                    }
+                }
+                (ParamKind::Buffer { writable }, Binding::Buffer(b)) => {
+                    let access = if writable {
+                        A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE
+                    } else {
+                        A::SHADER_STORAGE_READ
+                    };
+                    self.touch_buffer(b, stage, access, writable);
+                    done(write.buffer_info(&[vk::DescriptorBufferInfo {
+                        buffer: b.0.buf,
+                        offset: 0,
+                        range: vk::WHOLE_SIZE,
+                    }]));
+                }
+                (ParamKind::Image | ParamKind::Texture, Binding::Image(i)) => {
+                    let storage = p.kind == ParamKind::Image;
+                    self.touch_image(
+                        i,
+                        stage,
+                        if storage {
+                            A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE
+                        } else {
+                            A::SHADER_SAMPLED_READ
+                        },
+                        storage,
+                    );
+                    done(write.image_info(&[vk::DescriptorImageInfo {
+                        sampler: vk::Sampler::null(),
+                        image_view: i.0.view,
+                        image_layout: vk::ImageLayout::GENERAL,
+                    }]));
+                }
+                (ParamKind::Sampler, Binding::Sampler(f)) => {
+                    done(write.image_info(&[vk::DescriptorImageInfo {
+                        sampler: core.samplers[(*f == Filter::Linear) as usize],
+                        ..Default::default()
+                    }]))
+                }
+                (ParamKind::Accel, Binding::Accel(a)) => {
+                    self.touch_accel(a, stage, A::ACCELERATION_STRUCTURE_READ_KHR, false);
+                    let h = [a.0.handle];
+                    let mut n = vk::WriteDescriptorSetAccelerationStructureKHR::default()
+                        .acceleration_structures(&h);
+                    done(write.push_next(&mut n));
+                }
+                _ => return Err(missing("got something of another kind")),
+            }
+        }
+        if let Some((n, _)) = bindings.iter().find(|(n, _)| k.layout().param(n).is_none()) {
+            let names: Vec<_> = k.layout().params.iter().map(|p| p.name.as_str()).collect();
+            return Err(Error::new(
+                "GPU_BINDING",
+                format!("{} has no input '{n}'", k.name()),
+                format!("Its inputs are: {}.", names.join(", ")),
+            ));
+        }
+        self.hold(&k.0);
+        self.flush();
+        unsafe {
+            let point = vk::PipelineBindPoint::COMPUTE;
+            core.dev.cmd_bind_pipeline(self.cb, point, k.0.pipe);
+            if !sets.is_empty() {
+                core.dev
+                    .cmd_bind_descriptor_sets(self.cb, point, k.0.pipe_layout, 0, &sets, &[]);
+            }
+            core.dev.cmd_dispatch_base(
+                self.cb, from[0], from[1], from[2], count[0], count[1], count[2],
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Commands {
+    fn drop(&mut self) {
+        unsafe {
+            for p in &self.descriptors {
+                self.core.dev.destroy_descriptor_pool(*p, None);
+            }
+            self.core.dev.destroy_query_pool(self.queries, None);
+            self.core.dev.destroy_command_pool(self.pool, None);
+        }
+    }
+}

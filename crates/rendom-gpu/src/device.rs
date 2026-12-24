@@ -1,0 +1,607 @@
+use crate::commands::{Commands, Submission};
+use crate::memory::{Buffer, Memory};
+use crate::{Error, Result};
+use ash::{ext, khr, vk};
+use rendom_shader::{default_cache_dir, tools_dir};
+use serde::Serialize;
+use std::ffi::{CStr, c_void};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// How the card is shared with everybody else.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Speed {
+    /// Everything for this process.
+    #[default]
+    Full,
+    /// Short submissions, low priority, pauses: the desktop stays usable. The picture is the same.
+    Gentle,
+}
+
+#[derive(Clone, Debug)]
+pub struct DeviceOptions {
+    /// Sets the priority of the queue; it cannot change while the device lives.
+    pub speed: Speed,
+    /// Runs with the Khronos validation layer, synchronisation checks included. Slow; for tests.
+    pub validation: bool,
+    /// Where compiled pipelines are kept; None keeps none.
+    pub cache: Option<PathBuf>,
+}
+
+impl Default for DeviceOptions {
+    /// Full speed; validation when `RENDOM_VALIDATION=1`.
+    fn default() -> Self {
+        DeviceOptions {
+            speed: Speed::Full,
+            validation: std::env::var("RENDOM_VALIDATION").is_ok_and(|v| v != "0"),
+            cache: Some(default_cache_dir().join("pipelines")),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DeviceInfo {
+    pub name: String,
+    pub driver: String,
+    pub vulkan: String,
+    pub memory_bytes: u64,
+}
+
+/// A failure made on purpose, to test what happens then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    /// The driver reports a lost device at the next submission.
+    LoseDeviceAtSubmit,
+    /// The driver reports a lost device the next time a result is waited for.
+    LoseDeviceAtWait,
+    /// The driver refuses the next allocation.
+    RefuseAllocation,
+}
+
+/// The one device of this process. Clones are the same device.
+#[derive(Clone)]
+pub struct Device(pub(crate) Arc<Shared>);
+
+/// What only the device itself holds. Resources hold [`Core`]; so nothing on the card outlives its device.
+pub(crate) struct Shared {
+    pub core: Arc<Core>,
+    pub flying: Mutex<Vec<Arc<Submission>>>,
+    pub free: Mutex<Vec<Commands>>,
+}
+
+pub(crate) struct Core {
+    pub dev: ash::Device,
+    pub accel: khr::acceleration_structure::Device,
+    pub gpu: vk::PhysicalDevice,
+    pub instance: ash::Instance,
+    messenger: Option<(ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
+    _entry: ash::Entry,
+    pub queue: Mutex<vk::Queue>,
+    pub family: u32,
+    pub timeline: vk::Semaphore,
+    pub next: AtomicU64,
+    pub memory: vk::PhysicalDeviceMemoryProperties,
+    pub limits: vk::PhysicalDeviceLimits,
+    pub max_buffer: u64,
+    pub scratch_align: u64,
+    pub pipeline_key: String,
+    pub tick_ms: f64,
+    pub options: DeviceOptions,
+    pub info: DeviceInfo,
+    pub samplers: [vk::Sampler; 2],
+    lost: AtomicBool,
+    fault: Mutex<Option<Fault>>,
+}
+
+static TAKEN: AtomicBool = AtomicBool::new(false);
+static COMPLAINTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+unsafe extern "system" fn complain(
+    _: vk::DebugUtilsMessageSeverityFlagsEXT,
+    kind: vk::DebugUtilsMessageTypeFlagsEXT,
+    d: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
+    _: *mut c_void,
+) -> vk::Bool32 {
+    let text = unsafe { CStr::from_ptr((*d).p_message) }
+        .to_string_lossy()
+        .into_owned();
+    if kind.contains(vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION) {
+        lock(&COMPLAINTS).push(text);
+    }
+    vk::FALSE
+}
+
+/// Gives the place in the process back when the device could not be made.
+struct Claim(bool);
+impl Drop for Claim {
+    fn drop(&mut self) {
+        if self.0 {
+            TAKEN.store(false, SeqCst);
+        }
+    }
+}
+
+impl Device {
+    /// Opens the graphics card. There is one device per process: a second call while the first device lives is refused.
+    pub fn new(options: DeviceOptions) -> Result<Device> {
+        if TAKEN.swap(true, SeqCst) {
+            return Err(Error::new(
+                "GPU_DEVICE_EXISTS",
+                "This process has a device already",
+                "Clone the Device you have. After a lost device drop everything made from it first: buffers, images, kernels, runners.",
+            ));
+        }
+        let mut claim = Claim(true);
+        let core = Core::open(options)?;
+        claim.0 = false; // from here on Core gives it back
+        Ok(Device(Arc::new(Shared {
+            core: Arc::new(core),
+            flying: Mutex::default(),
+            free: Mutex::default(),
+        })))
+    }
+
+    pub fn info(&self) -> &DeviceInfo {
+        &self.0.core.info
+    }
+
+    pub fn speed(&self) -> Speed {
+        self.0.core.options.speed
+    }
+
+    /// What the validation layer has said so far. Always empty without validation.
+    pub fn complaints(&self) -> Vec<String> {
+        lock(&COMPLAINTS).clone()
+    }
+
+    /// Fails when the device is lost or the validation layer has complained.
+    pub fn check(&self) -> Result<()> {
+        self.0.core.alive()?;
+        match lock(&COMPLAINTS).as_slice() {
+            [] => Ok(()),
+            all => Err(Error::new(
+                "GPU_VALIDATION",
+                format!(
+                    "The validation layer complained {} times. First: {}",
+                    all.len(),
+                    all[0]
+                ),
+                "This is a mistake in the engine or in the declaration of a pass, even if the picture looks right. Correct it before trusting any frame.",
+            )),
+        }
+    }
+
+    /// Makes one failure happen, for tests.
+    pub fn inject(&self, f: Fault) {
+        *lock(&self.0.core.fault) = Some(f);
+    }
+
+    /// Bytes this process uses on the card, and how many the system would let it use without pushing others out.
+    pub fn memory_use(&self) -> (u64, u64) {
+        self.0.core.budget()
+    }
+
+    /// Waits until the card has done everything handed to it.
+    pub fn wait_idle(&self) -> Result<()> {
+        let last = self.0.core.next.load(SeqCst) - 1;
+        self.0.core.wait(last, "everything submitted")?;
+        self.collect();
+        Ok(())
+    }
+
+    /// Bytes to a new buffer on the card. Returns at once; passes that read the buffer wait on the card.
+    pub fn upload<T: bytemuck::NoUninit>(&self, name: &str, data: &[T]) -> Result<Buffer> {
+        let target = self.buffer(name, size_of_val(data) as u64, Memory::Device)?;
+        let mut c = self.commands()?;
+        c.upload(&target, 0, bytemuck::cast_slice(data))?;
+        self.submit(c)?;
+        Ok(target)
+    }
+
+    /// Frees what finished submissions held.
+    pub(crate) fn collect(&self) {
+        let Ok(done) = self.0.core.done() else { return };
+        let finished: Vec<_> = {
+            let mut f = lock(&self.0.flying);
+            let (a, b) = f
+                .drain(..)
+                .partition(|s: &Arc<Submission>| s.value() <= done);
+            *f = b;
+            a
+        };
+        for s in finished {
+            if let Some(c) = s.finish(&self.0.core) {
+                lock(&self.0.free).push(c);
+            }
+        }
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        unsafe { self.core.dev.device_wait_idle().ok() };
+    }
+}
+
+impl Core {
+    fn open(options: DeviceOptions) -> Result<Core> {
+        let bad = |what: &str, r: vk::Result| {
+            Error::new(
+                "GPU_UNSUPPORTED",
+                format!("Cannot {what}: {r}"),
+                "RENDOM needs a card with hardware ray queries and Vulkan 1.3. Update the graphics driver and look at `vulkaninfo`.",
+            )
+        };
+        let sdk = tools_dir().join("vulkan-1.4.370.0").join("Bin");
+        // SAFETY: on Windows changing the environment is safe from any thread. Only this process is touched.
+        unsafe {
+            // overlays and recorders of other programs would slip into our device
+            if std::env::var_os("VK_LOADER_LAYERS_DISABLE").is_none() {
+                std::env::set_var("VK_LOADER_LAYERS_DISABLE", "~implicit~");
+            }
+            if options.validation {
+                std::env::set_var("VK_ADD_LAYER_PATH", &sdk);
+            }
+        }
+        lock(&COMPLAINTS).clear();
+        unsafe {
+            let entry = ash::Entry::load().map_err(|e| {
+                Error::new(
+                    "GPU_UNSUPPORTED",
+                    format!("Vulkan does not load: {e}"),
+                    "Install the graphics driver.",
+                )
+            })?;
+            let app = vk::ApplicationInfo::default()
+                .application_name(c"rendom")
+                .api_version(vk::API_VERSION_1_3);
+            let mut info = vk::InstanceCreateInfo::default().application_info(&app);
+            let layers = [c"VK_LAYER_KHRONOS_validation".as_ptr()];
+            let exts = [ext::debug_utils::NAME.as_ptr()];
+            let on = [vk::ValidationFeatureEnableEXT::SYNCHRONIZATION_VALIDATION];
+            let mut features =
+                vk::ValidationFeaturesEXT::default().enabled_validation_features(&on);
+            if options.validation {
+                info = info
+                    .enabled_layer_names(&layers)
+                    .enabled_extension_names(&exts)
+                    .push_next(&mut features);
+            }
+            let instance = entry.create_instance(&info, None).map_err(|r| {
+                if r == vk::Result::ERROR_LAYER_NOT_PRESENT {
+                    Error::new("TOOLS_MISSING", format!("The validation layer is not in {}", sdk.display()), "Install the Vulkan SDK 1.4.370.0 there, set RENDOM_TOOLS to the folder that holds it, or run without validation.")
+                } else {
+                    bad("start Vulkan", r)
+                }
+            })?;
+            let messenger = if options.validation {
+                let ci = vk::DebugUtilsMessengerCreateInfoEXT::default()
+                    .message_severity(
+                        vk::DebugUtilsMessageSeverityFlagsEXT::ERROR
+                            | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING,
+                    )
+                    .message_type(
+                        vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
+                            | vk::DebugUtilsMessageTypeFlagsEXT::GENERAL,
+                    )
+                    .pfn_user_callback(Some(complain));
+                let d = ext::debug_utils::Instance::new(&entry, &instance);
+                let m = d
+                    .create_debug_utils_messenger(&ci, None)
+                    .map_err(|r| bad("listen to the validation layer", r))?;
+                Some((d, m))
+            } else {
+                None
+            };
+
+            let cards = instance
+                .enumerate_physical_devices()
+                .map_err(|r| bad("list the graphics cards", r))?;
+            let gpu = cards
+                .into_iter()
+                .find(|g| {
+                    instance.get_physical_device_properties(*g).device_type
+                        == vk::PhysicalDeviceType::DISCRETE_GPU
+                })
+                .ok_or_else(|| {
+                    bad(
+                        "find a graphics card",
+                        vk::Result::ERROR_INITIALIZATION_FAILED,
+                    )
+                })?;
+            let family = instance
+                .get_physical_device_queue_family_properties(gpu)
+                .iter()
+                .position(|f| {
+                    f.queue_flags
+                        .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
+                })
+                .ok_or_else(|| bad("find a queue", vk::Result::ERROR_INITIALIZATION_FAILED))?
+                as u32;
+
+            let names = [
+                khr::acceleration_structure::NAME,
+                khr::deferred_host_operations::NAME,
+                khr::ray_query::NAME,
+                khr::global_priority::NAME,
+                ext::memory_budget::NAME,
+            ]
+            .map(|n| n.as_ptr());
+            // Measured by the probes: the graphics queue at low priority is what others on the card notice least.
+            let mut priority = vk::DeviceQueueGlobalPriorityCreateInfoKHR::default()
+                .global_priority(match options.speed {
+                    Speed::Full => vk::QueueGlobalPriorityKHR::MEDIUM,
+                    Speed::Gentle => vk::QueueGlobalPriorityKHR::LOW,
+                });
+            let queues = [vk::DeviceQueueCreateInfo::default()
+                .queue_family_index(family)
+                .queue_priorities(&[1.0])
+                .push_next(&mut priority)];
+            let mut f11 = vk::PhysicalDeviceVulkan11Features::default()
+                .variable_pointers(true)
+                .variable_pointers_storage_buffer(true)
+                .storage_buffer16_bit_access(true);
+            let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
+                .buffer_device_address(true)
+                .host_query_reset(true)
+                .timeline_semaphore(true)
+                .scalar_block_layout(true)
+                .vulkan_memory_model(true)
+                .vulkan_memory_model_device_scope(true)
+                .shader_float16(true)
+                .shader_int8(true)
+                .storage_buffer8_bit_access(true);
+            let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
+                .synchronization2(true)
+                .maintenance4(true);
+            let mut fa = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default()
+                .acceleration_structure(true);
+            let mut fq = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().features(
+                vk::PhysicalDeviceFeatures::default()
+                    .shader_int64(true)
+                    .shader_int16(true)
+                    .shader_storage_image_read_without_format(true)
+                    .shader_storage_image_write_without_format(true),
+            );
+            let ci = vk::DeviceCreateInfo::default()
+                .queue_create_infos(&queues)
+                .enabled_extension_names(&names)
+                .push_next(&mut f2)
+                .push_next(&mut f11)
+                .push_next(&mut f12)
+                .push_next(&mut f13)
+                .push_next(&mut fa)
+                .push_next(&mut fq);
+            let dev = instance
+                .create_device(gpu, &ci, None)
+                .map_err(|r| bad("open the graphics card", r))?;
+
+            let mut driver = vk::PhysicalDeviceDriverProperties::default();
+            let mut m4 = vk::PhysicalDeviceMaintenance4Properties::default();
+            let mut ap = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
+            let mut p2 = vk::PhysicalDeviceProperties2::default()
+                .push_next(&mut driver)
+                .push_next(&mut m4)
+                .push_next(&mut ap);
+            instance.get_physical_device_properties2(gpu, &mut p2);
+            let p = p2.properties;
+            let text =
+                |s: &[std::ffi::c_char]| CStr::from_ptr(s.as_ptr()).to_string_lossy().into_owned();
+            let memory = instance.get_physical_device_memory_properties(gpu);
+            let v = p.api_version;
+            let info = DeviceInfo {
+                name: text(&p.device_name),
+                driver: text(&driver.driver_info),
+                vulkan: format!(
+                    "{}.{}.{}",
+                    vk::api_version_major(v),
+                    vk::api_version_minor(v),
+                    vk::api_version_patch(v)
+                ),
+                memory_bytes: memory
+                    .memory_heaps
+                    .iter()
+                    .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+                    .map(|h| h.size)
+                    .max()
+                    .unwrap_or(0),
+            };
+            let mut kind =
+                vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+            let timeline = dev
+                .create_semaphore(
+                    &vk::SemaphoreCreateInfo::default().push_next(&mut kind),
+                    None,
+                )
+                .map_err(|r| bad("make a semaphore", r))?;
+            let sampler = |f: vk::Filter| {
+                let e = vk::SamplerAddressMode::CLAMP_TO_EDGE;
+                dev.create_sampler(
+                    &vk::SamplerCreateInfo::default()
+                        .mag_filter(f)
+                        .min_filter(f)
+                        .address_mode_u(e)
+                        .address_mode_v(e)
+                        .address_mode_w(e),
+                    None,
+                )
+                .map_err(|r| bad("make a sampler", r))
+            };
+            Ok(Core {
+                accel: khr::acceleration_structure::Device::new(&instance, &dev),
+                queue: Mutex::new(dev.get_device_queue(family, 0)),
+                family,
+                gpu,
+                messenger,
+                timeline,
+                memory,
+                options,
+                info,
+                next: AtomicU64::new(1),
+                limits: p.limits,
+                max_buffer: m4.max_buffer_size,
+                scratch_align: ap.min_acceleration_structure_scratch_offset_alignment as u64,
+                pipeline_key: p
+                    .pipeline_cache_uuid
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+                    + &format!("-{:x}", p.driver_version),
+                tick_ms: p.limits.timestamp_period as f64 * 1e-6,
+                samplers: [sampler(vk::Filter::NEAREST)?, sampler(vk::Filter::LINEAR)?],
+                lost: AtomicBool::new(false),
+                fault: Mutex::default(),
+                dev,
+                instance,
+                _entry: entry,
+            })
+        }
+    }
+
+    pub fn alive(&self) -> Result<()> {
+        if self.lost.load(SeqCst) {
+            Err(self.lost_error("The graphics card was lost earlier"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn lost_error(&self, what: &str) -> Error {
+        self.lost.store(true, SeqCst);
+        Error::new(
+            "GPU_DEVICE_LOST",
+            format!("{what}. No frame that was under way is usable"),
+            "Drop everything made from this device, or end the process; then open a new device and draw the frame again. If it comes back at the same pass, look there for a loop without an end; if it comes back anywhere, use gentle mode and look at `nvidia-smi`.",
+        )
+    }
+
+    /// The driver's answer as an error. `what` completes "The graphics card failed to ...".
+    pub fn error(&self, what: &str, r: vk::Result) -> Error {
+        match r {
+            vk::Result::ERROR_DEVICE_LOST => self.lost_error(&format!(
+                "The graphics card was lost while it should {what}"
+            )),
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY => {
+                self.full(what, 0)
+            }
+            r => Error::new(
+                "GPU_CALL",
+                format!("The graphics card failed to {what}: {r}"),
+                "Run again with RENDOM_VALIDATION=1; the validation layer says which rule was broken.",
+            ),
+        }
+    }
+
+    pub fn full(&self, what: &str, wanted: u64) -> Error {
+        let (used, budget) = self.budget();
+        let mb = |b: u64| b.div_ceil(1 << 20);
+        let size = if wanted > 0 {
+            format!(" of {} MB", mb(wanted))
+        } else {
+            String::new()
+        };
+        Error::new(
+            "GPU_OUT_OF_MEMORY",
+            format!(
+                "The graphics card has no room to {what}{size}: this process uses {} MB of the {} MB it may have",
+                mb(used),
+                mb(budget)
+            ),
+            "Use a smaller frame, fewer pieces or fewer layers, or close other programs that hold memory on the card (`nvidia-smi` lists them).",
+        )
+    }
+
+    pub fn budget(&self) -> (u64, u64) {
+        let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        unsafe {
+            self.instance.get_physical_device_memory_properties2(
+                self.gpu,
+                &mut vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b),
+            )
+        };
+        let heap = (0..self.memory.memory_heap_count as usize)
+            .filter(|i| {
+                self.memory.memory_heaps[*i]
+                    .flags
+                    .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+            })
+            .max_by_key(|i| self.memory.memory_heaps[*i].size)
+            .unwrap_or(0);
+        (b.heap_usage[heap], b.heap_budget[heap])
+    }
+
+    pub fn fault(&self, f: Fault) -> bool {
+        let mut g = lock(&self.fault);
+        let hit = *g == Some(f);
+        if hit {
+            *g = None;
+        }
+        hit
+    }
+
+    /// The last submission that has ended.
+    pub fn done(&self) -> Result<u64> {
+        self.alive()?;
+        let v = unsafe { self.dev.get_semaphore_counter_value(self.timeline) }
+            .map_err(|r| self.error("report its progress", r))?;
+        // A lost device may count all submissions as done.
+        if v >= self.next.load(SeqCst) {
+            Err(self.lost_error(
+                "The graphics card was lost: it reports work that was never handed out",
+            ))
+        } else {
+            Ok(v)
+        }
+    }
+
+    /// Waits for a submission. Never for ever: Windows ends work on the card after a few seconds, so after 30 s
+    /// without any progress nothing will come any more.
+    pub fn wait(&self, value: u64, what: &str) -> Result<()> {
+        self.alive()?;
+        if self.fault(Fault::LoseDeviceAtWait) {
+            return Err(self.error(what, vk::Result::ERROR_DEVICE_LOST));
+        }
+        let (s, v) = ([self.timeline], [value]);
+        let info = vk::SemaphoreWaitInfo::default().semaphores(&s).values(&v);
+        let mut before = self.done()?;
+        while before < value {
+            match unsafe { self.dev.wait_semaphores(&info, 30_000_000_000) } {
+                Ok(()) => {}
+                Err(vk::Result::TIMEOUT) if self.done()? > before => {}
+                Err(vk::Result::TIMEOUT) => {
+                    return Err(self.lost_error(&format!(
+                        "The graphics card made no progress for 30 s while it should {what}"
+                    )));
+                }
+                Err(r) => return Err(self.error(what, r)),
+            }
+            before = self.done()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        unsafe {
+            self.dev.device_wait_idle().ok();
+            for s in self.samplers {
+                self.dev.destroy_sampler(s, None);
+            }
+            self.dev.destroy_semaphore(self.timeline, None);
+            self.dev.destroy_device(None);
+            if let Some((d, m)) = &self.messenger {
+                d.destroy_debug_utils_messenger(*m, None);
+            }
+            self.instance.destroy_instance(None);
+        }
+        TAKEN.store(false, SeqCst);
+    }
+}

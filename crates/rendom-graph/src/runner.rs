@@ -1,0 +1,774 @@
+use crate::graph::{Graph, Id, Input, Readback, Resource, Work};
+use rendom_gpu::{
+    Binding, Buffer, Commands, Device, Error, Image, Memory, Result, Speed, Submission,
+};
+use serde::Serialize;
+use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// How work is cut and paced. The picture never depends on it.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Pace {
+    /// How long one submission should take on the card.
+    pub target_ms: f64,
+    /// How many submissions may wait on the card.
+    pub depth: usize,
+    /// The largest share of the card's time to use, 0 to 1.
+    pub share: f64,
+    /// How many frames may be under way before `start` waits.
+    pub frames: usize,
+}
+
+impl From<Speed> for Pace {
+    fn from(s: Speed) -> Pace {
+        match s {
+            // far below the 2 s after which Windows takes the card away
+            Speed::Full => Pace {
+                target_ms: 200.0,
+                depth: 4,
+                share: 1.0,
+                frames: 2,
+            },
+            // 4 ms: measured by the probes, single submissions become up to three times as long as planned
+            Speed::Gentle => Pace {
+                target_ms: 4.0,
+                depth: 2,
+                share: 0.85,
+                frames: 2,
+            },
+        }
+    }
+}
+
+/// The time of all passes of one name in a frame.
+#[derive(Clone, Debug, Serialize)]
+pub struct PassTime {
+    pub name: String,
+    pub ms: f64,
+    /// How often the pass was declared, for instance once for each time sample.
+    pub runs: u32,
+    /// Into how many parts these were cut.
+    pub parts: u32,
+}
+
+/// What a finished frame has cost.
+#[derive(Clone, Debug, Serialize)]
+pub struct Report {
+    pub frame: String,
+    /// The passes in the order of their first run.
+    pub passes: Vec<PassTime>,
+    /// The time the card worked for this frame.
+    pub gpu_ms: f64,
+    /// From the first to the last moment on the card's clock, pauses included.
+    pub span_ms: f64,
+    /// From `start` to the end on the clock of this machine.
+    pub wall_ms: f64,
+    pub submissions: u32,
+    pub longest_submission_ms: f64,
+    /// Passes left out because nobody needed their result.
+    pub skipped: Vec<String>,
+}
+
+/// A frame that has reached its end without an error. Only from here pixels can be had.
+pub struct Finished {
+    pub report: Report,
+    graph: u32,
+    readbacks: Vec<(Buffer, u64)>,
+}
+
+/// A frame that is being drawn.
+#[must_use = "only Runner::finish says whether the frame is good"]
+pub struct Frame {
+    graph: u32,
+    serial: u64,
+    record: Arc<Mutex<Record>>,
+}
+
+struct Record {
+    report: Report,
+    start: Instant,
+    ticks: Option<(u64, u64)>,
+    left: usize,
+    readbacks: Vec<(Buffer, u64)>,
+    slots: Vec<usize>,
+}
+
+/// One piece of a pass inside a submission.
+struct Part {
+    pass: usize,
+    key: String,
+    /// Which of its slices.
+    slices: Range<usize>,
+}
+
+struct Flight {
+    submission: Arc<Submission>,
+    parts: Vec<Part>,
+    planned: f64,
+    record: Arc<Mutex<Record>>,
+    what: String,
+}
+
+/// Draws graphs on the card, one after the other.
+pub struct Runner {
+    gpu: Device,
+    pace: Pace,
+    costs: HashMap<String, Vec<Option<f64>>>,
+    flying: VecDeque<Flight>,
+    buffers: Vec<(Buffer, u64)>,
+    images: Vec<(Image, u64)>,
+    readbacks: Vec<(Buffer, u64)>,
+    serial: u64,
+    /// When the next submission may start without passing the share.
+    free_at: Instant,
+}
+
+/// What a resource of the graph is on the card.
+#[derive(Clone)]
+enum Real {
+    None,
+    Buffer(Buffer),
+    Image(Image),
+    Accel(rendom_gpu::Accel),
+}
+
+const SLICES: u32 = 256;
+/// Frames after which unused room is given back.
+const FORGET: u64 = 8;
+
+impl Runner {
+    /// Full speed or gentle, as the device was opened.
+    pub fn new(gpu: &Device) -> Runner {
+        Runner {
+            gpu: gpu.clone(),
+            pace: gpu.speed().into(),
+            costs: HashMap::new(),
+            flying: VecDeque::new(),
+            buffers: vec![],
+            images: vec![],
+            readbacks: vec![],
+            serial: 0,
+            free_at: Instant::now(),
+        }
+    }
+
+    pub fn pace(&self) -> Pace {
+        self.pace
+    }
+    /// Another way of cutting, from the next frame on.
+    pub fn set_pace(&mut self, p: Pace) {
+        self.pace = p;
+    }
+
+    /// Draws a frame and waits for it.
+    pub fn run(&mut self, g: Graph) -> Result<Finished> {
+        let f = self.start(g)?;
+        self.finish(f)
+    }
+
+    /// Hands a frame to the card. Returns when everything is handed over, not when it is drawn: prepare or start the
+    /// next frame meanwhile, and [`Runner::finish`] this one when it is wanted.
+    pub fn start(&mut self, mut g: Graph) -> Result<Frame> {
+        let start = Instant::now();
+        let live = g.check().map_err(|mut e| {
+            e.message = format!("{}: {}", g.name, e.message);
+            e
+        })?;
+        self.collect(false)?;
+        while self.frames_under_way() >= self.pace.frames.max(1) {
+            self.settle()?;
+        }
+        self.serial += 1;
+        self.buffers.retain(|(_, used)| self.serial - used < FORGET);
+        self.images.retain(|(_, used)| self.serial - used < FORGET);
+        self.readbacks
+            .retain(|(b, used)| b.is_shared() || self.serial - used < FORGET);
+
+        let mut report = Report {
+            frame: g.name.clone(),
+            passes: vec![],
+            gpu_ms: 0.0,
+            span_ms: 0.0,
+            wall_ms: 0.0,
+            submissions: 0,
+            longest_submission_ms: 0.0,
+            skipped: vec![],
+        };
+        let mut slots = vec![];
+        for (p, l) in g.passes.iter().zip(&live) {
+            if !l {
+                report.skipped.push(p.name.clone());
+                slots.push(usize::MAX);
+                continue;
+            }
+            let i = report
+                .passes
+                .iter()
+                .position(|t| t.name == p.name)
+                .unwrap_or_else(|| {
+                    report.passes.push(PassTime {
+                        name: p.name.clone(),
+                        ms: 0.0,
+                        runs: 0,
+                        parts: 0,
+                    });
+                    report.passes.len() - 1
+                });
+            report.passes[i].runs += 1;
+            slots.push(i);
+        }
+        let record = Arc::new(Mutex::new(Record {
+            report,
+            start,
+            ticks: None,
+            left: 0,
+            readbacks: vec![],
+            slots,
+        }));
+        let mut list = List {
+            commands: None,
+            parts: vec![],
+            planned: 0.0,
+        };
+        let done = self.record(&g, &live, &record, &mut list);
+        // also after an error: what was recorded must reach the card, later work counts on it
+        let sent = self.send(&mut list, &record);
+        done.and(sent).map_err(|mut e| {
+            e.message = format!("{}: {}", g.name, e.message);
+            e
+        })?;
+        Ok(Frame {
+            graph: g.id,
+            serial: self.serial,
+            record,
+        })
+    }
+
+    fn frames_under_way(&self) -> usize {
+        let mut n = 0;
+        let mut last: Option<&Arc<Mutex<Record>>> = None;
+        for f in &self.flying {
+            if !last.is_some_and(|l| Arc::ptr_eq(l, &f.record)) {
+                n += 1;
+            }
+            last = Some(&f.record);
+        }
+        n
+    }
+
+    /// Is the frame drawn, so that [`Runner::finish`] will not wait?
+    pub fn is_ready(&mut self, f: &Frame) -> Result<bool> {
+        self.collect(false)?;
+        Ok(lock(&f.record).left == 0)
+    }
+
+    /// Waits for a frame. An error means there is no picture: a lost device, a broken rule, a copy that never arrived.
+    pub fn finish(&mut self, f: Frame) -> Result<Finished> {
+        while lock(&f.record).left > 0 {
+            self.settle()?;
+        }
+        self.gpu.check()?;
+        let r = &mut *lock(&f.record);
+        for (b, size) in &r.readbacks {
+            // the card writes the number of the frame behind the pixels, after them
+            let bytes = b.read()?;
+            if bytes[*size as usize..][..8] != f.serial.to_le_bytes() {
+                return Err(Error::new(
+                    "GPU_FRAME_INCOMPLETE",
+                    format!(
+                        "{}: the pixels in '{}' are not those of this frame",
+                        r.report.frame,
+                        b.name()
+                    ),
+                    "Draw the frame again. If it happens twice, run with RENDOM_VALIDATION=1 and report it: this must never happen.",
+                ));
+            }
+        }
+        if let Some((a, b)) = r.ticks {
+            r.report.span_ms = (b - a) as f64 * self.gpu.tick_ms();
+        }
+        Ok(Finished {
+            report: r.report.clone(),
+            graph: f.graph,
+            readbacks: std::mem::take(&mut r.readbacks),
+        })
+    }
+
+    /// Takes in what the card has finished; waits for everything when `all`.
+    fn collect(&mut self, all: bool) -> Result<()> {
+        while let Some(f) = self.flying.front() {
+            if !all && !self.gpu.is_done(&f.submission)? {
+                break;
+            }
+            self.settle()?;
+        }
+        Ok(())
+    }
+
+    /// Waits for the oldest submission, books its time and learns from it.
+    fn settle(&mut self) -> Result<()> {
+        let Some(f) = self.flying.pop_front() else {
+            return Ok(());
+        };
+        let ticks = self.gpu.wait(&f.submission, &f.what)?;
+        let ms = |a: u64, b: u64| b.saturating_sub(a) as f64 * self.gpu.tick_ms();
+        let (first, last) = (ticks[0], ticks[ticks.len() - 1]);
+        let r = &mut *lock(&f.record);
+        let whole = ms(first, last);
+        for (i, p) in f.parts.iter().enumerate() {
+            let t = ms(ticks[i], ticks[i + 1]);
+            let pass = &mut r.report.passes[r.slots[p.pass]];
+            pass.ms += t;
+            pass.parts += 1;
+            learn(
+                self.costs.entry(p.key.clone()).or_default(),
+                p.slices.clone(),
+                t,
+            );
+        }
+        r.report.gpu_ms += whole;
+        r.report.submissions += 1;
+        r.report.longest_submission_ms = r.report.longest_submission_ms.max(whole);
+        r.ticks = Some((r.ticks.map_or(first, |t| t.0), last));
+        r.left -= 1;
+        r.report.wall_ms = r.start.elapsed().as_secs_f64() * 1e3;
+        // the plan may have been wrong: pay the difference
+        self.free_at += Duration::from_secs_f64(
+            (whole - f.planned).max(0.0) * 1e-3 / self.pace.share.clamp(0.01, 1.0),
+        );
+        Ok(())
+    }
+
+    fn send(&mut self, list: &mut List, record: &Arc<Mutex<Record>>) -> Result<()> {
+        let Some(c) = list.commands.take() else {
+            return Ok(());
+        };
+        while self.flying.len() >= self.pace.depth.max(1) {
+            self.settle()?;
+        }
+        let share = self.pace.share.clamp(0.01, 1.0);
+        if share < 1.0 {
+            // work already on the card may run on, so start a little before the time
+            let ahead = Duration::from_secs_f64(self.pace.target_ms * 1e-3);
+            std::thread::sleep(
+                self.free_at
+                    .saturating_duration_since(Instant::now() + ahead),
+            );
+        }
+        self.free_at =
+            self.free_at.max(Instant::now()) + Duration::from_secs_f64(list.planned * 1e-3 / share);
+        let r = lock(record);
+        let names: Vec<&str> = list
+            .parts
+            .iter()
+            .map(|p| r.report.passes[r.slots[p.pass]].name.as_str())
+            .collect();
+        let mut names: Vec<&str> = names.into_iter().take(6).collect();
+        names.dedup();
+        let what = format!("draw '{}' ({})", r.report.frame, names.join(", "));
+        drop(r);
+        let submission = self.gpu.submit(c)?;
+        lock(record).left += 1;
+        self.flying.push_back(Flight {
+            submission,
+            parts: std::mem::take(&mut list.parts),
+            planned: std::mem::take(&mut list.planned),
+            record: record.clone(),
+            what,
+        });
+        Ok(())
+    }
+
+    fn record(
+        &mut self,
+        g: &Graph,
+        live: &[bool],
+        record: &Arc<Mutex<Record>>,
+        list: &mut List,
+    ) -> Result<()> {
+        // which pass touches a temporary thing first and last
+        let mut span: Vec<Option<(usize, usize)>> = vec![None; g.resources.len()];
+        for (i, p) in g.passes.iter().enumerate().filter(|(i, _)| live[*i]) {
+            for (id, _) in &p.uses {
+                let s = &mut span[id.index as usize];
+                *s = Some((s.map_or(i, |s| s.0), i));
+            }
+        }
+        let mut real: Vec<Real> = g
+            .resources
+            .iter()
+            .map(|r| match r {
+                Resource::Buffer(b) => Real::Buffer(b.clone()),
+                Resource::Image(i) => Real::Image(i.clone()),
+                Resource::Accel(a) => Real::Accel(a.clone()),
+                _ => Real::None,
+            })
+            .collect();
+        let (mut free_buffers, mut free_images): (Vec<Buffer>, Vec<Image>) = (
+            self.buffers.iter().map(|b| b.0.clone()).collect(),
+            self.images.iter().map(|i| i.0.clone()).collect(),
+        );
+
+        for (i, p) in g.passes.iter().enumerate().filter(|(i, _)| live[*i]) {
+            for (id, _) in &p.uses {
+                let at = id.index as usize;
+                if span[at].is_some_and(|s| s.0 == i) {
+                    match &g.resources[at] {
+                        Resource::TempBuffer { name, size } => {
+                            real[at] =
+                                Real::Buffer(self.temp_buffer(&mut free_buffers, name, *size)?)
+                        }
+                        Resource::TempImage { name, desc } => {
+                            real[at] =
+                                Real::Image(self.temp_image(&mut free_images, name, *desc)?)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            self.pass(g, i, &real, record, list).map_err(|e| {
+                if e.code == "GPU_DEVICE_LOST" {
+                    e
+                } else {
+                    e.at(p.place)
+                }
+            })?;
+            for (id, _) in &p.uses {
+                let at = id.index as usize;
+                if g.resources[at].is_temporary() && span[at].is_some_and(|s| s.1 == i) {
+                    match std::mem::replace(&mut real[at], Real::None) {
+                        Real::Buffer(b) => free_buffers.push(b),
+                        Real::Image(i) => free_images.push(i),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Room of a temporary thing is shared: the barriers know who used it last, also over the border of frames.
+    fn temp_buffer(&mut self, free: &mut Vec<Buffer>, name: &str, size: u64) -> Result<Buffer> {
+        let b = match free.iter().position(|b| b.size() == size) {
+            Some(i) => free.swap_remove(i),
+            None => {
+                let b = self.gpu.buffer(name, size, Memory::Device)?;
+                self.buffers.push((b.clone(), 0));
+                b
+            }
+        };
+        self.buffers
+            .iter_mut()
+            .filter(|(o, _)| o.address() == b.address())
+            .for_each(|o| o.1 = self.serial);
+        b.forget();
+        Ok(b)
+    }
+    fn temp_image(
+        &mut self,
+        free: &mut Vec<Image>,
+        name: &str,
+        desc: rendom_gpu::ImageDesc,
+    ) -> Result<Image> {
+        let i = match free.iter().position(|i| i.desc() == desc) {
+            Some(i) => free.swap_remove(i),
+            None => {
+                let i = self.gpu.image(name, desc)?;
+                self.images.push((i.clone(), 0));
+                i
+            }
+        };
+        self.images
+            .iter_mut()
+            .filter(|(o, _)| o.is(&i))
+            .for_each(|o| o.1 = self.serial);
+        i.forget();
+        Ok(i)
+    }
+
+    /// Puts one pass into the lists, cut where the target is reached.
+    fn pass(
+        &mut self,
+        g: &Graph,
+        index: usize,
+        real: &[Real],
+        record: &Arc<Mutex<Record>>,
+        list: &mut List,
+    ) -> Result<()> {
+        let p = &g.passes[index];
+        let (key, axis, units) = match &p.work {
+            Work::Dispatch {
+                kernel,
+                groups,
+                whole,
+                ..
+            } => {
+                let axis = (0..3).rev().find(|a| groups[*a] > 1).unwrap_or(0);
+                (
+                    format!("{} {} {groups:?}", p.name, kernel.hash()),
+                    axis,
+                    if *whole { 1 } else { groups[axis] },
+                )
+            }
+            _ => (p.name.clone(), 0, 1),
+        };
+        let slices = units.min(SLICES) as usize;
+        let edge = |s: usize| (s as u64 * units as u64 / slices as u64) as u32;
+        let mut at = 0;
+        while at < slices {
+            if list.commands.as_ref().is_some_and(|c| !c.has_stamps(2)) {
+                self.send(list, record)?;
+            }
+            let (count, ms, sure) = plan(
+                self.costs.get(&key).map_or(&[], |c| &c[..]),
+                at,
+                slices,
+                self.pace.target_ms - list.planned,
+                list.planned == 0.0,
+            );
+            if count == 0 {
+                self.send(list, record)?;
+                continue;
+            }
+            if list.commands.is_none() {
+                let mut c = self.gpu.commands()?;
+                let r = c.stamp();
+                list.commands = Some(c);
+                r?;
+            }
+            let c = list.commands.as_mut().unwrap();
+            match &p.work {
+                Work::Dispatch {
+                    kernel,
+                    inputs,
+                    groups,
+                    whole,
+                } => {
+                    let bindings: Vec<(&str, Binding)> = inputs
+                        .iter()
+                        .map(|(n, i)| {
+                            Ok((
+                                n.as_str(),
+                                match i {
+                                    Input::Value(v) => v.clone(),
+                                    Input::Resource(id) => match &real[id.index as usize] {
+                                        Real::Buffer(b) => Binding::Buffer(b.clone()),
+                                        Real::Image(i) => Binding::Image(i.clone()),
+                                        Real::Accel(a) => Binding::Accel(a.clone()),
+                                        Real::None => return Err(kind_error(g, *id)),
+                                    },
+                                },
+                            ))
+                        })
+                        .collect::<Result<_>>()?;
+                    let (mut from, mut n) = ([0; 3], *groups);
+                    if !whole {
+                        from[axis] = edge(at);
+                        n[axis] = edge(at + count) - edge(at);
+                    }
+                    c.dispatch(kernel, &bindings, from, n)?;
+                }
+                work => self.simple(g, work, real, record, c)?,
+            }
+            c.stamp()?;
+            list.parts.push(Part {
+                pass: index,
+                key: key.clone(),
+                slices: at..at + count,
+            });
+            list.planned += ms;
+            at += count;
+            if !sure {
+                // nothing is known of this pass: look at the first bit before handing out more
+                self.send(list, record)?;
+                self.collect(true)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn simple(
+        &mut self,
+        g: &Graph,
+        work: &Work,
+        real: &[Real],
+        record: &Arc<Mutex<Record>>,
+        c: &mut Commands,
+    ) -> Result<()> {
+        let buffer = |id: Id| {
+            if let Real::Buffer(b) = &real[id.index as usize] {
+                Ok(b)
+            } else {
+                Err(kind_error(g, id))
+            }
+        };
+        match work {
+            Work::Dispatch { .. } => {}
+            Work::Build { accel, instances } => {
+                let Real::Accel(a) = &real[accel.index as usize] else {
+                    return Err(kind_error(g, *accel));
+                };
+                let instances = instances
+                    .map(|(b, n)| buffer(b).map(|b| (b, n)))
+                    .transpose()?;
+                c.build(a, instances)?;
+            }
+            Work::Fill { buffer: b, value } => c.fill(buffer(*b)?, *value),
+            Work::Clear { image, colour } => {
+                let Real::Image(i) = &real[image.index as usize] else {
+                    return Err(kind_error(g, *image));
+                };
+                c.clear(i, *colour);
+            }
+            Work::Upload { buffer: b, bytes } => c.upload(buffer(*b)?, 0, bytes)?,
+            Work::Copy { from, to } => match (&real[from.index as usize], &real[to.index as usize])
+            {
+                (Real::Buffer(a), Real::Buffer(b)) => c.copy_buffer(a, b),
+                (Real::Image(a), Real::Buffer(b)) => c.copy_image_to_buffer(a, b)?,
+                (Real::Buffer(a), Real::Image(b)) => c.copy_buffer_to_image(a, b)?,
+                _ => return Err(kind_error(g, *to)),
+            },
+            Work::ReadBack { from, index } => {
+                let size = match &real[from.index as usize] {
+                    Real::Buffer(b) => b.size(),
+                    Real::Image(i) => i.desc().bytes().next_multiple_of(16),
+                    _ => return Err(kind_error(g, *from)),
+                };
+                let to = self.readback(g.resources[from.index as usize].name(), size + 16)?;
+                match &real[from.index as usize] {
+                    Real::Image(i) => c.copy_image_to_buffer(i, &to)?,
+                    Real::Buffer(b) => c.copy_buffer(b, &to),
+                    _ => {}
+                }
+                c.mark(&to, size, self.serial);
+                let r = &mut lock(record).readbacks;
+                debug_assert_eq!(r.len(), *index as usize);
+                r.push((to, size));
+            }
+        }
+        Ok(())
+    }
+
+    /// A readback buffer nobody holds any more, or a new one.
+    fn readback(&mut self, name: &str, size: u64) -> Result<Buffer> {
+        let serial = self.serial;
+        if let Some((b, used)) = self
+            .readbacks
+            .iter_mut()
+            .find(|(b, _)| b.size() == size && !b.is_shared())
+        {
+            *used = serial;
+            return Ok(b.clone());
+        }
+        let b = self
+            .gpu
+            .buffer(&format!("{name} (read back)"), size, Memory::Readback)?;
+        self.readbacks.push((b.clone(), serial));
+        Ok(b)
+    }
+}
+
+impl Finished {
+    /// The bytes of one readback; images row by row from the top.
+    pub fn bytes(&self, r: Readback) -> Result<&[u8]> {
+        match self.readbacks.get(r.index as usize) {
+            Some((b, size)) if r.graph == self.graph => Ok(&b.read()?[..*size as usize]),
+            _ => Err(Error::new(
+                "GRAPH_FOREIGN_ID",
+                format!("'{}' did not read this back", self.report.frame),
+                "Ask with the Readback you got from the same graph.",
+            )),
+        }
+    }
+
+    /// The same as numbers, for instance `[f32; 4]` for `Rgba32Float`.
+    pub fn values<T: bytemuck::AnyBitPattern>(&self, r: Readback) -> Result<Vec<T>> {
+        let bytes = self.bytes(r)?;
+        Ok(bytes
+            .chunks_exact(size_of::<T>())
+            .map(bytemuck::pod_read_unaligned)
+            .collect())
+    }
+}
+
+/// Commands being filled.
+struct List {
+    commands: Option<Commands>,
+    parts: Vec<Part>,
+    planned: f64,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn kind_error(g: &Graph, id: Id) -> Error {
+    Error::new(
+        "GRAPH_KIND",
+        format!(
+            "'{}' is of the wrong kind for this pass",
+            g.resources[id.index as usize].name()
+        ),
+        "Buffers copy to buffers and images, images to buffers; only buffers and images can be read back.",
+    )
+}
+
+/// How many slices from `at` on fit into `room` ms; their planned time; and whether that rests on experience.
+fn plan(
+    costs: &[Option<f64>],
+    at: usize,
+    slices: usize,
+    room: f64,
+    empty: bool,
+) -> (usize, f64, bool) {
+    if slices == 1 {
+        // cannot be cut. Unknown ones are builds and copies: short
+        let ms = costs.first().copied().flatten().unwrap_or(0.3);
+        return if ms <= room || empty {
+            (1, ms, true)
+        } else {
+            (0, 0.0, true)
+        };
+    }
+    let known: Vec<f64> = costs.iter().flatten().copied().collect();
+    if known.is_empty() {
+        return if empty {
+            (1, 0.0, false)
+        } else {
+            (0, 0.0, false)
+        };
+    }
+    // parts not seen yet: as dear as the dearest seen, and never many more than have been seen
+    let guess = known.iter().copied().fold(0.0, f64::max);
+    let (mut n, mut ms, mut blind) = (0, 0.0, 0);
+    while at + n < slices {
+        let c = costs.get(at + n).copied().flatten();
+        blind += c.is_none() as usize;
+        let c = c.unwrap_or(guess);
+        if (ms + c > room || blind > 4 * known.len()) && !(empty && n == 0) {
+            break;
+        }
+        ms += c;
+        n += 1;
+    }
+    (n, ms, blind == 0)
+}
+
+/// Corrects the costs of some slices by the time they took together.
+fn learn(costs: &mut Vec<Option<f64>>, slices: Range<usize>, ms: f64) {
+    if costs.len() < slices.end {
+        costs.resize(slices.end, None);
+    }
+    let each = ms / slices.len() as f64;
+    let planned: f64 = costs[slices.clone()]
+        .iter()
+        .map(|c| c.unwrap_or(each))
+        .sum();
+    // not all the way: one disturbance by the desktop should not turn the plan over
+    let scale = (ms / planned.max(1e-6)).clamp(0.05, 20.0).powf(0.7);
+    for c in &mut costs[slices] {
+        *c = Some(c.map_or(each, |c| (c * scale).max(1e-6)));
+    }
+}

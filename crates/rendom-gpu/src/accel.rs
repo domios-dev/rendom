@@ -1,0 +1,233 @@
+use crate::device::Core;
+use crate::memory::{BufferInner, Memory, Touched};
+use crate::{Buffer, Device, Error, Result};
+use ash::vk;
+use bytemuck::{Pod, Zeroable};
+use std::sync::{Arc, Mutex};
+
+/// One entry of a top level structure, as the hardware reads it. Shaders write the same with
+/// `#include "rendom/accel.slang"`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct Instance {
+    /// Object to world, three rows; the fourth column is the place.
+    pub rows: [[f32; 4]; 3],
+    /// 24 bits `InstanceID()`, 8 bits mask.
+    pub id_and_mask: u32,
+    /// 8 bits flags in the top byte.
+    pub offset_and_flags: u32,
+    /// [`Accel::address`] of the shape.
+    pub shape: u64,
+}
+
+/// A mesh for a bottom level structure: `[f32; 3]` corners and `u32` indices, three for each triangle.
+#[derive(Clone)]
+pub struct Mesh {
+    pub corners: Buffer,
+    pub corner_count: u32,
+    pub indices: Buffer,
+    pub triangles: u32,
+}
+
+pub(crate) enum Kind {
+    Mesh(Mesh),
+    Instances { most: u32, shapes: Vec<Accel> },
+}
+
+/// A ray structure: a shape made of triangles, or a scene made of placed shapes.
+#[derive(Clone)]
+pub struct Accel(pub(crate) Arc<AccelInner>);
+
+pub(crate) struct AccelInner {
+    core: Arc<Core>,
+    pub name: String,
+    pub kind: Kind,
+    pub handle: vk::AccelerationStructureKHR,
+    addr: u64,
+    bytes: u64,
+    _store: BufferInner,
+    pub scratch: BufferInner,
+    pub touched: Mutex<Touched>,
+}
+
+fn at(device_address: u64) -> vk::DeviceOrHostAddressConstKHR {
+    vk::DeviceOrHostAddressConstKHR { device_address }
+}
+
+impl Kind {
+    pub fn geometry(&self, instances: u64) -> vk::AccelerationStructureGeometryKHR<'static> {
+        let g = vk::AccelerationStructureGeometryKHR::default().flags(vk::GeometryFlagsKHR::OPAQUE);
+        match self {
+            Kind::Mesh(m) => g.geometry_type(vk::GeometryTypeKHR::TRIANGLES).geometry(
+                vk::AccelerationStructureGeometryDataKHR {
+                    triangles: vk::AccelerationStructureGeometryTrianglesDataKHR::default()
+                        .vertex_format(vk::Format::R32G32B32_SFLOAT)
+                        .vertex_stride(12)
+                        .vertex_data(at(m.corners.address()))
+                        .max_vertex(m.corner_count.saturating_sub(1))
+                        .index_type(vk::IndexType::UINT32)
+                        .index_data(at(m.indices.address())),
+                },
+            ),
+            Kind::Instances { .. } => g.geometry_type(vk::GeometryTypeKHR::INSTANCES).geometry(
+                vk::AccelerationStructureGeometryDataKHR {
+                    instances: vk::AccelerationStructureGeometryInstancesDataKHR::default()
+                        .data(at(instances)),
+                },
+            ),
+        }
+    }
+    pub fn ty(&self) -> vk::AccelerationStructureTypeKHR {
+        match self {
+            Kind::Mesh(_) => vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,
+            Kind::Instances { .. } => vk::AccelerationStructureTypeKHR::TOP_LEVEL,
+        }
+    }
+    /// A shape is built once and hit often; a scene is built for every time sample.
+    pub fn flags(&self) -> vk::BuildAccelerationStructureFlagsKHR {
+        match self {
+            Kind::Mesh(_) => vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE,
+            Kind::Instances { .. } => vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_BUILD,
+        }
+    }
+}
+
+impl Device {
+    /// Room for a structure over the triangles of a mesh. Build it with `Commands::build` or in a pass list.
+    pub fn mesh_accel(&self, name: &str, mesh: Mesh) -> Result<Accel> {
+        if mesh.corners.size() < mesh.corner_count as u64 * 12
+            || mesh.indices.size() < mesh.triangles as u64 * 12
+        {
+            return Err(Error::new(
+                "GPU_MESH_SIZE",
+                format!(
+                    "The buffers of the mesh '{name}' are smaller than its {} corners and {} triangles",
+                    mesh.corner_count, mesh.triangles
+                ),
+                "Corners are three f32 without padding, indices are u32, three for each triangle.",
+            ));
+        }
+        let n = mesh.triangles;
+        self.accel(name, Kind::Mesh(mesh), n)
+    }
+
+    /// Room for a structure over at most `most` placed shapes. `shapes` are all shapes the instances may point to.
+    pub fn scene_accel(&self, name: &str, most: u32, shapes: &[Accel]) -> Result<Accel> {
+        self.accel(
+            name,
+            Kind::Instances {
+                most,
+                shapes: shapes.to_vec(),
+            },
+            most,
+        )
+    }
+
+    /// The unit box, corners at -1 and 1, built and ready: the shape of all pieces.
+    pub fn unit_box(&self) -> Result<Accel> {
+        const SIDES: [u32; 36] = [
+            0, 2, 6, 0, 6, 4, 1, 5, 7, 1, 7, 3, 0, 4, 5, 0, 5, 1, 2, 3, 7, 2, 7, 6, 0, 1, 3, 0, 3,
+            2, 4, 6, 7, 4, 7, 5,
+        ];
+        let corners: Vec<[f32; 3]> = (0..8)
+            .map(|c| [0, 1, 2].map(|axis| if c >> axis & 1 == 1 { 1.0 } else { -1.0 }))
+            .collect();
+        let mesh = Mesh {
+            corners: self.upload("unit box corners", &corners)?,
+            corner_count: 8,
+            indices: self.upload("unit box indices", &SIDES)?,
+            triangles: 12,
+        };
+        let shape = self.mesh_accel("unit box", mesh)?;
+        let mut c = self.commands()?;
+        c.build(&shape, None)?;
+        self.submit(c)?;
+        Ok(shape)
+    }
+
+    fn accel(&self, name: &str, kind: Kind, count: u32) -> Result<Accel> {
+        let core = &self.0.core;
+        core.alive()?;
+        let g = [kind.geometry(0)];
+        let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+            .ty(kind.ty())
+            .flags(kind.flags())
+            .geometries(&g);
+        let mut s = vk::AccelerationStructureBuildSizesInfoKHR::default();
+        unsafe {
+            core.accel.get_acceleration_structure_build_sizes(
+                vk::AccelerationStructureBuildTypeKHR::DEVICE,
+                &info,
+                &[count],
+                &mut s,
+            );
+            let store = core.buffer(name, s.acceleration_structure_size, Memory::Device)?;
+            let scratch = core.buffer(
+                &format!("{name} (scratch)"),
+                s.build_scratch_size + core.scratch_align,
+                Memory::Device,
+            )?;
+            let handle = core
+                .accel
+                .create_acceleration_structure(
+                    &vk::AccelerationStructureCreateInfoKHR::default()
+                        .buffer(store.buf)
+                        .size(s.acceleration_structure_size)
+                        .ty(kind.ty()),
+                    None,
+                )
+                .map_err(|r| core.error(&format!("make the ray structure '{name}'"), r))?;
+            let addr = core.accel.get_acceleration_structure_device_address(
+                &vk::AccelerationStructureDeviceAddressInfoKHR::default()
+                    .acceleration_structure(handle),
+            );
+            Ok(Accel(Arc::new(AccelInner {
+                core: core.clone(),
+                name: name.into(),
+                kind,
+                handle,
+                addr,
+                bytes: store.size + scratch.size,
+                _store: store,
+                scratch,
+                touched: Mutex::default(),
+            })))
+        }
+    }
+}
+
+impl Accel {
+    pub fn name(&self) -> &str {
+        &self.0.name
+    }
+    /// What an [`Instance`] points to.
+    pub fn address(&self) -> u64 {
+        self.0.addr
+    }
+    /// Memory on the card, with the room needed while building.
+    pub fn bytes(&self) -> u64 {
+        self.0.bytes
+    }
+    /// The most instances it can hold; 0 for a mesh.
+    pub fn capacity(&self) -> u32 {
+        if let Kind::Instances { most, .. } = &self.0.kind {
+            *most
+        } else {
+            0
+        }
+    }
+    /// Has it been built yet?
+    pub fn is_filled(&self) -> bool {
+        crate::device::lock(&self.0.touched).filled
+    }
+}
+
+impl Drop for AccelInner {
+    fn drop(&mut self) {
+        unsafe {
+            self.core
+                .accel
+                .destroy_acceleration_structure(self.handle, None)
+        };
+    }
+}

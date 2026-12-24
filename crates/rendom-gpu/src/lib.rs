@@ -1,1 +1,34 @@
 //! Vulkan device, memory, submission, acceleration structures and GPU timing.
+//!
+//! This crate knows buffers, images, ray structures, kernels and lists of commands. It knows nothing of scenes. A
+//! renderer normally declares passes with `rendom-graph` and only makes its lasting things here:
+//!
+//! ```no_run
+//! use rendom_gpu::*;
+//! use rendom_shader::{Compiler, ShaderSource};
+//! let gpu = Device::new(DeviceOptions::default())?;                  // one per process
+//! let kernel = gpu.kernel(&Compiler::new().compile(&ShaderSource::file("trace.slang"))?)?;
+//! let shape = gpu.unit_box()?;                                       // the shape of all pieces
+//! let scene = gpu.scene_accel("pieces", 100_000, &[shape.clone()])?; // room for them, built in the frame
+//! let table = gpu.upload("table", &[1.0f32, 2.0])?;
+//! # Ok::<(), Error>(())
+//! ```
+//!
+//! - **Barriers** come from what each command touches ([`Commands`]); nobody writes one.
+//! - **Lifetime.** Handles are cheap clones. A thing goes when its last handle and the last submission using it are
+//!   gone. Nothing on the card outlives the [`Device`].
+//! - **Failure.** Every call returns [`Error`] with code, message and next step. After a lost device every further
+//!   call fails with `GPU_DEVICE_LOST`; drop everything and open a new device. Waiting never lasts for ever.
+//! - **Settings.** `RENDOM_VALIDATION=1` turns the validation layer on; [`Device::check`] then fails if it complained.
+mod accel;
+mod commands;
+mod device;
+mod kernel;
+mod memory;
+
+pub use accel::{Accel, Instance, Mesh};
+pub use commands::{Binding, Commands, Filter, Submission};
+pub use device::{Device, DeviceInfo, DeviceOptions, Fault, Speed};
+pub use kernel::Kernel;
+pub use memory::{Buffer, Format, Image, ImageDesc, Memory};
+pub use rendom_shader::{Error, Place, Result};
