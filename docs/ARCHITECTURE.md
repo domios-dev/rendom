@@ -1,6 +1,6 @@
 # Architecture of RENDOM
 
-How the crates divide the work and talk to each other. Read it as a whole before you write in any crate. Sizes are in `docs/SCALE.md`, commands in `docs/AGENT_WORKFLOW.md`, times in `docs/measurements.md`.
+How the crates divide the work and talk to each other. Read it as a whole before you write in any crate.
 
 **What counts.** The types in the code; this text explains them. `rendom-core`, `tests/fixtures/` and this file change only through Lovelace, because everybody builds on them. If a border does not fit your work, send Lovelace a proposal; do not repair it silently.
 
@@ -45,7 +45,7 @@ rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-layout re
 | `layout` * | relations, solver, size classes, check, probe, camera by intent | the plain types | text to `Scene` | `size.` `place.` `block.` `scale.` `camera.` `probe.` |
 | `clock` | `clock.json`; hands out `FilmTime` | the type `Tick` | `Clock` | `clock.` |
 | `store` | revisions, undo, dry run, variants on plain JSON | what the JSON means | `SceneStore` | `scene.` `store.` `variant.` |
-| `sheet` | contact sheets, scale sheet, comparison, `clip.json` | drawing the frames | its own | `sheet.` `compare.` |
+| `sheet` | contact sheets, scale sheet, comparison, `clip.json` | drawing the frames | functions | `sheet.` `compare.` |
 | `cli` | words to calls, answers to JSON | any calculation | program `rendom` | `cli.` |
 
 \* Not there yet; its worker creates it. The others are in section 9.
@@ -84,7 +84,7 @@ rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-layout re
 
 **4. State at a time.** `state_at(&Scene, &Strikes, Tick) -> FrameState`: camera, the world box of every named object, and the values of all tracks. Pure, no card. A solid object is followed in flight. A thing of many pieces has the box it is built up to, at every moment.
 
-**5. Quality** (`rendom-render`) has five fields: `size`, `samples`, `half_size` (names of passes), `denoise`, `file`. It is given to the renderer beside the scene. Preview and final are one path; nothing may ask which one is drawn. Proof: `git grep -nE '"(draft|final)"' -- 'crates/*/src'` finds only `quality.rs`. The sample counts there are first values for the tower proof to set.
+**5. Quality** (`rendom-render`) has five fields: `size`, `samples`, `half_size` (names of passes), `denoise`, `file`. Preview and final are one path; nothing may ask which one is drawn. Proof: `git grep -nE '"(draft|final)"' -- 'crates/*/src'` finds only `quality.rs`. The sample counts there are first values for the tower proof to set.
 
 ## 4. Pieces, points and their attributes
 
@@ -244,15 +244,16 @@ As they are on main; details in their own documentation.
 | Crate | What you call | Not there yet |
 |---|---|---|
 | `rendom-gpu` | `Device` (one per process), `Kernel`, `Buffer`, `Image`, `Accel`, `Instance` (64 bytes), `unit_box`, `scene_accel` | codes in the new form (now `GPU_DEVICE_LOST`) |
-| `rendom-graph` | `Graph`: `pass(...).read().write().update().constants().threads()`, `build_scene`, `read_back`; `Runner`: `start`, `finish`; `Finished` with pixels and `Report` (time per pass) | the same |
-| `rendom-shader` | `Compiler::compile(&ShaderSource)`, `Error` with file, line, column; cache on disk | the same; compiling on another thread with the old kernel kept |
+| `rendom-graph` | `Graph`: `pass(...).read().write().update().constants().threads()`, `build_scene`, `read_back`; `Runner`: `start`, `finish`; `Finished` with pixels and `Report` (time per pass); `Kernels::reload` between frames, keeps the last good version | the same; compiling on another thread |
+| `rendom-shader` | `Compiler::compile(&ShaderSource)`, `Error` with file, line, column; cache on disk; `Watched` | the same |
 | `rendom-image` | `Image`, `Layer`, `Frame`, `FrameMetadata` (tick, frame rate as fraction) | - |
 | `rendom-output` | `FrameWriter::submit(FrameWriteJob)`, `write_png`, `write_exr`, `VideoEncoder` | - |
 | `rendom-check` | functions on images and folders, each gives a `CheckResult`; strikes come in as a list of ticks | more checks for damaged regions |
 | `rendom-jobs` | in its lane: `JobQueue::open(folder, JobSpec)`, `run`, `progress`; `FrameSpec` with number and identity; `JobMode` full or gentle | not on main; tickets: several frames under way in a process, each done only after its file is written; asking the caller whether a recorded result is still there |
 | `rendom-store` | `SceneStore`: revisions, dry run, undo, variants; `SceneHook` for a check before writing | - |
 | `rendom-clock` | `Clock`: lines, words, strikes, retakes, SRT; gives `FilmTime` | - |
-| `rendom-sheet`, `rendom-shading` | empty | all |
+| `rendom-sheet` | `build_contact_sheet`, `build_strike_sheet`, `build_scale_sheet`, `build_variant_sheet`, `compare_images`, `ClipMetadata` | - |
+| `rendom-shading` | empty | all |
 
 ## 10. Who writes which file
 
@@ -284,29 +285,29 @@ sheets: crates/rendom-sheet/**
 
 - The **fixture** `tests/fixtures/first/` is shared and read only: `scene.json`, `time.json`, `field.slang`, `grey_stone.slang`. A plane, a ball as field, a resting and a flying box, a wall of four pieces, a cut.
 - `Scene`, `state_at` and the operator types are contracts, too. Their owner may add to them, but tells Lovelace before changing what is there.
-- Crates never print. The CLI alone writes JSON to standard output.
+- Only the CLI prints.
 - Library crates offer functions; commands for them are written in `commands/`, one file per noun.
 - `rendom-cli/Cargo.toml` already names every crate that exists. Another library for `commands/`: ask Lovelace.
 
 ### Corrections the tasks need
 
-**First frame (AE-22).** The commands need a time file: `--time tests/fixtures/first/time.json`. Frame 0 shows the box still waiting; use frame 20 (in flight) and 24 (landed). Compare memory through `rendom_shader::Layout`; a comparison of the texts exists. Parts of a frame are core, motion, scene, shader, gpu, graph, render, image, output, check, cli; not cache and jobs. The simple passes of section 7 live in `rendom-render/slang/`: rays, hits and looks in separate shaders from the start. Leave `src/points.rs` as an empty slot. Create the module `names`.
+**First frame (AE-22).** The commands need a time file: `--time tests/fixtures/first/time.json`. Frame 0 shows the box still waiting; use frame 20 (in flight) and 24 (landed). Compare memory through `rendom_shader::Layout`. Parts of a frame are core, motion, scene, shader, gpu, graph, render, image, output, check, cli; not cache and jobs. The simple passes of section 7 live in `rendom-render/slang/`: rays, hits and looks in separate shaders from the start. Leave `src/points.rs` as an empty slot. Create `names`.
 
 **Motion (AE-12).** Test command with `--features gpu`. The draft's arc and turn are now `lift` and `spin`. New: `landed_rows` must stay right for every motion, also for a fall after the landing. Arrival times are relative to a strike. The own film folder of the fixture is `films/motion/`. Copy to points writes a table before the film.
 
 **Geometry (AE-5).** Add: the second structure for landed pieces; the plane as a third kind of thing; bevels stay inside the box. "Time samples" are the samples of section 8. The mover of the fixtures is `pieces_at`. Rays and hits are buffers between passes; a second pass answers shadow rays.
 
-**Look (AE-6).** One crate, `rendom-look`, instead of light and post. It never traces: it writes rays and reads hits. Each look of a film is a pass. Stills cannot come through the CLI, which is written at the same time: use an example of the crate. It reads `looks` of the scene and owns the list of random dimensions from 4 on. Denoising is one switch in `Quality`.
+**Look (AE-6).** One crate, `rendom-look`, instead of light and post. It never traces: it writes rays and reads hits. Each look of a film is a pass. Stills come from an example of the crate, because the CLI is written at the same time. It reads `looks` of the scene and owns the list of random dimensions from 4 on. Denoising is one switch in `Quality`.
 
 **Film (AE-7).** Revisions are gone from here; they are in `rendom-store`. `rendom scene validate` does not exist: use `Scene::read` in a test. From the layout tables: sort stones by arrival; write `arrive` as ticks before `tower.hit` (frame 96); one object for each of the three materials, together in the group `tower`; spin and lift as columns; panes as pieces with a track `window_light`; the core as a distance field that rises. The tables themselves belong to the layout designer. Strikes for the checks are a plain list of ticks.
 
-**Operations (AE-8).** Files `src/commands/` and tests only; `main.rs` calls them already. Every scene change makes all frames of a film outdated, not only some. Finish a frame's ticket after its file is written.
+**Operations (AE-8).** Files `src/commands/` and tests only; `main.rs` calls them already. Every scene change makes all frames outdated. Finish a frame's ticket after its file is written.
 
 **Layout (AE-24).** `Group` with `scale`, and the plain `Object`, exist in `rendom-scene`; own only relations and wishes. The result must have a `looks` entry for each `look`; the example in section 3 has none, so give defaults. `clock` in the example's text is not a key of the plain scene. A thing of many pieces has its built-up box at any time, so `place.floating` needs no knowledge of flights.
 
 **Clock and revisions (AE-23).** On main and fitting; no correction.
 
-**Sheets (AE-25).** The id layer holds numbers; take a list of name and `ObjectId` for the names. Object is the first channel, piece the second. The size of the picture is `Quality::size`.
+**Sheets (AE-25).** On main. Names for the id layer come from the scene: name and `ObjectId`; object is the first channel, piece the second.
 
 **Later tasks.** *Agent commands (AE-26)*: relations become places in the CLI, by a call to `rendom-layout` before `rendom-scene`; no change in the scene crate. "Exactly the frames that change" is not possible with one identity over all strikes; ask for "all frames", or for a finer identity as a task. *Dust (AE-13)*: `rendom-dust` and `rendom-render/src/points.rs`. *Operators (AE-14)*: scatter and fracture run before the film. *Simulation (AE-15)*: also writes the cache's writer. *Shading (AE-20)*: its input is `pattern_point + pattern_offset`.
 
@@ -347,8 +348,9 @@ Which of the owner's five needs (`docs/BRIEF.md`) is served by what:
 All allow commercial use. What these libraries bring along is under MIT, Apache-2.0, BSD, ISC, Zlib, 0BSD, Unlicense or Unicode-3.0 (`cargo tree --workspace --format "{p} {l}"`).
 
 - MIT or Apache-2.0: serde, serde_json, sha2, ash, cc, half, thiserror, png, crossbeam-channel, tempfile
-- Zlib, Apache-2.0 or MIT: bytemuck
+- Zlib, Apache-2.0 or MIT: bytemuck, fontdue
 - BSD-3-Clause: exr
+- The licence of the DejaVu fonts, beside them in `rendom-sheet/assets/fonts`
 - Apache-2.0 with LLVM exception: Slang 2026.24.2, a tool outside the repository
 
 Foreign code: the mixing step of the random numbers follows the finalizer of MurmurHash3 (aappleby/smhasher, public domain), noted in both files.
