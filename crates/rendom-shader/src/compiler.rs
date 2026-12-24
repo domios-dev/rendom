@@ -1,0 +1,445 @@
+use crate::cache::{self, Version};
+use crate::slang::{self, Input};
+use crate::{Diagnostic, Error, Layout, Place, Result, default_cache_dir};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Where the engine's own shader files seem to lie. No such folder exists on disk.
+const LIBRARY: &str = "<rendom>";
+
+/// How much work Slang puts into the SPIR-V. The driver optimises again in any case.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Optimize {
+    None,
+    #[default]
+    Default,
+    High,
+}
+
+/// One compute shader to be compiled: a file or a generated text, an entry point, and settings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShaderSource {
+    path: String,
+    text: Option<Arc<str>>,
+    entry: String,
+    defines: Vec<(String, String)>,
+    dirs: Vec<String>,
+    files: BTreeMap<String, Arc<str>>,
+    optimize: Optimize,
+    debug: bool,
+}
+
+impl ShaderSource {
+    /// A shader on disk. Errors name the file by its full path.
+    pub fn file(path: impl AsRef<Path>) -> Self {
+        Self::make(full(path.as_ref()), None)
+    }
+
+    /// A shader made by a program. `name` is what errors call it. To make an error point at the line of the author
+    /// instead, write `#line 12 "C:/film/look.slang"` before each part that came from a file ([`line_mark`] does it).
+    pub fn text(name: &str, text: impl Into<Arc<str>>) -> Self {
+        Self::make(clean(name), Some(text.into()))
+    }
+
+    fn make(path: String, text: Option<Arc<str>>) -> Self {
+        ShaderSource {
+            path,
+            text,
+            entry: "main".into(),
+            defines: vec![],
+            dirs: vec![],
+            files: BTreeMap::new(),
+            optimize: Optimize::Default,
+            debug: false,
+        }
+    }
+
+    /// The function to run; `main` when not given.
+    pub fn entry(mut self, name: &str) -> Self {
+        self.entry = name.into();
+        self
+    }
+
+    pub fn define(mut self, name: &str, value: impl ToString) -> Self {
+        self.defines.push((name.into(), value.to_string()));
+        self
+    }
+
+    /// Another folder for `#include` and `import`, after the folder of the file itself.
+    pub fn include_dir(mut self, dir: impl AsRef<Path>) -> Self {
+        self.dirs.push(full(dir.as_ref()));
+        self
+    }
+
+    /// A generated file that `#include "name"` finds before it looks on disk.
+    pub fn with_file(mut self, name: &str, text: impl Into<Arc<str>>) -> Self {
+        self.files.insert(clean(name), text.into());
+        self
+    }
+
+    pub fn optimize(mut self, o: Optimize) -> Self {
+        self.optimize = o;
+        self
+    }
+
+    /// Keep names and lines in the SPIR-V, for tools such as Nsight or RenderDoc.
+    pub fn debug(mut self, on: bool) -> Self {
+        self.debug = on;
+        self
+    }
+
+    /// File name and entry point, for people.
+    pub fn name(&self) -> String {
+        format!(
+            "{}:{}",
+            self.path.rsplit('/').next().unwrap_or(&self.path),
+            self.entry
+        )
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+}
+
+/// `#line` for generated code: the next line of the text is line `line` of `file`.
+pub fn line_mark(line: u32, file: &str) -> String {
+    format!("#line {line} \"{}\"\n", file.replace('\\', "/"))
+}
+
+/// A compiled shader, ready to be made into a kernel by `rendom-gpu`.
+#[derive(Clone, Debug)]
+pub struct Shader {
+    pub name: String,
+    pub spirv: Arc<[u32]>,
+    pub layout: Layout,
+    /// SHA-256 of the SPIR-V.
+    pub hash: String,
+    /// Every file on disk it was made of.
+    pub files: Vec<PathBuf>,
+    pub warnings: Vec<Diagnostic>,
+    pub from_cache: bool,
+    pub time: Duration,
+    /// Files and hashes, the ones looked for in vain included.
+    pub(crate) seen: Vec<(String, Option<String>)>,
+}
+
+/// Compiles Slang to SPIR-V, with a cache on disk.
+#[derive(Clone, Debug)]
+pub struct Compiler {
+    cache: Option<PathBuf>,
+    dirs: Vec<String>,
+    library: BTreeMap<String, Arc<str>>,
+}
+
+impl Default for Compiler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Compiler {
+    /// With the cache in the default folder.
+    pub fn new() -> Self {
+        let c = Compiler {
+            cache: Some(default_cache_dir().join("shaders")),
+            dirs: vec![],
+            library: BTreeMap::new(),
+        };
+        c.library(
+            "rendom/accel.slang",
+            include_str!("../slang/rendom/accel.slang"),
+        )
+    }
+
+    /// Another folder for the cache, or none at all.
+    pub fn cache_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.cache = dir;
+        self
+    }
+
+    /// A folder all shaders may include from.
+    pub fn include_dir(mut self, dir: impl AsRef<Path>) -> Self {
+        self.dirs.push(full(dir.as_ref()));
+        self
+    }
+
+    /// A shader file that is part of the program: `#include "rendom/accel.slang"`.
+    pub fn library(mut self, name: &str, text: &str) -> Self {
+        self.library
+            .insert(format!("{LIBRARY}/{name}"), text.into());
+        self
+    }
+
+    fn load(&self, s: &ShaderSource, path: &str) -> Option<Arc<[u8]>> {
+        let bytes = |t: &Arc<str>| Arc::from(t.as_bytes());
+        if let Some(t) = self.library.get(path) {
+            return Some(bytes(t));
+        }
+        // generated files are found by their name in every folder that is searched
+        let folder = s.path.rsplit_once('/').map(|(d, _)| d);
+        for d in folder
+            .into_iter()
+            .chain(s.dirs.iter().chain(&self.dirs).map(|d| d.as_str()))
+        {
+            if let Some(t) = path
+                .strip_prefix(d)
+                .and_then(|p| s.files.get(p.trim_start_matches('/')))
+            {
+                return Some(bytes(t));
+            }
+        }
+        if let Some(t) = s.files.get(path) {
+            return Some(bytes(t));
+        }
+        std::fs::read(path).ok().map(Arc::from)
+    }
+
+    fn request(&self, s: &ShaderSource) -> String {
+        let dirs = s
+            .dirs
+            .iter()
+            .chain(&self.dirs)
+            .flat_map(|d| [&b"dir"[..], d.as_bytes()]);
+        let defines = s
+            .defines
+            .iter()
+            .flat_map(|(n, v)| [&b"define"[..], n.as_bytes(), v.as_bytes()]);
+        let options = [s.optimize as u8, s.debug as u8];
+        cache::hash(
+            [
+                &b"rendom shader 1"[..],
+                slang::RELEASE.as_bytes(),
+                s.path.as_bytes(),
+                s.entry.as_bytes(),
+                &options,
+            ]
+            .into_iter()
+            .chain(dirs)
+            .chain(defines),
+        )
+    }
+
+    /// Compiles, or takes the result from the cache.
+    pub fn compile(&self, s: &ShaderSource) -> Result<Shader> {
+        let start = Instant::now();
+        let mut known: HashMap<String, Option<Arc<[u8]>>> = HashMap::new();
+        let mut read = |path: &str| -> Option<Arc<[u8]>> {
+            let path = clean(path);
+            if path == s.path
+                && let Some(t) = &s.text
+            {
+                return Some(Arc::from(t.as_bytes()));
+            }
+            known
+                .entry(path.clone())
+                .or_insert_with(|| self.load(s, &path))
+                .clone()
+        };
+        let digest = |b: Arc<[u8]>| cache::hash([&b[..]]);
+        let files = |seen: &[(String, Option<String>)]| {
+            seen.iter()
+                .filter(|(p, h)| h.is_some() && Path::new(p).is_file())
+                .map(|(p, _)| p.into())
+                .collect()
+        };
+
+        let request = self.request(s);
+        if let Some(dir) = &self.cache
+            && let Some((v, spirv)) = cache::find(dir, &request, |p| read(p).map(digest))
+        {
+            return Ok(Shader {
+                name: s.name(),
+                spirv: spirv.into(),
+                layout: v.layout,
+                hash: v.spirv,
+                files: files(&v.files),
+                warnings: v.warnings,
+                from_cache: true,
+                time: start.elapsed(),
+                seen: v.files,
+            });
+        }
+
+        let main = read(&s.path).ok_or_else(|| {
+            Error::new(
+                "SHADER_FILE_MISSING",
+                format!("The shader file {} cannot be read", s.path),
+                "Check the path; relative paths start at the working directory of the process.",
+            )
+        })?;
+        let text = String::from_utf8_lossy(&main);
+        let mut seen: Vec<(String, Option<String>)> =
+            vec![(s.path.clone(), Some(digest(main.clone())))];
+        let mut dirs: Vec<String> = s.dirs.iter().chain(&self.dirs).cloned().collect();
+        dirs.push(LIBRARY.into());
+        let input = Input {
+            path: &s.path,
+            text: &text,
+            entry: &s.entry,
+            dirs: &dirs,
+            defines: &s.defines,
+            optimize: match s.optimize {
+                Optimize::None => 0,
+                Optimize::Default => 1,
+                Optimize::High => 2,
+            },
+            debug: if s.debug { 2 } else { 0 },
+        };
+        let (ok, out) = slang::compile(&input, &mut |path| {
+            let bytes = read(path);
+            let path = clean(path);
+            if !seen.iter().any(|(p, _)| *p == path) {
+                seen.push((path, bytes.clone().map(digest)));
+            }
+            bytes
+        })?;
+        let diagnostics = diagnostics(&out.diagnostics);
+        if !ok {
+            return Err(failure(s, &out.failure, &out.diagnostics, diagnostics));
+        }
+        let layout = Layout::read(&out.reflection, &s.entry, &s.path)?;
+        let bytes: Vec<u8> = out.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+        // Slang remarks that ray queries raise the profile; nobody can do anything about it
+        let mut warnings: Vec<_> = diagnostics
+            .into_iter()
+            .filter(|d| d.code != "E41012")
+            .collect();
+        let mut version = Version {
+            files: seen,
+            spirv: cache::hash([&bytes[..]]),
+            layout,
+            warnings: warnings.clone(),
+        };
+        if let Some(dir) = &self.cache
+            && let Err(e) = cache::store(dir, &request, &version, &bytes)
+        {
+            warnings.push(Diagnostic {
+                code: "CACHE".into(),
+                severity: "warning".into(),
+                message: format!(
+                    "The compiled shader could not be kept in {}: {e}",
+                    dir.display()
+                ),
+                place: None,
+            });
+        }
+        version.warnings = warnings;
+        Ok(Shader {
+            name: s.name(),
+            spirv: out.spirv.into(),
+            layout: version.layout,
+            hash: version.spirv,
+            files: files(&version.files),
+            warnings: version.warnings,
+            from_cache: false,
+            time: start.elapsed(),
+            seen: version.files,
+        })
+    }
+
+    /// Would a compile now see other text than the one `shader` was made of?
+    pub fn is_stale(&self, s: &ShaderSource, shader: &Shader) -> bool {
+        self.differs(s, &shader.seen)
+    }
+
+    fn differs(&self, s: &ShaderSource, seen: &[(String, Option<String>)]) -> bool {
+        seen.iter().any(|(p, h)| {
+            !(s.text.is_some() && *p == s.path)
+                && self.load(s, p).map(|b| cache::hash([&b[..]])) != *h
+        })
+    }
+}
+
+/// Slang's lines for programs: code, severity, file, line, column, end line, end column, text; parted by tabs.
+fn diagnostics(text: &str) -> Vec<Diagnostic> {
+    let mut all: Vec<Diagnostic> = vec![];
+    for l in text.lines() {
+        let f: Vec<&str> = l.splitn(8, '\t').collect();
+        let [code, severity, file, line, column, _, _, message] = f[..] else {
+            continue;
+        };
+        let place = (!file.is_empty()).then(|| Place {
+            file: clean(file),
+            line: line.parse().unwrap_or(0),
+            column: column.parse().unwrap_or(0),
+        });
+        if severity == "span" {
+            // more about the remark before: the exact name, the expected type
+            if let Some(d) = all.last_mut()
+                && !message.is_empty()
+                && !d.message.contains(message)
+            {
+                d.message = format!("{}: {}", d.message, message);
+            }
+            continue;
+        }
+        let severity = if severity.contains("error") {
+            "error"
+        } else {
+            severity
+        };
+        all.push(Diagnostic {
+            code: code.into(),
+            severity: severity.into(),
+            message: message.into(),
+            place,
+        });
+    }
+    all
+}
+
+fn failure(s: &ShaderSource, step: &str, raw: &str, diagnostics: Vec<Diagnostic>) -> Error {
+    let errors: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| d.severity == "error")
+        .collect();
+    let first = errors
+        .iter()
+        .find(|d| d.place.as_ref().is_some_and(|p| p.line > 0))
+        .or(errors.first());
+    let (message, place) = match first {
+        Some(d) => (format!("{} ({})", d.message, d.code), d.place.clone()),
+        None => (
+            format!("Slang could not {step} of {}: {}", s.path, raw.trim()),
+            None,
+        ),
+    };
+    let next_step = match &place {
+        Some(p) => format!("Correct line {} of {} and save it.", p.line, p.file),
+        None if step == "find the entry point" => format!(
+            "Write [shader(\"compute\")] [numthreads(8, 8, 1)] void {}(...) in {}.",
+            s.entry, s.path
+        ),
+        None => "Read the message; it is all the compiler said.".into(),
+    };
+    Error {
+        code: "SHADER_COMPILE",
+        message,
+        next_step,
+        place,
+        diagnostics,
+    }
+}
+
+fn full(p: &Path) -> String {
+    clean(&std::path::absolute(p).unwrap_or(p.into()).to_string_lossy())
+}
+
+/// Forward slashes, without `.` and `..`.
+fn clean(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    let mut out: Vec<&str> = vec![];
+    for part in path.split('/') {
+        match part {
+            "." => {}
+            ".." if out.last().is_some_and(|l| !l.is_empty() && *l != "..") => {
+                out.pop();
+            }
+            p => out.push(p),
+        }
+    }
+    out.join("/")
+}
