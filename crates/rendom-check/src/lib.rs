@@ -8,6 +8,7 @@ mod detail;
 mod integrity;
 mod preview_final;
 mod reference;
+mod region;
 mod report;
 mod stats;
 
@@ -22,6 +23,10 @@ pub use integrity::{
 };
 pub use preview_final::{PreviewFinalConfig, PreviewFinalMetrics, check_preview_vs_final};
 pub use reference::{ReferenceDiffConfig, ReferenceDiffMetrics, check_reference_diff};
+pub use region::{
+    BlockGridFrame, RegionBox, RegionGlitchConfig, RegionGlitchMetrics, RegionGlitchRecord,
+    check_region_glitches, check_region_glitches_from_grids, extract_block_grid,
+};
 pub use report::{CheckFinding, CheckResult, Verdict};
 pub use stats::{
     FrameStats, FrameStatsConfig, FrameStatsLimits, check_frame_stats, compute_frame_stats,
