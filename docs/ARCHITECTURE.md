@@ -284,7 +284,7 @@ As they are on main.
 `rendom-core/tests/borders.rs` checks that no file has two owners.
 
 ```text files
-first-frame: crates/rendom-render/** crates/rendom-cli/Cargo.toml crates/rendom-cli/src/main.rs crates/rendom-cli/src/still.rs crates/rendom-cli/tests/still.rs
+first-frame: crates/rendom-render/** crates/rendom-cli/Cargo.toml crates/rendom-cli/src/still.rs crates/rendom-cli/tests/still.rs
 motion: crates/rendom-motion/** films/motion/**
 geometry: crates/rendom-geometry/**
 look: crates/rendom-look/**
@@ -293,6 +293,7 @@ operations: crates/rendom-cli/src/commands/** crates/rendom-cli/tests/commands/*
 layout: crates/rendom-layout/**
 clock-and-revisions: crates/rendom-clock/** crates/rendom-store/**
 sheets: crates/rendom-sheet/**
+guide: crates/rendom-cli/src/main.rs crates/rendom-cli/src/table.rs crates/rendom-cli/src/guide.rs crates/rendom-cli/src/guide/** crates/rendom-cli/tests/guide.rs docs/guide/**
 ```
 
 | Worker | Test command | Start from |
@@ -306,6 +307,7 @@ sheets: crates/rendom-sheet/**
 | layout | `cargo test -p rendom-layout` | `Scene`, `FrameState`, `Camera::screen` |
 | clock and revisions | `cargo test -p rendom-store -p rendom-clock` | `FilmTime`, `When`, `Error` |
 | sheets | `cargo test -p rendom-sheet` | `Image`, layer `ids` |
+| guide | `cargo test -p rendom-cli --test guide` | `rendom frame`, `Envelope`; its first commit, the table of commands, also changes `commands/mod.rs` |
 
 - The **fixture** `tests/fixtures/first/` is shared and read only: `scene.json`, `time.json`, `field.slang`, `grey_stone.slang`. A plane, a ball as field, a resting and a flying box, a wall of four pieces, a cut.
 - `Scene`, `state_at` and the operator types are contracts, too. Their owner may add to them, but tells Lovelace before changing what is there.
