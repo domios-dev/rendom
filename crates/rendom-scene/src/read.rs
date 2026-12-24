@@ -1,8 +1,8 @@
 //! Reading scene and external table JSON files with line-accurate error locations.
 
 use crate::check::{check_located, path_fault};
-use crate::scene::{Scene, TABLE_SCHEMA, TableFile};
-use rendom_core::{Digest, Error, Failure};
+use crate::scene::{Build, Scene, TABLE_SCHEMA, TableFile};
+use rendom_core::{Digest, Error, Failure, Table};
 use serde_json::error::Category;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -62,10 +62,15 @@ pub(crate) fn read_table_file(file: &str, text: &str) -> Result<TableFile, Error
         )
         .at(file, error.line() as u32)
     })?;
+    let schema_bad = table.schema != TABLE_SCHEMA;
+    let maker_bad = table.maker.script.trim().is_empty();
+    if !schema_bad && !maker_bad {
+        return Ok(table);
+    }
     let lines = scan_json_lines(text);
     let line_of = |path: &str| lines.get(path).copied().unwrap_or(1);
     let mut errors = Vec::new();
-    if table.schema != TABLE_SCHEMA {
+    if schema_bad {
         errors.push(
             refused(
                 "table.schema",
@@ -78,7 +83,7 @@ pub(crate) fn read_table_file(file: &str, text: &str) -> Result<TableFile, Error
             .at(file, line_of("/schema")),
         );
     }
-    if table.maker.script.trim().is_empty() {
+    if maker_bad {
         errors.push(
             refused(
                 "table.maker",
@@ -110,6 +115,7 @@ pub(crate) fn load_scene(
 
     let mut pre_errors = check_raw_value(file, &value, &lines);
     let mut table_sources: BTreeMap<usize, String> = BTreeMap::new();
+    let mut external_tables: BTreeMap<usize, Table> = BTreeMap::new();
     let mut resolved_any = false;
 
     if let Some(objects) = value.get_mut("objects").and_then(|v| v.as_array_mut()) {
@@ -273,15 +279,11 @@ pub(crate) fn load_scene(
                             pre_errors.extend(err.more);
                         }
                         Ok(tf) => {
-                            let cols = serde_json::to_value(&tf.columns).map_err(|e| {
-                                refused(
-                                    "table.invalid_value",
-                                    e.to_string(),
-                                    "regenerate the table file",
-                                )
-                                .at(&rel, 1)
-                            })?;
-                            build.insert("table".to_owned(), cols);
+                            build.insert(
+                                "table".to_owned(),
+                                serde_json::Value::Object(serde_json::Map::new()),
+                            );
+                            external_tables.insert(i, tf.columns);
                             table_sources.insert(i, rel);
                             resolved_any = true;
                         }
@@ -295,7 +297,7 @@ pub(crate) fn load_scene(
         return Err(error);
     }
 
-    let scene: Scene = if resolved_any {
+    let mut scene: Scene = if resolved_any {
         serde_json::from_value(value).map_err(|error| {
             let message = error.to_string();
             let code = match error.classify() {
@@ -326,6 +328,16 @@ pub(crate) fn load_scene(
             .at(file, error.line() as u32)
         })?
     };
+    for (i, table) in external_tables {
+        if let Some(obj) = scene.objects.get_mut(i) {
+            match &mut obj.build {
+                Build::Pieces { table: slot, .. } | Build::Points { table: slot, .. } => {
+                    *slot = table;
+                }
+                _ => {}
+            }
+        }
+    }
     let errors = check_located(&scene, Some((file, &lines)), &table_sources, folder);
     Error::all(errors).map_or(Ok(scene), Err)
 }
@@ -807,7 +819,7 @@ pub(crate) fn scan_json_lines(text: &str) -> BTreeMap<String, u32> {
                         }
                         let child = format!("{path}/{key}");
                         self.out.entry(child.clone()).or_insert(key_line);
-                        if (key == "table" || key == "columns") && depth >= 1 {
+                        if key == "columns" || (key == "table" && depth >= 1) {
                             self.skip_value();
                         } else {
                             self.scan(&child, depth + 1);
