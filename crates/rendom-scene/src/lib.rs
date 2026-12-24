@@ -7,6 +7,7 @@ mod check;
 mod read;
 pub mod scene;
 pub mod state;
+pub mod table_bin;
 mod transform;
 
 pub use scene::{
@@ -14,3 +15,7 @@ pub use scene::{
     TableFile, TableMaker, Track, TrackKey,
 };
 pub use state::{FrameState, ObjectState, WorldBox, event_ticks, state_at};
+pub use table_bin::{
+    TABLE_ALIGN, TABLE_BIN_SCHEMA, TABLE_EXT, TABLE_HEADER_START, TABLE_MAGIC, TableColumnInfo,
+    TableHeader,
+};

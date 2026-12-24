@@ -105,10 +105,25 @@ pub(crate) fn read_table_file(file: &str, text: &str) -> Result<TableFile, Error
     Error::all(errors).map_or(Ok(table), Err)
 }
 
+pub(crate) fn read_table_bytes(file: &str, bytes: &[u8]) -> Result<TableFile, Error> {
+    if crate::table_bin::is_rtab(file, bytes) {
+        return crate::table_bin::decode_rtab(file, bytes);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        refused(
+            "table.damaged",
+            format!("table file \"{file}\" is neither a valid .rtab file nor UTF-8 JSON"),
+            "regenerate the table file or convert it again with `rendom table convert`",
+        )
+        .at(file, 1)
+    })?;
+    read_table_file(file, text)
+}
+
 pub(crate) fn load_scene(
     file: &str,
     text: &str,
-    mut read_file: Option<&mut dyn FnMut(&str) -> Result<String, String>>,
+    mut read_file: Option<&mut dyn FnMut(&str) -> Result<Vec<u8>, String>>,
     folder: Option<&Path>,
 ) -> Result<Scene, Error> {
     let text = without_mark(text);
@@ -258,9 +273,9 @@ pub(crate) fn load_scene(
                         .at(file, line),
                     );
                 }
-                Ok(table_text) => {
+                Ok(table_bytes) => {
                     if let Some(expected) = expected_digest {
-                        let actual = Digest::of(table_text.as_bytes());
+                        let actual = Digest::of(&table_bytes);
                         if actual != expected {
                             pre_errors.push(
                                 refused(
@@ -277,7 +292,7 @@ pub(crate) fn load_scene(
                             continue;
                         }
                     }
-                    match TableFile::read(&rel, &table_text) {
+                    match TableFile::read_bytes(&rel, &table_bytes) {
                         Err(err) => {
                             pre_errors.push(Error {
                                 more: Vec::new(),
