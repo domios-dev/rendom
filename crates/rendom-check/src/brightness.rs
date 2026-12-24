@@ -98,17 +98,64 @@ pub fn check_brightness_jumps(
     allowed_event_ticks: &[i64],
     config: BrightnessJumpConfig,
 ) -> CheckResult<BrightnessJumpMetrics> {
-    if samples.len() < 2 {
+    if samples.is_empty() {
         return CheckResult {
             check: "brightness_jump".to_string(),
-            verdict: Verdict::Pass,
+            verdict: Verdict::Fail,
+            metrics: BrightnessJumpMetrics {
+                frames_checked: 0,
+                max_unallowed_delta: 0.0,
+                reported_jumps: Vec::new(),
+                suppressed_jumps: Vec::new(),
+            },
+            findings: vec![CheckFinding {
+                check: "brightness_jump".to_string(),
+                code: "check.empty_sequence".to_string(),
+                frame_index: None,
+                tick: None,
+                message: "no frames supplied for brightness jump check".to_string(),
+                next_step: "Pass at least one frame to check_brightness_jumps.".to_string(),
+                measured: Some(0.0),
+                limit: Some(1.0),
+            }],
+        };
+    }
+
+    let mut non_finite_findings = Vec::new();
+    for s in samples {
+        if !s.mean_brightness.is_finite() {
+            non_finite_findings.push(CheckFinding {
+                check: "brightness_jump".to_string(),
+                code: "check.frame_nan_or_inf".to_string(),
+                frame_index: Some(s.frame_index),
+                tick: Some(s.tick),
+                message: format!(
+                    "frame {} (tick {}) has non-finite mean brightness {}",
+                    s.frame_index, s.tick, s.mean_brightness
+                ),
+                next_step: "Inspect shader/raymarch math for NaN/Inf and re-render the frame.".to_string(),
+                measured: None,
+                limit: Some(0.0),
+            });
+        }
+    }
+
+    if samples.len() < 2 {
+        let verdict = if non_finite_findings.is_empty() {
+            Verdict::Pass
+        } else {
+            Verdict::Fail
+        };
+        return CheckResult {
+            check: "brightness_jump".to_string(),
+            verdict,
             metrics: BrightnessJumpMetrics {
                 frames_checked: samples.len(),
                 max_unallowed_delta: 0.0,
                 reported_jumps: Vec::new(),
                 suppressed_jumps: Vec::new(),
             },
-            findings: Vec::new(),
+            findings: non_finite_findings,
         };
     }
 
@@ -131,13 +178,16 @@ pub fn check_brightness_jumps(
 
     let mut reported_jumps = Vec::new();
     let mut suppressed_jumps = Vec::new();
-    let mut findings = Vec::new();
+    let mut findings = non_finite_findings;
     let mut max_unallowed_delta = 0.0f64;
 
     for k in 0..trans_count {
         let prev = samples[k];
         let curr = samples[k + 1];
         let delta = deltas[k];
+        if !delta.is_finite() {
+            continue;
+        }
         let matched = matched_events[k];
 
         let (limit, local_typical) = if config.adaptive {
@@ -145,7 +195,7 @@ pub fn check_brightness_jumps(
             let hi = (k + config.rolling_window_radius + 1).min(trans_count);
             let mut neigh: Vec<f64> = Vec::with_capacity(hi - lo);
             for j in lo..hi {
-                if j == k || matched_events[j].is_some() {
+                if j == k || matched_events[j].is_some() || !deltas[j].is_finite() {
                     continue;
                 }
                 neigh.push(deltas[j]);
@@ -229,15 +279,36 @@ pub fn check_images_brightness_jumps(
     config: BrightnessJumpConfig,
 ) -> Result<CheckResult<BrightnessJumpMetrics>, String> {
     let mut samples = Vec::with_capacity(frames.len());
+    let mut non_finite_findings = Vec::new();
     for &(frame_index, tick, img) in frames {
         let stats = compute_frame_stats(img, FrameStatsConfig::default())?;
+        if stats.nan_count > 0 || stats.inf_count > 0 {
+            non_finite_findings.push(CheckFinding {
+                check: "brightness_jump".to_string(),
+                code: "check.frame_nan_or_inf".to_string(),
+                frame_index: Some(frame_index),
+                tick: Some(tick),
+                message: format!(
+                    "frame {frame_index} (tick {tick}) contains non-finite values: {} NaN, {} Inf",
+                    stats.nan_count, stats.inf_count
+                ),
+                next_step: "Inspect shader/raymarch math for NaN/Inf and re-render the frame.".to_string(),
+                measured: Some((stats.nan_count + stats.inf_count) as f64),
+                limit: Some(0.0),
+            });
+        }
         samples.push(BrightnessSample {
             frame_index,
             tick,
             mean_brightness: stats.mean_brightness,
         });
     }
-    Ok(check_brightness_jumps(&samples, allowed_event_ticks, config))
+    let mut res = check_brightness_jumps(&samples, allowed_event_ticks, config);
+    if !non_finite_findings.is_empty() {
+        res.findings.extend(non_finite_findings);
+        res.verdict = Verdict::Fail;
+    }
+    Ok(res)
 }
 
 fn median_in_place(values: &mut [f64]) -> f64 {

@@ -62,9 +62,15 @@ where
             .map_err(|e| OutputError::from_io(e, parent, "create output directory"))?;
     }
 
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let mut open_opts = OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Share read/write but omit FILE_SHARE_DELETE so another process cannot unlink an open temp file.
+        open_opts.share_mode(1 | 2);
+    }
+    let mut file = open_opts
         .open(&tmp_path)
         .map_err(|e| OutputError::from_io(e, &tmp_path, "create temporary file"))?;
 
@@ -87,7 +93,7 @@ where
         return Err(err);
     }
 
-    if let Err(err) = fs::rename(&tmp_path, final_path) {
+    if let Err(err) = rendom_files::replace(&tmp_path, final_path) {
         let _ = fs::remove_file(&tmp_path);
         let mapped = OutputError::from_io(err, final_path, "atomic rename into final path");
         return Err(if matches!(
@@ -108,7 +114,110 @@ where
     Ok(())
 }
 
-/// Removes leftover `._tmp_rendom_*` temporary files in `dir` (for example after a hard crash).
+/// Parses the owning process ID from a temporary filename formatted as `._tmp_rendom_<pid>_<seq>_<name>`.
+fn temp_file_pid(file_name: &str) -> Option<u32> {
+    let rest = file_name.strip_prefix(TEMP_FILE_PREFIX)?;
+    let pid_str = rest.split('_').next()?;
+    pid_str.parse::<u32>().ok()
+}
+
+/// Returns `true` if the OS reports that `pid` is still alive (or inaccessible because it exists).
+fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        is_process_alive_windows(pid)
+    }
+    #[cfg(unix)]
+    {
+        is_process_alive_unix(pid)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        true
+    }
+}
+
+#[cfg(windows)]
+fn is_process_alive_windows(pid: u32) -> bool {
+    use std::ffi::c_void;
+
+    type Handle = *mut c_void;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const STILL_ACTIVE: u32 = 259;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> Handle;
+        fn GetExitCodeProcess(process: Handle, exit_code: *mut u32) -> i32;
+        fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
+        fn CloseHandle(object: Handle) -> i32;
+    }
+
+    let handle = unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if !handle.is_null() {
+        let wait = unsafe { WaitForSingleObject(handle, 0) };
+        let alive = if wait == WAIT_TIMEOUT {
+            true
+        } else if wait == 0 {
+            // WAIT_OBJECT_0: the process object is signaled, meaning the process has exited.
+            false
+        } else {
+            let mut exit_code: u32 = 0;
+            let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+            ok != 0 && exit_code == STILL_ACTIVE
+        };
+        unsafe { CloseHandle(handle) };
+        return alive;
+    }
+
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(ERROR_INVALID_PARAMETER) => false,
+        Some(ERROR_ACCESS_DENIED) => true,
+        _ => {
+            let qhandle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if !qhandle.is_null() {
+                let mut exit_code: u32 = 0;
+                let ok = unsafe { GetExitCodeProcess(qhandle, &mut exit_code) };
+                unsafe { CloseHandle(qhandle) };
+                ok != 0 && exit_code == STILL_ACTIVE
+            } else {
+                matches!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(ERROR_ACCESS_DENIED)
+                )
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn is_process_alive_unix(pid: u32) -> bool {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let Ok(pid_i32) = i32::try_from(pid) else {
+        return false;
+    };
+    let res = unsafe { kill(pid_i32, 0) };
+    if res == 0 {
+        return true;
+    }
+    // EPERM (1) means the process exists even though we cannot signal it; ESRCH means dead.
+    std::io::Error::last_os_error().raw_os_error() == Some(1)
+}
+
+/// Removes leftover `._tmp_rendom_*` temporary files in `dir` left behind by dead processes
+/// (for example after a hard crash). Never removes temporary files belonging to a living process.
 /// Returns the number of temporary files removed.
 pub fn cleanup_temp_files(dir: &Path) -> Result<usize, OutputError> {
     if !dir.exists() {
@@ -122,6 +231,8 @@ pub fn cleanup_temp_files(dir: &Path) -> Result<usize, OutputError> {
         let name = entry.file_name();
         if let Some(s) = name.to_str()
             && is_temp_file_name(s)
+            && let Some(pid) = temp_file_pid(s)
+            && !is_process_alive(pid)
             && fs::remove_file(entry.path()).is_ok()
         {
             removed += 1;

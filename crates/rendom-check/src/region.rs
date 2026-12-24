@@ -146,7 +146,23 @@ pub fn check_region_glitches(
     config: RegionGlitchConfig,
 ) -> Result<CheckResult<RegionGlitchMetrics>, String> {
     let mut grids = Vec::with_capacity(frames.len());
+    let mut non_finite_findings = Vec::new();
     for &(frame_index, tick, image) in frames {
+        let (nan_count, inf_count) = image.count_non_finite();
+        if nan_count > 0 || inf_count > 0 {
+            non_finite_findings.push(CheckFinding {
+                check: "region_glitch".to_string(),
+                code: "check.frame_nan_or_inf".to_string(),
+                frame_index: Some(frame_index),
+                tick: Some(tick),
+                message: format!(
+                    "frame {frame_index} (tick {tick}) contains non-finite values: {nan_count} NaN, {inf_count} Inf"
+                ),
+                next_step: "Inspect shader/raymarch math for NaN/Inf and re-render the frame.".to_string(),
+                measured: Some((nan_count + inf_count) as f64),
+                limit: Some(0.0),
+            });
+        }
         grids.push(extract_block_grid(
             frame_index,
             tick,
@@ -154,11 +170,20 @@ pub fn check_region_glitches(
             config.blocks_across_width,
         )?);
     }
-    Ok(check_region_glitches_from_grids(
-        &grids,
-        allowed_event_ticks,
-        config,
-    ))
+    let mut res = check_region_glitches_from_grids(&grids, allowed_event_ticks, config);
+    if !non_finite_findings.is_empty() {
+        for f in non_finite_findings {
+            if !res
+                .findings
+                .iter()
+                .any(|existing| existing.code == f.code && existing.frame_index == f.frame_index)
+            {
+                res.findings.push(f);
+            }
+        }
+        res.verdict = Verdict::Fail;
+    }
+    Ok(res)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -181,10 +206,64 @@ pub fn check_region_glitches_from_grids(
         .map(|g| (g.grid_cols, g.grid_rows))
         .unwrap_or((config.blocks_across_width.max(1), 1));
 
-    if grids.len() < 3 {
+    if grids.is_empty() {
         return CheckResult {
             check: "region_glitch".to_string(),
-            verdict: Verdict::Pass,
+            verdict: Verdict::Fail,
+            metrics: RegionGlitchMetrics {
+                frames_checked: 0,
+                grid_cols,
+                grid_rows,
+                max_unallowed_score: 0.0,
+                reported_glitches: Vec::new(),
+                suppressed_glitches: Vec::new(),
+            },
+            findings: vec![CheckFinding {
+                check: "region_glitch".to_string(),
+                code: "check.empty_sequence".to_string(),
+                frame_index: None,
+                tick: None,
+                message: "no frames supplied for region glitch check".to_string(),
+                next_step: "Pass at least one frame to check_region_glitches.".to_string(),
+                measured: Some(0.0),
+                limit: Some(1.0),
+            }],
+        };
+    }
+
+    let mut non_finite_findings = Vec::new();
+    for g in grids {
+        let bad_blocks = g
+            .blocks
+            .iter()
+            .filter(|b| !b[0].is_finite() || !b[1].is_finite() || !b[2].is_finite())
+            .count();
+        if bad_blocks > 0 {
+            non_finite_findings.push(CheckFinding {
+                check: "region_glitch".to_string(),
+                code: "check.frame_nan_or_inf".to_string(),
+                frame_index: Some(g.frame_index),
+                tick: Some(g.tick),
+                message: format!(
+                    "frame {} (tick {}) has {bad_blocks} block(s) with non-finite values",
+                    g.frame_index, g.tick
+                ),
+                next_step: "Inspect shader/raymarch math for NaN/Inf and re-render the frame.".to_string(),
+                measured: Some(bad_blocks as f64),
+                limit: Some(0.0),
+            });
+        }
+    }
+
+    if grids.len() < 3 {
+        let verdict = if non_finite_findings.is_empty() {
+            Verdict::Pass
+        } else {
+            Verdict::Fail
+        };
+        return CheckResult {
+            check: "region_glitch".to_string(),
+            verdict,
             metrics: RegionGlitchMetrics {
                 frames_checked: grids.len(),
                 grid_cols,
@@ -193,7 +272,7 @@ pub fn check_region_glitches_from_grids(
                 reported_glitches: Vec::new(),
                 suppressed_glitches: Vec::new(),
             },
-            findings: Vec::new(),
+            findings: non_finite_findings,
         };
     }
 
@@ -201,6 +280,18 @@ pub fn check_region_glitches_from_grids(
     let mut candidates: Vec<Option<CandidateRegion>> = vec![None; n];
     let mut scores: Vec<f64> = vec![0.0; n];
 
+    // Evaluate first frame (0) against its two right neighbours (1 and 2).
+    if grids[0].grid_cols == grids[1].grid_cols
+        && grids[0].grid_rows == grids[1].grid_rows
+        && grids[0].grid_cols == grids[2].grid_cols
+        && grids[0].grid_rows == grids[2].grid_rows
+        && let Some(cand) = evaluate_edge(&grids[0], &grids[1], &grids[2], config)
+    {
+        scores[0] = cand.score;
+        candidates[0] = Some(cand);
+    }
+
+    // Evaluate interior frames (1..n-1) against both immediate neighbours.
     for i in 1..(n - 1) {
         let p = &grids[i - 1];
         let c = &grids[i];
@@ -218,29 +309,50 @@ pub fn check_region_glitches_from_grids(
         }
     }
 
-    // Determine which interior frames own an allowed strike/cut tick:
-    // an event belongs strictly to the first frame at or after its tick (prev.tick < ev <= curr.tick).
+    // Evaluate last frame (n-1) against its two left neighbours (n-2 and n-3).
+    if grids[n - 1].grid_cols == grids[n - 2].grid_cols
+        && grids[n - 1].grid_rows == grids[n - 2].grid_rows
+        && grids[n - 1].grid_cols == grids[n - 3].grid_cols
+        && grids[n - 1].grid_rows == grids[n - 3].grid_rows
+        && let Some(cand) = evaluate_edge(&grids[n - 1], &grids[n - 2], &grids[n - 3], config)
+    {
+        scores[n - 1] = cand.score;
+        candidates[n - 1] = Some(cand);
+    }
+
+    // Determine which frames own an allowed strike/cut tick:
+    // for frame i > 0, an event belongs strictly to the first frame at or after its tick (prev.tick < ev <= curr.tick).
+    // for frame 0, a cut right after frame 0 (grids[0].tick < ev <= grids[1].tick) explains why frame 0 differs from frames 1 and 2.
     let matching_event = |i: usize| -> Option<i64> {
-        let prev_tick = grids[i - 1].tick;
-        let curr_tick = grids[i].tick;
-        allowed_event_ticks
-            .iter()
-            .copied()
-            .find(|&ev| prev_tick < ev && ev <= curr_tick)
+        if i == 0 {
+            let t0 = grids[0].tick;
+            let t1 = grids[1].tick;
+            allowed_event_ticks
+                .iter()
+                .copied()
+                .find(|&ev| t0 < ev && ev <= t1)
+        } else {
+            let prev_tick = grids[i - 1].tick;
+            let curr_tick = grids[i].tick;
+            allowed_event_ticks
+                .iter()
+                .copied()
+                .find(|&ev| prev_tick < ev && ev <= curr_tick)
+        }
     };
 
     let mut reported_glitches = Vec::new();
     let mut suppressed_glitches = Vec::new();
-    let mut findings = Vec::new();
+    let mut findings = non_finite_findings;
     let mut max_unallowed_score = 0.0f64;
 
-    for i in 1..(n - 1) {
+    for i in 0..n {
         let Some(cand) = candidates[i] else {
             continue;
         };
 
-        let lo = i.saturating_sub(config.rolling_window_radius).max(1);
-        let hi = (i + config.rolling_window_radius + 1).min(n - 1);
+        let lo = i.saturating_sub(config.rolling_window_radius);
+        let hi = (i + config.rolling_window_radius + 1).min(n);
         let mut neigh_scores: Vec<f64> = Vec::with_capacity(hi.saturating_sub(lo));
         for j in lo..hi {
             if j == i {
@@ -249,7 +361,13 @@ pub fn check_region_glitches_from_grids(
             neigh_scores.push(scores[j]);
         }
         let p75 = percentile_75(&mut neigh_scores);
-        let imm = scores[i - 1].max(scores[i + 1]);
+        let imm = if i == 0 {
+            scores[1]
+        } else if i == n - 1 {
+            scores[n - 2]
+        } else {
+            scores[i - 1].max(scores[i + 1])
+        };
         let limit = config
             .min_score_floor
             .max(p75 * config.local_p75_multiplier)
@@ -384,6 +502,81 @@ fn evaluate_triplet(
 
         flagged[idx] = ex >= config.block_abs_floor && rl >= config.block_rel_threshold;
     }
+
+    find_best_region(curr, &excess, &rel, &sign, &flagged, config)
+}
+
+/// Evaluates the first or last frame (`curr`) against its two consecutive same-side neighbours
+/// (`near` at distance 1 and `far` at distance 2). Smooth constant-velocity motion has
+/// `|curr - near| ≈ |near - far|` so `dn1 - neighbor_agree_weight * agree <= 0`, while a damaged
+/// region on `curr` stands out sharply against both `near` and `far`.
+fn evaluate_edge(
+    curr: &BlockGridFrame,
+    near: &BlockGridFrame,
+    far: &BlockGridFrame,
+    config: RegionGlitchConfig,
+) -> Option<CandidateRegion> {
+    let cols = curr.grid_cols as usize;
+    let rows = curr.grid_rows as usize;
+    let total = cols * rows;
+
+    let mut excess = vec![0.0f64; total];
+    let mut rel = vec![0.0f64; total];
+    let mut sign = vec![0i8; total];
+    let mut flagged = vec![false; total];
+
+    for idx in 0..total {
+        let c = curr.blocks[idx];
+        let p = near.blocks[idx];
+        let q = far.blocks[idx];
+
+        let agree = (p[0] - q[0])
+            .abs()
+            .max((p[1] - q[1]).abs())
+            .max((p[2] - q[2]).abs());
+        let dn1 = (c[0] - p[0])
+            .abs()
+            .max((c[1] - p[1]).abs())
+            .max((c[2] - p[2]).abs());
+        let dn2 = (c[0] - q[0])
+            .abs()
+            .max((c[1] - q[1]).abs())
+            .max((c[2] - q[2]).abs());
+        let both = dn1.min(dn2);
+
+        let ex = (dn1 - config.neighbor_agree_weight * agree).max(0.0).min(both);
+        let ref_level = p[0].max(p[1]).max(p[2]).max(0.01);
+        let rl = ex / ref_level;
+
+        excess[idx] = ex;
+        rel[idx] = rl;
+
+        let dy = rgb_luma(c[0], c[1], c[2]) - rgb_luma(p[0], p[1], p[2]);
+        sign[idx] = if dy > 1e-6 {
+            1
+        } else if dy < -1e-6 {
+            -1
+        } else {
+            0
+        };
+
+        flagged[idx] = ex >= config.block_abs_floor && rl >= config.block_rel_threshold;
+    }
+
+    find_best_region(curr, &excess, &rel, &sign, &flagged, config)
+}
+
+fn find_best_region(
+    curr: &BlockGridFrame,
+    excess: &[f64],
+    rel: &[f64],
+    sign: &[i8],
+    flagged: &[bool],
+    config: RegionGlitchConfig,
+) -> Option<CandidateRegion> {
+    let cols = curr.grid_cols as usize;
+    let rows = curr.grid_rows as usize;
+    let total = cols * rows;
 
     let mut visited = vec![false; total];
     let mut queue = VecDeque::new();
