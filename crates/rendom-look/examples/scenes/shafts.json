@@ -1,4 +1,4 @@
-{"base": "../../../../films/tower/tower.scene.json",
+{"base": "../../../../tests/fixtures/tower/tower.scene.json",
  "looks": {
   "key_light": {"kind": "light.key", "behind": "tower", "values": {"colour": [0.26, 0.56, 1], "strength": 3.0, "size": 0.3, "edges": 2.5, "edge_wide": 0.05, "glint": 0, "aside": 3, "above": 1.6}},
   "rim_light": {"kind": "light.rim", "values": {"direction": [-0.9, -0.35, 0.5], "colour": [0.42, 0.66, 1.0], "strength": 0.45, "size": 30}},
