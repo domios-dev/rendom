@@ -14,7 +14,7 @@ pub use check::{other_spelling, path_fault};
 pub use read::{keep_tables, read_table_ref, shapes_twice};
 pub use scene::{
     Build, CameraKey, Ease, BANDS, End, FLAT, Film, Fit, Group, LayerFile, Look, MOST_BANDS, Object, Picture, SCHEMA, Scene, Seen, Shot,
-    Speed, TABLE_SCHEMA, TableFile, TableMaker, Track, TrackKey,
+    Speed, TABLE_SCHEMA, TableFile, TableMaker, Track, TrackKey, OWN_COLOURS, own_colours,
 };
 pub use state::{FrameState, ObjectState, WorldBox, camera_rests, event_ticks, state_at};
 pub use table_bin::{

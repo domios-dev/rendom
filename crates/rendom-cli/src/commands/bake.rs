@@ -209,6 +209,7 @@ pub(super) fn left_behind(scene: &Scene, simulation: &Simulation) -> Value {
     let solid = |object: &&Object| {
         matches!(object.build, Build::Solid { .. }
                 | Build::Letters { .. }
+                | Build::Mesh { .. }
                 | Build::Field { shape: Some(_), .. }
                 | Build::Pieces { .. })
     };

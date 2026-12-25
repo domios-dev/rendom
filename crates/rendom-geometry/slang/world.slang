@@ -13,6 +13,14 @@
 #ifndef FORMS
 #define FORMS 0
 #endif
+// MESHES 1: some pieces are meshes of triangles, see mesh.slang. They need no SHAPES.
+#ifndef MESHES
+#define MESHES 0
+#endif
+// CUTS 1: pictures cut something out of some of them.
+#ifndef CUTS
+#define CUTS 0
+#endif
 #include "carve.slang"
 #if LETTERS || FORMS
 #include "body.slang"
@@ -26,6 +34,7 @@
 import hit;
 import piece;
 import film;
+import random;
 #if FIELD
 import film_field;
 #endif
@@ -74,6 +83,20 @@ RaytracingAccelerationStructure unlit;   // pieces that light does not notice
 #if COPY_BITS
 StructuredBuffer<uint> body_objects;     // for each body of a model the number of its stone
 #endif
+#if MESHES
+#include "mesh.slang"
+StructuredBuffer<uint3> mesh_triangles;
+StructuredBuffer<float3> mesh_corners;   // in the box from -1 to 1
+StructuredBuffer<uint> mesh_normals;     // folded onto an octahedron, two times 16 bits
+StructuredBuffer<uint> mesh_colours;     // roots of red, green and blue, 10 bits each
+static const uint NO_COLOURS = 0xffffffffu;
+// Boxes and shapes have the four bits of `seen_by` in the mask of the hardware, meshes the four above them. So whoever
+// asks for one kind passes by the other without a word.
+static const uint TO_MESH = 4;
+#define SEEN_BY (seen_by | seen_by << TO_MESH)
+#else
+#define SEEN_BY seen_by
+#endif
 StructuredBuffer<PieceNow> now;
 StructuredBuffer<float> depths;      // of the relief of each object, 0: plain boxes
 StructuredBuffer<Stone> stones;
@@ -113,12 +136,26 @@ struct Found
 #if SHAPES
     bool leaves;         // the ray started in the body and comes out here
 #endif
+#if MESHES
+    uint triangle;       // of a mesh, and the shares of its second and third corner
+    float2 shares;
+#endif
 };
-#if SHAPES
-#define NOTHING_YET { ray.farthest, NO_PIECE, false, float3(0.0), false }
-#define ONLY_BOXES RAY_FLAG_CULL_NON_OPAQUE
+#if MESHES
+#define NO_TRIANGLE , 0, float2(0.0)
 #else
-#define NOTHING_YET { ray.farthest, NO_PIECE, false, float3(0.0) }
+#define NO_TRIANGLE
+#endif
+#if SHAPES
+#define NOTHING_YET { ray.farthest, NO_PIECE, false, float3(0.0), false NO_TRIANGLE }
+// what a picture cuts is not opaque either, so then the loop passes by the shapes
+#if CUTS
+#define ONLY_BOXES RAY_FLAG_NONE
+#else
+#define ONLY_BOXES RAY_FLAG_CULL_NON_OPAQUE
+#endif
+#else
+#define NOTHING_YET { ray.farthest, NO_PIECE, false, float3(0.0) NO_TRIANGLE }
 #define ONLY_BOXES RAY_FLAG_NONE
 #endif
 
@@ -191,7 +228,12 @@ OwnRay ownRayInCopy(Ray ray, uint row, bool at_rest)
 // The row of what a ray met: a piece, or the body of a copy whose triangle it is.
 uint rowMet(uint instance, uint triangle)
 {
-    return copy_rest[instance].first == NO_COPY ? instance : rowInCopy(instance, triangle / 12);
+    if (copy_rest[instance].first == NO_COPY) return instance;
+#if MESHES
+    // a mesh is the only body of its model
+    if (mesh_of[copy_rest[instance].first] != 0) triangle = 0;
+#endif
+    return rowInCopy(instance, triangle / 12);
 }
 uint sideMet(uint triangle) { return triangle % 12 / 2; }
 uint objectMet(uint row, uint object) { return isInCopy(row) ? body_objects[storedRow(row) - params.first_body] : object; }
@@ -223,6 +265,166 @@ OwnRay ownRay(Ray ray, uint row, bool at_rest)
     own.way = rotateBack(n.turn, ray.way);
     return own;
 }
+
+#if MESHES
+float3 unfoldNormal(uint packed)
+{
+    float2 p = max(float2(int2(int(packed) << 16, int(packed)) >> 16) / 32767.0, -1.0);
+    float3 n = float3(p, 1.0 - abs(p.x) - abs(p.y));
+    float back = max(-n.z, 0.0);
+    n.xy -= select(n.xy >= 0.0, float2(back), float2(-back));
+    return normalize(n);
+}
+
+#if CUTS
+// The pictures that cut something out, and where they lie on the triangles. `src/meshes.rs` writes both.
+struct CutMesh
+{
+    uint first_triangle;     // of this mesh among those of all
+    uint first_uv;           // of its corners
+    uint first_part;
+    uint parts;
+};
+struct CutPart
+{
+    uint first;              // its first triangle, counted in its mesh
+    uint first_dot;          // four dots in a word
+    uint levels;
+    uint2 size;
+    uint beyond;             // two bits for u and two for v: 0 again, 1 mirrored, 2 its last row
+};
+StructuredBuffer<CutMesh> cut_meshes;
+StructuredBuffer<CutPart> cut_parts;
+StructuredBuffer<float2> cut_uv;
+StructuredBuffer<uint> cut_dots;
+
+int beyondDot(int at, int size, uint how)
+{
+    if (how == 2) return clamp(at, 0, size - 1);
+    int turn = how == 1 ? 2 * size : size, own = at % turn;
+    if (own < 0) own += turn;
+    return own < size ? own : 2 * size - 1 - own;
+}
+
+float cutDot(CutPart p, uint first, int2 size, int2 at)
+{
+    uint dot = first + uint(beyondDot(at.y, size.y, p.beyond >> 2) * size.x + beyondDot(at.x, size.x, p.beyond & 3));
+    return float(cut_dots[dot / 4] >> 8 * (dot % 4) & 255) / 255.0;
+}
+
+// Is there something of the mesh where the ray meets this triangle? Near by the picture has an edge, as sharp as its dots
+// allow. Farther than a pixel for each dot it tells which share of a place is covered, and so many of the rays are held:
+// far leaves neither vanish nor flicker, and their shadows agree with them.
+bool cutThere(Ray ray, uint row, uint triangle, float2 shares, float t)
+{
+    MeshRest m = meshOf(row);
+    CutMesh c = cut_meshes[mesh_of[storedRow(row)] - 1];
+    uint mine = m.first_triangle - c.first_triangle + triangle, low = 0, high = c.parts;
+    while (high - low > 1)
+    {
+        uint middle = (low + high) / 2;
+        if (cut_parts[c.first_part + middle].first <= mine) low = middle; else high = middle;
+    }
+    CutPart p = cut_parts[c.first_part + low];
+    uint3 corners = mesh_triangles[m.first_triangle + triangle];
+    float2 a = cut_uv[c.first_uv + corners.x], b = cut_uv[c.first_uv + corners.y] - a, d = cut_uv[c.first_uv + corners.z] - a;
+    float2 at = a + shares.x * b + shares.y * d, size = float2(p.size);
+    float3 half_size = 0.5 * restOf(row).full_size, q = mesh_corners[m.first_corner + corners.x] * half_size;
+    float3 along = mesh_corners[m.first_corner + corners.y] * half_size - q, up = mesh_corners[m.first_corner + corners.z] * half_size - q;
+    // dots on the triangle for each square metre of it
+    float dots = abs(b.x * d.y - b.y * d.x) * size.x * size.y / max(length(cross(along, up)), 1e-12);
+    float pixel = params.pixel * (ray.travelled + t), level = 0.5 * log2(max(dots * pixel * pixel, 1e-12));
+    if (level <= 0.0 || p.levels < 2)
+    {
+        float2 place = at * size - 0.5, floor_of = floor(place), f = place - floor_of;
+        int2 o = int2(floor_of), whole = int2(p.size);
+        float top = lerp(cutDot(p, p.first_dot, whole, o), cutDot(p, p.first_dot, whole, o + int2(1, 0)), f.x);
+        float foot = lerp(cutDot(p, p.first_dot, whole, o + int2(0, 1)), cutDot(p, p.first_dot, whole, o + int2(1, 1)), f.x);
+        return lerp(top, foot, f.y) >= 0.5;
+    }
+    uint which = min(uint(ceil(level)), p.levels - 1), first = p.first_dot;
+    for (uint i = 0; i < which; i++) { uint2 s = max(p.size >> i, 1u); first += s.x * s.y; }
+    int2 less = int2(max(p.size >> which, 1u));
+    uint dice = randomOfElement(asuint(ray.way.x) ^ asuint(ray.way.y) * 31u ^ asuint(ray.from.x) * 131u ^ asuint(ray.from.z), row ^ triangle);
+    return cutDot(p, first, less, int2(floor(at * float2(less)))) > randomUnit(dice);
+}
+#define CUT_THERE(q, at_rest) cutThere(ray, rowMet(q.CandidateInstanceID(), q.CandidatePrimitiveIndex()), \
+    q.CandidatePrimitiveIndex() + (q.CandidateGeometryIndex() != 0 ? meshOf(rowMet(q.CandidateInstanceID(), 0)).solid : 0), \
+    q.CandidateTriangleBarycentrics(), q.CandidateTriangleRayT())
+#endif
+
+// What a ray sees of a triangle: the normal between those of its corners, turned towards the ray, for a mesh is seen from
+// both sides. `shift` leads from the flat triangle to the round surface it stands for, never into the body: whoever goes
+// on from there is not caught by the triangle it stands on, so no facet stays black at the border of light and shade.
+// The idea is Johannes Hanika's, "Hacking the Shadow Terminator", Ray Tracing Gems II.
+// All in the own space of the piece, in metres.
+void meshFace(OwnRay own, uint row, uint triangle, float2 shares, out float3 normal, out float3 shift)
+{
+    MeshRest m = meshOf(row);
+    uint3 corners = mesh_triangles[m.first_triangle + triangle] + m.first_corner;
+    float3 half_size = 0.5 * own.block.size, share = float3(1.0 - shares.x - shares.y, shares);
+    float3 places[3], normals[3], place = float3(0.0);
+    normal = float3(0.0);
+    for (uint i = 0; i < 3; i++)
+    {
+        places[i] = mesh_corners[corners[i]] * half_size;
+        // stretched, a slanted face turns; its normal turns the other way
+        normals[i] = normalize(unfoldNormal(mesh_normals[corners[i]]) * m.size / own.block.size);
+        place += share[i] * places[i];
+        normal += share[i] * normals[i];
+    }
+    float3 face = cross(places[1] - places[0], places[2] - places[0]);
+    if (dot(face, own.way) > 0.0) face = -face;
+    if (dot(normal, normal) < 1e-8) normal = face;
+    float side = dot(normal, face) < 0.0 ? -1.0 : 1.0;
+    normal = normalize(side * normal);
+    shift = float3(0.0);
+    for (uint k = 0; k < 3; k++)
+    {
+        float3 n = side * normals[k];
+        shift -= share[k] * min(dot(place - places[k], n), 0.0) * n;
+    }
+}
+
+// The colour that the corners of a mesh give this place. It multiplies that of the look, as the tone of a piece does.
+float3 meshColour(uint row, uint triangle, float2 shares)
+{
+    MeshRest m = meshOf(row);
+    if (m.first_colour == NO_COLOURS) return float3(1.0);
+    uint3 corners = mesh_triangles[m.first_triangle + triangle] + m.first_colour;
+    float3 share = float3(1.0 - shares.x - shares.y, shares), colour = float3(0.0);
+    for (uint i = 0; i < 3; i++)
+    {
+        uint c = mesh_colours[corners[i]];
+        float3 root = float3(uint3(c, c >> 10, c >> 20) & 1023) / 1023.0;
+        colour += share[i] * root * root;
+    }
+    return colour;
+}
+
+// A normal between corners may look away from a ray that grazes the triangle. Then it is turned as little as needed.
+float3 facingRay(float3 normal, float3 way)
+{
+    float away = dot(normal, way) + 0.01;
+    return away > 0.0 ? normalize(normal - away * way) : normal;
+}
+
+// Does a mesh stand in the way?
+bool anyMesh(RaytracingAccelerationStructure pieces, Ray ray)
+{
+    RayDesc desc = { ray.from, 0.0, ray.way, ray.farthest };
+#if CUTS
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+    q.TraceRayInline(pieces, RAY_FLAG_NONE, seen_by << TO_MESH, desc);
+    while (q.Proceed()) if (CUT_THERE(q, false)) q.CommitNonOpaqueTriangleHit();
+#else
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+    q.TraceRayInline(pieces, RAY_FLAG_NONE, seen_by << TO_MESH, desc);
+    q.Proceed();
+#endif
+    return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+}
+#endif
 
 struct Carving
 {
@@ -778,19 +980,44 @@ Found nearestPieces(Ray ray, bool any, inout Carving carving)
     while (true)
     {
         RayDesc desc = { ray.from, start, ray.way, best.t };
-#if SHAPES
+#if SHAPES || CUTS
         RayQuery<RAY_FLAG_NONE> q;
 #else
         RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
 #endif
-        if (at_rest) q.TraceRayInline(landed, ONLY_BOXES, seen_by, desc);
-        else if (last) q.TraceRayInline(unlit, ONLY_BOXES, seen_by, desc);
-        else q.TraceRayInline(flying, ONLY_BOXES, seen_by, desc);
+        if (at_rest) q.TraceRayInline(landed, ONLY_BOXES, SEEN_BY, desc);
+        else if (last) q.TraceRayInline(unlit, ONLY_BOXES, SEEN_BY, desc);
+        else q.TraceRayInline(flying, ONLY_BOXES, SEEN_BY, desc);
+#if CUTS
+        while (q.Proceed())
+            if (isMesh(rowMet(q.CandidateInstanceID(), q.CandidatePrimitiveIndex())) && CUT_THERE(q, at_rest)) q.CommitNonOpaqueTriangleHit();
+#else
         q.Proceed();
+#endif
         bool done = q.CommittedStatus() != COMMITTED_TRIANGLE_HIT;
         if (!done)
         {
             uint row = rowMet(q.CommittedInstanceID(), q.CommittedPrimitiveIndex());
+#if MESHES
+            if (isMesh(row))
+            {
+                best.t = q.CommittedRayT();
+                best.row = row;
+                best.at_rest = at_rest;
+#if SHAPES
+                best.leaves = false;
+#endif
+                best.triangle = q.CommittedPrimitiveIndex();
+#if CUTS
+                if (q.CommittedGeometryIndex() != 0) best.triangle += meshOf(row).solid;
+#endif
+                best.shares = q.CommittedTriangleBarycentrics();
+                if (any) return best;
+                done = true;
+            }
+            else
+            {
+#endif
             uint object = objectMet(row, q.CommittedInstanceContributionToHitGroupIndex());
             float depth = depths[object], way_there = ray.travelled + q.CommittedRayT();
             bool plain = carvedShare(depth, params.pixel * way_there) <= 0.0;
@@ -840,6 +1067,9 @@ Found nearestPieces(Ray ray, bool any, inout Carving carving)
                 done = start >= best.t;
                 if (!done && ++event == 48) { carving.ran_out = true; done = true; }
             }
+#if MESHES
+            }
+#endif
         }
         if (!done) continue;
         if (!last && !at_rest && params.has_landed != 0) at_rest = true;

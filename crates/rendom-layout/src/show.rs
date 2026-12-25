@@ -146,6 +146,7 @@ fn describe_moves(o: &Object) -> Vec<String> {
     let graph = match &o.build {
         Build::Solid { operators, .. }
         | Build::Letters { operators, .. }
+        | Build::Mesh { operators, .. }
         | Build::Pieces { operators, .. }
         | Build::Copies { operators, .. }
         | Build::Points { operators, .. } => operators,

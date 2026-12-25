@@ -224,6 +224,10 @@ fn resting_groups(
     let close = *ticks.iter().max().expect("a frame has a sample");
     let mut takes = Vec::new();
     for group in groups {
+        // a form that still changes gives another light each time
+        if group.changes_after(open) {
+            return Ok(None);
+        }
         let motion = Motion::new(&group.table, &group.graph, &film.time.strikes)?;
         let landed = motion.landed(open, close);
         // a stone that lies still and cools gives another light in each frame
@@ -231,8 +235,8 @@ fn resting_groups(
         if !whole && (landed > 0 || is_lamp(film, group, state)) {
             return Ok(None);
         }
-        // a body in a copy has no light of its own to keep
-        takes.push(whole && !group.copies);
+        // a body in a copy has no light of its own to keep, and that of a mesh does not lie on its box
+        takes.push(whole && !group.copies && !group.mesh);
     }
     Ok(takes.contains(&true).then_some(takes))
 }

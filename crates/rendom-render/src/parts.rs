@@ -81,10 +81,21 @@ pub struct Group {
     pub casts: bool,
     /// Are its rows copies of models?
     pub copies: bool,
+    /// When its triangles become others, if it is a mesh that changes or copies one ([`Scene::changes`]).
+    pub changes: Vec<Tick>,
+    /// Is it a mesh of triangles? Then its box says little about its surface.
+    pub mesh: bool,
     /// Where its pieces are once they are simulated.
     pub stored: Option<Arc<dyn Stored>>,
     /// From this tick on they stand still, because their fall is not baked and nobody waits for it: in clay only.
     pub still: Option<Tick>,
+}
+
+impl Group {
+    /// Will its triangles become others after this tick?
+    pub fn changes_after(&self, tick: Tick) -> bool {
+        self.changes.last().is_some_and(|last| *last > tick)
+    }
 }
 
 /// All pieces of the film. The records lie joined, objects in the order of their names ([`Scene::by_name`]).
@@ -122,6 +133,8 @@ impl World {
                     first,
                     casts: object.casts,
                     copies: matches!(object.build, rendom_scene::Build::Copies { .. }),
+                    changes: scene.changes(object),
+                    mesh: matches!(object.build, rendom_scene::Build::Mesh { .. }),
                     stored: None,
                     still: None,
                 });
@@ -212,6 +225,13 @@ pub trait Geometry {
     /// As [`Geometry::shadow`] with one ray for each pixel, but only pieces that light does not
     /// notice stand in the way.
     fn unlit(&self, passes: &mut Passes, rays: BufferId, moment: &Moment) -> BufferId;
+    /// See [`rendom_look::Rays::skins`] and [`rendom_look::Rays::meshes`].
+    fn skins(&self, _hits: BufferId) -> Option<BufferId> {
+        None
+    }
+    fn meshes(&self) -> Vec<(&'static str, BufferId)> {
+        Vec::new()
+    }
     /// From now on rays meet only what has landed, until this is taken back.
     fn only_landed(&mut self, on: bool);
     /// Ends a frame, after its last sample. What it gives belongs to [`Geometry::finish`].
@@ -229,6 +249,12 @@ pub(crate) struct Asked<'a> {
 }
 
 impl rendom_look::Rays for Asked<'_> {
+    fn skins(&self, hits: BufferId) -> Option<BufferId> {
+        self.geometry.skins(hits)
+    }
+    fn meshes(&self) -> Vec<(&'static str, BufferId)> {
+        self.geometry.meshes()
+    }
     fn trace(&self, passes: &mut Passes, rays: BufferId, _: [u32; 2], mirror: bool) -> BufferId {
         self.geometry.trace(passes, rays, self.moment, mirror)
     }
@@ -270,12 +296,13 @@ impl<'a> Parts<'a> {
         };
         let geometry = geometry::Geometry::new(shaders, world, film)?;
         let copies = geometry.copies();
+        let meshes = geometry.mesh_skins();
         let look = Look::new(own, &mut |source| shaders.kernel(source))?;
         let last = Last::new(own, &mut |source| shaders.kernel(source))?;
         Ok(Self {
             movers: mover::movers(shaders, world, film)?,
             geometry: Box::new(geometry),
-            look: look.with_copies(copies.clone()),
+            look: look.with_copies(copies.clone()).with_meshes(meshes),
             last: last.map(|last| last.with_copies(copies)),
         })
     }

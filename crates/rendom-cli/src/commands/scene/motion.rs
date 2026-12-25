@@ -505,7 +505,7 @@ fn classify_object(scene: &Value, name: &str) -> Result<TargetKind, Error> {
         .and_then(Value::as_str)
         .unwrap_or("solid");
     match kind {
-        "solid" | "letters" => Ok(TargetKind::Solid(name.to_owned())),
+        "solid" | "letters" | "mesh" => Ok(TargetKind::Solid(name.to_owned())),
         "field" if obj.pointer("/build/shape").is_some() => Ok(TargetKind::Solid(name.to_owned())),
         "pieces" | "points" | "copies" => Ok(TargetKind::TableObject(name.to_owned())),
         other => Err(Error::new(
