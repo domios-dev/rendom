@@ -155,11 +155,11 @@ pub fn refused(error: StoreError, store: &SceneStore, words: &Words, found: Opti
             }
         }
         let gone = details.as_ref().and_then(|d| d["name"].as_str()).unwrap_or_default();
-        error.next = format!(
-            "give {} another value first with rendom scene set; or remove all together: rendom scene rm {} {gone} --dry-run",
-            keys.join(", "),
-            names.join(" ")
-        );
+        error.next = format!("give {} another value first: rendom scene show {}", keys.join(", "), names.first().copied().unwrap_or(gone));
+        // A group is more than its members; it is not thrown away with one of them.
+        if !keys.iter().any(|key| key.ends_with(".members")) {
+            error.next += &format!("; or remove all together: rendom scene rm {} {gone} --dry-run", names.join(" "));
+        }
     }
     if error.code == "scene.conflict" {
         // Whole lists on both sides would hide what matters.

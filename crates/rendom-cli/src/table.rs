@@ -554,7 +554,16 @@ pub fn unknown(words: &[String]) -> Envelope {
     } else {
         format!("no command \"{command}\"")
     };
-    let next = if candidates.is_empty() {
+    // Of a noun that exists all its verbs are said: the nearest word is seldom the one meant.
+    let noun = clean.first().copied().unwrap_or_default();
+    let verbs: Vec<String> = all()
+        .into_iter()
+        .filter(|one| one.path.len() > 1 && one.path[0] == noun)
+        .map(|one| one.path[1..].join(" "))
+        .collect();
+    let next = if verbs.len() > 1 {
+        format!("rendom help {noun}; {noun} knows: {}", verbs.join(", "))
+    } else if candidates.is_empty() {
         "run `rendom guide`".to_owned()
     } else {
         format!(
