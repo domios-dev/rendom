@@ -14,7 +14,12 @@ struct ShapeRest
     float chip_share;
     uint cut;            // one bit for each face that is a cut: it stays flat, and nothing is set in there
     uint thin;           // with cut faces: the two outer ones between which it is thinnest, 8 bits each; 0xffff: none
+    uint whole;          // NO_PART, or the number of the shape this one is a part of; 0: a box
+    float3 place;        // from the middle of the whole to that of the part, in metres
+    float3 whole_size;
+    float3 part_size;    // of the box around the part
 };
+static const uint NO_PART = 0xffffffffu;
 
 // An edge (two faces) or a corner (three) that the seed may take off.
 struct ShapeCut

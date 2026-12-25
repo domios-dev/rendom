@@ -36,6 +36,22 @@ pub struct Shape {
     /// relief, bevel or chip, so that parts which lie together at rest show no seam.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cut: Vec<u32>,
+    /// This body is a part of a larger one. Its outer faces then carry what the whole carries there, bevels, chips and
+    /// relief, so that a body and its parts look the same until they move. Bevel and chips of its own are not read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of: Option<Whole>,
+}
+
+/// The body a part was cut from. A part has the axes of the whole, its seed, its stone and its pattern.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Whole {
+    /// Its number in the list of the object, counted from 1; 0: the plain box. It may be no part itself.
+    pub shape: u32,
+    /// From the middle of the whole to the middle of the box around the part, in metres.
+    pub place: Vec3,
+    /// Full size of the whole.
+    pub size: Vec3,
 }
 
 /// A place where the seed may take something off: an edge between two faces, or a corner of three.
@@ -298,6 +314,16 @@ impl Shape {
                 format!("`cut` names face {n}, there are {}", self.faces.len()),
                 "count the faces from 0, in the order of `faces`",
             );
+        }
+        if let Some(whole) = &self.of {
+            let numbers = whole.place.iter().chain(&whole.size);
+            if !numbers.copied().all(f32::is_finite) || whole.size.iter().any(|x| *x <= 0.0) {
+                return refused(
+                    "shape.whole",
+                    format!("{whole:?} is no body a part can come from"),
+                    "give place and full size of the whole in metres",
+                );
+            }
         }
         let mut faces: Vec<(V, f64)> = Vec::new();
         for face in &self.faces {

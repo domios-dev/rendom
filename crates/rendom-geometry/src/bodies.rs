@@ -25,7 +25,14 @@ struct ShapeRest {
     chip_share: f32,
     cut: u32,
     thin: u32,
+    whole: u32,
+    place: Vec3,
+    whole_size: Vec3,
+    part_size: Vec3,
 }
+
+/// This shape is no part of another one.
+const NO_PART: u32 = u32::MAX;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -114,12 +121,21 @@ fn key(shape: &Shape) -> Vec<u32> {
     let own = own.map(|x| x.unwrap_or(-1.0).to_bits());
     let faces = shape.faces.iter().flatten().map(|x| x.to_bits());
     let cut = shape.cut.iter().copied();
-    own.into_iter().chain(faces).chain(cut).collect()
+    let whole = shape
+        .of
+        .iter()
+        .flat_map(|whole| whole.place.iter().chain(&whole.size));
+    let whole = whole.map(|x| x.to_bits());
+    own.into_iter()
+        .chain(faces)
+        .chain(cut)
+        .chain(whole)
+        .collect()
 }
 
 /// The errors of the card have codes that live as long as the program.
 fn of_card(error: Refusal) -> Error {
-    const CODES: [&str; 7] = [
+    const CODES: [&str; 8] = [
         "shape.open",
         "shape.not_convex",
         "shape.no_volume",
@@ -127,6 +143,7 @@ fn of_card(error: Refusal) -> Error {
         "shape.not_a_number",
         "shape.edge",
         "shape.cut",
+        "shape.whole",
     ];
     let code = CODES.into_iter().find(|code| *code == error.code);
     Error::new(code.unwrap_or("shape.refused"), error.message, error.next)
@@ -135,18 +152,55 @@ fn of_card(error: Refusal) -> Error {
 impl Bodies {
     /// Checks all shapes and brings them to the card. `None`: every piece is a box.
     pub fn new(gpu: &Device, world: &World) -> Result<Option<Self>> {
-        let zero = ShapeRest::zeroed();
-        // number 0 is the box, which nobody asks here
-        let (mut of, mut shapes) = (Vec::new(), vec![zero]);
-        let (mut faces, mut cuts): (Vec<[f32; 4]>, Vec<ShapeCut>) = (Vec::new(), Vec::new());
+        // Number 0 is the box. Only its parts ask for it, and only for its six faces: its bevels are part of its relief.
+        let cube = [0, 1, 2].iter().flat_map(|axis| {
+            [-1.0, 1.0].map(|side| {
+                let mut face = [0.0, 0.0, 0.0, 1.0f32];
+                face[*axis] = side;
+                face
+            })
+        });
+        let mut faces: Vec<[f32; 4]> = cube.collect();
+        let whole_box = ShapeRest {
+            faces: 6,
+            inner: 1.0,
+            whole: NO_PART,
+            ..ShapeRest::zeroed()
+        };
+        let (mut of, mut shapes) = (Vec::new(), vec![whole_box]);
+        let mut cuts: Vec<ShapeCut> = Vec::new();
         let mut known: HashMap<Vec<u32>, u32> = HashMap::new();
         let mut widest = 0.0f32;
         for (object, pieces) in world.pieces.iter().enumerate() {
-            let mut numbers = vec![0];
-            for (n, shape) in pieces.shapes.list.iter().enumerate() {
-                let key = key(shape);
+            let list = pieces.shapes.list;
+            let mut numbers = vec![0; list.len() + 1];
+            // whole bodies first, so that their parts find them
+            let order = |part: bool| (0..list.len()).filter(move |n| list[*n].of.is_some() == part);
+            for n in order(false).chain(order(true)) {
+                let shape = &list[n];
+                let whole = shape.of.map(|whole| {
+                    let known = whole.shape == 0
+                        || list
+                            .get(whole.shape as usize - 1)
+                            .is_some_and(|w| w.of.is_none());
+                    known.then(|| numbers[whole.shape as usize])
+                });
+                if whole == Some(None) {
+                    return Err(of_card(Refusal::new(
+                        rendom_core::Failure::Refused,
+                        "shape.whole",
+                        format!(
+                            "shape {} of object {object} is a part of one that is not there or a part itself",
+                            n + 1
+                        ),
+                        "name the whole stone in the list, counted from 1, or 0 for a box",
+                    )));
+                }
+                let whole = whole.flatten().unwrap_or(NO_PART);
+                let mut key = key(shape);
+                key.push(whole);
                 if let Some(old) = known.get(&key) {
-                    numbers.push(*old);
+                    numbers[n + 1] = *old;
                     continue;
                 }
                 let body = shape.body().map_err(|mut error| {
@@ -170,11 +224,15 @@ impl Bodies {
                     chip_share: shape.chip_share.unwrap_or(-1.0),
                     cut: body.cut_faces,
                     thin: thin(&body),
+                    whole,
+                    place: shape.of.map_or([0.0; 3], |whole| whole.place),
+                    whole_size: shape.of.map_or([1.0; 3], |whole| whole.size),
+                    part_size: std::array::from_fn(|i| body.bounds[1][i] - body.bounds[0][i]),
                 });
                 faces.extend(own_faces);
                 cuts.extend(own_cuts);
                 known.insert(key, number);
-                numbers.push(number);
+                numbers[n + 1] = number;
             }
             for (row, rest) in pieces.rest.iter().enumerate() {
                 let n = pieces
