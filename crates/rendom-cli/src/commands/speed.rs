@@ -1,0 +1,669 @@
+//! `rendom speed`: where the time of a film goes, and which one change gains most.
+//!
+//! Nothing is guessed. Every change it knows is made on a copy in memory, and a few frames are drawn old, new, old,
+//! new in turn. Whether the picture changes is measured as well, against the noise it has anyway.
+
+use crate::commands::draw::{film_time, open_gpu, resolve_quality};
+use crate::commands::probe::{SCENE, TIME};
+use crate::commands::words::Words;
+use crate::commands::{log, total_frames};
+use crate::load;
+use crate::table::{Action, Arg, Command, ErrorDoc, Example};
+use rendom_core::{Envelope, Error, Failure, FilmTime, Name};
+use rendom_gpu::Device;
+use rendom_look::speed::idle;
+use rendom_render::{Drawn, Film, Quality, Renderer};
+use rendom_scene::{Build, Scene, Speed};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+type Answer = Result<(Value, Vec<String>), Error>;
+
+/// Frames looked at in a rough draft, to find those that stand for the film.
+const PROBES: u32 = 12;
+/// Frames on which each change is tried.
+const TRIED: usize = 3;
+/// So often old and new are drawn in turn, after one of each that does not count.
+const TURNS: usize = 3;
+/// So many changes are measured so; which ones, a short trial of all on one frame says.
+const FINALISTS: usize = 4;
+/// A card whose own times differ by more than this share is busy with something else.
+const QUIET: f64 = 0.03;
+/// Less is no gain worth a change.
+const WORTH: f64 = 0.03;
+/// Side of the squares in which two pictures are compared, in pixels of a picture 1080 wide.
+const SQUARE: usize = 24;
+/// From this difference on, of 255, a square that has no noise is seen to be another one; one of four times the side from
+/// half of it on.
+const SEEN: f32 = 2.0;
+/// A difference counts only from so many times the noise at its place on.
+const BEYOND: f32 = 4.0;
+/// So many times the samples have the pictures that are compared.
+const FINER: u32 = 4;
+
+pub const COMMANDS: &[Command] = &[Command {
+    path: &["speed"],
+    topic: "speed",
+    summary: "Say in five lines where the time of a film goes and which one change gains most, by trying it.",
+    usage: "rendom speed [--dry-run] [--quality draft|look|final] [--scene FILE] [--time FILE]",
+    args: &[
+        Arg {
+            name: "--dry-run",
+            value: "",
+            required: false,
+            unit: "switch",
+            default: "off",
+            about: "Only list what would be tried; draws nothing.",
+        },
+        Arg {
+            name: "--quality",
+            value: "NAME",
+            required: false,
+            unit: "draft, look or final",
+            default: "final",
+            about: "Try it for this quality; what gains most may differ.",
+        },
+        SCENE,
+        TIME,
+    ],
+    example: Example {
+        command: "rendom speed --dry-run",
+        needs_gpu: false,
+        expect: "data.would_try with the change, the command that makes it and what one would see. Without --dry-run data.says holds five lines, data.tried every change with its gain.",
+    },
+    errors: &[
+        ErrorDoc {
+            code: "scene.missing",
+            failure: Failure::NotFound,
+            when: "There is no such scene file.",
+        },
+        ErrorDoc {
+            code: "quality.unknown",
+            failure: Failure::Usage,
+            when: "The quality is none of draft, look and final.",
+        },
+    ],
+    next: "Run the command in the last line, then ask again.",
+    needs_gpu: true,
+    run: Action::Json(run),
+}];
+
+fn run(rest: &[String]) -> Envelope {
+    let command = &COMMANDS[0];
+    match Words::read(command, rest) {
+        Ok(words) => words.envelope(command.name(), answer(&words)),
+        Err(error) => Envelope { command: command.name(), result: Err(error) },
+    }
+}
+
+/// One change that somebody who makes a film can make.
+struct Change {
+    what: String,
+    /// What makes it.
+    command: String,
+    /// What one gives away by it.
+    loses: &'static str,
+    scene: Scene,
+}
+
+fn name(text: &str) -> Name {
+    Name::new(text).expect("a name of this file")
+}
+
+/// Every change this command knows for the scene. `written`: names of the objects that stand in the scene file
+/// themselves and are not made from a part.
+fn changes(scene: &Scene, written: &[&str]) -> Vec<Change> {
+    let mut all = Vec::new();
+    let mut add = |what: String, command: String, loses, change: &dyn Fn(&mut Scene)| {
+        let mut other = scene.clone();
+        change(&mut other);
+        if other != *scene {
+            all.push(Change { what, command: format!("rendom scene set {command}"), loses, scene: other });
+        }
+    };
+    if scene.speed != Some(Speed::Auto) {
+        add("speed auto".into(), "speed auto".into(), "nothing it should", &|s| s.speed = Some(Speed::Auto));
+    }
+    let moved = |track: String| scene.tracks.keys().any(|t| t.as_str() == track);
+    // a value that a track moves is not turned off by setting it
+    let mut value = |look: &Name, key: &'static str, what: String, loses| {
+        if !moved(format!("{look}.{key}")) {
+            add(what, format!("looks.{look}.values.{key} 0"), loses, &|s| {
+                if let Some(look) = s.looks.get_mut(look) {
+                    look.values.insert(name(key), vec![0.0]);
+                }
+            });
+        }
+    };
+    let own = |look: &rendom_scene::Look, key: &str, without: f32| {
+        look.values.iter().find(|v| v.0.as_str() == key).and_then(|v| v.1.first().copied()).unwrap_or(without)
+    };
+    for (look_name, look) in &scene.looks {
+        match look.kind.as_str() {
+            "light.small" | "light.spot" | "light.rim" if own(look, "strength", 1.0) > 0.0 => {
+                value(look_name, "strength", format!("the light {look_name} off"), "its light");
+                if look.kind.as_str() == "light.spot" && own(look, "beam", 1.0) > 0.0 {
+                    value(look_name, "beam", format!("no beam of {look_name} in the fog"), "the beam");
+                }
+            }
+            "air.fog" => {
+                if own(look, "shafts", 0.0) > 0.0 {
+                    value(look_name, "shafts", "no dark shafts in the fog".into(), "the shafts");
+                }
+                if own(look, "bands", 0.0) > 0.0 {
+                    value(look_name, "bands", "no banks of fog high up".into(), "the banks");
+                }
+            }
+            _ => {}
+        }
+    }
+    let object = |object_name: &Name, change: fn(&mut rendom_scene::Object)| {
+        let object_name = object_name.clone();
+        move |s: &mut Scene| s.objects.iter_mut().filter(|o| o.name == object_name).for_each(change)
+    };
+    let here = scene.objects.iter().filter(|o| o.casts && written.contains(&o.name.as_str()));
+    let rows = |o: &rendom_scene::Object| match &o.build {
+        Build::Pieces { .. } => o.pieces().map_or(0, |(table, _)| table.rows()),
+        _ => 0,
+    };
+    let is_pane = |o: &rendom_scene::Object| {
+        scene.looks.get(&o.look).is_some_and(|look| look.kind.as_str() == "material.pane")
+    };
+    let mut tables: Vec<_> = here.clone().filter(|o| !is_pane(o)).map(|o| (rows(o), o)).filter(|o| o.0 >= 500).collect();
+    tables.sort_by_key(|(rows, _)| std::cmp::Reverse(*rows));
+    let quiet: fn(&mut rendom_scene::Object) = |o| o.casts = false;
+    for o in here.filter(|o| is_pane(o)) {
+        let what = format!("the windows {} glow but light nothing", o.name);
+        add(what, format!("{}.casts false", o.name), "their light on what is near", &object(&o.name, quiet));
+    }
+    for (rows, o) in tables.into_iter().take(3) {
+        let what = format!("no shadow from the {rows} pieces of {}", o.name);
+        add(what, format!("{}.casts false", o.name), "its shadow", &object(&o.name, quiet));
+    }
+    let finish = scene.looks.iter().find(|l| l.1.kind.as_str() == "picture.finish");
+    let bounces = finish.map_or(2.0, |(_, look)| own(look, "bounces", 2.0));
+    if let Some((look_name, _)) = finish
+        && bounces >= 2.0
+    {
+        let less = bounces - 1.0;
+        let what = format!("one bounce of light less, {less} and not {bounces}");
+        add(what, format!("looks.{look_name}.values.bounces {less}"), "some light in deep corners", &|s| {
+            if let Some(look) = s.looks.get_mut(look_name) {
+                look.values.insert(name("bounces"), vec![less]);
+            }
+        });
+    }
+    all
+}
+
+/// The passes of a frame in words.
+fn part_of(pass: &str) -> &'static str {
+    match pass {
+        "ask" | "shadow" | "lamps" => "shadows and lamps",
+        "camera" | "trace" | "place" | "build" | "move" | "fill" | "place landed" | "build landed" => "finding what is seen",
+        "air" | "shade" => "fog",
+        "light" | "join" => "light on things",
+        _ if pass.starts_with("surface.") => "surfaces",
+        _ => "finishing the picture",
+    }
+}
+
+/// Shares of the time by what it is spent on, the largest first.
+fn shares(passes: &BTreeMap<String, f64>) -> Vec<(&'static str, f64)> {
+    let all: f64 = passes.values().sum();
+    let mut parts: BTreeMap<&'static str, f64> = BTreeMap::new();
+    for (pass, ms) in passes {
+        *parts.entry(part_of(pass)).or_default() += ms / all.max(1e-9);
+    }
+    let mut parts: Vec<_> = parts.into_iter().collect();
+    parts.sort_by(|a, b| b.1.total_cmp(&a.1));
+    parts
+}
+
+/// The frames that the shots of the scene cover. The time file may belong to a longer film.
+fn covered(scene: &Scene, time: &FilmTime) -> Result<Vec<u32>, Error> {
+    let total = total_frames(time)?;
+    let mut frames = Vec::new();
+    for shot in &scene.shots {
+        let [from, to] = [&shot.from, &shot.to].map(|when| when.resolve(&time.strikes));
+        let (from, to) = (from?, to?);
+        let inside = |frame: &u32| {
+            let tick = time.rate.frame_to_tick(i64::from(*frame));
+            tick >= from && tick < to
+        };
+        let near = |tick| u32::try_from(time.rate.tick_to_frame(tick)).unwrap_or(0);
+        frames.extend((near(from)..=near(to)).filter(inside).filter(|frame| *frame < total));
+    }
+    frames.sort_unstable();
+    frames.dedup();
+    if frames.is_empty() {
+        return Err(Error::new(
+            Failure::Refused,
+            "clock.empty",
+            "no shot of the scene covers a frame of the film",
+            "rendom scene show names the shots, rendom clock show the length of the film",
+        ));
+    }
+    Ok(frames)
+}
+
+/// Frames that stand for all: of the probes sorted by their time, the middle one of each part of equal size.
+fn stand_for_all(mut probes: Vec<(u32, f64)>, count: usize) -> Vec<u32> {
+    probes.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let count = count.min(probes.len());
+    let mut frames: Vec<u32> = (0..count).map(|i| probes[(2 * i + 1) * probes.len() / (2 * count)].0).collect();
+    frames.sort_unstable();
+    frames.dedup();
+    frames
+}
+
+fn median(mut values: Vec<f64>) -> f64 {
+    values.sort_by(f64::total_cmp);
+    match values.len() {
+        0 => 0.0,
+        n if n % 2 == 1 => values[n / 2],
+        n => 0.5 * (values[n / 2 - 1] + values[n / 2]),
+    }
+}
+
+/// A finished picture as means of squares, 0 to 255: single grains vanish in them, things do not.
+struct Squares {
+    across: usize,
+    /// Red, green and blue of each square, row by row.
+    means: Vec<[f32; 3]>,
+}
+
+/// The place where two pictures differ most, against what noise alone does there.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Apart {
+    /// Of 255.
+    by: f32,
+    noise: f32,
+    /// Shares of width and height.
+    at: [f32; 2],
+    seen: bool,
+}
+
+impl Squares {
+    fn of(drawn: &Drawn) -> Self {
+        let size = drawn.picture.size();
+        let (width, height) = (size.width as usize, size.height as usize);
+        let side = (SQUARE * width / 1080).max(4);
+        let (across, down) = (width / side, height / side);
+        let mut means = vec![[0.0f32; 3]; across * down];
+        if let Some(pixels) = drawn.picture.pixels().as_f32() {
+            let channels = pixels.len() / (width * height).max(1);
+            for y in 0..down * side {
+                for x in 0..across * side {
+                    let from = channels * (y * width + x);
+                    let to = &mut means[y / side * across + x / side];
+                    (0..3).for_each(|c| to[c] += pixels[from + c] * 255.0 / (side * side) as f32);
+                }
+            }
+        }
+        Self { across, means }
+    }
+
+    /// The same with four by four squares made one.
+    fn larger(&self) -> Self {
+        let (across, down) = (self.across / 4, self.means.len() / self.across.max(1) / 4);
+        let mean = |i: usize| {
+            let (x, y) = (i % across, i / across);
+            let inside = (0..16).map(|k| self.means[(4 * y + k / 4) * self.across + 4 * x + k % 4]);
+            inside.fold([0.0; 3], |sum, one| [0, 1, 2].map(|c| sum[c] + one[c] / 16.0))
+        };
+        Self { across, means: (0..across * down).map(mean).collect() }
+    }
+
+    /// For each square how far it lies from another picture: the most of the three colours.
+    fn differences(&self, other: &Self) -> Vec<f32> {
+        let most = |(a, b): (&[f32; 3], &[f32; 3])| (0..3).map(|c| (a[c] - b[c]).abs()).fold(0.0, f32::max);
+        self.means.iter().zip(&other.means).map(most).collect()
+    }
+
+    /// Where `new` differs most from this picture. `noise` is a picture of the same with another number of samples; what
+    /// it differs by, times `share`, is what the noise of two such pictures does, judged by the squares around each.
+    fn apart(&self, new: &Self, noise: &Self, share: f32) -> Apart {
+        let one = |old: &Self, new: &Self, noise: &Self, least: f32| {
+            let (off, grain) = (old.differences(new), old.differences(noise));
+            let (across, down) = (old.across as isize, (off.len() / old.across.max(1)) as isize);
+            let around = |i: usize| {
+                let (x, y) = (i as isize % across, i as isize / across);
+                let near = (-2..=2).flat_map(|v| (-2..=2).map(move |u| (x + u, y + v)));
+                let near = near.filter(|(x, y)| (0..across).contains(x) && (0..down).contains(y));
+                let squares: Vec<f32> = near.map(|(x, y)| grain[(y * across + x) as usize].powi(2)).collect();
+                share * (squares.iter().sum::<f32>() / squares.len() as f32).sqrt()
+            };
+            let all = off.iter().enumerate().map(|(i, by)| {
+                let (noise, (x, y)) = (around(i), (i as isize % across, i as isize / across));
+                let at = [(x as f32 + 0.5) / across as f32, (y as f32 + 0.5) / down as f32];
+                (by / least.max(BEYOND * noise), Apart { by: *by, noise, at, seen: *by > least.max(BEYOND * noise) })
+            });
+            all.max_by(|a, b| a.0.total_cmp(&b.0)).unwrap_or_default()
+        };
+        let small = one(self, new, noise, SEEN);
+        let large = one(&self.larger(), &new.larger(), &noise.larger(), 0.5 * SEEN);
+        if large.0 > small.0 { large.1 } else { small.1 }
+    }
+}
+
+/// Draws one frame by itself, as it is in the middle of a film: what a bake or the memory of the frame before saves is
+/// saved here as well.
+fn draw(renderer: &mut Renderer, frame: u32) -> Result<Drawn, Error> {
+    let started = renderer.start(frame)?;
+    renderer.finish(started)
+}
+
+/// What trying a change has brought.
+struct Trial {
+    /// Milliseconds a frame, before and after, over the tried frames.
+    old: f64,
+    new: f64,
+    /// The largest share by which the old times of a frame differ among themselves.
+    unrest: f64,
+}
+
+impl Trial {
+    fn gain(&self) -> f64 {
+        (self.old - self.new) / self.old.max(1e-9)
+    }
+}
+
+/// What all trials have in common.
+#[derive(Clone, Copy)]
+struct Bench<'a> {
+    gpu: &'a Device,
+    time: &'a FilmTime,
+    folder: &'a Path,
+    quality: &'a Quality,
+    frames: &'a [u32],
+}
+
+impl<'a> Bench<'a> {
+    fn renderer(&self, scene: &'a Scene) -> Result<Renderer<'a>, Error> {
+        let film = Film { scene, time: self.time, folder: self.folder };
+        let mut renderer = Renderer::new(self.gpu, film, self.quality)?;
+        // two films side by side on one card; the memory of still light is no change that is tried here
+        renderer.remember(0);
+        Ok(renderer)
+    }
+
+    fn try_out(&self, old: &'a Scene, new: &'a Scene, turns: usize) -> Result<Trial, Error> {
+        let (mut before, mut after) = (self.renderer(old)?, self.renderer(new)?);
+        let mut trial = Trial { old: 0.0, new: 0.0, unrest: 0.0 };
+        for frame in self.frames {
+            draw(&mut before, *frame)?;
+            draw(&mut after, *frame)?;
+            let (mut olds, mut news) = (Vec::new(), Vec::new());
+            for _ in 0..turns {
+                olds.push(draw(&mut before, *frame)?.report.gpu_ms);
+                news.push(draw(&mut after, *frame)?.report.gpu_ms);
+            }
+            let least = olds.iter().copied().fold(f64::INFINITY, f64::min);
+            let most = olds.iter().copied().fold(0.0, f64::max);
+            trial.unrest = trial.unrest.max((most - least) / least.max(1e-9));
+            trial.old += median(olds) / self.frames.len() as f64;
+            trial.new += median(news) / self.frames.len() as f64;
+        }
+        Ok(trial)
+    }
+
+    /// Every frame as squares.
+    fn pictures(&self, scene: &'a Scene) -> Result<Vec<Squares>, Error> {
+        let mut renderer = self.renderer(scene)?;
+        self.frames.iter().map(|frame| Ok(Squares::of(&draw(&mut renderer, *frame)?))).collect()
+    }
+}
+
+/// Hours, minutes or seconds, whatever one says.
+fn long(ms: f64) -> String {
+    let s = ms / 1000.0;
+    match s {
+        s if s >= 5400.0 => format!("{:.1} h", s / 3600.0),
+        s if s >= 90.0 => format!("{:.0} min", s / 60.0),
+        s => format!("{s:.0} s"),
+    }
+}
+
+/// A place in the picture in words.
+fn place(at: [f32; 2]) -> String {
+    format!("{:.0} % across, {:.0} % down", 100.0 * at[0], 100.0 * at[1])
+}
+
+fn percent(share: f64) -> String {
+    format!("{:.0} %", 100.0 * share)
+}
+
+fn answer(words: &Words) -> Answer {
+    words.exactly::<0>("no words but flags")?;
+    let path = words.scene();
+    let strikes = words.strikes()?;
+    let loaded = load::scene(&path, || Ok(strikes.clone()))?;
+    let scene = &loaded.scene;
+    let time = film_time(&path, words.get("--time").map(Path::new), words.usage, scene)?;
+    if let Some(error) = Error::all(scene.check_time(&time)) {
+        return Err(error);
+    }
+    let named = words.get("--quality").unwrap_or("final");
+    let quality = resolve_quality(Some(named), None)?;
+    let laid = load::Laid::read(&path, &strikes)?;
+    let written: Vec<&str> =
+        laid.written["objects"].as_array().into_iter().flatten().filter_map(|o| o["name"].as_str()).collect();
+    let changes = changes(scene, &written);
+    let idle = idle(scene);
+    let style = (!idle.is_empty()).then(|| {
+        format!("the style of this film needs all pixels drawn alike: {} do nothing here", idle.join(" and "))
+    });
+    let covered = covered(scene, &time)?;
+    let total = covered.len() as u32;
+    if words.has("--dry-run") {
+        let list: Vec<Value> = changes
+            .iter()
+            .map(|c| json!({"change": c.what, "command": c.command, "loses": c.loses}))
+            .collect();
+        let measured = 2 * TRIED * (1 + TURNS) * FINALISTS.min(changes.len());
+        let pictures = PROBES.min(total) as usize + (4 + FINER as usize) * TRIED + 4 * changes.len() + measured + FINER as usize * TRIED * FINALISTS.min(changes.len());
+        let mut data = json!({"dry_run": true, "would_try": list, "pictures": pictures, "quality": named});
+        if let Some(style) = style {
+            data["note"] = json!(style);
+        }
+        return Ok((data, vec![words.again("speed", "--dry-run")]));
+    }
+
+    let gpu = open_gpu()?;
+    let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    // a rough look at the whole film
+    let rough = resolve_quality(Some("draft"), Some(8))?;
+    let count = PROBES.min(total);
+    let spread: Vec<u32> = (0..count).map(|i| covered[((2 * i + 1) * total / (2 * count)) as usize]).collect();
+    let bench = Bench { gpu: &gpu, time: &time, folder, quality: &rough, frames: &spread };
+    let mut probe = bench.renderer(scene)?;
+    draw(&mut probe, spread[0])?;
+    let mut probes = Vec::new();
+    for frame in &spread {
+        probes.push((*frame, draw(&mut probe, *frame)?.report.gpu_ms));
+    }
+    drop(probe);
+    let frames = stand_for_all(probes.clone(), TRIED);
+    log("speed", format!("frames {frames:?} stand for {total}; {} changes to try", changes.len()));
+
+    // the film as it is: its passes, and how much its noise alone moves the picture
+    let bench = Bench { gpu: &gpu, time: &time, folder, quality: &quality, frames: &frames };
+    let (mut passes, mut now, mut grain) = (BTreeMap::<String, f64>::new(), 0.0, Vec::new());
+    {
+        let mut plain = bench.renderer(scene)?;
+        for frame in &frames {
+            grain.push(Squares::of(&draw(&mut plain, *frame)?));
+            let again = [draw(&mut plain, *frame)?, draw(&mut plain, *frame)?, draw(&mut plain, *frame)?];
+            now += median(again.iter().map(|d| d.report.gpu_ms).collect()) / frames.len() as f64;
+            for pass in &again[2].report.passes {
+                *passes.entry(pass.name.clone()).or_default() += pass.ms / frames.len() as f64;
+            }
+        }
+    }
+    let fine = Quality { samples: FINER * quality.samples, ..quality.clone() };
+    let finer = Bench { quality: &fine, ..bench };
+    let old_pictures = finer.pictures(scene)?;
+    // A quarter of the fine samples are the coarse ones. From that follows how far two fine pictures lie apart by noise.
+    let share = (2.0 / (FINER as f32 - 1.0)).sqrt();
+    // all of them once on the middle frame, then the best ones properly
+    let middle = frames.len() / 2;
+    let short = Bench { frames: &frames[middle..=middle], ..bench };
+    let mut brief = Vec::new();
+    for change in &changes {
+        let trial = short.try_out(scene, &change.scene, 1)?;
+        log("speed", format!("{}: about {} less", change.what, percent(trial.gain())));
+        brief.push((change, trial));
+    }
+    brief.sort_by(|a, b| b.1.gain().total_cmp(&a.1.gain()));
+    let left: Vec<Value> = brief
+        .iter()
+        .skip(FINALISTS)
+        .map(|(c, t)| json!({"change": c.what, "command": c.command, "about_gain_share": t.gain()}))
+        .collect();
+    let mut tried = Vec::new();
+    for (change, _) in brief.iter().take(FINALISTS) {
+        let trial = bench.try_out(scene, &change.scene, TURNS)?;
+        let new_pictures = finer.pictures(&change.scene)?;
+        let each = old_pictures.iter().zip(&new_pictures).zip(&grain);
+        let each = each.map(|((old, new), grain)| old.apart(new, grain, share));
+        let apart = each.max_by(|a, b| (a.seen, a.by - a.noise).partial_cmp(&(b.seen, b.by - b.noise)).unwrap_or(std::cmp::Ordering::Equal));
+        let apart = apart.unwrap_or_default();
+        log("speed", format!("{}: {} less, {apart:?}", change.what, percent(trial.gain())));
+        tried.push((*change, trial, apart));
+    }
+    let unrest = tried.iter().map(|t| t.1.unrest).fold(0.0, f64::max);
+    let quiet = unrest <= QUIET;
+    tried.sort_by(|a, b| b.1.gain().total_cmp(&a.1.gain()));
+
+    let of_probe = |frame: &u32| probes.iter().find(|p| p.0 == *frame).map_or(0.0, |p| p.1);
+    let mean = probes.iter().map(|p| p.1).sum::<f64>() / probes.len() as f64;
+    let chosen = frames.iter().map(of_probe).sum::<f64>() / frames.len() as f64;
+    let a_frame = now * mean / chosen.max(1e-9);
+    let spent: Vec<String> = shares(&passes).iter().map(|(part, share)| format!("{part} {}", percent(*share))).collect();
+    let about = |t: &(&Change, Trial, Apart)| {
+        format!("{}, {:.0} ms ({}) less", t.0.what, t.1.old - t.1.new, percent(t.1.gain()))
+    };
+    let unseen = tried.iter().find(|t| !t.2.seen && t.1.gain() >= WORTH);
+    let most = tried.iter().find(|t| t.1.gain() >= WORTH);
+    let mut says = vec![
+        format!("{a_frame:.0} ms a frame at {named}, {total} frames: {} on the card", long(a_frame * f64::from(total))),
+        spent.join(", "),
+    ];
+    let mut next = Vec::new();
+    if quiet {
+        says.push(match most {
+            Some(t) if t.2.seen => format!("gains most: {}; side by side one sees it, most at {}", about(t), place(t.2.at)),
+            Some(t) => format!("gains most: {}; one does not see it", about(t)),
+            None => format!("none of the {} changes it knows gains {} or more", changes.len(), percent(WORTH)),
+        });
+        if most.is_some_and(|t| t.2.seen) {
+            says.push(match unseen {
+                Some(t) => format!("gains most without being seen: {}", about(t)),
+                None => "nothing it knows gains time without being seen".into(),
+            });
+        }
+        if let Some(t) = unseen {
+            next.push(t.0.command.clone());
+            says.push(format!("do it: {}", t.0.command));
+        } else if let Some(t) = most {
+            says.push(format!("if you can do without it: {}", t.0.command));
+        }
+    } else {
+        says.push(format!("the card is busy: the same frame took up to {} longer. No promise is made; ask again when it is free", percent(unrest)));
+    }
+    if let Some(style) = &style
+        && says.len() < 5
+    {
+        says.push(style.clone());
+    }
+    let list: Vec<Value> = tried
+        .iter()
+        .map(|(change, trial, apart)| {
+            json!({"change": change.what, "command": change.command, "loses": change.loses,
+                "ms_before": trial.old, "ms_after": trial.new, "gain_share": trial.gain(),
+                "seen": apart.seen, "largest_difference_of_255": apart.by, "noise_there_of_255": apart.noise, "at": place(apart.at)})
+        })
+        .collect();
+    let mut data = json!({
+        "says": says, "quality": named, "frames_tried": frames, "ms_a_frame": a_frame, "quiet": quiet,
+        "unrest_share": unrest, "passes_ms": passes, "tried": list, "tried_in_short": left,
+    });
+    if let Some(style) = style {
+        data["note"] = json!(style);
+    }
+    Ok((data, next))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scene(more: Value) -> Scene {
+        let mut scene = json!({"schema": "rendom.scene/1", "name": "t", "frame": [9, 16], "seed": 1, "shots": [],
+            "objects": [{"name": "window", "class": "window", "size": [1, 1, 1], "at": [0, 0, 0], "look": "pane"}],
+            "looks": {"pane": {"kind": "material.pane"}, "lamp": {"kind": "light.small"},
+                "off": {"kind": "light.spot", "values": {"strength": 0}},
+                "fog": {"kind": "air.fog", "values": {"shafts": 2}}, "end": {"kind": "picture.finish"}}});
+        for (key, value) in more.as_object().unwrap() {
+            scene[key] = value.clone();
+        }
+        serde_json::from_value(scene).unwrap()
+    }
+
+    #[test]
+    fn it_knows_what_can_be_changed_and_leaves_out_what_would_change_nothing() {
+        let commands = |scene: &Scene, written: &[&str]| -> Vec<String> {
+            changes(scene, written).iter().map(|c| c.command.replace("rendom scene set ", "")).collect()
+        };
+        let all = commands(&scene(json!({})), &["window"]);
+        let expected = ["speed auto", "looks.fog.values.shafts 0", "looks.lamp.values.strength 0", "window.casts false", "looks.end.values.bounces 1"];
+        assert_eq!(all, expected);
+        // a track would win over the value, a made object has no name in the file, and the word is there already
+        let track = json!({"lamp.strength": [{"at": 0, "value": 1}]});
+        let less = commands(&scene(json!({"speed": "auto", "tracks": track})), &[]);
+        assert_eq!(less, ["looks.fog.values.shafts 0", "looks.end.values.bounces 1"]);
+    }
+
+    #[test]
+    fn frames_stand_for_dear_and_cheap_ones() {
+        let probes = (0..12).map(|i| (i * 10, f64::from((i * 5) % 12))).collect();
+        assert_eq!(stand_for_all(probes, 3).len(), 3);
+        assert_eq!(stand_for_all(vec![(7, 1.0)], 3), [7]);
+        let sorted: Vec<(u32, f64)> = (0..12).map(|i| (i, f64::from(i))).collect();
+        assert_eq!(stand_for_all(sorted, 3), [2, 6, 10]);
+    }
+
+    #[test]
+    fn shares_are_of_the_whole_and_unknown_passes_are_not_lost() {
+        let passes = [("trace", 30.0), ("shadow", 50.0), ("ask", 10.0), ("a new pass", 10.0)];
+        let all = shares(&passes.map(|(name, ms)| (name.to_owned(), ms)).into());
+        assert_eq!(all[0].0, "shadows and lamps");
+        assert!((all[0].1 - 0.6).abs() < 1e-9 && (all.iter().map(|p| p.1).sum::<f64>() - 1.0).abs() < 1e-9);
+        assert_eq!(all.last().unwrap().0, "finishing the picture");
+    }
+
+    #[test]
+    fn a_difference_is_seen_where_it_is_beyond_the_noise_of_its_place() {
+        let picture = |f: &dyn Fn(usize, usize) -> f32| Squares {
+            across: 16,
+            means: (0..16 * 16).map(|i| [f(i % 16, i / 16); 3]).collect(),
+        };
+        let flicker = |x: usize, y: usize| if (x + y) % 2 == 0 { 1.0 } else { -1.0 };
+        // much noise in the upper half, none below
+        let noise = picture(&|x, y| if y < 8 { 3.0 * flicker(x, y) } else { 0.0 });
+        let old = picture(&|_, _| 0.0);
+        let one = |at: (usize, usize), by: f32| {
+            old.apart(&picture(&|x, y| if (x, y) == at { by } else { 0.0 }), &noise, 1.0)
+        };
+        assert!(!one((5, 3), 10.0).seen, "three of noise hide it");
+        assert!(one((5, 3), 13.0).seen);
+        let below = one((5, 13), 3.0);
+        assert!(below.seen && below.at == [5.5 / 16.0, 13.5 / 16.0], "{below:?}");
+        // too little for one square, but not for a large face
+        assert!(!one((5, 13), 1.5).seen);
+        assert!(old.apart(&picture(&|_, y| if y >= 12 { 1.5 } else { 0.0 }), &noise, 1.0).seen);
+        assert!(!old.apart(&old, &noise, 1.0).seen);
+    }
+}
