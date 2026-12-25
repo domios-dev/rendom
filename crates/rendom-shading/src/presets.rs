@@ -349,7 +349,7 @@ pub const PRESETS: &[Preset] = &[
         about: "Pale silver moon disc with faint surface plains and a soft atmospheric halo.",
         values: &[
             ("bright", N(3.0)),
-            ("way", T([-0.25, 1.0, 0.30])),
+            ("way", T([-0.08, 1.0, 0.19])),
             ("size", N(2.8)),
             ("halo", N(0.08)),
             ("halo_size", N(10.0)),

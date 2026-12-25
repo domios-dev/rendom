@@ -1,0 +1,22 @@
+{
+  "schema": "rendom.scene/1",
+  "name": "demo",
+  "frame": [1080, 1920],
+  "seed": 1,
+  "objects": [
+    {"name": "floor", "class": "stage", "size": [40, 40, 0.2], "at": [0, 0, -0.1], "look": "ground", "build": {"kind": "plane"}},
+    {"name": "pillar", "class": "block", "size": [0.8, 0.8, 1.4], "at": [-0.9, 0.5, 0.7], "yaw": 15, "look": "stone"},
+    {"name": "cube", "class": "block", "size": [1.0, 1.0, 1.0], "at": [1.0, 0.0, 0.5], "look": "warm"}
+  ],
+  "looks": {
+    "ground": {"kind": "material.plain", "values": {"colour": [0.04, 0.045, 0.055], "roughness": 0.6}},
+    "stone": {"kind": "material.slate"},
+    "warm": {"kind": "material.plain", "values": {"colour": [0.55, 0.38, 0.20], "roughness": 0.7}},
+    "sun": {"kind": "light.key", "values": {"direction": [-0.5, -0.6, 0.62], "colour": [1.0, 0.92, 0.82], "strength": 2.4}}
+  },
+  "shots": [
+    {"name": "main", "from": 0, "to": 2, "shutter": 0, "camera": [
+      {"at": 0, "pos": [0, -8, 2.2], "target": [0, 0, 0.8], "vfov": 34}
+    ]}
+  ]
+}
