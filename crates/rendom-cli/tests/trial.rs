@@ -196,7 +196,7 @@ fn a_track_of_a_look_is_set_by_its_name_with_the_dot() {
     film.ok("scene set tracks.pane_1.glow.1.value 3 --by anna");
     let track = film.scene()["tracks"]["pane_1.glow"].clone();
     assert_eq!(track, json!([{"at": 0, "value": 1}, {"at": "beat", "value": 3}]));
-    film.ok("scene set tracks.sun.dim '[{\"at\":0,\"value\":1}]' --by anna --dry-run");
+    film.ok("scene set tracks.sun.strength '[{\"at\":0,\"value\":1}]' --by anna --dry-run");
     film.ok("scene apply \"set tracks.pane_1.glow null\" --by anna");
     assert_eq!(film.scene()["tracks"].get("pane_1.glow"), None);
 }
@@ -232,6 +232,72 @@ fn a_part_in_plain_numbers_is_refused_with_the_command_that_repairs_it() {
     film.ok("scene set parts.mark.objects.0.size.2 self/2 parts.mark.objects.1.size.2 self/2 parts.mark.with null --by anna");
     let solved = film.ok("scene show mark");
     assert!(solved.to_string().contains("1.25"), "{solved}");
+}
+
+#[test]
+fn the_tower_and_the_snow_of_the_film_come_from_one_command_each() {
+    let tower = "table make keep --builtin wall class=tower size=[3.6,3.6,9.9] on=island left_of=plinth gap=0.2 look=slate with.thick=0.6 with.course=0.9 with.teeth=0.9 --land beat --scene scene.json --by anna";
+    let snow = "table make flakes --builtin scatter size=[4,3,14] on=island front_of=plinth gap=0.4 look=slate with.count=48 --fall 4 --scene scene.json --by anna";
+    let made = || {
+        let film = Film::new(TOWER);
+        film.ok("scene rm snow --by anna");
+        // Room beside the tower that stands there.
+        film.ok("scene set island.size [40,40,1.5] rock_l.size.x 6 --by anna");
+        let [tower, snow] = [tower, snow].map(|line| film.path(film.ok(line)["files"][0]["file"].as_str().unwrap()));
+        assert_eq!(film.ok("scene check")["failed"], 0);
+        (film, std::fs::read(tower).unwrap(), std::fs::read(snow).unwrap())
+    };
+    let (film, stones, flakes) = made();
+    let (_other, again, flakes_again) = made();
+    assert!(stones == again && flakes == flakes_again, "the same seed, the same bytes");
+
+    let shown = film.ok("table show --scene scene.json --object keep --limit 1");
+    assert!(shown["rows_total"].as_u64().unwrap() > 100, "{shown}");
+    // Said again nothing happens; with another seed only this one is made anew, and its other knobs stay.
+    let rev = film.ok("scene show")["rev"].clone();
+    film.ok(tower);
+    assert_eq!(film.ok("scene show")["rev"], rev);
+    film.ok("table make keep --builtin wall with.seed=5 --scene scene.json --by anna");
+    let with = film.object("keep")["build"]["table"]["made_by"]["with"].clone();
+    assert_eq!((&with["seed"], &with["thick"]), (&json!(5), &json!(0.6)));
+    assert_eq!(film.object("keep")["build"]["operators"][0]["set"]["land"], "beat");
+    // A new size asks for new stones, and the answer names the command.
+    let taller = film.run(&split_cmd("scene scale keep 4/3 --axis z --by anna"));
+    let next: Vec<&str> = taller["next"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    let make = next.iter().find(|next| next.contains("table make")).unwrap();
+    film.ok(make);
+    assert_eq!(film.ok("scene check")["failed"], 0);
+
+    film.refused("table make keep --builtin wall with.cours=1 --scene scene.json --by anna", "scene.unknown_name");
+    film.refused("table make keep --builtin wall --fall 1 --scene scene.json --by anna", "cli.usage");
+}
+
+#[test]
+fn a_pile_grows_upwards_and_can_be_opened() {
+    let film = Film::new(TOWER);
+    film.ok("scene set island.size [40,40,1.5] --by anna");
+    film.ok("scene add box class=block size=[1,1,1] on=island left_of=plinth gap=2 look=slate --by anna");
+    film.ok("scene repeat box --count 5 --along z --gap 0 --by anna");
+    let top = film.ok("probe box/5 --at 3");
+    assert_eq!((&top["box/5"]["gap_m"], &top["box/5"]["stands_on"]), (&json!(0.0), &json!("box/4")), "{top}");
+    film.ok("scene scale box 0.5 --by anna");
+    let whole = film.ok("probe box --at 3");
+    assert_eq!(whole["box"]["size_m"], json!([0.5, 0.5, 2.5]));
+    film.ok("scene split box --by anna");
+    assert_eq!(film.object("box_3")["on"], "box_2");
+    assert_eq!(film.ok("scene check")["failed"], 0);
+}
+
+#[test]
+fn a_column_is_multiplied() {
+    let film = Film::new(TOWER);
+    let size = |film: &Film| film.object("snow")["build"]["table"]["full_size"]["vec3"][0][0].as_f64().unwrap();
+    let before = size(&film);
+    film.ok("table set --scene scene.json --object snow --all --set full_size*=2 --by anna");
+    assert!((size(&film) - 2.0 * before).abs() < 1e-6);
+    film.ok("table set --scene scene.json --object snow --all --set rest_place.z*=0.5 --by anna");
+    film.ok("table set --scene scene.json --object snow --rows 2 --set fall_after*=0.5 --by anna");
+    assert_eq!(film.object("snow")["build"]["table"]["fall_after"]["i32"][2], 6000);
 }
 
 /// Two shots; a stone lands in the first one on `beat`, and rests in the second one.

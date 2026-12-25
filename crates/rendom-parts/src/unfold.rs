@@ -652,7 +652,21 @@ impl Work {
         };
 
         let mut objects = Vec::new();
-        for (copy, spot) in copies.iter().zip(&spots) {
+        // Upwards each copy stands on the one before, in its middle.
+        let pile = entry.get("repeat").filter(|repeat| repeat["along"] == "z");
+        let gap = pile.and_then(|repeat| repeat["gap"].as_f64()).unwrap_or(0.0);
+        let below = copies.iter().map(|copy| {
+            let mut place = Entry::from_iter([("on".to_owned(), copy.name.as_str().into())]);
+            if gap != 0.0 {
+                place.insert("lift".into(), number(gap));
+            }
+            place
+        });
+        let places: Vec<Entry> = match pile {
+            None => copies.iter().map(|_| place.clone()).collect(),
+            Some(_) => std::iter::once(place).chain(below).take(copies.len()).collect(),
+        };
+        for ((copy, spot), place) in copies.iter().zip(&spots).zip(&places) {
             let origin = |member: Option<&str>| Origin {
                 object: name.to_owned(),
                 part: copy.uses.as_ref().map(|uses| uses.part.name.clone()),
@@ -668,13 +682,13 @@ impl Work {
                 one.insert("name".into(), copy.name.as_str().into());
                 one.insert("size".into(), self.written(name, own)?);
                 PLACE.iter().for_each(|key| drop(one.remove(*key)));
-                one.extend(carry(&place, spot));
+                one.extend(carry(place, spot));
                 let mut one = Value::Object(one);
                 own_stones(&mut one, &copy.name)?;
                 objects.push(one);
                 continue;
             };
-            let made = self.place_members(entry, &place, uses, spot, size, yaw)?;
+            let made = self.place_members(entry, place, uses, spot, size, yaw)?;
             let names: Vec<&str> = made.iter().map(name_of).collect();
             for (full, member) in names.iter().zip(&uses.part.objects) {
                 out.made
@@ -1108,9 +1122,13 @@ fn spots(
     let axis = match repeat.get("along").and_then(Value::as_str) {
         Some("x") => 0,
         Some("y") => 1,
-        _ => return Err(wrong("\"along\" is x or y")),
+        Some("z") => 2,
+        _ => return Err(wrong("\"along\" is x, y or z")),
     };
     let gap = metres("gap").ok_or_else(|| wrong("\"gap\" must be a number of metres"))?;
+    if axis == 2 {
+        return Ok((place.clone(), spots));
+    }
     let step = 2.0 * half[axis] + gap;
     for (i, spot) in spots.iter_mut().enumerate() {
         let (i, last) = (i as f64, count as f64 - 1.0);

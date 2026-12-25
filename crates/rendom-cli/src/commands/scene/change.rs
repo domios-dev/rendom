@@ -41,21 +41,13 @@ pub fn cut(text: &str, longest: usize) -> String {
 }
 
 /// Flags that say how a change is made, not what it is.
-const HOW: [&str; 13] = [
-    "--by",
-    "--scene",
-    "--time",
-    "--base-rev",
-    "--expect-rev",
-    "--dry-run",
-    "--again",
-    "--json",
-    "--sheet",
-    "--at",
-    "--quality",
-    "--samples",
-    "--out",
+const HOW: [&str; 8] = [
+    "--by", "--scene", "--time", "--base-rev", "--expect-rev", "--dry-run", "--again", "--json",
 ];
+
+/// Flags that say how the sheet beside a change is drawn. Without a sheet `--at` is a time of the clock, and two times
+/// are two changes.
+const OF_SHEET: [&str; 5] = ["--sheet", "--at", "--quality", "--samples", "--out"];
 
 /// The command as the log keeps it: `move tower 0 1.5 0`.
 pub fn logged(verb: &str, words: &Words) -> String {
@@ -73,7 +65,9 @@ fn line_of(verb: &str, words: &Words) -> String {
     for word in &words.plain {
         text += &format!(" {}", bare(word));
     }
-    for (flag, value) in words.given().filter(|(flag, _)| !HOW.contains(flag)) {
+    for (flag, value) in words
+        .given()
+        .filter(|(flag, _)| !HOW.contains(flag) && !(words.has("--sheet") && OF_SHEET.contains(flag))) {
         text += &format!(" {flag}");
         if !value.is_empty() {
             text += &format!(" {}", bare(value));
@@ -673,6 +667,36 @@ fn to_add_in_words(words: &[String]) -> Result<Vec<SceneOp>, Error> {
     Ok(vec![SceneOp::Add { collection: list_of(&item).to_owned(), item }])
 }
 
+/// The keys of a new or changed thing out of `KEY=VALUE` words, its name among them.
+pub fn keys_and_values(name: &str, pairs: &[String]) -> Result<Map<String, Value>, Error> {
+    if pairs.is_empty() {
+        return Ok(Map::from_iter([("name".to_owned(), json!(name))]));
+    }
+    let words: Vec<String> = std::iter::once(name.to_owned()).chain(pairs.iter().cloned()).collect();
+    match to_add_in_words(&words)?.pop() {
+        Some(SceneOp::Add { item: Value::Object(item), .. }) => Ok(item),
+        _ => unreachable!("words give one thing"),
+    }
+}
+
+/// Writes operations through the check of the scene. Gives the revision.
+pub fn checked(
+    store: &SceneStore,
+    path: &Path,
+    strikes: &rendom_core::Strikes,
+    ops: &[SceneOp],
+    op: &str,
+    options: &MutateOptions,
+) -> Result<u64, Error> {
+    let check = Check { lenient: false, ..Check::new(path, strikes) };
+    let done = store.apply_observed(ops, &shortened(op.to_owned()), options, &check, None);
+    let found = check.found.into_inner();
+    done.map(|done| done.rev).map_err(|error| match found.refused {
+        Some(own) if own.code == error.code => own,
+        _ => of_store(error),
+    })
+}
+
 pub fn add(words: &Words) -> Answer {
     let is_json = |text: &String| text.trim_start().starts_with(['{', '[']);
     let mut ops = Vec::new();
@@ -785,7 +809,7 @@ fn repeat_of(words: &Words) -> Result<SceneOp, Error> {
             json!({"count": count, "around": words.get("--around"), "radius": radius})
         }
         _ => {
-            return Err(words.wrong("a row has --along x|y and --gap METRES, a ring has --around NAME and --radius METRES"));
+            return Err(words.wrong("a row has --along x|y|z and --gap METRES, a ring has --around NAME and --radius METRES"));
         }
     };
     Ok(SceneOp::Set { path: format!("{name}.repeat"), value: plain_numbers(value) })

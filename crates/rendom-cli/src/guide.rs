@@ -145,6 +145,10 @@ pub const LIST_KINDS: &[ListKind] = &[
         summary: "Styles for film.picture (pass a name for knobs)",
     },
     ListKind {
+        name: "tables",
+        summary: "Walls and scattered things that rendom table make builds itself (pass a name for knobs)",
+    },
+    ListKind {
         name: "classes",
         summary: "Real-world size classes and allowed metre ranges",
     },
@@ -449,6 +453,7 @@ pub fn run_list(args: &[String], json_mode: bool) -> Output {
         "materials" => list_materials(),
         "presets" => list_presets(),
         "pictures" => list_pictures(),
+        "tables" => list_tables(),
         "classes" => list_classes(),
         "qualities" => list_qualities(),
         "errors" => list_errors(),
@@ -486,6 +491,7 @@ fn run_list_detail(kind: &str, name: &str, json_mode: bool) -> Output {
         "presets" => detail_preset(name),
         "pictures" => detail_picture(name),
         "operators" => detail_operator(name),
+        "tables" => detail_table(name),
         "classes" => detail_class(name),
         "qualities" => detail_quality(name),
         "errors" => detail_error(name),
@@ -1212,6 +1218,35 @@ fn detail_picture(asked: &str) -> Result<(String, Value, Vec<String>), Error> {
     }
     let item = json!({"name": style.name, "about": style.about, "parameters": rows});
     Ok((text, item, vec!["rendom guide pictures".into()]))
+}
+
+fn list_tables() -> (String, Value, Vec<String>) {
+    let mut text = String::from("BUILT-IN TABLES — run `rendom guide list tables <name>` for knobs\n\n");
+    let mut items = Vec::new();
+    for table in &rendom_parts::BUILTINS {
+        writeln!(text, "  {:<12} {}", table.name, table.about).ok();
+        items.push(json!({"name": table.name, "about": table.about}));
+    }
+    let next = ["rendom guide list tables wall", "rendom help table make"];
+    (text, Value::Array(items), next.map(String::from).to_vec())
+}
+
+fn detail_table(asked: &str) -> Result<(String, Value, Vec<String>), Error> {
+    let table = rendom_parts::Builtin::named(asked)
+        .map_err(|error| Error { code: "cli.unknown_item".into(), ..error })?;
+    let mut text = format!("{} - {}\n\nKNOBS, set with with.KNOB=VALUE\n", table.name, table.about);
+    let mut rows = Vec::new();
+    for knob in table.knobs() {
+        let default = knob.default.as_ref().map_or("none".into(), |default| default.to_string());
+        let tier = if knob.fine { " (fine tuning)" } else { "" };
+        writeln!(text, "  {}: {}, default {default} — {}{tier}", knob.name, knob.allowed(), knob.see).ok();
+        rows.push(json!({
+            "name": knob.name, "unit": knob.unit, "range": knob.range, "default": knob.default,
+            "meaning": knob.see, "primary": !knob.fine,
+        }));
+    }
+    let item = json!({"name": table.name, "about": table.about, "parameters": rows});
+    Ok((text, item, vec!["rendom help table make".into()]))
 }
 
 fn list_classes() -> (String, Value, Vec<String>) {

@@ -5,7 +5,7 @@ mod hook;
 mod read;
 mod together;
 
-pub use change::{logged, made_already, refused, told_already};
+pub use change::{checked, keys_and_values, logged, made_already, refused, told_already};
 pub use read::short;
 
 use crate::commands::probe::{SCENE, TIME};
@@ -878,7 +878,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["scene", "repeat"],
         topic: "changing",
         summary: "Make a row or a ring of one thing.",
-        usage: "rendom scene repeat NAME --count N (--along x|y --gap METRES | --around NAME --radius METRES) --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
+        usage: "rendom scene repeat NAME --count N (--along x|y|z --gap METRES | --around NAME --radius METRES) --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
         args: &[
             Arg {
                 name: "<name>",
@@ -900,9 +900,9 @@ pub const COMMANDS: &[Command] = &[
                 name: "--along",
                 value: "AXIS",
                 required: false,
-                unit: "x or y",
+                unit: "x, y or z",
                 default: "none",
-                about: "A row in this direction.",
+                about: "A row in this direction; z is a pile, each on the one before.",
             },
             Arg {
                 name: "--gap",

@@ -745,6 +745,14 @@ fn a_retake_by_its_bare_name_has_the_digest_of_sound_and_words() {
     film.ok("clock show --takes takes");
 }
 
+#[test]
+fn two_times_of_one_strike_one_after_the_other_are_two_changes() {
+    let film = Film::voice();
+    film.ok("clock set flash --at 1 --by anna");
+    let second = film.ok("clock set flash --at 2 --by anna");
+    assert_eq!((&second["data"]["noop"], &second["data"]["strike"]["tick"]), (&json!(false), &json!(96000)), "{second}");
+}
+
 /// (files to change, commands before, command, exit, code)
 type Case = (fn() -> Film, &'static [&'static str], &'static str, i32, &'static str);
 
