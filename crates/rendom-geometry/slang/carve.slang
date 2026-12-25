@@ -3,6 +3,12 @@
 // structures know all they must know. It fades with the size of a pixel, down to the plain box.
 #include "rendom/shading/block.slang"
 import piece;
+#ifndef SHAPES
+#define SHAPES 0
+#endif
+#if SHAPES
+#include "shape.slang"
+#endif
 
 static const int CARVE_SETS = 3;      // sets of bumps; rendom-shading calls 3 enough for an outline
 static const uint CARVE_STEPS = 96;
@@ -15,6 +21,9 @@ struct Block
     float4 anchor_turn;
     float3 pattern_offset;
     uint seed;
+#if SHAPES
+    bool shaped;            // its planes stand in `near_planes`
+#endif
 };
 
 // How much of the relief is there: 0 where its depth is a pixel or less, all of it from two on.
@@ -38,8 +47,20 @@ Stone carvedStone(Stone s, float share)
 float3 stonePoint(Block b, float3 p) { return rotateBack(b.anchor_turn, p + b.to_anchor) + b.pattern_offset; }
 
 // `s` comes from carvedStone.
+#if SHAPES
+float carvedDistance(Block b, Stone s, float3 p, float pixel, float at)
+#else
 float carvedDistance(Block b, Stone s, float3 p, float pixel)
+#endif
 {
+#if SHAPES
+    if (b.shaped)
+    {
+        float3 point = stonePoint(b, p);
+        float d = bodyDistanceOnRay(at, p, point, s), reach = stone_reach(s), split;
+        return d > reach ? d : d + reach - stone_relief(point, pixel, b.seed, s, CARVE_SETS, split).height;
+    }
+#endif
     return block_distance(p, b.size, stonePoint(b, p), pixel, b.seed, s, CARVE_SETS) + stone_reach(s);
 }
 
@@ -59,12 +80,19 @@ struct Carved
     bool ran_out;
     float t;
     float3 normal;     // of the block with its bevels and chips; the finer relief belongs to the look
+#if SHAPES
+    bool leaves;       // it started in the stone and came out
+#endif
 };
 
 // The stone in its box between `t` and `end`. `face` is the normal of the plain box.
 Carved carve(Block b, Stone s, float share, float pixel, float3 from, float3 way, float t, float end, float3 face, bool any)
 {
+#if SHAPES
+    Carved c = { false, false, t, face, false };
+#else
     Carved c = { false, false, t, face };
+#endif
     s = carvedStone(s, share);
     // Each question to the relief is dear, so the ray goes no finer than a picture can show. A
     // ray that comes from outside stops a tenth of a pixel before the stone; one that starts in
@@ -79,7 +107,11 @@ Carved carve(Block b, Stone s, float share, float pixel, float3 from, float3 way
     {
         bool halving = halves > 0;
         float at = halving ? 0.5 * (before + t) : t;
+#if SHAPES
+        float there = side * carvedDistance(b, s, from + way * at, pixel, at);
+#else
         float there = side * carvedDistance(b, s, from + way * at, pixel);
+#endif
         if (halving)
         {
             if (there < 0.0) { t = at; d = there; } else { before = at; last = there; }
@@ -121,6 +153,14 @@ Carved carve(Block b, Stone s, float share, float pixel, float3 from, float3 way
         steps++;
     }
     float3 p = from + way * c.t;
+#if SHAPES
+    c.leaves = side < 0.0;
+    if (b.shaped)
+    {
+        c.normal = normalize(lerp(face, bodyNormal(p, stonePoint(b, p), pixel, s), saturate(4.0 * share)));
+        return c;
+    }
+#endif
     float3 normal = block_normal(p, b.size, stonePoint(b, p), pixel, b.seed, s);
     // where the relief begins, the normal comes in softly, too
     c.normal = normalize(lerp(face, normal, saturate(4.0 * share)));

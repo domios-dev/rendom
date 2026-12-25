@@ -1,5 +1,6 @@
 //! The passes that build the ray structures and answer rays.
 
+use crate::bodies::Bodies;
 use crate::world::{CAMERA, Field, LIGHT, MIRROR, SHADOW, Seen, World, refused};
 use crate::{Plane, SLANG_FOLDER};
 use bytemuck::{Pod, Zeroable};
@@ -115,7 +116,9 @@ struct WorldParams {
     has_unlit: u32,
     only_unlit: u32,
     each: u32,
-    unused: [u32; 3],
+    widest: f32,
+    has_boxes: u32,
+    goes_on: u32,
 }
 
 /// Everything rays can meet, on the card.
@@ -146,6 +149,8 @@ pub struct Geometry {
     /// What light does not notice, landed or not. In a structure of its own, because the order in which a structure
     /// is built decides which of two stones that share a face is met: snow may have no say in that.
     unlit: Option<Accel>,
+    /// The bodies that are no boxes, if there are any.
+    bodies: Option<Bodies>,
     steps: u32,
 }
 
@@ -189,6 +194,8 @@ pub struct Now {
     unlit: AccelId,
     unlit_ranges: Vec<Range>,
     relief: [BufferId; 2],
+    /// `shape_of` and the other three, as in shape.slang.
+    bodies: Option<([BufferId; 4], f32, bool)>,
     planes: BufferId,
     plane_count: u32,
     counts: BufferId,
@@ -343,6 +350,9 @@ impl Geometry {
             with_field(source("layers"), field)?,
             plain("mask"),
         ];
+        let bodies = Bodies::new(gpu, world)?;
+        let shaped = u32::from(bodies.is_some());
+        let sources = sources.map(|source| source.define("SHAPES", shaped));
         let kernels = FrameKernels::new(&sources, compile)?;
 
         let mut rest: Vec<PieceRest> = Vec::new();
@@ -386,6 +396,7 @@ impl Geometry {
             has_field: field.is_some(),
             flying: None,
             unlit: None,
+            bodies,
             landed: Landed {
                 accel: None,
                 rows: Vec::new(),
@@ -441,6 +452,17 @@ impl Geometry {
     /// The most steps of a march, 256 when nobody changes it. It changes the picture.
     pub fn set_steps(&mut self, steps: u32) {
         self.steps = steps.max(1);
+    }
+
+    /// Memory of the shapes, in bytes: a number for each piece, and the planes and edges of each different body.
+    pub fn shape_bytes(&self) -> u64 {
+        let buffers = self.bodies.iter().flat_map(|b| &b.buffers);
+        buffers.map(Buffer::size).sum()
+    }
+
+    /// Different bodies on the card. Equal shapes are stored once.
+    pub fn shape_count(&self) -> usize {
+        self.bodies.as_ref().map_or(0, |b| b.count)
     }
 
     /// Memory of the ray structures with their scratch room, in bytes.
@@ -503,6 +525,9 @@ impl Geometry {
             }
         };
         let graph_rest = g.buffer(&self.rest);
+        let bodies = self.bodies.as_ref();
+        let bodies = bodies.map(|b| (b.buffers.each_ref().map(|b| g.buffer(b)), b.widest, b.boxes));
+        let shape_of = bodies.map(|(buffers, ..)| buffers[0]);
         let stamp = g.buffer(&self.landed.stamp);
         let rows: Vec<u32> = landed.iter().map(|n| *n as u32).collect();
         let l = &mut self.landed;
@@ -534,6 +559,7 @@ impl Geometry {
                     names: ["place landed", "build landed"],
                     ranges: &down,
                     shape: self.shape.address(),
+                    shape_of,
                 };
                 build.add(g, graph_rest, None, landed);
             }
@@ -554,6 +580,7 @@ impl Geometry {
             unlit_ranges: unlit,
             landed,
             relief: [0, 1].map(|i| g.buffer(&self.relief[i])),
+            bodies,
             planes: g.buffer(&self.planes),
             plane_count: self.plane_count,
             counts,
@@ -632,6 +659,7 @@ struct Build<'a> {
     names: [&'a str; 2],
     ranges: &'a [Range],
     shape: u64,
+    shape_of: Option<BufferId>,
 }
 
 impl Build<'_> {
@@ -653,6 +681,9 @@ impl Build<'_> {
             .write("instances", instances);
         if let Some(now) = now {
             pass = pass.read("now", now);
+        }
+        if let Some(shape_of) = self.shape_of {
+            pass = pass.read("shape_of", shape_of);
         }
         pass.threads([count, 1, 1]);
         g.build_scene(self.names[1], into, instances, count);
@@ -716,6 +747,7 @@ impl Now {
                 names,
                 ranges,
                 shape: self.shape,
+                shape_of: self.bodies.map(|(buffers, ..)| buffers[0]),
             };
             build.add(g, self.graph_rest, places, into);
         }
@@ -743,21 +775,47 @@ impl Now {
         size: [u32; 2],
         mirror: bool,
     ) {
-        let threads = [size[0], size[1], 1];
+        self.trace_from(g, None, rays, hits, size, mirror);
+    }
+
+    /// As [`Now::trace`] for rays that go on where `before`, the hits of an earlier trace, were met: through the
+    /// surface, or back from it. Such a ray starts at `Hit::place` itself and not beside it. The body it comes into
+    /// can only be left, and the one it has left is not met again, so no border is lost or told twice, however thin the
+    /// body is there. This holds for pieces with a shape; a box one looks into gets the box as its shape.
+    #[track_caller]
+    pub fn trace_on(
+        &self,
+        g: &mut Graph,
+        before: BufferId,
+        rays: BufferId,
+        hits: BufferId,
+        size: [u32; 2],
+        mirror: bool,
+    ) {
+        self.trace_from(g, Some(before), rays, hits, size, mirror);
+    }
+
+    #[track_caller]
+    fn trace_from(
+        &self,
+        g: &mut Graph,
+        before: Option<BufferId>,
+        rays: BufferId,
+        hits: BufferId,
+        size: [u32; 2],
+        mirror: bool,
+    ) {
         let kernel = self.kernels.trace.clone();
         let seen = if mirror { MIRROR } else { CAMERA };
-        self.ask(
-            g,
-            "trace",
-            &kernel,
-            rays,
-            size,
-            size[0] * size[1],
-            seen,
-            false,
-        )
-        .write("hits", hits)
-        .threads(threads);
+        let count = size[0] * size[1];
+        // without a hit before, any buffer will do: nobody reads it
+        let known = self.bodies.map(|_| before.unwrap_or(self.planes));
+        let goes_on = before.is_some();
+        let mut pass = self.ask(g, "trace", &kernel, rays, size, count, seen, false, goes_on);
+        if let Some(known) = known {
+            pass = pass.read("before", known);
+        }
+        pass.write("hits", hits).threads([size[0], size[1], 1]);
     }
 
     /// Answers a list of [`Ray`]s with one `u32` each: 1 the way is free, 0 it is not.
@@ -771,9 +829,11 @@ impl Now {
         let threads = [size[0], size[1] * each, 1];
         let count = size[0] * size[1] * each;
         let kernel = self.kernels.shadow.clone();
-        self.ask(g, "shadow", &kernel, rays, size, count, SHADOW, false)
-            .write("free", free)
-            .threads(threads);
+        self.ask(
+            g, "shadow", &kernel, rays, size, count, SHADOW, false, false,
+        )
+        .write("free", free)
+        .threads(threads);
     }
 
     /// As [`Now::shadow`], but only pieces that light does not notice stand in the way: is there one between the camera
@@ -783,7 +843,7 @@ impl Now {
         let threads = [size[0], size[1] * each, 1];
         let count = size[0] * size[1] * each;
         let kernel = self.kernels.shadow.clone();
-        self.ask(g, "unlit", &kernel, rays, size, count, CAMERA, true)
+        self.ask(g, "unlit", &kernel, rays, size, count, CAMERA, true, false)
             .write("free", free)
             .threads(threads);
     }
@@ -800,6 +860,7 @@ impl Now {
         count: u32,
         seen: u32,
         only_unlit: bool,
+        goes_on: bool,
     ) -> rendom_graph::PassBuilder<'g> {
         let moment = self.moment.expect("Now::sample comes before the questions");
         let now = self.now.unwrap_or_else(|| g.buffer(&self.unused_now));
@@ -823,9 +884,16 @@ impl Now {
             ),
             only_unlit: u32::from(only_unlit),
             each: count / (size[0] * size[1]).max(1),
-            unused: [0; 3],
+            widest: self.bodies.map_or(0.0, |(_, widest, _)| widest),
+            has_boxes: u32::from(self.bodies.is_none_or(|(.., boxes)| boxes)),
+            goes_on: u32::from(goes_on),
         };
-        let pass = g.pass(name, kernel);
+        let mut pass = g.pass(name, kernel);
+        if let Some((buffers, ..)) = self.bodies {
+            for (name, buffer) in crate::bodies::NAMES.into_iter().zip(buffers) {
+                pass = pass.read(name, buffer);
+            }
+        }
         let pass = match moment.values {
             Some(values) if kernel.layout().param(VALUES).is_some() => pass.read(VALUES, values),
             _ => pass,
