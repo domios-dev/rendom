@@ -61,7 +61,8 @@ fn seed_fixture(dir: &Path) {
 // =========================================================================
 #[test]
 fn every_material_light_operator_and_part_knob_is_sound_and_refuses_wrong_with_nearest() {
-    // 1. Every built-in material, light, sky, moon, fog, and finish via `guide list materials`
+    // 1. Every built-in material, light, sky, moon, fog, and finish via both `rendom_look::knobs`
+    //    directly from Rust code and `guide list materials`
     for k in &LOOK_KINDS {
         assert!(
             k.first.len() <= 7,
@@ -69,6 +70,28 @@ fn every_material_light_operator_and_part_knob_is_sound_and_refuses_wrong_with_n
             k.name,
             k.first.len()
         );
+        let direct_knobs = rendom_look::knobs(k.name);
+        if k.name != "material.film" {
+            assert!(!direct_knobs.is_empty(), "rendom_look::knobs({}) is empty", k.name);
+            let direct_first = direct_knobs.iter().filter(|kn| !kn.fine).count();
+            assert_eq!(
+                direct_first,
+                k.first.len(),
+                "rendom_look::knobs({}) primary count must match LookKind::first",
+                k.name
+            );
+            for kn in &direct_knobs {
+                assert!(!kn.unit.is_empty(), "{}.{} missing unit", k.name, kn.name);
+                assert!(kn.default.is_some(), "{}.{} missing default", k.name, kn.name);
+                assert!(
+                    kn.see.split_whitespace().count() >= 2,
+                    "{}.{} `see` must be a full visual sentence, got {:?}",
+                    k.name,
+                    kn.name,
+                    kn.see
+                );
+            }
+        }
         let out = run_rendom(&["guide", "list", "materials", k.name, "--json"], None);
         assert_eq!(out.code, 0, "failed for {}: {}", k.name, out.stdout);
         let env = env_json(&out);
@@ -354,9 +377,55 @@ fn knob_sheet_works_for_look_operator_and_part_without_changing_scene() {
             max_diff > 0.02,
             "RED LINE: knob {spec} low and high look the same (max_diff={max_diff})"
         );
+        if spec == "sun.strength" {
+            // Range goes to 1000 while HIGH is capped at 4x default: sheet must explain why!
+            let note = env["data"]["range_note"]
+                .as_str()
+                .expect("capped knob sheet must explain range_note");
+            assert!(note.contains("1000"), "range_note must mention full range: {note}");
+            let hi_note = env["data"]["values"][2]["note"]
+                .as_str()
+                .expect("HIGH tile must carry note when capped");
+            assert!(hi_note.contains("1000"), "HIGH tile note must mention full range: {hi_note}");
+        }
         let img = read_png(&dir.path().join(out_name)).expect("sheet PNG readable");
         assert!(img.width() > 400 && img.height() > 200);
     }
+
+    // Sweeping `flyer.power` AFTER it has already landed (frame 40 > hit@24) triggers barely_visible
+    // and names a better mid-flight time in `better_view` and `next`!
+    let landed = run_rendom(
+        &[
+            "sheet",
+            "--knob",
+            "flyer.power",
+            "--at",
+            "40f",
+            "--samples",
+            "4",
+            "--out",
+            "out/knob_op_landed.png",
+        ],
+        Some(dir.path()),
+    );
+    assert_eq!(landed.code, 0, "landed sheet failed: {}", landed.stdout);
+    let landed_env = env_json(&landed);
+    assert_eq!(landed_env["data"]["barely_visible"], true);
+    let better = landed_env["data"]["better_view"]
+        .as_str()
+        .expect("barely_visible sheet must suggest a better view");
+    assert!(
+        better.contains("--at"),
+        "better_view should suggest a mid-flight --at time, got: {better}"
+    );
+    assert!(
+        landed_env["next"][0]
+            .as_str()
+            .unwrap()
+            .contains("rendom sheet --knob flyer.power --at"),
+        "next should propose retrying at the better time: {}",
+        landed_env["next"]
+    );
 
     // Scene file is bit-for-bit untouched and no history directory was created!
     let after_bytes = std::fs::read_to_string(&scene_path).unwrap();
@@ -437,7 +506,7 @@ fn presets_unfold_with_overrides_stay_right_and_guide_lists_them_from_code() {
             {"name": "ground", "class": "stage", "size": [40, 40, 0.2], "at": [0, 0, -0.1], "look": "wall", "build": {"kind": "plane"}}
         ],
         "looks": {
-            "wall": {"preset": "wet_slate", "values": {"wet": 0.42, "tone_spread": 0.15}},
+            "wall": {"preset": "wet_slate", "values": {"soaked": 0.42, "tone_spread": 0.15}},
             "sun": {"preset": "moonlight", "strength": 2.4}
         },
         "shots": [{"name": "s1", "from": 0, "to": 1, "camera": [{"at": 0, "pos": [0, -8, 2], "target": [0, 0, 0], "vfov": 34}]}]
@@ -457,13 +526,13 @@ fn presets_unfold_with_overrides_stay_right_and_guide_lists_them_from_code() {
     let show_env = env_json(&show);
     let written = &show_env["data"]["written"];
     assert_eq!(written["preset"], "wet_slate");
-    assert_eq!(written["values"]["wet"], 0.42);
+    assert_eq!(written["values"]["soaked"], 0.42);
     assert_eq!(written["values"]["tone_spread"], 0.15);
 
-    // Listing presets again still returns the original unmodified preset defaults (wet: 0.90)
+    // Listing presets again still returns the original unmodified preset defaults (soaked: 0.6)
     let p_again = run_rendom(&["guide", "list", "presets", "wet_slate", "--json"], None);
     let p_env = env_json(&p_again);
-    assert_eq!(p_env["data"]["item"]["values"]["wet"], 0.9);
+    assert_eq!(p_env["data"]["item"]["values"]["soaked"], 0.6);
 }
 
 // =========================================================================
@@ -875,4 +944,172 @@ fn tower_scene_still_gives_identical_frames() {
         img2.pixels(),
         "tower scene frames must have identical decoded pixels"
     );
+}
+
+// =========================================================================
+// Review round: `soaked` FIRST knob (0 = identical bytes), calibrated window
+// presets + warmth sentence, multi-look sheets/variants, shorthand paths,
+// and `scene show <look>` effective values with defaults marked.
+// =========================================================================
+#[test]
+fn soaked_knob_window_presets_multi_look_shorthand_and_scene_show_defaults() {
+    // 1. `soaked` is a FIRST knob on material.slate and material.rock, and 0 leaves Stone bytes untouched
+    for kind in ["material.slate", "material.rock"] {
+        let knobs = rendom_look::knobs(kind);
+        let sk = knobs
+            .iter()
+            .find(|k| k.name == "soaked")
+            .unwrap_or_else(|| panic!("{kind} must expose `soaked`"));
+        assert!(!sk.fine, "`soaked` must be a FIRST knob on {kind}");
+    }
+    let orig = rendom_shading::Look::default();
+    let mut zero_slate = orig.slate;
+    rendom_shading::params::apply_soaked(&mut zero_slate, 0, 0.0).unwrap();
+    assert_eq!(
+        rendom_shading::params::__bytemuck::bytes_of(&orig.slate),
+        rendom_shading::params::__bytemuck::bytes_of(&zero_slate),
+        "soaked=0 must produce exact identical bytes"
+    );
+    let mut wet_slate = orig.slate;
+    rendom_shading::params::apply_soaked(&mut wet_slate, 0, 0.6).unwrap();
+    assert!(wet_slate.wet_from < 0.0, "soaked=0.6 must wet vertical walls too");
+    assert!(wet_slate.wet_flat > orig.slate.wet_flat, "soaked=0.6 must raise wet_flat to prevent sparkle");
+
+    // 2. `wet_slate` and `wet_rock` presets use `soaked`; window presets are calibrated non-red
+    for name in ["wet_slate", "wet_rock"] {
+        let p = rendom_shading::presets::find(name).unwrap();
+        assert!(
+            p.values.iter().any(|(k, _)| *k == "soaked"),
+            "preset {name} must use `soaked`"
+        );
+    }
+    let pane_knobs = rendom_look::knobs("material.pane");
+    let warmth_see = &pane_knobs.iter().find(|k| k.name == "warmth").unwrap().see;
+    assert!(warmth_see.contains("1900") && warmth_see.contains("3300") && warmth_see.contains("5200"));
+    for (name, min_k, max_k) in [("candle_window", 3200.0, 3600.0), ("amber_window", 2900.0, 3300.0)] {
+        let p = rendom_shading::presets::find(name).unwrap();
+        let w = p
+            .values
+            .iter()
+            .find_map(|(k, v)| match (*k, v) {
+                ("warmth", rendom_shading::PresetValue::Number(x)) => Some(*x),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            (min_k..=max_k).contains(&w),
+            "preset {name} warmth {w} should sit in calibrated golden band {min_k}..{max_k}"
+        );
+    }
+
+    // 3. Multi-look knob sheet, wildcard & shorthand paths in `scene set` and `variant new`,
+    //    and `scene show <look>` with defaults included and marked
+    let dir = tempfile::tempdir().unwrap();
+    let scene_json = json!({
+        "schema": "rendom.scene/1",
+        "name": "multi_test",
+        "frame": [540, 960],
+        "seed": 3,
+        "objects": [
+            {"name": "ground", "class": "stage", "size": [60, 60, 0.2], "at": [0, 0, -0.1], "look": "earth", "build": {"kind": "plane"}},
+            {"name": "wall_a", "class": "wall", "size": [3, 3, 6], "at": [-2.2, 0, 3], "look": "slate_a", "build": {"kind": "solid"}},
+            {"name": "wall_b", "class": "wall", "size": [3, 3, 6], "at": [2.2, 0, 3], "look": "slate_b", "build": {"kind": "solid"}}
+        ],
+        "groups": [
+            {"name": "all_slate", "members": ["wall_a", "wall_b"]}
+        ],
+        "looks": {
+            "earth": {"preset": "charcoal"},
+            "slate_a": {"kind": "material.slate"},
+            "slate_b": {"kind": "material.slate"},
+            "sun": {"preset": "moonlight"}
+        },
+        "shots": [
+            {"name": "s1", "from": 0, "to": 1, "camera": [{"at": 0, "pos": [0, -18, 5], "target": [0, 0, 3], "vfov": 35}]}
+        ]
+    });
+    std::fs::write(dir.path().join("scene.json"), serde_json::to_string_pretty(&scene_json).unwrap()).unwrap();
+    std::fs::write(dir.path().join("time.json"), r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
+
+    // `scene show slate_a` includes values in force with defaults marked
+    let show = run_rendom(&["scene", "show", "slate_a"], Some(dir.path()));
+    assert_eq!(show.code, 0, "{}", show.stdout);
+    let show_env = env_json(&show);
+    assert_eq!(show_env["data"]["kind"], "material.slate");
+    assert_eq!(show_env["data"]["values"]["soaked"]["value"], 0.0);
+    assert_eq!(show_env["data"]["values"]["soaked"]["default"], true);
+    assert_eq!(show_env["data"]["values"]["wet"]["value"], 0.9);
+    assert_eq!(show_env["data"]["values"]["wet"]["default"], true);
+
+    // Multi-look knob sheet (`slate_a,slate_b.soaked`) works without changing scene
+    let ks = run_rendom(
+        &[
+            "sheet",
+            "--knob",
+            "slate_a,slate_b.soaked",
+            "--values",
+            "0,0.5,1",
+            "--at",
+            "0f",
+            "--samples",
+            "2",
+            "--out",
+            "out/multi_soaked.png",
+        ],
+        Some(dir.path()),
+    );
+    assert_eq!(ks.code, 0, "{}\n{}", ks.stdout, ks.stderr);
+    let ks_env = env_json(&ks);
+    assert_eq!(ks_env["data"]["knob"]["set_paths"].as_array().unwrap().len(), 2);
+    assert!(ks_env["data"]["max_low_high_diff"].as_f64().unwrap() > 0.05);
+
+    // Wildcard `--set looks.slate_*.values.soaked 0.6` and shorthand `slate_a.wet_from -0.2` in `variant new`
+    let vnew = run_rendom(
+        &[
+            "variant",
+            "new",
+            "rain",
+            "--set",
+            "looks.slate_*.values.soaked",
+            "0.6",
+            "--set",
+            "slate_a.wet_from",
+            "-0.2",
+        ],
+        Some(dir.path()),
+    );
+    assert_eq!(vnew.code, 0, "{}", vnew.stdout);
+    let vnew_env = env_json(&vnew);
+    let differs = vnew_env["data"]["differs"].as_array().unwrap();
+    assert!(differs.iter().any(|d| d["what"] == "looks.slate_a.values.soaked" && d["to"] == 0.6));
+    assert!(differs.iter().any(|d| d["what"] == "looks.slate_b.values.soaked" && d["to"] == 0.6));
+    assert!(differs.iter().any(|d| d["what"] == "looks.slate_a.values.wet_from" && d["to"] == -0.2));
+
+    // Shorthand `slate_a.wet_from -0.3` and wildcard `looks.slate_*.values.soaked 0.6` in `scene set`
+    let sset = run_rendom(
+        &[
+            "scene",
+            "set",
+            "looks.slate_*.values.soaked",
+            "0.6",
+            "slate_a.wet_from",
+            "-0.3",
+            "--by",
+            "goethe",
+        ],
+        Some(dir.path()),
+    );
+    assert_eq!(sset.code, 0, "{}", sset.stdout);
+
+    // Now `scene show slate_a` marks soaked & wet_from as non-default ("written") and derived fields ("soaked")
+    let show2 = run_rendom(&["scene", "show", "slate_a"], Some(dir.path()));
+    assert_eq!(show2.code, 0, "{}", show2.stdout);
+    let show2_env = env_json(&show2);
+    assert_eq!(show2_env["data"]["values"]["soaked"]["value"], 0.6);
+    assert_eq!(show2_env["data"]["values"]["soaked"]["default"], false);
+    assert_eq!(show2_env["data"]["values"]["soaked"]["from"], "written");
+    assert_eq!(show2_env["data"]["values"]["wet_from"]["value"], -0.3);
+    assert_eq!(show2_env["data"]["values"]["wet_from"]["from"], "written");
+    assert_eq!(show2_env["data"]["values"]["chalk"]["default"], false);
+    assert_eq!(show2_env["data"]["values"]["chalk"]["from"], "soaked");
 }

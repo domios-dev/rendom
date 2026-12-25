@@ -7,7 +7,7 @@ use crate::table::{self, Command, Output, edit_distance};
 use rendom_core::{Envelope, Error, Failure};
 use rendom_layout::CLASSES;
 use rendom_look::styles::STYLES;
-use rendom_look::{KINDS as LOOK_KINDS, LookKind, table as look_table};
+use rendom_look::{KINDS as LOOK_KINDS, LookKind, knobs as look_knobs};
 use rendom_motion::evaluate::engine_operators;
 use rendom_motion::operator::ParameterKind;
 use rendom_render::{FileFormat, Quality};
@@ -965,37 +965,6 @@ fn detail_operator(name: &str) -> Result<(String, Value, Vec<String>), Error> {
     Ok((text, item, vec!["rendom guide motions".into()]))
 }
 
-/// Parses `rendom_look::table()` into `kind_name -> Vec<(knob_name, unit, range, default, meaning, primary)>`.
-fn parsed_look_knobs() -> BTreeMap<String, Vec<(String, String, String, String, String, bool)>> {
-    let raw = look_table();
-    let mut map: BTreeMap<String, Vec<(String, String, String, String, String, bool)>> =
-        BTreeMap::new();
-    let mut current: Option<String> = None;
-    for line in raw.lines() {
-        if let Some(rest) = line.strip_prefix("## `") {
-            let kind = rest.split('`').next().unwrap_or_default().to_owned();
-            map.entry(kind.clone()).or_default();
-            current = Some(kind);
-        } else if line.starts_with("| ") && !line.starts_with("| Value |") {
-            let Some(kind) = &current else { continue };
-            let cols: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
-            if cols.len() >= 5 {
-                let primary = cols[0].starts_with("**");
-                let name = cols[0].trim_matches(|c| c == '*' || c == '`').to_owned();
-                map.entry(kind.clone()).or_default().push((
-                    name,
-                    cols[1].to_owned(),
-                    cols[2].to_owned(),
-                    cols[3].to_owned(),
-                    cols[4].to_owned(),
-                    primary,
-                ));
-            }
-        }
-    }
-    map
-}
-
 fn find_look_kind(asked: &str) -> Option<&'static LookKind> {
     LOOK_KINDS.iter().find(|k| {
         k.name == asked
@@ -1051,47 +1020,53 @@ fn detail_material(asked: &str) -> Result<(String, Value, Vec<String>), Error> {
             ),
         ));
     };
-    let all = parsed_look_knobs();
-    let rows = all.get(k.name).cloned().unwrap_or_default();
+    let knobs = look_knobs(k.name);
     let mut text = String::new();
     writeln!(text, "{} - {}", k.name, k.about).ok();
-    if rows.is_empty() {
+    if knobs.is_empty() {
         writeln!(
             text,
             "  Uses a custom Slang file (`\"surface\": \"file.slang\"`) and optional `\"values\"`."
         )
         .ok();
     } else {
-        let primary_count = rows.iter().filter(|r| r.5).count();
+        let primary_count = knobs.iter().filter(|knob| !knob.fine).count();
         writeln!(text).ok();
         if primary_count > 0 {
             writeln!(text, "MAIN KNOBS").ok();
         }
         let mut in_fine = false;
-        for (name, unit, range, default, meaning, primary) in &rows {
+        for knob in &knobs {
+            let primary = !knob.fine;
             if primary_count > 0 && !primary && !in_fine {
                 in_fine = true;
                 writeln!(text).ok();
                 writeln!(text, "FINE TUNING").ok();
             }
+            let range = format_knob_range(&knob.range);
+            let default = knob
+                .default
+                .as_ref()
+                .map_or_else(|| "none".to_owned(), ToString::to_string);
             writeln!(
                 text,
-                "  {name}: {unit}, {range}, default {default} — {meaning}"
+                "  {}: {}, {}, default {} — {}",
+                knob.name, knob.unit, range, default, knob.see
             )
             .ok();
         }
     }
 
-    let params_json: Vec<Value> = rows
+    let params_json: Vec<Value> = knobs
         .iter()
-        .map(|(name, unit, range, default, meaning, primary)| {
+        .map(|knob| {
             json!({
-                "name": name,
-                "unit": unit,
-                "range": range,
-                "default": default,
-                "meaning": meaning,
-                "primary": primary,
+                "name": knob.name,
+                "unit": knob.unit,
+                "range": format_knob_range(&knob.range),
+                "default": knob.default.as_ref().map_or_else(|| "none".to_owned(), ToString::to_string),
+                "meaning": knob.see,
+                "primary": !knob.fine,
             })
         })
         .collect();
@@ -1102,6 +1077,14 @@ fn detail_material(asked: &str) -> Result<(String, Value, Vec<String>), Error> {
         "parameters": params_json,
     });
     Ok((text, item, vec!["rendom guide materials".into()]))
+}
+
+fn format_knob_range(range: &rendom_core::Range) -> String {
+    match range {
+        rendom_core::Range::Numbers([a, b]) => format!("{a} to {b}"),
+        rendom_core::Range::Words(words) => words.iter().map(AsRef::as_ref).collect::<Vec<_>>().join(" | "),
+        rendom_core::Range::Open => "any".to_owned(),
+    }
 }
 
 fn list_presets() -> (String, Value, Vec<String>) {

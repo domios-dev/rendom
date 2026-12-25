@@ -521,7 +521,7 @@ param_block! {
 param_block! {
     /// A window pane with warm light behind it.
     Pane {
-        warmth:       number "kelvin", 1500.0 to 10000.0, [2500.0], "colour temperature of the light behind the pane";
+        warmth:       number "kelvin", 1500.0 to 10000.0, [2500.0], "colour of the window light: 1900 deep red-orange, 3300 warm candle gold, 5200 pale warm cream";
         warmth_spread: number "kelvin", 0.0 to 2000.0, [150.0], "how much one window differs from the next";
         glow:         number "1", 0.0 to 1000.0, [1.9], "brightness of the pane";
         glow_spread:  number "share", 0.0 to 1.0, [0.35], "how much dimmer one window may be than the next";
@@ -588,4 +588,93 @@ param_set! {
         metal: Metal[0],
         post: Post[0],
     }
+}
+
+/// CPU-only compound knob for overall stone wetness on both walls and upward faces.
+/// `0` leaves today's bytes completely unchanged; `0.3` damp, `0.6` rain, `1` streaming.
+pub fn soaked_knob() -> rendom_core::Knob {
+    rendom_core::Knob {
+        name: std::borrow::Cow::Borrowed("soaked"),
+        unit: std::borrow::Cow::Borrowed("share"),
+        range: rendom_core::Range::Numbers([0.0, 1.0]),
+        default: Some(rendom_core::Setting::Number(0.0)),
+        see: std::borrow::Cow::Borrowed(
+            "overall wetness on walls and tops together: 0 dry default, 0.3 damp, 0.6 rain, 1 streaming",
+        ),
+        fine: false,
+    }
+}
+
+/// Applies the compound `soaked` knob (`0..=1`) on CPU to a [`Stone`] parameter block without
+/// changing any GPU struct or shader. `amount == 0.0` is an exact no-op (identical bytes).
+/// `column` selects the material's defaults (`0` = slate, `2` = rock).
+pub fn apply_soaked(stone: &mut Stone, column: usize, amount: f32) -> Result<(), Error> {
+    if !(0.0..=1.0).contains(&amount) {
+        return Err(Error::new(
+            Failure::Refused,
+            "param.outside_range",
+            format!(
+                "soaked is {amount}, allowed is 0 to 1 (share): overall wetness on walls and tops together: 0 dry default, 0.3 damp, 0.6 rain, 1 streaming"
+            ),
+            "Give soaked a value from 0 to 1; the default is 0.",
+        ));
+    }
+    if amount == 0.0 {
+        return Ok(());
+    }
+
+    #[derive(Clone, Copy)]
+    struct Knot {
+        wet: f32,
+        wet_from: f32,
+        wet_to: f32,
+        wet_patches: f32,
+        wet_size: f32,
+        wet_roughness: f32,
+        wet_dark: f32,
+        wet_flat: f32,
+        roughness: f32,
+        chalk: f32,
+        mirror: f32,
+    }
+
+    // 5 evenly spaced knots at s = 0.00, 0.25, 0.50, 0.75, 1.00.
+    // Knot 0 equals the exact Stone defaults; s = 0.60 sits between knots 2 and 3 (calibrated
+    // from trial v4_wet_gold with higher wet_flat and calmer wet_roughness so the wall foot does
+    // not sparkle).
+    const SLATE_KNOTS: [Knot; 5] = [
+        Knot { wet: 0.90, wet_from:  0.45, wet_to:  0.90, wet_patches: 0.50, wet_size: 0.24, wet_roughness: 0.24, wet_dark: 0.45, wet_flat: 0.35, roughness: 0.66, chalk: 0.45, mirror: 0.045 },
+        Knot { wet: 0.94, wet_from: -0.22, wet_to:  0.55, wet_patches: 0.50, wet_size: 0.50, wet_roughness: 0.24, wet_dark: 0.48, wet_flat: 0.48, roughness: 0.54, chalk: 0.34, mirror: 0.048 },
+        Knot { wet: 0.98, wet_from: -0.38, wet_to:  0.28, wet_patches: 0.40, wet_size: 0.70, wet_roughness: 0.20, wet_dark: 0.54, wet_flat: 0.62, roughness: 0.43, chalk: 0.22, mirror: 0.053 },
+        Knot { wet: 1.00, wet_from: -0.55, wet_to:  0.06, wet_patches: 0.28, wet_size: 0.90, wet_roughness: 0.15, wet_dark: 0.62, wet_flat: 0.76, roughness: 0.32, chalk: 0.12, mirror: 0.060 },
+        Knot { wet: 1.00, wet_from: -0.85, wet_to: -0.15, wet_patches: 0.12, wet_size: 1.15, wet_roughness: 0.10, wet_dark: 0.70, wet_flat: 0.88, roughness: 0.20, chalk: 0.04, mirror: 0.068 },
+    ];
+    const ROCK_KNOTS: [Knot; 5] = [
+        Knot { wet: 0.50, wet_from:  0.45, wet_to:  0.90, wet_patches: 0.60, wet_size: 1.50, wet_roughness: 0.45, wet_dark: 0.45, wet_flat: 0.35, roughness: 0.85, chalk: 0.60, mirror: 0.040 },
+        Knot { wet: 0.72, wet_from: -0.18, wet_to:  0.58, wet_patches: 0.54, wet_size: 1.50, wet_roughness: 0.32, wet_dark: 0.50, wet_flat: 0.48, roughness: 0.68, chalk: 0.44, mirror: 0.045 },
+        Knot { wet: 0.88, wet_from: -0.34, wet_to:  0.30, wet_patches: 0.42, wet_size: 1.50, wet_roughness: 0.22, wet_dark: 0.56, wet_flat: 0.60, roughness: 0.52, chalk: 0.28, mirror: 0.052 },
+        Knot { wet: 0.96, wet_from: -0.52, wet_to:  0.10, wet_patches: 0.28, wet_size: 1.50, wet_roughness: 0.15, wet_dark: 0.64, wet_flat: 0.74, roughness: 0.36, chalk: 0.14, mirror: 0.060 },
+        Knot { wet: 1.00, wet_from: -0.80, wet_to: -0.15, wet_patches: 0.12, wet_size: 1.50, wet_roughness: 0.09, wet_dark: 0.72, wet_flat: 0.86, roughness: 0.22, chalk: 0.04, mirror: 0.070 },
+    ];
+
+    let knots = if column == 2 { &ROCK_KNOTS } else { &SLATE_KNOTS };
+    let scaled = (amount * 4.0).clamp(0.0, 4.0);
+    let idx = (scaled.floor() as usize).min(3);
+    let t = scaled - idx as f32;
+    let a = knots[idx];
+    let b = knots[idx + 1];
+    let lerp = |x: f32, y: f32| x + (y - x) * t;
+
+    stone.wet = lerp(a.wet, b.wet);
+    stone.wet_from = lerp(a.wet_from, b.wet_from);
+    stone.wet_to = lerp(a.wet_to, b.wet_to);
+    stone.wet_patches = lerp(a.wet_patches, b.wet_patches);
+    stone.wet_size = lerp(a.wet_size, b.wet_size);
+    stone.wet_roughness = lerp(a.wet_roughness, b.wet_roughness);
+    stone.wet_dark = lerp(a.wet_dark, b.wet_dark);
+    stone.wet_flat = lerp(a.wet_flat, b.wet_flat);
+    stone.roughness = lerp(a.roughness, b.roughness);
+    stone.chalk = lerp(a.chalk, b.chalk);
+    stone.mirror = lerp(a.mirror, b.mirror);
+    Ok(())
 }

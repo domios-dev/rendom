@@ -32,7 +32,7 @@ mod look;
 pub mod styles;
 
 pub use bake::first_cells;
-pub use kinds::{KINDS, LookKind, table};
+pub use kinds::{KINDS, LookKind, check, knobs, table};
 pub use look::{
     BAKE_SAMPLES, Baked, BakedCells, Compile, DETAIL_ROWS, Film, Finished, Look, MEMORY_BYTES,
     Memory, Moment, Names, Rays, Seen, Sums, Values, bake_size,

@@ -215,7 +215,7 @@ impl Laid {
         }
         let solved = unfolded.solve(strikes)?;
         let mut faults = solved.scene.check_in(folder);
-        faults.extend(crate::commands::knobs::check_looks(&solved.scene));
+        faults.extend(rendom_look::check(&solved.scene));
         faults.extend(rendom_look::styles::check(&solved.scene));
         Ok(Self { written, unfolded, solved, strikes: strikes.clone(), old, faults })
     }

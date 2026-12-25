@@ -469,6 +469,20 @@ fn is_simple(scene: &Value, op: &SceneOp) -> bool {
 /// Operations that the store has no word for become new sections of the scene. One member of a
 /// part or a repeat is not changed alone.
 fn refine(scene: &Value, ops: Vec<SceneOp>) -> Result<Made, Error> {
+    let mut expanded_ops = Vec::with_capacity(ops.len());
+    for op in ops {
+        if let SceneOp::Set { path, value } = op {
+            for target_path in crate::commands::knobs::expand_set_path(scene, &path)? {
+                expanded_ops.push(SceneOp::Set {
+                    path: target_path,
+                    value: value.clone(),
+                });
+            }
+        } else {
+            expanded_ops.push(op);
+        }
+    }
+    let ops = expanded_ops;
     for op in &ops {
         for name in targets(op) {
             rendom_parts::guard(scene, name)?;

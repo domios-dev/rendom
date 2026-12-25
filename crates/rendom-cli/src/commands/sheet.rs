@@ -3,7 +3,10 @@
 //! the scene).
 
 use crate::commands::draw::{film_time, open_gpu, render_frames, render_value_at, resolve_frame, resolve_quality};
-use crate::commands::knobs::{apply_in_memory, choose_samples, format_setting, resolve_knob, setting_to_json};
+use crate::commands::knobs::{
+    KnobTarget, ResolvedKnob, apply_all_in_memory, choose_samples, format_setting, resolve_knobs,
+    setting_to_json,
+};
 use crate::commands::probe::{SCENE, TIME};
 use crate::commands::words::{Words, file, tidy};
 use crate::commands::{frame_file_path, of_output, parse_range, read_text, total_frames};
@@ -497,9 +500,19 @@ fn run_knob_sheet(words: &Words) -> Answer {
         )
     })?;
 
-    let resolved = resolve_knob(&written, spec)?;
+    let resolved_list = resolve_knobs(&written, spec)?;
+    let primary = &resolved_list[0];
+    let target_label = if resolved_list.len() == 1 {
+        primary.target_label.clone()
+    } else {
+        resolved_list
+            .iter()
+            .map(|r| r.target_label.as_str())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
     let chosen = choose_samples(
-        &resolved,
+        primary,
         words.get("--low"),
         words.get("--high"),
         words.get("--values"),
@@ -515,11 +528,11 @@ fn run_knob_sheet(words: &Words) -> Answer {
     let frame_idx = resolve_frame(at_raw, &time)?;
 
     let gpu = open_gpu()?;
-    let mut tiles = Vec::with_capacity(chosen.len());
-    let mut value_records = Vec::with_capacity(chosen.len());
+    let mut tiles = Vec::with_capacity(chosen.samples.len());
+    let mut value_records = Vec::with_capacity(chosen.samples.len());
 
-    for (role, setting) in &chosen {
-        let candidate = apply_in_memory(&written, &resolved, setting);
+    for choice in &chosen.samples {
+        let candidate = apply_all_in_memory(&written, &resolved_list, &choice.setting);
         let (frame, _) = render_value_at(&gpu, &candidate, &path, &time, &quality, frame_idx)?;
         let color = frame
             .color()
@@ -533,85 +546,455 @@ fn run_knob_sheet(words: &Words) -> Answer {
             })?
             .image()
             .clone();
-        let value_label = format_setting(setting, &resolved.knob.unit);
-        tiles.push(KnobTile::new(role.clone(), value_label.clone(), color));
-        value_records.push(json!({
-            "role": role.to_ascii_lowercase(),
-            "value": setting_to_json(setting),
+        let value_label = format_setting(&choice.setting, &primary.knob.unit);
+        let mut tile = KnobTile::new(choice.role.clone(), value_label.clone(), color);
+        if let Some(note) = &choice.note {
+            tile = tile.with_note(note.clone());
+        }
+        tiles.push(tile);
+        let mut rec = json!({
+            "role": choice.role.to_ascii_lowercase(),
+            "value": setting_to_json(&choice.setting),
             "label": value_label,
-        }));
+        });
+        if let Some(note) = &choice.note
+            && let Some(obj) = rec.as_object_mut()
+        {
+            obj.insert("note".into(), Value::String(note.clone()));
+        }
+        value_records.push(rec);
     }
 
-    let default_label = resolved
+    let default_label = primary
         .knob
         .default
         .as_ref()
-        .map(|s| format_setting(s, &resolved.knob.unit))
+        .map(|s| format_setting(s, &primary.knob.unit))
         .unwrap_or_else(|| "none".to_owned());
-    let current_label = resolved
-        .current
-        .as_ref()
-        .filter(|cur| Some(*cur) != resolved.knob.default.as_ref())
-        .map(|cur| format_setting(cur, &resolved.knob.unit));
+    let current_label = if resolved_list.len() == 1 {
+        primary
+            .current
+            .as_ref()
+            .filter(|cur| Some(*cur) != primary.knob.default.as_ref())
+            .map(|cur| format_setting(cur, &primary.knob.unit))
+    } else {
+        None
+    };
 
-    let raw_range = resolved.knob.allowed();
-    let clean_range = if resolved.knob.unit == "1" {
+    let raw_range = primary.knob.allowed();
+    let clean_range = if primary.knob.unit == "1" {
         raw_range.strip_suffix(" 1").unwrap_or(&raw_range).to_owned()
     } else {
         raw_range
     };
 
+    let better = suggest_better_view(&base_loaded.scene, &written, &time, &resolved_list, frame_idx);
+
     let opts = KnobSheetOptions {
-        target: resolved.target_label.clone(),
-        knob: resolved.knob.name.to_string(),
-        unit: resolved.knob.unit.to_string(),
+        target: target_label.clone(),
+        knob: primary.knob.name.to_string(),
+        unit: primary.knob.unit.to_string(),
         range: clean_range,
         default_label: default_label.clone(),
-        see: resolved.knob.see.to_string(),
+        see: primary.knob.see.to_string(),
         at: Some(at_raw.to_owned()),
         current: current_label,
+        range_note: chosen.range_note.clone(),
+        better_view: Some(better.message.clone()),
         ..Default::default()
     };
     let built = build_knob_sheet(&tiles, &opts)?;
     let default_out = format!(
         "out/knob_{}_{}.png",
-        slug(&resolved.target_label),
-        slug(&resolved.knob.name)
+        slug(&target_label),
+        slug(&primary.knob.name)
     );
     let out_path = output_png(words, &default_out)?;
     write_sheet_png(&built.image, &out_path)?;
 
     let high_val = chosen
+        .samples
         .last()
-        .map(|(_, s)| setting_to_json(s).to_string())
+        .map(|c| setting_to_json(&c.setting).to_string())
         .unwrap_or_default();
-    let data = json!({
+    let set_paths: Vec<&str> = resolved_list.iter().map(|r| r.set_path.as_str()).collect();
+    let mut data = json!({
         "mode": "knob",
         "file": file(&out_path),
         "at": at_raw,
         "frame": frame_idx,
         "scene_unchanged": true,
         "knob": {
-            "target": resolved.target_label,
-            "name": resolved.knob.name,
-            "unit": resolved.knob.unit,
-            "range": resolved.knob.allowed(),
-            "default": resolved.knob.default.as_ref().map(setting_to_json),
-            "see": resolved.knob.see,
-            "fine": resolved.knob.fine,
-            "set_path": resolved.set_path,
+            "target": target_label,
+            "name": primary.knob.name,
+            "unit": primary.knob.unit,
+            "range": primary.knob.allowed(),
+            "default": primary.knob.default.as_ref().map(setting_to_json),
+            "see": primary.knob.see,
+            "fine": primary.knob.fine,
+            "set_path": primary.set_path,
+            "set_paths": set_paths,
         },
         "values": value_records,
         "mean_low_high_diff": built.data.mean_low_high_diff,
         "max_low_high_diff": built.data.max_low_high_diff,
+        "barely_visible": built.data.barely_visible,
         "image_size": built.data.image_size,
         "tiles": built.data.tiles,
     });
-    let next = vec![format!(
+    if let Some(note) = &built.data.range_note
+        && let Some(obj) = data.as_object_mut()
+    {
+        obj.insert("range_note".into(), Value::String(note.clone()));
+    }
+    if let Some(hint) = &built.data.better_view
+        && let Some(obj) = data.as_object_mut()
+    {
+        obj.insert("better_view".into(), Value::String(hint.clone()));
+    }
+    let mut next = Vec::new();
+    if built.data.barely_visible
+        && let Some(retry_at) = better.retry_at
+    {
+        next.push(format!("rendom sheet --knob {spec} --at {retry_at}"));
+    }
+    let next_set_target = if resolved_list.len() == 1 {
+        primary.set_path.clone()
+    } else {
+        spec.to_owned()
+    };
+    next.push(format!(
         "rendom scene set {} {} --dry-run",
-        resolved.set_path, high_val
-    )];
+        next_set_target, high_val
+    ));
     Ok((tidy(data), next))
+}
+
+struct BetterView {
+    message: String,
+    retry_at: Option<String>,
+}
+
+/// Finds a better shot or time when a knob's LOW and HIGH look nearly identical at `frame_idx`:
+/// checks operator motion windows, zero-valued tracks on the same look, and the shot/time where
+/// the affected object fills the most of the frame.
+fn suggest_better_view(
+    scene: &rendom_scene::Scene,
+    written: &Value,
+    time: &FilmTime,
+    resolved_list: &[ResolvedKnob],
+    frame_idx: u32,
+) -> BetterView {
+    let resolved = &resolved_list[0];
+    let current_tick = time.rate.frame_to_tick(i64::from(frame_idx));
+    let current_sec = current_tick.0 as f64 / rendom_core::TICKS_PER_SECOND as f64;
+
+    // 1. Operator knob: if the operator is idle/landed at `current_tick`, name a mid-motion time.
+    if let KnobTarget::OperatorNode {
+        object_name,
+        node_name,
+    } = &resolved.target
+        && let Some(mid_sec) = operator_active_moment(written, time, object_name, node_name, current_sec)
+    {
+        let at_str = format_sec_short(mid_sec);
+        return BetterView {
+            message: format!(
+                "Better time: --at {at_str} (when \"{object_name}.{node_name}\" is in motion; at {current_sec:.2}s it is already at rest or not started)."
+            ),
+            retry_at: Some(at_str),
+        };
+    }
+
+    // 2. Look knob with another track on the same look (e.g. `tower_pane.glow` == 0 before `tower.hit`):
+    if let KnobTarget::Look { look_name } = &resolved.target
+        && let Some(active_sec) = look_track_active_moment(scene, time, look_name, resolved.knob.name.as_ref(), current_tick)
+    {
+        let at_str = format_sec_short(active_sec);
+        return BetterView {
+            message: format!(
+                "Better time: --at {at_str} (at {current_sec:.2}s a track on \"{look_name}\" keeps it dark/off)."
+            ),
+            retry_at: Some(at_str),
+        };
+    }
+
+    // 3. Scan every shot and sample several moments to find where the affected object is largest on screen.
+    let mut target_objs = Vec::new();
+    for r in resolved_list {
+        for n in target_object_names(scene, written, r) {
+            if !target_objs.contains(&n) {
+                target_objs.push(n);
+            }
+        }
+    }
+    let current_share = frame_height_share(scene, time, current_tick, &target_objs);
+    let mut best: Option<(String, f64, f32)> = None;
+    for shot in &scene.shots {
+        let Ok(from_tick) = shot.from.resolve(&time.strikes) else {
+            continue;
+        };
+        let Ok(to_tick) = shot.to.resolve(&time.strikes) else {
+            continue;
+        };
+        if to_tick.0 <= from_tick.0 {
+            continue;
+        }
+        let steps = 8i64;
+        for s in 0..=steps {
+            let t = from_tick.0 + (to_tick.0 - from_tick.0 - 1).max(0) * s / steps;
+            let tick = rendom_core::Tick(t);
+            let share = frame_height_share(scene, time, tick, &target_objs);
+            if share > best.as_ref().map_or(0.0, |b| b.2) {
+                let sec = t as f64 / rendom_core::TICKS_PER_SECOND as f64;
+                best = Some((shot.name.to_string(), sec, share));
+            }
+        }
+    }
+
+    let upward_note = if matches!(resolved.knob.name.as_ref(), "wet" | "snow") {
+        " (this knob only affects upward-facing surfaces; try a higher/closer shot or test roughness)"
+    } else {
+        ""
+    };
+
+    if let Some((best_shot, best_sec, best_share)) = best {
+        let best_pct = (best_share * 100.0).round() as u32;
+        let cur_pct = (current_share * 100.0).round() as u32;
+        if best_share > current_share * 1.15 && (best_sec - current_sec).abs() > 0.1 {
+            let at_str = format_sec_short(best_sec);
+            return BetterView {
+                message: format!(
+                    "Better view: shot \"{best_shot}\" at --at {at_str} (target fills ~{best_pct}% of frame height vs ~{cur_pct}% here){upward_note}."
+                ),
+                retry_at: Some(at_str),
+            };
+        }
+        return BetterView {
+            message: format!(
+                "Largest view in this film is shot \"{best_shot}\" at --at {} (~{best_pct}% of frame height){upward_note}.",
+                format_sec_short(best_sec)
+            ),
+            retry_at: None,
+        };
+    }
+
+    BetterView {
+        message: format!(
+            "Target is small or off-screen at {current_sec:.2}s{upward_note}; pick a closer shot or time."
+        ),
+        retry_at: None,
+    }
+}
+
+fn format_sec_short(sec: f64) -> String {
+    let rounded = (sec * 100.0).round() / 100.0;
+    let s = format!("{rounded:.2}");
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    format!("{trimmed}s")
+}
+
+fn operator_active_moment(
+    written: &Value,
+    time: &FilmTime,
+    object_name: &str,
+    node_name: &str,
+    current_sec: f64,
+) -> Option<f64> {
+    let objects = written.get("objects")?.as_array()?;
+    let obj = objects
+        .iter()
+        .find(|o| o.get("name").and_then(Value::as_str) == Some(object_name))?;
+    let nodes = obj.pointer("/build/operators")?.as_array()?;
+    let node = nodes
+        .iter()
+        .find(|n| n.get("name").and_then(Value::as_str) == Some(node_name))?;
+    let op = node.get("operator").and_then(Value::as_str)?;
+    let set = node.get("set")?;
+
+    let resolve_when = |v: &Value| -> Option<f64> {
+        let when: rendom_core::When = serde_json::from_value(v.clone()).ok()?;
+        let tick = when.resolve(&time.strikes).ok()?;
+        Some(tick.0 as f64 / rendom_core::TICKS_PER_SECOND as f64)
+    };
+
+    match op {
+        "arrival" => {
+            let land = resolve_when(set.get("land")?)?;
+            let flight = set.get("flight").and_then(Value::as_f64).unwrap_or(0.6);
+            let start = (land - flight).max(0.0);
+            if current_sec < start || current_sec >= land {
+                Some(start + (land - start) * 0.5)
+            } else {
+                None
+            }
+        }
+        "fall" | "grow" => {
+            let at = resolve_when(set.get("at")?)?;
+            let lasts = set
+                .get("lasts")
+                .or_else(|| set.get("span"))
+                .and_then(Value::as_f64)
+                .unwrap_or(1.0);
+            let end_sec = time.end.0 as f64 / rendom_core::TICKS_PER_SECOND as f64;
+            let mid = (at + lasts * 0.5).min((end_sec - 0.05).max(0.0));
+            if (current_sec - mid).abs() > 0.1 {
+                Some(mid)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn look_track_active_moment(
+    scene: &rendom_scene::Scene,
+    time: &FilmTime,
+    look_name: &str,
+    knob_name: &str,
+    current_tick: rendom_core::Tick,
+) -> Option<f64> {
+    let prefix = format!("{look_name}.");
+    let state_now = rendom_scene::state_at(scene, &time.strikes, current_tick).ok()?;
+    for (track_name, track) in &scene.tracks {
+        let Some(field) = track_name.as_str().strip_prefix(&prefix) else {
+            continue;
+        };
+        if field == knob_name {
+            continue;
+        }
+        let now_val = state_now.values.get(track_name).copied().unwrap_or(1.0);
+        if now_val.abs() > 1e-4 {
+            continue;
+        }
+        for key in &track.keys {
+            if key.value.abs() > 1e-4
+                && let Ok(tick) = key.at.resolve(&time.strikes)
+            {
+                return Some(tick.0 as f64 / rendom_core::TICKS_PER_SECOND as f64);
+            }
+        }
+    }
+    None
+}
+
+fn target_object_names(
+    scene: &rendom_scene::Scene,
+    written: &Value,
+    resolved: &ResolvedKnob,
+) -> Vec<String> {
+    match &resolved.target {
+        KnobTarget::Look { look_name } => {
+            let matching: Vec<String> = scene
+                .objects
+                .iter()
+                .filter(|o| o.look.as_str() == look_name)
+                .map(|o| o.name.to_string())
+                .collect();
+            if matching.is_empty() {
+                scene.objects.iter().map(|o| o.name.to_string()).collect()
+            } else {
+                matching
+            }
+        }
+        KnobTarget::OperatorNode { object_name, .. } => vec![object_name.clone()],
+        KnobTarget::PartObject { object_name } => {
+            let prefix = format!("{object_name}.");
+            let members: Vec<String> = scene
+                .objects
+                .iter()
+                .filter(|o| o.name.as_str() == object_name || o.name.as_str().starts_with(&prefix))
+                .map(|o| o.name.to_string())
+                .collect();
+            if members.is_empty() {
+                vec![object_name.clone()]
+            } else {
+                members
+            }
+        }
+        KnobTarget::PartDef { part_name } => {
+            let mut out = Vec::new();
+            if let Some(objs) = written.get("objects").and_then(Value::as_array) {
+                for obj in objs {
+                    if obj.get("part").and_then(Value::as_str) == Some(part_name)
+                        && let Some(n) = obj.get("name").and_then(Value::as_str)
+                    {
+                        let prefix = format!("{n}.");
+                        out.extend(
+                            scene
+                                .objects
+                                .iter()
+                                .filter(|o| o.name.as_str() == n || o.name.as_str().starts_with(&prefix))
+                                .map(|o| o.name.to_string()),
+                        );
+                    }
+                }
+            }
+            out
+        }
+        KnobTarget::PictureStyle => scene.objects.iter().map(|o| o.name.to_string()).collect(),
+    }
+}
+
+fn frame_height_share(
+    scene: &rendom_scene::Scene,
+    time: &FilmTime,
+    tick: rendom_core::Tick,
+    names: &[String],
+) -> f32 {
+    let Ok(state) = rendom_scene::state_at(scene, &time.strikes, tick) else {
+        return 0.0;
+    };
+    let cam = state.camera;
+    let fwd = [
+        cam.target[0] - cam.pos[0],
+        cam.target[1] - cam.pos[1],
+        cam.target[2] - cam.pos[2],
+    ];
+    let fwd_len = (fwd[0] * fwd[0] + fwd[1] * fwd[1] + fwd[2] * fwd[2]).sqrt();
+    if fwd_len < 1e-5 {
+        return 0.0;
+    }
+    let fwd = [fwd[0] / fwd_len, fwd[1] / fwd_len, fwd[2] / fwd_len];
+    let half_tan = (cam.vfov.to_radians() * 0.5).tan().max(1e-4);
+
+    let mut min_p = [f32::INFINITY; 3];
+    let mut max_p = [f32::NEG_INFINITY; 3];
+    let mut any = false;
+    for obj in &state.objects {
+        if !names.iter().any(|n| n == obj.name.as_str()) {
+            continue;
+        }
+        let Ok(wbox) = obj.space() else {
+            continue;
+        };
+        for corner in wbox.corners() {
+            for a in 0..3 {
+                min_p[a] = min_p[a].min(corner[a]);
+                max_p[a] = max_p[a].max(corner[a]);
+            }
+            any = true;
+        }
+    }
+    if !any {
+        return 0.0;
+    }
+    let center = [
+        (min_p[0] + max_p[0]) * 0.5,
+        (min_p[1] + max_p[1]) * 0.5,
+        (min_p[2] + max_p[2]) * 0.5,
+    ];
+    let rel = [
+        center[0] - cam.pos[0],
+        center[1] - cam.pos[1],
+        center[2] - cam.pos[2],
+    ];
+    let depth = rel[0] * fwd[0] + rel[1] * fwd[1] + rel[2] * fwd[2];
+    if depth <= 0.1 {
+        return 0.0;
+    }
+    let height = (max_p[2] - min_p[2]).max(max_p[0] - min_p[0]).max(max_p[1] - min_p[1]);
+    (height / (2.0 * depth * half_tan)).clamp(0.0, 1.0)
 }
 
 fn obtain_contact_frames(

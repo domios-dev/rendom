@@ -71,7 +71,7 @@ pub const COMMANDS: &[Command] = &[
                 required: true,
                 unit: "path and JSON/word value (may repeat)",
                 default: "none (required)",
-                about: "One or more key/value differences (e.g. --set person.screen.x 72).",
+                about: "One or more key/value differences (e.g. --set slate_wall.soaked 0.6 or --set looks.slate_*.values.soaked 0.6).",
             },
             SCENE,
             TIME,
@@ -373,7 +373,17 @@ fn create_variant(
         }
         None => Default::default(),
     };
-    let pair_refs: Vec<(&str, Value)> = pairs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+    let (_, current_scene) = store.load().map_err(of_store)?;
+    let mut expanded_pairs: Vec<(String, Value)> = Vec::with_capacity(pairs.len());
+    for (k, v) in pairs {
+        for target_path in crate::commands::knobs::expand_set_path(&current_scene, k)? {
+            expanded_pairs.push((target_path, v.clone()));
+        }
+    }
+    let pair_refs: Vec<(&str, Value)> = expanded_pairs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.clone()))
+        .collect();
     let dry = rendom_store::MutateOptions {
         dry_run: true,
         expect_rev: None,

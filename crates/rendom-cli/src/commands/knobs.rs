@@ -4,71 +4,16 @@
 use crate::load::unfold_presets;
 use crate::table::edit_distance;
 use rendom_core::{Error, Failure, Knob, Range, Setting};
-use rendom_look::{KINDS as LOOK_KINDS, styles::STYLES, table as look_table};
+use rendom_look::{KINDS as LOOK_KINDS, knobs as look_knobs_builtin, styles::STYLES};
 use rendom_motion::evaluate::engine_operators;
 use rendom_parts::read_parts;
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 
 /// Returns every knob of a built-in look kind (`material.*`, `light.*`, `air.*`, `picture.*`) as
-/// real [`Knob`] records with primary (`!fine`) knobs first.
+/// real [`Knob`] records directly from `rendom-look`, with primary (`!fine`) knobs first.
 pub fn look_knobs(kind_name: &str) -> Vec<Knob> {
-    all_look_knobs().remove(kind_name).unwrap_or_default()
-}
-
-/// Parses `rendom_look::table()` into real [`Knob`] structs for every built-in look kind.
-pub fn all_look_knobs() -> BTreeMap<String, Vec<Knob>> {
-    let raw = look_table();
-    let mut map: BTreeMap<String, Vec<Knob>> = BTreeMap::new();
-    let mut current: Option<String> = None;
-    for line in raw.lines() {
-        if let Some(rest) = line.strip_prefix("## `") {
-            let kind = rest.split('`').next().unwrap_or_default().to_owned();
-            map.entry(kind.clone()).or_default();
-            current = Some(kind);
-        } else if line.starts_with("| ") && !line.starts_with("| Value |") {
-            let Some(kind) = &current else { continue };
-            let cols: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
-            if cols.len() >= 5 {
-                let primary = cols[0].starts_with("**");
-                let name = cols[0].trim_matches(|c| c == '*' || c == '`').to_owned();
-                let unit = cols[1].to_owned();
-                let range = parse_range_col(cols[2]);
-                let default = parse_default_col(cols[3]);
-                let see = cols[4].to_owned();
-                map.entry(kind.clone()).or_default().push(Knob {
-                    name: Cow::Owned(name),
-                    unit: Cow::Owned(unit),
-                    range,
-                    default,
-                    see: Cow::Owned(see),
-                    fine: !primary,
-                });
-            }
-        }
-    }
-    map
-}
-
-fn parse_range_col(col: &str) -> Range {
-    if let Some((a, b)) = col.split_once(" to ")
-        && let (Ok(lo), Ok(hi)) = (a.trim().parse::<f32>(), b.trim().parse::<f32>())
-    {
-        return Range::Numbers([lo, hi]);
-    }
-    Range::Open
-}
-
-fn parse_default_col(col: &str) -> Option<Setting> {
-    let trimmed = col.trim();
-    if let Ok(x) = trimmed.parse::<f32>() {
-        return Some(Setting::Number(x));
-    }
-    if let Ok(arr) = serde_json::from_str::<[f32; 3]>(trimmed) {
-        return Some(Setting::Three(arr));
-    }
-    None
+    look_knobs_builtin(kind_name)
 }
 
 /// Where a resolved knob lives inside the written scene JSON.
@@ -100,6 +45,394 @@ pub struct ResolvedKnob {
     pub knob: Knob,
     /// Current value in the scene if explicitly set (or from preset).
     pub current: Option<Setting>,
+}
+
+/// Resolves one or more targets from `<spec>` — supporting single targets (`slate_wall.soaked`),
+/// comma-separated targets (`slate_wall,slate_roof.soaked`), wildcards (`slate_*.soaked`,
+/// `looks.slate_*.values.soaked`), and group names (`tower_stones.soaked`).
+pub fn resolve_knobs(scene: &Value, spec: &str) -> Result<Vec<ResolvedKnob>, Error> {
+    let spec = spec.trim();
+    let Some((raw_left, raw_knob)) = spec.rsplit_once('.') else {
+        return Err(Error::new(
+            Failure::Usage,
+            "knob.unknown",
+            format!("\"{spec}\" must have the form <thing>.<knob>"),
+            "write e.g. `slate.soaked`, `slate_wall,slate_roof.soaked`, `slate_*.soaked`, or `west_tower.roof`",
+        ));
+    };
+    let knob_name = raw_knob.trim();
+    let mut left = raw_left.trim();
+    if let Some(stripped) = left.strip_suffix(".values") {
+        left = stripped;
+    }
+
+    let mut expanded = scene.clone();
+    unfold_presets(&mut expanded)?;
+
+    let explicit_look = left.strip_prefix("looks.");
+    let target_expr = explicit_look.unwrap_or(left);
+
+    // Multi-target expansion: comma list, wildcard `*`, or group name referencing member looks.
+    let multi_names = expand_target_names(&expanded, target_expr, explicit_look.is_some())?;
+    if let Some(names) = multi_names {
+        let mut out = Vec::with_capacity(names.len());
+        for name in names {
+            let sub_spec = if explicit_look.is_some() {
+                format!("looks.{name}.{knob_name}")
+            } else {
+                format!("{name}.{knob_name}")
+            };
+            out.push(resolve_knob(scene, &sub_spec)?);
+        }
+        return Ok(out);
+    }
+
+    Ok(vec![resolve_knob(scene, spec)?])
+}
+
+/// Expands comma-separated names, wildcard globs (`slate_*`), or group names (`tower_stones`)
+/// into concrete target names. Returns `Ok(None)` when `expr` is a plain single target.
+fn expand_target_names(
+    expanded: &Value,
+    expr: &str,
+    looks_only: bool,
+) -> Result<Option<Vec<String>>, Error> {
+    let look_keys: Vec<String> = expanded
+        .get("looks")
+        .and_then(Value::as_object)
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+
+    let has_multi_syntax = expr.contains(',') || expr.contains('*');
+    if !has_multi_syntax {
+        // Check if `expr` is a group name (and not a direct look, object, or part name).
+        let is_look = look_keys.iter().any(|k| k == expr);
+        let is_object = find_object(expanded, expr).is_some();
+        let is_part = expanded
+            .get("parts")
+            .and_then(Value::as_object)
+            .is_some_and(|p| p.contains_key(expr));
+        if !looks_only && !is_look && !is_object && !is_part {
+            if let Some(looks) = group_member_looks(expanded, expr)
+                && !looks.is_empty()
+            {
+                return Ok(Some(looks));
+            }
+        }
+        return Ok(None);
+    }
+
+    let mut matched: Vec<String> = Vec::new();
+    for raw_piece in expr.split(',') {
+        let piece = raw_piece.trim();
+        if piece.is_empty() {
+            continue;
+        }
+        if piece.contains('*') {
+            let mut hits: Vec<String> = look_keys
+                .iter()
+                .filter(|k| glob_matches(piece, k))
+                .cloned()
+                .collect();
+            if hits.is_empty() && !looks_only {
+                if let Some(objs) = expanded.get("objects").and_then(Value::as_array) {
+                    for obj in objs {
+                        if let Some(n) = obj.get("name").and_then(Value::as_str)
+                            && glob_matches(piece, n)
+                        {
+                            hits.push(n.to_owned());
+                        }
+                    }
+                }
+            }
+            if hits.is_empty() {
+                return Err(unknown_target(expanded, expanded, piece));
+            }
+            for h in hits {
+                if !matched.contains(&h) {
+                    matched.push(h);
+                }
+            }
+        } else if !looks_only
+            && !look_keys.iter().any(|k| k == piece)
+            && find_object(expanded, piece).is_none()
+            && let Some(looks) = group_member_looks(expanded, piece)
+            && !looks.is_empty()
+        {
+            for l in looks {
+                if !matched.contains(&l) {
+                    matched.push(l);
+                }
+            }
+        } else if !matched.iter().any(|m| m == piece) {
+            matched.push(piece.to_owned());
+        }
+    }
+    if matched.is_empty() {
+        return Err(unknown_target(expanded, expanded, expr));
+    }
+    Ok(Some(matched))
+}
+
+/// Returns the distinct look names used by member objects of group `group_name`.
+fn group_member_looks(scene: &Value, group_name: &str) -> Option<Vec<String>> {
+    let groups = scene.get("groups")?.as_array()?;
+    let group = groups
+        .iter()
+        .find(|g| g.get("name").and_then(Value::as_str) == Some(group_name))?;
+    let members = group.get("members")?.as_array()?;
+    let mut looks = Vec::new();
+    for m in members {
+        let Some(obj_name) = m.as_str() else { continue };
+        if let Some(obj) = find_object(scene, obj_name)
+            && let Some(look_name) = obj.get("look").and_then(Value::as_str)
+            && !looks.iter().any(|l| l == look_name)
+        {
+            looks.push(look_name.to_owned());
+        }
+    }
+    Some(looks)
+}
+
+/// Simple `*` wildcard matcher (case-sensitive, matching ASCII/UTF-8 names).
+fn glob_matches(pattern: &str, text: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect();
+    if parts.len() == 1 {
+        return pattern == text;
+    }
+    let mut rest = text;
+    if !parts[0].is_empty() {
+        let Some(after) = rest.strip_prefix(parts[0]) else {
+            return false;
+        };
+        rest = after;
+    }
+    let last = *parts.last().unwrap();
+    if !last.is_empty() {
+        let Some(before) = rest.strip_suffix(last) else {
+            return false;
+        };
+        rest = before;
+    }
+    for middle in &parts[1..parts.len() - 1] {
+        if middle.is_empty() {
+            continue;
+        }
+        let Some(idx) = rest.find(middle) else {
+            return false;
+        };
+        rest = &rest[idx + middle.len()..];
+    }
+    true
+}
+
+/// Applies `setting` to every resolved target in one cloned in-memory scene JSON value.
+pub fn apply_all_in_memory(scene: &Value, resolved: &[ResolvedKnob], setting: &Setting) -> Value {
+    let mut out = scene.clone();
+    for r in resolved {
+        out = apply_in_memory(&out, r, setting);
+    }
+    out
+}
+
+/// Expands shorthand and multi-look set paths into canonical `looks.<name>.values.<knob>` paths
+/// so `slate_wall.wet_from`, `slate_wall,slate_roof.soaked`, `slate_*.soaked`,
+/// `looks.slate_*.values.soaked`, and `tower_stones.soaked` all work identically in `scene set`,
+/// `scene apply`, and `variant new --set`. All other paths pass through unchanged.
+pub fn expand_set_path(scene: &Value, raw_path: &str) -> Result<Vec<String>, Error> {
+    let path = raw_path.trim();
+    // 1. Canonical look paths with wildcard or comma list: `looks.<pattern>.values.<knob>` or `looks.<pattern>.<field>`
+    if let Some(rest) = path.strip_prefix("looks.") {
+        if let Some((look_expr, tail)) = rest.split_once('.')
+            && (look_expr.contains('*') || look_expr.contains(','))
+        {
+            let names = expand_target_names(scene, look_expr, true)?
+                .unwrap_or_else(|| vec![look_expr.to_owned()]);
+            return Ok(names
+                .into_iter()
+                .map(|n| format!("looks.{n}.{tail}"))
+                .collect());
+        }
+        return Ok(vec![path.to_owned()]);
+    }
+
+    // 2. Shorthand `<look_or_pattern_or_group>.<knob>` (two dot-separated segments)
+    let segments: Vec<&str> = path.split('.').collect();
+    if segments.len() == 2 {
+        let left = segments[0];
+        let key = segments[1];
+        let reserved = [
+            "looks", "objects", "groups", "parts", "shots", "tracks", "film", "frame", "seed",
+            "name", "schema",
+        ];
+        if reserved.contains(&left) {
+            return Ok(vec![path.to_owned()]);
+        }
+        let structural_look_key = matches!(key, "kind" | "preset" | "surface" | "values");
+
+        // Exact look name shorthand: `slate_wall.wet_from` -> `looks.slate_wall.values.wet_from`
+        if scene
+            .get("looks")
+            .and_then(Value::as_object)
+            .is_some_and(|looks| looks.contains_key(left))
+        {
+            let full = if structural_look_key {
+                format!("looks.{left}.{key}")
+            } else {
+                format!("looks.{left}.values.{key}")
+            };
+            return Ok(vec![full]);
+        }
+
+        // Wildcard or comma list of looks (e.g. `slate_*.soaked`, `slate_wall,slate_roof.soaked`)
+        if left.contains('*') || left.contains(',') {
+            let names = expand_target_names(scene, left, true)?
+                .unwrap_or_else(|| vec![left.to_owned()]);
+            return Ok(names
+                .into_iter()
+                .map(|n| {
+                    if structural_look_key {
+                        format!("looks.{n}.{key}")
+                    } else {
+                        format!("looks.{n}.values.{key}")
+                    }
+                })
+                .collect());
+        }
+
+        // Group shorthand when `left` is a group and `key` is a knob of its member looks
+        // (and not a group field like `members` or `scale`!).
+        if !matches!(key, "members" | "scale" | "name")
+            && find_object(scene, left).is_none()
+            && let Some(member_looks) = group_member_looks(scene, left)
+            && !member_looks.is_empty()
+        {
+            let mut expanded = scene.clone();
+            let _ = unfold_presets(&mut expanded);
+            let all_have_knob = member_looks.iter().all(|ln| {
+                expanded
+                    .pointer(&format!("/looks/{ln}/kind"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| look_knobs(kind).iter().any(|k| k.name == key))
+            });
+            if all_have_knob {
+                return Ok(member_looks
+                    .into_iter()
+                    .map(|n| format!("looks.{n}.values.{key}"))
+                    .collect());
+            }
+        }
+    }
+
+    Ok(vec![path.to_owned()])
+}
+
+/// Computes the effective knob values in force for `look_name`, including defaults (marked with
+/// `"default": true`), preset values, and the effect of `soaked` on stone materials.
+pub fn effective_look_values(scene: &Value, look_name: &str) -> Option<(String, Value)> {
+    let raw_look = scene.get("looks")?.get(look_name)?;
+    let preset_name = raw_look.get("preset").and_then(Value::as_str);
+    let mut expanded = scene.clone();
+    let _ = unfold_presets(&mut expanded);
+    let exp_look = expanded.get("looks")?.get(look_name)?;
+    let kind = exp_look.get("kind").and_then(Value::as_str)?.to_owned();
+    let knobs = look_knobs(&kind);
+    if knobs.is_empty() {
+        return Some((kind, Value::Object(Map::new())));
+    }
+
+    let raw_values = raw_look.get("values").and_then(Value::as_object);
+    let exp_values = exp_look.get("values").and_then(Value::as_object);
+
+    // If `soaked` is active on material.slate or material.rock, compute the resulting Stone struct
+    // so every affected fine knob reflects the exact value in force on the GPU!
+    let soaked_amount = exp_values
+        .and_then(|m| m.get("soaked"))
+        .and_then(Value::as_f64)
+        .map(|v| v as f32)
+        .filter(|v| *v > 0.0);
+    let soaked_stone = soaked_amount.and_then(|amt| {
+        let col = match kind.as_str() {
+            "material.slate" => 0,
+            "material.rock" => 2,
+            _ => return None,
+        };
+        let mut look_defaults = rendom_shading::Look::default();
+        let stone = if col == 0 {
+            &mut look_defaults.slate
+        } else {
+            &mut look_defaults.rock
+        };
+        rendom_shading::params::apply_soaked(stone, col, amt).ok()?;
+        Some(*stone)
+    });
+
+    let mut out = Map::new();
+    for knob in &knobs {
+        let kname = knob.name.as_ref();
+        let default_json = knob
+            .default
+            .as_ref()
+            .map(setting_to_json)
+            .unwrap_or(Value::Null);
+        let written_override = raw_values
+            .and_then(|m| m.get(kname))
+            .or_else(|| {
+                if preset_name.is_some()
+                    && !matches!(kname, "preset" | "kind" | "values" | "surface")
+                {
+                    raw_look.get(kname)
+                } else {
+                    None
+                }
+            });
+        let preset_override = if written_override.is_none() {
+            exp_values.and_then(|m| m.get(kname))
+        } else {
+            None
+        };
+
+        let (val, is_default, source) = if let Some(v) = written_override {
+            (v.clone(), false, "written")
+        } else if let Some(v) = preset_override {
+            (v.clone(), false, "preset")
+        } else if let Some(stone) = &soaked_stone
+            && let Some(sv) = stone_soaked_field_json(stone, kname)
+            && sv != default_json
+        {
+            (sv, false, "soaked")
+        } else {
+            (default_json, true, "default")
+        };
+
+        let mut entry = Map::new();
+        entry.insert("value".into(), val);
+        entry.insert("default".into(), Value::Bool(is_default));
+        if !is_default {
+            entry.insert("from".into(), Value::String(source.into()));
+        }
+        out.insert(kname.to_owned(), Value::Object(entry));
+    }
+
+    Some((kind, Value::Object(out)))
+}
+
+fn stone_soaked_field_json(stone: &rendom_shading::Stone, field: &str) -> Option<Value> {
+    let v = match field {
+        "wet" => stone.wet,
+        "wet_from" => stone.wet_from,
+        "wet_to" => stone.wet_to,
+        "wet_patches" => stone.wet_patches,
+        "wet_size" => stone.wet_size,
+        "wet_roughness" => stone.wet_roughness,
+        "wet_dark" => stone.wet_dark,
+        "wet_flat" => stone.wet_flat,
+        "roughness" => stone.roughness,
+        "chalk" => stone.chalk,
+        "mirror" => stone.mirror,
+        _ => return None,
+    };
+    Some(setting_to_json(&Setting::Number(v)))
 }
 
 /// Resolves `<thing>.<knob>` (or `looks.<thing>.<knob>`, `<object>.<node>.<knob>`,
@@ -451,14 +784,29 @@ fn unknown_target(scene: &Value, expanded: &Value, asked: &str) -> Error {
     )
 }
 
-/// Computes `(role, Setting)` triples (`LOW`, `DEFAULT`, `HIGH`, or word options) for a knob.
-/// Optional `low_override` / `high_override` / `explicit_values` are validated against `knob`.
+/// One chosen sample for a knob sheet, with an optional short note when it stops short of the range.
+#[derive(Debug, Clone)]
+pub struct SampleChoice {
+    pub role: String,
+    pub setting: Setting,
+    pub note: Option<String>,
+}
+
+/// Samples chosen for a knob sheet plus an optional overall note explaining any auto-capped bounds.
+#[derive(Debug, Clone)]
+pub struct ChosenSamples {
+    pub samples: Vec<SampleChoice>,
+    pub range_note: Option<String>,
+}
+
+/// Computes `LOW`, `DEFAULT`, `HIGH` (or word options) for a knob, noting whenever an automatic
+/// bound stops short of the full allowed range and why.
 pub fn choose_samples(
     resolved: &ResolvedKnob,
     low_override: Option<&str>,
     high_override: Option<&str>,
     explicit_values: Option<&str>,
-) -> Result<Vec<(String, Setting)>, Error> {
+) -> Result<ChosenSamples, Error> {
     let knob = &resolved.knob;
     if let Some(raw_list) = explicit_values {
         let parts: Vec<&str> = split_values(raw_list);
@@ -470,7 +818,7 @@ pub fn choose_samples(
                 "write e.g. --values 0.1,0.5,0.9",
             ));
         }
-        let mut out = Vec::with_capacity(parts.len());
+        let mut samples = Vec::with_capacity(parts.len());
         for (i, raw) in parts.iter().enumerate() {
             let setting = parse_setting_for_knob(raw, knob)?;
             let valid = knob.setting(Some(setting))?;
@@ -479,19 +827,30 @@ pub fn choose_samples(
             } else {
                 format!("#{}", i + 1)
             };
-            out.push((role, valid));
+            samples.push(SampleChoice {
+                role,
+                setting: valid,
+                note: None,
+            });
         }
-        return Ok(out);
+        return Ok(ChosenSamples {
+            samples,
+            range_note: None,
+        });
     }
 
     match (&knob.range, &knob.default) {
         (Range::Words(words), Some(Setting::Word(def))) => {
-            let mut out = Vec::new();
+            let mut samples = Vec::new();
             for word in words.iter() {
                 let role = if word == def { "DEFAULT" } else { word.as_ref() };
-                out.push((role.to_ascii_uppercase(), Setting::Word(word.clone())));
+                samples.push(SampleChoice {
+                    role: role.to_ascii_uppercase(),
+                    setting: Setting::Word(word.clone()),
+                    note: None,
+                });
             }
-            if out.len() < 2 {
+            if samples.len() < 2 {
                 return Err(Error::new(
                     Failure::Refused,
                     "knob.unsupported",
@@ -499,39 +858,102 @@ pub fn choose_samples(
                     "choose a knob with multiple values",
                 ));
             }
-            Ok(out)
+            Ok(ChosenSamples {
+                samples,
+                range_note: None,
+            })
         }
         (Range::Numbers([min, max]), Some(Setting::Number(def))) => {
-            let (auto_low, auto_high) = smart_scalar_bounds(knob, *min, *max, *def, resolved.current.as_ref());
-            let low = match low_override {
-                Some(raw) => knob.setting(Some(parse_setting_for_knob(raw, knob)?))?,
-                None => Setting::Number(auto_low),
+            let bounds = smart_scalar_bounds(knob, *min, *max, *def, resolved.current.as_ref());
+            let (low, low_note) = match low_override {
+                Some(raw) => (
+                    knob.setting(Some(parse_setting_for_knob(raw, knob)?))?,
+                    None,
+                ),
+                None => (Setting::Number(bounds.low), bounds.low_note),
             };
-            let high = match high_override {
-                Some(raw) => knob.setting(Some(parse_setting_for_knob(raw, knob)?))?,
-                None => Setting::Number(auto_high),
+            let (high, high_note) = match high_override {
+                Some(raw) => (
+                    knob.setting(Some(parse_setting_for_knob(raw, knob)?))?,
+                    None,
+                ),
+                None => (Setting::Number(bounds.high), bounds.high_note),
             };
-            Ok(vec![
-                ("LOW".into(), low),
-                ("DEFAULT".into(), Setting::Number(*def)),
-                ("HIGH".into(), high),
-            ])
+            let range_note = if low_override.is_none() || high_override.is_none() {
+                if low_note.is_some() || high_note.is_some() {
+                    bounds.range_note
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            Ok(ChosenSamples {
+                samples: vec![
+                    SampleChoice {
+                        role: "LOW".into(),
+                        setting: low,
+                        note: low_note,
+                    },
+                    SampleChoice {
+                        role: "DEFAULT".into(),
+                        setting: Setting::Number(*def),
+                        note: None,
+                    },
+                    SampleChoice {
+                        role: "HIGH".into(),
+                        setting: high,
+                        note: high_note,
+                    },
+                ],
+                range_note,
+            })
         }
         (Range::Numbers([min, max]), Some(Setting::Three(def))) => {
-            let (auto_low, auto_high) = smart_three_bounds(knob, *min, *max, *def, resolved.current.as_ref());
-            let low = match low_override {
-                Some(raw) => knob.setting(Some(parse_setting_for_knob(raw, knob)?))?,
-                None => Setting::Three(auto_low),
+            let bounds = smart_three_bounds(knob, *min, *max, *def, resolved.current.as_ref());
+            let (low, low_note) = match low_override {
+                Some(raw) => (
+                    knob.setting(Some(parse_setting_for_knob(raw, knob)?))?,
+                    None,
+                ),
+                None => (Setting::Three(bounds.low), bounds.low_note),
             };
-            let high = match high_override {
-                Some(raw) => knob.setting(Some(parse_setting_for_knob(raw, knob)?))?,
-                None => Setting::Three(auto_high),
+            let (high, high_note) = match high_override {
+                Some(raw) => (
+                    knob.setting(Some(parse_setting_for_knob(raw, knob)?))?,
+                    None,
+                ),
+                None => (Setting::Three(bounds.high), bounds.high_note),
             };
-            Ok(vec![
-                ("LOW".into(), low),
-                ("DEFAULT".into(), Setting::Three(*def)),
-                ("HIGH".into(), high),
-            ])
+            let range_note = if low_override.is_none() || high_override.is_none() {
+                if low_note.is_some() || high_note.is_some() {
+                    bounds.range_note
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            Ok(ChosenSamples {
+                samples: vec![
+                    SampleChoice {
+                        role: "LOW".into(),
+                        setting: low,
+                        note: low_note,
+                    },
+                    SampleChoice {
+                        role: "DEFAULT".into(),
+                        setting: Setting::Three(*def),
+                        note: None,
+                    },
+                    SampleChoice {
+                        role: "HIGH".into(),
+                        setting: high,
+                        note: high_note,
+                    },
+                ],
+                range_note,
+            })
         }
         (Range::Open, None) => Err(Error::new(
             Failure::Refused,
@@ -548,66 +970,142 @@ pub fn choose_samples(
     }
 }
 
+struct ScalarBounds {
+    low: f32,
+    high: f32,
+    low_note: Option<String>,
+    high_note: Option<String>,
+    range_note: Option<String>,
+}
+
+struct ThreeBounds {
+    low: [f32; 3],
+    high: [f32; 3],
+    low_note: Option<String>,
+    high_note: Option<String>,
+    range_note: Option<String>,
+}
+
 /// Picks visually meaningful, always-in-range `(low, high)` bounds for a scalar knob so that
-/// low and high always show a clear, usable difference instead of clipping to pure black/white.
+/// low and high always show a clear, usable difference instead of clipping to pure black/white,
+/// and records why a bound stopped short of the full range.
 fn smart_scalar_bounds(
     knob: &Knob,
     min: f32,
     max: f32,
     def: f32,
     current: Option<&Setting>,
-) -> (f32, f32) {
+) -> ScalarBounds {
     let center = match current {
         Some(Setting::Number(c)) if c.is_finite() => *c,
         _ => def,
     };
-    let span = max - min;
     let name = knob.name.as_ref();
     let unit = knob.unit.as_ref();
+    let unit_suffix = if unit.is_empty() || unit == "1" {
+        String::new()
+    } else {
+        format!(" {unit}")
+    };
 
     // Exposure in stops: +-2 stops around default is dramatically visible without pure black/white.
     if unit == "stops" {
-        return ((def - 2.0).clamp(min, max), (def + 2.0).clamp(min, max));
+        let low = (def - 2.0).clamp(min, max);
+        let high = (def + 2.0).clamp(min, max);
+        let low_note = (low > min + 1e-4).then(|| format!("-2 stops; min {}", format_f32(min)));
+        let high_note = (high < max - 1e-4).then(|| format!("+2 stops; max {}", format_f32(max)));
+        let range_note = (low_note.is_some() || high_note.is_some()).then(|| {
+            format!(
+                "windowed to +-2 stops around default to avoid pure black/white (full range {} to {}{unit_suffix}); pass --low/--high to try further",
+                format_f32(min),
+                format_f32(max),
+            )
+        });
+        return ScalarBounds { low, high, low_note, high_note, range_note };
     }
     // World heights like `floor` with huge symmetric bounds: step +-5 m around current/default.
     if min < -100.0 && max > 100.0 {
-        return ((center - 5.0).clamp(min, max), (center + 5.0).clamp(min, max));
+        let low = round_clean((center - 5.0).clamp(min, max));
+        let high = round_clean((center + 5.0).clamp(min, max));
+        let low_note = (low > min + 1e-4).then(|| format!("-5 m; min {}", format_f32(min)));
+        let high_note = (high < max - 1e-4).then(|| format!("+5 m; max {}", format_f32(max)));
+        let range_note = (low_note.is_some() || high_note.is_some()).then(|| {
+            format!(
+                "windowed to +-5 m around current scene height (full range {} to {}{unit_suffix}); pass --low/--high to try further",
+                format_f32(min),
+                format_f32(max),
+            )
+        });
+        return ScalarBounds { low, high, low_note, high_note, range_note };
     }
     // Huge positive ranges (strength, glow, flight, dense, haze, far, pool, swirl, etc.):
     if max >= 50.0 && unit != "kelvin" && unit != "degrees" {
-        let anchor = if def > 0.0 {
-            def
+        let (anchor, anchor_label) = if def > 0.0 {
+            (def, "default")
         } else if center > 0.0 {
-            center
+            (center, "current")
         } else {
-            1.0
+            (1.0, "unit 1")
         };
-        let low = if min == 0.0 {
+        let low = round_clean(if min == 0.0 {
             0.0
         } else {
             (anchor * 0.25).clamp(min, max)
-        };
+        });
         let mult = if matches!(name, "dense" | "haze" | "halo") {
             6.0
         } else {
             4.0
         };
-        let mut high = (anchor * mult).clamp(min, max);
+        let mut high = round_clean((anchor * mult).clamp(min, max));
         if (high - low).abs() < 1e-5 {
             high = max;
         }
-        return (round_clean(low), round_clean(high));
+        let low_note = (low > min + 1e-4).then(|| format!("0.25x {anchor_label}; min {}", format_f32(min)));
+        let high_note = (high < max - 1e-4).then(|| {
+            format!(
+                "{}x {anchor_label}; range -> {}{unit_suffix}",
+                format_f32(mult),
+                format_f32(max),
+            )
+        });
+        let range_note = (low_note.is_some() || high_note.is_some()).then(|| {
+            format!(
+                "HIGH chosen at {}x {anchor_label} so mid-tones stay readable (range goes to {}{unit_suffix}); pass --high or --values to try further",
+                format_f32(mult),
+                format_f32(max),
+            )
+        });
+        return ScalarBounds { low, high, low_note, high_note, range_note };
     }
     // Micro-relief heights/depths where max is 50x-1000x default (e.g. hew_depth, ripple_height, bevel):
     if min == 0.0 && def > 0.0 && max / def > 30.0 {
-        let high = (def * 12.0).min(max);
-        return (0.0, round_clean(high));
+        let high = round_clean((def * 12.0).min(max));
+        let high_note = (high < max - 1e-4).then(|| {
+            format!("12x default; range -> {}{unit_suffix}", format_f32(max))
+        });
+        let range_note = high_note.as_ref().map(|_| {
+            format!(
+                "HIGH chosen at 12x default so fine relief does not break up (range goes to {}{unit_suffix}); pass --high or --values to try further",
+                format_f32(max),
+            )
+        });
+        return ScalarBounds {
+            low: 0.0,
+            high,
+            low_note: None,
+            high_note,
+            range_note,
+        };
     }
     // Standard bounded ranges (0..1, 0..2, 0.03..1, 1500..10000 K, degrees, part meters, etc.):
-    if span > 0.0 {
-        return (min, max);
+    ScalarBounds {
+        low: min,
+        high: max,
+        low_note: None,
+        high_note: None,
+        range_note: None,
     }
-    (min, max)
 }
 
 /// Picks visually distinct, always-in-range `(low, high)` bounds for a 3-component knob
@@ -618,7 +1116,7 @@ fn smart_three_bounds(
     max: f32,
     def: [f32; 3],
     current: Option<&Setting>,
-) -> ([f32; 3], [f32; 3]) {
+) -> ThreeBounds {
     let base = match current {
         Some(Setting::Three(v)) => *v,
         _ => def,
@@ -639,25 +1137,69 @@ fn smart_three_bounds(
             ]
             .map(round_clean)
         };
-        return (rot(base, -55.0), rot(base, 55.0));
+        return ThreeBounds {
+            low: rot(base, -55.0),
+            high: rot(base, 55.0),
+            low_note: Some("rotated -55 deg around Z".into()),
+            high_note: Some("rotated +55 deg around Z".into()),
+            range_note: Some(format!(
+                "direction rotated +-55 deg around Z from current (any non-zero vector in {} to {} allowed); pass --values for other directions",
+                format_f32(min),
+                format_f32(max),
+            )),
+        };
     }
 
     // Spatial vectors in metres (`sway`, `place`, `target`, `aim`):
     if unit == "m" {
         if name == "sway" {
             let high = base.map(|x| (x * 4.0).clamp(min, max)).map(round_clean);
-            return ([0.0, 0.0, 0.0], high);
+            return ThreeBounds {
+                low: [0.0, 0.0, 0.0],
+                high,
+                low_note: None,
+                high_note: Some(format!("4x current; range -> {} m", format_f32(max))),
+                range_note: Some(format!(
+                    "HIGH chosen at 4x current sway amplitude (range goes to {} m); pass --high to try further",
+                    format_f32(max),
+                )),
+            };
         }
-        let low = [base[0] - 4.0, base[1], base[2]].map(|x| x.clamp(min, max)).map(round_clean);
-        let high = [base[0] + 4.0, base[1], base[2]].map(|x| x.clamp(min, max)).map(round_clean);
-        return (low, high);
+        let low = [base[0] - 4.0, base[1], base[2]]
+            .map(|x| x.clamp(min, max))
+            .map(round_clean);
+        let high = [base[0] + 4.0, base[1], base[2]]
+            .map(|x| x.clamp(min, max))
+            .map(round_clean);
+        return ThreeBounds {
+            low,
+            high,
+            low_note: Some("shifted -4 m in X".into()),
+            high_note: Some("shifted +4 m in X".into()),
+            range_note: Some(format!(
+                "position shifted +-4 m in X around current (full range {} to {} m); pass --low/--high for other positions",
+                format_f32(min),
+                format_f32(max),
+            )),
+        };
     }
 
     // Colours (`linear` or `sRGB`): scale brightness while preserving hue; if black default, lift high!
     let peak = base.iter().copied().fold(0.0f32, f32::max);
     if peak < 1e-4 {
         let hi = (0.6f32).min(max);
-        return ([min.max(0.0); 3], [hi, hi, hi]);
+        return ThreeBounds {
+            low: [min.max(0.0); 3],
+            high: [hi, hi, hi],
+            low_note: None,
+            high_note: (hi < max - 1e-4).then(|| format!("neutral 0.6; range -> {}", format_f32(max))),
+            range_note: (hi < max - 1e-4).then(|| {
+                format!(
+                    "HIGH lifted to neutral 0.6 from black default (range goes to {}); pass --high to try brighter colours",
+                    format_f32(max),
+                )
+            }),
+        };
     }
     let low = base
         .map(|x| (x * 0.25).clamp(min, max))
@@ -670,7 +1212,21 @@ fn smart_three_bounds(
     let high = base
         .map(|x| (x * scale_hi).clamp(min, max))
         .map(round_clean);
-    (low, high)
+    let high_peak = high.iter().copied().fold(0.0f32, f32::max);
+    let capped = high_peak < max - 1e-3;
+    ThreeBounds {
+        low,
+        high,
+        low_note: Some("0.25x brightness".into()),
+        high_note: capped.then(|| format!("{}x brightness; range -> {}", format_f32(scale_hi), format_f32(max))),
+        range_note: capped.then(|| {
+            format!(
+                "colour scaled 0.25x to {}x keeping hue (range goes to {}); pass --low/--high for other colours",
+                format_f32(scale_hi),
+                format_f32(max),
+            )
+        }),
+    }
 }
 
 fn round_clean(x: f32) -> f32 {
@@ -910,126 +1466,4 @@ fn split_values(raw: &str) -> Vec<&str> {
 #[allow(dead_code)]
 pub fn all_look_kind_names() -> Vec<&'static str> {
     LOOK_KINDS.iter().map(|k| k.name).collect()
-}
-
-/// Validates every look in `scene` against built-in look kinds and their `Knob` tables:
-/// unknown kind, unknown knob name (with nearest names), wrong form (1 vs 3), out-of-range value,
-/// single-instance kinds (`light.key`, `air.fog`, etc.), and `material.film` surface checks.
-pub fn check_looks(scene: &rendom_scene::Scene) -> Vec<Error> {
-    let tables = all_look_knobs();
-    let mut errors = Vec::new();
-    let mut once: BTreeMap<&str, &rendom_core::Name> = BTreeMap::new();
-    let single = [
-        "light.key",
-        "light.rim",
-        "light.sky",
-        "light.moon",
-        "air.fog",
-        "picture.finish",
-    ];
-    for (name, look) in &scene.looks {
-        let kind = look.kind.as_str();
-        if !LOOK_KINDS.iter().any(|k| k.name == kind) {
-            let mut ranked: Vec<(usize, &str)> = LOOK_KINDS
-                .iter()
-                .map(|k| (edit_distance(k.name, kind), k.name))
-                .collect();
-            ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            let near: Vec<&str> = ranked.into_iter().take(4).map(|(_, n)| n).collect();
-            errors.push(Error::new(
-                Failure::NotFound,
-                "look.unknown_kind",
-                format!("look \"{name}\": there is no kind \"{kind}\""),
-                format!("nearest kinds: {}; run `rendom guide list materials`", near.join(", ")),
-            ));
-            continue;
-        }
-        let film = kind == "material.film";
-        if film != look.surface.is_some() {
-            errors.push(Error::new(
-                Failure::Refused,
-                "look.surface",
-                if film {
-                    format!("look \"{name}\" is a material.film without a shader")
-                } else {
-                    format!("look \"{name}\" is a {kind} and names a shader")
-                },
-                "a look with \"surface\": \"file.slang\" has the kind material.film, and no other",
-            ));
-        }
-        if single.contains(&kind)
-            && let Some(other) = once.insert(kind, name)
-        {
-            errors.push(Error::new(
-                Failure::Refused,
-                "look.twice",
-                format!("\"{other}\" and \"{name}\" are both {kind}"),
-                "keep one of them; tracks can change its values during the film",
-            ));
-        }
-        if film {
-            continue;
-        }
-        let Some(knobs) = tables.get(kind) else {
-            continue;
-        };
-        for (val_name, nums) in &look.values {
-            let Some(knob) = knobs.iter().find(|k| k.name == val_name.as_str()) else {
-                let mut ranked: Vec<(usize, &str)> = knobs
-                    .iter()
-                    .map(|k| (edit_distance(k.name.as_ref(), val_name.as_str()), k.name.as_ref()))
-                    .collect();
-                ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-                let near: Vec<&str> = ranked.into_iter().take(4).map(|(_, n)| n).collect();
-                errors.push(Error::new(
-                    Failure::NotFound,
-                    "look.unknown_value",
-                    format!("look \"{name}\" ({kind}): there is no value \"{val_name}\""),
-                    format!("nearest names: {}", near.join(", ")),
-                ));
-                continue;
-            };
-            let setting = match (&knob.default, nums.as_slice()) {
-                (Some(Setting::Number(_)), [x]) => Setting::Number(*x),
-                (Some(Setting::Three(_)), [x, y, z]) => Setting::Three([*x, *y, *z]),
-                (Some(Setting::Number(_)), _) => {
-                    errors.push(Error::new(
-                        Failure::Refused,
-                        "look.wrong_form",
-                        format!("look \"{name}\" ({kind}): \"{val_name}\" has {} numbers", nums.len()),
-                        "give it 1 number",
-                    ));
-                    continue;
-                }
-                (Some(Setting::Three(_)), _) => {
-                    errors.push(Error::new(
-                        Failure::Refused,
-                        "look.wrong_form",
-                        format!("look \"{name}\" ({kind}): \"{val_name}\" has {} numbers", nums.len()),
-                        "give it 3 numbers",
-                    ));
-                    continue;
-                }
-                _ => continue,
-            };
-            if let Err(mut err) = knob.setting(Some(setting)) {
-                err.code = "look.outside_range".into();
-                err.message = format!("look \"{name}\" ({kind}): {}", err.message);
-                errors.push(err);
-            }
-        }
-    }
-    for obj in &scene.objects {
-        if let Some(look) = scene.looks.get(&obj.look)
-            && !look.kind.as_str().starts_with("material.")
-        {
-            errors.push(Error::new(
-                Failure::Refused,
-                "look.no_material",
-                format!("\"{}\" is made of \"{}\", which is a {}", obj.name, obj.look, look.kind),
-                "give the object a look whose kind begins with material.",
-            ));
-        }
-    }
-    errors
 }
