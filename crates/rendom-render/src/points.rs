@@ -5,7 +5,7 @@ use crate::error::{of_card, refused};
 use crate::parts::{Asked, Film, Geometry, Moment, card_tick};
 use crate::shaders::Shaders;
 use rendom_core::{Error, Name, PointNow, PointRest, Tick};
-use rendom_dust::{Dust, Lights, Lit, Mirror, Sample, Sum, Values, Water};
+use rendom_dust::{Dust, Lights, Lit, Mirror, Sample, Sums, Values, Water};
 use rendom_gpu::{Buffer, Kernel};
 use rendom_graph::{BufferId, Graph as Passes};
 use rendom_look::{DUST, Look, Memory, Seen as Shown};
@@ -86,7 +86,7 @@ pub(crate) struct Drawing {
     length: Tick,
     samples: u32,
     values: Vec<Values>,
-    sum: Sum,
+    sums: Sums,
     lit: Option<Lit>,
 }
 
@@ -217,7 +217,7 @@ impl Points {
             length,
             samples: rendom_dust::samples(rounds),
             values: values.collect::<Result<_, Error>>()?,
-            sum: Sum::new(passes, size),
+            sums: Sums::new(passes, size, self.water.is_some()),
             lit: None,
         })
     }
@@ -327,22 +327,22 @@ impl Points {
         };
         let (values, size) = (&drawing.values, moment.size);
         self.dust
-            .draw(passes, &sample, values, lit, drawing.sum, size);
+            .draw(passes, &sample, values, lit, drawing.sums, size);
         Ok(())
     }
 
-    /// Adds the points to the sum of `rounds` rounds of light.
+    /// Adds the points to the light of the frame.
     pub(crate) fn end(
         &self,
         passes: &mut Passes,
         drawing: &Drawing,
-        light: BufferId,
-        rounds: u32,
+        sums: rendom_look::Sums,
         size: [u32; 2],
     ) {
-        let samples = drawing.samples;
+        let (samples, rounds) = (drawing.samples, sums.rounds());
+        let (light, mirrored) = (sums.light, sums.mirrored());
         self.dust
-            .add(passes, drawing.sum, samples, light, rounds, size);
+            .add(passes, drawing.sums, samples, light, mirrored, rounds, size);
     }
 }
 

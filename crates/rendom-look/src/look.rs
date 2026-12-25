@@ -232,6 +232,12 @@ impl Sums {
         }
     }
 
+    /// The part of [`Sums::light`] that came by way of a mirror, `float4` for each pixel, if [`Look::finish`] is to
+    /// spread its single bright dots. Whoever adds such light adds it here as well.
+    pub fn mirrored(&self) -> Option<BufferId> {
+        self.calm.map(|calm| calm.mirrored)
+    }
+
     /// How many rounds of [`Look::sample`] and [`Look::add`] the frame takes, and the `samples` for [`Look::finish`].
     pub fn rounds(&self) -> u32 {
         self.rounds

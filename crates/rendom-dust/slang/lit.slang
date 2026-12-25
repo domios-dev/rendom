@@ -109,6 +109,18 @@ void main(uint3 id : SV_DispatchThreadID)
 
     float all = 0.0;
     for (uint i = 0; i < kinds(); i++) all += gives(i, p, view);
+    // colour of all lamps together, and the part of the small ones
+    float3 mixed = float3(0.0);
+    float small = 0.0;
+    for (uint i = 0; i < kinds() && all > 0.0; i++)
+    {
+        float g = gives(i, p, view);
+        if (g <= 0.0) continue;
+        float3 light = i == 0 ? s.key.colour : i == 1 ? s.rim.colour : i < 2 + frame.spots ? spots[i - 2].colour : lamps[clusters[i - 2 - frame.spots].first].power;
+        mixed += light * (g / max(brightness(light), 1e-12));
+        if (i >= 2 + frame.spots) small += g;
+    }
+    mixed /= max(all, 1e-12);
     float3 colour = v.colour * r.colour, to = float3(0.0), hue = float3(0.0);
     float length_to = 0.0, turned = 1.0;
     if (all > 0.0)
@@ -177,7 +189,10 @@ void main(uint3 id : SV_DispatchThreadID)
             length_to = length(to);
             to /= max(length_to, 1e-6);
         }
-        hue = light / max(brightness(light), 1e-12);
+        // A lamp that gives nearly all of the light gives its colour as well. The few grains that ask a weak far one would
+        // stand out as single dots of its colour among the others; they take the colour of all.
+        float part = (which < 2 + frame.spots ? own : small) / all;
+        hue = lerp(mixed, light / max(brightness(light), 1e-12), smoothstep(0.05, 0.5, part));
         turned = phase(dot(other, to)) / max(phase(dot(view, to)), 1e-6);
     }
     // the eye sees steps of brightness as their root

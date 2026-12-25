@@ -223,7 +223,7 @@ impl<'a> Renderer<'a> {
         let (ids, depth) = layers.expect("Quality::check asks for one sample at least");
         let asked = self.parts.geometry.end(&mut passes);
         if let (Some(points), Some(drawing)) = (&self.points, &drawing) {
-            points.end(&mut passes, drawing, sums.light, rounds, size);
+            points.end(&mut passes, drawing, sums, size);
         }
         let finished = self
             .parts

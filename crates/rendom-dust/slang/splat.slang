@@ -30,7 +30,9 @@ RWStructuredBuffer<uint> high;
 
 static const float PI = 3.14159265;
 static const float WIDEST = 64.0;             // radius in pixels
-static const float FINEST = 1.9;              // no disc is smaller, or a grain would flash as it glides over the pixels
+// No disc is smaller, or a grain would flash as it glides over the pixels. It is as large in a small picture as in one of
+// 1920 rows, so a preview shows the same, but never under a pixel and a third.
+static const float FINEST = 1.9, FINEST_ROWS = 1920.0, LEAST = 1.35;
 static const float MOST_STEPS = 512.0;        // discs in one stroke
 
 float disc(float d, float inner, float outer)
@@ -87,7 +89,7 @@ void main(uint3 id : SV_DispatchThreadID)
     float whole = sqrt(radius * radius + blur * blur), wide = min(whole, WIDEST);
     // the light of the disc as it is, spread over the disc that is drawn
     light *= PI * radius * radius * (wide * wide / max(whole * whole, 1e-12));
-    float outer = max(wide + 0.75, FINEST), inner = clamp(wide * (1.0 - v.soft) - 0.75, 0.0, outer - 0.5);
+    float outer = max(wide + 0.75, max(FINEST * float(splat.size.y) / FINEST_ROWS, LEAST)), inner = clamp(wide * (1.0 - v.soft) - 0.75, 0.0, outer - 0.5);
 
     float2 way = to.xy - from.xy;
     float reach = outer + 1.0;

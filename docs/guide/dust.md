@@ -21,7 +21,7 @@ rendom frame --at 0f
 - `looks.air.preset`: `floating_dust` (what `table make` takes), `falling_snow`, `sparks`, `embers`, `water_spray`.
 - `looks.air.values.bright` & `glow`: `bright` is lamp light thrown back (`0` none, `2` strong), `glow` light of their own; equal steps look equal.
 - `looks.air.values.forward`: `0` alike from all sides, `0.7` grains shine up with a window or the moon behind them.
-- `with.count`, `with.grain`, `with.wisps`: how many, how wide the largest are in metres, and how much they gather in clouds (`0` even, `1` wisps).
+- `with.count`, `with.grain`, `with.clumped`: how many, how wide the largest are in metres, and `0` spread evenly to `1` in drifts and thin streams.
 - `scene motion add air drift wind=[x,y,z]`: wind in m/s through the object's box without end; add `noise` after it for eddies.
 
 Other values: `size`, `soft`, `streak` (length of the stroke of a moving grain), `mirror`. All: `rendom guide list materials dust`, `rendom guide list tables dust`, `rendom guide list operators drift`. What is there already: `rendom scene show`.

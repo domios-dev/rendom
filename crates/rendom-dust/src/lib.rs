@@ -158,11 +158,28 @@ pub struct Lit {
     free: BufferId,
 }
 
-/// The sum over the samples of a frame.
+/// A sum over the samples of a frame.
 #[derive(Clone, Copy)]
-pub struct Sum {
+struct Sum {
     low: BufferId,
     high: BufferId,
+}
+
+/// The dust of a frame: seen directly, and in the water if there is any.
+#[derive(Clone, Copy)]
+pub struct Sums {
+    direct: Sum,
+    water: Option<Sum>,
+}
+
+impl Sums {
+    /// Empty ones.
+    pub fn new(g: &mut Graph, size: [u32; 2], water: bool) -> Self {
+        Self {
+            direct: Sum::new(g, size),
+            water: water.then(|| Sum::new(g, size)),
+        }
+    }
 }
 
 /// One sample.
@@ -229,7 +246,8 @@ pub struct Dust {
     /// Seen directly, and in the water.
     splat: [Kernel; 2],
     water: Kernel,
-    total: Kernel,
+    /// Into the light, and into that which came by way of a mirror.
+    total: [Kernel; 2],
 }
 
 /// Binds what the shader uses; the compiler drops the rest.
@@ -274,7 +292,7 @@ impl<'g, 'k> Bind<'g, 'k> {
 
 impl Sum {
     /// An empty one.
-    pub fn new(g: &mut Graph, size: [u32; 2]) -> Self {
+    fn new(g: &mut Graph, size: [u32; 2]) -> Self {
         let bytes = 12 * u64::from(size[0]) * u64::from(size[1]);
         let sum = Self {
             low: g.temp_buffer("sum of dust", bytes),
@@ -305,7 +323,10 @@ impl Dust {
                 compile(&source("splat").define("MIRROR", 1))?,
             ],
             water: compile(&source("water"))?,
-            total: compile(&source("total"))?,
+            total: [
+                compile(&source("total").define("PARTLY", 0))?,
+                compile(&source("total").define("PARTLY", 1))?,
+            ],
         })
     }
 
@@ -397,7 +418,7 @@ impl Dust {
         sample: &Sample<F>,
         objects: &[Values],
         lit: Lit,
-        sum: Sum,
+        sums: Sums,
         size: [u32; 2],
     ) {
         let depth = g.temp_buffer("depth for dust", 4 * u64::from(size[0]) * u64::from(size[1]));
@@ -412,8 +433,8 @@ impl Dust {
             .read("memory", sample.memory.unwrap_or(sample.hits))
             .write("depth", depth)
             .threads(size);
-        self.splat(g, sample, objects, lit, sum, size, 0, depth);
-        let Some((water, Mirror(kept))) = sample.water else {
+        self.splat(g, sample, objects, lit, sums.direct, size, 0, depth);
+        let (Some((water, Mirror(kept))), Some(sum)) = (sample.water, sums.water) else {
             return;
         };
         let camera = sample.cameras[0];
@@ -470,23 +491,35 @@ impl Dust {
         }
     }
 
-    /// Adds the mean of so many `samples` to `light`, the sum over `rounds` rounds: `float3` for each pixel.
+    /// Adds the mean of so many `samples` to `light`, the sum over `rounds` rounds: `float3` for each pixel. `mirrored`:
+    /// the part of it that came by way of a mirror, `float4`, if somebody asks for it.
+    #[allow(clippy::too_many_arguments)]
     pub fn add(
         &self,
         g: &mut Graph,
-        sum: Sum,
+        sums: Sums,
         samples: u32,
         light: BufferId,
+        mirrored: Option<BufferId>,
         rounds: u32,
         size: [u32; 2],
     ) {
         let share = rounds as f32 / samples as f32;
-        Bind::new(g, "dust.add", &self.total)
-            .constants("whole", &Whole { size, share })
-            .read("low", sum.low)
-            .read("high", sum.high)
-            .update("sum", light)
-            .threads(size);
+        let mut add = |from: Sum, kernel: &Kernel, to: BufferId| {
+            Bind::new(g, "dust.add", kernel)
+                .constants("whole", &Whole { size, share })
+                .read("low", from.low)
+                .read("high", from.high)
+                .update("sum", to)
+                .threads(size);
+        };
+        add(sums.direct, &self.total[0], light);
+        if let Some(water) = sums.water {
+            add(water, &self.total[0], light);
+            if let Some(mirrored) = mirrored {
+                add(water, &self.total[1], mirrored);
+            }
+        }
     }
 }
 

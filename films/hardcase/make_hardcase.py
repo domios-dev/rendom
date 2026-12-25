@@ -38,12 +38,27 @@ def table(name, columns, **parameters):
 
 
 def stones(count, dice):
-    """Chips of slate that sweep around the tower on flat arcs. All of them fly for the whole film."""
-    radius = 10.5 + 34.0 * dice.random(count) ** 1.3
-    angle, sweep = 2 * np.pi * dice.random(count), dice.uniform(0.25, 0.95, count)
-    height = WATER + 1.0 + 60.0 * dice.beta(1.5, 1.9, count)
+    """Chips of slate that sweep around the tower on flat arcs, in streams of different size with clear air between
+    them. All of them fly for the whole film."""
+    streams = 26
+    share = dice.random(streams) ** 2 + 0.05
+    own = dice.choice(streams, count, p=share / share.sum())
+    radius = (12.0 + 26.0 * dice.random(streams) ** 1.2)[own]
+    height = (WATER + 5.0 + 46.0 * dice.random(streams))[own]
+    thick = (0.9 + 2.6 * share / share.max())[own]
+    # along its way a stream has thick places, and it climbs
+    angle = dice.uniform(0, 2 * np.pi, streams)[own] + dice.normal(0, 0.75, count)
+    knots = np.sin(angle * 5 + own) * 0.12 + np.sin(angle * 13 + 2 * own) * 0.05
+    height = height + 4.0 * np.sin(angle + own) + thick * dice.normal(0, 1.0, count)
+    radius = np.maximum(radius + thick * dice.normal(0, 1.2, count), 10.5)
+    angle, sweep = angle + knots, dice.uniform(0.35, 0.75, streams)[own] + dice.normal(0, 0.05, count)
+    # a sixth has left the streams
+    lost = dice.random(count) < 0.16
+    radius = np.where(lost, 10.5 + 32.0 * dice.random(count) ** 1.3, radius)
+    height = np.where(lost, WATER + 1.0 + 60.0 * dice.beta(1.5, 1.9, count), height)
+    height = np.maximum(height, WATER + 0.8 + dice.random(count) ** 2)
     ring = lambda a, r, z: np.stack([TOWER[0] + r * np.cos(a), TOWER[1] + r * np.sin(a), z], 1)
-    start = ring(angle, radius * dice.uniform(1.0, 1.15, count), height - dice.uniform(0.0, 5.0, count))
+    start = ring(angle, radius * dice.uniform(1.0, 1.1, count), height - dice.uniform(0.0, 3.0, count))
     end = ring(angle + sweep, radius, height)
     # many chips and few blocks
     long = 0.06 + 0.50 * dice.random(count) ** 9
@@ -63,20 +78,36 @@ def stones(count, dice):
                 build=dict(kind="pieces", table=where, operators=[fly])), "stone"
 
 
-def wisps(count, dice):
-    """Places in the box, more of them in some parts of the air than in others: a sum of waves in all directions."""
-    ways = dice.normal(size=(24, 3)) * (1.0, 1.0, 1.9)
-    ways *= (2 * np.pi / dice.uniform(6.0, 34.0, 24) / np.linalg.norm(ways, axis=1))[:, None]
-    begin, found = dice.uniform(0, 2 * np.pi, 24), []
+def waves(p, dice, long, count=10):
+    """A sum of waves in all directions, about -1 to 1."""
+    ways = dice.normal(size=(count, 3)) * (1.0, 1.0, 1.9)
+    ways *= (2 * np.pi / (long * 1.5 ** dice.uniform(-1, 1, count)) / np.linalg.norm(ways, axis=1))[:, None]
+    return np.sin(p @ ways.T + dice.uniform(0, 2 * np.pi, count)).sum(1) / np.sqrt(count / 2)
+
+
+def drifts(count, dice):
+    """Places in the box: thick drifts and thin streams that wind around the tower, and empty places between them. More
+    of them behind the tower, against the light, and few before its windows."""
+    found, seeds = [], dice.integers(0, 2**31, 3)
     while sum(map(len, found)) < count:
-        p = dice.uniform(LOW, HIGH, (500_000, 3))
-        thick = np.exp(1.5 * np.sin(p @ ways.T + begin).sum(1) / np.sqrt(12.0))
-        found.append(p[dice.random(len(p)) * 12.0 < thick])
+        p = dice.uniform(LOW, HIGH, (400_000, 3))
+        side, far = p[:, 0] - TOWER[0], p[:, 1] - TOWER[1]
+        radius, angle = np.hypot(side, far), np.arctan2(far, side)
+        # around the tower the air turns: the pattern is wound up, the more the nearer
+        turn = angle + 26.0 / (radius + 7.0) + 0.03 * p[:, 2]
+        wound = np.stack([radius * np.cos(turn), radius * np.sin(turn), p[:, 2] - 2.2 * angle], 1)
+        large = waves(wound, np.random.default_rng(seeds[0]), 24.0)
+        bent = wound + large[:, None] * (5.0, -4.0, 2.5)
+        sum_ = large + 0.8 * waves(bent, np.random.default_rng(seeds[1]), 8.0) + 0.5 * waves(bent, np.random.default_rng(seeds[2]), 2.8)
+        thick = np.exp(1.35 * sum_)
+        before = (far < -4.0) & (np.abs(side) < 9.0 + 0.1 * -far) & (p[:, 2] > -2.0)
+        thick *= np.where(before, 0.28, 1.0) * np.where(far > 0.0, 1.5, 1.0)
+        found.append(p[dice.random(len(p)) * 45.0 < thick])
     return np.concatenate(found)[:count]
 
 
 def dust(count, dice, still):
-    place = wisps(count, dice)
+    place = drifts(count, dice)
     place = place[along_a_curve(place, LOW, HIGH)]
     middle = 0.5 * (LOW + HIGH)
     where = table(f"dust_{count}", {
@@ -131,7 +162,7 @@ def main():
     looks["tower_pane"]["values"]["cast"] = 16.0
     looks["fog"]["values"]["halo"] = 0.012
     looks["night"]["values"]["fill"] = [0.0025, 0.0045, 0.0100]
-    looks["finish"]["values"] = {"exposure": 0.8}
+    looks["finish"]["values"] = {"exposure": 0.8, "focus": 1.0, "soften": 1.0, "calm_water": 1.0}
     (HERE / f"{name}.scene.json").write_text(json.dumps(scene, indent=1))
     print(HERE / f"{name}.scene.json")
 

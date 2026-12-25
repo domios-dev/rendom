@@ -124,8 +124,8 @@ fn dust_knobs() -> Vec<Knob> {
         Knob::number("count", "", [1.0, 8_000_000.0], 200_000.0, "how many grains are in the size"),
         Knob::number("grain", "m", [0.0005, 2.0], 0.012, "how wide the largest grains are"),
         Knob::number("uneven", "", [0.0, 1.0], 0.7, "0 all are alike, 1 a few large ones among very many fine ones"),
-        Knob::number("wisps", "", [0.0, 1.0], 0.5, "0 spread evenly, 1 gathered in clouds with clear air between them"),
-        Knob::number("wisp", "m", [0.1, 1000.0], 12.0, "how far it is from one cloud to the next"),
+        Knob::number("clumped", "", [0.0, 1.0], 0.5, "0 spread evenly, 1 in drifts and thin streams with clear air between them"),
+        Knob::number("drift", "m", [0.1, 1000.0], 12.0, "how far it is from one drift to the next"),
         seed(),
     ]
 }
@@ -568,25 +568,34 @@ fn scatter(given: &Given) -> Vec<Piece> {
     (0..count).map(one).collect()
 }
 
-/// Points by chance, more of them where a sum of waves is high. Neighbours in the table are neighbours in space, for the
-/// card draws those faster.
+/// Points by chance, more of them where a sum of waves is high: large drifts, and in them two finer scales. Neighbours in
+/// the table are neighbours in space, for the card draws those faster.
 fn dust(given: &Given) -> Table {
-    const WAVES: u32 = 24;
+    // For each scale: length of its waves against `drift`, and how much it counts.
+    const SCALES: [[f64; 2]; 3] = [[1.0, 1.0], [0.36, 0.7], [0.13, 0.5]];
+    const WAVES: u32 = 10;
     let size = given.size;
     let seed = given.get("seed") as u32;
-    let waves: Vec<[f64; 4]> = (0..WAVES)
-        .map(|wave| {
-            let chance = |which| f64::from(unit(of_element(of_element(!seed, wave), which)));
-            // a way on the ball, steeper ones more often: clouds lie flat
+    // The first scale bends the others, so that they run along it as streams.
+    let waves = |scale: usize| -> Vec<[f64; 4]> {
+        let wave = |wave| {
+            let chance = |which| f64::from(unit(of_element(of_element(!seed, 100 * scale as u32 + wave), which)));
+            // a way on the ball, steeper ones more often: drifts lie flat
             let (up, round) = (2.0 * chance(0) - 1.0, TAU * chance(1));
             let flat = (1.0 - up * up).sqrt() * 0.6;
-            let long = given.get("wisp") * 2.5_f64.powf(2.0 * chance(2) - 1.0);
-            let turn = TAU / long;
+            let turn = TAU / (given.get("drift") * SCALES[scale][0] * 1.5_f64.powf(2.0 * chance(2) - 1.0));
             [turn * flat * round.cos(), turn * flat * round.sin(), turn * up, TAU * chance(3)]
-        })
-        .collect();
-    let strong = 2.6 * given.get("wisps") / (0.5 * f64::from(WAVES)).sqrt();
-    let clear = (-3.0 * strong * (0.5 * f64::from(WAVES)).sqrt()).exp();
+        };
+        (0..WAVES).map(wave).collect()
+    };
+    let waves = [waves(0), waves(1), waves(2)];
+    // about -1 to 1, seldom beyond
+    let swing = |scale: usize, at: [f64; 3]| -> f64 {
+        let sum: f64 = waves[scale].iter().map(|w| (w[0] * at[0] + w[1] * at[1] + w[2] * at[2] + w[3]).sin()).sum();
+        sum / (0.5 * f64::from(WAVES)).sqrt()
+    };
+    let strong = 1.7 * given.get("clumped");
+    let clear = (-2.6 * strong).exp();
     let count = given.get("count").round() as usize;
     // Each grain is thrown until it falls where the air is thick enough; a few throws are nearly always enough.
     let place = |id: usize| -> [f64; 3] {
@@ -595,7 +604,13 @@ fn dust(given: &Given) -> Table {
         for throw in 0..64 {
             let chance = |which| f64::from(unit(of_element(own, 4 * throw + which)));
             at = [0, 1, 2].map(|axis| (chance(axis as u32) - 0.5) * size[axis]);
-            let sum: f64 = waves.iter().map(|w| (w[0] * at[0] + w[1] * at[1] + w[2] * at[2] + w[3]).sin()).sum();
+            if strong == 0.0 {
+                break;
+            }
+            let large = swing(0, at);
+            let bent = 0.25 * given.get("drift") * large;
+            let near = [at[0] + bent, at[1] - bent, at[2] + 0.5 * bent];
+            let sum = SCALES[0][1] * large + SCALES[1][1] * swing(1, near) + SCALES[2][1] * swing(2, near);
             if chance(3) < (strong * sum).exp() * clear {
                 break;
             }
@@ -669,10 +684,10 @@ mod tests {
 
     /// Grains lie in the size, gather in clouds when asked to, and the same values give the same table.
     #[test]
-    fn dust_fills_the_size_evenly_or_in_wisps() {
+    fn dust_fills_the_size_evenly_or_in_drifts() {
         let size = [40.0, 30.0, 20.0];
-        let spread = |wisps: f64| {
-            let with = json!({"count": 20_000, "wisps": wisps, "wisp": 10, "grain": 0.02});
+        let spread = |clumped: f64| {
+            let with = json!({"count": 20_000, "clumped": clumped, "drift": 10, "grain": 0.02});
             let made = table("dust", size, with.clone());
             assert_eq!(made, table("dust", size, with));
             assert!(made.is_points() && made.check_points().is_empty());
@@ -687,9 +702,9 @@ mod tests {
             let mean = 20_000.0 / 120.0;
             (cells.iter().map(|n| (n - mean) * (n - mean)).sum::<f64>() / 120.0).sqrt() / mean
         };
-        let (even, wisps) = (spread(0.0), spread(1.0));
+        let (even, drifts) = (spread(0.0), spread(1.0));
         assert!(even < 0.12, "{even}");
-        assert!(wisps > 0.4, "{wisps}");
+        assert!(drifts > 0.4, "{drifts}");
     }
 
     /// No stone stands out of the size, no two cut each other in a row, and together they fill the wall.
