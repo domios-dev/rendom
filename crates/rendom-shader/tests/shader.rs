@@ -332,6 +332,37 @@ fn another_film_finds_what_the_first_has_compiled() {
     assert!(!c.compile(&inner(&four)).unwrap().from_cache);
 }
 
+/// Many scenes put files of their own into one pass of the engine. However many there are, none pushes out another.
+#[test]
+fn each_film_file_has_a_place_of_its_own() {
+    let film = Film::new();
+    let c = film.compiler();
+    let text = "#include \"film_field.slang\"\nRWStructuredBuffer<float3> o;\n[shader(\"compute\")] [numthreads(1,1,1)] void main(uint3 i : SV_DispatchThreadID) { o[0] = stone(1.5); }";
+    let pass = |file: &str| {
+        let own = format!("#include \"{}\"\n", film.path(file));
+        ShaderSource::text("<rendom>/any/pass.slang", text).with_file("film_field.slang", own).include_dir(&film.0)
+    };
+    film.write("look/other.slang", STONE);
+    c.compile(&pass("look/stone.slang")).unwrap();
+    for n in 0..70 {
+        film.write("look/other.slang", &STONE.replace("frac(t)", &format!("frac(t * {n}.5)")));
+        assert!(!c.compile(&pass("look/other.slang")).unwrap().from_cache);
+    }
+    assert!(c.compile(&pass("look/stone.slang")).unwrap().from_cache);
+}
+
+/// Eight start with the same new shader at once: one compiles it, seven take it.
+#[test]
+fn only_one_compiles_what_many_ask_for() {
+    let film = Film::new();
+    let ask = || film.compiler().compile(&film.source("film.slang")).unwrap().from_cache;
+    let kept = std::thread::scope(|s| {
+        let all: Vec<_> = (0..8).map(|_| s.spawn(ask)).collect();
+        all.into_iter().map(|one| one.join().unwrap()).filter(|kept| *kept).count()
+    });
+    assert_eq!(kept, 7);
+}
+
 #[test]
 fn a_broken_edit_keeps_the_last_good_version() {
     let f = Film::new();
