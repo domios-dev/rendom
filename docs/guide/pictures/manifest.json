@@ -18,10 +18,10 @@
     "width": 540
   },
   "dust": {
-    "bytes": 60024,
-    "example_sha256": "8b6cd1b8fbd91403bfa7df134952516b27a9db2a45e325967972a6370effeace",
-    "height": 347,
-    "width": 195
+    "bytes": 60259,
+    "example_sha256": "bfda0b32d33863bb2691a70a64c1968e54737961377fdbff21783e4a9563abfc",
+    "height": 251,
+    "width": 141
   },
   "errors": {
     "bytes": 30693,

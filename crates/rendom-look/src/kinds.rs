@@ -298,7 +298,7 @@ pub const KINDS: [LookKind; 17] = [
         "dust",
         "points in the air: dust, snow, sparks, spray",
         &[
-            "bright", "size", "colour", "glow", "soft", "streak", "forward",
+            "bright", "size", "colour", "glow", "streak", "forward",
         ],
     ),
     kind(
