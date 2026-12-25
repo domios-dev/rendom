@@ -838,7 +838,7 @@ impl<'a> Look<'a> {
                 None => Ok(s),
             }
         };
-        let screens = screens(film.scene)?;
+        let screens = screens(film.scene, film.strikes)?;
         let shines = u32::from(screens.iter().any(|screen| !screen.cells.is_empty()));
         let films = &film.scene.film;
         let air = with("air", "film_air.slang", "FILM_AIR", &films.air)?
