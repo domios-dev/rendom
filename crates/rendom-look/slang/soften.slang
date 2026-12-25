@@ -3,10 +3,10 @@
 // shadows, edges and mirrors stay as they are. It uses this frame alone, and goes along the face, never over an edge.
 struct Soften { uint2 size; uint far; float pixel; float3 eye; float share; };
 ConstantBuffer<Soften> soften;
-#if !STEP
 StructuredBuffer<float3> bounced;     // sum of the light in question, as seen
-#endif
 StructuredBuffer<float4> tint;        // sum of the colours it falls on; w: samples that met a face
+StructuredBuffer<float3> place_sum;
+StructuredBuffer<float3> normal_sum;
 
 uint at(uint2 p) { return p.y * soften.size.x + p.x; }
 
@@ -41,8 +41,6 @@ void main(uint3 id : SV_DispatchThreadID)
 #endif
 
 #if STEP
-StructuredBuffer<float3> place_sum;
-StructuredBuffer<float3> normal_sum;
 StructuredBuffer<float4> from;
 RWStructuredBuffer<float4> result;
 
