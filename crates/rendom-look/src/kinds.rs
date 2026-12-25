@@ -14,7 +14,7 @@ param_block! {
         metal:     number "share", 0.0 to 1.0, [0.0], "0 is stone or paint, 1 is bare metal whose reflections carry its colour";
         mirror:    number "share", 0.0 to 0.2, [0.04], "how much it mirrors, seen from straight above";
         chalk:     number "share", 0.0 to 1.0, [0.3], "how flat and dusty the colour looks from the side";
-        glow:      colour "linear", 0.0 to 1000.0, [[0.0, 0.0, 0.0]], "light of its own";
+        glow:      colour "linear", 0.0 to 25.0, [[0.0, 0.0, 0.0]], "light of its own";
         snow:      number "share", 0.0 to 1.0, [0.0], "snow on what looks up: 0 none, 0.5 on flat places, 1 on roofs as well";
     }
 }
@@ -23,8 +23,8 @@ param_block! {
     Far {
         //                 unit                      range              key                  rim
         direction: colour "1", -1000.0 to 1000.0, [[-0.80, 0.42, 0.36], [0.62, 0.74, 0.30]], "points to the light; any length";
-        colour:    colour "linear", 0.0 to 1000.0, [[0.62, 0.80, 1.0], [0.45, 0.68, 1.0]], "colour of the light";
-        strength:  number "1", 0.0 to 1000.0, [1.0, 0.6], "what a white matte face turned to it shows";
+        colour:    colour "linear", 0.0 to 10.0, [[0.62, 0.80, 1.0], [0.45, 0.68, 1.0]], "colour of the light";
+        strength:  number "1", 0.0 to 30.0, [1.0, 0.6], "what a white matte face turned to it shows";
         size:      number "degrees", 0.05 to 90.0, [2.5, 6.0], "how wide it looks; wide lights give soft shadows";
         aim:       colour "m", -100000.0 to 100000.0, [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], "the middle of its pool of light";
         pool:      number "m", 0.01 to 10000000.0, [1000000.0, 1000000.0], "radius of its pool of light";
@@ -39,8 +39,8 @@ param_block! {
     Spot {
         place:    colour "m", -100000.0 to 100000.0, [[0.0, -6.0, 8.0]], "where the lamp hangs";
         target:   colour "m", -100000.0 to 100000.0, [[0.0, 0.0, 0.0]], "where it points to";
-        colour:   colour "linear", 0.0 to 1000.0, [[1.0, 0.72, 0.45]], "colour of the light";
-        strength: number "1", 0.0 to 1000.0, [1.0], "what a white matte face at the target shows";
+        colour:   colour "linear", 0.0 to 10.0, [[1.0, 0.72, 0.45]], "colour of the light";
+        strength: number "1", 0.0 to 30.0, [1.0], "what a white matte face at the target shows";
         angle:    number "degrees", 0.5 to 170.0, [24.0], "how wide the whole cone opens";
         edge:     number "share", 0.001 to 1.0, [0.35], "how much of the cone is its soft edge";
         size:     number "m", 0.0 to 100.0, [0.10], "radius of the lamp; large lamps give soft shadows";
@@ -51,36 +51,36 @@ param_block! {
     /// A small glowing ball that is not seen itself.
     Small {
         place:    colour "m", -100000.0 to 100000.0, [[0.0, 0.0, 1.0]], "where it is";
-        colour:   colour "linear", 0.0 to 1000.0, [[1.0, 0.56, 0.24]], "colour of the light";
-        strength: number "1", 0.0 to 100000.0, [1.0], "what a white matte face shows one metre away";
+        colour:   colour "linear", 0.0 to 10.0, [[1.0, 0.56, 0.24]], "colour of the light";
+        strength: number "1", 0.0 to 500.0, [1.0], "what a white matte face shows one metre away";
         size:     number "m", 0.001 to 100.0, [0.05], "radius; large ones give soft shadows";
     }
 }
 param_block! {
     /// What is behind everything. It also lights the scene a little.
     Sky {
-        low:       colour "linear", 0.0 to 100.0, [[0.0150, 0.0230, 0.0370]], "at the horizon";
-        high:      colour "linear", 0.0 to 100.0, [[0.0016, 0.0026, 0.0044]], "straight above";
+        low:       colour "linear", 0.0 to 10.0, [[0.0150, 0.0230, 0.0370]], "at the horizon";
+        high:      colour "linear", 0.0 to 10.0, [[0.0016, 0.0026, 0.0044]], "straight above";
         fall:      number "1", 0.05 to 10.0, [0.50], "how slowly it goes from low to high; below 1 it darkens early";
-        glow:      colour "linear", 0.0 to 100.0, [[0.0, 0.0, 0.0]], "a wide glow in the sky";
+        glow:      colour "linear", 0.0 to 10.0, [[0.0, 0.0, 0.0]], "a wide glow in the sky";
         glow_way:  colour "1", -1000.0 to 1000.0, [[0.0, 1.0, 0.1]], "points to the middle of this glow; any length";
         glow_size: number "degrees", 0.5 to 180.0, [22.0], "radius of this glow";
-        fill:      colour "linear", 0.0 to 100.0, [[0.0, 0.0, 0.0]], "light from everywhere that colours the shadows";
+        fill:      colour "linear", 0.0 to 10.0, [[0.0, 0.0, 0.0]], "light from everywhere that colours the shadows";
         fill_up:   number "share", 0.0 to 1.0, [0.6], "how much more of it comes from above than from below";
         dawn:      number "share", 0.0 to 1.0, [0.0], "0 is the night of the values above, 1 the dawn of those below; made for a track";
-        dawn_low:  colour "linear", 0.0 to 100.0, [[0.21, 0.120, 0.070]], "at the horizon, at dawn";
-        dawn_high: colour "linear", 0.0 to 100.0, [[0.012, 0.030, 0.080]], "straight above, at dawn";
-        dawn_glow: colour "linear", 0.0 to 100.0, [[0.62, 0.27, 0.075]], "the wide glow, at dawn";
-        dawn_fill: colour "linear", 0.0 to 100.0, [[0.026, 0.034, 0.060]], "light from everywhere, at dawn";
+        dawn_low:  colour "linear", 0.0 to 10.0, [[0.21, 0.120, 0.070]], "at the horizon, at dawn";
+        dawn_high: colour "linear", 0.0 to 10.0, [[0.012, 0.030, 0.080]], "straight above, at dawn";
+        dawn_glow: colour "linear", 0.0 to 10.0, [[0.62, 0.27, 0.075]], "the wide glow, at dawn";
+        dawn_fill: colour "linear", 0.0 to 10.0, [[0.026, 0.034, 0.060]], "light from everywhere, at dawn";
     }
 }
 param_block! {
     /// The moon: a glowing disc in the sky, behind the fog. It is only seen; its light is that of the key.
     Moon {
-        bright: number "1", 0.0 to 100.0, [0.0], "brightness of the disc";
+        bright: number "1", 0.0 to 20.0, [0.0], "brightness of the disc";
         way:    colour "1", -1000.0 to 1000.0, [[-0.25, 1.0, 0.30]], "points to the moon; any length; give the key the same direction to light the scene from there";
         size:   number "degrees", 0.05 to 60.0, [2.4], "how wide the disc looks; the real one has 0.5";
-        colour: colour "linear", 0.0 to 100.0, [[0.86, 0.93, 1.0]], "colour of the disc and its glow";
+        colour: colour "linear", 0.0 to 10.0, [[0.86, 0.93, 1.0]], "colour of the disc and its glow";
         marks:  number "share", 0.0 to 1.0, [0.35], "how clear the grey plains on it are";
         halo:   number "share", 0.0 to 10.0, [0.06], "the glow around it in the sky and in the fog, against the disc";
         halo_size: number "degrees", 0.1 to 180.0, [9.0], "radius of this glow";
@@ -89,33 +89,33 @@ param_block! {
 param_block! {
     /// Fog. Densities are the share of light lost for each metre.
     Fog {
-        colour:     colour "linear", 0.0 to 100.0, [[0.0150, 0.0230, 0.0370]], "what thick fog shows without any lamp";
-        dawn_colour: colour "linear", 0.0 to 100.0, [[0.050, 0.046, 0.058]], "the same at dawn; `dawn` of the sky leads there";
-        haze:       number "1/m", 0.0 to 100.0, [0.0004], "density everywhere, so that far things fade";
+        colour:     colour "linear", 0.0 to 10.0, [[0.0150, 0.0230, 0.0370]], "what thick fog shows without any lamp";
+        dawn_colour: colour "linear", 0.0 to 10.0, [[0.050, 0.046, 0.058]], "the same at dawn; `dawn` of the sky leads there";
+        haze:       number "1/m", 0.0 to 0.2, [0.0004], "density everywhere, so that far things fade";
         floor:      number "m", -100000.0 to 100000.0, [0.0], "height of the water or ground the dense layer lies on";
-        dense:      number "1/m", 0.0 to 100.0, [0.02], "density of the dense layer at its foot";
-        height:     number "m", 0.01 to 10000.0, [2.5], "how high the ground mist rises before fading out";
+        dense:      number "1/m", 0.0 to 2.0, [0.02], "density of the dense layer at its foot";
+        height:     number "m", 0.01 to 500.0, [2.5], "how high the ground mist rises before fading out";
         patches:    number "share", 0.0 to 1.0, [0.6], "how uneven the dense layer is";
         patch_size: number "m", 0.05 to 100000.0, [18.0], "size of these patches";
-        bands:      number "1/m", 0.0 to 100.0, [0.0], "density of thin bands higher up";
+        bands:      number "1/m", 0.0 to 2.0, [0.0], "density of thin bands higher up";
         band_low:   number "m", -100000.0 to 100000.0, [10.0], "lowest height of the bands";
         band_high:  number "m", -100000.0 to 100000.0, [20.0], "greatest height of the bands";
-        band_thick: number "m", 0.01 to 10000.0, [2.0], "thickness of a band";
+        band_thick: number "m", 0.01 to 500.0, [2.0], "thickness of a band";
         band_size:  number "m", 0.05 to 100000.0, [40.0], "length of a band";
-        drift:      number "m/s", 0.0 to 1000.0, [0.4], "speed of patches and bands";
+        drift:      number "m/s", 0.0 to 50.0, [0.4], "speed of patches and bands";
         drift_way:  number "degrees", -360.0 to 360.0, [20.0], "where they go, from x towards y";
-        key:        number "1", 0.0 to 100.0, [1.0], "how strongly key and rim light the fog";
+        key:        number "1", 0.0 to 10.0, [1.0], "how strongly key and rim light the fog";
         forward:    number "share", -0.95 to 0.95, [0.45], "0: fog glows alike to all sides; near 1: mostly towards the light";
         glow:       number "share", 0.0 to 10.0, [1.0], "how much of the glow of the sky thick or far fog shows";
-        halo:       number "1/m", 0.0 to 100.0, [0.02], "the glow around small lamps, as in fog of this density";
-        halo_size:  number "m", 0.01 to 10000.0, [3.0], "radius of this glow";
+        halo:       number "1/m", 0.0 to 2.0, [0.02], "the glow around small lamps, as in fog of this density";
+        halo_size:  number "m", 0.01 to 500.0, [3.0], "radius of this glow";
         far:        number "m", 1.0 to 100000.0, [4000.0], "the fog ends here";
     }
 }
 param_block! {
     /// The light a pane gives to what is around it.
     Cast {
-        cast: number "1", 0.0 to 1000.0, [1.0], "light on stones, fog and water against the brightness of the pane; 0: it only glows";
+        cast: number "1", 0.0 to 20.0, [1.0], "light on stones, fog and water against the brightness of the pane; 0: it only glows";
     }
 }
 param_block! {
@@ -128,7 +128,7 @@ param_block! {
     /// How the light paths are followed.
     Sampling {
         bounces: number "count", 0.0 to 6.0, [2.0], "how many times light bounces between surfaces";
-        dots:    number "1", 0.01 to 1000000.0, [3.0], "the brightest light one path may bring over a reflection; takes single bright dots away";
+        dots:    number "1", 0.05 to 1000.0, [3.0], "the brightest light one path may bring over a reflection; takes single bright dots away";
         noise:   number "of 255", 0.0 to 20.0, [0.0], "noise nobody sees: parts of the picture calmer than this take no more samples; 0: all parts take all";
         still:   number "0 or 1", 0.0 to 1.0, [0.0], "noise on resting things while the camera stands still: 1 keeps the grain still, 0 lets it change each frame";
         bake:    number "0 or 1", 0.0 to 1.0, [0.0], "what dull surfaces reflect: 1 calmer and faster on resting stones, 0 live bounce every frame";

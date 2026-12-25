@@ -1039,7 +1039,7 @@ fn smart_scalar_bounds(
         return ScalarBounds { low, high, low_note, high_note, range_note };
     }
     // Huge positive ranges (strength, glow, flight, dense, haze, far, pool, swirl, etc.):
-    if max >= 50.0 && unit != "kelvin" && unit != "degrees" {
+    if (max >= 50.0 || (def > 0.0 && max / def >= 10.0)) && unit != "kelvin" && unit != "degrees" {
         let (anchor, anchor_label) = if def > 0.0 {
             (def, "default")
         } else if center > 0.0 {
@@ -1458,6 +1458,158 @@ fn split_values(raw: &str) -> Vec<&str> {
         if !tail.is_empty() {
             out.push(tail);
         }
+    }
+    out
+}
+
+/// Describes a non-white per-piece `colour` column in an object's table that multiplies the
+/// material's own colour/glow knobs in `surface.slang`.
+#[derive(Debug, Clone)]
+pub struct TableTint {
+    pub object: String,
+    pub look: String,
+    pub kind: String,
+    pub rows: usize,
+    pub mean_colour: [f32; 3],
+    pub clear_command: String,
+}
+
+impl TableTint {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "object": self.object,
+            "look": self.look,
+            "multiplies": self.kind,
+            "rows": self.rows,
+            "mean": [
+                round_clean(self.mean_colour[0]),
+                round_clean(self.mean_colour[1]),
+                round_clean(self.mean_colour[2]),
+            ],
+            "clear": self.clear_command,
+        })
+    }
+
+    pub fn summary_text(&self) -> String {
+        format!(
+            "{} table has per-piece colour (mean [{}, {}, {}], {} rows) multiplying {}; clear with: {}",
+            self.object,
+            format_f32(round_clean(self.mean_colour[0])),
+            format_f32(round_clean(self.mean_colour[1])),
+            format_f32(round_clean(self.mean_colour[2])),
+            self.rows,
+            self.kind,
+            self.clear_command,
+        )
+    }
+}
+
+/// Returns true when `surface.slang` multiplies the material's colour or glow by the per-piece
+/// `colour` column from a piece/point table.
+pub fn look_kind_multiplied_by_table_colour(kind: &str) -> bool {
+    matches!(
+        kind,
+        "material.plain"
+            | "material.slate"
+            | "material.honey"
+            | "material.rock"
+            | "material.pane"
+            | "material.metal"
+    )
+}
+
+/// Returns true when sweeping `knob_name` on `kind` is directly multiplied by a table `colour`
+/// column (pane glow/warmth, plain/stone/metal colours).
+pub fn knob_multiplied_by_table_colour(kind: &str, knob_name: &str) -> bool {
+    match kind {
+        "material.pane" => matches!(
+            knob_name,
+            "warmth" | "glow" | "warmth_fall" | "warmth_spread"
+        ),
+        "material.plain" => knob_name == "colour",
+        "material.slate" | "material.honey" | "material.rock" => matches!(
+            knob_name,
+            "colour_dark" | "colour_light" | "tone_spread" | "warm_spread" | "mottle" | "speckle"
+        ),
+        "material.metal" => matches!(knob_name, "colour" | "scale_colour" | "tone_spread"),
+        _ => false,
+    }
+}
+
+/// Finds every object in `scene` (matching optional object/look filters) whose piece/point table
+/// carries a non-white `colour` column that multiplies its material in `surface.slang`.
+pub fn detect_table_tints(
+    scene: &rendom_scene::Scene,
+    scene_path: &std::path::Path,
+    filter_objects: Option<&[String]>,
+    filter_look: Option<&str>,
+) -> Vec<TableTint> {
+    let scene_arg = crate::commands::shown(scene_path);
+    let mut out = Vec::new();
+    for obj in &scene.objects {
+        if let Some(allowed) = filter_objects
+            && !allowed.iter().any(|n| n == obj.name.as_str())
+        {
+            continue;
+        }
+        if let Some(want_look) = filter_look
+            && obj.look.as_str() != want_look
+        {
+            continue;
+        }
+        let Some(look) = scene.looks.get(&obj.look) else {
+            continue;
+        };
+        let kind = look.kind.as_str();
+        if !look_kind_multiplied_by_table_colour(kind) {
+            continue;
+        }
+        let table = match &obj.build {
+            rendom_scene::Build::Pieces { table, .. }
+            | rendom_scene::Build::Points { table, .. } => table,
+            _ => continue,
+        };
+        let Some((_, rendom_core::attribute::Column::Vec3(colors))) = table
+            .columns
+            .iter()
+            .find(|(k, _)| k.as_str() == "colour")
+        else {
+            continue;
+        };
+        if colors.is_empty() {
+            continue;
+        }
+        let mut tinted = false;
+        let mut sum = [0.0f64; 3];
+        for c in colors {
+            if (c[0] - 1.0).abs() > 0.01 || (c[1] - 1.0).abs() > 0.01 || (c[2] - 1.0).abs() > 0.01 {
+                tinted = true;
+            }
+            sum[0] += f64::from(c[0]);
+            sum[1] += f64::from(c[1]);
+            sum[2] += f64::from(c[2]);
+        }
+        if !tinted {
+            continue;
+        }
+        let n = colors.len() as f64;
+        let mean_colour = [
+            (sum[0] / n) as f32,
+            (sum[1] / n) as f32,
+            (sum[2] / n) as f32,
+        ];
+        let clear_command = format!(
+            "rendom table set --scene {} --object {} --all --set \"colour=[1,1,1]\" --by NAME --dry-run",
+            scene_arg, obj.name
+        );
+        out.push(TableTint {
+            object: obj.name.to_string(),
+            look: obj.look.to_string(),
+            kind: kind.to_owned(),
+            rows: colors.len(),
+            mean_colour,
+            clear_command,
+        });
     }
     out
 }
