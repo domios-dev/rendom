@@ -113,7 +113,7 @@ pub const COMMANDS: &[Command] = &[
                 value: "NAME",
                 required: false,
                 unit: "quality preset name",
-                default: "draft",
+                default: rendom_render::Quality::DEFAULT,
                 about: "Render quality.",
             },
             Arg {

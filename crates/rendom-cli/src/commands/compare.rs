@@ -64,7 +64,7 @@ pub const COMMANDS: &[Command] = &[Command {
             value: "NAME",
             required: false,
             unit: "quality preset name",
-            default: "draft",
+            default: Quality::DEFAULT,
             about: "Render quality when A or B is a revision or variant.",
         },
         Arg {

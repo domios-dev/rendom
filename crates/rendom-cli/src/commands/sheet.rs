@@ -111,7 +111,7 @@ pub const COMMANDS: &[Command] = &[Command {
             value: "NAME",
             required: false,
             unit: "quality preset name",
-            default: "draft",
+            default: rendom_render::Quality::DEFAULT,
             about: "Render quality when frames are drawn on the card.",
         },
         Arg {
