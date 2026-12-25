@@ -198,6 +198,10 @@ pub const LIST_KINDS: &[ListKind] = &[
         summary: "Walls and scattered things that rendom table make builds itself (pass a name for knobs)",
     },
     ListKind {
+        name: "stones",
+        summary: "Stones of a mason for the list \"shapes\" of an object: corbel, voussoir, slate (pass a name for knobs)",
+    },
+    ListKind {
         name: "classes",
         summary: "Real-world size classes and allowed metre ranges",
     },
@@ -621,6 +625,7 @@ pub fn run_list(args: &[String], json_mode: bool) -> Output {
         "presets" => list_presets(),
         "pictures" => list_pictures(),
         "tables" => list_tables(),
+        "stones" => list_stones(),
         "classes" => list_classes(),
         "qualities" => list_qualities(),
         "errors" => list_errors(),
@@ -659,6 +664,7 @@ fn run_list_detail(kind: &str, name: &str, json_mode: bool) -> Output {
         "pictures" => detail_picture(name),
         "operators" => detail_operator(name),
         "tables" => detail_table(name),
+        "stones" => detail_stone(name),
         "classes" => detail_class(name),
         "qualities" => detail_quality(name),
         "errors" => detail_error(name),
@@ -1415,6 +1421,39 @@ fn detail_table(asked: &str) -> Result<(String, Value, Vec<String>), Error> {
     }
     let item = json!({"name": table.name, "about": table.about, "parameters": rows});
     Ok((text, item, vec!["rendom help table make".into()]))
+}
+
+fn list_stones() -> (String, Value, Vec<String>) {
+    let mut text = String::from("STONES — in \"build\": {\"shapes\": [{\"stone\": \"corbel\"}]}; run `rendom guide list stones <name>` for knobs\n\n");
+    let mut items = Vec::new();
+    for stone in &rendom_parts::STONES {
+        writeln!(text, "  {:<12} {}", stone.name, stone.about).ok();
+        items.push(json!({"name": stone.name, "about": stone.about}));
+    }
+    let next = ["rendom guide list stones corbel", "rendom guide list tables window_frame", "rendom guide parts"];
+    (text, Value::Array(items), next.map(String::from).to_vec())
+}
+
+fn detail_stone(asked: &str) -> Result<(String, Value, Vec<String>), Error> {
+    let stone = rendom_parts::Mason::named(asked)
+        .map_err(|error| Error { code: "cli.unknown_item".into(), ..error })?;
+    let mut text = format!("{} - {}\n\nKNOBS, beside \"stone\"\n", stone.name, stone.about);
+    let mut rows = Vec::new();
+    for knob in stone.knobs() {
+        let default = knob.default.as_ref().map_or("none".into(), |default| default.to_string());
+        writeln!(text, "  {}: {}, default {default} — {}", knob.name, knob.allowed(), knob.see).ok();
+        rows.push(json!({
+            "name": knob.name, "unit": knob.unit, "range": knob.range, "default": knob.default,
+            "meaning": knob.see, "primary": !knob.fine,
+        }));
+    }
+    text += "\nEDGES, if they differ from those of the material\n";
+    for (name, see) in rendom_parts::EDGES {
+        writeln!(text, "  {name}: {see}").ok();
+        rows.push(json!({"name": name, "default": null, "meaning": see, "primary": false}));
+    }
+    let item = json!({"name": stone.name, "about": stone.about, "parameters": rows});
+    Ok((text, item, vec!["rendom guide parts".into()]))
 }
 
 fn list_classes() -> (String, Value, Vec<String>) {

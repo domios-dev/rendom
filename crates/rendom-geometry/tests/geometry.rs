@@ -208,12 +208,14 @@ fn compare_with_plain(shift: f32) {
                     stone: None,
                     seen: Seen::Both,
                     casts: true,
+                    shapes: Shapes::default(),
                 },
                 Pieces {
                     rest: &second,
                     stone: None,
                     seen: Seen::Both,
                     casts: true,
+                    shapes: Shapes::default(),
                 },
             ],
             planes: vec![floor],
@@ -440,6 +442,7 @@ fn a_piece_is_where_the_motion_says_and_stops_dead() {
             stone: None,
             seen: Seen::Both,
             casts: true,
+            shapes: Shapes::default(),
         }],
         ..World::default()
     });
@@ -598,6 +601,7 @@ fn the_pattern_stays_with_the_block() {
             stone: None,
             seen: Seen::Both,
             casts: true,
+            shapes: Shapes::default(),
         }],
         ..World::default()
     });
@@ -740,6 +744,7 @@ fn a_frame_does_not_depend_on_its_neighbours() {
             stone: Some(slate()),
             seen: Seen::Both,
             casts: true,
+            shapes: Shapes::default(),
         }],
         planes: vec![],
         field: field("balls"),
@@ -826,12 +831,14 @@ fn the_layers_tell_the_truth() {
                 stone: None,
                 seen: Seen::Both,
                 casts: true,
+                shapes: Shapes::default(),
             },
             Pieces {
                 rest: &b,
                 stone: None,
                 seen: Seen::Both,
                 casts: true,
+                shapes: Shapes::default(),
             },
         ],
         planes: vec![],
@@ -1037,6 +1044,7 @@ fn a_box_is_the_same_as_piece_and_as_field() {
             stone: None,
             seen: Seen::Both,
             casts: true,
+            shapes: Shapes::default(),
         };
         let mut card = card(&World {
             pieces: if as_piece { vec![pieces] } else { vec![] },
@@ -1125,6 +1133,7 @@ fn near_stones_carry_their_relief() {
             stone,
             seen: Seen::Both,
             casts: true,
+            shapes: Shapes::default(),
         }],
         ..World::default()
     };
@@ -1289,6 +1298,7 @@ fn every_shadow_ray_gets_its_own_answer() {
             stone: None,
             seen: Seen::Both,
             casts: true,
+            shapes: Shapes::default(),
         }],
         ..World::default()
     });
@@ -1332,6 +1342,7 @@ fn a_mirror_may_show_another_thing_than_the_camera_sees() {
         stone: None,
         seen,
         casts: true,
+        shapes: Shapes::default(),
     };
     let mut card = card(&World {
         pieces: vec![
@@ -1422,6 +1433,7 @@ fn light_passes_by_what_casts_nothing() {
         stone: None,
         seen: Seen::Both,
         casts,
+        shapes: Shapes::default(),
     };
     let flat = |id: u32, x: f32, casts| {
         let turn = [0.0, 0.0, 0.0, 1.0];
@@ -1521,6 +1533,7 @@ fn a_flake_changes_no_bit_of_the_stone_behind_it() {
             stone,
             seen: Seen::Both,
             casts,
+            shapes: Shapes::default(),
         };
         let mut card = card(&World {
             pieces: vec![
@@ -1572,6 +1585,7 @@ fn careless_calls_are_named() {
         stone: Some(slate()),
         seen: Seen::Both,
         casts: true,
+        shapes: Shapes::default(),
     }];
     let mut card = card(&World {
         pieces: pieces.clone(),

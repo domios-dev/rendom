@@ -1,6 +1,9 @@
 // One hit for each ray: the nearest of pieces, planes and field.
 #include "world.slang"
 RWStructuredBuffer<Hit> hits;
+#if SHAPES
+StructuredBuffer<Hit> before;     // where the rays come from, if `goes_on` says so
+#endif
 
 // First `b`, then `a`.
 float4 turnAfter(float4 a, float4 b)
@@ -18,6 +21,13 @@ void main(uint3 id : SV_DispatchThreadID)
     // the sign tells that this ray comes from a dull surface
     if (asuint(ray.travelled) >> 31 != 0) seen_by = params.seen_dull;
     ray.travelled = abs(ray.travelled);
+#if SHAPES
+    if (inside && params.goes_on != 0 && before[at].distance >= 0.0)
+    {
+        comes_from = before[at].row;
+        comes_inside = dot(before[at].normal, ray.way) < 0.0;
+    }
+#endif
     uint kind = kindOf(ray);
     Hit hit = { float3(0.0), -1.0, float3(0.0), 0, float3(0.0), NO_PIECE, float3(0.0), 0, float3(0.0), NO_PIECE, float4(0, 0, 0, 1) };
     bool marched = false, ran_out = false;

@@ -12,11 +12,23 @@ bool isFree(Ray ray, inout Carving carving, inout bool marched, inout bool ran_o
         float t;
         if (meetPlane(planes[i], ray, ray.farthest, t)) return false;
     }
+#if SHAPES
+    uint flew = 0, stood = 0;
+    if (params.has_boxes != 0)
+    {
+        flew = params.has_flying != 0 ? anyPiece(flying, false, ray) : 0;
+        if (flew == 1) return false;
+        stood = params.has_landed != 0 ? anyPiece(landed, true, ray) : 0;
+        if (stood == 1) return false;
+    }
+    if (nearestOf(ray, true, flew + stood != 0, carving).row != NO_PIECE) return false;
+#else
     uint flew = params.has_flying != 0 ? anyPiece(flying, false, ray) : 0;
     if (flew == 1) return false;
     uint stood = params.has_landed != 0 ? anyPiece(landed, true, ray) : 0;
     if (stood == 1) return false;
     if (flew + stood != 0 && nearestPieces(ray, true, carving).row != NO_PIECE) return false;
+#endif
 #if FIELD
     Marched m = march(ray, ray.farthest);
     marched = m.started;

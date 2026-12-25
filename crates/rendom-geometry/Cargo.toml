@@ -20,5 +20,6 @@ serde = { version = "1", features = ["derive"] }
 rendom-image = { path = "../rendom-image" }
 rendom-motion = { path = "../rendom-motion", features = ["gpu"] }
 rendom-output = { path = "../rendom-output" }
+rendom-parts = { path = "../rendom-parts" }
 rendom-scene = { path = "../rendom-scene" }
 serde_json = "1"

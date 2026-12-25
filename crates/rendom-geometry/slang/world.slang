@@ -1,5 +1,10 @@
 // What a ray meets: pieces in two ray structures, planes, and the distance field of the film.
 // Included by trace.slang and shadow.slang, which differ only in what they write.
+//
+// SHAPES 1: some pieces are other convex bodies than boxes. A film without shapes is compiled without these lines.
+#ifndef SHAPES
+#define SHAPES 0
+#endif
 #include "carve.slang"
 import hit;
 import piece;
@@ -35,7 +40,9 @@ struct WorldParams
     uint has_unlit;
     uint only_unlit;     // 1: these rays ask for nothing else
     uint each;           // rays of one pixel in a list for shadow
-    uint unused, unused2, unused3;
+    float widest;        // of all pieces with a shape: no ray stays longer in one of their boxes
+    uint has_boxes;      // beside the shapes
+    uint goes_on;        // 1: each ray starts at a hit that is known
 };
 [[vk::push_constant]] ConstantBuffer<WorldParams> params;
 
@@ -82,7 +89,17 @@ struct Found
     uint row;
     bool at_rest;
     float3 normal;       // in the piece's own space
+#if SHAPES
+    bool leaves;         // the ray started in the body and comes out here
+#endif
 };
+#if SHAPES
+#define NOTHING_YET { ray.farthest, NO_PIECE, false, float3(0.0), false }
+#define ONLY_BOXES RAY_FLAG_CULL_NON_OPAQUE
+#else
+#define NOTHING_YET { ray.farthest, NO_PIECE, false, float3(0.0) }
+#define ONLY_BOXES RAY_FLAG_NONE
+#endif
 
 PieceNow pieceAt(uint row, bool at_rest)
 {
@@ -111,6 +128,9 @@ OwnRay ownRay(Ray ray, uint row, bool at_rest)
     own.block.anchor_turn = r.anchor_turn;
     own.block.pattern_offset = r.pattern_offset;
     own.block.seed = r.seed;
+#if SHAPES
+    own.block.shaped = false;
+#endif
     own.from = rotateBack(n.turn, ray.from - n.place) - middle;
     own.way = rotateBack(n.turn, ray.way);
     return own;
@@ -133,6 +153,337 @@ bool meetsSolid(OwnRay own, Stone stone, float most)
     return max(0.0, max(near.x, max(near.y, near.z))) < min(most, min(far.x, min(far.y, far.z)));
 }
 
+#if SHAPES
+// ------------------------------------------------------------------------------ shapes
+
+// Where the ray at hand comes from, if it goes on from a hit: this body it has just come into, or just left. A body is
+// convex, so whoever has left it on a straight line never meets it again; and whoever is in it meets its way out,
+// however near that is. No place has to be moved off a surface for this.
+static uint comes_from = NO_PIECE;
+static bool comes_inside = false;
+
+// Bevels finer than this part of a pixel are left away.
+static const float LEAST_BEVEL = 0.25;
+
+// The body of a row and what is known of it before its planes are asked.
+struct Shaped
+{
+    OwnRay own;
+    ShapeRest shape;
+    Stone stone;
+    Edges edges;
+    float depth;         // of the relief
+    float near;
+};
+
+// Deeper than this under all planes a body is solid, whatever its relief does; and so much deeper under an edge that
+// breaks. `bodyDistance` has the 1.7.
+float solidUnder(Shaped s)
+{
+    Stone relief = s.stone;
+    relief.chip_depth = 0.0;
+    return solidDepth(relief);
+}
+
+float breaksUnder(Shaped s) { return 1.7 * s.stone.chip_depth; }
+
+Shaped shapedAt(Ray ray, uint row, bool at_rest, uint object)
+{
+    Shaped s;
+    s.own = ownRay(ray, row, at_rest);
+    s.own.block.shaped = true;
+    s.shape = shapes[shape_of[row]];
+    s.stone = stones[object];
+    s.edges = edgesOf(s.shape, s.stone, s.own.block.size);
+    s.stone.chip_depth = s.edges.chip_depth;
+    s.stone.bevel = 0.0;     // bevels are planes here
+    // a thin plate is not carved through: its relief is no deeper than leaves it a middle
+    float3 half_size = 0.5 * s.own.block.size;
+    float thick = s.shape.inner * min(half_size.x, min(half_size.y, half_size.z)), deep = solidUnder(s);
+    if (deep > 0.6 * thick)
+    {
+        float less = 0.6 * thick / deep;
+        s.stone.hew_depth *= less;
+        s.stone.layer_depth *= less;
+        s.stone.grain_depth *= less;
+        s.stone.pit_depth *= less;
+    }
+    s.depth = solidUnder(s) + breaksUnder(s) > 0.0 ? depths[object] : 0.0;
+    s.near = roundingAt(ray.from, ray.travelled);
+    return s;
+}
+
+// Which edges and corners can cut off one of two places on the ray?
+Near nearAt(Shaped s, float t, float end, float2 reach, out Near at_end)
+{
+    float3 half_size = 0.5 * s.own.block.size, a = s.own.from + s.own.way * t, b = s.own.from + s.own.way * end;
+    Near at_start = { 0, 0 };
+    at_end = at_start;
+    for (uint i = 0; i < s.shape.faces; i++)
+    {
+        float4 f = faceOf(s.shape, i, half_size);
+        nearTo(at_start, i, dot(f.xyz, a) - f.w, reach);
+        nearTo(at_end, i, dot(f.xyz, b) - f.w, reach);
+    }
+    return at_start;
+}
+
+bool canCut(uint mask, Near a, Near b)
+{
+    // edges stand before the corners, and have two bits
+    bool corner = countbits(mask) > 2;
+    return (mask & (corner ? a.corner : a.edge)) == mask || (mask & (corner ? b.corner : b.edge)) == mask;
+}
+
+// The way of the ray through the body. `edges`: with bevels and broken corners. `in_by`: with all faces moved inward.
+Clip clipShape(Shaped s, bool edges, float in_by, Clip c)
+{
+    float3 half_size = 0.5 * s.own.block.size;
+    for (uint i = 0; i < s.shape.faces && !misses(c); i++)
+    {
+        float4 f = faceOf(s.shape, i, half_size);
+        f.w -= in_by;
+        clipBy(c, f);
+    }
+    if (!edges || misses(c)) return c;
+    // A plane changes the way between two places only if it cuts off one of them.
+    Near b, a = nearAt(s, max(c.enter, 0.0), max(c.leave, 0.0), reachOf(s.edges, 0.0) + 2.0 * s.near, b);
+    for (uint k = 0; k < s.shape.cuts && !misses(c); k++)
+    {
+        float4 f;
+        if (!canCut(shape_cuts[s.shape.first_cut + k].mask, a, b)) continue;
+        if (cutOf(s.shape, k, half_size, s.own.block.seed, s.edges, f)) clipBy(c, f);
+    }
+    return c;
+}
+
+bool showsEdges(Shaped s, float pixel) { return max(s.edges.bevel, 0.5 * s.edges.chip_depth) > LEAST_BEVEL * pixel; }
+
+static float near_worth[MOST_NEAR];
+
+// Keeps a plane for a march if the ray comes near enough to it; without room, instead of the one that is farthest away.
+void keep(Shaped s, float4 plane, float close, float deep)
+{
+    if (close <= -deep) return;
+    uint place = near_count;
+    if (near_count < MOST_NEAR) near_count++;
+    else
+    {
+        place = 0;
+        for (uint j = 1; j < MOST_NEAR; j++) if (near_worth[j] < near_worth[place]) place = j;
+        if (near_worth[place] >= close) return;
+    }
+    near_planes[place] = plane;
+    near_lines[place] = float2(dot(plane.xyz, s.own.from) - plane.w, dot(plane.xyz, s.own.way));
+    near_worth[place] = close;
+}
+
+// Keeps the planes that a march from `t` to `end` can meet: those it comes nearer to than the relief is deep, `more` for
+// the fineness of its steps.
+void gather(Shaped s, float t, float end, float more)
+{
+    float deep = solidUnder(s) + more, broken = deep + breaksUnder(s);
+    float3 half_size = 0.5 * s.own.block.size, a = s.own.from + s.own.way * t, b = s.own.from + s.own.way * end;
+    uint seed = s.own.block.seed;
+    float2 reach = reachOf(s.edges, deep);
+    Near at_start = { 0, 0 }, at_end = { 0, 0 };
+    uint breaks_start = 0, breaks_end = 0;
+    near_count = 0;
+    nick_count = 0;
+    for (uint i = 0; i < s.shape.faces; i++)
+    {
+        float4 f = faceOf(s.shape, i, half_size);
+        float ahead = dot(f.xyz, a) - f.w, behind = dot(f.xyz, b) - f.w;
+        all_faces[i] = f;
+        nearTo(at_start, i, ahead, reach);
+        nearTo(at_end, i, behind, reach);
+        if (ahead > -2.0 * broken) breaks_start |= 1u << i;
+        if (behind > -2.0 * broken) breaks_end |= 1u << i;
+        keep(s, f, max(ahead, behind), deep);
+    }
+    for (uint k = 0; k < s.shape.cuts; k++)
+    {
+        ShapeCut c = shape_cuts[s.shape.first_cut + k];
+        float4 one = all_faces[c.faces & 255], two = all_faces[c.faces >> 8 & 255], f;
+        bool corner = c.faces >> 16 != 255;
+        if (!corner && nick_count < MOST_NICKS && breaks(k, seed, s.edges)
+            && ((breaks_start & c.mask) == c.mask || (breaks_end & c.mask) == c.mask) && edgeOf(one, two, f)
+            && max(dot(f.xyz, a), dot(f.xyz, b)) - f.w > -broken) nicks[nick_count++] = f;
+        if (!canCut(c.mask, at_start, at_end) || !isCut(c, k, seed, s.edges)) continue;
+        if (cutBetween(one, two, corner ? all_faces[c.faces >> 16] : float4(0.0), c, k, half_size, seed, s.edges, f))
+            keep(s, f, max(dot(f.xyz, a), dot(f.xyz, b)) - f.w, deep);
+    }
+}
+
+// What the planes alone say of a body.
+struct Meeting
+{
+    bool met;
+    bool known;          // it is the body the ray comes from
+    bool edges;
+    float share;         // of the relief; above 0 the hit lies somewhere behind the planes
+    float pixel;
+    Clip clip;
+};
+
+Meeting meetShape(Shaped s, Ray ray, bool known)
+{
+    Meeting m;
+    m.known = known;
+    m.clip = startClip(s.own.from, s.own.way, s.near);
+    m.clip.inside = known;
+    m.clip = clipShape(s, false, 0.0, m.clip);
+    m.pixel = params.pixel * (ray.travelled + max(m.clip.enter, 0.0));
+    m.edges = !misses(m.clip) && showsEdges(s, m.pixel);
+    if (m.edges) m.clip = clipShape(s, true, 0.0, m.clip);
+    m.met = !misses(m.clip);
+    m.share = known ? 0.0 : carvedShare(s.depth, m.pixel);
+    return m;
+}
+
+// How far the ray goes at most before it meets a body that carries a relief; 1e30 if it may go past. A ray that starts
+// between the planes may be in the stone already. Then it meets the way out, wherever the solid middle begins.
+float surelyMet(Shaped s, Meeting m)
+{
+    // so far under all faces neither relief nor break nor bevel reaches, see `cutOf`
+    float deep = solidUnder(s) + max(breaksUnder(s), 2.5 * s.edges.bevel);
+    Clip solid = clipShape(s, false, deep, startClip(s.own.from, s.own.way, s.near));
+    if (misses(solid)) return 1e30;
+    return m.clip.enter < 0.0 ? m.clip.leave : max(solid.enter, 0.0);
+}
+
+// Takes a hit if it is nearer than the best so far.
+void take(inout Found best, Shaped s, uint row, bool at_rest, float t, float3 normal, bool leaves)
+{
+    float3 way = s.own.way;
+    // where two bodies touch, the way out of the one is told before the way into the other
+    float slack = 2.0 * s.near / max(abs(dot(normal, way)), 0.05);
+    bool nearer = t < best.t;
+    if (best.row != NO_PIECE && leaves != best.leaves) nearer = t < best.t + (leaves ? slack : -slack);
+    if (!nearer) return;
+    // whoever reads the hit tells way in and way out by the side of the normal
+    float3 out_way = leaves ? way : -way;
+    float side = dot(normal, out_way);
+    best.normal = side < 1e-4 ? normalize(normal + out_way * (2e-4 - side)) : normal;
+    best.t = t;
+    best.row = row;
+    best.at_rest = at_rest;
+    best.leaves = leaves;
+}
+
+static const uint MOST_WAITING = 6;
+
+// The order in which bodies wait: by where they begin, and those that begin at one place, as all do that hold the start
+// of the ray, by their row.
+bool comesFirst(float t, uint row, float other_t, uint other_row) { return t < other_t || (t == other_t && row < other_row); }
+
+// The nearest shape before `best`. `kind`: 0 of those that fly, 1 of those that lie, 3 of those that light does not notice.
+//
+// Every box on the way is asked in any order, but only for the planes of its body. Where they are the whole answer it is
+// taken at once. Bodies that carry their relief wait, the nearest first, until all boxes are asked; then a ray walks along
+// one relief, seldom along two. The solid middle of a waiting body already ends the search behind it.
+//
+// The search ends one box behind the best answer, not at it: a body in whose box the ray starts shows only the far side
+// of that box.
+void nearestShapes(uint kind, Ray ray, bool any, inout Found best, inout Carving carving)
+{
+    bool at_rest = kind == 1;
+    // bodies that come before this one have been walked along
+    float done_t = 0.0;
+    uint done_row = 0;
+    for (uint round = 0; round < 8; round++)
+    {
+        float waiting_t[MOST_WAITING];
+        uint waiting_row[MOST_WAITING], waiting_object[MOST_WAITING];
+        uint waiting = 0;
+        float end = best.t, left_t = 1e30;      // the first body for which there was no room
+        uint left_row = NO_PIECE;
+        RayDesc desc = { ray.from, 0.0, ray.way, end + params.widest };
+        RayQuery<RAY_FLAG_NONE> q;
+        if (kind == 0) q.TraceRayInline(flying, RAY_FLAG_CULL_OPAQUE, seen_by, desc);
+        else if (kind == 1) q.TraceRayInline(landed, RAY_FLAG_CULL_OPAQUE, seen_by, desc);
+        else q.TraceRayInline(unlit, RAY_FLAG_CULL_OPAQUE, seen_by, desc);
+        uint4 asked = uint4(NO_PIECE);
+        while (q.Proceed())
+        {
+            uint row = q.CandidateInstanceID();
+            bool known = row == comes_from;
+            if (all(asked != row) && !(known && !comes_inside))
+            {
+                asked = uint4(row, asked.xyz);
+                uint object = q.CandidateInstanceContributionToHitGroupIndex();
+                Shaped s = shapedAt(ray, row, at_rest, object);
+                Meeting m = meetShape(s, ray, known);
+                if (m.met && m.share <= 0.0)
+                {
+                    bool leaves = known || m.clip.enter < 0.0;
+                    take(best, s, row, at_rest, leaves ? max(m.clip.leave, 0.0) : m.clip.enter, leaves ? m.clip.out_normal : m.clip.in_normal, leaves);
+                    if (any && best.row != NO_PIECE) return;
+                    end = min(end, best.t);
+                }
+                else if (m.met)
+                {
+                    float t = max(m.clip.enter, 0.0);
+                    if (t < end && !comesFirst(t, row, done_t, done_row))
+                    {
+                        end = min(end, surelyMet(s, m));
+                        if (any && end < ray.farthest)
+                        {
+                            // whoever only asks whether something is there need not know where
+                            best.row = row;
+                            return;
+                        }
+                        // into its place in the row; if there is no room, the farthest stays out
+                        uint place = waiting;
+                        if (waiting < MOST_WAITING) waiting++;
+                        else
+                        {
+                            place--;
+                            bool stays_out = comesFirst(waiting_t[place], waiting_row[place], t, row);
+                            float out_t = stays_out ? t : waiting_t[place];
+                            uint out_row = stays_out ? row : waiting_row[place];
+                            if (comesFirst(out_t, out_row, left_t, left_row)) { left_t = out_t; left_row = out_row; }
+                            if (stays_out) continue;
+                        }
+                        while (place > 0 && comesFirst(t, row, waiting_t[place - 1], waiting_row[place - 1]))
+                        {
+                            waiting_t[place] = waiting_t[place - 1];
+                            waiting_row[place] = waiting_row[place - 1];
+                            waiting_object[place] = waiting_object[place - 1];
+                            place--;
+                        }
+                        waiting_t[place] = t;
+                        waiting_row[place] = row;
+                        waiting_object[place] = object;
+                    }
+                }
+            }
+            if (q.CandidateTriangleRayT() >= end + params.widest) q.CommitNonOpaqueTriangleHit();
+        }
+        for (uint i = 0; i < waiting && waiting_t[i] < best.t; i++)
+        {
+            Shaped s = shapedAt(ray, waiting_row[i], at_rest, waiting_object[i]);
+            Meeting m = meetShape(s, ray, false);
+            float from = max(m.clip.enter, 0.0), to = min(m.clip.leave, best.t);
+            if (!m.met || from >= to) continue;
+            gather(s, from, to, 0.001 + m.pixel);
+            float3 normal = m.clip.enter < 0.0 ? m.clip.out_normal : m.clip.in_normal;
+            Carved d = carve(s.own.block, s.stone, m.share, m.pixel, s.own.from, s.own.way, from, to, normal, any);
+            carving.any = true;
+            carving.ran_out = carving.ran_out || d.ran_out;
+            if (!d.hit) continue;
+            take(best, s, waiting_row[i], at_rest, d.t, d.normal, d.leaves);
+            if (any) return;
+        }
+        if (left_t >= best.t) return;
+        // more bodies than places, and the ray went past the relief of all of them
+        done_t = left_t;
+        done_row = left_row;
+    }
+    carving.ran_out = true;
+}
+#endif
+
 // For rays that only ask whether something stands in the way: 0 no, 1 yes, 2 only the relief can
 // tell. Boxes come in any order, and most stones in the way are met in their solid middle, so
 // only rays that graze stones and nothing else have to walk along a relief.
@@ -148,6 +499,10 @@ uint anyPiece(RaytracingAccelerationStructure pieces, bool at_rest, Ray ray)
         if (row == seen_row) continue;
         seen_row = row;
         uint object = q.CandidateInstanceContributionToHitGroupIndex();
+#if SHAPES
+        // shapes are searched by nearestShapes, which ends as soon as one is surely met
+        if (shape_of[row] != 0 && params.only_unlit == 0) continue;
+#endif
         float depth = depths[object];
         bool plain = carvedShare(depth, params.pixel * (ray.travelled + q.CandidateTriangleRayT())) <= 0.0;
         if (plain || meetsSolid(ownRay(ray, row, at_rest), stones[object], ray.farthest)) { answer = 1; q.Abort(); break; }
@@ -166,9 +521,14 @@ uint anyPiece(RaytracingAccelerationStructure pieces, bool at_rest, Ray ray)
 // What light does not notice comes last, and lies in a structure of its own. The build of a structure decides which of
 // two stones that share a face is met, and a walk along a relief ends at the nearest thing found so far. So a flake of
 // snow changes no bit of a stone behind it, and whoever has kept the stone need not know of the flake.
+#if SHAPES
+Found nearestBoxes(Ray ray, bool any, Found best, inout Carving carving)
+{
+#else
 Found nearestPieces(Ray ray, bool any, inout Carving carving)
 {
-    Found best = { ray.farthest, NO_PIECE, false, float3(0.0) };
+    Found best = NOTHING_YET;
+#endif
     bool at_rest = params.has_flying == 0, last = at_rest && params.has_landed == 0;
     bool lone = params.has_unlit != 0 && seen_by != params.seen_dull;
     if (last) { if (!lone) return best; at_rest = false; }
@@ -177,10 +537,14 @@ Found nearestPieces(Ray ray, bool any, inout Carving carving)
     while (true)
     {
         RayDesc desc = { ray.from, start, ray.way, best.t };
+#if SHAPES
+        RayQuery<RAY_FLAG_NONE> q;
+#else
         RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
-        if (at_rest) q.TraceRayInline(landed, RAY_FLAG_NONE, seen_by, desc);
-        else if (last) q.TraceRayInline(unlit, RAY_FLAG_NONE, seen_by, desc);
-        else q.TraceRayInline(flying, RAY_FLAG_NONE, seen_by, desc);
+#endif
+        if (at_rest) q.TraceRayInline(landed, ONLY_BOXES, seen_by, desc);
+        else if (last) q.TraceRayInline(unlit, ONLY_BOXES, seen_by, desc);
+        else q.TraceRayInline(flying, ONLY_BOXES, seen_by, desc);
         q.Proceed();
         bool done = q.CommittedStatus() != COMMITTED_TRIANGLE_HIT;
         if (!done)
@@ -248,6 +612,30 @@ Found nearestPieces(Ray ray, bool any, inout Carving carving)
         event = 0;
     }
 }
+
+#if SHAPES
+// Shapes that fly, shapes that lie, boxes, and at last shapes that light does not notice. All shapes go through the same
+// lines, because neighbours that stand in two copies of a long search wait for each other.
+// `boxes`: whoever knows already that no box is in the way leaves them out.
+Found nearestOf(Ray ray, bool any, bool boxes, inout Carving carving)
+{
+    Found best = NOTHING_YET;
+    for (uint kind = 0; kind < 4; kind++)
+    {
+        if (kind == 0 && params.has_flying == 0) continue;
+        if (kind == 1 && params.has_landed == 0) continue;
+        if (kind == 2)
+        {
+            if (boxes) best = nearestBoxes(ray, any, best, carving);
+        }
+        else if (kind != 3 || (params.has_unlit != 0 && seen_by != params.seen_dull)) nearestShapes(kind, ray, any, best, carving);
+        if (any && best.row != NO_PIECE) return best;
+    }
+    return best;
+}
+
+Found nearestPieces(Ray ray, bool any, inout Carving carving) { return nearestOf(ray, any, params.has_boxes != 0, carving); }
+#endif
 
 // ------------------------------------------------------------------------------ planes
 

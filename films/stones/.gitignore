@@ -1,0 +1,4 @@
+# made by make_stones.py and `rendom table make`
+*.json
+tables/
+.*.history/

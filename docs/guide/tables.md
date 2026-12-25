@@ -17,11 +17,13 @@ rendom frame --scene scene.json --at 0f
 
 ## Five values
 
-- `--builtin NAME`: `wall` (straight wall, or 4-sided tower with `thick > 0`), `round_wall` (round tower), `scatter` (snow, ash, leaves).
+- `--builtin NAME`: `wall` (straight wall, or 4-sided tower with `thick > 0`), `round_wall` (round tower), `window_frame` (pointed window of single stones), `scatter` (snow, ash, leaves).
 - `wall` & `round_wall` knobs: `with.stone` (default `0.9` m), `with.course` (default `0.45` m), `with.thick` (default `0` / `0.5` m), `with.teeth` (default `0` m).
 - `scatter` knobs: `with.count` (default `300`), `with.grain` (default `0.05` m), `with.speed` (default `1.4` m/s), `with.wind` (default `0.3` m/s).
 - `--land T` / `--fall T`: `--land` flies stones in to stop dead at `T`; `--fall` lets scattered flakes drift from `T`.
 - `table show` / `filter` / `set` / `clean` / `convert`: edit rows as one revision, prune old files, or convert to `.rtab`.
+
+Stones that are no boxes: `"shapes": [{"stone": "corbel"}]` in `build`, counted from 1 by a table column `shape`; `rendom guide list stones` shows corbel, voussoir, ring, wedge, slate and their knobs.
 
 Axes: `[right, away from the camera, up]` object-space metres. What is there already: `rendom scene show`. Custom Python `made_by` scripts and all knobs: `rendom help table make`, `rendom guide list tables wall`, `rendom guide list presets`.
 

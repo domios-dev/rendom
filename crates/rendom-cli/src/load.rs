@@ -15,13 +15,16 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Unfolds any `"preset": "<name>"` entries inside `"looks"` into plain `{"kind": ..., "values": {...}}`
-/// before `rendom-parts`, `rendom-layout`, or `rendom-scene` reads the JSON.
+/// before `rendom-parts`, `rendom-layout`, or `rendom-scene` reads the JSON. In the same way a shape by its name,
+/// `{"stone": "corbel"}`, becomes plain faces.
 ///
 /// Precedence from weak to strong: material defaults < preset < compound knob set by hand (`soaked`)
 /// < fine value set by hand. Overrides may sit under `"values"` or directly beside `"preset"`.
 /// A look with a preset alone keeps its exact unfolded values. Returns `true` if at least one preset
 /// was unfolded.
 pub fn unfold_presets(scene: &mut Value) -> Result<bool, Error> {
+    // a scene with parts has knobs in its stones; rendom-parts unfolds those when their values are known
+    let mut changed = !is_written(scene) && rendom_parts::unfold_stones(scene)?;
     let soaked_tracks: std::collections::BTreeSet<String> = scene
         .get("tracks")
         .and_then(Value::as_object)
@@ -33,9 +36,8 @@ pub fn unfold_presets(scene: &mut Value) -> Result<bool, Error> {
         })
         .unwrap_or_default();
     let Some(looks) = scene.get_mut("looks").and_then(Value::as_object_mut) else {
-        return Ok(false);
+        return Ok(changed);
     };
-    let mut changed = false;
     let mut errors = Vec::new();
     for (look_name, entry) in looks.iter_mut() {
         let Some(map) = entry.as_object() else {
