@@ -33,4 +33,4 @@ mod runner;
 
 pub use graph::{AccelId, BufferId, Graph, Id, ImageId, PassBuilder, Readback};
 pub use kernels::{KernelId, Kernels, Reload};
-pub use runner::{Finished, Frame, Pace, PassTime, Report, Runner};
+pub use runner::{Experience, Finished, Frame, Pace, PassTime, Report, Runner};

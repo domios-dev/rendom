@@ -124,6 +124,7 @@ pub(crate) struct Clay<'a> {
     colours: Vec<Colour>,
     shaders: Vec<(String, Digest)>,
     costs: Vec<Cost>,
+    kernels: Vec<Kernel>,
     waited: Duration,
     caches: Vec<Bake>,
     notes: Vec<String>,
@@ -194,6 +195,7 @@ impl<'a> Clay<'a> {
         };
         let movers = mover::movers(&mut shaders, &world, film)?;
         let geometry = Geometry::bare(&mut shaders, &world, film)?;
+        world.at_hand = Vec::new();
         let [rays, shade, layers] = ["clay_rays.slang", "clay.slang", "layers.slang"].map(|file| {
             let source = shaders.engine(file);
             shaders.kernel(&source)
@@ -216,12 +218,17 @@ impl<'a> Clay<'a> {
             colours: colours(film),
             shaders: shaders.files(),
             costs: shaders.costs(),
+            kernels: shaders.kernels(),
             waited,
             caches: baked.bakes().to_vec(),
             notes: baked.notes().to_vec(),
             pictures,
             world,
         })
+    }
+
+    pub(crate) fn learned(&mut self) -> (&mut Runner, &[Kernel]) {
+        (&mut self.runner, &self.kernels)
     }
 
     pub(crate) fn shaders(&self) -> &[(String, Digest)] {

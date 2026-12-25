@@ -11,7 +11,7 @@ pub mod table_bin;
 mod transform;
 
 pub use check::{other_spelling, path_fault};
-pub use read::{read_table_ref, shapes_twice};
+pub use read::{keep_tables, read_table_ref, shapes_twice};
 pub use scene::{
     Build, CameraKey, Ease, End, FLAT, Film, Fit, Group, LayerFile, Look, Object, Picture, SCHEMA, Scene, Seen, Shot,
     Speed, TABLE_SCHEMA, TableFile, TableMaker, Track, TrackKey,

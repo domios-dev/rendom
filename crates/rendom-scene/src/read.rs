@@ -4,8 +4,9 @@ use crate::check::{check_located, path_fault};
 use crate::scene::{Build, Scene, TABLE_SCHEMA, TableFile};
 use rendom_core::{Digest, Error, Failure, Shape, Table};
 use serde_json::error::Category;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 /// Keys belonging to `rendom-layout` relations rather than a plain scene.
 const OBJECT_RELATION_KEYS: &[&str] = &[
@@ -137,6 +138,37 @@ pub fn shapes_twice(object: &str, rel: &str, file: &[Shape], scene: usize) -> Op
     })
 }
 
+/// Tables that a program which stays open has read, by the digest of their file.
+static KEPT: Mutex<Option<HashMap<Digest, Arc<TableFile>>>> = Mutex::new(None);
+
+/// From now on a table file that has not changed is read once. For a program that reads the same scene again and again.
+pub fn keep_tables() {
+    KEPT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default();
+}
+
+/// So many files are kept; then all go, and those in use come back with the next reading.
+const MOST_KEPT: usize = 1024;
+
+fn read_kept(rel: &str, bytes: &[u8], digest: Option<Digest>) -> Result<TableFile, Error> {
+    let kept = || KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if kept().is_none() {
+        return TableFile::read_bytes(rel, bytes);
+    }
+    let digest = digest.unwrap_or_else(|| Digest::of(bytes));
+    let there = kept().as_ref().and_then(|kept| kept.get(&digest).cloned());
+    if let Some(table) = there {
+        return Ok((*table).clone());
+    }
+    let table = TableFile::read_bytes(rel, bytes)?;
+    if let Some(kept) = kept().as_mut() {
+        if kept.len() >= MOST_KEPT {
+            kept.clear();
+        }
+        kept.insert(digest, Arc::new(table.clone()));
+    }
+    Ok(table)
+}
+
 /// Reads the table file `rel` that `object` of the scene `file` refers to, and refuses it if it is
 /// not there or is not the one with this digest. Everything that loads tables goes through here.
 pub fn read_table_ref(
@@ -164,7 +196,8 @@ pub fn read_table_ref(
             ));
         }
     }
-    TableFile::read_bytes(rel, &bytes)
+    // only a digest that was compared stands for these bytes
+    read_kept(rel, &bytes, digest)
 }
 
 pub(crate) fn load_scene(
