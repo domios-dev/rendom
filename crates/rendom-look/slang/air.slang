@@ -17,6 +17,7 @@ RWStructuredBuffer<Path> paths;
 RWStructuredBuffer<float3> light;
 RWStructuredBuffer<float3> bounced;
 StructuredBuffer<float4> dull;
+RWStructuredBuffer<float> shone_light;   // all that key, rim and moon make shine there, as brightness
 RWStructuredBuffer<float4> hidden_light; // what of the fog's light before the first thing is missing; w: its distance
 RWStructuredBuffer<float4> veil;        // the fog before the first thing: its light, and the share it lets through
 
@@ -144,7 +145,7 @@ void main(uint3 id : SV_DispatchThreadID)
         }
         float body = saturate(1.0 - f.haze * wide / max(depth, 1e-9));
         float3 shows = fog_shows(s, p, ray.way, body);
-        if (!sees_light) shone += fog_shines(s, p, ray.way, body) * (exp(-taken) * (1.0 - exp(-depth)));
+        if (frame.place_shaft != NONE) shone += fog_shines(s, p, ray.way, body) * (exp(-taken) * (1.0 - exp(-depth)));
         if (beam.chance > 0.0 && beam.t >= before && beam.t < end) beam_left = exp(-taken - depth * (beam.t - before) / wide);
         sum += shows * (exp(-taken) * (1.0 - exp(-depth)));
         taken += depth;
@@ -153,8 +154,12 @@ void main(uint3 id : SV_DispatchThreadID)
     }
     // things stand in the light of the fog: dark shafts
     // never more than really shone: patches and bands have gaps
-    hidden = min(hidden * (1.0 - exp(-taken)), shone * f.shafts);
-    if (frame.place_shaft != NONE && frame.bounce == 0) hidden_light[at] = float4(hidden, limit);
+    hidden = min(hidden * (1.0 - exp(-taken)), shone * min(f.shafts, 1.0));
+    if (frame.place_shaft != NONE && frame.bounce == 0)
+    {
+        hidden_light[at] = float4(hidden, limit);
+        shone_light[at] = brightness(shone);
+    }
     else if (!sees_light) sum = max(sum - hidden, 0.0);
     if (beam.chance > 0.0 && beam_free)
     {

@@ -8,7 +8,9 @@
 use crate::kinds::Block;
 use rendom_core::math::{Vec3, add, dot, normalize, rotate, scale, sub};
 use rendom_core::{Error, Failure, Name};
-use rendom_scene::{Look, Object, Scene};
+use rendom_scene::{FrameState, Look, Object, Scene};
+use serde::Serialize;
+use std::collections::BTreeMap;
 
 /// Lamps stand this many times the thing's own reach away from its middle.
 const LAMP: f32 = 2.6;
@@ -69,25 +71,46 @@ fn turned(way: Vec3, aside: f32, above: f32) -> Vec3 {
     [right.sin() * up.cos(), right.cos() * up.cos(), up.sin()]
 }
 
-/// Sets place and direction of a light that names a thing.
-pub(crate) fn aim(scene: &Scene, shot: &Name, look: &Look, block: &mut Block) {
-    let Some(name) = look.behind.as_ref().or(look.lights.as_ref()) else {
-        return;
-    };
-    let camera = scene.shots.iter().find(|s| s.name == *shot);
-    let (Some(camera), Some([low, high])) =
-        (camera.and_then(|s| s.camera.first()), around(scene, name))
-    else {
-        return;
-    };
+/// Where a light stands that names a thing.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Aimed {
+    /// The way to a light far away; for a lamp its place.
+    pub from: Vec3,
+    /// The middle of the thing.
+    pub middle: Vec3,
+    /// The cone of a spot in degrees, wide enough for the whole thing.
+    pub angle: f32,
+    /// What the strength of a small lamp is multiplied with, so that it is meant for the thing.
+    pub stronger: f32,
+}
+
+/// All lights of a frame that name a thing, with the place they have found; the only way by which box, group and first
+/// camera key reach a light. The passes take their lights from here, and so does the identity of a frame.
+pub fn aimed(scene: &Scene, state: &FrameState) -> Result<BTreeMap<Name, Aimed>, Error> {
+    let names = |look: &Look| look.lights.is_some() || look.behind.is_some();
+    let mut all = BTreeMap::new();
+    for (name, look) in scene.looks.iter().filter(|l| names(l.1)) {
+        let block = crate::kinds::block(name, look, &state.values)?;
+        if let Some(aimed) = find(scene, &state.shot, look, &block) {
+            all.insert(name.clone(), aimed);
+        }
+    }
+    Ok(all)
+}
+
+fn find(scene: &Scene, shot: &Name, look: &Look, block: &Block) -> Option<Aimed> {
+    let name = look.behind.as_ref().or(look.lights.as_ref())?;
+    let shot = scene.shots.iter().find(|s| s.name == *shot)?;
+    let eye = shot.camera.first()?.camera.pos;
+    let [low, high] = around(scene, name)?;
     let middle = scale(add(low, high), 0.5);
     let reach = 0.5 * dot(sub(high, low), sub(high, low)).sqrt().max(1e-3);
-    let sight = sub(middle, camera.camera.pos);
+    let sight = sub(middle, eye);
     if dot(sight, sight) < 1e-9 {
-        return;
+        return None;
     }
     let sight = normalize(sight);
-    let own = &mut block.own;
+    let own = &block.own;
     let kind = look.kind.as_str();
     let (aside, above) = match kind {
         "light.key" => (own.key.aside, own.key.above),
@@ -103,20 +126,38 @@ pub(crate) fn aim(scene: &Scene, shot: &Name, look: &Look, block: &mut Block) {
     } else {
         turned([-sight[0], -sight[1], 0.0], -aside, above)
     };
+    let far = match kind {
+        "light.spot" => LAMP * reach,
+        _ => SMALL_LAMP * reach,
+    };
+    let lamp = matches!(kind, "light.spot" | "light.small");
+    Some(Aimed {
+        from: if lamp {
+            add(middle, scale(way, far))
+        } else {
+            way
+        },
+        middle,
+        angle: (2.0 * (ROOM / LAMP).asin().to_degrees()).min(170.0),
+        stronger: far * far,
+    })
+}
+
+/// Sets place and direction of a light to what [`aimed`] has found.
+pub(crate) fn place(kind: &str, aimed: &Aimed, block: &mut Block) {
+    let own = &mut block.own;
     match kind {
-        "light.key" => own.key.direction = way,
-        "light.rim" => own.rim.direction = way,
-        "light.moon" => own.moon.way = way,
+        "light.key" => own.key.direction = aimed.from,
+        "light.rim" => own.rim.direction = aimed.from,
+        "light.moon" => own.moon.way = aimed.from,
         "light.spot" => {
-            own.spot.place = add(middle, scale(way, LAMP * reach));
-            own.spot.target = middle;
-            own.spot.angle = (2.0 * (ROOM / LAMP).asin().to_degrees()).min(170.0);
+            own.spot.place = aimed.from;
+            own.spot.target = aimed.middle;
+            own.spot.angle = aimed.angle;
         }
         _ => {
-            let far = SMALL_LAMP * reach;
-            own.small.place = add(middle, scale(way, far));
-            // its strength is meant for the thing, not for one metre away
-            own.small.strength *= far * far;
+            own.small.place = aimed.from;
+            own.small.strength *= aimed.stronger;
         }
     }
 }
@@ -187,7 +228,8 @@ mod tests {
         let name = Name::new("l").unwrap();
         assert!(check(scene, &name, &look).is_empty());
         let mut block = crate::kinds::block(&name, &look, &Default::default()).unwrap();
-        aim(scene, &Name::new("s").unwrap(), &look, &mut block);
+        let aimed = find(scene, &Name::new("s").unwrap(), &look, &block).unwrap();
+        place(look.kind.as_str(), &aimed, &mut block);
         block
     }
 
@@ -226,6 +268,42 @@ mod tests {
             let edge = (half / dot(to, to).sqrt()).asin().to_degrees();
             assert!(0.5 * spot.angle >= edge, "{} for {edge}", spot.angle);
         }
+    }
+
+    /// What the identity of a frame needs: a moved thing, group member or first camera key gives other lights in every
+    /// frame of the shot, and nothing else does.
+    #[test]
+    fn a_moved_thing_moves_its_light_in_every_frame() {
+        let film = |change: &dyn Fn(&mut Scene)| {
+            let mut s = scene([3.0, 2.0, 0.0], [0.0, -40.0, 6.0]);
+            let look = json!({"kind": "light.moon", "behind": "tower"});
+            s.looks.insert(
+                Name::new("moon").unwrap(),
+                serde_json::from_value(look).unwrap(),
+            );
+            change(&mut s);
+            let at = |tick| {
+                rendom_scene::state_at(&s, &Default::default(), rendom_core::Tick(tick)).unwrap()
+            };
+            [0, 20_000, 47_000].map(|tick| aimed(&s, &at(tick)).unwrap())
+        };
+        let before = film(&|_| {});
+        assert_eq!(before[0].len(), 1);
+        assert_eq!(
+            before[0], before[2],
+            "it stands still while the camera moves"
+        );
+        let moved: [&dyn Fn(&mut Scene); 4] = [
+            &|s| s.objects[1].at[0] += 1.0,
+            &|s| s.objects[1].size[2] += 1.0,
+            &|s| s.groups[0].members.truncate(1),
+            &|s| s.shots[0].camera[0].camera.pos[2] += 1.0,
+        ];
+        for (i, change) in moved.iter().enumerate() {
+            let after = film(change);
+            assert!((0..3).all(|k| after[k] != before[k]), "change {i}");
+        }
+        assert_eq!(film(&|s| s.shots[0].camera[1].camera.pos[0] += 5.0), before);
     }
 
     #[test]

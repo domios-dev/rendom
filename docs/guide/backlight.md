@@ -19,7 +19,7 @@ rendom frame --scene scene.json --at 0f
 ## Five values
 
 - `looks.<light>.behind` or `.lights`, the name of an object or group: moon and lamps find their place by themselves; `aside` and `above` turn them, in degrees.
-- `looks.fog.values.shafts` (default `0`): `1` things throw dark shafts through the lit fog, `0` the light shines through them and towers look like glass.
+- `looks.fog.values.shafts` (default `0`): `1` dark shafts as in real air, `2.5` drawn clearly, `6` for small flying things; at `0` light shines through towers.
 - `looks.<key>.values.size` (`key` default `2.5` deg): `1` sharp rays, `10` one soft shadow in the air.
 - `looks.<key>.values.edges` (default `0`): `2.5` draws the edges of stones on their dark side, `0` leaves a black shape.
 - `looks.<key>.values.glint` (default `1`): `0` water shows only the moon, `1` also a burnt second light beside it.

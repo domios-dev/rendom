@@ -33,6 +33,7 @@ mod look;
 mod shapes;
 pub mod styles;
 
+pub use aim::{Aimed, aimed};
 pub use bake::first_cells;
 pub use kinds::{KINDS, LookKind, check, knobs, table};
 pub use look::{

@@ -151,7 +151,7 @@ Shaft shaft_of(LookStage s, float3 from, float3 way, float limit, float u, float
     if (which == 1) l = s.rim;
     o.t = t;
     o.to_light = far_way(l, wide);
-    o.takes = lights[which] * (f.shafts * sum / max(brightness(lights[which]), 1e-12));
+    o.takes = lights[which] * (min(f.shafts, 1.0) * sum / max(brightness(lights[which]), 1e-12));
     return o;
 }
 // What comes from a matte face is mixed from all sides; there the shafts are not looked for.

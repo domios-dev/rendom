@@ -118,7 +118,7 @@ param_block! {
         drift:      number "m/s", 0.0 to 50.0, [0.4], "speed of patches and bands";
         drift_way:  number "degrees", -360.0 to 360.0, [20.0], "where they go, from x towards y";
         key:        number "1", 0.0 to 10.0, [1.0], "how strongly key and rim light the fog";
-        shafts:     number "share", 0.0 to 1.0, [0.0], "how dark the shafts are that things throw through fog lit by key, rim or moon: 0 none, 1 no such light behind them";
+        shafts:     number "1", 0.0 to 6.0, [0.0], "how dark the shafts are that things throw through fog lit by key, rim or moon: 0 none, 1 as in real air, 4 drawn clearly";
         forward:    number "share", -0.95 to 0.95, [0.45], "0: fog glows alike to all sides; near 1: mostly towards the light";
         glow:       number "share", 0.0 to 10.0, [1.0], "how much of the glow of the sky thick or far fog shows";
         halo:       number "1/m", 0.0 to 2.0, [0.02], "the glow around small lamps, as in fog of this density";

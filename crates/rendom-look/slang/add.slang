@@ -15,6 +15,8 @@ RWStructuredBuffer<float4> mirrored;
 // for shade.slang, only with `shafts`
 StructuredBuffer<float4> hidden_light;
 RWStructuredBuffer<float4> hidden_sum;
+StructuredBuffer<float> shone_light;
+RWStructuredBuffer<float> shone_sum;
 
 void add_mirrored(uint at, uint from)
 {
@@ -60,7 +62,7 @@ void main(uint3 id : SV_DispatchThreadID)
         sum[at] += light[from];
         share_sum[at] += share[from];
         add_mirrored(at, from);
-        if (add.shafts != 0) hidden_sum[at] += hidden_light[from];
+        if (add.shafts != 0) { hidden_sum[at] += hidden_light[from]; shone_sum[at] += shone_light[from]; }
 #if SOFTENS
         add_dull(at, from);
 #endif
@@ -72,7 +74,7 @@ void main(uint3 id : SV_DispatchThreadID)
         sum[at] *= same;
         share_sum[at] *= same;
         if (add.calms != 0) mirrored[at] *= same;
-        if (add.shafts != 0) hidden_sum[at] *= same;
+        if (add.shafts != 0) { hidden_sum[at] *= same; shone_sum[at] *= same; }
 #if SOFTENS
         bounced_sum[at] *= same;
         tint[at] *= same;
@@ -90,7 +92,11 @@ void main(uint3 id : SV_DispatchThreadID)
 #endif
     if (add.calms != 0 && add.sample == 0) mirrored[at] = float4(0.0);
     add_mirrored(at, at);
-    if (add.shafts != 0) hidden_sum[at] = (add.sample == 0 ? float4(0.0) : hidden_sum[at]) + hidden_light[at];
+    if (add.shafts != 0)
+    {
+        hidden_sum[at] = (add.sample == 0 ? float4(0.0) : hidden_sum[at]) + hidden_light[at];
+        shone_sum[at] = (add.sample == 0 ? 0.0 : shone_sum[at]) + shone_light[at];
+    }
     float b = max(rough.r, max(rough.g, rough.b));
     bool begin = add.sample == 0;
     sum[at] = (begin ? float3(0.0) : sum[at]) + c;

@@ -1,4 +1,10 @@
 {
+  "backlight": {
+    "bytes": 60527,
+    "example_sha256": "f428c24c8c8658f505d77dd9c12827c92a34d48763628e279eb29ef8c93ebcd0",
+    "height": 347,
+    "width": 195
+  },
   "camera": {
     "bytes": 44177,
     "example_sha256": "128cf81cae1cbd60160478c22c8add3f1650ce2fd6d86072ae65c0800146aba2",

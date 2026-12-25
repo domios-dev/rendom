@@ -2,7 +2,7 @@
 // Each sample asks one point of the fog and hears yes or no, which is much grain for a thing that is soft by nature. So
 // this light is summed apart, smoothed among neighbours whose first thing is as far away, and only then taken from the
 // picture. Outlines stay sharp: over an edge the distance jumps. It uses this frame alone.
-struct Shade { uint2 size; uint far; uint samples; };
+struct Shade { uint2 size; uint far; uint samples; float strong; };
 ConstantBuffer<Shade> shade;
 StructuredBuffer<float4> from;          // sum of the missing light; w: of the distances
 
@@ -32,12 +32,22 @@ void main(uint3 id : SV_DispatchThreadID)
     result[at(here)] = float4(sum.rgb / sum.w, own.w);
 }
 #else
+StructuredBuffer<float> shone;          // sum of all light of that kind, as brightness
 RWStructuredBuffer<float3> sum;
 [shader("compute")] [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= shade.size)) return;
     uint i = at(int2(id.xy));
-    sum[i] = max(sum[i] - from[i].rgb, 0.0);
+    float3 hidden = from[i].rgb;
+    float b = dot(hidden, float3(0.2126, 0.7152, 0.0722));
+    // where next to nothing is missing there is nothing to deepen, and nothing to divide by
+    if (shade.strong > 1.0 && b > 1e-4 * shone[i] && shone[i] > 1e-9)
+    {
+        // chosen, not calculated: a thin shadow counts more often, a full one stays what it is
+        float part = saturate(b / shone[i]);
+        hidden *= (1.0 - pow(1.0 - part, shade.strong)) / part;
+    }
+    sum[i] = max(sum[i] - hidden, 0.0);
 }
 #endif

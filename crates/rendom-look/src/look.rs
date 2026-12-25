@@ -97,6 +97,7 @@ pub struct Seen {
     dull: BufferId,
     front: BufferId,
     hidden: BufferId,
+    shone: BufferId,
 }
 
 /// The finished frame.
@@ -120,14 +121,14 @@ pub struct Sums {
     share: BufferId,
     moments: BufferId,
     /// In the place of sums that this frame does not need.
-    nobody: [BufferId; 2],
+    nobody: [BufferId; 3],
     rounds: u32,
     /// Where the samples after the first ones go; none: every pixel has one in each round.
     plan: Option<Plan>,
     soft: Option<Soft>,
     calm: Option<Calm>,
     /// The sum for slang/shade.slang, when the fog has shafts.
-    shafts: Option<BufferId>,
+    shafts: Option<[BufferId; 2]>,
 }
 
 /// The sum for slang/calm.slang.
@@ -162,7 +163,7 @@ impl Sums {
             light: g.temp_buffer("sum", 12 * pixels),
             share: g.temp_buffer("sum of shares", 4 * pixels),
             moments: g.temp_buffer("moments", 8 * pixels),
-            nobody: [0, 1].map(|_| g.temp_buffer("nothing", 16)),
+            nobody: [0, 1, 2].map(|_| g.temp_buffer("nothing", 16)),
             rounds: samples,
             plan: None,
             soft: None,
@@ -278,6 +279,7 @@ struct Walk {
     dull: BufferId,
     front: BufferId,
     hidden: BufferId,
+    shone: BufferId,
     bake_first: BufferId,
     baked: BufferId,
     lamps: BufferId,
@@ -419,6 +421,7 @@ struct Shading {
     size: [u32; 2],
     far: u32,
     samples: u32,
+    strong: f32,
 }
 
 /// The passes of slang/soften.slang.
@@ -865,11 +868,14 @@ impl<'a> Look<'a> {
     }
 
     fn blocks(&self, state: &FrameState) -> Result<BTreeMap<&'a Name, Block>, Error> {
+        let aimed = crate::aim::aimed(self.film.scene, state)?;
         let looks = self.film.scene.looks.iter();
         looks
             .map(|(name, look)| {
                 let mut block = kinds::block(name, look, &state.values)?;
-                crate::aim::aim(self.film.scene, &state.shot, look, &mut block);
+                if let Some(aimed) = aimed.get(name) {
+                    crate::aim::place(look.kind.as_str(), aimed, &mut block);
+                }
                 Ok((name, block))
             })
             .collect()
@@ -1121,6 +1127,7 @@ impl<'a> Look<'a> {
             .write("dull", w.dull)
             .write("front", w.front)
             .write("hidden_light", w.hidden)
+            .write("shone_light", w.shone)
             .threads(m.size);
         if covers {
             // does something that no kept light knows of stand before what is kept?
@@ -1168,6 +1175,7 @@ impl<'a> Look<'a> {
             dull: w.dull,
             front: w.front,
             hidden: w.hidden,
+            shone: w.shone,
         })
     }
 
@@ -1366,11 +1374,12 @@ impl<'a> Look<'a> {
         }
 
         let pixels = u64::from(frame.size[0] * frame.size[1]);
-        let [bounced, dull, front, hidden] = [
+        let [bounced, dull, front, hidden, shone] = [
             ("dull light", 12, frame.softens),
             ("dull faces", 16, frame.softens),
             ("light before mirrors", 16, frame.calms),
             ("light missing in fog", 16, frame.shafts),
+            ("light in fog", 4, frame.shafts),
         ]
         .map(|(name, bytes, used)| {
             if used != 0 {
@@ -1396,6 +1405,7 @@ impl<'a> Look<'a> {
             dull,
             front,
             hidden,
+            shone,
             bake_first: baked.map_or(nothing, |baked| baked.first),
             baked: baked.map_or(nothing, |baked| baked.light),
             lamps,
@@ -1429,6 +1439,7 @@ impl<'a> Look<'a> {
             dull,
             front,
             hidden,
+            shone,
             bake_first,
             baked,
             lamps,
@@ -1535,6 +1546,7 @@ impl<'a> Look<'a> {
                     .update("light", light)
                     .update("veil", veil)
                     .update("hidden_light", hidden)
+                    .update("shone_light", shone)
                     .update("bounced", bounced)
                     .read("dull", dull)
                     .threads(size);
@@ -1610,6 +1622,14 @@ impl<'a> Look<'a> {
         })
     }
 
+    /// How strong the shafts are at this moment.
+    fn shafts_at(&self, state: &FrameState) -> Result<f32, Error> {
+        let looks = &self.film.scene.looks;
+        let fog = looks.iter().find(|l| l.1.kind.as_str() == "air.fog");
+        let block = fog.map(|(name, look)| kinds::block(name, look, &state.values));
+        Ok(block.transpose()?.map_or(0.0, |b| b.own.fog.shafts))
+    }
+
     /// Empty sums for a picture. The value `focus` of the finish sends the samples after the first ones to where the
     /// noise is. Then a round is not one sample of each pixel, so two things keep all pixels alike: light that may be
     /// kept for each sample ([`Look::repeats`]), and a last pass of the film, which counts the things in each pixel. `state` is that at the
@@ -1652,8 +1672,11 @@ impl<'a> Look<'a> {
             });
         }
         if self.has_shafts() {
-            sums.shafts =
-                Some(g.temp_buffer("sum of missing light", 16 * u64::from(size[0] * size[1])));
+            let pixels = u64::from(size[0] * size[1]);
+            sums.shafts = Some([
+                g.temp_buffer("sum of missing light", 16 * pixels),
+                g.temp_buffer("sum of light in fog", 4 * pixels),
+            ]);
         }
         if sampling.calm_water > 0.0 {
             sums.calm = Some(Calm {
@@ -1703,11 +1726,13 @@ impl<'a> Look<'a> {
             (None, 0) => pass.write("mirrored", sums.nobody[0]),
             (None, _) => pass.update("mirrored", sums.nobody[0]),
         };
-        pass = pass.read("hidden_light", seen.hidden);
-        let hidden = sums.shafts.unwrap_or(sums.nobody[1]);
+        pass = pass
+            .read("hidden_light", seen.hidden)
+            .read("shone_light", seen.shone);
+        let [hidden, shone] = sums.shafts.unwrap_or([sums.nobody[1], sums.nobody[2]]);
         pass = match m.sample {
-            0 => pass.write("hidden_sum", hidden),
-            _ => pass.update("hidden_sum", hidden),
+            0 => pass.write("hidden_sum", hidden).write("shone_sum", shone),
+            _ => pass.update("hidden_sum", hidden).update("shone_sum", shone),
         };
         if let Some(soft) = sums.soft {
             pass = pass
@@ -1841,8 +1866,14 @@ impl<'a> Look<'a> {
         if let Some(soft) = sums.soft {
             self.soften(g, sums.light, soft, state, size);
         }
-        if let Some(hidden) = sums.shafts {
-            let step = |far| Shading { size, far, samples };
+        if let Some([hidden, shone]) = sums.shafts {
+            let strong = self.shafts_at(state)?;
+            let step = |far| Shading {
+                size,
+                far,
+                samples,
+                strong,
+            };
             let mut from = hidden;
             for far in [1, 2, 4, 8] {
                 let to = g.temp_buffer("missing light", 16 * u64::from(size[0] * size[1]));
@@ -1856,6 +1887,7 @@ impl<'a> Look<'a> {
             Bind::new(g, "shade", &self.ours.shade[0])
                 .constants("shade", &step(1))
                 .read("from", from)
+                .read("shone", shone)
                 .update("sum", sums.light)
                 .threads(size);
         }
