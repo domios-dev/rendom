@@ -18,6 +18,8 @@ RWStructuredBuffer<Ray> rays;
 RWStructuredBuffer<Path> paths;
 RWStructuredBuffer<float3> light;
 RWStructuredBuffer<float> share;
+RWStructuredBuffer<float3> bounced;     // the part of `light` that soften.slang may smooth
+RWStructuredBuffer<float4> dull;        // colour of the first face; w: how much of the path went on from it as from a matte one
 
 float3 leaves(Hit h, Shown s, Skin k, float3 view, float lit, float3 way, uint index, float3 colour)
 {
@@ -47,6 +49,12 @@ float3 no_dot(float3 c, float most)
 {
     float b = max(c.r, max(c.g, c.b));
     return frame.bounce > 0 && b > most ? c * (most / b) : c;
+}
+
+void shine_on(uint at, float3 c)
+{
+    light[at] += c;
+    if (frame.softens != 0) bounced[at] += c * dull[at].w;
 }
 
 [shader("compute")] [numthreads(8, 8, 1)]
@@ -80,7 +88,7 @@ void main(uint3 id : SV_DispatchThreadID)
         }
         // dull faces also get the light from everywhere, where nothing stands before it
         if (path.last > 0.0) c += (path.carry - path.shine) * st.sky.fill * lerp(1.0, 0.5 + 0.5 * ray.way.z, st.sky.fill_up);
-        light[at] += no_dot(c, st.sampling.dots);
+        shine_on(at, no_dot(c, st.sampling.dots));
         return;
     }
 
@@ -96,7 +104,7 @@ void main(uint3 id : SV_DispatchThreadID)
         uint cell = cell_at(h.row, r.anchor_place + rotate(r.anchor_turn, h.pattern_point), r.full_size);
         float3 c = baked[cell];
         if (frame.dawn > 0.0) c = lerp(c, baked[cell + frame.baked], frame.dawn);
-        light[at] += no_dot(sum + path.carry * c * (k.colour + k.mirror), st.sampling.dots);
+        shine_on(at, no_dot(sum + path.carry * c * (k.colour + k.mirror), st.sampling.dots));
         return;
     }
 
@@ -146,8 +154,9 @@ void main(uint3 id : SV_DispatchThreadID)
 #endif
         sum += path.carry * max(all, 0.0);
     }
-    light[at] += no_dot(sum, st.sampling.dots);
+    shine_on(at, no_dot(sum, st.sampling.dots));
     if (frame.bounce == 0) share[at] = saturate(arrives / frame.strongest);
+    if (frame.softens != 0 && frame.bounce == 0) dull[at] = float4(k.colour + 0.002, 0.0);
     // On a dry path water stands still at `kept_time`: what a stone mirrors of it is kept too. Only water that the
     // camera sees runs, and all that is seen in it.
     if (frame.bounce == 0 && (s.is_lamp & RUNS) != 0)
@@ -161,10 +170,12 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 way = chosen_way(k, view, fate.x, even_here(pixel, PAIR_NEXT));
     float chance = chance_of(k, way, view);
     if (chance <= 0.0) return;
-    float3 all = surface_light(k, way, view) / (PI * chance);
+    float3 whole = surface_light(k, way, view), all = whole / (PI * chance);
     Skin only = k;
     only.colour = float3(0.0);
-    float3 shine = surface_light(only, way, view) * ((1.0 - from_here(k.roughness)) / (PI * chance));
+    float3 thrown = surface_light(only, way, view), shine = thrown * ((1.0 - from_here(k.roughness)) / (PI * chance));
+    if (frame.softens != 0 && frame.bounce == 0 && k.roughness > 0.3)
+        dull[at].w = saturate(1.0 - brightness(thrown) / max(brightness(whole), 1e-9));
     Path next = { path.carry * all, chance, path.carry * shine, max(path.soft, k.roughness) };
     // a ripple can throw light below the level of the water; it comes up again
     float under = dot(way, h.normal);

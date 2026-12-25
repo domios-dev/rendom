@@ -15,6 +15,8 @@ StructuredBuffer<Spot> spots;
 StructuredBuffer<uint> free;
 RWStructuredBuffer<Path> paths;
 RWStructuredBuffer<float3> light;
+RWStructuredBuffer<float3> bounced;
+StructuredBuffer<float4> dull;
 RWStructuredBuffer<float4> veil;        // the fog before the first thing: its light, and the share it lets through
 
 // Patches are looked for in so many places on the way; in a mirror fewer are enough, and what comes from a matte face
@@ -165,6 +167,7 @@ void main(uint3 id : SV_DispatchThreadID)
         return;
     }
     light[at] += path.carry * sum;
+    if (frame.softens != 0) bounced[at] += path.carry * sum * dull[at].w;
     path.carry *= left;
     path.shine *= left;
     paths[at] = path;
