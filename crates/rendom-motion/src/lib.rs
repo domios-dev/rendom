@@ -9,6 +9,7 @@ pub mod arrival;
 #[cfg(feature = "gpu")]
 pub mod card;
 pub mod copy;
+pub mod drift;
 pub mod evaluate;
 pub mod motions;
 pub mod noise;

@@ -1,0 +1,5 @@
+# made by make_hardcase.py
+*.scene.json
+tables/
+shaders/field.slang
+*.history/

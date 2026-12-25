@@ -2596,7 +2596,7 @@ fn make_builtin(
     let objects = scene["objects"].as_array();
     let there = objects.into_iter().flatten().find(|object| object["name"] == name.as_str());
     let old = there.map(|object| object["build"].clone()).unwrap_or_default();
-    let mut build = json!({"kind": "pieces"});
+    let mut build = json!({"kind": if kind == "dust" { "points" } else { "pieces" }});
     // The same kind again turns only the knobs that are given.
     if old.pointer("/table/made_by/builtin").is_some_and(|old| *old == builtin.name) {
         build = old.clone();
@@ -2614,7 +2614,15 @@ fn make_builtin(
         let keys = given.into_iter().filter(|(key, _)| key != "name");
         ops.extend(keys.map(|(key, value)| rendom_store::SceneOp::Set { path: format!("{name}.{key}"), value }));
     } else {
-        if kind == "scatter" {
+        if kind == "dust" && !given.contains_key("look") {
+            // dust is seen only with a look of its kind
+            given.insert("look".into(), json!(name));
+            if scene["looks"].get(name.as_str()).is_none() {
+                let look = json!({"preset": "floating_dust"});
+                ops.push(rendom_store::SceneOp::Set { path: format!("looks.{name}"), value: look });
+            }
+        }
+        if matches!(kind, "scatter" | "dust") {
             for (key, value) in [("class", json!("free")), ("size_reason", json!("the air that they fill")), ("casts", json!(false))] {
                 given.entry(key).or_insert(value);
             }

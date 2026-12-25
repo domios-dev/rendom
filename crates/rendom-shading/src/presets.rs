@@ -364,6 +364,63 @@ pub const PRESETS: &[Preset] = &[
             ("haze", N(0.0003)),
         ],
     },
+    // --- Points in the air ---
+    Preset {
+        name: "floating_dust",
+        kind: "material.dust",
+        category: "material",
+        about: "Fine dust that hangs in the light of lamps and windows and shines up against them.",
+        values: &[("bright", N(1.6)), ("forward", N(0.55))],
+    },
+    Preset {
+        name: "falling_snow",
+        kind: "material.dust",
+        category: "material",
+        about: "White soft flakes that look alike from all sides; near ones are large and out of focus.",
+        values: &[
+            ("colour", T([0.95, 0.97, 1.0])),
+            ("bright", N(1.9)),
+            ("forward", N(0.1)),
+            ("soft", N(0.7)),
+        ],
+    },
+    Preset {
+        name: "sparks",
+        kind: "material.dust",
+        category: "material",
+        about: "White-hot sparks that draw long thin strokes as they fly.",
+        values: &[
+            ("colour", T([1.0, 0.52, 0.16])),
+            ("bright", N(0.0)),
+            ("glow", N(5.0)),
+            ("streak", N(2.0)),
+            ("soft", N(0.4)),
+        ],
+    },
+    Preset {
+        name: "embers",
+        kind: "material.dust",
+        category: "material",
+        about: "Slow red embers that glow by themselves, darker than sparks and round.",
+        values: &[
+            ("colour", T([1.0, 0.24, 0.05])),
+            ("bright", N(0.6)),
+            ("glow", N(2.4)),
+            ("soft", N(0.8)),
+        ],
+    },
+    Preset {
+        name: "water_spray",
+        kind: "material.dust",
+        category: "material",
+        about: "Fine drops torn off waves: nearly unseen, and bright with a light behind them.",
+        values: &[
+            ("colour", T([0.80, 0.90, 1.0])),
+            ("bright", N(1.8)),
+            ("forward", N(0.75)),
+            ("streak", N(1.4)),
+        ],
+    },
     Preset {
         name: "film_finish",
         kind: "picture.finish",

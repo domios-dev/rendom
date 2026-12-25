@@ -19,39 +19,46 @@ pub struct Builtin {
     /// What one sees.
     pub about: &'static str,
     knobs: fn() -> Vec<Knob>,
-    make: fn(&Given) -> Vec<Piece>,
+    make: fn(&Given) -> Table,
     /// The shapes its pieces name; `None`: all are boxes.
     shapes: Option<fn(&Given) -> Vec<Shape>>,
 }
 
 /// All of them.
-pub const BUILTINS: [Builtin; 4] = [
+pub const BUILTINS: [Builtin; 5] = [
     Builtin {
         name: "wall",
         about: "Stones in rows that fill the size: one straight wall, or with `thick` a square tower of four walls",
         knobs: || wall_knobs(0.0),
-        make: wall,
+        make: |given| table_of(wall(given), false),
         shapes: None,
     },
     Builtin {
         name: "round_wall",
         about: "Stones in rows round a circle as wide as the size: a round tower, a well",
         knobs: || wall_knobs(0.5),
-        make: round_wall,
+        make: |given| table_of(round_wall(given), false),
         shapes: None,
     },
     Builtin {
         name: "window_frame",
         about: "The stones round a window with a pointed arch: upright sides, arch stones, a sill; it can fall apart",
         knobs: frame_knobs,
-        make: |given| frame(given).0,
+        make: |given| table_of(frame(given).0, false),
         shapes: Some(|given| frame(given).1),
     },
     Builtin {
         name: "scatter",
         about: "Small things spread by chance in the size: snow, ash, leaves",
         knobs: scatter_knobs,
-        make: scatter,
+        make: |given| table_of(scatter(given), true),
+        shapes: None,
+    },
+    Builtin {
+        name: "dust",
+        about: "Up to millions of points in the size, for a look of the kind material.dust: dusty air, snow, embers, spray",
+        knobs: dust_knobs,
+        make: dust,
         shapes: None,
     },
 ];
@@ -62,6 +69,8 @@ const EDITION: &str = "1";
 const MARK: &str = "builtin:";
 /// More pieces than this are a mistake in the knobs.
 const MOST: usize = 200_000;
+/// The same for points.
+const MOST_POINTS: usize = 8_000_000;
 
 fn wall_knobs(thick: f32) -> Vec<Knob> {
     let thin = if thick == 0.0 {
@@ -106,6 +115,17 @@ fn scatter_knobs() -> Vec<Knob> {
         Knob::number("wind", "m/s", [-60.0, 60.0], 0.3, "how fast they go to the right"),
         Knob::number("over", "s", [0.0, 600.0], 6.0, "how long new ones come in from above"),
         Knob::number("birth", "s", [0.0, 40_000.0], 0.0, "nothing is there before this second of the film"),
+        seed(),
+    ]
+}
+
+fn dust_knobs() -> Vec<Knob> {
+    vec![
+        Knob::number("count", "", [1.0, 8_000_000.0], 200_000.0, "how many grains are in the size"),
+        Knob::number("grain", "m", [0.0005, 2.0], 0.012, "how wide the largest grains are"),
+        Knob::number("uneven", "", [0.0, 1.0], 0.7, "0 all are alike, 1 a few large ones among very many fine ones"),
+        Knob::number("wisps", "", [0.0, 1.0], 0.5, "0 spread evenly, 1 gathered in clouds with clear air between them"),
+        Knob::number("wisp", "m", [0.1, 1000.0], 12.0, "how far it is from one cloud to the next"),
         seed(),
     ]
 }
@@ -178,14 +198,15 @@ pub(crate) fn make(maker: &str, parameters: &BTreeMap<String, Value>) -> Option<
             given.fits_frame()?;
         }
         let rough = given.count_at_most(name);
-        if rough > MOST as f64 {
+        let most = if name == "dust" { MOST_POINTS } else { MOST };
+        if rough > most as f64 {
             return Err(refused(
                 "table.too_many",
-                format!("about {rough:.0} pieces in {size:?} m, more than {MOST}"),
+                format!("about {rough:.0} pieces in {size:?} m, more than {most}"),
                 "take larger stones, or fewer",
             ));
         }
-        Ok(table_of((builtin.make)(&given), name == "scatter"))
+        Ok((builtin.make)(&given))
     };
     Some(work())
 }
@@ -274,6 +295,9 @@ impl Given {
         let [w, d, h] = self.size;
         if name == "window_frame" {
             return 4.0 * h / self.get("course") + 8.0;
+        }
+        if name == "dust" {
+            return self.get("count");
         }
         if name == "scatter" {
             return self.get("count") * (1.0 + self.get("speed") * self.get("over") / h);
@@ -544,6 +568,63 @@ fn scatter(given: &Given) -> Vec<Piece> {
     (0..count).map(one).collect()
 }
 
+/// Points by chance, more of them where a sum of waves is high. Neighbours in the table are neighbours in space, for the
+/// card draws those faster.
+fn dust(given: &Given) -> Table {
+    const WAVES: u32 = 24;
+    let size = given.size;
+    let seed = given.get("seed") as u32;
+    let waves: Vec<[f64; 4]> = (0..WAVES)
+        .map(|wave| {
+            let chance = |which| f64::from(unit(of_element(of_element(!seed, wave), which)));
+            // a way on the ball, steeper ones more often: clouds lie flat
+            let (up, round) = (2.0 * chance(0) - 1.0, TAU * chance(1));
+            let flat = (1.0 - up * up).sqrt() * 0.6;
+            let long = given.get("wisp") * 2.5_f64.powf(2.0 * chance(2) - 1.0);
+            let turn = TAU / long;
+            [turn * flat * round.cos(), turn * flat * round.sin(), turn * up, TAU * chance(3)]
+        })
+        .collect();
+    let strong = 2.6 * given.get("wisps") / (0.5 * f64::from(WAVES)).sqrt();
+    let clear = (-3.0 * strong * (0.5 * f64::from(WAVES)).sqrt()).exp();
+    let count = given.get("count").round() as usize;
+    // Each grain is thrown until it falls where the air is thick enough; a few throws are nearly always enough.
+    let place = |id: usize| -> [f64; 3] {
+        let own = of_element(seed, id as u32);
+        let mut at = [0.0; 3];
+        for throw in 0..64 {
+            let chance = |which| f64::from(unit(of_element(own, 4 * throw + which)));
+            at = [0, 1, 2].map(|axis| (chance(axis as u32) - 0.5) * size[axis]);
+            let sum: f64 = waves.iter().map(|w| (w[0] * at[0] + w[1] * at[1] + w[2] * at[2] + w[3]).sin()).sum();
+            if chance(3) < (strong * sum).exp() * clear {
+                break;
+            }
+        }
+        at
+    };
+    let key = |at: &[f64; 3]| {
+        let cells = [0, 1, 2].map(|axis| ((at[axis] / size[axis] + 0.5) * 1023.0).clamp(0.0, 1023.0) as u32);
+        (0..30).fold(0_u32, |key, bit| key | ((cells[bit % 3] >> (bit / 3)) & 1) << bit)
+    };
+    let mut grains: Vec<(u32, usize, [f64; 3])> = (0..count)
+        .map(|id| {
+            let at = place(id);
+            (key(&at), id, at)
+        })
+        .collect();
+    grains.sort_by_key(|grain| (grain.0, grain.1));
+    let radius = |id: usize| {
+        let (uneven, chance) = (given.get("uneven"), given.chance(id, 1000));
+        (0.5 * given.get("grain") * (1.0 - uneven + uneven * (0.2 + 0.8 * chance.powi(6)))) as f32
+    };
+    Table::default()
+        .with("id", Column::U32(grains.iter().map(|grain| grain.1 as u32 + 1).collect()))
+        .with("rest_place", Column::Vec3(grains.iter().map(|grain| grain.2.map(|x| x as f32)).collect()))
+        // the middle of the size, for the operator drift
+        .with("air_place", Column::Vec3(vec![[0.0; 3]; count]))
+        .with("rest_radius", Column::F32(grains.iter().map(|grain| radius(grain.1)).collect()))
+}
+
 fn table_of(pieces: Vec<Piece>, falls: bool) -> Table {
     let three = |of: fn(&Piece) -> [f64; 3]| Column::Vec3(pieces.iter().map(|one| of(one).map(|x| x as f32)).collect());
     let ticks = |seconds: f64| (seconds * TICKS_PER_SECOND as f64).round() as i32;
@@ -584,6 +665,31 @@ mod tests {
         let (maker, _, mut values) = asked(name, with.as_object().unwrap()).unwrap();
         values.insert("size".into(), size.map(number).to_vec().into());
         make(&maker, &values).unwrap().unwrap()
+    }
+
+    /// Grains lie in the size, gather in clouds when asked to, and the same values give the same table.
+    #[test]
+    fn dust_fills_the_size_evenly_or_in_wisps() {
+        let size = [40.0, 30.0, 20.0];
+        let spread = |wisps: f64| {
+            let with = json!({"count": 20_000, "wisps": wisps, "wisp": 10, "grain": 0.02});
+            let made = table("dust", size, with.clone());
+            assert_eq!(made, table("dust", size, with));
+            assert!(made.is_points() && made.check_points().is_empty());
+            assert!(made.f32s("rest_radius").unwrap().iter().all(|r| *r > 0.0 && *r <= 0.01));
+            let mut cells = [0_f64; 6 * 5 * 4];
+            for place in made.vec3s("rest_place").unwrap() {
+                let cell = [0, 1, 2].map(|i| (f64::from(place[i]) / size[i] + 0.5) * [6.0, 5.0, 4.0][i]);
+                assert!(cell.iter().zip([6.0, 5.0, 4.0]).all(|(x, most)| (0.0..=most).contains(x)));
+                let cell = cell.map(|x| x as usize);
+                cells[cell[0].min(5) + 6 * cell[1].min(4) + 30 * cell[2].min(3)] += 1.0;
+            }
+            let mean = 20_000.0 / 120.0;
+            (cells.iter().map(|n| (n - mean) * (n - mean)).sum::<f64>() / 120.0).sqrt() / mean
+        };
+        let (even, wisps) = (spread(0.0), spread(1.0));
+        assert!(even < 0.12, "{even}");
+        assert!(wisps > 0.4, "{wisps}");
     }
 
     /// No stone stands out of the size, no two cut each other in a row, and together they fill the wall.

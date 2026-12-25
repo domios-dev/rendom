@@ -13,7 +13,7 @@ use rendom_core::{
     TICKS_PER_SECOND,
 };
 use rendom_layout::{ScreenBox, nearest_names, project_boxes_camera};
-use rendom_motion::evaluate::{engine_operators, pieces_at};
+use rendom_motion::evaluate::{engine_operators, pieces_at, points_at};
 use rendom_motion::motions::with_swaps;
 use rendom_motion::operator::{Operator, ParameterKind};
 use rendom_scene::{Build, Object, TableFile, TableMaker, WorldBox, state_at};
@@ -47,6 +47,7 @@ fn default_node_name(op: &str) -> &'static str {
         "swap" => "swap",
         "grow" => "grow",
         "noise" => "noise",
+        "drift" => "wind",
         _ => "move",
     }
 }
@@ -866,6 +867,7 @@ fn required_table_columns(op_name: &str) -> &'static [&'static str] {
         "fall" => &["fall_after", "fall_speed", "tumble"],
         "swap" => &["swap_place", "swap_turn"],
         "grow" => &["arrive"],
+        "drift" => &["air_place"],
         _ => &[],
     }
 }
@@ -1003,6 +1005,9 @@ fn update_table_columns(
                 table = assign_staggered_arrive(table, spread);
             }
         }
+        "drift" if table.column("air_place").is_none() => {
+            table = table.with("air_place", Column::Vec3(vec![[0.0; 3]; n]));
+        }
         _ => {}
     }
     Ok(table)
@@ -1125,8 +1130,10 @@ fn write_updated_table(
 }
 
 /// Applies an operator addition onto a `pieces`/`points` table object.
+#[allow(clippy::too_many_arguments)]
 fn apply_add_to_table_object(
     scene_path: &Path,
+    laid: &Laid,
     after: &mut Value,
     obj_name: &str,
     op: &Operator,
@@ -1151,7 +1158,8 @@ fn apply_add_to_table_object(
     let builtin_wall = matches!(builtin_kind.as_deref(), Some("wall" | "round_wall"));
     let builtin_scatter = matches!(builtin_kind.as_deref(), Some("scatter"));
     let builtin_has_all = (builtin_wall && matches!(op.name.as_str(), "arrival" | "grow" | "strike" | "stop" | "noise"))
-        || (builtin_scatter && matches!(op.name.as_str(), "fall" | "strike" | "stop" | "noise"));
+        || (builtin_scatter && matches!(op.name.as_str(), "fall" | "strike" | "stop" | "noise"))
+        || (builtin_kind.as_deref() == Some("dust") && matches!(op.name.as_str(), "drift" | "noise"));
 
     if builtin_has_all && !parsed.has_column_overrides() && parsed.spread.is_none() {
         // Built-in table already carries all required motion columns with the exact existing seeds;
@@ -1172,6 +1180,14 @@ fn apply_add_to_table_object(
         }
     }
 
+    let mut op_set = parsed.op_set.clone();
+    if op.name.as_str() == "drift" {
+        // the air is that of the object, and grains vanish in its outer twentieth
+        let size = laid.solved.scene.object(obj_name).map_or([20.0; 3], |object| object.size);
+        let thin = size.iter().copied().fold(f32::INFINITY, f32::min);
+        op_set.entry("air").or_insert_with(|| round3(size));
+        op_set.entry("edge").or_insert_with(|| clean_number(f64::from((0.05 * thin).clamp(0.001, 1000.0))));
+    }
     let ops_arr = after["objects"][idx]["build"]
         .as_object_mut()
         .expect("build object")
@@ -1190,8 +1206,8 @@ fn apply_add_to_table_object(
     {
         node["inputs"] = json!([prev]);
     }
-    if !parsed.op_set.is_empty() {
-        node["set"] = Value::Object(parsed.op_set.clone());
+    if !op_set.is_empty() {
+        node["set"] = Value::Object(op_set);
     }
     ops_arr.push(node);
     Ok(note)
@@ -1253,7 +1269,8 @@ fn analyze_motion(
     let mut moving_objects: Vec<(&Object, Table, &rendom_motion::Graph)> = Vec::new();
 
     for obj in &objects {
-        let Some((table, graph)) = obj.pieces() else {
+        let points = || obj.points().map(|(table, graph)| (thinned(&table), graph));
+        let Some((table, graph)) = obj.pieces().or_else(points) else {
             continue;
         };
         if graph.nodes.is_empty() || table.rows() == 0 {
@@ -1303,7 +1320,7 @@ fn analyze_motion(
             // For arrival/grow/strike/swap: strictly inside (start, end), or at t==start if start==0 and noise.
             let is_continuous = moving_objects
                 .iter()
-                .any(|(_, _, g)| g.nodes.iter().any(|n| n.operator.as_str() == "noise"));
+                .any(|(_, _, g)| g.nodes.iter().any(|n| matches!(n.operator.as_str(), "noise" | "drift")));
             if is_continuous {
                 t >= win_start && t < win_end
             } else {
@@ -1334,6 +1351,15 @@ fn analyze_motion(
     let boxes_at = |tick: Tick| -> Vec<WorldBox> {
         let mut boxes = Vec::new();
         for (obj, table, graph) in &moving_objects {
+            if table.is_points() {
+                let nows = points_at(table, obj.id(), graph, &time.strikes, tick).unwrap_or_default();
+                boxes.extend(nows.iter().filter(|now| now.radius > 0.0).map(|now| WorldBox {
+                    middle: now.place,
+                    turn: [0.0, 0.0, 0.0, 1.0],
+                    size: [2.0 * now.radius; 3],
+                }));
+                continue;
+            }
             let Ok(rests) = table.pieces(obj.id()) else {
                 continue;
             };
@@ -1478,6 +1504,26 @@ fn analyze_motion(
     Ok((tidy(report), warnings))
 }
 
+/// A few rows out of millions of points: enough to say where they are.
+fn thinned(table: &Table) -> Table {
+    let step = (table.rows() / 64).max(1);
+    fn some<T: Copy>(values: &[T], step: usize) -> Vec<T> {
+        values.iter().step_by(step).copied().collect()
+    }
+    let columns = table.columns.iter().map(|(name, column)| {
+        let column = match column {
+            Column::U32(v) => Column::U32(some(v, step)),
+            Column::I32(v) => Column::I32(some(v, step)),
+            Column::F32(v) => Column::F32(some(v, step)),
+            Column::Vec3(v) => Column::Vec3(some(v, step)),
+            Column::Vec4(v) => Column::Vec4(some(v, step)),
+            Column::Turn(v) => Column::Turn(some(v, step)),
+        };
+        (name.clone(), column)
+    });
+    Table { columns: columns.collect() }
+}
+
 fn classify_screen_box(sb: ScreenBox) -> &'static str {
     if sb.x1 <= 0.0 || sb.x0 >= 100.0 || sb.y1 <= 0.0 || sb.y0 >= 100.0 {
         "no"
@@ -1594,7 +1640,7 @@ fn operator_window(
                 end = Some(film_end);
                 rest = None;
             }
-            "noise" => {
+            "noise" | "drift" => {
                 start = Some(start.map_or(0, |cur| cur.min(0)));
                 end = Some(film_end);
                 rest = None;
@@ -1748,6 +1794,7 @@ pub fn add(words: &Words) -> Answer {
                 TargetKind::TableObject(name) => {
                     if let Some(note) = apply_add_to_table_object(
                         &scene_path,
+                        &laid_before,
                         &mut after,
                         name,
                         &op,

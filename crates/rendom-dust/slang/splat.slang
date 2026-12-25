@@ -1,0 +1,119 @@
+// Draws the grains of one object into one sample: each a soft disc, or a stroke along its way until the next sample.
+import piece;
+#include "grain.slang"
+#if MIRROR
+#include "mirrored.slang"
+#endif
+struct Splat
+{
+    View open;                    // the camera at the sample
+    View close;                   // and where the next one begins
+    Values values;
+    uint2 size;
+    float begins; float ends;     // the part of the open shutter between the two, from 0 to 1
+    float water;                  // height of the mirror
+};
+ConstantBuffer<Splat> splat;
+StructuredBuffer<PointNow> before;
+StructuredBuffer<PointNow> after;
+StructuredBuffer<Grain> grains;
+StructuredBuffer<uint> free;
+#if MIRROR
+StructuredBuffer<Mirrored> kept;
+float far_at(uint at) { return kept[at].far; }
+#else
+StructuredBuffer<float> depth;
+float far_at(uint at) { return depth[at]; }
+#endif
+RWStructuredBuffer<uint> low;     // three for each pixel
+RWStructuredBuffer<uint> high;
+
+static const float PI = 3.14159265;
+static const float WIDEST = 64.0;             // radius in pixels
+static const float FINEST = 1.9;              // no disc is smaller, or a grain would flash as it glides over the pixels
+static const float MOST_STEPS = 512.0;        // discs in one stroke
+
+float disc(float d, float inner, float outer)
+{
+    float u = saturate((outer - d) / (outer - inner));
+    return u * u * (3.0 - 2.0 * u);
+}
+
+void add_light(uint at, float3 c)
+{
+    uint3 parts = uint3(parts_of(c.x), parts_of(c.y), parts_of(c.z));
+    for (uint i = 0; i < 3; i++)
+    {
+        if (parts[i] == 0) continue;
+        uint old;
+        InterlockedAdd(low[3 * at + i], parts[i], old);
+        if (old + parts[i] < old) InterlockedAdd(high[3 * at + i], 1);
+    }
+}
+
+[shader("compute")] [numthreads(128, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    Values v = splat.values;
+    if (id.x >= v.count) return;
+    uint row = v.first + id.x;
+    PointNow a = before[row], b = after[row];
+    Grain g = grains[row];
+#if MIRROR
+    float2 reaches = halves(g.mirrored);
+#else
+    float2 reaches = halves(g.seen);
+#endif
+    float3 light = g.own * reaches.x + g.lamp * (reaches.y * float(free[row]));
+    if (a.radius <= 0.0 || all(light <= 0.0)) return;
+    if (b.radius <= 0.0) b = a;
+    // its way, longer or shorter than it was
+    float3 step = (b.place - a.place) * ((v.streak - 1.0) / (splat.ends - splat.begins));
+    a.place += step * splat.begins;
+    b.place += step * splat.ends;
+#if MIRROR
+    a.place.z = 2.0 * splat.water - a.place.z;
+    b.place.z = 2.0 * splat.water - b.place.z;
+#endif
+    float3 from = project(splat.open, splat.size, a.place), to = project(splat.close, splat.size, b.place);
+    float far_from = length(a.place - splat.open.eye), far_to = length(b.place - splat.close.eye);
+    if (min(from.z, to.z) < 0.02) return;
+
+    float middle = 0.5 * (from.z + to.z), size = a.radius * v.size;
+    float radius = size / (middle * splat.open.pixel);
+    // so large it would hide the picture: it goes before it gets there
+    light *= 1.0 - smoothstep(0.5 * WIDEST, WIDEST, radius);
+    float blur = splat.open.lens * abs(1.0 / middle - 1.0 / splat.open.focus) / splat.open.pixel;
+    float whole = sqrt(radius * radius + blur * blur), wide = min(whole, WIDEST);
+    // the light of the disc as it is, spread over the disc that is drawn
+    light *= PI * radius * radius * (wide * wide / max(whole * whole, 1e-12));
+    float outer = max(wide + 0.75, FINEST), inner = clamp(wide * (1.0 - v.soft) - 0.75, 0.0, outer - 0.5);
+
+    float2 way = to.xy - from.xy;
+    float reach = outer + 1.0;
+    float2 lowest = min(from.xy, to.xy) - reach, highest = max(from.xy, to.xy) + reach;
+    if (any(highest < 0.0) || any(lowest > float2(splat.size))) return;
+    uint steps = uint(clamp(ceil(length(way) / (0.25 * outer)), 1.0, MOST_STEPS));
+    for (uint k = 0; k < steps; k++)
+    {
+        float along = (float(k) + 0.5) / float(steps);
+        float2 at = from.xy + way * along;
+        if (any(at < -reach) || any(at > float2(splat.size) + reach)) continue;
+        float far = lerp(far_from, far_to, along) - size;
+        int2 first = int2(floor(at - outer)), last = int2(floor(at + outer));
+        // the shares of all pixels are one together, wherever the grain lies between them
+        float sum = 0.0;
+        for (int y = first.y; y <= last.y; y++)
+            for (int x = first.x; x <= last.x; x++) sum += disc(distance(float2(x, y) + 0.5, at), inner, outer);
+        float3 part = light / (sum * float(steps));
+        first = max(first, int2(0));
+        last = min(last, int2(splat.size) - 1);
+        for (int y = first.y; y <= last.y; y++)
+            for (int x = first.x; x <= last.x; x++)
+            {
+                float share = disc(distance(float2(x, y) + 0.5, at), inner, outer);
+                uint pixel = uint(y) * splat.size.x + uint(x);
+                if (share > 0.0 && far <= far_at(pixel)) add_light(pixel, part * share);
+            }
+    }
+}

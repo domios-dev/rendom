@@ -119,6 +119,20 @@ param_block! {
     }
 }
 param_block! {
+    /// Points in the air, drawn by `rendom-dust`.
+    Dust {
+        bright:  number "1", 0.0 to 4.0, [1.0], "how much light the grains throw back; 0 none, equal steps look alike";
+        size:    number "times", 0.25 to 4.0, [1.0], "how large they are, against the radius in the table";
+        colour:  colour "linear", 0.0 to 1.0, [[0.85, 0.85, 0.85]], "their colour; multiplies that of the table";
+        glow:    number "1", 0.0 to 6.0, [0.0], "light of their own, as embers and sparks have it; equal steps look alike";
+        soft:    number "share", 0.0 to 1.0, [1.0], "0 large near grains have a clear edge, 1 they are soft all over";
+        streak:  number "times", 0.0 to 4.0, [1.0], "length of the stroke a moving grain leaves; 0 a dot, 1 as a real camera shows it, more is longer";
+        forward: number "share", -0.8 to 0.8, [0.5], "0 grains look alike from all sides, near 1 they shine up with the light behind them";
+        near:    number "m", 0.0 to 100.0, [1.0], "grains nearer to the camera than this fade out";
+        mirror:  number "share", 0.0 to 1.0, [1.0], "how much of them level water shows";
+    }
+}
+param_block! {
     /// What lies on a material.
     Cover {
         snow: number "share", 0.0 to 1.0, [0.0], "snow on what looks up: 0 none, 0.5 on flat places, 1 on roofs as well";
@@ -153,6 +167,7 @@ param_set! {
         moon: Moon[0],
         fog: Fog[0],
         pane: Cast[0],
+        dust: Dust[0],
         finish: Sampling[0],
     }
 }
@@ -194,8 +209,11 @@ const fn kind(
     }
 }
 
+/// The one kind that points are made of.
+pub const DUST: &str = "material.dust";
+
 /// Every kind.
-pub const KINDS: [LookKind; 16] = [
+pub const KINDS: [LookKind; 17] = [
     kind(
         "material.slate",
         "slate",
@@ -274,6 +292,14 @@ pub const KINDS: [LookKind; 16] = [
         "plain",
         "one colour without a pattern",
         &["colour", "roughness", "glow"],
+    ),
+    kind(
+        "material.dust",
+        "dust",
+        "points in the air: dust, snow, sparks, spray",
+        &[
+            "bright", "size", "colour", "glow", "soft", "streak", "forward",
+        ],
     ),
     kind(
         "material.film",
