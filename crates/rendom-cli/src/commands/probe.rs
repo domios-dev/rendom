@@ -8,7 +8,8 @@ use rendom_core::math::dot;
 use rendom_core::{Envelope, Error, Failure, FilmTime, FrameRate, Name, Strikes, Tick};
 use rendom_gpu::{Device, DeviceOptions};
 use rendom_layout::{
-    InFrame, ObjectProbe, ScreenBox, default_probe_targets, nearest_names, probe_at, probe_range, probe_shot,
+    InFrame, ObjectProbe, ScreenBox, default_probe_targets, nearest_names, object_world_box, probe_at, probe_range,
+    probe_shot,
 };
 use rendom_render::{Film, Quality, Renderer};
 use rendom_scene::{CameraKey, FrameState, state_at};
@@ -305,6 +306,7 @@ fn probe(words: &Words) -> Answer {
     let mut data = json!({});
     let mut next = Vec::new();
     for (name, mut probe, counts) in found {
+        let landing = landing(&laid, &time, &name, &mut probe)?;
         probe.next = repairs(&laid, &words.scene(), &name, &probe, &time);
         next.extend(probe.next.clone());
         let mut one = tidy(json!(probe));
@@ -326,6 +328,9 @@ fn probe(words: &Words) -> Answer {
                 _ => "there is no person and no wish, so all but the ground is asked for",
             };
             one.insert("why".into(), json!(why));
+            if let Some(landing) = landing {
+                one.insert("flies".into(), json!(landing));
+            }
             let frames = counts.get("total_frames").unwrap_or(&Value::Null);
             let moment = match (counts.get("shot").and_then(Value::as_str), words.get("--range")) {
                 (Some(shot), _) => format!("the worst of the {frames} frames of shot {shot}"),
@@ -343,6 +348,51 @@ fn probe(words: &Words) -> Answer {
         next.push(format!("rendom frame --at {frame}f"));
     }
     Ok((data, next))
+}
+
+/// A thing that flies, or whose support does, stands on nothing yet. Its contact is judged where both have landed: at
+/// the next such frame, else at the last one before. Says so, or that there is none in the film.
+fn landing(laid: &Laid, time: &FilmTime, name: &Name, probe: &mut ObjectProbe) -> Result<Option<String>, Error> {
+    let solved = &laid.solved;
+    let Some(support) = probe.stands_on.clone().filter(|_| probe.gap_m.is_some_and(|gap| gap.abs() > 0.011)) else {
+        return Ok(None);
+    };
+    let of = |name: &Name| solved.group_members.get(name).cloned().unwrap_or_else(|| vec![name.clone()]);
+    // What the support of a declared `on` is follows from the scene; what lies nearest below follows from the flight.
+    let mut own = of(name);
+    own.extend(of(&support));
+    let own: Vec<_> = solved.scene.objects.iter().filter(|object| own.contains(&object.name)).collect();
+    let flying = |tick: Tick| -> Result<bool, Error> {
+        let state = state_at(&solved.scene, &time.strikes, tick)?;
+        Ok(own.iter().any(|object| {
+            let now = state.object(object.name.as_str()).and_then(|state| state.space().ok());
+            let rest = object_world_box(object);
+            now.is_none_or(|now| (0..3).any(|i| (now.middle[i] - rest.middle[i]).abs() > 1e-4 || (now.size[i] - rest.size[i]).abs() > 1e-4))
+        }))
+    };
+    if !flying(probe.tick)? {
+        return Ok(None);
+    }
+    let here = time.rate.tick_to_frame(probe.tick);
+    let end = time.rate.tick_to_frame(time.end);
+    let mut landed = None;
+    for frame in (here + 1..end).chain((0..here).rev()) {
+        // Between two shots nobody asks.
+        if matches!(flying(time.rate.frame_to_tick(frame)), Ok(false)) {
+            landed = Some(frame);
+            break;
+        }
+    }
+    let Some(frame) = landed else {
+        probe.gap_m = None;
+        return Ok(Some(format!("at frame {here} it or {support} is in the air, and in no frame of the film both rest, so nobody can say how it stands")));
+    };
+    let when = rendom_core::When::tick(time.rate.frame_to_tick(frame));
+    let there = probe_at(solved, &time.strikes, &when, None, Some(time.rate), &[name.as_str()])?;
+    let there = there.into_values().next();
+    probe.stands_on = there.as_ref().and_then(|there| there.stands_on.clone());
+    probe.gap_m = there.and_then(|there| there.gap_m);
+    Ok(Some(format!("at frame {here} it or {support} is in the air; stands_on and gap_m are those of frame {frame}, where both rest")))
 }
 
 /// The commands that bring a thing back into the picture or onto its ground. They change the

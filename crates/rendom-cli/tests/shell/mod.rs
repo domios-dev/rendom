@@ -22,6 +22,7 @@ pub fn split_cmd(line: &str) -> Vec<String> {
     words
 }
 
+#[allow(dead_code)] // not every test has a voice
 /// A sound of so many seconds, 8000 samples in each, 16 bits.
 pub fn wav(seconds: f64) -> Vec<u8> {
     let samples = (seconds * 8000.0) as u32;

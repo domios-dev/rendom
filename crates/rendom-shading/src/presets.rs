@@ -58,6 +58,9 @@ impl Preset {
 use PresetValue::{Number as N, Three as T};
 
 /// Every built-in preset, materials first, then lights, sky, moon, fog, and finish.
+///
+/// Stability rule: once a preset is on `main`, it keeps its picture forever so existing scenes
+/// that name it stay unchanged; a better look gets a new preset name.
 pub const PRESETS: &[Preset] = &[
     // --- Materials ---
     Preset {
@@ -147,10 +150,10 @@ pub const PRESETS: &[Preset] = &[
         name: "candle_window",
         kind: "material.pane",
         category: "material",
-        about: "Natural warm golden candlelit window without red halo, casting a gentle glow onto stone.",
+        about: "Warm golden candlelit window on an untinted pane, casting a gentle glow onto stone.",
         values: &[
-            ("warmth", N(3450.0)),
-            ("warmth_fall", N(220.0)),
+            ("warmth", N(2500.0)),
+            ("warmth_fall", N(280.0)),
             ("warmth_spread", N(140.0)),
             ("glow", N(2.0)),
             ("cast", N(1.35)),
@@ -162,13 +165,13 @@ pub const PRESETS: &[Preset] = &[
         name: "amber_window",
         kind: "material.pane",
         category: "material",
-        about: "Richer warm amber hearth-lit window, deeper gold than a single candle without turning red.",
+        about: "Deep amber hearth-lit window on an untinted pane, richer and warmer than a single candle.",
         values: &[
-            ("warmth", N(3100.0)),
-            ("warmth_fall", N(180.0)),
+            ("warmth", N(2050.0)),
+            ("warmth_fall", N(240.0)),
             ("warmth_spread", N(160.0)),
-            ("glow", N(2.15)),
-            ("cast", N(1.5)),
+            ("glow", N(2.3)),
+            ("cast", N(1.6)),
             ("dark_share", N(0.08)),
             ("flame_size", N(0.55)),
         ],
@@ -177,10 +180,10 @@ pub const PRESETS: &[Preset] = &[
         name: "cool_window",
         kind: "material.pane",
         category: "material",
-        about: "Pale quiet window with soft moonlit-cream interior light and more dark panes.",
+        about: "Crisp cool blue-white moonlit window with quiet interior light and more dark panes.",
         values: &[
-            ("warmth", N(6500.0)),
-            ("warmth_fall", N(180.0)),
+            ("warmth", N(8500.0)),
+            ("warmth_fall", N(150.0)),
             ("glow", N(1.0)),
             ("cast", N(0.4)),
             ("dark_share", N(0.25)),

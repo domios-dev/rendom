@@ -28,7 +28,8 @@ float block_shape(float3 p, float3 size, float3 point, uint seed, Stone s)
         if (piece_random(seed, 40 + i * 4 + side[a] * 2 + side[b]) >= s.chip_share) continue;
         // a break comes and goes along the edge and is made of facets itself
         float where = smoothstep(-0.05, 0.45, smooth_noise(point / s.chip_size, 301).height);
-        if (where <= 0.0) continue;
+        // the facets reach 1.74 at most, taken as 2: often that alone says that this break stays away
+        if (where <= 0.0 || corner + s.chip_depth * where * 1.7 <= d) continue;
         float cut = where * (1.0 + 0.35 * facets(point, s.chip_size * 0.45, 14.0, 0.0, 0.0, 311, none).height);
         d = max(d, corner + s.chip_depth * cut);
     }

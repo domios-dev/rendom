@@ -1,6 +1,7 @@
 //! `rendom clock ...`: the times of a film. `clock.json` is written only here, through the same
 //! store as the scene, so it has the same names, revisions, conflicts and way back.
 
+use crate::commands::drawn::{identities, in_words};
 use crate::commands::probe::{SCENE, TIME};
 use crate::commands::scene::{
     BASE_REV, BY, DRY_RUN, EXPECT_REV, logged, made_already, refused, short, told_already,
@@ -14,6 +15,7 @@ use rendom_clock::{
     resolve_take_files,
 };
 use rendom_core::{Envelope, Error, Failure, FilmTime, FrameRate, Name, Tick};
+use rendom_render::Quality;
 use rendom_store::{CreateOptions, MutateOptions, NoopHook, SceneOp};
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
@@ -588,6 +590,41 @@ fn kept(text: &Value, read: &Value, after: Value) -> Value {
     }
 }
 
+/// Which frames another time makes anew, and why all if it is all. Where it cannot be known, all.
+fn outdated(scene: &Path, before: &FilmTime, now: &FilmTime) -> String {
+    let count = |time: &FilmTime| u32::try_from(time.rate.tick_to_frame(time.end)).unwrap_or_default();
+    let total = count(now);
+    let all = |why: &str| format!("all {total} frames of the film, if they are drawn already: {why}");
+    if before.rate != now.rate {
+        return all("the rate is another one");
+    }
+    let solved = |time: &FilmTime| Some(Laid::read(scene, &time.strikes).ok()?.solved.scene);
+    let (Some(old), Some(new)) = (solved(before), solved(now)) else {
+        return all("the scene cannot be solved with both times, so nobody knows better");
+    };
+    if old != new {
+        return all("a place or a camera of the scene hangs on this time, and a changed scene draws every frame anew");
+    }
+    // The frames of both lengths; the most samples of all qualities, since each takes the first of them.
+    let shared = 0..total.min(count(before));
+    let quality = Quality::named("look").expect("it has a name");
+    let of = |time: &FilmTime| identities(&new, time, &[], &quality, shared.clone()).ok();
+    let (Some(old), Some(new)) = (of(before), of(now)) else {
+        return all("a frame has no shot with one of the two times");
+    };
+    let differ = shared.clone().zip(old.iter().zip(&new));
+    let differ: Vec<u32> = differ.filter(|(_, (old, new))| old != new).map(|(frame, _)| frame).collect();
+    let mut told = match differ.len() {
+        0 => format!("none of the {total} frames shows it"),
+        many if many as u32 == total => all("each of them shows something that hangs on it"),
+        many => format!("{many} of {total} frames, if they are drawn already: {}", in_words(&differ)),
+    };
+    if total > shared.end {
+        told += &format!("; {}f..{total}f are new", shared.end);
+    }
+    told
+}
+
 #[allow(clippy::too_many_arguments)]
 fn tell(
     command: &str,
@@ -614,10 +651,8 @@ fn tell(
         "changed": changed,
         "moved": moved.collect::<Vec<_>>(),
     });
-    // The picture of a frame hangs on all times of the film.
     if now != *before {
-        let frames = now.rate.tick_to_frame(now.end);
-        data["frames_out_of_date"] = json!(format!("all {frames} frames of the film, if they are drawn already"));
+        data["frames_out_of_date"] = json!(outdated(&words.scene(), before, &now));
     }
     data.as_object_mut().expect("an object").extend(more);
     let scene = words.scene();

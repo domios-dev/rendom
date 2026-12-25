@@ -459,7 +459,7 @@ param_block! {
         speckle:          number "share", 0.0 to 1.0, [0.30, 0.42, 0.30], "strength of the single grains in the colour";
         speckle_size:     number "m", 0.0005 to 0.5, [0.0040, 0.0060, 0.0090], "size of the single grains";
         hew_size:         number "m", 0.01 to 10.0, [0.140, 0.085, 0.55], "size of the facets left by the chisel or by breaking";
-        hew_depth:        number "m", 0.0 to 0.5, [0.0036, 0.0028, 0.016], "how far the facets stand out";
+        hew_depth:        number "m", 0.0 to 0.1, [0.0036, 0.0028, 0.016], "how far the facets stand out";
         hew_edge:         number "1", 2.0 to 40.0, [38.0, 14.0, 40.0], "how sharp the facets meet; low is worn";
         hew_flat:         number "1", 1.0 to 8.0, [3.2, 1.2, 1.5], "how much flatter the facets lie along the layers";
         split_share:      number "share", 0.0 to 1.0, [0.27, 0.20, 1.0], "how many pieces are strongly split";
@@ -469,7 +469,7 @@ param_block! {
         split_gap:        number "1", 0.0 to 3.0, [0.85, 0.35, 0.8], "depth of a split against the depth of the facets";
         split_dark:       number "share", 0.0 to 1.0, [0.90, 0.40, 0.8], "how dark a split is inside";
         grain_size:       number "m", 0.002 to 10.0, [0.060, 0.050, 0.24], "size of the largest bumps of the rough surface";
-        grain_depth:      number "m", 0.0 to 0.5, [0.0030, 0.0047, 0.026], "height of the largest bumps";
+        grain_depth:      number "m", 0.0 to 0.1, [0.0030, 0.0047, 0.026], "height of the largest bumps";
         grain_rough:      number "share", 0.2 to 0.8, [0.64, 0.62, 0.64], "height of each finer set of bumps against the one before";
         grain_ridge:      number "share", 0.0 to 1.0, [0.80, 0.45, 0.0], "0 soft bumps, 1 sharp creases";
         layer_size:       number "m", 0.002 to 5.0, [0.019, 0.045, 0.16], "thickness of the layers the stone was laid down in";
@@ -486,7 +486,7 @@ param_block! {
         bevel:            number "m", 0.0 to 0.5, [0.006, 0.005, 0.03], "radius of the edges";
         chip_share:       number "share", 0.0 to 1.0, [0.25, 0.20, 0.30], "how many of the twelve edges are chipped";
         chip_size:        number "m", 0.005 to 5.0, [0.085, 0.080, 0.40], "length of one chip";
-        chip_depth:       number "m", 0.0 to 0.5, [0.030, 0.030, 0.12], "depth of the chips";
+        chip_depth:       number "m", 0.0 to 0.25, [0.030, 0.030, 0.12], "depth of the chips";
         roughness:        number "share", 0.03 to 1.0, [0.66, 0.86, 0.85], "0.03 is a mirror, 1 is chalk";
         roughness_spread: number "share", 0.0 to 0.5, [0.10, 0.06, 0.12], "how much the roughness changes from place to place";
         chalk:            number "share", 0.0 to 1.0, [0.45, 0.80, 0.60], "how flat and dusty the colour looks from the side";
@@ -509,11 +509,11 @@ param_block! {
         mirror:        number "share", 0.0 to 0.2, [0.02], "how much it mirrors, seen from straight above";
         roughness:     number "share", 0.03 to 1.0, [0.035], "roughness between the ripples";
         ripple_size:   number "m", 0.005 to 50.0, [0.16], "length of the longest ripples";
-        ripple_height: number "m", 0.0 to 1.0, [0.00055], "height of the ripples";
+        ripple_height: number "m", 0.0 to 0.05, [0.00055], "height of the ripples";
         ripple_fine:   number "share", 0.0 to 1.0, [0.45], "how steep the finest ripples are against the longest";
         ripple_spread: number "degrees", 0.0 to 180.0, [115.0], "how far the ripples turn away from the wind";
         wind:          number "degrees", -360.0 to 360.0, [70.0], "where the ripples go, from x towards y";
-        patch_size:    number "m", 0.05 to 500.0, [1.4], "size of the calm and the ruffled places";
+        patch_size:    number "m", 0.05 to 50.0, [1.4], "size of the calm and the ruffled places";
         patches:       number "share", 0.0 to 1.0, [0.6], "how calm the calm places are";
     }
 }
@@ -521,9 +521,9 @@ param_block! {
 param_block! {
     /// A window pane with warm light behind it.
     Pane {
-        warmth:       number "kelvin", 1500.0 to 10000.0, [2500.0], "colour of the window light: 1900 deep red-orange, 3300 warm candle gold, 5200 pale warm cream";
+        warmth:       number "kelvin", 1500.0 to 10000.0, [2500.0], "colour of the window light on an untinted pane: 1900 deep amber-orange, 2500 candle gold, 5200 neutral white, 8500 cool blue-white";
         warmth_spread: number "kelvin", 0.0 to 2000.0, [150.0], "how much one window differs from the next";
-        glow:         number "1", 0.0 to 1000.0, [1.9], "brightness of the pane";
+        glow:         number "1", 0.0 to 25.0, [1.9], "brightness of the pane";
         glow_spread:  number "share", 0.0 to 1.0, [0.35], "how much dimmer one window may be than the next";
         dark_share:   number "share", 0.0 to 1.0, [0.10], "how many windows are dark";
         warmth_fall:  number "kelvin", 0.0 to 2000.0, [330.0], "how much redder the pane is far from the flame";
@@ -559,7 +559,7 @@ param_block! {
 param_block! {
     /// What happens to the finished picture. Lengths are shares of the picture height.
     Post {
-        exposure:      number "stops", -20.0 to 20.0, [0.0], "brighter by one doubling for each stop";
+        exposure:      number "stops", -8.0 to 8.0, [0.0], "brighter by one doubling for each stop";
         contrast:      number "1", 0.5 to 3.0, [1.22], "how fast it goes from dark to light";
         middle_in:     number "1", 0.001 to 10.0, [0.18], "scene brightness that appears as middle grey on screen";
         middle_out:    number "1", 0.01 to 0.6, [0.17], "screen brightness of middle grey";

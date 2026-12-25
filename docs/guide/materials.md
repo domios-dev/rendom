@@ -47,7 +47,7 @@ Run `rendom guide list materials` for one line per kind, `rendom guide list mate
 
 - Single numbers take no brackets: `"roughness": 0.6`, `"strength": 2.2`, `"snow": 0.6`. Colours/vectors take 3 numbers. Always spell `colour`.
 - Animate any scalar knob without a shader using a track named `"<look>.<knob>"` (e.g. `"lamp.glow"` or `"sky.dawn"`).
-- **Snow:** `snow` (`0..1`) on `material.plain`, `material.slate`, `material.honey`, and `material.rock` lays snow on upward-facing surfaces (`0` none, `0.5` flat tops, `1` steeper roofs too).
+- **Snow:** `snow` (`0..1`) on `material.plain`, `slate`, `honey` and `rock` lies on what faces up (`0.5` flat tops, `1` steeper roofs too).
 - **Moon:** `light.moon` draws a glowing disc in the sky behind fog (`way`, `bright`, `size`, `colour`, `halo`, `halo_size`, `marks`). It is visual only — give `light.key`'s `direction` the same vector as `way` to cast moonlight from it.
 - **Dawn:** `dawn` (`0..1`) on `light.sky` blends from night (`low`, `high`, `glow`, `fill`) to dawn (`dawn_low`, `dawn_high`, `dawn_glow`, `dawn_fill`), and `air.fog`'s `dawn_colour` follows it. Animate `"sky.dawn"` with a track.
 - `material.plain` has `glow` (self-emission only); `material.pane` glows **and** casts real light onto nearby objects (`cast`).

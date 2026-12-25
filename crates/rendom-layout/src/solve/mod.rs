@@ -15,7 +15,7 @@ mod sizes;
 
 pub(crate) use keys::camera_at_tick;
 
-use crate::camera::{CameraSolveReport, solve_camera_intent};
+use crate::camera::{CameraSolveReport, solve_camera_intent, with_ways_out};
 use crate::spec::{
     CameraSpec, LayoutGroup, LayoutObject, LayoutScene, ParsedCamera, ShotCamera, SizeValue,
 };
@@ -431,7 +431,8 @@ fn solve_all_shots(
         let mut solved_keys = Vec::with_capacity(raw_keys.len());
         let mut reports = Vec::with_capacity(raw_keys.len());
 
-        for (at, ease, spec) in raw_keys {
+        let timed = matches!(shot.camera, ShotCamera::Keys(_));
+        for (i, (at, ease, spec)) in raw_keys.into_iter().enumerate() {
             let _ = at.resolve(strikes)?;
             match spec.parse()? {
                 ParsedCamera::Plain(cam) => {
@@ -486,7 +487,14 @@ fn solve_all_shots(
                         centres,
                         sizes,
                     );
-                    let (cam, report) = solve_camera_intent(&intent, &subject_boxes, aspect)?;
+                    let solved = solve_camera_intent(&intent, &subject_boxes, aspect);
+                    let (cam, report) = solved.map_err(|error| {
+                        let step = if timed { format!(".{i}") } else { String::new() };
+                        let path = format!("{}.camera{step}", shot.name);
+                        let mut error = with_ways_out(error, &path, &intent, &subject_boxes, aspect);
+                        error.message = format!("{path}: {}", error.message);
+                        error
+                    })?;
                     reports.push(report);
                     solved_keys.push(CameraKey {
                         at,

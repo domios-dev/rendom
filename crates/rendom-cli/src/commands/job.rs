@@ -3,11 +3,14 @@
 //! Reads `job.json`, `queue.state`, and `failures/*.fail` strictly read-only without taking
 //! write locks or creating files, so it is always safe to call while render workers are active.
 
+use crate::commands::drawn::Drawn;
 use crate::commands::{
-    default_job_dir_for_scene, discover_job_dirs, read_job_manifest, shown, usage_error,
+    default_job_dir_for_scene, discover_job_dirs, load_time, read_job_manifest, shown, total_frames, usage_error,
 };
+use crate::load;
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use rendom_core::{Envelope, Error, Failure};
+use rendom_render::Quality;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
@@ -77,13 +80,13 @@ const JOB_STATUS_ERRORS: &[ErrorDoc] = &[
 pub const COMMANDS: &[Command] = &[Command {
     path: &["job", "status"],
     topic: "rendering",
-    summary: "Read-only progress, throughput, ETA, active workers, and failed-frame report for a render job.",
+    summary: "Progress of a render job, and which of its frames are up to date, out of date or missing now.",
     usage: "rendom job status [--job DIR] [--out DIR] [--scene FILE] [--json]",
     args: JOB_STATUS_ARGS,
     example: Example {
         command: "rendom job status --out out/draft",
         needs_gpu: false,
-        expect: "JSON envelope with ok=true, data.state, data.progress (done/open/in_flight/failed, frames_per_hour, time_left_secs), and data.failed_frames.",
+        expect: "JSON envelope with ok=true, data.state, data.frames (up_to_date, out_of_date, missing, each with count and ranges), data.progress and data.failed_frames.",
     },
     errors: JOB_STATUS_ERRORS,
     next: "Resume unfinished frames with rendom render, or run rendom film check once done.",
@@ -203,13 +206,16 @@ fn execute(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
                 open += data["progress"]["open"].as_u64().unwrap_or(0);
                 in_flight += data["progress"]["in_flight"].as_u64().unwrap_or(0);
                 failed += data["progress"]["failed"].as_u64().unwrap_or(0);
-                if all_next.is_empty() {
-                    all_next.extend(next);
+                if all_next.is_empty() || data["state"] == "out_of_date" {
+                    all_next = next;
                 }
                 jobs_data.push(data);
             }
+            let is_old = jobs_data.iter().any(|job| job["state"] == "out_of_date");
             let state = if total == 0 {
                 "empty"
+            } else if open == 0 && failed == 0 && is_old {
+                "out_of_date"
             } else if open == 0 && failed == 0 {
                 "done"
             } else if open == 0 && failed > 0 {
@@ -325,8 +331,14 @@ fn inspect_one_job(job_dir: &Path) -> Result<(Value, Vec<String>), Error> {
     let failed_frames = read_failures(&job_dir.join("failures"), &failed_slot_frames);
     let manifest = read_job_manifest(job_dir);
 
+    // The queue knows what it has drawn, not whether the film has changed since.
+    let frames = manifest.as_ref().map(|manifest| frames_now(manifest, job_dir));
+    let is_old = matches!(&frames, Some(Ok(drawn)) if !drawn.out_of_date.is_empty());
+
     let state_label = if total == 0 {
         "empty"
+    } else if open == 0 && failed_count == 0 && is_old {
+        "out_of_date"
     } else if open == 0 && failed_count == 0 {
         "done"
     } else if open == 0 && failed_count > 0 {
@@ -360,7 +372,7 @@ fn inspect_one_job(job_dir: &Path) -> Result<(Value, Vec<String>), Error> {
                 shown(job_dir)
             ));
         }
-        "failed" | "incomplete" | "stopped" => {
+        "failed" | "incomplete" | "stopped" | "out_of_date" => {
             if let Some(first) = failed_frames.first() {
                 next.push(first.next_step.clone());
             }
@@ -400,7 +412,7 @@ fn inspect_one_job(job_dir: &Path) -> Result<(Value, Vec<String>), Error> {
         })
         .collect();
 
-    let data = json!({
+    let mut data = json!({
         "job_dir": shown(job_dir),
         "state": state_label,
         "mode": header.mode,
@@ -424,7 +436,39 @@ fn inspect_one_job(job_dir: &Path) -> Result<(Value, Vec<String>), Error> {
         "late_results_ignored": header.late_results_ignored,
         "hang_events_count": header.hang_events_count,
     });
+    match frames {
+        Some(Ok(drawn)) => {
+            data["frames"] = drawn.json();
+            data["status_message"] = json!(drawn.words());
+        }
+        Some(Err(error)) => {
+            data["frames"] = Value::Null;
+            data["frames_unknown"] = json!(error);
+            next.push(error.next);
+        }
+        None => {}
+    }
     Ok((data, next))
+}
+
+/// What a render with the words of this job would find now.
+fn frames_now(manifest: &Value, job_dir: &Path) -> Result<Drawn, Error> {
+    let text = |key: &str| manifest[key].as_str().unwrap_or_default();
+    // The paths are those of the one who began the render, seen from the folder where that was.
+    let here = |key: &str| Path::new(text("folder")).join(text(key));
+    let scene_file = here("scene");
+    let explicit = (manifest["time_from_default"] == false).then(|| here("time"));
+    let read_time = || load_time(Some(&scene_file), explicit.as_deref(), COMMANDS[0].usage);
+    let loaded = load::scene(&scene_file, || Ok(read_time()?.time.strikes))?;
+    let time = read_time()?.time;
+    if let Some(error) = Error::all(loaded.scene.check_time(&time)) {
+        return Err(error);
+    }
+    let quality = Quality::named(text("quality"))?;
+    let frame = |i: usize| manifest["range"][i].as_u64().unwrap_or_default() as u32;
+    let end = total_frames(&time)?;
+    let frames = frame(0).min(end)..frame(1).min(end);
+    Drawn::look(&loaded.scene, &scene_file, &time, &quality, frames, &here("out_dir"), job_dir)
 }
 
 fn decode_header(bytes: &[u8]) -> Option<HeaderView> {

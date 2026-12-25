@@ -79,6 +79,8 @@ pub struct KnobSheetOptions {
     pub current: Option<String>,
     /// Optional explanation when sampled LOW/HIGH stop short of the full range.
     pub range_note: Option<String>,
+    /// Optional warning when a piece table's `colour` column multiplies this colour/glow knob.
+    pub tint_note: Option<String>,
     /// Optional suggestion of a better shot or time shown when LOW and HIGH look nearly the same.
     pub better_view: Option<String>,
     /// Width of each tile image in pixels (default `440`).
@@ -99,6 +101,7 @@ impl Default for KnobSheetOptions {
             at: None,
             current: None,
             range_note: None,
+            tint_note: None,
             better_view: None,
             tile_width: 440,
             padding: 16,
@@ -132,6 +135,8 @@ pub struct KnobSheetData {
     pub current: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub range_note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tint_note: Option<String>,
     pub mean_low_high_diff: f64,
     pub max_low_high_diff: f32,
     pub barely_visible: bool,
@@ -233,12 +238,26 @@ pub fn build_knob_sheet(
         ),
         None => Vec::new(),
     };
+    let tint_lines = match &options.tint_note {
+        Some(note) => wrap_text(
+            &format!("Table tint: {note}"),
+            canvas_w.saturating_sub(2 * pad + 24),
+            13.0,
+            false,
+        ),
+        None => Vec::new(),
+    };
     let sub_h: u32 = 20
         + (see_lines.len().max(1) as u32) * 20
         + if note_lines.is_empty() {
             0
         } else {
             4 + (note_lines.len() as u32) * 18
+        }
+        + if tint_lines.is_empty() {
+            0
+        } else {
+            4 + (tint_lines.len() as u32) * 18
         };
 
     let stats_w = canvas_w - 2 * pad;
@@ -292,6 +311,13 @@ pub fn build_knob_sheet(
     if !note_lines.is_empty() {
         sy += 4;
         for line in &note_lines {
+            draw_text(&mut canvas, pad as i32 + 4, sy, line, 13.0, COLOR_ACCENT, false);
+            sy += 18;
+        }
+    }
+    if !tint_lines.is_empty() {
+        sy += 4;
+        for line in &tint_lines {
             draw_text(&mut canvas, pad as i32 + 4, sy, line, 13.0, COLOR_ACCENT, false);
             sy += 18;
         }
@@ -463,6 +489,7 @@ pub fn build_knob_sheet(
         at: options.at.clone(),
         current: options.current.clone(),
         range_note: options.range_note.clone(),
+        tint_note: options.tint_note.clone(),
         mean_low_high_diff,
         max_low_high_diff,
         barely_visible,

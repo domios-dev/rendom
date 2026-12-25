@@ -177,7 +177,7 @@ pub fn show(words: &Words) -> Answer {
     warnings.extend(laid.check().warnings.into_iter().filter(|one| one.code == "look.not_described"));
 
     if let Some(name) = words.plain.first() {
-        return show_one(&laid, name, rev, &summary.objects, at);
+        return show_one(&laid, &path, name, rev, &summary.objects, at);
     }
 
     let objects = match words.has("--full") {
@@ -220,6 +220,7 @@ pub fn show(words: &Words) -> Answer {
 
 fn show_one(
     laid: &Laid,
+    scene_path: &std::path::Path,
     name: &str,
     rev: u64,
     all: &[ObjectSummary],
@@ -239,6 +240,17 @@ fn show_one(
         if let Some(part) = written["part"].as_str() {
             data["knobs"] = short(&scene["parts"][part]["with"]);
             next.push(format!("rendom scene show {part}"));
+        }
+        let target_names = vec![name.to_owned()];
+        let tints = crate::commands::knobs::detect_table_tints(
+            &laid.solved.scene,
+            scene_path,
+            Some(&target_names),
+            None,
+        );
+        if let Some(tint) = tints.first() {
+            data["table_colour_tint"] = tint.to_json();
+            next.push(tint.clear_command.clone());
         }
         data
     } else if let Some(written) = entry(scene, "groups", name) {
@@ -267,6 +279,19 @@ fn show_one(
         {
             entry["kind"] = json!(kind);
             entry["values"] = values;
+            let tints = crate::commands::knobs::detect_table_tints(
+                &laid.solved.scene,
+                scene_path,
+                None,
+                Some(name),
+            );
+            if !tints.is_empty() {
+                entry["table_colour_tints"] =
+                    Value::Array(tints.iter().map(|t| t.to_json()).collect());
+                for t in &tints {
+                    next.push(t.clear_command.clone());
+                }
+            }
         }
         entry
     } else {

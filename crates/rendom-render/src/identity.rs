@@ -47,7 +47,8 @@ impl FilmIdentity {
 }
 
 impl FrameInputs<'_> {
-    /// The identity. `rendom-jobs` gets its 32 bytes. For all frames of a film take
+    /// The identity with all strikes in it. `rendom-jobs` gets that of [`FrameInputs::identities`], in which only the
+    /// strikes count that a frame uses. For all frames of a film take
     /// [`FrameInputs::film`] once: reading a large scene takes much longer than all the rest.
     ///
     /// Driver and card are not in it: they may change pixels too, and are written beside the

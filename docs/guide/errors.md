@@ -1,7 +1,6 @@
 # Errors, Envelopes, and Exit Codes
 
-Commands that work on a film always print **one JSON envelope** on stdout.
-Manual commands (`rendom`, `rendom guide`, `rendom help`, `--help`) print plain readable text by default and one JSON envelope when you pass `--json`. Nothing ever waits for stdin.
+Commands that work on a film print **one JSON envelope** on stdout. The manual (`rendom guide`, `rendom help`, `--help`) prints text, and an envelope with `--json`.
 
 ## Envelope shapes
 
@@ -62,4 +61,4 @@ rendom guide list errors --json
 {"ok": true, "command": "guide list", "data": {"kind": "errors", "items": [{"code": "cli.usage"}]}}
 ```
 
-Run `rendom guide list errors` (plain text) for one line per error code, or `rendom guide list errors <code_name>` for details.
+`rendom guide list errors` names the codes of every command; `rendom guide list errors scene set` or `rendom guide list errors place.overlap` has the full text.

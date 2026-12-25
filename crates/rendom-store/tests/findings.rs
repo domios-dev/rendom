@@ -29,6 +29,17 @@ fn some_revision_holds(store: &SceneStore, name: &str) -> bool {
 }
 
 #[test]
+fn a_whole_list_brings_no_name_with_a_dot() {
+    let dir = TempDir::new().unwrap();
+    let store = SceneStore::create(dir.path().join("scene.json"), small(), &NoopHook).unwrap();
+    for (list, name) in [("objects", "a.b"), ("groups", "tower.wall"), ("shots", "one.two")] {
+        let set = store.set(&[(list, json!([{"name": name}]))], &MutateOptions::default(), &NoopHook);
+        assert!(set.is_err(), "{name} was taken");
+    }
+    assert_eq!(store.rev().unwrap(), 1);
+}
+
+#[test]
 fn finding_2_create_refuses_a_film_that_exists() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("scene.json");

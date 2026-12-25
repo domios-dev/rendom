@@ -29,6 +29,9 @@ const LONGEST_COMMAND: usize = 160;
 const LONGEST_MESSAGE: usize = 700;
 pub const LONGEST_VALUE: usize = 200;
 
+/// A change of this length is still repeated whole beside its repair.
+const LONGEST_LINE: usize = 2000;
+
 /// The beginning of a long text.
 pub fn cut(text: &str, longest: usize) -> String {
     match text.char_indices().nth(longest) {
@@ -38,21 +41,13 @@ pub fn cut(text: &str, longest: usize) -> String {
 }
 
 /// Flags that say how a change is made, not what it is.
-const HOW: [&str; 13] = [
-    "--by",
-    "--scene",
-    "--time",
-    "--base-rev",
-    "--expect-rev",
-    "--dry-run",
-    "--again",
-    "--json",
-    "--sheet",
-    "--at",
-    "--quality",
-    "--samples",
-    "--out",
+const HOW: [&str; 8] = [
+    "--by", "--scene", "--time", "--base-rev", "--expect-rev", "--dry-run", "--again", "--json",
 ];
+
+/// Flags that say how the sheet beside a change is drawn. Without a sheet `--at` is a time of the clock, and two times
+/// are two changes.
+const OF_SHEET: [&str; 5] = ["--sheet", "--at", "--quality", "--samples", "--out"];
 
 /// The command as the log keeps it: `move tower 0 1.5 0`.
 pub fn logged(verb: &str, words: &Words) -> String {
@@ -70,7 +65,9 @@ fn line_of(verb: &str, words: &Words) -> String {
     for word in &words.plain {
         text += &format!(" {}", bare(word));
     }
-    for (flag, value) in words.given().filter(|(flag, _)| !HOW.contains(flag)) {
+    for (flag, value) in words
+        .given()
+        .filter(|(flag, _)| !HOW.contains(flag) && !(words.has("--sheet") && OF_SHEET.contains(flag))) {
         text += &format!(" {flag}");
         if !value.is_empty() {
             text += &format!(" {}", bare(value));
@@ -83,13 +80,23 @@ fn line_of(verb: &str, words: &Words) -> String {
 /// would meet the scene as it was: the two belong in one step.
 fn with_repair(mut error: Error, verb: &str, words: &Words) -> Error {
     let line = line_of(verb, words);
-    let repair = |next: &str| Some(next.strip_prefix("rendom scene ")?.split_once(" --dry-run")?.0.to_owned());
+    // Within a line of `apply` nothing needs quotes against the shell.
+    let repair = |next: &str| {
+        Some(next.strip_prefix("rendom scene ")?.split_once(" --dry-run")?.0.replace('\'', ""))
+    };
     // The first error leads. Without a command of its own it says what to decide.
-    if repair(&error.next).is_none() || line.len() > LONGEST_VALUE || line.contains('\'') {
+    if repair(&error.next).is_none() {
         return error;
     }
     let all = std::iter::once(&error).chain(&error.more);
     let mut lines: Vec<String> = all.filter_map(|error| repair(&error.next)).collect();
+    if line.len() > LONGEST_LINE || line.contains('\'') {
+        error.next = format!(
+            "make the change and its repair in one step, as lines of a file for rendom scene apply: your change, then: {}",
+            lines.join("; ")
+        );
+        return error;
+    }
     lines.insert(0, line);
     let lines: Vec<String> = lines.iter().map(|line| quoted(line)).collect();
     error.next = format!(
@@ -241,7 +248,10 @@ pub fn told(
         }
     }
     if !found.wished.is_empty() {
-        let notes = found.wished.iter().map(|(note, set)| format!("{note}: {}", words.completed(set)));
+        let notes = found.wished.iter().map(|(note, set)| match set {
+            Some(set) => format!("{note}: {}", words.completed(set)),
+            None => note.clone(),
+        });
         data["wishes_kept"] = notes.collect();
     }
     if !found.warnings.is_empty() {
@@ -269,7 +279,7 @@ pub fn told(
     }
     if !result.dry_run {
         next.push("rendom probe".to_owned());
-        next.extend(found.wished.iter().map(|(_, set)| format!("{set} --dry-run")));
+        next.extend(found.wished.iter().filter_map(|(_, set)| Some(format!("{} --dry-run", set.as_ref()?))));
         if !result.noop {
             next.push("rendom scene undo".to_owned());
         }
@@ -346,10 +356,26 @@ fn unknown_key(path: &str, known: Vec<String>) -> Error {
     )
 }
 
+/// The keys of a path. The name of a track has dots of its own, `tracks.pane1.glow`: it ends with the path, or before
+/// the number of a key.
+fn keys_of(path: &str) -> Vec<String> {
+    let keys: Vec<&str> = path.split('.').collect();
+    match keys[..] {
+        ["tracks", ref rest @ ..] if rest.len() > 1 => {
+            let end = rest.iter().position(|key| key.parse::<usize>().is_ok()).unwrap_or(rest.len());
+            let name = rest[..end].join(".");
+            let more = rest[end..].iter().map(|key| (*key).to_owned());
+            ["tracks".to_owned(), name].into_iter().chain(more).collect()
+        }
+        _ => keys.into_iter().map(str::to_owned).collect(),
+    }
+}
+
 /// The place that a path speaks of: the keys before its last one are followed, through lists by
 /// name or number. Says whether it went through a list.
 fn walk<'a>(scene: &'a mut Value, path: &str) -> Result<(&'a mut Value, String, bool), Error> {
-    let mut keys: Vec<&str> = path.split('.').collect();
+    let keys = keys_of(path);
+    let mut keys: Vec<&str> = keys.iter().map(String::as_str).collect();
     let last = keys.pop().unwrap_or_default().to_owned();
     let mut lists = false;
     let first = keys.first().copied().unwrap_or(&last);
@@ -421,10 +447,46 @@ fn put(scene: &mut Value, path: &str, value: Option<Value>) -> Result<(), Error>
 /// The sections in which two scenes differ, each written as a whole. The store compares and joins
 /// them field by field.
 fn sections(before: &Value, after: &Value) -> Vec<SceneOp> {
+    // A section that was taken away is an empty one: the store writes, it does not remove.
+    let gone = before.as_object().into_iter().flatten().filter(|(key, _)| after.get(key).is_none());
+    let gone = gone.map(|(key, value)| SceneOp::Set {
+        path: key.clone(),
+        value: if value.is_array() { json!([]) } else { json!({}) },
+    });
     let sections = after.as_object().into_iter().flatten();
     let different = sections.filter(|(key, value)| before.get(key) != Some(value));
     let ops = different.map(|(key, value)| SceneOp::Set { path: key.clone(), value: value.clone() });
-    ops.collect()
+    ops.chain(gone).collect()
+}
+
+/// Refuses to take away what is no section of the scene, or what it cannot be without.
+fn may_go(scene: &Value, name: &str) -> Result<(), Error> {
+    let listed = ["objects", "groups", "shots"].into_iter().any(|list| {
+        scene[list].as_array().into_iter().flatten().any(|entry| entry["name"] == name)
+    });
+    if listed {
+        return Err(Error::new(
+            Failure::Refused,
+            "scene.invalid_value",
+            format!("{name} is a thing, not a key; set does not remove it"),
+            format!("rendom scene rm {name} --dry-run"),
+        ));
+    }
+    match scene.get(name) {
+        Some(Value::Array(_) | Value::Object(_)) => Ok(()),
+        Some(_) => Err(Error::new(
+            Failure::Refused,
+            "scene.invalid_value",
+            format!("a scene is not without \"{name}\""),
+            format!("give it another value: rendom scene set {name} VALUE"),
+        )),
+        None if ["groups", "looks", "tracks", "parts", "tables", "film", "clock"].contains(&name) => Ok(()),
+        None => {
+            let known = rendom_store::known_names(scene);
+            let near = rendom_layout::nearest_names(name, known.iter().map(String::as_str), 3).join(", ");
+            Err(Error::new(Failure::NotFound, "scene.unknown_name", format!("no \"{name}\"; nearest: {near}"), "rendom scene show"))
+        }
+    }
 }
 
 /// The names an operation speaks of.
@@ -456,6 +518,7 @@ fn is_simple(scene: &Value, op: &SceneOp) -> bool {
             .find(|entry| entry["name"] == first)
             .unwrap_or(&scene[first]);
         path.starts_with("parts.")
+            || path.starts_with("tracks.")
             || keys.any(|key| {
                 let list = at.is_array();
                 at = &at[key];
@@ -495,6 +558,9 @@ fn refine(scene: &Value, ops: Vec<SceneOp>) -> Result<Made, Error> {
     for op in &ops {
         // Only `set` leads here.
         if let SceneOp::Set { path, value } = op {
+            if value.is_null() && !path.contains('.') {
+                may_go(&after, path)?;
+            }
             put(&mut after, path, (!value.is_null()).then(|| value.clone()))?;
         }
     }
@@ -528,7 +594,18 @@ pub fn set(words: &Words) -> Answer {
             Some((path, value)) => (path, value),
             None => {
                 let value = plain.next();
-                (path.as_str(), value.ok_or_else(|| words.wrong(format!("{path} has no value")))?.as_str())
+                let value = value.ok_or_else(|| {
+                    let error = words.wrong(format!("{path} has no value"));
+                    // `set lamp.size_reason old lamp here`: the shell has cut the value at its spaces.
+                    match &words.plain[..] {
+                        [first, rest @ ..] if rest.len() > 1 && rest.iter().all(|word| !word.contains(['.', '='])) => {
+                            let next = format!("rendom scene set {first} {}; a value with spaces stands in quotes", quoted(&rest.join(" ")));
+                            Error { next, ..error }
+                        }
+                        _ => error,
+                    }
+                })?;
+                (path.as_str(), value.as_str())
             }
         };
         ops.push(SceneOp::Set { path: path.to_owned(), value: value_of(path, value)? });
@@ -564,6 +641,18 @@ fn to_add(text: &str) -> Result<Vec<SceneOp>, serde_json::Error> {
 /// `keep class=tower size=[12,12,40] on=ground`, without the quotes of JSON.
 fn to_add_in_words(words: &[String]) -> Result<Vec<SceneOp>, Error> {
     let form = "rendom scene add lamp class=free size=[1,1,2] on=ground";
+    // `size_reason=falling snow volume`: the shell has cut the value at its spaces.
+    let whole = || {
+        let mut joined: Vec<String> = Vec::new();
+        for word in words {
+            match joined.last_mut() {
+                Some(last) if !word.contains('=') && last.contains('=') => *last += &format!(" {word}"),
+                _ => joined.push(word.clone()),
+            }
+        }
+        let joined: Vec<String> = joined.iter().map(|word| quoted(word)).collect();
+        format!("rendom scene add {}; a value with spaces stands in quotes, here and in the lines of apply", joined.join(" "))
+    };
     let [name, pairs @ ..] = words else {
         return Err(usage_error("give a name and its keys", form));
     };
@@ -572,10 +661,40 @@ fn to_add_in_words(words: &[String]) -> Result<Vec<SceneOp>, Error> {
     }
     let mut item = json!({"name": name});
     for pair in pairs {
-        let pair = pair.split_once('=').ok_or_else(|| usage_error(format!("\"{pair}\" is not KEY=VALUE"), form))?;
+        let pair = pair.split_once('=').ok_or_else(|| usage_error(format!("\"{pair}\" is not KEY=VALUE"), &whole()))?;
         put(&mut item, pair.0, Some(value_of(pair.0, pair.1)?))?;
     }
     Ok(vec![SceneOp::Add { collection: list_of(&item).to_owned(), item }])
+}
+
+/// The keys of a new or changed thing out of `KEY=VALUE` words, its name among them.
+pub fn keys_and_values(name: &str, pairs: &[String]) -> Result<Map<String, Value>, Error> {
+    if pairs.is_empty() {
+        return Ok(Map::from_iter([("name".to_owned(), json!(name))]));
+    }
+    let words: Vec<String> = std::iter::once(name.to_owned()).chain(pairs.iter().cloned()).collect();
+    match to_add_in_words(&words)?.pop() {
+        Some(SceneOp::Add { item: Value::Object(item), .. }) => Ok(item),
+        _ => unreachable!("words give one thing"),
+    }
+}
+
+/// Writes operations through the check of the scene. Gives the revision.
+pub fn checked(
+    store: &SceneStore,
+    path: &Path,
+    strikes: &rendom_core::Strikes,
+    ops: &[SceneOp],
+    op: &str,
+    options: &MutateOptions,
+) -> Result<u64, Error> {
+    let check = Check { lenient: false, ..Check::new(path, strikes) };
+    let done = store.apply_observed(ops, &shortened(op.to_owned()), options, &check, None);
+    let found = check.found.into_inner();
+    done.map(|done| done.rev).map_err(|error| match found.refused {
+        Some(own) if own.code == error.code => own,
+        _ => of_store(error),
+    })
 }
 
 pub fn add(words: &Words) -> Answer {
@@ -650,11 +769,29 @@ fn factor(text: &str) -> Option<f64> {
     (factor.is_finite() && factor > 0.0).then_some(factor)
 }
 
-pub fn scale(words: &Words) -> Answer {
+/// The operation of `scale NAME FACTOR [--axis z]`.
+fn scale_of(words: &Words) -> Result<SceneOp, Error> {
     let [name, times] = words.exactly("NAME FACTOR")?;
     let factor = factor(times).ok_or_else(|| words.wrong(format!("{times} is no factor such as 1.25 or 4/3")))?;
-    let op = SceneOp::Scale { name: name.to_owned(), factor };
-    perform("scale", words, true, |scene| refine(scene, vec![op.clone()]))
+    let axis = words.get("--axis").map(|axis| {
+        let known = ["x", "y", "z"].iter().position(|one| *one == axis);
+        known.ok_or_else(|| words.wrong(format!("--axis {axis} is not x, y or z")))
+    });
+    Ok(SceneOp::Scale { name: name.to_owned(), factor, axis: axis.transpose()? })
+}
+
+pub fn scale(words: &Words) -> Answer {
+    let op = scale_of(words)?;
+    perform("scale", words, true, |scene| {
+        let mut made = refine(scene, vec![op.clone()])?;
+        if let SceneOp::Scale { name, axis, .. } = &op {
+            let left = rendom_store::not_scaled(scene, name, *axis);
+            if !left.is_empty() {
+                made.more.insert("not_scaled".into(), json!(left));
+            }
+        }
+        Ok(made)
+    })
 }
 
 /// The value of `repeat` out of the flags of the command.
@@ -672,7 +809,7 @@ fn repeat_of(words: &Words) -> Result<SceneOp, Error> {
             json!({"count": count, "around": words.get("--around"), "radius": radius})
         }
         _ => {
-            return Err(words.wrong("a row has --along x|y and --gap METRES, a ring has --around NAME and --radius METRES"));
+            return Err(words.wrong("a row has --along x|y|z and --gap METRES, a ring has --around NAME and --radius METRES"));
         }
     };
     Ok(SceneOp::Set { path: format!("{name}.repeat"), value: plain_numbers(value) })
@@ -1056,6 +1193,55 @@ fn after(lines: &str, store: &SceneStore, scene: &Value) -> Result<Value, Error>
     Ok(seen.into_inner())
 }
 
+/// The words of a line as a shell would give them: a value with spaces stands in quotes, `size_reason="falling snow"`.
+/// JSON in brackets keeps its own quotes and spaces. A word that begins with `#` ends the line.
+fn words_of_line(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let (mut word, mut begun) = (String::new(), false);
+    let (mut depth, mut quote): (i32, Option<char>) = (0, None);
+    let mut letters = line.chars();
+    while let Some(letter) = letters.next() {
+        match quote {
+            Some(open) => {
+                if letter == open {
+                    quote = None;
+                } else if letter == '\\' && depth > 0 {
+                    word.push(letter);
+                    word.extend(letters.next());
+                    continue;
+                }
+                if letter != open || depth > 0 {
+                    word.push(letter);
+                }
+            }
+            None => match letter {
+                '#' if !begun => break,
+                '"' | '\'' => {
+                    quote = Some(letter);
+                    begun = true;
+                    if depth > 0 {
+                        word.push(letter);
+                    }
+                }
+                space if space.is_whitespace() && depth == 0 => {
+                    if std::mem::take(&mut begun) {
+                        words.push(std::mem::take(&mut word));
+                    }
+                }
+                letter => {
+                    depth += i32::from("[{".contains(letter)) - i32::from("]}".contains(letter));
+                    word.push(letter);
+                    begun = true;
+                }
+            },
+        }
+    }
+    if begun {
+        words.push(word);
+    }
+    words
+}
+
 type Translated = (String, bool, Map<String, Value>);
 
 fn translate(
@@ -1076,10 +1262,7 @@ fn translate(
         let line = line.strip_prefix("rendom ").unwrap_or(line).trim_start();
         let line = line.strip_prefix("scene ").unwrap_or(line).trim_start();
         let (verb, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-        let split_words = || -> Vec<String> {
-            let words = rest.split_whitespace().take_while(|word| !word.starts_with('#'));
-            words.map(str::to_owned).collect()
-        };
+        let split_words = || words_of_line(rest);
         let present = || after(&lines, store, scene);
         let made = match verb {
             "repeat" => {
@@ -1093,14 +1276,8 @@ fn translate(
                 Some(split_of(path, &present()?, name, words.has("--all")).map_err(on_line)?)
             }
             "scale" => {
-                let words = split_words();
-                match &words[..] {
-                    [name, times] if factor(times).is_some() => Some(Made::plain(vec![SceneOp::Scale {
-                        name: name.clone(),
-                        factor: factor(times).unwrap_or(1.0),
-                    }])),
-                    _ => None,
-                }
+                let words = Words::read(super::command("scale"), &split_words());
+                Some(Made::plain(vec![words.and_then(|words| scale_of(&words)).map_err(on_line)?]))
             }
             "add" => {
                 // Without a list the thing itself says where it belongs.
@@ -1147,7 +1324,12 @@ fn as_line(ops: &[SceneOp]) -> String {
                 line += if line.is_empty() { "set" } else { "" };
                 line += &format!(" {path} {value}");
             }
-            SceneOp::Scale { name, factor } => line = format!("scale {name} {factor}"),
+            SceneOp::Scale { name, factor, axis } => {
+                line = format!("scale {name} {factor}");
+                if let Some(axis) = axis {
+                    line += &format!(" --axis {}", ["x", "y", "z"][*axis]);
+                }
+            }
             SceneOp::Add { collection, item } => line = format!("add {collection} {item}"),
             _ => {}
         }

@@ -6,7 +6,7 @@ use crate::load;
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use rendom_core::{Column, Digest, Envelope, Error, Failure, Kind, Name, Table};
 use rendom_scene::{TABLE_BIN_SCHEMA, TABLE_EXT, TableFile, TableMaker};
-use crate::commands::words::of_store;
+use crate::commands::words::{complete, of_store};
 use rendom_store::{MutateOptions, NoopHook, SceneStore, StoreError};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,12 +20,12 @@ const FILTER_USAGE: &str = "rendom table filter (--scene FILE --object NAME | --
                             [--count-only] [--json]";
 const SET_USAGE: &str = "rendom table set --scene FILE --object NAME \
                          ( --where EXPR... | --ids ID1,ID2 | --rows I1,I2 | --all ) \
-                         --set COL[.COMP][+|-]=VAL [--by NAME] [--expect-rev N] [--dry-run] [--json]";
+                         --set COL[.COMP][+|-|*]=VAL [--by NAME] [--expect-rev N] [--dry-run] [--json]";
 const CONVERT_USAGE: &str = "rendom table convert (--dir DIR | --scene FILE | --file FILE) \
                              [--out PATH] [--dry-run] [--json]";
 
-const MAKE_USAGE: &str = "rendom table make [NAME]... --scene FILE [--by NAME] [--expect-rev N] \
-                          [--dry-run] [--json]";
+const MAKE_USAGE: &str = "rendom table make ([NAME]... | NAME --builtin KIND [KEY=VALUE]... [--land T | --fall T]) \
+                          --scene FILE [--by NAME] [--expect-rev N] [--dry-run] [--json]";
 const CLEAN_USAGE: &str = "rendom table clean --scene FILE [--yes] [--dry-run] [--json]";
 
 const MAKE_ARGS: &[Arg] = &[
@@ -35,7 +35,31 @@ const MAKE_ARGS: &[Arg] = &[
         required: false,
         unit: "object name",
         default: "all objects",
-        about: "Objects, copies or members whose table a script makes; several may follow each other.",
+        about: "Objects, copies or members whose table is made; several may follow each other.",
+    },
+    Arg {
+        name: "--builtin",
+        value: "KIND",
+        required: false,
+        unit: "wall, round_wall or scatter",
+        default: "what the object says",
+        about: "Gives the one object named a table that the engine makes, without a script. If there is no such object it is added, with the keys that follow as in scene add; with.KNOB=VALUE turns a knob. Knobs: rendom guide list tables wall.",
+    },
+    Arg {
+        name: "--land",
+        value: "T",
+        required: false,
+        unit: "a strike or seconds",
+        default: "they stand from the beginning",
+        about: "The stones of a wall fly in, and the last one stops at this time.",
+    },
+    Arg {
+        name: "--fall",
+        value: "T",
+        required: false,
+        unit: "a strike or seconds",
+        default: "they hang still",
+        about: "Scattered things come down from this time on, and are not there before it. Say it again if the strike moves.",
     },
     Arg {
         name: "--scene",
@@ -123,7 +147,12 @@ const MADE_ERRORS: &[ErrorDoc] = &[
     ErrorDoc {
         code: "scene.unknown_name",
         failure: Failure::NotFound,
-        when: "No object of this name has a table with made_by.",
+        when: "No object of this name has a table with made_by, or no built-in table or knob is called so.",
+    },
+    ErrorDoc {
+        code: "knob.outside",
+        failure: Failure::Refused,
+        when: "A knob of a built-in table is outside its range.",
     },
     ErrorDoc {
         code: "table.script",
@@ -345,11 +374,11 @@ const SET_ARGS: &[Arg] = &[
     },
     Arg {
         name: "--set",
-        value: "COL[.COMP][+|-]=VAL",
+        value: "COL[.COMP][+|-|*]=VAL",
         required: true,
         unit: "assignment (repeatable)",
         default: "none (required)",
-        about: "Set or adjust a column or component (e.g. rest_place.z+=0.25 or colour=[0.8,0.8,0.9]).",
+        about: "Set or adjust a column or component (e.g. rest_place.z+=0.25, full_size*=1.2 or colour=[0.8,0.8,0.9]).",
     },
     Arg {
         name: "--by",
@@ -876,6 +905,7 @@ enum SetOp {
     Assign,
     Add,
     Sub,
+    Mul,
 }
 
 #[derive(Debug, Clone)]
@@ -893,11 +923,13 @@ fn parse_assignment(spec: &str, usage: &str) -> Result<Assignment, Error> {
         (p, SetOp::Add, 2)
     } else if let Some(p) = trimmed.find("-=") {
         (p, SetOp::Sub, 2)
+    } else if let Some(p) = trimmed.find("*=") {
+        (p, SetOp::Mul, 2)
     } else if let Some(p) = trimmed.find('=') {
         (p, SetOp::Assign, 1)
     } else {
         return Err(usage_error(
-            format!("cannot parse --set \"{spec}\"; expected `col[.comp][+|-]=value`"),
+            format!("cannot parse --set \"{spec}\"; expected `col[.comp][+|-|*]=value`"),
             usage,
         ));
     };
@@ -945,6 +977,23 @@ fn parse_f32_vec(raw: &str, expected: usize, usage: &str) -> Result<Vec<f32>, Er
     Ok(out)
 }
 
+/// The factor of `*=` for a column of whole numbers, such as ticks; 1 for the other ways.
+fn factor_of(assign: &Assignment, usage: &str) -> Result<f64, Error> {
+    if assign.op != SetOp::Mul {
+        return Ok(1.0);
+    }
+    let factor = assign.rhs.parse::<f64>().ok().filter(|factor| factor.is_finite());
+    factor.ok_or_else(|| usage_error(format!("--set \"{}\": expected finite number", assign.raw), usage))
+}
+
+/// All numbers of a row. `full_size*=1.2` makes every one of them larger.
+fn vector_of(assign: &Assignment, count: usize, usage: &str) -> Result<Vec<f32>, Error> {
+    match assign.rhs.parse::<f32>() {
+        Ok(factor) if assign.op == SetOp::Mul && factor.is_finite() => Ok(vec![factor; count]),
+        _ => parse_f32_vec(&assign.rhs, count, usage),
+    }
+}
+
 fn apply_assignment(
     table: &mut Table,
     indices: &[usize],
@@ -977,7 +1026,8 @@ fn apply_assignment(
                     usage,
                 ));
             }
-            let rhs: i64 = assign.rhs.parse().map_err(|_| {
+            let times = factor_of(assign, usage)?;
+            let rhs: i64 = if assign.op == SetOp::Mul { Ok(0) } else { assign.rhs.parse() }.map_err(|_: std::num::ParseIntError| {
                 usage_error(
                     format!("--set \"{}\": expected integer", assign.raw),
                     usage,
@@ -988,6 +1038,7 @@ fn apply_assignment(
                     SetOp::Assign => rhs,
                     SetOp::Add => i64::from(v[i]) + rhs,
                     SetOp::Sub => i64::from(v[i]) - rhs,
+                    SetOp::Mul => (f64::from(v[i]) * times).round() as i64,
                 };
                 v[i] = u32::try_from(next).map_err(|_| {
                     usage_error(
@@ -1004,7 +1055,8 @@ fn apply_assignment(
                     usage,
                 ));
             }
-            let rhs: i64 = assign.rhs.parse().map_err(|_| {
+            let times = factor_of(assign, usage)?;
+            let rhs: i64 = if assign.op == SetOp::Mul { Ok(0) } else { assign.rhs.parse() }.map_err(|_: std::num::ParseIntError| {
                 usage_error(
                     format!("--set \"{}\": expected signed integer", assign.raw),
                     usage,
@@ -1015,6 +1067,7 @@ fn apply_assignment(
                     SetOp::Assign => rhs,
                     SetOp::Add => i64::from(v[i]) + rhs,
                     SetOp::Sub => i64::from(v[i]) - rhs,
+                    SetOp::Mul => (f64::from(v[i]) * times).round() as i64,
                 };
                 v[i] = i32::try_from(next).map_err(|_| {
                     usage_error(
@@ -1047,6 +1100,7 @@ fn apply_assignment(
                     SetOp::Assign => rhs,
                     SetOp::Add => v[i] + rhs,
                     SetOp::Sub => v[i] - rhs,
+                    SetOp::Mul => v[i] * rhs,
                 };
             }
         }
@@ -1074,16 +1128,18 @@ fn apply_assignment(
                         SetOp::Assign => rhs,
                         SetOp::Add => v[i][comp] + rhs,
                         SetOp::Sub => v[i][comp] - rhs,
+                        SetOp::Mul => v[i][comp] * rhs,
                     };
                 }
             } else {
-                let vec = parse_f32_vec(&assign.rhs, 3, usage)?;
+                let vec = vector_of(assign, 3, usage)?;
                 for &i in indices {
                     for c in 0..3 {
                         v[i][c] = match assign.op {
                             SetOp::Assign => vec[c],
                             SetOp::Add => v[i][c] + vec[c],
                             SetOp::Sub => v[i][c] - vec[c],
+                            SetOp::Mul => v[i][c] * vec[c],
                         };
                     }
                 }
@@ -1107,16 +1163,18 @@ fn apply_assignment(
                         SetOp::Assign => rhs,
                         SetOp::Add => v[i][comp] + rhs,
                         SetOp::Sub => v[i][comp] - rhs,
+                        SetOp::Mul => v[i][comp] * rhs,
                     };
                 }
             } else {
-                let vec = parse_f32_vec(&assign.rhs, 4, usage)?;
+                let vec = vector_of(assign, 4, usage)?;
                 for &i in indices {
                     for c in 0..4 {
                         v[i][c] = match assign.op {
                             SetOp::Assign => vec[c],
                             SetOp::Add => v[i][c] + vec[c],
                             SetOp::Sub => v[i][c] - vec[c],
+                            SetOp::Mul => v[i][c] * vec[c],
                         };
                     }
                 }
@@ -1615,7 +1673,7 @@ fn exec_set(words: &[String]) -> Result<(Value, Vec<String>), Error> {
                 let value = iter
                     .next()
                     .filter(|v| !v.starts_with("--"))
-                    .ok_or_else(|| usage_error("--set requires COL[.COMP][+|-]=VAL", SET_USAGE))?;
+                    .ok_or_else(|| usage_error("--set requires COL[.COMP][+|-|*]=VAL", SET_USAGE))?;
                 set_raw.push(value.clone());
                 continue;
             }
@@ -2429,7 +2487,7 @@ fn run_make(rest: &[String]) -> Envelope {
 }
 
 fn exec_make(rest: &[String]) -> Result<(Value, Vec<String>), Error> {
-    let with_value = ["--scene", "--by", "--expect-rev"];
+    let with_value = ["--scene", "--by", "--expect-rev", "--builtin", "--land", "--fall"];
     let words = Words::read(rest, &with_value, &["--dry-run", "--json"], MAKE_USAGE)?;
     let expect_rev = match words.values.get("--expect-rev") {
         None => None,
@@ -2444,6 +2502,16 @@ fn exec_make(rest: &[String]) -> Result<(Value, Vec<String>), Error> {
     let (rev, scene) = store.load().map_err(of_store)?;
     if let Some(expected) = expect_rev.filter(|expected| *expected != rev) {
         return Err(of_store(StoreError::rev_conflict(expected, rev)));
+    }
+    if let Some(kind) = words.values.get("--builtin") {
+        let by = words.values.get("--by").map(String::as_str);
+        return make_builtin(rest, &words, kind, &store, expect_rev).map_err(|mut error| {
+            error.next = complete(&error.next, words.scene.to_str(), None, by);
+            error
+        });
+    }
+    if let Some(flag) = ["--land", "--fall"].iter().find(|flag| words.has(flag)) {
+        return Err(usage_error(format!("{flag} belongs to --builtin"), MAKE_USAGE));
     }
     let names: Vec<&str> = words.names.iter().map(String::as_str).collect();
     let label = shown(&words.scene);
@@ -2479,6 +2547,112 @@ fn exec_make(rest: &[String]) -> Result<(Value, Vec<String>), Error> {
     data["revision"] = json!(done.rev);
     data["files"] = made.files.iter().map(|(file, objects)| json!({"file": file, "objects": objects})).collect();
     Ok((data, vec![format!("rendom table show --file {}", shown(&words.folder().join(&made.files[0].0)))]))
+}
+
+/// The motion of a built-in table, and what it needs of the object.
+fn motion_of(kind: &str, words: &Words) -> Result<Option<Value>, Error> {
+    let time = |flag: &str| {
+        let text = words.values.get(flag)?;
+        Some(text.parse::<f64>().map_or_else(|_| json!(text), |seconds| json!(seconds)))
+    };
+    match (kind, time("--land"), time("--fall")) {
+        (_, None, None) => Ok(None),
+        ("scatter", None, Some(at)) => Ok(Some(json!([
+            {"name": "drop", "operator": "fall", "set": {"at": at, "gravity": 0.1, "drag": 0}},
+            {"name": "drift", "operator": "noise", "inputs": ["drop"], "set": {"amount": 0.4, "swirl": 3, "period": 4}}
+        ]))),
+        ("wall" | "round_wall", Some(land), None) => Ok(Some(json!([
+            {"name": "fly", "operator": "arrival", "set": {"land": land, "flight": 0.8}}
+        ]))),
+        _ => Err(usage_error("--land is for walls, --fall for scatter", MAKE_USAGE)),
+    }
+}
+
+/// `table make NAME --builtin KIND`: the object, its table and its motion, as one revision.
+fn make_builtin(
+    rest: &[String],
+    words: &Words,
+    kind: &str,
+    store: &SceneStore,
+    expect_rev: Option<u64>,
+) -> Result<(Value, Vec<String>), Error> {
+    let builtin = rendom_parts::Builtin::named(kind)?;
+    let [name, pairs @ ..] = &words.names[..] else {
+        return Err(usage_error("give the name of the object", MAKE_USAGE));
+    };
+    let (rev, scene) = store.load().map_err(of_store)?;
+    let mut given = crate::commands::scene::keys_and_values(name, pairs)?;
+    let mut knobs = given.remove("with").and_then(|with| with.as_object().cloned()).unwrap_or_default();
+    let motion = motion_of(kind, words)?;
+    let time = Some(crate::commands::load_time(Some(&words.scene), None, MAKE_USAGE)).and_then(Result::ok).map(|loaded| loaded.time);
+    if let Some(at) = words.values.get("--fall").filter(|_| !knobs.contains_key("birth")) {
+        let strikes = time.as_ref().map(|time| time.strikes.clone()).unwrap_or_default();
+        let at = crate::commands::moment(at, time.as_ref())?.resolve(&strikes)?;
+        knobs.insert("birth".into(), json!((at.seconds() * 1e4).round() / 1e4));
+    }
+
+    let objects = scene["objects"].as_array();
+    let there = objects.into_iter().flatten().find(|object| object["name"] == name.as_str());
+    let old = there.map(|object| object["build"].clone()).unwrap_or_default();
+    let mut build = json!({"kind": "pieces"});
+    // The same kind again turns only the knobs that are given.
+    if old.pointer("/table/made_by/builtin").is_some_and(|old| *old == builtin.name) {
+        build = old.clone();
+        let mut before = old.pointer("/table/made_by/with").and_then(Value::as_object).cloned().unwrap_or_default();
+        before.extend(knobs);
+        knobs = before;
+    }
+    build["table"] = json!({"made_by": {"builtin": builtin.name, "with": knobs}});
+    if let Some(motion) = motion {
+        build["operators"] = motion;
+    }
+    given.insert("build".into(), build);
+    let mut ops: Vec<rendom_store::SceneOp> = Vec::new();
+    if there.is_some() {
+        let keys = given.into_iter().filter(|(key, _)| key != "name");
+        ops.extend(keys.map(|(key, value)| rendom_store::SceneOp::Set { path: format!("{name}.{key}"), value }));
+    } else {
+        if kind == "scatter" {
+            for (key, value) in [("class", json!("free")), ("size_reason", json!("the air that they fill")), ("casts", json!(false))] {
+                given.entry(key).or_insert(value);
+            }
+        }
+        ops.push(rendom_store::SceneOp::Add { collection: "objects".into(), item: given.into() });
+    }
+
+    // First what the scene would be, then its table, then both together through the check.
+    let seen = std::cell::RefCell::new(Value::Null);
+    let look = rendom_store::FnHook::new(|_: &Value, after: &Value, _: &[rendom_store::FieldChange]| {
+        seen.replace(after.clone());
+        rendom_store::HookOutcome::default()
+    });
+    let op = format!("table make {}", rest.iter().filter(|word| *word != "--dry-run").cloned().collect::<Vec<_>>().join(" "));
+    let dry = MutateOptions { dry_run: true, expect_rev };
+    store.apply_observed(&ops, &op, &dry, &look, None).map_err(of_store)?;
+    let after = match seen.into_inner() {
+        Value::Null => scene.clone(),
+        after => after,
+    };
+    let label = shown(&words.scene);
+    let plan = rendom_parts::plan(&label, &after, words.folder(), &[name])?;
+    let jobs = plan.jobs.iter().map(|job| json!({"objects": job.objects, "builtin": builtin.name, "parameters": job.maker.parameters}));
+    let mut data = json!({
+        "dry_run": words.has("--dry-run"), "scene": label, "revision": rev, "tables": jobs.collect::<Vec<_>>(),
+    });
+    if !plan.jobs.is_empty() && !words.has("--dry-run") {
+        let made = plan.run("")?;
+        data["files"] = made.files.iter().map(|(file, objects)| json!({"file": file, "objects": objects})).collect();
+        ops.push(rendom_store::SceneOp::Set { path: "tables".into(), value: made.scene["tables"].clone() });
+    }
+    let strikes = time.map(|time| time.strikes).unwrap_or_default();
+    let own = MutateOptions { dry_run: words.has("--dry-run"), expect_rev: Some(rev) };
+    let moved = crate::commands::scene::checked(store, &words.scene, &strikes, &ops, &op, &own)?;
+    data["revision"] = json!(moved);
+    let next = match words.has("--dry-run") {
+        true => "repeat without --dry-run".to_owned(),
+        false => format!("rendom probe {name} --scene {label}"),
+    };
+    Ok((data, vec![next]))
 }
 
 fn run_clean(rest: &[String]) -> Envelope {

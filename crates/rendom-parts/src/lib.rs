@@ -20,8 +20,8 @@
 //!   `inside`, `align` and `on` may name `self`; `at` counts from its middle. Members together
 //!   fill the box, else the size at the object would not be true (`part.box`).
 //! - **`$roof`** is the value of the knob `roof`, anywhere in a member.
-//! - **Repeats** are `{"count", "along": "x" | "y", "gap"}` or `{"count", "around", "radius"}`. The
-//!   relations of the object place the whole row. The first of a ring stands to the right (+X) of
+//! - **Repeats** are `{"count", "along": "x" | "y" | "z", "gap"}` or `{"count", "around", "radius"}`. The
+//!   relations of the object place the whole row; along z each copy stands on the one before. The first of a ring stands to the right (+X) of
 //!   the middle, the others follow counterclockwise seen from above.
 //! - **Names:** `west_tower/wall`; `tower/3`, and with a part `tower/3_wall`. The name without a
 //!   stroke is the group of all.
@@ -44,9 +44,13 @@
 //! [`clean`] removes files that nothing speaks of any more. A copy in a repeat without a part gets
 //! a `seed` of its own, if none is given.
 //!
+//! Walls and falling snow need no script: `{"made_by": {"builtin": "wall", "with": {"course": 0.4}}}`, see
+//! [`BUILTINS`].
+//!
 //! [`unfold`] does this, [`split`] writes the result into the scene for good, [`changes`] tells
 //! which uses a change has reached, and [`guard`] refuses to change one member alone.
 
+mod builtin;
 mod changes;
 mod measure;
 mod part;
@@ -55,6 +59,7 @@ mod split;
 mod tables;
 mod unfold;
 
+pub use builtin::{BUILTINS, Builtin};
 pub use changes::{Changes, OwnChange, PartChange, changes, guard};
 pub use part::{Part, read_parts};
 pub use split::{Split, repeats_a_part, split, split_copies, split_in};
