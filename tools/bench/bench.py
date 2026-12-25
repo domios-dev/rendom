@@ -10,7 +10,7 @@ through `py C:/Developer/art-engine-refs/card.py` in short (<60s) turns, and pro
   - neighbour change (`f` vs `f+1`) and temporal error vs reference
   - bit-identical determinism checks (`alone`, `in a row`, `other order`, `after a resume`)
   - 200%-zoomed worst-place inspection crops
-  - adversarial break-test comparisons against read-only Hogwarts film beats
+  - adversarial break-test comparisons against another film, which is only read beats
 """
 
 from __future__ import annotations
@@ -38,7 +38,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import metrics  # noqa: E402
 
 DEFAULT_BENCH_FILM = Path("C:/Developer/art-engine-refs/bench/film")
-DEFAULT_HOGWARTS_FILM = Path("C:/Developer/domios-promo/film/hogwarts/rendom/film")
+DEFAULT_OTHER_FILM = Path(os.environ.get("RENDOM_BENCH_FILM", "film"))
 DEFAULT_REFS_DIR = Path("C:/Developer/art-engine-refs/bench/refs")
 DEFAULT_CARD_PY = Path("C:/Developer/art-engine-refs/card.py")
 DEFAULT_FILM_LOCK = Path("C:/Developer/art-engine-refs/film-renders.txt")
@@ -79,7 +79,7 @@ TEST_FRAMES: tuple[dict[str, Any], ...] = (
     },
 )
 
-# Curated adversarial break-test frames from read-only Hogwarts film (other beats & edge cases).
+# Curated adversarial break-test frames from another film, which is only read (other beats & edge cases).
 ADVERSARIAL_FRAMES: tuple[dict[str, Any], ...] = (
     {
         "id": "adv_first_frame_beat01",
@@ -1210,13 +1210,13 @@ def cmd_repeatability(args: argparse.Namespace) -> int:
 
 
 def cmd_break_test(args: argparse.Namespace) -> int:
-    """Run adversarial break-test frames from the read-only Hogwarts film."""
+    """Run adversarial break-test frames from another film, which is only read."""
     film_lock = Path(args.film_lock)
     check_film_not_rendering(film_lock)
 
     cand_exe = Path(args.rendom).resolve()
     base_exe = Path(args.baseline_exe).resolve() if args.baseline_exe else None
-    film_dir = Path(args.hogwarts_film).resolve()
+    film_dir = Path(args.other_film).resolve()
     out_dir = Path(args.out_dir).resolve()
     base_cache_dir = Path(args.baseline_dir).resolve() if args.baseline_dir else (out_dir / "baseline")
     card_py = Path(args.card_py).resolve()
@@ -1594,13 +1594,13 @@ def build_parser() -> argparse.ArgumentParser:
     prep.set_defaults(func=cmd_repeatability)
 
     # break-test
-    pb = sub.add_parser("break-test", help="Run adversarial break-test frames on read-only Hogwarts film.")
+    pb = sub.add_parser("break-test", help="Run adversarial break-test frames on another film, which is only read.")
     pb.add_argument("--rendom", required=True, help="Path to candidate rendom.exe")
     pb.add_argument("--baseline-exe", default=None, help="Path to baseline rendom.exe (if baseline-dir not cached)")
     pb.add_argument("--baseline-dir", default=None, help="Cached baseline adversarial renders dir")
     pb.add_argument("--out-dir", required=True, help="Output directory for candidate renders and crops")
     pb.add_argument("--label", default="candidate")
-    pb.add_argument("--hogwarts-film", default=str(DEFAULT_HOGWARTS_FILM))
+    pb.add_argument("--other-film", default=str(DEFAULT_OTHER_FILM))
     pb.add_argument("--quality", default="final")
     pb.add_argument("--only", default=None, help="Comma-separated adversarial IDs or categories")
     pb.add_argument("--card-py", default=str(DEFAULT_CARD_PY))

@@ -29,7 +29,7 @@ Hiding is right in both directions: stones fly in front of and behind the rock, 
 
 **Numbers.** `a / b` is median / 95th percentile. 60 repeats after warm-up; 20 for questions 5 and 7. GPU time comes from timestamps, wall time from the processor's clock around recording, submitting and waiting. Variants take turns frame by frame (A B C A B C), so that the desktop disturbs all of them alike.
 
-**The desktop was in use.** A video player, Wallpaper Engine, Chrome and Discord ran all the time and took about 10 % of the card at full clock. One turn of the desktop costs a frame up to about 5 ms, which is why the 95th percentile of the shortest frames is 2 to 3 times their median. While Blender renders of the film team used the card, the runner waited; series they had touched were thrown away and repeated (`probes/results/log.txt`). Where a difference is smaller than this noise, the text says so.
+**The desktop was in use.** Ordinary desktop programs ran all the time and took about 10 % of the card at full clock. One turn of the desktop costs a frame up to about 5 ms, which is why the 95th percentile of the shortest frames is 2 to 3 times their median. While Blender renders of the film team used the card, the runner waited; series they had touched were thrown away and repeated (`probes/results/log.txt`). Where a difference is smaller than this noise, the text says so.
 
 **The clock is a trap.** This card needs about 6 s of steady work to climb from 1.3 to 2.7 GHz, and falls back when the work has gaps. The same variant costs 8.3 ms in one series and 15.1 ms in another, only because wgpu's work on the processor leaves gaps in the second. So:
 - compare numbers only within one table and one time-sample count, never between tables;
@@ -535,7 +535,7 @@ GLSL (shaderc):
 
 So short submissions are there for other reasons: staying far from the driver's limit of about 2 s, stopping quickly, showing progress. With no cost, 16 ms is enough.
 
-**What would change it:** a desktop that stutters all the same. SIX froze it with OpenGL and full-screen fragment draws; **that case was not measured**, nor was a second program with real work of its own (it would share the card with us), nor whether the owner's video dropped frames. Queue priority "high" was not tried. The limit of 2 s is taken from SIX, not tested.
+**What would change it:** a desktop that stutters all the same. An earlier film froze it with OpenGL and full-screen fragment draws; **that case was not measured**, nor was a second program with real work of its own (it would share the card with us), nor whether the owner's video dropped frames. Queue priority "high" was not tried. The limit of 2 s is taken from the earlier film, not tested.
 
 ## 8. Is the picture the same
 
@@ -724,115 +724,9 @@ Before the engine decided by the size of a pixel, 30,000 rough stones of a mason
 
 ## The card before and after
 
-Each series logs the load right before it (`probes/results/log.txt`, times in UTC): usually 30 to 45 % at an idle clock of 345 MHz and 70 W, which is about 10 % at full clock. The first reading below was taken while a Blender render of the film team was ending; the runner waited for it. N/A: Windows does not report memory per process.
+Each series logs the load right before it (`probes/results/log.txt`, times in UTC): usually 30 to 45 % at an idle clock of 345 MHz and 70 W, which is about 10 % at full clock. The series began when another render had ended; the runner waited for it.
 
-Before the series:
-
-<!-- smi_before -->
-```text
-2026-12-24 20:41:12
-Thu Dec 24 20:41:12 2026       
-+-----------------------------------------------------------------------------------------+
-| NVIDIA-SMI 617.42                 KMD Version: 617.42        CUDA UMD Version: 13.4     |
-+-----------------------------------------+------------------------+----------------------+
-| GPU  Name                  Driver-Model | Bus-Id          Disp.A | Volatile Uncorr. ECC |
-| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
-|                                         |                        |               MIG M. |
-|=========================================+========================+======================|
-|   0  NVIDIA GeForce RTX 4090      WDDM  |   00000000:01:00.0  On |                  Off |
-| 30%   50C    P2            126W /  450W |    5634MiB /  24564MiB |     91%      Default |
-|                                         |                        |                  N/A |
-+-----------------------------------------+------------------------+----------------------+
-
-+-----------------------------------------------------------------------------------------+
-| Processes:                                                                              |
-|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
-|        ID   ID                                                               Usage      |
-|=========================================================================================|
-|    0   N/A  N/A            1272    C+G   ....0.4402.55\msedgewebview2.exe      N/A      |
-|    0   N/A  N/A            1516      C   ...mfy\python_embeded\python.exe      N/A      |
-|    0   N/A  N/A            2632    C+G   ...Chrome\Application\chrome.exe      N/A      |
-|    0   N/A  N/A            6860    C+G   ...indows\System32\ShellHost.exe      N/A      |
-|    0   N/A  N/A           11496    C+G   ...lpaper_engine\wallpaper64.exe      N/A      |
-|    0   N/A  N/A           11524    C+G   ...em32\ApplicationFrameHost.exe      N/A      |
-|    0   N/A  N/A           12688    C+G   C:\Windows\explorer.exe               N/A      |
-|    0   N/A  N/A           13032    C+G   ...2txyewy\CrossDeviceResume.exe      N/A      |
-|    0   N/A  N/A           13500    C+G   ...Chrome\Application\chrome.exe      N/A      |
-|    0   N/A  N/A           14968    C+G   ..._cw5n1h2txyewy\SearchHost.exe      N/A      |
-|    0   N/A  N/A           14992    C+G   ...y\StartMenuExperienceHost.exe      N/A      |
-|    0   N/A  N/A           15168    C+G   ...-player\resources\mpv\mpv.exe      N/A      |
-|    0   N/A  N/A           16508    C+G   ...xyewy\ShellExperienceHost.exe      N/A      |
-|    0   N/A  N/A           16700    C+G   ....0.4402.55\msedgewebview2.exe      N/A      |
-|    0   N/A  N/A           18428    C+G   ...SnippingTool\SnippingTool.exe      N/A      |
-|    0   N/A  N/A           18684    C+G   ...IA app\CEF\NVIDIA Overlay.exe      N/A      |
-|    0   N/A  N/A           18956    C+G   ...IA app\CEF\NVIDIA Overlay.exe      N/A      |
-|    0   N/A  N/A           21320    C+G   ...5n1h2txyewy\TextInputHost.exe      N/A      |
-|    0   N/A  N/A           22152    C+G   ...4.5.9-windows-x64\blender.exe      N/A      |
-|    0   N/A  N/A           23244    C+G   ...4.5.9-windows-x64\blender.exe      N/A      |
-|    0   N/A  N/A           29808    C+G   ....0.4402.78\msedgewebview2.exe      N/A      |
-|    0   N/A  N/A           32116    C+G   ...4.5.9-windows-x64\blender.exe      N/A      |
-|    0   N/A  N/A           37712    C+G   ...s\Python\Python312\python.exe      N/A      |
-|    0   N/A  N/A           38120    C+G   ...8bbwe\PhoneExperienceHost.exe      N/A      |
-|    0   N/A  N/A           44376    C+G   ...4__t4vj0pshhgkwm\Telegram.exe      N/A      |
-|    0   N/A  N/A           44796    C+G   ...4.5.9-windows-x64\blender.exe      N/A      |
-|    0   N/A  N/A           46496    C+G   C:\Windows\explorer.exe               N/A      |
-|    0   N/A  N/A           48560    C+G   ...cord\app-1.0.9274\Discord.exe      N/A      |
-|    0   N/A  N/A           48632    C+G   ...ub-player\Kino.pub Player.exe      N/A      |
-+-----------------------------------------------------------------------------------------+
-```
-<!-- /smi_before -->
-
-After:
-
-<!-- smi_after -->
-```text
-2026-12-24 21:12:23
-Thu Dec 24 21:12:23 2026       
-+-----------------------------------------------------------------------------------------+
-| NVIDIA-SMI 617.42                 KMD Version: 617.42        CUDA UMD Version: 13.4     |
-+-----------------------------------------+------------------------+----------------------+
-| GPU  Name                  Driver-Model | Bus-Id          Disp.A | Volatile Uncorr. ECC |
-| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
-|                                         |                        |               MIG M. |
-|=========================================+========================+======================|
-|   0  NVIDIA GeForce RTX 4090      WDDM  |   00000000:01:00.0  On |                  Off |
-| 30%   47C    P3             72W /  450W |    3372MiB /  24564MiB |     45%      Default |
-|                                         |                        |                  N/A |
-+-----------------------------------------+------------------------+----------------------+
-
-+-----------------------------------------------------------------------------------------+
-| Processes:                                                                              |
-|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
-|        ID   ID                                                               Usage      |
-|=========================================================================================|
-|    0   N/A  N/A            1272    C+G   ....0.4402.55\msedgewebview2.exe      N/A      |
-|    0   N/A  N/A            1516      C   ...mfy\python_embeded\python.exe      N/A      |
-|    0   N/A  N/A            2632    C+G   ...Chrome\Application\chrome.exe      N/A      |
-|    0   N/A  N/A            6860    C+G   ...indows\System32\ShellHost.exe      N/A      |
-|    0   N/A  N/A           11496    C+G   ...lpaper_engine\wallpaper64.exe      N/A      |
-|    0   N/A  N/A           11524    C+G   ...em32\ApplicationFrameHost.exe      N/A      |
-|    0   N/A  N/A           12688    C+G   C:\Windows\explorer.exe               N/A      |
-|    0   N/A  N/A           13032    C+G   ...2txyewy\CrossDeviceResume.exe      N/A      |
-|    0   N/A  N/A           13500    C+G   ...Chrome\Application\chrome.exe      N/A      |
-|    0   N/A  N/A           13836    C+G   ...-player\resources\mpv\mpv.exe      N/A      |
-|    0   N/A  N/A           14968    C+G   ..._cw5n1h2txyewy\SearchHost.exe      N/A      |
-|    0   N/A  N/A           14992    C+G   ...y\StartMenuExperienceHost.exe      N/A      |
-|    0   N/A  N/A           16508    C+G   ...xyewy\ShellExperienceHost.exe      N/A      |
-|    0   N/A  N/A           16700    C+G   ....0.4402.55\msedgewebview2.exe      N/A      |
-|    0   N/A  N/A           18428    C+G   ...SnippingTool\SnippingTool.exe      N/A      |
-|    0   N/A  N/A           18684    C+G   ...IA app\CEF\NVIDIA Overlay.exe      N/A      |
-|    0   N/A  N/A           18956    C+G   ...IA app\CEF\NVIDIA Overlay.exe      N/A      |
-|    0   N/A  N/A           21320    C+G   ...5n1h2txyewy\TextInputHost.exe      N/A      |
-|    0   N/A  N/A           29808    C+G   ....0.4402.78\msedgewebview2.exe      N/A      |
-|    0   N/A  N/A           37712    C+G   ...s\Python\Python312\python.exe      N/A      |
-|    0   N/A  N/A           38120    C+G   ...8bbwe\PhoneExperienceHost.exe      N/A      |
-|    0   N/A  N/A           44376    C+G   ...4__t4vj0pshhgkwm\Telegram.exe      N/A      |
-|    0   N/A  N/A           46496    C+G   C:\Windows\explorer.exe               N/A      |
-|    0   N/A  N/A           48560    C+G   ...cord\app-1.0.9274\Discord.exe      N/A      |
-|    0   N/A  N/A           48632    C+G   ...ub-player\Kino.pub Player.exe      N/A      |
-+-----------------------------------------------------------------------------------------+
-```
-<!-- /smi_after -->
+The card's own state (RTX 4090, driver 617.42, 24,564 MiB): the list of the programs that were open is left out.
 
 ## The race for speed
 

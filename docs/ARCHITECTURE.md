@@ -407,7 +407,7 @@ What happens for sample 3 of frame 40:
 
 A new voice take moves `tower.hit`, and all stones land later without a change in the scene.
 
-Which of the owner's five needs (`docs/BRIEF.md`) is served by what:
+Which of the owner's five needs (the brief) is served by what:
 
 1. **Scripted motion of up to 1 million pieces:** `Operator`, `arrival`, `Motion::landed`, pure functions of the tick.
 2. **Millions of points:** `PointRest`, `PointNow`, splats, sums in whole numbers.
@@ -429,11 +429,8 @@ All allow commercial use. What these libraries bring along is under MIT, Apache-
 
 Foreign code: the mixing step of the random numbers follows the finalizer of MurmurHash3 (aappleby/smhasher, public domain), noted in both files.
 
-### Before the repository becomes public
+### What a public repository may hold
 
-Only the owner decides this. Until then nothing of it is urgent, except the first line, which holds for every new text.
-
-- Documents, guide, code, tests and examples carry no names of films, studios or artists. New texts keep to this now.
-- `docs/BRIEF.md` quotes the owner and names examples: take it out or rewrite it. The history of the repository holds it too, so decide between a new start and a cleaned history.
-- Tests and examples that name a film or read private files on this computer: `rendom-clock` (`tests/clock_tests.rs`, `examples/castle_clock.rs`, a comment in `src/voice.rs`) and `rendom-check` (`examples/check_f3.rs`). Replace them by small data of our own.
-- Look through paths of this computer, reference pictures, fonts and the notices for foreign code.
+- Documents, guide, code, tests and examples carry no names of films, studios or artists, no private files and no lists of what runs on somebody's computer.
+- Films and projects live outside; tests read only `tests/fixtures`.
+- Whatever is taken from others stands above with its source and licence.

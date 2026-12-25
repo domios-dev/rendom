@@ -8,7 +8,7 @@ Lives outside the engine crates and takes any built `rendom.exe`.
 - Refuses to run any GPU work while `C:/Developer/art-engine-refs/film-renders.txt` exists (exit code 4).
 - Routes all timing turns through `py C:/Developer/art-engine-refs/card.py alone` in short (<60 s) turns and all non-timing renders through `card.py use`.
 - Captures `nvidia-smi` before and after every series.
-- Never writes into `C:/Developer/art-engine-refs/bench/film` or `C:/Developer/domios-promo/film/hogwarts/rendom/film`.
+- Never writes into `C:/Developer/art-engine-refs/bench/film` or the film of `--other-film` (`RENDOM_BENCH_FILM`).
 
 ## Commands
 
@@ -28,7 +28,7 @@ python -B tools/bench/bench.py repeatability run1/result.json run2/result.json
 # 4. Score a contestant build against baseline
 python -B tools/bench/bench.py measure --rendom path/to/rendom.exe --out-dir C:/Developer/art-engine-refs/bench/runs/r01 --label r01 --refs-dir C:/Developer/art-engine-refs/bench/refs --baseline C:/Developer/art-engine-refs/bench/runs/main_r1/result.json
 
-# 5. Adversarial break-test frames from read-only Hogwarts film + 200% worst-place crops
+# 5. Adversarial break-test frames from another film, which is only read + 200% worst-place crops
 python -B tools/bench/bench.py break-test --rendom path/to/rendom.exe --baseline-exe target/release/rendom.exe --baseline-dir C:/Developer/art-engine-refs/bench/adv-baseline --out-dir C:/Developer/art-engine-refs/bench/runs/r01_adv --label r01
 
 # 6. Format a Markdown table row for docs/measurements.md
