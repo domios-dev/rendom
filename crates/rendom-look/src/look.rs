@@ -424,12 +424,13 @@ pub struct MeshSkins {
     pub parts: BTreeMap<Name, Vec<Option<Name>>>,
 }
 
-/// Does anything in this scene look as the parts of its mesh say? Then the geometry has to tell which triangle was met.
+/// Does anything in this scene look as the parts of its mesh say, or may a function of the film ask what they say? Then the geometry has to tell which triangle was met.
 pub fn asks_for_skins(scene: &Scene) -> bool {
     let kind = |name: &Name| scene.looks.get(name).map(|look| look.kind.as_str());
     let asks = |o: &Object| {
         let parts = matches!(&o.build, rendom_scene::Build::Mesh { parts, .. } if !parts.is_empty());
-        parts || kind(&o.look) == Some(rendom_scene::OWN_COLOURS)
+        let mesh = matches!(&o.build, rendom_scene::Build::Mesh { .. });
+        parts || mesh && [Some(rendom_scene::OWN_COLOURS), Some("material.film")].contains(&kind(&o.look))
     };
     scene.objects.iter().chain(scene.model_objects()).any(asks)
 }

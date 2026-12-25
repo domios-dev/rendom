@@ -2,9 +2,10 @@
 
 use super::read::around;
 use crate::load::{Laid, wishes};
-use rendom_core::{Error, Strikes};
+use rendom_core::{Error, Failure, Strikes};
 use rendom_layout::{diff_layouts, object_world_box};
-use rendom_scene::WorldBox;
+use rendom_mesh::{Bytes, Mesh};
+use rendom_scene::{Build, WorldBox};
 use rendom_store::{CheckFailure, CheckSummary, FieldChange, HookOutcome, MovedEntry, SceneHook};
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
@@ -77,6 +78,7 @@ impl SceneHook for Check<'_> {
                 found.warnings = report.warnings;
                 found.warnings.retain(|e| !was.as_ref().is_some_and(|was| said(&was.warnings, e)));
                 found.warnings.extend(preset_override_warnings(before, after, changed));
+                found.warnings.extend(stretched(old.as_ref(), &new, self.path));
                 found.old = new.old.iter().map(|job| job.objects.clone()).collect();
                 if let Some(old) = &old {
                     (outcome.moved, found.on_screen) = moved(old, &new);
@@ -333,6 +335,46 @@ fn reached(before: &Value, after: &Value, new: &Laid) -> Vec<Value> {
         json!({"object": own.object, "keys": own.keys, "copies": copies(&own.object)})
     });
     parts.chain(own).collect()
+}
+
+/// Meshes that this change stretches: they no longer have the proportions of their file. The file is opened only for a
+/// mesh that is new or whose own proportions change here, so that no other command waits for it.
+fn stretched(old: Option<&Laid>, new: &Laid, path: &Path) -> Vec<Error> {
+    let same = |a: [f32; 3], b: [f32; 3]| {
+        let by = [0, 1, 2].map(|i| a[i] / b[i]);
+        let (low, high) = by.iter().fold((f32::MAX, 0.0), |(low, high), x| (x.min(low), x.max(high)));
+        high < 1.01 * low
+    };
+    let mut warnings = Vec::new();
+    for object in &new.solved.scene.objects {
+        let Build::Mesh { file, digest, .. } = &object.build else { continue };
+        let was = old.and_then(|old| old.solved.scene.objects.iter().find(|was| was.name == object.name));
+        if was.is_some_and(|was| {
+            matches!(&was.build, Build::Mesh { digest: own, .. } if own == digest) && same(was.size, object.size)
+        }) {
+            continue;
+        }
+        // a file that cannot be read is refused elsewhere, with its own reason
+        let folder = path.parent().unwrap_or(Path::new("."));
+        let Ok(mesh) = Bytes::read(&folder.join(file)).and_then(|bytes| Mesh::of(&bytes)) else { continue };
+        let own = mesh.size();
+        if own.iter().any(|side| *side <= 0.0) || same(object.size, own) {
+            continue;
+        }
+        let by = [0, 1, 2].map(|i| object.size[i] / own[i]);
+        // as high as it is now, for that is what most were given
+        let right = own.map(|side| (side * by[2] * 1e4).round() / 1e4);
+        warnings.push(Error::new(
+            Failure::Refused,
+            "mesh.stretched",
+            format!(
+                "\"{}\" is stretched: {:.2} times the width of its file, {:.2} times the depth, {:.2} times the height",
+                object.name, by[0], by[1], by[2]
+            ),
+            format!("leave it if that is meant; else rendom scene set {}.size {right:?}", object.name),
+        ));
+    }
+    warnings
 }
 
 /// When a command assigns a new `preset` on a look that already carries hand-written values, those

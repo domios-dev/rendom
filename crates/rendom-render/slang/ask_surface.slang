@@ -2,6 +2,7 @@
 import film;
 import hit;
 import film_field;
+#include "film_mesh.slang"
 #include "film_surface.slang"
 
 struct Params

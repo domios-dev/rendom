@@ -1423,6 +1423,17 @@ fn a_mesh_becomes_a_thing_of_the_scene() {
     let grown = |i: usize| rock["size"][i].as_f64().unwrap() / own[i].as_f64().unwrap();
     assert!((grown(0) - grown(2)).abs() < 1e-3 && (grown(1) - grown(2)).abs() < 1e-3, "{rock}");
     assert_eq!(rock["size"][2], 1.5);
+    // evenly larger is no news; along one side it is told, with the way back
+    let warned = |answer: &Value| {
+        let all = answer["data"]["check"]["warnings"].as_array().cloned().unwrap_or_default();
+        all.into_iter().find(|warning| warning["code"] == "mesh.stretched")
+    };
+    assert_eq!(warned(&answer), None);
+    assert_eq!(warned(&film.ok("scene scale rock 1.2 --by anna")), None);
+    let long = warned(&film.ok("scene scale rock 1.5 --axis x --by anna")).expect("it is stretched");
+    let back = long["next"].as_str().unwrap().split("rendom ").nth(1).unwrap().replace(", ", ",");
+    assert_eq!(warned(&film.ok("scene move rock 0.1 0 0 --by anna")), None, "said once");
+    assert_eq!(warned(&film.ok(&format!("{back} --by anna"))), None, "{back}");
     // it moves as a solid does
     film.ok("scene motion add rock arrival land=1.0 flight=0.6 from=[3,0,3] --by anna");
     film.ok("scene show rock");
