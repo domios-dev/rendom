@@ -378,6 +378,7 @@ mod tests {
                 casts: object.casts,
                 copies: false,
                 stored: None,
+                still: None,
             })
         });
         let groups: Vec<Group> = groups.collect();
