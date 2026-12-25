@@ -810,4 +810,21 @@ References: 1,024 samples (16-bit sRGB PNG + half-float linear EXR) of all four 
 | beat12_66s (1584f) | 1978.12 (1972.23..1980.64, 0.4%) | 1970.65 (0.38%) | air 41.0%, ask 37.9%, shadow 7.1%, trace 6.2% | 0.013653 | 0.013185 | 0.029630 | 0.032241 | (57.3%, 70.9%) rms=0.03490 |
 | **SUM** | **6142.57** | **6149.50 (0.11%)** | | | | | | |
 
+### What `auto` gets wrong for good
 
+One frame, 1080x1920: a stone tower before the moon, snow on dark roofs, windows mirrored in rippled water. Error against 1,024 samples of `exact`, rms of 255 in the finished picture. One frame only; the methods were not taken apart.
+
+| | whole | sky and moon | walls and roofs | water |
+|---|---|---|---|---|
+| `exact`, 32 samples | 3.91 | 2.13 | 4.25 | 5.38 |
+| `auto`, 32 samples | **3.45** | 2.23 | **3.77** | **4.51** |
+| `exact`, 128 samples | 1.92 | 1.04 | 2.07 | 2.66 |
+| `auto`, 128 samples | 2.84 | 2.06 | 3.59 | 3.25 |
+
+With 128 samples `auto` is worse, so part of its error does not go away. Where it sits, smoothed over 3 pixels:
+
+- **Streaks of windows in water:** up to 8.5 of 255 too bright beside a streak, the same with 32 and 128 samples. Enlarged three times one does not find it; at 32 samples `auto` looks nearer to the reference than `exact`.
+- **Small patches of snow on dark roofs:** 1.4, 1.9 and 2.8 of 255 too dark in red, green and blue (their mean colour is 25, 35, 51), so a little greyer, and their inner relief is flattened. This is the one place that one sees, enlarged three times and side by side. `soften` is the likely cause, not proven. All the same their error at 32 samples is 5.1 with `auto` and 8.3 with `exact`.
+- **Bright edges:** up to 10 of 255 at 128 samples, some of them right at 32. That is scatter: `focus` gives these places few samples.
+
+Averaged over 8 pixels the five worst places of the picture with 128 samples are off by 2.1 of 255 at most. So: `auto` for films, `exact` for references.
