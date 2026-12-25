@@ -210,7 +210,7 @@ fn a_longer_bake_keeps_its_beginning() {
     let done = stage.bake();
     assert_eq!((done.calculated, done.kept), (1, 2));
     let longer = stage.files();
-    let same = begin.iter().filter(|(name, _)| *name != "bake.json" && !name.ends_with(".world"));
+    let same = begin.iter().filter(|(name, _)| *name != "bake.json" && !name.ends_with(".world") && !name.ends_with(".rtab"));
     same.for_each(|(name, digest)| assert_eq!(longer.get(name), Some(digest), "{name}"));
 }
 
@@ -333,7 +333,7 @@ fn the_solver_still_gives_what_its_name_says() {
     stage.bake();
     let end = stage.places(&stage.open().unwrap(), 4 * STRETCH);
     let bytes = [bytes(&end.place), bytes(&end.turn)].concat();
-    assert_eq!((rendom_sim::SOLVER, Digest::of(&bytes).to_string().as_str()), ("rendom-sim 1, rapier 0.36.1", GOLD));
+    assert_eq!((rendom_sim::SOLVER, Digest::of(&bytes).to_string().as_str()), ("rendom-sim 2, rapier 0.36.1", GOLD));
 }
 
 fn bytes<const N: usize>(list: &[[f32; N]]) -> Vec<u8> {
@@ -341,3 +341,140 @@ fn bytes<const N: usize>(list: &[[f32; N]]) -> Vec<u8> {
 }
 
 const GOLD: &str = "2f4f3c11d622e529732e0a158ccb7bd667fd731d7e42e5a2210608c91724be7e";
+
+/// A tower of loose bricks, 16 around and 40 high, on flat ground, that breaks at 1 s.
+fn tower(mortar: f32, burst: f32, from: f32, seconds: f32) -> Value {
+    let (around, courses) = (16, 40);
+    let count = around * courses;
+    let angle = |i: usize| ((i % around) as f32 + 0.5 * (i / around % 2) as f32) * std::f32::consts::TAU / around as f32;
+    let place = |i: usize| [2.0 * angle(i).cos(), 2.0 * angle(i).sin(), 0.15 + 0.3 * (i / around) as f32];
+    let turn = |i: usize| [0.0, 0.0, (0.5 * angle(i)).sin(), (0.5 * angle(i)).cos()];
+    let mut film = film(1);
+    film["film"] = json!({});
+    film["objects"][0]["build"] = json!({"kind": "plane"});
+    (film["objects"][0]["size"], film["objects"][0]["at"]) = (json!([40, 40, 0.2]), json!([0, 0, -0.1]));
+    film["objects"][1]["at"] = json!([0, 0, 0]);
+    film["objects"][1]["build"] = json!({"kind": "pieces", "table": {
+        "id": {"u32": (1..=count).collect::<Vec<_>>()},
+        "rest_place": {"vec3": (0..count).map(place).collect::<Vec<_>>()},
+        "rest_turn": {"turn": (0..count).map(turn).collect::<Vec<_>>()},
+        "full_size": {"vec3": vec![[0.4, 0.68, 0.299]; count]}},
+        "operators": [{"name": "crash", "operator": "simulate",
+            "set": {"at": "break", "seconds": seconds, "mortar": mortar, "burst": burst, "from": from}}]});
+    film
+}
+
+/// How far the pieces have come from their places at rest, on the mean and at most.
+fn moved(stage: &Stage, seconds: f64) -> (Vec3, f32) {
+    let baked = stage.open().unwrap();
+    let (first, last) = (stage.places(&baked, 0), stage.places(&baked, Tick::from_seconds(seconds).0));
+    let ways: Vec<Vec3> = first.place.iter().zip(&last.place).map(|(a, b)| sub(*b, *a)).collect();
+    let mean = std::array::from_fn(|i| ways.iter().map(|way| way[i]).sum::<f32>() / ways.len() as f32);
+    (mean, ways.iter().map(|way| far(*way, [0.0; 3])).fold(0.0, f32::max))
+}
+
+#[test]
+fn a_tower_in_mortar_stands_untouched_and_falls_to_the_side_of_the_blow() {
+    let stage = Stage::new(tower(0.7, 0.0, 0.0, 2.0));
+    stage.bake();
+    let (_, most) = moved(&stage, 2.0);
+    assert!(most < 0.01, "nobody touched it, and a stone moved {most} m");
+    // the height of the blown one shows that it is down, its mean way to which side
+    for (from, side) in [(0.0_f32, [1.0, 0.0]), (90.0, [0.0, 1.0]), (180.0, [-1.0, 0.0]), (270.0, [0.0, -1.0])] {
+        let stage = Stage::new(tower(0.4, 20.0, from, 4.0));
+        stage.bake();
+        let (mean, _) = moved(&stage, 4.0);
+        let along = mean[0] * side[0] + mean[1] * side[1];
+        let across = (mean[0] * side[1] - mean[1] * side[0]).abs();
+        println!("from {from}: {along:.2} m to its side, {across:.2} m across, {:.2} m down", -mean[2]);
+        assert!(mean[2] < -3.0 && along > 0.5 && across < along, "from {from}: {mean:?}");
+    }
+}
+
+/// Two stones that lay on or beside each other and still do, to a millimetre.
+fn pairs_that_hold(stage: &Stage, seconds: f64) -> usize {
+    let baked = stage.open().unwrap();
+    let (first, last) = (stage.places(&baked, 0), stage.places(&baked, Tick::from_seconds(seconds).0));
+    let count = first.place.len();
+    let pairs = (0..count).flat_map(|a| (a + 1..count).map(move |b| (a, b)));
+    let near = pairs.filter(|(a, b)| far(first.place[*a], first.place[*b]) < 0.9);
+    near.filter(|(a, b)| (far(first.place[*a], first.place[*b]) - far(last.place[*a], last.place[*b])).abs() < 0.001).count()
+}
+
+#[test]
+fn the_harder_the_mortar_the_more_stones_stay_together() {
+    let held = [0.0, 0.5, 1.0].map(|mortar| {
+        let stage = Stage::new(tower(mortar, 14.0, 0.0, 4.0));
+        stage.bake();
+        pairs_that_hold(&stage, 4.0)
+    });
+    println!("pairs that hold with mortar 0, 0.5, 1: {held:?}");
+    assert!(3 * held[0] < held[1] && held[1] < held[2], "{held:?}");
+}
+
+/// The lumps, what their bonds feel and which are broken are part of what a bake goes on from.
+#[test]
+fn a_tower_in_mortar_gives_the_same_files_twice_and_when_it_was_interrupted() {
+    let [whole, broken] = [0, 1].map(|_| Stage::new(tower(0.6, 14.0, 0.0, 3.0)));
+    whole.bake();
+    broken.bake();
+    assert_eq!(whole.files(), broken.files());
+    // as if it had been stopped in its third second
+    std::fs::remove_file(broken.home().join("bake.json")).unwrap();
+    let mut short = Stage::new(tower(0.6, 14.0, 0.0, 2.0));
+    short.bake();
+    std::fs::remove_file(short.home().join("bake.json")).unwrap();
+    short.film = whole.film.clone();
+    let done = short.bake();
+    assert_eq!((done.calculated, done.kept), (1, 2));
+    assert_eq!(whole.files(), short.files());
+}
+
+#[test]
+fn a_hit_stands_in_the_table_with_its_time_place_speed_and_strength() {
+    let mut film = tower(0.0, 0.0, 0.0, 2.0);
+    // one brick, 2 m above the ground
+    film["objects"][1]["build"]["table"] = json!({"id": {"u32": [7]}, "rest_place": {"vec3": [[1.0, 2.0, 2.15]]},
+        "full_size": {"vec3": [[0.5, 0.4, 0.3]]}});
+    let stage = Stage::new(film);
+    let done = stage.bake();
+    let hits = &done.hits[0];
+    let table = rendom_scene::TableFile::read_file(stage.home().join(&hits.file)).unwrap().columns;
+    let first = (table.i32s("tick").unwrap()[0], table.f32s("speed").unwrap()[0], table.f32s("strength").unwrap()[0]);
+    let (time, speed) = ((2.0_f32 * 2.0 / 9.81).sqrt(), (2.0_f32 * 2.0 * 9.81).sqrt());
+    assert!((first.0 as f32 / 48_000.0 - time).abs() < 0.03, "{first:?} for {time} s");
+    assert!((first.1 - speed).abs() < 0.2, "{first:?} for {speed} m/s");
+    // 120 kg stopped, and thrown back a little
+    assert!(first.2 > 0.5 * 120.0 * speed && first.2 < 1.3 * 120.0 * speed, "{first:?}");
+    assert_eq!(table.u32s("stone").unwrap()[0], 7);
+    assert!(far(table.vec3s("place").unwrap()[0], [1.0, 2.0, 0.0]) < 0.4);
+    assert_eq!(table.i32s("tick").unwrap().len(), hits.rows);
+}
+
+#[test]
+fn an_operator_that_only_writes_heat_may_stand_beside_a_simulation() {
+    let with = |reads: Value, writes: Value| {
+        let mut film = tower(0.0, 0.0, 0.0, 1.0);
+        film["film"] = json!({"operators": [{"name": "cool", "about": "cools", "file": "cool.slang",
+            "reads": reads, "writes": writes, "parameters": {"at": "time"}}]});
+        film["objects"][1]["build"]["operators"] = json!([
+            {"name": "rest", "operator": "stop", "set": {"at": 0}},
+            {"name": "cooling", "operator": "cool", "inputs": ["rest"], "set": {"at": 0}},
+            {"name": "crash", "operator": "simulate", "inputs": ["cooling"], "set": {"at": "break", "seconds": 1}}]);
+        Stage::new(film)
+    };
+    let mut ask = |_| Ok(Box::new(Hill) as Box<dyn Distances>);
+    let mut code = |stage: &Stage| {
+        let done = bake(&stage.scene(), &time(AT), stage.folder.path(), None, &mut ask, &mut |_| {});
+        done.map(|_| ()).map_err(|error| error.code)
+    };
+    let heat = json!([{"name": "heat", "kind": "f32"}]);
+    let mut stage = with(json!([]), heat.clone());
+    assert_eq!(code(&stage), Ok(()));
+    // how it cools changes nothing of where the stones are
+    stage.set("/objects/1/build/operators/1/set/at", json!(0.5));
+    assert!(stage.bake().up_to_date && stage.open().is_ok());
+    let place = json!([{"name": "place", "kind": "vec3"}]);
+    assert_eq!(code(&with(place.clone(), heat)), Err("bake.value_reads_place".into()));
+    assert_eq!(code(&with(json!([]), place)), Err("bake.film_operator".into()));
+}
