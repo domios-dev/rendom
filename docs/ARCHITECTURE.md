@@ -29,6 +29,7 @@ rendom-layout: rendom-core rendom-scene
 rendom-sheet: rendom-core rendom-image rendom-output
 rendom-parts: rendom-core rendom-files rendom-scene rendom-layout
 rendom-letters: rendom-core rendom-files rendom-image
+rendom-mesh: rendom-core
 rendom-geometry: rendom-core rendom-gpu rendom-shader rendom-graph rendom-shading rendom-kit
 rendom-look: rendom-core rendom-scene rendom-gpu rendom-shader rendom-graph rendom-shading
 rendom-dust: rendom-core rendom-gpu rendom-shader rendom-graph
@@ -54,6 +55,7 @@ rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-sim rendo
 | `kit` | whole shapes by name: distance functions on the card with plain versions, and their values | looks, how a ray meets them (`geometry`) | `Shape`, `shapes` | `shape.` `knob.` |
 | `parts` * | parts, repeats, tables that know when they are old; unfolds them into plain objects | the solver | functions | `part.` `table.` |
 | `letters` * | font and text to distance layer, paths and points; how a layer is read; are words cut off or too weak | how a ray meets them | functions | `letters.` |
+| `mesh` | triangles from glTF files: places, normals, uv, parts, colours, pictures, in our axes; what of a file is not drawn | how a ray meets them (`geometry`), which look a part has | `Mesh`, `Bytes`, `digest` | `mesh.` |
 | `store` | revisions, undo, dry run, variants on plain JSON | what the JSON means | `SceneStore` | `scene.` `store.` `variant.` |
 | `sheet` | contact sheets, scale sheet, comparison, `clip.json` | drawing the frames | functions | `sheet.` `compare.` |
 | `cli` | words to calls, answers to JSON | any calculation | program `rendom` | `cli.` |
@@ -356,6 +358,7 @@ guide: crates/rendom-cli/src/main.rs crates/rendom-cli/src/table.rs crates/rendo
 kit: crates/rendom-kit/**
 parts: crates/rendom-parts/**
 letters: crates/rendom-letters/**
+mesh: crates/rendom-mesh/**
 ```
 
 | Worker | Test command | Start from |
@@ -373,6 +376,7 @@ letters: crates/rendom-letters/**
 | kit | `cargo test -p rendom-kit` | `film.slang`, the field in `tests/fixtures/tower/shaders/`, own film with a distance file |
 | parts | `cargo test -p rendom-parts` | `docs/AGENT_WORKFLOW.md` section 3, `rendom-layout`, the tables of the tower; its one key for the ring lies in `rendom-layout` |
 | letters | `cargo test -p rendom-letters` | `film.slang`, `Table` |
+| mesh | `cargo test -p rendom-mesh` | `crates/rendom-mesh/src/lib.rs`, the small files its tests write |
 
 - The **fixture** `tests/fixtures/first/` is shared and read only: `scene.json`, `time.json`, `field.slang`, `grey_stone.slang`. A plane, a ball as field, a resting and a flying box, a wall of four pieces, a cut.
 - `Scene`, `state_at` and the operator types are contracts, too. Their owner may add to them, but tells Lovelace before changing what is there.
@@ -440,8 +444,8 @@ Which of the owner's five needs (the brief) is served by what:
 
 All allow commercial use. What these libraries bring along is under MIT, Apache-2.0, BSD, ISC, Zlib, 0BSD, Unlicense or Unicode-3.0 (`cargo tree --workspace --format "{p} {l}"`).
 
-- MIT or Apache-2.0: serde, serde_json, sha2, ash, cc, half, thiserror, png, crossbeam-channel, tempfile
-- Zlib, Apache-2.0 or MIT: bytemuck, fontdue
+- MIT or Apache-2.0: serde, serde_json, sha2, ash, cc, half, thiserror, png, crossbeam-channel, tempfile, gltf
+- Zlib, Apache-2.0 or MIT: bytemuck, fontdue, zune-jpeg
 - BSD-3-Clause: exr
 - The licence of the DejaVu fonts, beside them in `rendom-sheet/assets/fonts`
 - Apache-2.0: rapier3d and parry3d (the physics of `rendom bake`, linked as libraries; whoever only draws does not call them)
