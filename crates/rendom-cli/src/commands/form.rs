@@ -22,7 +22,7 @@ use std::time::Instant;
 type Answer = Result<(Value, Vec<String>), Error>;
 
 /// The way of baking. Another number makes every file on disk out of date.
-const WAY: u32 = 2;
+const WAY: u32 = 3;
 
 pub const COMMANDS: &[Command] = &[Command {
     path: &["bake", "form"],
@@ -521,9 +521,12 @@ fn answer(words: &Words) -> Answer {
         ("size", json!(near(size))),
         ("at", json!(near(at))),
         ("box", json!([sub(whole[0], middle), sub(whole[1], middle)])),
-        ("ticks", json!(ticks.iter().map(|tick| tick.0).collect::<Vec<_>>())),
     ] {
         extras.insert(key.into(), value);
+    }
+    // a form baked once stands at all times
+    if ticks.len() > 1 {
+        extras.insert("ticks".into(), json!(ticks.iter().map(|tick| tick.0).collect::<Vec<_>>()));
     }
     let bytes = write_glb(name, &meshes, &extras);
     write(&out, &bytes)?;
@@ -591,7 +594,11 @@ fn digest_of(path: &Path) -> Result<String, Error> {
 /// The `build` of an object that is made of this file.
 fn build_of(path: &Path, folder: &Path) -> Result<Value, Error> {
     let file = path.strip_prefix(folder).unwrap_or(path);
-    Ok(json!({"kind": "mesh", "file": shown(file), "digest": digest_of(path)?}))
+    let mut build = json!({"kind": "mesh", "file": shown(file), "digest": digest_of(path)?});
+    if let Some(ticks) = extras_of(path).and_then(|own| own.get("ticks").cloned()) {
+        build["ticks"] = ticks;
+    }
+    Ok(build)
 }
 
 /// What an earlier bake wrote about itself.
