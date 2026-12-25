@@ -1,6 +1,6 @@
 //! What is calculated once and kept: the light of everything that rests.
 //!
-//! In a shot whose camera stands still each sample sends the same rays in every frame ([`Look::repeats`]). So the
+//! While the camera stands still each sample sends the same rays in every frame ([`Look::repeats`]). So the
 //! light of a path that has met nothing but resting things is the same number, and it is kept on the card: 16 bytes
 //! for each pixel of a sample. The fog before the first thing, and water with all that is seen in it, are drawn anew.
 //!
@@ -134,7 +134,7 @@ impl Keeper {
         } else if ticks.len() < 2 {
             "one sample alone is always calculated"
         } else if !states.iter().all(|state| look.repeats(state)) {
-            "the camera moves in this shot, a shader of the film asks for the time, or `still` of the finish is 0"
+            "the camera moves, a shader of the film asks for the time, or `still` of the finish is 0"
         } else {
             match pieces(&world.groups, &self.rest, &film.time.strikes, ticks)? {
                 None => "pieces move",
@@ -332,10 +332,16 @@ mod tests {
         let scene = Scene::read("scene.json", &film.to_string()).unwrap();
         let time = json!({"rate": [24, 1], "end": 240000, "strikes": {"hit": 48000}});
         let time = FilmTime::read("time.json", &time.to_string()).unwrap();
-        let open = time.rate.frame_to_tick(frame);
-        let ticks: Vec<Tick> = (0..quality.samples)
-            .map(|sample| sample_tick(open, Tick(1000), sample))
-            .collect();
+        keys_of(&scene, &time, quality, shader, &[frame])[0]
+    }
+
+    fn keys_of(
+        scene: &Scene,
+        time: &FilmTime,
+        quality: &Quality,
+        shader: &[u8],
+        frames: &[i64],
+    ) -> Vec<Option<Digest>> {
         let groups = scene.objects.iter().filter_map(|object| {
             let (table, graph) = object.pieces()?;
             Some(Group {
@@ -350,19 +356,65 @@ mod tests {
             .iter()
             .map(|g| g.table.pieces(g.object).unwrap())
             .collect();
-        let pieces = pieces(&groups, &rest, &time.strikes, &ticks).unwrap()?;
         let inputs = FrameInputs {
             frame: 0,
-            scene: &scene,
-            time: &time,
+            scene,
+            time,
             shaders: &[("a.slang".into(), Digest::of(shader))],
             quality,
             caches: &[],
             engine: ENGINE,
             tracing: "",
         };
-        let state = state_at(&scene, &time.strikes, ticks[1]).unwrap();
-        Some(key(&inputs.film().frame(0), 1, &state, &pieces, None))
+        let film = inputs.film().frame(0);
+        let of = |frame: &i64| {
+            let open = time.rate.frame_to_tick(*frame);
+            let ticks: Vec<Tick> = (0..quality.samples)
+                .map(|sample| sample_tick(open, Tick(1000), sample))
+                .collect();
+            let pieces = pieces(&groups, &rest, &time.strikes, &ticks).unwrap()?;
+            let state = state_at(scene, &time.strikes, ticks[1]).unwrap();
+            Some(key(&film, 1, &state, &pieces, None))
+        };
+        frames.iter().map(of).collect()
+    }
+
+    /// How many frames of a film find what the frame before them has kept. The variable `FILM` names its folder.
+    #[test]
+    #[ignore = "asks for a film"]
+    fn count_the_frames_that_remember() {
+        let folder = std::path::PathBuf::from(std::env::var("FILM").unwrap());
+        let time = std::fs::read_to_string(folder.join("time.json")).unwrap();
+        let time = FilmTime::read("time.json", &time).unwrap();
+        let quality = Quality::named(Quality::DEFAULT).unwrap();
+        let files = std::fs::read_dir(&folder).unwrap();
+        let files = files.map(|file| file.unwrap().path());
+        let mut files: Vec<_> = files
+            .filter(|file| file.to_string_lossy().ends_with(".scene.json"))
+            .collect();
+        files.sort();
+        let (mut all, mut same) = (0, 0);
+        for file in files {
+            let scene = Scene::load_file(&file).unwrap();
+            for shot in &scene.shots {
+                let at = |when: &rendom_core::When| when.resolve(&time.strikes).unwrap();
+                let inside = |f: &i64| time.rate.frame_to_tick(*f) < at(&shot.to);
+                let first = (0..).find(|f| time.rate.frame_to_tick(*f) >= at(&shot.from));
+                let frames: Vec<i64> = (first.unwrap()..).take_while(inside).collect();
+                let keys = keys_of(&scene, &time, &quality, b"", &frames);
+                let found = |i: &usize| keys[*i].is_some() && keys[*i] == keys[*i - 1];
+                let found: Vec<i64> = (1..keys.len()).filter(found).map(|i| frames[i]).collect();
+                let name = file.file_name().unwrap().to_string_lossy();
+                println!(
+                    "{name} {}: {} of {}, {found:?}",
+                    shot.name,
+                    found.len(),
+                    frames.len()
+                );
+                (all, same) = (all + frames.len(), same + found.len());
+            }
+        }
+        println!("{same} of {all}");
     }
 
     #[test]

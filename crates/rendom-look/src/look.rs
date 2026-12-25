@@ -10,7 +10,7 @@ use rendom_core::{
 };
 use rendom_gpu::{Format, ImageDesc, Kernel};
 use rendom_graph::{BufferId, Graph, Id, PassBuilder};
-use rendom_scene::{FrameState, Look as SceneLook, Object, Scene};
+use rendom_scene::{CameraKey, Ease, FrameState, Look as SceneLook, Object, Scene};
 use rendom_shader::ShaderSource;
 use rendom_shading::params;
 use std::collections::BTreeMap;
@@ -649,19 +649,27 @@ impl<'a> Look<'a> {
         })
     }
 
-    /// Does the light of resting things repeat from frame to frame in this shot? It does when the camera stands still
-    /// in the whole shot and no shader of the film asks for the time. Then the noise on such things stands still as
-    /// well; it follows from the shot alone, so a frame drawn by itself has the same. The value `still` of the finish
-    /// turns it off.
+    /// Does the light of resting things repeat from frame to frame at this moment? It does while the camera rests, that
+    /// is between two equal keys, after a key that holds, and outside the first and last key, when no shader of the film
+    /// asks for the time. Then the noise on such things stands still as well. It follows from the keys and the moment
+    /// alone, so a frame drawn by itself has the same. The value `still` of the finish turns it off.
     pub fn repeats(&self, state: &FrameState) -> bool {
         let wanted = self.finish_values(state).is_ok_and(|v| v.1.still >= 0.5);
-        if !wanted {
+        if !wanted || !self.timeless {
             return false;
         }
         let shot = self.film.scene.shots.iter().find(|s| s.name == state.shot);
-        let still =
-            |keys: &[rendom_scene::CameraKey]| keys.iter().all(|key| key.camera == keys[0].camera);
-        self.timeless && shot.is_some_and(|shot| still(&shot.camera))
+        let Some(shot) = shot else { return false };
+        let begun = |key: &CameraKey| {
+            let at = key.at.resolve(self.film.strikes);
+            at.is_ok_and(|at| at <= state.tick)
+        };
+        let next = shot.camera.partition_point(begun);
+        let (Some(from), Some(to)) = (next.checked_sub(1), shot.camera.get(next)) else {
+            return true;
+        };
+        let from = &shot.camera[from];
+        from.ease == Ease::Hold || from.camera == to.camera
     }
 
     /// Takes over a changed scene. When `compile` keeps its kernels, other values cost next to nothing.

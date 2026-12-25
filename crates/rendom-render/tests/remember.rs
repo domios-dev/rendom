@@ -162,8 +162,40 @@ fn a_moving_camera_and_a_last_pass_keep_nothing() {
         .as_array_mut()
         .unwrap()
         .push(late);
-    // it stands still at its end, but the shot is not a still one
-    assert_eq!(draw(&scene, &time, u32::MAX, &[46, 47, 46])[2].2, 0);
+    // the camera moves up to 1.9 s, which is frame 45.6
+    let with = draw(&scene, &time, u32::MAX, &[44, 45, 44, 45]);
+    assert!(with.iter().all(|frame| frame.2 == 0));
+}
+
+/// The camera rests, goes on and rests again: each rest has a memory, also the second one, the way between has none,
+/// and no frame differs from the same one drawn without a memory, in order or backwards.
+#[test]
+fn each_rest_of_a_camera_is_remembered() {
+    let (mut scene, time) = film();
+    let camera = scene["shots"][0]["camera"].as_array_mut().unwrap();
+    let first = camera[0].clone();
+    for (at, x) in [(1.2, 0.0), (1.4, 0.5)] {
+        let mut key = first.clone();
+        (key["at"], key["pos"]) = (json!(at), json!([x, -9, 1.6]));
+        camera.push(key);
+    }
+    let frames: Vec<u32> = (26..36).collect();
+    let back: Vec<u32> = frames.iter().rev().copied().collect();
+    let plain = draw(&scene, &time, 0, &frames);
+    let with = draw(&scene, &time, u32::MAX, &frames);
+    let read: Vec<bool> = with.iter().map(|frame| frame.2 > 0).collect();
+    // the camera goes from frame 28.8 to 33.6; the shutter is open for half a frame; the first of a rest calculates
+    let rests: Vec<bool> = frames.iter().map(|f| [27, 28, 35].contains(f)).collect();
+    assert_eq!(read, rests);
+    let turned = draw(&scene, &time, u32::MAX, &back);
+    for (i, plain) in plain.iter().enumerate() {
+        assert!(plain.1 == with[i].1, "frame {}", plain.0);
+        assert!(
+            plain.1 == turned[frames.len() - 1 - i].1,
+            "frame {} backwards",
+            plain.0
+        );
+    }
 }
 
 /// `still` 0: nothing is kept, and the noise on resting stones changes with the frame. Without water, fog and film
