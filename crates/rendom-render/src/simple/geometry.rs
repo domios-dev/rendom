@@ -490,4 +490,47 @@ mod tests {
         assert!(error.message.contains("no image"), "{error:?}");
         std::fs::remove_dir_all(folder).unwrap();
     }
+
+    /// A shape finds at uv the distances that the words have there, and uv from 0 to 1 is their ink.
+    #[test]
+    fn a_layer_of_words_shows_their_ink() {
+        use rendom_letters::{BuiltinFont, LetteringSettings, LoadedFont, TextSpec, build_distance_layer, set_text};
+        let mut settings = LetteringSettings::default();
+        settings.fine.resolution = 80.0;
+        let font = LoadedFont::builtin(BuiltinFont::Plain);
+        let spec = TextSpec::new("Oak", 0.3).with_settings(settings);
+        let words = build_distance_layer(&set_text(&font, &spec).unwrap()).unwrap();
+        let folder = std::env::temp_dir().join(format!("rendom_words_{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let saved = words.save_in(&folder, "oak").unwrap();
+        let layer = |digest| LayerFile {
+            file: "layers/oak.rdl".into(),
+            digest,
+        };
+        let sheet = read_sheet(&saved.path, &layer(saved.digest)).unwrap();
+        let [left, low, right, top] = words.ink_bounds;
+        assert_eq!(sheet.count, [words.width, words.height]);
+        assert_eq!(sheet.wide, right - left);
+        // as `Numbers::at` of rendom/kit/numbers.slang reads it
+        let at = |u: f32, v: f32| {
+            let [across, down] = sheet.count.map(|count| count as f32);
+            let part = sheet.part;
+            let x = (part[0] + u * (part[2] - part[0])) * across - 0.5;
+            let y = (1.0 - part[1] - v * (part[3] - part[1])) * down - 0.5;
+            let cell = |x: f32, y: f32| sheet.cells[(y * across + x) as usize][3];
+            let (a, b) = (x.floor(), y.floor());
+            let row = |y| cell(a, y) + (cell(a + 1.0, y) - cell(a, y)) * (x - a);
+            row(b) + (row(b + 1.0) - row(b)) * (y - b)
+        };
+        let mut inside = 0;
+        for n in 0..400 {
+            let [u, v] = [(n % 20) as f32 / 19.0, (n / 20) as f32 / 19.0];
+            let truth = words.sample_true(left + u * (right - left), low + v * (top - low));
+            assert!((at(u, v) - truth).abs() < 1e-5, "({u}, {v}): {} m, not {truth}", at(u, v));
+            inside += usize::from(truth < 0.0);
+        }
+        assert!((40..360).contains(&inside), "{inside} of 400 places in the words");
+        assert!(read_sheet(&saved.path, &layer(Digest::of(b"another"))).is_err());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 }
