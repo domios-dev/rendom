@@ -509,7 +509,7 @@ param_block! {
     Water {
         colour:         colour "linear", 0.0 to 1.0, [[0.0010, 0.0018, 0.0028]], "what little comes back out of the depth";
         mirror:        number "share", 0.0 to 0.2, [0.02], "how much it mirrors, seen from straight above";
-        dark:          number "share", 0.0 to 0.95, [0.0], "how much darker a reflection is than the thing it shows: 0 as real water, 0.5 black mirror";
+        dark:          number "share", 0.0 to 0.6, [0.0], "how much darker a reflection is than the thing it shows: 0 as real water, 0.5 black mirror";
         roughness:     number "share", 0.03 to 1.0, [0.035], "roughness between the ripples";
         ripple_size:   number "m", 0.005 to 50.0, [0.16], "length of the longest ripples";
         ripple_height: number "m", 0.0 to 0.05, [0.00055], "height of the ripples";

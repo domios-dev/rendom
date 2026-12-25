@@ -275,6 +275,7 @@ float3 path_light(float3 from, float3 dir, inout Dice dice)
         Skin s = surface_at(h, v, bounce == 0 ? path : path * 4.0, plain);
         // what is seen only in a dull surface may be dull itself: no sparks from light that went through a mirror
         s.roughness = max(s.roughness, 0.6 * soft);
+        if (objects[h.object].material == 3) carry *= 1.0 - look[0].water.dark;
         light += carry * s.glow;
         float3 at = from + dir * h.t + plain * max(0.0004, 0.6 * path * frame.spread);
         if (frame.white == 0) for (uint i = 0; i < 2; i++)

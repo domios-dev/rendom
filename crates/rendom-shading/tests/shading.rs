@@ -663,6 +663,8 @@ fn every_value_changes_the_picture_and_none_needs_a_compile() {
                 base.set(&format!("{g}.{name}"), v).unwrap();
             }
         }
+        // a window flares while it lights up, so the panes are caught half way
+        base.set("pane.lit", 0.5).unwrap();
         // the rock is made for a cliff; its sizes are brought down to the small block
         for name in ["wear_size", "chip_size", "chip_depth", "bevel"] {
             let v = base.get(&format!("slate.{name}")).unwrap();

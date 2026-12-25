@@ -33,8 +33,8 @@ float3 leaves(Hit h, Shown s, Skin k, float3 view, float lit, float3 way, uint i
 #endif
 }
 
-// Smooth things show a far light as bright as `glint` says; on rough ones it is only a sheen, and stays.
-float mirror_shows(Far l, float roughness) { return lerp(l.glint, 1.0, smoothstep(0.25, 0.45, roughness)); }
+// Smooth things show a far light as bright as `glint` says, by its fourth power so that equal steps look equal; on rough ones it is only a sheen, and stays.
+float mirror_shows(Far l, float roughness) { return lerp(l.glint * l.glint * l.glint * l.glint, 1.0, smoothstep(0.25, 0.45, roughness)); }
 
 // How much of the mirrored light of a lamp is counted from here; the rest is seen by the next ray.
 float from_here(float roughness) { return smoothstep(0.25, 0.45, roughness); }
