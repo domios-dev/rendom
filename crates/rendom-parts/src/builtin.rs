@@ -57,7 +57,9 @@ pub const BUILTINS: [Builtin; 4] = [
 ];
 
 /// Raised when a table comes out differently, so that old ones count as old.
-const EDITION: &str = "1";
+fn edition(name: &str) -> u32 {
+    if name == "window_frame" { 2 } else { 1 }
+}
 /// What the maker of such a table is called where a script has its path.
 const MARK: &str = "builtin:";
 /// More pieces than this are a mistake in the knobs.
@@ -161,7 +163,7 @@ pub(crate) fn asked(name: &str, with: &Map<String, Value>) -> Result<Asked, Erro
     let builtin = Builtin::named(name)?;
     let settings = builtin.settings(with)?;
     let settings = settings.into_iter().map(|(name, value)| (name, number(value))).collect();
-    let code = Digest::of(format!("{name} {EDITION}").as_bytes());
+    let code = Digest::of(format!("{name} {}", edition(name)).as_bytes());
     Ok((format!("{MARK}{name}"), code, settings))
 }
 
@@ -490,8 +492,10 @@ fn frame(given: &Given) -> (Vec<Piece>, Vec<Shape>) {
     for side in [-1.0, 1.0] {
         for row in 0..rows as usize {
             let low = foot + sill + row as f64 * high;
+            // the lowest one stands on the sill, which falls towards the front
+            let falls = if row == 0 && sill > 0.0 { splay } else { 0.0 };
             let planes = vec![[side, 0.0, 0.0, 0.5 * w], open(-side, 0.0, -half),
-                [0.0, 0.0, -1.0, -low - 0.5 * gap], [0.0, 0.0, 1.0, low + high - 0.5 * gap]];
+                [0.0, falls / d, -1.0, 0.5 * falls - low - 0.5 * gap], [0.0, 0.0, 1.0, low + high - 0.5 * gap]];
             stone("jamb", planes, [side * (half + 0.5 * jamb), low + 0.5 * high], 0.0);
         }
         // the middle of this side of the arch
@@ -653,6 +657,9 @@ mod tests {
                 (0..pieces.len()).filter(inside).count()
             };
             let (mut stone, mut all) = (0, 0);
+            // in front, up to where the sill ends behind: there it falls, and the sides must come down to it
+            let (mut foot, mut all_foot) = (0, 0);
+            let sill = with.iter().find(|(k, _)| *k == "sill").map_or(0.18, |(_, v)| *v);
             let jamb = with.iter().find(|(k, _)| *k == "jamb").map_or(0.25, |(_, v)| *v);
             for i in 0..4000u32 {
                 let p = [0, 1, 2].map(|axis| (f64::from(unit(of_element(i, axis))) - 0.5) * size[axis as usize]);
@@ -663,10 +670,17 @@ mod tests {
                     all += 1;
                     stone += count;
                 }
+                if p[0].abs() > 0.5 * w - 0.6 * jamb && p[1] < -0.2 * d {
+                    let low = p.map(|x| x as f32);
+                    let low = [low[0], low[1], (-0.5 * h + sill * f64::from(unit(of_element(i, 3)))) as f32];
+                    all_foot += 1;
+                    foot += holds(low);
+                }
                 let opening = p[0].abs() < 0.5 * w - jamb - 0.01 && p[2] > -0.5 * h + 0.2 && p[2] < 0.0;
                 assert!(!opening || count == 0, "{p:?} stands in the window");
             }
             assert!(f64::from(stone as u32) > 0.9 * f64::from(all), "{stone} of {all}");
+            assert!(sill == 0.0 || foot as f64 > 0.9 * f64::from(all_foot), "{foot} of {all_foot} above the sill");
             for (rest, n) in pieces.iter().zip(of) {
                 let shape = &shapes[*n as usize - 1];
                 for corner in &bodies[*n as usize - 1].corners {

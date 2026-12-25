@@ -185,23 +185,24 @@ def make_slates():
 
 
 def make_mortar(reason):
-    """What lies in the joints of the window: the same frame once more, behind the faces of its stones by the width of
-    their bevels, and with joints at other heights. Without it one looks through the open joints at the lit pane."""
+    """What lies in the joints of the window: the same frame once more, without gaps, each stone behind the faces of the
+    true one by the width of a bevel. Without it one looks through the open joints at the lit pane."""
     w, back = WINDOW, 0.018
-    jamb, half = w["jamb"] - 2 * back, w["w"] / 2 - w["jamb"] + back
-    old_half = half - back
-    outer = 2 * old_half * w["point"] + w["jamb"]
-    spring = w["z"] + w["h"] - math.sqrt(outer ** 2 - (2 * old_half * w["point"] - old_half) ** 2)
+    half, jamb = w["w"] / 2 - w["jamb"], w["jamb"]
     radius = 2 * half * w["point"]
-    top = math.sqrt((radius + jamb) ** 2 - (radius - half) ** 2)
-    foot = w["z"] + 0.1
-    high = spring + top - foot
+    rise = lambda half, radius, jamb: math.sqrt((radius + jamb) ** 2 - (radius - half) ** 2)
+    spring = w["z"] + w["h"] - rise(half, radius, jamb)
+    # the arch keeps its middle, or its straight stones would look out from behind the true ones
+    half, radius, jamb = half + back, radius + back, jamb - 2 * back
+    foot = w["z"] + back
+    high = spring + rise(half, radius, jamb) - foot
+    deep = w["d"] - 2 * back
     return {"name": "mortar", "look": "mortar", "hangs": "in the joints", **reason,
-            "size": [round(w["w"] - 2 * back, 4), round(w["d"] - 2 * back, 4), round(high, 4)],
+            "size": [round(w["w"] - 2 * back, 4), round(deep, 4), round(high, 4)],
             "at": [0, round(-OUT + 0.18, 4), round(foot + high / 2, 4)],
             "build": {"kind": "pieces", "table": {"made_by": {"builtin": "window_frame", "with": {
-                "jamb": round(jamb, 4), "point": w["point"], "course": 0.55, "splay": round(0.45 * w["jamb"] / jamb, 4),
-                "sill": 0, "joint": 0}}}}}
+                "jamb": round(jamb, 4), "point": round(radius / (2 * half), 5), "course": 0.36,
+                "splay": round(0.45 * w["jamb"] / w["d"] * deep / jamb, 4), "sill": round(0.2 - 2 * back, 4), "joint": 0}}}}}
 
 
 def scene(name, light, camera):
