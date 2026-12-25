@@ -52,6 +52,7 @@ fn moment(tick: i64) -> Moment {
         field: FAR,
         pixel: 0.001,
         values: None,
+        lean: None,
     }
 }
 

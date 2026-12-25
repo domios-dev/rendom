@@ -504,7 +504,14 @@ fn check_internal(
         let mut best: Option<(f64, f64, &str, f64)> = None;
         for cand in candidates {
             let cwb = object_world_box(cand);
-            let (_clo, chi) = world_box_aabb(&cwb);
+            let (clo, chi) = world_box_aabb(&cwb);
+            // two things that share a foot stand in each other and not on each other: copies, and the pieces they become
+            if (clo[2] - lo[2]).abs() < 1e-3
+                && (is_allowed_into(&o.name, &cand.name, into, group_members)
+                    || is_allowed_into(&cand.name, &o.name, into, group_members))
+            {
+                continue;
+            }
             let share = footprint_overlap_share(wb, &cwb);
             if share > 1e-6 {
                 let gap = lo[2] - chi[2];

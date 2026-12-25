@@ -1180,6 +1180,17 @@ fn seed_voice_and_history(film: &Path, name: &str) {
         let out = run_rendom(&words, Some(film));
         assert_eq!(out.code, 0, "{line}: {}", out.stdout);
     };
+    if name == "table apart" {
+        let file = film.join("scene.json");
+        let mut scene: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let look = scene["objects"][1]["look"].clone();
+        let part = json!({"name": "keep", "class": "tower", "size_reason": "a test", "size": [2, 2, 4], "at": [0, 0, 2], "look": look});
+        scene["models"] = json!({"tower": [part]});
+        let table = json!({"id": {"u32": [3, 4]}, "rest_place": {"vec3": [[-5, 0, -2], [5, 0, -2]]}});
+        scene["objects"].as_array_mut().unwrap().push(json!({"name": "towers", "class": "tower", "size_reason": "a test",
+            "size": [12, 2, 4], "at": [0, 60, 2], "look": look, "build": {"kind": "copies", "of": ["tower"], "table": table}}));
+        std::fs::write(&file, scene.to_string()).unwrap();
+    }
     if name.starts_with("scene ") {
         run("rendom scene set still_box.yaw 24 --by ben");
     }

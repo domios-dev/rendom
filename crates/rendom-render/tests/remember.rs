@@ -345,7 +345,7 @@ fn copies_are_remembered_and_leave_the_bake_alone() {
         ),
         (
             "in the wind",
-            json!([{"name": "wind", "operator": "noise", "set": {"amount": 0.05}}]),
+            json!([{"name": "wind", "operator": "sway"}]),
             None,
         ),
     ];

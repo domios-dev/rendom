@@ -362,6 +362,7 @@ impl<'a> Player<'a> {
                     .camera
                     .pixel_size(1.0, size[1].max(rendom_look::DETAIL_ROWS)),
                 values: None,
+                lean: None,
             };
             met.sample(&mut g, Some(now), moment)?;
             let moment = Moment {

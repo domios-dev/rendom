@@ -2,7 +2,7 @@
 
 use crate::operator::{Finished, Graph, Node, Operator};
 use crate::simulate::{self, Places, Stored, not_baked};
-use crate::{arrival, attract, drift, follow, motions, noise, puff, shatter};
+use crate::{arrival, attract, drift, follow, motions, noise, puff, shatter, sway};
 use rendom_core::attribute::{Kind, Table};
 use rendom_core::math::{Turn, UPRIGHT, Vec3};
 use rendom_core::{
@@ -28,6 +28,7 @@ pub fn engine_operators() -> Vec<Operator> {
         simulate::operator(),
         drift::operator(),
         puff::operator(),
+        sway::operator(),
     ]
 }
 
@@ -62,6 +63,7 @@ fn step<'a>(node: &Node, table: &'a Table, strikes: &Strikes) -> Result<Option<S
         simulate::SIMULATE => simulate::step(&needs),
         "drift" => drift::step(&needs),
         "puff" => puff::step(&needs),
+        sway::NAME => sway::step(&needs),
         other => unreachable!("{other} has no plain version"),
     }
     .map(Some)
@@ -432,7 +434,7 @@ impl<'a> Motion<'a> {
     pub fn still(&self, film: &[Operator], open: Tick, close: Tick) -> usize {
         let writes = |name: &Name| {
             let own = film.iter().find(|operator| operator.name == *name);
-            own.is_some_and(Operator::writes_values)
+            own.is_some_and(Operator::writes_values) || name.as_str() == sway::NAME
         };
         match self.steps.iter().any(|(name, _)| writes(name)) {
             true => 0,
@@ -452,7 +454,8 @@ impl<'a> Motion<'a> {
         if rows.is_empty() {
             return Some(Vec::new());
         }
-        if self.steps.iter().any(|(_, step)| step.is_none()) {
+        // what sways moves, though its place does not
+        if self.steps.iter().any(|(name, step)| step.is_none() || name.as_str() == sway::NAME) {
             return None;
         }
         let ticks: Vec<(i32, Option<Arc<Places>>)> = ticks

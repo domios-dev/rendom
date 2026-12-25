@@ -24,7 +24,7 @@ rendom frame --at 0.8 --out out/breaking.png
 - `table make snow --builtin scatter with.on=keep`: things lie on `keep`: `with.dense` (default `20` per m2), `with.grain`, `with.up` (`1` only flat tops, `-1` everywhere).
 - `shape=film` and `to=film`: the distance field of the film instead of a simple shape; `size` then says about how large it is.
 
-A stone stays one piece until it is struck; those beyond twice the `reach` never break. `middle` counts in the world, `from` from the middle of the thing: `[right, away from the camera, up]` metres. Every moment is calculated by itself, nothing is baked; parts pass through each other. Parts slide for `lasts` (default `2` s) and miss what is thinner than about `0.1` m only when faster than some `50` m/s (at `lasts=20`: `20` m/s). If they must collide and pile up: `rendom guide simulate`. All knobs: `rendom guide list tables break`, `rendom guide list tables lie`, `rendom guide list operators follow`.
+A stone stays one piece until it is struck; those beyond twice the `reach` never break. `middle` counts in the world, `from` from the middle of the thing: `[right, away from the camera, up]` metres. Every moment is calculated by itself, nothing is baked; parts pass through each other. Parts slide for `lasts` (default `2` s) and miss what is thinner than about `0.1` m only when faster than some `50` m/s (at `lasts=20`: `20` m/s). If they must collide and pile up: `rendom guide simulate`. A copy of a model flies as well once `rendom table apart towers --at 0.5 --ids 3` has made it pieces. All knobs: `rendom guide list tables break`, `rendom guide list tables lie`, `rendom guide list operators follow`.
 
 ## Picture
 
