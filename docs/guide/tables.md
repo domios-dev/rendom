@@ -23,7 +23,7 @@ rendom frame --scene scene.json --at 0f
 - `scatter`: `with.count` (default `300`), `with.grain` (default `0.05` m), `with.speed` (default `1.4` m/s), `with.wind` (default `0.3` m/s).
 - `table show` / `filter` / `set` / `clean` / `convert`: edit rows as one revision, prune old files, or convert to `.rtab`.
 
-Stones that hang out of the picture before they fly: in a table of your own script or rows, give them a column `birth` (whole ticks, 48000 per second) shortly before the flight. Then a change of their material draws only the frames in which they are there.
+Stones that hang out of the picture before they fly: in a table of your own script or rows, give them a column `birth` (whole ticks, 48000 per second) shortly before the flight. Then a change of their material draws only the frames in which they are there. It changes the picture a little: waiting stones shade and colour the ground even from outside it (36 m above a wall 2 % of the pixels, by up to 10 of 255).
 
 Axes: `[right, away from the camera, up]` object-space metres. What is there already: `rendom scene show`. Things that lie on another thing, and breaking: `rendom guide breaking`. Stone shapes, Python `made_by` scripts, and all knobs: `rendom guide list stones`, `rendom guide list tables wall`, `rendom help table make`.
 
