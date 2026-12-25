@@ -25,6 +25,24 @@ What we added (`crates/rendom-sim/src/solver.rs`):
 - **Stones stick** when they are almost still, and one that moved less than 0.3 mm is stored where it was. The engine lets a heap rest only as a whole.
 - **It is saved as a whole** after each second. Set up anew from places and speeds it forgets the forces between the stones, and the heap shivers.
 
+## Mortar, by trial
+
+Neighbours that touch hold together until a pull or a shear is beyond the strength of the joint. Two ways were tried on the tower of `examples/pile` (10,000 stones, 41,000 joints) on flat ground:
+
+| | A fixed joint of rapier for each | Lumps: what holds together is one body |
+|---|---|---|
+| The untouched tower after 1 s | its top has sunk by 245 mm | 1 mm |
+| Work for that second | 6.6 s | 1.9 s |
+| Blown at the foot | the wall is drawn out like rubber before it tears | it tears at once |
+| Work for each second of the fall | 9 s | 3 s |
+
+**Decision: lumps** (`crates/rendom-sim/src/mortar.rs`). What the joints inside a lump carry is calculated from the hits outside: the lump is taken as a net of stones and slightly soft joints, solved by conjugate gradients. A joint that carries too much breaks, and a lump whose joints no longer reach from one end to the other becomes two. No foreign code; the method is textbook.
+
+- **Strength** differs by seed. Lying joints hold half as much as standing ones, and joints between grains (cells of a few stones, a few metres for hard mortar) hold a seventh: so it breaks into lumps along the joints.
+- **A hit** goes through the wall in about ten steps. What a stone cannot pass on alone is felt by its whole grain.
+- **Resting weight.** The engine holds 1,800 t by 2 to 56 of the 320 stones of the foot, others in each step. That is good for its motion, but it broke a tower nobody had touched. So only the sum is taken from it, and which stone bears how much follows from the net, with a soft prop under each stone that touches.
+- **The parts go on** as before if only the broken joint held them, and stop if they were hit themselves.
+
 ## What it costs now
 
 96 steps a second, 48 stored frames a second, half of the threads of the machine.
@@ -39,7 +57,7 @@ What we added (`crates/rendom-sim/src/solver.rs`):
 | Stone in stone: median, 99 of 100, most | 0.2, 3.1, 12 mm | 0.3, 6.7, 39 mm |
 | Moving more than 1 mm in the last second | 4 | 309 |
 
-The film `examples/pile` (10,000 stones of a tower, 32 m high, burst apart): all rests after 14 s of film, calculated in 14.5 s, 246 MB.
+@@FILM@@
 
 **Tolerance.** A resting stone moves less than 10 mm in the last second before the end and not at all after it. A corner may stand 2 cm in the ground where the ground has a sharp fold, because the grid rounds it (its cells are half the edge of a middling stone).
 
@@ -47,11 +65,13 @@ The film `examples/pile` (10,000 stones of a tower, 32 m high, burst apart): all
 
 - The ground is taken as it is at `at`. A distance field that moves later is not followed.
 - Nothing moves the pieces on from their heap: `simulate` is the last node.
-- An object that is simulated can have no operator of the film, not even one that only writes a value such as heat (`bake.film_operator`): only the card knows what it does.
+- An operator of the film cannot move what is simulated (`bake.film_operator`), because only the card knows where. One that only writes values such as heat may stand beside it and goes on during the fall, as long as it does not read the place (`bake.value_reads_place`).
+- Whether a tower falls depends on the blow like in life: with little `burst` it can stand on the rest of its foot, or lean and jam. Then give more `burst`, or less `mortar`.
+- Pressure alone breaks no stone and no joint, only pull and shear do.
 - The same bits are proven on this machine. On another processor a new bake should agree, but that was not tried; the stored result can be copied there instead, and then it only draws.
 - The distance field is sampled by the card. Another card may give other last digits and thus another bake; a stored one stays good.
 - With 100,000 stones a few hundred never come wholly to rest, so the heap is stopped after 20 s or where `seconds` says. That end is a stop of single stones by some centimetres a second at most, not of the heap.
-- Stones do not break, float or drag each other by mortar.
+- Stones themselves do not break or float.
 
 ## Water splash and smoke
 
@@ -61,7 +81,7 @@ Not built. What follows is calculated from sizes or estimated; nothing here was 
 
 | Way | With what | Cost | Worth it |
 |---|---|---|---|
-| Rings and drops from the hits | The bake knows when and where each stone hits. It writes a table of hits; rings are a sum of waves in the water's normal, drops are points on thrown paths. Both are functions of film time: no history, no store | the table is a few MB at most; two million points cost 1.2 ms a frame (measured, question 9) | **yes, first** |
+| Rings and drops from the hits | The bake writes a table of hits; rings are a sum of waves in the water's normal, drops are points on thrown paths. Both are functions of film time: no history, no store | the table is a few MB at most; two million points cost 1.2 ms a frame (measured, question 9) | **yes, first** |
 | Real water | Particles and grid (FLIP or MPM) on the card, a surface made of the particles for each frame. nexus has MPM under Apache-2.0, but its runs did not agree here; SPlisHSPlasH and salva calculate on the processor | 2 million particles at 24 frames a second are 576 MB for each second of film for places alone, and a surface comes on top. A solver, a surface and a look of its own | **no**, until a shot shows water close up that pours or breaks |
 
 **Smoke and dust.** A tower that falls without dust looks like a model. This is the larger gap.
@@ -71,4 +91,4 @@ Not built. What follows is calculated from sizes or estimated; nothing here was 
 | Dust from the hits | The same table of hits: each hard one throws points, and a soft cloud goes into `film_air`, wider and thinner with time | as fog now; no store | **yes, first** |
 | Real smoke | A small solver of our own on the card: carry, pressure, a little swirl, on a grid of 128 by 128 by 96, pushed by the stones, stopped by the same distance field. The method is textbook (semi-Lagrangian steps with a pressure solve) and needs no foreign code | one number of 16 bits for each cell is 3.1 MB a frame, 75 MB for each second of film; it fits into this store as it is. The fog pass must learn to read a grid | **second**, if the cloud from the hits looks too simple. Then for one hero shot at a time |
 
-**Recommendation.** Next: let the bake write its table of hits (time, place, stone, strength), and make rings, drops and dust from it with the operators and points that exist. That gives most of what one sees in our films, costs nothing per frame and keeps every frame a function of time. Then a small smoke solver, if a shot asks for it. Real water last, and only for a shot that cannot be made without it.
+**Recommendation.** The bake writes its table of hits (`<object>.hits.<digest>.rtab`: `tick` from the beginning of the fall, `place`, `strength` in newton seconds, `speed` in metres a second, `stone`). Next: make rings, drops and dust from it with the operators and points that exist. That gives most of what one sees in our films, costs nothing per frame and keeps every frame a function of time. Then a small smoke solver, if a shot asks for it. Real water last, and only for a shot that cannot be made without it.
