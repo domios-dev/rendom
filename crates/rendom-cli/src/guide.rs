@@ -7,7 +7,7 @@ use crate::table::{self, Command, Output, edit_distance};
 use rendom_core::{Envelope, Error, Failure};
 use rendom_layout::CLASSES;
 use rendom_look::styles::STYLES;
-use rendom_look::{KINDS as LOOK_KINDS, LookKind, table as look_table};
+use rendom_look::{KINDS as LOOK_KINDS, LookKind, knobs as look_knobs};
 use rendom_motion::evaluate::engine_operators;
 use rendom_motion::operator::ParameterKind;
 use rendom_render::{FileFormat, Quality};
@@ -100,6 +100,11 @@ pub const TOPICS: &[Topic] = &[
         markdown: include_str!("../../../docs/guide/looking.md"),
     },
     Topic {
+        name: "sheets",
+        summary: "Choosing with the eyes: knob sheets, presets, contact sheets, compare, variants",
+        markdown: include_str!("../../../docs/guide/sheets.md"),
+    },
+    Topic {
         name: "rendering",
         summary: "Qualities, five-field rule, output formats, atomic checks",
         markdown: include_str!("../../../docs/guide/rendering.md"),
@@ -130,6 +135,10 @@ pub const LIST_KINDS: &[ListKind] = &[
     ListKind {
         name: "materials",
         summary: "Built-in materials, lights, sky, fog, and finish (pass a name for knobs)",
+    },
+    ListKind {
+        name: "presets",
+        summary: "Named starting points for materials and lights (pass a name for values)",
     },
     ListKind {
         name: "pictures",
@@ -438,6 +447,7 @@ pub fn run_list(args: &[String], json_mode: bool) -> Output {
         "commands" => list_commands(),
         "operators" => list_operators(),
         "materials" => list_materials(),
+        "presets" => list_presets(),
         "pictures" => list_pictures(),
         "classes" => list_classes(),
         "qualities" => list_qualities(),
@@ -473,6 +483,7 @@ fn run_list_detail(kind: &str, name: &str, json_mode: bool) -> Output {
     let result = match kind {
         "commands" => return help_by_words(&[name.to_owned()], json_mode),
         "materials" => detail_material(name),
+        "presets" => detail_preset(name),
         "pictures" => detail_picture(name),
         "operators" => detail_operator(name),
         "classes" => detail_class(name),
@@ -954,37 +965,6 @@ fn detail_operator(name: &str) -> Result<(String, Value, Vec<String>), Error> {
     Ok((text, item, vec!["rendom guide motions".into()]))
 }
 
-/// Parses `rendom_look::table()` into `kind_name -> Vec<(knob_name, unit, range, default, meaning, primary)>`.
-fn parsed_look_knobs() -> BTreeMap<String, Vec<(String, String, String, String, String, bool)>> {
-    let raw = look_table();
-    let mut map: BTreeMap<String, Vec<(String, String, String, String, String, bool)>> =
-        BTreeMap::new();
-    let mut current: Option<String> = None;
-    for line in raw.lines() {
-        if let Some(rest) = line.strip_prefix("## `") {
-            let kind = rest.split('`').next().unwrap_or_default().to_owned();
-            map.entry(kind.clone()).or_default();
-            current = Some(kind);
-        } else if line.starts_with("| ") && !line.starts_with("| Value |") {
-            let Some(kind) = &current else { continue };
-            let cols: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
-            if cols.len() >= 5 {
-                let primary = cols[0].starts_with("**");
-                let name = cols[0].trim_matches(|c| c == '*' || c == '`').to_owned();
-                map.entry(kind.clone()).or_default().push((
-                    name,
-                    cols[1].to_owned(),
-                    cols[2].to_owned(),
-                    cols[3].to_owned(),
-                    cols[4].to_owned(),
-                    primary,
-                ));
-            }
-        }
-    }
-    map
-}
-
 fn find_look_kind(asked: &str) -> Option<&'static LookKind> {
     LOOK_KINDS.iter().find(|k| {
         k.name == asked
@@ -1040,47 +1020,53 @@ fn detail_material(asked: &str) -> Result<(String, Value, Vec<String>), Error> {
             ),
         ));
     };
-    let all = parsed_look_knobs();
-    let rows = all.get(k.name).cloned().unwrap_or_default();
+    let knobs = look_knobs(k.name);
     let mut text = String::new();
     writeln!(text, "{} - {}", k.name, k.about).ok();
-    if rows.is_empty() {
+    if knobs.is_empty() {
         writeln!(
             text,
             "  Uses a custom Slang file (`\"surface\": \"file.slang\"`) and optional `\"values\"`."
         )
         .ok();
     } else {
-        let primary_count = rows.iter().filter(|r| r.5).count();
+        let primary_count = knobs.iter().filter(|knob| !knob.fine).count();
         writeln!(text).ok();
         if primary_count > 0 {
             writeln!(text, "MAIN KNOBS").ok();
         }
         let mut in_fine = false;
-        for (name, unit, range, default, meaning, primary) in &rows {
+        for knob in &knobs {
+            let primary = !knob.fine;
             if primary_count > 0 && !primary && !in_fine {
                 in_fine = true;
                 writeln!(text).ok();
                 writeln!(text, "FINE TUNING").ok();
             }
+            let range = format_knob_range(&knob.range);
+            let default = knob
+                .default
+                .as_ref()
+                .map_or_else(|| "none".to_owned(), ToString::to_string);
             writeln!(
                 text,
-                "  {name}: {unit}, {range}, default {default} — {meaning}"
+                "  {}: {}, {}, default {} — {}",
+                knob.name, knob.unit, range, default, knob.see
             )
             .ok();
         }
     }
 
-    let params_json: Vec<Value> = rows
+    let params_json: Vec<Value> = knobs
         .iter()
-        .map(|(name, unit, range, default, meaning, primary)| {
+        .map(|knob| {
             json!({
-                "name": name,
-                "unit": unit,
-                "range": range,
-                "default": default,
-                "meaning": meaning,
-                "primary": primary,
+                "name": knob.name,
+                "unit": knob.unit,
+                "range": format_knob_range(&knob.range),
+                "default": knob.default.as_ref().map_or_else(|| "none".to_owned(), ToString::to_string),
+                "meaning": knob.see,
+                "primary": !knob.fine,
             })
         })
         .collect();
@@ -1091,6 +1077,89 @@ fn detail_material(asked: &str) -> Result<(String, Value, Vec<String>), Error> {
         "parameters": params_json,
     });
     Ok((text, item, vec!["rendom guide materials".into()]))
+}
+
+fn format_knob_range(range: &rendom_core::Range) -> String {
+    match range {
+        rendom_core::Range::Numbers([a, b]) => format!("{a} to {b}"),
+        rendom_core::Range::Words(words) => words.iter().map(AsRef::as_ref).collect::<Vec<_>>().join(" | "),
+        rendom_core::Range::Open => "any".to_owned(),
+    }
+}
+
+fn list_presets() -> (String, Value, Vec<String>) {
+    let presets = rendom_shading::presets::PRESETS;
+    let mut text = String::new();
+    writeln!(
+        text,
+        "PRESETS ({}) — use \"preset\": \"<name>\" in looks; run `rendom guide list presets <name>` for values",
+        presets.len()
+    )
+    .ok();
+    writeln!(text).ok();
+    let mut items = Vec::with_capacity(presets.len());
+    for p in presets {
+        writeln!(text, "  {:<16} {:<16} {}", p.name, p.kind, p.about).ok();
+        items.push(json!({
+            "name": p.name,
+            "kind": p.kind,
+            "category": p.category,
+            "about": p.about,
+            "values": p.values_json(),
+        }));
+    }
+    (
+        text,
+        Value::Array(items),
+        vec![
+            "rendom guide list presets wet_slate".into(),
+            "rendom guide materials".into(),
+        ],
+    )
+}
+
+fn detail_preset(asked: &str) -> Result<(String, Value, Vec<String>), Error> {
+    let Some(p) = rendom_shading::presets::find(asked) else {
+        let near = rendom_shading::presets::nearest(asked, 3);
+        return Err(Error::new(
+            Failure::NotFound,
+            "cli.unknown_item",
+            format!("no preset \"{asked}\""),
+            format!(
+                "nearest presets: {}; run `rendom guide list presets` to see all",
+                near.join(", ")
+            ),
+        ));
+    };
+    let mut text = String::new();
+    writeln!(text, "preset: {} ({}) - {}", p.name, p.kind, p.about).ok();
+    writeln!(text).ok();
+    writeln!(text, "VALUES (override any of them beside \"preset\" or under \"values\")").ok();
+    for &(k, v) in p.values {
+        writeln!(text, "  {:<16} {}", k, v.to_json()).ok();
+    }
+    writeln!(text).ok();
+    writeln!(
+        text,
+        "Example: {{\"preset\": \"{}\", \"values\": {{}}}}",
+        p.name
+    )
+    .ok();
+    let item = json!({
+        "name": p.name,
+        "kind": p.kind,
+        "category": p.category,
+        "about": p.about,
+        "values": p.values_json(),
+    });
+    Ok((
+        text,
+        item,
+        vec![
+            format!("rendom guide list materials {}", p.kind),
+            "rendom guide sheets".into(),
+        ],
+    ))
 }
 
 fn list_pictures() -> (String, Value, Vec<String>) {
@@ -1342,7 +1411,7 @@ fn detail_quality(name: &str) -> Result<(String, Value, Vec<String>), Error> {
 
 /// As much of a sentence as one line of the list has room for.
 fn beginning(when: &str) -> String {
-    const ROOM: usize = 36;
+    const ROOM: usize = 24;
     if when.len() <= ROOM {
         return when.to_owned();
     }
@@ -1386,7 +1455,7 @@ fn list_errors() -> (String, Value, Vec<String>) {
     )
     .ok();
     writeln!(text).ok();
-    writeln!(text, "  {:<26} {:<4} {}", "CODE", "EXIT", "WHEN").ok();
+    writeln!(text, "  {:<24} {:<3} {}", "CODE", "EX", "WHEN").ok();
 
     let mut items = Vec::with_capacity(by_code.len());
     for (code, (exits, cmds, when)) in &by_code {
@@ -1397,7 +1466,7 @@ fn list_errors() -> (String, Value, Vec<String>) {
             .join("/");
         let first_exit = *exits.iter().next().unwrap_or(&5);
         let cmds_vec: Vec<&str> = cmds.iter().map(String::as_str).collect();
-        writeln!(text, "  {code:<26} {exit_str:<4} {}", beginning(when)).ok();
+        writeln!(text, "  {code:<24} {exit_str:<3} {}", beginning(when)).ok();
         items.push(json!({
             "code": code,
             "exit": first_exit,
