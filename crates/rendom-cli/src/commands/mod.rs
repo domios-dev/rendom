@@ -369,7 +369,8 @@ pub(super) fn of_job(error: JobError) -> Error {
         JobErrorCode::IoError
         | JobErrorCode::StateDamaged
         | JobErrorCode::RecordDamaged
-        | JobErrorCode::FrameFailed => Failure::Engine,
+        | JobErrorCode::FrameFailed
+        | JobErrorCode::FrameStuck => Failure::Engine,
     };
     Error::new(failure, error.code.as_str(), error.message, error.next_step)
 }

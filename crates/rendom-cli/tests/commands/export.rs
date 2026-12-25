@@ -1,6 +1,6 @@
 use crate::{FIXTURE, run_rendom};
-use rendom_image::{ColorSpace, Extent2D, Image, PixelFormat};
-use rendom_output::{PngWriteOptions, probe_video, write_png};
+use rendom_image::{ColorSpace, Extent2D, Image, LayerKind, PixelFormat};
+use rendom_output::{ExrWriteOptions, PngWriteOptions, probe_video, write_exr_image, write_png};
 use rendom_sheet::ClipMetadata;
 use std::path::Path;
 
@@ -132,4 +132,37 @@ fn export_clip_dry_run_and_verified_mp4_with_sidecar() {
     ]);
     assert_eq!(bad_ext.code, 2, "{}", bad_ext.envelope);
     assert_eq!(bad_ext.envelope["error"]["code"], "cli.usage");
+}
+
+#[test]
+fn a_frame_of_another_size_stops_the_export_before_encoding() {
+    let size = |side| Extent2D::new(side, side).unwrap();
+    for ending in ["png", "exr"] {
+        let tmp = tempfile::tempdir().unwrap();
+        for frame in 0..5 {
+            let side = if frame == 3 { 32 } else { 64 };
+            let path = tmp.path().join(format!("f_{frame:05}.{ending}"));
+            let values = (side * side * 3) as usize;
+            if ending == "png" {
+                let grey = vec![90; values];
+                let image = Image::from_u8(size(side), PixelFormat::Rgb8, ColorSpace::Srgb, grey);
+                write_png(&path, &image.unwrap(), PngWriteOptions::default()).unwrap();
+            } else {
+                let grey = vec![0.2; values];
+                let image =
+                    Image::from_f32(size(side), PixelFormat::Rgb32F, ColorSpace::LinearSrgb, grey);
+                let (image, options) = (image.unwrap(), ExrWriteOptions::default());
+                write_exr_image(&path, "color", LayerKind::Color, &image, options).unwrap();
+            }
+        }
+        let time = Path::new(FIXTURE).join("time.json").to_string_lossy().into_owned();
+        let folder = tmp.path().to_string_lossy().into_owned();
+        let answer = run_rendom(&["export", "clip", "--time", &time, "--dir", &folder]);
+        assert_eq!(answer.code, 6, "{}", answer.envelope);
+        assert_eq!(answer.envelope["error"]["code"], "output.invalid_image");
+        let message = answer.envelope["error"]["message"].as_str().unwrap();
+        assert!(message.contains("frame 3 ") && message.contains("32x32"), "{message}");
+        assert!(!answer.stderr.contains("encoding"), "{}", answer.stderr);
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 5);
+    }
 }

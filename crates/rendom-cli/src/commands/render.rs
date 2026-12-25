@@ -182,6 +182,11 @@ const RENDER_ERRORS: &[ErrorDoc] = &[
         when: "One or more frames exhausted all draw/write attempts and were not marked finished.",
     },
     ErrorDoc {
+        code: "job.frame_stuck",
+        failure: Failure::Engine,
+        when: "Two living workers took the same frame and neither finished it; the message names the frame and the workers.",
+    },
+    ErrorDoc {
         code: "output.io_error",
         failure: Failure::Engine,
         when: "Writing a frame file to disk failed; the frame remains unfinished for resume.",

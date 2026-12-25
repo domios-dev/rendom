@@ -9,7 +9,7 @@ use crate::commands::{
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use rendom_core::{Envelope, Error, Failure};
 use rendom_output::{
-    VideoCodec, VideoConfig, VideoEncoder, encode_png_sequence_to_video, read_exr, read_png,
+    VideoCodec, VideoConfig, VideoEncoder, encode_png_sequence_to_video, frame_file_size, read_exr,
 };
 use rendom_render::{FileFormat, Quality};
 use rendom_sheet::{ClipMetadata, ClipQuality};
@@ -119,7 +119,7 @@ const EXPORT_CLIP_ERRORS: &[ErrorDoc] = &[
     ErrorDoc {
         code: "output.invalid_image",
         failure: Failure::Refused,
-        when: "Frames are missing or have gaps in the sequence.",
+        when: "Frames are missing, or a frame has another size than the first one.",
     },
     ErrorDoc {
         code: "output.ffmpeg_not_found",
@@ -321,7 +321,7 @@ fn execute(asked: &Asked, usage: &str) -> Result<(Value, Vec<String>), Error> {
         quality.file
     };
 
-    // Verify every frame in start_frame..end_frame exists and is non-empty before touching ffmpeg.
+    // Before touching ffmpeg: every frame is there, not empty, and as large as the first one.
     let mut first_size: Option<[u32; 2]> = None;
     for frame in start_frame..end_frame {
         let path = frame_file_path(&prelim_dir, frame, file_format);
@@ -350,8 +350,15 @@ fn execute(asked: &Asked, usage: &str) -> Result<(Value, Vec<String>), Error> {
                 ),
             ));
         }
-        if first_size.is_none() {
-            first_size = probe_frame_size(&path, file_format);
+        let (width, height) = frame_file_size(&path).map_err(of_output)?;
+        let [w, h] = *first_size.get_or_insert([width, height]);
+        if (width, height) != (w, h) {
+            return Err(Error::new(
+                Failure::Refused,
+                "output.invalid_image",
+                format!("frame {frame} ({}) is {width}x{height}, but frame {start_frame} is {w}x{h}", shown(&path)),
+                "render the frame that has the wrong size again, then repeat the export; nothing was encoded",
+            ));
         }
     }
 
@@ -577,15 +584,4 @@ fn manifest_range(manifest: Option<&Value>) -> Option<(u32, u32)> {
     let a = u32::try_from(arr[0].as_u64()?).ok()?;
     let b = u32::try_from(arr[1].as_u64()?).ok()?;
     (a < b).then_some((a, b))
-}
-
-fn probe_frame_size(path: &Path, format: FileFormat) -> Option<[u32; 2]> {
-    match format {
-        FileFormat::Exr => read_exr(path)
-            .ok()
-            .map(|f| [f.size().width, f.size().height]),
-        FileFormat::Png8Fast | FileFormat::Png16Small => {
-            read_png(path).ok().map(|img| [img.width(), img.height()])
-        }
-    }
 }

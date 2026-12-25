@@ -134,7 +134,7 @@ pub(crate) struct FrameSlot {
     pub(crate) frame: u32,
     pub(crate) state: SlotState,
     /// How often a holder of this frame was reported as hung: after the first time the frame
-    /// goes to another worker, after the second it stays where it is.
+    /// goes to another worker, after the second it stays where it is until it is given up.
     pub(crate) hangs: u8,
     pub(crate) pid: u32,
     pub(crate) draw_failures: u32,

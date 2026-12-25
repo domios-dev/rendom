@@ -523,3 +523,27 @@ fn cleaning_takes_a_torn_film_and_leaves_a_whole_one_which_then_gets_a_free_name
     assert_eq!(fs::read(&earlier).unwrap(), b"kept before");
     assert!(!whole.exists());
 }
+
+#[test]
+fn a_frame_of_another_size_is_named_before_anything_is_encoded() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..10u32 {
+        let side = if i == 7 { 32 } else { 64 };
+        let path = dir.path().join(format!("f_{i:05}.png"));
+        write_png(&path, &make_rgb8(side, side, i), PngWriteOptions::default()).unwrap();
+    }
+    let film = dir.path().join("film.mp4");
+    fs::write(&film, b"old film").unwrap();
+    for expected in [Some(10), None] {
+        let mut config = VideoConfig::h264_bt709(64, 64, (24, 1));
+        config.expected_frames = expected;
+        // Whoever starts the encoder gets another error: there is none.
+        config.ffmpeg_bin = dir.path().join("no_ffmpeg");
+        let pattern = dir.path().join("f_%05d.png");
+        let err = encode_png_sequence_to_video(&pattern, 0, &film, config).unwrap_err();
+        assert_eq!(err.code.as_str(), "output.invalid_image", "{err}");
+        assert!(err.message.contains("frame 7 ") && err.message.contains("32x32"), "{err}");
+    }
+    assert_eq!(fs::read(&film).unwrap(), b"old film");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 11);
+}
