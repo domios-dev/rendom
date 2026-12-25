@@ -455,6 +455,7 @@ fn find_on_200_object_scene() {
         seed: 1,
         film: Default::default(),
         objects,
+        models: Default::default(),
         groups,
         looks: BTreeMap::new(),
         tracks: BTreeMap::new(),

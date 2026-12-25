@@ -305,6 +305,7 @@ fn build_200_object_scene() -> LayoutScene {
         seed: 7,
         film: Default::default(),
         objects,
+        models: Default::default(),
         groups,
         looks: BTreeMap::new(),
         tracks: BTreeMap::new(),

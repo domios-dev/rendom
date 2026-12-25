@@ -21,11 +21,13 @@ use crate::bake::changes_near;
 use crate::identity::{FrameInputs, json};
 use crate::values::of_object;
 use rendom_core::time::sample_tick;
-use rendom_core::{Digest, Error, Strikes, Tick};
+use rendom_core::attribute::COPY_STATIC;
+use rendom_core::{Digest, Error, Name, Strikes, Tick};
 use rendom_look::styles::TRACK;
 use rendom_look::{dawn_track, wants_bake};
 use rendom_motion::uses::Uses;
 use rendom_scene::{Build, Film, FrameState, Look, Object, Scene, camera_rests, state_at};
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 /// Part of every identity: with another way of calculating, old frames are outdated.
@@ -69,6 +71,7 @@ impl FrameInputs<'_> {
             seed,
             film: _, // in `parts`, like the objects
             objects: _,
+            models: _, // with the objects that copy them
             groups: _,
             looks: _,
             tracks: _, // their values, below
@@ -229,13 +232,17 @@ fn parts<'a>(
         picture_spared,
         operators,
     } = film;
+    // Looks that something is made of, also by way of a model.
+    let made: BTreeSet<&Name> = tables
+        .iter()
+        .flat_map(|(object, _)| looks_of(scene, object))
+        .collect();
     let things: Vec<Thing> = tables
         .iter()
         .map(|(object, table)| {
             thing(
                 object,
                 table.as_ref(),
-                looks.get(&object.look),
                 scene,
                 strikes,
             )
@@ -252,7 +259,7 @@ fn parts<'a>(
             values: _,
         } = look;
         let kind = kind.as_str();
-        let made = tables.iter().any(|(object, _)| object.look == *name);
+        let made = made.contains(name);
         if !kind.starts_with("material.") || (kind == "material.pane" && made) {
             always.push(json(&(name, look)));
         } else if made {
@@ -264,7 +271,9 @@ fn parts<'a>(
     let named: Option<Vec<_>> = distance.as_ref().map(|_| {
         let objects = tables.iter().map(|(object, table)| {
             let unlit = !object.casts && table.is_some();
-            (&object.name, unlit, &object.look, looks.get(&object.look))
+            let own = looks_of(scene, object);
+            let own: Vec<_> = own.into_iter().map(|name| (name, looks.get(name))).collect();
+            (&object.name, unlit, own)
         });
         objects.collect()
     });
@@ -292,7 +301,7 @@ fn parts<'a>(
             looks,
             tables
                 .iter()
-                .map(|(object, _)| &object.look)
+                .map(|(object, _)| looks_of(scene, object))
                 .collect::<Vec<_>>(),
         ))),
         films: light.is_some()
@@ -304,10 +313,29 @@ fn parts<'a>(
     })
 }
 
+/// The models an object copies, in the order in which `variant` counts them.
+fn models_of<'a>(scene: &'a Scene, object: &'a Object) -> Vec<&'a [Object]> {
+    match &object.build {
+        Build::Copies { of, .. } => {
+            let model = |name| scene.models.get(name).map_or(&[][..], Vec::as_slice);
+            of.iter().map(model).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The looks an object shows: its own, or those of the models it copies.
+fn looks_of<'a>(scene: &'a Scene, object: &'a Object) -> Vec<&'a Name> {
+    let models = models_of(scene, object);
+    if models.is_empty() {
+        return vec![&object.look];
+    }
+    models.into_iter().flatten().map(|object| &object.look).collect()
+}
+
 fn thing<'a>(
     object: &'a Object,
     table: Option<&'a (rendom_core::Table, &'a rendom_motion::Graph)>,
-    look: Option<&Look>,
     scene: &Scene,
     strikes: &Strikes,
 ) -> Result<Thing<'a>, Error> {
@@ -330,6 +358,24 @@ fn thing<'a>(
         let column = column.map(|column| (column.kind(), Digest::of(column.bytes())));
         values.extend(json(&(name, column)));
     }
+    let looks: Vec<Option<&Look>> = looks_of(scene, object)
+        .into_iter()
+        .map(|name| scene.looks.get(name))
+        .collect();
+    // Of each model all that its hits can show, and first how many bodies of which shape there are.
+    let (mut bodies, mut models) = (Vec::new(), Vec::new());
+    for model in models_of(scene, object) {
+        let mut count = 0;
+        for inner in model {
+            let (table, _) = inner.pieces().expect("a model is made of pieces");
+            let rest = table.pieces(inner.id())?;
+            count += rest.len() as u64;
+            let rest = Digest::of(bytemuck::cast_slice(&rest));
+            bodies.extend(json(&inner.shapes()));
+            models.extend(json(&(&inner.name, &inner.look, rest)));
+        }
+        bodies.extend(count.to_le_bytes());
+    }
     let mut points = false;
     // Place and turn of an object with a table are in the places of its rows.
     let (kind, rest, shapes) = match build {
@@ -347,6 +393,24 @@ fn thing<'a>(
             let rest = Digest::of(bytemuck::cast_slice(&rest));
             ("pieces", json(&rest), json(&object.shapes()))
         }
+        Build::Copies {
+            of: _, // above, in this order
+            table: _,
+            operators: _,
+            sizes: _, // from the models
+        } => {
+            let (table, _) = table.expect("copies are pieces");
+            let rest = table.pieces(object.id())?;
+            let mut rest = json(&Digest::of(bytemuck::cast_slice(&rest)));
+            // the record of a piece knows nothing of these
+            for (name, _) in COPY_STATIC {
+                rest.extend(json(&table.column(name).map(|column| Digest::of(column.bytes()))));
+            }
+            // it decides how many bodies there are in all, and so the rows of everything behind
+            let variants = table.u32s("variant").map(bytemuck::cast_slice);
+            bodies.extend(Digest::of(variants.unwrap_or_default()).0);
+            ("copies", rest, bodies)
+        }
         Build::Points {
             table: _,
             operators: _,
@@ -361,10 +425,10 @@ fn thing<'a>(
         Build::Field => ("field", json(&(at, yaw, size)), Vec::new()),
     };
     let rows = table.map_or(0, |(table, _)| table.rows() as u64);
-    let pane = look.is_some_and(|look| look.kind.as_str() == "material.pane");
+    let pane = looks.iter().flatten().any(|look| look.kind.as_str() == "material.pane");
     let births = table.and_then(|(table, _)| table.i32s("birth"));
     // A window counts as a lamp before it is there, and nobody knows what dust will ask.
-    let births = births.filter(|_| kind == "pieces" && !pane);
+    let births = births.filter(|_| matches!(kind, "pieces" | "copies") && !pane);
     let parts = [
         ("kind", kind.as_bytes()),
         ("rows", &rows.to_le_bytes()),
@@ -377,14 +441,15 @@ fn thing<'a>(
         ("seen", &json(seen)),
         ("look", material.as_str().as_bytes()),
         ("rest", &rest),
+        ("models", &models),
         ("values", &values),
     ];
     Ok(Thing {
         hidden: Digest::of_parts(parts),
         whole: Digest::of_parts(parts.into_iter().chain(whole)),
         born: births.and_then(|births| births.iter().min().map(|tick| i64::from(*tick))),
-        material: Digest::of(&json(&look)),
-        films: look.is_some_and(|look| look.surface.is_some()),
+        material: Digest::of(&json(&looks)),
+        films: looks.iter().flatten().any(|look| look.surface.is_some()),
         uses: table
             .map(|(table, graph)| Uses::new(table, graph, &scene.film.operators, strikes))
             .transpose()?,
