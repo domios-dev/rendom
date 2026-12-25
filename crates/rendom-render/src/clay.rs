@@ -154,7 +154,7 @@ fn grey(id: u32) -> Vec3 {
     let mix = id.wrapping_mul(2_654_435_769);
     let turn = (mix >> 16) as f32 / 65536.0 * std::f32::consts::TAU;
     let tone = 0.30 + 0.25 * (mix & 0xff) as f32 / 255.0;
-    std::array::from_fn(|i| tone * (1.0 + 0.28 * (turn + i as f32 * 2.0944).cos()))
+    std::array::from_fn(|i| tone * (1.0 + 0.14 * (turn + i as f32 * 2.0944).cos()))
 }
 
 impl<'a> Clay<'a> {

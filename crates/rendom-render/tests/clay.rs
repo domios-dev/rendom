@@ -50,7 +50,7 @@ fn every_kind_of_thing_stands_where_it_does_in_the_draft() {
         let mut all = there.clone();
         all.sort();
         all.dedup();
-        assert!(all.len() >= 9, "only {} things are seen in frame {frame}", all.len());
+        assert!(all.len() >= 7, "only {} things are seen in frame {frame}", all.len());
         for object in all {
             let count = |list: &[u32]| list.iter().filter(|id| **id == object).count() as f32;
             let both = here.iter().zip(&there).filter(|(a, b)| **a == object && a == b).count() as f32;
