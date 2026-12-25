@@ -1,0 +1,605 @@
+//! From a function to a closed surface with sharp edges.
+
+use crate::{Form, Said};
+use rayon::prelude::*;
+use rendom_core::math::{Vec3, add, dot, scale, sub};
+use rendom_core::{Error, Failure};
+use std::collections::{HashMap, HashSet};
+
+/// Cells along the side of a block, and corners.
+const SIDE: i32 = 8;
+const CORNERS: usize = (SIDE as usize) + 1;
+/// Blocks of the coarsest step have this many times the side of a block.
+const COARSE: i32 = 32;
+/// Blocks asked for at once.
+const AT_ONCE: usize = 2048;
+const NOBODY: u32 = u32::MAX;
+
+type Cell = [i32; 3];
+
+/// Triangles without normals.
+#[derive(Debug, Clone, Default)]
+pub struct Surface {
+    /// Places of the corners.
+    pub places: Vec<Vec3>,
+    /// Three corners for each triangle, against the clock seen from outside.
+    pub corners: Vec<[u32; 3]>,
+    /// The corner lies where the thing was cut off, by its box or by another thing that begins there.
+    pub cut: Vec<bool>,
+    /// Places on the function's surface that were found on the way: for the measure.
+    pub(crate) found: Vec<Vec3>,
+    /// The middles of all blocks of 8 cells that the function calls near to a surface, whether one was found or not.
+    pub(crate) near: Vec<Vec3>,
+}
+
+pub(crate) fn inside(said: Said) -> bool {
+    said.ours && said.distance < 0.0
+}
+
+/// Which way the distance grows, not of length 1: how much of the truth the function says is its length.
+pub(crate) fn slopes(form: &mut dyn Form, places: &[Vec3], step: f32) -> Result<Vec<Vec3>, Error> {
+    const TO: [Vec3; 4] = [[1.0, -1.0, -1.0], [-1.0, -1.0, 1.0], [-1.0, 1.0, -1.0], [1.0, 1.0, 1.0]];
+    let step_at = |place: &Vec3| place.iter().fold(step, |most, x| most.max(3e-5 * x.abs()));
+    let around = places.iter().flat_map(|place| {
+        let step = step_at(place);
+        TO.map(|to| add(*place, scale(to, step)))
+    });
+    let around: Vec<Vec3> = around.collect();
+    let said = form.ask(&around)?;
+    let one = |(four, place): (&[Said], &Vec3)| {
+        let sum = four.iter().zip(TO).fold([0.0; 3], |sum, (said, to)| add(sum, scale(to, said.distance)));
+        scale(sum, 0.25 / step_at(place))
+    };
+    Ok(said.chunks(4).zip(places).map(one).collect())
+}
+
+fn unit(v: Vec3) -> Vec3 {
+    let long = dot(v, v).sqrt();
+    if long > 1e-12 { scale(v, 1.0 / long) } else { [0.0; 3] }
+}
+
+struct Grid {
+    low: Vec3,
+    cell: f32,
+    count: Cell,
+}
+
+impl Grid {
+    fn place(&self, at: Cell) -> Vec3 {
+        std::array::from_fn(|i| self.low[i] + at[i] as f32 * self.cell)
+    }
+}
+
+/// The corners of a block that are inside.
+struct Block {
+    inside: Vec<bool>,
+}
+
+fn number(at: Cell) -> usize {
+    (at[0] as usize) + CORNERS * ((at[1] as usize) + CORNERS * at[2] as usize)
+}
+
+/// Blocks near a surface. The function never says more than the truth, so a block whose middle is farther away than its
+/// corners holds none. A function that keeps no word is mended by [`blocks`].
+fn near(form: &mut dyn Form, grid: &Grid) -> Result<Vec<Cell>, Error> {
+    let mut size = COARSE;
+    let tops = grid.count.map(|n| (n + SIDE * size - 1) / (SIDE * size));
+    let mut open: Vec<Cell> = Vec::new();
+    for x in 0..tops[0] {
+        for y in 0..tops[1] {
+            open.extend((0..tops[2]).map(|z| [x, y, z].map(|i| i * size)));
+        }
+    }
+    loop {
+        let wide = (SIDE * size) as f32 * grid.cell;
+        let middles: Vec<Vec3> = open
+            .iter()
+            .map(|at| add(grid.place(at.map(|i| i * SIDE)), [0.5 * wide; 3]))
+            .collect();
+        let reach = 0.8661 * wide;
+        let said = form.ask(&middles)?;
+        let left = open.iter().zip(&said).filter(|(_, said)| said.distance.abs() <= reach);
+        open = left.map(|(at, _)| *at).collect();
+        if size == 1 {
+            return Ok(open);
+        }
+        size /= 2;
+        let limit = grid.count;
+        open = open
+            .iter()
+            .flat_map(|at| (0..8).map(move |k| [at[0] + size * (k & 1), at[1] + size * (k >> 1 & 1), at[2] + size * (k >> 2)]))
+            .filter(|at| (0..3).all(|i| at[i] * SIDE < limit[i]))
+            .collect();
+    }
+}
+
+/// All blocks a surface goes through. Where it leaves a block, the next one is asked as well, so that no hole stays, however
+/// the first ones were found.
+fn blocks(form: &mut dyn Form, grid: &Grid, mut open: Vec<Cell>) -> Result<HashMap<Cell, Block>, Error> {
+    let mut asked: HashSet<Cell> = open.iter().copied().collect();
+    let mut all = HashMap::new();
+    while !open.is_empty() {
+        let mut next = Vec::new();
+        for some in open.chunks(AT_ONCE) {
+            let places: Vec<Vec3> = some
+                .par_iter()
+                .flat_map_iter(|at| {
+                    let first = at.map(|i| i * SIDE);
+                    (0..CORNERS.pow(3)).map(move |n| {
+                        let [x, y, z] = [n % CORNERS, n / CORNERS % CORNERS, n / CORNERS / CORNERS].map(|i| i as i32);
+                        grid.place([first[0] + x, first[1] + y, first[2] + z])
+                    })
+                })
+                .collect();
+            let said = form.ask(&places)?;
+            for (at, said) in some.iter().zip(said.chunks(CORNERS.pow(3))) {
+                let own: Vec<bool> = said.iter().map(|said| inside(*said)).collect();
+                if own.iter().all(|x| *x == own[0]) {
+                    continue;
+                }
+                for axis in 0..3 {
+                    for side in [0, SIDE] {
+                        let mut face = (0..CORNERS * CORNERS).map(|n| {
+                            let mut at = [0; 3];
+                            at[axis] = side;
+                            at[(axis + 1) % 3] = (n % CORNERS) as i32;
+                            at[(axis + 2) % 3] = (n / CORNERS) as i32;
+                            own[number(at)]
+                        });
+                        let first = face.next();
+                        if face.all(|x| Some(x) == first) {
+                            continue;
+                        }
+                        let mut beside = *at;
+                        beside[axis] += if side == 0 { -1 } else { 1 };
+                        let there = (0..3).all(|i| beside[i] >= 0 && beside[i] * SIDE < grid.count[i]);
+                        if there && asked.insert(beside) {
+                            next.push(beside);
+                        }
+                    }
+                }
+                all.insert(*at, Block { inside: own });
+            }
+        }
+        open = next;
+    }
+    Ok(all)
+}
+
+/// A place where an edge of the grid goes through the surface.
+struct Crossing {
+    /// The lower end of the edge.
+    corner: Cell,
+    axis: usize,
+    /// The lower end is inside.
+    leaves: bool,
+    place: Vec3,
+    normal: Vec3,
+    /// The function has no zero there: something else begins, or the box ends.
+    cut: bool,
+}
+
+fn crossings(form: &mut dyn Form, grid: &Grid, blocks: &HashMap<Cell, Block>) -> Result<Vec<Crossing>, Error> {
+    let mut order: Vec<&Cell> = blocks.keys().collect();
+    order.par_sort_unstable();
+    let mut all: Vec<Crossing> = order
+        .par_iter()
+        .flat_map_iter(|at| {
+            let own = &blocks[*at].inside;
+            let mut found = Vec::new();
+            for n in 0..SIDE.pow(3) {
+                let local = [n % SIDE, n / SIDE % SIDE, n / SIDE / SIDE];
+                let here = own[number(local)];
+                for axis in 0..3 {
+                    let mut end = local;
+                    end[axis] += 1;
+                    if own[number(end)] != here {
+                        found.push(Crossing {
+                            corner: std::array::from_fn(|i| at[i] * SIDE + local[i]),
+                            axis,
+                            leaves: here,
+                            place: [0.0; 3],
+                            normal: [0.0; 3],
+                            cut: false,
+                        });
+                    }
+                }
+            }
+            found
+        })
+        .collect();
+    // between a place inside and one outside: halve the way until it is 1/2048 of a cell
+    let mut ways: Vec<[f32; 2]> = all.iter().map(|c| if c.leaves { [0.0, 1.0] } else { [1.0, 0.0] }).collect();
+    let along = |c: &Crossing, t: f32| {
+        let mut place = grid.place(c.corner);
+        place[c.axis] += t * grid.cell;
+        place
+    };
+    let mut last = Vec::new();
+    for _ in 0..11 {
+        let middles: Vec<Vec3> = all.iter().zip(&ways).map(|(c, way)| along(c, 0.5 * (way[0] + way[1]))).collect();
+        last = form.ask(&middles)?;
+        for (way, said) in ways.iter_mut().zip(&last) {
+            way[usize::from(!inside(*said))] = 0.5 * (way[0] + way[1]);
+        }
+    }
+    for ((c, way), said) in all.iter_mut().zip(&ways).zip(&last) {
+        c.place = along(c, 0.5 * (way[0] + way[1]));
+        c.cut = said.distance < -0.01 * grid.cell;
+    }
+    let places: Vec<Vec3> = all.iter().map(|c| c.place).collect();
+    let slopes = slopes(form, &places, 0.02 * grid.cell)?;
+    for (c, slope) in all.iter_mut().zip(slopes) {
+        c.normal = unit(slope);
+    }
+    // where something is cut off, only the question "ours or not" tells which way it faces
+    let cut: Vec<usize> = (0..all.len()).filter(|i| all[*i].cut || all[*i].normal == [0.0; 3]).collect();
+    let around: Vec<Vec3> = (0..27)
+        .map(|n| [n % 3 - 1, n / 3 % 3 - 1, n / 9 - 1].map(|i| i as f32))
+        .filter(|to| *to != [0.0; 3])
+        .map(unit)
+        .collect();
+    let places: Vec<Vec3> = cut
+        .iter()
+        .flat_map(|i| around.iter().map(|to| add(all[*i].place, scale(*to, 0.4 * grid.cell))))
+        .collect();
+    let said = form.ask(&places)?;
+    for (i, said) in cut.iter().zip(said.chunks(around.len())) {
+        let out = said.iter().zip(&around).filter(|(said, _)| !inside(**said));
+        all[*i].normal = unit(out.fold([0.0; 3], |sum, (_, to)| add(sum, *to)));
+    }
+    Ok(all)
+}
+
+/// The edges of a cell are numbered by axis, then by where they lie along the two axes after it.
+fn edge(axis: usize, first: usize, second: usize) -> usize {
+    4 * axis + first + 2 * second
+}
+
+/// Which edges of a cell belong to one piece of surface. Both cells beside a face join its edges in the same way, so the
+/// pieces fit and the surface stays closed.
+fn pieces(inside: [bool; 8], crossed: &[u32; 12]) -> [u8; 12] {
+    let mut of: [u8; 12] = std::array::from_fn(|i| i as u8);
+    let mut join = |a: usize, b: usize| {
+        let (keep, gone) = (of[a].min(of[b]), of[a].max(of[b]));
+        of.iter_mut().filter(|x| **x == gone).for_each(|x| *x = keep);
+    };
+    for axis in 0..3 {
+        let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+        for side in 0..2 {
+            // edges along u lie at v = 0 and 1, edges along v at u = 0 and 1
+            let along_u = |at_v: usize| edge(u, at_v, side);
+            let along_v = |at_u: usize| edge(v, side, at_u);
+            let four = [along_u(0), along_u(1), along_v(0), along_v(1)];
+            let met: Vec<usize> = four.into_iter().filter(|e| crossed[*e] != NOBODY).collect();
+            if met.len() == 2 {
+                join(met[0], met[1]);
+            } else if met.len() == 4 {
+                // two corners across are inside: each is cut off by itself
+                for (at_u, at_v) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                    if inside[side << axis | at_u << u | at_v << v] {
+                        join(along_u(at_v), along_v(at_u));
+                    }
+                }
+            }
+        }
+    }
+    of
+}
+
+/// The place where the planes meet, as near as they let it. It may lie anywhere.
+fn meeting(planes: &[(Vec3, Vec3)]) -> (Vec3, Vec3) {
+    let count = planes.len() as f32;
+    let middle = scale(planes.iter().fold([0.0; 3], |sum, (place, _)| add(sum, *place)), 1.0 / count);
+    let mut a = [[0.0f64; 3]; 3];
+    let mut b = [0.0f64; 3];
+    for (place, normal) in planes {
+        let far = f64::from(dot(*normal, sub(*place, middle)));
+        for i in 0..3 {
+            b[i] += f64::from(normal[i]) * far;
+            for j in 0..3 {
+                a[i][j] += f64::from(normal[i]) * f64::from(normal[j]);
+            }
+        }
+    }
+    let (values, vectors) = eigen(a);
+    let most = values.iter().copied().fold(0.0, f64::max);
+    let mut way = [0.0f64; 3];
+    for (value, vector) in values.iter().zip(vectors) {
+        // directions in which the planes say nothing of weight stay in the middle
+        if *value > 0.05 * most {
+            let part = (0..3).map(|i| vector[i] * b[i]).sum::<f64>() / value;
+            (0..3).for_each(|i| way[i] += part * vector[i]);
+        }
+    }
+    (std::array::from_fn(|i| middle[i] + way[i] as f32), middle)
+}
+
+/// The same place, held in its cell.
+fn meet(planes: &[(Vec3, Vec3)], low: Vec3, cell: f32) -> Vec3 {
+    let (there, middle) = meeting(planes);
+    let held: Vec3 = std::array::from_fn(|i| there[i].clamp(low[i], low[i] + cell));
+    if held == there {
+        return there;
+    }
+    let off = |at: Vec3| planes.iter().map(|(place, normal)| dot(*normal, sub(at, *place)).powi(2)).sum::<f32>();
+    if off(held) < off(middle) { held } else { middle }
+}
+
+/// An edge or a corner of the form can lie in a cell whose edges do not tell of all its sides: a tip that comes through a
+/// face of the cell, say. So each corner that is not smooth looks around itself for all planes near it, and goes to the place
+/// where they meet, if the function agrees that this is on the surface.
+fn sharpen(form: &mut dyn Form, places: &mut [Vec3], cell: f32) -> Result<(), Error> {
+    let around: Vec<Vec3> = (0..27)
+        .map(|n| [n % 3 - 1, n / 3 % 3 - 1, n / 9 - 1].map(|i| i as f32))
+        .filter(|to| *to != [0.0; 3])
+        .map(unit)
+        .collect();
+    let mut open: Vec<usize> = (0..places.len()).collect();
+    for reach in [0.7, 0.35] {
+        let mut on: Vec<Vec3> = open
+            .iter()
+            .flat_map(|i| around.iter().map(|to| add(places[*i], scale(*to, reach * cell))))
+            .collect();
+        onto(form, &mut on, cell, cell, 4)?;
+        // Outside an edge the function is round, so a place that has come from there lies on the edge and sees neither
+        // side. A step inward it stands behind one of the two.
+        let out = slopes(form, &on, 0.02 * cell)?;
+        for (place, out) in on.iter_mut().zip(out) {
+            *place = sub(*place, scale(unit(out), 0.08 * cell));
+        }
+        let said = form.ask(&on)?;
+        let normals = slopes(form, &on, 0.02 * cell)?;
+        let count = around.len();
+        let asked: Vec<Option<Vec3>> = open
+            .par_iter()
+            .enumerate()
+            .map(|(n, i)| {
+                let own = n * count..(n + 1) * count;
+                let near = own.filter(|k| {
+                    let way = sub(on[*k], places[*i]);
+                    let steep = dot(normals[*k], normals[*k]);
+                    let near = said[*k].distance.abs() < 0.2 * cell && dot(way, way) < 1.2 * cell * cell;
+                    said[*k].ours && near && (0.01..100.0).contains(&steep)
+                });
+                // the plane before which it stands
+                let plane = |k: usize| {
+                    let steep = dot(normals[k], normals[k]);
+                    (sub(on[k], scale(normals[k], said[k].distance / steep)), unit(normals[k]))
+                };
+                let mut planes: Vec<(Vec3, Vec3)> = near.map(plane).collect();
+                // those that fit the others least still stood between two sides
+                for _ in 0..5 {
+                    if planes.len() < 8 {
+                        break;
+                    }
+                    let (there, _) = meeting(&planes);
+                    let off = |plane: &(Vec3, Vec3)| dot(plane.1, sub(there, plane.0)).abs();
+                    let (worst, far) = planes.iter().map(off).enumerate().fold((0, 0.0), |a, b| if b.1 > a.1 { b } else { a });
+                    if far < 0.01 * cell {
+                        break;
+                    }
+                    planes.swap_remove(worst);
+                }
+                if planes.len() < 4 {
+                    return None;
+                }
+                let (there, _) = meeting(&planes);
+                let way = sub(there, places[*i]);
+                let off = planes.iter().map(|(place, normal)| dot(*normal, sub(there, *place)).abs()).fold(0.0, f32::max);
+                (dot(way, way) < cell * cell && off < 0.05 * reach * cell).then_some(there)
+            })
+            .collect();
+        let tried: Vec<Vec3> = open.iter().zip(&asked).map(|(i, there)| there.unwrap_or(places[*i])).collect();
+        let said = form.ask(&tried)?;
+        let mut left = Vec::new();
+        for (((i, there), tried), said) in open.iter().zip(&asked).zip(&tried).zip(&said) {
+            if there.is_some() && said.distance.abs() < 0.01 * cell {
+                places[*i] = *tried;
+            } else {
+                left.push(*i);
+            }
+        }
+        open = left;
+    }
+    Ok(())
+}
+
+/// Eigenvalues and vectors of a symmetric matrix, by Jacobi's turns.
+fn eigen(mut a: [[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
+    let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0f64]];
+    for _ in 0..12 {
+        for (p, q) in [(0, 1), (0, 2), (1, 2)] {
+            if a[p][q].abs() < 1e-14 {
+                continue;
+            }
+            let theta = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
+            let t = theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt());
+            let t = if theta == 0.0 { 1.0 } else { t };
+            let c = 1.0 / (t * t + 1.0).sqrt();
+            let s = t * c;
+            for row in &mut a {
+                (row[p], row[q]) = (c * row[p] - s * row[q], s * row[p] + c * row[q]);
+            }
+            for k in 0..3 {
+                (a[p][k], a[q][k]) = (c * a[p][k] - s * a[q][k], s * a[p][k] + c * a[q][k]);
+            }
+            for row in &mut v {
+                (row[p], row[q]) = (c * row[p] - s * row[q], s * row[p] + c * row[q]);
+            }
+        }
+    }
+    ([a[0][0], a[1][1], a[2][2]], std::array::from_fn(|k| [v[0][k], v[1][k], v[2][k]]))
+}
+
+/// Moves places onto the surface, no farther than `most` in all.
+pub(crate) fn onto(form: &mut dyn Form, places: &mut [Vec3], cell: f32, most: f32, rounds: u32) -> Result<(), Error> {
+    let from = places.to_vec();
+    for _ in 0..rounds {
+        let slopes = slopes(form, places, 0.02 * cell)?;
+        let said = form.ask(places)?;
+        for (((place, slope), said), from) in places.iter_mut().zip(slopes).zip(said).zip(&from) {
+            let steep = dot(slope, slope);
+            if !(0.01..100.0).contains(&steep) {
+                continue;
+            }
+            let next = sub(*place, scale(slope, said.distance / steep));
+            let way = sub(next, *from);
+            if dot(way, way) <= most * most {
+                *place = next;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn contour(form: &mut dyn Form, space: [Vec3; 2], cell: f32, tell: &mut dyn FnMut(&str)) -> Result<Surface, Error> {
+    let refused = |code: &str, message: String, next: &str| Err(Error::new(Failure::Refused, code, message, next));
+    let [low, high] = space;
+    let good = (0..3).all(|i| low[i].is_finite() && high[i].is_finite() && high[i] > low[i]) && cell.is_finite() && cell > 0.0;
+    if !good {
+        return refused("form.space", format!("a form cannot be baked in the box {low:?} to {high:?} with cells of {cell} m"), "give a box with room and a cell above 0");
+    }
+    // the box begins beside the grid's planes, so that a flat side of it does not lie in one
+    let grid = Grid {
+        low: std::array::from_fn(|i| low[i] - 1.37 * cell),
+        cell,
+        count: std::array::from_fn(|i| ((high[i] - low[i]) / cell).ceil() as i32 + 3),
+    };
+    let cells = grid.count.map(|n| n as f32).iter().product::<f32>();
+    if cells > 1e13 || grid.count.iter().any(|n| *n > 200_000) {
+        return refused("form.too_fine", format!("{:?} cells of {cell} m are more than a bake can take", grid.count), "take a larger cell, or a smaller box");
+    }
+    let near = near(form, &grid)?;
+    let half = 0.5 * SIDE as f32 * cell;
+    let blocks_near: Vec<Vec3> = near.iter().map(|at| add(grid.place(at.map(|i| i * SIDE)), [half; 3])).collect();
+    let blocks = blocks(form, &grid, near)?;
+    let crossings = crossings(form, &grid, &blocks)?;
+    if crossings.is_empty() {
+        return refused("form.nothing", "the function has no surface in this box".into(), "is it the right thing, moment and box? A form thinner than a cell is not seen");
+    }
+    tell(&format!("{} blocks, {} places on the surface", blocks.len(), crossings.len()));
+
+    // the cells around each crossing
+    let mut cells: HashMap<Cell, [u32; 12]> = HashMap::new();
+    let around = |c: &Crossing| {
+        let (corner, axis) = (c.corner, c.axis);
+        [(0, 0), (1, 0), (1, 1), (0, 1)].map(|(du, dv)| {
+            let mut at = corner;
+            at[(axis + 1) % 3] -= du as i32;
+            at[(axis + 2) % 3] -= dv as i32;
+            (at, edge(axis, du, dv))
+        })
+    };
+    for (i, c) in crossings.iter().enumerate() {
+        for (at, edge) in around(c) {
+            cells.entry(at).or_insert([NOBODY; 12])[edge] = i as u32;
+        }
+    }
+    let mut order: Vec<Cell> = cells.keys().copied().collect();
+    order.par_sort_unstable();
+    struct Corner {
+        place: Vec3,
+        cut: bool,
+        smooth: bool,
+        normal: Vec3,
+    }
+    let made: Vec<([u8; 12], Vec<Corner>)> = order
+        .par_iter()
+        .map(|at| {
+            let crossed = &cells[at];
+            // which corners are inside follows from any crossed edge and the block; a cell without its block has none
+            let block = at.map(|i| i.div_euclid(SIDE));
+            let local = at.map(|i| i.rem_euclid(SIDE));
+            let inside: [bool; 8] = std::array::from_fn(|k| {
+                let at = [local[0] + (k as i32 & 1), local[1] + (k as i32 >> 1 & 1), local[2] + (k as i32 >> 2)];
+                blocks.get(&block).is_some_and(|block| block.inside[number(at)])
+            });
+            let of = pieces(inside, crossed);
+            let mut names: Vec<u8> = (0..12).filter(|e| crossed[*e] != NOBODY).map(|e| of[e]).collect();
+            names.sort_unstable();
+            names.dedup();
+            let corners = names.iter().map(|name| {
+                let own = (0..12).filter(|e| crossed[*e] != NOBODY && of[*e] == *name);
+                let own: Vec<&Crossing> = own.map(|e| &crossings[crossed[e] as usize]).collect();
+                let planes: Vec<(Vec3, Vec3)> = own.iter().map(|c| (c.place, c.normal)).collect();
+                let cut = own.iter().any(|c| c.cut);
+                let bend = planes.iter().flat_map(|a| planes.iter().map(move |b| dot(a.1, b.1))).fold(1.0, f32::min);
+                let normal = unit(planes.iter().fold([0.0; 3], |sum, (_, normal)| add(sum, *normal)));
+                Corner { place: meet(&planes, grid.place(*at), cell), cut, smooth: !cut && bend > 0.9, normal }
+            });
+            let corners: Vec<Corner> = corners.collect();
+            (of.map(|name| names.iter().position(|n| *n == name).map_or(u8::MAX, |i| i as u8)), corners)
+        })
+        .collect();
+    let mut first = Vec::with_capacity(made.len());
+    let mut surface = Surface::default();
+    let mut smooth = Vec::new();
+    let mut normals = Vec::new();
+    for (_, corners) in &made {
+        first.push(surface.places.len() as u32);
+        for corner in corners {
+            if corner.smooth {
+                smooth.push(surface.places.len());
+            }
+            surface.places.push(corner.place);
+            surface.cut.push(corner.cut);
+            normals.push(corner.normal);
+        }
+    }
+    // where nothing bends the corner goes onto the surface itself
+    let mut places: Vec<Vec3> = smooth.iter().map(|i| surface.places[*i]).collect();
+    onto(form, &mut places, cell, 0.5 * cell, 2)?;
+    for (i, place) in smooth.iter().zip(places) {
+        surface.places[*i] = place;
+    }
+
+    let index: HashMap<Cell, usize> = order.iter().enumerate().map(|(i, at)| (*at, i)).collect();
+    let quads: Vec<[u32; 4]> = crossings
+        .par_iter()
+        .map(|c| {
+            let corner = |(at, edge): (Cell, usize)| {
+                let i = index[&at];
+                first[i] + u32::from(made[i].0[edge])
+            };
+            let [upper, left, lower, right] = around(c).map(corner);
+            if c.leaves { [lower, right, upper, left] } else { [lower, left, upper, right] }
+        })
+        .collect();
+    let bent: Vec<usize> = {
+        // An edge can also run between corners that each see one side of it only.
+        let mut bent = vec![true; surface.places.len()];
+        smooth.iter().for_each(|i| bent[*i] = false);
+        for q in &quads {
+            let far = |a: usize, b: usize| dot(normals[q[a] as usize], normals[q[b] as usize]) < 0.9;
+            if far(0, 1) || far(1, 2) || far(2, 3) || far(3, 0) || far(0, 2) || far(1, 3) {
+                q.iter().for_each(|i| bent[*i as usize] = true);
+            }
+        }
+        (0..bent.len()).filter(|i| bent[*i] && !surface.cut[*i]).collect()
+    };
+    let mut places: Vec<Vec3> = bent.iter().map(|i| surface.places[*i]).collect();
+    sharpen(form, &mut places, cell)?;
+    for (i, place) in bent.iter().zip(places) {
+        surface.places[*i] = place;
+    }
+
+    // of the two ways to fold a quad the one whose middle lies nearer to the surface
+    let middle = |a: u32, b: u32| scale(add(surface.places[a as usize], surface.places[b as usize]), 0.5);
+    let middles: Vec<Vec3> = quads.iter().flat_map(|q| [middle(q[0], q[2]), middle(q[1], q[3])]).collect();
+    let said = form.ask(&middles)?;
+    for (q, said) in quads.iter().zip(said.chunks(2)) {
+        let [one, other] = [said[0], said[1]].map(|said| said.distance.abs());
+        let long = |a: u32, b: u32| {
+            let way = sub(surface.places[a as usize], surface.places[b as usize]);
+            dot(way, way)
+        };
+        let near = (one - other).abs() < 1e-3 * cell;
+        let by_first = if near { long(q[0], q[2]) <= long(q[1], q[3]) } else { one < other };
+        let [a, b, c, d] = *q;
+        surface.corners.extend(if by_first { [[a, b, c], [a, c, d]] } else { [[a, b, d], [b, c, d]] });
+    }
+    surface.near = blocks_near;
+    surface.found = crossings.iter().filter(|c| !c.cut).map(|c| c.place).collect();
+    Ok(surface)
+}

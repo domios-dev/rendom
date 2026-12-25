@@ -1,0 +1,117 @@
+//! Forms whose truth is known, and the shapes of the kit.
+use rayon::prelude::*;
+use rendom_core::Error;
+use rendom_core::math::Vec3;
+use rendom_form::*;
+
+fn plain(f: impl Fn(Vec3) -> f32 + Sync) -> impl FnMut(&[Vec3]) -> Result<Vec<Said>, Error> {
+    move |places| Ok(places.par_iter().map(|p| Said { distance: f(*p), ours: true }).collect())
+}
+
+fn quiet(_: &str) {}
+
+/// A box that is turned against the grid keeps its edges and corners, and needs few triangles.
+#[test]
+fn a_turned_box_is_a_box() {
+    let turn = rendom_core::math::turn_around(rendom_core::math::normalize([0.3, 0.5, 0.8]), 0.7);
+    let half = [0.9, 0.6, 0.4];
+    let mut form = plain(|p| {
+        let q = rendom_core::math::rotate_back(turn, p);
+        let d: Vec3 = std::array::from_fn(|i| q[i].abs() - half[i]);
+        let out = d.iter().map(|x| x.max(0.0).powi(2)).sum::<f32>().sqrt();
+        out + d[0].max(d[1]).max(d[2]).min(0.0)
+    });
+    let baked = bake(&mut form, [[-1.3; 3], [1.3; 3]], &Options::new(0.05), &mut quiet).unwrap();
+    let mesh = &baked.mesh;
+    println!("{:?}, {} of {} triangles, {} corners", baked.error, mesh.corners.len(), baked.before, mesh.places.len());
+    assert_eq!(mesh.open_edges(), 0);
+    // 10,828 triangles become the twelve of a box, each corner with a normal for each of its three sides
+    assert!(baked.error.largest < 1e-3 && baked.error.missed < 1e-3, "{:?}", baked.error);
+    assert_eq!((mesh.corners.len(), mesh.places.len()), (12, 24));
+    // each normal is that of a face
+    for normal in &mesh.normals {
+        let own = rendom_core::math::rotate_back(turn, *normal);
+        assert!(own.iter().any(|x| x.abs() > 0.9999), "{own:?}");
+    }
+    // the eight corners are there
+    for k in 0..8 {
+        let corner: Vec3 = std::array::from_fn(|i| if k >> i & 1 == 1 { half[i] } else { -half[i] });
+        let corner = rendom_core::math::rotate(turn, corner);
+        let near = mesh.places.iter().map(|p| (0..3).map(|i| (p[i] - corner[i]).powi(2)).sum::<f32>().sqrt()).fold(9.0, f32::min);
+        assert!(near < 1e-3, "corner {k}: {near}");
+    }
+}
+
+/// Two balls that touch, one of them wanted: it is closed, also where the other begins.
+#[test]
+fn one_thing_comes_out_of_a_common_function() {
+    let mut both = |places: &[Vec3]| {
+        let ball = |p: &Vec3, x: f32| ((p[0] - x).powi(2) + p[1] * p[1] + p[2] * p[2]).sqrt() - 0.5;
+        let said = places.iter().map(|p| {
+            let (a, b) = (ball(p, -0.3), ball(p, 0.3));
+            Said { distance: a.min(b), ours: a < b }
+        });
+        Ok(said.collect())
+    };
+    let baked = bake(&mut both, [[-1.0; 3], [1.0; 3]], &Options::new(0.04), &mut quiet).unwrap();
+    assert_eq!(baked.mesh.open_edges(), 0);
+    let [low, high] = baked.mesh.space();
+    assert!((low[0] + 0.8).abs() < 0.004 && high[0].abs() < 0.03, "{low:?} {high:?}");
+    assert!(baked.error.largest < 0.008, "{:?}", baked.error);
+}
+
+#[test]
+fn what_is_thinner_than_a_cell_is_named_as_lost() {
+    // a ball, and beside it a sheet of 4 mm, with cells of 50 mm
+    let mut form = plain(|p| {
+        let ball = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt() - 0.4;
+        let sheet = [p[0].abs() - 0.8, p[1].abs() - 0.8, (p[2] - 0.6).abs() - 0.002];
+        ball.min(sheet[0].max(sheet[1]).max(sheet[2]))
+    });
+    let baked = bake(&mut form, [[-1.0; 3], [1.0; 3]], &Options::new(0.05), &mut quiet).unwrap();
+    let mut only = plain(|p| (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt() - 0.4);
+    let ball = bake(&mut only, [[-1.0; 3], [1.0; 3]], &Options::new(0.05), &mut quiet).unwrap();
+    // the grid saw nothing of the sheet, and says so by what it did not find
+    assert_eq!(baked.mesh.corners.len(), ball.mesh.corners.len());
+    assert!(baked.error.lost > 0.2 && baked.error.missed > 0.1, "{:?}", baked.error);
+}
+
+/// All shapes of the kit, in their own box.
+#[test]
+fn the_shapes_of_the_kit_become_triangles() {
+    let size = [4.0, 4.0, 9.0];
+    for shape in rendom_kit::shapes() {
+        let values = shape.values_of(&[].into()).unwrap();
+        let mut form = plain(|p| shape.distance(p, size, 3, &values).unwrap());
+        let space = [size.map(|x| -0.5 * x), size.map(|x| 0.5 * x)];
+        let start = std::time::Instant::now();
+        let baked = bake(&mut form, space, &Options::new(0.04), &mut quiet).unwrap();
+        println!(
+            "{:<12} {:>7} of {:>7} triangles, {:.2} s, {:.1} M asked, {:?}",
+            shape.name.as_str(), baked.mesh.corners.len(), baked.before, start.elapsed().as_secs_f32(), baked.asked as f32 / 1e6, baked.error
+        );
+        assert_eq!(baked.mesh.open_edges(), 0, "{}", shape.name);
+        assert!(baked.error.most < 0.01, "{}: {:?}", shape.name, baked.error);
+        // the ring of the column touches its plate: a crevice of air that ends in nothing
+        assert!(baked.error.lost < 0.02, "{}: {:?}", shape.name, baked.error);
+    }
+}
+
+#[test]
+fn a_file_has_the_form_of_a_glb() {
+    let mut form = plain(|p| (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt() - 0.4);
+    let baked = bake(&mut form, [[-0.5; 3], [0.5; 3]], &Options::new(0.1), &mut quiet).unwrap();
+    let file = write_glb("ball", &[baked.mesh.clone(), baked.mesh], &Extras::new());
+    assert_eq!((&file[..4], file.len() % 4), (&b"glTF"[..], 0));
+    let word = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+    assert_eq!(word(8), file.len());
+    let text: serde_json::Value = serde_json::from_slice(&file[20..20 + word(12)]).unwrap();
+    assert_eq!(text["meshes"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn an_empty_box_is_refused() {
+    let mut form = plain(|_| 3.0);
+    let error = bake(&mut form, [[-0.5; 3], [0.5; 3]], &Options::new(0.1), &mut quiet).unwrap_err();
+    assert_eq!(error.code, "form.nothing");
+}
