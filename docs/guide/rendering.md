@@ -1,49 +1,35 @@
-# Rendering, Resuming, and Exporting a Film
+# Rendering, Resuming, and Exporting
 
-Draft and final use the **same `scene.json`**; the command says the quality.
+Render draft previews and full-resolution finals from the same `scene.json`, resume interrupted runs, and export checked MP4 clips.
 
-## List available qualities
+## Example
 
 ```sh
-rendom guide list qualities --json
+rendom scene new --name film_demo --by anna
+rendom clock set end 1 --by anna
+rendom scene add keep class=tower size=[10,10,20] on=ground --by anna
+rendom render draft --scene scene.json --range 0f..4f --out out/draft --dry-run
 ```
 
 ```json expect
-{"ok": true, "command": "guide list", "data": {"kind": "qualities", "items": [{"name": "draft"}]}}
+{"ok": true, "command": "render draft", "data": {"dry_run": true, "frame_count": 4}}
 ```
 
-- `draft` (default for `frame`): half size (`540x960`), `32` samples, 8-bit PNG, for checks and moving drafts.
-- `final`: full size (`1080x1920`), `32` samples, 16-bit PNG, for the film.
-- `look`: full size, `64` samples, 16-bit PNG, for single stills.
+## Five values
 
-## From scene to video clip
+- `--quality` (default `draft`): `draft` (540x960, 32 samples, 8-bit PNG), `look` (1080x1920, 64 samples, 16-bit PNG), `final` (1080x1920, 32 samples, 16-bit PNG); only `size`, `samples`, `half_size`, `denoise`, and `file` vary by quality.
+- `render draft|look|final --out DIR`: renders or resumes — re-running draws only missing or out-of-date frames (`--dry-run` plans without touching the GPU).
+- `--mode` & `--order`: `--mode gentle` shares the GPU smoothly with interactive work (default normal); `--order coarse` draws spread-out frames first (default sequential).
+- `job status --out DIR` & `doctor`: `job status` shows progress and out-of-date counts; `doctor` checks GPU, ffmpeg, `ffprobe`, and free disk space.
+- `export clip --scene scene.json --dir DIR --out clip.mp4`: encodes CFR BT.709 video (`--codec h264` default, or `h265`/`prores`, `--crf 18`), verifies with `ffprobe`, and writes `clip.json` (`--time FILE` shares one clock across scenes).
 
-1. **Check the machine:** `rendom doctor` checks GPU, driver, ffmpeg/ffprobe, free disk space, and other GPU users.
-2. **Dry-run a sequence:** `rendom render draft --scene scene.json --range 0f..24f --out out/draft --dry-run` checks scene and times, and names the frames that are up to date, out of date and missing. It needs no card and writes nothing.
-3. **Render or resume:** `rendom render draft --scene scene.json --out out/draft [--mode gentle] [--order coarse]`
-   - Use `--mode gentle` when sharing the GPU with interactive work; `--order coarse` renders spread-out frames first.
-   - **Resume:** the same command again, after a stop or a change, draws only what is missing or out of date. A changed strike makes the frames old that show it; a changed scene, shader or quality makes all old.
-   - **Watch:** `rendom job status --out out/draft` tells progress, time left, and the same three lists.
-4. **Verify frames:** `rendom film check --scene scene.json --dir out/draft` checks completeness, exposure, still stretches, and brightness jumps.
-5. **Export clip:** `rendom export clip --scene scene.json --dir out/draft --out out/draft/clip.mp4 [--codec h264|h265|prores] [--crf 18]` encodes constant-frame-rate BT.709 video, verifies it with `ffprobe`, and writes `clip.json` beside it.
+What is there already: `rendom scene show`. All values: `rendom guide list qualities`, `rendom help render draft`, `rendom help export clip`.
 
-## Several scenes with one time file
+## Picture
 
-`--time path/to/clock.json` gives several scenes one timeline, in `rendom frame`, `render`, `film check` and `export clip`.
+Run `rendom guide rendering --picture` to write `rendering.png` from the example above (a draft frame rendered from the 1-second film).
 
-## Quality rules and checks
+## Usual mistake
 
-- Only five fields may differ by quality: `size` (must match `scene.frame` 9:16 ratio or `quality.wrong_shape`), `samples`, `half_size`, `denoise`, and `file`.
-- Every frame is checked before and after it is written.
-
-## Checking `--quality` errors without the GPU
-
-```sh fail=2
-rendom frame --scene scene.json --at 0f --quality unknown_preset
-```
-
-```json expect
-{"ok": false, "command": "frame", "error": {"code": "quality.unknown"}}
-```
-
-Next: `rendom guide looking`, `rendom guide errors`, `rendom help render draft`.
+- Passing an unknown quality (`quality.unknown`) or a non-9:16 `scene.frame` (`quality.wrong_shape`): check `rendom guide list qualities`.
+- Deleting `out/draft` to redraw after an edit: re-run `rendom render draft` on the same folder so up-to-date frames are reused automatically.

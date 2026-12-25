@@ -18,11 +18,11 @@ rendom scene apply "scale keep 4/3 --axis z" "set west.size.z 12" --by anna
 
 ## Five values
 
-- `scene show [NAME]`: prints every object's place and size, or the written keys of one object, group, shot, part, or look.
-- `scene set PATH VALUE`: edits one key (`keep.size.z 32`, `looks.earth.values.roughness 0.3`, `s1.camera.vfov 30`, `tracks.lamp.glow [...]`); `null` removes a key.
-- `scene scale NAME FACTOR`: enlarges a thing or group (`4/3` = one third larger); add `--axis z` for height only while feet stay grounded.
-- `scene apply "CMD" ...`: commits several changes as one revision; `scene apply -` reads unquoted lines from stdin.
-- `--dry-run`: shows `changed`, `moved`, `on_screen`, `cameras_moved`, `wishes_kept`, and `tables_old` without writing `scene.json`.
+- `scene show [NAME]`: what is there already — lists objects, groups, looks, parts, and shots in `[right, away from the camera, up]` metres, or one item's written keys.
+- `scene set PATH VALUE`: edits keys with dotted paths (`keep.size.z 24`, `keep.look slate`, `looks.slate.preset wet_slate`, `s1.camera.vfov 30`); `null` removes a key.
+- `scene scale NAME FACTOR`: multiplies sizes (`4/3` = one third larger); add `--axis z` for height only (metres) while feet stay grounded.
+- `scene apply`: runs several edits as one revision — pass quoted commands, a file (`rendom scene apply lines.txt --by anna`), or stdin (`rendom scene apply - --by anna`) with one unquoted verb line each (`set tracks.win.glow [...]`, no `scene` prefix).
+- `--dry-run` (default off): previews without writing and omits empty keys; reports `changed`, `moved`, `on_screen`, `cameras_moved`, `wishes_kept` (wish camera backed up to keep screen height), and `tables_old` (run `rendom table make`).
 
 All values (`add`, `copy`, `rm`, `rename`, `move`, `swap`, `repeat`, `split`, `find`, `probe`, `pick`): `rendom help scene` and `rendom guide together`.
 
@@ -32,5 +32,5 @@ Run `rendom guide changing --picture` to write `changing.png` from the example a
 
 ## Usual mistake
 
-- Passing JSON with spaces on the command line in PowerShell (`cli.broken_json` or `scene.unknown_name`): pipe unquoted lines into `rendom scene apply -` or pass a file.
+- Putting JSON in single quotes on the command line (`cli.broken_json` in PowerShell): use dotted paths (`looks.slate.preset wet_slate`), or put unquoted lines in a file and run `rendom scene apply lines.txt --by anna`.
 - Running the same `move`, `scale`, `swap`, or `apply` twice and getting `"noop": true`: add `--again` to apply the change a second time.

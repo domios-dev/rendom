@@ -17,13 +17,13 @@ rendom size sheet door --out out/size_door.png
 
 ## Five values
 
-- `size`: full `[width, depth, height]` in metres (never half-sizes); may reference another object (`"keep"`, `"keep-2"`).
+- `size`: full `[width, depth, height]` along `[right, away from the camera, up]` in metres (never half-sizes); may reference another object (`keep`, `keep-2`).
 - `class`: real-world category (`person`, `door`, `block`, `wall`, `hall`, `tower`, `rock`, `stage`, `free`) checking height and longest side.
-- `size_reason`: required explanation for `class: "free"` or any size intentionally outside its class range (`size.outside_class`).
-- `scene scale NAME FACTOR`: enlarges a thing or group (`4/3` = one third larger; `--axis z` height only) while feet stay grounded.
-- `groups[].scale`: real-to-model ratio (`24` means 1 scene metre = 24 real metres for class checks without moving anything).
+- `size_reason` (default none): required explanation for `class=free` or any size intentionally outside its class range (`size.outside_class`).
+- `scene scale NAME FACTOR`: multiplies a thing or group (`4/3` = one third larger; `--axis z` height only) while feet stay grounded.
+- `groups[].scale` (default `1`): real-to-model ratio (`24` means 1 scene metre = 24 real metres for class checks without moving anything).
 
-All values (all 20 size classes): `rendom guide list classes` and `rendom help size sheet`.
+What is there already: `rendom scene show`. All 20 size classes: `rendom guide list classes` and `rendom help size sheet`.
 
 ## Picture
 

@@ -1,47 +1,8 @@
 # Errors, Envelopes, and Exit Codes
 
-Commands that work on a film print **one JSON envelope** on stdout. The manual (`rendom guide`, `rendom help`, `--help`) prints text, and an envelope with `--json`.
+Read structured JSON answers, map exit codes `0` and `2..6` to causes, and look up any error code with `rendom guide list errors`.
 
-## Envelope shapes
-
-Success (exit `0`):
-```json
-{"ok": true, "command": "frame", "data": { ... }, "next": []}
-```
-
-Failure (exit `2`..`6`):
-```json
-{"ok": false, "command": "frame", "error": {"code": "scene.missing", "message": "...", "next": "...", "file": "...", "line": 1, "more": []}}
-```
-
-- `code`: dotted lowercase identifier (e.g. `scene.unknown_key`, `clock.outside`, `scene.shot_overlap`).
-- `message`: one sentence naming the bad value or symbol.
-- `next`: actionable command or fix to try next.
-- `file`, `line` (optional): exact file and 1-based line number for JSON or shader errors.
-- `more` (optional): additional errors found in the same run.
-
-## Exit codes
-
-- `0`: success
-- `2`: usage error (bad flags, missing required flag, unknown command)
-- `3`: not found (missing file, unknown name, unknown strike, unknown topic/list, frame outside film)
-- `4`: conflict (somebody else has changed the same, or a job runs already; `rendom guide together`)
-- `5`: engine error (GPU, shader compile, ffmpeg, disk I/O)
-- `6`: refused by a check (invalid scene value, held or locked by somebody, overlapping shots, NaN/Inf pixel, brightness jump, wrong aspect ratio)
-
-## Live examples
-
-Missing scene file (exit `3`, never touches the GPU):
-
-```sh fail=3
-rendom frame --scene missing_scene.json --at 0f
-```
-
-```json expect
-{"ok": false, "command": "frame", "error": {"code": "scene.missing"}}
-```
-
-Unknown guide topic with `--json` (exit `3`, suggests nearest topics):
+## Example
 
 ```sh fail=3
 rendom guide camra --json
@@ -51,14 +12,21 @@ rendom guide camra --json
 {"ok": false, "command": "guide", "error": {"code": "cli.unknown_topic"}}
 ```
 
-## List all error codes from the binary
+## Five values
 
-```sh
-rendom guide list errors --json
-```
+- `ok` & `command`: `true` carries `data` and `next`; `false` carries `error` (`code`, `message`, `next`, optional `file`, `line`, `more`).
+- Exit `2` (usage) & `3` (not found): `2` = bad flags or unknown command (`cli.usage`); `3` = missing file, unknown name/strike/topic, or frame outside film (`scene.missing`, `clock.outside`, `cli.unknown_topic`).
+- Exit `4` (conflict): another author edited the same key (`scene.conflict`) or a render job is already running.
+- Exit `5` (engine): GPU error, shader compile (`shader.compile`), ffmpeg, or disk I/O failure.
+- Exit `6` (refused by check): invalid scene value, held or locked item, overlapping shots (`scene.shot_overlap`), NaN pixel, or wrong aspect ratio (`--json` adds envelopes to `guide` and `help`, default plain text).
 
-```json expect
-{"ok": true, "command": "guide list", "data": {"kind": "errors", "items": [{"code": "cli.usage"}]}}
-```
+All values (every error code by command): `rendom guide list errors` and `rendom guide list errors <code_or_command>`.
 
-`rendom guide list errors` names the codes of every command; `rendom guide list errors scene set` or `rendom guide list errors place.overlap` has the full text.
+## Picture
+
+Run `rendom guide errors --picture` to write `errors.png` from the example above (the JSON error envelope and exit-code card produced by running the failing command).
+
+## Usual mistake
+
+- Ignoring `error.next` or parsing `rendom guide` output as JSON without `--json`: operational commands always emit one JSON line; manual commands print text unless `--json` is passed.
+- Guessing what an error code means instead of running `rendom guide list errors <code_or_command>`.

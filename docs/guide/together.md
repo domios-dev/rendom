@@ -18,13 +18,13 @@ rendom scene log --since 2
 
 ## Five values
 
-- `--base-rev N`: revision you read from `scene show`; edits to **other** keys merge cleanly, while a clash on the same key refuses (`scene.conflict`); `--expect-rev N` refuses any change at all.
+- `--base-rev N` (default: latest): revision you read from `rendom scene show`; edits to **other** keys merge cleanly, while a clash on the same key refuses (`scene.conflict`); `--expect-rev N` refuses any change at all.
 - `scene hold` / `release`: reserves an object or key (`keep.size`) for `--by NAME`, blocking others (`scene.held`) including indirect moves.
 - `scene lock` / `unlock`: protects an approved object from everyone until unlocked.
 - `scene log` / `diff`: lists revisions (`--since N`), authors, and commands, or compares two revisions (`scene diff 2 4`); works on `--scene clock.json` too.
 - `scene undo`: reverts the last revision (`--to N` jumps to revision `N`) as a new revision so nothing is lost; pass `--including NAME` to undo another author's work (`scene.undo_others`) or `--again` to step further back.
 
-All values: `rendom help scene undo`, `rendom help scene hold`, `rendom guide errors`.
+What is there already (current `rev` and holds): `rendom scene show`. All values: `rendom help scene undo`, `rendom help scene hold`, `rendom guide errors`.
 
 ## Picture
 
@@ -32,5 +32,5 @@ Run `rendom guide together --picture` to write `together.png` from the example a
 
 ## Usual mistake
 
-- Running `scene undo` over another author's revision without `--including` (`scene.undo_others`): check `rendom scene log`, then pass `--including <name>`.
-- Breaking `scene.json` by hand (`scene.invalid_json`): `rendom scene undo` restores the last good revision and saves the broken text under `broken_text_kept_in`.
+- Running `scene undo` over another author's revision without `--including` (`scene.undo_others`): inspect `rendom scene log` first, then pass `--including <name>`.
+- Breaking `scene.json` by hand (`scene.invalid_json`): `rendom scene undo` restores the last good revision and keeps the broken text under `broken_text_kept_in`.

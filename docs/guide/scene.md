@@ -1,65 +1,38 @@
 # Scene JSON Format (`rendom.scene/1`)
 
-A scene file is one JSON object. Unknown keys are refused with file and line (`scene.unknown_key`).
+Reference the `rendom.scene/1` root keys, five `build.kind` object types, visibility switches, and external table layout.
 
-## Example root structure
+## Example
 
 ```json scene
 {
-  "schema": "rendom.scene/1",
-  "name": "sample",
-  "frame": [1080, 1920],
-  "seed": 11,
+  "schema": "rendom.scene/1", "name": "sample", "frame": [1080, 1920], "seed": 11,
   "objects": [
     {"name": "floor", "class": "stage", "size": [40, 40, 0.2], "at": [0, 0, -0.1], "look": "mat", "build": {"kind": "plane"}},
-    {"name": "box_a", "class": "block", "size": [1, 1, 1], "at": [0, 0, 0.5], "look": "mat"}
+    {"name": "box_a", "class": "block", "size": [1, 1, 1], "at": [0, 0, 0.5], "look": "mat", "casts": true, "seen": "both"}
   ],
   "groups": [{"name": "all_boxes", "members": ["box_a"], "scale": 1}],
-  "looks": {
-    "mat": {"kind": "material.plain", "values": {"colour": [0.4, 0.4, 0.4], "roughness": 0.8}},
-    "sun": {"kind": "light.key", "values": {"direction": [-0.5, -0.6, 0.62], "colour": [1.0, 0.93, 0.84], "strength": 2.5}}
-  },
+  "looks": {"mat": {"kind": "material.slate"}, "sun": {"kind": "light.key", "values": {"direction": [-0.5, -0.6, 0.62], "strength": 2.5}}},
   "tracks": {"pulse": [{"at": 0, "value": 0}, {"at": 1, "value": 1, "ease": "smooth"}]},
-  "shots": [
-    {"name": "s1", "from": 0, "to": 2, "shutter": 0, "camera": [
-      {"at": 0, "pos": [0, -6, 2], "target": [0, 0, 0.5], "vfov": 34}
-    ]}
-  ]
+  "shots": [{"name": "s1", "from": 0, "to": 2, "shutter": 0, "camera": [{"at": 0, "pos": [0, -6, 2], "target": [0, 0, 0.5], "vfov": 34}]}]
 }
 ```
 
-## Root keys
+## Five values
 
-- `schema` (required): must be `"rendom.scene/1"`.
-- `name` (required): film name, lowercase ASCII, digits, `_` or `.`.
-- `frame` (required): `[width, height]` in pixels; only the aspect ratio matters (`[1080, 1920]`).
-- `seed` (required): a whole number; another one gives other chance.
-- `film` (optional): `{distance, light, air, operators}` for custom Slang shaders and operators.
-- `objects` (required): list of visible objects.
-- `groups` (optional): list of `{name, members, scale}`.
-- `looks` (optional in schema, required for object materials): map of name to `{kind, surface, values}`.
-- `tracks` (optional): map of name to list of `{at, value, ease}`.
-- `shots` (required): ordered, non-overlapping list of `{name, from, to, shutter, camera}`.
+- Root keys: `schema` (`"rendom.scene/1"`), `name`, `frame` (`[1080, 1920]`), `seed`, `objects` (sizes/places in `[right, away from the camera, up]` metres), `shots`, plus optional `groups` (`members`, `scale` default `1`), `looks`, `tracks`, `film`, `parts`.
+- `build.kind` (default `"solid"`): `"solid"` (box, optional `extra`/`operators`), `"pieces"` (many boxes in `table`), `"points"` (point `table`), `"plane"` (flat top face), `"field"` (bounds for `film.distance`).
+- `seen` (default `"both"`): `"both"`, `"direct"` (hidden from mirrors), `"mirror"` (only in reflections; casts no shadow or light).
+- `casts` (default `true`): `false` casts no shadow and emits no light — for snow, sparks, dust.
+- External `table`: `{"file": "tables/wall.json", "digest": "<sha256>"}` storing `maker` (`script`, `parameters`, `digest`) and `columns` (or binary `.rtab`).
 
-## Object keys and `build.kind`
+What is there already: `rendom scene show`. All values: `rendom guide changing`, `rendom guide places`, `rendom guide parts`, `rendom guide tables`.
 
-Required: `name` (no dots), `class` (string), `size` (`[x, y, z]` in metres, all > 0), `at` (`[x, y, z]` in metres), `look` (key in `looks`).
-Optional: `yaw` (degrees around Z, default `0`), `seen` (`"both"`, `"direct"`: no mirror shows it, `"mirror"`: only mirrors show it, and it casts no shadow and no light; not for `field`), `casts` (default `true`; `false`: light does not notice it, so it casts no shadow and gives no light; for small things in the air such as snow, sparks or birds; not for `field`), `size_reason` (string), `build` (default `{"kind": "solid"}`, a box of `size`).
+## Picture
 
-Five `build.kind` values:
-- `"solid"` (default when `"build"` is omitted): one box of `size`. Optional `extra` (1-row attribute table) and `operators`.
-- `"pieces"`: many boxes in `table` (inline or external file), optional `operators`.
-- `"points"`: many points in `table`, optional `operators`.
-- `"plane"`: flat horizontal top face of the object's box (`z = at[2] + size[2] / 2`).
-- `"field"`: distance field drawn by `film.distance` (`size` and `at` give its bounds).
+Run `rendom guide scene --picture` to write `scene.png` from the example above (the slate block on the ground plane from the `rendom.scene/1` file).
 
-## Names and external tables
+## Usual mistake
 
-- Objects and groups share one name space. Dots are forbidden in object and group names.
-- Piece/point `table` values count from the object's `at` with `yaw = 0` (object space).
-- Large tables can live outside `scene.json`: `"table": {"file": "tables/wall.json", "digest": "<sha256>"}`.
-  The external file uses `"schema": "rendom.table/1"` with `maker` (`script`, `parameters`, `digest`) and `columns`.
-
-This is the plain form. Relations, parts and repeats: `rendom guide parts`.
-
-Next: `rendom guide sizes`, `rendom guide places`, `rendom guide motions`.
+- Writing an unknown key (`scene.unknown_key`) or putting a dot in an object or group name: objects and groups share one dot-free namespace.
+- Editing `scene.json` by hand instead of using `rendom scene set` or `rendom scene apply`: commands validate classes, relations, and revisions before writing.

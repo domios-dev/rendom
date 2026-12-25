@@ -6,29 +6,29 @@ Add low ground mist, distance haze, cloud bands, and backlit air around the scen
 
 ```sh
 rendom scene new --name fog_demo --by anna
-rendom scene set looks.fog '{"preset":"ground_mist","values":{"dense":0.015,"height":5,"floor":0,"key":0.8,"patches":0.5}}' looks.sun '{"preset":"moonlight","values":{"direction":[-0.25,1.0,0.28],"strength":2.0}}' --by anna
-rendom scene add keep class=tower size=[10,10,22] on=ground look=earth --by anna
+rendom scene add keep class=tower size=[10,10,20] on=ground look=earth --by anna
+rendom scene set looks.fog.preset ground_mist looks.fog.values.dense 0.05 looks.fog.values.height 4 looks.fog.values.floor 0 looks.fog.values.haze 0.0025 looks.fog.values.patches 0.9 looks.fog.values.patch_size 6 looks.fog.values.key 1.4 --by anna
 ```
 
 ```json expect
-{"ok": true, "command": "scene add", "data": {"rev": 3, "check": {"failed": 0}}}
+{"ok": true, "command": "scene set", "data": {"rev": 3, "check": {"failed": 0}}}
 ```
 
 ## Five values
 
-- `dense`: thickness of ground mist at its foot (`0` clear air, `0.02` light mist, `0.08` thick bank wrapping the base).
-- `height` & `floor`: ground/water height (`floor: 0`) and how many metres high the mist rises before fading out.
-- `haze`: even distance veil everywhere (`0` sharp far hills, `0.004` far towers fade softly into the sky).
-- `key`: how brightly key and rim lights glow in the mist (`0` flat dark fog, `2.5` luminous backlit veil).
-- `patches`: unevenness of the mist (`0` smooth layer, `0.6` drifting wisps; `bands` adds higher strips, `dawn_colour` follows `sky.dawn`).
+- `dense` (default `0.02`, `1/m`): mist thickness at its foot — at 50 m camera distance, `0.02` is a light veil and `0.05`–`0.07` wraps tower feet thickly (`0` off).
+- `height` & `floor` (defaults `2.5 m`, `0 m`): `floor` is ground/water height in `[right, away from the camera, up]` metres; `height` is how high the mist rises before fading out so tops stay clear.
+- `haze` (default `0.0004`, `1/m`): even distance veil everywhere — `0.0004` crisp air, `0.002`–`0.004` softens 100–200 m backgrounds while keeping a 50 m tower sharp.
+- `patches` & `patch_size` (defaults `0.6`, `18 m`): `patches` (`0` smooth layer, `0.9` broken wisps) needs `patch_size` smaller than your subject (`6 m` for an 8–10 m tower; `18 m` looks smooth across one tower).
+- `key` & `forward` (defaults `1`, `0.45`): how brightly key and rim lights glow in mist (`0` dark fog, `1.5` luminous mist; `bands` adds higher cloud strips, `dawn_colour` follows `sky.dawn`).
 
-All values (`colour`, `patch_size`, `bands`, `drift`, `forward`, `halo`, `far`): `rendom guide list materials fog`.
+What is there already (heights and looks): `rendom scene show`. All values and presets: `rendom guide list materials fog` and `rendom guide list presets`.
 
 ## Picture
 
-Run `rendom guide fog --picture` to write `fog.png` from the example above (luminous low mist pooling around the foot of the tower).
+Run `rendom guide fog --picture` to write `fog.png` from the example above (uneven drifting mist around the foot of the tower, clear top, and hazy distant horizon).
 
 ## Usual mistake
 
-- Setting `dense > 0` and seeing clear air: check `floor` and `height` against your scene's Z height (`floor: 0, height: 2` stays below `z = 2 m`).
-- Adding two `air.fog` entries (`look.twice`): at most one `air.fog` per scene.
+- Raising `patches` without shrinking `patch_size` (default `18 m`): patches wider than the tower look like a smooth layer.
+- Setting `floor` / `height` wrong for the scene's Z height, or adding a second `air.fog` (`look.twice`): check heights and existing looks with `rendom scene show`.

@@ -7,7 +7,7 @@ Generate thousands of masonry stones or falling snow flakes with built-in builde
 ```sh
 rendom scene new --name wall_demo --by anna
 rendom clock set end 3 --by anna
-rendom scene set looks.slate '{"kind":"material.slate","values":{"soaked":0.5}}' --by anna
+rendom scene set looks.slate.preset wet_slate --by anna
 rendom table make keep --builtin wall class=tower size=[10,10,18] on=ground look=slate with.thick=1.2 with.teeth=1.2 --land 1.5 --scene scene.json --by anna
 ```
 
@@ -18,12 +18,12 @@ rendom table make keep --builtin wall class=tower size=[10,10,18] on=ground look
 ## Five values
 
 - `--builtin NAME`: `wall` (straight wall, or 4-sided tower when `thick > 0`), `round_wall` (cylindrical tower), `scatter` (snow, ash, leaves in a volume).
-- `with.<knob>=VALUE`: builder knobs (`stone`, `course`, `thick`, `teeth`, `count`, `grain`, `seed`); re-running `table make` rebuilds the pieces.
-- `--land T` / `--fall T`: attaches `arrival` so stones fly in and stop dead at `T`, or `fall` so scattered flakes drift down from `T`.
-- `made_by`: `{"script": "stones.py", "with": {"seed": 1}}` beside `scene.json` with `def table(size, seed):` returning `{"id": ("u32", [...]), "rest_place": ("vec3", [...]), "full_size": ("vec3", [...])}`.
+- `with.<knob>=VALUE`: builder knobs (`stone` default `0.9 m`, `course` `0.45 m`, `thick` `0 m` on `wall` / `0.5 m` on `round_wall`, `teeth` `0 m`, `count` `300`, `seed` `1`); re-running `table make` rebuilds the pieces.
+- `--land T` / `--fall T` (defaults: resting from start): `--land` wires `arrival` so stones fly in and stop dead at `T`; `--fall` wires `fall` so scattered flakes drift down from `T`.
+- `made_by`: `{"script": "stones.py", "with": {"seed": 1}}` beside `scene.json` with `def table(size, seed):` returning `{"id": ("u32", [...]), "rest_place": ("vec3", [...]), "full_size": ("vec3", [...])}` in `[right, away from the camera, up]` object-space metres.
 - `table show` / `filter` / `set` / `clean` / `convert`: inspect or edit rows as one revision, prune unused files (`clean`), or convert JSON tables to binary `.rtab`.
 
-All values: `rendom guide list tables`, `rendom guide list tables wall` (or `round_wall`, `scatter`), `rendom help table`.
+What is there already: `rendom scene show`. All knobs and presets: `rendom guide list tables`, `rendom guide list tables wall` (or `round_wall`, `scatter`), `rendom guide list presets`, `rendom help table`.
 
 ## Picture
 

@@ -1,67 +1,51 @@
-# Film Shaders and Film Operators
+# Film Shaders and Custom Operators
 
-When built-in looks (`rendom guide list materials`) are not enough, supply custom Slang shaders beside `scene.json`. Paths are relative to `scene.json`.
+Write custom Slang shaders beside `scene.json` when built-in looks, lighting, fog, or geometry are not enough.
 
-## Example: custom surface shader (`lantern.slang`)
+## Example
 
-In `scene.json` (`"values"` is optional and may be `{}` if unused):
-```json
-"looks": {
-  "lantern": {
-    "kind": "material.film",
-    "surface": "lantern.slang",
-    "values": {"base": [0.70, 0.42, 0.12], "glow": [1.2, 0.55, 0.10]}
-  }
+```json scene
+{
+  "schema": "rendom.scene/1", "name": "shader_demo", "frame": [1080, 1920], "seed": 1,
+  "objects": [
+    {"name": "floor", "class": "stage", "size": [40, 40, 0.2], "at": [0, 0, -0.1], "look": "ground", "build": {"kind": "plane"}},
+    {"name": "lantern", "class": "block", "size": [0.8, 0.8, 1.0], "at": [0, 0, 0.5], "look": "glow"}
+  ],
+  "looks": {
+    "ground": {"kind": "material.plain", "values": {"colour": [0.03, 0.035, 0.045], "roughness": 0.6}},
+    "glow": {"kind": "material.film", "surface": "lantern.slang", "values": {"base": [0.7, 0.42, 0.12], "glow": [1.4, 0.65, 0.12]}},
+    "sun": {"kind": "light.key", "values": {"direction": [-0.5, -0.6, 0.62], "colour": [1.0, 0.93, 0.84], "strength": 2.4}}
+  },
+  "shots": [{"name": "s1", "from": 0, "to": 1, "camera": [{"at": 0, "pos": [0, -5, 1.5], "target": [0, 0, 0.5], "vfov": 34}]}]
 }
 ```
 
-In `lantern.slang` (saved beside `scene.json`):
-```slang
+```slang lantern.slang
 import film;
 import hit;
 import names;
-
-Surface film_surface(Hit hit, float pixel, FilmMoment moment)
-{
-    Surface s = plainSurface(hit.colour * filmValue3(LOOK_BASE), 0.5, hit.normal);
+Surface film_surface(Hit hit, float pixel, FilmMoment moment) {
+    Surface s = plainSurface(hit.colour * filmValue3(LOOK_BASE), 0.4, hit.normal);
     s.glow = filmValue3(LOOK_GLOW);
     return s;
 }
 ```
 
-- `hit.colour` is the per-piece colour attribute (`float3(1, 1, 1)` white by default).
-- `import names;` exposes `OBJECT_<UPPER>`, track values `filmValue(VALUE_<UPPER>)`, and this look's values `filmValue(LOOK_<UPPER>)` / `filmValue3(LOOK_<UPPER>)`.
+## Five values
 
-## `Surface` fields (types, units, and ranges)
+- `surface` (`material.film`): Slang file beside `scene.json` with `Surface film_surface(Hit hit, float pixel, FilmMoment moment)`; `plainSurface(colour, roughness, normal)` sets defaults (`metal 0`, `glow 0`, `mirror 0.04`, `chalk 0`; fade detail below `pixel`; assign to an existing object with `lantern.look glow`).
+- `import names;`: exposes `OBJECT_<UPPER>`, tracks `filmValue(VALUE_<UPPER>)`, and this look's values `filmValue(LOOK_<UPPER>)` / `filmValue3(LOOK_<UPPER>)`; `#include` resolves beside the shader and scene.
+- `film.distance`: `FieldPoint film_distance(float3 place, FilmMoment moment)` in `[right, away from the camera, up]` metres — required for `"build": {"kind": "field"}` (`scene.no_field`); the only hook that traces rays.
+- `film.light` & `film.air`: replace per-light shading (`lit`, `Light`) or add volumetric `{density, glow}` per metre without tracing rays.
+- `film.picture` & `film.operators`: custom post pass (`film_picture`) or GPU-only motion operators (writing static attributes fails with `operator.writes_static`).
 
-`plainSurface(colour, roughness, normal)` fills all seven fields; override what you need:
-- `float3 colour`: linear Rec.709 albedo (`0.0..1.0`).
-- `float roughness`: `0.03` mirror to `1.0` matte.
-- `float3 normal`: world-space unit normal (relief included).
-- `float metal`: `0.0` dielectric to `1.0` metal.
-- `float3 glow`: camera-visible linear self-emission (added directly to the pixel; triggers bloom above `1.0`). Does **not** cast light onto other objects — use `material.pane` or `light.small` to illuminate neighbours.
-- `float mirror`: straight-on reflection share (`0.0..0.2`; `0.04` default for dry stone).
-- `float chalk`: `0.0` smooth to `1.0` dusty edge brightening.
+What is there already: `rendom scene show`. All values: `rendom guide pictures`, `rendom guide motions`, `rendom guide materials`.
 
-## Five film shader hooks
+## Picture
 
-- `looks.<name>.surface` -> `Surface film_surface(Hit hit, float pixel, FilmMoment moment)`
-  `pixel` is one pixel's width at the hit in metres; fade fine detail below `pixel`.
-- `film.distance` -> `FieldPoint film_distance(float3 place, FilmMoment moment)`
-  Returns `{ float distance; uint object; float3 pattern_point; }`. Required for `"build": {"kind": "field"}` (`scene.no_field`).
-- `film.light` -> `float3 film_light(Hit hit, Surface surface, float3 view, float lit, Light light, FilmMoment moment)`
-  Replaces engine lighting for each `Light` (`float3 way`, `uint index`, `float3 colour`). `lit` is `1` free or `0` shadowed.
-- `film.picture` -> `float3 film_picture(uint2 pixel, FilmMoment moment)`
-  The last pass over the finished picture: see `rendom guide pictures`.
-- `film.air` -> `Air film_air(float3 place, FilmMoment moment)`
-  Returns `{ float density; float3 glow; }` per metre, added to fog.
+Run `rendom guide shaders --picture` to write `shaders.png` from the example above (the custom `lantern.slang` glowing amber block on the dark ground).
 
-Only `film_distance` traces rays. Surface, light, and air shaders never trace.
+## Usual mistake
 
-## Includes, film operators, and compile errors
-
-- `#include "helper.slang"` resolves relative to the shader file and the scene folder.
-- Custom GPU-only motion operators are declared in `"film": {"operators": [...]}` and cannot write static attributes (`operator.writes_static`).
-- Shader errors exit `5` with `shader.compile`, naming `file` and `line`.
-
-Next: `rendom guide looking`, `rendom guide errors`.
+- Expecting `Surface.glow` to light nearby objects: `glow` is camera-visible self-emission only; use `material.pane` or `light.small` to illuminate neighbours.
+- Broken `#include` or syntax error (`shader.compile`, exit 5): the JSON error names the exact `file` and `line`.

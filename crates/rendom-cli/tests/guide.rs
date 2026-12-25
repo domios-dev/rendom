@@ -23,7 +23,8 @@ use rendom_motion::evaluate::engine_operators;
 use rendom_output::{PngCompression, PngWriteOptions, encode_png_to_writer, read_png, read_png_from_reader};
 use rendom_render::Quality;
 use rendom_scene::Scene;
-use rendom_sheet::canvas::{image_to_srgb_rgb8_bytes, resize_rgb8};
+use rendom_sheet::canvas::{Canvas, image_to_srgb_rgb8_bytes, resize_rgb8};
+use rendom_sheet::font::{draw_text, draw_text_pill, wrap_text};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -1223,6 +1224,13 @@ fn every_non_gpu_example_in_guide_and_help_runs_and_matches_form() {
             if !starts_fresh_scene(&all_lines) {
                 seed_start_scene(temp.path());
             }
+            for aux in &blocks[..i] {
+                if let Some(filename) = aux.tag.strip_prefix("text ") {
+                    std::fs::write(temp.path().join(filename.trim()), &aux.body).unwrap();
+                } else if let Some(filename) = aux.tag.strip_prefix("slang ") {
+                    std::fs::write(temp.path().join(filename.trim()), &aux.body).unwrap();
+                }
+            }
             for line in lines {
                 let args = split_cmd(line);
                 let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -1318,6 +1326,13 @@ fn every_gpu_example_in_guide_and_help_runs_on_card_and_matches_form() {
             } else if !starts_fresh_scene(&all_lines) {
                 seed_start_scene(temp.path());
             }
+            for aux in &blocks[..i] {
+                if let Some(filename) = aux.tag.strip_prefix("text ") {
+                    std::fs::write(temp.path().join(filename.trim()), &aux.body).unwrap();
+                } else if let Some(filename) = aux.tag.strip_prefix("slang ") {
+                    std::fs::write(temp.path().join(filename.trim()), &aux.body).unwrap();
+                }
+            }
             for line in lines {
                 let step = split_cmd(line);
                 let step_refs: Vec<&str> = step.iter().map(String::as_str).collect();
@@ -1342,12 +1357,16 @@ fn every_gpu_example_in_guide_and_help_runs_on_card_and_matches_form() {
             );
             let actual = parse_envelope(&out);
             assert_eq!(actual["ok"], true);
-            assert_eq!(actual["data"]["check"]["verdict"], "pass");
             let rendered_file = temp.path().join(actual["data"]["file"].as_str().unwrap());
             assert!(rendered_file.exists(), "output file missing: {}", rendered_file.display());
             let img = read_png(&rendered_file).expect("rendered PNG must be readable");
-            assert_eq!(img.width(), 540);
-            assert_eq!(img.height(), 960);
+            if actual["command"] == "frame" {
+                assert_eq!(actual["data"]["check"]["verdict"], "pass");
+                assert_eq!(img.width(), 540);
+                assert_eq!(img.height(), 960);
+            } else {
+                assert!(img.width() > 0 && img.height() > 0);
+            }
 
             if let Some(next) = blocks.get(i + 1)
                 && next.tag == "json expect"
@@ -1359,17 +1378,17 @@ fn every_gpu_example_in_guide_and_help_runs_on_card_and_matches_form() {
             // For start.md, also verify that changing the tower changes the rendered image.
             if path.file_stem().and_then(|s| s.to_str()) == Some("start") {
                 let edit = run_rendom(
-                    &["scene", "move", "keep", "4", "0", "0", "--by", "anna"],
+                    &["scene", "set", "keep.size.z", "14", "--by", "anna"],
                     Some(temp.path()),
                 );
-                assert_eq!(edit.code, 0, "moving keep failed: {}", edit.stdout);
+                assert_eq!(edit.code, 0, "editing keep failed: {}", edit.stdout);
                 let out2 = run_rendom(
                     &["frame", "--scene", "scene.json", "--at", "0f", "--out", "out/still_1.png"],
                     Some(temp.path()),
                 );
-                assert_eq!(out2.code, 0, "moved render failed: {}", out2.stdout);
+                assert_eq!(out2.code, 0, "edited render failed: {}", out2.stdout);
                 let img2 = read_png(&temp.path().join("out/still_1.png")).unwrap();
-                assert!(img != img2, "moving keep must change the rendered picture");
+                assert!(img != img2, "changing keep must change the rendered picture");
             }
             ran_count += 1;
         }
@@ -1590,25 +1609,16 @@ Surface film_surface(Hit hit, float pixel, FilmMoment moment)
 // example-driven <= 60 kB pictures with freshness digest, and setting coverage.
 // ---------------------------------------------------------------------------
 
-/// Topics already converted to the new 5-part form (grows wave by wave until every topic is in).
-const CONVERTED_TOPICS: &[&str] = &[
-    "start",
-    "changing",
-    "camera",
-    "materials",
-    "lights",
-    "sky",
-    "fog",
-    "finish",
-    "places",
-    "sizes",
-    "parts",
-    "tables",
-    "time",
-    "clock",
-    "motions",
-    "together",
-];
+/// Returns every registered guide topic name in reading order.
+fn all_topic_names() -> Vec<String> {
+    let overview_env = parse_envelope(&run_rendom(&["guide", "--json"], None));
+    overview_env["data"]["topics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect()
+}
 
 const MAX_NON_EXAMPLE_LINES: usize = 40;
 const MAX_PICTURE_BYTES: usize = 60 * 1024;
@@ -1816,16 +1826,16 @@ fn validate_guide_picture(
 }
 
 #[test]
-fn converted_pages_have_five_parts_in_order_and_at_most_40_lines_beside_example() {
+fn every_page_has_five_parts_in_order_and_at_most_40_lines_beside_example() {
     let mut issues = Vec::new();
-    for topic in CONVERTED_TOPICS {
+    for topic in all_topic_names() {
         let raw = std::fs::read_to_string(guide_dir().join(format!("{topic}.md"))).unwrap();
-        issues.extend(validate_five_part_page(topic, &raw));
+        issues.extend(validate_five_part_page(&topic, &raw));
 
         // Rendered `rendom guide <topic>` output must keep the exact same 5 parts and <= 40 lines.
-        let out = run_rendom(&["guide", topic], None);
+        let out = run_rendom(&["guide", &topic], None);
         assert_eq!(out.code, 0, "guide {topic} failed: {}", out.stdout);
-        issues.extend(validate_five_part_page(topic, &out.stdout));
+        issues.extend(validate_five_part_page(&topic, &out.stdout));
     }
     assert!(
         issues.is_empty(),
@@ -1889,21 +1899,21 @@ fn picture_validator_asks_for_new_picture_when_example_changes() {
 }
 
 #[test]
-fn every_converted_guide_picture_matches_example_fits_60kb_and_cli_writes_it() {
+fn every_guide_picture_matches_example_fits_60kb_and_cli_writes_it() {
     let manifest_text = std::fs::read_to_string(manifest_path())
         .unwrap_or_else(|e| panic!("missing {}: {e}\nrun: {REGEN_CMD}", manifest_path().display()));
     let manifest: Value = serde_json::from_str(&manifest_text).unwrap();
 
     let mut issues = Vec::new();
-    for topic in CONVERTED_TOPICS {
+    for topic in all_topic_names() {
         let raw = std::fs::read_to_string(guide_dir().join(format!("{topic}.md"))).unwrap();
         let disk_png = std::fs::read(pictures_dir().join(format!("{topic}.png")))
             .unwrap_or_else(|e| panic!("missing picture for {topic}: {e}\nrun: {REGEN_CMD}"));
-        issues.extend(validate_guide_picture(topic, &raw, &disk_png, &manifest));
+        issues.extend(validate_guide_picture(&topic, &raw, &disk_png, &manifest));
 
         // Verify `rendom guide <topic> --picture` writes the exact embedded file and names it.
         let tmp = tempfile::tempdir().unwrap();
-        let plain = run_rendom(&["guide", topic, "--picture"], Some(tmp.path()));
+        let plain = run_rendom(&["guide", &topic, "--picture"], Some(tmp.path()));
         assert_eq!(plain.code, 0, "guide {topic} --picture failed: {}", plain.stdout);
         assert_plain_no_ansi(&plain);
         assert!(
@@ -1911,18 +1921,25 @@ fn every_converted_guide_picture_matches_example_fits_60kb_and_cli_writes_it() {
             "expected file name in output: {}",
             plain.stdout
         );
+        // `--picture` must also print the guide page itself.
+        assert!(
+            plain.stdout.contains("## Example") && plain.stdout.contains("## Usual mistake"),
+            "expected guide page text alongside --picture output for {topic}:\n{}",
+            plain.stdout
+        );
         let written = std::fs::read(tmp.path().join(format!("{topic}.png"))).unwrap();
         assert_eq!(written, disk_png, "embedded picture for {topic} differs from disk");
 
         // Verify `--picture custom/out.png --json`.
         let custom = format!("sub/{topic}_copy.png");
-        let j = run_rendom(&["guide", topic, "--picture", &custom, "--json"], Some(tmp.path()));
+        let j = run_rendom(&["guide", &topic, "--picture", &custom, "--json"], Some(tmp.path()));
         assert_eq!(j.code, 0, "guide {topic} --picture {custom} --json failed: {}", j.stdout);
         let env = parse_envelope(&j);
         assert_eq!(env["ok"], true);
-        assert_eq!(env["data"]["topic"], *topic);
+        assert_eq!(env["data"]["topic"], topic.as_str());
         assert_eq!(env["data"]["file"], custom);
         assert_eq!(env["data"]["bytes"].as_u64().unwrap() as usize, disk_png.len());
+        assert!(env["data"]["text"].as_str().unwrap().contains("## Example"));
         assert_eq!(std::fs::read(tmp.path().join(&custom)).unwrap(), disk_png);
     }
 
@@ -2120,6 +2137,71 @@ fn find_generated_png(dir: &Path) -> Option<PathBuf> {
     candidates.pop()
 }
 
+/// Renders a clean dark-slate diagnostic card from an error-example's real command & JSON envelope.
+fn render_error_card(cmd: &str, exit_code: i32, envelope: &Value) -> Image {
+    let mut canvas = Canvas::new(540, 340, [18, 22, 30]).unwrap();
+    canvas.fill_rect(0, 0, 540, 44, [26, 33, 46]);
+    draw_text(&mut canvas, 16, 14, "RENDOM JSON ENVELOPE & EXIT CODES", 16.0, [235, 240, 248], true);
+    draw_text_pill(
+        &mut canvas,
+        452,
+        11,
+        &format!("EXIT {exit_code}"),
+        13.0,
+        [255, 245, 230],
+        [185, 62, 54],
+        None,
+        8,
+        4,
+        true,
+    );
+
+    draw_text(&mut canvas, 16, 58, "$", 13.0, [130, 170, 220], true);
+    draw_text(&mut canvas, 30, 58, cmd, 13.0, [215, 226, 242], false);
+
+    canvas.fill_rect(14, 82, 512, 136, [12, 16, 22]);
+    canvas.stroke_rect_inside(14, 82, 512, 136, 1, [60, 74, 96]);
+    let pretty = serde_json::to_string_pretty(envelope).unwrap();
+    let mut y = 92;
+    for raw_line in pretty.lines() {
+        for wrapped in wrap_text(raw_line, 492, 12.0, false) {
+            if y > 202 {
+                break;
+            }
+            let color = if wrapped.contains("\"code\"") || wrapped.contains("\"ok\": false") {
+                [245, 148, 130]
+            } else if wrapped.contains("\"next\"") {
+                [140, 220, 175]
+            } else {
+                [210, 220, 232]
+            };
+            draw_text(&mut canvas, 24, y, &wrapped, 12.0, color, false);
+            y += 15;
+        }
+    }
+
+    let rows = [
+        ("0  ok", [95, 195, 135], "2  usage", [235, 185, 95], "3  not found", [235, 125, 105]),
+        ("4  conflict", [235, 160, 95], "5  engine", [225, 95, 95], "6  refused", [215, 135, 220]),
+    ];
+    for (r_idx, (a, ca, b, cb, c, cc)) in rows.iter().enumerate() {
+        let ry = 238 + (r_idx as i32) * 38;
+        draw_text_pill(&mut canvas, 16, ry, a, 12.0, [16, 20, 26], *ca, None, 8, 4, true);
+        draw_text_pill(&mut canvas, 190, ry, b, 12.0, [16, 20, 26], *cb, None, 8, 4, true);
+        draw_text_pill(&mut canvas, 364, ry, c, 12.0, [16, 20, 26], *cc, None, 8, 4, true);
+    }
+    draw_text(
+        &mut canvas,
+        16,
+        316,
+        "Lookup any code: rendom guide list errors <code>",
+        12.0,
+        [155, 172, 195],
+        false,
+    );
+    canvas.into_image().unwrap()
+}
+
 /// Generates `docs/guide/pictures/<topic>.png` directly from each page's `## Example` section
 /// and writes `docs/guide/pictures/manifest.json`.
 ///
@@ -2144,9 +2226,9 @@ fn make_guide_pictures() {
             .collect()
     });
 
-    for &topic in CONVERTED_TOPICS {
+    for topic in all_topic_names() {
         if let Some(f) = &filter
-            && !f.contains(topic)
+            && !f.contains(&topic)
         {
             continue;
         }
@@ -2158,11 +2240,16 @@ fn make_guide_pictures() {
 
         let temp = tempfile::tempdir().unwrap();
         let mut ran_sh = false;
+        let mut failed_card: Option<Image> = None;
         for block in &blocks {
             if block.tag == "json scene" {
                 std::fs::write(temp.path().join("scene.json"), &block.body).unwrap();
             } else if block.tag == "json time" {
                 std::fs::write(temp.path().join("time.json"), &block.body).unwrap();
+            } else if let Some(filename) = block.tag.strip_prefix("text ") {
+                std::fs::write(temp.path().join(filename.trim()), &block.body).unwrap();
+            } else if let Some(filename) = block.tag.strip_prefix("slang ") {
+                std::fs::write(temp.path().join(filename.trim()), &block.body).unwrap();
             } else if block.tag == "sh" || block.tag == "sh gpu" {
                 let lines: Vec<&str> = block
                     .body
@@ -2185,61 +2272,82 @@ fn make_guide_pictures() {
                         out.stdout, out.stderr
                     );
                 }
+            } else if let Some(code_str) = block.tag.strip_prefix("sh fail=") {
+                let expected_code: i32 = code_str.parse().unwrap();
+                let cmd_line = block
+                    .body
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty() && !l.starts_with('#'))
+                    .unwrap();
+                let args = split_cmd(cmd_line);
+                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                let out = run_rendom(&refs, Some(temp.path()));
+                assert_eq!(out.code, expected_code, "{topic}: `{cmd_line}`: {}", out.stdout);
+                let env = parse_envelope(&out);
+                failed_card = Some(render_error_card(cmd_line, out.code, &env));
             }
         }
 
-        // If the example did not write a PNG directly, render its scene or sheet from the example.
-        let png_path = match find_generated_png(temp.path()) {
-            Some(p) => p,
-            None => {
-                if !temp.path().join("clock.json").exists() && !temp.path().join("time.json").exists()
-                {
-                    let c = run_rendom(&["clock", "set", "end", "2", "--by", "anna"], Some(temp.path()));
-                    assert_eq!(c.code, 0, "{topic}: clock set failed: {}", c.stdout);
+        let img = if let Some(card) = failed_card {
+            card
+        } else {
+            let png_path = match find_generated_png(temp.path()) {
+                Some(p) => p,
+                None => {
+                    if !temp.path().join("clock.json").exists()
+                        && !temp.path().join("time.json").exists()
+                    {
+                        let c = run_rendom(
+                            &["clock", "set", "end", "2", "--by", "anna"],
+                            Some(temp.path()),
+                        );
+                        assert_eq!(c.code, 0, "{topic}: clock set failed: {}", c.stdout);
+                    }
+                    let render_args: &[&str] = match topic.as_str() {
+                        "tables" => &[
+                            "frame", "--scene", "scene.json", "--at", "1.5", "--quality", "draft",
+                            "--out", "out/guide_pic.png",
+                        ],
+                        "time" => &[
+                            "sheet", "--scene", "scene.json", "--at", "0,0.9,1.2", "--quality",
+                            "draft", "--out", "out/guide_pic.png",
+                        ],
+                        "clock" => &[
+                            "sheet", "--scene", "scene.json", "--strikes", "--quality", "draft",
+                            "--out", "out/guide_pic.png",
+                        ],
+                        "motions" => &[
+                            "sheet", "--scene", "scene.json", "--at", "0.35,0.7,1.1", "--quality",
+                            "draft", "--out", "out/guide_pic.png",
+                        ],
+                        "together" => &[
+                            "compare", "2", "4", "--scene", "scene.json", "--at", "0f",
+                            "--out", "out/guide_pic.png",
+                        ],
+                        _ => &[
+                            "frame", "--scene", "scene.json", "--at", "0f", "--quality", "draft",
+                            "--out", "out/guide_pic.png",
+                        ],
+                    };
+                    let frame = run_rendom(render_args, Some(temp.path()));
+                    assert_eq!(
+                        frame.code, 0,
+                        "{topic}: rendering example failed ({render_args:?}):\nstdout: {}\nstderr: {}",
+                        frame.stdout, frame.stderr
+                    );
+                    temp.path().join("out/guide_pic.png")
                 }
-                let render_args: &[&str] = match topic {
-                    "tables" => &[
-                        "frame", "--scene", "scene.json", "--at", "1.5", "--quality", "draft",
-                        "--out", "out/guide_pic.png",
-                    ],
-                    "time" => &[
-                        "sheet", "--scene", "scene.json", "--at", "0,0.9,1.2", "--quality", "draft",
-                        "--out", "out/guide_pic.png",
-                    ],
-                    "clock" => &[
-                        "sheet", "--scene", "scene.json", "--strikes", "--quality", "draft",
-                        "--out", "out/guide_pic.png",
-                    ],
-                    "motions" => &[
-                        "sheet", "--scene", "scene.json", "--at", "0.35,0.7,1.1", "--quality", "draft",
-                        "--out", "out/guide_pic.png",
-                    ],
-                    "together" => &[
-                        "compare", "2", "4", "--scene", "scene.json", "--at", "0f",
-                        "--out", "out/guide_pic.png",
-                    ],
-                    _ => &[
-                        "frame", "--scene", "scene.json", "--at", "0f", "--quality", "draft",
-                        "--out", "out/guide_pic.png",
-                    ],
-                };
-                let frame = run_rendom(render_args, Some(temp.path()));
-                assert_eq!(
-                    frame.code, 0,
-                    "{topic}: rendering example failed ({render_args:?}):\nstdout: {}\nstderr: {}",
-                    frame.stdout, frame.stderr
-                );
-                temp.path().join("out/guide_pic.png")
-            }
+            };
+            read_png(&png_path)
+                .unwrap_or_else(|e| panic!("{topic}: failed to read {}: {e}", png_path.display()))
         };
 
-        let img = read_png(&png_path)
-            .unwrap_or_else(|e| panic!("{topic}: failed to read {}: {e}", png_path.display()));
         let (bytes, w, h) = compress_guide_picture(&img);
         let dest = pictures_dir().join(format!("{topic}.png"));
         std::fs::write(&dest, &bytes).unwrap();
         manifest.insert(
-            topic.to_owned(),
+            topic.clone(),
             json!({
                 "example_sha256": digest,
                 "bytes": bytes.len(),
@@ -2252,4 +2360,199 @@ fn make_guide_pictures() {
 
     let manifest_json = serde_json::to_string_pretty(&manifest).unwrap() + "\n";
     std::fs::write(manifest_path(), manifest_json).unwrap();
+}
+
+fn find_posix_sh() -> Option<PathBuf> {
+    for candidate in [
+        r"C:\Program Files\Git\bin\sh.exe",
+        r"C:\Program Files\Git\usr\bin\sh.exe",
+        "/bin/sh",
+    ] {
+        let p = PathBuf::from(candidate);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn run_lines_in_powershell(lines: &[&str], cwd: &Path, expected_last: i32) -> Result<(), String> {
+    let bin_dir = Path::new(env!("CARGO_BIN_EXE_rendom")).parent().unwrap();
+    let old_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = vec![bin_dir.to_path_buf()];
+    paths.extend(std::env::split_paths(&old_path));
+    let new_path = std::env::join_paths(paths).unwrap();
+
+    // Run each line individually checking $LASTEXITCODE so every step is verified in PowerShell.
+    let mut script = String::from("$ErrorActionPreference = 'Continue'\n");
+    for (idx, line) in lines.iter().enumerate() {
+        let is_last = idx + 1 == lines.len();
+        script.push_str(line);
+        script.push('\n');
+        if is_last {
+            script.push_str(&format!(
+                "if ($LASTEXITCODE -ne {expected_last}) {{ Write-Error \"last exit $LASTEXITCODE != {expected_last}\"; exit 99 }}\nexit 0\n"
+            ));
+        } else {
+            script.push_str(
+                "if ($LASTEXITCODE -ne 0) { Write-Error \"step exit $LASTEXITCODE\"; exit 98 }\n",
+            );
+        }
+    }
+
+    let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .current_dir(cwd)
+        .env("PATH", new_path)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("failed to launch powershell.exe: {e}"))?;
+    if out.status.code() == Some(0) {
+        Ok(())
+    } else {
+        Err(format!(
+            "PowerShell exit {:?}\nscript:\n{script}\nstdout:\n{}\nstderr:\n{}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        ))
+    }
+}
+
+fn run_lines_in_posix_sh(
+    sh: &Path,
+    lines: &[&str],
+    cwd: &Path,
+    expected_last: i32,
+) -> Result<(), String> {
+    let bin_dir = Path::new(env!("CARGO_BIN_EXE_rendom")).parent().unwrap();
+    let old_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = vec![bin_dir.to_path_buf()];
+    paths.extend(std::env::split_paths(&old_path));
+    let new_path = std::env::join_paths(paths).unwrap();
+
+    let mut script = String::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let is_last = idx + 1 == lines.len();
+        if is_last {
+            script.push_str("set +e\n");
+            script.push_str(line);
+            script.push('\n');
+            script.push_str(&format!(
+                "code=$?; if [ \"$code\" -ne {expected_last} ]; then echo \"last exit $code != {expected_last}\" >&2; exit 99; fi\n"
+            ));
+        } else {
+            script.push_str("set -e\n");
+            script.push_str(line);
+            script.push('\n');
+        }
+    }
+
+    let out = Command::new(sh)
+        .args(["-c", &script])
+        .current_dir(cwd)
+        .env("PATH", new_path)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("failed to launch sh: {e}"))?;
+    if out.status.code() == Some(0) {
+        Ok(())
+    } else {
+        Err(format!(
+            "sh exit {:?}\nscript:\n{script}\nstdout:\n{}\nstderr:\n{}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        ))
+    }
+}
+
+/// Every `sh` example (and every CPU setup step of `sh gpu` examples) must run unmodified
+/// in BOTH Windows PowerShell and POSIX `sh`.
+#[test]
+fn every_sh_example_runs_in_powershell_and_sh() {
+    let sh_path = find_posix_sh().expect("POSIX sh (Git sh.exe or /bin/sh) must be available");
+    let mut checked = 0usize;
+
+    for topic in all_topic_names() {
+        let raw = std::fs::read_to_string(guide_dir().join(format!("{topic}.md"))).unwrap();
+        let blocks = parse_code_blocks(&raw);
+        for (i, block) in blocks.iter().enumerate() {
+            let (lines, expected_last): (Vec<&str>, i32) = if block.tag == "sh" {
+                (
+                    block
+                        .body
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                        .collect(),
+                    0,
+                )
+            } else if let Some(code_str) = block.tag.strip_prefix("sh fail=") {
+                (
+                    block
+                        .body
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                        .collect(),
+                    code_str.parse().unwrap(),
+                )
+            } else if block.tag == "sh gpu" {
+                // Verify all non-GPU setup commands in both shells (drop the final GPU render line).
+                let mut v: Vec<&str> = block
+                    .body
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                    .collect();
+                v.pop();
+                if v.is_empty() {
+                    continue;
+                }
+                (v, 0)
+            } else {
+                continue;
+            };
+
+            let prepare = |dir: &Path| {
+                if !starts_fresh_scene(&lines) {
+                    seed_start_scene(dir);
+                }
+                for aux in &blocks[..i] {
+                    if let Some(filename) = aux.tag.strip_prefix("text ") {
+                        std::fs::write(dir.join(filename.trim()), &aux.body).unwrap();
+                    } else if let Some(filename) = aux.tag.strip_prefix("slang ") {
+                        std::fs::write(dir.join(filename.trim()), &aux.body).unwrap();
+                    }
+                }
+            };
+
+            let ps_dir = tempfile::tempdir().unwrap();
+            prepare(ps_dir.path());
+            if let Err(err) = run_lines_in_powershell(&lines, ps_dir.path(), expected_last) {
+                panic!("docs/guide/{topic}.md failed in PowerShell:\n{err}");
+            }
+
+            let sh_dir = tempfile::tempdir().unwrap();
+            prepare(sh_dir.path());
+            if let Err(err) = run_lines_in_posix_sh(&sh_path, &lines, sh_dir.path(), expected_last)
+            {
+                panic!("docs/guide/{topic}.md failed in POSIX sh:\n{err}");
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked >= 15, "expected at least 15 cross-shell examples, checked {checked}");
+
+    // Negative proof: single-quoted JSON fails in PowerShell and is caught by this harness.
+    let bad_dir = tempfile::tempdir().unwrap();
+    let bad_lines = [
+        "rendom scene new --name bad --by anna",
+        r#"rendom scene set looks.slate '{"preset":"wet_slate"}' --by anna"#,
+    ];
+    assert!(
+        run_lines_in_powershell(&bad_lines, bad_dir.path(), 0).is_err(),
+        "single-quoted JSON must fail in PowerShell"
+    );
 }

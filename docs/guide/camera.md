@@ -7,29 +7,29 @@ Frame a subject by screen wishes or move the camera along keyframes inside non-o
 ```sh
 rendom scene new --name framing --by anna
 rendom scene add keep class=tower size=[10,10,30] on=ground --by anna
-rendom scene set s1.camera '{"eye_z":14,"vfov":34,"round":30,"want":{"keep":{"height":55,"x":50},"horizon_y":62}}' --by anna
+rendom scene set s1.camera "{}" s1.camera.eye_z 14 s1.camera.vfov 34 s1.camera.round 30 s1.camera.want.keep.height 55 s1.camera.want.keep.x 50 s1.camera.want.horizon_y 58 --by anna
 rendom camera solve s1
 ```
 
 ```json expect
-{"ok": true, "command": "camera solve", "data": {"shot": "s1", "pos": [0, 0, 0], "target": [0, 0, 0], "vfov": 34, "wishes": [{"what": "keep.height", "asked": 55, "got": 55}]}}
+{"ok": true, "command": "camera solve", "data": {"shot": "s1", "pos": [45.0, -78.0, 14.0], "target": [0.0, 0.0, 14.0], "vfov": 34, "wishes": [{"what": "keep.height", "asked": 55, "got": 55}]}}
 ```
 
 ## Five values
 
-- `want.<name>.height` / `x`: how tall (`0..100`) and where left-to-right (`0` left, `50` centre, `100` right) one object or group sits; `horizon_y` places the horizon from the top (`45` default).
-- `round`: degrees the camera walks around the subject (`0` straight front, `35` three-quarter view to the right, un-hiding things behind).
-- `eye_z`: camera height in metres (`2` human eye looking up; `18` elevated look down).
-- `vfov`: vertical lens angle in degrees (`24` tight telephoto, `34` natural, `55` wide dramatic).
-- `shutter`: motion blur share per frame (`0` sharp freeze, `0.5` filmic motion blur).
+- `want.<name>.height` / `x`: screen height (`0..100`) and horizontal centre (`0` left, `50` middle, `100` right) of one object or group; `horizon_y` places the horizon from the top (default `45`).
+- `round` (default `0`, `-180..180` deg): `0` straight front, `+30` walks right for a three-quarter view, `-30` walks left.
+- `eye_z`: camera height in metres (`[right, away from the camera, up]`; `2` eye level, `14` ~four floors up).
+- `vfov` (default `34` deg): vertical lens angle (`24` tight telephoto, `34` natural, `55` wide dramatic).
+- `shutter` (default `0`): motion blur share per frame (`0` sharp freeze, `0.5` filmic blur).
 
-All values (keyframe array `[{"at","pos","target","vfov","ease"}]`, `focus`, `aperture`, `shift`, extra shots `from`/`to`): `rendom help camera solve` and `rendom guide time`.
+What is there already (shot names and current camera): `rendom scene show`. `rendom camera solve SHOT` only answers and changes nothing; `scene set` already takes effect. Keyframes (`pos`, `target`, `ease`, `focus`, `aperture`, `shift`): `rendom help camera solve`.
 
 ## Picture
 
-Run `rendom guide camera --picture` to write `camera.png` from the example above (the tower filling 55% of frame height from a 30-degree three-quarter angle).
+Run `rendom guide camera --picture` to write `camera.png` from the example above (the 30 m tower at 55% of frame height from a 30-degree three-quarter angle).
 
 ## Usual mistake
 
-- Scaling an object and seeing it stay the same size on screen (`wishes_kept`): the wish camera backed up; raise `want.<name>.height` too, or use keyframe `pos`/`target`.
-- Cropping a wide subject left/right in 9:16 portrait (`cut_by_the_edge` or `camera.no_answer`): lower `height`, remove `horizon_y` (`null`), or widen `vfov`; verify with `rendom probe`.
+- Setting `s1.camera.eye_z` directly on a keyframe camera (`scene.unknown_key`): reset to a wish object first with `s1.camera "{}"` in the same `scene set` command.
+- Scaling an object and seeing it stay the same size on screen (`wishes_kept`) or clipping wide sides (`cut_by_the_edge`): raise `want.<name>.height`, or lower it / remove `horizon_y` (`null`) and verify with `rendom probe`.

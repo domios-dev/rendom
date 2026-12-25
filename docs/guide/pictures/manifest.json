@@ -1,7 +1,7 @@
 {
   "camera": {
-    "bytes": 45065,
-    "example_sha256": "550006a2f9592e5e8465786b40588656e6990467bed713bdae35fd121c839bdb",
+    "bytes": 45429,
+    "example_sha256": "d437585b1124e6173d79e275610b19f94893cece976920864cd9956cbf7ed5ca",
     "height": 347,
     "width": 195
   },
@@ -17,27 +17,39 @@
     "height": 390,
     "width": 294
   },
+  "errors": {
+    "bytes": 29127,
+    "example_sha256": "257e5230cd67f3fead86bedcef2d4c01e45e9aaf80a1963fef935871d9617588",
+    "height": 340,
+    "width": 540
+  },
   "finish": {
-    "bytes": 56794,
-    "example_sha256": "090676b42bee4be07fd1bd77edc1e9717399b23bb5432b48fc3ca3bfc4cc775b",
+    "bytes": 53538,
+    "example_sha256": "113d420c0ac8ee3385500be303b3ff85a31e9b01d85645ece7d85f432433995b",
     "height": 347,
     "width": 195
   },
   "fog": {
-    "bytes": 48068,
-    "example_sha256": "b3bb281e6a3716eb1e0b2ec51c76ca0f5e92ecf220559e266520a332d9616a0b",
+    "bytes": 49856,
+    "example_sha256": "52ca94ac7f930b0c46be122f4f527137cd4fffc786f621b19bc2baec3467fae6",
     "height": 347,
     "width": 195
   },
   "lights": {
-    "bytes": 54655,
-    "example_sha256": "faf3883e9f7e1cca5a31927d21a7a554eae43030c82a1f14869f4fb83daa37be",
+    "bytes": 46199,
+    "example_sha256": "0248044b7459998745c969c99a17cf0246c9af9b5927f92b6d5ac23414d2ace3",
+    "height": 295,
+    "width": 166
+  },
+  "looking": {
+    "bytes": 45728,
+    "example_sha256": "e40370a93009fd3f793dd54679cd73c8d1830f59532ba7cc558ecd4a59ea942d",
     "height": 347,
     "width": 195
   },
   "materials": {
-    "bytes": 49404,
-    "example_sha256": "8d1ff4e66aed27ee04634e1f68405581a2a0632f13c28d9dd561551d27c14771",
+    "bytes": 54214,
+    "example_sha256": "19a4aa8efe078d21c9c395845955cac502666fcd9586ad449276de4180e5e9a2",
     "height": 295,
     "width": 166
   },
@@ -49,15 +61,45 @@
   },
   "parts": {
     "bytes": 56316,
-    "example_sha256": "a9df9de43de5a58c63e7e910fa1f10e7e84481df67ba2fd2e7905908dba740db",
+    "example_sha256": "aeb5c3615d60400a4d2fc12b8f3fc8f294c86f2b28b92108b6fadf3c3f6ef79f",
     "height": 295,
     "width": 166
   },
-  "places": {
-    "bytes": 47059,
-    "example_sha256": "0ab6e6bb09dacc3f1e8517caa1e8a604b34c3198bd9b1f19b21ef08f2bc6b9b8",
+  "pictures": {
+    "bytes": 55920,
+    "example_sha256": "08887b1de8639e0feefa9a99a445bd07db09029b0823152509b75e670d493c1c",
     "height": 347,
     "width": 195
+  },
+  "places": {
+    "bytes": 47059,
+    "example_sha256": "13e8c3f427b1ff4bff5a3178d8fe0ebdbba7ea908c48d76c4dc2b72c68ca9ea0",
+    "height": 347,
+    "width": 195
+  },
+  "rendering": {
+    "bytes": 45728,
+    "example_sha256": "96ef22c0b359336b8fb4bebcd27e52d5126092ec0d5ae9ab5e94bac2bfd22e60",
+    "height": 347,
+    "width": 195
+  },
+  "scene": {
+    "bytes": 54311,
+    "example_sha256": "f2161a1fa9985b59651bb745e975c300c86315faa50b23ce64f373ac88e90e5a",
+    "height": 295,
+    "width": 166
+  },
+  "shaders": {
+    "bytes": 59024,
+    "example_sha256": "c1a8a355d1474df563a16bc077c04590cecbae26672625d4a2a9e9c215fc2d47",
+    "height": 347,
+    "width": 195
+  },
+  "sheets": {
+    "bytes": 60394,
+    "example_sha256": "850e8456f2f14a27d8ca9eabab3a15000f16ff9454d3d94df4d13b7d55fa38a6",
+    "height": 247,
+    "width": 332
   },
   "sizes": {
     "bytes": 23774,
@@ -66,26 +108,26 @@
     "width": 540
   },
   "sky": {
-    "bytes": 51243,
-    "example_sha256": "02ed237f8a22c1dd711b756ae456158ec4e0f23618b603d4136e5220d35717a6",
+    "bytes": 50049,
+    "example_sha256": "d8c9a464e215dc438ced3b025c67b9150025994ef46bbce78499e6f5dfcdbd79",
     "height": 347,
     "width": 195
   },
   "start": {
-    "bytes": 44682,
-    "example_sha256": "e7d6636b865c29749e276cda243a33a287fa78651427a3802834dab4a7b3032a",
-    "height": 347,
-    "width": 195
+    "bytes": 46883,
+    "example_sha256": "96265939708ccc7a0aa43bd588ecdfa26c2e23013e1f42616055f43430603230",
+    "height": 295,
+    "width": 166
   },
   "tables": {
-    "bytes": 47720,
-    "example_sha256": "c96d96d0397b952b1fd7bc7c863ac9c3d482e157d76bc49f71225b9f350b7bd0",
+    "bytes": 46848,
+    "example_sha256": "4e7d1c5e9235e3638d6f1df9f4ed43bac60c03e57d241d223a585f5bc90664d2",
     "height": 295,
     "width": 166
   },
   "time": {
     "bytes": 50388,
-    "example_sha256": "e6450069d401caff6c67d7c5f4b2e926724698cead3f283b2e77f49aff9ac81f",
+    "example_sha256": "8e0d0d796057e451105b942f139ccc44f9917768b7f9e529428a15851b44b986",
     "height": 234,
     "width": 332
   },

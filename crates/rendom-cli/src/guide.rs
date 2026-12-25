@@ -20,7 +20,7 @@ pub struct Topic {
     pub name: &'static str,
     pub summary: &'static str,
     pub markdown: &'static str,
-    pub picture: Option<&'static [u8]>,
+    pub picture: &'static [u8],
 }
 
 /// All manual topics, in reading order.
@@ -29,139 +29,139 @@ pub const TOPICS: &[Topic] = &[
         name: "start",
         summary: "Your first film: begin by a command, first still, first clip",
         markdown: include_str!("../../../docs/guide/start.md"),
-        picture: Some(include_bytes!("../../../docs/guide/pictures/start.png")),
+        picture: include_bytes!("../../../docs/guide/pictures/start.png"),
     },
     Topic {
         name: "scene",
         summary: "Scene JSON schema (rendom.scene/1), build kinds, external tables",
         markdown: include_str!("../../../docs/guide/scene.md"),
-        picture: None,
+        picture: include_bytes!("../../../docs/guide/pictures/scene.png"),
     },
     Topic {
         name: "sizes",
         summary: "Metres, full box sizes, size classes, model scale",
         markdown: include_str!("../../../docs/guide/sizes.md"),
-        picture: Some(include_bytes!("../../../docs/guide/pictures/sizes.png")),
+        picture: include_bytes!("../../../docs/guide/pictures/sizes.png"),
     },
     Topic {
         name: "places",
         summary: "Relations (on, left_of, front_of), screen placement, yaw, at",
         markdown: include_str!("../../../docs/guide/places.md"),
-        picture: Some(include_bytes!("../../../docs/guide/pictures/places.png")),
+        picture: include_bytes!("../../../docs/guide/pictures/places.png"),
     },
     Topic {
         name: "parts",
         summary: "Reusable parts with knobs, rows and rings (repeat), split",
         markdown: include_str!("../../../docs/guide/parts.md"),
-        picture: Some(include_bytes!("../../../docs/guide/pictures/parts.png")),
+        picture: include_bytes!("../../../docs/guide/pictures/parts.png"),
     },
     Topic {
         name: "tables",
         summary: "Built-in stone walls and snow scatter, Python scripts, table edits",
         markdown: include_str!("../../../docs/guide/tables.md"),
-        picture: Some(include_bytes!("../../../docs/guide/pictures/tables.png")),
+        picture: include_bytes!("../../../docs/guide/pictures/tables.png"),
     },
     Topic {
         name: "camera",
         summary: "Framing by wishes or keyframes, lens, round, shutter",
         markdown: include_str!("../../../docs/guide/camera.md"),
-        picture: Some(include_bytes!("../../../docs/guide/pictures/camera.png")),
+        picture: include_bytes!("../../../docs/guide/pictures/camera.png"),
     },
     Topic {
         name: "time",
         summary: "Ticks (48,000/s), time.json, strikes, --at forms, tracks",
         markdown: include_str!("../../../docs/guide/time.md"),
-        picture: Some(include_bytes!("../../../docs/guide/pictures/time.png")),
+        picture: include_bytes!("../../../docs/guide/pictures/time.png"),
     },
     Topic {
         name: "changing",
         summary: "Read and change a scene by commands: show, set, scale, apply, dry-run",
         markdown: include_str!("../../../docs/guide/changing.md"),
-        picture: Some(include_bytes!("../../../docs/guide/pictures/changing.png")),
+        picture: include_bytes!("../../../docs/guide/pictures/changing.png"),
     },
     Topic {
         name: "together",
         summary: "Several at once in one scene: names, conflicts, holds, log, undo",
         markdown: include_str!("../../../docs/guide/together.md"),
-        picture: Some(include_bytes!("../../../docs/guide/pictures/together.png")),
+        picture: include_bytes!("../../../docs/guide/pictures/together.png"),
     },
     Topic {
         name: "clock",
         summary: "clock.json: lines, words, strikes on words, a new take, subtitles",
         markdown: include_str!("../../../docs/guide/clock.md"),
-        picture: Some(include_bytes!("../../../docs/guide/pictures/clock.png")),
+        picture: include_bytes!("../../../docs/guide/pictures/clock.png"),
     },
     Topic {
         name: "motions",
         summary: "Pure-time operators, operator graphs, piece attributes",
         markdown: include_str!("../../../docs/guide/motions.md"),
-        picture: Some(include_bytes!("../../../docs/guide/pictures/motions.png")),
+        picture: include_bytes!("../../../docs/guide/pictures/motions.png"),
     },
     Topic {
         name: "materials",
         summary: "Surface materials, presets, wetness, snow, glowing panes",
         markdown: include_str!("../../../docs/guide/materials.md"),
-        picture: Some(include_bytes!("../../../docs/guide/pictures/materials.png")),
+        picture: include_bytes!("../../../docs/guide/pictures/materials.png"),
     },
     Topic {
         name: "lights",
         summary: "Key light, rim outline, spotlight cones, small lamps",
         markdown: include_str!("../../../docs/guide/lights.md"),
-        picture: Some(include_bytes!("../../../docs/guide/pictures/lights.png")),
+        picture: include_bytes!("../../../docs/guide/pictures/lights.png"),
     },
     Topic {
         name: "sky",
         summary: "Sky backdrop, moon disc, and night-to-dawn transition",
         markdown: include_str!("../../../docs/guide/sky.md"),
-        picture: Some(include_bytes!("../../../docs/guide/pictures/sky.png")),
+        picture: include_bytes!("../../../docs/guide/pictures/sky.png"),
     },
     Topic {
         name: "fog",
         summary: "Ground mist, distance haze, cloud bands, backlit air",
         markdown: include_str!("../../../docs/guide/fog.md"),
-        picture: Some(include_bytes!("../../../docs/guide/pictures/fog.png")),
+        picture: include_bytes!("../../../docs/guide/pictures/fog.png"),
     },
     Topic {
         name: "finish",
         summary: "Tone curve, exposure, contrast, bloom, grain, calm sampling",
         markdown: include_str!("../../../docs/guide/finish.md"),
-        picture: Some(include_bytes!("../../../docs/guide/pictures/finish.png")),
+        picture: include_bytes!("../../../docs/guide/pictures/finish.png"),
     },
     Topic {
         name: "pictures",
         summary: "The same film as ink and wash, pencil or two-ink print; a last pass of your own",
         markdown: include_str!("../../../docs/guide/pictures.md"),
-        picture: None,
+        picture: include_bytes!("../../../docs/guide/pictures/pictures.png"),
     },
     Topic {
         name: "shaders",
         summary: "Film Slang shaders (distance, surface, light, air) and film operators",
         markdown: include_str!("../../../docs/guide/shaders.md"),
-        picture: None,
+        picture: include_bytes!("../../../docs/guide/pictures/shaders.png"),
     },
     Topic {
         name: "looking",
         summary: "Rendering checked stills, reading pass timings and stderr logs",
         markdown: include_str!("../../../docs/guide/looking.md"),
-        picture: None,
+        picture: include_bytes!("../../../docs/guide/pictures/looking.png"),
     },
     Topic {
         name: "sheets",
         summary: "Choosing with the eyes: knob sheets, presets, contact sheets, compare, variants",
         markdown: include_str!("../../../docs/guide/sheets.md"),
-        picture: None,
+        picture: include_bytes!("../../../docs/guide/pictures/sheets.png"),
     },
     Topic {
         name: "rendering",
         summary: "Qualities, five-field rule, output formats, atomic checks",
         markdown: include_str!("../../../docs/guide/rendering.md"),
-        picture: None,
+        picture: include_bytes!("../../../docs/guide/pictures/rendering.png"),
     },
     Topic {
         name: "errors",
         summary: "JSON envelopes, exit codes (0, 2..6), error structure",
         markdown: include_str!("../../../docs/guide/errors.md"),
-        picture: None,
+        picture: include_bytes!("../../../docs/guide/pictures/errors.png"),
     },
 ];
 
@@ -473,7 +473,7 @@ pub fn run_guide(args: &[String], json_mode: bool) -> Output {
         "topic": topic.name,
         "summary": topic.summary,
         "commands": commands_json,
-        "has_picture": topic.picture.is_some(),
+        "has_picture": !topic.picture.is_empty(),
         "text": rendered,
     });
     Output::Json(Envelope {
@@ -483,18 +483,7 @@ pub fn run_guide(args: &[String], json_mode: bool) -> Output {
 }
 
 fn write_topic_picture(topic: &Topic, out_arg: Option<&str>, json_mode: bool) -> Output {
-    let Some(bytes) = topic.picture else {
-        return error_output(
-            "guide",
-            Error::new(
-                Failure::NotFound,
-                "cli.no_file",
-                format!("guide topic \"{}\" has no picture yet", topic.name),
-                format!("run `rendom guide {}` to read the page", topic.name),
-            ),
-            json_mode,
-        );
-    };
+    let bytes = topic.picture;
     let file_name = out_arg
         .map(str::to_owned)
         .unwrap_or_else(|| format!("{}.png", topic.name));
@@ -526,16 +515,19 @@ fn write_topic_picture(topic: &Topic, out_arg: Option<&str>, json_mode: bool) ->
             json_mode,
         );
     }
+    let rendered = render_markdown(topic.markdown);
     if !json_mode {
         return Output::Text {
-            text: format!("wrote {file_name} ({} bytes)\n", bytes.len()),
+            text: format!("wrote {file_name} ({} bytes)\n\n{rendered}", bytes.len()),
             exit: 0,
         };
     }
     let data = json!({
         "topic": topic.name,
+        "summary": topic.summary,
         "file": file_name,
         "bytes": bytes.len(),
+        "text": rendered,
     });
     Output::Json(Envelope {
         command: "guide".into(),
@@ -1779,6 +1771,7 @@ fn render_markdown(raw: &str) -> String {
                 s if s.starts_with("sh ") => "sh",
                 s if s.starts_with("json ") => "json",
                 s if s.starts_with("text ") => "text",
+                s if s.starts_with("slang ") => "slang",
                 other => other,
             };
             writeln!(out, "```{cleaned}").ok();

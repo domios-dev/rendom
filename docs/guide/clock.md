@@ -19,13 +19,13 @@ rendom clock show
 
 ## Five values
 
-- `clock set end N` / `NAME --at T`: creates `clock.json` (superseding `time.json`), sets duration in seconds, or adds a fixed strike (`--remove` deletes it).
+- `clock set end N` / `NAME --at T`: creates `clock.json` (supersedes `time.json`), sets duration in seconds (default 24 fps), or adds a fixed strike (`--remove` deletes it).
 - `clock import LINES TAKES`: reads `[[start_s, id, text], ...]` with `<id>_t1.wav`/`.mp3` and letter timings `<id>_t1.json` (`characters`, `character_start_times_seconds`, `character_end_times_seconds`).
-- `clock set NAME --on "id:words"`: binds a strike to spoken words (`--add 0.2`, `--edge end`, `--nth 2`); `clock set id --start 2.4` shifts a line with its strikes.
+- `clock set NAME --on "id:words"`: binds a strike to spoken words (`--add 0` default, `--edge start` default or `end`, `--nth 1` default); `clock set id --start 2.4` shifts a line with its strikes.
 - `clock retake ID TAKE`: replaces a voice take and reports `bound_strikes`, `fixed_strike_notices`, `frames_out_of_date`, and `scene_faults` (`--ripple` shifts later lines on `clock.overrun`).
 - `clock set mix FILE` & `clock export srt`: pins approved audio (`clock show --takes DIR` flags `clock.changed_file`) and writes subtitles.
 
-All values: `rendom help clock`, `rendom guide time`, `rendom guide together`.
+What is there already: `rendom clock show` and `rendom scene show`. All values: `rendom help clock`, `rendom guide time`, `rendom guide together`.
 
 ## Picture
 

@@ -22,12 +22,12 @@ Move boxes and pieces as pure functions of film time so any frame renders alone 
 ## Five values
 
 - `operator`: built-in motion (`arrival`, `strike`, `hang`, `stop`, `fall`, `swap`, `grow`, `noise`) or a custom entry in `film.operators`.
-- `land` / `at`: strike or seconds when pieces stop dead (`arrival`, `strike`, `swap`, `grow`) or begin moving (`hang`, `stop`, `fall`).
-- `flight` & `power`: travel span in seconds and speed curve (`1` even, `> 1` accelerates hard into the stop, `< 1` eases slowly).
-- `inputs`: optional earlier node name in `operators` (omit to start from rest; every node must feed the last: `operator.input`, `operator.unused`).
-- Attributes (`extra` / `table`): static object-space columns (`id`, `rest_place`, `full_size`, `rest_turn`, `seed`, `birth`, `group`, `colour`, `anchor_place`, `anchor_turn`, `pattern_offset`, `arrive`, `start_place`, `spin`, `lift`, `fall_after`, `fall_speed`) vs moving outputs (`place`, `turn`, `size`, `radius`); `birth` hides pieces before that tick, and `fall.floor` is world Z (`0` = ground).
+- `land` / `at` (required): strike or seconds when pieces stop dead (`arrival`, `strike`, `swap`, `grow`) or begin moving (`hang`, `stop`, `fall`).
+- `flight` & `power` (`arrival` defaults `0.62 s`, `2.2`): travel span in seconds and speed curve (`1` even, `> 1` whips hard into the stop, `< 1` eases slowly).
+- `inputs` (default: resting pieces): optional earlier node name in `operators` (every node must feed the last: `operator.input`, `operator.unused`).
+- Attributes (`extra` / `table`, `[right, away from the camera, up]` object-space metres): static columns (`id`, `rest_place`, `full_size`, `rest_turn`, `seed`, `birth`, `group`, `colour`, `anchor_place`, `anchor_turn`, `pattern_offset`, `arrive`, `start_place`, `spin`, `lift`, `fall_after`, `fall_speed`) vs moving outputs (`place`, `turn`, `size`, `radius`); `birth` hides pieces before that tick, and `fall.floor` (default `0 m`) is world Z.
 
-All values (all 8 operators & knobs): `rendom guide list operators` and `rendom guide list operators arrival`.
+What is there already: `rendom scene show`. All 8 operators and knobs: `rendom guide list operators` and `rendom guide list operators arrival`.
 
 ## Picture
 
