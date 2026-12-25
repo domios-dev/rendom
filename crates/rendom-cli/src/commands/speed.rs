@@ -61,7 +61,7 @@ pub const COMMANDS: &[Command] = &[Command {
             value: "NAME",
             required: false,
             unit: "draft, look or final",
-            default: "final",
+            default: Quality::FILM,
             about: "Try it for this quality; what gains most may differ.",
         },
         SCENE,
@@ -487,7 +487,7 @@ fn answer(words: &Words) -> Answer {
     if let Some(error) = Error::all(scene.check_time(&time)) {
         return Err(error);
     }
-    let named = words.get("--quality").unwrap_or("final");
+    let named = words.get("--quality").unwrap_or(Quality::FILM);
     let quality = resolve_quality(Some(named), None)?;
     let laid = load::Laid::read(&path, &strikes)?;
     let written: Vec<&str> =
@@ -516,7 +516,7 @@ fn answer(words: &Words) -> Answer {
     let gpu = open_gpu()?;
     let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     // a rough look at the whole film
-    let rough = resolve_quality(Some("draft"), Some(8))?;
+    let rough = resolve_quality(Some(Quality::DEFAULT), Some(8))?;
     let count = PROBES.min(total);
     let spread: Vec<u32> = (0..count).map(|i| covered[((2 * i + 1) * total / (2 * count)) as usize]).collect();
     let bench = Bench { gpu: &gpu, time: &time, folder, quality: &rough, frames: &spread };
