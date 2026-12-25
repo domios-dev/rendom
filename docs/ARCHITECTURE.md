@@ -43,7 +43,8 @@ rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-sim rendo
 | `files` | moving a finished file onto its final name, patient with other programs | anything else | `replace` | - |
 | `motion` | operators: declaration, graph, processor version, Slang | ray structures, drawing | `Operator`, `Graph`, `Motion`, `pieces_at`, `card::Mover`, `copy_to_points` | `operator.` |
 | `scene` | objects, groups, shots, state at a time | relations, revisions, quality | `Scene`, `FrameState`, `state_at` | `scene.` |
-| `cache` | file format and reader of a bake | simulation | `Reader`, `Header` | `cache.` |
+| `cache` | file format, writer and reader of a bake | simulation | `Reader`, `Writer`, `Header` | `cache.` |
+| `sim` | pieces that fall and collide: the plan read from a scene, the solver (feature `solver`), the store beside the scene, and whether it belongs to it | drawing | `open`, `Baked`, `bake`, `Distances` | `bake.` `cache.` |
 | `geometry` * | ray structures, marching, hits, data layers | how pieces move, light | its passes | `geometry.` |
 | `look` * | light, fog, water, sampling plan, post in the frame | materials as such (`shading`) | its passes | `look.` |
 | `dust` * | drawing points, after the tower | how points move | its passes | `dust.` |
@@ -187,7 +188,15 @@ One file per object (`rendom-cache`; its first page describes each byte). The he
 - `Reader::open` reads the header only. `stored(7)` reads frame 7 and no other. `at(tick)` reads at most two and keeps the last four, so that the samples of a picture read each frame once.
 - Between stored frames places and numbers go straight, turns go the shorter way at even speed, whole numbers keep the earlier value. Before the first and after the last frame the motion stands still.
 - Wrong or missing bytes, a column twice, or a turn whose length is not 1: `cache.damaged`. Made from other values: `cache.outdated`. Another version: `cache.schema`. None of these gives data.
-- Place and turn take 28 bytes per piece: 100,000 pieces need 2.8 MB for each stored frame.
+- Place and turn take 28 bytes per piece: 100,000 pieces need 2.8 MB for each stored frame. A frame that equals an earlier one takes no room.
+
+**A simulation** is the operator `simulate`, always the last node. Up to its moment `at`, that tick included, the nodes before it move the pieces; afterwards their places come from the store. Objects whose nodes have the same name fall together. `docs/simulation.md` has the solver, the numbers and the limits.
+
+- `rendom bake` is the only place that calculates. It writes `baked/<name>/` beside the scene: one cache for each object and second, the state at the end of each second, and last of all `bake.json`. Without that file nothing counts. Each second has a digest of all before it, so a longer simulation keeps its beginning, and a killed one goes on.
+- `rendom_sim::open(scene, time, folder)` is the only place that says whether a store belongs to a scene. `Renderer::new` asks it and refuses a missing, damaged or outdated one (`cache.missing`, `cache.damaged`, `cache.outdated`); `Renderer::caches` goes into `FrameInputs::caches`.
+- It depends on values at `at` and nothing else: start of each piece (place, turn, speed, spin, size, shape), what stands in the way, the knobs, `rendom_sim::SOLVER`. Times count from `at`. So camera, light, looks and a moved strike keep it.
+- The card is asked once for the film's distance field (`rendom_render::field::Field`). The solver runs on the processor and gives the same bits with any number of threads.
+- On the processor `Motion::with_stored` hands in the stored places; without them a moment after `at` is `operator.not_baked`. A simulated piece never counts as landed, but a pile that lies still is remembered like everything that stands.
 
 ## 7. Hits and film shaders
 
@@ -403,6 +412,8 @@ All allow commercial use. What these libraries bring along is under MIT, Apache-
 - Zlib, Apache-2.0 or MIT: bytemuck, fontdue
 - BSD-3-Clause: exr
 - The licence of the DejaVu fonts, beside them in `rendom-sheet/assets/fonts`
+- Apache-2.0: rapier3d and parry3d (the physics of `rendom bake`, linked as libraries; whoever only draws does not call them)
+- MIT: bincode
 - Apache-2.0 with LLVM exception: Slang 2026.24.2, a tool outside the repository
 
 Foreign code: the mixing step of the random numbers follows the finalizer of MurmurHash3 (aappleby/smhasher, public domain), noted in both files.

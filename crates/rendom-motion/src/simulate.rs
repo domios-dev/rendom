@@ -73,7 +73,7 @@ pub fn operator() -> Operator {
                     "m/s",
                     [0.0, 30.0],
                     0.0,
-                    "how hard they fly apart at the first moment; 0: they only drop, and a good wall stays up",
+                    "how hard a blow low in the middle throws them; what stands high above comes down after; 0: they only drop, and a good wall stays up",
                 ),
             ),
             (

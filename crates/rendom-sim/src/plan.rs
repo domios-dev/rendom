@@ -220,26 +220,33 @@ impl Plan {
         Ok(())
     }
 
-    /// Throws the pieces apart, away from the middle line of them all.
+    /// Throws the pieces apart. The blow comes from low in the middle: what is near flies, what stands high
+    /// above is only shaken loose and comes down into the gap. A low heap flies as a whole.
     fn burst(&mut self, seed: u64) {
         let burst = self.fall.burst;
         if burst <= 0.0 {
             return;
         }
         let [low, high] = self.bounds();
-        let heart = scale(add(low, high), 0.5);
+        let wide = (high[0] - low[0]).max(high[1] - low[1]).max(1e-3);
+        let tall = high[2] - low[2];
+        let heart = [0.5 * (low[0] + high[0]), 0.5 * (low[1] + high[1]), low[2] + 0.2 * tall];
+        let reach = (0.6 * wide).max(0.12 * tall);
         for (id, start) in self.ids.iter().zip(&mut self.starts) {
             let dice = |n| random::unit(random::of_element(id ^ seed as u32, n));
             let out = sub(start.place, heart);
-            let wide = (out[0] * out[0] + out[1] * out[1]).sqrt().max(1e-3);
-            // the outer ones fly fastest; the inner ones have no way out
-            let reach = (wide / (0.5 * (high[0] - low[0]).max(high[1] - low[1])).max(1e-3)).min(1.0);
-            let own = burst * (0.35 + 0.65 * reach) * (0.6 + 0.8 * dice(40));
-            let way = [out[0] / wide, out[1] / wide, 0.5 * dice(41)];
+            let far = (out[0] * out[0] + out[1] * out[1]).sqrt().max(1e-3);
+            let off = out[2] / reach;
+            let force = 0.04 + 0.96 / (1.0 + off * off * off * off);
+            // a wall breaks in patches: what lies together goes together, one patch hard and the next hardly
+            let patch = out.map(|x| (x / (0.22 * wide)).floor() as i32 as u32);
+            let patch = patch.iter().fold(seed as u32, |all, n| random::of_element(all ^ n, 45));
+            let own = burst * force * (0.15 + 1.7 * random::unit(patch)) * (0.8 + 0.4 * dice(40));
+            let way = [out[0] / far, out[1] / far, 0.25 * dice(41)];
             start.speed = add(start.speed, scale(way, own));
             let edge = start.size.iter().copied().fold(0.05, f32::max);
             let twist = [dice(42) - 0.5, dice(43) - 0.5, dice(44) - 0.5];
-            start.spin = add(start.spin, scale(add(cross([0.0, 0.0, 1.0], way), twist), 0.5 * own / edge));
+            start.spin = add(start.spin, scale(add(cross([0.0, 0.0, 1.0], way), twist), 0.4 * own / edge));
         }
     }
 

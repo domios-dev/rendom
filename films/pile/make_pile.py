@@ -75,7 +75,7 @@ scene = {
          "build": {"kind": "pieces", "table": {"file": file, "digest": digest}, "operators": [
              {"name": "fly", "operator": "arrival", "set": {"land": "tower.hit", "flight": 0.7, "power": 2.2}},
              {"name": "crash", "operator": "simulate", "inputs": ["fly"],
-              "set": {"at": "tower.break", "burst": 8, "bounce": 0.12, "grip": 0.65}}]}},
+              "set": {"at": "tower.break", "burst": 12, "bounce": 0.12, "grip": 0.65}}]}},
     ],
     "looks": {
         "rock": {"kind": "material.rock"},
@@ -86,8 +86,8 @@ scene = {
         "finish": {"kind": "picture.finish"},
     },
     "shots": [{"name": "fall", "from": 0, "to": 10, "shutter": 0.5, "camera": [
-        {"at": 0, "ease": "smooth", "pos": [-7, -62, 11], "target": [0, 0, 12], "vfov": 36},
-        {"at": 10, "pos": [5, -44, 9], "target": [0, 0, 4], "vfov": 36}]}],
+        {"at": 0, "ease": "smooth", "pos": [-9, -74, 13], "target": [0, 0, 15], "vfov": 36},
+        {"at": 10, "pos": [7, -56, 15], "target": [0, 0, 5], "vfov": 36}]}],
 }
 (HERE / "pile.scene.json").write_text(json.dumps(scene, indent=1) + "\n", newline="\n")
 time = {"rate": [24, 1], "end": 10 * SECOND, "strikes": {"tower.hit": 1.9 * SECOND, "tower.break": 2.6 * SECOND}}
