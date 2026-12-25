@@ -255,8 +255,9 @@ impl Unfolded {
         }
         let mut layout = self.typed(scene)?;
         for object in &mut layout.objects {
-            if let Build::Pieces { table, operators, .. } | Build::Points { table, operators } =
-                &mut object.build
+            if let Build::Pieces { table, operators, .. }
+            | Build::Copies { table, operators, .. }
+            | Build::Points { table, operators } = &mut object.build
             {
                 if let Some(own) = tables.remove(object.name.as_str()) {
                     *table = own;
