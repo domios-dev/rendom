@@ -8,7 +8,7 @@ import piece;
 struct Gather { uint2 size; uint sample; float pixel; uint4 spared; float4 right; float4 middle; float4 up; };
 ConstantBuffer<Gather> gather;
 StructuredBuffer<Hit> hits;
-StructuredBuffer<PieceRest> rest;
+#include "rest.slang"
 StructuredBuffer<float3> light;
 StructuredBuffer<float> share;
 StructuredBuffer<Air2> fog;
@@ -20,7 +20,7 @@ RWStructuredBuffer<Air2> fog_sum;
 float3 home_of(Hit h)
 {
     if (h.row == NO_PIECE) return h.pattern_point;
-    PieceRest r = rest[h.row];
+    PieceRest r = restOf(h.row);
     return r.rest_place + rotate(r.rest_turn, r.anchor_place + rotate(r.anchor_turn, h.pattern_point));
 }
 
@@ -71,13 +71,13 @@ void border(Side a, uint2 to, uint way, inout Border sum)
     if (outline > 0.0 && near.row != NO_PIECE && is_away(near.at))
     {
         // the smaller it looks, the thinner its line: many small full lines would close to a dark lump
-        float3 size = rest[near.row].full_size;
+        float3 size = restOf(near.row).full_size;
         outline *= lerp(0.30, 1.0, smoothstep(6.0, 22.0, max(size.x, max(size.y, size.z)) / pixel));
     }
     if (near.row != NO_PIECE && !sky_a && !sky_b && a.object == b.object)
     {
         // grass, thatch, leaves far away: no line between two of a kind, only around all of them
-        float alone = drawn_alone(width_of(rest[near.row].full_size) / pixel);
+        float alone = drawn_alone(width_of(restOf(near.row).full_size) / pixel);
         outline *= alone; joint *= alone; crease *= alone;
     }
     float weight = outline + 0.05 * (joint + crease);
