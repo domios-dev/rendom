@@ -30,7 +30,7 @@ param_block! {
         pool:      number "m", 0.01 to 10000000.0, [1000000.0, 1000000.0], "radius of its pool of light";
         pool_edge: number "share", 0.001 to 1.0, [0.5, 0.5], "how much of the pool is its soft edge";
         shape:     number "share", 0.0 to 1.0, [0.0, 0.0], "0: light falls off as on real matte faces; 1: clear shapes of light and shadow";
-        draw:      number "1", 0.0 to 20.0, [0.0, 0.0], "a line of this light along the outlines that face it";
+        draw:      number "1", 0.0 to 20.0, [0.0, 0.0], "a line of this light where a rounded form turns away from the camera; a flat face seen from the front has none";
         draw_wide: number "share", 0.02 to 1.0, [0.30, 0.30], "how far this line reaches into the form";
     }
 }

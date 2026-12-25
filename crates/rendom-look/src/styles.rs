@@ -612,10 +612,7 @@ impl<'a> Last<'a> {
             }
             source
         };
-        let last = source("last").with_file(
-            "names.slang",
-            (film.names)(film.scene, Some(&look))?,
-        );
+        let last = source("last").with_file("names.slang", (film.names)(film.scene, Some(&look))?);
         let last = match film.scene.film.picture_file() {
             Some(file) => {
                 let path = film.folder.join(file);
