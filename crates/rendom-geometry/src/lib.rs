@@ -31,6 +31,8 @@
 //!   same; only a ray that enters it asks for the planes of the body, its bevels and broken corners. Relief finer than a
 //!   pixel is not walked along but left to the look; it fades, so it does not jump when the camera comes near. A film
 //!   without shapes is compiled without a line of that.
+//! - **Letters.** A piece may be words, cut out of its box by a layer of distances ([`Letters`]). A ray that enters the
+//!   box walks along the layer. Words are not convex: a ray that has left one letter may meet the next.
 //! - **In and out.** `Hit::leaves` tells whether the ray came out of a solid. [`Now::trace_on`] goes on through a surface,
 //!   or back into the body from inside: a ray through a pane meets two borders, through two panes that touch four.
 //! - **The field** is marched until its sign changes, so a hit is a place where the surface was passed.
@@ -43,6 +45,7 @@ mod bodies;
 mod copies;
 mod geometry;
 mod layers;
+mod letters;
 mod stone;
 mod world;
 
@@ -52,7 +55,9 @@ pub use geometry::{
 };
 pub use layers::{Layers, Next, View, Wanted};
 pub use stone::stone_of;
-pub use world::{Copies, Field, MOST_PIECES, Model, Pieces, Plane, Seen, Shapes, World};
+pub use world::{
+    Copies, Field, Layer, Letters, MOST_PIECES, Model, Pieces, Plane, Seen, Shapes, World,
+};
 
 /// The folder with this crate's shaders; `start.slang` is for others, too.
 /// `rendom_shader` knows this name; the files lie in the program.

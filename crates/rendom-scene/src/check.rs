@@ -130,6 +130,11 @@ fn no_model(scene: &Scene, model: &Name, object: &Object) -> Option<Error> {
             "is made of points",
             "write the points as an object beside the copies",
         ),
+        Build::Letters { .. } => says(
+            "model.build",
+            "is made of letters",
+            "write the words as an object beside the copies",
+        ),
         Build::Plane | Build::Field => says(
             "model.build",
             "is a plane or a part of the field",
@@ -344,7 +349,9 @@ pub(crate) fn check_located(
                 obj_path,
             ));
         }
-        if object.size.iter().any(|s| !s.is_finite() || *s <= 0.0) {
+        let flat = matches!(object.build, Build::Letters { .. }) && object.size[1] == 0.0;
+        let bad = |(i, s): (usize, &f32)| !s.is_finite() || *s <= 0.0 && !(flat && i == 1);
+        if object.size.iter().enumerate().any(bad) {
             errors.push(locate(
                 refused(
                     "scene.bad_size",
@@ -424,11 +431,35 @@ pub(crate) fn check_located(
                 locate(err, path, obj_path)
             }
         };
+        if let Build::Letters { layer, bevel, .. } = &object.build {
+            if let Some(fault) = path_fault(&layer.file) {
+                errors.push(locate(
+                    refused(
+                        "table.invalid_path",
+                        format!("the layer of \"{}\", \"{}\", {fault}", object.name, layer.file),
+                        "write a relative path inside the film folder; rendom scene letters add does it for you",
+                    ),
+                    &format!("{obj_path}/build/layer"),
+                    &obj_path,
+                ));
+            }
+            if !bevel.is_finite() || *bevel < 0.0 {
+                errors.push(locate(
+                    refused(
+                        "scene.invalid_value",
+                        format!("the letters of \"{}\" have a bevel of {bevel} m", object.name),
+                        "give 0 for sharp edges or a few thousandths of a metre",
+                    ),
+                    &format!("{obj_path}/build/bevel"),
+                    &obj_path,
+                ));
+            }
+        }
         // Tables are looked at as they are written: `at` and `yaw` change nothing that is judged,
         // and a copy of a large one would cost its memory again.
         let solid;
         let (table, graph, wrong) = match &object.build {
-            Build::Solid { operators, .. } => {
+            Build::Solid { operators, .. } | Build::Letters { operators, .. } => {
                 solid = object.pieces().expect("a solid object has one piece").0;
                 (&solid, operators, solid.check_pieces())
             }
@@ -730,6 +761,7 @@ pub(crate) fn check_time(scene: &Scene, time: &FilmTime) -> Vec<Error> {
     for object in &scene.objects {
         let ops = match &object.build {
             Build::Solid { operators, .. }
+            | Build::Letters { operators, .. }
             | Build::Pieces { operators, .. }
             | Build::Copies { operators, .. }
             | Build::Points { operators, .. } => &operators.nodes,

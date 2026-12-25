@@ -15,6 +15,7 @@ rendom-geometry = { path = "../rendom-geometry" }
 rendom-gpu = { path = "../rendom-gpu" }
 rendom-graph = { path = "../rendom-graph" }
 rendom-image = { path = "../rendom-image" }
+rendom-letters = { path = "../rendom-letters" }
 rendom-look = { path = "../rendom-look" }
 rendom-motion = { path = "../rendom-motion", features = ["gpu"] }
 rendom-output = { path = "../rendom-output" }

@@ -336,7 +336,7 @@ fn write_seed(entry: &mut Entry, old: &str, folder: Option<&Path>) -> Result<(),
         }
     }
     let (table, ids) = match kind {
-        "solid" => ("extra", vec![1]),
+        "solid" | "letters" => ("extra", vec![1]),
         "pieces" | "points" => {
             let ids = build.pointer("/table/id/u32").and_then(Value::as_array);
             let ids = ids.into_iter().flatten().filter_map(Value::as_u64);

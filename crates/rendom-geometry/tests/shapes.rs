@@ -100,6 +100,7 @@ impl Set {
             shapes: Shapes {
                 of: &self.of,
                 list: &self.list,
+                letters: None,
             },
         }
     }

@@ -33,7 +33,7 @@ rendom-geometry: rendom-core rendom-gpu rendom-shader rendom-graph rendom-shadin
 rendom-look: rendom-core rendom-scene rendom-gpu rendom-shader rendom-graph rendom-shading
 rendom-dust: rendom-core rendom-gpu rendom-shader rendom-graph
 rendom-sim: rendom-core rendom-scene rendom-motion rendom-cache rendom-gpu rendom-shader rendom-graph
-rendom-render: rendom-core rendom-scene rendom-motion rendom-cache rendom-sim rendom-geometry rendom-look rendom-dust rendom-gpu rendom-shader rendom-graph rendom-image rendom-output
+rendom-render: rendom-core rendom-scene rendom-motion rendom-cache rendom-sim rendom-geometry rendom-letters rendom-look rendom-dust rendom-gpu rendom-shader rendom-graph rendom-image rendom-output
 rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-sim rendom-layout rendom-parts rendom-kit rendom-letters rendom-clock rendom-store rendom-sheet rendom-render rendom-gpu rendom-shader rendom-shading rendom-look rendom-graph rendom-image rendom-output rendom-check rendom-jobs
 ```
 
@@ -53,7 +53,7 @@ rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-sim rendo
 | `clock` | `clock.json`; hands out `FilmTime` | the type `Tick` | `Clock` | `clock.` |
 | `kit` * | things by name: shape functions with plain versions, their tables and part definitions | looks, how a shape gets into the ray structure | functions | `kit.` |
 | `parts` * | parts, repeats, tables that know when they are old; unfolds them into plain objects | the solver | functions | `part.` `table.` |
-| `letters` * | font and text to distance layer, paths and points | drawing them | functions | `letters.` |
+| `letters` * | font and text to distance layer, paths and points; how a layer is read; are words cut off or too weak | how a ray meets them | functions | `letters.` |
 | `store` | revisions, undo, dry run, variants on plain JSON | what the JSON means | `SceneStore` | `scene.` `store.` `variant.` |
 | `sheet` | contact sheets, scale sheet, comparison, `clip.json` | drawing the frames | functions | `sheet.` `compare.` |
 | `cli` | words to calls, answers to JSON | any calculation | program `rendom` | `cli.` |

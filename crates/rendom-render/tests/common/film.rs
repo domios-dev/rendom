@@ -1,7 +1,20 @@
 //! A small film with everything in it that a frame can use. Three shots of a second, six frames each.
 
+use rendom_letters::{BuiltinFont, LetteringSettings, LoadedFont, TextSpec, build_distance_layer, set_text};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
+
+/// A small layer of words, and the box of their ink.
+pub static WORDS: LazyLock<(Vec<u8>, [f32; 2])> = LazyLock::new(|| {
+    let mut settings = LetteringSettings::default();
+    settings.fine.resolution = 80.0;
+    let spec = TextSpec::new("Oak", 0.3).with_settings(settings);
+    let laid = set_text(&LoadedFont::builtin(BuiltinFont::Plain), &spec).unwrap();
+    let layer = build_distance_layer(&laid).unwrap();
+    let [left, low, right, top] = layer.ink_bounds;
+    (layer.to_bytes(), [right - left, top - low])
+});
 
 #[derive(Clone, PartialEq)]
 pub struct Film {
@@ -37,6 +50,7 @@ impl Film {
             let image = rendom_image::Image::from_u8(size, format, colours, dots.collect()).unwrap();
             rendom_output::write_png(&path, &image, Default::default()).unwrap();
         }
+        std::fs::write(folder.join("words.rdl"), &WORDS.0).unwrap();
     }
 }
 
@@ -142,6 +156,10 @@ pub fn with_shaders() -> Film {
         "reads": [{"name": "place", "kind": "vec3"}], "writes": [{"name": "place", "kind": "vec3"}, {"name": "heat", "kind": "f32"}], "parameters": {"at": "time", "far": "number"}}]});
     let objects = scene["objects"].as_array_mut().unwrap();
     objects.push(json!({"name": "ball", "class": "free", "size": [0.8, 0.8, 0.8], "at": [-1.4, -0.8, 0.4], "look": "paint", "build": {"kind": "field"}}));
+    let (layer, [width, height]) = &*WORDS;
+    let layer = json!({"file": "words.rdl", "digest": rendom_core::Digest::of(layer)});
+    objects.push(json!({"name": "title", "class": "free", "size": [width, 0.08, height], "at": [-0.4, -2.0, 0.5], "yaw": -15, "look": "tower_stone",
+        "build": {"kind": "letters", "layer": layer, "bevel": 0.01, "extra": {"arrive": {"i32": [0]}}, "operators": [{"name": "open", "operator": "grow", "set": {"land": "tower.up", "flight": 0.3}}]}}));
     objects[3]["look"] = json!("checks");
     // a value of its own that no motion reads, and one that is written in each sample
     objects[3]["build"]["table"]["soot"] = json!({"f32": [0.2, 0.7]});

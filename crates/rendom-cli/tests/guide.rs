@@ -307,6 +307,7 @@ fn overview_fits_one_screen_and_names_capabilities_steps_and_topics() {
             "lights",
             "sky",
             "fog",
+            "letters",
             "dust",
             "puffs",
             "backlight",

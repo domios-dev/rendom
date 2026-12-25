@@ -344,8 +344,10 @@ fn check_internal(
             ));
         }
 
-        let bad_size = authored_missing_size.contains(&o.name)
-            || o.size.iter().any(|&v| !v.is_finite() || v <= 0.0);
+        // a flat sign has a depth of 0, and a body all the same
+        let words = matches!(o.build, Build::Letters { .. });
+        let bad_size = !words && authored_missing_size.contains(&o.name)
+            || o.body().iter().any(|&v| !v.is_finite() || v <= 0.0);
         let missing_class = o.class.trim().is_empty();
         let class_def = if missing_class {
             None
@@ -451,7 +453,7 @@ fn check_internal(
     // Build resting world boxes for all objects with positive finite size.
     let valid_boxes: Vec<(&Object, WorldBox, [f64; 3], [f64; 3])> = objs
         .iter()
-        .filter(|o| o.size.iter().all(|&v| v.is_finite() && v > 0.0))
+        .filter(|o| o.body().iter().all(|&v| v.is_finite() && v > 0.0))
         .map(|o| {
             let wb = object_world_box(o);
             let (lo, hi) = world_box_aabb(&wb);
@@ -497,7 +499,7 @@ fn check_internal(
         } else {
             objs.iter()
                 .copied()
-                .filter(|cand| cand.name != o.name && cand.size.iter().all(|&v| v.is_finite() && v > 0.0))
+                .filter(|cand| cand.name != o.name && cand.body().iter().all(|&v| v.is_finite() && v > 0.0))
                 .collect()
         };
 
@@ -621,7 +623,7 @@ fn check_internal(
     let any_moving_solid = objs.iter().any(|o| {
         matches!(
             &o.build,
-            Build::Solid { operators, .. } if !operators.nodes.is_empty()
+            Build::Solid { operators, .. } | Build::Letters { operators, .. } if !operators.nodes.is_empty()
         )
     });
 
@@ -798,7 +800,7 @@ pub fn object_world_box(o: &Object) -> WorldBox {
     WorldBox {
         middle: o.at,
         turn: turn_around([0.0, 0.0, 1.0], o.yaw.to_radians()),
-        size: o.size,
+        size: o.body(),
     }
 }
 
