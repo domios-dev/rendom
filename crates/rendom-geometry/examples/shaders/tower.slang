@@ -1,4 +1,4 @@
-// Rock and core of films/tower (rock.csv, core.csv), simplified: only to measure and to look.
+// Rock and core of tests/fixtures/tower (rock.csv, core.csv), simplified: only to measure and to look.
 import film;
 
 static const float2 ROCK[9] = { float2(0.00, 7.40), float2(-0.80, 7.65), float2(-3.00, 8.15), float2(-6.50, 8.95), float2(-10.00, 9.85), float2(-12.20, 10.55), float2(-13.00, 11.00), float2(-16.00, 12.60), float2(-22.00, 16.00) };

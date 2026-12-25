@@ -1,4 +1,4 @@
-//! Reads and checks `films/tower/tower.scene.json` and `films/tower/time.json` against the
+//! Reads and checks `tests/fixtures/tower/tower.scene.json` and `tests/fixtures/tower/time.json` against the
 //! accepted layout tables, printing a short summary.
 
 use rendom_core::math::{dot, sub};
@@ -7,7 +7,7 @@ use rendom_scene::{Scene, event_ticks, state_at};
 use std::path::PathBuf;
 
 fn main() {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../films/tower");
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tower");
     let scene_path = dir.join("tower.scene.json");
     let time_path = dir.join("time.json");
 
