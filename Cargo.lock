@@ -527,6 +527,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "rendom-dust"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "rendom-core",
+ "rendom-gpu",
+ "rendom-graph",
+ "rendom-render",
+ "rendom-scene",
+ "rendom-shader",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "rendom-files"
 version = "0.1.0"
 dependencies = [
@@ -692,6 +707,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "rendom-core",
+ "rendom-dust",
  "rendom-geometry",
  "rendom-gpu",
  "rendom-graph",
