@@ -19,7 +19,7 @@ rendom camera solve main
 
 **The edge.** A wide thing can meet its wishes and still be cut at the sides. `rendom camera solve` then answers `cut_by_the_edge` with the height that fits.
 
-**A wish is kept.** If the thing becomes larger, the camera goes back, and it stays as high in the picture. The answer of a change says so (`cameras_moved`, `wishes_kept`). To show the new size, change the wish: `rendom scene set main.camera.want.cube.height 26 --by anna`.
+**A wish is kept.** If the thing becomes larger, the camera goes back, and it stays as high in the picture. The answer of a change says so (`cameras_moved`, `wishes_kept`). To show the new size, change the wish: `rendom scene set main.camera.want.cube.height 26 --by anna`; the answer names the largest height that fits.
 
 ## Example: a camera by numbers, in motion
 

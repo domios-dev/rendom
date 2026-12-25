@@ -200,7 +200,7 @@ pub fn quoted(word: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "_-+./:=,%".contains(c);
     if !word.is_empty() && word.chars().all(plain) {
         word.to_owned()
-    } else if word.contains('"') {
+    } else if word.contains(['"', '$']) {
         format!("'{word}'")
     } else {
         format!("\"{word}\"")

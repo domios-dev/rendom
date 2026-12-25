@@ -207,7 +207,7 @@ fn frames_drawn_with_another_time_file_are_named_as_such() {
 }
 
 #[test]
-fn a_new_time_in_the_clock_makes_all_drawn_frames_out_of_date() {
+fn a_new_time_in_the_clock_makes_the_drawn_frames_out_of_date_that_show_it() {
     let film = crate::copy_fixture();
     let path = |name: &str| film.path().join(name).to_string_lossy().into_owned();
     let (scene, out) = (path("scene.json"), path("out"));
@@ -230,7 +230,7 @@ fn a_new_time_in_the_clock_makes_all_drawn_frames_out_of_date() {
 
     let moved = clock(&["box.hit", "--at", "1.2"]);
     assert_eq!(moved["data"]["moved"][0]["name"], "box.hit");
-    assert!(moved["data"]["frames_out_of_date"].as_str().unwrap().starts_with("all 120 frames"), "{moved}");
+    assert!(moved["data"]["frames_out_of_date"].as_str().unwrap().starts_with("30 of 120 frames, if they are drawn already: 0f..30f"), "{moved}");
     let old = check();
     assert_eq!((old.code, &old.envelope["error"]["code"]), (6, &"film.other_time".into()), "{}", old.envelope);
     assert_eq!((draw(), check().code), (3, 0));

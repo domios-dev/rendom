@@ -704,6 +704,43 @@ fn two_writers_of_one_clock_meet_only_on_the_same_time() {
     assert!(next(&undone).starts_with("rendom clock show"), "{undone}");
 }
 
+#[test]
+fn a_section_is_taken_away_with_null_and_a_thing_is_not() {
+    let film = Film::castle();
+    film.ok("scene add pair 'members=[\"main\",\"west\"]' --by anna");
+    let gone = film.ok("scene set groups null --by anna");
+    assert_eq!((&gone["data"]["noop"], &gone["data"]["changed"][0]["what"]), (&json!(false), &json!("pair")), "{gone}");
+    assert!(!film.read("scene.json").contains("\"pair\""));
+    film.refused("scene set lamp null --by anna", 3, "scene.unknown_name");
+    film.refused("scene set seed null --by anna", 6, "scene.invalid_value");
+    let error = film.refused("scene set back null --by anna", 6, "scene.invalid_value");
+    film.ok(error["next"].as_str().unwrap());
+}
+
+#[test]
+fn rename_copy_and_rm_know_what_a_thing_may_cut() {
+    let film = Film::boxes();
+    film.ok("scene add stick class=block size=[1,1,1] on=floor right_of=cube gap=-0.5 'into=[\"cube\"]' look=stone --by anna");
+    film.ok("scene set cube.at [1,0] cube.on floor --by anna");
+    film.ok("scene add pair 'members=[\"cube\",\"stick\"]' --by anna");
+    film.ok("scene copy pair two at=[5,3] --by anna");
+    assert_eq!(film.ok("scene show two_stick")["data"]["written"]["into"], json!(["two_cube"]));
+    film.ok("scene rename cube crate --by anna");
+    film.ok("scene check");
+    film.ok("scene rm two pair --by anna");
+    film.ok("scene set stick.right_of null stick.gap null stick.at [1.5,0,0.5] stick.on null --by anna");
+    let error = film.refused("scene rm crate --by anna", 6, "scene.in_use");
+    assert!(error["message"].as_str().unwrap().contains("stick (into)"), "{error}");
+}
+
+#[test]
+fn a_retake_by_its_bare_name_has_the_digest_of_sound_and_words() {
+    let film = Film::voice();
+    let (code, answer) = rendom(&film.path("takes"), "clock retake a1 a1_t2.json --by anna --time ../clock.json --scene ../scene.json");
+    assert_eq!(code, 0, "{answer}");
+    film.ok("clock show --takes takes");
+}
+
 /// (files to change, commands before, command, exit, code)
 type Case = (fn() -> Film, &'static [&'static str], &'static str, i32, &'static str);
 

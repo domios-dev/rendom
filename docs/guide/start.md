@@ -72,8 +72,7 @@ From scene to clip:
 
 ## Defaults and key rules
 
-- Omitting `"build"` creates a solid box of `"size"` (`{"kind": "solid"}`).
-- `focus` (`1.0 m`), `aperture` (`0.0 m`, all sharp), `shift` (`[0, 0]`), and `ease` (`"line"`) are optional camera keys.
+- Without `"build"` a thing is a solid box of `"size"`.
 - `frame` must have a 9:16 ratio (`[1080, 1920]`). Object names cannot contain dots.
 - Look values: a number (`"roughness": 0.6`), or 3 numbers for colours and directions. Spelling: `colour`.
 - `--time FILE` shares one time file across several scenes; the answer says which was read.

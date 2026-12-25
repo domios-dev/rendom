@@ -6,6 +6,7 @@
 
 mod clock;
 mod doctor;
+mod drawn;
 mod export;
 mod film;
 mod job;
@@ -134,12 +135,13 @@ pub(crate) fn load_time(
     } else {
         FilmTime::read(&shown(&path), &text)?
     };
+    let clock_revision = if is_clock { read_scene_revision(&path) } else { 0 };
     Ok(LoadedTime {
         path,
         time,
         defaulted,
         passed_over,
-        clock_revision: 0,
+        clock_revision,
     })
 }
 
@@ -340,7 +342,7 @@ pub(super) fn single_job_manifest(out_dir: &Path) -> Option<serde_json::Value> {
     }
 }
 
-/// Reads the current scene revision from `rendom-store` if a `.scene.history` exists beside `scene`,
+/// Reads the current revision of a scene or a clock from `rendom-store` if its history exists beside it,
 /// otherwise returns `0`. Read-only; never creates history directories.
 pub(super) fn read_scene_revision(scene_path: &Path) -> u64 {
     let store = rendom_store::SceneStore::open(scene_path);

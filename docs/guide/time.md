@@ -35,7 +35,7 @@ rendom help frame --json
 
 - `frame_to_tick(f)` rounds **up** to a whole tick.
 - `tick_to_frame(t)` returns the **first frame at or after tick `t`**. An event belongs to that frame.
-- Valid frames satisfy `frame_to_tick(f) < end`. Asking for `-1f` or `120f` (when `end = 240000` at 24 fps) fails with `clock.outside` (exit 3).
+- A frame outside the film, `-1f` or here `120f`, is `clock.outside`.
 
 ## Tracks in `scene.json`
 

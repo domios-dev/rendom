@@ -33,7 +33,7 @@ A scene file is one JSON object. Unknown keys are refused with file and line (`s
 - `schema` (required): must be `"rendom.scene/1"`.
 - `name` (required): film name, lowercase ASCII, digits, `_` or `.`.
 - `frame` (required): `[width, height]` in pixels; only the aspect ratio matters (`[1080, 1920]`).
-- `seed` (required): unsigned integer seed for deterministic sampling and piece randomness.
+- `seed` (required): a whole number; another one gives other chance.
 - `film` (optional): `{distance, light, air, operators}` for custom Slang shaders and operators.
 - `objects` (required): list of visible objects.
 - `groups` (optional): list of `{name, members, scale}`.
@@ -44,7 +44,7 @@ A scene file is one JSON object. Unknown keys are refused with file and line (`s
 ## Object keys and `build.kind`
 
 Required: `name` (no dots), `class` (string), `size` (`[x, y, z]` in metres, all > 0), `at` (`[x, y, z]` in metres), `look` (key in `looks`).
-Optional: `yaw` (degrees around Z, default `0`), `seen` (`"both"`, `"direct"`: the camera sees it but no mirror does, `"mirror"`: only mirrors show it, and it casts no shadow and no light; not for `field`; default `"both"`), `casts` (default `true`; `false`: light does not notice it, so it casts no shadow, throws no light back and a glowing one lights nothing, while the camera and mirrors see it as before; for small things in the air such as snow, dust, sparks or birds; not for `field`), `size_reason` (string), `build` (default `{"kind": "solid"}`, a box of `size`).
+Optional: `yaw` (degrees around Z, default `0`), `seen` (`"both"`, `"direct"`: no mirror shows it, `"mirror"`: only mirrors show it, and it casts no shadow and no light; not for `field`), `casts` (default `true`; `false`: light does not notice it, so it casts no shadow and gives no light; for small things in the air such as snow, sparks or birds; not for `field`), `size_reason` (string), `build` (default `{"kind": "solid"}`, a box of `size`).
 
 Five `build.kind` values:
 - `"solid"` (default when `"build"` is omitted): one box of `size`. Optional `extra` (1-row attribute table) and `operators`.

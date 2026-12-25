@@ -816,8 +816,8 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["scene", "scale"],
         topic: "changing",
-        summary: "Multiply the written sizes of a thing or a group once.",
-        usage: "rendom scene scale NAME FACTOR [--again] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
+        summary: "Make a thing or a group larger as a whole, or only along one axis.",
+        usage: "rendom scene scale NAME FACTOR [--axis x|y|z] [--again] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
         args: &[
             Arg {
                 name: "<name>",
@@ -833,7 +833,15 @@ pub const COMMANDS: &[Command] = &[
                 required: true,
                 unit: "1.25 or 4/3",
                 default: "none (required)",
-                about: "One third larger is 4/3.",
+                about: "One third larger is 4/3. Every metre written inside is multiplied once: sizes, the distances between members of a group, tables of pieces. Distances to things outside stay, and what stands keeps its foot.",
+            },
+            Arg {
+                name: "--axis",
+                value: "AXIS",
+                required: false,
+                unit: "x, y or z",
+                default: "all three",
+                about: "Only the width, the depth or the height of each thing: z makes a tower taller, not wider.",
             },
             AGAIN,
             BY,

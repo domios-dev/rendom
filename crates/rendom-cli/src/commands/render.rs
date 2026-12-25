@@ -10,29 +10,28 @@ use crate::commands::{
     default_job_dir_for_scene, default_out_dir, format_extension, frame_file_path, load_time, log,
     of_job, of_output, parse_range, read_scene_revision, shown, total_frames, usage_error,
 };
+use crate::commands::drawn::{Drawn, identities, ranges, verify_existing_frame};
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use rendom_check::{IntegrityConfig, check_frame};
 use rendom_core::{Envelope, Error, Failure};
 use rendom_gpu::{Device, DeviceOptions, Speed};
 use rendom_jobs::{
     ClaimStatus, DrawError, FailedFrame, FrameOrder, FrameRecord, FrameSpec, FrameTicket,
-    JobConfig, JobMode, JobQueue, JobSpec, OutputCheck, Progress, TicketFail, TicketFinish,
+    JobConfig, JobMode, JobQueue, JobSpec, Progress, TicketFail, TicketFinish,
 };
 use rendom_output::{
     ExrWriteOptions, FrameWriteJob, FrameWriter, FrameWriterConfig, OutputError, OutputTarget,
     PngCompression, PngWriteOptions, cleanup_temp_files, write_atomically,
 };
-use rendom_render::{FileFormat, Film, FrameInputs, Quality, Renderer, Started, for_file};
+use rendom_render::{FileFormat, Film, Quality, Renderer, Started, for_file};
 use crate::load::{self, Loaded};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-const ENGINE_ID: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
-const TRACING_ID: &str = "simple, instances, rebuild, query";
 const GPU_IN_FLIGHT_LIMIT: usize = 2;
 const WRITER_WORKERS: usize = 2;
 const WRITER_MAX_WAITING: usize = 4;
@@ -480,23 +479,9 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
     let shaders = renderer.shaders().to_vec();
     log("shader", format!("compiled from {} files", shaders.len()));
 
-    let mut frame_specs = Vec::with_capacity(frame_count as usize);
-    for frame in start_frame..end_frame {
-        let identity = FrameInputs {
-            frame,
-            scene,
-            time,
-            shaders: &shaders,
-            quality: &quality,
-            caches: &[],
-            engine: ENGINE_ID,
-            tracing: TRACING_ID,
-        }
-        .identity()
-        .0
-        .to_vec();
-        frame_specs.push(FrameSpec::new(frame, identity));
-    }
+    let identities = identities(scene, time, &shaders, &quality, start_frame..end_frame)?;
+    let frame_specs = (start_frame..end_frame).zip(identities);
+    let frame_specs = frame_specs.map(|(frame, own)| FrameSpec::new(frame, own.0.to_vec())).collect();
 
     let job_spec = JobSpec::new(frame_specs).with_config(JobConfig {
         mode: asked.mode,
@@ -521,6 +506,7 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         start_frame,
         end_frame,
         read_scene_revision(&asked.scene),
+        &shaders,
     )?;
 
     let plan = queue.plan().clone();
@@ -1055,39 +1041,6 @@ fn build_output_target(path: PathBuf, format: FileFormat) -> OutputTarget {
     }
 }
 
-/// Checks that a previously recorded frame file is present, non-empty, and starts with valid
-/// PNG or OpenEXR magic bytes.
-fn verify_existing_frame(out_dir: &Path, frame: u32, format: FileFormat) -> OutputCheck {
-    let path = frame_file_path(out_dir, frame, format);
-    let Ok(meta) = std::fs::metadata(&path) else {
-        return OutputCheck::Missing(format!("{} is missing on disk", shown(&path)));
-    };
-    if !meta.is_file() || meta.len() < 8 {
-        return OutputCheck::Missing(format!("{} is empty or not a regular file", shown(&path)));
-    }
-    let Ok(mut f) = std::fs::File::open(&path) else {
-        return OutputCheck::Missing(format!("{} cannot be opened", shown(&path)));
-    };
-    let mut magic = [0u8; 8];
-    if f.read_exact(&mut magic).is_err() {
-        return OutputCheck::Missing(format!("{} is truncated", shown(&path)));
-    }
-    let magic_ok = match format {
-        FileFormat::Png8Fast | FileFormat::Png16Small => {
-            magic == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
-        }
-        FileFormat::Exr => magic[..4] == [0x76, 0x2F, 0x31, 0x01],
-    };
-    if !magic_ok {
-        return OutputCheck::Missing(format!(
-            "{} does not have a valid {} header",
-            shown(&path),
-            format_extension(format)
-        ));
-    }
-    OutputCheck::Valid
-}
-
 /// Pure read-only dry run: validates everything and reports what would happen without creating
 /// any directories, files, or caches.
 fn dry_run_answer(
@@ -1099,14 +1052,16 @@ fn dry_run_answer(
     start_frame: u32,
     end_frame: u32,
 ) -> Result<(Value, Vec<String>), Error> {
-    let mut existing = 0u32;
-    let mut missing = 0u32;
-    for frame in start_frame..end_frame {
-        match verify_existing_frame(&asked.out_dir, frame, quality.file) {
-            OutputCheck::Valid => existing += 1,
-            OutputCheck::Missing(_) => missing += 1,
-        }
-    }
+    let drawn = Drawn::look(
+        &loaded.scene,
+        &asked.scene,
+        &loaded_time.time,
+        quality,
+        start_frame..end_frame,
+        &asked.out_dir,
+        &asked.job_dir,
+    )?;
+    let nothing = drawn.to_draw() == 0;
     let resume_cmd = resume_command_line(asked, quality_name, start_frame, end_frame);
     let mut data = json!({
         "dry_run": true,
@@ -1120,14 +1075,22 @@ fn dry_run_answer(
         "job_dir": shown(&asked.job_dir),
         "range": [start_frame, end_frame],
         "frame_count": end_frame - start_frame,
-        "existing_files": existing,
-        "missing_files": missing,
+        "nothing_to_draw": nothing,
+        "status_message": match nothing {
+            true => "All frames are up to date; nothing to draw.".to_owned(),
+            false => format!("{}; {} would be drawn.", drawn.words(), drawn.to_draw()),
+        },
+        "frames": drawn.json(),
         "size": quality.size,
         "samples": quality.samples,
         "format": format_extension(quality.file),
     });
     loaded.tell(&mut data);
-    Ok((data, vec![resume_cmd]))
+    let next = match nothing {
+        true => next_commands(asked, quality_name, start_frame, end_frame),
+        false => vec![resume_cmd],
+    };
+    Ok((data, next))
 }
 
 fn write_job_manifest(
@@ -1138,6 +1101,7 @@ fn write_job_manifest(
     start_frame: u32,
     end_frame: u32,
     scene_revision: u64,
+    shaders: &[(String, rendom_core::Digest)],
 ) -> Result<(), Error> {
     let manifest_path = asked.job_dir.join("job.json");
     let manifest = json!({
@@ -1158,6 +1122,8 @@ fn write_job_manifest(
         "samples": quality.samples,
         "format": format_extension(quality.file),
         "rate": [loaded_time.time.rate.parts().0, loaded_time.time.rate.parts().1],
+        "folder": std::env::current_dir().map(|folder| shown(&folder)).unwrap_or_default(),
+        "shaders": shaders.iter().map(|(file, _)| file).collect::<Vec<_>>(),
     });
     let mut bytes = serde_json::to_vec_pretty(&manifest).expect("manifest json serializes");
     bytes.push(b'\n');
@@ -1186,12 +1152,21 @@ fn plan_json(plan: &rendom_jobs::JobPlan) -> Value {
         "total": plan.total,
         "up_to_date": plan.up_to_date,
         "missing_count": plan.missing.len(),
+        "missing_ranges": ordered_ranges(&plan.missing),
         "out_of_date_count": plan.out_of_date.len(),
+        "out_of_date_ranges": ordered_ranges(&plan.out_of_date),
         "corrupt_records": plan.corrupt_records.len(),
         "missing_outputs": plan.missing_outputs.len(),
         "nothing_to_draw": plan.nothing_to_draw,
         "summary": plan.summary_message,
     })
+}
+
+/// The plan lists frames in the order in which they are drawn.
+fn ordered_ranges(frames: &[u32]) -> Vec<String> {
+    let mut frames = frames.to_vec();
+    frames.sort_unstable();
+    ranges(&frames)
 }
 
 fn progress_json(progress: &Progress) -> Value {

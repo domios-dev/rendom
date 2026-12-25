@@ -5,7 +5,9 @@
 //! `rendom-parts` and `rendom-layout`, and is a plain scene from then on.
 
 use rendom_core::{Error, Failure, Name, Strikes, Tick};
-use rendom_layout::{CheckReport, ScreenBox, SolvedLayout, object_world_box, project_boxes_camera};
+use rendom_layout::{
+    CameraSpec, CheckReport, ParsedCamera, ScreenBox, SolvedLayout, largest_height, object_world_box, project_boxes_camera,
+};
 use rendom_parts::{Counts, Job, Unfolded, is_written, unfold, unfold_value};
 use rendom_scene::{Build, Scene, WorldBox, state_at};
 use serde_json::{Value, json};
@@ -205,6 +207,19 @@ impl Laid {
             screen = Self::of(&scene, scene_file, &self.strikes).ok()?.on_screen(&wish.thing, tick)?;
         }
         None
+    }
+
+    /// The largest height up to `wanted` that the camera of this wish can give without cutting the thing.
+    pub fn largest_height(&self, wish: &Wish, wanted: f64) -> Option<f64> {
+        let (camera, _) = wish.pointer.split_once("/want/")?;
+        let mut camera = self.written.pointer(camera)?.clone();
+        let keys = camera.as_object_mut()?;
+        ["at", "ease"].iter().for_each(|key| drop(keys.remove(*key)));
+        let ParsedCamera::Intent(intent) = serde_json::from_value::<CameraSpec>(camera).ok()?.parse().ok()? else {
+            return None;
+        };
+        let [across, down] = self.solved.scene.frame.map(f64::from);
+        largest_height(&intent, &self.boxes(&wish.thing), across / down, wish.height.min(wanted), wanted)
     }
 
     /// `still_box: floats +0.050 m from "floor" (...)`. What stands by numbers has no lift, it is

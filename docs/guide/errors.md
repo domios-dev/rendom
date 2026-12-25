@@ -1,7 +1,6 @@
 # Errors, Envelopes, and Exit Codes
 
-Commands that work on a film always print **one JSON envelope** on stdout.
-Manual commands (`rendom`, `rendom guide`, `rendom help`, `--help`) print plain readable text by default and one JSON envelope when you pass `--json`. Nothing ever waits for stdin.
+Commands that work on a film print **one JSON envelope** on stdout. The manual (`rendom guide`, `rendom help`, `--help`) prints text, and an envelope with `--json`.
 
 ## Envelope shapes
 

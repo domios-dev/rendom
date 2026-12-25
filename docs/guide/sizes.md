@@ -33,8 +33,8 @@ rendom guide list classes --json
 
 ## Larger and smaller
 
-- `rendom scene scale castle 4/3 --by anna`: the thing, or all members of the group with their gaps, one third larger.
-- If a shot wishes its height in the picture, the camera goes back and it looks as large as before. The answer says so and names the command that changes the wish: `rendom guide camera`.
+- `rendom scene scale castle 4/3 --by anna`: the thing, or all of the group with its distances and pieces, one third larger; with `--axis z` only taller. What stands keeps its foot.
+- A shot that wishes its height in the picture hides the new size: `rendom guide camera`.
 
 ## Models (`scale` of a group)
 
