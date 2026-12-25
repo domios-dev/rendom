@@ -46,14 +46,24 @@ StructuredBuffer<float3> normal_sum;
 StructuredBuffer<float4> from;
 RWStructuredBuffer<float4> result;
 
+// Which way the face of a pixel looks. False where its samples look all ways, such as at a tumbling flake: that is no
+// face, so it neither gives nor takes.
+bool turned(uint i, out float3 normal)
+{
+    float far = length(normal_sum[i]);
+    normal = normal_sum[i] / max(far, 1e-6);
+    return far > 0.5 * tint[i].w;
+}
+
 [shader("compute")] [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= soften.size)) return;
     uint i = at(id.xy);
     result[i] = from[i];
-    if (from[i].w <= 0.0) return;
-    float3 place = place_sum[i] / tint[i].w, normal = normalize(normal_sum[i]);
+    float3 normal;
+    if (from[i].w <= 0.0 || !turned(i, normal)) return;
+    float3 place = place_sum[i] / tint[i].w;
     float wide = 1.5 * float(soften.far) * soften.pixel * length(place - soften.eye) + 0.002;
     static const float near[3] = { 0.375, 0.25, 0.0625 };
     float4 sum = float4(0.0);
@@ -63,9 +73,10 @@ void main(uint3 id : SV_DispatchThreadID)
             int2 p = int2(id.xy) + int2(x, y) * int(soften.far);
             if (any(p < 0) || any(p >= int2(soften.size))) continue;
             uint j = at(uint2(p));
-            if (from[j].w <= 0.0) continue;
+            float3 other;
+            if (from[j].w <= 0.0 || !turned(j, other)) continue;
             float beside = dot(normal, place_sum[j] / tint[j].w - place) / wide;
-            float same = saturate(dot(normal, normalize(normal_sum[j])));
+            float same = saturate(dot(normal, other));
             same *= same; same *= same; same *= same;
             sum += float4(from[j].rgb, 1.0) * (near[abs(x)] * near[abs(y)] * same * same * exp(-beside * beside));
         }
