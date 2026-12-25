@@ -105,6 +105,13 @@ struct Shown
     Surface surface;
     uint is_lamp;     // bit 0: its glow is also one of the lamps; bit 1: it runs with the time
 };
+// What a scene has at all is known when its shaders are made, so the others do not ask for each pixel.
+#ifndef SHAFTS
+#define SHAFTS 1
+#endif
+#ifndef SHAPES
+#define SHAPES 1
+#endif
 static const uint RUNS = 2, DIM_AT = 8;    // from this bit on, 8 bits: how much less it mirrors than it should
 // Smoother than this a surface is a mirror, and shows what light does not notice. Its light is not kept where there is
 // such a thing, because the memory knows nothing of it.

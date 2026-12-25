@@ -81,7 +81,7 @@ void main(uint3 id : SV_DispatchThreadID)
     Path path = paths[at];
     // to the first thing; below 0: there is none
     float thing;
-    bool beam_free = false, sees_light = true;
+    bool shafts = SHAFTS != 0 && frame.place_shaft != NONE, beam_free = false, sees_light = true;
     if (known)
     {
         float far = asfloat(memory[at].far);
@@ -93,7 +93,7 @@ void main(uint3 id : SV_DispatchThreadID)
     {
         thing = hits[at].distance;
         if (frame.place_beam != NONE) beam_free = free[at * frame.places + frame.place_beam] != 0;
-        if (frame.place_shaft != NONE) sees_light = free[at * frame.places + frame.place_shaft] != 0;
+        if (shafts) sees_light = free[at * frame.places + frame.place_shaft] != 0;
     }
     float limit = thing >= 0.0 ? min(thing, f.far) : f.far;
     running = frame.bounce > 0 && runs(path.soft);
@@ -122,7 +122,7 @@ void main(uint3 id : SV_DispatchThreadID)
     float jitter = even_here(pixel, PAIR_CHOICE).y;
     float3 sum = float3(0.0), shone = float3(0.0);
     float taken = 0.0, before = 0.0, even_before = 0.0, beam_left = 1.0;
-    uint steps = frame.bounce != 0 ? STEPS_MIRROR : frame.place_shaft != NONE ? STEPS_LIT : STEPS;
+    uint steps = frame.bounce != 0 ? STEPS_MIRROR : shafts ? STEPS_LIT : STEPS;
     bool stepped = high > low && (FILM_AIR || path.soft < 0.3);
     uint cells = stepped ? steps + 2 : 1;
     for (uint i = 0; i < cells; i++)
@@ -145,7 +145,7 @@ void main(uint3 id : SV_DispatchThreadID)
         }
         float body = saturate(1.0 - f.haze * wide / max(depth, 1e-9));
         float3 shows = fog_shows(s, p, ray.way, body);
-        if (frame.place_shaft != NONE) shone += fog_shines(s, p, ray.way, body) * (exp(-taken) * (1.0 - exp(-depth)));
+        if (shafts) shone += fog_shines(s, p, ray.way, body) * (exp(-taken) * (1.0 - exp(-depth)));
         if (beam.chance > 0.0 && beam.t >= before && beam.t < end) beam_left = exp(-taken - depth * (beam.t - before) / wide);
         sum += shows * (exp(-taken) * (1.0 - exp(-depth)));
         taken += depth;
@@ -155,7 +155,7 @@ void main(uint3 id : SV_DispatchThreadID)
     // things stand in the light of the fog: dark shafts
     // never more than really shone: patches and bands have gaps
     hidden = min(hidden * (1.0 - exp(-taken)), shone * min(f.shafts, 1.0));
-    if (frame.place_shaft != NONE && frame.bounce == 0)
+    if (shafts && frame.bounce == 0)
     {
         hidden_light[at] = float4(hidden, limit);
         shone_light[at] = brightness(shone);
