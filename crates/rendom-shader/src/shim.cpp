@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <cstring>
+#include <mutex>
 #include <new>
 #include <string>
 #include <vector>
@@ -75,27 +76,41 @@ slang::CompilerOptionEntry number(slang::CompilerOptionName name, int value) {
 }
 }  // namespace
 
-// The library of the open session. Rust opens one at a time, behind a lock.
+// The library of the open sessions, all of one release. It is let go with the last of them.
+static std::mutex opening;
 static HMODULE library = nullptr;
+static int sessions = 0;
 
-extern "C" void rendom_slang_close(void* g) {
-    if (g) ((slang::IGlobalSession*)g)->release();
+static void let_go() {
+    if (sessions > 0) return;
     reflectionToJson = nullptr;
     if (library) FreeLibrary(library);
     library = nullptr;
 }
 
+extern "C" void rendom_slang_close(void* g) {
+    std::lock_guard<std::mutex> alone(opening);
+    if (g) {
+        ((slang::IGlobalSession*)g)->release();
+        sessions--;
+    }
+    let_go();
+}
+
 extern "C" void* rendom_slang_open(const wchar_t* dll) {
-    library = LoadLibraryExW(dll, nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    std::lock_guard<std::mutex> alone(opening);
+    if (!library) library = LoadLibraryExW(dll, nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     if (!library) return nullptr;
     auto make = (SlangResult(*)(const SlangGlobalSessionDesc*, slang::IGlobalSession**))GetProcAddress(library, "slang_createGlobalSession2");
     reflectionToJson = (decltype(reflectionToJson))GetProcAddress(library, "spReflection_ToJson");
     slang::IGlobalSession* g = nullptr;
     SlangGlobalSessionDesc d = {};
     if (!make || !reflectionToJson || SLANG_FAILED(make(&d, &g))) {
-        rendom_slang_close(g);
+        if (g) g->release();
+        let_go();
         return nullptr;
     }
+    sessions++;
     return g;
 }
 
