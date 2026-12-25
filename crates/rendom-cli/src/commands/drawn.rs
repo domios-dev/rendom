@@ -59,13 +59,8 @@ impl OtherEngine {
     pub fn among(frames: &[u32], records: &HashMap<u32, FrameRecord>) -> Self {
         let mut found = Self::default();
         for frame in frames {
-            let Some(record) = records.get(frame) else {
-                continue;
-            };
-            let engine = record
-                .identity
-                .get(size_of::<Digest>()..)
-                .unwrap_or_default();
+            let Some(record) = records.get(frame) else { continue };
+            let engine = record.identity.get(size_of::<Digest>()..).unwrap_or_default();
             if engine != ENGINE.as_bytes() {
                 found.frames.push(*frame);
                 if let Ok(name) = std::str::from_utf8(engine)
@@ -141,14 +136,7 @@ impl Drawn {
                 let shaders = files_now(folder, names);
                 // Without a bake that belongs to the scene no frame of it is good.
                 match rendom_sim::open(scene, time, folder) {
-                    Ok(baked) => identities(
-                        scene,
-                        time,
-                        &shaders,
-                        baked.bakes(),
-                        quality,
-                        frames.clone(),
-                    )?,
+                    Ok(baked) => identities(scene, time, &shaders, baked.bakes(), quality, frames.clone())?,
                     Err(error) if error.code.starts_with("cache.") => Vec::new(),
                     Err(error) => return Err(error),
                 }
@@ -157,9 +145,7 @@ impl Drawn {
         for (i, frame) in frames.enumerate() {
             let list = match records.get(&frame) {
                 None => &mut drawn.missing,
-                Some(record) if own.get(i).is_none_or(|own| kept(own) != record.identity) => {
-                    &mut drawn.out_of_date
-                }
+                Some(record) if own.get(i).is_none_or(|own| kept(own) != record.identity) => &mut drawn.out_of_date,
                 Some(_) => match verify_existing_frame(out_dir, frame, quality.file) {
                     OutputCheck::Valid => &mut drawn.up_to_date,
                     OutputCheck::Missing(_) => &mut drawn.missing,
@@ -216,9 +202,7 @@ pub fn ranges(frames: &[u32]) -> Vec<String> {
             _ => all.push(frame..frame + 1),
         }
     }
-    all.into_iter()
-        .map(|one| format!("{}f..{}f", one.start, one.end))
-        .collect()
+    all.into_iter().map(|one| format!("{}f..{}f", one.start, one.end)).collect()
 }
 
 /// The first few ranges of a sentence.
@@ -227,11 +211,7 @@ pub fn in_words(frames: &[u32]) -> String {
     let all = ranges(frames);
     match all.len() {
         0..=SHOWN => all.join(", "),
-        count => format!(
-            "{} and {} more ranges",
-            all[..SHOWN].join(", "),
-            count - SHOWN
-        ),
+        count => format!("{} and {} more ranges", all[..SHOWN].join(", "), count - SHOWN),
     }
 }
 

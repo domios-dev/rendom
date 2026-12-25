@@ -300,22 +300,14 @@ fn another_film_finds_what_the_first_has_compiled() {
     let c = one.compiler();
     // as a pass of the engine: its text comes from the program, and the folder of the film is searched
     let text = "#include \"look/stone.slang\"\nRWStructuredBuffer<float3> o;\n[shader(\"compute\")] [numthreads(1,1,1)] void main(uint3 i : SV_DispatchThreadID) { o[0] = stone(1.5); }";
-    let pass =
-        |film: &Film| ShaderSource::text("<rendom>/any/pass.slang", text).include_dir(&film.0);
+    let pass = |film: &Film| ShaderSource::text("<rendom>/any/pass.slang", text).include_dir(&film.0);
     let first = c.compile(&pass(&one)).unwrap();
     let same = c.compile(&pass(&two)).unwrap();
     assert!(!first.from_cache && same.from_cache && same.hash == first.hash);
     // each names its own file, so a change in it is noticed and an error points to it
-    assert_eq!(
-        same.files,
-        [two.0.join("look/stone.slang")]
-            .map(|p| PathBuf::from(p.to_string_lossy().replace('\\', "/")))
-    );
+    assert_eq!(same.files, [two.0.join("look/stone.slang")].map(|p| PathBuf::from(p.to_string_lossy().replace('\\', "/"))));
 
-    two.write(
-        "look/stone.slang",
-        &STONE.replace("frac(t)", "frac(t * 2.0)"),
-    );
+    two.write("look/stone.slang", &STONE.replace("frac(t)", "frac(t * 2.0)"));
     let own = c.compile(&pass(&two)).unwrap();
     assert!(!own.from_cache && own.hash != first.hash);
     assert!(c.compile(&pass(&one)).unwrap().from_cache);
@@ -329,10 +321,7 @@ fn another_film_finds_what_the_first_has_compiled() {
     let from_lib = c.compile(&lib(&three)).unwrap();
     let shadowed = c.compile(&lib(&two)).unwrap();
     assert!(!from_lib.from_cache && from_lib.hash == first.hash);
-    assert_eq!(
-        shadowed.hash, own.hash,
-        "its own stone and not that of the library"
-    );
+    assert_eq!(shadowed.hash, own.hash, "its own stone and not that of the library");
     fs::remove_dir_all(one.0.join("../rendom-shader-lib")).ok();
 
     // folders in one another have two names for one file: then nothing is shared

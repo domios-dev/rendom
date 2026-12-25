@@ -146,10 +146,7 @@ fn eight_processes_with_fifty_changes_each_and_a_reader_that_follows() {
     let (_dir, store) = film();
     let base = set(&store, "seed", json!(2)).unwrap();
     let names: Vec<String> = (0..8).map(|i| format!("agent_{i}")).collect();
-    let children: Vec<Child> = names
-        .iter()
-        .map(|n| start(&store, n, "many", base))
-        .collect();
+    let children: Vec<Child> = names.iter().map(|n| start(&store, n, "many", base)).collect();
     go(&store);
 
     // A window follows while they write.
@@ -158,10 +155,7 @@ fn eight_processes_with_fifty_changes_each_and_a_reader_that_follows() {
     let mut answers = 0;
     let start = std::time::Instant::now();
     while rev < base + 400 {
-        assert!(
-            start.elapsed().as_secs() < 60,
-            "a writer has given up at revision {rev}"
-        );
+        assert!(start.elapsed().as_secs() < 60, "a writer has given up at revision {rev}");
         let news = store.changes_since(rev).unwrap();
         assert_eq!(news.since, rev);
         rev = news.rev;
@@ -235,44 +229,27 @@ fn what_meets_and_what_does_not() {
 
     // The neighbour field, and the same value again, hold.
     set(&bert, "hall.screen.y", json!(7)).unwrap();
-    assert!(
-        bert.set(&[("hall.screen.x", json!(50))], &OPTS, &NoopHook)
-            .unwrap()
-            .noop
-    );
+    assert!(bert.set(&[("hall.screen.x", json!(50))], &OPTS, &NoopHook).unwrap().noop);
 
     // The thing around a changed field, and the thing itself.
     let error = set(&bert, "hall.screen", json!({"x": 41, "y": 7})).unwrap_err();
     assert_eq!(error.code, "scene.conflict");
-    assert_eq!(
-        error.details.unwrap()["conflicts"][0]["field"],
-        "hall.screen.x"
-    );
+    assert_eq!(error.details.unwrap()["conflicts"][0]["field"], "hall.screen.x");
     let error = store.by("carl").based_on(1).rm("gate", &OPTS, &NoopHook);
     assert_eq!(error.unwrap_err().code, "scene.in_use");
     set(&anna, "lamp.look", json!("gold")).unwrap();
     let error = bert.rm("lamp", &OPTS, &NoopHook).unwrap_err();
     assert_eq!(error.code, "scene.conflict");
-    assert!(
-        error.message.contains("anna") && error.message.contains("gold"),
-        "{error}"
-    );
+    assert!(error.message.contains("anna") && error.message.contains("gold"), "{error}");
     // Moving starts from the present place, so a moved thing is a changed field too.
-    anna.move_by("lamp", [1.0, 0.0, 0.0], &OPTS, &NoopHook)
-        .unwrap();
-    let error = bert
-        .move_by("lamp", [1.0, 0.0, 0.0], &OPTS, &NoopHook)
-        .unwrap_err();
+    anna.move_by("lamp", [1.0, 0.0, 0.0], &OPTS, &NoopHook).unwrap();
+    let error = bert.move_by("lamp", [1.0, 0.0, 0.0], &OPTS, &NoopHook).unwrap_err();
     assert_eq!(error.code, "scene.conflict");
 
     // All conflicts of a batch at once, with the line of the first; nothing is written.
     let rev = store.rev().unwrap();
     let error = bert
-        .apply_text(
-            "set seed 9\nset lamp.look tin\nset hall.screen.x 3\n",
-            &OPTS,
-            &NoopHook,
-        )
+        .apply_text("set seed 9\nset lamp.look tin\nset hall.screen.x 3\n", &OPTS, &NoopHook)
         .unwrap_err();
     let details = error.details.unwrap();
     assert_eq!(details["line"], 2);
@@ -293,31 +270,17 @@ fn what_meets_and_what_does_not() {
     set(&anna, "shots", turned).unwrap();
     let three = json!([{"name": "zero", "from": 0}, shots[0], shots[1]]);
     let error = set(&bert, "shots", three).unwrap_err();
-    assert_eq!(
-        error.details.unwrap()["conflicts"][0]["field"],
-        "shots.order"
-    );
+    assert_eq!(error.details.unwrap()["conflicts"][0]["field"], "shots.order");
 
     // Without a base the last one wins, as before; the strict form refuses any change.
     set(&store.by("bert"), "lamp.look", json!("tin")).unwrap();
-    let strict = MutateOptions {
-        expect_rev: Some(1),
-        ..OPTS
-    };
-    let error = store
-        .set(&[("seed", json!(3))], &strict, &NoopHook)
-        .unwrap_err();
+    let strict = MutateOptions { expect_rev: Some(1), ..OPTS };
+    let error = store.set(&[("seed", json!(3))], &strict, &NoopHook).unwrap_err();
     assert_eq!(error.code, "scene.rev_conflict");
     // A base that does not exist yet, and names that are none.
-    assert_eq!(
-        set(&store.based_on(99), "seed", json!(3)).unwrap_err().code,
-        "scene.no_revision"
-    );
+    assert_eq!(set(&store.based_on(99), "seed", json!(3)).unwrap_err().code, "scene.no_revision");
     for name in ["", " ", OUTSIDE, "a\nb"] {
-        assert_eq!(
-            set(&store.by(name), "seed", json!(3)).unwrap_err().code,
-            "scene.invalid_value"
-        );
+        assert_eq!(set(&store.by(name), "seed", json!(3)).unwrap_err().code, "scene.invalid_value");
     }
 }
 
@@ -326,31 +289,23 @@ fn a_thing_removed_or_renamed_since_the_base() {
     let (dir, store) = film();
     let anna = store.by("anna");
     let bert = store.by("bert").based_on(1);
-    anna.rename("hall", "great_hall", &Default::default(), &NoopHook)
-        .unwrap();
-    anna.apply_text("rename great_hall long_hall\n", &OPTS, &NoopHook)
-        .unwrap();
+    anna.rename("hall", "great_hall", &Default::default(), &NoopHook).unwrap();
+    anna.apply_text("rename great_hall long_hall\n", &OPTS, &NoopHook).unwrap();
     anna.rm("lamp", &OPTS, &NoopHook).unwrap();
     // Another thing under the old name is still another thing.
-    anna.add(json!({"name": "lamp", "look": "brass"}), &OPTS, &NoopHook)
-        .unwrap();
+    anna.add(json!({"name": "lamp", "look": "brass"}), &OPTS, &NoopHook).unwrap();
 
     let before = files(dir.path());
     let refused: Vec<StoreError> = vec![
         set(&bert, "hall.look", json!("gold")).unwrap_err(),
-        bert.move_by("hall", [1.0, 0.0, 0.0], &OPTS, &NoopHook)
-            .unwrap_err(),
+        bert.move_by("hall", [1.0, 0.0, 0.0], &OPTS, &NoopHook).unwrap_err(),
         bert.scale("hall", 2.0, &OPTS, &NoopHook).unwrap_err(),
-        bert.copy("hall", "hall_2", &[], &OPTS, &NoopHook)
-            .unwrap_err(),
+        bert.copy("hall", "hall_2", &[], &OPTS, &NoopHook).unwrap_err(),
         bert.swap("gate", "hall", &OPTS, &NoopHook).unwrap_err(),
-        bert.rename("hall", "keep", &Default::default(), &NoopHook)
-            .unwrap_err(),
-        bert.apply_text("rename hall keep\n", &OPTS, &NoopHook)
-            .unwrap_err(),
+        bert.rename("hall", "keep", &Default::default(), &NoopHook).unwrap_err(),
+        bert.apply_text("rename hall keep\n", &OPTS, &NoopHook).unwrap_err(),
         bert.hold("hall.look", "mine", &OPTS).unwrap_err(),
-        bert.set(&[("hall.look", json!(1))], &DRY, &NoopHook)
-            .unwrap_err(),
+        bert.set(&[("hall.look", json!(1))], &DRY, &NoopHook).unwrap_err(),
     ];
     for error in refused {
         assert_eq!(error.code, "scene.conflict", "{error}");
@@ -361,10 +316,7 @@ fn a_thing_removed_or_renamed_since_the_base() {
     }
     let error = set(&bert, "lamp.look", json!("tin")).unwrap_err();
     assert_eq!(error.code, "scene.conflict");
-    assert!(
-        error.message.contains("removed by anna in revision 4"),
-        "{error}"
-    );
+    assert!(error.message.contains("removed by anna in revision 4"), "{error}");
     assert_eq!(files(dir.path()), before);
 
     // A thing that is back by undo is the same thing.
@@ -387,8 +339,7 @@ fn a_rename_and_a_change_of_a_field_both_hold() {
         .apply_text("rename hall keep\nset keep.look tin\n", &OPTS, &NoopHook)
         .unwrap_err();
     assert_eq!(error.details.unwrap()["conflicts"][0]["field"], "hall.look");
-    bert.rename("hall", "keep", &Default::default(), &NoopHook)
-        .unwrap();
+    bert.rename("hall", "keep", &Default::default(), &NoopHook).unwrap();
     assert_eq!(value(&store, "keep", "look"), json!("gold"));
     assert_eq!(value(&store, "gate", "right_of"), json!("keep"));
 }
@@ -402,15 +353,10 @@ fn right_alone_and_wrong_together() {
     let bert = store.by("bert").based_on(1);
     // Alone each of them passes.
     assert!(anna.set(&[("gate.on", json!("lamp"))], &DRY, &hook).is_ok());
-    assert!(
-        bert.rename("lamp", "torch", &Default::default(), &hook)
-            .is_ok()
-    );
+    assert!(bert.rename("lamp", "torch", &Default::default(), &hook).is_ok());
 
     let before = files(dir.path());
-    let error = anna
-        .set(&[("gate.on", json!("lamp"))], &OPTS, &hook)
-        .unwrap_err();
+    let error = anna.set(&[("gate.on", json!("lamp"))], &OPTS, &hook).unwrap_err();
     assert_eq!(error.code, "scene.unknown_name");
     let error = anna.add(bench, &OPTS, &hook).unwrap_err();
     assert!(error.message.contains("bench.on points to lamp"), "{error}");
@@ -424,19 +370,12 @@ fn what_is_held_cannot_be_changed_by_another_name() {
     let anna = store.by("anna");
     let bert = store.by("bert");
     set(&bert, "hall.look", json!("gold")).unwrap();
-    bert.variant_new("tin", &[("hall.look", json!("tin"))])
-        .unwrap();
+    bert.variant_new("tin", &[("hall.look", json!("tin"))]).unwrap();
     // Set by hand and held in one step.
     anna.apply(
         &[
-            SceneOp::Set {
-                path: "hall.screen.x".into(),
-                value: json!(55),
-            },
-            SceneOp::Hold {
-                target: "hall".into(),
-                why: "set by hand".into(),
-            },
+            SceneOp::Set { path: "hall.screen.x".into(), value: json!(55) },
+            SceneOp::Hold { target: "hall".into(), why: "set by hand".into() },
         ],
         &OPTS,
         &NoopHook,
@@ -448,60 +387,22 @@ fn what_is_held_cannot_be_changed_by_another_name() {
     let undo = bert.undo_including(Some(1), &["anna"], &OPTS, &hook);
     let refused: Vec<(&str, StoreError)> = vec![
         ("set", set(&bert, "hall.look", json!("tin")).unwrap_err()),
-        (
-            "unnamed",
-            set(&store, "hall.look", json!("tin")).unwrap_err(),
-        ),
-        (
-            "base",
-            set(&bert.based_on(1), "hall.new", json!("tin")).unwrap_err(),
-        ),
-        (
-            "dry run",
-            bert.set(&[("hall.look", json!(1))], &DRY, &hook)
-                .unwrap_err(),
-        ),
+        ("unnamed", set(&store, "hall.look", json!("tin")).unwrap_err()),
+        ("base", set(&bert.based_on(1), "hall.new", json!("tin")).unwrap_err()),
+        ("dry run", bert.set(&[("hall.look", json!(1))], &DRY, &hook).unwrap_err()),
         ("undo", undo.unwrap_err()),
-        (
-            "variant",
-            bert.variant_keep("tin", &OPTS, &hook).unwrap_err(),
-        ),
-        (
-            "apply",
-            bert.apply_text("set seed 3\nset hall.look tin", &OPTS, &hook)
-                .unwrap_err(),
-        ),
+        ("variant", bert.variant_keep("tin", &OPTS, &hook).unwrap_err()),
+        ("apply", bert.apply_text("set seed 3\nset hall.look tin", &OPTS, &hook).unwrap_err()),
         ("release", bert.release("hall", &OPTS).unwrap_err()),
-        (
-            "unlock",
-            bert.apply_text("unlock hall\nset hall.look tin", &OPTS, &hook)
-                .unwrap_err(),
-        ),
+        ("unlock", bert.apply_text("unlock hall\nset hall.look tin", &OPTS, &hook).unwrap_err()),
         ("lock over it", bert.lock("hall", "no", &OPTS).unwrap_err()),
-        (
-            "lock in it",
-            bert.lock("hall.look", "no", &OPTS).unwrap_err(),
-        ),
-        (
-            "lock around it",
-            bert.lock("castle", "no", &OPTS).unwrap_err(),
-        ),
+        ("lock in it", bert.lock("hall.look", "no", &OPTS).unwrap_err()),
+        ("lock around it", bert.lock("castle", "no", &OPTS).unwrap_err()),
         ("hold", bert.hold("hall.size", "me", &OPTS).unwrap_err()),
-        (
-            "rename",
-            bert.rename("hall", "keep", &Default::default(), &hook)
-                .unwrap_err(),
-        ),
+        ("rename", bert.rename("hall", "keep", &Default::default(), &hook).unwrap_err()),
         ("swap", bert.swap("hall", "gate", &OPTS, &hook).unwrap_err()),
-        (
-            "group",
-            bert.scale("castle", 2.0, &OPTS, &hook).unwrap_err(),
-        ),
-        (
-            "relation",
-            bert.move_by("base", [0.0, 0.0, 1.0], &OPTS, &hook)
-                .unwrap_err(),
-        ),
+        ("group", bert.scale("castle", 2.0, &OPTS, &hook).unwrap_err()),
+        ("relation", bert.move_by("base", [0.0, 0.0, 1.0], &OPTS, &hook).unwrap_err()),
     ];
     for (way, error) in refused {
         assert_eq!(error.code, "scene.held", "{way}: {error}");
@@ -511,8 +412,7 @@ fn what_is_held_cannot_be_changed_by_another_name() {
     assert_eq!(files(dir.path()), before);
 
     // The one it is held for goes on, and the rest of the scene is free.
-    anna.set(&[("hall.look", json!("oak"))], &OPTS, &hook)
-        .unwrap();
+    anna.set(&[("hall.look", json!("oak"))], &OPTS, &hook).unwrap();
     anna.move_by("base", [0.0, 0.0, 1.0], &OPTS, &hook).unwrap();
     set(&bert, "gate.look", json!("oak")).unwrap();
 
@@ -527,44 +427,23 @@ fn a_hold_on_one_field_follows_a_rename_and_its_undo() {
     let anna = store.by("anna");
     let bert = store.by("bert");
     anna.apply_text("hold hall.look", &OPTS, &NoopHook).unwrap();
-    bert.variant_new("tall", &[("hall.size", json!([5, 2, 9]))])
-        .unwrap();
-    bert.rename("hall", "keep", &Default::default(), &NoopHook)
-        .unwrap();
-    assert_eq!(
-        set(&bert, "keep.look", json!("tin")).unwrap_err().code,
-        "scene.held"
-    );
+    bert.variant_new("tall", &[("hall.size", json!([5, 2, 9]))]).unwrap();
+    bert.rename("hall", "keep", &Default::default(), &NoopHook).unwrap();
+    assert_eq!(set(&bert, "keep.look", json!("tin")).unwrap_err().code, "scene.held");
     set(&bert, "keep.lift", json!(1)).unwrap();
 
-    anna.undo_including(Some(1), &["bert"], &OPTS, &NoopHook)
-        .unwrap();
+    anna.undo_including(Some(1), &["bert"], &OPTS, &NoopHook).unwrap();
     assert_eq!(store.locks().unwrap()[0].target, "hall.look");
-    assert_eq!(
-        store.variant_get("tall").unwrap().differs[0].what,
-        "hall.size"
-    );
-    assert_eq!(
-        set(&bert, "hall.look", json!("tin")).unwrap_err().code,
-        "scene.held"
-    );
+    assert_eq!(store.variant_get("tall").unwrap().differs[0].what, "hall.size");
+    assert_eq!(set(&bert, "hall.look", json!("tin")).unwrap_err().code, "scene.held");
     set(&bert, "hall.lift", json!(1)).unwrap();
 
     // A hold needs a name, and what is locked for all is not for one.
     let error = store.hold("gate", "me", &OPTS).unwrap_err();
-    assert_eq!(
-        (store.log().unwrap()[0].by.as_str(), error.code.as_str()),
-        (UNNAMED, "scene.invalid_value")
-    );
+    assert_eq!((store.log().unwrap()[0].by.as_str(), error.code.as_str()), (UNNAMED, "scene.invalid_value"));
     bert.lock("gate", "approved", &OPTS).unwrap();
-    assert_eq!(
-        anna.hold("gate", "me", &OPTS).unwrap_err().code,
-        "scene.locked"
-    );
-    assert_eq!(
-        set(&bert, "gate.gap", json!(2)).unwrap_err().code,
-        "scene.locked"
-    );
+    assert_eq!(anna.hold("gate", "me", &OPTS).unwrap_err().code, "scene.locked");
+    assert_eq!(set(&bert, "gate.gap", json!(2)).unwrap_err().code, "scene.locked");
 }
 
 #[test]
@@ -593,20 +472,16 @@ fn undo_does_not_take_back_the_work_of_others_silently() {
     // On purpose, by name; a third one is still protected.
     set(&bert, "lamp.look", json!("tin")).unwrap();
     set(&store.by("carl"), "gate.gap", json!(4)).unwrap();
-    let error = anna
-        .undo_including(Some(1), &["bert"], &OPTS, &NoopHook)
-        .unwrap_err();
+    let error = anna.undo_including(Some(1), &["bert"], &OPTS, &NoopHook).unwrap_err();
     assert_eq!(error.details.unwrap()["names"], json!(["carl"]));
-    anna.undo_including(Some(1), &["bert", "carl"], &OPTS, &NoopHook)
-        .unwrap();
+    anna.undo_including(Some(1), &["bert", "carl"], &OPTS, &NoopHook).unwrap();
     assert_eq!(store.load().unwrap().1, scene());
 
     // Under a new name too: anna made the thing and renamed it, bert painted it.
     anna.add(json!({"name": "vase"}), &OPTS, &NoopHook).unwrap();
     let before = store.rev().unwrap() - 1;
     set(&bert, "vase.look", json!("blue")).unwrap();
-    anna.rename("vase", "jug", &Default::default(), &NoopHook)
-        .unwrap();
+    anna.rename("vase", "jug", &Default::default(), &NoopHook).unwrap();
     let error = anna.undo(Some(before), &OPTS, &NoopHook).unwrap_err();
     assert_eq!(error.details.unwrap()["names"], json!(["bert"]));
 }
@@ -621,16 +496,9 @@ fn an_edit_by_hand_counts_as_a_writer() {
     // A dry run counts it and writes nothing.
     let anna = store.by("anna").based_on(1);
     let before = files(dir.path());
-    let error = anna
-        .set(&[("hall.look", json!("tin"))], &DRY, &NoopHook)
-        .unwrap_err();
-    assert_eq!(
-        error.details.unwrap()["conflicts"][0]["their_name"],
-        OUTSIDE
-    );
-    let dry = anna
-        .set(&[("lamp.look", json!("tin"))], &DRY, &NoopHook)
-        .unwrap();
+    let error = anna.set(&[("hall.look", json!("tin"))], &DRY, &NoopHook).unwrap_err();
+    assert_eq!(error.details.unwrap()["conflicts"][0]["their_name"], OUTSIDE);
+    let dry = anna.set(&[("lamp.look", json!("tin"))], &DRY, &NoopHook).unwrap();
     assert_eq!(dry.previous_rev, 2);
     assert_eq!(files(dir.path()), before);
 
@@ -650,10 +518,7 @@ fn an_edit_by_hand_counts_as_a_writer() {
     assert_eq!(store.rev().unwrap(), 3);
     fs::write(store.path(), &same[..50]).unwrap();
     assert_eq!(store.rev().unwrap(), 3);
-    assert_eq!(
-        set(&anna, "seed", json!(5)).unwrap_err().code,
-        "scene.invalid_json"
-    );
+    assert_eq!(set(&anna, "seed", json!(5)).unwrap_err().code, "scene.invalid_json");
     assert_eq!(fs::read_to_string(store.path()).unwrap(), same[..50]);
 }
 
@@ -669,32 +534,11 @@ fn a_scene_without_history_is_read_without_leaving_anything() {
     assert_eq!(files(dir.path()).len(), 1);
 
     // Revision 0 that was read is revision 1 of the history.
-    let strict = MutateOptions {
-        expect_rev: Some(0),
-        ..OPTS
-    };
-    assert_eq!(
-        store
-            .set(&[("seed", json!(4))], &strict, &NoopHook)
-            .unwrap()
-            .rev,
-        2
-    );
-    assert_eq!(
-        set(&store.based_on(0), "hall.look", json!("tin")).unwrap(),
-        3
-    );
-    assert_eq!(
-        set(&store.based_on(0), "seed", json!(5)).unwrap_err().code,
-        "scene.conflict"
-    );
-    assert_eq!(
-        store
-            .set(&[("seed", json!(6))], &strict, &NoopHook)
-            .unwrap_err()
-            .code,
-        "scene.rev_conflict"
-    );
+    let strict = MutateOptions { expect_rev: Some(0), ..OPTS };
+    assert_eq!(store.set(&[("seed", json!(4))], &strict, &NoopHook).unwrap().rev, 2);
+    assert_eq!(set(&store.based_on(0), "hall.look", json!("tin")).unwrap(), 3);
+    assert_eq!(set(&store.based_on(0), "seed", json!(5)).unwrap_err().code, "scene.conflict");
+    assert_eq!(store.set(&[("seed", json!(6))], &strict, &NoopHook).unwrap_err().code, "scene.rev_conflict");
 }
 
 #[test]
@@ -702,45 +546,24 @@ fn changes_since_gives_long_changes_from_the_snapshots() {
     let (_dir, store) = film();
     let long = json!(vec![1; 50_000]);
     set(&store.by("anna"), "hall.table", long.clone()).unwrap();
-    store
-        .by("bert")
-        .rename("lamp", "torch", &Default::default(), &NoopHook)
-        .unwrap();
+    store.by("bert").rename("lamp", "torch", &Default::default(), &NoopHook).unwrap();
     assert!(store.log().unwrap()[1].changed_in_snapshots);
 
     let all = store.changes_since(0).unwrap();
-    let names: BTreeSet<&str> = all.revisions[0]
-        .changed
-        .iter()
-        .map(|c| c.what.as_str())
-        .collect();
+    let names: BTreeSet<&str> = all.revisions[0].changed.iter().map(|c| c.what.as_str()).collect();
     assert!(names.is_superset(&BTreeSet::from(["seed", "hall", "castle", "one"])));
     let table = &all.revisions[1].changed[0];
-    assert_eq!(
-        (table.op, table.what.as_str()),
-        (ChangeOp::Added, "hall.table")
-    );
+    assert_eq!((table.op, table.what.as_str()), (ChangeOp::Added, "hall.table"));
     assert_eq!(table.to, Some(long));
     assert_eq!(all.revisions[2].by, "bert");
-    assert_eq!(
-        (
-            &*all.revisions[2].renamed[0].from,
-            &*all.revisions[2].renamed[0].to
-        ),
-        ("lamp", "torch")
-    );
+    assert_eq!((&*all.revisions[2].renamed[0].from, &*all.revisions[2].renamed[0].to), ("lamp", "torch"));
 
     assert!(store.changes_since(3).unwrap().revisions.is_empty());
-    assert_eq!(
-        store.changes_since(4).unwrap_err().code,
-        "scene.no_revision"
-    );
+    assert_eq!(store.changes_since(4).unwrap_err().code, "scene.no_revision");
 
     // A line that cannot be read any more is said, not left out.
     let log = store.history_dir().join("log.jsonl");
-    let text = fs::read_to_string(&log)
-        .unwrap()
-        .replacen("\"rev\":2", "\"rev\":", 1);
+    let text = fs::read_to_string(&log).unwrap().replacen("\"rev\":2", "\"rev\":", 1);
     fs::write(&log, text).unwrap();
     assert_eq!(store.changes_since(1).unwrap_err().code, "store.log_gap");
 }
@@ -750,26 +573,16 @@ fn changes_since_gives_long_changes_from_the_snapshots() {
 fn a_hold_survives_a_crash_in_a_rename() {
     let (_dir, store) = film();
     let locks = store.history_dir().join("locks.json");
-    store
-        .by("anna")
-        .hold("hall.look", "by hand", &OPTS)
-        .unwrap();
+    store.by("anna").hold("hall.look", "by hand", &OPTS).unwrap();
     let old_locks = fs::read(&locks).unwrap();
     let old_log = fs::read(store.history_dir().join("log.jsonl")).unwrap();
-    store
-        .by("bert")
-        .rename("hall", "keep", &Default::default(), &NoopHook)
-        .unwrap();
+    store.by("bert").rename("hall", "keep", &Default::default(), &NoopHook).unwrap();
     let mut pending = serde_json::to_value(&store.log().unwrap()[1]).unwrap();
     pending["locks"] = serde_json::to_value(store.locks().unwrap()).unwrap();
 
     fs::write(&locks, old_locks).unwrap();
     fs::write(store.history_dir().join("log.jsonl"), old_log).unwrap();
-    fs::write(
-        store.history_dir().join("pending.json"),
-        pending.to_string(),
-    )
-    .unwrap();
+    fs::write(store.history_dir().join("pending.json"), pending.to_string()).unwrap();
     assert_eq!(store.rev().unwrap(), 2);
     let error = set(&store.by("bert"), "keep.look", json!("tin")).unwrap_err();
     assert_eq!(error.code, "scene.held");

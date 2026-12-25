@@ -1,5 +1,6 @@
 use crate::{OutputError, OutputErrorCode, write_atomically};
 use exr::prelude::*;
+use std::result::Result;
 use rendom_image::{
     ColorSpace, Extent2D, Frame, FrameMetadata, Image, Layer, LayerKind, PixelBuffer, PixelFormat,
     SampleType, f16,
@@ -8,7 +9,6 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::path::Path;
-use std::result::Result;
 
 /// Lossless OpenEXR compression mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,7 +75,11 @@ const ATTR_SHOT: &str = "rendom.shot";
 /// The primary `"color"` layer (if present) is placed first (EXR part 0) with standard `R, G, B[, A]`
 /// channels so external viewers and `ffmpeg` decode it directly. All additional layers are stored
 /// as subsequent EXR parts with their exact names, channel names, and lossless sample types (`f16`, `f32`, `u32`).
-pub fn write_exr(path: &Path, frame: &Frame, options: ExrWriteOptions) -> Result<(), OutputError> {
+pub fn write_exr(
+    path: &Path,
+    frame: &Frame,
+    options: ExrWriteOptions,
+) -> Result<(), OutputError> {
     write_atomically(path, options.sync_to_disk, |file| {
         let mut buf = BufWriter::with_capacity(512 * 1024, file);
         encode_exr_to_writer(&mut buf, frame, options, Some(path))?;
@@ -134,8 +138,12 @@ pub fn encode_exr_to_writer<W: Write + Seek>(
 
     let mut exr_layers = SmallVec::with_capacity(ordered_layers.len());
     for (idx, layer) in ordered_layers.iter().enumerate() {
-        let mut exr_layer =
-            build_exr_layer(layer, resolution, options.compression, path_for_error)?;
+        let mut exr_layer = build_exr_layer(
+            layer,
+            resolution,
+            options.compression,
+            path_for_error,
+        )?;
         if idx == 0 {
             insert_frame_metadata_attrs(&mut exr_layer.attributes.other, frame.metadata());
         }
@@ -165,7 +173,8 @@ fn build_exr_layer(
     let ch_count = format.channels();
     let px_count = img.size().checked_pixel_count().unwrap();
 
-    let mut channels: SmallVec<[AnyChannel<FlatSamples>; 4]> = SmallVec::with_capacity(ch_count);
+    let mut channels: SmallVec<[AnyChannel<FlatSamples>; 4]> =
+        SmallVec::with_capacity(ch_count);
 
     for c in 0..ch_count {
         let samples = match img.pixels() {
@@ -359,17 +368,15 @@ pub fn read_exr_from_reader<R: Read + Seek>(
             })?;
 
         let canonical_names = format.channel_names(kind);
-        let ordered_channels: Vec<&AnyChannel<FlatSamples>> = if canonical_names
-            .iter()
-            .all(|n| channels_by_name.contains_key(*n))
-        {
-            canonical_names
-                .iter()
-                .map(|n| *channels_by_name.get(*n).unwrap())
-                .collect()
-        } else {
-            exr_layer.channel_data.list.iter().collect()
-        };
+        let ordered_channels: Vec<&AnyChannel<FlatSamples>> =
+            if canonical_names.iter().all(|n| channels_by_name.contains_key(*n)) {
+                canonical_names
+                    .iter()
+                    .map(|n| *channels_by_name.get(*n).unwrap())
+                    .collect()
+            } else {
+                exr_layer.channel_data.list.iter().collect()
+            };
 
         let px_count = layer_size.checked_pixel_count().unwrap();
         let image = interleave_channels(
@@ -539,7 +546,10 @@ fn infer_layer_kind(name: &str, channels: &[AnyChannel<FlatSamples>]) -> LayerKi
     }
 }
 
-fn insert_frame_metadata_attrs(map: &mut HashMap<Text, AttributeValue>, meta: &FrameMetadata) {
+fn insert_frame_metadata_attrs(
+    map: &mut HashMap<Text, AttributeValue>,
+    meta: &FrameMetadata,
+) {
     map.insert(
         Text::new_or_panic(ATTR_FRAME_INDEX),
         AttributeValue::I32(meta.frame_index as i32),
@@ -579,7 +589,10 @@ fn insert_frame_metadata_attrs(map: &mut HashMap<Text, AttributeValue>, meta: &F
     }
 }
 
-fn read_frame_metadata_attrs(attrs: &HashMap<Text, AttributeValue>, metadata: &mut FrameMetadata) {
+fn read_frame_metadata_attrs(
+    attrs: &HashMap<Text, AttributeValue>,
+    metadata: &mut FrameMetadata,
+) {
     if let Some(&AttributeValue::I32(idx)) = attrs.get(&Text::new_or_panic(ATTR_FRAME_INDEX)) {
         metadata.frame_index = idx.max(0) as u32;
     }

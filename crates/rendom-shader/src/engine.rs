@@ -41,13 +41,8 @@ impl Engine {
         }
         Err(Error::new(
             "shader.no_tree",
-            format!(
-                "{SWITCH} is {}, which is no working tree of RENDOM",
-                tree.display()
-            ),
-            format!(
-                "Set {SWITCH} to the folder that holds crates/, or remove it to use the shaders in the program."
-            ),
+            format!("{SWITCH} is {}, which is no working tree of RENDOM", tree.display()),
+            format!("Set {SWITCH} to the folder that holds crates/, or remove it to use the shaders in the program."),
         ))
     }
 }
@@ -172,10 +167,7 @@ mod tests {
                     });
                     assert_eq!(text.as_bytes(), std::fs::read(&file).unwrap(), "{name}");
                     assert_eq!(
-                        in_tree(&crates.join(".."), &name)
-                            .unwrap()
-                            .canonicalize()
-                            .unwrap(),
+                        in_tree(&crates.join(".."), &name).unwrap().canonicalize().unwrap(),
                         file.canonicalize().unwrap()
                     );
                     count += 1;

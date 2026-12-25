@@ -83,6 +83,15 @@ pub struct Joined<'a> {
     pub values: &'a [BufferId],
 }
 
+/// What the film's own distance field reads at a moment besides place and tick.
+#[derive(Debug, Clone, Copy)]
+pub struct FieldNow {
+    /// Number of the frame.
+    pub frame: u32,
+    /// The buffer `film_values` with the tracks of this moment, if there is one.
+    pub values: Option<BufferId>,
+}
+
 /// The motion of one object on the card.
 pub struct Mover {
     source: ShaderSource,
@@ -91,6 +100,7 @@ pub struct Mover {
     columns: Vec<(String, Buffer)>,
     values: Vec<Port>,
     chain: Vec<(Node, Operator)>,
+    asks_field: bool,
 }
 
 impl Mover {
@@ -131,19 +141,12 @@ impl Mover {
                 Ok((name, buffer))
             })
             .collect::<Result<_, Error>>()?;
-        let name = Digest::of(text.as_bytes()).0[..6]
-            .iter()
-            .fold("motion-".to_owned(), |name, byte| {
-                format!("{name}{byte:02x}")
-            });
         Ok(Self {
-            // seems to lie with the operators of the engine, so they are found beside it
-            source: ShaderSource::text(&format!("{SLANG_FOLDER}/{name}.slang"), text)
-                .include_dir(SLANG_FOLDER)
-                .include_dir(rendom_core::SLANG_FOLDER),
+            source: source(text),
             rows: table.rows() as u32,
             columns,
             values: writer.values,
+            asks_field: chain.iter().any(|(node, operator)| operator.asks_field(node)),
             chain,
         })
     }
@@ -151,6 +154,12 @@ impl Mover {
     /// The shader, for `rendom_graph::Kernels` or a compiler. The same graph gives the same.
     pub fn source(&self) -> &ShaderSource {
         &self.source
+    }
+
+    /// Does its shader need the distance function of the film? The caller adds it as the module `film_field` with
+    /// `FIELD` 1, as `rendom_geometry::with_field` does, and calls [`Mover::pass_in_field`].
+    pub fn asks_field(&self) -> bool {
+        self.asks_field
     }
 
     /// Number of pieces or points.
@@ -171,10 +180,7 @@ impl Mover {
     /// The last tick at which this mover knows the places. Afterwards they are read from the store
     /// of the simulation.
     pub fn simulated_at(&self, strikes: &Strikes) -> Result<Option<Tick>, Error> {
-        let last = self
-            .chain
-            .last()
-            .filter(|(node, _)| node.operator.as_str() == SIMULATE);
+        let last = self.chain.last().filter(|(node, _)| node.operator.as_str() == SIMULATE);
         let Some((node, operator)) = last else {
             return Ok(None);
         };
@@ -194,10 +200,26 @@ impl Mover {
         tick: Tick,
         rows: Range<u32>,
     ) -> Result<(), Error> {
+        self.pass_in_field(frame, kernel, to, strikes, tick, rows, None)
+    }
+
+    /// The same for a graph that asks the film's field: [`Mover::asks_field`].
+    #[allow(clippy::too_many_arguments)]
+    #[track_caller]
+    pub fn pass_in_field(
+        &self,
+        frame: &mut rendom_graph::Graph,
+        kernel: &Kernel,
+        to: &Joined,
+        strikes: &Strikes,
+        tick: Tick,
+        rows: Range<u32>,
+        field: Option<FieldNow>,
+    ) -> Result<(), Error> {
         if !rows.is_empty() && self.simulated_at(strikes)?.is_some_and(|at| tick > at) {
             return Err(crate::simulate::not_baked(tick.0));
         }
-        self.record(frame, kernel, to, strikes, tick, rows)
+        self.record(frame, kernel, to, strikes, tick, rows, field)
     }
 
     /// The same for all rows at a tick after [`Mover::simulated_at`]: the values the film's operators write are right
@@ -210,10 +232,12 @@ impl Mover {
         to: &Joined,
         strikes: &Strikes,
         tick: Tick,
+        field: Option<FieldNow>,
     ) -> Result<(), Error> {
-        self.record(frame, kernel, to, strikes, tick, 0..self.rows)
+        self.record(frame, kernel, to, strikes, tick, 0..self.rows, field)
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[track_caller]
     fn record(
         &self,
@@ -223,7 +247,17 @@ impl Mover {
         strikes: &Strikes,
         tick: Tick,
         rows: Range<u32>,
+        field: Option<FieldNow>,
     ) -> Result<(), Error> {
+        let frame_number = field.map_or(0, |field| field.frame);
+        if self.asks_field && field.is_none() {
+            return Err(Error::new(
+                Failure::Engine,
+                "operator.no_field",
+                "an operator asks the film's distance field, and the pass got none",
+                "give Mover::pass_in_field what the field reads",
+            ));
+        }
         let engine = |message: String, next: &str| {
             Error::new(Failure::Engine, "operator.rows", message, next)
         };
@@ -251,7 +285,7 @@ impl Mover {
             return Ok(());
         }
         let count = rows.end - rows.start;
-        let mut words = vec![small(tick)? as u32, to.first, rows.start, count];
+        let mut words = vec![small(tick)? as u32, to.first, rows.start, count, frame_number];
         for (node, operator) in &self.chain {
             for value in operator.finish(node, strikes)?.into_values() {
                 match value {
@@ -271,6 +305,11 @@ impl Mover {
         for ((name, _), id) in self.columns.iter().zip(columns) {
             pass = pass.read(name, id);
         }
+        if let Some(values) = field.and_then(|field| field.values)
+            && kernel.layout().param("film_values").is_some()
+        {
+            pass = pass.read("film_values", values);
+        }
         let all = count == to.rows;
         let values = self
             .values
@@ -287,6 +326,18 @@ impl Mover {
         pass.threads([count, 1, 1]);
         Ok(())
     }
+}
+
+/// The finished text as a shader that seems to lie with the operators of the engine, so they are found beside it.
+fn source(text: String) -> ShaderSource {
+    let name = Digest::of(text.as_bytes()).0[..6]
+        .iter()
+        .fold("motion-".to_owned(), |name, byte| {
+            format!("{name}{byte:02x}")
+        });
+    ShaderSource::text(&format!("{SLANG_FOLDER}/{name}.slang"), text)
+        .include_dir(SLANG_FOLDER)
+        .include_dir(rendom_core::SLANG_FOLDER)
 }
 
 /// Puts the shader together.
@@ -340,6 +391,13 @@ impl<'a> Writer<'a> {
             format!("still.{field}")
         } else if self.values.iter().any(|port| port.name == *name) {
             format!("film_{field}")
+        } else if !self.columns.iter().any(|port| port.name == *name) && name.as_str() == "reach" {
+            match self.points {
+                true => "now_radius".into(),
+                false => "(0.5 * sqrt(now_size.x * now_size.x + now_size.y * now_size.y + now_size.z * now_size.z))".into(),
+            }
+        } else if !self.columns.iter().any(|port| port.name == *name) && name.as_str() == "attract_place" {
+            "still.rest_place".into()
         } else {
             format!("column_{field}[row]")
         }
@@ -364,10 +422,10 @@ impl<'a> Writer<'a> {
     fn text(&self, film: &Film) -> Result<String, Error> {
         let element = if self.points { "Point" } else { "Piece" };
         let mut constants =
-            String::from("    int tick;\n    uint base;\n    uint first;\n    uint count;\n");
-        let mut words = 4;
+            String::from("    int tick;\n    uint base;\n    uint first;\n    uint count;\n    uint frame;\n");
+        let mut words = 5;
         let mut operators = String::new();
-        let mut calls = String::new();
+        let mut calls: Vec<String> = Vec::new();
         let (mut done, mut files) = (BTreeSet::new(), BTreeSet::new());
         for (i, (node, operator)) in self.chain.iter().enumerate() {
             let (function, types) = (ident(&operator.name), pascal(&operator.name));
@@ -413,15 +471,16 @@ impl<'a> Writer<'a> {
                     writeln!(operators, "#include \"{file}\"").ok();
                 }
             }
+            let mut call = String::new();
             write!(
-                calls,
-                "{mark}{{ {types}In my; my.tick = moment.tick; my.row = row; my.inputs = {};",
+                call,
+                "{mark}{{ {types}In my; my.tick = tick; my.row = row; my.inputs = {};",
                 node.inputs.len()
             )
             .ok();
             for port in &operator.reads {
                 write!(
-                    calls,
+                    call,
                     " my.{} = {};",
                     ident(&port.name),
                     self.source(&port.name)
@@ -432,19 +491,26 @@ impl<'a> Writer<'a> {
                 let field = ident(name);
                 writeln!(constants, "    {} n{i}_{field};", kind.slang()).ok();
                 words += kind.words();
-                write!(calls, " my.{field} = moment.n{i}_{field};").ok();
+                write!(call, " my.{field} = moment.n{i}_{field};").ok();
             }
-            write!(calls, " {types}Out to = {function}(my);").ok();
+            // it may ask what came in at another tick; another node is never asked twice, so it gets nothing
+            let before = match (ours, function.as_str(), crate::follow::walks(node)) {
+                (true, "follow", true) => format!(", Before{i}(row)"),
+                (true, "follow", false) => ", Nothing()".into(),
+                _ => String::new(),
+            };
+            write!(call, " {types}Out to = {function}(my{before});").ok();
             for port in &operator.writes {
                 write!(
-                    calls,
+                    call,
                     " {} = to.{};",
                     self.source(&port.name),
                     ident(&port.name)
                 )
                 .ok();
             }
-            calls.push_str(" }\n");
+            call.push_str(" }\n");
+            calls.push(call);
         }
         if words > WORDS {
             return Err(Error::new(
@@ -494,8 +560,26 @@ impl<'a> Writer<'a> {
     PieceNow result = { now_place, moment.base + row, now_turn, now_size, rests ? 1 : 0 };\n",
             )
         };
+        // the graph up to a node that walks, as a function of the tick
+        let mut before = String::new();
+        for (i, (node, _)) in self.chain.iter().enumerate() {
+            if crate::follow::walks(node) {
+                writeln!(
+                    before,
+                    "struct Before{i} : IBefore\n{{\n    uint row;\n    __init(uint row) {{ this.row = row; }}\n    \
+                     float3 place(int tick)\n    {{\n    {element}Rest still = rest[moment.base + row];\n\
+                     {start}{begin}{}{back}    return now_place;\n    }}\n}};",
+                    calls[..i].concat()
+                )
+                .ok();
+            }
+        }
+        let calls = calls.concat();
         Ok(format!(
             "import piece;
+// What a node that walks may ask: the place that came in, at any tick.
+interface IBefore {{ float3 place(int tick); }};
+struct Nothing : IBefore {{ float3 place(int tick) {{ return float3(0.0); }} }};
 {operators}{back}struct Moment
 {{
 {constants}}};
@@ -503,11 +587,13 @@ ConstantBuffer<Moment> moment;
 StructuredBuffer<{element}Rest> rest;
 RWStructuredBuffer<{element}Now> now;
 {inputs}
+{before}
 [shader(\"compute\")] [numthreads(256, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {{
     if (id.x >= moment.count) return;
     uint row = moment.first + id.x;
+    int tick = moment.tick;
     {element}Rest still = rest[moment.base + row];
 {start}{begin}{calls}{back}{finish}{end}    now[moment.base + row] = result;
 }}
@@ -543,5 +629,64 @@ pub fn translate(error: rendom_shader::Error) -> Error {
     match error.place {
         Some(place) => ours.at(place.file, place.line),
         None => ours,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rendom_core::Column;
+
+    const FIELD: &str = "module film_field;\nimport film;\n\
+        public FieldPoint fieldAt(float3 place, FilmMoment moment)\n\
+        { return { length(place) - 1.0 - 1e-6 * float(moment.tick), 7, place }; }\n";
+
+    /// Writes and compiles, without a card.
+    fn compile(table: &Table, nodes: &str) -> Result<(), String> {
+        let graph: Graph = serde_json::from_str(nodes).unwrap();
+        let operators = engine_operators();
+        let faults = graph.check(&operators, table);
+        assert!(faults.is_empty(), "{nodes}: {faults:?}");
+        let find = |node: &Node| operators.iter().find(|o| o.name == node.operator);
+        let chain: Vec<(Node, Operator)> = graph
+            .chain()
+            .unwrap()
+            .into_iter()
+            .map(|node| (node.clone(), find(node).unwrap().clone()))
+            .collect();
+        let mut source = source(
+            Writer::new(table, table.is_points(), &chain)
+                .text(&Film::default())
+                .unwrap(),
+        );
+        if chain.iter().any(|(node, o)| o.asks_field(node)) {
+            source = source
+                .define("FIELD", 1)
+                .with_file("film_field.slang", FIELD);
+        }
+        let done = rendom_shader::Compiler::new().compile(&source);
+        done.map(|_| ()).map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn follow_and_attract_compile_for_pieces_and_points_with_every_shape() {
+        let table = Table::default()
+            .with("id", Column::U32(vec![1]))
+            .with("rest_place", Column::Vec3(vec![[0.0; 3]]));
+        let pieces = table
+            .clone()
+            .with("full_size", Column::Vec3(vec![[1.0; 3]]));
+        let points = table.with("rest_radius", Column::F32(vec![0.1]));
+        let push = r#"{"name": "push", "operator": "noise"}"#;
+        for table in [pieces, points] {
+            for shape in ["ball", "film"] {
+                compile(&table, &format!(
+                    r#"[{push}, {{"name": "a", "operator": "follow", "inputs": ["push"], "set": {{"at": 1, "shape": "{shape}"}}}},
+                        {{"name": "b", "operator": "attract", "inputs": ["a"], "set": {{"at": 1, "to": "{shape}"}}}},
+                        {{"name": "c", "operator": "follow", "inputs": ["b"], "set": {{"at": 1, "way": "clear", "shape": "{shape}"}}}}]"#
+                ))
+                .unwrap_or_else(|error| panic!("{shape}: {error}"));
+            }
+        }
     }
 }

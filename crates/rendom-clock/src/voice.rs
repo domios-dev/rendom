@@ -141,10 +141,7 @@ pub fn parse_lines_json(path: &Path) -> Result<Vec<LineSpec>, Error> {
                 return Err(Error::new(
                     Failure::Refused,
                     "clock.invalid_json",
-                    format!(
-                        "unsupported line entry at index {idx} in {}",
-                        path.display()
-                    ),
+                    format!("unsupported line entry at index {idx} in {}", path.display()),
                     "use [start_seconds, id, text] or {\"id\", \"text\", \"start\"}",
                 ));
             }
@@ -166,9 +163,7 @@ pub fn extract_words_from_char_alignment(
             Failure::Refused,
             "clock.no_words",
             format!("take '{take_label}' has no valid character word times: {e}"),
-            format!(
-                "re-export word times for take '{take_label}' before running rendom clock import"
-            ),
+            format!("re-export word times for take '{take_label}' before running rendom clock import"),
         )
     })?;
 
@@ -253,9 +248,7 @@ fn is_word_sep(ch: &str) -> bool {
 }
 
 /// Parse a standalone word-list JSON file (e.g. `[["By", 0, 7680], ...]`, one word a row), OR fall back to character-alignment JSON if an object is provided.
-pub fn parse_words_file(
-    path: &Path,
-) -> Result<(Vec<WordTiming>, Option<ExtractedTakeWords>), Error> {
+pub fn parse_words_file(path: &Path) -> Result<(Vec<WordTiming>, Option<ExtractedTakeWords>), Error> {
     let take_label = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -355,10 +348,7 @@ pub fn compute_span(audio_samples_48k: i64, extracted: &ExtractedTakeWords) -> [
     let cut = (p0_ticks - DEFAULT_PREROLL_TICKS).max(0);
     let audio_tail = audio_samples_48k - cut - DEFAULT_PREROLL_TICKS;
     let text_tail = Tick::from_seconds(extracted.last_char_end_sec - extracted.first_spoken_sec).0;
-    [
-        Tick(-DEFAULT_PREROLL_TICKS),
-        Tick(audio_tail.max(text_tail)),
-    ]
+    [Tick(-DEFAULT_PREROLL_TICKS), Tick(audio_tail.max(text_tail))]
 }
 
 /// Return the number of 48,000 Hz mono samples in `audio_path`.
@@ -370,10 +360,9 @@ pub fn audio_duration_samples_48k(audio_path: &Path) -> Result<i64, Error> {
         .extension()
         .and_then(|s| s.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
-        && let Ok(samples) = wav_duration_samples_48k(audio_path)
-    {
-        return Ok(samples);
-    }
+        && let Ok(samples) = wav_duration_samples_48k(audio_path) {
+            return Ok(samples);
+        }
 
     let output = Command::new("ffmpeg")
         .args([
@@ -437,8 +426,7 @@ fn wav_duration_samples_48k(path: &Path) -> Result<i64, ()> {
         }
         if id == b"fmt " && size >= 16 {
             let sr = u32::from_le_bytes(bytes[body_start + 4..body_start + 8].try_into().unwrap());
-            let ba =
-                u16::from_le_bytes(bytes[body_start + 12..body_start + 14].try_into().unwrap());
+            let ba = u16::from_le_bytes(bytes[body_start + 12..body_start + 14].try_into().unwrap());
             sample_rate = Some(sr);
             block_align = Some(ba);
         } else if id == b"data" {
@@ -488,10 +476,7 @@ pub fn resolve_take_files(takes_dir: &Path, take_name: &str) -> Result<(PathBuf,
             "no audio file found for take '{take_name}' in {}",
             takes_dir.display()
         ),
-        format!(
-            "place {take_name}.mp3 or {take_name}.wav in {}",
-            takes_dir.display()
-        ),
+        format!("place {take_name}.mp3 or {take_name}.wav in {}", takes_dir.display()),
     ))
 }
 

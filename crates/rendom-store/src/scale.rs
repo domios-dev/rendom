@@ -7,9 +7,7 @@
 
 use crate::StoreError;
 use crate::arrange::{clean_number, for_each_entity_mut};
-use crate::path::{
-    TargetLocation, known_names, locate_root, nearest_names, parse_size_expr, split_member_ref,
-};
+use crate::path::{TargetLocation, known_names, locate_root, nearest_names, parse_size_expr, split_member_ref};
 use crate::scene_lock::expand_group_members;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,13 +29,7 @@ pub(crate) fn scale_in_scene(
         ));
     }
     let inside = members(scene, name)?;
-    let times: [f64; 3] = std::array::from_fn(|i| {
-        if axis.is_none_or(|axis| axis == i) {
-            factor
-        } else {
-            1.0
-        }
-    });
+    let times: [f64; 3] = std::array::from_fn(|i| if axis.is_none_or(|axis| axis == i) { factor } else { 1.0 });
     let Some(objects) = scene.get_mut("objects") else {
         return Ok(());
     };
@@ -83,17 +75,8 @@ pub fn not_scaled(scene: &Value, name: &str, axis: Option<usize>) -> Vec<String>
             return;
         }
         let own = thing["name"].as_str().unwrap_or_default().to_owned();
-        for (i, size) in thing
-            .get("size")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .enumerate()
-        {
-            if let Some(from) = size
-                .as_str()
-                .and_then(size_of)
-                .filter(|from| !inside.contains(*from))
+        for (i, size) in thing.get("size").and_then(Value::as_array).into_iter().flatten().enumerate() {
+            if let Some(from) = size.as_str().and_then(size_of).filter(|from| !inside.contains(*from))
                 && axis.is_none_or(|axis| axis == i)
             {
                 let word = ["width", "depth", "height"][i];
@@ -101,8 +84,7 @@ pub fn not_scaled(scene: &Value, name: &str, axis: Option<usize>) -> Vec<String>
             }
         }
         let table = thing.get("build").and_then(|build| build.get("table"));
-        if table.is_some_and(|table| table.get("file").is_some() && table.get("made_by").is_none())
-        {
+        if table.is_some_and(|table| table.get("file").is_some() && table.get("made_by").is_none()) {
             left.push(format!("{own}: its pieces lie in a file and keep their size; make the table anew for the new size"));
         }
     });
@@ -116,14 +98,10 @@ fn members(scene: &Value, name: &str) -> Result<BTreeSet<String>, StoreError> {
         return Err(StoreError::unknown_name(name, &near));
     };
     match loc {
-        TargetLocation::ArrayItem {
-            coll: "objects", ..
+        TargetLocation::ArrayItem { coll: "objects", .. } | TargetLocation::MapItem { coll: "objects", .. } => {
+            Ok(BTreeSet::from([name.to_owned()]))
         }
-        | TargetLocation::MapItem {
-            coll: "objects", ..
-        } => Ok(BTreeSet::from([name.to_owned()])),
-        TargetLocation::ArrayItem { coll: "groups", .. }
-        | TargetLocation::MapItem { coll: "groups", .. } => {
+        TargetLocation::ArrayItem { coll: "groups", .. } | TargetLocation::MapItem { coll: "groups", .. } => {
             Ok(expand_group_members(scene, name).into_iter().collect())
         }
         _ => Err(StoreError::invalid_value(
@@ -135,10 +113,7 @@ fn members(scene: &Value, name: &str) -> Result<BTreeSet<String>, StoreError> {
 }
 
 fn is_inside(thing: &Entity, inside: &BTreeSet<String>) -> bool {
-    thing
-        .get("name")
-        .and_then(Value::as_str)
-        .is_some_and(|name| inside.contains(name))
+    thing.get("name").and_then(Value::as_str).is_some_and(|name| inside.contains(name))
 }
 
 /// The thing that a size such as `lawn+0.3` takes its measure from.
@@ -157,25 +132,12 @@ fn target<'a>(thing: &'a Entity, key: &str) -> Option<&'a str> {
 /// By which key a thing gets its place along x or y, and the thing that this key names.
 fn leans_on(thing: &Entity, axis: usize) -> Option<(&'static str, &str)> {
     const OWN: [&[&str]; 2] = [
-        &[
-            "left_of",
-            "right_of",
-            "align.left",
-            "align.right",
-            "align.x",
-        ],
+        &["left_of", "right_of", "align.left", "align.right", "align.x"],
         &["front_of", "behind", "align.front", "align.back", "align.y"],
     ];
     const SIDES: [[&str; 2]; 2] = [["left", "right"], ["front", "back"]];
-    let named = |keys: &[&'static str]| {
-        keys.iter()
-            .find_map(|key| Some((*key, target(thing, key)?)))
-    };
-    let is_inset = SIDES[axis].iter().any(|side| {
-        thing
-            .get("inside")
-            .is_some_and(|inside| inside.get(side).is_some())
-    });
+    let named = |keys: &[&'static str]| keys.iter().find_map(|key| Some((*key, target(thing, key)?)));
+    let is_inset = SIDES[axis].iter().any(|side| thing.get("inside").is_some_and(|inside| inside.get(side).is_some()));
     // Without a key of its own the direction takes the middle of the neighbour, else of the support.
     let by_support = || Some(("on", target(thing, "on")?));
     match named(OWN[axis]) {
@@ -190,24 +152,15 @@ fn outside(thing: &Entity, inside: &BTreeSet<String>) -> Vec<(String, usize, f64
     let mut found = Vec::new();
     if let Some(at) = thing.get("at").and_then(Value::as_array) {
         for (i, metres) in at.iter().enumerate().take(3) {
-            let Some(metres) = metres.as_f64() else {
-                continue;
-            };
-            let foot = if i == 2 {
-                metres - 0.5 * height(thing)
-            } else {
-                metres
-            };
+            let Some(metres) = metres.as_f64() else { continue };
+            let foot = if i == 2 { metres - 0.5 * height(thing) } else { metres };
             found.push(("at".to_owned(), i, foot));
         }
         return found;
     }
     for i in 0..2 {
         if let Some((key, name)) = leans_on(thing, i).filter(|(_, name)| !inside.contains(*name)) {
-            let metres = thing
-                .get("aside")
-                .and_then(|aside| aside.get(i)?.as_f64())
-                .unwrap_or(0.0);
+            let metres = thing.get("aside").and_then(|aside| aside.get(i)?.as_f64()).unwrap_or(0.0);
             found.push((format!("{key} {name}"), i, metres));
         }
     }
@@ -219,10 +172,7 @@ fn outside(thing: &Entity, inside: &BTreeSet<String>) -> Vec<(String, usize, f64
 }
 
 fn height(thing: &Entity) -> f64 {
-    thing
-        .get("size")
-        .and_then(|size| size.get(2)?.as_f64())
-        .unwrap_or(0.0)
+    thing.get("size").and_then(|size| size.get(2)?.as_f64()).unwrap_or(0.0)
 }
 
 fn times(value: &mut Value, by: f64) {
@@ -238,10 +188,7 @@ fn each(three: &mut Value, by: [f64; 3]) {
 
 fn set(value: &mut Value, metres: f64) {
     // A number that stays the same stays as it was written.
-    if value
-        .as_f64()
-        .is_some_and(|old| (old - metres).abs() > 1e-9)
-    {
+    if value.as_f64().is_some_and(|old| (old - metres).abs() > 1e-9) {
         *value = clean_number(metres);
     }
 }
@@ -265,9 +212,7 @@ fn scale_place(
             }
         } else if (now - metres).abs() > 1e-9 {
             // The one that stood in the middle of the others may have had no `aside`.
-            let aside = thing
-                .entry("aside")
-                .or_insert_with(|| serde_json::json!([0, 0]));
+            let aside = thing.entry("aside").or_insert_with(|| serde_json::json!([0, 0]));
             set(&mut aside[i], now);
         }
     }
@@ -282,30 +227,16 @@ fn scale_place(
             times(lift, by[2]);
         }
         for (side, i) in [("left", 0), ("right", 0), ("front", 1), ("back", 1)] {
-            if let Some(inset) = thing
-                .get_mut("inside")
-                .and_then(|inside| inside.get_mut(side))
-            {
+            if let Some(inset) = thing.get_mut("inside").and_then(|inside| inside.get_mut(side)) {
                 times(inset, by[i]);
             }
         }
     }
     // One `gap` belongs to all neighbours; it grows only if all of them do, in the same way.
-    let sides = [
-        ("left_of", 0),
-        ("right_of", 0),
-        ("front_of", 1),
-        ("behind", 1),
-    ];
+    let sides = [("left_of", 0), ("right_of", 0), ("front_of", 1), ("behind", 1)];
     let gaps: Vec<f64> = sides
         .iter()
-        .filter_map(|(key, i)| {
-            Some(if inside.contains(target(thing, key)?) {
-                by[*i]
-            } else {
-                1.0
-            })
-        })
+        .filter_map(|(key, i)| Some(if inside.contains(target(thing, key)?) { by[*i] } else { 1.0 }))
         .collect();
     if let (Some(first), Some(gap)) = (gaps.first().copied(), thing.get_mut("gap"))
         && gaps.iter().all(|one| *one == first)
@@ -313,19 +244,12 @@ fn scale_place(
         times(gap, first);
     }
     if let Some(repeat) = thing.get_mut("repeat") {
-        let along = ["x", "y", "z"]
-            .iter()
-            .position(|axis| repeat["along"] == *axis);
+        let along = ["x", "y", "z"].iter().position(|axis| repeat["along"] == *axis);
         if let (Some(i), Some(gap)) = (along, repeat.get_mut("gap")) {
             times(gap, by[i]);
         }
-        let around = repeat["around"]
-            .as_str()
-            .is_some_and(|name| inside.contains(split_member_ref(name).0));
-        if let Some(radius) = repeat
-            .get_mut("radius")
-            .filter(|_| around && by[0] == by[1])
-        {
+        let around = repeat["around"].as_str().is_some_and(|name| inside.contains(split_member_ref(name).0));
+        if let Some(radius) = repeat.get_mut("radius").filter(|_| around && by[0] == by[1]) {
             times(radius, by[0]);
         }
     }
@@ -359,16 +283,9 @@ fn scale_build(thing: &mut Entity, by: [f64; 3]) {
         let Some(table) = build.get_mut(table).and_then(Value::as_object_mut) else {
             continue;
         };
-        let turns = table
-            .get("rest_turn")
-            .and_then(|turns| turns.get("turn"))
-            .and_then(Value::as_array)
-            .cloned();
+        let turns = table.get("rest_turn").and_then(|turns| turns.get("turn")).and_then(Value::as_array).cloned();
         for (name, column) in table.iter_mut() {
-            let Some((kind, rows)) = column
-                .as_object_mut()
-                .and_then(|column| column.iter_mut().next())
-            else {
+            let Some((kind, rows)) = column.as_object_mut().and_then(|column| column.iter_mut().next()) else {
                 continue;
             };
             let rows = rows.as_array_mut().into_iter().flatten().enumerate();
@@ -395,29 +312,12 @@ fn along_own_axes(turn: &Value, by: [f64; 3]) -> [f64; 3] {
     let part = |i: usize| turn[i].as_f64().unwrap_or(if i == 3 { 1.0 } else { 0.0 });
     let [x, y, z, w] = std::array::from_fn(part);
     let edges = [
-        [
-            1.0 - 2.0 * (y * y + z * z),
-            2.0 * (x * y + w * z),
-            2.0 * (x * z - w * y),
-        ],
-        [
-            2.0 * (x * y - w * z),
-            1.0 - 2.0 * (x * x + z * z),
-            2.0 * (y * z + w * x),
-        ],
-        [
-            2.0 * (x * z + w * y),
-            2.0 * (y * z - w * x),
-            1.0 - 2.0 * (x * x + y * y),
-        ],
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + w * z), 2.0 * (x * z - w * y)],
+        [2.0 * (x * y - w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + w * x)],
+        [2.0 * (x * z + w * y), 2.0 * (y * z - w * x), 1.0 - 2.0 * (x * x + y * y)],
     ];
     if by[0] == by[1] && by[1] == by[2] {
         return by;
     }
-    edges.map(|edge| {
-        (0..3)
-            .map(|i| (edge[i] * by[i]).powi(2))
-            .sum::<f64>()
-            .sqrt()
-    })
+    edges.map(|edge| (0..3).map(|i| (edge[i] * by[i]).powi(2)).sum::<f64>().sqrt())
 }

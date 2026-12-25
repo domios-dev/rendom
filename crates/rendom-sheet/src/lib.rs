@@ -30,11 +30,11 @@ pub use knob::{
     KnobSheetData, KnobSheetOptions, KnobSheetResult, KnobTile, KnobTileRecord, build_knob_sheet,
 };
 pub use scale::{
-    COLOR_HAND_BORDER, COLOR_HAND_FILL, COLOR_MODEL_PERSON, COLOR_OBJECT_BORDER, COLOR_OBJECT_FILL,
-    COLOR_REAL_PERSON, COLOR_STONE_BORDER, COLOR_STONE_FILL, HAND_WIDTH_M, MeasuredPixels,
-    PERSON_HEIGHT_M, PersonMeasure, ScaleBox, ScaleSheetData, ScaleSheetInput, ScaleSheetOptions,
-    ScaleSheetResult, ScaleViewRects, StoneMeasure, StoneSpec, build_scale_sheet,
-    class_allowed_range,
+    COLOR_HAND_BORDER, COLOR_HAND_FILL, COLOR_MODEL_PERSON, COLOR_OBJECT_BORDER,
+    COLOR_OBJECT_FILL, COLOR_REAL_PERSON, COLOR_STONE_BORDER, COLOR_STONE_FILL, HAND_WIDTH_M,
+    MeasuredPixels, PERSON_HEIGHT_M, PersonMeasure, ScaleBox, ScaleSheetData, ScaleSheetInput,
+    ScaleSheetOptions, ScaleSheetResult, ScaleViewRects, StoneMeasure, StoneSpec,
+    build_scale_sheet, class_allowed_range,
 };
 pub use variants::{
     VariantCardRecord, VariantDiff, VariantEntry, VariantSheetData, VariantSheetOptions,

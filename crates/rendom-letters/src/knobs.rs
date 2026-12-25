@@ -497,10 +497,7 @@ fn validate_knob_value(spec: &KnobSpec, value: f32) -> Result<(), Error> {
                 "knob \"{}\" value is not a finite number; valid range is {}..={} {}",
                 spec.name, spec.min, spec.max, spec.unit
             ),
-            format!(
-                "set {} to its default {} {}",
-                spec.name, spec.default, spec.unit
-            ),
+            format!("set {} to its default {} {}", spec.name, spec.default, spec.unit),
         ));
     }
     if value < spec.min || value > spec.max {

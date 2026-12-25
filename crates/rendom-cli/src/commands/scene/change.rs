@@ -25,10 +25,7 @@ pub const TRIES: usize = 40;
 /// Waits a moment, longer with each attempt and not the same for two programs, so that a slow writer gets its turn too.
 pub fn let_others_pass(attempt: usize) {
     let most = 10 * attempt.min(10) as u32;
-    let own = std::process::id()
-        .wrapping_mul(2_654_435_761)
-        .wrapping_add(attempt as u32 * 7_919)
-        % most;
+    let own = std::process::id().wrapping_mul(2_654_435_761).wrapping_add(attempt as u32 * 7_919) % most;
     std::thread::sleep(std::time::Duration::from_millis(u64::from(own) + 1));
 }
 
@@ -52,14 +49,7 @@ pub fn cut(text: &str, longest: usize) -> String {
 
 /// Flags that say how a change is made, not what it is.
 const HOW: [&str; 8] = [
-    "--by",
-    "--scene",
-    "--time",
-    "--base-rev",
-    "--expect-rev",
-    "--dry-run",
-    "--again",
-    "--json",
+    "--by", "--scene", "--time", "--base-rev", "--expect-rev", "--dry-run", "--again", "--json",
 ];
 
 /// Flags that say how the sheet beside a change is drawn. Without a sheet `--at` is a time of the clock, and two times
@@ -82,9 +72,9 @@ fn line_of(verb: &str, words: &Words) -> String {
     for word in &words.plain {
         text += &format!(" {}", bare(word));
     }
-    for (flag, value) in words.given().filter(|(flag, _)| {
-        !HOW.contains(flag) && !(words.has("--sheet") && OF_SHEET.contains(flag))
-    }) {
+    for (flag, value) in words
+        .given()
+        .filter(|(flag, _)| !HOW.contains(flag) && !(words.has("--sheet") && OF_SHEET.contains(flag))) {
         text += &format!(" {flag}");
         if !value.is_empty() {
             text += &format!(" {}", bare(value));
@@ -99,12 +89,7 @@ fn with_repair(mut error: Error, verb: &str, words: &Words) -> Error {
     let line = line_of(verb, words);
     // Within a line of `apply` nothing needs quotes against the shell.
     let repair = |next: &str| {
-        Some(
-            next.strip_prefix("rendom scene ")?
-                .split_once(" --dry-run")?
-                .0
-                .replace('\'', ""),
-        )
+        Some(next.strip_prefix("rendom scene ")?.split_once(" --dry-run")?.0.replace('\'', ""))
     };
     // The first error leads. Without a command of its own it says what to decide.
     if repair(&error.next).is_none() {
@@ -154,14 +139,8 @@ pub fn made_already(
     if rev == 0 {
         return Ok(None);
     }
-    let last = store
-        .changes_since(rev - 1)
-        .map_err(of_store)?
-        .revisions
-        .pop();
-    Ok(last
-        .filter(|last| last.by == by && is_it(last))
-        .map(|last| last.rev))
+    let last = store.changes_since(rev - 1).map_err(of_store)?.revisions.pop();
+    Ok(last.filter(|last| last.by == by && is_it(last)).map(|last| last.rev))
 }
 
 /// The answer to a command that was given twice.
@@ -183,33 +162,17 @@ pub fn told_already(command: &str, words: &Words, rev: u64, a_step: bool) -> Ans
 }
 
 /// An error of the store, with the command that helps in this place.
-pub fn refused(
-    error: StoreError,
-    store: &SceneStore,
-    words: &Words,
-    found: Option<Found>,
-) -> Error {
-    if let Some(own) = found
-        .and_then(|found| found.refused)
-        .filter(|own| own.code == error.code)
-    {
+pub fn refused(error: StoreError, store: &SceneStore, words: &Words, found: Option<Found>) -> Error {
+    if let Some(own) = found.and_then(|found| found.refused).filter(|own| own.code == error.code) {
         return own;
     }
     let details = error.details.clone();
     let mut error = of_store(error);
-    let list = |key: &str| {
-        details
-            .as_ref()
-            .and_then(|d| d[key].as_array().cloned())
-            .unwrap_or_default()
-    };
+    let list = |key: &str| details.as_ref().and_then(|d| d[key].as_array().cloned()).unwrap_or_default();
     if error.code == "scene.in_use" {
         // The users as the store writes them: `west (left_of)`.
         let users = list("used_by");
-        let users = users
-            .iter()
-            .filter_map(Value::as_str)
-            .filter_map(|user| user.split_once(" ("));
+        let users = users.iter().filter_map(Value::as_str).filter_map(|user| user.split_once(" ("));
         let mut names: Vec<&str> = Vec::new();
         let mut keys = Vec::new();
         for (name, key) in users {
@@ -218,45 +181,29 @@ pub fn refused(
                 names.push(name);
             }
         }
-        let gone = details
-            .as_ref()
-            .and_then(|d| d["name"].as_str())
-            .unwrap_or_default();
-        error.next = format!(
-            "give {} another value first: rendom scene show {}",
-            keys.join(", "),
-            names.first().copied().unwrap_or(gone)
-        );
+        let gone = details.as_ref().and_then(|d| d["name"].as_str()).unwrap_or_default();
+        error.next = format!("give {} another value first: rendom scene show {}", keys.join(", "), names.first().copied().unwrap_or(gone));
         // A group is more than its members; it is not thrown away with one of them.
         if !keys.iter().any(|key| key.ends_with(".members")) {
-            error.next += &format!(
-                "; or remove all together: rendom scene rm {} {gone} --dry-run",
-                names.join(" ")
-            );
+            error.next += &format!("; or remove all together: rendom scene rm {} {gone} --dry-run", names.join(" "));
         }
     }
     if error.code == "scene.conflict" {
         // Whole lists on both sides would hide what matters.
         if error.message.len() > LONGEST_MESSAGE {
             let cut = |value: &Value| cut(&value.to_string(), LONGEST_VALUE);
-            let both = list("conflicts")
-                .iter()
-                .map(|c| {
-                    format!(
-                        "{}: {} wrote {} in revision {}, you want {}",
-                        c["field"].as_str().unwrap_or_default(),
-                        c["their_name"].as_str().unwrap_or_default(),
-                        cut(&c["their_value"]),
-                        c["their_rev"],
-                        cut(&c["your_value"]),
-                    )
-                })
-                .collect::<Vec<_>>();
+            let both = list("conflicts").iter().map(|c| {
+                format!(
+                    "{}: {} wrote {} in revision {}, you want {}",
+                    c["field"].as_str().unwrap_or_default(),
+                    c["their_name"].as_str().unwrap_or_default(),
+                    cut(&c["their_value"]),
+                    c["their_rev"],
+                    cut(&c["your_value"]),
+                )
+            }).collect::<Vec<_>>();
             if !both.is_empty() {
-                error.message = format!(
-                    "changed by somebody else since your base: {}",
-                    both.join("; ")
-                );
+                error.message = format!("changed by somebody else since your base: {}", both.join("; "));
             }
         }
         let now = store.rev().unwrap_or_default();
@@ -302,11 +249,7 @@ pub fn told(
     if result.noop {
         data["note"] = json!("it is so already; nothing was written");
     }
-    for (key, list) in [
-        ("on_screen", found.on_screen),
-        ("cameras_moved", found.cameras),
-        ("reached", found.reached),
-    ] {
+    for (key, list) in [("on_screen", found.on_screen), ("cameras_moved", found.cameras), ("reached", found.reached)] {
         if !list.is_empty() {
             data[key] = tidy(list.into());
         }
@@ -350,12 +293,7 @@ pub fn told(
             }
         }
         next.push("rendom probe".to_owned());
-        next.extend(
-            found
-                .wished
-                .iter()
-                .filter_map(|(_, set)| Some(format!("{} --dry-run", set.as_ref()?))),
-        );
+        next.extend(found.wished.iter().filter_map(|(_, set)| Some(format!("{} --dry-run", set.as_ref()?))));
         if !result.noop {
             next.push("rendom scene undo".to_owned());
         }
@@ -374,10 +312,7 @@ pub struct Made {
 
 impl Made {
     fn plain(ops: Vec<SceneOp>) -> Self {
-        Self {
-            ops,
-            ..Self::default()
-        }
+        Self { ops, ..Self::default() }
     }
 }
 
@@ -420,11 +355,7 @@ pub(super) fn perform(
                 let found = check.found.into_inner();
                 let by_check = found.refused.is_some();
                 let error = refused(error, &store, words, Some(found));
-                return Err(if by_check {
-                    with_repair(error, verb, words)
-                } else {
-                    error
-                });
+                return Err(if by_check { with_repair(error, verb, words) } else { error });
             }
         }
     }
@@ -446,16 +377,10 @@ fn keys_of(path: &str) -> Vec<String> {
     let keys: Vec<&str> = path.split('.').collect();
     match keys[..] {
         ["tracks", ref rest @ ..] if rest.len() > 1 => {
-            let end = rest
-                .iter()
-                .position(|key| key.parse::<usize>().is_ok())
-                .unwrap_or(rest.len());
+            let end = rest.iter().position(|key| key.parse::<usize>().is_ok()).unwrap_or(rest.len());
             let name = rest[..end].join(".");
             let more = rest[end..].iter().map(|key| (*key).to_owned());
-            ["tracks".to_owned(), name]
-                .into_iter()
-                .chain(more)
-                .collect()
+            ["tracks".to_owned(), name].into_iter().chain(more).collect()
         }
         _ => keys.into_iter().map(str::to_owned).collect(),
     }
@@ -471,10 +396,7 @@ fn walk<'a>(scene: &'a mut Value, path: &str) -> Result<(&'a mut Value, String, 
     let first = keys.first().copied().unwrap_or(&last);
     let named = ["objects", "groups", "shots"].into_iter().find_map(|list| {
         let entries = scene.get(list)?.as_array()?;
-        Some((
-            list,
-            entries.iter().position(|entry| entry["name"] == first)?,
-        ))
+        Some((list, entries.iter().position(|entry| entry["name"] == first)?))
     });
     let mut at = match named {
         Some((list, i)) if !keys.is_empty() => {
@@ -541,11 +463,7 @@ fn put(scene: &mut Value, path: &str, value: Option<Value>) -> Result<(), Error>
 /// them field by field.
 pub(super) fn sections(before: &Value, after: &Value) -> Vec<SceneOp> {
     // A section that was taken away is an empty one: the store writes, it does not remove.
-    let gone = before
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter(|(key, _)| after.get(key).is_none());
+    let gone = before.as_object().into_iter().flatten().filter(|(key, _)| after.get(key).is_none());
     let gone = gone.map(|(key, value)| SceneOp::Set {
         path: key.clone(),
         value: match value {
@@ -556,21 +474,14 @@ pub(super) fn sections(before: &Value, after: &Value) -> Vec<SceneOp> {
     });
     let sections = after.as_object().into_iter().flatten();
     let different = sections.filter(|(key, value)| before.get(key) != Some(value));
-    let ops = different.map(|(key, value)| SceneOp::Set {
-        path: key.clone(),
-        value: value.clone(),
-    });
+    let ops = different.map(|(key, value)| SceneOp::Set { path: key.clone(), value: value.clone() });
     ops.chain(gone).collect()
 }
 
 /// Refuses to take away what is no section of the scene, or what it cannot be without.
 fn may_go(scene: &Value, name: &str) -> Result<(), Error> {
     let listed = ["objects", "groups", "shots"].into_iter().any(|list| {
-        scene[list]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|entry| entry["name"] == name)
+        scene[list].as_array().into_iter().flatten().any(|entry| entry["name"] == name)
     });
     if listed {
         return Err(Error::new(
@@ -589,23 +500,11 @@ fn may_go(scene: &Value, name: &str) -> Result<(), Error> {
             format!("a scene is not without \"{name}\""),
             format!("give it another value: rendom scene set {name} VALUE"),
         )),
-        None if [
-            "groups", "looks", "tracks", "parts", "tables", "film", "clock",
-        ]
-        .contains(&name) =>
-        {
-            Ok(())
-        }
+        None if ["groups", "looks", "tracks", "parts", "tables", "film", "clock"].contains(&name) => Ok(()),
         None => {
             let known = rendom_store::known_names(scene);
-            let near =
-                rendom_layout::nearest_names(name, known.iter().map(String::as_str), 3).join(", ");
-            Err(Error::new(
-                Failure::NotFound,
-                "scene.unknown_name",
-                format!("no \"{name}\"; nearest: {near}"),
-                "rendom scene show",
-            ))
+            let near = rendom_layout::nearest_names(name, known.iter().map(String::as_str), 3).join(", ");
+            Err(Error::new(Failure::NotFound, "scene.unknown_name", format!("no \"{name}\"; nearest: {near}"), "rendom scene show"))
         }
     }
 }
@@ -685,20 +584,14 @@ fn refine(scene: &Value, ops: Vec<SceneOp>) -> Result<Made, Error> {
             put(&mut after, path, (!value.is_null()).then(|| value.clone()))?;
         }
     }
-    Ok(Made {
-        ops: sections(scene, &after),
-        of_present: true,
-        more: Map::new(),
-    })
+    Ok(Made { ops: sections(scene, &after), of_present: true, more: Map::new() })
 }
 
 /// A value as a command line gives it: JSON, or else a word.
 pub(super) fn value_of(path: &str, text: &str) -> Result<Value, Error> {
     match serde_json::from_str(text) {
         Ok(value) => Ok(value),
-        Err(error) if text.trim_start().starts_with(['{', '[']) => {
-            Err(broken_json(path, text, &error))
-        }
+        Err(error) if text.trim_start().starts_with(['{', '[']) => Err(broken_json(path, text, &error)),
         Err(_) => Ok(Value::from(text)),
     }
 }
@@ -708,10 +601,7 @@ fn broken_json(path: &str, text: &str, error: &serde_json::Error) -> Error {
     Error::new(
         Failure::Usage,
         "cli.broken_json",
-        format!(
-            "the value of {path} is no complete JSON, the shell may have changed or cut it ({error}): {}",
-            cut(text, 80)
-        ),
+        format!("the value of {path} is no complete JSON, the shell may have changed or cut it ({error}): {}", cut(text, 80)),
         "write the command as a line into a file, where nothing is quoted: set NAME.KEY {\"a\": 1}; then: rendom scene apply FILE; or send the lines: rendom scene apply -",
     )
 }
@@ -728,14 +618,8 @@ pub fn set(words: &Words) -> Answer {
                     let error = words.wrong(format!("{path} has no value"));
                     // `set lamp.size_reason old lamp here`: the shell has cut the value at its spaces.
                     match &words.plain[..] {
-                        [first, rest @ ..]
-                            if rest.len() > 1
-                                && rest.iter().all(|word| !word.contains(['.', '='])) =>
-                        {
-                            let next = format!(
-                                "rendom scene set {first} {}; a value with spaces stands in quotes",
-                                quoted(&rest.join(" "))
-                            );
+                        [first, rest @ ..] if rest.len() > 1 && rest.iter().all(|word| !word.contains(['.', '='])) => {
+                            let next = format!("rendom scene set {first} {}; a value with spaces stands in quotes", quoted(&rest.join(" ")));
                             Error { next, ..error }
                         }
                         _ => error,
@@ -744,10 +628,7 @@ pub fn set(words: &Words) -> Answer {
                 (path.as_str(), value.as_str())
             }
         };
-        ops.push(SceneOp::Set {
-            path: path.to_owned(),
-            value: value_of(path, value)?,
-        });
+        ops.push(SceneOp::Set { path: path.to_owned(), value: value_of(path, value)? });
     }
     if ops.is_empty() {
         return Err(words.wrong("give what to set, and its value"));
@@ -773,10 +654,7 @@ fn to_add(text: &str) -> Result<Vec<SceneOp>, serde_json::Error> {
         Value::Array(items) => items,
         item => vec![item],
     };
-    let op = |item: Value| SceneOp::Add {
-        collection: list_of(&item).to_owned(),
-        item,
-    };
+    let op = |item: Value| SceneOp::Add { collection: list_of(&item).to_owned(), item };
     Ok(items.into_iter().map(op).collect())
 }
 
@@ -788,17 +666,12 @@ fn to_add_in_words(words: &[String]) -> Result<Vec<SceneOp>, Error> {
         let mut joined: Vec<String> = Vec::new();
         for word in words {
             match joined.last_mut() {
-                Some(last) if !word.contains('=') && last.contains('=') => {
-                    *last += &format!(" {word}")
-                }
+                Some(last) if !word.contains('=') && last.contains('=') => *last += &format!(" {word}"),
                 _ => joined.push(word.clone()),
             }
         }
         let joined: Vec<String> = joined.iter().map(|word| quoted(word)).collect();
-        format!(
-            "rendom scene add {}; a value with spaces stands in quotes, here and in the lines of apply",
-            joined.join(" ")
-        )
+        format!("rendom scene add {}; a value with spaces stands in quotes, here and in the lines of apply", joined.join(" "))
     };
     let [name, pairs @ ..] = words else {
         return Err(usage_error("give a name and its keys", form));
@@ -808,15 +681,10 @@ fn to_add_in_words(words: &[String]) -> Result<Vec<SceneOp>, Error> {
     }
     let mut item = json!({"name": name});
     for pair in pairs {
-        let pair = pair
-            .split_once('=')
-            .ok_or_else(|| usage_error(format!("\"{pair}\" is not KEY=VALUE"), &whole()))?;
+        let pair = pair.split_once('=').ok_or_else(|| usage_error(format!("\"{pair}\" is not KEY=VALUE"), &whole()))?;
         put(&mut item, pair.0, Some(value_of(pair.0, pair.1)?))?;
     }
-    Ok(vec![SceneOp::Add {
-        collection: list_of(&item).to_owned(),
-        item,
-    }])
+    Ok(vec![SceneOp::Add { collection: list_of(&item).to_owned(), item }])
 }
 
 /// The keys of a new or changed thing out of `KEY=VALUE` words, its name among them.
@@ -824,14 +692,9 @@ pub fn keys_and_values(name: &str, pairs: &[String]) -> Result<Map<String, Value
     if pairs.is_empty() {
         return Ok(Map::from_iter([("name".to_owned(), json!(name))]));
     }
-    let words: Vec<String> = std::iter::once(name.to_owned())
-        .chain(pairs.iter().cloned())
-        .collect();
+    let words: Vec<String> = std::iter::once(name.to_owned()).chain(pairs.iter().cloned()).collect();
     match to_add_in_words(&words)?.pop() {
-        Some(SceneOp::Add {
-            item: Value::Object(item),
-            ..
-        }) => Ok(item),
+        Some(SceneOp::Add { item: Value::Object(item), .. }) => Ok(item),
         _ => unreachable!("words give one thing"),
     }
 }
@@ -845,17 +708,13 @@ pub fn checked(
     op: &str,
     options: &MutateOptions,
 ) -> Result<u64, Error> {
-    let check = Check {
-        lenient: false,
-        ..Check::new(path, strikes)
-    };
+    let check = Check { lenient: false, ..Check::new(path, strikes) };
     let done = store.apply_observed(ops, &shortened(op.to_owned()), options, &check, None);
     let found = check.found.into_inner();
-    done.map(|done| done.rev)
-        .map_err(|error| match found.refused {
-            Some(own) if own.code == error.code => own,
-            _ => of_store(error),
-        })
+    done.map(|done| done.rev).map_err(|error| match found.refused {
+        Some(own) if own.code == error.code => own,
+        _ => of_store(error),
+    })
 }
 
 pub fn add(words: &Words) -> Answer {
@@ -867,9 +726,7 @@ pub fn add(words: &Words) -> Answer {
         }
         _ => {
             for text in &words.plain {
-                ops.extend(
-                    to_add(text).map_err(|error| broken_json("the new thing", text, &error))?,
-                );
+                ops.extend(to_add(text).map_err(|error| broken_json("the new thing", text, &error))?);
             }
         }
     }
@@ -883,10 +740,7 @@ pub fn rm(words: &Words) -> Answer {
     if words.plain.is_empty() {
         return Err(words.wrong("name what to remove"));
     }
-    let ops = words
-        .plain
-        .iter()
-        .map(|name| SceneOp::Rm { name: name.clone() });
+    let ops = words.plain.iter().map(|name| SceneOp::Rm { name: name.clone() });
     let ops: Vec<SceneOp> = ops.collect();
     perform("rm", words, false, |scene| refine(scene, ops.clone()))
 }
@@ -906,36 +760,23 @@ pub fn copy(words: &Words) -> Answer {
         new_name: new_name.clone(),
         overrides: overrides.collect::<Result<_, Error>>()?,
     };
-    perform("copy", words, false, |scene| {
-        refine(scene, vec![op.clone()])
-    })
+    perform("copy", words, false, |scene| refine(scene, vec![op.clone()]))
 }
 
 pub fn shift(words: &Words) -> Answer {
     let form = "the metres stand after the name: rendom scene move tower 0 1.5 0 --by anna";
-    let [name, x, y, z] = words.exactly("NAME X Y Z").map_err(|error| Error {
-        next: form.into(),
-        ..error
-    })?;
+    let [name, x, y, z] = words.exactly("NAME X Y Z").map_err(|error| Error { next: form.into(), ..error })?;
     let mut by = [0.0; 3];
     for (metres, text) in by.iter_mut().zip([x, y, z]) {
-        *metres = text
-            .parse()
-            .map_err(|_| usage_error(format!("{text} is no number of metres"), form))?;
+        *metres = text.parse().map_err(|_| usage_error(format!("{text} is no number of metres"), form))?;
     }
-    let op = SceneOp::Move {
-        name: name.to_owned(),
-        by,
-    };
+    let op = SceneOp::Move { name: name.to_owned(), by };
     perform("move", words, true, |scene| refine(scene, vec![op.clone()]))
 }
 
 pub fn swap(words: &Words) -> Answer {
     let [a, b] = words.exactly("two names")?;
-    let op = SceneOp::Swap {
-        a: a.to_owned(),
-        b: b.to_owned(),
-    };
+    let op = SceneOp::Swap { a: a.to_owned(), b: b.to_owned() };
     perform("swap", words, true, |scene| refine(scene, vec![op.clone()]))
 }
 
@@ -951,17 +792,12 @@ fn factor(text: &str) -> Option<f64> {
 /// The operation of `scale NAME FACTOR [--axis z]`.
 fn scale_of(words: &Words) -> Result<SceneOp, Error> {
     let [name, times] = words.exactly("NAME FACTOR")?;
-    let factor = factor(times)
-        .ok_or_else(|| words.wrong(format!("{times} is no factor such as 1.25 or 4/3")))?;
+    let factor = factor(times).ok_or_else(|| words.wrong(format!("{times} is no factor such as 1.25 or 4/3")))?;
     let axis = words.get("--axis").map(|axis| {
         let known = ["x", "y", "z"].iter().position(|one| *one == axis);
         known.ok_or_else(|| words.wrong(format!("--axis {axis} is not x, y or z")))
     });
-    Ok(SceneOp::Scale {
-        name: name.to_owned(),
-        factor,
-        axis: axis.transpose()?,
-    })
+    Ok(SceneOp::Scale { name: name.to_owned(), factor, axis: axis.transpose()? })
 }
 
 pub fn scale(words: &Words) -> Answer {
@@ -981,9 +817,7 @@ pub fn scale(words: &Words) -> Answer {
 /// The value of `repeat` out of the flags of the command.
 fn repeat_of(words: &Words) -> Result<SceneOp, Error> {
     let [name] = words.exactly("one name")?;
-    let count: u64 = words
-        .number("--count")?
-        .ok_or_else(|| words.wrong("--count is missing"))?;
+    let count: u64 = words.number("--count")?.ok_or_else(|| words.wrong("--count is missing"))?;
     let has = ["--along", "--gap", "--around", "--radius"].map(|flag| words.has(flag));
     let value = match has {
         [true, true, false, false] => {
@@ -998,70 +832,47 @@ fn repeat_of(words: &Words) -> Result<SceneOp, Error> {
             return Err(words.wrong("a row has --along x|y|z and --gap METRES, a ring has --around NAME and --radius METRES"));
         }
     };
-    Ok(SceneOp::Set {
-        path: format!("{name}.repeat"),
-        value: plain_numbers(value),
-    })
+    Ok(SceneOp::Set { path: format!("{name}.repeat"), value: plain_numbers(value) })
 }
 
 /// `4`, not `4.0`: the scene is read by people.
 fn plain_numbers(value: Value) -> Value {
     match value {
-        Value::Number(x)
-            if x.as_f64()
-                .is_some_and(|x| x.fract() == 0.0 && x.abs() < 1e15) =>
-        {
+        Value::Number(x) if x.as_f64().is_some_and(|x| x.fract() == 0.0 && x.abs() < 1e15) => {
             Value::from(x.as_f64().unwrap_or_default() as i64)
         }
-        Value::Object(map) => map
-            .into_iter()
-            .map(|(k, v)| (k, plain_numbers(v)))
-            .collect(),
+        Value::Object(map) => map.into_iter().map(|(k, v)| (k, plain_numbers(v))).collect(),
         value => value,
     }
 }
 
 pub fn repeat(words: &Words) -> Answer {
     let op = repeat_of(words)?;
-    perform("repeat", words, false, |scene| {
-        refine(scene, vec![op.clone()])
-    })
+    perform("repeat", words, false, |scene| refine(scene, vec![op.clone()]))
 }
 
 /// A repeated part is opened in two steps: first the copies, and `all` or a second split the part.
 fn split_of(path: &Path, scene: &Value, name: &str, all: bool) -> Result<Made, Error> {
-    let folder = path
-        .parent()
-        .filter(|folder| !folder.as_os_str().is_empty());
+    let folder = path.parent().filter(|folder| !folder.as_os_str().is_empty());
     let copies_only = !all && rendom_parts::repeats_a_part(scene, name);
     let done = match copies_only {
         true => rendom_parts::split_copies(scene, name)?,
         false => rendom_parts::split_in(folder.unwrap_or(Path::new(".")), scene, name)?,
     };
-    let names = done
-        .names
-        .iter()
-        .map(|(old, new)| (old.clone(), json!(new)))
-        .collect();
+    let names = done.names.iter().map(|(old, new)| (old.clone(), json!(new))).collect();
     let mut more = Map::from_iter([("new_names".to_owned(), Value::Object(names))]);
     if copies_only {
         more.insert("note".into(), json!(format!(
             "each copy is an object now and still uses the part; {name} is a group of them. Places and sizes are the same; stones that have no seed of their own may take another pattern. Split one of them to open the part, or {name} with --all to open all at once"
         )));
     }
-    Ok(Made {
-        ops: sections(scene, &done.scene),
-        of_present: true,
-        more,
-    })
+    Ok(Made { ops: sections(scene, &done.scene), of_present: true, more })
 }
 
 pub fn split(words: &Words) -> Answer {
     let [name] = words.exactly("one name")?;
     let all = words.has("--all");
-    perform("split", words, false, |scene| {
-        split_of(&words.scene(), scene, name, all)
-    })
+    perform("split", words, false, |scene| split_of(&words.scene(), scene, name, all))
 }
 
 pub fn rename(words: &Words) -> Answer {
@@ -1076,10 +887,7 @@ pub fn rename(words: &Words) -> Answer {
     }
     let strikes = words.strikes()?;
     let check = Check::new(&path, &strikes);
-    let options = RenameOptions {
-        mutate: words.options()?,
-        confirm_shaders: words.has("--confirm"),
-    };
+    let options = RenameOptions { mutate: words.options()?, confirm_shaders: words.has("--confirm") };
     let scene = store.load().map_err(of_store)?.1;
     rendom_parts::guard(&scene, old)?;
     let result = store.rename(old, new, &options, &check);
@@ -1103,10 +911,7 @@ pub fn rename(words: &Words) -> Answer {
 
 /// Only what an error needs of it.
 fn found_of(found: &Found) -> Found {
-    Found {
-        refused: found.refused.clone(),
-        ..Found::default()
-    }
+    Found { refused: found.refused.clone(), ..Found::default() }
 }
 
 /// The word a new film begins with, see `rendom guide speed`; none: it gets what its finish says.
@@ -1143,27 +948,11 @@ pub fn new(words: &Words) -> Answer {
             };
             serde_json::from_str(&text).map_err(|error| {
                 let error_line = error.line() as u32;
-                Error::new(
-                    Failure::Refused,
-                    "scene.invalid_json",
-                    error.to_string(),
-                    "correct this line",
-                )
-                .at(
-                    if source.len() < 200 {
-                        source.as_str()
-                    } else {
-                        "the given text"
-                    },
-                    error_line,
-                )
+                Error::new(Failure::Refused, "scene.invalid_json", error.to_string(), "correct this line")
+                    .at(if source.len() < 200 { source.as_str() } else { "the given text" }, error_line)
             })?
         }
-        _ => {
-            return Err(words.wrong(
-                "give a file or a JSON text, or --name NAME for a first ground, light and shot",
-            ));
-        }
+        _ => return Err(words.wrong("give a file or a JSON text, or --name NAME for a first ground, light and shot")),
     };
     let check = Check::new(&path, &strikes);
     let there = path.exists() || store.history_dir().join("log.jsonl").exists();
@@ -1250,18 +1039,13 @@ pub fn new(words: &Words) -> Answer {
 /// A text as Windows writes it too: PowerShell's `>` gives 16 bits for each letter.
 fn decoded(bytes: &[u8]) -> String {
     let wide = |of: fn([u8; 2]) -> u16| {
-        let letters: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|two| of([two[0], two[1]]))
-            .collect();
+        let letters: Vec<u16> = bytes[2..].chunks_exact(2).map(|two| of([two[0], two[1]])).collect();
         String::from_utf16_lossy(&letters)
     };
     match bytes {
         [0xff, 0xfe, ..] => wide(u16::from_le_bytes),
         [0xfe, 0xff, ..] => wide(u16::from_be_bytes),
-        bytes => String::from_utf8_lossy(bytes)
-            .trim_start_matches('\u{feff}')
-            .to_owned(),
+        bytes => String::from_utf8_lossy(bytes).trim_start_matches('\u{feff}').to_owned(),
     }
 }
 
@@ -1270,14 +1054,10 @@ fn lines_of(words: &Words) -> Result<String, Error> {
     match &words.plain[..] {
         [one] if one == "-" => {
             let mut bytes = Vec::new();
-            std::io::stdin()
-                .read_to_end(&mut bytes)
-                .map_err(|error| words.wrong(error.to_string()))?;
+            std::io::stdin().read_to_end(&mut bytes).map_err(|error| words.wrong(error.to_string()))?;
             Ok(decoded(&bytes))
         }
-        [] => Err(words.wrong(
-            "give a file with one command in each line, or the commands themselves, each in quotes",
-        )),
+        [] => Err(words.wrong("give a file with one command in each line, or the commands themselves, each in quotes")),
         [one] if !one.contains(' ') || PathBuf::from(one).is_file() => match std::fs::read(one) {
             Ok(bytes) => Ok(decoded(&bytes)),
             Err(_) => read_text(Path::new(one), words.usage),
@@ -1294,10 +1074,7 @@ pub fn apply(words: &Words) -> Answer {
     let store = words.store(path.clone())?;
     let options = words.options()?;
     let strikes = words.strikes()?;
-    let op = shortened(format!(
-        "apply {}",
-        text.trim().replace("\r\n", "\n").replace('\n', "; ")
-    ));
+    let op = shortened(format!("apply {}", text.trim().replace("\r\n", "\n").replace('\n', "; ")));
     if !words.has("--again")
         && let Some(rev) = made_already(&store, words.by()?, |last| last.op == op)?
     {
@@ -1306,11 +1083,8 @@ pub fn apply(words: &Words) -> Answer {
     for attempt in 1.. {
         let (rev, scene) = store.load().map_err(of_store)?;
         let (lines, of_present, more) = translate(&text, &path, &store, &scene)?;
-        let ops: Vec<SceneOp> = parse_batch_text(&lines)
-            .map_err(of_store)?
-            .into_iter()
-            .map(|line| line.op)
-            .collect();
+        let ops: Vec<SceneOp> =
+            parse_batch_text(&lines).map_err(of_store)?.into_iter().map(|line| line.op).collect();
         let own = MutateOptions {
             expect_rev: options.expect_rev.or(of_present.then_some(rev)),
             ..options.clone()
@@ -1350,20 +1124,9 @@ pub fn apply(words: &Words) -> Answer {
                     continue;
                 }
                 // The same again line by line, only to learn the line.
-                let dry = MutateOptions {
-                    dry_run: true,
-                    ..own
-                };
-                let error = store
-                    .apply_text(&lines, &dry, &NoopHook)
-                    .err()
-                    .unwrap_or(error);
-                return Err(refused(
-                    error,
-                    &store,
-                    words,
-                    Some(check.found.into_inner()),
-                ));
+                let dry = MutateOptions { dry_run: true, ..own };
+                let error = store.apply_text(&lines, &dry, &NoopHook).err().unwrap_or(error);
+                return Err(refused(error, &store, words, Some(check.found.into_inner())));
             }
         }
     }
@@ -1393,7 +1156,10 @@ fn render_apply_sheet(
     let out_path = match words.get("--out") {
         Some(raw) => {
             let p = PathBuf::from(raw);
-            if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
+            if !p
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+            {
                 return Err(words.wrong(format!("--out \"{raw}\" must end with .png")));
             }
             p
@@ -1446,12 +1212,7 @@ fn render_apply_sheet(
         fit_to_smaller: true,
         ..Default::default()
     };
-    let res = compare_frames(
-        &frame_before,
-        &frame_after,
-        (!ids.is_empty()).then_some(&ids),
-        &opts,
-    )?;
+    let res = compare_frames(&frame_before, &frame_after, (!ids.is_empty()).then_some(&ids), &opts)?;
     write_sheet_png(&res.image, &out_path)?;
     Ok(tidy(json!({
         "file": file(&out_path),
@@ -1470,10 +1231,7 @@ fn commit_command_for_apply(words: &Words) -> String {
         parts.push(quoted(p));
     }
     for (flag, val) in words.given() {
-        if matches!(
-            flag,
-            "--dry-run" | "--sheet" | "--at" | "--quality" | "--samples" | "--out"
-        ) {
+        if matches!(flag, "--dry-run" | "--sheet" | "--at" | "--quality" | "--samples" | "--out") {
             continue;
         }
         parts.push(flag.to_owned());
@@ -1487,16 +1245,11 @@ fn commit_command_for_apply(words: &Words) -> String {
 /// The scene as it is after these lines, without writing it.
 fn after(lines: &str, store: &SceneStore, scene: &Value) -> Result<Value, Error> {
     let seen = RefCell::new(scene.clone());
-    let look = FnHook::new(
-        |_: &Value, after: &Value, _: &[rendom_store::FieldChange]| {
-            seen.replace(after.clone());
-            HookOutcome::default()
-        },
-    );
-    let dry = MutateOptions {
-        dry_run: true,
-        expect_rev: None,
-    };
+    let look = FnHook::new(|_: &Value, after: &Value, _: &[rendom_store::FieldChange]| {
+        seen.replace(after.clone());
+        HookOutcome::default()
+    });
+    let dry = MutateOptions { dry_run: true, expect_rev: None };
     store.apply_text(lines, &dry, &look).map_err(of_store)?;
     Ok(seen.into_inner())
 }
@@ -1579,31 +1332,22 @@ fn translate(
                 Some(refine(&present()?, vec![op]).map_err(on_line)?)
             }
             "split" => {
-                let words =
-                    Words::read(super::command("split"), &split_words()).map_err(on_line)?;
+                let words = Words::read(super::command("split"), &split_words()).map_err(on_line)?;
                 let [name] = words.exactly("one name").map_err(on_line)?;
                 Some(split_of(path, &present()?, name, words.has("--all")).map_err(on_line)?)
             }
             "scale" => {
                 let words = Words::read(super::command("scale"), &split_words());
-                Some(Made::plain(vec![
-                    words.and_then(|words| scale_of(&words)).map_err(on_line)?,
-                ]))
+                Some(Made::plain(vec![words.and_then(|words| scale_of(&words)).map_err(on_line)?]))
             }
             "add" => {
                 // Without a list the thing itself says where it belongs.
                 let inner = rest.trim().trim_matches('\'');
-                match inner.starts_with(['{', '['])
-                    || ["objects", "groups", "shots"]
-                        .contains(&inner.split(' ').next().unwrap_or_default())
-                {
-                    true => to_add(inner)
-                        .ok()
-                        .filter(|ops| ops.len() == 1)
-                        .map(Made::plain),
-                    false => Some(Made::plain(
-                        to_add_in_words(&split_words()).map_err(on_line)?,
-                    )),
+                match inner.starts_with(['{', '[']) || ["objects", "groups", "shots"].contains(&inner.split(' ').next().unwrap_or_default()) {
+                    true => to_add(inner).ok().filter(|ops| ops.len() == 1).map(Made::plain),
+                    false => {
+                        Some(Made::plain(to_add_in_words(&split_words()).map_err(on_line)?))
+                    }
                 }
             }
             _ => match parse_batch_text(line) {

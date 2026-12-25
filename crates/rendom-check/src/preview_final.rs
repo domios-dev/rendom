@@ -80,9 +80,7 @@ pub fn check_preview_vs_final(
                 message: format!(
                     "image contains non-finite values: preview ({p_nan} NaN, {p_inf} Inf), final ({f_nan} NaN, {f_inf} Inf)"
                 ),
-                next_step:
-                    "Inspect shader/raymarch math for NaN/Inf and re-render before comparing."
-                        .to_string(),
+                next_step: "Inspect shader/raymarch math for NaN/Inf and re-render before comparing.".to_string(),
                 measured: Some((p_nan + p_inf + f_nan + f_inf) as f64),
                 limit: Some(0.0),
             }],
@@ -169,8 +167,7 @@ pub fn check_preview_vs_final(
                 mean_diff_255,
                 config.max_mean_diff * 255.0
             ),
-            next_step: "Ensure preview and final share the same scene, lighting, and tone curve."
-                .to_string(),
+            next_step: "Ensure preview and final share the same scene, lighting, and tone curve.".to_string(),
             measured: Some(mean_diff),
             limit: Some(config.max_mean_diff),
         });

@@ -152,10 +152,8 @@ pub fn render_glow_sign_scene(
     });
 
     let extent = Extent2D::new(width, height).map_err(img_err)?;
-    let color =
-        Image::from_u8(extent, PixelFormat::Rgb8, ColorSpace::Srgb, rgb_out).map_err(img_err)?;
-    let mask =
-        Image::from_f32(extent, PixelFormat::R32F, ColorSpace::Data, mask_out).map_err(img_err)?;
+    let color = Image::from_u8(extent, PixelFormat::Rgb8, ColorSpace::Srgb, rgb_out).map_err(img_err)?;
+    let mask = Image::from_f32(extent, PixelFormat::R32F, ColorSpace::Data, mask_out).map_err(img_err)?;
     Ok(RenderedPicture { color, mask })
 }
 
@@ -229,8 +227,9 @@ pub fn render_solid_shadow_scene(
     let mut rgb_out = vec![0u8; w * h * 3];
     let mut mask_out = vec![0.0f32; w * h];
 
-    let eval_letters =
-        |p: Vec3| -> f32 { layer.sample_solid_3d(p, thickness_m, bevel_m, weight_off) };
+    let eval_letters = |p: Vec3| -> f32 {
+        layer.sample_solid_3d(p, thickness_m, bevel_m, weight_off)
+    };
 
     let scene_sdf = |p: Vec3| -> (f32, u8) {
         let d_let = eval_letters(p);
@@ -317,15 +316,10 @@ pub fn render_solid_shadow_scene(
                                 1 => {
                                     mask_chunk[local_y * w + px] = 1.0;
                                     let n = sdf_normal(hp, eps * 1.4, eval_ref);
-                                    let grain = 0.94
-                                        + 0.06
-                                            * value_noise3(hp[0] * 4.5, hp[1] * 4.5, hp[2] * 4.5);
+                                    let grain =
+                                        0.94 + 0.06 * value_noise3(hp[0] * 4.5, hp[1] * 4.5, hp[2] * 4.5);
                                     // Warm carved limestone/ivory letters with crisp bevel specular response.
-                                    (
-                                        [n[0], n[1], n[2]],
-                                        [0.88 * grain, 0.81 * grain, 0.69 * grain],
-                                        0.26,
-                                    )
+                                    ([n[0], n[1], n[2]], [0.88 * grain, 0.81 * grain, 0.69 * grain], 0.26)
                                 }
                                 2 => {
                                     let n_grain = value_noise3(hp[0] * 1.8, hp[1] * 1.8, 0.5);
@@ -343,32 +337,24 @@ pub fn render_solid_shadow_scene(
                                     let stagger = if course.rem_euclid(2) == 0 { 0.0 } else { 0.5 };
                                     let bx = (hp[0] / (h_m * 1.05) + stagger).rem_euclid(1.0);
                                     let bz = course_f.rem_euclid(1.0);
-                                    let mortar =
-                                        if bx < 0.035 || bx > 0.965 || bz < 0.055 || bz > 0.945 {
-                                            0.52
-                                        } else {
-                                            1.0
-                                        };
+                                    let mortar = if bx < 0.035 || bx > 0.965 || bz < 0.055 || bz > 0.945 {
+                                        0.52
+                                    } else {
+                                        1.0
+                                    };
                                     let block_id = ((hp[0] / (h_m * 1.05) + stagger).floor() as i32)
-                                        .wrapping_mul(374_761_393)
-                                        as u32
+                                        .wrapping_mul(374_761_393) as u32
                                         ^ (course.wrapping_mul(668_265_263) as u32);
-                                    let block_var =
-                                        0.84 + 0.28 * random::unit(random::of_element(block_id, 5));
+                                    let block_var = 0.84 + 0.28 * random::unit(random::of_element(block_id, 5));
                                     let fine_noise =
                                         0.88 + 0.24 * value_noise3(hp[0] * 1.7, hp[2] * 1.9, 2.0);
                                     let tone = block_var * fine_noise * mortar;
                                     // Subtle spotlight vignette focused on the lettering.
-                                    let r_spot =
-                                        (hp[0] / (text_w * 0.85)).hypot(hp[2] / (text_h * 1.35));
+                                    let r_spot = (hp[0] / (text_w * 0.85)).hypot(hp[2] / (text_h * 1.35));
                                     let spot = (1.0 - 0.42 * r_spot * r_spot).clamp(0.42, 1.0);
                                     (
                                         [0.0, -1.0, 0.0],
-                                        [
-                                            0.052 * tone * spot,
-                                            0.070 * tone * spot,
-                                            0.105 * tone * spot,
-                                        ],
+                                        [0.052 * tone * spot, 0.070 * tone * spot, 0.105 * tone * spot],
                                         0.84,
                                     )
                                 }
@@ -388,17 +374,13 @@ pub fn render_solid_shadow_scene(
                             let view = scale(rd, -1.0);
                             let half_v = normalize(add(light_dir, view));
                             let spec_pow = (2.0 / (rough * rough).max(0.04) - 2.0).clamp(4.0, 64.0);
-                            let spec = dot(normal, half_v).max(0.0).powf(spec_pow)
-                                * (1.0 - rough)
-                                * 0.42
-                                * shadow;
+                            let spec =
+                                dot(normal, half_v).max(0.0).powf(spec_pow) * (1.0 - rough) * 0.42 * shadow;
 
                             let mut c = [0.0f32; 3];
                             for i in 0..3 {
                                 let diff = albedo[i]
-                                    * (light_col[i] * ndl * shadow
-                                        + rim_col[i] * ndr * ao
-                                        + sky_fill[i] * ao);
+                                    * (light_col[i] * ndl * shadow + rim_col[i] * ndr * ao + sky_fill[i] * ao);
                                 c[i] = diff + light_col[i] * spec;
                             }
                             c
@@ -416,10 +398,8 @@ pub fn render_solid_shadow_scene(
     });
 
     let extent = Extent2D::new(width, height).map_err(img_err)?;
-    let color =
-        Image::from_u8(extent, PixelFormat::Rgb8, ColorSpace::Srgb, rgb_out).map_err(img_err)?;
-    let mask =
-        Image::from_f32(extent, PixelFormat::R32F, ColorSpace::Data, mask_out).map_err(img_err)?;
+    let color = Image::from_u8(extent, PixelFormat::Rgb8, ColorSpace::Srgb, rgb_out).map_err(img_err)?;
+    let mask = Image::from_f32(extent, PixelFormat::R32F, ColorSpace::Data, mask_out).map_err(img_err)?;
     Ok(RenderedPicture { color, mask })
 }
 
@@ -471,10 +451,7 @@ pub fn render_writing_frame(
         max_y: i32,
     }
     let to_px = |p: [f32; 2]| -> (f32, f32) {
-        (
-            mid_px + (p[0] - cx) * px_per_m,
-            mid_py - (p[1] - cz) * px_per_m,
-        )
+        (mid_px + (p[0] - cx) * px_per_m, mid_py - (p[1] - cz) * px_per_m)
     };
 
     let mut capsules = Vec::new();
@@ -708,8 +685,8 @@ pub fn render_contrast_panel(
             ];
             if cloud_patch {
                 // Bright cloud bank across the right half of the panel.
-                let cloud =
-                    smoothstep(0.38, 0.62, u) * (0.72 + 0.28 * value_noise3(u * 6.0, v * 4.0, 1.0));
+                let cloud = smoothstep(0.38, 0.62, u)
+                    * (0.72 + 0.28 * value_noise3(u * 6.0, v * 4.0, 1.0));
                 bg[0] = bg[0] * (1.0 - cloud) + 0.90 * cloud;
                 bg[1] = bg[1] * (1.0 - cloud) + 0.89 * cloud;
                 bg[2] = bg[2] * (1.0 - cloud) + 0.86 * cloud;
@@ -728,10 +705,8 @@ pub fn render_contrast_panel(
     }
 
     let extent = Extent2D::new(width, height).map_err(img_err)?;
-    let color =
-        Image::from_u8(extent, PixelFormat::Rgb8, ColorSpace::Srgb, rgb_out).map_err(img_err)?;
-    let mask =
-        Image::from_f32(extent, PixelFormat::R32F, ColorSpace::Data, mask_out).map_err(img_err)?;
+    let color = Image::from_u8(extent, PixelFormat::Rgb8, ColorSpace::Srgb, rgb_out).map_err(img_err)?;
+    let mask = Image::from_f32(extent, PixelFormat::R32F, ColorSpace::Data, mask_out).map_err(img_err)?;
     Ok(RenderedPicture { color, mask })
 }
 
@@ -766,22 +741,11 @@ fn winter_night_backdrop(u: f32, v: f32, with_silhouette: bool) -> [f32; 3] {
     if v > spire_v && v <= 0.76 {
         let dark = [0.012f32, 0.018, 0.034];
         let snow_cap = smoothstep(spire_v + 0.012, spire_v, v) * 0.12;
-        col = [
-            dark[0] + snow_cap * 0.6,
-            dark[1] + snow_cap * 0.7,
-            dark[2] + snow_cap * 0.9,
-        ];
+        col = [dark[0] + snow_cap * 0.6, dark[1] + snow_cap * 0.7, dark[2] + snow_cap * 0.9];
         // Tiny warm lit castle windows on the distant silhouette.
         let wx = (u * 54.0).rem_euclid(1.0);
         let wy = (v * 92.0).rem_euclid(1.0);
-        if v > spire_v + 0.025
-            && v < 0.73
-            && (u - 0.5).abs() < 0.26
-            && wx > 0.38
-            && wx < 0.62
-            && wy > 0.25
-            && wy < 0.72
-        {
+        if v > spire_v + 0.025 && v < 0.73 && (u - 0.5).abs() < 0.26 && wx > 0.38 && wx < 0.62 && wy > 0.25 && wy < 0.72 {
             let wid = (u * 54.0).floor() as u32 * 31 ^ (v * 92.0).floor() as u32 * 97;
             if random::unit(random::of_element(wid, 9)) > 0.42 {
                 col = [0.55, 0.36, 0.14];

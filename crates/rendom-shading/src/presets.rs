@@ -234,7 +234,10 @@ pub const PRESETS: &[Preset] = &[
         kind: "material.plain",
         category: "material",
         about: "Matte dark charcoal surface for tables, stages, and dark backdrops.",
-        values: &[("colour", T([0.025, 0.027, 0.032])), ("roughness", N(0.82))],
+        values: &[
+            ("colour", T([0.025, 0.027, 0.032])),
+            ("roughness", N(0.82)),
+        ],
     },
     Preset {
         name: "turf",
@@ -377,7 +380,10 @@ pub const PRESETS: &[Preset] = &[
         kind: "light.sky",
         category: "light",
         about: "Warm amber dawn brightening the horizon beneath a deep blue upper sky.",
-        values: &[("dawn", N(0.85)), ("fill", T([0.012, 0.014, 0.022]))],
+        values: &[
+            ("dawn", N(0.85)),
+            ("fill", T([0.012, 0.014, 0.022])),
+        ],
     },
     Preset {
         name: "full_moon",
@@ -451,7 +457,11 @@ pub const PRESETS: &[Preset] = &[
         kind: "air.fog",
         category: "air",
         about: "Crisp night air with just enough distant haze to separate depth.",
-        values: &[("dense", N(0.002)), ("height", N(3.0)), ("haze", N(0.0003))],
+        values: &[
+            ("dense", N(0.002)),
+            ("height", N(3.0)),
+            ("haze", N(0.0003)),
+        ],
     },
     // --- Points in the air ---
     Preset {

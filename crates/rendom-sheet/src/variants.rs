@@ -27,7 +27,11 @@ pub struct VariantDiff {
 }
 
 impl VariantDiff {
-    pub fn new(what: impl Into<String>, from: impl Into<String>, to: impl Into<String>) -> Self {
+    pub fn new(
+        what: impl Into<String>,
+        from: impl Into<String>,
+        to: impl Into<String>,
+    ) -> Self {
         Self {
             what: what.into(),
             from: from.into(),
@@ -206,10 +210,7 @@ pub fn build_variant_sheet(
                 }
                 let hidden = v.diffs.len().saturating_sub(shown_diffs);
                 let more_label = if hidden > 0 {
-                    format!(
-                        "+ {hidden} more diff(s) (all {} in JSON answer)",
-                        v.diffs.len()
-                    )
+                    format!("+ {hidden} more diff(s) (all {} in JSON answer)", v.diffs.len())
                 } else {
                     format!("(truncated; all {} diff(s) in JSON answer)", v.diffs.len())
                 };
@@ -241,15 +242,7 @@ pub fn build_variant_sheet(
         Some(at) => format!("{}  @ {at}", options.title),
         None => options.title.clone(),
     };
-    draw_text(
-        &mut canvas,
-        pad as i32,
-        18,
-        &header_title,
-        22.0,
-        COLOR_TEXT_MAIN,
-        true,
-    );
+    draw_text(&mut canvas, pad as i32, 18, &header_title, 22.0, COLOR_TEXT_MAIN, true);
     draw_text_right(
         &mut canvas,
         (canvas_w - pad) as i32,
@@ -267,13 +260,7 @@ pub fn build_variant_sheet(
         let cx = pad + col * (card_w + pad);
         let cy = header_h + pad + row * (card_h + pad);
 
-        canvas.fill_rect(
-            cx as i32,
-            cy as i32,
-            card_w as i32,
-            card_h as i32,
-            COLOR_CARD_BG,
-        );
+        canvas.fill_rect(cx as i32, cy as i32, card_w as i32, card_h as i32, COLOR_CARD_BG);
         let is_base = v.diffs.is_empty();
         canvas.stroke_rect_inside(
             cx as i32,

@@ -82,18 +82,15 @@ impl OutputError {
     pub fn from_io(err: io::Error, path: impl Into<PathBuf>, context: &str) -> Self {
         let path = path.into();
         let raw = err.raw_os_error();
-        let is_disk_full =
-            err.kind() == io::ErrorKind::StorageFull || matches!(raw, Some(112 | 39 | 28)); // Win ERROR_DISK_FULL(112), ERROR_HANDLE_DISK_FULL(39), POSIX ENOSPC(28)
-        let is_perm_denied =
-            err.kind() == io::ErrorKind::PermissionDenied || matches!(raw, Some(5 | 32 | 13)); // Win ERROR_ACCESS_DENIED(5), ERROR_SHARING_VIOLATION(32), POSIX EACCES(13)
+        let is_disk_full = err.kind() == io::ErrorKind::StorageFull
+            || matches!(raw, Some(112 | 39 | 28)); // Win ERROR_DISK_FULL(112), ERROR_HANDLE_DISK_FULL(39), POSIX ENOSPC(28)
+        let is_perm_denied = err.kind() == io::ErrorKind::PermissionDenied
+            || matches!(raw, Some(5 | 32 | 13)); // Win ERROR_ACCESS_DENIED(5), ERROR_SHARING_VIOLATION(32), POSIX EACCES(13)
 
         if is_disk_full {
             Self::new(
                 OutputErrorCode::OutputDiskFull,
-                format!(
-                    "{context} failed for '{}': disk full ({err})",
-                    path.display()
-                ),
+                format!("{context} failed for '{}': disk full ({err})", path.display()),
                 "Free disk space (keep at least 35 GB free on C:) or choose an output folder on another drive, then retry.",
                 Some(path),
             )

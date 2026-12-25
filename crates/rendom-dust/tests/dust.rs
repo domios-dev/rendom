@@ -92,10 +92,7 @@ fn near(is: f64, wanted: f64, share: f64) {
 
 fn glowing(more: Value) -> Value {
     let mut values = json!({"colour": [1, 1, 1], "bright": 0, "glow": 1});
-    values
-        .as_object_mut()
-        .unwrap()
-        .extend(more.as_object().unwrap().clone());
+    values.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
     json!({"grains": {"kind": "material.dust", "values": values}})
 }
 
@@ -112,10 +109,7 @@ fn cloud(count: u32, low: [f64; 3], high: [f64; 3]) -> Vec<[f64; 3]> {
 #[test]
 fn a_grain_has_the_light_of_its_disc_at_every_size() {
     for radius in [0.002, 0.01, 0.05, 0.4] {
-        let picture = draw(&scene(
-            json!([dust(&[[0.013, FAR, 0.021]], radius)]),
-            glowing(json!({"soft": 0})),
-        ));
+        let picture = draw(&scene(json!([dust(&[[0.013, FAR, 0.021]], radius)]), glowing(json!({"soft": 0}))));
         let disc = std::f64::consts::PI * (radius * PIXELS).powi(2);
         near(sum(&picture), disc, 0.005);
     }
@@ -130,17 +124,10 @@ fn resting_grains_keep_their_brightness_while_the_camera_moves() {
     let mut there = film["shots"][0]["camera"][0].clone();
     // a third of a pixel for each frame
     let far = 7.0 / PIXELS;
-    (there["at"], there["pos"], there["target"]) =
-        (json!(1), json!([far, 0, 0]), json!([far, FAR, 0]));
-    film["shots"][0]["camera"]
-        .as_array_mut()
-        .unwrap()
-        .push(there);
+    (there["at"], there["pos"], there["target"]) = (json!(1), json!([far, 0, 0]), json!([far, FAR, 0]));
+    film["shots"][0]["camera"].as_array_mut().unwrap().push(there);
     let frames: Vec<u32> = (0..8).collect();
-    let sums: Vec<f64> = draw_in(Path::new("."), &film, &frames, 8)
-        .iter()
-        .map(|p| sum(p))
-        .collect();
+    let sums: Vec<f64> = draw_in(Path::new("."), &film, &frames, 8).iter().map(|p| sum(p)).collect();
     println!("{sums:?}");
     for pair in sums.windows(2) {
         near(pair[1], pair[0], 0.005);
@@ -153,9 +140,7 @@ fn an_even_cloud_is_even_up_to_the_edges_of_the_picture() {
     let picture = draw(&scene(json!([dust(&places, 0.01)]), glowing(json!({}))));
     let column = |xs: std::ops::Range<u32>| {
         let count = f64::from(xs.end - xs.start);
-        xs.map(|x| (0..SIZE[1]).map(|y| at(&picture, x, y)).sum::<f64>())
-            .sum::<f64>()
-            / count
+        xs.map(|x| (0..SIZE[1]).map(|y| at(&picture, x, y)).sum::<f64>()).sum::<f64>() / count
     };
     near(column(0..5), column(100..170), 0.06);
     near(column(265..270), column(100..170), 0.06);
@@ -184,8 +169,7 @@ fn stones_hide_grains_and_throw_shadows_on_them() {
 fn draw_grain(place: [f64; 3]) -> f64 {
     let mut looks = glowing(json!({"glow": 0, "bright": 1}));
     looks["moon"] = json!({"kind": "light.key", "values": {"direction": [-1, 0, 0], "size": 0.1}});
-    looks["black"] =
-        json!({"kind": "material.plain", "values": {"colour": [0, 0, 0], "mirror": 0}});
+    looks["black"] = json!({"kind": "material.plain", "values": {"colour": [0, 0, 0], "mirror": 0}});
     let wall = solid("wall", "black", [1.5, 15.0, 0.0], [1.0, 1.0, 3.0]);
     let with = draw(&scene(json!([dust(&[place], 0.05), wall]), looks.clone()));
     sum(&with) - sum(&draw(&scene(json!([wall]), looks)))
@@ -198,21 +182,14 @@ fn light_is_that_of_a_ball_and_fog_takes_its_share() {
         looks["moon"] = json!({"kind": "light.key", "values": {"direction": [-1, 0, 0], "colour": [1, 1, 1], "strength": 2}});
         // this fog shows nothing of its own
         looks["air"] = json!({"kind": "air.fog", "values": {"haze": haze, "dense": 0, "key": 0, "colour": [0, 0, 0], "halo": 0}});
-        sum(&draw(&scene(
-            json!([dust(&[[0.0, FAR, 0.0]], 0.05)]),
-            looks,
-        )))
+        sum(&draw(&scene(json!([dust(&[[0.0, FAR, 0.0]], 0.05)]), looks)))
     };
     let disc = std::f64::consts::PI * (0.05 * PIXELS).powi(2);
     // a white ball lit from all sides in turn shows a quarter of the light on a face
     near(of(0.0, 0.0), 0.25 * 2.0 * disc, 0.01);
     near(of(0.0, 0.05), 0.25 * 2.0 * disc * (-0.05 * FAR).exp(), 0.01);
     // from the side, by the formula of Henyey and Greenstein
-    near(
-        of(0.5, 0.0),
-        0.25 * 2.0 * disc * 0.75 / 1.25_f64.powf(1.5),
-        0.02,
-    );
+    near(of(0.5, 0.0), 0.25 * 2.0 * disc * 0.75 / 1.25_f64.powf(1.5), 0.02);
 }
 
 #[test]
@@ -222,23 +199,14 @@ fn water_shows_a_grain_as_bright_as_a_glowing_stone() {
     let share = |thing: Value, mut looks: Value| {
         looks["calm"] = calm.clone();
         looks["finish"] = json!({"kind": "picture.finish", "values": {"dots": 1000}});
-        let picture = draw_in(
-            Path::new("."),
-            &scene(json!([thing, water]), looks),
-            &[0],
-            32,
-        )
-        .remove(0);
+        let picture = draw_in(Path::new("."), &scene(json!([thing, water]), looks), &[0], 32).remove(0);
         // the level of the eye is the middle of the picture, all water lies below it
         let (above, below) = picture.split_at((SIZE[0] * SIZE[1] / 2) as usize);
         sum(below) / sum(above)
     };
     let grain = share(dust(&[[0.0, FAR, 1.0]], 0.15), glowing(json!({})));
     let stone = json!({"glowing": {"kind": "material.plain", "values": {"colour": [0, 0, 0], "mirror": 0, "glow": [1, 1, 1]}}});
-    let stone = share(
-        solid("lamp", "glowing", [0.0, FAR, 1.0], [0.27, 0.01, 0.27]),
-        stone,
-    );
+    let stone = share(solid("lamp", "glowing", [0.0, FAR, 1.0], [0.27, 0.01, 0.27]), stone);
     println!("in water: grain {grain}, stone {stone}");
     assert!(stone > 0.05);
     near(grain, stone, 0.08);
@@ -247,17 +215,13 @@ fn water_shows_a_grain_as_bright_as_a_glowing_stone() {
 #[test]
 fn a_fast_spark_leaves_a_stroke_without_gaps_and_loses_no_light() {
     let folder = tempfile::tempdir().unwrap();
-    std::fs::write(
-        folder.path().join("fly.slang"),
-        "FlyOut fly(FlyIn my) { return { my.place + my.speed * (float(my.tick) / 48000.0) }; }",
-    )
-    .unwrap();
+    std::fs::write(folder.path().join("fly.slang"),
+        "FlyOut fly(FlyIn my) { return { my.place + my.speed * (float(my.tick) / 48000.0) }; }").unwrap();
     let place = json!([{"name": "place", "kind": "vec3"}]);
     let film = |streak: f64| {
         let mut spark = dust(&[[-1.8, FAR, 0.0]], 0.02);
         // 48 m/s, one metre while the shutter is open: 48 pixels
-        spark["build"]["operators"] =
-            json!([{"name": "fly", "operator": "fly", "set": {"speed": [48, 0, 0]}}]);
+        spark["build"]["operators"] = json!([{"name": "fly", "operator": "fly", "set": {"speed": [48, 0, 0]}}]);
         let mut film = scene(json!([spark]), glowing(json!({"streak": streak})));
         film["film"] = json!({"operators": [{"name": "fly", "about": "flies", "file": "fly.slang", "reads": place, "writes": place, "parameters": {"speed": "vector"}}]});
         draw_in(folder.path(), &film, &[0], 8).remove(0)
@@ -292,21 +256,12 @@ fn points_need_a_look_of_their_kind() {
     let check = |scene: &Value| {
         let scene = Scene::read("scene.json", &scene.to_string()).unwrap();
         let errors = rendom_render::points::check(&scene);
-        errors
-            .into_iter()
-            .map(|e| e.code.to_string())
-            .collect::<Vec<_>>()
+        errors.into_iter().map(|e| e.code.to_string()).collect::<Vec<_>>()
     };
     let stone = json!({"grains": {"kind": "material.plain"}});
-    assert_eq!(
-        check(&scene(json!([dust(&[[0.0; 3]], 1.0)]), stone)),
-        ["render.points_look"]
-    );
+    assert_eq!(check(&scene(json!([dust(&[[0.0; 3]], 1.0)]), stone)), ["render.points_look"]);
     let wall = solid("wall", "grains", [0.0, 9.0, 0.0], [1.0; 3]);
-    assert_eq!(
-        check(&scene(json!([wall]), glowing(json!({})))),
-        ["render.points_look"]
-    );
+    assert_eq!(check(&scene(json!([wall]), glowing(json!({})))), ["render.points_look"]);
     assert!(check(&scene(json!([dust(&[[0.0; 3]], 1.0)]), glowing(json!({})))).is_empty());
 }
 
@@ -315,14 +270,10 @@ fn the_strokes_of_the_samples_join() {
     for rounds in [1, 2, 3, 4, 7, 8, 22, 64] {
         let count = rendom_dust::samples(rounds);
         let mut begins: Vec<i64> = (0..count)
-            .map(|s| {
-                rendom_core::time::sample_tick(rendom_core::Tick(0), rendom_core::Tick(8000), s).0
-            })
+            .map(|s| rendom_core::time::sample_tick(rendom_core::Tick(0), rendom_core::Tick(8000), s).0)
             .collect();
         begins.sort();
-        let even: Vec<i64> = (0..i64::from(count))
-            .map(|i| i * 8000 / i64::from(count))
-            .collect();
+        let even: Vec<i64> = (0..i64::from(count)).map(|i| i * 8000 / i64::from(count)).collect();
         assert_eq!(begins, even);
         assert!(count <= rounds);
     }

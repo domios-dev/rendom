@@ -23,8 +23,8 @@ use crate::sys::{
 };
 use crate::types::{
     DrawContext, DrawError, ErrorCode, FailedFrame, FrameRecord, FrameSpec, HangEvent, JobConfig,
-    JobError, JobEvent, JobMode, JobPlan, JobSpec, MissingOutput, OutputCheck, Progress,
-    QueueTiming, RunReport, StopHandle, TicketFail, TicketFinish,
+    JobError, JobEvent, JobMode, JobPlan, JobSpec, MissingOutput, OutputCheck, Progress, QueueTiming,
+    RunReport, StopHandle, TicketFail, TicketFinish,
 };
 
 /// Result of attempting to claim a frame ticket from a [`JobQueue`].
@@ -1617,12 +1617,7 @@ impl SharedQueue {
             next_step: "Look at these processes and end those that do nothing, then run the job again: only the missing frames are drawn. If one of them still finishes the frame, its result counts."
                 .to_string(),
         };
-        let tmp = fail_temp_path(
-            &self.failures_dir,
-            slot.frame,
-            self.worker_id,
-            slot.claim_token,
-        );
+        let tmp = fail_temp_path(&self.failures_dir, slot.frame, self.worker_id, slot.claim_token);
         write_failure_report(&tmp, &fail_path(&self.failures_dir, slot.frame), &failed)?;
         Ok(failed)
     }

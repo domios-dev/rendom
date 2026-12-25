@@ -66,8 +66,7 @@ pub struct TableHeader {
 }
 
 fn align16(n: usize) -> Option<usize> {
-    n.checked_add(TABLE_ALIGN - 1)
-        .map(|v| v & !(TABLE_ALIGN - 1))
+    n.checked_add(TABLE_ALIGN - 1).map(|v| v & !(TABLE_ALIGN - 1))
 }
 
 fn align16_u64(n: u64) -> Option<u64> {
@@ -250,14 +249,11 @@ pub fn decode_rtab_header(file: &str, bytes: &[u8]) -> Result<(TableHeader, usiz
         if col.offset % (TABLE_ALIGN as u64) != 0 {
             return Err(damaged(
                 file,
-                format!(
-                    "column \"{}\" offset {} is not 16-byte aligned",
-                    col.name, col.offset
-                ),
+                format!("column \"{}\" offset {} is not 16-byte aligned", col.name, col.offset),
             ));
         }
-        let expected_offset =
-            align16_u64(cursor).ok_or_else(|| damaged(file, "column offset overflow"))?;
+        let expected_offset = align16_u64(cursor)
+            .ok_or_else(|| damaged(file, "column offset overflow"))?;
         if col.offset != expected_offset {
             return Err(damaged(
                 file,
@@ -291,10 +287,7 @@ pub fn decode_rtab_header(file: &str, bytes: &[u8]) -> Result<(TableHeader, usiz
         if bytes[pad_start..pad_end].iter().any(|&b| b != 0) {
             return Err(damaged(
                 file,
-                format!(
-                    "padding before column \"{}\" contains non-zero bytes",
-                    col.name
-                ),
+                format!("padding before column \"{}\" contains non-zero bytes", col.name),
             ));
         }
         cursor = col_end;
@@ -333,10 +326,7 @@ pub fn decode_rtab(file: &str, bytes: &[u8]) -> Result<TableFile, Error> {
         let decoded = read_column_le(col.kind, slice).ok_or_else(|| {
             damaged(
                 file,
-                format!(
-                    "column \"{}\" byte length does not fit {:?}",
-                    col.name, col.kind
-                ),
+                format!("column \"{}\" byte length does not fit {:?}", col.name, col.kind),
             )
         })?;
         table.columns.insert(col.name.clone(), decoded);
@@ -434,15 +424,9 @@ fn write_column_le(col: &Column, out: &mut Vec<u8>) {
 #[cfg(not(target_endian = "little"))]
 fn write_column_le(col: &Column, out: &mut Vec<u8>) {
     match col {
-        Column::U32(v) => v
-            .iter()
-            .for_each(|x| out.extend_from_slice(&x.to_le_bytes())),
-        Column::I32(v) => v
-            .iter()
-            .for_each(|x| out.extend_from_slice(&x.to_le_bytes())),
-        Column::F32(v) => v
-            .iter()
-            .for_each(|x| out.extend_from_slice(&x.to_le_bytes())),
+        Column::U32(v) => v.iter().for_each(|x| out.extend_from_slice(&x.to_le_bytes())),
+        Column::I32(v) => v.iter().for_each(|x| out.extend_from_slice(&x.to_le_bytes())),
+        Column::F32(v) => v.iter().for_each(|x| out.extend_from_slice(&x.to_le_bytes())),
         Column::Vec3(v) => v
             .iter()
             .flatten()
@@ -488,27 +472,13 @@ fn read_column_le(kind: Kind, bytes: &[u8]) -> Option<Column> {
         Kind::Vec4 => Column::Vec4(
             bytes
                 .chunks_exact(16)
-                .map(|c| {
-                    [
-                        f32s(&c[0..4]),
-                        f32s(&c[4..8]),
-                        f32s(&c[8..12]),
-                        f32s(&c[12..16]),
-                    ]
-                })
+                .map(|c| [f32s(&c[0..4]), f32s(&c[4..8]), f32s(&c[8..12]), f32s(&c[12..16])])
                 .collect(),
         ),
         Kind::Turn => Column::Turn(
             bytes
                 .chunks_exact(16)
-                .map(|c| {
-                    [
-                        f32s(&c[0..4]),
-                        f32s(&c[4..8]),
-                        f32s(&c[8..12]),
-                        f32s(&c[12..16]),
-                    ]
-                })
+                .map(|c| [f32s(&c[0..4]), f32s(&c[4..8]), f32s(&c[8..12]), f32s(&c[12..16])])
                 .collect(),
         ),
     })

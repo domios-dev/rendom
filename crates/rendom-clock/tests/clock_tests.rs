@@ -11,9 +11,7 @@ use tempfile::TempDir;
 
 /// Lines about nothing, letter times and the clock they give, all made by `make_voice.py` beside them.
 fn voice(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/voice")
-        .join(name)
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/voice").join(name)
 }
 
 fn json(name: &str) -> Value {
@@ -35,23 +33,13 @@ fn takes() -> TempDir {
         fs::write(dir.path().join(format!("{take}.json")), &bytes).unwrap();
         let letters: Value = serde_json::from_slice(&bytes).unwrap();
         // behind a direction such as [calm] the first letter that is spoken
-        let all: Vec<&str> = letters["characters"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|c| c.as_str().unwrap())
-            .collect();
+        let all: Vec<&str> = letters["characters"].as_array().unwrap().iter().map(|c| c.as_str().unwrap()).collect();
         let behind = all.iter().position(|c| *c == "]").map_or(0, |n| n + 1);
         let first = behind + all[behind..].iter().position(|c| *c != " ").unwrap();
-        let zero = (letters["character_start_times_seconds"][first]
-            .as_f64()
-            .unwrap()
-            * 48_000.0)
-            .round() as i64;
+        let zero = (letters["character_start_times_seconds"][first].as_f64().unwrap() * 48_000.0).round() as i64;
         let mut sound = vec![0_i16; samples[take].as_u64().unwrap() as usize];
         for word in line["words"].as_array().unwrap() {
-            let [from, to] = [1, 2]
-                .map(|n| (zero + word[n].as_i64().unwrap()) as usize * RATE as usize / 48_000);
+            let [from, to] = [1, 2].map(|n| (zero + word[n].as_i64().unwrap()) as usize * RATE as usize / 48_000);
             let end = to.min(sound.len());
             for (n, sample) in sound[..end].iter_mut().enumerate().skip(from) {
                 *sample = if n / 20 % 2 == 0 { 6_000 } else { -6_000 };
@@ -64,43 +52,19 @@ fn takes() -> TempDir {
 
 fn starts() -> BTreeMap<String, Tick> {
     let starts: BTreeMap<String, f64> = serde_json::from_value(json("starts.json")).unwrap();
-    starts
-        .into_iter()
-        .map(|(line, seconds)| (line, Tick::from_seconds(seconds)))
-        .collect()
+    starts.into_iter().map(|(line, seconds)| (line, Tick::from_seconds(seconds))).collect()
 }
 
 fn import(takes: &Path) -> Clock {
     let fps = FrameRate::new(24, 1).unwrap();
     let end = Tick::from_seconds(62.0);
-    let mut clock =
-        Clock::import_takes(&voice("lines.json"), takes, fps, end, Some(&starts())).unwrap();
+    let mut clock = Clock::import_takes(&voice("lines.json"), takes, fps, end, Some(&starts())).unwrap();
+    clock.set_fixed_strike("lamp.on", Tick::from_seconds(1.0)).unwrap();
+    clock.set_fixed_strike("lamp.off", Tick::from_seconds(4.0)).unwrap();
     clock
-        .set_fixed_strike("lamp.on", Tick::from_seconds(1.0))
+        .set_bound_strike("bowl.rings", "l08", "blue bowl", StrikeEdge::Start, None, Tick::from_seconds(0.2))
         .unwrap();
-    clock
-        .set_fixed_strike("lamp.off", Tick::from_seconds(4.0))
-        .unwrap();
-    clock
-        .set_bound_strike(
-            "bowl.rings",
-            "l08",
-            "blue bowl",
-            StrikeEdge::Start,
-            None,
-            Tick::from_seconds(0.2),
-        )
-        .unwrap();
-    clock
-        .set_bound_strike(
-            "door.shuts",
-            "l08",
-            "walk by",
-            StrikeEdge::Start,
-            None,
-            Tick(0),
-        )
-        .unwrap();
+    clock.set_bound_strike("door.shuts", "l08", "walk by", StrikeEdge::Start, None, Tick(0)).unwrap();
     clock
 }
 
@@ -143,11 +107,7 @@ fn section_8_worked_example_and_all_four_take_rows() {
     // Row 2: "find one blue ..." comes 125 ms later (l08_later.json).
     let mut clock_row2 = clock.clone();
     let r2 = clock_row2
-        .retake_from_words_file(
-            "l08",
-            &voice("l08_later.json"),
-            RetakeOptions { ripple: false },
-        )
+        .retake_from_words_file("l08", &voice("l08_later.json"), RetakeOptions { ripple: false })
         .unwrap();
     assert_eq!(r2.rippled_by, Tick(0));
     assert!(r2.moved_lines.is_empty());
@@ -160,12 +120,7 @@ fn section_8_worked_example_and_all_four_take_rows() {
     assert!((t2_fall.seconds() - 40.825).abs() < 1e-9);
     assert_eq!(clock_row2.fps.tick_to_frame(t2_fall), 980);
     assert_eq!(
-        clock_row2
-            .lines
-            .iter()
-            .find(|l| l.id == "l09")
-            .unwrap()
-            .start,
+        clock_row2.lines.iter().find(|l| l.id == "l09").unwrap().start,
         Tick(2_040_000),
         "l09 must stay at 42.500 s"
     );
@@ -173,26 +128,17 @@ fn section_8_worked_example_and_all_four_take_rows() {
     // Row 3: 1,105 ms later (l08_long.json) WITHOUT --ripple -> REFUSED (runs 140 ms into l09).
     let before_refused = clock.clone();
     let err = clock
-        .retake_from_words_file(
-            "l08",
-            &voice("l08_long.json"),
-            RetakeOptions { ripple: false },
-        )
+        .retake_from_words_file("l08", &voice("l08_long.json"), RetakeOptions { ripple: false })
         .unwrap_err();
     assert_eq!(err.code, "clock.overrun");
     assert_eq!(err.failure, Failure::Refused);
     assert!(
-        err.message.contains("l08")
-            && err.message.contains("140 ms")
-            && err.message.contains("l09"),
+        err.message.contains("l08") && err.message.contains("140 ms") && err.message.contains("l09"),
         "unexpected overrun message: {}",
         err.message
     );
     assert!(err.next.contains("--ripple"));
-    assert_eq!(
-        clock, before_refused,
-        "refused retake must not mutate clock"
-    );
+    assert_eq!(clock, before_refused, "refused retake must not mutate clock");
 
     // Add a fixed strike at 42.550 s (just after l09's original start) to verify fixed strikes
     // NEVER move with --ripple and are reported in fixed_strike_notices!
@@ -202,11 +148,7 @@ fn section_8_worked_example_and_all_four_take_rows() {
 
     // Row 4: 1,105 ms later (l08_long.json) WITH --ripple -> shifts l09..l12 by 140 ms (6720 ticks).
     let r4 = clock
-        .retake_from_words_file(
-            "l08",
-            &voice("l08_long.json"),
-            RetakeOptions { ripple: true },
-        )
+        .retake_from_words_file("l08", &voice("l08_long.json"), RetakeOptions { ripple: true })
         .unwrap();
     assert_eq!(r4.rippled_by, Tick(6_720)); // 140 ms
     assert_eq!(r4.moved_lines.len(), 4); // l09, l10, l11, l12
@@ -232,9 +174,7 @@ fn section_8_worked_example_and_all_four_take_rows() {
 
     // Verify fixed strike did NOT move and was reported as shifted relative to l09!
     assert_eq!(
-        clock
-            .resolve_strike(&Name::new("cue.fixed").unwrap())
-            .unwrap(),
+        clock.resolve_strike(&Name::new("cue.fixed").unwrap()).unwrap(),
         Tick::from_seconds(42.550)
     );
     assert_eq!(r4.fixed_strike_notices.len(), 1);
@@ -262,10 +202,7 @@ fn twelve_imported_lines_agree_exactly_with_a_clock_calculated_by_other_code() {
         assert_eq!(line.sha256.len(), 64);
     }
     assert_eq!(imported, right);
-    assert_eq!(
-        imported.strikes_table().unwrap(),
-        right.strikes_table().unwrap()
-    );
+    assert_eq!(imported.strikes_table().unwrap(), right.strikes_table().unwrap());
     assert!(imported.clashes().is_empty());
     // A direction is not spoken, and one take ends before its last letter does.
     assert_eq!(imported.lines[1].text, "Rain begins, and nobody minds.");
@@ -275,22 +212,12 @@ fn twelve_imported_lines_agree_exactly_with_a_clock_calculated_by_other_code() {
     // The digests hold on the disk, and so do short ones of 16 letters.
     imported.verify_takes(takes.path()).unwrap();
     let mut short = right.clone();
-    short
-        .lines
-        .iter_mut()
-        .for_each(|line| line.sha256.truncate(16));
+    short.lines.iter_mut().for_each(|line| line.sha256.truncate(16));
     short.verify_takes(takes.path()).unwrap();
 
     // Lines that have their starts already need none beside them.
     let rate = FrameRate::new(24, 1).unwrap();
-    let timed = Clock::import_takes(
-        &voice("lines_with_starts.json"),
-        takes.path(),
-        rate,
-        right.end,
-        None,
-    )
-    .unwrap();
+    let timed = Clock::import_takes(&voice("lines_with_starts.json"), takes.path(), rate, right.end, None).unwrap();
     assert_eq!(timed.lines, right.lines[..3]);
 }
 
@@ -487,7 +414,14 @@ fn all_section_8_errors_have_code_and_next_plus_edge_nth_and_srt() {
 
     // Disambiguated with --nth 2 and --edge end succeeds!
     let nth_row = clock
-        .set_bound_strike("rain.the", "l04", "the", StrikeEdge::End, Some(2), Tick(0))
+        .set_bound_strike(
+            "rain.the",
+            "l04",
+            "the",
+            StrikeEdge::End,
+            Some(2),
+            Tick(0),
+        )
         .unwrap();
     // l04 starts at 14.000 s, and its second "the" ends 3.473 s later
     assert_eq!(nth_row.tick, Tick(672_000 + 166_704));
@@ -542,11 +476,7 @@ fn all_section_8_errors_have_code_and_next_plus_edge_nth_and_srt() {
     assert!(srt_before.contains("By evening every cup is back on its shelf."));
 
     clock
-        .retake_from_words_file(
-            "l08",
-            &voice("l08_long.json"),
-            RetakeOptions { ripple: true },
-        )
+        .retake_from_words_file("l08", &voice("l08_long.json"), RetakeOptions { ripple: true })
         .unwrap();
     let srt_after = clock.export_srt();
     assert!(
@@ -558,11 +488,7 @@ fn all_section_8_errors_have_code_and_next_plus_edge_nth_and_srt() {
     let mut short_clock = imported();
     short_clock.end = Tick(2_841_000); // l12 ends at 2_838_006, and 6_720 later with the ripple
     let err = short_clock
-        .retake_from_words_file(
-            "l08",
-            &voice("l08_long.json"),
-            RetakeOptions { ripple: true },
-        )
+        .retake_from_words_file("l08", &voice("l08_long.json"), RetakeOptions { ripple: true })
         .unwrap_err();
     assert_eq!(err.code, "clock.overrun");
     assert!(err.message.contains("end"));
@@ -582,10 +508,7 @@ fn all_section_8_errors_have_code_and_next_plus_edge_nth_and_srt() {
 
 /// Writes one channel of 16 bit samples.
 fn write_wav(path: &Path, rate: u32, samples: &[i16]) {
-    let body: Vec<u8> = samples
-        .iter()
-        .flat_map(|sample| sample.to_le_bytes())
-        .collect();
+    let body: Vec<u8> = samples.iter().flat_map(|sample| sample.to_le_bytes()).collect();
     let mut file = Vec::with_capacity(44 + body.len());
     file.extend_from_slice(b"RIFF");
     file.extend_from_slice(&(36 + body.len() as u32).to_le_bytes());
@@ -659,13 +582,7 @@ fn retake_from_audio_and_alignment_files_updates_hash_and_moves_bound_strike() {
     .unwrap();
 
     let report = clock
-        .retake_from_take_files(
-            "l01",
-            "l01_t2",
-            &wav2,
-            &json2,
-            RetakeOptions { ripple: false },
-        )
+        .retake_from_take_files("l01", "l01_t2", &wav2, &json2, RetakeOptions { ripple: false })
         .unwrap();
     assert_eq!(report.bound_strikes.len(), 1);
     assert_eq!(report.bound_strikes[0].old_tick, Tick(67_200));
@@ -822,10 +739,7 @@ fn two_processes_updating_clock_preserve_both_strikes_and_line_starts_and_recove
     for i in 1..=20u32 {
         let name = Name::new(&format!("beat.s{i:02}")).unwrap();
         let resolved = final_clock.resolve_strike(&name).unwrap();
-        assert_eq!(
-            resolved,
-            expected_start + Tick(117_600) + Tick(i as i64 * 48)
-        );
+        assert_eq!(resolved, expected_start + Tick(117_600) + Tick(i as i64 * 48));
     }
 
     // Part B: killed lock holder produces `clock.busy` while alive and does not block after death.

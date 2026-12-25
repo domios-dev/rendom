@@ -91,7 +91,11 @@ pub struct Layer {
 
 impl Layer {
     /// Constructs a validated layer, checking name, format, and colour space against `kind`.
-    pub fn new(name: impl Into<String>, kind: LayerKind, image: Image) -> Result<Self, ImageError> {
+    pub fn new(
+        name: impl Into<String>,
+        kind: LayerKind,
+        image: Image,
+    ) -> Result<Self, ImageError> {
         let name = name.into();
         if name.trim().is_empty() {
             return Err(ImageError::EmptyLayerName);

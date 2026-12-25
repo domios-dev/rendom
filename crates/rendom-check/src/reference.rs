@@ -67,9 +67,7 @@ pub fn check_reference_diff(
                 message: format!(
                     "image contains non-finite values: candidate ({cand_nan} NaN, {cand_inf} Inf), reference ({ref_nan} NaN, {ref_inf} Inf)"
                 ),
-                next_step:
-                    "Inspect shader/raymarch math for NaN/Inf and re-render before comparing."
-                        .to_string(),
+                next_step: "Inspect shader/raymarch math for NaN/Inf and re-render before comparing.".to_string(),
                 measured: Some((cand_nan + cand_inf + ref_nan + ref_inf) as f64),
                 limit: Some(0.0),
             }],
@@ -197,8 +195,7 @@ pub fn check_reference_diff(
                     "99th-percentile pixel difference {:.5} exceeds limit {:.5}",
                     p99_abs_diff, lim
                 ),
-                next_step: "Inspect localized differences against the approved reference."
-                    .to_string(),
+                next_step: "Inspect localized differences against the approved reference.".to_string(),
                 measured: Some(p99_abs_diff),
                 limit: Some(lim),
             });
@@ -215,9 +212,7 @@ pub fn check_reference_diff(
                     "maximum pixel difference {:.5} exceeds limit {:.5}",
                     max_abs, lim
                 ),
-                next_step:
-                    "Inspect peak-error pixels (fireflies, missing pieces, or shifted edges)."
-                        .to_string(),
+                next_step: "Inspect peak-error pixels (fireflies, missing pieces, or shifted edges).".to_string(),
                 measured: Some(max_abs),
                 limit: Some(lim),
             });

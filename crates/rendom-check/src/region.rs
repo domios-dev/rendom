@@ -248,8 +248,7 @@ pub fn check_region_glitches_from_grids(
                     "frame {} (tick {}) has {bad_blocks} block(s) with non-finite values",
                     g.frame_index, g.tick
                 ),
-                next_step: "Inspect shader/raymarch math for NaN/Inf and re-render the frame."
-                    .to_string(),
+                next_step: "Inspect shader/raymarch math for NaN/Inf and re-render the frame.".to_string(),
                 measured: Some(bad_blocks as f64),
                 limit: Some(0.0),
             });
@@ -485,9 +484,7 @@ fn evaluate_triplet(
             .max((c[2] - n[2]).abs());
         let both = dp.min(dn);
 
-        let ex = (dev - config.neighbor_agree_weight * agree)
-            .max(0.0)
-            .min(both);
+        let ex = (dev - config.neighbor_agree_weight * agree).max(0.0).min(both);
         let mid_level = mid[0].max(mid[1]).max(mid[2]).max(0.01);
         let rl = ex / mid_level;
 
@@ -551,9 +548,7 @@ fn evaluate_edge(
             .max((c[2] - q[2]).abs());
         let both = dn1.min(dn2);
 
-        let ex = (dn1 - config.neighbor_agree_weight * agree)
-            .max(0.0)
-            .min(both);
+        let ex = (dn1 - config.neighbor_agree_weight * agree).max(0.0).min(both);
         let ref_level = p[0].max(p[1]).max(p[2]).max(0.01);
         let rl = ex / ref_level;
 
@@ -612,12 +607,7 @@ fn motion_explains(
         2 * known >= region.len() && same as f64 >= enough && moved as f64 >= enough
     };
     (-reach..=reach).any(|dy| {
-        (-reach..=reach).any(|dx| {
-            fits(
-                f64::from(dx) / f64::from(FINE),
-                f64::from(dy) / f64::from(FINE),
-            )
-        })
+        (-reach..=reach).any(|dx| fits(f64::from(dx) / f64::from(FINE), f64::from(dy) / f64::from(FINE)))
     })
 }
 
@@ -719,8 +709,7 @@ fn find_best_region(
                 && best.is_none_or(|b| score > b.score)
                 && !explained(&members)
             {
-                let px_x0 =
-                    ((x0 as f64) * (curr.image_width as f64) / (cols as f64)).floor() as u32;
+                let px_x0 = ((x0 as f64) * (curr.image_width as f64) / (cols as f64)).floor() as u32;
                 let px_x1 = (((x1 + 1) as f64) * (curr.image_width as f64) / (cols as f64))
                     .ceil()
                     .min(curr.image_width as f64) as u32;

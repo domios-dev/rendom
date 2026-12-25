@@ -13,8 +13,5 @@ fn main() {
     for path in seen {
         println!("cargo:rerun-if-changed={}", path.display());
     }
-    println!(
-        "cargo:rustc-env=RENDOM_SOURCE={}",
-        &digest.to_string()[..16]
-    );
+    println!("cargo:rustc-env=RENDOM_SOURCE={}", &digest.to_string()[..16]);
 }

@@ -70,9 +70,7 @@ impl Words {
 
     /// Every flag that was given, with its value.
     pub fn given(&self) -> impl Iterator<Item = (&'static str, &str)> {
-        self.given
-            .iter()
-            .map(|(flag, value)| (*flag, value.as_str()))
+        self.given.iter().map(|(flag, value)| (*flag, value.as_str()))
     }
 
     pub fn number<T: std::str::FromStr>(&self, flag: &str) -> Result<Option<T>, Error> {
@@ -146,26 +144,16 @@ impl Words {
 
     /// This very command without some of its switches.
     pub fn again(&self, command: &str, without: &str) -> String {
-        let words = self
-            .raw
-            .iter()
-            .filter(|word| *word != without && *word != "--json");
+        let words = self.raw.iter().filter(|word| *word != without && *word != "--json");
         let words: Vec<String> = words.map(|word| quoted(word)).collect();
-        format!("rendom {command} {}", words.join(" "))
-            .trim_end()
-            .to_owned()
+        format!("rendom {command} {}", words.join(" ")).trim_end().to_owned()
     }
 
     /// The answer of the command. Each command in its next steps can be run as it stands: it names
     /// the same scene, and the same writer where one is needed.
     /// A text with commands in it, each with the scene, the times and the writer of this one.
     pub fn completed(&self, text: &str) -> String {
-        complete(
-            text,
-            self.get("--scene"),
-            self.get("--time"),
-            self.get("--by"),
-        )
+        complete(text, self.get("--scene"), self.get("--time"), self.get("--by"))
     }
 
     pub fn envelope(
@@ -178,7 +166,9 @@ impl Words {
         };
         let by = self.get("--by");
         let result = match result {
-            Ok((data, next)) => Ok((data, next.iter().map(|text| complete(text, by)).collect())),
+            Ok((data, next)) => {
+                Ok((data, next.iter().map(|text| complete(text, by)).collect()))
+            }
             Err(mut error) => {
                 if error.code == "cli.no_name" {
                     error.next = format!(
@@ -194,14 +184,7 @@ impl Words {
                 }
                 // Only the one who holds a thing can release it.
                 let holder = (error.code == "scene.held")
-                    .then(|| {
-                        error
-                            .message
-                            .split(" is held by ")
-                            .nth(1)?
-                            .split(" (")
-                            .next()
-                    })
+                    .then(|| error.message.split(" is held by ").nth(1)?.split(" (").next())
                     .flatten()
                     .map(str::to_owned);
                 error.next = complete(&error.next, holder.as_deref().or(by));

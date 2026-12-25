@@ -22,10 +22,7 @@ pub fn check(words: &Words) -> Answer {
     words.exactly::<0>("no words but flags")?;
     let path = words.scene();
     let time = words.time()?;
-    let strikes = time
-        .as_ref()
-        .map(|time| time.strikes.clone())
-        .unwrap_or_default();
+    let strikes = time.as_ref().map(|time| time.strikes.clone()).unwrap_or_default();
     let laid = Laid::read(&path, &strikes)?;
     let report = laid.check();
     let mut errors = report.errors;
@@ -47,10 +44,7 @@ pub fn check(words: &Words) -> Answer {
             None => "there is no clock.json beside the scene: rendom clock set end 65",
         },
     });
-    Ok((
-        data,
-        vec!["rendom scene show".into(), "rendom probe".into()],
-    ))
+    Ok((data, vec!["rendom scene show".into(), "rendom probe".into()]))
 }
 
 /// The box around several boxes: its middle and size.
@@ -65,10 +59,7 @@ pub fn around(boxes: &[WorldBox]) -> Option<([f64; 3], [f64; 3])> {
     }
     let axes = [0, 1, 2];
     low[0].is_finite().then(|| {
-        (
-            axes.map(|i| 0.5 * (low[i] + high[i])),
-            axes.map(|i| high[i] - low[i]),
-        )
+        (axes.map(|i| 0.5 * (low[i] + high[i])), axes.map(|i| high[i] - low[i]))
     })
 }
 
@@ -80,18 +71,13 @@ fn entry<'a>(scene: &'a Value, list: &str, name: &str) -> Option<&'a Value> {
 
 fn names<'a>(scene: &'a Value, list: &str) -> Vec<&'a str> {
     let list = scene.get(list).and_then(Value::as_array);
-    list.into_iter()
-        .flatten()
-        .filter_map(|entry| entry["name"].as_str())
-        .collect()
+    list.into_iter().flatten().filter_map(|entry| entry["name"].as_str()).collect()
 }
 
 /// The names under `parts`, `looks` or `tracks`.
 fn keys<'a>(scene: &'a Value, map: &str) -> Vec<&'a str> {
     let map = scene.get(map).and_then(Value::as_object);
-    map.into_iter()
-        .flat_map(|map| map.keys().map(String::as_str))
-        .collect()
+    map.into_iter().flat_map(|map| map.keys().map(String::as_str)).collect()
 }
 
 /// A piece of the scene text for reading: tables of stones are only counted.
@@ -122,12 +108,8 @@ fn plainly(mut line: Value) -> Value {
 /// Everything of the scene that says it uses this part or look.
 fn used_by(scene: &Value, key: &str, name: &str) -> Vec<String> {
     let objects = scene.get("objects").and_then(Value::as_array);
-    let uses = objects
-        .into_iter()
-        .flatten()
-        .filter(|object| object[key] == name);
-    uses.filter_map(|object| object["name"].as_str().map(str::to_owned))
-        .collect()
+    let uses = objects.into_iter().flatten().filter(|object| object[key] == name);
+    uses.filter_map(|object| object["name"].as_str().map(str::to_owned)).collect()
 }
 
 /// One line for each object of the text. What a part or a repeat makes is one thing here.
@@ -159,17 +141,12 @@ fn lines(laid: &Laid, all: &[ObjectSummary], at: Option<rendom_core::Tick>) -> V
             "real": size.map(|metres| metres * scale), "on": written["on"], "moves": [],
         });
         let aspect = scene.frame[0] as f32 / scene.frame[1] as f32;
-        let seen = camera
-            .as_ref()
-            .and_then(|at| project_boxes_camera(&boxes, &at.camera, aspect));
+        let seen = camera.as_ref().and_then(|at| project_boxes_camera(&boxes, &at.camera, aspect));
         if let Some(seen) = seen {
             line["screen"] = json!(seen.to_array().map(|x| (x * 10.0).round() / 10.0));
         }
         let made = laid.unfolded.made.values();
-        let copies = made
-            .filter(|m| m.object == *owner)
-            .filter_map(|m| m.copy)
-            .max();
+        let copies = made.filter(|m| m.object == *owner).filter_map(|m| m.copy).max();
         if let Some(copies) = copies {
             line["copies"] = json!(copies);
         }
@@ -187,10 +164,7 @@ pub fn show(words: &Words) -> Answer {
     }
     let path = words.scene();
     let time = words.time()?;
-    let strikes = time
-        .as_ref()
-        .map(|time| time.strikes.clone())
-        .unwrap_or_default();
+    let strikes = time.as_ref().map(|time| time.strikes.clone()).unwrap_or_default();
     let laid = Laid::read(&path, &strikes)?;
     let at = match words.get("--at") {
         None => None,
@@ -200,41 +174,23 @@ pub fn show(words: &Words) -> Answer {
     let summary = summarize(&laid.solved, &strikes, at, None)?;
     let scene = &laid.written;
     let mut warnings = summary.warnings;
-    warnings.extend(
-        laid.check()
-            .warnings
-            .into_iter()
-            .filter(|one| one.code == "look.not_described"),
-    );
+    warnings.extend(laid.check().warnings.into_iter().filter(|one| one.code == "look.not_described"));
 
     if let Some(name) = words.plain.first() {
         return show_one(&laid, &path, name, rev, &summary.objects, at);
     }
 
     let objects = match words.has("--full") {
-        true => summary
-            .objects
-            .iter()
-            .map(|one| plainly(json!(one)))
-            .collect(),
+        true => summary.objects.iter().map(|one| plainly(json!(one))).collect(),
         false => lines(&laid, &summary.objects, at),
     };
-    let groups = scene
-        .get("groups")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten();
+    let groups = scene.get("groups").and_then(Value::as_array).into_iter().flatten();
     let groups: Map<String, Value> = groups
         .filter_map(|g| Some((g["name"].as_str()?.to_owned(), g["members"].clone())))
         .collect();
     let parts: Map<String, Value> = keys(scene, "parts")
         .into_iter()
-        .map(|part| {
-            (
-                part.to_owned(),
-                json!({"used_by": used_by(scene, "part", part)}),
-            )
-        })
+        .map(|part| (part.to_owned(), json!({"used_by": used_by(scene, "part", part)})))
         .collect();
     let shots = laid.solved.scene.shots.iter().map(|shot| {
         json!({"name": shot.name, "from": shot.from, "to": shot.to, "camera_keys": shot.camera.len()})
@@ -256,34 +212,22 @@ pub fn show(words: &Words) -> Answer {
     let store = SceneStore::open(&path);
     if store.history_dir().is_dir() {
         let held = store.locks().map_err(of_store)?;
-        data["held"] = json!(
-            held.iter()
-                .map(|lock| { json!({"what": lock.target, "by": lock.held_by, "why": lock.why}) })
-                .collect::<Vec<_>>()
-        );
+        data["held"] = json!(held.iter().map(|lock| {
+            json!({"what": lock.target, "by": lock.held_by, "why": lock.why})
+        }).collect::<Vec<_>>());
     }
-    let first = names(scene, "objects")
-        .last()
-        .map(|name| format!("rendom scene show {name}"));
+    let first = names(scene, "objects").last().map(|name| format!("rendom scene show {name}"));
     Ok((tidy(data), first.into_iter().collect()))
 }
 
 /// What a look of the film can ask of the pieces of these objects, with the function it writes for it.
 fn piece_values(scene: &rendom_scene::Scene, of: &dyn Fn(&str) -> bool) -> Map<String, Value> {
     let mut all = Map::new();
-    for object in scene
-        .objects
-        .iter()
-        .filter(|object| of(object.name.as_str()))
-    {
+    for object in scene.objects.iter().filter(|object| of(object.name.as_str())) {
         let values: Vec<String> = rendom_render::values::of_object(scene, object)
             .iter()
             .map(|(name, kind)| {
-                format!(
-                    "{} piece_{}(hit)",
-                    rendom_render::values::slang(*kind),
-                    rendom_render::values::word(name)
-                )
+                format!("{} piece_{}(hit)", rendom_render::values::slang(*kind), rendom_render::values::word(name))
             })
             .collect();
         if !values.is_empty() {
@@ -303,10 +247,7 @@ fn show_one(
 ) -> Answer {
     let scene = &laid.written;
     let own = |of: &dyn Fn(&str) -> bool| -> Vec<ObjectSummary> {
-        all.iter()
-            .filter(|one| of(one.name.as_str()))
-            .cloned()
-            .collect()
+        all.iter().filter(|one| of(one.name.as_str())).cloned().collect()
     };
     let mut next = vec![format!("rendom probe {name}")];
     let data = if let Some(written) = entry(scene, "objects", name) {
@@ -336,16 +277,9 @@ fn show_one(
         }
         data
     } else if let Some(written) = entry(scene, "groups", name) {
-        let members = laid
-            .solved
-            .group_members
-            .iter()
-            .find(|(group, _)| group.as_str() == name);
-        let members: BTreeSet<&str> = members
-            .into_iter()
-            .flat_map(|(_, m)| m)
-            .map(Name::as_str)
-            .collect();
+        let members = laid.solved.group_members.iter().find(|(group, _)| group.as_str() == name);
+        let members: BTreeSet<&str> =
+            members.into_iter().flat_map(|(_, m)| m).map(Name::as_str).collect();
         let own = own(&|one| members.contains(one));
         json!({"objects": lines(laid, &own, at), "written": short(written)})
     } else if laid.unfolded.made.contains_key(name) {
@@ -354,23 +288,15 @@ fn show_one(
         next.push(format!("rendom scene show {owner}"));
         json!({"objects": own.iter().map(|one| plainly(json!(one))).collect::<Vec<_>>(), "member_of": owner})
     } else if let Some(written) = entry(scene, "shots", name) {
-        next = vec![
-            format!("rendom camera solve {name}"),
-            format!("rendom probe --shot {name}"),
-        ];
+        next = vec![format!("rendom camera solve {name}"), format!("rendom probe --shot {name}")];
         json!({"written": short(written)})
     } else if let Some((list, key)) = [("parts", "part"), ("looks", "look"), ("tracks", "")]
         .into_iter()
         .find(|(list, _)| scene.get(list).is_some_and(|list| list.get(name).is_some()))
     {
         let uses = used_by(scene, key, name);
-        next = uses
-            .iter()
-            .take(1)
-            .map(|user| format!("rendom scene show {user}"))
-            .collect();
-        let mut entry =
-            json!({"under": list, "written": short(&scene[list][name]), "used_by": uses});
+        next = uses.iter().take(1).map(|user| format!("rendom scene show {user}")).collect();
+        let mut entry = json!({"under": list, "written": short(&scene[list][name]), "used_by": uses});
         if list == "looks"
             && let Some((kind, values)) = crate::commands::knobs::effective_look_values(scene, name)
         {
@@ -393,19 +319,12 @@ fn show_one(
         entry
     } else {
         let mut known: Vec<&str> = laid.unfolded.made.keys().map(String::as_str).collect();
-        ["objects", "groups", "shots"]
-            .iter()
-            .for_each(|list| known.extend(names(scene, list)));
-        ["parts", "looks", "tracks"]
-            .iter()
-            .for_each(|map| known.extend(keys(scene, map)));
+        ["objects", "groups", "shots"].iter().for_each(|list| known.extend(names(scene, list)));
+        ["parts", "looks", "tracks"].iter().for_each(|map| known.extend(keys(scene, map)));
         return Err(Error::new(
             Failure::NotFound,
             "scene.unknown_name",
-            format!(
-                "nothing is called \"{name}\"; nearest: {}",
-                nearest_names(name, known, 5).join(", ")
-            ),
+            format!("nothing is called \"{name}\"; nearest: {}", nearest_names(name, known, 5).join(", ")),
             "rendom scene show lists all names",
         ));
     };
@@ -418,10 +337,7 @@ fn show_one(
 pub fn find(words: &Words) -> Answer {
     words.exactly::<0>("no words but flags")?;
     let time = words.time()?;
-    let strikes = time
-        .as_ref()
-        .map(|time| time.strikes.clone())
-        .unwrap_or_default();
+    let strikes = time.as_ref().map(|time| time.strikes.clone()).unwrap_or_default();
     let at = match words.get("--at") {
         None => None,
         Some(at) => Some(moment(at, time.as_ref())?),
@@ -434,11 +350,7 @@ pub fn find(words: &Words) -> Answer {
     }
     let name = |flag: &str| words.get(flag).map(Name::new).transpose();
     let near = match (name("--near")?, words.number("--within")?) {
-        (Some(of), Some(within_m)) => Some(NearFilter {
-            of,
-            within_m,
-            at: at.clone(),
-        }),
+        (Some(of), Some(within_m)) => Some(NearFilter { of, within_m, at: at.clone() }),
         _ => None,
     };
     let query = FindQuery {
@@ -457,10 +369,7 @@ pub fn find(words: &Words) -> Answer {
     for name in &found.names {
         *objects.entry(laid.owner(name.as_str())).or_default() += 1;
     }
-    let next = objects
-        .keys()
-        .next()
-        .map(|name| format!("rendom scene show {name}"));
+    let next = objects.keys().next().map(|name| format!("rendom scene show {name}"));
     let next = next.unwrap_or_else(|| "rendom scene show".into());
     let data = json!({
         "names": found.names,

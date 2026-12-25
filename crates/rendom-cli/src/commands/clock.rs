@@ -3,16 +3,16 @@
 
 use crate::commands::drawn::{identities, in_words};
 use crate::commands::probe::{SCENE, TIME};
-use crate::commands::scene::{
-    BASE_REV, BY, DRY_RUN, EXPECT_REV, TRIES, let_others_pass, logged, made_already, refused,
-    short, told_already,
+use crate::commands::scene::{TRIES, let_others_pass,
+    BASE_REV, BY, DRY_RUN, EXPECT_REV, logged, made_already, refused, short, told_already,
 };
 use crate::commands::words::{Words, file, of_store, quoted};
 use crate::commands::{load_time, moment, read_scene_revision, read_text};
 use crate::load::Laid;
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use rendom_clock::{
-    CLOCK_SCHEMA, Clock, RetakeOptions, StrikeBinding, StrikeEdge, resolve_take_files,
+    CLOCK_SCHEMA, Clock, RetakeOptions, StrikeBinding, StrikeEdge,
+    resolve_take_files,
 };
 use rendom_core::{Envelope, Error, Failure, FilmTime, FrameRate, Name, Tick};
 use rendom_render::Quality;
@@ -302,15 +302,7 @@ pub const COMMANDS: &[Command] = &[
             needs_gpu: false,
             expect: "data.bound_strikes with old and new frame, data.moved_lines, data.fixed_strike_notices, data.frames_out_of_date.",
         },
-        errors: &[
-            NO_NAME,
-            NO_CLOCK,
-            UNKNOWN_LINE,
-            OVERRUN,
-            NO_WORDS,
-            CONFLICT,
-            REV_CONFLICT,
-        ],
+        errors: &[NO_NAME, NO_CLOCK, UNKNOWN_LINE, OVERRUN, NO_WORDS, CONFLICT, REV_CONFLICT],
         next: "Draw again what is out of date: rendom render draft.",
         needs_gpu: false,
         run: Action::Json(|rest| run(2, rest, retake)),
@@ -421,9 +413,7 @@ fn missing(path: &Path) -> Error {
 
 fn seconds(words: &Words, text: &str) -> Result<Tick, Error> {
     let number = text.parse::<f64>().ok().filter(|x| x.is_finite());
-    number
-        .map(Tick::from_seconds)
-        .ok_or_else(|| words.wrong(format!("{text} is no number of seconds")))
+    number.map(Tick::from_seconds).ok_or_else(|| words.wrong(format!("{text} is no number of seconds")))
 }
 
 fn rate(words: &Words) -> Result<Option<FrameRate>, Error> {
@@ -442,20 +432,12 @@ fn read_clock(path: &Path, text: &Value) -> Result<Clock, Error> {
         return Err(Error::new(
             Failure::Refused,
             "clock.bad_schema",
-            format!(
-                "{} is not a clock of the form {CLOCK_SCHEMA}",
-                crate::commands::shown(path)
-            ),
+            format!("{} is not a clock of the form {CLOCK_SCHEMA}", crate::commands::shown(path)),
             "a plain time file is not changed by commands: rendom clock set end 65 makes a clock.json with its strikes",
         ));
     }
     serde_json::from_value(text.clone()).map_err(|error| {
-        Error::new(
-            Failure::Refused,
-            "clock.invalid_json",
-            error.to_string(),
-            "rendom scene undo --scene clock.json",
-        )
+        Error::new(Failure::Refused, "clock.invalid_json", error.to_string(), "rendom scene undo --scene clock.json")
     })
 }
 
@@ -466,17 +448,9 @@ fn first_clock(path: &Path, end: Tick, rate: Option<FrameRate>) -> Result<(Clock
     if !plain.exists() {
         return Ok((clock, false));
     }
-    let old = FilmTime::read(
-        &crate::commands::shown(&plain),
-        &read_text(&plain, "correct time.json")?,
-    )?;
+    let old = FilmTime::read(&crate::commands::shown(&plain), &read_text(&plain, "correct time.json")?)?;
     clock.fps = rate.unwrap_or(old.rate);
-    clock.strikes = old
-        .strikes
-        .0
-        .into_iter()
-        .map(|(name, at)| (name, StrikeBinding::Fixed { at }))
-        .collect();
+    clock.strikes = old.strikes.0.into_iter().map(|(name, at)| (name, StrikeBinding::Fixed { at })).collect();
     Ok((clock, true))
 }
 
@@ -496,8 +470,7 @@ fn change(
     let op = logged(verb, words);
     let command = format!("clock {verb}");
     if let Some(rev) = made_already(&store, words.by()?, |last| last.op == op)? {
-        return told_already(&command, words, rev, false)
-            .map(|(data, _)| (data, vec!["rendom clock show".into()]));
+        return told_already(&command, words, rev, false).map(|(data, _)| (data, vec!["rendom clock show".into()]));
     }
     let as_text = |clock: &Clock| serde_json::to_value(clock).expect("a clock serializes");
 
@@ -506,34 +479,16 @@ fn change(
             Some(first) => first()?,
             None => return Err(missing(&path)),
         };
-        let before = FilmTime {
-            rate: clock.fps,
-            end: clock.end,
-            strikes: Default::default(),
-        };
+        let before = FilmTime { rate: clock.fps, end: clock.end, strikes: Default::default() };
         let mut more = work(&mut clock)?;
         if taken {
-            more.insert(
-                "taken_over".into(),
-                json!("rate and strikes of time.json; it is not read any more"),
-            );
+            more.insert("taken_over".into(), json!("rate and strikes of time.json; it is not read any more"));
         }
         if !options.dry_run {
-            store
-                .create_here(as_text(&clock), &CreateOptions::default(), &NoopHook)
-                .map_err(of_store)?;
+            store.create_here(as_text(&clock), &CreateOptions::default(), &NoopHook).map_err(of_store)?;
         }
         let rev = u64::from(!options.dry_run);
-        return tell(
-            &command,
-            words,
-            &before,
-            &clock,
-            rev,
-            false,
-            Vec::new(),
-            more,
-        );
+        return tell(&command, words, &before, &clock, rev, false, Vec::new(), more);
     }
 
     for attempt in 1.. {
@@ -544,16 +499,9 @@ fn change(
         let after = kept(&text, &as_text(&read_clock(&path, &text)?), as_text(&clock));
         let ops = after.as_object().into_iter().flatten();
         let ops = ops.filter(|(key, value)| text.get(key) != Some(value));
-        let ops: Vec<SceneOp> = ops
-            .map(|(key, value)| SceneOp::Set {
-                path: key.clone(),
-                value: value.clone(),
-            })
-            .collect();
-        let own = MutateOptions {
-            expect_rev: options.expect_rev.or(Some(rev)),
-            ..options.clone()
-        };
+        let ops: Vec<SceneOp> =
+            ops.map(|(key, value)| SceneOp::Set { path: key.clone(), value: value.clone() }).collect();
+        let own = MutateOptions { expect_rev: options.expect_rev.or(Some(rev)), ..options.clone() };
         match store.apply_observed(&ops, &op, &own, &NoopHook, None) {
             Ok(done) => {
                 let changed = done.changed.iter().flat_map(|change| {
@@ -566,16 +514,7 @@ fn change(
                         (from, to) => vec![one(&change.what, from.as_ref().map(short), to.as_ref().map(short))],
                     }
                 });
-                return tell(
-                    &command,
-                    words,
-                    &before,
-                    &clock,
-                    done.rev,
-                    done.noop,
-                    changed.collect(),
-                    more,
-                );
+                return tell(&command, words, &before, &clock, done.rev, done.noop, changed.collect(), more);
             }
             Err(mut error) => {
                 let quicker = error.code == "scene.rev_conflict" && options.expect_rev.is_none();
@@ -591,10 +530,7 @@ fn change(
                 error.next = error
                     .next
                     .replace("rendom scene show", "rendom clock show")
-                    .replace(
-                        "rendom scene log ",
-                        &format!("rendom scene log --scene {clock_file} "),
-                    );
+                    .replace("rendom scene log ", &format!("rendom scene log --scene {clock_file} "));
                 return Err(error);
             }
         }
@@ -612,31 +548,18 @@ fn line_changes(from: &Value, to: &Value) -> Vec<(String, Value, Value)> {
     let differ = ids.into_iter().filter_map(|id| {
         let of = |lines: &[Value]| lines.iter().find(|line| line["id"] == *id).cloned();
         let (from, to) = (of(&from), of(&to));
-        let small = |own: &Option<Value>, other: &Option<Value>| match own
-            .as_ref()
-            .and_then(Value::as_object)
-        {
+        let small = |own: &Option<Value>, other: &Option<Value>| match own.as_ref().and_then(Value::as_object) {
             None => Value::Null,
             Some(own) => {
-                let keys = own
-                    .iter()
-                    .filter(|(key, value)| other.as_ref().and_then(|o| o.get(key)) != Some(value));
-                keys.map(
-                    |(key, value)| match value.as_array().filter(|_| key == "words") {
-                        Some(words) => (key.clone(), json!(format!("({} words)", words.len()))),
-                        None => (key.clone(), value.clone()),
-                    },
-                )
+                let keys = own.iter().filter(|(key, value)| other.as_ref().and_then(|o| o.get(key)) != Some(value));
+                keys.map(|(key, value)| match value.as_array().filter(|_| key == "words") {
+                    Some(words) => (key.clone(), json!(format!("({} words)", words.len()))),
+                    None => (key.clone(), value.clone()),
+                })
                 .collect()
             }
         };
-        (from != to).then(|| {
-            (
-                id.as_str().unwrap_or_default().to_owned(),
-                small(&from, &to),
-                small(&to, &from),
-            )
-        })
+        (from != to).then(|| (id.as_str().unwrap_or_default().to_owned(), small(&from, &to), small(&to, &from)))
     });
     differ.collect()
 }
@@ -644,26 +567,18 @@ fn line_changes(from: &Value, to: &Value) -> Vec<(String, Value, Value)> {
 /// The lines are one list for the store. Who meets somebody else there reads only what differs.
 fn conflict_of_lines(error: &rendom_store::StoreError) -> Option<String> {
     let conflicts = error.details.as_ref()?["conflicts"].as_array()?;
-    let all = conflicts
-        .iter()
-        .filter(|c| c["field"] == "lines")
-        .flat_map(|c| {
-            let differ = line_changes(&c["their_value"], &c["your_value"]).into_iter();
-            differ.map(move |(id, theirs, yours)| {
-                format!(
-                    "lines.{id}: {} wrote {theirs} in revision {}, you want {yours}",
-                    c["their_name"].as_str().unwrap_or_default(),
-                    c["their_rev"]
-                )
-            })
-        });
+    let all = conflicts.iter().filter(|c| c["field"] == "lines").flat_map(|c| {
+        let differ = line_changes(&c["their_value"], &c["your_value"]).into_iter();
+        differ.map(move |(id, theirs, yours)| {
+            format!(
+                "lines.{id}: {} wrote {theirs} in revision {}, you want {yours}",
+                c["their_name"].as_str().unwrap_or_default(),
+                c["their_rev"]
+            )
+        })
+    });
     let all: Vec<String> = all.collect();
-    (!all.is_empty()).then(|| {
-        format!(
-            "changed by somebody else since your base: {}",
-            all.join("; ")
-        )
-    })
+    (!all.is_empty()).then(|| format!("changed by somebody else since your base: {}", all.join("; ")))
 }
 
 /// The new clock, with everything as the file has it that the change has not touched: keys that
@@ -676,9 +591,7 @@ fn kept(text: &Value, read: &Value, after: Value) -> Value {
         (Value::Object(text), Value::Object(read), Value::Object(mut after)) => {
             for (key, old) in text {
                 match (read.get(key), after.remove(key)) {
-                    (Some(read), Some(now)) => {
-                        drop(after.insert(key.clone(), kept(old, read, now)))
-                    }
+                    (Some(read), Some(now)) => drop(after.insert(key.clone(), kept(old, read, now))),
                     (None, None) => drop(after.insert(key.clone(), old.clone())),
                     (None, Some(now)) => drop(after.insert(key.clone(), now)),
                     (Some(_), None) => {}
@@ -686,14 +599,8 @@ fn kept(text: &Value, read: &Value, after: Value) -> Value {
             }
             Value::Object(after)
         }
-        (Value::Array(text), Value::Array(read), Value::Array(after))
-            if text.len() == after.len() && read.len() == after.len() =>
-        {
-            text.iter()
-                .zip(read)
-                .zip(after)
-                .map(|((text, read), after)| kept(text, read, after))
-                .collect()
+        (Value::Array(text), Value::Array(read), Value::Array(after)) if text.len() == after.len() && read.len() == after.len() => {
+            text.iter().zip(read).zip(after).map(|((text, read), after)| kept(text, read, after)).collect()
         }
         (_, _, after) => after,
     }
@@ -701,11 +608,9 @@ fn kept(text: &Value, read: &Value, after: Value) -> Value {
 
 /// Which frames another time makes anew, and why all if it is all. Where it cannot be known, all.
 fn outdated(scene: &Path, before: &FilmTime, now: &FilmTime) -> String {
-    let count =
-        |time: &FilmTime| u32::try_from(time.rate.tick_to_frame(time.end)).unwrap_or_default();
+    let count = |time: &FilmTime| u32::try_from(time.rate.tick_to_frame(time.end)).unwrap_or_default();
     let total = count(now);
-    let all =
-        |why: &str| format!("all {total} frames of the film, if they are drawn already: {why}");
+    let all = |why: &str| format!("all {total} frames of the film, if they are drawn already: {why}");
     if before.rate != now.rate {
         return all("the rate is another one");
     }
@@ -714,9 +619,7 @@ fn outdated(scene: &Path, before: &FilmTime, now: &FilmTime) -> String {
         return all("the scene cannot be solved with both times, so nobody knows better");
     };
     if old != new {
-        return all(
-            "a place or a camera of the scene hangs on this time, and a changed scene draws every frame anew",
-        );
+        return all("a place or a camera of the scene hangs on this time, and a changed scene draws every frame anew");
     }
     // The frames of both lengths; the most samples of all qualities, since each takes the first of them.
     let shared = 0..total.min(count(before));
@@ -726,17 +629,11 @@ fn outdated(scene: &Path, before: &FilmTime, now: &FilmTime) -> String {
         return all("a frame has no shot with one of the two times");
     };
     let differ = shared.clone().zip(old.iter().zip(&new));
-    let differ: Vec<u32> = differ
-        .filter(|(_, (old, new))| old != new)
-        .map(|(frame, _)| frame)
-        .collect();
+    let differ: Vec<u32> = differ.filter(|(_, (old, new))| old != new).map(|(frame, _)| frame).collect();
     let mut told = match differ.len() {
         0 => format!("none of the {total} frames shows it"),
         many if many as u32 == total => all("each of them shows something that hangs on it"),
-        many => format!(
-            "{many} of {total} frames, if they are drawn already: {}",
-            in_words(&differ)
-        ),
+        many => format!("{many} of {total} frames, if they are drawn already: {}", in_words(&differ)),
     };
     if total > shared.end {
         told += &format!("; {}f..{total}f are new", shared.end);
@@ -906,19 +803,11 @@ fn apply_or_offer_shot_end(
 fn import(words: &Words) -> Answer {
     let [lines, takes] = words.exactly("the file with the lines and the folder of the takes")?;
     let (lines, takes) = (Path::new(lines), Path::new(takes));
-    let end = words
-        .get("--end")
-        .map(|text| seconds(words, text))
-        .transpose()?;
+    let end = words.get("--end").map(|text| seconds(words, text)).transpose()?;
     let fps = rate(words)?;
     let path = clock_path(words);
     let read = Clock::import_takes(lines, takes, FrameRate::new(24, 1)?, Tick(0), None)?;
-    let last = read
-        .lines
-        .iter()
-        .map(|line| line.start + line.span[1])
-        .max()
-        .unwrap_or_default();
+    let last = read.lines.iter().map(|line| line.start + line.span[1]).max().unwrap_or_default();
     let own_end = end.unwrap_or(last + Tick::from_seconds(1.0));
     let first = || first_clock(&path, own_end, fps);
     change("import", words, Some(&first), &|clock| {
@@ -933,11 +822,7 @@ fn import(words: &Words) -> Answer {
                 kept.push(format!("{} keeps its take {}", old.id, old.take));
                 *line = old.clone();
             } else if old.start != line.start {
-                kept.push(format!(
-                    "{} keeps its start {} s",
-                    old.id,
-                    old.start.seconds()
-                ));
+                kept.push(format!("{} keeps its start {} s", old.id, old.start.seconds()));
                 line.start = old.start;
             }
         }
@@ -949,12 +834,7 @@ fn import(words: &Words) -> Answer {
             return Err(Error::new(
                 Failure::Refused,
                 "clock.overrun",
-                format!(
-                    "{} runs {} ms into {}",
-                    clash.line_id,
-                    clash.overrun_ms(),
-                    clash.into
-                ),
+                format!("{} runs {} ms into {}", clash.line_id, clash.overrun_ms(), clash.into),
                 "write later starts into the file with the lines, or a later --end",
             ));
         }
@@ -978,15 +858,11 @@ fn lines_of(clock: &Clock) -> Value {
 }
 
 fn set(words: &Words) -> Answer {
-    let given = ["--at", "--on", "--start", "--remove"]
-        .into_iter()
-        .filter(|flag| words.has(flag));
+    let given = ["--at", "--on", "--start", "--remove"].into_iter().filter(|flag| words.has(flag));
     let given: Vec<&str> = given.collect();
     let one = |key: &str, value: Value| Ok(Map::from_iter([(key.to_owned(), value)]));
     let strike = |name: &str| match name {
-        "end" | "mix" => Err(words.wrong(format!(
-            "\"{name}\" is a word of the clock and cannot be a strike"
-        ))),
+        "end" | "mix" => Err(words.wrong(format!("\"{name}\" is a word of the clock and cannot be a strike"))),
         name => Ok(name.to_owned()),
     };
     match (&words.plain[..], &given[..]) {
@@ -998,35 +874,19 @@ fn set(words: &Words) -> Answer {
             let path = clock_path(words);
             let old_end = read_clock_end(&path);
             let with_shots = words.has("--shots");
-            let (mut data, mut next) = change(
-                "set",
-                words,
-                Some(&|| first_clock(&path, end, fps)),
-                &|clock| {
-                    clock.end = end;
-                    clock.fps = fps.unwrap_or(clock.fps);
-                    if let Some(clash) = clock
-                        .clashes()
-                        .into_iter()
-                        .find(|clash| clash.into == "end")
-                    {
-                        return Err(Error::new(
-                            Failure::Refused,
-                            "clock.overrun",
-                            format!(
-                                "{} runs {} ms over the end",
-                                clash.line_id,
-                                clash.overrun_ms()
-                            ),
-                            "take a later end, or set the start of the line earlier",
-                        ));
-                    }
-                    one(
-                        "end",
-                        json!({"seconds": clock.end.seconds(), "frames": clock.fps.tick_to_frame(clock.end)}),
-                    )
-                },
-            )?;
+            let (mut data, mut next) = change("set", words, Some(&|| first_clock(&path, end, fps)), &|clock| {
+                clock.end = end;
+                clock.fps = fps.unwrap_or(clock.fps);
+                if let Some(clash) = clock.clashes().into_iter().find(|clash| clash.into == "end") {
+                    return Err(Error::new(
+                        Failure::Refused,
+                        "clock.overrun",
+                        format!("{} runs {} ms over the end", clash.line_id, clash.overrun_ms()),
+                        "take a later end, or set the start of the line earlier",
+                    ));
+                }
+                one("end", json!({"seconds": clock.end.seconds(), "frames": clock.fps.tick_to_frame(clock.end)}))
+            })?;
             apply_or_offer_shot_end(words, old_end, end, with_shots, &mut data, &mut next)?;
             Ok((data, next))
         }
@@ -1069,27 +929,18 @@ fn set(words: &Words) -> Answer {
         ([name], ["--on"]) => {
             let name = strike(name)?;
             let on = words.get("--on").unwrap_or_default();
-            let (line, spoken) = on.split_once(':').ok_or_else(|| {
-                words.wrong(format!(
-                    "--on {on} is not LINE:WORDS, such as a08:\"tall tower\""
-                ))
-            })?;
+            let (line, spoken) = on
+                .split_once(':')
+                .ok_or_else(|| words.wrong(format!("--on {on} is not LINE:WORDS, such as a08:\"tall tower\"")))?;
             let edge = match words.get("--edge") {
                 None | Some("start") => StrikeEdge::Start,
                 Some("end") => StrikeEdge::End,
-                Some(other) => {
-                    return Err(words.wrong(format!("--edge {other} is not start or end")));
-                }
+                Some(other) => return Err(words.wrong(format!("--edge {other} is not start or end"))),
             };
             let nth = words.number("--nth")?;
-            let add = words
-                .get("--add")
-                .map_or(Ok(Tick(0)), |text| seconds(words, text))?;
+            let add = words.get("--add").map_or(Ok(Tick(0)), |text| seconds(words, text))?;
             change("set", words, None, &|clock| {
-                one(
-                    "strike",
-                    json!(clock.set_bound_strike(&name, line, spoken, edge, nth, add)?),
-                )
+                one("strike", json!(clock.set_bound_strike(&name, line, spoken, edge, nth, add)?))
             })
         }
         ([name], ["--remove"]) => {
@@ -1100,29 +951,20 @@ fn set(words: &Words) -> Answer {
                 one("removed", json!(name))
             })
         }
-        _ => Err(words.wrong(
-            "give one name with --at, --on, --start or --remove; or: end SECONDS; or: mix FILE",
-        )),
+        _ => Err(words.wrong("give one name with --at, --on, --start or --remove; or: end SECONDS; or: mix FILE")),
     }
 }
 
 fn retake(words: &Words) -> Answer {
     let [line, take] = words.exactly("a line and its new take")?;
     let take = Path::new(take);
-    let options = RetakeOptions {
-        ripple: words.has("--ripple"),
-    };
+    let options = RetakeOptions { ripple: words.has("--ripple") };
     change("retake", words, None, &|clock| {
         let done = if take.extension().is_some_and(|ending| ending == "json") {
             clock.retake_from_words_file(line, take, options)
         } else {
-            let folder = take
-                .parent()
-                .filter(|folder| !folder.as_os_str().is_empty());
-            let name = take
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or_default();
+            let folder = take.parent().filter(|folder| !folder.as_os_str().is_empty());
+            let name = take.file_name().and_then(|name| name.to_str()).unwrap_or_default();
             let (audio, spoken) = resolve_take_files(folder.unwrap_or(Path::new(".")), name)?;
             clock.retake_from_take_files(line, name, &audio, &spoken, options)
         };
@@ -1159,8 +1001,7 @@ fn show(words: &Words) -> Answer {
         "fps": time.rate,
         "end": {"tick": time.end, "seconds": time.end.seconds(), "frames": time.rate.tick_to_frame(time.end)},
     });
-    let text: Value =
-        serde_json::from_str(&read_text(&loaded.path, words.usage)?).unwrap_or_default();
+    let text: Value = serde_json::from_str(&read_text(&loaded.path, words.usage)?).unwrap_or_default();
     let first_strike = if text["schema"] == CLOCK_SCHEMA {
         let clock = Clock::load(&loaded.path)?;
         if let Some(takes) = words.get("--takes") {
@@ -1182,15 +1023,16 @@ fn show(words: &Words) -> Answer {
         let mut pairs: Vec<(&Name, &Tick)> = time.strikes.0.iter().collect();
         pairs.sort_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)));
         let first = pairs.first().map(|(n, _)| n.to_string());
-        let row = |(name, tick): (&Name, &Tick)| json!({"name": name, "tick": tick, "seconds": tick.seconds(), "frame": time.rate.tick_to_frame(*tick), "bound": false});
+        let row = |(name, tick): (&Name, &Tick)| {
+            json!({"name": name, "tick": tick, "seconds": tick.seconds(), "frame": time.rate.tick_to_frame(*tick), "bound": false})
+        };
         data["strikes"] = pairs.into_iter().map(row).collect();
         data["lines"] = json!([]);
         first
     };
-    let next = first_strike.as_deref().map_or_else(
-        || "rendom scene show".to_owned(),
-        |name| format!("rendom probe --at {name}"),
-    );
+    let next = first_strike
+        .as_deref()
+        .map_or_else(|| "rendom scene show".to_owned(), |name| format!("rendom probe --at {name}"));
     Ok((data, vec![next]))
 }
 
@@ -1210,19 +1052,11 @@ fn export(words: &Words) -> Answer {
             "rendom clock import lines.json takes",
         ));
     }
-    let out = words
-        .get("--out")
-        .map_or_else(|| path.with_file_name("film.srt"), PathBuf::from);
+    let out = words.get("--out").map_or_else(|| path.with_file_name("film.srt"), PathBuf::from);
     let same = std::fs::read(&out).is_ok_and(|old| old == text.as_bytes());
     if !same {
         rendom_store::atomic_write(&out, text.as_bytes()).map_err(of_store)?;
     }
     let data = json!({"file": file(&out), "noop": same, "cues": text.matches(" --> ").count()});
-    Ok((
-        data,
-        vec![format!(
-            "vs captions import {}",
-            quoted(&crate::commands::shown(&out))
-        )],
-    ))
+    Ok((data, vec![format!("vs captions import {}", quoted(&crate::commands::shown(&out)))]))
 }

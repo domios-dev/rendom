@@ -59,10 +59,7 @@ pub fn operator() -> Operator {
         &[("place", Kind::Vec3), ("turn", Kind::Turn)],
         &[("place", Kind::Vec3), ("turn", Kind::Turn)],
         &[
-            (
-                P::Time,
-                Knob::moment("at", "the moment the pieces come loose"),
-            ),
+            (P::Time, Knob::moment("at", "the moment the pieces come loose")),
             (
                 P::Span,
                 Knob::number(
@@ -149,10 +146,7 @@ pub(crate) fn step<'a>(needs: &Needs<'a>) -> Result<Step<'a>, Error> {
 
 /// The node of a graph that is simulated.
 pub fn node(graph: &Graph) -> Option<&Node> {
-    graph
-        .nodes
-        .iter()
-        .find(|node| node.operator.as_str() == SIMULATE)
+    graph.nodes.iter().find(|node| node.operator.as_str() == SIMULATE)
 }
 
 /// How the pieces of this graph fall, or `None` if nothing in it is simulated.
@@ -195,11 +189,7 @@ pub fn moving(graph: &Graph, film: &[Operator]) -> Graph {
     let idle = |node: &Node| {
         let own = film.iter().find(|operator| operator.name == node.operator);
         own.is_some_and(|own| {
-            let moves = |port: &Port| {
-                PIECE_MOVING
-                    .iter()
-                    .any(|(name, _)| *name == port.name.as_str())
-            };
+            let moves = |port: &Port| PIECE_MOVING.iter().any(|(name, _)| *name == port.name.as_str());
             !own.writes.iter().any(moves)
         })
     };
@@ -208,14 +198,10 @@ pub fn moving(graph: &Graph, film: &[Operator]) -> Graph {
         let gone = left.nodes.remove(n);
         for node in &mut left.nodes {
             // whoever took from it takes from what it took from
-            node.inputs = node
-                .inputs
-                .iter()
-                .flat_map(|input| match *input == gone.name {
-                    true => gone.inputs.clone(),
-                    false => vec![input.clone()],
-                })
-                .collect();
+            node.inputs = node.inputs.iter().flat_map(|input| match *input == gone.name {
+                true => gone.inputs.clone(),
+                false => vec![input.clone()],
+            }).collect();
         }
     }
     left

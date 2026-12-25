@@ -6,8 +6,7 @@
 
 use rendom_core::{Error, Failure, Name, Strikes, Tick};
 use rendom_layout::{
-    CameraSpec, CheckReport, ParsedCamera, ScreenBox, SolvedLayout, largest_height,
-    object_world_box, project_boxes_camera,
+    CameraSpec, CheckReport, ParsedCamera, ScreenBox, SolvedLayout, largest_height, object_world_box, project_boxes_camera,
 };
 use rendom_parts::{Counts, Job, Unfolded, is_written, unfold, unfold_value};
 use rendom_scene::{Build, Scene, WorldBox, state_at};
@@ -101,10 +100,7 @@ pub fn unfold_presets(scene: &mut Value) -> Result<bool, Error> {
         }
         // Overrides written directly beside `"preset"` also apply on top of the preset defaults.
         for (k, v) in map {
-            if matches!(
-                k.as_str(),
-                "preset" | "kind" | "surface" | "values" | "lights" | "behind"
-            ) {
+            if matches!(k.as_str(), "preset" | "kind" | "surface" | "values" | "lights" | "behind") {
                 continue;
             }
             hand_values.insert(k.clone(), v.clone());
@@ -180,14 +176,8 @@ impl Loaded {
         let objects = format!("{} objects", self.scene.objects.len());
         match self.solved {
             None => objects,
-            Some(Counts {
-                parts,
-                repeats,
-                tables,
-            }) => {
-                format!(
-                    "{objects}, solved from {parts} parts, {repeats} repeats and {tables} tables"
-                )
+            Some(Counts { parts, repeats, tables }) => {
+                format!("{objects}, solved from {parts} parts, {repeats} repeats and {tables} tables")
             }
         }
     }
@@ -223,8 +213,7 @@ impl Laid {
         let unfolded = if has_presets(&written) {
             let mut expanded = written.clone();
             unfold_presets(&mut expanded)?;
-            let expanded_text =
-                serde_json::to_string_pretty(&expanded).unwrap_or_else(|_| text.clone());
+            let expanded_text = serde_json::to_string_pretty(&expanded).unwrap_or_else(|_| text.clone());
             unfold(&shown, &expanded_text)?
         } else {
             unfold(&shown, &text).map_err(|mut error| {
@@ -253,13 +242,7 @@ impl Laid {
     ) -> Result<Self, Error> {
         let mut expanded = scene.clone();
         unfold_presets(&mut expanded)?;
-        Self::solve_with_tables(
-            scene.clone(),
-            unfold_value(&expanded)?,
-            path,
-            strikes,
-            extra_tables,
-        )
+        Self::solve_with_tables(scene.clone(), unfold_value(&expanded)?, path, strikes, extra_tables)
     }
 
     fn solve(
@@ -287,10 +270,7 @@ impl Laid {
             !extra_tables.contains_key(name)
                 && old.iter().any(|job| job.objects.iter().any(|o| o == name))
         };
-        let objects = unfolded
-            .scene
-            .get_mut("objects")
-            .and_then(Value::as_array_mut);
+        let objects = unfolded.scene.get_mut("objects").and_then(Value::as_array_mut);
         for object in objects.into_iter().flatten() {
             if object["name"].as_str().is_some_and(is_old) {
                 object["build"] = json!({"kind": "solid"});
@@ -304,24 +284,13 @@ impl Laid {
         let mut faults = solved.scene.check_in(folder);
         faults.extend(rendom_look::check(&solved.scene));
         faults.extend(rendom_look::styles::check(&solved.scene));
-        Ok(Self {
-            written,
-            unfolded,
-            solved,
-            strikes: strikes.clone(),
-            old,
-            faults,
-        })
+        Ok(Self { written, unfolded, solved, strikes: strikes.clone(), old, faults })
     }
 
     /// Everything the check refuses, and its warnings.
     pub fn check(&self) -> CheckReport {
         let mut report = self.unfolded.check(&self.solved, &self.strikes);
-        for error in report
-            .errors
-            .iter_mut()
-            .filter(|error| error.code == "place.floating")
-        {
+        for error in report.errors.iter_mut().filter(|error| error.code == "place.floating") {
             if let Some(next) = self.back_down(&error.message) {
                 error.next = next;
             }
@@ -370,18 +339,12 @@ impl Laid {
     /// Looks that objects name and the scene does not describe, with these objects.
     pub fn undescribed_looks(&self) -> BTreeMap<String, Vec<String>> {
         let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for object in self.unfolded.scene["objects"]
-            .as_array()
-            .into_iter()
-            .flatten()
-        {
+        for object in self.unfolded.scene["objects"].as_array().into_iter().flatten() {
             let Some(look) = object["look"].as_str() else {
                 continue;
             };
             if self.written["looks"].get(look).is_none() {
-                let owner = self
-                    .owner(object["name"].as_str().unwrap_or_default())
-                    .to_owned();
+                let owner = self.owner(object["name"].as_str().unwrap_or_default()).to_owned();
                 let objects = found.entry(look.to_owned()).or_default();
                 if !objects.contains(&owner) {
                     objects.push(owner);
@@ -393,21 +356,12 @@ impl Laid {
 
     /// Every object that a name of the text stands for: all members of a group, all copies.
     pub fn boxes(&self, name: &str) -> Vec<WorldBox> {
-        let members = self
-            .solved
-            .group_members
-            .iter()
-            .find(|(group, _)| group.as_str() == name);
+        let members = self.solved.group_members.iter().find(|(group, _)| group.as_str() == name);
         let belongs = |one: &Name| match members {
             Some((_, members)) => members.contains(one),
             None => one.as_str() == name || self.owner(one.as_str()) == name,
         };
-        let own = self
-            .solved
-            .scene
-            .objects
-            .iter()
-            .filter(|object| belongs(&object.name));
+        let own = self.solved.scene.objects.iter().filter(|object| belongs(&object.name));
         own.map(object_world_box).collect()
     }
 
@@ -425,8 +379,7 @@ impl Laid {
         let mut height = wish.height;
         let mut screen = self.on_screen(&wish.thing, tick)?;
         for _ in 0..6 {
-            let inside =
-                screen.x0 >= 0.0 && screen.x1 <= 100.0 && screen.y0 >= 0.0 && screen.y1 <= 100.0;
+            let inside = screen.x0 >= 0.0 && screen.x1 <= 100.0 && screen.y0 >= 0.0 && screen.y1 <= 100.0;
             if inside {
                 return Some(height);
             }
@@ -446,9 +399,7 @@ impl Laid {
             }
             let mut scene = self.written.clone();
             *scene.pointer_mut(&wish.pointer)? = json!(height);
-            screen = Self::of(&scene, scene_file, &self.strikes)
-                .ok()?
-                .on_screen(&wish.thing, tick)?;
+            screen = Self::of(&scene, scene_file, &self.strikes).ok()?.on_screen(&wish.thing, tick)?;
         }
         None
     }
@@ -458,24 +409,12 @@ impl Laid {
         let (camera, _) = wish.pointer.split_once("/want/")?;
         let mut camera = self.written.pointer(camera)?.clone();
         let keys = camera.as_object_mut()?;
-        ["at", "ease"]
-            .iter()
-            .for_each(|key| drop(keys.remove(*key)));
-        let ParsedCamera::Intent(intent) = serde_json::from_value::<CameraSpec>(camera)
-            .ok()?
-            .parse()
-            .ok()?
-        else {
+        ["at", "ease"].iter().for_each(|key| drop(keys.remove(*key)));
+        let ParsedCamera::Intent(intent) = serde_json::from_value::<CameraSpec>(camera).ok()?.parse().ok()? else {
             return None;
         };
         let [across, down] = self.solved.scene.frame.map(f64::from);
-        largest_height(
-            &intent,
-            &self.boxes(&wish.thing),
-            across / down,
-            wish.height.min(wanted),
-            wanted,
-        )
+        largest_height(&intent, &self.boxes(&wish.thing), across / down, wish.height.min(wanted), wanted)
     }
 
     /// `still_box: floats +0.050 m from "floor" (...)`. What stands by numbers has no lift, it is
@@ -484,23 +423,14 @@ impl Laid {
         let (name, rest) = message.split_once(": floats ")?;
         let metres: f64 = rest.split_once(" m ")?.0.parse().ok()?;
         let owner = self.owner(name);
-        let object = self.written["objects"]
-            .as_array()?
-            .iter()
-            .find(|one| one["name"] == owner)?;
+        let object = self.written["objects"].as_array()?.iter().find(|one| one["name"] == owner)?;
         object.get("at")?;
-        Some(format!(
-            "rendom scene move {owner} 0 0 {} --dry-run",
-            -metres
-        ))
+        Some(format!("rendom scene move {owner} 0 0 {} --dry-run", -metres))
     }
 
     /// The object of the text that a solved object belongs to: `tower` of `tower/3_wall`.
     pub fn owner<'a>(&'a self, name: &'a str) -> &'a str {
-        self.unfolded
-            .made
-            .get(name)
-            .map_or(name, |origin| &origin.object)
+        self.unfolded.made.get(name).map_or(name, |origin| &origin.object)
     }
 }
 
@@ -523,11 +453,7 @@ pub fn wishes(scene: &Value) -> Vec<Wish> {
     for (s, shot) in scene["shots"].as_array().into_iter().flatten().enumerate() {
         let name = shot["name"].as_str().unwrap_or_default();
         let keys = match &shot["camera"] {
-            Value::Array(keys) => keys
-                .iter()
-                .enumerate()
-                .map(|(i, key)| (i, format!(".{i}"), key))
-                .collect(),
+            Value::Array(keys) => keys.iter().enumerate().map(|(i, key)| (i, format!(".{i}"), key)).collect(),
             one => vec![(0, String::new(), one)],
         };
         for (key, step, camera) in keys {
@@ -539,11 +465,7 @@ pub fn wishes(scene: &Value) -> Vec<Wish> {
                         thing: thing.clone(),
                         height,
                         path: format!("{name}.camera{step}.want.{thing}.height"),
-                        pointer: format!(
-                            "/shots/{s}/camera{}/want/{}/height",
-                            step.replace('.', "/"),
-                            thing.replace('/', "~1")
-                        ),
+                        pointer: format!("/shots/{s}/camera{}/want/{}/height", step.replace('.', "/"), thing.replace('/', "~1")),
                     });
                 }
             }
@@ -567,10 +489,7 @@ pub fn scene(
 ) -> Result<Loaded, Error> {
     let unfolded = match either(path)? {
         Form::Plain(scene) => {
-            return Ok(Loaded {
-                scene: *scene,
-                solved: None,
-            });
+            return Ok(Loaded { scene: *scene, solved: None });
         }
         Form::Written(unfolded) => unfolded,
     };
@@ -672,9 +591,7 @@ pub fn shots(path: &Path) -> Result<Scene, Error> {
     for shot in shots.into_iter().flatten().filter_map(Value::as_object_mut) {
         shot.remove("show");
         let from = shot.get("from").cloned().unwrap_or_default();
-        let Some(camera) = shot.get_mut("camera") else {
-            continue;
-        };
+        let Some(camera) = shot.get_mut("camera") else { continue };
         if let Some(single) = camera.as_object_mut() {
             single.insert("at".into(), from);
             *camera = json!([camera.take()]);
@@ -682,17 +599,12 @@ pub fn shots(path: &Path) -> Result<Scene, Error> {
         let keys = camera.as_array_mut().into_iter().flatten();
         for key in keys.filter(|key| key.get("want").is_some() || key.get("eye_z").is_some()) {
             let mut wish = key.clone();
-            let place = wish
-                .as_object_mut()
-                .map(|wish| [wish.remove("at"), wish.remove("ease")]);
+            let place = wish.as_object_mut().map(|wish| [wish.remove("at"), wish.remove("ease")]);
             let [at, ease] = place.unwrap_or_default().map(Option::unwrap_or_default);
-            let number = wishes
-                .iter()
-                .position(|known| *known == wish)
-                .unwrap_or_else(|| {
-                    wishes.push(wish);
-                    wishes.len() - 1
-                });
+            let number = wishes.iter().position(|known| *known == wish).unwrap_or_else(|| {
+                wishes.push(wish);
+                wishes.len() - 1
+            });
             *key = json!({"at": at, "pos": [number, -1, 0], "target": [number, 0, 0], "vfov": 30});
             if !ease.is_null() {
                 key["ease"] = ease;
@@ -738,10 +650,7 @@ pub fn scene_from_value(
         if let Some(error) = Error::all(scene.check_in(folder)) {
             return Err(error);
         }
-        return Ok(Loaded {
-            scene,
-            solved: None,
-        });
+        return Ok(Loaded { scene, solved: None });
     }
     let unfolded = unfold_value(&expanded)?.in_folder(folder);
     let strikes = strikes()?;
@@ -815,12 +724,8 @@ pub fn may_change_rows(path: &Path, object: &Built) -> Result<(), Error> {
     Err(Error::new(
         Failure::Refused,
         "table.made",
-        format!(
-            "a script makes the table of \"{name}\"; the next run would undo a change of its rows"
-        ),
-        format!(
-            "change the script or its parameters, then: rendom table make {name} --scene {scene}"
-        ),
+        format!("a script makes the table of \"{name}\"; the next run would undo a change of its rows"),
+        format!("change the script or its parameters, then: rendom table make {name} --scene {scene}"),
     ))
 }
 

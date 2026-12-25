@@ -39,8 +39,7 @@ pub const STONES: [Mason; 5] = [
         make: |get| {
             let (mut planes, back) = (cube(), 0.5 * get("narrow"));
             for side in [-1.0, 1.0] {
-                planes[usize::from(side > 0.0)] =
-                    through([side * 0.5, -0.5], [side * back, 0.5], [0, 1]);
+                planes[usize::from(side > 0.0)] = through([side * 0.5, -0.5], [side * back, 0.5], [0, 1]);
             }
             planes
         },
@@ -59,27 +58,9 @@ pub const STONES: [Mason; 5] = [
         about: "Carries what stands out of a wall: flat on top, rounded below, its back in the wall",
         knobs: || {
             vec![
-                Knob::number(
-                    "lip",
-                    "share",
-                    [0.05, 0.9],
-                    0.3,
-                    "how much of the height stays upright in front",
-                ),
-                Knob::number(
-                    "round",
-                    "share",
-                    [0.0, 1.0],
-                    1.0,
-                    "0 is a straight slant below, 1 a full round",
-                ),
-                Knob::number(
-                    "foot",
-                    "share",
-                    [0.05, 0.95],
-                    0.3,
-                    "how deep the stone still is at its foot",
-                ),
+                Knob::number("lip", "share", [0.05, 0.9], 0.3, "how much of the height stays upright in front"),
+                Knob::number("round", "share", [0.0, 1.0], 1.0, "0 is a straight slant below, 1 a full round"),
+                Knob::number("foot", "share", [0.05, 0.95], 0.3, "how deep the stone still is at its foot"),
             ]
         },
         make: corbel,
@@ -89,27 +70,9 @@ pub const STONES: [Mason; 5] = [
         about: "A thin plate for a roof, its foot cut at a slant, thinner towards the head",
         knobs: || {
             vec![
-                Knob::number(
-                    "slant",
-                    "share",
-                    [-0.5, 0.5],
-                    0.08,
-                    "how much higher the foot is on the right than on the left",
-                ),
-                Knob::number(
-                    "corners",
-                    "share",
-                    [0.0, 0.45],
-                    0.0,
-                    "how much of the width is cut off each lower corner",
-                ),
-                Knob::number(
-                    "thin",
-                    "share",
-                    [0.1, 1.0],
-                    0.5,
-                    "how thick the head is against the foot",
-                ),
+                Knob::number("slant", "share", [-0.5, 0.5], 0.08, "how much higher the foot is on the right than on the left"),
+                Knob::number("corners", "share", [0.0, 0.45], 0.0, "how much of the width is cut off each lower corner"),
+                Knob::number("thin", "share", [0.1, 1.0], 0.5, "how thick the head is against the foot"),
             ]
         },
         make: slate,
@@ -125,18 +88,12 @@ pub const EDGES: [(&str, &str); 3] = [
 
 fn narrow(what: &str, usual: f32) -> Knob {
     let see = format!("how wide {what}; 1 is a box");
-    Knob {
-        see: Cow::Owned(see),
-        ..Knob::number("narrow", "share", [0.05, 1.0], usual, "")
-    }
+    Knob { see: Cow::Owned(see), ..Knob::number("narrow", "share", [0.05, 1.0], usual, "") }
 }
 
 fn tapered(what: &str, usual: f32) -> Vec<Knob> {
     let lean = "which side slants: 0 both alike, -1 only the left, 1 only the right";
-    vec![
-        narrow(what, usual),
-        Knob::number("lean", "", [-1.0, 1.0], 0.0, lean),
-    ]
+    vec![narrow(what, usual), Knob::number("lean", "", [-1.0, 1.0], 0.0, lean)]
 }
 
 /// The box from -0.5 to 0.5.
@@ -217,11 +174,7 @@ fn slate(get: &dyn Fn(&str) -> f64) -> Vec<Plane> {
     if corners > 0.0 {
         for side in [-1.0, 1.0] {
             let x = side * (0.5 - corners);
-            planes.push(through(
-                [x, foot(x)],
-                [side * 0.5, foot(side * 0.5) + corners],
-                [0, 2],
-            ));
+            planes.push(through([x, foot(x)], [side * 0.5, foot(side * 0.5) + corners], [0, 2]));
         }
     }
     planes
@@ -230,12 +183,7 @@ fn slate(get: &dyn Fn(&str) -> f64) -> Vec<Plane> {
 impl Mason {
     pub fn named(name: &str) -> Result<&'static Self, Error> {
         STONES.iter().find(|one| one.name == name).ok_or_else(|| {
-            unknown(
-                "stone",
-                name,
-                STONES.iter().map(|one| one.name),
-                "rendom guide list stones",
-            )
+            unknown("stone", name, STONES.iter().map(|one| one.name), "rendom guide list stones")
         })
     }
 
@@ -254,28 +202,16 @@ impl Mason {
         let mut errors = Vec::new();
         let mut settings: BTreeMap<String, f64> = BTreeMap::new();
         let knobs = self.knobs();
-        for name in with
-            .keys()
-            .filter(|name| !knobs.iter().any(|knob| knob.name == **name))
-        {
-            errors.push(unknown(
-                "knob",
-                name,
-                knobs.iter().map(|knob| knob.name.as_ref()),
-                next(),
-            ));
+        for name in with.keys().filter(|name| !knobs.iter().any(|knob| knob.name == **name)) {
+            errors.push(unknown("knob", name, knobs.iter().map(|knob| knob.name.as_ref()), next()));
         }
         for knob in &knobs {
-            let given = with
-                .get(knob.name.as_ref())
-                .map(|value| match value.as_f64() {
-                    Some(value) => Setting::Number(value as f32),
-                    None => Setting::Word(Cow::Owned(value.to_string())),
-                });
+            let given = with.get(knob.name.as_ref()).map(|value| match value.as_f64() {
+                Some(value) => Setting::Number(value as f32),
+                None => Setting::Word(Cow::Owned(value.to_string())),
+            });
             match knob.setting(given) {
-                Ok(Setting::Number(value)) => {
-                    drop(settings.insert(knob.name.to_string(), f64::from(value)))
-                }
+                Ok(Setting::Number(value)) => drop(settings.insert(knob.name.to_string(), f64::from(value))),
                 Ok(_) => unreachable!("every knob here is a number"),
                 Err(error) => errors.push(error),
             }
@@ -293,27 +229,18 @@ impl Mason {
 
 /// Writes plain faces for every `{"stone": ...}` in the lists `shapes` of these objects. True: there was one.
 pub(crate) fn unfold_in(object: &mut Entry) -> Result<bool, Error> {
-    let shapes = object
-        .get_mut("build")
-        .and_then(|build| build.get_mut("shapes"))
-        .and_then(Value::as_array_mut);
+    let shapes = object.get_mut("build").and_then(|build| build.get_mut("shapes")).and_then(Value::as_array_mut);
     let mut changed = false;
     let mut errors = Vec::new();
     for (i, shape) in shapes.into_iter().flatten().enumerate() {
-        let Some(asked) = shape
-            .as_object()
-            .filter(|shape| shape.contains_key("stone"))
-        else {
+        let Some(asked) = shape.as_object().filter(|shape| shape.contains_key("stone")) else {
             continue;
         };
         changed = true;
         match plain(asked) {
             Ok(plain) => *shape = plain,
             Err(mut error) => {
-                let name = asked
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
+                let name = asked.get("name").and_then(Value::as_str).unwrap_or_default();
                 error.message = format!("shape {} {name}: {}", i + 1, error.message);
                 errors.push(error);
             }
@@ -336,10 +263,7 @@ fn plain(asked: &Entry) -> Result<Value, Error> {
     }
     own.entry("name").or_insert(name.into());
     let faces = stone.read(&with)?.faces;
-    own.insert(
-        "faces".into(),
-        serde_json::to_value(faces).expect("numbers"),
-    );
+    own.insert("faces".into(), serde_json::to_value(faces).expect("numbers"));
     Ok(own.into())
 }
 
@@ -347,22 +271,12 @@ fn plain(asked: &Entry) -> Result<Value, Error> {
 pub fn unfold_stones(scene: &mut Value) -> Result<bool, Error> {
     let mut changed = false;
     let mut errors = Vec::new();
-    for object in scene
-        .get_mut("objects")
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten()
-    {
-        let Some(object) = object.as_object_mut() else {
-            continue;
-        };
+    for object in scene.get_mut("objects").and_then(Value::as_array_mut).into_iter().flatten() {
+        let Some(object) = object.as_object_mut() else { continue };
         let name = crate::name_of(object).to_owned();
         match unfold_in(object) {
             Ok(did) => changed |= did,
-            Err(error) => errors.extend(crate::unfold::flat(Error {
-                message: format!("{name}: {}", error.message),
-                ..error
-            })),
+            Err(error) => errors.extend(crate::unfold::flat(Error { message: format!("{name}: {}", error.message), ..error })),
         }
     }
     Error::all(errors).map_or(Ok(changed), Err)
@@ -378,35 +292,19 @@ mod tests {
     fn every_stone_is_convex_and_fills_its_box() {
         for stone in &STONES {
             let knobs = stone.knobs();
-            assert!(
-                knobs.iter().all(|knob| knob.check().is_empty()),
-                "{}",
-                stone.name
-            );
+            assert!(knobs.iter().all(|knob| knob.check().is_empty()), "{}", stone.name);
             for ends in 0..3usize.pow(knobs.len() as u32) {
                 let mut with = BTreeMap::new();
                 for (i, knob) in knobs.iter().enumerate() {
-                    let rendom_core::Range::Numbers([low, high]) = knob.range else {
-                        unreachable!()
-                    };
+                    let rendom_core::Range::Numbers([low, high]) = knob.range else { unreachable!() };
                     let way = ends / 3usize.pow(i as u32) % 3;
-                    with.insert(
-                        knob.name.to_string(),
-                        f64::from([low, 0.5 * (low + high), high][way]),
-                    );
+                    with.insert(knob.name.to_string(), f64::from([low, 0.5 * (low + high), high][way]));
                 }
-                let shape = stone
-                    .shape(&with)
-                    .unwrap_or_else(|e| panic!("{} {with:?}: {e}", stone.name));
+                let shape = stone.shape(&with).unwrap_or_else(|e| panic!("{} {with:?}: {e}", stone.name));
                 // a slate loses its lowest corner, and the piece stretches what is left; all others fill the box
                 let loses = if stone.name == "slate" { 0.35 } else { 1e-4 };
                 for (size, middle) in shape.size().iter().zip(shape.middle()) {
-                    assert!(
-                        (size - 1.0).abs() < loses && middle.abs() < loses,
-                        "{} {with:?}: {:?}",
-                        stone.name,
-                        shape.size()
-                    );
+                    assert!((size - 1.0).abs() < loses && middle.abs() < loses, "{} {with:?}: {:?}", stone.name, shape.size());
                 }
             }
         }
@@ -419,31 +317,13 @@ mod tests {
         assert!(unfold_stones(&mut scene).unwrap());
         let shapes = scene["objects"][0]["build"]["shapes"].clone();
         let shapes: Vec<Shape> = serde_json::from_value(shapes).unwrap();
-        assert_eq!(
-            (shapes[0].name.as_str(), shapes[0].bevel),
-            ("corbel", Some(0.02))
-        );
-        assert_eq!(
-            (shapes[1].name.as_str(), shapes[1].faces.len()),
-            ("left", 6)
-        );
+        assert_eq!((shapes[0].name.as_str(), shapes[0].bevel), ("corbel", Some(0.02)));
+        assert_eq!((shapes[1].name.as_str(), shapes[1].faces.len()), ("left", 6));
         assert!(!unfold_stones(&mut scene).unwrap());
         for (wrong, code, says) in [
-            (
-                json!({"stone": "corbell"}),
-                "scene.unknown_name",
-                "nearest: corbel",
-            ),
-            (
-                json!({"stone": "corbel", "rond": 1}),
-                "scene.unknown_name",
-                "nearest: round",
-            ),
-            (
-                json!({"stone": "corbel", "round": 3}),
-                "knob.outside",
-                "allowed is 0 to 1",
-            ),
+            (json!({"stone": "corbell"}), "scene.unknown_name", "nearest: corbel"),
+            (json!({"stone": "corbel", "rond": 1}), "scene.unknown_name", "nearest: round"),
+            (json!({"stone": "corbel", "round": 3}), "knob.outside", "allowed is 0 to 1"),
             (json!({"stone": 3}), "shape.stone", "eaves: shape 1"),
         ] {
             scene["objects"][0]["build"]["shapes"] = json!([wrong]);

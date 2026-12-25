@@ -66,11 +66,7 @@ pub fn nearest_names<'a>(
         .map(|k| (edit_distance(needle, k), k))
         .collect();
     ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
-    ranked
-        .into_iter()
-        .take(max)
-        .map(|(_, s)| s.to_owned())
-        .collect()
+    ranked.into_iter().take(max).map(|(_, s)| s.to_owned()).collect()
 }
 
 fn edit_distance(a: &str, b: &str) -> usize {
@@ -126,8 +122,11 @@ pub fn scale_written(scene: &mut LayoutScene, name: &str, factor: f64) -> Result
             "give a positive scale factor such as 4/3 or 1.5",
         ));
     }
-    let grp_map: BTreeMap<&str, &LayoutGroup> =
-        scene.groups.iter().map(|g| (g.name.as_str(), g)).collect();
+    let grp_map: BTreeMap<&str, &LayoutGroup> = scene
+        .groups
+        .iter()
+        .map(|g| (g.name.as_str(), g))
+        .collect();
     let mut targets = BTreeSet::new();
     if grp_map.contains_key(name) {
         let mut stack = vec![name];
@@ -366,7 +365,6 @@ pub fn solve(layout: &LayoutScene, strikes: &Strikes) -> Result<SolvedLayout, Er
         tracks: layout.tracks.clone(),
         shots: solved_shots,
     };
-
     scene.settle();
 
     // Defer `attribute.no_size` / `scene.bad_size` for objects already flagged in
@@ -465,11 +463,8 @@ fn solve_all_shots(
                         ));
                     }
                     if screen::is_screen_entity(&intent.subject, screen_placed, group_members) {
-                        let offender = screen::first_screen_member(
-                            &intent.subject,
-                            screen_placed,
-                            group_members,
-                        );
+                        let offender =
+                            screen::first_screen_member(&intent.subject, screen_placed, group_members);
                         return Err(Error::new(
                             Failure::Refused,
                             "place.circle",
@@ -499,14 +494,9 @@ fn solve_all_shots(
                     );
                     let solved = solve_camera_intent(&intent, &subject_boxes, aspect);
                     let (cam, report) = solved.map_err(|error| {
-                        let step = if timed {
-                            format!(".{i}")
-                        } else {
-                            String::new()
-                        };
+                        let step = if timed { format!(".{i}") } else { String::new() };
                         let path = format!("{}.camera{step}", shot.name);
-                        let mut error =
-                            with_ways_out(error, &path, &intent, &subject_boxes, aspect);
+                        let mut error = with_ways_out(error, &path, &intent, &subject_boxes, aspect);
                         error.message = format!("{path}: {}", error.message);
                         error
                     })?;

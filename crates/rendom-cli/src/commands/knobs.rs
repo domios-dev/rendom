@@ -268,10 +268,7 @@ pub fn expand_set_path(scene: &Value, raw_path: &str) -> Result<Vec<String>, Err
         if reserved.contains(&left) {
             return Ok(vec![path.to_owned()]);
         }
-        let structural_look_key = matches!(
-            key,
-            "kind" | "preset" | "surface" | "values" | "lights" | "behind"
-        );
+        let structural_look_key = matches!(key, "kind" | "preset" | "surface" | "values" | "lights" | "behind");
 
         // Exact look name shorthand: `slate_wall.wet_from` -> `looks.slate_wall.values.wet_from`
         if scene
@@ -289,8 +286,8 @@ pub fn expand_set_path(scene: &Value, raw_path: &str) -> Result<Vec<String>, Err
 
         // Wildcard or comma list of looks (e.g. `slate_*.soaked`, `slate_wall,slate_roof.soaked`)
         if left.contains('*') || left.contains(',') {
-            let names =
-                expand_target_names(scene, left, true)?.unwrap_or_else(|| vec![left.to_owned()]);
+            let names = expand_target_names(scene, left, true)?
+                .unwrap_or_else(|| vec![left.to_owned()]);
             return Ok(names
                 .into_iter()
                 .map(|n| {
@@ -378,18 +375,17 @@ pub fn effective_look_values(scene: &Value, look_name: &str) -> Option<(String, 
             .as_ref()
             .map(setting_to_json)
             .unwrap_or(Value::Null);
-        let written_override = raw_values.and_then(|m| m.get(kname)).or_else(|| {
-            if preset_name.is_some()
-                && !matches!(
-                    kname,
-                    "preset" | "kind" | "values" | "surface" | "lights" | "behind"
-                )
-            {
-                raw_look.get(kname)
-            } else {
-                None
-            }
-        });
+        let written_override = raw_values
+            .and_then(|m| m.get(kname))
+            .or_else(|| {
+                if preset_name.is_some()
+                    && !matches!(kname, "preset" | "kind" | "values" | "surface" | "lights" | "behind")
+                {
+                    raw_look.get(kname)
+                } else {
+                    None
+                }
+            });
         let preset_override = if written_override.is_none() {
             exp_values.and_then(|m| m.get(kname))
         } else {
@@ -548,8 +544,7 @@ pub fn resolve_knob(scene: &Value, spec: &str) -> Result<ResolvedKnob, Error> {
     if let Some((obj_name, node_name)) = left.split_once('.')
         && let Some(obj) = find_object(scene, obj_name)
     {
-        if let Some(resolved) =
-            resolve_operator_on_object(obj, obj_name, Some(node_name), knob_name)?
+        if let Some(resolved) = resolve_operator_on_object(obj, obj_name, Some(node_name), knob_name)?
         {
             return Ok(resolved);
         }
@@ -702,14 +697,13 @@ fn resolve_operator_on_object(
     knob_name: &str,
 ) -> Result<Option<ResolvedKnob>, Error> {
     let ops = engine_operators();
-    let (nodes, path_prefix) =
-        if let Some(nodes) = obj.pointer("/build/operators").and_then(Value::as_array) {
-            (nodes, "build.operators")
-        } else if let Some(nodes) = obj.pointer("/motion/operators").and_then(Value::as_array) {
-            (nodes, "motion.operators")
-        } else {
-            return Ok(None);
-        };
+    let (nodes, path_prefix) = if let Some(nodes) = obj.pointer("/build/operators").and_then(Value::as_array) {
+        (nodes, "build.operators")
+    } else if let Some(nodes) = obj.pointer("/motion/operators").and_then(Value::as_array) {
+        (nodes, "motion.operators")
+    } else {
+        return Ok(None);
+    };
     for node in nodes {
         let Some(node_name) = node.get("name").and_then(Value::as_str) else {
             continue;
@@ -742,12 +736,7 @@ fn resolve_operator_on_object(
             }));
         }
         if want_node.is_some() {
-            return Err(find_knob_or_nearest(
-                &op.knobs,
-                knob_name,
-                &format!("{obj_name}.{node_name}"),
-            )
-            .unwrap_err());
+            return Err(find_knob_or_nearest(&op.knobs, knob_name, &format!("{obj_name}.{node_name}")).unwrap_err());
         }
     }
     Ok(None)
@@ -862,11 +851,7 @@ pub fn choose_samples(
         (Range::Words(words), Some(Setting::Word(def))) => {
             let mut samples = Vec::new();
             for word in words.iter() {
-                let role = if word == def {
-                    "DEFAULT"
-                } else {
-                    word.as_ref()
-                };
+                let role = if word == def { "DEFAULT" } else { word.as_ref() };
                 samples.push(SampleChoice {
                     role: role.to_ascii_uppercase(),
                     setting: Setting::Word(word.clone()),
@@ -987,10 +972,7 @@ pub fn choose_samples(
         _ => Err(Error::new(
             Failure::Refused,
             "knob.unsupported",
-            format!(
-                "cannot choose automatic low and high values for \"{}\"",
-                knob.name
-            ),
+            format!("cannot choose automatic low and high values for \"{}\"", knob.name),
             "pass explicit values with --values A,B,C",
         )),
     }
@@ -1047,13 +1029,7 @@ fn smart_scalar_bounds(
                 format_f32(max),
             )
         });
-        return ScalarBounds {
-            low,
-            high,
-            low_note,
-            high_note,
-            range_note,
-        };
+        return ScalarBounds { low, high, low_note, high_note, range_note };
     }
     // World heights like `floor` with huge symmetric bounds: step +-5 m around current/default.
     if min < -100.0 && max > 100.0 {
@@ -1068,13 +1044,7 @@ fn smart_scalar_bounds(
                 format_f32(max),
             )
         });
-        return ScalarBounds {
-            low,
-            high,
-            low_note,
-            high_note,
-            range_note,
-        };
+        return ScalarBounds { low, high, low_note, high_note, range_note };
     }
     // Huge positive ranges (strength, glow, flight, dense, haze, far, pool, swirl, etc.):
     if (max >= 50.0 || (def > 0.0 && max / def >= 10.0)) && unit != "kelvin" && unit != "degrees" {
@@ -1099,8 +1069,7 @@ fn smart_scalar_bounds(
         if (high - low).abs() < 1e-5 {
             high = max;
         }
-        let low_note =
-            (low > min + 1e-4).then(|| format!("0.25x {anchor_label}; min {}", format_f32(min)));
+        let low_note = (low > min + 1e-4).then(|| format!("0.25x {anchor_label}; min {}", format_f32(min)));
         let high_note = (high < max - 1e-4).then(|| {
             format!(
                 "{}x {anchor_label}; range -> {}{unit_suffix}",
@@ -1115,19 +1084,14 @@ fn smart_scalar_bounds(
                 format_f32(max),
             )
         });
-        return ScalarBounds {
-            low,
-            high,
-            low_note,
-            high_note,
-            range_note,
-        };
+        return ScalarBounds { low, high, low_note, high_note, range_note };
     }
     // Micro-relief heights/depths where max is 50x-1000x default (e.g. hew_depth, ripple_height, bevel):
     if min == 0.0 && def > 0.0 && max / def > 30.0 {
         let high = round_clean((def * 12.0).min(max));
-        let high_note = (high < max - 1e-4)
-            .then(|| format!("12x default; range -> {}{unit_suffix}", format_f32(max)));
+        let high_note = (high < max - 1e-4).then(|| {
+            format!("12x default; range -> {}{unit_suffix}", format_f32(max))
+        });
         let range_note = high_note.as_ref().map(|_| {
             format!(
                 "HIGH chosen at 12x default so fine relief does not break up (range goes to {}{unit_suffix}); pass --high or --values to try further",
@@ -1245,7 +1209,9 @@ fn smart_three_bounds(
             }),
         };
     }
-    let low = base.map(|x| (x * 0.25).clamp(min, max)).map(round_clean);
+    let low = base
+        .map(|x| (x * 0.25).clamp(min, max))
+        .map(round_clean);
     let scale_hi = if max <= 1.0 {
         (0.95 / peak).clamp(1.6, 3.5)
     } else {
@@ -1296,10 +1262,7 @@ pub fn apply_in_memory(scene: &Value, resolved: &ResolvedKnob, setting: &Setting
                 .and_then(Value::as_object_mut)
             {
                 let kname = resolved.knob.name.as_ref();
-                if !matches!(
-                    kname,
-                    "preset" | "kind" | "surface" | "values" | "lights" | "behind"
-                ) {
+                if !matches!(kname, "preset" | "kind" | "surface" | "values" | "lights" | "behind") {
                     look.remove(kname);
                 }
                 let values = look
@@ -1410,12 +1373,7 @@ pub fn format_setting(setting: &Setting, unit: &str) -> String {
     let base = match setting {
         Setting::Number(x) => format_f32(*x),
         Setting::Three([x, y, z]) => {
-            format!(
-                "[{}, {}, {}]",
-                format_f32(*x),
-                format_f32(*y),
-                format_f32(*z)
-            )
+            format!("[{}, {}, {}]", format_f32(*x), format_f32(*y), format_f32(*z))
         }
         Setting::Word(w) => return w.to_string(),
     };
@@ -1478,10 +1436,7 @@ fn parse_setting_for_knob(raw: &str, knob: &Knob) -> Result<Setting, Error> {
             Error::new(
                 Failure::Usage,
                 "cli.usage",
-                format!(
-                    "cannot parse \"{trimmed}\" as three numbers for \"{}\"",
-                    knob.name
-                ),
+                format!("cannot parse \"{trimmed}\" as three numbers for \"{}\"", knob.name),
                 "write three numbers like [0.2,0.3,0.4]",
             )
         })?;
@@ -1491,10 +1446,7 @@ fn parse_setting_for_knob(raw: &str, knob: &Knob) -> Result<Setting, Error> {
         Error::new(
             Failure::Usage,
             "cli.usage",
-            format!(
-                "cannot parse \"{trimmed}\" as a number for \"{}\"",
-                knob.name
-            ),
+            format!("cannot parse \"{trimmed}\" as a number for \"{}\"", knob.name),
             format!("give \"{}\" {}", knob.name, knob.allowed()),
         )
     })?;
@@ -1633,8 +1585,10 @@ pub fn detect_table_tints(
             | rendom_scene::Build::Points { table, .. } => table,
             _ => continue,
         };
-        let Some((_, rendom_core::attribute::Column::Vec3(colors))) =
-            table.columns.iter().find(|(k, _)| k.as_str() == "colour")
+        let Some((_, rendom_core::attribute::Column::Vec3(colors))) = table
+            .columns
+            .iter()
+            .find(|(k, _)| k.as_str() == "colour")
         else {
             continue;
         };

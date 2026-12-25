@@ -82,18 +82,16 @@ pub fn check_frame_image(
         });
     }
 
-    let (max_channel_stddev, luma_stddev, mean_brightness) = match compute_frame_stats(
-        image,
-        FrameStatsConfig::default(),
-    ) {
-        Ok(stats) => {
-            if stats.max_channel_stddev < config.min_stddev {
-                let near_black_hint = if stats.max_luma > 0.0 && stats.max_luma != stats.min_luma {
-                    "This frame has non-zero pixel contrast (max_luma > 0 and min_luma != max_luma), so it may be an intentionally near-black shot rather than an empty/blank render; compare max_luma against 0.0 or lower min_stddev if intended."
-                } else {
-                    "All pixels are identical (min_luma == max_luma), indicating a completely flat or blank render rather than a subtle near-black shot."
-                };
-                findings.push(CheckFinding {
+    let (max_channel_stddev, luma_stddev, mean_brightness) =
+        match compute_frame_stats(image, FrameStatsConfig::default()) {
+            Ok(stats) => {
+                if stats.max_channel_stddev < config.min_stddev {
+                    let near_black_hint = if stats.max_luma > 0.0 && stats.max_luma != stats.min_luma {
+                        "This frame has non-zero pixel contrast (max_luma > 0 and min_luma != max_luma), so it may be an intentionally near-black shot rather than an empty/blank render; compare max_luma against 0.0 or lower min_stddev if intended."
+                    } else {
+                        "All pixels are identical (min_luma == max_luma), indicating a completely flat or blank render rather than a subtle near-black shot."
+                    };
+                    findings.push(CheckFinding {
                         check: "frame_integrity".to_string(),
                         code: "check.frame_single_color".to_string(),
                         frame_index,
@@ -110,15 +108,15 @@ pub fn check_frame_image(
                         measured: Some(stats.max_channel_stddev),
                         limit: Some(config.min_stddev),
                     });
+                }
+                (
+                    Some(stats.max_channel_stddev),
+                    Some(stats.luma_stddev),
+                    Some(stats.mean_brightness),
+                )
             }
-            (
-                Some(stats.max_channel_stddev),
-                Some(stats.luma_stddev),
-                Some(stats.mean_brightness),
-            )
-        }
-        Err(_) => (None, None, None),
-    };
+            Err(_) => (None, None, None),
+        };
 
     let verdict = if findings.is_empty() {
         Verdict::Pass
@@ -147,7 +145,10 @@ pub fn check_frame_image(
 }
 
 /// Checks all layers of an in-memory [`Frame`] for wrong size, NaN/Inf in ANY layer, and single-colour beauty.
-pub fn check_frame(frame: &Frame, config: IntegrityConfig) -> CheckResult<FrameIntegrityMetrics> {
+pub fn check_frame(
+    frame: &Frame,
+    config: IntegrityConfig,
+) -> CheckResult<FrameIntegrityMetrics> {
     let frame_index = Some(frame.metadata().frame_index);
     let tick = frame.metadata().tick;
 
@@ -174,9 +175,7 @@ pub fn check_frame(frame: &Frame, config: IntegrityConfig) -> CheckResult<FrameI
                 frame_index,
                 tick,
                 message: "frame contains zero layers".to_string(),
-                next_step:
-                    "Attach at least one layer (such as Layer::color) before checking the frame."
-                        .to_string(),
+                next_step: "Attach at least one layer (such as Layer::color) before checking the frame.".to_string(),
                 measured: Some(0.0),
                 limit: Some(1.0),
             }],
@@ -237,11 +236,7 @@ pub fn check_frame(frame: &Frame, config: IntegrityConfig) -> CheckResult<FrameI
     if total_nan > res.metrics.nan_count || total_inf > res.metrics.inf_count {
         res.metrics.nan_count = total_nan;
         res.metrics.inf_count = total_inf;
-        if !res
-            .findings
-            .iter()
-            .any(|f| f.code == "check.frame_nan_or_inf")
-        {
+        if !res.findings.iter().any(|f| f.code == "check.frame_nan_or_inf") {
             res.findings.push(CheckFinding {
                 check: "frame_integrity".to_string(),
                 code: "check.frame_nan_or_inf".to_string(),
@@ -327,8 +322,7 @@ pub fn check_frame_file(
                 frame_index,
                 tick,
                 message: format!("frame file '{}' is empty (0 bytes)", path.display()),
-                next_step: "Delete the 0-byte file and re-render through atomic output."
-                    .to_string(),
+                next_step: "Delete the 0-byte file and re-render through atomic output.".to_string(),
                 measured: Some(0.0),
                 limit: Some(1.0),
             }],
@@ -347,24 +341,12 @@ pub fn check_frame_file(
                 }
                 check_frame(&frame, config)
             }
-            Err(err) => unreadable_result(
-                path_str.clone(),
-                file_bytes,
-                frame_index,
-                tick,
-                &err.message,
-            ),
+            Err(err) => unreadable_result(path_str.clone(), file_bytes, frame_index, tick, &err.message),
         }
     } else {
         match read_png(path) {
             Ok(img) => check_frame_image(&img, frame_index, tick, config),
-            Err(err) => unreadable_result(
-                path_str.clone(),
-                file_bytes,
-                frame_index,
-                tick,
-                &err.message,
-            ),
+            Err(err) => unreadable_result(path_str.clone(), file_bytes, frame_index, tick, &err.message),
         }
     };
 

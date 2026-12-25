@@ -7,10 +7,7 @@
 //! and speeds it has forgotten the forces between the stones, and the whole pile shivers.
 
 use crate::grid::Grid;
-use crate::mortar::{
-    Bond, Joint, Mass, Pair, Prop, WITH_THE_WORST, as_one, balance, bonds, broken, harder, parts,
-    pressed, strain,
-};
+use crate::mortar::{WITH_THE_WORST, Bond, Joint, Mass, Pair, Prop, pressed, as_one, balance, bonds, broken, harder, parts, strain};
 use crate::plan::{Obstacle, Plan, Start};
 use crate::{LONGEST, STEP, STRETCH};
 use rapier3d::geometry::{ContactData, ContactManifoldData};
@@ -22,8 +19,7 @@ use rapier3d::parry::query::{
 };
 use rapier3d::parry::shape::{PackedFeatureId, Shape as Solid};
 use rapier3d::prelude::{
-    Collider, ColliderBuilder, ColliderHandle, NarrowPhase, PhysicsWorld, Pose, RigidBodyBuilder,
-    RigidBodyHandle, RigidBodyType, Rotation, Vector,
+    Collider, ColliderBuilder, ColliderHandle, NarrowPhase, PhysicsWorld, Pose, RigidBodyBuilder, RigidBodyHandle, RigidBodyType, Rotation, Vector,
 };
 use rapier3d::rayon::prelude::*;
 use rendom_core::math::{Turn, Vec3};
@@ -120,9 +116,7 @@ impl State {
             still: vec![0; place.len()],
             place,
             turn,
-            how: starts
-                .map(|s| if s.size[0] > 0.0 { AWAKE } else { GONE })
-                .collect(),
+            how: starts.map(|s| if s.size[0] > 0.0 { AWAKE } else { GONE }).collect(),
         }
     }
 
@@ -142,10 +136,7 @@ impl State {
             turn: table.turns("turn")?.to_vec(),
             how: table.u32s("how")?.to_vec(),
             still: table.u32s("still")?.to_vec(),
-            shown: (
-                table.vec3s("shown_place")?.to_vec(),
-                table.turns("shown_turn")?.to_vec(),
-            ),
+            shown: (table.vec3s("shown_place")?.to_vec(), table.turns("shown_turn")?.to_vec()),
         })
     }
 
@@ -159,67 +150,40 @@ impl State {
     /// beginning.
     pub fn note_still(&mut self, before: &(Vec<Vec3>, Vec<Turn>), world: &World) {
         for (row, still) in self.still.iter_mut().enumerate() {
-            let way = way(
-                self.shown.0[row],
-                self.shown.1[row],
-                before.0[row],
-                before.1[row],
-                world.stones[row].reach,
-            );
+            let way = way(self.shown.0[row], self.shown.1[row], before.0[row], before.1[row], world.stones[row].reach);
             *still = u32::from(way < STILL);
         }
     }
 
     /// Pieces that have not come to rest.
     pub fn moving(&self) -> usize {
-        self.how
-            .iter()
-            .zip(&self.still)
-            .filter(|(how, still)| **how == AWAKE && **still == 0)
-            .count()
+        self.how.iter().zip(&self.still).filter(|(how, still)| **how == AWAKE && **still == 0).count()
     }
 
     /// Pieces that fell out of the scene.
     pub fn lost(&self, plan: &Plan) -> usize {
         let rows = self.how.iter().zip(&plan.starts);
-        rows.filter(|(how, start)| **how == GONE && start.size[0] > 0.0)
-            .count()
+        rows.filter(|(how, start)| **how == GONE && start.size[0] > 0.0).count()
     }
 }
 
 /// How far the farthest corner of a piece is moved between two places and turns, at most.
 fn way(place: Vec3, turn: Turn, other: Vec3, other_turn: Turn, reach: f32) -> f32 {
-    let way = (0..3)
-        .map(|i| (place[i] - other[i]).powi(2))
-        .sum::<f32>()
-        .sqrt();
-    let along = (0..4)
-        .map(|i| turn[i] * other_turn[i])
-        .sum::<f32>()
-        .abs()
-        .min(1.0);
+    let way = (0..3).map(|i| (place[i] - other[i]).powi(2)).sum::<f32>().sqrt();
+    let along = (0..4).map(|i| turn[i] * other_turn[i]).sum::<f32>().abs().min(1.0);
     // the sine of half the angle between the two
     way + 2.0 * (1.0 - along * along).max(0.0).sqrt() * reach
 }
 
 fn slip(a: &Pose, b: &Pose, reach: f32) -> f32 {
-    way(
-        a.translation.to_array(),
-        a.rotation.to_array(),
-        b.translation.to_array(),
-        b.rotation.to_array(),
-        reach,
-    )
+    way(a.translation.to_array(), a.rotation.to_array(), b.translation.to_array(), b.rotation.to_array(), reach)
 }
 
 fn v(a: Vec3) -> Vector {
     Vector::new(a[0], a[1], a[2])
 }
 pub(crate) fn pose(place: Vec3, turn: Turn) -> Pose {
-    Pose::from_parts(
-        v(place),
-        Rotation::from_xyzw(turn[0], turn[1], turn[2], turn[3]).normalize(),
-    )
+    Pose::from_parts(v(place), Rotation::from_xyzw(turn[0], turn[1], turn[2], turn[3]).normalize())
 }
 
 /// The corners of a convex body, stretched onto a box of this size around `middle`.
@@ -247,8 +211,7 @@ fn collider(shape: Option<&Shape>, size: Vec3, middle: Vec3) -> Result<ColliderB
                 )
             })?
         }
-        None => ColliderBuilder::cuboid(0.5 * size[0], 0.5 * size[1], 0.5 * size[2])
-            .translation(v(middle)),
+        None => ColliderBuilder::cuboid(0.5 * size[0], 0.5 * size[1], 0.5 * size[2]).translation(v(middle)),
     })
 }
 
@@ -365,10 +328,7 @@ impl World {
         // the slots of our contacts are kept from step to step; see `Ground::meet`
         set.contact_clustering = false;
         let dressed = |builder: ColliderBuilder| {
-            builder
-                .friction(plan.fall.grip)
-                .restitution(plan.fall.bounce)
-                .density(DENSITY)
+            builder.friction(plan.fall.grip).restitution(plan.fall.bounce).density(DENSITY)
         };
         let mut floor = f32::INFINITY;
         if let (Some(grid), Some([low, high])) = (grid, plan.field) {
@@ -380,13 +340,7 @@ impl World {
             physics.insert_collider(dressed(builder), None);
             floor = low[2];
         }
-        for Obstacle {
-            middle,
-            turn,
-            size,
-            shape,
-        } in &plan.obstacles
-        {
+        for Obstacle { middle, turn, size, shape } in &plan.obstacles {
             let builder = collider(shape.as_ref(), *size, [0.0; 3])?.position(pose(*middle, *turn));
             floor = floor.min(middle[2] - size.iter().map(|x| x * x).sum::<f32>().sqrt());
             physics.insert_collider(dressed(builder), None);
@@ -394,41 +348,19 @@ impl World {
         if floor == f32::INFINITY {
             floor = plan.bounds()[0][2];
         }
-        let mut world = Self {
-            physics,
-            stones: Vec::new(),
-            lumps: Vec::new(),
-            floor: floor - LOST,
-            steps: 0,
-            quiet: 0,
-        };
+        let mut world = Self { physics, stones: Vec::new(), lumps: Vec::new(), floor: floor - LOST, steps: 0, quiet: 0 };
         let mut solids: Vec<Option<ColliderBuilder>> = Vec::with_capacity(plan.starts.len());
-        for Start {
-            size,
-            middle,
-            shape,
-            ..
-        } in &plan.starts
-        {
+        for Start { size, middle, shape, .. } in &plan.starts {
             let shape = shape.checked_sub(1).map(|n| &plan.shapes[n as usize]);
             let there = size[0] > 0.0;
-            solids.push(
-                there
-                    .then(|| collider(shape, *size, *middle))
-                    .transpose()?
-                    .map(dressed),
-            );
+            solids.push(there.then(|| collider(shape, *size, *middle)).transpose()?.map(dressed));
             world.stones.push(Stone {
                 solid: None,
                 lump: usize::MAX,
                 slot: 0,
                 own: Pose::IDENTITY,
                 // the corners of a shape have it in them
-                seat: if shape.is_some() {
-                    Vector::ZERO
-                } else {
-                    v(*middle)
-                },
+                seat: if shape.is_some() { Vector::ZERO } else { v(*middle) },
                 grain: 0,
                 reach: 0.5 * size.iter().map(|x| x * x).sum::<f32>().sqrt(),
             });
@@ -436,30 +368,14 @@ impl World {
         let shapes: Vec<_> = solids
             .iter()
             .zip(&plan.starts)
-            .map(|(solid, start)| {
-                Some((
-                    solid.as_ref()?.shape.clone(),
-                    pose(start.place, start.turn) * solid.as_ref()?.position,
-                ))
-            })
+            .map(|(solid, start)| Some((solid.as_ref()?.shape.clone(), pose(start.place, start.turn) * solid.as_ref()?.position)))
             .collect();
         let grains = plan.grains();
-        world
-            .stones
-            .iter_mut()
-            .zip(&grains)
-            .for_each(|(stone, grain)| stone.grain = grain[0]);
+        world.stones.iter_mut().zip(&grains).for_each(|(stone, grain)| stone.grain = grain[0]);
         let bonds = bonds(plan, &shapes, &grains);
-        let (of, count) = parts(
-            plan.starts.len(),
-            bonds.iter().map(|bond| bond.stones.map(|n| n as usize)),
-        );
+        let (of, count) = parts(plan.starts.len(), bonds.iter().map(|bond| bond.stones.map(|n| n as usize)));
         let mut lumps: Vec<(Vec<u32>, Vec<Bond>)> = vec![Default::default(); count];
-        for (row, lump) in of
-            .iter()
-            .enumerate()
-            .filter(|(row, _)| solids[*row].is_some())
-        {
+        for (row, lump) in of.iter().enumerate().filter(|(row, _)| solids[*row].is_some()) {
             lumps[*lump].0.push(row as u32);
         }
         for bond in bonds {
@@ -473,59 +389,35 @@ impl World {
     }
 
     /// Puts a new lump into the engine.
-    fn lump(
-        &mut self,
-        plan: &Plan,
-        rows: Vec<u32>,
-        bonds: Vec<Bond>,
-        solids: &mut [Option<ColliderBuilder>],
-    ) {
+    fn lump(&mut self, plan: &Plan, rows: Vec<u32>, bonds: Vec<Bond>, solids: &mut [Option<ColliderBuilder>]) {
         let start = |row: u32| &plan.starts[row as usize];
         let first = start(rows[0]);
         let at = match rows.len() {
             1 => pose(first.place, first.turn),
             count => {
-                let middle =
-                    rows.iter().map(|row| v(start(*row).place)).sum::<Vector>() / count as f32;
+                let middle = rows.iter().map(|row| v(start(*row).place)).sum::<Vector>() / count as f32;
                 Pose::from_translation(middle)
             }
         };
-        let body = RigidBodyBuilder::dynamic()
-            .pose(at)
-            .linvel(v(first.speed))
-            .angvel(v(first.spin))
-            .angular_damping(0.15);
+        let body = RigidBodyBuilder::dynamic().pose(at).linvel(v(first.speed)).angvel(v(first.spin)).angular_damping(0.15);
         let body = self.physics.insert_body(body);
         for (slot, row) in rows.iter().enumerate() {
-            let own = if rows.len() == 1 {
-                Pose::IDENTITY
-            } else {
-                at.inv_mul(&pose(start(*row).place, start(*row).turn))
-            };
-            let builder = solids[*row as usize]
-                .take()
-                .expect("each stone is put in once");
-            let builder =
-                builder.position(own * Pose::from_translation(self.stones[*row as usize].seat));
+            let own = if rows.len() == 1 { Pose::IDENTITY } else { at.inv_mul(&pose(start(*row).place, start(*row).turn)) };
+            let builder = solids[*row as usize].take().expect("each stone is put in once");
+            let builder = builder.position(own * Pose::from_translation(self.stones[*row as usize].seat));
             let builder = builder.user_data(u128::from(*row) + 1);
             let solid = self.physics.insert_collider(builder, Some(body));
             let stone = &mut self.stones[*row as usize];
-            (stone.solid, stone.lump, stone.slot, stone.own) =
-                (Some(solid), self.lumps.len(), slot, own);
+            (stone.solid, stone.lump, stone.slot, stone.own) = (Some(solid), self.lumps.len(), slot, own);
         }
         if rows.len() > 1 {
-            self.physics.bodies[body]
-                .recompute_mass_properties_from_colliders(&self.physics.colliders);
+            self.physics.bodies[body].recompute_mass_properties_from_colliders(&self.physics.colliders);
             // stones that hold together move together, nearly: the lump takes the middle of their speeds
             let masses = self.masses(&at, &rows);
             let all: f32 = masses.iter().map(|m| m.mass).sum();
             let middle = masses.iter().map(|m| m.middle * m.mass).sum::<Vector>() / all;
             let share = |value: &dyn Fn(&Start, &Mass) -> Vector| {
-                rows.iter()
-                    .zip(&masses)
-                    .map(|(row, m)| value(start(*row), m) * m.mass)
-                    .sum::<Vector>()
-                    / all
+                rows.iter().zip(&masses).map(|(row, m)| value(start(*row), m) * m.mass).sum::<Vector>() / all
             };
             let spin = share(&|start, _| v(start.spin));
             let speed = share(&|start, m| v(start.speed) + v(start.spin).cross(middle - m.middle));
@@ -533,19 +425,7 @@ impl World {
             body.set_linvel(speed, true);
             body.set_angvel(spin, true);
         }
-        let mut lump = Lump {
-            body,
-            stones: rows,
-            bonds,
-            reach: 0.0,
-            ways: Vec::new(),
-            felt: Vec::new(),
-            rests: [Vector::ZERO; 2],
-            last: Pose::IDENTITY,
-            lies: Pose::IDENTITY,
-            calm: 0,
-            sleeps: false,
-        };
+        let mut lump = Lump { body, stones: rows, bonds, reach: 0.0, ways: Vec::new(), felt: Vec::new(), rests: [Vector::ZERO; 2], last: Pose::IDENTITY, lies: Pose::IDENTITY, calm: 0, sleeps: false };
         lump.reach = self.reach(&lump);
         self.lumps.push(lump);
     }
@@ -583,33 +463,17 @@ impl World {
         if plan.blow.is_empty() {
             return;
         }
-        let mut look: Vec<usize> = (0..self.lumps.len())
-            .filter(|n| !self.lumps[*n].bonds.is_empty())
-            .collect();
+        let mut look: Vec<usize> = (0..self.lumps.len()).filter(|n| !self.lumps[*n].bonds.is_empty()).collect();
         for _ in 0..BLOWN.0 {
             let old = self.lumps.len();
             let torn: Vec<(usize, Vec<bool>, Vec<Pair>)> = look
                 .par_iter()
                 .map(|n| {
                     let lump = &self.lumps[*n];
-                    let masses =
-                        self.masses(self.physics.bodies[lump.body].position(), &lump.stones);
-                    let push = |(row, m): (&u32, &Mass)| {
-                        plan.blow[*row as usize]
-                            .map(Vector::from)
-                            .map(|x| x * harder(plan.fall.mortar) / BLOW)
-                            .into_iter()
-                            .zip([m.mass, m.inertia])
-                            .map(|(x, m)| x * m)
-                            .collect::<Vec<_>>()
-                    };
-                    let mut loads: Vec<Pair> = lump
-                        .stones
-                        .iter()
-                        .zip(&masses)
-                        .map(push)
-                        .map(|x| [x[0], x[1]])
-                        .collect();
+                    let masses = self.masses(self.physics.bodies[lump.body].position(), &lump.stones);
+                    let push = |(row, m): (&u32, &Mass)| plan.blow[*row as usize].map(Vector::from).map(|x| x * harder(plan.fall.mortar) / BLOW)
+                        .into_iter().zip([m.mass, m.inertia]).map(|(x, m)| x * m).collect::<Vec<_>>();
+                    let mut loads: Vec<Pair> = lump.stones.iter().zip(&masses).map(push).map(|x| [x[0], x[1]]).collect();
                     let joints = self.joints(lump);
                     balance(&masses, &mut loads, Vector::ZERO);
                     let mut ways = lump.ways.clone();
@@ -658,52 +522,30 @@ impl World {
     /// of its own. `before` and the push each stone has got since then say how the parts go on; without them they go
     /// on as the lump does.
     fn tear(&mut self, n: usize, gone: &[bool], pushed: Option<(&Before, &[f32])>) {
-        let mut lump = std::mem::replace(
-            &mut self.lumps[n],
-            Lump {
-                body: RigidBodyHandle::invalid(),
-                stones: Vec::new(),
-                bonds: Vec::new(),
-                reach: 0.0,
-                ways: Vec::new(),
-                felt: Vec::new(),
-                rests: [Vector::ZERO; 2],
-                last: Pose::IDENTITY,
-                lies: Pose::IDENTITY,
-                calm: 0,
-                sleeps: false,
-            },
-        );
+        let mut lump = std::mem::replace(&mut self.lumps[n], Lump {
+            body: RigidBodyHandle::invalid(),
+            stones: Vec::new(),
+            bonds: Vec::new(),
+            reach: 0.0,
+            ways: Vec::new(),
+            felt: Vec::new(),
+            rests: [Vector::ZERO; 2],
+            last: Pose::IDENTITY,
+            lies: Pose::IDENTITY,
+            calm: 0,
+            sleeps: false,
+        });
         let mut kept = gone.iter().map(|gone| !gone);
-        lump.bonds
-            .retain(|_| kept.next().expect("a word for each bond"));
+        lump.bonds.retain(|_| kept.next().expect("a word for each bond"));
         let slot = |row: u32| self.stones[row as usize].slot;
-        let (of, count) = parts(
-            lump.stones.len(),
-            lump.bonds.iter().map(|bond| bond.stones.map(slot)),
-        );
+        let (of, count) = parts(lump.stones.len(), lump.bonds.iter().map(|bond| bond.stones.map(slot)));
         if count == 1 {
             self.lumps[n] = lump;
             return;
         }
-        let (ways, felt) = (
-            std::mem::take(&mut lump.ways),
-            std::mem::take(&mut lump.felt),
-        );
+        let (ways, felt) = (std::mem::take(&mut lump.ways), std::mem::take(&mut lump.felt));
         let mut pieces: Vec<Lump> = (0..count)
-            .map(|_| Lump {
-                body: lump.body,
-                stones: Vec::new(),
-                bonds: Vec::new(),
-                reach: 0.0,
-                ways: Vec::new(),
-                felt: Vec::new(),
-                rests: [Vector::ZERO; 2],
-                last: Pose::IDENTITY,
-                lies: Pose::IDENTITY,
-                calm: 0,
-                sleeps: false,
-            })
+            .map(|_| Lump { body: lump.body, stones: Vec::new(), bonds: Vec::new(), reach: 0.0, ways: Vec::new(), felt: Vec::new(), rests: [Vector::ZERO; 2], last: Pose::IDENTITY, lies: Pose::IDENTITY, calm: 0, sleeps: false })
             .collect();
         for bond in lump.bonds {
             pieces[of[slot(bond.stones[0])]].bonds.push(bond);
@@ -717,18 +559,10 @@ impl World {
                 pieces[*part].felt.push(*felt);
             }
         }
-        let largest = (0..count)
-            .rev()
-            .max_by_key(|n| pieces[*n].stones.len())
-            .expect("there is one");
+        let largest = (0..count).rev().max_by_key(|n| pieces[*n].stones.len()).expect("there is one");
         let body = &self.physics.bodies[lump.body];
         let (at, spin) = (*body.position(), body.angvel());
-        let now = Before {
-            middle: at * body.local_center_of_mass(),
-            speed: body.linvel(),
-            spin,
-            asleep: false,
-        };
+        let now = Before { middle: at * body.local_center_of_mass(), speed: body.linvel(), spin, asleep: false };
         for (part, mut piece) in pieces.into_iter().enumerate() {
             let masses = self.masses(&at, &piece.stones);
             let all: f32 = masses.iter().map(|m| m.mass).sum();
@@ -737,13 +571,8 @@ impl World {
             // that would have stopped it is broken.
             let (mut speed, mut spin) = (now.at(middle), now.spin);
             if let Some((before, push)) = pushed {
-                let free = before.at(middle)
-                    + self.physics.gravity * self.physics.integration_parameters.dt;
-                let got: f32 = piece
-                    .stones
-                    .iter()
-                    .map(|row| push[self.stones[*row as usize].slot])
-                    .sum();
+                let free = before.at(middle) + self.physics.gravity * self.physics.integration_parameters.dt;
+                let got: f32 = piece.stones.iter().map(|row| push[self.stones[*row as usize].slot]).sum();
                 let stopped = (got / (all * (speed - free).length()).max(1e-6)).min(1.0);
                 speed = free + (speed - free) * stopped;
                 spin = before.spin + (spin - before.spin) * stopped;
@@ -751,28 +580,14 @@ impl World {
             let index = if part == largest { n } else { self.lumps.len() };
             if part != largest {
                 let first = &self.stones[piece.stones[0] as usize];
-                let turned = if piece.stones.len() == 1 {
-                    at * first.own
-                } else {
-                    Pose::from_translation(middle)
-                };
-                let builder = RigidBodyBuilder::dynamic()
-                    .pose(turned)
-                    .angular_damping(0.15);
+                let turned = if piece.stones.len() == 1 { at * first.own } else { Pose::from_translation(middle) };
+                let builder = RigidBodyBuilder::dynamic().pose(turned).angular_damping(0.15);
                 piece.body = self.physics.insert_body(builder);
                 for row in &piece.stones {
                     let stone = &mut self.stones[*row as usize];
                     let solid = stone.solid.expect("a stone of a lump is there");
-                    stone.own = if piece.stones.len() == 1 {
-                        Pose::IDENTITY
-                    } else {
-                        turned.inv_mul(&(at * stone.own))
-                    };
-                    self.physics.colliders.set_parent(
-                        solid,
-                        Some(piece.body),
-                        &mut self.physics.bodies,
-                    );
+                    stone.own = if piece.stones.len() == 1 { Pose::IDENTITY } else { turned.inv_mul(&(at * stone.own)) };
+                    self.physics.colliders.set_parent(solid, Some(piece.body), &mut self.physics.bodies);
                     let seat = stone.own * Pose::from_translation(stone.seat);
                     self.physics.colliders[solid].set_position_wrt_parent(seat);
                 }
@@ -799,8 +614,7 @@ impl World {
     fn masses(&self, at: &Pose, rows: &[u32]) -> Vec<Mass> {
         let of = |row: &u32| {
             let stone = &self.stones[*row as usize];
-            let own = self.physics.colliders[stone.solid.expect("a stone of a lump is there")]
-                .mass_properties();
+            let own = self.physics.colliders[stone.solid.expect("a stone of a lump is there")].mass_properties();
             let inertia = own.principal_inertia();
             Mass {
                 middle: *at * (stone.own * Pose::from_translation(stone.seat) * own.local_com),
@@ -832,19 +646,12 @@ impl World {
     /// the slowest. The result does not depend on their number.
     pub fn threads() -> Result<rapier3d::rayon::ThreadPool, Error> {
         let half = std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2));
-        rapier3d::rayon::ThreadPoolBuilder::new()
-            .num_threads(half)
-            .build()
-            .map_err(|error| {
-                let text = format!("no threads for the physics: {error}");
-                Error::new(
-                    Failure::Engine,
-                    "bake.threads",
-                    text,
-                    "run the command again",
-                )
-            })
+        rapier3d::rayon::ThreadPoolBuilder::new().num_threads(half).build().map_err(|error| {
+            let text = format!("no threads for the physics: {error}");
+            Error::new(Failure::Engine, "bake.threads", text, "run the command again")
+        })
     }
+
 
     /// How each lump moves.
     fn moving(&self) -> Vec<Before> {
@@ -855,12 +662,7 @@ impl World {
                 spin: body.angvel(),
                 asleep: body.is_sleeping() || lump.sleeps,
             },
-            _ => Before {
-                middle: Vector::ZERO,
-                speed: Vector::ZERO,
-                spin: Vector::ZERO,
-                asleep: true,
-            },
+            _ => Before { middle: Vector::ZERO, speed: Vector::ZERO, spin: Vector::ZERO, asleep: true },
         };
         self.lumps.iter().map(of).collect()
     }
@@ -879,11 +681,7 @@ impl World {
                 true => Got::default(),
                 false => {
                     let count = lump.stones.len();
-                    Got {
-                        hits: vec![[Vector::ZERO; 2]; count],
-                        pushes: vec![0.0; count],
-                        ..Got::default()
-                    }
+                    Got { hits: vec![[Vector::ZERO; 2]; count], pushes: vec![0.0; count], ..Got::default() }
                 }
             })
             .collect();
@@ -892,68 +690,39 @@ impl World {
         let mut pushers: Vec<Option<f32>> = vec![None; self.lumps.len()];
         for pair in self.physics.contact_pairs() {
             let Some(met) = pair.rigid() else { continue };
-            let solids =
-                [pair.collider1, pair.collider2].map(|solid| &self.physics.colliders[solid]);
+            let solids = [pair.collider1, pair.collider2].map(|solid| &self.physics.colliders[solid]);
             let rows = solids.map(|solid| (solid.user_data as u32).checked_sub(1));
             let speed = |side: usize, place| {
-                rows[side].map_or(Vector::ZERO, |row| {
-                    before[self.stones[row as usize].lump].at(place)
-                })
+                rows[side].map_or(Vector::ZERO, |row| before[self.stones[row as usize].lump].at(place))
             };
             let lumps = rows.map(|row| row.map(|row| self.stones[row as usize].lump));
             for side in [0, 1] {
-                let Some(sleeper) = lumps[side].filter(|n| self.lumps[*n].sleeps) else {
-                    continue;
-                };
+                let Some(sleeper) = lumps[side].filter(|n| self.lumps[*n].sleeps) else { continue };
                 let points = met.manifolds.iter().flat_map(|m| &m.points);
                 let mut touching = points.filter(|p| p.dist < TOUCHES || p.data.impulse > 0.0);
-                if touching
-                    .any(|p| speed(1 - side, *solids[0].position() * p.local_p1).length() > WAKES)
-                {
+                if touching.any(|p| speed(1 - side, *solids[0].position() * p.local_p1).length() > WAKES) {
                     woken.insert(sleeper);
                 }
             }
             if weigh && bonded {
-                let touching = |m: &&ContactManifold<ContactManifoldData, ContactData>| {
-                    m.points.iter().any(|p| p.dist < TOUCHES)
-                };
+                let touching = |m: &&ContactManifold<ContactManifoldData, ContactData>| m.points.iter().any(|p| p.dist < TOUCHES);
                 for manifold in met.manifolds.iter().filter(touching) {
-                    let near: Vec<Vector> = manifold
-                        .points
-                        .iter()
-                        .filter(|p| p.dist < TOUCHES)
-                        .map(|p| p.local_p1)
-                        .collect();
-                    let spot =
-                        *solids[0].position() * (near.iter().sum::<Vector>() / near.len() as f32);
+                    let near: Vec<Vector> = manifold.points.iter().filter(|p| p.dist < TOUCHES).map(|p| p.local_p1).collect();
+                    let spot = *solids[0].position() * (near.iter().sum::<Vector>() / near.len() as f32);
                     for (side, way) in [(0, -1.0), (1, 1.0)] {
-                        let Some(stone) = rows[side].map(|row| &self.stones[row as usize]) else {
-                            continue;
-                        };
+                        let Some(stone) = rows[side].map(|row| &self.stones[row as usize]) else { continue };
                         let edge = 2.0 * stone.reach / 3.0_f32.sqrt();
                         let normal = manifold.data.normal * way;
-                        got[stone.lump].props.push(Prop {
-                            stone: stone.slot,
-                            spot,
-                            normal,
-                            area: 0.3 * edge * edge,
-                        });
+                        got[stone.lump].props.push(Prop { stone: stone.slot, spot, normal, area: 0.3 * edge * edge });
                     }
                 }
             }
-            if met
-                .manifolds
-                .iter()
-                .all(|m| m.points.iter().all(|p| p.data.impulse <= 0.0))
-            {
+            if met.manifolds.iter().all(|m| m.points.iter().all(|p| p.data.impulse <= 0.0)) {
                 continue;
             }
             let (mut push, mut meets, mut spot) = (0.0_f32, 0.0_f32, Vector::ZERO);
             let points = || {
-                let all = met
-                    .manifolds
-                    .iter()
-                    .flat_map(|m| m.points.iter().map(move |point| (m.data.normal, point)));
+                let all = met.manifolds.iter().flat_map(|m| m.points.iter().map(move |point| (m.data.normal, point)));
                 all.filter(|(_, point)| point.data.impulse > 0.0)
             };
             let place = |local: Vector| *solids[0].position() * local;
@@ -970,9 +739,7 @@ impl World {
                 }
             }
             for (side, way) in [(0, -1.0), (1, 1.0)].into_iter().filter(|_| bonded) {
-                let Some(stone) = rows[side].map(|row| &self.stones[row as usize]) else {
-                    continue;
-                };
+                let Some(stone) = rows[side].map(|row| &self.stones[row as usize]) else { continue };
                 let got = &mut got[stone.lump];
                 if got.pushes.is_empty() {
                     continue;
@@ -999,20 +766,10 @@ impl World {
             }
             let place = spot / push;
             let fast = |side: usize| speed(side, place).length();
-            let Some(stone) = (if rows[1].is_some() && (rows[0].is_none() || fast(1) > fast(0)) {
-                rows[1]
-            } else {
-                rows[0]
-            }) else {
+            let Some(stone) = (if rows[1].is_some() && (rows[0].is_none() || fast(1) > fast(0)) { rows[1] } else { rows[0] }) else {
                 continue;
             };
-            let hit = Hit {
-                stone,
-                ago,
-                place: place.to_array(),
-                strength: push,
-                speed: meets,
-            };
+            let hit = Hit { stone, ago, place: place.to_array(), strength: push, speed: meets };
             let known = hits.entry(stone).or_insert(hit);
             if hit.strength > known.strength {
                 *known = hit;
@@ -1022,14 +779,9 @@ impl World {
             if pusher.is_some() {
                 touched.insert(n);
             }
-            let Some(pusher) = pusher.filter(|_| !self.lumps[n].sleeps) else {
-                continue;
-            };
+            let Some(pusher) = pusher.filter(|_| !self.lumps[n].sleeps) else { continue };
             let reach = self.lumps[n].reach;
-            let most = before[n].speed.length()
-                + before[n].spin.length() * reach
-                + 2.0 * pusher
-                + FROM_NOTHING;
+            let most = before[n].speed.length() + before[n].spin.length() * reach + 2.0 * pusher + FROM_NOTHING;
             let body = &mut self.physics.bodies[self.lumps[n].body];
             let (speed, spin) = (body.linvel(), body.angvel());
             let now = speed.length() + spin.length() * reach;
@@ -1051,17 +803,9 @@ impl World {
     /// Breaks what the hits of a step were too much for.
     fn crack(&mut self, before: &[Before], got: Vec<Got>, weigh: bool) {
         let dt = self.physics.integration_parameters.dt;
-        for (lump, got) in self
-            .lumps
-            .iter_mut()
-            .zip(&got)
-            .filter(|(_, got)| !got.pushes.is_empty())
-        {
+        for (lump, got) in self.lumps.iter_mut().zip(&got).filter(|(_, got)| !got.pushes.is_empty()) {
             let middle = self.physics.bodies[lump.body].center_of_mass();
-            let weight = [
-                got.weight[0] / dt,
-                (got.weight[1] - middle.cross(got.weight[0])) / dt,
-            ];
+            let weight = [got.weight[0] / dt, (got.weight[1] - middle.cross(got.weight[0])) / dt];
             lump.rests = [0, 1].map(|k| lump.rests[k] + (weight[k] - lump.rests[k]) * SETTLES);
             lump.felt.resize(got.hits.len(), [Vector::ZERO; 2]);
             for (mean, new) in lump.felt.iter_mut().zip(&got.hits) {
@@ -1071,22 +815,12 @@ impl World {
         let look: Vec<usize> = (0..self.lumps.len())
             .filter(|n| {
                 let lump = &self.lumps[*n];
-                let weakest = lump
-                    .bonds
-                    .iter()
-                    .map(|bond| bond.pull * bond.area)
-                    .fold(f32::INFINITY, f32::min);
+                let weakest = lump.bonds.iter().map(|bond| bond.pull * bond.area).fold(f32::INFINITY, f32::min);
                 let whirl = DENSITY * (before[*n].spin.length() * lump.reach).powi(2);
-                let weak = lump
-                    .bonds
-                    .iter()
-                    .map(|bond| bond.pull)
-                    .fold(f32::INFINITY, f32::min);
+                let weak = lump.bonds.iter().map(|bond| bond.pull).fold(f32::INFINITY, f32::min);
                 let pushed: f32 = lump.felt.iter().map(|load| load[0].length()).sum();
                 let heavy = weigh && lump.rests[0].length() > HARMLESS * weakest;
-                !lump.bonds.is_empty()
-                    && !before[*n].asleep
-                    && (heavy || pushed > HARMLESS * weakest || whirl > HARMLESS * weak)
+                !lump.bonds.is_empty() && !before[*n].asleep && (heavy || pushed > HARMLESS * weakest || whirl > HARMLESS * weak)
             })
             .collect();
         type Torn = (usize, Vec<bool>, Vec<Pair>);
@@ -1099,50 +833,33 @@ impl World {
                 let hits = &lump.felt;
                 let mut ways = lump.ways.clone();
                 let mut gone = vec![false; joints.len()];
-                let mut props = if weigh {
-                    got[*n].props.clone()
-                } else {
-                    Vec::new()
-                };
+                let mut props = if weigh { got[*n].props.clone() } else { Vec::new() };
                 for round in 0..STEPPED.0 + LIFTED {
                     // each part that is left is balanced for itself
                     let kept: Vec<usize> = (0..joints.len()).filter(|k| !gone[*k]).collect();
                     let (of, count) = parts(masses.len(), kept.iter().map(|k| joints[*k].ends));
                     let mut holds = vec![0.0; masses.len()];
                     for joint in kept.iter().map(|k| &joints[*k]) {
-                        joint
-                            .ends
-                            .iter()
-                            .for_each(|end| holds[*end] += joint.pull * joint.area);
+                        joint.ends.iter().for_each(|end| holds[*end] += joint.pull * joint.area);
                     }
                     // what a stone cannot pass on alone is felt by its grain
                     let mut loads = vec![[Vector::ZERO; 2]; masses.len()];
                     let mut spread: BTreeMap<(usize, u32), Vec<(usize, Pair)>> = BTreeMap::new();
                     for (slot, row) in lump.stones.iter().enumerate() {
-                        let share =
-                            (CRUSHED * holds[slot] / hits[slot][0].length().max(1e-6)).min(1.0);
+                        let share = (CRUSHED * holds[slot] / hits[slot][0].length().max(1e-6)).min(1.0);
                         loads[slot] = hits[slot].map(|x| x * share);
                         let rest = hits[slot].map(|x| x * (1.0 - share));
                         let grain = self.stones[*row as usize].grain;
-                        spread
-                            .entry((of[slot], grain))
-                            .or_default()
-                            .push((slot, rest));
+                        spread.entry((of[slot], grain)).or_default().push((slot, rest));
                     }
-                    for all in spread
-                        .values()
-                        .filter(|all| all.iter().any(|(_, load)| load[0] != Vector::ZERO))
-                    {
+                    for all in spread.values().filter(|all| all.iter().any(|(_, load)| load[0] != Vector::ZERO)) {
                         let some: Vec<Mass> = all.iter().map(|(slot, _)| masses[*slot]).collect();
                         let sum: f32 = some.iter().map(|m| m.mass).sum();
                         let middle = some.iter().map(|m| m.middle * m.mass).sum::<Vector>() / sum;
                         let force: Vector = all.iter().map(|(_, load)| load[0]).sum();
-                        let turn = |(slot, load): &(usize, Pair)| {
-                            load[1] + (masses[*slot].middle - middle).cross(load[0])
-                        };
+                        let turn = |(slot, load): &(usize, Pair)| load[1] + (masses[*slot].middle - middle).cross(load[0]);
                         let torque: Vector = all.iter().map(turn).sum();
-                        for ((slot, _), own) in all.iter().zip(as_one(&some, middle, force, torque))
-                        {
+                        for ((slot, _), own) in all.iter().zip(as_one(&some, middle, force, torque)) {
                             loads[*slot] = [loads[*slot][0] + own[0], loads[*slot][1] + own[1]];
                         }
                     }
@@ -1153,59 +870,37 @@ impl World {
                         place[slot] = all[*part].0.len();
                         all[*part].0.push(slot);
                     }
-                    kept.iter()
-                        .for_each(|k| all[of[joints[*k].ends[0]]].1.push(*k));
+                    kept.iter().for_each(|k| all[of[joints[*k].ends[0]]].1.push(*k));
                     for (slots, ours) in all.into_iter().filter(|(slots, _)| slots.len() > 1) {
                         let some: Vec<Mass> = slots.iter().map(|slot| masses[*slot]).collect();
                         let mut load: Vec<Pair> = slots.iter().map(|slot| loads[*slot]).collect();
                         let net: Vec<Joint> = ours
                             .iter()
-                            .map(|k| Joint {
-                                ends: joints[*k].ends.map(|end| place[end]),
-                                ..joints[*k]
-                            })
+                            .map(|k| Joint { ends: joints[*k].ends.map(|end| place[end]), ..joints[*k] })
                             .collect();
                         balance(&some, &mut load, before[*n].spin);
-                        let mut way: Vec<Pair> = slots
-                            .iter()
-                            .filter_map(|slot| ways.get(*slot).copied())
-                            .collect();
+                        let mut way: Vec<Pair> = slots.iter().filter_map(|slot| ways.get(*slot).copied()).collect();
                         // Its weight, once: parts that have just come off are weighed when they lie on their own.
                         let weighed = count == 1 && !props.is_empty();
                         if weighed {
                             let sum: f32 = some.iter().map(|m| m.mass).sum();
-                            let middle =
-                                some.iter().map(|m| m.middle * m.mass).sum::<Vector>() / sum;
-                            for (load, own) in load.iter_mut().zip(as_one(
-                                &some,
-                                middle,
-                                lump.rests[0],
-                                lump.rests[1],
-                            )) {
+                            let middle = some.iter().map(|m| m.middle * m.mass).sum::<Vector>() / sum;
+                            for (load, own) in load.iter_mut().zip(as_one(&some, middle, lump.rests[0], lump.rests[1])) {
                                 *load = [load[0] - own[0], load[1] - own[1]];
                             }
                         }
                         let on: &[Prop] = if weighed { &props } else { &[] };
                         strain(&some, &net, &load, on, &mut way, STEPPED.1);
                         // what is lifted off a prop does not hang on it
-                        let lifted: Vec<bool> = on
-                            .iter()
-                            .map(|prop| pressed(prop, &some, &way) < 0.0)
-                            .collect();
+                        let lifted: Vec<bool> = on.iter().map(|prop| pressed(prop, &some, &way) < 0.0).collect();
                         if lifted.contains(&true) && round < LIFTED {
                             let mut lifted = lifted.into_iter();
                             props.retain(|_| !lifted.next().expect("a word for each prop"));
                             more = true;
-                            slots
-                                .iter()
-                                .zip(&way)
-                                .for_each(|(slot, way)| set(&mut ways, *slot, masses.len(), *way));
+                            slots.iter().zip(&way).for_each(|(slot, way)| set(&mut ways, *slot, masses.len(), *way));
                             continue;
                         }
-                        slots
-                            .iter()
-                            .zip(&way)
-                            .for_each(|(slot, way)| set(&mut ways, *slot, masses.len(), *way));
+                        slots.iter().zip(&way).for_each(|(slot, way)| set(&mut ways, *slot, masses.len(), *way));
                         for (k, now) in ours.iter().zip(broken(&some, &net, &way, WITH_THE_WORST)) {
                             gone[*k] = now;
                             more |= now;
@@ -1234,12 +929,7 @@ impl World {
         }
         // the last of a heap comes to rest by rubbing: more and more, once nearly all lie still
         let moving = |lump: &&Lump| lump.calm == 0 && !lump.sleeps;
-        let moves: usize = self
-            .lumps
-            .iter()
-            .filter(moving)
-            .map(|lump| lump.stones.len())
-            .sum();
+        let moves: usize = self.lumps.iter().filter(moving).map(|lump| lump.stones.len()).sum();
         let all: usize = self.lumps.iter().map(|lump| lump.stones.len()).sum();
         if self.quiet > 0 || (moves as f32) < FEW * all as f32 && self.steps > SLEEPS {
             self.quiet += 1;
@@ -1247,19 +937,14 @@ impl World {
         let sticks = STICKS * (1.0 + RUBS * self.quiet as f32 / SLEEPS as f32).min(MOST);
         let tall = TALL * self.physics.integration_parameters.length_unit;
         for n in 0..self.lumps.len() {
-            let Lump {
-                body: handle,
-                reach,
-                ..
-            } = self.lumps[n];
+            let Lump { body: handle, reach, .. } = self.lumps[n];
             if self.lumps[n].stones.is_empty() {
                 continue;
             }
             let body = &mut self.physics.bodies[handle];
             let (speed, spin) = (body.linvel(), body.angvel());
             let held = reach < tall && slip(&self.lumps[n].last, body.position(), reach) < SLIPS;
-            let slow = speed.length() + spin.length() * reach
-                < if touched.contains(&n) { sticks } else { STICKS };
+            let slow = speed.length() + spin.length() * reach < if touched.contains(&n) { sticks } else { STICKS };
             if !body.is_sleeping() && !self.lumps[n].sleeps && (held || slow) {
                 let slower = if held { 0.0 } else { SLOWER };
                 body.set_linvel(speed * slower, false);
@@ -1277,11 +962,7 @@ impl World {
                 body.set_body_type(RigidBodyType::Fixed, false);
             }
             let at = *body.position();
-            let how = if body.is_sleeping() || self.lumps[n].sleeps {
-                ASLEEP
-            } else {
-                AWAKE
-            };
+            let how = if body.is_sleeping() || self.lumps[n].sleeps { ASLEEP } else { AWAKE };
             let gone = body.center_of_mass().z < self.floor;
             for row in self.lumps[n].stones.iter().map(|row| *row as usize) {
                 let stone = &mut self.stones[row];
@@ -1290,14 +971,7 @@ impl World {
                 state.turn[row] = at.rotation.to_array();
                 state.how[row] = if gone { GONE } else { how };
                 let (place, turn) = (&mut state.shown.0[row], &mut state.shown.1[row]);
-                if way(
-                    state.place[row],
-                    state.turn[row],
-                    *place,
-                    *turn,
-                    stone.reach,
-                ) > HOLD
-                {
+                if way(state.place[row], state.turn[row], *place, *turn, stone.reach) > HOLD {
                     (*place, *turn) = (state.place[row], state.turn[row]);
                 }
                 if gone {
@@ -1326,9 +1000,7 @@ fn place_of_middle(solid: &Collider) -> Vector {
 }
 
 /// Who answers what touches what: the field through us, all others through the engine.
-fn asks(
-    grid: &Arc<Grid>,
-) -> impl PersistentQueryDispatcher<ContactManifoldData, ContactData> + 'static {
+fn asks(grid: &Arc<Grid>) -> impl PersistentQueryDispatcher<ContactManifoldData, ContactData> + 'static {
     Ground(grid.clone()).chain(DefaultQueryDispatcher)
 }
 
@@ -1347,21 +1019,13 @@ impl Ground {
             let half = cuboid.half_extents;
             let far = 8.0 * self.0.cell();
             let along = [half.x, half.y, half.z].map(|half| ((2.0 * half / far) as u32 + 3).min(7));
-            let at = |i: usize, n: u32| {
-                [half.x, half.y, half.z][i] * (2.0 * n as f32 / (along[i] - 1) as f32 - 1.0)
-            };
+            let at = |i: usize, n: u32| [half.x, half.y, half.z][i] * (2.0 * n as f32 / (along[i] - 1) as f32 - 1.0);
             for z in 0..along[2] {
                 for y in 0..along[1] {
                     for x in 0..along[0] {
-                        let skin = [x, y, z]
-                            .iter()
-                            .zip(along)
-                            .any(|(n, all)| *n == 0 || *n == all - 1);
+                        let skin = [x, y, z].iter().zip(along).any(|(n, all)| *n == 0 || *n == all - 1);
                         if skin {
-                            each(
-                                Vector::new(at(0, x), at(1, y), at(2, z)),
-                                x + 8 * (y + 8 * z),
-                            );
+                            each(Vector::new(at(0, x), at(1, y), at(2, z)), x + 8 * (y + 8 * z));
                         }
                     }
                 }
@@ -1377,22 +1041,12 @@ impl Ground {
         }
         for (n, face) in body.faces().iter().enumerate() {
             let first = face.first_vertex_or_edge as usize;
-            let around =
-                &body.vertices_adj_to_face()[first..first + face.num_vertices_or_edges as usize];
-            let sum = around
-                .iter()
-                .fold(Vector::ZERO, |sum, n| sum + points[*n as usize]);
+            let around = &body.vertices_adj_to_face()[first..first + face.num_vertices_or_edges as usize];
+            let sum = around.iter().fold(Vector::ZERO, |sum, n| sum + points[*n as usize]);
             each(sum / around.len() as f32, 1_024 + n as u32);
             // each edge belongs to two faces that go along it in opposite ways
-            for (a, b) in around
-                .iter()
-                .zip(around.iter().cycle().skip(1))
-                .filter(|(a, b)| a < b)
-            {
-                each(
-                    (points[*a as usize] + points[*b as usize]) * 0.5,
-                    2_048 + 256 * a + b,
-                );
+            for (a, b) in around.iter().zip(around.iter().cycle().skip(1)).filter(|(a, b)| a < b) {
+                each((points[*a as usize] + points[*b as usize]) * 0.5, 2_048 + 256 * a + b);
             }
         }
         true
@@ -1421,22 +1075,12 @@ impl Ground {
                 && distance <= near
                 && out != [0.0; 3]
             {
-                touching.push(Touch {
-                    own,
-                    place,
-                    out: v(out),
-                    distance,
-                    number,
-                });
+                touching.push(Touch { own, place, out: v(out), distance, number });
             }
         });
-        let old: Vec<TrackedContact<ContactData>> = manifolds
-            .iter()
-            .flat_map(|m| m.points.iter().copied())
-            .collect();
-        let number = |contact: &TrackedContact<ContactData>| {
-            if flipped { contact.fid1 } else { contact.fid2 }
-        };
+        let old: Vec<TrackedContact<ContactData>> =
+            manifolds.iter().flat_map(|m| m.points.iter().copied()).collect();
+        let number = |contact: &TrackedContact<ContactData>| if flipped { contact.fid1 } else { contact.fid2 };
         let held: Vec<PackedFeatureId> = old.iter().map(number).collect();
         // a group goes on in its place as long as its normal does
         let mut groups: Vec<(Vector, Vec<Touch>)> = manifolds
@@ -1448,14 +1092,8 @@ impl Ground {
             })
             .collect();
         for touch in touching {
-            let same = groups
-                .iter()
-                .position(|(normal, _)| normal.dot(touch.out) > SAME_WAY);
-            let n = same.or_else(|| {
-                groups
-                    .iter()
-                    .position(|(normal, _)| *normal == Vector::ZERO)
-            });
+            let same = groups.iter().position(|(normal, _)| normal.dot(touch.out) > SAME_WAY);
+            let n = same.or_else(|| groups.iter().position(|(normal, _)| *normal == Vector::ZERO));
             let n = n.unwrap_or_else(|| {
                 groups.push((Vector::ZERO, Vec::new()));
                 groups.len() - 1
@@ -1465,39 +1103,19 @@ impl Ground {
             }
             groups[n].1.push(touch);
         }
-        manifolds.resize_with(groups.len(), || {
-            ContactManifold::with_data(0, 0, ContactManifoldData::default())
-        });
+        manifolds.resize_with(groups.len(), || ContactManifold::with_data(0, 0, ContactManifoldData::default()));
         for (manifold, (_, all)) in manifolds.iter_mut().zip(groups) {
-            let kept = four(all, |number| {
-                held.contains(&PackedFeatureId::vertex(number))
-            });
+            let kept = four(all, |number| held.contains(&PackedFeatureId::vertex(number)));
             if kept.is_empty() {
                 continue;
             }
-            let out = kept
-                .iter()
-                .fold(Vector::ZERO, |sum, touch| sum + touch.out)
-                .normalize();
+            let out = kept.iter().fold(Vector::ZERO, |sum, touch| sum + touch.out).normalize();
             let inward = -(at.rotation.inverse() * out);
-            (manifold.local_n1, manifold.local_n2) = if flipped {
-                (inward, out)
-            } else {
-                (out, inward)
-            };
-            for Touch {
-                own,
-                place,
-                distance,
-                number,
-                ..
-            } in kept
-            {
+            (manifold.local_n1, manifold.local_n2) = if flipped { (inward, out) } else { (out, inward) };
+            for Touch { own, place, distance, number, .. } in kept {
                 let (ground, spot) = (PackedFeatureId::face(0), PackedFeatureId::vertex(number));
                 let foot = place - out * distance;
-                manifold.points.push(TrackedContact::flipped(
-                    foot, own, ground, spot, distance, flipped,
-                ));
+                manifold.points.push(TrackedContact::flipped(foot, own, ground, spot, distance, flipped));
             }
             manifold.match_contacts(&old);
         }
@@ -1528,9 +1146,7 @@ fn four(all: Vec<Touch>, held: impl Fn(u32) -> bool) -> Vec<Touch> {
     }
     let deepest = all.iter().map(|t| t.distance).fold(f32::INFINITY, f32::min);
     // one that only comes near counts little
-    let worth = |t: &Touch| {
-        (if held(t.number) { HELD } else { 1.0 }) / (1.0 + (t.distance - deepest) / 0.001)
-    };
+    let worth = |t: &Touch| (if held(t.number) { HELD } else { 1.0 }) / (1.0 + (t.distance - deepest) / 0.001);
     let mut kept: Vec<Touch> = Vec::with_capacity(4);
     for turn in 0..4 {
         let score = |t: &Touch| {
@@ -1548,10 +1164,7 @@ fn four(all: Vec<Touch>, held: impl Fn(u32) -> bool) -> Vec<Touch> {
                     }
                 }
         };
-        let best = all
-            .iter()
-            .map(|t| (score(t), t))
-            .reduce(|a, b| if b.0 > a.0 { b } else { a });
+        let best = all.iter().map(|t| (score(t), t)).reduce(|a, b| if b.0 > a.0 { b } else { a });
         match best {
             Some((score, touch)) if score > 1e-6 => kept.push(*touch),
             _ => break,
@@ -1597,12 +1210,7 @@ impl PersistentQueryDispatcher<ContactManifoldData, ContactData> for Ground {
 
 /// Nothing but contacts is asked of the field; all other questions go on to the engine's own answers.
 impl QueryDispatcher for Ground {
-    fn intersection_test(
-        &self,
-        _: &Pose,
-        _: &dyn Solid,
-        _: &dyn Solid,
-    ) -> Answer<ShapeIntersection> {
+    fn intersection_test(&self, _: &Pose, _: &dyn Solid, _: &dyn Solid) -> Answer<ShapeIntersection> {
         Err(Unsupported)
     }
     fn distance(&self, _: &Pose, _: &dyn Solid, _: &dyn Solid) -> Answer<ShapeDistance> {
@@ -1611,13 +1219,7 @@ impl QueryDispatcher for Ground {
     fn contact(&self, _: &Pose, _: &dyn Solid, _: &dyn Solid, _: f32) -> Answer<Option<Contact>> {
         Err(Unsupported)
     }
-    fn closest_points(
-        &self,
-        _: &Pose,
-        _: &dyn Solid,
-        _: &dyn Solid,
-        _: f32,
-    ) -> Answer<ClosestPoints> {
+    fn closest_points(&self, _: &Pose, _: &dyn Solid, _: &dyn Solid, _: f32) -> Answer<ClosestPoints> {
         Err(Unsupported)
     }
     fn cast_shapes(
@@ -1628,11 +1230,7 @@ impl QueryDispatcher for Ground {
         b: &dyn Solid,
         _: ShapeCastOptions,
     ) -> Answer<Option<ShapeCastHit>> {
-        if is_ground(a) || is_ground(b) {
-            Ok(None)
-        } else {
-            Err(Unsupported)
-        }
+        if is_ground(a) || is_ground(b) { Ok(None) } else { Err(Unsupported) }
     }
     fn cast_shapes_nonlinear(
         &self,
@@ -1644,11 +1242,7 @@ impl QueryDispatcher for Ground {
         _: f32,
         _: bool,
     ) -> Answer<Option<ShapeCastHit>> {
-        if is_ground(a) || is_ground(b) {
-            Ok(None)
-        } else {
-            Err(Unsupported)
-        }
+        if is_ground(a) || is_ground(b) { Ok(None) } else { Err(Unsupported) }
     }
 }
 

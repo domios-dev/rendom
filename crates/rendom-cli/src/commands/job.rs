@@ -5,8 +5,7 @@
 
 use crate::commands::drawn::Drawn;
 use crate::commands::{
-    default_job_dir_for_scene, discover_job_dirs, load_time, read_job_manifest, shown,
-    total_frames, usage_error,
+    default_job_dir_for_scene, discover_job_dirs, load_time, read_job_manifest, shown, total_frames, usage_error,
 };
 use crate::load;
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
@@ -277,7 +276,10 @@ fn inspect_one_job(job_dir: &Path) -> Result<(Value, Vec<String>), Error> {
         Error::new(
             Failure::Engine,
             "job.state_damaged",
-            format!("{} has an invalid header or checksum", shown(&state_path)),
+            format!(
+                "{} has an invalid header or checksum",
+                shown(&state_path)
+            ),
             "re-run rendom render in this job directory to rebuild queue.state from records.log",
         )
     })?;
@@ -330,9 +332,7 @@ fn inspect_one_job(job_dir: &Path) -> Result<(Value, Vec<String>), Error> {
     let manifest = read_job_manifest(job_dir);
 
     // The queue knows what it has drawn, not whether the film has changed since.
-    let frames = manifest
-        .as_ref()
-        .map(|manifest| frames_now(manifest, job_dir));
+    let frames = manifest.as_ref().map(|manifest| frames_now(manifest, job_dir));
     let is_old = matches!(&frames, Some(Ok(drawn)) if !drawn.out_of_date.is_empty());
 
     let state_label = if total == 0 {
@@ -361,15 +361,16 @@ fn inspect_one_job(job_dir: &Path) -> Result<(Value, Vec<String>), Error> {
                 )
             {
                 next.push(format!("rendom film check --scene {scene} --dir {out_dir}"));
-                next.push(format!(
-                    "rendom export clip --scene {scene} --dir {out_dir}"
-                ));
+                next.push(format!("rendom export clip --scene {scene} --dir {out_dir}"));
             } else {
                 next.push("rendom film check --scene <scene.json> --dir <out>".to_owned());
             }
         }
         "running" => {
-            next.push(format!("rendom job status --job {}", shown(job_dir)));
+            next.push(format!(
+                "rendom job status --job {}",
+                shown(job_dir)
+            ));
         }
         "failed" | "incomplete" | "stopped" | "out_of_date" => {
             if let Some(first) = failed_frames.first() {
@@ -386,9 +387,7 @@ fn inspect_one_job(job_dir: &Path) -> Result<(Value, Vec<String>), Error> {
                     .get("range")
                     .and_then(|r| r.as_array())
                     .filter(|a| a.len() == 2)
-                    .and_then(|a| {
-                        Some(format!(" --range {}f..{}f", a[0].as_u64()?, a[1].as_u64()?))
-                    })
+                    .and_then(|a| Some(format!(" --range {}f..{}f", a[0].as_u64()?, a[1].as_u64()?)))
                     .unwrap_or_default();
                 next.push(format!(
                     "rendom render {q} --scene {scene}{range_part} --out {out_dir}"
@@ -469,15 +468,7 @@ fn frames_now(manifest: &Value, job_dir: &Path) -> Result<Drawn, Error> {
     let frame = |i: usize| manifest["range"][i].as_u64().unwrap_or_default() as u32;
     let end = total_frames(&time)?;
     let frames = frame(0).min(end)..frame(1).min(end);
-    Drawn::look(
-        &loaded.scene,
-        &scene_file,
-        &time,
-        &quality,
-        frames,
-        &here("out_dir"),
-        job_dir,
-    )
+    Drawn::look(&loaded.scene, &scene_file, &time, &quality, frames, &here("out_dir"), job_dir)
 }
 
 fn decode_header(bytes: &[u8]) -> Option<HeaderView> {

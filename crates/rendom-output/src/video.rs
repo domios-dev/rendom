@@ -107,10 +107,7 @@ impl VideoConfig {
         if self.width == 0 || self.height == 0 {
             return Err(OutputError::new(
                 OutputErrorCode::OutputInvalidImage,
-                format!(
-                    "video dimensions must be non-zero, got {}x{}",
-                    self.width, self.height
-                ),
+                format!("video dimensions must be non-zero, got {}x{}", self.width, self.height),
                 "Provide non-zero width and height in VideoConfig.",
                 Some(output_path.to_path_buf()),
             ));
@@ -240,7 +237,10 @@ pub struct VideoEncoder {
 
 impl VideoEncoder {
     /// Spawns `ffmpeg` writing to a temporary file in the same directory as `output_path`.
-    pub fn start(output_path: impl AsRef<Path>, config: VideoConfig) -> Result<Self, OutputError> {
+    pub fn start(
+        output_path: impl AsRef<Path>,
+        config: VideoConfig,
+    ) -> Result<Self, OutputError> {
         let final_path = output_path.as_ref().to_path_buf();
         config.validate(&final_path)?;
 
@@ -339,10 +339,7 @@ impl VideoEncoder {
         stdin.write_all(bytes).map_err(|e| {
             OutputError::new(
                 OutputErrorCode::OutputFfmpegFailed,
-                format!(
-                    "failed to pipe frame {} to ffmpeg: {e}",
-                    self.frames_written
-                ),
+                format!("failed to pipe frame {} to ffmpeg: {e}", self.frames_written),
                 "Inspect ffmpeg stderr and verify codec/size/color settings.",
                 Some(self.final_path.clone()),
             )
@@ -579,11 +576,7 @@ fn keep_finished_video(tmp_path: &Path, final_path: &Path, why: OutputError) -> 
             kept.display()
         ),
         if why.code == OutputErrorCode::OutputFfmpegNotFound {
-            format!(
-                "{} The film at '{}' is not checked.",
-                why.next_step,
-                kept.display()
-            )
+            format!("{} The film at '{}' is not checked.", why.next_step, kept.display())
         } else {
             format!(
                 "Use '{}', or close the program that holds '{}' and repeat the same command.",
@@ -612,8 +605,7 @@ impl SequencePattern {
         } else {
             frame.to_string()
         };
-        self.dir
-            .join(format!("{}{}{}", self.prefix, num, self.suffix))
+        self.dir.join(format!("{}{}{}", self.prefix, num, self.suffix))
     }
 
     fn parse_frame_number(&self, file_name: &str) -> Option<u32> {
@@ -690,9 +682,7 @@ fn verify_sequence_files(
             let frame_num = start_number.checked_add(offset as u32).ok_or_else(|| {
                 OutputError::new(
                     OutputErrorCode::OutputInvalidImage,
-                    format!(
-                        "frame index overflow starting at {start_number} with {expected} frames"
-                    ),
+                    format!("frame index overflow starting at {start_number} with {expected} frames"),
                     "Use a smaller start_number or expected_frames.",
                     Some(input_pattern.to_path_buf()),
                 )
@@ -783,17 +773,9 @@ pub fn frame_file_size(path: &Path) -> Result<(u32, u32), OutputError> {
             Some(path.to_path_buf()),
         )
     };
-    if path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("exr"))
-    {
-        let meta =
-            exr::meta::MetaData::read_from_file(path, false).map_err(|e| bad(e.to_string()))?;
-        let size = meta
-            .headers
-            .first()
-            .ok_or_else(|| bad("it has no layer".to_string()))?
-            .layer_size;
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exr")) {
+        let meta = exr::meta::MetaData::read_from_file(path, false).map_err(|e| bad(e.to_string()))?;
+        let size = meta.headers.first().ok_or_else(|| bad("it has no layer".to_string()))?.layer_size;
         return Ok((size.width() as u32, size.height() as u32));
     }
     let file = fs::File::open(path).map_err(|e| OutputError::from_io(e, path, "open frame"))?;
@@ -813,10 +795,7 @@ fn verify_frame_sizes(
 ) -> Result<(), OutputError> {
     for frame in (start_number..).take(count) {
         let path = pattern.path_for(frame);
-        if !path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("png"))
-        {
+        if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
             return Ok(());
         }
         let refuse = |what: String| {
@@ -911,10 +890,7 @@ pub fn probe_video(
     let parsed: FfprobeRoot = serde_json::from_slice(&output.stdout).map_err(|e| {
         OutputError::new(
             OutputErrorCode::OutputDecodeFailed,
-            format!(
-                "failed to parse ffprobe JSON for '{}': {e}",
-                video_path.display()
-            ),
+            format!("failed to parse ffprobe JSON for '{}': {e}", video_path.display()),
             "Run ffprobe directly to inspect its output format.",
             Some(video_path.to_path_buf()),
         )
@@ -923,10 +899,7 @@ pub fn probe_video(
     let stream = parsed.streams.into_iter().next().ok_or_else(|| {
         OutputError::new(
             OutputErrorCode::OutputDecodeFailed,
-            format!(
-                "ffprobe reported no video stream in '{}'",
-                video_path.display()
-            ),
+            format!("ffprobe reported no video stream in '{}'", video_path.display()),
             "Ensure the file contains a valid video stream.",
             Some(video_path.to_path_buf()),
         )
@@ -940,10 +913,7 @@ pub fn probe_video(
         .ok_or_else(|| {
             OutputError::new(
                 OutputErrorCode::OutputDecodeFailed,
-                format!(
-                    "ffprobe could not determine frame count for '{}'",
-                    video_path.display()
-                ),
+                format!("ffprobe could not determine frame count for '{}'", video_path.display()),
                 "Inspect the video container with ffprobe.",
                 Some(video_path.to_path_buf()),
             )
@@ -957,10 +927,7 @@ pub fn probe_video(
         .ok_or_else(|| {
             OutputError::new(
                 OutputErrorCode::OutputDecodeFailed,
-                format!(
-                    "ffprobe could not determine frame rate for '{}'",
-                    video_path.display()
-                ),
+                format!("ffprobe could not determine frame rate for '{}'", video_path.display()),
                 "Inspect the video stream frame rate with ffprobe.",
                 Some(video_path.to_path_buf()),
             )
@@ -997,10 +964,7 @@ fn map_spawn_error(err: std::io::Error, bin: &Path, target: &Path) -> OutputErro
     if err.kind() == std::io::ErrorKind::NotFound {
         OutputError::new(
             OutputErrorCode::OutputFfmpegNotFound,
-            format!(
-                "executable '{}' was not found on PATH: {err}",
-                bin.display()
-            ),
+            format!("executable '{}' was not found on PATH: {err}", bin.display()),
             "Install ffmpeg 7.1.1+ and ensure ffmpeg/ffprobe are on PATH, or set VideoConfig::ffmpeg_bin.",
             Some(target.to_path_buf()),
         )

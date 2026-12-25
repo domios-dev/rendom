@@ -154,18 +154,20 @@ pub(crate) fn locate_root(scene: &Value, first_segment: &str) -> Option<TargetLo
         if let Some(v) = root.get(coll) {
             match v {
                 Value::Array(items) => {
-                    if let Some(idx) = items.iter().position(|item| {
-                        item.get("name").and_then(Value::as_str) == Some(first_segment)
-                    }) {
+                    if let Some(idx) = items
+                        .iter()
+                        .position(|item| item.get("name").and_then(Value::as_str) == Some(first_segment))
+                    {
                         return Some(TargetLocation::ArrayItem { coll, index: idx });
                     }
                 }
-                Value::Object(map) if map.contains_key(first_segment) => {
-                    return Some(TargetLocation::MapItem {
-                        coll,
-                        key: first_segment.to_string(),
-                    });
-                }
+                Value::Object(map)
+                    if map.contains_key(first_segment) => {
+                        return Some(TargetLocation::MapItem {
+                            coll,
+                            key: first_segment.to_string(),
+                        });
+                    }
                 _ => {}
             }
         }
@@ -209,7 +211,10 @@ pub fn validate_entity_name(kind: &str, name: &str) -> Result<(), StoreError> {
         ));
     }
     if name.chars().any(char::is_whitespace) {
-        let suggested: String = name.split_whitespace().collect::<Vec<_>>().join("_");
+        let suggested: String = name
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join("_");
         return Err(StoreError::invalid_name(
             kind,
             name,
@@ -225,11 +230,7 @@ pub fn validate_scene_names(scene: &Value) -> Result<(), StoreError> {
     let Some(root) = scene.as_object() else {
         return Ok(());
     };
-    for (coll, kind) in [
-        ("objects", "object"),
-        ("groups", "group"),
-        ("shots", "shot"),
-    ] {
+    for (coll, kind) in [("objects", "object"), ("groups", "group"), ("shots", "shot")] {
         let Some(v) = root.get(coll) else { continue };
         match v {
             Value::Array(items) => {
@@ -269,7 +270,9 @@ pub(crate) fn parse_size_expr(expr: &str) -> Option<(&str, &str)> {
     if trimmed.is_empty() {
         return None;
     }
-    let split_idx = trimmed.find(['+', '-']).unwrap_or(trimmed.len());
+    let split_idx = trimmed
+        .find(['+', '-'])
+        .unwrap_or(trimmed.len());
     let base = trimmed[..split_idx].trim();
     if base.is_empty() || base == "self" {
         return None;
@@ -298,10 +301,7 @@ pub(crate) fn get_entity<'a>(scene: &'a Value, loc: &TargetLocation) -> Option<&
     }
 }
 
-pub(crate) fn get_entity_mut<'a>(
-    scene: &'a mut Value,
-    loc: &TargetLocation,
-) -> Option<&'a mut Value> {
+pub(crate) fn get_entity_mut<'a>(scene: &'a mut Value, loc: &TargetLocation) -> Option<&'a mut Value> {
     match loc {
         TargetLocation::ArrayItem { coll, index } => scene.get_mut(*coll)?.get_mut(*index),
         TargetLocation::MapItem { coll, key } => scene.get_mut(*coll)?.get_mut(key),
@@ -357,10 +357,7 @@ pub fn set_path(scene: &mut Value, path: &str, value: Value) -> Result<(), Store
     let segs = parse_path(path)?;
     // A whole list brings its names with it.
     if segs.len() == 1 && COLLECTIONS.contains(&segs[0]) {
-        validate_scene_names(&Value::Object(Map::from_iter([(
-            segs[0].to_string(),
-            value.clone(),
-        )])))?;
+        validate_scene_names(&Value::Object(Map::from_iter([(segs[0].to_string(), value.clone())])))?;
     }
     // A scene may leave these out as long as they are empty; the first entry brings them in.
     if locate_root(scene, segs[0]).is_none()
@@ -450,10 +447,7 @@ pub fn add_item(scene: &mut Value, collection: &str, item: Value) -> Result<bool
     if !COLLECTIONS.contains(&collection) {
         return Err(StoreError::unknown_key(
             collection,
-            &COLLECTIONS
-                .iter()
-                .map(|s| s.to_string())
-                .collect::<Vec<_>>(),
+            &COLLECTIONS.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
         ));
     }
     let Some(item_obj) = item.as_object() else {
@@ -516,10 +510,7 @@ pub fn add_item(scene: &mut Value, collection: &str, item: Value) -> Result<bool
         }
         _ => Err(StoreError::unknown_key(
             collection,
-            &COLLECTIONS
-                .iter()
-                .map(|s| s.to_string())
-                .collect::<Vec<_>>(),
+            &COLLECTIONS.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
         )),
     }
 }
@@ -685,11 +676,7 @@ fn camera_wants_name(cam: &Value, name: &str) -> bool {
 
 /// The things that an object may cut.
 fn into_of(obj: &Map<String, Value>) -> impl Iterator<Item = &str> {
-    obj.get("into")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
+    obj.get("into").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
 }
 
 /// Find every reference in `scene` that points to a non-existent object/group or to itself.
@@ -1063,12 +1050,7 @@ fn diff_collection(
     }
 }
 
-fn diff_value(
-    prefix: &str,
-    before: Option<&Value>,
-    after: Option<&Value>,
-    out: &mut Vec<FieldChange>,
-) {
+fn diff_value(prefix: &str, before: Option<&Value>, after: Option<&Value>, out: &mut Vec<FieldChange>) {
     match (before, after) {
         (None, Some(av)) => out.push(FieldChange {
             op: ChangeOp::Added,

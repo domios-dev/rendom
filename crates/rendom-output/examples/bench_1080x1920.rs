@@ -110,11 +110,9 @@ fn build_realistic_multilayer_frame() -> Frame {
         }
     }
 
-    let color_img =
-        Image::from_f16(size, PixelFormat::Rgba16F, ColorSpace::LinearSrgb, color).unwrap();
+    let color_img = Image::from_f16(size, PixelFormat::Rgba16F, ColorSpace::LinearSrgb, color).unwrap();
     let depth_img = Image::from_f32(size, PixelFormat::R32F, ColorSpace::Data, depth).unwrap();
-    let normals_img =
-        Image::from_f16(size, PixelFormat::Rgb16F, ColorSpace::Data, normals).unwrap();
+    let normals_img = Image::from_f16(size, PixelFormat::Rgb16F, ColorSpace::Data, normals).unwrap();
     let motion_img = Image::from_f16(size, PixelFormat::Rg16F, ColorSpace::Data, motion).unwrap();
     let mask_img = Image::from_f16(size, PixelFormat::R16F, ColorSpace::Data, mask).unwrap();
     let ids_img = Image::from_u32(size, PixelFormat::R32U, ColorSpace::Data, ids).unwrap();
@@ -141,9 +139,7 @@ fn summarize(label: &str, samples_ms: &mut [f64], file_bytes: u64) {
     } else {
         samples_ms[n / 2]
     };
-    let p95_idx = ((n as f64 * 0.95).ceil() as usize)
-        .saturating_sub(1)
-        .min(n - 1);
+    let p95_idx = ((n as f64 * 0.95).ceil() as usize).saturating_sub(1).min(n - 1);
     let p95 = samples_ms[p95_idx];
     let min = samples_ms[0];
     let max = samples_ms[n - 1];
@@ -179,13 +175,8 @@ where
 
 fn main() {
     let dir = tempfile::tempdir().expect("tempdir");
-    println!(
-        "Benchmarking 1080x1920 atomic frame output ({WARMUP} warm-up + {REPEATS} repeats each):"
-    );
-    println!(
-        "Budget for 70 frames/minute = {:.2} ms/frame\n",
-        60_000.0 / TARGET_FPM
-    );
+    println!("Benchmarking 1080x1920 atomic frame output ({WARMUP} warm-up + {REPEATS} repeats each):");
+    println!("Budget for 70 frames/minute = {:.2} ms/frame\n", 60_000.0 / TARGET_FPM);
 
     let png8 = build_realistic_png8();
     let png16 = build_realistic_png16();
@@ -297,11 +288,8 @@ fn main() {
     );
 
     // Measure sustained multi-worker throughput for 20 frames of PNG8 + 6-layer EXR together.
-    println!(
-        "\nSustained FrameWriter throughput (20 frames of 1080x1920 PNG8 + 6-layer EXR ZIP16):"
-    );
-    let png_frame =
-        Frame::from_color(FrameMetadata::at_frame_rate(0, 24, 1), png8.clone()).unwrap();
+    println!("\nSustained FrameWriter throughput (20 frames of 1080x1920 PNG8 + 6-layer EXR ZIP16):");
+    let png_frame = Frame::from_color(FrameMetadata::at_frame_rate(0, 24, 1), png8.clone()).unwrap();
     for workers in [1usize, 2, 4] {
         let sub = dir.path().join(format!("pool_w{workers}"));
         fs::create_dir_all(&sub).unwrap();

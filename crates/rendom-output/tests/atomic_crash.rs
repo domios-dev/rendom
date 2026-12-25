@@ -121,7 +121,11 @@ fn process_killed_mid_write_leaves_no_corrupt_final_files() {
         while wait_start.elapsed() < Duration::from_secs(20) {
             if let Ok(entries) = fs::read_dir(&round_dir) {
                 for entry in entries.flatten() {
-                    if entry.file_name().to_str().is_some_and(is_temp_file_name) {
+                    if entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(is_temp_file_name)
+                    {
                         saw_temp = true;
                     } else {
                         saw_final = true;

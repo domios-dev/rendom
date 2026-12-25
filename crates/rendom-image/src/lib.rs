@@ -33,17 +33,12 @@ mod tests {
         ));
 
         let size = Extent2D::new(4, 3).unwrap();
-        let err =
-            Image::from_u8(size, PixelFormat::Rgb8, ColorSpace::Srgb, vec![0; 10]).unwrap_err();
+        let err = Image::from_u8(size, PixelFormat::Rgb8, ColorSpace::Srgb, vec![0; 10])
+            .unwrap_err();
         assert_eq!(err.code(), "image.buffer_length_mismatch");
 
-        let img = Image::from_u8(
-            size,
-            PixelFormat::Rgb8,
-            ColorSpace::Srgb,
-            vec![128; 4 * 3 * 3],
-        )
-        .unwrap();
+        let img = Image::from_u8(size, PixelFormat::Rgb8, ColorSpace::Srgb, vec![128; 4 * 3 * 3])
+            .unwrap();
         assert_eq!(img.width(), 4);
         assert_eq!(img.height(), 3);
         assert_eq!(img.byte_len(), 36);
@@ -53,27 +48,22 @@ mod tests {
     fn enforces_layer_format_and_color_space_rules() {
         let size = Extent2D::new(2, 2).unwrap();
 
-        let bad_depth = Image::from_f32(
-            size,
-            PixelFormat::R32F,
-            ColorSpace::LinearSrgb,
-            vec![1.0; 4],
-        )
-        .unwrap();
+        let bad_depth = Image::from_f32(size, PixelFormat::R32F, ColorSpace::LinearSrgb, vec![1.0; 4])
+            .unwrap();
         assert!(matches!(
             Layer::depth(bad_depth),
             Err(ImageError::InvalidColorSpaceForLayer { .. })
         ));
 
-        let bad_color =
-            Image::from_u8(size, PixelFormat::Rgb8, ColorSpace::Data, vec![0; 12]).unwrap();
+        let bad_color = Image::from_u8(size, PixelFormat::Rgb8, ColorSpace::Data, vec![0; 12])
+            .unwrap();
         assert!(matches!(
             Layer::color(bad_color),
             Err(ImageError::InvalidColorSpaceForLayer { .. })
         ));
 
-        let bad_ids =
-            Image::from_f32(size, PixelFormat::R32F, ColorSpace::Data, vec![0.0; 4]).unwrap();
+        let bad_ids = Image::from_f32(size, PixelFormat::R32F, ColorSpace::Data, vec![0.0; 4])
+            .unwrap();
         assert!(matches!(
             Layer::ids("ids", bad_ids),
             Err(ImageError::IncompatibleLayerFormat { .. })
@@ -143,9 +133,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            frame
-                .clone()
-                .with_layer(Layer::mask("mask.small", small).unwrap()),
+            frame.clone().with_layer(Layer::mask("mask.small", small).unwrap()),
             Err(ImageError::LayerSizeMismatch { .. })
         ));
 
@@ -170,15 +158,9 @@ mod tests {
         for i in 0..=100 {
             let v = i as f32 / 100.0;
             let round = srgb_to_linear(linear_to_srgb(v));
-            assert!(
-                (round - v).abs() < 1e-5,
-                "srgb round trip failed at {v}: {round}"
-            );
+            assert!((round - v).abs() < 1e-5, "srgb round trip failed at {v}: {round}");
             let r709 = rec709_to_linear(linear_to_rec709(v));
-            assert!(
-                (r709 - v).abs() < 1e-4,
-                "rec709 round trip failed at {v}: {r709}"
-            );
+            assert!((r709 - v).abs() < 1e-4, "rec709 round trip failed at {v}: {r709}");
         }
     }
 
@@ -192,14 +174,8 @@ mod tests {
         assert_eq!(FrameMetadata::at_frame_rate(1, 60, 1).tick, Some(800));
 
         // Fractional broadcast rates round up (ceil)
-        assert_eq!(
-            FrameMetadata::at_frame_rate(1, 24_000, 1_001).tick,
-            Some(2_002)
-        );
-        assert_eq!(
-            FrameMetadata::at_frame_rate(1, 30_000, 1_001).tick,
-            Some(1_602)
-        );
+        assert_eq!(FrameMetadata::at_frame_rate(1, 24_000, 1_001).tick, Some(2_002));
+        assert_eq!(FrameMetadata::at_frame_rate(1, 30_000, 1_001).tick, Some(1_602));
         assert_eq!(FrameMetadata::at_frame_rate(0, 30_000, 1_001).tick, Some(0));
     }
 }

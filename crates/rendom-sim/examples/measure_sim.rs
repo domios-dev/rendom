@@ -32,10 +32,7 @@ fn long(v: Vec3) -> f32 {
 }
 
 fn main() {
-    let words: Vec<f64> = std::env::args()
-        .skip(1)
-        .map(|w| w.parse().unwrap())
-        .collect();
+    let words: Vec<f64> = std::env::args().skip(1).map(|w| w.parse().unwrap()).collect();
     let (count, seconds) = (words[0] as usize, words[1]);
     let grip = words.get(2).copied().unwrap_or(0.6);
     let side = ((count as f32 / 40.0).sqrt().ceil() as usize).max(4);
@@ -43,19 +40,9 @@ fn main() {
     let dice = |n: usize, k: u32| random::unit(random::of_element(n as u32, k));
     let place = |n: usize| {
         let at = |k: usize, d| (k as f32 - 0.5 * side as f32) * 0.6 + 0.1 * dice(n, d);
-        [
-            at(n % side, 1),
-            at(n / side % side, 2),
-            3.5 + 0.6 * (n / side / side) as f32,
-        ]
+        [at(n % side, 1), at(n / side % side, 2), 3.5 + 0.6 * (n / side / side) as f32]
     };
-    let size = |n: usize| {
-        [
-            0.2 + 0.3 * dice(n, 3),
-            0.2 + 0.3 * dice(n, 4),
-            0.2 + 0.2 * dice(n, 5),
-        ]
-    };
+    let size = |n: usize| [0.2 + 0.3 * dice(n, 3), 0.2 + 0.3 * dice(n, 4), 0.2 + 0.2 * dice(n, 5)];
     let sizes: Vec<Vec3> = (0..count).map(size).collect();
     let table = Table::default()
         .with("id", Column::U32((1..=count as u32).collect()))
@@ -84,9 +71,7 @@ fn main() {
         eprintln!("{:6.2} s  {text}", last.elapsed().as_secs_f64());
         last = Instant::now();
     };
-    let done = bake(&scene, &time, &folder, None, &mut field, &mut tell)
-        .unwrap()
-        .remove(0);
+    let done = bake(&scene, &time, &folder, None, &mut field, &mut tell).unwrap().remove(0);
     println!("{}", serde_json::to_string(&done).unwrap());
 
     let baked = open(&scene, &time, &folder).unwrap();
@@ -97,59 +82,37 @@ fn main() {
         stones.places(Tick(tick)).unwrap();
         asked += 1;
     }
-    println!(
-        "reading one moment alone: {:.2} ms",
-        start.elapsed().as_secs_f64() * 1e3 / f64::from(asked)
-    );
+    println!("reading one moment alone: {:.2} ms", start.elapsed().as_secs_f64() * 1e3 / f64::from(asked));
     let mut before = stones.places(Tick(0)).unwrap();
     for second in 1..=done.seconds as i64 {
         let now = stones.places(Tick(second * 48_000)).unwrap();
         let mut ways: Vec<f32> = (0..count)
             .map(|n| {
-                let corner = |p: &rendom_motion::Places| {
-                    add(p.place[n], rotate(p.turn[n], sizes[n].map(|x| 0.5 * x)))
-                };
+                let corner = |p: &rendom_motion::Places| add(p.place[n], rotate(p.turn[n], sizes[n].map(|x| 0.5 * x)));
                 long(sub(corner(&now), corner(&before)))
             })
             .collect();
         ways.sort_by(f32::total_cmp);
         let moving = ways.iter().filter(|way| **way > 0.001).count();
-        println!(
-            "second {second}: {moving} moved more than 1 mm; median {:.3}, 99 of 100 {:.3}, most {:.1} mm",
-            ways[count / 2] * 1e3,
-            ways[count * 99 / 100] * 1e3,
-            ways[count - 1] * 1e3
-        );
+        println!("second {second}: {moving} moved more than 1 mm; median {:.3}, 99 of 100 {:.3}, most {:.1} mm",
+            ways[count / 2] * 1e3, ways[count * 99 / 100] * 1e3, ways[count - 1] * 1e3);
         before = now;
     }
     let mut deep: Vec<f32> = (0..count)
         .map(|n| {
-            let corner = |c: usize| {
-                std::array::from_fn(|i| if c >> i & 1 == 1 { 0.5 } else { -0.5 } * sizes[n][i])
-            };
+            let corner = |c: usize| std::array::from_fn(|i| if c >> i & 1 == 1 { 0.5 } else { -0.5 } * sizes[n][i]);
             let places = (0..8).map(|c| add(before.place[n], rotate(before.turn[n], corner(c))));
-            places
-                .map(|p| -ground(p, wide))
-                .fold(f32::NEG_INFINITY, f32::max)
+            places.map(|p| -ground(p, wide)).fold(f32::NEG_INFINITY, f32::max)
         })
         .collect();
     deep.sort_by(f32::total_cmp);
     let sunk = deep.iter().filter(|d| **d > 0.01).count();
-    println!(
-        "in the ground: deepest corner {:.1} mm, {sunk} deeper than 10 mm; sha {}",
-        deep[count - 1] * 1e3,
-        Digest::of(bytemuck::cast_slice(&before.place))
-    );
+    println!("in the ground: deepest corner {:.1} mm, {sunk} deeper than 10 mm; sha {}",
+        deep[count - 1] * 1e3, Digest::of(bytemuck::cast_slice(&before.place)));
     let mut overlaps = overlaps(&before, &sizes);
     overlaps.sort_by(f32::total_cmp);
     let of = |share: f64| overlaps[((overlaps.len() - 1) as f64 * share) as usize] * 1e3;
-    println!(
-        "stone in stone, {} pairs: median {:.1}, 99 of 100 {:.1}, most {:.1} mm",
-        overlaps.len(),
-        of(0.5),
-        of(0.99),
-        of(1.0)
-    );
+    println!("stone in stone, {} pairs: median {:.1}, 99 of 100 {:.1}, most {:.1} mm", overlaps.len(), of(0.5), of(0.99), of(1.0));
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
@@ -165,10 +128,7 @@ fn overlaps(places: &rendom_motion::Places, sizes: &[Vec3]) -> Vec<f32> {
     let solid = |n: usize| {
         let ([x, y, z], [i, j, k, w]) = (places.place[n], places.turn[n]);
         let half = sizes[n].map(|s| 0.5 * s);
-        (
-            Pose::from_parts(Vector::new(x, y, z), Rotation::from_xyzw(i, j, k, w)),
-            Cuboid::new(Vector::new(half[0], half[1], half[2])),
-        )
+        (Pose::from_parts(Vector::new(x, y, z), Rotation::from_xyzw(i, j, k, w)), Cuboid::new(Vector::new(half[0], half[1], half[2])))
     };
     let mut found = vec![0.0];
     for (n, place) in places.place.iter().enumerate() {
@@ -176,12 +136,7 @@ fn overlaps(places: &rendom_motion::Places, sizes: &[Vec3]) -> Vec<f32> {
         let (pose, own) = solid(n);
         for near in 0..27 {
             let at = [x + near % 3 - 1, y + near / 3 % 3 - 1, z + near / 9 - 1];
-            for other in cells
-                .get(&at)
-                .into_iter()
-                .flatten()
-                .filter(|other| **other > n)
-            {
+            for other in cells.get(&at).into_iter().flatten().filter(|other| **other > n) {
                 let (there, solid) = solid(*other);
                 if let Ok(Some(met)) = contact(&pose, &own, &there, &solid, 0.0) {
                     found.push(-met.dist);

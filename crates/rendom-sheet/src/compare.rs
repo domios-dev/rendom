@@ -165,10 +165,7 @@ pub fn compare_images(
         return Err(Error::new(
             Failure::Usage,
             "sheet.invalid_option",
-            format!(
-                "amplification must be positive and finite, got {}",
-                options.amplification
-            ),
+            format!("amplification must be positive and finite, got {}", options.amplification),
             "use a positive amplification factor such as 8.0",
         ));
     }
@@ -246,24 +243,12 @@ pub fn compare_images(
     let pixels_a = if size_a == target {
         raw_a
     } else {
-        resize_rgb_f32(
-            &raw_a,
-            size_a.width,
-            size_a.height,
-            target.width,
-            target.height,
-        )
+        resize_rgb_f32(&raw_a, size_a.width, size_a.height, target.width, target.height)
     };
     let pixels_b = if size_b == target {
         raw_b
     } else {
-        resize_rgb_f32(
-            &raw_b,
-            size_b.width,
-            size_b.height,
-            target.width,
-            target.height,
-        )
+        resize_rgb_f32(&raw_b, size_b.width, size_b.height, target.width, target.height)
     };
 
     let resolved_ids = match id_layer {
@@ -436,21 +421,10 @@ pub fn compare_images(
     // Header
     canvas.fill_rect(0, 0, canvas_w as i32, header_h as i32, COLOR_HEADER_BG);
     let title = match &options.at {
-        Some(at) => format!(
-            "COMPARE  —  {} vs {}  @ {}",
-            options.label_a, options.label_b, at
-        ),
+        Some(at) => format!("COMPARE  —  {} vs {}  @ {}", options.label_a, options.label_b, at),
         None => format!("COMPARE  —  {} vs {}", options.label_a, options.label_b),
     };
-    draw_text(
-        &mut canvas,
-        pad as i32,
-        18,
-        &title,
-        22.0,
-        COLOR_TEXT_MAIN,
-        true,
-    );
+    draw_text(&mut canvas, pad as i32, 18, &title, 22.0, COLOR_TEXT_MAIN, true);
     let size_badge = if resized_to_smaller {
         format!(
             "FIT {}x{} (A {}x{}, B {}x{})",
@@ -480,13 +454,7 @@ pub fn compare_images(
     let mut diff_img_rect = RectPx::new(0, 0, panel_img_w, panel_img_h);
     for i in 0..3 {
         let px = pad + (i as u32) * (panel_w + pad);
-        canvas.fill_rect(
-            px as i32,
-            panel_y as i32,
-            panel_w as i32,
-            panel_h as i32,
-            COLOR_PANEL_BG,
-        );
+        canvas.fill_rect(px as i32, panel_y as i32, panel_w as i32, panel_h as i32, COLOR_PANEL_BG);
         canvas.stroke_rect_inside(
             px as i32,
             panel_y as i32,
@@ -501,24 +469,12 @@ pub fn compare_images(
             panel_y as i32 + 9,
             &labels[i],
             15.0,
-            if i == 2 {
-                COLOR_ACCENT
-            } else {
-                COLOR_TEXT_MAIN
-            },
+            if i == 2 { COLOR_ACCENT } else { COLOR_TEXT_MAIN },
             true,
         );
         let ix = px + 4;
         let iy = panel_y + panel_title_h + 4;
-        canvas.blit_rgb8_resized(
-            buffers[i],
-            w,
-            h,
-            ix as i32,
-            iy as i32,
-            panel_img_w,
-            panel_img_h,
-        );
+        canvas.blit_rgb8_resized(buffers[i], w, h, ix as i32, iy as i32, panel_img_w, panel_img_h);
         if i == 2 {
             diff_img_rect = RectPx::new(ix, iy, panel_img_w, panel_img_h);
         }
@@ -549,13 +505,7 @@ pub fn compare_images(
     // Bottom stats strip
     let stats_y = panel_y + panel_h + pad;
     let stats_w = canvas_w - 2 * pad;
-    canvas.fill_rect(
-        pad as i32,
-        stats_y as i32,
-        stats_w as i32,
-        stats_h as i32,
-        COLOR_PANEL_BG,
-    );
+    canvas.fill_rect(pad as i32, stats_y as i32, stats_w as i32, stats_h as i32, COLOR_PANEL_BG);
     canvas.stroke_rect_inside(
         pad as i32,
         stats_y as i32,
@@ -569,27 +519,14 @@ pub fn compare_images(
         "MEAN DIFF: {:.5}    |    LARGEST DIFF: {:.5}    |    CHANGED PIXELS: {}",
         mean_difference, largest_difference.value, changed_pixels
     );
-    draw_text(
-        &mut canvas,
-        pad as i32 + 16,
-        stats_y as i32 + 14,
-        &line1,
-        17.0,
-        COLOR_TEXT_MAIN,
-        true,
-    );
+    draw_text(&mut canvas, pad as i32 + 16, stats_y as i32 + 14, &line1, 17.0, COLOR_TEXT_MAIN, true);
 
     let loc_str = match (largest_difference.pixel, largest_difference.screen) {
-        (Some([px, py]), Some([sx, sy])) => {
-            format!("PEAK AT: ({px}, {py}) px  /  [{sx:.1}%, {sy:.1}%] screen")
-        }
+        (Some([px, py]), Some([sx, sy])) => format!("PEAK AT: ({px}, {py}) px  /  [{sx:.1}%, {sy:.1}%] screen"),
         _ => "IDENTICAL IMAGES (zero difference)".to_string(),
     };
     let box_str = match changed_region {
-        Some(r) => format!(
-            "CHANGED BOX: {}x{} px at ({}, {})",
-            r.width, r.height, r.x, r.y
-        ),
+        Some(r) => format!("CHANGED BOX: {}x{} px at ({}, {})", r.width, r.height, r.x, r.y),
         None => "CHANGED BOX: none".to_string(),
     };
     draw_text(
@@ -675,12 +612,7 @@ fn extract_ids(
             "compare.id_size",
             format!(
                 "ID layer size {}x{} does not match image A ({}x{}) or B ({}x{})",
-                id_size.width,
-                id_size.height,
-                size_a.width,
-                size_a.height,
-                size_b.width,
-                size_b.height
+                id_size.width, id_size.height, size_a.width, size_a.height, size_b.width, size_b.height
             ),
             "supply an ID layer matching one of the compared images",
         ));

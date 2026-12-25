@@ -340,11 +340,7 @@ fn table_convert_converts_whole_film_folder_without_touching_old_files() {
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
-    assert_eq!(
-        src_tables.len(),
-        2,
-        "source tables dir must not gain or lose files"
-    );
+    assert_eq!(src_tables.len(), 2, "source tables dir must not gain or lose files");
 
     // Converted folder loads bit-for-bit identically to the original JSON folder.
     let s1_old = Scene::load_file(&scene_src).unwrap();
@@ -433,47 +429,26 @@ fn make_and_clean() {
     assert_eq!(dry["data"]["commands"][0][3], "stones.py");
     assert_eq!(dry["data"]["tables"][0]["code"], "table.stale");
     let (code, made) = make(&[]);
-    assert_eq!(
-        (code, &made["data"]["revision"], tables()),
-        (0, &json!(2), 1),
-        "{made}"
-    );
+    assert_eq!((code, &made["data"]["revision"], tables()), (0, &json!(2), 1), "{made}");
     let (code, again) = make(&[]);
-    assert_eq!(
-        (code, &again["data"]["tables"], &again["data"]["revision"]),
-        (0, &json!([]), &json!(2))
-    );
+    assert_eq!((code, &again["data"]["tables"], &again["data"]["revision"]), (0, &json!([]), &json!(2)));
 
     let before = std::fs::read(&scene).unwrap();
     script("0");
     let (code, failed) = make(&[]);
-    assert_eq!(
-        (code, &failed["error"]["code"]),
-        (5, &json!("table.maker_failed"))
-    );
+    assert_eq!((code, &failed["error"]["code"]), (5, &json!("table.maker_failed")));
     assert_eq!((std::fs::read(&scene).unwrap(), tables()), (before, 1));
 
     let alone = folder.path().join("tables/wall.0123abcd.rtab");
     std::fs::write(&alone, "old").unwrap();
     let file = std::fs::File::options().write(true).open(&alone).unwrap();
-    file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
-        .unwrap();
+    file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600)).unwrap();
     drop(file);
-    let clean = |more: &[&str]| {
-        parse_env(&run_rendom(
-            &[&["table", "clean", "--scene", path], more].concat(),
-        ))
-    };
+    let clean = |more: &[&str]| parse_env(&run_rendom(&[&["table", "clean", "--scene", path], more].concat()));
     let shown = clean(&[]);
-    assert_eq!(
-        (&shown["data"]["old_bytes"], &shown["data"]["removed"]),
-        (&json!(3), &json!(false))
-    );
+    assert_eq!((&shown["data"]["old_bytes"], &shown["data"]["removed"]), (&json!(3), &json!(false)));
     assert!(alone.exists());
-    assert_eq!(
-        clean(&["--yes"])["data"]["old"][0]["file"],
-        "tables/wall.0123abcd.rtab"
-    );
+    assert_eq!(clean(&["--yes"])["data"]["old"][0]["file"], "tables/wall.0123abcd.rtab");
     assert_eq!((alone.exists(), tables()), (false, 1));
 }
 
@@ -483,16 +458,7 @@ fn table_make_and_builtin_work_with_preset_looks() {
     let scene_path = folder.path().join("scene.json");
     let path = scene_path.to_str().unwrap();
 
-    let new = run_rendom(&[
-        "scene",
-        "new",
-        "--name",
-        "preset_wall",
-        "--scene",
-        path,
-        "--by",
-        "anna",
-    ]);
+    let new = run_rendom(&["scene", "new", "--name", "preset_wall", "--scene", path, "--by", "anna"]);
     assert_eq!(new.code, 0, "{}", new.stdout);
     let set = run_rendom(&[
         "scene",
@@ -524,39 +490,106 @@ fn table_make_and_builtin_work_with_preset_looks() {
         "--by",
         "anna",
     ]);
-    assert_eq!(
-        built.code, 0,
-        "table make --builtin failed with preset: {}",
-        built.stdout
-    );
+    assert_eq!(built.code, 0, "table make --builtin failed with preset: {}", built.stdout);
     let built_env = parse_env(&built);
     assert_eq!(built_env["ok"], true);
     assert_eq!(built_env["data"]["files"].as_array().unwrap().len(), 1);
 
     // 2. Plain `table make` rebuild after a size change also unfolds presets cleanly.
-    let resize = run_rendom(&[
-        "scene",
-        "set",
-        "keep.size.z",
-        "20",
-        "--scene",
-        path,
-        "--by",
-        "anna",
-    ]);
+    let resize = run_rendom(&["scene", "set", "keep.size.z", "20", "--scene", path, "--by", "anna"]);
     assert_eq!(resize.code, 0, "{}", resize.stdout);
     let rebuilt = run_rendom(&["table", "make", "keep", "--scene", path, "--by", "anna"]);
-    assert_eq!(
-        rebuilt.code, 0,
-        "table make rebuild failed with preset: {}",
-        rebuilt.stdout
-    );
+    assert_eq!(rebuilt.code, 0, "table make rebuild failed with preset: {}", rebuilt.stdout);
     let rebuilt_env = parse_env(&rebuilt);
     assert_eq!(rebuilt_env["ok"], true);
     assert_eq!(rebuilt_env["data"]["files"].as_array().unwrap().len(), 1);
 
     // 3. The written scene still preserves `"preset": "wet_slate"` verbatim.
-    let saved: Value =
-        serde_json::from_str(&std::fs::read_to_string(&scene_path).unwrap()).unwrap();
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&scene_path).unwrap()).unwrap();
     assert_eq!(saved["looks"]["slate"]["preset"], "wet_slate");
+}
+
+/// A film with a wall, for the makers that work on what stands there. Answers the exit code and the envelope.
+fn with_a_wall(folder: &TempDir) -> impl Fn(&[&str]) -> (i32, Value) {
+    let scene = folder.path().join("scene.json").to_str().unwrap().to_owned();
+    let run = move |words: &[&str]| {
+        let out = run_rendom(&[words, &["--scene", &scene, "--by", "anna"]].concat());
+        (out.code, parse_env(&out))
+    };
+    let (code, new) = run(&["scene", "new", "--name", "broken"]);
+    assert_eq!(code, 0, "{new}");
+    let size = ["class=wall", "size=[4,0.5,3]", "on=ground", "with.stone=0.8", "with.course=0.5"];
+    let (code, made) = run(&[&["table", "make", "keep", "--builtin", "wall"], &size[..]].concat());
+    assert_eq!(code, 0, "{made}");
+    run
+}
+
+fn object_of(folder: &TempDir, name: &str) -> Value {
+    let text = std::fs::read_to_string(folder.path().join("scene.json")).unwrap();
+    let scene: Value = serde_json::from_str(&text).unwrap();
+    scene["objects"].as_array().unwrap().iter().find(|one| one["name"] == name).unwrap().clone()
+}
+
+fn with_table(folder: &TempDir, name: &str) -> (Value, Table) {
+    let object = object_of(folder, name);
+    let file = object["build"]["table"]["file"].as_str().unwrap();
+    let table = TableFile::read_file(&folder.path().join(file)).unwrap().columns;
+    (object, table)
+}
+
+/// `scene motion add NAME break` cuts the stones near the blow, keeps the others, and adds the two motions.
+#[test]
+fn a_blow_breaks_a_wall_by_one_command() {
+    let folder = TempDir::new().unwrap();
+    let run = with_a_wall(&folder);
+    let before = object_of(&folder, "keep");
+    let words = ["scene", "motion", "add", "keep", "break", "at=0.5", "from=[0,-1,0]", "reach=0.7", "grain=0.12"];
+    let (code, dry) = run(&[&words[..], &["--dry-run"]].concat());
+    assert_eq!((code, &dry["data"]["dry_run"]), (0, &json!(true)), "{dry}");
+    assert_eq!(object_of(&folder, "keep"), before, "a dry run changes nothing");
+    let (code, done) = run(&words);
+    assert_eq!(code, 0, "{done}");
+    let (object, after) = with_table(&folder, "keep");
+    let nodes: Vec<&str> = object["build"]["operators"].as_array().unwrap().iter().filter_map(|node| node["operator"].as_str()).collect();
+    assert_eq!(nodes, ["shatter", "fall"]);
+    let parts = after.u32s("part").unwrap().iter().filter(|part| **part != 0).count();
+    assert_eq!(done["data"]["parts"], parts);
+    let broken = done["data"]["broken"].as_u64().unwrap() as usize;
+    // every stone stays there whole until it is struck
+    let stones = done["data"]["stones"].as_u64().unwrap() as usize;
+    assert!(broken > 0 && broken < stones, "{broken} of {stones}");
+    assert_eq!(after.rows(), stones + parts);
+
+    let (code, again) = run(&["table", "break", "keep"]);
+    assert_eq!((code, &again["error"]["code"]), (6, &json!("fracture.already")), "{again}");
+    let (code, wrong) = run(&["scene", "motion", "add", "keep", "break", "at=1", "grian=0.2"]);
+    assert_ne!(code, 0);
+    assert!(wrong["error"]["next"].as_str().unwrap().contains("grain"), "{wrong}");
+    // one step back gives the wall as it was
+    assert_eq!(run(&["scene", "undo"]).0, 0);
+    assert_eq!(object_of(&folder, "keep"), before);
+    let (code, nobody) = run(&["table", "break", "keep", "--ids", "99999"]);
+    assert_eq!((code, &nobody["error"]["code"]), (6, &json!("fracture.no_hit")), "{nobody}");
+}
+
+#[test]
+fn pebbles_lie_on_a_wall_by_one_command() {
+    let folder = TempDir::new().unwrap();
+    let run = with_a_wall(&folder);
+    let words = ["table", "make", "snow", "--builtin", "scatter", "with.on=keep", "with.dense=60", "with.grain=0.05", "with.up=0.7"];
+    let (code, made) = run(&words);
+    assert_eq!(code, 0, "{made}");
+    let (object, table) = with_table(&folder, "snow");
+    // on the top of a wall of 3 m, about 60 on each of its 2 square metres; ledges between the stones may hold some more
+    let up = object["at"][2].as_f64().unwrap() as f32;
+    let high = table.vec3s("rest_place").unwrap().iter().filter(|place| (up + place[2] - 3.0).abs() < 0.12).count();
+    assert!((60..=130).contains(&high), "{high} of {}", table.rows());
+    assert_eq!(object["into"], json!(["keep"]));
+    let more = ["table", "make", "leaves", "--builtin", "scatter", "with.on=keep", "with.up=0.7", "into=[\"snow\"]"];
+    let (code, made) = run(&more);
+    assert_eq!(code, 0, "{made}");
+    assert_eq!(object_of(&folder, "leaves")["into"], json!(["snow", "keep"]));
+    let (code, wrong) = run(&["table", "make", "ash", "--builtin", "scatter", "with.on=kep"]);
+    assert_ne!(code, 0);
+    assert!(wrong["error"].to_string().contains("keep"), "{wrong}");
 }

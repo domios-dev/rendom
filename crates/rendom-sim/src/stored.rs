@@ -13,8 +13,8 @@
 //!
 //! The part of a name before its ending is the digest of all that the second was made from.
 
-use crate::STRETCH;
 use crate::plan::{Plan, Simulation, simulations, words};
+use crate::STRETCH;
 use rendom_cache::Reader;
 use rendom_core::math::Vec3;
 use rendom_core::{Column, Digest, Error, Failure, FilmTime, Name, Strikes, Tick};
@@ -119,12 +119,7 @@ pub struct Manifest {
 }
 
 fn refused(code: &str, message: String) -> Error {
-    Error::new(
-        Failure::Refused,
-        code,
-        message,
-        "rendom bake --scene scene.json",
-    )
+    Error::new(Failure::Refused, code, message, "rendom bake --scene scene.json")
 }
 
 /// The folder of a simulation.
@@ -141,20 +136,14 @@ impl Manifest {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
-                return Err(refused(
-                    "cache.damaged",
-                    format!("{} cannot be read: {error}", shown(&path)),
-                ));
+                return Err(refused("cache.damaged", format!("{} cannot be read: {error}", shown(&path))));
             }
         };
         let manifest: Self = serde_json::from_slice(&text)
             .map_err(|error| refused("cache.damaged", format!("{}: {error}", shown(&path))))?;
         match manifest.schema == SCHEMA {
             true => Ok(Some(manifest)),
-            false => Err(refused(
-                "cache.schema",
-                format!("{} is not \"{SCHEMA}\"", shown(&path)),
-            )),
+            false => Err(refused("cache.schema", format!("{} is not \"{SCHEMA}\"", shown(&path)))),
         }
     }
 
@@ -183,16 +172,11 @@ fn now(folder: &Path, name: &str) -> Option<Digest> {
 /// Does a film's distance function ask for the time, a frame or a track? It gets them by one argument,
 /// so a file that names this argument anywhere but in a declaration may.
 fn asks_for_the_moment(folder: &Path, files: &[(String, Digest)]) -> bool {
-    let own = files
-        .iter()
-        .filter_map(|(name, _)| name.strip_prefix("film/"));
-    own.filter_map(|name| read_file(folder.join(name)))
-        .any(|bytes| {
-            let text = String::from_utf8_lossy(&bytes).replace("FilmMoment moment", "");
-            ["moment", "VALUE_", "filmValue", "FilmMoment"]
-                .iter()
-                .any(|word| text.contains(word))
-        })
+    let own = files.iter().filter_map(|(name, _)| name.strip_prefix("film/"));
+    own.filter_map(|name| read_file(folder.join(name))).any(|bytes| {
+        let text = String::from_utf8_lossy(&bytes).replace("FilmMoment moment", "");
+        ["moment", "VALUE_", "filmValue", "FilmMoment"].iter().any(|word| text.contains(word))
+    })
 }
 
 impl Field {
@@ -220,15 +204,8 @@ impl Field {
 
     /// Would sampling it now give the same?
     pub fn holds(&self, scene: &Scene, time: &FilmTime, folder: &Path, plan: &Plan) -> bool {
-        let files = self
-            .files
-            .iter()
-            .all(|(name, digest)| now(folder, name) == Some(*digest));
-        let main = scene
-            .film
-            .distance
-            .as_ref()
-            .map(|file| format!("film/{file}"));
+        let files = self.files.iter().all(|(name, digest)| now(folder, name) == Some(*digest));
+        let main = scene.film.distance.as_ref().map(|file| format!("film/{file}"));
         let named = main.is_some_and(|main| self.files.iter().any(|(name, _)| *name == main));
         let moment = self.moment.as_ref().is_none_or(|(tick, tracks)| {
             let at = plan.fall.at;
@@ -266,8 +243,7 @@ pub fn belongs(
         (Some(field), Some(_)) if field.holds(scene, time, folder, &plan) => Some(field.grid),
         _ => return Ok(false),
     };
-    Ok(same_words
-        || manifest.asked == simulation.fall.seconds && manifest.source == plan.source(field))
+    Ok(same_words || manifest.asked == simulation.fall.seconds && manifest.source == plan.source(field))
 }
 
 /// The stored places of one object.
@@ -287,10 +263,7 @@ struct Inner {
 impl Stored for Track {
     fn places(&self, tick: Tick) -> Result<Arc<Places>, Error> {
         let gone = Tick((tick.0 - self.at.0).clamp(0, self.length.0));
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut inner = self.inner.lock().unwrap_or_else(|poison| poison.into_inner());
         if let Some((_, places)) = inner.kept.iter().find(|(own, _)| *own == gone) {
             return Ok(places.clone());
         }
@@ -298,12 +271,8 @@ impl Stored for Track {
         let table = inner.seconds[second].at(gone)?;
         let mut columns = table.columns;
         let mut take = |name: &str| columns.remove(&Name::new(name).expect("a valid name"));
-        let (Some(Column::Vec3(place)), Some(Column::Turn(turn))) = (take("place"), take("turn"))
-        else {
-            return Err(refused(
-                "cache.damaged",
-                "a stored second has no places or turns".into(),
-            ));
+        let (Some(Column::Vec3(place)), Some(Column::Turn(turn))) = (take("place"), take("turn")) else {
+            return Err(refused("cache.damaged", "a stored second has no places or turns".into()));
         };
         let places = Arc::new(Places { place, turn });
         if inner.kept.len() == KEPT {
@@ -356,25 +325,17 @@ pub fn open(scene: &Scene, time: &FilmTime, folder: &Path) -> Result<Baked, Erro
         let manifest = Manifest::read(&home)?.ok_or_else(|| {
             refused(
                 "cache.missing",
-                format!(
-                    "\"{name}\" is simulated, and it has not been baked: {} is not there",
-                    shown(&home.join(MANIFEST))
-                ),
+                format!("\"{name}\" is simulated, and it has not been baked: {} is not there", shown(&home.join(MANIFEST))),
             )
         })?;
         if !belongs(&manifest, scene, time, folder, &simulation)? {
             return Err(refused(
                 "cache.outdated",
-                format!(
-                    "the bake of \"{name}\" was made from other values: a piece, what is in its way, or a knob has changed"
-                ),
+                format!("the bake of \"{name}\" was made from other values: a piece, what is in its way, or a knob has changed"),
             ));
         }
         for object in &simulation.objects {
-            let parts = manifest
-                .parts
-                .iter()
-                .filter(|part| part.object == object.name);
+            let parts = manifest.parts.iter().filter(|part| part.object == object.name);
             let seconds = parts
                 .zip(&manifest.stretches)
                 .map(|(part, source)| second(&home, part, *source))
@@ -382,10 +343,7 @@ pub fn open(scene: &Scene, time: &FilmTime, folder: &Path) -> Result<Baked, Erro
             if seconds.is_empty() || seconds.len() != manifest.stretches.len() {
                 return Err(refused(
                     "cache.damaged",
-                    format!(
-                        "the bake of \"{name}\" lacks seconds of \"{}\"",
-                        object.name
-                    ),
+                    format!("the bake of \"{name}\" lacks seconds of \"{}\"", object.name),
                 ));
             }
             let track = Track {
@@ -403,11 +361,7 @@ pub fn open(scene: &Scene, time: &FilmTime, folder: &Path) -> Result<Baked, Erro
             digest: Digest::of(&parts),
             at: simulation.fall.at,
             end: simulation.fall.at + manifest.length,
-            objects: simulation
-                .objects
-                .iter()
-                .map(|object| object.name.clone())
-                .collect(),
+            objects: simulation.objects.iter().map(|object| object.name.clone()).collect(),
         });
     }
     Ok(baked)
@@ -421,14 +375,10 @@ pub(crate) fn second(home: &Path, part: &Part, source: Digest) -> Result<Reader<
         error.next = "rendom bake --scene scene.json".into();
         error
     };
-    let file = File::open(&path)
-        .map_err(|error| refused("cache.damaged", format!("{}: {error}", shown(&path))))?;
+    let file = File::open(&path).map_err(|error| refused("cache.damaged", format!("{}: {error}", shown(&path))))?;
     let reader = Reader::open(file, source).map_err(named)?;
     match reader.identity() == part.identity {
         true => Ok(reader),
-        false => Err(refused(
-            "cache.damaged",
-            format!("{} is not the file the manifest names", shown(&path)),
-        )),
+        false => Err(refused("cache.damaged", format!("{} is not the file the manifest names", shown(&path)))),
     }
 }

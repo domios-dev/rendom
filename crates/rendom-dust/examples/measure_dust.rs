@@ -27,10 +27,7 @@ fn main() {
     {
         let read = |file: &str| rendom_output::read_png(Path::new(file)).expect("a picture");
         let config = PreviewFinalConfig::default();
-        println!(
-            "{:?}",
-            check_preview_vs_final(&read(preview), &read(last), config)
-        );
+        println!("{:?}", check_preview_vs_final(&read(preview), &read(last), config));
         return;
     }
     let file = Path::new(words.first().expect("a scene"));
@@ -43,19 +40,10 @@ fn main() {
     let read = begin.elapsed();
     let gpu = Device::new(DeviceOptions::default()).expect("a card");
     let quality = Quality::named("final").expect("a quality");
-    let film = Film {
-        scene: &scene,
-        time: &time,
-        folder,
-    };
+    let film = Film { scene: &scene, time: &time, folder };
     let begin = Instant::now();
     let mut renderer = Renderer::new(&gpu, film, &quality).expect("a film that can be drawn");
-    println!(
-        "{}: read in {:.1} s, ready in {:.1} s",
-        file.display(),
-        read.as_secs_f32(),
-        begin.elapsed().as_secs_f32()
-    );
+    println!("{}: read in {:.1} s, ready in {:.1} s", file.display(), read.as_secs_f32(), begin.elapsed().as_secs_f32());
 
     let mut passes: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     let (mut card, mut wall, mut longest) = (vec![], vec![], 0.0_f64);
@@ -74,24 +62,15 @@ fn main() {
             passes.entry(pass.name).or_default().push(pass.ms);
         }
     }
-    let mut lines: Vec<([f64; 2], String)> = passes
-        .into_iter()
-        .map(|(name, all)| (middle_and_most(all), name))
-        .collect();
+    let mut lines: Vec<([f64; 2], String)> =
+        passes.into_iter().map(|(name, all)| (middle_and_most(all), name)).collect();
     lines.sort_by(|a, b| b.0[0].total_cmp(&a.0[0]));
     for ([middle, most], name) in lines.iter().filter(|line| line.0[0] >= 0.05) {
         println!("  {name:<20} {middle:>9.2} / {most:>9.2} ms");
     }
     let ([gpu_ms, gpu_most], [wall_ms, wall_most]) = (middle_and_most(card), middle_and_most(wall));
     println!("  frame on the card    {gpu_ms:>9.1} / {gpu_most:>9.1} ms");
-    println!(
-        "  frame by the clock   {wall_ms:>9.1} / {wall_most:>9.1} ms, {:.0} frames per hour",
-        3.6e6 / wall_ms
-    );
+    println!("  frame by the clock   {wall_ms:>9.1} / {wall_most:>9.1} ms, {:.0} frames per hour", 3.6e6 / wall_ms);
     let (used, there) = gpu.memory_use();
-    println!(
-        "  longest piece of work {longest:.0} ms; memory of the card {:.0} of {:.0} MB",
-        used as f64 / 1e6,
-        there as f64 / 1e6
-    );
+    println!("  longest piece of work {longest:.0} ms; memory of the card {:.0} of {:.0} MB", used as f64 / 1e6, there as f64 / 1e6);
 }

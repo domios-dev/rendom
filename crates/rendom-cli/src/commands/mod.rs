@@ -174,11 +174,7 @@ pub(crate) fn load_time(
     } else {
         FilmTime::read(&shown(&path), &text)?
     };
-    let clock_revision = if is_clock {
-        read_scene_revision(&path)
-    } else {
-        0
-    };
+    let clock_revision = if is_clock { read_scene_revision(&path) } else { 0 };
     Ok(LoadedTime {
         path,
         time,
@@ -276,9 +272,9 @@ pub(super) fn parse_range(range: &str, time: &FilmTime, usage: &str) -> Result<(
     let start_raw = resolve_frame_raw(start_expr, time)?;
     let end_raw = resolve_frame_raw(end_expr, time)?;
     let end_excl = if inclusive {
-        end_raw
-            .checked_add(1)
-            .ok_or_else(|| usage_error(format!("--range \"{range}\" end overflows"), usage))?
+        end_raw.checked_add(1).ok_or_else(|| {
+            usage_error(format!("--range \"{range}\" end overflows"), usage)
+        })?
     } else {
         end_raw
     };
@@ -292,10 +288,7 @@ pub(super) fn parse_range(range: &str, time: &FilmTime, usage: &str) -> Result<(
                 total - 1
             )
         } else {
-            format!(
-                "use a range inside 0f..{total}f (frames 0f..={}f)",
-                total - 1
-            )
+            format!("use a range inside 0f..{total}f (frames 0f..={}f)", total - 1)
         };
         return Err(Error::new(
             Failure::NotFound,
@@ -308,7 +301,9 @@ pub(super) fn parse_range(range: &str, time: &FilmTime, usage: &str) -> Result<(
     }
     if start_raw >= end_excl {
         return Err(usage_error(
-            format!("--range \"{range}\" is empty or reversed ({start_raw}..{end_excl})"),
+            format!(
+                "--range \"{range}\" is empty or reversed ({start_raw}..{end_excl})"
+            ),
             usage,
         ));
     }
@@ -360,11 +355,7 @@ pub(super) fn default_job_dir_for_scene(out_dir: &Path, scene_path: &Path) -> Pa
             }
         })
         .collect();
-    let stem = if stem.is_empty() {
-        "scene"
-    } else {
-        stem.as_str()
-    };
+    let stem = if stem.is_empty() { "scene" } else { stem.as_str() };
     out_dir.join(".jobs").join(format!("{stem}_{short_hash}"))
 }
 

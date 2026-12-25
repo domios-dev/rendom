@@ -319,24 +319,15 @@ fn light_may_pass_by_an_object() {
         assert_eq!(Scene::read("again", &written).unwrap(), scene);
     }
     let field = word("\"name\": \"ball\"", false).unwrap_err();
-    assert_eq!(
-        (field.code.as_str(), field.place.is_some()),
-        ("scene.casts", true)
-    );
+    assert_eq!((field.code.as_str(), field.place.is_some()), ("scene.casts", true));
 }
 
 #[test]
 fn keys_whose_strikes_have_changed_places_are_an_error_and_no_value() {
     let read = |tracks: &str, camera: &str| {
         let text = text("scene.json")
-            .replace(
-                r#"[{"at": 0, "value": 0, "ease": "hold"}, {"at": "box.hit", "value": 1}]"#,
-                tracks,
-            )
-            .replace(
-                r#"{"at": "cut", "pos": [0.5"#,
-                &format!(r#"{{"at": {camera}, "pos": [0.5"#),
-            );
+            .replace(r#"[{"at": 0, "value": 0, "ease": "hold"}, {"at": "box.hit", "value": 1}]"#, tracks)
+            .replace(r#"{"at": "cut", "pos": [0.5"#, &format!(r#"{{"at": {camera}, "pos": [0.5"#));
         Scene::read("scene.json", &text).unwrap()
     };
     let strikes = |a, b| {
@@ -349,8 +340,7 @@ fn keys_whose_strikes_have_changed_places_are_an_error_and_no_value() {
     let keys = r#"[{"at": "s.a", "value": 10}, {"at": "s.b", "value": 20}]"#;
     let good = r#"[{"at": 0, "value": 10}]"#;
     let track = read(keys, "\"cut\"");
-    let value =
-        |strikes: &Strikes| state_at(&track, strikes, Tick(75_000)).map(|state| state.values);
+    let value = |strikes: &Strikes| state_at(&track, strikes, Tick(75_000)).map(|state| state.values);
     let middle = value(&strikes(50_000, 100_000)).unwrap();
     assert_eq!(middle.values().next(), Some(&15.0));
     // The voice was spoken anew: now s.b comes first, or both at once.
@@ -408,9 +398,7 @@ fn everything_invalid_is_found_in_one_run() {
         members: vec![name(member)],
         scale: None,
     };
-    scene
-        .groups
-        .extend([ring("a", "b"), ring("b", "a"), ring("c", "c")]);
+    scene.groups.extend([ring("a", "b"), ring("b", "a"), ring("c", "c")]);
     scene.tracks.values_mut().next().unwrap().keys.clear();
     scene.shots[0].shutter = -0.5;
     scene.shots[1].shutter = 1.5;
@@ -457,10 +445,7 @@ fn everything_invalid_is_found_in_one_run() {
 fn a_mark_in_front_of_scene_or_table_does_no_harm() {
     let marked = |text: &str| format!("\u{feff}{text}");
     let (scene, _) = fixture();
-    assert_eq!(
-        Scene::read("scene.json", &marked(&text("scene.json"))).unwrap(),
-        scene
-    );
+    assert_eq!(Scene::read("scene.json", &marked(&text("scene.json"))).unwrap(), scene);
     // Lines are counted as before.
     let broken = marked(&text("scene.json").replace("\"class\": \"stage\"", "\"klass\": 1"));
     let place = Scene::read("scene.json", &broken).unwrap_err().place;
@@ -469,8 +454,7 @@ fn a_mark_in_front_of_scene_or_table_does_no_harm() {
     let table = r#"{"schema": "rendom.table/1", "maker": {"script": "a.py", "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
         "columns": {"id": {"u32": [1]}, "rest_place": {"vec3": [[0, 0, 0]]}, "full_size": {"vec3": [[1, 1, 1]]}}}"#;
     let mut value: serde_json::Value = serde_json::from_str(&text("scene.json")).unwrap();
-    value["objects"][4]["build"] =
-        serde_json::json!({"kind": "pieces", "table": {"file": "wall.json"}});
+    value["objects"][4]["build"] = serde_json::json!({"kind": "pieces", "table": {"file": "wall.json"}});
     let load = |table: String| -> Result<Scene, Error> {
         Scene::load("scene.json", &value.to_string(), |_| Ok(table.clone()))
     };

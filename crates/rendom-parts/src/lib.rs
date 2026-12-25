@@ -64,8 +64,8 @@ mod unfold;
 pub use builtin::{BUILTINS, Builtin, pointed_frame};
 pub use changes::{Changes, OwnChange, PartChange, changes, guard};
 pub use part::{Part, read_parts};
-pub use split::{Split, repeats_a_part, split, split_copies, split_in};
 pub use stones::{EDGES, Mason, STONES, unfold_stones};
+pub use split::{Split, repeats_a_part, split, split_copies, split_in};
 pub use tables::{Cleaned, Job, Made, OldTable, Plan, clean, plan};
 pub use unfold::{Counts, Origin, Unfolded, is_written, unfold, unfold_value};
 

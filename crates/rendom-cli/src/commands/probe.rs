@@ -8,8 +8,8 @@ use rendom_core::math::dot;
 use rendom_core::{Envelope, Error, Failure, FilmTime, FrameRate, Name, Strikes, Tick};
 use rendom_gpu::{Device, DeviceOptions};
 use rendom_layout::{
-    InFrame, ObjectProbe, ScreenBox, default_probe_targets, nearest_names, object_world_box,
-    probe_at, probe_range, probe_shot,
+    InFrame, ObjectProbe, ScreenBox, default_probe_targets, nearest_names, object_world_box, probe_at, probe_range,
+    probe_shot,
 };
 use rendom_render::{Film, Quality, Renderer};
 use rendom_scene::{CameraKey, FrameState, state_at};
@@ -240,10 +240,7 @@ fn film_time(words: &Words, laid: &Laid) -> Result<FilmTime, Error> {
 type Probed = (Name, ObjectProbe, Value);
 
 fn probe(words: &Words) -> Answer {
-    let given = ["--at", "--range", "--shot"]
-        .iter()
-        .filter(|flag| words.has(flag))
-        .count();
+    let given = ["--at", "--range", "--shot"].iter().filter(|flag| words.has(flag)).count();
     if given > 1 {
         return Err(words.wrong("take one of --at, --range and --shot"));
     }
@@ -253,11 +250,7 @@ fn probe(words: &Words) -> Answer {
     let mut names: Vec<&str> = words.plain.iter().map(String::as_str).collect();
     if names.is_empty() && default_probe_targets(solved).is_empty() {
         // Nobody is there and no camera wants anything: then every thing but the ground.
-        let things = solved
-            .scene
-            .objects
-            .iter()
-            .filter(|object| object.class != "stage");
+        let things = solved.scene.objects.iter().filter(|object| object.class != "stage");
         for object in things {
             let owner = laid.owner(object.name.as_str());
             if !names.contains(&owner) {
@@ -285,19 +278,8 @@ fn probe(words: &Words) -> Answer {
     let mut found: Vec<Probed> = Vec::new();
     if let Some(at) = words.get("--at") {
         let when = moment(at, Some(&time))?;
-        let probed = probe_at(
-            solved,
-            &time.strikes,
-            &when,
-            Some(at),
-            Some(time.rate),
-            &names,
-        )?;
-        found.extend(
-            probed
-                .into_iter()
-                .map(|(name, probe)| (name, probe, json!({}))),
-        );
+        let probed = probe_at(solved, &time.strikes, &when, Some(at), Some(time.rate), &names)?;
+        found.extend(probed.into_iter().map(|(name, probe)| (name, probe, json!({}))));
     } else if let Some(range) = words.get("--range") {
         let (from, to) = range
             .split_once("..")
@@ -307,12 +289,7 @@ fn probe(words: &Words) -> Answer {
     } else {
         let shots = match words.get("--shot") {
             Some(shot) => vec![shot],
-            None => solved
-                .scene
-                .shots
-                .iter()
-                .map(|shot| shot.name.as_str())
-                .collect(),
+            None => solved.scene.shots.iter().map(|shot| shot.name.as_str()).collect(),
         };
         for shot in shots {
             for one in counted(probe_shot(solved, &time, shot, &names)?, Some(shot)) {
@@ -343,15 +320,8 @@ fn probe(words: &Words) -> Answer {
                 _ => false,
             };
             one.retain(|key, value| !empty(key, value));
-            let is_person = solved
-                .scene
-                .object(name.as_str())
-                .is_some_and(|object| object.class == "person");
-            let why = match (
-                &words.plain[..],
-                is_person,
-                solved.wanted_subjects.contains(&name),
-            ) {
+            let is_person = solved.scene.object(name.as_str()).is_some_and(|object| object.class == "person");
+            let why = match (&words.plain[..], is_person, solved.wanted_subjects.contains(&name)) {
                 ([_, ..], ..) => "you named it",
                 (_, true, _) => "a person is always asked for; name others: rendom probe NAME",
                 (_, _, true) => "the camera of a shot wishes it; name others: rendom probe NAME",
@@ -362,10 +332,7 @@ fn probe(words: &Words) -> Answer {
                 one.insert("flies".into(), json!(landing));
             }
             let frames = counts.get("total_frames").unwrap_or(&Value::Null);
-            let moment = match (
-                counts.get("shot").and_then(Value::as_str),
-                words.get("--range"),
-            ) {
+            let moment = match (counts.get("shot").and_then(Value::as_str), words.get("--range")) {
                 (Some(shot), _) => format!("the worst of the {frames} frames of shot {shot}"),
                 (_, Some(range)) => format!("the worst of the {frames} frames of {range}"),
                 _ => "the time you gave".to_owned(),
@@ -376,9 +343,7 @@ fn probe(words: &Words) -> Answer {
     }
     next.dedup();
     if next.is_empty() {
-        let middle = data
-            .as_object()
-            .and_then(|all| all.values().next()?["tick"].as_i64());
+        let middle = data.as_object().and_then(|all| all.values().next()?["tick"].as_i64());
         let frame = middle.map_or(0, |tick| time.rate.tick_to_frame(Tick(tick)));
         next.push(format!("rendom frame --at {frame}f"));
     }
@@ -387,49 +352,22 @@ fn probe(words: &Words) -> Answer {
 
 /// A thing that flies, or whose support does, stands on nothing yet. Its contact is judged where both have landed: at
 /// the next such frame, else at the last one before. Says so, or that there is none in the film.
-fn landing(
-    laid: &Laid,
-    time: &FilmTime,
-    name: &Name,
-    probe: &mut ObjectProbe,
-) -> Result<Option<String>, Error> {
+fn landing(laid: &Laid, time: &FilmTime, name: &Name, probe: &mut ObjectProbe) -> Result<Option<String>, Error> {
     let solved = &laid.solved;
-    let Some(support) = probe
-        .stands_on
-        .clone()
-        .filter(|_| probe.gap_m.is_some_and(|gap| gap.abs() > 0.011))
-    else {
+    let Some(support) = probe.stands_on.clone().filter(|_| probe.gap_m.is_some_and(|gap| gap.abs() > 0.011)) else {
         return Ok(None);
     };
-    let of = |name: &Name| {
-        solved
-            .group_members
-            .get(name)
-            .cloned()
-            .unwrap_or_else(|| vec![name.clone()])
-    };
+    let of = |name: &Name| solved.group_members.get(name).cloned().unwrap_or_else(|| vec![name.clone()]);
     // What the support of a declared `on` is follows from the scene; what lies nearest below follows from the flight.
     let mut own = of(name);
     own.extend(of(&support));
-    let own: Vec<_> = solved
-        .scene
-        .objects
-        .iter()
-        .filter(|object| own.contains(&object.name))
-        .collect();
+    let own: Vec<_> = solved.scene.objects.iter().filter(|object| own.contains(&object.name)).collect();
     let flying = |tick: Tick| -> Result<bool, Error> {
         let state = state_at(&solved.scene, &time.strikes, tick)?;
         Ok(own.iter().any(|object| {
-            let now = state
-                .object(object.name.as_str())
-                .and_then(|state| state.space().ok());
+            let now = state.object(object.name.as_str()).and_then(|state| state.space().ok());
             let rest = object_world_box(object);
-            now.is_none_or(|now| {
-                (0..3).any(|i| {
-                    (now.middle[i] - rest.middle[i]).abs() > 1e-4
-                        || (now.size[i] - rest.size[i]).abs() > 1e-4
-                })
-            })
+            now.is_none_or(|now| (0..3).any(|i| (now.middle[i] - rest.middle[i]).abs() > 1e-4 || (now.size[i] - rest.size[i]).abs() > 1e-4))
         }))
     };
     if !flying(probe.tick)? {
@@ -447,76 +385,45 @@ fn landing(
     }
     let Some(frame) = landed else {
         probe.gap_m = None;
-        return Ok(Some(format!(
-            "at frame {here} it or {support} is in the air, and in no frame of the film both rest, so nobody can say how it stands"
-        )));
+        return Ok(Some(format!("at frame {here} it or {support} is in the air, and in no frame of the film both rest, so nobody can say how it stands")));
     };
     let when = rendom_core::When::tick(time.rate.frame_to_tick(frame));
-    let there = probe_at(
-        solved,
-        &time.strikes,
-        &when,
-        None,
-        Some(time.rate),
-        &[name.as_str()],
-    )?;
+    let there = probe_at(solved, &time.strikes, &when, None, Some(time.rate), &[name.as_str()])?;
     let there = there.into_values().next();
     probe.stands_on = there.as_ref().and_then(|there| there.stands_on.clone());
     probe.gap_m = there.and_then(|there| there.gap_m);
-    Ok(Some(format!(
-        "at frame {here} it or {support} is in the air; stands_on and gap_m are those of frame {frame}, where both rest"
-    )))
+    Ok(Some(format!("at frame {here} it or {support} is in the air; stands_on and gap_m are those of frame {frame}, where both rest")))
 }
 
 /// The commands that bring a thing back into the picture or onto its ground. They change the
 /// object of the text, not one member of it.
-fn repairs(
-    laid: &Laid,
-    scene_file: &Path,
-    name: &Name,
-    probe: &ObjectProbe,
-    time: &FilmTime,
-) -> Vec<String> {
+fn repairs(laid: &Laid, scene_file: &Path, name: &Name, probe: &ObjectProbe, time: &FilmTime) -> Vec<String> {
     let owner = laid.owner(name.as_str());
     let written = |list: &str| -> Value {
         let list = laid.written.get(list).and_then(Value::as_array);
-        list.into_iter()
-            .flatten()
-            .find(|one| one["name"] == owner)
-            .cloned()
-            .unwrap_or_default()
+        list.into_iter().flatten().find(|one| one["name"] == owner).cloned().unwrap_or_default()
     };
     let (object, is_group) = (written("objects"), !written("groups").is_null());
     let mut next = Vec::new();
-    let screen = probe
-        .screen
-        .filter(|_| matches!(probe.in_frame, InFrame::Part | InFrame::No));
+    let screen = probe.screen.filter(|_| matches!(probe.in_frame, InFrame::Part | InFrame::No));
     let state = state_at(&laid.solved.scene, &time.strikes, probe.tick).ok();
     if let Some(screen) = screen {
-        let camera = state
-            .as_ref()
-            .and_then(|state| camera_for(laid, scene_file, name, screen, probe, state, time));
+        let camera = state.as_ref().and_then(|state| camera_for(laid, scene_file, name, screen, probe, state, time));
         let wide = screen.width();
         // A little room to the edge of the picture.
-        let wanted = screen
-            .mid_x()
-            .clamp((wide / 2.0 + 5.0).min(50.0), (95.0 - wide / 2.0).max(50.0));
+        let wanted = screen.mid_x().clamp((wide / 2.0 + 5.0).min(50.0), (95.0 - wide / 2.0).max(50.0));
         let aside = wanted - screen.mid_x();
         if let Some(camera) = camera {
             next.push(camera);
         } else if aside.abs() > 1e-6 && !object["screen"].is_null() {
-            next.push(format!(
-                "rendom scene set {owner}.screen.x {:.0} --dry-run",
-                wanted
-            ));
+            next.push(format!("rendom scene set {owner}.screen.x {:.0} --dry-run", wanted));
         } else if let Some(state) = state.as_ref().filter(|_| aside.abs() > 1e-6) {
             let [across, down] = laid.solved.scene.frame.map(f64::from);
             let half = f64::from(state.camera.vfov).to_radians() * 0.5;
             let metres = aside / 100.0 * 2.0 * probe.depth_m * half.tan() * across / down;
             // The picture's right in the world.
             let right = state.camera.axes()[0];
-            let [x, y] =
-                [right[0], right[1]].map(|way| (f64::from(way) * metres * 10.0).round() / 10.0);
+            let [x, y] = [right[0], right[1]].map(|way| (f64::from(way) * metres * 10.0).round() / 10.0);
             let has = |key: &str| object.get(key).is_some();
             let numbered = has("at") || ((has("left_of") || has("right_of")) && y == 0.0);
             if [x, y] == [0.0, 0.0] {
@@ -524,16 +431,9 @@ fn repairs(
             } else if numbered || is_group {
                 next.push(format!("rendom scene move {owner} {x} {y} 0 --dry-run"));
             } else {
-                let old = |axis: usize| {
-                    object["aside"]
-                        .get(axis)
-                        .and_then(Value::as_f64)
-                        .unwrap_or(0.0)
-                };
+                let old = |axis: usize| object["aside"].get(axis).and_then(Value::as_f64).unwrap_or(0.0);
                 let [x, y] = [x + old(0), y + old(1)].map(|metres| (metres * 10.0).round() / 10.0);
-                next.push(format!(
-                    "rendom scene set {owner}.aside [{x},{y}] --dry-run"
-                ));
+                next.push(format!("rendom scene set {owner}.aside [{x},{y}] --dry-run"));
             }
         }
         if next.is_empty()
@@ -546,19 +446,13 @@ fn repairs(
             next.push(format!("rendom camera solve {}", state.shot));
         }
     } else if probe.in_frame == InFrame::Unknown {
-        next.push(format!(
-            "rendom frame --at {}f",
-            time.rate.tick_to_frame(probe.tick)
-        ));
+        next.push(format!("rendom frame --at {}f", time.rate.tick_to_frame(probe.tick)));
     }
     if let Some(gap) = probe.gap_m.filter(|gap| gap.abs() > 0.011) {
         if object.get("on").is_some() {
             next.push(format!("rendom scene set {owner}.lift 0 --dry-run"));
         } else if object.get("at").is_some() {
-            next.push(format!(
-                "rendom scene move {owner} 0 0 {} --dry-run",
-                tidy(json!(-gap))
-            ));
+            next.push(format!("rendom scene move {owner} 0 0 {} --dry-run", tidy(json!(-gap))));
         }
     }
     next
@@ -575,40 +469,16 @@ fn camera_for(
     state: &FrameState,
     time: &FilmTime,
 ) -> Option<String> {
-    let shot = laid
-        .solved
-        .scene
-        .shots
-        .iter()
-        .find(|shot| shot.name == state.shot)?;
-    let at_or_before = |key: &&CameraKey| {
-        key.at
-            .resolve(&time.strikes)
-            .is_ok_and(|at| at <= probe.tick)
-    };
-    let key = shot
-        .camera
-        .iter()
-        .take_while(at_or_before)
-        .count()
-        .saturating_sub(1);
+    let shot = laid.solved.scene.shots.iter().find(|shot| shot.name == state.shot)?;
+    let at_or_before = |key: &&CameraKey| key.at.resolve(&time.strikes).is_ok_and(|at| at <= probe.tick);
+    let key = shot.camera.iter().take_while(at_or_before).count().saturating_sub(1);
     let all = wishes(&laid.written);
-    let mut of_shot = all
-        .iter()
-        .filter(|wish| wish.shot == state.shot.as_str() && wish.key == key);
+    let mut of_shot = all.iter().filter(|wish| wish.shot == state.shot.as_str() && wish.key == key);
     let owner = laid.owner(name.as_str());
-    if let Some(wish) = of_shot
-        .clone()
-        .find(|wish| wish.thing == owner || wish.thing == name.as_str())
-    {
+    if let Some(wish) = of_shot.clone().find(|wish| wish.thing == owner || wish.thing == name.as_str()) {
         return Some(match laid.height_that_fits(scene_file, wish, probe.tick) {
-            Some(height) if height < wish.height => {
-                format!("rendom scene set {} {height} --dry-run", wish.path)
-            }
-            _ => format!(
-                "rendom scene set {} 50 --dry-run",
-                wish.path.replace(".height", ".x")
-            ),
+            Some(height) if height < wish.height => format!("rendom scene set {} {height} --dry-run", wish.path),
+            _ => format!("rendom scene set {} 50 --dry-run", wish.path.replace(".height", ".x")),
         });
     }
     let (wide, high) = (screen.width(), screen.height());
@@ -618,25 +488,12 @@ fn camera_for(
     }
     if of_shot.next().is_some() {
         // The camera follows another thing: smaller there means more round it.
-        let wish = all
-            .iter()
-            .find(|wish| wish.shot == state.shot.as_str() && wish.key == key)?;
+        let wish = all.iter().find(|wish| wish.shot == state.shot.as_str() && wish.key == key)?;
         let times = (90.0 / wide.max(high)).min(0.9);
-        return Some(format!(
-            "rendom scene set {} {:.0} --dry-run",
-            wish.path,
-            (wish.height * times).max(1.0)
-        ));
+        return Some(format!("rendom scene set {} {:.0} --dry-run", wish.path, (wish.height * times).max(1.0)));
     }
-    let written = laid.written["shots"]
-        .as_array()?
-        .iter()
-        .find(|one| one["name"] == state.shot.as_str())?;
-    let step = if written["camera"].is_array() {
-        format!(".{key}")
-    } else {
-        String::new()
-    };
+    let written = laid.written["shots"].as_array()?.iter().find(|one| one["name"] == state.shot.as_str())?;
+    let step = if written["camera"].is_array() { format!(".{key}") } else { String::new() };
     let camera = &shot.camera.get(key)?.camera;
     let round = |x: f64| (x * 10.0).round() / 10.0;
     if wide > 95.0 || high > 95.0 {
@@ -648,37 +505,20 @@ fn camera_for(
         };
         return Some(format!(
             "rendom scene set {}.camera{step}.pos [{},{},{}] --dry-run",
-            state.shot,
-            back(0),
-            back(1),
-            back(2)
+            state.shot, back(0), back(1), back(2)
         ));
     }
     let off = screen.mid_y() - screen.mid_y().clamp(high / 2.0 + 5.0, 95.0 - high / 2.0);
-    let far = (0..3)
-        .map(|i| f64::from(camera.target[i] - camera.pos[i]).powi(2))
-        .sum::<f64>()
-        .sqrt();
+    let far = (0..3).map(|i| f64::from(camera.target[i] - camera.pos[i]).powi(2)).sum::<f64>().sqrt();
     let metres = off / 100.0 * 2.0 * far * (f64::from(camera.vfov).to_radians() * 0.5).tan();
     let z = round(f64::from(camera.target[2]) - metres);
-    Some(format!(
-        "rendom scene set {}.camera{step}.target.z {z} --dry-run",
-        state.shot
-    ))
+    Some(format!("rendom scene set {}.camera{step}.target.z {z} --dry-run", state.shot))
 }
 
 /// What of the wished things the edge of the picture cuts off, and the height that would fit.
-fn cut_off(
-    laid: &Laid,
-    scene_file: &Path,
-    shot: &rendom_scene::Shot,
-    at: Option<Tick>,
-) -> Result<(Vec<Value>, Vec<String>), Error> {
+fn cut_off(laid: &Laid, scene_file: &Path, shot: &rendom_scene::Shot, at: Option<Tick>) -> Result<(Vec<Value>, Vec<String>), Error> {
     let (mut cut, mut next) = (Vec::new(), Vec::new());
-    for wish in wishes(&laid.written)
-        .iter()
-        .filter(|wish| wish.shot == shot.name.as_str())
-    {
+    for wish in wishes(&laid.written).iter().filter(|wish| wish.shot == shot.name.as_str()) {
         let Some(key) = shot.camera.get(wish.key) else {
             continue;
         };
@@ -689,25 +529,14 @@ fn cut_off(
         let Some(screen) = laid.on_screen(&wish.thing, tick) else {
             continue;
         };
-        let edges = [
-            ("left", screen.x0 < 0.0),
-            ("right", screen.x1 > 100.0),
-            ("top", screen.y0 < 0.0),
-            ("bottom", screen.y1 > 100.0),
-        ];
-        let sides: Vec<&str> = edges
-            .iter()
-            .filter(|(_, cut)| *cut)
-            .map(|(side, _)| *side)
-            .collect();
+        let edges = [("left", screen.x0 < 0.0), ("right", screen.x1 > 100.0), ("top", screen.y0 < 0.0), ("bottom", screen.y1 > 100.0)];
+        let sides: Vec<&str> = edges.iter().filter(|(_, cut)| *cut).map(|(side, _)| *side).collect();
         if sides.is_empty() {
             continue;
         }
         let fits = laid.height_that_fits(scene_file, wish, tick);
         cut.push(json!({"thing": wish.thing, "at": key.at, "sides": sides, "screen": screen, "height": wish.height, "height_that_fits": fits}));
-        next.extend(
-            fits.map(|height| format!("rendom scene set {} {height} --dry-run", wish.path)),
-        );
+        next.extend(fits.map(|height| format!("rendom scene set {} {height} --dry-run", wish.path)));
     }
     Ok((cut, next))
 }
@@ -730,19 +559,11 @@ fn solve(words: &Words) -> Answer {
         Error::new(
             Failure::NotFound,
             "scene.unknown_name",
-            format!(
-                "no shot \"{}\"; nearest: {near}",
-                named.map_or("", String::as_str)
-            ),
+            format!("no shot \"{}\"; nearest: {near}", named.map_or("", String::as_str)),
             "rendom scene show",
         )
     })?;
-    let reports = laid
-        .solved
-        .camera_reports
-        .get(&shot.name)
-        .cloned()
-        .unwrap_or_default();
+    let reports = laid.solved.camera_reports.get(&shot.name).cloned().unwrap_or_default();
     let mut data = match words.get("--at") {
         None => json!(reports.first()),
         Some(at) => {
@@ -752,10 +573,7 @@ fn solve(words: &Words) -> Answer {
                 return Err(Error::new(
                     Failure::NotFound,
                     "clock.outside",
-                    format!(
-                        "{at} lies in shot \"{}\", not in \"{}\"",
-                        state.shot, shot.name
-                    ),
+                    format!("{at} lies in shot \"{}\", not in \"{}\"", state.shot, shot.name),
                     format!("rendom camera solve {} --at {at}", state.shot),
                 ));
             }
@@ -776,15 +594,11 @@ fn solve(words: &Words) -> Answer {
             .collect();
     }
     data["shot"] = json!(shot.name);
-    let at = words
-        .get("--at")
-        .map(|at| moment(at, Some(&time))?.resolve(&time.strikes))
-        .transpose()?;
+    let at = words.get("--at").map(|at| moment(at, Some(&time))?.resolve(&time.strikes)).transpose()?;
     let (cut, mut next) = cut_off(&laid, &words.scene(), shot, at)?;
     if !cut.is_empty() {
         data["cut_by_the_edge"] = json!(cut);
-        data["note"] =
-            json!("all wishes are met, and still the picture does not show the whole of it");
+        data["note"] = json!("all wishes are met, and still the picture does not show the whole of it");
     }
     next.push(format!("rendom probe --shot {}", shot.name));
     Ok((tidy(data), next))
@@ -803,16 +617,9 @@ fn size_of(frame: [u32; 2]) -> [u32; 2] {
 
 fn pick(words: &Words) -> Answer {
     words.exactly::<0>("no words but flags")?;
-    let point = words
-        .get("--screen")
-        .ok_or_else(|| words.wrong("--screen X Y is missing"))?;
-    let at = words
-        .get("--at")
-        .ok_or_else(|| words.wrong("--at T is missing"))?;
-    let numbers: Vec<f64> = point
-        .split(' ')
-        .filter_map(|word| word.parse().ok())
-        .collect();
+    let point = words.get("--screen").ok_or_else(|| words.wrong("--screen X Y is missing"))?;
+    let at = words.get("--at").ok_or_else(|| words.wrong("--at T is missing"))?;
+    let numbers: Vec<f64> = point.split(' ').filter_map(|word| word.parse().ok()).collect();
     let [x, y] = numbers[..] else {
         return Err(words.wrong(format!("--screen {point} is not two numbers")));
     };
@@ -834,39 +641,20 @@ fn pick(words: &Words) -> Answer {
     };
     let gpu = Device::new(DeviceOptions::default()).map_err(rendom_render::error::of_card)?;
     let folder = path.parent().unwrap_or(Path::new("."));
-    let film = Film {
-        scene,
-        time: &time,
-        folder,
-    };
+    let film = Film { scene, time: &time, folder };
     let mut renderer = Renderer::new(&gpu, film, &quality)?;
     let started = renderer.start(frame)?;
     let drawn = renderer.finish(started)?;
-    log(
-        "pick",
-        format!(
-            "frame {frame}, one sample, {:.1} ms on the card",
-            drawn.report.gpu_ms
-        ),
-    );
+    log("pick", format!("frame {frame}, one sample, {:.1} ms on the card", drawn.report.gpu_ms));
 
     let [width, height] = quality.size;
     let cell = |share: f64, count: u32| ((share / 100.0 * f64::from(count)) as u32).min(count - 1);
     let [across, down] = [cell(x, width), cell(y, height)];
     let index = (down * width + across) as usize;
     let layer = |name: &str| {
-        drawn
-            .frame
-            .layer(name)
-            .map(|layer| layer.image())
-            .ok_or_else(|| {
-                Error::new(
-                    Failure::Engine,
-                    "render.no_layer",
-                    format!("the frame has no layer {name}"),
-                    "this is a fault of the engine, not of the scene",
-                )
-            })
+        drawn.frame.layer(name).map(|layer| layer.image()).ok_or_else(|| {
+            Error::new(Failure::Engine, "render.no_layer", format!("the frame has no layer {name}"), "this is a fault of the engine, not of the scene")
+        })
     };
     let ids = layer("ids")?.pixels().as_u32();
     let depths = layer("depth")?.pixels().as_f32();
@@ -886,19 +674,11 @@ fn pick(words: &Words) -> Answer {
         "at": at, "frame": frame, "screen": [x, y], "pixel": [across, down],
         "object": null, "stone": null, "look": null, "distance_m": null,
     });
-    let Some(object) = scene
-        .objects
-        .iter()
-        .find(|one| one.id().0 == object && object != 0)
-    else {
+    let Some(object) = scene.objects.iter().find(|one| one.id().0 == object && object != 0) else {
         data["what"] = json!("nothing is there: the ray meets no object, only sky or air");
         return Ok((data, vec!["rendom probe".into()]));
     };
-    let state = state_at(
-        scene,
-        &time.strikes,
-        time.rate.frame_to_tick(i64::from(frame)),
-    )?;
+    let state = state_at(scene, &time.strikes, time.rate.frame_to_tick(i64::from(frame)))?;
     let place = [across, down].map(|cell| cell as f32 + 0.5);
     let place = [place[0] / width as f32, place[1] / height as f32];
     let way = state.camera.direction(place, width as f32 / height as f32);
@@ -917,10 +697,7 @@ fn pick(words: &Words) -> Answer {
     }
     // What can be changed is the object of the text: one of its knobs, or its look.
     let objects = laid.written["objects"].as_array();
-    let written = objects
-        .into_iter()
-        .flatten()
-        .find(|one| one["name"] == owner);
+    let written = objects.into_iter().flatten().find(|one| one["name"] == owner);
     let written = written.unwrap_or(&Value::Null);
     let part = written["part"].as_str().unwrap_or_default();
     let knobs = laid.written["parts"][part]["with"].as_object();

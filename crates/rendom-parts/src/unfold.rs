@@ -91,10 +91,7 @@ pub fn is_written(scene: &Value) -> bool {
                 .is_some_and(|v| v.iter().any(Value::is_string))
         };
         has(entry, &PLACE[1..])
-            || has(
-                entry,
-                &["part", "with", "repeat", "land", "hangs", "into", "motion"],
-            )
+            || has(entry, &["part", "with", "repeat", "land", "hangs", "into", "motion"])
             || entry.get("size").is_some_and(texts)
             || entry
                 .get("at")
@@ -258,29 +255,21 @@ impl Unfolded {
         }
         let mut layout = self.typed(scene)?;
         for object in &mut layout.objects {
-            if let Build::Pieces {
-                table, operators, ..
-            }
-            | Build::Points { table, operators } = &mut object.build
+            if let Build::Pieces { table, operators, .. } | Build::Points { table, operators } =
+                &mut object.build
             {
                 if let Some(own) = tables.remove(object.name.as_str()) {
                     *table = own;
                 }
                 // the middle of the air that carries points, for a table whose maker knows nothing of it
-                let drifts = operators
-                    .nodes
-                    .iter()
-                    .any(|node| node.operator.as_str() == "drift");
+                let drifts = operators.nodes.iter().any(|node| node.operator.as_str() == "drift");
                 if drifts && table.is_points() && table.column("air_place").is_none() {
                     let middle = rendom_core::Column::Vec3(vec![[0.0; 3]; table.rows()]);
                     *table = std::mem::take(table).with("air_place", middle);
                 }
                 if let Some(overlay) = self.table_motions.get(object.name.as_str()) {
-                    let op_names: Vec<&str> = operators
-                        .nodes
-                        .iter()
-                        .map(|n| n.operator.as_str())
-                        .collect();
+                    let op_names: Vec<&str> =
+                        operators.nodes.iter().map(|n| n.operator.as_str()).collect();
                     apply_table_motion_overlay(table, object.yaw, &op_names, overlay)
                         .map_err(|e| self.placed(e))?;
                 }
@@ -393,25 +382,15 @@ impl Unfolded {
 /// What is wrong with the camera of a shot, by its keys. The two forms it can have hide this from
 /// the reader of the text.
 fn wrong_camera(shot: &str, camera: &Value) -> Option<Error> {
-    const KEYS: [&str; 9] = [
-        "eye_z", "vfov", "round", "want", "pos", "target", "focus", "aperture", "shift",
-    ];
+    const KEYS: [&str; 9] = ["eye_z", "vfov", "round", "want", "pos", "target", "focus", "aperture", "shift"];
     let (all, timed) = match camera {
         Value::Array(keys) => (keys.iter().collect(), true),
         one => (vec![one], false),
     };
     for (i, camera) in all.into_iter().enumerate() {
-        let path = if timed {
-            format!("{shot}.camera.{i}")
-        } else {
-            format!("{shot}.camera")
-        };
+        let path = if timed { format!("{shot}.camera.{i}") } else { format!("{shot}.camera") };
         let Some(camera) = camera.as_object() else {
-            return Some(refused(
-                "scene.invalid_value",
-                format!("{path} is no camera"),
-                "rendom guide camera",
-            ));
+            return Some(refused("scene.invalid_value", format!("{path} is no camera"), "rendom guide camera"));
         };
         let known = |key: &str| KEYS.contains(&key) || (timed && ["at", "ease"].contains(&key));
         if let Some(key) = camera.keys().find(|key| !known(key)) {
@@ -427,27 +406,16 @@ fn wrong_camera(shot: &str, camera: &Value) -> Option<Error> {
             let near = rendom_layout::nearest_names(asked, all.iter().copied(), all.len());
             return Some(refused(
                 "scene.unknown_key",
-                format!(
-                    "{path} has no key \"{key}\"; nearest: {}; all of them: {}",
-                    near[0],
-                    near.join(", ")
-                ),
+                format!("{path} has no key \"{key}\"; nearest: {}; all of them: {}", near[0], near.join(", ")),
                 "rendom guide camera; round is the way round the thing in degrees",
             ));
         }
         let wrong = match timed {
-            true => serde_json::from_value::<rendom_layout::LayoutCameraKey>(camera.clone().into())
-                .err(),
-            false => {
-                serde_json::from_value::<rendom_layout::CameraSpec>(camera.clone().into()).err()
-            }
+            true => serde_json::from_value::<rendom_layout::LayoutCameraKey>(camera.clone().into()).err(),
+            false => serde_json::from_value::<rendom_layout::CameraSpec>(camera.clone().into()).err(),
         };
         if let Some(error) = wrong {
-            return Some(refused(
-                "scene.invalid_value",
-                format!("{path}: {error}"),
-                "rendom guide camera",
-            ));
+            return Some(refused("scene.invalid_value", format!("{path}: {error}"), "rendom guide camera"));
         }
     }
     None
@@ -593,11 +561,7 @@ impl Work {
             let name = name_of(object).to_owned();
             let stones = crate::stones::unfold_in(object);
             stones.map_err(|error| self.at(error, &name))?;
-            let Some(made_by) = object
-                .get("build")
-                .and_then(|b| b.pointer("/table/made_by"))
-                .cloned()
-            else {
+            let Some(made_by) = object.get("build").and_then(|b| b.pointer("/table/made_by")).cloned() else {
                 continue;
             };
             // Without a size the check has more to say than this.
@@ -744,9 +708,7 @@ impl Work {
         let mut objects = Vec::new();
         // Upwards each copy stands on the one before, in its middle.
         let pile = entry.get("repeat").filter(|repeat| repeat["along"] == "z");
-        let gap = pile
-            .and_then(|repeat| repeat["gap"].as_f64())
-            .unwrap_or(0.0);
+        let gap = pile.and_then(|repeat| repeat["gap"].as_f64()).unwrap_or(0.0);
         let below = copies.iter().map(|copy| {
             let mut place = Entry::from_iter([("on".to_owned(), copy.name.as_str().into())]);
             if gap != 0.0 {
@@ -756,15 +718,11 @@ impl Work {
         });
         let places: Vec<Entry> = match pile {
             None => copies.iter().map(|_| place.clone()).collect(),
-            Some(_) => std::iter::once(place)
-                .chain(below)
-                .take(copies.len())
-                .collect(),
+            Some(_) => std::iter::once(place).chain(below).take(copies.len()).collect(),
         };
         let total_copies = copies.len();
         let entry_motion = entry.get("motion").cloned();
-        for (copy_idx, ((copy, spot), place)) in copies.iter().zip(&spots).zip(&places).enumerate()
-        {
+        for (copy_idx, ((copy, spot), place)) in copies.iter().zip(&spots).zip(&places).enumerate() {
             let origin = |member: Option<&str>| Origin {
                 object: name.to_owned(),
                 part: copy.uses.as_ref().map(|uses| uses.part.name.clone()),
@@ -783,13 +741,7 @@ impl Work {
                 PLACE.iter().for_each(|key| drop(one.remove(*key)));
                 one.extend(carry(place, spot));
                 if let Some(motion) = &entry_motion {
-                    apply_motion_to_member(
-                        &mut one,
-                        motion,
-                        copy_idx,
-                        total_copies,
-                        &mut out.table_motions,
-                    )?;
+                    apply_motion_to_member(&mut one, motion, copy_idx, total_copies, &mut out.table_motions)?;
                 }
                 let mut one = Value::Object(one);
                 own_stones(&mut one, &copy.name)?;
@@ -799,13 +751,7 @@ impl Work {
             let mut made = self.place_members(entry, place, uses, spot, size, yaw)?;
             if let Some(motion) = &entry_motion {
                 for member in &mut made {
-                    apply_motion_to_member(
-                        member,
-                        motion,
-                        copy_idx,
-                        total_copies,
-                        &mut out.table_motions,
-                    )?;
+                    apply_motion_to_member(member, motion, copy_idx, total_copies, &mut out.table_motions)?;
                 }
             }
             let names: Vec<&str> = made.iter().map(name_of).collect();
@@ -1141,9 +1087,7 @@ fn own_size(
         if read.by != 1.0 {
             return Err(refused(
                 "size.invalid_ref",
-                format!(
-                    "{value} takes a share of another thing; only a member of a part can do that"
-                ),
+                format!("{value} takes a share of another thing; only a member of a part can do that"),
                 "write metres, or a whole measure with metres: \"lawn-2\"",
             ));
         }
@@ -1495,7 +1439,9 @@ pub(crate) fn apply_motion_to_member(
     if kind == "solid"
         && let Some(extra_src) = motion_map.get("extra").and_then(Value::as_object)
     {
-        let extra_dst = build_map.entry("extra").or_insert_with(|| json!({}));
+        let extra_dst = build_map
+            .entry("extra")
+            .or_insert_with(|| json!({}));
         if let Some(dst) = extra_dst.as_object_mut() {
             for (col_name, col_val) in extra_src {
                 let mut val = col_val.clone();
@@ -1543,7 +1489,9 @@ pub(crate) fn apply_motion_to_member(
     }
 
     if !ops.is_empty() {
-        let existing_ops = build_map.entry("operators").or_insert_with(|| json!([]));
+        let existing_ops = build_map
+            .entry("operators")
+            .or_insert_with(|| json!([]));
         if let Some(list) = existing_ops.as_array_mut() {
             let prev_last = list
                 .last()
@@ -1693,10 +1641,7 @@ fn apply_table_motion_overlay(
         if arrive_shift != 0
             && let Some(vals) = cur.i32s("arrive")
         {
-            let shifted: Vec<i32> = vals
-                .iter()
-                .map(|&v| v.saturating_add(arrive_shift))
-                .collect();
+            let shifted: Vec<i32> = vals.iter().map(|&v| v.saturating_add(arrive_shift)).collect();
             cur = cur.with("arrive", rendom_core::Column::I32(shifted));
         }
     }
@@ -1705,10 +1650,7 @@ fn apply_table_motion_overlay(
         if let Some(off) = offset {
             cur = cur.with("hang_offset", rendom_core::Column::Vec3(vec![off; n]));
         } else if cur.column("hang_offset").is_none() {
-            cur = cur.with(
-                "hang_offset",
-                rendom_core::Column::Vec3(vec![[0.0, 0.0, 2.0]; n]),
-            );
+            cur = cur.with("hang_offset", rendom_core::Column::Vec3(vec![[0.0, 0.0, 2.0]; n]));
         }
     }
 
@@ -1755,10 +1697,7 @@ fn apply_table_motion_overlay(
                 .turns("rest_turn")
                 .map(|s| s.to_vec())
                 .unwrap_or_else(|| vec![[0.0, 0.0, 0.0, 1.0]; n]);
-            let ids = cur
-                .u32s("id")
-                .map(|s| s.to_vec())
-                .unwrap_or_else(|| (1..=n as u32).collect());
+            let ids = cur.u32s("id").map(|s| s.to_vec()).unwrap_or_else(|| (1..=n as u32).collect());
             for pair in pairs_arr {
                 if let Some(ab) = pair.as_array()
                     && ab.len() == 2
@@ -1825,34 +1764,24 @@ fn stagger_table_arrive(table: Table, spread: f64) -> Table {
         if let Some(places) = table.vec3s("rest_place") {
             let ids = table.u32s("id");
             order.sort_by(|&a, &b| {
-                places[a][2].total_cmp(&places[b][2]).then_with(|| {
-                    let ia = ids.map_or(a as u32, |v| v[a]);
-                    let ib = ids.map_or(b as u32, |v| v[b]);
-                    ia.cmp(&ib)
-                })
+                places[a][2]
+                    .total_cmp(&places[b][2])
+                    .then_with(|| {
+                        let ia = ids.map_or(a as u32, |v| v[a]);
+                        let ib = ids.map_or(b as u32, |v| v[b]);
+                        ia.cmp(&ib)
+                    })
             });
         }
         let mut reordered = Table::default();
         for (name, col) in &table.columns {
             let new_col = match col {
-                rendom_core::Column::U32(v) => {
-                    rendom_core::Column::U32(order.iter().map(|&i| v[i]).collect())
-                }
-                rendom_core::Column::I32(v) => {
-                    rendom_core::Column::I32(order.iter().map(|&i| v[i]).collect())
-                }
-                rendom_core::Column::F32(v) => {
-                    rendom_core::Column::F32(order.iter().map(|&i| v[i]).collect())
-                }
-                rendom_core::Column::Vec3(v) => {
-                    rendom_core::Column::Vec3(order.iter().map(|&i| v[i]).collect())
-                }
-                rendom_core::Column::Vec4(v) => {
-                    rendom_core::Column::Vec4(order.iter().map(|&i| v[i]).collect())
-                }
-                rendom_core::Column::Turn(v) => {
-                    rendom_core::Column::Turn(order.iter().map(|&i| v[i]).collect())
-                }
+                rendom_core::Column::U32(v) => rendom_core::Column::U32(order.iter().map(|&i| v[i]).collect()),
+                rendom_core::Column::I32(v) => rendom_core::Column::I32(order.iter().map(|&i| v[i]).collect()),
+                rendom_core::Column::F32(v) => rendom_core::Column::F32(order.iter().map(|&i| v[i]).collect()),
+                rendom_core::Column::Vec3(v) => rendom_core::Column::Vec3(order.iter().map(|&i| v[i]).collect()),
+                rendom_core::Column::Vec4(v) => rendom_core::Column::Vec4(order.iter().map(|&i| v[i]).collect()),
+                rendom_core::Column::Turn(v) => rendom_core::Column::Turn(order.iter().map(|&i| v[i]).collect()),
             };
             reordered = reordered.with(name.as_str(), new_col);
         }

@@ -77,8 +77,7 @@ fn all_checks_pass_on_clean_24_frame_sequence_and_catch_every_python_damaged_sam
     );
     assert_eq!(seq_integrity.metrics.frames_passed, 24);
     assert_eq!(seq_integrity.metrics.frames_failed, 0);
-    let json_val: serde_json::Value =
-        serde_json::from_str(&seq_integrity.to_json_pretty()).unwrap();
+    let json_val: serde_json::Value = serde_json::from_str(&seq_integrity.to_json_pretty()).unwrap();
     assert_eq!(json_val["verdict"], "pass");
 
     let clean_images = load_sequence_images(&clean_dir, 24);
@@ -87,8 +86,12 @@ fn all_checks_pass_on_clean_24_frame_sequence_and_catch_every_python_damaged_sam
         .map(|(f, tick, img)| (*f, *tick, img))
         .collect();
 
-    let clean_jumps =
-        check_images_brightness_jumps(&clean_refs, &[], BrightnessJumpConfig::default()).unwrap();
+    let clean_jumps = check_images_brightness_jumps(
+        &clean_refs,
+        &[],
+        BrightnessJumpConfig::default(),
+    )
+    .unwrap();
     assert_eq!(
         clean_jumps.verdict,
         Verdict::Pass,
@@ -127,16 +130,12 @@ fn all_checks_pass_on_clean_24_frame_sequence_and_catch_every_python_damaged_sam
     let reference = read_png(&root.join("reference.png")).unwrap();
     let preview_clean = read_png(&root.join("preview_clean.png")).unwrap();
 
-    let clean_detail =
-        check_fine_detail(&clean_images[0].2, &reference, FineDetailConfig::default());
+    let clean_detail = check_fine_detail(&clean_images[0].2, &reference, FineDetailConfig::default());
     assert_eq!(clean_detail.verdict, Verdict::Pass);
     assert!((clean_detail.metrics.detail_ratio - 1.0).abs() < 1e-6);
 
-    let clean_ref_diff = check_reference_diff(
-        &clean_images[0].2,
-        &reference,
-        ReferenceDiffConfig::default(),
-    );
+    let clean_ref_diff =
+        check_reference_diff(&clean_images[0].2, &reference, ReferenceDiffConfig::default());
     assert_eq!(clean_ref_diff.verdict, Verdict::Pass);
     assert_eq!(clean_ref_diff.metrics.mean_abs_diff, 0.0);
 
@@ -174,34 +173,14 @@ fn all_checks_pass_on_clean_24_frame_sequence_and_catch_every_python_damaged_sam
     let damaged = root.join("damaged");
 
     // 2a. Missing frame
-    let r_missing = check_frame_file(
-        &damaged.join("missing.png"),
-        Some(0),
-        Some(0),
-        integrity_cfg,
-    );
+    let r_missing = check_frame_file(&damaged.join("missing.png"), Some(0), Some(0), integrity_cfg);
     assert_eq!(r_missing.verdict, Verdict::Fail);
-    assert!(
-        r_missing
-            .findings
-            .iter()
-            .any(|f| f.code == "check.frame_missing")
-    );
+    assert!(r_missing.findings.iter().any(|f| f.code == "check.frame_missing"));
 
     // 2b. Empty (0-byte) frame
-    let r_empty = check_frame_file(
-        &damaged.join("empty.png"),
-        Some(1),
-        Some(2000),
-        integrity_cfg,
-    );
+    let r_empty = check_frame_file(&damaged.join("empty.png"), Some(1), Some(2000), integrity_cfg);
     assert_eq!(r_empty.verdict, Verdict::Fail);
-    assert!(
-        r_empty
-            .findings
-            .iter()
-            .any(|f| f.code == "check.frame_empty")
-    );
+    assert!(r_empty.findings.iter().any(|f| f.code == "check.frame_empty"));
 
     // 2c. Unreadable frames (truncated PNG, garbage PNG, corrupted EXR)
     for bad_name in [
@@ -212,21 +191,15 @@ fn all_checks_pass_on_clean_24_frame_sequence_and_catch_every_python_damaged_sam
         let r = check_frame_file(&damaged.join(bad_name), Some(2), Some(4000), integrity_cfg);
         assert_eq!(r.verdict, Verdict::Fail, "{bad_name} must fail");
         assert!(
-            r.findings
-                .iter()
-                .any(|f| f.code == "check.frame_unreadable"),
+            r.findings.iter().any(|f| f.code == "check.frame_unreadable"),
             "{bad_name} expected check.frame_unreadable, got: {}",
             r.to_json_pretty()
         );
     }
 
     // 2d. Wrong size
-    let r_wrong_size = check_frame_file(
-        &damaged.join("wrong_size.png"),
-        Some(3),
-        Some(6000),
-        integrity_cfg,
-    );
+    let r_wrong_size =
+        check_frame_file(&damaged.join("wrong_size.png"), Some(3), Some(6000), integrity_cfg);
     assert_eq!(r_wrong_size.verdict, Verdict::Fail);
     assert!(
         r_wrong_size
@@ -259,12 +232,7 @@ fn all_checks_pass_on_clean_24_frame_sequence_and_catch_every_python_damaged_sam
         "nan_frame.exr must fail: {}",
         r_nan.to_json_pretty()
     );
-    assert!(
-        r_nan
-            .findings
-            .iter()
-            .any(|f| f.code == "check.frame_nan_or_inf")
-    );
+    assert!(r_nan.findings.iter().any(|f| f.code == "check.frame_nan_or_inf"));
     assert_eq!(r_nan.metrics.nan_count, 12);
     assert_eq!(r_nan.metrics.inf_count, 4);
 
@@ -272,12 +240,7 @@ fn all_checks_pass_on_clean_24_frame_sequence_and_catch_every_python_damaged_sam
     let blurred = read_png(&damaged.join("blur_detail_loss.png")).unwrap();
     let r_detail = check_fine_detail(&blurred, &reference, FineDetailConfig::default());
     assert_eq!(r_detail.verdict, Verdict::Fail);
-    assert!(
-        r_detail
-            .findings
-            .iter()
-            .any(|f| f.code == "check.detail_loss")
-    );
+    assert!(r_detail.findings.iter().any(|f| f.code == "check.detail_loss"));
     assert!(r_detail.metrics.detail_ratio < 0.75);
 
     // 2h. Brightness jump WITHOUT strike vs WITH strike tick (frame 10 -> tick 20_000),
@@ -323,7 +286,8 @@ fn all_checks_pass_on_clean_24_frame_sequence_and_catch_every_python_damaged_sam
         .iter()
         .map(|(f, tick, img)| (*f, *tick, img))
         .collect();
-    let r_flicker = check_images_brightness_jumps(&flicker_refs, &[strike_tick], jump_cfg).unwrap();
+    let r_flicker =
+        check_images_brightness_jumps(&flicker_refs, &[strike_tick], jump_cfg).unwrap();
     assert_eq!(
         r_flicker.verdict,
         Verdict::Fail,
@@ -414,11 +378,8 @@ fn all_checks_pass_on_clean_24_frame_sequence_and_catch_every_python_damaged_sam
     );
 
     let preview_bad_block = read_png(&damaged.join("preview_bad_block.png")).unwrap();
-    let r_p_block = check_preview_vs_final(
-        &preview_bad_block,
-        &reference,
-        PreviewFinalConfig::default(),
-    );
+    let r_p_block =
+        check_preview_vs_final(&preview_bad_block, &reference, PreviewFinalConfig::default());
     assert_eq!(r_p_block.verdict, Verdict::Fail);
     assert!(
         r_p_block
@@ -745,13 +706,8 @@ fn catches_nan_in_auxiliary_exr_depth_layer_even_when_color_is_clean() {
             [v, 1.0 - v, 0.3]
         })
         .collect();
-    let color = Image::from_f32(
-        size,
-        PixelFormat::Rgb32F,
-        ColorSpace::LinearSrgb,
-        color_data,
-    )
-    .unwrap();
+    let color =
+        Image::from_f32(size, PixelFormat::Rgb32F, ColorSpace::LinearSrgb, color_data).unwrap();
 
     let mut depth_data = vec![5.0f32; px];
     depth_data[42] = f32::NAN;
@@ -774,10 +730,6 @@ fn catches_nan_in_auxiliary_exr_depth_layer_even_when_color_is_clean() {
         },
     );
     assert_eq!(res.verdict, Verdict::Fail);
-    assert!(
-        res.findings
-            .iter()
-            .any(|f| f.code == "check.frame_nan_or_inf")
-    );
+    assert!(res.findings.iter().any(|f| f.code == "check.frame_nan_or_inf"));
     assert_eq!(res.metrics.nan_count, 1);
 }

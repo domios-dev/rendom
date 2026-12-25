@@ -33,7 +33,12 @@ pub struct ContactFrame {
 impl ContactFrame {
     /// Creates a contact-sheet entry from a colour image, frame index, time in seconds and
     /// optional strike name.
-    pub fn new(image: Image, frame_index: u32, time_seconds: f64, strike: Option<String>) -> Self {
+    pub fn new(
+        image: Image,
+        frame_index: u32,
+        time_seconds: f64,
+        strike: Option<String>,
+    ) -> Self {
         Self {
             image,
             frame_index,
@@ -364,10 +369,7 @@ fn validate_contact_options(options: &ContactSheetOptions) -> Result<(), Error> 
         return Err(Error::new(
             Failure::Usage,
             "sheet.invalid_option",
-            format!(
-                "thumb_width {} is too narrow for readable captions",
-                options.thumb_width
-            ),
+            format!("thumb_width {} is too narrow for readable captions", options.thumb_width),
             "use thumb_width >= 80 (default 280)",
         ));
     }
@@ -413,15 +415,7 @@ fn render_tile_grid(
 
     // Top banner
     canvas.fill_rect(0, 0, canvas_w as i32, header_h as i32, COLOR_HEADER_BG);
-    draw_text(
-        &mut canvas,
-        pad as i32,
-        16,
-        &options.title,
-        22.0,
-        COLOR_TEXT_MAIN,
-        true,
-    );
+    draw_text(&mut canvas, pad as i32, 16, &options.title, 22.0, COLOR_TEXT_MAIN, true);
     let right_summary = format!(
         "{} tiles  |  {}x{} grid  |  src {}x{}",
         slots.len(),
@@ -448,13 +442,7 @@ fn render_tile_grid(
         let tx = pad + col * (tile_w + pad);
         let ty = header_h + pad + row * (tile_h + pad);
 
-        canvas.fill_rect(
-            tx as i32,
-            ty as i32,
-            tile_w as i32,
-            tile_h as i32,
-            COLOR_TILE_BG,
-        );
+        canvas.fill_rect(tx as i32, ty as i32, tile_w as i32, tile_h as i32, COLOR_TILE_BG);
         let border_col = if slot.highlight {
             COLOR_STRIKE_BORDER
         } else {
@@ -477,13 +465,7 @@ fn render_tile_grid(
             let (sw, sh, bytes) = image_to_srgb_rgb8_bytes(&frame.image)?;
             canvas.blit_rgb8_resized(&bytes, sw, sh, img_x, img_y, thumb_w, thumb_h);
         } else {
-            canvas.fill_rect(
-                img_x,
-                img_y,
-                thumb_w as i32,
-                thumb_h as i32,
-                COLOR_PLACEHOLDER_BG,
-            );
+            canvas.fill_rect(img_x, img_y, thumb_w as i32, thumb_h as i32, COLOR_PLACEHOLDER_BG);
             let msg = slot.missing_label.as_deref().unwrap_or("NO FRAME");
             draw_text_centered(
                 &mut canvas,
@@ -503,19 +485,7 @@ fn render_tile_grid(
             } else {
                 (COLOR_BADGE_ROLE_FG, COLOR_BADGE_ROLE_BG)
             };
-            draw_text_pill(
-                &mut canvas,
-                img_x + 6,
-                img_y + 6,
-                role,
-                12.0,
-                fg,
-                bg,
-                None,
-                6,
-                3,
-                true,
-            );
+            draw_text_pill(&mut canvas, img_x + 6, img_y + 6, role, 12.0, fg, bg, None, 6, 3, true);
         }
 
         // Caption strip below the thumbnail: Line 1 = frame index & time; Line 2 = strike name
@@ -528,15 +498,7 @@ fn render_tile_grid(
             Some(t) => format!("{t:.3} s"),
             None => "--.--- s".to_string(),
         };
-        draw_text(
-            &mut canvas,
-            img_x + 6,
-            cap_y,
-            &frame_lbl,
-            14.0,
-            COLOR_TEXT_MAIN,
-            true,
-        );
+        draw_text(&mut canvas, img_x + 6, cap_y, &frame_lbl, 14.0, COLOR_TEXT_MAIN, true);
         draw_text_right(
             &mut canvas,
             img_x + thumb_w as i32 - 6,
@@ -574,26 +536,10 @@ fn render_tile_grid(
                     true,
                 );
             } else {
-                draw_text(
-                    &mut canvas,
-                    img_x + 6,
-                    line2_y,
-                    &badge_text,
-                    px,
-                    COLOR_TEXT_MUTED,
-                    false,
-                );
+                draw_text(&mut canvas, img_x + 6, line2_y, &badge_text, px, COLOR_TEXT_MUTED, false);
             }
         } else {
-            draw_text(
-                &mut canvas,
-                img_x + 6,
-                line2_y,
-                "—",
-                12.0,
-                COLOR_TEXT_MUTED,
-                false,
-            );
+            draw_text(&mut canvas, img_x + 6, line2_y, "—", 12.0, COLOR_TEXT_MUTED, false);
         }
 
         records.push(TileRecord {

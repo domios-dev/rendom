@@ -304,10 +304,7 @@ fn find_single_and_combined_conditions_on_example_scene() {
         },
     )
     .unwrap();
-    assert_eq!(
-        names_str(&plain_res.names),
-        vec!["main_tower", "west_tower"]
-    );
+    assert_eq!(names_str(&plain_res.names), vec!["main_tower", "west_tower"]);
 
     // 9. Unknown group or near reference returns scene.unknown_name with nearest.
     let err = find_in_layout(
@@ -384,11 +381,7 @@ fn find_on_200_object_scene() {
             };
             let (front_of, align, inside) = if col == 0 {
                 if row > 0 {
-                    (
-                        Some(Name::new(&format!("obj_{}_0", row - 1)).unwrap()),
-                        None,
-                        None,
-                    )
+                    (Some(Name::new(&format!("obj_{}_0", row - 1)).unwrap()), None, None)
                 } else {
                     (
                         None,

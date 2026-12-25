@@ -78,12 +78,7 @@ fn rtab_round_trip_preserves_every_kind_bit_for_bit_and_aligns_columns() {
     assert_eq!(hdr.maker, tf.maker);
     assert_eq!(hdr.columns.len(), 7);
     for col in &hdr.columns {
-        assert_eq!(
-            col.offset % (TABLE_ALIGN as u64),
-            0,
-            "unaligned {}",
-            col.name
-        );
+        assert_eq!(col.offset % (TABLE_ALIGN as u64), 0, "unaligned {}", col.name);
     }
 
     let back = TableFile::read_bytes("tables/sample.rtab", &bytes).unwrap();
@@ -275,8 +270,8 @@ fn damaged_or_shortened_rtab_is_refused_with_file_and_next_step() {
     let first_col = dup_hdr.columns[0].clone();
     dup_hdr.columns.push(first_col);
     let dup_hdr_bytes = serde_json::to_vec(&dup_hdr).unwrap();
-    let dup_data_start =
-        (TABLE_HEADER_START + dup_hdr_bytes.len() + TABLE_ALIGN - 1) & !(TABLE_ALIGN - 1);
+    let dup_data_start = (TABLE_HEADER_START + dup_hdr_bytes.len() + TABLE_ALIGN - 1)
+        & !(TABLE_ALIGN - 1);
     let mut dup_buf = Vec::new();
     dup_buf.extend_from_slice(TABLE_MAGIC);
     dup_buf.extend_from_slice(&(dup_hdr_bytes.len() as u64).to_le_bytes());

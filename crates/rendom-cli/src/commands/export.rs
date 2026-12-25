@@ -238,9 +238,13 @@ impl Asked {
         };
         let crf = match crf_str.as_deref() {
             None => 18,
-            Some(s) => s.parse::<u8>().ok().filter(|&v| v <= 51).ok_or_else(|| {
-                usage_error(format!("--crf \"{s}\" must be an integer 0..=51"), usage)
-            })?,
+            Some(s) => s
+                .parse::<u8>()
+                .ok()
+                .filter(|&v| v <= 51)
+                .ok_or_else(|| {
+                    usage_error(format!("--crf \"{s}\" must be an integer 0..=51"), usage)
+                })?,
         };
 
         let out = out.map(PathBuf::from);
@@ -297,20 +301,16 @@ fn execute(asked: &Asked, usage: &str) -> Result<(Value, Vec<String>), Error> {
         parse_range(spec, time, usage)?
     } else if let Some((s, e)) = manifest_range(manifest.as_ref()) {
         (s, e)
-    } else if let (Some(&lo), Some(&hi)) = (
-        present_frames.iter().next(),
-        present_frames.iter().next_back(),
-    ) {
+    } else if let (Some(&lo), Some(&hi)) =
+        (present_frames.iter().next(), present_frames.iter().next_back())
+    {
         (lo, hi + 1)
     } else {
         return Err(Error::new(
             Failure::Refused,
             "output.invalid_image",
             format!("no rendered frames found in {}", shown(&prelim_dir)),
-            format!(
-                "render frames into {} before exporting a clip",
-                shown(&prelim_dir)
-            ),
+            format!("render frames into {} before exporting a clip", shown(&prelim_dir)),
         ));
     };
 
@@ -356,10 +356,7 @@ fn execute(asked: &Asked, usage: &str) -> Result<(Value, Vec<String>), Error> {
             return Err(Error::new(
                 Failure::Refused,
                 "output.invalid_image",
-                format!(
-                    "frame {frame} ({}) is {width}x{height}, but frame {start_frame} is {w}x{h}",
-                    shown(&path)
-                ),
+                format!("frame {frame} ({}) is {width}x{height}, but frame {start_frame} is {w}x{h}", shown(&path)),
                 "render the frame that has the wrong size again, then repeat the export; nothing was encoded",
             ));
         }
@@ -381,7 +378,13 @@ fn execute(asked: &Asked, usage: &str) -> Result<(Value, Vec<String>), Error> {
     let scene_revision = manifest
         .as_ref()
         .and_then(|m| m.get("scene_revision").and_then(|v| v.as_u64()))
-        .unwrap_or_else(|| asked.scene.as_deref().map(read_scene_revision).unwrap_or(0));
+        .unwrap_or_else(|| {
+            asked
+                .scene
+                .as_deref()
+                .map(read_scene_revision)
+                .unwrap_or(0)
+        });
     let clock_revision = manifest
         .as_ref()
         .and_then(|m| m.get("clock_revision").and_then(|v| v.as_u64()))
@@ -505,7 +508,10 @@ fn execute(asked: &Asked, usage: &str) -> Result<(Value, Vec<String>), Error> {
         "probe": probed,
         "duration_seconds": metadata.duration_seconds(),
     });
-    let next = vec![format!("vs media import {} --kind video", shown(&out_path))];
+    let next = vec![format!(
+        "vs media import {} --kind video",
+        shown(&out_path)
+    )];
     Ok((data, next))
 }
 

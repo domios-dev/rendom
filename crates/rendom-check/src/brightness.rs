@@ -133,8 +133,7 @@ pub fn check_brightness_jumps(
                     "frame {} (tick {}) has non-finite mean brightness {}",
                     s.frame_index, s.tick, s.mean_brightness
                 ),
-                next_step: "Inspect shader/raymarch math for NaN/Inf and re-render the frame."
-                    .to_string(),
+                next_step: "Inspect shader/raymarch math for NaN/Inf and re-render the frame.".to_string(),
                 measured: None,
                 limit: Some(0.0),
             });
@@ -203,7 +202,9 @@ pub fn check_brightness_jumps(
             }
             if neigh.len() >= config.min_window_samples {
                 let med = median_in_place(&mut neigh);
-                let lim = config.min_step_floor.max(med * config.relative_multiplier);
+                let lim = config
+                    .min_step_floor
+                    .max(med * config.relative_multiplier);
                 (lim, Some(med))
             } else {
                 (config.fallback_max_step_delta, None)
@@ -231,9 +232,7 @@ pub fn check_brightness_jumps(
                 suppressed_jumps.push(record);
             } else {
                 let baseline_note = match local_typical {
-                    Some(med) => {
-                        format!(" (local typical step {med:.5}, adaptive limit {limit:.5})")
-                    }
+                    Some(med) => format!(" (local typical step {med:.5}, adaptive limit {limit:.5})"),
                     None => format!(" (limit {limit:.5})"),
                 };
                 findings.push(CheckFinding {
@@ -293,8 +292,7 @@ pub fn check_images_brightness_jumps(
                     "frame {frame_index} (tick {tick}) contains non-finite values: {} NaN, {} Inf",
                     stats.nan_count, stats.inf_count
                 ),
-                next_step: "Inspect shader/raymarch math for NaN/Inf and re-render the frame."
-                    .to_string(),
+                next_step: "Inspect shader/raymarch math for NaN/Inf and re-render the frame.".to_string(),
                 measured: Some((stats.nan_count + stats.inf_count) as f64),
                 limit: Some(0.0),
             });

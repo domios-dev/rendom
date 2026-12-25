@@ -27,11 +27,7 @@ pub(crate) fn number(value: f64) -> Value {
 impl Measure {
     /// Metres and nothing else.
     pub fn plain(metres: f64) -> Self {
-        Self {
-            of: None,
-            by: 1.0,
-            add: metres,
-        }
+        Self { of: None, by: 1.0, add: metres }
     }
 
     /// Reads one value. Any number of terms may be added, each with `/2` or `*0.5` behind it, but only one of them may be a name;
@@ -108,25 +104,11 @@ fn share(term: &str) -> Option<(&str, f64)> {
     };
     let (name, number) = (term[..at].trim(), term[at + 1..].trim());
     // `west/wall` is a member of west, `tower/2` its second copy: neither is a share.
-    if term.as_bytes()[at] == b'/'
-        && name != "self"
-        && !name.starts_with('$')
-        && name.parse::<f64>().is_err()
-    {
+    if term.as_bytes()[at] == b'/' && name != "self" && !name.starts_with('$') && name.parse::<f64>().is_err() {
         return Some((term, 1.0));
     }
-    let number = number
-        .parse::<f64>()
-        .ok()
-        .filter(|number| *number > 0.0 && number.is_finite())?;
-    Some((
-        name,
-        if term.as_bytes()[at] == b'/' {
-            1.0 / number
-        } else {
-            number
-        },
-    ))
+    let number = number.parse::<f64>().ok().filter(|number| *number > 0.0 && number.is_finite())?;
+    Some((name, if term.as_bytes()[at] == b'/' { 1.0 / number } else { number }))
 }
 
 #[cfg(test)]

@@ -16,11 +16,11 @@
 #[cfg(feature = "solver")]
 mod bake;
 pub mod grid;
-#[cfg(feature = "solver")]
-mod mortar;
 pub mod plan;
 #[cfg(feature = "solver")]
 mod solver;
+#[cfg(feature = "solver")]
+mod mortar;
 pub mod stored;
 
 #[cfg(feature = "solver")]

@@ -141,10 +141,7 @@ pub(crate) fn parse_lock_target(
     if trimmed.is_empty() {
         return Err(StoreError::unknown_key(
             target,
-            &[
-                "use <name> or <name>.<key> (for example: main_tower or person.screen.x)"
-                    .to_string(),
-            ],
+            &["use <name> or <name>.<key> (for example: main_tower or person.screen.x)".to_string()],
         ));
     }
 
@@ -321,7 +318,11 @@ pub(crate) fn check_locks(
 
 /// Update any lock targeting `old_name` (or `old_name.<key>`) to `new_name`.
 /// Returns the list of updated lock target strings.
-pub(crate) fn rename_locks(locks: &mut [SceneLock], old_name: &str, new_name: &str) -> Vec<String> {
+pub(crate) fn rename_locks(
+    locks: &mut [SceneLock],
+    old_name: &str,
+    new_name: &str,
+) -> Vec<String> {
     let mut updated = Vec::new();
     for lock in locks.iter_mut() {
         if lock.entity == old_name {
@@ -420,7 +421,9 @@ fn is_pure_rename_ref_rewrite(ch: &FieldChange, old: &str, new: &str) -> bool {
     let field = segs.get(1).copied().unwrap_or("");
     match field {
         "on" | "left_of" | "right_of" | "front_of" | "behind" | "align" | "centre_x"
-        | "centre_y" | "repeat" => rewrite_ref_str_value(from, old, new) == *to,
+        | "centre_y" | "repeat" => {
+            rewrite_ref_str_value(from, old, new) == *to
+        }
         "size" => rewrite_size_array_value(from, old, new) == *to,
         "members" => rewrite_members_value(from, old, new) == *to,
         "camera" => true,

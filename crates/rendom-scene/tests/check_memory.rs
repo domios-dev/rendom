@@ -26,10 +26,7 @@ static COUNTING: Counting = Counting;
 #[test]
 fn a_check_copies_no_table() {
     const ROWS: usize = 100_000;
-    let file = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/fixtures/first/scene.json"
-    );
+    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/first/scene.json");
     let mut scene = Scene::load_file(file).unwrap();
     let mut size = 0;
     for object in &mut scene.objects {
@@ -50,11 +47,7 @@ fn a_check_copies_no_table() {
         let operators = Default::default();
         object.build = match object.build {
             Build::Field => Build::Points { table, operators },
-            _ => Build::Pieces {
-                table,
-                operators,
-                shapes: vec![],
-            },
+            _ => Build::Pieces { table, operators, shapes: vec![] },
         };
     }
     let before = ASKED.load(Ordering::Relaxed);

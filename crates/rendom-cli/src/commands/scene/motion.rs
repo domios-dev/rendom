@@ -3,15 +3,15 @@
 //! reporting.
 
 use super::change::{Made, perform, sections, value_of};
+use crate::commands::words::{Words, tidy};
 use crate::commands::bake::left_behind;
 use crate::commands::moment;
-use crate::commands::words::{Words, tidy};
 use crate::load::Laid;
 use crate::table::edit_distance;
 use rendom_core::math::{Turn, turn_around};
 use rendom_core::{
-    Column, Error, Failure, FilmTime, FrameRate, Knob, Name, Range, Setting, Strikes,
-    TICKS_PER_SECOND, Table, Tick,
+    Column, Error, Failure, FilmTime, FrameRate, Knob, Name, Range, Setting, Strikes, Table, Tick,
+    TICKS_PER_SECOND,
 };
 use rendom_layout::{ScreenBox, nearest_names, project_boxes_camera};
 use rendom_motion::evaluate::{engine_operators, pieces_at, points_at};
@@ -49,6 +49,9 @@ fn default_node_name(op: &str) -> &'static str {
         "swap" => "swap",
         "grow" => "grow",
         "noise" => "noise",
+        "follow" => "follow",
+        "attract" => "attract",
+        "shatter" => "break",
         "drift" => "wind",
         // objects whose node has the same name fall together, so this one is always the same
         "simulate" => "crash",
@@ -156,11 +159,7 @@ fn units_map(op: &Operator) -> Value {
             "moment (seconds, 24f, or strike)".to_owned()
         } else if knob.unit.is_empty() {
             match &knob.range {
-                Range::Words(words) => words
-                    .iter()
-                    .map(AsRef::as_ref)
-                    .collect::<Vec<_>>()
-                    .join(" | "),
+                Range::Words(words) => words.iter().map(AsRef::as_ref).collect::<Vec<_>>().join(" | "),
                 _ => "1".to_owned(),
             }
         } else {
@@ -179,10 +178,7 @@ fn units_map(op: &Operator) -> Value {
         map.insert(knob.name.to_string(), Value::String(unit));
     }
     if op.name.as_str() == "swap" {
-        map.insert(
-            "pairs".into(),
-            Value::String("[[id_a, id_b], ...] for pieces".into()),
-        );
+        map.insert("pairs".into(), Value::String("[[id_a, id_b], ...] for pieces".into()));
     }
     Value::Object(map)
 }
@@ -237,11 +233,7 @@ fn nearest_key_error(op: &Operator, asked: &str) -> Error {
     ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let near: Vec<&str> = ranked.into_iter().take(4).map(|(_, n)| n).collect();
     let next = match alias_hint {
-        Some(right) => format!(
-            "use \"{right}\" instead of \"{asked}\"; allowed keys for {}: {}",
-            op.name,
-            keys.join(", ")
-        ),
+        Some(right) => format!("use \"{right}\" instead of \"{asked}\"; allowed keys for {}: {}", op.name, keys.join(", ")),
         None => format!("nearest keys for {}: {}", op.name, near.join(", ")),
     };
     Error::new(
@@ -254,7 +246,11 @@ fn nearest_key_error(op: &Operator, asked: &str) -> Error {
 
 /// Validates a time parameter (`land`, `at`) and returns its JSON representation (number for
 /// seconds/frames, string for strike expressions so it moves with the strike).
-fn parse_time_value(_key: &str, raw: &str, time: Option<&FilmTime>) -> Result<Value, Error> {
+fn parse_time_value(
+    _key: &str,
+    raw: &str,
+    time: Option<&FilmTime>,
+) -> Result<Value, Error> {
     let when = moment(raw, time)?;
     if let Some(film_time) = time {
         // Verify strike name exists and lies within 32-bit tick bounds.
@@ -283,10 +279,7 @@ fn clean_number(x: f64) -> Value {
 fn parse_setting_value(key: &str, raw_json: &Value, knob: &Knob) -> Result<Setting, Error> {
     let parsed = match (&knob.range, &knob.default) {
         (Range::Words(words), _) => {
-            let word = raw_json
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| raw_json.to_string());
+            let word = raw_json.as_str().map(str::to_owned).unwrap_or_else(|| raw_json.to_string());
             if !words.iter().any(|w| w.as_ref() == word) {
                 let query = word.to_ascii_lowercase();
                 let mut ranked: Vec<(usize, &str)> = words
@@ -333,14 +326,7 @@ fn parse_setting_value(key: &str, raw_json: &Value, knob: &Knob) -> Result<Setti
                     Failure::Refused,
                     "knob.outside",
                     format!("\"{key}\" needs a number, got {raw_json}"),
-                    format!(
-                        "allowed: {} (default {})",
-                        knob.allowed(),
-                        knob.default
-                            .as_ref()
-                            .map(|d| d.to_string())
-                            .unwrap_or_default()
-                    ),
+                    format!("allowed: {} (default {})", knob.allowed(), knob.default.as_ref().map(|d| d.to_string()).unwrap_or_default()),
                 ));
             };
             Setting::Number(n as f32)
@@ -626,11 +612,7 @@ fn round4(v: [f32; 4]) -> Value {
     json!([f(v[0]), f(v[1]), f(v[2]), f(v[3])])
 }
 
-fn pick_node_name(
-    existing_ops: &[Value],
-    requested: Option<&str>,
-    op_name: &str,
-) -> Result<String, Error> {
+fn pick_node_name(existing_ops: &[Value], requested: Option<&str>, op_name: &str) -> Result<String, Error> {
     let taken = |n: &str| {
         existing_ops
             .iter()
@@ -723,10 +705,7 @@ fn apply_add_to_solid(
             let lift = parsed.lift.unwrap_or(0.0);
             extra.insert("start_place".into(), json!({"vec3": [round3(from_obj)]}));
             extra.insert("spin".into(), json!({"vec3": [round3(spin)]}));
-            extra.insert(
-                "lift".into(),
-                json!({"f32": [clean_number(f64::from(lift))]}),
-            );
+            extra.insert("lift".into(), json!({"f32": [clean_number(f64::from(lift))]}));
             extra.insert("arrive".into(), json!({"i32": [arrive_ticks]}));
         }
         "hang" => {
@@ -746,10 +725,7 @@ fn apply_add_to_solid(
             } else {
                 let to_world = parsed.to.unwrap_or([0.0, 0.0, 0.0]);
                 let turn_deg = parsed.turn.unwrap_or(0.0);
-                (
-                    to_world,
-                    turn_around([0.0, 0.0, 1.0], turn_deg.to_radians()),
-                )
+                (to_world, turn_around([0.0, 0.0, 1.0], turn_deg.to_radians()))
             };
             let to_obj = rotate_z(to_world, -yaw);
             extra.insert("swap_place".into(), json!({"vec3": [round3(to_obj)]}));
@@ -823,10 +799,7 @@ fn apply_add_to_part_or_repeat(
             let lift = parsed.lift.unwrap_or(0.0);
             extra.insert("start_place".into(), json!({"vec3": [round3(from_world)]}));
             extra.insert("spin".into(), json!({"vec3": [round3(spin)]}));
-            extra.insert(
-                "lift".into(),
-                json!({"f32": [clean_number(f64::from(lift))]}),
-            );
+            extra.insert("lift".into(), json!({"f32": [clean_number(f64::from(lift))]}));
             extra.insert("arrive".into(), json!({"i32": [arrive_ticks]}));
         }
         "hang" => {
@@ -921,9 +894,7 @@ fn apply_add_to_table_object(
         let size = size.unwrap_or([20.0; 3]);
         let thin = size.iter().copied().fold(f32::INFINITY, f32::min);
         op_set.entry("air").or_insert_with(|| round3(size));
-        op_set
-            .entry("edge")
-            .or_insert_with(|| clean_number(f64::from((0.05 * thin).clamp(0.001, 1000.0))));
+        op_set.entry("edge").or_insert_with(|| clean_number(f64::from((0.05 * thin).clamp(0.001, 1000.0))));
     }
     if !op_set.is_empty() {
         node["set"] = Value::Object(op_set);
@@ -1064,10 +1035,7 @@ fn auto_place_offscreen_arrival(
         let xb = (half_w + obj.size[0].max(obj.size[1]) + 2.0).max(4.0);
         (zb, xb)
     } else {
-        (
-            (obj.size[2] * 2.0 + 4.0).max(8.0),
-            (obj.size[0] * 2.0 + 4.0).max(8.0),
-        )
+        ((obj.size[2] * 2.0 + 4.0).max(8.0), (obj.size[0] * 2.0 + 4.0).max(8.0))
     };
 
     let round_half = |v: f32| (v * 2.0).ceil() * 0.5;
@@ -1097,9 +1065,7 @@ fn auto_place_offscreen_arrival(
             .expect("motion map")
             .insert("from".into(), round3(cand));
 
-        let Ok(laid_try) =
-            Laid::of_with_tables(after, scene_path, strikes, in_memory_tables.clone())
-        else {
+        let Ok(laid_try) = Laid::of_with_tables(after, scene_path, strikes, in_memory_tables.clone()) else {
             continue;
         };
         let Ok((rep, _)) = analyze_motion(&laid_try, time, target_name, Some(op)) else {
@@ -1109,9 +1075,7 @@ fn auto_place_offscreen_arrival(
             let note = format!(
                 "stones start {} ({} m from rest, from=[{},{},{}]) outside the picture; change with rendom scene motion set {}.{}.from [X,Y,Z]",
                 dir_label,
-                (cand[0] * cand[0] + cand[1] * cand[1] + cand[2] * cand[2])
-                    .sqrt()
-                    .round(),
+                (cand[0] * cand[0] + cand[1] * cand[1] + cand[2] * cand[2]).sqrt().round(),
                 cand[0],
                 cand[1],
                 cand[2],
@@ -1258,9 +1222,7 @@ fn analyze_motion(
         .iter()
         .filter(|obj| match group_members {
             Some(ms) => ms.contains(&obj.name),
-            None => {
-                obj.name.as_str() == target_name || laid.owner(obj.name.as_str()) == target_name
-            }
+            None => obj.name.as_str() == target_name || laid.owner(obj.name.as_str()) == target_name,
         })
         .collect();
 
@@ -1321,11 +1283,9 @@ fn analyze_motion(
         let t = time.rate.frame_to_tick(i64::from(f)).0;
         let active = if win_end > win_start {
             // For arrival/grow/strike/swap: strictly inside (start, end), or at t==start if start==0 and noise.
-            let is_continuous = moving_objects.iter().any(|(_, _, g)| {
-                g.nodes
-                    .iter()
-                    .any(|n| matches!(n.operator.as_str(), "noise" | "drift"))
-            });
+            let is_continuous = moving_objects
+                .iter()
+                .any(|(_, _, g)| g.nodes.iter().any(|n| matches!(n.operator.as_str(), "noise" | "drift")));
             if is_continuous {
                 t >= win_start && t < win_end
             } else {
@@ -1357,27 +1317,19 @@ fn analyze_motion(
         let mut boxes = Vec::new();
         for (obj, table, graph) in &moving_objects {
             if table.is_points() {
-                let nows =
-                    points_at(table, obj.id(), graph, &time.strikes, tick).unwrap_or_default();
-                boxes.extend(
-                    nows.iter()
-                        .filter(|now| now.radius > 0.0)
-                        .map(|now| WorldBox {
-                            middle: now.place,
-                            turn: [0.0, 0.0, 0.0, 1.0],
-                            size: [2.0 * now.radius; 3],
-                        }),
-                );
+                let nows = points_at(table, obj.id(), graph, &time.strikes, tick).unwrap_or_default();
+                boxes.extend(nows.iter().filter(|now| now.radius > 0.0).map(|now| WorldBox {
+                    middle: now.place,
+                    turn: [0.0, 0.0, 0.0, 1.0],
+                    size: [2.0 * now.radius; 3],
+                }));
                 continue;
             }
             let Ok(rests) = table.pieces(obj.id()) else {
                 continue;
             };
             // where simulated pieces fall is known after the bake; until then: where they come loose
-            let loose = simulate::fall(graph, &time.strikes)
-                .ok()
-                .flatten()
-                .map(|fall| fall.at);
+            let loose = simulate::fall(graph, &time.strikes).ok().flatten().map(|fall| fall.at);
             let tick = loose.map_or(tick, |at| tick.min(at));
             let Ok(nows) = pieces_at(table, obj.id(), graph, &time.strikes, tick) else {
                 continue;
@@ -1537,9 +1489,7 @@ fn thinned(table: &Table) -> Table {
         };
         (name.clone(), column)
     });
-    Table {
-        columns: columns.collect(),
-    }
+    Table { columns: columns.collect() }
 }
 
 fn classify_screen_box(sb: ScreenBox) -> &'static str {
@@ -1602,12 +1552,9 @@ fn operator_window(
                 start = Some(start.map_or(s, |cur| cur.min(s)));
                 end = Some(end.map_or(e, |cur| cur.max(e)));
                 rest = Some(e);
-                if let (Some(starts), Some(rests)) =
-                    (table.vec3s("start_place"), table.vec3s("rest_place"))
+                if let (Some(starts), Some(rests)) = (table.vec3s("start_place"), table.vec3s("rest_place"))
                     && starts.iter().zip(rests).any(|(a, b)| {
-                        (a[0] - b[0]).abs() > 1e-3
-                            || (a[1] - b[1]).abs() > 1e-3
-                            || (a[2] - b[2]).abs() > 1e-3
+                        (a[0] - b[0]).abs() > 1e-3 || (a[1] - b[1]).abs() > 1e-3 || (a[2] - b[2]).abs() > 1e-3
                     })
                 {
                     arrival_away = true;
@@ -1665,11 +1612,7 @@ fn operator_window(
                 let at = resolve_time(node, "at")?;
                 let seconds = resolve_span(node, "seconds", 0.0);
                 start = Some(start.map_or(at, |cur| cur.min(at)));
-                end = Some(if seconds > 0 {
-                    (at + seconds).min(film_end)
-                } else {
-                    film_end
-                });
+                end = Some(if seconds > 0 { (at + seconds).min(film_end) } else { film_end });
                 rest = None;
             }
             "noise" | "drift" => {
@@ -1694,7 +1637,10 @@ fn operators_array<'a>(obj: &'a Value) -> &'a [Value] {
 
 /// Computes group swap pairs `(delta_world, relative_turn)` for adjacent solid members when
 /// `scene motion add GROUP swap land=...` is called without `to`.
-fn compute_group_swaps(laid: &Laid, members: &[TargetKind]) -> Vec<Option<([f32; 3], Turn)>> {
+fn compute_group_swaps(
+    laid: &Laid,
+    members: &[TargetKind],
+) -> Vec<Option<([f32; 3], Turn)>> {
     let mut out = vec![None; members.len()];
     if members.len() < 2 {
         return out;
@@ -1718,6 +1664,37 @@ fn compute_group_swaps(laid: &Laid, members: &[TargetKind]) -> Vec<Option<([f32;
     out
 }
 
+/// `scene motion add NAME break at=T`: the same as `table break NAME --at T`, because whoever wants a thing to break looks
+/// among the movements.
+fn add_break(words: &Words, target: &str, pairs: &[String]) -> Answer {
+    let (at, others): (Vec<&String>, Vec<&String>) =
+        pairs.iter().partition(|pair| pair.starts_with("at="));
+    let Some(at) = at.first().and_then(|at| at.split_once('=')) else {
+        return Err(words.wrong(format!(
+            "say when it breaks: scene motion add {target} break at=1.0"
+        )));
+    };
+    let mut rest = vec![target.to_owned()];
+    rest.extend(others.into_iter().cloned());
+    rest.extend(["--at".to_owned(), at.1.to_owned()]);
+    rest.extend([
+        "--scene".to_owned(),
+        words.scene().to_string_lossy().into_owned(),
+    ]);
+    for flag in ["--by", "--expect-rev"] {
+        rest.extend(
+            words
+                .get(flag)
+                .into_iter()
+                .flat_map(|value| [flag.to_owned(), value.to_owned()]),
+        );
+    }
+    if words.has("--dry-run") {
+        rest.push("--dry-run".into());
+    }
+    crate::commands::table::exec_break(&rest)
+}
+
 pub fn add(words: &Words) -> Answer {
     if words.plain.len() < 2 {
         return Err(words.wrong(
@@ -1728,6 +1705,9 @@ pub fn add(words: &Words) -> Answer {
     let op_name = words.plain[1].clone();
     let kv_words = words.plain[2..].to_vec();
     let requested_node = words.get("--name").map(str::to_owned);
+    if op_name == "break" {
+        return add_break(words, &target, &kv_words);
+    }
     let op = find_operator(&op_name)?;
     let time_opt = words.time()?;
 
@@ -1762,8 +1742,7 @@ pub fn add(words: &Words) -> Answer {
         } else {
             0.0
         };
-        let group_swaps = if resolved.is_group && op.name.as_str() == "swap" && parsed.to.is_none()
-        {
+        let group_swaps = if resolved.is_group && op.name.as_str() == "swap" && parsed.to.is_none() {
             compute_group_swaps(&laid_before, &resolved.members)
         } else {
             vec![None; member_count]
@@ -1823,11 +1802,7 @@ pub fn add(words: &Words) -> Answer {
                 }
                 TargetKind::TableObject(name) => {
                     apply_add_to_table_object(
-                        laid_before
-                            .solved
-                            .scene
-                            .object(name)
-                            .map(|object| object.size),
+                        laid_before.solved.scene.object(name).map(|object| object.size),
                         &mut after,
                         name,
                         &op,
@@ -1940,15 +1915,16 @@ fn finish_motion_answer(
 }
 
 /// Parses `TARGET.NODE.KEY` against the scene's targets and motion nodes.
-fn split_motion_path(scene: &Value, path: &str) -> Result<(String, String, String), Error> {
+fn split_motion_path(
+    scene: &Value,
+    path: &str,
+) -> Result<(String, String, String), Error> {
     let parts: Vec<&str> = path.split('.').collect();
     if parts.len() < 3 {
         return Err(Error::new(
             Failure::Usage,
             "cli.usage",
-            format!(
-                "\"{path}\" must have the form TARGET.NODE.KEY (for example lantern.fly.flight)"
-            ),
+            format!("\"{path}\" must have the form TARGET.NODE.KEY (for example lantern.fly.flight)"),
             "write TARGET.NODE.KEY VALUE, e.g. rendom scene motion set lantern.fly.flight 0.5",
         ));
     }
@@ -2066,35 +2042,16 @@ pub fn set(words: &Words) -> Answer {
                             .get("yaw")
                             .and_then(Value::as_f64)
                             .unwrap_or(0.0) as f32;
-                        update_node_set(
-                            &mut after["objects"][idx],
-                            "/build/operators",
-                            node_name,
-                            &parsed.op_set,
-                        )?;
+                        update_node_set(&mut after["objects"][idx], "/build/operators", node_name, &parsed.op_set)?;
                         if let Some(extra) = after["objects"][idx]
                             .pointer_mut("/build/extra")
                             .and_then(Value::as_object_mut)
                         {
-                            apply_extra_updates(
-                                extra,
-                                yaw,
-                                op.name.as_str(),
-                                parsed,
-                                resolved.is_group,
-                                i,
-                                member_count,
-                                true,
-                            );
+                            apply_extra_updates(extra, yaw, op.name.as_str(), parsed, resolved.is_group, i, member_count, true);
                         }
                     }
                     TargetKind::PartOrRepeat(_) => {
-                        update_node_set(
-                            &mut after["objects"][idx],
-                            "/motion/operators",
-                            node_name,
-                            &parsed.op_set,
-                        )?;
+                        update_node_set(&mut after["objects"][idx], "/motion/operators", node_name, &parsed.op_set)?;
                         if let Some(spread) = parsed.spread
                             && !resolved.is_group
                             && let Some(mmap) = after["objects"][idx]
@@ -2107,25 +2064,11 @@ pub fn set(words: &Words) -> Answer {
                             .pointer_mut("/motion/extra")
                             .and_then(Value::as_object_mut)
                         {
-                            apply_extra_updates(
-                                extra,
-                                0.0,
-                                op.name.as_str(),
-                                parsed,
-                                resolved.is_group,
-                                i,
-                                member_count,
-                                false,
-                            );
+                            apply_extra_updates(extra, 0.0, op.name.as_str(), parsed, resolved.is_group, i, member_count, false);
                         }
                     }
                     TargetKind::TableObject(_) => {
-                        update_node_set(
-                            &mut after["objects"][idx],
-                            "/build/operators",
-                            node_name,
-                            &parsed.op_set,
-                        )?;
+                        update_node_set(&mut after["objects"][idx], "/build/operators", node_name, &parsed.op_set)?;
                         update_table_motion_overlay(&mut after["objects"][idx], parsed);
                     }
                 }
@@ -2203,21 +2146,14 @@ fn apply_extra_updates(
     rotate_places: bool,
 ) {
     if let Some(from) = parsed.from {
-        let v = if rotate_places {
-            rotate_z(from, -yaw)
-        } else {
-            from
-        };
+        let v = if rotate_places { rotate_z(from, -yaw) } else { from };
         extra.insert("start_place".into(), json!({"vec3": [round3(v)]}));
     }
     if let Some(spin) = parsed.spin {
         extra.insert("spin".into(), json!({"vec3": [round3(spin)]}));
     }
     if let Some(lift) = parsed.lift {
-        extra.insert(
-            "lift".into(),
-            json!({"f32": [clean_number(f64::from(lift))]}),
-        );
+        extra.insert("lift".into(), json!({"f32": [clean_number(f64::from(lift))]}));
     }
     if let Some(offset) = parsed.offset {
         extra.insert("hang_offset".into(), json!({"vec3": [round3(offset)]}));
@@ -2229,11 +2165,7 @@ fn apply_extra_updates(
         extra.insert("tumble".into(), json!({"vec3": [round3(tumble)]}));
     }
     if let Some(to) = parsed.to {
-        let v = if rotate_places {
-            rotate_z(to, -yaw)
-        } else {
-            to
-        };
+        let v = if rotate_places { rotate_z(to, -yaw) } else { to };
         extra.insert("swap_place".into(), json!({"vec3": [round3(v)]}));
     }
     if let Some(turn) = parsed.turn {
@@ -2245,10 +2177,9 @@ fn apply_extra_updates(
         && member_count > 1
     {
         if matches!(op_name, "arrival" | "grow") {
-            let ticks =
-                -((spread * TICKS_PER_SECOND as f64 * (member_count - 1 - member_idx) as f64
-                    / (member_count - 1) as f64)
-                    .round() as i32);
+            let ticks = -((spread * TICKS_PER_SECOND as f64 * (member_count - 1 - member_idx) as f64
+                / (member_count - 1) as f64)
+                .round() as i32);
             extra.insert("arrive".into(), json!({"i32": [ticks]}));
         } else if op_name == "fall" {
             let ticks = (spread * TICKS_PER_SECOND as f64 * member_idx as f64
@@ -2356,8 +2287,7 @@ fn remove_motion_from_solid(obj: &mut Value, node_opt: Option<&str>) {
                 bmap.remove("extra");
             }
         }
-        if bmap.len() <= 1
-            && bmap.get("kind").and_then(Value::as_str) == Some("solid")
+        if bmap.len() <= 1 && bmap.get("kind").and_then(Value::as_str) == Some("solid")
             && let Some(omap) = obj.as_object_mut()
         {
             omap.remove("build");
@@ -2459,10 +2389,7 @@ pub fn show(words: &Words) -> Answer {
                 .map(|e| describe_extra(e, yaw, first_obj.get("motion").is_none(), op_name))
                 .unwrap_or_default();
             if let Some(mmap) = first_obj.get("motion").and_then(Value::as_object) {
-                for key in [
-                    "from", "spin", "lift", "spread", "offset", "speed", "tumble", "to", "turn",
-                    "pairs",
-                ] {
+                for key in ["from", "spin", "lift", "spread", "offset", "speed", "tumble", "to", "turn", "pairs"] {
                     if let Some(v) = mmap.get(key) {
                         attrs.insert(key.into(), v.clone());
                     }
@@ -2545,12 +2472,7 @@ fn describe_extra(
 ) -> Map<String, Value> {
     let mut out = Map::new();
     let vec3 = |col: &str| -> Option<[f32; 3]> {
-        let row = extra
-            .get(col)?
-            .get("vec3")?
-            .as_array()?
-            .first()?
-            .as_array()?;
+        let row = extra.get(col)?.get("vec3")?.as_array()?.first()?.as_array()?;
         if row.len() != 3 {
             return None;
         }
@@ -2560,8 +2482,9 @@ fn describe_extra(
             row[2].as_f64()? as f32,
         ])
     };
-    let f32_first =
-        |col: &str| -> Option<f64> { extra.get(col)?.get("f32")?.as_array()?.first()?.as_f64() };
+    let f32_first = |col: &str| -> Option<f64> {
+        extra.get(col)?.get("f32")?.as_array()?.first()?.as_f64()
+    };
     match op_name {
         "arrival" => {
             if let Some(v) = vec3("start_place") {

@@ -363,10 +363,7 @@ impl Places {
         // Where one lies in another, a path has two names, and one of them could be left unchecked in another film.
         // Then all keep their own.
         let inside = |a: &String, b: &String| rest(a, b).is_some();
-        if own
-            .iter()
-            .any(|a| own.iter().any(|b| a != b && inside(a, b)))
-        {
+        if own.iter().any(|a| own.iter().any(|b| a != b && inside(a, b))) {
             own.clear();
         }
         Self(own)
@@ -432,9 +429,7 @@ impl Shader {
 /// as text, `rendom/shading/stone.slang`, is found in every folder, but it is one file.
 fn file_of(s: &ShaderSource, path: &str) -> Option<PathBuf> {
     let mut handed = s.files.keys().filter(|name| name.starts_with("rendom/"));
-    if let Some(name) =
-        handed.find(|name| path.strip_suffix(*name).is_some_and(|p| p.ends_with('/')))
-    {
+    if let Some(name) = handed.find(|name| path.strip_suffix(*name).is_some_and(|p| p.ends_with('/'))) {
         return engine_path(name);
     }
     match engine_name(path) {

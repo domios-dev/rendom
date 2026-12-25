@@ -79,10 +79,7 @@ fn line(value: &Value, out: &mut String) {
 
 /// What a thing is comes first, the rest as the map has it.
 fn in_order(map: &Map<String, Value>) -> Vec<(&str, &Value)> {
-    let mut entries: Vec<_> = map
-        .iter()
-        .map(|(key, value)| (key.as_str(), value))
-        .collect();
+    let mut entries: Vec<_> = map.iter().map(|(key, value)| (key.as_str(), value)).collect();
     entries.sort_by_key(|(key, _)| match *key {
         "schema" => 0,
         "name" | "kind" => 1,
@@ -110,15 +107,9 @@ mod tests {
         let text = scene_text(&scene);
         assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), scene);
         let lines: Vec<&str> = text.lines().map(str::trim).collect();
-        assert!(
-            lines.contains(&r#"{"name": "c", "look": null}],"#),
-            "{text}"
-        );
+        assert!(lines.contains(&r#"{"name": "c", "look": null}],"#), "{text}");
         assert!(lines.contains(&r#""frame": [1080, 1920],"#), "{text}");
-        assert!(
-            lines.contains(&r#""objects": ["#) && lines.contains(&r#""groups": [],"#),
-            "{text}"
-        );
+        assert!(lines.contains(&r#""objects": ["#) && lines.contains(&r#""groups": [],"#), "{text}");
         assert!(text.lines().count() < 16, "{text}");
     }
 }

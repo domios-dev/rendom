@@ -512,17 +512,8 @@ fn extract_glyph_centre_lines(
 
     // 3. Decompose skeleton into connected components, prune short corner spurs, and chain smooth
     //    strokes across junctions.
-    let (mut raw_strokes, junctions, spurs_pruned) = skeleton_to_strokes(
-        &skel,
-        &radius_grid,
-        w,
-        h,
-        origin_x,
-        origin_z,
-        cell,
-        bb,
-        cap_h,
-    );
+    let (mut raw_strokes, junctions, spurs_pruned) =
+        skeleton_to_strokes(&skel, &radius_grid, w, h, origin_x, origin_z, cell, bb, cap_h);
 
     // Fallback for tiny punctuation (periods, apostrophe dots) whose thinned skeleton collapsed
     // to a single pixel: emit a short vertical stroke at the component centroid.
@@ -624,7 +615,9 @@ impl LocalGlyphMask {
                 if b[1] > z && ((b[0] - a[0]) * (z - a[1]) - (x - a[0]) * (b[1] - a[1])) > 0.0 {
                     winding += 1;
                 }
-            } else if b[1] <= z && ((b[0] - a[0]) * (z - a[1]) - (x - a[0]) * (b[1] - a[1])) < 0.0 {
+            } else if b[1] <= z
+                && ((b[0] - a[0]) * (z - a[1]) - (x - a[0]) * (b[1] - a[1])) < 0.0
+            {
                 winding -= 1;
             }
         }
@@ -774,8 +767,7 @@ fn skeleton_to_strokes(
                 None => continue,
             };
             let mut hit_junction = false;
-            let mut len_m =
-                ((curr.0 as f32 - prev.0 as f32).hypot(curr.1 as f32 - prev.1 as f32)) * cell;
+            let mut len_m = ((curr.0 as f32 - prev.0 as f32).hypot(curr.1 as f32 - prev.1 as f32)) * cell;
             while chain.len() < 40 {
                 let nb = neighbors8(&skel, w, h, curr.0, curr.1);
                 if nb.len() >= 3 {
@@ -787,8 +779,7 @@ fn skeleton_to_strokes(
                     break;
                 }
                 let next = if nb[0] == prev { nb[1] } else { nb[0] };
-                len_m +=
-                    ((next.0 as f32 - curr.0 as f32).hypot(next.1 as f32 - curr.1 as f32)) * cell;
+                len_m += ((next.0 as f32 - curr.0 as f32).hypot(next.1 as f32 - curr.1 as f32)) * cell;
                 prev = curr;
                 curr = next;
             }
@@ -949,12 +940,8 @@ fn skeleton_to_strokes(
             }
         }
 
-        let (mut min_x, mut min_z, mut max_x, mut max_z) = (
-            f32::INFINITY,
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-            f32::NEG_INFINITY,
-        );
+        let (mut min_x, mut min_z, mut max_x, mut max_z) =
+            (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
         for p in &pts {
             min_x = min_x.min(p[0]);
             min_z = min_z.min(p[1]);
@@ -969,8 +956,9 @@ fn skeleton_to_strokes(
             .sum();
 
         // Detect floating dots/diacritics (small high marks like the dot of 'i'/'j'/'ё').
-        let is_dot_or_mark =
-            !closed && total_len < cap_h * 0.22 && min_z > glyph_bb[1] + glyph_h * 0.55;
+        let is_dot_or_mark = !closed
+            && total_len < cap_h * 0.22
+            && min_z > glyph_bb[1] + glyph_h * 0.55;
         // Detect horizontal crossbars (like the bar of 't', 'f', 'H', 'A').
         let is_crossbar = !closed
             && !is_dot_or_mark
@@ -1007,14 +995,8 @@ fn merge_chains_smoothly(
                 if chains[j].1 || chains[j].0.len() < 2 {
                     continue;
                 }
-                let ends_i = [
-                    (false, chains[i].0[0]),
-                    (true, *chains[i].0.last().unwrap()),
-                ];
-                let ends_j = [
-                    (false, chains[j].0[0]),
-                    (true, *chains[j].0.last().unwrap()),
-                ];
+                let ends_i = [(false, chains[i].0[0]), (true, *chains[i].0.last().unwrap())];
+                let ends_j = [(false, chains[j].0[0]), (true, *chains[j].0.last().unwrap())];
                 for &(at_end_i, pi) in &ends_i {
                     for &(at_end_j, pj) in &ends_j {
                         let dist = ((pi.0 as isize - pj.0 as isize).abs())
@@ -1026,7 +1008,9 @@ fn merge_chains_smoothly(
                         let dir_j = chain_end_dir(&chains[j].0, at_end_j);
                         // Outgoing direction of i should align with opposite of outgoing direction of j.
                         let align = -(dir_i[0] * dir_j[0] + dir_i[1] * dir_j[1]);
-                        if align > cos_min && best_pair.is_none_or(|(_, _, _, _, b)| align > b) {
+                        if align > cos_min
+                            && best_pair.is_none_or(|(_, _, _, _, b)| align > b)
+                        {
                             best_pair = Some((i, at_end_i, j, at_end_j, align));
                         }
                     }
@@ -1092,7 +1076,11 @@ fn smooth_and_simplify(pts: &[[f32; 2]], closed: bool, eps: f32) -> Vec<[f32; 2]
             ];
         }
     }
-    if closed { cur } else { rdp(&cur, eps) }
+    if closed {
+        cur
+    } else {
+        rdp(&cur, eps)
+    }
 }
 
 fn rdp(pts: &[[f32; 2]], eps: f32) -> Vec<[f32; 2]> {
@@ -1158,10 +1146,7 @@ fn orient_closed_loop_hand_order(pts: &mut [[f32; 2]]) {
     pts.rotate_left(start_i);
 }
 
-fn build_path_points(
-    pts: &[[f32; 2]],
-    radius_fn: impl Fn([f32; 2]) -> f32,
-) -> (Vec<PathPoint>, f32) {
+fn build_path_points(pts: &[[f32; 2]], radius_fn: impl Fn([f32; 2]) -> f32) -> (Vec<PathPoint>, f32) {
     let mut out = Vec::with_capacity(pts.len());
     let mut dist = 0.0f32;
     for (i, &p) in pts.iter().enumerate() {

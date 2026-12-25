@@ -10,7 +10,8 @@ use serde_json::{Map, Value, json};
 
 type Answer = Result<(Value, Vec<String>), Error>;
 
-type Work<'a> = &'a dyn Fn(&SceneStore, &str, &MutateOptions) -> Result<MutationResult, StoreError>;
+type Work<'a> =
+    &'a dyn Fn(&SceneStore, &str, &MutateOptions) -> Result<MutationResult, StoreError>;
 
 /// Holds and locks change who may touch a thing, not the scene; they make no revision.
 fn guard_target(verb: &str, words: &Words, work: Work, after: &dyn Fn(&str) -> String) -> Answer {
@@ -22,9 +23,7 @@ fn guard_target(verb: &str, words: &Words, work: Work, after: &dyn Fn(&str) -> S
         .map_err(|error| refused(error, &store, words, None))?;
     let dry = result.dry_run && !result.noop;
     let locks = store.locks().map_err(of_store)?;
-    let held = locks
-        .iter()
-        .map(|lock| json!({"what": lock.target, "by": lock.held_by, "why": lock.why}));
+    let held = locks.iter().map(|lock| json!({"what": lock.target, "by": lock.held_by, "why": lock.why}));
     let more = Map::from_iter([("held".to_owned(), held.collect())]);
     let command = format!("scene {verb}");
     let (data, next) = told(&command, words, result, Found::default(), more)?;
@@ -33,35 +32,23 @@ fn guard_target(verb: &str, words: &Words, work: Work, after: &dyn Fn(&str) -> S
 
 pub fn hold(words: &Words) -> Answer {
     let why = words.get("--why").unwrap_or("being worked on").to_owned();
-    let work = |store: &SceneStore, target: &str, options: &MutateOptions| {
-        store.hold(target, &why, options)
-    };
-    guard_target("hold", words, &work, &|target| {
-        format!("rendom scene release {target}")
-    })
+    let work = |store: &SceneStore, target: &str, options: &MutateOptions| store.hold(target, &why, options);
+    guard_target("hold", words, &work, &|target| format!("rendom scene release {target}"))
 }
 
 pub fn release(words: &Words) -> Answer {
-    let work =
-        |store: &SceneStore, target: &str, options: &MutateOptions| store.release(target, options);
+    let work = |store: &SceneStore, target: &str, options: &MutateOptions| store.release(target, options);
     guard_target("release", words, &work, &|_| "rendom scene show".into())
 }
 
 pub fn lock(words: &Words) -> Answer {
-    let why = words
-        .get("--why")
-        .ok_or_else(|| words.wrong("--why is missing: it stands in every refusal"))?;
-    let work = |store: &SceneStore, target: &str, options: &MutateOptions| {
-        store.lock(target, why, options)
-    };
-    guard_target("lock", words, &work, &|target| {
-        format!("rendom scene unlock {target}")
-    })
+    let why = words.get("--why").ok_or_else(|| words.wrong("--why is missing: it stands in every refusal"))?;
+    let work = |store: &SceneStore, target: &str, options: &MutateOptions| store.lock(target, why, options);
+    guard_target("lock", words, &work, &|target| format!("rendom scene unlock {target}"))
 }
 
 pub fn unlock(words: &Words) -> Answer {
-    let work =
-        |store: &SceneStore, target: &str, options: &MutateOptions| store.unlock(target, options);
+    let work = |store: &SceneStore, target: &str, options: &MutateOptions| store.unlock(target, options);
     guard_target("unlock", words, &work, &|_| "rendom scene show".into())
 }
 
@@ -93,10 +80,7 @@ pub fn log(words: &Words) -> Answer {
         "scene": file(&path), "since": since, "rev": found.rev,
         "revisions": revisions.collect::<Vec<_>>(),
     });
-    Ok((
-        data,
-        vec![format!("rendom scene log --since {}", found.rev)],
-    ))
+    Ok((data, vec![format!("rendom scene log --since {}", found.rev)]))
 }
 
 /// One change in words, with long tables counted only.
@@ -109,8 +93,7 @@ fn shown_change(change: &rendom_store::FieldChange) -> String {
 
 pub fn diff(words: &Words) -> Answer {
     let rev = |text: &str| {
-        text.parse::<u64>()
-            .map_err(|_| words.wrong(format!("{text} is not a revision number")))
+        text.parse::<u64>().map_err(|_| words.wrong(format!("{text} is not a revision number")))
     };
     let store = SceneStore::open(words.scene());
     let now = || store.rev().map_err(of_store);
@@ -130,13 +113,7 @@ pub fn diff(words: &Words) -> Answer {
         .collect();
     let in_words: Vec<String> = found.changed.iter().map(shown_change).collect();
     let data = json!({"from_rev": found.from_rev, "to_rev": found.to_rev, "changed": changed, "words": in_words});
-    Ok((
-        data,
-        vec![format!(
-            "rendom scene log --since {}",
-            found.from_rev.min(found.to_rev)
-        )],
-    ))
+    Ok((data, vec![format!("rendom scene log --since {}", found.from_rev.min(found.to_rev))]))
 }
 
 pub fn undo(words: &Words) -> Answer {
@@ -162,35 +139,16 @@ pub fn undo(words: &Words) -> Answer {
         // One more step back goes behind the revision that the last undo went to, not to it.
         (None, true) => {
             let rev = store.rev().map_err(of_store)?;
-            let last = store
-                .changes_since(rev.saturating_sub(1))
-                .map_err(of_store)?
-                .revisions
-                .pop();
-            last.and_then(|last| last.undone_to)
-                .map(|undone_to| undone_to.saturating_sub(1))
+            let last = store.changes_since(rev.saturating_sub(1)).map_err(of_store)?.revisions.pop();
+            last.and_then(|last| last.undone_to).map(|undone_to| undone_to.saturating_sub(1))
         }
         (to, _) => to,
     };
-    let others: Vec<&str> = words
-        .get("--including")
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .collect();
+    let others: Vec<&str> = words.get("--including").unwrap_or_default().split(',').map(str::trim).collect();
     // The clock has the same store; the check of a scene has nothing to say about it.
-    let is_clock = store
-        .load()
-        .is_ok_and(|(_, text)| text["schema"] == rendom_clock::CLOCK_SCHEMA);
-    let strikes = if is_clock {
-        Default::default()
-    } else {
-        words.strikes()?
-    };
-    let check = Check {
-        lenient: true,
-        ..Check::new(&path, &strikes)
-    };
+    let is_clock = store.load().is_ok_and(|(_, text)| text["schema"] == rendom_clock::CLOCK_SCHEMA);
+    let strikes = if is_clock { Default::default() } else { words.strikes()? };
+    let check = Check { lenient: true, ..Check::new(&path, &strikes) };
     let hook: &dyn SceneHook = if is_clock { &NoopHook } else { &check };
     let result = store
         .undo_including(to, &others, &options, hook)
@@ -198,19 +156,14 @@ pub fn undo(words: &Words) -> Answer {
     let more = match result.changed.is_empty() && result.broken_kept.is_some() {
         true => Map::from_iter([(
             "note".to_owned(),
-            json!(format!(
-                "the scene file was no JSON; revision {} stands in it again",
-                result.rev
-            )),
+            json!(format!("the scene file was no JSON; revision {} stands in it again", result.rev)),
         )]),
         false => Map::new(),
     };
     let dry = result.dry_run && !result.noop;
     let (data, next) = told("scene undo", words, result, check.found.into_inner(), more)?;
     // Undoing the undo is seldom what one wants next.
-    let next = next
-        .into_iter()
-        .filter(|step| dry || *step != "rendom scene undo");
+    let next = next.into_iter().filter(|step| dry || *step != "rendom scene undo");
     let next = next.map(|step| match is_clock && step == "rendom probe" {
         true => "rendom clock show".to_owned(),
         false => step,

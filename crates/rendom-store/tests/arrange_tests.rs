@@ -1,6 +1,7 @@
 use rendom_store::{
     CheckSummary, ExitCode, FnHook, HookOutcome, MovedEntry, MutateOptions, NoopHook,
-    RenameOptions, SceneStore, default_element_seed, find_dangling_references, object_id_for_name,
+    RenameOptions, SceneStore, default_element_seed, find_dangling_references,
+    object_id_for_name,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -84,92 +85,81 @@ fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 
 fn dependency_hook() -> FnHook<impl Fn(&Value, &Value, &[rendom_store::FieldChange]) -> HookOutcome>
 {
-    FnHook::new(
-        |_before: &Value, after: &Value, changed: &[rendom_store::FieldChange]| {
-            let mut dependents: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            if let Some(objs) = after.get("objects").and_then(Value::as_array) {
-                for obj in objs {
-                    let Some(name) = obj.get("name").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    for rel in ["on", "left_of", "right_of", "front_of", "behind"] {
-                        if let Some(target) = obj.get(rel).and_then(Value::as_str) {
-                            dependents
-                                .entry(target.to_string())
-                                .or_default()
-                                .push(name.to_string());
-                        }
+    FnHook::new(|_before: &Value, after: &Value, changed: &[rendom_store::FieldChange]| {
+        let mut dependents: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        if let Some(objs) = after.get("objects").and_then(Value::as_array) {
+            for obj in objs {
+                let Some(name) = obj.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                for rel in ["on", "left_of", "right_of", "front_of", "behind"] {
+                    if let Some(target) = obj.get(rel).and_then(Value::as_str) {
+                        dependents
+                            .entry(target.to_string())
+                            .or_default()
+                            .push(name.to_string());
                     }
-                    if let Some(align) = obj.get("align").and_then(Value::as_object) {
-                        for target in align.values().filter_map(Value::as_str) {
-                            dependents
-                                .entry(target.to_string())
-                                .or_default()
-                                .push(name.to_string());
-                        }
+                }
+                if let Some(align) = obj.get("align").and_then(Value::as_object) {
+                    for target in align.values().filter_map(Value::as_str) {
+                        dependents
+                            .entry(target.to_string())
+                            .or_default()
+                            .push(name.to_string());
                     }
                 }
             }
+        }
 
-            let mut seeds = BTreeSet::new();
-            for ch in changed {
-                let mut segs = ch.what.split('.');
-                let Some(entity) = segs.next() else { continue };
-                let field = segs.next().unwrap_or("");
-                if matches!(
-                    field,
-                    "at" | "on"
-                        | "lift"
-                        | "left_of"
-                        | "right_of"
-                        | "front_of"
-                        | "behind"
-                        | "gap"
-                        | "align"
-                        | "inside"
-                        | "screen"
-                        | "size"
-                ) {
-                    seeds.insert(entity.to_string());
-                }
+        let mut seeds = BTreeSet::new();
+        for ch in changed {
+            let mut segs = ch.what.split('.');
+            let Some(entity) = segs.next() else { continue };
+            let field = segs.next().unwrap_or("");
+            if matches!(
+                field,
+                "at" | "on" | "lift" | "left_of" | "right_of" | "front_of" | "behind" | "gap"
+                    | "align" | "inside" | "screen" | "size"
+            ) {
+                seeds.insert(entity.to_string());
             }
+        }
 
-            let mut moved = Vec::new();
-            let mut visited = BTreeSet::new();
-            let mut queue: VecDeque<(String, String)> = VecDeque::new();
-            for s in &seeds {
-                visited.insert(s.clone());
-                if let Some(children) = dependents.get(s) {
-                    for child in children {
-                        if visited.insert(child.clone()) {
-                            queue.push_back((child.clone(), s.clone()));
-                        }
+        let mut moved = Vec::new();
+        let mut visited = BTreeSet::new();
+        let mut queue: VecDeque<(String, String)> = VecDeque::new();
+        for s in &seeds {
+            visited.insert(s.clone());
+            if let Some(children) = dependents.get(s) {
+                for child in children {
+                    if visited.insert(child.clone()) {
+                        queue.push_back((child.clone(), s.clone()));
                     }
                 }
             }
-            while let Some((node, cause)) = queue.pop_front() {
-                let mut changes = Map::new();
-                changes.insert("moved_with".to_string(), json!(cause));
-                moved.push(MovedEntry {
-                    name: node.clone(),
-                    changes,
-                    because: format!("{cause} moved"),
-                });
-                if let Some(children) = dependents.get(&node) {
-                    for child in children {
-                        if visited.insert(child.clone()) {
-                            queue.push_back((child.clone(), cause.clone()));
-                        }
+        }
+        while let Some((node, cause)) = queue.pop_front() {
+            let mut changes = Map::new();
+            changes.insert("moved_with".to_string(), json!(cause));
+            moved.push(MovedEntry {
+                name: node.clone(),
+                changes,
+                because: format!("{cause} moved"),
+            });
+            if let Some(children) = dependents.get(&node) {
+                for child in children {
+                    if visited.insert(child.clone()) {
+                        queue.push_back((child.clone(), cause.clone()));
                     }
                 }
             }
+        }
 
-            HookOutcome {
-                check: CheckSummary::ok(),
-                moved,
-            }
-        },
-    )
+        HookOutcome {
+            check: CheckSummary::ok(),
+            moved,
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -179,8 +169,7 @@ fn dependency_hook() -> FnHook<impl Fn(&Value, &Value, &[rendom_store::FieldChan
 #[test]
 fn copy_group_of_four_rewires_internal_relations_and_keeps_external() {
     let dir = TempDir::new().unwrap();
-    let store =
-        SceneStore::create(dir.path().join("castle.json"), castle_scene(), &NoopHook).unwrap();
+    let store = SceneStore::create(dir.path().join("castle.json"), castle_scene(), &NoopHook).unwrap();
 
     // Dry run writes nothing.
     let before_tree = snapshot_tree(dir.path());
@@ -257,12 +246,7 @@ fn copy_group_of_four_rewires_internal_relations_and_keeps_external() {
     );
     assert_eq!(
         copy_group["members"],
-        json!([
-            "castle2_west_tower",
-            "castle2_hall",
-            "castle2_main_tower",
-            "castle2_gate"
-        ])
+        json!(["castle2_west_tower", "castle2_hall", "castle2_main_tower", "castle2_gate"])
     );
     assert!(
         copy_group.get("centre_x").is_none(),
@@ -339,66 +323,49 @@ fn copy_group_of_four_rewires_internal_relations_and_keeps_external() {
 #[test]
 fn move_preserves_relations_with_exact_signs_for_all_four_sides_and_refuses_held() {
     let dir = TempDir::new().unwrap();
-    let store =
-        SceneStore::create(dir.path().join("castle.json"), castle_scene(), &NoopHook).unwrap();
+    let store = SceneStore::create(dir.path().join("castle.json"), castle_scene(), &NoopHook).unwrap();
     let opts = MutateOptions::default();
 
     // 1. `right_of`: +1.5 m along +X -> gap changes by +1.5 (0 -> 1.5), relation stays.
-    store
-        .move_by("wall_right", [1.5, 0.0, 0.0], &opts, &NoopHook)
-        .unwrap();
+    store.move_by("wall_right", [1.5, 0.0, 0.0], &opts, &NoopHook).unwrap();
     let (_, s) = store.load().unwrap();
     assert_eq!(find_obj(&s, "wall_right")["right_of"], json!("lawn"));
     assert_eq!(find_obj(&s, "wall_right")["gap"].as_f64().unwrap(), 1.5);
 
     // 2. `left_of`: +1.5 m along +X (towards lawn) -> gap changes by -1.5 (0 -> -1.5);
     //    then -1.5 m along -X (away from lawn) -> gap returns to 0, another -1.5 -> +1.5!
-    store
-        .move_by("wall_left", [1.5, 0.0, 0.0], &opts, &NoopHook)
-        .unwrap();
+    store.move_by("wall_left", [1.5, 0.0, 0.0], &opts, &NoopHook).unwrap();
     let (_, s) = store.load().unwrap();
     assert_eq!(find_obj(&s, "wall_left")["left_of"], json!("lawn"));
     assert_eq!(find_obj(&s, "wall_left")["gap"].as_f64().unwrap(), -1.5);
-    store
-        .move_by("wall_left", [-3.0, 0.0, 0.0], &opts, &NoopHook)
-        .unwrap();
+    store.move_by("wall_left", [-3.0, 0.0, 0.0], &opts, &NoopHook).unwrap();
     let (_, s) = store.load().unwrap();
     assert_eq!(find_obj(&s, "wall_left")["gap"].as_f64().unwrap(), 1.5);
 
     // 3. `behind` (+Y side): +1.5 m along +Y -> gap changes by +1.5 (0 -> 1.5).
-    store
-        .move_by("wall_back", [0.0, 1.5, 0.0], &opts, &NoopHook)
-        .unwrap();
+    store.move_by("wall_back", [0.0, 1.5, 0.0], &opts, &NoopHook).unwrap();
     let (_, s) = store.load().unwrap();
     assert_eq!(find_obj(&s, "wall_back")["behind"], json!("lawn"));
     assert_eq!(find_obj(&s, "wall_back")["gap"].as_f64().unwrap(), 1.5);
 
     // 4. `front_of` (-Y side): +1.5 m along +Y (towards hall) -> gap decreases by 1.5 (1 -> -0.5);
     //    moving -1.5 m along -Y (further in front) -> gap increases by +1.5 (-0.5 -> 1.0 -> 2.5)!
-    store
-        .move_by("lawn", [0.0, 1.5, 0.0], &opts, &NoopHook)
-        .unwrap();
+    store.move_by("lawn", [0.0, 1.5, 0.0], &opts, &NoopHook).unwrap();
     let (_, s) = store.load().unwrap();
     assert_eq!(find_obj(&s, "lawn")["front_of"], json!("hall"));
     assert_eq!(find_obj(&s, "lawn")["gap"].as_f64().unwrap(), -0.5);
-    store
-        .move_by("lawn", [0.0, -3.0, 0.0], &opts, &NoopHook)
-        .unwrap();
+    store.move_by("lawn", [0.0, -3.0, 0.0], &opts, &NoopHook).unwrap();
     let (_, s) = store.load().unwrap();
     assert_eq!(find_obj(&s, "lawn")["gap"].as_f64().unwrap(), 2.5);
 
     // 5. `on` (+Z): +1.5 m along +Z -> lift becomes 1.5, `on` stays!
-    store
-        .move_by("base", [0.0, 0.0, 1.5], &opts, &NoopHook)
-        .unwrap();
+    store.move_by("base", [0.0, 0.0, 1.5], &opts, &NoopHook).unwrap();
     let (_, s) = store.load().unwrap();
     assert_eq!(find_obj(&s, "base")["on"], json!("table"));
     assert_eq!(find_obj(&s, "base")["lift"].as_f64().unwrap(), 1.5);
 
     // 6. `at`: shifts all three coordinates directly.
-    store
-        .move_by("table", [1.5, -2.0, 0.5], &opts, &NoopHook)
-        .unwrap();
+    store.move_by("table", [1.5, -2.0, 0.5], &opts, &NoopHook).unwrap();
     let (_, s) = store.load().unwrap();
     let at = find_obj(&s, "table")["at"].as_array().unwrap();
     assert_eq!(at[0].as_f64().unwrap(), 1.5);
@@ -406,9 +373,7 @@ fn move_preserves_relations_with_exact_signs_for_all_four_sides_and_refuses_held
     assert!((at[2].as_f64().unwrap() - 0.4).abs() < 1e-9);
 
     // 7. Zero delta is a noop.
-    let noop = store
-        .move_by("person", [0.0, 0.0, 0.0], &opts, &NoopHook)
-        .unwrap();
+    let noop = store.move_by("person", [0.0, 0.0, 0.0], &opts, &NoopHook).unwrap();
     assert!(noop.noop);
 
     // 8. Held by `screen.x`: moving person along X -> place.held naming person.screen.x!
@@ -417,11 +382,7 @@ fn move_preserves_relations_with_exact_signs_for_all_four_sides_and_refuses_held
         .unwrap_err();
     assert_eq!(err_screen.code, "place.held");
     assert_eq!(err_screen.exit_code, ExitCode::RefusedByCheck);
-    assert!(
-        err_screen.message.contains("person.screen.x"),
-        "got: {}",
-        err_screen.message
-    );
+    assert!(err_screen.message.contains("person.screen.x"), "got: {}", err_screen.message);
     assert!(!err_screen.next.is_empty());
 
     // 9. Held by `inside.back`: moving hall along Y -> place.held naming hall.inside.back!
@@ -429,11 +390,7 @@ fn move_preserves_relations_with_exact_signs_for_all_four_sides_and_refuses_held
         .move_by("hall", [0.0, 1.5, 0.0], &opts, &NoopHook)
         .unwrap_err();
     assert_eq!(err_inside.code, "place.held");
-    assert!(
-        err_inside.message.contains("hall.inside.back"),
-        "got: {}",
-        err_inside.message
-    );
+    assert!(err_inside.message.contains("hall.inside.back"), "got: {}", err_inside.message);
 
     // 10. Held by neighbour's middle: lawn has `front_of: hall`, no X key -> moving lawn along X
     //     refuses with `place.held` naming `lawn.front_of`!
@@ -441,11 +398,7 @@ fn move_preserves_relations_with_exact_signs_for_all_four_sides_and_refuses_held
         .move_by("lawn", [1.5, 0.0, 0.0], &opts, &NoopHook)
         .unwrap_err();
     assert_eq!(err_mid.code, "place.held");
-    assert!(
-        err_mid.message.contains("lawn.front_of"),
-        "got: {}",
-        err_mid.message
-    );
+    assert!(err_mid.message.contains("lawn.front_of"), "got: {}", err_mid.message);
 
     // 11. Held by `align`: add an object aligned to hall and try moving along its aligned axis.
     store
@@ -459,22 +412,14 @@ fn move_preserves_relations_with_exact_signs_for_all_four_sides_and_refuses_held
         .move_by("banner", [1.5, 0.0, 0.0], &opts, &NoopHook)
         .unwrap_err();
     assert_eq!(err_align.code, "place.held");
-    assert!(
-        err_align.message.contains("banner.align.left"),
-        "got: {}",
-        err_align.message
-    );
+    assert!(err_align.message.contains("banner.align.left"), "got: {}", err_align.message);
 
     // 12. Held by group `centre_x`: west_tower has no X relation and sits in `castle` (centre_x: base).
     let err_centre = store
         .move_by("west_tower", [1.5, 0.0, 0.0], &opts, &NoopHook)
         .unwrap_err();
     assert_eq!(err_centre.code, "place.held");
-    assert!(
-        err_centre.message.contains("castle.centre_x"),
-        "got: {}",
-        err_centre.message
-    );
+    assert!(err_centre.message.contains("castle.centre_x"), "got: {}", err_centre.message);
 }
 
 // ---------------------------------------------------------------------------
@@ -502,28 +447,18 @@ fn swap_apart_adjacent_and_shared_neighbours_is_involution_with_no_self_refs() {
 
     // Case A: Two things apart (`west_tower` and `main_tower`), with `bridge` referring to both.
     let bytes_before_a = fs::read(&scene_path).unwrap();
-    store
-        .swap("west_tower", "main_tower", &opts, &NoopHook)
-        .unwrap();
+    store.swap("west_tower", "main_tower", &opts, &NoopHook).unwrap();
     let (_, after_a) = store.load().unwrap();
     assert!(find_dangling_references(&after_a).is_empty());
     assert_eq!(find_obj(&after_a, "west_tower")["right_of"], json!("hall"));
     assert!(find_obj(&after_a, "main_tower").get("right_of").is_none());
     assert_eq!(find_obj(&after_a, "hall")["right_of"], json!("main_tower"));
     assert_eq!(find_obj(&after_a, "gate")["right_of"], json!("west_tower"));
-    assert_eq!(
-        find_obj(&after_a, "bridge")["front_of"],
-        json!("main_tower")
-    );
-    assert_eq!(
-        find_obj(&after_a, "bridge")["align"]["x"],
-        json!("west_tower")
-    );
+    assert_eq!(find_obj(&after_a, "bridge")["front_of"], json!("main_tower"));
+    assert_eq!(find_obj(&after_a, "bridge")["align"]["x"], json!("west_tower"));
 
     // Doing swap a second time gives the EXACT text of the beginning!
-    store
-        .swap("west_tower", "main_tower", &opts, &NoopHook)
-        .unwrap();
+    store.swap("west_tower", "main_tower", &opts, &NoopHook).unwrap();
     assert_eq!(fs::read(&scene_path).unwrap(), bytes_before_a);
 
     // Case B: One standing directly BESIDE the other (`west_tower` and `hall`, where `hall.right_of = west_tower`)!
@@ -538,10 +473,7 @@ fn swap_apart_adjacent_and_shared_neighbours_is_involution_with_no_self_refs() {
     // `main_tower` now stands right_of `west_tower`, `lawn` (was front_of hall) now front_of `west_tower`!
     assert!(find_obj(&after_b, "hall").get("right_of").is_none());
     assert_eq!(find_obj(&after_b, "west_tower")["right_of"], json!("hall"));
-    assert_eq!(
-        find_obj(&after_b, "main_tower")["right_of"],
-        json!("west_tower")
-    );
+    assert_eq!(find_obj(&after_b, "main_tower")["right_of"], json!("west_tower"));
     assert_eq!(find_obj(&after_b, "lawn")["front_of"], json!("west_tower"));
     assert_eq!(find_obj(&after_b, "bridge")["front_of"], json!("hall"));
 
@@ -709,16 +641,10 @@ fn rename_updates_scene_variants_locks_writes_seed_and_guards_shaders() {
 
     // Verify all references updated: wall_front/back/left/right, group `model`, shot `model_shot`.
     assert_eq!(find_obj(&scene, "wall_front")["front_of"], json!("meadow"));
-    assert_eq!(
-        find_obj(&scene, "wall_front")["size"],
-        json!(["meadow+0.3", 0.15, 0.3])
-    );
+    assert_eq!(find_obj(&scene, "wall_front")["size"], json!(["meadow+0.3", 0.15, 0.3]));
     assert_eq!(find_obj(&scene, "wall_back")["behind"], json!("meadow"));
     assert_eq!(find_obj(&scene, "wall_left")["left_of"], json!("meadow"));
-    assert_eq!(
-        find_obj(&scene, "wall_left")["size"],
-        json!([0.15, "meadow", 0.3])
-    );
+    assert_eq!(find_obj(&scene, "wall_left")["size"], json!([0.15, "meadow", 0.3]));
     assert_eq!(find_obj(&scene, "wall_right")["right_of"], json!("meadow"));
     assert!(
         find_group(&scene, "model")["members"]
@@ -738,10 +664,7 @@ fn rename_updates_scene_variants_locks_writes_seed_and_guards_shaders() {
     );
     assert_eq!(variant.differs[0].what, "meadow.look");
     assert_eq!(variant.differs[1].to, json!(["meadow+0.6", 0.15, 0.3]));
-    assert_eq!(
-        variant.differs[2].what,
-        "model_shot.camera.want.meadow.height"
-    );
+    assert_eq!(variant.differs[2].what, "model_shot.camera.want.meadow.height");
 
     // Verify locks updated with zero references to `lawn` left!
     let locks = store.locks().unwrap();
@@ -766,8 +689,7 @@ fn rename_updates_scene_variants_locks_writes_seed_and_guards_shaders() {
 #[test]
 fn lock_refuses_direct_downstream_move_and_undo_in_both_real_and_dry_run() {
     let dir = TempDir::new().unwrap();
-    let store =
-        SceneStore::create(dir.path().join("castle.json"), castle_scene(), &NoopHook).unwrap();
+    let store = SceneStore::create(dir.path().join("castle.json"), castle_scene(), &NoopHook).unwrap();
     let hook = dependency_hook();
     let opts = MutateOptions::default();
     let dry = MutateOptions {
@@ -794,11 +716,7 @@ fn lock_refuses_direct_downstream_move_and_undo_in_both_real_and_dry_run() {
             .set(&[("main_tower.look", json!("marble"))], opt, &hook)
             .unwrap_err();
         assert_eq!(err.code, "scene.locked");
-        assert!(
-            err.message.contains(reason),
-            "missing reason: {}",
-            err.message
-        );
+        assert!(err.message.contains(reason), "missing reason: {}", err.message);
 
         let err_ren = store
             .rename(
@@ -821,11 +739,7 @@ fn lock_refuses_direct_downstream_move_and_undo_in_both_real_and_dry_run() {
             .move_by("base", [0.0, 0.0, 1.0], opt, &hook)
             .unwrap_err();
         assert_eq!(err.code, "scene.locked");
-        assert!(
-            err.message.contains(reason),
-            "missing reason: {}",
-            err.message
-        );
+        assert!(err.message.contains(reason), "missing reason: {}", err.message);
         assert!(err.message.contains("main_tower"));
     }
 
@@ -833,11 +747,7 @@ fn lock_refuses_direct_downstream_move_and_undo_in_both_real_and_dry_run() {
     for opt in [&opts, &dry] {
         let err = store.undo(Some(1), opt, &hook).unwrap_err();
         assert_eq!(err.code, "scene.locked");
-        assert!(
-            err.message.contains(reason),
-            "missing reason: {}",
-            err.message
-        );
+        assert!(err.message.contains(reason), "missing reason: {}", err.message);
     }
 
     // D. Unrelated change (`person.look`) succeeds while `main_tower` is locked,
@@ -850,9 +760,7 @@ fn lock_refuses_direct_downstream_move_and_undo_in_both_real_and_dry_run() {
     assert_eq!(undo_ok.rev, 4);
 
     // E. Lock a single key (`person.screen.x`) and a shot (`model_shot`).
-    store
-        .lock("person.screen.x", "framing locked", &opts)
-        .unwrap();
+    store.lock("person.screen.x", "framing locked", &opts).unwrap();
     store.lock("model_shot", "shot approved", &opts).unwrap();
 
     // Changing person.screen.x refused, but changing person.look succeeds!
@@ -861,9 +769,7 @@ fn lock_refuses_direct_downstream_move_and_undo_in_both_real_and_dry_run() {
         .unwrap_err();
     assert_eq!(err_key.code, "scene.locked");
     assert!(err_key.message.contains("framing locked"));
-    store
-        .set(&[("person.look", json!("linen"))], &opts, &hook)
-        .unwrap();
+    store.set(&[("person.look", json!("linen"))], &opts, &hook).unwrap();
 
     // Changing shot refused!
     let err_shot = store
@@ -886,9 +792,7 @@ fn lock_refuses_direct_downstream_move_and_undo_in_both_real_and_dry_run() {
 
     // Once `person.screen.x` is unlocked too, moving `base` succeeds!
     store.unlock("person.screen.x", &opts).unwrap();
-    store
-        .move_by("base", [0.0, 0.0, 1.0], &opts, &hook)
-        .unwrap();
+    store.move_by("base", [0.0, 0.0, 1.0], &opts, &hook).unwrap();
 }
 
 // ---------------------------------------------------------------------------
@@ -901,8 +805,7 @@ fn apply_50_changes_is_one_revision_and_mistake_at_line_37_writes_nothing() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let dir = TempDir::new().unwrap();
-    let store =
-        SceneStore::create(dir.path().join("castle.json"), castle_scene(), &NoopHook).unwrap();
+    let store = SceneStore::create(dir.path().join("castle.json"), castle_scene(), &NoopHook).unwrap();
 
     // Build a 50-line batch file (all valid): adds 20 props, sets 20 looks, moves 10 of them.
     let mut lines = Vec::new();
@@ -996,14 +899,9 @@ fn dots_in_names_refused_and_set_name_points_to_rename() {
         .as_array_mut()
         .unwrap()
         .push(json!({"name": "tower.wall", "class": "wall", "size": [1, 1, 1], "on": "base"}));
-    let err =
-        SceneStore::create(dir.path().join("bad1.json"), bad_obj_scene, &NoopHook).unwrap_err();
+    let err = SceneStore::create(dir.path().join("bad1.json"), bad_obj_scene, &NoopHook).unwrap_err();
     assert_eq!(err.code, "scene.invalid_name");
-    assert!(
-        err.next.contains("tower_wall"),
-        "next should suggest underscore: {}",
-        err.next
-    );
+    assert!(err.next.contains("tower_wall"), "next should suggest underscore: {}", err.next);
 
     // Create with dotted group name refused.
     let mut bad_grp_scene = castle_scene();
@@ -1011,13 +909,11 @@ fn dots_in_names_refused_and_set_name_points_to_rename() {
         .as_array_mut()
         .unwrap()
         .push(json!({"name": "castle.east", "members": ["hall"]}));
-    let err =
-        SceneStore::create(dir.path().join("bad2.json"), bad_grp_scene, &NoopHook).unwrap_err();
+    let err = SceneStore::create(dir.path().join("bad2.json"), bad_grp_scene, &NoopHook).unwrap_err();
     assert_eq!(err.code, "scene.invalid_name");
     assert!(err.next.contains("castle_east"));
 
-    let store =
-        SceneStore::create(dir.path().join("castle.json"), castle_scene(), &NoopHook).unwrap();
+    let store = SceneStore::create(dir.path().join("castle.json"), castle_scene(), &NoopHook).unwrap();
 
     // Adding an object or group with a dot is refused.
     let err_add_obj = store
@@ -1046,22 +942,13 @@ fn dots_in_names_refused_and_set_name_points_to_rename() {
     assert_eq!(err_copy.code, "scene.invalid_name");
 
     let err_rename = store
-        .rename(
-            "west_tower",
-            "tower.west",
-            &RenameOptions::default(),
-            &NoopHook,
-        )
+        .rename("west_tower", "tower.west", &RenameOptions::default(), &NoopHook)
         .unwrap_err();
     assert_eq!(err_rename.code, "scene.invalid_name");
 
     // `set <name>.name` refuses with `scene.use_rename` pointing to `rename`!
     let err_set_name = store
-        .set(
-            &[("west_tower.name", json!("north_tower"))],
-            &opts,
-            &NoopHook,
-        )
+        .set(&[("west_tower.name", json!("north_tower"))], &opts, &NoopHook)
         .unwrap_err();
     assert_eq!(err_set_name.code, "scene.use_rename");
     assert!(
@@ -1152,11 +1039,7 @@ fn two_hundred_random_chains_stay_valid_with_no_dangling_refs_and_exact_undo() {
                     let small_grps: Vec<&String> = grp_names
                         .iter()
                         .filter(|g| {
-                            find_group(&cur, g)["members"]
-                                .as_array()
-                                .map(Vec::len)
-                                .unwrap_or(99)
-                                <= 5
+                            find_group(&cur, g)["members"].as_array().map(Vec::len).unwrap_or(99) <= 5
                         })
                         .collect();
                     if !small_grps.is_empty() {
@@ -1222,11 +1105,7 @@ fn two_hundred_random_chains_stay_valid_with_no_dangling_refs_and_exact_undo() {
                     // set look or rm an unreferenced object
                     let name = &obj_names[rng.range(obj_names.len())];
                     if rng.range(2) == 0 {
-                        let _ = store.set(
-                            &[(&format!("{name}.look"), json!("limestone"))],
-                            &opts,
-                            &hook,
-                        );
+                        let _ = store.set(&[(&format!("{name}.look"), json!("limestone"))], &opts, &hook);
                     } else {
                         let _ = store.rm(name, &opts, &hook);
                     }
@@ -1278,8 +1157,7 @@ fn two_hundred_random_chains_stay_valid_with_no_dangling_refs_and_exact_undo() {
 #[test]
 fn careless_user_edge_cases_and_lock_bypasses_are_blocked() {
     let dir = TempDir::new().unwrap();
-    let store =
-        SceneStore::create(dir.path().join("castle.json"), castle_scene(), &NoopHook).unwrap();
+    let store = SceneStore::create(dir.path().join("castle.json"), castle_scene(), &NoopHook).unwrap();
     let hook = dependency_hook();
     let opts = MutateOptions::default();
 
@@ -1315,23 +1193,16 @@ fn careless_user_edge_cases_and_lock_bypasses_are_blocked() {
     assert!(e_apply.message.contains("line 2"));
     assert!(e_apply.message.contains("whole castle frozen"));
     // Line 1 was NOT committed!
-    assert_eq!(
-        find_obj(&store.load().unwrap().1, "person")["look"],
-        json!("dark_coat")
-    );
+    assert_eq!(find_obj(&store.load().unwrap().1, "person")["look"], json!("dark_coat"));
 
     // 4. Empty lock reason refused.
     let e_why = store.lock("person", "   ", &opts).unwrap_err();
     assert_eq!(e_why.code, "scene.invalid_value");
 
     // 5. Move with NaN or Inf refused.
-    let e_nan = store
-        .move_by("table", [f64::NAN, 0.0, 0.0], &opts, &hook)
-        .unwrap_err();
+    let e_nan = store.move_by("table", [f64::NAN, 0.0, 0.0], &opts, &hook).unwrap_err();
     assert_eq!(e_nan.code, "scene.invalid_value");
-    let e_inf = store
-        .move_by("table", [0.0, f64::INFINITY, 0.0], &opts, &hook)
-        .unwrap_err();
+    let e_inf = store.move_by("table", [0.0, f64::INFINITY, 0.0], &opts, &hook).unwrap_err();
     assert_eq!(e_inf.code, "scene.invalid_value");
 
     // 6. Object with BOTH X and Y side relations sharing one `gap`: moving only X refuses `place.held`
@@ -1351,11 +1222,7 @@ fn careless_user_edge_cases_and_lock_bypasses_are_blocked() {
 
     // 7. Apply file with unterminated quote or unknown command reports exact line number.
     let e_quote = store
-        .apply_text(
-            "# comment\n\nlock person --why \"unterminated\n",
-            &opts,
-            &NoopHook,
-        )
+        .apply_text("# comment\n\nlock person --why \"unterminated\n", &opts, &NoopHook)
         .unwrap_err();
     assert_eq!(e_quote.code, "scene.apply_syntax");
     assert!(e_quote.message.contains("line 3"));
@@ -1363,11 +1230,7 @@ fn careless_user_edge_cases_and_lock_bypasses_are_blocked() {
     // 8. `apply_text` trying `set hall.name foo` fails with `scene.use_rename` and line number.
     store.unlock("castle", &opts).unwrap();
     let e_apply_name = store
-        .apply_text(
-            "set person.look linen\nset hall.name big_hall\n",
-            &opts,
-            &NoopHook,
-        )
+        .apply_text("set person.look linen\nset hall.name big_hall\n", &opts, &NoopHook)
         .unwrap_err();
     assert_eq!(e_apply_name.code, "scene.use_rename");
     assert!(e_apply_name.message.contains("line 2"));
@@ -1381,9 +1244,7 @@ fn careless_user_edge_cases_and_lock_bypasses_are_blocked() {
             &NoopHook,
         )
         .unwrap();
-    store
-        .lock("statue.size", "keep statue height", &opts)
-        .unwrap();
+    store.lock("statue.size", "keep statue height", &opts).unwrap();
     let e_rm = store.rm("statue", &opts, &NoopHook).unwrap_err();
     assert_eq!(e_rm.code, "scene.locked");
     assert!(e_rm.message.contains("keep statue height"));
@@ -1427,10 +1288,7 @@ fn careless_user_edge_cases_and_lock_bypasses_are_blocked() {
     );
     assert_eq!(store.locks().unwrap().len(), 1);
     assert_eq!(store.locks().unwrap()[0].target, "statue.size");
-    assert_eq!(
-        store.variant_get("statue_look").unwrap().differs[0].what,
-        "statue.look"
-    );
+    assert_eq!(store.variant_get("statue_look").unwrap().differs[0].what, "statue.look");
 }
 
 /// `aside` is metres away from a place. It goes along when places are exchanged, and it is
@@ -1447,14 +1305,9 @@ fn aside_belongs_to_the_place() {
 
     let copy = |name: &str, more: &[(&str, serde_json::Value)]| {
         store.copy("hall", name, more, &opts, &NoopHook).unwrap();
-        find_obj(&store.load().unwrap().1, name)
-            .get("aside")
-            .cloned()
+        find_obj(&store.load().unwrap().1, name).get("aside").cloned()
     };
-    assert_eq!(
-        copy("one", &[("right_of", json!("gate"))]),
-        Some(json!([0, 3]))
-    );
+    assert_eq!(copy("one", &[("right_of", json!("gate"))]), Some(json!([0, 3])));
     assert_eq!(copy("two", &[("at", json!([1, 2]))]), None);
     let both = [("aside", json!([5, 0])), ("right_of", json!("gate"))];
     assert_eq!(copy("three", &both), Some(json!([5, 0])));

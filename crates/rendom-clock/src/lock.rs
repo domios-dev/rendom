@@ -119,10 +119,7 @@ fn acquire_with_timeout(
                 return Err(Error::new(
                     Failure::Engine,
                     "clock.io",
-                    format!(
-                        "failed to acquire clock lock for {}: {err}",
-                        clock_path.display()
-                    ),
+                    format!("failed to acquire clock lock for {}: {err}", clock_path.display()),
                     "check filesystem permissions and retry",
                 ));
             }

@@ -159,7 +159,7 @@ A block is a window into solid stone. Each piece has three values that never cha
 
 ## 6. Operators
 
-An operator is a **named shader function**, built in or from the film, with declared attributes and parameters (`Operator`). It is a pure function of tick, attributes and parameters. It knows no other element, no other tick and no quality. So each frame can be drawn alone.
+An operator is a **named shader function**, built in or from the film, with declared attributes and parameters (`Operator`). It is a pure function of tick, attributes and parameters. It knows no other element and no quality, and nothing of a frame drawn before. So each frame can be drawn alone.
 
 A `Graph` is plain data: a list of nodes, each with a stable name, its operator, its inputs and its parameters. An input must stand earlier in the list, so a circle cannot be written. The last node is the result. A node view stays possible; there is no compiler for expressions.
 
@@ -178,10 +178,17 @@ A `Graph` is plain data: a list of nodes, each with a stable name, its operator,
 | `swap` | flies to another piece's place; `with_swaps` fills the columns. Who flies never counts as landed, who stays does | `swap_place`, `swap_turn` |
 | `grow` | opens along one `axis` out of the anchor, full at `land + arrive` | `arrive` |
 | `noise` | pushes neighbours about alike; also for points | - |
+| `shatter` | shows a stone whole until `at + break_after`, from then on its parts | `part`, `break_after` |
+| `follow` | leads round a surface that a piece would go through: `slide`, `stop`, `keep`, `clear` | - |
+| `attract` | draws to a point, a line, a surface, or home, within `takes` seconds | `attract_place` for `own` |
 
+- **Surfaces** for `follow` and `attract` are `ball`, `box`, `floor`, or `film`: the film's own distance function (`field.rs`, `field.slang`). `film` is known only on the card, so `pieces_at` answers `operator.no_cpu_version`. A piece keeps off by its `reach`, the half diagonal of its box: no corner goes in, and a flat stone stays a little farther away than it had to.
+- **Who looks back.** `follow` with `slide` or `stop` cannot be written as a formula. It walks the way from `at` to the tick in at most 240 equal steps of `lasts / 240` and asks the nodes **before** it where the piece would be at each. It starts from the known moment `at` every time and reads no earlier frame, so a tick asked alone gives the same bits as in order. Near the surface a step is cut into up to 16 pieces that ask only the surface. It costs up to 240 times the nodes before it; one graph may hold one (`operator.follow_twice`). An operator that asks other ticks says so in `Window::looks_back`.
 - **On the card** `card::Mover` (feature `gpu`) makes one shader of a whole graph and writes the asked rows into the joined `PieceNow` buffer. The first page of `card.rs` shows it, and how a film writes an operator of its own; `tests/fixtures/motion/` is an example.
 - A film's operator has no plain version: `pieces_at` answers `operator.no_cpu_version`, and its pieces count as never landed until a `strike` or `stop` after it.
 - Operators that **create** elements (scatter, fracture, copy to points) run once, before the film, and write a new `Table`. They may fill static attributes; those in a graph may not.
+- **`scatter`** spreads points on a distance field (`on_field`) or on the outside of pieces (`on_pieces`), by number or by density. Many places are tried at random; those are kept that hold a distance to all kept before, and the distance shrinks until there are enough. A field answers for many places at once (`Distance`); the film's is asked on the card (`rendom_render::field::Field`).
+- **`fracture`** cuts stones into smaller blocks or convex bodies that fill them exactly. A part keeps seed, anchor and pattern of its stone and remembers it in `block`, so pattern and paint run on; faces that the break made are named in `Shape::cut` and stay flat. With `keeps_whole` the stone itself stays in the table as `part` 0 for `shatter`. `with_burst` adds the blow. `Blow` says where it strikes: stones farther than twice its `reach` stay whole, grains grow outwards.
 - What needs history is baked, see below.
 
 ### Baked cache

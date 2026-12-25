@@ -31,10 +31,7 @@ fn a_film_exported_beside_an_open_player_outlives_the_next_render() {
         .open(&clip)
         .unwrap();
 
-    let scene = Path::new(FIXTURE)
-        .join("scene.json")
-        .to_string_lossy()
-        .into_owned();
+    let scene = Path::new(FIXTURE).join("scene.json").to_string_lossy().into_owned();
     let folder = out.to_string_lossy().into_owned();
     let export = run_rendom(&["export", "clip", "--scene", &scene, "--dir", &folder]);
     assert_eq!(export.code, 5, "{}", export.envelope);
@@ -57,9 +54,7 @@ fn a_film_exported_beside_an_open_player_outlives_the_next_render() {
     let half = out.join(format!("._tmp_rendom_{dead}_0_f_00003.png"));
     std::fs::write(&half, b"half").unwrap();
     let render = std::process::Command::new(env!("CARGO_BIN_EXE_rendom"))
-        .args([
-            "render", "draft", "--scene", &scene, "--range", "0f..6f", "--out", &folder,
-        ])
+        .args(["render", "draft", "--scene", &scene, "--range", "0f..6f", "--out", &folder])
         .env("VK_DRIVER_FILES", out.join("no_card.json"))
         .stdin(std::process::Stdio::null())
         .output()
@@ -68,12 +63,7 @@ fn a_film_exported_beside_an_open_player_outlives_the_next_render() {
     assert_eq!(render.status.code(), Some(5), "no card, no picture: {said}");
     assert!(!half.exists(), "the cleaning did not run: {said}");
 
-    assert_eq!(
-        probe_video(&film, None)
-            .expect("the film is gone")
-            .frame_count,
-        6
-    );
+    assert_eq!(probe_video(&film, None).expect("the film is gone").frame_count, 6);
     assert_eq!(film, out.join("clip.new.mp4"));
     assert_eq!(std::fs::read(&clip).unwrap(), b"old film");
     drop(player);
@@ -85,10 +75,7 @@ fn export_clip_dry_run_and_verified_mp4_with_sidecar() {
     let out = tmp.path().join("seq");
     let clip = tmp.path().join("video/out.mp4");
     let sidecar = ClipMetadata::sidecar_path(&clip);
-    let scene_s = Path::new(FIXTURE)
-        .join("scene.json")
-        .to_string_lossy()
-        .into_owned();
+    let scene_s = Path::new(FIXTURE).join("scene.json").to_string_lossy().into_owned();
     let out_s = out.to_string_lossy().into_owned();
     let clip_s = clip.to_string_lossy().into_owned();
 
@@ -100,15 +87,7 @@ fn export_clip_dry_run_and_verified_mp4_with_sidecar() {
 
     // 1. --dry-run creates neither video nor clip.json.
     let dry = run_rendom(&[
-        "export",
-        "clip",
-        "--scene",
-        &scene_s,
-        "--dir",
-        &out_s,
-        "--out",
-        &clip_s,
-        "--dry-run",
+        "export", "clip", "--scene", &scene_s, "--dir", &out_s, "--out", &clip_s, "--dry-run",
         "--json",
     ]);
     assert_eq!(dry.code, 0, "{}", dry.envelope);
@@ -125,10 +104,7 @@ fn export_clip_dry_run_and_verified_mp4_with_sidecar() {
     assert_eq!(exported.code, 0, "{}", exported.envelope);
     assert_eq!(exported.envelope["data"]["dry_run"], false);
     assert_eq!(exported.envelope["data"]["probe"]["frame_count"], 6);
-    assert_eq!(
-        exported.envelope["data"]["probe"]["frame_rate"],
-        serde_json::json!([24, 1])
-    );
+    assert_eq!(exported.envelope["data"]["probe"]["frame_rate"], serde_json::json!([24, 1]));
     assert!(clip.is_file());
     assert!(sidecar.is_file());
 
@@ -137,8 +113,7 @@ fn export_clip_dry_run_and_verified_mp4_with_sidecar() {
     assert_eq!(meta.frame_count, 6);
     assert_eq!(meta.frame_rate.parts(), (24, 1));
     assert_eq!(meta.size, [540, 960]);
-    meta.verify_against_clip(&clip)
-        .expect("ffprobe must agree with clip.json");
+    meta.verify_against_clip(&clip).expect("ffprobe must agree with clip.json");
 
     // 3. Missing frame refuses export with exit 6 and does not write a new clip.
     std::fs::remove_file(out.join("f_00002.png")).unwrap();
@@ -174,29 +149,19 @@ fn a_frame_of_another_size_stops_the_export_before_encoding() {
                 write_png(&path, &image.unwrap(), PngWriteOptions::default()).unwrap();
             } else {
                 let grey = vec![0.2; values];
-                let image = Image::from_f32(
-                    size(side),
-                    PixelFormat::Rgb32F,
-                    ColorSpace::LinearSrgb,
-                    grey,
-                );
+                let image =
+                    Image::from_f32(size(side), PixelFormat::Rgb32F, ColorSpace::LinearSrgb, grey);
                 let (image, options) = (image.unwrap(), ExrWriteOptions::default());
                 write_exr_image(&path, "color", LayerKind::Color, &image, options).unwrap();
             }
         }
-        let time = Path::new(FIXTURE)
-            .join("time.json")
-            .to_string_lossy()
-            .into_owned();
+        let time = Path::new(FIXTURE).join("time.json").to_string_lossy().into_owned();
         let folder = tmp.path().to_string_lossy().into_owned();
         let answer = run_rendom(&["export", "clip", "--time", &time, "--dir", &folder]);
         assert_eq!(answer.code, 6, "{}", answer.envelope);
         assert_eq!(answer.envelope["error"]["code"], "output.invalid_image");
         let message = answer.envelope["error"]["message"].as_str().unwrap();
-        assert!(
-            message.contains("frame 3 ") && message.contains("32x32"),
-            "{message}"
-        );
+        assert!(message.contains("frame 3 ") && message.contains("32x32"), "{message}");
         assert!(!answer.stderr.contains("encoding"), "{}", answer.stderr);
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 5);
     }

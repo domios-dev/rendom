@@ -75,16 +75,11 @@ fn ask(distances: &mut dyn Distances, places: &[Vec3]) -> Result<Vec<f32>, Error
 impl Grid {
     /// Samples the box from `low` to `high` so finely that a piece with edges of `stone` metres finds its
     /// ground.
-    pub fn sample(
-        distances: &mut dyn Distances,
-        [low, high]: [Vec3; 2],
-        stone: f32,
-    ) -> Result<Self, Error> {
+    pub fn sample(distances: &mut dyn Distances, [low, high]: [Vec3; 2], stone: f32) -> Result<Self, Error> {
         let mut cell = (0.5 * stone).clamp(0.01, 1.0);
         loop {
             let block = cell * SIDE as f32;
-            let blocks: [usize; 3] =
-                std::array::from_fn(|i| ((high[i] - low[i]) / block).ceil().max(1.0) as usize);
+            let blocks: [usize; 3] = std::array::from_fn(|i| ((high[i] - low[i]) / block).ceil().max(1.0) as usize);
             if blocks.iter().product::<usize>() > MOST_COARSE {
                 cell *= 1.25;
                 continue;
@@ -116,18 +111,12 @@ impl Grid {
             }
             let mut places = Vec::with_capacity(near.len() * OF_BLOCK);
             for n in &near {
-                let first = [
-                    n % blocks[0],
-                    n / blocks[0] % blocks[1],
-                    n / blocks[0] / blocks[1],
-                ];
+                let first = [n % blocks[0], n / blocks[0] % blocks[1], n / blocks[0] / blocks[1]];
                 for z in 0..ENDS {
                     for y in 0..ENDS {
                         for x in 0..ENDS {
                             let at = [x, y, z];
-                            places.push(std::array::from_fn(|i| {
-                                place(i, (first[i] * SIDE + at[i]) as f32)
-                            }));
+                            places.push(std::array::from_fn(|i| place(i, (first[i] * SIDE + at[i]) as f32)));
                         }
                     }
                 }
@@ -139,12 +128,7 @@ impl Grid {
                 near: near.len(),
             };
             let near = ask(distances, &places)?;
-            return Ok(Self {
-                shape,
-                middle,
-                index,
-                near,
-            });
+            return Ok(Self { shape, middle, index, near });
         }
     }
 
@@ -156,16 +140,13 @@ impl Grid {
     /// Distance to the surface and the way out, of length 1. `None`: outside of the grid, or so far
     /// away that no direction is known.
     pub fn at(&self, place: Vec3) -> Option<(f32, Vec3)> {
-        let Shape {
-            low, cell, blocks, ..
-        } = &self.shape;
+        let Shape { low, cell, blocks, .. } = &self.shape;
         let cells: Vec3 = std::array::from_fn(|i| (place[i] - low[i]) / cell);
         let end = |i: usize| (blocks[i] * SIDE) as f32;
         if (0..3).any(|i| !(0.0..=end(i)).contains(&cells[i])) {
             return None;
         }
-        let whole: [usize; 3] =
-            std::array::from_fn(|i| (cells[i] as usize).min(blocks[i] * SIDE - 1));
+        let whole: [usize; 3] = std::array::from_fn(|i| (cells[i] as usize).min(blocks[i] * SIDE - 1));
         let block = whole.map(|n| n / SIDE);
         let near = self.index[block_at(*blocks, block)];
         let (value, slope) = if near == NONE {
@@ -176,35 +157,23 @@ impl Grid {
             // deep inside: only the way out matters
             let side = |i: usize, up: bool| {
                 let mut other = block;
-                other[i] = if up {
-                    (block[i] + 1).min(blocks[i] - 1)
-                } else {
-                    block[i].saturating_sub(1)
-                };
+                other[i] = if up { (block[i] + 1).min(blocks[i] - 1) } else { block[i].saturating_sub(1) };
                 self.middle[block_at(*blocks, other)]
             };
-            (
-                distance,
-                std::array::from_fn(|i| side(i, true) - side(i, false)),
-            )
+            (distance, std::array::from_fn(|i| side(i, true) - side(i, false)))
         } else {
             let first = near as usize * OF_BLOCK;
             let inside: [usize; 3] = std::array::from_fn(|i| whole[i] - block[i] * SIDE);
             let [u, v, w] = std::array::from_fn(|i| cells[i] - whole[i] as f32);
             let of = |x: usize, y: usize, z: usize| {
-                self.near
-                    [first + (inside[0] + x) + ENDS * ((inside[1] + y) + ENDS * (inside[2] + z))]
+                self.near[first + (inside[0] + x) + ENDS * ((inside[1] + y) + ENDS * (inside[2] + z))]
             };
             let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
             let along = |y, z| mix(of(0, y, z), of(1, y, z), u);
             let (a, b, c, d) = (along(0, 0), along(1, 0), along(0, 1), along(1, 1));
             let rise = |y, z| of(1, y, z) - of(0, y, z);
             let slope = [
-                mix(
-                    mix(rise(0, 0), rise(1, 0), v),
-                    mix(rise(0, 1), rise(1, 1), v),
-                    w,
-                ),
+                mix(mix(rise(0, 0), rise(1, 0), v), mix(rise(0, 1), rise(1, 1), v), w),
                 mix(b - a, d - c, w),
                 mix(c, d, v) - mix(a, b, v),
             ];
@@ -215,11 +184,7 @@ impl Grid {
             return Some((value, [0.0, 0.0, if value < 0.0 { 1.0 } else { 0.0 }]));
         }
         // a film may give less than the true distance; divided by its slope it fits near the surface
-        let true_distance = if near == NONE {
-            value
-        } else {
-            value / long.clamp(0.2, 1.0)
-        };
+        let true_distance = if near == NONE { value } else { value / long.clamp(0.2, 1.0) };
         Some((true_distance, scale(slope, 1.0 / long)))
     }
 
@@ -251,19 +216,11 @@ impl Grid {
         }
         let (middle, rest) = rest.split_at(4 * count);
         let (index, near) = rest.split_at(4 * count);
-        let floats = |bytes: &[u8]| {
-            bytes
-                .chunks_exact(4)
-                .map(bytemuck::pod_read_unaligned)
-                .collect()
-        };
+        let floats = |bytes: &[u8]| bytes.chunks_exact(4).map(bytemuck::pod_read_unaligned).collect();
         Some(Self {
             shape,
             middle: floats(middle),
-            index: index
-                .chunks_exact(4)
-                .map(bytemuck::pod_read_unaligned)
-                .collect(),
+            index: index.chunks_exact(4).map(bytemuck::pod_read_unaligned).collect(),
             near: floats(near),
         })
     }
@@ -292,8 +249,7 @@ mod tests {
             let grid = Grid::sample(&mut Ball(share), [[-5.0; 3], [5.0; 3]], 0.2).unwrap();
             for n in 0..200 {
                 let turn = n as f32 * 0.7;
-                let way =
-                    rendom_core::math::normalize([turn.cos(), turn.sin(), (n as f32 * 0.13).sin()]);
+                let way = rendom_core::math::normalize([turn.cos(), turn.sin(), (n as f32 * 0.13).sin()]);
                 for off in [-0.08, 0.0, 0.08] {
                     let (distance, out) = grid.at(scale(way, 3.0 + off)).unwrap();
                     assert!((distance - off).abs() < 0.004, "{share} {off}: {distance}");

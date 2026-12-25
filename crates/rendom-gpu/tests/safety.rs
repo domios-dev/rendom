@@ -293,13 +293,7 @@ fn a_damaged_pipeline_file_is_made_anew() {
     assert!(kernel(text).unwrap().from_cache());
     let mut changed = good.clone();
     changed[good.len() / 2] ^= 1;
-    for bad in [
-        &good[..good.len() - 1],
-        &good[..20],
-        &[],
-        &good[64..],
-        &changed,
-    ] {
+    for bad in [&good[..good.len() - 1], &good[..20], &[], &good[64..], &changed] {
         std::fs::write(&file, bad).unwrap();
         kernel(text).unwrap();
         assert!(std::fs::read(&file).unwrap() == good, "{} bytes", bad.len());

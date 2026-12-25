@@ -75,9 +75,7 @@ pub fn encode_png_to_writer<W: Write>(
         encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
     }
 
-    let mut png_writer = encoder
-        .write_header()
-        .map_err(|e| map_png_encode_error(e, path_for_error))?;
+    let mut png_writer = encoder.write_header().map_err(|e| map_png_encode_error(e, path_for_error))?;
 
     match image.pixels() {
         PixelBuffer::U8(data) => {
@@ -97,10 +95,7 @@ pub fn encode_png_to_writer<W: Write>(
         _ => {
             return Err(OutputError::new(
                 OutputErrorCode::OutputUnsupportedFormat,
-                format!(
-                    "PNG output requires U8 or U16 pixels, got {:?}",
-                    image.format()
-                ),
+                format!("PNG output requires U8 or U16 pixels, got {:?}", image.format()),
                 "Use an 8-bit or 16-bit integer image for PNG, or write EXR for float/u32 data.",
                 path_for_error.map(Path::to_path_buf),
             ));
@@ -114,7 +109,11 @@ pub fn encode_png_to_writer<W: Write>(
 }
 
 /// Atomically writes an 8-bit or 16-bit [`Image`] as a PNG file.
-pub fn write_png(path: &Path, image: &Image, options: PngWriteOptions) -> Result<(), OutputError> {
+pub fn write_png(
+    path: &Path,
+    image: &Image,
+    options: PngWriteOptions,
+) -> Result<(), OutputError> {
     write_atomically(path, options.sync_to_disk, |file| {
         let mut buf = BufWriter::with_capacity(256 * 1024, file);
         encode_png_to_writer(&mut buf, image, options, Some(path))?;
@@ -171,9 +170,8 @@ pub fn read_png_from_reader<R: Read>(
     };
 
     match info.bit_depth {
-        png::BitDepth::Eight => {
-            Image::from_u8(size, format, color_space, bytes.to_vec()).map_err(OutputError::from)
-        }
+        png::BitDepth::Eight => Image::from_u8(size, format, color_space, bytes.to_vec())
+            .map_err(OutputError::from),
         png::BitDepth::Sixteen => {
             if bytes.len() % 2 != 0 {
                 return Err(OutputError::new(

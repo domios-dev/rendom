@@ -59,9 +59,7 @@ impl SceneHook for Check<'_> {
     fn inspect(&self, before: &Value, after: &Value, changed: &[FieldChange]) -> HookOutcome {
         let mut found = Found::default();
         let is_new = before.as_object().is_none_or(Map::is_empty);
-        let old = (!is_new)
-            .then(|| Laid::of(before, self.path, self.strikes).ok())
-            .flatten();
+        let old = (!is_new).then(|| Laid::of(before, self.path, self.strikes).ok()).flatten();
         let mut outcome = HookOutcome::default();
         match Laid::of(after, self.path, self.strikes) {
             Err(error) if self.lenient => found.known.push(error),
@@ -69,28 +67,20 @@ impl SceneHook for Check<'_> {
             Ok(new) => {
                 let (was, report) = (old.as_ref().map(Laid::check), new.check());
                 let said = |list: &[Error], error: &Error| {
-                    list.iter()
-                        .any(|old| (&old.code, &old.message) == (&error.code, &error.message))
+                    list.iter().any(|old| (&old.code, &old.message) == (&error.code, &error.message))
                 };
                 let was_error = |e: &Error| was.as_ref().is_some_and(|was| said(&was.errors, e));
-                let (known, fresh): (Vec<_>, Vec<_>) = report
-                    .errors
-                    .into_iter()
-                    .partition(|e| self.lenient || was_error(e));
+                let (known, fresh): (Vec<_>, Vec<_>) =
+                    report.errors.into_iter().partition(|e| self.lenient || was_error(e));
                 found.known = known;
                 found.refused = Error::all(fresh);
                 found.warnings = report.warnings;
-                found
-                    .warnings
-                    .retain(|e| !was.as_ref().is_some_and(|was| said(&was.warnings, e)));
-                found
-                    .warnings
-                    .extend(preset_override_warnings(before, after, changed));
+                found.warnings.retain(|e| !was.as_ref().is_some_and(|was| said(&was.warnings, e)));
+                found.warnings.extend(preset_override_warnings(before, after, changed));
                 found.old = new.old.iter().map(|job| job.objects.clone()).collect();
                 if let Some(old) = &old {
                     (outcome.moved, found.on_screen) = moved(old, &new);
-                    let names: Vec<String> =
-                        outcome.moved.iter().map(|one| one.name.clone()).collect();
+                    let names: Vec<String> = outcome.moved.iter().map(|one| one.name.clone()).collect();
                     for one in &mut outcome.moved {
                         if let Some(own) = own_reason(&one.name, after, changed) {
                             one.because = own;
@@ -127,19 +117,10 @@ impl SceneHook for Check<'_> {
 fn without_place(error: &mut Error) {
     error.place = None;
     // "remove one of at, inside.back on west_tower"
-    let keys = error
-        .next
-        .strip_prefix("remove one of ")
-        .and_then(|rest| rest.split_once(" on "));
+    let keys = error.next.strip_prefix("remove one of ").and_then(|rest| rest.split_once(" on "));
     if let Some((keys, name)) = keys.filter(|_| error.code == "place.twice") {
-        let ways: Vec<String> = keys
-            .split(", ")
-            .map(|key| format!("{name}.{key} null"))
-            .collect();
-        error.next = format!(
-            "take one away in the same command, by adding: {}",
-            ways.join(", or: ")
-        );
+        let ways: Vec<String> = keys.split(", ").map(|key| format!("{name}.{key} null")).collect();
+        error.next = format!("take one away in the same command, by adding: {}", ways.join(", or: "));
     }
     error.more.iter_mut().for_each(without_place);
 }
@@ -158,40 +139,26 @@ fn in_words_of_the_text(because: &str, laid: &Laid) -> String {
 fn own_reason(name: &str, after: &Value, changed: &[FieldChange]) -> Option<String> {
     let below = |start: &str| {
         let own = changed.iter().filter(|change| {
-            change
-                .what
-                .strip_prefix(start)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+            change.what.strip_prefix(start).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
         });
         let own: Vec<&str> = own.map(|change| change.what.as_str()).collect();
         (!own.is_empty()).then(|| own.join(", "))
     };
-    let part = after["objects"]
-        .as_array()?
-        .iter()
-        .find(|o| o["name"] == name)
-        .and_then(|o| o["part"].as_str());
+    let part = after["objects"].as_array()?.iter().find(|o| o["name"] == name).and_then(|o| o["part"].as_str());
     below(name).or_else(|| part.and_then(|part| below(&format!("parts.{part}"))))
 }
 
 /// The moved thing that this one refers to: `left_of main`.
 fn neighbour(name: &str, after: &Value, moved: &[String]) -> Option<String> {
-    let object = after["objects"]
-        .as_array()?
-        .iter()
-        .find(|object| object["name"] == name)?;
-    let keys = object
-        .as_object()?
-        .iter()
-        .flat_map(|(key, value)| match value {
-            Value::Object(inner) => inner.values().map(|value| (key, value)).collect(),
-            value => vec![(key, value)],
-        });
+    let object = after["objects"].as_array()?.iter().find(|object| object["name"] == name)?;
+    let keys = object.as_object()?.iter().flat_map(|(key, value)| match value {
+        Value::Object(inner) => inner.values().map(|value| (key, value)).collect(),
+        value => vec![(key, value)],
+    });
     let mut to_moved = keys.filter_map(|(key, value)| {
         let target = value.as_str()?;
         let target = target.split('/').next().unwrap_or(target);
-        (key != "name" && target != name && moved.iter().any(|one| one == target))
-            .then(|| format!("{key} {target}"))
+        (key != "name" && target != name && moved.iter().any(|one| one == target)).then(|| format!("{key} {target}"))
     });
     to_moved.next()
 }
@@ -207,12 +174,7 @@ fn moved(old: &Laid, new: &Laid) -> (Vec<MovedEntry>, Vec<Value>) {
     let shots = &new.solved.scene.shots;
     let mut moments: Vec<_> = shots
         .iter()
-        .filter_map(|shot| {
-            Some((
-                shot.name.to_string(),
-                Some(shot.from.resolve(&new.strikes).ok()?),
-            ))
-        })
+        .filter_map(|shot| Some((shot.name.to_string(), Some(shot.from.resolve(&new.strikes).ok()?))))
         .collect();
     if moments.is_empty() {
         moments.push((String::new(), None));
@@ -227,9 +189,7 @@ fn moved(old: &Laid, new: &Laid) -> (Vec<MovedEntry>, Vec<Value>) {
                 if !world.contains_key(&owner) && seen.insert(format!("{shot} {owner}")) {
                     // Of a repeat and a group of members the box of the whole, not of the first copy.
                     let whole = |laid: &Laid| tick.and_then(|tick| laid.on_screen(&owner, tick));
-                    screen.push(
-                        json!({"name": owner, "shot": shot, "screen": [whole(old), whole(new)]}),
-                    );
+                    screen.push(json!({"name": owner, "shot": shot, "screen": [whole(old), whole(new)]}));
                 }
                 continue;
             }
@@ -253,8 +213,7 @@ fn moved(old: &Laid, new: &Laid) -> (Vec<MovedEntry>, Vec<Value>) {
                 let whole = |laid: &Laid| {
                     let objects = laid.solved.scene.objects.iter();
                     let own = objects.filter(|o| laid.owner(o.name.as_str()) == owner);
-                    around(&own.map(object_world_box).collect::<Vec<WorldBox>>())
-                        .unwrap_or_default()
+                    around(&own.map(object_world_box).collect::<Vec<WorldBox>>()).unwrap_or_default()
                 };
                 let ((from, small), (to, large)) = (whole(old), whole(new));
                 let differ = |a: [f64; 3], b: [f64; 3]| (0..3).any(|i| (a[i] - b[i]).abs() > 5e-4);
@@ -282,13 +241,7 @@ fn moved(old: &Laid, new: &Laid) -> (Vec<MovedEntry>, Vec<Value>) {
 fn cameras(old: &Laid, new: &Laid) -> Vec<Value> {
     let mut moved = Vec::new();
     for shot in &new.solved.scene.shots {
-        let Some(was) = old
-            .solved
-            .scene
-            .shots
-            .iter()
-            .find(|was| was.name == shot.name)
-        else {
+        let Some(was) = old.solved.scene.shots.iter().find(|was| was.name == shot.name) else {
             continue;
         };
         if was.camera.len() != shot.camera.len() {
@@ -305,11 +258,7 @@ fn cameras(old: &Laid, new: &Laid) -> Vec<Value> {
                 ("shift", &from.camera.shift[..], &to.camera.shift[..]),
             ] {
                 if differ(a, b) {
-                    one[key] = if key == "vfov" {
-                        json!([a[0], b[0]])
-                    } else {
-                        json!([a, b])
-                    };
+                    one[key] = if key == "vfov" { json!([a[0], b[0]]) } else { json!([a, b]) };
                 }
             }
             if one != json!({}) {
@@ -329,9 +278,7 @@ fn wished(old: &Laid, new: &Laid) -> Vec<(String, Option<String>)> {
     let mut told = Vec::new();
     for wish in wishes(&new.written) {
         let (thing, shot, asked) = (&wish.thing, &wish.shot, wish.height);
-        let kept = before
-            .iter()
-            .any(|was| was.path == wish.path && was.height == asked);
+        let kept = before.iter().any(|was| was.path == wish.path && was.height == asked);
         let (Some(was), Some(now)) = (height(old, thing), height(new, thing)) else {
             continue;
         };
@@ -345,27 +292,17 @@ fn wished(old: &Laid, new: &Laid) -> Vec<(String, Option<String>)> {
         let whole = (asked * times * 10.0).round() / 10.0;
         // Only what was solved is proposed: near the edge the picture has no room for all of it.
         let (note, command) = match new.largest_height(&wish, whole) {
-            Some(height) if height == whole => (
-                format!("{kept}. To show the new size, change the wish"),
-                Some(height),
-            ),
+            Some(height) if height == whole => (format!("{kept}. To show the new size, change the wish"), Some(height)),
             Some(height) if (height - asked) * (whole - asked) > 0.0 => (
-                format!(
-                    "{kept}. The new size would be {whole} points; without cutting it the picture has room for {height}"
-                ),
+                format!("{kept}. The new size would be {whole} points; without cutting it the picture has room for {height}"),
                 Some(height),
             ),
             _ => (
-                format!(
-                    "{kept}. The picture has no room to show the new size with these wishes: take another eye_z, horizon_y or vfov"
-                ),
+                format!("{kept}. The picture has no room to show the new size with these wishes: take another eye_z, horizon_y or vfov"),
                 None,
             ),
         };
-        told.push((
-            note,
-            command.map(|height| format!("rendom scene set {} {height}", wish.path)),
-        ));
+        told.push((note, command.map(|height| format!("rendom scene set {} {height}", wish.path))));
     }
     told
 }
@@ -392,17 +329,20 @@ fn reached(before: &Value, after: &Value, new: &Laid) -> Vec<Value> {
     let parts = changes.parts.iter().map(|part| {
         json!({"part": part.part, "copies": all(&part.changed), "stay_as_they_were": all(&part.same)})
     });
-    let own = changes
-        .own
-        .iter()
-        .map(|own| json!({"object": own.object, "keys": own.keys, "copies": copies(&own.object)}));
+    let own = changes.own.iter().map(|own| {
+        json!({"object": own.object, "keys": own.keys, "copies": copies(&own.object)})
+    });
     parts.chain(own).collect()
 }
 
 /// When a command assigns a new `preset` on a look that already carries hand-written values, those
 /// old values stay in place and silently win over the new preset. Report every kept hand-written
 /// key and the exact command that clears them — never delete them silently.
-fn preset_override_warnings(before: &Value, after: &Value, changed: &[FieldChange]) -> Vec<Error> {
+fn preset_override_warnings(
+    before: &Value,
+    after: &Value,
+    changed: &[FieldChange],
+) -> Vec<Error> {
     let Some(after_looks) = after.get("looks").and_then(Value::as_object) else {
         return Vec::new();
     };
@@ -472,10 +412,7 @@ fn preset_override_warnings(before: &Value, after: &Value, changed: &[FieldChang
             }
         }
         for key in after_map.keys() {
-            if matches!(
-                key.as_str(),
-                "preset" | "kind" | "surface" | "values" | "lights" | "behind"
-            ) {
+            if matches!(key.as_str(), "preset" | "kind" | "surface" | "values" | "lights" | "behind") {
                 continue;
             }
             let existed_before = before_map.is_some_and(|m| m.contains_key(key));

@@ -98,7 +98,10 @@ fn size_sheet(words: &Words) -> Answer {
     let out_path = match words.get("--out") {
         Some(raw) => {
             let p = PathBuf::from(raw);
-            if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
+            if !p
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+            {
                 return Err(words.wrong(format!("--out \"{raw}\" must end with .png")));
             }
             p

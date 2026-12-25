@@ -174,12 +174,19 @@ fn compare(words: &Words) -> Answer {
     let out_path = match words.get("--out") {
         Some(raw) => {
             let p = PathBuf::from(raw);
-            if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
+            if !p
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+            {
                 return Err(words.wrong(format!("--out \"{raw}\" must end with .png")));
             }
             p
         }
-        None => PathBuf::from(format!("out/compare_{}_{}.png", slug(raw_a), slug(raw_b))),
+        None => PathBuf::from(format!(
+            "out/compare_{}_{}.png",
+            slug(raw_a),
+            slug(raw_b)
+        )),
     };
 
     let src_a = resolve_source(raw_a, &path, &store, &default_quality, samples, words.usage)?;
@@ -232,23 +239,16 @@ fn compare(words: &Words) -> Answer {
         ));
     }
 
-    let at_raw = words.get("--at").ok_or_else(|| {
-        words.wrong("--at T is required when comparing revisions, variants, or qualities")
-    })?;
+    let at_raw = words
+        .get("--at")
+        .ok_or_else(|| words.wrong("--at T is required when comparing revisions, variants, or qualities"))?;
     let explicit_time = words.get("--time").map(PathBuf::from);
     let base_loaded = load::scene(&path, || {
-        Ok(
-            crate::commands::load_time(Some(&path), explicit_time.as_deref(), words.usage)?
-                .time
-                .strikes,
-        )
+        Ok(crate::commands::load_time(Some(&path), explicit_time.as_deref(), words.usage)?
+            .time
+            .strikes)
     })?;
-    let time = film_time(
-        &path,
-        explicit_time.as_deref(),
-        words.usage,
-        &base_loaded.scene,
-    )?;
+    let time = film_time(&path, explicit_time.as_deref(), words.usage, &base_loaded.scene)?;
     let frame_idx = resolve_frame(at_raw, &time)?;
 
     let gpu = open_gpu()?;
@@ -400,7 +400,8 @@ fn materialize(
             value,
             quality,
         } => {
-            let (frame, ids) = render_value_at(gpu, &value, scene_path, time, &quality, frame_idx)?;
+            let (frame, ids) =
+                render_value_at(gpu, &value, scene_path, time, &quality, frame_idx)?;
             Ok((label, frame, ids))
         }
     }

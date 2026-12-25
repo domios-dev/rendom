@@ -21,8 +21,8 @@ mod state;
 mod sys;
 mod types;
 
-pub use crate::queue::{ClaimStatus, FrameTicket, JobQueue};
 pub use crate::record::recorded_frames;
+pub use crate::queue::{ClaimStatus, FrameTicket, JobQueue};
 pub use crate::types::{
     CorruptRecord, DrawContext, DrawError, ErrorCode, FailedFrame, FrameOrder, FrameRecord,
     FrameSpec, HangEvent, JobConfig, JobError, JobEvent, JobMode, JobPlan, JobSpec, MissingOutput,

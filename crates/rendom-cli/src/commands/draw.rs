@@ -60,10 +60,7 @@ pub fn resolve_frame(at: &str, time: &FilmTime) -> Result<u32, Error> {
         return Err(Error::new(
             Failure::NotFound,
             "clock.outside",
-            format!(
-                "\"{at}\" is frame {frame}, outside the film (0f..{}f)",
-                total - 1
-            ),
+            format!("\"{at}\" is frame {frame}, outside the film (0f..{}f)", total - 1),
             next,
         ));
     }
@@ -139,10 +136,7 @@ pub fn render_value_at(
     frame_idx: u32,
 ) -> Result<(Frame, BTreeMap<u32, String>), Error> {
     let loaded = load::scene_from_value(value, scene_path, || Ok(time.strikes.clone()))?;
-    let folder = scene_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+    let folder = scene_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let mut frames = render_frames(gpu, &loaded.scene, time, folder, quality, &[frame_idx])?;
     let frame = frames.pop().expect("requested exactly one frame");
     let laid = Laid::of(value, scene_path, &time.strikes).ok();

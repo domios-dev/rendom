@@ -208,10 +208,7 @@ struct SharedState {
 
 impl SharedState {
     fn acquire_slot(&self) -> Result<(), OutputError> {
-        let mut guard = self
-            .in_flight_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.in_flight_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut waited = false;
         while *guard >= self.max_waiting_frames {
             if self.alive_workers.load(Ordering::Acquire) == 0 {
@@ -228,10 +225,7 @@ impl SharedState {
                 self.blocked_submits.fetch_add(1, Ordering::Relaxed);
                 waited = true;
             }
-            guard = self
-                .in_flight_cv
-                .wait(guard)
-                .unwrap_or_else(|e| e.into_inner());
+            guard = self.in_flight_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
         if self.alive_workers.load(Ordering::Acquire) == 0 {
             return Err(self.take_error().unwrap_or_else(|| {
@@ -250,28 +244,19 @@ impl SharedState {
     }
 
     fn release_slot(&self) {
-        let mut guard = self
-            .in_flight_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.in_flight_lock.lock().unwrap_or_else(|e| e.into_inner());
         *guard = guard.saturating_sub(1);
         self.in_flight_cv.notify_one();
     }
 
     fn worker_exited(&self) {
         self.alive_workers.fetch_sub(1, Ordering::AcqRel);
-        let _guard = self
-            .in_flight_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard = self.in_flight_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.in_flight_cv.notify_all();
     }
 
     fn snapshot(&self) -> FrameWriterStats {
-        let in_flight = *self
-            .in_flight_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let in_flight = *self.in_flight_lock.lock().unwrap_or_else(|e| e.into_inner());
         FrameWriterStats {
             submitted: self.submitted.load(Ordering::Relaxed),
             completed: self.completed.load(Ordering::Relaxed),
@@ -290,10 +275,7 @@ impl SharedState {
     }
 
     fn take_error(&self) -> Option<OutputError> {
-        self.first_error
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.first_error.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 

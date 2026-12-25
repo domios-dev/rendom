@@ -377,16 +377,7 @@ fn try_solve_with_vfov(
             }
         }
         if e[0].abs().max(e[1].abs()) < 1e-5 {
-            return Ok(Cam64::from_params(
-                mid,
-                intent.eye_z,
-                az,
-                d,
-                yaw,
-                pit,
-                vfov,
-                shift,
-            ));
+            return Ok(Cam64::from_params(mid, intent.eye_z, az, d, yaw, pit, vfov, shift));
         }
     }
 
@@ -575,23 +566,19 @@ fn build_no_answer_error(
     .filter(|&v| v > intent.vfov && v < 150.0)
     .find(|&v| {
         try_solve_with_vfov(corners, lo, hi, intent, v, aspect).is_ok_and(|c| {
-            c.project_corners(corners, aspect).is_some_and(|sb| {
-                sb.y0 >= -MAX_WISH_ERROR
-                    && sb.y1 <= 100.0 + MAX_WISH_ERROR
-                    && sb.x1 > 0.0
-                    && sb.x0 < 100.0
-            })
+            c.project_corners(corners, aspect)
+                .is_some_and(|sb| {
+                    sb.y0 >= -MAX_WISH_ERROR
+                        && sb.y1 <= 100.0 + MAX_WISH_ERROR
+                        && sb.x1 > 0.0
+                        && sb.x0 < 100.0
+                })
         })
     });
 
     let next = match suggested_vfov {
-        Some(v) => format!(
-            "raise vfov to {:.0}, or remove the key {hardest} from want",
-            v.ceil()
-        ),
-        None => {
-            format!("lower {sub}.height, remove the key {hardest} from want, or take another eye_z")
-        }
+        Some(v) => format!("raise vfov to {:.0}, or remove the key {hardest} from want", v.ceil()),
+        None => format!("lower {sub}.height, remove the key {hardest} from want, or take another eye_z"),
     };
 
     Error::new(
@@ -607,28 +594,16 @@ fn holds(intent: &CameraIntent, boxes: &[WorldBox], aspect: f64) -> bool {
     let Ok((camera, _)) = solve_camera_intent(intent, boxes, aspect) else {
         return false;
     };
-    project_boxes_camera(boxes, &camera, aspect as f32).is_some_and(|screen| {
-        [screen.x0, screen.y0, 100.0 - screen.x1, 100.0 - screen.y1]
-            .iter()
-            .all(|room| *room >= 0.0)
-    })
+    project_boxes_camera(boxes, &camera, aspect as f32)
+        .is_some_and(|screen| [screen.x0, screen.y0, 100.0 - screen.x1, 100.0 - screen.y1].iter().all(|room| *room >= 0.0))
 }
 
 /// The largest height in the picture, in tenths of a point, from `low` up to `high`, at which all wishes are met and
 /// the whole thing is seen. Each answer was solved. `None`: not even `low` holds.
-pub fn largest_height(
-    intent: &CameraIntent,
-    boxes: &[WorldBox],
-    aspect: f64,
-    low: f64,
-    high: f64,
-) -> Option<f64> {
+pub fn largest_height(intent: &CameraIntent, boxes: &[WorldBox], aspect: f64, low: f64, high: f64) -> Option<f64> {
     let tenths = |height: f64| (height * 10.0).round() as i64;
     let good = |tenths: i64| {
-        let intent = CameraIntent {
-            height: tenths as f64 / 10.0,
-            ..intent.clone()
-        };
+        let intent = CameraIntent { height: tenths as f64 / 10.0, ..intent.clone() };
         holds(&intent, boxes, aspect)
     };
     let (mut low, mut high) = (tenths(low), tenths(high.min(100.0)));
@@ -640,11 +615,7 @@ pub fn largest_height(
     }
     while high - low > 1 {
         let middle = (low + high) / 2;
-        if good(middle) {
-            low = middle
-        } else {
-            high = middle
-        }
+        if good(middle) { low = middle } else { high = middle }
     }
     Some(low as f64 / 10.0)
 }
@@ -663,35 +634,16 @@ pub(crate) fn with_ways_out(
     }
     let mut ways = Vec::new();
     if let Some(height) = largest_height(intent, boxes, aspect, 1.0, intent.height) {
-        ways.push(format!(
-            "rendom scene set {path}.want.{}.height {height} --dry-run is the largest that holds",
-            intent.subject
-        ));
+        ways.push(format!("rendom scene set {path}.want.{}.height {height} --dry-run is the largest that holds", intent.subject));
     }
-    let free = CameraIntent {
-        horizon_y: 45.0,
-        ..intent.clone()
-    };
+    let free = CameraIntent { horizon_y: 45.0, ..intent.clone() };
     if intent.horizon_explicit && holds(&free, boxes, aspect) {
-        ways.push(format!(
-            "rendom scene set {path}.want.horizon_y null --dry-run removes the key horizon_y"
-        ));
+        ways.push(format!("rendom scene set {path}.want.horizon_y null --dry-run removes the key horizon_y"));
     }
     let wider = [8.0, 15.0, 30.0].map(|more| (intent.vfov + more).ceil());
     let wider = wider.into_iter().filter(|vfov| *vfov < 100.0);
-    if let Some(vfov) = wider.into_iter().find(|vfov| {
-        holds(
-            &CameraIntent {
-                vfov: *vfov,
-                ..intent.clone()
-            },
-            boxes,
-            aspect,
-        )
-    }) {
-        ways.push(format!(
-            "rendom scene set {path}.vfov {vfov} --dry-run sees more"
-        ));
+    if let Some(vfov) = wider.into_iter().find(|vfov| holds(&CameraIntent { vfov: *vfov, ..intent.clone() }, boxes, aspect)) {
+        ways.push(format!("rendom scene set {path}.vfov {vfov} --dry-run sees more"));
     }
     if !ways.is_empty() {
         error.next = ways.join("; or: ");

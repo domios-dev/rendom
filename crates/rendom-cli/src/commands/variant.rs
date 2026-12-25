@@ -305,10 +305,7 @@ fn run_new(rest: &[String]) -> Envelope {
                 } else {
                     return err_env(
                         command,
-                        usage_error(
-                            format!("unexpected word \"{other}\"; use --set KEY VALUE"),
-                            usage,
-                        ),
+                        usage_error(format!("unexpected word \"{other}\"; use --set KEY VALUE"), usage),
                     );
                 }
             }
@@ -364,11 +361,9 @@ fn create_variant(
 
     // Validate the candidate scene before saving the variant using a dry-run on the store.
     let strikes = match explicit_time {
-        Some(t) => {
-            crate::commands::load_time(Some(scene_path), Some(Path::new(t)), usage)?
-                .time
-                .strikes
-        }
+        Some(t) => crate::commands::load_time(Some(scene_path), Some(Path::new(t)), usage)?
+            .time
+            .strikes,
         None if scene_path.with_file_name("clock.json").exists()
             || scene_path.with_file_name("time.json").exists() =>
         {
@@ -434,7 +429,10 @@ fn sheet(words: &Words) -> Answer {
     let out_path = match words.get("--out") {
         Some(raw) => {
             let p = PathBuf::from(raw);
-            if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
+            if !p
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+            {
                 return Err(words.wrong(format!("--out \"{raw}\" must end with .png")));
             }
             p
@@ -452,18 +450,11 @@ fn sheet(words: &Words) -> Answer {
 
     let explicit_time = words.get("--time").map(PathBuf::from);
     let base_loaded = load::scene(&path, || {
-        Ok(
-            crate::commands::load_time(Some(&path), explicit_time.as_deref(), words.usage)?
-                .time
-                .strikes,
-        )
+        Ok(crate::commands::load_time(Some(&path), explicit_time.as_deref(), words.usage)?
+            .time
+            .strikes)
     })?;
-    let time = film_time(
-        &path,
-        explicit_time.as_deref(),
-        words.usage,
-        &base_loaded.scene,
-    )?;
+    let time = film_time(&path, explicit_time.as_deref(), words.usage, &base_loaded.scene)?;
     let frame_idx = resolve_frame(at_raw, &time)?;
 
     // Resolve and validate every requested entry BEFORE touching GPU (catches variant.conflict early!).
@@ -632,12 +623,13 @@ impl SceneHook for VariantCheck<'_> {
         let mut outcome = rendom_store::HookOutcome::default();
         match Laid::of(after, self.path, self.strikes) {
             Err(error) => {
-                outcome.check =
-                    rendom_store::CheckSummary::from_failures(vec![rendom_store::CheckFailure {
+                outcome.check = rendom_store::CheckSummary::from_failures(vec![
+                    rendom_store::CheckFailure {
                         code: error.code,
                         message: error.message,
                         next: error.next,
-                    }]);
+                    },
+                ]);
             }
             Ok(new) => {
                 let was = old.as_ref().map(Laid::check);

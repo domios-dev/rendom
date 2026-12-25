@@ -17,21 +17,19 @@ mod shell;
 use rendom_core::{Digest, FilmTime};
 use rendom_image::{ColorSpace, Extent2D, Image, PixelFormat};
 use rendom_layout::{CLASSES, lookup_class};
-use rendom_look::KINDS as LOOK_KINDS;
 use rendom_look::styles::STYLES;
+use rendom_look::KINDS as LOOK_KINDS;
 use rendom_motion::evaluate::engine_operators;
-use rendom_output::{
-    PngCompression, PngWriteOptions, encode_png_to_writer, read_png, read_png_from_reader,
-};
+use rendom_output::{PngCompression, PngWriteOptions, encode_png_to_writer, read_png, read_png_from_reader};
 use rendom_render::Quality;
 use rendom_scene::Scene;
 use rendom_sheet::canvas::{Canvas, image_to_srgb_rgb8_bytes, resize_rgb8};
 use rendom_sheet::font::{draw_text, draw_text_pill, wrap_text};
 use serde_json::{Value, json};
-use shell::{split_cmd, wav};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use shell::{split_cmd, wav};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -136,9 +134,7 @@ fn matches_json_shape(actual: &Value, expected: &Value, path: &str) -> Result<()
                     "ok" | "command" | "code" | "kind" | "frame" | "tick" | "verdict"
                 ) {
                     if av != ev {
-                        return Err(format!(
-                            "mismatch at {next_path}: actual={av}, expected={ev}"
-                        ));
+                        return Err(format!("mismatch at {next_path}: actual={av}, expected={ev}"));
                     }
                 } else {
                     matches_json_shape(av, ev, &next_path)?;
@@ -149,13 +145,13 @@ fn matches_json_shape(actual: &Value, expected: &Value, path: &str) -> Result<()
         (Value::Array(a), Value::Array(e)) => {
             if let Some(sample) = e.first() {
                 if a.is_empty() {
-                    return Err(format!(
-                        "expected non-empty array at {path}, got empty array"
-                    ));
+                    return Err(format!("expected non-empty array at {path}, got empty array"));
                 }
-                if !a.iter().enumerate().any(|(idx, item)| {
-                    matches_json_shape(item, sample, &format!("{path}[{idx}]")).is_ok()
-                }) {
+                if !a
+                    .iter()
+                    .enumerate()
+                    .any(|(idx, item)| matches_json_shape(item, sample, &format!("{path}[{idx}]")).is_ok())
+                {
                     return Err(format!(
                         "no item in array {path} matched sample {sample}; actual={actual}"
                     ));
@@ -235,10 +231,7 @@ fn is_dotted_error_code(s: &str) -> bool {
     if prefix.is_empty() || suffix.is_empty() || suffix.contains('.') {
         return false;
     }
-    if matches!(
-        suffix,
-        "png" | "json" | "exr" | "mp4" | "wav" | "mp3" | "slang" | "txt" | "srt" | "rtab"
-    ) {
+    if matches!(suffix, "png" | "json" | "exr" | "mp4" | "wav" | "mp3" | "slang" | "txt" | "srt" | "rtab") {
         return false;
     }
     let known_prefix = matches!(
@@ -307,6 +300,7 @@ fn overview_fits_one_screen_and_names_capabilities_steps_and_topics() {
             "together",
             "clock",
             "motions",
+            "breaking",
             "simulate",
             "materials",
             "lights",
@@ -323,7 +317,10 @@ fn overview_fits_one_screen_and_names_capabilities_steps_and_topics() {
             "speed",
             "errors",
         ] {
-            assert!(out.stdout.contains(topic), "overview missing topic {topic}");
+            assert!(
+                out.stdout.contains(topic),
+                "overview missing topic {topic}"
+            );
         }
     }
 
@@ -334,12 +331,8 @@ fn overview_fits_one_screen_and_names_capabilities_steps_and_topics() {
         assert_eq!(env["ok"], true);
         assert_eq!(env["command"], "guide");
         assert_eq!(env["data"]["topic"], "overview");
-        assert!(
-            env["data"]["commands"]
-                .as_array()
-                .is_some_and(|a| !a.is_empty())
-        );
-        assert_eq!(env["data"]["topics"].as_array().unwrap().len(), 27);
+        assert!(env["data"]["commands"].as_array().is_some_and(|a| !a.is_empty()));
+        assert_eq!(env["data"]["topics"].as_array().unwrap().len(), 28);
     }
 }
 
@@ -416,10 +409,7 @@ fn every_command_has_complete_help_via_help_and_flag() {
         );
         assert!(!data["example"]["expect"].as_str().unwrap().is_empty());
         let errors = data["errors"].as_array().unwrap();
-        assert!(
-            !errors.is_empty(),
-            "command {name} must document its errors"
-        );
+        assert!(!errors.is_empty(), "command {name} must document its errors");
         for err in errors {
             assert!(err["code"].as_str().unwrap().contains('.'));
             assert!(err["exit"].as_i64().unwrap() >= 2);
@@ -546,24 +536,15 @@ fn guide_lists_are_generated_directly_from_engine_crates() {
 
     // Styles: every one with all its values, and the defaults that are its own.
     let list = parse_envelope(&run_rendom(&["guide", "list", "pictures", "--json"], None));
-    assert_eq!(
-        list["data"]["items"].as_array().unwrap().len(),
-        STYLES.len()
-    );
+    assert_eq!(list["data"]["items"].as_array().unwrap().len(), STYLES.len());
     for style in &STYLES {
         let query = ["guide", "list", "pictures", style.name];
         let shown = run_rendom(&query, None);
         assert_eq!(shown.code, 0);
         assert_plain_no_ansi(&shown);
         assert!(shown.stdout.len() <= 6144, "{}", shown.stdout.len());
-        assert!(
-            style
-                .knobs
-                .iter()
-                .all(|k| shown.stdout.contains(&format!("  {}: ", k.name)))
-        );
-        let own =
-            |(_, value): &(&str, rendom_core::Setting)| shown.stdout.contains(&value.to_string());
+        assert!(style.knobs.iter().all(|k| shown.stdout.contains(&format!("  {}: ", k.name))));
+        let own = |(_, value): &(&str, rendom_core::Setting)| shown.stdout.contains(&value.to_string());
         assert!(style.own.iter().all(own), "{}", shown.stdout);
     }
     let bad = run_rendom(&["guide", "list", "pictures", "wsh"], None);
@@ -593,11 +574,7 @@ fn guide_lists_are_generated_directly_from_engine_crates() {
         let short = k.name.split_once('.').map_or(k.name, |(_, s)| s);
         for query in [k.name, short] {
             let t = run_rendom(&["guide", "list", "materials", query], None);
-            assert_eq!(
-                t.code, 0,
-                "guide list materials {query} failed: {}",
-                t.stdout
-            );
+            assert_eq!(t.code, 0, "guide list materials {query} failed: {}", t.stdout);
             assert_plain_no_ansi(&t);
             assert!(
                 t.stdout.len() <= 6144,
@@ -632,10 +609,7 @@ fn guide_lists_are_generated_directly_from_engine_crates() {
     }
 
     // Unknown item in a list exits 3 with nearest names.
-    let bad_mat = run_rendom(
-        &["guide", "list", "materials", "unobtanium", "--json"],
-        None,
-    );
+    let bad_mat = run_rendom(&["guide", "list", "materials", "unobtanium", "--json"], None);
     assert_eq!(bad_mat.code, 3);
     let bad_mat_env = parse_envelope(&bad_mat);
     assert_eq!(bad_mat_env["error"]["code"], "cli.unknown_item");
@@ -698,9 +672,7 @@ fn guide_lists_are_generated_directly_from_engine_crates() {
     for code in &err_codes {
         let (family, rest) = code.split_once('.').unwrap();
         let named = err_text.stdout.split_whitespace().any(|word| {
-            word.split_once('.').is_some_and(|(first, codes)| {
-                first == family && codes.split('|').any(|one| one == rest)
-            })
+            word.split_once('.').is_some_and(|(first, codes)| first == family && codes.split('|').any(|one| one == rest))
         });
         assert!(named, "{code} is not in the list");
     }
@@ -708,31 +680,14 @@ fn guide_lists_are_generated_directly_from_engine_crates() {
         let shown = run_rendom(&[&["guide", "list", "errors"], asked].concat(), None);
         let help = parse_envelope(&run_rendom(&["help", &asked.join(" "), "--json"], None));
         let errors = help["data"]["errors"].as_array().unwrap();
-        assert!(
-            shown.code == 0 && shown.stdout.len() <= 6144 && !errors.is_empty(),
-            "{asked:?}: {}",
-            shown.stdout
-        );
+        assert!(shown.code == 0 && shown.stdout.len() <= 6144 && !errors.is_empty(), "{asked:?}: {}", shown.stdout);
         for error in errors {
-            assert!(
-                shown.stdout.contains(error["code"].as_str().unwrap()),
-                "{asked:?} lacks {}",
-                error["code"]
-            );
-            assert!(
-                shown.stdout.contains(error["when"].as_str().unwrap()),
-                "{asked:?} lacks {}",
-                error["when"]
-            );
+            assert!(shown.stdout.contains(error["code"].as_str().unwrap()), "{asked:?} lacks {}", error["code"]);
+            assert!(shown.stdout.contains(error["when"].as_str().unwrap()), "{asked:?} lacks {}", error["when"]);
         }
     }
     let near = run_rendom(&["guide", "list", "errors", "scene", "sett"], None);
-    assert!(
-        near.code == 3 && near.stdout.contains("scene set"),
-        "{}{}",
-        near.stdout,
-        near.stderr
-    );
+    assert!(near.code == 3 && near.stdout.contains("scene set"), "{}{}", near.stdout, near.stderr);
 }
 
 #[test]
@@ -809,8 +764,7 @@ fn validate_guide_text(source: &str, text: &str, known: &KnownNames) -> Vec<Stri
     for block in parse_code_blocks(text) {
         if block.tag == "json scene" {
             // The written form is a scene as well, once it is solved.
-            let written =
-                serde_json::from_str(&block.body).is_ok_and(|v| rendom_parts::is_written(&v));
+            let written = serde_json::from_str(&block.body).is_ok_and(|v| rendom_parts::is_written(&v));
             let scene = match written {
                 false => Scene::read(source, &block.body),
                 true => rendom_parts::unfold(source, &block.body)
@@ -833,8 +787,9 @@ fn validate_guide_text(source: &str, text: &str, known: &KnownNames) -> Vec<Stri
                                     .is_some_and(|r| !r.trim().is_empty());
                                 if !has_reason {
                                     let h = f64::from(obj.size[2]);
-                                    let side =
-                                        f64::from(obj.size[0].max(obj.size[1]).max(obj.size[2]));
+                                    let side = f64::from(
+                                        obj.size[0].max(obj.size[1]).max(obj.size[2]),
+                                    );
                                     if let Some((lo, hi)) = cls.height
                                         && (h < lo || h > hi)
                                     {
@@ -908,10 +863,7 @@ fn validate_guide_text(source: &str, text: &str, known: &KnownNames) -> Vec<Stri
                         String::new()
                     };
                     let three = words.iter().take(3).copied().collect::<Vec<_>>().join(" ");
-                    if !known.commands.contains(&three)
-                        && !known.commands.contains(&two)
-                        && !known.commands.contains(first)
-                    {
+                    if !known.commands.contains(&three) && !known.commands.contains(&two) && !known.commands.contains(first) {
                         issues.push(format!(
                             "{source}: backticked command `{trimmed}` is not a registered command"
                         ));
@@ -1044,26 +996,14 @@ Also `material.unobtanium` and error `scene.totally_fake`.
 ```
 "#;
     let issues = validate_guide_text("synthetic.md", fake_md, &known);
-    assert!(
-        issues.iter().any(|i| i.contains("rendom scene bogus")),
-        "{issues:?}"
-    );
+    assert!(issues.iter().any(|i| i.contains("rendom scene bogus")), "{issues:?}");
     assert!(issues.iter().any(|i| i.contains("unicorns")), "{issues:?}");
     assert!(issues.iter().any(|i| i.contains("dragons")), "{issues:?}");
     assert!(issues.iter().any(|i| i.contains("ghost")), "{issues:?}");
-    assert!(
-        issues.iter().any(|i| i.contains("material.unobtanium")),
-        "{issues:?}"
-    );
-    assert!(
-        issues.iter().any(|i| i.contains("scene.totally_fake")),
-        "{issues:?}"
-    );
+    assert!(issues.iter().any(|i| i.contains("material.unobtanium")), "{issues:?}");
+    assert!(issues.iter().any(|i| i.contains("scene.totally_fake")), "{issues:?}");
     assert!(issues.iter().any(|i| i.contains("spaceship")), "{issues:?}");
-    assert!(
-        issues.iter().any(|i| i.contains("material.gold")),
-        "{issues:?}"
-    );
+    assert!(issues.iter().any(|i| i.contains("material.gold")), "{issues:?}");
 
     let bad_key_md = "```json scene\n{\"schema\":\"rendom.scene/1\",\"bogus_key\":1}\n```\n";
     let key_issues = validate_guide_text("bad_key.md", bad_key_md, &known);
@@ -1089,9 +1029,7 @@ Also `material.unobtanium` and error `scene.totally_fake`.
 "#;
     let range_issues = validate_guide_text("tall_block.md", tall_block_md, &known);
     assert!(
-        range_issues
-            .iter()
-            .any(|i| i.contains("outside class \"block\"")),
+        range_issues.iter().any(|i| i.contains("outside class \"block\"")),
         "out-of-range class size must be rejected: {range_issues:?}"
     );
 }
@@ -1146,20 +1084,10 @@ fn every_guide_output_is_under_6kb_and_has_no_repo_paths_or_rust_jargon() {
         invocations.push(vec!["guide".into(), "list".into(), l.clone()]);
     }
     for k in &LOOK_KINDS {
-        invocations.push(vec![
-            "guide".into(),
-            "list".into(),
-            "materials".into(),
-            k.name.into(),
-        ]);
+        invocations.push(vec!["guide".into(), "list".into(), "materials".into(), k.name.into()]);
     }
     for op in engine_operators() {
-        invocations.push(vec![
-            "guide".into(),
-            "list".into(),
-            "operators".into(),
-            op.name.as_str().into(),
-        ]);
+        invocations.push(vec!["guide".into(), "list".into(), "operators".into(), op.name.as_str().into()]);
     }
     for c in &commands {
         let mut args = vec!["help".into()];
@@ -1291,18 +1219,13 @@ fn every_non_gpu_example_in_guide_and_help_runs_and_matches_form() {
             };
             // Several lines are one after the other in one folder; the answer is that of the last.
             let lines = block.body.lines().map(str::trim);
-            let mut lines: Vec<&str> = lines
-                .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                .collect();
+            let mut lines: Vec<&str> =
+                lines.filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
             let cmd_line = lines.pop().expect("sh block has no command line");
             let args = split_cmd(cmd_line);
             let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
             let temp = tempfile::tempdir().unwrap();
-            let all_lines: Vec<&str> = lines
-                .iter()
-                .copied()
-                .chain(std::iter::once(cmd_line))
-                .collect();
+            let all_lines: Vec<&str> = lines.iter().copied().chain(std::iter::once(cmd_line)).collect();
             if !starts_fresh_scene(&all_lines) {
                 seed_start_scene(temp.path());
             }
@@ -1321,8 +1244,7 @@ fn every_non_gpu_example_in_guide_and_help_runs_and_matches_form() {
             }
             let out = run_rendom(&arg_refs, Some(temp.path()));
             assert_eq!(
-                out.code,
-                expected_code,
+                out.code, expected_code,
                 "{}: `{cmd_line}` exited {} (expected {expected_code})\nstdout: {}\nstderr: {}",
                 path.display(),
                 out.code,
@@ -1336,11 +1258,7 @@ fn every_non_gpu_example_in_guide_and_help_runs_and_matches_form() {
                 let expected: Value = serde_json::from_str(&next.body).unwrap_or_else(|e| {
                     panic!("{}: invalid json expect block: {e}", path.display())
                 });
-                assert_json_shape(
-                    &actual,
-                    &expected,
-                    &format!("{}:{cmd_line}", path.display()),
-                );
+                assert_json_shape(&actual, &expected, &format!("{}:{cmd_line}", path.display()));
             }
             ran_count += 1;
         }
@@ -1362,10 +1280,7 @@ fn every_non_gpu_example_in_guide_and_help_runs_and_matches_form() {
         // A film folder, as the reader of the help stands in one.
         let film = tempfile::tempdir().unwrap();
         let fixture = repo_root().join("tests/fixtures/first");
-        for file in std::fs::read_dir(fixture)
-            .unwrap()
-            .map(|file| file.unwrap().path())
-        {
+        for file in std::fs::read_dir(fixture).unwrap().map(|file| file.unwrap().path()) {
             std::fs::copy(&file, film.path().join(file.file_name().unwrap())).unwrap();
         }
         seed_voice_and_history(film.path(), name);
@@ -1374,10 +1289,7 @@ fn every_non_gpu_example_in_guide_and_help_runs_and_matches_form() {
         ran_count += 1;
     }
 
-    assert!(
-        ran_count >= 10,
-        "expected at least 10 non-GPU examples, ran {ran_count}"
-    );
+    assert!(ran_count >= 10, "expected at least 10 non-GPU examples, ran {ran_count}");
 }
 
 #[test]
@@ -1408,11 +1320,7 @@ fn every_gpu_example_in_guide_and_help_runs_on_card_and_matches_form() {
                 .collect();
             let cmd_line = lines.pop().expect("sh gpu block has no command line");
             let temp = tempfile::tempdir().unwrap();
-            let all_lines: Vec<&str> = lines
-                .iter()
-                .copied()
-                .chain(std::iter::once(cmd_line))
-                .collect();
+            let all_lines: Vec<&str> = lines.iter().copied().chain(std::iter::once(cmd_line)).collect();
             let args = split_cmd(cmd_line);
 
             // If this topic defines inline `scene.json` (and optional `time.json`), write them
@@ -1437,8 +1345,7 @@ fn every_gpu_example_in_guide_and_help_runs_on_card_and_matches_form() {
                 let step_refs: Vec<&str> = step.iter().map(String::as_str).collect();
                 let step_out = run_rendom(&step_refs, Some(temp.path()));
                 assert_eq!(
-                    step_out.code,
-                    0,
+                    step_out.code, 0,
                     "{}: setup `{line}` failed:\nstdout: {}\nstderr: {}",
                     path.display(),
                     step_out.stdout,
@@ -1449,8 +1356,7 @@ fn every_gpu_example_in_guide_and_help_runs_on_card_and_matches_form() {
             let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
             let out = run_rendom(&arg_refs, Some(temp.path()));
             assert_eq!(
-                out.code,
-                0,
+                out.code, 0,
                 "{}: GPU example `{cmd_line}` failed:\nstdout: {}\nstderr: {}",
                 path.display(),
                 out.stdout,
@@ -1465,11 +1371,7 @@ fn every_gpu_example_in_guide_and_help_runs_on_card_and_matches_form() {
                     panic!("{}: no PNG generated by `{cmd_line}`", path.display())
                 })
             };
-            assert!(
-                rendered_file.exists(),
-                "output file missing: {}",
-                rendered_file.display()
-            );
+            assert!(rendered_file.exists(), "output file missing: {}", rendered_file.display());
             let img = read_png(&rendered_file).expect("rendered PNG must be readable");
             if actual["command"] == "frame" {
                 assert_eq!(actual["data"]["check"]["verdict"], "pass");
@@ -1483,11 +1385,7 @@ fn every_gpu_example_in_guide_and_help_runs_on_card_and_matches_form() {
                 && next.tag == "json expect"
             {
                 let expected: Value = serde_json::from_str(&next.body).unwrap();
-                assert_json_shape(
-                    &actual,
-                    &expected,
-                    &format!("{}:{cmd_line}", path.display()),
-                );
+                assert_json_shape(&actual, &expected, &format!("{}:{cmd_line}", path.display()));
             }
 
             // For start.md, also verify that changing the tower changes the rendered image.
@@ -1498,23 +1396,12 @@ fn every_gpu_example_in_guide_and_help_runs_on_card_and_matches_form() {
                 );
                 assert_eq!(edit.code, 0, "editing keep failed: {}", edit.stdout);
                 let out2 = run_rendom(
-                    &[
-                        "frame",
-                        "--scene",
-                        "scene.json",
-                        "--at",
-                        "0f",
-                        "--out",
-                        "out/still_1.png",
-                    ],
+                    &["frame", "--scene", "scene.json", "--at", "0f", "--out", "out/still_1.png"],
                     Some(temp.path()),
                 );
                 assert_eq!(out2.code, 0, "edited render failed: {}", out2.stdout);
                 let img2 = read_png(&temp.path().join("out/still_1.png")).unwrap();
-                assert!(
-                    img != img2,
-                    "changing keep must change the rendered picture"
-                );
+                assert!(img != img2, "changing keep must change the rendered picture");
             }
             ran_count += 1;
         }
@@ -1580,10 +1467,7 @@ fn every_gpu_example_in_guide_and_help_runs_on_card_and_matches_form() {
         ran_count += 1;
     }
 
-    assert!(
-        ran_count >= 8,
-        "expected at least 8 GPU/pipeline examples, ran {ran_count}"
-    );
+    assert!(ran_count >= 8, "expected at least 8 GPU/pipeline examples, ran {ran_count}");
 }
 
 #[test]
@@ -1611,24 +1495,8 @@ fn overlapping_shots_are_refused_by_frame_and_render() {
     std::fs::write(dir.path().join("time.json"), time).unwrap();
 
     for args in [
-        &[
-            "frame",
-            "--scene",
-            "scene.json",
-            "--at",
-            "0f",
-            "--out",
-            "out/a.png",
-        ][..],
-        &[
-            "render",
-            "draft",
-            "--scene",
-            "scene.json",
-            "--range",
-            "0f..2f",
-            "--dry-run",
-        ],
+        &["frame", "--scene", "scene.json", "--at", "0f", "--out", "out/a.png"][..],
+        &["render", "draft", "--scene", "scene.json", "--range", "0f..2f", "--dry-run"],
     ] {
         let out = run_rendom(args, Some(dir.path()));
         assert_eq!(out.code, 6, "args={args:?} stdout={}", out.stdout);
@@ -1709,15 +1577,9 @@ Surface film_surface(Hit hit, float pixel, FilmMoment moment)
         (&cyr_dir, "scene.json", "out/cyr_bare.png"),
     ];
     for &(cwd, scene_arg, out_arg) in cases {
-        let out = run_rendom(
-            &[
-                "frame", "--scene", scene_arg, "--at", "0f", "--out", out_arg,
-            ],
-            Some(cwd),
-        );
+        let out = run_rendom(&["frame", "--scene", scene_arg, "--at", "0f", "--out", out_arg], Some(cwd));
         assert_eq!(
-            out.code,
-            0,
+            out.code, 0,
             "failed for cwd={} scene={scene_arg}:\nstdout: {}\nstderr: {}",
             cwd.display(),
             out.stdout,
@@ -1738,15 +1600,7 @@ Surface film_surface(Hit hit, float pixel, FilmMoment moment)
     )
     .unwrap();
     let bad_out = run_rendom(
-        &[
-            "frame",
-            "--scene",
-            "scene.json",
-            "--at",
-            "0f",
-            "--out",
-            "out/bad.png",
-        ],
+        &["frame", "--scene", "scene.json", "--at", "0f", "--out", "out/bad.png"],
         Some(&bad_dir),
     );
     assert_eq!(bad_out.code, 5, "stdout: {}", bad_out.stdout);
@@ -1784,7 +1638,8 @@ const MAX_BULLET_WORDS: usize = 25;
 const MAX_EXAMPLE_CMD_LINES: usize = 5;
 const MAX_EXAMPLE_LINE_CHARS: usize = 120;
 const MAX_PICTURE_BYTES: usize = 60 * 1024;
-const REGEN_CMD: &str = "py C:/Developer/art-engine-refs/card.py use -- cargo test -p rendom-cli --test guide make_guide_pictures -- --ignored --nocapture";
+const REGEN_CMD: &str =
+    "py C:/Developer/art-engine-refs/card.py use -- cargo test -p rendom-cli --test guide make_guide_pictures -- --ignored --nocapture";
 
 fn pictures_dir() -> PathBuf {
     guide_dir().join("pictures")
@@ -1963,21 +1818,14 @@ fn validate_five_part_page(topic: &str, raw: &str) -> Vec<String> {
         ));
     }
 
-    let expected_headings = [
-        "## Example",
-        "## Five values",
-        "## Picture",
-        "## Usual mistake",
-    ];
+    let expected_headings = ["## Example", "## Five values", "## Picture", "## Usual mistake"];
     if headings != expected_headings {
         issues.push(format!(
             "{topic}: headings must be exactly {expected_headings:?} in order, got {headings:?}"
         ));
     }
     if example_blocks == 0 {
-        issues.push(format!(
-            "{topic}: `## Example` must contain a runnable code block"
-        ));
+        issues.push(format!("{topic}: `## Example` must contain a runnable code block"));
     }
     if five_value_bullets == 0 || five_value_bullets > 5 {
         issues.push(format!(
@@ -2012,9 +1860,7 @@ fn validate_guide_picture(
 ) -> Vec<String> {
     let mut issues = Vec::new();
     if png_bytes.is_empty() {
-        issues.push(format!(
-            "{topic}: picture is empty; regenerate with `{REGEN_CMD}`"
-        ));
+        issues.push(format!("{topic}: picture is empty; regenerate with `{REGEN_CMD}`"));
         return issues;
     }
     if png_bytes.len() > MAX_PICTURE_BYTES {
@@ -2027,9 +1873,7 @@ fn validate_guide_picture(
         issues.push(format!("{topic}: invalid PNG bytes: {err}"));
     }
     let Some(current_digest) = example_digest(raw) else {
-        issues.push(format!(
-            "{topic}: missing `## Example` section for picture digest"
-        ));
+        issues.push(format!("{topic}: missing `## Example` section for picture digest"));
         return issues;
     };
     let recorded = manifest
@@ -2138,12 +1982,8 @@ fn picture_validator_asks_for_new_picture_when_example_changes() {
 
 #[test]
 fn every_guide_picture_matches_example_fits_60kb_and_cli_writes_it() {
-    let manifest_text = std::fs::read_to_string(manifest_path()).unwrap_or_else(|e| {
-        panic!(
-            "missing {}: {e}\nrun: {REGEN_CMD}",
-            manifest_path().display()
-        )
-    });
+    let manifest_text = std::fs::read_to_string(manifest_path())
+        .unwrap_or_else(|e| panic!("missing {}: {e}\nrun: {REGEN_CMD}", manifest_path().display()));
     let manifest: Value = serde_json::from_str(&manifest_text).unwrap();
 
     let mut issues = Vec::new();
@@ -2156,11 +1996,7 @@ fn every_guide_picture_matches_example_fits_60kb_and_cli_writes_it() {
         // Verify `rendom guide <topic> --picture` writes the exact embedded file and names it.
         let tmp = tempfile::tempdir().unwrap();
         let plain = run_rendom(&["guide", &topic, "--picture"], Some(tmp.path()));
-        assert_eq!(
-            plain.code, 0,
-            "guide {topic} --picture failed: {}",
-            plain.stdout
-        );
+        assert_eq!(plain.code, 0, "guide {topic} --picture failed: {}", plain.stdout);
         assert_plain_no_ansi(&plain);
         assert!(
             plain.stdout.contains(&format!("{topic}.png")),
@@ -2174,30 +2010,17 @@ fn every_guide_picture_matches_example_fits_60kb_and_cli_writes_it() {
             plain.stdout
         );
         let written = std::fs::read(tmp.path().join(format!("{topic}.png"))).unwrap();
-        assert_eq!(
-            written, disk_png,
-            "embedded picture for {topic} differs from disk"
-        );
+        assert_eq!(written, disk_png, "embedded picture for {topic} differs from disk");
 
         // Verify `--picture custom/out.png --json`.
         let custom = format!("sub/{topic}_copy.png");
-        let j = run_rendom(
-            &["guide", &topic, "--picture", &custom, "--json"],
-            Some(tmp.path()),
-        );
-        assert_eq!(
-            j.code, 0,
-            "guide {topic} --picture {custom} --json failed: {}",
-            j.stdout
-        );
+        let j = run_rendom(&["guide", &topic, "--picture", &custom, "--json"], Some(tmp.path()));
+        assert_eq!(j.code, 0, "guide {topic} --picture {custom} --json failed: {}", j.stdout);
         let env = parse_envelope(&j);
         assert_eq!(env["ok"], true);
         assert_eq!(env["data"]["topic"], topic.as_str());
         assert_eq!(env["data"]["file"], custom);
-        assert_eq!(
-            env["data"]["bytes"].as_u64().unwrap() as usize,
-            disk_png.len()
-        );
+        assert_eq!(env["data"]["bytes"].as_u64().unwrap() as usize, disk_png.len());
         assert!(env["data"]["text"].as_str().unwrap().contains("## Example"));
         assert_eq!(std::fs::read(tmp.path().join(&custom)).unwrap(), disk_png);
     }
@@ -2207,11 +2030,7 @@ fn every_guide_picture_matches_example_fits_60kb_and_cli_writes_it() {
     assert_eq!(bad.code, 2);
     assert_eq!(parse_envelope(&bad)["error"]["code"], "cli.usage");
 
-    assert!(
-        issues.is_empty(),
-        "guide picture issues:\n{}",
-        issues.join("\n")
-    );
+    assert!(issues.is_empty(), "guide picture issues:\n{}", issues.join("\n"));
 }
 
 /// Every setting, key, flag, look kind, and error name explained in the original 18 guide pages
@@ -2219,256 +2038,56 @@ fn every_guide_picture_matches_example_fits_60kb_and_cli_writes_it() {
 /// `rendom guide list`, or `rendom help`.
 const BEFORE_SETTINGS: &[&str] = &[
     // camera
-    "aperture",
-    "cameras_moved",
-    "cut_by_the_edge",
-    "ease",
-    "eye_z",
-    "focus",
-    "frame",
-    "from",
-    "horizon_y",
-    "pos",
-    "round",
-    "shift",
-    "shutter",
-    "target",
-    "to",
-    "vfov",
-    "want",
-    "wishes_kept",
+    "aperture", "cameras_moved", "cut_by_the_edge", "ease", "eye_z", "focus", "frame", "from",
+    "horizon_y", "pos", "round", "shift", "shutter", "target", "to", "vfov", "want", "wishes_kept",
     // changing
-    "--again",
-    "--by",
-    "--dry-run",
-    "--group",
-    "--look",
-    "--scene",
-    "apply",
-    "changed",
-    "cli.broken_json",
-    "copy",
-    "move",
-    "moved",
-    "noop",
-    "on_screen",
-    "reached",
-    "rename",
-    "repeat",
-    "rev",
-    "rm",
-    "scale",
-    "swap",
-    "tables_old",
+    "--again", "--by", "--dry-run", "--group", "--look", "--scene", "apply", "changed",
+    "cli.broken_json", "copy", "move", "moved", "noop", "on_screen", "reached", "rename", "repeat",
+    "rev", "rm", "scale", "swap", "tables_old",
     // clock
-    "bound_strikes",
-    "character_end_times_seconds",
-    "character_start_times_seconds",
-    "characters",
-    "clock.changed_file",
-    "clock.json",
-    "clock.overrun",
-    "fixed_strike_notices",
-    "frames_out_of_date",
-    "--ripple",
-    "scene_faults",
-    "strikes",
+    "bound_strikes", "character_end_times_seconds", "character_start_times_seconds", "characters",
+    "clock.changed_file", "clock.json", "clock.overrun", "fixed_strike_notices",
+    "frames_out_of_date", "--ripple", "scene_faults", "strikes",
     // errors
-    "clock.outside",
-    "code",
-    "error",
-    "line",
-    "message",
-    "more",
-    "next",
-    "scene.shot_overlap",
+    "clock.outside", "code", "error", "line", "message", "more", "next", "scene.shot_overlap",
     "scene.unknown_key",
     // looking
-    "--at",
-    "--check-regions",
-    "--out",
-    "film.no_scene",
-    "film.other_time",
-    "passes",
-    "samples",
+    "--at", "--check-regions", "--out", "film.no_scene", "film.other_time", "passes", "samples",
     "verdict",
     // materials / lights / sky / fog / finish
-    "air.fog",
-    "bright",
-    "cast",
-    "colour",
-    "dark_share",
-    "dawn",
-    "dawn_colour",
-    "dawn_fill",
-    "dawn_glow",
-    "dawn_high",
-    "dawn_low",
-    "direction",
-    "fill",
-    "glow",
-    "halo",
-    "halo_size",
-    "high",
-    "kind",
-    "light.key",
-    "light.moon",
-    "light.rim",
-    "light.sky",
-    "look.twice",
-    "looks",
-    "low",
-    "marks",
-    "material.film",
-    "material.pane",
-    "material.plain",
-    "material.slate",
-    "picture.finish",
-    "preset",
-    "roughness",
-    "snow",
-    "strength",
-    "values",
-    "warmth",
-    "way",
-    "wet",
+    "air.fog", "bright", "cast", "colour", "dark_share", "dawn", "dawn_colour", "dawn_fill",
+    "dawn_glow", "dawn_high", "dawn_low", "direction", "fill", "glow", "halo", "halo_size", "high",
+    "kind", "light.key", "light.moon", "light.rim", "light.sky", "look.twice", "looks", "low",
+    "marks", "material.film", "material.pane", "material.plain", "material.slate", "picture.finish",
+    "preset", "roughness", "snow", "strength", "values", "warmth", "way", "wet",
     // motions
-    "anchor_place",
-    "anchor_turn",
-    "arrival",
-    "arrive",
-    "axis",
-    "birth",
-    "extra",
-    "fall",
-    "fall_after",
-    "fall_speed",
-    "film.operators",
-    "flight",
-    "floor",
-    "full_size",
-    "group",
-    "grow",
-    "id",
-    "inputs",
-    "land",
-    "lift",
-    "operator.input",
-    "operator.missing_attribute",
-    "operator.unused",
-    "operator.writes_static",
-    "operators",
-    "pattern_offset",
-    "pieces",
-    "place",
-    "points",
-    "power",
-    "radius",
-    "rest_place",
-    "rest_radius",
-    "rest_turn",
-    "spin",
-    "start_place",
+    "anchor_place", "anchor_turn", "arrival", "arrive", "axis", "birth", "extra", "fall",
+    "fall_after", "fall_speed", "film.operators", "flight", "floor", "full_size", "group", "grow",
+    "id", "inputs", "land", "lift", "operator.input", "operator.missing_attribute",
+    "operator.unused", "operator.writes_static", "operators", "pattern_offset", "pieces", "place",
+    "points", "power", "radius", "rest_place", "rest_radius", "rest_turn", "spin", "start_place",
     "turn",
     // parts / places / sizes
-    "align",
-    "along",
-    "around",
-    "aside",
-    "behind",
-    "count",
-    "front_of",
-    "gap",
-    "inside",
-    "into",
-    "left_of",
-    "made_by",
-    "on",
-    "part",
-    "part.box",
-    "parts",
-    "place.twice",
-    "radius",
-    "right_of",
-    "round_wall",
-    "script",
-    "self",
-    "size",
-    "size.outside_class",
-    "size_reason",
-    "table",
-    "table.stale",
-    "with",
-    "yaw",
-    "screen",
-    "screen.at",
-    "screen.x",
-    "free",
+    "align", "along", "around", "aside", "behind", "count", "front_of", "gap", "inside", "into",
+    "left_of", "made_by", "on", "part", "part.box", "parts", "place.twice", "radius", "right_of",
+    "round_wall", "script", "self", "size", "size.outside_class", "size_reason", "table",
+    "table.stale", "with", "yaw", "screen", "screen.at", "screen.x", "free",
     // pictures
-    "bare",
-    "dark",
-    "far",
-    "ink_two",
-    "light",
-    "picture",
-    "picture_spared",
-    "picture_values",
+    "bare", "dark", "far", "ink_two", "light", "picture", "picture_spared", "picture_values",
     "slide_x",
     // rendering
-    "clip.json",
-    "denoise",
-    "draft",
-    "final",
-    "half_size",
-    "--quality",
-    "quality.wrong_shape",
+    "clip.json", "denoise", "draft", "final", "half_size", "--quality", "quality.wrong_shape",
     // scene
-    "build",
-    "casts",
-    "class",
-    "columns",
-    "digest",
-    "field",
-    "film",
-    "film.distance",
-    "groups",
-    "maker",
-    "members",
-    "objects",
-    "parameters",
-    "schema",
-    "seed",
-    "seen",
-    "shots",
-    "tracks",
+    "build", "casts", "class", "columns", "digest", "field", "film", "film.distance", "groups",
+    "maker", "members", "objects", "parameters", "schema", "seed", "seen", "shots", "tracks",
     // shaders
-    "film.air",
-    "film.light",
-    "film.picture",
-    "light.small",
-    "pixel",
-    "scene.no_field",
-    "shader.compile",
-    "surface",
+    "film.air", "film.light", "film.picture", "light.small", "pixel", "scene.no_field",
+    "shader.compile", "surface",
     // sheets
-    "compare.size",
-    "--fit",
-    "--max",
-    "sheet.too_many",
-    "--strikes",
-    "variant.conflict",
+    "compare.size", "--fit", "--max", "sheet.too_many", "--strikes", "variant.conflict",
     // time & together
-    "rate",
-    "scene.key_order",
-    "time.json",
-    "broken_text_kept_in",
-    "held",
-    "--including",
-    "revisions",
-    "scene.conflict",
-    "scene.invalid_json",
-    "scene.undo_others",
-    "undo",
+    "rate", "scene.key_order", "time.json", "broken_text_kept_in", "held", "--including",
+    "revisions", "scene.conflict", "scene.invalid_json", "scene.undo_others", "undo",
 ];
 
 fn collect_discoverable_corpus() -> String {
@@ -2510,7 +2129,7 @@ fn collect_discoverable_corpus() -> String {
         corpus.push_str(&out.stdout);
         corpus.push('\n');
     }
-    for builder in ["wall", "round_wall", "scatter", "dust"] {
+    for builder in ["wall", "round_wall", "scatter", "dust", "break", "lie"] {
         let out = run_rendom(&["guide", "list", "tables", builder], None);
         assert_eq!(out.code, 0);
         corpus.push_str(&out.stdout);
@@ -2610,15 +2229,7 @@ fn find_generated_png(dir: &Path) -> Option<PathBuf> {
 fn render_error_card(cmd: &str, exit_code: i32, envelope: &Value) -> Image {
     let mut canvas = Canvas::new(540, 384, [18, 22, 30]).unwrap();
     canvas.fill_rect(0, 0, 540, 44, [26, 33, 46]);
-    draw_text(
-        &mut canvas,
-        16,
-        14,
-        "RENDOM JSON ENVELOPE & EXIT CODES",
-        16.0,
-        [235, 240, 248],
-        true,
-    );
+    draw_text(&mut canvas, 16, 14, "RENDOM JSON ENVELOPE & EXIT CODES", 16.0, [235, 240, 248], true);
     draw_text_pill(
         &mut canvas,
         452,
@@ -2658,64 +2269,14 @@ fn render_error_card(cmd: &str, exit_code: i32, envelope: &Value) -> Image {
     }
 
     let rows = [
-        (
-            "0  ok",
-            [95, 195, 135],
-            "2  usage",
-            [235, 185, 95],
-            "3  not found",
-            [235, 125, 105],
-        ),
-        (
-            "4  conflict",
-            [235, 160, 95],
-            "5  engine",
-            [225, 95, 95],
-            "6  refused",
-            [215, 135, 220],
-        ),
+        ("0  ok", [95, 195, 135], "2  usage", [235, 185, 95], "3  not found", [235, 125, 105]),
+        ("4  conflict", [235, 160, 95], "5  engine", [225, 95, 95], "6  refused", [215, 135, 220]),
     ];
     for (r_idx, (a, ca, b, cb, c, cc)) in rows.iter().enumerate() {
         let ry = 280 + (r_idx as i32) * 38;
-        draw_text_pill(
-            &mut canvas,
-            16,
-            ry,
-            a,
-            12.0,
-            [16, 20, 26],
-            *ca,
-            None,
-            8,
-            4,
-            true,
-        );
-        draw_text_pill(
-            &mut canvas,
-            190,
-            ry,
-            b,
-            12.0,
-            [16, 20, 26],
-            *cb,
-            None,
-            8,
-            4,
-            true,
-        );
-        draw_text_pill(
-            &mut canvas,
-            364,
-            ry,
-            c,
-            12.0,
-            [16, 20, 26],
-            *cc,
-            None,
-            8,
-            4,
-            true,
-        );
+        draw_text_pill(&mut canvas, 16, ry, a, 12.0, [16, 20, 26], *ca, None, 8, 4, true);
+        draw_text_pill(&mut canvas, 190, ry, b, 12.0, [16, 20, 26], *cb, None, 8, 4, true);
+        draw_text_pill(&mut canvas, 364, ry, c, 12.0, [16, 20, 26], *cc, None, 8, 4, true);
     }
     draw_text(
         &mut canvas,
@@ -2733,20 +2294,9 @@ fn render_error_card(cmd: &str, exit_code: i32, envelope: &Value) -> Image {
 fn render_clock_card(envelope: &Value) -> Image {
     let mut canvas = Canvas::new(540, 290, [18, 22, 30]).unwrap();
     canvas.fill_rect(0, 0, 540, 44, [26, 33, 46]);
-    draw_text(
-        &mut canvas,
-        16,
-        14,
-        "CLOCK.JSON TIMELINE & STRIKES",
-        16.0,
-        [235, 240, 248],
-        true,
-    );
+    draw_text(&mut canvas, 16, 14, "CLOCK.JSON TIMELINE & STRIKES", 16.0, [235, 240, 248], true);
 
-    let end_sec = envelope["data"]["end"]["seconds"]
-        .as_f64()
-        .unwrap_or(2.0)
-        .max(0.001);
+    let end_sec = envelope["data"]["end"]["seconds"].as_f64().unwrap_or(2.0).max(0.001);
     let end_frames = envelope["data"]["end"]["frames"].as_u64().unwrap_or(48);
     draw_text_pill(
         &mut canvas,
@@ -2779,31 +2329,12 @@ fn render_clock_card(envelope: &Value) -> Image {
         let frame = ((end_frames as f64) * frac).round() as u64;
         let lbl = format!("{sec:.1}s");
         let flbl = format!("f{frame}");
-        draw_text(
-            &mut canvas,
-            (tx - 14).max(14),
-            bar_y + 22,
-            &lbl,
-            11.0,
-            [185, 198, 218],
-            false,
-        );
-        draw_text(
-            &mut canvas,
-            (tx - 10).max(14),
-            bar_y + 36,
-            &flbl,
-            10.0,
-            [130, 146, 172],
-            false,
-        );
+        draw_text(&mut canvas, (tx - 14).max(14), bar_y + 22, &lbl, 11.0, [185, 198, 218], false);
+        draw_text(&mut canvas, (tx - 10).max(14), bar_y + 36, &flbl, 10.0, [130, 146, 172], false);
     }
 
     // Strike pins directly from `envelope["data"]["strikes"]`.
-    let strikes = envelope["data"]["strikes"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    let strikes = envelope["data"]["strikes"].as_array().cloned().unwrap_or_default();
     for (idx, s) in strikes.iter().enumerate() {
         let name = s["name"].as_str().unwrap_or("strike");
         let sec = s["seconds"].as_f64().unwrap_or(0.0);
@@ -2832,15 +2363,7 @@ fn render_clock_card(envelope: &Value) -> Image {
     // Summary box showing exact values from `rendom clock show`.
     canvas.fill_rect(16, 176, 508, 98, [12, 16, 22]);
     canvas.stroke_rect_inside(16, 176, 508, 98, 1, [60, 74, 96]);
-    draw_text(
-        &mut canvas,
-        26,
-        186,
-        "$ rendom clock show",
-        12.0,
-        [135, 180, 230],
-        true,
-    );
+    draw_text(&mut canvas, 26, 186, "$ rendom clock show", 12.0, [135, 180, 230], true);
     let mut y = 206;
     for s in &strikes {
         let name = s["name"].as_str().unwrap_or("");
@@ -2848,8 +2371,7 @@ fn render_clock_card(envelope: &Value) -> Image {
         let frame = s["frame"].as_u64().unwrap_or((sec * 24.0).round() as u64);
         let tick = s["tick"].as_u64().unwrap_or((sec * 48000.0).round() as u64);
         let bound = s["bound"].as_bool().unwrap_or(false);
-        let line =
-            format!("{name:<12}  {sec:.3} s   frame {frame:<3}   tick {tick:<6}   bound={bound}");
+        let line = format!("{name:<12}  {sec:.3} s   frame {frame:<3}   tick {tick:<6}   bound={bound}");
         draw_text(&mut canvas, 26, y, &line, 12.0, [215, 226, 242], false);
         y += 18;
     }
@@ -2921,9 +2443,7 @@ fn make_guide_pictures() {
                     .map(str::trim)
                     .filter(|l| !l.is_empty() && !l.starts_with('#'))
                     .collect();
-                if !ran_sh
-                    && !starts_fresh_scene(&lines)
-                    && !temp.path().join("scene.json").exists()
+                if !ran_sh && !starts_fresh_scene(&lines) && !temp.path().join("scene.json").exists()
                 {
                     seed_start_scene(temp.path());
                 }
@@ -2950,11 +2470,7 @@ fn make_guide_pictures() {
                 let args = split_cmd(cmd_line);
                 let refs: Vec<&str> = args.iter().map(String::as_str).collect();
                 let out = run_rendom(&refs, Some(temp.path()));
-                assert_eq!(
-                    out.code, expected_code,
-                    "{topic}: `{cmd_line}`: {}",
-                    out.stdout
-                );
+                assert_eq!(out.code, expected_code, "{topic}: `{cmd_line}`: {}", out.stdout);
                 let env = parse_envelope(&out);
                 failed_card = Some(render_error_card(cmd_line, out.code, &env));
             }
@@ -2980,69 +2496,28 @@ fn make_guide_pictures() {
                     }
                     let render_args: &[&str] = match topic.as_str() {
                         "tables" => &[
-                            "frame",
-                            "--scene",
-                            "scene.json",
-                            "--at",
-                            "1.5",
-                            "--quality",
-                            "draft",
-                            "--out",
-                            "out/guide_pic.png",
+                            "frame", "--scene", "scene.json", "--at", "1.5", "--quality", "draft",
+                            "--out", "out/guide_pic.png",
                         ],
                         "time" => &[
-                            "sheet",
-                            "--scene",
-                            "scene.json",
-                            "--at",
-                            "0,0.9,1.2",
-                            "--quality",
-                            "draft",
-                            "--out",
-                            "out/guide_pic.png",
+                            "sheet", "--scene", "scene.json", "--at", "0,0.9,1.2", "--quality",
+                            "draft", "--out", "out/guide_pic.png",
                         ],
                         "clock" => &[
-                            "sheet",
-                            "--scene",
-                            "scene.json",
-                            "--strikes",
-                            "--quality",
-                            "draft",
-                            "--out",
-                            "out/guide_pic.png",
+                            "sheet", "--scene", "scene.json", "--strikes", "--quality", "draft",
+                            "--out", "out/guide_pic.png",
                         ],
                         "motions" => &[
-                            "sheet",
-                            "--scene",
-                            "scene.json",
-                            "--at",
-                            "0.35,0.7,1.1",
-                            "--quality",
-                            "draft",
-                            "--out",
-                            "out/guide_pic.png",
+                            "sheet", "--scene", "scene.json", "--at", "0.35,0.7,1.1", "--quality",
+                            "draft", "--out", "out/guide_pic.png",
                         ],
                         "together" => &[
-                            "compare",
-                            "2",
-                            "4",
-                            "--scene",
-                            "scene.json",
-                            "--at",
-                            "0f",
-                            "--out",
-                            "out/guide_pic.png",
+                            "compare", "2", "4", "--scene", "scene.json", "--at", "0f",
+                            "--out", "out/guide_pic.png",
                         ],
                         _ => &[
-                            "frame",
-                            "--scene",
-                            "scene.json",
-                            "--at",
-                            "0f",
-                            "--quality",
-                            "draft",
-                            "--out",
-                            "out/guide_pic.png",
+                            "frame", "--scene", "scene.json", "--at", "0f", "--quality", "draft",
+                            "--out", "out/guide_pic.png",
                         ],
                     };
                     let frame = run_rendom(render_args, Some(temp.path()));
@@ -3070,11 +2545,7 @@ fn make_guide_pictures() {
                 "height": h,
             }),
         );
-        eprintln!(
-            "guide picture {topic}: {w}x{h}, {} bytes -> {}",
-            bytes.len(),
-            dest.display()
-        );
+        eprintln!("guide picture {topic}: {w}x{h}, {} bytes -> {}", bytes.len(), dest.display());
     }
 
     let manifest_json = serde_json::to_string_pretty(&manifest).unwrap() + "\n";
@@ -3264,10 +2735,7 @@ fn every_sh_example_runs_in_powershell_and_sh() {
             checked += 1;
         }
     }
-    assert!(
-        checked >= 15,
-        "expected at least 15 cross-shell examples, checked {checked}"
-    );
+    assert!(checked >= 15, "expected at least 15 cross-shell examples, checked {checked}");
 
     // Negative proof: single-quoted JSON fails in PowerShell and is caught by this harness.
     let bad_dir = tempfile::tempdir().unwrap();
@@ -3328,10 +2796,7 @@ impl LiveDefaults {
 
         // 3. All motion operators from `rendom guide list operators <name> --json`.
         for op in engine_operators() {
-            let out = run_rendom(
-                &["guide", "list", "operators", op.name.as_str(), "--json"],
-                None,
-            );
+            let out = run_rendom(&["guide", "list", "operators", op.name.as_str(), "--json"], None);
             assert_eq!(out.code, 0, "guide list operators {} failed", op.name);
             let env = parse_envelope(&out);
             if let Some(params) = env["data"]["item"]["parameters"].as_array() {
@@ -3350,7 +2815,7 @@ impl LiveDefaults {
         }
 
         // 4. Built-in table builders from `rendom guide list tables <name> --json`.
-        for builder in ["wall", "round_wall", "scatter", "dust"] {
+        for builder in ["wall", "round_wall", "scatter", "dust", "break", "lie"] {
             let out = run_rendom(&["guide", "list", "tables", builder, "--json"], None);
             assert_eq!(out.code, 0, "guide list tables {builder} failed");
             let env = parse_envelope(&out);
@@ -3368,14 +2833,7 @@ impl LiveDefaults {
         }
 
         // 5. CLI flag defaults from `rendom help <cmd> --json`.
-        for cmd in [
-            "frame",
-            "render draft",
-            "export clip",
-            "clock set",
-            "scene set",
-            "sheet",
-        ] {
+        for cmd in ["frame", "render draft", "export clip", "clock set", "scene set", "sheet"] {
             let mut args = vec!["help"];
             args.extend(cmd.split_whitespace());
             args.push("--json");
@@ -3558,6 +3016,7 @@ fn topic_default_scopes(topic: &str) -> &'static [&'static str] {
         "pictures" => &["wash", "plates", "pencil", "black_plate"],
         "tables" => &["wall", "round_wall", "scatter", "dust"],
         "simulate" => &["simulate"],
+        "breaking" => &["break", "lie", "follow", "attract"],
         "motions" => &["arrival", "fall", "hang", "strike", "swap", "grow", "noise"],
         _ => &["scene", "cli"],
     }
@@ -3635,30 +3094,10 @@ fn validate_page_defaults(topic: &str, raw: &str, live: &LiveDefaults) -> (usize
                         // Check if spans[0] is actually a scope name (e.g. `plain` default `0.6`).
                         let is_scope_tok = matches!(
                             spans[0],
-                            "plain"
-                                | "water"
-                                | "metal"
-                                | "slate"
-                                | "rock"
-                                | "pane"
-                                | "honey"
-                                | "key"
-                                | "rim"
-                                | "spot"
-                                | "small"
-                                | "sky"
-                                | "moon"
-                                | "fog"
-                                | "finish"
-                                | "wash"
-                                | "plates"
-                                | "pencil"
-                                | "black_plate"
-                                | "wall"
-                                | "round_wall"
-                                | "scatter"
-                                | "arrival"
-                                | "fall"
+                            "plain" | "water" | "metal" | "slate" | "rock" | "pane" | "honey"
+                                | "key" | "rim" | "spot" | "small" | "sky" | "moon" | "fog"
+                                | "finish" | "wash" | "plates" | "pencil" | "black_plate"
+                                | "wall" | "round_wall" | "scatter" | "arrival" | "fall"
                         );
                         if !is_scope_tok {
                             handled_inline_knob = true;
@@ -3666,7 +3105,9 @@ fn validate_page_defaults(topic: &str, raw: &str, live: &LiveDefaults) -> (usize
                                 Some(s) => vec![s],
                                 None => topic_default_scopes(topic).to_vec(),
                             };
-                            if let Some(expected) = scopes.iter().find_map(|s| live.get(s, &knob)) {
+                            if let Some(expected) =
+                                scopes.iter().find_map(|s| live.get(s, &knob))
+                            {
                                 checked += 1;
                                 if !canonical_default_eq(val, expected) {
                                     issues.push(format!(
@@ -3694,36 +3135,18 @@ fn validate_page_defaults(topic: &str, raw: &str, live: &LiveDefaults) -> (usize
                 Some((l, r)) if !backtick_spans(r).is_empty() => (l, r),
                 _ => ("", subject_slice),
             };
-            let mut line_scopes: Vec<String> =
-                backtick_spans(before.split(':').next().unwrap_or(""))
-                    .into_iter()
-                    .filter(|s| {
-                        matches!(
-                            *s,
-                            "wall"
-                                | "round_wall"
-                                | "scatter"
-                                | "wash"
-                                | "plates"
-                                | "slate"
-                                | "pane"
-                                | "plain"
-                                | "water"
-                                | "metal"
-                                | "key"
-                                | "rim"
-                                | "spot"
-                                | "small"
-                                | "sky"
-                                | "moon"
-                                | "fog"
-                                | "finish"
-                                | "arrival"
-                                | "fall"
-                        )
-                    })
-                    .map(str::to_owned)
-                    .collect();
+            let mut line_scopes: Vec<String> = backtick_spans(before.split(':').next().unwrap_or(""))
+                .into_iter()
+                .filter(|s| {
+                    matches!(
+                        *s,
+                        "wall" | "round_wall" | "scatter" | "wash" | "plates" | "slate" | "pane"
+                            | "plain" | "water" | "metal" | "key" | "rim" | "spot" | "small"
+                            | "sky" | "moon" | "fog" | "finish" | "arrival" | "fall"
+                    )
+                })
+                .map(str::to_owned)
+                .collect();
 
             // Walk backward from the end of `knob_slice` collecting only backtick spans joined by
             // `&` or `/` (not unrelated earlier spans separated by prose words).
@@ -3744,8 +3167,10 @@ fn validate_page_defaults(topic: &str, raw: &str, live: &LiveDefaults) -> (usize
                 }
             }
             raw_knobs.reverse();
-            let mut knobs: Vec<(Option<String>, String)> =
-                raw_knobs.iter().map(|s| normalize_knob_name(s)).collect();
+            let mut knobs: Vec<(Option<String>, String)> = raw_knobs
+                .iter()
+                .map(|s| normalize_knob_name(s))
+                .collect();
             // For `looks.<name>.values.a` & `b`, inherit `looks.<name>` prefix.
             if knobs.is_empty() {
                 continue;
@@ -3776,30 +3201,10 @@ fn validate_page_defaults(topic: &str, raw: &str, live: &LiveDefaults) -> (usize
                 let short_scope = span.split_once('.').map_or(*span, |(_, s)| s);
                 let is_known_scope = matches!(
                     short_scope,
-                    "slate"
-                        | "honey"
-                        | "rock"
-                        | "plain"
-                        | "water"
-                        | "metal"
-                        | "pane"
-                        | "key"
-                        | "rim"
-                        | "spot"
-                        | "small"
-                        | "sky"
-                        | "moon"
-                        | "fog"
-                        | "finish"
-                        | "wash"
-                        | "plates"
-                        | "pencil"
-                        | "black_plate"
-                        | "wall"
-                        | "round_wall"
-                        | "scatter"
-                        | "arrival"
-                        | "fall"
+                    "slate" | "honey" | "rock" | "plain" | "water" | "metal" | "pane" | "key"
+                        | "rim" | "spot" | "small" | "sky" | "moon" | "fog" | "finish" | "wash"
+                        | "plates" | "pencil" | "black_plate" | "wall" | "round_wall"
+                        | "scatter" | "arrival" | "fall"
                 );
                 if is_known_scope {
                     if saw_default_word && !cur_scopes.is_empty() && !plain_vals.is_empty() {
@@ -3827,10 +3232,7 @@ fn validate_page_defaults(topic: &str, raw: &str, live: &LiveDefaults) -> (usize
                 }
             } else if !plain_vals.is_empty() {
                 // If multiple line scopes (`wall` & `round_wall`) and `0` / `0.5` values for 1 knob:
-                if knobs.len() == 1
-                    && line_scopes.len() == plain_vals.len()
-                    && line_scopes.len() > 1
-                {
+                if knobs.len() == 1 && line_scopes.len() == plain_vals.len() && line_scopes.len() > 1 {
                     for (sc, v) in line_scopes.drain(..).zip(plain_vals) {
                         pair_checks.push((sc, knobs[0].1.clone(), v));
                     }
@@ -3939,8 +3341,5 @@ fn every_default_stated_in_guide_matches_live_code() {
 
     let bad_contrast = "- `looks.finish.values.contrast` (default `1.0`): contrast.\n";
     let (_, e_con) = validate_page_defaults("finish", bad_contrast, &live);
-    assert!(
-        e_con.iter().any(|m| m.contains("finish.contrast")),
-        "{e_con:?}"
-    );
+    assert!(e_con.iter().any(|m| m.contains("finish.contrast")), "{e_con:?}");
 }

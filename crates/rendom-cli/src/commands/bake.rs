@@ -1,9 +1,9 @@
 //! `rendom bake`: calculates the simulations of a scene once and stores them beside it.
 
-use crate::commands::draw::{film_time, open_gpu};
-use crate::commands::log;
 use crate::commands::probe::{SCENE, TIME};
 use crate::commands::words::{Words, file, tidy};
+use crate::commands::draw::{film_time, open_gpu};
+use crate::commands::log;
 use crate::load;
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use rendom_core::{Envelope, Error, Failure, Name};
@@ -106,25 +106,15 @@ fn answer(words: &Words) -> Answer {
     let scene = &loaded.scene;
     let named = words.get("--time").map(Path::new);
     let time = film_time(&path, named, words.usage, scene)?;
-    let folder = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+    let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     if let Some(error) = Error::all(scene.check_time(&time)) {
         return Err(error);
     }
     let all = simulations(scene, &time.strikes)?;
-    let only = words
-        .plain
-        .first()
-        .map(|name| pick(name, &all))
-        .transpose()?;
+    let only = words.plain.first().map(|name| pick(name, &all)).transpose()?;
     if all.is_empty() {
         let next = "rendom scene motion add TARGET simulate at=STRIKE --by NAME".into();
-        return Ok((
-            json!({"simulations": [], "note": "nothing in this scene is simulated"}),
-            vec![next],
-        ));
+        return Ok((json!({"simulations": [], "note": "nothing in this scene is simulated"}), vec![next]));
     }
     let behind: Vec<Value> = all
         .iter()
@@ -134,24 +124,15 @@ fn answer(words: &Words) -> Answer {
     let dry = words.has("--dry-run");
     let done: Vec<Value> = if dry {
         let said = estimate(scene, &time, folder)?.into_iter();
-        said.filter(|one| only.as_ref().is_none_or(|only| one.name == *only))
-            .map(|one| json!(one))
-            .collect()
+        said.filter(|one| only.as_ref().is_none_or(|only| one.name == *only)).map(|one| json!(one)).collect()
     } else {
-        let film = Film {
-            scene,
-            time: &time,
-            folder,
-        };
+        let film = Film { scene, time: &time, folder };
         let mut field = |tick| {
             let gpu = open_gpu()?;
             Ok(Box::new(rendom_render::field::Field::new(&gpu, film, tick)?) as Box<dyn Distances>)
         };
         let mut tell = |text| log("bake", text);
-        bake(scene, &time, folder, only.as_ref(), &mut field, &mut tell)?
-            .iter()
-            .map(|one| json!(one))
-            .collect()
+        bake(scene, &time, folder, only.as_ref(), &mut field, &mut tell)?.iter().map(|one| json!(one)).collect()
     };
     let mut longer_next: Vec<String> = Vec::new();
     let nothing = done.iter().all(|one| one["up_to_date"] == true);
@@ -180,21 +161,13 @@ fn answer(words: &Words) -> Answer {
         .collect();
     let mut data = json!({"dry_run": dry, "nothing_to_do": nothing, "simulations": list});
     if nothing {
-        data["note"] = json!(format!(
-            "every result in {FOLDER}/ still belongs to the scene; nothing was calculated"
-        ));
+        data["note"] = json!(format!("every result in {FOLDER}/ still belongs to the scene; nothing was calculated"));
     }
     let next = match dry && !nothing {
         true => vec![words.again("bake", "--dry-run")],
         false => {
-            let at = all
-                .first()
-                .map(|one| one.fall.at.seconds() + 0.5)
-                .unwrap_or(0.0);
-            [format!("rendom frame --at {at:.2}")]
-                .into_iter()
-                .chain(longer_next)
-                .collect()
+            let at = all.first().map(|one| one.fall.at.seconds() + 0.5).unwrap_or(0.0);
+            [format!("rendom frame --at {at:.2}")].into_iter().chain(longer_next).collect()
         }
     };
     Ok((tidy(data), next))
@@ -220,34 +193,22 @@ fn pick(name: &str, all: &[Simulation]) -> Result<Name, Error> {
 pub(super) fn left_behind(scene: &Scene, simulation: &Simulation) -> Value {
     let space = |object: &Object| {
         let corners = object_world_box(object).corners();
-        let of = |i: usize, pick: fn(f32, f32) -> f32| {
-            corners.iter().map(|c| c[i]).reduce(pick).unwrap_or(0.0)
-        };
+        let of = |i: usize, pick: fn(f32, f32) -> f32| corners.iter().map(|c| c[i]).reduce(pick).unwrap_or(0.0);
         [
             std::array::from_fn::<f32, 3, _>(|i| of(i, f32::min)),
             std::array::from_fn::<f32, 3, _>(|i| of(i, f32::max)),
         ]
     };
-    let falling: Vec<_> = simulation
-        .objects
-        .iter()
-        .map(|object| space(object))
-        .collect();
+    let falling: Vec<_> = simulation.objects.iter().map(|object| space(object)).collect();
     // touching is enough: a lantern stands on its wall
     let near = 0.05;
     let met = |[low, high]: [[f32; 3]; 2]| {
-        falling
-            .iter()
-            .any(|[a, b]| (0..3).all(|i| low[i] <= b[i] + near && high[i] >= a[i] - near))
+        falling.iter().any(|[a, b]| (0..3).all(|i| low[i] <= b[i] + near && high[i] >= a[i] - near))
     };
     let own = |object: &Object| simulation.objects.iter().any(|one| one.name == object.name);
-    let solid =
-        |object: &&Object| matches!(object.build, Build::Solid { .. } | Build::Pieces { .. });
+    let solid = |object: &&Object| matches!(object.build, Build::Solid { .. } | Build::Pieces { .. });
     // what the falling ones stand on is no child of theirs
-    let foot = falling
-        .iter()
-        .map(|[low, _]| low[2])
-        .fold(f32::INFINITY, f32::min);
+    let foot = falling.iter().map(|[low, _]| low[2]).fold(f32::INFINITY, f32::min);
     let things: Vec<&str> = scene
         .objects
         .iter()
@@ -256,9 +217,7 @@ pub(super) fn left_behind(scene: &Scene, simulation: &Simulation) -> Value {
         .map(|object| object.name.as_str())
         .collect();
     let lamps = scene.looks.iter().filter(|(_, look)| {
-        let place = Name::new("place")
-            .ok()
-            .and_then(|name| look.values.get(&name)?.first_chunk::<3>().copied());
+        let place = Name::new("place").ok().and_then(|name| look.values.get(&name)?.first_chunk::<3>().copied());
         look.kind.as_str().starts_with("light.") && place.is_some_and(|place| met([place, place]))
     });
     let lamps: Vec<&str> = lamps.map(|(name, _)| name.as_str()).collect();

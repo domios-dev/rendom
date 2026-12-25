@@ -162,10 +162,7 @@ fn child_worker_entrypoint() {
             fs::write(ready.join(std::process::id().to_string()), b"").unwrap();
             let start = std::time::Instant::now();
             while fs::read_dir(&ready).unwrap().count() < 3 {
-                assert!(
-                    start.elapsed() < Duration::from_secs(60),
-                    "the others never came"
-                );
+                assert!(start.elapsed() < Duration::from_secs(60), "the others never came");
                 std::thread::sleep(Duration::from_millis(1));
             }
             let report = queue

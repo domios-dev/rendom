@@ -533,11 +533,7 @@ pub fn nearest(asked: &str, limit: usize) -> Vec<String> {
         })
         .collect();
     ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    ranked
-        .into_iter()
-        .take(limit)
-        .map(|(_, name)| name)
-        .collect()
+    ranked.into_iter().take(limit).map(|(_, name)| name).collect()
 }
 
 /// Levenshtein edit distance between two UTF-8 strings (by characters).
@@ -616,9 +612,9 @@ pub fn check_commands(commands: &[&Command]) -> Vec<String> {
         }
         for word in cmd.path {
             let ok = !word.is_empty()
-                && word.bytes().all(|b| {
-                    b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'
-                });
+                && word
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
             if !ok {
                 problems.push(format!("command \"{name}\": invalid path word \"{word}\""));
             }
@@ -647,10 +643,7 @@ pub fn check_commands(commands: &[&Command]) -> Vec<String> {
                 problems.push(format!("command \"{name}\": arg with empty name"));
             }
             if !arg_names.insert(arg.name) {
-                problems.push(format!(
-                    "command \"{name}\": duplicate arg \"{}\"",
-                    arg.name
-                ));
+                problems.push(format!("command \"{name}\": duplicate arg \"{}\"", arg.name));
             }
             if arg.unit.trim().is_empty() {
                 problems.push(format!(
@@ -692,9 +685,10 @@ pub fn check_commands(commands: &[&Command]) -> Vec<String> {
         }
         for err in cmd.errors {
             let code_ok = err.code.contains('.')
-                && err.code.bytes().all(|b| {
-                    b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'.'
-                });
+                && err
+                    .code
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'.');
             if !code_ok {
                 problems.push(format!(
                     "command \"{name}\": invalid error code \"{}\"",

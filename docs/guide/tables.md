@@ -27,7 +27,7 @@ Stones that hang out of the picture before they fly: in a table of your own scri
 
 Grass, trees, a row of towers: put the thing once into `models` and let `"build": {"kind": "copies", "of": ["tuft_a", "tuft_b"], "table": ..}` set it many times. One row per copy: `id`, `rest_place`, `variant` (from 0), `rest_turn`, `scale`, `lean`, `colour`. Give each its own turn, size, lean and tone, and mix three variants, or the eye finds the row.
 
-Axes: `[right, away from the camera, up]` object-space metres. What is there already: `rendom scene show`. Stone shapes, Python `made_by` scripts, and all knobs: `rendom guide list stones`, `rendom guide list tables wall`, `rendom help table make`.
+Axes: `[right, away from the camera, up]` object-space metres. What is there already: `rendom scene show`. Things that lie on another thing, and breaking: `rendom guide breaking`. Stone shapes, Python `made_by` scripts, and all knobs: `rendom guide list stones`, `rendom guide list tables wall`, `rendom help table make`.
 
 ## Picture
 

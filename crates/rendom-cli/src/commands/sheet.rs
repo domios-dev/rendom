@@ -2,9 +2,7 @@
 //! sheets (`--knob <thing>.<knob> --at T`, low / default / high side by side without changing
 //! the scene).
 
-use crate::commands::draw::{
-    film_time, open_gpu, render_frames, render_value_at, resolve_frame, resolve_quality,
-};
+use crate::commands::draw::{film_time, open_gpu, render_frames, render_value_at, resolve_frame, resolve_quality};
 use crate::commands::knobs::{
     KnobTarget, ResolvedKnob, TableTint, apply_all_in_memory, choose_samples, detect_table_tints,
     format_setting, knob_multiplied_by_table_colour, resolve_knobs, setting_to_json,
@@ -252,7 +250,9 @@ fn sheet(words: &Words) -> Answer {
         ));
     }
 
-    let max_images: usize = words.number("--max")?.unwrap_or(DEFAULT_MAX_TILES);
+    let max_images: usize = words
+        .number("--max")?
+        .unwrap_or(DEFAULT_MAX_TILES);
     let columns: u32 = words.number("--columns")?.unwrap_or(6);
     if max_images == 0 || columns == 0 {
         return Err(words.wrong("--max and --columns must be >= 1"));
@@ -265,11 +265,9 @@ fn sheet(words: &Words) -> Answer {
     let path = words.scene();
     let explicit_time = words.get("--time").map(PathBuf::from);
     let loaded = load::scene(&path, || {
-        Ok(
-            crate::commands::load_time(Some(&path), explicit_time.as_deref(), words.usage)?
-                .time
-                .strikes,
-        )
+        Ok(crate::commands::load_time(Some(&path), explicit_time.as_deref(), words.usage)?
+            .time
+            .strikes)
     })?;
     let scene = &loaded.scene;
     let time = film_time(&path, explicit_time.as_deref(), words.usage, scene)?;
@@ -449,10 +447,7 @@ fn sheet(words: &Words) -> Answer {
         return Err(Error::new(
             Failure::Refused,
             "sheet.too_many",
-            format!(
-                "{} frames exceed the limit of {max_images} tiles",
-                indices.len()
-            ),
+            format!("{} frames exceed the limit of {max_images} tiles", indices.len()),
             format!("take every {step} frame or raise --max {}", indices.len()),
         ));
     }
@@ -525,18 +520,11 @@ fn run_knob_sheet(words: &Words) -> Answer {
 
     let explicit_time = words.get("--time").map(PathBuf::from);
     let base_loaded = load::scene_from_value(&written, &path, || {
-        Ok(
-            crate::commands::load_time(Some(&path), explicit_time.as_deref(), words.usage)?
-                .time
-                .strikes,
-        )
+        Ok(crate::commands::load_time(Some(&path), explicit_time.as_deref(), words.usage)?
+            .time
+            .strikes)
     })?;
-    let time = film_time(
-        &path,
-        explicit_time.as_deref(),
-        words.usage,
-        &base_loaded.scene,
-    )?;
+    let time = film_time(&path, explicit_time.as_deref(), words.usage, &base_loaded.scene)?;
     let frame_idx = resolve_frame(at_raw, &time)?;
 
     let gpu = open_gpu()?;
@@ -598,21 +586,12 @@ fn run_knob_sheet(words: &Words) -> Answer {
 
     let raw_range = primary.knob.allowed();
     let clean_range = if primary.knob.unit == "1" {
-        raw_range
-            .strip_suffix(" 1")
-            .unwrap_or(&raw_range)
-            .to_owned()
+        raw_range.strip_suffix(" 1").unwrap_or(&raw_range).to_owned()
     } else {
         raw_range
     };
 
-    let better = suggest_better_view(
-        &base_loaded.scene,
-        &written,
-        &time,
-        &resolved_list,
-        frame_idx,
-    );
+    let better = suggest_better_view(&base_loaded.scene, &written, &time, &resolved_list, frame_idx);
     let table_tints = collect_knob_table_tints(&base_loaded.scene, &path, &resolved_list);
     let tint_note = if table_tints.is_empty() {
         None
@@ -750,9 +729,7 @@ fn collect_target_object_ids(
                     return Vec::new();
                 };
                 let kind = look.kind.as_str();
-                if !kind.starts_with("material.")
-                    || (kind == "material.pane" && r.knob.name == "cast")
-                {
+                if !kind.starts_with("material.") || (kind == "material.pane" && r.knob.name == "cast") {
                     return Vec::new();
                 }
                 for obj in &scene.objects {
@@ -762,14 +739,11 @@ fn collect_target_object_ids(
                 }
             }
             KnobTarget::PictureStyle => return Vec::new(),
-            KnobTarget::OperatorNode { object_name, .. }
-            | KnobTarget::PartObject { object_name } => {
+            KnobTarget::OperatorNode { object_name, .. } | KnobTarget::PartObject { object_name } => {
                 let slash_prefix = format!("{object_name}/");
                 for obj in &scene.objects {
                     let n = obj.name.as_str();
-                    if (n == object_name || n.starts_with(&slash_prefix))
-                        && !ids.contains(&obj.id().0)
-                    {
+                    if (n == object_name || n.starts_with(&slash_prefix)) && !ids.contains(&obj.id().0) {
                         ids.push(obj.id().0);
                     }
                 }
@@ -787,11 +761,7 @@ fn collect_target_object_ids(
     }
     // the grains of a dust are in no layer of ids, so the whole picture has to tell
     let grains = |o: &rendom_scene::Object| matches!(o.build, rendom_scene::Build::Points { .. });
-    if scene
-        .objects
-        .iter()
-        .any(|o| grains(o) && ids.contains(&o.id().0))
-    {
+    if scene.objects.iter().any(|o| grains(o) && ids.contains(&o.id().0)) {
         return Vec::new();
     }
     ids
@@ -850,8 +820,7 @@ fn suggest_better_view(
         object_name,
         node_name,
     } = &resolved.target
-        && let Some(mid_sec) =
-            operator_active_moment(written, time, object_name, node_name, current_sec)
+        && let Some(mid_sec) = operator_active_moment(written, time, object_name, node_name, current_sec)
     {
         let at_str = format_sec_short(mid_sec);
         return BetterView {
@@ -864,13 +833,7 @@ fn suggest_better_view(
 
     // 2. Look knob with another track on the same look (e.g. `tower_pane.glow` == 0 before `tower.hit`):
     if let KnobTarget::Look { look_name } = &resolved.target
-        && let Some(active_sec) = look_track_active_moment(
-            scene,
-            time,
-            look_name,
-            resolved.knob.name.as_ref(),
-            current_tick,
-        )
+        && let Some(active_sec) = look_track_active_moment(scene, time, look_name, resolved.knob.name.as_ref(), current_tick)
     {
         let at_str = format_sec_short(active_sec);
         return BetterView {
@@ -1087,9 +1050,7 @@ fn target_object_names(
                             scene
                                 .objects
                                 .iter()
-                                .filter(|o| {
-                                    o.name.as_str() == n || o.name.as_str().starts_with(&prefix)
-                                })
+                                .filter(|o| o.name.as_str() == n || o.name.as_str().starts_with(&prefix))
                                 .map(|o| o.name.to_string()),
                         );
                     }
@@ -1158,9 +1119,7 @@ fn frame_height_share(
     if depth <= 0.1 {
         return 0.0;
     }
-    let height = (max_p[2] - min_p[2])
-        .max(max_p[0] - min_p[0])
-        .max(max_p[1] - min_p[1]);
+    let height = (max_p[2] - min_p[2]).max(max_p[0] - min_p[0]).max(max_p[1] - min_p[1]);
     (height / (2.0 * depth * half_tan)).clamp(0.0, 1.0)
 }
 
@@ -1213,10 +1172,7 @@ fn obtain_contact_frames(
 
     let mut out = Vec::with_capacity(indices.len());
     for &idx in indices {
-        let img = loaded_map
-            .get(&idx)
-            .expect("frame loaded or rendered")
-            .clone();
+        let img = loaded_map.get(&idx).expect("frame loaded or rendered").clone();
         let secs = time.rate.frame_to_tick(i64::from(idx)).seconds();
         let strike = strike_by_frame.get(&idx).cloned();
         out.push(ContactFrame::new(img, idx, secs, strike));
@@ -1301,19 +1257,13 @@ fn resolve_shot_range(
     };
     let start_tick = shot.from.resolve(&time.strikes)?;
     let end_tick = shot.to.resolve(&time.strikes)?;
-    let start_f = time
-        .rate
-        .tick_to_frame(start_tick)
-        .clamp(0, i64::from(total)) as u32;
+    let start_f = time.rate.tick_to_frame(start_tick).clamp(0, i64::from(total)) as u32;
     let end_f = time.rate.tick_to_frame(end_tick).clamp(0, i64::from(total)) as u32;
     if start_f >= end_f {
         return Err(Error::new(
             Failure::Refused,
             "sheet.empty",
-            format!(
-                "shot \"{}\" has no frames in the film (f{start_f}..f{end_f})",
-                shot.name
-            ),
+            format!("shot \"{}\" has no frames in the film (f{start_f}..f{end_f})", shot.name),
             "check the shot times and film end",
         ));
     }
@@ -1350,14 +1300,12 @@ fn parse_step_frames(raw: &str, time: &FilmTime, usage: &str) -> Result<u32, Err
         .filter(|s: &f64| s.is_finite() && *s > 0.0)
         .ok_or_else(|| {
             crate::commands::usage_error(
-                format!(
-                    "--every \"{raw}\" must be positive seconds (e.g. 0.5) or frames (e.g. 12f)"
-                ),
+                format!("--every \"{raw}\" must be positive seconds (e.g. 0.5) or frames (e.g. 12f)"),
                 usage,
             )
         })?;
     let (fps_n, fps_d) = time.rate.parts();
-    let fps = f64::from(fps_n) / f64::from(fps_d);
+            let fps = f64::from(fps_n) / f64::from(fps_d);
     Ok((secs * fps).round().max(1.0) as u32)
 }
 
@@ -1365,7 +1313,10 @@ fn output_png(words: &Words, default: &str) -> Result<PathBuf, Error> {
     match words.get("--out") {
         Some(raw) => {
             let p = PathBuf::from(raw);
-            if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
+            if !p
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+            {
                 return Err(words.wrong(format!("--out \"{raw}\" must end with .png")));
             }
             Ok(p)

@@ -229,15 +229,7 @@ impl<'a> Renderer<'a> {
                 sample,
                 size: self.quality.size,
             };
-            let hits = self.sample(
-                &mut passes,
-                rest,
-                sums,
-                kept,
-                &moment,
-                &mut plan,
-                &mut drawing,
-            )?;
+            let hits = self.sample(&mut passes, rest, sums, kept, &moment, &mut plan, &mut drawing)?;
             if sample == 0 {
                 layers = Some(self.layers(&mut passes, hits, &moment));
             }
@@ -334,11 +326,7 @@ impl<'a> Renderer<'a> {
         let own: Vec<(String, BufferId)> = values
             .iter()
             .map(|value| (buffer_name(&value.name), value.buffer))
-            .chain(
-                self.values
-                    .copy_rows(passes)
-                    .map(|rows| (COPY_ROWS.to_owned(), rows)),
-            )
+            .chain(self.values.copy_rows(passes).map(|rows| (COPY_ROWS.to_owned(), rows)))
             .collect();
         let at = rendom_look::Moment {
             pieces: &own,
