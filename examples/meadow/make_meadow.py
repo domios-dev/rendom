@@ -73,11 +73,11 @@ def scene(count):
         "models": models,
         "objects": [
             thing("grass_field", "grass", [15, 22, 0.6], [0, 4, 0.3], {"kind": "copies", "of": names, "table": meadow(dice, count)}),
-            thing("ground", "soil", [60, 80, 0.1], [0, 20, -0.05], {"kind": "plane"}, "stage"),
+            thing("ground", "soil", [15, 22, 0.1], [0, 4, -0.05], {"kind": "plane"}, "stage"),
         ],
         "looks": {
             "key": {"kind": "light.key", "values": {"direction": [-0.55, 0.6, 0.58], "colour": [1.0, 0.86, 0.66], "strength": 5.0}},
-            "sky": {"kind": "light.sky"},
+            "sky": {"kind": "light.sky", "values": {"low": [0.5, 0.42, 0.34], "high": [0.12, 0.2, 0.36], "fill": [0.3, 0.38, 0.5]}},
             "grass": {"kind": "material.plain", "values": {"colour": [0.06, 0.1, 0.025], "roughness": 0.6}},
             "soil": {"kind": "material.plain", "values": {"colour": [0.007, 0.0065, 0.004], "roughness": 0.95}},
         },
