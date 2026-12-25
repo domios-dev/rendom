@@ -1,7 +1,7 @@
 //! Tests for the binary column table format (`.rtab`, schema `rendom.table/2`).
 
 use rendom_core::math::turn_around;
-use rendom_core::{Column, Digest, Name, Table};
+use rendom_core::{Column, Digest, Name, Shape, Table, Whole};
 use rendom_scene::{
     Build, Scene, TABLE_ALIGN, TABLE_BIN_SCHEMA, TABLE_HEADER_START, TABLE_MAGIC, TABLE_SCHEMA,
     TableFile, TableHeader, TableMaker,
@@ -63,6 +63,7 @@ fn sample_all_kinds() -> TableFile {
         schema: TABLE_SCHEMA.to_owned(),
         maker: sample_maker(),
         columns: table,
+        shapes: Vec::new(),
     }
 }
 
@@ -103,6 +104,7 @@ fn rtab_zero_and_one_row_tables_round_trip_cleanly() {
             schema: TABLE_BIN_SCHEMA.to_owned(),
             maker: sample_maker(),
             columns: table,
+            shapes: Vec::new(),
         };
         let bytes = tf.to_rtab_bytes().unwrap();
         let back = TableFile::read_bytes("edge.rtab", &bytes).unwrap();
@@ -122,6 +124,7 @@ fn scene_loads_rtab_and_json_tables_equally_and_checks_digest() {
         schema: TABLE_BIN_SCHEMA.to_owned(),
         maker: sample_maker(),
         columns: wall_table,
+        shapes: Vec::new(),
     };
 
     // Write to a temporary directory on disk and verify Scene::load_file end-to-end.
@@ -373,4 +376,90 @@ rt.write_rtab(sys.argv[4], np_cols, script=maker["script"], parameters=maker["pa
     assert_eq!(back.maker, tf.maker);
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+fn cube(half: f32) -> Shape {
+    let faces = (0..6).map(|side| {
+        let mut face = [0.0, 0.0, 0.0, half];
+        face[side / 2] = if side % 2 == 0 { 1.0 } else { -1.0 };
+        face
+    });
+    Shape::from_faces(faces.collect::<Vec<_>>())
+}
+
+/// Three boxes, whose shapes lie in the same file: a whole stone, a part of it, and one that says its own bevel.
+fn with_shapes() -> TableFile {
+    let part = Shape {
+        cut: vec![1, 4],
+        of: Some(Whole { shape: 1, place: [0.1, -0.0, 1.0 / 3.0], size: [2.0, 1.0, 0.7] }),
+        ..cube(0.3)
+    };
+    let own = Shape { name: "wedge".into(), bevel: Some(0.0), chip_share: Some(0.25), ..cube(1.5) };
+    TableFile {
+        schema: TABLE_BIN_SCHEMA.to_owned(),
+        maker: sample_maker(),
+        columns: Table::default()
+            .with("id", Column::U32(vec![1, 2, 3]))
+            .with("rest_place", Column::Vec3(vec![[0.0; 3], [3.0, 0.0, 0.0], [6.0, 0.0, 0.0]]))
+            .with("full_size", Column::Vec3(vec![[1.0; 3]; 3]))
+            .with("shape", Column::U32(vec![1, 2, 3])),
+        shapes: vec![cube(0.5), part, own],
+    }
+}
+
+#[test]
+fn shapes_go_through_the_file_bit_for_bit() {
+    let table = with_shapes();
+    let bytes = table.to_rtab_bytes().unwrap();
+    assert_eq!(TableFile::read_bytes("a.rtab", &bytes).unwrap(), table);
+    let text = TableFile { schema: TABLE_SCHEMA.to_owned(), ..table.clone() };
+    let back = TableFile::read("a.json", &serde_json::to_string(&text).unwrap()).unwrap();
+    assert_eq!(back.shapes, table.shapes);
+    // -0 is not 0: the text of the numbers would not show it
+    assert_eq!(back.shapes[1].of.unwrap().place[1].to_bits(), (-0.0_f32).to_bits());
+
+    // any byte that is another one is found, also among the shapes
+    for at in (0..bytes.len()).step_by(7).chain(bytes.len() - 40..bytes.len()) {
+        let mut wrong = bytes.clone();
+        wrong[at] ^= 0x10;
+        assert!(TableFile::read_bytes("a.rtab", &wrong).is_err(), "byte {at}");
+    }
+    for short in [1, 15, 16, 100] {
+        assert!(TableFile::read_bytes("a.rtab", &bytes[..bytes.len() - short]).is_err());
+    }
+}
+
+/// The digest of a table made by the program before it knew shapes.
+#[test]
+fn a_table_without_shapes_is_the_file_it_always_was() {
+    let digest = Digest::of(&sample_all_kinds().to_rtab_bytes().unwrap()).to_string();
+    assert_eq!(digest, "fd0a28b53ae1f33e2f8da48f82171a3c7df9c1a9676d87fc750ad3164e428629");
+}
+
+#[test]
+fn a_scene_takes_the_shapes_of_its_table_file_and_refuses_two_lists() {
+    let table = with_shapes();
+    let bytes = table.to_rtab_bytes().unwrap();
+    let bare = TableFile { shapes: Vec::new(), ..table.clone() }.to_rtab_bytes().unwrap();
+    let scene_of = |bytes: &[u8], own: Option<&[Shape]>| {
+        let mut build = serde_json::json!({"kind": "pieces", "table": {"file": "tables/a.rtab", "digest": Digest::of(bytes).to_string()}});
+        if let Some(own) = own {
+            build["shapes"] = serde_json::to_value(own).unwrap();
+        }
+        let text = serde_json::json!({"schema": "rendom.scene/1", "name": "t", "frame": [1, 1], "seed": 3,
+            "objects": [{"name": "stones", "class": "free", "size_reason": "a test", "size": [9, 9, 9], "at": [0, 0, 0], "look": "grey", "build": build}],
+            "looks": {"grey": {"kind": "material.plain"}},
+            "shots": [{"name": "s", "from": 0, "to": 1, "camera": [{"at": 0, "pos": [0, -20, 0], "target": [0, 0, 0], "vfov": 30}]}]});
+        Scene::load_bytes("scene.json", &text.to_string(), |_| Ok(bytes.to_vec()))
+    };
+    let scene = |own: Option<&[Shape]>| scene_of(&bytes, own);
+    let found = scene(None).unwrap();
+    let (of, list) = found.objects[0].shapes();
+    assert_eq!((of, list), (&[1, 2, 3][..], &table.shapes[..]));
+    let error = scene(Some(&table.shapes)).unwrap_err();
+    assert_eq!(error.code, "table.shapes_twice", "{error}");
+    // the same scene as with the shapes written in it, so frames have the same identity
+    assert_eq!(scene_of(&bare, Some(&table.shapes)).unwrap(), found);
+    // an empty list is no list
+    assert_eq!(scene(Some(&[])).unwrap(), found);
 }

@@ -62,6 +62,7 @@ fn make_25_piece_table() -> TableFile {
             digest: Digest::of(b"make_test.py:25"),
         },
         columns: table,
+        shapes: Vec::new(),
     }
 }
 
@@ -555,6 +556,25 @@ fn a_blow_breaks_a_wall_by_one_command() {
     let parts = after.u32s("part").unwrap().iter().filter(|part| **part != 0).count();
     assert_eq!(done["data"]["parts"], parts);
     let broken = done["data"]["broken"].as_u64().unwrap() as usize;
+    // the shapes of the parts lie in the table file; the scene stays short
+    assert!(object["build"].get("shapes").is_none(), "{object}");
+    let file = object["build"]["table"]["file"].as_str().unwrap().to_owned();
+    let shapes = TableFile::read_file(folder.path().join(&file)).unwrap().shapes;
+    assert_eq!(shapes.len(), parts);
+    let scene_file = folder.path().join("scene.json");
+    let shown = run_rendom(&["table", "show", "--scene", scene_file.to_str().unwrap(), "--object", "keep", "--json"]);
+    let told = &parse_env(&shown)["data"]["shapes"];
+    assert_eq!((&told["count"], &told["in"]), (&json!(parts), &json!("table file")), "{told}");
+    // a changed row takes them along into the next file
+    let (code, set) = run(&["table", "set", "--object", "keep", "--rows", "0", "--set", "seed=5", "--dry-run"]);
+    assert_eq!(code, 0, "{set}");
+    let words = ["table", "set", "--object", "keep", "--rows", "0", "--set", "colour=[1,0.5,0.5]"];
+    let (code, set) = run(&words);
+    assert_eq!(code, 0, "{set}");
+    let next = with_table(&folder, "keep").0["build"]["table"]["file"].as_str().unwrap().to_owned();
+    assert_ne!(next, file);
+    assert_eq!(TableFile::read_file(folder.path().join(&next)).unwrap().shapes, shapes);
+    assert_eq!(run(&["scene", "undo"]).0, 0);
     // every stone stays there whole until it is struck
     let stones = done["data"]["stones"].as_u64().unwrap() as usize;
     assert!(broken > 0 && broken < stones, "{broken} of {stones}");

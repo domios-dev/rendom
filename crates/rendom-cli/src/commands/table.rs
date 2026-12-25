@@ -4,7 +4,7 @@
 use crate::commands::{shown, usage_error};
 use crate::load;
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
-use rendom_core::{Column, Digest, Envelope, Error, Failure, Kind, Name, Table};
+use rendom_core::{Column, Digest, Envelope, Error, Failure, Kind, Name, Shape, Table};
 use rendom_scene::{TABLE_BIN_SCHEMA, TABLE_EXT, TableFile, TableMaker};
 use crate::commands::words::{complete, of_store};
 use rendom_store::{MutateOptions, NoopHook, SceneStore, StoreError};
@@ -774,6 +774,23 @@ struct LoadedSource {
     is_points: bool,
     /// When loaded from an external table referenced by a scene, the relative path in the scene.
     external_rel: Option<String>,
+    /// The shapes of its table file; they go on with the rows.
+    shapes: Vec<Shape>,
+    /// The shapes that the scene holds itself.
+    scene_shapes: Vec<Shape>,
+}
+
+/// How many shapes a table has, where they stand and how large they are; null: all its pieces are boxes.
+fn shapes_told(loaded: &LoadedSource) -> Value {
+    let (all, place) = match loaded.shapes.is_empty() {
+        true => (&loaded.scene_shapes, "scene"),
+        false => (&loaded.shapes, "table file"),
+    };
+    if all.is_empty() {
+        return Value::Null;
+    }
+    let faces: usize = all.iter().map(|shape| shape.faces.len()).sum();
+    json!({"count": all.len(), "in": place, "faces": faces, "bytes": 48 * all.len() + 16 * faces})
 }
 
 /// `to_change`: refuse rows that the scene does not hold itself.
@@ -809,6 +826,8 @@ fn load_source(source: &TableSource, to_change: bool) -> Result<LoadedSource, Er
                 table: tf.columns,
                 is_points,
                 external_rel: None,
+                shapes: tf.shapes,
+                scene_shapes: Vec::new(),
             })
         }
         TableSource::SceneObject { scene, object } => {
@@ -841,7 +860,7 @@ fn load_source(source: &TableSource, to_change: bool) -> Result<LoadedSource, Er
                 }
             };
 
-            let (source_label, format, maker) = if let Some(rel) = &external_rel {
+            let (source_label, format, maker, shapes) = if let Some(rel) = &external_rel {
                 let folder = scene.parent().unwrap_or(Path::new("."));
                 let full = folder.join(rel);
                 let bytes = std::fs::read(&full).ok();
@@ -856,10 +875,15 @@ fn load_source(source: &TableSource, to_change: bool) -> Result<LoadedSource, Er
                 let mk = bytes
                     .as_deref()
                     .and_then(|b| TableFile::read_bytes(rel, b).ok())
-                    .map(|tf| tf.maker);
-                (rel.clone(), fmt, mk)
+                    .map(|tf| (tf.maker, tf.shapes));
+                let (mk, shapes) = mk.unzip();
+                (rel.clone(), fmt, mk, shapes.unwrap_or_default())
             } else {
-                (shown(scene), "inline", None)
+                (shown(scene), "inline", None, Vec::new())
+            };
+            let scene_shapes = match &obj.build {
+                rendom_scene::Build::Pieces { shapes: all, .. } if shapes.is_empty() => all.clone(),
+                _ => Vec::new(),
             };
 
             Ok(LoadedSource {
@@ -870,6 +894,8 @@ fn load_source(source: &TableSource, to_change: bool) -> Result<LoadedSource, Er
                 table,
                 is_points,
                 external_rel,
+                shapes,
+                scene_shapes,
             })
         }
     }
@@ -1659,6 +1685,7 @@ fn exec_show(words: &[String]) -> Result<(Value, Vec<String>), Error> {
         "object": loaded.object,
         "maker": loaded.maker,
         "rows_total": total,
+        "shapes": shapes_told(&loaded),
         "columns": col_meta,
         "offset": offset,
         "limit": limit,
@@ -2002,6 +2029,7 @@ fn exec_set(words: &[String]) -> Result<(Value, Vec<String>), Error> {
             schema: TABLE_BIN_SCHEMA.to_owned(),
             maker,
             columns: loaded.table.clone(),
+            shapes: std::mem::take(&mut loaded.shapes),
         };
         let bytes = tf.to_rtab_bytes()?;
         let digest = Digest::of(&bytes);

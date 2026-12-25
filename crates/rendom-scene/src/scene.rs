@@ -49,6 +49,10 @@ pub struct TableFile {
     pub maker: TableMaker,
     /// The columns, in the exact same JSON form as an inline [`Table`].
     pub columns: Table,
+    /// The shapes that the column `shape` counts from 1, as in `shapes` of a build. An object has them here or in the
+    /// scene, never in both. A stone broken into thousands of parts has one for each, too many for the text of a scene.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shapes: Vec<Shape>,
 }
 
 impl TableFile {
