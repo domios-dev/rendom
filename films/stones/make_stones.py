@@ -185,9 +185,9 @@ def make_slates():
 
 
 def make_mortar(reason):
-    """What lies in the joints of the window: the same frame once more, 3 cm behind the faces of its stones and with
-    joints at other heights. Without it one looks through the open joints at the lit pane."""
-    w, back = WINDOW, 0.03
+    """What lies in the joints of the window: the same frame once more, behind the faces of its stones by the width of
+    their bevels, and with joints at other heights. Without it one looks through the open joints at the lit pane."""
+    w, back = WINDOW, 0.018
     jamb, half = w["jamb"] - 2 * back, w["w"] / 2 - w["jamb"] + back
     old_half = half - back
     outer = 2 * old_half * w["point"] + w["jamb"]
