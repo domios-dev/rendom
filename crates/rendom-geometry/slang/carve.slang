@@ -163,7 +163,8 @@ Carved carve(Block b, Stone s, float share, float pixel, float3 from, float3 way
     c.leaves = side < 0.0;
     if (b.shaped)
     {
-        c.normal = normalize(lerp(face, bodyNormal(p, stonePoint(b, p), pixel, s), saturate(4.0 * share)));
+        // the relief of a shape is faded before, so all of it is there
+        c.normal = normalize(bodyNormal(p, stonePoint(b, p), pixel, s));
         return c;
     }
     if (b.cut_box && cut_answers >= 0)
