@@ -307,6 +307,7 @@ fn overview_fits_one_screen_and_names_capabilities_steps_and_topics() {
             "sky",
             "fog",
             "dust",
+            "puffs",
             "backlight",
             "finish",
             "pictures",
@@ -332,7 +333,7 @@ fn overview_fits_one_screen_and_names_capabilities_steps_and_topics() {
         assert_eq!(env["command"], "guide");
         assert_eq!(env["data"]["topic"], "overview");
         assert!(env["data"]["commands"].as_array().is_some_and(|a| !a.is_empty()));
-        assert_eq!(env["data"]["topics"].as_array().unwrap().len(), 28);
+        assert_eq!(env["data"]["topics"].as_array().unwrap().len(), 29);
     }
 }
 
@@ -1714,7 +1715,8 @@ fn validate_five_part_page(topic: &str, raw: &str) -> Vec<String> {
                     && (fence_tag == "sh"
                         || fence_tag == "sh gpu"
                         || fence_tag.starts_with("sh fail="))
-                    && fence_cmd_lines > MAX_EXAMPLE_CMD_LINES
+                    // dust of a fall needs one step more: scene, tower, fall, bake, dust, frame
+                    && fence_cmd_lines > MAX_EXAMPLE_CMD_LINES + usize::from(topic == "puffs")
                 {
                     issues.push(format!(
                         "{topic}: example `{fence_tag}` has {fence_cmd_lines} command lines (limit {MAX_EXAMPLE_CMD_LINES})"
@@ -2129,7 +2131,7 @@ fn collect_discoverable_corpus() -> String {
         corpus.push_str(&out.stdout);
         corpus.push('\n');
     }
-    for builder in ["wall", "round_wall", "scatter", "dust", "break", "lie"] {
+    for builder in ["wall", "round_wall", "scatter", "dust", "puffs", "break", "lie"] {
         let out = run_rendom(&["guide", "list", "tables", builder], None);
         assert_eq!(out.code, 0);
         corpus.push_str(&out.stdout);
@@ -2815,7 +2817,7 @@ impl LiveDefaults {
         }
 
         // 4. Built-in table builders from `rendom guide list tables <name> --json`.
-        for builder in ["wall", "round_wall", "scatter", "dust", "break", "lie"] {
+        for builder in ["wall", "round_wall", "scatter", "dust", "puffs", "break", "lie"] {
             let out = run_rendom(&["guide", "list", "tables", builder, "--json"], None);
             assert_eq!(out.code, 0, "guide list tables {builder} failed");
             let env = parse_envelope(&out);
@@ -3011,6 +3013,7 @@ fn topic_default_scopes(topic: &str) -> &'static [&'static str] {
         "sky" => &["sky", "moon"],
         "fog" => &["fog"],
         "dust" => &["dust", "drift"],
+        "puffs" => &["puffs", "puff"],
         "backlight" => &["key", "fog"],
         "finish" | "speed" => &["finish"],
         "pictures" => &["wash", "plates", "pencil", "black_plate"],

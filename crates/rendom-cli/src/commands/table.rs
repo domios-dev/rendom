@@ -2754,6 +2754,29 @@ fn motion_of(kind: &str, words: &Words) -> Result<Option<Value>, Error> {
     }
 }
 
+/// The hits that raise the dust, and the simulation they come from: the one that is named, or the only one.
+fn strikes_of(scene: &Value, folder: &Path, with: &serde_json::Map<String, Value>) -> Result<(rendom_parts::Hits, String), Error> {
+    let known = rendom_parts::simulations(scene);
+    let simulation = match (with.get(rendom_parts::ON_HITS), &known[..]) {
+        (Some(Value::String(name)), _) if known.contains(name) => name.clone(),
+        (None, [only]) => only.clone(),
+        (None, []) => {
+            return Err(Error::new(
+                Failure::NotFound,
+                "table.no_simulation",
+                "nothing in this scene is simulated, so nothing strikes",
+                "rendom scene motion add TARGET simulate at=STRIKE --by NAME",
+            ));
+        }
+        (named, _) => {
+            let named = named.map_or("with.on_hits is missing".to_owned(), |name| format!("no motion `simulate` is called {name}"));
+            let next = format!("give with.on_hits= one of: {}", known.join(", "));
+            return Err(Error::new(Failure::NotFound, "table.no_simulation", named, next));
+        }
+    };
+    Ok((rendom_parts::look_at_hits(folder, &simulation, with)?, simulation))
+}
+
 /// `table make NAME --builtin KIND`: the object, its table and its motion, as one revision.
 fn make_builtin(
     rest: &[String],
@@ -2795,13 +2818,30 @@ fn make_builtin(
     let objects = scene["objects"].as_array();
     let there = objects.into_iter().flatten().find(|object| object["name"] == name.as_str());
     let old = there.map(|object| object["build"].clone()).unwrap_or_default();
-    let mut build = json!({"kind": if kind == "dust" { "points" } else { "pieces" }});
+    let grains = matches!(kind, "dust" | "puffs");
+    let mut build = json!({"kind": if grains { "points" } else { "pieces" }});
     // The same kind again turns only the knobs that are given.
     if old.pointer("/table/made_by/builtin").is_some_and(|old| *old == builtin.name) {
         build = old.clone();
         let mut before = old.pointer("/table/made_by/with").and_then(Value::as_object).cloned().unwrap_or_default();
         before.extend(knobs);
         knobs = before;
+    }
+    let mut hits = None;
+    if kind == "puffs" {
+        let (found, simulation) = strikes_of(&scene, words.folder(), &knobs)?;
+        knobs.insert(rendom_parts::ON_HITS.into(), json!(simulation));
+        // the box follows the hits, unless the author gives another one
+        given.entry("at").or_insert_with(|| json!(found.middle));
+        given.entry("size").or_insert_with(|| json!(found.size));
+        if build["operators"].as_array().is_none_or(|nodes| nodes.iter().all(|node| node["operator"] != "puff")) {
+            let at = rendom_parts::begins(&scene, &simulation).cloned().unwrap_or_default();
+            build["operators"] = json!([{"name": "puff", "operator": "puff", "set": {"at": at}}]);
+        }
+        hits = Some(json!({
+            "simulation": simulation, "all": found.all, "raise_dust": found.counted,
+            "from_strength": (found.from * 10.0).round() / 10.0, "unit": "N s",
+        }));
     }
     build["table"] = json!({"made_by": {"builtin": builtin.name, "with": knobs}});
     if let Some(motion) = motion {
@@ -2813,15 +2853,15 @@ fn make_builtin(
         let keys = given.into_iter().filter(|(key, _)| key != "name");
         ops.extend(keys.map(|(key, value)| rendom_store::SceneOp::Set { path: format!("{name}.{key}"), value }));
     } else {
-        if kind == "dust" && !given.contains_key("look") {
+        if grains && !given.contains_key("look") {
             // dust is seen only with a look of its kind
             given.insert("look".into(), json!(name));
             if scene["looks"].get(name.as_str()).is_none() {
-                let look = json!({"preset": "floating_dust"});
+                let look = json!({"preset": if kind == "puffs" { "stone_dust" } else { "floating_dust" }});
                 ops.push(rendom_store::SceneOp::Set { path: format!("looks.{name}"), value: look });
             }
         }
-        if matches!(kind, "scatter" | "dust") {
+        if kind == "scatter" || grains {
             for (key, value) in [("class", json!("free")), ("size_reason", json!("the air that they fill")), ("casts", json!(false))] {
                 given.entry(key).or_insert(value);
             }
@@ -2850,6 +2890,9 @@ fn make_builtin(
     let mut data = json!({
         "dry_run": words.has("--dry-run"), "scene": label, "revision": rev, "tables": jobs.collect::<Vec<_>>(),
     });
+    if let Some(hits) = hits {
+        data["hits"] = hits;
+    }
     let mut after_with_tables = after.clone();
     let in_memory_tables = if !plan.jobs.is_empty() && !words.has("--dry-run") {
         let made = plan.run("")?;

@@ -18,6 +18,7 @@ StructuredBuffer<PointNow> before;
 StructuredBuffer<PointNow> after;
 StructuredBuffer<Grain> grains;
 StructuredBuffer<uint> free;
+StructuredBuffer<PointRest> rest;
 #if MIRROR
 StructuredBuffer<Mirrored> kept;
 float far_at(uint at) { return kept[at].far; }
@@ -82,6 +83,12 @@ void main(uint3 id : SV_DispatchThreadID)
     if (min(from.z, to.z) < 0.02) return;
 
     float middle = 0.5 * (from.z + to.z), size = a.radius * v.size;
+    if (v.thin > 0.0)
+    {
+        float wide_as = lerp(a.radius, max(a.radius, rest[row].radius), v.thin), less = a.radius / wide_as;
+        light *= less * less;
+        size = wide_as * v.size;
+    }
     float radius = size / (middle * splat.open.pixel);
     // so large it would hide the picture: it goes before it gets there
     light *= 1.0 - smoothstep(0.5 * WIDEST, WIDEST, radius);
