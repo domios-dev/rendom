@@ -370,7 +370,7 @@ mod tests {
         let quality = Quality {
             size: [90, 160],
             samples: 4,
-            ..Quality::named("draft").unwrap()
+            ..Quality::named(Quality::DEFAULT).unwrap()
         };
         let plain = film();
         let first = key_of(&plain, &quality, b"a", 30).unwrap();
@@ -433,7 +433,7 @@ mod tests {
         let quality = Quality {
             size: [90, 160],
             samples: 4,
-            ..Quality::named("draft").unwrap()
+            ..Quality::named(Quality::DEFAULT).unwrap()
         };
         // the first lands at tick 38,400 and the last at 48,000, after 24,000 ticks of flight
         for frame in [8, 15, 18, 19, 22, 23] {
