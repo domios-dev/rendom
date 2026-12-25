@@ -38,7 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         say("scatter on a ball", &on_field(&ball, [-11.0; 3], [11.0; 3], &how)?, start);
         let still = wall(count / 100).pieces(ObjectId::NONE)?;
         let start = Instant::now();
-        say("scatter on pieces", &on_pieces(&still, (&[], &[]), &how)?, start);
+        say("scatter on pieces", &on_pieces(&still, (&[], &[]), &[], &how)?, start);
         for way in [Way::Blocks, Way::Bodies] {
             // about 27 parts of each cube
             let table = wall(count / 27);

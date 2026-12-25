@@ -1,0 +1,21 @@
+{
+ "schema": "rendom.scene/1",
+ "name": "operators",
+ "film": {"distance": "ball.slang", "operators": [{"name": "cool", "about": "Hot from the moment it breaks, cooling after", "file": "cool.slang", "knobs": [{"name": "at", "see": "the moment of the blow", "unit": "a strike or seconds"}, {"name": "half", "default": 0.35, "range": [0.02, 20], "see": "after this time a part of 0.3 m is half as hot", "unit": "s"}], "parameters": {"at": "time", "half": "number"}, "reads": [{"kind": "i32", "name": "break_after"}, {"kind": "u32", "name": "part"}, {"kind": "vec3", "name": "full_size"}], "writes": [{"kind": "f32", "name": "heat"}]}]},
+ "frame": [1080, 1920],
+ "looks": {
+  "dark": {"kind": "material.plain", "values": {"colour": [0.035, 0.04, 0.05], "roughness": 0.35}},
+  "earth": {"kind": "material.plain", "values": {"colour": [0.05, 0.055, 0.065], "roughness": 0.55}},
+  "end": {"kind": "picture.finish", "values": {"bloom": 0.12}},
+  "hot": {"kind": "material.film", "surface": "hot.slang", "values": {"dark": [0.22, 0.14, 0.085], "glow": 7, "light": [0.5, 0.37, 0.24]}},
+  "pebble": {"kind": "material.plain", "values": {"colour": [0.22, 0.24, 0.28], "roughness": 0.7}},
+  "rim": {"kind": "light.rim", "values": {"direction": [-0.8, 0.5, 0.35], "strength": 0.7}},
+  "sky": {"kind": "light.sky", "values": {"fill": [0.05, 0.06, 0.085], "high": [0.008, 0.014, 0.03], "low": [0.035, 0.05, 0.08]}},
+  "sun": {"kind": "light.key", "values": {"size": 3, "colour": [1.0, 0.93, 0.82], "direction": [0.7, -0.55, 0.6], "strength": 1.7}}},
+ "objects": [
+  {"name": "floor", "class": "stage", "size": [60, 60, 0.2], "at": [0, 0, -0.1], "build": {"kind": "plane"}, "look": "earth"},
+  {"name": "ball", "class": "stage", "size": [3, 3, 3], "at": [0, 0, 2.2], "build": {"kind": "field"}, "look": "dark"},
+  {"name": "pebbles", "class": "free", "size": [3.1652, 3.225, 3.1712], "at": [-0.01, 0.003, 2.202], "build": {"kind": "pieces", "table": {"digest": "c080c0ec7380a33e78c17a119008dfc0dedf64dc6de3dbdce8154edc502b4b53", "file": "tables/pebbles.c080c0ec.rtab"}}, "hangs": "each one lies on ball", "into": ["ball"], "look": "pebble", "size_reason": "small things strewn over another one"}],
+ "seed": 5,
+ "shots": [
+  {"name": "s1", "camera": [{"at": 0, "ease": "smooth", "pos": [6.4, -8.6, 3.0], "target": [0.1, 0.9, 2.3], "vfov": 42}, {"at": 2, "pos": [5.2, -8.6, 2.7], "target": [0.0, 0.2, 2.2], "vfov": 38}], "from": 0, "shutter": 0.5, "to": 2}]}

@@ -1,7 +1,7 @@
 //! The plain, slow way through a graph, on the processor, and the rows that have landed.
 
 use crate::operator::{Finished, Graph, Node, Operator};
-use crate::{arrival, attract, follow, motions, noise};
+use crate::{arrival, attract, follow, motions, noise, shatter};
 use rendom_core::attribute::{Kind, Table};
 use rendom_core::math::{Turn, UPRIGHT, Vec3};
 use rendom_core::{
@@ -22,6 +22,7 @@ pub fn engine_operators() -> Vec<Operator> {
         noise::operator(),
         follow::operator(),
         attract::operator(),
+        shatter::operator(),
     ]
 }
 
@@ -49,6 +50,7 @@ fn step<'a>(node: &Node, table: &'a Table, strikes: &Strikes) -> Result<Option<S
         "swap" => motions::swap(&needs),
         "grow" => motions::grow(&needs),
         "noise" => noise::step(&needs),
+        "shatter" => shatter::step(&needs),
         // `None`: they ask the film's own field, which only the card knows
         "follow" => return Ok(follow::step(&needs)),
         "attract" => return attract::step(&needs),
@@ -84,6 +86,7 @@ macro_rules! column {
 impl<'a> Needs<'a> {
     column!(vec3s, Vec3, Vec3);
     column!(i32s, i32, I32);
+    column!(u32s, u32, U32);
     column!(f32s, f32, F32);
     column!(turns, Turn, Turn);
 

@@ -57,9 +57,17 @@ pub fn pieces(rows: usize) -> Table {
         .map(|_| dice.between(0.0, 24_000.0) as i32)
         .collect();
     let lift = (0..rows).map(|_| dice.between(0.0, 9.0)).collect();
+    let breaks = (0..rows)
+        .map(|_| dice.between(0.0, 24_000.0) as i32)
+        .collect();
     let table = table
         .with("fall_after", Column::I32(after))
         .with("lift", Column::F32(lift))
+        .with("break_after", Column::I32(breaks))
+        .with(
+            "part",
+            Column::U32((0..rows as u32).map(|i| i % 3).collect()),
+        )
         .with(
             "id",
             Column::U32((0..rows as u32).map(|i| i * 7 + 1).collect()),
@@ -177,6 +185,12 @@ pub fn graphs() -> Vec<(&'static str, Graph)> {
             "attract to a box",
             after(
                 r#"{"name": "now", "operator": "attract", "inputs": ["fly"], "set": {"at": "tower.hit", "to": "box", "size": [40, 90, 10], "power": 0.5}}"#,
+            ),
+        ),
+        (
+            "shatter",
+            after(
+                r#"{"name": "now", "operator": "shatter", "inputs": ["fly"], "set": {"at": "tower.hit"}}"#,
             ),
         ),
         (

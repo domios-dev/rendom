@@ -101,7 +101,7 @@ fn points_on_pieces_lie_on_their_skin_and_never_under_another_piece() {
     let still = table.pieces(object()).unwrap();
     let shapes = (table.u32s("shape").unwrap(), &[wedge][..]);
     let how = Scatter { amount: Amount::Count(2_000), ..Scatter::default() };
-    let points = on_pieces(&still, shapes, &how).unwrap();
+    let points = on_pieces(&still, shapes, &[], &how).unwrap();
     // three blocks of 10 square metres less the faces that touch, twice each; the wedge
     let area = 30.0 - 2.0 * (1.0 + 2.0) + 2.0 + 2.0 + 2.0 * 2.0_f32.sqrt();
     spread_evenly("pieces", &points, area);
@@ -119,6 +119,45 @@ fn points_on_pieces_lie_on_their_skin_and_never_under_another_piece() {
         }
     }
     assert_eq!(under, 0);
+}
+
+/// A table over a floor: under the open sky nothing lies below it, and never anything in its legs.
+#[test]
+fn nothing_lies_in_another_thing_or_under_a_roof() {
+    let piece = |id: u32, place, size| {
+        let table = Table::default()
+            .with("id", Column::U32(vec![id]))
+            .with("rest_place", Column::Vec3(vec![place]))
+            .with("full_size", Column::Vec3(vec![size]));
+        table.pieces(object()).unwrap()[0]
+    };
+    let floor = [piece(0, [0.0, 0.0, -0.5], [6.0, 6.0, 1.0])];
+    let others = [
+        piece(1, [0.0, 0.0, 2.0], [2.0, 2.0, 0.2]),
+        piece(2, [0.0, 0.0, 1.0], [0.4, 0.4, 2.0]),
+    ];
+    let within = |p: &Vec3, half: f32| p[0].abs() < half && p[1].abs() < half;
+    for (open, area) in [(false, 36.0 - 0.16), (true, 36.0 - 4.0)] {
+        let how = Scatter {
+            amount: Amount::Dense(30.0),
+            up: 0.5,
+            open,
+            ..Scatter::default()
+        };
+        let points = on_pieces(&floor, (&[], &[]), &others, &how).unwrap();
+        let places = points.vec3s("rest_place").unwrap();
+        assert!(
+            (places.len() as f32 / (30.0 * area) - 1.0).abs() < 0.03,
+            "{} on {area}",
+            places.len()
+        );
+        assert!(
+            places
+                .iter()
+                .all(|p| p[2].abs() < 1e-5 && !within(p, 0.199))
+        );
+        assert_eq!(places.iter().any(|p| within(p, 0.99)), !open);
+    }
 }
 
 #[test]

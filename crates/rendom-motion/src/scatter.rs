@@ -14,7 +14,7 @@
 use crate::field::{Field, length};
 use rendom_core::math::{Turn, Vec3, add, cross, dot, normalize, rotate, rotate_back, scale, sub};
 use rendom_core::shape::{Body, Shape};
-use rendom_core::{Column, Error, Failure, PieceRest, Table, random};
+use rendom_core::{Column, Error, Failure, Knob, PieceRest, Table, random};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
@@ -59,6 +59,8 @@ pub struct Scatter {
     pub uneven: f32,
     /// Only where the surface looks up at least so much: -1 everywhere, 0 not on what hangs over, 1 only on flat tops.
     pub up: f32,
+    /// Only where nothing stands above, as snow and dust fall. For pieces alone; a field does not know what is above it.
+    pub open: bool,
     /// Another number is another chance.
     pub seed: u32,
 }
@@ -70,9 +72,60 @@ impl Default for Scatter {
             radius: 0.02,
             uneven: 0.0,
             up: -1.0,
+            open: false,
             seed: 1,
         }
     }
+}
+
+/// The knobs for things that lie on another thing, for a command. [`Scatter`] holds the values.
+pub fn knobs() -> Vec<Knob> {
+    vec![
+        Knob::number(
+            "dense",
+            "1/m2",
+            [0.001, 100_000.0],
+            20.0,
+            "how many lie on a square metre",
+        ),
+        Knob::number("grain", "m", [0.001, 20.0], 0.06, "how large one is"),
+        Knob::number(
+            "uneven",
+            "share",
+            [0.0, 1.0],
+            0.5,
+            "0 all of one size, 1 crumbs beside large ones",
+        ),
+        Knob::number(
+            "up",
+            "share",
+            [-1.0, 1.0],
+            0.5,
+            "where they lie: 1 only on flat tops, 0.5 also on slopes, 0 on walls, -1 also below",
+        ),
+        Knob::number(
+            "open",
+            "0 or 1",
+            [0.0, 1.0],
+            0.0,
+            "1: only under the open sky, as snow falls; 0: under roofs as well",
+        ),
+        Knob::number(
+            "sunk",
+            "share",
+            [0.0, 1.0],
+            0.2,
+            "how deep they sit: 0 they lie on it, 1 only their tops look out",
+        ),
+        Knob::number(
+            "seed",
+            "",
+            [0.0, 16_777_216.0],
+            1.0,
+            "another number is another chance",
+        )
+        .fine(),
+    ]
 }
 
 /// More points than this are a mistake.
@@ -336,10 +389,12 @@ fn across(way: Vec3) -> [Vec3; 2] {
 }
 
 /// Points on the pieces of a table, but not where another piece lies on them. `shapes` are those that the column `shape`
-/// counts, see `rendom_scene::Object::shapes`; both may be empty.
+/// counts, see `rendom_scene::Object::shapes`; both may be empty. `others` are the boxes of everything else that stands
+/// there: no point lies in one of them or, if it is to be [`Scatter::open`], under one.
 pub fn on_pieces(
     pieces: &[PieceRest],
     shapes: (&[u32], &[Shape]),
+    others: &[PieceRest],
     how: &Scatter,
 ) -> Result<Table, Error> {
     let bodies: Vec<Body> = shapes
@@ -378,7 +433,9 @@ pub fn on_pieces(
         Amount::Dense(dense) => sum * f64::from(dense),
     };
     checked(wanted.ceil() as usize, how)?;
-    let near = Near::new(pieces);
+    let all = [pieces, others].concat();
+    let near = Near::new(&all, false);
+    let over = how.open.then(|| Near::new(&all, true));
     let drawn = ((wanted * CHOICE as f64) as usize).max(20_000);
     let spots = shared(drawn, |i| {
         let own = random::of_element(how.seed ^ 0x9d1e_ce55, i as u32);
@@ -393,10 +450,14 @@ pub fn on_pieces(
         let place = add(a, add(scale(sub(b, a), u), scale(sub(c, a), v)));
         let out = normalize(cross(sub(b, a), sub(c, a)));
         let above = add(place, scale(out, 0.01));
-        let inside = |other: u32| {
-            other != row && holds(&pieces[other as usize], body(other as usize), above)
-        };
-        (!near.of(above).iter().any(|other| inside(*other))).then_some(Spot { place, out })
+        let inside =
+            |other: u32| other != row && holds(&all[other as usize], body(other as usize), above);
+        let covered = near.of(above).iter().any(|other| inside(*other));
+        let roofed = over.as_ref().is_some_and(|over| {
+            let mut above_it = over.of([place[0], place[1], 0.0]).iter();
+            above_it.any(|other| *other != row && stands_over(&all[*other as usize], above))
+        });
+        (!covered && !roofed).then_some(Spot { place, out })
     });
     let spots: Vec<Spot> = spots.into_iter().flatten().collect();
     let area = sum * spots.len() as f64 / drawn as f64;
@@ -479,6 +540,26 @@ fn holds(piece: &PieceRest, body: Option<&Body>, place: Vec3) -> bool {
     faces.all(|[x, y, z, d]| dot([*x, *y, *z], own) <= *d)
 }
 
+/// Does the way straight up from a place meet the box of a piece?
+fn stands_over(piece: &PieceRest, place: Vec3) -> bool {
+    let from = rotate_back(piece.rest_turn, sub(place, piece.rest_place));
+    let way = rotate_back(piece.rest_turn, [0.0, 0.0, 1.0]);
+    let (mut enter, mut leave) = (0.0_f32, f32::MAX);
+    for i in 0..3 {
+        let half = 0.5 * piece.full_size[i];
+        if way[i].abs() < 1e-6 {
+            if from[i].abs() > half {
+                return false;
+            }
+            continue;
+        }
+        let ends = [-half, half].map(|side| (side - from[i]) / way[i]);
+        enter = enter.max(ends[0].min(ends[1]));
+        leave = leave.min(ends[0].max(ends[1]));
+    }
+    enter < leave
+}
+
 /// Finds the pieces near a place.
 struct Near {
     cell: f32,
@@ -486,7 +567,8 @@ struct Near {
 }
 
 impl Near {
-    fn new(pieces: &[PieceRest]) -> Self {
+    /// `flat`: as seen from above, so that a place finds all pieces over and under it.
+    fn new(pieces: &[PieceRest], flat: bool) -> Self {
         let reach = |piece: &PieceRest| 0.5 * length(piece.full_size);
         let mut sizes: Vec<f32> = pieces.iter().map(reach).collect();
         sizes.sort_by(f32::total_cmp);
@@ -497,7 +579,11 @@ impl Near {
         let mut cells: HashMap<u64, Vec<u32>, Quick> = HashMap::default();
         for (row, piece) in pieces.iter().enumerate() {
             let reach = reach(piece);
-            let [low, high] = [-reach, reach].map(|far| cell_of(piece.rest_place.map(|x| x + far), cell));
+            let [low, high] = [-reach, reach].map(|far| {
+                let [x, y, z] = piece.rest_place;
+                let z = if flat { 0.0 } else { z + far };
+                cell_of([x + far, y + far, z], cell)
+            });
             for x in low[0]..=high[0] {
                 for y in low[1]..=high[1] {
                     for z in low[2]..=high[2] {

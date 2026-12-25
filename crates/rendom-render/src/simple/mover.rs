@@ -40,7 +40,7 @@ fn object(shaders: &mut Shaders, group: &Group, film: Film) -> Result<Object, Er
         let Some(file) = &film.scene.film.distance else {
             return Err(refused(
                 "operator.no_field",
-                "an operator has the shape \"film\", but the film has no distance field".into(),
+                "an operator has the shape \"film\", but the film has no distance field",
                 "name its file under \"film\": {\"distance\": \"field.slang\"}, or take ball, box or floor",
             ));
         };

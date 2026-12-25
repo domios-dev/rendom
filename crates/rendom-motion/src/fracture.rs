@@ -14,9 +14,11 @@
 
 use crate::copy::picked;
 use rendom_core::attribute::{Column, Table};
-use rendom_core::math::{Vec3, add, rotate, sub};
+use rendom_core::math::{Vec3, add, rotate, rotate_back, sub};
 use rendom_core::shape::{Body, MOST_FACES, Shape};
-use rendom_core::{Error, Failure, Name, ObjectId, PieceRest, random};
+use rendom_core::{Error, Failure, Knob, Name, ObjectId, PieceRest, random};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 /// How a piece is cut.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,8 +34,12 @@ pub enum Way {
 pub struct Fracture {
     /// How it is cut.
     pub way: Way,
-    /// About how large a part is, in metres.
+    /// About how large a part is, in metres; with a [`Blow`] so large where it strikes.
     pub grain: f32,
+    /// Where it is struck: parts grow outwards from there, and what is out of reach stays whole.
+    pub blow: Option<Blow>,
+    /// The whole pieces stay in the table, as part 0, for the operator [`crate::shatter`].
+    pub keeps_whole: bool,
     /// How much the parts differ in size: 0 little, 1 much.
     pub uneven: f32,
     /// Another number is another chance.
@@ -45,16 +51,152 @@ impl Default for Fracture {
         Self {
             way: Way::Bodies,
             grain: 0.3,
+            blow: None,
+            keeps_whole: false,
             uneven: 0.5,
             seed: 1,
         }
     }
 }
 
+const WAYS: &[Cow<str>] = &[Cow::Borrowed("bodies"), Cow::Borrowed("blocks")];
+
+/// The knobs of a break and of the blow that throws the parts, for a command. [`Fracture`] and [`Burst`] hold the values.
+pub fn knobs() -> Vec<Knob> {
+    let far = [-100_000.0, 100_000.0];
+    vec![
+        Knob::number(
+            "grain",
+            "m",
+            [0.005, 100.0],
+            0.15,
+            "about how large the parts are where the blow strikes",
+        ),
+        Knob::number(
+            "grows",
+            "",
+            [1.0, 20.0],
+            3.0,
+            "1: parts of one size; 3: at the reach of the blow they are three times as large",
+        ),
+        Knob::word(
+            "into",
+            WAYS,
+            "bodies",
+            "bodies: sharp stones that lean every way; blocks: smaller blocks with flat cuts",
+        ),
+        Knob::three(
+            "from",
+            "m",
+            far,
+            [0.0, -1.0, 0.0],
+            "where the blow strikes, from the middle of the thing",
+        ),
+        Knob::number(
+            "speed",
+            "m/s",
+            [0.0, 300.0],
+            6.0,
+            "how fast the nearest parts fly away from there",
+        ),
+        Knob::three(
+            "along",
+            "m/s",
+            [-300.0, 300.0],
+            [0.0; 3],
+            "a second speed that carries them all one way, such as that of a ball",
+        ),
+        Knob::number(
+            "reach",
+            "m",
+            [0.05, 10_000.0],
+            1.5,
+            "how far it is felt; stones more than twice as far away stay whole and where they are",
+        ),
+        Knob::number(
+            "tumble",
+            "rad/s",
+            [0.0, 100.0],
+            5.0,
+            "how fast the parts turn",
+        )
+        .fine(),
+        Knob::number(
+            "uneven",
+            "share",
+            [0.0, 1.0],
+            0.5,
+            "0 parts of one size, 1 crumbs beside large ones",
+        )
+        .fine(),
+        Knob::number(
+            "runs",
+            "m/s",
+            [0.1, 10_000.0],
+            40.0,
+            "how fast the break runs from the blow to the edge",
+        )
+        .fine(),
+        Knob::number(
+            "seed",
+            "",
+            [0.0, 16_777_216.0],
+            1.0,
+            "another number is another chance",
+        )
+        .fine(),
+    ]
+}
+
+/// Where a blow strikes, in the space of the table.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Blow {
+    /// The place; it may lie in front of the thing, and what follows is measured from where it meets it.
+    pub from: Vec3,
+    /// How far it is felt, in metres: twice as far away nothing breaks.
+    pub reach: f32,
+    /// So many times larger than at the blow the parts are at its reach; 1 is all alike.
+    pub grows: f32,
+}
+
+impl Blow {
+    /// How large parts are at a distance, against those at the blow.
+    fn growth(&self, far: f64) -> f64 {
+        1.0 + (f64::from(self.grows) - 1.0).max(0.0) * far / f64::from(self.reach)
+    }
+
+    /// The nearest place on the box of a piece, and how far it is.
+    fn nearest(&self, piece: &PieceRest) -> (Vec3, f32) {
+        let own = rotate_back(piece.rest_turn, sub(self.from, piece.rest_place));
+        let on: Vec3 = std::array::from_fn(|i| {
+            let half = 0.5 * piece.full_size[i];
+            own[i].clamp(-half, half)
+        });
+        let place = add(piece.rest_place, rotate(piece.rest_turn, on));
+        (place, crate::field::length(sub(own, on)))
+    }
+
+    /// The same blow where it meets the first of these pieces: from there on all is measured.
+    pub fn meets(self, pieces: &[PieceRest]) -> Self {
+        let all = pieces.iter().map(|piece| self.nearest(piece));
+        let first = all.min_by(|a, b| a.1.total_cmp(&b.1));
+        Self {
+            from: first.map_or(self.from, |(place, _)| place),
+            ..self
+        }
+    }
+
+    /// Does the blow break this piece?
+    pub fn strikes(&self, piece: &PieceRest) -> bool {
+        self.nearest(piece).1 <= 2.0 * self.reach
+    }
+}
+
 /// Pieces after the cut.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Broken {
-    /// The new table. Its columns `block`, the id of the piece a part comes from, and `part`, its number in it, are new.
+    /// The new table. Its columns `block`, the id of the piece a part comes from, and `part`, its number in it from 1 on,
+    /// are new. A whole piece is part 0.
     pub table: Table,
     /// What its column `shape` counts, from 1 on.
     pub shapes: Vec<Shape>,
@@ -268,11 +410,15 @@ pub fn fracture(
         ));
     }
     let blocks = table.pieces(object)?;
+    let how = &Fracture {
+        blow: how.blow.map(|blow| blow.meets(&blocks)),
+        ..*how
+    };
     let bodies: Vec<Body> = shapes.iter().map(Shape::body).collect::<Result<_, _>>()?;
     let of = table.u32s("shape");
     let one = |row: usize| -> Result<Option<Vec<Part>>, Error> {
         let block = &blocks[row];
-        if !which(block.id) {
+        if !which(block.id) || how.blow.is_some_and(|blow| !blow.strikes(block)) {
             return Ok(None);
         }
         let body = match of.map_or(0, |of| of[row]) {
@@ -289,15 +435,18 @@ pub fn fracture(
     };
     let cut = on_all_threads(blocks.len(), &one)?;
 
-    let rows: Vec<(usize, Option<usize>)> = cut
-        .iter()
-        .enumerate()
-        .flat_map(|(row, parts)| match parts {
-            None => vec![(row, None)],
-            Some(parts) => (0..parts.len()).map(|n| (row, Some(n))).collect(),
-        })
-        .collect();
-    let count = cut.iter().flatten().map(Vec::len).max().unwrap_or(1).max(1) as u64;
+    let mut rows: Vec<(usize, Option<usize>)> = Vec::new();
+    for (row, parts) in cut.iter().enumerate() {
+        if parts.is_none() || how.keeps_whole {
+            rows.push((row, None));
+        }
+        rows.extend((0..parts.as_ref().map_or(0, Vec::len)).map(|n| (row, Some(n))));
+    }
+    // whole pieces first, so that all that rest lie together; but nothing goes before the order of arrival
+    let arrive = table.i32s("arrive");
+    rows.sort_by_key(|(row, part)| (arrive.map_or(0, |arrive| arrive[*row]), part.is_some()));
+    // the whole piece is number 0
+    let count = cut.iter().flatten().map(Vec::len).max().unwrap_or(0) as u64 + 1;
     let highest = blocks.iter().map(|block| u64::from(block.id)).max();
     if highest.is_some_and(|id| (id + 1) * count > 1 << 32) {
         return Err(refused(
@@ -315,7 +464,7 @@ pub fn fracture(
     }
 
     let part = |(row, n): &(usize, Option<usize>)| -> Option<&Part> {
-        cut[*row].as_ref().map(|parts| &parts[n.unwrap_or(0)])
+        n.map(|n| &cut[*row].as_ref().expect("it is cut")[n])
     };
     // where the part lies beside the middle of its block, along the block's own axes
     let aside = |at: &(usize, Option<usize>)| part(at).map_or([0.0; 3], |part| part.middle);
@@ -367,12 +516,12 @@ pub fn fracture(
         made.columns.insert(name.clone(), column);
     }
     let id = |at: &(usize, Option<usize>)| {
-        (u64::from(blocks[at.0].id) * count + at.1.unwrap_or(0) as u64) as u32
+        (u64::from(blocks[at.0].id) * count + at.1.map_or(0, |n| n as u64 + 1)) as u32
     };
     let made = made
         .with("id", number(&id))
         .with("block", number(&|at| blocks[at.0].id))
-        .with("part", number(&|at| at.1.unwrap_or(0) as u32))
+        .with("part", number(&|at| at.1.map_or(0, |n| n as u32 + 1)))
         .with("full_size", vec3(&|at| part(at).map_or(blocks[at.0].full_size, |part| part.size)))
         // what the table left out hung on the block, so it is written down before it would hang on the part
         .with("seed", number(&|at| blocks[at.0].seed))
@@ -459,7 +608,19 @@ fn parts(block: &PieceRest, body: Option<&Body>, how: &Fracture) -> Result<Vec<P
             })?;
         }
     }
-    let grain = f64::from(how.grain);
+    // how large a part is at a place of the block, in its own space
+    let struck = how.blow.map(|blow| {
+        let from = rotate_back(block.rest_turn, sub(blow.from, block.rest_place));
+        (blow, wide(from))
+    });
+    let grain_at = |place: V| {
+        let growth = |(blow, from): (Blow, V)| blow.growth(length(minus(place, from)));
+        f64::from(how.grain) * struck.map_or(1.0, growth)
+    };
+    let grain = f64::from(how.grain)
+        * how
+            .blow
+            .map_or(1.0, |blow| blow.growth(blow.nearest(block).1.into()));
     let too_many = |count: f64| {
         Err(refused(
             "fracture.too_many",
@@ -496,32 +657,58 @@ fn parts(block: &PieceRest, body: Option<&Body>, how: &Fracture) -> Result<Vec<P
             Ok(boxes.into_iter().filter_map(one).collect())
         }
         Way::Bodies => {
-            let count = (whole.volume() / grain.powi(3)).round().max(1.0);
+            // every place asks for its share of a part, smaller parts for more
+            let tries = 512;
+            let asked: Vec<V> = std::iter::from_fn(|| Some(inside(&whole, &mut dice)))
+                .take(tries)
+                .collect();
+            let shares = asked.iter().map(|place| grain_at(*place).powi(-3));
+            let share = shares.sum::<f64>() / tries as f64;
+            let count = (whole.volume() * share).round().max(1.0);
             if count > MOST_PARTS as f64 {
                 return too_many(count);
             }
-            let places = strewn(&whole, count as usize, f64::from(how.uneven), &mut dice);
-            let mut order: Vec<(f64, usize)> = Vec::with_capacity(places.len());
-            let mut all = Vec::with_capacity(places.len());
-            for (i, place) in places.iter().enumerate() {
-                order.clear();
-                let others = places.iter().enumerate().filter(|(j, _)| *j != i);
-                order.extend(others.map(|(j, other)| (length(minus(*other, *place)), j)));
-                order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-                let mut part = Some(whole.clone());
-                for (away, j) in &order {
-                    let Some(now) = part.as_ref() else { break };
-                    let reach = now.corners().map(|p| length(minus(*p, *place)));
-                    if *away > 2.0 * reach.fold(0.0, f64::max) {
-                        break;
+            // A part too thin for a shape would leave a hole, so then the stone is cut anew.
+            for _ in 0..20 {
+                let places = strewn(
+                    &whole,
+                    count as usize,
+                    f64::from(how.uneven),
+                    grain,
+                    &grain_at,
+                    &mut dice,
+                );
+                let mut order: Vec<(f64, usize)> = Vec::with_capacity(places.len());
+                let mut all = Vec::with_capacity(places.len());
+                let mut holes = false;
+                for (i, place) in places.iter().enumerate() {
+                    order.clear();
+                    let others = places.iter().enumerate().filter(|(j, _)| *j != i);
+                    order.extend(others.map(|(j, other)| (length(minus(*other, *place)), j)));
+                    order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                    let mut part = Some(whole.clone());
+                    for (away, j) in &order {
+                        let Some(now) = part.as_ref() else { break };
+                        let reach = now.corners().map(|p| length(minus(*p, *place)));
+                        if *away > 2.0 * reach.fold(0.0, f64::max) {
+                            break;
+                        }
+                        part = now.cut(between(places[i], places[*j], i < *j), tiny);
                     }
-                    part = now.cut(between(places[i], places[*j], i < *j), tiny);
+                    match part.filter(worth) {
+                        Some(part) => few_faces(part, tiny, &mut all),
+                        None => holes = true,
+                    }
                 }
-                if let Some(part) = part.filter(worth) {
-                    few_faces(part, tiny, &mut all);
+                if !holes {
+                    return Ok(all);
                 }
             }
-            Ok(all)
+            Err(refused(
+                "fracture.thin",
+                format!("piece {} falls into parts too thin to draw", block.id),
+                "give a larger grain, or another seed",
+            ))
         }
     }
 }
@@ -587,34 +774,56 @@ fn halve(low: V, high: V, grain: f64, uneven: f64, dice: &mut Dice, all: &mut Ve
     halve(middle_low, high, grain, uneven, dice, all);
 }
 
-/// Places in a solid. The more even they are to be, the more tries each one has to lie far from all others.
-fn strewn(solid: &Solid, count: usize, uneven: f64, dice: &mut Dice) -> Vec<V> {
+/// A place in a solid, every one alike.
+fn inside(solid: &Solid, dice: &mut Dice) -> V {
     let [low, high] = solid.bounds();
+    let mut place = [0.0; 3];
+    for _ in 0..1000 {
+        place = std::array::from_fn(|i| low[i] + (high[i] - low[i]) * dice.unit());
+        if solid
+            .0
+            .iter()
+            .all(|((out, far), _)| dot(*out, place) < *far)
+        {
+            return place;
+        }
+    }
+    place
+}
+
+/// Places in a solid, more of them where the grain is small; `least` is the smallest there. The more even they are to be,
+/// the more tries each one has to lie far from all others, measured in grains.
+fn strewn(
+    solid: &Solid,
+    count: usize,
+    uneven: f64,
+    least: f64,
+    grain_at: &dyn Fn(V) -> f64,
+    dice: &mut Dice,
+) -> Vec<V> {
     let tries = 1 + ((1.0 - uneven) * 11.0).round() as usize;
     let mut places: Vec<V> = Vec::with_capacity(count);
-    let mut asked = 0;
-    while places.len() < count && asked < 1000 * count {
+    while places.len() < count {
         let mut best: Option<(f64, V)> = None;
         for _ in 0..tries {
-            asked += 1;
-            let place: V = std::array::from_fn(|i| low[i] + (high[i] - low[i]) * dice.unit());
-            let inside = solid.0.iter().all(|((out, far), _)| dot(*out, place) < *far);
-            if !inside {
-                continue;
+            // of large grains fewer are wanted: ask again, but not for ever
+            let mut place = inside(solid, dice);
+            for _ in 0..200 {
+                if dice.unit() <= (least / grain_at(place)).powi(3) {
+                    break;
+                }
+                place = inside(solid, dice);
             }
             let away = places.iter().map(|other| {
                 let to = minus(*other, place);
                 dot(to, to)
             });
-            let away = away.fold(f64::INFINITY, f64::min);
-            if away > 0.0 && best.is_none_or(|(before, _)| away > before) {
+            let away = away.fold(f64::INFINITY, f64::min) / grain_at(place).powi(2);
+            if best.is_none_or(|(before, _)| away > before) {
                 best = Some((away, place));
             }
         }
         places.extend(best.map(|(_, place)| place));
-    }
-    if places.is_empty() {
-        places.push(std::array::from_fn(|i| 0.5 * (low[i] + high[i])));
     }
     places
 }
@@ -651,7 +860,11 @@ pub struct Burst {
     pub seed: u32,
 }
 
-/// Fills the three columns from a blow. Every piece gets a speed of its own, up to a third more or less.
+/// Fills the three columns from a blow. Every piece gets a speed of its own, up to a third more or less. Pieces more than
+/// twice its reach away stay where they are.
+///
+/// Whole stones among the pieces (`part` 0, from [`Fracture::keeps_whole`]) do not fly. They get the column `break_after`,
+/// the moment the break reaches them, and so do all their parts.
 pub fn with_burst(table: Table, blow: &Burst) -> Result<Table, Error> {
     if let Some(error) = Error::all(table.check_pieces()) {
         return Err(error);
@@ -666,24 +879,49 @@ pub fn with_burst(table: Table, blow: &Burst) -> Result<Table, Error> {
     }
     let places = table.vec3s("rest_place").unwrap_or_default();
     let ids = table.u32s("id").unwrap_or_default();
+    let still = table.pieces(ObjectId::NONE)?;
+    let strike = Blow {
+        from: blow.from,
+        reach: blow.reach,
+        grows: 1.0,
+    };
+    let strike = strike.meets(&still);
+    let parts = table.u32s("part");
+    let of = table.u32s("block").unwrap_or(ids);
+    let whole = |row: usize| parts.is_some_and(|parts| parts[row] == 0);
     let (mut speeds, mut afters, mut tumbles) = (Vec::new(), Vec::new(), Vec::new());
-    for (place, id) in places.iter().zip(ids) {
+    for (row, (place, id)) in places.iter().zip(ids).enumerate() {
         let own = random::of_element(blow.seed ^ 0xb10b_57a1, *id);
         let unit = |n| 2.0 * random::unit(random::of_element(own, n)) - 1.0;
         let from = sub(*place, blow.from);
-        let far = crate::field::length(from);
+        let long = crate::field::length(from);
+        let far = crate::field::length(sub(*place, strike.from));
         let near = 1.0 / (1.0 + (far / blow.reach) * (far / blow.reach));
-        let out = from.map(|x| x / far.max(1e-3));
+        let out = from.map(|x| x / long.max(1e-3));
         let speed = blow.speed * near * (1.0 + unit(0) / 3.0);
         speeds.push(std::array::from_fn(|i| {
             out[i] * speed + blow.along[i] * near * (1.0 + unit(1) / 3.0) + unit(2 + i as u32) * 0.1 * speed
         }));
         let ticks = f64::from(far / blow.runs) * rendom_core::TICKS_PER_SECOND as f64;
-        afters.push(ticks.min(f64::from(i32::MAX)) as i32);
+        let stays = whole(row) || parts.is_none() && !strike.strikes(&still[row]);
+        afters.push(match stays {
+            true => i32::MAX,
+            false => ticks.min(f64::from(i32::MAX)) as i32,
+        });
         tumbles.push([unit(5), unit(6), unit(7)].map(|x| x * blow.tumble * near));
     }
+    // a stone breaks when the first of its parts sets out
+    let mut first: BTreeMap<u32, i32> = BTreeMap::new();
+    for (block, after) in of.iter().zip(&afters) {
+        let known = first.entry(*block).or_insert(i32::MAX);
+        *known = (*known).min(*after);
+    }
+    let breaks = parts.map(|_| of.iter().map(|block| first[block]).collect());
     let name = |name: &str| Name::new(name).expect("a valid name");
     let mut table = table;
+    if let Some(breaks) = breaks {
+        table.columns.insert(name("break_after"), Column::I32(breaks));
+    }
     table.columns.insert(name("fall_speed"), Column::Vec3(speeds));
     table.columns.insert(name("fall_after"), Column::I32(afters));
     table.columns.insert(name("tumble"), Column::Vec3(tumbles));

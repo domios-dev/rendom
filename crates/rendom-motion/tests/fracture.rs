@@ -5,8 +5,9 @@ mod common;
 use common::*;
 use rendom_core::math::{Vec3, add, rotate, rotate_back, sub};
 use rendom_core::shape::Shape;
-use rendom_core::{Column, PieceRest, Table};
-use rendom_motion::fracture::{Broken, Burst, Fracture, Way, fracture, with_burst};
+use rendom_core::{Column, PieceRest, Table, Tick};
+use rendom_motion::fracture::{Blow, Broken, Burst, Fracture, Way, fracture, with_burst};
+use rendom_motion::{Motion, pieces_at};
 
 fn blocks(rows: usize) -> Table {
     let mut dice = Dice(31);
@@ -43,6 +44,36 @@ fn broken(table: &Table, shapes: &[Shape], way: Way) -> Broken {
     fracture(table, shapes, object(), &how, &|_| true).unwrap()
 }
 
+/// The sum of the pyramids from the zero to each face, its corners taken in order. `Body::volume` is not asked: where two
+/// corners nearly touch it can be off by a tenth of a per cent.
+fn volume(body: &rendom_core::shape::Body) -> f64 {
+    let wide = |v: Vec3| v.map(f64::from);
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let mut sum = 0.0;
+    for [x, y, z, d] in &body.faces {
+        let out = wide([*x, *y, *z]);
+        let on = |p: &[f64; 3]| (dot(out, *p) - f64::from(*d)).abs() < 2e-5;
+        let mut ring: Vec<[f64; 3]> = body.corners.iter().map(|p| wide(*p)).filter(on).collect();
+        let middle = [0, 1, 2].map(|i| ring.iter().map(|p| p[i]).sum::<f64>() / ring.len() as f64);
+        let from = |p: &[f64; 3]| [0, 1, 2].map(|i| p[i] - middle[i]);
+        let first = from(&ring[0]);
+        let second = cross(out, first);
+        let turn = |p: &[f64; 3]| dot(from(p), second).atan2(dot(from(p), first));
+        ring.sort_by(|p, q| turn(p).total_cmp(&turn(q)));
+        for i in 0..ring.len() {
+            sum += dot(middle, cross(ring[i], ring[(i + 1) % ring.len()])) / 6.0;
+        }
+    }
+    sum
+}
+
 /// The faces of a part around its middle, as the card stretches them, and its volume.
 fn bodies(broken: &Broken) -> Vec<(Vec<[f32; 4]>, f64)> {
     let of = broken.table.u32s("shape").unwrap();
@@ -58,7 +89,7 @@ fn bodies(broken: &Broken) -> Vec<(Vec<[f32; 4]>, f64)> {
             let faces = body.faces.iter().map(|[x, y, z, d]| {
                 [x / stretch[0], y / stretch[1], z / stretch[2], *d]
             });
-            let volume = f64::from(body.volume) * stretch.iter().map(|x| f64::from(*x)).product::<f64>();
+            let volume = volume(&body) * stretch.iter().map(|x| f64::from(*x)).product::<f64>();
             (faces.collect(), volume)
         })
         .collect()
@@ -119,7 +150,7 @@ fn parts_fill_their_block_and_none_lies_in_another() {
             let off = (sum / whole - 1.0).abs();
             println!("{what} {way:?}: {} parts, volume off by {off:.1e}, {wrong} of {asked} places in none or two", parts.len());
             assert!(parts.len() > 200, "it breaks");
-            assert!(off < 1e-3 && wrong == 0, "{what} {way:?}");
+            assert!(off < 1e-6 && wrong == 0, "{what} {way:?}");
         }
     }
 }
@@ -162,7 +193,13 @@ fn the_same_values_give_the_same_table_and_whoever_is_not_asked_stays() {
             assert_eq!(own.len(), 1);
             let same = PieceRest { id: block.id, ..after[own[0]] };
             assert_eq!(same, *block);
-            assert_eq!(once.table.u32s("shape").unwrap()[own[0]], 0);
+            assert_eq!(
+                (
+                    once.table.u32s("shape").unwrap()[own[0]],
+                    once.table.u32s("part").unwrap()[own[0]]
+                ),
+                (0, 0)
+            );
         }
     }
 }
@@ -170,19 +207,133 @@ fn the_same_values_give_the_same_table_and_whoever_is_not_asked_stays() {
 #[test]
 fn a_blow_throws_the_near_ones_first_and_fastest() {
     let table = broken(&blocks(20), &[], Way::Bodies).table;
-    let blow = Burst { from: [0.0; 3], speed: 8.0, along: [0.0; 3], reach: 10.0, runs: 100.0, tumble: 5.0, seed: 1 };
+    let from = table.vec3s("rest_place").unwrap()[0];
+    let blow = Burst { from, speed: 8.0, along: [0.0; 3], reach: 2.0, runs: 100.0, tumble: 5.0, seed: 1 };
     let table = with_burst(table, &blow).unwrap();
     let far = |v: &Vec3| v.iter().map(|x| x * x).sum::<f32>().sqrt();
     let places = table.vec3s("rest_place").unwrap();
     let speeds = table.vec3s("fall_speed").unwrap();
     let after = table.i32s("fall_after").unwrap();
+    // what is left of the speed; each one's own chance makes at most 2.9 times of it, so beyond that the near one is faster
+    let near = |far: f32| 1.0 / (1.0 + (far / blow.reach).powi(2));
+    let mut faster = 0;
     for i in 0..places.len() {
         for j in 0..places.len() {
-            let (a, b) = (far(&places[i]), far(&places[j]));
+            let [a, b] = [i, j].map(|n| far(&sub(places[n], blow.from)));
             assert!(a > b || after[i] <= after[j]);
-            assert!(a * 3.0 > b || far(&speeds[i]) > far(&speeds[j]));
+            if near(a) > 3.0 * near(b) {
+                assert!(far(&speeds[i]) > far(&speeds[j]), "{a} {b}");
+                faster += 1;
+            }
         }
     }
+    assert!(faster > 100, "{faster}");
+}
+
+/// The wall of the task: 25 stones and a blow in the middle.
+#[test]
+fn a_stone_is_one_piece_until_it_is_struck_and_then_its_parts() {
+    let table = Table::default()
+        .with("id", Column::U32((0..25).collect()))
+        .with(
+            "rest_place",
+            Column::Vec3(
+                (0..25)
+                    .map(|i| [(i % 5) as f32 - 2.0, 0.0, (i / 5) as f32 - 2.0])
+                    .collect(),
+            ),
+        )
+        .with("full_size", Column::Vec3(vec![[1.0, 0.5, 1.0]; 25]));
+    let blow = Blow {
+        from: [0.0, -0.5, 0.0],
+        reach: 0.7,
+        grows: 4.0,
+    };
+    let how = Fracture {
+        grain: 0.12,
+        blow: Some(blow),
+        keeps_whole: true,
+        ..Fracture::default()
+    };
+    let broken = fracture(&table, &[], object(), &how, &|_| true)
+        .unwrap()
+        .table;
+    let burst = Burst {
+        from: blow.from,
+        speed: 5.0,
+        along: [0.0; 3],
+        reach: blow.reach,
+        runs: 5.0,
+        tumble: 3.0,
+        seed: 1,
+    };
+    let broken = with_burst(broken, &burst).unwrap();
+    let graph = graph(
+        r#"[{"name": "a", "operator": "shatter", "set": {"at": 1}}, {"name": "b", "operator": "fall", "inputs": ["a"], "set": {"at": 1, "floor": -9}}]"#,
+    );
+    let (of, parts) = (broken.u32s("block").unwrap(), broken.u32s("part").unwrap());
+    let strikes = strikes();
+    let motion = Motion::new(&broken, &graph, &strikes).unwrap();
+    let mut struck_before = 0;
+    for tick in (47_000..70_000).step_by(500) {
+        let now = pieces_at(&broken, object(), &graph, &strikes, Tick(tick)).unwrap();
+        let mut struck = 0;
+        for block in 0..25 {
+            let there = |whole: bool| {
+                (0..of.len())
+                    .filter(|i| of[*i] == block && (parts[*i] == 0) == whole)
+                    .filter(|i| now[*i].size[0] > 0.0)
+                    .count()
+            };
+            let all = of
+                .iter()
+                .zip(parts)
+                .filter(|(b, p)| **b == block && **p != 0)
+                .count();
+            // one or the other, and never something in between
+            assert!(
+                (there(true), there(false)) == (1, 0) || (there(true), there(false)) == (0, all),
+                "{tick} {block}"
+            );
+            struck += usize::from(there(true) == 0);
+        }
+        assert!(struck >= struck_before);
+        struck_before = struck;
+        if tick < 48_000 {
+            assert_eq!(
+                (struck, motion.landed(Tick(tick), Tick(tick))),
+                (0, 25),
+                "all whole stones rest, at the top of the table"
+            );
+            assert!(now[..25].iter().all(|now| now.at_rest == 1));
+        }
+    }
+    assert!((5..25).contains(&struck_before), "{struck_before}");
+    // small at the blow, large at its edge
+    let size = |i: &usize| {
+        broken.vec3s("full_size").unwrap()[*i]
+            .iter()
+            .product::<f32>()
+    };
+    let mut rows: Vec<usize> = (0..of.len()).filter(|i| parts[*i] != 0).collect();
+    let far = |i: &usize| {
+        sub(broken.vec3s("rest_place").unwrap()[*i], blow.from)
+            .iter()
+            .map(|x| x * x)
+            .sum::<f32>()
+    };
+    rows.sort_by(|a, b| far(a).total_cmp(&far(b)));
+    let mean = |rows: &[usize]| rows.iter().map(size).sum::<f32>() / rows.len() as f32;
+    let (near, last) = (
+        mean(&rows[..rows.len() / 4]),
+        mean(&rows[rows.len() * 3 / 4..]),
+    );
+    println!(
+        "{} parts of {struck_before} stones; far ones are {:.1} times as large as near ones",
+        rows.len(),
+        last / near
+    );
+    assert!(last > 4.0 * near);
 }
 
 #[test]

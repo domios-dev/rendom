@@ -18,6 +18,7 @@ pub mod motions;
 pub mod noise;
 pub mod operator;
 pub mod scatter;
+pub mod shatter;
 
 pub use copy::copy_to_points;
 pub use evaluate::{Motion, landed_rows, pieces_at, points_at};
