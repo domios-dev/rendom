@@ -110,7 +110,7 @@ const FRAME_ARGS: &[Arg] = &[
         required: false,
         unit: "path",
         default: "scene.json in this folder",
-        about: "Scene JSON file (schema rendom.scene/1).",
+        about: "Scene JSON file (schema rendom.scene/1). Several --scene: each is drawn at every --at, on one start of the card.",
     },
     Arg {
         name: "--at",
@@ -118,7 +118,7 @@ const FRAME_ARGS: &[Arg] = &[
         required: true,
         unit: "frame (20f), seconds (1.5), or strike (box.hit+0.2)",
         default: "none (required)",
-        about: "Moment to draw. Times resolve to the first frame at or after them.",
+        about: "Moment to draw. Times resolve to the first frame at or after them. Several from one start: --at 1.2 --at 4.8, or --at 1.2,4.8.",
     },
     Arg {
         name: "--time",
@@ -150,7 +150,7 @@ const FRAME_ARGS: &[Arg] = &[
         required: false,
         unit: "path (.png)",
         default: "out/f_NNNNN.png",
-        about: "Output image path; missing parent folders are created automatically. Extension must match the quality format.",
+        about: "Output image path; missing parent folders are created automatically. Extension must match the quality format. {frame} becomes the number of the frame, {scene} the name of the scene file; put quotes around it. Several scenes write out/SCENE_NNNNN.png by themselves.",
     },
     Arg {
         name: "--linear",
@@ -158,7 +158,7 @@ const FRAME_ARGS: &[Arg] = &[
         required: false,
         unit: "path (.exr)",
         default: "none (off)",
-        about: "Also write linear light before tone curve and grain as a half-float OpenEXR file.",
+        about: "Also write linear light before tone curve and grain as a half-float OpenEXR file. Takes {frame} and {scene} like --out.",
     },
     Arg {
         name: "--json",
@@ -189,7 +189,7 @@ const FRAME_ERRORS: &[ErrorDoc] = &[
     ErrorDoc {
         code: "cli.usage",
         failure: Failure::Usage,
-        when: "Missing --scene or --at, unknown or duplicate flag, or wrong --out extension.",
+        when: "Missing --at, unknown or duplicate flag, wrong --out extension, one moment twice, or two pictures that would write one file.",
     },
     ErrorDoc {
         code: "cli.no_file",
@@ -415,8 +415,8 @@ const CORE_COMMANDS: &[Command] = &[
     Command {
         path: &["frame"],
         topic: "looking",
-        summary: "Render one checked PNG frame from a scene file.",
-        usage: "rendom frame [--scene FILE] --at 20f|1.5|box.hit+0.2 [--time FILE] [--quality NAME] [--samples N] [--out FILE] [--linear FILE]",
+        summary: "Render checked PNG frames, several from one start.",
+        usage: "rendom frame [--scene FILE]... --at 20f|1.5|box.hit+0.2[,...] [--time FILE] [--quality NAME] [--samples N] [--out FILE] [--linear FILE]",
         args: FRAME_ARGS,
         example: Example {
             command: "rendom frame --scene scene.json --at 0f --out out/still.png",
@@ -424,7 +424,7 @@ const CORE_COMMANDS: &[Command] = &[
             expect: "JSON envelope with ok=true, data.file, data.frame=0, data.size=[540,960], data.passes, and data.check.verdict=\"pass\".",
         },
         errors: FRAME_ERRORS,
-        next: "Inspect the rendered image at data.file, or render another moment with --at.",
+        next: "Inspect the rendered image at data.file, or render other moments with --at; several are listed in data.frames, each like a single answer.",
         needs_gpu: true,
         run: Action::Json(run_frame),
     },
