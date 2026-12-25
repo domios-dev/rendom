@@ -135,3 +135,98 @@ fn the_other_qualities_are_written_as_before() {
         assert_eq!(serde_json::from_value::<Quality>(text).unwrap(), own);
     }
 }
+
+/// Linear colours of the pixels that show an object.
+fn colours(drawn: &Drawn, object: u32) -> Vec<[f32; 3]> {
+    let all = drawn.frame.color().unwrap().image().pixels().as_f32().unwrap();
+    let own = objects(drawn).into_iter().zip(all.chunks(3)).filter(|(id, _)| *id == object);
+    own.map(|(_, colour)| [colour[0], colour[1], colour[2]]).collect()
+}
+
+fn number(film: &common::film::Film, name: &str) -> u32 {
+    read(film).0.objects.iter().find(|object| object.name.as_str() == name).unwrap().id().0
+}
+
+/// The test film without its points, which add their light.
+fn bare() -> common::film::Film {
+    let mut film = common::film::with_shaders();
+    film.scene["objects"].as_array_mut().unwrap().retain(|object| object["name"] != "motes");
+    film
+}
+
+/// A look with bands shows these colours and no others, a wall throws its shadow, and no shader of a look is compiled.
+#[test]
+fn raw_shows_the_bands_of_the_film_and_the_shadow_of_the_key() {
+    const BANDS: [[f32; 4]; 3] = [[0.02, 0.03, 0.2, 0.0], [0.1, 0.5, 0.1, 0.3], [0.9, 0.6, 0.2, 0.7]];
+    let mut film = bare();
+    film.scene["looks"]["checks"]["values"]["bands"] = serde_json::json!(BANDS);
+    let folder = film.folder();
+    let quality = Quality { samples: 1, ..quality("raw") };
+    // how many pixels of the box show each band; a line at an edge makes it darker, up to a third
+    let count = |film: &common::film::Film| {
+        let (drawn, compiled, _) = draw(film, folder.path(), &quality, 1);
+        assert!(!compiled.iter().any(|name| name.contains("checks") || name.contains("/look/")), "{compiled:?}");
+        let mut count = [0; 3];
+        for colour in colours(&drawn, number(film, "box")) {
+            let is = |band: &[f32; 4]| {
+                let share = colour[0] / band[0];
+                (0.6..1.001).contains(&share) && (1..3).all(|i| (colour[i] - share * band[i]).abs() < 1e-4)
+            };
+            count[BANDS.iter().position(is).unwrap_or_else(|| panic!("{colour:?} is no band"))] += 1;
+        }
+        count
+    };
+    let free = count(&film);
+    assert!(free[1] + free[2] > 100, "the box is lit: {free:?}");
+    // a roof over the box, out of the picture
+    let roof = serde_json::json!({"name": "roof", "class": "free", "size": [30, 30, 0.1], "at": [0, 0, 6], "look": "stone"});
+    film.scene["objects"].as_array_mut().unwrap().push(roof);
+    let dark = count(&film);
+    assert!(dark[1] + dark[2] == 0 && dark[0] > 100, "in the shadow {dark:?}, without it {free:?}");
+}
+
+/// The march of the camera's rays answers for the shadow, too.
+#[test]
+fn a_distance_function_throws_a_shadow_in_raw() {
+    let mut film = bare();
+    let ball = film.scene["objects"].as_array_mut().unwrap().iter_mut().find(|object| object["name"] == "ball").unwrap();
+    // room for a roof of the same function
+    ball["size"] = serde_json::json!([30, 30, 14]);
+    let field = |roof: f32| format!(
+        "import film;\nimport names;\nFieldPoint film_distance(float3 place, FilmMoment moment)\n{{\n    float3 own = place - float3(-1.4, -0.8, 0.4);\n    \
+         return {{ min(length(own) - 0.3, abs(place.z - {roof:.1}) - 0.1), OBJECT_BALL, own }};\n}}\n"
+    );
+    let light = |film: &common::film::Film| {
+        let folder = film.folder();
+        let (drawn, ..) = draw(film, folder.path(), &quality("raw"), 1);
+        let all = colours(&drawn, number(film, "box"));
+        all.iter().flatten().sum::<f32>() / all.len() as f32
+    };
+    film.files.insert("field.slang".into(), field(6.0));
+    let under = light(&film);
+    film.files.insert("field.slang".into(), field(60.0));
+    let free = light(&film);
+    assert!(under < 0.7 * free, "{under} under the roof, {free} without it");
+}
+
+/// The shader of a look reads the same bands, by the light it wants.
+#[test]
+fn a_surface_of_the_film_reads_its_bands() {
+    let mut film = bare();
+    film.scene["looks"]["checks"]["values"]["bands"] = serde_json::json!([[0.0, 0.0, 9.0], [0.0, 9.0, 0.0, 0.5]]);
+    let blue_and_green = |light: f32| {
+        let mut film = film.clone();
+        let surface = format!(
+            "import film;\nimport hit;\nimport names;\nSurface film_surface(Hit hit, float pixel, FilmMoment moment)\n{{\n    \
+             Surface s = plainSurface(float3(0.0), 1.0, hit.normal);\n    s.glow = filmBand({light:.1});\n    return s;\n}}\n"
+        );
+        film.files.insert("checks.slang".into(), surface);
+        let (drawn, ..) = draw(&film, film.folder().path(), &quality("draft"), 1);
+        let all = colours(&drawn, number(&film, "box"));
+        [2, 1].map(|i| all.iter().map(|colour| colour[i]).sum::<f32>())
+    };
+    let [blue, green] = blue_and_green(0.4);
+    assert!(blue > 10.0 * green, "{blue} {green}");
+    let [blue, green] = blue_and_green(0.6);
+    assert!(green > 10.0 * blue, "{blue} {green}");
+}

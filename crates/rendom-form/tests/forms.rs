@@ -28,6 +28,8 @@ fn a_turned_box_is_a_box() {
     // within the tenth of a cell that was allowed
     assert!(baked.error.largest < 5e-3 && baked.error.missed < 5e-3, "{:?}", baked.error);
     assert!(mesh.corners.len() < 200, "{}", mesh.corners.len());
+    // a corner beside an edge has the normal of its side, not one between two
+    assert!(baked.error.turned < 1.0 && baked.error.bent < 0.005, "{:?}", baked.error);
     // the normals are those of the faces, but for slivers along an edge
     let (mut all, mut wrong) = (0.0, 0.0);
     for corners in &mesh.corners {

@@ -162,6 +162,19 @@ pub(crate) fn place(kind: &str, aimed: &Aimed, block: &mut Block) {
     }
 }
 
+/// The way to the key light at one moment. `None`: the film has none, or it is off.
+pub fn key_way(scene: &Scene, state: &FrameState) -> Result<Option<Vec3>, Error> {
+    let Some((name, look)) = scene.looks.iter().find(|look| look.1.kind.as_str() == "light.key") else {
+        return Ok(None);
+    };
+    let mut block = crate::kinds::block(name, look, &state.values)?;
+    if let Some(aimed) = aimed(scene, state)?.get(name) {
+        place("light.key", aimed, &mut block);
+    }
+    let key = block.own.key;
+    Ok((key.strength > 0.0).then(|| normalize(key.direction)))
+}
+
 /// Names that are not there, and kinds that name nothing.
 pub(crate) fn check(scene: &Scene, name: &Name, look: &Look) -> Vec<Error> {
     let mut errors = Vec::new();

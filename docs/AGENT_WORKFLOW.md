@@ -271,7 +271,7 @@ All commands follow the old `drop` CLI (`docs/references.md`, entry 15): `noun v
 
 **Whole film**
 
-`rendom render clay|draft|look|final [--range A..B]` draws the missing frames only. `rendom film check` reads the frames that exist: exposure, share of black, burnt out share, still stretches (start, end), jumps in brightness, missing or broken frames. The limits are open until the tower proof has given real frames.
+`rendom render clay|raw|draft|look|final [--range A..B]` draws the missing frames only. `rendom film check` reads the frames that exist: exposure, share of black, burnt out share, still stretches (start, end), jumps in brightness, missing or broken frames. The limits are open until the tower proof has given real frames.
 
 ```json
 {"ok": false, "command": "film check", "error": {"code": "check.brightness_jump", "message": "brightness jumps by 0.31 at frame 104, no strike or cut there", "next": "look at frames 103 to 105; if wanted: rendom clock set light.off --at 104f"}}
@@ -348,7 +348,7 @@ A cut that changes times is first made in `clock.json`, then drawn again. Times 
 
 ## 10. Draft and final
 
-**While a scene is built: `--quality clay`.** Forms, flat colours, one light, lines at the edges, points as dots; no materials, fog, shadows, lens or motion blur. It compiles nothing of the film but its distance function and its operators, bakes nothing, and takes an outdated bake as it is, with one line that says so. What clay shows is where things are, not how they look; that begins with the draft.
+**While a scene is built: `--quality clay`.** Forms, flat colours, one light, lines at the edges, points as dots; no materials, fog, shadows, lens or motion blur. It compiles nothing of the film but its distance function and its operators, bakes nothing, and takes an outdated bake as it is, with one line that says so. What clay shows is where things are, not how they look; that begins with the draft. `raw` stands between them: clay with the colours a look names in `bands`, from shadow to light, and the shadow of the key light. A look without bands gets three steps of its own colour. It compiles no surface of the film either.
 
 `--quality draft|look|final` is an option of the command and is **not** in the scene file. Only this may differ:
 

@@ -1815,7 +1815,7 @@ fn list_errors() -> (String, Value, Vec<String>) {
     }
 
     let mut text = format!(
-        "ERROR CODES ({}) BY COMMAND; full: `rendom guide list errors <command or code>`\n\n",
+        "ERROR CODES ({}); full: `rendom guide list errors <command or code>`\n\n",
         by_code.len()
     );
     // Commands that end in the same ways share a line, and codes of one family their first word.

@@ -1,8 +1,10 @@
 //! Fewer triangles, and a normal for each side of an edge.
 
-use crate::contour::{Surface, slopes};
+use crate::contour::{Surface, normals};
+use crate::measure::Near;
 use crate::Form;
 use meshopt::{SimplifyOptions, VertexDataAdapter};
+use rayon::prelude::*;
 use rendom_core::Error;
 use rendom_core::math::{Vec3, add, cross, dot, scale, sub};
 use std::collections::HashMap;
@@ -50,12 +52,56 @@ impl Mesh {
     }
 }
 
-/// Takes corners away while the surface moves by no more than `keep` metres, and while a normal turns by no more than some
-/// six degrees: on a large triangle a normal that is a little wrong is seen sooner than a place that is.
-pub(crate) fn fewer(mesh: &Mesh, keep: f32) -> Mesh {
+/// Takes corners away while the surface moves by no more than `keep` metres, and while no normal turns by more than `turn`
+/// degrees: on a large triangle a normal that is a little wrong is seen sooner than a place that is, most of all by a look
+/// that paints light in bands. What the simplifier says of normals is a mean, so each triangle that was there before is
+/// looked up on the new ones, and where its normal is not found its corners stay and all is done again.
+pub(crate) fn fewer(mesh: &Mesh, keep: f32, turn: f32, cell: f32) -> Mesh {
     if keep <= 0.0 {
         return mesh.clone();
     }
+    let mut stay = vec![false; mesh.places.len()];
+    let least = turn.to_radians().cos();
+    // all corners at one place stay together
+    let mut same: HashMap<[u32; 3], Vec<u32>> = HashMap::new();
+    for (i, place) in mesh.places.iter().enumerate() {
+        same.entry(place.map(f32::to_bits)).or_default().push(i as u32);
+    }
+    for _ in 0..ROUNDS {
+        let less = once(mesh, keep, &stay);
+        let near = Near::new(&less, 2.0 * cell);
+        let turned: Vec<&[u32; 3]> = mesh
+            .corners
+            .par_iter()
+            .filter(|corners| {
+                let [a, b, c] = corners.map(|i| mesh.places[i as usize]);
+                let flat = cross(sub(b, a), sub(c, a));
+                // a sliver has no side of its own
+                if dot(flat, flat).sqrt() < 0.05 * cell * cell || corners.iter().all(|i| stay[*i as usize]) {
+                    return false;
+                }
+                let normal = unit(corners.iter().fold([0.0; 3], |sum, i| add(sum, mesh.normals[*i as usize])));
+                let middle = scale(add(a, add(b, c)), 1.0 / 3.0);
+                near.likeness(middle, normal, 2.0 * keep) < least
+            })
+            .collect();
+        let mut more = false;
+        for i in turned.iter().copied().flatten() {
+            for i in &same[&mesh.places[*i as usize].map(f32::to_bits)] {
+                more |= !std::mem::replace(&mut stay[*i as usize], true);
+            }
+        }
+        if !more {
+            return less;
+        }
+    }
+    once(mesh, keep, &stay)
+}
+
+/// Times the saving is done again.
+const ROUNDS: usize = 6;
+
+fn once(mesh: &Mesh, keep: f32, stay: &[bool]) -> Mesh {
     let indices: Vec<u32> = mesh.corners.as_flattened().to_vec();
     let places = VertexDataAdapter::new(bytemuck::cast_slice(&mesh.places), 12, 0).expect("three floats for each corner");
     // a normal may be six degrees off, a colour a twentieth of the brightest one
@@ -74,7 +120,7 @@ pub(crate) fn fewer(mesh: &Mesh, keep: f32) -> Mesh {
         &values,
         &weights,
         4 * weights.len(),
-        &vec![false; mesh.places.len()],
+        stay,
         0,
         keep,
         SimplifyOptions::ErrorAbsolute | SimplifyOptions::Permissive,
@@ -147,11 +193,17 @@ pub(crate) fn with_normals(form: &mut dyn Form, surface: &Surface, cell: f32) ->
         for at in [a, b, c] {
             let way = sub(middle, at);
             let long = dot(way, way).sqrt();
-            into.push(add(at, scale(way, (0.2 * cell / long.max(1e-9)).min(0.5))));
+            into.push(add(at, scale(way, (0.35 * cell / long.max(1e-9)).min(0.6))));
         }
     }
-    let of_corners = slopes(form, &into, 0.02 * cell)?;
-    let of_places = slopes(form, &surface.places, 0.02 * cell)?;
+    let flat: Vec<Vec3> = faces.iter().flat_map(|flat| [*flat; 3]).collect();
+    let of_corners = normals(form, &into, &flat, cell)?;
+    let mut flat = vec![[0.0; 3]; surface.places.len()];
+    for ((corners, face), area) in surface.corners.iter().zip(&faces).zip(&areas) {
+        corners.iter().for_each(|i| flat[*i as usize] = add(flat[*i as usize], scale(*face, *area)));
+    }
+    flat.iter_mut().for_each(|flat| *flat = unit(*flat));
+    let of_places = normals(form, &surface.places, &flat, cell)?;
     let mut around: Vec<Vec<(u32, u8)>> = vec![Vec::new(); surface.places.len()];
     for (i, corners) in surface.corners.iter().enumerate() {
         for (k, corner) in corners.iter().enumerate() {
@@ -173,18 +225,29 @@ pub(crate) fn with_normals(form: &mut dyn Form, surface: &Surface, cell: f32) ->
         let mut sides: Vec<Vec3> = Vec::new();
         let mut weights: Vec<f32> = Vec::new();
         let mut of = Vec::new();
-        for (normal, (face, _)) in normals.iter().zip(own) {
+        // the large ones first: they have asked farthest from the edges
+        let mut seeds: Vec<Vec3> = Vec::new();
+        let area = |n: &usize| areas[own[*n].0 as usize];
+        let mut order: Vec<usize> = (0..own.len()).collect();
+        order.sort_by(|a, b| area(b).total_cmp(&area(a)));
+        of.resize(own.len(), 0);
+        for n in order {
+            let normal = normals[n];
             // 25 degrees
-            let near = sides.iter().position(|side| dot(unit(*side), *normal) > 0.906);
+            let near = seeds.iter().position(|seed| dot(*seed, normal) > 0.906);
             let side = near.unwrap_or_else(|| {
+                seeds.push(normal);
                 sides.push([0.0; 3]);
                 weights.push(0.0);
                 sides.len() - 1
             });
-            let weight = areas[*face as usize].min(cell * cell) + 1e-4 * cell * cell;
-            sides[side] = add(sides[side], scale(*normal, weight));
+            let weight = area(&n).min(cell * cell) + 1e-4 * cell * cell;
+            // what is more than 8 degrees off belongs to it, but does not turn it
+            if dot(seeds[side], normal) > 0.99 {
+                sides[side] = add(sides[side], scale(normal, weight));
+            }
             weights[side] += weight;
-            of.push(side);
+            of[n] = side;
         }
         // a side that only slivers have seen joins the one it is most alike
         let most = weights.iter().copied().fold(0.0, f32::max);
@@ -200,9 +263,13 @@ pub(crate) fn with_normals(form: &mut dyn Form, surface: &Surface, cell: f32) ->
         of.iter_mut().for_each(|side| *side = used.iter().position(|own| *own == to[*side]).unwrap_or(0));
         let mut sides: Vec<Vec3> = used.iter().map(|side| sides[*side]).collect();
         if sides.len() == 1 && !surface.cut[at] {
-            let own = unit(of_places[at]);
-            if dot(own, unit(sides[0])) > 0.8 {
-                sides[0] = own;
+            let there = unit(of_places[at]);
+            // It counts on a bend, where the triangles around look different ways. Where they all look one way and the corner
+            // another, an edge is near.
+            let bend = normals.iter().zip(own).filter(|(_, (face, _))| areas[*face as usize] > 0.05 * cell * cell);
+            let bend = bend.map(|(normal, _)| dot(*normal, unit(sides[0]))).fold(1.0, f32::min);
+            if dot(there, unit(sides[0])) > bend.max(0.8) - 1e-3 {
+                sides[0] = there;
             }
         }
         let first = mesh.places.len() as u32;
