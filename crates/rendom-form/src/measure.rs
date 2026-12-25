@@ -1,6 +1,6 @@
 //! How far the triangles lie from the function, in both directions.
 
-use crate::contour::{Surface, onto};
+use crate::contour::{Surface, onto, slopes};
 use crate::{Form, Mesh};
 use rayon::prelude::*;
 use rendom_core::Error;
@@ -78,11 +78,17 @@ pub(crate) fn measure(form: &mut dyn Form, mesh: &Mesh, surface: &Surface, cell:
     let mut from: Vec<Vec3> = from.collect();
     onto(form, &mut from, cell, 8.0 * cell, 6)?;
     let said = form.ask(&from)?;
+    // where two parts of a thing touch inside it the distance is 0 as well, but there is no air on either side
+    let ways = slopes(form, &from, 0.02 * cell)?;
+    let step = |way: &Vec3, far: f32| scale(*way, far * cell / dot(*way, *way).sqrt().max(1e-6));
+    let around: Vec<Vec3> = from.iter().zip(&ways).flat_map(|(place, way)| [add(*place, step(way, 0.1)), sub(*place, step(way, 0.1))]).collect();
+    let around = form.ask(&around)?;
     let from: Vec<Vec3> = from
         .iter()
         .zip(&said)
-        .filter(|(_, said)| said.ours && said.distance.abs() < 0.02 * cell)
-        .map(|(place, _)| *place)
+        .zip(around.chunks(2))
+        .filter(|((_, said), around)| said.ours && said.distance.abs() < 0.02 * cell && around.iter().any(|said| said.distance > 0.0))
+        .map(|((place, _), _)| *place)
         .collect();
     let near = Near::new(mesh, 4.0 * cell);
     let away: Vec<f32> = from.par_iter().map(|place| near.distance(*place)).collect();

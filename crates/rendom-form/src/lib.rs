@@ -92,6 +92,9 @@ pub struct Baked {
     pub asked: u64,
 }
 
+/// Gives colours to places on the surface, each with its normal.
+pub type Painter<'a> = &'a mut dyn FnMut(&[(Vec3, Vec3)]) -> Result<Vec<Vec3>, Error>;
+
 /// Counts, and holds the thing inside its box.
 struct Boxed<'a> {
     form: &'a mut dyn Form,
@@ -120,10 +123,26 @@ impl Form for Boxed<'_> {
 
 /// Bakes what lies in the box `space`, lowest and highest corner. `tell` hears of each step.
 pub fn bake(form: &mut dyn Form, space: [Vec3; 2], options: &Options, tell: &mut dyn FnMut(&str)) -> Result<Baked, Error> {
+    bake_painted(form, None, space, options, tell)
+}
+
+/// The same with a colour for each corner. Where colours meet, triangles stay as small as the border between them needs, but
+/// no smaller than a cell.
+pub fn bake_painted(
+    form: &mut dyn Form,
+    painter: Option<Painter>,
+    space: [Vec3; 2],
+    options: &Options,
+    tell: &mut dyn FnMut(&str),
+) -> Result<Baked, Error> {
     let mut form = Boxed { form, space, asked: 0 };
     let surface = contour::contour(&mut form, space, options.cell, tell)?;
     let before = surface.corners.len();
-    let full = mesh::with_normals(&mut form, &surface, options.cell)?;
+    let mut full = mesh::with_normals(&mut form, &surface, options.cell)?;
+    if let Some(painter) = painter {
+        let places: Vec<(Vec3, Vec3)> = full.places.iter().copied().zip(full.normals.iter().copied()).collect();
+        full.colours = painter(&places)?;
+    }
     let mesh = mesh::fewer(&full, options.keep);
     tell(&format!("{before} triangles, {} after flat places were joined", mesh.corners.len()));
     let error = measure::measure(&mut form, &mesh, &surface, options.cell)?;
