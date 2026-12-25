@@ -22,7 +22,7 @@ rendom guide list qualities --json
 2. **Dry-run a sequence:** `rendom render draft --scene scene.json --range 0f..24f --out out/draft --dry-run` checks scene and times, and names the frames that are up to date, out of date and missing. It needs no card and writes nothing.
 3. **Render or resume:** `rendom render draft --scene scene.json --out out/draft [--mode gentle] [--order coarse]`
    - Use `--mode gentle` when sharing the GPU with interactive work; `--order coarse` renders spread-out frames first.
-   - **Resume:** the same command again, after a stop or a change, draws only what is missing or out of date. A changed strike makes the frames old that show it; a changed scene, shader or quality makes all old.
+   - **Resume:** the same command again, after a stop or a change, draws only what is missing or out of date. A changed strike makes the frames old that show it; a changed scene, shader or quality makes all old, and so does another version of the engine. The answer then says how many frames another version drew. To finish a film as it was begun, use the program that began it: `rendom doctor` names its version (`engine`).
    - **Watch:** `rendom job status --out out/draft` tells progress, time left, and the same three lists.
 4. **Verify frames:** `rendom film check --scene scene.json --dir out/draft` checks completeness, exposure, still stretches, and brightness jumps.
 5. **Export clip:** `rendom export clip --scene scene.json --dir out/draft --out out/draft/clip.mp4 [--codec h264|h265|prores] [--crf 18]` encodes constant-frame-rate BT.709 video, verifies it with `ffprobe`, and writes `clip.json` beside it.

@@ -120,8 +120,8 @@ pub struct Shader {
     pub layout: Layout,
     /// SHA-256 of the SPIR-V.
     pub hash: String,
-    /// Every file it was made of: those on disk, and those of the engine ([`crate::engine_name`]) without the ones that
-    /// every shader may include as `rendom/...`. [`crate::read_file`] gives the text of both.
+    /// Every file it was made of: those on disk, and those of the engine ([`crate::engine_name`]).
+    /// [`crate::read_file`] gives the text of both.
     pub files: Vec<PathBuf>,
     pub warnings: Vec<Diagnostic>,
     pub from_cache: bool,
@@ -358,8 +358,8 @@ impl Shader {
             files: v
                 .files
                 .iter()
-                .filter(|(p, h)| h.is_some() && is_file(p))
-                .map(|(p, _)| p.into())
+                .filter(|(_, h)| h.is_some())
+                .filter_map(|(p, _)| file_of(s, p))
                 .collect(),
             warnings: v.warnings.into_iter().map(open_place).collect(),
             from_cache,
@@ -368,11 +368,16 @@ impl Shader {
     }
 }
 
-/// Not a generated file.
-fn is_file(path: &str) -> bool {
+/// The file behind a path that was looked at; None for a generated text. What another crate of the engine hands over
+/// as text, `rendom/shading/stone.slang`, is found in every folder, but it is one file.
+fn file_of(s: &ShaderSource, path: &str) -> Option<PathBuf> {
+    let mut handed = s.files.keys().filter(|name| name.starts_with("rendom/"));
+    if let Some(name) = handed.find(|name| path.strip_suffix(*name).is_some_and(|p| p.ends_with('/'))) {
+        return engine_path(name);
+    }
     match engine_name(path) {
-        Some(name) => !name.starts_with("rendom/") && engine_path(&name).is_some(),
-        None => Path::new(path).is_file(),
+        Some(name) => engine_path(&name),
+        None => Some(PathBuf::from(path)).filter(|path| path.is_file()),
     }
 }
 

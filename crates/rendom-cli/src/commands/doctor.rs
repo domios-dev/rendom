@@ -1,4 +1,4 @@
-//! `rendom doctor`: checks graphics card, driver, ffmpeg/ffprobe, free disk space,
+//! `rendom doctor`: names the version of the engine, checks graphics card, driver, ffmpeg/ffprobe, free disk space,
 //! shader cache and Slang tools, and other users of the graphics card.
 
 use crate::commands::{shown, usage_error};
@@ -63,7 +63,7 @@ pub const COMMANDS: &[Command] = &[Command {
     example: Example {
         command: "rendom doctor",
         needs_gpu: true,
-        expect: "JSON envelope with ok=true and structured check results for card, driver, ffmpeg, free_space, engine_shaders (out of the program, or out of the working tree that RENDOM_SHADERS names), shader_cache (with the shader compiler in use), and other_gpu_users.",
+        expect: "JSON envelope with ok=true and the version of the engine (which program drew a frame), and structured check results for card, driver, ffmpeg, free_space, engine_shaders (out of the program, or out of the working tree that RENDOM_SHADERS names), shader_cache (with the shader compiler in use), and other_gpu_users.",
     },
     errors: DOCTOR_ERRORS,
     next: "Render a frame with rendom frame or a sequence with rendom render.",
@@ -317,6 +317,7 @@ fn execute(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
 
     let data = json!({
         "ok": true,
+        "engine": rendom_render::ENGINE,
         "card": gpu_section,
         "ffmpeg": ffmpeg_section,
         "free_space": space_section,
