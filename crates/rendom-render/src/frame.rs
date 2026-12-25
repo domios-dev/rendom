@@ -52,6 +52,7 @@ pub(crate) struct Full<'a> {
     layers: Kernel,
     shaders: Vec<(String, Digest)>,
     costs: Vec<Cost>,
+    kernels: Vec<Kernel>,
     waited: Duration,
     caches: Vec<Bake>,
     pictures: Arc<Pictures>,
@@ -131,10 +132,15 @@ impl<'a> Full<'a> {
             layers,
             shaders: shaders.files(),
             costs: shaders.costs(),
+            kernels: shaders.kernels(),
             waited,
             caches: baked.bakes().to_vec(),
             pictures,
         })
+    }
+
+    pub(crate) fn learned(&mut self) -> (&mut Runner, &[Kernel]) {
+        (&mut self.runner, &self.kernels)
     }
 
     /// Path and content of every shader file in use, for [`crate::FrameInputs::shaders`].

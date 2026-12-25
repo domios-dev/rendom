@@ -124,6 +124,7 @@ pub(crate) struct Clay<'a> {
     colours: Vec<Colour>,
     shaders: Vec<(String, Digest)>,
     costs: Vec<Cost>,
+    kernels: Vec<Kernel>,
     waited: Duration,
     caches: Vec<Bake>,
     notes: Vec<String>,
@@ -216,12 +217,17 @@ impl<'a> Clay<'a> {
             colours: colours(film),
             shaders: shaders.files(),
             costs: shaders.costs(),
+            kernels: shaders.kernels(),
             waited,
             caches: baked.bakes().to_vec(),
             notes: baked.notes().to_vec(),
             pictures,
             world,
         })
+    }
+
+    pub(crate) fn learned(&mut self) -> (&mut Runner, &[Kernel]) {
+        (&mut self.runner, &self.kernels)
     }
 
     pub(crate) fn shaders(&self) -> &[(String, Digest)] {

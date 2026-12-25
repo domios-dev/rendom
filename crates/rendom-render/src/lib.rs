@@ -28,4 +28,4 @@ pub use parts::{Film, Parts};
 pub use picture::for_file;
 pub use pictures::Pictures;
 pub use quality::{FileFormat, Quality, Way};
-pub use renderer::{Renderer, Started};
+pub use renderer::{Experience, Renderer, Started};

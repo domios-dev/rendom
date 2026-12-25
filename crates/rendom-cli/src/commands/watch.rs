@@ -4,10 +4,9 @@
 //! `rendom frame` would write. Only the start is paid once: the program, the card and its shaders stay.
 
 use crate::commands::shown;
-use crate::still::{self, Asked};
+use crate::still::{self, Asked, Kept};
 use crate::table::{Action, Arg, Command, Example, FRAME_ERRORS};
 use rendom_core::{Envelope, Error, Failure};
-use rendom_gpu::Device;
 use rendom_render::Quality;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -210,27 +209,15 @@ fn run(words: &[String]) -> Envelope {
         Ok(read) => read,
         Err(error) => return envelope(Err(error)),
     };
-    let mut gpu: Option<Device> = None;
-    let mut shaders = Vec::new();
+    let mut kept = Kept::default();
     // what was saved for this picture, and when
     let mut saved: (Vec<String>, Option<SystemTime>) = Default::default();
     let mut number = 0;
     loop {
         // before anything is read: what is saved while it draws belongs to the next picture
-        let files = Files::now(&asked, &shaders);
-        let mut open = || match &gpu {
-            Some(gpu) => Ok(gpu.clone()),
-            None => {
-                let own = still::open_card()?;
-                gpu = Some(own.clone());
-                Ok(own)
-            }
-        };
-        let mut own = Vec::new();
-        let answer = still::draw_on(&asked, &mut open, &mut own);
-        if answer.is_ok() {
-            shaders = own;
-        } else {
+        let files = Files::now(&asked, &kept.shaders);
+        let answer = still::draw_on(&asked, &mut kept);
+        if answer.is_err() {
             let begun = Instant::now();
             while begun.elapsed() < SETTLE && files.changed().is_empty() {
                 std::thread::sleep(PAUSE);
