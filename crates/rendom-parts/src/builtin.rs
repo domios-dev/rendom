@@ -122,7 +122,7 @@ fn scatter_knobs() -> Vec<Knob> {
 fn dust_knobs() -> Vec<Knob> {
     vec![
         Knob::number("count", "", [1.0, 8_000_000.0], 200_000.0, "how many grains are in the size"),
-        Knob::number("grain", "m", [0.0005, 2.0], 0.012, "how wide the largest grains are"),
+        Knob::number("grain", "m", [0.0005, 2.0], 0.04, "how wide the largest grains are"),
         Knob::number("uneven", "", [0.0, 1.0], 0.7, "0 all are alike, 1 a few large ones among very many fine ones"),
         Knob::number("clumped", "", [0.0, 1.0], 0.5, "0 spread evenly, 1 in drifts and thin streams with clear air between them"),
         Knob::number("drift", "m", [0.1, 1000.0], 12.0, "how far it is from one drift to the next"),

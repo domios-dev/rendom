@@ -17,6 +17,12 @@
     "height": 290,
     "width": 540
   },
+  "dust": {
+    "bytes": 60024,
+    "example_sha256": "8b6cd1b8fbd91403bfa7df134952516b27a9db2a45e325967972a6370effeace",
+    "height": 347,
+    "width": 195
+  },
   "errors": {
     "bytes": 30693,
     "example_sha256": "257e5230cd67f3fead86bedcef2d4c01e45e9aaf80a1963fef935871d9617588",

@@ -233,7 +233,8 @@ fn a_fast_spark_leaves_a_stroke_without_gaps_and_loses_no_light() {
         near(sum(&picture), disc, 0.01);
         let column = |x: u32| (0..SIZE[1]).map(|y| at(&picture, x, y)).sum::<f64>();
         for x in 4..u32::max(long, 4) - 4 {
-            near(column(begins + x), disc / f64::from(long), 0.01);
+            // the last stroke ends a tick before the shutter closes, and so is 0.8 % shorter and brighter
+            near(column(begins + x), disc / f64::from(long), 0.02);
         }
         assert_eq!(column(begins + long + 4), 0.0, "streak {streak}");
     }
