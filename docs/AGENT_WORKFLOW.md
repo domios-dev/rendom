@@ -118,7 +118,7 @@ films/castle/
 
 **Repeats.** `"repeat": {"count": 6, "along": "x", "gap": 4}`, or as a ring `{"count": 6, "around": "rock", "radius": 20}`. One entry; the name then stands for the whole, like a group. The relations place the whole row. The first of a ring stands to the right of the middle, the others follow counterclockwise seen from above.
 
-**Members** have a stroke in their name: `west_tower/roof`, `tower/3`. You can probe and find them, stand things beside them and point the camera at them. **You cannot change one alone.** Change the part or a parameter, or use `scene split`, which makes ordinary objects of them, once and for all, without changing the picture.
+**Members** have a stroke in their name: `west_tower/roof`, `tower/3`. You can probe and find them, stand things beside them and point the camera at them. **You cannot change one alone.** Change the part or a parameter, or use `scene split`: first it makes an object of each copy, which still uses the part, then of each member. Opening a part does not change the picture; the first step keeps places and sizes, but stones without a seed of their own may take another pattern.
 
 **Tables.** No list of stones stands in scene.json. The object says what makes its table, and the scene lists the tables that were made:
 
@@ -142,7 +142,7 @@ films/castle/
 |---|---|
 | `rendom scene copy <name> <new> right_of=X gap=3` | a second one; its place in the same words as in the scene. Of a group everything inside is copied too, with the new name in front: `castle2_hall` |
 | `rendom scene repeat <name> --count 6 --along x --gap 4` or `--around <name> --radius 20` | writes `repeat` |
-| `rendom scene split <name>` | makes ordinary objects of the members of a part or a repeat |
+| `rendom scene split <name>` | of a repeat: an object of each copy, which still uses the part; of an object with a part: ordinary objects of its members. `--all` does both at once |
 | `rendom scene move <name> 0 1.5 0` | moves by metres; they stand after the name, because `--by` says in every command who makes the change. If a relation holds the thing, its `gap` or `lift` changes and the relation stays. If there is no number to change (`align`, `inside`, `screen`, the middle of a neighbour): `place.held`, with the key |
 | `rendom scene swap <a> <b>` | the two exchange their places, and in the relations of all others the two names are exchanged. So the neighbours stay, apart from what differs in size |
 | `rendom scene rename <name> <new>` | with everything that refers to it. The old seed is written down, so the stones stay the same. Shader files that use the name are listed first |

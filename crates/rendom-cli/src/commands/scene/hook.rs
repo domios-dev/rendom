@@ -1,8 +1,8 @@
 //! What stands between a change and the file: the check, and what else the change has moved.
 
 use super::read::around;
-use crate::load::Laid;
-use rendom_core::{Error, Name, Strikes};
+use crate::load::{Laid, wishes};
+use rendom_core::{Error, Strikes};
 use rendom_layout::{diff_layouts, object_world_box};
 use rendom_scene::WorldBox;
 use rendom_store::{CheckFailure, CheckSummary, FieldChange, HookOutcome, MovedEntry, SceneHook};
@@ -183,7 +183,9 @@ fn moved(old: &Laid, new: &Laid) -> (Vec<MovedEntry>, Vec<Value>) {
             let owner = new.owner(one.name.as_str()).to_owned();
             if !one.world_moved() {
                 if !world.contains_key(&owner) && seen.insert(format!("{shot} {owner}")) {
-                    screen.push(json!({"name": owner, "shot": shot, "screen_x": one.screen_x, "screen": one.screen}));
+                    // Of a repeat and a group of members the box of the whole, not of the first copy.
+                    let whole = |laid: &Laid| tick.and_then(|tick| laid.on_screen(&owner, tick));
+                    screen.push(json!({"name": owner, "shot": shot, "screen": [whole(old), whole(new)]}));
                 }
                 continue;
             }
@@ -265,54 +267,26 @@ fn cameras(old: &Laid, new: &Laid) -> Vec<Value> {
     moved
 }
 
-/// How high a thing or a group of the text is, in metres.
-fn height(laid: &Laid, name: &str) -> Option<f64> {
-    let members = laid.solved.group_members.iter().find(|(group, _)| group.as_str() == name);
-    let belongs = |one: &Name| match members {
-        Some((_, members)) => members.contains(one),
-        None => one.as_str() == name || laid.owner(one.as_str()) == name,
-    };
-    let own = laid.solved.scene.objects.iter().filter(|object| belongs(&object.name));
-    let boxes: Vec<WorldBox> = own.map(object_world_box).collect();
-    around(&boxes).map(|(_, size)| size[2])
-}
-
 /// A shot that wishes a thing so high in the picture takes back what a new size would show.
 fn wished(old: &Laid, new: &Laid) -> Vec<(String, String)> {
+    let before = wishes(&old.written);
+    let height = |laid: &Laid, thing: &str| around(&laid.boxes(thing)).map(|(_, size)| size[2]);
     let mut told = Vec::new();
-    for shot in new.written["shots"].as_array().into_iter().flatten() {
-        let name = shot["name"].as_str().unwrap_or_default();
-        let shots = old.written["shots"].as_array().into_iter().flatten();
-        let was = shots.clone().find(|was| was["name"] == name).map_or(&Value::Null, |was| &was["camera"]);
-        let keys = match &shot["camera"] {
-            Value::Array(keys) => {
-                let key = |(i, key)| (format!("{name}.camera.{i}"), key, &was[i]);
-                keys.iter().enumerate().map(key).collect()
-            }
-            one => vec![(format!("{name}.camera"), one, was)],
+    for wish in wishes(&new.written) {
+        let (thing, shot, asked) = (&wish.thing, &wish.shot, wish.height);
+        let kept = before.iter().any(|was| was.path == wish.path && was.height == asked);
+        let (Some(was), Some(now)) = (height(old, thing), height(new, thing)) else {
+            continue;
         };
-        for (path, key, was) in keys {
-            for (thing, wish) in key["want"].as_object().into_iter().flatten() {
-                let Some(asked) = wish["height"].as_f64() else {
-                    continue;
-                };
-                let (Some(before), Some(now)) = (height(old, thing), height(new, thing)) else {
-                    continue;
-                };
-                let times = now / before;
-                if was["want"][thing]["height"] != wish["height"] || (times - 1.0).abs() < 1e-3 {
-                    continue;
-                }
-                let note = format!(
-                    "{thing} is {times:.3} times as high in metres, but still {asked} points high in the picture: shot {name} wishes {thing}.height {asked}, and its camera has moved for it. To show the new size, change the wish"
-                );
-                let command = format!(
-                    "rendom scene set {path}.want.{thing}.height {}",
-                    (asked * times * 10.0).round() / 10.0
-                );
-                told.push((note, command));
-            }
+        let times = now / was;
+        if !kept || (times - 1.0).abs() < 1e-3 {
+            continue;
         }
+        let note = format!(
+            "{thing} is {times:.3} times as high in metres, but still {asked} points high in the picture: shot {shot} wishes {thing}.height {asked}, and its camera has moved for it. To show the new size, change the wish"
+        );
+        let command = format!("rendom scene set {} {}", wish.path, (asked * times * 10.0).round() / 10.0);
+        told.push((note, command));
     }
     told
 }

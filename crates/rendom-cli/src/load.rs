@@ -4,11 +4,12 @@
 //! repeats, camera wishes or tables that scripts make, is unfolded, solved and checked by
 //! `rendom-parts` and `rendom-layout`, and is a plain scene from then on.
 
-use rendom_core::{Error, Failure, Strikes};
-use rendom_layout::{CheckReport, SolvedLayout};
+use rendom_core::{Error, Failure, Name, Strikes, Tick};
+use rendom_layout::{CheckReport, ScreenBox, SolvedLayout, object_world_box, project_boxes_camera};
 use rendom_parts::{Counts, Job, Unfolded, is_written, unfold, unfold_value};
-use rendom_scene::{Build, Scene};
+use rendom_scene::{Build, Scene, WorldBox, state_at};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// A scene that can be drawn.
@@ -115,7 +116,95 @@ impl Laid {
             }
         }
         report.errors.extend(self.faults.iter().cloned());
+        report.warnings.extend(self.undescribed_looks().into_iter().map(|(look, objects)| {
+            let looks = self.written["looks"].as_object().into_iter().flatten();
+            let known = looks.filter(|(_, form)| form["kind"].as_str().is_some_and(|kind| kind.starts_with("material.")));
+            let near = rendom_layout::nearest_names(&look, known.map(|(name, _)| name.as_str()), 1).pop();
+            let first = &objects[0];
+            let describe = format!("rendom scene set looks.{look}.kind material.slate");
+            Error::new(
+                Failure::Refused,
+                "look.not_described",
+                format!(
+                    "{}: the scene does not describe the look \"{look}\", so it is drawn as plain grey; nearest: {}",
+                    objects.join(", "),
+                    near.as_deref().unwrap_or("none")
+                ),
+                match near {
+                    Some(near) => format!("rendom scene set {first}.look {near}; or describe it: {describe}"),
+                    None => describe,
+                },
+            )
+        }));
         report
+    }
+
+    /// Looks that objects name and the scene does not describe, with these objects.
+    pub fn undescribed_looks(&self) -> BTreeMap<String, Vec<String>> {
+        let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for object in self.unfolded.scene["objects"].as_array().into_iter().flatten() {
+            let Some(look) = object["look"].as_str() else {
+                continue;
+            };
+            if self.written["looks"].get(look).is_none() {
+                let owner = self.owner(object["name"].as_str().unwrap_or_default()).to_owned();
+                let objects = found.entry(look.to_owned()).or_default();
+                if !objects.contains(&owner) {
+                    objects.push(owner);
+                }
+            }
+        }
+        found
+    }
+
+    /// Every object that a name of the text stands for: all members of a group, all copies.
+    pub fn boxes(&self, name: &str) -> Vec<WorldBox> {
+        let members = self.solved.group_members.iter().find(|(group, _)| group.as_str() == name);
+        let belongs = |one: &Name| match members {
+            Some((_, members)) => members.contains(one),
+            None => one.as_str() == name || self.owner(one.as_str()) == name,
+        };
+        let own = self.solved.scene.objects.iter().filter(|object| belongs(&object.name));
+        own.map(object_world_box).collect()
+    }
+
+    /// Where the whole of it is in the picture at this time.
+    pub fn on_screen(&self, name: &str, tick: Tick) -> Option<ScreenBox> {
+        let scene = &self.solved.scene;
+        let state = state_at(scene, &self.strikes, tick).ok()?;
+        let aspect = scene.frame[0] as f32 / scene.frame[1] as f32;
+        project_boxes_camera(&self.boxes(name), &state.camera, aspect)
+    }
+
+    /// The largest height, not above the present one, at which a wished thing is not cut by the
+    /// edge of the picture. The camera is solved anew for each try.
+    pub fn height_that_fits(&self, scene_file: &Path, wish: &Wish, tick: Tick) -> Option<f64> {
+        let mut height = wish.height;
+        let mut screen = self.on_screen(&wish.thing, tick)?;
+        for _ in 0..6 {
+            let inside = screen.x0 >= 0.0 && screen.x1 <= 100.0 && screen.y0 >= 0.0 && screen.y1 <= 100.0;
+            if inside {
+                return Some(height);
+            }
+            let middle = screen.mid_x();
+            if middle <= 0.0 || middle >= 100.0 {
+                return None;
+            }
+            let share = [
+                middle / (middle - screen.x0),
+                (100.0 - middle) / (screen.x1 - middle),
+                100.0 / screen.height(),
+            ];
+            let share = share.into_iter().fold(0.98, f64::min);
+            height = (height * share * 10.0).floor() / 10.0;
+            if height < 1.0 {
+                return None;
+            }
+            let mut scene = self.written.clone();
+            *scene.pointer_mut(&wish.pointer)? = json!(height);
+            screen = Self::of(&scene, scene_file, &self.strikes).ok()?.on_screen(&wish.thing, tick)?;
+        }
+        None
     }
 
     /// `still_box: floats +0.050 m from "floor" (...)`. What stands by numbers has no lift, it is
@@ -133,6 +222,46 @@ impl Laid {
     pub fn owner<'a>(&'a self, name: &'a str) -> &'a str {
         self.unfolded.made.get(name).map_or(name, |origin| &origin.object)
     }
+}
+
+/// A shot that wishes a thing so high in the picture.
+pub struct Wish {
+    pub shot: String,
+    /// The number of the camera key.
+    pub key: usize,
+    pub thing: String,
+    pub height: f64,
+    /// `s1.camera.want.castle.height`, for a command.
+    pub path: String,
+    /// The same place in the text of the scene.
+    pointer: String,
+}
+
+/// All wishes for a height in a written scene.
+pub fn wishes(scene: &Value) -> Vec<Wish> {
+    let mut found = Vec::new();
+    for (s, shot) in scene["shots"].as_array().into_iter().flatten().enumerate() {
+        let name = shot["name"].as_str().unwrap_or_default();
+        let keys = match &shot["camera"] {
+            Value::Array(keys) => keys.iter().enumerate().map(|(i, key)| (i, format!(".{i}"), key)).collect(),
+            one => vec![(0, String::new(), one)],
+        };
+        for (key, step, camera) in keys {
+            for (thing, wish) in camera["want"].as_object().into_iter().flatten() {
+                if let Some(height) = wish["height"].as_f64() {
+                    found.push(Wish {
+                        shot: name.to_owned(),
+                        key,
+                        thing: thing.clone(),
+                        height,
+                        path: format!("{name}.camera{step}.want.{thing}.height"),
+                        pointer: format!("/shots/{s}/camera{}/want/{}/height", step.replace('.', "/"), thing.replace('/', "~1")),
+                    });
+                }
+            }
+        }
+    }
+    found
 }
 
 fn folder_of(path: &Path) -> &Path {

@@ -147,8 +147,12 @@ pub fn guard(scene: &Value, path: &str) -> Result<(), Error> {
         return Err(unknown("member", name, known, "rendom scene show"));
     };
     let object = &origin.object;
-    let split =
-        format!("rendom scene split {object}, which makes ordinary objects of all its members");
+    let split = match crate::repeats_a_part(scene, object) {
+        true => format!(
+            "rendom scene split {object}, which makes an object of each copy, and each still uses the part"
+        ),
+        false => format!("rendom scene split {object}, which makes ordinary objects of all its members"),
+    };
     let Some(part) = &origin.part else {
         return Err(refused(
             "part.member",

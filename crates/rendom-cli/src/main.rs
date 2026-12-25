@@ -11,6 +11,7 @@ mod still;
 mod table;
 
 use rendom_core::Envelope;
+use std::io::Write;
 use table::{Action, Output};
 
 /// What `still::run` answers: its envelope, or `None` if the words are not for it.
@@ -64,14 +65,13 @@ fn dispatch(words: &[String]) -> Output {
 
 fn main() {
     let words: Vec<String> = std::env::args().skip(1).collect();
-    match dispatch(&words) {
-        Output::Json(envelope) => {
-            println!("{}", envelope.to_json());
-            std::process::exit(envelope.exit_code());
-        }
-        Output::Text { text, exit } => {
-            print!("{text}");
-            std::process::exit(exit);
-        }
-    }
+    let (text, exit) = match dispatch(&words) {
+        Output::Json(envelope) => (format!("{}\n", envelope.to_json()), envelope.exit_code()),
+        Output::Text { text, exit } => (text, exit),
+    };
+    // Whoever reads may have had enough and closed the pipe (`| head`). The work is done all the
+    // same, so the exit code stays that of the command.
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(text.as_bytes()).and_then(|()| out.flush());
+    std::process::exit(exit);
 }

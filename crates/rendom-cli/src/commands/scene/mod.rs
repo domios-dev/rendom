@@ -71,6 +71,12 @@ const NO_NAME: ErrorDoc = ErrorDoc {
     when: "--by is missing: every change carries a name.",
 };
 
+const BROKEN: ErrorDoc = ErrorDoc {
+    code: "cli.broken_json",
+    failure: Failure::Usage,
+    when: "A value begins as JSON and is not complete: the shell has cut it. The answer names the way without quoting.",
+};
+
 const NO_FILE: ErrorDoc = ErrorDoc {
     code: "scene.not_found",
     failure: Failure::NotFound,
@@ -467,6 +473,7 @@ pub const COMMANDS: &[Command] = &[
             expect: "data.changed, data.moved with the reason, data.reached for copies of parts, data.check, and data.rev.",
         },
         errors: &[
+            BROKEN,
             NO_NAME,
             NO_FILE,
             CONFLICT,
@@ -512,6 +519,7 @@ pub const COMMANDS: &[Command] = &[
             expect: "data.changed, data.moved with the reason, data.reached for copies of parts, data.check, and data.rev.",
         },
         errors: &[
+            BROKEN,
             NO_NAME,
             NO_FILE,
             CONFLICT,
@@ -622,6 +630,7 @@ pub const COMMANDS: &[Command] = &[
             expect: "data.changed, data.moved with the reason, data.reached for copies of parts, data.check, and data.rev.",
         },
         errors: &[
+            BROKEN,
             NO_NAME,
             NO_FILE,
             CONFLICT,
@@ -944,8 +953,8 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["scene", "split"],
         topic: "changing",
-        summary: "Make ordinary objects of the copies and members of a thing, for good; the picture stays.",
-        usage: "rendom scene split NAME --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
+        summary: "Make objects of the copies of a repeat; of a thing without repeat, of the members of its part.",
+        usage: "rendom scene split NAME [--all] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
         args: &[
             Arg {
                 name: "<name>",
@@ -954,6 +963,14 @@ pub const COMMANDS: &[Command] = &[
                 unit: "object with a part or a repeat",
                 default: "none (required)",
                 about: "The whole thing, not one copy.",
+            },
+            Arg {
+                name: "--all",
+                value: "",
+                required: false,
+                unit: "switch",
+                default: "off",
+                about: "Open a repeat and its part at once. Without it the copies still use the part.",
             },
             BY,
             BASE_REV,
@@ -987,13 +1004,13 @@ pub const COMMANDS: &[Command] = &[
         path: &["scene", "apply"],
         topic: "changing",
         summary: "Many changes as one revision, all or none; one command in each line.",
-        usage: "rendom scene apply FILE|LINE [LINE...] [--again] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
+        usage: "rendom scene apply FILE|-|LINE [LINE...] [--again] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
         args: &[
             Arg {
                 name: "<file>",
                 value: "",
                 required: true,
-                unit: "path, or the lines themselves, each in quotes",
+                unit: "path; or - for the lines on stdin; or the lines themselves, each in quotes",
                 default: "none (required)",
                 about: "Lines such as: set main.size [12,12,40]. All verbs of rendom scene that change something.",
             },

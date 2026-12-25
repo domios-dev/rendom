@@ -14,6 +14,7 @@ use rendom_store::{
 };
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 type Answer = Result<(Value, Vec<String>), Error>;
@@ -475,8 +476,22 @@ fn refine(scene: &Value, ops: Vec<SceneOp>) -> Result<Made, Error> {
 }
 
 /// A value as a command line gives it: JSON, or else a word.
-fn value_of(text: &str) -> Value {
-    serde_json::from_str(text).unwrap_or_else(|_| Value::from(text))
+fn value_of(path: &str, text: &str) -> Result<Value, Error> {
+    match serde_json::from_str(text) {
+        Ok(value) => Ok(value),
+        Err(error) if text.trim_start().starts_with(['{', '[']) => Err(broken_json(path, text, &error)),
+        Err(_) => Ok(Value::from(text)),
+    }
+}
+
+/// Shells take quotes away or cut a value at its spaces, each in its own way. A file has no shell.
+fn broken_json(path: &str, text: &str, error: &serde_json::Error) -> Error {
+    Error::new(
+        Failure::Usage,
+        "cli.broken_json",
+        format!("the value of {path} is no complete JSON, the shell may have changed or cut it ({error}): {}", cut(text, 80)),
+        "write the command as a line into a file, where nothing is quoted: set NAME.KEY {\"a\": 1}; then: rendom scene apply FILE; or send the lines: rendom scene apply -",
+    )
 }
 
 pub fn set(words: &Words) -> Answer {
@@ -490,7 +505,7 @@ pub fn set(words: &Words) -> Answer {
                 (path.as_str(), value.ok_or_else(|| words.wrong(format!("{path} has no value")))?.as_str())
             }
         };
-        ops.push(SceneOp::Set { path: path.to_owned(), value: value_of(value) });
+        ops.push(SceneOp::Set { path: path.to_owned(), value: value_of(path, value)? });
     }
     if ops.is_empty() {
         return Err(words.wrong("give what to set, and its value"));
@@ -510,8 +525,8 @@ fn list_of(item: &Value) -> &'static str {
     }
 }
 
-fn to_add(text: &str) -> Result<Vec<SceneOp>, String> {
-    let item: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
+fn to_add(text: &str) -> Result<Vec<SceneOp>, serde_json::Error> {
+    let item: Value = serde_json::from_str(text)?;
     let items = match item {
         Value::Array(items) => items,
         item => vec![item],
@@ -521,20 +536,18 @@ fn to_add(text: &str) -> Result<Vec<SceneOp>, String> {
 }
 
 /// `keep class=tower size=[12,12,40] on=ground`, without the quotes of JSON.
-fn to_add_in_words(words: &[String]) -> Result<Vec<SceneOp>, String> {
+fn to_add_in_words(words: &[String]) -> Result<Vec<SceneOp>, Error> {
+    let form = "rendom scene add lamp class=free size=[1,1,2] on=ground";
     let [name, pairs @ ..] = words else {
-        return Err("give a name and its keys".into());
+        return Err(usage_error("give a name and its keys", form));
     };
     if name.contains('=') || pairs.is_empty() {
-        return Err("give first the name, then its keys: lamp class=free size=[1,1,2] on=ground".into());
+        return Err(usage_error("give first the name, then its keys", form));
     }
     let mut item = json!({"name": name});
     for pair in pairs {
-        let (key, value) = pair.split_once('=').ok_or_else(|| format!("\"{pair}\" is not KEY=VALUE"))?;
-        if value.starts_with(['[', '{']) && serde_json::from_str::<Value>(value).is_err() {
-            return Err(format!("\"{pair}\" is cut off or no JSON: write it without spaces, or in quotes"));
-        }
-        put(&mut item, key, Some(value_of(value))).map_err(|error| error.message)?;
+        let pair = pair.split_once('=').ok_or_else(|| usage_error(format!("\"{pair}\" is not KEY=VALUE"), form))?;
+        put(&mut item, pair.0, Some(value_of(pair.0, pair.1)?))?;
     }
     Ok(vec![SceneOp::Add { collection: list_of(&item).to_owned(), item }])
 }
@@ -544,11 +557,11 @@ pub fn add(words: &Words) -> Answer {
     let mut ops = Vec::new();
     match words.plain.first() {
         Some(first) if !is_json(first) => {
-            ops = to_add_in_words(&words.plain).map_err(|error| words.wrong(error))?;
+            ops = to_add_in_words(&words.plain)?;
         }
         _ => {
             for text in &words.plain {
-                ops.extend(to_add(text).map_err(|error| words.wrong(error))?);
+                ops.extend(to_add(text).map_err(|error| broken_json("the new thing", text, &error))?);
             }
         }
     }
@@ -575,7 +588,7 @@ pub fn copy(words: &Words) -> Answer {
         let (key, value) = place
             .split_once('=')
             .ok_or_else(|| words.wrong(format!("\"{place}\" is not KEY=VALUE")))?;
-        Ok((key.to_owned(), value_of(value)))
+        Ok((key.to_owned(), value_of(key, value)?))
     });
     let op = SceneOp::Copy {
         source: source.clone(),
@@ -655,20 +668,28 @@ pub fn repeat(words: &Words) -> Answer {
     perform("repeat", words, false, |scene| refine(scene, vec![op.clone()]))
 }
 
-fn split_of(path: &Path, scene: &Value, name: &str) -> Result<Made, Error> {
+/// A repeated part is opened in two steps: first the copies, and `all` or a second split the part.
+fn split_of(path: &Path, scene: &Value, name: &str, all: bool) -> Result<Made, Error> {
     let folder = path.parent().filter(|folder| !folder.as_os_str().is_empty());
-    let done = rendom_parts::split_in(folder.unwrap_or(Path::new(".")), scene, name)?;
+    let copies_only = !all && rendom_parts::repeats_a_part(scene, name);
+    let done = match copies_only {
+        true => rendom_parts::split_copies(scene, name)?,
+        false => rendom_parts::split_in(folder.unwrap_or(Path::new(".")), scene, name)?,
+    };
     let names = done.names.iter().map(|(old, new)| (old.clone(), json!(new))).collect();
-    Ok(Made {
-        ops: sections(scene, &done.scene),
-        of_present: true,
-        more: Map::from_iter([("new_names".to_owned(), Value::Object(names))]),
-    })
+    let mut more = Map::from_iter([("new_names".to_owned(), Value::Object(names))]);
+    if copies_only {
+        more.insert("note".into(), json!(format!(
+            "each copy is an object now and still uses the part; {name} is a group of them. Places and sizes are the same; stones that have no seed of their own may take another pattern. Split one of them to open the part, or {name} with --all to open all at once"
+        )));
+    }
+    Ok(Made { ops: sections(scene, &done.scene), of_present: true, more })
 }
 
 pub fn split(words: &Words) -> Answer {
     let [name] = words.exactly("one name")?;
-    perform("split", words, false, |scene| split_of(&words.scene(), scene, name))
+    let all = words.has("--all");
+    perform("split", words, false, |scene| split_of(&words.scene(), scene, name, all))
 }
 
 pub fn rename(words: &Words) -> Answer {
@@ -792,13 +813,32 @@ pub fn new(words: &Words) -> Answer {
     Ok((data, next))
 }
 
+/// A text as Windows writes it too: PowerShell's `>` gives 16 bits for each letter.
+fn decoded(bytes: &[u8]) -> String {
+    let wide = |of: fn([u8; 2]) -> u16| {
+        let letters: Vec<u16> = bytes[2..].chunks_exact(2).map(|two| of([two[0], two[1]])).collect();
+        String::from_utf16_lossy(&letters)
+    };
+    match bytes {
+        [0xff, 0xfe, ..] => wide(u16::from_le_bytes),
+        [0xfe, 0xff, ..] => wide(u16::from_be_bytes),
+        bytes => String::from_utf8_lossy(bytes).trim_start_matches('\u{feff}').to_owned(),
+    }
+}
+
 /// The lines of a file of commands, or the commands themselves, one in each word.
 fn lines_of(words: &Words) -> Result<String, Error> {
     match &words.plain[..] {
-        [] => Err(words.wrong("give a file with one command in each line, or the commands themselves, each in quotes")),
-        [one] if !one.contains(' ') || PathBuf::from(one).is_file() => {
-            read_text(Path::new(one), words.usage)
+        [one] if one == "-" => {
+            let mut bytes = Vec::new();
+            std::io::stdin().read_to_end(&mut bytes).map_err(|error| words.wrong(error.to_string()))?;
+            Ok(decoded(&bytes))
         }
+        [] => Err(words.wrong("give a file with one command in each line, or the commands themselves, each in quotes")),
+        [one] if !one.contains(' ') || PathBuf::from(one).is_file() => match std::fs::read(one) {
+            Ok(bytes) => Ok(decoded(&bytes)),
+            Err(_) => read_text(Path::new(one), words.usage),
+        },
         lines => Ok(lines.join("\n")),
     }
 }
@@ -890,11 +930,9 @@ fn translate(
                 Some(refine(&present()?, vec![op]).map_err(on_line)?)
             }
             "split" => {
-                let words = split_words();
-                let [name] = &words[..] else {
-                    return Err(on_line(usage_error("split takes one name", "split <name>")));
-                };
-                Some(split_of(path, &present()?, name).map_err(on_line)?)
+                let words = Words::read(super::command("split"), &split_words()).map_err(on_line)?;
+                let [name] = words.exactly("one name").map_err(on_line)?;
+                Some(split_of(path, &present()?, name, words.has("--all")).map_err(on_line)?)
             }
             "scale" => {
                 let words = split_words();
@@ -912,9 +950,7 @@ fn translate(
                 match inner.starts_with(['{', '[']) || ["objects", "groups", "shots"].contains(&inner.split(' ').next().unwrap_or_default()) {
                     true => to_add(inner).ok().filter(|ops| ops.len() == 1).map(Made::plain),
                     false => {
-                        let ops = to_add_in_words(&split_words());
-                        let form = "add lamp class=free size=[1,1,2] on=ground";
-                        Some(Made::plain(ops.map_err(|error| on_line(usage_error(error, form)))?))
+                        Some(Made::plain(to_add_in_words(&split_words()).map_err(on_line)?))
                     }
                 }
             }

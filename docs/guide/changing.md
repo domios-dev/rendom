@@ -21,7 +21,7 @@ rendom scene swap main west --scene castle.json --by anna
 
 - `--scene` is `scene.json` where you stand. `--by` is your name, the same one each time.
 - `changed`: what you wrote. `moved`: what moved because of it, with old and new. `on_screen`: stands still, but is elsewhere in the picture. `reached`: copies of a part that changed.
-- `--dry-run` shows all this and writes nothing; its `next` is the real command.
+- `--dry-run` writes nothing; its `next` is the real command.
 
 ## Read
 
@@ -38,8 +38,9 @@ rendom scene swap main west --scene castle.json --by anna
 - `rendom scene move NAME X Y Z`: metres to the right, to the back, up.
 - `rendom scene scale NAME 4/3`: a thing or a group.
 - `rendom scene add`, `copy`, `rm`, `rename`, `repeat`, `swap` as above.
-- One copy, `back/2`, is not changed alone: change the part, a knob of its object, or `rendom scene split back`, which makes ordinary objects.
-- `rendom scene apply "move main 0 2 0" "set west.size.z 30"`: one step, all or none. Also a file with one command per line.
+- One copy, `back/2`, is not changed alone: change the part, a knob of its object, or `rendom scene split back`: then `back_2` is an object that still uses the part.
+- `rendom scene apply "move main 0 2 0" "set west.size.z 30"`: one step, all or none.
+- **If the shell eats your quotes or cuts JSON at spaces** (`cli.broken_json`), write the lines into a file: `rendom scene apply lines.txt`, or send them: `rendom scene apply -` reads what is piped in. Nothing is quoted there, in any shell: `set looks.stone {"kind": "material.slate"}`.
 
 The same command twice changes nothing (`noop`). To really `move`, `scale`, `swap` or `apply` again, add `--again`.
 
