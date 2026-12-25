@@ -465,6 +465,7 @@ fn convert_trial_rel_to_final(raw_json: &str) -> LayoutScene {
         seed: 11,
         film: Default::default(),
         objects,
+        models: Default::default(),
         groups,
         looks: BTreeMap::new(),
         tracks: BTreeMap::new(),

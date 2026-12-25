@@ -5,7 +5,7 @@ use crate::check::{check_located, check_time, other_spelling};
 use crate::read::{load_scene, read_table_bytes, read_table_file};
 use crate::table_bin::{TableHeader, decode_rtab_header, encode_rtab, write_rtab_file};
 use crate::transform::place_table_in_world;
-use rendom_core::math::{Turn, Vec3, turn_around};
+use rendom_core::math::{Turn, UPRIGHT, Vec3, rotate, rotate_back, turn_around};
 use rendom_core::{
     Camera, Column, Digest, Error, Failure, FilmTime, Name, ObjectId, PieceNow, Shape, Strikes, Table,
     Tick, When,
@@ -117,6 +117,10 @@ pub struct Scene {
     pub film: Film,
     /// Everything that can be seen.
     pub objects: Vec<Object>,
+    /// Things that are drawn only as copies ([`Build::Copies`]), by name. `at` counts from the zero of the model, and
+    /// that is where a copy stands.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<Name, Vec<Object>>,
     /// Things one speaks about together.
     #[serde(default)]
     pub groups: Vec<Group>,
@@ -220,6 +224,22 @@ pub enum Build {
         /// How they move.
         #[serde(default)]
         operators: Graph,
+    },
+    /// Many copies of models, stored once: a meadow of three tufts. A copy moves as a whole, like a piece.
+    Copies {
+        /// Names in [`Scene::models`]. The column `variant` counts them, from 0.
+        of: Vec<Name>,
+        /// One row for each copy, in object space: `rest_place` is where the zero of the model stands. Beside the
+        /// attributes of pieces `variant` (left out: 0), `scale` (1) and `lean` ([0, 0, 0]): metres sideways for each
+        /// metre of height.
+        table: Table,
+        /// How they move.
+        #[serde(default)]
+        operators: Graph,
+        /// For each of `of` the full size of the box around the zero of the model that holds it. [`Scene::settle`]
+        /// writes it.
+        #[serde(skip)]
+        sizes: Vec<Vec3>,
     },
     /// Many points, with places relative to the object's middle, unturned.
     Points {
@@ -454,8 +474,34 @@ impl Object {
             Build::Pieces { table, operators, .. } => {
                 Some((place_table_in_world(self, table, true), operators))
             }
+            Build::Copies {
+                table,
+                operators,
+                sizes,
+                ..
+            } => Some((self.copies(table, sizes), operators)),
             _ => None,
         }
+    }
+
+    /// Copies as pieces: each is a box around the zero of its model, and grows out of it.
+    fn copies(&self, table: &Table, sizes: &[Vec3]) -> Table {
+        let rows = table.rows();
+        let scale = |row: usize| table.f32s("scale").map_or(1.0, |all| all[row]);
+        let size = |row: usize| {
+            let variant = table.u32s("variant").map_or(0, |all| all[row] as usize);
+            sizes.get(variant).copied().unwrap_or([0.0; 3])
+        };
+        let full = (0..rows).map(|row| size(row).map(|x| x * scale(row)));
+        let full = Column::Vec3(full.collect());
+        let mut placed = place_table_in_world(self, table, true)
+            .with("full_size", full)
+            .with("anchor_place", Column::Vec3(vec![[0.0; 3]; rows]));
+        if let (Some(leans), true) = (table.vec3s("lean"), self.yaw != 0.0) {
+            let turned = leans.iter().map(|lean| rotate(self.turn(), *lean));
+            placed = placed.with("lean", Column::Vec3(turned.collect()));
+        }
+        placed
     }
 
     /// Table and motion of its points, transformed into world space. `None` for non-point builds.
@@ -487,6 +533,27 @@ impl Object {
         };
         pieces_at(&table, self.id(), operators, strikes, tick).map(Some)
     }
+}
+
+/// The full size of the box around zero that holds all pieces of a model.
+fn around_zero(objects: &[Object]) -> Vec3 {
+    let mut far = [0.0f32; 3];
+    for (table, _) in objects.iter().filter_map(Object::pieces) {
+        let places = table.vec3s("rest_place").unwrap_or_default();
+        let sizes = table.vec3s("full_size").unwrap_or_default();
+        for (row, (place, size)) in places.iter().zip(sizes).enumerate() {
+            let turn = table.turns("rest_turn").map_or(UPRIGHT, |turns| turns[row]);
+            for axis in 0..3 {
+                // how far the box reaches along this axis of the world
+                let mut unit = [0.0; 3];
+                unit[axis] = 1.0;
+                let own = rotate_back(turn, unit);
+                let reach: f32 = (0..3).map(|i| 0.5 * size[i] * own[i].abs()).sum();
+                far[axis] = far[axis].max(place[axis].abs() + reach);
+            }
+        }
+    }
+    far.map(|x| 2.0 * x)
 }
 
 impl Scene {
@@ -553,6 +620,25 @@ impl Scene {
         let mut objects: Vec<_> = self.objects.iter().collect();
         objects.sort_by(|a, b| a.name.cmp(&b.name));
         objects
+    }
+
+    /// Measures the models and tells the copies. Whoever builds or changes a scene in memory calls it before
+    /// [`Scene::check`]; reading a scene does it.
+    pub fn settle(&mut self) {
+        let sizes: BTreeMap<&Name, Vec3> = self
+            .models
+            .iter()
+            .map(|(name, objects)| (name, around_zero(objects)))
+            .collect();
+        for object in &mut self.objects {
+            if let Build::Copies {
+                of, sizes: found, ..
+            } = &mut object.build
+            {
+                let size = |name| sizes.get(name).copied().unwrap_or([0.0; 3]);
+                *found = of.iter().map(size).collect();
+            }
+        }
     }
 
     /// An object by name.

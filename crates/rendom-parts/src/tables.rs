@@ -677,6 +677,7 @@ impl Plan {
             seed: layout.seed,
             film: layout.film,
             objects,
+            models: layout.models,
             groups: Vec::new(),
             looks,
             tracks: BTreeMap::new(),

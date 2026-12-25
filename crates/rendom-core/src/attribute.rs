@@ -121,6 +121,16 @@ pub const PIECE_STATIC: &[(&str, Kind)] = &[
     ("shape", Kind::U32),
 ];
 
+/// Attributes of a copy of a model beside those of a piece. In a table of pieces these names are free for the film.
+pub const COPY_STATIC: &[(&str, Kind)] = &[
+    ("variant", Kind::U32),
+    ("scale", Kind::F32),
+    ("lean", Kind::Vec3),
+];
+
+/// What a table of copies must not hold, because the model says it.
+const OF_THE_MODEL: [&str; 4] = ["full_size", "shape", "anchor_place", "anchor_turn"];
+
 /// Attributes of a piece that operators write anew for each time sample.
 pub const PIECE_MOVING: &[(&str, Kind)] = &[
     ("place", Kind::Vec3),
@@ -304,6 +314,53 @@ impl Table {
                 "attribute.no_size",
                 "a piece has a full size of zero or less".into(),
                 "give each piece its full width, depth and height in metres",
+            ));
+        }
+        errors
+    }
+
+    /// Everything that is wrong with this as a table of copies of so many models.
+    pub fn check_copies(&self, models: usize) -> Vec<Error> {
+        let known: Vec<_> = PIECE_STATIC.iter().chain(COPY_STATIC).copied().collect();
+        let mut errors = self.check(&known, PIECE_MOVING, &["id", "rest_place"]);
+        for name in OF_THE_MODEL {
+            if self.column(name).is_some() {
+                errors.push(refused(
+                    "copies.of_the_model",
+                    format!("a copy has no \"{name}\" of its own: its model has it"),
+                    "remove the column; \"scale\" makes a copy larger or smaller",
+                ));
+            }
+        }
+        if self.i32s("arrive").is_some_and(|a| !a.is_sorted()) {
+            errors.push(refused(
+                "attribute.order",
+                "the copies are not sorted by \"arrive\"".into(),
+                "sort the rows by arrive, then by id",
+            ));
+        }
+        let of = self.u32s("variant").unwrap_or_default();
+        if let Some(row) = of.iter().position(|n| *n as usize >= models) {
+            errors.push(refused(
+                "copies.variant",
+                format!("row {row} takes variant {}, \"of\" names {models}", of[row]),
+                "variants count from 0, in the order of \"of\"",
+            ));
+        }
+        let scales = self.f32s("scale").unwrap_or_default();
+        if let Some(row) = scales.iter().position(|x| *x <= 0.0) {
+            errors.push(refused(
+                "copies.scale",
+                format!("row {row} has the scale {}", scales[row]),
+                "give each copy a scale above 0; 1 is the size of the model",
+            ));
+        }
+        let leans = self.vec3s("lean").unwrap_or_default();
+        if let Some(row) = leans.iter().position(|x| x[2] != 0.0) {
+            errors.push(refused(
+                "copies.lean",
+                format!("row {row} leans by {:?}", leans[row]),
+                "lean is [x, y, 0]: metres sideways for each metre of height",
             ));
         }
         errors

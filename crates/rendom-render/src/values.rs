@@ -7,7 +7,7 @@
 
 use crate::error::of_card;
 use crate::parts::{Film, World};
-use rendom_core::attribute::{Kind, PIECE_MOVING, PIECE_STATIC};
+use rendom_core::attribute::{COPY_STATIC, Kind, PIECE_MOVING, PIECE_STATIC};
 use rendom_core::{Error, Name, Table};
 use rendom_gpu::{Buffer, Device};
 use rendom_graph::{BufferId, Graph as Passes};
@@ -54,13 +54,18 @@ pub fn of_object(scene: &Scene, object: &Object) -> Vec<(Name, Kind)> {
         Build::Solid { extra, operators } => (extra, operators),
         Build::Pieces {
             table, operators, ..
+        }
+        | Build::Copies {
+            table, operators, ..
         } => (table, operators),
         _ => return Vec::new(),
     };
+    let copies = matches!(object.build, Build::Copies { .. });
     let operators = engine_operators();
     let engine = |name: &Name| {
         let mut reads = operators.iter().flat_map(|operator| &operator.reads);
         PIECE_STATIC.iter().any(|(own, _)| *own == name.as_str())
+            || (copies && COPY_STATIC.iter().any(|(own, _)| *own == name.as_str()))
             || reads.any(|port| port.name == *name)
     };
     let columns = table.columns.iter();

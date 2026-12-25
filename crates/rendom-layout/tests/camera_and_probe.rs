@@ -393,6 +393,7 @@ fn range_probe_catches_mid_shot_out_of_frame_on_castle_draft() {
                 build: Default::default(),
             },
         ],
+        models: Default::default(),
         groups: vec![],
         looks,
         tracks: BTreeMap::new(),
