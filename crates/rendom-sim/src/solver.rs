@@ -7,7 +7,7 @@
 //! and speeds it has forgotten the forces between the stones, and the whole pile shivers.
 
 use crate::grid::Grid;
-use crate::mortar::{WITH_THE_WORST, Bond, Joint, Mass, Pair, Prop, pressed, as_one, balance, bonds, broken, grains, harder, parts, strain};
+use crate::mortar::{WITH_THE_WORST, Bond, Joint, Mass, Pair, Prop, pressed, as_one, balance, bonds, broken, harder, parts, strain};
 use crate::plan::{Obstacle, Plan, Start};
 use crate::{LONGEST, STEP, STRETCH};
 use rapier3d::geometry::{ContactData, ContactManifoldData};
@@ -333,7 +333,7 @@ impl World {
             .zip(&plan.starts)
             .map(|(solid, start)| Some((solid.as_ref()?.shape.clone(), pose(start.place, start.turn) * solid.as_ref()?.position)))
             .collect();
-        let grains = grains(plan);
+        let grains = plan.grains();
         world.stones.iter_mut().zip(&grains).for_each(|(stone, grain)| stone.grain = grain[0]);
         let bonds = bonds(plan, &shapes, &grains);
         let (of, count) = parts(plan.starts.len(), bonds.iter().map(|bond| bond.stones.map(|n| n as usize)));

@@ -11,6 +11,7 @@ use rendom_motion::operator::Port;
 use rendom_motion::{Graph, Operator, pieces_at};
 use rendom_core::attribute::PIECE_MOVING;
 use rendom_scene::{Build, Object, Scene};
+use std::collections::BTreeMap;
 
 /// Objects that fall together: their nodes `simulate` have the same name.
 #[derive(Debug, Clone)]
@@ -83,11 +84,29 @@ pub struct Plan {
 const NEAR: i64 = 48;
 /// Thickness of the ground under a plane, in metres, so that nothing falls through at speed.
 const GROUND: f32 = 2.0;
+/// Share of the grains that a blow shatters.
+const SHATTERED: f32 = 0.35;
 /// Water carries no stone.
 const WATER: &str = "material.water";
 
 fn refused(code: &str, message: String, next: impl Into<String>) -> Error {
     Error::new(Failure::Refused, code, message, next)
+}
+
+/// The number of the grain a place lies in: that of the nearest of points strewn one to a cell.
+fn grain(place: Vec3, cell: f32, seed: u32) -> u32 {
+    let own = place.map(|x| (x / cell).floor());
+    let mut best = (f32::INFINITY, 0);
+    for n in 0..27 {
+        let at = add(own, [(n % 3) as f32 - 1.0, (n / 3 % 3) as f32 - 1.0, (n / 9) as f32 - 1.0]);
+        let number = at.iter().fold(seed, |all, x| random::of_element(all ^ (*x as i32 as u32), 50));
+        let dice = [51, 52, 53].map(|k| random::unit(random::of_element(number, k)));
+        let far: f32 = sub(scale(add(at, dice), cell), place).iter().map(|x| x * x).sum();
+        if far < best.0 {
+            best = (far, number);
+        }
+    }
+    best.1
 }
 
 /// The simulations of a scene, in the order they appear.
@@ -250,6 +269,19 @@ impl Plan {
         Ok(())
     }
 
+    /// The small and the large grain of each piece: mortar is weak between them, so a wall breaks into them. The harder
+    /// the mortar, the larger what stays together.
+    pub(crate) fn grains(&self) -> Vec<[u32; 2]> {
+        let [low, high] = self.bounds();
+        let wide = (high[0] - low[0]).max(high[1] - low[1]).max(self.stone());
+        // about the long side of a stone
+        let edge = 2.0 * self.stone();
+        let small = (1.0 + 6.0 * self.fall.mortar * self.fall.mortar) * edge;
+        let cells = [small, (0.4 * wide).max(2.0 * small)];
+        let of = |start: &Start| [0, 1].map(|k| grain(sub(start.place, low), cells[k], self.seed as u32 ^ k as u32));
+        self.starts.iter().map(of).collect()
+    }
+
     /// The blow at one side of the foot, `from`. It pushes outward and to that side. What is near
     /// flies, one patch hard and the next hardly; it dies out with distance upward and to the other side. That side of
     /// a tower stays as a hinge, a tenth of its width, and what stands above falls over the gap.
@@ -265,28 +297,47 @@ impl Plan {
         let side = self.fall.from.to_radians();
         let (side, middle) = ([side.cos(), side.sin()], [0.5 * (low[0] + high[0]), 0.5 * (low[1] + high[1])]);
         let heart = low[2] + (0.2 * tall).min(0.15 * wide);
-        // stones in mortar are not thrown one by one
-        let loose = if self.fall.mortar > 0.0 { 0.0 } else { 1.0 };
-        let hit = |(id, start): (&u32, &Start)| {
-            let dice = |n| random::unit(random::of_element(id ^ seed, n));
-            let out = [start.place[0] - middle[0], start.place[1] - middle[1], start.place[2] - heart];
+        let throw = |place: Vec3, own: f32| {
+            let out = [place[0] - middle[0], place[1] - middle[1], place[2] - heart];
             // 0 at the side that is blown, 1 where the blow has lost half of its force: 0.9 of the width away
             let across = out[0] * side[0] + out[1] * side[1];
             let away = ((0.5 - across / wide) / 0.9).hypot((out[2] / (0.45 * wide)).max(0.0));
-            // a wall breaks in patches: what lies together goes together, one patch hard and the next hardly
-            let patch = out.map(|x| (x / (0.18 * wide)).floor() as i32 as u32);
-            let patch = patch.iter().fold(seed, |all, n| random::of_element(all ^ n, 45));
-            let own = burst * (0.5 + random::unit(patch)) * (1.0 + 0.3 * loose * (dice(40) - 0.5)) / (1.0 + away.powi(8));
             // outward and to the side that is blown, so that nothing stays under what shall fall there
             let way = [out[0] + 0.4 * wide * side[0], out[1] + 0.4 * wide * side[1]];
             let far = way[0].hypot(way[1]).max(0.1 * wide);
             let way = [way[0] / far, way[1] / far, 0.15 + 0.2 * (out[2] / wide).clamp(-0.5, 0.5)];
+            scale(way, burst * own / (1.0 + away.powi(8)))
+        };
+        // what lies together goes together, one patch hard and the next hardly
+        let force = |patch: u32| 0.5 + random::unit(patch);
+        let one = |(id, start): (&u32, &Start)| {
+            let dice = |n| random::unit(random::of_element(id ^ seed, n));
+            let patch = [0, 1, 2].map(|i| ((start.place[i] - middle[i % 2]) / (0.18 * wide)).floor() as i32 as u32);
+            let patch = patch.iter().fold(seed, |all, n| random::of_element(all ^ n, 45));
+            let push = throw(start.place, force(patch) * (0.85 + 0.3 * dice(40)));
             let edge = start.size.iter().copied().fold(0.05, f32::max);
             let twist = [dice(42) - 0.5, dice(43) - 0.5, dice(44) - 0.5];
-            let edge = edge / loose.max(1e-6);
-            [scale(way, own), scale(add(cross([0.0, 0.0, 1.0], way), twist), 0.4 * own / edge)]
+            let hard = push.iter().map(|x| x * x).sum::<f32>().sqrt();
+            [push, add(scale(cross([0.0, 0.0, 1.0], push), 0.4 / edge), scale(twist, 0.4 * hard / edge))]
         };
-        self.blow = self.ids.iter().zip(&self.starts).map(hit).collect();
+        if self.fall.mortar > 0.0 {
+            let grains = self.grains();
+            let mut middles: BTreeMap<u32, (Vec3, f32)> = BTreeMap::new();
+            for (start, [grain, _]) in self.starts.iter().zip(&grains).filter(|(start, _)| start.size[0] > 0.0) {
+                let (sum, count) = middles.entry(*grain).or_default();
+                (*sum, *count) = (add(*sum, start.place), *count + 1.0);
+            }
+            let fly = |((id, start), [grain, _]): ((&u32, &Start), &[u32; 2])| {
+                if start.size[0] <= 0.0 || random::unit(random::of_element(*grain, 46)) < SHATTERED {
+                    return one((id, start));
+                }
+                let (sum, count) = middles[grain];
+                [throw(scale(sum, 1.0 / count), force(random::of_element(*grain, 45))), [0.0; 3]]
+            };
+            self.blow = self.ids.iter().zip(&self.starts).zip(&grains).map(fly).collect();
+            return;
+        }
+        self.blow = self.ids.iter().zip(&self.starts).map(one).collect();
     }
 
     /// The lowest and highest place of the pieces.

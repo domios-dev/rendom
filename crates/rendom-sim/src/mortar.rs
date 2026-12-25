@@ -74,23 +74,6 @@ pub(crate) struct Joint {
     pub pull: f32,
 }
 
-/// The number of the grain a place lies in: that of the nearest of points strewn one to a cell.
-fn grain(place: Vector, cell: f32, seed: u32) -> u32 {
-    let own = (place / cell).floor();
-    let mut best = (f32::INFINITY, 0);
-    for n in 0..27 {
-        let at = own + Vector::new((n % 3) as f32 - 1.0, (n / 3 % 3) as f32 - 1.0, (n / 9) as f32 - 1.0);
-        let number = at.to_array().iter().fold(seed, |all, x| random::of_element(all ^ (*x as i32 as u32), 50));
-        let dice = |k| random::unit(random::of_element(number, k));
-        let point = (at + Vector::new(dice(51), dice(52), dice(53))) * cell;
-        let far = (point - place).length_squared();
-        if far < best.0 {
-            best = (far, number);
-        }
-    }
-    best.1
-}
-
 /// The size of the polygon these points of a plane span, and their middle.
 fn face(points: &[Vector], normal: Vector) -> (f32, Vector) {
     let middle = points.iter().sum::<Vector>() / points.len() as f32;
@@ -107,21 +90,6 @@ fn face(points: &[Vector], normal: Vector) -> (f32, Vector) {
     let next = around.iter().cycle().skip(1);
     let area: f32 = around.iter().zip(next).map(|(a, b)| 0.5 * a.1.cross(b.1).dot(normal)).sum();
     (area, middle)
-}
-
-/// The small and the large grain of each piece. The harder the mortar, the larger what stays together.
-pub(crate) fn grains(plan: &Plan) -> Vec<[u32; 2]> {
-    let [low, high] = plan.bounds();
-    let wide = (high[0] - low[0]).max(high[1] - low[1]).max(plan.stone());
-    // about the long side of a stone
-    let edge = 2.0 * plan.stone();
-    let small = (1.0 + 6.0 * plan.fall.mortar * plan.fall.mortar) * edge;
-    let cells = [small, (0.4 * wide).max(2.0 * small)];
-    let of = |start: &crate::plan::Start| {
-        let place = Vector::from(start.place) - Vector::from(low);
-        [0, 1].map(|k| grain(place, cells[k], plan.seed as u32 ^ k as u32))
-    };
-    plan.starts.iter().map(of).collect()
 }
 
 /// All bonds between the pieces of a plan when they come loose. `shapes` are their bodies with the pose in the world.

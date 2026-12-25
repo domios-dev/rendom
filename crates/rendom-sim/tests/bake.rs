@@ -342,12 +342,12 @@ fn bytes<const N: usize>(list: &[[f32; N]]) -> Vec<u8> {
 
 const GOLD: &str = "2f4f3c11d622e529732e0a158ccb7bd667fd731d7e42e5a2210608c91724be7e";
 
-/// A tower of loose bricks, 8 around and 40 high, on flat ground, that breaks at 1 s.
+/// A tower of loose bricks, 16 around and 40 high, on flat ground, that breaks at 1 s.
 fn tower(mortar: f32, burst: f32, from: f32, seconds: f32) -> Value {
-    let (around, courses) = (8, 40);
+    let (around, courses) = (16, 40);
     let count = around * courses;
     let angle = |i: usize| ((i % around) as f32 + 0.5 * (i / around % 2) as f32) * std::f32::consts::TAU / around as f32;
-    let place = |i: usize| [angle(i).cos(), angle(i).sin(), 0.15 + 0.3 * (i / around) as f32];
+    let place = |i: usize| [2.0 * angle(i).cos(), 2.0 * angle(i).sin(), 0.15 + 0.3 * (i / around) as f32];
     let turn = |i: usize| [0.0, 0.0, (0.5 * angle(i)).sin(), (0.5 * angle(i)).cos()];
     let mut film = film(1);
     film["film"] = json!({});
@@ -380,8 +380,8 @@ fn a_tower_in_mortar_stands_untouched_and_falls_to_the_side_of_the_blow() {
     let (_, most) = moved(&stage, 2.0);
     assert!(most < 0.01, "nobody touched it, and a stone moved {most} m");
     // the height of the blown one shows that it is down, its mean way to which side
-    for (from, side) in [(0.0_f32, [1.0, 0.0]), (180.0, [-1.0, 0.0]), (270.0, [0.0, -1.0])] {
-        let stage = Stage::new(tower(0.4, 14.0, from, 4.0));
+    for (from, side) in [(0.0_f32, [1.0, 0.0]), (90.0, [0.0, 1.0]), (180.0, [-1.0, 0.0]), (270.0, [0.0, -1.0])] {
+        let stage = Stage::new(tower(0.4, 20.0, from, 4.0));
         stage.bake();
         let (mean, _) = moved(&stage, 4.0);
         let along = mean[0] * side[0] + mean[1] * side[1];
