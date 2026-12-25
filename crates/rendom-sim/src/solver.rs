@@ -296,7 +296,7 @@ impl World {
         set.dt = (STEP as f64 / FINE as f64 / TICKS_PER_SECOND as f64) as f32;
         set.length_unit = plan.stone().clamp(0.02, 5.0);
         // Three times as stiff as the engine's own value. With 10,000 stones the deepest overlap falls from 67 to
-        // 9 mm and the work stays the same (examples/measure.rs).
+        // 9 mm and the work stays the same (examples/measure_sim.rs).
         set.contact_softness.natural_frequency = 90.0;
         // the slots of our contacts are kept from step to step; see `Ground::meet`
         set.contact_clustering = false;
