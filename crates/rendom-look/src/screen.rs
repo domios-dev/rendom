@@ -4,7 +4,7 @@
 use crate::kinds;
 use bytemuck::{NoUninit, Pod, Zeroable};
 use rendom_core::math::{Turn, Vec3, add, rotate, rotate_back, scale, sub};
-use rendom_core::{Error, Name, PieceRest};
+use rendom_core::{Error, Failure, Name, PieceRest, Strikes, Tick};
 use rendom_graph::BufferId;
 use rendom_scene::{Build, Fit, Object, Scene, Seen};
 use rendom_shading::Post;
@@ -101,15 +101,41 @@ const MOST_CELLS: usize = 1024;
 
 /// All things with a screen, in the order of the scene, and behind them those in its models. In a model the box lies in
 /// the space of the model.
-pub(crate) fn screens(scene: &Scene) -> Result<Vec<Screen>, Error> {
+pub(crate) fn screens(scene: &Scene, strikes: &Strikes) -> Result<Vec<Screen>, Error> {
     let mut all = Vec::new();
     // the copies of a model are too many for lamps: their screens are seen, and shine by the light that goes on from there
     let ours = scene.objects.iter().map(|object| (object, true));
     for (object, shines) in ours.chain(scene.model_objects().map(|object| (object, false))) {
         let look = scene.looks.get(&object.look);
-        if look.is_some_and(|look| look.kind.as_str() == kinds::SCREEN) {
-            all.push(screen(object, shines)?);
+        let Some(look) = look.filter(|look| look.kind.as_str() == kinds::SCREEN) else {
+            continue;
+        };
+        let mut screen = screen(object, shines)?;
+        // A lamp has to be known here and not only on the card. A screen that an operator of the film moves is seen all the
+        // same; only who asks for its light by name hears that there is none.
+        if screen.moves
+            && !screen.cells.is_empty()
+            && let Err(error) = object.pieces_at(strikes, Tick(0))
+        {
+            let asked = look.values.iter().any(|(name, cast)| name.as_str() == "cast" && cast.iter().any(|x| *x > 0.0));
+            if error.code != "operator.no_cpu_version" {
+                return Err(error);
+            }
+            if asked {
+                let message = format!(
+                    "the look \"{}\" asks for light of the screen \"{}\" (cast), but {}: where it is, is known only on the card",
+                    object.look, object.name, error.message
+                );
+                return Err(Error::new(
+                    Failure::Refused,
+                    "look.screen_light",
+                    message,
+                    "leave out `cast`, then the screen only glows; or move it by operators of the engine",
+                ));
+            }
+            screen.cells.clear();
         }
+        all.push(screen);
     }
     Ok(all)
 }
@@ -286,7 +312,7 @@ mod tests {
         let scene = json!({"schema": "rendom.scene/1", "name": "t", "frame": [9, 16], "seed": 1, "objects": [object],
             "looks": {"film": {"kind": "material.screen", "picture": {"source": "a.png"}}}, "shots": []});
         let scene: Scene = serde_json::from_value(scene).unwrap();
-        screens(&scene).unwrap().remove(0)
+        screens(&scene, &Strikes::default()).unwrap().remove(0)
     }
 
     fn close(a: Vec3, b: Vec3) {
@@ -310,6 +336,27 @@ mod tests {
             close(two.size, one.size);
             close(rotate(two.turn, [1.0, 0.0, 0.0]), rotate(one.turn, [1.0, 0.0, 0.0]));
         }
+    }
+
+    /// Where an operator of the film moves a screen is known only on the card: it is seen, without light. Who asks for its
+    /// light hears which one it is.
+    #[test]
+    fn a_screen_that_the_film_moves_is_seen_and_gives_no_light() {
+        let scene = |values: serde_json::Value| -> Scene {
+            serde_json::from_value(json!({"schema": "rendom.scene/1", "name": "t", "frame": [9, 16], "seed": 1, "shots": [],
+                "film": {"operators": [{"name": "sink", "about": "down", "file": "sink.slang", "parameters": {},
+                    "reads": [{"name": "place", "kind": "vec3"}], "writes": [{"name": "place", "kind": "vec3"}]}]},
+                "looks": {"film": {"kind": "material.screen", "picture": {"source": "a.png"}, "values": values}},
+                "objects": [{"name": "s", "class": "free", "size": [2, 0.1, 4], "at": [0, 0, 2], "look": "film",
+                    "build": {"kind": "solid", "operators": [{"name": "down", "operator": "sink"}]}}]}))
+            .unwrap()
+        };
+        let quiet = screens(&scene(json!({})), &Strikes::default()).unwrap();
+        assert!(quiet[0].moves && quiet[0].cells.is_empty());
+        assert!(screens(&scene(json!({"cast": [0]})), &Strikes::default()).unwrap()[0].cells.is_empty());
+        let error = screens(&scene(json!({"cast": [2]})), &Strikes::default()).err().unwrap();
+        assert_eq!(error.code, "look.screen_light");
+        assert!(error.message.contains("\"s\"") && error.message.contains("\"sink\""), "{}", error.message);
     }
 
     /// One piece that leans takes its picture along.
