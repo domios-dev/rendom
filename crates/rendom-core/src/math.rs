@@ -76,6 +76,18 @@ pub fn rotate_back(turn: Turn, v: Vec3) -> Vec3 {
     rotate([-turn[0], -turn[1], -turn[2], turn[3]], v)
 }
 
+/// First `b`, then `a`.
+pub fn turn_after(a: Turn, b: Turn) -> Turn {
+    let [ax, ay, az, aw] = a;
+    let [bx, by, bz, bw] = b;
+    [
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    ]
+}
+
 /// The turn from `a` (0) to `b` (1) by the shorter way at even speed.
 pub fn slerp(a: Turn, b: Turn, t: f32) -> Turn {
     let mut cos = (0..4).map(|i| a[i] * b[i]).sum::<f32>();

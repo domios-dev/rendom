@@ -63,6 +63,7 @@ impl Geometry {
             let object = scene.objects.iter().find(|o| o.id() == group.object);
             let look = object.and_then(|object| scene.looks.get(&object.look));
             pieces.push(Stones {
+                copies: None,
                 rest,
                 seen: object.map_or(Seen::Both, |object| seen(object.seen)),
                 casts: group.casts,
@@ -83,6 +84,7 @@ impl Geometry {
             }),
         };
         let there = There {
+            models: Vec::new(),
             pieces,
             planes: planes
                 .map(|o| Plane::new(o.id(), o.at, o.turn(), o.size).seen_by(seen(o.seen), o.casts))

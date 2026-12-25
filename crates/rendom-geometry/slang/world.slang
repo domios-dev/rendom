@@ -43,6 +43,7 @@ struct WorldParams
     float widest;        // of all pieces with a shape: no ray stays longer in one of their boxes
     uint has_boxes;      // beside the shapes
     uint goes_on;        // 1: each ray starts at a hit that is known
+    uint first_body;     // with copies: the row of the first body of a model
 };
 [[vk::push_constant]] ConstantBuffer<WorldParams> params;
 
@@ -52,7 +53,10 @@ static uint seen_by = params.seen;
 RaytracingAccelerationStructure flying;
 RaytracingAccelerationStructure landed;
 RaytracingAccelerationStructure unlit;   // pieces that light does not notice
-StructuredBuffer<PieceRest> rest;
+#include "rest.slang"
+#if COPY_BITS
+StructuredBuffer<uint> body_objects;     // for each body of a model the number of its stone
+#endif
 StructuredBuffer<PieceNow> now;
 StructuredBuffer<float> depths;      // of the relief of each object, 0: plain boxes
 StructuredBuffer<Stone> stones;
@@ -117,8 +121,73 @@ struct OwnRay
     float3 way;
 };
 
+#if COPY_BITS
+// A body in a copy, in the space of the model but in metres: how the copy stands, and what it has grown to.
+struct Copied
+{
+    PieceNow now;
+    CopyRest rest;
+    float3 grown;        // 1 at full size
+    PieceRest body;
+};
+
+Copied copiedAt(uint row, bool at_rest)
+{
+    Copied c;
+    uint copy = pieceRow(row);
+    c.now = pieceAt(copy, at_rest);
+    c.rest = copy_rest[copy];
+    c.grown = c.now.size / rest[copy].full_size;
+    c.body = scaledBody(rest[storedRow(row)], c.rest.scale);
+    return c;
+}
+
+float3 intoCopy(Copied c, float3 way) { return rotateBack(c.now.turn, leanBy(-c.rest.lean, way)) / c.grown; }
+
+// A normal in the space of the body, brought into the world. A lean moves it the other way than a place.
+float3 normalOf(Copied c, float3 normal)
+{
+    float3 n = rotate(c.now.turn, rotate(c.body.rest_turn, normal) / c.grown);
+    n.z -= dot(c.rest.lean, n.xy);
+    return normalize(n);
+}
+
+// `way` keeps the length that makes the distance along the ray the same as in the world.
+OwnRay ownRayInCopy(Ray ray, uint row, bool at_rest)
+{
+    Copied c = copiedAt(row, at_rest);
+    OwnRay own;
+    own.block.size = c.body.full_size;
+    own.block.to_anchor = -c.body.anchor_place;
+    own.block.anchor_turn = c.body.anchor_turn;
+    own.block.pattern_offset = c.body.pattern_offset + rest[pieceRow(row)].pattern_offset;
+    own.block.seed = randomOfElement(rest[pieceRow(row)].seed, c.body.seed);
+#if SHAPES
+    own.block.shaped = false;
+#endif
+    own.from = rotateBack(c.body.rest_turn, intoCopy(c, ray.from - c.now.place) - c.body.rest_place);
+    own.way = rotateBack(c.body.rest_turn, intoCopy(c, ray.way));
+    return own;
+}
+
+// The row of what a ray met: a piece, or the body of a copy whose triangle it is.
+uint rowMet(uint instance, uint triangle)
+{
+    return copy_rest[instance].first == NO_COPY ? instance : rowInCopy(instance, triangle / 12);
+}
+uint sideMet(uint triangle) { return triangle % 12 / 2; }
+uint objectMet(uint row, uint object) { return isInCopy(row) ? body_objects[storedRow(row) - params.first_body] : object; }
+#else
+uint rowMet(uint instance, uint triangle) { return instance; }
+uint sideMet(uint triangle) { return triangle / 2; }
+uint objectMet(uint row, uint object) { return object; }
+#endif
+
 OwnRay ownRay(Ray ray, uint row, bool at_rest)
 {
+#if COPY_BITS
+    if (isInCopy(row)) return ownRayInCopy(ray, row, at_rest);
+#endif
     PieceRest r = rest[row];
     PieceNow n = pieceAt(row, at_rest);
     float3 middle = r.anchor_place * (1.0 - n.size / r.full_size);
@@ -555,13 +624,13 @@ uint anyPiece(RaytracingAccelerationStructure pieces, bool at_rest, Ray ray)
     uint answer = 0, seen_row = NO_PIECE;
     while (q.Proceed())
     {
-        uint row = q.CandidateInstanceID();
+        uint row = rowMet(q.CandidateInstanceID(), q.CandidatePrimitiveIndex());
         if (row == seen_row) continue;
         seen_row = row;
-        uint object = q.CandidateInstanceContributionToHitGroupIndex();
+        uint object = objectMet(row, q.CandidateInstanceContributionToHitGroupIndex());
 #if SHAPES
         // shapes are searched by nearestShapes, which ends as soon as one is surely met
-        if (shape_of[row] != 0 && params.only_unlit == 0) continue;
+        if (shape_of[q.CandidateInstanceID()] != 0 && params.only_unlit == 0) continue;
 #endif
         float depth = depths[object];
         bool plain = carvedShare(depth, params.pixel * (ray.travelled + q.CandidateTriangleRayT())) <= 0.0;
@@ -609,7 +678,8 @@ Found nearestPieces(Ray ray, bool any, inout Carving carving)
         bool done = q.CommittedStatus() != COMMITTED_TRIANGLE_HIT;
         if (!done)
         {
-            uint row = q.CommittedInstanceID(), object = q.CommittedInstanceContributionToHitGroupIndex();
+            uint row = rowMet(q.CommittedInstanceID(), q.CommittedPrimitiveIndex());
+            uint object = objectMet(row, q.CommittedInstanceContributionToHitGroupIndex());
             float depth = depths[object], way_there = ray.travelled + q.CommittedRayT();
             bool plain = carvedShare(depth, params.pixel * way_there) <= 0.0;
             if (plain && any)
@@ -619,7 +689,7 @@ Found nearestPieces(Ray ray, bool any, inout Carving carving)
             }
             OwnRay own = ownRay(ray, row, at_rest);
             // the unit box has two triangles for each side: -x +x -y +y -z +z
-            uint side = q.CommittedPrimitiveIndex() / 2, axis = side / 2;
+            uint side = sideMet(q.CommittedPrimitiveIndex()), axis = side / 2;
             float3 face = float3(0.0), half_size = 0.5 * own.block.size;
             face[axis] = (side & 1) != 0 ? 1.0 : -1.0;
             if (plain)

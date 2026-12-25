@@ -92,6 +92,7 @@ impl Set {
 
     fn pieces(&self, stone: Option<Stone>) -> Pieces<'_> {
         Pieces {
+            copies: None,
             rest: &self.rest,
             stone,
             seen: Seen::Both,
@@ -534,6 +535,7 @@ fn a_box_as_a_shape_is_the_box() {
         })
         .collect();
     let boxes = Pieces {
+        copies: None,
         shapes: Shapes::default(),
         ..shaped.pieces(None)
     };

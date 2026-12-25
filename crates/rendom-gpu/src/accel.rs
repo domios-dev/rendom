@@ -92,6 +92,12 @@ impl Kind {
     }
 }
 
+/// The triangles of [`Device::unit_box`], two for each side: -x +x -y +y -z +z. Corner `c` lies at the high end of axis
+/// `a` where bit `a` of `c` is set.
+pub const UNIT_BOX_SIDES: [u32; 36] = [
+    0, 2, 6, 0, 6, 4, 1, 5, 7, 1, 7, 3, 0, 4, 5, 0, 5, 1, 2, 3, 7, 2, 7, 6, 0, 1, 3, 0, 3, 2, 4, 6, 7, 4, 7, 5,
+];
+
 impl Device {
     /// Room for a structure over the triangles of a mesh. Build it with `Commands::build` or in a pass list.
     pub fn mesh_accel(&self, name: &str, mesh: Mesh) -> Result<Accel> {
@@ -125,17 +131,13 @@ impl Device {
 
     /// The unit box, corners at -1 and 1, built and ready: the shape of all pieces.
     pub fn unit_box(&self) -> Result<Accel> {
-        const SIDES: [u32; 36] = [
-            0, 2, 6, 0, 6, 4, 1, 5, 7, 1, 7, 3, 0, 4, 5, 0, 5, 1, 2, 3, 7, 2, 7, 6, 0, 1, 3, 0, 3,
-            2, 4, 6, 7, 4, 7, 5,
-        ];
         let corners: Vec<[f32; 3]> = (0..8)
             .map(|c| [0, 1, 2].map(|axis| if c >> axis & 1 == 1 { 1.0 } else { -1.0 }))
             .collect();
         let mesh = Mesh {
             corners: self.upload("unit box corners", &corners)?,
             corner_count: 8,
-            indices: self.upload("unit box indices", &SIDES)?,
+            indices: self.upload("unit box indices", &UNIT_BOX_SIDES)?,
             triangles: 12,
         };
         let shape = self.mesh_accel("unit box", mesh)?;

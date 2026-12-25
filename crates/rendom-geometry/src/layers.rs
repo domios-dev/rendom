@@ -175,6 +175,10 @@ impl Now {
             Some(values) if kernel.layout().param(VALUES).is_some() => pass.read(VALUES, values),
             _ => pass,
         };
+        let pass = match self.copies {
+            Some(([copy_rest, ..], _)) => pass.read("copy_rest", copy_rest),
+            None => pass,
+        };
         pass.constants("params", &params)
             .read("rays", rays)
             .read("hits", hits)
@@ -221,6 +225,10 @@ impl Now {
             .read("objects", objects)
             .read("rest", self.graph_rest)
             .read("hits", hits);
+        let pass = match self.copies {
+            Some(([copy_rest, ..], _)) => pass.read("copy_rest", copy_rest),
+            None => pass,
+        };
         if sample == 0 {
             pass.write("share", share)
         } else {
