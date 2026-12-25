@@ -10,14 +10,14 @@ use crate::commands::{
     default_job_dir_for_scene, default_out_dir, format_extension, frame_file_path, load_time, log,
     of_job, of_output, parse_range, read_scene_revision, shown, total_frames, usage_error,
 };
-use crate::commands::drawn::{Drawn, identities, ranges, verify_existing_frame};
+use crate::commands::drawn::{Drawn, OtherEngine, identities, kept, ranges, verify_existing_frame};
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use rendom_check::{IntegrityConfig, check_frame};
 use rendom_core::{Envelope, Error, Failure};
 use rendom_gpu::{Device, DeviceOptions, Speed};
 use rendom_jobs::{
     ClaimStatus, DrawError, FailedFrame, FrameOrder, FrameRecord, FrameSpec, FrameTicket,
-    JobConfig, JobMode, JobQueue, JobSpec, Progress, TicketFail, TicketFinish,
+    JobConfig, JobMode, JobQueue, JobSpec, Progress, TicketFail, TicketFinish, recorded_frames,
 };
 use rendom_output::{
     ExrWriteOptions, FrameWriteJob, FrameWriter, FrameWriterConfig, OutputError, OutputTarget,
@@ -491,7 +491,7 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
 
     let identities = identities(scene, time, &shaders, &quality, start_frame..end_frame)?;
     let frame_specs = (start_frame..end_frame).zip(identities);
-    let frame_specs = frame_specs.map(|(frame, own)| FrameSpec::new(frame, own.0.to_vec())).collect();
+    let frame_specs = frame_specs.map(|(frame, own)| FrameSpec::new(frame, kept(&own))).collect();
 
     let job_spec = JobSpec::new(frame_specs).with_config(JobConfig {
         mode: asked.mode,
@@ -501,6 +501,8 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         ..JobConfig::default()
     });
 
+    // read before the first new frame takes the place of an old one
+    let records = recorded_frames(&asked.job_dir).map_err(of_job)?;
     let out_dir_for_verify = asked.out_dir.clone();
     let file_format = quality.file;
     let queue = JobQueue::open_with_verify(&asked.job_dir, job_spec, move |rec: &FrameRecord| {
@@ -521,6 +523,10 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
 
     let plan = queue.plan().clone();
     log("jobs", &plan.summary_message);
+    let other_engine = OtherEngine::among(&plan.out_of_date, &records);
+    if !other_engine.frames.is_empty() {
+        log("jobs", other_engine.words());
+    }
 
     if plan.nothing_to_draw {
         let progress = queue.progress().map_err(of_job)?;
@@ -891,7 +897,7 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         .map(|(name, (ms, runs))| json!({ "name": name, "ms": ms, "runs": runs }))
         .collect();
 
-    let status_message = format!(
+    let mut status_message = format!(
         "Finished {}/{} frames (this worker drew {}, {} of them with remembered light, {:.1} frames/h, GPU idle {:.1}%).",
         progress.done,
         progress.total,
@@ -900,6 +906,12 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         progress.frames_per_hour,
         gpu_idle_share * 100.0,
     );
+    if !other_engine.frames.is_empty() {
+        status_message += &format!(
+            " {} frames were drawn by another version of the engine before and are out of date.",
+            other_engine.frames.len()
+        );
+    }
     log("cli", &status_message);
 
     let next = next_commands(asked, quality_name, start_frame, end_frame);
@@ -922,6 +934,7 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         "status_message": status_message,
         "drawn_by_this_worker": drawn_by_this_worker,
         "late_results_ignored": late_ignored,
+        "by_another_engine": other_engine.json(),
         "plan": plan_json(&plan),
         "progress": progress_json(&progress),
         "remembered": {"frames": remembered.0, "samples": remembered.1, "bytes": remembered.2,
@@ -1088,7 +1101,7 @@ fn dry_run_answer(
         "nothing_to_draw": nothing,
         "status_message": match nothing {
             true => "All frames are up to date; nothing to draw.".to_owned(),
-            false => format!("{}; {} would be drawn.", drawn.words(), drawn.to_draw()),
+            false => format!("{} would be drawn: {}.", drawn.to_draw(), drawn.words()),
         },
         "frames": drawn.json(),
         "size": quality.size,
@@ -1133,6 +1146,7 @@ fn write_job_manifest(
         "format": format_extension(quality.file),
         "rate": [loaded_time.time.rate.parts().0, loaded_time.time.rate.parts().1],
         "folder": std::env::current_dir().map(|folder| shown(&folder)).unwrap_or_default(),
+        "engine": rendom_render::ENGINE,
         "shaders": shaders.iter().map(|(file, _)| file).collect::<Vec<_>>(),
     });
     let mut bytes = serde_json::to_vec_pretty(&manifest).expect("manifest json serializes");

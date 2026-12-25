@@ -92,6 +92,14 @@ fn the_program_draws_alone_and_a_switch_shows_changed_shaders() {
     let away = Away::new();
     let drawn = away.still("program.png", None);
     assert_eq!(drawn["ok"], true, "{drawn}");
+    let job = away.run(&["render", "draft", "--scene", "scene.json", "--range", "24f..25f", "--out", "drawn"], None);
+    assert_eq!(job["ok"], true, "{job}");
+    let list = Path::new(job["data"]["job_dir"].as_str().unwrap()).join("job.json");
+    let list: Value = serde_json::from_slice(&std::fs::read(away.0.path().join(list)).unwrap()).unwrap();
+    let list: Vec<&str> = list["shaders"].as_array().unwrap().iter().map(|name| name.as_str().unwrap()).collect();
+    for name in ["look/surface.slang", "rendom/shading/stone.slang", "rendom/accel.slang"] {
+        assert!(list.contains(&name), "the identity of a frame leaves out {name}: {list:?}");
+    }
     let doctor = |tree| away.run(&["doctor", "--min-free-gb", "0"], tree);
     assert_eq!(doctor(None)["data"]["engine_shaders"]["source"], "program");
 
@@ -108,6 +116,16 @@ fn the_program_draws_alone_and_a_switch_shows_changed_shaders() {
     assert_eq!(named, tree.unwrap().to_string_lossy().replace('\\', "/"));
     assert_eq!(away.still("tree.png", tree)["ok"], true);
     assert!(away.bytes("tree.png") == away.bytes("program.png"));
+
+    // the frame counts as drawn with that tree too, until a shader of it changes, a shared one as well
+    let again = |tree| {
+        let words = ["render", "draft", "--scene", "scene.json", "--range", "24f..25f", "--out", "drawn", "--dry-run"];
+        away.run(&words, tree)["data"]["frames"]["up_to_date"]["count"].clone()
+    };
+    assert_eq!((again(None), again(tree)), (1.into(), 1.into()));
+    let stone = tree.unwrap().join("crates/rendom-shading/slang/rendom/shading/stone.slang");
+    std::fs::write(&stone, format!("{}\n// another\n", std::fs::read_to_string(&stone).unwrap())).unwrap();
+    assert_eq!((again(None), again(tree)), (1.into(), 0.into()));
 
     // a changed one is seen at once, and only through the switch
     let finish = tree.unwrap().join("crates/rendom-look/slang/finish.slang");
