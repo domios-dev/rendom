@@ -1,102 +1,102 @@
 {
   "camera": {
-    "bytes": 45429,
-    "example_sha256": "d437585b1124e6173d79e275610b19f94893cece976920864cd9956cbf7ed5ca",
+    "bytes": 44177,
+    "example_sha256": "128cf81cae1cbd60160478c22c8add3f1650ce2fd6d86072ae65c0800146aba2",
     "height": 347,
     "width": 195
   },
   "changing": {
-    "bytes": 49802,
-    "example_sha256": "80da4178a85838dbf901d1c394f8c0ce6bf2003289709e0b9b2b2120ce593271",
+    "bytes": 49804,
+    "example_sha256": "7c363b1bc9dea371feed22eeef9cff50757433d2f99ad5b87efb996584443b57",
     "height": 347,
     "width": 195
   },
   "clock": {
-    "bytes": 60575,
-    "example_sha256": "1944d9233d2a32696fe6964d7ec2b39d4c160468d663951d8ba6b46bbca3e8c9",
+    "bytes": 49179,
+    "example_sha256": "e2d1d3d3845de660080e3a60dae98de46e8904b607d1ca46d584411bad21012b",
     "height": 390,
     "width": 294
   },
   "errors": {
-    "bytes": 29127,
+    "bytes": 30693,
     "example_sha256": "257e5230cd67f3fead86bedcef2d4c01e45e9aaf80a1963fef935871d9617588",
-    "height": 340,
+    "height": 384,
     "width": 540
   },
   "finish": {
-    "bytes": 53538,
-    "example_sha256": "113d420c0ac8ee3385500be303b3ff85a31e9b01d85645ece7d85f432433995b",
+    "bytes": 61412,
+    "example_sha256": "e15dfebd1a70e86d12578043f838df276e8a58217179009fe2a895007f6950f9",
     "height": 347,
     "width": 195
   },
   "fog": {
-    "bytes": 49856,
-    "example_sha256": "52ca94ac7f930b0c46be122f4f527137cd4fffc786f621b19bc2baec3467fae6",
+    "bytes": 48536,
+    "example_sha256": "57ec8bb87a978a43d350fa08add19537c561057282e0ecb7f9e2bc29ed62b072",
     "height": 347,
     "width": 195
   },
   "lights": {
-    "bytes": 46199,
-    "example_sha256": "0248044b7459998745c969c99a17cf0246c9af9b5927f92b6d5ac23414d2ace3",
+    "bytes": 45358,
+    "example_sha256": "a816ffced788cc5714003a828eb2b96702cbafad34ea70c15e89b10cfd1e2a72",
     "height": 295,
     "width": 166
   },
   "looking": {
-    "bytes": 45728,
-    "example_sha256": "e40370a93009fd3f793dd54679cd73c8d1830f59532ba7cc558ecd4a59ea942d",
+    "bytes": 45731,
+    "example_sha256": "a6f2fbc91730681d6a0d2d35ceb863ce83c78fc587dac965e141ea5375cb89aa",
     "height": 347,
     "width": 195
   },
   "materials": {
-    "bytes": 54214,
-    "example_sha256": "19a4aa8efe078d21c9c395845955cac502666fcd9586ad449276de4180e5e9a2",
-    "height": 295,
-    "width": 166
+    "bytes": 50560,
+    "example_sha256": "acef2efaf68052fe6726bdaad9b2400f144bad54689eea087a8a6d9e37f88c71",
+    "height": 347,
+    "width": 195
   },
   "motions": {
-    "bytes": 55167,
-    "example_sha256": "45e8653bdcec4bfc314d700f7569bb00994fd35d8b329ec3414f27b4542f21cd",
+    "bytes": 55152,
+    "example_sha256": "bc5ad849080213de9bcaa6a191e6d9da3a45406f3594518477d511349201460d",
     "height": 275,
     "width": 390
   },
   "parts": {
-    "bytes": 56316,
-    "example_sha256": "aeb5c3615d60400a4d2fc12b8f3fc8f294c86f2b28b92108b6fadf3c3f6ef79f",
-    "height": 295,
-    "width": 166
-  },
-  "pictures": {
-    "bytes": 55920,
-    "example_sha256": "08887b1de8639e0feefa9a99a445bd07db09029b0823152509b75e670d493c1c",
+    "bytes": 47479,
+    "example_sha256": "de283f355dae8b056cf7526322782dceec45a8358f0ceff4cf0b5fc2074e85c6",
     "height": 347,
     "width": 195
   },
+  "pictures": {
+    "bytes": 49058,
+    "example_sha256": "1d864c833e8d74d4c3b7769090940e50695d5af091689b527d325e85fc32ad15",
+    "height": 295,
+    "width": 166
+  },
   "places": {
-    "bytes": 47059,
-    "example_sha256": "13e8c3f427b1ff4bff5a3178d8fe0ebdbba7ea908c48d76c4dc2b72c68ca9ea0",
+    "bytes": 46584,
+    "example_sha256": "735d2805de763d055cba80aca2be7cd9684958c7ec042d9d4a0719ed260f0a0b",
     "height": 347,
     "width": 195
   },
   "rendering": {
-    "bytes": 45728,
-    "example_sha256": "96ef22c0b359336b8fb4bebcd27e52d5126092ec0d5ae9ab5e94bac2bfd22e60",
-    "height": 347,
-    "width": 195
+    "bytes": 45048,
+    "example_sha256": "79360748be0ed568e77fc9ebed875f4e60f08dcd62f9b644ec3f116866e4fc5a",
+    "height": 295,
+    "width": 166
   },
   "scene": {
-    "bytes": 54311,
-    "example_sha256": "f2161a1fa9985b59651bb745e975c300c86315faa50b23ce64f373ac88e90e5a",
+    "bytes": 54308,
+    "example_sha256": "6afa3f75f8016cef0fcaa978fe00eaed72ecd25777567154fdfc86400ee30894",
     "height": 295,
     "width": 166
   },
   "shaders": {
-    "bytes": 59024,
-    "example_sha256": "c1a8a355d1474df563a16bc077c04590cecbae26672625d4a2a9e9c215fc2d47",
+    "bytes": 54041,
+    "example_sha256": "994d754310638d44c56209bb9b7a549ea8dcc583b120e0d5d9a015863ddb2704",
     "height": 347,
     "width": 195
   },
   "sheets": {
-    "bytes": 60394,
+    "bytes": 60392,
     "example_sha256": "850e8456f2f14a27d8ca9eabab3a15000f16ff9454d3d94df4d13b7d55fa38a6",
     "height": 247,
     "width": 332
@@ -108,32 +108,32 @@
     "width": 540
   },
   "sky": {
-    "bytes": 50049,
-    "example_sha256": "d8c9a464e215dc438ced3b025c67b9150025994ef46bbce78499e6f5dfcdbd79",
+    "bytes": 46649,
+    "example_sha256": "07883ed0db8c3f07ed2e733a4689730023ad1d38b261c34178bfc5cded12a6fe",
     "height": 347,
     "width": 195
   },
   "start": {
-    "bytes": 46883,
+    "bytes": 46878,
     "example_sha256": "96265939708ccc7a0aa43bd588ecdfa26c2e23013e1f42616055f43430603230",
     "height": 295,
     "width": 166
   },
   "tables": {
-    "bytes": 46848,
-    "example_sha256": "4e7d1c5e9235e3638d6f1df9f4ed43bac60c03e57d241d223a585f5bc90664d2",
+    "bytes": 45129,
+    "example_sha256": "07b81bbda9f655c4e859673b8ddbb12a194c7e66928948bcf5cc4d1a76342e9f",
     "height": 295,
     "width": 166
   },
   "time": {
-    "bytes": 50388,
-    "example_sha256": "8e0d0d796057e451105b942f139ccc44f9917768b7f9e529428a15851b44b986",
+    "bytes": 53318,
+    "example_sha256": "efab66225b297633eb6099d4c7c68bde65c91825fdc0925c87bbe99ab848e940",
     "height": 234,
     "width": 332
   },
   "together": {
-    "bytes": 60815,
-    "example_sha256": "ababdcda25edfafa2ab8a78afe9ea6c22aabe40cd9ce250683541870f12fc7d7",
+    "bytes": 60806,
+    "example_sha256": "8559feb2739cc19246d9986306c048565399e83280ca89147a358e5a40b225f0",
     "height": 235,
     "width": 332
   }

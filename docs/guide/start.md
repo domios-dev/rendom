@@ -18,19 +18,18 @@ rendom frame --scene scene.json --at 0f --out out/still.png
 
 ## Five values
 
-- `--by NAME`: author name saved on every revision; keep one name so you can undo your own edits (`rendom scene show` shows what is in the scene already).
-- `size`, `on`, `look`: `size=[width,depth,height]` along `[right, away from the camera, up]` in metres; `on=ground` sets it on the default ground; change an existing thing's look with `rendom scene set keep.look stone --by anna`.
-- `--at TIME`: moment to draw — frame (`0f`, zero-based) or bare seconds (`1.5`, no `s`); named moments live in `rendom guide time`.
-- `--quality NAME`: `draft` (default: 540x960 fast check), `look` (1080x1920 clean still), `final` (1080x1920 film).
-- `--out FILE`: PNG path (default `out/f_NNNNN.png`) written only after checks pass; pick a new name to compare before and after.
+- `--by NAME`: author name saved on every revision; keep one name so `rendom scene undo` reverts your edits.
+- `size` & `on`: `[right, away from the camera, up]` metres; `on=ground` rests on the floor; `keep.look stone` changes a look.
+- `--at TIME`: frame (`0f`, zero-based) or bare seconds (`1.5`, no `s`); named moments live in `rendom guide time`.
+- `--quality NAME` (default `draft`): `draft` (540x960 fast still), `look` (1080x1920 clean still), `final` (1080x1920 film).
+- `--out FILE` (default `out/f_NNNNN.png`): PNG written only after checks pass; pick a new name to compare edits.
 
-All values: `rendom help frame`, `rendom guide changing`, `rendom guide materials`, `rendom guide rendering`.
+What is there already: `rendom scene show`. All values: `rendom help frame`, `rendom guide changing`, `rendom guide materials`, `rendom guide rendering`.
 
 ## Picture
 
-Run `rendom guide start --picture` to write `start.png` from the example above (a 22 m slate tower on the ground under the default key light).
+Run `rendom guide start --picture` to write `start.png` from the example above (a 22 m slate tower on the ground).
 
 ## Usual mistake
 
-- Passing `--at 1.5s` (`clock.bad_time`) or naming an undescribed look (`look.not_described`): use bare seconds (`1.5`), and describe looks with `looks.<name>.kind material.slate` (list all kinds: `rendom guide list materials`).
-- Editing `scene.json` by hand: commands check every change before writing; recover a broken file with `rendom scene undo`.
+- Passing `--at 1.5s` (`clock.bad_time`) or naming an undefined look (`look.not_described`): use bare seconds (`1.5`) and set `looks.<name>.kind` first.

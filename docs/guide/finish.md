@@ -4,32 +4,32 @@ Shape exposure, contrast, glow bloom, film grain, and calm sampling for the whol
 
 ## Example
 
-```sh
+```sh gpu
 rendom scene new --name finish_demo --by anna
-rendom scene add keep class=tower size=[10,10,20] on=ground look=earth --by anna
-rendom scene add lantern class=window size=[2.6,2.6,3.2] on=keep --by anna
-rendom scene set looks.finish.preset film_finish looks.finish.values.exposure 0.2 looks.finish.values.contrast 1.35 looks.finish.values.bloom 0.18 looks.finish.values.grain 0.02 looks.win.preset candle_window looks.win.values.glow 4 looks.win.values.warmth 2800 lantern.look win --by anna
+rendom clock set end 2 --by anna
+rendom scene add keep class=tower size=[10,10,20] on=ground --by anna
+rendom scene set looks.fin.preset film_finish looks.fin.values.contrast 1.6 looks.fin.values.grain 0.04 --by anna
+rendom frame --scene scene.json --at 0f
 ```
 
 ```json expect
-{"ok": true, "command": "scene set", "data": {"rev": 4, "check": {"failed": 0}}}
+{"ok": true, "command": "frame", "data": {"frame": 0, "check": {"verdict": "pass"}}}
 ```
 
 ## Five values
 
-- `exposure` (default `0` stops): brightness — `-1` half as bright, `0` neutral, `+1` twice as bright; bright scene light above `1.0` rolls smoothly towards `white` (`0.94`).
-- `contrast` (default `1.22`): `0.9` soft shadows, `1.22` balanced default, `1.45` deeper darks and brighter highlights, `2.0` stark graphic contrast.
-- `bloom` (default `0.045`): soft glow around lights and bright edges above `1.0` — `0` hard edge, `0.045` subtle default, `0.15`–`0.25` visible halo.
-- `grain` (default `0.014`): added film grain texture — `0` clean digital, `0.005` very fine, `0.014` default film, `0.05` heavy stock.
-- `focus` / `still` / `bake` (defaults `0`, set `1` to enable): `focus: 1` sends samples to noisy reflections; `still: 1` keeps sampling noise steady on resting things; `bake: 1` calms dull bounce light.
+- `looks.finish.values.exposure` (default `0` stops): brightness — `-1` half, `0` neutral, `+1` double; highlights roll smoothly towards `white` (`0.94`).
+- `looks.finish.values.contrast` (default `1.22`): `0.9` soft, `1.22` balanced default, `1.5` deep darks and crisp highlights.
+- `looks.finish.values.bloom` (default `0.045`): halo around bright lights — `0` none, `0.045` subtle default, `0.2` visible glow.
+- `looks.finish.values.grain` (default `0.014`): film grain — `0` clean digital, `0.014` fine film default, `0.05` heavy stock.
+- `looks.finish.values.focus` / `still` / `bake` (defaults `0`): set `1` to aim samples at noisy mirrors, freeze resting noise, or calm bounce.
 
-What is there already: `rendom scene show`. All values and presets (`bounces`, `dots`, `saturation`, `middle_in`, `middle_out`, `bloom_*`): `rendom guide list materials finish` and `rendom guide list presets`.
+Finish works on the whole scene by itself (at most one `picture.finish`). Existing looks: `rendom scene show`. All values: `rendom guide list materials finish` and `rendom guide list presets`.
 
 ## Picture
 
-Run `rendom guide finish --picture` to write `finish.png` from the example above (a bright lantern on the tower with visible bloom halo, crisp contrast, and fine film grain).
+Run `rendom guide finish --picture` to write `finish.png` from the example above (the tower with deep contrast and visible film grain).
 
 ## Usual mistake
 
-- Assuming `contrast` defaults to `1.0` and setting `1.15` for "more contrast": the default is `1.22`, so `1.15` lowers contrast.
-- Adding a second `picture.finish` (`look.twice`), or raising `exposure` to fix noisy dark shadows: check `rendom scene show`, and raise light `strength` or set `focus: 1` instead.
+- Assuming `contrast` defaults to `1.0` and setting `1.15` for more contrast: default is `1.22`, so `1.15` lowers it (`look.twice` if doubled).
