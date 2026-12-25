@@ -58,7 +58,8 @@ float carvedDistance(Block b, Stone s, float3 p, float pixel)
     {
         float3 point = stonePoint(b, p);
         float d = bodyDistanceOnRay(at, p, point, s), reach = stone_reach(s), split;
-        return d > reach ? d : d + reach - stone_relief(point, pixel, b.seed, s, CARVE_SETS, split).height;
+        if (reach <= 0.0 || d > 2.0 * reach) return d + body_inset - reach;
+        return d + body_inset - stone_relief(point, pixel, b.seed, s, CARVE_SETS, split).height;
     }
 #endif
     return block_distance(p, b.size, stonePoint(b, p), pixel, b.seed, s, CARVE_SETS) + stone_reach(s);

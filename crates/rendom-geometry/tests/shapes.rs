@@ -689,6 +689,16 @@ fn bevels_and_chips_stay_inside() {
 /// of asking every stone alone, and a shadow falls where a ray meets one.
 #[test]
 fn a_heap_of_rough_stones_is_searched_whole() {
+    heap(1e-3);
+}
+
+/// The same from so far that facets are finer than a pixel and only broken edges are walked along.
+#[test]
+fn a_far_heap_of_rough_stones_is_searched_whole() {
+    heap(5e-3);
+}
+
+fn heap(pixel: f32) {
     let mut dice = Dice(30_000);
     let list: Vec<Shape> = (0..24).map(|_| dice.body()).collect();
     let places = (0..24).map(|_| dice.place([-0.7; 3], [0.7; 3])).collect();
@@ -704,7 +714,7 @@ fn a_heap_of_rough_stones_is_searched_whole() {
         })
         .collect();
     let slate = Some(Look::defaults().slate);
-    let (all, free) = card(vec![set.pieces(slate)]).ask(24, &set.resting(), 1e-3, &rays, 1);
+    let (all, free) = card(vec![set.pieces(slate)]).ask(24, &set.resting(), pixel, &rays, 1);
     let mut alone: Vec<(f32, u32, Vec3)> = vec![(f32::INFINITY, 0, [0.0; 3]); rays.len()];
     for row in 0..24 {
         let one = Set {
@@ -712,7 +722,7 @@ fn a_heap_of_rough_stones_is_searched_whole() {
             of: vec![1],
             list: vec![set.list[row].clone()],
         };
-        let (hits, _) = card(vec![one.pieces(slate)]).ask(1, &one.resting(), 1e-3, &rays, 1);
+        let (hits, _) = card(vec![one.pieces(slate)]).ask(1, &one.resting(), pixel, &rays, 1);
         for (best, hit) in alone.iter_mut().zip(&hits[0]) {
             if hit.distance >= 0.0 && hit.distance < best.0 {
                 *best = (hit.distance, hit.piece, hit.normal);
@@ -725,7 +735,7 @@ fn a_heap_of_rough_stones_is_searched_whole() {
             false => t.is_infinite(),
             // the step of a march is as fine as a tenth of a pixel
             true => {
-                (hit.distance - t).abs() < 1e-3
+                (hit.distance - t).abs() < pixel
                     && (hit.piece == *piece || (hit.distance - t).abs() < 1e-4)
             }
         };
@@ -745,6 +755,72 @@ fn a_heap_of_rough_stones_is_searched_whole() {
     println!("{met} met, {other} other than alone, {shadows} shadows other than the hits");
     // a shadow ray takes longer steps along a relief and may see a finest ledge differently
     assert!(met > 5_000 && shadows < 60, "{met} {shadows}");
+}
+
+/// While the camera goes away, the relief becomes shade. From one step to the next no hit may jump: each moves by much
+/// less than a pixel, and hardly any ray meets another stone.
+#[test]
+fn a_relief_fades_without_a_jump() {
+    let mut dice = Dice(40_000);
+    let list: Vec<Shape> = (0..36).map(|_| dice.body()).collect();
+    let places = (0..36)
+        .map(|i| [0.8 * (i % 6) as f32, 0.0, 0.8 * (i / 6) as f32])
+        .collect();
+    let turns = (0..36).map(|_| dice.turn()).collect();
+    let sizes = (0..36).map(|_| dice.place([0.6; 3], [0.9; 3])).collect();
+    let set = Set::new(3, places, turns, sizes, list);
+    let now = set.resting();
+    // one way for all, as seen from far
+    let rays: Vec<Ray> = (0..4_000)
+        .map(|_| {
+            let [x, _, z] = dice.place([-0.3; 3], [4.3; 3]);
+            Ray {
+                from: [x, -10.0, z],
+                farthest: 50.0,
+                way: [0.0, 1.0, 0.0],
+                travelled: 0.0,
+            }
+        })
+        .collect();
+    let slate = Stone {
+        bevel: 0.015,
+        ..Look::defaults().slate
+    };
+    let mut card = card(vec![set.pieces(Some(slate))]);
+    let mut before: Option<Vec<Hit>> = None;
+    let (mut worst, mut worst_other) = (0.0f32, 0);
+    for step in 0..80 {
+        // from 3 mm to 50 mm on the stone
+        let pixel = 0.003 * 1.036f32.powi(step);
+        let hits = card.ask(36, &now, pixel / 10.0, &rays, 1).0.remove(0);
+        if let Some(before) = &before {
+            let mut moved = Vec::new();
+            let mut other = 0;
+            for (a, b) in before.iter().zip(&hits) {
+                match (a.distance >= 0.0, b.distance >= 0.0) {
+                    (true, true) if a.piece == b.piece => {
+                        // across the surface: along a grazing ray the same way looks much longer
+                        moved.push(
+                            (a.distance - b.distance).abs()
+                                * a.normal[1].abs().min(b.normal[1].abs())
+                                / pixel,
+                        )
+                    }
+                    (false, false) => {}
+                    _ => other += 1,
+                }
+            }
+            moved.sort_by(f32::total_cmp);
+            // the last hundredth lies along edges, where a ray slips from one side to the other
+            worst = worst.max(moved[moved.len() * 99 / 100]);
+            worst_other = worst_other.max(other);
+        }
+        before = Some(hits);
+    }
+    println!(
+        "in one step at most {worst:.3} pixels across the surface, {worst_other} of 4000 rays met something else"
+    );
+    assert!(worst < 0.15 && worst_other < 40, "{worst} {worst_other}");
 }
 
 #[test]

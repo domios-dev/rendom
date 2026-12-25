@@ -198,6 +198,7 @@ static float4 near_planes[MOST_NEAR];
 static float4 all_faces[32];
 static float2 near_lines[MOST_NEAR]; // the same planes along the ray: distance at its start, and what a metre adds
 static uint near_count;
+static float body_inset;             // how far the relief is set into the planes
 static float4 nicks[MOST_NICKS];     // edges that break: the plane through the edge that faces outward
 static uint nick_count;
 
