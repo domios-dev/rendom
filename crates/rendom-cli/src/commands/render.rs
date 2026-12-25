@@ -212,7 +212,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["render", Quality::NAMES[0]],
         topic: "rendering",
-        summary: "Render a frame sequence in clay, at once: forms, flat colours, one light.",
+        summary: "Render a sequence in clay: forms, flat colours, one light.",
         usage: "rendom render clay [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
@@ -228,7 +228,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["render", Quality::NAMES[1]],
         topic: "rendering",
-        summary: "Render or resume a draft-quality frame sequence through the crash-safe queue.",
+        summary: "Render or resume a draft sequence, crash-safe.",
         usage: "rendom render draft [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
@@ -244,7 +244,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["render", Quality::NAMES[2]],
         topic: "rendering",
-        summary: "Render or resume a look-quality frame sequence through the crash-safe queue.",
+        summary: "Render or resume a look sequence, crash-safe.",
         usage: "rendom render look [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
@@ -260,7 +260,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["render", Quality::NAMES[3]],
         topic: "rendering",
-        summary: "Render or resume a final-quality frame sequence through the crash-safe queue.",
+        summary: "Render or resume a final sequence, crash-safe.",
         usage: "rendom render final [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {

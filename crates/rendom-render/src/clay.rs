@@ -374,7 +374,7 @@ impl<'a> Clay<'a> {
                 pixel: camera.pixel_size(1.0, size[1]),
             };
             passes
-                .pass("clay", &self.shade)
+                .pass("shade", &self.shade)
                 .constants("params", &params)
                 .read("rays", rays)
                 .read("hits", hits)

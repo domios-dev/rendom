@@ -17,8 +17,8 @@ rendom render draft --scene scene.json --range 0f..2f --out out/draft
 
 ## Five values
 
-- `--quality` on `frame`/`sheet` (default `draft`): `draft` (540x960 fast), `look` (1080x1920 clean raw), `final` (1080x1920 denoised); only `size`, `samples`, `half_size`, `denoise`, `file` differ.
-- `render draft|look|final --out DIR`: renders or resumes missing/stale frames (`--range` takes frames `0f..4f` or seconds `0..0.5`, half-open; `--dry-run` plans on CPU).
+- `--quality` on `frame`/`sheet` (default `draft`): `clay` (forms and flat colours at once, while you build), `draft` (540x960), `look` and `final` (1080x1920). The last three show the same scene.
+- `render clay|draft|look|final --out DIR`: renders or resumes missing/stale frames (`--range` takes frames `0f..4f` or seconds `0..0.5`, half-open; `--dry-run` plans on CPU).
 - `--mode` & `--order`: `--mode` defaults to `full` (`gentle` shares the GPU); `--order` defaults to `sequential` (`coarse` samples spread-out frames first).
 - `job status --out DIR` & `doctor`: `job status` reports progress and stale frames; `doctor` checks GPU, ffmpeg, disk, and `engine` version.
 - `export clip --scene scene.json --dir DIR --out clip.mp4`: encodes CFR BT.709 (`--codec` default `h264`, `--crf` default `18`), writes `clip.json`.
