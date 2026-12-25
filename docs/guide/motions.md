@@ -24,7 +24,7 @@ rendom sheet --at 0.65,0.85,1.0 --out out/motion.png
 - `from`, `spin`, `spread`: `from` in `[right, away from the camera, up]` metres; `spin` is total turn in radians about those axes; `spread` staggers copies.
 - `scene motion show` / `set` / `rm`: inspects moving frames and visibility, edits `keep.fly.flight 0.5`, or removes a motion node.
 
-What is there already: `rendom scene show` and `rendom scene motion show`. All 8 operators and knobs: `rendom guide list operators` and `rendom help scene motion`.
+What is there already: `rendom scene show` and `rendom scene motion show`. Stones that collide and pile up: `rendom guide simulate`. All operators and knobs: `rendom guide list operators` and `rendom help scene motion`.
 
 ## Picture
 

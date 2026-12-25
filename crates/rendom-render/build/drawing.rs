@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// A change in one of these may change a pixel, so every frame drawn before counts as out of date.
-pub const DRAWING: [&str; 15] = [
+pub const DRAWING: [&str; 17] = [
+    "rendom-cache",
     "rendom-core",
     "rendom-dust",
     "rendom-geometry",
@@ -22,12 +23,12 @@ pub const DRAWING: [&str; 15] = [
     "rendom-scene",
     "rendom-shader",
     "rendom-shading",
+    "rendom-sim",
 ];
 
 /// A change in one of these costs nobody a film; with the reason.
 #[allow(dead_code)] // for the test
-pub const NOT_DRAWING: [(&str, &str); 9] = [
-    ("rendom-cache", "no scene reads a cache yet; whoever connects it moves it up"),
+pub const NOT_DRAWING: [(&str, &str); 8] = [
     ("rendom-check", "looks at finished frames"),
     ("rendom-cli", "commands and guide; a frame is drawn by rendom-render"),
     ("rendom-clock", "makes the times, and these are in the identity themselves"),
@@ -38,8 +39,14 @@ pub const NOT_DRAWING: [(&str, &str); 9] = [
     ("rendom-store", "keeps the scene file, whose content is in the identity itself"),
 ];
 
-/// Files of the drawing crates that work on finished frames only.
-const NOT_DRAWING_FILES: [&str; 1] = ["rendom-output/src/video.rs"];
+/// Files of the drawing crates that work on finished frames only, or, in `rendom-sim`, long before a frame: a frame
+/// reads the stored places, and their digest is in its identity.
+const NOT_DRAWING_FILES: [&str; 4] = [
+    "rendom-output/src/video.rs",
+    "rendom-sim/src/bake.rs",
+    "rendom-sim/src/grid.rs",
+    "rendom-sim/src/solver.rs",
+];
 
 /// The digest over source, shaders, build script and dependencies of the drawing crates, with the versions of the
 /// libraries they use. The second part is every file and folder that was looked at.

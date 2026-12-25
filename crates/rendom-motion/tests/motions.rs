@@ -614,6 +614,10 @@ fn every_parameter_of_the_engine_has_a_knob_and_a_missing_one_takes_its_default(
         }
         assert_eq!(short.check(&operators, &table), [], "{}", operator.name);
         for tick in [HIT - 9_000, HIT + 9_000] {
+            // after its moment a simulation needs its store: tests/simulate.rs
+            if operator.name.as_str() == "simulate" && tick > HIT {
+                continue;
+            }
             assert_eq!(at(&table, &short, tick), at(&table, &long, tick));
         }
     }
@@ -703,7 +707,8 @@ fn operators_and_graphs_survive_text_and_back() {
     assert_eq!(
         names,
         [
-            "arrival", "hang", "strike", "stop", "fall", "swap", "grow", "noise", "drift"
+            "arrival", "hang", "strike", "stop", "fall", "swap", "grow", "noise",
+            "simulate", "drift"
         ]
     );
     assert_eq!(serde_json::to_string(&Kind::Turn).unwrap(), "\"turn\"");

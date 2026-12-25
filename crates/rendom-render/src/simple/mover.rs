@@ -1,17 +1,39 @@
 //! The movers of `rendom-motion`, one for each object, behind the border of a frame.
 
-use crate::error::refused;
 use crate::parts::{Film, Group, Moment, Mover, Pieces, World};
 use crate::shaders::Shaders;
-use rendom_core::{Error, Tick};
+use crate::simple::geometry::upload;
+use rendom_core::{Error, PieceRest, Table, Tick};
 use rendom_gpu::Kernel;
-use rendom_graph::Graph as Passes;
-use rendom_motion::card;
+use rendom_graph::{BufferId, Graph as Passes};
+use rendom_motion::operator::Port;
+use rendom_motion::{Graph, Motion, Stored, card};
+use std::sync::Arc;
 
 struct Object {
     mover: card::Mover,
     kernel: Kernel,
     first: u32,
+    simulated: Option<Simulated>,
+}
+
+/// What an object needs once its pieces are simulated: then its places are read, not calculated.
+struct Simulated {
+    /// The last tick of the script.
+    at: Tick,
+    stored: Arc<dyn Stored>,
+    table: Table,
+    graph: Graph,
+    rest: Vec<PieceRest>,
+    kernel: Kernel,
+}
+
+/// `Params` in `stored.slang`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::NoUninit)]
+struct Params {
+    first: u32,
+    count: u32,
 }
 
 /// One mover for each object.
@@ -32,34 +54,60 @@ fn object(shaders: &mut Shaders, group: &Group, film: Film) -> Result<Object, Er
         folder: film.folder,
     };
     let mover = card::Mover::new(shaders.gpu(), &group.table, &group.graph, &own)?;
-    // No look can read such a value yet. Better no picture than one where it is missing.
-    if let Some(value) = mover.values().first() {
-        return Err(refused(
-            "render.not_there_yet",
-            format!(
-                "an operator writes \"{}\", which no look can read yet",
-                value.name
-            ),
-            "write place, turn or size only",
-        ));
-    }
+    let at = mover.simulated_at(&film.time.strikes)?;
+    let simulated = match (at, &group.stored) {
+        (Some(at), Some(stored)) => Some(Simulated {
+            at,
+            stored: stored.clone(),
+            table: group.table.clone(),
+            graph: group.graph.clone(),
+            rest: group.table.pieces(group.object)?,
+            kernel: shaders.kernel(&shaders.engine("stored.slang"))?,
+        }),
+        // without its store the mover refuses every moment after `at`
+        _ => None,
+    };
     Ok(Object {
         kernel: shaders.kernel(mover.source())?,
         mover,
         first: group.first,
+        simulated,
     })
 }
 
 impl Mover for Object {
     fn record(&self, passes: &mut Passes, pieces: Pieces, moment: &Moment) -> Result<(), Error> {
+        let ours = |port: &Port| {
+            let mut all = pieces.values.iter();
+            let found = all.find(|value| value.name == port.name && value.kind == port.kind);
+            found.expect("every written value has a buffer").buffer
+        };
+        let values: Vec<BufferId> = self.mover.values().iter().map(ours).collect();
         let to = card::Joined {
             rest: pieces.rest,
             now: pieces.now,
             rows: pieces.rows,
             first: self.first,
-            values: &[],
+            values: &values,
         };
         let (strikes, tick) = (&moment.film.time.strikes, Tick(i64::from(moment.tick)));
+        if let Some(own) = self.simulated.as_ref().filter(|own| tick > own.at) {
+            let motion = Motion::new(&own.table, &own.graph, strikes)?;
+            let mut now = motion.with_stored(Some(&*own.stored)).pieces(&own.rest, tick)?;
+            now.iter_mut().for_each(|piece| piece.row += self.first);
+            let from = upload(passes, "stored pieces", &now);
+            let params = Params {
+                first: self.first,
+                count: now.len() as u32,
+            };
+            passes
+                .pass("read stored", &own.kernel)
+                .constants("params", &params)
+                .read("from", from)
+                .update("now", pieces.now)
+                .threads([params.count, 1, 1]);
+            return Ok(());
+        }
         let rows = 0..self.mover.rows();
         self.mover
             .pass(passes, &self.kernel, &to, strikes, tick, rows)

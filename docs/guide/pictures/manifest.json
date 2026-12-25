@@ -101,6 +101,12 @@
     "height": 247,
     "width": 332
   },
+  "simulate": {
+    "bytes": 55211,
+    "example_sha256": "b3146d4d5f271e759a0e22d39b3d7a8ee9004304566e442ab8064cfaa5bc9e17",
+    "height": 347,
+    "width": 195
+  },
   "sizes": {
     "bytes": 23774,
     "example_sha256": "5fda570fc98c9c8266211f4b48e8e8d9e078b137eb16081724e05dbdcc0a18af",

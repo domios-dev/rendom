@@ -7,6 +7,7 @@ use crate::parts::{Asked, Film, Moment, Parts, Pieces, World, card_tick};
 use crate::points::{self, Drawing, Points};
 use crate::quality::Quality;
 use crate::shaders::Shaders;
+use crate::values::{Values, buffer_name};
 use rendom_core::math::Vec3;
 use rendom_core::time::sample_tick;
 use rendom_core::{Digest, Error, Failure, PieceNow, Tick};
@@ -31,10 +32,12 @@ pub struct Renderer<'a> {
     quality: &'a Quality,
     runner: Runner,
     world: World,
+    values: Values,
     parts: Parts<'a>,
     points: Option<Points>,
     layers: Kernel,
     shaders: Vec<(String, Digest)>,
+    caches: Vec<Digest>,
     keeper: Keeper,
     baker: Baker,
 }
@@ -87,12 +90,16 @@ impl<'a> Renderer<'a> {
             return Err(error);
         }
         let mut shaders = Shaders::new(gpu, film.folder);
-        let world = World::new(&shaders, film.scene)?;
+        // refuses a missing or outdated bake, so nobody draws a wrong pile
+        let baked = rendom_sim::open(film.scene, film.time, film.folder)?;
+        let mut world = World::new(&shaders, film.scene)?;
+        world.attach(film.scene, &baked);
         let parts = parts(&mut shaders, &world, film)?;
         let points = Points::new(&mut shaders, film)?;
         Ok(Self {
             keeper: Keeper::new(gpu, film, &world)?,
             baker: Baker::new(gpu),
+            values: Values::new(gpu, film, &world, &parts.look.piece_values())?,
             film,
             quality,
             runner: Runner::new(gpu),
@@ -101,12 +108,18 @@ impl<'a> Renderer<'a> {
             points,
             layers: shaders.kernel(&shaders.engine("layers.slang"))?,
             shaders: shaders.files(),
+            caches: baked.identities().to_vec(),
         })
     }
 
     /// Path and content of every shader file in use, for [`crate::FrameInputs::shaders`].
     pub fn shaders(&self) -> &[(String, Digest)] {
         &self.shaders
+    }
+
+    /// The stored simulations in use, for [`crate::FrameInputs::caches`].
+    pub fn caches(&self) -> &[Digest] {
+        &self.caches
     }
 
     /// Keeps the light of resting things for at most so many samples: 0 turns the memory off, `u32::MAX` keeps what
@@ -298,12 +311,23 @@ impl<'a> Renderer<'a> {
         let rows = self.world.rows;
         let now = passes.temp_buffer("pieces now", size_of::<PieceNow>() as u64 * u64::from(rows));
         passes.fill(now, 0);
-        let pieces = Pieces { rest, now, rows };
+        let values = self.values.bind(passes);
+        let pieces = Pieces {
+            rest,
+            now,
+            rows,
+            values: &values,
+        };
         for mover in movers {
             mover.record(passes, pieces, moment)?;
         }
         geometry.build(passes, pieces, moment)?;
+        let own: Vec<(String, BufferId)> = values
+            .iter()
+            .map(|value| (buffer_name(&value.name), value.buffer))
+            .collect();
         let at = rendom_look::Moment {
+            pieces: &own,
             state: moment.state,
             tick: moment.tick,
             frame: moment.frame,
