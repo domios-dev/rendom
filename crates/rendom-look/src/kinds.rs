@@ -130,7 +130,6 @@ param_block! {
         bounces: number "count", 0.0 to 6.0, [2.0], "reflections of each path";
         dots:    number "1", 0.01 to 1000000.0, [3.0], "the brightest light one path may bring over a reflection; takes single bright dots away";
         noise:   number "of 255", 0.0 to 20.0, [0.0], "noise nobody sees: parts of the picture calmer than this take no more samples; 0: all parts take all";
-        soften:  number "share", 0.0 to 1.0, [0.0], "smooths the light that dull faces get from all around, along each face; colours, lamps, shadows and mirrors stay sharp";
     }
 }
 

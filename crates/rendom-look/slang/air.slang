@@ -13,8 +13,6 @@ StructuredBuffer<Spot> spots;
 StructuredBuffer<uint> free;
 RWStructuredBuffer<Path> paths;
 RWStructuredBuffer<float3> light;
-RWStructuredBuffer<float3> bounced;
-StructuredBuffer<float4> dull;
 
 static const uint STEPS = 10;
 static const float HALO_SIZES = 4.0;       // beyond so many sizes the glow is under a millionth
@@ -135,7 +133,6 @@ void main(uint3 id : SV_DispatchThreadID)
         }
 
     light[at] += path.carry * sum;
-    bounced[at] += path.carry * sum * dull[at].w;
     float left = exp(-taken);
     path.carry *= left;
     path.shine *= left;
