@@ -218,10 +218,13 @@ impl<'a> Renderer<'a> {
             .finish(&mut passes, sums, &first, size, samples, frame)?;
         // what a style holds on twos is taken from the last even frame, but never from before a cut
         let even = time.rate.frame_to_tick(i64::from(frame & !1));
-        let mut held = state_at(scene, &time.strikes, even)?;
-        if held.shot != first.shot {
-            held = first.clone();
-        }
+        let held = match state_at(scene, &time.strikes, even) {
+            Ok(state) if state.shot == first.shot => state,
+            Ok(_) => first.clone(),
+            // the scene of one beat begins with this frame; before it there is no shot
+            Err(error) if error.code == "clock.outside" => first.clone(),
+            Err(error) => return Err(error),
+        };
         let finished = match (&self.parts.last, kept) {
             (Some(last), Some(kept)) => last.finish(
                 &mut passes,

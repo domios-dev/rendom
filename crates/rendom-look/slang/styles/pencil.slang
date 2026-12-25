@@ -33,10 +33,19 @@ float3 film_picture(uint2 pixel, FilmMoment moment)
         float solid = matte(part), open = as_seen(bright_of(t.light)) + 0.8 * solid * smoothstep(0.05, 0.30, t.share);
         float d = saturate(1.0 - open / max(1.25 - filmValue(LOOK_BARE), 0.2)) * (solid > 0.0 ? 1.0 : 0.45);
         d = saturate(d + 0.22 * strokes(part, way, 46.0, 71));
+        // a stone in flight is one even grey of its own: hatching that turns with thousands of stones is a flicker
+        if (part.away > 0.5) d = 0.75 * d + 0.35 * piece_random(part.seed, 77);
         dark += part.cover * d;
         if (solid <= 0.0) continue;
-        one += part.cover * hatch(part, float3(0.62, 0.35, 0.70), apart, 0.55 * smoothstep(0.25, 0.75, d));
-        two += part.cover * hatch(part, float3(-0.55, 0.30, 0.78), apart * 1.15, 0.5 * smoothstep(0.60, 1.0, d));
+        float first = 0.55 * smoothstep(0.25, 0.75, d), second = 0.5 * smoothstep(0.60, 1.0, d);
+        if (part.away > 0.5)
+        {
+            // as much lead as the hatching would take, so that nothing jumps when the stone lands
+            one += part.cover * first; two += part.cover * second;
+            continue;
+        }
+        one += part.cover * hatch(part, float3(0.62, 0.35, 0.70), apart, first);
+        two += part.cover * hatch(part, float3(-0.55, 0.30, 0.78), apart * 1.15, second);
     }
     float tooth = paper_tooth(float2(pixel));
     float tone = filmValue(LOOK_DARK);

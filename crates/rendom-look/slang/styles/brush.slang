@@ -88,12 +88,13 @@ Tone calm(int2 p, Part part, float reach)
         // A mirror is seen by single chance rays: a wide bell along its waves.
         float3 light = float3(0.0);
         float clear = 0.0, all = 0.0;
-        for (int y = -6; y <= 6; y++)
-            for (int x = -11; x <= 11; x++)
+        int2 most = int2(ceil(picture.unit * float2(11.0, 6.0)));
+        for (int y = -most.y; y <= most.y; y++)
+            for (int x = -most.x; x <= most.x; x++)
             {
-                int2 q = p + int2(round(picture.unit * float2(x, y)));
+                int2 q = p + int2(x, y);
                 if (pictureObject(q) != part.object) continue;
-                float w = exp(-float(x * x) / 60.0 - float(y * y) / 18.0);
+                float w = exp(-(float(x * x) / 60.0 + float(y * y) / 18.0) / (picture.unit * picture.unit));
                 light += w * pictureLight(q); clear += w * pictureClear(q); all += w;
             }
         if (all > 0.0) return { part.share, light / all, clear / all };

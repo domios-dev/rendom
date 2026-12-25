@@ -532,6 +532,12 @@ impl Scene {
         check_located(self, None, &BTreeMap::new(), None)
     }
 
+    /// The same, and whether every file it names is spelled as on the disk, for a scene that was
+    /// not read by [`Scene::load_file`].
+    pub fn check_in(&self, folder: &Path) -> Vec<Error> {
+        check_located(self, None, &BTreeMap::new(), Some(folder))
+    }
+
     /// Checks every time reference, shot boundary, and key ordering against `time`.
     pub fn check_time(&self, time: &FilmTime) -> Vec<Error> {
         check_time(self, time)

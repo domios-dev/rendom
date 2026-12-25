@@ -1,10 +1,11 @@
-//! `rendom table show|filter|set|convert`: inspect, filter, edit (with one-revision undo via
+//! `rendom table show|filter|set|convert|make|clean`: inspect, filter, edit (with one-revision undo via
 //! `rendom-store`), and convert piece/point tables (`.rtab` and legacy `.json`).
 
 use crate::commands::{shown, usage_error};
+use crate::load;
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use rendom_core::{Column, Digest, Envelope, Error, Failure, Kind, Name, Table};
-use rendom_scene::{Scene, TABLE_BIN_SCHEMA, TABLE_EXT, TableFile, TableMaker};
+use rendom_scene::{TABLE_BIN_SCHEMA, TABLE_EXT, TableFile, TableMaker};
 use rendom_store::{ExitCode, MutateOptions, NoopHook, SceneStore, StoreError};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,6 +22,134 @@ const SET_USAGE: &str = "rendom table set --scene FILE --object NAME \
                          --set COL[.COMP][+|-]=VAL [--by NAME] [--expect-rev N] [--dry-run] [--json]";
 const CONVERT_USAGE: &str = "rendom table convert (--dir DIR | --scene FILE | --file FILE) \
                              [--out PATH] [--dry-run] [--json]";
+
+const MAKE_USAGE: &str = "rendom table make [NAME]... --scene FILE [--by NAME] [--expect-rev N] \
+                          [--dry-run] [--json]";
+const CLEAN_USAGE: &str = "rendom table clean --scene FILE [--yes] [--dry-run] [--json]";
+
+const MAKE_ARGS: &[Arg] = &[
+    Arg {
+        name: "NAME",
+        value: "",
+        required: false,
+        unit: "object name",
+        default: "all objects",
+        about: "Objects, copies or members whose table a script makes; several may follow each other.",
+    },
+    Arg {
+        name: "--scene",
+        value: "FILE",
+        required: true,
+        unit: "path",
+        default: "none (required)",
+        about: "Scene JSON file; its folder holds the scripts and the tables.",
+    },
+    Arg {
+        name: "--by",
+        value: "NAME",
+        required: false,
+        unit: "writer name",
+        default: "unnamed",
+        about: "Writer name recorded in the revision log.",
+    },
+    Arg {
+        name: "--expect-rev",
+        value: "N",
+        required: false,
+        unit: "revision number",
+        default: "none",
+        about: "Refuse with scene.rev_conflict if the current revision differs.",
+    },
+    Arg {
+        name: "--dry-run",
+        value: "",
+        required: false,
+        unit: "switch",
+        default: "off",
+        about: "Show what would be made and the programs that would be started; run nothing.",
+    },
+    Arg {
+        name: "--json",
+        value: "",
+        required: false,
+        unit: "switch",
+        default: "always on",
+        about: "Accepted for consistency; always prints one JSON envelope on stdout.",
+    },
+];
+
+const CLEAN_ARGS: &[Arg] = &[
+    Arg {
+        name: "--scene",
+        value: "FILE",
+        required: true,
+        unit: "path",
+        default: "none (required)",
+        about: "Scene JSON file; the folder tables beside it is looked through.",
+    },
+    Arg {
+        name: "--yes",
+        value: "",
+        required: false,
+        unit: "switch",
+        default: "off",
+        about: "Remove the files that are listed as old. Without it nothing is removed.",
+    },
+    Arg {
+        name: "--dry-run",
+        value: "",
+        required: false,
+        unit: "switch",
+        default: "on without --yes",
+        about: "Only show; the same as leaving --yes out.",
+    },
+    Arg {
+        name: "--json",
+        value: "",
+        required: false,
+        unit: "switch",
+        default: "always on",
+        about: "Accepted for consistency; always prints one JSON envelope on stdout.",
+    },
+];
+
+const MADE_ERRORS: &[ErrorDoc] = &[
+    ErrorDoc {
+        code: "cli.usage",
+        failure: Failure::Usage,
+        when: "An unknown word, or --scene is missing.",
+    },
+    ErrorDoc {
+        code: "scene.unknown_name",
+        failure: Failure::NotFound,
+        when: "No object of this name has a table with made_by.",
+    },
+    ErrorDoc {
+        code: "table.script",
+        failure: Failure::Refused,
+        when: "The script is not a file in the folder of the film.",
+    },
+    ErrorDoc {
+        code: "table.maker_failed",
+        failure: Failure::Engine,
+        when: "The script ended with an error or gave no table; the scene stays as it was.",
+    },
+    ErrorDoc {
+        code: "table.no_python",
+        failure: Failure::Engine,
+        when: "Python cannot be started; the variable RENDOM_PYTHON names another one.",
+    },
+    ErrorDoc {
+        code: "table.stale",
+        failure: Failure::Refused,
+        when: "Script, parameters or size of an object have changed since its table was made.",
+    },
+    ErrorDoc {
+        code: "table.clean",
+        failure: Failure::Engine,
+        when: "A file of the film cannot be read, so nobody knows what it speaks of; nothing is removed.",
+    },
+];
 
 const SHOW_ARGS: &[Arg] = &[
     Arg {
@@ -341,6 +470,38 @@ const TABLE_ERRORS: &[ErrorDoc] = &[
 
 pub const COMMANDS: &[Command] = &[
     Command {
+        path: &["table", "make"],
+        topic: "scene",
+        summary: "Make the tables anew whose script, parameters or size have changed, as one revision.",
+        usage: MAKE_USAGE,
+        args: MAKE_ARGS,
+        example: Example {
+            command: "rendom table make --scene scene.json --dry-run",
+            needs_gpu: false,
+            expect: "JSON envelope with ok=true, data.dry_run=true, data.tables and data.commands.",
+        },
+        errors: MADE_ERRORS,
+        next: "Look at the rows with rendom table show --file, or undo the revision: the old files stay.",
+        needs_gpu: false,
+        run: Action::Json(run_make),
+    },
+    Command {
+        path: &["table", "clean"],
+        topic: "scene",
+        summary: "Show table files that no revision, variant or other text of the film speaks of; --yes removes them.",
+        usage: CLEAN_USAGE,
+        args: CLEAN_ARGS,
+        example: Example {
+            command: "rendom table clean --scene scene.json",
+            needs_gpu: false,
+            expect: "JSON envelope with ok=true, data.removed=false, data.old and data.old_bytes.",
+        },
+        errors: MADE_ERRORS,
+        next: "Repeat with --yes to remove what is listed under old.",
+        needs_gpu: false,
+        run: Action::Json(run_clean),
+    },
+    Command {
         path: &["table", "show"],
         topic: "scene",
         summary: "Show columns, metadata, and rows of a piece or point table as text and JSON.",
@@ -426,7 +587,8 @@ struct LoadedSource {
     external_rel: Option<String>,
 }
 
-fn load_source(source: &TableSource) -> Result<LoadedSource, Error> {
+/// `to_change`: refuse rows that the scene does not hold itself.
+fn load_source(source: &TableSource, to_change: bool) -> Result<LoadedSource, Error> {
     match source {
         TableSource::File(path) => {
             let bytes = std::fs::read(path).map_err(|e| {
@@ -461,53 +623,9 @@ fn load_source(source: &TableSource) -> Result<LoadedSource, Error> {
             })
         }
         TableSource::SceneObject { scene, object } => {
-            let scene_text = std::fs::read_to_string(scene).map_err(|e| {
-                let failure = if e.kind() == std::io::ErrorKind::NotFound {
-                    Failure::NotFound
-                } else {
-                    Failure::Engine
-                };
-                Error::new(
-                    failure,
-                    "scene.missing",
-                    format!("cannot read scene \"{}\": {e}", shown(scene)),
-                    "check the path to the scene file",
-                )
-            })?;
-            let raw_val: Value = serde_json::from_str(scene_text.trim_start_matches('\u{feff}'))
-                .map_err(|e| {
-                    Error::new(
-                        Failure::Refused,
-                        "scene.invalid_json",
-                        e.to_string(),
-                        "fix the scene JSON file",
-                    )
-                    .at(&shown(scene), e.line() as u32)
-                })?;
-
-            // Locate raw object entry to learn whether its table is external or inline.
-            let raw_obj = raw_val
-                .get("objects")
-                .and_then(Value::as_array)
-                .and_then(|arr| {
-                    arr.iter()
-                        .find(|o| o.get("name").and_then(Value::as_str) == Some(object.as_str()))
-                });
-
-            let external_rel = raw_obj
-                .and_then(|o| o.get("build"))
-                .and_then(|b| b.get("table"))
-                .and_then(|t| t.get("file"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-
-            let loaded_scene = Scene::load_file(scene)?;
-            let Some(obj) = loaded_scene.object(object) else {
-                let known: Vec<&str> = loaded_scene
-                    .objects
-                    .iter()
-                    .map(|o| o.name.as_str())
-                    .collect();
+            let mut objects = load::builds(scene)?;
+            let Some(at) = objects.iter().position(|o| o.name == *object) else {
+                let known: Vec<&str> = objects.iter().map(|o| o.name.as_str()).collect();
                 return Err(Error::new(
                     Failure::NotFound,
                     "scene.unknown_name",
@@ -515,6 +633,11 @@ fn load_source(source: &TableSource) -> Result<LoadedSource, Error> {
                     "pass an existing object name to --object",
                 ));
             };
+            let obj = objects.swap_remove(at);
+            if to_change {
+                load::may_change_rows(scene, &obj)?;
+            }
+            let external_rel = obj.file.clone();
 
             let (table, is_points) = match &obj.build {
                 rendom_scene::Build::Pieces { table, .. } => (table.clone(), false),
@@ -1285,7 +1408,7 @@ fn exec_show(words: &[String]) -> Result<(Value, Vec<String>), Error> {
             .map_err(|_| usage_error(format!("invalid --limit \"{s}\""), SHOW_USAGE))?,
     };
 
-    let loaded = load_source(&source)?;
+    let loaded = load_source(&source, false)?;
     let cols = select_columns(&loaded.table, columns.as_deref(), SHOW_USAGE)?;
     let total = loaded.table.rows();
 
@@ -1410,7 +1533,7 @@ fn exec_filter(words: &[String]) -> Result<(Value, Vec<String>), Error> {
         .map(|expr| parse_predicate(expr, FILTER_USAGE))
         .collect::<Result<_, _>>()?;
 
-    let loaded = load_source(&source)?;
+    let loaded = load_source(&source, false)?;
     let cols = select_columns(&loaded.table, columns.as_deref(), FILTER_USAGE)?;
     let total = loaded.table.rows();
 
@@ -1559,7 +1682,7 @@ fn exec_set(words: &[String]) -> Result<(Value, Vec<String>), Error> {
     let mut loaded = load_source(&TableSource::SceneObject {
         scene: scene_path.clone(),
         object: object_name.clone(),
-    })?;
+    }, true)?;
     let total = loaded.table.rows();
 
     // Compute selected row indices (intersection of all specified selectors).
@@ -1877,7 +2000,7 @@ fn convert_scene_entry(
     })?;
 
     // Validate the source scene (including digests and tables) before converting anything.
-    let _validated = Scene::load_file(scene_src)?;
+    load::builds(scene_src)?;
 
     let src_folder = scene_src.parent().unwrap_or(Path::new("."));
     let mut entries = Vec::new();
@@ -2250,4 +2373,163 @@ fn exec_convert(words: &[String]) -> Result<(Value, Vec<String>), Error> {
         "bytes_after": after,
     });
     Ok((data, next))
+}
+
+// ============================================================================
+// Subcommands 5 and 6: `rendom table make` and `rendom table clean`
+// ============================================================================
+
+/// The words of `make` and `clean`: switches, words with a value, and names.
+struct Words {
+    scene: PathBuf,
+    values: BTreeMap<&'static str, String>,
+    names: Vec<String>,
+}
+
+impl Words {
+    fn read(
+        rest: &[String],
+        with_value: &[&'static str],
+        switches: &[&'static str],
+        usage: &'static str,
+    ) -> Result<Self, Error> {
+        let mut values = BTreeMap::new();
+        let mut names = Vec::new();
+        let mut words = rest.iter();
+        while let Some(word) = words.next() {
+            let known = |list: &[&'static str]| list.iter().copied().find(|known| known == word);
+            let twice = if let Some(known) = known(with_value) {
+                let value = words.next().filter(|value| !value.starts_with("--"));
+                let value = value.ok_or_else(|| usage_error(format!("{word} needs a value"), usage))?;
+                values.insert(known, value.clone())
+            } else if let Some(known) = known(switches) {
+                values.insert(known, String::new())
+            } else if word.starts_with('-') {
+                return Err(usage_error(format!("unknown word \"{word}\""), usage));
+            } else {
+                names.push(word.clone());
+                None
+            };
+            if twice.is_some() {
+                return Err(usage_error(format!("{word} was given twice"), usage));
+            }
+        }
+        let scene = values.get("--scene").map(PathBuf::from);
+        let scene = scene.ok_or_else(|| usage_error("--scene is required", usage))?;
+        Ok(Self { scene, values, names })
+    }
+
+    fn has(&self, word: &str) -> bool {
+        self.values.contains_key(word)
+    }
+
+    fn folder(&self) -> &Path {
+        match self.scene.parent() {
+            Some(folder) if !folder.as_os_str().is_empty() => folder,
+            _ => Path::new("."),
+        }
+    }
+}
+
+fn run_make(rest: &[String]) -> Envelope {
+    Envelope {
+        command: "table make".into(),
+        result: exec_make(rest),
+    }
+}
+
+fn exec_make(rest: &[String]) -> Result<(Value, Vec<String>), Error> {
+    let with_value = ["--scene", "--by", "--expect-rev"];
+    let words = Words::read(rest, &with_value, &["--dry-run", "--json"], MAKE_USAGE)?;
+    let expect_rev = match words.values.get("--expect-rev") {
+        None => None,
+        Some(rev) => Some(rev.parse().map_err(|_| {
+            usage_error(format!("--expect-rev {rev} is not a revision number"), MAKE_USAGE)
+        })?),
+    };
+    let mut store = SceneStore::open(&words.scene);
+    if let Some(writer) = words.values.get("--by") {
+        store = store.by(writer);
+    }
+    let (rev, scene) = store.load().map_err(of_store)?;
+    if let Some(expected) = expect_rev.filter(|expected| *expected != rev) {
+        return Err(of_store(StoreError::rev_conflict(expected, rev)));
+    }
+    let names: Vec<&str> = words.names.iter().map(String::as_str).collect();
+    let label = shown(&words.scene);
+    let plan = rendom_parts::plan(&label, &scene, words.folder(), &names)?;
+    let python = std::env::var("RENDOM_PYTHON").unwrap_or_else(|_| "python".to_owned());
+
+    let jobs = plan.jobs.iter().map(|job| {
+        json!({"objects": job.objects, "script": job.maker.script,
+               "parameters": job.maker.parameters, "code": job.why.code, "why": job.why.message})
+    });
+    let mut data = json!({
+        "dry_run": words.has("--dry-run"),
+        "scene": label,
+        "revision": rev,
+        "tables": jobs.collect::<Vec<_>>(),
+        "commands": plan.commands(&python),
+    });
+    if words.has("--dry-run") || plan.jobs.is_empty() {
+        let again = (!plan.jobs.is_empty()).then(|| "repeat without --dry-run".to_owned());
+        return Ok((data, again.into_iter().collect()));
+    }
+
+    let made = plan.run(&python)?;
+    let options = MutateOptions {
+        dry_run: false,
+        expect_rev,
+    };
+    // On the revision that was read: what others have changed meanwhile stays.
+    let store = if rev > 0 { store.based_on(rev) } else { store };
+    let done = store
+        .set(&[("tables", made.scene["tables"].clone())], &options, &NoopHook)
+        .map_err(of_store)?;
+    data["revision"] = json!(done.rev);
+    data["files"] = made.files.iter().map(|(file, objects)| json!({"file": file, "objects": objects})).collect();
+    Ok((data, vec![format!("rendom table show --file {}", shown(&words.folder().join(&made.files[0].0)))]))
+}
+
+fn run_clean(rest: &[String]) -> Envelope {
+    Envelope {
+        command: "table clean".into(),
+        result: exec_clean(rest),
+    }
+}
+
+fn exec_clean(rest: &[String]) -> Result<(Value, Vec<String>), Error> {
+    let words = Words::read(rest, &["--scene"], &["--yes", "--dry-run", "--json"], CLEAN_USAGE)?;
+    if let Some(name) = words.names.first() {
+        return Err(usage_error(format!("unknown word \"{name}\""), CLEAN_USAGE));
+    }
+    if words.has("--yes") && words.has("--dry-run") {
+        return Err(usage_error("--yes and --dry-run exclude each other", CLEAN_USAGE));
+    }
+    if !words.scene.is_file() {
+        return Err(Error::new(
+            Failure::NotFound,
+            "scene.missing",
+            format!("there is no scene \"{}\"", shown(&words.scene)),
+            "check the path to the scene file",
+        ));
+    }
+    let found = rendom_parts::clean(words.folder(), words.has("--yes"))?;
+    let list = |tables: &[rendom_parts::OldTable]| -> Vec<Value> {
+        let line = |t: &rendom_parts::OldTable| match t.kept_by.is_empty() {
+            true => json!({"file": t.file, "bytes": t.bytes}),
+            false => json!({"file": t.file, "bytes": t.bytes, "kept_by": t.kept_by}),
+        };
+        tables.iter().map(line).collect()
+    };
+    let data = json!({
+        "folder": shown(&words.folder().join("tables")),
+        "removed": found.removed,
+        "old_bytes": found.old_bytes(),
+        "old": list(&found.old),
+        "kept": list(&found.kept),
+    });
+    let next = (!found.removed && !found.old.is_empty())
+        .then(|| format!("rendom table clean --scene {} --yes", shown(&words.scene)));
+    Ok((data, next.into_iter().collect()))
 }

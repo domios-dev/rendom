@@ -172,6 +172,21 @@ const FRAME_ARGS: &[Arg] = &[
 
 const FRAME_ERRORS: &[ErrorDoc] = &[
     ErrorDoc {
+        code: "table.stale",
+        failure: Failure::Refused,
+        when: "Script, parameters or size of an object have changed since its table was made; the answer names the command.",
+    },
+    ErrorDoc {
+        code: "place.twice",
+        failure: Failure::Refused,
+        when: "Two keys fix one direction of an object; layout errors name file and line.",
+    },
+    ErrorDoc {
+        code: "part.box",
+        failure: Failure::Refused,
+        when: "The members of a part do not fill the size that the object gives.",
+    },
+    ErrorDoc {
         code: "cli.usage",
         failure: Failure::Usage,
         when: "Missing --scene or --at, unknown or duplicate flag, or wrong --out extension.",

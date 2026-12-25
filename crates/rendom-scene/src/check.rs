@@ -23,7 +23,7 @@ fn unknown<'a>(what: &str, name: &Name, known: impl Iterator<Item = &'a Name>) -
 }
 
 /// What keeps a path from being the same file on every system: scenes travel between them.
-pub(crate) fn path_fault(path: &str) -> Option<&'static str> {
+pub fn path_fault(path: &str) -> Option<&'static str> {
     if path.contains('\\') {
         return Some("has a \\, which other systems do not take for a folder");
     }
@@ -38,7 +38,7 @@ pub(crate) fn path_fault(path: &str) -> Option<&'static str> {
 
 /// How a file is really spelled, if that differs from `path`. Windows opens it all the same,
 /// other systems do not. `None` also if there is no such file: whoever reads it will say so.
-pub(crate) fn other_spelling(folder: &Path, path: &str) -> Option<String> {
+pub fn other_spelling(folder: &Path, path: &str) -> Option<String> {
     let mut at = folder.to_path_buf();
     let mut real = Vec::new();
     for part in path.split('/') {
