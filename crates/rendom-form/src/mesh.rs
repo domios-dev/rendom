@@ -58,12 +58,22 @@ pub(crate) fn fewer(mesh: &Mesh, keep: f32) -> Mesh {
     }
     let indices: Vec<u32> = mesh.corners.as_flattened().to_vec();
     let places = VertexDataAdapter::new(bytemuck::cast_slice(&mesh.places), 12, 0).expect("three floats for each corner");
+    // a normal may be six degrees off, a colour a twentieth of the brightest one
+    let bright = mesh.colours.as_flattened().iter().copied().fold(1e-6, f32::max);
+    let mut weights = vec![10.0 * keep; 3];
+    let values: Vec<f32> = match mesh.colours.is_empty() {
+        true => mesh.normals.as_flattened().to_vec(),
+        false => {
+            weights.extend([20.0 * keep / bright; 3]);
+            mesh.normals.iter().zip(&mesh.colours).flat_map(|(normal, colour)| normal.iter().chain(colour).copied()).collect()
+        }
+    };
     let kept = meshopt::simplify_with_attributes_and_locks(
         &indices,
         &places,
-        mesh.normals.as_flattened(),
-        &[10.0 * keep; 3],
-        12,
+        &values,
+        &weights,
+        4 * weights.len(),
         &vec![false; mesh.places.len()],
         0,
         keep,
@@ -73,9 +83,9 @@ pub(crate) fn fewer(mesh: &Mesh, keep: f32) -> Mesh {
     // Each corner of a triangle takes the normal that fits it, out of all that the function has given at this place: the
     // triangles of two sides may have come to share one.
     let key = |place: Vec3| place.map(f32::to_bits);
-    let mut given: HashMap<[u32; 3], Vec<Vec3>> = HashMap::new();
-    for (place, normal) in mesh.places.iter().zip(&mesh.normals) {
-        given.entry(key(*place)).or_default().push(*normal);
+    let mut given: HashMap<[u32; 3], Vec<u32>> = HashMap::new();
+    for (i, place) in mesh.places.iter().enumerate() {
+        given.entry(key(*place)).or_default().push(i as u32);
     }
     let mut less = Mesh::default();
     let mut there: HashMap<[u32; 3], Vec<u32>> = HashMap::new();
@@ -95,8 +105,10 @@ pub(crate) fn fewer(mesh: &Mesh, keep: f32) -> Mesh {
         less.corners.push(three.map(|old| {
             let place = mesh.places[old as usize];
             let own = there.entry(key(place)).or_default();
-            let like = |a: &Vec3, b: &Vec3| dot(*a, flat).total_cmp(&dot(*b, flat));
-            let best = given[&key(place)].iter().copied().max_by(like).unwrap_or(flat);
+            let normal_of = |i: u32| mesh.normals[i as usize];
+            let like = |a: &u32, b: &u32| dot(normal_of(*a), flat).total_cmp(&dot(normal_of(*b), flat));
+            let from = given[&key(place)].iter().copied().max_by(like).unwrap_or(old);
+            let best = normal_of(from);
             // a strip along an edge, thinner than what may move, looks like the side it belongs to
             let best = if dot(best, flat) < 0.5 { flat } else { best };
             let known = own.iter().copied().find(|i| dot(less.normals[*i as usize], best) > 0.999);
@@ -106,6 +118,7 @@ pub(crate) fn fewer(mesh: &Mesh, keep: f32) -> Mesh {
             known.unwrap_or_else(|| {
                 less.places.push(place);
                 less.normals.push(best);
+                less.colours.extend(mesh.colours.get(from as usize));
                 less.cut.push(mesh.cut[old as usize]);
                 own.push(less.places.len() as u32 - 1);
                 less.places.len() as u32 - 1

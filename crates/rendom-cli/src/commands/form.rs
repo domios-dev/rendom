@@ -8,9 +8,9 @@ use crate::load;
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use rendom_core::math::{Vec3, add, scale, sub};
 use rendom_core::{Digest, Envelope, Error, Failure, Name, Tick};
-use rendom_form::{Baked, Extras, Mesh, Options, Said, bake, write_glb};
+use rendom_form::{Baked, Extras, Mesh, Options, Said, bake, bake_painted, write_glb};
 use rendom_layout::nearest_names;
-use rendom_render::field::Field;
+use rendom_render::field::{Field, Paint};
 use rendom_render::{Film, shaders::files_now};
 use rendom_scene::{Build, Object, Scene, state_at};
 use serde_json::{Value, json};
@@ -27,7 +27,7 @@ pub const COMMANDS: &[Command] = &[Command {
     path: &["bake", "form"],
     topic: "shapes",
     summary: "Turn a distance form into triangles, once.",
-    usage: "rendom bake form NAME [--cell M] [--keep M] [--at T | --frames A..B] [--function FILE] [--box X,Y,Z,X,Y,Z] [--out FILE] [--again] [--scene FILE] [--time FILE]",
+    usage: "rendom bake form NAME [--cell M] [--keep M] [--at T | --frames A..B] [--function FILE] [--box X,Y,Z,X,Y,Z] [--colour] [--out FILE] [--again] [--scene FILE] [--time FILE]",
     args: &[
         Arg {
             name: "<name>",
@@ -84,6 +84,14 @@ pub const COMMANDS: &[Command] = &[Command {
             unit: "metres: lowest corner, highest corner",
             default: "that of the object",
             about: "Where to look.",
+        },
+        Arg {
+            name: "--colour",
+            value: "",
+            required: false,
+            unit: "switch",
+            default: "off",
+            about: "Ask the film's surface shader for a colour at each corner; only for a part of film.distance.",
         },
         Arg {
             name: "--out",
@@ -298,7 +306,8 @@ fn answer(words: &Words) -> Answer {
         What::Part(object) => json!([object.name]),
         What::Function(file) => json!([slang_path(file), name]),
     };
-    let follows = json!([WAY, object, spaces, [options.cell, options.keep], ticks.iter().map(|t| t.0).collect::<Vec<_>>(), states]);
+    let coloured = words.has("--colour");
+    let follows = json!([WAY, coloured, object, spaces, [options.cell, options.keep], ticks.iter().map(|t| t.0).collect::<Vec<_>>(), states]);
     let stamp = |files: &[(String, Digest)]| {
         let files: Vec<_> = files.iter().filter(|(name, _)| !name.contains("rendom_form_")).collect();
         Digest::of(json!([follows, files]).to_string().as_bytes()).to_string()
@@ -356,6 +365,18 @@ fn answer(words: &Words) -> Answer {
             }
         }
     }
+    let mut paint = match &what {
+        What::Part(object) if coloured => Paint::new(&open_gpu()?, film, object)?,
+        _ => None,
+    };
+    if coloured && paint.is_none() {
+        return Err(refused(
+            "form.no_colour",
+            format!("\"{name}\" has no surface shader that could be asked for colours"),
+            "leave out --colour; the look of the object gives the colour of a mesh as well",
+        ));
+    }
+    let mut glows = 0.0f32;
     let compiled = start.elapsed().as_secs_f64();
     if card.is_some() {
         log("form", format!("the function is on the card after {compiled:.1} s"));
@@ -379,7 +400,13 @@ fn answer(words: &Words) -> Answer {
                     let found = card.ask(places)?;
                     Ok(found.into_iter().map(|(distance, object)| Said { distance, ours: object == id }).collect())
                 };
-                bake(&mut ask, *space, &options, &mut tell)?
+                let mut colours = |places: &[(Vec3, Vec3)]| {
+                    let paint = paint.as_mut().expect("asked only with a shader");
+                    let found = paint.ask(film, *tick, places, options.cell)?;
+                    glows = found.iter().flat_map(|one| one.glow).fold(glows, f32::max);
+                    Ok(found.into_iter().map(|one| one.colour.map(|c| if c.is_finite() { c.max(0.0) } else { 0.0 })).collect())
+                };
+                bake_painted(&mut ask, coloured.then_some(&mut colours), *space, &options, &mut tell)?
             }
             (None, What::Shape(object)) => {
                 let (shape, values) = scene.shape_of(object, values)?.expect("it names a shape");
@@ -454,12 +481,23 @@ fn answer(words: &Words) -> Answer {
         "cell": options.cell, "error_mm": error, "size": near(size), "at": near(at), "build": build_of(&out, folder)?,
         "asked": asked, "function_seconds": (compiled * 100.0).round() / 100.0, "seconds": (start.elapsed().as_secs_f64() * 100.0).round() / 100.0,
     });
+    if coloured {
+        data["colours"] = json!("COLOR_0, linear: the colour that light falls on");
+        if glows > 0.0 {
+            data["glow"] = json!(glows);
+            data["note"] = json!("the shader also paints light of its own (glow), which lamps and camera change; it is not in the file");
+        }
+    }
     if ticks.len() > 1 {
         data["frames"] = json!(ticks.len());
     }
     let mut next = Vec::new();
     if lost > 0.01 {
-        next.push(format!("{} --cell {}", words.again("bake form", "--cell"), 0.5 * options.cell));
+        let mut again = format!("rendom bake form {name} --cell {}", 0.5 * options.cell);
+        for (flag, value) in words.given().filter(|(flag, _)| *flag != "--cell") {
+            again += &format!(" {flag}{}{value}", if value.is_empty() { "" } else { " " });
+        }
+        next.push(again);
     }
     Ok((tidy(data), next))
 }

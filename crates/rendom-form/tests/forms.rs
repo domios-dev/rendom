@@ -121,3 +121,30 @@ fn an_empty_box_is_refused() {
     let error = bake(&mut form, [[-0.5; 3], [0.5; 3]], &Options::new(0.1), &mut quiet).unwrap_err();
     assert_eq!(error.code, "form.nothing");
 }
+
+/// A box in two colours: the border between them stays where it is, though the face is flat.
+#[test]
+fn colours_keep_their_border() {
+    let far = |p: Vec3| (p[0].abs() - 0.8).max(p[1].abs() - 0.5).max(p[2].abs() - 0.3);
+    let red = |p: Vec3| if p[0] < 0.13 { [0.5, 0.02, 0.02] } else { [0.02, 0.02, 0.4] };
+    let mut form = plain(far);
+    let mut painter = |places: &[(Vec3, Vec3)]| Ok(places.iter().map(|(place, _)| red(*place)).collect());
+    let baked = bake_painted(&mut form, Some(&mut painter), [[-1.0; 3], [1.0; 3]], &Options::new(0.05), &mut quiet).unwrap();
+    let mesh = &baked.mesh;
+    println!("{} of {} triangles", mesh.corners.len(), baked.before);
+    assert_eq!((mesh.colours.len(), mesh.open_edges()), (mesh.places.len(), 0));
+    assert!(mesh.corners.len() < 3000 && baked.before > 5 * mesh.corners.len());
+    let (mut all, mut wrong) = (0, 0);
+    for corners in &mesh.corners {
+        for share in [[0.6, 0.2, 0.2], [0.2, 0.6, 0.2], [0.2, 0.2, 0.6], [0.34, 0.33, 0.33f32]] {
+            let mix = |of: &[Vec3]| -> Vec3 { std::array::from_fn(|i| (0..3).map(|k| share[k] * of[corners[k] as usize][i]).sum()) };
+            let (place, colour) = (mix(&mesh.places), mix(&mesh.colours));
+            // farther than two cells from the border it is one of the two
+            if (place[0] - 0.13).abs() > 0.1 {
+                all += 1;
+                wrong += usize::from((0..3).any(|i| (colour[i] - red(place)[i]).abs() > 0.05));
+            }
+        }
+    }
+    assert!(wrong * 50 < all, "{wrong} of {all}");
+}
