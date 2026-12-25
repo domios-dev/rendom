@@ -2,7 +2,8 @@
 
 use crate::error::of_card;
 use crate::parts::{self, Film, Moment, Pieces, World};
-use crate::shaders::{Shaders, names, values};
+use crate::names::names;
+use crate::shaders::Shaders;
 use rendom_core::math::Vec3;
 use rendom_core::attribute::Kind;
 use rendom_core::{Digest, Error, Failure, Knob, Tick};
@@ -13,6 +14,7 @@ use rendom_geometry::{
 use rendom_gpu::{Buffer, Kernel};
 use rendom_graph::{BufferId, Finished, Graph as Passes};
 use rendom_letters::DistanceLayer;
+use rendom_look::Numbers as Track;
 use rendom_motion::Motion;
 use rendom_output::read_exr_from_reader;
 use rendom_scene::{Build, FrameState, LayerFile, Object, Scene};
@@ -27,6 +29,8 @@ const ROOM: f32 = 0.01;
 pub struct Geometry {
     own: rendom_geometry::Geometry,
     groups: Vec<parts::Group>,
+    /// The values behind the names of the film's field, if it has one.
+    numbers: Option<Track>,
     /// The frame whose passes are being written.
     now: Option<Now>,
 }
@@ -284,12 +288,17 @@ impl Geometry {
         }
         let planes = scene.by_name().into_iter();
         let planes = planes.filter(|object| matches!(object.build, Build::Plane));
-        let field = match &scene.film.distance {
-            None => None,
-            Some(file) => Some(Field {
-                files: vec![("names.slang".into(), names(scene, None)?)],
-                ..Field::new(shaders.film_file(file)?)
-            }),
+        let (field, numbers) = match &scene.film.distance {
+            None => (None, None),
+            Some(file) => {
+                let path = shaders.film_file(file)?;
+                let names = names(scene, None, &path, film.folder)?;
+                let field = Field {
+                    files: vec![("names.slang".into(), names.text)],
+                    ..Field::new(path)
+                };
+                (Some(field), Some(names.numbers))
+            }
         };
         let there = There {
             models,
@@ -310,6 +319,7 @@ impl Geometry {
         Ok(Self {
             own: own.map_err(|error| with.error.take().unwrap_or_else(|| of_card(error)))?,
             groups: world.groups.clone(),
+            numbers,
             now: None,
         })
     }
@@ -387,7 +397,7 @@ impl parts::Geometry for Geometry {
             frame: moment.frame,
             field: field_box(moment.film.scene, moment.state)?,
             pixel: moment.pixel_size(),
-            values: Some(upload(passes, "values", &values(moment.state, None))),
+            values: self.numbers.as_ref().map(|numbers| upload(passes, "values", &numbers(moment.state, None))),
             lean: pieces.values.iter().find(|value| value.name.as_str() == "lean" && value.kind == Kind::Vec3).map(|value| value.buffer),
         };
         let forms = self.form_values(moment)?;

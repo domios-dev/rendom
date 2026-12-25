@@ -2,7 +2,8 @@
 
 use crate::error::of_card;
 use crate::parts::{Film, card_tick};
-use crate::shaders::{Shaders, names, values};
+use crate::names::names;
+use crate::shaders::Shaders;
 use crate::simple::geometry::upload;
 use rendom_core::math::Vec3;
 use rendom_core::{Digest, Error, Tick};
@@ -40,9 +41,11 @@ impl Field {
     pub fn new(gpu: &Device, film: Film, tick: Tick) -> Result<Self, Error> {
         let mut shaders = Shaders::new(gpu, film.folder);
         let file = film.scene.film.distance.as_deref().unwrap_or_default();
+        let path = shaders.film_file(file)?;
+        let names = names(film.scene, None, &path, film.folder)?;
         let own = rendom_geometry::Field {
-            files: vec![("names.slang".into(), names(film.scene, None)?)],
-            ..rendom_geometry::Field::new(shaders.film_file(file)?)
+            files: vec![("names.slang".into(), names.text)],
+            ..rendom_geometry::Field::new(path)
         };
         let source = with_field(shaders.engine("ask_field.slang"), Some(&own)).map_err(of_card)?;
         let kernel = shaders.kernel(&source)?;
@@ -57,7 +60,7 @@ impl Field {
             runner: Runner::new(gpu),
             kernel,
             files: shaders.files(),
-            values: values(&state, None),
+            values: (names.numbers)(&state, None),
             tick: card_tick(tick)?,
             frame: film.time.rate.tick_to_frame(tick).max(0) as u32,
         })

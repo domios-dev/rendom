@@ -4,7 +4,8 @@
 //! [`Parts::simple`] is the one place where a part is chosen.
 
 use crate::error::refused;
-use crate::shaders::{Shaders, names, values};
+use crate::names::names;
+use crate::shaders::Shaders;
 use crate::simple::{geometry, mover};
 use crate::values::Value;
 use rendom_core::{Camera, Error, Failure, FilmTime, ObjectId, PieceRest, Table, Tick};
@@ -259,7 +260,6 @@ impl<'a> Parts<'a> {
             strikes: &film.time.strikes,
             folder: film.folder,
             names,
-            values,
         };
         let geometry = geometry::Geometry::new(shaders, world, film)?;
         let copies = geometry.copies();

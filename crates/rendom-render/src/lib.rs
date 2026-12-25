@@ -9,6 +9,7 @@ pub mod field;
 pub mod frame;
 pub mod identity;
 pub mod memory;
+pub mod names;
 pub mod parts;
 pub mod picture;
 pub mod pictures;
