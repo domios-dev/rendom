@@ -4,12 +4,16 @@
 //! [`GROUPS`] below. Dispatch (`main.rs`), `rendom help`, `rendom guide`, and completeness
 //! tests all read the single table in `crate::table`.
 
+mod clock;
 mod doctor;
 mod export;
 mod film;
 mod job;
+mod probe;
 mod render;
+mod scene;
 mod table;
+mod words;
 
 use crate::table::Command;
 use rendom_clock::Clock;
@@ -27,6 +31,9 @@ pub const GROUPS: &[&[Command]] = &[
     job::COMMANDS,
     doctor::COMMANDS,
     table::COMMANDS,
+    scene::COMMANDS,
+    probe::COMMANDS,
+    clock::COMMANDS,
 ];
 
 /// Film time from `--time FILE`, or from `clock.json` beside the scene, or from `time.json` there
@@ -185,6 +192,23 @@ fn resolve_frame_raw(expr: &str, time: &FilmTime) -> Result<i64, Error> {
     }
     let when = When::parse(trimmed)?;
     Ok(time.rate.tick_to_frame(when.resolve(&time.strikes)?))
+}
+
+/// A moment as every command takes it: a frame (`20f`), seconds (`1.5`) or a strike
+/// (`box.hit+0.2`). Without a time file there are only seconds and frames of 24 per second.
+pub(super) fn moment(text: &str, time: Option<&FilmTime>) -> Result<When, Error> {
+    let text = text.trim();
+    if let Some(Ok(frame)) = text.strip_suffix('f').map(str::parse::<i64>) {
+        let rate = match time {
+            Some(time) => time.rate,
+            None => rendom_core::FrameRate::new(24, 1)?,
+        };
+        return Ok(When::tick(rate.frame_to_tick(frame)));
+    }
+    match text.parse::<f64>() {
+        Ok(seconds) if seconds.is_finite() => Ok(When::tick(Tick::from_seconds(seconds))),
+        _ => When::parse(text),
+    }
 }
 
 /// Parses `--range A..B` (half-open `[A, B)`) or `A..=B` (inclusive `[A, B]`) into `(start, end)`

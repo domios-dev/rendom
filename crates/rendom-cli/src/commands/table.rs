@@ -6,7 +6,8 @@ use crate::load;
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use rendom_core::{Column, Digest, Envelope, Error, Failure, Kind, Name, Table};
 use rendom_scene::{TABLE_BIN_SCHEMA, TABLE_EXT, TableFile, TableMaker};
-use rendom_store::{ExitCode, MutateOptions, NoopHook, SceneStore, StoreError};
+use crate::commands::words::of_store;
+use rendom_store::{MutateOptions, NoopHook, SceneStore, StoreError};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -1325,17 +1326,6 @@ fn parse_source(
             usage,
         )),
     }
-}
-
-fn of_store(err: StoreError) -> Error {
-    let failure = match err.exit_code {
-        ExitCode::Usage => Failure::Usage,
-        ExitCode::NotFound => Failure::NotFound,
-        ExitCode::Conflict => Failure::Conflict,
-        ExitCode::RefusedByCheck => Failure::Refused,
-        ExitCode::Engine => Failure::Engine,
-    };
-    Error::new(failure, &err.code, err.message, err.next)
 }
 
 /// Strips a trailing `.<8 hex chars>` digest tag from a table file stem so repeated edits or

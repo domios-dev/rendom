@@ -41,8 +41,8 @@ Run `rendom guide list classes` for one line per class, or `rendom guide list cl
 
 ## What is enforced and where
 
-- **`rendom frame` today** enforces that `"size"` has three finite numbers strictly above `0` (`scene.bad_size`) and that `"class"` is present. It does not reject objects outside a class's metre range yet.
-- **Size class ranges** (height `z` and longest side `max(x, y, z)` in real metres) are the reference limits checked by layout validation. Keep every object inside its class range — or add `"size_reason": "why"` — so your scene stays valid when checks run.
+- Every command refuses a `"size"` that is not three finite numbers above `0` (`scene.bad_size`).
+- **Size class ranges** (height `z` and longest side `max(x, y, z)` in real metres) are checked by `rendom scene check` and before every change (`size.outside_class`). Keep every object inside its class range, or add `"size_reason": "why"`.
 - Class `"free"` allows any size and requires a non-empty `"size_reason"`.
 
 ## Model scale (`groups[].scale`)
