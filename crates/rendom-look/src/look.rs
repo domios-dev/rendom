@@ -397,7 +397,11 @@ struct Soften {
 struct Calming {
     size: [u32; 2],
     share: f32,
+    samples: u32,
 }
+
+/// The passes of slang/calm.slang.
+const CALM_PARTS: [&str; 3] = ["OVER", "ROW", "END"];
 
 /// The passes of slang/soften.slang.
 const SOFTEN_PARTS: [&str; 3] = ["START", "STEP", "END"];
@@ -485,7 +489,8 @@ struct OurKernels {
     divide: Kernel,
     /// In the order of [`SOFTEN_PARTS`].
     soften: Vec<Kernel>,
-    calm: [Kernel; 2],
+    /// In the order of [`CALM_PARTS`].
+    calm: Vec<Kernel>,
     /// In the order of [`PLAN_PARTS`].
     plan: Vec<Kernel>,
     small: Kernel,
@@ -749,10 +754,13 @@ impl<'a> Look<'a> {
                     add(parts.fold(source("soften"), |s, p| s.define(p, u32::from(p == part))))
                 })
                 .collect::<Result<_, _>>()?,
-            calm: [
-                add(source("calm").define("OVER", 1))?,
-                add(source("calm").define("OVER", 0))?,
-            ],
+            calm: CALM_PARTS
+                .iter()
+                .map(|part| {
+                    let parts = CALM_PARTS.iter();
+                    add(parts.fold(source("calm"), |s, p| s.define(p, u32::from(p == part))))
+                })
+                .collect::<Result<_, _>>()?,
             plan: PLAN_PARTS
                 .iter()
                 .map(|part| {
@@ -1763,17 +1771,28 @@ impl<'a> Look<'a> {
             let step = Calming {
                 size,
                 share: calm.share,
+                samples,
             };
-            let given = g.temp_buffer("light of single dots", 12 * u64::from(size[0] * size[1]));
+            let [given, thin, row] = ["light of dots, near", "light of dots, far", "its rows"]
+                .map(|name| g.temp_buffer(name, 16 * u64::from(size[0] * size[1])));
             Bind::new(g, "calm", &self.ours.calm[0])
                 .constants("calm", &step)
                 .read("mirrored", calm.mirrored)
                 .write("given", given)
+                .write("thin", thin)
                 .threads(size);
             Bind::new(g, "calm", &self.ours.calm[1])
                 .constants("calm", &step)
                 .read("mirrored", calm.mirrored)
+                .read("thin", thin)
+                .write("row", row)
+                .threads(size);
+            Bind::new(g, "calm", &self.ours.calm[2])
+                .constants("calm", &step)
+                .read("mirrored", calm.mirrored)
                 .read("given", given)
+                .read("thin", thin)
+                .read("row", row)
                 .update("sum", sums.light)
                 .threads(size);
         }
