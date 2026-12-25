@@ -168,7 +168,11 @@ impl parts::Geometry for Geometry {
         let free = passes.temp_buffer("free", 4 * u64::from(count));
         // `ask` gives each pixel the same number of places
         let each = count / moment.pixels();
-        assert_eq!(count, each * moment.pixels(), "shadow rays of another picture");
+        assert_eq!(
+            count,
+            each * moment.pixels(),
+            "shadow rays of another picture"
+        );
         self.now().shadow(passes, rays, free, moment.size, each);
         free
     }
