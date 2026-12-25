@@ -50,6 +50,12 @@ float3 block_normal(float3 p, float3 size, float3 point, float pixel, uint seed,
     static const float3 WAYS[4] = { float3(1, -1, -1), float3(-1, -1, 1), float3(-1, 1, -1), float3(1, 1, 1) };
     float3 n = float3(0.0);
     for (uint i = 0; i < 4; i++) n += WAYS[i] * block_shape(p + WAYS[i] * e, size, point + WAYS[i] * e, seed, s);
-    return normalize(n);
+    if (dot(n, n) > 1e-4 * e * e) return normalize(n);
+    // A block thinner than the steps to its sides looks the same from all four: then the nearest side counts.
+    float3 q = abs(p) - 0.5 * size;
+    uint near = q.x >= q.y && q.x >= q.z ? 0 : q.y >= q.z ? 1 : 2;
+    float3 side = float3(0.0);
+    side[near] = p[near] < 0.0 ? -1.0 : 1.0;
+    return side;
 }
 #endif
