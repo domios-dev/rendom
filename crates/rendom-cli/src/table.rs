@@ -170,7 +170,7 @@ const FRAME_ARGS: &[Arg] = &[
     },
 ];
 
-const FRAME_ERRORS: &[ErrorDoc] = &[
+pub(crate) const FRAME_ERRORS: &[ErrorDoc] = &[
     ErrorDoc {
         code: "table.stale",
         failure: Failure::Refused,

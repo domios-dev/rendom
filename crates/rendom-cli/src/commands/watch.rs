@@ -5,7 +5,7 @@
 
 use crate::commands::shown;
 use crate::still::{self, Asked};
-use crate::table::{Action, Arg, Command, ErrorDoc, Example};
+use crate::table::{Action, Arg, Command, Example, FRAME_ERRORS};
 use rendom_core::{Envelope, Error, Failure};
 use rendom_gpu::Device;
 use rendom_render::Quality;
@@ -41,7 +41,7 @@ pub const COMMANDS: &[Command] = &[Command {
             required: false,
             unit: "count (>= 1)",
             default: "no end",
-            about: "End after so many answers, mistakes among them. Without it stop the program with Ctrl+C.",
+            about: "End after so many answers. A mistake in the film is an answer, too, and the next save is drawn. Without it stop the program with Ctrl+C.",
         },
         Arg {
             name: "--scene",
@@ -97,13 +97,8 @@ pub const COMMANDS: &[Command] = &[Command {
         needs_gpu: true,
         expect: "One JSON line for each picture, like that of rendom frame, with data.picture (its number), data.saved (files that changed) and data.since_save_ms.",
     },
-    errors: &[
-        ErrorDoc {
-            code: "cli.usage",
-            failure: Failure::Usage,
-            when: "A word is unknown or --at is missing. All other mistakes are one line, and the next save is drawn.",
-        },
-    ],
+    // a mistake is one line, and the next save is drawn; only wrong words end the program
+    errors: FRAME_ERRORS,
     next: "Keep the picture open in a viewer and save the scene; make the final still with rendom frame.",
     needs_gpu: true,
     run: Action::Json(run),
