@@ -199,7 +199,7 @@ Shaped shapedAt(Ray ray, uint row, bool at_rest, uint object)
     s.stone.bevel = 0.0;     // bevels are planes here
     // a thin plate is not carved through: its relief is no deeper than leaves it a middle
     float3 half_size = 0.5 * s.own.block.size;
-    float thick = s.shape.inner * min(half_size.x, min(half_size.y, half_size.z)), deep = solidUnder(s);
+    float thick = thickness(s.shape, half_size), deep = solidUnder(s);
     if (deep > 0.6 * thick)
     {
         float less = 0.6 * thick / deep;
@@ -235,14 +235,14 @@ bool canCut(uint mask, Near a, Near b)
     return (mask & (corner ? a.corner : a.edge)) == mask || (mask & (corner ? b.corner : b.edge)) == mask;
 }
 
-// The way of the ray through the body. `edges`: with bevels and broken corners. `in_by`: with all planes moved inward.
+// The way of the ray through the body. `edges`: with bevels and broken corners. `in_by`: with all planes but cut faces moved inward.
 Clip clipShape(Shaped s, bool edges, float in_by, Clip c)
 {
     float3 half_size = 0.5 * s.own.block.size;
     for (uint i = 0; i < s.shape.faces && !misses(c); i++)
     {
         float4 f = faceOf(s.shape, i, half_size);
-        f.w -= in_by;
+        if (!isCutFace(s.shape, i)) f.w -= in_by;
         clipBy(c, f);
     }
     if (!edges || misses(c)) return c;
@@ -264,7 +264,7 @@ bool showsEdges(Shaped s, float pixel) { return max(s.edges.bevel, 0.5 * s.edges
 static float near_worth[MOST_NEAR];
 
 // Keeps a plane for a march if the ray comes near enough to it; without room, instead of the one that is farthest away.
-void keep(Shaped s, float4 plane, float close, float deep)
+void keep(Shaped s, float4 plane, float close, float deep, bool cut = false)
 {
     if (close <= -deep) return;
     uint place = near_count;
@@ -276,6 +276,7 @@ void keep(Shaped s, float4 plane, float close, float deep)
         if (near_worth[place] >= close) return;
     }
     near_planes[place] = plane;
+    near_cut = near_cut & ~(1u << place) | uint(cut) << place;
     near_lines[place] = float2(dot(plane.xyz, s.own.from) - plane.w, dot(plane.xyz, s.own.way));
     near_worth[place] = close;
 }
@@ -291,6 +292,7 @@ void gather(Shaped s, float t, float end, float more)
     Near at_start = { 0, 0 }, at_end = { 0, 0 };
     uint breaks_start = 0, breaks_end = 0;
     near_count = 0;
+    near_cut = 0;
     nick_count = 0;
     for (uint i = 0; i < s.shape.faces; i++)
     {
@@ -301,7 +303,7 @@ void gather(Shaped s, float t, float end, float more)
         nearTo(at_end, i, behind, reach);
         if (ahead > -2.0 * broken) breaks_start |= 1u << i;
         if (behind > -2.0 * broken) breaks_end |= 1u << i;
-        keep(s, f, max(ahead, behind), deep);
+        keep(s, f, max(ahead, behind), deep, isCutFace(s.shape, i));
     }
     for (uint k = 0; k < s.shape.cuts; k++)
     {

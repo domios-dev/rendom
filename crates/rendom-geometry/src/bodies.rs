@@ -23,6 +23,8 @@ struct ShapeRest {
     bevel: f32,
     chip_depth: f32,
     chip_share: f32,
+    cut: u32,
+    thin: u32,
 }
 
 #[repr(C)]
@@ -44,6 +46,27 @@ pub(crate) struct Bodies {
     pub count: usize,
 }
 
+/// The two outer faces between which a body with cut faces is thinnest: relief must leave a middle between them. A part
+/// that has no two such faces is as thick as the stone it was cut from, and nobody knows how thick that is.
+fn thin(body: &Body) -> u32 {
+    let mut best = (f32::INFINITY, NO_PAIR);
+    let outer = |i: usize| body.cut_faces >> i & 1 == 0;
+    for (i, a) in body.faces.iter().enumerate().filter(|(i, _)| outer(*i)) {
+        for (j, b) in body.faces[..i]
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| outer(*j))
+        {
+            let along: f32 = (0..3).map(|x| a[x] * b[x]).sum();
+            if along < -0.7 && a[3] + b[3] < best.0 {
+                best = (a[3] + b[3], i as u32 | (j as u32) << 8);
+            }
+        }
+    }
+    best.1
+}
+const NO_PAIR: u32 = 0xffff;
+
 /// The body in a box that runs from -1 to 1.
 fn unit(body: &Body) -> (Vec<[f32; 4]>, Vec<ShapeCut>, f32) {
     let [low, high] = body.bounds;
@@ -59,13 +82,17 @@ fn unit(body: &Body) -> (Vec<[f32; 4]>, Vec<ShapeCut>, f32) {
             [n[0] / long, n[1] / long, n[2] / long, d / long]
         })
         .collect();
-    let cuts = body.cuts.iter().map(|c| ShapeCut {
+    // the seed takes nothing off where a cut face ends: the body goes on in the next one
+    let mask = |c: &rendom_core::shape::Cut| {
+        let faces = &c.faces[..c.count as usize];
+        faces.iter().fold(0, |mask, face| mask | 1 << face)
+    };
+    let taken = body.cuts.iter().filter(|c| mask(c) & body.cut_faces == 0);
+    let cuts = taken.map(|c| ShapeCut {
         faces: c.faces[0] | c.faces[1] << 8 | if c.count == 3 { c.faces[2] } else { 255 } << 16,
         at: std::array::from_fn(|i| (c.at[i] - middle[i]) / half[i]),
         along: std::array::from_fn(|i| c.along[i] / half[i]),
-        mask: c.faces[..c.count as usize]
-            .iter()
-            .fold(0, |mask, face| mask | 1 << face),
+        mask: mask(c),
     });
     // a ball around the mean of the corners: not the largest one, but surely inside
     let count = body.corners.len() as f32;
@@ -86,18 +113,20 @@ fn key(shape: &Shape) -> Vec<u32> {
     let own = [shape.bevel, shape.chip_depth, shape.chip_share];
     let own = own.map(|x| x.unwrap_or(-1.0).to_bits());
     let faces = shape.faces.iter().flatten().map(|x| x.to_bits());
-    own.into_iter().chain(faces).collect()
+    let cut = shape.cut.iter().copied();
+    own.into_iter().chain(faces).chain(cut).collect()
 }
 
 /// The errors of the card have codes that live as long as the program.
 fn of_card(error: Refusal) -> Error {
-    const CODES: [&str; 6] = [
+    const CODES: [&str; 7] = [
         "shape.open",
         "shape.not_convex",
         "shape.no_volume",
         "shape.too_many_faces",
         "shape.not_a_number",
         "shape.edge",
+        "shape.cut",
     ];
     let code = CODES.into_iter().find(|code| *code == error.code);
     Error::new(code.unwrap_or("shape.refused"), error.message, error.next)
@@ -139,6 +168,8 @@ impl Bodies {
                     bevel: shape.bevel.unwrap_or(-1.0),
                     chip_depth: shape.chip_depth.unwrap_or(-1.0),
                     chip_share: shape.chip_share.unwrap_or(-1.0),
+                    cut: body.cut_faces,
+                    thin: thin(&body),
                 });
                 faces.extend(own_faces);
                 cuts.extend(own_cuts);
