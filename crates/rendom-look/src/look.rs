@@ -609,6 +609,18 @@ pub struct Look<'a> {
     timeless: bool,
 }
 
+/// May things throw shafts through the fog in this film? The scene says so, not the moment, so that all samples of a
+/// frame agree.
+fn has_shafts(scene: &Scene) -> bool {
+    let fog = scene.looks.iter().find(|l| l.1.kind.as_str() == "air.fog");
+    fog.is_some_and(|(name, look)| {
+        let value = look.values.iter().find(|v| v.0.as_str() == "shafts");
+        let track = format!("{name}.shafts");
+        value.is_some_and(|v| v.1.iter().any(|v| *v > 0.0))
+            || scene.tracks.keys().any(|t| t.as_str() == track)
+    })
+}
+
 /// Does a film's shader give the same at every moment? Only a file that never touches its parameter `moment` and
 /// takes nothing from other files of the film is believed; `names` and the library of the engine know no time.
 fn is_timeless(text: &str) -> bool {
@@ -778,11 +790,14 @@ impl<'a> Look<'a> {
         );
         used.sort();
         used.dedup();
+        let faces = crate::shapes::faces(film.scene)?;
+        let shapes = u32::from(!faces.all.is_empty());
         let mut surfaces = Vec::new();
         for f in used {
             let mut s = source("surface")
                 .define("FAMILY", f.number().min(5))
-                .define("FAMILY_NUMBER", format!("{}u", f.number()));
+                .define("FAMILY_NUMBER", format!("{}u", f.number()))
+                .define("SHAPES", shapes);
             if let Family::Film(i) = f {
                 let look = &film.scene.looks[&film_looks[i as usize]];
                 let file = look.surface.as_deref().unwrap_or_default();
@@ -798,8 +813,10 @@ impl<'a> Look<'a> {
             }
         };
         let films = &film.scene.film;
-        let air = with("air", "film_air.slang", "FILM_AIR", &films.air)?;
-        let light = with("light", "film_light.slang", "FILM_LIGHT", &films.light)?;
+        let air = with("air", "film_air.slang", "FILM_AIR", &films.air)?
+            .define("SHAFTS", u32::from(has_shafts(film.scene)));
+        let light =
+            with("light", "film_light.slang", "FILM_LIGHT", &films.light)?.define("SHAPES", shapes);
         let mut add = |s: ShaderSource| compile(&s);
         let finish = |part: &str| {
             let mut s = source("finish");
@@ -902,7 +919,7 @@ impl<'a> Look<'a> {
             families,
             film_looks,
             panes,
-            faces: crate::shapes::faces(film.scene)?,
+            faces,
             timeless,
         })
     }
@@ -1419,7 +1436,7 @@ impl<'a> Look<'a> {
             calms: 0,
             place_shaft,
             shapes: u32::from(!self.faces.rows.is_empty()),
-            shafts: u32::from(self.has_shafts()),
+            shafts: u32::from(has_shafts(self.film.scene)),
         }
     }
 
@@ -1711,19 +1728,6 @@ impl<'a> Look<'a> {
         finish_values(self.film.scene, state)
     }
 
-    /// May things throw shafts through the fog in this film? The scene says so, not the moment, so that all samples of a
-    /// frame agree.
-    fn has_shafts(&self) -> bool {
-        let looks = &self.film.scene.looks;
-        let fog = looks.iter().find(|l| l.1.kind.as_str() == "air.fog");
-        fog.is_some_and(|(name, look)| {
-            let value = look.values.iter().find(|v| v.0.as_str() == "shafts");
-            let track = format!("{name}.shafts");
-            value.is_some_and(|v| v.1.iter().any(|v| *v > 0.0))
-                || self.film.scene.tracks.keys().any(|t| t.as_str() == track)
-        })
-    }
-
     /// How strong the shafts are at this moment.
     fn shafts_at(&self, state: &FrameState) -> Result<f32, Error> {
         let looks = &self.film.scene.looks;
@@ -1773,7 +1777,7 @@ impl<'a> Look<'a> {
                 normal: g.temp_buffer("sum of normals", 12 * pixels),
             });
         }
-        if self.has_shafts() {
+        if has_shafts(self.film.scene) {
             let pixels = u64::from(size[0] * size[1]);
             sums.shafts = Some([
                 g.temp_buffer("sum of missing light", 16 * pixels),
