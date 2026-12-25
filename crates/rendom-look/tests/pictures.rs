@@ -195,6 +195,50 @@ fn smoothed_light_is_nearer_to_many_samples() {
     assert_eq!(result.verdict, Verdict::Pass, "{}", result.to_json());
 }
 
+/// Single bright dots in water go, their light stays, and what the camera sees itself is not touched to the bit.
+#[test]
+fn calm_water_spreads_dots_and_keeps_their_light() {
+    let gpu = gpu();
+    let size = [540, 960];
+    let draw = |calm: f32| {
+        // glass and wet ledges are mirrors too: here only the water is one
+        let dull = ["finish.grain=0", "flame.roughness=1", "slate.wet=0"].map(String::from);
+        let mut set = vec![format!("finish.calm_water={calm}")];
+        set.extend(dull);
+        let there = load("water", &set).unwrap();
+        let mut player = Player::new(&gpu, &there).unwrap();
+        player.draw(0, size, 8).unwrap()
+    };
+    let (plain, calm) = (draw(0.0), draw(1.0));
+    let wall = (size[0] * 500) as usize;
+    assert!(
+        plain.linear[..wall] == calm.linear[..wall],
+        "the wall changed"
+    );
+    let sum = |p: &stage::Picture| {
+        let all = p.linear.iter().flatten();
+        all.map(|v| f64::from(*v)).sum::<f64>()
+    };
+    let (a, b) = (sum(&plain), sum(&calm));
+    assert!((a - b).abs() < 1e-5 * a, "light {a} became {b}");
+    let bright = |p: &stage::Picture, i: usize| p.picture[i].iter().copied().fold(0.0, f32::max);
+    let dots = |p: &stage::Picture| {
+        let wide = size[0] as usize;
+        let inner = (wall..p.picture.len() - wide).filter(|i| (1..wide - 1).contains(&(i % wide)));
+        let alone = |i: &usize| {
+            let around = [i - wide - 1, i - wide, i - wide + 1, i - 1];
+            let around = around
+                .into_iter()
+                .chain([i + 1, i + wide - 1, i + wide, i + wide + 1]);
+            bright(p, *i) - around.map(|j| bright(p, j)).fold(0.0, f32::max) > 40.0 / 255.0
+        };
+        inner.filter(alone).count()
+    };
+    let (many, few) = (dots(&plain), dots(&calm));
+    println!("single dots: {many}, spread {few}");
+    assert!(many > 100 && few * 4 < many);
+}
+
 /// Second largest difference between the blocks of 1/60 of the width of two pictures, of 255.
 fn second_worst_block(a: &Image, b: &Image) -> f32 {
     let blocks = |image: &Image| {

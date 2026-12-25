@@ -131,6 +131,7 @@ param_block! {
         dots:    number "1", 0.05 to 1000.0, [3.0], "the brightest light one path may bring over a reflection; takes single bright dots away";
         focus:   number "0 to 1", 0.0 to 1.0, [0.0], "sends samples to where the noise is, such as windows in water, and away from calm sky: 1 quicker and a cleaner picture, 0 all pixels alike";
         soften:  number "share", 0.0 to 1.0, [0.0], "smooths the light matte faces get from all around, along each face; colours, lamps, shadows and mirrors stay sharp";
+        calm_water: number "share", 0.0 to 1.0, [0.0], "spreads single bright dots in water and mirrors over the pixels beside them, without losing their light; streaks and clear images stay";
         still:   number "0 or 1", 0.0 to 1.0, [0.0], "noise on resting things while the camera stands still: 1 keeps the grain still, 0 lets it change each frame";
         bake:    number "0 or 1", 0.0 to 1.0, [0.0], "what dull surfaces reflect: 1 calmer and faster on resting stones, 0 live bounce every frame";
     }
