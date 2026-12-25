@@ -138,7 +138,7 @@ param_block! {
         bright:  number "1", 0.0 to 4.0, [1.0], "how much light the grains throw back; 0 none, equal steps look alike";
         size:    number "times", 0.25 to 4.0, [1.0], "how large they are, against the radius in the table";
         colour:  colour "linear", 0.0 to 1.0, [[0.85, 0.85, 0.85]], "their colour; multiplies that of the table";
-        glow:    number "1", 0.0 to 6.0, [0.0], "light of their own, as embers and sparks have it; equal steps look alike";
+        glow:    number "1", 0.0 to 6.0, [0.0], "light of their own, as embers and sparks have it; above about 3 large grains burn to white and little more is seen";
         soft:    number "share", 0.0 to 1.0, [1.0], "0 large near grains have a clear edge, 1 they are soft all over";
         streak:  number "times", 0.0 to 4.0, [1.0], "length of the stroke a moving grain leaves while the shutter is open; 0 a dot, 1 as a real camera shows it";
         forward: number "share", -0.8 to 0.8, [0.5], "0 grains look alike from all sides, near 1 they shine up with the light behind them";
