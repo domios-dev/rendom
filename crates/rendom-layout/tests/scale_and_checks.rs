@@ -409,6 +409,22 @@ fn each_of_the_seven_scale_codes_is_caught() {
         );
     }
 
+    // Copies that lean too far
+    for (lean, warned) in [(0.4, false), (0.8, true)] {
+        let mut s = minimal_valid_scene();
+        let thing = |name: &str, build: serde_json::Value| {
+            serde_json::json!({"name": name, "class": "free", "size_reason": "a test", "hangs": "a test", "size": [1.0, 1.0, 1.0], "at": [0, 0, 30], "look": "stone", "build": build})
+        };
+        let blade = serde_json::json!({"name": "blade", "class": "free", "size": [0.1, 0.1, 1.0], "at": [0, 0, 0.5], "look": "stone"});
+        s.models = serde_json::from_value(serde_json::json!({"tuft": [blade]})).unwrap();
+        let table = serde_json::json!({"id": {"u32": [1]}, "rest_place": {"vec3": [[0, 0, 0]]}, "lean": {"vec3": [[0, lean, 0]]}});
+        let field = thing("field", serde_json::json!({"kind": "copies", "of": ["tuft"], "table": table}));
+        s.objects.push(serde_json::from_value(field).unwrap());
+        let solved = solve(&s, &time.strikes).unwrap();
+        let rep = check_layout(&solved, &time.strikes);
+        assert_eq!(rep.warnings.iter().any(|w| w.code == "copies.leans_far"), warned, "{:?}", rep.warnings);
+    }
+
     // 7. scale.compare (shot with no person or known human-scale reference in frame)
     {
         let mut s = minimal_valid_scene();
