@@ -32,8 +32,8 @@ param_block! {
         shape:     number "share", 0.0 to 1.0, [0.0, 0.0], "0: light falls off as on real matte faces; 1: clear shapes of light and shadow";
         draw:      number "1", 0.0 to 20.0, [0.0, 0.0], "a line of this light where a rounded form turns away from the camera; a flat face seen from the front has none";
         glint:     number "share", 0.0 to 1.0, [1.0, 1.0], "how bright water and mirrors show this light: 0 where they show the moon in its place";
-        edges:     number "1", 0.0 to 20.0, [0.0, 0.0], "a thin line of this light on the edges of each stone that lead towards it, also on the dark side";
-        edge_wide: number "m", 0.001 to 1.0, [0.03, 0.03], "width of these lines on the stone";
+        edges:     number "1", 0.0 to 5.0, [0.0, 0.0], "a thin line of this light on the edges of each stone that lead towards it, also on the dark side";
+        edge_wide: number "m", 0.005 to 0.2, [0.03, 0.03], "width of these lines on the stone";
         draw_wide: number "share", 0.02 to 1.0, [0.30, 0.30], "how far this line reaches into the form";
         aside: number "degrees", -180.0 to 180.0, [0.0, 0.0], "turns a light that names a thing (`lights`, `behind`) to the right of it, seen by the camera";
         above: number "degrees", -90.0 to 90.0, [0.0, 0.0], "the same upwards";

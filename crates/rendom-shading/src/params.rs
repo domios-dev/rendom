@@ -528,7 +528,7 @@ param_block! {
         warmth_spread: number "kelvin", 0.0 to 2000.0, [150.0], "how much one window differs from the next";
         glow:         number "1", 0.0 to 25.0, [1.9], "brightness of the pane";
         lit:          number "share", 0.0 to 1.0, [1.0], "how far the windows have lit up: as a track from 0 to 1 they light one after another";
-        flare:        number "1", 0.0 to 10.0, [1.5], "how much brighter a window is for the moment in which `lit` reaches it";
+        flare:        number "1", 0.0 to 4.0, [1.5], "how much brighter a window is for the moment in which `lit` reaches it";
         glow_spread:  number "share", 0.0 to 1.0, [0.35], "how much dimmer one window may be than the next";
         dark_share:   number "share", 0.0 to 1.0, [0.10], "how many windows are dark";
         warmth_fall:  number "kelvin", 0.0 to 2000.0, [330.0], "how much redder the pane is far from the flame";
