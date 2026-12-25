@@ -51,7 +51,9 @@ pub fn load(name: &str, set: &[String]) -> Any<Play> {
         let own = std::mem::take(&mut value);
         value = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
         change(&mut value, own)?;
-        time = serde_json::from_str(&std::fs::read_to_string(folder.join("time.json"))?)?;
+        if time.is_null() {
+            time = serde_json::from_str(&std::fs::read_to_string(folder.join("time.json"))?)?;
+        }
     }
     for change in set {
         let (path, number) = change
