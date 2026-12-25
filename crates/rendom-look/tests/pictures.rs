@@ -113,7 +113,6 @@ fn shadows_come_from_every_kind_of_light() {
 
 /// Bit for bit, in any order: the rule of docs/ARCHITECTURE.md, section 2.
 #[test]
-#[ignore = "under load a pass now and then rounds its last bit another way, on main as well; Euclid looks for it, and whoever cures it takes this mark away"]
 fn the_same_frame_is_the_same() {
     let gpu = gpu();
     // all pixels alike, and samples that follow the noise of the frame
