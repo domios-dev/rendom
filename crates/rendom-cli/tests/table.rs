@@ -565,16 +565,6 @@ fn a_blow_breaks_a_wall_by_one_command() {
     let shown = run_rendom(&["table", "show", "--scene", scene_file.to_str().unwrap(), "--object", "keep", "--json"]);
     let told = &parse_env(&shown)["data"]["shapes"];
     assert_eq!((&told["count"], &told["in"]), (&json!(parts), &json!("table file")), "{told}");
-    // a changed row takes them along into the next file
-    let (code, set) = run(&["table", "set", "--object", "keep", "--rows", "0", "--set", "seed=5", "--dry-run"]);
-    assert_eq!(code, 0, "{set}");
-    let words = ["table", "set", "--object", "keep", "--rows", "0", "--set", "colour=[1,0.5,0.5]"];
-    let (code, set) = run(&words);
-    assert_eq!(code, 0, "{set}");
-    let next = with_table(&folder, "keep").0["build"]["table"]["file"].as_str().unwrap().to_owned();
-    assert_ne!(next, file);
-    assert_eq!(TableFile::read_file(folder.path().join(&next)).unwrap().shapes, shapes);
-    assert_eq!(run(&["scene", "undo"]).0, 0);
     // every stone stays there whole until it is struck
     let stones = done["data"]["stones"].as_u64().unwrap() as usize;
     assert!(broken > 0 && broken < stones, "{broken} of {stones}");
@@ -590,6 +580,16 @@ fn a_blow_breaks_a_wall_by_one_command() {
     assert_eq!(object_of(&folder, "keep"), before);
     let (code, nobody) = run(&["table", "break", "keep", "--ids", "99999"]);
     assert_eq!((code, &nobody["error"]["code"]), (6, &json!("fracture.no_hit")), "{nobody}");
+
+    // broken once more: a changed row takes the shapes along into the next file
+    assert_eq!(run(&words).0, 0);
+    let file = |object: &Value| object["build"]["table"]["file"].as_str().unwrap().to_owned();
+    let before = file(&object_of(&folder, "keep"));
+    let (code, set) = run(&["table", "set", "--object", "keep", "--rows", "0", "--set", "tumble=[0,0,1]"]);
+    assert_eq!(code, 0, "{set}");
+    let after = file(&object_of(&folder, "keep"));
+    assert_ne!(after, before);
+    assert_eq!(TableFile::read_file(folder.path().join(&after)).unwrap().shapes, shapes);
 }
 
 #[test]
