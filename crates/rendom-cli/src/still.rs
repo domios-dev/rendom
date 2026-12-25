@@ -14,6 +14,7 @@ use rendom_output::{
     PngCompression, PngWriteOptions,
 };
 use rendom_render::{FileFormat, Film, Quality, Renderer, for_file};
+use rendom_render::shaders::Cost;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -100,6 +101,23 @@ impl Asked {
     }
 }
 
+/// What the shaders have cost at the start, and which of them had to be compiled: `25 shaders in 0.2 s, all kept`.
+pub(crate) fn cost_of(costs: &[Cost]) -> String {
+    let seconds = |cost: &Cost| (cost.compile + cost.pipeline).as_secs_f64();
+    let all: f64 = costs.iter().map(seconds).sum();
+    let mut anew: Vec<&Cost> = costs.iter().filter(|cost| !cost.compiled || !cost.kept).collect();
+    let start = format!("{} shaders in {all:.1} s", costs.len());
+    if anew.is_empty() {
+        return format!("{start}, all kept from before");
+    }
+    anew.sort_by(|a, b| seconds(b).total_cmp(&seconds(a)));
+    let slowest = anew.iter().take(3).map(|cost| {
+        let name = cost.name.rsplit('/').next().unwrap_or(&cost.name);
+        format!("{name} {:.1}", seconds(cost))
+    });
+    format!("{start}, {} compiled anew ({})", anew.len(), slowest.collect::<Vec<_>>().join(", "))
+}
+
 /// One line on standard error for each crate, written when its work is done.
 fn log(who: &str, what: String) {
     eprintln!("{who:7} {what}");
@@ -149,7 +167,7 @@ fn draw(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
     // there is no next frame that could use it
     renderer.remember(0);
     let shaders = renderer.shaders();
-    log("shader", format!("compiled from {} files", shaders.len()));
+    log("shader", format!("{}, from {} files", crate::still::cost_of(renderer.costs()), shaders.len()));
     let of_motion = shaders
         .iter()
         .filter(|(path, _)| path.starts_with("motion/"));

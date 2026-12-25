@@ -7,7 +7,7 @@ use crate::parts::{Asked, Film, Moment, Parts, Pieces, World, card_tick};
 use crate::pictures::Pictures;
 use crate::points::{self, Drawing, Points};
 use crate::quality::Quality;
-use crate::shaders::Shaders;
+use crate::shaders::{Cost, Shaders};
 use crate::values::{COPY_ROWS, Values, buffer_name};
 use rendom_core::math::Vec3;
 use rendom_core::time::sample_tick;
@@ -40,6 +40,7 @@ pub struct Renderer<'a> {
     points: Option<Points>,
     layers: Kernel,
     shaders: Vec<(String, Digest)>,
+    costs: Vec<Cost>,
     caches: Vec<Bake>,
     pictures: Arc<Pictures>,
     keeper: Keeper,
@@ -113,6 +114,7 @@ impl<'a> Renderer<'a> {
             points,
             layers: shaders.kernel(&shaders.engine("layers.slang"))?,
             shaders: shaders.files(),
+            costs: shaders.costs().to_vec(),
             caches: baked.bakes().to_vec(),
             pictures,
         })
@@ -121,6 +123,11 @@ impl<'a> Renderer<'a> {
     /// Path and content of every shader file in use, for [`crate::FrameInputs::shaders`].
     pub fn shaders(&self) -> &[(String, Digest)] {
         &self.shaders
+    }
+
+    /// What each shader has cost at the start.
+    pub fn costs(&self) -> &[Cost] {
+        &self.costs
     }
 
     /// The stored simulations in use, for [`crate::FrameInputs::caches`].
