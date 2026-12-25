@@ -6,6 +6,7 @@ struct Params
 {
     FilmMoment moment;
     uint count;
+    uint first;                          // where the places of this moment begin
 };
 
 ConstantBuffer<Params> params;
@@ -16,6 +17,6 @@ RWStructuredBuffer<uint2> answers;       // the bits of the distance, and the ob
 void main(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= params.count) return;
-    FieldPoint found = fieldAt(places[id.x].xyz, params.moment);
-    answers[id.x] = uint2(asuint(found.distance), found.object);
+    FieldPoint found = fieldAt(places[params.first + id.x].xyz, params.moment);
+    answers[params.first + id.x] = uint2(asuint(found.distance), found.object);
 }

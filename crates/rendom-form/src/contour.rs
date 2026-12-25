@@ -101,7 +101,7 @@ fn near(form: &mut dyn Form, grid: &Grid) -> Result<Vec<Cell>, Error> {
         let left = open.iter().zip(&said).filter(|(_, said)| said.distance.abs() <= reach);
         open = left.map(|(at, _)| *at).collect();
         if size == 1 {
-            return Ok(open);
+            break;
         }
         size /= 2;
         let limit = grid.count;
@@ -111,6 +111,22 @@ fn near(form: &mut dyn Form, grid: &Grid) -> Result<Vec<Cell>, Error> {
             .filter(|at| (0..3).all(|i| at[i] * SIDE < limit[i]))
             .collect();
     }
+    // A block costs 729 questions and most of these hold nothing: parts of 4 and of 2 cells tell it for a few. Bumps that
+    // the function lays on its surface weigh more here, so the parts reach a third farther.
+    let mut parts: Vec<(usize, Vec3)> = open.iter().enumerate().map(|(n, at)| (n, grid.place(at.map(|i| i * SIDE)))).collect();
+    for cells in [4, 2] {
+        let wide = cells as f32 * grid.cell;
+        parts = parts
+            .iter()
+            .flat_map(|(n, low)| (0..8).map(move |k| (*n, std::array::from_fn(|i| low[i] + wide * (k >> i & 1) as f32))))
+            .collect();
+        let middles: Vec<Vec3> = parts.iter().map(|(_, low)| add(*low, [0.5 * wide; 3])).collect();
+        let said = form.ask(&middles)?;
+        let mut said = said.iter();
+        parts.retain(|_| said.next().is_some_and(|said| said.distance.abs() <= 1.3 * 0.8661 * wide));
+    }
+    parts.dedup_by_key(|(n, _)| *n);
+    Ok(parts.into_iter().map(|(n, _)| open[n]).collect())
 }
 
 /// All blocks a surface goes through. Where it leaves a block, the next one is asked as well, so that no hole stays, however
@@ -437,18 +453,26 @@ fn eigen(mut a: [[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
 /// Moves places onto the surface, no farther than `most` in all.
 pub(crate) fn onto(form: &mut dyn Form, places: &mut [Vec3], cell: f32, most: f32, rounds: u32) -> Result<(), Error> {
     let from = places.to_vec();
+    let mut open: Vec<usize> = (0..places.len()).collect();
     for _ in 0..rounds {
-        let slopes = slopes(form, places, 0.02 * cell)?;
-        let said = form.ask(places)?;
-        for (((place, slope), said), from) in places.iter_mut().zip(slopes).zip(said).zip(&from) {
+        let there: Vec<Vec3> = open.iter().map(|i| places[*i]).collect();
+        let said = form.ask(&there)?;
+        // one that has arrived, or has nowhere to go, is not asked again
+        let left: Vec<(usize, f32)> =
+            open.iter().zip(&said).map(|(i, said)| (*i, said.distance)).filter(|(_, far)| far.abs() > 1e-3 * cell).collect();
+        let there: Vec<Vec3> = left.iter().map(|(i, _)| places[*i]).collect();
+        let slopes = slopes(form, &there, 0.02 * cell)?;
+        open.clear();
+        for ((i, far), slope) in left.into_iter().zip(slopes) {
             let steep = dot(slope, slope);
             if !(0.01..100.0).contains(&steep) {
                 continue;
             }
-            let next = sub(*place, scale(slope, said.distance / steep));
-            let way = sub(next, *from);
+            let next = sub(places[i], scale(slope, far / steep));
+            let way = sub(next, from[i]);
             if dot(way, way) <= most * most {
-                *place = next;
+                places[i] = next;
+                open.push(i);
             }
         }
     }

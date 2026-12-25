@@ -1,15 +1,12 @@
 //! How far the triangles lie from the function, in both directions.
 
 use crate::contour::{Surface, onto, slopes};
-use crate::{Form, Mesh};
+use crate::{Form, Mesh, Options};
 use rayon::prelude::*;
 use rendom_core::Error;
 use rendom_core::math::{Vec3, add, cross, dot, scale, sub};
 use rendom_core::random::{of_element, unit};
 use std::collections::HashMap;
-
-/// Places in each direction.
-const PLACES: usize = 40_000;
 
 /// Metres between the triangles and the function's surface. Where the thing was cut off nothing is measured.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -26,7 +23,8 @@ pub struct Measured {
     pub lost: f32,
 }
 
-pub(crate) fn measure(form: &mut dyn Form, mesh: &Mesh, surface: &Surface, cell: f32) -> Result<Measured, Error> {
+pub(crate) fn measure(form: &mut dyn Form, mesh: &Mesh, surface: &Surface, options: &Options) -> Result<Measured, Error> {
+    let (cell, count) = (options.cell, options.probes.max(1));
     let area = |corners: &[u32; 3]| {
         let [a, b, c] = corners.map(|corner| mesh.places[corner as usize]);
         let n = cross(sub(b, a), sub(c, a));
@@ -39,9 +37,9 @@ pub(crate) fn measure(form: &mut dyn Form, mesh: &Mesh, surface: &Surface, cell:
         sums.push(all);
     }
     let chance = |n: usize, k: u32| unit(of_element(of_element(77, n as u32), k));
-    let on: Vec<Vec3> = (0..PLACES)
+    let on: Vec<Vec3> = (0..count)
         .map(|n| {
-            let at = (n as f64 + f64::from(chance(n, 0))) / PLACES as f64 * all;
+            let at = (n as f64 + f64::from(chance(n, 0))) / count as f64 * all;
             let face = sums.partition_point(|sum| *sum < at).min(sums.len() - 1);
             let [a, b, c] = mesh.corners[face].map(|corner| mesh.places[corner as usize]);
             let (mut u, mut v) = (chance(n, 1), chance(n, 2));
@@ -68,10 +66,10 @@ pub(crate) fn measure(form: &mut dyn Form, mesh: &Mesh, surface: &Surface, cell:
 
     // the other direction, from beside the places that were found, and from everywhere the function calls near: there a
     // sheet may stand that no edge of the grid has met
-    let step = (surface.found.len() / PLACES).max(1);
+    let step = (surface.found.len() / count).max(1);
     let found = surface.found.iter().step_by(step).map(|place| (*place, 3.0));
-    let some = (surface.near.len() / PLACES).max(1);
-    let each = (PLACES / surface.near.len().max(1)).max(1);
+    let some = (surface.near.len() / count).max(1);
+    let each = (count / surface.near.len().max(1)).max(1);
     let near = surface.near.iter().step_by(some).flat_map(|place| std::iter::repeat_n((*place, 8.0), each));
     let from = found.chain(near).enumerate();
     let from = from.map(|(n, (place, wide))| add(place, [3, 4, 5].map(|k| wide * cell * (chance(n, k) - 0.5))));
