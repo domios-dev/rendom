@@ -409,6 +409,7 @@ const CHANGES: &[(&str, bool)] = &[
     ("scene unlock keep", false),
     ("scene undo", true),
     ("scene letters add title text=Oak height=0.5 at=[0,-9,20] hangs=air", false),
+    ("scene mesh add rock stone.glb height=0.5 at=[0,-9,20] hangs=air", false),
     ("scene letters set title text=Elm", false),
     ("scene motion add west arrival land=1.0 flight=0.6 from=[12,0,12]", false),
     ("scene motion set west.fly.flight 0.5", false),
@@ -466,6 +467,9 @@ fn every_change_needs_a_name_has_a_dry_run_and_changes_nothing_when_said_twice()
         }
         if line.starts_with("scene motion set ") || line.starts_with("scene motion rm ") {
             film.ok("scene motion add west arrival land=1.0 flight=0.6 from=[12,0,12] --by anna");
+        }
+        if line.starts_with("scene mesh ") {
+            std::fs::write(film.path("stone.glb"), include_bytes!("../../../tests/fixtures/mesh/stone.glb")).unwrap();
         }
         if line.starts_with("scene letters set ") {
             film.ok("scene letters add title text=Oak height=0.5 at=[0,-9,20] hangs=air --by anna");
@@ -827,8 +831,8 @@ const CASES: &[Case] = &[
     ),
 ];
 
-/// Codes that have a test of their own here.
-const ELSEWHERE: [&str; 1] = ["table.stale"];
+/// Codes that have a test of their own, here or, for files of triangles, in `rendom-mesh`.
+const ELSEWHERE: [&str; 4] = ["table.stale", "mesh.file", "mesh.packed", "mesh.picture"];
 
 #[test]
 fn every_error_of_these_commands_is_met_and_names_a_next_step() {
@@ -1394,4 +1398,32 @@ fn speed_tries_changes_on_a_copy_and_answers_in_five_lines() {
     film.ok("scene set film.picture wash --by anna");
     let note = film.ok("speed --dry-run")["data"]["note"].to_string();
     assert!(note.contains("focus and soften do nothing"), "{note}");
+}
+
+/// A file of triangles becomes a thing of the scene that stands where it is put and is not stretched.
+#[test]
+fn a_mesh_becomes_a_thing_of_the_scene() {
+    let film = Film::boxes();
+    std::fs::create_dir(film.path("meshes")).unwrap();
+    let stone = include_bytes!("../../../tests/fixtures/mesh/stone.glb");
+    std::fs::write(film.path("meshes/stone.glb"), stone).unwrap();
+    let there = film.ok("scene mesh show meshes/stone.glb");
+    assert_eq!((&there["data"]["triangles"], &there["data"]["parts"][0]["names"][0]), (&json!(64), &json!("stone/stone")), "{there}");
+    assert!(next(&there).contains("scene mesh add stone meshes/stone.glb"), "{there}");
+    film.refused("scene mesh show meshes/none.glb", 6, "mesh.file");
+    film.refused("scene mesh add rock ../stone.glb on=floor --by anna", 6, "mesh.file");
+    film.refused("scene mesh add rock meshes/stone.glb height=1 width=2 on=floor --by anna", 2, "cli.usage");
+    film.refused("scene mesh add cube meshes/stone.glb at=[9,9,9] --by anna", 4, "scene.duplicate_name");
+    film.ok("scene mesh add rock meshes/stone.glb height=1.5 on=floor at=[4,0] --by anna --dry-run");
+    let answer = film.ok("scene mesh add rock meshes/stone.glb height=1.5 on=floor at=[4,0] --by anna");
+    let scene: Value = serde_json::from_str(&film.read("scene.json")).unwrap();
+    let rock = scene["objects"].as_array().unwrap().iter().find(|o| o["name"] == "rock").unwrap();
+    assert_eq!(rock["build"], json!({"kind": "mesh", "file": "meshes/stone.glb", "digest": answer["data"]["mesh"]["digest"]}));
+    let own = &there["data"]["size"];
+    let grown = |i: usize| rock["size"][i].as_f64().unwrap() / own[i].as_f64().unwrap();
+    assert!((grown(0) - grown(2)).abs() < 1e-3 && (grown(1) - grown(2)).abs() < 1e-3, "{rock}");
+    assert_eq!(rock["size"][2], 1.5);
+    // it moves as a solid does
+    film.ok("scene motion add rock arrival land=1.0 flight=0.6 from=[3,0,3] --by anna");
+    film.ok("scene show rock");
 }

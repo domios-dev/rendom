@@ -2,6 +2,7 @@
 
 use crate::bodies::Bodies;
 use crate::copies::{self, Copies};
+use crate::meshes::{self, Meshes};
 use crate::world::{CAMERA, Field, LIGHT, MIRROR, SHADOW, Seen, World, refused};
 use crate::forms::with_forms;
 use crate::{Plane, SLANG_FOLDER};
@@ -14,6 +15,7 @@ use rendom_shader::ShaderSource;
 use rendom_shading::Stone;
 use serde::Serialize;
 use std::path::Path;
+use std::sync::Arc;
 
 /// Bytes of a [`Ray`] on the card.
 pub const RAY_BYTES: u64 = size_of::<Ray>() as u64;
@@ -164,6 +166,10 @@ pub struct Geometry {
     bodies: Option<Bodies>,
     /// Models and their copies, if there are any.
     copies: Option<Copies>,
+    /// Meshes of triangles, if there are any.
+    meshes: Option<Arc<Meshes>>,
+    /// Does a look ask which triangle was met?
+    skins: bool,
     /// What an instance may point to: the unit box and every model.
     shapes: Vec<Accel>,
     steps: u32,
@@ -217,6 +223,13 @@ pub struct Now {
     words: Option<[BufferId; 2]>,
     /// `form_rest` and the other three, as in forms.slang.
     forms: Option<[BufferId; 4]>,
+    /// `mesh_of` and the others, as in meshes::NAMES.
+    meshes: Option<[BufferId; 6]>,
+    /// What pictures cut out of them, as in world.slang.
+    cuts: Option<[BufferId; 4]>,
+    skins: bool,
+    /// The forms of those that change with time.
+    forms_of: Option<Arc<Meshes>>,
     /// `copy_rest` and the other two, and the row of the first body.
     pub(crate) copies: Option<([BufferId; 3], u32)>,
     /// `copy_rest` with the lean of the tables; the first of `copies` is that of the moment.
@@ -348,14 +361,23 @@ pub fn with_field(source: ShaderSource, field: Option<&Field>) -> Result<ShaderS
     Ok(source)
 }
 
-/// The passes of a film that has these things. `bits`: those of a body in the row of a hit in a copy, 0 without copies.
-fn sources(field: Option<&Field>, shapes: bool, words: bool, bits: u32) -> Result<[ShaderSource; 7]> {
+fn with_skins(trace: ShaderSource, skins: bool) -> ShaderSource {
+    match skins {
+        false => trace,
+        true => trace.define("SKINS", 1),
+    }
+}
+
+/// The passes of a film that has these things. `meshes`: are there some, and do pictures cut something out of them?
+///
+/// `bits`: those of a body in the row of a hit in a copy, 0 without copies.
+fn sources(field: Option<&Field>, shapes: bool, words: bool, meshes: Option<bool>, skins: bool, bits: u32) -> Result<[ShaderSource; 7]> {
     let source = |name: &str| ShaderSource::file(format!("{SLANG_FOLDER}/{name}.slang"));
     let plain = |name: &str| source(name).include_dir(rendom_core::SLANG_FOLDER);
     let sources = [
         plain("instances").define("LANDED", 0),
         plain("instances").define("LANDED", 1),
-        with_field(source("trace"), field)?,
+        with_skins(with_field(source("trace"), field)?, meshes.is_some() && skins),
         with_field(source("shadow"), field)?,
         with_field(source("layers"), field)?,
         plain("mask"),
@@ -366,6 +388,11 @@ fn sources(field: Option<&Field>, shapes: bool, words: bool, bits: u32) -> Resul
     let sources = sources.map(|source| match words {
         false => source,
         true => source.define("LETTERS", 1),
+    });
+    let sources = sources.map(|source| match meshes {
+        None => source,
+        Some(false) => source.define("MESHES", 1),
+        Some(true) => source.define("MESHES", 1).define("CUTS", 1),
     });
     Ok(sources.map(|source| match bits {
         0 => source,
@@ -394,10 +421,11 @@ impl Geometry {
     pub fn new(gpu: &Device, compile: &mut dyn Compile, world: &World) -> Result<Self> {
         world.check()?;
         let bodies = Bodies::new(gpu, world)?;
-        let copies = Copies::new(gpu, world)?;
+        let meshes = Meshes::new(gpu, world)?.map(Arc::new);
+        let copies = Copies::new(gpu, world, meshes.as_deref())?;
         let bits = copies.as_ref().map_or(0, |c| c.bits);
         let words = bodies.as_ref().is_some_and(|bodies| bodies.words.is_some());
-        let mut sources = sources(world.field.as_ref(), bodies.is_some(), words, bits)?;
+        let mut sources = sources(world.field.as_ref(), bodies.is_some(), words, meshes.as_ref().map(|m| m.cuts().is_some()), world.skins, bits)?;
         if bodies.as_ref().is_some_and(|bodies| bodies.forms.is_some()) {
             for source in &mut sources[2..4] {
                 *source = with_forms(source.clone(), &world.forms)?;
@@ -429,7 +457,8 @@ impl Geometry {
         let shape = gpu.unit_box()?;
         let empty = gpu.scene_accel("no pieces", 1, std::slice::from_ref(&shape))?;
         let models = copies.iter().flat_map(|c| &c.models);
-        let shapes = std::iter::once(&shape).chain(models).cloned().collect();
+        let of_meshes = meshes.iter().flat_map(|m| &m.shapes);
+        let shapes = std::iter::once(&shape).chain(models).chain(of_meshes).cloned().collect();
         let nothing = gpu.upload("no instance", &[Instance::zeroed()])?;
         let mut commands = gpu.commands()?;
         commands.build(&empty, Some((&nothing, 1)))?;
@@ -456,6 +485,8 @@ impl Geometry {
             unlit: None,
             bodies,
             copies,
+            skins: world.skins && meshes.is_some(),
+            meshes,
             shapes,
             landed: Landed {
                 accel: None,
@@ -534,6 +565,16 @@ impl Geometry {
         self.copies.as_ref().map(|c| (c.bits, &c.buffers[0]))
     }
 
+    /// Memory of all meshes with their ray structures, in bytes.
+    pub fn mesh_bytes(&self) -> u64 {
+        self.meshes.as_ref().map_or(0, |m| m.bytes())
+    }
+
+    /// The number of a mesh of the world in the buffers `meshes` and `mesh_of`, counted from 0.
+    pub fn mesh_number(&self, mesh: &rendom_mesh::Mesh) -> Option<usize> {
+        self.meshes.as_ref()?.number(mesh)
+    }
+
     /// Different bodies on the card. Equal shapes are stored once.
     pub fn shape_count(&self) -> usize {
         self.bodies.as_ref().map_or(0, |b| b.count)
@@ -551,7 +592,8 @@ impl Geometry {
         accels.into_iter().flatten().map(Accel::bytes).sum()
     }
 
-    /// Begins a frame. `landed` has for each object the number of rows, from the top, that rest
+    /// Begins a frame. A mesh whose form still changes after this frame opens has not landed, however still it stands.
+    /// `landed` has for each object the number of rows, from the top, that rest
     /// while the shutter is open (`rendom_motion::Motion::landed`).
     pub fn frame(&mut self, g: &mut Graph, landed: &[usize]) -> Result<Now> {
         top_ranges(&self.objects, landed)?;
@@ -612,6 +654,8 @@ impl Geometry {
         let words = words.map(|w| w.buffers.each_ref().map(|b| g.buffer(b)));
         let forms = self.bodies.as_ref().and_then(|b| b.forms.as_ref());
         let forms = forms.map(|f| f.buffers.each_ref().map(|b| g.buffer(b)));
+        let meshes = self.meshes.as_ref();
+        let meshes = meshes.map(|m| m.buffers.each_ref().map(|b| g.buffer(b)));
         let copies = self.copies.as_ref();
         let copies = copies.map(|c| (c.buffers.each_ref().map(|b| g.buffer(b)), c.first_body));
         let stamp = g.buffer(&self.landed.stamp);
@@ -646,6 +690,7 @@ impl Geometry {
                     ranges: &down,
                     shape: self.shape.address(),
                     shape_of,
+                    meshes,
                     copies,
                 };
                 build.add(g, graph_rest, None, landed);
@@ -670,6 +715,10 @@ impl Geometry {
             bodies,
             words,
             forms,
+            meshes,
+            cuts: self.meshes.as_ref().and_then(|m| Some(m.cuts()?.each_ref().map(|b| g.buffer(b)))),
+            skins: self.skins,
+            forms_of: self.meshes.clone(),
             copies,
             copy_rest: copies.map(|(buffers, _)| buffers[0]),
             planes: g.buffer(&self.planes),
@@ -751,6 +800,7 @@ struct Build<'a> {
     ranges: &'a [Range],
     shape: u64,
     shape_of: Option<BufferId>,
+    meshes: Option<[BufferId; 6]>,
     copies: Option<([BufferId; 3], u32)>,
 }
 
@@ -776,6 +826,9 @@ impl Build<'_> {
         }
         if let Some(shape_of) = self.shape_of {
             pass = pass.read("shape_of", shape_of);
+        }
+        if let Some([of, meshes, ..]) = self.meshes {
+            pass = pass.read(meshes::NAMES[0], of).read(meshes::NAMES[1], meshes);
         }
         if let Some(([copy_rest, models, _], _)) = self.copies {
             pass = pass
@@ -841,6 +894,11 @@ impl Now {
                 .threads([count, 1, 1]);
             buffers[0] = now;
         }
+        if let (Some(now), Some(buffers)) = (self.forms_of.as_ref().and_then(|m| m.at(moment.tick)), &mut self.meshes) {
+            let list = g.temp_buffer("meshes now", now.len() as u64);
+            g.upload(list, &now);
+            buffers[1] = list;
+        }
         let both = [
             (["place", "build"], &self.flying_ranges, self.flying),
             (
@@ -859,6 +917,7 @@ impl Now {
                 ranges,
                 shape: self.shape,
                 shape_of: self.bodies.map(|(buffers, ..)| buffers[0]),
+                meshes: self.meshes,
                 copies: self.copies,
             };
             build.add(g, self.graph_rest, places, into);
@@ -882,6 +941,16 @@ impl Now {
         self.only_landed = on;
     }
 
+    /// The buffers of rendom-core's mesh.slang at this moment, and `mesh_triangles` and `mesh_corners`, by the names the
+    /// shaders have for them. Empty: the film has no meshes.
+    pub fn mesh_buffers(&self) -> Vec<(&'static str, BufferId)> {
+        let own = self.meshes.iter().flatten();
+        meshes::NAMES.into_iter().zip(own.copied()).take(4).collect()
+    }
+
+    /// Gives a buffer with a `uint2` for each ray if [`World::skins`] asks for it: the triangle of the mesh that was met,
+    /// and in 16 bits each the shares of its second and third corner. Where no mesh was met it holds anything.
+    ///
     /// Turns a picture of [`Ray`]s, row by row, into [`Hit`]s. `mirror`: these rays come from a
     /// mirror and not from the camera, so they meet other objects ([`Seen`]). Of these, a ray whose `travelled` has
     /// the sign of a negative number comes from a dull surface: it looks for light, and what light does not notice is
@@ -894,8 +963,8 @@ impl Now {
         hits: BufferId,
         size: [u32; 2],
         mirror: bool,
-    ) {
-        self.trace_from(g, None, rays, hits, size, mirror);
+    ) -> Option<BufferId> {
+        self.trace_from(g, None, rays, hits, size, mirror)
     }
 
     /// As [`Now::trace`] for rays that go on where `before`, the hits of an earlier trace, were met: through the
@@ -911,8 +980,8 @@ impl Now {
         hits: BufferId,
         size: [u32; 2],
         mirror: bool,
-    ) {
-        self.trace_from(g, Some(before), rays, hits, size, mirror);
+    ) -> Option<BufferId> {
+        self.trace_from(g, Some(before), rays, hits, size, mirror)
     }
 
     #[track_caller]
@@ -924,18 +993,23 @@ impl Now {
         hits: BufferId,
         size: [u32; 2],
         mirror: bool,
-    ) {
+    ) -> Option<BufferId> {
         let kernel = self.kernels.trace.clone();
         let seen = if mirror { MIRROR } else { CAMERA };
         let count = size[0] * size[1];
         // without a hit before, any buffer will do: nobody reads it
         let known = self.bodies.map(|_| before.unwrap_or(self.planes));
         let goes_on = before.is_some();
+        let skins = self.skins.then(|| g.temp_buffer("skins", 8 * u64::from(count)));
         let mut pass = self.ask(g, "trace", &kernel, rays, size, count, seen, false, goes_on);
+        if let Some(skins) = skins {
+            pass = pass.write("skins", skins);
+        }
         if let Some(known) = known {
             pass = pass.read("before", known);
         }
         pass.write("hits", hits).threads([size[0], size[1], 1]);
+        skins
     }
 
     /// Answers a list of [`Ray`]s with one `u32` each: 1 the way is free, 0 it is not.
@@ -1020,6 +1094,16 @@ impl Now {
                 pass = pass.read(name, buffer);
             }
         }
+        if let Some(meshes) = self.meshes {
+            for (name, buffer) in meshes::NAMES.into_iter().zip(meshes) {
+                pass = pass.read(name, buffer);
+            }
+        }
+        if let Some(cuts) = self.cuts {
+            for (name, buffer) in meshes::CUT_NAMES.into_iter().zip(cuts) {
+                pass = pass.read(name, buffer);
+            }
+        }
         if let Some(words) = self.words {
             for (name, buffer) in crate::letters::NAMES.into_iter().zip(words) {
                 pass = pass.read(name, buffer);
@@ -1061,13 +1145,14 @@ mod tests {
     #[test]
     fn every_company_of_things_compiles() {
         let compiler = rendom_shader::Compiler::new();
-        for (shapes, words) in [(false, false), (true, false), (true, true)] {
+        let company = [(false, false), (true, false), (true, true)];
+        for ((shapes, words), meshes) in company.into_iter().flat_map(|c| [None, Some(false), Some(true)].map(|m| (c, m))) {
             for bits in [0, 7] {
-                let all = sources(None, shapes, words, bits).unwrap();
+                let all = sources(None, shapes, words, meshes, meshes.is_some(), bits).unwrap();
                 // the last one is only for copies
                 for source in &all[..if bits > 0 { 7 } else { 6 }] {
                     if let Err(error) = compiler.compile(source) {
-                        panic!("shapes {shapes}, words {words}, copies {bits}: {error}");
+                        panic!("shapes {shapes}, words {words}, meshes {meshes:?}, copies {bits}: {error}");
                     }
                 }
             }

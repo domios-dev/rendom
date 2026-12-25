@@ -272,6 +272,7 @@ impl<'a> Player<'a> {
             }
         };
         let world = World {
+            skins: false,
             forms: Vec::new(),
             models: Vec::new(),
             pieces: objects
@@ -287,6 +288,7 @@ impl<'a> Player<'a> {
                         list: o.shapes.1,
                         letters: None,
                         form: None,
+                        mesh: None,
                     },
                 })
                 .collect(),

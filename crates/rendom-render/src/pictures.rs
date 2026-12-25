@@ -98,7 +98,7 @@ fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The looks with pictures that something is made of, in the order of their names.
 fn looks(scene: &Scene) -> impl Iterator<Item = (&Name, &[Picture])> {
     let looks = scene.looks.iter();
-    let made = |name: &Name| scene.objects.iter().chain(scene.model_objects()).any(|object| object.look == *name);
+    let made = |name: &Name| scene.objects.iter().chain(scene.model_objects()).any(|object| object.looks().any(|look| look == name));
     looks
         .filter(move |(name, look)| !look.picture.is_empty() && made(name))
         .map(|(name, look)| (name, look.picture.as_slice()))
@@ -205,24 +205,33 @@ impl Source {
         }
         let count = size[0] as usize * size[1] as usize;
         let first = (0..count).map(|at| dot(at, 0) | dot(at, 1) << 8 | dot(at, 2) << 16);
-        Ok(smaller(size, first.collect()))
+        Ok(smaller(size, first.collect(), true))
     }
 }
 
 /// Adds the smaller versions. Each dot is the mean of the light that falls on it, so far away a picture is as bright
 /// as near by.
-fn smaller(size: [u32; 2], first: Vec<u32>) -> Dots {
+///
+/// `light`: the numbers are those of a screen. Else they are plain ones, such as how rough a place is.
+pub(crate) fn smaller(size: [u32; 2], first: Vec<u32>, light: bool) -> Dots {
     static LIGHT: LazyLock<[f32; 256]> =
         LazyLock::new(|| std::array::from_fn(|i| srgb_to_linear(i as f32 / 255.0)));
     // where a byte gives way to the next one
     static STEPS: LazyLock<[f32; 255]> =
         LazyLock::new(|| std::array::from_fn(|i| srgb_to_linear((i as f32 + 0.5) / 255.0)));
-    let coded = |light: f32| STEPS.partition_point(|step| *step <= light) as u32;
-    debug_assert_eq!(coded(srgb_to_linear(0.5)), (linear_to_srgb(srgb_to_linear(0.5)) * 255.0).round() as u32);
+    let is_light = light;
+    let coded = |x: f32| match is_light {
+        true => STEPS.partition_point(|step| *step <= x) as u32,
+        false => (x * 255.0 + 0.5) as u32,
+    };
+    debug_assert!(!light || coded(srgb_to_linear(0.5)) == (linear_to_srgb(srgb_to_linear(0.5)) * 255.0).round() as u32);
 
     let mut light: Vec<[f32; 3]> = first
         .iter()
-        .map(|c| [0, 8, 16].map(|by| LIGHT[(c >> by & 255) as usize]))
+        .map(|c| [0, 8, 16].map(|by| match is_light {
+            true => LIGHT[(c >> by & 255) as usize],
+            false => (c >> by & 255) as f32 / 255.0,
+        }))
         .collect();
     let mut texels = first;
     let ([mut wide, mut high], mut levels) = (size.map(|side| side as usize), 1);

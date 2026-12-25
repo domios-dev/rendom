@@ -336,7 +336,7 @@ fn write_seed(entry: &mut Entry, old: &str, folder: Option<&Path>) -> Result<(),
         }
     }
     let (table, ids) = match kind {
-        "solid" | "letters" => ("extra", vec![1]),
+        "solid" | "letters" | "mesh" => ("extra", vec![1]),
         // a named shape is one piece like a solid
         "field" if build.get("shape").is_some() => ("extra", vec![1]),
         "pieces" | "points" => {

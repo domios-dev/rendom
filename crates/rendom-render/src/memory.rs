@@ -276,6 +276,12 @@ fn pieces(
         if !group.casts {
             continue;
         }
+        // which form its triangles have, and that they keep it in this frame
+        let form = |tick: Tick| group.changes.partition_point(|change| *change <= tick) as u64;
+        if form(open) != form(close) {
+            return Ok(None);
+        }
+        parts.push(form(open).to_le_bytes().to_vec());
         let motion = Motion::new(&group.table, &group.graph, strikes)?
             .with_stored(group.stored.as_deref().map(|s| s as _));
         let landed = motion.landed(open, close);
@@ -376,6 +382,8 @@ mod tests {
                 graph: graph.clone(),
                 first: 0,
                 casts: object.casts,
+                changes: Vec::new(),
+                mesh: false,
                 copies: false,
                 stored: None,
                 still: None,

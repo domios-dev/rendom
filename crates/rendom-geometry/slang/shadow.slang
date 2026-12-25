@@ -6,12 +6,20 @@ RWStructuredBuffer<uint> free;
 bool isFree(Ray ray, inout Carving carving, inout bool marched, inout bool ran_out)
 {
     // whoever asks this draws again where the answer is no: the box is enough, and may not miss
+#if MESHES
+    if (params.only_unlit != 0 && anyMesh(unlit, ray)) return false;
+#endif
     if (params.only_unlit != 0) return anyPiece(unlit, false, ray) == 0;
     for (uint i = 0; i < params.planes; i++)
     {
         float t;
         if (meetPlane(planes[i], ray, ray.farthest, t)) return false;
     }
+#if MESHES
+    // these first: the hardware answers alone
+    if (params.has_landed != 0 && anyMesh(landed, ray)) return false;
+    if (params.has_flying != 0 && anyMesh(flying, ray)) return false;
+#endif
 #if SHAPES
     uint flew = 0, stood = 0;
     if (params.has_boxes != 0)

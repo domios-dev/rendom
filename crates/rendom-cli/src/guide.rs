@@ -146,6 +146,12 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/shapes.png"),
     },
     Topic {
+        name: "meshes",
+        summary: "Things of triangles from .glb files, with their own colours or a look of the scene",
+        markdown: include_str!("../../../docs/guide/meshes.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/meshes.png"),
+    },
+    Topic {
         name: "letters",
         summary: "Words as solid things or flat signs, and warnings when nobody can read them",
         markdown: include_str!("../../../docs/guide/letters.md"),
@@ -1793,6 +1799,9 @@ fn detail_quality(name: &str) -> Result<(String, Value, Vec<String>), Error> {
     Ok((text, item, vec!["rendom guide rendering".into()]))
 }
 
+/// How every command ends that writes a revision of a scene: said once in the list, for it stands in twenty lines.
+const WRITERS: [&str; 4] = ["conflict", "held", "locked", "rev_conflict"];
+
 fn list_errors() -> (String, Value, Vec<String>) {
     let mut by_code: BTreeMap<&'static str, (BTreeSet<i32>, BTreeSet<String>, &'static str)> =
         BTreeMap::new();
@@ -1815,13 +1824,20 @@ fn list_errors() -> (String, Value, Vec<String>) {
     }
 
     let mut text = format!(
-        "ERROR CODES ({}); full: `rendom guide list errors <command or code>`\n\n",
-        by_code.len()
+        "ERROR CODES ({}) BY COMMAND; more: `rendom guide list errors CODE`\n\n* = whoever writes a scene: scene.{}\n",
+        by_code.len(),
+        WRITERS.join("|"),
     );
     // Commands that end in the same ways share a line, and codes of one family their first word.
     let mut lines: Vec<(Vec<String>, BTreeSet<&str>)> = Vec::new();
     let of_commands = table::all().into_iter().map(|cmd| (cmd.name(), cmd.errors.iter().map(|error| error.code).collect()));
-    let extra = EXTRA_ERRORS.iter().map(|(code, _, who, _)| ((*who).to_owned(), BTreeSet::from([*code])));
+    let mut extra: Vec<(String, BTreeSet<&str>)> = Vec::new();
+    for (code, _, who, _) in EXTRA_ERRORS {
+        match extra.iter_mut().find(|(name, _)| name == who) {
+            Some((_, codes)) => _ = codes.insert(code),
+            None => extra.push(((*who).to_owned(), BTreeSet::from([*code]))),
+        }
+    }
     for (name, codes) in of_commands.chain(extra) {
         match lines.iter_mut().find(|(_, known)| *known == codes) {
             Some((names, _)) if !names.contains(&name) => names.push(name),
@@ -1834,7 +1850,20 @@ fn list_errors() -> (String, Value, Vec<String>) {
         for (family, rest) in codes.iter().filter_map(|code| code.split_once('.')) {
             families.entry(family).or_default().push(rest);
         }
-        let families: Vec<String> = families.iter().map(|(family, rest)| format!("{family}.{}", rest.join("|"))).collect();
+        if let Some(scene) = families.get_mut("scene")
+            && WRITERS.iter().all(|one| scene.contains(one))
+        {
+            scene.retain(|one| !WRITERS.contains(one));
+            scene.insert(0, "*");
+        }
+        let families: Vec<String> = families
+            .iter()
+            .map(|(family, rest)| match *family {
+                // written out, for these stand in no other line
+                "operator" if names[0].contains(" / ") => format!("operator.{}", rest.join(" operator.")),
+                _ => format!("{family}.{}", rest.join("|")),
+            })
+            .collect();
         writeln!(text, "{}: {}", names.join(", "), families.join(" ")).ok();
     }
 

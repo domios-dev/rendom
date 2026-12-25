@@ -1,0 +1,591 @@
+//! Meshes of triangles against a plain walk through all their triangles.
+
+use rendom_core::math::{Vec3, add, cross, dot, normalize, rotate, scale, sub, turn_around};
+use rendom_core::random::{of_element, unit};
+use rendom_core::{Column, Hit, ObjectId, PieceNow, PieceRest, Ray, Table, Tick};
+use rendom_geometry::{
+    Copies, Geometry, HIT_BYTES, Model, Moment, PIECE_BYTES, Pieces, RAY_BYTES, Seen, Shapes, World,
+};
+use rendom_gpu::{Device, DeviceOptions};
+use rendom_graph::{Graph, Kernels, Runner};
+use rendom_mesh::{Corner, Mesh};
+use rendom_shader::Compiler;
+use rendom_shading::{Look, ParamSet, Stone};
+use std::sync::{LazyLock, Mutex, PoisonError};
+
+static GPU: LazyLock<Device> =
+    LazyLock::new(|| Device::new(DeviceOptions::default()).expect("a graphics card"));
+static ONE: Mutex<()> = Mutex::new(());
+
+struct Dice(u32);
+impl Dice {
+    fn next(&mut self) -> f32 {
+        self.0 += 1;
+        unit(of_element(self.0, 17))
+    }
+    fn place(&mut self, low: f32, high: f32) -> Vec3 {
+        [0; 3].map(|_| low + (high - low) * self.next())
+    }
+    fn way(&mut self) -> Vec3 {
+        loop {
+            let p = self.place(-1.0, 1.0);
+            if (0.01..1.0).contains(&dot(p, p)) {
+                return normalize(p);
+            }
+        }
+    }
+    fn turn(&mut self) -> [f32; 4] {
+        let (way, angle) = (self.way(), 6.0 * self.next());
+        turn_around(way, angle)
+    }
+}
+
+/// A skin over a grid of `across` by `down` cells: its places by two shares, normals by looking a little to the side.
+fn skin(across: u32, down: u32, at: impl Fn(f32, f32) -> Vec3) -> Mesh {
+    let mut mesh = Mesh {
+        corners: Vec::new(),
+        triangles: Vec::new(),
+        parts: Vec::new(),
+        materials: Vec::new(),
+        pictures: Vec::new(),
+        bounds: [[f32::MAX; 3], [f32::MIN; 3]],
+        moments: Vec::new(),
+        ignored: Vec::new(),
+    };
+    for (row, column) in (0..=down).flat_map(|row| (0..=across).map(move |column| (row, column))) {
+        let (u, v) = (column as f32 / across as f32, row as f32 / down as f32);
+        let (place, e) = (at(u, v), 1e-2);
+        // at a pole one of the two ways has no length: ask a little beside it
+        let w = v.clamp(e, 1.0 - e);
+        let along = sub(at(u + e, w), at(u - e, w));
+        let up = sub(at(u, w + e), at(u, w - e));
+        let corner = Corner { place, normal: normalize(cross(along, up)), ..Corner::default() };
+        for i in 0..3 {
+            mesh.bounds[0][i] = mesh.bounds[0][i].min(place[i]);
+            mesh.bounds[1][i] = mesh.bounds[1][i].max(place[i]);
+        }
+        mesh.corners.push(corner);
+    }
+    for (row, column) in (0..down).flat_map(|row| (0..across).map(move |column| (row, column))) {
+        let a = row * (across + 1) + column;
+        let (b, c, d) = (a + 1, a + across + 1, a + across + 2);
+        mesh.triangles.extend([[a, b, d], [a, d, c]]);
+    }
+    let there = |t: &[u32; 3]| {
+        let [a, b, c] = t.map(|n| mesh.corners[n as usize].place);
+        let n = cross(sub(b, a), sub(c, a));
+        dot(n, n) > 1e-14
+    };
+    mesh.triangles.retain(there);
+    mesh
+}
+
+fn ball(across: u32, down: u32, bumps: f32) -> Mesh {
+    skin(across, down, |u, v| {
+        let (a, b) = (u * std::f32::consts::TAU, v * std::f32::consts::PI);
+        let r = 1.0 + bumps * (5.0 * a).sin() * b.sin().powi(2) * (4.0 * b).cos();
+        [r * b.sin() * a.cos(), -r * b.sin() * a.sin(), 1.3 * r * b.cos()]
+    })
+}
+
+/// The colour of a leaf at a place.
+fn tint(place: Vec3) -> Vec3 {
+    [0.02 + 0.2 * place[2], 0.5 + 0.2 * place[0], 0.003]
+}
+
+/// A leaf: open, bent, without thickness, with a colour at each corner.
+fn leaf() -> Mesh {
+    let mut leaf = plain_leaf();
+    for corner in &mut leaf.corners {
+        let [r, g, b] = tint(corner.place);
+        corner.colour = [r, g, b, 1.0];
+    }
+    leaf
+}
+
+fn plain_leaf() -> Mesh {
+    skin(12, 20, |u, v| {
+        let half = 0.05 + (v * 3.0).sin().max(0.0);
+        [(2.0 * u - 1.0) * half, 0.7 * (v * 2.5).cos() + 0.3 * (2.0 * u - 1.0).powi(2), 4.0 * v]
+    })
+}
+
+fn pieces(rest: &[PieceRest], stone: Option<Stone>) -> Pieces<'_> {
+    Pieces { rest, stone, seen: Seen::Both, casts: true, shapes: Shapes::default(), copies: None }
+}
+
+fn of_mesh<'a>(rest: &'a [PieceRest], mesh: &'a Mesh) -> Pieces<'a> {
+    Pieces { shapes: Shapes { mesh: Some(mesh), ..Shapes::default() }, ..pieces(rest, None) }
+}
+
+fn ask(world: World, landed: &[usize], now: &[PieceNow], rays: &[Ray]) -> (Vec<Hit>, Vec<u32>) {
+    ask_at(Tick(0), world, landed, now, rays)
+}
+
+fn ask_at(tick: Tick, world: World, landed: &[usize], now: &[PieceNow], rays: &[Ray]) -> (Vec<Hit>, Vec<u32>) {
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut kernels = Kernels::new(&GPU, Compiler::new());
+    let mut geometry = Geometry::new(&GPU, &mut kernels, &world).unwrap();
+    let mut runner = Runner::new(&GPU);
+    let mut g = Graph::new("meshes");
+    let mut frame = geometry.frame(&mut g, landed).unwrap();
+    let places = g.temp_buffer("places", PIECE_BYTES * now.len() as u64);
+    g.upload(places, now);
+    let moment = Moment { tick, frame: 0, field: [[0.0; 3]; 2], pixel: 1e-3, values: None, lean: None };
+    frame.sample(&mut g, Some(places), moment).unwrap();
+    let count = rays.len() as u32;
+    let list = g.temp_buffer("rays", RAY_BYTES * u64::from(count));
+    g.upload(list, rays);
+    let hits = g.temp_buffer("hits", HIT_BYTES * u64::from(count));
+    let free = g.temp_buffer("free", 4 * u64::from(count));
+    frame.trace(&mut g, list, hits, [count, 1], false);
+    frame.shadow(&mut g, list, free, [count, 1], 1);
+    let (hits, free) = (g.read_back(hits), g.read_back(free));
+    frame.end(&mut g);
+    let done = runner.run(g).unwrap();
+    let counts = geometry.finish(&done, frame).unwrap();
+    assert_eq!((counts.refused, counts.ran_out, counts.carved_ran_out), (0, 0, 0));
+    (done.values::<Hit>(hits).unwrap().to_vec(), done.values::<u32>(free).unwrap().to_vec())
+}
+
+/// Ten thousands of rays from a wide ball to places near the middle.
+fn rays(seed: u32, count: usize) -> Vec<Ray> {
+    let mut dice = Dice(seed);
+    let one = |_| {
+        let from = scale(dice.way(), 9.0);
+        let way = normalize(sub(dice.place(-3.0, 3.0), from));
+        Ray { from, farthest: 1000.0, way, travelled: 0.0 }
+    };
+    (0..count).map(one).collect()
+}
+
+/// A mesh as it stands in the world: each corner, and its normal, by nothing but matrices.
+struct Standing {
+    id: u32,
+    corners: Vec<Vec3>,
+    normals: Vec<Vec3>,
+    triangles: Vec<[u32; 3]>,
+    /// Pattern point of a place, by where the middle and the three ways of its box lie.
+    into: [Vec3; 4],
+    size: Vec3,
+    anchor: (Vec3, [f32; 4]),
+    /// A ball round its middle that holds it.
+    ball: f32,
+}
+
+impl Standing {
+    /// `stand` puts a place in metres from the middle of the full box into the world; `full` is that box.
+    fn new(id: u32, mesh: &Mesh, full: Vec3, anchor: (Vec3, [f32; 4]), stand: impl Fn(Vec3) -> Vec3) -> Self {
+        let (low, size) = (mesh.bounds[0], mesh.size());
+        let middle = stand([0.0; 3]);
+        let into = [0, 1, 2].map(|i| {
+            let mut own = [0.0; 3];
+            own[i] = 1.0;
+            sub(stand(own), middle)
+        });
+        let per: Vec3 = std::array::from_fn(|i| full[i] / size[i]);
+        let ways = [0, 1, 2].map(|i| scale(into[i], per[i]));
+        // of a matrix that takes places the cofactors take normals
+        let out = [cross(ways[1], ways[2]), cross(ways[2], ways[0]), cross(ways[0], ways[1])];
+        let own = |p: Vec3| -> Vec3 { std::array::from_fn(|i| ((p[i] - low[i]) / size[i] - 0.5) * full[i]) };
+        let normal = |n: Vec3| normalize((0..3).fold([0.0; 3], |sum, i| add(sum, scale(out[i], n[i]))));
+        let corners: Vec<Vec3> = mesh.corners.iter().map(|c| stand(own(c.place))).collect();
+        let far = |p: &Vec3| dot(sub(*p, middle), sub(*p, middle));
+        Self {
+            ball: 1.001 * corners.iter().map(far).fold(0.0, f32::max),
+            corners,
+            id,
+            normals: mesh.corners.iter().map(|c| normal(c.normal)).collect(),
+            triangles: mesh.triangles.clone(),
+            into: [into[0], into[1], into[2], middle],
+            size: full,
+            anchor,
+        }
+    }
+
+    /// Distance, triangle and shares of the nearest triangle.
+    fn meet(&self, ray: &Ray) -> Option<(f32, usize, Vec3)> {
+        let mut best: Option<(f32, usize, Vec3)> = None;
+        let to = sub(self.into[3], ray.from);
+        let beside = sub(to, scale(ray.way, dot(to, ray.way)));
+        if dot(beside, beside) > 4.0 * self.ball {
+            return None;
+        }
+        for (n, t) in self.triangles.iter().enumerate() {
+            let [a, b, c] = t.map(|n| self.corners[n as usize]);
+            let (ab, ac) = (sub(b, a), sub(c, a));
+            let p = cross(ray.way, ac);
+            let det = dot(ab, p);
+            if det.abs() < 1e-12 {
+                continue;
+            }
+            let from = sub(ray.from, a);
+            let u = dot(from, p) / det;
+            let q = cross(from, ab);
+            let (v, far) = (dot(ray.way, q) / det, dot(ac, q) / det);
+            if u >= 0.0 && v >= 0.0 && u + v <= 1.0 && far > 0.0 && best.is_none_or(|b| far < b.0) {
+                best = Some((far, n, [1.0 - u - v, u, v]));
+            }
+        }
+        best
+    }
+
+    fn pattern(&self, place: Vec3) -> Vec3 {
+        let [x, y, z, middle] = self.into;
+        let (p, det) = (sub(place, middle), dot(x, cross(y, z)));
+        let own = [dot(p, cross(y, z)) / det, dot(p, cross(z, x)) / det, dot(p, cross(x, y)) / det];
+        rendom_core::math::rotate_back(self.anchor.1, sub(own, self.anchor.0))
+    }
+}
+
+fn table(dice: &mut Dice, count: usize, sizes: impl Fn(&mut Dice) -> Vec3) -> Table {
+    let size: Vec<Vec3> = (0..count).map(|_| sizes(dice)).collect();
+    Table::default()
+        .with("id", Column::U32((1..=count as u32).collect()))
+        .with("rest_place", Column::Vec3((0..count).map(|_| dice.place(-3.0, 3.0)).collect()))
+        .with("rest_turn", Column::Turn((0..count).map(|_| dice.turn()).collect()))
+        .with("full_size", Column::Vec3(size))
+}
+
+/// Stretched, turned, flying, grown and leaning meshes: place, normal, piece, pattern and shadow are what the plain walk says.
+#[test]
+fn a_mesh_is_met_where_its_triangles_are() {
+    let mut dice = Dice(1000);
+    let (rock, leaf) = (ball(48, 32, 0.25), leaf());
+    let size = |dice: &mut Dice| dice.place(0.6, 2.4);
+    let rocks = table(&mut dice, 6, size).pieces(ObjectId(1)).unwrap();
+    let leaves = table(&mut dice, 6, size).pieces(ObjectId(2)).unwrap();
+    let set = table(&mut dice, 12, |_| [3.0; 3]).with("anchor_place", Column::Vec3(vec![[0.0; 3]; 12]));
+    let set = set.pieces(ObjectId(3)).unwrap();
+    let body = Table::default()
+        .with("id", Column::U32(vec![1]))
+        .with("rest_place", Column::Vec3(vec![[0.2, -0.1, 0.5]]))
+        .with("rest_turn", Column::Turn(vec![dice.turn()]))
+        .with("full_size", Column::Vec3(vec![[0.8, 0.5, 1.2]]));
+    let body = body.pieces(ObjectId(4)).unwrap();
+    let scales: Vec<f32> = (0..12).map(|_| 0.6 + dice.next()).collect();
+    let leans: Vec<Vec3> = (0..12).map(|_| [0.5 * dice.next(), -0.4 * dice.next(), 0.0]).collect();
+    let copies = Copies { of: &[0], variant: &[], scale: &scales, lean: &leans };
+    let world = |rock| World {
+        models: vec![Model { pieces: vec![of_mesh(&body, rock)] }],
+        pieces: vec![
+            of_mesh(&rocks, rock),
+            of_mesh(&leaves, &leaf),
+            Pieces { copies: Some(copies), ..pieces(&set, None) },
+        ],
+        ..World::default()
+    };
+    // a half rests, a half flies and has grown to a part of its size
+    let all = [&rocks, &leaves, &set].map(|own| {
+        let half = own.len() / 2;
+        let now = own.iter().enumerate().map(|(n, rest)| {
+            let flying = PieceNow {
+                place: add(rest.rest_place, dice.place(-0.5, 0.5)),
+                turn: dice.turn(),
+                size: scale(rest.full_size, 0.5 + 0.5 * dice.next()),
+                at_rest: 0,
+                row: 0,
+            };
+            if n < half { rest.resting(0) } else { flying }
+        });
+        now.collect::<Vec<PieceNow>>()
+    });
+    let mut now: Vec<PieceNow> = all.concat();
+    for (row, piece) in now.iter_mut().enumerate() {
+        piece.row = row as u32;
+    }
+
+    let mut standing = Vec::new();
+    for ((rest, now), mesh) in rocks.iter().chain(&leaves).zip(&now).zip([[&rock; 6], [&leaf; 6]].concat()) {
+        let grown: Vec3 = std::array::from_fn(|i| now.size[i] / rest.full_size[i]);
+        // it grows out of its anchor
+        let stand = |own: Vec3| {
+            let own = std::array::from_fn(|i| rest.anchor_place[i] + (own[i] - rest.anchor_place[i]) * grown[i]);
+            add(now.place, rotate(now.turn, own))
+        };
+        // the pattern is never stretched: it counts metres of this moment
+        let mut one = Standing::new(rest.id, mesh, rest.full_size, (rest.anchor_place, rest.anchor_turn), stand);
+        one.into = [0, 1, 2, 3].map(|i| match i {
+            3 => now.place,
+            i => {
+                let mut own = [0.0; 3];
+                own[i] = 1.0;
+                rotate(now.turn, own)
+            }
+        });
+        standing.push(one);
+    }
+    for (row, (rest, now)) in set.iter().zip(&now[12..]).enumerate() {
+        let body = &body[0];
+        let grown = now.size[0] / rest.full_size[0];
+        let stand = |own: Vec3| {
+            let own = add(scale(body.rest_place, scales[row]), rotate(body.rest_turn, own));
+            let p = rotate(now.turn, scale(own, grown));
+            add(now.place, [p[0] + leans[row][0] * p[2], p[1] + leans[row][1] * p[2], p[2]])
+        };
+        let anchor = (scale(body.anchor_place, scales[row]), body.anchor_turn);
+        standing.push(Standing::new(of_element(rest.id, body.id), &rock, scale(body.full_size, scales[row]), anchor, stand));
+    }
+
+    let rays = rays(2000, 20_000);
+    let (hits, free) = ask(world(&rock), &[3, 3, 6], &now, &rays);
+    let (mut met, mut other, mut shadows, mut kinds) = (0, 0, 0, [0; 3]);
+    let mut worst = [0.0f32; 3];
+    let nearest = |ray: &Ray| {
+        let found = standing.iter().filter_map(|one| one.meet(ray).map(|(t, n, w)| (t, n, w, one)));
+        found.min_by(|a, b| a.0.total_cmp(&b.0))
+    };
+    let walks: Vec<_> = std::thread::scope(|scope| {
+        let parts: Vec<_> = rays.chunks(rays.len() / 6 + 1).collect();
+        let parts: Vec<_> = parts.iter().map(|part| scope.spawn(|| part.iter().map(nearest).collect::<Vec<_>>())).collect();
+        parts.into_iter().flat_map(|part| part.join().unwrap()).collect()
+    });
+    for (((ray, hit), free), found) in rays.iter().zip(&hits).zip(&free).zip(walks) {
+        shadows += usize::from((*free == 0) != found.is_some());
+        let Some((t, n, shares, one)) = found else {
+            other += usize::from(hit.distance >= 0.0);
+            continue;
+        };
+        if hit.distance < 0.0 || hit.piece != one.id || (hit.distance - t).abs() > 1e-3 {
+            other += 1;
+            continue;
+        }
+        met += 1;
+        let colour = if hit.object == 2 {
+            let places = leaf.triangles[n].map(|n| leaf.corners[n as usize].place);
+            (0..3).fold([0.0; 3], |sum, i| add(sum, scale(tint(places[i]), shares[i])))
+        } else {
+            [1.0; 3]
+        };
+        assert!((0..3).all(|i| (hit.colour[i] - colour[i]).abs() < 2e-3), "{colour:?} {hit:?}");
+        kinds[hit.object as usize - 1 - usize::from(hit.object == 4)] += 1;
+        worst[0] = worst[0].max((hit.distance - t).abs());
+        let corners = one.triangles[n];
+        let normal = (0..3).fold([0.0; 3], |sum, i| add(sum, scale(one.normals[corners[i] as usize], shares[i])));
+        let [a, b, c] = corners.map(|n| one.corners[n as usize]);
+        let face = cross(sub(b, a), sub(c, a));
+        // the side of the flat triangle that the ray sees
+        let normal = scale(normalize(normal), -(dot(normal, face) * dot(face, ray.way)).signum());
+        assert!(dot(hit.normal, ray.way) < 0.0, "{hit:?} looks away from its ray");
+        // where the round normal looks away from the ray, it is bent towards it
+        if dot(normal, ray.way) < -0.02 {
+            worst[1] = worst[1].max(1.0 - dot(normal, hit.normal));
+        }
+        // it stands on the round surface: a little before the flat triangle and never behind it
+        let flat = add(ray.from, scale(ray.way, t));
+        let up = dot(sub(hit.place, flat), hit.normal);
+        assert!((-1e-4..0.03).contains(&up), "{up} m over its triangle: {hit:?}");
+        let pattern = sub(one.pattern(hit.place), hit.pattern_point);
+        worst[2] = worst[2].max(dot(pattern, pattern).sqrt());
+    }
+    println!("{met} met {kinds:?}, {other} other, {shadows} other shadows, farthest {worst:?}");
+    assert!(met > 7000 && kinds.iter().all(|n| *n > 500), "{met} {kinds:?}");
+    assert!(other < 5 && shadows < 5, "{other} {shadows}");
+    assert!(worst[0] < 1e-4 && worst[1] < 2e-3 && worst[2] < 1e-4, "{worst:?}");
+    assert_eq!(standing[0].size, rocks[0].full_size);
+}
+
+/// Meshes among stones with relief, boxes and shapes: each is met as if the others were asked one by one.
+#[test]
+fn meshes_and_stones_stand_before_each_other() {
+    let mut dice = Dice(5000);
+    let rock = ball(48, 32, 0.25);
+    let size = |dice: &mut Dice| dice.place(0.6, 2.0);
+    let rocks = table(&mut dice, 10, size).pieces(ObjectId(1)).unwrap();
+    let stones = table(&mut dice, 14, size).pieces(ObjectId(2)).unwrap();
+    let wedge = rendom_parts::STONES.iter().find(|stone| stone.name == "wedge").unwrap();
+    let list = [wedge.shape(&Default::default()).unwrap()];
+    let of: Vec<u32> = (0..14).map(|n| n % 2).collect();
+    let rays = rays(6000, 20_000);
+    let now = |all: &[&[PieceRest]]| -> Vec<PieceNow> {
+        let all = all.iter().copied().flatten();
+        all.zip(0..).map(|(rest, row)| rest.resting(row)).collect()
+    };
+    let slate = Some(Look::defaults().slate);
+    for shaped in [false, true] {
+        let shapes = Shapes { of: &of, list: &list, ..Shapes::default() };
+        let stones_there = Pieces { shapes: if shaped { shapes } else { Shapes::default() }, ..pieces(&stones, slate) };
+        let alone = |own: Pieces, count: usize, now: &[PieceNow]| {
+            ask(World { pieces: vec![own], ..World::default() }, &[count], now, &rays)
+        };
+        let a = alone(of_mesh(&rocks, &rock), 10, &now(&[&rocks]));
+        let b = alone(stones_there, 14, &now(&[&stones]));
+        let both = World { pieces: vec![of_mesh(&rocks, &rock), stones_there], ..World::default() };
+        // lying and flying alike
+        for landed in [[10, 14], [4, 0]] {
+            let (hits, free) = ask(both.clone(), &landed, &now(&[&rocks, &stones]), &rays);
+            let (mut other, mut meshes) = (0, 0);
+            for i in 0..rays.len() {
+                let (a, b) = (&a.0[i], &b.0[i]);
+                let first = if b.distance < 0.0 || (a.distance >= 0.0 && a.distance < b.distance) { a } else { b };
+                let same = (first.distance < 0.0 && hits[i].distance < 0.0)
+                    || (first.object == hits[i].object && (first.distance - hits[i].distance).abs() < 1e-3);
+                other += usize::from(!same);
+                meshes += usize::from(first.distance >= 0.0 && first.object == 1);
+            }
+            let shadows = (0..rays.len()).filter(|i| free[*i] != a.1[*i] * b.1[*i]).count();
+            println!("shapes {shaped}, landed {landed:?}: {meshes} on meshes, {other} other, {shadows} other shadows");
+            assert!(meshes > 2000 && other < 5 && shadows < 5);
+        }
+    }
+}
+
+/// Seen from outside, a ball of few facets is as bright as a round one: nothing on it casts a shadow on itself, not
+/// even at the border of light and shade.
+#[test]
+fn no_facet_shades_itself() {
+    let gap = |place: Vec3| 5e-4 + 2e-6 * place.iter().fold(0.0f32, |most, x| most.max(x.abs()));
+    for ball in [ball(16, 10, 0.0), ball(64, 40, 0.0)] {
+        let rest = Table::default()
+            .with("id", Column::U32(vec![1]))
+            .with("rest_place", Column::Vec3(vec![[0.0; 3]]))
+            .with("full_size", Column::Vec3(vec![[2.0, 1.5, 2.4]]));
+        let rest = rest.pieces(ObjectId(1)).unwrap();
+        let world = || World { pieces: vec![of_mesh(&rest, &ball)], ..World::default() };
+        let now = [rest[0].resting(0)];
+        let rays = rays(7000, 20_000);
+        let (hits, _) = ask(world(), &[1], &now, &rays);
+        let mut dice = Dice(8000);
+        let next = hits.iter().filter(|hit| hit.distance >= 0.0).filter_map(|hit| {
+            let way = dice.way();
+            // from here a renderer lets a ray start: `leaveHit`
+            let from = add(hit.place, scale(hit.normal, gap(hit.place)));
+            (dot(way, hit.normal) > 0.02).then_some(Ray { from, farthest: 100.0, way, travelled: 0.0 })
+        });
+        let next: Vec<Ray> = next.collect();
+        let (_, free) = ask(world(), &[1], &now, &next);
+        let dark = free.iter().filter(|free| **free == 0).count();
+        println!("{dark} of {} in their own shadow", next.len());
+        assert!(next.len() > 1000 && dark * 500 < next.len(), "{dark} of {}", next.len());
+    }
+}
+
+/// A form for each moment: at every tick rays meet the one that stands there then, alone and as a copy, and once
+/// it changes no more it may land.
+#[test]
+fn a_changing_mesh_has_the_form_of_the_moment() {
+    let forms = [ball(48, 32, 0.25), plain_leaf(), ball(16, 10, 0.0)];
+    let mut film = forms[0].clone();
+    film.moments.push(rendom_mesh::Moment { tick: Tick(100), first: 0, count: film.triangles.len() as u32 });
+    for (form, tick) in forms[1..].iter().zip([Tick(2000), Tick(4000)]) {
+        let (corners, first) = (film.corners.len() as u32, film.triangles.len() as u32);
+        film.corners.extend(&form.corners);
+        film.triangles.extend(form.triangles.iter().map(|t| t.map(|n| n + corners)));
+        film.moments.push(rendom_mesh::Moment { tick, first, count: form.triangles.len() as u32 });
+        for i in 0..3 {
+            film.bounds[0][i] = film.bounds[0][i].min(form.bounds[0][i]);
+            film.bounds[1][i] = film.bounds[1][i].max(form.bounds[1][i]);
+        }
+    }
+    let row = |object: u32, x: f32, size: Vec3| {
+        let table = Table::default()
+            .with("id", Column::U32(vec![1]))
+            .with("rest_place", Column::Vec3(vec![[x, 0.0, 0.0]]))
+            .with("full_size", Column::Vec3(vec![size]));
+        table.pieces(ObjectId(object)).unwrap()
+    };
+    let own = [2.0, 2.4, 3.0];
+    let (alone, body, copy) = (row(1, -1.6, own), row(2, 0.0, own), row(3, 1.6, own));
+    fn world<'a>(mesh: &'a Mesh, alone: &'a [PieceRest], body: &'a [PieceRest], copy: &'a [PieceRest]) -> World<'a> {
+        let copies = Copies { of: &[0], variant: &[], scale: &[], lean: &[] };
+        World {
+            models: vec![Model { pieces: vec![of_mesh(body, mesh)] }],
+            pieces: vec![of_mesh(alone, mesh), Pieces { copies: Some(copies), ..pieces(copy, None) }],
+            ..World::default()
+        }
+    }
+    let now = [alone[0].resting(0), copy[0].resting(1)];
+    let rays = rays(9000, 5_000);
+    for (tick, form, landed) in [(0, 0, 0), (100, 0, 0), (1999, 0, 0), (2000, 1, 0), (3999, 1, 0), (4000, 2, 0), (9000, 2, 1)] {
+        // the same form by itself, in the same box
+        let mut single = forms[form].clone();
+        single.bounds = film.bounds;
+        let there = ask_at(Tick(tick), world(&film, &alone, &body, &copy), &[landed; 2], &now, &rays);
+        let wanted = ask(world(&single, &alone, &body, &copy), &[landed; 2], &now, &rays);
+        let hits = wanted.0.iter().filter(|hit| hit.distance >= 0.0).count();
+        assert!(hits > 200, "{hits}");
+        for (a, b) in there.0.iter().zip(&wanted.0) {
+            assert!(a.piece == b.piece && (a.distance - b.distance).abs() < 1e-4, "tick {tick}: {a:?} {b:?}");
+        }
+        assert!(there.1 == wanted.1);
+    }
+}
+
+/// A picture cuts holes: near by along its edge, far away by the share that is there, and light agrees with the eye.
+#[test]
+fn what_a_picture_cuts_out_lets_rays_through() {
+    let high = 32u32;
+    // round leaves in every cell of a grid, a third of the picture or so
+    let there = |x: u32, y: u32| {
+        let of = |a: u32| (a % 16) as f32 - 7.5;
+        of(x).powi(2) + of(y).powi(2) < 30.0
+    };
+    let pixels = (0..high * high).flat_map(|at| [80, 90, 20, if there(at % high, at / high) { 255 } else { 0 }]);
+    let share = (0..high * high).filter(|at| there(at % high, at / high)).count() as f32 / (high * high) as f32;
+    let mut card = skin(10, 10, |u, v| [2.0 * u - 1.0, 0.0, 2.0 * v - 1.0]);
+    for corner in &mut card.corners {
+        // the picture stands twice each way, the second time mirrored
+        corner.uv = [corner.place[0] + 1.0, 1.0 - corner.place[2]];
+    }
+    card.pictures.push(rendom_mesh::Picture { name: "leaves".into(), size: [high, high], pixels: pixels.collect() });
+    card.materials.push(rendom_mesh::Material {
+        colour_picture: Some(rendom_mesh::Paint { picture: 0, beyond: [rendom_mesh::Beyond::Mirror; 2] }),
+        cut: Some(0.5),
+        ..Default::default()
+    });
+    // half of its triangles are solid, and stand in front of the others in the list
+    let solid = card.triangles.len() as u32 / 2;
+    let part = rendom_mesh::Part { node: "card".into(), material: 0, first: 0, count: solid, cut: false };
+    card.parts = vec![part.clone(), rendom_mesh::Part { first: solid, cut: true, ..part }];
+    let row = Table::default()
+        .with("id", Column::U32(vec![1, 2]))
+        .with("rest_place", Column::Vec3(vec![[0.0; 3], [0.0, 3.0, 0.0]]))
+        .with("full_size", Column::Vec3(vec![[2.0, 0.01, 2.0], [8.0, 0.1, 8.0]]));
+    let rest = row.pieces(ObjectId(1)).unwrap();
+    let now: Vec<PieceNow> = rest.iter().zip(0..).map(|(r, row)| r.resting(row)).collect();
+    // the card, and behind it a box
+    let world = || World { pieces: vec![of_mesh(&rest[..1], &card), pieces(&rest[1..], None)], ..World::default() };
+    let mut dice = Dice(300);
+    let rays: Vec<Ray> = (0..20_000)
+        .map(|_| {
+            let to = [1.9 * dice.next() - 0.95, 0.0, 1.9 * dice.next() - 0.95];
+            let from = [2.0 * dice.next() - 1.0, -4.0, 2.0 * dice.next() - 1.0];
+            Ray { from, farthest: 5.0, way: normalize(sub(to, from)), travelled: 0.0 }
+        })
+        .collect();
+    let mirrored = |at: i32| {
+        let own = at.rem_euclid(2 * high as i32);
+        (if own < high as i32 { own } else { 2 * high as i32 - 1 - own }) as u32
+    };
+    let alpha = |x: f32, z: f32| {
+        let (u, v) = ((x + 1.0) * high as f32 - 0.5, (1.0 - z) * high as f32 - 0.5);
+        let (f, g) = (u - u.floor(), v - v.floor());
+        let dot = |i: i32, j: i32| f32::from(u8::from(there(mirrored(u.floor() as i32 + i), mirrored(v.floor() as i32 + j))));
+        let top = dot(0, 0) * (1.0 - f) + dot(1, 0) * f;
+        top * (1.0 - g) + (dot(0, 1) * (1.0 - f) + dot(1, 1) * f) * g
+    };
+    let ray_at = |ray: &Ray| add(ray.from, scale(ray.way, -ray.from[1] / ray.way[1]));
+    // below the diagonal of the card's own order lie the solid ones: the lower half
+    let is_solid = |z: f32| z < 0.0;
+    let close = |travelled: f32| -> Vec<Ray> { rays.iter().map(|ray| Ray { travelled, ..*ray }).collect() };
+
+    let (hits, free) = ask(world(), &[1, 1], &now, &close(0.0));
+    let (mut other, mut on_card) = (0, 0);
+    for ((ray, hit), free) in rays.iter().zip(&hits).zip(&free) {
+        let [x, _, z] = ray_at(ray);
+        let wanted = is_solid(z) || alpha(x, z) >= 0.5;
+        on_card += usize::from(hit.piece == 1);
+        other += usize::from((hit.piece == 1) != wanted);
+        assert_eq!(*free == 0, hit.distance >= 0.0, "light and eye agree: {hit:?}");
+    }
+    println!("near: {on_card} on the card, {other} other");
+    assert!(on_card > 10_000 && other < 20, "{other}");
+
+    // so far that the whole picture is smaller than a pixel
+    let (hits, free) = ask(world(), &[1, 1], &now, &close(900.0));
+    let upper: Vec<bool> = rays.iter().zip(&hits).filter(|(ray, _)| !is_solid(ray_at(ray)[2])).map(|(_, hit)| hit.piece == 1).collect();
+    let held = upper.iter().filter(|held| **held).count() as f32 / upper.len() as f32;
+    println!("far: {held} of {share}");
+    assert!((held - share).abs() < 0.02, "{held} {share}");
+    assert!(hits.iter().zip(&free).all(|(hit, free)| (*free == 0) == (hit.distance >= 0.0)));
+}

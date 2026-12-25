@@ -1,0 +1,22 @@
+// Meshes of triangles: each stored once, scaled into the box from -1 to 1, and met by the hardware alone.
+// A text to include behind rest.slang, only when a film has meshes: `mesh_of` and `meshes` are buffers of the pass.
+#ifndef RENDOM_MESH
+#define RENDOM_MESH
+
+struct MeshRest
+{
+    uint64_t shape;          // its ray structure
+    uint first_triangle;
+    uint first_corner;
+    float3 size;             // of its box in the unit of its normals
+    uint first_colour;       // of its corners; NO_COLOURS: it has none
+    uint solid;              // so many of its triangles are solid; those behind them have an edge of a picture in them
+    uint asks;               // are there such?
+};
+
+StructuredBuffer<uint> mesh_of;          // for each row of pieces and bodies: 0 no mesh, else its number counted from 1
+StructuredBuffer<MeshRest> meshes;
+
+bool isMesh(uint row) { return mesh_of[storedRow(row)] != 0; }
+MeshRest meshOf(uint row) { return meshes[mesh_of[storedRow(row)] - 1]; }
+#endif

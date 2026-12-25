@@ -54,6 +54,8 @@ struct Thing<'a> {
     /// Its surface is a shader of the film.
     films: bool,
     uses: Option<Uses<'a>>,
+    /// When its triangles become others.
+    changes: Vec<Tick>,
     points: bool,
 }
 
@@ -216,6 +218,13 @@ impl FrameInputs<'_> {
             for pictures in &thing.pictures {
                 things.extend(self.pictures.digest(pictures, &time.strikes, open)?.0);
             }
+            if !thing.changes.is_empty() {
+                // the form it has, and the ticks of this frame at which it becomes another; the last form may rest
+                let form = thing.changes.partition_point(|change| *change <= open);
+                let within = thing.changes[form..].iter().take_while(|change| **change <= last);
+                let within: Vec<i64> = within.map(|change| change.0 - open.0).collect();
+                things.extend(json(&(form, thing.changes.len() == form, within)));
+            }
             if let Some(uses) = &thing.uses {
                 // the first rows that rest lie in a structure of their own
                 things.extend((uses.motion().landed(open, close) as u64).to_le_bytes());
@@ -359,12 +368,12 @@ fn models_of<'a>(scene: &'a Scene, object: &'a Object) -> Vec<&'a [Object]> {
 fn looks_of<'a>(scene: &'a Scene, object: &'a Object) -> Vec<&'a Name> {
     let models = models_of(scene, object);
     if models.is_empty() {
-        return vec![&object.look];
+        return object.looks().collect();
     }
     models
         .into_iter()
         .flatten()
-        .map(|object| &object.look)
+        .flat_map(|object| object.looks())
         .collect()
 }
 
@@ -412,6 +421,9 @@ fn thing<'a>(
             count += rest.len() as u64;
             let rest = Digest::of(bytemuck::cast_slice(&rest));
             bodies.extend(json(&inner.shapes()));
+            if let Build::Mesh { digest, parts, .. } = &inner.build {
+                bodies.extend(json(&("mesh", digest, parts)));
+            }
             models.extend(json(&(&inner.name, &inner.look, rest)));
         }
         bodies.extend(count.to_le_bytes());
@@ -444,6 +456,20 @@ fn thing<'a>(
             let rest = table.pieces(object.id())?;
             let rest = Digest::of(bytemuck::cast_slice(&rest));
             ("pieces", json(&rest), json(&("letters", digest, bevel)))
+        }
+        Build::Mesh {
+            // what the file holds counts, not its name
+            file: _,
+            digest,
+            parts,
+            ticks: _, // the form of a frame, in `one`
+            extra: _,
+            operators: _,
+        } => {
+            let (table, _) = table.expect("a mesh is one piece");
+            let rest = table.pieces(object.id())?;
+            let rest = Digest::of(bytemuck::cast_slice(&rest));
+            ("pieces", json(&rest), json(&("mesh", digest, parts)))
         }
         Build::Copies {
             of: _, // above, in this order
@@ -530,6 +556,7 @@ fn thing<'a>(
         ("values", &values),
     ];
     Ok(Thing {
+        changes: scene.changes(object),
         hidden: Digest::of_parts(parts),
         whole: Digest::of_parts(parts.into_iter().chain(whole)),
         born: match waits {

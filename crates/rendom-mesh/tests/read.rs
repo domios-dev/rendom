@@ -1,0 +1,457 @@
+//! Files made here, so that each number in them is known.
+
+use rendom_core::math::{Vec3, cross, dot, sub};
+use rendom_mesh::{Beyond, Bytes, Mesh, digest, in_scene, neighbours};
+use serde_json::{Value, json};
+
+/// A .glb from a text and its data.
+fn glb(mut text: Value, mut data: Vec<u8>) -> Bytes {
+    data.resize(data.len().next_multiple_of(4), 0);
+    if !data.is_empty() && text.get("buffers").is_none() {
+        text["buffers"] = json!([{ "byteLength": data.len() }]);
+    }
+    let mut text = serde_json::to_vec(&text).unwrap();
+    text.resize(text.len().next_multiple_of(4), b' ');
+    let mut out = b"glTF".to_vec();
+    let chunk = if data.is_empty() { 0 } else { 8 + data.len() };
+    for n in [2, (12 + 8 + text.len() + chunk) as u32, text.len() as u32] {
+        out.extend(n.to_le_bytes());
+    }
+    out.extend(b"JSON");
+    out.extend(text);
+    if !data.is_empty() {
+        out.extend((data.len() as u32).to_le_bytes());
+        out.extend(b"BIN\0");
+        out.extend(data);
+    }
+    Bytes { name: "test.glb".into(), file: out, ..Bytes::default() }
+}
+
+/// Lists of numbers, one after the other, with the views and accessors that name them.
+#[derive(Default)]
+struct Data {
+    bytes: Vec<u8>,
+    views: Vec<Value>,
+    accessors: Vec<Value>,
+}
+
+impl Data {
+    fn add(&mut self, bytes: Vec<u8>) -> usize {
+        self.views.push(json!({ "buffer": 0, "byteOffset": self.bytes.len(), "byteLength": bytes.len() }));
+        self.bytes.extend(bytes);
+        self.bytes.resize(self.bytes.len().next_multiple_of(4), 0);
+        self.views.len() - 1
+    }
+
+    fn floats<const N: usize>(&mut self, all: &[[f32; N]]) -> usize {
+        let view = self.add(all.iter().flatten().flat_map(|x| x.to_le_bytes()).collect());
+        let kind = ["SCALAR", "VEC2", "VEC3", "VEC4"][N - 1];
+        let edge = |pick: fn(f32, f32) -> f32| -> Vec<f32> {
+            (0..N).map(|i| all.iter().map(|v| v[i]).reduce(pick).unwrap()).collect()
+        };
+        self.accessors.push(json!({
+            "bufferView": view, "componentType": 5126, "count": all.len(), "type": kind,
+            "min": edge(f32::min), "max": edge(f32::max),
+        }));
+        self.accessors.len() - 1
+    }
+
+    fn list(&mut self, all: &[u16]) -> usize {
+        let view = self.add(all.iter().flat_map(|x| x.to_le_bytes()).collect());
+        self.accessors.push(json!({ "bufferView": view, "componentType": 5123, "count": all.len(), "type": "SCALAR" }));
+        self.accessors.len() - 1
+    }
+
+    /// The text around these lists.
+    fn text(&self, more: Value) -> Value {
+        let mut text = json!({ "asset": { "version": "2.0" }, "accessors": self.accessors, "bufferViews": self.views });
+        text.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        text
+    }
+
+    fn glb(self, more: Value) -> Bytes {
+        glb(self.text(more), self.bytes)
+    }
+}
+
+/// A body with four corners whose faces look out, and the normal of each face at its corners.
+fn body(data: &mut Data) -> Value {
+    let corners: [Vec3; 4] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 3.0]];
+    let faces = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+    let (mut places, mut normals) = (Vec::new(), Vec::new());
+    for face in faces {
+        let own = face.map(|n: usize| corners[n]);
+        let normal = cross(sub(own[1], own[0]), sub(own[2], own[0]));
+        let long = dot(normal, normal).sqrt();
+        places.extend(own);
+        normals.extend([normal.map(|x| x / long); 3]);
+    }
+    let (place, normal) = (data.floats(&places), data.floats(&normals));
+    json!({ "attributes": { "POSITION": place, "NORMAL": normal } })
+}
+
+fn near(a: Vec3, b: Vec3) -> bool {
+    (0..3).all(|i| (a[i] - b[i]).abs() < 1e-5)
+}
+
+fn code(bytes: &Bytes) -> String {
+    let error = Mesh::of(bytes).expect_err("it must be refused");
+    assert!(!error.next.is_empty(), "{error:?}");
+    error.code.to_string()
+}
+
+/// Each normal must stand on its triangle and look away from the middle, however the node is turned, stretched, mirrored.
+fn looks_out(mesh: &Mesh) {
+    let mut middle = [0.0; 3];
+    for corner in &mesh.corners {
+        middle = std::array::from_fn(|i| middle[i] + corner.place[i] / mesh.corners.len() as f32);
+    }
+    for triangle in &mesh.triangles {
+        let own = triangle.map(|n| mesh.corners[n as usize]);
+        let side = [sub(own[1].place, own[0].place), sub(own[2].place, own[0].place)];
+        for corner in own {
+            assert!((dot(corner.normal, corner.normal) - 1.0).abs() < 1e-5);
+            for side in side {
+                assert!(dot(corner.normal, side).abs() < 1e-5 * dot(side, side).sqrt(), "{corner:?} leans on {side:?}");
+            }
+            assert!(dot(corner.normal, sub(corner.place, middle)) > 0.0, "{corner:?} looks in");
+        }
+    }
+}
+
+fn one_body(node: Value) -> Mesh {
+    let mut data = Data::default();
+    let primitive = body(&mut data);
+    let bytes = data.glb(json!({ "nodes": [node], "meshes": [{ "name": "Stone", "primitives": [primitive] }] }));
+    Mesh::of(&bytes).unwrap()
+}
+
+#[test]
+fn up_is_up_and_the_front_looks_to_the_viewer() {
+    let mesh = one_body(json!({ "mesh": 0 }));
+    // the file: x 0..1, y (up) 0..2, z (front) 0..3
+    assert_eq!(mesh.bounds, [[0.0, -3.0, 0.0], [1.0, 0.0, 2.0]]);
+    assert_eq!(mesh.size(), [1.0, 3.0, 2.0]);
+    assert_eq!(mesh.triangles.len(), 4);
+    assert_eq!(mesh.parts[0].node, "Stone");
+    assert_eq!(mesh.ignored, Vec::<String>::new());
+    looks_out(&mesh);
+    // turning around must not turn a triangle inside out
+    for t in &mesh.triangles {
+        let own = t.map(|n| mesh.corners[n as usize]);
+        assert!(dot(cross(sub(own[1].place, own[0].place), sub(own[2].place, own[0].place)), own[0].normal) > 0.0);
+    }
+}
+
+#[test]
+fn normals_stay_right_when_a_node_is_stretched_turned_or_mirrored() {
+    let turn = [0.18257419, 0.36514837, 0.54772256, 0.73029674];
+    for scale in [[4.0, 0.5, 1.0], [-1.0, 1.0, 1.0], [-3.0, 0.2, 1.5], [-1.0, -2.0, -0.3], [1e-4, 1e-4, 1e-4]] {
+        // far away a float cannot tell the corners of a tiny body apart
+        let far = if scale[0] < 1e-3 && scale[0] > 0.0 { 0.0 } else { 1.0 };
+        looks_out(&one_body(json!({ "mesh": 0, "scale": scale, "rotation": turn, "translation": [far, -far, 2.0 * far] })));
+    }
+}
+
+#[test]
+fn nodes_are_unfolded_in_their_order() {
+    let mut data = Data::default();
+    let primitive = body(&mut data);
+    let bytes = data.glb(json!({
+        "scene": 0, "scenes": [{ "nodes": [0] }],
+        "nodes": [
+            { "name": "all", "translation": [10, 0, 0], "scale": [2, 2, 2], "children": [2, 1] },
+            { "name": "second", "mesh": 0, "translation": [0, 1, 0] },
+            { "name": "first", "mesh": 0 },
+            { "name": "in no scene", "mesh": 0 },
+        ],
+        "meshes": [{ "primitives": [primitive] }],
+    }));
+    let mesh = Mesh::of(&bytes).unwrap();
+    let names: Vec<&str> = mesh.parts.iter().map(|part| part.node.as_str()).collect();
+    assert_eq!(names, ["first", "second"]);
+    assert_eq!(mesh.bounds, [[10.0, -6.0, 0.0], [12.0, 0.0, 6.0]]);
+    assert_eq!((mesh.parts[1].first, mesh.parts[1].count), (4, 4));
+    let lowest = mesh.triangles[4..].iter().flatten().map(|n| mesh.corners[*n as usize].place[2]).fold(9.0, f32::min);
+    assert_eq!(lowest, 2.0, "moved by the parent's size");
+}
+
+#[test]
+fn without_normals_it_is_faceted_and_flat_triangles_go() {
+    let mut data = Data::default();
+    let place = data.floats(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+    let list = data.list(&[0, 2, 1, 0, 1, 3, 0, 1, 1]);
+    let bytes = data.glb(json!({
+        "nodes": [{ "mesh": 0 }],
+        "meshes": [{ "primitives": [{ "attributes": { "POSITION": place }, "indices": list }] }],
+    }));
+    let mesh = Mesh::of(&bytes).unwrap();
+    assert_eq!(mesh.triangles.len(), 2);
+    assert_eq!(mesh.ignored, ["1 triangles without area"]);
+    looks_out_of_its_faces(&mesh);
+}
+
+fn looks_out_of_its_faces(mesh: &Mesh) {
+    for t in &mesh.triangles {
+        let own = t.map(|n| mesh.corners[n as usize]);
+        let normal = cross(sub(own[1].place, own[0].place), sub(own[2].place, own[0].place));
+        let long = dot(normal, normal).sqrt();
+        assert!(own.iter().all(|corner| near(corner.normal, normal.map(|x| x / long))));
+    }
+}
+
+#[test]
+fn strips_and_fans_become_triangles_that_look_one_way() {
+    for (mode, places) in [
+        (5, [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]]),
+        (6, [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]]),
+    ] {
+        let mut data = Data::default();
+        let place = data.floats(&places);
+        let bytes = data.glb(json!({
+            "nodes": [{ "mesh": 0 }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": place }, "mode": mode }] }],
+        }));
+        let mesh = Mesh::of(&bytes).unwrap();
+        assert_eq!(mesh.triangles.len(), 2, "mode {mode}");
+        assert!(mesh.corners.iter().all(|corner| near(corner.normal, [0.0, -1.0, 0.0])), "mode {mode}");
+    }
+}
+
+/// Two by one: red, then half clear blue.
+fn small_png() -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, 2, 1);
+    encoder.set_color(png::ColorType::Rgba);
+    let mut writer = encoder.write_header().unwrap();
+    writer.write_image_data(&[255, 0, 0, 255, 0, 0, 255, 128]).unwrap();
+    writer.finish().unwrap();
+    out
+}
+
+fn painted(data: &mut Data) -> Value {
+    let place = data.floats(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+    let uv = data.floats(&[[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]);
+    json!({
+        "nodes": [{ "name": "Old Oak.001", "mesh": 0 }],
+        "meshes": [{ "primitives": [{ "attributes": { "POSITION": place, "TEXCOORD_0": uv }, "material": 0 }] }],
+        "materials": [{
+            "name": "Leaves (summer)", "alphaMode": "MASK", "alphaCutoff": 0.25,
+            "emissiveFactor": [0, 0.5, 1], "extensions": { "KHR_materials_emissive_strength": { "emissiveStrength": 4 } },
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.5, 0.25, 1, 1], "roughnessFactor": 0.75, "metallicFactor": 0.125,
+                "baseColorTexture": { "index": 0, "extensions": { "KHR_texture_transform": { "scale": [2, 3], "offset": [0.5, 0] } } },
+            },
+        }],
+        "textures": [{ "source": 0, "sampler": 0 }],
+        "samplers": [{ "wrapS": 33071, "wrapT": 33648 }],
+    })
+}
+
+#[test]
+fn colours_and_pictures_arrive() {
+    let mut data = Data::default();
+    let mut text = painted(&mut data);
+    let view = data.add(small_png());
+    text["images"] = json!([{ "bufferView": view, "mimeType": "image/png", "name": "leaf" }]);
+    let mesh = Mesh::of(&data.glb(text)).unwrap();
+    let own = &mesh.materials[0];
+    assert_eq!((own.colour, own.rough, own.metal), ([0.5, 0.25, 1.0, 1.0], 0.75, 0.125));
+    assert_eq!((own.glow, own.cut), ([0.0, 2.0, 4.0], Some(0.25)));
+    let paint = own.colour_picture.unwrap();
+    assert_eq!((paint.picture, paint.beyond), (0, [Beyond::Hold, Beyond::Mirror]));
+    assert_eq!((mesh.pictures[0].size, mesh.pictures[0].name.as_str()), ([2, 1], "leaf"));
+    assert_eq!(mesh.pictures[0].pixels, [255, 0, 0, 255, 0, 0, 255, 128]);
+    let uv: Vec<[f32; 2]> = mesh.corners.iter().map(|corner| corner.uv).collect();
+    assert_eq!(uv, [[0.5, 0.0], [2.5, 0.0], [0.5, 3.0]]);
+    assert_eq!(mesh.names(&mesh.parts[0]), ["old_oak_001/leaves_summer", "old_oak_001", "leaves_summer"]);
+}
+
+#[test]
+fn a_gltf_takes_what_lies_beside_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut data = Data::default();
+    let mut more = painted(&mut data);
+    more["images"] = json!([{ "uri": "a%20leaf.png" }]);
+    more["buffers"] = json!([{ "uri": "oak.bin", "byteLength": data.bytes.len() }]);
+    let file = dir.path().join("oak.gltf");
+    std::fs::write(&file, serde_json::to_vec(&data.text(more)).unwrap()).unwrap();
+    std::fs::write(dir.path().join("oak.bin"), &data.bytes).unwrap();
+
+    let missing = Bytes::read(&file).unwrap_err();
+    assert_eq!(missing.code.to_string(), "mesh.picture");
+    assert!(missing.message.contains("a leaf.png"), "{}", missing.message);
+
+    std::fs::write(dir.path().join("a leaf.png"), small_png()).unwrap();
+    let bytes = Bytes::read(&file).unwrap();
+    assert_eq!(neighbours(&bytes).unwrap().len(), 2);
+    assert_eq!(Mesh::of(&bytes).unwrap().pictures[0].size, [2, 1]);
+    // a neighbour that changes makes another mesh of it
+    let mut other = bytes.clone();
+    other.beside.get_mut("a%20leaf.png").unwrap()[0] ^= 1;
+    assert_ne!(digest(&bytes), digest(&other));
+    assert_eq!(code(&other), "mesh.picture");
+
+    std::fs::remove_file(dir.path().join("oak.bin")).unwrap();
+    assert_eq!(Bytes::read(&file).unwrap_err().code.to_string(), "mesh.file");
+    assert_eq!(Bytes::read(&dir.path().join("none.glb")).unwrap_err().code.to_string(), "mesh.file");
+}
+
+#[test]
+fn data_may_stand_in_the_text() {
+    // three places, 36 bytes: (0,0,0) (1,0,0) (0,1,0)
+    let uri = "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA";
+    let text = |uri: &str| {
+        let text = json!({
+            "asset": { "version": "2.0" }, "buffers": [{ "uri": uri, "byteLength": 36 }],
+            "bufferViews": [{ "buffer": 0, "byteLength": 36 }],
+            "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0] }],
+            "nodes": [{ "mesh": 0 }], "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }],
+        });
+        Bytes { name: "a.gltf".into(), file: serde_json::to_vec(&text).unwrap(), ..Bytes::default() }
+    };
+    assert_eq!(Mesh::of(&text(uri)).unwrap().bounds, [[0.0; 3], [1.0, 0.0, 1.0]]);
+    assert_eq!(code(&text(&uri[..60])), "mesh.file");
+    assert_eq!(code(&text(&uri.replace("AAAA", "A?AA"))), "mesh.file");
+    for outside in ["../oak.bin", "C:/oak.bin", "/oak.bin", "https://example.org/oak.bin"] {
+        assert_eq!(neighbours(&text(outside)).unwrap_err().code.to_string(), "mesh.file", "{outside}");
+    }
+}
+
+#[test]
+fn what_would_leave_a_hole_is_refused_with_a_next_step() {
+    let plain = |change: &dyn Fn(&mut Value)| {
+        let mut data = Data::default();
+        let place = data.floats(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        let list = data.list(&[0, 1, 2]);
+        let mut text = data.text(json!({
+            "nodes": [{ "mesh": 0 }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": place }, "indices": list }] }],
+        }));
+        change(&mut text);
+        glb(text, data.bytes)
+    };
+    assert!(Mesh::of(&plain(&|_| {})).is_ok());
+    let need = |what: &'static str| move |text: &mut Value| {
+        text["extensionsUsed"] = json!([what]);
+        text["extensionsRequired"] = json!([what]);
+    };
+    assert_eq!(code(&plain(&need("KHR_draco_mesh_compression"))), "mesh.packed");
+    assert_eq!(code(&plain(&need("EXT_meshopt_compression"))), "mesh.packed");
+    assert_eq!(code(&plain(&need("ACME_other"))), "mesh.file");
+    assert!(Mesh::of(&plain(&need("KHR_materials_unlit"))).is_ok());
+    // more numbers than there are bytes
+    assert_eq!(code(&plain(&|text| text["accessors"][0]["count"] = json!(4000))), "mesh.file");
+    assert_eq!(code(&plain(&|text| text["bufferViews"][0]["byteLength"] = json!(9000))), "mesh.file");
+    // a corner that is not there: two places, indices 0 1 2
+    assert_eq!(code(&plain(&|text| text["accessors"][0]["count"] = json!(2))), "mesh.numbers");
+    assert_eq!(code(&plain(&|text| text["nodes"][0]["translation"] = json!([1e39, 0, 0]))), "mesh.numbers");
+    assert_eq!(code(&plain(&|text| text["meshes"][0]["primitives"][0]["mode"] = json!(1))), "mesh.file");
+    assert_eq!(code(&plain(&|text| text["nodes"] = json!([{ "scale": [0, 0, 0], "mesh": 0 }]))), "mesh.file");
+
+    let whole = plain(&|_| {});
+    for end in [0, 3, 11, 40, whole.file.len() - 8] {
+        assert_eq!(code(&Bytes { file: whole.file[..end].to_vec(), ..whole.clone() }), "mesh.file", "cut at {end}");
+    }
+    assert_eq!(code(&Bytes { file: b"solid cube".to_vec(), ..whole }), "mesh.file");
+}
+
+#[test]
+fn no_damaged_byte_makes_it_fall_over() {
+    let mut data = Data::default();
+    let mut text = painted(&mut data);
+    let view = data.add(small_png());
+    text["images"] = json!([{ "bufferView": view, "mimeType": "image/png" }]);
+    let whole = data.glb(text);
+    // each byte once, read or refused: a panic would fail the test
+    for at in 0..whole.file.len() {
+        for change in [0x01, 0x80, 0xff] {
+            let mut own = whole.clone();
+            own.file[at] ^= change;
+            let _ = Mesh::of(&own);
+        }
+    }
+}
+
+#[test]
+fn what_is_not_drawn_is_named() {
+    let mut data = Data::default();
+    let primitive = body(&mut data);
+    let place = data.floats(&[[0.0; 3], [1.0; 3]]);
+    let bytes = data.glb(json!({
+        "nodes": [{ "mesh": 0 }, { "camera": 0 }],
+        "cameras": [{ "type": "perspective", "perspective": { "yfov": 1, "znear": 1 } }],
+        "meshes": [{ "primitives": [primitive, { "attributes": { "POSITION": place }, "mode": 1 }] }],
+    }));
+    assert_eq!(Mesh::of(&bytes).unwrap().ignored, ["1 cameras", "1 parts of points or lines"]);
+}
+
+#[test]
+fn names_fit_into_a_scene() {
+    for (file, scene) in [("Tree.001", "tree_001"), ("  Äste  (alt) ", "ste_alt"), ("3 legs", "n3_legs"), ("木", "unnamed"), ("a__b", "a_b")] {
+        assert_eq!(in_scene(file), scene);
+    }
+}
+
+/// One mesh for each moment, never joined, also when they have one name; the box is that of all of them.
+#[test]
+fn a_form_that_changes_has_a_mesh_for_each_moment() {
+    let film = |ticks: Value, count: usize| {
+        let mut data = Data::default();
+        let primitive = body(&mut data);
+        let nodes: Vec<Value> = (0..count).map(|n| json!({ "name": "man", "mesh": 0, "translation": [n, 0, 0] })).collect();
+        let mut text = data.text(json!({ "nodes": nodes, "meshes": [{ "primitives": [primitive, primitive] }] }));
+        text["asset"]["extras"] = json!({ "rendom": { "ticks": ticks, "box": [[-1, -3, 0], [2, 1, 2]], "error": 0.1 } });
+        glb(text, data.bytes)
+    };
+    let mesh = Mesh::of(&film(json!([0, 2000, 4000]), 3)).unwrap();
+    let moments: Vec<_> = mesh.moments.iter().map(|m| (m.tick.0, m.first, m.count)).collect();
+    assert_eq!(moments, [(0, 0, 8), (2000, 8, 8), (4000, 16, 8)]);
+    assert_eq!(mesh.bounds, [[-1.0, -3.0, 0.0], [3.0, 1.0, 2.0]], "never smaller than what is there");
+    for (ticks, count) in [(json!([0, 2000]), 3), (json!([0, 0, 1]), 3), (json!("soon"), 1)] {
+        assert_eq!(code(&film(ticks, count)), "mesh.file");
+    }
+}
+
+/// Of a row of cards only those with an edge of the picture in them are asked for; empty ones are gone.
+#[test]
+fn only_triangles_with_an_edge_stay_cut_out() {
+    // eight dots across, the left half of them there
+    let mut png = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png, 8, 1);
+    encoder.set_color(png::ColorType::Rgba);
+    let dots: Vec<u8> = (0..8).flat_map(|x| [90, 90, 90, if x < 4 { 255 } else { 0 }]).collect();
+    encoder.write_header().unwrap().write_image_data(&dots).unwrap();
+    let file = |spans: &[[f32; 2]], extra: Value| {
+        let mut data = Data::default();
+        let row = |n: usize| [[n as f32, 0.0, 0.0], [n as f32 + 0.9, 0.0, 0.0], [n as f32, 1.0, 0.0]];
+        let places: Vec<[f32; 3]> = (0..spans.len()).flat_map(row).collect();
+        let uv: Vec<[f32; 2]> = spans.iter().flat_map(|[a, b]| [[*a, 0.5], [*b, 0.5], [*a, 0.5]]).collect();
+        let (place, uv) = (data.floats(&places), data.floats(&uv));
+        let view = data.add(png.clone());
+        let mut text = data.text(json!({
+            "nodes": [{ "name": "solid", "mesh": 1 }, { "name": "tree", "mesh": 0 }, { "name": "solid_too", "mesh": 1 }],
+            "meshes": [
+                { "primitives": [{ "attributes": { "POSITION": place, "TEXCOORD_0": uv }, "material": 0 }] },
+                { "primitives": [{ "attributes": { "POSITION": place } }] },
+            ],
+            "materials": [{ "name": "leaf", "alphaMode": "MASK", "pbrMetallicRoughness": { "baseColorTexture": { "index": 0 } } }],
+            "textures": [{ "source": 0 }], "images": [{ "bufferView": view, "mimeType": "image/png" }],
+        }));
+        text.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        Mesh::of(&glb(text, data.bytes))
+    };
+    // wholly there, with the edge in it, wholly empty, and there again one picture farther
+    let spans = [[0.1, 0.3], [0.3, 0.7], [0.7, 0.9], [1.1, 1.3]];
+    let mesh = file(&spans, json!({})).unwrap();
+    let parts: Vec<_> = mesh.parts.iter().map(|p| (p.node.as_str(), p.first, p.count, p.cut)).collect();
+    assert_eq!(parts, [("solid", 0, 4, false), ("tree", 4, 2, false), ("solid_too", 6, 4, false), ("tree", 10, 1, true)]);
+    assert_eq!(mesh.forms(), [[0, 11, 10]]);
+    let place = |n: usize| mesh.corners[mesh.triangles[n][0] as usize].place[0];
+    assert_eq!([place(4), place(5), place(10)], [0.0, 3.0, 1.0]);
+    // half clear counts as clear or not, as a whole
+    for (alpha, left) in [(0.4, 8), (0.6, 12)] {
+        let clear = json!({ "materials": [{ "alphaMode": "BLEND", "pbrMetallicRoughness": { "baseColorFactor": [1, 1, 1, alpha] } }] });
+        assert_eq!(file(&spans, clear).unwrap().triangles.len(), left);
+    }
+}
