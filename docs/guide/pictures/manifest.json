@@ -12,10 +12,10 @@
     "width": 195
   },
   "clock": {
-    "bytes": 49179,
+    "bytes": 19827,
     "example_sha256": "e2d1d3d3845de660080e3a60dae98de46e8904b607d1ca46d584411bad21012b",
-    "height": 390,
-    "width": 294
+    "height": 290,
+    "width": 540
   },
   "errors": {
     "bytes": 30693,
@@ -54,8 +54,8 @@
     "width": 195
   },
   "motions": {
-    "bytes": 48910,
-    "example_sha256": "3e2398ce3b7910b69948c145abf318b1695699727ee7378920569248a203b5df",
+    "bytes": 52541,
+    "example_sha256": "916a7e2b1befd5fd1336308a480d2216099cd4cc322811a4defd9674ce624e7e",
     "height": 275,
     "width": 390
   },
@@ -120,8 +120,8 @@
     "width": 166
   },
   "tables": {
-    "bytes": 45129,
-    "example_sha256": "ad5614f3c87bac831b248f1bfa1f83fa9b50db475c04a21d24226f7f8e422bdb",
+    "bytes": 44867,
+    "example_sha256": "ec7faae16c3687d94b439d374933dee1d7c3137eb1145436d2ee483d14e9df75",
     "height": 295,
     "width": 166
   },
