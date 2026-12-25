@@ -1,8 +1,8 @@
 # Reference Study: Many Moving Pieces and Particles
 
-This study examines 14 open-source procedural geometry, particle, sparse-volume, and physics projects cloned shallowly under `C:/Developer/art-engine-refs/` (never inside this repository). Its goal is to give the contracts author a checked, source-verified basis for designing how **RENDOM** describes, moves, stores, caches, and draws thousands to millions of pieces and points on one RTX 4090 (24 GB) alongside raymarched distance fields, following the five needs added to the brief on 24 December 2026.
+This study examines 14 open-source procedural geometry, particle, sparse-volume, and physics projects cloned shallowly under `../art-engine-refs/` (never inside this repository). Its goal is to give the contracts author a checked, source-verified basis for designing how **RENDOM** describes, moves, stores, caches, and draws thousands to millions of pieces and points on one RTX 4090 (24 GB) alongside raymarched distance fields, following the five needs added to the brief on 24 December 2026.
 
-All repository paths below are relative to `C:/Developer/art-engine-refs/` and were opened and verified on disk. Entries marked **ideas only** describe data models and algorithms strictly in our own words with no quoted code so builders can work from this document alone without opening those sources.
+All repository paths below are relative to `../art-engine-refs/` and were opened and verified on disk. Entries marked **ideas only** describe data models and algorithms strictly in our own words with no quoted code so builders can work from this document alone without opening those sources.
 
 ---
 

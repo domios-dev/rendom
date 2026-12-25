@@ -38,7 +38,7 @@ Hiding is right in both directions: stones fly in front of and behind the rock, 
 
 **Validation.** All Vulkan probes ran with the Khronos validation layer 1.4.370, synchronisation checks included, without a message (`--validate`; exit code 3 if there is one). That the layer really listens was checked with `probes fault`, which makes one deliberate mistake and must fail. The final timings ran without the layer.
 
-**Tools.** Slang 2026.24.2 and the LunarG SDK 1.4.370.0 are unpacked in `C:/Developer/art-engine-refs/tools`, without admin rights. The layer is found through an environment variable of the probe's own process; nothing was registered for other programs. The SDK's installer did leave one entry in the current user's list of installed apps. CMake was not needed.
+**Tools.** Slang 2026.24.2 and the LunarG SDK 1.4.370.0 are unpacked in `../art-engine-refs/tools`, without admin rights. The layer is found through an environment variable of the probe's own process; nothing was registered for other programs. The SDK's installer did leave one entry in the current user's list of installed apps. CMake was not needed.
 
 ### Commands
 
@@ -730,9 +730,9 @@ The card's own state (RTX 4090, driver 617.42, 24,564 MiB): the list of the prog
 
 ## The race for speed
 
-Judged by Argus (`tools/bench/bench.py`) under `C:/Developer/art-engine-refs/bench/RULES.md`.
-Frozen test film: `C:/Developer/art-engine-refs/bench/film`, quality `final` (1080x1920, 32 samples baseline), warm `gpu_ms` median of 5 alone on the card (`card.py alone`, turns under 60 s, never while `film-renders.txt` exists).
-References: 1,024 samples (16-bit sRGB PNG + half-float linear EXR) of all four frames and their right neighbours, stored outside the repository at `C:/Developer/art-engine-refs/bench/refs/`.
+Judged by Argus (`tools/bench/bench.py`) under `../art-engine-refs/bench/RULES.md`.
+Frozen test film: `../art-engine-refs/bench/film`, quality `final` (1080x1920, 32 samples baseline), warm `gpu_ms` median of 5 alone on the card (`card.py alone`, turns under 60 s, never while `film-renders.txt` exists).
+References: 1,024 samples (16-bit sRGB PNG + half-float linear EXR) of all four frames and their right neighbours, stored outside the repository at `../art-engine-refs/bench/refs/`.
 
 | Round | Side | Commit | Idea | beat03 10.0s (240f) ms | beat03 13.7s (329f) ms | beat06b 31.0s (744f) ms | beat12 66.0s (1584f) ms | Sum ms (vs base) | Worst RMS sRGB / lin | Worst neighbour sRGB | Bit-same (alone/row/order/resume) | Bake (ms / MB / payback) | Verdict | Notes / why failed |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|

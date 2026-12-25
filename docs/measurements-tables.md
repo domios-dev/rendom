@@ -2,7 +2,7 @@
 
 Measured on 25 December 2026 on a 12th Gen Intel Core i9-12900K (16C / 24T), 63.7 GB RAM, Windows 11 10.0.26300, Rust 1.99.1, Python 3.12.7 (`numpy 2.4.4`, `flatbuffers 25.12.19`, `zstandard 0.25.0`; `pyarrow` and `usd-core` not installed). CPU-only; a film render ran concurrently on the GPU and 4 CPU threads, so wall/compile times include light background load.
 
-**Dataset.** A read-only copy of `beat12` at `C:/Developer/art-engine-refs/beat12/`: 15 external table files, **76,051 pieces** total (1 to 24,225 rows per table; 7–10 columns; raw 32-bit packed payload = 5.01 MB; compact JSON = 9.04 MB). Every format passed a bit-for-bit round-trip check across all 15 tables. Code: `probes/tables/` (throwaway, never imported by the engine); raw outputs: `C:/Developer/art-engine-refs/beat12-bench/*.json`.
+**Dataset.** A read-only copy of `beat12` at `../art-engine-refs/beat12/`: 15 external table files, **76,051 pieces** total (1 to 24,225 rows per table; 7–10 columns; raw 32-bit packed payload = 5.01 MB; compact JSON = 9.04 MB). Every format passed a bit-for-bit round-trip check across all 15 tables. Code: `probes/tables/` (throwaway, never imported by the engine); raw outputs: `../art-engine-refs/beat12-bench/*.json`.
 
 **Commands:**
 - `cargo run --release --manifest-path probes/tables/Cargo.toml -j 4` (scene breakdown + Rust read/write/edit)
