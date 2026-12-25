@@ -244,6 +244,36 @@ fn samples_that_follow_the_noise_go_beside_the_memory() {
     assert!(alike[0].1 == plain[1].1 && alike[1].1 != plain[5].1);
 }
 
+/// Whether the fog sees its light is kept beside the light, also for water, and nobody notices it in a picture.
+#[test]
+fn shafts_in_the_fog_are_remembered() {
+    let (mut scene, time) = film();
+    let looks = &mut scene["looks"];
+    looks["disc"] =
+        json!({"kind": "light.moon", "values": {"bright": 1, "way": [0.1, 1, 0.3], "halo": 0.5}});
+    looks["moon"]["values"]["direction"] = json!([0.1, 1, 0.3]);
+    looks["fog"]["values"]["bands"] = json!(0.05);
+    looks["fog"]["values"]["band_low"] = json!(1);
+    looks["fog"]["values"]["band_high"] = json!(3);
+    let plain = draw(&scene, &time, 0, &[30]);
+    scene["looks"]["fog"]["values"]["shafts"] = json!(1);
+    let frames: Vec<u32> = (26..36).collect();
+    let back: Vec<u32> = frames.iter().rev().copied().collect();
+    let without = draw(&scene, &time, 0, &frames);
+    let with = draw(&scene, &time, u32::MAX, &frames);
+    let turned = draw(&scene, &time, u32::MAX, &back);
+    assert!(with.iter().skip(1).all(|frame| frame.2 > 0));
+    for (i, frame) in without.iter().enumerate() {
+        assert!(frame.1 == with[i].1, "frame {}", frame.0);
+        assert!(
+            frame.1 == turned[frames.len() - 1 - i].1,
+            "frame {} backwards",
+            frame.0
+        );
+    }
+    assert!(without[4].1 != plain[0].1, "there is no shaft to remember");
+}
+
 /// Snow that light does not notice falls before stones, window, water and sky. What rests behind it is remembered, and no
 /// frame differs from the same one drawn without a memory. With `casts` true the same snow leaves nothing to remember.
 #[test]

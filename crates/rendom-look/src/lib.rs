@@ -25,12 +25,15 @@
 //! - **Panes are lights.** Each piece with a `material.pane` is also a small light, as bright as it looks.
 //! - **Styles** draw the finished picture anew, as ink and wash or as a print: [`styles`].
 //! - **Shaders of the film** replace the surface of a look or the light, or add to the air.
+mod aim;
 mod bake;
 mod clusters;
 mod kinds;
 mod look;
+mod shapes;
 pub mod styles;
 
+pub use aim::{Aimed, aimed};
 pub use bake::first_cells;
 pub use kinds::{KINDS, LookKind, check, knobs, table};
 pub use look::{

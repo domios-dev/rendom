@@ -1,0 +1,23 @@
+{"base": "../../../../tests/fixtures/tower/tower.scene.json",
+ "looks": {
+  "key_light": {"kind": "light.key", "behind": "tower", "values": {"colour": [0.26, 0.56, 1], "strength": 3.0, "size": 1.0, "edges": 2.5, "edge_wide": 0.05, "glint": 0, "aside": 3, "above": 1.6}},
+  "rim_light": {"kind": "light.rim", "values": {"direction": [-0.9, -0.35, 0.5], "colour": [0.42, 0.66, 1.0], "strength": 0.45, "size": 30}},
+  "moon": {"kind": "light.moon", "behind": "tower", "values": {"size": 10.5, "bright": 1.1, "soft": 0.03, "marks": 1, "halo": 0.04, "halo_size": 14, "colour": [0.62, 0.82, 1], "turn": 70, "aside": 3, "above": 1.6}},
+  "night": {"kind": "light.sky", "values": {"low": [0.014, 0.042, 0.105], "high": [0.0012, 0.005, 0.017], "fall": 0.6, "fill": [0.003, 0.006, 0.015]}},
+  "fog": {"kind": "air.fog", "values": {"floor": -13, "dense": 0.0036, "height": 40, "patches": 1, "patch_size": 90, "haze": 0.0001, "drift": 2, "colour": [0.001, 0.003, 0.01], "key": 0.05, "shafts": 2.5, "halo": 0.06, "halo_size": 5, "forward": 0.75, "far": 900, "bands": 0.005, "band_low": 45, "band_high": 85, "band_thick": 8, "band_size": 110}},
+  "black_water": {"kind": "material.water", "values": {"dark": 0.25, "ripple_height": 0.035, "ripple_size": 5, "ripple_fine": 0.3, "ripple_spread": 40, "wind": 90, "patch_size": 20}},
+  "finish": {"kind": "picture.finish", "values": {"focus": 1, "soften": 1, "calm_water": 1, "contrast": 1.5}},
+  "tower_pane": {"kind": "material.pane", "values": {"dark_share": 0, "warmth": 5400, "flame_size": 0.7, "warmth_fall": 300, "warmth_spread": 0, "cast": 2, "glow": 2.8}},
+  "slate_plinth": {"kind": "material.slate", "values": {"colour_dark": [0.03, 0.034, 0.042], "colour_light": [0.115, 0.118, 0.13], "warm_spread": 0.1}},
+  "slate_wall": {"kind": "material.slate", "values": {"colour_dark": [0.03, 0.034, 0.042], "colour_light": [0.115, 0.118, 0.13], "warm_spread": 0.1}},
+  "slate_roof": {"kind": "material.slate", "values": {"colour_dark": [0.03, 0.034, 0.042], "colour_light": [0.115, 0.118, 0.13], "warm_spread": 0.1}}
+ },
+ "tracks": {
+  "tower_pane.lit": [{"at": 4.2, "value": 0}, {"at": 4.8, "value": 1}],
+  "fog.shafts": [{"at": 0, "value": 6}, {"at": 3.7, "value": 6}, {"at": 4.2, "value": 2.5}],
+  "key_light.size": [{"at": 0, "value": 0.3}, {"at": 3.7, "value": 0.3}, {"at": 4.2, "value": 1}]
+ },
+ "shots": [{"name": "main", "from": 0, "to": 5, "shutter": 0.25, "camera": [
+  {"at": 0, "pos": [6, -150, -9.5], "target": [14, 4, 19], "vfov": 31, "focus": 154},
+  {"at": 5, "pos": [6, -144, -9.5], "target": [14, 4, 19], "vfov": 31, "focus": 150}
+ ]}]}

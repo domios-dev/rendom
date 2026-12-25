@@ -352,6 +352,11 @@ mod identity {
             let mut film = if shaders { with_shaders() } else { film() };
             if done / 20 % 3 == 1 {
                 film.scene["looks"]["finish"]["values"] = json!({"still": 1, "bake": 1});
+                // a light that names a group, and turns
+                film.scene["groups"] = json!([{"name": "pair", "members": ["tower", "box"]}]);
+                film.scene["looks"]["lamp"] = json!({"kind": "light.spot", "lights": "pair", "values": {"strength": 2, "beam": 1}});
+                film.scene["tracks"]["lamp.aside"] =
+                    json!([{"at": 0.2, "value": -20}, {"at": 2.8, "value": 40}]);
             }
             let quality = quality(3);
             let mut before =

@@ -31,7 +31,12 @@ param_block! {
         pool_edge: number "share", 0.001 to 1.0, [0.5, 0.5], "how much of the pool is its soft edge";
         shape:     number "share", 0.0 to 1.0, [0.0, 0.0], "0: light falls off as on real matte faces; 1: clear shapes of light and shadow";
         draw:      number "1", 0.0 to 20.0, [0.0, 0.0], "a line of this light where a rounded form turns away from the camera; a flat face seen from the front has none";
+        glint:     number "share", 0.0 to 1.0, [1.0, 1.0], "how bright water and mirrors show this light: 0 where they show the moon in its place";
+        edges:     number "1", 0.0 to 5.0, [0.0, 0.0], "a thin line of this light on the edges of each stone that lead towards it, also on the dark side";
+        edge_wide: number "m", 0.005 to 0.2, [0.03, 0.03], "width of these lines on the stone";
         draw_wide: number "share", 0.02 to 1.0, [0.30, 0.30], "how far this line reaches into the form";
+        aside: number "degrees", -180.0 to 180.0, [0.0, 0.0], "turns a light that names a thing (`lights`, `behind`) to the right of it, seen by the camera";
+        above: number "degrees", -90.0 to 90.0, [0.0, 0.0], "the same upwards";
     }
 }
 param_block! {
@@ -45,6 +50,8 @@ param_block! {
         edge:     number "share", 0.001 to 1.0, [0.35], "how much of the cone is its soft edge";
         size:     number "m", 0.0 to 100.0, [0.10], "radius of the lamp; large lamps give soft shadows";
         beam:     number "1", 0.0 to 100.0, [1.0], "how strong the beam is in the fog";
+        aside: number "degrees", -180.0 to 180.0, [-35.0], "turns a light that names a thing (`lights`, `behind`) to the right of it, seen by the camera";
+        above: number "degrees", -90.0 to 90.0, [35.0], "the same upwards";
     }
 }
 param_block! {
@@ -54,6 +61,8 @@ param_block! {
         colour:   colour "linear", 0.0 to 10.0, [[1.0, 0.56, 0.24]], "colour of the light";
         strength: number "1", 0.0 to 500.0, [1.0], "what a white matte face shows one metre away";
         size:     number "m", 0.001 to 100.0, [0.05], "radius; large ones give soft shadows";
+        aside: number "degrees", -180.0 to 180.0, [-35.0], "turns a light that names a thing (`lights`, `behind`) to the right of it, seen by the camera";
+        above: number "degrees", -90.0 to 90.0, [35.0], "the same upwards";
     }
 }
 param_block! {
@@ -80,10 +89,14 @@ param_block! {
         bright: number "1", 0.0 to 20.0, [0.0], "brightness of the disc";
         way:    colour "1", -1000.0 to 1000.0, [[-0.25, 1.0, 0.30]], "points to the moon; any length; give the key the same direction to light the scene from there";
         size:   number "degrees", 0.05 to 60.0, [2.4], "how wide the disc looks; the real one has 0.5";
+        turn:   number "degrees", -360.0 to 360.0, [0.0], "turns the ball, so that it shows another side";
+        soft:   number "share", 0.0 to 1.0, [0.0], "how softly the disc ends: 0 a sharp edge, 0.1 as through thin cloud, 1 a ball of light";
         colour: colour "linear", 0.0 to 10.0, [[0.86, 0.93, 1.0]], "colour of the disc and its glow";
         marks:  number "share", 0.0 to 1.0, [0.35], "how clear the grey plains on it are";
         halo:   number "share", 0.0 to 10.0, [0.06], "the glow around it in the sky and in the fog, against the disc";
         halo_size: number "degrees", 0.1 to 180.0, [9.0], "radius of this glow";
+        aside: number "degrees", -180.0 to 180.0, [0.0], "where a moon that stands `behind` a thing is, right of its middle";
+        above: number "degrees", -90.0 to 90.0, [0.0], "the same upwards";
     }
 }
 param_block! {
@@ -105,6 +118,7 @@ param_block! {
         drift:      number "m/s", 0.0 to 50.0, [0.4], "speed of patches and bands";
         drift_way:  number "degrees", -360.0 to 360.0, [20.0], "where they go, from x towards y";
         key:        number "1", 0.0 to 10.0, [1.0], "how strongly key and rim light the fog";
+        shafts:     number "1", 0.0 to 6.0, [0.0], "how dark the shafts are that things throw through fog lit by key, rim or moon: 0 none, 1 as in real air, 4 drawn clearly";
         forward:    number "share", -0.95 to 0.95, [0.45], "0: fog glows alike to all sides; near 1: mostly towards the light";
         glow:       number "share", 0.0 to 10.0, [1.0], "how much of the glow of the sky thick or far fog shows";
         halo:       number "1/m", 0.0 to 2.0, [0.02], "the glow around small lamps, as in fog of this density";
@@ -244,6 +258,7 @@ pub const KINDS: [LookKind; 16] = [
         &[
             "ripple_height",
             "ripple_size",
+            "dark",
             "roughness",
             "patches",
             "wind",
@@ -258,9 +273,10 @@ pub const KINDS: [LookKind; 16] = [
             "glow",
             "warmth",
             "cast",
+            "lit",
+            "flare",
             "dark_share",
             "flame_size",
-            "glow_spread",
         ],
     ),
     kind(
@@ -299,7 +315,14 @@ pub const KINDS: [LookKind; 16] = [
         "light.rim",
         "rim",
         "the light that draws the outline, far away; at most one",
-        &["direction", "strength", "draw", "draw_wide", "colour"],
+        &[
+            "direction",
+            "strength",
+            "draw",
+            "edges",
+            "draw_wide",
+            "colour",
+        ],
     ),
     kind(
         "light.spot",
@@ -329,7 +352,7 @@ pub const KINDS: [LookKind; 16] = [
             "bright",
             "way",
             "size",
-            "colour",
+            "soft",
             "halo",
             "halo_size",
             "marks",
@@ -340,7 +363,7 @@ pub const KINDS: [LookKind; 16] = [
         "fog",
         "fog; at most one",
         &[
-            "dense", "height", "floor", "colour", "haze", "key", "patches",
+            "dense", "height", "shafts", "key", "patches", "colour", "haze",
         ],
     ),
     kind(
@@ -521,7 +544,7 @@ pub(crate) fn alike(a: &str, b: &str) -> usize {
 }
 
 /// Levenshtein edit distance (ASCII-lowercased), for ranking nearest knob and kind names.
-fn edit_distance(a: &str, b: &str) -> usize {
+pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
     let a: Vec<u8> = a.bytes().map(|c| c.to_ascii_lowercase()).collect();
     let b: Vec<u8> = b.bytes().map(|c| c.to_ascii_lowercase()).collect();
     let mut prev: Vec<usize> = (0..=b.len()).collect();
@@ -618,6 +641,7 @@ pub fn check(scene: &Scene) -> Vec<Error> {
                 keys.keys.iter().find_map(|key| one(key.value))
             })),
         }
+        errors.extend(crate::aim::check(scene, name, look));
         let kind = look.kind.as_str();
         let film = kind == "material.film";
         if film != look.surface.is_some() {

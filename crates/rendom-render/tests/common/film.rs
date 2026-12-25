@@ -65,6 +65,7 @@ pub fn film() -> Film {
             "key": {"kind": "light.key", "values": {"direction": [-0.6, -0.8, 0.7], "strength": 1}},
             "lamp": {"kind": "light.spot", "values": {"place": [-3, -2, 5], "target": [0, 0, 1], "strength": 2, "angle": 40, "size": 0.05, "beam": 1}},
             "spark": {"kind": "light.small", "values": {"place": [0.8, -1, 1.2], "strength": 0.4}},
+            "edge": {"kind": "light.rim", "behind": "heap", "values": {"strength": 0.5, "above": 30}},
             "night": {"kind": "light.sky", "values": {"fill": [0.02, 0.03, 0.05]}},
             "fog": {"kind": "air.fog", "values": {"dense": 0.05, "height": 1, "haze": 0.002}},
             "finish": {"kind": "picture.finish", "values": {"grain": 0.0}}},

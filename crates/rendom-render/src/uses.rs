@@ -25,7 +25,7 @@ use crate::values::of_object;
 use rendom_core::time::sample_tick;
 use rendom_core::{Digest, Error, Strikes, Tick};
 use rendom_look::styles::TRACK;
-use rendom_look::{dawn_track, wants_bake};
+use rendom_look::{aimed, dawn_track, wants_bake};
 use rendom_motion::uses::Uses;
 use rendom_scene::{Build, Film, FrameState, Look, Object, Scene, camera_rests, state_at};
 use rendom_sim::Bake;
@@ -141,6 +141,7 @@ impl FrameInputs<'_> {
 
         let mut seen = Vec::new();
         let mut last = open;
+        let mut lights = json(&aimed(self.scene, &first)?);
         let mut tell = |state: &FrameState| {
             let FrameState {
                 tick: _,
@@ -153,17 +154,23 @@ impl FrameInputs<'_> {
             } = state;
             seen.extend(json(&(camera, values)));
             seen.push(u8::from(camera_rests(light, &time.strikes, state)));
+            // They are found anew in each sample, because a track may turn them. Two cameras that give the same light
+            // here need not do so there, for its height has a limit.
+            if *values != first.values {
+                lights.extend(json(&aimed(self.scene, state)?));
+            }
+            Ok::<(), Error>(())
         };
-        tell(&first);
+        tell(&first)?;
         for sample in 0..self.quality.samples {
             let tick = sample_tick(open, length, sample);
             last = last.max(tick);
-            tell(&state(tick)?);
+            tell(&state(tick)?)?;
         }
         // points are strokes that end with the last tick of the shutter
         let end = last.max(Tick(close.0 - 1));
         if parts.points {
-            tell(&state(end)?);
+            tell(&state(end)?)?;
         }
         // whether light is baked depends on the tracks one frame before and after, and on nothing else of them
         let near = wants_bake(light, &first)
@@ -207,6 +214,8 @@ impl FrameInputs<'_> {
             ("seen", &seen),
             ("near", &[u8::from(near)]),
             ("held", &held.unwrap_or_default()),
+            // where the lights stand that name a thing: they follow its box and the first camera key of the shot
+            ("aimed", &lights),
             ("films", if films { &parts.all.0 } else { &[] }),
             ("things", &things),
             // up to `at` the script moves the pieces and nobody reads the store
@@ -253,11 +262,14 @@ fn parts<'a>(
     let mut always = Vec::new();
     for (name, look) in looks {
         // A look counts as a whole. A field that takes something from elsewhere in the scene, such as the place of an
-        // object, has to add that here: the word alone does not tell when the thing moves.
+        // object, has to add that too, as `one` does for lights that name a thing: the word alone does not tell when
+        // the thing moves.
         let Look {
             kind,
             surface,
             values: _,
+            lights: _, // the places these two give, in `one`
+            behind: _,
         } = look;
         let kind = kind.as_str();
         let made = tables.iter().any(|(object, _)| object.look == *name);
