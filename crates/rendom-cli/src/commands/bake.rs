@@ -45,7 +45,7 @@ pub const COMMANDS: &[Command] = &[Command {
     example: Example {
         command: "rendom bake --dry-run",
         needs_gpu: false,
-        expect: "For each simulation up_to_date, pieces, seconds of film, work_seconds and bytes; after a bake also calculated, kept, rests and lost.",
+        expect: "For each simulation up_to_date, pieces, seconds of film, work_seconds and bytes; after a bake also calculated, kept, rests, moving (stones that did not come to rest), lost and the tables of hits.",
     },
     errors: &[
         ErrorDoc {
@@ -134,6 +134,7 @@ fn answer(words: &Words) -> Answer {
         let mut tell = |text| log("bake", text);
         bake(scene, &time, folder, only.as_ref(), &mut field, &mut tell)?.iter().map(|one| json!(one)).collect()
     };
+    let mut longer_next: Vec<String> = Vec::new();
     let nothing = done.iter().all(|one| one["up_to_date"] == true);
     let list: Vec<Value> = done
         .into_iter()
@@ -142,6 +143,19 @@ fn answer(words: &Words) -> Answer {
             let name: Name = serde_json::from_value(one["name"].clone()).expect("a name");
             one["folder"] = file(&home(folder, &name));
             one["left_standing"] = behind;
+            let moving = one["moving"].as_u64().unwrap_or(0);
+            if moving > 0 {
+                let (pieces, seconds) = (&one["pieces"], one["seconds"].as_f64().unwrap_or(0.0));
+                one["note"] = json!(format!(
+                    "{moving} of {pieces} stones still move after {seconds} s and stop there at once. \
+                     Give it more seconds, or end the shot before; more grip or less burst brings them to rest sooner"
+                ));
+                let longer = (1.5 * seconds).ceil().min(LONGEST_KNOB);
+                let own = all.iter().find(|own| own.name == name).filter(|_| longer > seconds);
+                for object in own.iter().flat_map(|own| &own.objects) {
+                    longer_next.push(format!("rendom scene motion set {}.{name}.seconds {longer} --by NAME", object.name));
+                }
+            }
             one
         })
         .collect();
@@ -153,11 +167,14 @@ fn answer(words: &Words) -> Answer {
         true => vec![words.again("bake", "--dry-run")],
         false => {
             let at = all.first().map(|one| one.fall.at.seconds() + 0.5).unwrap_or(0.0);
-            vec![format!("rendom frame --at {at:.2}")]
+            [format!("rendom frame --at {at:.2}")].into_iter().chain(longer_next).collect()
         }
     };
     Ok((tidy(data), next))
 }
+
+/// What the knob `seconds` allows.
+const LONGEST_KNOB: f64 = 60.0;
 
 fn pick(name: &str, all: &[Simulation]) -> Result<Name, Error> {
     if let Some(one) = all.iter().find(|one| one.name.as_str() == name) {
