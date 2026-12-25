@@ -204,7 +204,11 @@ pub fn names(scene: &Scene, look: Option<&Look>) -> Result<String, Error> {
     // the value of a body in a copy is that of the copy
     let row = match scene.copy_bits() {
         0 => "hit.row".to_owned(),
-        bits => format!("hit.row >> 31 != 0 ? (hit.row & 0x7fffffffu) >> {bits} : hit.row"),
+        bits => {
+            let rows = crate::values::COPY_ROWS;
+            text += &format!("public StructuredBuffer<uint> {rows};\n");
+            format!("hit.row >> 31 != 0 ? {rows}[(hit.row & 0x7fffffffu) >> {bits}] : hit.row")
+        }
     };
     for (short, (name, kind)) in own {
         let (kind, buffer) = (slang(kind), buffer_name(&name));

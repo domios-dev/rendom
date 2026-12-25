@@ -40,7 +40,16 @@ pub fn film() -> Film {
     let heap = json!({"id": {"u32": [1, 2, 3]}, "rest_place": {"vec3": [[0, 0, 0], [0, 0.4, 0.1], [0.2, 0.2, 0.3]]},
         "full_size": {"vec3": [[0.3, 0.3, 0.2], [0.2, 0.3, 0.3], [0.3, 0.2, 0.3]]}, "fall_after": {"i32": [0, 900, 400]},
         "fall_speed": {"vec3": [[-0.6, -0.5, 0.3], [0.5, -0.6, 0], [0, -0.9, 0.5]]}, "tumble": {"vec3": [[1, 2, 0], [0, 3, 1], [2, 0, 2]]}});
+    // one copy stands from the beginning, one comes with the second shot and one opens in the last
+    let weeds = json!({"id": {"u32": [1, 2, 3]}, "variant": {"u32": [0, 1, 0]}, "birth": {"i32": [0, 48000, 96000]},
+        "rest_place": {"vec3": [[-0.7, -0.4, -0.2], [0.1, 0.2, -0.2], [0.6, -0.2, -0.2]]}, "scale": {"f32": [1, 1.3, 0.8]},
+        "lean": {"vec3": [[0.2, 0, 0], [0, 0.1, 0], [-0.3, 0.1, 0]]}, "colour": {"vec3": [[1, 1, 1], [0.7, 1, 0.6], [1, 0.8, 0.8]]},
+        "arrive": {"i32": [0, 0, 0]}});
+    let blades = json!({"id": {"u32": [1, 2]}, "rest_place": {"vec3": [[0, 0, 0.2], [0.1, 0.05, 0.12]]},
+        "full_size": {"vec3": [[0.08, 0.05, 0.4], [0.1, 0.06, 0.24]]}, "colour": {"vec3": [[1, 1, 1], [0.6, 0.9, 0.5]]}});
+    let model = |name: &str, look: &str, build: Value| json!([{"name": name, "class": "wall", "size": [0.3, 0.2, 0.4], "at": [0, 0, 0], "look": look, "build": build}]);
     let scene = json!({"schema": "rendom.scene/1", "name": "small", "frame": [9, 16], "seed": 3, "film": {},
+        "models": {"tuft": model("blades", "paint", json!({"kind": "pieces", "table": blades})), "pebble": model("pebble_stone", "stone", json!({"kind": "solid"}))},
         "objects": [
             {"name": "lake", "class": "lake", "size": [60, 60, 0.2], "at": [0, 0, -0.1], "look": "lake", "build": {"kind": "plane"}},
             {"name": "wall", "class": "wall", "size": [1.8, 0.6, 0.9], "at": [-0.6, 0.3, 0.45], "look": "stone", "build": {"kind": "pieces", "table": wall,
@@ -50,7 +59,9 @@ pub fn film() -> Film {
                 "operators": [{"name": "open", "operator": "grow", "set": {"land": "tower.up", "flight": 0.3}}]}},
             {"name": "heap", "class": "wall", "size": [0.6, 0.8, 0.8], "at": [0.6, -0.9, 0.9], "look": "stone", "build": {"kind": "pieces", "table": heap,
                 "operators": [{"name": "drop", "operator": "fall", "set": {"at": "crash", "floor": 0}}]}},
-            {"name": "box", "class": "wall", "size": [0.4, 0.4, 0.4], "at": [0.2, -1.4, 0.2], "yaw": 30, "look": "paint"}],
+            {"name": "box", "class": "wall", "size": [0.4, 0.4, 0.4], "at": [0.2, -1.4, 0.2], "yaw": 30, "look": "paint"},
+            {"name": "weeds", "class": "wall", "size": [1.6, 1, 0.4], "at": [-0.2, -1.6, 0.2], "look": "paint", "build": {"kind": "copies", "of": ["tuft", "pebble"], "table": weeds,
+                "operators": [{"name": "open", "operator": "grow", "set": {"land": "crash", "flight": 0.3}}]}}],
         "looks": {
             "lake": {"kind": "material.water", "values": {"ripple_height": 0.002, "roughness": 0.05}},
             "stone": {"kind": "material.slate", "values": {"snow": 0.1}},
@@ -94,6 +105,7 @@ pub fn with_shaders() -> Film {
     objects[3]["build"]["table"]["soot"] = json!({"f32": [0.2, 0.7]});
     objects[5]["look"] = json!("checks");
     objects[5]["build"] = json!({"kind": "solid", "operators": [{"name": "lean", "operator": "lean", "set": {"at": "flare", "far": 0.2}}]});
+    scene["models"]["tuft"][0]["look"] = json!("checks");
     scene["looks"]["checks"] =
         json!({"kind": "material.film", "surface": "checks.slang", "values": {"dark": 0.5}});
     let files = [

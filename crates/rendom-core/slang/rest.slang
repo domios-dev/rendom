@@ -2,7 +2,7 @@
 // body that is stored once and stands in many places.
 // A text to include, not a module: `rest` is a buffer of the pass.
 //
-// COPY_BITS above 0: the film has copies of models. A row then may be a leading 1, the row of the copy, and in the last
+// COPY_BITS above 0: the film has copies of models. A row then may be a leading 1, the number of the copy, and in the last
 // COPY_BITS bits the number of the body in its model. Everybody can take it apart, and nobody has to search.
 #ifndef RENDOM_REST
 #define RENDOM_REST
@@ -23,15 +23,17 @@ struct CopyRest
     uint model;
     float scale;
     float2 lean;         // metres sideways for each metre of height
+    uint number;         // of this copy, counted among copies only
+    uint row_of;         // of another one: the row of the copy whose number this entry's place is
 };
 StructuredBuffer<CopyRest> copy_rest;   // one for each row of pieces and copies
 static const uint NO_COPY = 0xffffffffu;
 
 bool isInCopy(uint row) { return row >> 31 != 0; }
-uint rowInCopy(uint copy, uint body) { return 0x80000000u | copy << COPY_BITS | body; }
+uint rowInCopy(uint copy, uint body) { return 0x80000000u | copy_rest[copy].number << COPY_BITS | body; }
 
 // The row that moves: the copy a body stands in, or the piece itself.
-uint pieceRow(uint row) { return isInCopy(row) ? (row & 0x7fffffffu) >> COPY_BITS : row; }
+uint pieceRow(uint row) { return isInCopy(row) ? copy_rest[(row & 0x7fffffffu) >> COPY_BITS].row_of : row; }
 
 // The row under which what is stored once for each body is found: its shape, its values.
 uint storedRow(uint row) { return isInCopy(row) ? copy_rest[pieceRow(row)].first + (row & (1u << COPY_BITS) - 1) : row; }

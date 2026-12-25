@@ -145,7 +145,11 @@ mod identity {
             // a cell of a table; a column first, so that long ones are not asked more often
             0..=2 => {
                 let mut columns = Vec::new();
-                for (o, object) in scene["objects"].as_array().unwrap().iter().enumerate() {
+                let objects = scene["objects"].as_array().unwrap().iter().enumerate();
+                let objects = objects.map(|(o, object)| (format!("/objects/{o}"), object));
+                let models = scene["models"].as_object().into_iter().flatten();
+                let models = models.map(|(name, list)| (format!("/models/{name}/0"), &list[0]));
+                for (place, object) in objects.chain(models) {
                     for part in ["table", "extra"] {
                         let Some(table) = object["build"][part].as_object() else {
                             continue;
@@ -153,7 +157,7 @@ mod identity {
                         columns.extend(
                             table
                                 .keys()
-                                .map(|c| format!("/objects/{o}/build/{part}/{c}/")),
+                                .map(|c| format!("{place}/build/{part}/{c}/")),
                         );
                     }
                 }
@@ -161,7 +165,7 @@ mod identity {
                 any(dice, scene, &|path| path.starts_with(&column))
             }
             3 => any(dice, scene, &|p| {
-                p.starts_with("/objects") && !p.contains("/build")
+                (p.starts_with("/objects") || p.starts_with("/models")) && !p.contains("/build")
             }),
             4 => any(dice, scene, &|p| p.contains("/operators")),
             5 => any(dice, scene, &|p| p.starts_with("/looks")),

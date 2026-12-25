@@ -20,6 +20,8 @@ struct CopyRest {
     model: u32,
     scale: f32,
     lean: [f32; 2],
+    number: u32,
+    row_of: u32,
 }
 
 pub(crate) struct Copies {
@@ -88,11 +90,13 @@ impl Copies {
             models.push(mesh(gpu, &format!("model {n}"), &own)?);
         }
         let bits = usize::BITS - (most - 1).max(1).leading_zeros();
-        if (rows as u64) << bits > 1 << 31 {
+        let copied = world.pieces.iter().filter(|pieces| pieces.copies.is_some());
+        let copied: usize = copied.map(|pieces| pieces.rest.len()).sum();
+        if (copied as u64) << bits > 1 << 31 {
             return refused(
                 "copies.too_many",
                 format!(
-                    "{rows} pieces and copies beside a model of {most} bodies are too many for one number"
+                    "{copied} copies beside a model of {most} bodies are too many for one number"
                 ),
                 "Copy smaller models: a wall and a roof by themselves instead of a whole tower.",
             );
@@ -102,13 +106,18 @@ impl Copies {
             model: 0,
             scale: 1.0,
             lean: [0.0; 2],
+            number: 0,
+            row_of: 0,
         };
-        let mut rest = Vec::with_capacity(rows);
+        let mut rest: Vec<CopyRest> = Vec::with_capacity(rows);
+        // the row of each copy
+        let mut numbers: Vec<u32> = Vec::new();
         for pieces in &world.pieces {
             let Some(copies) = &pieces.copies else {
                 rest.resize(rest.len() + pieces.rest.len(), none);
                 continue;
             };
+            let start = rest.len() as u32;
             rest.extend((0..pieces.rest.len()).map(|row| {
                 let model = copies.of[copies.variant.get(row).map_or(0, |n| *n as usize)];
                 let [x, y, _] = copies.lean.get(row).copied().unwrap_or_default();
@@ -117,8 +126,14 @@ impl Copies {
                     model: model as u32,
                     scale: copies.scale.get(row).copied().unwrap_or(1.0),
                     lean: [x, y],
+                    number: numbers.len() as u32 + row as u32,
+                    row_of: 0,
                 }
             }));
+            numbers.extend(start..rest.len() as u32);
+        }
+        for (entry, row) in rest.iter_mut().zip(&numbers) {
+            entry.row_of = *row;
         }
         let addresses: Vec<u64> = models.iter().map(Accel::address).collect();
         Ok(Some(Self {

@@ -19,6 +19,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Begins the names of the buffers in shaders.
 const PREFIX: &str = "piece_values_";
 
+/// The buffer with the row of each copy, counted among copies: the value of a body in a copy is that of the copy. It
+/// goes the way of the values, and no value can have its name, because names begin with a letter.
+pub const COPY_ROWS: &str = "piece_values__copy_rows";
+
 /// The name of the buffer behind `piece_heat(hit)`.
 pub fn buffer_name(name: &Name) -> String {
     format!("{PREFIX}{}", word(name))
@@ -127,6 +131,7 @@ pub struct Value {
 /// The buffers of a film. A row whose object lacks the value holds 0.
 pub struct Values {
     all: Vec<(Name, Kind, Buffer)>,
+    copy_rows: Option<Buffer>,
 }
 
 impl Values {
@@ -163,8 +168,13 @@ impl Values {
             let buffer = gpu.upload(&buffer_name(&name), &bytes).map_err(of_card)?;
             Ok((name, kind, buffer))
         });
+        let copies = world.groups.iter().filter(|group| group.copies);
+        let rows = copies.flat_map(|group| group.first..group.first + group.table.rows() as u32);
+        let rows = asked.contains(COPY_ROWS).then(|| rows.collect::<Vec<u32>>());
+        let rows = rows.map(|rows| gpu.upload(COPY_ROWS, &rows).map_err(of_card));
         Ok(Self {
             all: all.collect::<Result<_, Error>>()?,
+            copy_rows: rows.transpose()?,
         })
     }
 
@@ -177,6 +187,11 @@ impl Values {
             buffer: passes.buffer(buffer),
         })
         .collect()
+    }
+
+    /// [`COPY_ROWS`], if a look asks for it.
+    pub fn copy_rows(&self, passes: &mut Passes) -> Option<BufferId> {
+        self.copy_rows.as_ref().map(|buffer| passes.buffer(buffer))
     }
 
     /// What they take on the card.
