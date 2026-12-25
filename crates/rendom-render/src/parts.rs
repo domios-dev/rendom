@@ -82,13 +82,13 @@ pub struct Group {
     pub stored: Option<Arc<dyn Stored>>,
 }
 
-/// All pieces of the film. The records lie joined, objects in the order of the scene.
+/// All pieces of the film. The records lie joined, objects in the order of their names ([`Scene::by_name`]).
 pub struct World {
     /// `PieceRest` of every piece.
     pub rest: Buffer,
     /// Number of pieces.
     pub rows: u32,
-    /// The objects made of pieces.
+    /// The objects made of pieces, in the same order.
     pub groups: Vec<Group>,
 }
 
@@ -100,7 +100,7 @@ impl World {
     pub fn new(shaders: &Shaders, scene: &Scene) -> Result<Self, Error> {
         let mut joined: Vec<PieceRest> = Vec::new();
         let mut groups = Vec::new();
-        for object in &scene.objects {
+        for object in scene.by_name() {
             let Some((table, graph)) = object.pieces() else {
                 continue;
             };

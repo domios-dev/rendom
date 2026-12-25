@@ -28,8 +28,9 @@
 //!   so outlines and shadows show them. It fades in from one to two pixels of depth; farther away the box is all.
 //!   `Hit::normal` holds bevels and chips but not the finer relief: a look of stone adds that itself.
 //! - **Shapes.** A piece may be another convex body than a box ([`Shapes`]). The ray structures hold its box all the
-//!   same; only a ray that enters it asks for the planes of the body, its bevels and broken corners. A film without
-//!   shapes is compiled without a line of that.
+//!   same; only a ray that enters it asks for the planes of the body, its bevels and broken corners. Relief finer than a
+//!   pixel is not walked along but left to the look; it fades, so it does not jump when the camera comes near. A film
+//!   without shapes is compiled without a line of that.
 //! - **In and out.** `Hit::leaves` tells whether the ray came out of a solid. [`Now::trace_on`] goes on through a surface,
 //!   or back into the body from inside: a ray through a pane meets two borders, through two panes that touch four.
 //! - **The field** is marched until its sign changes, so a hit is a place where the surface was passed.

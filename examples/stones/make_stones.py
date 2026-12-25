@@ -1,8 +1,8 @@
 """A piece of a round wall with a pointed window, corbels above it and rows of slates: every stone of the mason close up.
 
-    py films/stones/make_stones.py            writes side, behind and far.scene.json and time.json beside this file
-    py films/stones/make_stones.py --boxes    and two of them with boxes in the same places
-    rendom table make --scene films/stones/side.scene.json      makes the stones of the window (once for each scene)
+    py examples/stones/make_stones.py            writes side, behind, far and nearer.scene.json and time.json beside this file
+    py examples/stones/make_stones.py --boxes    and two of them with boxes in the same places
+    rendom table make --scene examples/stones/side.scene.json      makes the stones of the window (once for each scene)
 
 All sizes in metres. The middle of the wall is at zero, the window looks to -Y.
 """
@@ -184,6 +184,26 @@ def make_slates():
     return slates
 
 
+def make_mortar(reason):
+    """What lies in the joints of the window: the same frame once more, behind the faces of its stones by the width of
+    their bevels, and with joints at other heights. Without it one looks through the open joints at the lit pane."""
+    w, back = WINDOW, 0.018
+    jamb, half = w["jamb"] - 2 * back, w["w"] / 2 - w["jamb"] + back
+    old_half = half - back
+    outer = 2 * old_half * w["point"] + w["jamb"]
+    spring = w["z"] + w["h"] - math.sqrt(outer ** 2 - (2 * old_half * w["point"] - old_half) ** 2)
+    radius = 2 * half * w["point"]
+    top = math.sqrt((radius + jamb) ** 2 - (radius - half) ** 2)
+    foot = w["z"] + 0.1
+    high = spring + top - foot
+    return {"name": "mortar", "look": "mortar", "hangs": "in the joints", **reason,
+            "size": [round(w["w"] - 2 * back, 4), round(w["d"] - 2 * back, 4), round(high, 4)],
+            "at": [0, round(-OUT + 0.18, 4), round(foot + high / 2, 4)],
+            "build": {"kind": "pieces", "table": {"made_by": {"builtin": "window_frame", "with": {
+                "jamb": round(jamb, 4), "point": w["point"], "course": 0.55, "splay": round(0.45 * w["jamb"] / jamb, 4),
+                "sill": 0, "joint": 0}}}}}
+
+
 def scene(name, light, camera):
     dice.seed(7)
     things = [("wall", make_wall(), 1), ("corbels", make_corbels(), 2), ("slates", make_slates(), 3)]
@@ -195,6 +215,7 @@ def scene(name, light, camera):
                     "at": [0, round(-OUT + 0.18, 4), round(w["z"] + w["h"] / 2, 4)],
                     "build": {"kind": "pieces", "table": {"made_by": {"builtin": "window_frame", "with": {
                         "jamb": w["jamb"], "point": w["point"], "course": 0.36, "splay": 0.45, "sill": 0.2, "joint": 0.005}}}}})
+    objects.append(make_mortar(reason))
     objects.append({"name": "pane", "look": "pane", "hangs": "in the frame", **reason, "size": [1.03, 0.04, 2.3], "at": [0, -OUT + 0.44, 2.72]})
     objects.append({"name": "inside", "look": "dark", **reason, "size": [5.4, 2.6, 6.0], "at": [0, -2.2, 3.0]})
     objects.append({"name": "attic", "look": "dark", **reason, "size": [4.4, 1.6, 2.6], "at": [0, -2.6, 7.3]})
@@ -209,12 +230,13 @@ def scene(name, light, camera):
             # edges as a worn wall has them: a good centimetre and a half, more than a pixel from here
             "stone": {"kind": "material.slate", "values": {"bevel": 0.017, "chip_depth": 0.036, "chip_share": 0.3}},
             "roof": {"kind": "material.slate", "values": {"bevel": 0.007, "chip_depth": 0.03, "chip_share": 0.4}},
+            "mortar": {"kind": "material.plain", "values": {"colour": [0.035, 0.04, 0.05], "roughness": 0.95}},
             "dark": {"kind": "material.plain", "values": {"colour": [0.006, 0.007, 0.009], "roughness": 0.9}},
             "ground": {"kind": "material.plain", "values": {"colour": [0.03, 0.035, 0.045], "roughness": 0.7}},
             "pane": {"kind": "material.pane", "values": {"glow": 2.2, "dark_share": 0, "warmth": 2600}},
             **light,
         },
-        "shots": [{"name": "main", "from": 0, "to": 1, "shutter": 0.5, "camera": camera}],
+        "shots": [{"name": "main", "from": 0, "to": camera[-1]["at"], "shutter": 0.5, "camera": camera}],
     }
 
 
@@ -234,12 +256,17 @@ CAMERA = [{"at": 0, "pos": [-3.4, -11.6, 2.6], "target": [-0.35, -5.0, 4.2], "vf
 FAR = [{"at": 0, "pos": [-14.0, -44.0, 3.0], "target": [-0.35, -5.0, 4.6], "vfov": 20},
        {"at": 1, "pos": [-12.8, -44.4, 3.2], "target": [-0.3, -5.0, 4.6], "vfov": 20}]
 
+# from 70 m to 14 m, by the same share of the way in every frame: facets of slate grow from half a pixel to three
+NEARER = [{"at": round(4 * i / 8, 3), "ease": "spline", "pos": [round(x, 3) for x in
+           (-0.33 * d, -5.0 - 0.94 * d, 3.6 - 0.02 * d)], "target": [-0.5, -5.0, round(4.4 - 0.2 * i / 8, 3)], "vfov": 20}
+          for i, d in ((i, 70 * (14 / 70) ** (i / 8)) for i in range(9))]
+
 
 def as_boxes(scene):
     """The same places and sizes without shapes, to compare time and memory. The window is left out: it has only shapes."""
-    scene["objects"] = [thing for thing in scene["objects"] if thing["name"] != "window"]
+    scene["objects"] = [thing for thing in scene["objects"] if thing["name"] not in ("window", "mortar")]
     for thing in scene["objects"]:
-        thing.get("into", ["window"]).remove("window")
+        thing["into"] = [n for n in thing.get("into", []) if n not in ("window", "mortar")]
     for thing in scene["objects"]:
         build = thing.get("build", {})
         build.pop("shapes", None)
@@ -248,10 +275,10 @@ def as_boxes(scene):
 
 
 if __name__ == "__main__":
-    for name, light, camera in (("side", SIDE, CAMERA), ("behind", BEHIND, CAMERA), ("far", SIDE, FAR)):
+    for name, light, camera in (("side", SIDE, CAMERA), ("behind", BEHIND, CAMERA), ("far", SIDE, FAR), ("nearer", SIDE, NEARER)):
         (HERE / f"{name}.scene.json").write_text(json.dumps(scene(name, light, camera)) + "\n", encoding="utf-8", newline="\n")
     if "--boxes" in sys.argv:
         for name, camera in (("side", CAMERA), ("far", FAR)):
             text = json.dumps(as_boxes(scene(name + "_boxes", SIDE, camera))) + "\n"
             (HERE / f"{name}_boxes.scene.json").write_text(text, encoding="utf-8", newline="\n")
-    (HERE / "time.json").write_text(json.dumps({"rate": [24, 1], "end": 48000, "strikes": {}}) + "\n", encoding="utf-8", newline="\n")
+    (HERE / "time.json").write_text(json.dumps({"rate": [24, 1], "end": 192000, "strikes": {}}) + "\n", encoding="utf-8", newline="\n")

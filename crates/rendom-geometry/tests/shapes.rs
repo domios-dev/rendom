@@ -689,6 +689,16 @@ fn bevels_and_chips_stay_inside() {
 /// of asking every stone alone, and a shadow falls where a ray meets one.
 #[test]
 fn a_heap_of_rough_stones_is_searched_whole() {
+    heap(1e-3);
+}
+
+/// The same from so far that facets are finer than a pixel and only broken edges are walked along.
+#[test]
+fn a_far_heap_of_rough_stones_is_searched_whole() {
+    heap(5e-3);
+}
+
+fn heap(pixel: f32) {
     let mut dice = Dice(30_000);
     let list: Vec<Shape> = (0..24).map(|_| dice.body()).collect();
     let places = (0..24).map(|_| dice.place([-0.7; 3], [0.7; 3])).collect();
@@ -704,7 +714,7 @@ fn a_heap_of_rough_stones_is_searched_whole() {
         })
         .collect();
     let slate = Some(Look::defaults().slate);
-    let (all, free) = card(vec![set.pieces(slate)]).ask(24, &set.resting(), 1e-3, &rays, 1);
+    let (all, free) = card(vec![set.pieces(slate)]).ask(24, &set.resting(), pixel, &rays, 1);
     let mut alone: Vec<(f32, u32, Vec3)> = vec![(f32::INFINITY, 0, [0.0; 3]); rays.len()];
     for row in 0..24 {
         let one = Set {
@@ -712,7 +722,7 @@ fn a_heap_of_rough_stones_is_searched_whole() {
             of: vec![1],
             list: vec![set.list[row].clone()],
         };
-        let (hits, _) = card(vec![one.pieces(slate)]).ask(1, &one.resting(), 1e-3, &rays, 1);
+        let (hits, _) = card(vec![one.pieces(slate)]).ask(1, &one.resting(), pixel, &rays, 1);
         for (best, hit) in alone.iter_mut().zip(&hits[0]) {
             if hit.distance >= 0.0 && hit.distance < best.0 {
                 *best = (hit.distance, hit.piece, hit.normal);
@@ -725,7 +735,7 @@ fn a_heap_of_rough_stones_is_searched_whole() {
             false => t.is_infinite(),
             // the step of a march is as fine as a tenth of a pixel
             true => {
-                (hit.distance - t).abs() < 1e-3
+                (hit.distance - t).abs() < pixel
                     && (hit.piece == *piece || (hit.distance - t).abs() < 1e-4)
             }
         };
@@ -745,6 +755,179 @@ fn a_heap_of_rough_stones_is_searched_whole() {
     println!("{met} met, {other} other than alone, {shadows} shadows other than the hits");
     // a shadow ray takes longer steps along a relief and may see a finest ledge differently
     assert!(met > 5_000 && shadows < 60, "{met} {shadows}");
+}
+
+/// While the camera goes away, the relief becomes shade. From one step to the next no hit may jump: each moves by much
+/// less than a pixel, and hardly any ray meets another stone.
+#[test]
+fn a_relief_fades_without_a_jump() {
+    let mut dice = Dice(40_000);
+    let list: Vec<Shape> = (0..36).map(|_| dice.body()).collect();
+    let places = (0..36)
+        .map(|i| [0.8 * (i % 6) as f32, 0.0, 0.8 * (i / 6) as f32])
+        .collect();
+    let turns = (0..36).map(|_| dice.turn()).collect();
+    let sizes = (0..36).map(|_| dice.place([0.6; 3], [0.9; 3])).collect();
+    let set = Set::new(3, places, turns, sizes, list);
+    let now = set.resting();
+    // one way for all, as seen from far
+    let rays: Vec<Ray> = (0..4_000)
+        .map(|_| {
+            let [x, _, z] = dice.place([-0.3; 3], [4.3; 3]);
+            Ray {
+                from: [x, -10.0, z],
+                farthest: 50.0,
+                way: [0.0, 1.0, 0.0],
+                travelled: 0.0,
+            }
+        })
+        .collect();
+    let slate = Stone {
+        bevel: 0.015,
+        ..Look::defaults().slate
+    };
+    let mut card = card(vec![set.pieces(Some(slate))]);
+    let mut before: Option<Vec<Hit>> = None;
+    let (mut worst, mut worst_other) = (0.0f32, 0);
+    for step in 0..80 {
+        // from 3 mm to 50 mm on the stone
+        let pixel = 0.003 * 1.036f32.powi(step);
+        let hits = card.ask(36, &now, pixel / 10.0, &rays, 1).0.remove(0);
+        if let Some(before) = &before {
+            let mut moved = Vec::new();
+            let mut other = 0;
+            for (a, b) in before.iter().zip(&hits) {
+                match (a.distance >= 0.0, b.distance >= 0.0) {
+                    (true, true) if a.piece == b.piece => {
+                        // across the surface: along a grazing ray the same way looks much longer
+                        moved.push(
+                            (a.distance - b.distance).abs()
+                                * a.normal[1].abs().min(b.normal[1].abs())
+                                / pixel,
+                        )
+                    }
+                    (false, false) => {}
+                    _ => other += 1,
+                }
+            }
+            moved.sort_by(f32::total_cmp);
+            // the last hundredth lies along edges, where a ray slips from one side to the other
+            worst = worst.max(moved[moved.len() * 99 / 100]);
+            worst_other = worst_other.max(other);
+        }
+        before = Some(hits);
+    }
+    println!(
+        "in one step at most {worst:.3} pixels across the surface, {worst_other} of 4000 rays met something else"
+    );
+    assert!(worst < 0.15 && worst_other < 40, "{worst} {worst_other}");
+}
+
+/// A block of slate cut into parts that lie where they were: rays meet what they meet on the whole block. Near, where its
+/// relief fades, and far away. Without the word `cut` each part would be set in there, too, and show a groove.
+#[test]
+fn cut_faces_show_no_seam() {
+    let faces = [
+        [1.0, 0.0, 0.0, 0.6],
+        [-1.0, 0.0, 0.0, 0.6],
+        [0.0, 1.0, 0.0, 0.25],
+        [0.0, -1.0, 0.0, 0.25],
+        [0.0, 0.0, 1.0, 0.3],
+        [0.0, 0.0, -1.0, 0.3],
+    ];
+    let planes = [
+        [0.9, 0.3, 0.2, 0.05],
+        [-0.5, 0.1, 0.8, 0.02],
+        [0.2, -0.9, 0.3, 0.03],
+    ];
+    let parts = |told: bool| -> Vec<Shape> {
+        let part = |sides: usize| {
+            let mut shape = Shape::from_faces(faces).with_edges(0.0, 0.0, 0.0);
+            for (i, plane) in planes.iter().enumerate() {
+                let side = if sides >> i & 1 == 1 { -1.0 } else { 1.0 };
+                shape.faces.push(plane.map(|x| x * side));
+            }
+            shape.cut = if told { vec![6, 7, 8] } else { vec![] };
+            shape
+        };
+        (0..8)
+            .map(part)
+            .filter(|shape| shape.body().is_ok())
+            .collect()
+    };
+    // all parts hold the pattern where the block holds it, and have its seed
+    let set = |list: Vec<Shape>| {
+        let count = list.len();
+        let middles: Vec<Vec3> = list.iter().map(Shape::middle).collect();
+        let anchors = middles
+            .iter()
+            .map(|m| [-m[0], -m[1], -0.3 - m[2]])
+            .collect();
+        let table = Table::default()
+            .with("id", Column::U32((1..=count as u32).collect()))
+            .with("seed", Column::U32(vec![77; count]))
+            .with("rest_place", Column::Vec3(middles))
+            .with("anchor_place", Column::Vec3(anchors))
+            .with("pattern_offset", Column::Vec3(vec![[3.0, 5.0, 7.0]; count]))
+            .with(
+                "full_size",
+                Column::Vec3(list.iter().map(Shape::size).collect()),
+            );
+        Set {
+            rest: table.pieces(ObjectId(2)).unwrap(),
+            of: (1..=count as u32).collect(),
+            list,
+        }
+    };
+    let mut dice = Dice(50_000);
+    let rays: Vec<Ray> = (0..20_000)
+        .map(|_| {
+            let from = rendom_core::math::scale(dice.way(), 3.0);
+            toward(from, dice.place([-0.6, -0.25, -0.3], [0.6, 0.25, 0.3]))
+        })
+        .collect();
+    let slate = Some(Look::defaults().slate);
+    for pixel in [3e-4, 3e-3, 6e-3, 3e-2] {
+        let ask = |set: Set| {
+            let now = set.resting();
+            let (mut hits, free) =
+                card(vec![set.pieces(slate)]).ask(now.len(), &now, pixel / 3.0, &rays, 1);
+            (hits.remove(0), free)
+        };
+        let whole = ask(set(vec![
+            Shape::from_faces(faces).with_edges(0.0, 0.0, 0.0),
+        ]));
+        let compare = |told: bool| {
+            let (hits, free) = ask(set(parts(told)));
+            let (mut met, mut elsewhere, mut turned) = (0, 0, 0);
+            for (a, b) in whole.0.iter().zip(&hits) {
+                match (a.distance >= 0.0, b.distance >= 0.0) {
+                    (true, true) => {
+                        met += 1;
+                        let far = rendom_core::math::sub(a.place, b.place);
+                        let off = rendom_core::math::dot(far, a.normal).abs();
+                        elsewhere += usize::from(off > 0.3 * pixel);
+                        turned += usize::from(rendom_core::math::dot(a.normal, b.normal) < 0.98);
+                    }
+                    (false, false) => {}
+                    _ => elsewhere += 1,
+                }
+            }
+            let shadows = whole.1.iter().zip(&free).filter(|(a, b)| a != b).count();
+            println!(
+                "pixel {pixel}, cuts told {told}: {met} met, {elsewhere} elsewhere, {turned} other normals, {shadows} other shadows"
+            );
+            (met, elsewhere, turned, shadows)
+        };
+        let (met, elsewhere, turned, shadows) = compare(true);
+        let without = compare(false);
+        assert!(met > 15_000, "{met}");
+        assert!(
+            elsewhere < 20 && turned < 40 && shadows < 20,
+            "{elsewhere} {turned} {shadows}"
+        );
+        assert!(without.1 + without.2 > 5 * (elsewhere + turned));
+    }
 }
 
 #[test]

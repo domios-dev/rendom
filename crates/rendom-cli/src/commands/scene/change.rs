@@ -889,6 +889,9 @@ pub fn rename(words: &Words) -> Answer {
     let found = check.found.into_inner();
     let result = result.map_err(|error| refused(error, &store, words, Some(found_of(&found))))?;
     let mut more = Map::new();
+    let note = "objects are drawn in the order of their names, so the new name may change by a hair which of two touching \
+                faces is seen, and the noise of lamps";
+    more.insert("picture".into(), json!(note));
     for (key, value) in [
         ("seed_written", json!(result.written_seed)),
         ("seed_lost", json!(result.seed_lost)),

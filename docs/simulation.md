@@ -39,7 +39,7 @@ What we added (`crates/rendom-sim/src/solver.rs`):
 | Stone in stone: median, 99 of 100, most | 0.2, 3.1, 12 mm | 0.3, 6.7, 39 mm |
 | Moving more than 1 mm in the last second | 4 | 309 |
 
-The film `films/pile` (10,000 stones of a tower, 32 m high, burst apart): all rests after 14 s of film, calculated in 14.5 s, 246 MB.
+The film `examples/pile` (10,000 stones of a tower, 32 m high, burst apart): all rests after 14 s of film, calculated in 14.5 s, 246 MB.
 
 **Tolerance.** A resting stone moves less than 10 mm in the last second before the end and not at all after it. A corner may stand 2 cm in the ground where the ground has a sharp fold, because the grid rounds it (its cells are half the edge of a middling stone).
 

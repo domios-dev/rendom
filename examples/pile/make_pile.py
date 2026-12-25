@@ -1,8 +1,8 @@
 """A round tower of 10,000 stones: a script builds it, then it breaks and falls onto a stony hill.
 
-    py films/pile/make_pile.py [stones]                     writes pile.scene.json, time.json and tables/ beside this file
-    rendom bake --scene films/pile/pile.scene.json          calculates the fall once
-    rendom render final --scene films/pile/pile.scene.json --out out/pile
+    py examples/pile/make_pile.py [stones]                     writes pile.scene.json, time.json and tables/ beside this file
+    rendom bake --scene examples/pile/pile.scene.json          calculates the fall once
+    rendom render final --scene examples/pile/pile.scene.json --out out/pile
 
 All sizes in metres. The tower stands at zero; the hill is hill.slang.
 """
