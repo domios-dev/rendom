@@ -6,6 +6,8 @@ RWStructuredBuffer<Path> paths;
 RWStructuredBuffer<float3> light;
 RWStructuredBuffer<float> share;
 RWStructuredBuffer<float4> veil;
+RWStructuredBuffer<float3> bounced;
+RWStructuredBuffer<float4> dull;
 
 // A place around the middle of the pixel, near ones more often: soft edges, and no steps on bright ones.
 float tent(float u) { return u < 0.5 ? sqrt(2.0 * u) - 1.0 : 1.0 - sqrt(2.0 - 2.0 * u); }
@@ -27,5 +29,6 @@ void main(uint3 id : SV_DispatchThreadID)
     paths[at] = { float3(1.0), 0.0, float3(1.0), 0.0 };
     light[at] = float3(0.0);
     share[at] = 0.0;
+    if (frame.softens != 0) { bounced[at] = float3(0.0); dull[at] = float4(0.0); }
     veil[at] = float4(0.0, 0.0, 0.0, 1.0);
 }

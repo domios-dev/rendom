@@ -29,4 +29,5 @@ pub use shape::Shape;
 pub use time::{FilmTime, FrameRate, Strikes, TICKS_PER_SECOND, Tick, When};
 
 /// The folder with the shared Slang declarations, for the search path of the shader compiler.
-pub const SLANG_FOLDER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/slang");
+/// `rendom_shader` knows this name; the files lie in the program.
+pub const SLANG_FOLDER: &str = "<rendom>/core";

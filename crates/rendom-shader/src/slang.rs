@@ -1,6 +1,6 @@
 //! The Slang library in this process. It is opened at the first real compile, so a process that finds everything in
 //! the cache never pays for it.
-use crate::{Error, Result, tools_dir};
+use crate::{Error, Result, slang_library, tools_dir};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
@@ -44,9 +44,9 @@ fn is_release(version: &str) -> bool {
 }
 
 fn open(tools: &Path) -> Result<Session> {
-    let dll = tools.join(RELEASE).join("bin").join("slang-compiler.dll");
+    let dll = slang_library(tools);
     let next = format!(
-        "Unpack {RELEASE} into {}, or set RENDOM_TOOLS to the folder that holds {RELEASE}.",
+        "Put the folder {RELEASE} beside the program, or set RENDOM_TOOLS to the folder that holds {RELEASE} ({} does not).",
         tools.display()
     );
     if !dll.is_file() {

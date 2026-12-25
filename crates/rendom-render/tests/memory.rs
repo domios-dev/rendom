@@ -12,8 +12,8 @@ fn slang(name: &str, change: impl Fn(String) -> String) -> (Vec<Field>, u32) {
     );
     let mut source = ShaderSource::text("memory.slang", text);
     for file in ["piece.slang", "hit.slang"] {
-        let path = format!("{}/{file}", rendom_core::SLANG_FOLDER);
-        source = source.with_file(file, change(std::fs::read_to_string(path).unwrap()));
+        let text = rendom_shader::read_file(format!("{}/{file}", rendom_core::SLANG_FOLDER)).unwrap();
+        source = source.with_file(file, change(String::from_utf8(text.to_vec()).unwrap()));
     }
     let compiler = Compiler::new().include_dir(rendom_core::SLANG_FOLDER);
     let layout = compiler.compile(&source).unwrap().layout;

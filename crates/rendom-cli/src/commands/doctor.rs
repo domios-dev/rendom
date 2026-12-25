@@ -1,11 +1,13 @@
-//! `rendom doctor`: checks graphics card, driver, ffmpeg/ffprobe, free disk space,
+//! `rendom doctor`: names the version of the engine, checks graphics card, driver, ffmpeg/ffprobe, free disk space,
 //! shader cache and Slang tools, and other users of the graphics card.
 
 use crate::commands::{shown, usage_error};
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use rendom_core::{Envelope, Error, Failure};
 use rendom_gpu::{Device, DeviceOptions};
-use rendom_shader::{default_cache_dir, tools_dir};
+use rendom_shader::{
+    Engine, SWITCH, default_cache_dir, engine_files, slang_library, tools_dir,
+};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
@@ -48,7 +50,7 @@ const DOCTOR_ERRORS: &[ErrorDoc] = &[
     ErrorDoc {
         code: "doctor.failed",
         failure: Failure::Refused,
-        when: "One or more required checks failed (card/driver, ffmpeg/ffprobe, free space, or Slang tools).",
+        when: "One or more required checks failed (card/driver, ffmpeg/ffprobe, free space, Slang tools, or RENDOM_SHADERS names no working tree).",
     },
 ];
 
@@ -61,7 +63,7 @@ pub const COMMANDS: &[Command] = &[Command {
     example: Example {
         command: "rendom doctor",
         needs_gpu: true,
-        expect: "JSON envelope with ok=true and structured check results for card, driver, ffmpeg, free_space, shader_cache, and other_gpu_users.",
+        expect: "JSON envelope with ok=true and the version of the engine (which program drew a frame), and structured check results for card, driver, ffmpeg, free_space, engine_shaders (out of the program, or out of the working tree that RENDOM_SHADERS names), shader_cache (with the shader compiler in use), and other_gpu_users.",
     },
     errors: DOCTOR_ERRORS,
     next: "Render a frame with rendom frame or a sequence with rendom render.",
@@ -240,13 +242,14 @@ fn execute(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
     let (spv_files, json_files, cache_bytes) = scan_dir_stats(&cache_dir);
     let pipelines_dir = cache_dir.join("pipelines");
     let (pipeline_files, _, pipeline_bytes) = scan_dir_stats(&pipelines_dir);
-    let tools_present = tools.is_dir();
+    let compiler = slang_library(&tools);
+    let tools_present = compiler.is_file();
     if !tools_present {
         problems.push(Error::new(
             Failure::Refused,
             "doctor.failed",
-            format!("RENDOM tools directory {} does not exist", shown(&tools)),
-            "Set RENDOM_TOOLS to the folder containing the Slang release and Vulkan SDK.",
+            format!("the shader compiler {} is not there", shown(&compiler)),
+            "Put the folder of the Slang release beside rendom.exe, or set RENDOM_TOOLS to the folder that holds it.",
         ));
     }
     let cache_section = json!({
@@ -260,7 +263,33 @@ fn execute(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
         "pipeline_cache_bytes": pipeline_bytes,
         "tools_dir": shown(&tools),
         "tools_present": tools_present,
+        "compiler": shown(&compiler),
     });
+
+    // Where the engine's own shaders come from.
+    let shaders_section = match Engine::now() {
+        Ok(Engine::Program) => json!({
+            "ok": true,
+            "source": "program",
+            "files": engine_files(),
+            "switch": SWITCH,
+        }),
+        Ok(Engine::Tree(tree)) => json!({
+            "ok": true,
+            "source": "working tree",
+            "tree": shown(&tree),
+            "switch": SWITCH,
+        }),
+        Err(err) => {
+            problems.push(Error::new(
+                Failure::Refused,
+                "doctor.failed",
+                err.message.clone(),
+                err.next_step,
+            ));
+            json!({"ok": false, "message": err.message, "switch": SWITCH})
+        }
+    };
 
     // 5. Other users of the graphics card via nvidia-smi (informational; never fails doctor).
     let other_users_section = query_nvidia_smi();
@@ -288,9 +317,11 @@ fn execute(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
 
     let data = json!({
         "ok": true,
+        "engine": rendom_render::ENGINE,
         "card": gpu_section,
         "ffmpeg": ffmpeg_section,
         "free_space": space_section,
+        "engine_shaders": shaders_section,
         "shader_cache": cache_section,
         "other_gpu_users": other_users_section,
     });

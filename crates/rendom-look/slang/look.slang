@@ -50,6 +50,7 @@ struct LookFrame
     uint covers;                          // 1: the buffer `bare` tells where such a thing stands before what is kept
     uint tile_x;                          // tiles of the plan of samples, see slots.slang; 0: each place is its own pixel
     uint tile_y;
+    uint softens;                         // 1: the light that soften.slang may smooth is also summed by itself
 };
 ConstantBuffer<LookFrame> frame;
 

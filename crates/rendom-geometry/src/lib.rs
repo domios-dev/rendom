@@ -52,4 +52,5 @@ pub use stone::stone_of;
 pub use world::{Field, MOST_PIECES, Pieces, Plane, Seen, Shapes, World};
 
 /// The folder with this crate's shaders; `start.slang` is for others, too.
-pub const SLANG_FOLDER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/slang");
+/// `rendom_shader` knows this name; the files lie in the program.
+pub const SLANG_FOLDER: &str = "<rendom>/geometry";

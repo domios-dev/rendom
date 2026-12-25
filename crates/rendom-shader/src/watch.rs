@@ -16,8 +16,8 @@ pub struct Watched {
 fn stamps(seen: &Seen) -> Vec<Option<(SystemTime, u64)>> {
     seen.iter()
         .map(|(p, _)| {
-            std::fs::metadata(p)
-                .ok()
+            crate::engine::on_disk(p)
+                .and_then(|p| std::fs::metadata(p).ok())
                 .and_then(|m| Some((m.modified().ok()?, m.len())))
         })
         .collect()
