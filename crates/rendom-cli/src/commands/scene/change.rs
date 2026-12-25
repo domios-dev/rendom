@@ -20,7 +20,14 @@ use std::path::{Path, PathBuf};
 type Answer = Result<(Value, Vec<String>), Error>;
 
 /// So often a change that was made from the present scene is made anew if somebody was quicker.
-const TRIES: usize = 8;
+pub const TRIES: usize = 40;
+
+/// Waits a moment, longer with each attempt and not the same for two programs, so that a slow writer gets its turn too.
+pub fn let_others_pass(attempt: usize) {
+    let most = 10 * attempt.min(10) as u32;
+    let own = std::process::id().wrapping_mul(2_654_435_761).wrapping_add(attempt as u32 * 7_919) % most;
+    std::thread::sleep(std::time::Duration::from_millis(u64::from(own) + 1));
+}
 
 /// Longer commands are cut in the log and told apart by their digest.
 const LONGEST_COMMAND: usize = 160;
@@ -342,6 +349,7 @@ pub(super) fn perform(
             Err(error) => {
                 let quicker = error.code == "scene.rev_conflict" && options.expect_rev.is_none();
                 if quicker && attempt < TRIES {
+                    let_others_pass(attempt);
                     continue;
                 }
                 let found = check.found.into_inner();
@@ -1097,6 +1105,7 @@ pub fn apply(words: &Words) -> Answer {
             Err(error) => {
                 let quicker = error.code == "scene.rev_conflict" && options.expect_rev.is_none();
                 if quicker && attempt < TRIES {
+                    let_others_pass(attempt);
                     continue;
                 }
                 // The same again line by line, only to learn the line.

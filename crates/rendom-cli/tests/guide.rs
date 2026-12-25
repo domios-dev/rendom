@@ -304,6 +304,7 @@ fn overview_fits_one_screen_and_names_capabilities_steps_and_topics() {
             "lights",
             "sky",
             "fog",
+            "dust",
             "finish",
             "pictures",
             "shaders",
@@ -327,7 +328,7 @@ fn overview_fits_one_screen_and_names_capabilities_steps_and_topics() {
         assert_eq!(env["command"], "guide");
         assert_eq!(env["data"]["topic"], "overview");
         assert!(env["data"]["commands"].as_array().is_some_and(|a| !a.is_empty()));
-        assert_eq!(env["data"]["topics"].as_array().unwrap().len(), 23);
+        assert_eq!(env["data"]["topics"].as_array().unwrap().len(), 24);
     }
 }
 
@@ -2124,7 +2125,7 @@ fn collect_discoverable_corpus() -> String {
         corpus.push_str(&out.stdout);
         corpus.push('\n');
     }
-    for builder in ["wall", "round_wall", "scatter"] {
+    for builder in ["wall", "round_wall", "scatter", "dust"] {
         let out = run_rendom(&["guide", "list", "tables", builder], None);
         assert_eq!(out.code, 0);
         corpus.push_str(&out.stdout);
@@ -2285,6 +2286,103 @@ fn render_error_card(cmd: &str, exit_code: i32, envelope: &Value) -> Image {
     canvas.into_image().unwrap()
 }
 
+/// Renders a clean dark-slate timeline strip card from `rendom clock show`'s real JSON envelope.
+fn render_clock_card(envelope: &Value) -> Image {
+    let mut canvas = Canvas::new(540, 290, [18, 22, 30]).unwrap();
+    canvas.fill_rect(0, 0, 540, 44, [26, 33, 46]);
+    draw_text(&mut canvas, 16, 14, "CLOCK.JSON TIMELINE & STRIKES", 16.0, [235, 240, 248], true);
+
+    let end_sec = envelope["data"]["end"]["seconds"].as_f64().unwrap_or(2.0).max(0.001);
+    let end_frames = envelope["data"]["end"]["frames"].as_u64().unwrap_or(48);
+    draw_text_pill(
+        &mut canvas,
+        368,
+        11,
+        &format!("{end_sec:.1}s | {end_frames}f | 24fps"),
+        12.0,
+        [20, 26, 36],
+        [135, 200, 235],
+        None,
+        8,
+        4,
+        true,
+    );
+
+    // Timeline bar from x=36 to x=504 (width 468).
+    let bar_x = 36i32;
+    let bar_w = 468i32;
+    let bar_y = 116i32;
+    canvas.fill_rect(bar_x, bar_y, bar_w, 8, [48, 60, 82]);
+    canvas.stroke_rect_inside(bar_x, bar_y, bar_w, 8, 1, [82, 98, 126]);
+
+    // Half-second ticks along the ruler.
+    let steps = 4usize;
+    for i in 0..=steps {
+        let frac = (i as f64) / (steps as f64);
+        let tx = bar_x + ((bar_w as f64) * frac).round() as i32;
+        canvas.fill_rect(tx, bar_y + 8, 2, 10, [110, 128, 158]);
+        let sec = end_sec * frac;
+        let frame = ((end_frames as f64) * frac).round() as u64;
+        let lbl = format!("{sec:.1}s");
+        let flbl = format!("f{frame}");
+        draw_text(&mut canvas, (tx - 14).max(14), bar_y + 22, &lbl, 11.0, [185, 198, 218], false);
+        draw_text(&mut canvas, (tx - 10).max(14), bar_y + 36, &flbl, 10.0, [130, 146, 172], false);
+    }
+
+    // Strike pins directly from `envelope["data"]["strikes"]`.
+    let strikes = envelope["data"]["strikes"].as_array().cloned().unwrap_or_default();
+    for (idx, s) in strikes.iter().enumerate() {
+        let name = s["name"].as_str().unwrap_or("strike");
+        let sec = s["seconds"].as_f64().unwrap_or(0.0);
+        let frac = (sec / end_sec).clamp(0.0, 1.0);
+        let sx = bar_x + ((bar_w as f64) * frac).round() as i32;
+        // Vertical gold pin down onto the bar.
+        canvas.fill_rect(sx - 1, 78, 3, 46, [242, 186, 78]);
+        let badge = format!("{name} ({sec:.1}s)");
+        let bx = (sx - 46).clamp(16, 410);
+        let by = if idx % 2 == 0 { 56 } else { 56 };
+        draw_text_pill(
+            &mut canvas,
+            bx,
+            by,
+            &badge,
+            12.0,
+            [18, 22, 28],
+            [242, 186, 78],
+            None,
+            7,
+            4,
+            true,
+        );
+    }
+
+    // Summary box showing exact values from `rendom clock show`.
+    canvas.fill_rect(16, 176, 508, 98, [12, 16, 22]);
+    canvas.stroke_rect_inside(16, 176, 508, 98, 1, [60, 74, 96]);
+    draw_text(&mut canvas, 26, 186, "$ rendom clock show", 12.0, [135, 180, 230], true);
+    let mut y = 206;
+    for s in &strikes {
+        let name = s["name"].as_str().unwrap_or("");
+        let sec = s["seconds"].as_f64().unwrap_or(0.0);
+        let frame = s["frame"].as_u64().unwrap_or((sec * 24.0).round() as u64);
+        let tick = s["tick"].as_u64().unwrap_or((sec * 48000.0).round() as u64);
+        let bound = s["bound"].as_bool().unwrap_or(false);
+        let line = format!("{name:<12}  {sec:.3} s   frame {frame:<3}   tick {tick:<6}   bound={bound}");
+        draw_text(&mut canvas, 26, y, &line, 12.0, [215, 226, 242], false);
+        y += 18;
+    }
+    draw_text(
+        &mut canvas,
+        26,
+        252,
+        "Fixed strike: lamp.off at lamp.on+1 stays at 1.500 s even if lamp.on moves.",
+        11.0,
+        [155, 172, 195],
+        false,
+    );
+    canvas.into_image().unwrap()
+}
+
 /// Generates `docs/guide/pictures/<topic>.png` directly from each page's `## Example` section
 /// and writes `docs/guide/pictures/manifest.json`.
 ///
@@ -2324,6 +2422,7 @@ fn make_guide_pictures() {
         let temp = tempfile::tempdir().unwrap();
         let mut ran_sh = false;
         let mut failed_card: Option<Image> = None;
+        let mut last_stdout: Option<String> = None;
         for block in &blocks {
             if block.tag == "json scene" {
                 std::fs::write(temp.path().join("scene.json"), &block.body).unwrap();
@@ -2354,6 +2453,7 @@ fn make_guide_pictures() {
                         "{topic}: example command `{line}` failed:\nstdout: {}\nstderr: {}",
                         out.stdout, out.stderr
                     );
+                    last_stdout = Some(out.stdout);
                 }
             } else if let Some(code_str) = block.tag.strip_prefix("sh fail=") {
                 let expected_code: i32 = code_str.parse().unwrap();
@@ -2374,6 +2474,9 @@ fn make_guide_pictures() {
 
         let img = if let Some(card) = failed_card {
             card
+        } else if topic == "clock" {
+            let env: Value = serde_json::from_str(last_stdout.as_deref().unwrap().trim()).unwrap();
+            render_clock_card(&env)
         } else {
             let png_path = match find_generated_png(temp.path()) {
                 Some(p) => p,
@@ -2708,7 +2811,7 @@ impl LiveDefaults {
         }
 
         // 4. Built-in table builders from `rendom guide list tables <name> --json`.
-        for builder in ["wall", "round_wall", "scatter"] {
+        for builder in ["wall", "round_wall", "scatter", "dust"] {
             let out = run_rendom(&["guide", "list", "tables", builder, "--json"], None);
             assert_eq!(out.code, 0, "guide list tables {builder} failed");
             let env = parse_envelope(&out);
@@ -2903,9 +3006,10 @@ fn topic_default_scopes(topic: &str) -> &'static [&'static str] {
         "lights" => &["key", "rim", "spot", "small"],
         "sky" => &["sky", "moon"],
         "fog" => &["fog"],
+        "dust" => &["dust", "drift"],
         "finish" => &["finish"],
         "pictures" => &["wash", "plates", "pencil", "black_plate"],
-        "tables" => &["wall", "round_wall", "scatter"],
+        "tables" => &["wall", "round_wall", "scatter", "dust"],
         "motions" => &["arrival", "fall", "hang", "strike", "swap", "grow", "noise"],
         _ => &["scene", "cli"],
     }

@@ -21,18 +21,18 @@ rendom clock show
 
 ## Five values
 
-- `clock set end N` / `NAME --at T`: writes `clock.json` (supersedes `time.json`), sets length in seconds (24 fps), or places a strike.
-- `clock import LINES TAKES`: loads `[[start_s, id, text]]` with `<id>_t1.wav` and `<id>_t1.json` (`characters`, `character_start_times_seconds`, `character_end_times_seconds`).
+- `clock set end N` / `NAME --at T`: writes `clock.json` (24 fps) or places a fixed strike (`--at lamp.on+1` is not tied).
+- `clock import LINES TAKES`: loads `[[start_s, id, text]]` with `<id>_t1.wav` and `<id>_t1.json` letter timings.
 - `clock set NAME --on "id:words"`: binds a strike to spoken words (`--edge` default `start`, `--add` default `0`, `--nth N`).
-- `clock retake ID TAKE`: swaps a voice take, reporting `bound_strikes`, `fixed_strike_notices`, `frames_out_of_date`, `scene_faults` (`--ripple` on `clock.overrun`).
+- `clock retake ID TAKE`: swaps a voice take and moves bound strikes (`--ripple` shifts later lines on `clock.overrun`).
 - `clock set mix FILE` & `clock export srt`: pins final audio (`clock.changed_file` if altered) and exports subtitles.
 
-What is there already: `rendom clock show`. All flags: `rendom help clock` and `rendom guide time`.
+What is there already: `rendom clock show`. Names after a dot must start with a letter (`bell.first`, not `bell.1`). All flags: `rendom help clock` and `rendom guide time`.
 
 ## Picture
 
-Run `rendom guide clock --picture` to write `clock.png` from the example above (a strike sheet marking `lamp.on` and `lamp.off`).
+Run `rendom guide clock --picture` to write `clock.png` from the example above (timeline strip of the 2-second clock with `lamp.on` at `0.5 s` and `lamp.off` at `1.5 s`).
 
 ## Usual mistake
 
-- Editing `time.json` after `clock.json` exists: `clock.json` always wins; change timing only with `rendom clock set` or `rendom clock retake`.
+- Editing `time.json` after `clock.json` exists (`clock.json` always wins), or starting a strike segment after a dot with a digit (`bell.1` fails; use `bell.first`).

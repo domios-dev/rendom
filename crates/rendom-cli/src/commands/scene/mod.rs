@@ -2,11 +2,11 @@
 
 mod change;
 mod hook;
-mod motion;
+pub(crate) mod motion;
 mod read;
 mod together;
 
-pub use change::{checked, keys_and_values, logged, made_already, refused, told_already};
+pub use change::{TRIES, let_others_pass, checked, keys_and_values, logged, made_already, refused, told_already};
 pub use read::short;
 
 use crate::commands::probe::{SCENE, TIME};
@@ -1415,7 +1415,7 @@ pub const COMMANDS: &[Command] = &[
                 name: "<operator>",
                 value: "",
                 required: true,
-                unit: "arrival, hang, strike, stop, fall, swap, grow or noise",
+                unit: "arrival, hang, strike, stop, fall, swap, grow, noise or drift",
                 default: "none (required)",
                 about: "Which motion operator from `rendom guide list operators`.",
             },
@@ -1423,9 +1423,9 @@ pub const COMMANDS: &[Command] = &[
                 name: "[key=value...]",
                 value: "",
                 required: false,
-                unit: "land=beat flight=0.8 from=[6,-4,12] spin=[1,0.5,-1] spread=1",
-                default: "operator defaults",
-                about: "Operator knobs and start values; `from` is metres [right, away from the camera, up] from rest.",
+                unit: "land=beat flight=0.8 from=[6,-4,12] spin=[1,0.5,-1] lift=1 spread=1",
+                default: "operator defaults; multi-stone arrival auto-starts outside the picture if `from` is omitted",
+                about: "Operator knobs and motion overlays (`from`, `spin`, `lift`, `spread`, `offset`, `speed`, `tumble`, `to`, `turn`, `pairs`); `from` is metres [right, away from the camera, up] from rest. On a new built-in wall, `rendom table make --builtin ... --land T` uses this same arrival motion.",
             },
             Arg {
                 name: "--name",

@@ -6,7 +6,6 @@ Shape exposure, contrast, glow bloom, film grain, and calm sampling for the whol
 
 ```sh gpu
 rendom scene new --name finish_demo --by anna
-rendom clock set end 2 --by anna
 rendom scene add keep class=tower size=[10,10,20] on=ground --by anna
 rendom scene set looks.fin.preset film_finish looks.fin.values.contrast 1.6 looks.fin.values.grain 0.04 --by anna
 rendom frame --scene scene.json --at 0f

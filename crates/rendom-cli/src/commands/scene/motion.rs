@@ -7,16 +7,15 @@ use crate::commands::words::{Words, tidy};
 use crate::commands::moment;
 use crate::load::Laid;
 use crate::table::edit_distance;
-use rendom_core::math::{Turn, Vec3, add as vec3_add, turn_around};
+use rendom_core::math::{Turn, turn_around};
 use rendom_core::{
     Column, Error, Failure, FilmTime, FrameRate, Knob, Name, Range, Setting, Strikes, Table, Tick,
     TICKS_PER_SECOND,
 };
 use rendom_layout::{ScreenBox, nearest_names, project_boxes_camera};
 use rendom_motion::evaluate::{engine_operators, pieces_at, points_at};
-use rendom_motion::motions::with_swaps;
 use rendom_motion::operator::{Operator, ParameterKind};
-use rendom_scene::{Build, Object, TableFile, TableMaker, WorldBox, state_at};
+use rendom_scene::{Object, WorldBox, state_at};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -386,20 +385,6 @@ struct ParsedArgs {
     to: Option<[f32; 3]>,
     turn: Option<f32>,
     pairs: Option<Vec<[u32; 2]>>,
-}
-
-impl ParsedArgs {
-    fn has_column_overrides(&self) -> bool {
-        self.from.is_some()
-            || self.spin.is_some()
-            || self.lift.is_some()
-            || self.offset.is_some()
-            || self.speed.is_some()
-            || self.tumble.is_some()
-            || self.to.is_some()
-            || self.turn.is_some()
-            || self.pairs.is_some()
-    }
 }
 
 fn parse_one_kv(
@@ -859,335 +844,24 @@ fn apply_add_to_part_or_repeat(
     ops_arr.push(node);
 }
 
-/// Which table columns an operator reads beyond built-in static columns.
-fn required_table_columns(op_name: &str) -> &'static [&'static str] {
-    match op_name {
-        "arrival" => &["start_place", "spin", "lift", "arrive"],
-        "hang" => &["hang_offset"],
-        "fall" => &["fall_after", "fall_speed", "tumble"],
-        "swap" => &["swap_place", "swap_turn"],
-        "grow" => &["arrive"],
-        "drift" => &["air_place"],
-        _ => &[],
-    }
-}
-
-/// Loads the `Table` for a `pieces`/`points` object in `scene`, regardless of whether it is inline,
-/// external `.rtab`/`.json`, or `made_by`.
-fn load_object_table(
-    scene_path: &Path,
-    scene: &Value,
-    obj_name: &str,
-) -> Result<(Table, Option<TableMaker>, bool), Error> {
-    let idx = find_object_index(scene, obj_name).expect("verified object");
-    let table_val = &scene["objects"][idx]["build"]["table"];
-    let folder = scene_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-
-    if let Some(rel) = table_val.get("file").and_then(Value::as_str) {
-        let tf = TableFile::read_file(folder.join(rel))?;
-        return Ok((tf.columns, Some(tf.maker), false));
-    }
-    if table_val.get("made_by").is_some() {
-        let mut expanded = scene.clone();
-        crate::load::unfold_presets(&mut expanded)?;
-        let unfolded = rendom_parts::unfold_value(&expanded)?.in_folder(folder);
-        let layout = unfolded.layout()?;
-        if let Some(lo) = layout.objects.iter().find(|o| o.name.as_str() == obj_name)
-            && let Build::Pieces { table, .. } | Build::Points { table, .. } = &lo.build
-        {
-            return Ok((table.clone(), None, false));
-        }
-    }
-    let table: Table = serde_json::from_value(table_val.clone()).map_err(|e| {
-        Error::new(
-            Failure::Refused,
-            "scene.invalid_value",
-            format!("{obj_name}: cannot read inline table: {e}"),
-            "check build.table",
-        )
-    })?;
-    Ok((table, None, true))
-}
-
-/// Applies motion columns onto a `Table` of pieces/points, keeping rows sorted by `arrive` when
-/// `arrive` is written.
-fn update_table_columns(
-    mut table: Table,
-    yaw_deg: f32,
-    op_name: &str,
-    parsed: &ParsedArgs,
-) -> Result<Table, Error> {
-    let n = table.rows();
-    if n == 0 {
-        return Ok(table);
-    }
-    match op_name {
-        "arrival" => {
-            let need_from = parsed.from.is_some() || table.column("start_place").is_none();
-            if need_from {
-                let offset_obj = rotate_z(parsed.from.unwrap_or([0.0, 0.0, 12.0]), -yaw_deg);
-                let rests = table
-                    .vec3s("rest_place")
-                    .map(|s| s.to_vec())
-                    .unwrap_or_else(|| vec![[0.0; 3]; n]);
-                let starts: Vec<Vec3> = rests.iter().map(|&r| vec3_add(r, offset_obj)).collect();
-                table = table.with("start_place", Column::Vec3(starts));
-            }
-            if parsed.spin.is_some() || table.column("spin").is_none() {
-                let spin = parsed.spin.unwrap_or([0.0; 3]);
-                table = table.with("spin", Column::Vec3(vec![spin; n]));
-            }
-            if parsed.lift.is_some() || table.column("lift").is_none() {
-                let lift = parsed.lift.unwrap_or(0.0);
-                table = table.with("lift", Column::F32(vec![lift; n]));
-            }
-            if parsed.spread.is_some() || table.column("arrive").is_none() {
-                let spread = parsed.spread.unwrap_or(0.0);
-                table = assign_staggered_arrive(table, spread);
-            }
-        }
-        "hang" => {
-            if parsed.offset.is_some() || table.column("hang_offset").is_none() {
-                let offset = parsed.offset.unwrap_or([0.0, 0.0, 2.0]);
-                table = table.with("hang_offset", Column::Vec3(vec![offset; n]));
-            }
-        }
-        "fall" => {
-            if parsed.spread.is_some() || table.column("fall_after").is_none() {
-                let spread = parsed.spread.unwrap_or(0.0);
-                let after: Vec<i32> = (0..n)
-                    .map(|i| {
-                        if n > 1 && spread > 0.0 {
-                            (spread * TICKS_PER_SECOND as f64 * i as f64 / (n - 1) as f64).round()
-                                as i32
-                        } else {
-                            0
-                        }
-                    })
-                    .collect();
-                table = table.with("fall_after", Column::I32(after));
-            }
-            if parsed.speed.is_some() || table.column("fall_speed").is_none() {
-                let speed = parsed.speed.unwrap_or([0.0; 3]);
-                table = table.with("fall_speed", Column::Vec3(vec![speed; n]));
-            }
-            if parsed.tumble.is_some() || table.column("tumble").is_none() {
-                let tumble = parsed.tumble.unwrap_or([0.0; 3]);
-                table = table.with("tumble", Column::Vec3(vec![tumble; n]));
-            }
-        }
-        "swap" => {
-            if let Some(pairs) = &parsed.pairs {
-                table = with_swaps(table, pairs)?;
-            } else if parsed.to.is_some() || parsed.turn.is_some() || table.column("swap_place").is_none() {
-                let delta_obj = rotate_z(parsed.to.unwrap_or([0.0; 3]), -yaw_deg);
-                let rests = table
-                    .vec3s("rest_place")
-                    .map(|s| s.to_vec())
-                    .unwrap_or_else(|| vec![[0.0; 3]; n]);
-                let places: Vec<Vec3> = rests.iter().map(|&r| vec3_add(r, delta_obj)).collect();
-                let rel_turn = turn_around([0.0, 0.0, 1.0], parsed.turn.unwrap_or(0.0).to_radians());
-                let turns = table
-                    .turns("rest_turn")
-                    .map(|ts| ts.iter().map(|&t| compose_turn(t, rel_turn)).collect())
-                    .unwrap_or_else(|| vec![rel_turn; n]);
-                table = table
-                    .with("swap_place", Column::Vec3(places))
-                    .with("swap_turn", Column::Turn(turns));
-            }
-        }
-        "grow" => {
-            if parsed.spread.is_some() || table.column("arrive").is_none() {
-                let spread = parsed.spread.unwrap_or(0.0);
-                table = assign_staggered_arrive(table, spread);
-            }
-        }
-        "drift" if table.column("air_place").is_none() => {
-            table = table.with("air_place", Column::Vec3(vec![[0.0; 3]; n]));
-        }
-        _ => {}
-    }
-    Ok(table)
-}
-
-fn compose_turn(a: Turn, b: Turn) -> Turn {
-    let [ax, ay, az, aw] = a;
-    let [bx, by, bz, bw] = b;
-    [
-        aw * bx + ax * bw + ay * bz - az * by,
-        aw * by - ax * bz + ay * bw + az * bx,
-        aw * bz + ax * by - ay * bx + az * bw,
-        aw * bw - ax * bx - ay * by - az * bz,
-    ]
-}
-
-/// Sorts pieces bottom-to-top by `rest_place.z` (tie-break by `id`) when no `arrive` order exists
-/// yet, preserving any existing arrival order, `id`, and `seed`, and writes monotonically
-/// non-decreasing `arrive` ticks ending at `0` (exact `land` strike).
-fn assign_staggered_arrive(table: Table, spread: f64) -> Table {
-    let n = table.rows();
-    if n == 0 {
-        return table;
-    }
-    let already_ordered = table.i32s("arrive").is_some_and(|a| a.is_sorted());
-    let base = if already_ordered {
-        table
-    } else {
-        let mut order: Vec<usize> = (0..n).collect();
-        if let Some(places) = table.vec3s("rest_place") {
-            let ids = table.u32s("id");
-            order.sort_by(|&a, &b| {
-                places[a][2]
-                    .total_cmp(&places[b][2])
-                    .then_with(|| {
-                        let ia = ids.map_or(a as u32, |v| v[a]);
-                        let ib = ids.map_or(b as u32, |v| v[b]);
-                        ia.cmp(&ib)
-                    })
-            });
-        }
-        let mut reordered = Table::default();
-        for (name, col) in &table.columns {
-            let new_col = match col {
-                Column::U32(v) => Column::U32(order.iter().map(|&i| v[i]).collect()),
-                Column::I32(v) => Column::I32(order.iter().map(|&i| v[i]).collect()),
-                Column::F32(v) => Column::F32(order.iter().map(|&i| v[i]).collect()),
-                Column::Vec3(v) => Column::Vec3(order.iter().map(|&i| v[i]).collect()),
-                Column::Vec4(v) => Column::Vec4(order.iter().map(|&i| v[i]).collect()),
-                Column::Turn(v) => Column::Turn(order.iter().map(|&i| v[i]).collect()),
-            };
-            reordered = reordered.with(name.as_str(), new_col);
-        }
-        reordered
-    };
-    let arrive: Vec<i32> = (0..n)
-        .map(|i| {
-            if n > 1 && spread > 0.0 {
-                -((spread * TICKS_PER_SECOND as f64 * (n - 1 - i) as f64 / (n - 1) as f64).round()
-                    as i32)
-            } else {
-                0
-            }
-        })
-        .collect();
-    base.with("arrive", Column::I32(arrive))
-}
-
-fn write_updated_table(
-    scene_path: &Path,
-    obj_name: &str,
-    table: Table,
-    maker: Option<TableMaker>,
-    is_inline: bool,
-    dry_run: bool,
-) -> Result<Value, Error> {
-    if is_inline {
-        return serde_json::to_value(&table).map_err(|e| {
-            Error::new(
-                Failure::Engine,
-                "scene.invalid_value",
-                format!("cannot serialize inline table: {e}"),
-                "check table columns",
-            )
-        });
-    }
-    let folder = scene_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let maker = maker.unwrap_or_else(|| TableMaker {
-        script: "motion".to_owned(),
-        parameters: BTreeMap::new(),
-        digest: rendom_core::Digest::of(obj_name.as_bytes()),
-    });
-    let tf = TableFile {
-        schema: rendom_scene::TABLE_SCHEMA.to_owned(),
-        maker,
-        columns: table,
-    };
-    let bytes = tf.to_rtab_bytes()?;
-    let digest = rendom_core::Digest::of(&bytes);
-    let stem = obj_name.replace('/', "_");
-    let rel = format!("tables/{stem}.{}.rtab", &digest.to_string()[..8]);
-    if !dry_run {
-        let full = folder.join(&rel);
-        if let Some(parent) = full.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                Error::new(
-                    Failure::Engine,
-                    "table.write",
-                    format!("cannot create tables folder: {e}"),
-                    "check folder permissions",
-                )
-            })?;
-        }
-        tf.write_rtab(&full)?;
-    }
-    Ok(json!({"file": rel, "digest": digest.to_string()}))
-}
-
-/// Applies an operator addition onto a `pieces`/`points` table object.
-#[allow(clippy::too_many_arguments)]
+/// Applies an operator addition onto a `pieces`/`points` table object NON-DESTRUCTIVELY:
+/// `build.table` (`made_by`, `file`, or inline table) is NEVER rewritten or detached. Instead,
+/// operators go into `build.operators` and motion column overrides (`from`, `spin`, `lift`,
+/// `spread`, `offset`, `speed`, `tumble`, `to`, `turn`, `pairs`) live alongside `build` in
+/// `object.motion`, where `rendom-parts` lays them over the table in memory every time the table
+/// is loaded (including `--dry-run`, scaling, and rebuilding via `table make`).
+/// `size`: that of the object in metres, for the air that `drift` fills.
 fn apply_add_to_table_object(
-    scene_path: &Path,
-    laid: &Laid,
+    size: Option<[f32; 3]>,
     after: &mut Value,
     obj_name: &str,
     op: &Operator,
     node_name: &str,
     parsed: &ParsedArgs,
-    dry_run: bool,
-) -> Result<Option<String>, Error> {
+) {
     let idx = find_object_index(after, obj_name).expect("verified object");
-    let yaw = after["objects"][idx]
-        .get("yaw")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0) as f32;
-    let builtin_kind = after["objects"][idx]
-        .pointer("/build/table/made_by/builtin")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    update_table_motion_overlay(&mut after["objects"][idx], parsed);
 
-    let mut note = None;
-    let req_cols = required_table_columns(op.name.as_str());
-
-    // Fast path for builtin `wall`/`round_wall`: it already provides start_place, spin, lift, arrive!
-    let builtin_wall = matches!(builtin_kind.as_deref(), Some("wall" | "round_wall"));
-    let builtin_scatter = matches!(builtin_kind.as_deref(), Some("scatter"));
-    let builtin_has_all = (builtin_wall && matches!(op.name.as_str(), "arrival" | "grow" | "strike" | "stop" | "noise"))
-        || (builtin_scatter && matches!(op.name.as_str(), "fall" | "strike" | "stop" | "noise"))
-        || (builtin_kind.as_deref() == Some("dust") && matches!(op.name.as_str(), "drift" | "noise"));
-
-    if builtin_has_all && !parsed.has_column_overrides() && parsed.spread.is_none() {
-        // Built-in table already carries all required motion columns with the exact existing seeds;
-        // leave the table untouched so the strike frame stays byte-identical to rest.
-    } else if !req_cols.is_empty() || parsed.has_column_overrides() || parsed.spread.is_some() {
-        let (table, maker, is_inline) = load_object_table(scene_path, after, obj_name)?;
-        let missing_any = req_cols.iter().any(|c| table.column(c).is_none());
-        if missing_any || parsed.has_column_overrides() || parsed.spread.is_some() {
-            let updated = update_table_columns(table, yaw, op.name.as_str(), parsed)?;
-            let new_table_val =
-                write_updated_table(scene_path, obj_name, updated, maker, is_inline, dry_run)?;
-            after["objects"][idx]["build"]["table"] = new_table_val;
-            if builtin_kind.is_some() {
-                note = Some(format!(
-                    "{obj_name}: table was written to a file to keep every stone's seed while applying the motion columns; `rendom scene undo` restores the built-in maker"
-                ));
-            }
-        }
-    }
-
-    let mut op_set = parsed.op_set.clone();
-    if op.name.as_str() == "drift" {
-        // the air is that of the object, and grains vanish in its outer twentieth
-        let size = laid.solved.scene.object(obj_name).map_or([20.0; 3], |object| object.size);
-        let thin = size.iter().copied().fold(f32::INFINITY, f32::min);
-        op_set.entry("air").or_insert_with(|| round3(size));
-        op_set.entry("edge").or_insert_with(|| clean_number(f64::from((0.05 * thin).clamp(0.001, 1000.0))));
-    }
     let ops_arr = after["objects"][idx]["build"]
         .as_object_mut()
         .expect("build object")
@@ -1206,11 +880,294 @@ fn apply_add_to_table_object(
     {
         node["inputs"] = json!([prev]);
     }
+    let mut op_set = parsed.op_set.clone();
+    if op.name.as_str() == "drift" {
+        // the air is that of the object, and grains vanish in its outer twentieth
+        let size = size.unwrap_or([20.0; 3]);
+        let thin = size.iter().copied().fold(f32::INFINITY, f32::min);
+        op_set.entry("air").or_insert_with(|| round3(size));
+        op_set.entry("edge").or_insert_with(|| clean_number(f64::from((0.05 * thin).clamp(0.001, 1000.0))));
+    }
     if !op_set.is_empty() {
         node["set"] = Value::Object(op_set);
     }
     ops_arr.push(node);
-    Ok(note)
+}
+
+/// Writes any user-supplied motion overlay fields (`from`, `spin`, `lift`, `spread`, `offset`,
+/// `speed`, `tumble`, `to`, `turn`, `pairs`) into `obj["motion"]` without touching `build.table`.
+fn update_table_motion_overlay(obj: &mut Value, parsed: &ParsedArgs) {
+    let has_any = parsed.from.is_some()
+        || parsed.spin.is_some()
+        || parsed.lift.is_some()
+        || parsed.spread.is_some()
+        || parsed.offset.is_some()
+        || parsed.speed.is_some()
+        || parsed.tumble.is_some()
+        || parsed.to.is_some()
+        || parsed.turn.is_some()
+        || parsed.pairs.is_some();
+    if !has_any {
+        return;
+    }
+    let motion = obj
+        .as_object_mut()
+        .expect("object")
+        .entry("motion")
+        .or_insert_with(|| json!({}));
+    if !motion.is_object() {
+        *motion = json!({});
+    }
+    let mmap = motion.as_object_mut().expect("motion object");
+    if let Some(v) = parsed.from {
+        mmap.insert("from".into(), round3(v));
+    }
+    if let Some(v) = parsed.spin {
+        mmap.insert("spin".into(), round3(v));
+    }
+    if let Some(l) = parsed.lift {
+        mmap.insert("lift".into(), clean_number(f64::from(l)));
+    }
+    if let Some(s) = parsed.spread {
+        mmap.insert("spread".into(), clean_number(s));
+    }
+    if let Some(v) = parsed.offset {
+        mmap.insert("offset".into(), round3(v));
+    }
+    if let Some(v) = parsed.speed {
+        mmap.insert("speed".into(), round3(v));
+    }
+    if let Some(v) = parsed.tumble {
+        mmap.insert("tumble".into(), round3(v));
+    }
+    if let Some(v) = parsed.to {
+        mmap.insert("to".into(), round3(v));
+    }
+    if let Some(t) = parsed.turn {
+        mmap.insert("turn".into(), clean_number(f64::from(t)));
+    }
+    if let Some(pairs) = &parsed.pairs {
+        let arr: Vec<Value> = pairs.iter().map(|&[a, b]| json!([a, b])).collect();
+        mmap.insert("pairs".into(), Value::Array(arr));
+    }
+}
+
+/// Automatically picks an off-screen `from` offset (`[dx, dy, dz]` metres from each stone's rest
+/// place) for multi-piece `arrival` objects when the caller did not specify `from` and the
+/// builder's own start positions would sit inside the camera picture. Returns `Some((from, note))`
+/// when an off-screen `from` was applied to `after`.
+fn auto_place_offscreen_arrival(
+    after: &mut Value,
+    scene_path: &Path,
+    strikes: &Strikes,
+    time: &FilmTime,
+    target_name: &str,
+    op: &Operator,
+    node_name: &str,
+    in_memory_tables: &BTreeMap<String, Table>,
+) -> Result<Option<([f32; 3], String)>, Error> {
+    let Some(idx) = find_object_index(after, target_name) else {
+        return Ok(None);
+    };
+    let kind = after["objects"][idx]
+        .pointer("/build/kind")
+        .and_then(Value::as_str)
+        .unwrap_or("solid");
+    if !matches!(kind, "pieces" | "points") {
+        return Ok(None);
+    }
+
+    let laid_now = Laid::of_with_tables(after, scene_path, strikes, in_memory_tables.clone())?;
+    let Some(obj) = laid_now.solved.scene.object(target_name) else {
+        return Ok(None);
+    };
+    let row_count = obj.pieces().map(|(t, _)| t.rows()).unwrap_or(0);
+    if row_count <= 1 {
+        return Ok(None);
+    }
+
+    let (initial_report, _) = analyze_motion(&laid_now, time, target_name, Some(op))?;
+    if initial_report["start_screen"]["in_frame"] == "no"
+        && initial_report["seen_by_camera"] == true
+    {
+        return Ok(None);
+    }
+
+    // Estimate camera frustum size at the object's depth to propose clean, minimal off-screen
+    // start offsets: prefer straight above the top edge, else right, left, or behind camera.
+    let aspect = laid_now.solved.scene.frame[0] as f32 / laid_now.solved.scene.frame[1] as f32;
+    let eval_tick = Tick(
+        initial_report["first_moving_frame"]
+            .as_u64()
+            .map(|f| time.rate.frame_to_tick(f as i64).0)
+            .unwrap_or(0)
+            .clamp(0, time.end.0.saturating_sub(1)),
+    );
+    let cam = state_at(&laid_now.solved.scene, strikes, eval_tick)
+        .ok()
+        .or_else(|| {
+            laid_now
+                .solved
+                .scene
+                .shots
+                .first()
+                .and_then(|s| s.from.resolve(strikes).ok())
+                .and_then(|t| state_at(&laid_now.solved.scene, strikes, t).ok())
+        })
+        .map(|s| s.camera);
+
+    let (z_base, x_base) = if let Some(cam) = cam {
+        let dx = obj.at[0] - cam.pos[0];
+        let dy = obj.at[1] - cam.pos[1];
+        let dz = obj.at[2] - cam.pos[2];
+        let dist = (dx * dx + dy * dy + dz * dz).sqrt().max(2.0);
+        let half_h = dist * (cam.vfov.to_radians() * 0.5).tan();
+        let half_w = half_h * aspect;
+        let zb = (half_h + obj.size[2] + 2.0).max(4.0);
+        let xb = (half_w + obj.size[0].max(obj.size[1]) + 2.0).max(4.0);
+        (zb, xb)
+    } else {
+        ((obj.size[2] * 2.0 + 4.0).max(8.0), (obj.size[0] * 2.0 + 4.0).max(8.0))
+    };
+
+    let round_half = |v: f32| (v * 2.0).ceil() * 0.5;
+    let mut candidates: Vec<([f32; 3], &'static str)> = Vec::new();
+    for m in [0.7f32, 0.85, 1.0, 1.25, 1.6, 2.2, 3.0] {
+        candidates.push(([0.0, 0.0, round_half(z_base * m)], "above"));
+    }
+    for m in [1.0f32, 1.5, 2.2, 3.0] {
+        let x = round_half(x_base * m);
+        let z = round_half(z_base * 0.25);
+        candidates.push(([x, 0.0, z], "to the right"));
+        candidates.push(([-x, 0.0, z], "to the left"));
+        candidates.push(([0.0, x, z], "away from the camera"));
+    }
+
+    let prev_motion = after["objects"][idx].get("motion").cloned();
+    for (cand, dir_label) in candidates {
+        let m = after["objects"][idx]
+            .as_object_mut()
+            .expect("object")
+            .entry("motion")
+            .or_insert_with(|| json!({}));
+        if !m.is_object() {
+            *m = json!({});
+        }
+        m.as_object_mut()
+            .expect("motion map")
+            .insert("from".into(), round3(cand));
+
+        let Ok(laid_try) = Laid::of_with_tables(after, scene_path, strikes, in_memory_tables.clone()) else {
+            continue;
+        };
+        let Ok((rep, _)) = analyze_motion(&laid_try, time, target_name, Some(op)) else {
+            continue;
+        };
+        if rep["start_screen"]["in_frame"] == "no" && rep["seen_by_camera"] == true {
+            let note = format!(
+                "stones start {} ({} m from rest, from=[{},{},{}]) outside the picture; change with rendom scene motion set {}.{}.from [X,Y,Z]",
+                dir_label,
+                (cand[0] * cand[0] + cand[1] * cand[1] + cand[2] * cand[2]).sqrt().round(),
+                cand[0],
+                cand[1],
+                cand[2],
+                target_name,
+                node_name,
+            );
+            return Ok(Some((cand, note)));
+        }
+    }
+
+    // Restore if no candidate succeeded (for example, flight entirely outside the shot).
+    match prev_motion {
+        Some(prev) => {
+            after["objects"][idx]["motion"] = prev;
+        }
+        None => {
+            if let Some(map) = after["objects"][idx].as_object_mut() {
+                map.remove("motion");
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Shared entry point used by `rendom table make --builtin ... --land T` so `--land T` and
+/// `rendom scene motion add TARGET arrival land=T` share one implementation, one motion layout,
+/// automatic off-screen start placement, and in-memory dry-run validation.
+pub(crate) fn apply_arrival_for_table_make(
+    scene_path: &Path,
+    after: &mut Value,
+    target: &str,
+    land_raw: &str,
+    flight: f64,
+    time_opt: Option<&FilmTime>,
+    in_memory_tables: &BTreeMap<String, Table>,
+) -> Result<(Value, Vec<Error>), Error> {
+    let op = find_operator("arrival")?;
+    let mut parsed = ParsedArgs::default();
+    parse_one_kv(&op, "land", land_raw, time_opt, &mut parsed)?;
+    parse_one_kv(&op, "flight", &flight.to_string(), time_opt, &mut parsed)?;
+    check_required_params(&op, &parsed)?;
+
+    let idx = find_object_index(after, target).expect("verified object");
+    // Replace any existing `fly` arrival node when re-running `table make --builtin --land`.
+    if let Some(ops) = after["objects"][idx]
+        .pointer_mut("/build/operators")
+        .and_then(Value::as_array_mut)
+    {
+        ops.retain(|n| n.get("name").and_then(Value::as_str) != Some("fly"));
+    }
+    apply_add_to_table_object(None, after, target, &op, "fly", &parsed);
+
+    let strikes = time_opt.map(|t| t.strikes.clone()).unwrap_or_default();
+    let laid_probe = Laid::of_with_tables(after, scene_path, &strikes, in_memory_tables.clone())?;
+    let time = match time_opt {
+        Some(t) => t.clone(),
+        None => synthesize_time(&laid_probe)?,
+    };
+
+    // Auto-place stones outside the picture if the object has no explicit `from` already.
+    let has_explicit_from = after["objects"][idx].pointer("/motion/from").is_some();
+    let auto_placed = if !has_explicit_from {
+        auto_place_offscreen_arrival(
+            after,
+            scene_path,
+            &strikes,
+            &time,
+            target,
+            &op,
+            "fly",
+            in_memory_tables,
+        )?
+    } else {
+        None
+    };
+
+    let laid_after = Laid::of_with_tables(after, scene_path, &strikes, in_memory_tables.clone())?;
+    let (mut report, warns) = analyze_motion(&laid_after, &time, target, Some(&op))?;
+    report["node"] = json!("fly");
+    if let Some((from_v, note)) = auto_placed {
+        report["auto_from"] = round3(from_v);
+        report["start_note"] = json!(note);
+    }
+    Ok((report, warns))
+}
+
+fn synthesize_time(laid: &Laid) -> Result<FilmTime, Error> {
+    let strikes = Strikes::default();
+    let mut end = Tick(0);
+    for shot in &laid.solved.scene.shots {
+        end = end.max(shot.to.resolve(&strikes)?);
+    }
+    if end.0 <= 0 {
+        end = Tick::from_seconds(2.0);
+    }
+    Ok(FilmTime {
+        rate: FrameRate::new(24, 1)?,
+        end,
+        strikes,
+    })
 }
 
 /// Synthesizes a 24 fps timeline covering all shots when no clock/time file exists yet.
@@ -1506,10 +1463,10 @@ fn analyze_motion(
 
 /// A few rows out of millions of points: enough to say where they are.
 fn thinned(table: &Table) -> Table {
-    let step = (table.rows() / 64).max(1);
     fn some<T: Copy>(values: &[T], step: usize) -> Vec<T> {
         values.iter().step_by(step).copied().collect()
     }
+    let step = (table.rows() / 64).max(1);
     let columns = table.columns.iter().map(|(name, column)| {
         let column = match column {
             Column::U32(v) => Column::U32(some(v, step)),
@@ -1792,26 +1749,50 @@ pub fn add(words: &Words) -> Answer {
                     );
                 }
                 TargetKind::TableObject(name) => {
-                    if let Some(note) = apply_add_to_table_object(
-                        &scene_path,
-                        &laid_before,
+                    apply_add_to_table_object(
+                        laid_before.solved.scene.object(name).map(|object| object.size),
                         &mut after,
                         name,
                         &op,
                         &node_name,
                         &parsed,
-                        dry_run,
-                    )? {
-                        notes.push(note);
+                    );
+                }
+            }
+        }
+
+        let laid_initial = Laid::of(&after, &scene_path, &strikes)?;
+        let time = effective_time(words, &laid_initial)?;
+        let mut auto_from: Option<([f32; 3], String)> = None;
+        if op.name.as_str() == "arrival" && parsed.from.is_none() {
+            for member in &resolved.members {
+                if let TargetKind::TableObject(name) = member
+                    && let Some(chosen) = auto_place_offscreen_arrival(
+                        &mut after,
+                        &scene_path,
+                        &strikes,
+                        &time,
+                        name,
+                        &op,
+                        &node_name,
+                        &BTreeMap::new(),
+                    )?
+                {
+                    notes.push(chosen.1.clone());
+                    if auto_from.is_none() {
+                        auto_from = Some(chosen);
                     }
                 }
             }
         }
 
         let laid_after = Laid::of(&after, &scene_path, &strikes)?;
-        let time = effective_time(words, &laid_after)?;
         let (mut report, warns) = analyze_motion(&laid_after, &time, &target, Some(&op))?;
         report["node"] = json!(node_name);
+        if let Some((from_v, note)) = auto_from {
+            report["auto_from"] = round3(from_v);
+            report["start_note"] = json!(note);
+        }
         if !notes.is_empty() {
             report["notes"] = json!(notes);
         }
@@ -2023,27 +2004,9 @@ pub fn set(words: &Words) -> Answer {
                             apply_extra_updates(extra, 0.0, op.name.as_str(), parsed, resolved.is_group, i, member_count, false);
                         }
                     }
-                    TargetKind::TableObject(name) => {
+                    TargetKind::TableObject(_) => {
                         update_node_set(&mut after["objects"][idx], "/build/operators", node_name, &parsed.op_set)?;
-                        if parsed.has_column_overrides() || parsed.spread.is_some() {
-                            let yaw = after["objects"][idx]
-                                .get("yaw")
-                                .and_then(Value::as_f64)
-                                .unwrap_or(0.0) as f32;
-                            let (table, maker, is_inline) =
-                                load_object_table(&scene_path, &after, name)?;
-                            let updated =
-                                update_table_columns(table, yaw, op.name.as_str(), parsed)?;
-                            let new_val = write_updated_table(
-                                &scene_path,
-                                name,
-                                updated,
-                                maker,
-                                is_inline,
-                                dry_run,
-                            )?;
-                            after["objects"][idx]["build"]["table"] = new_val;
-                        }
+                        update_table_motion_overlay(&mut after["objects"][idx], parsed);
                     }
                 }
             }
@@ -2288,18 +2251,28 @@ fn remove_motion_from_part(obj: &mut Value, node_opt: Option<&str>) {
 }
 
 fn remove_motion_from_table_obj(obj: &mut Value, node_opt: Option<&str>) {
-    let Some(bmap) = obj.get_mut("build").and_then(Value::as_object_mut) else {
+    let Some(omap) = obj.as_object_mut() else {
         return;
     };
-    if let Some(node_name) = node_opt {
-        if let Some(ops) = bmap.get_mut("operators").and_then(Value::as_array_mut) {
-            remove_node_from_list(ops, node_name);
-            if ops.is_empty() {
-                bmap.remove("operators");
+    if let Some(bmap) = omap.get_mut("build").and_then(Value::as_object_mut) {
+        if let Some(node_name) = node_opt {
+            if let Some(ops) = bmap.get_mut("operators").and_then(Value::as_array_mut) {
+                remove_node_from_list(ops, node_name);
+                if ops.is_empty() {
+                    bmap.remove("operators");
+                }
             }
+        } else {
+            bmap.remove("operators");
         }
-    } else {
-        bmap.remove("operators");
+    }
+    let no_ops = omap
+        .get("build")
+        .and_then(|b| b.get("operators"))
+        .and_then(Value::as_array)
+        .is_none_or(Vec::is_empty);
+    if no_ops {
+        omap.remove("motion");
     }
 }
 
@@ -2349,11 +2322,18 @@ pub fn show(words: &Words) -> Answer {
             if let Some(op) = &op {
                 info["units"] = units_map(op);
             }
-            if let Some(extra) = extra {
-                let attrs = describe_extra(extra, yaw, first_obj.get("motion").is_none(), op_name);
-                if !attrs.is_empty() {
-                    info["attributes"] = Value::Object(attrs);
+            let mut attrs = extra
+                .map(|e| describe_extra(e, yaw, first_obj.get("motion").is_none(), op_name))
+                .unwrap_or_default();
+            if let Some(mmap) = first_obj.get("motion").and_then(Value::as_object) {
+                for key in ["from", "spin", "lift", "spread", "offset", "speed", "tumble", "to", "turn", "pairs"] {
+                    if let Some(v) = mmap.get(key) {
+                        attrs.insert(key.into(), v.clone());
+                    }
                 }
+            }
+            if !attrs.is_empty() {
+                info["attributes"] = Value::Object(attrs);
             }
             if let Some(spread) = first_obj.pointer("/motion/spread") {
                 info["spread"] = spread.clone();

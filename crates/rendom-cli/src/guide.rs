@@ -93,7 +93,7 @@ pub const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "motions",
-        summary: "Pure-time operators, operator graphs, piece attributes",
+        summary: "Move boxes, groups, parts, and stones by command (scene motion)",
         markdown: include_str!("../../../docs/guide/motions.md"),
         picture: include_bytes!("../../../docs/guide/pictures/motions.png"),
     },
@@ -120,6 +120,12 @@ pub const TOPICS: &[Topic] = &[
         summary: "Ground mist, distance haze, cloud bands, backlit air",
         markdown: include_str!("../../../docs/guide/fog.md"),
         picture: include_bytes!("../../../docs/guide/pictures/fog.png"),
+    },
+    Topic {
+        name: "dust",
+        summary: "Millions of lit points in the air: dust, snow, sparks, embers, spray",
+        markdown: include_str!("../../../docs/guide/dust.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/dust.png"),
     },
     Topic {
         name: "finish",
@@ -240,6 +246,24 @@ const EXTRA_ERRORS: &[(&str, Failure, &str, &str)] = &[
         Failure::NotFound,
         "rendom guide list",
         "Unknown item name inside a list; answer lists the nearest item names.",
+    ),
+    (
+        "operator.input",
+        Failure::Refused,
+        "rendom frame / render",
+        "An operator node names an input node that does not come earlier in the chain.",
+    ),
+    (
+        "operator.missing_attribute",
+        Failure::Refused,
+        "rendom frame / render",
+        "An operator requires a static piece attribute that is missing from extra/table.",
+    ),
+    (
+        "operator.unused",
+        Failure::Refused,
+        "rendom frame / render",
+        "An operator node does not feed the final node of the chain.",
     ),
 ];
 
@@ -842,6 +866,17 @@ pub fn command_help(cmd: &Command, json_mode: bool) -> Output {
         }
     }
     writeln!(text).ok();
+    if name == "clock import" {
+        writeln!(
+            text,
+            "  Take JSON keys: characters, character_start_times_seconds, character_end_times_seconds."
+        )
+        .ok();
+        writeln!(text).ok();
+    } else if name == "clock retake" {
+        writeln!(text, "  Also reports data.scene_faults when moved strikes break a scene.").ok();
+        writeln!(text).ok();
+    }
     let gpu_note = if cmd.example.needs_gpu {
         " (needs GPU card)"
     } else {
@@ -1041,6 +1076,12 @@ fn list_operators() -> (String, Value, Vec<String>) {
             "parameters": params_json,
         }));
     }
+    writeln!(text).ok();
+    writeln!(
+        text,
+        "Raw scene JSON graphs also support `extra`, `inputs`, and static columns (`anchor_place`, `anchor_turn`, `pattern_offset`, `rest_radius`)."
+    )
+    .ok();
     (
         text,
         Value::Array(items),

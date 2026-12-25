@@ -57,6 +57,9 @@ pub struct Unfolded {
     pub(crate) metres: BTreeMap<String, [f64; 3]>,
     /// The tables that were made, as the scene lists them.
     pub(crate) tables: Value,
+    /// Per-object motion overlays for `pieces` / `points` objects, laid over tables in memory so
+    /// movement and `made_by` live side by side and `--dry-run` never writes `.rtab` files.
+    pub(crate) table_motions: BTreeMap<String, Value>,
     pub(crate) file: String,
     /// Where scripts and tables lie.
     pub(crate) folder: Option<PathBuf>,
@@ -222,6 +225,21 @@ impl Unfolded {
         self.with_tables(self.read_tables()?)
     }
 
+    /// The same as [`Self::layout`], substituting `extra_tables` in memory for any named object
+    /// (used by `--dry-run` to judge built-in tables without writing `.rtab` files).
+    pub fn layout_with_tables(
+        &self,
+        extra_tables: BTreeMap<String, Table>,
+    ) -> Result<LayoutScene, Error> {
+        if extra_tables.is_empty() {
+            return self.layout();
+        }
+        let skip: BTreeSet<String> = extra_tables.keys().cloned().collect();
+        let mut tables = self.read_tables_except(&skip)?;
+        tables.extend(extra_tables);
+        self.with_tables(tables)
+    }
+
     /// The scene with these tables, by the names of their objects.
     pub(crate) fn with_tables(
         &self,
@@ -237,10 +255,24 @@ impl Unfolded {
         }
         let mut layout = self.typed(scene)?;
         for object in &mut layout.objects {
-            if let (Some(own), Build::Pieces { table, .. } | Build::Points { table, .. }) =
-                (tables.remove(object.name.as_str()), &mut object.build)
+            if let Build::Pieces { table, operators, .. } | Build::Points { table, operators } =
+                &mut object.build
             {
-                *table = own;
+                if let Some(own) = tables.remove(object.name.as_str()) {
+                    *table = own;
+                }
+                // the middle of the air that carries points, for a table whose maker knows nothing of it
+                let drifts = operators.nodes.iter().any(|node| node.operator.as_str() == "drift");
+                if drifts && table.is_points() && table.column("air_place").is_none() {
+                    let middle = rendom_core::Column::Vec3(vec![[0.0; 3]; table.rows()]);
+                    *table = std::mem::take(table).with("air_place", middle);
+                }
+                if let Some(overlay) = self.table_motions.get(object.name.as_str()) {
+                    let op_names: Vec<&str> =
+                        operators.nodes.iter().map(|n| n.operator.as_str()).collect();
+                    apply_table_motion_overlay(table, object.yaw, &op_names, overlay)
+                        .map_err(|e| self.placed(e))?;
+                }
             }
         }
         Ok(layout)
@@ -270,6 +302,16 @@ impl Unfolded {
     /// Solves all places, sizes and cameras.
     pub fn solve(&self, strikes: &Strikes) -> Result<SolvedLayout, Error> {
         rendom_layout::solve(&self.layout()?, strikes).map_err(|error| self.placed(error))
+    }
+
+    /// Solves all places, sizes and cameras using `extra_tables` in memory for named objects.
+    pub fn solve_with_tables(
+        &self,
+        strikes: &Strikes,
+        extra_tables: BTreeMap<String, Table>,
+    ) -> Result<SolvedLayout, Error> {
+        rendom_layout::solve(&self.layout_with_tables(extra_tables)?, strikes)
+            .map_err(|error| self.placed(error))
     }
 
     /// The check of the layout, and in the same way the class and size of each use as a whole,
@@ -493,6 +535,7 @@ impl Work {
             became: Vec::new(),
             metres: BTreeMap::new(),
             tables: scene.get("tables").cloned().unwrap_or(Value::Null),
+            table_motions: BTreeMap::new(),
             file: self.file.clone(),
             folder: None,
             lines: self.lines.clone(),
@@ -642,7 +685,7 @@ impl Work {
                 entry.insert("size".into(), self.written(name, own)?);
             }
             if let Some(motion) = motion {
-                apply_motion_to_member(&mut entry, &motion, 0, 1)?;
+                apply_motion_to_member(&mut entry, &motion, 0, 1, &mut out.table_motions)?;
             }
             return Ok(vec![entry.into()]);
         }
@@ -698,7 +741,7 @@ impl Work {
                 PLACE.iter().for_each(|key| drop(one.remove(*key)));
                 one.extend(carry(place, spot));
                 if let Some(motion) = &entry_motion {
-                    apply_motion_to_member(&mut one, motion, copy_idx, total_copies)?;
+                    apply_motion_to_member(&mut one, motion, copy_idx, total_copies, &mut out.table_motions)?;
                 }
                 let mut one = Value::Object(one);
                 own_stones(&mut one, &copy.name)?;
@@ -708,7 +751,7 @@ impl Work {
             let mut made = self.place_members(entry, place, uses, spot, size, yaw)?;
             if let Some(motion) = &entry_motion {
                 for member in &mut made {
-                    apply_motion_to_member(member, motion, copy_idx, total_copies)?;
+                    apply_motion_to_member(member, motion, copy_idx, total_copies, &mut out.table_motions)?;
                 }
             }
             let names: Vec<&str> = made.iter().map(name_of).collect();
@@ -1303,14 +1346,17 @@ fn hand_down(entry: &Entry, member: &mut Entry, on_floor: bool) {
     }
 }
 
-/// Unfolds a written-scene `"motion"` block (`{"operators": [...], "extra": {...}, "spread": S}`)
-/// onto one unfolded member or repeat copy, rotating world-space `*_place` offsets into the
-/// member's unturned object space and staggering `arrive` / `fall_after` across repeat copies.
+/// Unfolds a written-scene `"motion"` block (`{"operators": [...], "extra": {...}, "spread": S}`
+/// or a non-destructive table overlay `{"from": [...], "spread": S, ...}`) onto one unfolded
+/// member or repeat copy. For `solid` objects, writes `build.extra` + `build.operators`; for
+/// `pieces`/`points` objects, records the overlay in `table_motions` so it is laid over the table
+/// in memory without touching `made_by` or `.rtab` files.
 pub(crate) fn apply_motion_to_member(
     member: &mut Entry,
     motion: &Value,
     copy_idx: usize,
     total_copies: usize,
+    table_motions: &mut BTreeMap<String, Value>,
 ) -> Result<(), Error> {
     let Some(motion_map) = motion.as_object() else {
         return Err(refused(
@@ -1324,9 +1370,6 @@ pub(crate) fn apply_motion_to_member(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    if ops.is_empty() {
-        return Ok(());
-    }
     let spread = motion_map
         .get("spread")
         .and_then(Value::as_f64)
@@ -1343,7 +1386,30 @@ pub(crate) fn apply_motion_to_member(
         0
     };
 
+    let member_name = name_of(member).to_owned();
     let member_yaw = member.get("yaw").and_then(Value::as_f64).unwrap_or(0.0);
+    let has_table_overlay = motion_map.keys().any(|k| {
+        matches!(
+            k.as_str(),
+            "from"
+                | "spin"
+                | "lift"
+                | "spread"
+                | "offset"
+                | "speed"
+                | "tumble"
+                | "to"
+                | "turn"
+                | "pairs"
+                | "extra"
+        )
+    }) || arrive_shift != 0
+        || fall_shift != 0;
+
+    if ops.is_empty() && !has_table_overlay {
+        return Ok(());
+    }
+
     let build = member
         .entry("build")
         .or_insert_with(|| json!({"kind": "solid"}));
@@ -1357,6 +1423,17 @@ pub(crate) fn apply_motion_to_member(
         .to_owned();
     if matches!(kind.as_str(), "plane" | "field") {
         return Ok(());
+    }
+
+    if matches!(kind.as_str(), "pieces" | "points") && has_table_overlay {
+        let mut overlay = motion_map.clone();
+        if arrive_shift != 0 {
+            overlay.insert("arrive_shift".into(), json!(arrive_shift));
+        }
+        if fall_shift != 0 {
+            overlay.insert("fall_shift".into(), json!(fall_shift));
+        }
+        table_motions.insert(member_name, Value::Object(overlay));
     }
 
     if kind == "solid"
@@ -1411,28 +1488,313 @@ pub(crate) fn apply_motion_to_member(
         }
     }
 
-    let existing_ops = build_map
-        .entry("operators")
-        .or_insert_with(|| json!([]));
-    if let Some(list) = existing_ops.as_array_mut() {
-        let prev_last = list
-            .last()
-            .and_then(|n| n.get("name"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        for (idx, mut node) in ops.into_iter().enumerate() {
-            if idx == 0
-                && let Some(prev) = &prev_last
-                && let Some(obj) = node.as_object_mut()
-                && obj
-                    .get("inputs")
-                    .and_then(Value::as_array)
-                    .is_none_or(Vec::is_empty)
-            {
-                obj.insert("inputs".into(), json!([prev]));
+    if !ops.is_empty() {
+        let existing_ops = build_map
+            .entry("operators")
+            .or_insert_with(|| json!([]));
+        if let Some(list) = existing_ops.as_array_mut() {
+            let prev_last = list
+                .last()
+                .and_then(|n| n.get("name"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            for (idx, mut node) in ops.into_iter().enumerate() {
+                if idx == 0
+                    && let Some(prev) = &prev_last
+                    && let Some(obj) = node.as_object_mut()
+                    && obj
+                        .get("inputs")
+                        .and_then(Value::as_array)
+                        .is_none_or(Vec::is_empty)
+                {
+                    obj.insert("inputs".into(), json!([prev]));
+                }
+                list.push(node);
             }
-            list.push(node);
         }
     }
     Ok(())
+}
+
+/// Applies a non-destructive `"motion"` overlay onto a loaded `pieces`/`points` `Table` in memory,
+/// preserving every existing row's `id`, `seed`, `rest_place`, `full_size`, `rest_turn`, and `shape`.
+fn apply_table_motion_overlay(
+    table: &mut Table,
+    yaw_deg: f32,
+    op_names: &[&str],
+    overlay: &Value,
+) -> Result<(), Error> {
+    let n = table.rows();
+    if n == 0 {
+        return Ok(());
+    }
+    let Some(map) = overlay.as_object() else {
+        return Ok(());
+    };
+    let read_vec3 = |key: &str| -> Option<[f32; 3]> {
+        let arr = map.get(key)?.as_array()?;
+        if arr.len() != 3 {
+            return None;
+        }
+        Some([
+            arr[0].as_f64()? as f32,
+            arr[1].as_f64()? as f32,
+            arr[2].as_f64()? as f32,
+        ])
+    };
+    let read_extra_vec3 = |col: &str| -> Option<[f32; 3]> {
+        let row = map
+            .get("extra")?
+            .get(col)?
+            .get("vec3")?
+            .as_array()?
+            .first()?
+            .as_array()?;
+        if row.len() != 3 {
+            return None;
+        }
+        Some([
+            row[0].as_f64()? as f32,
+            row[1].as_f64()? as f32,
+            row[2].as_f64()? as f32,
+        ])
+    };
+    let read_extra_f32 = |col: &str| -> Option<f32> {
+        map.get("extra")?
+            .get(col)?
+            .get("f32")?
+            .as_array()?
+            .first()?
+            .as_f64()
+            .map(|v| v as f32)
+    };
+    let rotate_local = |v: [f32; 3]| -> [f32; 3] {
+        if yaw_deg == 0.0 {
+            return v;
+        }
+        let [c, s] = way(-f64::from(yaw_deg));
+        let (c, s) = (c as f32, s as f32);
+        [c * v[0] - s * v[1], s * v[0] + c * v[1], v[2]]
+    };
+
+    let has_op = |name: &str| op_names.contains(&name);
+    let from = read_vec3("from").or_else(|| read_extra_vec3("start_place"));
+    let spin = read_vec3("spin").or_else(|| read_extra_vec3("spin"));
+    let lift = map
+        .get("lift")
+        .and_then(Value::as_f64)
+        .map(|v| v as f32)
+        .or_else(|| read_extra_f32("lift"));
+    let spread = map.get("spread").and_then(Value::as_f64);
+    let offset = read_vec3("offset").or_else(|| read_extra_vec3("hang_offset"));
+    let speed = read_vec3("speed").or_else(|| read_extra_vec3("fall_speed"));
+    let tumble = read_vec3("tumble").or_else(|| read_extra_vec3("tumble"));
+    let to = read_vec3("to").or_else(|| read_extra_vec3("swap_place"));
+    let turn_deg = map.get("turn").and_then(Value::as_f64).map(|v| v as f32);
+    let arrive_shift = map.get("arrive_shift").and_then(Value::as_i64).unwrap_or(0) as i32;
+    let fall_shift = map.get("fall_shift").and_then(Value::as_i64).unwrap_or(0) as i32;
+
+    let mut cur = std::mem::take(table);
+
+    if has_op("arrival") || from.is_some() || spin.is_some() || lift.is_some() {
+        if let Some(from_world) = from {
+            let delta = rotate_local(from_world);
+            let rests = cur
+                .vec3s("rest_place")
+                .map(|s| s.to_vec())
+                .unwrap_or_else(|| vec![[0.0; 3]; n]);
+            let starts: Vec<[f32; 3]> = rests
+                .iter()
+                .map(|r| [r[0] + delta[0], r[1] + delta[1], r[2] + delta[2]])
+                .collect();
+            cur = cur.with("start_place", rendom_core::Column::Vec3(starts));
+        } else if has_op("arrival") && cur.column("start_place").is_none() {
+            let delta = rotate_local([0.0, 0.0, 12.0]);
+            let rests = cur
+                .vec3s("rest_place")
+                .map(|s| s.to_vec())
+                .unwrap_or_else(|| vec![[0.0; 3]; n]);
+            let starts: Vec<[f32; 3]> = rests
+                .iter()
+                .map(|r| [r[0] + delta[0], r[1] + delta[1], r[2] + delta[2]])
+                .collect();
+            cur = cur.with("start_place", rendom_core::Column::Vec3(starts));
+        }
+        if let Some(s) = spin {
+            cur = cur.with("spin", rendom_core::Column::Vec3(vec![s; n]));
+        } else if has_op("arrival") && cur.column("spin").is_none() {
+            cur = cur.with("spin", rendom_core::Column::Vec3(vec![[0.0; 3]; n]));
+        }
+        if let Some(l) = lift {
+            cur = cur.with("lift", rendom_core::Column::F32(vec![l; n]));
+        } else if has_op("arrival") && cur.column("lift").is_none() {
+            cur = cur.with("lift", rendom_core::Column::F32(vec![0.0; n]));
+        }
+    }
+
+    if has_op("arrival") || has_op("grow") {
+        if let Some(sp) = spread {
+            cur = stagger_table_arrive(cur, sp);
+        } else if cur.column("arrive").is_none() {
+            cur = stagger_table_arrive(cur, 0.0);
+        }
+        if arrive_shift != 0
+            && let Some(vals) = cur.i32s("arrive")
+        {
+            let shifted: Vec<i32> = vals.iter().map(|&v| v.saturating_add(arrive_shift)).collect();
+            cur = cur.with("arrive", rendom_core::Column::I32(shifted));
+        }
+    }
+
+    if has_op("hang") || offset.is_some() {
+        if let Some(off) = offset {
+            cur = cur.with("hang_offset", rendom_core::Column::Vec3(vec![off; n]));
+        } else if cur.column("hang_offset").is_none() {
+            cur = cur.with("hang_offset", rendom_core::Column::Vec3(vec![[0.0, 0.0, 2.0]; n]));
+        }
+    }
+
+    if has_op("fall") || speed.is_some() || tumble.is_some() {
+        if let Some(sp) = spread {
+            let after: Vec<i32> = (0..n)
+                .map(|i| {
+                    if n > 1 && sp > 0.0 {
+                        (sp * 48_000.0 * i as f64 / (n - 1) as f64).round() as i32
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+            cur = cur.with("fall_after", rendom_core::Column::I32(after));
+        } else if cur.column("fall_after").is_none() {
+            cur = cur.with("fall_after", rendom_core::Column::I32(vec![0; n]));
+        }
+        if fall_shift != 0
+            && let Some(vals) = cur.i32s("fall_after")
+        {
+            let shifted: Vec<i32> = vals.iter().map(|&v| v.saturating_add(fall_shift)).collect();
+            cur = cur.with("fall_after", rendom_core::Column::I32(shifted));
+        }
+        if let Some(sp) = speed {
+            cur = cur.with("fall_speed", rendom_core::Column::Vec3(vec![sp; n]));
+        } else if cur.column("fall_speed").is_none() {
+            cur = cur.with("fall_speed", rendom_core::Column::Vec3(vec![[0.0; 3]; n]));
+        }
+        if let Some(tb) = tumble {
+            cur = cur.with("tumble", rendom_core::Column::Vec3(vec![tb; n]));
+        } else if cur.column("tumble").is_none() {
+            cur = cur.with("tumble", rendom_core::Column::Vec3(vec![[0.0; 3]; n]));
+        }
+    }
+
+    if has_op("swap") || to.is_some() || turn_deg.is_some() || map.get("pairs").is_some() {
+        if let Some(pairs_arr) = map.get("pairs").and_then(Value::as_array) {
+            let mut places = cur
+                .vec3s("rest_place")
+                .map(|s| s.to_vec())
+                .unwrap_or_else(|| vec![[0.0; 3]; n]);
+            let mut turns = cur
+                .turns("rest_turn")
+                .map(|s| s.to_vec())
+                .unwrap_or_else(|| vec![[0.0, 0.0, 0.0, 1.0]; n]);
+            let ids = cur.u32s("id").map(|s| s.to_vec()).unwrap_or_else(|| (1..=n as u32).collect());
+            for pair in pairs_arr {
+                if let Some(ab) = pair.as_array()
+                    && ab.len() == 2
+                    && let (Some(a), Some(b)) = (ab[0].as_u64(), ab[1].as_u64())
+                    && let (Some(ia), Some(ib)) = (
+                        ids.iter().position(|&id| id == a as u32),
+                        ids.iter().position(|&id| id == b as u32),
+                    )
+                {
+                    places.swap(ia, ib);
+                    turns.swap(ia, ib);
+                }
+            }
+            cur = cur
+                .with("swap_place", rendom_core::Column::Vec3(places))
+                .with("swap_turn", rendom_core::Column::Turn(turns));
+        } else if to.is_some() || turn_deg.is_some() || cur.column("swap_place").is_none() {
+            let delta = rotate_local(to.unwrap_or([0.0; 3]));
+            let rests = cur
+                .vec3s("rest_place")
+                .map(|s| s.to_vec())
+                .unwrap_or_else(|| vec![[0.0; 3]; n]);
+            let places: Vec<[f32; 3]> = rests
+                .iter()
+                .map(|r| [r[0] + delta[0], r[1] + delta[1], r[2] + delta[2]])
+                .collect();
+            let rad = turn_deg.unwrap_or(0.0).to_radians();
+            let rel_turn = [0.0, 0.0, (0.5 * rad).sin(), (0.5 * rad).cos()];
+            let turns = cur
+                .turns("rest_turn")
+                .map(|ts| ts.iter().map(|&t| compose_quat(t, rel_turn)).collect())
+                .unwrap_or_else(|| vec![rel_turn; n]);
+            cur = cur
+                .with("swap_place", rendom_core::Column::Vec3(places))
+                .with("swap_turn", rendom_core::Column::Turn(turns));
+        }
+    }
+
+    *table = cur;
+    Ok(())
+}
+
+fn compose_quat(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let [ax, ay, az, aw] = a;
+    let [bx, by, bz, bw] = b;
+    [
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    ]
+}
+
+fn stagger_table_arrive(table: Table, spread: f64) -> Table {
+    let n = table.rows();
+    if n == 0 {
+        return table;
+    }
+    let already_ordered = table.i32s("arrive").is_some_and(|a| a.is_sorted());
+    let base = if already_ordered {
+        table
+    } else {
+        let mut order: Vec<usize> = (0..n).collect();
+        if let Some(places) = table.vec3s("rest_place") {
+            let ids = table.u32s("id");
+            order.sort_by(|&a, &b| {
+                places[a][2]
+                    .total_cmp(&places[b][2])
+                    .then_with(|| {
+                        let ia = ids.map_or(a as u32, |v| v[a]);
+                        let ib = ids.map_or(b as u32, |v| v[b]);
+                        ia.cmp(&ib)
+                    })
+            });
+        }
+        let mut reordered = Table::default();
+        for (name, col) in &table.columns {
+            let new_col = match col {
+                rendom_core::Column::U32(v) => rendom_core::Column::U32(order.iter().map(|&i| v[i]).collect()),
+                rendom_core::Column::I32(v) => rendom_core::Column::I32(order.iter().map(|&i| v[i]).collect()),
+                rendom_core::Column::F32(v) => rendom_core::Column::F32(order.iter().map(|&i| v[i]).collect()),
+                rendom_core::Column::Vec3(v) => rendom_core::Column::Vec3(order.iter().map(|&i| v[i]).collect()),
+                rendom_core::Column::Vec4(v) => rendom_core::Column::Vec4(order.iter().map(|&i| v[i]).collect()),
+                rendom_core::Column::Turn(v) => rendom_core::Column::Turn(order.iter().map(|&i| v[i]).collect()),
+            };
+            reordered = reordered.with(name.as_str(), new_col);
+        }
+        reordered
+    };
+    let arrive: Vec<i32> = (0..n)
+        .map(|i| {
+            if n > 1 && spread > 0.0 {
+                -((spread * 48_000.0 * (n - 1 - i) as f64 / (n - 1) as f64).round() as i32)
+            } else {
+                0
+            }
+        })
+        .collect();
+    base.with("arrive", rendom_core::Column::I32(arrive))
 }

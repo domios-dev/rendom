@@ -13,20 +13,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-const SHOW_USAGE: &str = "rendom table show (--scene FILE --object NAME | --file FILE) \
+const SHOW_USAGE: &str = "rendom table show (NAME | --object NAME | --file FILE) [--scene FILE] \
                           [--columns C1,C2] [--ids ID1,ID2] [--offset N] [--limit N] [--json]";
-const FILTER_USAGE: &str = "rendom table filter (--scene FILE --object NAME | --file FILE) \
+const FILTER_USAGE: &str = "rendom table filter (NAME | --object NAME | --file FILE) [--scene FILE] \
                             [--where EXPR]... [--columns C1,C2] [--offset N] [--limit N] \
                             [--count-only] [--json]";
-const SET_USAGE: &str = "rendom table set --scene FILE --object NAME \
+const SET_USAGE: &str = "rendom table set (NAME | --object NAME) [--scene FILE] \
                          ( --where EXPR... | --ids ID1,ID2 | --rows I1,I2 | --all ) \
                          --set COL[.COMP][+|-|*]=VAL [--by NAME] [--expect-rev N] [--dry-run] [--json]";
 const CONVERT_USAGE: &str = "rendom table convert (--dir DIR | --scene FILE | --file FILE) \
                              [--out PATH] [--dry-run] [--json]";
 
 const MAKE_USAGE: &str = "rendom table make ([NAME]... | NAME --builtin KIND [KEY=VALUE]... [--land T | --fall T]) \
-                          --scene FILE [--by NAME] [--expect-rev N] [--dry-run] [--json]";
-const CLEAN_USAGE: &str = "rendom table clean --scene FILE [--yes] [--dry-run] [--json]";
+                          [--scene FILE] [--by NAME] [--expect-rev N] [--dry-run] [--json]";
+const CLEAN_USAGE: &str = "rendom table clean [--scene FILE] [--yes] [--dry-run] [--json]";
 
 const MAKE_ARGS: &[Arg] = &[
     Arg {
@@ -41,7 +41,7 @@ const MAKE_ARGS: &[Arg] = &[
         name: "--builtin",
         value: "KIND",
         required: false,
-        unit: "wall, round_wall, window_frame or scatter",
+        unit: "wall, round_wall, window_frame, scatter or dust",
         default: "what the object says",
         about: "Gives the one object named a table that the engine makes, without a script. If there is no such object it is added, with the keys that follow as in scene add; with.KNOB=VALUE turns a knob. Knobs: rendom guide list tables wall.",
     },
@@ -51,7 +51,7 @@ const MAKE_ARGS: &[Arg] = &[
         required: false,
         unit: "a strike or seconds",
         default: "they stand from the beginning",
-        about: "The stones of a wall fly in, and the last one stops at this time.",
+        about: "The stones of a wall fly in and stop dead at T (calls the same arrival motion as `rendom scene motion add NAME arrival land=T`; edit later with `scene motion set`).",
     },
     Arg {
         name: "--fall",
@@ -64,9 +64,9 @@ const MAKE_ARGS: &[Arg] = &[
     Arg {
         name: "--scene",
         value: "FILE",
-        required: true,
+        required: false,
         unit: "path",
-        default: "none (required)",
+        default: "scene.json in this folder",
         about: "Scene JSON file; its folder holds the scripts and the tables.",
     },
     Arg {
@@ -107,9 +107,9 @@ const CLEAN_ARGS: &[Arg] = &[
     Arg {
         name: "--scene",
         value: "FILE",
-        required: true,
+        required: false,
         unit: "path",
-        default: "none (required)",
+        default: "scene.json in this folder",
         about: "Scene JSON file; the folder tables beside it is looked through.",
     },
     Arg {
@@ -183,11 +183,19 @@ const MADE_ERRORS: &[ErrorDoc] = &[
 
 const SHOW_ARGS: &[Arg] = &[
     Arg {
+        name: "[name]",
+        value: "",
+        required: false,
+        unit: "object name",
+        default: "none (same as --object NAME)",
+        about: "Name of the pieces or points object in --scene (default scene.json).",
+    },
+    Arg {
         name: "--scene",
         value: "FILE",
         required: false,
         unit: "path",
-        default: "none (use with --object, or pass --file)",
+        default: "scene.json in this folder",
         about: "Scene JSON file containing the object.",
     },
     Arg {
@@ -195,7 +203,7 @@ const SHOW_ARGS: &[Arg] = &[
         value: "NAME",
         required: false,
         unit: "object name",
-        default: "none (required with --scene)",
+        default: "none (or pass positional NAME)",
         about: "Name of the pieces or points object in --scene.",
     },
     Arg {
@@ -250,11 +258,19 @@ const SHOW_ARGS: &[Arg] = &[
 
 const FILTER_ARGS: &[Arg] = &[
     Arg {
+        name: "[name]",
+        value: "",
+        required: false,
+        unit: "object name",
+        default: "none (same as --object NAME)",
+        about: "Name of the pieces or points object in --scene (default scene.json).",
+    },
+    Arg {
         name: "--scene",
         value: "FILE",
         required: false,
         unit: "path",
-        default: "none (use with --object, or pass --file)",
+        default: "scene.json in this folder",
         about: "Scene JSON file containing the object.",
     },
     Arg {
@@ -262,7 +278,7 @@ const FILTER_ARGS: &[Arg] = &[
         value: "NAME",
         required: false,
         unit: "object name",
-        default: "none (required with --scene)",
+        default: "none (or pass positional NAME)",
         about: "Name of the pieces or points object in --scene.",
     },
     Arg {
@@ -325,19 +341,27 @@ const FILTER_ARGS: &[Arg] = &[
 
 const SET_ARGS: &[Arg] = &[
     Arg {
+        name: "[name]",
+        value: "",
+        required: false,
+        unit: "object name",
+        default: "none (same as --object NAME)",
+        about: "Name of the pieces or points object whose rows are changed.",
+    },
+    Arg {
         name: "--scene",
         value: "FILE",
-        required: true,
+        required: false,
         unit: "path",
-        default: "none (required)",
+        default: "scene.json in this folder",
         about: "Scene JSON file updated as one revision with undo.",
     },
     Arg {
         name: "--object",
         value: "NAME",
-        required: true,
+        required: false,
         unit: "object name",
-        default: "none (required)",
+        default: "none (or pass positional NAME)",
         about: "Name of the pieces or points object whose rows are changed.",
     },
     Arg {
@@ -1369,18 +1393,17 @@ fn parse_source(
 ) -> Result<TableSource, Error> {
     match (file, scene, object) {
         (Some(f), None, None) => Ok(TableSource::File(PathBuf::from(f))),
-        (None, Some(s), Some(o)) => Ok(TableSource::SceneObject {
-            scene: PathBuf::from(s),
+        (None, scene, Some(o)) => Ok(TableSource::SceneObject {
+            scene: PathBuf::from(scene.unwrap_or_else(|| "scene.json".to_owned())),
             object: o,
         }),
         (Some(_), Some(_), _) | (Some(_), _, Some(_)) => Err(usage_error(
-            "pass either --file FILE or --scene FILE --object NAME, not both",
+            "pass either --file FILE or NAME / --object NAME (with optional --scene FILE), not both",
             usage,
         )),
-        (None, Some(_), None) => Err(usage_error("--scene requires --object NAME", usage)),
-        (None, None, Some(_)) => Err(usage_error("--object requires --scene FILE", usage)),
+        (None, Some(_), None) => Err(usage_error("--scene requires an object NAME or --object NAME", usage)),
         (None, None, None) => Err(usage_error(
-            "pass --file FILE or --scene FILE --object NAME",
+            "pass an object NAME (like `rendom table show tower`) or --file FILE",
             usage,
         )),
     }
@@ -1431,6 +1454,12 @@ fn exec_show(words: &[String]) -> Result<(Value, Vec<String>), Error> {
             "--ids" => &mut ids,
             "--offset" => &mut offset_str,
             "--limit" => &mut limit_str,
+            w if !w.starts_with('-') => {
+                if object.replace(word.clone()).is_some() {
+                    return Err(usage_error(format!("unexpected extra word \"{word}\""), SHOW_USAGE));
+                }
+                continue;
+            }
             _ => return Err(usage_error(format!("unknown flag \"{word}\""), SHOW_USAGE)),
         };
         let value = iter
@@ -1551,6 +1580,12 @@ fn exec_filter(words: &[String]) -> Result<(Value, Vec<String>), Error> {
             "--columns" => &mut columns,
             "--offset" => &mut offset_str,
             "--limit" => &mut limit_str,
+            w if !w.starts_with('-') => {
+                if object.replace(word.clone()).is_some() {
+                    return Err(usage_error(format!("unexpected extra word \"{word}\""), FILTER_USAGE));
+                }
+                continue;
+            }
             _ => return Err(usage_error(format!("unknown flag \"{word}\""), FILTER_USAGE)),
         };
         let value = iter
@@ -1686,6 +1721,12 @@ fn exec_set(words: &[String]) -> Result<(Value, Vec<String>), Error> {
             "--rows" => &mut rows_str,
             "--by" => &mut by,
             "--expect-rev" => &mut expect_rev_str,
+            w if !w.starts_with('-') => {
+                if object.replace(word.clone()).is_some() {
+                    return Err(usage_error(format!("unexpected extra word \"{word}\""), SET_USAGE));
+                }
+                continue;
+            }
             _ => return Err(usage_error(format!("unknown flag \"{word}\""), SET_USAGE)),
         };
         let value = iter
@@ -1697,10 +1738,8 @@ fn exec_set(words: &[String]) -> Result<(Value, Vec<String>), Error> {
         }
     }
 
-    let scene_path = PathBuf::from(
-        scene.ok_or_else(|| usage_error("--scene is required", SET_USAGE))?,
-    );
-    let object_name = object.ok_or_else(|| usage_error("--object is required", SET_USAGE))?;
+    let scene_path = PathBuf::from(scene.unwrap_or_else(|| "scene.json".to_owned()));
+    let object_name = object.ok_or_else(|| usage_error("give an object NAME or --object NAME", SET_USAGE))?;
     if set_raw.is_empty() {
         return Err(usage_error("at least one --set assignment is required", SET_USAGE));
     }
@@ -2462,8 +2501,10 @@ impl Words {
                 return Err(usage_error(format!("{word} was given twice"), usage));
             }
         }
-        let scene = values.get("--scene").map(PathBuf::from);
-        let scene = scene.ok_or_else(|| usage_error("--scene is required", usage))?;
+        let scene = values
+            .get("--scene")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("scene.json"));
         Ok(Self { scene, values, names })
     }
 
@@ -2585,7 +2626,16 @@ fn make_builtin(
     let (rev, scene) = store.load().map_err(of_store)?;
     let mut given = crate::commands::scene::keys_and_values(name, pairs)?;
     let mut knobs = given.remove("with").and_then(|with| with.as_object().cloned()).unwrap_or_default();
-    let motion = motion_of(kind, words)?;
+    let land_raw = match (kind, words.values.get("--land"), words.values.get("--fall")) {
+        ("wall" | "round_wall" | "window_frame", Some(land), None) => Some(land.clone()),
+        (_, None, _) => None,
+        _ => return Err(usage_error("--land is for walls, --fall for scatter", MAKE_USAGE)),
+    };
+    let motion = if land_raw.is_some() {
+        None
+    } else {
+        motion_of(kind, words)?
+    };
     let time = Some(crate::commands::load_time(Some(&words.scene), None, MAKE_USAGE)).and_then(Result::ok).map(|loaded| loaded.time);
     if let Some(at) = words.values.get("--fall").filter(|_| !knobs.contains_key("birth")) {
         let strikes = time.as_ref().map(|time| time.strikes.clone()).unwrap_or_default();
@@ -2651,11 +2701,64 @@ fn make_builtin(
     let mut data = json!({
         "dry_run": words.has("--dry-run"), "scene": label, "revision": rev, "tables": jobs.collect::<Vec<_>>(),
     });
-    if !plan.jobs.is_empty() && !words.has("--dry-run") {
+    let mut after_with_tables = after.clone();
+    let in_memory_tables = if !plan.jobs.is_empty() && !words.has("--dry-run") {
         let made = plan.run("")?;
         data["files"] = made.files.iter().map(|(file, objects)| json!({"file": file, "objects": objects})).collect();
         ops.push(rendom_store::SceneOp::Set { path: "tables".into(), value: made.scene["tables"].clone() });
+        after_with_tables["tables"] = made.scene["tables"].clone();
+        BTreeMap::new()
+    } else if !plan.jobs.is_empty() {
+        // Dry-run: build built-in tables strictly in memory so motion analysis can judge them
+        // without writing any `.rtab` file to disk.
+        plan.build_builtins_in_memory()?
+    } else {
+        BTreeMap::new()
+    };
+
+    // `--land T` calls the exact same arrival motion builder as `rendom scene motion add NAME arrival land=T`.
+    if let Some(land) = land_raw.as_deref() {
+        let (motion_report, _warns) = crate::commands::scene::motion::apply_arrival_for_table_make(
+            &words.scene,
+            &mut after_with_tables,
+            name,
+            land,
+            0.8,
+            time.as_ref(),
+            &in_memory_tables,
+        )?;
+        if let Some(obj) = after_with_tables["objects"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|o| o["name"] == name.as_str()))
+        {
+            if let Some(op_add) = ops.iter_mut().find_map(|o| match o {
+                rendom_store::SceneOp::Add { item, .. } => Some(item),
+                _ => None,
+            }) {
+                if let Some(ops_val) = obj.pointer("/build/operators") {
+                    op_add["build"]["operators"] = ops_val.clone();
+                }
+                if let Some(m_val) = obj.get("motion") {
+                    op_add["motion"] = m_val.clone();
+                }
+            } else {
+                if let Some(ops_val) = obj.pointer("/build/operators") {
+                    ops.push(rendom_store::SceneOp::Set {
+                        path: format!("{name}.build.operators"),
+                        value: ops_val.clone(),
+                    });
+                }
+                if let Some(m_val) = obj.get("motion") {
+                    ops.push(rendom_store::SceneOp::Set {
+                        path: format!("{name}.motion"),
+                        value: m_val.clone(),
+                    });
+                }
+            }
+        }
+        data["motion"] = motion_report;
     }
+
     let strikes = time.map(|time| time.strikes).unwrap_or_default();
     let own = MutateOptions { dry_run: words.has("--dry-run"), expect_rev: Some(rev) };
     let moved = crate::commands::scene::checked(store, &words.scene, &strikes, &ops, &op, &own)?;
