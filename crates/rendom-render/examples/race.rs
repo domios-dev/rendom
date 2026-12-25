@@ -1,6 +1,7 @@
 //! Time, error and sameness of frames with and without the memory and the bake, for the speed of the film.
 //!
 //! - `race time SCENE FRAME...`: milliseconds on the card, alone and with a memory of the frame before.
+//! - `race row SCENE A..B`: these frames one after the other: samples read, room, milliseconds and wall time of each.
 //! - `race same SCENE A..B[/STEP]...`: draws these frames in a row with the memory and without it, and counts bits.
 //! - `race error REF_FOLDER SCENE FRAME...`: against 1,024 samples, which are kept in the folder.
 //!
@@ -91,6 +92,7 @@ fn main() {
                 times(&gpu, &quality, Path::new(path), frame.parse().unwrap());
             }
         }
+        ["row", path, range] => row(&gpu, &quality, Path::new(path), range),
         ["same", path, ranges @ ..] => same(&gpu, &quality, Path::new(path), ranges),
         ["error", folder, path, frames @ ..] => {
             for frame in frames {
@@ -132,14 +134,46 @@ fn times(gpu: &Device, quality: &Quality, path: &Path, frame: u32) {
         let passes = last.report.passes.iter().filter(|p| p.ms > 0.02 * ms);
         let passes: Vec<String> = passes.map(|p| format!("{} {:.0}", p.name, p.ms)).collect();
         println!(
-            "{frame} still {still} bake {bake}: alone {alone:.0} ms (the very first {first:.0}), storing {store:.0}, \
+            "{frame} still {still} bake {bake}, {:.1} GB free: alone {alone:.0} ms (the very first {first:.0}), storing {store:.0}, \
              later {ms:.0} with {} samples read, {:.0} + {:.0} MB, {:.1} M rays; {}",
+            last.remembered.room as f64 / 1e9,
             last.remembered.read,
             last.remembered.bytes as f64 / 1e6,
             r.baked_bytes() as f64 / 1e6,
             last.rays.rays as f64 / 1e6,
             passes.join(", "),
         );
+    }
+}
+
+fn row(gpu: &Device, quality: &Quality, path: &Path, range: &str) {
+    let time = time_of(path);
+    let (a, b) = range.split_once("..").unwrap();
+    for (still, bake) in SWITCHES {
+        if std::env::var("ONLY").is_ok_and(|only| only != format!("{still}{bake}")) {
+            continue;
+        }
+        let scene = scene_of(path, &[("still", still), ("bake", bake)]);
+        let mut r = Renderer::new(gpu, film_of(&scene, &time, path), quality).unwrap();
+        for frame in a.parse().unwrap()..b.parse().unwrap() {
+            let begun = std::time::Instant::now();
+            let started = r.start(frame).unwrap();
+            let handed = begun.elapsed().as_secs_f64() * 1e3;
+            let drawn = r.finish(started).unwrap();
+            let wall = begun.elapsed().as_secs_f64() * 1e3;
+            let (did, gpu_ms) = (&drawn.remembered, drawn.report.gpu_ms);
+            let passes = drawn.report.passes.iter().filter(|p| p.ms > 0.02 * gpu_ms);
+            let passes: Vec<String> = passes.map(|p| format!("{} {:.0}", p.name, p.ms)).collect();
+            println!(
+                "{frame} still {still} bake {bake}: read {} stored {}, {:.1} GB free, card {gpu_ms:.0} ms, wall {wall:.0} \
+                 (before the card {handed:.0}); {} {}",
+                did.read,
+                did.stored,
+                did.room as f64 / 1e9,
+                passes.join(", "),
+                did.why,
+            );
+        }
     }
 }
 
@@ -184,7 +218,13 @@ fn same(gpu: &Device, quality: &Quality, path: &Path, ranges: &[&str]) {
                     let (x, y) = (floats(&a)[0], floats(&b)[0]);
                     let [w, h] = quality.size;
                     let parts = x.len() / (w * h) as usize;
-                    let white = |i: usize| if x[i * parts..][..parts] == y[i * parts..][..parts] { 0u8 } else { 255 };
+                    let white = |i: usize| {
+                        if x[i * parts..][..parts] == y[i * parts..][..parts] {
+                            0u8
+                        } else {
+                            255
+                        }
+                    };
                     let mut out = format!("P5 {w} {h} 255\n").into_bytes();
                     out.extend((0..(w * h) as usize).map(white));
                     std::fs::write(file, out).unwrap();

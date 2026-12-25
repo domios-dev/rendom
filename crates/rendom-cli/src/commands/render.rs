@@ -580,6 +580,9 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
     let mut total_gpu_ms: f64 = 0.0;
     // frames that read something from the memory, the samples they read, and the most bytes it took
     let mut remembered: (u64, u64, u64) = (0, 0, 0);
+    // why the other frames read nothing or not all, and the least room on the card
+    let mut forgotten: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut least_room = u64::MAX;
     let mut pass_totals: BTreeMap<String, (f64, u64)> = BTreeMap::new();
     let mut first_gpu_start: Option<Instant> = None;
     let mut last_gpu_finish: Option<Instant> = None;
@@ -661,6 +664,10 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
                     remembered.0 += u64::from(drawn.remembered.read > 0);
                     remembered.1 += u64::from(drawn.remembered.read);
                     remembered.2 = remembered.2.max(drawn.remembered.bytes);
+                    least_room = least_room.min(drawn.remembered.room);
+                    if !drawn.remembered.why.is_empty() {
+                        *forgotten.entry(drawn.remembered.why).or_default() += 1;
+                    }
                     for p in &drawn.report.passes {
                         let entry = pass_totals.entry(p.name.clone()).or_insert((0.0, 0));
                         entry.0 += p.ms;
@@ -889,10 +896,11 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         .collect();
 
     let status_message = format!(
-        "Finished {}/{} frames (this worker drew {}, {:.1} frames/h, GPU idle {:.1}%).",
+        "Finished {}/{} frames (this worker drew {}, {} of them with remembered light, {:.1} frames/h, GPU idle {:.1}%).",
         progress.done,
         progress.total,
         drawn_by_this_worker,
+        remembered.0,
         progress.frames_per_hour,
         gpu_idle_share * 100.0,
     );
@@ -920,7 +928,8 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         "late_results_ignored": late_ignored,
         "plan": plan_json(&plan),
         "progress": progress_json(&progress),
-        "remembered": {"frames": remembered.0, "samples": remembered.1, "bytes": remembered.2},
+        "remembered": {"frames": remembered.0, "samples": remembered.1, "bytes": remembered.2,
+            "others": forgotten, "least_room": if least_room == u64::MAX { 0 } else { least_room }},
         "gpu_ms": total_gpu_ms,
         "gpu_idle_ms": gpu_idle_ms,
         "loop_wall_ms": loop_wall_ms,
