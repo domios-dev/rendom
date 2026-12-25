@@ -1,6 +1,7 @@
 // The light that leaves each hit towards the eye, and the next ray of the path.
 #include "slots.slang"
 #include "bake.slang"
+#include "edges.slang"
 #if FILM_LIGHT
 #include "film_light.slang"
 #endif
@@ -54,19 +55,34 @@ float3 edge_light(Far l, Hit h, Skin k, float pixel)
 {
     if (l.edges <= 0.0 || l.strength <= 0.0 || h.row == NO_PIECE) return float3(0.0);
     PieceRest r = rest[h.row];
-    float3 p = r.anchor_place + rotate(r.anchor_turn, h.pattern_point), q = 0.5 * r.full_size - abs(p);
+    float3 p = r.anchor_place + rotate(r.anchor_turn, h.pattern_point), half_size = 0.5 * r.full_size, q = half_size - abs(p);
     uint face = q.x <= q.y && q.x <= q.z ? 0 : q.y <= q.z ? 1 : 2, a = (face + 1) % 3, b = (face + 2) % 3;
+    uint2 shape = shape_at(h.row);
+    uint mine = shape.y == 0 ? 0 : shape_own(shape, p, half_size);
+    float4 own = shape.y == 0 ? float4(0.0) : shape_face(shape, mine, half_size);
     float wide = max(l.edge_wide, 1.2 * pixel), thin = l.edge_wide / wide;
     // stone breaks: the line comes and goes
     float worn = 0.55 + 0.9 * smooth_noise((h.pattern_point + h.pattern_offset) / 0.22, 941).height;
     float sum = 0.0;
-    for (uint i = 0; i < 2; i++)
+    for (uint i = 0; i < (shape.y == 0 ? 2 : shape.y); i++)
     {
-        uint side = i == 0 ? a : b;
-        float line = 1.0 - smoothstep(0.35 * wide, wide, max(q[side], 0.0));
-        if (line <= 0.0) continue;
+        float far;
         float3 beyond = float3(0.0);
-        beyond[side] = p[side] < 0.0 ? -1.0 : 1.0;
+        if (shape.y == 0)
+        {
+            uint side = i == 0 ? a : b;
+            far = max(q[side], 0.0);
+            beyond[side] = p[side] < 0.0 ? -1.0 : 1.0;
+        }
+        else
+        {
+            if (i == mine) continue;
+            float4 other = shape_face(shape, i, half_size);
+            far = shape_edge(own, other, p);
+            beyond = other.xyz;
+        }
+        float line = 1.0 - smoothstep(0.35 * wide, wide, far);
+        if (line <= 0.0) continue;
         beyond = rotate(h.turn, rotateBack(r.anchor_turn, beyond));
         sum = max(sum, line * smoothstep(-0.15, 0.75, dot(beyond, way_of(l))));
     }

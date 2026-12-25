@@ -29,6 +29,7 @@ mod bake;
 mod clusters;
 mod kinds;
 mod look;
+mod shapes;
 pub mod styles;
 
 pub use bake::first_cells;

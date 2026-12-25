@@ -123,7 +123,8 @@ pub fn play(
     })
 }
 
-struct Object {
+struct Object<'a> {
+    shapes: (&'a [u32], &'a [rendom_core::Shape]),
     id: ObjectId,
     table: Table,
     graph: rendom_motion::Graph,
@@ -139,7 +140,7 @@ pub struct Player<'a> {
     runner: Runner,
     geometry: Geometry,
     movers: Vec<(Mover, Kernel)>,
-    objects: Vec<Object>,
+    objects: Vec<Object<'a>>,
     look: Look<'a>,
     now: Buffer,
     field_box: [Vec3; 2],
@@ -238,6 +239,7 @@ impl<'a> Player<'a> {
             }
             if let Some((table, graph)) = o.pieces() {
                 objects.push(Object {
+                    shapes: o.shapes(),
                     id: o.id(),
                     rest: table.pieces(o.id())?,
                     table,
@@ -274,7 +276,10 @@ impl<'a> Player<'a> {
                     stone: o.stone,
                     seen: Default::default(),
                     casts: true,
-                    shapes: Default::default(),
+                    shapes: rendom_geometry::Shapes {
+                        of: o.shapes.0,
+                        list: o.shapes.1,
+                    },
                 })
                 .collect(),
             planes,

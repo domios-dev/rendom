@@ -222,6 +222,7 @@ struct LookFrame {
     softens: u32,
     calms: u32,
     place_shaft: u32,
+    shapes: u32,
     shafts: u32,
 }
 
@@ -526,6 +527,7 @@ pub struct Look<'a> {
     families: BTreeMap<Name, Family>,
     film_looks: Vec<Name>,
     panes: Vec<Panes>,
+    faces: crate::shapes::Faces,
     /// No shader of the film asks for the time.
     timeless: bool,
 }
@@ -610,6 +612,8 @@ struct Buffers {
     spots: BufferId,
     film: Vec<BufferId>,
     film_all: BufferId,
+    shape_rows: BufferId,
+    shape_faces: BufferId,
     places: Vec<LampAt>,
     clusters: Vec<Cluster>,
     objects: u32,
@@ -826,6 +830,7 @@ impl<'a> Look<'a> {
             families,
             film_looks,
             panes,
+            faces: crate::shapes::faces(film.scene)?,
             timeless,
         })
     }
@@ -1022,6 +1027,8 @@ impl<'a> Look<'a> {
             spots: list(g, "spots", &spots),
             film,
             film_all: list(g, "film values", &(self.film.values)(m.state, None)),
+            shape_rows: list(g, "faces of rows", &self.faces.rows),
+            shape_faces: list(g, "faces", &self.faces.all),
             places,
             clusters,
             spot_count: spots.len() as u32,
@@ -1308,6 +1315,7 @@ impl<'a> Look<'a> {
             softens: 0,
             calms: 0,
             place_shaft,
+            shapes: u32::from(!self.faces.rows.is_empty()),
             shafts: u32::from(self.has_shafts()),
         }
     }
@@ -1465,6 +1473,8 @@ impl<'a> Look<'a> {
                     .read("named", v.named)
                     .read("paths", paths)
                     .read("rest", rest)
+                    .read("shape_rows", v.shape_rows)
+                    .read("shape_faces", v.shape_faces)
                     .read("casts", v.casts)
                     .read("film_values", values);
                 for (number, name) in ["plains", "stones", "waters", "panes", "metals"]
@@ -1542,6 +1552,8 @@ impl<'a> Look<'a> {
                 .read("bake_first", bake_first)
                 .read("baked", baked)
                 .read("rest", rest)
+                .read("shape_rows", v.shape_rows)
+                .read("shape_faces", v.shape_faces)
                 .read("hits", hits)
                 .read("shown", shown)
                 .read("stage", v.stage)

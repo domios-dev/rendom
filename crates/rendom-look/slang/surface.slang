@@ -21,6 +21,7 @@ StructuredBuffer<Metal> metals;
 #include "film_surface.slang"
 #endif
 #if FAMILY != 0 && FAMILY != 2 && FAMILY != 5
+#include "edges.slang"
 StructuredBuffer<PieceRest> rest;
 
 // The hit in the unturned space of the pattern.
@@ -40,7 +41,7 @@ Inside own_of(Hit h)
     {
         PieceRest r = rest[h.row];
         o.from_middle = r.anchor_place + rotate(r.anchor_turn, h.pattern_point);
-        o.edge = block_edge(o.from_middle, r.full_size);
+        o.edge = piece_edge(h.row, o.from_middle, r.full_size);
     }
     o.normal = rotateBack(h.turn, h.normal);
     o.point = h.pattern_point + h.pattern_offset;
@@ -117,6 +118,8 @@ void main(uint3 id : SV_DispatchThreadID)
     s.is_lamp = 0;
 #elif FAMILY == 1
     Inside o = own_of(h);
+    // the bevel of a shape is edge from side to side; a box has none in its faces
+    if (h.row != NO_PIECE && shape_at(h.row).y != 0) o.edge = max(o.edge - stones[n.slot].bevel, 0.0);
     Skin k = stone(o.point, o.normal, rotateBack(h.turn, float3(0, 0, 1)), o.edge, pixel, h.seed, stones[n.slot]);
     k.normal = rotate(h.turn, k.normal);
     s = shown_of(k, h.colour, 0.0);

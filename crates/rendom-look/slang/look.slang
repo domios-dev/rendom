@@ -53,6 +53,7 @@ struct LookFrame
     uint softens;                         // 1: the light that soften.slang may smooth is also summed by itself
     uint calms;                           // 1: the same for the light that calm.slang may spread
     uint place_shaft;                     // shadow ray from a point in the fog to a light far away
+    uint shapes;                          // 1: some pieces are no boxes, see edges.slang
     uint shafts;                          // 1: what is missing in the fog is summed by itself, see shade.slang
 };
 ConstantBuffer<LookFrame> frame;
