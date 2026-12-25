@@ -1306,6 +1306,12 @@ fn every_non_gpu_example_in_guide_and_help_runs_and_matches_form() {
             std::fs::copy(&file, film.path().join(file.file_name().unwrap())).unwrap();
         }
         seed_voice_and_history(film.path(), name);
+        if name == "scene letters set" {
+            // the film of the tests has no words yet
+            let words = "scene letters add title text=AUTUMN height=0.8 at=[0,-9,20] hangs=air --by anna";
+            let out = run_rendom(&words.split(' ').collect::<Vec<_>>(), Some(film.path()));
+            assert_eq!(out.code, 0, "{}", out.stdout);
+        }
         let out = run_rendom(&arg_refs, Some(film.path()));
         assert_eq!(out.code, 0, "help example `{line}` failed:\n{}", out.stdout);
         ran_count += 1;

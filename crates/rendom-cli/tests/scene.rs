@@ -409,6 +409,7 @@ const CHANGES: &[(&str, bool)] = &[
     ("scene unlock keep", false),
     ("scene undo", true),
     ("scene letters add title text=Oak height=0.5 at=[0,-9,20] hangs=air", false),
+    ("scene letters set title text=Elm", false),
     ("scene motion add west arrival land=1.0 flight=0.6 from=[12,0,12]", false),
     ("scene motion set west.fly.flight 0.5", false),
     ("scene motion rm west", false),
@@ -465,6 +466,9 @@ fn every_change_needs_a_name_has_a_dry_run_and_changes_nothing_when_said_twice()
         }
         if line.starts_with("scene motion set ") || line.starts_with("scene motion rm ") {
             film.ok("scene motion add west arrival land=1.0 flight=0.6 from=[12,0,12] --by anna");
+        }
+        if line.starts_with("scene letters set ") {
+            film.ok("scene letters add title text=Oak height=0.5 at=[0,-9,20] hangs=air --by anna");
         }
         let folder = film.folder.path();
         let start = files(folder);
@@ -1307,6 +1311,35 @@ fn words_become_a_thing_of_the_scene() {
     // words move as a solid does
     film.ok("scene motion add title arrival land=1.0 flight=0.6 from=[3,0,3] --by anna");
     film.ok("scene motion show title");
+
+    // Other words: motion, place and look stay, and so does what nobody names.
+    let object = |film: &Film| {
+        let scene: Value = serde_json::from_str(&film.read("scene.json")).unwrap();
+        let objects = scene["objects"].as_array().unwrap().clone();
+        objects.into_iter().find(|o| o["name"] == "title").unwrap()
+    };
+    let before = object(&film);
+    let answer = film.ok(r#"scene letters set title text="Лес" --by anna"#);
+    assert_eq!(answer["data"]["letters"]["words"], json!(["Лес"]));
+    assert_eq!(answer["data"]["letters"]["font"], "Caveat", "the font stays");
+    let after = object(&film);
+    assert_eq!(after["build"]["operators"], before["build"]["operators"]);
+    assert_eq!(after["build"]["extra"], before["build"]["extra"]);
+    assert_ne!(after["build"]["layer"], before["build"]["layer"]);
+    assert_eq!((&after["at"], &after["size"][1]), (&before["at"], &before["size"][1]));
+    let lower = |o: &Value| o["size"][2].as_f64().unwrap();
+    assert!(lower(&after) < lower(&before), "one line instead of two");
+    film.ok("scene letters set title height=1 --by anna");
+    let larger = object(&film);
+    assert!((lower(&larger) / lower(&after) - 2.0).abs() < 0.01, "{larger}");
+    let files = layers().len();
+    film.refused("scene letters set title text=☃ --by anna", 6, "letters.missing_character");
+    film.refused("scene letters set title look=gold --by anna", 2, "cli.usage");
+    film.refused("scene letters set cube text=Oak --by anna", 3, "scene.unknown_name");
+    film.ok("scene letters set title text=Oak --by anna --dry-run");
+    assert_eq!(layers().len(), files, "what is refused or only tried leaves no file");
+    film.ok("scene undo --by anna");
+    assert_eq!(object(&film), after);
 }
 
 #[test]
