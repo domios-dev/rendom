@@ -63,7 +63,6 @@ pub fn render_glow_sign_scene(
     };
 
     let h_m = layer.cap_height;
-    let weight_off = settings.weight_offset_m(h_m);
     let halo_m = settings.halo_m(h_m).max(1e-4);
     // Perceptually linear glow intensity curve across 0.0 .. 1.0 .. 2.0 stops.
     let glow_norm = (settings.glow / 2.0).clamp(0.0, 1.0);
@@ -103,8 +102,8 @@ pub fn render_glow_sign_scene(
                             let lx = hit[0] - sign_center[0];
                             let lz = hit[2] - sign_center[2];
 
-                            let d_sharp = layer.sample_sharp(lx, lz) - weight_off;
-                            let d_true = (layer.sample_true(lx, lz) - weight_off).max(0.0);
+                            let d_sharp = layer.sample_sharp(lx, lz);
+                            let d_true = layer.sample_true(lx, lz).max(0.0);
 
                             let aa = (px_size_at_sign * 0.65).max(1e-5);
                             let coverage = smoothstep(aa, -aa, d_sharp);
@@ -176,7 +175,6 @@ pub fn render_solid_shadow_scene(
     let text_h = (layer.ink_bounds[3] - layer.ink_bounds[1]).max(0.1);
     let thickness_m = settings.thickness_m(h_m);
     let bevel_m = settings.effective_bevel_m(h_m);
-    let weight_off = settings.weight_offset_m(h_m);
 
     // Place the solid letters standing upright above a stone ledge and slightly forward of a
     // dark slate masonry wall so the warm key light casts a bold, grounded 3D shadow.
@@ -228,7 +226,7 @@ pub fn render_solid_shadow_scene(
     let mut mask_out = vec![0.0f32; w * h];
 
     let eval_letters = |p: Vec3| -> f32 {
-        layer.sample_solid_3d(p, thickness_m, bevel_m, weight_off)
+        layer.sample_solid_3d(p, thickness_m, bevel_m)
     };
 
     let scene_sdf = |p: Vec3| -> (f32, u8) {

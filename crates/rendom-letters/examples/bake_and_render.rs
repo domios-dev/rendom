@@ -328,17 +328,13 @@ fn build_knob_sheet() -> Image {
         true,
     );
 
-    // Pre-bake base distance layers for knobs that do not change layout (weight, thickness, bevel, glow, halo).
+    // Pre-bake base distance layers for knobs that do not change layout (thickness, bevel, glow, halo).
     let mut base_set = LetteringSettings::default();
     base_set.fine.resolution = 150.0;
     let base_written_layout =
         set_text(&written, &TextSpec::new("It isn't there\nat all.", 1.0).with_settings(base_set))
             .unwrap();
     let base_written_layer = build_distance_layer(&base_written_layout).unwrap();
-
-    let base_plain_layout =
-        set_text(&plain, &TextSpec::new("WINTER\nCASTLE", 1.0).with_settings(base_set)).unwrap();
-    let base_plain_layer = build_distance_layer(&base_plain_layout).unwrap();
 
     let solid_knob_layout =
         set_text(&plain, &TextSpec::new("CASTLE", 1.0).with_settings(base_set)).unwrap();
@@ -386,17 +382,20 @@ fn build_knob_sheet() -> Image {
 
             let tile_img = match spec.name {
                 "weight" => {
-                    render_flat_sign_tile(&base_plain_layer, &s, tile_w, tile_h)
+                    // the weight is a part of the layer
+                    let lay = set_text(&plain, &TextSpec::new("WINTER\nCASTLE", 1.0).with_settings(s)).unwrap();
+                    let lyr = build_distance_layer(&lay).unwrap();
+                    render_flat_sign_tile(&lyr, tile_w, tile_h)
                 }
                 "spacing" => {
                     let lay = set_text(&plain, &TextSpec::new("WINTER SKY", 1.0).with_settings(s)).unwrap();
                     let lyr = build_distance_layer(&lay).unwrap();
-                    render_flat_sign_tile_fixed_scale(&lyr, &s, 8.6, tile_w, tile_h)
+                    render_flat_sign_tile_fixed_scale(&lyr, 8.6, tile_w, tile_h)
                 }
                 "line_gap" => {
                     let lay = set_text(&written, &TextSpec::new("It isn't there\nat all.", 1.0).with_settings(s)).unwrap();
                     let lyr = build_distance_layer(&lay).unwrap();
-                    render_flat_sign_tile_fixed_scale(&lyr, &s, 7.6, tile_w, tile_h)
+                    render_flat_sign_tile_fixed_scale(&lyr, 7.6, tile_w, tile_h)
                 }
                 "thickness" | "bevel" => {
                     let mut s3 = s;
@@ -440,17 +439,15 @@ fn build_knob_sheet() -> Image {
 
 fn render_flat_sign_tile(
     layer: &DistanceLayer,
-    settings: &LetteringSettings,
     width: u32,
     height: u32,
 ) -> Image {
     let span_x = (layer.ink_bounds[2] - layer.ink_bounds[0]).max(0.1);
-    render_flat_sign_tile_fixed_scale(layer, settings, span_x * 1.25, width, height)
+    render_flat_sign_tile_fixed_scale(layer, span_x * 1.25, width, height)
 }
 
 fn render_flat_sign_tile_fixed_scale(
     layer: &DistanceLayer,
-    settings: &LetteringSettings,
     view_width_m: f32,
     width: u32,
     height: u32,
@@ -458,14 +455,13 @@ fn render_flat_sign_tile_fixed_scale(
     let w = width as usize;
     let h = height as usize;
     let px_per_m = (width as f32 / view_width_m).min(height as f32 / 3.4);
-    let weight_off = settings.weight_offset_m(layer.cap_height);
     let aa = 0.7 / px_per_m;
     let mut rgb = vec![0u8; w * h * 3];
     for py in 0..h {
         let wz = (height as f32 * 0.5 - (py as f32 + 0.5)) / px_per_m;
         for px in 0..w {
             let wx = ((px as f32 + 0.5) - width as f32 * 0.5) / px_per_m;
-            let d = layer.sample_sharp(wx, wz) - weight_off;
+            let d = layer.sample_sharp(wx, wz);
             let t = ((aa - d) / (2.0 * aa)).clamp(0.0, 1.0);
             let cov = t * t * (3.0 - 2.0 * t);
             let bg = [20.0f32, 32.0, 56.0];

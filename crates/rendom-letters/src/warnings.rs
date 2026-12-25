@@ -6,7 +6,7 @@
 //!    measured from a rendered picture and the word mask.
 
 use crate::error::refused;
-use crate::setting::{LayoutText, PlacedWord};
+use crate::setting::PlacedWord;
 use rendom_core::math::{Turn, Vec3, add, rotate, turn_around};
 use rendom_core::{Camera, Error, Tick};
 use rendom_image::{Image, PixelBuffer};
@@ -118,7 +118,7 @@ impl FramingReport {
 /// through [`Camera::screen`], so a word cut off at the edge is found and a word just inside
 /// the edge is not falsely flagged.
 pub fn check_framing(
-    layout: &LayoutText,
+    words: &[PlacedWord],
     placement: &LetteringPlacement,
     camera: &Camera,
     frame_size: [u32; 2],
@@ -133,7 +133,7 @@ pub fn check_framing(
     let mut worst = FramingSeverity::Ok;
     let mut overall_box: Option<[f32; 4]> = None;
 
-    for word in &layout.words {
+    for word in words {
         let proj = project_box(word.bounds, half_y, placement, camera, aspect);
         if let Some(sb) = proj.screen_box {
             overall_box = Some(match overall_box {
