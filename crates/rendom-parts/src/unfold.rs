@@ -1429,7 +1429,9 @@ pub(crate) fn apply_motion_to_member(
         .and_then(Value::as_str)
         .unwrap_or("solid")
         .to_owned();
-    if matches!(kind.as_str(), "plane" | "field") {
+    // a named shape moves like a solid, a part of the one field of the film does not
+    let named = kind == "field" && build_map.contains_key("shape");
+    if matches!(kind.as_str(), "plane" | "field") && !named {
         return Ok(());
     }
 
@@ -1444,7 +1446,7 @@ pub(crate) fn apply_motion_to_member(
         table_motions.insert(member_name, Value::Object(overlay));
     }
 
-    if matches!(kind.as_str(), "solid" | "letters")
+    if (named || matches!(kind.as_str(), "solid" | "letters"))
         && let Some(extra_src) = motion_map.get("extra").and_then(Value::as_object)
     {
         let extra_dst = build_map

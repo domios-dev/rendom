@@ -40,13 +40,13 @@ fn a_check_copies_no_table() {
             .with("arrive", Column::I32(vec![0; ROWS]));
         let table = match &object.build {
             Build::Pieces { .. } => table.with("full_size", vec3()),
-            Build::Field => table.with("rest_radius", Column::F32(vec![1.0; ROWS])),
+            Build::Field { .. } => table.with("rest_radius", Column::F32(vec![1.0; ROWS])),
             _ => continue,
         };
         size = table.columns.values().map(|c| c.bytes().len()).sum();
         let operators = Default::default();
         object.build = match object.build {
-            Build::Field => Build::Points { table, operators },
+            Build::Field { .. } => Build::Points { table, operators },
             _ => Build::Pieces { table, operators, shapes: vec![] },
         };
     }

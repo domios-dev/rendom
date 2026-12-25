@@ -607,6 +607,43 @@ pub struct Shot {
     pub camera: Vec<CameraKey>,
 }
 
+impl Scene {
+    /// A shape by its name: of the engine or of this film.
+    pub fn shape(&self, name: &Name) -> Option<FieldShape> {
+        let own = self.film.shapes.iter().find(|shape| shape.name == *name);
+        own.cloned().or_else(|| FieldShape::find(name.as_str()))
+    }
+
+    /// The named shape of an object and its values, one for each value of the shape: a track `<object>.<value>` in
+    /// `tracks`, else what the object sets, else the default. `None` for every other object.
+    pub fn shape_of(
+        &self,
+        object: &Object,
+        tracks: &BTreeMap<Name, f32>,
+    ) -> Result<Option<(FieldShape, Vec<f32>)>, Error> {
+        let Build::Field {
+            shape: Some(name),
+            set,
+            ..
+        } = &object.build
+        else {
+            return Ok(None);
+        };
+        // `Scene::check` has refused a name that nobody knows
+        let Some(shape) = self.shape(name) else {
+            return Ok(None);
+        };
+        let mut values = shape.values_of(set)?;
+        for (value, knob) in values.iter_mut().zip(&shape.values) {
+            let track = Name::new(&format!("{}.{}", object.name, knob.name));
+            if let Some(moved) = track.ok().and_then(|track| tracks.get(&track)) {
+                *value = *moved;
+            }
+        }
+        Ok(Some((shape, values)))
+    }
+}
+
 impl Object {
     /// Its number on the card.
     pub fn id(&self) -> ObjectId {

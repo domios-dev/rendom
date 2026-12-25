@@ -5,9 +5,9 @@ use crate::parts::{self, Film, Moment, Pieces, World};
 use crate::shaders::{Shaders, names, values};
 use rendom_core::math::Vec3;
 use rendom_core::attribute::Kind;
-use rendom_core::{Error, Tick};
+use rendom_core::{Error, Knob, Tick};
 use rendom_geometry::{
-    Compile, Copies, Counts, Field, HIT_BYTES, Layer, Letters, Model, Now, Pieces as Stones, Plane,
+    Compile, Copies, Counts, Field, Form, FormKind, HIT_BYTES, Layer, Letters, Model, Now, Pieces as Stones, Plane,
     Seen, Shapes, World as There, stone_of,
 };
 use rendom_gpu::{Buffer, Kernel};
@@ -92,6 +92,29 @@ impl Geometry {
                 bevel,
             })
         };
+        // Only the kinds this film uses are compiled, in the order of their names.
+        let mut kinds: BTreeMap<_, FormKind> = BTreeMap::new();
+        let mut named = Vec::new();
+        for group in &world.groups {
+            let own = scene.objects.iter().find(|o| o.id() == group.object);
+            let own = own.map_or(Ok(None), |object| scene.shape_of(object, &BTreeMap::new()))?;
+            if let Some((shape, _)) = &own
+                && !kinds.contains_key(&shape.name)
+            {
+                let file = shape.file.as_ref().map(|file| shaders.film_file(file));
+                let kind = FormKind {
+                    shape: shape.clone(),
+                    file: file.transpose()?,
+                };
+                kinds.insert(shape.name.clone(), kind);
+            }
+            named.push(own);
+        }
+        let form = |own: &Option<(rendom_kit::Shape, Vec<f32>)>| -> Option<usize> {
+            let (shape, _) = own.as_ref()?;
+            kinds.keys().position(|name| *name == shape.name)
+        };
+        let numbers: Vec<Option<usize>> = named.iter().map(form).collect();
         let bodies = scene.models.values().map(|objects| {
             let rest = objects.iter().map(|object| {
                 let (table, _) = object.pieces().expect("a model is made of pieces");
@@ -134,7 +157,17 @@ impl Geometry {
             .map(|group| object(group).map_or(Vec::new(), of))
             .collect();
         let mut pieces = Vec::new();
-        for ((rest, group), of) in rest.iter().zip(&world.groups).zip(&of) {
+        let named = named.iter().zip(&numbers);
+        let forms: Vec<Option<Form>> = named
+            .map(|(own, number)| {
+                let (_, values) = own.as_ref()?;
+                Some(Form {
+                    kind: (*number)?,
+                    values,
+                })
+            })
+            .collect();
+        for (((rest, group), of), form) in rest.iter().zip(&world.groups).zip(&of).zip(forms) {
             let object = scene.objects.iter().find(|o| o.id() == group.object);
             let look = object.and_then(|object| scene.looks.get(&object.look));
             let copies = group.copies.then(|| Copies {
@@ -154,7 +187,7 @@ impl Geometry {
                         of,
                         list,
                         letters: words(object),
-                        form: None,
+                        form,
                     }
                 }),
                 stone: look.map_or(Ok(None), |look| stone_of(look.kind.as_str(), &look.values))?,
@@ -176,6 +209,7 @@ impl Geometry {
                 .map(|o| Plane::new(o.id(), o.at, o.turn(), o.size).seen_by(seen(o.seen), o.casts))
                 .collect(),
             field,
+            forms: kinds.values().cloned().collect(),
             joined: Some(world.rest.clone()),
         };
         let gpu = shaders.gpu().clone();
@@ -195,6 +229,26 @@ impl Geometry {
     pub fn copies(&self) -> Option<Buffer> {
         let (_, buffer) = self.own.copies()?;
         Some(buffer.clone())
+    }
+
+    /// The values of all named shapes at a moment, in the order of the groups. Empty when no track belongs to one; with a
+    /// track they are given at every moment, or those of the moment before would stay.
+    fn form_values(&self, moment: &Moment) -> Result<Vec<f32>, Error> {
+        let (scene, state) = (moment.film.scene, moment.state);
+        let mut all = Vec::new();
+        let mut moved = false;
+        for group in &self.groups {
+            let object = scene.objects.iter().find(|o| o.id() == group.object);
+            let Some(object) = object else { continue };
+            let Some((shape, now)) = scene.shape_of(object, &state.values)? else {
+                continue;
+            };
+            let track = |knob: &Knob| format!("{}.{}", object.name, knob.name);
+            let known = |name: String| scene.tracks.keys().any(|track| track.as_str() == name);
+            moved |= shape.values.iter().map(track).any(known);
+            all.extend(now);
+        }
+        Ok(if moved { all } else { Vec::new() })
     }
 
     fn now(&self) -> &Now {
@@ -247,7 +301,11 @@ impl parts::Geometry for Geometry {
             values: Some(upload(passes, "values", &values(moment.state, None))),
             lean: pieces.values.iter().find(|value| value.name.as_str() == "lean" && value.kind == Kind::Vec3).map(|value| value.buffer),
         };
+        let forms = self.form_values(moment)?;
         let now = self.now.as_mut().expect("begin comes before the samples");
+        if !forms.is_empty() {
+            now.form_values(upload(passes, "values of shapes", &forms));
+        }
         now.sample(passes, Some(pieces.now), at).map_err(of_card)
     }
 

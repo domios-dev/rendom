@@ -655,6 +655,28 @@ pub(crate) fn check_located(
         }
     }
 
+    // A value of a shape stays in its range all the way, for no way between two keys leaves them.
+    for (_, object) in &all {
+        let Build::Field {
+            shape: Some(shape), ..
+        } = &object.build
+        else {
+            continue;
+        };
+        let shape = shapes.iter().find(|known| known.name == *shape);
+        for knob in shape.iter().flat_map(|shape| &shape.values) {
+            let name = format!("{}.{}", object.name, knob.name);
+            let track = scene.tracks.iter().find(|(track, _)| track.as_str() == name);
+            for (k, key) in track.iter().flat_map(|(_, track)| track.keys.iter().enumerate()) {
+                if let Err(mut error) = knob.setting(Some(rendom_core::Setting::Number(key.value))) {
+                    error.message = format!("track \"{name}\", key {k}: {}", error.message);
+                    let path = format!("/tracks/{name}");
+                    errors.push(locate(error, &format!("{path}/{k}"), &path));
+                }
+            }
+        }
+    }
+
     for (name, track) in &scene.tracks {
         if track.keys.is_empty() {
             errors.push(locate(

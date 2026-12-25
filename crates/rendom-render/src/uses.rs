@@ -33,7 +33,7 @@ use rendom_scene::{
     Build, Film, FrameState, LayerFile, Look, Object, Picture, Scene, camera_rests, state_at,
 };
 use rendom_sim::Bake;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 /// Part of every identity: with another way of calculating, old frames are outdated.
@@ -261,6 +261,7 @@ fn parts<'a>(
         picture_values,
         picture_spared,
         operators,
+        shapes: _, // what they give stands at the objects that name them, their files among the shaders
     } = film;
     // Looks that something is made of, also by way of a model.
     let made: BTreeSet<&Name> = tables
@@ -476,7 +477,21 @@ fn thing<'a>(
             ("points", json(&(rest, at)), Vec::new())
         }
         Build::Plane => ("plane", json(&(at, yaw, size)), Vec::new()),
-        Build::Field => ("field", json(&(at, yaw, size)), Vec::new()),
+        Build::Field { shape: None, .. } => ("field", json(&(at, yaw, size)), Vec::new()),
+        Build::Field {
+            shape: Some(_),
+            set: _,  // with the defaults, below; a track that moves one is among the tracks
+            seed: _, // of the piece
+            extra: _,
+            operators: _,
+        } => {
+            let (table, _) = table.expect("a named shape is one piece");
+            let rest = table.pieces(object.id())?;
+            let rest = Digest::of(bytemuck::cast_slice(&rest));
+            let shape = scene.shape_of(object, &BTreeMap::new())?;
+            let shape = shape.map(|(shape, values)| (shape.name, shape.file, values));
+            ("pieces", json(&rest), json(&("shape", shape)))
+        }
     };
     let rows = table.map_or(0, |(table, _)| table.rows() as u64);
     let pane = looks

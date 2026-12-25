@@ -152,7 +152,7 @@ mod tests {
             shape: serde_json::from_str(bell).unwrap(),
             file: Some(file),
         });
-        let mut compiler = Compiler::new();
+        let compiler = Compiler::new();
         for name in ["trace", "shadow"] {
             for (letters, copies) in [(0, 0), (1, 4)] {
                 let source = ShaderSource::file(format!("{SLANG_FOLDER}/{name}.slang"));

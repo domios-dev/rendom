@@ -90,6 +90,7 @@ fn ask(world: &World, now: PieceNow, landed: usize, rays: &[Ray]) -> (Vec<Vec<Hi
         field: [[0.0; 3]; 2],
         pixel: 1e-3,
         values: None,
+        lean: None,
     };
     frame.sample(&mut g, Some(places), moment).unwrap();
     let count = rays.len() as u32;
