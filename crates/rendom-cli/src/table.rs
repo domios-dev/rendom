@@ -431,7 +431,7 @@ const CORE_COMMANDS: &[Command] = &[
     Command {
         path: &["guide"],
         topic: "start",
-        summary: "Show the one-screen overview, read a manual topic, or write its example picture.",
+        summary: "Show the overview, read a topic, or write its picture.",
         usage: "rendom guide [topic] [--picture [FILE]] [--json]",
         args: GUIDE_ARGS,
         example: Example {
@@ -447,7 +447,7 @@ const CORE_COMMANDS: &[Command] = &[
     Command {
         path: &["guide", "list"],
         topic: "start",
-        summary: "List live engine choices (one line each; pass a name for details).",
+        summary: "List live engine choices; a name gives its details.",
         usage: "rendom guide list [kind] [name] [--json]",
         args: GUIDE_LIST_ARGS,
         example: Example {
