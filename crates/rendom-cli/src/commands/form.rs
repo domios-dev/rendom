@@ -330,11 +330,18 @@ fn answer(words: &Words) -> Answer {
     let start = Instant::now();
     let mut written = None;
     let mut card = None;
+    // one for the whole command, and none for what the processor can do
+    let device = std::cell::OnceCell::new();
+    let gpu = || -> Result<&rendom_gpu::Device, Error> {
+        if device.get().is_none() {
+            let _ = device.set(open_gpu()?);
+        }
+        Ok(device.get().expect("just opened"))
+    };
     let open = |file: Option<&Path>| -> Result<Field, Error> {
-        let gpu = open_gpu()?;
         match file {
-            None => Field::new(&gpu, film, ticks[0]),
-            Some(file) => Field::of_file(&gpu, film, file, ticks[0]),
+            None => Field::new(gpu()?, film, ticks[0]),
+            Some(file) => Field::of_file(gpu()?, film, file, ticks[0]),
         }
     };
     match &what {
@@ -366,7 +373,7 @@ fn answer(words: &Words) -> Answer {
         }
     }
     let mut paint = match &what {
-        What::Part(object) if coloured => Paint::new(&open_gpu()?, film, object)?,
+        What::Part(object) if coloured => Paint::new(gpu()?, film, object)?,
         _ => None,
     };
     if coloured && paint.is_none() {
