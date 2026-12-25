@@ -41,16 +41,24 @@ Stone carvedStone(Stone s, float pixel)
     return s;
 }
 
+// How far the stone is set into its box. It stays while facets and grain fade and goes with the
+// last of the relief: so the stone keeps its mean place, and neighbours do not change their order.
+float carvedInset(Stone s, float pixel)
+{
+    float reach = stone_reach(s);
+    return reach * carvedShare(max(edgeDepth(s), reach), pixel);
+}
+
 float3 stonePoint(Block b, float3 p) { return rotateBack(b.anchor_turn, p + b.to_anchor) + b.pattern_offset; }
 
-// `s` comes from carvedStone.
-float carvedDistance(Block b, Stone s, float3 p, float pixel)
+// `s` comes from carvedStone and `inset` from carvedInset.
+float carvedDistance(Block b, Stone s, float inset, float3 p, float pixel)
 {
     // as `block_distance`, and without facets and grain where they have faded: they are most of the work
     float3 point = stonePoint(b, p);
     float d = block_shape(p, b.size, point, b.seed, s), reach = stone_reach(s), split;
-    if (reach <= 0.0 || d > 2.0 * reach) return d;
-    return d - stone_relief(point, pixel, b.seed, s, CARVE_SETS, split).height + reach;
+    if (reach <= 0.0 || d > 2.0 * reach) return d + (inset - reach);
+    return d - stone_relief(point, pixel, b.seed, s, CARVE_SETS, split).height + inset;
 }
 
 // Deeper than this under each side of its box a stone is solid, whatever its relief, bevels and
@@ -75,7 +83,7 @@ struct Carved
 Carved carve(Block b, Stone s, float pixel, float3 from, float3 way, float t, float end, float3 face, bool any)
 {
     Carved c = { false, false, t, face };
-    float edges = carvedShare(edgeDepth(s), pixel);
+    float edges = carvedShare(edgeDepth(s), pixel), inset = carvedInset(s, pixel);
     s = carvedStone(s, pixel);
     // Each question to the relief is dear, so the ray goes no finer than a picture can show. A
     // ray that comes from outside stops a tenth of a pixel before the stone; one that starts in
@@ -90,7 +98,7 @@ Carved carve(Block b, Stone s, float pixel, float3 from, float3 way, float t, fl
     {
         bool halving = halves > 0;
         float at = halving ? 0.5 * (before + t) : t;
-        float there = side * carvedDistance(b, s, from + way * at, pixel);
+        float there = side * carvedDistance(b, s, inset, from + way * at, pixel);
         if (halving)
         {
             if (there < 0.0) { t = at; d = there; } else { before = at; last = there; }

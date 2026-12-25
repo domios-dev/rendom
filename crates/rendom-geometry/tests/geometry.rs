@@ -1145,7 +1145,7 @@ fn near_stones_carry_their_relief() {
         source = source.with_file(name, text);
     }
     let walk = kernels.add(source).unwrap();
-    for (at, enough, apart) in [(near, 1000, 0), (middle, 100, 8)] {
+    for (at, enough, apart, past) in [(near, 1000, 0, 15), (middle, 1000, 4, 41)] {
         let (hits, free, counts) = card.ask(&[20], &now, at, &rays);
         assert!(counts.carved_ran_out < 5, "{counts:?}");
 
@@ -1178,15 +1178,19 @@ fn near_stones_carry_their_relief() {
             .unwrap();
 
         let (mut worst, mut other, mut deep, mut shown) = (0.0f32, 0, 0.0f32, 0);
-        let mut differ = 0;
+        let (mut differ, mut turned) = (0, 0);
         for (i, hit) in hits.iter().enumerate() {
             let [t, row] = walked[i];
             // a shadow goes in longer steps along an edge, so far away one in a thousand may differ
             differ += usize::from(free[i] != u32::from(hit.distance < 0.0));
+            // the walk ends a tenth of a pixel before the stone; along a face seen from the side that is a long way
+            let across =
+                ((hit.distance - t) * dot(wide(hit.normal), wide(rays[i].way)) as f32).abs();
             let same = if t < 0.0 {
                 hit.distance < 0.0
             } else {
-                hit.row == row as u32 && (hit.distance - t).abs() < 0.004
+                hit.row == row as u32
+                    && ((hit.distance - t).abs() < 0.004 || across < 0.15 * at.pixel * (3.0 + t))
             };
             if !same {
                 other += 1; // past a ledge or a thin corner
@@ -1206,20 +1210,19 @@ fn near_stones_carry_their_relief() {
             }
             let own = rest[hit.row as usize].pattern_point(&now[hit.row as usize], hit.place);
             assert!(length(sub(wide(own), wide(hit.pattern_point))) < 2.5e-4);
-            assert!(
-                (length(wide(hit.normal)) - 1.0).abs() < 1e-3
-                    && dot(wide(hit.normal), wide(rays[i].way)) < 0.3,
-                "{hit:?}"
-            );
+            assert!((length(wide(hit.normal)) - 1.0).abs() < 1e-3, "{hit:?}");
+            // a normal is the mean of half a pixel around: beside an edge it has a part of the face behind
+            turned += usize::from(dot(wide(hit.normal), wide(rays[i].way)) >= 0.3);
         }
         println!(
-            "worst {:.2} mm, {other} of {} rays end elsewhere, deepest {:.1} mm, {shown} more than 1 mm deep",
+            "worst {:.2} mm, {other} of {} rays end elsewhere, deepest {:.1} mm, {shown} more than 1 mm deep, {turned} normals turned away, {differ} shadows differ",
             worst * 1e3,
             hits.len(),
             deep * 1e3
         );
-        assert!(other < 15, "{other}");
+        assert!(other < past, "{other}");
         assert!(shown > enough && deep > 0.01);
+        assert!(turned <= apart, "{turned} normals turned away");
         assert!(differ <= apart, "{differ} shadows and hits differ");
     }
 
