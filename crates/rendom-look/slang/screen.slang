@@ -23,7 +23,8 @@ struct ScreenAt
     float white;
     float saturation;
     float fade;
-    float2 unused;
+    float cast;         // light on what is around it; 0: none of its cells is a lamp
+    float unused;
 };
 StructuredBuffer<ScreenAt> screens;
 
@@ -61,6 +62,26 @@ float3 screen_light(ScreenAt s, float3 want)
     return max(grey + (x - grey) / max(s.saturation, 0.1), 0.0);
 }
 
+// Where a place on the face lies in the picture, and what a step of one metre there is; `at` in metres from the middle,
+// to the right and down. false: beside the picture.
+bool screen_find(ScreenAt s, inout float2 at, out float2 step)
+{
+    float2 face = s.lies != 0 ? s.size.xy : s.size.xz, shape = float2(s.picture), by = face / shape;
+    // metres that the whole picture is wide and high
+    step = 1.0 / (shape * (s.whole != 0 ? min(by.x, by.y) : max(by.x, by.y)));
+    at = at * step + 0.5;
+    return s.levels != 0 && all(at >= 0.0) && all(at <= 1.0);
+}
+
+// Its light there, over a patch of these metres.
+float3 screen_glow(ScreenAt s, float2 at, float2 along, float2 across)
+{
+    float2 step;
+    if (!screen_find(s, at, step)) return float3(0.0);
+    PictureAt picture = { s.first, s.levels, s.picture };
+    return s.bright * screen_light(s, picture_read(picture, at, along * step, across * step));
+}
+
 // place, normal: while the thing rests. view: to the eye, in the same space. pixel: its size there on a face seen straight.
 Surface screen(ScreenAt s, float3 place, float3 normal, float3 view, float pixel)
 {
@@ -73,22 +94,12 @@ Surface screen(ScreenAt s, float3 place, float3 normal, float3 view, float pixel
     o.roughness = lerp(0.5, 0.04, sqrt(s.gloss));
     o.mirror = 0.04 * s.gloss;
     o.chalk = 0.0;
-    if (s.levels == 0) return o;
-
-    float2 face = s.lies != 0 ? s.size.xy : s.size.xz;
     float2 at = s.lies != 0 ? float2(p.x, -p.y) : float2(p.x, -p.z);
-    // metres that the whole picture is wide and high
-    float2 shape = float2(s.picture), by = face / shape;
-    float2 metres = shape * (s.whole != 0 ? min(by.x, by.y) : max(by.x, by.y));
-    at = at / metres + 0.5;
-    if (any(at < 0.0) || any(at > 1.0)) return o;
     // what a pixel covers here: as wide as it is, and longer the more it is seen from the side
     float2 aside = s.lies != 0 ? float2(v.x, -v.y) : float2(v.x, -v.z);
     float facing = max(abs(s.lies != 0 ? v.z : v.y), 0.01), far = length(aside);
     aside = far > 1e-4 ? aside / far : float2(1.0, 0.0);
-    float2 along = aside * pixel / facing / metres, across = float2(-aside.y, aside.x) * pixel / metres;
-    PictureAt picture = { s.first, s.levels, s.picture };
-    o.glow = s.bright * screen_light(s, picture_read(picture, at, along, across));
+    o.glow = screen_glow(s, at, aside * pixel / facing, float2(-aside.y, aside.x) * pixel);
     return o;
 }
 #endif

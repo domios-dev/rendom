@@ -137,6 +137,10 @@ struct Lamp
     float3 power;     float area;         // colour * brightness * area
 };
 
+// The thickness of a lamp that shines to one side only, that of `across` x `along`. What lies behind it is in its shadow, for
+// the lamp lies on the front of a body; only the glow in the fog, which asks for no shadow, has to know.
+static const float ONE_SIDE = -1e-4;
+
 // What every point asks of every lamp, and nothing more: with a hundred windows this is read most of all.
 struct Brief
 {

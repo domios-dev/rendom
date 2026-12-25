@@ -137,6 +137,7 @@ param_block! {
     Screen {
         bright: number "1", 0.0 to 20.0, [1.0], "1 shows the colours of the source as they are, up to near white; more burns out, 0 is switched off";
         gloss:  number "share", 0.0 to 1.0, [0.15], "how much the glass mirrors what is before it: 0 dull, 1 bare window glass";
+        cast:   number "1", 0.0 to 100.0, [1.0], "light on what is around it against the brightness of the picture: 1 as a real screen, 10 for a dark film that is to light a room, 0 it only glows";
         frame:  colour "linear", 0.0 to 1.0, [[0.012, 0.012, 0.013]], "colour of its back and its sides";
     }
 }
@@ -314,7 +315,7 @@ pub const KINDS: [LookKind; 18] = [
         SCREEN,
         "screen",
         "a glowing screen with a picture or a video on its front",
-        &["bright", "gloss", "frame"],
+        &["bright", "cast", "gloss", "frame"],
     ),
     kind(
         "material.metal",
