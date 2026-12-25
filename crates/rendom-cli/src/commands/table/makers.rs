@@ -248,7 +248,11 @@ fn break_it(rest: &[String], words: &Words) -> Answer {
             Some(_) => json!(when.to_string()),
             None => json!((when.plus.seconds() * 1e6).round() / 1e6),
         };
-        let floor = f64::from(object.at[2] - 0.5 * object.size[2]);
+        // the parts land where the thing stands; one that hangs in the air drops to the ground
+        let floor = match old.get("hangs") {
+            Some(_) => 0.0,
+            None => f64::from(object.at[2] - 0.5 * object.size[2]),
+        };
         let floor = (floor * 1e4).round() / 1e4;
         for (name, operator, set) in [
             ("break", "shatter", json!({"at": at})),
