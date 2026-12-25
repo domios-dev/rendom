@@ -4,7 +4,7 @@ use rendom_core::math::{
     Vec3, add, cross, dot, normalize, rotate, rotate_back, scale, sub, turn_after, turn_around,
 };
 use rendom_core::random::{of_element, unit};
-use rendom_core::{Column, Hit, ObjectId, PieceNow, PieceRest, Ray, Table, Tick};
+use rendom_core::{Column, Hit, ObjectId, PieceNow, PieceRest, Ray, Shape, Table, Tick};
 use rendom_geometry::{
     Copies, Geometry, HIT_BYTES, Model, Moment, PIECE_BYTES, Pieces, RAY_BYTES, Seen, Shapes, World,
 };
@@ -66,7 +66,12 @@ struct Set {
     variant: Vec<u32>,
     scale: Vec<f32>,
     lean: Vec<Vec3>,
+    /// Stones of a mason for the bodies, one after the other and a box between them; empty: all are boxes.
+    list: Vec<Shape>,
 }
+
+/// Numbers of the shapes of the bodies of any object.
+const OF: [u32; 6] = [1, 2, 0, 1, 2, 0];
 
 const COPIES: usize = 40;
 
@@ -117,6 +122,30 @@ impl Set {
             variant: (0..COPIES as u32).map(|i| i % 3 % 2).collect(),
             scale: sizes,
             lean,
+            list: Vec::new(),
+        }
+    }
+
+    fn of_stones(self) -> Self {
+        let stone = |name: &str| {
+            let stone = rendom_parts::STONES.iter().find(|stone| stone.name == name).unwrap();
+            stone.shape(&Default::default()).unwrap()
+        };
+        Self {
+            list: vec![stone("wedge"), stone("corbel")],
+            ..self
+        }
+    }
+
+    /// The shapes of an object with so many bodies.
+    fn shapes(&self, count: usize) -> Shapes<'_> {
+        match self.list.is_empty() {
+            true => Shapes::default(),
+            false => Shapes {
+                of: &OF[..count],
+                list: &self.list,
+                ..Shapes::default()
+            },
         }
     }
 
@@ -224,7 +253,13 @@ fn rays(seed: u32, count: usize) -> Vec<Ray> {
 /// With the stone of this look, or none.
 fn world<'a>(set: &'a Set, stone: Option<Stone>) -> World<'a> {
     let model = |objects: &'a Vec<Vec<PieceRest>>| Model {
-        pieces: objects.iter().map(|rest| pieces(rest, stone)).collect(),
+        pieces: objects
+            .iter()
+            .map(|rest| Pieces {
+                shapes: set.shapes(rest.len()),
+                ..pieces(rest, stone)
+            })
+            .collect(),
     };
     let copies = Copies {
         of: &[0, 1],
@@ -257,13 +292,23 @@ fn a_copy_is_what_its_bodies_would_be() {
             .map(|(r, row)| r.resting(row))
             .collect()
     };
-    for (stone, pixel) in [
-        (None, 1e-3),
-        (Some(Look::defaults().slate), 1e-3),
-        (Some(Look::defaults().slate), 2e-2),
+    // which shape each of the single ones has
+    let model = |row: usize| set.models[set.variant[row] as usize].iter();
+    let of: Vec<u32> = (0..COPIES)
+        .flat_map(|row| model(row).flat_map(|object| &OF[..object.len()]))
+        .copied()
+        .collect();
+    let shaped = Set::new(1000, 0.0).of_stones();
+    for (set, stone, pixel) in [
+        (&set, None, 1e-3),
+        (&set, Some(Look::defaults().slate), 1e-3),
+        (&set, Some(Look::defaults().slate), 2e-2),
+        (&shaped, None, 1e-3),
+        (&shaped, Some(Look::defaults().slate), 1e-3),
+        (&shaped, Some(Look::defaults().slate), 2e-2),
     ] {
         let (a, free) = ask(
-            world(&set, stone),
+            world(set, stone),
             COPIES,
             &resting(&set.rest),
             pixel,
@@ -271,7 +316,17 @@ fn a_copy_is_what_its_bodies_would_be() {
             None,
         );
         let plain = World {
-            pieces: vec![pieces(&single, stone)],
+            pieces: vec![Pieces {
+                shapes: match set.list.is_empty() {
+                    true => Shapes::default(),
+                    false => Shapes {
+                        of: &of,
+                        list: &set.list,
+                        ..Shapes::default()
+                    },
+                },
+                ..pieces(&single, stone)
+            }],
             ..World::default()
         };
         let (b, plain_free) = ask(plain, single.len(), &resting(&single), pixel, &rays, None);
