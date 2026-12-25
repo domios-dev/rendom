@@ -277,6 +277,15 @@ impl Operator {
         Ok(Some(finished))
     }
 
+    /// Does it write an attribute of the film, beside place, turn, size and radius? Looks may read such a value.
+    pub fn writes_values(&self) -> bool {
+        let known = |port: &Port| {
+            let mut own = PIECE_MOVING.iter().chain(POINT_MOVING);
+            own.any(|(name, _)| *name == port.name.as_str())
+        };
+        !self.writes.iter().all(known)
+    }
+
     /// Does this value of a node name a moment of the film?
     pub fn is_time(&self, parameter: &Name) -> bool {
         self.parameters.get(parameter) == Some(&ParameterKind::Time)

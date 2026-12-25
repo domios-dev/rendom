@@ -32,7 +32,7 @@ rendom frame --scene scene.json --at 0f
 ## Five values
 
 - `looks.<name>.surface` (`material.film`): Slang file beside `scene.json` with `Surface film_surface(Hit, float pixel, FilmMoment)`; fade detail below `pixel`.
-- `import names;`: exposes `OBJECT_<UPPER>`, tracks `filmValue(VALUE_<UPPER>)`, and look values `filmValue3(LOOK_<UPPER>)`; `#include` searches beside shader and scene.
+- `import names;`: `OBJECT_<UPPER>`, tracks `filmValue(VALUE_<UPPER>)`, look values `filmValue3(LOOK_<UPPER>)`, and `piece_heat(hit)`: column `heat` of the piece, or what an operator writes there.
 - `film.distance`: `FieldPoint film_distance(float3 place, FilmMoment)` in `[right, away from the camera, up]` metres for `build.kind="field"` (`scene.no_field`).
 - `film.light` & `film.air`: replace per-light shading (`lit`, `Light`) or add volumetric `{density, glow}` without tracing rays.
 - `film.picture` & `film.operators`: custom post pass (`film_picture`) or GPU motion operators (static writes fail with `operator.writes_static`).
