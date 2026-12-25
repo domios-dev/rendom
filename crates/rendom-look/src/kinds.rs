@@ -533,8 +533,8 @@ fn set(block: &mut Block, group: &str, name: &str, numbers: &[f32]) -> Result<()
     }
     let own = format!("{group}.{name}");
     let shading = format!("{}.{name}", there(group));
-    let in_own = params::rows::<Own>().find(|r| r.name() == own);
-    let in_shading = params::rows::<rendom_shading::Look>().find(|r| r.name() == shading);
+    let in_own = params::rows::<Own>().find(|r| r.is(&own));
+    let in_shading = params::rows::<rendom_shading::Look>().find(|r| r.is(&shading));
     let Some(row) = in_own.or(in_shading) else {
         let mut known: Vec<&str> = params::rows::<Own>()
             .filter(|r| r.group.name == group)
@@ -625,7 +625,9 @@ pub fn block(name: &Name, look: &Look, tracks: &BTreeMap<Name, f32>) -> Result<B
         .iter()
         .map(|(n, v)| (n.as_str().to_owned(), v.clone()));
     let start = format!("{name}.");
-    let moving = tracks.iter().filter_map(|(track, value)| {
+    // the tracks lie in the order of their names, and a film has thousands
+    let near = tracks.range(name..).take_while(|(track, _)| track.as_str().starts_with(name.as_str()));
+    let moving = near.filter_map(|(track, value)| {
         let value_name = track.as_str().strip_prefix(&start)?;
         Some((value_name.to_owned(), vec![*value]))
     });
