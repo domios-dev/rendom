@@ -39,6 +39,8 @@ pub struct Quality {
 impl Quality {
     /// The name to take when nobody gives one.
     pub const DEFAULT: &str = "draft";
+    /// The one a finished film is drawn with.
+    pub const FILM: &str = "final";
 
     /// All names, from the quickest to the best.
     pub const NAMES: [&str; 3] = ["draft", "look", "final"];
