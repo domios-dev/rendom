@@ -43,7 +43,8 @@ pub(crate) fn settle(scene: &Scene, sampling: &mut Sampling) {
         None => {}
         Some(Speed::Auto) => {
             for name in AUTO.iter().filter(|name| !named(scene, name)) {
-                *value(sampling, name) = 1.0;
+                // 2: the dots, and the grain in streaks as well
+                *value(sampling, name) = if *name == "calm_water" { 2.0 } else { 1.0 };
             }
         }
         Some(Speed::Exact) => CHANGING
@@ -108,11 +109,11 @@ mod tests {
         let own = json!({"focus": 0, "still": 1});
         assert_eq!(
             settled(&scene(Some("auto"), json!({}), json!({}))),
-            [1.0, 1.0, 1.0, 0.0, 0.0]
+            [1.0, 1.0, 2.0, 0.0, 0.0]
         );
         assert_eq!(
             settled(&scene(Some("auto"), own.clone(), json!({}))),
-            [0.0, 1.0, 1.0, 1.0, 0.0]
+            [0.0, 1.0, 2.0, 1.0, 0.0]
         );
         let track = json!({"end.soften": [{"at": 0, "value": 0.2}]});
         assert_eq!(
