@@ -72,7 +72,6 @@ static const uint NOT_KEPT = 0xffffffffu;  // in `far`: nothing is known of this
 static const uint IS_WATER = 0xffffffffu;  // no light has these bits
 static const uint LIT_KEY = 1, LIT_RIM = 2, LIT_SPOT = 4, LIT_LAMP = 8;
 static const float SKY = 1e30;
-static const float NO_SAMPLE = -1.0;       // in the fourth number of `veil`: this place takes no sample
 bool is_kept(Remembered r) { return r.far != NOT_KEPT; }
 bool is_water(Remembered r) { return is_kept(r) && r.light.x == IS_WATER; }
 bool is_dry(Remembered r) { return is_kept(r) && r.light.x != IS_WATER; }

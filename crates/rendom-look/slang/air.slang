@@ -65,7 +65,7 @@ void main(uint3 id : SV_DispatchThreadID)
     if (any(id.xy >= frame.size)) return;
     uint2 pixel = pixel_of(id.xy);
     uint at = index_of(id.xy);
-    bool known = frame.bounce == 0 && frame.memory == MEMORY_READ && veil[at].w >= 0.0 && is_kept(remembered(at));
+    bool known = frame.bounce == 0 && frame.memory == MEMORY_READ && is_kept(remembered(at));
     if (rays[at].farthest <= 0.0 && !known) return;
     Ray ray = rays[at];
     LookStage s = stage[0];
