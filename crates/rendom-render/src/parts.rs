@@ -11,9 +11,11 @@ use rendom_geometry::{Counts, Now};
 use rendom_gpu::Buffer;
 use rendom_graph::{BufferId, Finished, Graph as Passes};
 use rendom_look::{Look, styles::Last};
-use rendom_motion::Graph;
+use rendom_motion::{Graph, Stored};
 use rendom_scene::{FrameState, Scene};
+use rendom_sim::Baked;
 use std::path::Path;
+use std::sync::Arc;
 
 /// A film as it lies on disk.
 #[derive(Debug, Clone, Copy)]
@@ -75,6 +77,8 @@ pub struct Group {
     pub first: u32,
     /// Does light notice it?
     pub casts: bool,
+    /// Where its pieces are once they are simulated.
+    pub stored: Option<Arc<dyn Stored>>,
 }
 
 /// All pieces of the film. The records lie joined, objects in the order of the scene.
@@ -109,6 +113,7 @@ impl World {
                     graph,
                     first,
                     casts: object.casts,
+                    stored: None,
                 });
             }
         }
@@ -135,6 +140,16 @@ impl World {
             rows: joined.len() as u32,
             groups,
         })
+    }
+}
+
+impl World {
+    /// Gives each simulated object its stored places.
+    pub fn attach(&mut self, scene: &Scene, baked: &Baked) {
+        for group in &mut self.groups {
+            let object = scene.objects.iter().find(|object| object.id() == group.object);
+            group.stored = object.and_then(|object| baked.of(&object.name));
+        }
     }
 }
 

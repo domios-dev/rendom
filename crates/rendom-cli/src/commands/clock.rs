@@ -608,7 +608,7 @@ fn outdated(scene: &Path, before: &FilmTime, now: &FilmTime) -> String {
     // The frames of both lengths; the most samples of all qualities, since each takes the first of them.
     let shared = 0..total.min(count(before));
     let quality = Quality::named("look").expect("it has a name");
-    let of = |time: &FilmTime| identities(&new, time, &[], &quality, shared.clone()).ok();
+    let of = |time: &FilmTime| identities(&new, time, &[], &[], &quality, shared.clone()).ok();
     let (Some(old), Some(new)) = (of(before), of(now)) else {
         return all("a frame has no shot with one of the two times");
     };

@@ -27,11 +27,17 @@ use std::sync::Arc;
 
 /// Steps of the physics between two stored frames.
 const FINE: i64 = 2;
+/// Slower than this, in metres a second, a piece sticks: it loses speed at every stored frame, as real stones do. The
+/// engine lets a heap rest only as a whole, and one stone that rolls would keep the others creeping. A stone in the
+/// air gains more than this in one step, so none hangs there.
+const STICKS: f32 = 0.08;
+/// What is left of its speed then.
+const SLOWER: f32 = 0.5;
 /// A piece that has moved less than this since it was last stored, in metres, is stored where it was. A pile in which
 /// one stone still rolls would tremble by hundredths of a millimetre otherwise.
 const HOLD: f32 = 0.000_3;
-/// A piece that moves less than this in a second counts as resting, in metres: a tenth of a pixel in each frame.
-const STILL: f32 = 0.004;
+/// A piece that moves less than this in a second counts as resting, in metres: far less than a pixel in each frame.
+const STILL: f32 = 0.01;
 /// So far below everything a piece is lost, in metres.
 const LOST: f32 = 30.0;
 /// Weight of a cubic metre. Only its ratio counts, and all pieces have the same.
@@ -241,6 +247,16 @@ impl World {
         Some(world)
     }
 
+    /// Threads for [`World::advance`]: half of the machine. More bring little, and on a busy machine all wait for
+    /// the slowest. The result does not depend on their number.
+    pub fn threads() -> Result<rapier3d::rayon::ThreadPool, Error> {
+        let half = std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2));
+        rapier3d::rayon::ThreadPoolBuilder::new().num_threads(half).build().map_err(|error| {
+            let text = format!("no threads for the physics: {error}");
+            Error::new(Failure::Engine, "bake.threads", text, "run the command again")
+        })
+    }
+
     /// Goes on to the next stored frame.
     pub fn advance(&mut self, state: &mut State) {
         for _ in 0..FINE {
@@ -248,7 +264,12 @@ impl World {
         }
         for (row, slot) in self.bodies.iter_mut().enumerate() {
             let Some(handle) = *slot else { continue };
-            let body = &self.physics.bodies[handle];
+            let body = &mut self.physics.bodies[handle];
+            let (speed, spin) = (body.linvel(), body.angvel());
+            if !body.is_sleeping() && speed.length() + spin.length() * self.reach[row] < STICKS {
+                body.set_linvel(speed * SLOWER, false);
+                body.set_angvel(spin * SLOWER, false);
+            }
             let at = body.position();
             state.place[row] = at.translation.to_array();
             state.turn[row] = at.rotation.to_array();
@@ -320,7 +341,10 @@ impl Ground {
     }
 
     /// Contacts of a piece whose space is at `at` in the space of the field. Contacts whose normals agree
-    /// stand together in one manifold.
+    /// stand together in one manifold of at most four.
+    ///
+    /// A stone on uneven ground touches with many spots, and the engine would keep four of them, each time others:
+    /// then the stone creeps for ever. So they are chosen here, and those of the step before are preferred.
     ///
     /// The engine's list of contacts points to a manifold by its number and keeps notes in its `data`, so a
     /// manifold that is not used any more stays, empty. Dropping it stops the program.
@@ -332,42 +356,109 @@ impl Ground {
         flipped: bool,
         manifolds: &mut Vec<ContactManifold<ContactManifoldData, ContactData>>,
     ) -> bool {
-        let old: Vec<TrackedContact<ContactData>> =
-            manifolds.iter_mut().flat_map(|m| std::mem::take(&mut m.points)).collect();
-        let mut used = 0;
+        let mut touching: Vec<Touch> = Vec::new();
         let known = self.spots(piece, &mut |own, number| {
             let place = at * own;
-            let Some((distance, out)) = self.0.at(place.to_array()) else {
-                return;
-            };
-            let out = v(out);
-            if distance > near || out == Vector::ZERO {
-                return;
+            if let Some((distance, out)) = self.0.at(place.to_array())
+                && distance <= near
+                && out != [0.0; 3]
+            {
+                touching.push(Touch { own, place, out: v(out), distance, number });
             }
-            let same = manifolds[..used].iter().position(|m| {
-                let normal = if flipped { m.local_n2 } else { m.local_n1 };
-                normal.dot(out) > 0.98
-            });
-            let n = same.unwrap_or_else(|| {
-                if used == manifolds.len() {
-                    manifolds.push(ContactManifold::with_data(0, 0, ContactManifoldData::default()));
-                }
-                let inward = -(at.rotation.inverse() * out);
-                let manifold = &mut manifolds[used];
-                (manifold.local_n1, manifold.local_n2) = if flipped { (inward, out) } else { (out, inward) };
-                used += 1;
-                used - 1
-            });
-            let ground = PackedFeatureId::face(0);
-            let spot = PackedFeatureId::vertex(number);
-            let contact = TrackedContact::flipped(place - out * distance, own, ground, spot, distance, flipped);
-            manifolds[n].points.push(contact);
         });
-        for manifold in manifolds.iter_mut() {
+        let old: Vec<TrackedContact<ContactData>> =
+            manifolds.iter().flat_map(|m| m.points.iter().copied()).collect();
+        let number = |contact: &TrackedContact<ContactData>| if flipped { contact.fid1 } else { contact.fid2 };
+        let held: Vec<PackedFeatureId> = old.iter().map(number).collect();
+        // a group goes on in its place as long as its normal does
+        let mut groups: Vec<(Vector, Vec<Touch>)> = manifolds
+            .iter_mut()
+            .map(|m| {
+                let normal = if flipped { m.local_n2 } else { m.local_n1 };
+                let empty = std::mem::take(&mut m.points).is_empty();
+                (if empty { Vector::ZERO } else { normal }, Vec::new())
+            })
+            .collect();
+        for touch in touching {
+            let same = groups.iter().position(|(normal, _)| normal.dot(touch.out) > SAME_WAY);
+            let n = same.or_else(|| groups.iter().position(|(normal, _)| *normal == Vector::ZERO));
+            let n = n.unwrap_or_else(|| {
+                groups.push((Vector::ZERO, Vec::new()));
+                groups.len() - 1
+            });
+            if groups[n].0 == Vector::ZERO {
+                groups[n].0 = touch.out;
+            }
+            groups[n].1.push(touch);
+        }
+        manifolds.resize_with(groups.len(), || ContactManifold::with_data(0, 0, ContactManifoldData::default()));
+        for (manifold, (_, all)) in manifolds.iter_mut().zip(groups) {
+            let kept = four(all, |number| held.contains(&PackedFeatureId::vertex(number)));
+            if kept.is_empty() {
+                continue;
+            }
+            let out = kept.iter().fold(Vector::ZERO, |sum, touch| sum + touch.out).normalize();
+            let inward = -(at.rotation.inverse() * out);
+            (manifold.local_n1, manifold.local_n2) = if flipped { (inward, out) } else { (out, inward) };
+            for Touch { own, place, distance, number, .. } in kept {
+                let (ground, spot) = (PackedFeatureId::face(0), PackedFeatureId::vertex(number));
+                let foot = place - out * distance;
+                manifold.points.push(TrackedContact::flipped(foot, own, ground, spot, distance, flipped));
+            }
             manifold.match_contacts(&old);
         }
         known
     }
+}
+
+/// A spot of a piece at the ground.
+#[derive(Clone, Copy)]
+struct Touch {
+    own: Vector,
+    place: Vector,
+    out: Vector,
+    distance: f32,
+    number: u32,
+}
+
+/// Normals with a larger cosine between them belong together: 14 degrees.
+const SAME_WAY: f32 = 0.97;
+/// How much better a new spot has to be than one that was chosen in the step before.
+const HELD: f32 = 1.3;
+
+/// At most four spots that hold a piece as all would: the deepest, the one farthest from it, and those that
+/// span the largest triangles with these two on either side. `held` says which were chosen before.
+fn four(all: Vec<Touch>, held: impl Fn(u32) -> bool) -> Vec<Touch> {
+    if all.len() <= 4 {
+        return all;
+    }
+    let deepest = all.iter().map(|t| t.distance).fold(f32::INFINITY, f32::min);
+    // one that only comes near counts little
+    let worth = |t: &Touch| (if held(t.number) { HELD } else { 1.0 }) / (1.0 + (t.distance - deepest) / 0.001);
+    let mut kept: Vec<Touch> = Vec::with_capacity(4);
+    for turn in 0..4 {
+        let score = |t: &Touch| {
+            let way = |n: usize| t.place - kept[n].place;
+            worth(t)
+                * match turn {
+                    0 => 1.0,
+                    1 => way(0).length(),
+                    2 => way(0).cross(kept[1].place - kept[0].place).length(),
+                    // on the other side of the line than the third
+                    _ => {
+                        let line = kept[1].place - kept[0].place;
+                        let third = (kept[2].place - kept[0].place).cross(line);
+                        -way(0).cross(line).dot(third) / third.length().max(1e-9)
+                    }
+                }
+        };
+        let best = all.iter().map(|t| (score(t), t)).reduce(|a, b| if b.0 > a.0 { b } else { a });
+        match best {
+            Some((score, touch)) if score > 1e-6 => kept.push(*touch),
+            _ => break,
+        }
+    }
+    kept
 }
 
 type Answer<T> = Result<T, Unsupported>;

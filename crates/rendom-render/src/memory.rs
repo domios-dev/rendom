@@ -266,7 +266,7 @@ fn pieces(
         if !group.casts {
             continue;
         }
-        let motion = Motion::new(&group.table, &group.graph, strikes)?;
+        let motion = Motion::new(&group.table, &group.graph, strikes)?.with_stored(group.stored.as_deref().map(|s| s as _));
         let landed = motion.landed(open, close);
         // which structure a piece lies in decides which box is met first where two touch
         parts.push((landed as u64).to_le_bytes().to_vec());
@@ -363,6 +363,7 @@ mod tests {
                 graph: graph.clone(),
                 first: 0,
                 casts: object.casts,
+                stored: None,
             })
         });
         let groups: Vec<Group> = groups.collect();

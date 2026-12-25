@@ -303,6 +303,17 @@ impl<'a> Motion<'a> {
         .collect()
     }
 
+    /// All pieces at a tick, in the order of the table. `rest` holds the pieces of the table.
+    pub fn pieces(&self, rest: &[PieceRest], tick: Tick) -> Result<Vec<PieceNow>, Error> {
+        self.all_have_a_plain_version()?;
+        let places = self.places(tick.0)?;
+        let tick = small(tick)?;
+        let rows = rest.iter().enumerate();
+        Ok(rows
+            .map(|(row, rest)| self.piece(rest, row, tick, places.as_deref()))
+            .collect())
+    }
+
     /// The end of the rows from `first` on that rest after these steps.
     fn resting_rows(
         &self,
@@ -397,13 +408,9 @@ pub fn stored_pieces_at(
     stored: Option<&dyn Stored>,
 ) -> Result<Vec<PieceNow>, Error> {
     let rest = table.pieces(object)?;
-    let motion = checked(table, graph, strikes)?.with_stored(stored);
-    let places = motion.places(tick.0)?;
-    let tick = small(tick)?;
-    let rows = rest.iter().enumerate();
-    Ok(rows
-        .map(|(row, rest)| motion.piece(rest, row, tick, places.as_deref()))
-        .collect())
+    checked(table, graph, strikes)?
+        .with_stored(stored)
+        .pieces(&rest, tick)
 }
 
 /// All points of an object at a tick, the same way.

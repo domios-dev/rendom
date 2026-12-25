@@ -3,7 +3,7 @@
 use crate::grid::{Distances, Grid};
 use crate::plan::{Plan, Simulation, simulations, words};
 use crate::solver::{State, World};
-use crate::stored::{Field, MANIFEST, Manifest, Part, SCHEMA, belongs, home, second};
+use crate::stored::{FIELD, Field, MANIFEST, Manifest, Part, SCHEMA, belongs, home, second};
 use crate::{LONGEST, SOLVER, STEP, STRETCH};
 use rendom_cache::{About, Reader, Writer, put};
 use rendom_core::{Column, Digest, Error, FilmTime, Name, Table, Tick};
@@ -227,8 +227,9 @@ fn one<'d>(
                 World::new(&plan, grid.as_ref())?
             }
         };
+        let threads = World::threads()?;
         for (n, (own, first, ticks)) in stretches.iter().enumerate().skip(done) {
-            let parts = calculate(&home, &plan, &mut world, &mut state, n, *own, *first, *ticks)?;
+            let parts = threads.install(|| calculate(&home, &plan, &mut world, &mut state, n, *own, *first, *ticks))?;
             manifest.add(parts, *own, *ticks);
             calculated += 1;
             tell(format!("{name}: second {} of at most {:.0}", n + 1, said.seconds.ceil()));
@@ -284,7 +285,9 @@ fn ground<'d>(
     ask: &mut dyn FnMut(Tick) -> Result<Box<dyn Distances + 'd>, Error>,
 ) -> Result<(Field, Grid), Error> {
     let file = |digest: Digest| home.join(format!("field.{}.grid", short(digest)));
-    let old = Manifest::read(home).ok().flatten().and_then(|manifest| manifest.field);
+    // It has a record of its own, so that whoever goes on after an interruption needs no card.
+    let record = home.join(FIELD);
+    let old = std::fs::read(&record).ok().and_then(|text| serde_json::from_slice::<Field>(&text).ok());
     if let Some(field) = old.filter(|field| field.holds(scene, time, folder, plan))
         && let Some(grid) = Grid::read(&file(field.grid), field.grid)
     {
@@ -297,6 +300,7 @@ fn ground<'d>(
         put(&file(digest), &bytes)?;
     }
     let field = Field::new(scene, time, folder, plan, distances.files(), digest)?;
+    put(&record, &serde_json::to_vec_pretty(&field).expect("plain data can always be written"))?;
     Ok((field, grid))
 }
 

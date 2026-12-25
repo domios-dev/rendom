@@ -6,6 +6,7 @@
 //! baked/crash/000.5f1c0b7a.state             all pieces at the end of that second; written last of it
 //! baked/crash/005.77aa01f2.world             the engine at the end of the newest second, to go on from
 //! baked/crash/field.91ab23cd.grid            the distance field they fell on
+//! baked/crash/field.json                     what it was sampled from
 //! ```
 //!
 //! The part of a name before its ending is the digest of all that the second was made from.
@@ -28,6 +29,8 @@ use std::sync::{Arc, Mutex};
 pub const SCHEMA: &str = "rendom.bake/1";
 /// The folder beside the scene that holds all bakes.
 pub const FOLDER: &str = "baked";
+/// The name of the record of the distance field, for whoever bakes on.
+pub const FIELD: &str = "field.json";
 /// The name of a manifest.
 pub const MANIFEST: &str = "bake.json";
 /// So many moments stay in memory: all samples of a frame are asked by more than one.

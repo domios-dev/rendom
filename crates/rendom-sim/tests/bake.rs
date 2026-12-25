@@ -340,4 +340,4 @@ fn bytes<const N: usize>(list: &[[f32; N]]) -> Vec<u8> {
     list.iter().flatten().flat_map(|x| x.to_le_bytes()).collect()
 }
 
-const GOLD: &str = "9fe737f026495fc3f325ef5eafa99d8a4c8765b0b867d3af4221c9fafdff57e8";
+const GOLD: &str = "2f4f3c11d622e529732e0a158ccb7bd667fd731d7e42e5a2210608c91724be7e";

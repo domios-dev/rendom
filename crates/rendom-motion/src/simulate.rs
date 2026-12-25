@@ -25,7 +25,7 @@ pub struct Places {
 }
 
 /// The stored result of a simulation for one object. The same question has always the same answer.
-pub trait Stored: Send + Sync {
+pub trait Stored: std::fmt::Debug + Send + Sync {
     /// The pieces at a tick of the film.
     fn places(&self, tick: Tick) -> Result<Arc<Places>, Error>;
 }

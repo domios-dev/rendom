@@ -29,13 +29,13 @@ File `scene.json`:
 
 ## Five values
 
-- `operator`: built-in motion (`arrival`, `strike`, `hang`, `stop`, `fall`, `swap`, `grow`, `noise`) or a custom entry in `film.operators`.
+- `operator`: built-in motion (`arrival`, `strike`, `hang`, `stop`, `fall`, `swap`, `grow`, `noise`; `simulate`: `rendom guide simulate`) or a custom entry in `film.operators`.
 - `land` / `at`: strike or seconds when pieces stop dead (`arrival`, `strike`, `swap`, `grow`) or begin moving (`hang`, `stop`, `fall`).
 - `flight` & `power` (`arrival` defaults `0.62` s, `2.2`): travel span in seconds and curve (`1` even, `> 1` whips hard, `< 1` eases).
 - `inputs`: optional earlier operator node name (every node must feed the last: `operator.input`, `operator.unused`).
 - `extra` / `table`: `[right, away from the camera, up]` object-space metres (`rest_place`, `start_place`, `spin`, `lift`, `arrive`, `birth`, `fall.floor` default `0` m).
 
-What is there already: `rendom scene show`. Other static columns: `anchor_place`, `anchor_turn`, `pattern_offset`, `rest_radius`. All 8 operators: `rendom guide list operators` and `rendom guide list operators arrival`.
+What is there already: `rendom scene show`. Other static columns: `anchor_place`, `anchor_turn`, `pattern_offset`, `rest_radius`. All operators: `rendom guide list operators` and `rendom guide list operators arrival`.
 
 ## Picture
 

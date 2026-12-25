@@ -19,6 +19,7 @@ fn falling() -> rendom_motion::Graph {
 }
 
 /// Every piece at a height that follows the tick, and still from `AT + 1000` on.
+#[derive(Debug)]
 struct Made(usize);
 
 impl Stored for Made {

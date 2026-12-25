@@ -1,9 +1,10 @@
 //! `rendom scene motion add|show|set|rm`: one-command movement for boxes, groups, copies of parts,
-//! repeats, and piece tables across all eight engine operators, with frame and screen visibility
+//! repeats, and piece tables across all engine operators, with frame and screen visibility
 //! reporting.
 
 use super::change::{Made, perform, sections, value_of};
 use crate::commands::words::{Words, tidy};
+use crate::commands::bake::left_behind;
 use crate::commands::moment;
 use crate::load::Laid;
 use crate::table::edit_distance;
@@ -16,6 +17,8 @@ use rendom_layout::{ScreenBox, nearest_names, project_boxes_camera};
 use rendom_motion::evaluate::{engine_operators, pieces_at};
 use rendom_motion::motions::with_swaps;
 use rendom_motion::operator::{Operator, ParameterKind};
+use rendom_motion::simulate;
+use rendom_sim::simulations;
 use rendom_scene::{Build, Object, TableFile, TableMaker, WorldBox, state_at};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -47,6 +50,8 @@ fn default_node_name(op: &str) -> &'static str {
         "swap" => "swap",
         "grow" => "grow",
         "noise" => "noise",
+        // objects whose node has the same name fall together, so this one is always the same
+        "simulate" => "crash",
         _ => "move",
     }
 }
@@ -1337,6 +1342,9 @@ fn analyze_motion(
             let Ok(rests) = table.pieces(obj.id()) else {
                 continue;
             };
+            // where simulated pieces fall is known after the bake; until then: where they come loose
+            let loose = simulate::fall(graph, &time.strikes).ok().flatten().map(|fall| fall.at);
+            let tick = loose.map_or(tick, |at| tick.min(at));
             let Ok(nows) = pieces_at(table, obj.id(), graph, &time.strikes, tick) else {
                 continue;
             };
@@ -1594,6 +1602,13 @@ fn operator_window(
                 end = Some(film_end);
                 rest = None;
             }
+            "simulate" => {
+                let at = resolve_time(node, "at")?;
+                let seconds = resolve_span(node, "seconds", 0.0);
+                start = Some(start.map_or(at, |cur| cur.min(at)));
+                end = Some(if seconds > 0 { (at + seconds).min(film_end) } else { film_end });
+                rest = None;
+            }
             "noise" => {
                 start = Some(start.map_or(0, |cur| cur.min(0)));
                 end = Some(film_end);
@@ -1765,6 +1780,15 @@ pub fn add(words: &Words) -> Answer {
         let time = effective_time(words, &laid_after)?;
         let (mut report, warns) = analyze_motion(&laid_after, &time, &target, Some(&op))?;
         report["node"] = json!(node_name);
+        if op.name.as_str() == simulate::SIMULATE {
+            for one in simulations(&laid_after.solved.scene, &time.strikes)? {
+                let behind = left_behind(&laid_after.solved.scene, &one);
+                if let Some(note) = behind["note"].as_str() {
+                    notes.push(note.to_owned());
+                }
+            }
+            notes.push("nothing is drawn after this moment until it is baked: rendom bake".into());
+        }
         if !notes.is_empty() {
             report["notes"] = json!(notes);
         }
@@ -1815,7 +1839,9 @@ fn finish_motion_answer(
         }
     }
     if !dry_run && data["noop"] != true {
-        if let Some(mid) = mid_frame {
+        if data["motion"]["operator"] == simulate::SIMULATE {
+            next.insert(0, "rendom bake".into());
+        } else if let Some(mid) = mid_frame {
             next.insert(0, format!("rendom frame --at {mid}f --out out/mid.png"));
         }
         next.push(format!("rendom scene motion show {target}"));
