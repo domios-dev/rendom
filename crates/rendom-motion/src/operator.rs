@@ -115,6 +115,21 @@ pub(crate) enum Finished {
     Tick(i32),
 }
 
+impl Finished {
+    pub fn tick(self) -> i32 {
+        match self {
+            Self::Tick(tick) => tick,
+            other => unreachable!("{other:?} is no time"),
+        }
+    }
+    pub fn number(self) -> f32 {
+        match self {
+            Self::Number(number) => number,
+            other => unreachable!("{other:?} is no number"),
+        }
+    }
+}
+
 /// `tower.sway` as a name in Slang.
 pub(crate) fn ident(name: &Name) -> String {
     name.as_str().replace('.', "_")
@@ -472,6 +487,13 @@ impl Graph {
                 continue;
             };
             errors.extend(parameters(node, operator));
+            if node.operator.as_str() == crate::simulate::SIMULATE && i + 1 < self.nodes.len() {
+                errors.push(refused(
+                    "operator.simulate_last",
+                    format!("\"{}\" is simulated, and another node comes after it", node.name),
+                    "make it the last node; nothing can move a piece on from its pile yet",
+                ));
+            }
             let (fits, moving) = if points {
                 (POINT_STATIC, POINT_MOVING)
             } else {

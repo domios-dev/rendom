@@ -22,7 +22,7 @@ rendom-graph: rendom-gpu rendom-shader
 rendom-output: rendom-files rendom-image
 rendom-check: rendom-image rendom-output
 rendom-clock: rendom-core rendom-files
-rendom-cache: rendom-core
+rendom-cache: rendom-core rendom-files
 rendom-motion: rendom-core rendom-gpu rendom-shader rendom-graph
 rendom-scene: rendom-core rendom-motion
 rendom-layout: rendom-core rendom-scene
@@ -33,7 +33,7 @@ rendom-geometry: rendom-core rendom-gpu rendom-shader rendom-graph rendom-shadin
 rendom-look: rendom-core rendom-scene rendom-gpu rendom-shader rendom-graph rendom-shading
 rendom-dust: rendom-core rendom-gpu rendom-shader rendom-graph
 rendom-sim: rendom-core rendom-scene rendom-motion rendom-cache rendom-gpu rendom-shader rendom-graph
-rendom-render: rendom-core rendom-scene rendom-motion rendom-cache rendom-geometry rendom-look rendom-dust rendom-gpu rendom-shader rendom-graph rendom-image
+rendom-render: rendom-core rendom-scene rendom-motion rendom-cache rendom-sim rendom-geometry rendom-look rendom-dust rendom-gpu rendom-shader rendom-graph rendom-image
 rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-sim rendom-layout rendom-parts rendom-kit rendom-letters rendom-clock rendom-store rendom-sheet rendom-render rendom-gpu rendom-shader rendom-shading rendom-look rendom-graph rendom-image rendom-output rendom-check rendom-jobs
 ```
 

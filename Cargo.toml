@@ -11,3 +11,9 @@ repository = "https://github.com/domios-dev/rendom"
 
 [profile.release]
 debug = "line-tables-only"
+
+# The physics of a bake: without this a test of a small pile takes minutes.
+[profile.dev.package.rapier3d]
+opt-level = 3
+[profile.dev.package.parry3d]
+opt-level = 3
