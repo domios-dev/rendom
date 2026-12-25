@@ -16,12 +16,10 @@ fn rendom(folder: &Path, words: &[&str]) -> (i32, Value) {
 
 const DRY: [&str; 6] = ["render", "draft", "--scene", "scene.json", "--dry-run", "--json"];
 
-/// The scene of the guide in a folder of its own.
+/// Three towers and three parts in a folder of their own.
 fn film() -> (TempDir, String) {
     let folder = TempDir::new().unwrap();
-    let guide = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/guide/parts.md");
-    let guide = std::fs::read_to_string(guide).unwrap().replace("\r\n", "\n");
-    let scene = guide.split("```json scene\n").nth(1).unwrap().split("```").next().unwrap();
+    let scene = include_str!("data/parts.scene.json");
     std::fs::write(folder.path().join("time.json"), r#"{"rate": [24, 1], "end": 96000, "strikes": {}}"#).unwrap();
     std::fs::write(folder.path().join("scene.json"), scene).unwrap();
     (folder, scene.to_owned())

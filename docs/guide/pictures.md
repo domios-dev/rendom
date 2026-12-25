@@ -1,60 +1,35 @@
-# Pictures: the same film in another style
+# Pictures: Painted and Print Styles
 
-One word redraws the finished picture as ink and wash, pencil, or a two-ink print. Scene, times and light stay as they are.
+Redraw any finished scene as ink-and-wash, pencil, or two-ink print by setting `film.picture` without changing scene, times, or lights.
 
-## Smallest example
+## Example
 
-```json
-"film": {"picture": "wash"}
+```sh gpu
+rendom scene new --name wash_demo --by anna
+rendom clock set end 2 --by anna
+rendom table make keep --builtin wall class=tower size=[9,9,18] on=ground with.thick=1 --scene scene.json --by anna
+rendom scene set film.picture wash film.picture_values.bare 0.35 film.picture_values.dark 1.1 --by anna
+rendom frame --scene scene.json --at 0f
 ```
 
-Take `"wash"`, `"pencil"`, `"plates"` (two inks on black) or `"black_plate"` (its black alone, on pale paper). `rendom guide list pictures` names them all, `rendom guide list pictures wash` their values.
-
-## With values, snow and a track
-
-```json
-"film": {
-  "picture": "plates",
-  "picture_values": {"light": 0.6, "ink_two": [0.96, 0.64, 0.21]},
-  "picture_spared": ["air_flake"]
-},
-"tracks": {
-  "picture.slide_x": [{"at": 1.0, "value": 0.03, "ease": "out"}, {"at": 2.0, "value": 0}]
-}
+```json expect
+{"ok": true, "command": "frame", "data": {"frame": 0, "check": {"verdict": "pass"}}}
 ```
 
-- `picture_spared`: up to four objects that get no line and stay bare, such as falling snow.
-- A track moves one number, for example `picture.bare`. Colours stand still.
+## Five values
 
-## The values that matter
+- `film.picture` (default none): `"wash"` (ink and wash), `"pencil"`, `"plates"` (two inks on black), `"black_plate"`, or custom `"my.slang"`.
+- `film.picture_values.bare` & `dark` (`wash` defaults `0.6`, `0.95`): `bare` leaves more pale paper as light; `dark` deepens ink shadows.
+- `film.picture_values.line` (`wash` default `3.2`, `plates` `2.6`, px of 1920): ink outline width (`0` draws none; drops beyond `3x far`).
+- `film.picture_values.light` & `slide_x` (`plates` defaults `0.55`, `0`): `light` widens first ink (`ink_two` colours second); `slide_x` shifts second plate on twos.
+- `film.picture_spared` & tracks: up to four objects spared from outlines (like snow); animate knobs with tracks (`picture.bare`).
 
-| Style | Value | What one sees |
-|---|---|---|
-| wash | `bare` | more of the picture stays paper; paper is the light |
-| wash | `dark` | deeper shadows |
-| wash | `line` | a wider ink outline; 0 draws none |
-| plates | `light` | more solid first ink, less black |
-| plates | `slide_x` | the gold plate slips to the side, held on twos; 0 is in register |
+What is there already: `rendom scene show`. All 4 styles and knobs: `rendom guide list pictures`, `rendom guide list pictures wash`, `rendom guide list presets`.
 
-`px of 1920` are pixels of a picture 1920 high: a draft shows the same strokes as the final. A warm sky turns the wash rose and gold by itself.
+## Picture
 
-## Usual mistakes
+Run `rendom guide pictures --picture` to write `pictures.png` from the example above (a stone tower redrawn in ink-and-wash style).
 
-- Snow becomes black dots: name it in `picture_spared`.
-- No outline far away: things more than three times further than `far` (metres) have none.
+## Usual mistake
 
-## A style of your own
-
-`"picture": "my.slang"`, beside the scene. It must hold this one function; `import finished;` gives what it may read (colour, light, things, edges, fog), and `filmValue(LOOK_<UPPER>)` your `picture_values`.
-
-```slang
-import film;
-import finished;
-float3 film_picture(uint2 pixel, FilmMoment moment)
-{
-    Edges e = pictureEdges(int2(pixel));
-    return e.outline < 1.5 ? float3(0.0) : pictureColour(int2(pixel));
-}
-```
-
-Next: `rendom guide shaders`, `rendom guide looking`.
+- Missing outlines on far towers or black dots on snow: raise `film.picture_values.far` (default `160` m) or list snow in `film.picture_spared`.

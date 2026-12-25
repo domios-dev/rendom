@@ -331,7 +331,9 @@ impl<'a> Player<'a> {
                 sample,
                 size,
             };
-            let seen = self.look.sample(&mut g, &moment, rest, sums, &Met(&met, size))?;
+            let seen = self
+                .look
+                .sample(&mut g, &moment, rest, sums, &Met(&met, size))?;
             self.look.add(&mut g, &seen, sums, &moment)?;
         }
         let done = self

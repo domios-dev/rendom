@@ -212,11 +212,13 @@ fn each_rest_of_a_camera_is_remembered() {
 }
 
 /// With `focus` a frame of a moving camera sends its samples to where its own noise is, and a frame of a resting one
-/// keeps all pixels alike for the memory. Both in one film, in any order, with and without memory: the same bits.
+/// keeps all pixels alike for the memory; smoothing goes with the first. Both in one film, in any order, with and without memory: the same bits.
 #[test]
 fn samples_that_follow_the_noise_go_beside_the_memory() {
     let (mut scene, time) = film();
     scene["looks"]["finish"]["values"]["focus"] = json!(1);
+    scene["looks"]["finish"]["values"]["soften"] = json!(1);
+    scene["looks"]["finish"]["values"]["calm_water"] = json!(1);
     let camera = scene["shots"][0]["camera"].as_array_mut().unwrap();
     let first = camera[0].clone();
     for (at, x) in [(1.2, 0.0), (1.4, 0.5)] {
@@ -237,6 +239,7 @@ fn samples_that_follow_the_noise_go_beside_the_memory() {
     }
     // the plan did run where the camera moves, and only there
     scene["looks"]["finish"]["values"]["focus"] = json!(0);
+    scene["looks"]["finish"]["values"]["soften"] = json!(0);
     let alike = draw_with(20, &scene, &time, 0, &[27, 31]);
     assert!(alike[0].1 == plain[1].1 && alike[1].1 != plain[5].1);
 }

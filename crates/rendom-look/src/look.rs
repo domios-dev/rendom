@@ -95,6 +95,7 @@ pub struct Seen {
     pub(crate) fog: Option<BufferId>,
     bounced: BufferId,
     dull: BufferId,
+    front: BufferId,
 }
 
 /// The finished frame.
@@ -117,10 +118,20 @@ pub struct Sums {
     pub light: BufferId,
     share: BufferId,
     moments: BufferId,
+    /// In the place of sums that this frame does not need.
+    nobody: BufferId,
     rounds: u32,
     /// Where the samples after the first ones go; none: every pixel has one in each round.
     plan: Option<Plan>,
     soft: Option<Soft>,
+    calm: Option<Calm>,
+}
+
+/// The sum for slang/calm.slang.
+#[derive(Clone, Copy)]
+struct Calm {
+    share: f32,
+    mirrored: BufferId,
 }
 
 /// Sums for slang/soften.slang.
@@ -148,9 +159,11 @@ impl Sums {
             light: g.temp_buffer("sum", 12 * pixels),
             share: g.temp_buffer("sum of shares", 4 * pixels),
             moments: g.temp_buffer("moments", 8 * pixels),
+            nobody: g.temp_buffer("nothing", 16),
             rounds: samples,
             plan: None,
             soft: None,
+            calm: None,
         }
     }
 
@@ -203,6 +216,7 @@ struct LookFrame {
     tile_x: u32,
     tile_y: u32,
     softens: u32,
+    calms: u32,
 }
 
 /// Samples for each cell of a bake.
@@ -255,6 +269,7 @@ struct Walk {
     slots: BufferId,
     bounced: BufferId,
     dull: BufferId,
+    front: BufferId,
     bake_first: BufferId,
     baked: BufferId,
     lamps: BufferId,
@@ -340,6 +355,7 @@ struct Adding {
     samples: u32,
     first: u32,
     softens: f32,
+    calms: u32,
 }
 
 /// The passes of slang/plan.slang, in their order; the last one runs in every round.
@@ -374,6 +390,18 @@ struct Soften {
     eye: Vec3,
     share: f32,
 }
+
+/// `Calm` in slang/calm.slang.
+#[repr(C)]
+#[derive(Clone, Copy, NoUninit)]
+struct Calming {
+    size: [u32; 2],
+    share: f32,
+    samples: u32,
+}
+
+/// The passes of slang/calm.slang.
+const CALM_PARTS: [&str; 3] = ["OVER", "ROW", "END"];
 
 /// The passes of slang/soften.slang.
 const SOFTEN_PARTS: [&str; 3] = ["START", "STEP", "END"];
@@ -461,6 +489,8 @@ struct OurKernels {
     divide: Kernel,
     /// In the order of [`SOFTEN_PARTS`].
     soften: Vec<Kernel>,
+    /// In the order of [`CALM_PARTS`].
+    calm: Vec<Kernel>,
     /// In the order of [`PLAN_PARTS`].
     plan: Vec<Kernel>,
     small: Kernel,
@@ -722,6 +752,13 @@ impl<'a> Look<'a> {
                 .map(|part| {
                     let parts = SOFTEN_PARTS.iter();
                     add(parts.fold(source("soften"), |s, p| s.define(p, u32::from(p == part))))
+                })
+                .collect::<Result<_, _>>()?,
+            calm: CALM_PARTS
+                .iter()
+                .map(|part| {
+                    let parts = CALM_PARTS.iter();
+                    add(parts.fold(source("calm"), |s, p| s.define(p, u32::from(p == part))))
                 })
                 .collect::<Result<_, _>>()?,
             plan: PLAN_PARTS
@@ -1024,6 +1061,7 @@ impl<'a> Look<'a> {
         let covers = known.is_some() && self.film.scene.objects.iter().any(small);
         frame.covers = u32::from(covers);
         frame.softens = u32::from(sums.soft.is_some());
+        frame.calms = u32::from(sums.calm.is_some());
         let mut w = self.walk(g, &v, &frame, rest, known, baked);
         if let Some(plan) = sums.plan
             && m.sample >= FIRST
@@ -1047,6 +1085,7 @@ impl<'a> Look<'a> {
             .write("veil", w.veil)
             .write("bounced", w.bounced)
             .write("dull", w.dull)
+            .write("front", w.front)
             .threads(m.size);
         if covers {
             // does something that no kept light knows of stand before what is kept?
@@ -1056,7 +1095,6 @@ impl<'a> Look<'a> {
             Bind::new(g, "cover", &self.ours.cover[0])
                 .constants("frame", &frame)
                 .read("memory", w.known)
-                .read("veil", w.veil)
                 .read("rays", w.rays)
                 .write("ways", ways)
                 .threads(m.size);
@@ -1078,6 +1116,7 @@ impl<'a> Look<'a> {
             .read("paths", w.paths)
             .read("named", v.named)
             .read("bare", w.bare)
+            .update("front", w.front)
             .update("light", w.light);
         match memory {
             Memory::Off => join,
@@ -1092,6 +1131,7 @@ impl<'a> Look<'a> {
             fog: met.fog,
             bounced: w.bounced,
             dull: w.dull,
+            front: w.front,
         })
     }
 
@@ -1238,6 +1278,7 @@ impl<'a> Look<'a> {
             tile_x: 0,
             tile_y: 0,
             softens: 0,
+            calms: 0,
         }
     }
 
@@ -1283,8 +1324,13 @@ impl<'a> Look<'a> {
         }
 
         let pixels = u64::from(frame.size[0] * frame.size[1]);
-        let [bounced, dull] = [("dull light", 12), ("dull faces", 16)].map(|(name, bytes)| {
-            if frame.softens != 0 {
+        let [bounced, dull, front] = [
+            ("dull light", 12, frame.softens),
+            ("dull faces", 16, frame.softens),
+            ("light before mirrors", 16, frame.calms),
+        ]
+        .map(|(name, bytes, used)| {
+            if used != 0 {
                 return g.temp_buffer(name, bytes * pixels);
             }
             // it has to be there; nobody uses it
@@ -1305,6 +1351,7 @@ impl<'a> Look<'a> {
             slots: nothing,
             bounced,
             dull,
+            front,
             bake_first: baked.map_or(nothing, |baked| baked.first),
             baked: baked.map_or(nothing, |baked| baked.light),
             lamps,
@@ -1336,6 +1383,7 @@ impl<'a> Look<'a> {
             slots,
             bounced,
             dull,
+            front,
             bake_first,
             baked,
             lamps,
@@ -1363,7 +1411,6 @@ impl<'a> Look<'a> {
                     .read("named", v.named)
                     .read("memory", known)
                     .read("bare", bare)
-                    .read("veil", veil)
                     .update("rays", rays)
                     .update("hits", hits)
                     .threads(size);
@@ -1476,6 +1523,7 @@ impl<'a> Look<'a> {
                 .update("share", share)
                 .update("bounced", bounced)
                 .update("dull", dull)
+                .update("front", front)
                 .threads(size);
         }
         Met {
@@ -1513,7 +1561,10 @@ impl<'a> Look<'a> {
     ) -> Result<Sums, Error> {
         let sampling = self.finish_values(state)?.1;
         let mut sums = Sums::new(g, size, samples);
-        let rounds = (samples * 11).div_ceil(16);
+        // With so many rounds the test frames have less error than with samples spread evenly. Fewer are enough where
+        // the light on matte faces is smoothed.
+        let share = if sampling.soften >= 0.5 { 9 } else { 11 };
+        let rounds = (samples * share).div_ceil(16);
         let alike = self.repeats(state) || self.film.scene.film.picture.is_some();
         if let Some(tile) = tile_of(size)
             && !alike
@@ -1537,6 +1588,12 @@ impl<'a> Look<'a> {
                 normal: g.temp_buffer("sum of normals", 12 * pixels),
             });
         }
+        if sampling.calm_water > 0.0 {
+            sums.calm = Some(Calm {
+                share: sampling.calm_water,
+                mirrored: g.temp_buffer("sum of mirrored light", 16 * u64::from(size[0] * size[1])),
+            });
+        }
         Ok(sums)
     }
 
@@ -1550,6 +1607,7 @@ impl<'a> Look<'a> {
             samples: sums.rounds,
             first: FIRST,
             softens: sums.soft.map_or(0.0, |s| s.share),
+            calms: u32::from(sums.calm.is_some()),
         };
         let kernel = &self.ours.add[usize::from(plan.is_some())][usize::from(sums.soft.is_some())];
         let mut pass = Bind::new(g, "add", kernel)
@@ -1568,6 +1626,14 @@ impl<'a> Look<'a> {
             Some(plan) => pass.read("starts", plan.starts),
             None if m.sample > 0 => pass.update("moments", sums.moments),
             None => pass,
+        };
+        // a buffer has to be there; nobody reads it without `calms`
+        pass = pass.read("front", seen.front);
+        pass = match (sums.calm, m.sample) {
+            (Some(calm), 0) => pass.write("mirrored", calm.mirrored),
+            (Some(calm), _) => pass.update("mirrored", calm.mirrored),
+            (None, 0) => pass.write("mirrored", sums.nobody),
+            (None, _) => pass.update("mirrored", sums.nobody),
         };
         if let Some(soft) = sums.soft {
             pass = pass
@@ -1700,6 +1766,35 @@ impl<'a> Look<'a> {
     ) -> Result<Finished, Error> {
         if let Some(soft) = sums.soft {
             self.soften(g, sums.light, soft, state, size);
+        }
+        if let Some(calm) = sums.calm {
+            let step = Calming {
+                size,
+                share: calm.share,
+                samples,
+            };
+            let [given, thin, row] = ["light of dots, near", "light of dots, far", "its rows"]
+                .map(|name| g.temp_buffer(name, 16 * u64::from(size[0] * size[1])));
+            Bind::new(g, "calm", &self.ours.calm[0])
+                .constants("calm", &step)
+                .read("mirrored", calm.mirrored)
+                .write("given", given)
+                .write("thin", thin)
+                .threads(size);
+            Bind::new(g, "calm", &self.ours.calm[1])
+                .constants("calm", &step)
+                .read("mirrored", calm.mirrored)
+                .read("thin", thin)
+                .write("row", row)
+                .threads(size);
+            Bind::new(g, "calm", &self.ours.calm[2])
+                .constants("calm", &step)
+                .read("mirrored", calm.mirrored)
+                .read("given", given)
+                .read("thin", thin)
+                .read("row", row)
+                .update("sum", sums.light)
+                .threads(size);
         }
         let post = self.finish_values(state)?.0;
         // the glow is made in a picture of 480 rows at every size, so it is the same at every size

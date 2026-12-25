@@ -98,11 +98,19 @@ pub fn split_copies(scene: &Value, name: &str) -> Result<Split, Error> {
             objects.push(Value::Object(ordinary(entry, &names, &boxes)));
             continue;
         }
-        for made in entries(&boxes.scene, "objects").skip(boxes.became[i].start).take(boxes.became[i].len()) {
+        let total_copies = boxes.became[i].len();
+        for (copy_idx, made) in entries(&boxes.scene, "objects")
+            .skip(boxes.became[i].start)
+            .take(total_copies)
+            .enumerate()
+        {
             let mut copy = ordinary(made, &names, &boxes);
             // A box was given no stones of its own; the part has them.
             copy.remove("build");
             copy.insert("part".into(), source["part"].clone());
+            if let Some(motion) = source.get("motion") {
+                copy.insert("motion".into(), motion_for_copy(motion, copy_idx, total_copies));
+            }
             let mut with = source.get("with").cloned().unwrap_or_else(|| json!({}));
             if let Some(knob) = knob.as_ref().filter(|_| with.get(SEED).is_none())
                 && let Some(seed) = own_seed(name_of(made), knob)
@@ -355,4 +363,47 @@ fn write_seed(entry: &mut Entry, old: &str, folder: Option<&Path>) -> Result<(),
         });
     }
     Ok(())
+}
+
+/// Bakes a repeat's `spread` into one split copy's `"motion"` block so splitting keeps the exact
+/// staggered arrival / fall timing of every copy.
+fn motion_for_copy(motion: &Value, copy_idx: usize, total_copies: usize) -> Value {
+    let mut out = motion.clone();
+    let Some(map) = out.as_object_mut() else {
+        return out;
+    };
+    let spread = map.remove("spread").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    if total_copies <= 1 || spread <= 0.0 {
+        return out;
+    }
+    let arrive_shift =
+        -((spread * 48_000.0 * (total_copies - 1 - copy_idx) as f64 / (total_copies - 1) as f64)
+            .round() as i64);
+    let fall_shift =
+        (spread * 48_000.0 * copy_idx as f64 / (total_copies - 1) as f64).round() as i64;
+    if let Some(extra) = map.get_mut("extra").and_then(Value::as_object_mut) {
+        if let Some(rows) = extra
+            .get_mut("arrive")
+            .and_then(|v| v.get_mut("i32"))
+            .and_then(Value::as_array_mut)
+        {
+            for row in rows {
+                if let Some(v) = row.as_i64() {
+                    *row = json!(v + arrive_shift);
+                }
+            }
+        }
+        if let Some(rows) = extra
+            .get_mut("fall_after")
+            .and_then(|v| v.get_mut("i32"))
+            .and_then(Value::as_array_mut)
+        {
+            for row in rows {
+                if let Some(v) = row.as_i64() {
+                    *row = json!(v + fall_shift);
+                }
+            }
+        }
+    }
+    out
 }

@@ -51,6 +51,7 @@ struct LookFrame
     uint tile_x;                          // tiles of the plan of samples, see slots.slang; 0: each place is its own pixel
     uint tile_y;
     uint softens;                         // 1: the light that soften.slang may smooth is also summed by itself
+    uint calms;                           // 1: the same for the light that calm.slang may spread
 };
 ConstantBuffer<LookFrame> frame;
 
@@ -72,7 +73,6 @@ static const uint NOT_KEPT = 0xffffffffu;  // in `far`: nothing is known of this
 static const uint IS_WATER = 0xffffffffu;  // no light has these bits
 static const uint LIT_KEY = 1, LIT_RIM = 2, LIT_SPOT = 4, LIT_LAMP = 8;
 static const float SKY = 1e30;
-static const float NO_SAMPLE = -1.0;       // in the fourth number of `veil`: this place takes no sample
 bool is_kept(Remembered r) { return r.far != NOT_KEPT; }
 bool is_water(Remembered r) { return is_kept(r) && r.light.x == IS_WATER; }
 bool is_dry(Remembered r) { return is_kept(r) && r.light.x != IS_WATER; }

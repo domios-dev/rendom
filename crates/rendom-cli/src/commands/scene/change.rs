@@ -278,6 +278,13 @@ pub fn told(
         next.push("rendom table make".to_owned());
     }
     if !result.dry_run {
+        for warning in &found.warnings {
+            if warning.code == "look.preset_overridden"
+                && let Some(cmd) = warning.next.split(": ").nth(1)
+            {
+                next.push(cmd.to_owned());
+            }
+        }
         next.push("rendom probe".to_owned());
         next.extend(found.wished.iter().filter_map(|(_, set)| Some(format!("{} --dry-run", set.as_ref()?))));
         if !result.noop {
@@ -290,10 +297,10 @@ pub fn told(
 /// Operations made from the present scene, and what the answer says besides.
 #[derive(Default)]
 pub struct Made {
-    ops: Vec<SceneOp>,
+    pub(super) ops: Vec<SceneOp>,
     /// They hold a piece of the present scene, so they are good for this revision only.
-    of_present: bool,
-    more: Map<String, Value>,
+    pub(super) of_present: bool,
+    pub(super) more: Map<String, Value>,
 }
 
 impl Made {
@@ -303,7 +310,7 @@ impl Made {
 }
 
 /// Does one change: finds its operations, lets the store check and write them, and tells.
-fn perform(
+pub(super) fn perform(
     verb: &str,
     words: &Words,
     a_step: bool,
@@ -446,7 +453,7 @@ fn put(scene: &mut Value, path: &str, value: Option<Value>) -> Result<(), Error>
 
 /// The sections in which two scenes differ, each written as a whole. The store compares and joins
 /// them field by field.
-fn sections(before: &Value, after: &Value) -> Vec<SceneOp> {
+pub(super) fn sections(before: &Value, after: &Value) -> Vec<SceneOp> {
     // A section that was taken away is an empty one: the store writes, it does not remove.
     let gone = before.as_object().into_iter().flatten().filter(|(key, _)| after.get(key).is_none());
     let gone = gone.map(|(key, value)| SceneOp::Set {
@@ -568,7 +575,7 @@ fn refine(scene: &Value, ops: Vec<SceneOp>) -> Result<Made, Error> {
 }
 
 /// A value as a command line gives it: JSON, or else a word.
-fn value_of(path: &str, text: &str) -> Result<Value, Error> {
+pub(super) fn value_of(path: &str, text: &str) -> Result<Value, Error> {
     match serde_json::from_str(text) {
         Ok(value) => Ok(value),
         Err(error) if text.trim_start().starts_with(['{', '[']) => Err(broken_json(path, text, &error)),
@@ -951,6 +958,34 @@ pub fn new(words: &Words) -> Answer {
         return Err(error);
     }
     let found = check.found.into_inner();
+    let mut clock_written: Option<PathBuf> = None;
+    let mut end_secs_written: Option<f64> = None;
+    if words.time()?.is_none() {
+        let ends = scene["shots"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|shot| shot["to"].as_f64());
+        let max_to = ends.fold(0.0_f64, f64::max);
+        let end_secs = if max_to > 0.0 { max_to } else { 2.0 };
+        let clock_path = path.with_file_name("clock.json");
+        if !options.dry_run && !clock_path.exists() {
+            let clock = rendom_clock::Clock::new(
+                rendom_core::FrameRate::new(24, 1)?,
+                rendom_core::Tick::from_seconds(end_secs),
+            );
+            let clock_store = SceneStore::open(&clock_path).by(words.by()?);
+            let clock_val = serde_json::to_value(&clock).expect("a clock serializes");
+            clock_store
+                .create_here(clock_val, &CreateOptions::default(), &NoopHook)
+                .map_err(of_store)?;
+            clock_written = Some(clock_path);
+            end_secs_written = Some(end_secs);
+        } else if options.dry_run && !clock_path.exists() {
+            clock_written = Some(clock_path);
+            end_secs_written = Some(end_secs);
+        }
+    }
     let mut data = json!({
         "scene": file(&path),
         "dry_run": options.dry_run,
@@ -960,6 +995,12 @@ pub fn new(words: &Words) -> Answer {
         "objects": scene["objects"].as_array().map_or(0, Vec::len),
         "check": {"failed": 0, "warnings": found.warnings},
     });
+    if let Some(clock_path) = &clock_written {
+        data["clock"] = file(clock_path);
+    }
+    if let Some(end_secs) = end_secs_written {
+        data["end_seconds"] = json!(end_secs);
+    }
     let mut next = Vec::new();
     if options.dry_run {
         next.push(words.again("scene new", "--dry-run"));
@@ -967,10 +1008,6 @@ pub fn new(words: &Words) -> Answer {
     if !found.old.is_empty() {
         data["tables_old"] = json!(found.old);
         next.push("rendom table make".to_owned());
-    }
-    if words.time()?.is_none() {
-        let ends = scene["shots"].as_array().into_iter().flatten().filter_map(|shot| shot["to"].as_f64());
-        next.push(format!("rendom clock set end {}", ends.fold(1.0, f64::max)));
     }
     next.push("rendom scene show".to_owned());
     Ok((data, next))

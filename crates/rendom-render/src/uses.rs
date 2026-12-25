@@ -38,18 +38,34 @@ impl FrameInputs<'_> {
             ("tracing", self.tracing.as_bytes()),
         ]);
         // Where the objects are follows from their motion, which is asked below, once for each and not per sample.
-        let film = Scene { objects: Vec::new(), groups: Vec::new(), ..scene.clone() };
-        let tables: Vec<_> = scene.objects.iter().filter_map(|object| object.pieces().or_else(|| object.points())).collect();
+        let film = Scene {
+            objects: Vec::new(),
+            groups: Vec::new(),
+            ..scene.clone()
+        };
+        let tables: Vec<_> = scene
+            .objects
+            .iter()
+            .filter_map(|object| object.pieces().or_else(|| object.points()))
+            .collect();
         // A default of an operator of the film may name one.
         let own = strikes_of(&json(&scene.film.operators), &time.strikes);
         let movers = tables.iter().map(|(table, graph)| {
             let mut strikes = strikes_of(&json(graph), &time.strikes);
             strikes.extend(own.iter().cloned());
-            Ok((Motion::new(table, graph, &time.strikes)?, table.rows(), json(&strikes)))
+            Ok((
+                Motion::new(table, graph, &time.strikes)?,
+                table.rows(),
+                json(&strikes),
+            ))
         });
         // An object that names no strike is in the scene as a whole.
         let movers: Vec<_> = movers
-            .filter(|mover| mover.as_ref().map_or(true, |(_, _, strikes)| strikes != b"[]"))
+            .filter(|mover| {
+                mover
+                    .as_ref()
+                    .map_or(true, |(_, _, strikes)| strikes != b"[]")
+            })
             .collect::<Result<_, Error>>()?;
 
         let state = |tick: Tick| state_at(&film, &time.strikes, tick);
@@ -67,11 +83,16 @@ impl FrameInputs<'_> {
             for near in [i64::from(frame) - 1, i64::from(frame) + 1] {
                 let tick = time.rate.frame_to_tick(near);
                 let there = near >= 0 && tick < time.end;
-                tell(&mut seen, there.then(|| state(tick).ok()).flatten().as_ref());
+                tell(
+                    &mut seen,
+                    there.then(|| state(tick).ok()).flatten().as_ref(),
+                );
             }
             let shot = film.shots.iter().find(|shot| shot.name == first.shot);
             let keys = shot.into_iter().flat_map(|shot| &shot.camera);
-            let keys: Vec<Tick> = keys.map(|key| key.at.resolve(&time.strikes)).collect::<Result<_, _>>()?;
+            let keys: Vec<Tick> = keys
+                .map(|key| key.at.resolve(&time.strikes))
+                .collect::<Result<_, _>>()?;
             let mut moving = Vec::new();
             for (motion, rows, strikes) in &movers {
                 let landed = motion.landed(open, open + length);
@@ -98,7 +119,12 @@ fn tell(seen: &mut Vec<u8>, state: Option<&FrameState>) {
     let Some(state) = state else {
         return seen.extend(b"none;");
     };
-    seen.extend(json(&(&state.shot, state.shutter, &state.camera, &state.values)));
+    seen.extend(json(&(
+        &state.shot,
+        state.shutter,
+        &state.camera,
+        &state.values,
+    )));
     seen.push(b';');
 }
 
@@ -106,14 +132,22 @@ fn tell(seen: &mut Vec<u8>, state: Option<&FrameState>) {
 fn strikes_of(text: &[u8], strikes: &Strikes) -> Vec<(String, Tick)> {
     fn walk(value: &Value, found: &mut Vec<String>) {
         match value {
-            Value::String(word) => found.extend(When::parse(word).ok().and_then(|when| when.strike).map(|name| name.to_string())),
+            Value::String(word) => found.extend(
+                When::parse(word)
+                    .ok()
+                    .and_then(|when| when.strike)
+                    .map(|name| name.to_string()),
+            ),
             Value::Array(list) => list.iter().for_each(|one| walk(one, found)),
             Value::Object(map) => map.values().for_each(|one| walk(one, found)),
             _ => {}
         }
     }
     let mut names = Vec::new();
-    walk(&serde_json::from_slice(text).unwrap_or_default(), &mut names);
+    walk(
+        &serde_json::from_slice(text).unwrap_or_default(),
+        &mut names,
+    );
     names.sort();
     names.dedup();
     let known = |name: String| {

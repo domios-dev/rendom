@@ -30,7 +30,7 @@ param_block! {
         pool:      number "m", 0.01 to 10000000.0, [1000000.0, 1000000.0], "radius of its pool of light";
         pool_edge: number "share", 0.001 to 1.0, [0.5, 0.5], "how much of the pool is its soft edge";
         shape:     number "share", 0.0 to 1.0, [0.0, 0.0], "0: light falls off as on real matte faces; 1: clear shapes of light and shadow";
-        draw:      number "1", 0.0 to 20.0, [0.0, 0.0], "a line of this light along the outlines that face it";
+        draw:      number "1", 0.0 to 20.0, [0.0, 0.0], "a line of this light where a rounded form turns away from the camera; a flat face seen from the front has none";
         draw_wide: number "share", 0.02 to 1.0, [0.30, 0.30], "how far this line reaches into the form";
     }
 }
@@ -131,6 +131,7 @@ param_block! {
         dots:    number "1", 0.05 to 1000.0, [3.0], "the brightest light one path may bring over a reflection; takes single bright dots away";
         focus:   number "0 to 1", 0.0 to 1.0, [0.0], "sends samples to where the noise is, such as windows in water, and away from calm sky: 1 quicker and a cleaner picture, 0 all pixels alike";
         soften:  number "share", 0.0 to 1.0, [0.0], "smooths the light matte faces get from all around, along each face; colours, lamps, shadows and mirrors stay sharp";
+        calm_water: number "share", 0.0 to 1.0, [0.0], "spreads single bright dots in water and mirrors over the pixels beside them, without losing their light; streaks and clear images stay";
         still:   number "0 or 1", 0.0 to 1.0, [0.0], "noise on resting things while the camera stands still: 1 keeps the grain still, 0 lets it change each frame";
         bake:    number "0 or 1", 0.0 to 1.0, [0.0], "what dull surfaces reflect: 1 calmer and faster on resting stones, 0 live bounce every frame";
     }

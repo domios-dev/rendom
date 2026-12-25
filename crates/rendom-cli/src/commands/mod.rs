@@ -135,7 +135,34 @@ pub(crate) fn load_time(
             ));
         }
     };
-    let text = read_text(&path, usage)?;
+    let text = read_text(&path, usage).map_err(|mut err| {
+        if err.code == "cli.no_file" && err.failure == Failure::NotFound {
+            let end_secs = scene_path
+                .and_then(|sp| std::fs::read_to_string(sp).ok())
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')).ok())
+                .map(|v| {
+                    let max_to = v["shots"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|s| s["to"].as_f64())
+                        .fold(0.0_f64, f64::max);
+                    if max_to > 0.0 { max_to } else { 2.0 }
+                })
+                .unwrap_or(2.0);
+            let end_str = if (end_secs - end_secs.round()).abs() < 1e-6 {
+                format!("{}", end_secs.round() as i64)
+            } else {
+                format!("{end_secs}")
+            };
+            err.next = if defaulted {
+                format!("make times beside the scene: rendom clock set end {end_str} --by NAME; or pass --time FILE")
+            } else {
+                format!("correct --time, or make times: rendom clock set end {end_str} --by NAME; {usage}")
+            };
+        }
+        err
+    })?;
     let is_clock = serde_json::from_str::<serde_json::Value>(&text)
         .ok()
         .and_then(|v| v.get("schema").and_then(|s| s.as_str()).map(str::to_owned))

@@ -295,7 +295,15 @@ const GUIDE_ARGS: &[Arg] = &[
         required: false,
         unit: "topic name",
         default: "overview",
-        about: "Topic to read (start, scene, sizes, places, parts, camera, time, changing, together, clock, motions, materials, pictures, shaders, looking, sheets, rendering, errors).",
+        about: "Topic to read (run `rendom guide` to list all topics).",
+    },
+    Arg {
+        name: "--picture",
+        value: "[FILE]",
+        required: false,
+        unit: "path (.png)",
+        default: "<topic>.png",
+        about: "Write the topic's embedded example PNG to disk and print its file name.",
     },
     Arg {
         name: "--json",
@@ -418,13 +426,13 @@ const CORE_COMMANDS: &[Command] = &[
     Command {
         path: &["guide"],
         topic: "start",
-        summary: "Show the one-screen overview or read a manual topic.",
-        usage: "rendom guide [topic] [--json]",
+        summary: "Show the one-screen overview, read a manual topic, or write its example picture.",
+        usage: "rendom guide [topic] [--picture [FILE]] [--json]",
         args: GUIDE_ARGS,
         example: Example {
             command: "rendom guide start",
             needs_gpu: false,
-            expect: "Plain text guide showing a minimal 3-object scene.json, time.json, and rendom frame command.",
+            expect: "Plain text guide showing how to create a film folder, add a tower, and draw a still.",
         },
         errors: GUIDE_ERRORS,
         next: "Follow the topic instructions or inspect live lists with `rendom guide list`.",
