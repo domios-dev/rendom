@@ -40,7 +40,7 @@ pub fn film() -> Film {
     let heap = json!({"id": {"u32": [1, 2, 3]}, "rest_place": {"vec3": [[0, 0, 0], [0, 0.4, 0.1], [0.2, 0.2, 0.3]]},
         "full_size": {"vec3": [[0.3, 0.3, 0.2], [0.2, 0.3, 0.3], [0.3, 0.2, 0.3]]}, "fall_after": {"i32": [0, 900, 400]},
         "fall_speed": {"vec3": [[-0.6, -0.5, 0.3], [0.5, -0.6, 0], [0, -0.9, 0.5]]}, "tumble": {"vec3": [[1, 2, 0], [0, 3, 1], [2, 0, 2]]}});
-    // one copy stands from the beginning, one comes with the second shot and one opens in the last
+    // one copy stands from the beginning, one comes with the second shot and one with the last
     let weeds = json!({"id": {"u32": [1, 2, 3]}, "variant": {"u32": [0, 1, 0]}, "birth": {"i32": [0, 48000, 96000]},
         "rest_place": {"vec3": [[-0.7, -0.4, -0.2], [0.1, 0.2, -0.2], [0.6, -0.2, -0.2]]}, "scale": {"f32": [1, 1.3, 0.8]},
         "lean": {"vec3": [[0.2, 0, 0], [0, 0.1, 0], [-0.3, 0.1, 0]]}, "colour": {"vec3": [[1, 1, 1], [0.7, 1, 0.6], [1, 0.8, 0.8]]},
@@ -61,7 +61,7 @@ pub fn film() -> Film {
                 "operators": [{"name": "drop", "operator": "fall", "set": {"at": "crash", "floor": 0}}]}},
             {"name": "box", "class": "wall", "size": [0.4, 0.4, 0.4], "at": [0.2, -1.4, 0.2], "yaw": 30, "look": "paint"},
             {"name": "weeds", "class": "wall", "size": [1.6, 1, 0.4], "at": [-0.2, -1.6, 0.2], "look": "paint", "build": {"kind": "copies", "of": ["tuft", "pebble"], "table": weeds,
-                "operators": [{"name": "open", "operator": "grow", "set": {"land": "crash", "flight": 0.3}}]}}],
+                "operators": [{"name": "open", "operator": "grow", "set": {"land": "tower.up", "flight": 0.3}}]}}],
         "looks": {
             "lake": {"kind": "material.water", "values": {"ripple_height": 0.002, "roughness": 0.05}},
             "stone": {"kind": "material.slate", "values": {"snow": 0.1}},

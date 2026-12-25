@@ -275,6 +275,13 @@ mod identity {
 
     type Frames = Vec<(Vec<u8>, Digest)>;
 
+    /// With `SAY=1` the test says why a film is refused.
+    fn told<E: std::fmt::Debug>(error: E) {
+        if std::env::var_os("SAY").is_some() {
+            println!("{error:?}");
+        }
+    }
+
     /// Draws all frames. `None`: the film is refused.
     fn draw(gpu: &Device, film: &Film, quality: &Quality) -> Option<Frames> {
         let folder = film.folder();
@@ -288,15 +295,15 @@ mod identity {
             time: &time,
             folder: folder.path(),
         };
-        let mut renderer = Renderer::new(gpu, show, quality).ok()?;
+        let mut renderer = Renderer::new(gpu, show, quality).map_err(told).ok()?;
         let shaders = renderer.shaders().to_vec();
         let identities = inputs(&scene, &time, &shaders, quality)
             .identities(0..FRAMES)
             .ok()?;
         let mut all = Vec::new();
         for (frame, identity) in (0..FRAMES).zip(identities) {
-            let started = renderer.start(frame).ok()?;
-            let drawn = renderer.finish(started).ok()?;
+            let started = renderer.start(frame).map_err(told).ok()?;
+            let drawn = renderer.finish(started).map_err(told).ok()?;
             let mut bytes = Vec::new();
             for name in ["color", "ids", "depth"] {
                 bytes.extend(
@@ -316,6 +323,11 @@ mod identity {
     }
 
     const FRAMES: u32 = 18;
+
+    #[test]
+    fn a_film_with_shaders_of_its_own_and_copies_is_drawn() {
+        assert!(draw(&gpu(), &with_shaders(), &quality(3)).is_some());
+    }
 
     /// Each change goes on from the one before it, so that all kinds of films come up. 60 of them see each
     /// kind once. Whoever changes `uses.rs` asks for `CHANGES=240`, also in parts with another `SEED` each: making the

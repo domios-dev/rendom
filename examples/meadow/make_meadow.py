@@ -6,7 +6,7 @@
 import json, math, pathlib, random, sys
 
 HERE = pathlib.Path(__file__).parent
-BLADES = (34, 26, 18)              # of each tuft: a full one, a loose one, a short one
+BLADES = (42, 30, 24)              # of each tuft: a full one, a loose one, a short one
 HEIGHT = (0.34, 0.42, 0.2)
 near = lambda v, n=4: [round(x, n) for x in v]
 
@@ -18,7 +18,8 @@ def turn(yaw, lean):
 
 
 def tuft(dice, blades, height):
-    """Blades that stand close at the foot and part towards the top. Each is two boxes: a stem and a tip that bends on."""
+    """Blades that stand close at the foot and part towards the top. Each is three boxes that
+    grow narrower and bend on: it is small in the picture, and a silhouette is all one sees."""
     rows = []
     for _ in range(blades):
         yaw, out = dice.uniform(0, 2 * math.pi), abs(dice.gauss(0, 0.28))
@@ -26,11 +27,11 @@ def tuft(dice, blades, height):
         r = 0.09 * math.sqrt(dice.random())
         a = dice.uniform(0, 2 * math.pi)
         foot = [r * math.cos(a), r * math.sin(a), 0.0]
-        for share, lean, width in ((0.6, out, wide), (0.45, out * 2.1 + 0.1, 0.55 * wide)):
+        for share, lean, width in ((0.45, out, wide), (0.33, out * 1.7 + 0.06, 0.7 * wide), (0.28, out * 2.6 + 0.16, 0.32 * wide)):
             # a box leans against -Y when it is turned round X; its middle follows
             up = [math.sin(lean) * math.sin(yaw), -math.sin(lean) * math.cos(yaw), math.cos(lean)]
             half = share * long / 2
-            rows.append((near([f + u * half for f, u in zip(foot, up)]), turn(yaw, lean), near([width, 0.004, 2 * half]),
+            rows.append((near([f + u * half for f, u in zip(foot, up)]), turn(yaw, lean), near([width, 0.003, 2 * half]),
                          near([dice.uniform(0.8, 1.15)] * 3, 3)))
             foot = [f + u * 2 * half * 0.97 for f, u in zip(foot, up)]
     return {"id": {"u32": list(range(1, len(rows) + 1))}, "rest_place": {"vec3": [r[0] for r in rows]},
@@ -40,7 +41,7 @@ def tuft(dice, blades, height):
 
 def meadow(dice, count):
     """Places with some room between neighbours; patches of high and low grass, of green and straw."""
-    wide, deep = 22.0, 30.0
+    wide, deep = 15.0, 22.0
     wave = [(dice.uniform(0.15, 0.5), dice.uniform(0, 6.3), dice.uniform(0, 6.3)) for _ in range(4)]
     patch = lambda x, y, shift: sum(math.sin(k * x * math.cos(a + shift) + k * y * math.sin(a + shift) + p) for k, a, p in wave) / 4
     rows = []
@@ -53,7 +54,7 @@ def meadow(dice, count):
         tone = dice.uniform(0.75, 1.15)
         colour = [tone * (1.0 + 0.5 * max(straw, 0)), tone * (1.0 + 0.12 * straw), tone * (1.0 - 0.3 * straw)]
         wind = 0.12 + 0.1 * patch(x, y, 4.0)
-        rows.append((dice.choices((0, 1, 2), (5, 4, 3 - 2 * high))[0], [x, y - 8, -0.3], turn(dice.uniform(0, 2 * math.pi), 0),
+        rows.append((dice.choices((0, 1, 2), (5, 4, 3 - 2 * high))[0], [x, y - 4, -0.3], turn(dice.uniform(0, 2 * math.pi), 0),
                      round(scale, 3), near([wind + dice.gauss(0, 0.06), dice.gauss(0, 0.06), 0], 3), near(colour, 3)))
     return {"id": {"u32": list(range(1, count + 1))}, "variant": {"u32": [r[0] for r in rows]},
             "rest_place": {"vec3": [near(r[1]) for r in rows]}, "rest_turn": {"turn": [r[2] for r in rows]},
@@ -71,17 +72,17 @@ def scene(count):
         "schema": "rendom.scene/1", "name": "meadow", "frame": [1080, 1920], "seed": 5,
         "models": models,
         "objects": [
-            thing("grass_field", "grass", [22, 30, 0.6], [0, 8, 0.3], {"kind": "copies", "of": names, "table": meadow(dice, count)}),
+            thing("grass_field", "grass", [15, 22, 0.6], [0, 4, 0.3], {"kind": "copies", "of": names, "table": meadow(dice, count)}),
             thing("ground", "soil", [60, 80, 0.1], [0, 20, -0.05], {"kind": "solid"}),
         ],
         "looks": {
             "key": {"kind": "light.key", "values": {"direction": [-0.55, 0.6, 0.58], "colour": [1.0, 0.86, 0.66], "strength": 5.0}},
             "sky": {"kind": "light.sky"},
-            "grass": {"kind": "material.plain", "values": {"colour": [0.075, 0.12, 0.035], "roughness": 0.6}},
-            "soil": {"kind": "material.plain", "values": {"colour": [0.02, 0.022, 0.012], "roughness": 0.95}},
+            "grass": {"kind": "material.plain", "values": {"colour": [0.06, 0.1, 0.025], "roughness": 0.6}},
+            "soil": {"kind": "material.plain", "values": {"colour": [0.007, 0.0065, 0.004], "roughness": 0.95}},
         },
         "shots": [{"name": "main", "from": 0, "to": 1, "shutter": 0.5, "camera": [
-            {"at": 0, "pos": [0, -8.2, 1.5], "target": [0, 2, 0.35], "vfov": 38}]}],
+            {"at": 0, "pos": [0, -8.4, 1.15], "target": [0, 2, 0.55], "vfov": 34}]}],
     }
 
 
@@ -90,4 +91,4 @@ if __name__ == "__main__":
     text = json.dumps(scene(count)) + "\n"
     (HERE / "meadow.scene.json").write_text(text, encoding="utf-8", newline="\n")
     (HERE / "time.json").write_text(json.dumps({"rate": [24, 1], "end": 48000, "strikes": {}}) + "\n", encoding="utf-8", newline="\n")
-    print(count, "copies,", sum(2 * n for n in BLADES), "bodies stored,", len(text), "bytes")
+    print(count, "copies,", sum(3 * n for n in BLADES), "bodies stored,", len(text), "bytes")
