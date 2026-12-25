@@ -516,11 +516,12 @@ fn execute(asked: &Asked, usage: &str) -> Result<(Value, Vec<String>), Error> {
 }
 
 fn clip_quality_from_name(name: &str) -> Result<ClipQuality, Error> {
-    if name == Quality::NAMES[0] {
+    // a clip of clay is packed as quickly as it was drawn
+    if [Quality::NAMES[0], Quality::NAMES[1]].contains(&name) {
         Ok(ClipQuality::Draft)
-    } else if name == Quality::NAMES[1] {
-        Ok(ClipQuality::Look)
     } else if name == Quality::NAMES[2] {
+        Ok(ClipQuality::Look)
+    } else if name == Quality::NAMES[3] {
         Ok(ClipQuality::Final)
     } else {
         Err(Error::new(

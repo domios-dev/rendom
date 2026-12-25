@@ -1,9 +1,11 @@
-//! `rendom frame`: one checked picture.
+//! `rendom frame`: one checked picture, or several from one start.
 //!
 //! It goes the whole way each time: scene and time file, state, card, check, file, check. The
-//! picture is on disk under its name only if every step was good.
+//! picture is on disk under its name only if every step was good. Several moments share the card and
+//! the shaders of their scene, several scenes share the card; each picture is the one it would be alone.
 
-use crate::commands::{load_time, shown};
+use crate::commands::{LoadedTime, load_time, shown};
+use crate::load::Loaded;
 use rendom_check::{
     CheckResult, FrameIntegrityMetrics, IntegrityConfig, check_frame, check_frame_file,
 };
@@ -16,11 +18,17 @@ use rendom_output::{
 use rendom_render::{FileFormat, Film, Quality, Renderer, for_file};
 use rendom_render::shaders::Cost;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-const USAGE: &str = "rendom frame [--scene FILE] --at 20f|1.5|box.hit+0.2 [--time FILE] \
-                     [--quality draft|look|final] [--samples N] [--out FILE] [--linear FILE]";
+const USAGE: &str = "rendom frame [--scene FILE]... --at 20f|1.5|box.hit+0.2[,...] [--time FILE] \
+                     [--quality clay|draft|look|final] [--samples N] [--out FILE] [--linear FILE]";
+
+/// Stands in `--out` and `--linear` for the number of the frame, with five digits.
+const FRAME: &str = "{frame}";
+/// Stands there for the name of the scene file.
+const SCENE: &str = "{scene}";
 
 /// Takes `frame ...`.
 pub fn run(words: &[String]) -> crate::Answer {
@@ -41,42 +49,53 @@ pub fn run(words: &[String]) -> crate::Answer {
     })
 }
 
-/// The words of the command.
-struct Asked {
-    scene: PathBuf,
-    time: Option<PathBuf>,
-    at: String,
+/// The words of the command, and of `rendom watch`.
+pub(crate) struct Asked {
+    /// At least one, each drawn at every moment.
+    pub scenes: Vec<PathBuf>,
+    pub time: Option<PathBuf>,
+    /// At least one, as written.
+    at: Vec<String>,
     quality: String,
     samples: Option<u32>,
     out: Option<PathBuf>,
     linear: Option<PathBuf>,
 }
 
+/// The card is opened on the first call, when nothing else can be wrong with the words any more.
+pub(crate) type Open<'g> = &'g mut dyn FnMut() -> Result<Device, Error>;
+
 fn usage(message: String) -> Error {
     Error::new(Failure::Usage, "cli.usage", message, USAGE)
 }
 
 impl Asked {
-    fn read(words: &[String]) -> Result<Self, Error> {
-        let (mut scene, mut time, mut at, mut quality, mut samples, mut out, mut linear) =
-            (None, None, None, None, None, None, None);
+    pub fn read(words: &[String]) -> Result<Self, Error> {
+        let (mut scenes, mut at) = (Vec::new(), Vec::new());
+        let (mut time, mut quality, mut samples, mut out, mut linear) =
+            (None, None, None, None, None);
         let mut words = words.iter();
         while let Some(word) = words.next() {
             let place = match word.as_str() {
-                "--scene" => &mut scene,
-                "--time" => &mut time,
-                "--at" => &mut at,
-                "--quality" => &mut quality,
-                "--samples" => &mut samples,
-                "--out" => &mut out,
-                "--linear" => &mut linear,
+                "--scene" | "--at" => None,
+                "--time" => Some(&mut time),
+                "--quality" => Some(&mut quality),
+                "--samples" => Some(&mut samples),
+                "--out" => Some(&mut out),
+                "--linear" => Some(&mut linear),
                 "--json" => continue, // the answer is always JSON
                 _ => return Err(usage(format!("unknown word \"{word}\""))),
             };
             let value = words.next().filter(|value| !value.starts_with("--"));
             let value = value.ok_or_else(|| usage(format!("{word} needs a value")))?;
-            if place.replace(value.clone()).is_some() {
-                return Err(usage(format!("{word} stands there twice")));
+            match place {
+                Some(place) => {
+                    if place.replace(value.clone()).is_some() {
+                        return Err(usage(format!("{word} stands there twice")));
+                    }
+                }
+                None if word == "--scene" => scenes.push(PathBuf::from(value)),
+                None => at.extend(value.split(',').map(|at| at.trim().to_owned())),
             }
         }
         let samples = match samples {
@@ -88,11 +107,19 @@ impl Asked {
                     .ok_or_else(|| usage(format!("--samples \"{raw}\" must be an integer >= 1")))?,
             ),
         };
-        let scene = PathBuf::from(scene.unwrap_or_else(|| "scene.json".to_owned()));
+        if at.is_empty() {
+            return Err(usage("--at is missing".into()));
+        }
+        if at.iter().any(String::is_empty) {
+            return Err(usage("--at has an empty place between its commas".into()));
+        }
+        if scenes.is_empty() {
+            scenes.push("scene.json".into());
+        }
         Ok(Self {
             time: time.map(PathBuf::from),
-            scene,
-            at: at.ok_or_else(|| usage("--at is missing".into()))?,
+            scenes,
+            at,
             quality: quality.unwrap_or_else(|| Quality::DEFAULT.into()),
             samples,
             out: out.map(PathBuf::from),
@@ -102,9 +129,9 @@ impl Asked {
 }
 
 /// What the shaders have cost at the start, and which of them had to be compiled: `25 shaders in 0.2 s, all kept`.
-pub(crate) fn cost_of(costs: &[Cost]) -> String {
+pub(crate) fn cost_of((costs, waited): (&[Cost], Duration)) -> String {
     let seconds = |cost: &Cost| (cost.compile + cost.pipeline).as_secs_f64();
-    let all: f64 = costs.iter().map(seconds).sum();
+    let all = waited.as_secs_f64();
     let mut anew: Vec<&Cost> = costs.iter().filter(|cost| !cost.compiled || !cost.kept).collect();
     let start = format!("{} shaders in {all:.1} s", costs.len());
     if anew.is_empty() {
@@ -123,51 +150,191 @@ fn log(who: &str, what: String) {
     eprintln!("{who:7} {what}");
 }
 
+/// A scene with its times, and what is to be drawn of it.
+struct Read<'a> {
+    path: &'a Path,
+    loaded: Loaded,
+    time: LoadedTime,
+    shots: Vec<Shot>,
+}
+
+/// One picture: its moment and its files.
+struct Shot {
+    /// The words of `--at`.
+    at: String,
+    frame: u32,
+    out: PathBuf,
+    linear: Option<PathBuf>,
+}
+
 fn draw(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
+    let data = draw_on(asked, &mut open_card, &mut Vec::new())?;
+    Ok((data, Vec::new()))
+}
+
+/// Opens the card and tells its name.
+pub(crate) fn open_card() -> Result<Device, Error> {
+    let gpu = Device::new(DeviceOptions::default()).map_err(rendom_render::error::of_card)?;
+    let info = gpu.info();
+    log("gpu", format!("{}, driver {}", info.name, info.driver));
+    Ok(gpu)
+}
+
+/// Draws all that is asked and gives the answer. `shaders` gets the files of the film's own shaders.
+pub(crate) fn draw_on(asked: &Asked, open: Open, shaders: &mut Vec<PathBuf>) -> Result<Value, Error> {
     let start = Instant::now();
-    let read_time = || load_time(Some(&asked.scene), asked.time.as_deref(), USAGE);
-    let loaded = crate::load::scene(&asked.scene, || Ok(read_time()?.time.strikes))?;
-    let scene = &loaded.scene;
-    log(
-        "scene",
-        format!("read {}: {}", shown(&asked.scene), loaded.words()),
-    );
-    let loaded_time = read_time()?;
-    let time = loaded_time.time.clone();
-    if let Some(err) = Error::all(scene.check_time(&time)) {
-        return Err(err);
-    }
-    let frame = frame_at(&asked.at, &time)?;
-    let open = time.rate.frame_to_tick(i64::from(frame));
-    log(
-        "core",
-        format!("\"{}\" is frame {frame}, tick {}", asked.at, open.0),
-    );
+    let scenes = asked.scenes.iter();
+    let mut reads = scenes
+        .map(|scene| read(asked, scene))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut quality = Quality::named(&asked.quality)?;
     if let Some(samples) = asked.samples {
         quality.samples = samples;
     }
-    let out = target("--out", asked.out.as_deref(), frame, quality.file)?;
-    let linear = asked
-        .linear
-        .as_deref()
-        .map(|path| target("--linear", Some(path), frame, FileFormat::Exr))
-        .transpose()?;
+    for read in &mut reads {
+        name_files(asked, read, quality.file)?;
+    }
+    each_has_its_own_file(&reads)?;
+    let many = reads.len() > 1 || reads[0].shots.len() > 1;
 
-    let gpu = Device::new(DeviceOptions::default()).map_err(rendom_render::error::of_card)?;
-    let info = gpu.info();
-    log("gpu", format!("{}, driver {}", info.name, info.driver));
-    let folder = asked.scene.parent().unwrap_or(Path::new("."));
-    let film = Film {
-        scene,
-        time: &time,
-        folder,
+    let gpu = open()?;
+    let mut frames = Vec::new();
+    for read in &reads {
+        let own = draw_scene(&gpu, read, asked, &quality, start, many, &mut frames)?;
+        shaders.extend(own);
+    }
+    let wall_ms = start.elapsed().as_secs_f64() * 1e3;
+    log("cli", format!("{wall_ms:.0} ms in all"));
+    let data = match many {
+        false => frames.remove(0),
+        true => json!({"frames": frames, "wall_ms": wall_ms}),
     };
-    let mut renderer = Renderer::new(&gpu, film, &quality)?;
-    // there is no next frame that could use it
-    renderer.remember(0);
+    Ok(data)
+}
+
+/// Reads a scene and its times and finds the frames, all without the card.
+fn read<'a>(asked: &Asked, path: &'a Path) -> Result<Read<'a>, Error> {
+    let read_time = || load_time(Some(path), asked.time.as_deref(), USAGE);
+    let loaded = crate::load::scene(path, || Ok(read_time()?.time.strikes))?;
+    log("scene", format!("read {}: {}", shown(path), loaded.words()));
+    let time = read_time()?;
+    if let Some(err) = Error::all(loaded.scene.check_time(&time.time)) {
+        return Err(err);
+    }
+    let mut shots: Vec<Shot> = Vec::new();
+    for at in &asked.at {
+        let frame = frame_at(at, &time.time)?;
+        let tick = time.time.rate.frame_to_tick(i64::from(frame));
+        log("core", format!("\"{at}\" is frame {frame}, tick {}", tick.0));
+        if let Some(other) = shots.iter().find(|shot| shot.frame == frame) {
+            return Err(Error::new(
+                Failure::Usage,
+                "cli.usage",
+                format!("--at {} and --at {at} are the same frame {frame}", other.at),
+                "name each moment once",
+            ));
+        }
+        let (at, out) = (at.clone(), PathBuf::new());
+        shots.push(Shot { at, frame, out, linear: None });
+    }
+    Ok(Read { path, loaded, time, shots })
+}
+
+/// Gives each picture of a scene the names of its files.
+fn name_files(asked: &Asked, read: &mut Read, format: FileFormat) -> Result<(), Error> {
+    let scene = scene_name(read.path);
+    let several = asked.scenes.len() > 1;
+    for shot in &mut read.shots {
+        let fill = |path: &PathBuf| {
+            let path = path.to_string_lossy();
+            let number = format!("{:05}", shot.frame);
+            PathBuf::from(path.replace(FRAME, &number).replace(SCENE, &scene))
+        };
+        let own = several.then(|| PathBuf::from(format!("out/{SCENE}_{FRAME}.{}", ending(format))));
+        let out = asked.out.as_ref().or(own.as_ref()).map(fill);
+        shot.out = target("--out", out.as_deref(), shot.frame, format)?;
+        let linear = asked.linear.as_ref().map(fill);
+        let linear = linear.map(|path| target("--linear", Some(&path), shot.frame, FileFormat::Exr));
+        shot.linear = linear.transpose()?;
+    }
+    Ok(())
+}
+
+/// `hall.scene.json` is `hall`; a `scene.json` has the name of its folder.
+fn scene_name(path: &Path) -> String {
+    let name = |path: &Path| path.file_name().map(|name| name.to_string_lossy().into_owned());
+    let file = name(path).unwrap_or_default();
+    let short = file.strip_suffix(".json").unwrap_or(&file);
+    let short = short.strip_suffix(".scene").unwrap_or(short);
+    if short != "scene" {
+        return short.into();
+    }
+    let whole = std::path::absolute(path).ok();
+    let folder = whole.as_deref().and_then(Path::parent).and_then(name);
+    folder.unwrap_or_else(|| short.into())
+}
+
+/// Refuses before the card is asked: a picture that another one of the same call writes over is lost work.
+fn each_has_its_own_file(reads: &[Read]) -> Result<(), Error> {
+    let mut taken = BTreeMap::new();
+    for read in reads {
+        for shot in &read.shots {
+            let files = [("--out", Some(&shot.out)), ("--linear", shot.linear.as_ref())];
+            for (flag, file) in files {
+                let Some(file) = file else { continue };
+                let whole = std::path::absolute(file).unwrap_or_else(|_| file.clone());
+                // Windows takes both spellings for one file
+                let key = whole.to_string_lossy().to_lowercase();
+                let who = format!("{} at {}", shown(read.path), shot.at);
+                let Some((other, scene)) = taken.insert(key, (who.clone(), read.path)) else {
+                    continue;
+                };
+                let (place, what) = match scene == read.path {
+                    true => (FRAME, "the number of the frame"),
+                    false => (SCENE, "the name of the scene file"),
+                };
+                let ending = file.extension().unwrap_or_default().to_string_lossy();
+                return Err(Error::new(
+                    Failure::Usage,
+                    "cli.usage",
+                    format!("{other} and {who} would both write {}", shown(file)),
+                    format!(
+                        "put {place} where {what} belongs: {flag} \"out/{SCENE}_{FRAME}.{ending}\"; \
+                         each scene and each moment stands there once"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Draws what is asked of one scene. `start` is the start of the program, `many` says that this picture is not
+/// the only one. Gives the files of the film's own shaders.
+fn draw_scene(
+    gpu: &Device,
+    read: &Read,
+    asked: &Asked,
+    quality: &Quality,
+    start: Instant,
+    many: bool,
+    done: &mut Vec<Value>,
+) -> Result<Vec<PathBuf>, Error> {
+    let film = Film {
+        scene: &read.loaded.scene,
+        time: &read.time.time,
+        folder: read.path.parent().unwrap_or(Path::new(".")),
+    };
+    let mut renderer = Renderer::new(gpu, film, quality)?;
+    for note in renderer.notes() {
+        log("bake", note.clone());
+    }
+    if read.shots.len() == 1 {
+        // there is no next frame that could use it
+        renderer.remember(0);
+    }
     let shaders = renderer.shaders();
-    log("shader", format!("{}, from {} files", crate::still::cost_of(renderer.costs()), shaders.len()));
+    log("shader", format!("{}, from {} files", cost_of(renderer.costs()), shaders.len()));
     let of_motion = shaders
         .iter()
         .filter(|(path, _)| path.starts_with("motion/"));
@@ -176,7 +343,39 @@ fn draw(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
         "motion",
         format!("operators in use: {}", of_motion.join(", ")),
     );
+    let own = shaders.iter().filter_map(|(path, _)| path.strip_prefix("film/"));
+    let own: Vec<PathBuf> = own.map(|path| film.folder.join(path)).collect();
+    for shot in &read.shots {
+        // of several, each tells its own time, and the answer the whole
+        let start = if many { Instant::now() } else { start };
+        let data = draw_shot(gpu, &mut renderer, read, shot, asked, quality, start);
+        let data = data.map_err(|mut error| {
+            if many {
+                error.message = format!("{} at {}: {}", shown(read.path), shot.at, error.message);
+            }
+            if let Some(last) = done.last() {
+                let count = done.len();
+                error.next += &format!("; {count} of the pictures are written, the last is {}", last["file"]);
+            }
+            error
+        })?;
+        done.push(data);
+    }
+    Ok(own)
+}
 
+/// Draws, checks and writes one picture and tells about it.
+fn draw_shot(
+    gpu: &Device,
+    renderer: &mut Renderer,
+    read: &Read,
+    shot: &Shot,
+    asked: &Asked,
+    quality: &Quality,
+    start: Instant,
+) -> Result<Value, Error> {
+    let (time, frame) = (&read.time.time, shot.frame);
+    let open = time.rate.frame_to_tick(i64::from(frame));
     let started = renderer.start(frame)?;
     let drawn = renderer.finish(started)?;
     let report = &drawn.report;
@@ -196,7 +395,8 @@ fn draw(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
     // Before the file: only here a value that is no number can still be seen.
     good(check_frame(&drawn.frame, expected))?;
     let ready = for_file(&drawn, quality.file)?;
-    let linear_ready = linear
+    let linear_ready = shot
+        .linear
         .as_ref()
         .map(|_| for_file(&drawn, FileFormat::Exr))
         .transpose()?;
@@ -206,11 +406,11 @@ fn draw(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
     );
     let names: Vec<&str> = ready.layers().iter().map(|layer| layer.name()).collect();
     log("image", format!("{size}, layers {}", names.join(", ")));
-    write(ready, &out, quality.file)?;
-    log("output", format!("wrote {}", shown(&out)));
+    write(ready, &shot.out, quality.file)?;
+    log("output", format!("wrote {}", shown(&shot.out)));
     let metadata = drawn.frame.metadata();
-    let check = good(check_frame_file(&out, Some(frame), metadata.tick, expected))?;
-    if let (Some(linear_path), Some(linear_ready)) = (&linear, linear_ready) {
+    let check = good(check_frame_file(&shot.out, Some(frame), metadata.tick, expected))?;
+    if let (Some(linear_path), Some(linear_ready)) = (&shot.linear, linear_ready) {
         write(linear_ready, linear_path, FileFormat::Exr)?;
         log("output", format!("wrote {}", shown(linear_path)));
         good(check_frame_file(
@@ -221,24 +421,21 @@ fn draw(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
         ))?;
     }
     log("check", format!("{}: good", check.check));
-    log(
-        "cli",
-        format!("{:.0} ms in all", start.elapsed().as_secs_f64() * 1e3),
-    );
 
     let passes = report.passes.iter();
     let passes: Vec<Value> = passes
         .map(|pass| json!({"name": pass.name, "ms": pass.ms, "runs": pass.runs}))
         .collect();
+    let info = gpu.info();
     let mut data = json!({
-        "file": shown(&out),
+        "file": shown(&shot.out),
         "frame": frame,
         "tick": open.0,
         "seconds": open.seconds(),
         "shot": metadata.shot,
-        "scene": shown(&asked.scene),
-        "time": shown(&loaded_time.path),
-        "time_note": loaded_time.source_note(),
+        "scene": shown(read.path),
+        "time": shown(&read.time.path),
+        "time_note": read.time.source_note(),
         "quality": asked.quality,
         "size": [size.width, size.height],
         "samples": quality.samples,
@@ -250,15 +447,16 @@ fn draw(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
         "card": {"name": info.name, "driver": info.driver},
         "check": check,
     });
-    loaded.tell(&mut data);
-    let words = crate::letters::judge(scene, &time, folder, open, &drawn)?;
+    read.loaded.tell(&mut data);
+    let folder = read.path.parent().unwrap_or(Path::new("."));
+    let words = crate::letters::judge(&read.loaded.scene, time, folder, open, &drawn)?;
     if !words.is_empty() {
         data["letters"] = json!(words);
     }
-    if let Some(linear_path) = &linear {
+    if let Some(linear_path) = &shot.linear {
         data["linear"] = json!(shown(linear_path));
     }
-    Ok((data, Vec::new()))
+    Ok(data)
 }
 
 /// `20f` is a frame; everything else is a time, which belongs to the first frame at or after it.
@@ -294,12 +492,16 @@ fn frame_at(at: &str, time: &FilmTime) -> Result<u32, Error> {
     })
 }
 
-/// The file to write: asked for, or `out/f_00020.png`. Its ending must tell what is in it.
-fn target(flag: &str, asked: Option<&Path>, frame: u32, format: FileFormat) -> Result<PathBuf, Error> {
-    let ending = match format {
+fn ending(format: FileFormat) -> &'static str {
+    match format {
         FileFormat::Png8Fast | FileFormat::Png16Small => "png",
         FileFormat::Exr => "exr",
-    };
+    }
+}
+
+/// The file to write: asked for, or `out/f_00020.png`. Its ending must tell what is in it.
+fn target(flag: &str, asked: Option<&Path>, frame: u32, format: FileFormat) -> Result<PathBuf, Error> {
+    let ending = ending(format);
     let Some(path) = asked else {
         return Ok(PathBuf::from(format!("out/f_{frame:05}.{ending}")));
     };

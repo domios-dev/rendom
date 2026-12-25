@@ -1,7 +1,7 @@
 //! The kinds of looks a scene may name, their values, units, ranges and defaults.
 
-use rendom_core::{Error, Failure, Knob, Name};
-use rendom_scene::{Look, Scene};
+use rendom_core::{Error, Failure, Knob, Name, Setting};
+use rendom_scene::{FrameState, Look, Scene};
 use rendom_shading::params::{self, ParamSet, Value};
 use rendom_shading::{Kind, param_block, param_set};
 use std::collections::BTreeMap;
@@ -696,6 +696,46 @@ pub fn block(name: &Name, look: &Look, tracks: &BTreeMap<Name, f32>) -> Result<B
         ));
     }
     Error::all(errors).map_or(Ok(block), Err)
+}
+
+/// The values of a `material.dust` at one moment, `None` for a look of another kind.
+pub fn dust_of(scene: &Scene, name: &Name, state: &FrameState) -> Result<Option<Dust>, Error> {
+    let look = scene.looks.get(name).filter(|look| look.kind.as_str() == DUST);
+    look.map(|look| Ok(block(name, look, &state.values)?.own.dust)).transpose()
+}
+
+/// One flat colour that stands for a look, and whether it shines by itself. `None` where the look does not say one: a
+/// surface of the film without a value `colour`. Tracks do not count.
+pub fn flat_colour(look: &Look) -> Option<([f32; 3], bool)> {
+    let given = |name: &str| match look.values.iter().find(|(own, _)| own.as_str() == name)?.1[..] {
+        [x, y, z] => Some([x, y, z]),
+        _ => None,
+    };
+    let kind = look.kind.as_str();
+    let known = knobs(kind);
+    let value = |name: &str| {
+        given(name).or_else(|| match known.iter().find(|knob| knob.name == name)?.default {
+            Some(Setting::Three(colour)) => Some(colour),
+            _ => None,
+        })
+    };
+    match kind {
+        "material.pane" => return Some(([1.0, 0.72, 0.38], true)),
+        SCREEN => return Some(([0.62, 0.78, 1.0], true)),
+        "material.water" => return Some(([0.02, 0.05, 0.07], false)),
+        // the hits bring the colours of the file
+        rendom_scene::OWN_COLOURS => return Some((value("tint")?, false)),
+        _ => {}
+    }
+    if let (Some(light), Some(dark)) = (value("colour_light"), value("colour_dark")) {
+        return Some((std::array::from_fn(|i| 0.5 * (light[i] + dark[i])), false));
+    }
+    let glow = given("glow").filter(|glow| glow.iter().any(|share| *share > 0.0));
+    if let Some(glow) = glow {
+        let most = glow.iter().copied().fold(0.0, f32::max);
+        return Some((glow.map(|share| share / most), true));
+    }
+    Some((value("colour")?, false))
 }
 
 /// Everything that is wrong with the looks of a scene.

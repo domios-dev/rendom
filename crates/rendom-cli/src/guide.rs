@@ -284,7 +284,7 @@ const EXTRA_ERRORS: &[(&str, Failure, &str, &str)] = &[
     (
         "cli.unknown_command",
         Failure::Usage,
-        "rendom / rendom help",
+        "rendom help",
         "Unknown command name (exit 2 on dispatch, exit 3 in rendom help).",
     ),
     (

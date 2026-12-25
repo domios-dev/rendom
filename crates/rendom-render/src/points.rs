@@ -84,21 +84,28 @@ pub(crate) fn stroke_ends(open: Tick, length: Tick) -> Vec<Tick> {
     ends.into_iter().collect()
 }
 
-struct Cloud {
-    mover: card::Mover,
+pub(crate) struct Cloud {
+    pub mover: card::Mover,
     kernel: Kernel,
-    look: Name,
-    first: u32,
+    pub look: Name,
+    pub first: u32,
     direct: bool,
+}
+
+/// The points of a film as they move, without any light.
+pub(crate) struct Clouds {
+    /// `PointRest` of all, objects in the order of their names.
+    rest: Buffer,
+    rows: u32,
+    pub all: Vec<Cloud>,
+    /// The middle of the dust, for the water.
+    middle: [f32; 3],
 }
 
 /// All points of a film.
 pub struct Points {
     dust: Dust,
-    /// `PointRest` of all, objects in the order of their names.
-    rest: Buffer,
-    rows: u32,
-    clouds: Vec<Cloud>,
+    clouds: Clouds,
     water: Option<Water>,
 }
 
@@ -137,8 +144,8 @@ impl Catch<'_> {
     }
 }
 
-impl Points {
-    /// Uploads the points and compiles their shaders; `None` for a film without any, which costs nothing then.
+impl Clouds {
+    /// Uploads the points and compiles what moves them; `None` for a film without any.
     pub fn new(shaders: &mut Shaders, film: Film) -> Result<Option<Self>, Error> {
         let scene = film.scene;
         let mut joined: Vec<PointRest> = Vec::new();
@@ -195,6 +202,55 @@ impl Points {
             Some((_, at)) if always == 0 => at,
             _ => middle.map(|sum| (sum / always as f64) as f32),
         };
+        Ok(Some(Self {
+            rest: shaders
+                .gpu()
+                .upload("points at rest", &joined)
+                .map_err(of_card)?,
+            rows: joined.len() as u32,
+            all: clouds,
+            middle,
+        }))
+    }
+
+    /// `PointRest` of all rows.
+    pub fn rest(&self, passes: &mut Passes) -> BufferId {
+        passes.buffer(&self.rest)
+    }
+
+    /// The points at a moment: `PointNow` of all rows.
+    pub fn at(&self, passes: &mut Passes, film: Film, tick: Tick) -> Result<BufferId, Error> {
+        let bytes = size_of::<PointNow>() as u64 * u64::from(self.rows);
+        let now = passes.temp_buffer("points now", bytes);
+        if self.all.len() > 1 {
+            passes.fill(now, 0);
+        }
+        let rest = passes.buffer(&self.rest);
+        for cloud in &self.all {
+            let to = card::Joined {
+                rest,
+                now,
+                rows: self.rows,
+                first: cloud.first,
+                values: &[],
+            };
+            let rows = 0..cloud.mover.rows();
+            let strikes = &film.time.strikes;
+            cloud
+                .mover
+                .pass(passes, &cloud.kernel, &to, strikes, tick, rows)?;
+        }
+        Ok(now)
+    }
+}
+
+impl Points {
+    /// Uploads the points and compiles their shaders; `None` for a film without any, which costs nothing then.
+    pub fn new(shaders: &mut Shaders, film: Film) -> Result<Option<Self>, Error> {
+        let scene = film.scene;
+        let Some(clouds) = Clouds::new(shaders, film)? else {
+            return Ok(None);
+        };
         // The largest water. A plane is the flat top of its box.
         let kind = |look: &Name| scene.looks.get(look).map(|look| look.kind.as_str());
         let waters = scene.by_name().into_iter().filter(|object| {
@@ -205,15 +261,10 @@ impl Points {
             .map(|object| Water {
                 object: object.id().0,
                 level: object.at[2] + 0.5 * object.size[2],
-                middle,
+                middle: clouds.middle,
             });
         Ok(Some(Self {
             dust: Dust::new(rendom_look::with_library, |source| shaders.kernel(source))?,
-            rest: shaders
-                .gpu()
-                .upload("points at rest", &joined)
-                .map_err(of_card)?,
-            rows: joined.len() as u32,
             clouds,
             water,
         }))
@@ -229,7 +280,7 @@ impl Points {
         rounds: u32,
         size: [u32; 2],
     ) -> Result<Drawing, Error> {
-        let values = self.clouds.iter().map(|cloud| {
+        let values = self.clouds.all.iter().map(|cloud| {
             let v = look.dust(&cloud.look, state)?.unwrap_or_else(|| {
                 unreachable!("`check` has seen that points have a look of their kind")
             });
@@ -266,30 +317,6 @@ impl Points {
         })
     }
 
-    fn at(&self, passes: &mut Passes, film: Film, tick: Tick) -> Result<BufferId, Error> {
-        let bytes = size_of::<PointNow>() as u64 * u64::from(self.rows);
-        let now = passes.temp_buffer("points now", bytes);
-        if self.clouds.len() > 1 {
-            passes.fill(now, 0);
-        }
-        let rest = passes.buffer(&self.rest);
-        for cloud in &self.clouds {
-            let to = card::Joined {
-                rest,
-                now,
-                rows: self.rows,
-                first: cloud.first,
-                values: &[],
-            };
-            let rows = 0..cloud.mover.rows();
-            let strikes = &film.time.strikes;
-            cloud
-                .mover
-                .pass(passes, &cloud.kernel, &to, strikes, tick, rows)?;
-        }
-        Ok(now)
-    }
-
     /// Draws the points of one sample, after its light and while the geometry still stands at its moment.
     pub(crate) fn draw(
         &self,
@@ -312,8 +339,8 @@ impl Points {
         } else {
             [0.0, 1.0]
         };
-        let before = self.at(passes, film, begins)?;
-        let after = self.at(passes, film, ends)?;
+        let before = self.clouds.at(passes, film, begins)?;
+        let after = self.clouds.at(passes, film, ends)?;
         let lit = match drawing.lit {
             Some(lit) => lit,
             None => {
@@ -326,14 +353,14 @@ impl Points {
                     briefs: l.briefs,
                     clusters: l.clusters,
                 };
-                let rest = passes.buffer(&self.rest);
+                let rest = passes.buffer(&self.clouds.rest);
                 let asked = self.dust.light(
                     passes,
                     &lights,
                     &drawing.values,
                     rest,
                     before,
-                    self.rows,
+                    self.clouds.rows,
                     self.water,
                 );
                 let [wide, high] = asked.size;

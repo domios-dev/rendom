@@ -52,6 +52,10 @@ pub struct Moment {
 pub trait Compile {
     /// The last good version, if this source has been compiled before.
     fn kernel(&mut self, source: &ShaderSource) -> Result<Kernel>;
+
+    /// All of these will be asked for next: whoever can compiles them beside each other. Mistakes come with
+    /// [`Compile::kernel`].
+    fn ahead(&mut self, _sources: &[&ShaderSource]) {}
 }
 
 impl Compile for Kernels {
@@ -399,6 +403,7 @@ fn sources(field: Option<&Field>, shapes: bool, words: bool, meshes: Option<bool
 impl FrameKernels {
     fn new(sources: &[ShaderSource; 7], copies: bool, compile: &mut dyn Compile) -> Result<Self> {
         let [flying, landed, trace, shadow, layers, mask, lean] = sources;
+        compile.ahead(&[trace, shadow, layers, flying, landed, mask]);
         Ok(Self {
             flying: compile.kernel(flying)?,
             landed: compile.kernel(landed)?,

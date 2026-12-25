@@ -24,7 +24,7 @@ rendom frame --at 0f
 - `build.seed`: another rock of the same kind.
 - `tracks`: `"crag.sharp": [{"at": 0, "value": 0.2}, {"at": 2, "value": 0.8}]` moves the value while the film runs.
 
-Motions, looks and `seen` work as for a solid box: `rendom guide motions`. Simulation, contacts and things that lie on it take its box, not its shape.
+Motions, looks and `seen` work as for a solid box: `rendom guide motions`. Simulation, contacts and things that lie on it take its box, not its shape. As triangles, which cost next to nothing in a frame: `rendom bake form crag --cell 0.02`.
 
 A shape of your own, in the scene: `"film": {"shapes": [{"name": "bell", "about": "a bell", "file": "bell.slang", "values": [..]}]}`. The file holds `float bell(float3 place, BellIn my)`: `place` in metres from the middle of the box, `my.size`, `my.seed`, and each value by name. It answers metres to the surface, below 0 inside, and never more than the truth; `#include "rendom/kit/parts.slang"` has parts that keep to that. It may read numbers from an `.exr`: declare `"layers": ["sheet"]`, write `my.sheet.at(uv).x`, and give the object `"layers": {"sheet": {"file": .., "digest": ..}}`.
 

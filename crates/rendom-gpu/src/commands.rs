@@ -990,11 +990,12 @@ impl Commands {
                 _ => unreachable!("the kinds were compared above"),
             }
         }
+        let pipe = k.0.pipe()?;
         self.keep.push(Held::Kernel(k.0.clone()));
         self.flush();
         unsafe {
             let point = vk::PipelineBindPoint::COMPUTE;
-            core.dev.cmd_bind_pipeline(self.cb, point, k.0.pipe);
+            core.dev.cmd_bind_pipeline(self.cb, point, pipe);
             if !sets.is_empty() {
                 core.dev
                     .cmd_bind_descriptor_sets(self.cb, point, k.0.pipe_layout, 0, &sets, &[]);

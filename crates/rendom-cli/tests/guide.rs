@@ -64,8 +64,8 @@ fn parse_envelope(out: &RunOut) -> Value {
     assert_eq!(
         out.stdout.lines().count(),
         1,
-        "expected exactly one JSON line on stdout, got:\n{}",
-        out.stdout
+        "expected exactly one JSON line on stdout, got with exit code {}:\n{}\nand on stderr:\n{}",
+        out.code, out.stdout, out.stderr
     );
     let val: Value = serde_json::from_str(out.stdout.trim())
         .unwrap_or_else(|e| panic!("invalid JSON envelope: {e}\nstdout: {}", out.stdout));

@@ -12,6 +12,7 @@ mod draw;
 mod drawn;
 mod export;
 mod film;
+mod form;
 mod job;
 pub(crate) mod knobs;
 mod probe;
@@ -23,6 +24,7 @@ mod size;
 mod speed;
 mod table;
 mod variant;
+mod watch;
 mod words;
 
 use crate::table::Command;
@@ -37,6 +39,7 @@ use std::path::{Path, PathBuf};
 pub const GROUPS: &[&[Command]] = &[
     render::COMMANDS,
     bake::COMMANDS,
+    form::COMMANDS,
     film::COMMANDS,
     export::COMMANDS,
     job::COMMANDS,
@@ -51,6 +54,7 @@ pub const GROUPS: &[&[Command]] = &[
     sheet::COMMANDS,
     compare::COMMANDS,
     variant::COMMANDS,
+    watch::COMMANDS,
 ];
 
 /// Film time from `--time FILE`, or from `clock.json` beside the scene, or from `time.json` there

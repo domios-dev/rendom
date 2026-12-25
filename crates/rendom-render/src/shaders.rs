@@ -1,11 +1,9 @@
 //! Compiles the shaders of a film: the engine's passes, with the film's own functions in them,
-//! and the module `names`.
+//! and the module `names` ([`crate::names`]).
 
-use crate::error::{of_card, refused};
-use crate::values::{buffer_name, known, slang, word};
-use rendom_core::{Digest, Error, Failure, Name};
+use crate::error::of_card;
+use rendom_core::{Digest, Error, Failure};
 use rendom_gpu::{Device, Kernel};
-use rendom_scene::{FrameState, Look, Scene};
 use rendom_shader::{Compiler, ShaderSource, engine_name, engine_path, read_file};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -19,7 +17,8 @@ pub struct Shaders {
     compiler: Compiler,
     folder: PathBuf,
     files: BTreeMap<String, Digest>,
-    costs: Vec<Cost>,
+    made: Vec<(String, Duration, bool, Kernel)>,
+    start: Instant,
 }
 
 /// What a shader has cost at the start of a film.
@@ -54,7 +53,8 @@ impl Shaders {
                 .include_dir(&folder),
             folder,
             files: BTreeMap::new(),
-            costs: Vec::new(),
+            made: Vec::new(),
+            start: Instant::now(),
         }
     }
 
@@ -140,21 +140,40 @@ impl Shaders {
             })?;
             self.files.insert(self.short(path), Digest::of(&bytes));
         }
-        let start = Instant::now();
-        let kernel = self.gpu.kernel(&shader).map_err(of_card)?;
-        self.costs.push(Cost {
-            name: shader.name,
-            compile: shader.time,
-            compiled: shader.from_cache,
-            pipeline: start.elapsed(),
-            kept: kernel.from_cache(),
-        });
+        let kernel = self.gpu.kernel_ahead(&shader).map_err(of_card)?;
+        self.made.push((shader.name, shader.time, shader.from_cache, kernel.clone()));
         Ok(kernel)
     }
 
+    /// Compiles these beside each other into the cache on disk, where [`Shaders::kernel`] finds them. It also tells what
+    /// is wrong with one.
+    pub fn ahead(&self, sources: &[&ShaderSource]) {
+        std::thread::scope(|scope| {
+            for source in sources {
+                scope.spawn(|| self.compiler.compile(source).ok());
+            }
+        });
+    }
+
+    /// Waits until the driver has made them all. How long that took since the beginning.
+    pub fn wait(&self) -> Result<Duration, Error> {
+        for (.., kernel) in &self.made {
+            kernel.wait().map_err(of_card)?;
+        }
+        Ok(self.start.elapsed())
+    }
+
     /// What each shader so far has cost, in the order in which they were asked for.
-    pub fn costs(&self) -> &[Cost] {
-        &self.costs
+    /// Waits for the driver.
+    pub fn costs(&self) -> Vec<Cost> {
+        let cost = |(name, compile, compiled, kernel): &(String, Duration, bool, Kernel)| Cost {
+            name: name.clone(),
+            compile: *compile,
+            compiled: *compiled,
+            pipeline: kernel.time(),
+            kept: kernel.from_cache(),
+        };
+        self.made.iter().map(cost).collect()
     }
 
     /// Path and content of every file that was compiled, sorted, for
@@ -188,91 +207,4 @@ pub fn files_now(folder: &Path, names: impl IntoIterator<Item = String>) -> Vec<
         Some((name, Digest::of(&bytes)))
     };
     names.into_iter().filter_map(now).collect()
-}
-
-/// Text of the module `names`: ids of the objects, and places in the buffer `film_values`. The
-/// values of `look` are there only in the pass of this look, and so are the functions for the values of its pieces:
-/// `piece_heat(hit)`.
-pub fn names(scene: &Scene, look: Option<&Look>) -> Result<String, Error> {
-    let mut lines = BTreeMap::new();
-    let mut add = |prefix: &str, name: &Name, value: String| {
-        let word = format!("{prefix}_{}", name.in_shader());
-        match lines.insert(word.clone(), value) {
-            None => Ok(()),
-            Some(_) => Err(refused(
-                "render.name_twice",
-                format!("two names become {word} in shaders"),
-                "rename one of them; a dot and an underscore look the same there",
-            )),
-        }
-    };
-    for object in &scene.objects {
-        add("OBJECT", &object.name, format!("{:#010x}", object.id().0))?;
-    }
-    let mut place = 0;
-    for name in scene.tracks.keys() {
-        add("VALUE", name, place.to_string())?;
-        place += 1;
-    }
-    for (name, numbers) in look.iter().flat_map(|look| &look.values) {
-        add("LOOK", name, place.to_string())?;
-        place += numbers.len();
-    }
-    let mut text = String::from("module names;\n");
-    let mut own = BTreeMap::new();
-    // the last pass of a film asks for names as well, but it has no hit
-    if look.is_some_and(|look| look.surface.is_some()) {
-        for (name, kind) in known(scene) {
-            if let Some(other) = own.insert(word(&name), (name.clone(), kind)) {
-                return Err(refused(
-                    "render.name_twice",
-                    format!(
-                        "\"{}\" and \"{name}\" of the pieces become one name in shaders",
-                        other.0
-                    ),
-                    "rename one of the two columns; a dot and an underscore look the same there",
-                ));
-            }
-        }
-    }
-    if !own.is_empty() {
-        text += "import hit;\n";
-    }
-    // the value of a body in a copy is that of the copy
-    let row = match scene.copy_bits() {
-        0 => "hit.row".to_owned(),
-        // passes without such functions do not get the table either
-        _ if own.is_empty() => String::new(),
-        bits => {
-            let rows = crate::values::COPY_ROWS;
-            text += &format!("public StructuredBuffer<uint> {rows};\n");
-            format!("hit.row >> 31 != 0 ? {rows}[(hit.row & 0x7fffffffu) >> {bits}] : hit.row")
-        }
-    };
-    for (short, (name, kind)) in own {
-        let (kind, buffer) = (slang(kind), buffer_name(&name));
-        text += &format!(
-            "public StructuredBuffer<{kind}> {buffer};\npublic {kind} piece_{short}(Hit hit)\n\
-             {{ if (hit.row == NO_PIECE) return {kind}(0); return {buffer}[{row}]; }}\n"
-        );
-    }
-    for (word, value) in lines {
-        text += &format!("public static const uint {word} = {value};\n");
-    }
-    text += "public StructuredBuffer<float> film_values;\n\
-             public float filmValue(uint place) { return film_values[place]; }\n\
-             public float3 filmValue3(uint place)\n\
-             { return float3(film_values[place], film_values[place + 1], film_values[place + 2]); }\n";
-    Ok(text)
-}
-
-/// The numbers behind [`names`] at one moment, never none.
-pub fn values(state: &FrameState, look: Option<&Look>) -> Vec<f32> {
-    let tracks = state.values.values().copied();
-    let own = look.iter().flat_map(|look| look.values.values().flatten());
-    let mut all: Vec<f32> = tracks.chain(own.copied()).collect();
-    if all.is_empty() {
-        all.push(0.0);
-    }
-    all
 }

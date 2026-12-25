@@ -1,6 +1,6 @@
 //! How well a frame is drawn (`docs/AGENT_WORKFLOW.md`, section 10). Everything else is the scene.
 //!
-//! This is the only file that knows the words draft, look and final.
+//! This is the only file that knows the words clay, draft, look and final.
 
 use rendom_core::{Error, Failure, Name};
 use rendom_scene::Scene;
@@ -19,7 +19,24 @@ pub enum FileFormat {
     Exr,
 }
 
-/// The five things that may differ between a draft and the final, and no others.
+/// How a picture comes about.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Way {
+    /// With all light, air and materials of the film.
+    #[default]
+    Full,
+    /// At once, while a scene is built: forms, flat colours and one light. It compiles and bakes nothing of the others.
+    Clay,
+}
+
+impl Way {
+    fn is_full(&self) -> bool {
+        *self == Self::Full
+    }
+}
+
+/// The six things that may differ between a draft and the final, and no others.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Quality {
@@ -34,21 +51,27 @@ pub struct Quality {
     pub denoise: bool,
     /// How the file is written.
     pub file: FileFormat,
+    /// Who draws it.
+    #[serde(default, skip_serializing_if = "Way::is_full")]
+    pub way: Way,
 }
 
 impl Quality {
     /// The name to take when nobody gives one.
     pub const DEFAULT: &str = "draft";
+    /// The quickest: shapes without looks and light.
+    pub const CLAY: &str = "clay";
     /// The one a finished film is drawn with.
     pub const FILM: &str = "final";
 
     /// All names, from the quickest to the best.
-    pub const NAMES: [&str; 3] = ["draft", "look", "final"];
+    pub const NAMES: [&str; 4] = ["clay", "draft", "look", "final"];
 
-    /// The named settings of the command line: `draft`, `look` and `final`. The sample counts
-    /// are first values, to be set by the tower proof.
+    /// The named settings of the command line: `clay`, `draft`, `look` and `final`. The sample
+    /// counts are first values, to be set by the tower proof.
     pub fn named(name: &str) -> Result<Self, Error> {
         let (size, samples, file) = match name {
+            "clay" => ([540, 960], 4, FileFormat::Png8Fast),
             "draft" => ([540, 960], 32, FileFormat::Png8Fast),
             "look" => ([1080, 1920], 64, FileFormat::Png16Small),
             "final" => ([1080, 1920], 32, FileFormat::Png16Small),
@@ -57,7 +80,7 @@ impl Quality {
                     Failure::Usage,
                     "quality.unknown",
                     format!("no quality \"{name}\""),
-                    "use draft, look or final",
+                    format!("use {}", Self::NAMES.join(", ")),
                 ));
             }
         };
@@ -67,6 +90,7 @@ impl Quality {
             half_size: BTreeSet::new(),
             denoise: false,
             file,
+            way: if name == "clay" { Way::Clay } else { Way::Full },
         })
     }
 

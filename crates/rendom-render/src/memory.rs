@@ -386,6 +386,7 @@ mod tests {
                 mesh: false,
                 copies: false,
                 stored: None,
+                still: None,
             })
         });
         let groups: Vec<Group> = groups.collect();

@@ -31,6 +31,7 @@ pub struct Film {
 
 impl Film {
     /// Writes its shaders into a new folder. The path plays no part in an identity.
+    #[allow(dead_code)] // who changes a film keeps its folder
     pub fn folder(&self) -> tempfile::TempDir {
         let folder = tempfile::tempdir().unwrap();
         self.write(folder.path());

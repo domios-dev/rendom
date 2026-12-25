@@ -4,24 +4,28 @@
 //! Who moves, who answers rays and who lights is chosen in [`parts::Parts::simple`].
 
 mod bake;
+mod clay;
 pub mod error;
 pub mod field;
 pub mod frame;
 pub mod identity;
 pub mod memory;
+pub mod names;
 pub mod parts;
 pub mod picture;
 pub mod pictures;
 pub mod points;
 pub mod quality;
+pub mod renderer;
 pub mod shaders;
 pub mod simple;
 mod uses;
 pub mod values;
 
-pub use frame::{Drawn, Renderer, Started};
+pub use frame::Drawn;
 pub use identity::{ENGINE, FilmIdentity, FrameInputs};
 pub use parts::{Film, Parts};
 pub use picture::for_file;
 pub use pictures::Pictures;
-pub use quality::{FileFormat, Quality};
+pub use quality::{FileFormat, Quality, Way};
+pub use renderer::{Renderer, Started};

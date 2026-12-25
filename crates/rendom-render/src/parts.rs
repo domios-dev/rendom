@@ -4,7 +4,8 @@
 //! [`Parts::simple`] is the one place where a part is chosen.
 
 use crate::error::refused;
-use crate::shaders::{Shaders, names, values};
+use crate::names::names;
+use crate::shaders::Shaders;
 use crate::simple::{geometry, mover};
 use crate::values::Value;
 use rendom_core::{Camera, Error, Failure, FilmTime, ObjectId, PieceRest, Table, Tick};
@@ -86,6 +87,8 @@ pub struct Group {
     pub mesh: bool,
     /// Where its pieces are once they are simulated.
     pub stored: Option<Arc<dyn Stored>>,
+    /// From this tick on they stand still, because their fall is not baked and nobody waits for it: in clay only.
+    pub still: Option<Tick>,
 }
 
 impl Group {
@@ -131,6 +134,7 @@ impl World {
                     changes: scene.changes(object),
                     mesh: matches!(object.build, rendom_scene::Build::Mesh { .. }),
                     stored: None,
+                    still: None,
                 });
             }
         }
@@ -171,6 +175,7 @@ impl World {
                 .iter()
                 .find(|object| object.id() == group.object);
             group.stored = object.and_then(|object| baked.of(&object.name));
+            group.still = object.and_then(|object| baked.still(&object.name));
         }
     }
 }
@@ -285,7 +290,6 @@ impl<'a> Parts<'a> {
             strikes: &film.time.strikes,
             folder: film.folder,
             names,
-            values,
         };
         let geometry = geometry::Geometry::new(shaders, world, film)?;
         let copies = geometry.copies();

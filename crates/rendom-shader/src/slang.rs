@@ -34,9 +34,31 @@ unsafe extern "C" {
 }
 
 struct Session(*mut c_void);
-// SAFETY: Slang's global session may be used from any thread, but only from one at a time: it lives behind a mutex.
+// SAFETY: Slang's global session may be used from any thread, but only from one at a time: whoever compiles takes it out
+// of the list and puts it back.
 unsafe impl Send for Session {}
-static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+/// Sessions that nobody uses now. As many are opened as compile at once.
+static IDLE: Mutex<Vec<Session>> = Mutex::new(Vec::new());
+
+/// A session for one compile.
+struct Taken(Option<Session>);
+
+impl Taken {
+    fn new() -> Result<Self> {
+        let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        Ok(Self(Some(match idle {
+            Some(session) => session,
+            None => open(&tools_dir())?,
+        })))
+    }
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        idle.extend(self.0.take());
+    }
+}
 
 /// Is that what the library of [`RELEASE`] calls itself?
 fn is_release(version: &str) -> bool {
@@ -185,10 +207,7 @@ pub(crate) fn compile(
         alive: vec![],
     };
 
-    let mut session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
-    if session.is_none() {
-        *session = Some(open(&tools_dir())?);
-    }
+    let session = Taken::new()?;
     let request = Request {
         name: c"shader".as_ptr(),
         path: path.as_ptr(),
@@ -204,7 +223,7 @@ pub(crate) fn compile(
         load,
         emit,
     };
-    let ok = unsafe { rendom_slang_compile(session.as_ref().unwrap().0, &request) };
+    let ok = unsafe { rendom_slang_compile(session.0.as_ref().expect("taken above").0, &request) };
     Ok((ok != 0, user.out))
 }
 
@@ -237,13 +256,23 @@ mod tests {
         std::fs::create_dir_all(dll.parent().unwrap()).unwrap();
         std::fs::copy("C:/Windows/System32/version.dll", &dll).unwrap();
         // the bridge knows one library at a time
-        let mut shared = SESSION.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = shared.take() {
-            unsafe { rendom_slang_close(s.0) };
-        }
+        let _alone = alone();
+        close_all();
         assert_eq!(open(&tools).err().unwrap().code, "tools.broken");
         assert!(!is_loaded(&dll), "the library stays loaded");
         std::fs::remove_dir_all(&tools).unwrap(); // Windows refuses this for a loaded library
+    }
+
+    /// These tests open and close what all share.
+    fn alone() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: Mutex<()> = Mutex::new(());
+        ONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn close_all() {
+        for session in std::mem::take(&mut *IDLE.lock().unwrap_or_else(|e| e.into_inner())) {
+            unsafe { rendom_slang_close(session.0) };
+        }
     }
 
     /// Hands out a file that is too large for any memory.
@@ -268,10 +297,8 @@ mod tests {
             load: &mut none,
             alive: vec![],
         };
-        let mut shared = SESSION.lock().unwrap_or_else(|e| e.into_inner());
-        if shared.is_none() {
-            *shared = Some(open(&tools_dir()).unwrap());
-        }
+        let _alone = alone();
+        let session = Taken::new().unwrap();
         let mut request = Request {
             name: c"shader".as_ptr(),
             path: c"C:/none/main.slang".as_ptr(),
@@ -288,7 +315,7 @@ mod tests {
             load: endless,
             emit,
         };
-        let g = shared.as_ref().unwrap().0;
+        let g = session.0.as_ref().unwrap().0;
         assert_eq!(unsafe { rendom_slang_compile(g, &request) }, 0);
         assert_eq!(user.out.failure, "read the source");
 
@@ -309,12 +336,11 @@ mod tests {
 
     #[test]
     fn a_closed_library_can_be_opened_again() {
-        let mut shared = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+        let _alone = alone();
         for _ in 0..3 {
-            if let Some(s) = shared.take() {
-                unsafe { rendom_slang_close(s.0) };
-            }
-            *shared = Some(open(&tools_dir()).unwrap());
+            close_all();
+            // two at once, as when two shaders compile beside each other
+            drop([Taken::new().unwrap(), Taken::new().unwrap()]);
         }
     }
 }
