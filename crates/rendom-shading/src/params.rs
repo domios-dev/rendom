@@ -215,6 +215,12 @@ impl Row {
     pub fn name(&self) -> String {
         format!("{}.{}", self.group.name, self.field.name)
     }
+
+    /// Is this its name? A frame asks that some hundred thousand times, so no text is made for it.
+    pub fn is(&self, name: &str) -> bool {
+        let rest = name.strip_prefix(self.group.name).and_then(|rest| rest.strip_prefix('.'));
+        rest == Some(self.field.name)
+    }
 }
 
 /// All parameters of a set, in the order of the buffer.
@@ -287,7 +293,7 @@ pub fn slang_file<S: ParamSet>(guard: &str) -> String {
 }
 
 fn find<S: ParamSet>(name: &str) -> Result<Row, Error> {
-    rows::<S>().find(|r| r.name() == name).ok_or_else(|| {
+    rows::<S>().find(|r| r.is(name)).ok_or_else(|| {
         let mut near: Vec<_> = rows::<S>()
             .map(|r| r.name())
             .map(|n| (distance(&n, name), n))
