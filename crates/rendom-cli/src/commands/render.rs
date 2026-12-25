@@ -169,7 +169,7 @@ const RENDER_ERRORS: &[ErrorDoc] = &[
     ErrorDoc {
         code: "job.concurrent_spec_mismatch",
         failure: Failure::Conflict,
-        when: "Another live process is running a different scene, range, or quality in the same --job directory.",
+        when: "Another job runs in this --job.",
     },
     ErrorDoc {
         code: "shader.compile",
@@ -179,12 +179,12 @@ const RENDER_ERRORS: &[ErrorDoc] = &[
     ErrorDoc {
         code: "job.frame_failed",
         failure: Failure::Engine,
-        when: "One or more frames exhausted all draw/write attempts and were not marked finished.",
+        when: "A frame failed at every try.",
     },
     ErrorDoc {
         code: "job.frame_stuck",
         failure: Failure::Engine,
-        when: "Two living workers took the same frame and neither finished it; the message names the frame and the workers.",
+        when: "Two workers hang on one frame.",
     },
     ErrorDoc {
         code: "output.io_error",

@@ -160,7 +160,7 @@ const FILM_CHECK_ERRORS: &[ErrorDoc] = &[
     ErrorDoc {
         code: "check.frame_missing",
         failure: Failure::Refused,
-        when: "One or more frames in the expected range are missing on disk.",
+        when: "A frame of the range is missing.",
     },
     ErrorDoc {
         code: "check.frame_unreadable",
@@ -175,7 +175,7 @@ const FILM_CHECK_ERRORS: &[ErrorDoc] = &[
     ErrorDoc {
         code: "check.brightness_jump",
         failure: Failure::Refused,
-        when: "Brightness jumped sharply between adjacent frames where no strike or cut exists.",
+        when: "Brightness jumps without a strike.",
     },
     ErrorDoc {
         code: "check.region_glitch",
@@ -185,7 +185,7 @@ const FILM_CHECK_ERRORS: &[ErrorDoc] = &[
     ErrorDoc {
         code: "check.leftover_temp_files",
         failure: Failure::Refused,
-        when: "Unfinished temporary files were left behind in the frame directory.",
+        when: "A temporary file was left behind.",
     },
 ];
 
