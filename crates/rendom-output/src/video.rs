@@ -438,7 +438,7 @@ impl Drop for VideoEncoder {
 
 /// Encodes an existing numbered PNG sequence (e.g. `dir/f_%05d.png`) into a video file atomically.
 ///
-/// Verifies there are no missing frames (gaps) in the sequence, matches [`VideoConfig::expected_frames`]
+/// Verifies there are no missing frames (gaps) in the sequence and that each has the size of `config`, matches [`VideoConfig::expected_frames`]
 /// when set, probes the newly encoded temporary video BEFORE replacing `output_path`, and keeps the
 /// newly encoded film as `<name>.new.<ext>` if another program holds `output_path`.
 pub fn encode_png_sequence_to_video(
@@ -456,6 +456,9 @@ pub fn encode_png_sequence_to_video(
         start_number,
         config.expected_frames,
     )?;
+    if let (Some(pattern), Some(count)) = (&parsed_pattern, expected_count) {
+        verify_frame_sizes(pattern, start_number, count, &config)?;
+    }
 
     let tmp_path = temp_path_for(output_path)?;
     let parent = tmp_path.parent().unwrap_or_else(|| Path::new("."));
@@ -758,6 +761,61 @@ fn verify_sequence_files(
     }
 
     Ok(Some((max_frame - start_number + 1) as usize))
+}
+
+/// Width and height of a PNG or EXR file. Reads only its head.
+pub fn frame_file_size(path: &Path) -> Result<(u32, u32), OutputError> {
+    let bad = |why: String| {
+        OutputError::new(
+            OutputErrorCode::OutputDecodeFailed,
+            format!("'{}' is not a readable picture: {why}", path.display()),
+            "Render this frame again.",
+            Some(path.to_path_buf()),
+        )
+    };
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exr")) {
+        let meta = exr::meta::MetaData::read_from_file(path, false).map_err(|e| bad(e.to_string()))?;
+        let size = meta.headers.first().ok_or_else(|| bad("it has no layer".to_string()))?.layer_size;
+        return Ok((size.width() as u32, size.height() as u32));
+    }
+    let file = fs::File::open(path).map_err(|e| OutputError::from_io(e, path, "open frame"))?;
+    let reader = png::Decoder::new(std::io::BufReader::new(file))
+        .read_info()
+        .map_err(|e| bad(e.to_string()))?;
+    Ok(reader.info().size())
+}
+
+/// Refuses a sequence with a frame of another size, which `ffmpeg` would silently scale.
+/// Reads only the head of each PNG.
+fn verify_frame_sizes(
+    pattern: &SequencePattern,
+    start_number: u32,
+    count: usize,
+    config: &VideoConfig,
+) -> Result<(), OutputError> {
+    for frame in (start_number..).take(count) {
+        let path = pattern.path_for(frame);
+        if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
+            return Ok(());
+        }
+        let refuse = |what: String| {
+            OutputError::new(
+                OutputErrorCode::OutputInvalidImage,
+                format!("frame {frame} ('{}') {what}", path.display()),
+                "Render this frame again at the size of the others, then repeat; nothing was encoded and the previous film was kept unchanged.",
+                Some(path.clone()),
+            )
+        };
+        let (width, height) =
+            frame_file_size(&path).map_err(|e| refuse(format!("cannot be read: {}", e.message)))?;
+        if (width, height) != (config.width, config.height) {
+            return Err(refuse(format!(
+                "is {width}x{height}, the film is {}x{}",
+                config.width, config.height
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Probed metadata of an encoded video stream reported by `ffprobe`.

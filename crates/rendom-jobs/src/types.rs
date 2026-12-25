@@ -102,12 +102,22 @@ pub struct JobConfig {
     ///
     /// A frame is handed on for this reason only once: if the second worker is slow as well,
     /// that is reported, and the queue waits until one of the two finishes or its process
-    /// ends. Otherwise slow frames would be drawn again and again. Defaults to 120 seconds.
+    /// ends. Otherwise slow frames would be drawn again and again.
+    ///
+    /// If the second worker gives no sign for [`JobConfig::STUCK_AFTER`] times this limit, the
+    /// others stop waiting: the frame fails with `job.frame_stuck`, which names the frame and
+    /// the workers. A result that comes later still counts. Defaults to 120 seconds.
     pub hang_timeout: Duration,
     /// Maximum number of frames one process may hold under way at once via [`crate::FrameTicket`]s.
     /// Defaults to `3` so rendering frame N+1 can overlap readback and disk write of frame N.
     /// Must be at least `1`.
     pub max_in_flight_per_worker: usize,
+}
+
+impl JobConfig {
+    /// After how many times `hang_timeout` without a sign a frame that was already handed on
+    /// once is given up.
+    pub const STUCK_AFTER: u32 = 10;
 }
 
 impl Default for JobConfig {
@@ -188,6 +198,7 @@ pub enum ErrorCode {
     StateDamaged,
     RecordDamaged,
     FrameFailed,
+    FrameStuck,
 }
 
 impl ErrorCode {
@@ -203,6 +214,7 @@ impl ErrorCode {
             Self::StateDamaged => "job.state_damaged",
             Self::RecordDamaged => "job.record_damaged",
             Self::FrameFailed => "job.frame_failed",
+            Self::FrameStuck => "job.frame_stuck",
         }
     }
 }

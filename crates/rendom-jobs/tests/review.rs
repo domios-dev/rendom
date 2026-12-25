@@ -335,3 +335,44 @@ fn a_claimed_slot_the_header_does_not_know_is_not_left_out() {
     );
     assert_eq!(ticket.finish().unwrap(), TicketFinish::LateIgnored);
 }
+
+#[test]
+fn two_living_stuck_workers_do_not_hold_a_third_for_ever() {
+    let dir = Dir::new("stuck");
+    let limit = Duration::from_millis(100);
+    let spec = || spec(3).with_hang_timeout(limit);
+    let (a, b, mut c) = (open(&dir, spec()), open(&dir, spec()), open(&dir, spec()));
+    let first = claim(&a);
+    std::thread::sleep(limit + limit / 5);
+    let second = claim(&b);
+    assert_eq!((first.frame(), second.frame()), (0, 0));
+
+    let (stop, workers) = (c.stop_handle(), [a.worker_id(), b.worker_id()]);
+    let start = Instant::now();
+    let report = std::thread::scope(|s| {
+        let third = s.spawn(|| c.run(|_| Ok(())).unwrap());
+        while !third.is_finished() {
+            if start.elapsed() > 30 * limit {
+                stop.request_stop();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        third.join().unwrap()
+    });
+    assert!(!report.stopped_early, "the third worker waits without end");
+    assert_eq!((report.progress.done, report.progress.failed), (2, 1));
+    let [failed] = &report.failed_frames[..] else {
+        panic!("{:?}", report.failed_frames);
+    };
+    assert_eq!((failed.frame, &failed.code[..]), (0, "job.frame_stuck"));
+    for worker in workers {
+        let name = format!("worker {worker} (process {})", std::process::id());
+        assert!(failed.message.contains(&name), "{name}: {}", failed.message);
+    }
+
+    // The two were only very slow after all: the first result counts, the frame is not lost.
+    finish(first);
+    assert_eq!(second.finish().unwrap(), TicketFinish::LateIgnored);
+    let progress = c.progress().unwrap();
+    assert_eq!((progress.done, progress.failed), (3, 0));
+}
