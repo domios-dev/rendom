@@ -4,11 +4,15 @@
 // pixels has two bright neighbours. Only light that came by way of a mirror is touched, so a bulb, a pane or a flake
 // that the camera sees itself is not.
 //
+// Where water is rough so many paths meet the window that no dot stands alone any more, and its streak is all grain,
+// another one in each frame. But a rough mirror shows nothing finer than its own blur. So before the dots are looked for,
+// each pixel shares its light with the mirrors as far away as a part of that blur.
+//
 // Near pixels take only as much as nobody notices; the rest of a strong dot goes far and thin. Otherwise it would show
 // as a square for one frame.
-struct Calm { uint2 size; float share; uint samples; };
+struct Calm { uint2 size; float share; uint samples; float pixel; };     // pixel: its size one metre away
 ConstantBuffer<Calm> calm;
-StructuredBuffer<float4> mirrored;      // sum of the light in question; w: samples that met a mirror first
+StructuredBuffer<float4> mirrored;      // sum of the light in question; w: of the roughness of what mirrors it, 0: none does
 
 static const int NEAR = 2, FAR = 16;    // pixels to each side
 static const float NOTICED = 0.1, NOTICED_DARK = 0.002;    // against the light there, and for each sample in the dark
@@ -25,6 +29,63 @@ float all_weights(int2 here, int2 way)
     for (int i = -FAR; i <= FAR; i++) if (is_mirror(here + way * i)) sum += weight(i);
     return sum;
 }
+
+#if EVEN || SPREAD
+static const int ROUND = 4;             // pixels to each side
+static const float MOST = 2.0;          // of the spread, in pixels
+// How far a pixel spreads its light: a third of the narrow side of the blur, which water seen at a slant has across.
+// `rough`: the mean over its samples.
+float spread_of(float rough) { return min(0.07 * rough * rough / calm.pixel, MOST); }
+float falls(int x, int y, float spread) { return exp(-0.5 * float(x * x + y * y) / (spread * spread)); }
+#endif
+
+#if SPREAD
+// What each mirror gives, divided by all weights around it, so that all of it arrives.
+RWStructuredBuffer<float4> gives;       // w: its spread, 0 where it keeps all
+
+[shader("compute")] [numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= calm.size)) return;
+    int2 here = int2(id.xy);
+    float4 own = mirrored[at(here)];
+    float spread = own.w > 0.0 ? spread_of(own.w / float(calm.samples)) : 0.0;
+    if (spread < 0.3) { gives[at(here)] = float4(own.rgb, 0.0); return; }
+    float all = 0.0;
+    for (int y = -ROUND; y <= ROUND; y++)
+        for (int x = -ROUND; x <= ROUND; x++) if (is_mirror(here + int2(x, y))) all += falls(x, y, spread);
+    gives[at(here)] = float4(own.rgb / all, spread);
+}
+#endif
+
+#if EVEN
+StructuredBuffer<float4> gives;
+RWStructuredBuffer<float4> even;        // as `mirrored`
+RWStructuredBuffer<float3> sum;
+
+[shader("compute")] [numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= calm.size)) return;
+    int2 here = int2(id.xy);
+    float4 own = mirrored[at(here)];
+    even[at(here)] = own;
+    if (own.w <= 0.0) return;
+    float3 got = float3(0.0);
+    for (int y = -ROUND; y <= ROUND; y++)
+        for (int x = -ROUND; x <= ROUND; x++)
+        {
+            int2 p = here + int2(x, y);
+            if (!is_mirror(p)) continue;
+            float4 g = gives[at(p)];
+            if (g.w > 0.0) got += g.rgb * falls(x, y, g.w);
+            else if (x == 0 && y == 0) got += g.rgb;
+        }
+    got = lerp(own.rgb, got, calm.share);
+    even[at(here)].rgb = got;
+    sum[at(here)] = max(sum[at(here)] + (got - own.rgb), 0.0);
+}
+#endif
 
 #if OVER
 RWStructuredBuffer<float4> given;       // to each mirror close by; w: how many there are

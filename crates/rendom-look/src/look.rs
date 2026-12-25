@@ -486,10 +486,12 @@ struct Calming {
     size: [u32; 2],
     share: f32,
     samples: u32,
+    pixel: f32,
+    unused: u32,
 }
 
 /// The passes of slang/calm.slang.
-const CALM_PARTS: [&str; 3] = ["OVER", "ROW", "END"];
+const CALM_PARTS: [&str; 5] = ["SPREAD", "EVEN", "OVER", "ROW", "END"];
 
 /// `Shade` in slang/shade.slang.
 #[repr(C)]
@@ -2062,24 +2064,44 @@ impl<'a> Look<'a> {
                 size,
                 share: calm.share,
                 samples,
+                pixel: state.camera.pixel_size(1.0, size[1]),
+                unused: 0,
             };
-            let [given, thin, row] = ["light of dots, near", "light of dots, far", "its rows"]
+            let [gives, even, given, thin, row] = [
+                "light of rough mirrors",
+                "the same, even",
+                "light of dots, near",
+                "light of dots, far",
+                "its rows",
+            ]
                 .map(|name| g.temp_buffer(name, 16 * u64::from(size[0] * size[1])));
             Bind::new(g, "calm", &self.ours.calm[0])
                 .constants("calm", &step)
                 .read("mirrored", calm.mirrored)
-                .write("given", given)
-                .write("thin", thin)
+                .write("gives", gives)
                 .threads(size);
             Bind::new(g, "calm", &self.ours.calm[1])
                 .constants("calm", &step)
                 .read("mirrored", calm.mirrored)
-                .read("thin", thin)
-                .write("row", row)
+                .read("gives", gives)
+                .write("even", even)
+                .update("sum", sums.light)
                 .threads(size);
             Bind::new(g, "calm", &self.ours.calm[2])
                 .constants("calm", &step)
-                .read("mirrored", calm.mirrored)
+                .read("mirrored", even)
+                .write("given", given)
+                .write("thin", thin)
+                .threads(size);
+            Bind::new(g, "calm", &self.ours.calm[3])
+                .constants("calm", &step)
+                .read("mirrored", even)
+                .read("thin", thin)
+                .write("row", row)
+                .threads(size);
+            Bind::new(g, "calm", &self.ours.calm[4])
+                .constants("calm", &step)
+                .read("mirrored", even)
                 .read("given", given)
                 .read("thin", thin)
                 .read("row", row)
