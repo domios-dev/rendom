@@ -97,6 +97,13 @@ impl Turned {
     }
 }
 
+/// The shapes as text with the fewest digits that mean the same 32 bits: by way of a `Value` each number would have 17.
+fn short(shapes: &[Shape]) -> Result<Value, Error> {
+    let text = serde_json::to_string(shapes);
+    let value = text.and_then(|text| serde_json::from_str(&text));
+    value.map_err(|error| Error::new(Failure::Engine, "scene.write", error.to_string(), "tell whoever looks after the engine"))
+}
+
 /// A setting as it was written: the shortest number that means the same 32 bits.
 fn plain(setting: &Setting) -> Value {
     let number = |x: f32| {
@@ -266,7 +273,7 @@ fn break_it(rest: &[String], words: &Words) -> Answer {
         }
     }
     let made = Made::new(name, "rendom table break", turned.json(), table)?;
-    let build = json!({"kind": "pieces", "table": made.table(), "shapes": broken.shapes, "operators": operators});
+    let build = json!({"kind": "pieces", "table": made.table(), "shapes": short(&broken.shapes)?, "operators": operators});
     let dry_run = words.has("--dry-run");
     let mut data = json!({
         "dry_run": dry_run, "scene": shown(&words.scene), "object": name, "parts": parts, "stones": stones, "broken": struck, "shapes": broken.shapes.len(),

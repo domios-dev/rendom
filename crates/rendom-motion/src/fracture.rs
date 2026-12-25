@@ -15,7 +15,7 @@
 use crate::copy::picked;
 use rendom_core::attribute::{Column, Table};
 use rendom_core::math::{Vec3, add, rotate, rotate_back, sub};
-use rendom_core::shape::{Body, MOST_FACES, Shape};
+use rendom_core::shape::{Body, MOST_FACES, Shape, Whole};
 use rendom_core::{Error, Failure, Knob, Name, ObjectId, PieceRest, random};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -363,16 +363,8 @@ impl Solid {
 struct Part {
     middle: Vec3,
     size: Vec3,
-    form: Form,
-}
-
-/// What a part looks like. Each knows which of its faces the break has made: those stay flat, without relief, so that no
-/// seam is seen before the parts move.
-#[derive(Debug)]
-enum Form {
-    Body(Shape),
-    /// A block of the size of the part; one bit for each fresh face, in the order of [`Solid::block`].
-    Block(u32),
+    /// Its fresh faces are named: they stay flat, without relief, so that no seam is seen before the parts move.
+    shape: Shape,
 }
 
 impl Part {
@@ -389,10 +381,10 @@ impl Part {
         Self {
             middle,
             size: narrow(minus(high, low)),
-            form: Form::Body(Shape {
+            shape: Shape {
                 cut: (0..solid.0.len() as u32).filter(|i| fresh(&solid.0[*i as usize].0)).collect(),
-                ..sharp(faces.collect())
-            }),
+                ..Shape::from_faces(faces.collect::<Vec<_>>())
+            },
         }
     }
 }
@@ -402,9 +394,14 @@ fn same(a: &Plane, b: &Plane, tiny: f64) -> bool {
     length(minus(a.0, b.0)) < 1e-9 && (a.1 - b.1).abs() <= 2.0 * tiny
 }
 
-/// Edges and corners as the cut has made them, whatever stone the look has.
-fn sharp(faces: Vec<[f32; 4]>) -> Shape {
-    Shape::from_faces(faces).with_edges(0.0, 0.0, 0.0)
+/// The stone that a part comes from: bevels, chips and relief of its outside go on in its parts, so nothing jumps at the
+/// moment they take its place. The part of a part comes from the first stone.
+fn whole_of(block: &PieceRest, shape: u32, shapes: &[Shape], part: Vec3) -> Whole {
+    let before = shape.checked_sub(1).and_then(|n| shapes[n as usize].of);
+    match before {
+        Some(before) => Whole { place: add(before.place, part), ..before },
+        None => Whole { shape, place: part, size: block.full_size },
+    }
 }
 
 fn refused(code: &str, message: String, next: &str) -> Error {
@@ -500,33 +497,19 @@ pub fn fracture(
     let number =
         |one: &dyn Fn(&(usize, Option<usize>)) -> u32| Column::U32(rows.iter().map(one).collect());
 
-    // the old shapes stay, each new one comes after them; parts that are blocks with the same fresh
-    // faces share one
+    // the old shapes stay, each new one comes after them
     let mut list = shapes.to_vec();
-    let mut cubes: BTreeMap<u32, u32> = BTreeMap::new();
     let mut numbers = Vec::with_capacity(rows.len());
     for at in &rows {
-        let n = match part(at) {
-            None => of.map_or(0, |of| of[at.0]),
-            Some(Part {
-                form: Form::Body(shape), ..
-            }) => {
-                list.push(shape.clone());
+        let own = of.map_or(0, |of| of[at.0]);
+        numbers.push(match part(at) {
+            None => own,
+            Some(part) => {
+                let of = Some(whole_of(&blocks[at.0], own, shapes, part.middle));
+                list.push(Shape { of, ..part.shape.clone() });
                 list.len() as u32
             }
-            Some(Part {
-                form: Form::Block(fresh), ..
-            }) => *cubes.entry(*fresh).or_insert_with(|| {
-                let faces = Solid::block([0.5; 3]).0.into_iter();
-                let faces = faces.map(|((out, far), _)| [out[0] as f32, out[1] as f32, out[2] as f32, far as f32]);
-                list.push(Shape {
-                    cut: (0..6).filter(|face| fresh >> face & 1 == 1).collect(),
-                    ..sharp(faces.collect())
-                });
-                list.len() as u32
-            }),
-        };
-        numbers.push(n);
+        });
     }
 
     let mut made = Table::default();
@@ -682,16 +665,6 @@ fn parts(block: &PieceRest, body: Option<&Body>, how: &Fracture) -> Result<Vec<P
                 return too_many(boxes.len() as f64);
             }
             let one = |(low, high): (V, V)| {
-                if body.is_none() {
-                    return Some(Part {
-                        middle: narrow(std::array::from_fn(|i| 0.5 * (low[i] + high[i]))),
-                        size: narrow(minus(high, low)),
-                        form: Form::Block((0..3).fold(0, |fresh, axis| {
-                            let [below, above] = [low[axis] > -half[axis], high[axis] < half[axis]];
-                            fresh | u32::from(below) << (2 * axis) | u32::from(above) << (2 * axis + 1)
-                        })),
-                    });
-                }
                 let mut part = whole.clone();
                 for axis in 0..3 {
                     let mut out = [0.0; 3];
