@@ -269,15 +269,20 @@ fn plain(asked: &Entry) -> Result<Value, Error> {
 
 /// The same for a scene that is plain but for its stones. A scene with parts gets this from [`crate::unfold`].
 pub fn unfold_stones(scene: &mut Value) -> Result<bool, Error> {
+    let models = unfold_models(scene)?;
+    let objects = scene.get_mut("objects").into_iter();
+    Ok(unfold_lists(objects)? || models)
+}
+
+/// The stones in the models. They have no knobs of a part, so this holds for every scene.
+pub(crate) fn unfold_models(scene: &mut Value) -> Result<bool, Error> {
+    let models = scene.get_mut("models").and_then(Value::as_object_mut);
+    unfold_lists(models.into_iter().flat_map(|models| models.values_mut()))
+}
+
+fn unfold_lists<'a>(lists: impl Iterator<Item = &'a mut Value>) -> Result<bool, Error> {
     let mut changed = false;
     let mut errors = Vec::new();
-    let Some(scene) = scene.as_object_mut() else { return Ok(false) };
-    // the objects, and those of the models
-    let lists = scene.iter_mut().flat_map(|(key, value)| match key.as_str() {
-        "objects" => vec![value],
-        "models" => value.as_object_mut().into_iter().flat_map(|models| models.values_mut()).collect(),
-        _ => Vec::new(),
-    });
     for object in lists.filter_map(Value::as_array_mut).flatten() {
         let Some(object) = object.as_object_mut() else { continue };
         let name = crate::name_of(object).to_owned();
