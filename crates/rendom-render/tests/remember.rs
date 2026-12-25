@@ -423,7 +423,7 @@ fn the_word_for_the_speed_is_the_values_it_stands_for() {
         draw_with(32, &scene, &time, 0, &[30]).remove(0).1
     };
     let plain = frame(None, json!({}));
-    let quick = frame(None, json!({"focus": 1, "soften": 1, "calm_water": 1}));
+    let quick = frame(None, json!({"focus": 1, "soften": 1, "calm_water": 2}));
     assert!(plain != quick);
     assert!(frame(Some("auto"), json!({})) == quick);
     assert!(

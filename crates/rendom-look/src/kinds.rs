@@ -180,7 +180,7 @@ param_block! {
         dots:    number "1", 0.05 to 1000.0, [3.0], "the brightest light one path may bring over a reflection; takes single bright dots away";
         focus:   number "0 to 1", 0.0 to 1.0, [0.0], "sends samples to where the noise is, such as windows in water, and away from calm sky: 1 quicker and a cleaner picture, 0 all pixels alike";
         soften:  number "share", 0.0 to 1.0, [0.0], "smooths the light matte faces get from all around, along each face; colours, lamps, shadows and mirrors stay sharp";
-        calm_water: number "share", 0.0 to 1.0, [0.0], "spreads single bright dots in water and mirrors over the pixels beside them, without losing their light; streaks and clear images stay";
+        calm_water: number "0 to 2", 0.0 to 2.0, [0.0], "up to 1 spreads single bright dots in water and mirrors over the pixels beside them; from 1 to 2 also evens the grain in streaks on rough water. No light is lost, clear images stay";
         still:   number "0 or 1", 0.0 to 1.0, [0.0], "noise on resting things while the camera stands still: 1 keeps the grain still, 0 lets it change each frame";
         bake:    number "0 or 1", 0.0 to 1.0, [0.0], "what dull surfaces reflect: 1 calmer and faster on resting stones, 0 live bounce every frame";
     }
@@ -551,8 +551,8 @@ fn set(block: &mut Block, group: &str, name: &str, numbers: &[f32]) -> Result<()
     }
     let own = format!("{group}.{name}");
     let shading = format!("{}.{name}", there(group));
-    let in_own = params::rows::<Own>().find(|r| r.name() == own);
-    let in_shading = params::rows::<rendom_shading::Look>().find(|r| r.name() == shading);
+    let in_own = params::rows::<Own>().find(|r| r.is(&own));
+    let in_shading = params::rows::<rendom_shading::Look>().find(|r| r.is(&shading));
     let Some(row) = in_own.or(in_shading) else {
         let mut known: Vec<&str> = params::rows::<Own>()
             .filter(|r| r.group.name == group)
@@ -651,7 +651,9 @@ pub fn block(name: &Name, look: &Look, tracks: &BTreeMap<Name, f32>) -> Result<B
         .iter()
         .map(|(n, v)| (n.as_str().to_owned(), v.clone()));
     let start = format!("{name}.");
-    let moving = tracks.iter().filter_map(|(track, value)| {
+    // the tracks lie in the order of their names, and a film has thousands
+    let near = tracks.range(name..).take_while(|(track, _)| track.as_str().starts_with(name.as_str()));
+    let moving = near.filter_map(|(track, value)| {
         let value_name = track.as_str().strip_prefix(&start)?;
         Some((value_name.to_owned(), vec![*value]))
     });

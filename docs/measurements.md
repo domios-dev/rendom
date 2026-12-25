@@ -833,6 +833,8 @@ Averaged over 8 pixels the five worst places of the picture with 128 samples are
 
 `calm_water` found only dots that stand alone. In rough water so many paths meet a window that none does, and the whole streak was grain, another one in each frame. Now each water pixel shares its light with those beside it, over a part of the blur the water has there anyway, 2 pixels (standard deviation) at most. Close to a thing, and in calm water, that is nothing.
 
+This is `calm_water` above 1, in full at 2, which `speed auto` takes. Up to 1 only the dots are spread, and pictures are the same to the last bit as before there was more.
+
 Error and change from frame to frame, rms of 255, final. References: `exact` with 1,024 samples, 512 for the large scene.
 
 | | error before | error now | frame to frame before | now |
