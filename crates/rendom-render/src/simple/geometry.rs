@@ -142,6 +142,16 @@ fn read_sheet(path: &Path, layer: &LayerFile) -> Result<Sheet, Error> {
 impl Geometry {
     /// Compiles the passes, the film's distance function in three of them.
     pub fn new(shaders: &mut Shaders, world: &World, film: Film) -> Result<Self, Error> {
+        Self::make(shaders, world, film, true)
+    }
+
+    /// The same without the film's distance function and without the relief of stones: all shaders are the engine's own.
+    pub fn bare(shaders: &mut Shaders, world: &World, film: Film) -> Result<Self, Error> {
+        Self::make(shaders, world, film, false)
+    }
+
+    fn make(shaders: &mut Shaders, world: &World, film: Film, whole: bool) -> Result<Self, Error> {
+        let stone_of = |kind: &str, values: &_| if whole { stone_of(kind, values) } else { Ok(None) };
         let scene = film.scene;
         let rest = world.groups.iter();
         let rest = rest.map(|group| group.table.pieces(group.object));
@@ -285,6 +295,7 @@ impl Geometry {
         let planes = scene.by_name().into_iter();
         let planes = planes.filter(|object| matches!(object.build, Build::Plane));
         let field = match &scene.film.distance {
+            _ if !whole => None,
             None => None,
             Some(file) => Some(Field {
                 files: vec![("names.slang".into(), names(scene, None)?)],
@@ -346,7 +357,7 @@ impl Geometry {
 }
 
 /// The box around all objects that are parts of the field.
-fn field_box(scene: &Scene, state: &FrameState) -> Result<[Vec3; 2], Error> {
+pub(crate) fn field_box(scene: &Scene, state: &FrameState) -> Result<[Vec3; 2], Error> {
     let objects = scene.objects.iter().zip(&state.objects);
     let parts = objects.filter(|(object, _)| object.is_film_field());
     let mut corners: Vec<Vec3> = Vec::new();
@@ -374,7 +385,8 @@ impl parts::Geometry for Geometry {
         let groups = self.groups.iter();
         let landed = groups.map(|group| {
             let motion = Motion::new(&group.table, &group.graph, &film.time.strikes)?;
-            Ok(motion.landed(open, close))
+            let until = |tick: Tick| group.still.map_or(tick, |still| tick.min(still));
+            Ok(motion.landed(until(open), until(close)))
         });
         let landed = landed.collect::<Result<Vec<_>, Error>>()?;
         self.now = Some(self.own.frame(passes, &landed).map_err(of_card)?);

@@ -12,7 +12,7 @@ use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use rendom_core::{Envelope, Error, Failure, FilmTime, Name};
 use rendom_gpu::Device;
 use rendom_look::speed::idle;
-use rendom_render::{Drawn, Film, Quality, Renderer};
+use rendom_render::{Drawn, Film, Quality, Renderer, Way};
 use rendom_scene::{Build, Scene, Speed};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -82,6 +82,11 @@ pub const COMMANDS: &[Command] = &[Command {
             code: "quality.unknown",
             failure: Failure::Usage,
             when: "The quality is none of draft, look and final.",
+        },
+        ErrorDoc {
+            code: "speed.no_light",
+            failure: Failure::Refused,
+            when: "The quality is clay, which has no light to calculate.",
         },
     ],
     next: "Run the command in the last line, then ask again.",
@@ -489,6 +494,14 @@ fn answer(words: &Words) -> Answer {
     }
     let named = words.get("--quality").unwrap_or(Quality::FILM);
     let quality = resolve_quality(Some(named), None)?;
+    if quality.way != Way::Full {
+        return Err(Error::new(
+            Failure::Refused,
+            "speed.no_light",
+            format!("\"{named}\" has no light that could be made quicker"),
+            "ask for the quality the film is finished in; --quality may be left out for that",
+        ));
+    }
     let laid = load::Laid::read(&path, &strikes)?;
     let written: Vec<&str> =
         laid.written["objects"].as_array().into_iter().flatten().filter_map(|o| o["name"].as_str()).collect();

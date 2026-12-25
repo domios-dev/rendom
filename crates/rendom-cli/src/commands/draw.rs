@@ -100,6 +100,9 @@ pub fn render_frames(
         folder,
     };
     let mut renderer = Renderer::new(gpu, film, quality)?;
+    for note in renderer.notes() {
+        log("bake", note.clone());
+    }
     if frames.len() <= 1 {
         renderer.remember(0);
     }

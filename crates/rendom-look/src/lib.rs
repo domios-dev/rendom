@@ -37,7 +37,7 @@ pub mod styles;
 
 pub use aim::{Aimed, aimed};
 pub use bake::first_cells;
-pub use kinds::{DUST, Dust, KINDS, LookKind, SCREEN, check, knobs, table};
+pub use kinds::{DUST, Dust, KINDS, LookKind, SCREEN, check, dust_of, flat_colour, knobs, table};
 pub use screen::{PictureAt, Pictures};
 pub use look::{
     BAKE_SAMPLES, Baked, BakedCells, Between, Compile, DETAIL_ROWS, Film, Finished, Lights, Look,

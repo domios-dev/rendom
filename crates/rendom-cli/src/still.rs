@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const USAGE: &str = "rendom frame [--scene FILE] --at 20f|1.5|box.hit+0.2 [--time FILE] \
-                     [--quality draft|look|final] [--samples N] [--out FILE] [--linear FILE]";
+                     [--quality clay|draft|look|final] [--samples N] [--out FILE] [--linear FILE]";
 
 /// Takes `frame ...`.
 pub fn run(words: &[String]) -> crate::Answer {
@@ -164,6 +164,9 @@ fn draw(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
         folder,
     };
     let mut renderer = Renderer::new(&gpu, film, &quality)?;
+    for note in renderer.notes() {
+        log("bake", note.clone());
+    }
     // there is no next frame that could use it
     renderer.remember(0);
     let shaders = renderer.shaders();

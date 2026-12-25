@@ -17,6 +17,7 @@ struct Object {
     mover: card::Mover,
     kernel: Kernel,
     first: u32,
+    still: Option<Tick>,
     simulated: Option<Simulated>,
 }
 
@@ -90,6 +91,7 @@ fn object(shaders: &mut Shaders, group: &Group, film: Film) -> Result<Object, Er
         kernel: shaders.kernel(&source)?,
         mover,
         first: group.first,
+        still: group.still,
         simulated,
     })
 }
@@ -110,6 +112,7 @@ impl Mover for Object {
             values: &values,
         };
         let (strikes, tick) = (&moment.film.time.strikes, Tick(i64::from(moment.tick)));
+        let tick = self.still.map_or(tick, |still| tick.min(still));
         let mut field = || {
             self.mover.asks_field().then(|| FieldNow {
                 frame: moment.frame,

@@ -1,0 +1,412 @@
+//! Clay: a scene as it stands, at once. **Red line: nothing here waits for anything heavy.**
+//!
+//! It has the movement and the ray structures of the whole way and none of its light: one sample in time, the first hit,
+//! a flat colour, one light. Its shaders are the engine's own and the same for every film, so they are compiled once on a
+//! machine. Only a distance function of the film brings a shader of its own, in which it stands once (`clay_field.slang`).
+
+use crate::error::of_card;
+use crate::frame::{Drawn, LayerParams, Layers, outside, pack};
+use crate::memory::Remembered;
+use crate::parts::{Film, Geometry as _, Moment, Mover, Pieces, World, card_tick};
+use crate::pictures::Pictures;
+use crate::points::{self, Clouds};
+use crate::quality::Quality;
+use crate::shaders::{Cost, Shaders, names, values};
+use crate::simple::geometry::{Geometry, field_box, upload};
+use crate::simple::mover;
+use crate::values::Values;
+use rendom_core::math::{Vec3, add, dot, normalize, scale};
+use rendom_core::{Digest, Error, PieceNow};
+use rendom_geometry::{Field, Now, with_field};
+use rendom_gpu::{Device, Kernel};
+use rendom_graph::{Graph as Passes, Runner};
+use rendom_image::FrameMetadata;
+use rendom_scene::state_at;
+use rendom_sim::Bake;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+/// Rays end here, in metres.
+const FARTHEST: f32 = 1e6;
+/// Bytes of a `Ray`.
+const RAY_BYTES: u64 = 32;
+/// Most questions to the film's distance function along one ray, those for the normal among them.
+const STEPS: u32 = 200;
+/// Places in a pixel that `clay_rays.slang` knows.
+const PLACES: u32 = 4;
+
+/// `Params` in `clay_rays.slang`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::NoUninit)]
+struct RayParams {
+    eye: Vec3,
+    sample: u32,
+    right: Vec3,
+    unused: u32,
+    middle: Vec3,
+    farthest: f32,
+    up: Vec3,
+    unused2: u32,
+    size: [u32; 2],
+}
+
+/// `Params` in `clay_field.slang`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::NoUninit)]
+struct FieldParams {
+    size: [u32; 2],
+    tick: i32,
+    frame: u32,
+    low: Vec3,
+    steps: u32,
+    high: Vec3,
+    unused: u32,
+}
+
+/// `Params` in `clay.slang`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::NoUninit)]
+struct ShadeParams {
+    light: Vec3,
+    colours: u32,
+    forward: Vec3,
+    sample: u32,
+    size: [u32; 2],
+    samples: u32,
+    pixel: f32,
+}
+
+/// `Params` in `clay_points.slang`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::NoUninit)]
+struct PointParams {
+    eye: Vec3,
+    first: u32,
+    right: Vec3,
+    count: u32,
+    forward: Vec3,
+    grown: f32,
+    up: Vec3,
+    pixel: f32,
+    colour: Vec3,
+    unused: u32,
+    aside: [f32; 2],
+    size: [u32; 2],
+}
+
+/// `Colour` in `clay.slang`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::NoUninit)]
+struct Colour {
+    object: u32,
+    colour: Vec3,
+    shines: f32,
+}
+
+/// Draws a film in clay.
+pub(crate) struct Clay<'a> {
+    film: Film<'a>,
+    quality: &'a Quality,
+    runner: Runner,
+    world: World,
+    values: Values,
+    movers: Vec<Box<dyn Mover>>,
+    geometry: Geometry,
+    points: Option<(Clouds, Kernel)>,
+    rays: Kernel,
+    field: Option<Kernel>,
+    shade: Kernel,
+    layers: Kernel,
+    colours: Vec<Colour>,
+    shaders: Vec<(String, Digest)>,
+    costs: Vec<Cost>,
+    caches: Vec<Bake>,
+    notes: Vec<String>,
+    pictures: Arc<Pictures>,
+}
+
+/// A frame of clay the card is working on.
+pub(crate) struct Started {
+    frame: rendom_graph::Frame,
+    metadata: FrameMetadata,
+    layers: Layers,
+    asked: Option<Now>,
+}
+
+/// The flat colour of every object, by its number.
+fn colours(film: Film) -> Vec<Colour> {
+    let scene = film.scene;
+    let all = scene.objects.iter().chain(scene.model_objects());
+    let all = all.map(|object| {
+        let id = object.id().0;
+        let flat = scene.looks.get(&object.look).and_then(rendom_look::flat_colour);
+        let (colour, shines) = flat.unwrap_or_else(|| (grey(id), false));
+        let shines = f32::from(u8::from(shines));
+        (id, Colour { object: id, colour, shines })
+    });
+    all.collect::<BTreeMap<_, _>>().into_values().collect()
+}
+
+/// A light grey with a breath of colour, so that two things whose look says no colour can be told apart.
+fn grey(id: u32) -> Vec3 {
+    let mix = id.wrapping_mul(2_654_435_769);
+    let turn = (mix >> 16) as f32 / 65536.0 * std::f32::consts::TAU;
+    let tone = 0.30 + 0.25 * (mix & 0xff) as f32 / 255.0;
+    std::array::from_fn(|i| tone * (1.0 + 0.28 * (turn + i as f32 * 2.0944).cos()))
+}
+
+impl<'a> Clay<'a> {
+    pub(crate) fn new(gpu: &Device, film: Film<'a>, quality: &'a Quality) -> Result<Self, Error> {
+        let mut errors = quality.check(film.scene);
+        errors.extend(points::check(film.scene));
+        if let Some(error) = Error::all(errors) {
+            return Err(error);
+        }
+        let scene = film.scene;
+        let pictures = Arc::new(Pictures::open(scene, film.folder)?);
+        let mut shaders = Shaders::new(gpu, film.folder);
+        let baked = rendom_sim::open_as_it_is(scene, film.time, film.folder)?;
+        let mut world = World::new(&shaders, scene)?;
+        world.attach(scene, &baked);
+        let field = match &scene.film.distance {
+            None => None,
+            Some(file) => {
+                let field = Field {
+                    files: vec![("names.slang".into(), names(scene, None)?)],
+                    ..Field::new(shaders.film_file(file)?)
+                };
+                let source = with_field(shaders.engine("clay_field.slang"), Some(&field));
+                Some(shaders.kernel(&source.map_err(of_card)?)?)
+            }
+        };
+        let points = match Clouds::new(&mut shaders, film)? {
+            None => None,
+            Some(clouds) => Some((clouds, shaders.kernel(&shaders.engine("clay_points.slang"))?)),
+        };
+        Ok(Self {
+            film,
+            quality,
+            runner: Runner::new(gpu),
+            values: Values::new(gpu, film, &world, &BTreeSet::new())?,
+            movers: mover::movers(&mut shaders, &world, film)?,
+            geometry: Geometry::bare(&mut shaders, &world, film)?,
+            points,
+            rays: shaders.kernel(&shaders.engine("clay_rays.slang"))?,
+            field,
+            shade: shaders.kernel(&shaders.engine("clay.slang"))?,
+            layers: shaders.kernel(&shaders.engine("layers.slang"))?,
+            colours: colours(film),
+            shaders: shaders.files(),
+            costs: shaders.costs().to_vec(),
+            caches: baked.bakes().to_vec(),
+            notes: baked.notes().to_vec(),
+            pictures,
+            world,
+        })
+    }
+
+    pub(crate) fn shaders(&self) -> &[(String, Digest)] {
+        &self.shaders
+    }
+
+    pub(crate) fn costs(&self) -> &[Cost] {
+        &self.costs
+    }
+
+    pub(crate) fn caches(&self) -> &[Bake] {
+        &self.caches
+    }
+
+    pub(crate) fn notes(&self) -> &[String] {
+        &self.notes
+    }
+
+    pub(crate) fn pictures(&self) -> Arc<Pictures> {
+        self.pictures.clone()
+    }
+
+    pub(crate) fn start(&mut self, frame: u32) -> Result<Started, Error> {
+        let Film { scene, time, .. } = self.film;
+        let open = time.rate.frame_to_tick(i64::from(frame));
+        if open >= time.end {
+            return Err(outside(frame, open, time));
+        }
+        let state = state_at(scene, &time.strikes, open)?;
+        let Quality { size, samples, .. } = *self.quality;
+        let mut passes = Passes::new(format!("frame {frame}"));
+        let moment = Moment {
+            film: self.film,
+            state: &state,
+            tick: card_tick(open)?,
+            frame,
+            sample: 0,
+            size,
+        };
+        let pixels = u64::from(moment.pixels());
+
+        let rows = self.world.rows;
+        let values_now = self.values.bind(&mut passes);
+        let now = passes.temp_buffer("pieces now", size_of::<PieceNow>() as u64 * u64::from(rows));
+        passes.fill(now, 0);
+        let pieces = Pieces {
+            rest: passes.buffer(&self.world.rest),
+            now,
+            rows,
+            values: &values_now,
+        };
+        for mover in &self.movers {
+            mover.record(&mut passes, pieces, &moment)?;
+        }
+        self.geometry.begin(&mut passes, self.film, open, open)?;
+        self.geometry.build(&mut passes, pieces, &moment)?;
+
+        let camera = moment.camera();
+        let [right, forward, up] = camera.axes();
+        let [wide, middle, high] = camera.frame(size[0] as f32 / size[1] as f32);
+        let light = normalize(add(add(scale(forward, -0.62), scale(right, -0.45)), scale(up, 0.65)));
+        let film_values = self.field.as_ref().map(|_| upload(&mut passes, "values", &values(&state, None)));
+        let colours = upload(&mut passes, "colours", &self.colours);
+        let sum = passes.temp_buffer("sum", 12 * pixels);
+        let picture = passes.temp_buffer("picture", 12 * pixels);
+        let ids = passes.temp_buffer("ids", 8 * pixels);
+        let depth = passes.temp_buffer("depth", 4 * pixels);
+        let dots = passes.temp_buffer("dots", 12 * pixels);
+        for whole in [sum, picture, dots] {
+            passes.fill(whole, 0);
+        }
+        let samples = samples.min(PLACES);
+        for sample in 0..samples {
+            let rays = passes.temp_buffer("rays", RAY_BYTES * pixels);
+            let params = RayParams {
+                eye: camera.pos,
+                sample,
+                right: wide,
+                unused: 0,
+                middle,
+                farthest: FARTHEST,
+                up: high,
+                unused2: 0,
+                size,
+            };
+            passes
+                .pass("rays", &self.rays)
+                .constants("params", &params)
+                .write("rays", rays)
+                .threads([size[0], size[1], 1]);
+            let hits = self.geometry.trace(&mut passes, rays, &moment, false);
+            if let (Some(kernel), Some(film_values)) = (&self.field, film_values) {
+                let [low, high] = field_box(scene, &state)?;
+                let params = FieldParams {
+                    size,
+                    tick: moment.tick,
+                    frame,
+                    low,
+                    steps: STEPS,
+                    high,
+                    unused: 0,
+                };
+                passes
+                    .pass("field", kernel)
+                    .constants("params", &params)
+                    .read("rays", rays)
+                    .read("film_values", film_values)
+                    .update("hits", hits)
+                    .threads([size[0], size[1], 1]);
+            }
+            if sample == 0 {
+                let params = LayerParams::new(&moment);
+                passes
+                    .pass("layers", &self.layers)
+                    .constants("params", &params)
+                    .read("hits", hits)
+                    .write("ids", ids)
+                    .write("depth", depth)
+                    .threads([moment.pixels(), 1, 1]);
+            }
+            if let (Some((clouds, kernel)), 0) = (&self.points, sample) {
+                let now = clouds.at(&mut passes, self.film, open)?;
+                let rest = clouds.rest(&mut passes);
+                for cloud in &clouds.all {
+                    let look = rendom_look::dust_of(scene, &cloud.look, &state)?;
+                    let Some(look) = look else { continue };
+                    let params = PointParams {
+                        eye: camera.pos,
+                        first: cloud.first,
+                        right: wide,
+                        count: cloud.mover.rows(),
+                        forward,
+                        grown: look.size,
+                        up: high,
+                        pixel: camera.pixel_size(1.0, size[1]),
+                        colour: scale(look.colour, 0.5 * look.bright + look.glow),
+                        unused: 0,
+                        aside: [wide, high].map(|way| dot(middle, way) / dot(way, way)),
+                        size,
+                    };
+                    passes
+                        .pass("points", kernel)
+                        .constants("params", &params)
+                        .read("rest", rest)
+                        .read("now", now)
+                        .read("hits", hits)
+                        .update("dots", dots)
+                        .threads([params.count, 1, 1]);
+                }
+            }
+            let params = ShadeParams {
+                light,
+                colours: self.colours.len() as u32,
+                forward,
+                sample,
+                size,
+                samples,
+                pixel: camera.pixel_size(1.0, size[1]),
+            };
+            passes
+                .pass("clay", &self.shade)
+                .constants("params", &params)
+                .read("rays", rays)
+                .read("hits", hits)
+                .read("colours", colours)
+                .read("dots", dots)
+                .update("sum", sum)
+                .update("picture", picture)
+                .threads([size[0], size[1], 1]);
+        }
+        let asked = self.geometry.end(&mut passes);
+        let layers = Layers {
+            colour: passes.read_back(sum),
+            picture: passes.read_back(picture),
+            ids: passes.read_back(ids),
+            depth: passes.read_back(depth),
+        };
+        let mut metadata = FrameMetadata::new(frame);
+        metadata.tick = Some(open.0);
+        metadata.frame_rate = Some(time.rate.parts());
+        metadata.seed = Some(scene.seed);
+        metadata.samples = Some(samples);
+        metadata.shot = Some(state.shot.to_string());
+        Ok(Started {
+            frame: self.runner.start(passes).map_err(of_card)?,
+            metadata,
+            layers,
+            asked,
+        })
+    }
+
+    pub(crate) fn finish(&mut self, started: Started) -> Result<Drawn, Error> {
+        let done = self.runner.finish(started.frame).map_err(of_card)?;
+        let rays = match started.asked {
+            Some(asked) => self.geometry.finish(&done, asked)?,
+            None => rendom_geometry::Counts::default(),
+        };
+        let (frame, picture) = pack(&done, started.layers, started.metadata, self.quality.size)?;
+        Ok(Drawn {
+            frame,
+            picture,
+            report: done.report,
+            rays,
+            remembered: Remembered::default(),
+        })
+    }
+}

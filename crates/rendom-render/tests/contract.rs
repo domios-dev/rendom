@@ -58,7 +58,7 @@ fn nobody_else_asks_which_quality_is_drawn() {
 #[test]
 fn a_quality_must_fit_the_shape_of_the_scene() {
     let (scene, _) = fixture();
-    for name in ["draft", "look", "final"] {
+    for name in Quality::NAMES {
         assert!(
             Quality::named(name).unwrap().check(&scene).is_empty(),
             "{name}"

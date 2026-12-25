@@ -301,6 +301,8 @@ pub struct Bake {
 pub struct Baked {
     tracks: BTreeMap<Name, Arc<dyn Stored>>,
     bakes: Vec<Bake>,
+    still: BTreeMap<Name, Tick>,
+    notes: Vec<String>,
 }
 
 impl Baked {
@@ -320,20 +322,70 @@ impl Baked {
 pub fn open(scene: &Scene, time: &FilmTime, folder: &Path) -> Result<Baked, Error> {
     let mut baked = Baked::default();
     for simulation in simulations(scene, &time.strikes)? {
+        let (manifest, own) = stored(scene, time, folder, &simulation)?;
+        if !own {
+            return Err(outdated(&simulation.name));
+        }
+        baked.take(&manifest, &simulation, folder)?;
+    }
+    Ok(baked)
+}
+
+/// The same for somebody who builds a scene and waits for nothing: an outdated bake is taken as it is, and where there is
+/// none the pieces stand as they are when their fall begins. [`Baked::notes`] says so.
+pub fn open_as_it_is(scene: &Scene, time: &FilmTime, folder: &Path) -> Result<Baked, Error> {
+    let mut baked = Baked::default();
+    for simulation in simulations(scene, &time.strikes)? {
+        let name = &simulation.name;
+        let taken = stored(scene, time, folder, &simulation).and_then(|(manifest, own)| {
+            baked.take(&manifest, &simulation, folder)?;
+            Ok(own)
+        });
+        match taken {
+            Ok(true) => {}
+            Ok(false) => baked.notes.push(format!(
+                "the bake of \"{name}\" is out of date and is shown as it is; `rendom bake` makes it new"
+            )),
+            Err(error) if error.code.starts_with("cache.") => {
+                let still = simulation.objects.iter().map(|object| (object.name.clone(), simulation.fall.at));
+                baked.still.extend(still);
+                baked.notes.push(format!(
+                    "\"{name}\" has no bake that fits its pieces, so they stand as at the start of their fall; `rendom bake` makes it"
+                ));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(baked)
+}
+
+/// The bake of a simulation as it lies there, and whether it belongs to the scene as it is now.
+fn stored(scene: &Scene, time: &FilmTime, folder: &Path, simulation: &Simulation) -> Result<(Manifest, bool), Error> {
+    let name = &simulation.name;
+    let home = home(folder, name);
+    let manifest = Manifest::read(&home)?.ok_or_else(|| {
+        refused(
+            "cache.missing",
+            format!("\"{name}\" is simulated, and it has not been baked: {} is not there", shown(&home.join(MANIFEST))),
+        )
+    })?;
+    let own = belongs(&manifest, scene, time, folder, simulation)?;
+    Ok((manifest, own))
+}
+
+fn outdated(name: &Name) -> Error {
+    refused(
+        "cache.outdated",
+        format!("the bake of \"{name}\" was made from other values: a piece, what is in its way, or a knob has changed"),
+    )
+}
+
+impl Baked {
+    /// Adds a bake with all its objects, or nothing of it.
+    fn take(&mut self, manifest: &Manifest, simulation: &Simulation, folder: &Path) -> Result<(), Error> {
         let name = &simulation.name;
         let home = home(folder, name);
-        let manifest = Manifest::read(&home)?.ok_or_else(|| {
-            refused(
-                "cache.missing",
-                format!("\"{name}\" is simulated, and it has not been baked: {} is not there", shown(&home.join(MANIFEST))),
-            )
-        })?;
-        if !belongs(&manifest, scene, time, folder, &simulation)? {
-            return Err(refused(
-                "cache.outdated",
-                format!("the bake of \"{name}\" was made from other values: a piece, what is in its way, or a knob has changed"),
-            ));
-        }
+        let mut tracks: Vec<(Name, Arc<dyn Stored>)> = Vec::new();
         for object in &simulation.objects {
             let parts = manifest.parts.iter().filter(|part| part.object == object.name);
             let seconds = parts
@@ -346,6 +398,10 @@ pub fn open(scene: &Scene, time: &FilmTime, folder: &Path) -> Result<Baked, Erro
                     format!("the bake of \"{name}\" lacks seconds of \"{}\"", object.name),
                 ));
             }
+            let rows = object.pieces().map_or(0, |(table, _)| table.rows());
+            if seconds.iter().any(|second| second.header().rows != rows as u64) {
+                return Err(outdated(name));
+            }
             let track = Track {
                 at: simulation.fall.at,
                 length: manifest.length,
@@ -354,17 +410,28 @@ pub fn open(scene: &Scene, time: &FilmTime, folder: &Path) -> Result<Baked, Erro
                     kept: Vec::new(),
                 }),
             };
-            baked.tracks.insert(object.name.clone(), Arc::new(track));
+            tracks.push((object.name.clone(), Arc::new(track)));
         }
+        self.tracks.extend(tracks);
         let parts = serde_json::to_vec(&manifest.parts).expect("plain data can always be written");
-        baked.bakes.push(Bake {
+        self.bakes.push(Bake {
             digest: Digest::of(&parts),
             at: simulation.fall.at,
             end: simulation.fall.at + manifest.length,
             objects: simulation.objects.iter().map(|object| object.name.clone()).collect(),
         });
+        Ok(())
     }
-    Ok(baked)
+
+    /// The tick at which the pieces of an object stand still because nobody has baked their fall ([`open_as_it_is`]).
+    pub fn still(&self, object: &Name) -> Option<Tick> {
+        self.still.get(object).copied()
+    }
+
+    /// What [`open_as_it_is`] has to say, one line for each simulation that is not as the scene wants it.
+    pub fn notes(&self) -> &[String] {
+        &self.notes
+    }
 }
 
 /// Opens one stored second and compares it with the manifest.

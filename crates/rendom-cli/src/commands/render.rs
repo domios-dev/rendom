@@ -1,4 +1,4 @@
-//! `rendom render draft|look|final`: pipelined, crash-safe multi-process sequence rendering.
+//! `rendom render clay|draft|look|final`: pipelined, crash-safe multi-process sequence rendering.
 //!
 //! Joins `rendom-render` (simple renderer), `rendom-jobs` (crash-safe multi-process queue),
 //! `rendom-check` (in-memory frame check before writing), and `rendom-output` (off-thread
@@ -204,9 +204,29 @@ fn run_third(rest: &[String]) -> Envelope {
     run_quality(2, rest)
 }
 
+fn run_fourth(rest: &[String]) -> Envelope {
+    run_quality(3, rest)
+}
+
 pub const COMMANDS: &[Command] = &[
     Command {
         path: &["render", Quality::NAMES[0]],
+        topic: "rendering",
+        summary: "Render a frame sequence in clay, at once: forms, flat colours, one light.",
+        usage: "rendom render clay [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        args: RENDER_ARGS,
+        example: Example {
+            command: "rendom render clay --scene scene.json --range 0f..2f --out out/clay",
+            needs_gpu: true,
+            expect: "JSON envelope with ok=true, data.progress, data.plan, data.gpu_idle_share, and next commands.",
+        },
+        errors: RENDER_ERRORS,
+        next: "Run rendom film check on the output directory, then rendom export clip.",
+        needs_gpu: true,
+        run: Action::Json(run_first),
+    },
+    Command {
+        path: &["render", Quality::NAMES[1]],
         topic: "rendering",
         summary: "Render or resume a draft-quality frame sequence through the crash-safe queue.",
         usage: "rendom render draft [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
@@ -219,10 +239,10 @@ pub const COMMANDS: &[Command] = &[
         errors: RENDER_ERRORS,
         next: "Run rendom film check on the output directory, then rendom export clip.",
         needs_gpu: true,
-        run: Action::Json(run_first),
+        run: Action::Json(run_second),
     },
     Command {
-        path: &["render", Quality::NAMES[1]],
+        path: &["render", Quality::NAMES[2]],
         topic: "rendering",
         summary: "Render or resume a look-quality frame sequence through the crash-safe queue.",
         usage: "rendom render look [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
@@ -235,10 +255,10 @@ pub const COMMANDS: &[Command] = &[
         errors: RENDER_ERRORS,
         next: "Run rendom film check on the output directory, then rendom export clip.",
         needs_gpu: true,
-        run: Action::Json(run_second),
+        run: Action::Json(run_third),
     },
     Command {
-        path: &["render", Quality::NAMES[2]],
+        path: &["render", Quality::NAMES[3]],
         topic: "rendering",
         summary: "Render or resume a final-quality frame sequence through the crash-safe queue.",
         usage: "rendom render final [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
@@ -251,7 +271,7 @@ pub const COMMANDS: &[Command] = &[
         errors: RENDER_ERRORS,
         next: "Run rendom film check on the output directory, then rendom export clip.",
         needs_gpu: true,
-        run: Action::Json(run_third),
+        run: Action::Json(run_fourth),
     },
 ];
 
@@ -481,6 +501,9 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         folder,
     };
     let mut renderer = Renderer::new(&gpu, film, &quality)?;
+    for note in renderer.notes() {
+        log("bake", note);
+    }
     if !asked.memory {
         renderer.remember(0);
     }
