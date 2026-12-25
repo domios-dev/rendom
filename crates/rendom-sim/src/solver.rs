@@ -36,6 +36,10 @@ const FINE: i64 = 2;
 const STICKS: f32 = 0.08;
 /// What is left of its speed then.
 const SLOWER: f32 = 0.5;
+/// A lump that sticks and has come less far than this since the last stored frame, in metres, stays where it was. The
+/// engine holds it by other stones in each step, and between them it would creep down every slope. One that loses its
+/// hold is faster than [`STICKS`] after one frame.
+const SLIPS: f32 = 0.002;
 /// A piece that has moved less than this since it was last stored, in metres, is stored where it was. A pile in which
 /// one stone still rolls would tremble by hundredths of a millimetre otherwise.
 const HOLD: f32 = 0.000_3;
@@ -151,6 +155,10 @@ fn way(place: Vec3, turn: Turn, other: Vec3, other_turn: Turn, reach: f32) -> f3
     way + 2.0 * (1.0 - along * along).max(0.0).sqrt() * reach
 }
 
+fn slip(a: &Pose, b: &Pose, reach: f32) -> f32 {
+    way(a.translation.to_array(), a.rotation.to_array(), b.translation.to_array(), b.rotation.to_array(), reach)
+}
+
 fn v(a: Vec3) -> Vector {
     Vector::new(a[0], a[1], a[2])
 }
@@ -220,6 +228,8 @@ struct Lump {
     felt: Vec<Pair>,
     /// Force, and torque about the middle of the lump, with which it rests: the mean of about the last third of a second.
     rests: Pair,
+    /// Where its body was at the last stored frame.
+    lies: Pose,
 }
 
 /// Something fell onto something.
@@ -388,7 +398,7 @@ impl World {
             body.set_linvel(speed, true);
             body.set_angvel(spin, true);
         }
-        let mut lump = Lump { body, stones: rows, bonds, reach: 0.0, ways: Vec::new(), felt: Vec::new(), rests: [Vector::ZERO; 2] };
+        let mut lump = Lump { body, stones: rows, bonds, reach: 0.0, ways: Vec::new(), felt: Vec::new(), rests: [Vector::ZERO; 2], lies: Pose::IDENTITY };
         lump.reach = self.reach(&lump);
         self.lumps.push(lump);
     }
@@ -493,6 +503,7 @@ impl World {
             ways: Vec::new(),
             felt: Vec::new(),
             rests: [Vector::ZERO; 2],
+            lies: Pose::IDENTITY,
         });
         let mut kept = gone.iter().map(|gone| !gone);
         lump.bonds.retain(|_| kept.next().expect("a word for each bond"));
@@ -504,7 +515,7 @@ impl World {
         }
         let (ways, felt) = (std::mem::take(&mut lump.ways), std::mem::take(&mut lump.felt));
         let mut pieces: Vec<Lump> = (0..count)
-            .map(|_| Lump { body: lump.body, stones: Vec::new(), bonds: Vec::new(), reach: 0.0, ways: Vec::new(), felt: Vec::new(), rests: [Vector::ZERO; 2] })
+            .map(|_| Lump { body: lump.body, stones: Vec::new(), bonds: Vec::new(), reach: 0.0, ways: Vec::new(), felt: Vec::new(), rests: [Vector::ZERO; 2], lies: Pose::IDENTITY })
             .collect();
         for bond in lump.bonds {
             pieces[of[slot(bond.stones[0])]].bonds.push(bond);
@@ -850,15 +861,22 @@ impl World {
         }
         for n in 0..self.lumps.len() {
             let Lump { body: handle, reach, .. } = self.lumps[n];
+            let many = self.lumps[n].stones.len() > 1;
             if self.lumps[n].stones.is_empty() {
                 continue;
             }
             let body = &mut self.physics.bodies[handle];
             let (speed, spin) = (body.linvel(), body.angvel());
             if !body.is_sleeping() && speed.length() + spin.length() * reach < STICKS {
-                body.set_linvel(speed * SLOWER, false);
-                body.set_angvel(spin * SLOWER, false);
+                let held = many && slip(&self.lumps[n].lies, body.position(), reach) < SLIPS;
+                let slower = if held { 0.0 } else { SLOWER };
+                body.set_linvel(speed * slower, false);
+                body.set_angvel(spin * slower, false);
+                if held {
+                    body.set_position(self.lumps[n].lies, false);
+                }
             }
+            self.lumps[n].lies = *body.position();
             let at = *body.position();
             let how = if body.is_sleeping() { ASLEEP } else { AWAKE };
             let gone = body.center_of_mass().z < self.floor;
