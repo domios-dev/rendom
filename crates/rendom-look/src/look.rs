@@ -96,6 +96,7 @@ pub struct Seen {
     bounced: BufferId,
     dull: BufferId,
     front: BufferId,
+    hidden: BufferId,
 }
 
 /// The finished frame.
@@ -119,12 +120,14 @@ pub struct Sums {
     share: BufferId,
     moments: BufferId,
     /// In the place of sums that this frame does not need.
-    nobody: BufferId,
+    nobody: [BufferId; 2],
     rounds: u32,
     /// Where the samples after the first ones go; none: every pixel has one in each round.
     plan: Option<Plan>,
     soft: Option<Soft>,
     calm: Option<Calm>,
+    /// The sum for slang/shade.slang, when the fog has shafts.
+    shafts: Option<BufferId>,
 }
 
 /// The sum for slang/calm.slang.
@@ -159,11 +162,12 @@ impl Sums {
             light: g.temp_buffer("sum", 12 * pixels),
             share: g.temp_buffer("sum of shares", 4 * pixels),
             moments: g.temp_buffer("moments", 8 * pixels),
-            nobody: g.temp_buffer("nothing", 16),
+            nobody: [0, 1].map(|_| g.temp_buffer("nothing", 16)),
             rounds: samples,
             plan: None,
             soft: None,
             calm: None,
+            shafts: None,
         }
     }
 
@@ -217,6 +221,8 @@ struct LookFrame {
     tile_y: u32,
     softens: u32,
     calms: u32,
+    place_shaft: u32,
+    shafts: u32,
 }
 
 /// Samples for each cell of a bake.
@@ -270,6 +276,7 @@ struct Walk {
     bounced: BufferId,
     dull: BufferId,
     front: BufferId,
+    hidden: BufferId,
     bake_first: BufferId,
     baked: BufferId,
     lamps: BufferId,
@@ -356,6 +363,7 @@ struct Adding {
     first: u32,
     softens: f32,
     calms: u32,
+    shafts: u32,
 }
 
 /// The passes of slang/plan.slang, in their order; the last one runs in every round.
@@ -402,6 +410,15 @@ struct Calming {
 
 /// The passes of slang/calm.slang.
 const CALM_PARTS: [&str; 3] = ["OVER", "ROW", "END"];
+
+/// `Shade` in slang/shade.slang.
+#[repr(C)]
+#[derive(Clone, Copy, NoUninit)]
+struct Shading {
+    size: [u32; 2],
+    far: u32,
+    samples: u32,
+}
 
 /// The passes of slang/soften.slang.
 const SOFTEN_PARTS: [&str; 3] = ["START", "STEP", "END"];
@@ -491,6 +508,8 @@ struct OurKernels {
     soften: Vec<Kernel>,
     /// In the order of [`CALM_PARTS`].
     calm: Vec<Kernel>,
+    /// Its end and its steps.
+    shade: [Kernel; 2],
     /// In the order of [`PLAN_PARTS`].
     plan: Vec<Kernel>,
     small: Kernel,
@@ -761,6 +780,10 @@ impl<'a> Look<'a> {
                     add(parts.fold(source("calm"), |s, p| s.define(p, u32::from(p == part))))
                 })
                 .collect::<Result<_, _>>()?,
+            shade: [
+                add(source("shade").define("STEP", 0))?,
+                add(source("shade").define("STEP", 1))?,
+            ],
             plan: PLAN_PARTS
                 .iter()
                 .map(|part| {
@@ -1086,6 +1109,7 @@ impl<'a> Look<'a> {
             .write("bounced", w.bounced)
             .write("dull", w.dull)
             .write("front", w.front)
+            .write("hidden_light", w.hidden)
             .threads(m.size);
         if covers {
             // does something that no kept light knows of stand before what is kept?
@@ -1132,6 +1156,7 @@ impl<'a> Look<'a> {
             bounced: w.bounced,
             dull: w.dull,
             front: w.front,
+            hidden: w.hidden,
         })
     }
 
@@ -1226,6 +1251,9 @@ impl<'a> Look<'a> {
         let place_lamp = place(!v.places.is_empty());
         let place_spot = place(v.spot_count > 0);
         let place_beam = place(v.spot_count > 0 && foggy);
+
+        let far = [v.set.key.strength, v.set.rim.strength, v.set.moon.bright];
+        let place_shaft = place(foggy && v.set.fog.shafts > 0.0 && far.iter().any(|s| *s > 0.0));
         let places = places.max(1);
 
         let bright = |colour: Vec3, strength: f32| strength * dot(colour, [0.2126, 0.7152, 0.0722]);
@@ -1279,6 +1307,8 @@ impl<'a> Look<'a> {
             tile_y: 0,
             softens: 0,
             calms: 0,
+            place_shaft,
+            shafts: u32::from(self.has_shafts()),
         }
     }
 
@@ -1324,10 +1354,11 @@ impl<'a> Look<'a> {
         }
 
         let pixels = u64::from(frame.size[0] * frame.size[1]);
-        let [bounced, dull, front] = [
+        let [bounced, dull, front, hidden] = [
             ("dull light", 12, frame.softens),
             ("dull faces", 16, frame.softens),
             ("light before mirrors", 16, frame.calms),
+            ("light missing in fog", 16, frame.shafts),
         ]
         .map(|(name, bytes, used)| {
             if used != 0 {
@@ -1352,6 +1383,7 @@ impl<'a> Look<'a> {
             bounced,
             dull,
             front,
+            hidden,
             bake_first: baked.map_or(nothing, |baked| baked.first),
             baked: baked.map_or(nothing, |baked| baked.light),
             lamps,
@@ -1384,6 +1416,7 @@ impl<'a> Look<'a> {
             bounced,
             dull,
             front,
+            hidden,
             bake_first,
             baked,
             lamps,
@@ -1487,6 +1520,7 @@ impl<'a> Look<'a> {
                     .update("paths", paths)
                     .update("light", light)
                     .update("veil", veil)
+                    .update("hidden_light", hidden)
                     .update("bounced", bounced)
                     .read("dull", dull)
                     .threads(size);
@@ -1547,6 +1581,19 @@ impl<'a> Look<'a> {
         Ok((block.shading.post, block.own.finish))
     }
 
+    /// May things throw shafts through the fog in this film? The scene says so, not the moment, so that all samples of a
+    /// frame agree.
+    fn has_shafts(&self) -> bool {
+        let looks = &self.film.scene.looks;
+        let fog = looks.iter().find(|l| l.1.kind.as_str() == "air.fog");
+        fog.is_some_and(|(name, look)| {
+            let value = look.values.iter().find(|v| v.0.as_str() == "shafts");
+            let track = format!("{name}.shafts");
+            value.is_some_and(|v| v.1.iter().any(|v| *v > 0.0))
+                || self.film.scene.tracks.keys().any(|t| t.as_str() == track)
+        })
+    }
+
     /// Empty sums for a picture. The value `focus` of the finish sends the samples after the first ones to where the
     /// noise is. Then a round is not one sample of each pixel, so two things keep all pixels alike: light that may be
     /// kept for each sample ([`Look::repeats`]), and a last pass of the film, which counts the things in each pixel. `state` is that at the
@@ -1588,6 +1635,10 @@ impl<'a> Look<'a> {
                 normal: g.temp_buffer("sum of normals", 12 * pixels),
             });
         }
+        if self.has_shafts() {
+            sums.shafts =
+                Some(g.temp_buffer("sum of missing light", 16 * u64::from(size[0] * size[1])));
+        }
         if sampling.calm_water > 0.0 {
             sums.calm = Some(Calm {
                 share: sampling.calm_water,
@@ -1608,6 +1659,7 @@ impl<'a> Look<'a> {
             first: FIRST,
             softens: sums.soft.map_or(0.0, |s| s.share),
             calms: u32::from(sums.calm.is_some()),
+            shafts: u32::from(sums.shafts.is_some()),
         };
         let kernel = &self.ours.add[usize::from(plan.is_some())][usize::from(sums.soft.is_some())];
         let mut pass = Bind::new(g, "add", kernel)
@@ -1632,8 +1684,14 @@ impl<'a> Look<'a> {
         pass = match (sums.calm, m.sample) {
             (Some(calm), 0) => pass.write("mirrored", calm.mirrored),
             (Some(calm), _) => pass.update("mirrored", calm.mirrored),
-            (None, 0) => pass.write("mirrored", sums.nobody),
-            (None, _) => pass.update("mirrored", sums.nobody),
+            (None, 0) => pass.write("mirrored", sums.nobody[0]),
+            (None, _) => pass.update("mirrored", sums.nobody[0]),
+        };
+        pass = pass.read("hidden_light", seen.hidden);
+        let hidden = sums.shafts.unwrap_or(sums.nobody[1]);
+        pass = match m.sample {
+            0 => pass.write("hidden_sum", hidden),
+            _ => pass.update("hidden_sum", hidden),
         };
         if let Some(soft) = sums.soft {
             pass = pass
@@ -1766,6 +1824,24 @@ impl<'a> Look<'a> {
     ) -> Result<Finished, Error> {
         if let Some(soft) = sums.soft {
             self.soften(g, sums.light, soft, state, size);
+        }
+        if let Some(hidden) = sums.shafts {
+            let step = |far| Shading { size, far, samples };
+            let mut from = hidden;
+            for far in [1, 2, 4, 8] {
+                let to = g.temp_buffer("missing light", 16 * u64::from(size[0] * size[1]));
+                Bind::new(g, "shade", &self.ours.shade[1])
+                    .constants("shade", &step(far))
+                    .read("from", from)
+                    .write("result", to)
+                    .threads(size);
+                from = to;
+            }
+            Bind::new(g, "shade", &self.ours.shade[0])
+                .constants("shade", &step(1))
+                .read("from", from)
+                .update("sum", sums.light)
+                .threads(size);
         }
         if let Some(calm) = sums.calm {
             let step = Calming {

@@ -17,6 +17,7 @@ RWStructuredBuffer<Path> paths;
 RWStructuredBuffer<float3> light;
 RWStructuredBuffer<float3> bounced;
 StructuredBuffer<float4> dull;
+RWStructuredBuffer<float4> hidden_light; // what of the fog's light before the first thing is missing; w: its distance
 RWStructuredBuffer<float4> veil;        // the fog before the first thing: its light, and the share it lets through
 
 // Patches are looked for in so many places on the way; in a mirror fewer are enough, and what comes from a matte face
@@ -32,6 +33,12 @@ float3 fog_shows(LookStage s, float3 p, float3 way, float body)
     c += far_light(s.key, p) * (0.25 * body * s.fog.key * fog_phase(s.fog, dot(way, way_of(s.key))));
     c += far_light(s.rim, p) * (0.25 * body * s.fog.key * fog_phase(s.fog, dot(way, way_of(s.rim))));
     return c;
+}
+
+// Of that, what comes from key, rim and moon, and is missing behind things.
+float3 fog_shines(LookStage s, float3 p, float3 way, float body)
+{
+    return moon_glow(s.moon, way) * s.fog.glow + fog_far(s.fog, s.key, p, way, body) + fog_far(s.fog, s.rim, p, way, body);
 }
 
 // The glow around a lamp for its power, as if the fog there had the density `halo`. A chosen value: a lamp high above the layer
@@ -73,17 +80,19 @@ void main(uint3 id : SV_DispatchThreadID)
     Path path = paths[at];
     // to the first thing; below 0: there is none
     float thing;
-    bool beam_free = false;
+    bool beam_free = false, sees_light = true;
     if (known)
     {
         float far = asfloat(memory[at].far);
         beam_free = far > 0.0;
+        sees_light = shaft_free(memory[at]);
         thing = abs(far) >= SKY ? -1.0 : abs(far);
     }
     else
     {
         thing = hits[at].distance;
         if (frame.place_beam != NONE) beam_free = free[at * frame.places + frame.place_beam] != 0;
+        if (frame.place_shaft != NONE) sees_light = free[at * frame.places + frame.place_shaft] != 0;
     }
     float limit = thing >= 0.0 ? min(thing, f.far) : f.far;
     running = frame.bounce > 0 && runs(path.soft);
@@ -104,10 +113,13 @@ void main(uint3 id : SV_DispatchThreadID)
         which = spot_of(spots, even_here(pixel, PAIR_FATE).y, weight);
         if (which != NONE) beam = beam_point(spots[which], ray.from, ray.way, thing >= 0.0 ? thing : f.far, even_here(pixel, PAIR_BEAM).x);
     }
+    float3 hidden = float3(0.0);
+    if (!sees_light && has_shaft(path.soft))
+        hidden = shaft_of(s, ray.from, ray.way, limit, even_here(pixel, PAIR_BEAM).y, even_here(pixel, PAIR_END).y, even_here(pixel, PAIR_KEY)).takes;
     // the choice of the beam's point belongs to its shadow, which is kept; from here on the fog drifts
     running = running || frame.bounce == 0;
     float jitter = even_here(pixel, PAIR_CHOICE).y;
-    float3 sum = float3(0.0);
+    float3 sum = float3(0.0), shone = float3(0.0);
     float taken = 0.0, before = 0.0, even_before = 0.0, beam_left = 1.0;
     uint steps = frame.bounce == 0 ? STEPS : STEPS_MIRROR;
     bool stepped = high > low && (FILM_AIR || path.soft < 0.3);
@@ -130,13 +142,20 @@ void main(uint3 id : SV_DispatchThreadID)
             depth += more;
 #endif
         }
-        float3 shows = fog_shows(s, p, ray.way, saturate(1.0 - f.haze * wide / max(depth, 1e-9)));
+        float body = saturate(1.0 - f.haze * wide / max(depth, 1e-9));
+        float3 shows = fog_shows(s, p, ray.way, body);
+        if (!sees_light) shone += fog_shines(s, p, ray.way, body) * (exp(-taken) * (1.0 - exp(-depth)));
         if (beam.chance > 0.0 && beam.t >= before && beam.t < end) beam_left = exp(-taken - depth * (beam.t - before) / wide);
         sum += shows * (exp(-taken) * (1.0 - exp(-depth)));
         taken += depth;
         before = end;
         even_before = even;
     }
+    // things stand in the light of the fog: dark shafts
+    // never more than really shone: patches and bands have gaps
+    hidden = min(hidden * (1.0 - exp(-taken)), shone * f.shafts);
+    if (frame.place_shaft != NONE && frame.bounce == 0) hidden_light[at] = float4(hidden, limit);
+    else if (!sees_light) sum = max(sum - hidden, 0.0);
     if (beam.chance > 0.0 && beam_free)
     {
         Spot spot = spots[which];

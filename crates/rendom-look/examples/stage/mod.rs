@@ -48,7 +48,9 @@ pub fn load(name: &str, set: &[String]) -> Any<Play> {
         // a film with files of its own
         file = folder.join(base);
         folder = file.parent().ok_or("no folder")?.into();
+        let own = std::mem::take(&mut value);
         value = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
+        change(&mut value, own)?;
         time = serde_json::from_str(&std::fs::read_to_string(folder.join("time.json"))?)?;
     }
     for change in set {
@@ -69,6 +71,35 @@ pub fn load(name: &str, set: &[String]) -> Any<Play> {
         value["looks"][look]["values"][v] = serde_json::json!(numbers);
     }
     play(value, time, folder, &file)
+}
+
+/// Lays the words beside `base` over that scene: looks one by one, objects by their name (`null` takes one away),
+/// everything else as a whole.
+fn change(scene: &mut serde_json::Value, own: serde_json::Value) -> Any<()> {
+    for (word, new) in own.as_object().ok_or("no scene")? {
+        match word.as_str() {
+            "base" => {}
+            "looks" => {
+                let looks = scene[word].as_object_mut().ok_or("no looks")?;
+                looks.extend(new.as_object().ok_or("no looks")?.clone());
+            }
+            "objects" => {
+                let objects = scene[word].as_array_mut().ok_or("no objects")?;
+                for (name, new) in new.as_object().ok_or("objects by their name")? {
+                    let Some(new) = new.as_object() else {
+                        objects.retain(|o| o["name"] != name.as_str());
+                        continue;
+                    };
+                    let there = objects.iter_mut().find(|o| o["name"] == name.as_str());
+                    let there = there.and_then(|o| o.as_object_mut());
+                    let there = there.ok_or(format!("no object {name}"))?;
+                    there.extend(new.clone());
+                }
+            }
+            _ => scene[word] = new.clone(),
+        }
+    }
+    Ok(())
 }
 
 /// A scene from its parsed text.

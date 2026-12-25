@@ -1,0 +1,18 @@
+{"base": "../../../../films/tower/tower.scene.json",
+ "looks": {
+  "key_light": {"kind": "light.key", "values": {"direction": [0.0875, 1, 0.25], "colour": [0.26, 0.56, 1], "strength": 3.0, "size": 8, "edges": 2.5, "edge_wide": 0.05, "glint": 0}},
+  "rim_light": {"kind": "light.rim", "values": {"direction": [-0.9, -0.35, 0.5], "colour": [0.42, 0.66, 1.0], "strength": 0.45, "size": 30}},
+  "moon": {"kind": "light.moon", "values": {"way": [0.0875, 1, 0.25], "size": 10.5, "bright": 1.5, "soft": 0.03, "marks": 1, "halo": 0.04, "halo_size": 14, "colour": [0.62, 0.82, 1], "turn": 70}},
+  "night": {"kind": "light.sky", "values": {"low": [0.012, 0.036, 0.09], "high": [0.0006, 0.003, 0.011], "fall": 0.6, "fill": [0.003, 0.006, 0.015]}},
+  "fog": {"kind": "air.fog", "values": {"floor": -13, "dense": 0.002, "height": 28, "patches": 1, "patch_size": 90, "haze": 0.0001, "drift": 2, "colour": [0.001, 0.003, 0.01], "key": 0.12, "shafts": 1, "halo": 0.06, "halo_size": 5, "forward": 0.86, "far": 900}},
+  "black_water": {"kind": "material.water", "values": {"dark": 0.4, "ripple_height": 0.0012, "ripple_size": 0.6, "ripple_spread": 30, "wind": 90}},
+  "finish": {"kind": "picture.finish", "values": {"focus": 1, "soften": 1, "calm_water": 1, "contrast": 1.4}},
+  "tower_pane": {"kind": "material.pane", "values": {"dark_share": 0, "warmth": 5200, "flame_size": 0.7, "warmth_fall": 700, "warmth_spread": 0, "cast": 2, "glow": 2.8}}
+ },
+ "tracks": {
+  "tower_pane.lit": [{"at": 4.2, "value": 0}, {"at": 4.8, "value": 1}]
+ },
+ "shots": [{"name": "main", "from": 0, "to": 5, "shutter": 0.25, "camera": [
+  {"at": 0, "pos": [6, -150, -9.5], "target": [14, 4, 19], "vfov": 31, "focus": 154},
+  {"at": 5, "pos": [6, -144, -9.5], "target": [14, 4, 19], "vfov": 31, "focus": 150}
+ ]}]}

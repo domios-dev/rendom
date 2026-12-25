@@ -32,6 +32,9 @@ float3 leaves(Hit h, Shown s, Skin k, float3 view, float lit, float3 way, uint i
 #endif
 }
 
+// Smooth things show a far light as bright as `glint` says; on rough ones it is only a sheen, and stays.
+float mirror_shows(Far l, float roughness) { return lerp(l.glint, 1.0, smoothstep(0.25, 0.45, roughness)); }
+
 // How much of the mirrored light of a lamp is counted from here; the rest is seen by the next ray.
 float from_here(float roughness) { return smoothstep(0.25, 0.45, roughness); }
 
@@ -43,6 +46,33 @@ float3 drawn(Far l, Skin k, float3 view, float3 way, float3 light, inout float3 
     if (l.draw <= 0.0) return float3(0.0);
     float side = 1.0 - saturate(dot(k.normal, view));
     return light * (from_here(k.roughness) * l.draw * smoothstep(1.0 - l.draw_wide, 1.0, side) * saturate(3.0 * nl)) * (0.25 + k.colour);
+}
+
+// The edges of a stone catch light from behind it, also on its dark side: a thin line where a face ends towards the light.
+// Chosen, not calculated, like `drawn`: no shadow ray asks for it.
+float3 edge_light(Far l, Hit h, Skin k, float pixel)
+{
+    if (l.edges <= 0.0 || l.strength <= 0.0 || h.row == NO_PIECE) return float3(0.0);
+    PieceRest r = rest[h.row];
+    float3 p = r.anchor_place + rotate(r.anchor_turn, h.pattern_point), q = 0.5 * r.full_size - abs(p);
+    uint face = q.x <= q.y && q.x <= q.z ? 0 : q.y <= q.z ? 1 : 2, a = (face + 1) % 3, b = (face + 2) % 3;
+    float wide = max(l.edge_wide, 1.2 * pixel), thin = l.edge_wide / wide;
+    // stone breaks: the line comes and goes
+    float worn = 0.55 + 0.9 * smooth_noise((h.pattern_point + h.pattern_offset) / 0.22, 941).height;
+    float sum = 0.0;
+    for (uint i = 0; i < 2; i++)
+    {
+        uint side = i == 0 ? a : b;
+        float line = 1.0 - smoothstep(0.35 * wide, wide, max(q[side], 0.0));
+        if (line <= 0.0) continue;
+        float3 beyond = float3(0.0);
+        beyond[side] = p[side] < 0.0 ? -1.0 : 1.0;
+        beyond = rotate(h.turn, rotateBack(r.anchor_turn, beyond));
+        sum = max(sum, line * smoothstep(-0.15, 0.75, dot(beyond, way_of(l))));
+    }
+    // the light creeps around a form: strong where it turns away from the eye, little in the middle of its dark side
+    float around = lerp(0.12, 1.0, smoothstep(-1.0, 0.1, dot(h.normal, way_of(l))));
+    return far_light(l, h.place) * (l.edges * thin * sum * around * around * saturate(worn) * from_here(k.roughness)) * (0.25 + k.colour);
 }
 
 // Light over a reflection may not be brighter than this: single bright dots go, see `sampling.dots`.
@@ -85,7 +115,7 @@ void main(uint3 id : SV_DispatchThreadID)
             float cone = cone_of(l);
             if (l.strength <= 0.0 || dot(ray.way, way_of(l)) < cone) continue;
             float other = 1.0 / solid(cone);
-            c += path.carry * far_light(l, ray.from) * (PI * other * path.last * path.last / (path.last * path.last + other * other));
+            c += path.carry * far_light(l, ray.from) * (mirror_shows(l, path.soft) * PI * other * path.last * path.last / (path.last * path.last + other * other));
         }
         // dull faces also get the light from everywhere, where nothing stands before it
         if (path.last > 0.0) c += (path.carry - path.shine) * st.sky.fill * lerp(1.0, 0.5 + 0.5 * ray.way.z, st.sky.fill_up);
@@ -98,6 +128,12 @@ void main(uint3 id : SV_DispatchThreadID)
     // what is seen only in a dull surface may be dull itself
     s.surface.roughness = max(s.surface.roughness, 0.6 * path.soft);
     Skin k = skin_of(s);
+    uint dim = s.is_lamp >> DIM_AT;
+    if (dim != 0)
+    {
+        path.carry *= 1.0 - float(dim) / 255.0;
+        path.shine *= 1.0 - float(dim) / 255.0;
+    }
     float3 sum = ((s.is_lamp & 1) != 0 ? path.shine : path.carry) * k.glow;
     if (ends_baked(h, path.soft))
     {
@@ -108,6 +144,9 @@ void main(uint3 id : SV_DispatchThreadID)
         shine_on(at, no_dot(sum + path.carry * c * (k.colour + k.mirror), st.sampling.dots));
         return;
     }
+
+    if (frame.bounce == 0 || path.soft < 0.3)
+        for (uint i = 0; i < 2; i++) sum += path.carry * edge_light(far_lights[i], h, k, frame.pixel * (ray.travelled + h.distance));
 
     // how much light arrives at what the camera sees: 1 as much as the strongest lamp gives, 0 deep shadow
     float arrives = 0.0;
@@ -125,7 +164,17 @@ void main(uint3 id : SV_DispatchThreadID)
         float lit = a.farthest > 0.0 ? float(free[first + far_places[i]]) : 0.0;
         arrives += lit * saturate(dot(k.normal, a.way)) * brightness(far_light(far_lights[i], h.place));
         float3 colour = far_light(far_lights[i], h.place), line = drawn(far_lights[i], k, view, a.way, colour, colour);
-        sum += path.carry * (share * leaves(h, s, k, view, lit, a.way, i, colour) + lit * line);
+        float3 all = leaves(h, s, k, view, lit, a.way, i, colour);
+#if !FILM_LIGHT
+        float shows = mirror_shows(far_lights[i], k.roughness);
+        if (shows < 1.0 && lit > 0.0)
+        {
+            Skin only = k;
+            only.colour = float3(0.0);
+            all = max(all - surface_light(only, a.way, view) * colour * (1.0 - shows), 0.0);
+        }
+#endif
+        sum += path.carry * (share * all + lit * line);
     }
     if (frame.place_spot != NONE)
     {

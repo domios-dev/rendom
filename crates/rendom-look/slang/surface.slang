@@ -123,7 +123,7 @@ void main(uint3 id : SV_DispatchThreadID)
 #elif FAMILY == 2
     s = shown_of(water(h.place.xy, time_here(), pixel, h.seed, waters[n.slot]), float3(1.0), 0.0);
     // the ripples are all that moves in water; without them it is a dark mirror that stands still
-    s.is_lamp = waters[n.slot].ripple_height > 0.0 ? RUNS : 0;
+    s.is_lamp = (waters[n.slot].ripple_height > 0.0 ? RUNS : 0) | (uint(255.0 * waters[n.slot].dark + 0.5) << DIM_AT);
 #elif FAMILY == 3
     Inside o = own_of(h);
     Skin k = pane(o.point, o.from_middle, o.normal, pixel, h.seed, panes[n.slot]);

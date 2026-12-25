@@ -87,4 +87,72 @@ BeamPoint beam_point(Spot s, float3 from, float3 way, float limit, float u)
     BeamPoint p = { clamp(middle + x, near, far), h / max((hi - lo) * (h * h + x * x), 1e-9) };
     return p;
 }
+
+// ---- one point of the fog on the ray, and one of the far lights that it may see
+// The fog shines in the light of key, rim and moon as if nothing stood in the way. This finds what of it a thing takes
+// away: at the point, if the light is hidden there, `takes` for each unit of fog along the ray.
+struct Shaft { float t; float3 to_light; float3 takes; };      // t below 0: there is none
+
+// The even fog and the mean of the bands, for choosing the point only. Both ask for the same point, before and after
+// the shadow ray, so nothing in here may drift.
+static const float BANDS_MEAN = 0.35;
+float fog_choice(Fog f, float z, float dz, float t)
+{
+    float sum = fog_even(f, z, dz, t);
+    if (f.bands > 0.0)
+    {
+        float a = 0.0, b = t;
+        if (abs(dz) > 1e-6)
+        {
+            float x = (f.band_low - z) / dz, y = (f.band_high - z) / dz;
+            a = clamp(min(x, y), 0.0, t);
+            b = clamp(max(x, y), 0.0, t);
+        }
+        else if (z < f.band_low || z > f.band_high) b = 0.0;
+        sum += BANDS_MEAN * f.bands * (b - a);
+    }
+    return sum;
+}
+
+// Light of the far lamps in the fog at p, for each unit of what it takes from the ray.
+float3 fog_far(Fog f, Far l, float3 p, float3 way, float body)
+{
+    return far_light(l, p) * (0.25 * body * f.key * fog_phase(f, dot(way, way_of(l))));
+}
+
+Shaft shaft_of(LookStage s, float3 from, float3 way, float limit, float u, float pick, float2 wide)
+{
+    Shaft o = { -1.0, float3(0.0), float3(0.0) };
+    Fog f = s.fog;
+    float all = fog_choice(f, from.z, way.z, limit);
+    if (all <= 1e-7) return o;
+    // more points where the fog sends more light to the eye
+    float wanted = -log(max(1.0 - u * (1.0 - exp(-all)), 1e-12)), low = 0.0, high = limit;
+    for (int i = 0; i < 20; i++)
+    {
+        float middle = 0.5 * (low + high);
+        if (fog_choice(f, from.z, way.z, middle) < wanted) low = middle; else high = middle;
+    }
+    float t = 0.5 * (low + high);
+    float3 p = from + way * t;
+    float banks = f.bands > 0.0 && p.z > f.band_low && p.z < f.band_high ? BANDS_MEAN * f.bands : 0.0;
+    float thick = fog_layer(f, p.z) + banks, body = thick / max(thick + f.haze, 1e-9);
+    float3 lights[3] = { fog_far(f, s.key, p, way, body), fog_far(f, s.rim, p, way, body), moon_glow(s.moon, way) * f.glow };
+    float b0 = brightness(lights[0]), b1 = brightness(lights[1]), b2 = brightness(lights[2]), sum = b0 + b1 + b2;
+    if (sum <= 0.0) return o;
+    pick *= sum;
+    Far moon = s.key;
+    moon.direction = s.moon.way;
+    moon.size = s.moon.size;
+    uint which = pick < b0 ? 0 : pick < b0 + b1 ? 1 : 2;
+    Far l = moon;
+    if (which == 0) l = s.key;
+    if (which == 1) l = s.rim;
+    o.t = t;
+    o.to_light = far_way(l, wide);
+    o.takes = lights[which] * (f.shafts * sum / max(brightness(lights[which]), 1e-12));
+    return o;
+}
+// What comes from a matte face is mixed from all sides; there the shafts are not looked for.
+bool has_shaft(float soft) { return frame.place_shaft != NONE && (frame.bounce == 0 || abs(soft) < 0.3); }
 #endif

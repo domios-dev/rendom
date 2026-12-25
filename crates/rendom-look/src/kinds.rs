@@ -31,6 +31,9 @@ param_block! {
         pool_edge: number "share", 0.001 to 1.0, [0.5, 0.5], "how much of the pool is its soft edge";
         shape:     number "share", 0.0 to 1.0, [0.0, 0.0], "0: light falls off as on real matte faces; 1: clear shapes of light and shadow";
         draw:      number "1", 0.0 to 20.0, [0.0, 0.0], "a line of this light where a rounded form turns away from the camera; a flat face seen from the front has none";
+        glint:     number "share", 0.0 to 1.0, [1.0, 1.0], "how bright water and mirrors show this light: 0 where they show the moon in its place";
+        edges:     number "1", 0.0 to 20.0, [0.0, 0.0], "a thin line of this light on the edges of each stone that lead towards it, also on the dark side";
+        edge_wide: number "m", 0.001 to 1.0, [0.03, 0.03], "width of these lines on the stone";
         draw_wide: number "share", 0.02 to 1.0, [0.30, 0.30], "how far this line reaches into the form";
     }
 }
@@ -80,6 +83,8 @@ param_block! {
         bright: number "1", 0.0 to 20.0, [0.0], "brightness of the disc";
         way:    colour "1", -1000.0 to 1000.0, [[-0.25, 1.0, 0.30]], "points to the moon; any length; give the key the same direction to light the scene from there";
         size:   number "degrees", 0.05 to 60.0, [2.4], "how wide the disc looks; the real one has 0.5";
+        turn:   number "degrees", -360.0 to 360.0, [0.0], "turns the ball, so that it shows another side";
+        soft:   number "share", 0.0 to 1.0, [0.0], "how softly the disc ends: 0 a sharp edge, 0.1 as through thin cloud, 1 a ball of light";
         colour: colour "linear", 0.0 to 10.0, [[0.86, 0.93, 1.0]], "colour of the disc and its glow";
         marks:  number "share", 0.0 to 1.0, [0.35], "how clear the grey plains on it are";
         halo:   number "share", 0.0 to 10.0, [0.06], "the glow around it in the sky and in the fog, against the disc";
@@ -105,6 +110,7 @@ param_block! {
         drift:      number "m/s", 0.0 to 50.0, [0.4], "speed of patches and bands";
         drift_way:  number "degrees", -360.0 to 360.0, [20.0], "where they go, from x towards y";
         key:        number "1", 0.0 to 10.0, [1.0], "how strongly key and rim light the fog";
+        shafts:     number "share", 0.0 to 1.0, [0.0], "how dark the shafts are that things throw through fog lit by key, rim or moon: 0 none, 1 no such light behind them";
         forward:    number "share", -0.95 to 0.95, [0.45], "0: fog glows alike to all sides; near 1: mostly towards the light";
         glow:       number "share", 0.0 to 10.0, [1.0], "how much of the glow of the sky thick or far fog shows";
         halo:       number "1/m", 0.0 to 2.0, [0.02], "the glow around small lamps, as in fog of this density";
@@ -244,6 +250,7 @@ pub const KINDS: [LookKind; 16] = [
         &[
             "ripple_height",
             "ripple_size",
+            "dark",
             "roughness",
             "patches",
             "wind",
@@ -258,9 +265,10 @@ pub const KINDS: [LookKind; 16] = [
             "glow",
             "warmth",
             "cast",
+            "lit",
+            "flare",
             "dark_share",
             "flame_size",
-            "glow_spread",
         ],
     ),
     kind(
@@ -299,7 +307,14 @@ pub const KINDS: [LookKind; 16] = [
         "light.rim",
         "rim",
         "the light that draws the outline, far away; at most one",
-        &["direction", "strength", "draw", "draw_wide", "colour"],
+        &[
+            "direction",
+            "strength",
+            "draw",
+            "edges",
+            "draw_wide",
+            "colour",
+        ],
     ),
     kind(
         "light.spot",
@@ -329,7 +344,7 @@ pub const KINDS: [LookKind; 16] = [
             "bright",
             "way",
             "size",
-            "colour",
+            "soft",
             "halo",
             "halo_size",
             "marks",
@@ -340,7 +355,7 @@ pub const KINDS: [LookKind; 16] = [
         "fog",
         "fog; at most one",
         &[
-            "dense", "height", "floor", "colour", "haze", "key", "patches",
+            "dense", "height", "shafts", "key", "patches", "colour", "haze",
         ],
     ),
     kind(
