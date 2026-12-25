@@ -116,6 +116,7 @@ pub fn simulations<'a>(scene: &'a Scene, strikes: &Strikes) -> Result<Vec<Simula
         let graph = match &object.build {
             Build::Solid { operators, .. }
             | Build::Letters { operators, .. }
+            | Build::Mesh { operators, .. }
             | Build::Field { operators, .. }
             | Build::Pieces { operators, .. } => operators,
             Build::Copies { operators, .. } if simulate::node(operators).is_some() => {
@@ -510,6 +511,9 @@ pub fn words(scene: &Scene, strikes: &Strikes, simulation: &Simulation) -> Diges
             Build::Letters {
                 extra, operators, ..
             } => ("letters", Some(extra), Some(operators)),
+            Build::Mesh {
+                extra, operators, ..
+            } => ("mesh", Some(extra), Some(operators)),
             Build::Pieces { table, operators, .. } => ("pieces", Some(table), Some(operators)),
             Build::Copies { table, operators, .. } => ("copies", Some(table), Some(operators)),
             Build::Points { .. } => continue,

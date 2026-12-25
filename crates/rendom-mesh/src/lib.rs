@@ -35,7 +35,7 @@ pub struct Mesh {
 }
 
 /// A corner of triangles.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Corner {
     pub place: Vec3,
     /// Of length 1. A mesh without normals gets those of its triangles, so it looks faceted.
@@ -44,6 +44,12 @@ pub struct Corner {
     pub uv: [f32; 2],
     /// Multiplies the colour of the material: linear light, and how much is there. White without any.
     pub colour: [f32; 4],
+}
+
+impl Default for Corner {
+    fn default() -> Self {
+        Self { place: [0.0; 3], normal: [0.0; 3], uv: [0.0; 2], colour: [1.0; 4] }
+    }
 }
 
 /// Triangles that belong together: those of one node with one material.

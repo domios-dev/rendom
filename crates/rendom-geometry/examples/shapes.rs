@@ -89,6 +89,7 @@ impl Heap {
                     list: &self.list,
                     letters: None,
                     form: None,
+                    mesh: None,
                 },
             }],
             planes: floor.into_iter().collect(),

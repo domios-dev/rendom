@@ -9,6 +9,7 @@ use crate::world::{World, refused};
 use bytemuck::{Pod, Zeroable};
 use rendom_core::PieceRest;
 use rendom_core::math::{Vec3, add, rotate};
+use crate::meshes::Meshes;
 use rendom_gpu::{Accel, Buffer, Device, Mesh, Result};
 
 const NO_COPY: u32 = u32::MAX;
@@ -116,7 +117,7 @@ pub(crate) const BYTES: u64 = size_of::<CopyRest>() as u64;
 
 impl Copies {
     /// `None`: the world has no copies.
-    pub fn new(gpu: &Device, world: &World) -> Result<Option<Self>> {
+    pub fn new(gpu: &Device, world: &World, meshes: Option<&Meshes>) -> Result<Option<Self>> {
         if world.pieces.iter().all(|pieces| pieces.copies.is_none()) {
             return Ok(None);
         }
@@ -140,7 +141,12 @@ impl Copies {
                 .iter()
                 .flat_map(|p| (0..p.rest.len()).map(|row| p.shapes.of.get(row).is_some_and(|n| *n > 0)))
                 .collect();
-            models.push(mesh(gpu, &format!("model {n}"), &own, &shaped)?);
+            // a mesh is the only body of its model, and its structure is there already
+            let only = model.pieces.iter().find_map(|pieces| pieces.shapes.mesh);
+            models.push(match (only, meshes) {
+                (Some(only), Some(meshes)) => meshes.shape(only),
+                _ => mesh(gpu, &format!("model {n}"), &own, &shaped)?,
+            });
         }
         let bits = usize::BITS - (most - 1).max(1).leading_zeros();
         let copied = world.pieces.iter().filter(|pieces| pieces.copies.is_some());

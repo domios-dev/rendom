@@ -282,6 +282,21 @@ pub enum Build {
         #[serde(default)]
         operators: Graph,
     },
+    /// Triangles from a glTF file, which fill the box of the object: Z is up and its front looks to -Y, whatever the
+    /// file says. It is stored once, however often it stands in the film. For everybody but rays it is its box, and it
+    /// moves as a solid does.
+    Mesh {
+        /// Its place, relative to the scene file: `.glb`, or `.gltf` with what lies beside it.
+        file: String,
+        /// SHA-256 of the file and its neighbours, from `rendom scene mesh show`. Another file under this name is refused.
+        digest: Digest,
+        /// As for [`Build::Solid`].
+        #[serde(default, skip_serializing_if = "no_columns")]
+        extra: Table,
+        /// How it moves.
+        #[serde(default, skip_serializing_if = "no_nodes")]
+        operators: Graph,
+    },
     /// The flat top of the object's box, such as water or a table.
     Plane,
     /// A body that a distance function gives. With `shape` a named one, of `rendom-kit` or of the film: its own box holds
@@ -664,6 +679,9 @@ impl Object {
         match &self.build {
             Build::Solid { extra, operators }
             | Build::Letters {
+                extra, operators, ..
+            }
+            | Build::Mesh {
                 extra, operators, ..
             }
             | Build::Field {

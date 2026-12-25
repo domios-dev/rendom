@@ -3,6 +3,7 @@
 mod change;
 mod hook;
 mod letters;
+mod mesh;
 pub(crate) mod motion;
 mod read;
 mod together;
@@ -193,6 +194,30 @@ const MISSING_LETTER: ErrorDoc = ErrorDoc {
     when: "The font does not hold a letter; the answer names each one and its place in the text.",
 };
 
+const MESH_FILE: ErrorDoc = ErrorDoc {
+    code: "mesh.file",
+    failure: Failure::Refused,
+    when: "The file is missing, damaged, no glTF, or needs an extension that nobody here reads.",
+};
+
+const MESH_PACKED: ErrorDoc = ErrorDoc {
+    code: "mesh.packed",
+    failure: Failure::Refused,
+    when: "Its triangles are compressed (Draco, meshopt) or its pictures are neither PNG nor JPEG.",
+};
+
+const MESH_PICTURE: ErrorDoc = ErrorDoc {
+    code: "mesh.picture",
+    failure: Failure::Refused,
+    when: "A picture of it is missing or cannot be read.",
+};
+
+const MESH_NUMBERS: ErrorDoc = ErrorDoc {
+    code: "mesh.numbers",
+    failure: Failure::Refused,
+    when: "It holds places that are no numbers, or triangles without corners.",
+};
+
 const NO_FONT: ErrorDoc = ErrorDoc {
     code: "letters.font_not_found",
     failure: Failure::NotFound,
@@ -361,7 +386,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["scene", "find"],
         topic: "changing",
-        summary: "Names of things by class, group, look, neighbourhood, or whether the camera sees them.",
+        summary: "Names of things by class, group, look, neighbours, or seen by the camera.",
         usage: "rendom scene find [--class CLASS] [--group NAME] [--look NAME] [--near NAME --within METRES] [--in-frame --at T] [--scene FILE] [--time FILE]",
         args: &[
             Arg {
@@ -749,7 +774,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["scene", "swap"],
         topic: "changing",
-        summary: "Two objects exchange their places, also in all relations.",
+        summary: "Two objects change places, also in relations.",
         usage: "rendom scene swap A B [--again] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
         args: &[
             Arg {
@@ -802,7 +827,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["scene", "rename"],
         topic: "changing",
-        summary: "Another name, with everything that refers to it; the stones stay the same.",
+        summary: "Another name, wherever it is said; the stones stay the same.",
         usage: "rendom scene rename OLD NEW [--confirm] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
         args: &[
             Arg {
@@ -860,7 +885,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["scene", "scale"],
         topic: "changing",
-        summary: "Make a thing or a group larger as a whole, or only along one axis.",
+        summary: "Make a thing or group larger, evenly or along one axis.",
         usage: "rendom scene scale NAME FACTOR [--axis x|y|z] [--again] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
         args: &[
             Arg {
@@ -1141,7 +1166,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["scene", "hold"],
         topic: "together",
-        summary: "Keep others off a thing or one key while you work on it.",
+        summary: "Keep others off a thing or key while you work on it.",
         usage: "rendom scene hold NAME[.KEY] [--why TEXT] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE]",
         args: &[
             Arg {
@@ -1298,7 +1323,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["scene", "log"],
         topic: "together",
-        summary: "Who changed what: the last revisions, or all since one.",
+        summary: "Who changed what: last revisions or all since one.",
         usage: "rendom scene log [--since N] [--scene FILE]",
         args: &[
             Arg {
@@ -1327,7 +1352,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["scene", "diff"],
         topic: "together",
-        summary: "What is different between two revisions.",
+        summary: "What differs between two revisions.",
         usage: "rendom scene diff [A] [B] [--scene FILE]",
         args: &[
             Arg {
@@ -1364,7 +1389,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["scene", "undo"],
         topic: "together",
-        summary: "Go back to an earlier revision, as a new one. Repairs a broken file.",
+        summary: "Back to an earlier revision, as a new one; repairs a broken file.",
         usage: "rendom scene undo [--to N] [--including NAMES] [--again] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
         args: &[
             Arg {
@@ -1514,6 +1539,92 @@ pub const COMMANDS: &[Command] = &[
         next: "Look at it: rendom frame.",
         needs_gpu: false,
         run: Action::Json(|rest| run_path(&["scene", "letters", "set"], rest, letters::set)),
+    },
+    Command {
+        path: &["scene", "mesh", "add"],
+        topic: "shapes",
+        summary: "Add a .glb of triangles.",
+        usage: "rendom scene mesh add NAME FILE [KEY=VALUE...] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
+        args: &[
+            Arg {
+                name: "<name>",
+                value: "",
+                required: true,
+                unit: "a new name",
+                default: "none (required)",
+                about: "The object. It moves, is lit, is copied and is hidden like any other.",
+            },
+            Arg {
+                name: "<file>",
+                value: "",
+                required: true,
+                unit: "meshes/oak.glb",
+                default: "none (required)",
+                about: "Its place, counted from the folder of the scene. Up and front are turned to those of the scene.",
+            },
+            Arg {
+                name: "<key=value...>",
+                value: "",
+                required: false,
+                unit: "height=9 on=ground look=bark",
+                default: "as many metres as the file says, class free",
+                about: "height, width or depth in metres, one of them; the other two follow. Every other key is one of `scene add`: at, on, front_of, yaw, look, seen.",
+            },
+            BY,
+            BASE_REV,
+            EXPECT_REV,
+            DRY_RUN,
+            SCENE,
+            TIME,
+        ],
+        example: Example {
+            command: "rendom scene mesh add rock meshes/stone.glb height=0.6 on=floor at=[4,-3] --by anna",
+            needs_gpu: false,
+            expect: "data.mesh with the digest, the triangles, the parts and what is ignored; data.changed and data.rev.",
+        },
+        errors: &[
+            CLI,
+            NO_NAME,
+            MESH_FILE,
+            MESH_PACKED,
+            MESH_PICTURE,
+            MESH_NUMBERS,
+            CONFLICT,
+            REV_CONFLICT,
+            HELD,
+            LOCKED,
+            UNKNOWN_NAME,
+            FLOATING,
+            OVERLAP,
+            DUPLICATE,
+            UNKNOWN_KEY,
+        ],
+        next: "Look at it: rendom frame.",
+        needs_gpu: false,
+        run: Action::Json(|rest| run_path(&["scene", "mesh", "add"], rest, mesh::add)),
+    },
+    Command {
+        path: &["scene", "mesh", "show"],
+        topic: "shapes",
+        summary: "What a .glb holds.",
+        usage: "rendom scene mesh show FILE",
+        args: &[Arg {
+            name: "<file>",
+            value: "",
+            required: true,
+            unit: "a path from where you are",
+            default: "none (required)",
+            about: "No scene is needed. Sizes are in the unit of the file, width, depth and height as in a scene.",
+        }],
+        example: Example {
+            command: "rendom scene mesh show meshes/stone.glb",
+            needs_gpu: false,
+            expect: "data.digest, data.triangles, data.size, data.parts with their names, data.ignored.",
+        },
+        errors: &[CLI, MESH_FILE, MESH_PACKED, MESH_PICTURE, MESH_NUMBERS],
+        next: "Add it: rendom scene mesh add NAME FILE height=METRES on=ground.",
+        needs_gpu: false,
+        run: Action::Json(|rest| run_path(&["scene", "mesh", "show"], rest, mesh::show)),
     },
     Command {
         path: &["scene", "motion", "add"],

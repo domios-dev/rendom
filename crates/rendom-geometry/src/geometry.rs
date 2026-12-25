@@ -2,6 +2,7 @@
 
 use crate::bodies::Bodies;
 use crate::copies::{self, Copies};
+use crate::meshes::{self, Meshes};
 use crate::world::{CAMERA, Field, LIGHT, MIRROR, SHADOW, Seen, World, refused};
 use crate::forms::with_forms;
 use crate::{Plane, SLANG_FOLDER};
@@ -160,6 +161,8 @@ pub struct Geometry {
     bodies: Option<Bodies>,
     /// Models and their copies, if there are any.
     copies: Option<Copies>,
+    /// Meshes of triangles, if there are any.
+    meshes: Option<Meshes>,
     /// What an instance may point to: the unit box and every model.
     shapes: Vec<Accel>,
     steps: u32,
@@ -213,6 +216,8 @@ pub struct Now {
     words: Option<[BufferId; 2]>,
     /// `form_rest` and the other three, as in forms.slang.
     forms: Option<[BufferId; 4]>,
+    /// `mesh_of` and the others, as in meshes::NAMES.
+    meshes: Option<[BufferId; 6]>,
     /// `copy_rest` and the other two, and the row of the first body.
     pub(crate) copies: Option<([BufferId; 3], u32)>,
     /// `copy_rest` with the lean of the tables; the first of `copies` is that of the moment.
@@ -345,7 +350,7 @@ pub fn with_field(source: ShaderSource, field: Option<&Field>) -> Result<ShaderS
 }
 
 /// The passes of a film that has these things. `bits`: those of a body in the row of a hit in a copy, 0 without copies.
-fn sources(field: Option<&Field>, shapes: bool, words: bool, bits: u32) -> Result<[ShaderSource; 7]> {
+fn sources(field: Option<&Field>, shapes: bool, words: bool, meshes: bool, bits: u32) -> Result<[ShaderSource; 7]> {
     let source = |name: &str| ShaderSource::file(format!("{SLANG_FOLDER}/{name}.slang"));
     let plain = |name: &str| source(name).include_dir(rendom_core::SLANG_FOLDER);
     let sources = [
@@ -362,6 +367,10 @@ fn sources(field: Option<&Field>, shapes: bool, words: bool, bits: u32) -> Resul
     let sources = sources.map(|source| match words {
         false => source,
         true => source.define("LETTERS", 1),
+    });
+    let sources = sources.map(|source| match meshes {
+        false => source,
+        true => source.define("MESHES", 1),
     });
     Ok(sources.map(|source| match bits {
         0 => source,
@@ -389,10 +398,11 @@ impl Geometry {
     pub fn new(gpu: &Device, compile: &mut dyn Compile, world: &World) -> Result<Self> {
         world.check()?;
         let bodies = Bodies::new(gpu, world)?;
-        let copies = Copies::new(gpu, world)?;
+        let meshes = Meshes::new(gpu, world)?;
+        let copies = Copies::new(gpu, world, meshes.as_ref())?;
         let bits = copies.as_ref().map_or(0, |c| c.bits);
         let words = bodies.as_ref().is_some_and(|bodies| bodies.words.is_some());
-        let mut sources = sources(world.field.as_ref(), bodies.is_some(), words, bits)?;
+        let mut sources = sources(world.field.as_ref(), bodies.is_some(), words, meshes.is_some(), bits)?;
         if bodies.as_ref().is_some_and(|bodies| bodies.forms.is_some()) {
             for source in &mut sources[2..4] {
                 *source = with_forms(source.clone(), &world.forms)?;
@@ -424,7 +434,8 @@ impl Geometry {
         let shape = gpu.unit_box()?;
         let empty = gpu.scene_accel("no pieces", 1, std::slice::from_ref(&shape))?;
         let models = copies.iter().flat_map(|c| &c.models);
-        let shapes = std::iter::once(&shape).chain(models).cloned().collect();
+        let of_meshes = meshes.iter().flat_map(|m| &m.shapes);
+        let shapes = std::iter::once(&shape).chain(models).chain(of_meshes).cloned().collect();
         let nothing = gpu.upload("no instance", &[Instance::zeroed()])?;
         let mut commands = gpu.commands()?;
         commands.build(&empty, Some((&nothing, 1)))?;
@@ -451,6 +462,7 @@ impl Geometry {
             unlit: None,
             bodies,
             copies,
+            meshes,
             shapes,
             landed: Landed {
                 accel: None,
@@ -527,6 +539,11 @@ impl Geometry {
     /// `copy_rest`. `None`: the film has no copies.
     pub fn copies(&self) -> Option<(u32, &Buffer)> {
         self.copies.as_ref().map(|c| (c.bits, &c.buffers[0]))
+    }
+
+    /// Memory of all meshes with their ray structures, in bytes.
+    pub fn mesh_bytes(&self) -> u64 {
+        self.meshes.as_ref().map_or(0, Meshes::bytes)
     }
 
     /// Different bodies on the card. Equal shapes are stored once.
@@ -607,6 +624,8 @@ impl Geometry {
         let words = words.map(|w| w.buffers.each_ref().map(|b| g.buffer(b)));
         let forms = self.bodies.as_ref().and_then(|b| b.forms.as_ref());
         let forms = forms.map(|f| f.buffers.each_ref().map(|b| g.buffer(b)));
+        let meshes = self.meshes.as_ref();
+        let meshes = meshes.map(|m| m.buffers.each_ref().map(|b| g.buffer(b)));
         let copies = self.copies.as_ref();
         let copies = copies.map(|c| (c.buffers.each_ref().map(|b| g.buffer(b)), c.first_body));
         let stamp = g.buffer(&self.landed.stamp);
@@ -641,6 +660,7 @@ impl Geometry {
                     ranges: &down,
                     shape: self.shape.address(),
                     shape_of,
+                    meshes,
                     copies,
                 };
                 build.add(g, graph_rest, None, landed);
@@ -665,6 +685,7 @@ impl Geometry {
             bodies,
             words,
             forms,
+            meshes,
             copies,
             copy_rest: copies.map(|(buffers, _)| buffers[0]),
             planes: g.buffer(&self.planes),
@@ -746,6 +767,7 @@ struct Build<'a> {
     ranges: &'a [Range],
     shape: u64,
     shape_of: Option<BufferId>,
+    meshes: Option<[BufferId; 6]>,
     copies: Option<([BufferId; 3], u32)>,
 }
 
@@ -771,6 +793,9 @@ impl Build<'_> {
         }
         if let Some(shape_of) = self.shape_of {
             pass = pass.read("shape_of", shape_of);
+        }
+        if let Some([of, meshes, ..]) = self.meshes {
+            pass = pass.read(meshes::NAMES[0], of).read(meshes::NAMES[1], meshes);
         }
         if let Some(([copy_rest, models, _], _)) = self.copies {
             pass = pass
@@ -854,6 +879,7 @@ impl Now {
                 ranges,
                 shape: self.shape,
                 shape_of: self.bodies.map(|(buffers, ..)| buffers[0]),
+                meshes: self.meshes,
                 copies: self.copies,
             };
             build.add(g, self.graph_rest, places, into);
@@ -1015,6 +1041,11 @@ impl Now {
                 pass = pass.read(name, buffer);
             }
         }
+        if let Some(meshes) = self.meshes {
+            for (name, buffer) in meshes::NAMES.into_iter().zip(meshes) {
+                pass = pass.read(name, buffer);
+            }
+        }
         if let Some(words) = self.words {
             for (name, buffer) in crate::letters::NAMES.into_iter().zip(words) {
                 pass = pass.read(name, buffer);
@@ -1056,13 +1087,14 @@ mod tests {
     #[test]
     fn every_company_of_things_compiles() {
         let compiler = rendom_shader::Compiler::new();
-        for (shapes, words) in [(false, false), (true, false), (true, true)] {
+        let company = [(false, false), (true, false), (true, true)];
+        for ((shapes, words), meshes) in company.into_iter().flat_map(|c| [(c, false), (c, true)]) {
             for bits in [0, 7] {
-                let all = sources(None, shapes, words, bits).unwrap();
+                let all = sources(None, shapes, words, meshes, bits).unwrap();
                 // the last one is only for copies
                 for source in &all[..if bits > 0 { 7 } else { 6 }] {
                     if let Err(error) = compiler.compile(source) {
-                        panic!("shapes {shapes}, words {words}, copies {bits}: {error}");
+                        panic!("shapes {shapes}, words {words}, meshes {meshes}, copies {bits}: {error}");
                     }
                 }
             }

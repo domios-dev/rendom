@@ -30,12 +30,12 @@ rendom-sheet: rendom-core rendom-image rendom-output
 rendom-parts: rendom-core rendom-files rendom-scene rendom-layout
 rendom-letters: rendom-core rendom-files rendom-image
 rendom-mesh: rendom-core
-rendom-geometry: rendom-core rendom-gpu rendom-shader rendom-graph rendom-shading rendom-kit
+rendom-geometry: rendom-core rendom-gpu rendom-shader rendom-graph rendom-shading rendom-kit rendom-mesh
 rendom-look: rendom-core rendom-scene rendom-gpu rendom-shader rendom-graph rendom-shading
 rendom-dust: rendom-core rendom-gpu rendom-shader rendom-graph
 rendom-sim: rendom-core rendom-scene rendom-motion rendom-cache rendom-gpu rendom-shader rendom-graph
-rendom-render: rendom-core rendom-kit rendom-scene rendom-motion rendom-cache rendom-sim rendom-geometry rendom-letters rendom-look rendom-dust rendom-gpu rendom-shader rendom-graph rendom-image rendom-output
-rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-sim rendom-layout rendom-parts rendom-kit rendom-letters rendom-clock rendom-store rendom-sheet rendom-render rendom-gpu rendom-shader rendom-shading rendom-look rendom-graph rendom-image rendom-output rendom-check rendom-jobs
+rendom-render: rendom-core rendom-kit rendom-scene rendom-motion rendom-cache rendom-sim rendom-geometry rendom-letters rendom-mesh rendom-look rendom-dust rendom-gpu rendom-shader rendom-graph rendom-image rendom-output
+rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-sim rendom-layout rendom-parts rendom-kit rendom-letters rendom-mesh rendom-clock rendom-store rendom-sheet rendom-render rendom-gpu rendom-shader rendom-shading rendom-look rendom-graph rendom-image rendom-output rendom-check rendom-jobs
 ```
 
 | Crate | Owns | Does not own | Main public types | Error codes |
@@ -121,6 +121,7 @@ rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-sim rendo
 
 - All of these are **static**. An operator writes only `place`, `turn`, `size` (points: `place`, `radius`) and attributes of the film. A declaration that wants to write a static one is refused (`operator.writes_static`).
 - **Shapes.** `Build::Pieces` may hold a list `shapes` of small convex bodies (`rendom_core::Shape`): at most 32 faces, before bevels, each an outward direction and a distance. The list belongs to the object, so parts carry it along; equal shapes are stored once on the card. In a scene text a stone of the mason stands there by name and knobs, `{"stone": "corbel", "round": 0.8}` (`rendom guide list stones`); `rendom-parts` writes its faces before the scene is read. Refused are `shape.open`, `shape.not_convex` (from triangles), `shape.no_volume`, `shape.too_many_faces`, `shape.cut`, `shape.unknown`. **Cut faces:** `cut: [2, 5]` names faces, counted from 0, along which a part was cut from a larger stone. They stay flat, without relief, bevel or chip, and the relief of the outside runs on over the seam, so parts that lie together show no joint until they move. For that the parts need the same seed, stone and pattern point, and `of`: `{"shape": 0, "place": [..], "size": [..]}` names the whole stone, by its number in the list or 0 for a plain box, where in it the part lies, and its full size. A part is drawn as its whole, cut by the fresh planes, so bevels, chips and relief of the outside do not change when a stone breaks. Wrong ones: `shape.whole`. No record on the card grows: the number lies in a buffer of its own, and only when a film has shapes.
+- **Meshes.** `Build::Mesh` is one thing of triangles from a glTF file: `"build": {"kind": "mesh", "file": "meshes/oak.glb", "digest": "<sha256>"}`; `extra` and `operators` as for a solid. `rendom-mesh` reads it: nodes unfolded, normals turned by the cofactors (right when uneven or mirrored), Y up and front +Z of the file become Z up and front -Y. It fills the box of the object, so its unit does not matter; `rendom scene mesh add` writes a `size` with its proportions. The digest is that of a `.glb`; for a `.gltf` it covers all files it names. For everybody but trace and shadow the thing is its box: solver, layout, motion, bake. On the card each different file is one compacted ray structure over the box from -1 to 1 (`Meshes` in `rendom-geometry`), each thing or copy one instance; the triangles are opaque and no shader is asked. In the mask of an instance boxes and shapes have the low four bits, meshes the high four, so a query for one passes by the other. A film without meshes is compiled without a line of this. A hit gives the normal between the corners, turned to the ray (a mesh has no inside, so nothing ever `leaves` it), and a place on the round surface before the flat triangle, so no facet stands in its own shadow. The colours of its corners (`COLOR_0`, linear light) multiply that of the look, as the column `colour` does. In a model a mesh is the only thing. Not read, but named by `rendom scene mesh show`: motions, cameras, lamps, points and lines; a skeleton stands as the file leaves it. Refused: `mesh.file`, `mesh.digest`, `mesh.packed`, `mesh.picture`, `mesh.numbers`, `mesh.glass`, `mesh.too_many`, in models `model.mesh`.
 - **Named fields.** `Build::Field` with `shape` is one thing with a distance function by name: one of `rendom-kit` (`rendom guide list shapes`) or one the film declares in `film.shapes` (`name`, `about`, `file`, `values`). `set` gives values by name, `seed` another one of its kind, `operators` move it like a solid. A track `<object>.<value>` moves a value; the order is track, `set`, default (`Scene::shape_of`). `float round_tower(float3 place, RoundTowerIn my)` gets metres from the middle of the box, `my.size`, `my.seed` and the values, and promises metres to the surface, below 0 inside, **never more than the truth**. `rendom-kit/tests/shapes.rs` tries that promise at random places with extreme values. A shape may read **layers of numbers**: it declares their names in `layers`, the object gives a file for each, `"layers": {"sheet": {"file": "layers/sheet.exr", "digest": "<sha256>"}}`. In the function `my.sheet.at(uv)` is their four numbers, evenly between the cells; (0, 0) is the lower left corner. Readable are the first layer of an `.exr` with floats, up to four channels, and `.rdl`, where uv covers the ink and `my.sheet.rest.wide` is its width in metres. Without `shape` a field is a part of `film_distance`, as before. For everybody but trace and shadow the thing is its box: solver, layout, `follow`, `scatter`. Refused: `shape.none`, `shape.file`, `shape.name`, `shape.value`, `shape.layer`, and in models `model.build`.
 - **Where shapes lie.** In the scene, or in the table file as `shapes` beside the columns (`TableFile::shapes`; in `.rtab` a block behind the last column, `TableShapes`), covered by its digest. The scene then names only the file. Loading puts both in the same place, so everything after it, the identity of frames as well, sees no difference. Both at once is `table.shapes_twice`. `table break` always writes them into the file: 34,000 parts are 20 MB as text of a scene, written anew with every revision.
 - **Copies.** `Scene::models` maps a name to a list of objects that are drawn only as copies; they stand around the zero of the model. `Build::Copies { of, table, operators }` sets them: one row for each copy, `id` and `rest_place` (where the model's zero stands) needed, further `variant` (which of `of`, from 0), `scale` (one number), `lean` (`[x, y, 0]`: metres sideways for each metre of height), `rest_turn`, `seed`, `colour`, `pattern_offset`, `group`, `birth` and the columns of its operators. For everybody else a copy is an ordinary piece as large as the box round its model, so operators, birth and landing need no other rule. A body in it takes seed and id from copy and body together, its colour is the product of both, and its pattern stays in metres: a larger copy shows more stone and no larger grain. A lean pushes the points of a body sideways; from about 0.5 on (12 % longer) one sees that, and the check warns (`copies.leans_far`). Models hold solids and pieces, with shapes of their own if they have some, that do not move by themselves: refused are `model.empty`, `model.moves`, `model.pane`, `model.points`, `model.seen`, `model.copies`, `model.build`, and for the table `copies.variant`, `copies.scale`, `copies.lean`, `copies.of_the_model`. `table apart` writes copies out as pieces that take their place at a moment; then every motion and the simulation work on them. Copies themselves cannot be simulated (`simulate.copies`), and the kept light (`bake`) leaves them out: they are lit anew in each frame.
@@ -347,7 +348,7 @@ As they are on main.
 ```text files
 first-frame: crates/rendom-render/** crates/rendom-cli/Cargo.toml crates/rendom-cli/src/still.rs crates/rendom-cli/tests/still.rs
 motion: crates/rendom-motion/** tests/fixtures/motion/**
-geometry: crates/rendom-geometry/**
+geometry: crates/rendom-geometry/** crates/rendom-mesh/**
 look: crates/rendom-look/**
 film: crates/rendom-scene/** tests/fixtures/tower/**
 operations: crates/rendom-cli/src/commands/** crates/rendom-cli/tests/commands/** crates/rendom-cli/tests/commands.rs
@@ -358,14 +359,13 @@ guide: crates/rendom-cli/src/main.rs crates/rendom-cli/src/table.rs crates/rendo
 kit: crates/rendom-kit/**
 parts: crates/rendom-parts/**
 letters: crates/rendom-letters/**
-mesh: crates/rendom-mesh/**
 ```
 
 | Worker | Test command | Start from |
 |---|---|---|
 | first frame | `cargo test -p rendom-render -p rendom-cli` | fixture, `Runner`, `arrival.slang` |
 | motion | `cargo test -p rendom-motion --features gpu` | `operator.rs`, `evaluate.rs` |
-| geometry | `cargo test -p rendom-geometry` | `piece.slang`, `hit.slang`, `pieces_at` as mover |
+| geometry | `cargo test -p rendom-geometry -p rendom-mesh` | `piece.slang`, `hit.slang`, `pieces_at` as mover |
 | look | `cargo test -p rendom-look` | `Hit`, `Surface`, `looks`, fixture |
 | film | `cargo test -p rendom-scene` | `scene.rs`, `state.rs`, the tables in `tests/fixtures/tower/` |
 | operations | `cargo test -p rendom-cli --test commands` | `Envelope`, `FrameInputs`, `rendom-jobs` |
@@ -376,7 +376,6 @@ mesh: crates/rendom-mesh/**
 | kit | `cargo test -p rendom-kit` | `film.slang`, the field in `tests/fixtures/tower/shaders/`, own film with a distance file |
 | parts | `cargo test -p rendom-parts` | `docs/AGENT_WORKFLOW.md` section 3, `rendom-layout`, the tables of the tower; its one key for the ring lies in `rendom-layout` |
 | letters | `cargo test -p rendom-letters` | `film.slang`, `Table` |
-| mesh | `cargo test -p rendom-mesh` | `crates/rendom-mesh/src/lib.rs`, the small files its tests write |
 
 - The **fixture** `tests/fixtures/first/` is shared and read only: `scene.json`, `time.json`, `field.slang`, `grey_stone.slang`. A plane, a ball as field, a resting and a flying box, a wall of four pieces, a cut.
 - `Scene`, `state_at` and the operator types are contracts, too. Their owner may add to them, but tells Lovelace before changing what is there.

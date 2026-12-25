@@ -118,6 +118,9 @@ pub struct Shapes<'a> {
     pub letters: Option<Letters<'a>>,
     /// Each piece of the object has this named shape. Then `of`, `list` and `letters` are empty.
     pub form: Option<Form<'a>>,
+    /// Each piece of the object is this mesh, which fills its box. Then all others are empty. Pieces with the same
+    /// mesh, by address, share it on the card. In a model it has to be the only body.
+    pub mesh: Option<&'a rendom_mesh::Mesh>,
 }
 
 /// A named shape with its values. It fills the box of the piece; what sticks out is cut off.
@@ -268,6 +271,16 @@ impl World<'_> {
                     "geometry.model",
                     format!("model {i} has no bodies, or one without size"),
                     "Give each model at least one body, and each body a full size.",
+                );
+            }
+        }
+        for (i, model) in self.models.iter().enumerate() {
+            let bodies: usize = model.pieces.iter().map(|p| p.rest.len()).sum();
+            if bodies != 1 && model.pieces.iter().any(|p| p.shapes.mesh.is_some()) {
+                return refused(
+                    "geometry.model",
+                    format!("model {i} holds a mesh beside other bodies"),
+                    "Give the mesh a model of its own.",
                 );
             }
         }

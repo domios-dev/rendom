@@ -81,6 +81,11 @@ impl Shaders {
         Ok(source.with_file(name, format!("#include \"{path}\"\n")))
     }
 
+    /// Where a file would lie that the scene names.
+    pub fn film_path(&self, file: &str) -> PathBuf {
+        self.folder.join(file)
+    }
+
     /// Where a file lies that the scene names.
     pub fn film_file(&self, file: &str) -> Result<PathBuf, Error> {
         let path = self.folder.join(file);

@@ -830,3 +830,27 @@ fn a_named_shape_counts_by_its_values() {
     assert!(frames.iter().all(|frame| (5..=12).contains(frame)), "{frames:?}");
     assert!((6..12).all(|frame| frames.contains(&frame)), "{frames:?}");
 }
+
+/// A mesh counts by what its file holds, alone and in a model, and not by the name of the file.
+#[test]
+fn a_mesh_counts_by_what_its_file_holds() {
+    let mut own = film();
+    let mesh = json!({"kind": "mesh", "file": "stone.glb", "digest": Digest::of(b"stone")});
+    let thing = |name: &str| json!({"name": name, "class": "free", "size": [1, 1, 2], "at": [0, 0, 1], "look": "paint", "build": mesh});
+    let copies = json!({"kind": "copies", "of": ["lump"], "table": {"id": {"u32": [1]}, "rest_place": {"vec3": [[0, 0, 0]]}}});
+    let mut set = thing("lumps");
+    set["build"] = copies;
+    own.scene["models"]["lump"] = json!([thing("lump_body")]);
+    own.scene["objects"].as_array_mut().unwrap().extend([thing("pebble"), set]);
+    let at = own.scene["objects"].as_array().unwrap().len() - 2;
+    let before = plain(&own.scene, &own.time);
+    for place in [format!("/objects/{at}/build"), "/models/lump/0/build".to_owned()] {
+        let after = |key: &str, value: Value| {
+            let mut scene = own.scene.clone();
+            scene.pointer_mut(&place).unwrap()[key] = value;
+            outdated(&before, &plain(&scene, &own.time)).len()
+        };
+        assert_eq!(after("file", json!("meshes/other.glb")), 0, "{place}");
+        assert_eq!(after("digest", json!(Digest::of(b"other"))), before.len(), "{place}");
+    }
+}

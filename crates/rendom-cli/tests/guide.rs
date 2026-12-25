@@ -1203,6 +1203,11 @@ fn seed_voice_and_history(film: &Path, name: &str) {
             "size": [12, 2, 4], "at": [0, 60, 2], "look": look, "build": {"kind": "copies", "of": ["tower"], "table": table}}));
         std::fs::write(&file, scene.to_string()).unwrap();
     }
+    if name.starts_with("scene mesh") {
+        std::fs::create_dir(film.join("meshes")).unwrap();
+        let stone = include_bytes!("../../../tests/fixtures/mesh/stone.glb");
+        std::fs::write(film.join("meshes/stone.glb"), stone).unwrap();
+    }
     if name.starts_with("scene ") {
         run("rendom scene set still_box.yaw 24 --by ben");
     }

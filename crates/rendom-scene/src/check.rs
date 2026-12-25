@@ -167,12 +167,17 @@ fn no_model(scene: &Scene, model: &Name, object: &Object) -> Option<Error> {
     let still = "remove its operators; a copy moves as a whole, by the operators of the copies";
     let look = scene.looks.get(&object.look);
     match &object.build {
-        Build::Solid { operators, .. } | Build::Pieces { operators, .. }
+        Build::Mesh { .. } if scene.models[model].len() > 1 => says(
+            "model.mesh",
+            "is a mesh beside other things",
+            "give the mesh a model of its own, and set copies of both",
+        ),
+        Build::Solid { operators, .. } | Build::Pieces { operators, .. } | Build::Mesh { operators, .. }
             if !operators.nodes.is_empty() =>
         {
             says("model.moves", "has a motion of its own", still)
         }
-        Build::Solid { .. } | Build::Pieces { .. }
+        Build::Solid { .. } | Build::Pieces { .. } | Build::Mesh { .. }
             if look.is_some_and(|look| look.kind.as_str() == "material.pane") =>
         {
             says(
@@ -181,14 +186,14 @@ fn no_model(scene: &Scene, model: &Name, object: &Object) -> Option<Error> {
                 "take the panes out of the model and write them as pieces beside the copies",
             )
         }
-        Build::Solid { .. } | Build::Pieces { .. } if !object.seen.is_both() || !object.casts => {
+        Build::Solid { .. } | Build::Pieces { .. } | Build::Mesh { .. } if !object.seen.is_both() || !object.casts => {
             says(
                 "model.seen",
                 "has \"seen\" or \"casts\" of its own",
                 "write them at the object that holds the copies; they count for whole copies",
             )
         }
-        Build::Solid { .. } | Build::Pieces { .. } => None,
+        Build::Solid { .. } | Build::Pieces { .. } | Build::Mesh { .. } => None,
         Build::Copies { .. } => says(
             "model.copies",
             "holds copies itself",
@@ -546,12 +551,43 @@ pub(crate) fn check_located(
                 ));
             }
         }
+        if let Build::Mesh { file, .. } = &object.build {
+            let kind = file.rsplit('.').next().unwrap_or_default().to_lowercase();
+            let fault = path_fault(file).map(str::to_owned).or_else(|| {
+                let known = ["glb", "gltf"].contains(&kind.as_str());
+                (!known).then(|| "is neither .glb nor .gltf".to_owned())
+            });
+            if let Some(fault) = fault {
+                errors.push(locate(
+                    refused(
+                        "mesh.file",
+                        format!("the mesh of \"{}\", \"{file}\", {fault}", object.name),
+                        "name a .glb or .gltf file inside the film folder; rendom scene mesh add does it for you",
+                    ),
+                    &format!("{obj_path}/build/file"),
+                    obj_path,
+                ));
+            }
+        }
+        let look = scene.looks.get(&object.look).map(|look| look.kind.as_str());
+        if matches!(object.build, Build::Mesh { .. }) && look == Some("material.pane") {
+            errors.push(locate(
+                refused(
+                    "mesh.glass",
+                    format!("\"{}\" is a mesh, and a mesh cannot be a pane yet", object.name),
+                    "give it another look, and put a solid with the pane where the glass is",
+                ),
+                &format!("{obj_path}/look"),
+                obj_path,
+            ));
+        }
         // Tables are looked at as they are written: `at` and `yaw` change nothing that is judged,
         // and a copy of a large one would cost its memory again.
         let solid;
         let (table, graph, wrong) = match &object.build {
             Build::Solid { operators, .. }
             | Build::Letters { operators, .. }
+            | Build::Mesh { operators, .. }
             | Build::Field {
                 shape: Some(_),
                 operators,
@@ -881,6 +917,7 @@ pub(crate) fn check_time(scene: &Scene, time: &FilmTime) -> Vec<Error> {
         let ops = match &object.build {
             Build::Solid { operators, .. }
             | Build::Letters { operators, .. }
+            | Build::Mesh { operators, .. }
             | Build::Pieces { operators, .. }
             | Build::Copies { operators, .. }
             | Build::Points { operators, .. } => &operators.nodes,

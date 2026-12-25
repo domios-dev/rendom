@@ -102,6 +102,7 @@ impl Set {
                 list: &self.list,
                 letters: None,
                 form: None,
+                mesh: None,
             },
         }
     }

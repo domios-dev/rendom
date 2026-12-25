@@ -13,6 +13,7 @@ use rendom_geometry::{
 use rendom_gpu::{Buffer, Kernel};
 use rendom_graph::{BufferId, Finished, Graph as Passes};
 use rendom_letters::DistanceLayer;
+use rendom_mesh::{Bytes, Mesh};
 use rendom_motion::Motion;
 use rendom_output::read_exr_from_reader;
 use rendom_scene::{Build, FrameState, LayerFile, Object, Scene};
@@ -63,6 +64,32 @@ fn read_layer(shaders: &Shaders, object: &Object, layer: &LayerFile) -> Result<D
     let read = DistanceLayer::load(&path, Some(layer.digest))?;
     read.check_size(object.name.as_str(), object.size)?;
     Ok(read)
+}
+
+/// Each different mesh of the film once, by its digest.
+fn read_meshes(shaders: &Shaders, scene: &Scene) -> Result<BTreeMap<Digest, Mesh>, Error> {
+    let mut all = BTreeMap::new();
+    for object in scene.objects.iter().chain(scene.model_objects()) {
+        let Build::Mesh { file, digest, .. } = &object.build else {
+            continue;
+        };
+        if all.contains_key(digest) {
+            continue;
+        }
+        let mut bytes = Bytes::read(&shaders.film_path(file))?;
+        bytes.name = file.clone();
+        let found = rendom_mesh::digest(&bytes);
+        if found != *digest {
+            return Err(Error::new(
+                Failure::Refused,
+                "mesh.digest",
+                format!("the mesh \"{file}\" of \"{}\" has the digest {found}, the scene names {digest}", object.name),
+                format!("if the new file is right, take it: rendom scene set {}.build.digest {found}", object.name),
+            ));
+        }
+        all.insert(*digest, Mesh::of(&bytes)?);
+    }
+    Ok(all)
 }
 
 /// A grid of numbers for a named shape, and what of it the shape sees.
@@ -168,6 +195,11 @@ impl Geometry {
                 bevel,
             })
         };
+        let meshes = read_meshes(shaders, scene)?;
+        let mesh = |object: &Object| match &object.build {
+            Build::Mesh { digest, .. } => meshes.get(digest),
+            _ => None,
+        };
         // Only the kinds this film uses are compiled, in the order of their names.
         let mut kinds: BTreeMap<_, FormKind> = BTreeMap::new();
         let mut named = Vec::new();
@@ -211,7 +243,7 @@ impl Geometry {
                     stone,
                     seen: Seen::Both,
                     casts: true,
-                    shapes: Shapes { of, list, ..Shapes::default() },
+                    shapes: Shapes { of, list, mesh: mesh(object), ..Shapes::default() },
                     copies: None,
                 })
             });
@@ -277,6 +309,7 @@ impl Geometry {
                         list,
                         letters: words(object),
                         form,
+                        mesh: mesh(object),
                     }
                 }),
                 stone: look.map_or(Ok(None), |look| stone_of(look.kind.as_str(), &look.values))?,

@@ -412,6 +412,9 @@ fn thing<'a>(
             count += rest.len() as u64;
             let rest = Digest::of(bytemuck::cast_slice(&rest));
             bodies.extend(json(&inner.shapes()));
+            if let Build::Mesh { digest, .. } = &inner.build {
+                bodies.extend(json(&("mesh", digest)));
+            }
             models.extend(json(&(&inner.name, &inner.look, rest)));
         }
         bodies.extend(count.to_le_bytes());
@@ -444,6 +447,18 @@ fn thing<'a>(
             let rest = table.pieces(object.id())?;
             let rest = Digest::of(bytemuck::cast_slice(&rest));
             ("pieces", json(&rest), json(&("letters", digest, bevel)))
+        }
+        Build::Mesh {
+            // what the file holds counts, not its name
+            file: _,
+            digest,
+            extra: _,
+            operators: _,
+        } => {
+            let (table, _) = table.expect("a mesh is one piece");
+            let rest = table.pieces(object.id())?;
+            let rest = Digest::of(bytemuck::cast_slice(&rest));
+            ("pieces", json(&rest), json(&("mesh", digest)))
         }
         Build::Copies {
             of: _, // above, in this order

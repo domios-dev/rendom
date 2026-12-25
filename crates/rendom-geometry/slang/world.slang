@@ -13,6 +13,10 @@
 #ifndef FORMS
 #define FORMS 0
 #endif
+// MESHES 1: some pieces are meshes of triangles, see mesh.slang. They need no SHAPES.
+#ifndef MESHES
+#define MESHES 0
+#endif
 #include "carve.slang"
 #if LETTERS || FORMS
 #include "body.slang"
@@ -74,6 +78,20 @@ RaytracingAccelerationStructure unlit;   // pieces that light does not notice
 #if COPY_BITS
 StructuredBuffer<uint> body_objects;     // for each body of a model the number of its stone
 #endif
+#if MESHES
+#include "mesh.slang"
+StructuredBuffer<uint3> mesh_triangles;
+StructuredBuffer<float3> mesh_corners;   // in the box from -1 to 1
+StructuredBuffer<uint> mesh_normals;     // folded onto an octahedron, two times 16 bits
+StructuredBuffer<uint> mesh_colours;     // roots of red, green and blue, 10 bits each
+static const uint NO_COLOURS = 0xffffffffu;
+// Boxes and shapes have the four bits of `seen_by` in the mask of the hardware, meshes the four above them. So whoever
+// asks for one kind passes by the other without a word.
+static const uint TO_MESH = 4;
+#define SEEN_BY (seen_by | seen_by << TO_MESH)
+#else
+#define SEEN_BY seen_by
+#endif
 StructuredBuffer<PieceNow> now;
 StructuredBuffer<float> depths;      // of the relief of each object, 0: plain boxes
 StructuredBuffer<Stone> stones;
@@ -113,12 +131,21 @@ struct Found
 #if SHAPES
     bool leaves;         // the ray started in the body and comes out here
 #endif
+#if MESHES
+    uint triangle;       // of a mesh, and the shares of its second and third corner
+    float2 shares;
+#endif
 };
+#if MESHES
+#define NO_TRIANGLE , 0, float2(0.0)
+#else
+#define NO_TRIANGLE
+#endif
 #if SHAPES
-#define NOTHING_YET { ray.farthest, NO_PIECE, false, float3(0.0), false }
+#define NOTHING_YET { ray.farthest, NO_PIECE, false, float3(0.0), false NO_TRIANGLE }
 #define ONLY_BOXES RAY_FLAG_CULL_NON_OPAQUE
 #else
-#define NOTHING_YET { ray.farthest, NO_PIECE, false, float3(0.0) }
+#define NOTHING_YET { ray.farthest, NO_PIECE, false, float3(0.0) NO_TRIANGLE }
 #define ONLY_BOXES RAY_FLAG_NONE
 #endif
 
@@ -191,7 +218,12 @@ OwnRay ownRayInCopy(Ray ray, uint row, bool at_rest)
 // The row of what a ray met: a piece, or the body of a copy whose triangle it is.
 uint rowMet(uint instance, uint triangle)
 {
-    return copy_rest[instance].first == NO_COPY ? instance : rowInCopy(instance, triangle / 12);
+    if (copy_rest[instance].first == NO_COPY) return instance;
+#if MESHES
+    // a mesh is the only body of its model
+    if (mesh_of[copy_rest[instance].first] != 0) triangle = 0;
+#endif
+    return rowInCopy(instance, triangle / 12);
 }
 uint sideMet(uint triangle) { return triangle % 12 / 2; }
 uint objectMet(uint row, uint object) { return isInCopy(row) ? body_objects[storedRow(row) - params.first_body] : object; }
@@ -223,6 +255,83 @@ OwnRay ownRay(Ray ray, uint row, bool at_rest)
     own.way = rotateBack(n.turn, ray.way);
     return own;
 }
+
+#if MESHES
+float3 unfoldNormal(uint packed)
+{
+    float2 p = max(float2(int2(int(packed) << 16, int(packed)) >> 16) / 32767.0, -1.0);
+    float3 n = float3(p, 1.0 - abs(p.x) - abs(p.y));
+    float back = max(-n.z, 0.0);
+    n.xy -= select(n.xy >= 0.0, float2(back), float2(-back));
+    return normalize(n);
+}
+
+// What a ray sees of a triangle: the normal between those of its corners, turned towards the ray, for a mesh is seen from
+// both sides. `shift` leads from the flat triangle to the round surface it stands for, never into the body: whoever goes
+// on from there is not caught by the triangle it stands on, so no facet stays black at the border of light and shade.
+// The idea is Johannes Hanika's, "Hacking the Shadow Terminator", Ray Tracing Gems II.
+// All in the own space of the piece, in metres.
+void meshFace(OwnRay own, uint row, uint triangle, float2 shares, out float3 normal, out float3 shift)
+{
+    MeshRest m = meshOf(row);
+    uint3 corners = mesh_triangles[m.first_triangle + triangle] + m.first_corner;
+    float3 half_size = 0.5 * own.block.size, share = float3(1.0 - shares.x - shares.y, shares);
+    float3 places[3], normals[3], place = float3(0.0);
+    normal = float3(0.0);
+    for (uint i = 0; i < 3; i++)
+    {
+        places[i] = mesh_corners[corners[i]] * half_size;
+        // stretched, a slanted face turns; its normal turns the other way
+        normals[i] = normalize(unfoldNormal(mesh_normals[corners[i]]) * m.size / own.block.size);
+        place += share[i] * places[i];
+        normal += share[i] * normals[i];
+    }
+    float3 face = cross(places[1] - places[0], places[2] - places[0]);
+    if (dot(face, own.way) > 0.0) face = -face;
+    if (dot(normal, normal) < 1e-8) normal = face;
+    float side = dot(normal, face) < 0.0 ? -1.0 : 1.0;
+    normal = normalize(side * normal);
+    shift = float3(0.0);
+    for (uint k = 0; k < 3; k++)
+    {
+        float3 n = side * normals[k];
+        shift -= share[k] * min(dot(place - places[k], n), 0.0) * n;
+    }
+}
+
+// The colour that the corners of a mesh give this place. It multiplies that of the look, as the tone of a piece does.
+float3 meshColour(uint row, uint triangle, float2 shares)
+{
+    MeshRest m = meshOf(row);
+    if (m.first_colour == NO_COLOURS) return float3(1.0);
+    uint3 corners = mesh_triangles[m.first_triangle + triangle] + m.first_colour;
+    float3 share = float3(1.0 - shares.x - shares.y, shares), colour = float3(0.0);
+    for (uint i = 0; i < 3; i++)
+    {
+        uint c = mesh_colours[corners[i]];
+        float3 root = float3(uint3(c, c >> 10, c >> 20) & 1023) / 1023.0;
+        colour += share[i] * root * root;
+    }
+    return colour;
+}
+
+// A normal between corners may look away from a ray that grazes the triangle. Then it is turned as little as needed.
+float3 facingRay(float3 normal, float3 way)
+{
+    float away = dot(normal, way) + 0.01;
+    return away > 0.0 ? normalize(normal - away * way) : normal;
+}
+
+// Does a mesh stand in the way?
+bool anyMesh(RaytracingAccelerationStructure pieces, Ray ray)
+{
+    RayDesc desc = { ray.from, 0.0, ray.way, ray.farthest };
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+    q.TraceRayInline(pieces, RAY_FLAG_NONE, seen_by << TO_MESH, desc);
+    q.Proceed();
+    return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+}
+#endif
 
 struct Carving
 {
@@ -783,14 +892,31 @@ Found nearestPieces(Ray ray, bool any, inout Carving carving)
 #else
         RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
 #endif
-        if (at_rest) q.TraceRayInline(landed, ONLY_BOXES, seen_by, desc);
-        else if (last) q.TraceRayInline(unlit, ONLY_BOXES, seen_by, desc);
-        else q.TraceRayInline(flying, ONLY_BOXES, seen_by, desc);
+        if (at_rest) q.TraceRayInline(landed, ONLY_BOXES, SEEN_BY, desc);
+        else if (last) q.TraceRayInline(unlit, ONLY_BOXES, SEEN_BY, desc);
+        else q.TraceRayInline(flying, ONLY_BOXES, SEEN_BY, desc);
         q.Proceed();
         bool done = q.CommittedStatus() != COMMITTED_TRIANGLE_HIT;
         if (!done)
         {
             uint row = rowMet(q.CommittedInstanceID(), q.CommittedPrimitiveIndex());
+#if MESHES
+            if (isMesh(row))
+            {
+                best.t = q.CommittedRayT();
+                best.row = row;
+                best.at_rest = at_rest;
+#if SHAPES
+                best.leaves = false;
+#endif
+                best.triangle = q.CommittedPrimitiveIndex();
+                best.shares = q.CommittedTriangleBarycentrics();
+                if (any) return best;
+                done = true;
+            }
+            else
+            {
+#endif
             uint object = objectMet(row, q.CommittedInstanceContributionToHitGroupIndex());
             float depth = depths[object], way_there = ray.travelled + q.CommittedRayT();
             bool plain = carvedShare(depth, params.pixel * way_there) <= 0.0;
@@ -840,6 +966,9 @@ Found nearestPieces(Ray ray, bool any, inout Carving carving)
                 done = start >= best.t;
                 if (!done && ++event == 48) { carving.ran_out = true; done = true; }
             }
+#if MESHES
+            }
+#endif
         }
         if (!done) continue;
         if (!last && !at_rest && params.has_landed != 0) at_rest = true;

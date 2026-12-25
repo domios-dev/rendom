@@ -63,6 +63,29 @@ pub struct Commands {
     images: Vec<vk::ImageMemoryBarrier2<'static>>,
 }
 
+/// The answers to [`Commands::packed_sizes`], once the list has been worked through.
+pub(crate) struct PackedSizes {
+    core: Arc<Core>,
+    pool: vk::QueryPool,
+    count: u32,
+}
+
+impl PackedSizes {
+    pub fn read(&self) -> Result<Vec<u64>> {
+        let mut sizes = vec![0u64; self.count as usize];
+        let flags = vk::QueryResultFlags::TYPE_64;
+        unsafe { self.core.dev.get_query_pool_results(self.pool, 0, &mut sizes, flags) }
+            .map_err(|r| self.core.error("say how large ray structures are", r))?;
+        Ok(sizes)
+    }
+}
+
+impl Drop for PackedSizes {
+    fn drop(&mut self) {
+        unsafe { self.core.dev.destroy_query_pool(self.pool, None) };
+    }
+}
+
 /// Work that was handed to the card.
 pub struct Submission {
     value: u64,
@@ -612,7 +635,7 @@ impl Commands {
         let wrong = |m: String, next: &str| Err(Error::new("gpu.accel_build", m, next));
         let build = S::ACCELERATION_STRUCTURE_BUILD_KHR;
         let (input, count) = match (&a.0.kind, instances) {
-            (Kind::Mesh(m), None) => {
+            (Kind::Mesh(m) | Kind::Packing(m), None) => {
                 self.hold(&m.corners, false)?;
                 self.hold(&m.indices, false)?;
                 self.touch_buffer(&m.corners, build, A::SHADER_READ, false);
@@ -643,7 +666,13 @@ impl Commands {
                 }
                 (b.address(), n)
             }
-            (Kind::Mesh(_), Some(_)) => {
+            (Kind::Packed, _) => {
+                return wrong(
+                    format!("'{}' is packed, and what it was made of is gone", a.name()),
+                    "Use it as it is; another mesh is another structure.",
+                );
+            }
+            (Kind::Mesh(_) | Kind::Packing(_), Some(_)) => {
                 return wrong(
                     format!("'{}' is a mesh, but instances were given", a.name()),
                     "Build it without instances.",
@@ -675,7 +704,8 @@ impl Commands {
                 (part, range.primitive_count(count))
             })
             .unzip();
-        let scratch = a.0.scratch.addr.next_multiple_of(self.core.scratch_align);
+        let scratch = a.0.scratch.as_ref().expect("only a packed one has none").addr;
+        let scratch = scratch.next_multiple_of(self.core.scratch_align);
         let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
             .ty(a.0.kind.ty())
             .flags(a.0.kind.flags())
@@ -693,6 +723,47 @@ impl Commands {
             )
         };
         Ok(())
+    }
+
+    /// Asks how large structures are without gaps, after they were built in this list.
+    pub(crate) fn packed_sizes(&mut self, of: &[Accel]) -> Result<PackedSizes> {
+        for accel in of {
+            self.touch(
+                &accel.0.touched,
+                S::ACCELERATION_STRUCTURE_BUILD_KHR,
+                A::ACCELERATION_STRUCTURE_READ_KHR,
+                false,
+            );
+        }
+        self.flush();
+        let kind = vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR;
+        let core = self.core.clone();
+        let count = of.len() as u32;
+        let handles: Vec<_> = of.iter().map(|accel| accel.0.handle).collect();
+        unsafe {
+            let info = vk::QueryPoolCreateInfo::default().query_type(kind).query_count(count);
+            let pool = core
+                .dev
+                .create_query_pool(&info, None)
+                .map_err(|r| core.error("prepare a question about ray structures", r))?;
+            core.dev.reset_query_pool(pool, 0, count);
+            core.accel.cmd_write_acceleration_structures_properties(self.cb, &handles, kind, pool, 0);
+            Ok(PackedSizes { core, pool, count })
+        }
+    }
+
+    /// Writes a structure into a smaller one without its gaps.
+    pub(crate) fn pack(&mut self, from: &Accel, to: &Accel) {
+        let build = S::ACCELERATION_STRUCTURE_BUILD_KHR;
+        self.touch(&from.0.touched, build, A::ACCELERATION_STRUCTURE_READ_KHR, false);
+        self.touch(&to.0.touched, build, A::ACCELERATION_STRUCTURE_WRITE_KHR, true);
+        self.keep.extend([Held::Accel(from.0.clone()), Held::Accel(to.0.clone())]);
+        self.flush();
+        let info = vk::CopyAccelerationStructureInfoKHR::default()
+            .src(from.0.handle)
+            .dst(to.0.handle)
+            .mode(vk::CopyAccelerationStructureModeKHR::COMPACT);
+        unsafe { self.core.accel.cmd_copy_acceleration_structure(self.cb, &info) };
     }
 
     fn descriptor_set(&mut self, layout: vk::DescriptorSetLayout) -> Result<vk::DescriptorSet> {
