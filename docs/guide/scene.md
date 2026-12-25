@@ -60,6 +60,6 @@ Five `build.kind` values:
 - Large tables can live outside `scene.json`: `"table": {"file": "tables/wall.json", "digest": "<sha256>"}`.
   The external file uses `"schema": "rendom.table/1"` with `maker` (`script`, `parameters`, `digest`) and `columns`.
 
-This is the plain form. The written form, with relations, parts and repeats, works in the same commands: `rendom guide parts`.
+This is the plain form. Relations, parts and repeats: `rendom guide parts`.
 
 Next: `rendom guide sizes`, `rendom guide places`, `rendom guide motions`.

@@ -272,6 +272,19 @@ fn the_tower_and_the_snow_of_the_film_come_from_one_command_each() {
     film.refused("table make keep --builtin wall --fall 1 --scene scene.json --by anna", "cli.usage");
 }
 
+/// Every command inside the lines of the page on parts, one after the other, on the scene of this page.
+#[test]
+fn the_commands_of_the_page_on_parts_run_on_its_own_scene() {
+    let page = include_str!("../../../docs/guide/parts.md").replace("\r\n", "\n");
+    let scene = page.split("```json scene\n").nth(1).unwrap().split("```").next().unwrap();
+    let film = Film::new(scene);
+    let whole = |command: &&str| command.starts_with("rendom ") && (command.contains("--by") || command.contains("--scene"));
+    let commands: Vec<&str> = page.split('`').filter(whole).collect();
+    assert!(commands.len() >= 5, "{commands:?}");
+    commands.iter().for_each(|command| drop(film.ok(command)));
+    assert_eq!(film.ok("scene check")["failed"], 0);
+}
+
 #[test]
 fn a_pile_grows_upwards_and_can_be_opened() {
     let film = Film::new(TOWER);

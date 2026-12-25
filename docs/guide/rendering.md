@@ -1,6 +1,6 @@
 # Rendering, Resuming, and Exporting a Film
 
-Preview and final renders use the **same `scene.json`**. Quality is chosen on the command line, never written inside the scene file.
+Draft and final use the **same `scene.json`**; the command says the quality.
 
 ## List available qualities
 
@@ -12,10 +12,9 @@ rendom guide list qualities --json
 {"ok": true, "command": "guide list", "data": {"kind": "qualities", "items": [{"name": "draft"}]}}
 ```
 
-Run `rendom guide list qualities` (or `rendom guide list qualities draft`) for exact dimensions and samples:
-- `draft` (default for `frame`): half size (`540x960`), `32` samples, fast 8-bit PNG — for fast checks and moving drafts.
-- `final`: full size (`1080x1920`), `32` samples, 16-bit PNG — for full film sequences.
-- `look`: full size (`1080x1920`), `64` samples, 16-bit PNG — for high-sample hero stills.
+- `draft` (default for `frame`): half size (`540x960`), `32` samples, 8-bit PNG, for checks and moving drafts.
+- `final`: full size (`1080x1920`), `32` samples, 16-bit PNG, for the film.
+- `look`: full size, `64` samples, 16-bit PNG, for single stills.
 
 ## From scene to video clip
 
@@ -30,7 +29,7 @@ Run `rendom guide list qualities` (or `rendom guide list qualities draft`) for e
 
 ## Several scenes with one time file
 
-Pass `--time path/to/clock.json` (or a plain `time.json`) to `rendom frame`, `rendom render draft`, `rendom film check`, and `rendom export clip` so multiple scene files share one timeline and strike table. Give each scene its own `--out` directory (each scene also gets its own default job queue under `<out>/.jobs/<scene>_<hash>`).
+`--time path/to/clock.json` gives several scenes one timeline, in `rendom frame`, `render`, `film check` and `export clip`.
 
 ## Quality rules and checks
 

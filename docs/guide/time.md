@@ -21,7 +21,7 @@ All three below resolve to frame `26` with the `time.json` above (`box.hit = 48,
 - Seconds: `1.07` (rounded to nearest tick, then mapped to frame).
 - Strike expression: `box.hit+0.08` or `box.hit-0.25` (strike tick plus/minus seconds).
 
-Check `rendom frame` help for `--at` and `--time`:
+In the help:
 
 ```sh
 rendom help frame --json
