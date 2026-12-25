@@ -1,0 +1,1344 @@
+//! `rendom scene ...`: a scene is read and changed by commands, by one or by several at once.
+
+mod change;
+mod hook;
+mod read;
+mod together;
+
+pub use change::{logged, made_already, refused, told_already};
+pub use read::short;
+
+use crate::commands::probe::{SCENE, TIME};
+use crate::commands::words::Words;
+use crate::table::{Action, Arg, Command, ErrorDoc, Example};
+use rendom_core::{Envelope, Error, Failure};
+use serde_json::Value;
+
+pub const BY: Arg = Arg {
+    name: "--by",
+    value: "NAME",
+    required: true,
+    unit: "your own short name, the same each time",
+    default: "none (required)",
+    about: "Who makes this change. Others see it in the log and in conflicts.",
+};
+
+pub const BASE_REV: Arg = Arg {
+    name: "--base-rev",
+    value: "N",
+    required: false,
+    unit: "revision",
+    default: "the present one",
+    about: "The revision you have read. What others changed since stays; the same field is a conflict.",
+};
+
+pub const EXPECT_REV: Arg = Arg {
+    name: "--expect-rev",
+    value: "N",
+    required: false,
+    unit: "revision",
+    default: "any",
+    about: "Refuse if anything at all has changed since this revision.",
+};
+
+pub const DRY_RUN: Arg = Arg {
+    name: "--dry-run",
+    value: "",
+    required: false,
+    unit: "switch",
+    default: "off",
+    about: "Say what would happen, and write nothing.",
+};
+
+const AGAIN: Arg = Arg {
+    name: "--again",
+    value: "",
+    required: false,
+    unit: "switch",
+    default: "off",
+    about: "Do it once more. Without it the same command given twice does nothing the second time.",
+};
+
+const CLI: ErrorDoc = ErrorDoc {
+    code: "cli.usage",
+    failure: Failure::Usage,
+    when: "A word is missing, unknown or given twice.",
+};
+
+const NO_NAME: ErrorDoc = ErrorDoc {
+    code: "cli.no_name",
+    failure: Failure::Usage,
+    when: "--by is missing: every change carries a name.",
+};
+
+const BROKEN: ErrorDoc = ErrorDoc {
+    code: "cli.broken_json",
+    failure: Failure::Usage,
+    when: "A value begins as JSON and is not complete: the shell has cut it. The answer names the way without quoting.",
+};
+
+const NO_FILE: ErrorDoc = ErrorDoc {
+    code: "scene.not_found",
+    failure: Failure::NotFound,
+    when: "There is no such scene file.",
+};
+
+const NO_SCENE: ErrorDoc = ErrorDoc {
+    code: "scene.missing",
+    failure: Failure::NotFound,
+    when: "There is no such scene file.",
+};
+
+const BAD_JSON: ErrorDoc = ErrorDoc {
+    code: "scene.invalid_json",
+    failure: Failure::Refused,
+    when: "The text is no JSON; the answer names the line, or the undo that brings the last good revision back.",
+};
+
+const EXISTS: ErrorDoc = ErrorDoc {
+    code: "scene.exists",
+    failure: Failure::Conflict,
+    when: "There is another scene at this place already.",
+};
+
+const CONFLICT: ErrorDoc = ErrorDoc {
+    code: "scene.conflict",
+    failure: Failure::Conflict,
+    when: "Somebody has changed the same field since your --base-rev; the answer has the field, both values and the name.",
+};
+
+const REV_CONFLICT: ErrorDoc = ErrorDoc {
+    code: "scene.rev_conflict",
+    failure: Failure::Conflict,
+    when: "The scene is not at the revision of --expect-rev any more.",
+};
+
+const HELD: ErrorDoc = ErrorDoc {
+    code: "scene.held",
+    failure: Failure::Refused,
+    when: "Somebody else holds what this would change or move.",
+};
+
+const LOCKED: ErrorDoc = ErrorDoc {
+    code: "scene.locked",
+    failure: Failure::Refused,
+    when: "It is locked for everybody; the answer has the reason.",
+};
+
+const UNKNOWN_NAME: ErrorDoc = ErrorDoc {
+    code: "scene.unknown_name",
+    failure: Failure::NotFound,
+    when: "Nothing has this name; the answer gives the nearest names.",
+};
+
+const UNKNOWN_KEY: ErrorDoc = ErrorDoc {
+    code: "scene.unknown_key",
+    failure: Failure::Refused,
+    when: "A key that does not exist; the answer lists those that do.",
+};
+
+const UNKNOWN_STRIKE: ErrorDoc = ErrorDoc {
+    code: "clock.unknown_strike",
+    failure: Failure::NotFound,
+    when: "The time file has no strike of this name.",
+};
+
+const PLACE_TWICE: ErrorDoc = ErrorDoc {
+    code: "place.twice",
+    failure: Failure::Refused,
+    when: "Two keys fix one direction; take one away by setting it to null in the same call.",
+};
+
+const PLACE_HELD: ErrorDoc = ErrorDoc {
+    code: "place.held",
+    failure: Failure::Refused,
+    when: "A relation without a number holds the place; the answer names the key.",
+};
+
+const OUTSIDE_CLASS: ErrorDoc = ErrorDoc {
+    code: "size.outside_class",
+    failure: Failure::Refused,
+    when: "The real size does not fit the class.",
+};
+
+const FLOATING: ErrorDoc = ErrorDoc {
+    code: "place.floating",
+    failure: Failure::Refused,
+    when: "A thing stands on nothing.",
+};
+
+const OVERLAP: ErrorDoc = ErrorDoc {
+    code: "place.overlap",
+    failure: Failure::Refused,
+    when: "Two things go into each other.",
+};
+
+const MEMBER: ErrorDoc = ErrorDoc {
+    code: "part.member",
+    failure: Failure::Refused,
+    when: "One copy or member cannot be changed alone; the answer names the three ways.",
+};
+
+const DUPLICATE: ErrorDoc = ErrorDoc {
+    code: "scene.duplicate_name",
+    failure: Failure::Conflict,
+    when: "The name is taken.",
+};
+
+const IN_USE: ErrorDoc = ErrorDoc {
+    code: "scene.in_use",
+    failure: Failure::Refused,
+    when: "Others stand on it or refer to it; the answer names them.",
+};
+
+const SHADER: ErrorDoc = ErrorDoc {
+    code: "scene.shader_uses_name",
+    failure: Failure::Refused,
+    when: "Shader files use the old name; the answer lists them.",
+};
+
+const REPEAT: ErrorDoc = ErrorDoc {
+    code: "repeat.invalid",
+    failure: Failure::Refused,
+    when: "The row or ring is not complete.",
+};
+
+const NOTHING: ErrorDoc = ErrorDoc {
+    code: "split.nothing",
+    failure: Failure::Refused,
+    when: "It has no part and no repeat.",
+};
+
+const NO_SEED: ErrorDoc = ErrorDoc {
+    code: "split.no_seed",
+    failure: Failure::Refused,
+    when: "The stones take their pattern from the name, and the picture would change.",
+};
+
+const SYNTAX: ErrorDoc = ErrorDoc {
+    code: "scene.apply_syntax",
+    failure: Failure::Usage,
+    when: "A line cannot be read; the answer names it.",
+};
+
+const NO_REVISION: ErrorDoc = ErrorDoc {
+    code: "scene.no_revision",
+    failure: Failure::NotFound,
+    when: "There is no such revision; the answer gives the last ones.",
+};
+
+const OTHERS: ErrorDoc = ErrorDoc {
+    code: "scene.undo_others",
+    failure: Failure::Conflict,
+    when: "This would take back what others have done; the answer names them and the command that does it.",
+};
+
+const STALE: ErrorDoc = ErrorDoc {
+    code: "table.stale",
+    failure: Failure::Refused,
+    when: "Stones are out of date; the answer names the command that makes them anew.",
+};
+
+pub const COMMANDS: &[Command] = &[
+    Command {
+        path: &["scene", "check"],
+        topic: "changing",
+        summary: "Find every fault of size, place, look and camera; draws nothing.",
+        usage: "rendom scene check [--scene FILE] [--time FILE]",
+        args: &[
+            SCENE,
+            TIME,
+        ],
+        example: Example {
+            command: "rendom scene check",
+            needs_gpu: false,
+            expect: "data.failed = 0 and data.warnings; or one error for each fault, with file, line and next step.",
+        },
+        errors: &[
+            NO_SCENE,
+            OUTSIDE_CLASS,
+            FLOATING,
+            OVERLAP,
+            PLACE_TWICE,
+            UNKNOWN_KEY,
+            STALE,
+        ],
+        next: "Read the scene: rendom scene show.",
+        needs_gpu: false,
+        run: Action::Json(|rest| run("check", rest, read::check)),
+    },
+    Command {
+        path: &["scene", "show"],
+        topic: "changing",
+        summary: "What is in the scene: where, how large, on what; with a name also its text.",
+        usage: "rendom scene show [NAME] [--at T] [--full] [--scene FILE] [--time FILE]",
+        args: &[
+            Arg {
+                name: "[name]",
+                value: "",
+                required: false,
+                unit: "object, group, part, look, shot, or a copy (tower/3)",
+                default: "the whole scene",
+                about: "One thing, with the text you can change.",
+            },
+            Arg {
+                name: "--at",
+                value: "T",
+                required: false,
+                unit: "frame (20f), seconds (1.5), or strike",
+                default: "start of the first shot",
+                about: "The moment for the places on the screen.",
+            },
+            Arg {
+                name: "--full",
+                value: "",
+                required: false,
+                unit: "switch",
+                default: "off",
+                about: "Every member of parts and repeats on a line of its own.",
+            },
+            SCENE,
+            TIME,
+        ],
+        example: Example {
+            command: "rendom scene show still_box",
+            needs_gpu: false,
+            expect: "data.objects with at, size, real, on, screen; for one name also data.written.",
+        },
+        errors: &[
+            UNKNOWN_NAME,
+            NO_SCENE,
+            UNKNOWN_STRIKE,
+        ],
+        next: "Change what you see: rendom scene set NAME.KEY VALUE.",
+        needs_gpu: false,
+        run: Action::Json(|rest| run("show", rest, read::show)),
+    },
+    Command {
+        path: &["scene", "find"],
+        topic: "changing",
+        summary: "Names of things by class, group, look, neighbourhood, or whether the camera sees them.",
+        usage: "rendom scene find [--class CLASS] [--group NAME] [--look NAME] [--near NAME --within METRES] [--in-frame --at T] [--scene FILE] [--time FILE]",
+        args: &[
+            Arg {
+                name: "--class",
+                value: "CLASS",
+                required: false,
+                unit: "size class",
+                default: "any",
+                about: "Only things of this class.",
+            },
+            Arg {
+                name: "--group",
+                value: "NAME",
+                required: false,
+                unit: "name",
+                default: "any",
+                about: "Only members of this group.",
+            },
+            Arg {
+                name: "--look",
+                value: "NAME",
+                required: false,
+                unit: "name under looks",
+                default: "any",
+                about: "Only things with this look.",
+            },
+            Arg {
+                name: "--near",
+                value: "NAME",
+                required: false,
+                unit: "name",
+                default: "anywhere",
+                about: "Only things close to this one; needs --within.",
+            },
+            Arg {
+                name: "--within",
+                value: "METRES",
+                required: false,
+                unit: "metres",
+                default: "none",
+                about: "How close, from surface to surface.",
+            },
+            Arg {
+                name: "--in-frame",
+                value: "",
+                required: false,
+                unit: "switch",
+                default: "off",
+                about: "Only things in the picture; needs --at.",
+            },
+            Arg {
+                name: "--at",
+                value: "T",
+                required: false,
+                unit: "frame (20f), seconds (1.5), or strike",
+                default: "none",
+                about: "The moment.",
+            },
+            SCENE,
+            TIME,
+        ],
+        example: Example {
+            command: "rendom scene find --class block",
+            needs_gpu: false,
+            expect: "data.names, and data.emptied_by if nothing is left.",
+        },
+        errors: &[
+            UNKNOWN_NAME,
+            NO_SCENE,
+            CLI,
+        ],
+        next: "Look at one of them: rendom scene show NAME.",
+        needs_gpu: false,
+        run: Action::Json(|rest| run("find", rest, read::find)),
+    },
+    Command {
+        path: &["scene", "new"],
+        topic: "changing",
+        summary: "Begin a scene: from a file or a text, or with a first ground, light and shot.",
+        usage: "rendom scene new [FILE|JSON] [--name NAME] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
+        args: &[
+            Arg {
+                name: "[file]",
+                value: "",
+                required: false,
+                unit: "path, or the scene itself as JSON",
+                default: "none",
+                about: "The text of the scene. If it is the scene file itself, it is taken over as it stands.",
+            },
+            Arg {
+                name: "--name",
+                value: "NAME",
+                required: false,
+                unit: "a-z, 0-9 and _",
+                default: "none",
+                about: "Instead of a text: a ground, a sun and one shot of 2 seconds.",
+            },
+            BY,
+            BASE_REV,
+            EXPECT_REV,
+            DRY_RUN,
+            SCENE,
+            TIME,
+        ],
+        example: Example {
+            command: "rendom scene new --name castle --scene castle.json --by anna",
+            needs_gpu: false,
+            expect: "data.rev = 1 and data.check.",
+        },
+        errors: &[
+            NO_NAME,
+            EXISTS,
+            UNKNOWN_KEY,
+            OUTSIDE_CLASS,
+            BAD_JSON,
+        ],
+        next: "Set the length of the film, then add things.",
+        needs_gpu: false,
+        run: Action::Json(|rest| run("new", rest, change::new)),
+    },
+    Command {
+        path: &["scene", "set"],
+        topic: "changing",
+        summary: "Change values; all pairs of one call are one revision. null takes a key away.",
+        usage: "rendom scene set NAME.KEY VALUE [NAME.KEY VALUE...] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
+        args: &[
+            Arg {
+                name: "<name.key>",
+                value: "",
+                required: true,
+                unit: "path: person.screen.x, main.with.roof, parts.tower.objects.wall.look, looks.stone.values.roughness",
+                default: "none (required)",
+                about: "What to change; a list is entered by name or number.",
+            },
+            Arg {
+                name: "<value>",
+                value: "",
+                required: true,
+                unit: "JSON, or a word",
+                default: "none (required)",
+                about: "The new value.",
+            },
+            BY,
+            BASE_REV,
+            EXPECT_REV,
+            DRY_RUN,
+            SCENE,
+            TIME,
+        ],
+        example: Example {
+            command: "rendom scene set still_box.look dark_floor still_box.yaw 30 --by anna --dry-run",
+            needs_gpu: false,
+            expect: "data.changed, data.moved with the reason, data.reached for copies of parts, data.check, and data.rev.",
+        },
+        errors: &[
+            BROKEN,
+            NO_NAME,
+            NO_FILE,
+            CONFLICT,
+            REV_CONFLICT,
+            HELD,
+            LOCKED,
+            UNKNOWN_NAME,
+            PLACE_TWICE,
+            OUTSIDE_CLASS,
+            FLOATING,
+            OVERLAP,
+            UNKNOWN_KEY,
+            MEMBER,
+        ],
+        next: "Ask whether all is in the picture: rendom probe.",
+        needs_gpu: false,
+        run: Action::Json(|rest| run("set", rest, change::set)),
+    },
+    Command {
+        path: &["scene", "add"],
+        topic: "changing",
+        summary: "Add an object, a group or a shot; the keys say which it is.",
+        usage: "rendom scene add (NAME KEY=VALUE... | JSON...) --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
+        args: &[
+            Arg {
+                name: "<what>",
+                value: "",
+                required: true,
+                unit: "a name and its keys, or things as JSON",
+                default: "none (required)",
+                about: "With members it is a group, with from and to a shot, else an object.",
+            },
+            BY,
+            BASE_REV,
+            EXPECT_REV,
+            DRY_RUN,
+            SCENE,
+            TIME,
+        ],
+        example: Example {
+            command: "rendom scene add crate class=block size=[1,1,1] on=floor right_of=still_box gap=1 look=grey_stone --by anna",
+            needs_gpu: false,
+            expect: "data.changed, data.moved with the reason, data.reached for copies of parts, data.check, and data.rev.",
+        },
+        errors: &[
+            BROKEN,
+            NO_NAME,
+            NO_FILE,
+            CONFLICT,
+            REV_CONFLICT,
+            HELD,
+            LOCKED,
+            UNKNOWN_NAME,
+            PLACE_TWICE,
+            OUTSIDE_CLASS,
+            FLOATING,
+            OVERLAP,
+            DUPLICATE,
+            UNKNOWN_KEY,
+        ],
+        next: "Look at it: rendom scene show NAME.",
+        needs_gpu: false,
+        run: Action::Json(|rest| run("add", rest, change::add)),
+    },
+    Command {
+        path: &["scene", "rm"],
+        topic: "changing",
+        summary: "Remove objects, groups or shots.",
+        usage: "rendom scene rm NAME [NAME...] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
+        args: &[
+            Arg {
+                name: "<name>",
+                value: "",
+                required: true,
+                unit: "one or more names",
+                default: "none (required)",
+                about: "What to remove.",
+            },
+            BY,
+            BASE_REV,
+            EXPECT_REV,
+            DRY_RUN,
+            SCENE,
+            TIME,
+        ],
+        example: Example {
+            command: "rendom scene rm ball --by anna --dry-run",
+            needs_gpu: false,
+            expect: "data.changed, data.moved with the reason, data.reached for copies of parts, data.check, and data.rev.",
+        },
+        errors: &[
+            NO_NAME,
+            NO_FILE,
+            CONFLICT,
+            REV_CONFLICT,
+            HELD,
+            LOCKED,
+            UNKNOWN_NAME,
+            IN_USE,
+            MEMBER,
+        ],
+        next: "The way back: rendom scene undo.",
+        needs_gpu: false,
+        run: Action::Json(|rest| run("rm", rest, change::rm)),
+    },
+    Command {
+        path: &["scene", "copy"],
+        topic: "changing",
+        summary: "A second one, placed in the words of the scene; of a group everything inside.",
+        usage: "rendom scene copy NAME NEW [--set] [KEY=VALUE...] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
+        args: &[
+            Arg {
+                name: "<name>",
+                value: "",
+                required: true,
+                unit: "name",
+                default: "none (required)",
+                about: "The thing.",
+            },
+            Arg {
+                name: "<new>",
+                value: "",
+                required: true,
+                unit: "new name",
+                default: "none (required)",
+                about: "The name of the copy.",
+            },
+            Arg {
+                name: "--set",
+                value: "",
+                required: false,
+                unit: "switch",
+                default: "off",
+                about: "May stand before the places, for reading.",
+            },
+            Arg {
+                name: "[key=value]",
+                value: "",
+                required: false,
+                unit: "right_of=main gap=3",
+                default: "the place of the first one",
+                about: "Where the copy stands.",
+            },
+            BY,
+            BASE_REV,
+            EXPECT_REV,
+            DRY_RUN,
+            SCENE,
+            TIME,
+        ],
+        example: Example {
+            command: "rendom scene copy still_box second_box --set at=[3,0.6,0.7] --by anna",
+            needs_gpu: false,
+            expect: "data.changed, data.moved with the reason, data.reached for copies of parts, data.check, and data.rev.",
+        },
+        errors: &[
+            BROKEN,
+            NO_NAME,
+            NO_FILE,
+            CONFLICT,
+            REV_CONFLICT,
+            HELD,
+            LOCKED,
+            UNKNOWN_NAME,
+            PLACE_TWICE,
+            OUTSIDE_CLASS,
+            FLOATING,
+            OVERLAP,
+            DUPLICATE,
+        ],
+        next: "Look at it: rendom scene show NEW.",
+        needs_gpu: false,
+        run: Action::Json(|rest| run("copy", rest, change::copy)),
+    },
+    Command {
+        path: &["scene", "move"],
+        topic: "changing",
+        summary: "Move by metres; relations stay, their gap or lift changes.",
+        usage: "rendom scene move NAME X Y Z [--again] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
+        args: &[
+            Arg {
+                name: "<name>",
+                value: "",
+                required: true,
+                unit: "name",
+                default: "none (required)",
+                about: "The thing.",
+            },
+            Arg {
+                name: "<x y z>",
+                value: "",
+                required: true,
+                unit: "metres to the right, to the back, up",
+                default: "none (required)",
+                about: "How far.",
+            },
+            AGAIN,
+            BY,
+            BASE_REV,
+            EXPECT_REV,
+            DRY_RUN,
+            SCENE,
+            TIME,
+        ],
+        example: Example {
+            command: "rendom scene move still_box 0.2 0 0 --by anna",
+            needs_gpu: false,
+            expect: "data.changed, data.moved with the reason, data.reached for copies of parts, data.check, and data.rev.",
+        },
+        errors: &[
+            NO_NAME,
+            NO_FILE,
+            CONFLICT,
+            REV_CONFLICT,
+            HELD,
+            LOCKED,
+            UNKNOWN_NAME,
+            PLACE_TWICE,
+            OUTSIDE_CLASS,
+            FLOATING,
+            OVERLAP,
+            PLACE_HELD,
+            MEMBER,
+        ],
+        next: "If the place is held by a relation without a number, the answer names the key.",
+        needs_gpu: false,
+        run: Action::Json(|rest| run("move", rest, change::shift)),
+    },
+    Command {
+        path: &["scene", "swap"],
+        topic: "changing",
+        summary: "Two objects exchange their places, also in the relations of all others.",
+        usage: "rendom scene swap A B [--again] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
+        args: &[
+            Arg {
+                name: "<a>",
+                value: "",
+                required: true,
+                unit: "name",
+                default: "none (required)",
+                about: "One.",
+            },
+            Arg {
+                name: "<b>",
+                value: "",
+                required: true,
+                unit: "name",
+                default: "none (required)",
+                about: "The other.",
+            },
+            AGAIN,
+            BY,
+            BASE_REV,
+            EXPECT_REV,
+            DRY_RUN,
+            SCENE,
+            TIME,
+        ],
+        example: Example {
+            command: "rendom scene swap west east --scene towers.json --by anna",
+            needs_gpu: false,
+            expect: "data.changed, data.moved with the reason, data.reached for copies of parts, data.check, and data.rev.",
+        },
+        errors: &[
+            NO_NAME,
+            NO_FILE,
+            CONFLICT,
+            REV_CONFLICT,
+            HELD,
+            LOCKED,
+            UNKNOWN_NAME,
+            PLACE_TWICE,
+            OUTSIDE_CLASS,
+            FLOATING,
+            OVERLAP,
+            MEMBER,
+        ],
+        next: "See what moved: rendom probe.",
+        needs_gpu: false,
+        run: Action::Json(|rest| run("swap", rest, change::swap)),
+    },
+    Command {
+        path: &["scene", "rename"],
+        topic: "changing",
+        summary: "Another name, with everything that refers to it; the stones stay the same.",
+        usage: "rendom scene rename OLD NEW [--confirm] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
+        args: &[
+            Arg {
+                name: "<old>",
+                value: "",
+                required: true,
+                unit: "name",
+                default: "none (required)",
+                about: "The present name.",
+            },
+            Arg {
+                name: "<new>",
+                value: "",
+                required: true,
+                unit: "name",
+                default: "none (required)",
+                about: "The new one.",
+            },
+            Arg {
+                name: "--confirm",
+                value: "",
+                required: false,
+                unit: "switch",
+                default: "off",
+                about: "Go on although shader files use the old name.",
+            },
+            BY,
+            BASE_REV,
+            EXPECT_REV,
+            DRY_RUN,
+            SCENE,
+            TIME,
+        ],
+        example: Example {
+            command: "rendom scene rename still_box pillar --by anna",
+            needs_gpu: false,
+            expect: "data.changed, data.moved with the reason, data.reached for copies of parts, data.check, and data.rev.",
+        },
+        errors: &[
+            NO_NAME,
+            NO_FILE,
+            CONFLICT,
+            REV_CONFLICT,
+            HELD,
+            LOCKED,
+            UNKNOWN_NAME,
+            DUPLICATE,
+            SHADER,
+            MEMBER,
+        ],
+        next: "Shader files that use the name are listed; change them.",
+        needs_gpu: false,
+        run: Action::Json(|rest| run("rename", rest, change::rename)),
+    },
+    Command {
+        path: &["scene", "scale"],
+        topic: "changing",
+        summary: "Multiply the written sizes of a thing or a group once.",
+        usage: "rendom scene scale NAME FACTOR [--again] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
+        args: &[
+            Arg {
+                name: "<name>",
+                value: "",
+                required: true,
+                unit: "name",
+                default: "none (required)",
+                about: "The thing.",
+            },
+            Arg {
+                name: "<factor>",
+                value: "",
+                required: true,
+                unit: "1.25 or 4/3",
+                default: "none (required)",
+                about: "One third larger is 4/3.",
+            },
+            AGAIN,
+            BY,
+            BASE_REV,
+            EXPECT_REV,
+            DRY_RUN,
+            SCENE,
+            TIME,
+        ],
+        example: Example {
+            command: "rendom scene scale main 1.1 --scene towers.json --by anna",
+            needs_gpu: false,
+            expect: "data.changed, data.moved with the reason, data.reached for copies of parts, data.check, and data.rev.",
+        },
+        errors: &[
+            NO_NAME,
+            NO_FILE,
+            CONFLICT,
+            REV_CONFLICT,
+            HELD,
+            LOCKED,
+            UNKNOWN_NAME,
+            PLACE_TWICE,
+            OUTSIDE_CLASS,
+            FLOATING,
+            OVERLAP,
+            MEMBER,
+        ],
+        next: "See what moved: rendom probe.",
+        needs_gpu: false,
+        run: Action::Json(|rest| run("scale", rest, change::scale)),
+    },
+    Command {
+        path: &["scene", "repeat"],
+        topic: "changing",
+        summary: "Make a row or a ring of one thing.",
+        usage: "rendom scene repeat NAME --count N (--along x|y --gap METRES | --around NAME --radius METRES) --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
+        args: &[
+            Arg {
+                name: "<name>",
+                value: "",
+                required: true,
+                unit: "name",
+                default: "none (required)",
+                about: "The thing.",
+            },
+            Arg {
+                name: "--count",
+                value: "N",
+                required: true,
+                unit: "1 to 1000",
+                default: "none (required)",
+                about: "How many in all.",
+            },
+            Arg {
+                name: "--along",
+                value: "AXIS",
+                required: false,
+                unit: "x or y",
+                default: "none",
+                about: "A row in this direction.",
+            },
+            Arg {
+                name: "--gap",
+                value: "METRES",
+                required: false,
+                unit: "metres",
+                default: "none",
+                about: "Between two of the row.",
+            },
+            Arg {
+                name: "--around",
+                value: "NAME",
+                required: false,
+                unit: "name",
+                default: "none",
+                about: "A ring around the middle of this thing.",
+            },
+            Arg {
+                name: "--radius",
+                value: "METRES",
+                required: false,
+                unit: "metres",
+                default: "none",
+                about: "Of the ring.",
+            },
+            BY,
+            BASE_REV,
+            EXPECT_REV,
+            DRY_RUN,
+            SCENE,
+            TIME,
+        ],
+        example: Example {
+            command: "rendom scene repeat west --count 2 --along y --gap 3 --scene towers.json --by anna",
+            needs_gpu: false,
+            expect: "data.changed, data.moved with the reason, data.reached for copies of parts, data.check, and data.rev.",
+        },
+        errors: &[
+            NO_NAME,
+            NO_FILE,
+            CONFLICT,
+            REV_CONFLICT,
+            HELD,
+            LOCKED,
+            UNKNOWN_NAME,
+            PLACE_TWICE,
+            OUTSIDE_CLASS,
+            FLOATING,
+            OVERLAP,
+            REPEAT,
+        ],
+        next: "One copy has the name NAME/2; make it an own object with rendom scene split.",
+        needs_gpu: false,
+        run: Action::Json(|rest| run("repeat", rest, change::repeat)),
+    },
+    Command {
+        path: &["scene", "split"],
+        topic: "changing",
+        summary: "Make objects of the copies of a repeat; of a thing without repeat, of the members of its part.",
+        usage: "rendom scene split NAME [--all] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
+        args: &[
+            Arg {
+                name: "<name>",
+                value: "",
+                required: true,
+                unit: "object with a part or a repeat",
+                default: "none (required)",
+                about: "The whole thing, not one copy.",
+            },
+            Arg {
+                name: "--all",
+                value: "",
+                required: false,
+                unit: "switch",
+                default: "off",
+                about: "Open a repeat and its part at once. Without it the copies still use the part.",
+            },
+            BY,
+            BASE_REV,
+            EXPECT_REV,
+            DRY_RUN,
+            SCENE,
+            TIME,
+        ],
+        example: Example {
+            command: "rendom scene split main --scene towers.json --by anna",
+            needs_gpu: false,
+            expect: "data.new_names: main/roof becomes main_roof.",
+        },
+        errors: &[
+            NO_NAME,
+            NO_FILE,
+            CONFLICT,
+            REV_CONFLICT,
+            HELD,
+            LOCKED,
+            UNKNOWN_NAME,
+            NOTHING,
+            DUPLICATE,
+            NO_SEED,
+        ],
+        next: "Now each one can be changed alone: rendom scene set tower_3.look.",
+        needs_gpu: false,
+        run: Action::Json(|rest| run("split", rest, change::split)),
+    },
+    Command {
+        path: &["scene", "apply"],
+        topic: "changing",
+        summary: "Many changes as one revision, all or none; one command in each line.",
+        usage: "rendom scene apply FILE|-|LINE [LINE...] [--again] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
+        args: &[
+            Arg {
+                name: "<file>",
+                value: "",
+                required: true,
+                unit: "path; or - for the lines on stdin; or the lines themselves, each in quotes",
+                default: "none (required)",
+                about: "Lines such as: set main.size [12,12,40]. All verbs of rendom scene that change something.",
+            },
+            AGAIN,
+            BY,
+            BASE_REV,
+            EXPECT_REV,
+            DRY_RUN,
+            SCENE,
+            TIME,
+        ],
+        example: Example {
+            command: "rendom scene apply \"set still_box.look dark_floor\" \"move still_box 0.1 0 0\" --by anna",
+            needs_gpu: false,
+            expect: "data.changed, data.moved with the reason, data.reached for copies of parts, data.check, and data.rev.",
+        },
+        errors: &[
+            NO_NAME,
+            NO_FILE,
+            CONFLICT,
+            REV_CONFLICT,
+            HELD,
+            LOCKED,
+            UNKNOWN_NAME,
+            PLACE_TWICE,
+            OUTSIDE_CLASS,
+            FLOATING,
+            OVERLAP,
+            SYNTAX,
+            MEMBER,
+        ],
+        next: "A fault names its line, and nothing is written.",
+        needs_gpu: false,
+        run: Action::Json(|rest| run("apply", rest, change::apply)),
+    },
+    Command {
+        path: &["scene", "hold"],
+        topic: "together",
+        summary: "Keep others off a thing or one key while you work on it; others get your name.",
+        usage: "rendom scene hold NAME[.KEY] [--why TEXT] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE]",
+        args: &[
+            Arg {
+                name: "<name>",
+                value: "",
+                required: true,
+                unit: "NAME or NAME.KEY",
+                default: "none (required)",
+                about: "What to hold; a group with all its members.",
+            },
+            Arg {
+                name: "--why",
+                value: "TEXT",
+                required: false,
+                unit: "a few words",
+                default: "being worked on",
+                about: "Stands in every refusal.",
+            },
+            BY,
+            BASE_REV,
+            EXPECT_REV,
+            DRY_RUN,
+            SCENE,
+        ],
+        example: Example {
+            command: "rendom scene hold still_box --by anna",
+            needs_gpu: false,
+            expect: "data.held lists all holds and locks.",
+        },
+        errors: &[
+            NO_NAME,
+            NO_FILE,
+            HELD,
+            LOCKED,
+            UNKNOWN_NAME,
+            MEMBER,
+        ],
+        next: "Release it when you are done.",
+        needs_gpu: false,
+        run: Action::Json(|rest| run("hold", rest, together::hold)),
+    },
+    Command {
+        path: &["scene", "release"],
+        topic: "together",
+        summary: "End your own hold.",
+        usage: "rendom scene release NAME[.KEY] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE]",
+        args: &[
+            Arg {
+                name: "<name>",
+                value: "",
+                required: true,
+                unit: "NAME or NAME.KEY",
+                default: "none (required)",
+                about: "What you hold.",
+            },
+            BY,
+            BASE_REV,
+            EXPECT_REV,
+            DRY_RUN,
+            SCENE,
+        ],
+        example: Example {
+            command: "rendom scene release still_box --by anna",
+            needs_gpu: false,
+            expect: "data.held without it.",
+        },
+        errors: &[
+            NO_NAME,
+            NO_FILE,
+            HELD,
+        ],
+        next: "Others can change it now.",
+        needs_gpu: false,
+        run: Action::Json(|rest| run("release", rest, together::release)),
+    },
+    Command {
+        path: &["scene", "lock"],
+        topic: "together",
+        summary: "Nobody changes this any more, you included, until it is unlocked.",
+        usage: "rendom scene lock NAME[.KEY] --why TEXT --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE]",
+        args: &[
+            Arg {
+                name: "<name>",
+                value: "",
+                required: true,
+                unit: "NAME or NAME.KEY",
+                default: "none (required)",
+                about: "What to lock.",
+            },
+            Arg {
+                name: "--why",
+                value: "TEXT",
+                required: true,
+                unit: "a few words",
+                default: "none (required)",
+                about: "Stands in every refusal.",
+            },
+            BY,
+            BASE_REV,
+            EXPECT_REV,
+            DRY_RUN,
+            SCENE,
+        ],
+        example: Example {
+            command: "rendom scene lock still_box --why \"owner approved\" --by anna",
+            needs_gpu: false,
+            expect: "data.held lists all holds and locks.",
+        },
+        errors: &[
+            NO_NAME,
+            NO_FILE,
+            HELD,
+            UNKNOWN_NAME,
+            MEMBER,
+        ],
+        next: "Unlock it: rendom scene unlock NAME.",
+        needs_gpu: false,
+        run: Action::Json(|rest| run("lock", rest, together::lock)),
+    },
+    Command {
+        path: &["scene", "unlock"],
+        topic: "together",
+        summary: "Take a lock away.",
+        usage: "rendom scene unlock NAME[.KEY] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE]",
+        args: &[
+            Arg {
+                name: "<name>",
+                value: "",
+                required: true,
+                unit: "NAME or NAME.KEY",
+                default: "none (required)",
+                about: "What is locked.",
+            },
+            BY,
+            BASE_REV,
+            EXPECT_REV,
+            DRY_RUN,
+            SCENE,
+        ],
+        example: Example {
+            command: "rendom scene unlock still_box --by anna",
+            needs_gpu: false,
+            expect: "data.held without it.",
+        },
+        errors: &[
+            NO_NAME,
+            NO_FILE,
+            HELD,
+        ],
+        next: "It can be changed again.",
+        needs_gpu: false,
+        run: Action::Json(|rest| run("unlock", rest, together::unlock)),
+    },
+    Command {
+        path: &["scene", "log"],
+        topic: "together",
+        summary: "Who changed what: the last revisions, or all since one.",
+        usage: "rendom scene log [--since N] [--scene FILE]",
+        args: &[
+            Arg {
+                name: "--since",
+                value: "N",
+                required: false,
+                unit: "revision",
+                default: "the last 10",
+                about: "Everything after this revision. Ask next time with data.rev, and you miss nothing.",
+            },
+            SCENE,
+        ],
+        example: Example {
+            command: "rendom scene log --since 0",
+            needs_gpu: false,
+            expect: "data.revisions with rev, by, command and changes in words; data.rev for the next time.",
+        },
+        errors: &[
+            NO_FILE,
+            NO_REVISION,
+        ],
+        next: "Compare two of them: rendom scene diff A B.",
+        needs_gpu: false,
+        run: Action::Json(|rest| run("log", rest, together::log)),
+    },
+    Command {
+        path: &["scene", "diff"],
+        topic: "together",
+        summary: "What is different between two revisions.",
+        usage: "rendom scene diff [A] [B] [--scene FILE]",
+        args: &[
+            Arg {
+                name: "[a]",
+                value: "",
+                required: false,
+                unit: "revision",
+                default: "the one before the present",
+                about: "The earlier one.",
+            },
+            Arg {
+                name: "[b]",
+                value: "",
+                required: false,
+                unit: "revision",
+                default: "the present one",
+                about: "The later one.",
+            },
+            SCENE,
+        ],
+        example: Example {
+            command: "rendom scene diff",
+            needs_gpu: false,
+            expect: "data.changed with from and to, and data.words.",
+        },
+        errors: &[
+            NO_FILE,
+            NO_REVISION,
+        ],
+        next: "Go back to one: rendom scene undo --to N.",
+        needs_gpu: false,
+        run: Action::Json(|rest| run("diff", rest, together::diff)),
+    },
+    Command {
+        path: &["scene", "undo"],
+        topic: "together",
+        summary: "Go back one revision or to an earlier one; this is a new revision. Repairs a broken file.",
+        usage: "rendom scene undo [--to N] [--including NAMES] [--again] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
+        args: &[
+            Arg {
+                name: "--to",
+                value: "N",
+                required: false,
+                unit: "revision",
+                default: "the one before",
+                about: "The revision to go back to.",
+            },
+            Arg {
+                name: "--including",
+                value: "NAMES",
+                required: false,
+                unit: "anna,bob",
+                default: "only your own changes",
+                about: "Take back the changes of these others too.",
+            },
+            AGAIN,
+            BY,
+            BASE_REV,
+            EXPECT_REV,
+            DRY_RUN,
+            SCENE,
+            TIME,
+        ],
+        example: Example {
+            command: "rendom scene undo --to 1 --including ben --by anna --dry-run",
+            needs_gpu: false,
+            expect: "data.changed, data.moved with the reason, data.reached for copies of parts, data.check, and data.rev.",
+        },
+        errors: &[
+            NO_NAME,
+            NO_FILE,
+            NO_REVISION,
+            OTHERS,
+            CONFLICT,
+            REV_CONFLICT,
+            HELD,
+            LOCKED,
+        ],
+        next: "Look at the scene: rendom scene show.",
+        needs_gpu: false,
+        run: Action::Json(|rest| run("undo", rest, together::undo)),
+    },
+];
+
+/// The command `scene <verb>`.
+fn command(verb: &str) -> &'static Command {
+    let found = COMMANDS.iter().find(|command| command.path[1] == verb);
+    found.expect("every verb stands in the table")
+}
+
+type Answer = Result<(Value, Vec<String>), Error>;
+
+fn run(
+    verb: &str,
+    rest: &[String],
+    work: fn(&Words) -> Answer,
+) -> Envelope {
+    let command = command(verb);
+    match Words::read(command, rest) {
+        Ok(words) => words.envelope(command.name(), work(&words)),
+        Err(error) => Envelope {
+            command: command.name(),
+            result: Err(error),
+        },
+    }
+}

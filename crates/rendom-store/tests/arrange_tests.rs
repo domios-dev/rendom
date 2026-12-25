@@ -627,9 +627,10 @@ fn rename_updates_scene_variants_locks_writes_seed_and_guards_shaders() {
         "old name 'lawn' still left in scene: {scene_text}"
     );
 
-    // Verify seed written down on `meadow` AND its piece table!
+    // The seeds stand in the table, and nowhere else: a scene reader knows no "seed" at an object.
     let meadow = find_obj(&scene, "meadow");
-    assert_eq!(meadow["seed"], json!(expected_old_id));
+    assert_eq!(meadow.get("seed"), None);
+    let table = meadow["build"]["table"].clone();
     assert_eq!(
         meadow["build"]["table"]["seed"]["u32"],
         json!([
@@ -678,7 +679,7 @@ fn rename_updates_scene_variants_locks_writes_seed_and_guards_shaders() {
         .unwrap();
     assert_eq!(res2.written_seed, None); // already had seed
     let (_, scene2) = store.load().unwrap();
-    assert_eq!(find_obj(&scene2, "garden")["seed"], json!(expected_old_id));
+    assert_eq!(find_obj(&scene2, "garden")["build"]["table"], table);
 }
 
 // ---------------------------------------------------------------------------
@@ -1288,4 +1289,31 @@ fn careless_user_edge_cases_and_lock_bypasses_are_blocked() {
     assert_eq!(store.locks().unwrap().len(), 1);
     assert_eq!(store.locks().unwrap()[0].target, "statue.size");
     assert_eq!(store.variant_get("statue_look").unwrap().differs[0].what, "statue.look");
+}
+
+/// `aside` is metres away from a place. It goes along when places are exchanged, and it is
+/// forgotten in a direction that gets a new place.
+#[test]
+fn aside_belongs_to_the_place() {
+    let dir = TempDir::new().unwrap();
+    let mut scene = castle_scene();
+    let objects = scene["objects"].as_array_mut().unwrap();
+    let hall = objects.iter_mut().find(|o| o["name"] == "hall").unwrap();
+    hall["aside"] = json!([2, 3]);
+    let store = SceneStore::create(dir.path().join("scene.json"), scene, &NoopHook).unwrap();
+    let opts = MutateOptions::default();
+
+    let copy = |name: &str, more: &[(&str, serde_json::Value)]| {
+        store.copy("hall", name, more, &opts, &NoopHook).unwrap();
+        find_obj(&store.load().unwrap().1, name).get("aside").cloned()
+    };
+    assert_eq!(copy("one", &[("right_of", json!("gate"))]), Some(json!([0, 3])));
+    assert_eq!(copy("two", &[("at", json!([1, 2]))]), None);
+    let both = [("aside", json!([5, 0])), ("right_of", json!("gate"))];
+    assert_eq!(copy("three", &both), Some(json!([5, 0])));
+
+    store.swap("hall", "gate", &opts, &NoopHook).unwrap();
+    let scene = store.load().unwrap().1;
+    assert_eq!(find_obj(&scene, "gate")["aside"], json!([2, 3]));
+    assert_eq!(find_obj(&scene, "hall").get("aside"), None);
 }

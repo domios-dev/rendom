@@ -12,9 +12,9 @@ rendom-core = { path = "../rendom-core" }
 rendom-layout = { path = "../rendom-layout" }
 rendom-scene = { path = "../rendom-scene" }
 serde_json = "1"
+tempfile = "3"
 
 [dev-dependencies]
 rendom-gpu = { path = "../rendom-gpu" }
 rendom-render = { path = "../rendom-render" }
 rendom-store = { path = "../rendom-store" }
-tempfile = "3"

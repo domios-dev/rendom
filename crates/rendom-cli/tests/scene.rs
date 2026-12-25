@@ -1,0 +1,802 @@
+//! A scene changed by commands alone, by one writer and by two. No card is needed here.
+
+#[path = "shell/mod.rs"]
+mod shell;
+
+use serde_json::{Value, json};
+use shell::{split_cmd, wav};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use tempfile::TempDir;
+
+struct Film {
+    folder: TempDir,
+}
+
+fn rendom(folder: &Path, line: &str) -> (i32, Value) {
+    let program = env!("CARGO_BIN_EXE_rendom");
+    let out = Command::new(program).args(split_cmd(line)).current_dir(folder).output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    let answer = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{line}: {e}: {text}"));
+    (out.status.code().unwrap(), answer)
+}
+
+/// The blocks of one kind in a document.
+fn blocks(document: &str, fence: &str) -> Vec<String> {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/").to_owned() + document;
+    let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+    let fence = format!("```{fence}\n");
+    let parts = text.split(&fence).skip(1);
+    parts.map(|part| part.split("```").next().unwrap().to_owned()).collect()
+}
+
+fn workflow_block(schema: &str) -> String {
+    let all = blocks("AGENT_WORKFLOW.md", "json");
+    all.into_iter().find(|block| block.contains(schema)).unwrap()
+}
+
+impl Film {
+    fn empty() -> Self {
+        Self { folder: TempDir::new().unwrap() }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.folder.path().join(name)
+    }
+
+    fn write(&self, name: &str, bytes: impl AsRef<[u8]>) {
+        std::fs::write(self.path(name), bytes).unwrap();
+    }
+
+    fn read(&self, name: &str) -> String {
+        std::fs::read_to_string(self.path(name)).unwrap()
+    }
+
+    fn ok(&self, line: &str) -> Value {
+        let (code, answer) = rendom(self.folder.path(), line);
+        assert_eq!((code, &answer["ok"]), (0, &json!(true)), "{line}\n{answer}");
+        answer
+    }
+
+    fn all(&self, lines: &[&str]) {
+        lines.iter().for_each(|line| drop(self.ok(line)));
+    }
+
+    /// The error, with a next step.
+    fn refused(&self, line: &str, exit: i32, code: &str) -> Value {
+        let (given, answer) = rendom(self.folder.path(), line);
+        let error = &answer["error"];
+        assert_eq!((given, &error["code"]), (exit, &json!(code)), "{line}\n{answer}");
+        assert!(error["next"].as_str().is_some_and(|next| next.len() > 5), "{line}\n{answer}");
+        error.clone()
+    }
+
+    /// Three towers from one part, one of them in a row: the castle of the guide.
+    fn castle() -> Self {
+        let film = Self::empty();
+        let guide = blocks("guide/changing.md", "sh").remove(0);
+        for line in guide.lines().take(7) {
+            film.ok(&line.replace(" --scene castle.json", ""));
+        }
+        film
+    }
+
+    /// The film of the document: the castle model with its clock.
+    fn model() -> Self {
+        let film = Self::empty();
+        film.write("castle.json", workflow_block("rendom.scene/1"));
+        film.write("clock.json", workflow_block("rendom.clock/1"));
+        film.ok("scene new castle.json --by anna");
+        film
+    }
+
+    /// Two boxes on a floor, and times.
+    fn boxes() -> Self {
+        let film = Self::empty();
+        for (tag, name) in [("json scene", "scene.json"), ("json time", "time.json")] {
+            film.write(name, blocks("guide/start.md", tag).remove(0));
+        }
+        film
+    }
+
+    /// A voice of two lines, the first with a second and a much longer third take.
+    fn voice() -> Self {
+        let film = Self::boxes();
+        std::fs::create_dir(film.path("takes")).unwrap();
+        film.take("a1_t1", "Tall tower", 0.1);
+        film.take("a2_t1", "Come down", 0.1);
+        film.take("a1_t2", "Tall tower", 0.12);
+        film.take("a1_t3", "Tall tower", 0.3);
+        film.write("lines.json", r#"[[0.5, "a1", "Tall tower"], [2.0, "a2", "Come down"]]"#);
+        film.ok("clock import lines.json takes --end 5 --by anna");
+        film
+    }
+
+    /// A take in which every letter lasts so many seconds.
+    fn take(&self, name: &str, text: &str, letter: f64) {
+        let letters: Vec<String> = text.chars().map(String::from).collect();
+        let times = |shift: usize| (0..letters.len()).map(|i| (i + shift) as f64 * letter).collect::<Vec<_>>();
+        let words = json!({"characters": letters, "character_start_times_seconds": times(0), "character_end_times_seconds": times(1)});
+        self.write(&format!("takes/{name}.json"), words.to_string());
+        self.write(&format!("takes/{name}.wav"), wav(letters.len() as f64 * letter));
+    }
+}
+
+fn next(answer: &Value) -> &str {
+    answer["next"][0].as_str().unwrap()
+}
+
+/// The object with this name in a list of an answer.
+fn entry<'a>(list: &'a Value, name: &str) -> &'a Value {
+    let found = list.as_array().unwrap().iter().find(|one| one["name"] == name || one["what"] == name);
+    found.unwrap_or_else(|| panic!("no {name} in {list}"))
+}
+
+/// Every key of the example is in the answer, with a value of the same kind.
+fn same_form(answer: &Value, example: &Value, path: &str) {
+    match (answer, example) {
+        (Value::Object(answer), Value::Object(example)) => {
+            for (key, value) in example {
+                let own = answer.get(key).unwrap_or_else(|| panic!("no {path}.{key} in {answer:?}"));
+                same_form(own, value, &format!("{path}.{key}"));
+            }
+        }
+        (Value::Array(answer), Value::Array(example)) => {
+            assert!(example.is_empty() || !answer.is_empty(), "{path} is empty");
+            for (i, example) in example.iter().enumerate() {
+                let same = answer.iter().find(|one| {
+                    ["name", "what"].iter().any(|key| one.get(key).is_some() && one.get(key) == example.get(key))
+                });
+                same_form(same.unwrap_or(&answer[i.min(answer.len() - 1)]), example, path);
+            }
+        }
+        (answer, example) => {
+            let kind = |value: &Value| (value.is_string(), value.is_number(), value.is_boolean(), value.is_null());
+            assert_eq!(kind(answer), kind(example), "{path}: {answer} is not of the form {example}");
+        }
+    }
+}
+
+#[test]
+fn the_examples_of_the_document_have_the_form_of_the_answers() {
+    let film = Film::model();
+    std::fs::create_dir(film.path("takes")).unwrap();
+    film.take("a08_t2", "By film six, the story needs one tall tower. So two old ones come down.", 0.09);
+    film.ok("scene set person.screen.x 108 --by anna");
+    let commands = [
+        ("camera solve", "camera solve model_shot"),
+        ("probe", "probe"),
+        ("scene show", "scene show"),
+        ("scene set", "scene set person.screen.x 82 --by anna --dry-run"),
+        ("clock retake", "clock retake a08 takes/a08_t2 --by anna"),
+    ];
+    let mut seen = BTreeSet::new();
+    for block in blocks("AGENT_WORKFLOW.md", "json") {
+        let Some(example) = serde_json::from_str::<Value>(&block).ok().filter(|one| !one["ok"].is_null()) else {
+            continue;
+        };
+        let name = example["command"].as_str().unwrap();
+        let Some((name, line)) = commands.iter().find(|(command, _)| *command == name) else {
+            // The film check has its own tests; the others are marked as still to come.
+            assert!(["variant new", "compare", "film check"].contains(&name), "{name}");
+            continue;
+        };
+        let (_, answer) = rendom(film.folder.path(), line);
+        assert_eq!((&answer["ok"], &answer["command"]), (&example["ok"], &example["command"]), "{answer}");
+        same_form(&answer, &example, name);
+        assert_eq!(answer["error"]["code"], example["error"]["code"]);
+        seen.insert(*name);
+    }
+    assert_eq!(seen.len(), commands.len(), "{seen:?}");
+}
+
+#[test]
+fn a_person_out_of_the_picture_is_found_and_brought_back_by_the_command_of_the_answer() {
+    let film = Film::model();
+    assert_eq!(film.ok("scene check")["data"]["failed"], 0);
+    let shown = film.ok("scene show");
+    assert_eq!(entry(&shown["data"]["objects"], "main_tower")["real"], json!([38.4, 38.4, 240.0]));
+    assert_eq!(film.ok("scene show person")["data"]["written"]["class"], "person");
+    let wishes = film.ok("camera solve model_shot")["data"]["wishes"].clone();
+    assert!(wishes.as_array().unwrap().iter().all(|wish| {
+        (wish["asked"].as_f64().unwrap() - wish["got"].as_f64().unwrap()).abs() < 0.1
+    }), "{wishes}");
+    assert_eq!(film.ok("probe")["data"]["person"]["in_frame"], "yes");
+
+    film.ok("scene set person.screen.x 108 --by anna");
+    let lost = film.ok("probe");
+    assert_eq!(lost["data"]["person"]["in_frame"], "no");
+    // Word for word, with the own name for NAME: first the dry run, then what that one answers.
+    let line = next(&lost).replace("NAME", "ben");
+    let dry = film.ok(&line);
+    assert_eq!(dry["data"]["dry_run"], true, "{line}");
+    assert_eq!(film.ok("probe")["data"]["person"]["in_frame"], "no");
+    film.ok(next(&dry));
+    assert_eq!(film.ok("probe")["data"]["person"]["in_frame"], "yes");
+}
+
+#[test]
+fn a_part_names_all_its_copies_and_a_knob_only_one() {
+    let film = Film::castle();
+    let all = ["main", "west", "back/1", "back/2", "back/3"];
+    let part = film.ok("scene set parts.tower.objects.wall.look earth --by anna");
+    assert_eq!(part["data"]["reached"][0]["copies"], json!(all));
+    // Two have a roof of their own.
+    let default = film.ok("scene set parts.tower.with.roof.default 9 --by anna");
+    let reached = &default["data"]["reached"][0];
+    assert_eq!((&reached["copies"], &reached["stay_as_they_were"]), (&json!(["back/1", "back/2", "back/3"]), &json!(["main", "west"])));
+    assert_eq!(entry(&default["data"]["moved"], "back")["because"], "parts.tower.with.roof.default");
+    let one = film.ok("scene set west.with.roof 6 --by anna");
+    assert_eq!(one["data"]["reached"], json!([{"object": "west", "keys": ["with.roof"], "copies": ["west"]}]));
+
+    for line in ["scene set back/3.look earth --by anna", "scene move back/3 1 0 0 --by anna", "scene rm back/3_wall --by anna"] {
+        let error = film.refused(line, 6, "part.member");
+        let next = error["next"].as_str().unwrap();
+        assert!(["(1)", "(2)", "(3)", "scene split --by anna back"].iter().all(|way| next.contains(way)), "{next}");
+    }
+
+    let before = film.read("scene.json");
+    let split = film.ok("scene split back --all --by anna");
+    assert_eq!(split["data"]["moved"], json!([]), "the picture stays");
+    assert_ne!(film.read("scene.json"), before);
+    film.ok("scene set back_2_roof.look earth --by anna");
+    film.ok(&format!("scene undo --to {} --by anna", split["data"]["previous_rev"]));
+    assert_eq!(film.read("scene.json"), before);
+}
+
+#[test]
+fn a_row_of_a_part_is_split_in_two_steps_and_nothing_moves() {
+    let film = Film::castle();
+    film.ok("scene add flag class=wall size=[1,1,3] on=back/2_roof look=stone --by anna");
+    let place = |name: &str| {
+        let shown = film.ok(&format!("scene show {name}"))["data"]["objects"][0].clone();
+        (shown["at"].clone(), shown["size"].clone())
+    };
+    let (copy, flag) = (place("back/2_roof"), place("flag"));
+    let before = film.read("scene.json");
+
+    let first = film.ok("scene split back --by anna");
+    assert_eq!(first["data"]["moved"], json!([]), "{first}");
+    assert_eq!(first["data"]["new_names"]["back/2_roof"], "back_2/roof");
+    assert_eq!(film.ok("scene show back_2")["data"]["written"]["part"], "tower");
+    assert_eq!((place("back_2/roof"), place("flag")), (copy.clone(), flag));
+    // Each copy is a tower for itself now, and all of them still follow the part.
+    film.ok("scene swap back_1 back_3 --by anna");
+    let knob = film.ok("scene set back_2.with.roof 11 --by anna");
+    assert_eq!(knob["data"]["reached"][0]["copies"], json!(["back_2"]));
+    let part = film.ok("scene set parts.tower.objects.wall.look earth --by anna");
+    assert_eq!(part["data"]["reached"][0]["copies"].as_array().unwrap().len(), 5);
+
+    let second = film.ok("scene split back_2 --by anna");
+    assert_eq!(second["data"]["moved"], json!([]), "{second}");
+    assert_eq!(film.ok("scene show flag")["data"]["written"]["on"], "back_2_roof");
+    film.ok(&format!("scene undo --to {} --by anna", first["data"]["previous_rev"]));
+    assert_eq!(film.read("scene.json"), before);
+}
+
+#[test]
+fn a_thing_cut_by_the_edge_is_told_and_the_named_height_fits() {
+    let film = Film::castle();
+    film.ok("scene repeat back --count 3 --along x --gap 25 --by anna");
+    film.ok("scene add all 'members=[\"main\",\"west\",\"back\"]' --by anna");
+    film.ok("scene set s1.camera '{\"eye_z\":20,\"vfov\":34,\"want\":{\"all\":{\"height\":60,\"x\":50}}}' --by anna");
+    let solved = film.ok("camera solve s1");
+    let cut = &solved["data"]["cut_by_the_edge"][0];
+    assert_eq!((&cut["thing"], &cut["sides"]), (&json!("all"), &json!(["left", "right"])), "{solved}");
+    // `probe` names the same change of the wish, not a move of nothing.
+    let probed = film.ok("probe all");
+    assert_eq!(next(&probed), next(&solved));
+    let line = next(&probed).replace("NAME", "anna").replace(" --dry-run", "");
+    assert!(line.contains("s1.camera.want.all.height"), "{line}");
+    film.ok(&line);
+    assert_eq!(film.ok("camera solve s1")["data"]["cut_by_the_edge"], Value::Null);
+    assert_eq!(film.ok("probe all")["data"]["all"]["in_frame"], "yes");
+
+    // From the side: above zero the camera stands to the right.
+    let turned = film.ok("scene set s1.camera.round 35 --by anna");
+    assert!(turned["data"]["cameras_moved"][0]["pos"][1][0].as_f64().unwrap() > 10.0, "{turned}");
+    let error = film.refused("scene set s1.camera.angle 25 --by anna", 6, "scene.unknown_key");
+    assert!(error["message"].as_str().unwrap().contains("nearest: round"), "{error}");
+
+    // The box of a row in the picture is that of all its copies.
+    let all = &turned["data"]["on_screen"];
+    let row = entry(all, "back")["screen"][1].clone();
+    let probed = film.ok("probe back")["data"]["back"]["screen"].clone();
+    for side in ["x0", "x1"] {
+        assert!((row[side].as_f64().unwrap() - probed[side].as_f64().unwrap()).abs() < 0.2, "{row} {probed}");
+    }
+}
+
+#[test]
+fn a_look_that_nobody_described_is_a_warning_with_the_nearest_name() {
+    let film = Film::boxes();
+    let changed = film.ok("scene set cube.look ston --by anna");
+    let warnings = changed["data"]["check"]["warnings"].as_array().unwrap();
+    let warning = warnings.iter().find(|one| one["code"] == "look.not_described").unwrap();
+    let next = warning["next"].as_str().unwrap();
+    assert!(next.contains("cube.look stone") && warning["message"].as_str().unwrap().contains("ston"), "{warning}");
+    let told = || film.ok("scene check")["data"]["warnings"].to_string().contains("look.not_described");
+    assert!(told());
+    film.ok("scene set looks.ston.kind material.slate --by anna");
+    assert!(!told());
+}
+
+#[test]
+fn lines_without_quoting_come_from_a_file_or_a_pipe_and_a_closed_pipe_ends_quietly() {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    let film = Film::boxes();
+    // As an old PowerShell writes a file: 16 bits for each letter.
+    let line = "set looks.dark {\"kind\": \"material.plain\", \"values\": {\"roughness\": 0.9}}\r\n";
+    let wide = [0xfeff].into_iter().chain(line.encode_utf16()).flat_map(u16::to_le_bytes);
+    film.write("lines.txt", wide.collect::<Vec<u8>>());
+    film.ok("scene apply lines.txt --by anna");
+
+    let start = |words: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rendom"));
+        command.args(words).current_dir(film.folder.path());
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+    };
+    let mut piped = start(&["scene", "apply", "-", "--by", "anna"]);
+    piped.stdin.take().unwrap().write_all(b"set cube.look dark\n").unwrap();
+    assert!(piped.wait().unwrap().success());
+    assert_eq!(film.ok("scene show cube")["data"]["written"]["look"], "dark");
+
+    let mut cut = start(&["help"]);
+    drop(cut.stdout.take());
+    let mut said = String::new();
+    cut.stderr.take().unwrap().read_to_string(&mut said).unwrap();
+    assert_eq!((cut.wait().unwrap().code(), said.as_str()), (Some(0), ""));
+}
+
+#[test]
+fn what_moved_with_a_change_is_told_with_old_and_new() {
+    let film = Film::castle();
+    let wider = film.ok("scene set main.size.x 16 --by anna");
+    let moved = &wider["data"]["moved"];
+    assert_eq!(entry(moved, "main")["size"], json!([[12.0, 12.0, 40.0], [16.0, 12.0, 40.0]]));
+    let west = entry(moved, "west");
+    assert_eq!((&west["because"], &west["place"][0][0], &west["place"][1][0]), (&json!("left_of main"), &json!(-13.0), &json!(-15.0)));
+    let swapped = film.ok("scene swap main west --by anna");
+    assert_eq!(entry(&swapped["data"]["moved"], "main")["place"][1][0], -15.0);
+    // The neighbour behind stays behind that place.
+    assert!(film.read("scene.json").contains("\"behind\": \"west\""), "{}", film.read("scene.json"));
+    let group = film.ok("scene add towers 'members=[\"main\",\"west\"]' --by anna");
+    assert_eq!(group["data"]["changed"][0]["what"], "towers");
+    let larger = film.ok("scene scale towers 5/4 --by anna");
+    assert_eq!(entry(&larger["data"]["moved"], "west")["size"][1], json!([10.0, 10.0, 31.25]));
+}
+
+#[test]
+fn a_camera_that_a_change_moves_is_told_and_so_is_a_wish_that_hides_a_new_size() {
+    let film = Film::model();
+    let made = film.ok("scene scale castle 4/3 --by anna");
+    let camera = &made["data"]["cameras_moved"][0];
+    assert_eq!(camera["shot"], "model_shot");
+    let y = |i: usize| camera["pos"][i][1].as_f64().unwrap();
+    assert!((y(0) + 56.22).abs() < 0.01 && (y(1) + 76.29).abs() < 0.01, "{camera}");
+    let note = made["data"]["wishes_kept"][0].as_str().unwrap();
+    assert!(note.contains("1.333 times") && note.contains("castle.height 32"), "{note}");
+
+    // The command of the note shows the new size, and brings the camera nearly back.
+    let line = &note[note.find("rendom scene set").unwrap()..];
+    let wish = film.ok(line);
+    assert_eq!(wish["data"]["changed"][0]["what"], "model_shot.camera.want.castle.height");
+    assert_eq!(wish["data"]["wishes_kept"], Value::Null, "{wish}");
+    let castle = film.ok("probe castle")["data"]["castle"]["screen"].clone();
+    let high = castle["y1"].as_f64().unwrap() - castle["y0"].as_f64().unwrap();
+    assert!((high - 42.7).abs() < 0.2, "{castle}");
+
+    // Nothing is said where no camera moves.
+    let person = film.ok("scene set person.screen.x 72 --by anna");
+    assert_eq!((&person["data"]["cameras_moved"], &person["data"]["wishes_kept"]), (&Value::Null, &Value::Null));
+}
+
+/// Every command with `--by`, one that changes something, on the castle or on the voice.
+const CHANGES: [(&str, bool); 21] = [
+    ("scene new --name other --scene other.json", false),
+    ("scene set main.yaw 10", false),
+    ("scene add lamp class=free size=[1,1,2] size_reason=small on=ground right_of=main gap=30 look=stone", false),
+    ("scene rm back", false),
+    ("scene copy west far left_of=west gap=2", false),
+    ("scene move west -1 0 0", true),
+    ("scene swap main west", true),
+    ("scene rename west left_tower", false),
+    ("scene scale west 1.1", true),
+    ("scene repeat west --count 2 --along x --gap 1", false),
+    ("scene split back", false),
+    ("scene apply \"move west -1 0 0\" \"set main.yaw 10\"", true),
+    ("scene hold west", false),
+    ("scene release main", false),
+    ("scene lock west --why approved", false),
+    ("scene unlock keep", false),
+    ("scene undo", true),
+    ("clock import lines2.json takes", false),
+    ("clock set flash --on \"a1:tower\"", false),
+    ("clock set a2 --start 2.5", false),
+    ("clock retake a1 takes/a1_t2", false),
+];
+
+/// All files of the film with their bytes, histories included.
+fn files(folder: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut found = Vec::new();
+    let mut folders = vec![folder.to_owned()];
+    while let Some(folder) = folders.pop() {
+        for one in std::fs::read_dir(folder).unwrap().map(|one| one.unwrap().path()) {
+            match one.is_dir() {
+                true => folders.push(one),
+                false => found.push((one.clone(), std::fs::read(&one).unwrap())),
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn every_change_needs_a_name_has_a_dry_run_and_changes_nothing_when_said_twice() {
+    // No command that changes something is left out here.
+    let (_, listed) = rendom(Path::new("."), "guide list commands --json");
+    let listed = listed["data"]["items"].as_array().unwrap().iter();
+    let changing = listed.filter(|one| one["usage"].as_str().unwrap().contains("--by NAME [--base-rev"));
+    let changing: BTreeSet<&str> = changing.map(|one| one["name"].as_str().unwrap()).collect();
+    let tried = CHANGES.iter().map(|(line, _)| changing.iter().copied().find(|name| format!("{line} ").starts_with(&format!("{name} "))));
+    // `scene new` begins a history and has nothing to be based on.
+    let mut tried: BTreeSet<&str> = tried.flatten().collect();
+    tried.remove("scene new");
+    let expected: BTreeSet<&str> = changing.iter().copied().filter(|name| *name != "scene new").collect();
+    assert_eq!(tried, expected);
+    assert!(expected.len() >= 18, "{expected:?}");
+
+    for (line, is_step) in CHANGES {
+        let film = if line.starts_with("clock") { Film::voice() } else { Film::castle() };
+        film.write("lines2.json", r#"[[0.5, "a1", "Tall tower"]]"#);
+        let folder = film.folder.path();
+        let start = files(folder);
+
+        let error = film.refused(line, 2, "cli.no_name");
+        assert!(error["next"].as_str().unwrap().contains("--by"), "{error}");
+        let line = &format!("{line} --by anna");
+        let dry = film.ok(&format!("{line} --dry-run"));
+        assert_eq!(dry["data"]["dry_run"], true, "{line}");
+        assert!(files(folder) == start, "a dry run has written: {line}");
+
+        let idle = dry["data"]["noop"] == true;
+        if !line.starts_with("scene new") && !idle {
+            film.refused(&format!("{line} --expect-rev 77"), 4, "scene.rev_conflict");
+            assert!(files(folder) == start, "{line}");
+            assert!(next(&dry).starts_with("rendom ") && !next(&dry).contains("--dry-run"), "{dry}");
+        }
+
+        // What the dry run names as next is the command itself.
+        let made = film.ok(if idle { line } else { next(&dry) });
+        assert_eq!((&made["data"]["dry_run"], &made["data"]["noop"]), (&json!(false), &json!(idle)), "{line}\n{made}");
+        let after = files(folder);
+        assert!((after == start) == idle, "{line}");
+        let twice = film.ok(line);
+        assert_eq!(twice["data"]["noop"], true, "{line}\n{twice}");
+        assert!(files(folder) == after, "the second time has written: {line}");
+        if is_step {
+            // Nobody may believe that something has moved.
+            assert_eq!(twice["data"]["already_made_in"], made["data"]["rev"], "{twice}");
+            assert_eq!(twice["data"]["moved"], json!([]));
+            assert!(next(&twice).ends_with("--again"), "{twice}");
+            let again = film.ok(next(&twice));
+            assert_eq!(again["data"]["noop"], false, "{again}");
+            assert_eq!(again["data"]["rev"], made["data"]["rev"].as_u64().unwrap() + 1);
+        }
+    }
+}
+
+#[test]
+fn two_writers_on_one_base_keep_both_changes_or_get_a_conflict_with_names() {
+    let film = Film::castle();
+    let rev = film.ok("scene show")["data"]["rev"].as_u64().unwrap();
+    film.ok(&format!("scene set main.yaw 10 west.gap 4 --base-rev {rev} --by anna"));
+    film.ok(&format!("scene set main.size [12,12,44] --base-rev {rev} --by ben"));
+    let text = film.ok("scene show main")["data"]["written"].clone();
+    assert_eq!((&text["yaw"], &text["size"][2]), (&json!(10), &json!(44)));
+
+    let error = film.refused(&format!("scene set west.gap 6 --base-rev {rev} --by ben"), 4, "scene.conflict");
+    let message = error["message"].as_str().unwrap();
+    assert!(["west.gap", "anna wrote 4", &format!("revision {}", rev + 1), "you want 6"].iter().all(|part| message.contains(part)), "{message}");
+    // The next step works: it shows who, and the revision it names lets the change through.
+    let next = error["next"].as_str().unwrap();
+    let log = film.ok(next.split(" shows ").next().unwrap());
+    assert_eq!(log["data"]["revisions"][0]["by"], "anna");
+    film.ok(&format!("scene set west.gap 6 {} --by ben", &next[next.find("--base-rev").unwrap()..]));
+
+    // Also by way of a list, a move, a lines file and a removal.
+    film.refused(&format!("scene set main.size.z 41 --base-rev {rev} --by carl"), 4, "scene.conflict");
+    film.refused(&format!("scene move west 1 0 0 --base-rev {rev} --by carl"), 4, "scene.conflict");
+    film.refused(&format!("scene apply \"set main.yaw 5\" --base-rev {rev} --by carl"), 4, "scene.conflict");
+}
+
+#[test]
+fn many_writers_at_the_same_moment_lose_nothing() {
+    let film = Film::castle();
+    let folder = film.folder.path();
+    let start = film.ok("scene show")["data"]["rev"].as_u64().unwrap();
+    let writers = ["anna", "ben", "carl", "dora"];
+    std::thread::scope(|threads| {
+        for (i, by) in writers.into_iter().enumerate() {
+            threads.spawn(move || {
+                // The last two go a way that is made from the present scene and has to be made anew.
+                for step in 1..=5 {
+                    let line = match i {
+                        0 => format!("scene set main.yaw {step} --by {by}"),
+                        1 => format!("scene set west.gap {} --by {by}", 3 + step),
+                        2 => format!("scene set parts.tower.with.roof.default {} --by {by}", 5 + step),
+                        _ => format!("scene set s1.camera.0.vfov {} --by {by}", 40 + step),
+                    };
+                    let (code, answer) = rendom(folder, &line);
+                    assert_eq!(code, 0, "{line}\n{answer}");
+                }
+            });
+        }
+    });
+    let scene: Value = serde_json::from_str(&film.read("scene.json")).unwrap();
+    assert_eq!(entry(&scene["objects"], "main")["yaw"], 5);
+    assert_eq!(entry(&scene["objects"], "west")["gap"], 8);
+    assert_eq!(scene["parts"]["tower"]["with"]["roof"]["default"], 10);
+    assert_eq!(scene["shots"][0]["camera"][0]["vfov"], 45);
+    let log = film.ok(&format!("scene log --since {start}"));
+    let revisions = log["data"]["revisions"].as_array().unwrap();
+    assert_eq!(revisions.len(), 20);
+    assert!(writers.iter().all(|by| revisions.iter().filter(|one| one["by"] == *by).count() == 5));
+}
+
+#[test]
+fn a_hold_is_respected_by_the_other_also_through_the_neighbour() {
+    let film = Film::castle();
+    let held = film.ok("scene hold west --why \"finding its height\" --by anna");
+    assert_eq!(held["data"]["held"], json!([{"what": "west", "by": "anna", "why": "finding its height"}]));
+    for line in ["scene set west.yaw 5", "scene set main.size.x 20", "scene rm west", "scene hold west", "scene release west"] {
+        let error = film.refused(&format!("{line} --by ben"), 6, "scene.held");
+        assert!(error["message"].as_str().unwrap().contains("anna"), "{error}");
+        assert!(error["next"].as_str().unwrap().contains("scene release --by anna west"), "{error}");
+    }
+    film.all(&["scene set west.yaw 5 --by anna", "scene set main.look earth --by ben"]);
+    film.ok(next(&held));
+    film.ok("scene set west.yaw 7 --by ben");
+}
+
+#[test]
+fn the_log_has_the_names_and_an_undo_takes_from_others_only_with_their_names() {
+    let film = Film::castle();
+    let before = film.read("scene.json");
+    let rev = film.ok("scene show")["data"]["rev"].as_u64().unwrap();
+    film.all(&["scene set main.yaw 10 --by anna", "scene move west -2 0 0 --by ben"]);
+
+    let log = film.ok(&format!("scene log --since {rev}"));
+    let of = |i: usize| &log["data"]["revisions"][i];
+    assert_eq!((&of(0)["by"], &of(0)["command"], &of(0)["changed"]), (&json!("anna"), &json!("set main.yaw 10"), &json!(["added main.yaw = 10"])));
+    assert_eq!((&of(1)["by"], &of(1)["command"], &of(1)["changed"]), (&json!("ben"), &json!("move west -2 0 0"), &json!(["changed west.gap from 3 to 5"])));
+    assert_eq!(film.ok(&format!("scene diff {rev} {}", rev + 2))["data"]["changed"].as_array().unwrap().len(), 2);
+
+    let error = film.refused(&format!("scene undo --to {rev} --by anna"), 4, "scene.undo_others");
+    assert!(error["message"].as_str().unwrap().contains("west.gap (ben"), "{error}");
+    let next = error["next"].as_str().unwrap();
+    let line = &next[next.find("rendom scene undo").unwrap()..];
+    assert!(line.contains("--including ben"), "{line}");
+    film.ok(line);
+    assert_eq!(film.read("scene.json"), before);
+}
+
+#[test]
+fn a_broken_file_comes_back_by_the_command_of_the_error_and_its_text_is_kept() {
+    let film = Film::castle();
+    let good = film.read("scene.json");
+    let broken = &good[..good.len() / 2];
+    film.write("scene.json", broken);
+    let error = film.refused("scene set main.yaw 3 --by ben", 5, "scene.invalid_json");
+    let next = error["next"].as_str().unwrap();
+    let undone = film.ok(&next[next.find("rendom scene undo").unwrap()..]);
+    assert_eq!(film.read("scene.json"), good);
+    let kept = undone["data"]["broken_text_kept_in"].as_str().unwrap();
+    assert_eq!(film.read(kept), broken);
+    film.ok("scene set main.yaw 3 --by ben");
+}
+
+#[test]
+fn a_change_with_its_repair_goes_through_in_one_step() {
+    let film = Film::boxes();
+    let error = film.refused("scene set pillar.size [0.8,0.8,1.2] --by anna", 6, "place.floating");
+    let next = error["next"].as_str().unwrap();
+    let dry = film.ok(next.split(" makes ").next().unwrap());
+    film.ok(dry["next"][0].as_str().unwrap());
+    let pillar = film.ok("scene show pillar")["data"]["written"].clone();
+    assert_eq!((&pillar["at"][2], &pillar["size"][2]), (&json!(0.6), &json!(1.2)));
+    // What was wrong before stands in nobody's way, and is named.
+    let film = Film::boxes();
+    film.write("scene.json", film.read("scene.json").replace("[-0.9, 0.5, 0.7]", "[-0.9, 0.5, 0.9]"));
+    let turned = film.ok("scene set cube.yaw 10 --by anna");
+    assert_eq!(turned["data"]["check"]["known_before"][0]["code"], "place.floating", "{turned}");
+    film.refused("scene check", 6, "place.floating");
+}
+
+#[test]
+fn a_new_size_makes_stones_old_and_the_answer_names_the_command() {
+    let film = Film::boxes();
+    film.write("stones.py", "def table(size, seed):\n    return {'id': ('u32', [1]), 'rest_place': ('vec3', [[0, 0, 0]]), 'full_size': ('vec3', [size])}\n");
+    film.all(&[
+        "scene set pillar.build '{\"kind\":\"pieces\",\"table\":{\"made_by\":{\"script\":\"stones.py\",\"with\":{\"seed\":1}}}}' --by anna",
+        "table make --scene scene.json --by anna",
+        "scene check",
+    ]);
+    let changed = film.ok("scene set pillar.size.x 0.9 --by ben");
+    assert_eq!(changed["data"]["tables_old"], json!([["pillar"]]), "{changed}");
+    assert!(changed["data"]["tables_old_note"].as_str().unwrap().contains("pillar"));
+    film.refused("scene check", 6, "table.stale");
+    film.refused("pick --at 0f --screen 50 50", 6, "table.stale");
+    let make = next(&changed);
+    assert!(make.starts_with("rendom table make"), "{make}");
+    film.ok(make);
+    film.ok("scene check");
+}
+
+#[test]
+fn a_new_take_moves_the_strike_and_all_frames_are_out_of_date() {
+    let film = Film::empty();
+    film.write("scene.json", workflow_block("rendom.scene/1"));
+    let clock = workflow_block("rendom.clock/1");
+    film.write("clock.json", &clock);
+    let strike = |answer: &Value, name: &str| entry(&answer["data"]["strikes"], name)["frame"].clone();
+    assert_eq!(strike(&film.ok("clock show"), "tower.hit"), 1008);
+
+    // The same words, from "story" on 125 or 600 ms later.
+    let clock: Value = serde_json::from_str(&clock).unwrap();
+    std::fs::create_dir(film.path("takes")).unwrap();
+    for (name, later) in [("a08_t2", 0.125), ("a08_t3", 0.6)] {
+        let (mut letters, mut starts, mut ends) = (Vec::new(), Vec::new(), Vec::<f64>::new());
+        for (i, word) in clock["lines"][0]["words"].as_array().unwrap().iter().enumerate() {
+            let at = |k: usize| word[k].as_f64().unwrap() / 48000.0 + if i >= 4 { later } else { 0.0 };
+            let (text, from, to) = (word[0].as_str().unwrap(), at(1), at(2));
+            if let Some(&last) = ends.last() {
+                letters.push(" ".to_owned());
+                starts.push(last);
+                ends.push(from);
+            }
+            let count = text.len() as f64;
+            for (k, letter) in text.chars().enumerate() {
+                letters.push(letter.to_string());
+                starts.push(from + (to - from) * k as f64 / count);
+                ends.push(from + (to - from) * (k + 1) as f64 / count);
+            }
+        }
+        let long = ends.last().unwrap() + 0.28;
+        let words = json!({"characters": letters, "character_start_times_seconds": starts, "character_end_times_seconds": ends});
+        film.write(&format!("takes/{name}.json"), words.to_string());
+        film.write(&format!("takes/{name}.wav"), wav(long));
+    }
+    let taken = film.ok("clock retake a08 takes/a08_t2 --by anna");
+    let hit = entry(&taken["data"]["bound_strikes"], "tower.hit");
+    assert_eq!((&hit["old_frame"], &hit["new_frame"]), (&json!(1008), &json!(1011)));
+    assert_eq!(entry(&taken["data"]["moved"], "towers.fall")["frame"], json!([1063, 1066]));
+    assert!(taken["data"]["frames_out_of_date"].as_str().unwrap().contains("all 1560 frames"), "{taken}");
+    assert_eq!(strike(&film.ok("clock show"), "tower.hit"), 1011);
+
+    let error = film.refused("clock retake a08 takes/a08_t3 --by anna", 6, "clock.overrun");
+    assert!(error["message"].as_str().unwrap().contains("a08 runs 140 ms into a09"), "{error}");
+    let next = error["next"].as_str().unwrap();
+    let rippled = film.ok(next.split(';').next().unwrap());
+    assert_eq!(rippled["data"]["moved_lines"].as_array().unwrap().len(), 1, "{rippled}");
+    assert_eq!(strike(&film.ok("clock show"), "tower.hit"), 1011, "a dry run");
+}
+
+#[test]
+fn two_writers_of_one_clock_meet_only_on_the_same_time() {
+    let film = Film::voice();
+    film.ok("clock set flash --at 1 --base-rev 1 --by anna");
+    film.ok("clock set cut --at 3 --base-rev 1 --by ben");
+    let error = film.refused("clock set flash --at 2 --base-rev 1 --by ben", 4, "scene.conflict");
+    assert!(error["message"].as_str().unwrap().contains("anna wrote 48000"), "{error}");
+    film.ok("clock set a1 --start 0.6 --by anna");
+    let error = film.refused("clock set a1 --start 0.7 --base-rev 3 --by ben", 4, "scene.conflict");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("lines.a1: anna wrote {\"start\":28800}") && message.contains("{\"start\":33600}"), "{message}");
+    let log = film.ok("scene log --scene clock.json");
+    assert_eq!(log["data"]["rev"], 4);
+    film.refused("scene undo --scene clock.json --by ben", 4, "scene.undo_others");
+    let undone = film.ok("scene undo --scene clock.json --by anna");
+    film.ok(next(&undone));
+    assert!(next(&undone).starts_with("rendom clock show"), "{undone}");
+}
+
+/// (files to change, commands before, command, exit, code)
+type Case = (fn() -> Film, &'static [&'static str], &'static str, i32, &'static str);
+
+const CASES: &[Case] = &[
+    (Film::model, &[], "scene set model_shot.camera.want.castle.height 4000 --by anna", 6, "camera.no_answer"),
+    (Film::model, &[], "scene set model_shot.camera.want.hall '{\"height\":20,\"x\":40}' --by anna", 6, "camera.too_many"),
+    (Film::model, &[], "scene set model_shot.camera.want '{\"person\":{\"height\":20,\"x\":40}}' --by anna", 6, "place.circle"),
+    (Film::boxes, &[], "scene set cube.yaw 1", 2, "cli.no_name"),
+    (Film::boxes, &[], "scene set parts.tower {with:{see:how tall it is}} --by anna", 2, "cli.broken_json"),
+    (Film::boxes, &[], "scene find --near cube", 2, "cli.usage"),
+    (Film::boxes, &[], "clock retake a1 takes/a1_t2 --by anna", 3, "clock.missing"),
+    (Film::voice, &[], "clock import lines2.json takes --by anna", 3, "clock.io"),
+    (Film::boxes, &["clock set end 3 --by anna"], "clock export srt", 6, "clock.no_words"),
+    (Film::voice, &[], "clock set flash --at 99 --by anna", 6, "clock.outside"),
+    (Film::boxes, &[], "probe --at 99", 3, "clock.outside"),
+    (Film::voice, &[], "clock retake a1 takes/a1_t3 --by anna", 6, "clock.overrun"),
+    (Film::voice, &[], "clock retake a9 takes/a1_t2 --by anna", 3, "clock.unknown_line"),
+    (Film::voice, &[], "probe --at nowhere", 3, "clock.unknown_strike"),
+    (Film::voice, &[], "clock set flash --on a1:bridge --by anna", 6, "clock.words"),
+    (Film::castle, &[], "scene move back/2 1 0 0 --by anna", 6, "part.member"),
+    (Film::boxes, &[], "scene move cube 0 0 1 --by anna", 6, "place.floating"),
+    (Film::castle, &[], "scene move main 1 0 0 --by anna", 6, "place.held"),
+    (Film::castle, &[], "scene set west.gap -4 --by anna", 6, "place.overlap"),
+    (Film::castle, &[], "scene set west.right_of back --by anna", 6, "place.twice"),
+    (Film::castle, &[], "scene repeat main --count 0 --along x --gap 1 --by anna", 6, "repeat.invalid"),
+    (Film::castle, &[], "scene apply \"fly main\" --by anna", 2, "scene.apply_syntax"),
+    (Film::castle, &["scene set main.yaw 1 --by ben"], "scene set main.yaw 2 --base-rev 7 --by anna", 4, "scene.conflict"),
+    (Film::castle, &[], "scene copy main west --by anna", 4, "scene.duplicate_name"),
+    (Film::castle, &[], "scene new --name other --by anna", 4, "scene.exists"),
+    (Film::castle, &["scene hold main --by ben"], "scene scale main 1.1 --by anna", 6, "scene.held"),
+    (Film::castle, &["scene lock main --why approved --by ben"], "scene scale main 1.1 --by anna", 6, "scene.locked"),
+    (Film::castle, &[], "scene rm main --by anna", 6, "scene.in_use"),
+    (Film::castle, &[], "scene new '{\"schema\": ' --scene other.json --by anna", 6, "scene.invalid_json"),
+    (Film::empty, &[], "scene show", 3, "scene.missing"),
+    (Film::empty, &[], "scene set main.yaw 1 --by anna", 3, "scene.not_found"),
+    (Film::castle, &[], "scene undo --to 77 --by anna", 3, "scene.no_revision"),
+    (Film::castle, &[], "scene swap main west --expect-rev 2 --by anna", 4, "scene.rev_conflict"),
+    (Film::castle, &["scene set main.yaw 1 --by ben"], "scene undo --by anna", 4, "scene.undo_others"),
+    (Film::castle, &[], "scene set main.hight 4 --by anna", 6, "scene.unknown_key"),
+    (Film::castle, &[], "scene show mian", 3, "scene.unknown_name"),
+    (Film::castle, &[], "scene scale main 40 --by anna", 6, "size.outside_class"),
+    (Film::castle, &[], "scene split ground --by anna", 6, "split.nothing"),
+    (
+        Film::castle,
+        &["scene add pond class=lawn size=[4,3,0.05] on=ground front_of=main gap=5 look=stone build.kind=plane repeat.count=2 repeat.along=x repeat.gap=1 --by anna"],
+        "scene split pond --by anna", 6, "split.no_seed",
+    ),
+];
+
+/// Codes that have a test of their own here.
+const ELSEWHERE: [&str; 1] = ["table.stale"];
+
+#[test]
+fn every_error_of_these_commands_is_met_and_names_a_next_step() {
+    let mut met: BTreeSet<String> = ELSEWHERE.into_iter().map(str::to_owned).collect();
+    std::thread::scope(|threads| {
+        for cases in CASES.chunks(CASES.len().div_ceil(4)) {
+            threads.spawn(move || {
+                for (film, before, line, exit, code) in cases {
+                    let film = film();
+                    film.all(before);
+                    film.refused(line, *exit, code);
+                }
+            });
+        }
+    });
+    met.extend(CASES.iter().map(|case| case.4.to_owned()));
+
+    // Those that need more than a line.
+    let film = Film::voice();
+    film.write("takes/a1_t1.wav", wav(1.4));
+    film.refused("clock show --takes takes", 6, "clock.changed_file");
+    met.insert("clock.changed_file".into());
+
+    let film = Film::boxes();
+    film.write("lamp.slang", "// the glow of OBJECT_CUBE\n");
+    film.write("scene.json", film.read("scene.json").replace(r#""seed": 1,"#, r#""seed": 1, "film": {"distance": "lamp.slang"},"#));
+    let error = film.refused("scene rename cube box --by anna", 6, "scene.shader_uses_name");
+    assert!(error["message"].as_str().unwrap().contains("lamp.slang"), "{error}");
+    met.insert("scene.shader_uses_name".into());
+
+    // Everything that the help promises for these commands, and nothing forgotten.
+    let (_, listed) = rendom(Path::new("."), "guide list errors --json");
+    let own = |one: &&Value| {
+        one["commands"].as_array().unwrap().iter().any(|command| {
+            let noun = command.as_str().unwrap().split(' ').nth(1).unwrap();
+            ["scene", "probe", "pick", "camera", "clock"].contains(&noun)
+        })
+    };
+    let promised = listed["data"]["items"].as_array().unwrap().iter().filter(own);
+    let promised: BTreeSet<String> = promised.map(|one| one["code"].as_str().unwrap().to_owned()).collect();
+    let missing: Vec<&String> = promised.difference(&met).collect();
+    assert!(missing.is_empty(), "promised, but never met here: {missing:?}");
+    let unsaid: Vec<&String> = met.difference(&promised).collect();
+    assert!(unsaid.is_empty(), "met here, but the help does not know them: {unsaid:?}");
+}

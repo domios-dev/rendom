@@ -30,13 +30,19 @@ struct WorldParams
     uint has_landed;
     uint rays;
     float pixel;         // size of a pixel one metre away
-    uint seen;           // the bit of these rays: 1 camera, 2 mirror, 4 shadow
-    uint3 unused;
+    uint seen;           // the bit of these rays, see src/world.rs
+    uint seen_dull;      // the bit of those among them that come from a dull surface
+    uint has_unlit;
+    uint only_unlit;     // 1: these rays ask for nothing else
 };
 [[vk::push_constant]] ConstantBuffer<WorldParams> params;
 
+// The bit of the ray at hand.
+static uint seen_by = params.seen;
+
 RaytracingAccelerationStructure flying;
 RaytracingAccelerationStructure landed;
+RaytracingAccelerationStructure unlit;   // pieces that light does not notice
 StructuredBuffer<PieceRest> rest;
 StructuredBuffer<PieceNow> now;
 StructuredBuffer<float> depths;      // of the relief of each object, 0: plain boxes
@@ -132,7 +138,7 @@ uint anyPiece(RaytracingAccelerationStructure pieces, bool at_rest, Ray ray)
 {
     RayDesc desc = { ray.from, 0.0, ray.way, ray.farthest };
     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q;
-    q.TraceRayInline(pieces, RAY_FLAG_NONE, params.seen, desc);
+    q.TraceRayInline(pieces, RAY_FLAG_NONE, seen_by, desc);
     uint answer = 0, seen_row = NO_PIECE;
     while (q.Proceed())
     {
@@ -154,19 +160,25 @@ uint anyPiece(RaytracingAccelerationStructure pieces, bool at_rest, Ray ray)
 //
 // Flying and landed pieces go through the same lines, one after the other: the relief is long, and
 // neighbours that stand in two copies of it wait for each other.
+//
+// What light does not notice comes last, and lies in a structure of its own. The build of a structure decides which of
+// two stones that share a face is met, and a walk along a relief ends at the nearest thing found so far. So a flake of
+// snow changes no bit of a stone behind it, and whoever has kept the stone need not know of the flake.
 Found nearestPieces(Ray ray, bool any, inout Carving carving)
 {
     Found best = { ray.farthest, NO_PIECE, false, float3(0.0) };
-    bool at_rest = params.has_flying == 0;
-    if (at_rest && params.has_landed == 0) return best;
+    bool at_rest = params.has_flying == 0, last = at_rest && params.has_landed == 0;
+    bool lone = params.has_unlit != 0 && seen_by != params.seen_dull;
+    if (last) { if (!lone) return best; at_rest = false; }
     float start = 0.0;
     uint passed = NO_PIECE, event = 0;
     while (true)
     {
         RayDesc desc = { ray.from, start, ray.way, best.t };
         RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
-        if (at_rest) q.TraceRayInline(landed, RAY_FLAG_NONE, params.seen, desc);
-        else q.TraceRayInline(flying, RAY_FLAG_NONE, params.seen, desc);
+        if (at_rest) q.TraceRayInline(landed, RAY_FLAG_NONE, seen_by, desc);
+        else if (last) q.TraceRayInline(unlit, RAY_FLAG_NONE, seen_by, desc);
+        else q.TraceRayInline(flying, RAY_FLAG_NONE, seen_by, desc);
         q.Proceed();
         bool done = q.CommittedStatus() != COMMITTED_TRIANGLE_HIT;
         if (!done)
@@ -222,8 +234,13 @@ Found nearestPieces(Ray ray, bool any, inout Carving carving)
             }
         }
         if (!done) continue;
-        if (at_rest || params.has_landed == 0) return best;
-        at_rest = true;
+        if (!last && !at_rest && params.has_landed != 0) at_rest = true;
+        else
+        {
+            if (last || !lone) return best;
+            last = true;
+            at_rest = false;
+        }
         start = 0.0;
         passed = NO_PIECE;
         event = 0;
@@ -235,7 +252,7 @@ Found nearestPieces(Ray ray, bool any, inout Carving carving)
 // The top of the plane's box, seen from both sides.
 bool meetPlane(PlaneRest plane, Ray ray, float most, out float t)
 {
-    if ((plane.seen & params.seen) == 0) { t = most; return false; }
+    if ((plane.seen & seen_by) == 0) { t = most; return false; }
     float3 from = rotateBack(plane.turn, ray.from - plane.middle), way = rotateBack(plane.turn, ray.way);
     t = (0.5 * plane.size.z - from.z) / way.z;
     float2 place = from.xy + way.xy * t;

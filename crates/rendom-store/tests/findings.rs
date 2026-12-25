@@ -221,3 +221,96 @@ fn finding_15_one_number_among_100_000_pieces_and_a_long_history() {
     assert!(old < young * 2 + Duration::from_millis(1), "{young:?} -> {old:?}");
     assert!(change < Duration::from_millis(50), "{change:?}");
 }
+
+/// The error for a broken scene file names undo, so undo has to work on it.
+#[test]
+fn undo_brings_back_the_last_good_revision_of_a_broken_file_and_keeps_its_text() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("scene.json");
+    let scene = json!({"objects": [{"name": "a", "size": [1, 1, 1]}]});
+    let options = MutateOptions::default();
+    let store = SceneStore::create(&path, scene, &NoopHook).unwrap().by("anna");
+    store.set(&[("a.size", json!([2, 2, 2]))], &options, &NoopHook).unwrap();
+    let good = std::fs::read(&path).unwrap();
+
+    let broken = "{\"objects\": [{\"name\": \"a\", ";
+    std::fs::write(&path, broken).unwrap();
+    for error in [store.load().unwrap_err(), store.rm("a", &options, &NoopHook).unwrap_err()] {
+        assert_eq!(error.code, "scene.invalid_json");
+        assert!(error.next.contains("rendom scene undo"), "{error}");
+    }
+
+    // A dry run names the file and writes nothing.
+    let dry = MutateOptions { dry_run: true, ..options.clone() };
+    let planned = store.undo(None, &dry, &NoopHook).unwrap();
+    let kept = planned.broken_kept.unwrap();
+    assert!(!kept.exists() && std::fs::read_to_string(&path).unwrap() == broken);
+    let wrong = MutateOptions { expect_rev: Some(1), ..options.clone() };
+    assert_eq!(store.undo(None, &wrong, &NoopHook).unwrap_err().code, "scene.rev_conflict");
+    assert_eq!(store.undo(Some(9), &options, &NoopHook).unwrap_err().code, "scene.no_revision");
+    assert!(!kept.exists());
+
+    let done = store.undo(None, &options, &NoopHook).unwrap();
+    assert_eq!((done.rev, done.noop, done.broken_kept.as_ref()), (2, false, Some(&kept)));
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), broken);
+    assert_eq!(std::fs::read(&path).unwrap(), good);
+    // The next bare undo is an ordinary one again.
+    assert_eq!(store.undo(None, &options, &NoopHook).unwrap().rev, 3);
+    assert_eq!(store.load().unwrap().1["objects"][0]["size"], json!([1, 1, 1]));
+
+    // To an earlier revision in one go.
+    std::fs::write(&path, broken).unwrap();
+    let back = store.undo(Some(2), &options, &NoopHook).unwrap();
+    assert_eq!((back.rev, back.broken_kept.as_ref()), (4, Some(&kept)));
+    assert_eq!(std::fs::read(&path).unwrap(), good);
+}
+
+#[test]
+fn a_broken_file_without_history_is_not_sent_to_undo() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("scene.json");
+    std::fs::write(&path, "{").unwrap();
+    let store = SceneStore::open(&path);
+    let error = store.undo(None, &MutateOptions::default(), &NoopHook).unwrap_err();
+    assert_eq!(error.code, "scene.invalid_json");
+    assert!(!error.next.contains("undo"), "{error}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{");
+}
+
+#[test]
+fn the_first_revision_carries_the_name_of_its_writer() {
+    let folder = tempfile::tempdir().unwrap();
+    let store = SceneStore::open(folder.path().join("scene.json")).by("anna");
+    let rev = store.create_here(small(), &Default::default(), &NoopHook).unwrap();
+    assert_eq!((rev, store.log().unwrap()[0].by.as_str()), (1, "anna"));
+    let again = store.create_here(small(), &Default::default(), &NoopHook).unwrap_err();
+    assert_eq!(again.code, "scene.exists");
+}
+
+#[test]
+fn set_brings_in_a_key_that_a_scene_may_leave_out() {
+    let folder = tempfile::tempdir().unwrap();
+    let store = SceneStore::create(folder.path().join("scene.json"), small(), &NoopHook).unwrap();
+    set(&store, "film.picture", json!("wash"));
+    set(&store, "clock", json!("clock.json"));
+    set(&store, "mix", json!({"file": "mix.wav"}));
+    let scene = store.load().unwrap().1;
+    assert_eq!((&scene["film"]["picture"], &scene["clock"], &scene["mix"]["file"]),
+        (&json!("wash"), &json!("clock.json"), &json!("mix.wav")));
+    let error = store.set(&[("flim.picture", json!("wash"))], &MutateOptions::default(), &NoopHook);
+    assert_eq!(error.unwrap_err().code, "scene.unknown_name");
+}
+
+/// PowerShell 5 and Notepad write a byte order mark; the change of a person must not be lost.
+#[test]
+fn a_byte_order_mark_is_no_broken_json() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("scene.json");
+    let store = SceneStore::create(&path, small(), &NoopHook).unwrap().by("anna");
+    let by_hand = small().to_string().replace("\"x\":1", "\"x\":7");
+    fs::write(&path, format!("\u{feff}{by_hand}")).unwrap();
+    let (rev, scene) = store.load().unwrap();
+    assert_eq!((rev, &scene["objects"][0]["x"]), (2, &json!(7)));
+    assert_eq!(set(&store, "shots", json!([{"name": "one"}])), 3);
+    assert_eq!(store.at(2).unwrap(), scene);
+}

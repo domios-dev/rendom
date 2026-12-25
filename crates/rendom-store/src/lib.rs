@@ -45,6 +45,7 @@ mod log;
 mod path;
 mod scene_lock;
 mod store;
+mod write;
 mod writers;
 
 pub use arrange::{

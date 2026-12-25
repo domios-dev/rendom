@@ -30,7 +30,7 @@ Run `rendom guide list qualities` (or `rendom guide list qualities draft`) for e
 
 ## Several scenes with one time file
 
-Pass `--time path/to/time.json` (or `clock.json`) to `rendom frame`, `rendom render draft`, `rendom film check`, and `rendom export clip` so multiple scene files share one timeline and strike table. Give each scene its own `--out` directory (each scene also gets its own default job queue under `<out>/.jobs/<scene>_<hash>`).
+Pass `--time path/to/clock.json` (or a plain `time.json`) to `rendom frame`, `rendom render draft`, `rendom film check`, and `rendom export clip` so multiple scene files share one timeline and strike table. Give each scene its own `--out` directory (each scene also gets its own default job queue under `<out>/.jobs/<scene>_<hash>`).
 
 ## Quality rules and checks
 

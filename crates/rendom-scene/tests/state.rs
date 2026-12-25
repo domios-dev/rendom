@@ -303,6 +303,26 @@ fn an_object_may_be_for_the_camera_or_for_mirrors_only() {
     );
 }
 
+/// `casts` is written only when it is false, so old scenes keep their identity, and a field cannot have it.
+#[test]
+fn light_may_pass_by_an_object() {
+    let word = |from: &str, casts: bool| {
+        let new = format!("{from}, \"casts\": {casts}");
+        Scene::read("scene.json", &text("scene.json").replacen(from, &new, 1))
+    };
+    let box_name = "\"name\": \"still_box\"";
+    for casts in [true, false] {
+        let scene = word(box_name, casts).unwrap();
+        assert_eq!(scene.object("still_box").unwrap().casts, casts);
+        let written = serde_json::to_string(&scene).unwrap();
+        assert_eq!(written.contains("\"casts\""), !casts);
+        assert_eq!(Scene::read("again", &written).unwrap(), scene);
+    }
+    let field = word("\"name\": \"ball\"", false).unwrap_err();
+    assert_eq!((field.code.as_str(), field.place.is_some()), ("scene.casts", true));
+}
+
+#[test]
 fn keys_whose_strikes_have_changed_places_are_an_error_and_no_value() {
     let read = |tracks: &str, camera: &str| {
         let text = text("scene.json")

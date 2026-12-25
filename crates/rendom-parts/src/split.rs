@@ -1,12 +1,15 @@
 //! The way out: the members of a part or a repeat become ordinary objects, for good.
 
 use crate::measure::Measure;
+use crate::part::{SEED, own_seed, read_parts, written};
 use crate::unfold::{Unfolded, through, unfold_value};
 use crate::{Entry, entries, name_of, refused, unknown};
 use rendom_core::random::of_element;
 use rendom_core::{Error, Name};
+use rendom_scene::TableFile;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::path::Path;
 
 /// A scene in which one part or repeat was written out.
 #[derive(Debug, Clone, PartialEq)]
@@ -22,6 +25,111 @@ pub struct Split {
 /// the stones keep the seeds they had by their old names, and everything that referred to a member
 /// refers to it by its new name. The part itself stays under `parts` for its other uses.
 pub fn split(scene: &Value, name: &str) -> Result<Split, Error> {
+    work(scene, name, None)
+}
+
+/// The same for a scene whose members have table files of other makers: it looks into them
+/// whether the stones have seeds of their own.
+pub fn split_in(folder: &Path, scene: &Value, name: &str) -> Result<Split, Error> {
+    work(scene, name, Some(folder))
+}
+
+/// Does this object repeat a part? Then it can be split in two steps.
+pub fn repeats_a_part(scene: &Value, name: &str) -> bool {
+    let mut objects = entries(scene, "objects");
+    objects.any(|entry| name_of(entry) == name && ["repeat", "part"].iter().all(|key| entry.contains_key(*key)))
+}
+
+/// The first step: each copy of a repeated part becomes an object of its own that still uses the
+/// part. Places and sizes stay. A copy keeps the value that the knob `seed` had; stones that take
+/// their pattern from the name of their object alone get another one.
+pub fn split_copies(scene: &Value, name: &str) -> Result<Split, Error> {
+    let before = unfold_value(scene)?;
+    let index = entries(scene, "objects").position(|entry| name_of(entry) == name);
+    let index = index.filter(|_| repeats_a_part(scene, name)).ok_or_else(|| {
+        refused("split.nothing", format!("\"{name}\" does not repeat a part"), "rendom scene show")
+    })?;
+    let mine = || before.made.iter().filter(|(_, origin)| origin.object == name);
+    let mut names = BTreeMap::new();
+    let mut to_copy = BTreeMap::new();
+    for (old, origin) in mine() {
+        let Some(copy) = origin.copy else { continue };
+        let member = origin.member.as_ref().map(|member| format!("/{member}")).unwrap_or_default();
+        names.insert(old.clone(), format!("{name}_{copy}{member}"));
+        if origin.member.is_some() {
+            to_copy.insert(old.clone(), format!("{name}/{copy}"));
+        }
+    }
+    let taken = |new: &&String| {
+        let mut all = entries(scene, "objects").chain(entries(scene, "groups"));
+        all.any(|entry| name_of(entry) == *new)
+    };
+    if let Some(new) = names.values().find(taken) {
+        return Err(refused(
+            "scene.duplicate_name",
+            format!("a copy would become \"{new}\", and this name is used already"),
+            format!("rendom scene rename {new} <another name>"),
+        ));
+    }
+
+    // The same scene with plain boxes for the copies: so the repeat is written out, not the part.
+    let mut boxes = scene.clone();
+    let objects = entries(scene, "objects").enumerate().map(|(i, entry)| {
+        let mut entry = ordinary(entry, &to_copy, &before);
+        if i == index {
+            entry.remove("part");
+            entry.remove("with");
+        }
+        Value::Object(entry)
+    });
+    boxes["objects"] = objects.collect();
+    if scene.get("groups").is_some() {
+        boxes["groups"] = entries(scene, "groups").map(|group| rename_group(group, &to_copy)).collect();
+    }
+    let boxes = unfold_value(&boxes)?;
+
+    let source = entries(scene, "objects").nth(index).expect("it was found above");
+    let part = read_parts(scene)?.remove(source["part"].as_str().unwrap_or_default());
+    let knob = part.iter().flat_map(|part| &part.knobs).find(|knob| knob.name == SEED).cloned();
+    let mut after = scene.clone();
+    let mut objects = Vec::new();
+    for (i, entry) in entries(scene, "objects").enumerate() {
+        if i != index {
+            objects.push(Value::Object(ordinary(entry, &names, &boxes)));
+            continue;
+        }
+        for made in entries(&boxes.scene, "objects").skip(boxes.became[i].start).take(boxes.became[i].len()) {
+            let mut copy = ordinary(made, &names, &boxes);
+            // A box was given no stones of its own; the part has them.
+            copy.remove("build");
+            copy.insert("part".into(), source["part"].clone());
+            let mut with = source.get("with").cloned().unwrap_or_else(|| json!({}));
+            if let Some(knob) = knob.as_ref().filter(|_| with.get(SEED).is_none())
+                && let Some(seed) = own_seed(name_of(made), knob)
+            {
+                with[SEED] = written(&seed);
+            }
+            if with != json!({}) {
+                copy.insert("with".into(), with);
+            }
+            objects.push(copy.into());
+        }
+    }
+    after["objects"] = objects.into();
+    let whole = entries(&boxes.scene, "groups").filter(|group| name_of(group) == name);
+    let groups: Vec<Value> =
+        entries(scene, "groups").chain(whole).map(|group| rename_group(group, &names)).collect();
+    if !groups.is_empty() {
+        after["groups"] = groups.into();
+    }
+    if let Some(shots) = after.get_mut("shots").and_then(Value::as_array_mut) {
+        shots.iter_mut().for_each(|shot| rename_shot(shot, &names));
+    }
+    unfold_value(&after)?;
+    Ok(Split { scene: after, names: names.into_iter().collect() })
+}
+
+fn work(scene: &Value, name: &str, folder: Option<&Path>) -> Result<Split, Error> {
     let before = unfold_value(scene)?;
     let index = entries(scene, "objects").position(|entry| name_of(entry) == name);
     let Some(index) = index else {
@@ -78,7 +186,7 @@ pub fn split(scene: &Value, name: &str) -> Result<Split, Error> {
             .take(before.became[i].len())
         {
             let mut entry = ordinary(made);
-            write_seed(&mut entry, name_of(made))?;
+            write_seed(&mut entry, name_of(made), folder)?;
             objects.push(entry.into());
         }
     }
@@ -188,7 +296,7 @@ fn rename_shot(shot: &mut Value, names: &BTreeMap<String, String>) {
 
 /// Stones without a seed of their own take it from the name of their object. The name changes, so
 /// the seed is written down.
-fn write_seed(entry: &mut Entry, old: &str) -> Result<(), Error> {
+fn write_seed(entry: &mut Entry, old: &str, folder: Option<&Path>) -> Result<(), Error> {
     let object = Name::new(old)?.object_id().0;
     let build = entry
         .entry("build")
@@ -197,6 +305,28 @@ fn write_seed(entry: &mut Entry, old: &str) -> Result<(), Error> {
         .get("kind")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    if let Some(table) = build.get("table") {
+        // A table that was made for the scene always has seeds.
+        if table.get("made_by").is_some() {
+            return Ok(());
+        }
+        if let Some(file) = table.get("file").and_then(Value::as_str) {
+            let has_seeds = folder.is_some_and(|folder| {
+                let table = TableFile::read_file(folder.join(file));
+                table.is_ok_and(|table| table.columns.u32s("seed").is_some())
+            });
+            return match has_seeds {
+                true => Ok(()),
+                false => Err(refused(
+                    "split.no_seed",
+                    format!(
+                        "no column \"seed\" was found in \"{file}\" of \"{old}\": its stones take their seeds from its name, so the picture would change"
+                    ),
+                    "add the column \"seed\", or let the scene make the table: \"made_by\"",
+                )),
+            };
+        }
+    }
     let (table, ids) = match kind {
         "solid" => ("extra", vec![1]),
         "pieces" | "points" => {

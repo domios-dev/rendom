@@ -44,7 +44,7 @@ A scene file is one JSON object. Unknown keys are refused with file and line (`s
 ## Object keys and `build.kind`
 
 Required: `name` (no dots), `class` (string), `size` (`[x, y, z]` in metres, all > 0), `at` (`[x, y, z]` in metres), `look` (key in `looks`).
-Optional: `yaw` (degrees around Z, default `0`), `seen` (`"both"`, `"direct"`: the camera sees it but no mirror does, `"mirror"`: only mirrors show it, and it casts no shadow and no light; not for `field`; default `"both"`), `size_reason` (string), `build` (default `{"kind": "solid"}`, a box of `size`).
+Optional: `yaw` (degrees around Z, default `0`), `seen` (`"both"`, `"direct"`: the camera sees it but no mirror does, `"mirror"`: only mirrors show it, and it casts no shadow and no light; not for `field`; default `"both"`), `casts` (default `true`; `false`: light does not notice it, so it casts no shadow, throws no light back and a glowing one lights nothing, while the camera and mirrors see it as before; for small things in the air such as snow, dust, sparks or birds; not for `field`), `size_reason` (string), `build` (default `{"kind": "solid"}`, a box of `size`).
 
 Five `build.kind` values:
 - `"solid"` (default when `"build"` is omitted): one box of `size`. Optional `extra` (1-row attribute table) and `operators`.
@@ -59,5 +59,7 @@ Five `build.kind` values:
 - Piece/point `table` values count from the object's `at` with `yaw = 0` (object space).
 - Large tables can live outside `scene.json`: `"table": {"file": "tables/wall.json", "digest": "<sha256>"}`.
   The external file uses `"schema": "rendom.table/1"` with `maker` (`script`, `parameters`, `digest`) and `columns`.
+
+This is the plain form. The written form, with relations, parts and repeats, works in the same commands: `rendom guide parts`.
 
 Next: `rendom guide sizes`, `rendom guide places`, `rendom guide motions`.

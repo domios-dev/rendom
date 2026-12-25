@@ -1,0 +1,663 @@
+//! `rendom probe`, `rendom pick` and `rendom camera solve`: what is where, in numbers.
+
+use crate::commands::words::{Words, tidy};
+use crate::commands::{log, moment};
+use crate::load::{self, Laid, wishes};
+use crate::table::{Action, Arg, Command, ErrorDoc, Example};
+use rendom_core::math::dot;
+use rendom_core::{Envelope, Error, Failure, FilmTime, FrameRate, Name, Strikes, Tick};
+use rendom_gpu::{Device, DeviceOptions};
+use rendom_layout::{
+    InFrame, ObjectProbe, ScreenBox, default_probe_targets, nearest_names, probe_at, probe_range, probe_shot,
+};
+use rendom_render::{Film, Quality, Renderer};
+use rendom_scene::{CameraKey, FrameState, state_at};
+use serde_json::{Value, json};
+use std::path::Path;
+
+type Answer = Result<(Value, Vec<String>), Error>;
+
+pub const SCENE: Arg = Arg {
+    name: "--scene",
+    value: "FILE",
+    required: false,
+    unit: "path",
+    default: "scene.json in this folder",
+    about: "The scene file.",
+};
+
+pub const TIME: Arg = Arg {
+    name: "--time",
+    value: "FILE",
+    required: false,
+    unit: "path",
+    default: "clock.json beside the scene, else time.json there",
+    about: "Times of the film, if they lie elsewhere.",
+};
+
+const AT: Arg = Arg {
+    name: "--at",
+    value: "T",
+    required: false,
+    unit: "frame (20f), seconds (1.5), or strike (box.hit+0.2)",
+    default: "none",
+    about: "One moment.",
+};
+
+const UNKNOWN_NAME: ErrorDoc = ErrorDoc {
+    code: "scene.unknown_name",
+    failure: Failure::NotFound,
+    when: "Nothing in the scene has this name; the answer gives the nearest names.",
+};
+
+const NO_SCENE: ErrorDoc = ErrorDoc {
+    code: "scene.missing",
+    failure: Failure::NotFound,
+    when: "There is no such scene file.",
+};
+
+const UNKNOWN_STRIKE: ErrorDoc = ErrorDoc {
+    code: "clock.unknown_strike",
+    failure: Failure::NotFound,
+    when: "The time file has no strike of this name.",
+};
+
+const OUTSIDE: ErrorDoc = ErrorDoc {
+    code: "clock.outside",
+    failure: Failure::NotFound,
+    when: "No shot runs at this moment, or it lies outside the film.",
+};
+
+pub const COMMANDS: &[Command] = &[
+    Command {
+        path: &["probe"],
+        topic: "changing",
+        summary: "Is it there, is it in the picture, what does it stand on.",
+        usage: "rendom probe [NAME...] [--at T | --range A..B | --shot NAME] [--scene FILE] [--time FILE]",
+        args: &[
+            Arg {
+                name: "[name...]",
+                value: "",
+                required: false,
+                unit: "objects, groups, copies (tower/3)",
+                default: "every person, and what the cameras want",
+                about: "What to ask about.",
+            },
+            AT,
+            Arg {
+                name: "--range",
+                value: "A..B",
+                required: false,
+                unit: "two moments",
+                default: "none",
+                about: "Every frame between them; the answer is the worst one.",
+            },
+            Arg {
+                name: "--shot",
+                value: "NAME",
+                required: false,
+                unit: "name of a shot",
+                default: "every shot",
+                about: "Every frame of one shot; the answer is the worst one.",
+            },
+            SCENE,
+            TIME,
+        ],
+        example: Example {
+            command: "rendom probe still_box --at 1.5",
+            needs_gpu: false,
+            expect: "For each name in_frame (yes, part, no), screen box in points, stands_on, gap_m, size_m. Over several frames also bad_frames and the first and last of them.",
+        },
+        errors: &[UNKNOWN_NAME, UNKNOWN_STRIKE, OUTSIDE, NO_SCENE],
+        next: "If something is outside, the answer names the change that brings it back.",
+        needs_gpu: false,
+        run: Action::Json(|rest| run(0, rest, probe)),
+    },
+    Command {
+        path: &["pick"],
+        topic: "changing",
+        summary: "What is at this point of the picture: object, stone, look, distance.",
+        usage: "rendom pick --at T --screen X Y [--scene FILE] [--time FILE]",
+        args: &[
+            Arg {
+                required: true,
+                default: "none (required)",
+                ..AT
+            },
+            Arg {
+                name: "--screen",
+                value: "X Y",
+                required: true,
+                unit: "points: 0 0 is the upper left corner, 100 100 the lower right one",
+                default: "none (required)",
+                about: "The point of the picture.",
+            },
+            SCENE,
+            TIME,
+        ],
+        example: Example {
+            command: "rendom pick --at 1.5 --screen 50 60",
+            needs_gpu: true,
+            expect: "data.object, data.stone, data.look and data.distance_m; object is null where nothing is.",
+        },
+        errors: &[
+            UNKNOWN_STRIKE,
+            OUTSIDE,
+            NO_SCENE,
+            ErrorDoc {
+                code: "table.stale",
+                failure: Failure::Refused,
+                when: "The stones of an object are out of date; the answer names the command that makes them.",
+            },
+        ],
+        next: "Look at the object it names: rendom scene show NAME.",
+        needs_gpu: true,
+        run: Action::Json(|rest| run(1, rest, pick)),
+    },
+    Command {
+        path: &["camera", "solve"],
+        topic: "changing",
+        summary: "Where the wishes of a shot put the camera; changes nothing.",
+        usage: "rendom camera solve [SHOT] [--at T] [--scene FILE] [--time FILE]",
+        args: &[
+            Arg {
+                name: "[shot]",
+                value: "",
+                required: false,
+                unit: "name of a shot",
+                default: "the first shot",
+                about: "The shot.",
+            },
+            Arg {
+                default: "the first key of the shot",
+                about: "The camera at this moment, also between two keys.",
+                ..AT
+            },
+            SCENE,
+            TIME,
+        ],
+        example: Example {
+            command: "rendom camera solve near",
+            needs_gpu: false,
+            expect: "data.pos, data.target, data.vfov, and data.wishes with asked and got for each wish.",
+        },
+        errors: &[
+            UNKNOWN_NAME,
+            NO_SCENE,
+            ErrorDoc {
+                code: "camera.no_answer",
+                failure: Failure::Refused,
+                when: "The wishes cannot be met, or one is written wrongly; the answer names it.",
+            },
+            ErrorDoc {
+                code: "camera.too_many",
+                failure: Failure::Refused,
+                when: "More than three wishes, or wishes about two things.",
+            },
+            ErrorDoc {
+                code: "place.circle",
+                failure: Failure::Refused,
+                when: "The camera wants a thing that is itself placed by the screen.",
+            },
+            OUTSIDE,
+        ],
+        next: "Ask what is in the picture: rendom probe --shot SHOT.",
+        needs_gpu: false,
+        run: Action::Json(|rest| run(2, rest, solve)),
+    },
+];
+
+fn run(index: usize, rest: &[String], work: fn(&Words) -> Answer) -> Envelope {
+    let command = &COMMANDS[index];
+    match Words::read(command, rest) {
+        Ok(words) => words.envelope(command.name(), work(&words)),
+        Err(error) => Envelope {
+            command: command.name(),
+            result: Err(error),
+        },
+    }
+}
+
+/// The times of the film; without a time file 24 frames per second up to the end of the last shot.
+fn film_time(words: &Words, laid: &Laid) -> Result<FilmTime, Error> {
+    if let Some(time) = words.time()? {
+        return Ok(time);
+    }
+    let strikes = Strikes::default();
+    let mut end = Tick(0);
+    for shot in &laid.solved.scene.shots {
+        end = end.max(shot.to.resolve(&strikes)?);
+    }
+    Ok(FilmTime {
+        rate: FrameRate::new(24, 1)?,
+        end,
+        strikes,
+    })
+}
+
+/// A probe with what was counted over several frames.
+type Probed = (Name, ObjectProbe, Value);
+
+fn probe(words: &Words) -> Answer {
+    let given = ["--at", "--range", "--shot"].iter().filter(|flag| words.has(flag)).count();
+    if given > 1 {
+        return Err(words.wrong("take one of --at, --range and --shot"));
+    }
+    let laid = Laid::read(&words.scene(), &words.strikes()?)?;
+    let time = film_time(words, &laid)?;
+    let solved = &laid.solved;
+    let mut names: Vec<&str> = words.plain.iter().map(String::as_str).collect();
+    if names.is_empty() && default_probe_targets(solved).is_empty() {
+        // Nobody is there and no camera wants anything: then every thing but the ground.
+        let things = solved.scene.objects.iter().filter(|object| object.class != "stage");
+        for object in things {
+            let owner = laid.owner(object.name.as_str());
+            if !names.contains(&owner) {
+                names.push(owner);
+            }
+        }
+    }
+    let counted = |found: std::collections::BTreeMap<Name, rendom_layout::RangeProbe>,
+                   shot: Option<&str>|
+     -> Vec<Probed> {
+        let one = |(name, range): (Name, rendom_layout::RangeProbe)| {
+            let mut counts = json!({
+                "bad_frames": range.bad_frames,
+                "total_frames": range.total_frames,
+                "first_bad_frame": range.first_bad_frame,
+                "last_bad_frame": range.last_bad_frame,
+            });
+            if let Some(shot) = shot {
+                counts["shot"] = json!(shot);
+            }
+            (name, range.worst, counts)
+        };
+        found.into_iter().map(one).collect()
+    };
+    let mut found: Vec<Probed> = Vec::new();
+    if let Some(at) = words.get("--at") {
+        let when = moment(at, Some(&time))?;
+        let probed = probe_at(solved, &time.strikes, &when, Some(at), Some(time.rate), &names)?;
+        found.extend(probed.into_iter().map(|(name, probe)| (name, probe, json!({}))));
+    } else if let Some(range) = words.get("--range") {
+        let (from, to) = range
+            .split_once("..")
+            .ok_or_else(|| words.wrong(format!("--range {range} is not A..B")))?;
+        let [from, to] = [moment(from, Some(&time))?, moment(to, Some(&time))?];
+        found = counted(probe_range(solved, &time, &from, &to, &names)?, None);
+    } else {
+        let shots = match words.get("--shot") {
+            Some(shot) => vec![shot],
+            None => solved.scene.shots.iter().map(|shot| shot.name.as_str()).collect(),
+        };
+        for shot in shots {
+            for one in counted(probe_shot(solved, &time, shot, &names)?, Some(shot)) {
+                let worse = |old: &Probed| one.1.inside_share < old.1.inside_share;
+                match found.iter_mut().find(|(name, ..)| *name == one.0) {
+                    Some(old) if worse(old) => *old = one,
+                    Some(_) => {}
+                    None => found.push(one),
+                }
+            }
+        }
+    }
+
+    let mut data = json!({});
+    let mut next = Vec::new();
+    for (name, mut probe, counts) in found {
+        probe.next = repairs(&laid, &words.scene(), &name, &probe, &time);
+        next.extend(probe.next.clone());
+        let mut one = tidy(json!(probe));
+        if let (Some(one), Some(counts)) = (one.as_object_mut(), counts.as_object()) {
+            one.extend(counts.clone());
+            // What only a picture could tell, and what there is nothing to say about.
+            let empty = |key: &str, value: &Value| match key {
+                "next" | "covered" | "contrast" | "null_because" => true,
+                "first_bad_frame" | "last_bad_frame" => value.is_null(),
+                "maybe_covered_by" => *value == json!([]),
+                _ => false,
+            };
+            one.retain(|key, value| !empty(key, value));
+            let is_person = solved.scene.object(name.as_str()).is_some_and(|object| object.class == "person");
+            let why = match (&words.plain[..], is_person, solved.wanted_subjects.contains(&name)) {
+                ([_, ..], ..) => "you named it",
+                (_, true, _) => "a person is always asked for; name others: rendom probe NAME",
+                (_, _, true) => "the camera of a shot wishes it; name others: rendom probe NAME",
+                _ => "there is no person and no wish, so all but the ground is asked for",
+            };
+            one.insert("why".into(), json!(why));
+            let frames = counts.get("total_frames").unwrap_or(&Value::Null);
+            let moment = match (counts.get("shot").and_then(Value::as_str), words.get("--range")) {
+                (Some(shot), _) => format!("the worst of the {frames} frames of shot {shot}"),
+                (_, Some(range)) => format!("the worst of the {frames} frames of {range}"),
+                _ => "the time you gave".to_owned(),
+            };
+            one.insert("why_this_frame".into(), json!(moment));
+        }
+        data[name.as_str()] = one;
+    }
+    next.dedup();
+    if next.is_empty() {
+        let middle = data.as_object().and_then(|all| all.values().next()?["tick"].as_i64());
+        let frame = middle.map_or(0, |tick| time.rate.tick_to_frame(Tick(tick)));
+        next.push(format!("rendom frame --at {frame}f"));
+    }
+    Ok((data, next))
+}
+
+/// The commands that bring a thing back into the picture or onto its ground. They change the
+/// object of the text, not one member of it.
+fn repairs(laid: &Laid, scene_file: &Path, name: &Name, probe: &ObjectProbe, time: &FilmTime) -> Vec<String> {
+    let owner = laid.owner(name.as_str());
+    let written = |list: &str| -> Value {
+        let list = laid.written.get(list).and_then(Value::as_array);
+        list.into_iter().flatten().find(|one| one["name"] == owner).cloned().unwrap_or_default()
+    };
+    let (object, is_group) = (written("objects"), !written("groups").is_null());
+    let mut next = Vec::new();
+    let screen = probe.screen.filter(|_| matches!(probe.in_frame, InFrame::Part | InFrame::No));
+    let state = state_at(&laid.solved.scene, &time.strikes, probe.tick).ok();
+    if let Some(screen) = screen {
+        let camera = state.as_ref().and_then(|state| camera_for(laid, scene_file, name, screen, probe, state, time));
+        let wide = screen.width();
+        // A little room to the edge of the picture.
+        let wanted = screen.mid_x().clamp((wide / 2.0 + 5.0).min(50.0), (95.0 - wide / 2.0).max(50.0));
+        let aside = wanted - screen.mid_x();
+        if let Some(camera) = camera {
+            next.push(camera);
+        } else if aside.abs() > 1e-6 && !object["screen"].is_null() {
+            next.push(format!("rendom scene set {owner}.screen.x {:.0} --dry-run", wanted));
+        } else if let Some(state) = state.as_ref().filter(|_| aside.abs() > 1e-6) {
+            let [across, down] = laid.solved.scene.frame.map(f64::from);
+            let half = f64::from(state.camera.vfov).to_radians() * 0.5;
+            let metres = aside / 100.0 * 2.0 * probe.depth_m * half.tan() * across / down;
+            // The picture's right in the world.
+            let right = state.camera.axes()[0];
+            let [x, y] = [right[0], right[1]].map(|way| (f64::from(way) * metres * 10.0).round() / 10.0);
+            let has = |key: &str| object.get(key).is_some();
+            let numbered = has("at") || ((has("left_of") || has("right_of")) && y == 0.0);
+            if [x, y] == [0.0, 0.0] {
+                // Less than anybody would see.
+            } else if numbered || is_group {
+                next.push(format!("rendom scene move {owner} {x} {y} 0 --dry-run"));
+            } else {
+                let old = |axis: usize| object["aside"].get(axis).and_then(Value::as_f64).unwrap_or(0.0);
+                let [x, y] = [x + old(0), y + old(1)].map(|metres| (metres * 10.0).round() / 10.0);
+                next.push(format!("rendom scene set {owner}.aside [{x},{y}] --dry-run"));
+            }
+        }
+        if next.is_empty()
+            && let Some(state) = &state
+        {
+            next.push(format!("rendom camera solve {}", state.shot));
+        }
+    } else if probe.in_frame == InFrame::No {
+        if let Some(state) = state {
+            next.push(format!("rendom camera solve {}", state.shot));
+        }
+    } else if probe.in_frame == InFrame::Unknown {
+        next.push(format!("rendom frame --at {}f", time.rate.tick_to_frame(probe.tick)));
+    }
+    if let Some(gap) = probe.gap_m.filter(|gap| gap.abs() > 0.011) {
+        if object.get("on").is_some() {
+            next.push(format!("rendom scene set {owner}.lift 0 --dry-run"));
+        } else if object.get("at").is_some() {
+            next.push(format!("rendom scene move {owner} 0 0 {} --dry-run", tidy(json!(-gap))));
+        }
+    }
+    next
+}
+
+/// The camera is changed, not the thing, if a wish holds the thing where it is in the picture, if
+/// it is too large for the picture, or if it is cut above or below.
+fn camera_for(
+    laid: &Laid,
+    scene_file: &Path,
+    name: &Name,
+    screen: ScreenBox,
+    probe: &ObjectProbe,
+    state: &FrameState,
+    time: &FilmTime,
+) -> Option<String> {
+    let shot = laid.solved.scene.shots.iter().find(|shot| shot.name == state.shot)?;
+    let at_or_before = |key: &&CameraKey| key.at.resolve(&time.strikes).is_ok_and(|at| at <= probe.tick);
+    let key = shot.camera.iter().take_while(at_or_before).count().saturating_sub(1);
+    let all = wishes(&laid.written);
+    let mut of_shot = all.iter().filter(|wish| wish.shot == state.shot.as_str() && wish.key == key);
+    let owner = laid.owner(name.as_str());
+    if let Some(wish) = of_shot.clone().find(|wish| wish.thing == owner || wish.thing == name.as_str()) {
+        return Some(match laid.height_that_fits(scene_file, wish, probe.tick) {
+            Some(height) if height < wish.height => format!("rendom scene set {} {height} --dry-run", wish.path),
+            _ => format!("rendom scene set {} 50 --dry-run", wish.path.replace(".height", ".x")),
+        });
+    }
+    let (wide, high) = (screen.width(), screen.height());
+    let up_or_down = screen.y0 < 0.0 || screen.y1 > 100.0;
+    if wide <= 95.0 && high <= 95.0 && !up_or_down {
+        return None;
+    }
+    if of_shot.next().is_some() {
+        // The camera follows another thing: smaller there means more round it.
+        let wish = all.iter().find(|wish| wish.shot == state.shot.as_str() && wish.key == key)?;
+        let times = (90.0 / wide.max(high)).min(0.9);
+        return Some(format!("rendom scene set {} {:.0} --dry-run", wish.path, (wish.height * times).max(1.0)));
+    }
+    let written = laid.written["shots"].as_array()?.iter().find(|one| one["name"] == state.shot.as_str())?;
+    let step = if written["camera"].is_array() { format!(".{key}") } else { String::new() };
+    let camera = &shot.camera.get(key)?.camera;
+    let round = |x: f64| (x * 10.0).round() / 10.0;
+    if wide > 95.0 || high > 95.0 {
+        // So far back on its own line that nine tenths of the picture hold it.
+        let times = wide.max(high) / 90.0;
+        let back = |i: usize| {
+            let (from, to) = (f64::from(camera.target[i]), f64::from(camera.pos[i]));
+            round(from + (to - from) * times)
+        };
+        return Some(format!(
+            "rendom scene set {}.camera{step}.pos [{},{},{}] --dry-run",
+            state.shot, back(0), back(1), back(2)
+        ));
+    }
+    let off = screen.mid_y() - screen.mid_y().clamp(high / 2.0 + 5.0, 95.0 - high / 2.0);
+    let far = (0..3).map(|i| f64::from(camera.target[i] - camera.pos[i]).powi(2)).sum::<f64>().sqrt();
+    let metres = off / 100.0 * 2.0 * far * (f64::from(camera.vfov).to_radians() * 0.5).tan();
+    let z = round(f64::from(camera.target[2]) - metres);
+    Some(format!("rendom scene set {}.camera{step}.target.z {z} --dry-run", state.shot))
+}
+
+/// What of the wished things the edge of the picture cuts off, and the height that would fit.
+fn cut_off(laid: &Laid, scene_file: &Path, shot: &rendom_scene::Shot, at: Option<Tick>) -> Result<(Vec<Value>, Vec<String>), Error> {
+    let (mut cut, mut next) = (Vec::new(), Vec::new());
+    for wish in wishes(&laid.written).iter().filter(|wish| wish.shot == shot.name.as_str()) {
+        let Some(key) = shot.camera.get(wish.key) else {
+            continue;
+        };
+        let tick = key.at.resolve(&laid.strikes)?;
+        if at.is_some_and(|at| at != tick) {
+            continue;
+        }
+        let Some(screen) = laid.on_screen(&wish.thing, tick) else {
+            continue;
+        };
+        let edges = [("left", screen.x0 < 0.0), ("right", screen.x1 > 100.0), ("top", screen.y0 < 0.0), ("bottom", screen.y1 > 100.0)];
+        let sides: Vec<&str> = edges.iter().filter(|(_, cut)| *cut).map(|(side, _)| *side).collect();
+        if sides.is_empty() {
+            continue;
+        }
+        let fits = laid.height_that_fits(scene_file, wish, tick);
+        cut.push(json!({"thing": wish.thing, "at": key.at, "sides": sides, "screen": screen, "height": wish.height, "height_that_fits": fits}));
+        next.extend(fits.map(|height| format!("rendom scene set {} {height} --dry-run", wish.path)));
+    }
+    Ok((cut, next))
+}
+
+fn solve(words: &Words) -> Answer {
+    if words.plain.len() > 1 {
+        return Err(words.wrong("one shot at a time"));
+    }
+    let laid = Laid::read(&words.scene(), &words.strikes()?)?;
+    let time = film_time(words, &laid)?;
+    let shots = &laid.solved.scene.shots;
+    let named = words.plain.first();
+    let shot = match named {
+        Some(name) => shots.iter().find(|shot| shot.name.as_str() == name),
+        None => shots.first(),
+    };
+    let shot = shot.ok_or_else(|| {
+        let known = shots.iter().map(|shot| shot.name.as_str());
+        let near = nearest_names(named.map_or("", String::as_str), known, 5).join(", ");
+        Error::new(
+            Failure::NotFound,
+            "scene.unknown_name",
+            format!("no shot \"{}\"; nearest: {near}", named.map_or("", String::as_str)),
+            "rendom scene show",
+        )
+    })?;
+    let reports = laid.solved.camera_reports.get(&shot.name).cloned().unwrap_or_default();
+    let mut data = match words.get("--at") {
+        None => json!(reports.first()),
+        Some(at) => {
+            let tick = moment(at, Some(&time))?.resolve(&time.strikes)?;
+            let state = state_at(&laid.solved.scene, &time.strikes, tick)?;
+            if state.shot != shot.name {
+                return Err(Error::new(
+                    Failure::NotFound,
+                    "clock.outside",
+                    format!("{at} lies in shot \"{}\", not in \"{}\"", state.shot, shot.name),
+                    format!("rendom camera solve {} --at {at}", state.shot),
+                ));
+            }
+            let mut wishes = json!([]);
+            for (key, report) in shot.camera.iter().zip(&reports) {
+                if key.at.resolve(&time.strikes)? == tick {
+                    wishes = json!(report.wishes);
+                }
+            }
+            let camera = state.camera;
+            json!({"pos": camera.pos, "target": camera.target, "vfov": camera.vfov, "shift": camera.shift, "wishes": wishes})
+        }
+    };
+    if reports.len() > 1 && !words.has("--at") {
+        let keys = shot.camera.iter().zip(&reports);
+        data["keys"] = keys
+            .map(|(key, report)| json!({"at": key.at, "pos": report.pos, "target": report.target, "wishes": report.wishes}))
+            .collect();
+    }
+    data["shot"] = json!(shot.name);
+    let at = words.get("--at").map(|at| moment(at, Some(&time))?.resolve(&time.strikes)).transpose()?;
+    let (cut, mut next) = cut_off(&laid, &words.scene(), shot, at)?;
+    if !cut.is_empty() {
+        data["cut_by_the_edge"] = json!(cut);
+        data["note"] = json!("all wishes are met, and still the picture does not show the whole of it");
+    }
+    next.push(format!("rendom probe --shot {}", shot.name));
+    Ok((tidy(data), next))
+}
+
+/// The largest picture of this shape with whole pixels, not higher than a draft.
+fn size_of(frame: [u32; 2]) -> [u32; 2] {
+    let (mut a, mut b) = (frame[0].max(1), frame[1].max(1));
+    while b > 0 {
+        (a, b) = (b, a % b);
+    }
+    let [across, down] = [frame[0] / a, frame[1] / a];
+    let times = (960 / across.max(down).max(1)).max(1);
+    [across * times, down * times]
+}
+
+fn pick(words: &Words) -> Answer {
+    words.exactly::<0>("no words but flags")?;
+    let point = words.get("--screen").ok_or_else(|| words.wrong("--screen X Y is missing"))?;
+    let at = words.get("--at").ok_or_else(|| words.wrong("--at T is missing"))?;
+    let numbers: Vec<f64> = point.split(' ').filter_map(|word| word.parse().ok()).collect();
+    let [x, y] = numbers[..] else {
+        return Err(words.wrong(format!("--screen {point} is not two numbers")));
+    };
+    if ![x, y].iter().all(|v| (0.0..=100.0).contains(v)) {
+        return Err(words.wrong(format!("--screen {point} is outside the picture, 0 to 100")));
+    }
+    let path = words.scene();
+    let laid = Laid::read(&path, &words.strikes()?)?;
+    let time = film_time(words, &laid)?;
+    let loaded = load::scene(&path, || Ok(time.strikes.clone()))?;
+    let scene = &loaded.scene;
+    let tick = moment(at, Some(&time))?.resolve(&time.strikes)?;
+    let frame = u32::try_from(time.rate.tick_to_frame(tick)).unwrap_or(u32::MAX);
+
+    let quality = Quality {
+        size: size_of(scene.frame),
+        samples: 1,
+        ..Quality::named(Quality::DEFAULT)?
+    };
+    let gpu = Device::new(DeviceOptions::default()).map_err(rendom_render::error::of_card)?;
+    let folder = path.parent().unwrap_or(Path::new("."));
+    let film = Film { scene, time: &time, folder };
+    let mut renderer = Renderer::new(&gpu, film, &quality)?;
+    let started = renderer.start(frame)?;
+    let drawn = renderer.finish(started)?;
+    log("pick", format!("frame {frame}, one sample, {:.1} ms on the card", drawn.report.gpu_ms));
+
+    let [width, height] = quality.size;
+    let cell = |share: f64, count: u32| ((share / 100.0 * f64::from(count)) as u32).min(count - 1);
+    let [across, down] = [cell(x, width), cell(y, height)];
+    let index = (down * width + across) as usize;
+    let layer = |name: &str| {
+        drawn.frame.layer(name).map(|layer| layer.image()).ok_or_else(|| {
+            Error::new(Failure::Engine, "render.no_layer", format!("the frame has no layer {name}"), "this is a fault of the engine, not of the scene")
+        })
+    };
+    let ids = layer("ids")?.pixels().as_u32();
+    let depths = layer("depth")?.pixels().as_f32();
+    let (Some([object, stone]), Some(depth)) = (
+        ids.and_then(|ids| ids.get(2 * index..2 * index + 2)?.first_chunk().copied()),
+        depths.and_then(|depths| depths.get(index).copied()),
+    ) else {
+        return Err(Error::new(
+            Failure::Engine,
+            "render.no_layer",
+            "the layers of the frame have another form",
+            "this is a fault of the engine, not of the scene",
+        ));
+    };
+
+    let mut data = json!({
+        "at": at, "frame": frame, "screen": [x, y], "pixel": [across, down],
+        "object": null, "stone": null, "look": null, "distance_m": null,
+    });
+    let Some(object) = scene.objects.iter().find(|one| one.id().0 == object && object != 0) else {
+        data["what"] = json!("nothing is there: the ray meets no object, only sky or air");
+        return Ok((data, vec!["rendom probe".into()]));
+    };
+    let state = state_at(scene, &time.strikes, time.rate.frame_to_tick(i64::from(frame)))?;
+    let place = [across, down].map(|cell| cell as f32 + 0.5);
+    let place = [place[0] / width as f32, place[1] / height as f32];
+    let way = state.camera.direction(place, width as f32 / height as f32);
+    let distance = depth / dot(way, state.camera.axes()[1]);
+
+    let name = object.name.as_str();
+    let owner = laid.owner(name);
+    data["object"] = json!(owner);
+    data["look"] = json!(object.look);
+    data["distance_m"] = json!((f64::from(distance) * 1e3).round() / 1e3);
+    if stone != rendom_core::hit::Hit::NO_PIECE {
+        data["stone"] = json!(stone);
+    }
+    if owner != name {
+        data["member"] = json!(name);
+    }
+    // What can be changed is the object of the text: one of its knobs, or its look.
+    let objects = laid.written["objects"].as_array();
+    let written = objects.into_iter().flatten().find(|one| one["name"] == owner);
+    let written = written.unwrap_or(&Value::Null);
+    let part = written["part"].as_str().unwrap_or_default();
+    let knobs = laid.written["parts"][part]["with"].as_object();
+    let change = match knobs.and_then(|knobs| knobs.iter().next()) {
+        Some((knob, form)) => {
+            let now = written["with"].get(knob).unwrap_or(&form["default"]);
+            let now = now.as_str().map_or_else(|| now.to_string(), str::to_owned);
+            format!("rendom scene set {owner}.with.{knob} {now} --dry-run")
+        }
+        None => format!("rendom scene set {owner}.look {} --dry-run", object.look),
+    };
+    Ok((data, vec![format!("rendom scene show {owner}"), change]))
+}

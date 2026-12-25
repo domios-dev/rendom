@@ -43,7 +43,7 @@ Surface film_surface(Hit hit, float pixel, FilmMoment moment)
 - `float mirror`: straight-on reflection share (`0.0..0.2`; `0.04` default for dry stone).
 - `float chalk`: `0.0` smooth to `1.0` dusty edge brightening.
 
-## Four film shader hooks
+## Five film shader hooks
 
 - `looks.<name>.surface` -> `Surface film_surface(Hit hit, float pixel, FilmMoment moment)`
   `pixel` is one pixel's width at the hit in metres; fade fine detail below `pixel`.
@@ -51,6 +51,8 @@ Surface film_surface(Hit hit, float pixel, FilmMoment moment)
   Returns `{ float distance; uint object; float3 pattern_point; }`. Required for `"build": {"kind": "field"}` (`scene.no_field`).
 - `film.light` -> `float3 film_light(Hit hit, Surface surface, float3 view, float lit, Light light, FilmMoment moment)`
   Replaces engine lighting for each `Light` (`float3 way`, `uint index`, `float3 colour`). `lit` is `1` free or `0` shadowed.
+- `film.picture` -> `float3 film_picture(uint2 pixel, FilmMoment moment)`
+  The last pass over the finished picture: see `rendom guide pictures`.
 - `film.air` -> `Air film_air(float3 place, FilmMoment moment)`
   Returns `{ float density; float3 glow; }` per metre, added to fog.
 
