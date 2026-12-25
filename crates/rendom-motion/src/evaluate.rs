@@ -164,6 +164,9 @@ pub(crate) struct Window<'a> {
     pub waits: Ticks<'a>,
     /// The same from here on, for a piece that comes in at rest: it lies where it has fallen.
     pub done: Ticks<'a>,
+    /// It asks the steps before it at other ticks than the one at hand. **Whoever does so must say it**: then all of
+    /// them count for a frame as long as this one does something, also those that have come to rest by now.
+    pub looks_back: bool,
 }
 
 impl Default for Window<'_> {
@@ -174,6 +177,7 @@ impl Default for Window<'_> {
             rest: Ticks::at(i64::MAX),
             waits: Ticks::at(i64::MIN),
             done: Ticks::at(i64::MAX),
+            looks_back: false,
         }
     }
 }
@@ -280,7 +284,20 @@ impl<'a> Motion<'a> {
                 .is_some_and(|step| step.window.rest.of(row) <= open)
         };
         let from = self.steps.iter().rposition(ends).map_or(0, |at| at + 1);
-        let mut rests = true;
+        // up to the last step that looks back and does something, nothing may be left out
+        let looks = |(_, step): &(Name, Option<Step>)| {
+            step.as_ref().is_some_and(|Step { window, .. }| {
+                let idle = window.from.of(row) > last || window.until.of(row) <= open;
+                window.looks_back && !idle
+            })
+        };
+        let back = self.steps.iter().skip(from).rposition(looks);
+        let from = back.map_or(from, |back| {
+            let next = from + back + 1;
+            (0..next).for_each(|at| tell(at, Does::Moves));
+            next
+        });
+        let mut rests = back.is_none();
         for (at, (_, step)) in self.steps.iter().enumerate().skip(from) {
             let does = match step {
                 None => Does::Moves,
@@ -528,4 +545,45 @@ pub(crate) fn small(tick: Tick) -> Result<i32, Error> {
             "rendom clock show",
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_step_that_looks_back_makes_all_before_it_count() {
+        let step = |from: i64, rest: i64, looks_back: bool| {
+            let window = Window {
+                from: Ticks::at(from),
+                rest: Ticks::at(rest),
+                looks_back,
+                ..Window::default()
+            };
+            let name = Name::new("any").unwrap();
+            (name, Some(Step::new(window, |_, _, now, _| now)))
+        };
+        let doing = |looks_back: bool, open: i64| {
+            // a flight that ends at 100, a sway that begins at 50 and never ends, a stop at 900
+            let steps = vec![
+                step(0, 100, false),
+                step(50, i64::MAX, looks_back),
+                step(900, 900, false),
+            ];
+            let motion = Motion {
+                rows: 1,
+                births: None,
+                steps,
+            };
+            let mut all = Vec::new();
+            motion.doing(0, open, open + 10, |at, does| all.push((at, does)));
+            all
+        };
+        let both = vec![(0, Does::Moves), (1, Does::Moves)];
+        assert_eq!(doing(false, 200), [(1, Does::Moves)]);
+        assert_eq!(doing(true, 200), both);
+        // before it begins it asks nobody, and after the stop nobody asks it
+        assert_eq!(doing(true, 10), [(0, Does::Moves)]);
+        assert_eq!(doing(true, 900), []);
+    }
 }
