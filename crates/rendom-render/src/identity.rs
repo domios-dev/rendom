@@ -1,5 +1,6 @@
 //! How a finished frame is recognised, so that only missing and outdated ones are drawn.
 
+use crate::pictures::Pictures;
 use crate::quality::Quality;
 use rendom_core::{Digest, FilmTime};
 use rendom_scene::Scene;
@@ -11,7 +12,7 @@ use rendom_sim::Bake;
 pub const ENGINE: &str = concat!(env!("CARGO_PKG_VERSION"), " ", env!("RENDOM_SOURCE"));
 
 /// Everything a finished frame depends on.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct FrameInputs<'a> {
     /// Number of the frame.
     pub frame: u32,
@@ -26,6 +27,9 @@ pub struct FrameInputs<'a> {
     pub quality: &'a Quality,
     /// Every stored simulation, from [`rendom_sim::Baked::bakes`]. A frame before it begins does not use it.
     pub caches: &'a [Bake],
+    /// The pictures the scene takes out of files, from [`Pictures::open`]. Of these only what a frame shows counts, and
+    /// so only [`FrameInputs::identities`] reads them.
+    pub pictures: &'a Pictures,
     /// The version of the engine's source: [`ENGINE`].
     pub engine: &'a str,
     /// The way ray structures are built and traced: `instances, rebuild, query`. Another way

@@ -677,7 +677,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["table", "clean"],
         topic: "scene",
-        summary: "Show table files that no revision, variant or other text of the film speaks of; --yes removes them.",
+        summary: "Show table files no longer in use; --yes removes them.",
         usage: CLEAN_USAGE,
         args: CLEAN_ARGS,
         example: Example {
@@ -725,7 +725,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["table", "set"],
         topic: "scene",
-        summary: "Change selected rows of an object's table as one revision with undo.",
+        summary: "Change selected rows of an object's table as one revision.",
         usage: SET_USAGE,
         args: SET_ARGS,
         example: Example {

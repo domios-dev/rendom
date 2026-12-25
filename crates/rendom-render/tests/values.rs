@@ -193,6 +193,7 @@ fn a_moved_strike_makes_the_frames_outdated_in_which_a_resting_stone_cools() {
             shaders: &[],
             quality: &stage.quality,
             caches: &[],
+            pictures: rendom_render::Pictures::none(),
             engine: ENGINE,
             tracing: "",
         };

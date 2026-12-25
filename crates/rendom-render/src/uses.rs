@@ -28,7 +28,7 @@ use rendom_core::{Digest, Error, Strikes, Tick};
 use rendom_look::styles::TRACK;
 use rendom_look::{aimed, dawn_track, wants_bake};
 use rendom_motion::uses::Uses;
-use rendom_scene::{Build, Film, FrameState, Look, Object, Scene, camera_rests, state_at};
+use rendom_scene::{Build, Film, FrameState, Look, Object, Picture, Scene, camera_rests, state_at};
 use rendom_sim::Bake;
 use std::ops::Range;
 
@@ -45,6 +45,8 @@ struct Thing<'a> {
     /// `None`: from the beginning, and also where nobody can tell.
     born: Option<i64>,
     material: Digest,
+    /// What its surface shows out of files.
+    pictures: &'a [Picture],
     /// Its surface is a shader of the film.
     films: bool,
     uses: Option<Uses<'a>>,
@@ -180,7 +182,8 @@ impl FrameInputs<'_> {
         }
         // whether light is baked depends on the tracks one frame before and after, and on nothing else of them
         let near = wants_bake(light, &first)
-            && changes_near(light, time, frame, &first, dawn_track(light).as_ref());
+            && (changes_near(light, time, frame, &first, dawn_track(light).as_ref())
+                || !self.pictures.stand(self.scene, time, frame)?);
         // the last pass holds some of its values since the last even frame, but not from before a cut
         let held = light.film.picture.as_ref().map(|_| {
             let even = time.rate.frame_to_tick(i64::from(frame & !1));
@@ -205,6 +208,9 @@ impl FrameInputs<'_> {
             }
             things.extend(thing.whole.0);
             things.extend(thing.material.0);
+            if !thing.pictures.is_empty() {
+                things.extend(self.pictures.digest(thing.pictures, &time.strikes, open)?.0);
+            }
             if let Some(uses) = &thing.uses {
                 // the first rows that rest lie in a structure of their own
                 things.extend((uses.motion().landed(open, close) as u64).to_le_bytes());
@@ -276,6 +282,7 @@ fn parts<'a>(
             values: _,
             lights: _, // the places these two give, in `one`
             behind: _,
+            picture: _, // the content of what is seen, in `one`
         } = look;
         let kind = kind.as_str();
         let made = tables.iter().any(|(object, _)| object.look == *name);
@@ -333,7 +340,7 @@ fn parts<'a>(
 fn thing<'a>(
     object: &'a Object,
     table: Option<&'a (rendom_core::Table, &'a rendom_motion::Graph)>,
-    look: Option<&Look>,
+    look: Option<&'a Look>,
     scene: &Scene,
     caches: &[Bake],
     strikes: &Strikes,
@@ -424,7 +431,9 @@ fn thing<'a>(
             Some(last) => Some(last + 1),
             None => births.and_then(|births| births.iter().min().map(|tick| i64::from(*tick))),
         },
-        material: Digest::of(&json(&look)),
+        // of its pictures only the content of the one that is seen counts, not how it is named or chosen
+        material: Digest::of(&json(&look.map(|look| Look { picture: Vec::new(), ..look.clone() }))),
+        pictures: look.map_or(&[], |look| look.picture.as_slice()),
         films: look.is_some_and(|look| look.surface.is_some()),
         uses,
         points,

@@ -15,7 +15,7 @@ use rendom_clock::{
     resolve_take_files,
 };
 use rendom_core::{Envelope, Error, Failure, FilmTime, FrameRate, Name, Tick};
-use rendom_render::Quality;
+use rendom_render::{Pictures, Quality};
 use rendom_store::{CreateOptions, MutateOptions, NoopHook, SceneOp};
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
@@ -624,7 +624,10 @@ fn outdated(scene: &Path, before: &FilmTime, now: &FilmTime) -> String {
     // The frames of both lengths; the most samples of all qualities, since each takes the first of them.
     let shared = 0..total.min(count(before));
     let quality = Quality::named("look").expect("it has a name");
-    let of = |time: &FilmTime| identities(&new, time, &[], &[], &quality, shared.clone()).ok();
+    let Ok(pictures) = Pictures::open(&new, scene.parent().unwrap_or(Path::new("."))) else {
+        return all("a picture that a screen shows is not there, so nobody knows better");
+    };
+    let of = |time: &FilmTime| identities(&new, time, &[], &[], &pictures, &quality, shared.clone()).ok();
     let (Some(old), Some(new)) = (of(before), of(now)) else {
         return all("a frame has no shot with one of the two times");
     };

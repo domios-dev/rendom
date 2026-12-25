@@ -707,6 +707,7 @@ impl Plan {
                     surface: None,
                     lights: None,
                     behind: None,
+                    picture: Vec::new(),
                     values: BTreeMap::new(),
                 });
             let size = self.unfolded.metres[object.name.as_str()].map(|x| x as f32);

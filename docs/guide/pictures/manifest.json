@@ -113,6 +113,12 @@
     "height": 295,
     "width": 166
   },
+  "screens": {
+    "bytes": 47761,
+    "example_sha256": "3fa0fc9627affd143933ed17d186ab81d84e0f4841a4329bde5a851820b6fb3c",
+    "height": 347,
+    "width": 195
+  },
   "shaders": {
     "bytes": 54041,
     "example_sha256": "5892c1f32b2a6145c0cfd748a9c19f03d7d7edef496c048b890a0e70c490ff8d",

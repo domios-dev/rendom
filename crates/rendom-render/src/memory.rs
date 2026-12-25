@@ -12,6 +12,7 @@
 use crate::bake;
 use crate::identity::{ENGINE, FilmIdentity, FrameInputs, json};
 use crate::parts::{Film, Group, World};
+use crate::pictures::Pictures;
 use crate::quality::Quality;
 use rendom_core::{Digest, Error, Failure, PieceRest, Strikes, Tick};
 use rendom_gpu::{Buffer, Device, Memory as Place};
@@ -123,6 +124,7 @@ impl Keeper {
         ticks: &[Tick],
         states: &[FrameState],
         bake: Option<bake::Plan>,
+        pictures: Option<Digest>,
     ) -> Result<Plan, Error> {
         let mut plan = Plan {
             keys: Vec::new(),
@@ -157,6 +159,7 @@ impl Keeper {
                             shaders,
                             quality,
                             caches: &[],
+                            pictures: Pictures::none(),
                             engine: ENGINE,
                             tracing: "",
                         };
@@ -167,7 +170,7 @@ impl Keeper {
                     plan.keys = states
                         .iter()
                         .enumerate()
-                        .map(|(sample, state)| key(&film, sample, state, &pieces, bake))
+                        .map(|(sample, state)| key(&film, sample, state, &pieces, bake, pictures))
                         .collect();
                     "no frame before this one has kept the same light"
                 }
@@ -312,8 +315,10 @@ fn key(
     state: &FrameState,
     pieces: &Digest,
     bake: Option<Digest>,
+    pictures: Option<Digest>,
 ) -> Digest {
     Digest::of_parts([
+        ("pictures", json(&pictures).as_slice()),
         ("bake", json(&bake).as_slice()),
         ("film", film.0.as_slice()),
         ("sample", (sample as u64).to_le_bytes().as_slice()),
@@ -385,6 +390,7 @@ mod tests {
             shaders: &[("a.slang".into(), Digest::of(shader))],
             quality,
             caches: &[],
+                            pictures: Pictures::none(),
             engine: ENGINE,
             tracing: "",
         };
@@ -397,7 +403,7 @@ mod tests {
             let pieces =
                 pieces(&groups, &rest, &scene.film.operators, &time.strikes, &ticks).unwrap()?;
             let state = state_at(scene, &time.strikes, ticks[1]).unwrap();
-            Some(key(&film, 1, &state, &pieces, None))
+            Some(key(&film, 1, &state, &pieces, None, None))
         };
         frames.iter().map(of).collect()
     }

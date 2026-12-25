@@ -9,6 +9,8 @@ pub struct Film {
     pub time: Value,
     /// Its own shaders by name.
     pub files: BTreeMap<String, String>,
+    /// Pictures by name; the number says what is on them.
+    pub pictures: BTreeMap<String, u32>,
 }
 
 impl Film {
@@ -22,7 +24,18 @@ impl Film {
     /// Writes its shaders over those of a film before it.
     pub fn write(&self, folder: &std::path::Path) {
         for (name, text) in &self.files {
-            std::fs::write(folder.join(name), text).unwrap();
+            let path = folder.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        for (name, number) in &self.pictures {
+            let path = folder.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let dots = (0..24).map(|i| (number.wrapping_mul(2_654_435_761) >> (i % 24)) as u8);
+            let size = rendom_image::Extent2D::new(2, 4).unwrap();
+            let (format, colours) = (rendom_image::PixelFormat::Rgb8, rendom_image::ColorSpace::Srgb);
+            let image = rendom_image::Image::from_u8(size, format, colours, dots.collect()).unwrap();
+            rendom_output::write_png(&path, &image, Default::default()).unwrap();
         }
     }
 }
@@ -89,7 +102,25 @@ pub fn film() -> Film {
         scene,
         time,
         files: BTreeMap::new(),
+        pictures: BTreeMap::new(),
     }
+}
+
+/// Adds a screen with a video of seven frames that begins at a strike, and before it a picture that stands still.
+#[allow(dead_code)] // not every test shows one
+pub fn with_screen(mut film: Film) -> Film {
+    let scene = &mut film.scene;
+    let screen = json!({"name": "wide", "class": "free", "size": [1.6, 0.1, 1.2], "at": [0.2, 1.6, 1.4], "yaw": 10, "look": "show"});
+    scene["objects"].as_array_mut().unwrap().push(screen);
+    scene["looks"]["show"] = json!({"kind": "material.screen", "values": {"gloss": 0.5},
+        "picture": [{"source": "still.png", "speed": 1.0}, {"source": "run", "start": "wall.hit", "speed": 1.0, "end": "hold"}]});
+    film.files.insert(
+        "run/pictures.json".into(),
+        json!({"schema": "rendom.pictures/1", "rate": [6, 1], "size": [2, 4], "count": 7}).to_string(),
+    );
+    film.pictures = (1..8).map(|n| (format!("run/{n:06}.png"), n)).collect();
+    film.pictures.insert("still.png".into(), 99);
+    film
 }
 
 /// The same with a field, a surface and an operator of its own.

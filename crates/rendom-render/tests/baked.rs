@@ -132,6 +132,7 @@ fn seen(gpu: &Device, film: Film, frames: &[u32]) -> Vec<(u32, Digest, Digest)> 
         shaders: renderer.shaders(),
         quality: &quality,
         caches: renderer.caches(),
+        pictures: rendom_render::Pictures::none(),
         engine: ENGINE,
         tracing: "",
     };
@@ -183,7 +184,7 @@ fn another_bake_is_no_matter_of_the_frames_before_it_and_the_order_of_the_text_o
     let (mut scene, time) = film(false);
     let quality = Quality::named("draft").unwrap();
     let ask = |scene: &Scene, bakes: &[Bake]| {
-        let inputs = FrameInputs { frame: 0, scene, time: &time, shaders: &[], quality: &quality, caches: bakes, engine: ENGINE, tracing: "" };
+        let inputs = FrameInputs { frame: 0, scene, time: &time, shaders: &[], quality: &quality, caches: bakes, pictures: rendom_render::Pictures::none(), engine: ENGINE, tracing: "" };
         inputs.identities(0..288).unwrap()
     };
     let bake = |text: &[u8]| Bake {
