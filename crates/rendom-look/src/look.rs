@@ -1513,7 +1513,10 @@ impl<'a> Look<'a> {
     ) -> Result<Sums, Error> {
         let sampling = self.finish_values(state)?.1;
         let mut sums = Sums::new(g, size, samples);
-        let rounds = (samples * 11).div_ceil(16);
+        // With so many rounds the test frames have less error than with samples spread evenly. Fewer are enough where
+        // the light on matte faces is smoothed.
+        let share = if sampling.soften >= 0.5 { 9 } else { 11 };
+        let rounds = (samples * share).div_ceil(16);
         let alike = self.repeats(state) || self.film.scene.film.picture.is_some();
         if let Some(tile) = tile_of(size)
             && !alike
