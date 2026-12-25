@@ -7,7 +7,8 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-const VERSIONS: usize = 16;
+/// Films share these records, so there is room for some.
+const VERSIONS: usize = 64;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Version {
@@ -17,7 +18,21 @@ pub(crate) struct Version {
     pub warnings: Vec<Diagnostic>,
 }
 
-pub(crate) fn hash<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> String {
+impl Version {
+    /// The same with other names for its files.
+    pub fn map_paths(mut self, to: impl Fn(&str) -> String) -> Self {
+        for (path, _) in &mut self.files {
+            *path = to(path);
+        }
+        for place in self.warnings.iter_mut().filter_map(|w| w.place.as_mut()) {
+            place.file = to(&place.file);
+        }
+        self
+    }
+}
+
+/// SHA-256 of several parts, in hexadecimal digits. The length of each part counts.
+pub fn hash<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> String {
     let mut h = Sha256::new();
     for p in parts {
         h.update((p.len() as u64).to_le_bytes());

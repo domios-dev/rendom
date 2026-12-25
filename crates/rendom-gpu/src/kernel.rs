@@ -1,7 +1,8 @@
 use crate::device::Core;
 use crate::{Device, Error, Result};
 use ash::vk;
-use rendom_shader::{Layout, ParamKind, Shader, write_atomic};
+use rendom_shader::{Layout, ParamKind, Shader, hash, write_atomic};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -33,6 +34,17 @@ pub(crate) fn descriptor(kind: ParamKind) -> Option<vk::DescriptorType> {
     })
 }
 
+/// What the driver gave us for a pipeline, if the file still holds just that: a digest stands in front. The driver may
+/// trust these bytes, so it never sees damaged ones; whether they are from it, it finds out itself.
+fn kept(file: &Path) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(file).ok()?;
+    let (digest, data) = bytes.split_at_checked(DIGEST)?;
+    (hash([data]).as_bytes() == digest).then(|| data.to_vec())
+}
+
+/// Letters of a digest.
+const DIGEST: usize = 64;
+
 impl Device {
     /// Hands the shader to the driver. The result is kept on disk under the hash of the SPIR-V and the version of the
     /// driver: a new process has it in about a millisecond.
@@ -62,10 +74,7 @@ impl Device {
             .cache
             .as_ref()
             .map(|d| d.join(&core.pipeline_key).join(format!("{}.bin", s.hash)));
-        let old = file
-            .as_ref()
-            .and_then(|f| std::fs::read(f).ok())
-            .unwrap_or_default();
+        let old = file.as_deref().and_then(kept).unwrap_or_default();
         unsafe {
             let mut k = KernelInner {
                 core: core.clone(),
@@ -182,7 +191,8 @@ impl Device {
             if let (Some(f), Ok(d)) = (file, data)
                 && d != old
             {
-                write_atomic(&f, &d).ok();
+                let digest = hash([&d[..]]);
+                write_atomic(&f, &[digest.as_bytes(), &d].concat()).ok();
             }
             k.time = start.elapsed();
             Ok(Kernel(Arc::new(k)))
