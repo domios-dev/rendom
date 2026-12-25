@@ -24,7 +24,7 @@ rendom-check: rendom-image rendom-output
 rendom-clock: rendom-core rendom-files
 rendom-cache: rendom-core rendom-files
 rendom-motion: rendom-core rendom-gpu rendom-shader rendom-graph
-rendom-scene: rendom-core rendom-motion
+rendom-scene: rendom-core rendom-kit rendom-motion
 rendom-layout: rendom-core rendom-scene
 rendom-sheet: rendom-core rendom-image rendom-output
 rendom-parts: rendom-core rendom-files rendom-scene rendom-layout

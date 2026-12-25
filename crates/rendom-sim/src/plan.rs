@@ -116,6 +116,7 @@ pub fn simulations<'a>(scene: &'a Scene, strikes: &Strikes) -> Result<Vec<Simula
         let graph = match &object.build {
             Build::Solid { operators, .. }
             | Build::Letters { operators, .. }
+            | Build::Field { operators, .. }
             | Build::Pieces { operators, .. } => operators,
             Build::Copies { operators, .. } if simulate::node(operators).is_some() => {
                 return Err(refused(
@@ -404,7 +405,7 @@ impl Plan {
     /// Where the distance field may be met.
     fn field_box(&self, scene: &Scene) -> Option<[Vec3; 2]> {
         scene.film.distance.as_ref()?;
-        let fields = scene.objects.iter().filter(|o| matches!(o.build, Build::Field));
+        let fields = scene.objects.iter().filter(|o| o.is_film_field());
         let mut all = [[f32::INFINITY; 3], [f32::NEG_INFINITY; 3]];
         for object in fields {
             for corner in 0..8 {
@@ -513,7 +514,11 @@ pub fn words(scene: &Scene, strikes: &Strikes, simulation: &Simulation) -> Diges
             Build::Copies { table, operators, .. } => ("copies", Some(table), Some(operators)),
             Build::Points { .. } => continue,
             Build::Plane => ("plane", None, None),
-            Build::Field => ("field", None, None),
+            Build::Field { shape: None, .. } => ("field", None, None),
+            // they fall as their box, like words
+            Build::Field {
+                extra, operators, ..
+            } => ("shape", Some(extra), Some(operators)),
         };
         parts.push(("kind", kind.into()));
         parts.push(("motion", json(&graph)));

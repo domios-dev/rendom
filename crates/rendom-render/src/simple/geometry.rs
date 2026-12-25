@@ -204,7 +204,7 @@ impl Geometry {
 /// The box around all objects that are parts of the field.
 fn field_box(scene: &Scene, state: &FrameState) -> Result<[Vec3; 2], Error> {
     let objects = scene.objects.iter().zip(&state.objects);
-    let parts = objects.filter(|(object, _)| matches!(object.build, Build::Field));
+    let parts = objects.filter(|(object, _)| object.is_film_field());
     let mut corners: Vec<Vec3> = Vec::new();
     for (_, state) in parts {
         corners.extend(state.space()?.corners());
