@@ -171,6 +171,7 @@ OwnRay ownRayInCopy(Ray ray, uint row, bool at_rest)
     own.block.seed = randomOfElement(rest[pieceRow(row)].seed, c.body.seed);
 #if SHAPES
     own.block.shaped = false;
+    own.block.cut_box = false;
 #endif
     own.from = rotateBack(c.body.rest_turn, intoCopy(c, ray.from - c.now.place) - c.body.rest_place);
     own.way = rotateBack(c.body.rest_turn, intoCopy(c, ray.way));

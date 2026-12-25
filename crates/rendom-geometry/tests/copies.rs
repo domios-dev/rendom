@@ -333,7 +333,7 @@ fn a_copy_is_what_its_bodies_would_be() {
         let (mut met, mut other, mut turned) = (0, 0, 0);
         let mut far = [0.0f32; 2];
         for (a, b) in a.iter().zip(&b) {
-            if (a.distance >= 0.0) != (b.distance >= 0.0) || a.piece != b.piece {
+            if (a.distance >= 0.0) != (b.distance >= 0.0) || (a.object, a.piece) != (b.object, b.piece) {
                 other += 1;
                 continue;
             }
