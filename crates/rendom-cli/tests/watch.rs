@@ -42,7 +42,7 @@ fn a_save_gives_the_picture_that_a_new_start_would_give() {
     let program = env!("CARGO_BIN_EXE_rendom");
     let words = ["--at", "22f", "--samples", "4"];
     let mut child = Command::new(program)
-        .args(["watch", "--pictures", "5", "--out", "seen.png"])
+        .args(["watch", "--pictures", "5", "--quality", "draft", "--out", "seen.png"])
         .args(words)
         .current_dir(folder.path())
         .stdout(Stdio::piped())
@@ -85,4 +85,8 @@ fn a_save_gives_the_picture_that_a_new_start_would_give() {
     assert_eq!((&last["ok"], &last["data"]["picture"]), (&true.into(), &5.into()), "{last}");
     assert!(seen() == first);
     assert!(watch.child.wait().unwrap().success(), "it ends after so many pictures");
+
+    let short = Command::new(program).args(["watch", "--at", "22f", "--pictures", "1"]).current_dir(folder.path()).output().unwrap();
+    let short: Value = serde_json::from_slice(&short.stdout).unwrap();
+    assert_eq!(short["data"]["quality"], "clay", "{short}");
 }

@@ -24,14 +24,14 @@ type Answer = Result<(Value, Vec<String>), Error>;
 pub const COMMANDS: &[Command] = &[Command {
     path: &["compare"],
     topic: "sheets",
-    summary: "Compare two revisions, variants, qualities, or PNGs side by side with enlarged difference.",
+    summary: "Compare two revisions, variants, qualities or PNGs side by side.",
     usage: "rendom compare A B [--at T] [--fit] [--quality NAME] [--samples N] [--gain F] [--out FILE] [--scene FILE] [--time FILE]",
     args: &[
         Arg {
             name: "<a>",
             value: "",
             required: true,
-            unit: "revision (11 or rev:11), variant name, quality (draft|look|final), 'scene', or .png path",
+            unit: "revision (11 or rev:11), variant name, quality (clay|draft|look|final), 'scene', or .png path",
             default: "none (required)",
             about: "First picture or version to compare.",
         },
@@ -39,7 +39,7 @@ pub const COMMANDS: &[Command] = &[Command {
             name: "<b>",
             value: "",
             required: true,
-            unit: "revision (12 or rev:12), variant name, quality (draft|look|final), 'scene', or .png path",
+            unit: "revision (12 or rev:12), variant name, quality (clay|draft|look|final), 'scene', or .png path",
             default: "none (required)",
             about: "Second picture or version to compare.",
         },

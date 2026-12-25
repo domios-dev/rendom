@@ -1,0 +1,173 @@
+//! How far the triangles lie from the function, in both directions.
+
+use crate::contour::{Surface, onto, slopes};
+use crate::{Form, Mesh};
+use rayon::prelude::*;
+use rendom_core::Error;
+use rendom_core::math::{Vec3, add, cross, dot, scale, sub};
+use rendom_core::random::{of_element, unit};
+use std::collections::HashMap;
+
+/// Places in each direction.
+const PLACES: usize = 40_000;
+
+/// Metres between the triangles and the function's surface. Where the thing was cut off nothing is measured.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Measured {
+    /// The largest from a random place on the triangles to the function.
+    pub largest: f32,
+    /// The mean of these.
+    pub mean: f32,
+    /// 99 of 100 are smaller.
+    pub most: f32,
+    /// The largest from a place on the function to the triangles: more than a cell is a piece that was lost.
+    pub missed: f32,
+    /// The share of places on the function that are farther than half a cell from any triangle.
+    pub lost: f32,
+}
+
+pub(crate) fn measure(form: &mut dyn Form, mesh: &Mesh, surface: &Surface, cell: f32) -> Result<Measured, Error> {
+    let area = |corners: &[u32; 3]| {
+        let [a, b, c] = corners.map(|corner| mesh.places[corner as usize]);
+        let n = cross(sub(b, a), sub(c, a));
+        0.5 * f64::from(dot(n, n)).sqrt()
+    };
+    let mut sums = Vec::with_capacity(mesh.corners.len());
+    let mut all = 0.0;
+    for corners in &mesh.corners {
+        all += if corners.iter().any(|corner| mesh.cut[*corner as usize]) { 0.0 } else { area(corners) };
+        sums.push(all);
+    }
+    let chance = |n: usize, k: u32| unit(of_element(of_element(77, n as u32), k));
+    let on: Vec<Vec3> = (0..PLACES)
+        .map(|n| {
+            let at = (n as f64 + f64::from(chance(n, 0))) / PLACES as f64 * all;
+            let face = sums.partition_point(|sum| *sum < at).min(sums.len() - 1);
+            let [a, b, c] = mesh.corners[face].map(|corner| mesh.places[corner as usize]);
+            let (mut u, mut v) = (chance(n, 1), chance(n, 2));
+            if u + v > 1.0 {
+                (u, v) = (1.0 - u, 1.0 - v);
+            }
+            add(a, add(scale(sub(b, a), u), scale(sub(c, a), v)))
+        })
+        .collect();
+    let mut there = on.clone();
+    onto(form, &mut there, cell, 4.0 * cell, 4)?;
+    let said = form.ask(&there)?;
+    let long = |a: &Vec3, b: &Vec3| {
+        let way = sub(*a, *b);
+        dot(way, way).sqrt()
+    };
+    // one that has not arrived lies near a cut or in a fold; it says nothing
+    let pairs = on.iter().zip(&there).zip(&said);
+    let mut far: Vec<f32> = pairs
+        .filter(|(_, said)| said.distance.abs() < 0.02 * cell)
+        .map(|((a, b), _)| long(a, b))
+        .collect();
+    far.sort_unstable_by(f32::total_cmp);
+
+    // the other direction, from beside the places that were found, and from everywhere the function calls near: there a
+    // sheet may stand that no edge of the grid has met
+    let step = (surface.found.len() / PLACES).max(1);
+    let found = surface.found.iter().step_by(step).map(|place| (*place, 3.0));
+    let some = (surface.near.len() / PLACES).max(1);
+    let each = (PLACES / surface.near.len().max(1)).max(1);
+    let near = surface.near.iter().step_by(some).flat_map(|place| std::iter::repeat_n((*place, 8.0), each));
+    let from = found.chain(near).enumerate();
+    let from = from.map(|(n, (place, wide))| add(place, [3, 4, 5].map(|k| wide * cell * (chance(n, k) - 0.5))));
+    let mut from: Vec<Vec3> = from.collect();
+    onto(form, &mut from, cell, 8.0 * cell, 6)?;
+    let said = form.ask(&from)?;
+    // where two parts of a thing touch inside it the distance is 0 as well, but there is no air on either side
+    let ways = slopes(form, &from, 0.02 * cell)?;
+    let step = |way: &Vec3, far: f32| scale(*way, far * cell / dot(*way, *way).sqrt().max(1e-6));
+    let around: Vec<Vec3> = from.iter().zip(&ways).flat_map(|(place, way)| [add(*place, step(way, 0.1)), sub(*place, step(way, 0.1))]).collect();
+    let around = form.ask(&around)?;
+    let from: Vec<Vec3> = from
+        .iter()
+        .zip(&said)
+        .zip(around.chunks(2))
+        .filter(|((_, said), around)| said.ours && said.distance.abs() < 0.02 * cell && around.iter().any(|said| said.distance > 0.0))
+        .map(|((place, _), _)| *place)
+        .collect();
+    let near = Near::new(mesh, 4.0 * cell);
+    let away: Vec<f32> = from.par_iter().map(|place| near.distance(*place)).collect();
+    let lost = away.iter().filter(|far| **far > 0.5 * cell).count();
+    Ok(Measured {
+        largest: far.last().copied().unwrap_or(0.0),
+        mean: (far.iter().map(|x| f64::from(*x)).sum::<f64>() / far.len().max(1) as f64) as f32,
+        most: far.get(far.len() * 99 / 100).copied().unwrap_or(0.0),
+        missed: away.iter().copied().fold(0.0, f32::max),
+        lost: lost as f32 / away.len().max(1) as f32,
+    })
+}
+
+/// Finds the nearest triangle, within the side of a box and a little more.
+struct Near<'a> {
+    mesh: &'a Mesh,
+    side: f32,
+    boxes: HashMap<[i32; 3], Vec<u32>>,
+}
+
+impl<'a> Near<'a> {
+    fn new(mesh: &'a Mesh, side: f32) -> Self {
+        let mut boxes: HashMap<[i32; 3], Vec<u32>> = HashMap::new();
+        for (n, corners) in mesh.corners.iter().enumerate() {
+            let three = corners.map(|corner| mesh.places[corner as usize]);
+            // a large triangle is cut into parts no larger than a box, each entered with its own box
+            let mut open = vec![three];
+            while let Some([a, b, c]) = open.pop() {
+                let low: Vec3 = std::array::from_fn(|i| a[i].min(b[i]).min(c[i]));
+                let high: Vec3 = std::array::from_fn(|i| a[i].max(b[i]).max(c[i]));
+                if (0..3).any(|i| high[i] - low[i] > 2.0 * side) {
+                    let half = |a: Vec3, b: Vec3| scale(add(a, b), 0.5);
+                    let (ab, bc, ca) = (half(a, b), half(b, c), half(c, a));
+                    open.extend([[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]]);
+                    continue;
+                }
+                let [low, high] = [low, high].map(|at| at.map(|x| (x / side).floor() as i32));
+                for x in low[0]..=high[0] {
+                    for y in low[1]..=high[1] {
+                        for z in low[2]..=high[2] {
+                            let own = boxes.entry([x, y, z]).or_default();
+                            if own.last() != Some(&(n as u32)) {
+                                own.push(n as u32);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Self { mesh, side, boxes }
+    }
+
+    fn distance(&self, place: Vec3) -> f32 {
+        let at = place.map(|x| (x / self.side).floor() as i32);
+        let mut best = 2.0 * self.side;
+        for n in 0..27 {
+            let to = [at[0] + n % 3 - 1, at[1] + n / 3 % 3 - 1, at[2] + n / 9 - 1];
+            for face in self.boxes.get(&to).into_iter().flatten() {
+                let [a, b, c] = self.mesh.corners[*face as usize].map(|corner| self.mesh.places[corner as usize]);
+                best = best.min(to_triangle(place, a, b, c));
+            }
+        }
+        best
+    }
+}
+
+/// The distance from a place to a triangle: to its plane if it lies over it, else to the nearest side.
+fn to_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f32 {
+    let n = cross(sub(b, a), sub(c, a));
+    let over = |from: Vec3, to: Vec3| dot(cross(sub(to, from), sub(p, from)), n) >= 0.0;
+    let flat = dot(n, n);
+    if flat > 0.0 && over(a, b) && over(b, c) && over(c, a) {
+        return dot(sub(p, a), n).abs() / flat.sqrt();
+    }
+    let side = |from: Vec3, to: Vec3| {
+        let way = sub(to, from);
+        let t = (dot(sub(p, from), way) / dot(way, way).max(1e-20)).clamp(0.0, 1.0);
+        let off = sub(p, add(from, scale(way, t)));
+        dot(off, off).sqrt()
+    };
+    side(a, b).min(side(b, c)).min(side(c, a))
+}

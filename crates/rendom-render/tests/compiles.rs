@@ -12,7 +12,7 @@ use rendom_scene::Scene;
 use serde_json::{Value, json};
 use std::path::Path;
 
-/// The shaders that this start had to compile.
+/// The shaders that a start had to compile, in clay and with looks and light.
 fn compiled(gpu: &Device, film: &Small, folder: &Path) -> Vec<String> {
     film.write(folder);
     let scene = Scene::read("scene.json", &film.scene.to_string()).unwrap();
@@ -22,10 +22,14 @@ fn compiled(gpu: &Device, film: &Small, folder: &Path) -> Vec<String> {
         time: &time,
         folder,
     };
-    let quality = Quality::named(Quality::DEFAULT).unwrap();
-    let renderer = Renderer::new(gpu, show, &quality).unwrap();
-    let anew = renderer.costs().0.iter().filter(|cost| !cost.compiled);
-    anew.map(|cost| cost.name.clone()).collect()
+    let mut all = Vec::new();
+    for name in [Quality::CLAY, Quality::DEFAULT] {
+        let quality = Quality::named(name).unwrap();
+        let renderer = Renderer::new(gpu, show, &quality).unwrap();
+        let anew = renderer.costs().0.iter().filter(|cost| !cost.compiled);
+        all.extend(anew.map(|cost| format!("{name} {}", cost.name)));
+    }
+    all
 }
 
 #[test]

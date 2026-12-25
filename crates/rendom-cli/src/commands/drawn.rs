@@ -7,7 +7,7 @@
 use super::{format_extension, frame_file_path, of_job, read_job_manifest, shown};
 use rendom_core::{Digest, Error, FilmTime};
 use rendom_jobs::{FrameRecord, OutputCheck, recorded_frames};
-use rendom_render::{ENGINE, FileFormat, FrameInputs, Pictures, Quality, shaders::files_now};
+use rendom_render::{ENGINE, FileFormat, FrameInputs, Pictures, Quality, Way, shaders::files_now};
 use rendom_scene::Scene;
 use rendom_sim::Bake;
 use serde_json::{Value, json};
@@ -137,7 +137,12 @@ impl Drawn {
                 let folder = scene_file.parent().unwrap_or(Path::new("."));
                 let shaders = files_now(folder, names);
                 // Without a bake that belongs to the scene no frame of it is good.
-                match rendom_sim::open(scene, time, folder) {
+                let baked = match quality.way {
+                    Way::Full => rendom_sim::open(scene, time, folder),
+                    // it shows what lies there
+                    Way::Clay => rendom_sim::open_as_it_is(scene, time, folder),
+                };
+                match baked {
                     // a missing picture is told by whoever draws; until then no frame that shows it is good
                     Ok(baked) => match Pictures::open(scene, folder) {
                         Ok(pictures) => identities(scene, time, &shaders, baked.bakes(), &pictures, quality, frames.clone())?,

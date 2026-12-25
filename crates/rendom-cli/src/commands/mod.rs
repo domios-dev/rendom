@@ -12,6 +12,7 @@ mod draw;
 mod drawn;
 mod export;
 mod film;
+mod form;
 mod job;
 pub(crate) mod knobs;
 mod probe;
@@ -38,6 +39,7 @@ use std::path::{Path, PathBuf};
 pub const GROUPS: &[&[Command]] = &[
     render::COMMANDS,
     bake::COMMANDS,
+    form::COMMANDS,
     film::COMMANDS,
     export::COMMANDS,
     job::COMMANDS,

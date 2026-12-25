@@ -80,7 +80,7 @@ const JOB_STATUS_ERRORS: &[ErrorDoc] = &[
 pub const COMMANDS: &[Command] = &[Command {
     path: &["job", "status"],
     topic: "rendering",
-    summary: "Progress of a render job, and which of its frames are up to date, out of date or missing now.",
+    summary: "Progress of a render job, and which of its frames are up to date, old or missing.",
     usage: "rendom job status [--job DIR] [--out DIR] [--scene FILE] [--json]",
     args: JOB_STATUS_ARGS,
     example: Example {

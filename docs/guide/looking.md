@@ -20,7 +20,7 @@ rendom frame --scene scene.json --at 0f --out out/look_0.png
 - Several moments: `--at 1.2,4.8 --out "out/v2_{frame}.png"` pays the start once; several `--scene` too, with `{scene}`. The answer lists `data.frames`.
 - `data.check`, `data.file`, `data.gpu_ms`, `data.passes`: the PNG is written only when all checks pass (`verdict: "pass"`); logs go to stderr; `--quality` defaults to `draft`.
 - `rendom film check --scene scene.json --dir out/draft`: checks a rendered sequence for missing frames, exposure and jumps; a `--scene` for each scene in it.
-- `rendom watch --at 1.2 --out out/now.png`: stays open and draws again after each save; stop it with Ctrl+C.
+- `rendom watch --at 1.2 --out out/now.png`: stays open and draws again after each save, in clay unless `--quality` says more; stop it with Ctrl+C.
 
 What is there already: `rendom scene show`. All values: `rendom help frame`, `rendom help film check`, `rendom guide sheets`, `rendom guide rendering`.
 

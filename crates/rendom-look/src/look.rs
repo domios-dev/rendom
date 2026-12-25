@@ -856,7 +856,7 @@ impl<'a> Look<'a> {
                 None => Ok((s, None)),
             }
         };
-        let screens = screens(film.scene)?;
+        let screens = screens(film.scene, film.strikes)?;
         let shines = u32::from(screens.iter().any(|screen| !screen.cells.is_empty()));
         let films = &film.scene.film;
         let (air, air_numbers) = with("air", "film_air.slang", "FILM_AIR", &films.air)?;
@@ -982,11 +982,7 @@ impl<'a> Look<'a> {
 
     /// The values of a `material.dust` at one moment, `None` for a look of another kind.
     pub fn dust(&self, name: &Name, state: &FrameState) -> Result<Option<kinds::Dust>, Error> {
-        let look = self.film.scene.looks.get(name);
-        let Some(look) = look.filter(|look| look.kind.as_str() == kinds::DUST) else {
-            return Ok(None);
-        };
-        Ok(Some(kinds::block(name, look, &state.values)?.own.dust))
+        kinds::dust_of(self.film.scene, name, state)
     }
 
     /// Does the light of resting things repeat from frame to frame at this moment? It does while the camera rests, that

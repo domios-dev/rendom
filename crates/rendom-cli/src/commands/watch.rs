@@ -11,6 +11,7 @@ use rendom_gpu::Device;
 use rendom_render::Quality;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -63,8 +64,8 @@ pub const COMMANDS: &[Command] = &[Command {
             value: "NAME",
             required: false,
             unit: "quality preset name",
-            default: Quality::DEFAULT,
-            about: "As in rendom frame.",
+            default: Quality::CLAY,
+            about: "As in rendom frame, but first shapes alone: a moved thing is seen at once.",
         },
         Arg {
             name: "--samples",
@@ -124,6 +125,9 @@ fn read(words: &[String]) -> Result<(Asked, Option<u32>), Error> {
         wanted = Some(number);
         rest.drain(at..at + 2);
     }
+    if !rest.iter().any(|word| word == "--quality") {
+        rest.extend(["--quality".into(), Quality::CLAY.into()]);
+    }
     let asked = Asked::read(&rest).map_err(|mut error| {
         error.next = COMMANDS[0].usage.into();
         error
@@ -133,10 +137,27 @@ fn read(words: &[String]) -> Result<(Asked, Option<u32>), Error> {
 
 type Stamp = Option<(SystemTime, u64)>;
 
-/// Time and size of a file, `None` if it is not there.
-fn stamp(path: &Path) -> Stamp {
-    let about = std::fs::metadata(path).ok()?;
-    Some((about.modified().ok()?, about.len()))
+/// Time and size of each of these files, `None` if it is not there. A folder is listed once: that is many times quicker
+/// than to ask for each file.
+fn stamps(paths: impl IntoIterator<Item = PathBuf>) -> BTreeMap<PathBuf, Stamp> {
+    let mut folders: BTreeMap<PathBuf, BTreeMap<OsString, PathBuf>> = BTreeMap::new();
+    let mut all = BTreeMap::new();
+    for path in paths {
+        if let (Some(folder), Some(name)) = (path.parent(), path.file_name()) {
+            // Windows takes both spellings for one file
+            folders.entry(folder.to_owned()).or_default().insert(name.to_ascii_lowercase(), path.clone());
+        }
+        all.insert(path, None);
+    }
+    for (folder, names) in folders {
+        let folder = if folder.as_os_str().is_empty() { PathBuf::from(".") } else { folder };
+        for file in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let Some(path) = names.get(&file.file_name().to_ascii_lowercase()) else { continue };
+            let about = file.metadata().ok();
+            all.insert(path.clone(), about.and_then(|about| Some((about.modified().ok()?, about.len()))));
+        }
+    }
+    all
 }
 
 /// The files that a film is made of.
@@ -164,13 +185,13 @@ impl Files {
             let beside = std::fs::read_dir(folder).into_iter().flatten().flatten();
             all.extend(beside.map(|file| file.path()).filter(slang));
         }
-        Self(all.into_iter().map(|path| { let own = stamp(&path); (path, own) }).collect())
+        Self(stamps(all))
     }
 
-    /// Those that have changed since.
-    fn changed(&self) -> Vec<&PathBuf> {
-        let changed = self.0.iter().filter(|(path, own)| stamp(path) != **own);
-        changed.map(|(path, _)| path).collect()
+    /// Those that have changed since, as they are now.
+    fn changed(&self) -> Vec<(PathBuf, Stamp)> {
+        let now = stamps(self.0.keys().cloned());
+        now.into_iter().filter(|(path, own)| self.0.get(path) != Some(own)).collect()
     }
 }
 
@@ -248,7 +269,7 @@ fn run(words: &[String]) -> Envelope {
             }
             std::thread::sleep(PAUSE);
         };
-        let newest = changed.iter().filter_map(|path| Some(stamp(path)?.0)).max();
-        saved = (changed.iter().map(|path| shown(path)).collect(), newest);
+        let newest = changed.iter().filter_map(|(_, own)| Some(own.as_ref()?.0)).max();
+        saved = (changed.iter().map(|(path, _)| shown(path)).collect(), newest);
     }
 }

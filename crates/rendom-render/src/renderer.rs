@@ -1,0 +1,123 @@
+//! Chooses who draws: the whole way with light and air, or clay, which shows a scene at once.
+
+use crate::clay::{self, Clay};
+use crate::frame::{Drawn, Full, FullStarted};
+use crate::parts::{Film, Parts, World};
+use crate::pictures::Pictures;
+use crate::quality::{Quality, Way};
+use crate::shaders::{Cost, Shaders};
+use rendom_core::{Digest, Error};
+use rendom_gpu::Device;
+use rendom_sim::Bake;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Draws the frames of one film in one quality.
+pub struct Renderer<'a>(Own<'a>);
+
+enum Own<'a> {
+    Full(Box<Full<'a>>),
+    Clay(Box<Clay<'a>>),
+}
+
+/// A frame the card is working on.
+pub struct Started(OwnStarted);
+
+enum OwnStarted {
+    Full(Box<FullStarted>),
+    Clay(Box<clay::Started>),
+}
+
+impl<'a> Renderer<'a> {
+    /// Compiles the shaders this quality needs, and no others, and uploads the pieces.
+    pub fn new(gpu: &Device, film: Film<'a>, quality: &'a Quality) -> Result<Self, Error> {
+        match quality.way {
+            Way::Full => Self::with(gpu, film, quality, Parts::simple),
+            Way::Clay => Ok(Self(Own::Clay(Box::new(Clay::new(gpu, film, quality)?)))),
+        }
+    }
+
+    /// The whole way with other parts.
+    pub fn with(
+        gpu: &Device,
+        film: Film<'a>,
+        quality: &'a Quality,
+        parts: impl FnOnce(&mut Shaders, &World, Film<'a>) -> Result<Parts<'a>, Error>,
+    ) -> Result<Self, Error> {
+        Ok(Self(Own::Full(Box::new(Full::with(gpu, film, quality, parts)?))))
+    }
+
+    /// Path and content of every shader file in use, for [`crate::FrameInputs::shaders`].
+    pub fn shaders(&self) -> &[(String, Digest)] {
+        match &self.0 {
+            Own::Full(own) => own.shaders(),
+            Own::Clay(own) => own.shaders(),
+        }
+    }
+
+    /// What each shader has cost at the start, and how long all of them took together, side by side.
+    pub fn costs(&self) -> (&[Cost], Duration) {
+        match &self.0 {
+            Own::Full(own) => own.costs(),
+            Own::Clay(own) => own.costs(),
+        }
+    }
+
+    /// The stored simulations in use, for [`crate::FrameInputs::caches`].
+    pub fn caches(&self) -> &[Bake] {
+        match &self.0 {
+            Own::Full(own) => own.caches(),
+            Own::Clay(own) => own.caches(),
+        }
+    }
+
+    /// What the picture shows otherwise than the scene wants it, one line each: only clay does that, all others refuse.
+    pub fn notes(&self) -> &[String] {
+        match &self.0 {
+            Own::Full(_) => &[],
+            Own::Clay(own) => own.notes(),
+        }
+    }
+
+    /// The pictures of the film, for [`crate::FrameInputs::pictures`].
+    pub fn pictures(&self) -> Arc<Pictures> {
+        match &self.0 {
+            Own::Full(own) => own.pictures(),
+            Own::Clay(own) => own.pictures(),
+        }
+    }
+
+    /// Keeps the light of resting things for at most so many samples: 0 turns the memory off, `u32::MAX` keeps what
+    /// the card has room for, as from the beginning. No picture changes by it, only the time. Clay has no light to keep.
+    pub fn remember(&mut self, samples: u32) {
+        if let Own::Full(own) = &mut self.0 {
+            own.remember(samples);
+        }
+    }
+
+    /// What the bake takes on the card, in bytes.
+    pub fn baked_bytes(&self) -> u64 {
+        match &self.0 {
+            Own::Full(own) => own.baked_bytes(),
+            Own::Clay(_) => 0,
+        }
+    }
+
+    /// Hands a frame to the card and returns. The next one may be started before this one is
+    /// finished.
+    pub fn start(&mut self, frame: u32) -> Result<Started, Error> {
+        Ok(Started(match &mut self.0 {
+            Own::Full(own) => OwnStarted::Full(Box::new(own.start(frame)?)),
+            Own::Clay(own) => OwnStarted::Clay(Box::new(own.start(frame)?)),
+        }))
+    }
+
+    /// Waits for a frame. An error means there is no picture.
+    pub fn finish(&mut self, started: Started) -> Result<Drawn, Error> {
+        match (&mut self.0, started.0) {
+            (Own::Full(own), OwnStarted::Full(started)) => own.finish(*started),
+            (Own::Clay(own), OwnStarted::Clay(started)) => own.finish(*started),
+            _ => panic!("this frame was started by another renderer"),
+        }
+    }
+}

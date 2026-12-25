@@ -88,12 +88,12 @@ const ENGINE: [&str; 8] = [
 ];
 
 impl Spoken {
-    /// Reads the file and all it takes in. `folder` is that of the film.
-    fn of(file: &Path, folder: &Path) -> Self {
+    /// Reads the files and all they take in. `folder` is that of the film.
+    fn of(files: &[&Path], folder: &Path) -> Self {
         let mut spoken = Self::default();
-        let mut open = vec![file.to_owned()];
+        let mut open: Vec<PathBuf> = files.iter().map(|file| file.to_path_buf()).collect();
         let mut seen = BTreeSet::new();
-        let beside = file.parent().unwrap_or(folder).to_owned();
+        let beside: Vec<&Path> = files.iter().filter_map(|file| file.parent()).collect();
         while let Some(path) = open.pop() {
             if !seen.insert(path.clone()) {
                 continue;
@@ -116,7 +116,7 @@ impl Spoken {
                 let own = path.parent().unwrap_or(folder);
                 // Slang writes a module `lamp_posts` as `lamp-posts.slang` or as it is
                 let ways = [what.clone(), what.replace('-', "_")];
-                let near = [own, &beside, folder].into_iter();
+                let near = [own].into_iter().chain(beside.iter().copied()).chain([folder]);
                 let mut near = near.flat_map(|dir| ways.iter().map(|way| dir.join(way)));
                 let found: Option<PathBuf> = near.find(|path| read_file(path).is_some());
                 match found {
@@ -239,7 +239,12 @@ fn look_word(name: &Name) -> String {
 /// `film_values`. The values of `look` are there only in the pass of this look, and so are the functions for the values of
 /// its pieces: `piece_heat(hit)`. `folder` is that of the film.
 pub fn names(scene: &Scene, look: Option<&Look>, file: &Path, folder: &Path) -> Result<Module, Error> {
-    let spoken = Spoken::of(file, folder);
+    names_of(scene, look, &[file], folder)
+}
+
+/// The same for a shader that takes in several files of the film.
+pub fn names_of(scene: &Scene, look: Option<&Look>, files: &[&Path], folder: &Path) -> Result<Module, Error> {
+    let spoken = Spoken::of(files, folder);
     let mut lines = BTreeMap::new();
     let mut all = BTreeSet::new();
     let mut add = |word: String, value: Option<String>| {

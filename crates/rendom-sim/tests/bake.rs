@@ -5,7 +5,7 @@ use rendom_core::{Digest, Error, FilmTime, Tick};
 use rendom_motion::pieces_at;
 use rendom_motion::simulate::before;
 use rendom_scene::Scene;
-use rendom_sim::{Baked, Distances, Outcome, STRETCH, bake, open, simulations};
+use rendom_sim::{Baked, Distances, Outcome, STRETCH, bake, open, open_as_it_is, simulations};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -477,4 +477,26 @@ fn an_operator_that_only_writes_heat_may_stand_beside_a_simulation() {
     let place = json!([{"name": "place", "kind": "vec3"}]);
     assert_eq!(code(&with(place.clone(), heat)), Err("bake.value_reads_place".into()));
     assert_eq!(code(&with(json!([]), place)), Err("bake.film_operator".into()));
+}
+
+/// Whoever builds a scene waits for nothing: what lies there is shown, and a line says what is not right about it.
+#[test]
+fn who_builds_a_scene_takes_a_bake_as_it_is() {
+    let mut stage = Stage::new(film(3));
+    let stones = "stones".to_owned().try_into().unwrap();
+    let loose = |stage: &Stage| open_as_it_is(&stage.scene(), &time(stage.at), stage.folder.path()).unwrap();
+    // nobody has baked: the stones stand as at the start of their fall
+    let none = loose(&stage);
+    assert!(none.of(&stones).is_none() && none.still(&stones) == Some(Tick(AT)));
+    assert_eq!(none.notes().len(), 1);
+    stage.bake();
+    let good = loose(&stage);
+    assert!(good.notes().is_empty() && good.still(&stones).is_none());
+    let there = stage.places(&good, 24_000);
+    // the ground has changed since: the old fall is shown
+    stage.set("/objects/0/size/2", json!(6.5));
+    assert_eq!(stage.open().err().unwrap().code, "cache.outdated");
+    let old = loose(&stage);
+    assert!(old.notes().len() == 1 && old.notes()[0].contains("out of date"), "{:?}", old.notes());
+    assert_eq!(stage.places(&old, 24_000).place, there.place);
 }

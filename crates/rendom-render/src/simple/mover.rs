@@ -19,6 +19,7 @@ struct Object {
     mover: card::Mover,
     kernel: Kernel,
     first: u32,
+    still: Option<Tick>,
     simulated: Option<Simulated>,
     /// The values behind the names of the film's field, if an operator asks it.
     numbers: Option<Numbers>,
@@ -98,6 +99,7 @@ fn object(shaders: &mut Shaders, group: &Group, film: Film) -> Result<Object, Er
         kernel: shaders.kernel(&source)?,
         mover,
         first: group.first,
+        still: group.still,
         simulated,
         numbers,
     })
@@ -119,6 +121,7 @@ impl Mover for Object {
             values: &values,
         };
         let (strikes, tick) = (&moment.film.time.strikes, Tick(i64::from(moment.tick)));
+        let tick = self.still.map_or(tick, |still| tick.min(still));
         let mut field = || {
             self.numbers.as_ref().map(|numbers| FieldNow {
                 frame: moment.frame,
