@@ -275,7 +275,9 @@ impl<'a> Clay<'a> {
         let [right, forward, up] = camera.axes();
         let [wide, middle, high] = camera.frame(size[0] as f32 / size[1] as f32);
         let light = normalize(add(add(scale(forward, -0.62), scale(right, -0.45)), scale(up, 0.65)));
-        let film_values = self.field.as_ref().map(|_| upload(&mut passes, "values", &values(&state, None)));
+        // a distance function that reads no track has no place for them
+        let reads = self.field.as_ref().filter(|kernel| kernel.layout().param("film_values").is_some());
+        let film_values = reads.map(|_| upload(&mut passes, "values", &values(&state, None)));
         let colours = upload(&mut passes, "colours", &self.colours);
         let sum = passes.temp_buffer("sum", 12 * pixels);
         let picture = passes.temp_buffer("picture", 12 * pixels);
@@ -305,7 +307,7 @@ impl<'a> Clay<'a> {
                 .write("rays", rays)
                 .threads([size[0], size[1], 1]);
             let hits = self.geometry.trace(&mut passes, rays, &moment, false);
-            if let (Some(kernel), Some(film_values)) = (&self.field, film_values) {
+            if let Some(kernel) = &self.field {
                 let [low, high] = field_box(scene, &state)?;
                 let params = FieldParams {
                     size,
@@ -316,13 +318,15 @@ impl<'a> Clay<'a> {
                     high,
                     unused: 0,
                 };
-                passes
+                let mut pass = passes
                     .pass("field", kernel)
                     .constants("params", &params)
                     .read("rays", rays)
-                    .read("film_values", film_values)
-                    .update("hits", hits)
-                    .threads([size[0], size[1], 1]);
+                    .update("hits", hits);
+                if let Some(film_values) = film_values {
+                    pass = pass.read("film_values", film_values);
+                }
+                pass.threads([size[0], size[1], 1]);
             }
             if sample == 0 {
                 let params = LayerParams::new(&moment);

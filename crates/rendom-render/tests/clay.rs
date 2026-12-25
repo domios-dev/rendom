@@ -11,6 +11,9 @@ use rendom_scene::Scene;
 use std::path::Path;
 use std::sync::LazyLock;
 
+/// Pixels by which an edge may differ.
+const REACH: i32 = 3;
+
 static GPU: LazyLock<Device> = LazyLock::new(|| Device::new(DeviceOptions::default()).unwrap());
 
 fn quality(name: &str) -> Quality {
@@ -51,13 +54,17 @@ fn every_kind_of_thing_stands_where_it_does_in_the_draft() {
         all.sort();
         all.dedup();
         assert!(all.len() >= 7, "only {} things are seen in frame {frame}", all.len());
-        for object in all {
-            let count = |list: &[u32]| list.iter().filter(|id| **id == object).count() as f32;
-            let both = here.iter().zip(&there).filter(|(a, b)| **a == object && a == b).count() as f32;
-            // the lens and the shutter of the draft move an edge by a pixel or two
-            let around = 5.0 * count(&there).sqrt() + 12.0;
-            assert!((count(&there) - both) <= around && (count(&here) - both) <= around,
-                "object {object} in frame {frame}: {} pixels of clay, {} of the draft, {both} the same", count(&here), count(&there));
+        // the draft hews the edges of stones, and its lens and shutter move them a little: an edge may lie so far away
+        let near = |list: &[u32], at: usize, object: u32| {
+            let (x, y) = ((at % 180) as i32, (at / 180) as i32);
+            let around = (-REACH..=REACH).flat_map(|v| (-REACH..=REACH).map(move |u| (x + u, y + v)));
+            let mut inside = around.filter(|(x, y)| (0..180).contains(x) && (0..320).contains(y));
+            inside.any(|(x, y)| list[(y * 180 + x) as usize] == object)
+        };
+        for (one, other, who) in [(&here, &there, "the draft"), (&there, &here, "clay")] {
+            let far = |at: &usize| !near(other, *at, one[*at]);
+            let far: Vec<_> = (0..one.len()).filter(far).map(|at| (at % 180, at / 180, one[at], other[at])).collect();
+            assert!(far.len() <= 12, "frame {frame}: {who} lacks {} pixels: {:?}", far.len(), &far[..12]);
         }
         assert!(clay.picture.pixels().as_f32().unwrap().iter().all(|share| (0.0..=1.0).contains(share)));
         // the film's function once, and nothing of the look or the light
@@ -84,6 +91,19 @@ fn points_are_seen() {
     let [with, without] = [&film, &without].map(|film| draw(film, folder.path(), &quality("clay"), 1).0);
     let light = |drawn: &Drawn| drawn.picture.pixels().as_f32().unwrap().iter().sum::<f32>();
     assert!(light(&with) > light(&without) + 10.0, "{} and {}", light(&with), light(&without));
+}
+
+/// Such a function has no place for the values of the film, and is drawn all the same.
+#[test]
+fn a_distance_function_that_reads_no_value_is_drawn() {
+    let mut film = common::film::with_shaders();
+    let plain = film.files["field.slang"].replace("filmValue(VALUE_PANE_GLOW)", "1.0");
+    assert!(!plain.contains("filmValue"));
+    film.files.insert("field.slang".into(), plain);
+    let folder = film.folder();
+    let (drawn, ..) = draw(&film, folder.path(), &quality("clay"), 1);
+    let ball = read(&film).0.objects.iter().find(|object| object.name.as_str() == "ball").unwrap().id().0;
+    assert!(objects(&drawn).contains(&ball));
 }
 
 /// The same frame in any order and alone.
