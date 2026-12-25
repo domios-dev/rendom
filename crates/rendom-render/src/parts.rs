@@ -217,6 +217,13 @@ pub trait Geometry {
     /// As [`Geometry::shadow`] with one ray for each pixel, but only pieces that light does not
     /// notice stand in the way.
     fn unlit(&self, passes: &mut Passes, rays: BufferId, moment: &Moment) -> BufferId;
+    /// See [`rendom_look::Rays::skins`] and [`rendom_look::Rays::meshes`].
+    fn skins(&self, _hits: BufferId) -> Option<BufferId> {
+        None
+    }
+    fn meshes(&self) -> Vec<(&'static str, BufferId)> {
+        Vec::new()
+    }
     /// From now on rays meet only what has landed, until this is taken back.
     fn only_landed(&mut self, on: bool);
     /// Ends a frame, after its last sample. What it gives belongs to [`Geometry::finish`].
@@ -234,6 +241,12 @@ pub(crate) struct Asked<'a> {
 }
 
 impl rendom_look::Rays for Asked<'_> {
+    fn skins(&self, hits: BufferId) -> Option<BufferId> {
+        self.geometry.skins(hits)
+    }
+    fn meshes(&self) -> Vec<(&'static str, BufferId)> {
+        self.geometry.meshes()
+    }
     fn trace(&self, passes: &mut Passes, rays: BufferId, _: [u32; 2], mirror: bool) -> BufferId {
         self.geometry.trace(passes, rays, self.moment, mirror)
     }
@@ -276,12 +289,13 @@ impl<'a> Parts<'a> {
         };
         let geometry = geometry::Geometry::new(shaders, world, film)?;
         let copies = geometry.copies();
+        let meshes = geometry.mesh_skins();
         let look = Look::new(own, &mut |source| shaders.kernel(source))?;
         let last = Last::new(own, &mut |source| shaders.kernel(source))?;
         Ok(Self {
             movers: mover::movers(shaders, world, film)?,
             geometry: Box::new(geometry),
-            look: look.with_copies(copies.clone()),
+            look: look.with_copies(copies.clone()).with_meshes(meshes),
             last: last.map(|last| last.with_copies(copies)),
         })
     }

@@ -1815,7 +1815,7 @@ fn list_errors() -> (String, Value, Vec<String>) {
     }
 
     let mut text = format!(
-        "ERROR CODES ({}) BY COMMAND — `rendom guide list errors <command or code>` has the full text\n\n",
+        "ERROR CODES ({}) BY COMMAND; more: `rendom guide list errors CODE`\n\n",
         by_code.len()
     );
     // Commands that end in the same ways share a line, and codes of one family their first word.
@@ -1840,7 +1840,14 @@ fn list_errors() -> (String, Value, Vec<String>) {
         for (family, rest) in codes.iter().filter_map(|code| code.split_once('.')) {
             families.entry(family).or_default().push(rest);
         }
-        let families: Vec<String> = families.iter().map(|(family, rest)| format!("{family}.{}", rest.join("|"))).collect();
+        let families: Vec<String> = families
+            .iter()
+            .map(|(family, rest)| match *family {
+                // written out, for these stand in no other line
+                "operator" if names[0].contains(" / ") => format!("operator.{}", rest.join(" operator.")),
+                _ => format!("{family}.{}", rest.join("|")),
+            })
+            .collect();
         writeln!(text, "{}: {}", names.join(", "), families.join(" ")).ok();
     }
 

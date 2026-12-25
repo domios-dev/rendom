@@ -1,5 +1,7 @@
 // Meshes of triangles: each stored once, scaled into the box from -1 to 1, and met by the hardware alone.
-// Included by world.slang and instances.slang, and only when a film has meshes.
+// A text to include behind rest.slang, only when a film has meshes: `mesh_of` and `meshes` are buffers of the pass.
+#ifndef RENDOM_MESH
+#define RENDOM_MESH
 
 struct MeshRest
 {
@@ -15,3 +17,4 @@ StructuredBuffer<MeshRest> meshes;
 
 bool isMesh(uint row) { return mesh_of[storedRow(row)] != 0; }
 MeshRest meshOf(uint row) { return meshes[mesh_of[storedRow(row)] - 1]; }
+#endif

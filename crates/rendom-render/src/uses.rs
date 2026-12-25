@@ -368,12 +368,12 @@ fn models_of<'a>(scene: &'a Scene, object: &'a Object) -> Vec<&'a [Object]> {
 fn looks_of<'a>(scene: &'a Scene, object: &'a Object) -> Vec<&'a Name> {
     let models = models_of(scene, object);
     if models.is_empty() {
-        return vec![&object.look];
+        return object.looks().collect();
     }
     models
         .into_iter()
         .flatten()
-        .map(|object| &object.look)
+        .flat_map(|object| object.looks())
         .collect()
 }
 
@@ -421,8 +421,8 @@ fn thing<'a>(
             count += rest.len() as u64;
             let rest = Digest::of(bytemuck::cast_slice(&rest));
             bodies.extend(json(&inner.shapes()));
-            if let Build::Mesh { digest, .. } = &inner.build {
-                bodies.extend(json(&("mesh", digest)));
+            if let Build::Mesh { digest, parts, .. } = &inner.build {
+                bodies.extend(json(&("mesh", digest, parts)));
             }
             models.extend(json(&(&inner.name, &inner.look, rest)));
         }
@@ -461,6 +461,7 @@ fn thing<'a>(
             // what the file holds counts, not its name
             file: _,
             digest,
+            parts,
             ticks: _, // the form of a frame, in `one`
             extra: _,
             operators: _,
@@ -468,7 +469,7 @@ fn thing<'a>(
             let (table, _) = table.expect("a mesh is one piece");
             let rest = table.pieces(object.id())?;
             let rest = Digest::of(bytemuck::cast_slice(&rest));
-            ("pieces", json(&rest), json(&("mesh", digest)))
+            ("pieces", json(&rest), json(&("mesh", digest, parts)))
         }
         Build::Copies {
             of: _, // above, in this order

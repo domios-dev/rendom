@@ -271,6 +271,7 @@ impl<'a> Player<'a> {
             }
         };
         let world = World {
+            skins: false,
             forms: Vec::new(),
             models: Vec::new(),
             pieces: objects

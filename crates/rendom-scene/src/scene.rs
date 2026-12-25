@@ -170,7 +170,8 @@ pub struct Object {
     /// Turn around Z in degrees, counterclockwise seen from above.
     #[serde(default)]
     pub yaw: f32,
-    /// Name of its material in [`Scene::looks`].
+    /// Name of its material in [`Scene::looks`]. A mesh without one has the colours of its file: [`own_colours`].
+    #[serde(default = "own_colours")]
     pub look: Name,
     /// Which rays meet it. A distance field is always seen by both.
     #[serde(default, skip_serializing_if = "Seen::is_both")]
@@ -184,6 +185,14 @@ pub struct Object {
     #[serde(default)]
     pub build: Build,
 }
+
+/// The look of a mesh that names none. Whoever describes it in the scene changes all such meshes.
+pub fn own_colours() -> Name {
+    Name::new("mesh_colours").expect("a good name")
+}
+
+/// The kind of look that shows a mesh as its file says.
+pub const OWN_COLOURS: &str = "material.mesh";
 
 fn yes() -> bool {
     true
@@ -290,6 +299,10 @@ pub enum Build {
         file: String,
         /// SHA-256 of the file and its neighbours, from `rendom scene mesh show`. Another file under this name is refused.
         digest: Digest,
+        /// Looks for some of its parts, by the name of a node, of a material, or `node/material`, in small letters with
+        /// `_` for everything else: `{"leaves": "leaf"}`. All others have the look of the object.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        parts: BTreeMap<String, Name>,
         /// When its form changes, if the file holds one for each of several moments: the first tick of each, from the
         /// start of the film. As the file says it; `rendom scene mesh add` writes them.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -400,6 +413,20 @@ pub struct Look {
     /// One number stands without brackets, `"roughness": 0.8`; brackets are read as well.
     #[serde(default, with = "numbers")]
     pub values: BTreeMap<Name, Vec<f32>>,
+}
+
+impl Look {
+    /// A look of this kind with its default values.
+    pub fn plain(kind: &str) -> Self {
+        Self {
+            kind: Name::new(kind).expect("a kind is a name"),
+            surface: None,
+            lights: None,
+            behind: None,
+            picture: Vec::new(),
+            values: BTreeMap::new(),
+        }
+    }
 }
 
 /// A picture out of a file, or a row of frames that runs with the time of the film. It says nothing about what it lies on.
@@ -667,6 +694,15 @@ impl Scene {
 }
 
 impl Object {
+    /// The looks it is made of: its own, and those of the parts of a mesh.
+    pub fn looks(&self) -> impl Iterator<Item = &Name> {
+        let parts = match &self.build {
+            Build::Mesh { parts, .. } => Some(parts.values()),
+            _ => None,
+        };
+        std::iter::once(&self.look).chain(parts.into_iter().flatten())
+    }
+
     /// Its number on the card.
     pub fn id(&self) -> ObjectId {
         self.name.object_id()
@@ -913,6 +949,11 @@ impl Scene {
     /// Measures the models and tells the copies. Whoever builds or changes a scene in memory calls it before
     /// [`Scene::check`]; reading a scene does it.
     pub fn settle(&mut self) {
+        let own = own_colours();
+        let bare = |object: &Object| object.look == own && matches!(object.build, Build::Mesh { .. });
+        if self.objects.iter().chain(self.model_objects()).any(bare) {
+            self.looks.entry(own).or_insert_with(|| Look::plain(OWN_COLOURS));
+        }
         let sizes: BTreeMap<&Name, Vec3> = self
             .models
             .iter()

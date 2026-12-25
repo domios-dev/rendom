@@ -6,7 +6,7 @@ triangles are written as .glb files, and a scene that draws them, the tree and t
 
 Everything is made of numbers here; nothing was taken from anywhere.
 """
-import hashlib, json, math, pathlib, random, struct, sys
+import hashlib, json, math, pathlib, random, struct, sys, zlib
 from array import array
 
 HERE = pathlib.Path(__file__).parent
@@ -87,7 +87,21 @@ class Skin:
                 self.list += [a, b, d, a, d, c]
 
 
-def write(name, skins, materials):
+def picture(size, dot):
+    """A PNG from a function that gives red, green and blue, 0 to 255, for each dot. It has to go on at its sides."""
+    rows = b"".join(b"\0" + bytes(int(max(0, min(255, c))) for x in range(size) for c in dot(x / size, y / size)) for y in range(size))
+    chunk = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b"")
+
+
+def waves(seed, stretch):
+    """Rough stripes that run on over all four sides."""
+    dice = random.Random(seed)
+    all = [(dice.randint(3, 26), dice.randint(-3, 3), dice.uniform(0, 6.28), dice.uniform(0.3, 1)) for _ in range(14)]
+    return lambda u, v: sum(k * math.sin(2 * math.pi * (a * u + b * stretch * v) + p) for a, b, p, k in all) / 7
+
+
+def write(name, skins, materials, pictures={}):
     """One .glb. Y is up in the file, and its front looks to +Z."""
     data, views, accessors, nodes, meshes = bytearray(), [], [], [], []
 
@@ -111,8 +125,16 @@ def write(name, skins, materials):
         nodes.append({"name": skin.name, "mesh": len(meshes) - 1})
     own = [{"name": name, "pbrMetallicRoughness": {"baseColorFactor": [*colour, 1], "roughnessFactor": rough, "metallicFactor": 0}}
            for name, (colour, rough) in materials.items()]
+    images = []
+    for n, (material, png) in enumerate(pictures.items()):
+        views.append({"buffer": 0, "byteOffset": len(data), "byteLength": len(png)})
+        data.extend(png + b"\0" * (-len(png) % 4))
+        images.append({"bufferView": len(views) - 1, "mimeType": "image/png", "name": material})
+        own[names.index(material)]["pbrMetallicRoughness"]["baseColorTexture"] = {"index": n}
     text = {"asset": {"version": "2.0", "generator": "RENDOM examples/meshes"}, "scene": 0, "scenes": [{"nodes": list(range(len(nodes)))}],
             "nodes": nodes, "meshes": meshes, "materials": own, "accessors": accessors, "bufferViews": views, "buffers": [{"byteLength": len(data)}]}
+    if images:
+        text |= {"images": images, "textures": [{"source": n} for n in range(len(images))]}
     text = json.dumps(text, separators=(",", ":")).encode()
     text += b" " * (-len(text) % 4)
     file = struct.pack("<4sII", b"glTF", 2, 28 + len(text) + len(data)) + struct.pack("<I4s", len(text), b"JSON") + text
@@ -151,7 +173,9 @@ def tree(seed=3):
             branch(line[i], unit(add(mul(way, 0.8), mul(out, 0.9))), long * dice.uniform(0.55, 0.8), radii[i] * dice.uniform(0.55, 0.8), depth + 1)
 
     branch([0, 0, 0], [0.06, 0, 1], 3.4, 0.24, 0)
-    return write("dead_tree", [wood], {"bark": ([0.10, 0.075, 0.055], 0.9)})
+    ridges = waves(1, 1)
+    bark = picture(128, lambda u, v: [150 + 95 * ridges(u, v), 135 + 85 * ridges(u, v), 120 + 75 * ridges(u, v)])
+    return write("dead_tree", [wood], {"bark": ([0.22, 0.17, 0.13], 0.9)}, {"bark": bark})
 
 
 def hut():
@@ -178,6 +202,13 @@ def hut():
         wood.box([at[0], -y - 0.03, at[1]], [0.09, 0.12, 2.1])
     for z in (1.08, 2.02):
         wood.box([-0.9, -y - 0.03, z], [1.08, 0.12, 0.08])
+    stains = waves(4, 3)
+
+    def plaster(u, v):                                               # boards of a metre, stained by rain
+        edge = min(abs(4 * u % 1), 1 - abs(4 * u % 1)) < 0.03
+        tone = 215 + 30 * stains(u, v) - 110 * edge
+        return [tone, 0.96 * tone, 0.88 * tone]
+
     poles = [[-5.2, -1.2, 0], [4.4, 1.6, 0], [10.5, 4.5, 0]]
     for p in poles:
         wood.tube([p, add(p, [0.03, 0, 3]), add(p, [0, 0.04, 6.4])], [0.11, 0.095, 0.075], 9)
@@ -189,7 +220,7 @@ def hut():
             wire.tube(line, [0.006] * 25, 5)
     return write("hut", [wall, roof, wood, wire, dark], {
         "plaster": ([0.42, 0.37, 0.30], 0.9), "tiles": ([0.20, 0.07, 0.045], 0.8), "wood": ([0.11, 0.08, 0.055], 0.85),
-        "wire": ([0.02, 0.02, 0.022], 0.5), "dark": ([0.012, 0.012, 0.014], 0.6)})
+        "wire": ([0.02, 0.02, 0.022], 0.5), "dark": ([0.012, 0.012, 0.014], 0.6)}, {"plaster": picture(256, plaster)})
 
 
 def stone(seed):
@@ -245,8 +276,9 @@ def scene(stones):
         """It stands with its lowest place at `at`."""
         grown = high / mesh["size"][2]
         size = near(mul(mesh["size"], grown))
+        look = {"look": look} if look else {}                        # without one it has the colours of its file
         return {"name": name, "class": kind, "size_reason": "a mesh to look at", "size": size, "at": near([at[0], at[1], at[2] + size[2] / 2]),
-                "yaw": yaw, "look": look, "build": {"kind": "mesh", "file": mesh["file"], "digest": mesh["digest"]}}
+                "yaw": yaw, **look, "build": {"kind": "mesh", "file": mesh["file"], "digest": mesh["digest"]}}
 
     def copies(name, of, rows, box):
         yaws = [(math.sin(r[1] / 2), math.cos(r[1] / 2)) for r in rows]
@@ -257,7 +289,7 @@ def scene(stones):
                 "build": {"kind": "copies", "of": of, "table": table}}
 
     models = {f"lump_{n}": [thing(f"lump_{n}_body", "stone", lump, 0.8, [0, 0, -0.06])] for n, lump in enumerate(lumps)}
-    models["wood"] = [thing("wood_body", "bark", wood, 8, [0, 0, -0.1])]
+    models["wood"] = [thing("wood_body", None, wood, 8, [0, 0, -0.1])]
     rubble = []
     while len(rubble) < stones:
         x, y = dice.gauss(0, 5), dice.uniform(-7, 14)
@@ -270,7 +302,7 @@ def scene(stones):
         "objects": [
             thing("vase", "bronze", vase, 1.5, [0.35, -3.4, 0.62], 20),
             solid("plinth", "stone", [0.95, 0.95, 0.62], [0.35, -3.4, 0.31]),
-            thing("hut", "plaster", house, 6.4, [0.6, 9.5, 0], -14),
+            thing("hut", None, house, 6.4, [0.6, 9.5, 0], -14),
             copies("rubble", ["lump_0", "lump_1", "lump_2"], rubble, [40, 40, 2]),
             copies("trees", ["wood"], woods, [40, 50, 12]),
             solid("ground", "wet", [80, 80, 0.4], [0, 10, -0.2]) | {"build": {"kind": "plane"}},
@@ -278,9 +310,7 @@ def scene(stones):
         "looks": {
             "moon": {"kind": "light.key", "values": {"direction": [-0.62, 0.55, 0.42], "colour": [0.72, 0.82, 1.0], "strength": 4.2}},
             "sky": {"kind": "light.sky", "values": {"low": [0.10, 0.12, 0.17], "high": [0.015, 0.025, 0.06], "fill": [0.06, 0.08, 0.12]}},
-            "bark": {"kind": "material.plain", "values": {"colour": [0.10, 0.075, 0.055], "roughness": 0.9}},
             "stone": {"kind": "material.rock"},
-            "plaster": {"kind": "material.plain", "values": {"colour": [0.42, 0.37, 0.30], "roughness": 0.9}},
             "bronze": {"kind": "material.metal"},
             "wet": {"kind": "material.plain", "values": {"colour": [0.03, 0.03, 0.033], "roughness": 0.16}},
         },

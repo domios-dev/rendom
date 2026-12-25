@@ -164,6 +164,8 @@ pub struct Geometry {
     copies: Option<Copies>,
     /// Meshes of triangles, if there are any.
     meshes: Option<Arc<Meshes>>,
+    /// Does a look ask which triangle was met?
+    skins: bool,
     /// What an instance may point to: the unit box and every model.
     shapes: Vec<Accel>,
     steps: u32,
@@ -219,6 +221,7 @@ pub struct Now {
     forms: Option<[BufferId; 4]>,
     /// `mesh_of` and the others, as in meshes::NAMES.
     meshes: Option<[BufferId; 6]>,
+    skins: bool,
     /// The forms of those that change with time.
     forms_of: Option<Arc<Meshes>>,
     /// `copy_rest` and the other two, and the row of the first body.
@@ -352,14 +355,21 @@ pub fn with_field(source: ShaderSource, field: Option<&Field>) -> Result<ShaderS
     Ok(source)
 }
 
+fn with_skins(trace: ShaderSource, skins: bool) -> ShaderSource {
+    match skins {
+        false => trace,
+        true => trace.define("SKINS", 1),
+    }
+}
+
 /// The passes of a film that has these things. `bits`: those of a body in the row of a hit in a copy, 0 without copies.
-fn sources(field: Option<&Field>, shapes: bool, words: bool, meshes: bool, bits: u32) -> Result<[ShaderSource; 7]> {
+fn sources(field: Option<&Field>, shapes: bool, words: bool, meshes: bool, skins: bool, bits: u32) -> Result<[ShaderSource; 7]> {
     let source = |name: &str| ShaderSource::file(format!("{SLANG_FOLDER}/{name}.slang"));
     let plain = |name: &str| source(name).include_dir(rendom_core::SLANG_FOLDER);
     let sources = [
         plain("instances").define("LANDED", 0),
         plain("instances").define("LANDED", 1),
-        with_field(source("trace"), field)?,
+        with_skins(with_field(source("trace"), field)?, meshes && skins),
         with_field(source("shadow"), field)?,
         with_field(source("layers"), field)?,
         plain("mask"),
@@ -405,7 +415,7 @@ impl Geometry {
         let copies = Copies::new(gpu, world, meshes.as_deref())?;
         let bits = copies.as_ref().map_or(0, |c| c.bits);
         let words = bodies.as_ref().is_some_and(|bodies| bodies.words.is_some());
-        let mut sources = sources(world.field.as_ref(), bodies.is_some(), words, meshes.is_some(), bits)?;
+        let mut sources = sources(world.field.as_ref(), bodies.is_some(), words, meshes.is_some(), world.skins, bits)?;
         if bodies.as_ref().is_some_and(|bodies| bodies.forms.is_some()) {
             for source in &mut sources[2..4] {
                 *source = with_forms(source.clone(), &world.forms)?;
@@ -465,6 +475,7 @@ impl Geometry {
             unlit: None,
             bodies,
             copies,
+            skins: world.skins && meshes.is_some(),
             meshes,
             shapes,
             landed: Landed {
@@ -547,6 +558,11 @@ impl Geometry {
     /// Memory of all meshes with their ray structures, in bytes.
     pub fn mesh_bytes(&self) -> u64 {
         self.meshes.as_ref().map_or(0, |m| m.bytes())
+    }
+
+    /// The number of a mesh of the world in the buffers `meshes` and `mesh_of`, counted from 0.
+    pub fn mesh_number(&self, mesh: &rendom_mesh::Mesh) -> Option<usize> {
+        self.meshes.as_ref()?.number(mesh)
     }
 
     /// Different bodies on the card. Equal shapes are stored once.
@@ -690,6 +706,7 @@ impl Geometry {
             words,
             forms,
             meshes,
+            skins: self.skins,
             forms_of: self.meshes.clone(),
             copies,
             copy_rest: copies.map(|(buffers, _)| buffers[0]),
@@ -913,6 +930,16 @@ impl Now {
         self.only_landed = on;
     }
 
+    /// The buffers of rendom-core's mesh.slang at this moment, and `mesh_triangles` and `mesh_corners`, by the names the
+    /// shaders have for them. Empty: the film has no meshes.
+    pub fn mesh_buffers(&self) -> Vec<(&'static str, BufferId)> {
+        let own = self.meshes.iter().flatten();
+        meshes::NAMES.into_iter().zip(own.copied()).take(4).collect()
+    }
+
+    /// Gives a buffer with a `uint2` for each ray if [`World::skins`] asks for it: the triangle of the mesh that was met,
+    /// and in 16 bits each the shares of its second and third corner. Where no mesh was met it holds anything.
+    ///
     /// Turns a picture of [`Ray`]s, row by row, into [`Hit`]s. `mirror`: these rays come from a
     /// mirror and not from the camera, so they meet other objects ([`Seen`]). Of these, a ray whose `travelled` has
     /// the sign of a negative number comes from a dull surface: it looks for light, and what light does not notice is
@@ -925,8 +952,8 @@ impl Now {
         hits: BufferId,
         size: [u32; 2],
         mirror: bool,
-    ) {
-        self.trace_from(g, None, rays, hits, size, mirror);
+    ) -> Option<BufferId> {
+        self.trace_from(g, None, rays, hits, size, mirror)
     }
 
     /// As [`Now::trace`] for rays that go on where `before`, the hits of an earlier trace, were met: through the
@@ -942,8 +969,8 @@ impl Now {
         hits: BufferId,
         size: [u32; 2],
         mirror: bool,
-    ) {
-        self.trace_from(g, Some(before), rays, hits, size, mirror);
+    ) -> Option<BufferId> {
+        self.trace_from(g, Some(before), rays, hits, size, mirror)
     }
 
     #[track_caller]
@@ -955,18 +982,23 @@ impl Now {
         hits: BufferId,
         size: [u32; 2],
         mirror: bool,
-    ) {
+    ) -> Option<BufferId> {
         let kernel = self.kernels.trace.clone();
         let seen = if mirror { MIRROR } else { CAMERA };
         let count = size[0] * size[1];
         // without a hit before, any buffer will do: nobody reads it
         let known = self.bodies.map(|_| before.unwrap_or(self.planes));
         let goes_on = before.is_some();
+        let skins = self.skins.then(|| g.temp_buffer("skins", 8 * u64::from(count)));
         let mut pass = self.ask(g, "trace", &kernel, rays, size, count, seen, false, goes_on);
+        if let Some(skins) = skins {
+            pass = pass.write("skins", skins);
+        }
         if let Some(known) = known {
             pass = pass.read("before", known);
         }
         pass.write("hits", hits).threads([size[0], size[1], 1]);
+        skins
     }
 
     /// Answers a list of [`Ray`]s with one `u32` each: 1 the way is free, 0 it is not.
@@ -1100,7 +1132,7 @@ mod tests {
         let company = [(false, false), (true, false), (true, true)];
         for ((shapes, words), meshes) in company.into_iter().flat_map(|c| [(c, false), (c, true)]) {
             for bits in [0, 7] {
-                let all = sources(None, shapes, words, meshes, bits).unwrap();
+                let all = sources(None, shapes, words, meshes, meshes, bits).unwrap();
                 // the last one is only for copies
                 for source in &all[..if bits > 0 { 7 } else { 6 }] {
                     if let Err(error) = compiler.compile(source) {

@@ -47,6 +47,28 @@ fn a_mesh_is_one_piece_as_large_as_its_box() {
     assert_eq!(table.vec3s("full_size").unwrap()[0], [6.0, 8.0, 18.0]);
 }
 
+/// Without a look it has the colours of its file, and parts of it may have looks of their own.
+#[test]
+fn a_mesh_without_a_look_has_its_own_colours() {
+    let mut text = wood();
+    text["objects"][0].as_object_mut().unwrap().remove("look");
+    text["models"]["oak"][0].as_object_mut().unwrap().remove("look");
+    text["models"]["oak"][0]["build"]["parts"] = json!({"leaves": "bark"});
+    let scene = read(&text).unwrap();
+    assert_eq!(scene.looks[&scene.objects[0].look].kind.as_str(), "material.mesh");
+    let inner = scene.model_objects().next().unwrap();
+    let looks: Vec<&str> = inner.looks().map(|look| look.as_str()).collect();
+    assert_eq!(looks, ["mesh_colours", "bark"]);
+    // nothing else may go without one
+    text["objects"][1].as_object_mut().unwrap().remove("look");
+    let error = read(&text).unwrap_err();
+    assert!(error.code == "look.no_mesh", "{error:?}");
+    text["objects"][0]["look"] = json!("bark");
+    text["models"]["oak"][0]["look"] = json!("bark");
+    let error = read(&text).unwrap_err();
+    assert!(error.message.contains("names no look"), "{error:?}");
+}
+
 #[test]
 fn mistakes_with_meshes_have_names_and_next_steps() {
     let cases: Vec<(&str, &str, Value)> = vec![
@@ -55,6 +77,8 @@ fn mistakes_with_meshes_have_names_and_next_steps() {
         ("mesh.ticks", "/objects/0/build/ticks", json!([0])),
         ("mesh.ticks", "/models/oak/0/build/ticks", json!([0, 2000, 2000])),
         ("mesh.glass", "/objects/0/look", json!("glass")),
+        ("mesh.glass", "/objects/0/build/parts", json!({"window": "glass"})),
+        ("scene.unknown_name", "/objects/0/build/parts", json!({"leaves": "leaf"})),
         ("model.pane", "/models/oak/0/look", json!("glass")),
         ("model.mesh", "/models/oak", json!([thing("oak_body"), {"name": "stump", "class": "tree", "size": [1, 1, 1], "at": [0, 0, 0], "look": "bark"}])),
         ("model.moves", "/models/oak/0/build/operators", json!([{"name": "in", "operator": "arrival"}])),

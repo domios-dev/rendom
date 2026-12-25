@@ -96,7 +96,11 @@ FilmMoment moment_here()
 }
 
 // Which look an object has. Sorted by object.
-struct Named { uint object; uint family; uint slot; float snow; uint unlit; };
+// parts: 0, or the first of its parts in `part_named`, counted from 1. A part without a look of its own has its object's.
+struct Named { uint object; uint family; uint slot; float snow; uint unlit; uint parts; };
+#ifndef MESHES
+#define MESHES 0
+#endif
 static const uint PLAIN = 0, STONE = 1, WATER = 2, PANE = 3, METAL = 4;       // from 5 on: looks of the film
 
 // A surface between the passes.

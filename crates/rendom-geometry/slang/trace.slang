@@ -1,6 +1,13 @@
 // One hit for each ray: the nearest of pieces, planes and field.
 #include "world.slang"
 RWStructuredBuffer<Hit> hits;
+// SKINS 1: a look asks which triangle of a mesh was met, and where.
+#ifndef SKINS
+#define SKINS 0
+#endif
+#if SKINS
+RWStructuredBuffer<uint2> skins;
+#endif
 #if SHAPES
 StructuredBuffer<Hit> before;     // where the rays come from, if `goes_on` says so
 #endif
@@ -122,6 +129,10 @@ void main(uint3 id : SV_DispatchThreadID)
             hit.colour = r.colour;
 #if MESHES
             if (isMesh(piece.row)) hit.colour *= meshColour(piece.row, piece.triangle, piece.shares);
+#if SKINS
+            uint2 shares = uint2(saturate(piece.shares) * 65535.0 + 0.5);
+            if (inside) skins[at] = uint2(piece.triangle, shares.x | shares.y << 16);
+#endif
 #endif
             hit.row = piece.row;
             hit.turn = turnAfter(n.turn, r.anchor_turn);

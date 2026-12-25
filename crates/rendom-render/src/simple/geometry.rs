@@ -5,7 +5,7 @@ use crate::parts::{self, Film, Moment, Pieces, World};
 use crate::shaders::{Shaders, names, values};
 use rendom_core::math::Vec3;
 use rendom_core::attribute::Kind;
-use rendom_core::{Digest, Error, Failure, Knob, Tick};
+use rendom_core::{Digest, Error, Failure, Knob, Name, Tick};
 use rendom_geometry::{
     Compile, Copies, Counts, Field, Form, FormKind, HIT_BYTES, Layer, Letters, Model, Now, Numbers, Pieces as Stones, Plane,
     Seen, Shapes, World as There, stone_of,
@@ -13,7 +13,9 @@ use rendom_geometry::{
 use rendom_gpu::{Buffer, Kernel};
 use rendom_graph::{BufferId, Finished, Graph as Passes};
 use rendom_letters::DistanceLayer;
+use rendom_look::{MeshSkins, asks_for_skins};
 use rendom_mesh::{Bytes, Mesh};
+use std::cell::RefCell;
 use rendom_motion::Motion;
 use rendom_output::read_exr_from_reader;
 use rendom_scene::{Build, FrameState, LayerFile, Object, Scene};
@@ -30,6 +32,9 @@ pub struct Geometry {
     groups: Vec<parts::Group>,
     /// The frame whose passes are being written.
     now: Option<Now>,
+    /// The colours of the meshes, if a look asks for them, and which hits have told their triangles.
+    colours: MeshSkins,
+    skins: RefCell<Vec<(BufferId, BufferId)>>,
 }
 
 /// Lets the geometry compile with the compiler of the film, which remembers every file. Its
@@ -102,6 +107,23 @@ fn read_meshes(shaders: &Shaders, scene: &Scene) -> Result<BTreeMap<Digest, Mesh
         all.insert(*digest, mesh);
     }
     Ok(all)
+}
+
+/// The look that the scene gives to each part of a mesh. A part may be named in three ways; the longest name counts.
+fn looks_of_parts(object: &Object, mesh: &Mesh, parts: &BTreeMap<String, Name>) -> Result<Vec<Option<Name>>, Error> {
+    let names: Vec<[String; 3]> = mesh.parts.iter().map(|part| mesh.names(part)).collect();
+    if let Some(wrong) = parts.keys().find(|name| !names.iter().flatten().any(|known| known == *name)) {
+        let known = names.iter().flat_map(|[_, node, material]| [node.as_str(), material.as_str()]);
+        let known: std::collections::BTreeSet<&str> = known.collect();
+        let near = rendom_look::nearest(wrong, known.iter().copied());
+        return Err(Error::new(
+            Failure::NotFound,
+            "mesh.part",
+            format!("the mesh of \"{}\" has no part \"{wrong}\"; nearest: {}", object.name, near.join(", ")),
+            "see all its parts: rendom scene mesh show FILE",
+        ));
+    }
+    Ok(names.iter().map(|names| names.iter().find_map(|name| parts.get(name)).cloned()).collect())
 }
 
 /// A grid of numbers for a named shape, and what of it the shape sees.
@@ -337,6 +359,7 @@ impl Geometry {
             }),
         };
         let there = There {
+            skins: asks_for_skins(scene),
             models,
             pieces,
             planes: planes
@@ -352,11 +375,32 @@ impl Geometry {
             error: None,
         };
         let own = rendom_geometry::Geometry::new(&gpu, &mut with, &there);
+        let own = own.map_err(|error| with.error.take().unwrap_or_else(|| of_card(error)))?;
+        let mut colours = MeshSkins::default();
+        if asks_for_skins(scene) {
+            let mut all: Vec<&Mesh> = meshes.values().collect();
+            all.sort_by_key(|mesh| own.mesh_number(mesh));
+            colours.buffers = super::skins::skins(&gpu, &all)?;
+            for object in scene.objects.iter().chain(scene.model_objects()) {
+                if let (Build::Mesh { parts, .. }, Some(mesh)) = (&object.build, mesh(object))
+                    && !parts.is_empty()
+                {
+                    colours.parts.insert(object.name.clone(), looks_of_parts(object, mesh, parts)?);
+                }
+            }
+        }
         Ok(Self {
-            own: own.map_err(|error| with.error.take().unwrap_or_else(|| of_card(error)))?,
+            own,
             groups: world.groups.clone(),
             now: None,
+            colours,
+            skins: RefCell::default(),
         })
+    }
+
+    /// What the looks have to know of the colours of meshes.
+    pub fn mesh_skins(&self) -> MeshSkins {
+        self.colours.clone()
     }
 
     /// What the looks have to know of copies, if the film has any.
@@ -424,6 +468,7 @@ impl parts::Geometry for Geometry {
         });
         let landed = landed.collect::<Result<Vec<_>, Error>>()?;
         self.now = Some(self.own.frame(passes, &landed).map_err(of_card)?);
+        self.skins.borrow_mut().clear();
         Ok(())
     }
 
@@ -452,8 +497,17 @@ impl parts::Geometry for Geometry {
         mirror: bool,
     ) -> BufferId {
         let hits = passes.temp_buffer("hits", HIT_BYTES * u64::from(moment.pixels()));
-        self.now().trace(passes, rays, hits, moment.size, mirror);
+        let skins = self.now().trace(passes, rays, hits, moment.size, mirror);
+        self.skins.borrow_mut().extend(skins.map(|skins| (hits, skins)));
         hits
+    }
+
+    fn skins(&self, hits: BufferId) -> Option<BufferId> {
+        self.skins.borrow().iter().find(|(of, _)| *of == hits).map(|(_, skins)| *skins)
+    }
+
+    fn meshes(&self) -> Vec<(&'static str, BufferId)> {
+        if self.colours.buffers.is_empty() { Vec::new() } else { self.now().mesh_buffers() }
     }
 
     fn shadow(&self, passes: &mut Passes, rays: BufferId, count: u32, moment: &Moment) -> BufferId {

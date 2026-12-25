@@ -431,9 +431,17 @@ pub(crate) fn check_located(
                 obj_path,
             ));
         }
-        if !scene.looks.contains_key(&object.look) {
+        for look in object.looks().filter(|look| !scene.looks.contains_key(look)) {
             errors.push(locate(
-                unknown("look", &object.look, scene.looks.keys()),
+                match *look == crate::scene::own_colours() {
+                    // nobody wrote it: only a mesh may go without
+                    true => refused(
+                        "scene.invalid_value",
+                        format!("missing field `look`: \"{}\" names no look", object.name),
+                        "name one of \"looks\"; only a mesh has colours of its own",
+                    ),
+                    false => unknown("look", look, scene.looks.keys()),
+                },
                 &format!("{obj_path}/look"),
                 obj_path,
             ));
@@ -582,8 +590,32 @@ pub(crate) fn check_located(
                 ));
             }
         }
-        let look = scene.looks.get(&object.look).map(|look| look.kind.as_str());
-        if matches!(object.build, Build::Mesh { .. }) && look == Some("material.pane") {
+        let kinds = object.looks().filter_map(|look| scene.looks.get(look));
+        let kinds: Vec<&str> = kinds.map(|look| look.kind.as_str()).collect();
+        let mesh = matches!(object.build, Build::Mesh { .. });
+        if !mesh && kinds.contains(&crate::scene::OWN_COLOURS) {
+            errors.push(locate(
+                refused(
+                    "look.no_mesh",
+                    format!("\"{}\" is no mesh, and \"{}\" shows the colours of a file", object.name, object.look),
+                    "give it another look, such as one of the kind material.plain",
+                ),
+                &format!("{obj_path}/look"),
+                obj_path,
+            ));
+        }
+        if mesh && kinds[1..].contains(&"material.screen") {
+            errors.push(locate(
+                refused(
+                    "mesh.part",
+                    format!("a part of the mesh \"{}\" is a screen", object.name),
+                    "make the screen a thing of its own before the mesh",
+                ),
+                &format!("{obj_path}/build/parts"),
+                obj_path,
+            ));
+        }
+        if mesh && kinds.contains(&"material.pane") {
             errors.push(locate(
                 refused(
                     "mesh.glass",

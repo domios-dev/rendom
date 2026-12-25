@@ -7,7 +7,7 @@ use rendom_core::math::Vec3;
 use rendom_gpu::{Accel, Buffer, Device, Mesh as Triangles, Result};
 use rendom_mesh::Mesh;
 
-/// The buffers of mesh.slang and world.slang, in the order of [`Meshes::buffers`]. The passes that place instances read
+/// The buffers of mesh.slang in rendom-core and of world.slang, in the order of [`Meshes::buffers`]. The passes that place instances read
 /// the first two.
 pub(crate) const NAMES: [&str; 6] = ["mesh_of", "meshes", "mesh_triangles", "mesh_corners", "mesh_normals", "mesh_colours"];
 
@@ -175,6 +175,10 @@ impl Meshes {
         }))
     }
 
+    pub fn number(&self, mesh: &Mesh) -> Option<usize> {
+        self.known.iter().position(|old| std::ptr::eq(*old, mesh))
+    }
+
     /// What `meshes` holds at a moment: of each mesh that changes the form it has then. `None`: none of them changes.
     pub fn at(&self, tick: Tick) -> Option<Vec<u8>> {
         if self.changing.is_empty() {
@@ -190,7 +194,7 @@ impl Meshes {
 
     /// The structure of one of them, for a model; the instances ask `meshes` for that of the moment.
     pub fn shape(&self, mesh: &Mesh) -> Accel {
-        let place = self.known.iter().position(|old| std::ptr::eq(*old, mesh)).expect("it is a mesh of this world");
+        let place = self.number(mesh).expect("it is a mesh of this world");
         let shape = self.shapes.iter().find(|shape| shape.address() == self.last[place].shape);
         shape.expect("each form has a structure").clone()
     }
