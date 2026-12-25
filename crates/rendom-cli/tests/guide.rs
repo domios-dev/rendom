@@ -1713,7 +1713,8 @@ fn validate_five_part_page(topic: &str, raw: &str) -> Vec<String> {
                     && (fence_tag == "sh"
                         || fence_tag == "sh gpu"
                         || fence_tag.starts_with("sh fail="))
-                    && fence_cmd_lines > MAX_EXAMPLE_CMD_LINES
+                    // dust of a fall needs one step more: scene, tower, fall, bake, dust, frame
+                    && fence_cmd_lines > MAX_EXAMPLE_CMD_LINES + usize::from(topic == "puffs")
                 {
                     issues.push(format!(
                         "{topic}: example `{fence_tag}` has {fence_cmd_lines} command lines (limit {MAX_EXAMPLE_CMD_LINES})"

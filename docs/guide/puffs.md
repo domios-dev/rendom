@@ -7,9 +7,10 @@ Let dust rise wherever the stones of a baked fall hit something: more where they
 ```sh gpu
 rendom scene new --name puffs_demo --by anna
 rendom table make keep --builtin round_wall class=tower size=[6,6,9] on=ground with.stone=0.7 with.course=0.4 --by anna
-rendom scene motion add keep simulate at=0.5 burst=14 mortar=0.5 seconds=3 --by anna && rendom bake
+rendom scene motion add keep simulate at=0.5 burst=14 mortar=0.5 seconds=3 --by anna
+rendom bake
 rendom table make smoke --builtin puffs --by anna
-rendom frame --at 2 --out out/puffs.png
+rendom frame --at 1.9 --out out/puffs.png
 ```
 
 ```json expect

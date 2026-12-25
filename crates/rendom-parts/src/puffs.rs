@@ -26,7 +26,7 @@ const START: f64 = 0.12;
 /// Of the grains of a strike so many are large and faint.
 const HAZE: f64 = 0.5;
 /// No large grain is thicker than this, or a strike of few grains would be a handful of balls.
-const FAINT: f64 = 0.16;
+const FAINT: f64 = 0.24;
 /// A strike rolls up in so many billows.
 const BILLOWS: usize = 5;
 
@@ -219,6 +219,23 @@ fn thickness(strikes: &[Strike], reach: impl Fn(&Strike) -> f64) -> Vec<f64> {
     strikes.iter().map(of).collect()
 }
 
+/// The height of the ground under each strike: that of the lowest strike near it.
+fn ground(strikes: &[Strike]) -> Vec<f64> {
+    const CELL: f64 = 3.0;
+    let cell = |strike: &Strike| [0, 1].map(|axis| (f64::from(strike.place[axis]) / CELL).floor() as i32);
+    let mut lowest: BTreeMap<[i32; 2], f64> = BTreeMap::new();
+    for strike in strikes {
+        let low = lowest.entry(cell(strike)).or_insert(f64::INFINITY);
+        *low = low.min(f64::from(strike.place[2]));
+    }
+    let of = |strike: &Strike| {
+        let [x, y] = cell(strike);
+        let near = (0..9).filter_map(|n| lowest.get(&[x + n % 3 - 1, y + n / 3 - 1]));
+        near.copied().fold(f64::INFINITY, f64::min)
+    };
+    strikes.iter().map(of).collect()
+}
+
 /// The grains, those of one strike side by side.
 pub(crate) fn make(given: &Given, folder: &Path, with: &BTreeMap<String, Value>) -> Result<Table, Error> {
     let simulation = with[ON_HITS].as_str().unwrap_or_default();
@@ -229,7 +246,10 @@ pub(crate) fn make(given: &Given, folder: &Path, with: &BTreeMap<String, Value>)
     // a wild blow counts no more than two of the hardest
     let weight = |strike: &Strike| f64::from(strike.strength).min(2.0 * hardest);
     let strikes: Vec<Strike> = strikes.into_iter().filter(|strike| f64::from(strike.strength) >= least).collect();
-    let all: f64 = strikes.iter().map(weight).sum();
+    // the ground that its dust covers; so weak strikes of a first blow are seen as well as the last hard ones
+    let covered = |strike: &Strike| weight(strike).powf(2.0 / 3.0);
+    let all: f64 = strikes.iter().map(covered).sum();
+    let ground = ground(&strikes);
     let (count, haze) = (given.get("count").round(), given.get("haze"));
 
     let thick = thickness(&strikes, |strike| reach(given.get("spread"), weight(strike)));
@@ -237,14 +257,15 @@ pub(crate) fn make(given: &Given, folder: &Path, with: &BTreeMap<String, Value>)
     let mut sum = 0.0;
     for (n, strike) in strikes.iter().enumerate() {
         let own = weight(strike);
-        sum += own;
+        sum += covered(strike);
+        let high = (f64::from(strike.place[2]) - ground[n]).max(0.0);
         let until = (count * sum / all).round() as usize;
         let grains = until.saturating_sub(places.len()).max(1) as f64;
         let reach = reach(given.get("spread"), own);
         let hazy = (grains * HAZE).max(1.0);
         // The large ones together cover the ground of the strike as densely as `haze` says, however many there are; and
         // where many strikes lie in one another each gives less, so that a thick cloud is as bright as stone, not brighter.
-        let covers = hazy * (0.17_f64 / 0.8).powi(2);
+        let covers = hazy * (0.22_f64 / 0.8).powi(2);
         let faint = (3.4 * haze / covers).min(FAINT * haze) * (1.0 - (-thick[n]).exp()) / thick[n];
         // It goes in billows, another way at each strike.
         let billows: [([f64; 3], f64); BILLOWS] = std::array::from_fn(|k| {
@@ -271,9 +292,11 @@ pub(crate) fn make(given: &Given, folder: &Path, with: &BTreeMap<String, Value>)
             };
             let from = [0, 1, 2].map(|axis| START * reach * (chance(4 + axis) - if axis < 2 { 0.5 } else { 0.0 }));
             places.push([0, 1, 2].map(|axis| (f64::from(strike.place[axis]) + from[axis] - middle[axis]) as f32));
-            throws.push(to.map(|x| (reach * x) as f32));
+            // stones that fall take the air along: dust of a strike high up reaches down to the ground
+            let down = high * chance(12).sqrt();
+            throws.push([reach * to[0], reach * to[1], reach * to[2] - down].map(|x| x as f32));
             let (radius, colour) = match large {
-                true => (reach * (0.1 + 0.14 * chance(7)), (faint * light).min(1.0)),
+                true => (reach * (0.14 + 0.16 * chance(7)), (faint * light).min(1.0)),
                 false => (0.5 * given.get("grain") * (0.35 + 0.65 * chance(7).powi(4)), (1.0 - 0.7 * haze) * light),
             };
             radii.push(radius.max(1e-5) as f32);
