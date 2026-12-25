@@ -103,6 +103,8 @@ pub(crate) fn step<'a>(needs: &Needs<'a>) -> Option<Step<'a>> {
     let reach = needs.reach();
     let window = Window {
         from: Ticks::at(i64::from(at) + 1),
+        // slide and stop walk the way from `at` once more, so the steps before are asked at every tick of it
+        looks_back: way <= 1,
         ..Window::default()
     };
     Some(Step::walking(window, move |row, _, mut now, tick, before| {

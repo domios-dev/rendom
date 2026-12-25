@@ -558,6 +558,36 @@ mod identity {
         );
     }
 
+    /// A stone that slides goes the way of its flight once more from the moment it met the ball. So a landing that is long
+    /// over still says where it is, as long as it slides.
+    #[test]
+    fn who_walks_back_through_a_flight_hangs_on_it_also_after_the_landing() {
+        let film = |way: &str| {
+            json!({"schema": "rendom.scene/1", "name": "t", "frame": [9, 16], "seed": 3,
+                "objects": [{"name": "stones", "class": "free", "size": [9, 9, 9], "at": [0, 0, 0], "look": "grey", "build": {"kind": "pieces",
+                    "table": {"id": {"u32": [1, 2]}, "rest_place": {"vec3": [[0, 0, 1], [3, 0, 0]]}, "full_size": {"vec3": [[0.3, 0.3, 0.3], [0.2, 0.3, 0.3]]},
+                              "fall_speed": {"vec3": [[-6, 0.2, 0], [-7, 0, 0.3]]}, "fall_after": {"i32": [0, 0]}, "tumble": {"vec3": [[0, 0, 0], [0, 1, 0]]}},
+                    "operators": [
+                        {"name": "fall", "operator": "fall", "set": {"at": 0, "floor": -9}},
+                        {"name": "land", "operator": "strike", "inputs": ["fall"], "set": {"land": "hit", "flight": 0.2}},
+                        {"name": "lead", "operator": "follow", "inputs": ["land"], "set": {"at": 0.25, "way": way, "size": [2, 2, 2], "lasts": 3}}]}}],
+                "looks": {"grey": {"kind": "material.plain"}},
+                "shots": [{"name": "s", "from": 0, "to": 2, "camera": [{"at": 0, "pos": [0, -20, 0], "target": [0, 0, 0], "vfov": 30}]}]})
+        };
+        let time = |hit: i64| json!({"rate": [24, 1], "end": 96_000, "strikes": {"hit": hit}});
+        let changed = |way: &str| {
+            let [before, after] = [24_000, 28_800].map(|hit| plain(&film(way), &time(hit)));
+            outdated(&before, &after)
+        };
+        // frame 15 begins at tick 30,000: in both films the stones have landed
+        assert_eq!(changed("slide").iter().filter(|frame| **frame >= 15).count(), 33);
+        assert_eq!(changed("stop").iter().filter(|frame| **frame >= 15).count(), 33);
+        // who only looks at the place of this moment does not care how it was reached
+        assert_eq!(changed("clear").iter().filter(|frame| **frame >= 15).count(), 0);
+        // and nobody cares before the flight begins, at 0.3 s and 0.4 s
+        assert!(changed("clear").iter().all(|frame| *frame >= 7));
+    }
+
     /// 1,500 frames, half of them with stones in the air, as many samples as a final.
     #[test]
     fn a_long_film_is_asked_in_seconds() {
