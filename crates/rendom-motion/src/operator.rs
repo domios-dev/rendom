@@ -44,6 +44,15 @@ impl ParameterKind {
     }
 }
 
+/// Attributes that every operator may read, though no table has to have them.
+///
+/// - `reach`: half the diagonal of a piece as large as it is now, or the radius of a point. A piece whose middle is so
+///   far from a surface touches it nowhere.
+/// - `attract_place`: where a piece is to go. Without such a column it is its place at rest.
+///
+/// A column of this name in the table goes before.
+pub const GIVEN: &[(&str, Kind)] = &[("reach", Kind::F32), ("attract_place", Kind::Vec3)];
+
 /// What an operator declares. The function itself is written in Slang and is a pure function
 /// of the tick, the attributes it reads and its parameters: no memory, no other element.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -290,6 +299,17 @@ impl Operator {
             _ => return Err(wrong(&format!("is no {kind:?}"))),
         };
         Ok(Some(finished))
+    }
+
+    /// Does this node of it ask the film's own distance field? Then its shader needs `film_distance`.
+    pub fn asks_field(&self, node: &Node) -> bool {
+        let film = crate::field::SHAPES[crate::field::FILM as usize].as_ref();
+        let words = self.knobs.iter().filter(|knob| {
+            matches!(&knob.range, Range::Words(words) if words.iter().any(|word| word == film))
+        });
+        words
+            .filter_map(|knob| node.set.get(&Name::new(&knob.name).ok()?))
+            .any(|value| matches!(value, Value::Time(when) if when.to_string() == film))
     }
 
     /// Does it write an attribute of the film, beside place, turn, size and radius? Looks may read such a value.
@@ -539,6 +559,7 @@ impl Graph {
                     .chain(POINT_STATIC)
                     .chain(POINT_MOVING);
                 let given = own.clone().any(|(n, _)| *n == name) && name != "arrive"
+                    || GIVEN.contains(&(name, port.kind)) && table.column(name).is_none()
                     || table.column(name).is_some_and(|c| c.kind() == port.kind)
                     || before.iter().any(|b| {
                         let maker = operators.iter().find(|o| o.name == b.operator);
@@ -553,6 +574,7 @@ impl Graph {
                 }
             }
         }
+        errors.extend(crate::follow::check(&self.nodes));
         if errors.is_empty()
             && let Ok(chain) = self.chain()
         {

@@ -393,6 +393,24 @@ pub(crate) fn check_located(
                         errors.push(locate(error, &format!("{list}/{n}"), &obj_path));
                     }
                 }
+                for (n, shape) in shapes.iter().enumerate() {
+                    let Some(whole) = shape.of else { continue };
+                    let there = whole.shape == 0
+                        || shapes.get(whole.shape as usize - 1).is_some_and(|whole| whole.of.is_none());
+                    if !there {
+                        let error = refused(
+                            "shape.whole",
+                            format!(
+                                "shape {} of \"{}\" is a part of shape {}, which is not there or is a part itself",
+                                n + 1,
+                                object.name,
+                                whole.shape
+                            ),
+                            "name the whole stone in \"shapes\", counted from 1, or 0 for a box",
+                        );
+                        errors.push(locate(error, &format!("{list}/{n}"), &obj_path));
+                    }
+                }
                 let of = table.u32s("shape").unwrap_or_default();
                 if let Some(row) = of.iter().position(|n| *n as usize > shapes.len()) {
                     let error = refused(

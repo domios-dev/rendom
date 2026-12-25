@@ -4,7 +4,7 @@
 //! `Envelope` when `--json` is passed. Live lists are generated directly from the engine.
 
 use crate::table::{self, Command, Output, edit_distance};
-use rendom_core::{Envelope, Error, Failure};
+use rendom_core::{Envelope, Error, Failure, Knob};
 use rendom_layout::CLASSES;
 use rendom_look::styles::STYLES;
 use rendom_look::{KINDS as LOOK_KINDS, LookKind, knobs as look_knobs};
@@ -102,6 +102,12 @@ pub const TOPICS: &[Topic] = &[
         summary: "Surface materials, presets, wetness, snow, glowing panes",
         markdown: include_str!("../../../docs/guide/materials.md"),
         picture: include_bytes!("../../../docs/guide/pictures/materials.png"),
+    },
+    Topic {
+        name: "breaking",
+        summary: "Break a thing, lead its parts round a shape, draw them together; strew things on a surface",
+        markdown: include_str!("../../../docs/guide/breaking.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/breaking.png"),
     },
     Topic {
         name: "simulate",
@@ -1452,16 +1458,42 @@ fn list_tables() -> (String, Value, Vec<String>) {
         writeln!(text, "  {:<12} {}", table.name, table.about).ok();
         items.push(json!({"name": table.name, "about": table.about}));
     }
+    for (name, about, _) in makers() {
+        writeln!(text, "  {name:<12} {about}").ok();
+        items.push(json!({"name": name, "about": about}));
+    }
     let next = ["rendom guide list tables wall", "rendom help table make"];
     (text, Value::Array(items), next.map(String::from).to_vec())
 }
 
+/// Makers that need another thing: name, what they do, and their knobs.
+fn makers() -> [(&'static str, &'static str, Vec<Knob>); 2] {
+    [
+        (
+            "lie",
+            "Small things on the surface of another thing: table make NAME --builtin scatter with.on=THING",
+            rendom_motion::scatter::knobs(),
+        ),
+        (
+            "break",
+            "A thing falls into parts that fit exactly: scene motion add NAME break at=T KNOB=VALUE",
+            rendom_motion::fracture::knobs(),
+        ),
+    ]
+}
+
 fn detail_table(asked: &str) -> Result<(String, Value, Vec<String>), Error> {
-    let table = rendom_parts::Builtin::named(asked)
-        .map_err(|error| Error { code: "cli.unknown_item".into(), ..error })?;
-    let mut text = format!("{} - {}\n\nKNOBS, set with with.KNOB=VALUE\n", table.name, table.about);
+    let (name, about, set, knobs) = match makers().into_iter().find(|(name, ..)| *name == asked) {
+        Some((name, about, knobs)) => (name, about, if name == "break" { "KNOB=VALUE" } else { "with.KNOB=VALUE" }, knobs),
+        None => {
+            let table = rendom_parts::Builtin::named(asked)
+                .map_err(|error| Error { code: "cli.unknown_item".into(), ..error })?;
+            (table.name, table.about, "with.KNOB=VALUE", table.knobs())
+        }
+    };
+    let mut text = format!("{name} - {about}\n\nKNOBS, set with {set}\n");
     let mut rows = Vec::new();
-    for knob in table.knobs() {
+    for knob in knobs {
         let default = knob.default.as_ref().map_or("none".into(), |default| default.to_string());
         let tier = if knob.fine { " (fine tuning)" } else { "" };
         writeln!(text, "  {}: {}, default {default} — {}{tier}", knob.name, knob.allowed(), knob.see).ok();
@@ -1470,7 +1502,7 @@ fn detail_table(asked: &str) -> Result<(String, Value, Vec<String>), Error> {
             "meaning": knob.see, "primary": !knob.fine,
         }));
     }
-    let item = json!({"name": table.name, "about": table.about, "parameters": rows});
+    let item = json!({"name": name, "about": about, "parameters": rows});
     Ok((text, item, vec!["rendom help table make".into()]))
 }
 

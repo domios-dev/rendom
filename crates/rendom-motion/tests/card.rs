@@ -96,7 +96,12 @@ fn the_card_agrees_with_the_plain_version() {
             all.into_iter().map(|one| one.join().unwrap()).collect()
         });
         let (mut place, mut turn, mut size, mut resting) = (0.0_f64, 0.0_f64, 0.0_f64, 0);
-        for (plain, card) in plain.iter().zip(&card) {
+        // An edge decides between two ways round: a stone that slides there and starts a tenth of a millimetre beside lands
+        // up to 18 mm beside, on the processor alone. What the flight before brings along is magnified the same way. So
+        // such a graph may be farther apart than the limit where the plain version is just as far from itself.
+        let slides = name.starts_with("slide");
+        let mut magnified = std::collections::BTreeMap::new();
+        for ((plain, card), tick) in plain.iter().zip(&card).zip(&ticks) {
             assert_eq!(plain.len(), card.len());
             for (plain, card) in plain.iter().zip(card) {
                 assert_eq!(
@@ -117,9 +122,37 @@ fn the_card_agrees_with_the_plain_version() {
                     apart(plain.place, card.place).is_finite(),
                     "{name}: {card:?}"
                 );
-                place = place.max(apart(plain.place, card.place));
+                let off = apart(plain.place, card.place);
+                if slides && off > 0.25e-3 {
+                    magnified.entry((tick.0, plain.row)).or_insert(off);
+                    continue;
+                }
+                place = place.max(off);
                 turn = turn.max(angle(plain.turn, card.turn));
                 size = size.max(apart(plain.size, card.size));
+            }
+        }
+        if !magnified.is_empty() {
+            let mut spread: std::collections::BTreeMap<(i64, u32), f64> = Default::default();
+            let asked: std::collections::BTreeSet<i64> = magnified.keys().map(|(tick, _)| *tick).collect();
+            for (axis, by) in [(0, 1e-4), (0, -1e-4), (1, 1e-4), (1, -1e-4), (2, 1e-4), (2, -1e-4)] {
+                let mut start = table.vec3s("start_place").unwrap().to_vec();
+                start.iter_mut().for_each(|place| place[axis] += by);
+                let beside = table.clone().with("start_place", rendom_core::Column::Vec3(start));
+                for tick in &asked {
+                    let at = |table| pieces_at(table, object(), &graph, &strikes(), Tick(*tick)).unwrap();
+                    for (a, b) in at(&table).iter().zip(at(&beside)) {
+                        let own = spread.entry((*tick, a.row)).or_default();
+                        *own = own.max(apart(a.place, b.place));
+                    }
+                }
+            }
+            let rows: std::collections::BTreeSet<u32> = magnified.keys().map(|(_, row)| *row).collect();
+            let worst = magnified.values().copied().fold(0.0, f64::max);
+            println!("{name}: {} of {} pieces more than 0.25 mm apart, at most {:.2} mm, all where an edge magnifies", rows.len(), table.rows(), worst * 1e3);
+            assert!(rows.len() <= table.rows() / 1_000, "{name}: {rows:?}");
+            for (at, off) in &magnified {
+                assert!(*off <= spread[at], "{name}: {at:?} {off} but the plain version only {}", spread[at]);
             }
         }
         println!(

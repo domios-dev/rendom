@@ -16,6 +16,7 @@ const HELP: &str = "measure: GPU time of the motion for each time sample
   --pieces N,N   counts (3000,100000,1000000)
   --repeats N    measured frames after 5 for warming up (40)
   --samples N    time samples in each frame (16)
+  --graphs A,B   graphs of the tests by name (arrival,fall,noise,everything)
   --json         one JSON object";
 
 /// Median and 95th percentile.
@@ -28,6 +29,7 @@ fn spread(mut values: Vec<f64>) -> [f64; 2] {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mut counts, mut repeats, mut samples) = (vec![3_000, 100_000, 1_000_000], 40, 16);
     let mut json = false;
+    let mut names: Vec<String> = ["arrival", "fall", "noise", "everything"].map(Into::into).into();
     let mut words = std::env::args().skip(1);
     while let Some(word) = words.next() {
         let mut next = || words.next().ok_or(HELP);
@@ -38,6 +40,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--repeats" => repeats = next()?.parse::<usize>()?.max(1),
             "--samples" => samples = next()?.parse::<i64>()?.max(1),
+            "--graphs" => names = next()?.split(',').map(Into::into).collect(),
             "--json" => json = true,
             _ => return Err(HELP.into()),
         }
@@ -54,8 +57,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let rest = gpu.upload("rest", &still)?;
         let now = gpu.buffer("now", 48 * rows as u64, Memory::Device)?;
         let graphs = common::graphs();
-        for name in ["arrival", "fall", "noise", "everything"] {
-            let graph = &graphs.iter().find(|(n, _)| *n == name).ok_or("no graph")?.1;
+        for name in &names {
+            let graph = &graphs.iter().find(|(n, _)| n == name).ok_or("no graph")?.1;
             let mover = Mover::new(&gpu, &table, graph, &Film::default())?;
             let kernel = kernels.add(mover.source().clone())?;
             let motion = Motion::new(&table, graph, &strikes)?;
