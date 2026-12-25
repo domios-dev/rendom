@@ -14,7 +14,7 @@
 //! A shader of the film can read more than it is given by name. While one is at work, everything counts for the frame
 //! that lies in the same buffers.
 //!
-//! Scene, object, build and film are taken apart here without `..`: whoever adds a field has to say here who uses it.
+//! Scene, object, build, film, look and state are taken apart here without `..`: whoever adds a field has to say here who uses it.
 //! Whoever gives a pass something of the scene by another way adds it here, or an old picture stays in the film.
 
 use crate::bake::changes_near;
@@ -139,7 +139,16 @@ impl FrameInputs<'_> {
         let mut seen = Vec::new();
         let mut last = open;
         let mut tell = |state: &FrameState| {
-            seen.extend(json(&(&state.camera, &state.values)));
+            let FrameState {
+                tick: _,
+                shot: _,     // below
+                shot_end: _, // it closes the shutter
+                shutter: _,  // the same
+                camera,
+                objects: _, // there are none in `light`
+                values,
+            } = state;
+            seen.extend(json(&(camera, values)));
             seen.push(u8::from(camera_rests(light, &time.strikes, state)));
         };
         tell(&first);
@@ -234,13 +243,20 @@ fn parts<'a>(
 
     let mut always = Vec::new();
     for (name, look) in looks {
-        let kind = look.kind.as_str();
+        // A look counts as a whole. A field that takes something from elsewhere in the scene, such as the place of an
+        // object, has to add that here: the word alone does not tell when the thing moves.
+        let Look {
+            kind,
+            surface,
+            values: _,
+        } = look;
+        let kind = kind.as_str();
         let made = tables.iter().any(|(object, _)| object.look == *name);
         if !kind.starts_with("material.") || (kind == "material.pane" && made) {
             always.push(json(&(name, look)));
         } else if made {
             // which surfaces there are decides about the passes, and a shader about the memory of light
-            always.push(json(&(name, &look.kind, &look.surface)));
+            always.push(json(&(name, kind, surface)));
         }
     }
     // The field may answer with any object, whether it is there or not.
