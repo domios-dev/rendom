@@ -22,7 +22,6 @@ StructuredBuffer<Metal> metals;
 #endif
 #if FAMILY != 0 && FAMILY != 2 && FAMILY != 5
 #include "edges.slang"
-StructuredBuffer<PieceRest> rest;
 
 // The hit in the unturned space of the pattern.
 struct Inside
@@ -39,7 +38,7 @@ Inside own_of(Hit h)
     o.edge = 1e9;
     if (h.row != NO_PIECE)
     {
-        PieceRest r = rest[h.row];
+        PieceRest r = restOf(h.row);
         o.from_middle = r.anchor_place + rotate(r.anchor_turn, h.pattern_point);
         o.edge = piece_edge(h.row, o.from_middle, r.full_size);
     }
