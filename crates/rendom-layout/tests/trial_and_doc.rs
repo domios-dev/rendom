@@ -462,6 +462,7 @@ fn convert_trial_rel_to_final(raw_json: &str) -> LayoutScene {
         clock: Some("clock.json".to_owned()),
         frame: [1080, 1920],
         seed: 11,
+        speed: None,
         film: Default::default(),
         objects,
         groups,

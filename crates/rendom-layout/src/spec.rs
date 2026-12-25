@@ -31,6 +31,9 @@ pub struct LayoutScene {
     pub frame: [u32; 2],
     /// Random seed of the film.
     pub seed: u64,
+    /// How its light is calculated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<rendom_scene::Speed>,
     /// The film's own shader functions and operators.
     #[serde(default)]
     pub film: Film,

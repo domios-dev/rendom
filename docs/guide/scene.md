@@ -30,7 +30,7 @@ rendom frame --scene scene.json --at 0f
 
 ## Five values
 
-- Root keys: `schema` (`"rendom.scene/1"`), `name`, `frame` (`[1080, 1920]`), `seed`, `objects`, `shots`, optional `groups`, `looks`, `tracks`, `film`, `parts`.
+- Root keys: `schema` (`"rendom.scene/1"`), `name`, `frame` (`[1080, 1920]`), `seed`, `objects`, `shots`, optional `groups`, `looks`, `tracks`, `film`, `parts`, `speed`.
 - `build.kind` (default `"solid"`): `"solid"` box, `"pieces"` box table, `"points"` point table, `"plane"` flat face, `"field"` bounds for `film.distance`.
 - `seen` (default `"both"`): `"both"` everywhere, `"direct"` hidden from mirrors, `"mirror"` only in reflections.
 - `casts` (default `true`): `false` casts no shadow and emits no light — for snow, sparks, or dust.

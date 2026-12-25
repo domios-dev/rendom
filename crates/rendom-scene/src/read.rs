@@ -16,7 +16,7 @@ const GROUP_RELATION_KEYS: &[&str] = &["centre_x", "center_x"];
 const CAMERA_WISH_KEYS: &[&str] = &["want", "eye_z", "round"];
 
 const ROOT_KEYS: &[&str] = &[
-    "schema", "name", "frame", "seed", "film", "objects", "groups", "looks", "tracks", "shots",
+    "schema", "name", "frame", "seed", "speed", "film", "objects", "groups", "looks", "tracks", "shots",
 ];
 const OBJECT_KEYS: &[&str] = &[
     "name",
