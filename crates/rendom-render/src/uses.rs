@@ -71,6 +71,7 @@ impl FrameInputs<'_> {
             name: _,
             frame: shape,
             seed,
+            speed,
             film: _, // in `parts`, like the objects
             objects: _,
             groups: _,
@@ -93,6 +94,7 @@ impl FrameInputs<'_> {
             ("rate", &json(&self.time.rate)),
             ("shape", &json(shape)),
             ("seed", &seed.to_le_bytes()),
+            ("speed", &json(speed)),
             ("scene", &parts.common.0),
         ]);
         // Where the objects are is asked of their motion, once for each and not per sample.

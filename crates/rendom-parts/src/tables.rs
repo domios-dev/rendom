@@ -675,6 +675,7 @@ impl Plan {
             name: layout.name,
             frame: [1, 1],
             seed: layout.seed,
+            speed: layout.speed,
             film: layout.film,
             objects,
             groups: Vec::new(),
