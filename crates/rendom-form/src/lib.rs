@@ -76,6 +76,9 @@ pub fn in_parallel(places: &[Vec3], say: impl Fn(&Vec3) -> Said + Send + Sync) -
 pub struct Options {
     /// Side of a cell in metres. What is thinner than that may be lost; the measure tells.
     pub cell: f32,
+    /// Side of a cell where a wall or a gap is thinner than one and a half cells: an eighth of `cell` at the least, taken as a
+    /// half, a quarter or an eighth of it.
+    pub fine: f32,
     /// How far the surface may move to save triangles, in metres. 0 keeps all.
     pub keep: f32,
     /// How far a normal may turn for that, in degrees.
@@ -87,7 +90,7 @@ pub struct Options {
 impl Options {
     /// A cell, and a tenth of it and four degrees to save triangles.
     pub fn new(cell: f32) -> Self {
-        Self { cell, keep: 0.1 * cell, turn: 4.0, probes: 40_000 }
+        Self { cell, fine: 0.25 * cell, keep: 0.1 * cell, turn: 4.0, probes: 40_000 }
     }
 }
 
@@ -148,14 +151,14 @@ pub fn bake_painted(
     tell: &mut dyn FnMut(&str),
 ) -> Result<Baked, Error> {
     let mut form = Boxed { form, space, asked: 0 };
-    let surface = contour::contour(&mut form, space, options.cell, tell)?;
+    let surface = contour::contour(&mut form, space, options.cell, options.fine, tell)?;
     let before = surface.corners.len();
     let mut full = mesh::with_normals(&mut form, &surface, options.cell)?;
     if let Some(painter) = painter {
         let places: Vec<(Vec3, Vec3)> = full.places.iter().copied().zip(full.normals.iter().copied()).collect();
         full.colours = painter(&places)?;
     }
-    let mesh = mesh::fewer(&full, options.keep, options.turn, options.cell);
+    let mesh = mesh::fewer(&full, options.keep, options.turn, surface.fine);
     tell(&format!("{before} triangles, {} after flat places were joined", mesh.corners.len()));
     let error = measure::measure(&mut form, &mesh, &surface, options)?;
     Ok(Baked { mesh, error, before, asked: form.asked })

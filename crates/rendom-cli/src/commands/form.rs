@@ -22,13 +22,13 @@ use std::time::Instant;
 type Answer = Result<(Value, Vec<String>), Error>;
 
 /// The way of baking. Another number makes every file on disk out of date.
-const WAY: u32 = 4;
+const WAY: u32 = 6;
 
 pub const COMMANDS: &[Command] = &[Command {
     path: &["bake", "form"],
     topic: "shapes",
     summary: "Turn a distance form into triangles, once.",
-    usage: "rendom bake form NAME [--cell M] [--keep M] [--turn DEGREES] [--at T | --frames A..B] [--function FILE] [--box X,Y,Z,X,Y,Z] [--colour] [--out FILE] [--again] [--scene FILE] [--time FILE]",
+    usage: "rendom bake form NAME [--cell M] [--fine M] [--keep M] [--turn DEGREES] [--at T | --frames A..B] [--function FILE] [--box X,Y,Z,X,Y,Z] [--colour] [--out FILE] [--again] [--scene FILE] [--time FILE]",
     args: &[
         Arg {
             name: "<name>",
@@ -44,7 +44,15 @@ pub const COMMANDS: &[Command] = &[Command {
             required: false,
             unit: "metres",
             default: "a 200th of the longest side",
-            about: "Side of a cell. What is thinner may be lost; the answer says how much.",
+            about: "Side of a cell. What is far thinner may be lost; the answer says how much.",
+        },
+        Arg {
+            name: "--fine",
+            value: "M",
+            required: false,
+            unit: "metres",
+            default: "a quarter of the cell",
+            about: "Side of a cell where a wall or a gap is thinner than 1.5 cells; as large as the cell: none.",
         },
         Arg {
             name: "--keep",
@@ -367,6 +375,7 @@ fn answer(words: &Words) -> Answer {
     let cell = words.number("--cell")?.unwrap_or(longest / 200.0);
     let options = Options {
         cell,
+        fine: words.number("--fine")?.unwrap_or(0.25 * cell),
         keep: words.number("--keep")?.unwrap_or(0.1 * cell),
         turn: words.number("--turn")?.unwrap_or(4.0),
         // many frames of one form share the work of the measure
@@ -381,7 +390,7 @@ fn answer(words: &Words) -> Answer {
         What::Function(file) => json!([slang_path(file), name]),
     };
     let coloured = words.has("--colour");
-    let follows = json!([WAY, coloured, object, spaces, [options.cell, options.keep, options.turn], ticks.iter().map(|t| t.0).collect::<Vec<_>>(), states]);
+    let follows = json!([WAY, coloured, object, spaces, [options.cell, options.fine, options.keep, options.turn], ticks.iter().map(|t| t.0).collect::<Vec<_>>(), states]);
     let stamp = |files: &[(String, Digest)]| {
         let files: Vec<_> = files.iter().filter(|(name, _)| !name.contains("rendom_form_")).collect();
         Digest::of(json!([follows, files]).to_string().as_bytes()).to_string()
@@ -570,7 +579,13 @@ fn answer(words: &Words) -> Answer {
         }
         data["card"] = json!({"seconds": (seconds * 100.0).round() / 100.0, "with_waiting": (waited * 100.0).round() / 100.0, "submissions": submissions, "longest_ms": (longest * 1e3).round()});
     }
-    let mut next = Vec::new();
+    // the words that put it where the function was, beside it under a name of its own
+    let file = out.strip_prefix(folder).unwrap_or(&out);
+    let mut add = format!("rendom scene mesh add {name}_mesh {} height={} at=[{},{},{}]", shown(file), near(size)[2], near(at)[0], near(at)[1], near(at)[2]);
+    if let What::Shape(object) = &what && object.yaw != 0.0 {
+        add += &format!(" yaw={}", object.yaw);
+    }
+    let mut next = vec![add + " --by NAME"];
     if lost > 0.01 {
         let mut again = format!("rendom bake form {name} --cell {}", 0.5 * options.cell);
         for (flag, value) in words.given().filter(|(flag, _)| *flag != "--cell") {

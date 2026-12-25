@@ -48,12 +48,14 @@ pub fn write_glb(name: &str, meshes: &[Mesh], extras: &Extras) -> Vec<u8> {
         let view = put(bytemuck::cast_slice(&mesh.corners), 34963);
         let corners = access(json!({"bufferView": view, "componentType": WHOLE, "count": 3 * mesh.corners.len(), "type": "SCALAR"}));
         let label = if meshes.len() == 1 { name.to_owned() } else { format!("{name}.{n:04}") };
-        own.push(json!({"name": label, "primitives": [{"attributes": attributes, "indices": corners, "mode": 4}]}));
+        own.push(json!({"name": label, "primitives": [{"attributes": attributes, "indices": corners, "material": 0, "mode": 4}]}));
         nodes.push(json!({"name": label, "mesh": n}));
     }
     let numbers: Vec<usize> = (0..nodes.len()).collect();
     let text = json!({
         "asset": {"version": "2.0", "generator": "rendom bake form", "extras": {"rendom": extras}},
+        // without these words a glTF is polished metal
+        "materials": [{"name": "plain", "pbrMetallicRoughness": {"metallicFactor": 0.0, "roughnessFactor": 0.9}}],
         "scene": 0, "scenes": [{"nodes": numbers}], "nodes": nodes, "meshes": own,
         "accessors": accessors, "bufferViews": views, "buffers": [{"byteLength": data.len()}],
     });

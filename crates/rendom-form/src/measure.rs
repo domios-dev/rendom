@@ -70,7 +70,7 @@ pub(crate) fn measure(form: &mut dyn Form, mesh: &Mesh, surface: &Surface, optio
         .collect();
     far.sort_unstable_by(f32::total_cmp);
     let flat: Vec<Vec3> = own.iter().map(|way| scale(*way, 1.0 / dot(*way, *way).sqrt().max(1e-6))).collect();
-    let ways = normals(form, &there, &flat, cell)?;
+    let ways = normals(form, &there, &flat, cell, surface.fine)?;
     let pairs = own.iter().zip(&ways).zip(&said).filter(|(_, said)| said.distance.abs() < 0.02 * cell);
     let angle = |a: &Vec3, b: &Vec3| (dot(*a, *b) / (dot(*a, *a) * dot(*b, *b)).sqrt().max(1e-12)).clamp(-1.0, 1.0).acos().to_degrees();
     let mut turned: Vec<f32> = pairs.map(|((own, way), _)| angle(own, way)).collect();
@@ -161,7 +161,8 @@ impl<'a> Near<'a> {
     }
 
     /// How well a normal at this place is found on a triangle that is no farther than `within`: the cosine of the angle
-    /// between them, the best of all. A triangle that looks the other way does not count.
+    /// between them, the best of all. A triangle that looks the
+    /// other way does not count.
     pub(crate) fn likeness(&self, place: Vec3, normal: Vec3, within: f32) -> f32 {
         // the box of the place, and those that begin within reach
         let at = place.map(|x| x / self.side);
