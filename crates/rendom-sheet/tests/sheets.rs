@@ -535,4 +535,105 @@ fn identical_inputs_produce_byte_identical_sheets_every_run() {
     let v2 = build_variant_sheet(&vars, &VariantSheetOptions::default()).unwrap();
     assert_eq!(v1.image, v2.image);
     assert_eq!(v1.data, v2.data);
+
+    // Variant sheet caps displayed diff lines at 6 per card even with 15 diffs, keeping all 15 in JSON
+    let many_diffs: Vec<VariantDiff> = (0..15)
+        .map(|i| VariantDiff::new(format!("looks.slate.values.k{i}"), "0", "1"))
+        .collect();
+    let many_vars = vec![
+        VariantEntry::new("base", make_solid_rgb8(160, 120, [20, 20, 20]), vec![]),
+        VariantEntry::new("many", make_solid_rgb8(160, 120, [80, 80, 80]), many_diffs),
+    ];
+    let capped = build_variant_sheet(&many_vars, &VariantSheetOptions::default()).unwrap();
+    assert_eq!(capped.data.variants[1].diffs.len(), 15);
+    // Card height stays bounded by 6 lines (footer_h = 20 + 6*20 = 140), never ballooning to 15 lines
+    assert!(
+        capped.data.variants[1].rect.height <= 36 + 315 + 140 + 16,
+        "variant card height {} ballooned beyond 6-line cap",
+        capped.data.variants[1].rect.height
+    );
+}
+
+#[test]
+fn knob_sheet_renders_low_default_high_and_reports_difference() {
+    use rendom_sheet::{KnobSheetOptions, KnobTile, build_knob_sheet};
+
+    let low = make_solid_rgb8(160, 120, [30, 40, 55]);
+    let def = make_solid_rgb8(160, 120, [80, 100, 130]);
+    let high = make_solid_rgb8(160, 120, [200, 215, 235]);
+    let tiles = vec![
+        KnobTile::new("LOW", "0 share", low),
+        KnobTile::new("DEFAULT", "0.5 share", def),
+        KnobTile::new("HIGH", "1 share", high),
+    ];
+    let opts = KnobSheetOptions {
+        target: "slate".into(),
+        knob: "wet".into(),
+        unit: "share".into(),
+        range: "0 to 1 share".into(),
+        default_label: "0.5 share".into(),
+        see: "how wet the faces are that look up".into(),
+        at: Some("0f".into()),
+        current: Some("0.7 share".into()),
+        range_note: Some("HIGH chosen at 4x default (range goes to 1000)".into()),
+        better_view: None,
+        tile_width: 240,
+        padding: 12,
+    };
+
+    let res = build_knob_sheet(&tiles, &opts).expect("knob sheet builds");
+    assert_eq!(res.data.schema, "rendom.knob_sheet/1");
+    assert_eq!(res.data.tiles.len(), 3);
+    assert_eq!(res.data.tiles[0].role, "LOW");
+    assert_eq!(res.data.tiles[1].role, "DEFAULT");
+    assert_eq!(res.data.tiles[2].role, "HIGH");
+    assert!(res.data.mean_low_high_diff > 0.5);
+    assert!(res.data.max_low_high_diff > 0.6);
+    assert!(!res.data.barely_visible);
+    assert!(res.data.better_view.is_none());
+    assert!(res.data.range_note.as_deref().unwrap().contains("1000"));
+
+    // Deterministic output across repeated runs
+    let res2 = build_knob_sheet(&tiles, &opts).unwrap();
+    assert_eq!(res.image, res2.image);
+
+    // Near-zero difference (not just exact zero!) triggers barely_visible and names better_view
+    let low_same = make_solid_rgb8(160, 120, [50, 50, 50]);
+    let mut high_data = vec![50u8; 160 * 120 * 3];
+    high_data[0] = 100;
+    high_data[1] = 100;
+    high_data[2] = 100; // 1 pixel changed out of 19200 -> mean ~0.00001
+    let high_tiny = Image::from_u8(
+        Extent2D::new(160, 120).unwrap(),
+        PixelFormat::Rgb8,
+        ColorSpace::Srgb,
+        high_data,
+    )
+    .unwrap();
+    let tiny_tiles = vec![
+        KnobTile::new("LOW", "0 share", low_same.clone()),
+        KnobTile::new("DEFAULT", "0.5 share", low_same),
+        KnobTile::new("HIGH", "1 share", high_tiny).with_note("range -> 1 share"),
+    ];
+    let tiny_opts = KnobSheetOptions {
+        better_view: Some("Better view: shot \"closeup\" at --at 2.5s".into()),
+        ..opts.clone()
+    };
+    let tiny_res = build_knob_sheet(&tiny_tiles, &tiny_opts).expect("near-zero sheet builds");
+    assert!(tiny_res.data.max_low_high_diff > 0.1);
+    assert!(tiny_res.data.mean_low_high_diff < 0.0005);
+    assert!(tiny_res.data.barely_visible);
+    assert!(
+        tiny_res
+            .data
+            .better_view
+            .as_deref()
+            .unwrap()
+            .contains("closeup")
+    );
+    assert!(tiny_res.image.height() > res.image.height());
+
+    // Refuses fewer than 2 tiles
+    let err = build_knob_sheet(&tiles[..1], &opts).unwrap_err();
+    assert_eq!(err.code, "sheet.empty");
 }

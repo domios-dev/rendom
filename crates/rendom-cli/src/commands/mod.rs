@@ -5,14 +5,20 @@
 //! tests all read the single table in `crate::table`.
 
 mod clock;
+mod compare;
 mod doctor;
+mod draw;
 mod export;
 mod film;
 mod job;
+pub(crate) mod knobs;
 mod probe;
 mod render;
 mod scene;
+mod sheet;
+mod size;
 mod table;
+mod variant;
 mod words;
 
 use crate::table::Command;
@@ -34,6 +40,10 @@ pub const GROUPS: &[&[Command]] = &[
     scene::COMMANDS,
     probe::COMMANDS,
     clock::COMMANDS,
+    size::COMMANDS,
+    sheet::COMMANDS,
+    compare::COMMANDS,
+    variant::COMMANDS,
 ];
 
 /// Film time from `--time FILE`, or from `clock.json` beside the scene, or from `time.json` there
@@ -369,7 +379,8 @@ pub(super) fn of_job(error: JobError) -> Error {
         JobErrorCode::IoError
         | JobErrorCode::StateDamaged
         | JobErrorCode::RecordDamaged
-        | JobErrorCode::FrameFailed => Failure::Engine,
+        | JobErrorCode::FrameFailed
+        | JobErrorCode::FrameStuck => Failure::Engine,
     };
     Error::new(failure, error.code.as_str(), error.message, error.next_step)
 }

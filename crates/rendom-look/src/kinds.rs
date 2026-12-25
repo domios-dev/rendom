@@ -1,6 +1,6 @@
 //! The kinds of looks a scene may name, their values, units, ranges and defaults.
 
-use rendom_core::{Error, Failure, Name};
+use rendom_core::{Error, Failure, Knob, Name};
 use rendom_scene::{Look, Scene};
 use rendom_shading::params::{self, ParamSet, Value};
 use rendom_shading::{Kind, param_block, param_set};
@@ -9,9 +9,9 @@ use std::collections::BTreeMap;
 param_block! {
     /// A material without a pattern.
     Plain {
-        colour:    colour "linear", 0.0 to 1.0, [[0.18, 0.18, 0.18]], "colour";
+        colour:    colour "linear", 0.0 to 1.0, [[0.18, 0.18, 0.18]], "base surface colour in linear light";
         roughness: number "share", 0.03 to 1.0, [0.6], "0.03 is a mirror, 1 is chalk";
-        metal:     number "share", 0.0 to 1.0, [0.0], "1: the colour is that of its mirror";
+        metal:     number "share", 0.0 to 1.0, [0.0], "0 is stone or paint, 1 is bare metal whose reflections carry its colour";
         mirror:    number "share", 0.0 to 0.2, [0.04], "how much it mirrors, seen from straight above";
         chalk:     number "share", 0.0 to 1.0, [0.3], "how flat and dusty the colour looks from the side";
         glow:      colour "linear", 0.0 to 1000.0, [[0.0, 0.0, 0.0]], "light of its own";
@@ -94,7 +94,7 @@ param_block! {
         haze:       number "1/m", 0.0 to 100.0, [0.0004], "density everywhere, so that far things fade";
         floor:      number "m", -100000.0 to 100000.0, [0.0], "height of the water or ground the dense layer lies on";
         dense:      number "1/m", 0.0 to 100.0, [0.02], "density of the dense layer at its foot";
-        height:     number "m", 0.01 to 10000.0, [2.5], "the dense layer thins out to a third over this height";
+        height:     number "m", 0.01 to 10000.0, [2.5], "how high the ground mist rises before fading out";
         patches:    number "share", 0.0 to 1.0, [0.6], "how uneven the dense layer is";
         patch_size: number "m", 0.05 to 100000.0, [18.0], "size of these patches";
         bands:      number "1/m", 0.0 to 100.0, [0.0], "density of thin bands higher up";
@@ -127,11 +127,11 @@ param_block! {
 param_block! {
     /// How the light paths are followed.
     Sampling {
-        bounces: number "count", 0.0 to 6.0, [2.0], "reflections of each path";
+        bounces: number "count", 0.0 to 6.0, [2.0], "how many times light bounces between surfaces";
         dots:    number "1", 0.01 to 1000000.0, [3.0], "the brightest light one path may bring over a reflection; takes single bright dots away";
         focus:   number "0 to 1", 0.0 to 1.0, [0.0], "sends samples to where the noise is, such as windows in water, and away from calm sky: 1 quicker and a cleaner picture, 0 all pixels alike";
-        still:   number "0 or 1", 0.0 to 1.0, [0.0],"noise on resting things while the camera stands still: 1 it stands still too, so their light is calculated once for each rest; 0 it changes with each frame, and every frame is calculated whole";
-        bake:    number "0 or 1", 0.0 to 1.0, [0.0], "what dull surfaces mirror: 1 taken from light baked once onto the resting stones, quicker and calmer; 0 followed to its end in each frame";
+        still:   number "0 or 1", 0.0 to 1.0, [0.0], "noise on resting things while the camera stands still: 1 keeps the grain still, 0 lets it change each frame";
+        bake:    number "0 or 1", 0.0 to 1.0, [0.0], "what dull surfaces reflect: 1 calmer and faster on resting stones, 0 live bounce every frame";
     }
 }
 
@@ -199,10 +199,10 @@ pub const KINDS: [LookKind; 16] = [
         "slate",
         "blue grey layered stone",
         &[
+            "soaked",
             "colour_light",
             "colour_dark",
             "tone_spread",
-            "wet",
             "hew_depth",
             "split_dark",
             "snow",
@@ -227,9 +227,9 @@ pub const KINDS: [LookKind; 16] = [
         "rock",
         "the rock of the island",
         &[
+            "soaked",
             "colour_light",
             "colour_dark",
-            "wet",
             "hew_size",
             "hew_depth",
             "snow",
@@ -366,6 +366,35 @@ fn refused(code: &str, message: String, next: String) -> Error {
     Error::new(Failure::Refused, code, message, next)
 }
 
+/// Every knob of a built-in look kind, with the first knobs at the front (`fine == false`).
+pub fn knobs(kind: &str) -> Vec<Knob> {
+    let Some(k) = KINDS.iter().find(|k| k.name == kind) else {
+        return Vec::new();
+    };
+    if k.group.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<(usize, Knob)> = Vec::new();
+    if matches!(k.group, "slate" | "rock") {
+        let knob = params::soaked_knob();
+        let place = k.first.iter().position(|f| *f == knob.name.as_ref());
+        out.push((place.unwrap_or(usize::MAX), knob));
+    }
+    for r in params::rows::<Own>()
+        .filter(|r| r.group.name == k.group)
+        .chain(params::rows::<rendom_shading::Look>().filter(|r| r.group.name == there(k.group)))
+    {
+        let place = k.first.iter().position(|f| *f == r.field.name);
+        let fine = place.is_none();
+        out.push((
+            place.unwrap_or(usize::MAX),
+            r.field.to_knob(r.group.column, fine),
+        ));
+    }
+    out.sort_by_key(|(place, _)| *place);
+    out.into_iter().map(|(_, knob)| knob).collect()
+}
+
 /// All values as Markdown, one table for each kind. Those to turn first are in bold.
 pub fn table() -> String {
     let mut out = String::new();
@@ -379,6 +408,15 @@ pub fn table() -> String {
         }
         out += "| Value | Unit | Range | Default | Meaning |\n|---|---|---|---|---|\n";
         let mut lines: Vec<(usize, String)> = Vec::new();
+        if matches!(group, "slate" | "rock") {
+            let sk = params::soaked_knob();
+            let place = k.first.iter().position(|f| *f == sk.name.as_ref());
+            let row = format!("{} | {} | 0 to 1 | 0 | {} |", sk.name, sk.unit, sk.see);
+            lines.push(match place {
+                Some(place) => (place, format!("| **`{}`**{}", sk.name, &row[sk.name.len()..])),
+                None => (usize::MAX, format!("| `{}`{}", sk.name, &row[sk.name.len()..])),
+            });
+        }
         for (text, group) in [(&own, group), (&shading, there(group))] {
             let start = format!("| `{group}.");
             for line in text.lines().filter_map(|l| l.strip_prefix(&start)) {
@@ -403,6 +441,21 @@ pub fn table() -> String {
 
 /// Sets one value of a look, wherever it belongs.
 fn set(block: &mut Block, group: &str, name: &str, numbers: &[f32]) -> Result<(), Error> {
+    if name == "soaked" && matches!(group, "slate" | "rock") {
+        let [v] = numbers else {
+            return Err(refused(
+                "look.wrong_form",
+                format!("\"soaked\" has {} numbers", numbers.len()),
+                "give it 1".into(),
+            ));
+        };
+        let done = if group == "slate" {
+            params::apply_soaked(&mut block.shading.slate, 0, *v)
+        } else {
+            params::apply_soaked(&mut block.shading.rock, 2, *v)
+        };
+        return done.map_err(|e| refused("look.outside_range", e.message, e.next));
+    }
     let own = format!("{group}.{name}");
     let shading = format!("{}.{name}", there(group));
     let in_own = params::rows::<Own>().find(|r| r.name() == own);
@@ -413,7 +466,10 @@ fn set(block: &mut Block, group: &str, name: &str, numbers: &[f32]) -> Result<()
             .chain(params::rows::<rendom_shading::Look>().filter(|r| r.group.name == there(group)))
             .map(|r| r.field.name)
             .collect();
-        known.sort_by_key(|k| std::cmp::Reverse(alike(k, name)));
+        if matches!(group, "slate" | "rock") {
+            known.push("soaked");
+        }
+        known.sort_by_key(|k| (edit_distance(k, name), std::cmp::Reverse(alike(k, name)), *k));
         return Err(Error::new(
             Failure::NotFound,
             "look.unknown_value",
@@ -450,15 +506,33 @@ pub(crate) fn alike(a: &str, b: &str) -> usize {
     start + 3 * part
 }
 
+/// Levenshtein edit distance (ASCII-lowercased), for ranking nearest knob and kind names.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<u8> = a.bytes().map(|c| c.to_ascii_lowercase()).collect();
+    let b: Vec<u8> = b.bytes().map(|c| c.to_ascii_lowercase()).collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0; b.len() + 1];
+    for (i, &ac) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &bc) in b.iter().enumerate() {
+            let cost = usize::from(ac != bc);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
 /// The values of a look, with the tracks of this moment in place of its own.
 pub fn block(name: &Name, look: &Look, tracks: &BTreeMap<Name, f32>) -> Result<Block, Error> {
     let Some(group) = group(&look.kind) else {
-        let known: Vec<&str> = KINDS.iter().map(|k| k.name).collect();
+        let mut known: Vec<&str> = KINDS.iter().map(|k| k.name).collect();
+        known.sort_by_key(|k| (edit_distance(k, look.kind.as_str()), *k));
         return Err(Error::new(
             Failure::NotFound,
             "look.unknown_kind",
             format!("look \"{name}\": there is no kind \"{}\"", look.kind),
-            format!("known kinds: {}", known.join(", ")),
+            format!("nearest kinds: {}", known[..known.len().min(4)].join(", ")),
         ));
     };
     let mut block = Block::default();
@@ -475,8 +549,16 @@ pub fn block(name: &Name, look: &Look, tracks: &BTreeMap<Name, f32>) -> Result<B
         Some((value_name.to_owned(), vec![*value]))
     });
     let mut errors = Vec::new();
-    for (value, numbers) in own.chain(moving) {
-        if let Err(mut e) = set(&mut block, group, &value, &numbers) {
+    let all: Vec<(String, Vec<f32>)> = own.chain(moving).collect();
+    // Apply compound `soaked` first so explicit fine overrides always win over it.
+    for (value, numbers) in all.iter().filter(|(k, _)| k == "soaked") {
+        if let Err(mut e) = set(&mut block, group, value, numbers) {
+            e.message = format!("look \"{name}\" ({}): {}", look.kind, e.message);
+            errors.push(e);
+        }
+    }
+    for (value, numbers) in all.iter().filter(|(k, _)| k != "soaked") {
+        if let Err(mut e) = set(&mut block, group, value, numbers) {
             e.message = format!("look \"{name}\" ({}): {}", look.kind, e.message);
             errors.push(e);
         }

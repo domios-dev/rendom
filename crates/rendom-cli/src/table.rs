@@ -295,7 +295,7 @@ const GUIDE_ARGS: &[Arg] = &[
         required: false,
         unit: "topic name",
         default: "overview",
-        about: "Topic to read (start, scene, sizes, places, camera, time, motions, materials, shaders, looking, rendering, errors).",
+        about: "Topic to read (start, scene, sizes, places, parts, camera, time, changing, together, clock, motions, materials, pictures, shaders, looking, sheets, rendering, errors).",
     },
     Arg {
         name: "--json",
@@ -327,7 +327,7 @@ const GUIDE_LIST_ARGS: &[Arg] = &[
         required: false,
         unit: "list kind name",
         default: "all list kinds",
-        about: "What to list from code: commands, operators, materials, classes, qualities, or errors.",
+        about: "What to list from code: commands, operators, materials, presets, pictures, classes, qualities, or errors.",
     },
     Arg {
         name: "[name]",

@@ -38,8 +38,20 @@ pub fn cut(text: &str, longest: usize) -> String {
 }
 
 /// Flags that say how a change is made, not what it is.
-const HOW: [&str; 8] = [
-    "--by", "--scene", "--time", "--base-rev", "--expect-rev", "--dry-run", "--again", "--json",
+const HOW: [&str; 13] = [
+    "--by",
+    "--scene",
+    "--time",
+    "--base-rev",
+    "--expect-rev",
+    "--dry-run",
+    "--again",
+    "--json",
+    "--sheet",
+    "--at",
+    "--quality",
+    "--samples",
+    "--out",
 ];
 
 /// The command as the log keeps it: `move tower 0 1.5 0`.
@@ -457,6 +469,20 @@ fn is_simple(scene: &Value, op: &SceneOp) -> bool {
 /// Operations that the store has no word for become new sections of the scene. One member of a
 /// part or a repeat is not changed alone.
 fn refine(scene: &Value, ops: Vec<SceneOp>) -> Result<Made, Error> {
+    let mut expanded_ops = Vec::with_capacity(ops.len());
+    for op in ops {
+        if let SceneOp::Set { path, value } = op {
+            for target_path in crate::commands::knobs::expand_set_path(scene, &path)? {
+                expanded_ops.push(SceneOp::Set {
+                    path: target_path,
+                    value: value.clone(),
+                });
+            }
+        } else {
+            expanded_ops.push(op);
+        }
+    }
+    let ops = expanded_ops;
     for op in &ops {
         for name in targets(op) {
             rendom_parts::guard(scene, name)?;
@@ -869,7 +895,30 @@ pub fn apply(words: &Words) -> Answer {
         let check = Check::new(&path, &strikes);
         match store.apply_observed(&ops, &op, &own, &check, None) {
             Ok(result) => {
-                return told("scene apply", words, result, check.found.into_inner(), more);
+                let mut more = more;
+                let found = check.found.into_inner();
+                if words.has("--sheet") {
+                    let after_val = found.after.clone().unwrap_or_else(|| scene.clone());
+                    let sheet_info = render_apply_sheet(
+                        words,
+                        &path,
+                        &scene,
+                        &after_val,
+                        result.previous_rev,
+                        result.rev,
+                        result.dry_run,
+                    )?;
+                    more.insert("file".into(), sheet_info["file"].clone());
+                    more.insert("sheet".into(), sheet_info);
+                }
+                let mut answer = told("scene apply", words, result, found, more)?;
+                if words.has("--sheet") && options.dry_run {
+                    // Replace the dry-run next step with a clean commit command (without --sheet/--at/--out).
+                    if let Some(first) = answer.1.first_mut() {
+                        *first = commit_command_for_apply(words);
+                    }
+                }
+                return Ok(answer);
             }
             Err(error) => {
                 let quicker = error.code == "scene.rev_conflict" && options.expect_rev.is_none();
@@ -884,6 +933,115 @@ pub fn apply(words: &Words) -> Answer {
         }
     }
     unreachable!("the loop ends with an answer")
+}
+
+/// Renders a before-and-after comparison sheet for `scene apply --sheet [--dry-run] [--at T]`.
+fn render_apply_sheet(
+    words: &Words,
+    scene_path: &Path,
+    before: &Value,
+    after: &Value,
+    prev_rev: u64,
+    new_rev: u64,
+    dry_run: bool,
+) -> Result<Value, Error> {
+    use crate::commands::draw::{
+        film_time, open_gpu, render_value_at, resolve_frame, resolve_quality,
+    };
+    use rendom_sheet::{CompareOptions, compare_frames, write_sheet_png};
+
+    let samples: Option<u32> = words.number("--samples")?;
+    if samples == Some(0) {
+        return Err(words.wrong("--samples must be >= 1"));
+    }
+    let quality = resolve_quality(words.get("--quality"), samples)?;
+    let out_path = match words.get("--out") {
+        Some(raw) => {
+            let p = PathBuf::from(raw);
+            if !p
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+            {
+                return Err(words.wrong(format!("--out \"{raw}\" must end with .png")));
+            }
+            p
+        }
+        None => PathBuf::from("out/apply_preview.png"),
+    };
+
+    let explicit_time = words.get("--time").map(PathBuf::from);
+    let base_loaded = crate::load::scene_from_value(before, scene_path, || {
+        Ok(
+            crate::commands::load_time(Some(scene_path), explicit_time.as_deref(), words.usage)?
+                .time
+                .strikes,
+        )
+    })?;
+    let time = film_time(
+        scene_path,
+        explicit_time.as_deref(),
+        words.usage,
+        &base_loaded.scene,
+    )?;
+    let at_raw = match words.get("--at") {
+        Some(at) => at.to_owned(),
+        None => base_loaded
+            .scene
+            .shots
+            .first()
+            .map(|s| s.from.to_string())
+            .unwrap_or_else(|| "0f".to_owned()),
+    };
+    let frame_idx = resolve_frame(&at_raw, &time)?;
+
+    let gpu = open_gpu()?;
+    let (frame_before, mut ids) =
+        render_value_at(&gpu, before, scene_path, &time, &quality, frame_idx)?;
+    let (frame_after, ids_after) =
+        render_value_at(&gpu, after, scene_path, &time, &quality, frame_idx)?;
+    ids.extend(ids_after);
+
+    let label_a = format!("before (rev {prev_rev})");
+    let label_b = if dry_run {
+        "after (dry-run)".to_owned()
+    } else {
+        format!("after (rev {new_rev})")
+    };
+    let opts = CompareOptions {
+        label_a,
+        label_b,
+        at: Some(at_raw.clone()),
+        fit_to_smaller: true,
+        ..Default::default()
+    };
+    let res = compare_frames(&frame_before, &frame_after, (!ids.is_empty()).then_some(&ids), &opts)?;
+    write_sheet_png(&res.image, &out_path)?;
+    Ok(tidy(json!({
+        "file": file(&out_path),
+        "at": at_raw,
+        "frame": frame_idx,
+        "mean_difference": res.data.mean_difference,
+        "changed_pixels": res.data.changed_pixels,
+        "largest_difference": res.data.largest_difference,
+        "image_size": res.data.image_size,
+    })))
+}
+
+fn commit_command_for_apply(words: &Words) -> String {
+    let mut parts = vec!["rendom scene apply".to_owned()];
+    for p in &words.plain {
+        parts.push(quoted(p));
+    }
+    for (flag, val) in words.given() {
+        if matches!(flag, "--dry-run" | "--sheet" | "--at" | "--quality" | "--samples" | "--out") {
+            continue;
+        }
+        parts.push(flag.to_owned());
+        if !val.is_empty() {
+            parts.push(quoted(val));
+        }
+    }
+    parts.join(" ")
 }
 
 /// The scene as it is after these lines, without writing it.
