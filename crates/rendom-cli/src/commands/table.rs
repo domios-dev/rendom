@@ -748,7 +748,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["table", "make"],
         topic: "scene",
-        summary: "Make the tables anew whose script, parameters or size have changed, as one revision.",
+        summary: "Make the tables anew that are out of date, as one revision.",
         usage: MAKE_USAGE,
         args: MAKE_ARGS,
         example: Example {
@@ -828,7 +828,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["table", "filter"],
         topic: "scene",
-        summary: "Filter rows of a piece or point table by column or component predicates.",
+        summary: "Filter rows of a table by column or component.",
         usage: FILTER_USAGE,
         args: FILTER_ARGS,
         example: Example {
