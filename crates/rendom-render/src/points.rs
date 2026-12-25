@@ -210,6 +210,7 @@ impl Points {
                 mirror: if cloud.direct { 0.0 } else { v.mirror },
                 first: cloud.first,
                 count: cloud.mover.rows(),
+                thin: v.thin,
             })
         });
         Ok(Drawing {
@@ -309,7 +310,7 @@ impl Points {
                     ..*moment
                 };
                 let free = geometry.shadow(passes, asked.rays, wide * high, &list);
-                *drawing.lit.insert(Dust::lit(asked, free))
+                *drawing.lit.insert(Dust::lit(asked, free, rest))
             }
         };
         let close = state_at(film.scene, &film.time.strikes, ends)?;

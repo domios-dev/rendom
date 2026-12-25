@@ -134,6 +134,12 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/dust.png"),
     },
     Topic {
+        name: "puffs",
+        summary: "Dust that rises where the stones of a baked fall strike",
+        markdown: include_str!("../../../docs/guide/puffs.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/puffs.png"),
+    },
+    Topic {
         name: "backlight",
         summary: "Moon behind a tower, shafts in fog, edges, lights that find a thing",
         markdown: include_str!("../../../docs/guide/backlight.md"),

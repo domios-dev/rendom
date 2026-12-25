@@ -2,7 +2,7 @@
 
 use crate::operator::{Finished, Graph, Node, Operator};
 use crate::simulate::{self, Places, Stored, not_baked};
-use crate::{arrival, drift, motions, noise};
+use crate::{arrival, drift, motions, noise, puff};
 use rendom_core::attribute::{Kind, Table};
 use rendom_core::math::{Turn, UPRIGHT, Vec3};
 use rendom_core::{
@@ -24,6 +24,7 @@ pub fn engine_operators() -> Vec<Operator> {
         noise::operator(),
         simulate::operator(),
         drift::operator(),
+        puff::operator(),
     ]
 }
 
@@ -53,6 +54,7 @@ fn step<'a>(node: &Node, table: &'a Table, strikes: &Strikes) -> Result<Option<S
         "noise" => noise::step(&needs),
         simulate::SIMULATE => simulate::step(&needs),
         "drift" => drift::step(&needs),
+        "puff" => puff::step(&needs),
         other => unreachable!("{other} has no plain version"),
     }
     .map(Some)
@@ -168,6 +170,9 @@ pub(crate) struct Window<'a> {
     /// Up to here, this tick included, what it gives depends neither on the tick nor on a moment among its parameters:
     /// the piece waits. It must hold on the card to the bit. Without a word there is no such time, which is always safe.
     pub waits: Ticks<'a>,
+    /// Up to here, this tick included, a point is not there, whatever came in: its radius is 0. It must hold on the card
+    /// to the bit. Without a word there is no such time.
+    pub hidden: Ticks<'a>,
     /// The same from here on, for a piece that comes in at rest: it lies where it has fallen.
     pub done: Ticks<'a>,
     /// It asks the steps before it at other ticks than the one at hand. **Whoever does so must say it**: then all of
@@ -182,6 +187,7 @@ impl Default for Window<'_> {
             until: Ticks::at(i64::MAX),
             rest: Ticks::at(i64::MAX),
             waits: Ticks::at(i64::MIN),
+            hidden: Ticks::at(i64::MIN),
             done: Ticks::at(i64::MAX),
             looks_back: false,
         }
@@ -352,6 +358,20 @@ impl<'a> Motion<'a> {
             rests = false;
             tell(at, does);
         }
+    }
+
+    /// The tick up to which no point of the table is there, whatever the table holds: a step says so, and none after it
+    /// writes a radius. `None`: nobody can tell.
+    pub fn hidden(&self) -> Option<i64> {
+        let engine = engine_operators();
+        let sizes = |name: &Name| {
+            let own = engine.iter().find(|operator| operator.name == *name);
+            own.is_none_or(|own| own.writes.iter().any(|port| port.name.as_str() == "radius"))
+        };
+        let last = self.steps.iter().rposition(|(name, _)| sizes(name))?;
+        let step = self.steps[last].1.as_ref()?;
+        let first = (0..self.rows).map(|row| step.window.hidden.of(row)).min()?;
+        (first > i64::MIN).then_some(first)
     }
 
     /// Number of steps.

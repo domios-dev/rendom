@@ -14,6 +14,7 @@ pub mod evaluate;
 pub mod motions;
 pub mod noise;
 pub mod operator;
+pub mod puff;
 pub mod simulate;
 pub mod uses;
 

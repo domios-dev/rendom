@@ -26,7 +26,7 @@ rendom frame --at 1.5 --out out/simulate.png
 
 `bounce` (default `0.1`) is stone, `0.6` rubber. Objects with the same motion name (`crash`) fall together and hit each other. Ground, distance field and all that stands is in the way; stones sink in water. Panes, doors and lamps that take no part stay in the air: `motion add` and `bake` name them. A film operator that only writes values, such as heat, goes on while they fall.
 
-Bake again after a change of stones, ground or values (`cache.outdated`); camera, light, looks and a moved strike keep the result. `rendom bake --dry-run` says how long it takes and how large it gets; interrupted, the same command goes on. `baked/crash/*.hits.*.rtab` tells where each stone hit, for dust. To draw on another machine copy `baked/`.
+Bake again after a change of stones, ground or values (`cache.outdated`); camera, light, looks and a moved strike keep the result. `rendom bake --dry-run` says how long it takes and how large it gets; interrupted, the same command goes on. `baked/crash/*.hits.*.rtab` tells where each stone hit; `rendom guide puffs` makes dust of it. To draw on another machine copy `baked/`.
 
 ## Picture
 

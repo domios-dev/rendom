@@ -471,6 +471,41 @@ mod identity {
         assert_eq!(lamp.len(), FRAMES as usize);
     }
 
+    /// Dust that a strike raises is not there before it: another table, with other grains and more of them, leaves the
+    /// frames before it as they are, on the card to the bit.
+    #[test]
+    fn dust_leaves_the_frames_before_its_first_strike_current() {
+        let with = |grains: usize, throw: f32| {
+            let mut film = film();
+            let born: Vec<i32> = (0..grains).map(|n| 2_000 + 50 * n as i32).collect();
+            let table = json!({
+                "id": {"u32": (1..=grains).collect::<Vec<_>>()},
+                "rest_place": {"vec3": (0..grains).map(|n| [0.02 * n as f32, 0.0, 0.5]).collect::<Vec<_>>()},
+                "rest_radius": {"f32": vec![0.05; grains]},
+                "born": {"i32": born},
+                "throw": {"vec3": vec![[throw, -0.5, 1.0]; grains]},
+                "lasts": {"f32": vec![1.0; grains]},
+            });
+            let objects = film.scene["objects"].as_array_mut().unwrap();
+            objects.push(json!({"name": "smoke", "class": "free", "size": [9, 9, 9], "at": [0, 0, 1], "look": "smoke", "casts": false,
+                "build": {"kind": "points", "table": table, "operators": [{"name": "puff", "operator": "puff", "set": {"at": 1.25}}]}}));
+            film.scene["looks"]["smoke"] = json!({"kind": "material.dust", "values": {"glow": 2}});
+            draw(&gpu(), &film, &quality(4)).unwrap()
+        };
+        let (first, other) = (with(40, 1.0), with(70, -2.0));
+        let rate = FilmTime::read("time.json", &film().time.to_string()).unwrap().rate;
+        let strike = rate.tick_to_frame(Tick(62_000)) as usize;
+        assert!(strike > 2 && strike + 2 < FRAMES as usize);
+        for (frame, (a, b)) in first.iter().zip(&other).enumerate() {
+            if frame < strike {
+                assert!(a.1 == b.1, "frame {frame} is before the strike and stays current");
+                assert!(a.0 == b.0, "frame {frame} shows it before its time");
+            } else if frame > strike + 1 {
+                assert!(a.1 != b.1 && a.0 != b.0, "frame {frame} shows the dust");
+            }
+        }
+    }
+
     /// At the very tick at which a camera sets off it stands where it stood, and only the noise tells that it goes. With a
     /// closed shutter no other sample shows the way.
     #[test]

@@ -144,6 +144,7 @@ param_block! {
         forward: number "share", -0.8 to 0.8, [0.5], "0 grains look alike from all sides, near 1 they shine up with the light behind them";
         near:    number "m", 0.0 to 100.0, [1.0], "grains nearer to the camera than this fade out";
         mirror:  number "share", 0.0 to 1.0, [1.0], "how much of them level water shows";
+        thin:    number "share", 0.0 to 1.0, [0.0], "how a grain goes that vanishes: 0 it gets smaller, 1 it stays as wide and gets fainter, as dust of stone does";
     }
 }
 param_block! {

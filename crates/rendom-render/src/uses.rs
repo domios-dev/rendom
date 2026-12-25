@@ -37,7 +37,8 @@ struct Thing<'a> {
     whole: Digest,
     /// What is left of it before its first piece is born.
     hidden: Digest,
-    /// The tick from which something of it is there. `None`: from the beginning, and also where nobody can tell.
+    /// The tick from which something of it is there: the first birth, or the first grain of dust that a strike raises.
+    /// `None`: from the beginning, and also where nobody can tell.
     born: Option<i64>,
     material: Digest,
     /// Its surface is a shader of the film.
@@ -371,6 +372,12 @@ fn thing<'a>(
     let births = table.and_then(|(table, _)| table.i32s("birth"));
     // A window counts as a lamp before it is there, and nobody knows what dust will ask.
     let births = births.filter(|_| kind == "pieces" && !pane);
+    let uses = table
+        .map(|(table, graph)| Uses::new(table, graph, &scene.film.operators, strikes))
+        .transpose()?;
+    // Points that a step holds back have no radius, ask for no light and draw nothing, however many there are.
+    let waits = uses.as_ref().filter(|_| points).and_then(|uses| uses.motion().hidden());
+    let rows = if waits.is_some() { 0 } else { rows };
     let parts = [
         ("kind", kind.as_bytes()),
         ("rows", &rows.to_le_bytes()),
@@ -388,12 +395,13 @@ fn thing<'a>(
     Ok(Thing {
         hidden: Digest::of_parts(parts),
         whole: Digest::of_parts(parts.into_iter().chain(whole)),
-        born: births.and_then(|births| births.iter().min().map(|tick| i64::from(*tick))),
+        born: match waits {
+            Some(last) => Some(last + 1),
+            None => births.and_then(|births| births.iter().min().map(|tick| i64::from(*tick))),
+        },
         material: Digest::of(&json(&look)),
         films: look.is_some_and(|look| look.surface.is_some()),
-        uses: table
-            .map(|(table, graph)| Uses::new(table, graph, &scene.film.operators, strikes))
-            .transpose()?,
+        uses,
         points,
     })
 }

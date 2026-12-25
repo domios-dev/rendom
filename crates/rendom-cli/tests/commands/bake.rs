@@ -157,3 +157,47 @@ fn a_frame_after_the_break_is_refused_without_its_bake_and_outdated_with_another
     let damaged = render(&[]);
     assert_eq!(damaged.envelope["error"]["code"], "cache.damaged", "{}", damaged.envelope);
 }
+
+/// One line makes dust out of the hits. It belongs to its bake: the bake stays good, another one makes the dust old.
+#[test]
+fn dust_rises_from_the_hits_of_a_bake_and_grows_old_with_it() {
+    let folder = tempfile::tempdir().unwrap();
+    let scene = film(folder.path(), 200);
+    let puffs = |more: &[&str]| run_rendom(&[&["table", "make", "smoke", "--builtin", "puffs", "--scene", &scene, "--by", "anna"], more].concat());
+    let none = puffs(&[]);
+    assert_eq!(none.envelope["error"]["code"], "cache.missing", "{}", none.envelope);
+
+    // places are checked as soon as a table is made by the engine
+    change(&scene, "/objects/1/at/2", json!(1.51));
+    change(&scene, "/objects/0/class", json!("stage"));
+    bake(&scene, &[]);
+    let made = puffs(&[]);
+    assert_eq!(made.code, 0, "{}", made.envelope);
+    let hits = &made.envelope["data"]["hits"];
+    let (all, some) = (hits["all"].as_u64().unwrap(), hits["raise_dust"].as_u64().unwrap());
+    assert!(hits["simulation"] == "crash" && some > 20 && some < all && hits["from_strength"].as_f64().unwrap() > 0.0, "{hits}");
+    let now = || -> Value { serde_json::from_str(&std::fs::read_to_string(&scene).unwrap()).unwrap() };
+    let smoke = now()["objects"][2].clone();
+    assert_eq!(smoke["build"]["operators"][0]["set"]["at"], "break");
+    assert_eq!(bake(&scene, &[])["nothing_to_do"], true, "dust stands in nobody's way");
+
+    // without the bake its table is still good, so that the bake can be made again
+    let (home, away) = (folder.path().join("baked"), folder.path().join("away"));
+    std::fs::rename(&home, &away).unwrap();
+    assert_eq!(bake(&scene, &["--dry-run"])["nothing_to_do"], false);
+    std::fs::rename(&away, &home).unwrap();
+
+    // a fall at another moment, and dust that stays where it was
+    change(&scene, "/objects/1/build/operators/0/set/at", json!("break+0.5"));
+    let late = run_rendom(&["bake", "--scene", &scene, "--dry-run"]);
+    assert_eq!(late.envelope["error"]["code"], "table.other_moment", "{}", late.envelope);
+    change(&scene, "/objects/1/build/operators/0/set/at", json!("break"));
+
+    change(&scene, "/objects/1/build/operators/0/set/burst", json!(6));
+    bake(&scene, &[]);
+    let old = run_rendom(&["bake", "--scene", &scene, "--dry-run"]);
+    assert_eq!(old.envelope["error"]["code"], "table.stale", "{}", old.envelope);
+    let again = puffs(&["with.count=5000"]);
+    assert_eq!(again.code, 0, "{}", again.envelope);
+    assert_eq!(bake(&scene, &["--dry-run"])["nothing_to_do"], true);
+}
