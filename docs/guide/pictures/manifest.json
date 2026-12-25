@@ -131,6 +131,12 @@
     "height": 347,
     "width": 195
   },
+  "shapes": {
+    "bytes": 48358,
+    "example_sha256": "64b480a8588395ba428dd33715545ea201e4fafdbdb9b6d8b2f573d03b0271db",
+    "height": 347,
+    "width": 195
+  },
   "sheets": {
     "bytes": 60392,
     "example_sha256": "59098e7d81a0c74d226c11965f4511834474b61a881def37c5dbd0396afc51ed",
