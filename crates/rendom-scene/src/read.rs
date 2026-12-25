@@ -2,7 +2,7 @@
 
 use crate::check::{check_located, path_fault};
 use crate::scene::{Build, Scene, TABLE_SCHEMA, TableFile};
-use rendom_core::{Digest, Error, Failure, Table};
+use rendom_core::{Digest, Error, Failure, Shape, Table};
 use serde_json::error::Category;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -121,6 +121,20 @@ pub(crate) fn read_table_bytes(file: &str, bytes: &[u8]) -> Result<TableFile, Er
     read_table_file(file, text)
 }
 
+/// The shapes of an object stand in its table file or in the scene, never in both: nobody could tell which ones count.
+pub fn shapes_twice(object: &str, rel: &str, file: &[Shape], scene: usize) -> Option<Error> {
+    (scene > 0 && !file.is_empty()).then(|| {
+        refused(
+            "table.shapes_twice",
+            format!(
+                "object \"{object}\" has {scene} shapes in the scene and {} in its table \"{rel}\"",
+                file.len()
+            ),
+            "take \"shapes\" out of the build, or name a table without shapes",
+        )
+    })
+}
+
 /// Reads the table file `rel` that `object` of the scene `file` refers to, and refuses it if it is
 /// not there or is not the one with this digest. Everything that loads tables goes through here.
 pub fn read_table_ref(
@@ -170,7 +184,7 @@ pub(crate) fn load_scene(
 
     let mut pre_errors = check_raw_value(file, &value, &lines);
     let mut table_sources: BTreeMap<usize, String> = BTreeMap::new();
-    let mut external_tables: BTreeMap<usize, Table> = BTreeMap::new();
+    let mut external_tables: BTreeMap<usize, (Table, Vec<Shape>)> = BTreeMap::new();
     let mut resolved_any = false;
 
     if let Some(objects) = value.get_mut("objects").and_then(|v| v.as_array_mut()) {
@@ -303,11 +317,15 @@ pub(crate) fn load_scene(
                     pre_errors.extend(error.more);
                 }
                 Ok(tf) => {
+                    let own = build.get("shapes").and_then(|v| v.as_array());
+                    if let Some(error) = shapes_twice(&label, &rel, &tf.shapes, own.map_or(0, Vec::len)) {
+                        pre_errors.push(error.at(file, line));
+                    }
                     build.insert(
                         "table".to_owned(),
                         serde_json::Value::Object(serde_json::Map::new()),
                     );
-                    external_tables.insert(i, tf.columns);
+                    external_tables.insert(i, (tf.columns, tf.shapes));
                     table_sources.insert(i, rel);
                     resolved_any = true;
                 }
@@ -350,12 +368,16 @@ pub(crate) fn load_scene(
             .at(file, error.line() as u32)
         })?
     };
-    for (i, table) in external_tables {
+    for (i, (table, own)) in external_tables {
         if let Some(obj) = scene.objects.get_mut(i) {
             match &mut obj.build {
-                Build::Pieces { table: slot, .. } | Build::Points { table: slot, .. } => {
+                Build::Pieces { table: slot, shapes, .. } => {
                     *slot = table;
+                    if !own.is_empty() {
+                        *shapes = own;
+                    }
                 }
+                Build::Points { table: slot, .. } => *slot = table,
                 _ => {}
             }
         }

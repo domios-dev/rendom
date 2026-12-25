@@ -11,9 +11,9 @@ use crate::part::SEED;
 use crate::unfold::{Unfolded, unfold_value};
 use crate::{entries, name_of, refused, unknown};
 use rendom_core::random::of_element;
-use rendom_core::{Column, Digest, Error, Failure, Table, Tick, When};
+use rendom_core::{Column, Digest, Error, Failure, Shape, Table, Tick, When};
 use rendom_scene::{
-    Build, CameraKey, Object, Scene, Shot, TABLE_BIN_SCHEMA, TableFile, TableMaker, other_spelling,
+    Build, CameraKey, Object, Scene, Shot, TABLE_BIN_SCHEMA, TableFile, TableMaker, other_spelling, shapes_twice,
     path_fault, read_table_ref,
 };
 use serde_json::{Map, Value, json};
@@ -396,7 +396,7 @@ impl Unfolded {
     }
 
     /// All table files of the scene, by the names of their objects. All mistakes come at once.
-    pub(crate) fn read_tables(&self) -> Result<BTreeMap<String, Table>, Error> {
+    pub(crate) fn read_tables(&self) -> Result<BTreeMap<String, Stored>, Error> {
         self.read_tables_except(&BTreeSet::new())
     }
 
@@ -404,7 +404,7 @@ impl Unfolded {
     pub(crate) fn read_tables_except(
         &self,
         skip: &BTreeSet<String>,
-    ) -> Result<BTreeMap<String, Table>, Error> {
+    ) -> Result<BTreeMap<String, Stored>, Error> {
         let mut tables = BTreeMap::new();
         let mut errors = Vec::new();
         let mut shared: BTreeMap<String, Table> = BTreeMap::new();
@@ -419,7 +419,7 @@ impl Unfolded {
             match table {
                 Ok(table) => {
                     shared.entry(wanted.key).or_insert_with(|| table.clone());
-                    tables.insert(name, table);
+                    tables.insert(name, table.into());
                 }
                 Err(error) => errors.push(self.at(error, &name)),
             }
@@ -450,11 +450,31 @@ impl Unfolded {
                 read_table_ref(name, &self.file, file, digest, &mut |rel| self.file_in(rel))
             };
             match read() {
-                Ok(table) => drop(tables.insert(name.to_owned(), table.columns)),
+                Ok(own) => {
+                    let scene = object["build"].get("shapes").and_then(Value::as_array).map_or(0, Vec::len);
+                    if let Some(error) = shapes_twice(name, file, &own.shapes, scene) {
+                        errors.push(self.at(error, name));
+                    }
+                    tables.insert(name.to_owned(), Stored { table: own.columns, shapes: own.shapes });
+                }
                 Err(error) => errors.push(self.at(error, name)),
             }
         }
         Error::all(errors).map_or(Ok(tables), Err)
+    }
+}
+
+/// What a table file holds for an object.
+#[derive(Debug, Clone)]
+pub(crate) struct Stored {
+    pub table: Table,
+    /// Empty: those of the scene count, if it has any.
+    pub shapes: Vec<Shape>,
+}
+
+impl From<Table> for Stored {
+    fn from(table: Table) -> Self {
+        Self { table, shapes: Vec::new() }
     }
 }
 
@@ -672,7 +692,7 @@ impl Plan {
             let columns = &tables[&job.maker.digest].columns;
             job.objects
                 .iter()
-                .map(|name| (name.clone(), columns.clone()))
+                .map(|name| (name.clone(), columns.clone().into()))
         });
         let layout = only.with_tables(own.collect())?;
         let default = rendom_core::Name::new("default")?;
@@ -766,6 +786,7 @@ fn finished(job: &Job, mut columns: Table) -> Result<TableFile, Error> {
         schema: TABLE_BIN_SCHEMA.into(),
         maker: job.maker.clone(),
         columns,
+        shapes: Vec::new(),
     })
 }
 
