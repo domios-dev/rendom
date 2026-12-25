@@ -445,3 +445,31 @@ fn blocks_grow_outwards_like_bodies() {
     let more = counts[0] / counts[1];
     assert!((0.4..2.5).contains(&more), "{counts:?}");
 }
+
+/// Bevels, chips and relief of the outside come from the whole stone, so each part says which one it was and where in it
+/// it lay; a part of a part names the first stone.
+#[test]
+fn a_part_remembers_its_whole_stone() {
+    let (table, shapes) = (blocks(20), [wedge()]);
+    for (list, way) in [(&[][..], WAYS[0]), (&[][..], WAYS[1]), (&shapes[..], WAYS[0]), (&shapes[..], WAYS[1])] {
+        let number = list.len() as u32;
+        let table = if number == 0 { table.clone() } else { table.clone().with("shape", Column::U32(vec![1; 20])) };
+        let once = broken(&table, list, way);
+        let again = Fracture { way, grain: 0.15, ..Fracture::default() };
+        let twice = fracture(&once.table, &once.shapes, object(), &again, &|_| true).unwrap();
+        let stones = table.pieces(object()).unwrap();
+        for made in [&once, &twice] {
+            let numbers = made.table.u32s("shape").unwrap();
+            let parts = made.table.pieces(object()).unwrap();
+            for (part, n) in parts.iter().zip(numbers) {
+                let whole = made.shapes[*n as usize - 1].of.unwrap();
+                // the seed is that of the stone, through both breaks
+                let stone = stones.iter().find(|stone| stone.seed == part.seed).unwrap();
+                assert_eq!((whole.shape, whole.size), (number, stone.full_size));
+                let there = rotate(stone.rest_turn, whole.place);
+                let off = sub(sub(part.rest_place, stone.rest_place), there).map(f32::abs);
+                assert!(off.iter().all(|x| *x < 2e-5), "{off:?}");
+            }
+        }
+    }
+}

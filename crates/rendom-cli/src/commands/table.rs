@@ -4,7 +4,7 @@
 use crate::commands::{shown, usage_error};
 use crate::load;
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
-use rendom_core::{Column, Digest, Envelope, Error, Failure, Kind, Name, Table};
+use rendom_core::{Column, Digest, Envelope, Error, Failure, Kind, Name, Shape, Table};
 use rendom_scene::{TABLE_BIN_SCHEMA, TABLE_EXT, TableFile, TableMaker};
 use crate::commands::words::{complete, of_store};
 use rendom_store::{MutateOptions, NoopHook, SceneStore, StoreError};
@@ -774,6 +774,23 @@ struct LoadedSource {
     is_points: bool,
     /// When loaded from an external table referenced by a scene, the relative path in the scene.
     external_rel: Option<String>,
+    /// The shapes of its table file; they go on with the rows.
+    shapes: Vec<Shape>,
+    /// The shapes that the scene holds itself.
+    scene_shapes: Vec<Shape>,
+}
+
+/// How many shapes a table has, where they stand and how large they are; null: all its pieces are boxes.
+fn shapes_told(loaded: &LoadedSource) -> Value {
+    let (all, place) = match loaded.shapes.is_empty() {
+        true => (&loaded.scene_shapes, "scene"),
+        false => (&loaded.shapes, "table file"),
+    };
+    if all.is_empty() {
+        return Value::Null;
+    }
+    let faces: usize = all.iter().map(|shape| shape.faces.len()).sum();
+    json!({"count": all.len(), "in": place, "faces": faces, "bytes": 48 * all.len() + 16 * faces})
 }
 
 /// `to_change`: refuse rows that the scene does not hold itself.
@@ -809,6 +826,8 @@ fn load_source(source: &TableSource, to_change: bool) -> Result<LoadedSource, Er
                 table: tf.columns,
                 is_points,
                 external_rel: None,
+                shapes: tf.shapes,
+                scene_shapes: Vec::new(),
             })
         }
         TableSource::SceneObject { scene, object } => {
@@ -842,7 +861,7 @@ fn load_source(source: &TableSource, to_change: bool) -> Result<LoadedSource, Er
                 }
             };
 
-            let (source_label, format, maker) = if let Some(rel) = &external_rel {
+            let (source_label, format, maker, shapes) = if let Some(rel) = &external_rel {
                 let folder = scene.parent().unwrap_or(Path::new("."));
                 let full = folder.join(rel);
                 let bytes = std::fs::read(&full).ok();
@@ -857,10 +876,15 @@ fn load_source(source: &TableSource, to_change: bool) -> Result<LoadedSource, Er
                 let mk = bytes
                     .as_deref()
                     .and_then(|b| TableFile::read_bytes(rel, b).ok())
-                    .map(|tf| tf.maker);
-                (rel.clone(), fmt, mk)
+                    .map(|tf| (tf.maker, tf.shapes));
+                let (mk, shapes) = mk.unzip();
+                (rel.clone(), fmt, mk, shapes.unwrap_or_default())
             } else {
-                (shown(scene), "inline", None)
+                (shown(scene), "inline", None, Vec::new())
+            };
+            let scene_shapes = match &obj.build {
+                rendom_scene::Build::Pieces { shapes: all, .. } if shapes.is_empty() => all.clone(),
+                _ => Vec::new(),
             };
 
             Ok(LoadedSource {
@@ -871,6 +895,8 @@ fn load_source(source: &TableSource, to_change: bool) -> Result<LoadedSource, Er
                 table,
                 is_points,
                 external_rel,
+                shapes,
+                scene_shapes,
             })
         }
     }
@@ -1660,6 +1686,7 @@ fn exec_show(words: &[String]) -> Result<(Value, Vec<String>), Error> {
         "object": loaded.object,
         "maker": loaded.maker,
         "rows_total": total,
+        "shapes": shapes_told(&loaded),
         "columns": col_meta,
         "offset": offset,
         "limit": limit,
@@ -2006,6 +2033,7 @@ fn exec_set(words: &[String]) -> Result<(Value, Vec<String>), Error> {
             schema: TABLE_BIN_SCHEMA.to_owned(),
             maker,
             columns: loaded.table.clone(),
+            shapes: std::mem::take(&mut loaded.shapes),
         };
         let bytes = tf.to_rtab_bytes()?;
         let digest = Digest::of(&bytes);
@@ -2758,6 +2786,29 @@ fn motion_of(kind: &str, words: &Words) -> Result<Option<Value>, Error> {
     }
 }
 
+/// The hits that raise the dust, and the simulation they come from: the one that is named, or the only one.
+fn strikes_of(scene: &Value, folder: &Path, with: &serde_json::Map<String, Value>) -> Result<(rendom_parts::Hits, String), Error> {
+    let known = rendom_parts::simulations(scene);
+    let simulation = match (with.get(rendom_parts::ON_HITS), &known[..]) {
+        (Some(Value::String(name)), _) if known.contains(name) => name.clone(),
+        (None, [only]) => only.clone(),
+        (None, []) => {
+            return Err(Error::new(
+                Failure::NotFound,
+                "table.no_simulation",
+                "nothing in this scene is simulated, so nothing strikes",
+                "rendom scene motion add TARGET simulate at=STRIKE --by NAME",
+            ));
+        }
+        (named, _) => {
+            let named = named.map_or("with.on_hits is missing".to_owned(), |name| format!("no motion `simulate` is called {name}"));
+            let next = format!("give with.on_hits= one of: {}", known.join(", "));
+            return Err(Error::new(Failure::NotFound, "table.no_simulation", named, next));
+        }
+    };
+    Ok((rendom_parts::look_at_hits(folder, &simulation, with)?, simulation))
+}
+
 /// `table make NAME --builtin KIND`: the object, its table and its motion, as one revision.
 fn make_builtin(
     rest: &[String],
@@ -2799,13 +2850,30 @@ fn make_builtin(
     let objects = scene["objects"].as_array();
     let there = objects.into_iter().flatten().find(|object| object["name"] == name.as_str());
     let old = there.map(|object| object["build"].clone()).unwrap_or_default();
-    let mut build = json!({"kind": if kind == "dust" { "points" } else { "pieces" }});
+    let grains = matches!(kind, "dust" | "puffs");
+    let mut build = json!({"kind": if grains { "points" } else { "pieces" }});
     // The same kind again turns only the knobs that are given.
     if old.pointer("/table/made_by/builtin").is_some_and(|old| *old == builtin.name) {
         build = old.clone();
         let mut before = old.pointer("/table/made_by/with").and_then(Value::as_object).cloned().unwrap_or_default();
         before.extend(knobs);
         knobs = before;
+    }
+    let mut hits = None;
+    if kind == "puffs" {
+        let (found, simulation) = strikes_of(&scene, words.folder(), &knobs)?;
+        knobs.insert(rendom_parts::ON_HITS.into(), json!(simulation));
+        // the box follows the hits, unless the author gives another one
+        given.entry("at").or_insert_with(|| json!(found.middle));
+        given.entry("size").or_insert_with(|| json!(found.size));
+        if build["operators"].as_array().is_none_or(|nodes| nodes.iter().all(|node| node["operator"] != "puff")) {
+            let at = rendom_parts::begins(&scene, &simulation).cloned().unwrap_or_default();
+            build["operators"] = json!([{"name": "puff", "operator": "puff", "set": {"at": at}}]);
+        }
+        hits = Some(json!({
+            "simulation": simulation, "all": found.all, "raise_dust": found.counted,
+            "from_strength": (found.from * 10.0).round() / 10.0, "unit": "N s",
+        }));
     }
     build["table"] = json!({"made_by": {"builtin": builtin.name, "with": knobs}});
     if let Some(motion) = motion {
@@ -2817,15 +2885,15 @@ fn make_builtin(
         let keys = given.into_iter().filter(|(key, _)| key != "name");
         ops.extend(keys.map(|(key, value)| rendom_store::SceneOp::Set { path: format!("{name}.{key}"), value }));
     } else {
-        if kind == "dust" && !given.contains_key("look") {
+        if grains && !given.contains_key("look") {
             // dust is seen only with a look of its kind
             given.insert("look".into(), json!(name));
             if scene["looks"].get(name.as_str()).is_none() {
-                let look = json!({"preset": "floating_dust"});
+                let look = json!({"preset": if kind == "puffs" { "stone_dust" } else { "floating_dust" }});
                 ops.push(rendom_store::SceneOp::Set { path: format!("looks.{name}"), value: look });
             }
         }
-        if matches!(kind, "scatter" | "dust") {
+        if kind == "scatter" || grains {
             for (key, value) in [("class", json!("free")), ("size_reason", json!("the air that they fill")), ("casts", json!(false))] {
                 given.entry(key).or_insert(value);
             }
@@ -2854,6 +2922,9 @@ fn make_builtin(
     let mut data = json!({
         "dry_run": words.has("--dry-run"), "scene": label, "revision": rev, "tables": jobs.collect::<Vec<_>>(),
     });
+    if let Some(hits) = hits {
+        data["hits"] = hits;
+    }
     let mut after_with_tables = after.clone();
     let in_memory_tables = if !plan.jobs.is_empty() && !words.has("--dry-run") {
         let made = plan.run("")?;

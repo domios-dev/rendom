@@ -493,6 +493,10 @@ pub fn words(scene: &Scene, strikes: &Strikes, simulation: &Simulation) -> Diges
         ("seed", scene.seed.to_le_bytes().into()),
     ];
     for object in scene.by_name() {
+        // points stand in nobody's way, and dust is made from the hits of this very bake
+        if matches!(object.build, Build::Points { .. }) {
+            continue;
+        }
         let look = scene.looks.get(&object.look);
         let water = look.is_some_and(|look| look.kind.as_str() == WATER);
         let place = (&object.name, object.size, object.at, object.yaw, object.casts, water);
@@ -501,7 +505,7 @@ pub fn words(scene: &Scene, strikes: &Strikes, simulation: &Simulation) -> Diges
             Build::Solid { extra, operators } => ("solid", Some(extra), Some(operators)),
             Build::Pieces { table, operators, .. } => ("pieces", Some(table), Some(operators)),
             Build::Copies { table, operators, .. } => ("copies", Some(table), Some(operators)),
-            Build::Points { .. } => ("points", None, None),
+            Build::Points { .. } => continue,
             Build::Plane => ("plane", None, None),
             Build::Field => ("field", None, None),
         };

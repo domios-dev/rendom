@@ -66,6 +66,8 @@ pub struct Values {
     pub first: u32,
     /// Number of grains.
     pub count: u32,
+    /// 0: a grain that shrinks gets smaller, 1: it stays as wide as at rest and gets fainter.
+    pub thin: f32,
 }
 
 /// `View` in slang/grain.slang.
@@ -116,7 +118,7 @@ pub struct Water {
     pub object: u32,
     /// Its height.
     pub level: f32,
-    /// The middle of all grains: how far away most of them are.
+    /// The middle of the grains that are always there: how far away most of them are.
     pub middle: Vec3,
 }
 
@@ -156,6 +158,7 @@ pub struct Asked {
 pub struct Lit {
     grains: BufferId,
     free: BufferId,
+    rest: BufferId,
 }
 
 /// A sum over the samples of a frame.
@@ -372,11 +375,12 @@ impl Dust {
         Asked { rays, size, grains }
     }
 
-    /// Joins the question with its answer: one `uint` for each ray, 1 free.
-    pub fn lit(asked: Asked, free: BufferId) -> Lit {
+    /// Joins the question with its answer: one `uint` for each ray, 1 free. `rest` holds the grains at rest.
+    pub fn lit(asked: Asked, free: BufferId, rest: BufferId) -> Lit {
         Lit {
             grains: asked.grains,
             free,
+            rest,
         }
     }
 
@@ -484,6 +488,7 @@ impl Dust {
             pass = pass.read("after", sample.points[1]);
             pass.read("grains", lit.grains)
                 .read("free", lit.free)
+                .read("rest", lit.rest)
                 .read(["depth", "kept"][mirror], far)
                 .update("low", sum.low)
                 .update("high", sum.high)

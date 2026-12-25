@@ -23,7 +23,7 @@ rendom frame --scene scene.json --at 0f
 - `scatter`: `with.count` (default `300`), `with.grain` (default `0.05` m), `with.speed` (default `1.4` m/s), `with.wind` (default `0.3` m/s).
 - `table show` / `filter` / `set` / `clean` / `convert`: edit rows as one revision, prune old files, or convert to `.rtab`.
 
-Stones that hang out of the picture before they fly: in a table of your own script or rows, give them a column `birth` (whole ticks, 48000 per second) shortly before the flight. Then a change of their material draws only the frames in which they are there.
+Stones that hang out of the picture before they fly: in a table of your own script or rows, give them a column `birth` (whole ticks, 48000 per second) shortly before the flight. Then a change of their material draws only the frames in which they are there. It changes the picture a little: waiting stones shade and colour the ground even from outside it (36 m above a wall 2 % of the pixels, by up to 10 of 255).
 
 Grass, trees, a row of towers: put the thing once into `models` and let `"build": {"kind": "copies", "of": ["tuft_a", "tuft_b"], "table": ..}` set it many times. One row per copy: `id`, `rest_place`, `variant` (from 0), `rest_turn`, `scale`, `lean`, `colour`. Give each its own turn, size, lean and tone, and mix three variants, or the eye finds the row.
 

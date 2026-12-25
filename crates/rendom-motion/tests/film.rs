@@ -259,6 +259,40 @@ mod card {
         std::fs::remove_dir(&place).unwrap();
     }
 
+    /// Dust from strikes is where the processor says, and before and after its life it is so to the bit: the identity of a
+    /// frame relies on that.
+    fn same_points(gpu: &Device, table: &Table, graph: &rendom_motion::Graph) {
+        let (object, strikes) = (common::object(), common::strikes());
+        let rows = table.rows() as u32;
+        let mover = Mover::new(gpu, table, graph, &Film::default()).unwrap();
+        let mut kernels = Kernels::new(gpu, Compiler::new());
+        let kernel = kernels.add(mover.source().clone()).unwrap();
+        let rest = gpu.upload("rest", &table.points(object).unwrap()).unwrap();
+        for tick in [0, 100_000, 250_000, 700_000].map(Tick) {
+            let mut frame = Frame::new("puffs");
+            let now = frame.temp_buffer("now", 16 * u64::from(rows));
+            let to = Joined { rest: frame.buffer(&rest), now, rows, first: 0, values: &[] };
+            mover.pass(&mut frame, kernels.get(kernel), &to, &strikes, tick, 0..rows).unwrap();
+            let back = frame.read_back(now);
+            let card: Vec<PointNow> = Runner::new(gpu).run(frame).unwrap().values(back).unwrap();
+            let plain = points_at(table, object, graph, &strikes, tick).unwrap();
+            let there = plain.iter().filter(|now| now.radius > 0.0).count();
+            assert!(there == 0 || there > 100, "{there}");
+            let (born, lasts) = (table.i32s("born").unwrap(), table.f32s("lasts").unwrap());
+            for (row, (card, plain)) in card.iter().zip(&plain).enumerate() {
+                let since = tick.0 - 24_000 - i64::from(born[row]);
+                if since <= 0 || since >= (240_000.0 * lasts[row]) as i64 {
+                    assert_eq!(card, plain);
+                    assert_eq!(card.radius, 0.0);
+                    continue;
+                }
+                assert!((card.radius - plain.radius).abs() < 1e-5, "{card:?} {plain:?}");
+                let off = rendom_core::math::sub(card.place, plain.place);
+                assert!(off.iter().all(|x| x.abs() < 1e-3), "{off:?}");
+            }
+        }
+    }
+
     /// Points go the same way through the card.
     fn points(gpu: &Device) {
         let rows = 5_000;
@@ -275,10 +309,16 @@ mod card {
                 "rest_place",
                 Column::Vec3((0..rows).map(|_| dice.vec3(-200.0, 200.0)).collect()),
             );
-        let table = table.with(
-            "air_place",
-            Column::Vec3(vec![[3.0, -8.0, 20.0]; rows as usize]),
-        );
+        let table = table
+            .with(
+                "air_place",
+                Column::Vec3(vec![[3.0, -8.0, 20.0]; rows as usize]),
+            )
+            .with("born", Column::I32((0..rows).map(|i| 80 * i as i32 - 100_000).collect()))
+            .with("throw", Column::Vec3((0..rows).map(|_| dice.vec3(-6.0, 6.0)).collect()))
+            .with("lasts", Column::F32((0..rows).map(|_| 0.4 + dice.unit()).collect()));
+        let puffs = graph(r#"[{"name": "puff", "operator": "puff", "set": {"at": 0.5, "life": 5, "curl": 1.5}}]"#);
+        same_points(gpu, &table, &puffs);
         let graph = graph(
             r#"[{"name": "wind", "operator": "drift", "set": {"wind": [3, -1.5, -9], "air": [90, 60, 70], "edge": 5}},
                 {"name": "swirl", "operator": "noise", "inputs": ["wind"], "set": {"amount": 3, "swirl": 12, "period": 4, "which": 2}}]"#,

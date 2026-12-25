@@ -95,6 +95,12 @@
     "height": 347,
     "width": 195
   },
+  "puffs": {
+    "bytes": 52883,
+    "example_sha256": "52ae08b85263e1a822abe15deec77543a459ecc641e0240e553b91a63b923d97",
+    "height": 347,
+    "width": 195
+  },
   "rendering": {
     "bytes": 45048,
     "example_sha256": "b6bb067ec811358b604010251cf3db7f226e164ffd0198a3263dbd849896b78e",
