@@ -711,7 +711,7 @@ fn run_knob_sheet(words: &Words) -> Answer {
 
 /// Collects the `ObjectId`s of the specific objects affected by `resolved_list` so `barely_visible`
 /// can judge perceptual change on the thing itself. Returns empty for global looks (lights, sky,
-/// moon, fog, finish, picture style, or `material.pane`'s `cast` which lights nearby surfaces).
+/// moon, fog, finish, picture style, or `material.pane`'s `cast` which lights nearby surfaces) and for grains.
 fn collect_target_object_ids(
     scene: &rendom_scene::Scene,
     written: &Value,
@@ -758,6 +758,11 @@ fn collect_target_object_ids(
                 }
             }
         }
+    }
+    // the grains of a dust are in no layer of ids, so the whole picture has to tell
+    let grains = |o: &rendom_scene::Object| matches!(o.build, rendom_scene::Build::Points { .. });
+    if scene.objects.iter().any(|o| grains(o) && ids.contains(&o.id().0)) {
+        return Vec::new();
     }
     ids
 }

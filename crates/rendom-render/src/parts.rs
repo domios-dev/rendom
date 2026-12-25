@@ -208,6 +208,8 @@ pub trait Geometry {
 pub(crate) struct Asked<'a> {
     pub geometry: &'a dyn Geometry,
     pub moment: &'a Moment<'a>,
+    /// Points that want to be seen in water.
+    pub catch: Option<&'a crate::points::Catch<'a>>,
 }
 
 impl rendom_look::Rays for Asked<'_> {
@@ -220,6 +222,11 @@ impl rendom_look::Rays for Asked<'_> {
     fn unlit(&self, passes: &mut Passes, rays: BufferId, count: u32) -> BufferId {
         assert_eq!(count, self.moment.pixels(), "one ray for each pixel");
         self.geometry.unlit(passes, rays, self.moment)
+    }
+    fn between(&self, passes: &mut Passes, between: rendom_look::Between) {
+        if let Some(catch) = self.catch {
+            catch.between(passes, between, self.moment);
+        }
     }
 }
 
