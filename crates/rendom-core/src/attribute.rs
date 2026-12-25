@@ -118,6 +118,7 @@ pub const PIECE_STATIC: &[(&str, Kind)] = &[
     ("anchor_turn", Kind::Turn),
     ("pattern_offset", Kind::Vec3),
     ("arrive", Kind::I32),
+    ("shape", Kind::U32),
 ];
 
 /// Attributes of a piece that operators write anew for each time sample.

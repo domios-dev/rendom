@@ -1,6 +1,6 @@
 //! A ray and what it has met: the same record for a piece, a plane and a distance field.
 
-use crate::math::{Turn, Vec3};
+use crate::math::{Turn, Vec3, dot};
 use bytemuck::{Pod, Zeroable};
 
 /// A question to the geometry. One pass writes rays, the trace pass reads them.
@@ -54,4 +54,10 @@ pub struct Hit {
 impl Hit {
     /// Stands in `piece` and `row` when a field or a plane was met.
     pub const NO_PIECE: u32 = u32::MAX;
+
+    /// Did the ray that went this way leave the solid here? `false`: it came in. The normal always points out of the
+    /// solid, so its side tells the two apart.
+    pub fn leaves(&self, way: Vec3) -> bool {
+        dot(self.normal, way) > 0.0
+    }
 }

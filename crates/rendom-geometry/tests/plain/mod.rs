@@ -1,6 +1,7 @@
-//! The slow, obvious answer to a ray, in 64 bit floats: every place where a ray passes a side
-//! of a box is tried, and the first one where "in the box" changes is the hit.
+//! The slow, obvious answer to a ray, in 64 bit floats: every place where a ray passes a side of a box or of another
+//! convex body is tried, and the first one where "in the body" changes is the hit.
 #![allow(dead_code)]
+use rendom_core::shape::Body;
 use rendom_core::{PieceNow, PieceRest, Ray};
 
 pub type V = [f64; 3];
@@ -74,18 +75,24 @@ pub struct Met {
     pub piece: u32,
 }
 
-/// One box in its own space.
+/// One box or other convex body in its own space.
 pub struct Solid {
-    rest: PieceRest,
-    now: PieceNow,
+    pub rest: PieceRest,
+    pub now: PieceNow,
     middle: V,
-    half: V,
+    /// Directions of length 1 and distances, from the middle of its box, in metres.
+    faces: Vec<(V, f64)>,
 }
 
 impl Solid {
     pub fn new(rest: PieceRest, now: PieceNow) -> Self {
+        let faces = (0..6).map(|i| {
+            let mut normal = [0.0; 3];
+            normal[i / 2] = if i % 2 == 1 { 1.0 } else { -1.0 };
+            (normal, 0.5 * f64::from(now.size[i / 2]))
+        });
         Self {
-            half: wide(now.size).map(|x| 0.5 * x),
+            faces: faces.collect(),
             middle: std::array::from_fn(|i| {
                 f64::from(rest.anchor_place[i])
                     * (1.0 - f64::from(now.size[i]) / f64::from(rest.full_size[i]))
@@ -95,17 +102,53 @@ impl Solid {
         }
     }
 
+    /// The body stretched onto the box of the piece: a place of the piece belongs to the place of the shape that lies in
+    /// the same share of its box.
+    pub fn shaped(rest: PieceRest, now: PieceNow, body: &Body) -> Self {
+        let [low, high] = body.bounds.map(wide);
+        let faces = body.faces.iter().map(|f| {
+            let n = wide([f[0], f[1], f[2]]);
+            let slope: V = std::array::from_fn(|i| n[i] * (high[i] - low[i]) / f64::from(now.size[i]));
+            let long = length(slope);
+            let to_middle = dot(n, scale(add(low, high), 0.5));
+            (scale(slope, 1.0 / long), (f64::from(f[3]) - to_middle) / long)
+        });
+        Self {
+            faces: faces.collect(),
+            ..Self::new(rest, now)
+        }
+    }
+
     fn holds(&self, p: V) -> bool {
-        (0..3).all(|i| p[i].abs() <= self.half[i])
+        self.faces.iter().all(|(n, d)| dot(*n, p) <= *d)
+    }
+
+    /// How far a place in the world stands out of the farthest face; below 0 it is inside.
+    pub fn stands_out(&self, place: V) -> f64 {
+        let own = sub(rotate_back(self.now.turn, sub(place, wide(self.now.place))), self.middle);
+        self.faces.iter().map(|(n, d)| dot(*n, own) - d).fold(f64::NEG_INFINITY, f64::max)
+    }
+
+    /// Both borders on a line: way, and whether it is the way out.
+    pub fn borders(&self, from: V, way: V) -> Vec<(f64, bool)> {
+        let own = sub(rotate_back(self.now.turn, sub(from, wide(self.now.place))), self.middle);
+        let way = rotate_back(self.now.turn, way);
+        let at = |t: f64| self.holds(add(own, scale(way, t)));
+        let mut all: Vec<(f64, bool)> = Vec::new();
+        for (n, d) in &self.faces {
+            let t = (d - dot(*n, own)) / dot(*n, way);
+            if t.is_finite() && t > 0.0 && at(t - 1e-8) != at(t + 1e-8) {
+                all.push((t, at(t - 1e-8)));
+            }
+        }
+        all.sort_by(|a, b| a.0.total_cmp(&b.0));
+        all
     }
 
     fn meet(&self, from: V, way: V) -> Option<(f64, V)> {
         let mut places: Vec<(f64, V)> = Vec::new();
-        for i in 0..6 {
-            let sign = if i % 2 == 1 { 1.0 } else { -1.0 };
-            let mut normal = [0.0; 3];
-            normal[i / 2] = sign;
-            places.push(((sign * self.half[i / 2] - from[i / 2]) / way[i / 2], normal));
+        for (normal, d) in &self.faces {
+            places.push(((d - dot(*normal, from)) / dot(*normal, way), *normal));
         }
         places.retain(|(t, _)| t.is_finite() && *t > 0.0);
         places.sort_by(|a, b| a.0.total_cmp(&b.0));
