@@ -75,13 +75,26 @@ type Bits = (Vec<u32>, Vec<u32>);
 
 /// The frames in this order, two under way at once as in a film. Gives each with the number of samples it has read.
 fn draw(scene: &Value, time: &FilmTime, most: u32, frames: &[u32]) -> Vec<(u32, Bits, u32)> {
+    draw_with(quality().samples, scene, time, most, frames)
+}
+
+fn draw_with(
+    samples: u32,
+    scene: &Value,
+    time: &FilmTime,
+    most: u32,
+    frames: &[u32],
+) -> Vec<(u32, Bits, u32)> {
     let scene = Scene::read("scene.json", &scene.to_string()).unwrap();
     let film = Film {
         scene: &scene,
         time,
         folder: Path::new("."),
     };
-    let quality = quality();
+    let quality = Quality {
+        samples,
+        ..quality()
+    };
     let mut renderer = Renderer::new(&gpu(), film, &quality).unwrap();
     renderer.remember(most);
     let mut done = Vec::new();
@@ -196,6 +209,36 @@ fn each_rest_of_a_camera_is_remembered() {
             plain.0
         );
     }
+}
+
+/// With `focus` a frame of a moving camera sends its samples to where its own noise is, and a frame of a resting one
+/// keeps all pixels alike for the memory. Both in one film, in any order, with and without memory: the same bits.
+#[test]
+fn samples_that_follow_the_noise_go_beside_the_memory() {
+    let (mut scene, time) = film();
+    scene["looks"]["finish"]["values"]["focus"] = json!(1);
+    let camera = scene["shots"][0]["camera"].as_array_mut().unwrap();
+    let first = camera[0].clone();
+    for (at, x) in [(1.2, 0.0), (1.4, 0.5)] {
+        let mut key = first.clone();
+        (key["at"], key["pos"]) = (json!(at), json!([x, -9, 1.6]));
+        camera.push(key);
+    }
+    let frames: Vec<u32> = (26..36).collect();
+    let back: Vec<u32> = frames.iter().rev().copied().collect();
+    let plain = draw_with(20, &scene, &time, 0, &frames);
+    let with = draw_with(20, &scene, &time, u32::MAX, &frames);
+    let turned = draw_with(20, &scene, &time, u32::MAX, &back);
+    assert!(with.iter().any(|frame| frame.2 > 0));
+    for (i, plain) in plain.iter().enumerate() {
+        let other = &turned[frames.len() - 1 - i];
+        assert!(plain.1 == with[i].1, "frame {}", plain.0);
+        assert!(plain.1 == other.1, "frame {} backwards", plain.0);
+    }
+    // the plan did run where the camera moves, and only there
+    scene["looks"]["finish"]["values"]["focus"] = json!(0);
+    let alike = draw_with(20, &scene, &time, 0, &[27, 31]);
+    assert!(alike[0].1 == plain[1].1 && alike[1].1 != plain[5].1);
 }
 
 /// Snow that light does not notice falls before stones, window, water and sky. What rests behind it is remembered, and no

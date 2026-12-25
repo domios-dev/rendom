@@ -3,6 +3,7 @@
 mod stage;
 
 use rendom_check::{PreviewFinalConfig, Verdict, check_preview_vs_final};
+use rendom_image::Image;
 use serde_json::{Value, json};
 use stage::{Play, Player, card, load, play};
 use std::path::{Path, PathBuf};
@@ -114,18 +115,82 @@ fn shadows_come_from_every_kind_of_light() {
 #[test]
 fn the_same_frame_is_the_same() {
     let gpu = gpu();
-    let tower = load("tower", &[]).unwrap();
-    let size = [270, 480];
-    let mut one = Player::new(&gpu, &tower).unwrap();
-    let a = one.draw(69, size, 4).unwrap();
-    let other = one.draw(112, size, 4).unwrap();
-    let again = one.draw(69, size, 4).unwrap();
-    assert!(a.linear == again.linear && a.picture == again.picture);
-    assert!(a.linear != other.linear);
-    // a new process begins with the later frame
-    let mut two = Player::new(&gpu, &tower).unwrap();
-    assert!(two.draw(112, size, 4).unwrap().picture == other.picture);
-    assert!(two.draw(69, size, 4).unwrap().picture == a.picture);
+    // all pixels alike, and samples that follow the noise of the frame
+    for (focus, size, samples) in [(0, [270, 480], 4), (1, [360, 640], 20)] {
+        let tower = load("tower", &[format!("finish.focus={focus}")]).unwrap();
+        let mut one = Player::new(&gpu, &tower).unwrap();
+        let a = one.draw(69, size, samples).unwrap().linear;
+        let other = one.draw(112, size, samples).unwrap().linear;
+        let same = |what: &str, a: &[[f32; 3]], b: &[[f32; 3]]| {
+            let differ: Vec<usize> = (0..a.len()).filter(|i| a[*i] != b[*i]).collect();
+            let first = differ.first().map(|i| (i, a[*i], b[*i]));
+            let count = differ.len();
+            assert!(
+                count == 0,
+                "focus {focus}, {what}: {count} pixels, first {first:?}"
+            );
+        };
+        same(
+            "drawn again",
+            &one.draw(69, size, samples).unwrap().linear,
+            &a,
+        );
+        assert!(a != other);
+        // a new process begins with the later frame
+        let mut two = Player::new(&gpu, &tower).unwrap();
+        let later = two.draw(112, size, samples).unwrap().linear;
+        same("the later one first", &later, &other);
+        let earlier = two.draw(69, size, samples).unwrap().linear;
+        same("the earlier one after it", &earlier, &a);
+    }
+}
+
+/// Sending the samples to the noise changes the noise and not the picture, for tiles of both sizes.
+#[test]
+fn samples_that_follow_the_noise_show_the_same_picture() {
+    let gpu = gpu();
+    for size in [[360, 640], [540, 960]] {
+        let [alike, focused] = [0, 1].map(|focus| {
+            let there = load("window", &[format!("finish.focus={focus}")]).unwrap();
+            let mut player = Player::new(&gpu, &there).unwrap();
+            player.draw(0, size, 64).unwrap()
+        });
+        assert!(alike.picture != focused.picture, "the plan did not run");
+        let (a, b) = (alike.image().unwrap(), focused.image().unwrap());
+        let result = check_preview_vs_final(&a, &b, PreviewFinalConfig::default());
+        println!(
+            "{size:?}: mean {:.2}, worst block {:.2} of 255",
+            result.metrics.mean_diff_255, result.metrics.max_block_diff_255
+        );
+        assert_eq!(result.verdict, Verdict::Pass, "{}", result.to_json());
+    }
+}
+
+/// Second largest difference between the blocks of 1/60 of the width of two pictures, of 255.
+fn second_worst_block(a: &Image, b: &Image) -> f32 {
+    let blocks = |image: &Image| {
+        let side = image.width() / 60;
+        let (wide, high) = (60, image.height() / side);
+        let mut sums = vec![[0.0_f32; 3]; (wide * high) as usize];
+        let pixels = image.to_srgb_rgb_f32().unwrap();
+        for (i, colour) in (0..).zip(&pixels) {
+            let (x, y) = (i % image.width() / side, i / image.width() / side);
+            if x < wide && y < high {
+                for (sum, value) in sums[(y * wide + x) as usize].iter_mut().zip(colour) {
+                    *sum += value * 255.0 / (side * side) as f32;
+                }
+            }
+        }
+        sums
+    };
+    let (a, b) = (blocks(a), blocks(b));
+    let mut all: Vec<f32> = a
+        .iter()
+        .zip(&b)
+        .map(|(a, b)| (0..3).map(|c| (a[c] - b[c]).abs()).fold(0.0, f32::max))
+        .collect();
+    all.sort_by(f32::total_cmp);
+    all[all.len() - 2]
 }
 
 /// The preview tells the truth: `draft` against `final` of rendom-render. The same check notices missing fog.
@@ -147,11 +212,19 @@ fn preview_and_final_agree() {
             .unwrap()
             .image()
             .unwrap();
-        let result = check_preview_vs_final(&small, &large, PreviewFinalConfig::default());
+        // One block may differ by 9: a pixel of the preview is twice as high and the tone curve comes after the mean, so
+        // the edge of a very bright window is a little brighter there, however many samples it has.
+        let one = PreviewFinalConfig {
+            max_block_diff: 9.0 / 255.0,
+            ..Default::default()
+        };
+        let result = check_preview_vs_final(&small, &large, one);
+        let second = second_worst_block(&small, &large);
         println!(
-            "{name}: mean {:.2}, worst block {:.2} of 255",
+            "{name}: mean {:.2}, worst block {:.2}, second {second:.2} of 255",
             result.metrics.mean_diff_255, result.metrics.max_block_diff_255
         );
+        assert!(second <= 8.0, "{name}: more than one block over 8");
         assert_eq!(
             result.verdict,
             Verdict::Pass,

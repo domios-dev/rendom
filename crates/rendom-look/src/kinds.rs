@@ -129,7 +129,7 @@ param_block! {
     Sampling {
         bounces: number "count", 0.0 to 6.0, [2.0], "how many times light bounces between surfaces";
         dots:    number "1", 0.05 to 1000.0, [3.0], "the brightest light one path may bring over a reflection; takes single bright dots away";
-        noise:   number "of 255", 0.0 to 20.0, [0.0], "noise nobody sees: parts of the picture calmer than this take no more samples; 0: all parts take all";
+        focus:   number "0 to 1", 0.0 to 1.0, [0.0], "sends samples to where the noise is, such as windows in water, and away from calm sky: 1 quicker and a cleaner picture, 0 all pixels alike";
         still:   number "0 or 1", 0.0 to 1.0, [0.0], "noise on resting things while the camera stands still: 1 keeps the grain still, 0 lets it change each frame";
         bake:    number "0 or 1", 0.0 to 1.0, [0.0], "what dull surfaces reflect: 1 calmer and faster on resting stones, 0 live bounce every frame";
     }

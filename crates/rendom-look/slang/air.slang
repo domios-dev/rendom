@@ -1,4 +1,5 @@
 // Fog between the start of each ray and its hit: takes light from the path and adds its own.
+#include "slots.slang"
 #include "fog.slang"
 #include "kept.slang"
 #if FILM_AIR
@@ -16,7 +17,9 @@ RWStructuredBuffer<Path> paths;
 RWStructuredBuffer<float3> light;
 RWStructuredBuffer<float4> veil;        // the fog before the first thing: its light, and the share it lets through
 
-static const uint STEPS = 10;
+// Patches are looked for in so many places on the way; in a mirror fewer are enough, and what comes from a matte face
+// is mixed from all sides, so there the even fog is enough. All samples together see many more places.
+static const uint STEPS = 6, STEPS_MIRROR = 4;
 static const float HALO_SIZES = 4.0;       // beyond so many sizes the glow is under a millionth
 
 // Light of the far lamps and of the sky that fog at p sends along `way`, for each unit of what it takes. `body`: the
@@ -58,6 +61,7 @@ float halo(Brief l, Fog f, float3 from, float3 way, float limit)
 void main(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= frame.size)) return;
+    uint2 pixel = pixel_of(id.xy);
     uint at = index_of(id.xy);
     bool known = frame.bounce == 0 && frame.memory == MEMORY_READ && veil[at].w >= 0.0 && is_kept(remembered(at));
     if (rays[at].farthest <= 0.0 && !known) return;
@@ -95,25 +99,26 @@ void main(uint3 id : SV_DispatchThreadID)
     float weight = 0.0;
     if (frame.place_beam != NONE)
     {
-        which = spot_of(spots, even_here(id.xy, PAIR_FATE).y, weight);
-        if (which != NONE) beam = beam_point(spots[which], ray.from, ray.way, thing >= 0.0 ? thing : f.far, even_here(id.xy, PAIR_BEAM).x);
+        which = spot_of(spots, even_here(pixel, PAIR_FATE).y, weight);
+        if (which != NONE) beam = beam_point(spots[which], ray.from, ray.way, thing >= 0.0 ? thing : f.far, even_here(pixel, PAIR_BEAM).x);
     }
     // the choice of the beam's point belongs to its shadow, which is kept; from here on the fog drifts
     running = running || frame.bounce == 0;
-    float jitter = even_here(id.xy, PAIR_CHOICE).y;
+    float jitter = even_here(pixel, PAIR_CHOICE).y;
     float3 sum = float3(0.0);
     float taken = 0.0, before = 0.0, even_before = 0.0, beam_left = 1.0;
-    bool stepped = high > low;
-    uint cells = stepped ? STEPS + 2 : 1;
+    uint steps = frame.bounce == 0 ? STEPS : STEPS_MIRROR;
+    bool stepped = high > low && (FILM_AIR || path.soft < 0.3);
+    uint cells = stepped ? steps + 2 : 1;
     for (uint i = 0; i < cells; i++)
     {
         // the first cell lies before the patches, the last one behind them
         float end = limit;
-        if (stepped && i <= STEPS) { float x = float(i) / float(STEPS); end = low + (high - low) * x * sqrt(x); }
+        if (stepped && i <= steps) { float x = float(i) / float(steps); end = low + (high - low) * x * sqrt(x); }
         if (end <= before) continue;
         float even = fog_even(f, ray.from.z, ray.way.z, end), depth = even - even_before, wide = end - before;
         float3 p = ray.from + ray.way * (before + jitter * wide);
-        if (stepped && i >= 1 && i <= STEPS)
+        if (stepped && i >= 1 && i <= steps)
         {
             depth = max(0.05 * depth, depth + fog_uneven(f, p, time_here()) * wide);
 #if FILM_AIR
