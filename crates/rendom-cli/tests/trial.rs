@@ -375,7 +375,7 @@ fn dry_run_and_status_tell_old_frames_after_a_new_time_and_a_new_scene_without_t
     std::fs::remove_file(film.path("out/f_00100.png")).unwrap();
     both([json!(["0f..100f", "101f..280f"]), json!([]), json!(["100f..101f", "280f..288f"])], "done");
 
-    // A changed scene still makes every frame anew.
+    // The stone stands in every frame, so its turn makes them all anew.
     film.ok("scene set stone.yaw 10 --by anna");
     both([json!([]), json!(["0f..280f"]), json!(["280f..288f"])], "out_of_date");
     let next = film.run(&split_cmd("job status --out out"))["next"][0].as_str().unwrap().to_owned();

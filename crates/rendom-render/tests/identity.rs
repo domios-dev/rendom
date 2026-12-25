@@ -461,6 +461,27 @@ mod identity {
         assert_eq!(lamp.len(), FRAMES as usize);
     }
 
+    /// At the very tick at which a camera sets off it stands where it stood, and only the noise tells that it goes. With a
+    /// closed shutter no other sample shows the way.
+    #[test]
+    fn a_camera_that_sets_off_is_another_frame() {
+        let mut film = film();
+        film.scene["looks"]["finish"]["values"] = json!({"still": 1});
+        film.scene["shots"][1]["shutter"] = json!(0);
+        let mut key = film.scene["shots"][1]["camera"][0].clone();
+        key["at"] = json!(1.9);
+        let keys = film.scene["shots"][1]["camera"].as_array_mut().unwrap();
+        keys.push(key);
+        let mut goes = film.clone();
+        goes.scene["shots"][1]["camera"][1]["pos"][0] = json!(2.5);
+        let found = outdated(&plain(&film.scene, &film.time), &plain(&goes.scene, &goes.time));
+        assert_eq!(found, [6, 7, 8, 9, 10, 11]);
+        let gpu = Device::new(DeviceOptions::default()).unwrap();
+        let [rests, goes] = [film, goes].map(|film| draw(&gpu, &film, &quality(3)).unwrap());
+        assert!(rests[6].0 != goes[6].0, "the noise is another one");
+        assert!((0..6).chain(12..18).all(|i| rests[i].0 == goes[i].0));
+    }
+
     #[test]
     fn words_and_order_change_nothing_and_the_way_of_calculating_everything() {
         let Film { scene, time, .. } = film();
