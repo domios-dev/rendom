@@ -31,7 +31,7 @@ rendom frame --scene scene.json --at 0f
 ## Five values
 
 - Root keys: `schema` (`"rendom.scene/1"`), `name`, `frame` (`[1080, 1920]`), `seed`, `objects`, `shots`, optional `groups`, `looks`, `tracks`, `film`, `parts`.
-- `build.kind` (default `"solid"`): `"solid"` box, `"pieces"` box table, `"points"` point table, `"plane"` flat face, `"field"` bounds for `film.distance`.
+- `build.kind` (default `"solid"`): `"solid"` box, `"pieces"` box table, `"points"` point table, `"plane"` flat face, `"field"` bounds for `film.distance`, `"letters"` words (`rendom guide letters`).
 - `seen` (default `"both"`): `"both"` everywhere, `"direct"` hidden from mirrors, `"mirror"` only in reflections.
 - `casts` (default `true`): `false` casts no shadow and emits no light — for snow, sparks, or dust.
 - `table`: `{"file": "tables/wall.json", "digest": "<sha256>"}` storing `maker` (`script`, `parameters`, `digest`) and `columns` (or binary `.rtab`).

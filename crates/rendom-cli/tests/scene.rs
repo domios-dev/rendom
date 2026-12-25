@@ -1268,3 +1268,34 @@ fn bounce_motion_dry_run_preserves_maker_auto_offscreen_unifies_table_make_and_d
     // Now `probe --at 2.5` succeeds because the shot was extended with the clock!
     f6.ok("probe --at 2.5");
 }
+
+/// Words become a thing of the scene whose size nobody has to calculate; what is refused leaves no file behind.
+#[test]
+fn words_become_a_thing_of_the_scene() {
+    let film = Film::boxes();
+    let layers = || {
+        let files = std::fs::read_dir(film.path("letters")).into_iter().flatten().flatten();
+        files.map(|file| file.file_name().into_string().unwrap()).collect::<Vec<_>>()
+    };
+    let missing = film.refused(r#"scene letters add title text="Oak ☃" height=0.5 on=floor --by anna"#, 6, "letters.missing_character");
+    assert!(missing["message"].as_str().unwrap().contains("SNOWMAN"), "{missing}");
+    film.refused("scene letters add title text=Oak height=0.5 font=none.ttf on=floor --by anna", 3, "letters.font_not_found");
+    film.refused("scene letters add cube text=Oak height=0.5 at=[9,9,9] --by anna", 4, "scene.duplicate_name");
+    film.refused("scene letters add title text=Oak height=0.5 size=[1,1,1] on=floor --by anna", 2, "cli.usage");
+    film.ok("scene letters add title text=Oak height=0.5 on=floor at=[4,0] --by anna --dry-run");
+    assert!(!film.path("letters").exists(), "{:?}", layers());
+
+    for (name, font, text) in [("plain_words", "plain", "Дуб"), ("title", "written", "Дуб\\nи снег")] {
+        let y = if name == "title" { 0 } else { 1 };
+        let line = format!(r#"scene letters add {name} text="{text}" height=0.5 depth=0 font={font} on=floor at=[4,{y}] --by anna"#);
+        film.ok(&line);
+    }
+    let scene: Value = serde_json::from_str(&film.read("scene.json")).unwrap();
+    let title = scene["objects"].as_array().unwrap().iter().find(|o| o["name"] == "title").unwrap();
+    let size: Vec<f64> = title["size"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+    assert!(size[0] > 0.5 && size[1] == 0.0 && size[2] > 1.0, "{size:?}");
+    assert_eq!(layers().len(), 2, "{:?}", layers());
+    // words move as a solid does
+    film.ok("scene motion add title arrival land=1.0 flight=0.6 from=[3,0,3] --by anna");
+    film.ok("scene motion show title");
+}

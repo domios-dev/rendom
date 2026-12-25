@@ -2,6 +2,7 @@
 
 mod change;
 mod hook;
+mod letters;
 pub(crate) mod motion;
 mod read;
 mod together;
@@ -184,6 +185,18 @@ const DUPLICATE: ErrorDoc = ErrorDoc {
     code: "scene.duplicate_name",
     failure: Failure::Conflict,
     when: "The name is taken.",
+};
+
+const MISSING_LETTER: ErrorDoc = ErrorDoc {
+    code: "letters.missing_character",
+    failure: Failure::Refused,
+    when: "The font does not hold a letter; the answer names each one and its place in the text.",
+};
+
+const NO_FONT: ErrorDoc = ErrorDoc {
+    code: "letters.font_not_found",
+    failure: Failure::NotFound,
+    when: "There is no such font: neither one we ship nor a file beside the scene.",
 };
 
 const IN_USE: ErrorDoc = ErrorDoc {
@@ -1396,6 +1409,60 @@ pub const COMMANDS: &[Command] = &[
         next: "Look at the scene: rendom scene show.",
         needs_gpu: false,
         run: Action::Json(|rest| run("undo", rest, together::undo)),
+    },
+    Command {
+        path: &["scene", "letters", "add"],
+        topic: "letters",
+        summary: "Add a line of words as a solid thing or a flat sign.",
+        usage: "rendom scene letters add NAME text=\"...\" height=METRES [KEY=VALUE...] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
+        args: &[
+            Arg {
+                name: "<name>",
+                value: "",
+                required: true,
+                unit: "a new name",
+                default: "none (required)",
+                about: "The object that is made of the words. It moves, is lit and is hidden like any other.",
+            },
+            Arg {
+                name: "<key=value...>",
+                value: "",
+                required: true,
+                unit: "text=\"AUTUMN\\nSKY\" height=0.6 depth=0.08 font=plain on=ground",
+                default: "depth 0.14 of the height, bevel 0.01 of it, font plain, class free",
+                about: "text and height (metres of a capital) are needed. depth in metres, 0 is a flat sign; bevel in metres; font is plain, written or a font file beside the scene; width in metres breaks lines; text_align is left, middle or right; weight, spacing and line_gap as in the crate. Every other key is one of `scene add`: at, on, front_of, yaw, look, seen.",
+            },
+            BY,
+            BASE_REV,
+            EXPECT_REV,
+            DRY_RUN,
+            SCENE,
+            TIME,
+        ],
+        example: Example {
+            command: "rendom scene letters add title text=AUTUMN height=0.8 depth=0.1 on=floor --by anna",
+            needs_gpu: false,
+            expect: "data.letters with the file of the layer, its words and the font; data.changed and data.rev.",
+        },
+        errors: &[
+            CLI,
+            NO_NAME,
+            NO_FILE,
+            MISSING_LETTER,
+            NO_FONT,
+            CONFLICT,
+            REV_CONFLICT,
+            HELD,
+            LOCKED,
+            UNKNOWN_NAME,
+            FLOATING,
+            OVERLAP,
+            DUPLICATE,
+            UNKNOWN_KEY,
+        ],
+        next: "Look at it: rendom frame. Its answer says when words are cut off or too weak.",
+        needs_gpu: false,
+        run: Action::Json(|rest| run_path(&["scene", "letters", "add"], rest, letters::add)),
     },
     Command {
         path: &["scene", "motion", "add"],
