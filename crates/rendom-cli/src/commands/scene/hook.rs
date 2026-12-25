@@ -31,6 +31,8 @@ pub struct Found {
     pub reached: Vec<Value>,
     /// Objects whose stones have to be made anew.
     pub old: Vec<Vec<String>>,
+    /// The scene JSON after the change, captured for `--sheet` before/after previews.
+    pub after: Option<Value>,
 }
 
 /// The check before each change is written.
@@ -102,6 +104,7 @@ impl SceneHook for Check<'_> {
             outcome.check = CheckSummary::from_failures(all.collect());
         }
         // The text is not written yet, so a line of it would lead nowhere.
+        found.after = Some(after.clone());
         let lists = [&mut found.known, &mut found.warnings];
         let errors = lists.into_iter().flatten().chain(&mut found.refused);
         errors.for_each(without_place);

@@ -261,7 +261,14 @@ fn show_one(
     {
         let uses = used_by(scene, key, name);
         next = uses.iter().take(1).map(|user| format!("rendom scene show {user}")).collect();
-        json!({"under": list, "written": short(&scene[list][name]), "used_by": uses})
+        let mut entry = json!({"under": list, "written": short(&scene[list][name]), "used_by": uses});
+        if list == "looks"
+            && let Some((kind, values)) = crate::commands::knobs::effective_look_values(scene, name)
+        {
+            entry["kind"] = json!(kind);
+            entry["values"] = values;
+        }
+        entry
     } else {
         let mut known: Vec<&str> = laid.unfolded.made.keys().map(String::as_str).collect();
         ["objects", "groups", "shots"].iter().for_each(|list| known.extend(names(scene, list)));

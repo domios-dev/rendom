@@ -41,7 +41,7 @@ rendom guide list materials --json
 {"ok": true, "command": "guide list", "data": {"kind": "materials", "items": [{"name": "material.slate"}]}}
 ```
 
-Run `rendom guide list materials` for one line per kind, or `rendom guide list materials slate` (or `plain`, `pane`, `key`, `moon`, `sky`, `fog`, `finish`) for its knobs with main knobs first.
+Run `rendom guide list materials` for one line per kind, `rendom guide list materials slate` (or `plain`, `pane`, `key`, `moon`, `sky`, `fog`, `finish`) for its knobs with main knobs first, or `rendom guide list presets` for ready-made looks and lights (`"preset": "wet_slate"` with overrides beside it or in `"values"`).
 
 ## Writing values, snow, moon, and dawn
 

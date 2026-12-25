@@ -81,7 +81,7 @@ pub fn operator() -> Operator {
         &[
             (
                 P::Time,
-                Knob::moment("land", "the moment the pieces with arrive 0 stop dead"),
+                Knob::moment("land", "the moment the last pieces stop dead in place"),
             ),
             (P::Span, flight(0.62)),
             (P::Number, power(2.2)),
