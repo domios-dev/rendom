@@ -18,12 +18,12 @@ rendom frame --at 0f
 ## Five values
 
 - `height`: metres of a capital letter. The command measures the words and writes `size` itself.
-- `depth`: metres, default `0.14` of the height; `0` is a flat sign: `on=ground front_of=wall lift=3 hangs="on the wall"`, and a look with `glow` lights it. `bevel` rounds the edges, in metres.
+- `depth`: metres, default `0.14` of the height; `0` is a flat sign, lit by a look with `glow`. `bevel` rounds the edges, in metres.
 - `font`: `plain`, `written` (both with Cyrillic), or a `.ttf` or `.otf` file beside the scene. A letter the font lacks is refused by name.
 - `text`: `\n` begins a new line, or `width=3` breaks lines at 3 metres; `text_align=left`.
 - `weight`, `spacing`, `line_gap`: thicker strokes (`-1` to `1`), wider gaps, distance of the lines in letter heights.
 
-Every other key is one of `scene add`: `on`, `front_of`, `at`, `yaw`, `look`, `seen`. Motion: `rendom guide motions`; words fly as one thing. The words lie in a file of the film, `letters/NAME.<digest>.rdl`; the font is not copied.
+Every other key is one of `scene add`: `on`, `at`, `yaw`, `look`, `seen`. A sign on a wall: `on=ground front_of=wall lift=3 hangs="on the wall"`. Motion: `rendom guide motions`; words fly as one thing. The words lie in a file of the film, `letters/NAME.<digest>.rdl`; the font is not copied.
 
 The answer of `rendom frame` has `data.letters` with `warnings`: `cut_off` at the edge of the picture, `near_edge` (within 5 % of it), `too_weak` against what is behind, `hidden`.
 
