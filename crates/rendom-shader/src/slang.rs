@@ -256,13 +256,23 @@ mod tests {
         std::fs::create_dir_all(dll.parent().unwrap()).unwrap();
         std::fs::copy("C:/Windows/System32/version.dll", &dll).unwrap();
         // the bridge knows one library at a time
-        let mut shared = SESSION.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = shared.take() {
-            unsafe { rendom_slang_close(s.0) };
-        }
+        let _alone = alone();
+        close_all();
         assert_eq!(open(&tools).err().unwrap().code, "tools.broken");
         assert!(!is_loaded(&dll), "the library stays loaded");
         std::fs::remove_dir_all(&tools).unwrap(); // Windows refuses this for a loaded library
+    }
+
+    /// These tests open and close what all share.
+    fn alone() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: Mutex<()> = Mutex::new(());
+        ONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn close_all() {
+        for session in std::mem::take(&mut *IDLE.lock().unwrap_or_else(|e| e.into_inner())) {
+            unsafe { rendom_slang_close(session.0) };
+        }
     }
 
     /// Hands out a file that is too large for any memory.
@@ -287,10 +297,8 @@ mod tests {
             load: &mut none,
             alive: vec![],
         };
-        let mut shared = SESSION.lock().unwrap_or_else(|e| e.into_inner());
-        if shared.is_none() {
-            *shared = Some(open(&tools_dir()).unwrap());
-        }
+        let _alone = alone();
+        let session = Taken::new().unwrap();
         let mut request = Request {
             name: c"shader".as_ptr(),
             path: c"C:/none/main.slang".as_ptr(),
@@ -307,7 +315,7 @@ mod tests {
             load: endless,
             emit,
         };
-        let g = shared.as_ref().unwrap().0;
+        let g = session.0.as_ref().unwrap().0;
         assert_eq!(unsafe { rendom_slang_compile(g, &request) }, 0);
         assert_eq!(user.out.failure, "read the source");
 
@@ -328,12 +336,11 @@ mod tests {
 
     #[test]
     fn a_closed_library_can_be_opened_again() {
-        let mut shared = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+        let _alone = alone();
         for _ in 0..3 {
-            if let Some(s) = shared.take() {
-                unsafe { rendom_slang_close(s.0) };
-            }
-            *shared = Some(open(&tools_dir()).unwrap());
+            close_all();
+            // two at once, as when two shaders compile beside each other
+            drop([Taken::new().unwrap(), Taken::new().unwrap()]);
         }
     }
 }
