@@ -19,3 +19,5 @@ rendom-render = { path = "../rendom-render" }
 rendom-scene = { path = "../rendom-scene" }
 serde_json = "1"
 tempfile = "3"
+rendom-check = { path = "../rendom-check" }
+rendom-output = { path = "../rendom-output" }
