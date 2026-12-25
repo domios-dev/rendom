@@ -35,7 +35,7 @@ pub(crate) fn knobs() -> Vec<Knob> {
         Knob::number("count", "", [1.0, 8_000_000.0], 400_000.0, "how many grains all strikes raise together"),
         Knob::number("spread", "m", [0.05, 100.0], 2.2, "how far a blow of 1000 N s drives the dust; eight times as hard twice as far"),
         Knob::number("weakest", "share", [0.0, 1.0], 0.05, "strikes weaker than this share of the hardest raise nothing, the others share the grains"),
-        Knob::number("haze", "", [0.0, 1.0], 0.6, "0 only single grains, 0.2 a thin veil, 1 a thick white cloud"),
+        Knob::number("haze", "", [0.0, 1.0], 0.6, "0 only single grains, 0.2 a thin veil, 1 a thick cloud"),
         Knob::number("grain", "m", [0.0005, 2.0], 0.03, "how wide the largest single grains are"),
         Knob::number("seed", "", [0.0, 16_777_216.0], 1.0, "another number is another chance").fine(),
     ]

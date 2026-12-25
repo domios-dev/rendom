@@ -475,10 +475,10 @@ pub const PRESETS: &[Preset] = &[
         name: "stone_dust",
         kind: "material.dust",
         category: "material",
-        about: "Pale grey dust of broken stone, a soft cloud in the light and dim in the shadow.",
+        about: "Grey dust of broken stone, near the tone of lit ground, dim in the shadow.",
         values: &[
             ("colour", T([0.86, 0.80, 0.72])),
-            ("bright", N(1.5)),
+            ("bright", N(0.85)),
             ("forward", N(0.35)),
             ("thin", N(1.0)),
         ],
