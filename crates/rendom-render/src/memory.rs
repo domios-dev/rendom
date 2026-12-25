@@ -23,6 +23,8 @@ use serde::Serialize;
 
 /// Room left on the card for the passes of two frames under way, in bytes. What is kept takes only what lies above.
 const ROOM_FOR_FRAMES: u64 = 3 << 30;
+/// Said when some samples, or all, found no place.
+const NO_ROOM: &str = "no more room on the card";
 /// From so many moving rows on their proof is shared among threads.
 const ROWS_OF_A_THREAD: usize = 2048;
 
@@ -35,7 +37,9 @@ pub struct Remembered {
     pub stored: u32,
     /// What all kept samples take on the card, in bytes.
     pub bytes: u64,
-    /// Why nothing was kept, or not everything.
+    /// What the system would still have let this process use when the frame began, in bytes.
+    pub room: u64,
+    /// Why not everything was read; empty when it was.
     pub why: &'static str,
 }
 
@@ -159,10 +163,12 @@ impl Keeper {
                         .enumerate()
                         .map(|(sample, state)| key(&film, sample, state, &pieces, bake))
                         .collect();
-                    ""
+                    "no frame before this one has kept the same light"
                 }
             }
         };
+        let (used, most) = self.gpu.memory_use();
+        plan.done.room = most.saturating_sub(used);
         Ok(plan)
     }
 
@@ -194,13 +200,16 @@ impl Keeper {
             self.slots[sample] = kept.flatten().map(|kept| Slot { kept, key: None });
         }
         let Some(slot) = &self.slots[sample] else {
-            plan.done.why = "no more room on the card";
+            plan.done.why = NO_ROOM;
             return Memory::Off;
         };
         plan.done.bytes += slot.kept.size();
         let kept = g.buffer(&slot.kept);
         if slot.key == Some(*key) {
             plan.done.read += 1;
+            if plan.done.stored == 0 && plan.done.why != NO_ROOM {
+                plan.done.why = "";
+            }
             return Memory::Read(kept);
         }
         plan.done.stored += 1;
