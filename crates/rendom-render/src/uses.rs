@@ -24,7 +24,7 @@ use rendom_core::time::sample_tick;
 use rendom_core::attribute::COPY_STATIC;
 use rendom_core::{Digest, Error, Name, Strikes, Tick};
 use rendom_look::styles::TRACK;
-use rendom_look::{dawn_track, wants_bake};
+use rendom_look::{aimed, dawn_track, wants_bake};
 use rendom_motion::uses::Uses;
 use rendom_scene::{Build, Film, FrameState, Look, Object, Scene, camera_rests, state_at};
 use std::collections::BTreeSet;
@@ -206,6 +206,9 @@ impl FrameInputs<'_> {
             ("seen", &seen),
             ("near", &[u8::from(near)]),
             ("held", &held.unwrap_or_default()),
+            // where the lights stand that name a thing: they follow its box and the first camera key of the shot, and
+            // their values count by themselves in `seen`
+            ("aimed", &json(&aimed(self.scene, &first)?)),
             ("films", if films { &parts.all.0 } else { &[] }),
             ("things", &things),
         ]))
@@ -252,11 +255,14 @@ fn parts<'a>(
     let mut always = Vec::new();
     for (name, look) in looks {
         // A look counts as a whole. A field that takes something from elsewhere in the scene, such as the place of an
-        // object, has to add that here: the word alone does not tell when the thing moves.
+        // object, has to add that too, as `one` does for lights that name a thing: the word alone does not tell when
+        // the thing moves.
         let Look {
             kind,
             surface,
             values: _,
+            lights: _, // the places these two give, in `one`
+            behind: _,
         } = look;
         let kind = kind.as_str();
         let made = made.contains(name);

@@ -356,6 +356,8 @@ fn range_probe_catches_mid_shot_out_of_frame_on_castle_draft() {
         Look {
             kind: Name::new("material.plain").unwrap(),
             surface: None,
+            lights: None,
+            behind: None,
             values: BTreeMap::new(),
         },
     );

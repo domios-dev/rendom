@@ -321,6 +321,8 @@ pub fn solve(layout: &LayoutScene, strikes: &Strikes) -> Result<SolvedLayout, Er
         looks.entry(look_name.clone()).or_insert_with(|| Look {
             kind: Name::new("material.plain").expect("valid literal name"),
             surface: None,
+            lights: None,
+            behind: None,
             values: BTreeMap::new(),
         });
         let c = centres[&o.name];

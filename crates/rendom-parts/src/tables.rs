@@ -643,6 +643,8 @@ impl Plan {
                 .or_insert_with(|| rendom_scene::Look {
                     kind: default.clone(),
                     surface: None,
+                    lights: None,
+                    behind: None,
                     values: BTreeMap::new(),
                 });
             let size = self.unfolded.metres[object.name.as_str()].map(|x| x as f32);

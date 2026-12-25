@@ -288,6 +288,12 @@ pub struct Look {
     /// pass of its own, so that a change in it compiles nothing else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface: Option<String>,
+    /// For a light: the object or group it lights. It finds its place on the camera's side by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lights: Option<Name>,
+    /// For a light or the moon: the object or group it stands behind, seen by the camera at the start of the shot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behind: Option<Name>,
     /// Values that differ from the default of the kind; all values of a look of the film.
     /// One number stands without brackets, `"roughness": 0.8`; brackets are read as well.
     #[serde(default, with = "numbers")]
