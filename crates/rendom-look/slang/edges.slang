@@ -2,10 +2,11 @@
 #ifndef RENDOM_EDGES
 #define RENDOM_EDGES
 #include "look.slang"
+#include "rest.slang"
 StructuredBuffer<uint2> shape_rows;     // for each row its first face and how many; none: a box
 StructuredBuffer<float4> shape_faces;   // in the box from -1 to 1; twice as long: cut from a larger piece
 
-uint2 shape_at(uint row) { return frame.shapes != 0 ? shape_rows[row] : uint2(0); }
+uint2 shape_at(uint row) { return frame.shapes != 0 ? shape_rows[storedRow(row)] : uint2(0); }
 
 // Face `i` in metres from the middle: a slanted one turns when its box is stretched.
 float4 shape_face(uint2 shape, uint i, float3 half_size)

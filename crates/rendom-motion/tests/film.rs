@@ -275,8 +275,13 @@ mod card {
                 "rest_place",
                 Column::Vec3((0..rows).map(|_| dice.vec3(-200.0, 200.0)).collect()),
             );
+        let table = table.with(
+            "air_place",
+            Column::Vec3(vec![[3.0, -8.0, 20.0]; rows as usize]),
+        );
         let graph = graph(
-            r#"[{"name": "drift", "operator": "noise", "set": {"amount": 3, "swirl": 12, "period": 4, "which": 2}}]"#,
+            r#"[{"name": "wind", "operator": "drift", "set": {"wind": [3, -1.5, -9], "air": [90, 60, 70], "edge": 5}},
+                {"name": "swirl", "operator": "noise", "inputs": ["wind"], "set": {"amount": 3, "swirl": 12, "period": 4, "which": 2}}]"#,
         );
         let object = common::object();
         let strikes = common::strikes();
@@ -307,8 +312,15 @@ mod card {
             let card: Vec<PointNow> = Runner::new(gpu).run(frame).unwrap().values(back).unwrap();
             let plain = points_at(&table, object, &graph, &strikes, tick).unwrap();
             for (card, plain) in card.iter().zip(&plain) {
-                assert_eq!(card.radius.to_bits(), plain.radius.to_bits());
-                let off = rendom_core::math::sub(card.place, plain.place);
+                // near a side of the box a thousandth of a millimetre of the place is one of the radius
+                assert!((card.radius - plain.radius).abs() < 0.1e-3);
+                let mut off = rendom_core::math::sub(card.place, plain.place);
+                // at the very side one of them may be back at the other side already; there both have no size
+                if plain.radius < 1e-3 {
+                    for (off, air) in off.iter_mut().zip([90.0, 60.0, 70.0]) {
+                        *off -= air * (*off / air).round();
+                    }
+                }
                 assert!(
                     off.iter().map(|x| x * x).sum::<f32>().sqrt() < 0.25e-3,
                     "{off:?}"

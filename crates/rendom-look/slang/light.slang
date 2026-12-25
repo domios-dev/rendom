@@ -13,7 +13,6 @@ StructuredBuffer<Spot> spots;
 StructuredBuffer<Ray> asked;
 StructuredBuffer<uint> free;
 StructuredBuffer<Pick> picks;
-StructuredBuffer<PieceRest> rest;
 StructuredBuffer<float3> baked;
 RWStructuredBuffer<Ray> rays;
 RWStructuredBuffer<Path> paths;
@@ -54,7 +53,7 @@ float3 drawn(Far l, Skin k, float3 view, float3 way, float3 light, inout float3 
 float3 edge_light(Far l, Hit h, Skin k, float3 view, float pixel)
 {
     if (l.edges <= 0.0 || l.strength <= 0.0 || h.row == NO_PIECE) return float3(0.0);
-    PieceRest r = rest[h.row];
+    PieceRest r = restOf(h.row);
     float3 p = r.anchor_place + rotate(r.anchor_turn, h.pattern_point), half_size = 0.5 * r.full_size, q = half_size - abs(p);
     uint face = q.x <= q.y && q.x <= q.z ? 0 : q.y <= q.z ? 1 : 2, a = (face + 1) % 3, b = (face + 2) % 3;
     uint2 shape = shape_at(h.row);
@@ -156,7 +155,7 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 sum = ((s.is_lamp & 1) != 0 ? path.shine : path.carry) * k.glow;
     if (ends_baked(h, path.soft))
     {
-        PieceRest r = rest[h.row];
+        PieceRest r = restOf(h.row);
         uint cell = cell_at(h.row, r.anchor_place + rotate(r.anchor_turn, h.pattern_point), r.full_size);
         float3 c = baked[cell];
         if (frame.dawn > 0.0) c = lerp(c, baked[cell + frame.baked], frame.dawn);
