@@ -26,6 +26,10 @@ StructuredBuffer<float2> moments;
 StructuredBuffer<Post> post;
 RWStructuredBuffer<float> noise;
 
+// Grain in the dark disturbs more than the same grain in a bright reflection; with this number no dark place has more
+// of it than with samples spread evenly.
+static const float DARK_COUNTS = 1.6;
+
 float shown(float bright) { return encode(tone_curve(float3(max(bright, 0.0)), post[0])).g; }
 
 [shader("compute")] [numthreads(8, 8, 1)]
@@ -33,7 +37,7 @@ void main(uint3 id : SV_DispatchThreadID)
 {
     uint2 tiles = plan.size / plan.tile;
     if (any(id.xy >= tiles)) return;
-    float all = 0.0, n = float(plan.first);
+    float all = 0.0, bright = 0.0, n = float(plan.first);
     for (uint y = 0; y < plan.tile.y; y++)
         for (uint x = 0; x < plan.tile.x; x++)
         {
@@ -43,8 +47,10 @@ void main(uint3 id : SV_DispatchThreadID)
             // on the screen: a step in the dark is seen much more than the same step in the light
             float seen = 0.5 * (shown(s.x + error) - shown(s.x - error));
             all += seen * seen;
+            bright += shown(s.x);
         }
-    noise[id.y * tiles.x + id.x] = sqrt(all / float(plan.tile.x * plan.tile.y) * n) * 255.0;
+    float pixels = float(plan.tile.x * plan.tile.y);
+    noise[id.y * tiles.x + id.x] = sqrt(all / pixels * n) * 255.0 * lerp(DARK_COUNTS, 1.0, smoothstep(0.08, 0.3, bright / pixels));
 }
 #endif
 

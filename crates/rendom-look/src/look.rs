@@ -1429,8 +1429,8 @@ impl<'a> Look<'a> {
     }
 
     /// Empty sums for a picture. The value `focus` of the finish sends the samples after the first ones to where the
-    /// noise is. Then a round is not one sample of each pixel, so two things keep all pixels alike: a memory of single
-    /// samples (`still`), and a last pass of the film, which counts the things in each pixel. `state` is that at the
+    /// noise is. Then a round is not one sample of each pixel, so two things keep all pixels alike: light that may be
+    /// kept for each sample ([`Look::repeats`]), and a last pass of the film, which counts the things in each pixel. `state` is that at the
     /// frame's own tick. `samples` says how good the picture is to be; a planned frame reaches that in fewer rounds,
     /// so ask [`Sums::rounds`] how many to draw.
     pub fn sums(
@@ -1442,8 +1442,8 @@ impl<'a> Look<'a> {
     ) -> Result<Sums, Error> {
         let sampling = self.finish_values(state)?.1;
         let mut sums = Sums::new(g, size, samples);
-        let rounds = (samples * 5).div_ceil(8);
-        let alike = sampling.still >= 0.5 || self.film.scene.film.picture.is_some();
+        let rounds = (samples * 11).div_ceil(16);
+        let alike = self.repeats(state) || self.film.scene.film.picture.is_some();
         if let Some(tile) = tile_of(size)
             && !alike
             && sampling.focus > 0.0
