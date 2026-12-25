@@ -828,3 +828,19 @@ With 128 samples `auto` is worse, so part of its error does not go away. Where i
 - **Bright edges:** up to 10 of 255 at 128 samples, some of them right at 32. That is scatter: `focus` gives these places few samples.
 
 Averaged over 8 pixels the five worst places of the picture with 128 samples are off by 2.1 of 255 at most. So: `auto` for films, `exact` for references.
+
+### Streaks of windows in rough water
+
+`calm_water` found only dots that stand alone. In rough water so many paths meet a window that none does, and the whole streak was grain, another one in each frame. Now each water pixel shares its light with those beside it, over a part of the blur the water has there anyway, 2 pixels (standard deviation) at most. Close to a thing, and in calm water, that is nothing.
+
+Error and change from frame to frame, rms of 255, final. References: `exact` with 1,024 samples, 512 for the large scene.
+
+| | error before | error now | frame to frame before | now |
+|---|---|---|---|---|
+| streak of a window in rough water | 4.64 | **1.97** | 6.57 | **2.42** |
+| all water of that frame | 2.27 | **1.04** | 3.40 | **1.68** |
+| large scene with many windows, water | 5.22 | **2.70** | - | - |
+| the same frame above the water | 2.24 | 2.23 | - | - |
+| tower before the moon, rippled water | 4.51 | **3.43** | - | - |
+
+Means of squares of 10x10 pixels change nearly as much as before (1.23 to 1.16 in the streak): the fine grain is gone, a faint slow boiling stays.
