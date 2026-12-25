@@ -101,6 +101,7 @@ impl Set {
                 of: &self.of,
                 list: &self.list,
                 letters: None,
+                form: None,
             },
         }
     }

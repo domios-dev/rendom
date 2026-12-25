@@ -648,7 +648,7 @@ fn check_internal(
     let any_moving_solid = objs.iter().any(|o| {
         matches!(
             &o.build,
-            Build::Solid { operators, .. } | Build::Letters { operators, .. } if !operators.nodes.is_empty()
+            Build::Solid { operators, .. } | Build::Letters { operators, .. } | Build::Field { operators, .. } if !operators.nodes.is_empty()
         )
     });
 

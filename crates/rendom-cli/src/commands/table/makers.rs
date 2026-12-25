@@ -440,7 +440,7 @@ pub(super) fn lay(
         .iter()
         .filter(|object| object.name.as_str() != name)
     {
-        if below(object) && matches!(object.build, Build::Field) {
+        if below(object) && object.is_film_field() {
             fields.push(object);
         }
         // a plane is as good as its box

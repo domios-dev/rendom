@@ -3,6 +3,7 @@
 use crate::bodies::Bodies;
 use crate::copies::{self, Copies};
 use crate::world::{CAMERA, Field, LIGHT, MIRROR, SHADOW, Seen, World, refused};
+use crate::forms::with_forms;
 use crate::{Plane, SLANG_FOLDER};
 use bytemuck::{Pod, Zeroable};
 use rendom_core::math::Vec3;
@@ -210,6 +211,8 @@ pub struct Now {
     bodies: Option<([BufferId; 4], f32, bool)>,
     /// `letters` and `letter_grid`, as in letters.slang.
     words: Option<[BufferId; 2]>,
+    /// `form_rest` and `form_values`, as in forms.slang.
+    forms: Option<[BufferId; 2]>,
     /// `copy_rest` and the other two, and the row of the first body.
     pub(crate) copies: Option<([BufferId; 3], u32)>,
     /// `copy_rest` with the lean of the tables; the first of `copies` is that of the moment.
@@ -389,7 +392,12 @@ impl Geometry {
         let copies = Copies::new(gpu, world)?;
         let bits = copies.as_ref().map_or(0, |c| c.bits);
         let words = bodies.as_ref().is_some_and(|bodies| bodies.words.is_some());
-        let sources = sources(world.field.as_ref(), bodies.is_some(), words, bits)?;
+        let mut sources = sources(world.field.as_ref(), bodies.is_some(), words, bits)?;
+        if bodies.as_ref().is_some_and(|bodies| bodies.forms.is_some()) {
+            for source in &mut sources[2..4] {
+                *source = with_forms(source.clone(), &world.forms)?;
+            }
+        }
         let kernels = FrameKernels::new(&sources, bits > 0, compile)?;
 
         let mut rest: Vec<PieceRest> = Vec::new();
@@ -526,6 +534,12 @@ impl Geometry {
         self.bodies.as_ref().map_or(0, |b| b.count)
     }
 
+    /// How many values the named shapes of all objects have together.
+    pub fn form_count(&self) -> usize {
+        let bodies = self.bodies.as_ref();
+        bodies.and_then(|b| b.forms.as_ref()).map_or(0, |f| f.values)
+    }
+
     /// Memory of the ray structures with their scratch room, in bytes.
     pub fn structure_bytes(&self) -> u64 {
         let accels = [&self.flying, &self.landed.accel, &self.unlit];
@@ -591,6 +605,8 @@ impl Geometry {
         let shape_of = bodies.map(|(buffers, ..)| buffers[0]);
         let words = self.bodies.as_ref().and_then(|b| b.words.as_ref());
         let words = words.map(|w| w.buffers.each_ref().map(|b| g.buffer(b)));
+        let forms = self.bodies.as_ref().and_then(|b| b.forms.as_ref());
+        let forms = forms.map(|f| f.buffers.each_ref().map(|b| g.buffer(b)));
         let copies = self.copies.as_ref();
         let copies = copies.map(|c| (c.buffers.each_ref().map(|b| g.buffer(b)), c.first_body));
         let stamp = g.buffer(&self.landed.stamp);
@@ -648,6 +664,7 @@ impl Geometry {
             relief: [0, 1].map(|i| g.buffer(&self.relief[i])),
             bodies,
             words,
+            forms,
             copies,
             copy_rest: copies.map(|(buffers, _)| buffers[0]),
             planes: g.buffer(&self.planes),
@@ -846,6 +863,14 @@ impl Now {
         Ok(())
     }
 
+    /// From now on the named shapes have these values: a number for each value of each object, in the order of the world,
+    /// as in [`Form::values`](crate::Form::values). Nothing is compiled. Without a named shape nobody reads them.
+    pub fn form_values(&mut self, values: BufferId) {
+        if let Some([_, own]) = &mut self.forms {
+            *own = values;
+        }
+    }
+
     /// From now on rays meet only what has landed, planes and the field, until this is taken back. For light that is
     /// calculated once and used while other things fly.
     pub fn only_landed(&mut self, on: bool) {
@@ -982,6 +1007,11 @@ impl Now {
         let mut pass = g.pass(name, kernel);
         if let Some((buffers, ..)) = self.bodies {
             for (name, buffer) in crate::bodies::NAMES.into_iter().zip(buffers) {
+                pass = pass.read(name, buffer);
+            }
+        }
+        if let Some(forms) = self.forms {
+            for (name, buffer) in crate::forms::NAMES.into_iter().zip(forms) {
                 pass = pass.read(name, buffer);
             }
         }

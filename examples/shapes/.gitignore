@@ -1,0 +1,5 @@
+# made by make_shapes.py
+*.json
+*.slang
+rendom/
+.*.history/

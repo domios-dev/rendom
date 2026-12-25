@@ -80,6 +80,10 @@ fn files(scene: &Scene) -> Vec<(String, &str)> {
     for (i, operator) in film.operators.iter().enumerate() {
         files.push((format!("/film/operators/{i}/file"), &operator.file));
     }
+    for (i, shape) in film.shapes.iter().enumerate() {
+        let file = shape.file.iter();
+        files.extend(file.map(|file| (format!("/film/shapes/{i}/file"), file.as_str())));
+    }
     for (name, look) in &scene.looks {
         let file = look.surface.iter();
         files.extend(file.map(|file| (format!("/looks/{name}/surface"), file.as_str())));
@@ -87,6 +91,41 @@ fn files(scene: &Scene) -> Vec<(String, &str)> {
         files.extend(picture.map(|p| (format!("/looks/{name}/picture"), p.source.as_str())));
     }
     files
+}
+
+/// What is wrong with the shape an object names, and at which key.
+fn shape_faults(object: &Object, shapes: &[rendom_kit::Shape]) -> Vec<(&'static str, Error)> {
+    let Build::Field {
+        shape,
+        set,
+        seed,
+        extra,
+        operators,
+    } = &object.build
+    else {
+        return Vec::new();
+    };
+    let Some(name) = shape else {
+        let bare = set.is_empty() && seed.is_none() && extra.columns.is_empty() && operators.nodes.is_empty();
+        let error = || {
+            refused(
+                "shape.none",
+                format!("\"{}\" gives values or a motion to a field without a shape", object.name),
+                "name its shape, \"shape\": \"rock\"; a part of the film's one field is moved in the film's own function",
+            )
+        };
+        return if bare { Vec::new() } else { vec![("set", error())] };
+    };
+    match shapes.iter().find(|shape| shape.name == *name) {
+        None => vec![("shape", unknown("shape", name, shapes.iter().map(|shape| &shape.name)))],
+        Some(shape) => match shape.values_of(set) {
+            Err(mut error) => {
+                error.message = format!("\"{}\": {}", object.name, error.message);
+                vec![("set", error)]
+            }
+            Ok(_) => Vec::new(),
+        },
+    }
 }
 
 /// Why this object cannot belong to a model.
@@ -135,7 +174,7 @@ fn no_model(scene: &Scene, model: &Name, object: &Object) -> Option<Error> {
             "is made of letters",
             "write the words as an object beside the copies",
         ),
-        Build::Plane | Build::Field => says(
+        Build::Plane | Build::Field { .. } => says(
             "model.build",
             "is a plane or a part of the field",
             "build it as a solid or of pieces",
@@ -327,6 +366,21 @@ pub(crate) fn check_located(
     let mut operators = engine_operators();
     operators.extend(scene.film.operators.iter().cloned());
 
+    let mut shapes = rendom_kit::shapes();
+    for (i, shape) in scene.film.shapes.iter().enumerate() {
+        let path = format!("/film/shapes/{i}");
+        let mut wrong = shape.check();
+        if shape.file.is_none() {
+            wrong.push(refused(
+                "shape.file",
+                format!("the shape \"{}\" of the film has no file", shape.name),
+                "write \"file\": \"shapes/bell.slang\" with its function",
+            ));
+        }
+        errors.extend(wrong.into_iter().map(|error| locate(error, &path, "/film")));
+        shapes.push(shape.clone());
+    }
+
     let mut ids = BTreeMap::new();
     for (obj_path, object) in &all {
         if let Some(other) = ids.insert(object.id(), &object.name)
@@ -378,7 +432,7 @@ pub(crate) fn check_located(
         }
         // One function answers for the whole field, and points are drawn without rays.
         let wrong = match object.build {
-            Build::Field => !object.seen.is_both(),
+            Build::Field { shape: None, .. } => !object.seen.is_both(),
             Build::Points { .. } => object.seen == Seen::Mirror,
             _ => false,
         };
@@ -396,7 +450,7 @@ pub(crate) fn check_located(
                 obj_path,
             ));
         }
-        if object.build == Build::Field && !object.casts {
+        if object.is_film_field() && !object.casts {
             errors.push(locate(
                 refused(
                     "scene.casts",
@@ -410,7 +464,7 @@ pub(crate) fn check_located(
                 obj_path,
             ));
         }
-        if object.build == Build::Field && scene.film.distance.is_none() {
+        if object.is_film_field() && scene.film.distance.is_none() {
             errors.push(locate(
                 refused(
                     "scene.no_field",
@@ -418,7 +472,7 @@ pub(crate) fn check_located(
                         "\"{}\" is a field, but the film has no distance function",
                         object.name
                     ),
-                    "name its file under \"film\": {\"distance\": \"field.slang\"}",
+                    "name a shape, \"build\": {\"kind\": \"field\", \"shape\": \"rock\"}, or the file of the film's own field under \"film\": {\"distance\": \"field.slang\"}",
                 ),
                 &format!("{obj_path}/build"),
                 obj_path,
@@ -431,6 +485,13 @@ pub(crate) fn check_located(
                 locate(err, path, obj_path)
             }
         };
+        for (key, error) in shape_faults(object, &shapes) {
+            errors.push(locate(
+                error,
+                &format!("{obj_path}/build/{key}"),
+                obj_path,
+            ));
+        }
         if let Build::Letters { layer, bevel, .. } = &object.build {
             if let Some(fault) = path_fault(&layer.file) {
                 errors.push(locate(
@@ -459,7 +520,13 @@ pub(crate) fn check_located(
         // and a copy of a large one would cost its memory again.
         let solid;
         let (table, graph, wrong) = match &object.build {
-            Build::Solid { operators, .. } | Build::Letters { operators, .. } => {
+            Build::Solid { operators, .. }
+            | Build::Letters { operators, .. }
+            | Build::Field {
+                shape: Some(_),
+                operators,
+                ..
+            } => {
                 solid = object.pieces().expect("a solid object has one piece").0;
                 (&solid, operators, solid.check_pieces())
             }
@@ -531,7 +598,7 @@ pub(crate) fn check_located(
                 (table, operators, table.check_copies(of.len()))
             }
             Build::Points { table, operators } => (table, operators, table.check_points()),
-            Build::Plane | Build::Field => continue,
+            Build::Plane | Build::Field { shape: None, .. } => continue,
         };
         let table_path = format!("{obj_path}/build/table");
         let ops_path = format!("{obj_path}/build/operators");
@@ -585,6 +652,28 @@ pub(crate) fn check_located(
                 &format!("{grp_path}/members"),
                 &grp_path,
             ));
+        }
+    }
+
+    // A value of a shape stays in its range all the way, for no way between two keys leaves them.
+    for (_, object) in &all {
+        let Build::Field {
+            shape: Some(shape), ..
+        } = &object.build
+        else {
+            continue;
+        };
+        let shape = shapes.iter().find(|known| known.name == *shape);
+        for knob in shape.iter().flat_map(|shape| &shape.values) {
+            let name = format!("{}.{}", object.name, knob.name);
+            let track = scene.tracks.iter().find(|(track, _)| track.as_str() == name);
+            for (k, key) in track.iter().flat_map(|(_, track)| track.keys.iter().enumerate()) {
+                if let Err(mut error) = knob.setting(Some(rendom_core::Setting::Number(key.value))) {
+                    error.message = format!("track \"{name}\", key {k}: {}", error.message);
+                    let path = format!("/tracks/{name}");
+                    errors.push(locate(error, &format!("{path}/{k}"), &path));
+                }
+            }
         }
     }
 
@@ -765,7 +854,8 @@ pub(crate) fn check_time(scene: &Scene, time: &FilmTime) -> Vec<Error> {
             | Build::Pieces { operators, .. }
             | Build::Copies { operators, .. }
             | Build::Points { operators, .. } => &operators.nodes,
-            Build::Plane | Build::Field => continue,
+            Build::Field { operators, .. } => &operators.nodes,
+            Build::Plane => continue,
         };
         for node in ops {
             let operator = operators.iter().find(|o| o.name == node.operator);

@@ -146,7 +146,7 @@ const EXPORT_CLIP_ERRORS: &[ErrorDoc] = &[
 pub const COMMANDS: &[Command] = &[Command {
     path: &["export", "clip"],
     topic: "rendering",
-    summary: "Encode rendered frames into a constant-frame-rate video clip and write verified clip.json beside it.",
+    summary: "Encode rendered frames into a video clip and write a checked clip.json beside it.",
     usage: "rendom export clip [--scene FILE] [--dir DIR] [--time FILE] [--out FILE] [--quality NAME] [--range A..B] [--codec h264|h265|prores] [--crf N] [--dry-run] [--json]",
     args: EXPORT_CLIP_ARGS,
     example: Example {

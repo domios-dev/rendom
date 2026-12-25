@@ -88,6 +88,7 @@ impl Heap {
                     of: &self.of,
                     list: &self.list,
                     letters: None,
+                    form: None,
                 },
             }],
             planes: floor.into_iter().collect(),

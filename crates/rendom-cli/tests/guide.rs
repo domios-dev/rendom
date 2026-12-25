@@ -307,6 +307,7 @@ fn overview_fits_one_screen_and_names_capabilities_steps_and_topics() {
             "lights",
             "sky",
             "fog",
+            "shapes",
             "letters",
             "dust",
             "puffs",
@@ -552,6 +553,16 @@ fn guide_lists_are_generated_directly_from_engine_crates() {
         let own = |(_, value): &(&str, rendom_core::Setting)| shown.stdout.contains(&value.to_string());
         assert!(style.own.iter().all(own), "{}", shown.stdout);
     }
+    // Shapes: every one with all its values.
+    for shape in rendom_kit::shapes() {
+        let shown = run_rendom(&["guide", "list", "shapes", shape.name.as_str()], None);
+        assert_eq!(shown.code, 0);
+        assert_plain_no_ansi(&shown);
+        assert!(shape.values.iter().all(|k| shown.stdout.contains(&format!("  {}: ", k.name))), "{}", shown.stdout);
+        assert!(run_rendom(&["guide", "list", "shapes"], None).stdout.contains(shape.name.as_str()));
+    }
+    let bad = run_rendom(&["guide", "list", "shapes", "rok"], None);
+    assert!(bad.code != 0 && bad.stdout.contains("rock"));
     let bad = run_rendom(&["guide", "list", "pictures", "wsh"], None);
     assert!(bad.code != 0 && bad.stdout.contains("wash"));
 

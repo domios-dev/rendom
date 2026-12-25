@@ -57,7 +57,7 @@ const DOCTOR_ERRORS: &[ErrorDoc] = &[
 pub const COMMANDS: &[Command] = &[Command {
     path: &["doctor"],
     topic: "errors",
-    summary: "Check graphics card, driver, ffmpeg/ffprobe, free disk space, shader cache, and other GPU users.",
+    summary: "Check graphics card, driver, ffmpeg, free disk space, shader cache and who else uses the card.",
     usage: "rendom doctor [--path DIR] [--min-free-gb GB] [--json]",
     args: DOCTOR_ARGS,
     example: Example {

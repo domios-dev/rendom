@@ -212,7 +212,8 @@ fn space_at(
         turn: object.turn(),
         size: object.body(),
     };
-    let (Build::Solid { .. } | Build::Letters { .. }) = object.build else {
+    let (Build::Solid { .. } | Build::Letters { .. } | Build::Field { shape: Some(_), .. }) = object.build
+    else {
         return Ok(Ok(own));
     };
     let (table, graph) = object.pieces().expect("a solid object has one piece");

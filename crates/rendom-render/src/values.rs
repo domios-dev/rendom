@@ -60,6 +60,9 @@ pub fn of_object(scene: &Scene, object: &Object) -> Vec<(Name, Kind)> {
         Build::Solid { extra, operators }
         | Build::Letters {
             extra, operators, ..
+        }
+        | Build::Field {
+            extra, operators, ..
         } => (extra, operators),
         Build::Pieces {
             table, operators, ..

@@ -7,7 +7,7 @@ use rendom_gpu::{Buffer, Device, Result};
 /// The buffers of letters.slang, in the order of [`Words::buffers`].
 pub(crate) const NAMES: [&str; 2] = ["letters", "letter_grid"];
 /// In `shape_of`: the rest of the number counts the words.
-pub(crate) const LETTERS: u32 = 1 << 31;
+pub(crate) const LETTERS: u32 = 2 << 30;
 
 /// The same fields as in letters.slang.
 #[repr(C)]
