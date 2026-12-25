@@ -46,6 +46,7 @@ mod world;
 
 pub use geometry::{
     Compile, Counts, EVERYWHERE, Geometry, HIT_BYTES, Moment, Now, PIECE_BYTES, RAY_BYTES,
+    with_field,
 };
 pub use layers::{Layers, Next, View, Wanted};
 pub use stone::stone_of;

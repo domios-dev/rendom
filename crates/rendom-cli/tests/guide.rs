@@ -300,6 +300,7 @@ fn overview_fits_one_screen_and_names_capabilities_steps_and_topics() {
             "together",
             "clock",
             "motions",
+            "simulate",
             "materials",
             "lights",
             "sky",
@@ -327,7 +328,7 @@ fn overview_fits_one_screen_and_names_capabilities_steps_and_topics() {
         assert_eq!(env["command"], "guide");
         assert_eq!(env["data"]["topic"], "overview");
         assert!(env["data"]["commands"].as_array().is_some_and(|a| !a.is_empty()));
-        assert_eq!(env["data"]["topics"].as_array().unwrap().len(), 23);
+        assert_eq!(env["data"]["topics"].as_array().unwrap().len(), 24);
     }
 }
 
@@ -3008,6 +3009,7 @@ fn topic_default_scopes(topic: &str) -> &'static [&'static str] {
         "finish" => &["finish"],
         "pictures" => &["wash", "plates", "pencil", "black_plate"],
         "tables" => &["wall", "round_wall", "scatter"],
+        "simulate" => &["simulate"],
         "motions" => &["arrival", "fall", "hang", "strike", "swap", "grow", "noise"],
         _ => &["scene", "cli"],
     }

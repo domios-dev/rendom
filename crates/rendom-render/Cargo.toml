@@ -18,6 +18,7 @@ rendom-look = { path = "../rendom-look" }
 rendom-motion = { path = "../rendom-motion", features = ["gpu"] }
 rendom-scene = { path = "../rendom-scene" }
 rendom-shader = { path = "../rendom-shader" }
+rendom-sim = { path = "../rendom-sim" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
@@ -25,4 +26,5 @@ serde_json = "1"
 rendom-core = { path = "../rendom-core" }
 
 [dev-dependencies]
+rendom-sim = { path = "../rendom-sim", features = ["solver"] }
 tempfile = "3"

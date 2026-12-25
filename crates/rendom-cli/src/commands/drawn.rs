@@ -22,6 +22,7 @@ pub fn identities(
     scene: &Scene,
     time: &FilmTime,
     shaders: &[(String, Digest)],
+    caches: &[Digest],
     quality: &Quality,
     frames: Range<u32>,
 ) -> Result<Vec<Digest>, Error> {
@@ -31,7 +32,7 @@ pub fn identities(
         time,
         shaders,
         quality,
-        caches: &[],
+        caches,
         engine: ENGINE,
         tracing: TRACING_ID,
     };
@@ -132,7 +133,12 @@ impl Drawn {
                 let names = names.iter().filter_map(Value::as_str).map(str::to_owned);
                 let folder = scene_file.parent().unwrap_or(Path::new("."));
                 let shaders = files_now(folder, names);
-                identities(scene, time, &shaders, quality, frames.clone())?
+                // Without a bake that belongs to the scene no frame of it is good.
+                match rendom_sim::open(scene, time, folder) {
+                    Ok(baked) => identities(scene, time, &shaders, baked.identities(), quality, frames.clone())?,
+                    Err(error) if error.code.starts_with("cache.") => Vec::new(),
+                    Err(error) => return Err(error),
+                }
             }
         };
         for (i, frame) in frames.enumerate() {
