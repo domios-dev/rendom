@@ -7,7 +7,7 @@ use crate::parts::{Asked, Film, Moment, Parts, Pieces, World, card_tick};
 use crate::points::{self, Drawing, Points};
 use crate::quality::Quality;
 use crate::shaders::Shaders;
-use crate::values::{Values, buffer_name};
+use crate::values::{COPY_ROWS, Values, buffer_name};
 use rendom_core::math::Vec3;
 use rendom_core::time::sample_tick;
 use rendom_core::{Digest, Error, Failure, PieceNow, Tick};
@@ -326,6 +326,7 @@ impl<'a> Renderer<'a> {
         let own: Vec<(String, BufferId)> = values
             .iter()
             .map(|value| (buffer_name(&value.name), value.buffer))
+            .chain(self.values.copy_rows(passes).map(|rows| (COPY_ROWS.to_owned(), rows)))
             .collect();
         let at = rendom_look::Moment {
             pieces: &own,

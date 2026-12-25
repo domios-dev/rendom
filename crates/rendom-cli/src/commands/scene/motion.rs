@@ -506,12 +506,12 @@ fn classify_object(scene: &Value, name: &str) -> Result<TargetKind, Error> {
         .unwrap_or("solid");
     match kind {
         "solid" => Ok(TargetKind::Solid(name.to_owned())),
-        "pieces" | "points" => Ok(TargetKind::TableObject(name.to_owned())),
+        "pieces" | "points" | "copies" => Ok(TargetKind::TableObject(name.to_owned())),
         other => Err(Error::new(
             Failure::Refused,
             "scene.invalid_value",
             format!("\"{name}\" has build kind \"{other}\", which cannot carry motion operators"),
-            "choose a solid box, group, part, repeat, or pieces/points object",
+            "choose a solid box, group, part, repeat, or pieces/points/copies object",
         )),
     }
 }
@@ -981,7 +981,7 @@ fn auto_place_offscreen_arrival(
         .pointer("/build/kind")
         .and_then(Value::as_str)
         .unwrap_or("solid");
-    if !matches!(kind, "pieces" | "points") {
+    if !matches!(kind, "pieces" | "points" | "copies") {
         return Ok(None);
     }
 

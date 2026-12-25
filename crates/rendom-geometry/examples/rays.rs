@@ -667,6 +667,7 @@ impl<'a> Player<'a> {
         let world = World {
             pieces: pieces
                 .map(|(rest, o)| Pieces {
+                    copies: None,
                     rest,
                     stone: o.stone,
                     seen: Seen::Both,

@@ -233,11 +233,22 @@ pub fn names(scene: &Scene, look: Option<&Look>) -> Result<String, Error> {
     if !own.is_empty() {
         text += "import hit;\n";
     }
+    // the value of a body in a copy is that of the copy
+    let row = match scene.copy_bits() {
+        0 => "hit.row".to_owned(),
+        // passes without such functions do not get the table either
+        _ if own.is_empty() => String::new(),
+        bits => {
+            let rows = crate::values::COPY_ROWS;
+            text += &format!("public StructuredBuffer<uint> {rows};\n");
+            format!("hit.row >> 31 != 0 ? {rows}[(hit.row & 0x7fffffffu) >> {bits}] : hit.row")
+        }
+    };
     for (short, (name, kind)) in own {
         let (kind, buffer) = (slang(kind), buffer_name(&name));
         text += &format!(
             "public StructuredBuffer<{kind}> {buffer};\npublic {kind} piece_{short}(Hit hit)\n\
-             {{ if (hit.row == NO_PIECE) return {kind}(0); return {buffer}[hit.row]; }}\n"
+             {{ if (hit.row == NO_PIECE) return {kind}(0); return {buffer}[{row}]; }}\n"
         );
     }
     for (word, value) in lines {

@@ -8,7 +8,7 @@ use rendom_core::math::{Turn, Vec3, dot, mix};
 use rendom_core::{
     Error, Failure, Name, PieceNow, PieceRest, Ray, Strikes, TICKS_PER_SECOND, Tick,
 };
-use rendom_gpu::{Format, ImageDesc, Kernel};
+use rendom_gpu::{Buffer, Format, ImageDesc, Kernel};
 use rendom_graph::{BufferId, Graph, Id, PassBuilder};
 use rendom_scene::{FrameState, Look as SceneLook, Object, Scene};
 use rendom_shader::ShaderSource;
@@ -607,6 +607,7 @@ pub struct Look<'a> {
     faces: crate::shapes::Faces,
     /// No shader of the film asks for the time.
     timeless: bool,
+    copies: Option<Buffer>,
 }
 
 /// May things throw shafts through the fog in this film? The scene says so, not the moment, so that all samples of a
@@ -748,7 +749,10 @@ impl<'a> Look<'a> {
             for (name, text) in &library {
                 source = source.with_file(name, text.as_str());
             }
-            source
+            match film.scene.copy_bits() {
+                0 => source,
+                bits => source.define("COPY_BITS", bits),
+            }
         };
         let theirs = |source: ShaderSource, name: &str, file: &str, look| {
             let path: PathBuf = film.folder.join(file);
@@ -786,6 +790,7 @@ impl<'a> Look<'a> {
             film.scene
                 .objects
                 .iter()
+                .chain(film.scene.model_objects())
                 .filter_map(|o| families.get(&o.look)),
         );
         used.sort();
@@ -902,7 +907,10 @@ impl<'a> Look<'a> {
         }
         // the file of a look that nothing is made of is not compiled, and so it is not in the identity of a frame
         let looks = film.scene.looks.iter();
-        let used = |name: &Name| film.scene.objects.iter().any(|o| o.look == *name);
+        let used = |name: &Name| {
+            let mut all = film.scene.objects.iter().chain(film.scene.model_objects());
+            all.any(|o| o.look == *name)
+        };
         let looks = looks.filter(|(name, _)| used(name)).map(|(_, look)| look);
         let mut theirs = looks
             .filter_map(|look| look.surface.as_ref())
@@ -921,6 +929,7 @@ impl<'a> Look<'a> {
             panes,
             faces,
             timeless,
+            copies: None,
         })
     }
 
@@ -955,6 +964,12 @@ impl<'a> Look<'a> {
         names
             .filter(|name| name.starts_with("piece_values_"))
             .collect()
+    }
+
+    /// A film with copies: what is known of each, the buffer `copy_rest` of `rest.slang` (`Geometry::copies`).
+    pub fn with_copies(mut self, copies: Option<Buffer>) -> Self {
+        self.copies = copies;
+        self
     }
 
     /// Takes over a changed scene. When `compile` keeps its kernels, other values cost next to nothing.
@@ -1102,16 +1117,21 @@ impl<'a> Look<'a> {
         toward(&mut sky.glow, sky.dawn_glow);
         toward(&mut sky.fill, sky.dawn_fill);
         toward(&mut set.fog.colour, set.fog.dawn_colour);
+        // a body in a copy that light does not notice runs with the time like any such thing
+        let small = |o: &Object| !o.casts && matches!(o.build, rendom_scene::Build::Copies { .. });
+        let unlit_copies = scene.objects.iter().any(small);
         let mut named: Vec<Named> = scene
             .objects
             .iter()
-            .filter_map(|o| {
+            .map(|o| (o, !o.casts && o.pieces().is_some()))
+            .chain(scene.model_objects().map(|o| (o, unlit_copies)))
+            .filter_map(|(o, unlit)| {
                 Some(Named {
                     object: o.id().0,
                     family: self.families.get(&o.look)?.number(),
                     slot: slots.get(&o.look).copied().unwrap_or(0),
                     snow: snow.get(&o.look).copied().unwrap_or(0.0),
-                    unlit: u32::from(!o.casts && o.pieces().is_some()),
+                    unlit: u32::from(unlit),
                 })
             })
             .collect();
@@ -1558,6 +1578,8 @@ impl<'a> Look<'a> {
             briefs,
             clusters,
         } = *w;
+        // without copies no kernel asks for it
+        let copies = self.copies.as_ref().map_or(rest, |copies| g.buffer(copies));
         let (size, places) = (frame.size, frame.places);
         let pixels = size[0] * size[1];
         let per_pixel =
@@ -1611,6 +1633,7 @@ impl<'a> Look<'a> {
                     .read("named", v.named)
                     .read("paths", paths)
                     .read("rest", rest)
+                    .read("copy_rest", copies)
                     .read("shape_rows", v.shape_rows)
                     .read("shape_faces", v.shape_faces)
                     .read("casts", v.casts)
@@ -1696,6 +1719,7 @@ impl<'a> Look<'a> {
                 .read("bake_first", bake_first)
                 .read("baked", baked)
                 .read("rest", rest)
+                .read("copy_rest", copies)
                 .read("shape_rows", v.shape_rows)
                 .read("shape_faces", v.shape_faces)
                 .read("hits", hits)

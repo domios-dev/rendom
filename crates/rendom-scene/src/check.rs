@@ -1,6 +1,6 @@
 //! Semantic and timeline validation for [`Scene`].
 
-use crate::scene::{Build, Group, SCHEMA, Scene, Seen};
+use crate::scene::{Build, Group, Object, SCHEMA, Scene, Seen};
 use rendom_core::math::{cross, dot, sub};
 use rendom_core::{Camera, Error, Failure, FilmTime, Name, Tick};
 use rendom_motion::Value;
@@ -87,10 +87,59 @@ fn files(scene: &Scene) -> Vec<(String, &str)> {
     files
 }
 
+/// Why this object cannot belong to a model.
+fn no_model(scene: &Scene, model: &Name, object: &Object) -> Option<Error> {
+    let says = |code: &str, what: &str, next: &str| {
+        let message = format!("\"{}\" of the model \"{model}\" {what}", object.name);
+        Some(refused(code, message, next))
+    };
+    let still = "remove its operators; a copy moves as a whole, by the operators of the copies";
+    let look = scene.looks.get(&object.look);
+    match &object.build {
+        Build::Solid { operators, .. } | Build::Pieces { operators, .. }
+            if !operators.nodes.is_empty() =>
+        {
+            says("model.moves", "has a motion of its own", still)
+        }
+        Build::Solid { .. } | Build::Pieces { .. }
+            if look.is_some_and(|look| look.kind.as_str() == "material.pane") =>
+        {
+            says(
+                "model.pane",
+                "is a pane, and each copy would be a lamp",
+                "take the panes out of the model and write them as pieces beside the copies",
+            )
+        }
+        Build::Solid { .. } | Build::Pieces { .. } if !object.seen.is_both() || !object.casts => {
+            says(
+                "model.seen",
+                "has \"seen\" or \"casts\" of its own",
+                "write them at the object that holds the copies; they count for whole copies",
+            )
+        }
+        Build::Solid { .. } | Build::Pieces { .. } => None,
+        Build::Copies { .. } => says(
+            "model.copies",
+            "holds copies itself",
+            "write the pieces of the inner model into this one",
+        ),
+        Build::Points { .. } => says(
+            "model.points",
+            "is made of points",
+            "write the points as an object beside the copies",
+        ),
+        Build::Plane | Build::Field => says(
+            "model.build",
+            "is a plane or a part of the field",
+            "build it as a solid or of pieces",
+        ),
+    }
+}
+
 pub(crate) fn check_located(
     scene: &Scene,
     located: Option<(&str, &BTreeMap<String, u32>)>,
-    table_sources: &BTreeMap<usize, String>,
+    table_sources: &BTreeMap<String, String>,
     folder: Option<&Path>,
 ) -> Vec<Error> {
     let locate = |err: Error, path: &str, fallback_path: &str| -> Error {
@@ -153,8 +202,35 @@ pub(crate) fn check_located(
         ));
     }
 
+    // Those of the models stand behind; they take names and numbers from the same store.
+    let objects = scene.objects.iter().enumerate();
+    let mut all: Vec<(String, &Object)> = objects
+        .map(|(i, object)| (format!("/objects/{i}"), object))
+        .collect();
+    for (name, objects) in &scene.models {
+        let place = format!("/models/{name}");
+        if objects.is_empty() {
+            errors.push(locate(
+                refused(
+                    "model.empty",
+                    format!("the model \"{name}\" holds nothing"),
+                    "give it at least one object, or remove it",
+                ),
+                &place,
+                "/models",
+            ));
+        }
+        for (i, object) in objects.iter().enumerate() {
+            let path = format!("{place}/{i}");
+            if let Some(error) = no_model(scene, name, object) {
+                errors.push(locate(error, &path, "/models"));
+            }
+            all.push((path, object));
+        }
+    }
+
     let mut names = BTreeSet::new();
-    for (i, object) in scene.objects.iter().enumerate() {
+    for (obj_path, object) in &all {
         if object.name.as_str().contains('.') {
             let suggested = object.name.as_str().replace('.', "_");
             errors.push(locate(
@@ -166,8 +242,8 @@ pub(crate) fn check_located(
                     ),
                     &format!("rename \"{}\" to \"{suggested}\"", object.name),
                 ),
-                &format!("/objects/{i}/name"),
-                &format!("/objects/{i}"),
+                &format!("{obj_path}/name"),
+                obj_path,
             ));
         }
         // The engine makes such names when it unfolds parts and repeats; a text holds none.
@@ -181,8 +257,8 @@ pub(crate) fn check_located(
                     ),
                     &format!("write \"{}\"", object.name.as_str().replace('/', "_")),
                 ),
-                &format!("/objects/{i}/name"),
-                &format!("/objects/{i}"),
+                &format!("{obj_path}/name"),
+                obj_path,
             ));
         }
         if !names.insert(&object.name) {
@@ -192,8 +268,8 @@ pub(crate) fn check_located(
                     format!("\"{}\" is used twice", object.name),
                     "give each object and group its own name",
                 ),
-                &format!("/objects/{i}/name"),
-                &format!("/objects/{i}"),
+                &format!("{obj_path}/name"),
+                obj_path,
             ));
         }
     }
@@ -245,8 +321,7 @@ pub(crate) fn check_located(
     operators.extend(scene.film.operators.iter().cloned());
 
     let mut ids = BTreeMap::new();
-    for (i, object) in scene.objects.iter().enumerate() {
-        let obj_path = format!("/objects/{i}");
+    for (obj_path, object) in &all {
         if let Some(other) = ids.insert(object.id(), &object.name)
             && *other != object.name
         {
@@ -257,14 +332,14 @@ pub(crate) fn check_located(
                     "rename one of them",
                 ),
                 &format!("{obj_path}/name"),
-                &obj_path,
+                obj_path,
             ));
         }
         if !scene.looks.contains_key(&object.look) {
             errors.push(locate(
                 unknown("look", &object.look, scene.looks.keys()),
                 &format!("{obj_path}/look"),
-                &obj_path,
+                obj_path,
             ));
         }
         if object.size.iter().any(|s| !s.is_finite() || *s <= 0.0) {
@@ -278,7 +353,7 @@ pub(crate) fn check_located(
                     "give each object positive full width, depth and height in metres",
                 ),
                 &format!("{obj_path}/size"),
-                &obj_path,
+                obj_path,
             ));
         }
         if object.at.iter().any(|x| !x.is_finite()) || !object.yaw.is_finite() {
@@ -289,7 +364,7 @@ pub(crate) fn check_located(
                     "write finite numbers for at and yaw",
                 ),
                 &format!("{obj_path}/at"),
-                &obj_path,
+                obj_path,
             ));
         }
         // One function answers for the whole field, and points are drawn without rays.
@@ -309,7 +384,7 @@ pub(crate) fn check_located(
                     "remove \"seen\", or build this object of pieces, as a solid or as a plane",
                 ),
                 &format!("{obj_path}/seen"),
-                &obj_path,
+                obj_path,
             ));
         }
         if object.build == Build::Field && !object.casts {
@@ -323,7 +398,7 @@ pub(crate) fn check_located(
                     "remove \"casts\", or build this object of pieces, as a solid or as a plane",
                 ),
                 &format!("{obj_path}/casts"),
-                &obj_path,
+                obj_path,
             ));
         }
         if object.build == Build::Field && scene.film.distance.is_none() {
@@ -337,14 +412,14 @@ pub(crate) fn check_located(
                     "name its file under \"film\": {\"distance\": \"field.slang\"}",
                 ),
                 &format!("{obj_path}/build"),
-                &obj_path,
+                obj_path,
             ));
         }
         let locate_table_err = |err: Error, path: &str| -> Error {
-            if let Some(rel) = table_sources.get(&i) {
+            if let Some(rel) = table_sources.get(obj_path) {
                 err.at(rel, 1)
             } else {
-                locate(err, path, &obj_path)
+                locate(err, path, obj_path)
             }
         };
         // Tables are looked at as they are written: `at` and `yaw` change nothing that is judged,
@@ -355,7 +430,11 @@ pub(crate) fn check_located(
                 solid = object.pieces().expect("a solid object has one piece").0;
                 (&solid, operators, solid.check_pieces())
             }
-            Build::Pieces { table, operators, shapes } => {
+            Build::Pieces {
+                table,
+                operators,
+                shapes,
+            } => {
                 let list = format!("{obj_path}/build/shapes");
                 for (n, shape) in shapes.iter().enumerate() {
                     if let Err(mut error) = shape.body() {
@@ -364,13 +443,15 @@ pub(crate) fn check_located(
                             name => format!("shape \"{name}\""),
                         };
                         error.message = format!("{name} of \"{}\": {}", object.name, error.message);
-                        errors.push(locate(error, &format!("{list}/{n}"), &obj_path));
+                        errors.push(locate(error, &format!("{list}/{n}"), obj_path));
                     }
                 }
                 for (n, shape) in shapes.iter().enumerate() {
                     let Some(whole) = shape.of else { continue };
                     let there = whole.shape == 0
-                        || shapes.get(whole.shape as usize - 1).is_some_and(|whole| whole.of.is_none());
+                        || shapes
+                            .get(whole.shape as usize - 1)
+                            .is_some_and(|whole| whole.of.is_none());
                     if !there {
                         let error = refused(
                             "shape.whole",
@@ -397,9 +478,24 @@ pub(crate) fn check_located(
                         ),
                         "add the shape to \"shapes\" of the build, or write 0 for a box; shapes count from 1",
                     );
-                    errors.push(locate(error, &list, &obj_path));
+                    errors.push(locate(error, &list, obj_path));
                 }
                 (table, operators, table.check_pieces())
+            }
+            Build::Copies {
+                of,
+                table,
+                operators,
+                sizes: _,
+            } => {
+                for name in of.iter().filter(|name| !scene.models.contains_key(name)) {
+                    errors.push(locate(
+                        unknown("model", name, scene.models.keys()),
+                        &format!("{obj_path}/build/of"),
+                        obj_path,
+                    ));
+                }
+                (table, operators, table.check_copies(of.len()))
             }
             Build::Points { table, operators } => (table, operators, table.check_points()),
             Build::Plane | Build::Field => continue,
@@ -410,10 +506,10 @@ pub(crate) fn check_located(
             errors.push(locate_table_err(err, &table_path));
         }
         for err in graph.check(&operators, table) {
-            if err.code == "operator.missing_attribute" && table_sources.contains_key(&i) {
+            if err.code == "operator.missing_attribute" && table_sources.contains_key(obj_path) {
                 errors.push(locate_table_err(err, &table_path));
             } else {
-                errors.push(locate(err, &ops_path, &obj_path));
+                errors.push(locate(err, &ops_path, obj_path));
             }
         }
     }
@@ -630,6 +726,7 @@ pub(crate) fn check_time(scene: &Scene, time: &FilmTime) -> Vec<Error> {
         let ops = match &object.build {
             Build::Solid { operators, .. }
             | Build::Pieces { operators, .. }
+            | Build::Copies { operators, .. }
             | Build::Points { operators, .. } => &operators.nodes,
             Build::Plane | Build::Field => continue,
         };

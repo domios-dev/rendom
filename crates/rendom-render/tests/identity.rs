@@ -157,23 +157,23 @@ mod identity {
             // a cell of a table; a column first, so that long ones are not asked more often
             0..=2 => {
                 let mut columns = Vec::new();
-                for (o, object) in scene["objects"].as_array().unwrap().iter().enumerate() {
+                let objects = scene["objects"].as_array().unwrap().iter().enumerate();
+                let objects = objects.map(|(o, object)| (format!("/objects/{o}"), object));
+                let models = scene["models"].as_object().into_iter().flatten();
+                let models = models.map(|(name, list)| (format!("/models/{name}/0"), &list[0]));
+                for (place, object) in objects.chain(models) {
                     for part in ["table", "extra"] {
                         let Some(table) = object["build"][part].as_object() else {
                             continue;
                         };
-                        columns.extend(
-                            table
-                                .keys()
-                                .map(|c| format!("/objects/{o}/build/{part}/{c}/")),
-                        );
+                        columns.extend(table.keys().map(|c| format!("{place}/build/{part}/{c}/")));
                     }
                 }
                 let column = dice.of(&columns).clone();
                 any(dice, scene, &|path| path.starts_with(&column))
             }
             3 => any(dice, scene, &|p| {
-                p.starts_with("/objects") && !p.contains("/build")
+                (p.starts_with("/objects") || p.starts_with("/models")) && !p.contains("/build")
             }),
             4 => any(dice, scene, &|p| p.contains("/operators")),
             5 => any(dice, scene, &|p| p.starts_with("/looks")),
@@ -283,6 +283,13 @@ mod identity {
 
     type Frames = Vec<(Vec<u8>, Digest)>;
 
+    /// With `SAY=1` the test says why a film is refused.
+    fn told<E: std::fmt::Debug>(error: E) {
+        if std::env::var_os("SAY").is_some() {
+            println!("{error:?}");
+        }
+    }
+
     /// Draws all frames. `None`: the film is refused.
     fn draw(gpu: &Device, film: &Film, folder: &Path, quality: &Quality) -> Option<Frames> {
         film.write(folder);
@@ -296,7 +303,7 @@ mod identity {
             time: &time,
             folder,
         };
-        let mut renderer = Renderer::new(gpu, show, quality).ok()?;
+        let mut renderer = Renderer::new(gpu, show, quality).map_err(told).ok()?;
         let shaders = renderer.shaders().to_vec();
         let identities = inputs(&scene, &time, &shaders, quality)
             .identities(0..FRAMES)
@@ -306,13 +313,13 @@ mod identity {
         let mut before = None;
         for frame in 0..=FRAMES {
             let next = match frame < FRAMES {
-                true => Some(renderer.start(frame).ok()?),
+                true => Some(renderer.start(frame).map_err(told).ok()?),
                 false => None,
             };
             let Some(started) = std::mem::replace(&mut before, next) else {
                 continue;
             };
-            let drawn = renderer.finish(started).ok()?;
+            let drawn = renderer.finish(started).map_err(told).ok()?;
             let mut bytes = Vec::new();
             for name in ["color", "ids", "depth"] {
                 bytes.extend(
@@ -332,6 +339,12 @@ mod identity {
     }
 
     const FRAMES: u32 = 18;
+
+    #[test]
+    fn a_film_with_shaders_of_its_own_and_copies_is_drawn() {
+        let film = with_shaders();
+        assert!(draw(&gpu(), &film, film.folder().path(), &quality(3)).is_some());
+    }
 
     /// Each change goes on from the one before it, so that all kinds of films come up. 200 of them take about a minute.
     /// `CHANGES` asks for another number, `SEED` for others.

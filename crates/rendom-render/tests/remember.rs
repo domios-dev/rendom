@@ -318,6 +318,82 @@ fn snow_falls_before_what_is_remembered() {
     assert!(bare[0].1.0 != unlit[2].1.0);
 }
 
+/// Copies of a model at rest, copies that still grow, and copies in the wind: the memory changes no bit, alone and
+/// together with the bake. The bake holds no light of copies, so they must not take that of somebody else.
+#[test]
+fn copies_are_remembered_and_leave_the_bake_alone() {
+    let (scene, time) = film();
+    let places: Vec<_> = (0..24)
+        .map(|n| {
+            [
+                0.32 * (n % 8) as f32 - 1.1,
+                0.5 * (n / 8) as f32 - 0.5,
+                -0.5,
+            ]
+        })
+        .collect();
+    let blades = json!({"id": {"u32": [1, 2, 3]}, "rest_place": {"vec3": [[0, 0, 0.3], [0.1, 0.05, 0.2], [-0.1, 0, 0.25]]},
+        "full_size": {"vec3": [[0.08, 0.05, 0.6], [0.08, 0.06, 0.4], [0.06, 0.06, 0.5]]}});
+    let table = json!({"id": {"u32": (1..=24).collect::<Vec<_>>()}, "rest_place": {"vec3": places},
+        "lean": {"vec3": vec![[0.2, 0.1, 0.0]; 24]}, "arrive": {"i32": vec![0; 24]}});
+    let ways = [
+        ("at rest", json!([]), Some(4)),
+        (
+            "grown",
+            json!([{"name": "up", "operator": "grow", "set": {"land": 1.25, "flight": 0.2}}]),
+            Some(4),
+        ),
+        (
+            "in the wind",
+            json!([{"name": "wind", "operator": "noise", "set": {"amount": 0.05}}]),
+            None,
+        ),
+    ];
+    for (way, operators, read) in ways {
+        let mut scene = scene.clone();
+        scene["models"] = json!({"tuft": [{"name": "blades", "class": "wall", "size": [0.3, 0.2, 0.6], "at": [0, 0, 0],
+            "look": "stone", "build": {"kind": "pieces", "table": blades}}]});
+        let weeds = json!({"name": "weeds", "class": "wall", "size": [3, 2, 1], "at": [0, -2, 0.5], "look": "stone",
+            "build": {"kind": "copies", "of": ["tuft"], "table": table, "operators": operators}});
+        scene["objects"].as_array_mut().unwrap().push(weeds);
+        let list = [26, 31, 32, 33];
+        let mut light = Vec::new();
+        for bake in [0, 1] {
+            scene["looks"]["finish"]["values"] = json!({"still": 1, "bake": bake});
+            let plain = draw(&scene, &time, 0, &list);
+            let with = draw(&scene, &time, u32::MAX, &list);
+            for (with, plain) in with.iter().zip(&plain) {
+                assert!(with.1 == plain.1, "frame {}, {way}, bake {bake}", with.0);
+            }
+            if bake == 0 {
+                assert_eq!(with[3].2, read.unwrap_or(0), "{way}");
+            }
+            light.push(plain[3].1.0.clone());
+        }
+        // the bake is another way to the same light
+        let sum = |all: &[f32]| all.iter().sum::<f32>();
+        let light: Vec<Vec<f32>> = light
+            .iter()
+            .map(|all| all.iter().map(|x| f32::from_bits(*x)).collect())
+            .collect();
+        let apart: Vec<f32> = light[0]
+            .iter()
+            .zip(&light[1])
+            .map(|(a, b)| (a - b).abs())
+            .collect();
+        let share = sum(&apart) / sum(&light[0]);
+        println!("{way}: bake and rays are {share} apart");
+        assert!(share < 0.05, "{way}: {share}");
+        let bare = {
+            scene["objects"].as_array_mut().unwrap().pop();
+            draw(&scene, &time, 0, &[33])
+        };
+        let bare: Vec<f32> = bare[0].1.0.iter().map(|x| f32::from_bits(*x)).collect();
+        let there = bare.iter().zip(&light[1]).filter(|(a, b)| a != b).count();
+        assert!(there > 1000, "{way}: the copies are not in the picture");
+    }
+}
+
 /// `still` 0: nothing is kept, and the noise on resting stones changes with the frame. Without water, fog and film
 /// grain nothing else can change, so with `still` 1 the light of two frames is the same.
 #[test]

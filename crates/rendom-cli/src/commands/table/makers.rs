@@ -459,7 +459,8 @@ pub(super) fn lay(
             _ => None,
         };
         let Some(pieces) = pieces else { continue };
-        if below(object) {
+        // the box round a copy is no surface
+        if below(object) && !matches!(object.build, Build::Copies { .. }) {
             let (of, list) = object.shapes();
             let first = shapes.len() as u32;
             shapes_of.extend((0..pieces.len()).map(|row| {
