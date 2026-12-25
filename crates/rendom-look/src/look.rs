@@ -5,7 +5,7 @@ use crate::clusters::{Cluster, clusters};
 use crate::kinds::{self, Block, LookStage, Own};
 use crate::screen::{Pictures, Screen, screens};
 use bytemuck::{NoUninit, Pod, Zeroable};
-use rendom_core::math::{Turn, Vec3, dot, mix};
+use rendom_core::math::{Turn, Vec3, add, dot, mix, rotate};
 use rendom_core::{
     Error, Failure, Name, PieceNow, PieceRest, Ray, Strikes, TICKS_PER_SECOND, Tick,
 };
@@ -374,6 +374,8 @@ struct Met {
 }
 
 const NONE: u32 = u32::MAX;
+/// A lamp is a cell of this screen: the same bit in slang/lamps.slang.
+const OF_SCREEN: u32 = 1 << 31;
 /// Patterns fade where they are finer than a pixel of a picture with so many rows, also when a smaller one is drawn.
 /// Otherwise a preview shows other ripples and other splits than the final, and no number of samples repairs that.
 pub const DETAIL_ROWS: u32 = 1920;
@@ -835,9 +837,12 @@ impl<'a> Look<'a> {
                 None => Ok(s),
             }
         };
+        let screens = screens(film.scene)?;
+        let shines = u32::from(screens.iter().any(|screen| !screen.cells.is_empty()));
         let films = &film.scene.film;
         let air = with("air", "film_air.slang", "FILM_AIR", &films.air)?
-            .define("SHAFTS", u32::from(has_shafts(film.scene)));
+            .define("SHAFTS", u32::from(has_shafts(film.scene)))
+            .define("SCREENS", shines);
         let light =
             with("light", "film_light.slang", "FILM_LIGHT", &films.light)?.define("SHAPES", shapes);
         let mut add = |s: ShaderSource| compile(&s);
@@ -858,7 +863,7 @@ impl<'a> Look<'a> {
         ];
         let ours = OurKernels {
             camera: add(source("camera"))?,
-            lamps: add(source("lamps").define("CLUSTERS", 0))?,
+            lamps: add(source("lamps").define("CLUSTERS", 0).define("SCREENS", shines))?,
             clusters: add(source("lamps").define("CLUSTERS", 1))?,
             ask: add(source("ask"))?,
             air: add(air)?,
@@ -945,7 +950,7 @@ impl<'a> Look<'a> {
             families,
             film_looks,
             panes,
-            screens: screens(film.scene)?,
+            screens,
             faces,
             timeless,
             copies: None,
@@ -1121,6 +1126,43 @@ impl<'a> Look<'a> {
                 });
             }
             lights += panes.rest.len() as u32;
+        }
+        for (number, screen) in self.screens.iter().enumerate() {
+            let block = &blocks[&screen.look];
+            let own = &block.own.screen;
+            let dark = !m.pictures.shown.iter().any(|(look, _)| *look == screen.look);
+            if dark || own.cast <= 0.0 || own.bright <= 0.0 || screen.cells.is_empty() {
+                continue;
+            }
+            let now = match scene.object(screen.object.as_str()) {
+                Some(object) if screen.moves => object.pieces_at(self.film.strikes, Tick(m.tick.into()))?,
+                _ => None,
+            };
+            for cell in &screen.cells {
+                let rest = &screen.rest[cell.row];
+                let row = cell.row as u32;
+                let now = now.as_ref().map_or_else(|| rest.resting(row), |now| now[cell.row]);
+                if now.size.contains(&0.0) {
+                    continue;
+                }
+                // a piece that grows shows more and more of its picture; its lamps grow with it
+                let grown: Vec3 = std::array::from_fn(|i| now.size[i] / rest.full_size[i]);
+                let own = std::array::from_fn(|i| cell.own[i] * grown[i]);
+                let share = cell.share * dot(rest.colour, [0.2126, 0.7152, 0.0722]);
+                places.push(LampAt {
+                    place: add(rest.middle(&now), rotate(now.turn, own)),
+                    seed: 0,
+                    turn: crate::screen::product(now.turn, cell.turn),
+                    size: [cell.size[0], 0.0, cell.size[1]],
+                    pane: OF_SCREEN | number as u32,
+                    colour: [cell.at[0], cell.at[1], 0.0],
+                    index: lights,
+                    radius: 0.0,
+                    cast: share * grown[0].min(1.0) * grown[2].min(1.0),
+                    unused: [0.0; 2],
+                });
+                lights += 1;
+            }
         }
         let clusters = clusters(&mut places, |l| {
             let corner = l.size.iter().map(|s| s * s).sum::<f32>().sqrt();
@@ -1524,6 +1566,8 @@ impl<'a> Look<'a> {
                 .constants("frame", frame)
                 .read("places", at)
                 .read("panes", v.slots[&3])
+                .read("screens", v.screens)
+                .read("texels", v.texels)
                 .write("lamps", lamps)
                 .write("briefs", briefs)
                 .threads([frame.lamps, 1]);

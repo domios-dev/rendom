@@ -1,6 +1,6 @@
 # Screens: Pictures and Videos in the Scene
 
-Put a picture, numbered frames or a video on the front of a thing. It shines from there, runs with the film, and breaks with its thing.
+Put a picture, numbered frames or a video on the front of a thing. It shines from there, lights what is around it, runs with the film, and breaks with its thing.
 
 ## Example
 
@@ -22,9 +22,9 @@ rendom frame --at 1.0 --out out/screens.png
 - `fit=fill` (default) cuts off what does not fit, `fit=whole` leaves dark bars; the answer says how many percent.
 - `looks.wide_screen.values.bright` (default `1`): colours as in the source; `0` off, `3` burns out. A track dims it.
 - `looks.wide_screen.values.gloss` (default `0.15`): `0` dull, `1` window glass that mirrors the room.
-- `speed=1`, `end=hold`: `0.5` half as fast; `loop` begins again, `black` switches off. Before `start` it is black glass.
+- `looks.wide_screen.values.cast` (default `1`): its light on people, walls and fog, in the colours of the picture; `10` lets a dark film light a room, `0` none.
 
-The picture lies on the front of the thing, its side towards `-y`; turn it with `yaw`. A video of 24 frames in a film of 24 shows each frame once. The files are copied into `pictures/` beside the scene. Changing one PNG there makes only the frames anew that show it. The finish would pale bright colours, so in a film with a screen `fade_colour` is `0` and `saturation` `1` unless the finish says them: colours then come out as in the source up to `215` of `255`, white as `239`. `exposure`, `bloom` and fog still change them.
+The picture lies on the front of the thing, its side towards `-y`; turn it with `yaw`. `speed=0.5` runs half as fast, `end=loop` begins again, `end=black` switches off; before `start` it is black glass. A video of 24 frames in a film of 24 shows each frame once. The files are copied into `pictures/` beside the scene. Changing one PNG there makes only the frames anew that show it. The finish would pale bright colours, so in a film with a screen `fade_colour` is `0` and `saturation` `1` unless the finish says them: colours then come out as in the source up to `215` of `255`, white as `239`. `exposure`, `bloom` and fog still change them.
 
 ## Picture
 
