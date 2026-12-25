@@ -10,16 +10,17 @@ use rendom_gpu::{Device, DeviceOptions};
 use rendom_render::{Film, Quality, Renderer};
 use rendom_scene::Scene;
 use serde_json::{Value, json};
+use std::path::Path;
 
 /// The shaders that this start had to compile.
-fn compiled(gpu: &Device, film: &Small) -> Vec<String> {
-    let folder = film.folder();
+fn compiled(gpu: &Device, film: &Small, folder: &Path) -> Vec<String> {
+    film.write(folder);
     let scene = Scene::read("scene.json", &film.scene.to_string()).unwrap();
     let time = FilmTime::read("time.json", &film.time.to_string()).unwrap();
     let show = Film {
         scene: &scene,
         time: &time,
-        folder: folder.path(),
+        folder,
     };
     let quality = Quality::named(Quality::DEFAULT).unwrap();
     let renderer = Renderer::new(gpu, show, &quality).unwrap();
@@ -30,6 +31,7 @@ fn compiled(gpu: &Device, film: &Small) -> Vec<String> {
 #[test]
 fn a_changed_film_compiles_nothing_except_its_own_shaders() {
     let gpu = Device::new(DeviceOptions::default()).unwrap();
+    let folder = tempfile::tempdir().unwrap();
     let mut film = film::with_shaders();
     // The cache on this machine knows the film from the last run. A remark makes its files new ones, so what a change
     // below would compile cannot be there already.
@@ -39,9 +41,9 @@ fn a_changed_film_compiles_nothing_except_its_own_shaders() {
             *text += &format!("// {run}\n");
         }
     }
-    let first = compiled(&gpu, &film);
+    let first = compiled(&gpu, &film, folder.path());
     assert!(!first.is_empty(), "the remark has not reached the shaders");
-    assert_eq!(compiled(&gpu, &film), [""; 0], "the same film again");
+    assert_eq!(compiled(&gpu, &film, folder.path()), [""; 0], "the same film again");
 
     let new = |name: &str, build: Value| {
         json!({"name": name, "class": "free", "size": [0.3, 0.3, 0.3], "size_reason": "t", "at": [2, 1, 1], "look": "checks", "build": build})
@@ -80,7 +82,7 @@ fn a_changed_film_compiles_nothing_except_its_own_shaders() {
         let mut other = film.clone();
         change(&mut other.scene);
         assert!(other != film, "{what} changes nothing");
-        let anew = compiled(&gpu, &other);
+        let anew = compiled(&gpu, &other, folder.path());
         if !anew.is_empty() {
             wrong.push(format!("{what}: {}", anew.join(", ")));
         }
@@ -89,6 +91,6 @@ fn a_changed_film_compiles_nothing_except_its_own_shaders() {
 
     // the count sees a compile when there is one
     *film.files.get_mut("checks.slang").unwrap() += "// another\n";
-    let own = compiled(&gpu, &film);
+    let own = compiled(&gpu, &film, folder.path());
     assert!(!own.is_empty() && own.len() < first.len(), "{own:?}");
 }
