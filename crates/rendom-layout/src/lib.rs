@@ -15,7 +15,7 @@ pub mod spec;
 
 pub use camera::{
     CameraSolveReport, MAX_WISH_ERROR, ScreenBox, WishResult, horizon_y_camera,
-    project_boxes_camera, solve_camera_intent, solve_screen_x,
+    largest_height, project_boxes_camera, solve_camera_intent, solve_screen_x,
 };
 pub use diff::{MovedObject, SceneDiff, diff_layouts};
 pub use find::{FindQuery, FindResult, NearFilter, find_in_layout, find_in_scene};

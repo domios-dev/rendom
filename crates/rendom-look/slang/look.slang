@@ -37,19 +37,78 @@ struct LookFrame
     uint place_spot;
     uint place_beam;
     float strongest;                      // what the brightest lamp shows on a white matte face
+    uint kept_frame;                     // frame and time for all that may be kept: the same in every frame while
+    float kept_time;                      // the camera stands still, otherwise those of this frame
+    int kept_tick;
+    uint memory;                          // MEMORY_OFF, MEMORY_STORE or MEMORY_READ
+    uint clusters;                        // of lamps
+    uint baked;                           // how many cells a bake has, see bake.slang; 0: there is none
+    float dawn;                           // how far the light has gone from the first bake to the second
+    uint keeps_water;                     // 0: a light of the film may shine where no lamp does
+    uint splits;                          // 1: the fog before the first thing stays apart until the pass `join`
+    uint unlit;                           // 1: there are things that light does not notice
+    uint covers;                          // 1: the buffer `bare` tells where such a thing stands before what is kept
+    uint tile_x;                          // tiles of the plan of samples, see slots.slang; 0: each place is its own pixel
+    uint tile_y;
+    uint softens;                         // 1: the light that soften.slang may smooth is also summed by itself
+    uint calms;                           // 1: the same for the light that calm.slang may spread
+    uint place_shaft;                     // shadow ray from a point in the fog to a light far away
+    uint shapes;                          // 1: some pieces are no boxes, see edges.slang
+    uint shafts;                          // 1: what is missing in the fog is summed by itself, see shade.slang
 };
 ConstantBuffer<LookFrame> frame;
 
+// ---------------------------------------------------------------- what is kept from frame to frame
+// A path is DRY as long as it has met nothing that runs with the time, such as water. Its light, without the fog before
+// the first thing, is a function of what stands in the key of the memory (rendom-render/src/memory.rs) and of nothing
+// else: it takes `kept_frame` and `kept_time`. A path that is not dry takes the frame's own. The fog before the first
+// thing is never kept.
+static const uint MEMORY_OFF = 0, MEMORY_STORE = 1, MEMORY_READ = 2;
+
+// One sample of one pixel. A dry path keeps its light. Water keeps what of it stands still: where the ray meets it, and
+// which lamps reach it; its ripples, and all that is seen in them, are asked anew.
+struct Remembered
+{
+    uint far;         // bits of a float: way to the first thing, SKY where there is none; its sign: the beam's point lies in shadow
+    uint3 light;      // dry: bits of the light that comes from there, before the fog; water: IS_WATER, object, lamps
+};
+static const uint NOT_KEPT = 0xffffffffu;  // in `far`: nothing is known of this sample
+static const uint IS_WATER = 0xffffffffu;  // no light has these bits
+static const uint LIT_KEY = 1, LIT_RIM = 2, LIT_SPOT = 4, LIT_LAMP = 8, LIT_SHAFT = 16;
+static const float SKY = 1e30;
+bool is_kept(Remembered r) { return r.far != NOT_KEPT; }
+// Does the fog's point see its light? Light that is kept has the answer in the last bit of its red.
+bool shaft_free(Remembered r) { return r.light.x == IS_WATER ? (r.light.z & LIT_SHAFT) != 0 : (r.light.x & 1) != 0; }
+bool is_water(Remembered r) { return is_kept(r) && r.light.x == IS_WATER; }
+bool is_dry(Remembered r) { return is_kept(r) && r.light.x != IS_WATER; }
+// Water that can be kept: a level plane, not a piece.
+bool is_level(Hit h) { return h.distance > 0.0 && h.row == NO_PIECE && all(h.normal == float3(0, 0, 1)); }
+
+// Does this path run with the time? Set it before the first random number.
+static bool running = false;
+uint noise_frame() { return running ? frame.moment.frame : frame.kept_frame; }
+float time_here() { return running ? frame.time : frame.kept_time; }
+FilmMoment moment_here()
+{
+    FilmMoment m = frame.moment;
+    if (!running) { m.tick = frame.kept_tick; m.frame = frame.kept_frame; }
+    return m;
+}
+
 // Which look an object has. Sorted by object.
-struct Named { uint object; uint family; uint slot; float snow; };
+struct Named { uint object; uint family; uint slot; float snow; uint unlit; };
 static const uint PLAIN = 0, STONE = 1, WATER = 2, PANE = 3, METAL = 4;       // from 5 on: looks of the film
 
 // A surface between the passes.
 struct Shown
 {
     Surface surface;
-    uint is_lamp;     // its glow is also one of the lamps
+    uint is_lamp;     // bit 0: its glow is also one of the lamps; bit 1: it runs with the time
 };
+static const uint RUNS = 2, DIM_AT = 8;    // from this bit on, 8 bits: how much less it mirrors than it should
+// Smoother than this a surface is a mirror, and shows what light does not notice. Its light is not kept where there is
+// such a thing, because the memory knows nothing of it.
+static const float A_MIRROR = 0.15;
 
 // What a light path has gone through so far.
 struct Path
@@ -57,8 +116,10 @@ struct Path
     float3 carry;     // share of the light that still arrives at the eye
     float last;       // how often the last direction was chosen; 0 for the camera
     float3 shine;     // the same share for glowing panes, whose light on dull faces is already counted
-    float soft;       // roughest surface on the way
+    float soft;       // roughest surface on the way; its sign: the path runs with the time
 };
+bool runs(float soft) { return (asuint(soft) >> 31) != 0; }
+float running_soft(float soft) { return asfloat(asuint(soft) | 0x80000000u); }
 
 // A small light: a pane or a ball.
 struct Lamp
@@ -67,6 +128,20 @@ struct Lamp
     float3 across;    float radius;       // half the pane along its two sides; 0 for a ball
     float3 along;     float thick;        // half the thickness
     float3 power;     float area;         // colour * brightness * area
+};
+
+// What every point asks of every lamp, and nothing more: with a hundred windows this is read most of all.
+struct Brief
+{
+    float3 place;     float radius;
+    float3 normal;    float bright;       // normal 0 for a ball
+};
+
+// Lamps that lie side by side, such as the panes of one window: from far away they count as one.
+struct Cluster
+{
+    float3 middle;    float reach;        // a ball around all of them
+    float bright;     uint first; uint count; uint unused;
 };
 
 struct Pick { uint lamp; float weight; }; // the lamp chosen for a pixel, and its mean brightness times this is its light
@@ -97,10 +172,11 @@ uint stir(uint x, uint seed)
 
 // Two numbers from 0 to 1, evenly spread over the samples of this pixel: the first 2, 4, 8 ... samples fill the square
 // evenly for any count, and each pixel, frame and pair has an order of its own (Sobol's first two dimensions).
+static uint planned_sample = 0;
 float2 even(uint2 pixel, uint dimension)
 {
-    uint seed = randomOfSample(frame.seed, frame.moment.frame, pixel, 0, dimension);
-    uint i = reversebits(stir(reversebits(frame.sample), seed));
+    uint seed = randomOfSample(frame.seed, noise_frame(), pixel, 0, dimension);
+    uint i = reversebits(stir(reversebits(frame.tile_x != 0 ? planned_sample : frame.sample), seed));
     uint x = reversebits(i), y = 0;
     for (uint v = 1u << 31, k = i; k != 0; k >>= 1, v ^= v >> 1) if ((k & 1) != 0) y ^= v;
     x = stir(x, mix_bits(seed + 1u));
@@ -186,9 +262,15 @@ float3 moon_disc(Moon m, float3 d)
     float r2 = dot(q, q);
     if (r2 >= 1.0) return float3(0.0);
     float3 ball = float3(q, sqrt(1.0 - r2));
+    if (m.turn != 0.0)
+    {
+        float c = cos(radians(m.turn)), s = sin(radians(m.turn));
+        ball = float3(c * ball.x + s * ball.z, ball.y, c * ball.z - s * ball.x);
+    }
     float plains = smooth_noise(ball * 1.5 + 4.2, 921).height + 0.55 * smooth_noise(ball * 3.3 + 1.7, 922).height + 0.25 * smooth_noise(ball * 7.5, 923).height;
+    float edge = m.soft > 0.0 ? 1.0 - smoothstep(1.0 - m.soft, 1.0, sqrt(r2)) : 1.0;
     float grey = 1.0 - 0.75 * m.marks * smoothstep(-0.05, 0.38, plains) - 0.12 * m.marks * smoothstep(0.1, 0.5, smooth_noise(ball * 11.0, 924).height);
-    return m.colour * (m.bright * grey * lerp(0.72, 1.0, ball.z));
+    return m.colour * (m.bright * grey * edge * lerp(0.72, 1.0, sqrt(1.0 - r2)));
 }
 
 // ---------------------------------------------------------------- surfaces

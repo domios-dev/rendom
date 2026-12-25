@@ -476,7 +476,10 @@ fn all_section_7_store_errors_carry_code_and_next() {
     let e = SceneStore::open(&bad_file).load().unwrap_err();
     assert_eq!(e.code, "scene.invalid_json");
     assert_eq!(e.exit_code, ExitCode::Engine);
-    assert!(e.next.contains("undo"));
+    // Undo is a way out only where there is something to go back to.
+    assert!(!e.next.contains("undo"));
+    fs::write(store.path(), "{not valid json").unwrap();
+    assert!(store.load().unwrap_err().next.contains("undo"));
 }
 
 // ---------------------------------------------------------------------------

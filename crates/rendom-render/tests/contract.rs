@@ -172,6 +172,7 @@ fn the_identities_of_a_long_film_take_less_than_a_second() {
         .with("arrive", Column::I32((0..PIECES as i32).collect()));
     scene.objects[4].build = Build::Pieces {
         table,
+        shapes: vec![],
         operators: Default::default(),
     };
     let quality = Quality::named("final").unwrap();

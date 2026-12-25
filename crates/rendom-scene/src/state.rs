@@ -1,7 +1,7 @@
 //! The state of the film at one tick: a pure function, no graphics card.
 
 use crate::check::{camera_of, check_camera, key_order, track_of};
-use crate::scene::{Build, Ease, Object, Scene, Shot};
+use crate::scene::{Build, CameraKey, Ease, Object, Scene, Shot};
 use rendom_core::math::{Turn, Vec3, add, rotate};
 use rendom_core::{Camera, Error, Failure, FilmTime, Name, ObjectId, Strikes, Tick, When};
 use rendom_motion::evaluate::engine_operators;
@@ -49,6 +49,7 @@ impl ObjectState {
     ///
     /// `operator.no_cpu_version`: an operator of the film moves this solid object, so its place is
     /// known only on the card. From a `stop` or `strike` after it on, the place is known again.
+    /// `operator.not_baked`: it is simulated at this tick, and its place lies in the stored result.
     pub fn space(&self) -> Result<WorldBox, Error> {
         self.space.clone()
     }
@@ -123,6 +124,23 @@ pub fn state_at(scene: &Scene, strikes: &Strikes, tick: Tick) -> Result<FrameSta
         objects,
         values,
     })
+}
+
+/// Does the camera rest at this moment: between two equal keys, after a key that holds, and outside the first and last
+/// key? It follows from the keys and the moment alone.
+pub fn camera_rests(scene: &Scene, strikes: &Strikes, state: &FrameState) -> bool {
+    let shot = scene.shots.iter().find(|s| s.name == state.shot);
+    let Some(shot) = shot else { return false };
+    let begun = |key: &CameraKey| {
+        let at = key.at.resolve(strikes);
+        at.is_ok_and(|at| at <= state.tick)
+    };
+    let next = shot.camera.partition_point(begun);
+    let (Some(from), Some(to)) = (next.checked_sub(1), shot.camera.get(next)) else {
+        return true;
+    };
+    let from = &shot.camera[from];
+    from.ease == Ease::Hold || from.camera == to.camera
 }
 
 /// All strikes and cuts of the film as a sorted, deduplicated list of plain `i64` ticks
@@ -216,7 +234,11 @@ fn space_at(
         )));
     }
     let rest = table.pieces(object.id())?[0];
-    let now = pieces_at(&table, object.id(), graph, strikes, tick)?[0];
+    let now = match pieces_at(&table, object.id(), graph, strikes, tick) {
+        // its place is in the store of the simulation, which this function does not read
+        Err(error) if error.code == "operator.not_baked" => return Ok(Err(error)),
+        now => now?[0],
+    };
     Ok(Ok(WorldBox {
         middle: rest.middle(&now),
         turn: now.turn,
@@ -276,7 +298,10 @@ fn array_to_camera(a: [f64; 11]) -> Camera {
 /// `Ease::Spline` evaluates a Fritsch-Butland monotone cubic Hermite (PCHIP) spline across the
 /// contiguous spline run: position and velocity are continuous across interior keys, and the
 /// curve never overshoots its keys.
-fn eval_keys<const N: usize>(keys: &[(Tick, Ease, [f64; N])], tick: Tick) -> Result<[f64; N], Error> {
+fn eval_keys<const N: usize>(
+    keys: &[(Tick, Ease, [f64; N])],
+    tick: Tick,
+) -> Result<[f64; N], Error> {
     if keys.is_empty() {
         return Err(Error::new(
             Failure::Refused,

@@ -1,75 +1,34 @@
-# Start: Your First Still and Film
+# Start
 
-Create a folder with two files: `scene.json` and `time.json`. Render one still, then a full clip.
+Create `scene.json` in the current folder, add a stone tower, and draw one checked still without editing JSON by hand.
 
-## 1. Minimal scene (3 objects, no custom shaders)
-
-Save as `scene.json`:
-
-```json scene
-{
-  "schema": "rendom.scene/1",
-  "name": "demo",
-  "frame": [1080, 1920],
-  "seed": 1,
-  "objects": [
-    {"name": "floor", "class": "stage", "size": [40, 40, 0.2], "at": [0, 0, -0.1], "look": "ground", "build": {"kind": "plane"}},
-    {"name": "pillar", "class": "block", "size": [0.8, 0.8, 1.4], "at": [-0.9, 0.5, 0.7], "yaw": 15, "look": "stone"},
-    {"name": "cube", "class": "block", "size": [1.0, 1.0, 1.0], "at": [1.0, 0.0, 0.5], "look": "warm"}
-  ],
-  "looks": {
-    "ground": {"kind": "material.plain", "values": {"colour": [0.04, 0.045, 0.055], "roughness": 0.6}},
-    "stone": {"kind": "material.slate"},
-    "warm": {"kind": "material.plain", "values": {"colour": [0.55, 0.38, 0.20], "roughness": 0.7}},
-    "sun": {"kind": "light.key", "values": {"direction": [-0.5, -0.6, 0.62], "colour": [1.0, 0.92, 0.82], "strength": 2.4}}
-  },
-  "shots": [
-    {"name": "main", "from": 0, "to": 2, "shutter": 0, "camera": [
-      {"at": 0, "pos": [0, -8, 2.2], "target": [0, 0, 0.8], "vfov": 34}
-    ]}
-  ]
-}
-```
-
-Save beside it as `time.json` (24 fps, 2 s = 96,000 ticks):
-
-```json time
-{"rate": [24, 1], "end": 96000, "strikes": {}}
-```
-
-## 2. Render one still (needs GPU card)
+## Example
 
 ```sh gpu
-rendom frame --scene scene.json --at 0f --out out/demo_0.png
+rendom scene new --name demo --by anna
+rendom scene set looks.stone.kind material.slate --by anna
+rendom scene add keep class=tower size=[10,10,22] on=ground look=stone --by anna
+rendom frame --scene scene.json --at 0f --out out/still.png
 ```
-
-Expected JSON envelope on stdout:
 
 ```json expect
-{"ok": true, "command": "frame", "data": {"file": "out/demo_0.png", "frame": 0, "tick": 0, "size": [540, 960], "samples": 32, "check": {"verdict": "pass"}}, "next": []}
+{"ok": true, "command": "frame", "data": {"file": "out/still.png", "frame": 0, "tick": 0, "size": [540, 960], "samples": 32, "check": {"verdict": "pass"}}, "next": []}
 ```
 
-- Missing parent folders for `--out` (like `out/`) are created automatically.
-- `--quality` defaults to `draft` (`540x960`, 32 samples — half the `[1080, 1920]` full size).
-- Progress lines go to stderr (one line per stage). Stdout holds only the JSON envelope.
+## Five values
 
-## 3. Move one object, then render a full film
+- `--by NAME`: author name saved on every revision; keep one name so `rendom scene undo` reverts your edits.
+- `size` & `on`: `[right, away from the camera, up]` metres; `on=ground` rests on the floor; `keep.look stone` changes a look.
+- `--at TIME`: frame (`0f`, zero-based) or bare seconds (`1.5`, no `s`); named moments live in `rendom guide time`.
+- `--quality NAME` (default `draft`): `draft` (540x960 fast still), `look` (1080x1920 clean still), `final` (1080x1920 film).
+- `--out FILE` (default `out/f_NNNNN.png`): PNG written only after checks pass; pick a new name to compare edits.
 
-Edit `"at"` on `"cube"` from `[1.0, 0.0, 0.5]` to `[0.4, -1.2, 0.5]` in `scene.json` and run `rendom frame` again with `--out out/demo_1.png`.
+What is there already: `rendom scene show`. All values: `rendom help frame`, `rendom guide changing`, `rendom guide materials`, `rendom guide rendering`.
 
-When your stills look right, go from scene to video clip:
-1. Check GPU, driver, ffmpeg, and disk space: `rendom doctor`.
-2. Render a draft sequence (resumes automatically if interrupted): `rendom render draft --scene scene.json --out out/draft`.
-3. Check the sequence for missing frames, exposure, or jumps: `rendom film check --scene scene.json --dir out/draft`.
-4. Encode a verified MP4 + `clip.json`: `rendom export clip --scene scene.json --dir out/draft --out out/draft/clip.mp4`.
-5. Repeat with `rendom render final` (full 1080x1920, 32 samples) or `rendom render look` (64 samples for hero frames).
+## Picture
 
-## Defaults and key rules
+Run `rendom guide start --picture` to write `start.png` from the example above (a 22 m slate tower on the ground).
 
-- Omitting `"build"` creates a solid box of `"size"` (`{"kind": "solid"}`).
-- `focus` (`1.0 m`), `aperture` (`0.0 m`, all sharp), `shift` (`[0, 0]`), and `ease` (`"line"`) are optional in camera keys.
-- `frame` must have a 9:16 ratio (`[1080, 1920]`). Object names cannot contain dots.
-- Look values: single numbers need no brackets (`"roughness": 0.6`); colours/vectors take 3 numbers. Use spelling `colour`.
-- `time.json` is loaded beside `--scene` by default; pass `--time FILE` to share one time file across several scenes.
+## Usual mistake
 
-Next: `rendom guide places`, `rendom guide materials`, `rendom guide rendering`.
+- Passing `--at 1.5s` (`clock.bad_time`) or naming an undefined look (`look.not_described`): use bare seconds (`1.5`) and set `looks.<name>.kind` first.

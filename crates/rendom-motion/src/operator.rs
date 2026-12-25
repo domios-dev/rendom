@@ -115,6 +115,21 @@ pub(crate) enum Finished {
     Tick(i32),
 }
 
+impl Finished {
+    pub fn tick(self) -> i32 {
+        match self {
+            Self::Tick(tick) => tick,
+            other => unreachable!("{other:?} is no time"),
+        }
+    }
+    pub fn number(self) -> f32 {
+        match self {
+            Self::Number(number) => number,
+            other => unreachable!("{other:?} is no number"),
+        }
+    }
+}
+
 /// `tower.sway` as a name in Slang.
 pub(crate) fn ident(name: &Name) -> String {
     name.as_str().replace('.', "_")
@@ -275,6 +290,15 @@ impl Operator {
             _ => return Err(wrong(&format!("is no {kind:?}"))),
         };
         Ok(Some(finished))
+    }
+
+    /// Does it write an attribute of the film, beside place, turn, size and radius? Looks may read such a value.
+    pub fn writes_values(&self) -> bool {
+        let known = |port: &Port| {
+            let mut own = PIECE_MOVING.iter().chain(POINT_MOVING);
+            own.any(|(name, _)| *name == port.name.as_str())
+        };
+        !self.writes.iter().all(known)
     }
 
     /// Does this value of a node name a moment of the film?
@@ -456,7 +480,10 @@ impl Graph {
                 errors.push(too_many(node));
             }
             let Some(operator) = operators.iter().find(|o| o.name == node.operator) else {
-                let known: Vec<&str> = operators.iter().map(|o| o.name.as_str()).collect();
+                let known = nearest_names(
+                    node.operator.as_str(),
+                    operators.iter().map(|o| o.name.as_str()),
+                );
                 errors.push(refused(
                     "operator.unknown",
                     format!(
@@ -469,6 +496,13 @@ impl Graph {
                 continue;
             };
             errors.extend(parameters(node, operator));
+            if node.operator.as_str() == crate::simulate::SIMULATE && i + 1 < self.nodes.len() {
+                errors.push(refused(
+                    "operator.simulate_last",
+                    format!("\"{}\" is simulated, and another node comes after it", node.name),
+                    "make it the last node; nothing can move a piece on from its pile yet",
+                ));
+            }
             let (fits, moving) = if points {
                 (POINT_STATIC, POINT_MOVING)
             } else {
@@ -545,21 +579,53 @@ fn parameters(node: &Node, operator: &Operator) -> Vec<Error> {
     let one =
         |(name, kind): (&Name, &ParameterKind)| operator.parameter(node, name, *kind, None).err();
     let mut errors: Vec<Error> = all.filter_map(one).collect();
-    let known: Vec<&str> = operator.parameters.keys().map(Name::as_str).collect();
     for name in node
         .set
         .keys()
         .filter(|name| !operator.parameters.contains_key(name))
     {
+        let nearest = nearest_names(
+            name.as_str(),
+            operator.parameters.keys().map(Name::as_str),
+        );
+        let hint = match nearest.first() {
+            Some(best) => format!("nearest parameter: \"{best}\"; take one of these names, or remove it from the node"),
+            None => "remove it from the node".to_owned(),
+        };
         errors.push(refused(
             "operator.unknown_parameter",
             format!(
                 "\"{}\" has no parameter \"{name}\"; it has: {}",
                 operator.name,
-                known.join(", ")
+                nearest.join(", ")
             ),
-            "take one of these names, or remove it from the node",
+            &hint,
         ));
     }
     errors
+}
+
+fn nearest_names<'a>(asked: &str, candidates: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let query = asked.to_ascii_lowercase();
+    let mut ranked: Vec<(usize, &'a str)> = candidates
+        .map(|name| (edit_distance(name, &query), name))
+        .collect();
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    ranked.into_iter().map(|(_, name)| name).collect()
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b_chars: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b_chars.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut corner = row[0];
+        row[0] = i + 1;
+        for (j, &cb) in b_chars.iter().enumerate() {
+            let prev = row[j + 1];
+            let cost = usize::from(ca != cb);
+            row[j + 1] = (corner + cost).min(prev + 1).min(row[j] + 1);
+            corner = prev;
+        }
+    }
+    row[b_chars.len()]
 }

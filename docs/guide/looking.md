@@ -1,55 +1,33 @@
-# Looking at Your Scene and Checking Sequences
+# Looking at Stills and Checking Sequences
 
-Inspect individual moments with `rendom frame`, and validate whole rendered sequences with `rendom film check`.
+Draw one checked still at any moment with `rendom frame`, and validate whole rendered sequences with `rendom film check`.
 
-## Example: render one checked still (needs GPU card)
-
-With `scene.json` and `time.json` in your working folder (from `rendom guide start`):
+## Example
 
 ```sh gpu
+rendom scene new --name look_demo --by anna
+rendom scene add keep class=tower size=[10,10,20] on=ground --by anna
 rendom frame --scene scene.json --at 0f --out out/look_0.png
 ```
 
-Expected JSON envelope on stdout:
-
 ```json expect
-{"ok": true, "command": "frame", "data": {"file": "out/look_0.png", "frame": 0, "tick": 0, "size": [540, 960], "samples": 32, "passes": [{"name": "camera"}], "check": {"verdict": "pass"}}, "next": []}
+{"ok": true, "command": "frame", "data": {"file": "out/look_0.png", "frame": 0, "tick": 0, "size": [540, 960], "samples": 32, "gpu_ms": 12.0, "wall_ms": 40.0, "passes": [{"name": "camera"}], "check": {"verdict": "pass"}}, "next": []}
 ```
 
-## Reading the `rendom frame` answer
+## Five values
 
-- `data.file`: output path written on disk (missing parent folders are created automatically; the file appears only after all checks pass).
-- `data.frame`, `data.tick`, `data.seconds`, `data.shot`: resolved moment and active shot.
-- `data.size`, `data.samples`, `data.quality`: rendered image resolution and sample count (`draft` defaults to `540x960`, 32 samples).
-- `data.gpu_ms`, `data.wall_ms`, `data.passes`: per-pass GPU timings.
-- `data.card` and `data.check`: GPU info and file integrity verdict (`"pass"`).
+- `--at TIME`: check start (`0f`), mid-motion (`20f`), or strike (`hit-0.15`); write a fresh `--out` path (default `out/f_NNNNN.png`) to compare.
+- `data.check` & `data.file`: PNG is written atomically only when all checks pass (`verdict: "pass"`).
+- `data.gpu_ms` & `data.passes`: per-pass card timings and `wall_ms` (progress logs to stderr; `--quality` defaults to `draft`).
+- `rendom film check --scene scene.json --dir out/draft`: checks rendered sequences on CPU for missing frames, exposure, and jumps (`--check-regions`).
+- Multiple `--scene` flags: cuts and strikes across listed scenes are allowed; unlisted scenes or mismatched clocks fail (`film.no_scene`, `film.other_time`).
 
-Stderr logs one short progress line per pipeline stage.
+What is there already: `rendom scene show`. All values: `rendom help frame`, `rendom help film check`, `rendom guide sheets`, `rendom guide rendering`.
 
-## Checking motion and edits
+## Picture
 
-Render key moments with `--at` (frame, seconds, or strike offset):
-- Start: `--at 0f`
-- Mid-motion: `--at 20f` or `--at box.hit-0.15`
-- Landed: `--at 24f` or `--at box.hit`
+Run `rendom guide looking --picture` to write `looking.png` from the example above (checked draft still drawn by `rendom frame`).
 
-After editing `scene.json`, write to a new `--out` path (for example `out/v1.png`, `out/v2.png`) and inspect both PNGs.
+## Usual mistake
 
-## Checking a rendered sequence (`rendom film check`)
-
-After `rendom render draft` (or `look` / `final`), check every rendered frame on disk without using the GPU:
-- Usage: `rendom film check --scene scene.json --dir out/draft [--time FILE] [--range A..B] [--check-regions]`
-- Checks: missing or unreadable frames, wrong dimensions, leftover temp files, dark/burnt exposure share, frozen still stretches, unexpected brightness jumps (allowing jumps on strikes and shot cuts), and optional single-frame `--check-regions` glitches.
-- Exits `0` when clean or `6` (`check.*`) with exact frame numbers and next steps.
-
-## All available commands
-
-```sh
-rendom guide list commands --json
-```
-
-```json expect
-{"ok": true, "command": "guide list", "data": {"kind": "commands", "items": [{"name": "frame"}]}}
-```
-
-Next: `rendom guide rendering`, `rendom guide errors`.
+- Overwriting the same `--out` file before comparing both versions: pick a new `--out` name or use `rendom compare`.

@@ -1,13 +1,15 @@
 //! The plain, slow way through a graph, on the processor, and the rows that have landed.
 
 use crate::operator::{Finished, Graph, Node, Operator};
-use crate::{arrival, motions, noise};
+use crate::simulate::{self, Places, Stored, not_baked};
+use crate::{arrival, drift, motions, noise};
 use rendom_core::attribute::{Kind, Table};
 use rendom_core::math::{Turn, UPRIGHT, Vec3};
 use rendom_core::{
     Error, Failure, Name, ObjectId, PieceNow, PieceRest, PointNow, PointRest, Strikes, Tick,
 };
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// The operators of the engine. A film adds its own to this list.
 pub fn engine_operators() -> Vec<Operator> {
@@ -20,6 +22,8 @@ pub fn engine_operators() -> Vec<Operator> {
         motions::swap_operator(),
         motions::grow_operator(),
         noise::operator(),
+        simulate::operator(),
+        drift::operator(),
     ]
 }
 
@@ -47,6 +51,8 @@ fn step<'a>(node: &Node, table: &'a Table, strikes: &Strikes) -> Result<Option<S
         "swap" => motions::swap(&needs),
         "grow" => motions::grow(&needs),
         "noise" => noise::step(&needs),
+        simulate::SIMULATE => simulate::step(&needs),
+        "drift" => drift::step(&needs),
         other => unreachable!("{other} has no plain version"),
     }
     .map(Some)
@@ -140,6 +146,17 @@ impl<'a> Step<'a> {
     }
 }
 
+/// What a step does to a piece while a shutter is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Does {
+    /// What it gives does not depend on the time yet.
+    Waits = 1,
+    /// What it gives may depend on the tick and on every moment among its parameters.
+    Moves = 2,
+    /// What it gives does not depend on the time any more.
+    Lies = 3,
+}
+
 /// When an operator does something to a piece. Without a word it always does.
 pub(crate) struct Window<'a> {
     /// The first tick at which it may change what it takes.
@@ -148,6 +165,14 @@ pub(crate) struct Window<'a> {
     pub until: Ticks<'a>,
     /// From here on the piece is at rest, whatever came in.
     pub rest: Ticks<'a>,
+    /// Up to here, this tick included, what it gives depends neither on the tick nor on a moment among its parameters:
+    /// the piece waits. It must hold on the card to the bit. Without a word there is no such time, which is always safe.
+    pub waits: Ticks<'a>,
+    /// The same from here on, for a piece that comes in at rest: it lies where it has fallen.
+    pub done: Ticks<'a>,
+    /// It asks the steps before it at other ticks than the one at hand. **Whoever does so must say it**: then all of
+    /// them count for a frame as long as this one does something, also those that have come to rest by now.
+    pub looks_back: bool,
 }
 
 impl Default for Window<'_> {
@@ -156,6 +181,9 @@ impl Default for Window<'_> {
             from: Ticks::at(i64::MIN),
             until: Ticks::at(i64::MAX),
             rest: Ticks::at(i64::MAX),
+            waits: Ticks::at(i64::MIN),
+            done: Ticks::at(i64::MAX),
+            looks_back: false,
         }
     }
 }
@@ -178,6 +206,14 @@ impl<'a> Ticks<'a> {
     /// A column and a tick added to it.
     pub fn column(column: &'a [i32], plus: i64, sorted: bool) -> Self {
         Self::Column(column, plus, sorted)
+    }
+
+    fn of(&self, row: usize) -> i64 {
+        match self {
+            Self::One(tick) => *tick,
+            Self::Column(column, plus, _) => i64::from(column[row]) + plus,
+            Self::Own(column) => column[row],
+        }
     }
 
     /// The end of the rows from `first` on that all are good. `good` splits time in two halves.
@@ -207,6 +243,9 @@ pub struct Motion<'a> {
     births: Option<&'a [i32]>,
     /// From the resting piece to the result, with the name of the operator.
     steps: Vec<(Name, Option<Step<'a>>)>,
+    /// The last tick before a simulation takes over.
+    simulated: Option<i64>,
+    stored: Option<&'a dyn Stored>,
 }
 
 impl<'a> Motion<'a> {
@@ -221,7 +260,33 @@ impl<'a> Motion<'a> {
             rows: table.rows(),
             births: table.i32s("birth"),
             steps: steps.collect::<Result<_, Error>>()?,
+            simulated: simulate::fall(graph, strikes)?.map(|fall| fall.at.0),
+            stored: None,
         })
+    }
+
+    /// Hands in the stored places of a simulation.
+    pub fn with_stored(mut self, stored: Option<&'a dyn Stored>) -> Self {
+        self.stored = stored;
+        self
+    }
+
+    /// The stored places, if the pieces are simulated at this tick.
+    fn places(&self, tick: i64) -> Result<Option<Arc<Places>>, Error> {
+        if self.simulated.is_none_or(|at| tick <= at) {
+            return Ok(None);
+        }
+        let stored = self.stored.ok_or_else(|| not_baked(tick))?;
+        let places = stored.places(Tick(tick))?;
+        if places.place.len() != self.rows || places.turn.len() != self.rows {
+            return Err(Error::new(
+                Failure::Engine,
+                "operator.stored_rows",
+                format!("{} stored places for {} pieces", places.place.len(), self.rows),
+                "rendom bake --scene scene.json",
+            ));
+        }
+        Ok(Some(places))
     }
 
     /// How many rows from the top of the table are exactly at rest at every tick from `open` to
@@ -231,6 +296,135 @@ impl<'a> Motion<'a> {
             Ticks::column(births, 0, false).run(0, self.rows, |birth| birth <= open.0)
         });
         self.resting_rows(&self.steps, 0, open.0, close.0).min(born)
+    }
+
+    /// What each step does to a row at every tick from `open` to `last`, both included, in the order of the steps after
+    /// the last one that leaves it at rest; steps that change nothing are left out. Empty: it is exactly at rest, or not
+    /// there yet. It follows from whole numbers alone, so it says the same as the card.
+    pub(crate) fn doing(
+        &self,
+        row: usize,
+        open: i64,
+        last: i64,
+        mut tell: impl FnMut(usize, Does),
+    ) {
+        if self
+            .births
+            .is_some_and(|births| i64::from(births[row]) > last)
+        {
+            return;
+        }
+        let ends = |(_, step): &(Name, Option<Step>)| {
+            step.as_ref()
+                .is_some_and(|step| step.window.rest.of(row) <= open)
+        };
+        let from = self.steps.iter().rposition(ends).map_or(0, |at| at + 1);
+        // up to the last step that looks back and does something, nothing may be left out
+        let looks = |(_, step): &(Name, Option<Step>)| {
+            step.as_ref().is_some_and(|Step { window, .. }| {
+                let idle = window.from.of(row) > last || window.until.of(row) <= open;
+                window.looks_back && !idle
+            })
+        };
+        let back = self.steps.iter().skip(from).rposition(looks);
+        let from = back.map_or(from, |back| {
+            let next = from + back + 1;
+            (0..next).for_each(|at| tell(at, Does::Moves));
+            next
+        });
+        let mut rests = back.is_none();
+        for (at, (_, step)) in self.steps.iter().enumerate().skip(from) {
+            let does = match step {
+                None => Does::Moves,
+                Some(Step { window, .. }) => {
+                    if window.from.of(row) > last || window.until.of(row) <= open {
+                        continue;
+                    }
+                    if window.waits.of(row) >= last {
+                        Does::Waits
+                    } else if rests && window.done.of(row) <= open {
+                        Does::Lies
+                    } else {
+                        Does::Moves
+                    }
+                }
+            };
+            rests = false;
+            tell(at, does);
+        }
+    }
+
+    /// Number of steps.
+    pub(crate) fn steps(&self) -> usize {
+        self.steps.len()
+    }
+
+    /// Number of rows.
+    pub(crate) fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// How many rows from the top of the table look the same at every tick from `open` to `close`: they have landed,
+    /// and no operator writes a value of the film for them, such as a heat that goes on cooling. **Whoever keeps light
+    /// or a picture because things rest asks this**; [`Motion::landed`] speaks of places alone. `film` are the
+    /// operators of the film.
+    pub fn still(&self, film: &[Operator], open: Tick, close: Tick) -> usize {
+        let writes = |name: &Name| {
+            let own = film.iter().find(|operator| operator.name == *name);
+            own.is_some_and(Operator::writes_values)
+        };
+        match self.steps.iter().any(|(name, _)| writes(name)) {
+            true => 0,
+            false => self.landed(open, close),
+        }
+    }
+
+    /// Pieces that are exactly the same at all of these ticks, or `None` when one of them is not, or when only the
+    /// card could tell. `rest` holds the pieces of the table, `rows` says which are asked for. It looks at each tick
+    /// that is drawn, so it is a proof and no guess. A piece that is not there has no place: all its numbers are 0.
+    pub fn standing(
+        &self,
+        rest: &[PieceRest],
+        rows: std::ops::Range<usize>,
+        ticks: &[Tick],
+    ) -> Option<Vec<PieceNow>> {
+        if rows.is_empty() {
+            return Some(Vec::new());
+        }
+        if self.steps.iter().any(|(_, step)| step.is_none()) {
+            return None;
+        }
+        let ticks: Vec<(i32, Option<Arc<Places>>)> = ticks
+            .iter()
+            .map(|tick| Some((small(*tick).ok()?, self.places(tick.0).ok()?)))
+            .collect::<Option<_>>()?;
+        let at = |row: usize, (tick, places): &(i32, Option<Arc<Places>>)| {
+            let now = self.piece(&rest[row], row, *tick, places.as_deref());
+            match now.size.iter().all(|size| *size > 0.0) {
+                true => now,
+                false => bytemuck::Zeroable::zeroed(),
+            }
+        };
+        rows.map(|row| {
+            let (first, others) = ticks.split_first()?;
+            let first = at(row, first);
+            let same = |tick: &(i32, Option<Arc<Places>>)| {
+                bytemuck::bytes_of(&at(row, tick)) == bytemuck::bytes_of(&first)
+            };
+            others.iter().all(same).then_some(first)
+        })
+        .collect()
+    }
+
+    /// All pieces at a tick, in the order of the table. `rest` holds the pieces of the table.
+    pub fn pieces(&self, rest: &[PieceRest], tick: Tick) -> Result<Vec<PieceNow>, Error> {
+        self.all_have_a_plain_version()?;
+        let places = self.places(tick.0)?;
+        let tick = small(tick)?;
+        let rows = rest.iter().enumerate();
+        Ok(rows
+            .map(|(row, rest)| self.piece(rest, row, tick, places.as_deref()))
+            .collect())
     }
 
     /// The end of the rows from `first` on that rest after these steps.
@@ -271,13 +465,16 @@ impl<'a> Motion<'a> {
     }
 
     /// One piece at a tick.
-    fn piece(&self, rest: &PieceRest, row: usize, tick: i32) -> PieceNow {
+    fn piece(&self, rest: &PieceRest, row: usize, tick: i32, places: Option<&Places>) -> PieceNow {
         let still = rest.resting(row as u32);
         let mut now = self
             .steps
             .iter()
             .filter_map(|(_, step)| step.as_ref())
             .fold(still, |now, step| (step.go)(row, rest, now, tick));
+        if let Some(places) = places {
+            (now.place, now.turn) = (places.place[row], places.turn[row]);
+        }
         if tick < rest.birth {
             now.size = [0.0; 3];
         }
@@ -303,7 +500,7 @@ impl<'a> Motion<'a> {
 }
 
 /// All pieces of an object at a tick, in the order of the table. A pure function: no other
-/// tick is needed.
+/// tick is needed. Pieces that are simulated at this tick are refused: [`stored_pieces_at`].
 pub fn pieces_at(
     table: &Table,
     object: ObjectId,
@@ -311,13 +508,22 @@ pub fn pieces_at(
     strikes: &Strikes,
     tick: Tick,
 ) -> Result<Vec<PieceNow>, Error> {
+    stored_pieces_at(table, object, graph, strikes, tick, None)
+}
+
+/// The same with the stored places of a simulation.
+pub fn stored_pieces_at(
+    table: &Table,
+    object: ObjectId,
+    graph: &Graph,
+    strikes: &Strikes,
+    tick: Tick,
+    stored: Option<&dyn Stored>,
+) -> Result<Vec<PieceNow>, Error> {
     let rest = table.pieces(object)?;
-    let motion = checked(table, graph, strikes)?;
-    let tick = small(tick)?;
-    let rows = rest.iter().enumerate();
-    Ok(rows
-        .map(|(row, rest)| motion.piece(rest, row, tick))
-        .collect())
+    checked(table, graph, strikes)?
+        .with_stored(stored)
+        .pieces(&rest, tick)
 }
 
 /// All points of an object at a tick, the same way.
@@ -334,7 +540,7 @@ pub fn points_at(
     let rows = points.iter().enumerate();
     Ok(rows
         .map(|(row, point)| {
-            let now = motion.piece(&as_piece(point), row, tick);
+            let now = motion.piece(&as_piece(point), row, tick, None);
             PointNow {
                 place: now.place,
                 radius: now.size[0],
@@ -343,7 +549,7 @@ pub fn points_at(
         .collect())
 }
 
-/// Operators that fit points move only the place, so a point can go the way of a piece whose
+/// Operators that fit points change only the place and the radius, so a point can go the way of a piece whose
 /// size is its radius.
 fn as_piece(point: &PointRest) -> PieceRest {
     PieceRest {
@@ -398,4 +604,47 @@ pub(crate) fn small(tick: Tick) -> Result<i32, Error> {
             "rendom clock show",
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_step_that_looks_back_makes_all_before_it_count() {
+        let step = |from: i64, rest: i64, looks_back: bool| {
+            let window = Window {
+                from: Ticks::at(from),
+                rest: Ticks::at(rest),
+                looks_back,
+                ..Window::default()
+            };
+            let name = Name::new("any").unwrap();
+            (name, Some(Step::new(window, |_, _, now, _| now)))
+        };
+        let doing = |looks_back: bool, open: i64| {
+            // a flight that ends at 100, a sway that begins at 50 and never ends, a stop at 900
+            let steps = vec![
+                step(0, 100, false),
+                step(50, i64::MAX, looks_back),
+                step(900, 900, false),
+            ];
+            let motion = Motion {
+                rows: 1,
+                births: None,
+                steps,
+                simulated: None,
+                stored: None,
+            };
+            let mut all = Vec::new();
+            motion.doing(0, open, open + 10, |at, does| all.push((at, does)));
+            all
+        };
+        let both = vec![(0, Does::Moves), (1, Does::Moves)];
+        assert_eq!(doing(false, 200), [(1, Does::Moves)]);
+        assert_eq!(doing(true, 200), both);
+        // before it begins it asks nobody, and after the stop nobody asks it
+        assert_eq!(doing(true, 10), [(0, Does::Moves)]);
+        assert_eq!(doing(true, 900), []);
+    }
 }

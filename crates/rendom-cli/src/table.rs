@@ -107,9 +107,9 @@ const FRAME_ARGS: &[Arg] = &[
     Arg {
         name: "--scene",
         value: "FILE",
-        required: true,
+        required: false,
         unit: "path",
-        default: "none (required)",
+        default: "scene.json in this folder",
         about: "Scene JSON file (schema rendom.scene/1).",
     },
     Arg {
@@ -125,8 +125,8 @@ const FRAME_ARGS: &[Arg] = &[
         value: "FILE",
         required: false,
         unit: "path",
-        default: "time.json beside --scene",
-        about: "Film time JSON file with frame rate, end tick, and named strikes.",
+        default: "clock.json beside --scene, else time.json there",
+        about: "Times of the film, a clock.json or a plain time file: frame rate, end tick and named strikes.",
     },
     Arg {
         name: "--quality",
@@ -171,6 +171,21 @@ const FRAME_ARGS: &[Arg] = &[
 ];
 
 const FRAME_ERRORS: &[ErrorDoc] = &[
+    ErrorDoc {
+        code: "table.stale",
+        failure: Failure::Refused,
+        when: "Script, parameters or size of an object have changed since its table was made; the answer names the command.",
+    },
+    ErrorDoc {
+        code: "place.twice",
+        failure: Failure::Refused,
+        when: "Two keys fix one direction of an object; layout errors name file and line.",
+    },
+    ErrorDoc {
+        code: "part.box",
+        failure: Failure::Refused,
+        when: "The members of a part do not fill the size that the object gives.",
+    },
     ErrorDoc {
         code: "cli.usage",
         failure: Failure::Usage,
@@ -280,7 +295,15 @@ const GUIDE_ARGS: &[Arg] = &[
         required: false,
         unit: "topic name",
         default: "overview",
-        about: "Topic to read (start, scene, sizes, places, camera, time, motions, materials, shaders, looking, rendering, errors).",
+        about: "Topic to read (run `rendom guide` to list all topics).",
+    },
+    Arg {
+        name: "--picture",
+        value: "[FILE]",
+        required: false,
+        unit: "path (.png)",
+        default: "<topic>.png",
+        about: "Write the topic's embedded example PNG to disk and print its file name.",
     },
     Arg {
         name: "--json",
@@ -312,7 +335,7 @@ const GUIDE_LIST_ARGS: &[Arg] = &[
         required: false,
         unit: "list kind name",
         default: "all list kinds",
-        about: "What to list from code: commands, operators, materials, classes, qualities, or errors.",
+        about: "What to list from code: commands, operators, materials, presets, pictures, classes, qualities, or errors.",
     },
     Arg {
         name: "[name]",
@@ -388,7 +411,7 @@ const CORE_COMMANDS: &[Command] = &[
         path: &["frame"],
         topic: "looking",
         summary: "Render one checked PNG frame from a scene file.",
-        usage: "rendom frame --scene FILE --at 20f|1.5|box.hit+0.2 [--time FILE] [--quality NAME] [--samples N] [--out FILE] [--linear FILE]",
+        usage: "rendom frame [--scene FILE] --at 20f|1.5|box.hit+0.2 [--time FILE] [--quality NAME] [--samples N] [--out FILE] [--linear FILE]",
         args: FRAME_ARGS,
         example: Example {
             command: "rendom frame --scene scene.json --at 0f --out out/still.png",
@@ -403,13 +426,13 @@ const CORE_COMMANDS: &[Command] = &[
     Command {
         path: &["guide"],
         topic: "start",
-        summary: "Show the one-screen overview or read a manual topic.",
-        usage: "rendom guide [topic] [--json]",
+        summary: "Show the one-screen overview, read a manual topic, or write its example picture.",
+        usage: "rendom guide [topic] [--picture [FILE]] [--json]",
         args: GUIDE_ARGS,
         example: Example {
             command: "rendom guide start",
             needs_gpu: false,
-            expect: "Plain text guide showing a minimal 3-object scene.json, time.json, and rendom frame command.",
+            expect: "Plain text guide showing how to create a film folder, add a tower, and draw a still.",
         },
         errors: GUIDE_ERRORS,
         next: "Follow the topic instructions or inspect live lists with `rendom guide list`.",
@@ -539,7 +562,16 @@ pub fn unknown(words: &[String]) -> Envelope {
     } else {
         format!("no command \"{command}\"")
     };
-    let next = if candidates.is_empty() {
+    // Of a noun that exists all its verbs are said: the nearest word is seldom the one meant.
+    let noun = clean.first().copied().unwrap_or_default();
+    let verbs: Vec<String> = all()
+        .into_iter()
+        .filter(|one| one.path.len() > 1 && one.path[0] == noun)
+        .map(|one| one.path[1..].join(" "))
+        .collect();
+    let next = if verbs.len() > 1 {
+        format!("rendom help {noun}; {noun} knows: {}", verbs.join(", "))
+    } else if candidates.is_empty() {
         "run `rendom guide`".to_owned()
     } else {
         format!(

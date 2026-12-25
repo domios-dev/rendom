@@ -1,0 +1,747 @@
+//! The one way a command reads a scene, in both its forms.
+//!
+//! A plain scene is read by `rendom_scene::Scene` as ever. A written one, with relations, parts,
+//! repeats, camera wishes or tables that scripts make, is unfolded, solved and checked by
+//! `rendom-parts` and `rendom-layout`, and is a plain scene from then on.
+
+use rendom_core::{Error, Failure, Name, Strikes, Tick};
+use rendom_layout::{
+    CameraSpec, CheckReport, ParsedCamera, ScreenBox, SolvedLayout, largest_height, object_world_box, project_boxes_camera,
+};
+use rendom_parts::{Counts, Job, Unfolded, is_written, unfold, unfold_value};
+use rendom_scene::{Build, Scene, WorldBox, state_at};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+/// Unfolds any `"preset": "<name>"` entries inside `"looks"` into plain `{"kind": ..., "values": {...}}`
+/// before `rendom-parts`, `rendom-layout`, or `rendom-scene` reads the JSON. In the same way a shape by its name,
+/// `{"stone": "corbel"}`, becomes plain faces.
+///
+/// Precedence from weak to strong: material defaults < preset < compound knob set by hand (`soaked`)
+/// < fine value set by hand. Overrides may sit under `"values"` or directly beside `"preset"`.
+/// A look with a preset alone keeps its exact unfolded values. Returns `true` if at least one preset
+/// was unfolded.
+pub fn unfold_presets(scene: &mut Value) -> Result<bool, Error> {
+    // a scene with parts has knobs in its stones; rendom-parts unfolds those when their values are known
+    let mut changed = !is_written(scene) && rendom_parts::unfold_stones(scene)?;
+    let soaked_tracks: std::collections::BTreeSet<String> = scene
+        .get("tracks")
+        .and_then(Value::as_object)
+        .map(|tracks| {
+            tracks
+                .keys()
+                .filter_map(|k| k.strip_suffix(".soaked").map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let Some(looks) = scene.get_mut("looks").and_then(Value::as_object_mut) else {
+        return Ok(changed);
+    };
+    let mut errors = Vec::new();
+    for (look_name, entry) in looks.iter_mut() {
+        let Some(map) = entry.as_object() else {
+            continue;
+        };
+        let Some(preset_val) = map.get("preset") else {
+            continue;
+        };
+        let Some(preset_name) = preset_val.as_str() else {
+            errors.push(Error::new(
+                Failure::Refused,
+                "look.unknown_preset",
+                format!("look \"{look_name}\": \"preset\" must be a preset name string"),
+                "write \"preset\": \"wet_slate\"; run `rendom guide list presets` to see all",
+            ));
+            continue;
+        };
+        let Some(preset) = rendom_shading::presets::find(preset_name) else {
+            let near = rendom_shading::presets::nearest(preset_name, 3);
+            errors.push(Error::new(
+                Failure::NotFound,
+                "look.unknown_preset",
+                format!("look \"{look_name}\": no preset \"{preset_name}\""),
+                format!(
+                    "nearest presets: {}; run `rendom guide list presets` to see all",
+                    near.join(", ")
+                ),
+            ));
+            continue;
+        };
+        if let Some(kind_val) = map.get("kind").and_then(Value::as_str)
+            && kind_val != preset.kind
+        {
+            errors.push(Error::new(
+                Failure::Refused,
+                "look.preset_kind",
+                format!(
+                    "look \"{look_name}\": preset \"{preset_name}\" is {}, not {kind_val}",
+                    preset.kind
+                ),
+                "remove \"kind\" so the preset supplies it, or choose a preset of the same kind",
+            ));
+            continue;
+        }
+
+        let mut hand_values = serde_json::Map::new();
+        if let Some(explicit) = map.get("values") {
+            let Some(explicit_map) = explicit.as_object() else {
+                errors.push(Error::new(
+                    Failure::Refused,
+                    "look.wrong_form",
+                    format!("look \"{look_name}\": \"values\" must be an object"),
+                    "write \"values\": {\"wet\": 0.6}",
+                ));
+                continue;
+            };
+            for (k, v) in explicit_map {
+                hand_values.insert(k.clone(), v.clone());
+            }
+        }
+        // Overrides written directly beside `"preset"` also apply on top of the preset defaults.
+        for (k, v) in map {
+            if matches!(k.as_str(), "preset" | "kind" | "surface" | "values" | "lights" | "behind") {
+                continue;
+            }
+            hand_values.insert(k.clone(), v.clone());
+        }
+
+        let mut merged = preset.values_json();
+        // A preset must not lock a compound knob set by hand: when `soaked` (> 0 or driven by a
+        // track) is set by hand on a stone preset, preset-supplied fine fields controlled by
+        // `soaked` yield to `soaked`, while fine values written by hand still win over `soaked`.
+        let hand_soaked_active = matches!(preset.kind, "material.slate" | "material.rock")
+            && (hand_values
+                .get("soaked")
+                .and_then(Value::as_f64)
+                .is_some_and(|v| v > 0.0)
+                || soaked_tracks.contains(look_name.as_str()));
+        if hand_soaked_active {
+            for field in rendom_shading::params::SOAKED_FIELDS {
+                merged.remove(*field);
+            }
+        }
+        for (k, v) in hand_values {
+            merged.insert(k, v);
+        }
+
+        let mut unfolded = serde_json::Map::new();
+        unfolded.insert("kind".into(), Value::String(preset.kind.to_owned()));
+        for word in ["surface", "lights", "behind"] {
+            if let Some(own) = map.get(word) {
+                unfolded.insert(word.into(), own.clone());
+            }
+        }
+        unfolded.insert("values".into(), Value::Object(merged));
+        *entry = Value::Object(unfolded);
+        changed = true;
+    }
+    Error::all(errors).map_or(Ok(changed), Err)
+}
+
+/// Returns `true` if any look in `scene` uses `"preset"`.
+pub fn has_presets(scene: &Value) -> bool {
+    scene
+        .get("looks")
+        .and_then(Value::as_object)
+        .is_some_and(|looks| {
+            looks
+                .values()
+                .any(|entry| entry.as_object().is_some_and(|m| m.contains_key("preset")))
+        })
+}
+
+/// A scene that can be drawn.
+pub struct Loaded {
+    pub scene: Scene,
+    /// What was solved; `None` for a plain scene.
+    solved: Option<Counts>,
+}
+
+impl Loaded {
+    /// Adds to the answer of a command what was solved. Nothing for a plain scene.
+    pub fn tell(&self, data: &mut Value) {
+        if let Some(counts) = self.solved {
+            data["solved"] = json!({
+                "objects": self.scene.objects.len(),
+                "parts": counts.parts,
+                "repeats": counts.repeats,
+                "tables": counts.tables,
+            });
+        }
+    }
+
+    /// The same in words, for the log.
+    pub fn words(&self) -> String {
+        let objects = format!("{} objects", self.scene.objects.len());
+        match self.solved {
+            None => objects,
+            Some(Counts { parts, repeats, tables }) => {
+                format!("{objects}, solved from {parts} parts, {repeats} repeats and {tables} tables")
+            }
+        }
+    }
+}
+
+/// A scene in either form, solved for the commands that ask about it or change it.
+pub struct Laid {
+    /// The scene as it is written.
+    pub written: Value,
+    pub unfolded: Unfolded,
+    pub solved: SolvedLayout,
+    pub strikes: Strikes,
+    /// Tables that are out of date. Their objects are taken as plain boxes here, so that a change
+    /// may make a table old; nobody draws them so.
+    pub old: Vec<Job>,
+    /// Faults of the scene itself: unknown looks, bad cameras, shots that overlap.
+    faults: Vec<Error>,
+}
+
+impl Laid {
+    /// Reads and solves the scene file. An error names file and line.
+    pub fn read(path: &Path, strikes: &Strikes) -> Result<Self, Error> {
+        let shown = crate::commands::shown(path);
+        let text = read(path).ok_or_else(|| {
+            Error::new(
+                Failure::NotFound,
+                "scene.missing",
+                format!("there is no scene \"{shown}\""),
+                "give its path with --scene FILE, or make one: rendom scene new --name castle",
+            )
+        })?;
+        let written: Value = serde_json::from_str(&text).unwrap_or_default();
+        let unfolded = if has_presets(&written) {
+            let mut expanded = written.clone();
+            unfold_presets(&mut expanded)?;
+            let expanded_text = serde_json::to_string_pretty(&expanded).unwrap_or_else(|_| text.clone());
+            unfold(&shown, &expanded_text)?
+        } else {
+            unfold(&shown, &text).map_err(|mut error| {
+                let history = rendom_store::SceneStore::open(path).history_dir().is_dir();
+                if error.code == "scene.invalid_json" && history {
+                    error.next = "bring back the last good revision, this text is kept beside it: rendom scene undo".into();
+                }
+                error
+            })?
+        };
+        Self::solve(written, unfolded, path, strikes)
+    }
+
+    /// The same for a scene that is not in the file, such as one that is about to be written.
+    pub fn of(scene: &Value, path: &Path, strikes: &Strikes) -> Result<Self, Error> {
+        Self::of_with_tables(scene, path, strikes, BTreeMap::new())
+    }
+
+    /// The same as [`Self::of`], substituting `extra_tables` in memory for objects whose built-in
+    /// tables were generated in memory (used by `--dry-run` so no `.rtab` files are written).
+    pub fn of_with_tables(
+        scene: &Value,
+        path: &Path,
+        strikes: &Strikes,
+        extra_tables: BTreeMap<String, rendom_core::Table>,
+    ) -> Result<Self, Error> {
+        let mut expanded = scene.clone();
+        unfold_presets(&mut expanded)?;
+        Self::solve_with_tables(scene.clone(), unfold_value(&expanded)?, path, strikes, extra_tables)
+    }
+
+    fn solve(
+        written: Value,
+        unfolded: Unfolded,
+        path: &Path,
+        strikes: &Strikes,
+    ) -> Result<Self, Error> {
+        Self::solve_with_tables(written, unfolded, path, strikes, BTreeMap::new())
+    }
+
+    fn solve_with_tables(
+        written: Value,
+        unfolded: Unfolded,
+        path: &Path,
+        strikes: &Strikes,
+        extra_tables: BTreeMap<String, rendom_core::Table>,
+    ) -> Result<Self, Error> {
+        let folder = folder_of(path);
+        let mut unfolded = unfolded.in_folder(folder);
+        let mut plan_scene = written.clone();
+        unfold_presets(&mut plan_scene)?;
+        let old = rendom_parts::plan(&crate::commands::shown(path), &plan_scene, folder, &[])?.jobs;
+        let is_old = |name: &str| {
+            !extra_tables.contains_key(name)
+                && old.iter().any(|job| job.objects.iter().any(|o| o == name))
+        };
+        let objects = unfolded.scene.get_mut("objects").and_then(Value::as_array_mut);
+        for object in objects.into_iter().flatten() {
+            if object["name"].as_str().is_some_and(is_old) {
+                object["build"] = json!({"kind": "solid"});
+            }
+        }
+        let solved = if extra_tables.is_empty() {
+            unfolded.solve(strikes)?
+        } else {
+            unfolded.solve_with_tables(strikes, extra_tables)?
+        };
+        let mut faults = solved.scene.check_in(folder);
+        faults.extend(rendom_look::check(&solved.scene));
+        faults.extend(rendom_look::styles::check(&solved.scene));
+        Ok(Self { written, unfolded, solved, strikes: strikes.clone(), old, faults })
+    }
+
+    /// Everything the check refuses, and its warnings.
+    pub fn check(&self) -> CheckReport {
+        let mut report = self.unfolded.check(&self.solved, &self.strikes);
+        for error in report.errors.iter_mut().filter(|error| error.code == "place.floating") {
+            if let Some(next) = self.back_down(&error.message) {
+                error.next = next;
+            }
+        }
+        report.errors.extend(self.faults.iter().cloned());
+        report.warnings.extend(self.undescribed_looks().into_iter().map(|(look, objects)| {
+            let looks = self.written["looks"].as_object().into_iter().flatten();
+            let known = looks.filter(|(_, form)| {
+                form["kind"]
+                    .as_str()
+                    .is_some_and(|kind| kind.starts_with("material."))
+                    || form["preset"]
+                        .as_str()
+                        .and_then(rendom_shading::presets::find)
+                        .is_some_and(|preset| preset.kind.starts_with("material."))
+            });
+            let near = rendom_layout::nearest_names(&look, known.map(|(name, _)| name.as_str()), 1).pop();
+            let first = &objects[0];
+            let describe = format!("rendom scene set looks.{look}.kind material.slate");
+            Error::new(
+                Failure::Refused,
+                "look.not_described",
+                format!(
+                    "{}: the scene does not describe the look \"{look}\", so it is drawn as plain grey; nearest: {}",
+                    objects.join(", "),
+                    near.as_deref().unwrap_or("none")
+                ),
+                match near {
+                    Some(near) => format!("rendom scene set {first}.look {near}; or describe it: {describe}"),
+                    None => describe,
+                },
+            )
+        }));
+        report
+    }
+
+    /// Looks that objects name and the scene does not describe, with these objects.
+    pub fn undescribed_looks(&self) -> BTreeMap<String, Vec<String>> {
+        let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for object in self.unfolded.scene["objects"].as_array().into_iter().flatten() {
+            let Some(look) = object["look"].as_str() else {
+                continue;
+            };
+            if self.written["looks"].get(look).is_none() {
+                let owner = self.owner(object["name"].as_str().unwrap_or_default()).to_owned();
+                let objects = found.entry(look.to_owned()).or_default();
+                if !objects.contains(&owner) {
+                    objects.push(owner);
+                }
+            }
+        }
+        found
+    }
+
+    /// Every object that a name of the text stands for: all members of a group, all copies.
+    pub fn boxes(&self, name: &str) -> Vec<WorldBox> {
+        let members = self.solved.group_members.iter().find(|(group, _)| group.as_str() == name);
+        let belongs = |one: &Name| match members {
+            Some((_, members)) => members.contains(one),
+            None => one.as_str() == name || self.owner(one.as_str()) == name,
+        };
+        let own = self.solved.scene.objects.iter().filter(|object| belongs(&object.name));
+        own.map(object_world_box).collect()
+    }
+
+    /// Where the whole of it is in the picture at this time.
+    pub fn on_screen(&self, name: &str, tick: Tick) -> Option<ScreenBox> {
+        let scene = &self.solved.scene;
+        let state = state_at(scene, &self.strikes, tick).ok()?;
+        let aspect = scene.frame[0] as f32 / scene.frame[1] as f32;
+        project_boxes_camera(&self.boxes(name), &state.camera, aspect)
+    }
+
+    /// The largest height, not above the present one, at which a wished thing is not cut by the
+    /// edge of the picture. The camera is solved anew for each try.
+    pub fn height_that_fits(&self, scene_file: &Path, wish: &Wish, tick: Tick) -> Option<f64> {
+        let mut height = wish.height;
+        let mut screen = self.on_screen(&wish.thing, tick)?;
+        for _ in 0..6 {
+            let inside = screen.x0 >= 0.0 && screen.x1 <= 100.0 && screen.y0 >= 0.0 && screen.y1 <= 100.0;
+            if inside {
+                return Some(height);
+            }
+            let middle = screen.mid_x();
+            if middle <= 0.0 || middle >= 100.0 {
+                return None;
+            }
+            let share = [
+                middle / (middle - screen.x0),
+                (100.0 - middle) / (screen.x1 - middle),
+                100.0 / screen.height(),
+            ];
+            let share = share.into_iter().fold(0.98, f64::min);
+            height = (height * share * 10.0).floor() / 10.0;
+            if height < 1.0 {
+                return None;
+            }
+            let mut scene = self.written.clone();
+            *scene.pointer_mut(&wish.pointer)? = json!(height);
+            screen = Self::of(&scene, scene_file, &self.strikes).ok()?.on_screen(&wish.thing, tick)?;
+        }
+        None
+    }
+
+    /// The largest height up to `wanted` that the camera of this wish can give without cutting the thing.
+    pub fn largest_height(&self, wish: &Wish, wanted: f64) -> Option<f64> {
+        let (camera, _) = wish.pointer.split_once("/want/")?;
+        let mut camera = self.written.pointer(camera)?.clone();
+        let keys = camera.as_object_mut()?;
+        ["at", "ease"].iter().for_each(|key| drop(keys.remove(*key)));
+        let ParsedCamera::Intent(intent) = serde_json::from_value::<CameraSpec>(camera).ok()?.parse().ok()? else {
+            return None;
+        };
+        let [across, down] = self.solved.scene.frame.map(f64::from);
+        largest_height(&intent, &self.boxes(&wish.thing), across / down, wish.height.min(wanted), wanted)
+    }
+
+    /// `still_box: floats +0.050 m from "floor" (...)`. What stands by numbers has no lift, it is
+    /// moved by what is missing.
+    fn back_down(&self, message: &str) -> Option<String> {
+        let (name, rest) = message.split_once(": floats ")?;
+        let metres: f64 = rest.split_once(" m ")?.0.parse().ok()?;
+        let owner = self.owner(name);
+        let object = self.written["objects"].as_array()?.iter().find(|one| one["name"] == owner)?;
+        object.get("at")?;
+        Some(format!("rendom scene move {owner} 0 0 {} --dry-run", -metres))
+    }
+
+    /// The object of the text that a solved object belongs to: `tower` of `tower/3_wall`.
+    pub fn owner<'a>(&'a self, name: &'a str) -> &'a str {
+        self.unfolded.made.get(name).map_or(name, |origin| &origin.object)
+    }
+}
+
+/// A shot that wishes a thing so high in the picture.
+pub struct Wish {
+    pub shot: String,
+    /// The number of the camera key.
+    pub key: usize,
+    pub thing: String,
+    pub height: f64,
+    /// `s1.camera.want.castle.height`, for a command.
+    pub path: String,
+    /// The same place in the text of the scene.
+    pointer: String,
+}
+
+/// All wishes for a height in a written scene.
+pub fn wishes(scene: &Value) -> Vec<Wish> {
+    let mut found = Vec::new();
+    for (s, shot) in scene["shots"].as_array().into_iter().flatten().enumerate() {
+        let name = shot["name"].as_str().unwrap_or_default();
+        let keys = match &shot["camera"] {
+            Value::Array(keys) => keys.iter().enumerate().map(|(i, key)| (i, format!(".{i}"), key)).collect(),
+            one => vec![(0, String::new(), one)],
+        };
+        for (key, step, camera) in keys {
+            for (thing, wish) in camera["want"].as_object().into_iter().flatten() {
+                if let Some(height) = wish["height"].as_f64() {
+                    found.push(Wish {
+                        shot: name.to_owned(),
+                        key,
+                        thing: thing.clone(),
+                        height,
+                        path: format!("{name}.camera{step}.want.{thing}.height"),
+                        pointer: format!("/shots/{s}/camera{}/want/{}/height", step.replace('.', "/"), thing.replace('/', "~1")),
+                    });
+                }
+            }
+        }
+    }
+    found
+}
+
+fn folder_of(path: &Path) -> &Path {
+    match path.parent() {
+        Some(folder) if !folder.as_os_str().is_empty() => folder,
+        _ => Path::new("."),
+    }
+}
+
+/// Reads a scene to draw it. `strikes` is asked only for a written scene: a thing may stand where
+/// the camera sees it at a strike.
+pub fn scene(
+    path: &Path,
+    strikes: impl FnOnce() -> Result<Strikes, Error>,
+) -> Result<Loaded, Error> {
+    let unfolded = match either(path)? {
+        Form::Plain(scene) => {
+            return Ok(Loaded { scene: *scene, solved: None });
+        }
+        Form::Written(unfolded) => unfolded,
+    };
+    let strikes = strikes()?;
+    let solved = unfolded.solve(&strikes)?;
+    if let Some(error) = unfolded.check(&solved, &strikes).into_error() {
+        return Err(error);
+    }
+    if let Some(error) = Error::all(solved.scene.check_in(folder_of(path))) {
+        return Err(error);
+    }
+    Ok(Loaded {
+        scene: solved.scene,
+        solved: Some(unfolded.counts()?),
+    })
+}
+
+/// One object as far as it can be known without the times of the film.
+pub struct Built {
+    pub name: String,
+    pub build: Build,
+    /// The file of its table, relative to the scene.
+    pub file: Option<String>,
+    /// Whether a script makes this table.
+    pub made: bool,
+}
+
+/// Reads what the objects of a scene are made of, with their tables.
+pub fn builds(path: &Path) -> Result<Vec<Built>, Error> {
+    match either(path)? {
+        Form::Plain(scene) => {
+            // The scene has forgotten the names of the files; its text has them.
+            let text: Value = read(path)
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or(Value::Null);
+            let file = |i: usize| {
+                let file = text.pointer(&format!("/objects/{i}/build/table/file"))?;
+                Some(file.as_str()?.to_owned())
+            };
+            let objects = scene.objects.into_iter().enumerate();
+            Ok(objects
+                .map(|(i, object)| Built {
+                    name: object.name.to_string(),
+                    build: object.build,
+                    file: file(i),
+                    made: false,
+                })
+                .collect())
+        }
+        Form::Written(unfolded) => {
+            let mut files = unfolded.table_files()?;
+            let objects = unfolded.layout()?.objects.into_iter();
+            Ok(objects
+                .map(|object| {
+                    let file = files.remove(object.name.as_str());
+                    Built {
+                        name: object.name.to_string(),
+                        build: object.build,
+                        made: file.as_ref().is_some_and(|(_, made)| *made),
+                        file: file.map(|(file, _)| file),
+                    }
+                })
+                .collect())
+        }
+    }
+}
+
+/// The shots and tracks of a scene in either form, for its cuts and held steps. Its objects are
+/// left out, so no table is read and nothing is solved. The place of a camera that is only wished
+/// for is not known here; two wishes are the same camera if they are the same text.
+pub fn shots(path: &Path) -> Result<Scene, Error> {
+    let shown = crate::commands::shown(path);
+    let text = read(path).ok_or_else(|| {
+        Error::new(
+            Failure::NotFound,
+            "scene.missing",
+            format!("cannot read {shown}"),
+            "check the path to the scene file",
+        )
+    })?;
+    let wrong = |error: serde_json::Error| {
+        Error::new(
+            Failure::Refused,
+            "scene.invalid_json",
+            format!("the shots cannot be read: {error}"),
+            format!("rendom render draft --scene {shown} --dry-run names every mistake"),
+        )
+        .at(shown.as_str(), error.line().max(1) as u32)
+    };
+    let mut scene: Value = serde_json::from_str(&text).map_err(wrong)?;
+    if let Some(root) = scene.as_object_mut() {
+        root.retain(|key, _| {
+            ["schema", "name", "frame", "seed", "shots", "tracks"].contains(&key.as_str())
+        });
+        root.insert("objects".into(), json!([]));
+    }
+    let mut wishes: Vec<Value> = Vec::new();
+    let shots = scene.get_mut("shots").and_then(Value::as_array_mut);
+    for shot in shots.into_iter().flatten().filter_map(Value::as_object_mut) {
+        shot.remove("show");
+        let from = shot.get("from").cloned().unwrap_or_default();
+        let Some(camera) = shot.get_mut("camera") else { continue };
+        if let Some(single) = camera.as_object_mut() {
+            single.insert("at".into(), from);
+            *camera = json!([camera.take()]);
+        }
+        let keys = camera.as_array_mut().into_iter().flatten();
+        for key in keys.filter(|key| key.get("want").is_some() || key.get("eye_z").is_some()) {
+            let mut wish = key.clone();
+            let place = wish.as_object_mut().map(|wish| [wish.remove("at"), wish.remove("ease")]);
+            let [at, ease] = place.unwrap_or_default().map(Option::unwrap_or_default);
+            let number = wishes.iter().position(|known| *known == wish).unwrap_or_else(|| {
+                wishes.push(wish);
+                wishes.len() - 1
+            });
+            *key = json!({"at": at, "pos": [number, -1, 0], "target": [number, 0, 0], "vfov": 30});
+            if !ease.is_null() {
+                key["ease"] = ease;
+            }
+        }
+    }
+    serde_json::from_value(scene).map_err(wrong)
+}
+
+enum Form {
+    Plain(Box<Scene>),
+    Written(Box<Unfolded>),
+}
+
+fn read(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    Some(text.trim_start_matches('\u{feff}').to_owned())
+}
+
+/// Reads an in-memory scene JSON value (plain or written, with or without presets) to draw it,
+/// resolving external tables and film shaders relative to `path`. Never touches `path` on disk.
+pub fn scene_from_value(
+    value: &Value,
+    path: &Path,
+    strikes: impl FnOnce() -> Result<Strikes, Error>,
+) -> Result<Loaded, Error> {
+    let mut expanded = value.clone();
+    unfold_presets(&mut expanded)?;
+    let folder = folder_of(path);
+    let label = crate::commands::shown(path);
+    if !is_written(&expanded) {
+        let text = serde_json::to_string(&expanded).map_err(|error| {
+            Error::new(
+                Failure::Engine,
+                "scene.invalid_json",
+                format!("cannot serialize scene: {error}"),
+                "check the scene JSON",
+            )
+        })?;
+        let scene = Scene::load_bytes(&label, &text, |rel| {
+            std::fs::read(folder.join(rel)).map_err(|e| e.to_string())
+        })?;
+        if let Some(error) = Error::all(scene.check_in(folder)) {
+            return Err(error);
+        }
+        return Ok(Loaded { scene, solved: None });
+    }
+    let unfolded = unfold_value(&expanded)?.in_folder(folder);
+    let strikes = strikes()?;
+    let solved = unfolded.solve(&strikes)?;
+    if let Some(error) = unfolded.check(&solved, &strikes).into_error() {
+        return Err(error);
+    }
+    if let Some(error) = Error::all(solved.scene.check_in(folder)) {
+        return Err(error);
+    }
+    Ok(Loaded {
+        scene: solved.scene,
+        solved: Some(unfolded.counts()?),
+    })
+}
+
+/// A plain scene costs no second look: only what cannot be read as one may be a written one,
+/// or a plain scene carrying `"preset"` entries to unfold first.
+fn either(path: &Path) -> Result<Form, Error> {
+    let error = match Scene::load_file(path) {
+        Ok(scene) => return Ok(Form::Plain(Box::new(scene))),
+        Err(error) => error,
+    };
+    let Some(text) = read(path) else {
+        return Err(error);
+    };
+    match serde_json::from_str::<Value>(&text) {
+        Ok(mut value) => {
+            let had_presets = unfold_presets(&mut value)?;
+            if is_written(&value) {
+                let unfolded = if had_presets {
+                    let expanded = serde_json::to_string_pretty(&value).unwrap_or(text);
+                    unfold(&crate::commands::shown(path), &expanded)?
+                } else {
+                    unfold(&crate::commands::shown(path), &text)?
+                };
+                Ok(Form::Written(Box::new(unfolded.in_folder(folder_of(path)))))
+            } else if had_presets {
+                let folder = folder_of(path);
+                let label = crate::commands::shown(path);
+                let expanded = serde_json::to_string(&value).map_err(|e| {
+                    Error::new(
+                        Failure::Engine,
+                        "scene.invalid_json",
+                        e.to_string(),
+                        "check the scene JSON",
+                    )
+                })?;
+                let scene = Scene::load_bytes(&label, &expanded, |rel| {
+                    std::fs::read(folder.join(rel)).map_err(|e| e.to_string())
+                })?;
+                Ok(Form::Plain(Box::new(scene)))
+            } else {
+                Err(error)
+            }
+        }
+        Err(_) => Err(error),
+    }
+}
+
+/// Refuses to change rows that the scene does not hold itself: those of a copy or a member, and
+/// those that a script makes.
+pub fn may_change_rows(path: &Path, object: &Built) -> Result<(), Error> {
+    if let Some(scene) = read(path).and_then(|text| serde_json::from_str(&text).ok()) {
+        rendom_parts::guard(&scene, &object.name)?;
+    }
+    if !object.made {
+        return Ok(());
+    }
+    let (name, scene) = (&object.name, crate::commands::shown(path));
+    Err(Error::new(
+        Failure::Refused,
+        "table.made",
+        format!("a script makes the table of \"{name}\"; the next run would undo a change of its rows"),
+        format!("change the script or its parameters, then: rendom table make {name} --scene {scene}"),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every plain scene of the repository is read as ever, to the byte that its identity is made
+    /// of, and nobody asks for its times.
+    #[test]
+    fn a_plain_scene_stays_what_it_was() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for file in [
+            "tests/fixtures/first/scene.json",
+            "tests/fixtures/motion/motion.scene.json",
+            "tests/fixtures/tower/tower.scene.json",
+        ] {
+            let path = root.join(file);
+            let loaded = scene(&path, || panic!("a plain scene needs no strikes")).unwrap();
+            let before = Scene::load_file(&path).unwrap();
+            let bytes = |scene: &Scene| serde_json::to_vec(scene).unwrap();
+            assert!(bytes(&loaded.scene) == bytes(&before), "{file}");
+            let mut answer = json!({"scene": file});
+            loaded.tell(&mut answer);
+            assert_eq!(answer, json!({"scene": file}));
+        }
+    }
+}

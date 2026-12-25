@@ -1,56 +1,42 @@
-# Time, Ticks, Strikes, and Tracks
+# Time, Ticks, and Tracks
 
-RENDOM measures time in whole **ticks**: `48,000 ticks = 1 second` (one 48 kHz audio sample).
+Address any moment by frame, seconds, or strike, and animate look or picture knobs over time with `tracks`.
 
-## Example `time.json`
+## Example
 
-```json time
-{"rate": [24, 1], "end": 240000, "strikes": {"box.hit": 48000, "cut": 150500}}
+File `track.txt`:
+
+```text track.txt
+set looks.win.preset candle_window looks.win.values.glow 0.2
+set tracks.win.glow [{"at":0,"value":0.2,"ease":"hold"},{"at":"hit","value":0.2,"ease":"smooth"},{"at":1.6,"value":4}]
+add lantern class=tower size=[10,10,18] on=ground look=win
 ```
 
-- `rate`: `[frames, seconds]` as a fraction, e.g. `[24, 1]` (24 fps, `2,000 ticks/frame`), `[30, 1]` (`1,600 ticks/frame`), or `[24000, 1001]`.
-- `end`: film length in ticks (`240,000 ticks = 5.0 s = 120 frames` at 24 fps).
-- `strikes`: map of named moments (`"box.hit"`, `"cut"`) to ticks.
-
-## Three ways to write `--at` (or times in a scene)
-
-All three below resolve to frame `26` with the `time.json` above (`box.hit = 48,000` ticks = `1.0 s`):
-- Frame number: `26f` (zero-based; `0f` is the first frame).
-- Seconds: `1.07` (rounded to nearest tick, then mapped to frame).
-- Strike expression: `box.hit+0.08` or `box.hit-0.25` (strike tick plus/minus seconds).
-
-Check `rendom frame` help for `--at` and `--time`:
-
-```sh
-rendom help frame --json
+```sh gpu
+rendom scene new --name track_demo --by anna
+rendom clock set hit --at 1.0 --by anna
+rendom scene apply track.txt --by anna
+rendom sheet --at 0.5,1.25,1.7 --out out/time.png
 ```
 
 ```json expect
-{"ok": true, "command": "help", "data": {"name": "frame", "usage": "rendom frame ...", "args": [{"name": "--scene"}]}}
+{"ok": true, "command": "sheet", "data": {"file": "out/time.png"}}
 ```
 
-## Frame rounding rule
+## Five values
 
-- `frame_to_tick(f)` rounds **up** to a whole tick.
-- `tick_to_frame(t)` returns the **first frame at or after tick `t`**. An event belongs to that frame.
-- Valid frames satisfy `frame_to_tick(f) < end`. Asking for `-1f` or `120f` (when `end = 240000` at 24 fps) fails with `clock.outside` (exit 3).
+- Ticks & `rate`: `48,000 ticks = 1 s`; `rate: [24, 1]` (24 fps) gives `2,000 ticks/frame` (`time.json` when no `clock.json` exists).
+- `--at TIME`: frame (`24f`, zero-based), bare seconds (`1.0`, no `s`), or strike offset (`hit+0.2`, `hit-0.1`).
+- `tracks.<look>.<knob>`: keyframe list `[{"at", "value", "ease"}]` animating any scalar knob (or `picture.bare`) via `rendom scene apply`.
+- `ease` (default `"line"`): shapes the stretch **after** its key — `"line"` even, `"hold"` step, `"smooth"` S-curve, `"in"`, `"out"`, `"stop"`, `"spline"`.
+- Shader track: a custom track named `window_light` reads in Slang with `import names; filmValue(VALUE_WINDOW_LIGHT)`.
 
-## Tracks in `scene.json`
+What is there already: `rendom scene show` and `rendom clock show`. All values: `rendom guide clock`, `rendom guide motions`, `rendom guide list presets`.
 
-`tracks` animate scalar values over time without recompiling shaders:
+## Picture
 
-```json
-"tracks": {
-  "window_light": [
-    {"at": 0, "value": 0, "ease": "hold"},
-    {"at": "box.hit", "value": 1, "ease": "smooth"}
-  ]
-}
-```
+Run `rendom guide time --picture` to write `time.png` from the example above (held dim before `hit`, rising smoothly, then bright at `1.7`).
 
-- Keys must be in strictly increasing time order (`scene.key_order`).
-- Before the first key and after the last key, the track holds the boundary value.
-- Supported `ease` values: `"line"` (default), `"hold"`, `"smooth"`, `"in"`, `"out"` (alias `"stop"`), `"spline"`.
-- A film shader reads track `window_light` via `import names; filmValue(VALUE_WINDOW_LIGHT)`.
+## Usual mistake
 
-Next: `rendom guide motions`, `rendom guide shaders`.
+- Putting `ease` on the landing key instead of the starting key, or ordering keys out of time (`scene.key_order`, `clock.outside`).

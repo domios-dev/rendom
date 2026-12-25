@@ -11,6 +11,7 @@ pub mod compare;
 pub mod contact;
 pub mod font;
 pub mod io;
+pub mod knob;
 pub mod scale;
 pub mod variants;
 
@@ -25,6 +26,9 @@ pub use contact::{
     TileRecord, build_contact_sheet, build_strike_sheet, recommended_step,
 };
 pub use io::{write_json_atomic, write_sheet_png};
+pub use knob::{
+    KnobSheetData, KnobSheetOptions, KnobSheetResult, KnobTile, KnobTileRecord, build_knob_sheet,
+};
 pub use scale::{
     COLOR_HAND_BORDER, COLOR_HAND_FILL, COLOR_MODEL_PERSON, COLOR_OBJECT_BORDER,
     COLOR_OBJECT_FILL, COLOR_REAL_PERSON, COLOR_STONE_BORDER, COLOR_STONE_FILL, HAND_WIDTH_M,

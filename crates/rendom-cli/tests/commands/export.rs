@@ -1,6 +1,73 @@
 use crate::{FIXTURE, run_rendom};
+use rendom_image::{ColorSpace, Extent2D, Image, LayerKind, PixelFormat};
+use rendom_output::{ExrWriteOptions, PngWriteOptions, probe_video, write_exr_image, write_png};
 use rendom_sheet::ClipMetadata;
 use std::path::Path;
+
+/// Grey frames `f_00000.png`, ..., so that an export needs no card.
+fn grey_frames(dir: &Path, count: u32, width: u32, height: u32) {
+    let size = Extent2D::new(width, height).unwrap();
+    let grey = vec![90; (width * height * 3) as usize];
+    let image = Image::from_u8(size, PixelFormat::Rgb8, ColorSpace::Srgb, grey).unwrap();
+    for frame in 0..count {
+        let path = dir.join(format!("f_{frame:05}.png"));
+        write_png(&path, &image, PngWriteOptions::default()).unwrap();
+    }
+}
+
+/// `render` cleans the folder before it opens the card, so this test hides the card from it.
+#[cfg(windows)]
+#[test]
+fn a_film_exported_beside_an_open_player_outlives_the_next_render() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path();
+    grey_frames(out, 6, 64, 64);
+    let clip = out.join("clip.mp4");
+    std::fs::write(&clip, b"old film").unwrap();
+    let player = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1 | 2) // others may read and write, not delete or replace
+        .open(&clip)
+        .unwrap();
+
+    let scene = Path::new(FIXTURE).join("scene.json").to_string_lossy().into_owned();
+    let folder = out.to_string_lossy().into_owned();
+    let export = run_rendom(&["export", "clip", "--scene", &scene, "--dir", &folder]);
+    assert_eq!(export.code, 5, "{}", export.envelope);
+    assert_eq!(export.envelope["error"]["code"], "output.permission_denied");
+    let message = export.envelope["error"]["message"].as_str().unwrap();
+    let named = message.split('\'').rev().nth(1).expect("a name in quotes");
+    let film = Path::new(named).to_path_buf();
+    assert!(film.is_file(), "the answer names no file: {message}");
+
+    // What a killed render leaves shows that the cleaning has run.
+    let dead = {
+        let mut child = std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        child.wait().unwrap();
+        child.id()
+    };
+    let half = out.join(format!("._tmp_rendom_{dead}_0_f_00003.png"));
+    std::fs::write(&half, b"half").unwrap();
+    let render = std::process::Command::new(env!("CARGO_BIN_EXE_rendom"))
+        .args(["render", "draft", "--scene", &scene, "--range", "0f..6f", "--out", &folder])
+        .env("VK_DRIVER_FILES", out.join("no_card.json"))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&render.stderr);
+    assert_eq!(render.status.code(), Some(5), "no card, no picture: {said}");
+    assert!(!half.exists(), "the cleaning did not run: {said}");
+
+    assert_eq!(probe_video(&film, None).expect("the film is gone").frame_count, 6);
+    assert_eq!(film, out.join("clip.new.mp4"));
+    assert_eq!(std::fs::read(&clip).unwrap(), b"old film");
+    drop(player);
+}
 
 #[test]
 fn export_clip_dry_run_and_verified_mp4_with_sidecar() {
@@ -65,4 +132,37 @@ fn export_clip_dry_run_and_verified_mp4_with_sidecar() {
     ]);
     assert_eq!(bad_ext.code, 2, "{}", bad_ext.envelope);
     assert_eq!(bad_ext.envelope["error"]["code"], "cli.usage");
+}
+
+#[test]
+fn a_frame_of_another_size_stops_the_export_before_encoding() {
+    let size = |side| Extent2D::new(side, side).unwrap();
+    for ending in ["png", "exr"] {
+        let tmp = tempfile::tempdir().unwrap();
+        for frame in 0..5 {
+            let side = if frame == 3 { 32 } else { 64 };
+            let path = tmp.path().join(format!("f_{frame:05}.{ending}"));
+            let values = (side * side * 3) as usize;
+            if ending == "png" {
+                let grey = vec![90; values];
+                let image = Image::from_u8(size(side), PixelFormat::Rgb8, ColorSpace::Srgb, grey);
+                write_png(&path, &image.unwrap(), PngWriteOptions::default()).unwrap();
+            } else {
+                let grey = vec![0.2; values];
+                let image =
+                    Image::from_f32(size(side), PixelFormat::Rgb32F, ColorSpace::LinearSrgb, grey);
+                let (image, options) = (image.unwrap(), ExrWriteOptions::default());
+                write_exr_image(&path, "color", LayerKind::Color, &image, options).unwrap();
+            }
+        }
+        let time = Path::new(FIXTURE).join("time.json").to_string_lossy().into_owned();
+        let folder = tmp.path().to_string_lossy().into_owned();
+        let answer = run_rendom(&["export", "clip", "--time", &time, "--dir", &folder]);
+        assert_eq!(answer.code, 6, "{}", answer.envelope);
+        assert_eq!(answer.envelope["error"]["code"], "output.invalid_image");
+        let message = answer.envelope["error"]["message"].as_str().unwrap();
+        assert!(message.contains("frame 3 ") && message.contains("32x32"), "{message}");
+        assert!(!answer.stderr.contains("encoding"), "{}", answer.stderr);
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 5);
+    }
 }

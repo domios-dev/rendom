@@ -604,8 +604,20 @@ fn every_parameter_of_the_engine_has_a_knob_and_a_missing_one_takes_its_default(
             set.join(", ")
         };
         let (short, long) = (node(set(false)), node(set(true)));
+        if operator.name.as_str() == "drift" {
+            // made for points only
+            let points = air(50, [1.0, 2.0, 3.0]);
+            assert_eq!(short.check(&operators, &points), []);
+            let at = |graph| points_at(&points, object(), graph, &strikes(), Tick(HIT)).unwrap();
+            assert_eq!(at(&short), at(&long));
+            continue;
+        }
         assert_eq!(short.check(&operators, &table), [], "{}", operator.name);
         for tick in [HIT - 9_000, HIT + 9_000] {
+            // after its moment a simulation needs its store: tests/simulate.rs
+            if operator.name.as_str() == "simulate" && tick > HIT {
+                continue;
+            }
             assert_eq!(at(&table, &short, tick), at(&table, &long, tick));
         }
     }
@@ -695,8 +707,49 @@ fn operators_and_graphs_survive_text_and_back() {
     assert_eq!(
         names,
         [
-            "arrival", "hang", "strike", "stop", "fall", "swap", "grow", "noise"
+            "arrival", "hang", "strike", "stop", "fall", "swap", "grow", "noise",
+            "simulate", "drift"
         ]
     );
     assert_eq!(serde_json::to_string(&Kind::Turn).unwrap(), "\"turn\"");
+}
+
+/// Points spread by chance over a box of 20 m around `middle`.
+fn air(rows: u32, middle: Vec3) -> Table {
+    let mut dice = Dice(3);
+    let mut place = |_| rendom_core::math::add(middle, dice.vec3(-10.0, 10.0));
+    let places = (0..rows).map(&mut place).collect();
+    Table::default()
+        .with("id", Column::U32((0..rows).collect()))
+        .with("rest_place", Column::Vec3(places))
+        .with("air_place", Column::Vec3(vec![middle; rows as usize]))
+        .with("rest_radius", Column::F32(vec![0.01; rows as usize]))
+}
+
+#[test]
+fn wind_keeps_points_in_their_air_and_nobody_sees_them_turn_up() {
+    let middle = [4.0, -30.0, 12.0];
+    let points = air(500, middle);
+    let wind = graph(
+        r#"[{"name": "wind", "operator": "drift", "set": {"wind": [3, -1, -5], "air": [20, 20, 20], "edge": 2}}]"#,
+    );
+    let at = |tick| points_at(&points, object(), &wind, &strikes(), Tick(tick)).unwrap();
+    // the longest step of a point in 1/24 s, and a little for rounding
+    let step = 35.0_f32.sqrt() / 24.0 + 1e-3;
+    let mut jumps = 0;
+    for frame in 0..240 {
+        let (now, next) = (at(frame * 2_000), at(frame * 2_000 + 2_000));
+        for (now, next) in now.iter().zip(&next) {
+            let off = sub(now.place, middle);
+            assert!(off.iter().all(|x| x.abs() <= 10.0 + 1e-4), "{off:?}");
+            assert!((0.0..=0.01).contains(&now.radius));
+            let way = sub(next.place, now.place);
+            if way.iter().map(|x| x * x).sum::<f32>().sqrt() > step {
+                // back at the other side: hardly there before and after
+                jumps += 1;
+                assert!(now.radius.max(next.radius) < 0.01 * step / 2.0 + 1e-6);
+            }
+        }
+    }
+    assert!(jumps > 100, "{jumps}");
 }

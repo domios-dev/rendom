@@ -8,14 +8,14 @@
 //! #   geometry: &impl Rays, rest: &rendom_gpu::Buffer) -> Result<(), rendom_core::Error> {
 //! let look = Look::new(film, compile)?;                          // once for a film
 //! let mut g = rendom_graph::Graph::new("frame 40");
-//! let sums = Sums::new(&mut g, [1080, 1920]);
+//! let sums = look.sums(&mut g, [1080, 1920], 64, state)?;
 //! let rest = g.buffer(rest);
-//! for sample in 0..64 {
-//!     let moment = Moment { state, tick: 80_750, frame: 40, sample, size: [1080, 1920] };
-//!     let seen = look.sample(&mut g, &moment, rest, geometry)?;   // light of this sample
-//!     look.add(&mut g, &seen, sums, &moment);
+//! for sample in 0..sums.rounds() {
+//!     let moment = Moment { state, tick: 80_750, frame: 40, sample, size: [1080, 1920], pieces: &[] };
+//!     let seen = look.sample(&mut g, &moment, rest, sums, geometry)?;   // light of this sample
+//!     look.add(&mut g, &seen, sums, &moment)?;
 //! }
-//! let done = look.finish(&mut g, sums, state, [1080, 1920], 64, 40)?;  // done.picture: 0 to 1, as a PNG holds it
+//! let done = look.finish(&mut g, sums, state, [1080, 1920], sums.rounds(), 40)?;  // done.picture: 0 to 1, as a PNG holds it
 //! # Ok(()) }
 //! ```
 //!
@@ -25,14 +25,23 @@
 //! - **Panes are lights.** Each piece with a `material.pane` is also a small light, as bright as it looks.
 //! - **Styles** draw the finished picture anew, as ink and wash or as a print: [`styles`].
 //! - **Shaders of the film** replace the surface of a look or the light, or add to the air.
+mod aim;
+mod bake;
+mod clusters;
 mod kinds;
 mod look;
+mod shapes;
 pub mod styles;
 
-pub use kinds::{KINDS, LookKind, table};
+pub use aim::{Aimed, aimed};
+pub use bake::first_cells;
+pub use kinds::{DUST, Dust, KINDS, LookKind, check, knobs, table};
 pub use look::{
-    Compile, DETAIL_ROWS, Film, Finished, Look, Moment, Names, Rays, Seen, Sums, Values,
+    BAKE_SAMPLES, Baked, BakedCells, Between, Compile, DETAIL_ROWS, Film, Finished, Lights, Look,
+    LookFrame, MEMORY_BYTES, Memory, Moment, Names, Rays, Seen, Sums, Values, bake_size, dawn_track,
+    wants_bake, with_library,
 };
 
 /// The folder with this crate's shaders.
-pub const SLANG_FOLDER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/slang");
+/// `rendom_shader` knows this name; the files lie in the program.
+pub const SLANG_FOLDER: &str = "<rendom>/look";

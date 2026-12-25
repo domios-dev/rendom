@@ -1,6 +1,7 @@
 //! The passes that build the ray structures and answer rays.
 
-use crate::world::{CAMERA, Field, MIRROR, SHADOW, Seen, World, refused};
+use crate::bodies::Bodies;
+use crate::world::{CAMERA, Field, LIGHT, MIRROR, SHADOW, Seen, World, refused};
 use crate::{Plane, SLANG_FOLDER};
 use bytemuck::{Pod, Zeroable};
 use rendom_core::math::Vec3;
@@ -23,7 +24,6 @@ pub const EVERYWHERE: [Vec3; 2] = [[-1e5; 3], [1e5; 3]];
 /// The buffer a film's field may read, by the module `names` of the renderer.
 pub(crate) const VALUES: &str = "film_values";
 /// The length of a row of shadow rays: the card takes at most 65,535 groups in one direction.
-const SHADOW_ROW: u32 = 4096;
 
 /// The time of one sample.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -112,7 +112,13 @@ struct WorldParams {
     rays: u32,
     pixel: f32,
     seen: u32,
-    unused: [u32; 3],
+    seen_dull: u32,
+    has_unlit: u32,
+    only_unlit: u32,
+    each: u32,
+    widest: f32,
+    has_boxes: u32,
+    goes_on: u32,
 }
 
 /// Everything rays can meet, on the card.
@@ -133,10 +139,18 @@ pub struct Geometry {
     plane_count: u32,
     /// First row and number of rows of each object.
     objects: Vec<[u32; 2]>,
-    seen: Vec<Seen>,
+    /// The bits of their rays.
+    seen: Vec<u32>,
+    /// Does light notice them?
+    casts: Vec<bool>,
     has_field: bool,
     flying: Option<Accel>,
     landed: Landed,
+    /// What light does not notice, landed or not. In a structure of its own, because the order in which a structure
+    /// is built decides which of two stones that share a face is met: snow may have no say in that.
+    unlit: Option<Accel>,
+    /// The bodies that are no boxes, if there are any.
+    bodies: Option<Bodies>,
     steps: u32,
 }
 
@@ -177,7 +191,11 @@ pub struct Now {
     shape: u64,
     flying: AccelId,
     landed: AccelId,
+    unlit: AccelId,
+    unlit_ranges: Vec<Range>,
     relief: [BufferId; 2],
+    /// `shape_of` and the other three, as in shape.slang.
+    bodies: Option<([BufferId; 4], f32, bool)>,
     planes: BufferId,
     plane_count: u32,
     counts: BufferId,
@@ -185,6 +203,7 @@ pub struct Now {
     flying_ranges: Vec<Range>,
     version: u32,
     steps: u32,
+    only_landed: bool,
     pub(crate) moment: Option<Moment>,
     read: Option<[Readback; 2]>,
 }
@@ -203,7 +222,7 @@ fn ranges(rows: impl Iterator<Item = (u32, u32, u32)>) -> Vec<Range> {
             first_row,
             rows,
             object,
-            seen: Seen::Both.bits(),
+            seen: Seen::Both.bits(true),
         });
         start += rows;
     }
@@ -275,7 +294,9 @@ fn full(path: &Path) -> Result<String> {
 }
 
 /// The film's file as a module of its own, so that its helpers cannot collide with ours.
-fn with_field(source: ShaderSource, field: Option<&Field>) -> Result<ShaderSource> {
+///
+/// Then `import film_field;` gives `fieldAt(place, moment)`. Without a field, `FIELD` is 0.
+pub fn with_field(source: ShaderSource, field: Option<&Field>) -> Result<ShaderSource> {
     let mut source = source.include_dir(rendom_core::SLANG_FOLDER);
     for (name, text) in rendom_shading::slang_files() {
         source = source.with_file(name, text);
@@ -331,6 +352,9 @@ impl Geometry {
             with_field(source("layers"), field)?,
             plain("mask"),
         ];
+        let bodies = Bodies::new(gpu, world)?;
+        let shaped = u32::from(bodies.is_some());
+        let sources = sources.map(|source| source.define("SHAPES", shaped));
         let kernels = FrameKernels::new(&sources, compile)?;
 
         let mut rest: Vec<PieceRest> = Vec::new();
@@ -369,9 +393,12 @@ impl Geometry {
             planes: gpu.upload("planes", &planes)?,
             plane_count: world.planes.len() as u32,
             objects,
-            seen: world.pieces.iter().map(|p| p.seen).collect(),
+            seen: world.pieces.iter().map(|p| p.seen.bits(p.casts)).collect(),
+            casts: world.pieces.iter().map(|p| p.casts).collect(),
             has_field: field.is_some(),
             flying: None,
+            unlit: None,
+            bodies,
             landed: Landed {
                 accel: None,
                 rows: Vec::new(),
@@ -429,23 +456,44 @@ impl Geometry {
         self.steps = steps.max(1);
     }
 
+    /// Memory of the shapes, in bytes: a number for each piece, and the planes and edges of each different body.
+    pub fn shape_bytes(&self) -> u64 {
+        let buffers = self.bodies.iter().flat_map(|b| &b.buffers);
+        buffers.map(Buffer::size).sum()
+    }
+
+    /// Different bodies on the card. Equal shapes are stored once.
+    pub fn shape_count(&self) -> usize {
+        self.bodies.as_ref().map_or(0, |b| b.count)
+    }
+
     /// Memory of the ray structures with their scratch room, in bytes.
     pub fn structure_bytes(&self) -> u64 {
-        let accels = [&self.flying, &self.landed.accel];
+        let accels = [&self.flying, &self.landed.accel, &self.unlit];
         accels.into_iter().flatten().map(Accel::bytes).sum()
     }
 
     /// Begins a frame. `landed` has for each object the number of rows, from the top, that rest
     /// while the shutter is open (`rendom_motion::Motion::landed`).
     pub fn frame(&mut self, g: &mut Graph, landed: &[usize]) -> Result<Now> {
-        let mut down = top_ranges(&self.objects, landed)?;
-        let objects = || self.objects.iter().zip(landed).enumerate();
-        let mut up = ranges(
-            objects()
-                .map(|(i, ([first, rows], n))| (i as u32, first + *n as u32, rows - *n as u32)),
-        );
-        for range in down.iter_mut().chain(&mut up) {
-            range.seen = self.seen[range.object as usize].bits();
+        top_ranges(&self.objects, landed)?;
+        // none of those that light does not notice counts as landed
+        let landed = landed.iter().zip(&self.casts);
+        let landed: Vec<usize> = landed
+            .map(|(n, casts)| if *casts { *n } else { 0 })
+            .collect();
+        let mut down = top_ranges(&self.objects, &landed)?;
+        let above = |lit: bool| {
+            let objects = self.objects.iter().zip(&landed).enumerate();
+            let objects = objects.filter(|(i, _)| self.casts[*i] == lit);
+            ranges(
+                objects
+                    .map(|(i, ([first, rows], n))| (i as u32, first + *n as u32, rows - *n as u32)),
+            )
+        };
+        let (mut up, mut unlit) = (above(true), above(false));
+        for range in down.iter_mut().chain(&mut up).chain(&mut unlit) {
+            range.seen = self.seen[range.object as usize];
         }
         let all = self.rows();
         let kernels = self.kernels.clone();
@@ -464,7 +512,24 @@ impl Geometry {
                 .0
             }
         };
+        let alone = match total(&unlit) {
+            0 => self.empty.clone(),
+            n => {
+                room(
+                    &self.gpu,
+                    &self.shape,
+                    "unlit pieces",
+                    &mut self.unlit,
+                    n,
+                    all,
+                )?
+                .0
+            }
+        };
         let graph_rest = g.buffer(&self.rest);
+        let bodies = self.bodies.as_ref();
+        let bodies = bodies.map(|b| (b.buffers.each_ref().map(|b| g.buffer(b)), b.widest, b.boxes));
+        let shape_of = bodies.map(|(buffers, ..)| buffers[0]);
         let stamp = g.buffer(&self.landed.stamp);
         let rows: Vec<u32> = landed.iter().map(|n| *n as u32).collect();
         let l = &mut self.landed;
@@ -496,6 +561,7 @@ impl Geometry {
                     names: ["place landed", "build landed"],
                     ranges: &down,
                     shape: self.shape.address(),
+                    shape_of,
                 };
                 build.add(g, graph_rest, None, landed);
             }
@@ -512,8 +578,11 @@ impl Geometry {
             now: None,
             shape: self.shape.address(),
             flying: g.accel(&flying),
+            unlit: g.accel(&alone),
+            unlit_ranges: unlit,
             landed,
             relief: [0, 1].map(|i| g.buffer(&self.relief[i])),
+            bodies,
             planes: g.buffer(&self.planes),
             plane_count: self.plane_count,
             counts,
@@ -521,6 +590,7 @@ impl Geometry {
             flying_ranges: up,
             version: l.version,
             steps: self.steps,
+            only_landed: false,
             moment: None,
             read: None,
         })
@@ -591,6 +661,7 @@ struct Build<'a> {
     names: [&'a str; 2],
     ranges: &'a [Range],
     shape: u64,
+    shape_of: Option<BufferId>,
 }
 
 impl Build<'_> {
@@ -613,6 +684,9 @@ impl Build<'_> {
         if let Some(now) = now {
             pass = pass.read("now", now);
         }
+        if let Some(shape_of) = self.shape_of {
+            pass = pass.read("shape_of", shape_of);
+        }
         pass.threads([count, 1, 1]);
         g.build_scene(self.names[1], into, instances, count);
     }
@@ -621,14 +695,14 @@ impl Build<'_> {
 impl Now {
     /// Goes to the moment of a sample. `places` holds a [`PieceNow`] for each row of the world
     /// at that moment; landed rows are not read and may hold anything. It may only be left out
-    /// when all pieces have landed.
+    /// when all pieces have landed and light notices all of them ([`Pieces::casts`](crate::Pieces::casts)).
     pub fn sample(
         &mut self,
         g: &mut Graph,
         places: Option<BufferId>,
         moment: Moment,
     ) -> Result<()> {
-        let flying = total(&self.flying_ranges);
+        let flying = total(&self.flying_ranges) + total(&self.unlit_ranges);
         if flying > 0 && places.is_none() {
             return refused(
                 "geometry.no_places",
@@ -658,22 +732,42 @@ impl Now {
                 "Give Camera::pixel_size(1.0, height), or 0 for relief everywhere.",
             );
         }
-        if flying > 0 {
+        let both = [
+            (["place", "build"], &self.flying_ranges, self.flying),
+            (
+                ["place unlit", "build unlit"],
+                &self.unlit_ranges,
+                self.unlit,
+            ),
+        ];
+        for (names, ranges, into) in both {
+            if ranges.is_empty() {
+                continue;
+            }
             let build = Build {
                 kernel: &self.kernels.flying,
-                names: ["place", "build"],
-                ranges: &self.flying_ranges,
+                names,
+                ranges,
                 shape: self.shape,
+                shape_of: self.bodies.map(|(buffers, ..)| buffers[0]),
             };
-            build.add(g, self.graph_rest, places, self.flying);
+            build.add(g, self.graph_rest, places, into);
         }
         self.now = places;
         self.moment = Some(moment);
         Ok(())
     }
 
+    /// From now on rays meet only what has landed, planes and the field, until this is taken back. For light that is
+    /// calculated once and used while other things fly.
+    pub fn only_landed(&mut self, on: bool) {
+        self.only_landed = on;
+    }
+
     /// Turns a picture of [`Ray`]s, row by row, into [`Hit`]s. `mirror`: these rays come from a
-    /// mirror and not from the camera, so they meet other objects ([`Seen`]).
+    /// mirror and not from the camera, so they meet other objects ([`Seen`]). Of these, a ray whose `travelled` has
+    /// the sign of a negative number comes from a dull surface: it looks for light, and what light does not notice is
+    /// not there for it ([`Pieces::casts`](crate::Pieces::casts)).
     #[track_caller]
     pub fn trace(
         &self,
@@ -683,22 +777,75 @@ impl Now {
         size: [u32; 2],
         mirror: bool,
     ) {
-        let threads = [size[0], size[1], 1];
-        let kernel = self.kernels.trace.clone();
-        let seen = if mirror { MIRROR } else { CAMERA };
-        self.ask(g, "trace", &kernel, rays, size, size[0] * size[1], seen)
-            .write("hits", hits)
-            .threads(threads);
+        self.trace_from(g, None, rays, hits, size, mirror);
     }
 
-    /// Answers a list of `count` [`Ray`]s with one `u32` each: 1 the way is free, 0 it is not.
-    /// A ray of length 0 gets 1.
+    /// As [`Now::trace`] for rays that go on where `before`, the hits of an earlier trace, were met: through the
+    /// surface, or back from it. Such a ray starts at `Hit::place` itself and not beside it. The body it comes into
+    /// can only be left, and the one it has left is not met again, so no border is lost or told twice, however thin the
+    /// body is there. This holds for pieces with a shape; a box one looks into gets the box as its shape.
     #[track_caller]
-    pub fn shadow(&self, g: &mut Graph, rays: BufferId, free: BufferId, count: u32) {
-        let row = SHADOW_ROW.min(count);
-        let threads = [row, count.div_ceil(SHADOW_ROW), 1];
+    pub fn trace_on(
+        &self,
+        g: &mut Graph,
+        before: BufferId,
+        rays: BufferId,
+        hits: BufferId,
+        size: [u32; 2],
+        mirror: bool,
+    ) {
+        self.trace_from(g, Some(before), rays, hits, size, mirror);
+    }
+
+    #[track_caller]
+    fn trace_from(
+        &self,
+        g: &mut Graph,
+        before: Option<BufferId>,
+        rays: BufferId,
+        hits: BufferId,
+        size: [u32; 2],
+        mirror: bool,
+    ) {
+        let kernel = self.kernels.trace.clone();
+        let seen = if mirror { MIRROR } else { CAMERA };
+        let count = size[0] * size[1];
+        // without a hit before, any buffer will do: nobody reads it
+        let known = self.bodies.map(|_| before.unwrap_or(self.planes));
+        let goes_on = before.is_some();
+        let mut pass = self.ask(g, "trace", &kernel, rays, size, count, seen, false, goes_on);
+        if let Some(known) = known {
+            pass = pass.read("before", known);
+        }
+        pass.write("hits", hits).threads([size[0], size[1], 1]);
+    }
+
+    /// Answers a list of [`Ray`]s with one `u32` each: 1 the way is free, 0 it is not.
+    /// A ray of length 0 gets 1.
+    ///
+    /// The list has `each` rays for every pixel of a picture of this `size`, those of one pixel
+    /// together. That decides only in which order the card works, never an answer; any other list
+    /// is a picture of one row with one ray for each pixel.
+    #[track_caller]
+    pub fn shadow(&self, g: &mut Graph, rays: BufferId, free: BufferId, size: [u32; 2], each: u32) {
+        let threads = [size[0], size[1] * each, 1];
+        let count = size[0] * size[1] * each;
         let kernel = self.kernels.shadow.clone();
-        self.ask(g, "shadow", &kernel, rays, [row, threads[1]], count, SHADOW)
+        self.ask(
+            g, "shadow", &kernel, rays, size, count, SHADOW, false, false,
+        )
+        .write("free", free)
+        .threads(threads);
+    }
+
+    /// As [`Now::shadow`], but only pieces that light does not notice stand in the way: is there one between the camera
+    /// and what it saw before? Their boxes count, without the relief, so the answer may be a wrong no, but never a wrong yes.
+    #[track_caller]
+    pub fn unlit(&self, g: &mut Graph, rays: BufferId, free: BufferId, size: [u32; 2], each: u32) {
+        let threads = [size[0], size[1] * each, 1];
+        let count = size[0] * size[1] * each;
+        let kernel = self.kernels.shadow.clone();
+        self.ask(g, "unlit", &kernel, rays, size, count, CAMERA, true, false)
             .write("free", free)
             .threads(threads);
     }
@@ -714,6 +861,8 @@ impl Now {
         size: [u32; 2],
         count: u32,
         seen: u32,
+        only_unlit: bool,
+        goes_on: bool,
     ) -> rendom_graph::PassBuilder<'g> {
         let moment = self.moment.expect("Now::sample comes before the questions");
         let now = self.now.unwrap_or_else(|| g.buffer(&self.unused_now));
@@ -725,14 +874,28 @@ impl Now {
             steps: self.steps,
             field_high: moment.field[1],
             planes: self.plane_count,
-            has_flying: u32::from(!self.flying_ranges.is_empty()),
+            has_flying: u32::from(!self.only_landed && !self.flying_ranges.is_empty()),
             has_landed: u32::from(!self.landed_ranges.is_empty()),
             rays: count,
             pixel: moment.pixel,
             seen,
-            unused: [0; 3],
+            seen_dull: LIGHT,
+            // no light asks for them, and the pass `unlit` asks for nothing else
+            has_unlit: u32::from(
+                seen != SHADOW && !self.only_landed && !self.unlit_ranges.is_empty(),
+            ),
+            only_unlit: u32::from(only_unlit),
+            each: count / (size[0] * size[1]).max(1),
+            widest: self.bodies.map_or(0.0, |(_, widest, _)| widest),
+            has_boxes: u32::from(self.bodies.is_none_or(|(.., boxes)| boxes)),
+            goes_on: u32::from(goes_on),
         };
-        let pass = g.pass(name, kernel);
+        let mut pass = g.pass(name, kernel);
+        if let Some((buffers, ..)) = self.bodies {
+            for (name, buffer) in crate::bodies::NAMES.into_iter().zip(buffers) {
+                pass = pass.read(name, buffer);
+            }
+        }
         let pass = match moment.values {
             Some(values) if kernel.layout().param(VALUES).is_some() => pass.read(VALUES, values),
             _ => pass,
@@ -740,6 +903,7 @@ impl Now {
         pass.constants("params", &params)
             .read("flying", self.flying)
             .read("landed", self.landed)
+            .read("unlit", self.unlit)
             .read("rest", self.graph_rest)
             .read("now", now)
             .read("depths", self.relief[0])

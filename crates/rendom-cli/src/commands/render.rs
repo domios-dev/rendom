@@ -10,29 +10,29 @@ use crate::commands::{
     default_job_dir_for_scene, default_out_dir, format_extension, frame_file_path, load_time, log,
     of_job, of_output, parse_range, read_scene_revision, shown, total_frames, usage_error,
 };
+use crate::commands::drawn::{Drawn, OtherEngine, identities, kept, ranges, verify_existing_frame};
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use rendom_check::{IntegrityConfig, check_frame};
 use rendom_core::{Envelope, Error, Failure};
 use rendom_gpu::{Device, DeviceOptions, Speed};
 use rendom_jobs::{
     ClaimStatus, DrawError, FailedFrame, FrameOrder, FrameRecord, FrameSpec, FrameTicket,
-    JobConfig, JobMode, JobQueue, JobSpec, OutputCheck, Progress, TicketFail, TicketFinish,
+    JobConfig, JobMode, JobQueue, JobSpec, Progress, TicketFail, TicketFinish, recorded_frames,
 };
 use rendom_output::{
     ExrWriteOptions, FrameWriteJob, FrameWriter, FrameWriterConfig, OutputError, OutputTarget,
-    PngCompression, PngWriteOptions, cleanup_temp_files, write_atomically,
+    PngCompression, PngWriteOptions, cleanup_temp_files, rescue_finished_videos,
+    write_atomically,
 };
-use rendom_render::{FileFormat, Film, FrameInputs, Quality, Renderer, Started, for_file};
-use rendom_scene::Scene;
+use rendom_render::{FileFormat, Film, Quality, Renderer, Started, for_file};
+use crate::load::{self, Loaded};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-const ENGINE_ID: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
-const TRACING_ID: &str = "simple, instances, rebuild, query";
 const GPU_IN_FLIGHT_LIMIT: usize = 2;
 const WRITER_WORKERS: usize = 2;
 const WRITER_MAX_WAITING: usize = 4;
@@ -42,9 +42,9 @@ const RENDER_ARGS: &[Arg] = &[
     Arg {
         name: "--scene",
         value: "FILE",
-        required: true,
+        required: false,
         unit: "path",
-        default: "none (required)",
+        default: "scene.json in this folder",
         about: "Scene JSON file (schema rendom.scene/1).",
     },
     Arg {
@@ -52,8 +52,8 @@ const RENDER_ARGS: &[Arg] = &[
         value: "FILE",
         required: false,
         unit: "path",
-        default: "time.json beside --scene",
-        about: "Film time JSON or clock.json file; defaults to time.json beside the scene.",
+        default: "clock.json beside --scene, else time.json there",
+        about: "Times of the film: a clock.json or a plain time file.",
     },
     Arg {
         name: "--range",
@@ -86,6 +86,14 @@ const RENDER_ARGS: &[Arg] = &[
         unit: "full or gentle",
         default: "full",
         about: "GPU pacing mode: full speed or gentle to keep the desktop responsive.",
+    },
+    Arg {
+        name: "--memory",
+        value: "WHAT",
+        required: false,
+        unit: "on or off",
+        default: "on",
+        about: "Keep the light of resting things on the card between frames of a shot with a still camera (about 1 GB at final quality). Every frame is the same with it and without it; off only takes longer.",
     },
     Arg {
         name: "--order",
@@ -123,6 +131,21 @@ const RENDER_ARGS: &[Arg] = &[
 
 const RENDER_ERRORS: &[ErrorDoc] = &[
     ErrorDoc {
+        code: "table.stale",
+        failure: Failure::Refused,
+        when: "Script, parameters or size of an object have changed since its table was made; the answer names the command.",
+    },
+    ErrorDoc {
+        code: "place.twice",
+        failure: Failure::Refused,
+        when: "Two keys fix one direction of an object; layout errors name file and line.",
+    },
+    ErrorDoc {
+        code: "part.box",
+        failure: Failure::Refused,
+        when: "The members of a part do not fill the size that the object gives.",
+    },
+    ErrorDoc {
         code: "cli.usage",
         failure: Failure::Usage,
         when: "Missing --scene, unknown or duplicate flag, invalid --mode/--order/--range/--max-attempts.",
@@ -145,7 +168,7 @@ const RENDER_ERRORS: &[ErrorDoc] = &[
     ErrorDoc {
         code: "job.concurrent_spec_mismatch",
         failure: Failure::Conflict,
-        when: "Another live process is running a different scene, range, or quality in the same --job directory.",
+        when: "Another job runs in this --job.",
     },
     ErrorDoc {
         code: "shader.compile",
@@ -155,7 +178,12 @@ const RENDER_ERRORS: &[ErrorDoc] = &[
     ErrorDoc {
         code: "job.frame_failed",
         failure: Failure::Engine,
-        when: "One or more frames exhausted all draw/write attempts and were not marked finished.",
+        when: "A frame failed at every try.",
+    },
+    ErrorDoc {
+        code: "job.frame_stuck",
+        failure: Failure::Engine,
+        when: "Two workers hang on one frame.",
     },
     ErrorDoc {
         code: "output.io_error",
@@ -181,7 +209,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["render", Quality::NAMES[0]],
         topic: "rendering",
         summary: "Render or resume a draft-quality frame sequence through the crash-safe job queue.",
-        usage: "rendom render draft --scene FILE [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        usage: "rendom render draft [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
             command: "rendom render draft --scene scene.json --range 0f..2f --out out/draft",
@@ -197,7 +225,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["render", Quality::NAMES[1]],
         topic: "rendering",
         summary: "Render or resume a look-quality frame sequence through the crash-safe job queue.",
-        usage: "rendom render look --scene FILE [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        usage: "rendom render look [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
             command: "rendom render look --scene scene.json --range 0f..1f --out out/look",
@@ -213,7 +241,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["render", Quality::NAMES[2]],
         topic: "rendering",
         summary: "Render or resume a final-quality frame sequence through the crash-safe job queue.",
-        usage: "rendom render final --scene FILE [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        usage: "rendom render final [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
             command: "rendom render final --scene scene.json --range 0f..2f --out out/final",
@@ -246,6 +274,7 @@ struct Asked {
     mode: JobMode,
     order: FrameOrder,
     max_attempts: u32,
+    memory: bool,
     dry_run: bool,
 }
 
@@ -259,6 +288,7 @@ impl Asked {
         let mut mode_str: Option<String> = None;
         let mut order_str: Option<String> = None;
         let mut max_attempts_str: Option<String> = None;
+        let mut memory: Option<String> = None;
         let mut dry_run = false;
 
         let mut iter = words.iter();
@@ -280,6 +310,7 @@ impl Asked {
                 "--mode" => &mut mode_str,
                 "--order" => &mut order_str,
                 "--max-attempts" => &mut max_attempts_str,
+                "--memory" => &mut memory,
                 _ => return Err(usage_error(format!("unknown flag \"{word}\""), usage)),
             };
             let value = iter
@@ -291,9 +322,7 @@ impl Asked {
             }
         }
 
-        let scene = PathBuf::from(
-            scene.ok_or_else(|| usage_error("--scene is required", usage))?,
-        );
+        let scene = PathBuf::from(scene.unwrap_or_else(|| "scene.json".to_owned()));
         let out_dir = out.map_or_else(|| default_out_dir(quality_name), PathBuf::from);
         let job_dir =
             job.map_or_else(|| default_job_dir_for_scene(&out_dir, &scene), PathBuf::from);
@@ -334,7 +363,19 @@ impl Asked {
                 })?,
         };
 
+        let memory = match memory.as_deref() {
+            None | Some("on") => true,
+            Some("off") => false,
+            Some(other) => {
+                return Err(usage_error(
+                    format!("unknown --memory \"{other}\" (expected on or off)"),
+                    usage,
+                ));
+            }
+        };
+
         Ok(Self {
+            memory,
             scene,
             time: time.map(PathBuf::from),
             range,
@@ -369,14 +410,16 @@ enum WriteOutcome {
 
 fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec<String>), Error> {
     let wall_start = Instant::now();
-    let scene = Scene::load_file(&asked.scene)?;
-    let loaded_time = load_time(Some(&asked.scene), asked.time.as_deref(), usage)?;
+    let read_time = || load_time(Some(&asked.scene), asked.time.as_deref(), usage);
+    let loaded = load::scene(&asked.scene, || Ok(read_time()?.time.strikes))?;
+    let scene = &loaded.scene;
+    let loaded_time = read_time()?;
     let time = &loaded_time.time;
     if let Some(err) = Error::all(scene.check_time(time)) {
         return Err(err);
     }
     let quality = Quality::named(quality_name)?;
-    if let Some(err) = Error::all(quality.check(&scene)) {
+    if let Some(err) = Error::all(quality.check(scene)) {
         return Err(err);
     }
 
@@ -389,6 +432,7 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
     if asked.dry_run {
         return dry_run_answer(
             asked,
+            &loaded,
             quality_name,
             &quality,
             &loaded_time,
@@ -397,7 +441,11 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         );
     }
 
-    // Remove leftover temp files from any previously killed process without touching live peers.
+    // What a killed process left: a whole film gets a normal name, unfinished files go. Files of
+    // live peers are not touched.
+    for film in rescue_finished_videos(&asked.out_dir).map_err(of_output)? {
+        log("output", format!("a stopped export left a whole film; kept as {}", shown(&film)));
+    }
     let cleaned_temps = cleanup_temp_files(&asked.out_dir).map_err(of_output)?;
     if cleaned_temps > 0 {
         log(
@@ -428,31 +476,20 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
 
     let folder = asked.scene.parent().unwrap_or(Path::new("."));
     let film = Film {
-        scene: &scene,
+        scene,
         time,
         folder,
     };
     let mut renderer = Renderer::new(&gpu, film, &quality)?;
+    if !asked.memory {
+        renderer.remember(0);
+    }
     let shaders = renderer.shaders().to_vec();
     log("shader", format!("compiled from {} files", shaders.len()));
 
-    let mut frame_specs = Vec::with_capacity(frame_count as usize);
-    for frame in start_frame..end_frame {
-        let identity = FrameInputs {
-            frame,
-            scene: &scene,
-            time,
-            shaders: &shaders,
-            quality: &quality,
-            caches: &[],
-            engine: ENGINE_ID,
-            tracing: TRACING_ID,
-        }
-        .identity()
-        .0
-        .to_vec();
-        frame_specs.push(FrameSpec::new(frame, identity));
-    }
+    let identities = identities(scene, time, &shaders, renderer.caches(), &quality, start_frame..end_frame)?;
+    let frame_specs = (start_frame..end_frame).zip(identities);
+    let frame_specs = frame_specs.map(|(frame, own)| FrameSpec::new(frame, kept(&own))).collect();
 
     let job_spec = JobSpec::new(frame_specs).with_config(JobConfig {
         mode: asked.mode,
@@ -462,6 +499,8 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         ..JobConfig::default()
     });
 
+    // read before the first new frame takes the place of an old one
+    let records = recorded_frames(&asked.job_dir).map_err(of_job)?;
     let out_dir_for_verify = asked.out_dir.clone();
     let file_format = quality.file;
     let queue = JobQueue::open_with_verify(&asked.job_dir, job_spec, move |rec: &FrameRecord| {
@@ -477,10 +516,15 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         start_frame,
         end_frame,
         read_scene_revision(&asked.scene),
+        &shaders,
     )?;
 
     let plan = queue.plan().clone();
     log("jobs", &plan.summary_message);
+    let other_engine = OtherEngine::among(&plan.out_of_date, &records);
+    if !other_engine.frames.is_empty() {
+        log("jobs", other_engine.words());
+    }
 
     if plan.nothing_to_draw {
         let progress = queue.progress().map_err(of_job)?;
@@ -490,7 +534,7 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         );
         log("cli", &message);
         let next = next_commands(asked, quality_name, start_frame, end_frame);
-        let data = json!({
+        let mut data = json!({
             "dry_run": false,
             "scene": shown(&asked.scene),
             "time": shown(&loaded_time.path),
@@ -518,6 +562,7 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
             "passes": [],
             "card": {"name": card_info.name, "driver": card_info.driver},
         });
+        loaded.tell(&mut data);
         return Ok((data, next));
     }
 
@@ -533,6 +578,11 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
     let mut drawn_by_this_worker: u64 = 0;
     let mut late_ignored: u64 = 0;
     let mut total_gpu_ms: f64 = 0.0;
+    // frames that read something from the memory, the samples they read, and the most bytes it took
+    let mut remembered: (u64, u64, u64) = (0, 0, 0);
+    // why the other frames read nothing or not all, and the least room on the card
+    let mut forgotten: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut least_room = u64::MAX;
     let mut pass_totals: BTreeMap<String, (f64, u64)> = BTreeMap::new();
     let mut first_gpu_start: Option<Instant> = None;
     let mut last_gpu_finish: Option<Instant> = None;
@@ -611,6 +661,13 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
                 Ok(drawn) => {
                     last_gpu_finish = Some(Instant::now());
                     total_gpu_ms += drawn.report.gpu_ms;
+                    remembered.0 += u64::from(drawn.remembered.read > 0);
+                    remembered.1 += u64::from(drawn.remembered.read);
+                    remembered.2 = remembered.2.max(drawn.remembered.bytes);
+                    least_room = least_room.min(drawn.remembered.room);
+                    if !drawn.remembered.why.is_empty() {
+                        *forgotten.entry(drawn.remembered.why).or_default() += 1;
+                    }
                     for p in &drawn.report.passes {
                         let entry = pass_totals.entry(p.name.clone()).or_insert((0.0, 0));
                         entry.0 += p.ms;
@@ -838,18 +895,25 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         .map(|(name, (ms, runs))| json!({ "name": name, "ms": ms, "runs": runs }))
         .collect();
 
-    let status_message = format!(
-        "Finished {}/{} frames (this worker drew {}, {:.1} frames/h, GPU idle {:.1}%).",
+    let mut status_message = format!(
+        "Finished {}/{} frames (this worker drew {}, {} of them with remembered light, {:.1} frames/h, GPU idle {:.1}%).",
         progress.done,
         progress.total,
         drawn_by_this_worker,
+        remembered.0,
         progress.frames_per_hour,
         gpu_idle_share * 100.0,
     );
+    if !other_engine.frames.is_empty() {
+        status_message += &format!(
+            " {} of the frames were drawn anew because another version of the engine had drawn them.",
+            other_engine.frames.len()
+        );
+    }
     log("cli", &status_message);
 
     let next = next_commands(asked, quality_name, start_frame, end_frame);
-    let data = json!({
+    let mut data = json!({
         "dry_run": false,
         "scene": shown(&asked.scene),
         "time": shown(&loaded_time.path),
@@ -868,8 +932,11 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         "status_message": status_message,
         "drawn_by_this_worker": drawn_by_this_worker,
         "late_results_ignored": late_ignored,
+        "by_another_engine": other_engine.json(),
         "plan": plan_json(&plan),
         "progress": progress_json(&progress),
+        "remembered": {"frames": remembered.0, "samples": remembered.1, "bytes": remembered.2,
+            "others": forgotten, "least_room": if least_room == u64::MAX { 0 } else { least_room }},
         "gpu_ms": total_gpu_ms,
         "gpu_idle_ms": gpu_idle_ms,
         "loop_wall_ms": loop_wall_ms,
@@ -878,6 +945,7 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         "passes": passes,
         "card": {"name": card_info.name, "driver": card_info.driver},
     });
+    loaded.tell(&mut data);
     Ok((data, next))
 }
 
@@ -994,59 +1062,29 @@ fn build_output_target(path: PathBuf, format: FileFormat) -> OutputTarget {
     }
 }
 
-/// Checks that a previously recorded frame file is present, non-empty, and starts with valid
-/// PNG or OpenEXR magic bytes.
-fn verify_existing_frame(out_dir: &Path, frame: u32, format: FileFormat) -> OutputCheck {
-    let path = frame_file_path(out_dir, frame, format);
-    let Ok(meta) = std::fs::metadata(&path) else {
-        return OutputCheck::Missing(format!("{} is missing on disk", shown(&path)));
-    };
-    if !meta.is_file() || meta.len() < 8 {
-        return OutputCheck::Missing(format!("{} is empty or not a regular file", shown(&path)));
-    }
-    let Ok(mut f) = std::fs::File::open(&path) else {
-        return OutputCheck::Missing(format!("{} cannot be opened", shown(&path)));
-    };
-    let mut magic = [0u8; 8];
-    if f.read_exact(&mut magic).is_err() {
-        return OutputCheck::Missing(format!("{} is truncated", shown(&path)));
-    }
-    let magic_ok = match format {
-        FileFormat::Png8Fast | FileFormat::Png16Small => {
-            magic == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
-        }
-        FileFormat::Exr => magic[..4] == [0x76, 0x2F, 0x31, 0x01],
-    };
-    if !magic_ok {
-        return OutputCheck::Missing(format!(
-            "{} does not have a valid {} header",
-            shown(&path),
-            format_extension(format)
-        ));
-    }
-    OutputCheck::Valid
-}
-
 /// Pure read-only dry run: validates everything and reports what would happen without creating
 /// any directories, files, or caches.
 fn dry_run_answer(
     asked: &Asked,
+    loaded: &Loaded,
     quality_name: &str,
     quality: &Quality,
     loaded_time: &crate::commands::LoadedTime,
     start_frame: u32,
     end_frame: u32,
 ) -> Result<(Value, Vec<String>), Error> {
-    let mut existing = 0u32;
-    let mut missing = 0u32;
-    for frame in start_frame..end_frame {
-        match verify_existing_frame(&asked.out_dir, frame, quality.file) {
-            OutputCheck::Valid => existing += 1,
-            OutputCheck::Missing(_) => missing += 1,
-        }
-    }
+    let drawn = Drawn::look(
+        &loaded.scene,
+        &asked.scene,
+        &loaded_time.time,
+        quality,
+        start_frame..end_frame,
+        &asked.out_dir,
+        &asked.job_dir,
+    )?;
+    let nothing = drawn.to_draw() == 0;
     let resume_cmd = resume_command_line(asked, quality_name, start_frame, end_frame);
-    let data = json!({
+    let mut data = json!({
         "dry_run": true,
         "scene": shown(&asked.scene),
         "time": shown(&loaded_time.path),
@@ -1058,13 +1096,22 @@ fn dry_run_answer(
         "job_dir": shown(&asked.job_dir),
         "range": [start_frame, end_frame],
         "frame_count": end_frame - start_frame,
-        "existing_files": existing,
-        "missing_files": missing,
+        "nothing_to_draw": nothing,
+        "status_message": match nothing {
+            true => "All frames are up to date; nothing to draw.".to_owned(),
+            false => format!("{} would be drawn: {}.", drawn.to_draw(), drawn.words()),
+        },
+        "frames": drawn.json(),
         "size": quality.size,
         "samples": quality.samples,
         "format": format_extension(quality.file),
     });
-    Ok((data, vec![resume_cmd]))
+    loaded.tell(&mut data);
+    let next = match nothing {
+        true => next_commands(asked, quality_name, start_frame, end_frame),
+        false => vec![resume_cmd],
+    };
+    Ok((data, next))
 }
 
 fn write_job_manifest(
@@ -1075,6 +1122,7 @@ fn write_job_manifest(
     start_frame: u32,
     end_frame: u32,
     scene_revision: u64,
+    shaders: &[(String, rendom_core::Digest)],
 ) -> Result<(), Error> {
     let manifest_path = asked.job_dir.join("job.json");
     let manifest = json!({
@@ -1082,6 +1130,7 @@ fn write_job_manifest(
         "scene": shown(&asked.scene),
         "time": shown(&loaded_time.path),
         "time_from_default": loaded_time.defaulted,
+        "time_digest": crate::commands::time_digest(&loaded_time.time),
         "scene_revision": scene_revision,
         "clock_revision": loaded_time.clock_revision,
         "quality": quality_name,
@@ -1094,6 +1143,9 @@ fn write_job_manifest(
         "samples": quality.samples,
         "format": format_extension(quality.file),
         "rate": [loaded_time.time.rate.parts().0, loaded_time.time.rate.parts().1],
+        "folder": std::env::current_dir().map(|folder| shown(&folder)).unwrap_or_default(),
+        "engine": rendom_render::ENGINE,
+        "shaders": shaders.iter().map(|(file, _)| file).collect::<Vec<_>>(),
     });
     let mut bytes = serde_json::to_vec_pretty(&manifest).expect("manifest json serializes");
     bytes.push(b'\n');
@@ -1122,12 +1174,21 @@ fn plan_json(plan: &rendom_jobs::JobPlan) -> Value {
         "total": plan.total,
         "up_to_date": plan.up_to_date,
         "missing_count": plan.missing.len(),
+        "missing_ranges": ordered_ranges(&plan.missing),
         "out_of_date_count": plan.out_of_date.len(),
+        "out_of_date_ranges": ordered_ranges(&plan.out_of_date),
         "corrupt_records": plan.corrupt_records.len(),
         "missing_outputs": plan.missing_outputs.len(),
         "nothing_to_draw": plan.nothing_to_draw,
         "summary": plan.summary_message,
     })
+}
+
+/// The plan lists frames in the order in which they are drawn.
+fn ordered_ranges(frames: &[u32]) -> Vec<String> {
+    let mut frames = frames.to_vec();
+    frames.sort_unstable();
+    ranges(&frames)
 }
 
 fn progress_json(progress: &Progress) -> Value {
@@ -1162,6 +1223,9 @@ fn resume_command_line(
     }
     if asked.mode == JobMode::Gentle {
         parts.push("--mode gentle".to_owned());
+    }
+    if !asked.memory {
+        parts.push("--memory off".to_owned());
     }
     parts.join(" ")
 }

@@ -1,59 +1,34 @@
-# Places, Axes, and Turns
+# Places, Relations, and Turns
 
-RENDOM uses a right-handed world in metres:
-- `+X` is right in the picture.
-- `+Y` is forward (away from a camera looking from `-Y` towards `+Y`).
-- `+Z` is up. `X cross Y = Z`.
+Place objects by relations (`on`, `left_of`, `front_of`), by screen position (`screen`), or by metre coordinates (`at`).
 
-## Example: resting, stacking, and turning
+## Example
 
-```json scene
-{
-  "schema": "rendom.scene/1",
-  "name": "places_demo",
-  "frame": [1080, 1920],
-  "seed": 1,
-  "objects": [
-    {"name": "floor", "class": "stage", "size": [40, 40, 0.2], "at": [0, 0, -0.1], "look": "dark", "build": {"kind": "plane"}},
-    {"name": "base", "class": "block", "size": [2.0, 1.2, 0.8], "at": [0.0, 0.0, 0.4], "look": "stone"},
-    {"name": "top_box", "class": "block", "size": [0.8, 0.8, 0.6], "at": [0.0, 0.0, 1.1], "yaw": 30, "look": "warm"},
-    {"name": "side_box", "class": "block", "size": [0.6, 0.6, 1.0], "at": [1.5, 0.0, 0.5], "look": "stone"}
-  ],
-  "looks": {
-    "dark": {"kind": "material.plain", "values": {"colour": [0.03, 0.035, 0.045], "roughness": 0.5}},
-    "stone": {"kind": "material.slate"},
-    "warm": {"kind": "material.plain", "values": {"colour": [0.55, 0.35, 0.18], "roughness": 0.7}},
-    "sun": {"kind": "light.key", "values": {"direction": [-0.5, -0.6, 0.62], "colour": [1.0, 0.93, 0.84], "strength": 2.4}}
-  },
-  "shots": [
-    {"name": "s1", "from": 0, "to": 1, "shutter": 0, "camera": [
-      {"at": 0, "pos": [0, -7, 2.0], "target": [0.3, 0, 0.7], "vfov": 34}
-    ]}
-  ]
-}
+```sh gpu
+rendom scene new --name place_demo --by anna
+rendom scene add keep class=tower size=[8,8,20] on=ground --by anna
+rendom scene add west class=wall size=[6,6,11] on=ground left_of=keep gap=2 yaw=30 --by anna
+rendom frame --scene scene.json --at 0f
 ```
 
-Omitting `"build"` makes a solid box. Omitting `"focus"` in a camera key defaults to `1.0 m` (with `aperture: 0`, everything is sharp).
+```json expect
+{"ok": true, "command": "frame", "data": {"frame": 0, "check": {"verdict": "pass"}}}
+```
 
-## Computing `at` (box middle)
+## Five values
 
-`at` is always the centre `[x, y, z]` of the object's box in metres:
-- Floor plane at `z = 0`: `"size": [40, 40, 0.2], "at": [0, 0, -0.1], "build": {"kind": "plane"}`.
-  A plane sits on the TOP face of its box (`-0.1 + 0.2 / 2 = 0.0 m`).
-- Standing on `z = 0`: set `at[2] = size[2] / 2`. Example: `base` (`height = 0.8 m`) has `at[2] = 0.4 m`.
-- Stacking B on A: set `B.at[2] = A.at[2] + A.size[2] / 2 + B.size[2] / 2`.
-  Example: `top_box` (`height = 0.6 m`) on `base` (`top = 0.8 m`) has `at[2] = 0.8 + 0.3 = 1.1 m`.
-- Side-by-side (`yaw = 0`) with a `gap` in metres:
-  `B.at[0] = A.at[0] + A.size[0] / 2 + gap + B.size[0] / 2`.
-  Example: `side_box` right of `base` with `0.2 m` gap: `0 + 1.0 + 0.2 + 0.3 = 1.5 m`.
+- `on`, `left_of`, `right_of`, `front_of`, `behind`: place against a neighbour (`gap` default `0` m, `lift` default `0` m, `aside` `[x,y]` nudges).
+- `<name>.screen.x` & `screen.at`: horizontal screen centre (`0` left to `100` right) at `screen.at`; `front_of`/`behind` sets depth.
+- `<name>.yaw` (default `0` deg): turn around vertical `+Z`, counterclockwise from above (`0` straight, `30` turned left).
+- `<name>.align` & `inside`: `align.back=keep` matches faces; `inside.left=2` steps inward from the edge of what it stands on.
+- `<name>.at` & `into`: `[right, away from the camera, up]` box **middle** in metres; `into` lists neighbours allowed to cut into.
 
-## Turns (`yaw`) and rotated footprints
+What is there already: `rendom scene show`. All values: `rendom guide parts`, `rendom guide changing`, `rendom help scene move`.
 
-- `yaw` turns an object around Z in degrees, counterclockwise seen from above (`+Z`). Default is `0`.
-- When a box is turned (`yaw != 0`, `r = radians(yaw)`), its world half-width along X is:
-  `half_x = 0.5 * (size[0] * |cos(r)| + size[1] * |sin(r)|)`
-  and along Y is `half_y = 0.5 * (size[0] * |sin(r)| + size[1] * |cos(r)|)`.
-  Use `half_x` / `half_y` instead of `size[0] / 2` when placing a neighbour beside a turned box.
-- For `pieces` and `points`, `rest_place`, `rest_turn`, and `start_place` in `table` are in object space (relative to `at`, unturned). Moving `at` or changing `yaw` moves all pieces together.
+## Picture
 
-Next: `rendom guide camera`, `rendom guide looking`.
+Run `rendom guide places --picture` to write `places.png` from the example above (the keep and the 30-degree turned wall to its left).
+
+## Usual mistake
+
+- Fixing one axis twice (`place.twice`) or overlapping another object (`place.overlap`): `gap=0` touches cleanly; list intentional cuts in `into`.

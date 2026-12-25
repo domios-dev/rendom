@@ -3,6 +3,7 @@
 mod stage;
 
 use rendom_check::{PreviewFinalConfig, Verdict, check_preview_vs_final};
+use rendom_image::Image;
 use serde_json::{Value, json};
 use stage::{Play, Player, card, load, play};
 use std::path::{Path, PathBuf};
@@ -114,18 +115,225 @@ fn shadows_come_from_every_kind_of_light() {
 #[test]
 fn the_same_frame_is_the_same() {
     let gpu = gpu();
-    let tower = load("tower", &[]).unwrap();
-    let size = [270, 480];
-    let mut one = Player::new(&gpu, &tower).unwrap();
-    let a = one.draw(69, size, 4).unwrap();
-    let other = one.draw(112, size, 4).unwrap();
-    let again = one.draw(69, size, 4).unwrap();
-    assert!(a.linear == again.linear && a.picture == again.picture);
-    assert!(a.linear != other.linear);
-    // a new process begins with the later frame
-    let mut two = Player::new(&gpu, &tower).unwrap();
-    assert!(two.draw(112, size, 4).unwrap().picture == other.picture);
-    assert!(two.draw(69, size, 4).unwrap().picture == a.picture);
+    // all pixels alike, and samples that follow the noise of the frame
+    for (focus, size, samples) in [(0, [270, 480], 4), (1, [360, 640], 20)] {
+        let tower = load("tower", &[format!("finish.focus={focus}")]).unwrap();
+        let mut one = Player::new(&gpu, &tower).unwrap();
+        let a = one.draw(69, size, samples).unwrap().linear;
+        let other = one.draw(112, size, samples).unwrap().linear;
+        let same = |what: &str, a: &[[f32; 3]], b: &[[f32; 3]]| {
+            let differ: Vec<usize> = (0..a.len()).filter(|i| a[*i] != b[*i]).collect();
+            let first = differ.first().map(|i| (i, a[*i], b[*i]));
+            let count = differ.len();
+            assert!(
+                count == 0,
+                "focus {focus}, {what}: {count} pixels, first {first:?}"
+            );
+        };
+        same(
+            "drawn again",
+            &one.draw(69, size, samples).unwrap().linear,
+            &a,
+        );
+        assert!(a != other);
+        // a new process begins with the later frame
+        let mut two = Player::new(&gpu, &tower).unwrap();
+        let later = two.draw(112, size, samples).unwrap().linear;
+        same("the later one first", &later, &other);
+        let earlier = two.draw(69, size, samples).unwrap().linear;
+        same("the earlier one after it", &earlier, &a);
+    }
+}
+
+/// Sending the samples to the noise changes the noise and not the picture, for tiles of both sizes.
+#[test]
+fn samples_that_follow_the_noise_show_the_same_picture() {
+    let gpu = gpu();
+    for size in [[360, 640], [540, 960]] {
+        let [alike, focused] = [0, 1].map(|focus| {
+            let there = load("window", &[format!("finish.focus={focus}")]).unwrap();
+            let mut player = Player::new(&gpu, &there).unwrap();
+            player.draw(0, size, 64).unwrap()
+        });
+        assert!(alike.picture != focused.picture, "the plan did not run");
+        let (a, b) = (alike.image().unwrap(), focused.image().unwrap());
+        let result = check_preview_vs_final(&a, &b, PreviewFinalConfig::default());
+        println!(
+            "{size:?}: mean {:.2}, worst block {:.2} of 255",
+            result.metrics.mean_diff_255, result.metrics.max_block_diff_255
+        );
+        assert_eq!(result.verdict, Verdict::Pass, "{}", result.to_json());
+    }
+}
+
+/// Smoothing the light from all around takes noise away and moves no light: nearer to a picture of many samples, and
+/// the same in its blocks.
+#[test]
+fn smoothed_light_is_nearer_to_many_samples() {
+    let gpu = gpu();
+    let size = [360, 640];
+    let draw = |soften: f32, samples| {
+        let set = [format!("finish.soften={soften}"), "finish.grain=0".into()];
+        let there = load("tower", &set).unwrap();
+        let mut player = Player::new(&gpu, &there).unwrap();
+        player.draw(112, size, samples).unwrap()
+    };
+    let many = draw(0.0, 512);
+    let far = |a: &stage::Picture| {
+        let all = a
+            .picture
+            .iter()
+            .flatten()
+            .zip(many.picture.iter().flatten());
+        all.map(|(a, b)| f64::from(a - b).powi(2)).sum::<f64>()
+    };
+    let (plain, smooth) = (draw(0.0, 16), draw(1.0, 16));
+    println!("error smoothed / plain: {:.2}", far(&smooth) / far(&plain));
+    assert!(far(&smooth) < 0.9 * far(&plain));
+    let (a, b) = (many.image().unwrap(), smooth.image().unwrap());
+    let result = check_preview_vs_final(&a, &b, PreviewFinalConfig::default());
+    assert_eq!(result.verdict, Verdict::Pass, "{}", result.to_json());
+}
+
+/// Single bright dots in water go, their light stays, and what the camera sees itself is not touched to the bit.
+#[test]
+fn calm_water_spreads_dots_and_keeps_their_light() {
+    let gpu = gpu();
+    let size = [540, 960];
+    let draw = |calm: f32| {
+        // glass and wet ledges are mirrors too: here only the water is one
+        let dull = ["finish.grain=0", "flame.roughness=1", "slate.wet=0"].map(String::from);
+        let mut set = vec![format!("finish.calm_water={calm}")];
+        set.extend(dull);
+        let there = load("water", &set).unwrap();
+        let mut player = Player::new(&gpu, &there).unwrap();
+        player.draw(0, size, 8).unwrap()
+    };
+    let (plain, calm) = (draw(0.0), draw(1.0));
+    let wall = (size[0] * 500) as usize;
+    assert!(
+        plain.linear[..wall] == calm.linear[..wall],
+        "the wall changed"
+    );
+    let sum = |p: &stage::Picture| {
+        let all = p.linear.iter().flatten();
+        all.map(|v| f64::from(*v)).sum::<f64>()
+    };
+    let (a, b) = (sum(&plain), sum(&calm));
+    assert!((a - b).abs() < 1e-5 * a, "light {a} became {b}");
+    let bright = |p: &stage::Picture, i: usize| p.picture[i].iter().copied().fold(0.0, f32::max);
+    let dots = |p: &stage::Picture| {
+        let wide = size[0] as usize;
+        let inner = (wall..p.picture.len() - wide).filter(|i| (1..wide - 1).contains(&(i % wide)));
+        let alone = |i: &usize| {
+            let around = [i - wide - 1, i - wide, i - wide + 1, i - 1];
+            let around = around
+                .into_iter()
+                .chain([i + 1, i + wide - 1, i + wide, i + wide + 1]);
+            bright(p, *i) - around.map(|j| bright(p, j)).fold(0.0, f32::max) > 40.0 / 255.0
+        };
+        inner.filter(alone).count()
+    };
+    let (many, few) = (dots(&plain), dots(&calm));
+    println!("single dots: {many}, spread {few}");
+    assert!(many > 100 && few * 4 < many);
+}
+
+/// A thing before the light throws a dark shaft through the fog towards the eye. Without the thing the shaft is gone,
+/// and a shaft takes only light that shone.
+#[test]
+fn a_thing_throws_a_shaft_through_the_fog() {
+    // the camera looks towards the light; the plate stands above its sight and shades the fog before it
+    let fog = |shafts: f32| {
+        json!({"it": {"kind": "light.key", "values": {"direction": [0, 1, 0.5], "strength": [1], "size": [0.5]}},
+            "air": {"kind": "air.fog", "values": {"haze": [0], "dense": [0.02], "height": [500], "patches": [0], "key": [1], "far": [40], "colour": [0, 0, 0], "shafts": [shafts]}}})
+    };
+    let plate = json!({"name": "plate", "class": "block", "size": [60, 0.2, 16], "at": [0, 20, 18.5], "look": "white"});
+    let draw = |shafts: f32, more: &[Value]| {
+        let mut p = floor(fog(shafts), more);
+        p.scene.shots[0].camera[0].camera.pos = [0.0, 0.0, 5.0];
+        p.scene.shots[0].camera[0].camera.target = [0.0, 10.0, 5.0];
+        light(&p, 256)[1]
+    };
+    let there = std::slice::from_ref(&plate);
+    let (lit, open, dark, none) = (
+        draw(0.0, &[]),
+        draw(1.0, &[]),
+        draw(1.0, there),
+        draw(0.0, there),
+    );
+    println!(
+        "fog {lit:.4}, with shafts {open:.4}, behind the plate {dark:.4}, without shafts {none:.4}"
+    );
+    assert!(
+        (open - lit).abs() < 0.01 * lit,
+        "nothing stands there, but light is missing"
+    );
+    assert!((none - lit).abs() < 0.01 * lit, "a shaft without `shafts`");
+    // the shadow ends where the light passes below the plate at 10.5: (10.5 - 5) / 0.5 = 11 m before it, 9 m from the eye
+    let share = |from: f32, to: f32| (-0.02 * from).exp() - (-0.02 * to).exp();
+    let left = 1.0 - share(9.0, 20.0) / share(0.0, 40.0);
+    println!("left {:.3}, calculated {left:.3}", dark / lit);
+    assert!((dark / lit - left).abs() < 0.03);
+}
+
+/// The light of a pane falls on the sides of its opening, and none of it comes through the wall.
+#[test]
+fn a_deep_window_lights_its_sides_and_nothing_through_the_wall() {
+    // a wall one metre thick around an opening; the pane lies deep in it. The floor before the wall is lit through the
+    // opening only, and the other side of the wall not at all, but for what goes round it: there is no light all around
+    let block = |name: &str, size: [f32; 3], at: [f32; 3]| json!({"name": name, "class": "wall", "size": size, "at": at, "look": "white"});
+    let wall = [
+        block("left", [20.0, 1.0, 20.0], [-10.5, 0.0, 10.0]),
+        block("right", [20.0, 1.0, 20.0], [10.5, 0.0, 10.0]),
+        block("top", [1.0, 1.0, 17.0], [0.0, 0.0, 11.5]),
+        json!({"name": "pane", "class": "window", "size": [1, 0.04, 3], "at": [0, 0.3, 1.5], "look": "flame"}),
+        block("back", [41.0, 0.2, 20.0], [0.0, 0.42, 10.0]),
+    ];
+    let looks = json!({"flame": {"kind": "material.pane", "values": {"dark_share": [0], "glow_spread": [0], "warmth_spread": [0]}}});
+    let seen = |eye: [f32; 3], at: [f32; 3]| {
+        let mut p = floor(looks.clone(), &wall);
+        p.scene.shots[0].camera[0].camera.pos = eye;
+        p.scene.shots[0].camera[0].camera.target = at;
+        light(&p, 32)[0]
+    };
+    let side = seen([-0.3, -6.0, 1.5], [0.5, -0.1, 1.5]);
+    let front = seen([3.0, -6.0, 1.5], [3.0, -0.5, 1.5]);
+    let ground = seen([0.0, -3.0, 5.0], [0.0, -1.5, 0.0]);
+    let behind = seen([0.0, 6.0, 1.5], [0.0, 0.5, 1.5]);
+    println!("side {side:.3}, front {front:.4}, ground {ground:.3}, behind {behind}");
+    assert!(side > 0.1 && ground > 0.01, "the light does not come out");
+    assert!(
+        front == 0.0 && behind == 0.0,
+        "light comes through the wall"
+    );
+}
+
+/// Second largest difference between the blocks of 1/60 of the width of two pictures, of 255.
+fn second_worst_block(a: &Image, b: &Image) -> f32 {
+    let blocks = |image: &Image| {
+        let side = image.width() / 60;
+        let (wide, high) = (60, image.height() / side);
+        let mut sums = vec![[0.0_f32; 3]; (wide * high) as usize];
+        let pixels = image.to_srgb_rgb_f32().unwrap();
+        for (i, colour) in (0..).zip(&pixels) {
+            let (x, y) = (i % image.width() / side, i / image.width() / side);
+            if x < wide && y < high {
+                for (sum, value) in sums[(y * wide + x) as usize].iter_mut().zip(colour) {
+                    *sum += value * 255.0 / (side * side) as f32;
+                }
+            }
+        }
+        sums
+    };
+    let (a, b) = (blocks(a), blocks(b));
+    let mut all: Vec<f32> = a
+        .iter()
+        .zip(&b)
+        .map(|(a, b)| (0..3).map(|c| (a[c] - b[c]).abs()).fold(0.0, f32::max))
+        .collect();
+    all.sort_by(f32::total_cmp);
+    all[all.len() - 2]
 }
 
 /// The preview tells the truth: `draft` against `final` of rendom-render. The same check notices missing fog.
@@ -147,11 +355,19 @@ fn preview_and_final_agree() {
             .unwrap()
             .image()
             .unwrap();
-        let result = check_preview_vs_final(&small, &large, PreviewFinalConfig::default());
+        // One block may differ by 9: a pixel of the preview is twice as high and the tone curve comes after the mean, so
+        // the edge of a very bright window is a little brighter there, however many samples it has.
+        let one = PreviewFinalConfig {
+            max_block_diff: 9.0 / 255.0,
+            ..Default::default()
+        };
+        let result = check_preview_vs_final(&small, &large, one);
+        let second = second_worst_block(&small, &large);
         println!(
-            "{name}: mean {:.2}, worst block {:.2} of 255",
+            "{name}: mean {:.2}, worst block {:.2}, second {second:.2} of 255",
             result.metrics.mean_diff_255, result.metrics.max_block_diff_255
         );
+        assert!(second <= 8.0, "{name}: more than one block over 8");
         assert_eq!(
             result.verdict,
             Verdict::Pass,

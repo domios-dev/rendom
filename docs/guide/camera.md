@@ -1,66 +1,35 @@
 # Camera and Shots
 
-A film is a list of ordered, non-overlapping `shots`. Each shot defines a camera path over time.
+Frame a subject by screen wishes or move the camera along keyframes inside non-overlapping shots.
 
-## Example: two shots with camera motion
+## Example
 
-```json scene
-{
-  "schema": "rendom.scene/1",
-  "name": "cam_demo",
-  "frame": [1080, 1920],
-  "seed": 1,
-  "objects": [
-    {"name": "floor", "class": "stage", "size": [40, 40, 0.2], "at": [0, 0, -0.1], "look": "mat", "build": {"kind": "plane"}},
-    {"name": "pillar", "class": "block", "size": [0.8, 0.8, 1.4], "at": [0, 0, 0.7], "look": "mat"}
-  ],
-  "looks": {
-    "mat": {"kind": "material.plain", "values": {"colour": [0.35, 0.38, 0.42], "roughness": 0.8}},
-    "sun": {"kind": "light.key", "values": {"direction": [-0.5, -0.6, 0.62], "colour": [1.0, 0.93, 0.84], "strength": 2.4}}
-  },
-  "shots": [
-    {
-      "name": "wide", "from": 0, "to": 2, "shutter": 0.5,
-      "camera": [
-        {"at": 0, "pos": [0, -10, 2.5], "target": [0, 0, 1.0], "vfov": 34, "focus": 10, "aperture": 0.0, "shift": [0, 0.05], "ease": "smooth"},
-        {"at": 2, "pos": [2, -8, 2.2], "target": [0, 0, 1.0], "vfov": 34}
-      ]
-    },
-    {
-      "name": "close", "from": 2, "to": 4, "shutter": 0,
-      "camera": [
-        {"at": 2, "pos": [0, -5, 1.5], "target": [0, 0, 0.7], "vfov": 30}
-      ]
-    }
-  ]
-}
+```sh gpu
+rendom scene new --name framing --by anna
+rendom scene add keep class=tower size=[10,10,30] on=ground --by anna
+rendom scene set s1.camera "{}" s1.camera.eye_z 14 s1.camera.vfov 34 s1.camera.want.keep.height 55 --by anna
+rendom scene set s1.camera.round 30 --by anna
+rendom frame --scene scene.json --at 0f
 ```
 
-## Shot keys
+```json expect
+{"ok": true, "command": "frame", "data": {"frame": 0, "check": {"verdict": "pass"}}}
+```
 
-- `name`: unique shot name.
-- `from`, `to`: start and end time (seconds or strike expression). Must satisfy `from < to`.
-- `shutter` (optional, default `0`): fraction of one frame (`0` to `1`) open for motion blur. `0` is no blur; `0.5` is a 180-degree shutter.
-- `camera`: one or more keyframes in strictly increasing `at` order.
+## Five values
 
-## Camera keyframe fields
+- `s1.camera.want.<name>.height` / `x`: screen height (`0..100`) and horizontal centre (`0` left, `50` middle, `100` right); `s1.camera.want.horizon_y` (default `45`).
+- `s1.camera.round` (default `0` deg): `0` straight front, `+30` walks right for three-quarter view, `-30` walks left.
+- `s1.camera.eye_z`: camera height in `[right, away from the camera, up]` metres (`2` eye level, `14` high overview).
+- `s1.camera.vfov`: vertical lens angle in degrees (required on wish cameras; `24` telephoto, `34` natural, `55` wide).
+- `s1.shutter` (default `0`): motion-blur share per frame (`0` sharp freeze, `0.5` filmic blur).
 
-Required:
-- `at`: time in seconds or strike expression (e.g. `0`, `"cut"`, `"box.hit+0.2"`).
-- `pos`: camera position `[x, y, z]` in metres.
-- `target`: point `[x, y, z]` at screen centre (when `shift` is `[0, 0]`). Must not lie straight above or below `pos`.
-- `vfov`: vertical field of view in degrees (`30` to `40` is a natural lens).
+What is there already: `rendom scene show`. Check where wishes land (read-only): `rendom camera solve s1`. Keyframes (`pos`, `target`, `ease`, `focus`, `aperture`, `shift`, `from`, `to`): `rendom help camera solve`.
 
-Optional:
-- `focus` (default `1.0`): sharp focus distance in metres along the view axis.
-- `aperture` (default `0.0`): lens opening diameter in metres. `0` keeps everything sharp (so `focus` has no blur effect when `aperture` is `0`).
-- `shift` (default `[0, 0]`): `[x, y]` shift in shares of picture height. `[0, 0.25]` shows more sky while keeping vertical walls upright.
-- `ease` (default `"line"`): `"line"`, `"hold"`, `"smooth"` (smoothstep), `"in"` (`u^2`), `"out"` (alias `"stop"`), or `"spline"` (monotone cubic).
+## Picture
 
-## Screen coordinates and framing
+Run `rendom guide camera --picture` to write `camera.png` from the example above (the 30 m tower at 55% frame height from a 30-degree angle).
 
-- Screen `x` runs `0` (left) to `1` (right); `y` runs `0` (top) to `1` (bottom). No camera roll.
-- At distance `d` metres, visible height is `H = 2 * d * tan(vfov / 2)` metres, and visible width is `W = H * (frame[0] / frame[1])`.
-  For 9:16 (`[1080, 1920]`) with `vfov = 34` degrees at `d = 8 m`: `H = 4.89 m`, `W = 2.75 m`.
+## Usual mistake
 
-Next: `rendom guide time`, `rendom guide looking`.
+- Setting `s1.camera.eye_z` on a keyframe camera (`scene.unknown_key`): reset to wishes first with `s1.camera "{}"` in the same command (`wishes_kept`, `cut_by_the_edge`).

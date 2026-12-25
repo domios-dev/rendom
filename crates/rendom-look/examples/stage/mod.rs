@@ -10,7 +10,7 @@ use rendom_geometry::{Field, Geometry, HIT_BYTES, Now, Pieces, Plane, World, sto
 use rendom_gpu::{Buffer, Device, DeviceOptions, Kernel};
 use rendom_graph::{BufferId, Graph, Kernels, Report, Runner};
 use rendom_image::{ColorSpace, Extent2D, Image, PixelFormat};
-use rendom_look::{Film, Look, Moment, Rays, Sums};
+use rendom_look::{Film, Look, Moment, Rays};
 use rendom_motion::Motion;
 use rendom_motion::card::{Joined, Mover};
 use rendom_scene::{Build, Scene, state_at};
@@ -38,14 +38,22 @@ pub fn load(name: &str, set: &[String]) -> Any<Play> {
     let text = std::fs::read_to_string(&file)
         .map_err(|e| format!("no scene {name}: {} ({e})", file.display()))?;
     let mut value: serde_json::Value = serde_json::from_str(&text)?;
+    if name.contains(['/', '\\']) {
+        // a scene of a film by its path, without .json
+        value = serde_json::json!({"base": file});
+    }
     let mut time = value["time"].take();
     value.as_object_mut().ok_or("no scene")?.remove("time");
     if let Some(base) = value["base"].as_str() {
         // a film with files of its own
         file = folder.join(base);
         folder = file.parent().ok_or("no folder")?.into();
+        let own = std::mem::take(&mut value);
         value = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
-        time = serde_json::from_str(&std::fs::read_to_string(folder.join("time.json"))?)?;
+        change(&mut value, own)?;
+        if time.is_null() {
+            time = serde_json::from_str(&std::fs::read_to_string(folder.join("time.json"))?)?;
+        }
     }
     for change in set {
         let (path, number) = change
@@ -65,6 +73,35 @@ pub fn load(name: &str, set: &[String]) -> Any<Play> {
         value["looks"][look]["values"][v] = serde_json::json!(numbers);
     }
     play(value, time, folder, &file)
+}
+
+/// Lays the words beside `base` over that scene: looks one by one, objects by their name (`null` takes one away),
+/// everything else as a whole.
+fn change(scene: &mut serde_json::Value, own: serde_json::Value) -> Any<()> {
+    for (word, new) in own.as_object().ok_or("no scene")? {
+        match word.as_str() {
+            "base" => {}
+            "looks" => {
+                let looks = scene[word].as_object_mut().ok_or("no looks")?;
+                looks.extend(new.as_object().ok_or("no looks")?.clone());
+            }
+            "objects" => {
+                let objects = scene[word].as_array_mut().ok_or("no objects")?;
+                for (name, new) in new.as_object().ok_or("objects by their name")? {
+                    let Some(new) = new.as_object() else {
+                        objects.retain(|o| o["name"] != name.as_str());
+                        continue;
+                    };
+                    let there = objects.iter_mut().find(|o| o["name"] == name.as_str());
+                    let there = there.and_then(|o| o.as_object_mut());
+                    let there = there.ok_or(format!("no object {name}"))?;
+                    there.extend(new.clone());
+                }
+            }
+            _ => scene[word] = new.clone(),
+        }
+    }
+    Ok(())
 }
 
 /// A scene from its parsed text.
@@ -88,7 +125,8 @@ pub fn play(
     })
 }
 
-struct Object {
+struct Object<'a> {
+    shapes: (&'a [u32], &'a [rendom_core::Shape]),
     id: ObjectId,
     table: Table,
     graph: rendom_motion::Graph,
@@ -104,14 +142,14 @@ pub struct Player<'a> {
     runner: Runner,
     geometry: Geometry,
     movers: Vec<(Mover, Kernel)>,
-    objects: Vec<Object>,
+    objects: Vec<Object<'a>>,
     look: Look<'a>,
     now: Buffer,
     field_box: [Vec3; 2],
 }
 
 /// The geometry at one moment, as the look sees it.
-struct Met<'a>(&'a Now);
+struct Met<'a>(&'a Now, [u32; 2]);
 
 impl Rays for Met<'_> {
     fn trace(&self, g: &mut Graph, rays: BufferId, size: [u32; 2], mirror: bool) -> BufferId {
@@ -121,7 +159,13 @@ impl Rays for Met<'_> {
     }
     fn shadow(&self, g: &mut Graph, rays: BufferId, count: u32) -> BufferId {
         let free = g.temp_buffer("free", 4 * u64::from(count));
-        self.0.shadow(g, rays, free, count);
+        let each = count / (self.1[0] * self.1[1]);
+        self.0.shadow(g, rays, free, self.1, each);
+        free
+    }
+    fn unlit(&self, g: &mut Graph, rays: BufferId, count: u32) -> BufferId {
+        let free = g.temp_buffer("bare", 4 * u64::from(count));
+        self.0.unlit(g, rays, free, self.1, 1);
         free
     }
 }
@@ -197,6 +241,7 @@ impl<'a> Player<'a> {
             }
             if let Some((table, graph)) = o.pieces() {
                 objects.push(Object {
+                    shapes: o.shapes(),
                     id: o.id(),
                     rest: table.pieces(o.id())?,
                     table,
@@ -232,6 +277,11 @@ impl<'a> Player<'a> {
                     rest: &o.rest,
                     stone: o.stone,
                     seen: Default::default(),
+                    casts: true,
+                    shapes: rendom_geometry::Shapes {
+                        of: o.shapes.0,
+                        list: o.shapes.1,
+                    },
                 })
                 .collect(),
             planes,
@@ -284,7 +334,8 @@ impl<'a> Player<'a> {
             .collect::<Any<_>>()?;
         let mut g = Graph::new(format!("frame {frame}"));
         let mut met = self.geometry.frame(&mut g, &landed)?;
-        let sums = Sums::new(&mut g, size);
+        let sums = self.look.sums(&mut g, size, samples, &first)?;
+        let samples = sums.rounds();
         let rest = g.buffer(self.geometry.rest());
         for sample in 0..samples {
             let tick = sample_tick(open, length, sample);
@@ -317,9 +368,12 @@ impl<'a> Player<'a> {
                 frame,
                 sample,
                 size,
+                pieces: &[],
             };
-            let seen = self.look.sample(&mut g, &moment, rest, &Met(&met))?;
-            self.look.add(&mut g, &seen, sums, &moment);
+            let seen = self
+                .look
+                .sample(&mut g, &moment, rest, sums, &Met(&met, size))?;
+            self.look.add(&mut g, &seen, sums, &moment)?;
         }
         let done = self
             .look
@@ -336,7 +390,9 @@ impl<'a> Player<'a> {
         let read = |id| -> Any<Vec<[f32; 3]>> {
             let words = done.values::<f32>(id)?;
             Ok(words[..3 * pixels]
-                .as_chunks::<3>().0.iter()
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .map(|c| [c[0], c[1], c[2]])
                 .collect())
         };

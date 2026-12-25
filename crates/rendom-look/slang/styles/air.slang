@@ -3,6 +3,7 @@
 #include "records.slang"
 StructuredBuffer<Path> paths;
 StructuredBuffer<float3> light;
+StructuredBuffer<float4> veil;
 RWStructuredBuffer<Air2> fog;
 
 [shader("compute")] [numthreads(8, 8, 1)]
@@ -10,5 +11,6 @@ void main(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= frame.size)) return;
     uint at = index_of(id.xy);
-    fog[at] = { paths[at].carry.g, brightness(light[at]) };
+    if (frame.splits != 0) fog[at] = { veil[at].w, brightness(veil[at].xyz) };
+    else fog[at] = { paths[at].carry.g, brightness(light[at]) };
 }

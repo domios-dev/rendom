@@ -1,0 +1,34 @@
+# Tables: Walls, Snow, and Scripts
+
+Generate thousands of masonry stones or falling snow flakes with built-in builders or Python scripts via `rendom table make`.
+
+## Example
+
+```sh gpu
+rendom scene new --name wall_demo --by ben
+rendom table make keep --builtin round_wall class=tower size=[9,9,18] on=ground with.teeth=1 --scene scene.json --by ben
+rendom scene set looks.slate.preset wet_slate keep.look slate --by ben
+rendom frame --scene scene.json --at 0f
+```
+
+```json expect
+{"ok": true, "command": "frame", "data": {"frame": 0, "check": {"verdict": "pass"}}}
+```
+
+## Five values
+
+- `--builtin NAME`: `wall` (straight wall, or 4-sided tower with `thick > 0`), `round_wall` (round tower), `window_frame` (pointed stone window), `scatter` (snow, ash).
+- `wall` & `round_wall`: `with.stone` (default `0.9` m), `with.course` (default `0.45` m), `with.thick` (`wall` default `0` m, `round_wall` `0.5` m), `with.teeth` (default `0` m).
+- `--land T`, `with.over`, `--fall T`: `--land` flies stones in over `with.over` (default `2` s) to stop dead at `T`; `--fall` drifts flakes from `T`.
+- `scatter`: `with.count` (default `300`), `with.grain` (default `0.05` m), `with.speed` (default `1.4` m/s), `with.wind` (default `0.3` m/s).
+- `table show` / `filter` / `set` / `clean` / `convert`: edit rows as one revision, prune old files, or convert to `.rtab`.
+
+Axes: `[right, away from the camera, up]` object-space metres. What is there already: `rendom scene show`. Stone shapes, Python `made_by` scripts, and all knobs: `rendom guide list stones`, `rendom guide list tables wall`, `rendom help table make`.
+
+## Picture
+
+Run `rendom guide tables --picture` to write `tables.png` from the example above (the castellated round stone tower built by `rendom table make --builtin round_wall`).
+
+## Usual mistake
+
+- Changing a knob, script, or size without rebuilding (`table.stale`): run the `rendom table make` command printed in `error.next`.

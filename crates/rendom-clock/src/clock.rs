@@ -454,7 +454,8 @@ impl Clock {
             .to_string();
         let new_sha = match words_path
             .parent()
-            .filter(|p| !p.as_os_str().is_empty())
+            // Of a bare file name the folder is the one where the command runs.
+            .map(|dir| if dir.as_os_str().is_empty() { Path::new(".") } else { dir })
             .and_then(|dir| resolve_take_files(dir, &take_label).ok())
         {
             Some((audio_path, _)) => hash_take_files(&audio_path, words_path)?,

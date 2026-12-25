@@ -669,6 +669,59 @@ For dark water, a second splat pass through the mirrored camera would bring the 
 
 **What would change it:** a shot in which glass or strongly curved mirrors must show dust. For that shot a few ten thousand larger points can go into the structure.
 
+## 10. Pieces that are no boxes
+
+Measured on 25 December 2026 on the same card, alone (`card.py alone`), with `cargo run --release -p rendom-geometry --example shapes -- cost` and `-- mason`. 1080x1920, one camera ray for each pixel, one shadow ray for each lit hit. Everything moves, so it is placed and built anew each time. Each row was measured in two separate rounds, 30 repeats each after 6 s of warm-up, and the number is the mean of the two medians. Rows whose medians were more than 3 % apart got a third (with the other surfaces of the same pieces); there the number is the middle one, and the brackets hold the smallest and the largest. The shapes are broken blocks with 8 to 13 faces; boxes and shapes stand in the same places. The camera stands farther away for 100,000 pieces than for 3,000, so compare only within one count.
+
+`plain`: sharp faces. `edges`: with bevels, a real plane for each edge. `slate`: with the relief, bevels and chips of slate. A box has bevels only as part of its relief, so it has no line `edges`.
+
+| Pieces | What | Surface | Place, ms | Build, ms | Trace, ms | Shadow, ms | Structures, MB | Shapes, MB |
+|---|---|---|---|---|---|---|---|---|
+| 3,000 | boxes | plain | 0.004 | 0.119 | 0.58 (0.56-0.59) | 0.10 (0.10-0.12) | 1.54 | 0.00 |
+| 3,000 | boxes | slate | 0.004 | 0.120 | 6.76 (5.22-6.81) | 2.21 (2.20-2.77) | 1.54 | 0.00 |
+| 3,000 | 1 shape | plain | 0.004 | 0.118 | 0.54 | 0.21 | 1.54 | 0.01 |
+| 3,000 | 1 shape | edges | 0.004 | 0.119 | 1.20 | 0.44 | 1.54 | 0.01 |
+| 3,000 | 1 shape | slate | 0.004 | 0.119 | 8.90 (8.90-10.52) | 4.53 (4.52-5.13) | 1.54 | 0.01 |
+| 3,000 | 100 shapes | plain | 0.004 | 0.120 | 0.57 (0.57-3.03) | 0.22 (0.22-1.13) | 1.54 | 0.15 |
+| 3,000 | 100 shapes | edges | 0.004 | 0.120 | 1.33 (1.33-1.95) | 0.47 (0.47-0.69) | 1.54 | 0.15 |
+| 3,000 | 100 shapes | slate | 0.004 | 0.119 | 9.09 (9.05-10.42) | 4.28 (4.25-5.09) | 1.54 | 0.15 |
+| 3,000 | 3,000 shapes | plain | 0.004 | 0.119 | 0.58 | 0.22 | 1.54 | 4.07 |
+| 3,000 | 3,000 shapes | edges | 0.004 | 0.119 | 1.37 | 0.49 | 1.54 | 4.07 |
+| 3,000 | 3,000 shapes | slate | 0.004 | 0.119 | 9.03 (9.03-9.71) | 4.34 | 1.54 | 4.07 |
+| 100,000 | boxes | plain | 0.023 | 0.251 | 0.54 (0.43-0.54) | 0.10 (0.10-0.11) | 51.16 | 0.00 |
+| 100,000 | boxes | slate | 0.021 | 0.253 | 1.64 (1.25-2.08) | 0.97 (0.90-1.59) | 51.16 | 0.00 |
+| 100,000 | 1 shape | plain | 0.022 | 0.254 | 0.66 | 0.24 | 51.16 | 0.40 |
+| 100,000 | 1 shape | edges | 0.022 | 0.254 | 1.13 | 0.40 | 51.16 | 0.40 |
+| 100,000 | 1 shape | slate | 0.021 | 0.255 | 2.97 | 1.11 | 51.16 | 0.40 |
+| 100,000 | 100 shapes | plain | 0.022 | 0.254 | 0.69 | 0.26 | 51.16 | 0.53 |
+| 100,000 | 100 shapes | edges | 0.022 | 0.255 | 1.28 | 0.46 | 51.16 | 0.53 |
+| 100,000 | 100 shapes | slate | 0.021 | 0.255 | 3.40 | 1.26 | 51.16 | 0.53 |
+| 100,000 | 3,000 shapes | plain | 0.022 | 0.254 | 0.70 | 0.26 | 51.16 | 4.46 |
+| 100,000 | 3,000 shapes | edges | 0.022 | 0.254 | 1.30 | 0.49 | 51.16 | 4.46 |
+| 100,000 | 3,000 shapes | slate | 0.022 | 0.254 | 3.45 | 1.29 | 51.16 | 4.46 |
+
+30,000 stones of a mason (wedge, ring, voussoir, corbel, slate and the stones of a pointed window) beside the same number of boxes:
+
+| Pieces | What | Surface | Place, ms | Build, ms | Trace, ms | Shadow, ms | Structures, MB | Shapes, MB |
+|---|---|---|---|---|---|---|---|---|
+| 30,000 | boxes | plain | 0.009 | 0.165 | 0.57 (0.50-0.57) | 0.10 (0.10-0.13) | 15.35 | 0.00 |
+| 30,000 | boxes | slate | 0.008 | 0.165 | 4.97 (4.92-8.36) | 1.89 | 15.35 | 0.00 |
+| 30,000 | mason's stones | plain | 0.008 | 0.165 | 0.63 | 0.20 | 15.35 | 0.13 |
+| 30,000 | mason's stones | edges | 0.008 | 0.165 | 1.22 | 0.46 | 15.35 | 0.13 |
+| 30,000 | mason's stones | slate | 0.008 | 0.165 | 3.80 | 1.31 | 15.35 | 0.13 |
+
+**What it says**
+
+- **The number of different shapes hardly counts.** From 1 shape to 3,000, sharp or bevelled pieces take at most a sixth longer to trace; rough ones the same at 3,000 pieces and a sixth longer at 100,000. Each shape needs about 1.3 kB, and each piece 4 bytes for its number. Building and the ray structures stay as they are for boxes.
+- **The surface counts.** Real bevels double the trace of a sharp shape, from about 0.6 to 1.3 ms. Relief costs most, and it does for boxes, too.
+- **Rough shapes against rough boxes:** at 3,000 pieces close up about 1.3 times the trace and twice the shadow, at 100,000 about twice the trace and 1.2 times the shadow. 30,000 stones of a mason were not slower than the boxes in any round.
+
+**Recommendation.** A film may use as many different shapes as it likes, up to one for each of some thousand pieces; 3,000 are measured, 4 MB. What a film should mind is how many pieces with relief stand close to the camera, not how many kinds of them there are. Nobody has to choose the relief by distance: the engine leaves out what is finer than a pixel (`docs/ARCHITECTURE.md`, section 8).
+
+**How sure this is.** Rows without brackets agreed within 3 %. The others did not, boxes with relief most of all, up to 1.7 times apart. In one run (100 shapes, plain and with edges, second round) the log shows the card in a lower power state, with half the memory clock, and it took up to five times as long; for the rest no cause was found. So factors between boxes and shapes are rough, and no decision should hang on a difference below a half there. The third value of the 30,000 boxes comes from an earlier run of the same day, alone on the card as well, with the program of one commit before. The first five kinds of the third round belong to a round that was stopped after them; the row it was stopped in was thrown away and had agreed before.
+
+Before the engine decided by the size of a pixel, 30,000 rough stones of a mason took 8.5 ms to trace and 4.6 ms for the shadows, 100,000 rough shapes 5.0 and 3.1 ms, measured once each.
+
 ## The card before and after
 
 Each series logs the load right before it (`probes/results/log.txt`, times in UTC): usually 30 to 45 % at an idle clock of 345 MHz and 70 W, which is about 10 % at full clock. The first reading below was taken while a Blender render of the film team was ending; the runner waited for it. N/A: Windows does not report memory per process.

@@ -363,24 +363,25 @@ fn parse_unlock(line: usize, args: &[Token]) -> Result<Vec<SceneOp>, StoreError>
 }
 
 fn parse_scale(line: usize, args: &[Token]) -> Result<Vec<SceneOp>, StoreError> {
-    if args.len() != 2 {
-        return Err(StoreError::apply_syntax(
-            line,
-            "scale requires <name> <factor>",
-            "use: scale <name> <factor>",
-        ));
-    }
-    let factor = args[1].text.parse::<f64>().map_err(|_| {
+    let usage = "use: scale <name> <factor> [--axis x|y|z]";
+    let texts: Vec<&str> = args.iter().map(|arg| arg.text.as_str()).collect();
+    let (name, factor, axis) = match texts[..] {
+        [name, factor] => (name, factor, None),
+        [name, factor, "--axis", axis] => (name, factor, Some(axis)),
+        _ => return Err(StoreError::apply_syntax(line, "scale requires <name> <factor>", usage)),
+    };
+    let axis = axis.map(|axis| {
+        let known = ["x", "y", "z"].iter().position(|one| *one == axis);
+        known.ok_or_else(|| StoreError::apply_syntax(line, &format!("no axis '{axis}'"), usage))
+    });
+    let factor = factor.parse::<f64>().map_err(|_| {
         StoreError::apply_syntax(
             line,
-            &format!("invalid scale factor '{}'", args[1].text),
+            &format!("invalid scale factor '{factor}'"),
             "use a positive number: scale castle 1.25",
         )
     })?;
-    Ok(vec![SceneOp::Scale {
-        name: args[0].text.clone(),
-        factor,
-    }])
+    Ok(vec![SceneOp::Scale { name: name.to_owned(), factor, axis: axis.transpose()? }])
 }
 
 fn parse_value_str(raw: &str, was_quoted: bool) -> Value {

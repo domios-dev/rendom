@@ -1,6 +1,7 @@
 //! The passes of the look, in the order of `docs/ARCHITECTURE.md`, section 8.
 
 use crate::SLANG_FOLDER;
+use crate::clusters::{Cluster, clusters};
 use crate::kinds::{self, Block, LookStage, Own};
 use bytemuck::{NoUninit, Pod, Zeroable};
 use rendom_core::math::{Turn, Vec3, dot, mix};
@@ -45,6 +46,71 @@ pub trait Rays {
     fn trace(&self, g: &mut Graph, rays: BufferId, size: [u32; 2], mirror: bool) -> BufferId;
     /// One `u32` for each of `count` rays: 1 free, 0 blocked. A ray of length 0 is free.
     fn shadow(&self, g: &mut Graph, rays: BufferId, count: u32) -> BufferId;
+    /// The same question, but only pieces that light does not notice stand in the way (`"casts": false` in the scene).
+    fn unlit(&self, g: &mut Graph, rays: BufferId, count: u32) -> BufferId;
+    /// Called when the first reflection has been traced and before it is lit: whoever draws something else into mirrors
+    /// takes here what the later passes write over.
+    fn between(&self, _: &mut Graph, _: Between) {}
+}
+
+/// What is known between the light of the first hits and that of the first reflection.
+#[derive(Clone, Copy)]
+pub struct Between {
+    /// The constants of all passes.
+    pub frame: LookFrame,
+    /// Hits of the camera's rays.
+    pub hits: BufferId,
+    /// Hits of the rays that go on from there.
+    pub next: BufferId,
+    /// These rays; length 0: the path has ended.
+    pub rays: BufferId,
+    /// `Path` in slang/look.slang.
+    pub paths: BufferId,
+    /// The fog before the first hits, if it is not in the paths: `w` is the share it lets through.
+    pub veil: BufferId,
+}
+
+/// The lamps, the sky and the fog of a sample, for others that are lit by them, such as dust. The records are those of
+/// slang/look.slang.
+#[derive(Clone, Copy)]
+pub struct Lights {
+    /// The constants of all passes.
+    pub frame: LookFrame,
+    /// `LookStage`.
+    pub stage: BufferId,
+    /// `Spot`.
+    pub spots: BufferId,
+    /// `Lamp`.
+    pub lamps: BufferId,
+    /// `Brief`.
+    pub briefs: BufferId,
+    /// `Cluster`.
+    pub clusters: BufferId,
+}
+
+/// Lets a shader of another crate include the files of slang/.
+pub fn with_library(mut source: ShaderSource) -> ShaderSource {
+    source = source
+        .include_dir(rendom_core::SLANG_FOLDER)
+        .include_dir(SLANG_FOLDER)
+        .with_file("look_params.slang", own_params());
+    for (name, text) in rendom_shading::slang_files() {
+        source = source.with_file(name, text);
+    }
+    source
+}
+
+/// The text of the structs `Own` and `LookStage`.
+fn own_params() -> String {
+    let own = params::slang_file::<Own>("LOOK_OWN");
+    // both sets are made of the same structs, so the second gives only its own
+    let stage = params::slang_file::<LookStage>("LOOK_STAGE");
+    let stage = stage
+        .split("struct LookStage")
+        .nth(1)
+        .map(|body| format!("struct LookStage{}", body.replace("#endif", "")))
+        .unwrap_or_default();
+    own.replace("#endif", &format!("{stage}\n#endif"))
 }
 
 /// One sample of a frame.
@@ -60,6 +126,26 @@ pub struct Moment<'a> {
     pub sample: u32,
     /// Width and height of the picture in pixels.
     pub size: [u32; 2],
+    /// Values of the film for single pieces at this moment, one for each row, under the names of their buffers in the
+    /// module `names`. Those of [`Look::piece_values`] have to be there; others do no harm.
+    pub pieces: &'a [(String, BufferId)],
+}
+
+/// Bytes a memory takes for each pixel of one sample: `Remembered` in slang/look.slang.
+pub const MEMORY_BYTES: u64 = 16;
+
+/// What a sample does with the light of a frame before it. The picture is the same to the bit in all three cases.
+/// Whoever says `Read` has proof that nothing the light depends on has changed since `Store`.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum Memory {
+    /// Everything is calculated and nothing kept.
+    #[default]
+    Off,
+    /// Everything is calculated; what does not run with the time is kept here.
+    Store(BufferId),
+    /// Only the rest is calculated; a pixel whose tile took no sample so far is filled in. [`Seen::hits`] and
+    /// [`Seen::share`] then hold the rest alone.
+    Read(BufferId),
 }
 
 /// What a sample leaves behind.
@@ -71,8 +157,15 @@ pub struct Seen {
     pub share: BufferId,
     /// The hits of the camera's rays, for the layers and for dust.
     pub hits: BufferId,
+    /// What has lit it.
+    pub lights: Lights,
     /// What the fog did before these hits; only when the film has a last pass of its own.
     pub(crate) fog: Option<BufferId>,
+    bounced: BufferId,
+    dull: BufferId,
+    front: BufferId,
+    hidden: BufferId,
+    shone: BufferId,
 }
 
 /// The finished frame.
@@ -94,23 +187,75 @@ pub struct Sums {
     /// Of the light, for others that add to it, such as dust: `float3` for each pixel.
     pub light: BufferId,
     share: BufferId,
+    moments: BufferId,
+    /// In the place of sums that this frame does not need.
+    nobody: [BufferId; 3],
+    rounds: u32,
+    /// Where the samples after the first ones go; none: every pixel has one in each round.
+    plan: Option<Plan>,
+    soft: Option<Soft>,
+    calm: Option<Calm>,
+    /// The sum for slang/shade.slang, when the fog has shafts.
+    shafts: Option<[BufferId; 2]>,
+}
+
+/// The sum for slang/calm.slang.
+#[derive(Clone, Copy)]
+struct Calm {
+    share: f32,
+    mirrored: BufferId,
+}
+
+/// Sums for slang/soften.slang.
+#[derive(Clone, Copy)]
+struct Soft {
+    share: f32,
+    bounced: BufferId,
+    tint: BufferId,
+    place: BufferId,
+    normal: BufferId,
+}
+
+#[derive(Clone, Copy)]
+struct Plan {
+    tile: [u32; 2],
+    focus: f32,
+    starts: BufferId,
 }
 
 impl Sums {
-    /// Empty sums for a picture of this size.
-    pub fn new(g: &mut Graph, size: [u32; 2]) -> Self {
+    /// Empty sums for a picture of this size and so many samples, all pixels alike. See [`Look::sums`].
+    pub fn new(g: &mut Graph, size: [u32; 2], samples: u32) -> Self {
         let pixels = u64::from(size[0] * size[1]);
         Self {
             light: g.temp_buffer("sum", 12 * pixels),
             share: g.temp_buffer("sum of shares", 4 * pixels),
+            moments: g.temp_buffer("moments", 8 * pixels),
+            nobody: [0, 1, 2].map(|_| g.temp_buffer("nothing", 16)),
+            rounds: samples,
+            plan: None,
+            soft: None,
+            calm: None,
+            shafts: None,
         }
+    }
+
+    /// The part of [`Sums::light`] that came by way of a mirror, `float4` for each pixel, if [`Look::finish`] is to
+    /// spread its single bright dots. Whoever adds such light adds it here as well.
+    pub fn mirrored(&self) -> Option<BufferId> {
+        self.calm.map(|calm| calm.mirrored)
+    }
+
+    /// How many rounds of [`Look::sample`] and [`Look::add`] the frame takes, and the `samples` for [`Look::finish`].
+    pub fn rounds(&self) -> u32 {
+        self.rounds
     }
 }
 
 /// The same fields as `LookFrame` in slang/look.slang.
 #[repr(C)]
 #[derive(Clone, Copy, NoUninit)]
-struct LookFrame {
+pub struct LookFrame {
     eye: Vec3,
     lens: f32,
     right: Vec3,
@@ -136,17 +281,105 @@ struct LookFrame {
     place_spot: u32,
     place_beam: u32,
     strongest: f32,
+    kept_frame: u32,
+    kept_time: f32,
+    kept_tick: i32,
+    memory: u32,
+    clusters: u32,
+    baked: u32,
+    dawn: f32,
+    keeps_water: u32,
+    splits: u32,
+    unlit: u32,
+    covers: u32,
+    tile_x: u32,
+    tile_y: u32,
+    softens: u32,
+    calms: u32,
+    place_shaft: u32,
+    shapes: u32,
+    shafts: u32,
+}
+
+/// Samples for each cell of a bake.
+pub const BAKE_SAMPLES: u32 = 32;
+/// Size of a pixel one metre away, for the paths of a bake: that of a common lens. A camera has no say in a bake.
+const BAKE_PIXEL: f32 = 4e-4;
+/// Cells in a row of the "picture" they are calculated in.
+const BAKE_ROW: u32 = 2048;
+
+/// Width and height of a picture that has a place for so many cells.
+pub fn bake_size(cells: u32) -> [u32; 2] {
+    [BAKE_ROW, cells.div_ceil(BAKE_ROW).max(1)]
+}
+
+/// The cells of a bake: the numbers of [`first_cells`](crate::first_cells) on the card.
+#[derive(Clone, Copy, Debug)]
+pub struct BakedCells {
+    /// One `u32` for each row of pieces, and one more.
+    pub first: BufferId,
+    /// Rows of pieces.
+    pub rows: u32,
+    /// All cells.
+    pub count: u32,
+}
+
+/// Light that [`Look::bake`] has made, for [`Look::sample_with`].
+#[derive(Clone, Copy, Debug)]
+pub struct Baked {
+    /// As in [`BakedCells`].
+    pub first: BufferId,
+    /// `float3` for each cell, and behind them, if `dawn` is true, for each cell once more.
+    pub light: BufferId,
+    /// Number of cells.
+    pub cells: u32,
+    /// The first half was made at dawn 0 and the second at dawn 1.
+    pub dawn: bool,
+}
+
+/// The buffers along the paths of one sample.
+#[derive(Clone, Copy)]
+struct Walk {
+    rays: BufferId,
+    paths: BufferId,
+    light: BufferId,
+    share: BufferId,
+    veil: BufferId,
+    rest: BufferId,
+    known: BufferId,
+    bare: BufferId,
+    slots: BufferId,
+    bounced: BufferId,
+    dull: BufferId,
+    front: BufferId,
+    hidden: BufferId,
+    shone: BufferId,
+    bake_first: BufferId,
+    baked: BufferId,
+    lamps: BufferId,
+    briefs: BufferId,
+    clusters: BufferId,
+}
+
+/// What the paths of a sample have met.
+struct Met {
+    /// For the first rays and for each reflection.
+    hits: Vec<BufferId>,
+    /// The answers of the first shadow rays.
+    free: BufferId,
+    fog: Option<BufferId>,
 }
 
 const NONE: u32 = u32::MAX;
 /// Patterns fade where they are finer than a pixel of a picture with so many rows, also when a smaller one is drawn.
 /// Otherwise a preview shows other ripples and other splits than the final, and no number of samples repairs that.
 pub const DETAIL_ROWS: u32 = 1920;
-/// Bytes of `Shown`, `Path`, `Pick` and `Lamp` in slang/look.slang; a test compares them.
+/// Bytes of `Shown`, `Path`, `Pick`, `Lamp` and `Brief` in slang/look.slang; a test compares them.
 const SHOWN: u64 = 56;
 const PATH: u64 = 32;
 const PICK: u64 = 8;
 const LAMP: u64 = 64;
+const BRIEF: u64 = 32;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -155,6 +388,7 @@ struct Named {
     family: u32,
     slot: u32,
     snow: f32,
+    unlit: u32,
 }
 
 /// A lamp before its brightness is known: `LampAt` in slang/lamps.slang.
@@ -181,6 +415,99 @@ struct Finish {
     frame: u32,
     share: f32,
     way: u32,
+}
+
+/// `Plan` in slang/plan.slang.
+#[repr(C)]
+#[derive(Clone, Copy, NoUninit)]
+struct PlanStep {
+    size: [u32; 2],
+    tile: [u32; 2],
+    first: u32,
+    rounds: u32,
+    round: u32,
+    focus: f32,
+}
+
+/// `Add` in slang/add.slang.
+#[repr(C)]
+#[derive(Clone, Copy, NoUninit)]
+struct Adding {
+    size: [u32; 2],
+    tile: [u32; 2],
+    sample: u32,
+    samples: u32,
+    first: u32,
+    softens: f32,
+    calms: u32,
+    shafts: u32,
+}
+
+/// The passes of slang/plan.slang, in their order; the last one runs in every round.
+const PLAN_PARTS: [&str; 7] = [
+    "NOISE", "AROUND", "SOLVE", "ROWS", "BEFORE", "STARTS", "SLOTS",
+];
+
+fn tiles(size: [u32; 2], tile: [u32; 2]) -> u64 {
+    u64::from(size[0] / tile[0] * (size[1] / tile[1]))
+}
+
+impl Plan {
+    fn step(&self, size: [u32; 2], samples: u32, round: u32) -> PlanStep {
+        PlanStep {
+            size,
+            tile: self.tile,
+            first: FIRST,
+            rounds: samples - FIRST,
+            round,
+            focus: self.focus,
+        }
+    }
+}
+
+/// `Soften` in slang/soften.slang.
+#[repr(C)]
+#[derive(Clone, Copy, NoUninit)]
+struct Soften {
+    size: [u32; 2],
+    far: u32,
+    pixel: f32,
+    eye: Vec3,
+    share: f32,
+}
+
+/// `Calm` in slang/calm.slang.
+#[repr(C)]
+#[derive(Clone, Copy, NoUninit)]
+struct Calming {
+    size: [u32; 2],
+    share: f32,
+    samples: u32,
+}
+
+/// The passes of slang/calm.slang.
+const CALM_PARTS: [&str; 3] = ["OVER", "ROW", "END"];
+
+/// `Shade` in slang/shade.slang.
+#[repr(C)]
+#[derive(Clone, Copy, NoUninit)]
+struct Shading {
+    size: [u32; 2],
+    far: u32,
+    samples: u32,
+    strong: f32,
+}
+
+/// The passes of slang/soften.slang.
+const SOFTEN_PARTS: [&str; 3] = ["START", "STEP", "END"];
+
+/// So many samples every pixel has, before the noise decides.
+const FIRST: u32 = 8;
+
+/// Tiles of 8 x 8 pixels, or of 4 where the picture does not divide; none for a size that fits neither.
+fn tile_of(size: [u32; 2]) -> Option<[u32; 2]> {
+    let side = |n: u32| [8, 4].into_iter().find(|t| n.is_multiple_of(*t));
+    Some([side(size[0])?, side(size[1])?])
 }
 
 /// The families of materials that share a pass. The number is that in slang/look.slang.
@@ -230,8 +557,8 @@ fn family(kind: &str) -> Option<Family> {
 }
 
 /// Pieces of one object made of a `material.pane`.
-struct Panes {
-    object: usize,
+struct Panes<'a> {
+    object: &'a Object,
     look: Name,
     rest: Vec<PieceRest>,
     moves: bool,
@@ -240,13 +567,29 @@ struct Panes {
 struct OurKernels {
     camera: Kernel,
     lamps: Kernel,
+    clusters: Kernel,
     ask: Kernel,
     air: Kernel,
     /// Keeps the fog for a last pass of the film.
     fog: Option<Kernel>,
     light: Kernel,
-    add: Kernel,
+    /// Without and with keeping the light.
+    join: [Kernel; 2],
+    bake_start: Kernel,
+    bake_sum: Kernel,
+    recall: Kernel,
+    cover: [Kernel; 2],
+    /// Alike or planned, without or with the sums for smoothing.
+    add: [[Kernel; 2]; 2],
     divide: Kernel,
+    /// In the order of [`SOFTEN_PARTS`].
+    soften: Vec<Kernel>,
+    /// In the order of [`CALM_PARTS`].
+    calm: Vec<Kernel>,
+    /// Its end and its steps.
+    shade: [Kernel; 2],
+    /// In the order of [`PLAN_PARTS`].
+    plan: Vec<Kernel>,
     small: Kernel,
     blur: Kernel,
     last: Kernel,
@@ -260,7 +603,30 @@ pub struct Look<'a> {
     /// Each material look with its family.
     families: BTreeMap<Name, Family>,
     film_looks: Vec<Name>,
-    panes: Vec<Panes>,
+    panes: Vec<Panes<'a>>,
+    faces: crate::shapes::Faces,
+    /// No shader of the film asks for the time.
+    timeless: bool,
+}
+
+/// Does a film's shader give the same at every moment? Only a file that never touches its parameter `moment` and
+/// takes nothing from other files of the film is believed; `names` and the library of the engine know no time.
+fn is_timeless(text: &str) -> bool {
+    let ours = |line: &str| {
+        let what = line
+            .trim_start_matches("#include")
+            .trim_start_matches("import");
+        let what = what.trim().trim_matches([';', '"', '<', '>', ' ']);
+        what.starts_with("rendom/") || ["film", "hit", "piece", "names", "random"].contains(&what)
+    };
+    let mut lines = text.lines().map(str::trim_start);
+    let from_ours = lines.all(|line| {
+        let takes = line.starts_with("#include") || line.starts_with("import");
+        !takes || ours(line.split("//").next().unwrap_or(line))
+    });
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let count = |name: &str| text.split(|c| !word(c)).filter(|w| *w == name).count();
+    from_ours && count("moment") <= 1 && count("FilmMoment") <= 1
 }
 
 pub(crate) fn include(text: &Path) -> String {
@@ -323,11 +689,21 @@ struct Buffers {
     spots: BufferId,
     film: Vec<BufferId>,
     film_all: BufferId,
+    shape_rows: BufferId,
+    shape_faces: BufferId,
     places: Vec<LampAt>,
+    clusters: Vec<Cluster>,
     objects: u32,
     spot_count: u32,
     brightest_spot: f32,
     set: LookStage,
+}
+
+impl Buffers {
+    fn foggy(&self) -> bool {
+        let fog = &self.set.fog;
+        fog.haze > 0.0 || fog.dense > 0.0 || fog.bands > 0.0
+    }
 }
 
 pub(crate) fn list<T: NoUninit + Zeroable>(g: &mut Graph, name: &str, data: &[T]) -> BufferId {
@@ -351,15 +727,7 @@ impl<'a> Look<'a> {
             return Err(error);
         }
         let library: Vec<(&str, String)> = rendom_shading::slang_files();
-        let own = params::slang_file::<Own>("LOOK_OWN");
-        // both sets are made of the same structs, so the second gives only its own
-        let stage = params::slang_file::<LookStage>("LOOK_STAGE");
-        let stage = stage
-            .split("struct LookStage")
-            .nth(1)
-            .map(|body| format!("struct LookStage{}", body.replace("#endif", "")))
-            .unwrap_or_default();
-        let own = own.replace("#endif", &format!("{stage}\n#endif"));
+        let own = own_params();
         let source = |file: &str| {
             let mut source = ShaderSource::file(format!("{SLANG_FOLDER}/{file}.slang"))
                 .include_dir(rendom_core::SLANG_FOLDER)
@@ -440,9 +808,18 @@ impl<'a> Look<'a> {
             }
             s
         };
+        let mut adding = |planned: u32, softens: u32| {
+            let s = source("add").define("PLANNED", planned);
+            add(s.define("SOFTENS", softens))
+        };
+        let adds = [
+            [adding(0, 0)?, adding(0, 1)?],
+            [adding(1, 0)?, adding(1, 1)?],
+        ];
         let ours = OurKernels {
             camera: add(source("camera"))?,
-            lamps: add(source("lamps"))?,
+            lamps: add(source("lamps").define("CLUSTERS", 0))?,
+            clusters: add(source("lamps").define("CLUSTERS", 1))?,
             ask: add(source("ask"))?,
             air: add(air)?,
             fog: match films.picture {
@@ -450,26 +827,74 @@ impl<'a> Look<'a> {
                 None => None,
             },
             light: add(light)?,
-            add: add(source("add"))?,
+            join: [
+                add(source("join").define("KEEP", 0))?,
+                add(source("join").define("KEEP", 1))?,
+            ],
+            bake_start: add(source("bake_start"))?,
+            bake_sum: add(source("bake_sum"))?,
+            recall: add(source("recall"))?,
+            cover: [
+                add(source("cover").define("PART", 0))?,
+                add(source("cover").define("PART", 1))?,
+            ],
+            add: adds,
+            soften: SOFTEN_PARTS
+                .iter()
+                .map(|part| {
+                    let parts = SOFTEN_PARTS.iter();
+                    add(parts.fold(source("soften"), |s, p| s.define(p, u32::from(p == part))))
+                })
+                .collect::<Result<_, _>>()?,
+            calm: CALM_PARTS
+                .iter()
+                .map(|part| {
+                    let parts = CALM_PARTS.iter();
+                    add(parts.fold(source("calm"), |s, p| s.define(p, u32::from(p == part))))
+                })
+                .collect::<Result<_, _>>()?,
+            shade: [
+                add(source("shade").define("STEP", 0))?,
+                add(source("shade").define("STEP", 1))?,
+            ],
+            plan: PLAN_PARTS
+                .iter()
+                .map(|part| {
+                    let parts = PLAN_PARTS.iter();
+                    add(parts.fold(source("plan"), |s, p| s.define(p, u32::from(p == part))))
+                })
+                .collect::<Result<_, _>>()?,
             divide: add(finish("DIVIDE"))?,
             small: add(finish("SMALL"))?,
             blur: add(finish("BLUR"))?,
             last: add(finish("LAST"))?,
         };
         let mut panes = Vec::new();
-        for (i, object) in film.scene.objects.iter().enumerate() {
+        for object in film.scene.by_name() {
             if families.get(&object.look) != Some(&Family::Pane) {
                 continue;
             }
             if let Some((table, graph)) = object.pieces() {
                 panes.push(Panes {
-                    object: i,
+                    object,
                     look: object.look.clone(),
                     rest: table.pieces(object.id())?,
                     moves: *graph != Default::default(),
                 });
             }
         }
+        // the file of a look that nothing is made of is not compiled, and so it is not in the identity of a frame
+        let looks = film.scene.looks.iter();
+        let used = |name: &Name| film.scene.objects.iter().any(|o| o.look == *name);
+        let looks = looks.filter(|(name, _)| used(name)).map(|(_, look)| look);
+        let mut theirs = looks
+            .filter_map(|look| look.surface.as_ref())
+            .chain(&films.air)
+            .chain(&films.light);
+        let timeless = films.distance.is_none()
+            && theirs.all(|file| {
+                std::fs::read_to_string(film.folder.join(file)).is_ok_and(|t| is_timeless(&t))
+            });
         Ok(Self {
             film,
             ours,
@@ -477,7 +902,42 @@ impl<'a> Look<'a> {
             families,
             film_looks,
             panes,
+            faces: crate::shapes::faces(film.scene)?,
+            timeless,
         })
+    }
+
+    /// The values of a `material.dust` at one moment, `None` for a look of another kind.
+    pub fn dust(&self, name: &Name, state: &FrameState) -> Result<Option<kinds::Dust>, Error> {
+        let look = self.film.scene.looks.get(name);
+        let Some(look) = look.filter(|look| look.kind.as_str() == kinds::DUST) else {
+            return Ok(None);
+        };
+        Ok(Some(kinds::block(name, look, &state.values)?.own.dust))
+    }
+
+    /// Does the light of resting things repeat from frame to frame at this moment? It does while the camera rests, that
+    /// is between two equal keys, after a key that holds, and outside the first and last key, when no shader of the film
+    /// asks for the time. Then the noise on such things stands still as well. It follows from the keys and the moment
+    /// alone, so a frame drawn by itself has the same. The value `still` of the finish turns it off.
+    pub fn repeats(&self, state: &FrameState) -> bool {
+        let wanted = self.finish_values(state).is_ok_and(|v| v.1.still >= 0.5);
+        if !wanted || !self.timeless {
+            return false;
+        }
+        rendom_scene::camera_rests(self.film.scene, self.film.strikes, state)
+    }
+
+    /// The buffers with values of single pieces that the looks of the film read, by name. The caller gives them in
+    /// [`Moment::pieces`].
+    pub fn piece_values(&self) -> std::collections::BTreeSet<String> {
+        let films = self.surfaces.iter();
+        let films = films.filter(|(family, _)| matches!(family, Family::Film(_)));
+        let params = films.flat_map(|(_, kernel)| &kernel.layout().params);
+        let names = params.map(|param| param.name.clone());
+        names
+            .filter(|name| name.starts_with("piece_values_"))
+            .collect()
     }
 
     /// Takes over a changed scene. When `compile` keeps its kernels, other values cost next to nothing.
@@ -487,9 +947,16 @@ impl<'a> Look<'a> {
     }
 
     fn blocks(&self, state: &FrameState) -> Result<BTreeMap<&'a Name, Block>, Error> {
+        let aimed = crate::aim::aimed(self.film.scene, state)?;
         let looks = self.film.scene.looks.iter();
         looks
-            .map(|(name, look)| Ok((name, kinds::block(name, look, &state.values)?)))
+            .map(|(name, look)| {
+                let mut block = kinds::block(name, look, &state.values)?;
+                if let Some(aimed) = aimed.get(name) {
+                    crate::aim::place(look.kind.as_str(), aimed, &mut block);
+                }
+                Ok((name, block))
+            })
             .collect()
     }
 
@@ -570,9 +1037,9 @@ impl<'a> Look<'a> {
             if cast <= 0.0 || block.shading.pane.glow <= 0.0 {
                 continue;
             }
-            let object: &Object = &scene.objects[panes.object];
-            // what only a mirror shows is not there, so it gives no light either
-            if object.seen == rendom_scene::Seen::Mirror {
+            let object = panes.object;
+            // what only a mirror shows is not there, so it gives no light either, and nor does what light passes by
+            if object.seen == rendom_scene::Seen::Mirror || !object.casts {
                 continue;
             }
             let now: Option<Vec<PieceNow>> = if panes.moves {
@@ -602,6 +1069,10 @@ impl<'a> Look<'a> {
             }
             lights += panes.rest.len() as u32;
         }
+        let clusters = clusters(&mut places, |l| {
+            let corner = l.size.iter().map(|s| s * s).sum::<f32>().sqrt();
+            (l.place, l.radius.max(0.5 * corner))
+        });
         // night and dawn are two sets of colours; everything after this knows only one
         // squared, so that light seems to rise evenly
         let dawn = set.sky.dawn * set.sky.dawn;
@@ -621,6 +1092,7 @@ impl<'a> Look<'a> {
                     family: self.families.get(&o.look)?.number(),
                     slot: slots.get(&o.look).copied().unwrap_or(0),
                     snow: snow.get(&o.look).copied().unwrap_or(0.0),
+                    unlit: u32::from(!o.casts && o.pieces().is_some()),
                 })
             })
             .collect();
@@ -644,7 +1116,10 @@ impl<'a> Look<'a> {
             spots: list(g, "spots", &spots),
             film,
             film_all: list(g, "film values", &(self.film.values)(m.state, None)),
+            shape_rows: list(g, "faces of rows", &self.faces.rows),
+            shape_faces: list(g, "faces", &self.faces.all),
             places,
+            clusters,
             spot_count: spots.len() as u32,
             brightest_spot: spots
                 .iter()
@@ -660,11 +1135,216 @@ impl<'a> Look<'a> {
         g: &mut Graph,
         m: &Moment,
         rest: BufferId,
+        sums: Sums,
         geometry: &impl Rays,
     ) -> Result<Seen, Error> {
+        self.sample_with(g, m, rest, sums, geometry, Memory::Off, None)
+    }
+
+    /// The same with a memory, only where [`Look::repeats`] says so; elsewhere it must be `Off`. `baked` comes from
+    /// [`Look::bake`] for the pieces and lights of this moment.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_with(
+        &self,
+        g: &mut Graph,
+        m: &Moment,
+        rest: BufferId,
+        sums: Sums,
+        geometry: &impl Rays,
+        memory: Memory,
+        baked: Option<Baked>,
+    ) -> Result<Seen, Error> {
+        let repeats = self.repeats(m.state);
+        assert!(
+            repeats || matches!(memory, Memory::Off),
+            "a memory in a shot whose light does not repeat"
+        );
         let v = self.values(g, m)?;
+        let mut frame = self.frame_of(&v, m, repeats);
+        frame.memory = match memory {
+            Memory::Off => 0,
+            Memory::Store(_) => 1,
+            Memory::Read(_) => 2,
+        };
+        if let Some(baked) = &baked {
+            frame.baked = baked.cells;
+            // `values` mixes night and dawn by the square
+            let dawn = v.set.sky.dawn;
+            frame.dawn = if baked.dawn { dawn * dawn } else { 0.0 };
+        }
+        let known = match memory {
+            Memory::Read(kept) => Some(kept),
+            _ => None,
+        };
+        let small = |o: &Object| !o.casts && o.pieces().is_some();
+        let covers = known.is_some() && self.film.scene.objects.iter().any(small);
+        frame.covers = u32::from(covers);
+        frame.softens = u32::from(sums.soft.is_some());
+        frame.calms = u32::from(sums.calm.is_some());
+        let mut w = self.walk(g, &v, &frame, rest, known, baked);
+        if let Some(plan) = sums.plan
+            && m.sample >= FIRST
+        {
+            [frame.tile_x, frame.tile_y] = plan.tile;
+            w.slots = g.temp_buffer("tiles of this round", 8 * tiles(m.size, plan.tile));
+            Bind::new(g, "plan", &self.ours.plan[6])
+                .constants("plan", &plan.step(m.size, sums.rounds, m.sample - FIRST))
+                .read("starts", plan.starts)
+                .write("slots", w.slots)
+                .threads([0, 1].map(|i| m.size[i] / plan.tile[i]));
+        }
+        Bind::new(g, "camera", &self.ours.camera)
+            .constants("frame", &frame)
+            .read("slots", w.slots)
+            .read("memory", w.known)
+            .write("rays", w.rays)
+            .write("paths", w.paths)
+            .write("light", w.light)
+            .write("share", w.share)
+            .write("veil", w.veil)
+            .write("bounced", w.bounced)
+            .write("dull", w.dull)
+            .write("front", w.front)
+            .write("hidden_light", w.hidden)
+            .write("shone_light", w.shone)
+            .threads(m.size);
+        if covers {
+            // does something that no kept light knows of stand before what is kept?
+            let pixels = m.size[0] * m.size[1];
+            let bytes = size_of::<Ray>() as u64 * u64::from(pixels);
+            let ways = g.temp_buffer("ways to the known", bytes);
+            Bind::new(g, "cover", &self.ours.cover[0])
+                .constants("frame", &frame)
+                .read("memory", w.known)
+                .read("rays", w.rays)
+                .write("ways", ways)
+                .threads(m.size);
+            w.bare = geometry.unlit(g, ways, pixels);
+            Bind::new(g, "cover", &self.ours.cover[1])
+                .constants("frame", &frame)
+                .read("bare", w.bare)
+                .update("rays", w.rays)
+                .threads(m.size);
+        }
+        let met = self.follow(g, &v, &mut frame, &w, geometry, m.pieces, None);
+
+        let keeps = !matches!(memory, Memory::Off);
+        let join = Bind::new(g, "join", &self.ours.join[usize::from(keeps)])
+            .constants("frame", &frame)
+            .read("veil", w.veil)
+            .read("hits", met.hits[0])
+            .read("free", met.free)
+            .read("paths", w.paths)
+            .read("named", v.named)
+            .read("bare", w.bare)
+            .update("front", w.front)
+            .update("light", w.light);
+        match memory {
+            Memory::Off => join,
+            Memory::Store(kept) => join.write("memory", kept),
+            Memory::Read(kept) => join.update("memory", kept),
+        }
+        .threads(m.size);
+        Ok(Seen {
+            light: w.light,
+            share: w.share,
+            hits: met.hits[0],
+            lights: Lights {
+                frame,
+                stage: v.stage,
+                spots: v.spots,
+                lamps: w.lamps,
+                briefs: w.briefs,
+                clusters: w.clusters,
+            },
+            fog: met.fog,
+            bounced: w.bounced,
+            dull: w.dull,
+            front: w.front,
+            hidden: w.hidden,
+            shone: w.shone,
+        })
+    }
+
+    /// Is light baked at this moment? Only when [`wants_bake`] says so, and not where the film has a light or a field of
+    /// its own, or a shader that asks for the time.
+    pub fn bakes(&self, state: &FrameState) -> bool {
+        let scene = self.film.scene;
+        wants_bake(scene, state) && self.timeless && scene.film.light.is_none()
+    }
+
+    /// See [`dawn_track`].
+    pub fn dawn_track(&self) -> Option<Name> {
+        dawn_track(self.film.scene)
+    }
+
+    /// Calculates the light in all cells ([`first_cells`](crate::first_cells)) and writes it into `into`, `float3` for
+    /// each cell, from cell `first_cell` on. The geometry must show nothing but pieces that rest, and answer for a
+    /// picture of the size of `m`, which has room for all cells ([`bake_size`]). It depends on the scene, on `m.state`
+    /// without its camera, and on nothing else.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bake(
+        &self,
+        g: &mut Graph,
+        m: &Moment,
+        rest: BufferId,
+        geometry: &impl Rays,
+        cells: BakedCells,
+        first_cell: u32,
+        into: BufferId,
+    ) -> Result<(), Error> {
+        let sum = g.temp_buffer("sum of cells", 16 * u64::from(m.size[0] * m.size[1]));
+        let v = self.values(g, m)?;
+        for sample in 0..BAKE_SAMPLES {
+            let m = Moment { sample, ..*m };
+            let mut frame = self.frame_of(&v, &m, true);
+            frame.bounces = 1;
+            frame.pixel = BAKE_PIXEL;
+            let mut w = self.walk(g, &v, &frame, rest, None, None);
+            w.bake_first = cells.first;
+            let pixels = u64::from(m.size[0] * m.size[1]);
+            let hits = g.temp_buffer("cell hits", size_of::<rendom_core::Hit>() as u64 * pixels);
+            let shown = g.temp_buffer("shown", SHOWN * pixels);
+            Bind::new(g, "bake.start", &self.ours.bake_start)
+                .constants("frame", &frame)
+                .constants("cells", &[cells.count, cells.rows])
+                .read("bake_first", cells.first)
+                .read("rest", rest)
+                .write("hits", hits)
+                .write("shown", shown)
+                .write("rays", w.rays)
+                .write("paths", w.paths)
+                .write("light", w.light)
+                .write("share", w.share)
+                .write("veil", w.veil)
+                .threads(m.size);
+            let met = self.follow(
+                g,
+                &v,
+                &mut frame,
+                &w,
+                geometry,
+                m.pieces,
+                Some([hits, shown]),
+            );
+            let pass = Bind::new(g, "bake.sum", &self.ours.bake_sum)
+                .constants("frame", &frame)
+                .constants("cells", &[cells.count, first_cell, BAKE_SAMPLES])
+                .read("light", w.light)
+                .read("next", met.hits[1]);
+            match sample {
+                0 => pass.write("sum", sum),
+                _ => pass.update("sum", sum),
+            }
+            .update("baked", into)
+            .threads(m.size);
+        }
+        Ok(())
+    }
+
+    /// What is the same for all passes of a sample.
+    fn frame_of(&self, v: &Buffers, m: &Moment, repeats: bool) -> LookFrame {
         let [width, height] = m.size;
-        let pixels = width * height;
         let camera = &m.state.camera;
         let [right, middle, up] = camera.frame(width as f32 / height as f32);
 
@@ -675,14 +1355,15 @@ impl<'a> Look<'a> {
             places += u32::from(on);
             at
         };
-        let fog = &v.set.fog;
-        let foggy = fog.haze > 0.0 || fog.dense > 0.0 || fog.bands > 0.0;
-        let film_air = self.film.scene.film.air.is_some();
+        let foggy = v.foggy();
         let place_key = place(v.set.key.strength > 0.0);
         let place_rim = place(v.set.rim.strength > 0.0);
         let place_lamp = place(!v.places.is_empty());
         let place_spot = place(v.spot_count > 0);
         let place_beam = place(v.spot_count > 0 && foggy);
+
+        let far = [v.set.key.strength, v.set.rim.strength, v.set.moon.bright];
+        let place_shaft = place(foggy && v.set.fog.shafts > 0.0 && far.iter().any(|s| *s > 0.0));
         let places = places.max(1);
 
         let bright = |colour: Vec3, strength: f32| strength * dot(colour, [0.2126, 0.7152, 0.0722]);
@@ -694,7 +1375,8 @@ impl<'a> Look<'a> {
         // only small lamps: a face half a metre from an ordinary window counts as fully lit
         let strongest = if strongest > 0.0 { strongest } else { 1.0 };
         let seed = self.film.scene.seed;
-        let mut frame = LookFrame {
+        let time = (f64::from(m.tick) / TICKS_PER_SECOND as f64) as f32;
+        LookFrame {
             eye: camera.pos,
             lens: 0.5 * camera.aperture,
             right,
@@ -707,7 +1389,7 @@ impl<'a> Look<'a> {
             seed: [seed as u32, (seed >> 32) as u32],
             tick: m.tick,
             frame: m.frame,
-            time: (f64::from(m.tick) / TICKS_PER_SECOND as f64) as f32,
+            time,
             bounce: 0,
             bounces: v.set.sampling.bounces.round() as u32,
             objects: v.objects,
@@ -720,52 +1402,198 @@ impl<'a> Look<'a> {
             place_spot,
             place_beam,
             strongest,
-        };
-        let lamps = g.temp_buffer("lamps", LAMP * v.places.len().max(1) as u64);
+            kept_frame: if repeats { 0 } else { m.frame },
+            kept_time: if repeats { 0.0 } else { time },
+            kept_tick: if repeats { 0 } else { m.tick },
+            memory: 0,
+            clusters: v.clusters.len() as u32,
+            baked: 0,
+            dawn: 0.0,
+            keeps_water: u32::from(self.film.scene.film.light.is_none()),
+            splits: u32::from(repeats),
+            unlit: u32::from(self.film.scene.objects.iter().any(|o| !o.casts)),
+            covers: 0,
+            tile_x: 0,
+            tile_y: 0,
+            softens: 0,
+            calms: 0,
+            place_shaft,
+            shapes: u32::from(!self.faces.rows.is_empty()),
+            shafts: u32::from(self.has_shafts()),
+        }
+    }
+
+    /// The buffers of the paths of one sample, and its lamps.
+    fn walk(
+        &self,
+        g: &mut Graph,
+        v: &Buffers,
+        frame: &LookFrame,
+        rest: BufferId,
+        known: Option<BufferId>,
+        baked: Option<Baked>,
+    ) -> Walk {
+        // a buffer has to be there; nobody reads it
+        let nothing = list(g, "nothing", &[0u32; 4]);
+        let count = v.places.len().max(1) as u64;
+        let lamps = g.temp_buffer("lamps", LAMP * count);
+        let briefs = g.temp_buffer("briefs of lamps", BRIEF * count);
+        let clusters = g.temp_buffer(
+            "clusters of lamps",
+            size_of::<Cluster>() as u64 * v.clusters.len().max(1) as u64,
+        );
         if v.places.is_empty() {
             g.fill(lamps, 0);
+            g.fill(briefs, 0);
+            g.fill(clusters, 0);
         } else {
             let at = list_lamps(g, &v.places);
+            let balls = list(g, "cluster places", &v.clusters);
             Bind::new(g, "lamps", &self.ours.lamps)
-                .constants("frame", &frame)
+                .constants("frame", frame)
                 .read("places", at)
                 .read("panes", v.slots[&3])
                 .write("lamps", lamps)
+                .write("briefs", briefs)
                 .threads([frame.lamps, 1]);
+            Bind::new(g, "lamps", &self.ours.clusters)
+                .constants("frame", frame)
+                .read("cluster_places", balls)
+                .read("briefs", briefs)
+                .write("clusters", clusters)
+                .threads([frame.clusters, 1]);
         }
 
+        let pixels = u64::from(frame.size[0] * frame.size[1]);
+        let [bounced, dull, front, hidden, shone] = [
+            ("dull light", 12, frame.softens),
+            ("dull faces", 16, frame.softens),
+            ("light before mirrors", 16, frame.calms),
+            ("light missing in fog", 16, frame.shafts),
+            ("light in fog", 4, frame.shafts),
+        ]
+        .map(|(name, bytes, used)| {
+            if used != 0 {
+                return g.temp_buffer(name, bytes * pixels);
+            }
+            // it has to be there; nobody uses it
+            let small = g.temp_buffer(name, 16);
+            g.fill(small, 0);
+            small
+        });
+        let mut per_pixel = |name: &str, bytes: u64| g.temp_buffer(name, bytes * pixels);
+        Walk {
+            rays: per_pixel("rays", size_of::<Ray>() as u64),
+            paths: per_pixel("paths", PATH),
+            light: per_pixel("light", 12),
+            share: per_pixel("share", 4),
+            veil: per_pixel("veil", 16),
+            rest,
+            known: known.unwrap_or(nothing),
+            bare: nothing,
+            slots: nothing,
+            bounced,
+            dull,
+            front,
+            hidden,
+            shone,
+            bake_first: baked.map_or(nothing, |baked| baked.first),
+            baked: baked.map_or(nothing, |baked| baked.light),
+            lamps,
+            briefs,
+            clusters,
+        }
+    }
+
+    /// Follows the paths from their first rays to their end. `start`: hits and surfaces of these rays, if somebody
+    /// else has made them; then there is no fog before them either.
+    #[allow(clippy::too_many_arguments)]
+    fn follow(
+        &self,
+        g: &mut Graph,
+        v: &Buffers,
+        frame: &mut LookFrame,
+        w: &Walk,
+        geometry: &impl Rays,
+        pieces: &[(String, BufferId)],
+        start: Option<[BufferId; 2]>,
+    ) -> Met {
+        let Walk {
+            rays,
+            paths,
+            light,
+            share,
+            veil,
+            rest,
+            known,
+            bare,
+            slots,
+            bounced,
+            dull,
+            front,
+            hidden,
+            shone,
+            bake_first,
+            baked,
+            lamps,
+            briefs,
+            clusters,
+        } = *w;
+        let (size, places) = (frame.size, frame.places);
+        let pixels = size[0] * size[1];
         let per_pixel =
             |g: &mut Graph, name: &str, bytes: u64| g.temp_buffer(name, bytes * u64::from(pixels));
-        let rays = per_pixel(g, "rays", size_of::<Ray>() as u64);
-        let paths = per_pixel(g, "paths", PATH);
-        let light = per_pixel(g, "light", 12);
-        let share = per_pixel(g, "share", 4);
-        Bind::new(g, "camera", &self.ours.camera)
-            .constants("frame", &frame)
-            .write("rays", rays)
-            .write("paths", paths)
-            .write("light", light)
-            .write("share", share)
-            .threads(m.size);
-
-        let (mut first, mut fog) = (None, None);
+        let air = v.foggy() || self.film.scene.film.air.is_some();
+        let (mut all_hits, mut fog, mut first_free) = (Vec::new(), None, None);
         for bounce in 0..=frame.bounces {
             frame.bounce = bounce;
-            let hits = geometry.trace(g, rays, m.size, bounce > 0);
-            first.get_or_insert(hits);
+            let frame = &*frame;
+            let made = start.filter(|_| bounce == 0);
+            let hits = match made {
+                Some([hits, _]) => hits,
+                None => geometry.trace(g, rays, size, bounce > 0),
+            };
+            all_hits.push(hits);
+            if bounce == 1 && start.is_none() {
+                let between = Between {
+                    frame: *frame,
+                    hits: all_hits[0],
+                    next: hits,
+                    rays,
+                    paths,
+                    veil,
+                };
+                geometry.between(g, between);
+            }
+            if bounce == 0 && made.is_none() && frame.splits != 0 {
+                Bind::new(g, "recall", &self.ours.recall)
+                    .constants("frame", frame)
+                    .read("named", v.named)
+                    .read("memory", known)
+                    .read("bare", bare)
+                    .update("rays", rays)
+                    .update("hits", hits)
+                    .threads(size);
+            }
 
-            let shown = per_pixel(g, "shown", SHOWN);
+            let shown = made.map_or_else(|| per_pixel(g, "shown", SHOWN), |[_, shown]| shown);
             for (family, kernel) in &self.surfaces {
+                if made.is_some() {
+                    break;
+                }
                 let values = match family {
                     Family::Film(i) => v.film[*i as usize],
                     _ => v.film_all,
                 };
                 let mut pass = Bind::new(g, family.pass(), kernel)
-                    .constants("frame", &frame)
+                    .constants("frame", frame)
                     .read("hits", hits)
                     .read("rays", rays)
                     .read("named", v.named)
+                    .read("paths", paths)
                     .read("rest", rest)
+                    .read("shape_rows", v.shape_rows)
+                    .read("shape_faces", v.shape_faces)
                     .read("casts", v.casts)
                     .read("film_values", values);
                 for (number, name) in ["plains", "stones", "waters", "panes", "metals"]
@@ -774,53 +1602,83 @@ impl<'a> Look<'a> {
                 {
                     pass = pass.read(name, v.slots[&(number as u32)]);
                 }
+                if let Family::Film(_) = family {
+                    for (name, values) in pieces {
+                        pass = pass.read(name, *values);
+                    }
+                }
                 if *family == Family::Plain {
                     pass.write("shown", shown)
                 } else {
                     pass.update("shown", shown)
                 }
-                .threads(m.size);
+                .threads(size);
             }
 
             let asked = per_pixel(g, "asked", size_of::<Ray>() as u64 * u64::from(places));
             let picks = per_pixel(g, "picks", PICK);
             Bind::new(g, "ask", &self.ours.ask)
-                .constants("frame", &frame)
+                .constants("frame", frame)
+                .read("slots", slots)
+                .read("bake_first", bake_first)
+                .read("memory", known)
+                .read("bare", bare)
                 .read("hits", hits)
                 .read("rays", rays)
                 .read("stage", v.stage)
                 .read("lamps", lamps)
+                .read("briefs", briefs)
+                .read("clusters", clusters)
                 .read("spots", v.spots)
+                .read("paths", paths)
                 .write("asked", asked)
                 .write("picks", picks)
-                .threads(m.size);
+                .threads(size);
             let free = geometry.shadow(g, asked, pixels * places);
-            if foggy || film_air {
+            first_free.get_or_insert(free);
+            if air && made.is_none() {
                 Bind::new(g, "air", &self.ours.air)
-                    .constants("frame", &frame)
+                    .constants("frame", frame)
+                    .read("slots", slots)
                     .read("hits", hits)
                     .read("rays", rays)
                     .read("stage", v.stage)
                     .read("lamps", lamps)
+                    .read("briefs", briefs)
+                    .read("clusters", clusters)
                     .read("spots", v.spots)
                     .read("free", free)
                     .read("film_values", v.film_all)
+                    .read("memory", known)
+                    .read("bare", bare)
                     .update("paths", paths)
                     .update("light", light)
-                    .threads(m.size);
+                    .update("veil", veil)
+                    .update("hidden_light", hidden)
+                    .update("shone_light", shone)
+                    .update("bounced", bounced)
+                    .read("dull", dull)
+                    .threads(size);
             }
-            if let (0, Some(kernel)) = (bounce, &self.ours.fog) {
+            if let (0, None, Some(kernel)) = (bounce, made, &self.ours.fog) {
                 let kept = per_pixel(g, "fog", crate::styles::FOG);
                 Bind::new(g, "picture.fog", kernel)
-                    .constants("frame", &frame)
+                    .constants("frame", frame)
                     .read("paths", paths)
                     .read("light", light)
+                    .read("veil", veil)
                     .write("fog", kept)
-                    .threads(m.size);
+                    .threads(size);
                 fog = Some(kept);
             }
             Bind::new(g, "light", &self.ours.light)
-                .constants("frame", &frame)
+                .constants("frame", frame)
+                .read("slots", slots)
+                .read("bake_first", bake_first)
+                .read("baked", baked)
+                .read("rest", rest)
+                .read("shape_rows", v.shape_rows)
+                .read("shape_faces", v.shape_faces)
                 .read("hits", hits)
                 .read("shown", shown)
                 .read("stage", v.stage)
@@ -834,30 +1692,266 @@ impl<'a> Look<'a> {
                 .update("paths", paths)
                 .update("light", light)
                 .update("share", share)
-                .threads(m.size);
+                .update("bounced", bounced)
+                .update("dull", dull)
+                .update("front", front)
+                .threads(size);
         }
-        Ok(Seen {
-            light,
-            share,
-            hits: first.expect("the camera's rays are always traced"),
+        Met {
+            hits: all_hits,
+            free: first_free.expect("a path has at least one thing to meet"),
             fog,
+        }
+    }
+
+    fn finish_values(
+        &self,
+        state: &FrameState,
+    ) -> Result<(rendom_shading::Post, kinds::Sampling), Error> {
+        finish_values(self.film.scene, state)
+    }
+
+    /// May things throw shafts through the fog in this film? The scene says so, not the moment, so that all samples of a
+    /// frame agree.
+    fn has_shafts(&self) -> bool {
+        let looks = &self.film.scene.looks;
+        let fog = looks.iter().find(|l| l.1.kind.as_str() == "air.fog");
+        fog.is_some_and(|(name, look)| {
+            let value = look.values.iter().find(|v| v.0.as_str() == "shafts");
+            let track = format!("{name}.shafts");
+            value.is_some_and(|v| v.1.iter().any(|v| *v > 0.0))
+                || self.film.scene.tracks.keys().any(|t| t.as_str() == track)
         })
     }
 
-    /// Adds a sample to the sums of the frame. Samples in the order 0, 1, 2 ...
-    pub fn add(&self, g: &mut Graph, seen: &Seen, sums: Sums, m: &Moment) {
-        let pixels = m.size[0] * m.size[1];
-        let pass = Bind::new(g, "add", &self.ours.add)
-            .constants("add", &[pixels, m.sample])
+    /// How strong the shafts are at this moment.
+    fn shafts_at(&self, state: &FrameState) -> Result<f32, Error> {
+        let looks = &self.film.scene.looks;
+        let fog = looks.iter().find(|l| l.1.kind.as_str() == "air.fog");
+        let block = fog.map(|(name, look)| kinds::block(name, look, &state.values));
+        Ok(block.transpose()?.map_or(0.0, |b| b.own.fog.shafts))
+    }
+
+    /// Empty sums for a picture. The value `focus` of the finish sends the samples after the first ones to where the
+    /// noise is. Then a round is not one sample of each pixel, so two things keep all pixels alike: light that may be
+    /// kept for each sample ([`Look::repeats`]), and a last pass of the film, which counts the things in each pixel. `state` is that at the
+    /// frame's own tick. `samples` says how good the picture is to be; a planned frame reaches that in fewer rounds,
+    /// so ask [`Sums::rounds`] how many to draw.
+    pub fn sums(
+        &self,
+        g: &mut Graph,
+        size: [u32; 2],
+        samples: u32,
+        state: &FrameState,
+    ) -> Result<Sums, Error> {
+        let sampling = self.finish_values(state)?.1;
+        let mut sums = Sums::new(g, size, samples);
+        // With so many rounds the test frames have less error than with samples spread evenly. Fewer are enough where
+        // the light on matte faces is smoothed.
+        let share = if sampling.soften >= 0.5 { 9 } else { 11 };
+        let rounds = (samples * share).div_ceil(16);
+        let alike = self.repeats(state) || self.film.scene.film.picture.is_some();
+        if let Some(tile) = tile_of(size)
+            && !alike
+            && sampling.focus > 0.0
+            && rounds > FIRST
+        {
+            sums.rounds = rounds;
+            sums.plan = Some(Plan {
+                tile,
+                focus: sampling.focus,
+                starts: g.temp_buffer("first samples of tiles", 4 * (tiles(size, tile) + 1)),
+            });
+        }
+        if !alike && sampling.soften > 0.0 {
+            let pixels = u64::from(size[0] * size[1]);
+            sums.soft = Some(Soft {
+                share: sampling.soften,
+                bounced: g.temp_buffer("sum of dull light", 12 * pixels),
+                tint: g.temp_buffer("sum of colours", 16 * pixels),
+                place: g.temp_buffer("sum of places", 12 * pixels),
+                normal: g.temp_buffer("sum of normals", 12 * pixels),
+            });
+        }
+        if self.has_shafts() {
+            let pixels = u64::from(size[0] * size[1]);
+            sums.shafts = Some([
+                g.temp_buffer("sum of missing light", 16 * pixels),
+                g.temp_buffer("sum of light in fog", 4 * pixels),
+            ]);
+        }
+        if sampling.calm_water > 0.0 {
+            sums.calm = Some(Calm {
+                share: sampling.calm_water,
+                mirrored: g.temp_buffer("sum of mirrored light", 16 * u64::from(size[0] * size[1])),
+            });
+        }
+        Ok(sums)
+    }
+
+    /// Adds a round to the sums of the frame. Rounds in the order 0, 1, 2 ...
+    pub fn add(&self, g: &mut Graph, seen: &Seen, sums: Sums, m: &Moment) -> Result<(), Error> {
+        let plan = sums.plan.filter(|_| m.sample >= FIRST);
+        let add = Adding {
+            size: m.size,
+            tile: sums.plan.map_or([1, 1], |p| p.tile),
+            sample: m.sample,
+            samples: sums.rounds,
+            first: FIRST,
+            softens: sums.soft.map_or(0.0, |s| s.share),
+            calms: u32::from(sums.calm.is_some()),
+            shafts: u32::from(sums.shafts.is_some()),
+        };
+        let kernel = &self.ours.add[usize::from(plan.is_some())][usize::from(sums.soft.is_some())];
+        let mut pass = Bind::new(g, "add", kernel)
+            .constants("add", &add)
             .read("light", seen.light)
             .read("share", seen.share);
-        if m.sample == 0 {
-            pass.write("sum", sums.light).write("share_sum", sums.share)
+        pass = if m.sample == 0 {
+            pass.write("sum", sums.light)
+                .write("share_sum", sums.share)
+                .write("moments", sums.moments)
         } else {
             pass.update("sum", sums.light)
                 .update("share_sum", sums.share)
+        };
+        pass = match plan {
+            Some(plan) => pass.read("starts", plan.starts),
+            None if m.sample > 0 => pass.update("moments", sums.moments),
+            None => pass,
+        };
+        // a buffer has to be there; nobody reads it without `calms`
+        pass = pass.read("front", seen.front);
+        pass = match (sums.calm, m.sample) {
+            (Some(calm), 0) => pass.write("mirrored", calm.mirrored),
+            (Some(calm), _) => pass.update("mirrored", calm.mirrored),
+            (None, 0) => pass.write("mirrored", sums.nobody[0]),
+            (None, _) => pass.update("mirrored", sums.nobody[0]),
+        };
+        pass = pass
+            .read("hidden_light", seen.hidden)
+            .read("shone_light", seen.shone);
+        let [hidden, shone] = sums.shafts.unwrap_or([sums.nobody[1], sums.nobody[2]]);
+        pass = match m.sample {
+            0 => pass.write("hidden_sum", hidden).write("shone_sum", shone),
+            _ => pass.update("hidden_sum", hidden).update("shone_sum", shone),
+        };
+        if let Some(soft) = sums.soft {
+            pass = pass
+                .read("bounced", seen.bounced)
+                .read("dull", seen.dull)
+                .read("hits", seen.hits);
+            for (name, id) in [
+                ("bounced_sum", soft.bounced),
+                ("tint", soft.tint),
+                ("place_sum", soft.place),
+                ("normal_sum", soft.normal),
+            ] {
+                pass = match m.sample {
+                    0 => pass.write(name, id),
+                    _ => pass.update(name, id),
+                };
+            }
         }
-        .threads([pixels, 1]);
+        pass.threads(m.size);
+        match sums.plan {
+            Some(plan) if m.sample + 1 == FIRST => self.plan(g, sums, plan, m),
+            _ => Ok(()),
+        }
+    }
+
+    /// Decides after the first rounds where all others go: slang/plan.slang.
+    fn plan(&self, g: &mut Graph, sums: Sums, plan: Plan, m: &Moment) -> Result<(), Error> {
+        let step = plan.step(m.size, sums.rounds, 0);
+        let [wide, high] = [0, 1].map(|i| m.size[i] / plan.tile[i]);
+        let count = tiles(m.size, plan.tile);
+        let post = list(g, "post", &[self.finish_values(m.state)?.0]);
+        let noise = g.temp_buffer("noise of tiles", 4 * count);
+        let wanted = g.temp_buffer("wishes of tiles", 4 * count);
+        let bins = g.temp_buffer("bins of noise", 4 * 256);
+        let scale = g.temp_buffer("scale of wishes", 4);
+        let rows = g.temp_buffer("wishes of rows", 4 * u64::from(high));
+        let rows_before = g.temp_buffer("wishes before rows", 4 * u64::from(high + 1));
+        g.fill(bins, 0);
+        fn pass<'g, 'k>(g: &'g mut Graph, kernel: &'k Kernel, step: &PlanStep) -> Bind<'g, 'k> {
+            Bind::new(g, "plan", kernel).constants("plan", step)
+        }
+        let parts = &self.ours.plan;
+        pass(g, &parts[0], &step)
+            .read("moments", sums.moments)
+            .read("post", post)
+            .write("noise", noise)
+            .threads([wide, high]);
+        pass(g, &parts[1], &step)
+            .read("noise", noise)
+            .write("wanted", wanted)
+            .update("bins", bins)
+            .threads([wide, high]);
+        pass(g, &parts[2], &step)
+            .read("bins", bins)
+            .write("scale", scale)
+            .threads([1, 1]);
+        pass(g, &parts[3], &step)
+            .read("wanted", wanted)
+            .read("scale", scale)
+            .write("rows", rows)
+            .threads([high, 1]);
+        pass(g, &parts[4], &step)
+            .read("rows", rows)
+            .write("rows_before", rows_before)
+            .threads([1, 1]);
+        pass(g, &parts[5], &step)
+            .read("wanted", wanted)
+            .read("scale", scale)
+            .read("rows_before", rows_before)
+            .write("starts", plan.starts)
+            .threads([high, 1]);
+        Ok(())
+    }
+
+    /// Smooths the light that matte faces get from all around: see slang/soften.slang.
+    fn soften(
+        &self,
+        g: &mut Graph,
+        light: BufferId,
+        soft: Soft,
+        state: &FrameState,
+        size: [u32; 2],
+    ) {
+        let step = |far| Soften {
+            size,
+            far,
+            pixel: state.camera.pixel_size(1.0, size[1]),
+            eye: state.camera.pos,
+            share: soft.share,
+        };
+        let bytes = 16 * u64::from(size[0] * size[1]);
+        let mut from = g.temp_buffer("smoothed", bytes);
+        Bind::new(g, "soften", &self.ours.soften[0])
+            .constants("soften", &step(1))
+            .read("bounced", soft.bounced)
+            .read("tint", soft.tint)
+            .write("result", from)
+            .threads(size);
+        for far in [1, 2, 4] {
+            let to = g.temp_buffer("smoothed", bytes);
+            Bind::new(g, "soften", &self.ours.soften[1])
+                .constants("soften", &step(far))
+                .read("tint", soft.tint)
+                .read("place_sum", soft.place)
+                .read("normal_sum", soft.normal)
+                .read("from", from)
+                .write("result", to)
+                .threads(size);
+            from = to;
+        }
+        Bind::new(g, "soften", &self.ours.soften[2])
+            .constants("soften", &step(1))
+            .read("bounced", soft.bounced)
+            .read("tint", soft.tint)
+            .read("from", from)
+            .update("sum", light)
+            .threads(size);
     }
 
     /// From the sum of `samples` samples to the picture. `state` is that at the frame's own tick.
@@ -871,11 +1965,64 @@ impl<'a> Look<'a> {
         samples: u32,
         frame: u32,
     ) -> Result<Finished, Error> {
-        let looks = &self.film.scene.looks;
-        let mut post = rendom_shading::Look::default().post;
-        if let Some((name, look)) = looks.iter().find(|l| l.1.kind.as_str() == "picture.finish") {
-            post = kinds::block(name, look, &state.values)?.shading.post;
+        if let Some(soft) = sums.soft {
+            self.soften(g, sums.light, soft, state, size);
         }
+        if let Some([hidden, shone]) = sums.shafts {
+            let strong = self.shafts_at(state)?;
+            let step = |far| Shading {
+                size,
+                far,
+                samples,
+                strong,
+            };
+            let mut from = hidden;
+            for far in [1, 2, 4, 8, 16] {
+                let to = g.temp_buffer("missing light", 16 * u64::from(size[0] * size[1]));
+                Bind::new(g, "shade", &self.ours.shade[1])
+                    .constants("shade", &step(far))
+                    .read("from", from)
+                    .write("result", to)
+                    .threads(size);
+                from = to;
+            }
+            Bind::new(g, "shade", &self.ours.shade[0])
+                .constants("shade", &step(1))
+                .read("from", from)
+                .read("shone", shone)
+                .update("sum", sums.light)
+                .threads(size);
+        }
+        if let Some(calm) = sums.calm {
+            let step = Calming {
+                size,
+                share: calm.share,
+                samples,
+            };
+            let [given, thin, row] = ["light of dots, near", "light of dots, far", "its rows"]
+                .map(|name| g.temp_buffer(name, 16 * u64::from(size[0] * size[1])));
+            Bind::new(g, "calm", &self.ours.calm[0])
+                .constants("calm", &step)
+                .read("mirrored", calm.mirrored)
+                .write("given", given)
+                .write("thin", thin)
+                .threads(size);
+            Bind::new(g, "calm", &self.ours.calm[1])
+                .constants("calm", &step)
+                .read("mirrored", calm.mirrored)
+                .read("thin", thin)
+                .write("row", row)
+                .threads(size);
+            Bind::new(g, "calm", &self.ours.calm[2])
+                .constants("calm", &step)
+                .read("mirrored", calm.mirrored)
+                .read("given", given)
+                .read("thin", thin)
+                .read("row", row)
+                .update("sum", sums.light)
+                .threads(size);
+        }
+        let post = self.finish_values(state)?.0;
         // the glow is made in a picture of 480 rows at every size, so it is the same at every size
         let rows = 480.min(size[1]);
         let small = [
@@ -942,6 +2089,34 @@ impl<'a> Look<'a> {
             share,
         })
     }
+}
+
+fn finish_values(
+    scene: &Scene,
+    state: &FrameState,
+) -> Result<(rendom_shading::Post, kinds::Sampling), Error> {
+    let mut looks = scene.looks.iter();
+    let found = looks.find(|l| l.1.kind.as_str() == "picture.finish");
+    let Some((name, look)) = found else {
+        let shading = rendom_shading::Look::default();
+        return Ok((shading.post, Own::default().finish));
+    };
+    let block = kinds::block(name, look, &state.values)?;
+    Ok((block.shading.post, block.own.finish))
+}
+
+/// Does the value `bake` of the finish ask for baked light at this moment?
+pub fn wants_bake(scene: &Scene, state: &FrameState) -> bool {
+    finish_values(scene, state).is_ok_and(|v| v.1.bake >= 0.5)
+}
+
+/// The name of the track that moves the light from night to dawn. All other lights must stand still for a bake,
+/// this one need not: everything between two skies is a mix of both.
+pub fn dawn_track(scene: &Scene) -> Option<Name> {
+    let mut looks = scene.looks.iter();
+    let (name, _) = looks.find(|(_, look)| look.kind.as_str() == "light.sky")?;
+    let track = Name::new(&format!("{name}.dawn")).ok()?;
+    scene.tracks.contains_key(&track).then_some(track)
 }
 
 fn list_lamps(g: &mut Graph, places: &[LampAt]) -> BufferId {

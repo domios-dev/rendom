@@ -290,8 +290,10 @@ fn each_of_the_seven_scale_codes_is_caught() {
             align: None,
             inside: None,
             screen: None,
+            aside: None,
             yaw: 30.0,
             seen: Default::default(),
+            casts: true,
             look: Some(Name::new("coat").unwrap()),
             build: Default::default(),
             land: None,
@@ -302,6 +304,19 @@ fn each_of_the_seven_scale_codes_is_caught() {
         let solved = solve(&s, &time.strikes).unwrap();
         let rep = check_layout(&solved, &time.strikes);
         assert!(rep.errors.iter().any(|e| e.code == "place.overlap"));
+
+        // Dust is in the air around it, that is no overlap.
+        let mut dusty = s.clone();
+        dusty.objects.last_mut().unwrap().build = rendom_scene::Build::Points {
+            table: rendom_core::Table::default()
+                .with("id", rendom_core::Column::U32(vec![1]))
+                .with("rest_place", rendom_core::Column::Vec3(vec![[0.0; 3]]))
+                .with("rest_radius", rendom_core::Column::F32(vec![0.01])),
+            operators: Default::default(),
+        };
+        let solved = solve(&dusty, &time.strikes).unwrap();
+        let rep = check_layout(&solved, &time.strikes);
+        assert!(!rep.errors.iter().any(|e| e.code == "place.overlap"));
 
         // Adding `into: ["person"]` clears the overlap error.
         s.objects.last_mut().unwrap().into.push(Name::new("person").unwrap());
@@ -336,8 +351,10 @@ fn each_of_the_seven_scale_codes_is_caught() {
             align: None,
             inside: None,
             screen: None,
+            aside: None,
             yaw: 0.0,
             seen: Default::default(),
+            casts: true,
             look: None,
             build: Default::default(),
             land: None,
@@ -466,4 +483,31 @@ fn five_simultaneous_faults_are_all_reported_at_once() {
     // Combined Error::all preserves all 5 (1 primary + 4 in `more`).
     let combined = rep.into_error().unwrap();
     assert_eq!(combined.more.len(), 4);
+}
+
+/// `aside` adds to the place that the other keys give, whichever they are, and fixes nothing.
+#[test]
+fn aside_is_added_to_every_kind_of_place() {
+    let time = base_time();
+    let place = |keys: &str| {
+        let text = format!(
+            r#"{{"schema": "rendom.scene/1", "name": "aside", "frame": [1080, 1920], "seed": 1, "objects": [
+             {{"name": "table", "class": "stage", "size": [60, 60, 0.2], "at": [2, 0, -0.1]}},
+             {{"name": "box", "class": "wall", "size": [4, 2, 2], "on": "table"}},
+             {{"name": "thing", "class": "wall", "size": [2, 1, 1], "on": "table", {keys}}}],
+             "shots": [{{"name": "s", "from": 0, "to": 2, "camera": {{"pos": [0, -30, 3], "target": [0, 0, 1], "vfov": 30}}}}]}}"#
+        );
+        let layout = LayoutScene::read("aside", &text).unwrap();
+        solve(&layout, &time.strikes).map(|solved| solved.scene.object("thing").unwrap().at)
+    };
+    assert_eq!(place(r#""aside": [1, -3]"#).unwrap(), [3.0, -3.0, 0.5]);
+    assert_eq!(place(r#""right_of": "box", "aside": [1, -3]"#).unwrap(), [6.0, -3.0, 0.5]);
+    assert_eq!(place(r#""at": [5, 5], "aside": [1, -3]"#).unwrap(), [6.0, 2.0, 0.5]);
+    let screen = |aside: &str| place(&format!(r#""front_of": "box", "screen": {{"x": 60, "at": 1}}{aside}"#)).unwrap();
+    // Half a metre further back the same point of the screen lies further to the side.
+    let (plain, moved) = (screen(""), screen(r#", "aside": [1, 0]"#));
+    assert!((moved[0] - plain[0] - 1.0).abs() < 1e-5, "{plain:?} {moved:?}");
+    assert_eq!(screen(r#", "aside": [0, 0.5]"#)[1], plain[1] + 0.5);
+    let twice = place(r#""right_of": "box", "left_of": "box", "aside": [1, 0]"#).unwrap_err();
+    assert_eq!(twice.code, "place.twice");
 }

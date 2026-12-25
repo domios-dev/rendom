@@ -1,8 +1,10 @@
 // The surface at each hit, one pass for each family of looks. A pixel without a hit keeps what it had; nobody reads it.
-#include "look.slang"
+#include "named.slang"
 StructuredBuffer<Hit> hits;
 StructuredBuffer<Ray> rays;
-StructuredBuffer<Named> named;
+#if FAMILY == 2 || FAMILY == 5
+StructuredBuffer<Path> paths;
+#endif
 RWStructuredBuffer<Shown> shown;
 #if FAMILY == 0
 StructuredBuffer<Plain> plains;
@@ -19,7 +21,7 @@ StructuredBuffer<Metal> metals;
 #include "film_surface.slang"
 #endif
 #if FAMILY != 0 && FAMILY != 2 && FAMILY != 5
-StructuredBuffer<PieceRest> rest;
+#include "edges.slang"
 
 // The hit in the unturned space of the pattern.
 struct Inside
@@ -36,9 +38,9 @@ Inside own_of(Hit h)
     o.edge = 1e9;
     if (h.row != NO_PIECE)
     {
-        PieceRest r = rest[h.row];
+        PieceRest r = restOf(h.row);
         o.from_middle = r.anchor_place + rotate(r.anchor_turn, h.pattern_point);
-        o.edge = block_edge(o.from_middle, r.full_size);
+        o.edge = piece_edge(h.row, o.from_middle, r.full_size);
     }
     o.normal = rotateBack(h.turn, h.normal);
     o.point = h.pattern_point + h.pattern_offset;
@@ -89,18 +91,6 @@ void snow_over(inout Shown s, Hit h, float amount, float pixel)
 // `glow`. Nothing is painted yet.
 void paint_over(inout Shown s, Hit h, float pixel) {}
 
-bool find(uint object, out Named n)
-{
-    uint low = 0, high = frame.objects;
-    while (low < high)
-    {
-        uint middle = (low + high) / 2;
-        if (named[middle].object < object) low = middle + 1; else high = middle;
-    }
-    n = named[min(low, frame.objects - 1)];
-    return n.object == object;
-}
-
 [shader("compute")] [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
@@ -112,23 +102,30 @@ void main(uint3 id : SV_DispatchThreadID)
     if (!find(hits[at].object, n) || n.family != FAMILY_NUMBER) return;
     Hit h = hits[at];
     Ray ray = rays[at];
-    float path = ray.travelled + h.distance;
+    float path = abs(ray.travelled) + h.distance;
     float3 view = -ray.way;
     float flat_pixel = frame.pixel * path;
     // what is seen by way of a mirror needs no finer detail than it can show
     float pixel = pixel_size(path, frame.pixel, dot(h.normal, view));
     Shown s;
+#if FAMILY == 2 || FAMILY == 5
+    running = frame.bounce == 0 || runs(paths[at].soft);
+#endif
 #if FAMILY == 0
     Plain p = plains[n.slot];
     s.surface = { p.colour * h.colour, p.roughness, h.normal, p.metal, p.glow, p.mirror, p.chalk };
     s.is_lamp = 0;
 #elif FAMILY == 1
     Inside o = own_of(h);
+    // the bevel of a shape is edge from side to side; a box has none in its faces
+    if (h.row != NO_PIECE && shape_at(h.row).y != 0) o.edge = max(o.edge - stones[n.slot].bevel, 0.0);
     Skin k = stone(o.point, o.normal, rotateBack(h.turn, float3(0, 0, 1)), o.edge, pixel, h.seed, stones[n.slot]);
     k.normal = rotate(h.turn, k.normal);
     s = shown_of(k, h.colour, 0.0);
 #elif FAMILY == 2
-    s = shown_of(water(h.place.xy, frame.time, pixel, h.seed, waters[n.slot]), float3(1.0), 0.0);
+    s = shown_of(water(h.place.xy, time_here(), pixel, h.seed, waters[n.slot]), float3(1.0), 0.0);
+    // the ripples are all that moves in water; without them it is a dark mirror that stands still
+    s.is_lamp = (waters[n.slot].ripple_height > 0.0 ? RUNS : 0) | (uint(255.0 * waters[n.slot].dark + 0.5) << DIM_AT);
 #elif FAMILY == 3
     Inside o = own_of(h);
     Skin k = pane(o.point, o.from_middle, o.normal, pixel, h.seed, panes[n.slot]);
@@ -142,7 +139,7 @@ void main(uint3 id : SV_DispatchThreadID)
     k.normal = rotate(h.turn, k.normal);
     s = shown_of(k, h.colour, 1.0);
 #else
-    s.surface = film_surface(h, flat_pixel, frame.moment);
+    s.surface = film_surface(h, flat_pixel, moment_here());
     s.is_lamp = 0;
 #endif
 #if FAMILY == 0 || FAMILY == 1 || FAMILY == 4
@@ -150,5 +147,6 @@ void main(uint3 id : SV_DispatchThreadID)
 #endif
     paint_over(s, h, pixel);
     s.surface.normal = face_eye(s.surface.normal, view);
+    if (frame.unlit != 0 && (n.unlit != 0 || s.surface.roughness < A_MIRROR)) s.is_lamp |= RUNS;
     shown[at] = s;
 }

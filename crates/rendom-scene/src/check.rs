@@ -23,7 +23,7 @@ fn unknown<'a>(what: &str, name: &Name, known: impl Iterator<Item = &'a Name>) -
 }
 
 /// What keeps a path from being the same file on every system: scenes travel between them.
-pub(crate) fn path_fault(path: &str) -> Option<&'static str> {
+pub fn path_fault(path: &str) -> Option<&'static str> {
     if path.contains('\\') {
         return Some("has a \\, which other systems do not take for a folder");
     }
@@ -38,7 +38,7 @@ pub(crate) fn path_fault(path: &str) -> Option<&'static str> {
 
 /// How a file is really spelled, if that differs from `path`. Windows opens it all the same,
 /// other systems do not. `None` also if there is no such file: whoever reads it will say so.
-pub(crate) fn other_spelling(folder: &Path, path: &str) -> Option<String> {
+pub fn other_spelling(folder: &Path, path: &str) -> Option<String> {
     let mut at = folder.to_path_buf();
     let mut real = Vec::new();
     for part in path.split('/') {
@@ -312,6 +312,20 @@ pub(crate) fn check_located(
                 &obj_path,
             ));
         }
+        if object.build == Build::Field && !object.casts {
+            errors.push(locate(
+                refused(
+                    "scene.casts",
+                    format!(
+                        "\"{}\" is part of a distance field and cannot be hidden from light",
+                        object.name
+                    ),
+                    "remove \"casts\", or build this object of pieces, as a solid or as a plane",
+                ),
+                &format!("{obj_path}/casts"),
+                &obj_path,
+            ));
+        }
         if object.build == Build::Field && scene.film.distance.is_none() {
             errors.push(locate(
                 refused(
@@ -341,7 +355,34 @@ pub(crate) fn check_located(
                 solid = object.pieces().expect("a solid object has one piece").0;
                 (&solid, operators, solid.check_pieces())
             }
-            Build::Pieces { table, operators } => (table, operators, table.check_pieces()),
+            Build::Pieces { table, operators, shapes } => {
+                let list = format!("{obj_path}/build/shapes");
+                for (n, shape) in shapes.iter().enumerate() {
+                    if let Err(mut error) = shape.body() {
+                        let name = match shape.name.as_str() {
+                            "" => format!("shape {}", n + 1),
+                            name => format!("shape \"{name}\""),
+                        };
+                        error.message = format!("{name} of \"{}\": {}", object.name, error.message);
+                        errors.push(locate(error, &format!("{list}/{n}"), &obj_path));
+                    }
+                }
+                let of = table.u32s("shape").unwrap_or_default();
+                if let Some(row) = of.iter().position(|n| *n as usize > shapes.len()) {
+                    let error = refused(
+                        "shape.unknown",
+                        format!(
+                            "row {row} of the table of \"{}\" names shape {}, the list \"shapes\" has {}",
+                            object.name,
+                            of[row],
+                            shapes.len()
+                        ),
+                        "add the shape to \"shapes\" of the build, or write 0 for a box; shapes count from 1",
+                    );
+                    errors.push(locate(error, &list, &obj_path));
+                }
+                (table, operators, table.check_pieces())
+            }
             Build::Points { table, operators } => (table, operators, table.check_points()),
             Build::Plane | Build::Field => continue,
         };

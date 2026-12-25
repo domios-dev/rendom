@@ -35,7 +35,7 @@
 //! `import random;` give what the engine's own operators use.
 
 use crate::operator::{Finished, Graph, Node, Operator, Port, ident, pascal};
-use crate::{SLANG_FOLDER, evaluate::engine_operators, evaluate::small};
+use crate::{SLANG_FOLDER, evaluate::engine_operators, evaluate::small, simulate::SIMULATE};
 use rendom_core::attribute::{Kind, PIECE_MOVING, PIECE_STATIC, POINT_MOVING, POINT_STATIC, Table};
 use rendom_core::{Digest, Error, Failure, Name, Strikes, Tick};
 use rendom_gpu::{Buffer, Device, Kernel};
@@ -67,7 +67,7 @@ impl Default for Film<'_> {
     }
 }
 
-/// The buffers of all objects joined in the order of the scene, and where this object lies.
+/// The buffers of all objects joined in the order of their names, and where this object lies.
 #[derive(Debug, Clone, Copy)]
 pub struct Joined<'a> {
     /// `PieceRest` or `PointRest` of all rows.
@@ -137,7 +137,8 @@ impl Mover {
                 format!("{name}{byte:02x}")
             });
         Ok(Self {
-            source: ShaderSource::text(&format!("{name}.slang"), text)
+            // seems to lie with the operators of the engine, so they are found beside it
+            source: ShaderSource::text(&format!("{SLANG_FOLDER}/{name}.slang"), text)
                 .include_dir(SLANG_FOLDER)
                 .include_dir(rendom_core::SLANG_FOLDER),
             rows: table.rows() as u32,
@@ -167,10 +168,51 @@ impl Mover {
         self.columns.iter().map(|(_, buffer)| buffer.size()).sum()
     }
 
+    /// The last tick at which this mover knows the places. Afterwards they are read from the store
+    /// of the simulation.
+    pub fn simulated_at(&self, strikes: &Strikes) -> Result<Option<Tick>, Error> {
+        let last = self.chain.last().filter(|(node, _)| node.operator.as_str() == SIMULATE);
+        let Some((node, operator)) = last else {
+            return Ok(None);
+        };
+        let set = operator.finish(node, strikes)?;
+        Ok(Some(Tick(i64::from(set[&Name::new("at")?].tick()))))
+    }
+
     /// Adds one pass that calculates the given rows of the object at a tick. For the pieces that
     /// have not landed these are `landed..rows`, with [`crate::Motion::landed`].
     #[track_caller]
     pub fn pass(
+        &self,
+        frame: &mut rendom_graph::Graph,
+        kernel: &Kernel,
+        to: &Joined,
+        strikes: &Strikes,
+        tick: Tick,
+        rows: Range<u32>,
+    ) -> Result<(), Error> {
+        if !rows.is_empty() && self.simulated_at(strikes)?.is_some_and(|at| tick > at) {
+            return Err(crate::simulate::not_baked(tick.0));
+        }
+        self.record(frame, kernel, to, strikes, tick, rows)
+    }
+
+    /// The same for all rows at a tick after [`Mover::simulated_at`]: the values the film's operators write are right
+    /// then, the places are not. The stored ones have to be put over them.
+    #[track_caller]
+    pub fn values_pass(
+        &self,
+        frame: &mut rendom_graph::Graph,
+        kernel: &Kernel,
+        to: &Joined,
+        strikes: &Strikes,
+        tick: Tick,
+    ) -> Result<(), Error> {
+        self.record(frame, kernel, to, strikes, tick, 0..self.rows)
+    }
+
+    #[track_caller]
+    fn record(
         &self,
         frame: &mut rendom_graph::Graph,
         kernel: &Kernel,
@@ -327,14 +369,14 @@ impl<'a> Writer<'a> {
         for (i, (node, operator)) in self.chain.iter().enumerate() {
             let (function, types) = (ident(&operator.name), pascal(&operator.name));
             let ours = !film.operators.iter().any(|o| o.name == operator.name);
-            let path = if ours {
-                Path::new(SLANG_FOLDER).join(&operator.file)
+            let (file, there) = if ours {
+                (operator.file.clone(), true)
             } else {
-                film.folder.join(&operator.file)
+                let path = film.folder.join(&operator.file);
+                let path = std::path::absolute(&path).unwrap_or(path);
+                (path.to_string_lossy().replace('\\', "/"), path.is_file())
             };
-            let path = std::path::absolute(&path).unwrap_or(path);
-            let file = path.to_string_lossy().replace('\\', "/");
-            if !path.is_file() {
+            if !there {
                 return Err(Error::new(
                     Failure::NotFound,
                     "operator.file_missing",
@@ -343,7 +385,10 @@ impl<'a> Writer<'a> {
                 ));
             }
             // A wrong name or type of the function shows in the author's file, line 1.
-            let mark = line_mark(1, &file);
+            let mark = match ours {
+                true => line_mark(1, &format!("{SLANG_FOLDER}/{file}")),
+                false => line_mark(1, &file),
+            };
             if done.insert(operator.name.clone()) {
                 write!(
                     operators,

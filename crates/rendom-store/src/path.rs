@@ -68,6 +68,12 @@ fn compact_val(v: &Value) -> String {
     serde_json::to_string(v).unwrap_or_else(|_| format!("{v:?}"))
 }
 
+/// Sections of a scene that hold things by name and may be missing.
+const MAPS: [&str; 4] = ["parts", "looks", "tracks", "tables"];
+
+/// Other keys at the top of a file that may be missing: of a scene, and the mix of a clock.
+const MAY_BE_MISSING: [&str; 3] = ["film", "clock", "mix"];
+
 /// Collect all known entity names across `objects`, `groups`, `shots`, plus top-level keys.
 pub fn known_names(scene: &Value) -> Vec<String> {
     let mut names = BTreeSet::new();
@@ -349,6 +355,29 @@ pub fn get_path(scene: &Value, path: &str) -> Result<Option<Value>, StoreError> 
 /// Set a dot-separated `<name>.<key>[.<subkey>...]` path on `scene`.
 pub fn set_path(scene: &mut Value, path: &str, value: Value) -> Result<(), StoreError> {
     let segs = parse_path(path)?;
+    // A whole list brings its names with it.
+    if segs.len() == 1 && COLLECTIONS.contains(&segs[0]) {
+        validate_scene_names(&Value::Object(Map::from_iter([(segs[0].to_string(), value.clone())])))?;
+    }
+    // A scene may leave these out as long as they are empty; the first entry brings them in.
+    if locate_root(scene, segs[0]).is_none()
+        && let Some(root) = scene.as_object_mut()
+    {
+        match segs[..] {
+            [section]
+                if MAPS.contains(&section)
+                    || COLLECTIONS.contains(&section)
+                    || MAY_BE_MISSING.contains(&section) =>
+            {
+                root.insert(section.to_string(), value);
+                return Ok(());
+            }
+            [section, _, ..] if MAPS.contains(&section) || section == "film" => {
+                root.insert(section.to_string(), Value::Object(Map::new()));
+            }
+            _ => {}
+        }
+    }
     let Some(loc) = locate_root(scene, segs[0]) else {
         let near = nearest_names(segs[0], &known_names(scene), 3);
         return Err(StoreError::unknown_name(segs[0], &near));
@@ -522,6 +551,9 @@ pub fn find_dependents(scene: &Value, name: &str) -> Vec<String> {
                     deps.insert(format!("{other} ({rel})"));
                 }
             }
+            if into_of(obj).any(|target| split_member_ref(target).0 == name) {
+                deps.insert(format!("{other} (into)"));
+            }
             if let Some(align) = obj.get("align").and_then(Value::as_object) {
                 for (edge, target) in align {
                     if let Some(t) = target.as_str()
@@ -642,6 +674,11 @@ fn camera_wants_name(cam: &Value, name: &str) -> bool {
     }
 }
 
+/// The things that an object may cut.
+fn into_of(obj: &Map<String, Value>) -> impl Iterator<Item = &str> {
+    obj.get("into").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
+}
+
 /// Find every reference in `scene` that points to a non-existent object/group or to itself.
 pub fn find_dangling_references(scene: &Value) -> Vec<DanglingReference> {
     let mut out = Vec::new();
@@ -677,6 +714,16 @@ pub fn find_dangling_references(scene: &Value) -> Vec<DanglingReference> {
                             target: target.to_string(),
                         });
                     }
+                }
+            }
+            for target in into_of(obj) {
+                let root_ref = split_member_ref(target).0;
+                if root_ref == name || !obj_or_group_names.contains(root_ref) {
+                    out.push(DanglingReference {
+                        from: name.to_string(),
+                        field: "into".to_string(),
+                        target: target.to_string(),
+                    });
                 }
             }
             if let Some(align) = obj.get("align").and_then(Value::as_object) {

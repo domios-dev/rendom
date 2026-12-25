@@ -3,6 +3,7 @@
 //! It goes the whole way each time: scene and time file, state, card, check, file, check. The
 //! picture is on disk under its name only if every step was good.
 
+use crate::commands::{load_time, shown};
 use rendom_check::{
     CheckResult, FrameIntegrityMetrics, IntegrityConfig, check_frame, check_frame_file,
 };
@@ -13,12 +14,11 @@ use rendom_output::{
     PngCompression, PngWriteOptions,
 };
 use rendom_render::{FileFormat, Film, Quality, Renderer, for_file};
-use rendom_scene::Scene;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const USAGE: &str = "rendom frame --scene FILE --at 20f|1.5|box.hit+0.2 [--time FILE] \
+const USAGE: &str = "rendom frame [--scene FILE] --at 20f|1.5|box.hit+0.2 [--time FILE] \
                      [--quality draft|look|final] [--samples N] [--out FILE] [--linear FILE]";
 
 /// Takes `frame ...`.
@@ -26,14 +26,24 @@ pub fn run(words: &[String]) -> crate::Answer {
     let (first, rest) = words.split_first()?;
     (first == "frame").then(|| Envelope {
         command: "frame".into(),
-        result: Asked::read(rest).and_then(|asked| draw(&asked)),
+        result: Asked::read(rest)
+            .and_then(|asked| draw(&asked))
+            .map_err(|mut err| {
+                if err.code == "clock.outside" && !err.next.contains("clock set end") {
+                    err.next = format!(
+                        "{}; to lengthen film and shot: rendom clock set end SECONDS --shots --by NAME",
+                        err.next
+                    );
+                }
+                err
+            }),
     })
 }
 
 /// The words of the command.
 struct Asked {
     scene: PathBuf,
-    time: PathBuf,
+    time: Option<PathBuf>,
     at: String,
     quality: String,
     samples: Option<u32>,
@@ -77,9 +87,9 @@ impl Asked {
                     .ok_or_else(|| usage(format!("--samples \"{raw}\" must be an integer >= 1")))?,
             ),
         };
-        let scene = PathBuf::from(scene.ok_or_else(|| usage("--scene is missing".into()))?);
+        let scene = PathBuf::from(scene.unwrap_or_else(|| "scene.json".to_owned()));
         Ok(Self {
-            time: time.map_or_else(|| scene.with_file_name("time.json"), PathBuf::from),
+            time: time.map(PathBuf::from),
             scene,
             at: at.ok_or_else(|| usage("--at is missing".into()))?,
             quality: quality.unwrap_or_else(|| Quality::DEFAULT.into()),
@@ -97,16 +107,15 @@ fn log(who: &str, what: String) {
 
 fn draw(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
     let start = Instant::now();
-    let scene = Scene::load_file(&asked.scene)?;
+    let read_time = || load_time(Some(&asked.scene), asked.time.as_deref(), USAGE);
+    let loaded = crate::load::scene(&asked.scene, || Ok(read_time()?.time.strikes))?;
+    let scene = &loaded.scene;
     log(
         "scene",
-        format!(
-            "read {}: {} objects",
-            shown(&asked.scene),
-            scene.objects.len()
-        ),
+        format!("read {}: {}", shown(&asked.scene), loaded.words()),
     );
-    let time = FilmTime::read(&shown(&asked.time), &text(&asked.time)?)?;
+    let loaded_time = read_time()?;
+    let time = loaded_time.time.clone();
     if let Some(err) = Error::all(scene.check_time(&time)) {
         return Err(err);
     }
@@ -132,11 +141,13 @@ fn draw(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
     log("gpu", format!("{}, driver {}", info.name, info.driver));
     let folder = asked.scene.parent().unwrap_or(Path::new("."));
     let film = Film {
-        scene: &scene,
+        scene,
         time: &time,
         folder,
     };
     let mut renderer = Renderer::new(&gpu, film, &quality)?;
+    // there is no next frame that could use it
+    renderer.remember(0);
     let shaders = renderer.shaders();
     log("shader", format!("compiled from {} files", shaders.len()));
     let of_motion = shaders
@@ -208,7 +219,8 @@ fn draw(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
         "seconds": open.seconds(),
         "shot": metadata.shot,
         "scene": shown(&asked.scene),
-        "time": shown(&asked.time),
+        "time": shown(&loaded_time.path),
+        "time_note": loaded_time.source_note(),
         "quality": asked.quality,
         "size": [size.width, size.height],
         "samples": quality.samples,
@@ -220,33 +232,11 @@ fn draw(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
         "card": {"name": info.name, "driver": info.driver},
         "check": check,
     });
+    loaded.tell(&mut data);
     if let Some(linear_path) = &linear {
         data["linear"] = json!(shown(linear_path));
     }
     Ok((data, Vec::new()))
-}
-
-/// A path as people and shells read it.
-fn shown(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
-}
-
-fn text(path: &Path) -> Result<String, Error> {
-    let text = std::fs::read_to_string(path).map_err(|error| {
-        let kind = match error.kind() {
-            std::io::ErrorKind::NotFound => Failure::NotFound,
-            _ => Failure::Engine,
-        };
-        let message = format!("{} cannot be read: {error}", shown(path));
-        Error::new(
-            kind,
-            "cli.no_file",
-            message,
-            format!("correct the path; {USAGE}"),
-        )
-    })?;
-    // Some Windows editors put this mark in front.
-    Ok(text.trim_start_matches('\u{feff}').to_owned())
 }
 
 /// `20f` is a frame; everything else is a time, which belongs to the first frame at or after it.
@@ -263,14 +253,21 @@ fn frame_at(at: &str, time: &FilmTime) -> Result<u32, Error> {
     };
     let inside = |frame: &u32| time.rate.frame_to_tick(i64::from(*frame)) < time.end;
     u32::try_from(frame).ok().filter(inside).ok_or_else(|| {
+        let last_f = time.rate.tick_to_frame(time.end) - 1;
+        let next = if frame >= 0 {
+            let need = time.rate.frame_to_tick(frame + 1).seconds().ceil().max(1.0) as u64;
+            format!(
+                "the film runs from 0f to {last_f}f ({:.2} s); to lengthen film and shot: rendom clock set end {need} --shots --by NAME",
+                time.end.seconds()
+            )
+        } else {
+            format!("the film runs from 0f to {last_f}f")
+        };
         Error::new(
             Failure::NotFound,
             "clock.outside",
             format!("\"{at}\" is frame {frame}, outside the film"),
-            format!(
-                "the film runs from 0f to {}f",
-                time.rate.tick_to_frame(time.end) - 1
-            ),
+            next,
         )
     })
 }

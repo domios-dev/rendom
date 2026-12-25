@@ -12,7 +12,8 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 const HELP: &str = "stills SCENE [options]
-  SCENE           a file of examples/scenes without .json: tower, stone, window, water, lights, beam
+  SCENE           a file of examples/scenes without .json: tower, stone, window, water, lights, beam, many, opening, opening_water, shafts;
+                  or the path of a scene of a film without .json, with time.json beside it
   --quality NAME  draft or final (draft)
   --size WxH      another size
   --samples N     another number of samples

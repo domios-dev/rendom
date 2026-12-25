@@ -7,15 +7,15 @@ use crate::path::{
 use crate::scene_lock::expand_group_members;
 use crate::store::Variant;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 /// All placement keys exchanged by `swap` and managed by `copy`/`move`.
-pub(crate) const PLACE_KEYS: [&str; 11] = [
+pub(crate) const PLACE_KEYS: [&str; 12] = [
     "at", "on", "lift", "left_of", "right_of", "front_of", "behind", "gap", "align", "inside",
-    "screen",
+    "screen", "aside",
 ];
 
 const SIDE_REL_KEYS: [&str; 5] = ["on", "left_of", "right_of", "front_of", "behind"];
@@ -749,10 +749,27 @@ fn apply_object_overrides(
             }
         }
     }
+    // A new place forgets the old `aside`, but not one that is given with it.
+    if let Some((_, aside)) = overrides.iter().find(|(k, v)| k == "aside" && !v.is_null()) {
+        map.insert("aside".to_string(), aside.clone());
+    }
     Ok(())
 }
 
+/// Takes one direction out of `aside`: it was metres away from a place that is given up.
+fn clear_aside(map: &mut Map<String, Value>, axis: usize) {
+    if let Some(aside) = map.get_mut("aside").and_then(Value::as_array_mut) {
+        if let Some(metres) = aside.get_mut(axis) {
+            *metres = 0.into();
+        }
+        if aside.iter().all(|metres| metres.as_f64() == Some(0.0)) {
+            map.remove("aside");
+        }
+    }
+}
+
 fn clear_x_placement(map: &mut Map<String, Value>) {
+    clear_aside(map, 0);
     map.remove("left_of");
     map.remove("right_of");
     map.remove("at");
@@ -780,6 +797,7 @@ fn clear_x_placement(map: &mut Map<String, Value>) {
 }
 
 fn clear_y_placement(map: &mut Map<String, Value>) {
+    clear_aside(map, 1);
     map.remove("front_of");
     map.remove("behind");
     map.remove("at");
@@ -1389,7 +1407,7 @@ fn explain_z_hold(name: &str, obj: &Map<String, Value>) -> (String, String) {
     )
 }
 
-fn clean_number(val: f64) -> Value {
+pub(crate) fn clean_number(val: f64) -> Value {
     let v = if val.abs() < 1e-12 { 0.0 } else { val };
     let rounded = v.round();
     if (v - rounded).abs() < 1e-9
@@ -1546,16 +1564,12 @@ fn swap_ref_str(s: &str, a: &str, b: &str) -> String {
 
 /// Rename an object, group, or shot and rewrite every reference to it across the scene.
 ///
-/// For an object without an explicit `seed`, writes down `object_id_for_name(old_name)`
-/// as `"seed"` (and populates any missing `build.table.seed` column using
-/// `default_element_seed(old_id, element_id)`) so its stones/randomness stay identical.
-///
-/// Returns `Ok(Some(seed))` if a seed was newly written down, else `Ok(None)`.
+/// The seeds that an object had by its old name are written down, so that its stones stay.
 pub(crate) fn rename_in_scene(
     scene: &mut Value,
     old_name: &str,
     new_name: &str,
-) -> Result<Option<u32>, StoreError> {
+) -> Result<KeptSeed, StoreError> {
     let Some(loc) = locate_root(scene, old_name) else {
         let near = nearest_names(old_name, &known_names(scene), 3);
         return Err(StoreError::unknown_name(old_name, &near));
@@ -1572,14 +1586,14 @@ pub(crate) fn rename_in_scene(
     validate_entity_name(entity_kind_for_collection(coll), new_name)?;
 
     if old_name == new_name {
-        return Ok(None);
+        return Ok(KeptSeed::Nothing);
     }
 
     if locate_root(scene, new_name).is_some() {
         return Err(StoreError::duplicate_name(new_name));
     }
 
-    let mut written_seed = None;
+    let mut seed = KeptSeed::Nothing;
 
     // 1. Update the entity's own name (and write down the old seed if it's an object).
     match &loc {
@@ -1587,7 +1601,7 @@ pub(crate) fn rename_in_scene(
             let item = scene[*coll][*index].as_object_mut().unwrap();
             item.insert("name".to_string(), Value::String(new_name.to_string()));
             if *coll == "objects" {
-                written_seed = preserve_object_seed(item, old_name);
+                seed = preserve_object_seed(item, old_name);
             }
         }
         TargetLocation::MapItem { coll, key } => {
@@ -1596,7 +1610,7 @@ pub(crate) fn rename_in_scene(
                 if let Some(item) = item_val.as_object_mut() {
                     item.insert("name".to_string(), Value::String(new_name.to_string()));
                     if *coll == "objects" {
-                        written_seed = preserve_object_seed(item, old_name);
+                        seed = preserve_object_seed(item, old_name);
                     }
                 }
                 map.insert(new_name.to_string(), item_val);
@@ -1625,45 +1639,60 @@ pub(crate) fn rename_in_scene(
         });
     }
 
-    Ok(written_seed)
+    Ok(seed)
 }
 
-fn preserve_object_seed(obj: &mut Map<String, Value>, old_name: &str) -> Option<u32> {
-    let old_id = object_id_for_name(old_name);
-    let mut written = None;
-
-    if !obj.contains_key("seed") {
-        obj.insert("seed".to_string(), Value::from(old_id));
-        written = Some(old_id);
-    }
-
-    // If the object has an inline pieces/points table without a `seed` column, materialize
-    // the exact default seeds that `rendom-core` would have computed from `old_id`.
-    if let Some(build) = obj.get_mut("build").and_then(Value::as_object_mut)
-        && let Some(table) = build.get_mut("table").and_then(Value::as_object_mut)
-        && !table.contains_key("seed")
-        && let Some(ids) = table
-            .get("id")
-            .and_then(Value::as_object)
-            .and_then(|c| c.get("u32"))
-            .and_then(Value::as_array)
-    {
-        let seeds: Vec<Value> = ids
-            .iter()
-            .filter_map(Value::as_u64)
-            .map(|id| Value::from(default_element_seed(old_id, id as u32)))
-            .collect();
-        if seeds.len() == ids.len() {
-            let mut seed_col = Map::new();
-            seed_col.insert("u32".to_string(), Value::Array(seeds));
-            table.insert("seed".to_string(), Value::Object(seed_col));
-            if written.is_none() {
-                written = Some(old_id);
-            }
+/// Writes the seeds down that an object had by its old name, where the engine reads them: the
+/// `seed` column of its table, for a solid of `build.extra`. Gives the number of the old name if
+/// something was written, or why nothing could be although the picture may change.
+fn preserve_object_seed(obj: &mut Map<String, Value>, old_name: &str) -> KeptSeed {
+    let lost = |why: &str| KeptSeed::Lost(format!("the pattern of '{old_name}' may change: {why}"));
+    for key in ["part", "repeat"] {
+        if obj.contains_key(key) {
+            return lost("its members take their seeds from its name, and there is no place to write them");
         }
     }
+    let old_id = object_id_for_name(old_name);
+    let kind = obj.get("build").and_then(|b| b.get("kind")).and_then(Value::as_str);
+    let (table, solid) = match kind {
+        None | Some("solid") => ("extra", true),
+        Some("pieces" | "points") => ("table", false),
+        Some(_) => return lost("a plane or a field takes its seed from its name, and there is no place to write it"),
+    };
+    let build = obj.entry("build").or_insert_with(|| json!({"kind": "solid"}));
+    let Some(build) = build.as_object_mut() else {
+        return KeptSeed::Nothing;
+    };
+    let columns = build.entry(table).or_insert_with(|| json!({}));
+    let Some(columns) = columns.as_object_mut() else {
+        return KeptSeed::Nothing;
+    };
+    if columns.contains_key("seed") {
+        return KeptSeed::Nothing;
+    }
+    if columns.contains_key("file") {
+        return lost("if its table file has no column \"seed\", its stones take their seeds from its name");
+    }
+    let ids: Vec<u32> = match columns.get("id").and_then(|c| c.get("u32")).and_then(Value::as_array) {
+        // A solid is one piece with the id 1.
+        _ if solid => vec![1],
+        Some(ids) => ids.iter().filter_map(Value::as_u64).map(|id| id as u32).collect(),
+        None => return KeptSeed::Nothing,
+    };
+    let seeds: Vec<u32> = ids.iter().map(|id| default_element_seed(old_id, *id)).collect();
+    columns.insert("seed".into(), json!({ "u32": seeds }));
+    KeptSeed::Written(old_id)
+}
 
-    written
+/// What became of the seeds of a renamed object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KeptSeed {
+    /// Nothing had to be done: it has seeds of its own, or needs none.
+    Nothing,
+    /// Written down; the number of the old name, from which they come.
+    Written(u32),
+    /// They could not be written, and why.
+    Lost(String),
 }
 
 /// Rewrite every reference to `old_name` inside a stored [`Variant`] (both path keys and values).
@@ -1776,7 +1805,7 @@ fn rewrite_variant_field_value(
                 val.clone()
             }
         }
-        "members" => {
+        "members" | "into" => {
             if let Some(arr) = val.as_array() {
                 let out = arr
                     .iter()
@@ -1810,70 +1839,6 @@ fn rewrite_variant_field_value(
 }
 
 // ---------------------------------------------------------------------------
-// SCALE
-// ---------------------------------------------------------------------------
-
-/// Multiply written numeric `size` values of an object (or all member objects of a group)
-/// once by `factor`. No factor stays in the scene text.
-pub(crate) fn scale_in_scene(
-    scene: &mut Value,
-    name: &str,
-    factor: f64,
-) -> Result<(), StoreError> {
-    if !factor.is_finite() || factor <= 0.0 {
-        return Err(StoreError::invalid_value(
-            "factor",
-            "scale factor must be a positive finite number",
-            "pass a positive factor such as: rendom scene scale castle 1.25",
-        ));
-    }
-    let Some(loc) = locate_root(scene, name) else {
-        let near = nearest_names(name, &known_names(scene), 3);
-        return Err(StoreError::unknown_name(name, &near));
-    };
-
-    match loc {
-        TargetLocation::ArrayItem { coll: "objects", .. }
-        | TargetLocation::MapItem { coll: "objects", .. } => {
-            let obj = get_entity_mut(scene, &loc)
-                .and_then(Value::as_object_mut)
-                .unwrap();
-            scale_object_size(obj, factor);
-            Ok(())
-        }
-        TargetLocation::ArrayItem { coll: "groups", .. }
-        | TargetLocation::MapItem { coll: "groups", .. } => {
-            let members = expand_group_members(scene, name);
-            if let Some(objs) = scene.get_mut("objects") {
-                for_each_entity_mut(objs, |map| {
-                    if let Some(n) = map.get("name").and_then(Value::as_str)
-                        && members.contains(n)
-                    {
-                        scale_object_size(map, factor);
-                    }
-                });
-            }
-            Ok(())
-        }
-        _ => Err(StoreError::invalid_value(
-            name,
-            &format!("'{name}' is not an object or group and cannot be scaled"),
-            "pass an object or group name to scale",
-        )),
-    }
-}
-
-fn scale_object_size(obj: &mut Map<String, Value>, factor: f64) {
-    if let Some(arr) = obj.get_mut("size").and_then(Value::as_array_mut) {
-        for dim in arr.iter_mut() {
-            if let Some(num) = dim.as_f64() {
-                *dim = clean_number(num * factor);
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Shared reference-rewriting helpers
 // ---------------------------------------------------------------------------
 
@@ -1882,6 +1847,9 @@ fn rewrite_object_refs_with_map(obj: &mut Map<String, Value>, map: &BTreeMap<Str
         if let Some(Value::String(s)) = obj.get_mut(rel) {
             *s = rewrite_ref_str(s, map);
         }
+    }
+    for name in obj.get_mut("into").and_then(Value::as_array_mut).into_iter().flatten() {
+        *name = rewrite_ref_value_with_map(name, map);
     }
     if let Some(align) = obj.get_mut("align").and_then(Value::as_object_mut) {
         for val in align.values_mut() {
@@ -1987,7 +1955,7 @@ fn rewrite_size_expr(expr: &str, map: &BTreeMap<String, String>) -> String {
     expr.to_string()
 }
 
-fn for_each_entity_mut(coll: &mut Value, mut f: impl FnMut(&mut Map<String, Value>)) {
+pub(crate) fn for_each_entity_mut(coll: &mut Value, mut f: impl FnMut(&mut Map<String, Value>)) {
     match coll {
         Value::Array(arr) => {
             for item in arr.iter_mut() {

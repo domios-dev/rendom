@@ -1,6 +1,6 @@
 use crate::arrange::{
-    ShaderReference, copy_in_scene, move_in_scene, rename_in_scene, rename_in_variant,
-    scale_in_scene, scan_shader_references, swap_in_scene,
+    KeptSeed, ShaderReference, copy_in_scene, move_in_scene, rename_in_scene, rename_in_variant,
+    scan_shader_references, swap_in_scene,
 };
 use crate::atomic::{AtomicWriteObserver, atomic_write, atomic_write_if};
 use crate::batch::parse_batch_text;
@@ -144,9 +144,13 @@ pub struct RenameOptions {
 pub struct RenameResult {
     #[serde(flatten)]
     pub mutation: MutationResult,
-    /// Seed written down onto the renamed object (when it previously had no explicit seed).
+    /// If the seeds of the old name were written down in the object, so that its stones stay: the
+    /// number of the old name, from which they come.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub written_seed: Option<u32>,
+    /// Why the seeds of the old name could not be written down, so that the pattern may change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_lost: Option<String>,
     /// Film shader files referencing `OBJECT_<UPPER_OLD_NAME>`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shader_files: Vec<ShaderReference>,
@@ -206,6 +210,8 @@ pub enum SceneOp {
     Scale {
         name: String,
         factor: f64,
+        /// 0, 1 or 2: only the metres along x, y or z.
+        axis: Option<usize>,
     },
 }
 
@@ -219,6 +225,9 @@ pub struct MutationResult {
     pub changed: Vec<FieldChange>,
     pub moved: Vec<MovedEntry>,
     pub check: CheckSummary,
+    /// The scene file was no JSON: what stood in it is kept in this file beside it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broken_kept: Option<PathBuf>,
 }
 
 /// Result of `SceneStore::diff(rev_a, rev_b)`.
@@ -422,6 +431,19 @@ impl SceneStore {
         options: &CreateOptions,
         hook: &dyn SceneHook,
     ) -> Result<Self, StoreError> {
+        let store = Self::open(path);
+        store.create_here(initial_scene, options, hook)?;
+        Ok(store)
+    }
+
+    /// The same at the path of this store, in the name of its writer. Gives the first revision.
+    pub fn create_here(
+        &self,
+        initial_scene: Value,
+        options: &CreateOptions,
+        hook: &dyn SceneHook,
+    ) -> Result<u64, StoreError> {
+        self.check_name()?;
         let Some(root) = initial_scene.as_object() else {
             return Err(StoreError::new(
                 "scene.invalid_json",
@@ -448,17 +470,16 @@ impl SceneStore {
             return Err(check_failed_error(&outcome.check));
         }
 
-        let store = Self::open(path);
         let free = || {
-            if store.path.exists() || store.log_path().exists() {
-                return Err(StoreError::exists(&store.path, &store.history_dir));
+            if self.path.exists() || self.log_path().exists() {
+                return Err(StoreError::exists(&self.path, &self.history_dir));
             }
             Ok(())
         };
         // Before the lock, so that nothing is put beside a film that is refused.
         free()?;
-        let _guard = lock_exclusive(&store.lock_path(), &store.path, store.lock_timeout)?;
-        store.reconcile_pending_unlocked()?;
+        let _guard = lock_exclusive(&self.lock_path(), &self.path, self.lock_timeout)?;
+        self.reconcile_pending_unlocked()?;
         free()?;
 
         let nothing = Present {
@@ -474,8 +495,7 @@ impl SceneStore {
             changed: &changed,
             ..Draft::default()
         };
-        store.commit(&nothing, &initial_scene, draft, None)?;
-        Ok(store)
+        self.commit(&nothing, &initial_scene, draft, None)
     }
 
     /// Current revision number and scene document.
@@ -660,6 +680,7 @@ impl SceneStore {
         let ops = [SceneOp::Scale {
             name: name.to_string(),
             factor,
+            axis: None,
         }];
         self.apply_observed(&ops, "scale", options, hook, None)
     }
@@ -698,8 +719,13 @@ impl SceneStore {
                 ));
             }
 
-            let written_seed = rename_in_scene(&mut after, old_name, new_name)
+            let kept = rename_in_scene(&mut after, old_name, new_name)
                 .map_err(|e| present.explain_duplicate(e, new_name, None))?;
+            let (written_seed, seed_lost) = match kept {
+                KeptSeed::Nothing => (None, None),
+                KeptSeed::Written(seed) => (Some(seed), None),
+                KeptSeed::Lost(why) => (None, Some(why)),
+            };
             let changed = diff_scenes(before, &after);
             if changed.is_empty() {
                 return Ok(RenameResult {
@@ -711,8 +737,10 @@ impl SceneStore {
                         changed: Vec::new(),
                         moved: Vec::new(),
                         check: CheckSummary::ok(),
+                        broken_kept: None,
                     },
                     written_seed: None,
+                    seed_lost: None,
                     shader_files,
                     updated_variants: Vec::new(),
                     updated_locks: Vec::new(),
@@ -759,8 +787,10 @@ impl SceneStore {
                         changed,
                         moved: outcome.moved,
                         check: outcome.check,
+                        broken_kept: None,
                     },
                     written_seed,
+                    seed_lost,
                     shader_files,
                     updated_variants,
                     updated_locks,
@@ -794,8 +824,10 @@ impl SceneStore {
                     changed,
                     moved: outcome.moved,
                     check: outcome.check,
+                    broken_kept: None,
                 },
                 written_seed,
+                seed_lost,
                 shader_files,
                 updated_variants,
                 updated_locks,
@@ -1005,8 +1037,8 @@ impl SceneStore {
                             SceneOp::Swap { a, b } => {
                                 swap_in_scene(&mut after, a, b).map_err(tag)?;
                             }
-                            SceneOp::Scale { name, factor } => {
-                                scale_in_scene(&mut after, name, *factor).map_err(tag)?;
+                            SceneOp::Scale { name, factor, axis } => {
+                                crate::scale::scale_in_scene(&mut after, name, *factor, *axis).map_err(tag)?;
                             }
                             SceneOp::Rename {
                                 old_name,
@@ -1107,6 +1139,7 @@ impl SceneStore {
                     changed: Vec::new(),
                     moved: Vec::new(),
                     check: CheckSummary::ok(),
+                    broken_kept: None,
                 });
             }
 
@@ -1142,6 +1175,7 @@ impl SceneStore {
                     changed: all_changed,
                     moved: outcome.moved,
                     check: outcome.check,
+                    broken_kept: None,
                 });
             }
 
@@ -1179,6 +1213,7 @@ impl SceneStore {
                 changed: all_changed,
                 moved: outcome.moved,
                 check: outcome.check,
+                broken_kept: None,
             })
         };
 
@@ -1192,6 +1227,9 @@ impl SceneStore {
     /// `target_rev`, also outside the store. It is refused and not only named in the answer,
     /// because after the answer the work is already off the scene, and nobody but the one who
     /// asked for the undo would read it. [`SceneStore::undo_including`] does it on purpose.
+    ///
+    /// If the scene file is no JSON, `None` brings back the last good revision, and what stood in
+    /// the file is kept beside it: [`MutationResult::broken_kept`].
     pub fn undo(
         &self,
         target_rev: Option<u64>,
@@ -1210,9 +1248,48 @@ impl SceneStore {
         hook: &dyn SceneHook,
     ) -> Result<MutationResult, StoreError> {
         let work = || {
+            let broken = self.broken_scene()?;
+            let mut kept = None;
+            if let Some((bytes, last)) = &broken {
+                self.check_name()?;
+                if let Some(expected) = options.expect_rev.filter(|rev| *rev != last.rev) {
+                    return Err(StoreError::rev_conflict(expected, last.rev));
+                }
+                if let Some(asked) = target_rev {
+                    self.at_unlocked(asked)?;
+                }
+                let good = self.at_unlocked(last.rev)?;
+                let file = self.broken_path(bytes);
+                kept = Some(file.clone());
+                if options.dry_run {
+                    return Ok(MutationResult {
+                        dry_run: true,
+                        noop: false,
+                        rev: last.rev,
+                        previous_rev: last.rev,
+                        changed: match target_rev {
+                            Some(asked) => diff_scenes(&good, &self.at_unlocked(asked)?),
+                            None => Vec::new(),
+                        },
+                        moved: Vec::new(),
+                        check: CheckSummary::ok(),
+                        broken_kept: kept,
+                    });
+                }
+                atomic_write(&file, bytes)?;
+                let snapshot = fs::read(self.snapshot_path(last.rev))
+                    .map_err(|e| StoreError::io("read revision snapshot", e))?;
+                let unchanged = || match fs::read(&self.path) {
+                    Ok(now) if now == *bytes => Ok(()),
+                    _ => Err(StoreError::changed_meanwhile(&self.path)),
+                };
+                atomic_write_if(&self.path, &snapshot, None, unchanged)?;
+            }
+
             let present = self.begin(options)?;
             let target = match target_rev {
                 Some(r) => r,
+                None if broken.is_some() => present.rev,
                 None if present.rev <= 1 => return Err(self.no_revision(0)?),
                 None => present.rev - 1,
             };
@@ -1256,10 +1333,38 @@ impl SceneStore {
                 undone_to: Some(target),
                 ..Draft::default()
             };
-            self.finalize_mutation(&present, &restored, draft, options, hook)
+            let mut result = self.finalize_mutation(&present, &restored, draft, options, hook)?;
+            result.noop &= kept.is_none();
+            result.broken_kept = kept;
+            Ok(result)
         };
 
         self.with_lock(options.dry_run, work)
+    }
+
+    /// What stands in the scene file if that is no JSON, with the last good revision.
+    fn broken_scene(&self) -> Result<Option<(Vec<u8>, LogEntry)>, StoreError> {
+        let bytes = self.read_scene_bytes()?;
+        if read_json(&bytes).is_ok() {
+            return Ok(None);
+        }
+        Ok(self.last_entry()?.map(|last| (bytes, last)))
+    }
+
+    /// Beside the scene file and named by its content, so that nothing is ever written over.
+    fn broken_path(&self, bytes: &[u8]) -> PathBuf {
+        let stem = self.path.file_stem().and_then(|s| s.to_str()).unwrap_or("scene");
+        let digest = sha256_hex(bytes);
+        self.path.with_file_name(format!("{stem}.broken-{}.txt", &digest[..8]))
+    }
+
+    /// The error for a scene file that is no JSON. Undo is a way out only if there is a history.
+    fn not_json(&self, error: serde_json::Error) -> StoreError {
+        let mut error = StoreError::invalid_json("scene file", error);
+        if !matches!(self.last_entry(), Ok(Some(_))) {
+            error.next = "correct this place in the file; it has no earlier revision".into();
+        }
+        error
     }
 
     // -----------------------------------------------------------------------
@@ -1450,8 +1555,8 @@ impl SceneStore {
     /// unless this is a dry run; then it is only counted.
     fn present(&self, dry_run: bool) -> Result<Present, StoreError> {
         let bytes = self.read_scene_bytes()?;
-        let scene: Value = serde_json::from_slice(&bytes)
-            .map_err(|e| StoreError::invalid_json("scene file", e))?;
+        let scene = read_json(&bytes)
+            .map_err(|e| self.not_json(e))?;
         let digest = sha256_hex(&bytes);
         let last = self.last_entry()?;
         let mut present = Present {
@@ -1473,8 +1578,7 @@ impl SceneStore {
         Ok(present)
     }
 
-    /// The start of every change: who, on which revision, and what has happened since.
-    fn begin(&self, options: &MutateOptions) -> Result<Present, StoreError> {
+    fn check_name(&self) -> Result<(), StoreError> {
         if self.by.is_empty() || self.by == OUTSIDE || self.by.chars().any(char::is_control) {
             return Err(StoreError::invalid_value(
                 "by",
@@ -1482,6 +1586,12 @@ impl SceneStore {
                 "give a short name, for example: --by anna",
             ));
         }
+        Ok(())
+    }
+
+    /// The start of every change: who, on which revision, and what has happened since.
+    fn begin(&self, options: &MutateOptions) -> Result<Present, StoreError> {
+        self.check_name()?;
         let mut present = self.present(options.dry_run)?;
 
         // A scene without history is read as revision 0 and becomes revision 1 unchanged.
@@ -1564,7 +1674,7 @@ impl SceneStore {
         if digest == last.sha256 {
             return Ok(None);
         }
-        let Ok(scene) = serde_json::from_slice(&bytes) else {
+        let Ok(scene) = read_json(&bytes) else {
             return Ok(None);
         };
         let entry = self.outside_entry(Some(&last), &scene, &digest)?;
@@ -1580,8 +1690,8 @@ impl SceneStore {
 
     fn load_unlocked(&self) -> Result<(u64, Value), StoreError> {
         let bytes = self.read_scene_bytes()?;
-        let scene: Value = serde_json::from_slice(&bytes)
-            .map_err(|e| StoreError::invalid_json("scene file", e))?;
+        let scene = read_json(&bytes)
+            .map_err(|e| self.not_json(e))?;
         match self.last_entry()? {
             None => Ok((0, scene)),
             Some(last) if last.sha256 == sha256_hex(&bytes) => Ok((last.rev, scene)),
@@ -1632,7 +1742,7 @@ impl SceneStore {
             return Err(self.no_revision(rev)?);
         }
         let bytes = fs::read(&snap).map_err(|e| StoreError::io("read revision snapshot", e))?;
-        serde_json::from_slice(&bytes)
+        read_json(&bytes)
             .map_err(|e| StoreError::invalid_json(&format!("revision {rev}"), e))
     }
 
@@ -1693,6 +1803,7 @@ impl SceneStore {
             changed,
             moved: Vec::new(),
             check: CheckSummary::ok(),
+            broken_kept: None,
         };
         if result.noop {
             return Ok(result);
@@ -2019,10 +2130,12 @@ fn last_ten_revs(log: &[LogEntry]) -> Vec<u64> {
 }
 
 fn serialize_scene(scene: &Value) -> Result<Vec<u8>, StoreError> {
-    let mut bytes = serde_json::to_vec_pretty(scene)
-        .map_err(|e| StoreError::invalid_json("serialize scene", e))?;
-    bytes.push(b'\n');
-    Ok(bytes)
+    Ok(crate::write::scene_text(scene).into_bytes())
+}
+
+/// Reads a scene. Some Windows editors put a byte order mark in front of a text; it says nothing.
+fn read_json(bytes: &[u8]) -> Result<Value, serde_json::Error> {
+    serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

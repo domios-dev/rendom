@@ -47,7 +47,7 @@ fn a_check_copies_no_table() {
         let operators = Default::default();
         object.build = match object.build {
             Build::Field => Build::Points { table, operators },
-            _ => Build::Pieces { table, operators },
+            _ => Build::Pieces { table, operators, shapes: vec![] },
         };
     }
     let before = ASKED.load(Ordering::Relaxed);

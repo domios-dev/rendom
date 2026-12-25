@@ -2,14 +2,15 @@
 //! and the module `names`.
 
 use crate::error::{of_card, refused};
+use crate::values::{buffer_name, known, slang, word};
 use rendom_core::{Digest, Error, Failure, Name};
 use rendom_gpu::{Device, Kernel};
 use rendom_scene::{FrameState, Look, Scene};
-use rendom_shader::{Compiler, ShaderSource};
+use rendom_shader::{Compiler, ShaderSource, engine_name, engine_path, read_file};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-const ENGINE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/slang");
+const ENGINE: &str = "<rendom>/render";
 
 /// Makes kernels and remembers every file they were made of.
 pub struct Shaders {
@@ -88,18 +89,20 @@ impl Shaders {
             // The engine's own passes compile, so a mistake there is a film function that is
             // missing or has another signature. The author must not repair the engine.
             let place = error.place.as_ref();
-            let ours = [
-                ENGINE,
-                rendom_geometry::SLANG_FOLDER,
-                rendom_look::SLANG_FOLDER,
-            ]
-            .map(|f| f.replace('\\', "/"));
+            let ours = |name: String| {
+                let owner = name.split('/').next();
+                matches!(owner, Some("render" | "geometry" | "look" | "dust"))
+            };
             if missing_include {
                 error.next = "check the #include path; shader includes resolve relative to the \
                               shader file and the scene folder"
                     .into();
+            } else if error.message.contains("piece_") {
+                error.next = "`piece_heat(hit)` reads the column or written value `heat` of the pieces; `rendom scene show` lists what each object has, and two objects must not give one name two types"
+                    .into();
             } else if place
-                .is_some_and(|place| ours.iter().any(|folder| place.file.starts_with(folder)))
+                .and_then(|place| engine_name(&place.file))
+                .is_some_and(ours)
             {
                 error.next = "write the film's function with its name and signature as shown in \
                               `rendom guide shaders` (film.slang)"
@@ -108,8 +111,8 @@ impl Shaders {
             error
         })?;
         for path in &shader.files {
-            let bytes = std::fs::read(path).map_err(|error| {
-                let message = format!("{} cannot be read: {error}", path.display());
+            let bytes = read_file(path).ok_or_else(|| {
+                let message = format!("{} cannot be read", path.display());
                 Error::new(Failure::Engine, "render.no_shader", message, "try again")
             })?;
             self.files.insert(self.short(path), Digest::of(&bytes));
@@ -127,25 +130,32 @@ impl Shaders {
     }
 
     fn short(&self, path: &Path) -> String {
-        let roots = [
-            (self.folder.as_path(), "film"),
-            (Path::new(ENGINE), "render"),
-            (Path::new(rendom_look::SLANG_FOLDER), "look"),
-            (Path::new(rendom_core::SLANG_FOLDER), "core"),
-            (Path::new(rendom_motion::SLANG_FOLDER), "motion"),
-            (Path::new(rendom_geometry::SLANG_FOLDER), "geometry"),
-        ];
-        let inside = roots.iter().find_map(|(root, name)| {
-            let root = std::path::absolute(root).ok()?;
-            Some(Path::new(name).join(path.strip_prefix(root).ok()?))
-        });
-        let short = inside.unwrap_or_else(|| path.into());
+        if let Some(name) = engine_name(path) {
+            return name;
+        }
+        let inside = path.strip_prefix(&self.folder);
+        let short = inside.map_or_else(|_| path.into(), |inside| Path::new("film").join(inside));
         short.to_string_lossy().replace('\\', "/")
     }
 }
 
+/// The same files with their content of now, without compiling: which files a film takes follows from its scene and
+/// from these files. One that is gone is left out. `folder` holds the scene file.
+pub fn files_now(folder: &Path, names: impl IntoIterator<Item = String>) -> Vec<(String, Digest)> {
+    let now = |name: String| {
+        let path = match name.strip_prefix("film/") {
+            Some(rest) => folder.join(rest),
+            None => engine_path(&name).unwrap_or_else(|| PathBuf::from(&name)),
+        };
+        let bytes = read_file(std::path::absolute(&path).unwrap_or(path))?;
+        Some((name, Digest::of(&bytes)))
+    };
+    names.into_iter().filter_map(now).collect()
+}
+
 /// Text of the module `names`: ids of the objects, and places in the buffer `film_values`. The
-/// values of `look` are there only in the pass of this look.
+/// values of `look` are there only in the pass of this look, and so are the functions for the values of its pieces:
+/// `piece_heat(hit)`.
 pub fn names(scene: &Scene, look: Option<&Look>) -> Result<String, Error> {
     let mut lines = BTreeMap::new();
     let mut add = |prefix: &str, name: &Name, value: String| {
@@ -172,6 +182,32 @@ pub fn names(scene: &Scene, look: Option<&Look>) -> Result<String, Error> {
         place += numbers.len();
     }
     let mut text = String::from("module names;\n");
+    let mut own = BTreeMap::new();
+    // the last pass of a film asks for names as well, but it has no hit
+    if look.is_some_and(|look| look.surface.is_some()) {
+        for (name, kind) in known(scene) {
+            if let Some(other) = own.insert(word(&name), (name.clone(), kind)) {
+                return Err(refused(
+                    "render.name_twice",
+                    format!(
+                        "\"{}\" and \"{name}\" of the pieces become one name in shaders",
+                        other.0
+                    ),
+                    "rename one of the two columns; a dot and an underscore look the same there",
+                ));
+            }
+        }
+    }
+    if !own.is_empty() {
+        text += "import hit;\n";
+    }
+    for (short, (name, kind)) in own {
+        let (kind, buffer) = (slang(kind), buffer_name(&name));
+        text += &format!(
+            "public StructuredBuffer<{kind}> {buffer};\npublic {kind} piece_{short}(Hit hit)\n\
+             {{ if (hit.row == NO_PIECE) return {kind}(0); return {buffer}[hit.row]; }}\n"
+        );
+    }
     for (word, value) in lines {
         text += &format!("public static const uint {word} = {value};\n");
     }

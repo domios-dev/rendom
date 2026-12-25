@@ -2,7 +2,8 @@ use rendom_image::{ColorSpace, Extent2D, Frame, FrameMetadata, Image, PixelForma
 use rendom_output::{
     FrameWriteJob, FrameWriter, FrameWriterConfig, OutputError, OutputTarget, PngWriteOptions,
     TEMP_FILE_PREFIX, VideoConfig, VideoEncoder, WriteBackend, cleanup_temp_files,
-    encode_png_sequence_to_video, probe_video, read_png, write_atomically, write_png,
+    encode_png_sequence_to_video, probe_video, read_png, rescue_finished_videos, write_atomically,
+    write_png,
 };
 use std::fs;
 use std::io::Write;
@@ -476,4 +477,73 @@ fn finding_9_per_frame_receipt_isolates_panic_to_that_frame() {
     assert_eq!(stats.failed, 1);
     assert_eq!(stats.in_flight, 0);
     assert!(writer.finish().is_err());
+}
+
+#[test]
+fn cleaning_takes_a_torn_film_and_leaves_a_whole_one_which_then_gets_a_free_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let film = dir.path().join("clip.mp4");
+    let mut enc = VideoEncoder::start(&film, VideoConfig::h264_bt709(64, 64, (24, 1))).unwrap();
+    for seed in 0..6 {
+        enc.write_frame(&make_rgb8(64, 64, seed)).unwrap();
+    }
+    enc.finish().unwrap();
+    let whole_bytes = fs::read(&film).unwrap();
+    let earlier = dir.path().join("clip.new.mp4");
+    fs::write(&earlier, b"kept before").unwrap();
+
+    let mut child = std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let dead = child.id();
+    child.wait().unwrap();
+    let left = |name: &str, bytes: &[u8]| {
+        let path = dir.path().join(format!("{TEMP_FILE_PREFIX}{dead}_{name}"));
+        fs::write(&path, bytes).unwrap();
+        path
+    };
+    let whole = left("0_clip.mp4", &whole_bytes);
+    let unknown = left("1_notes.txt", b"nobody knows");
+    let torn = [
+        left("2_clip.mp4", &whole_bytes[..whole_bytes.len() - 1]),
+        left("3_clip.mp4", &whole_bytes[..40]),
+        left("4_clip.mp4", b""),
+        left("5_f_00001.png", b"half"),
+    ];
+
+    assert_eq!(cleanup_temp_files(dir.path()).unwrap(), torn.len());
+    assert!(torn.iter().all(|path| !path.exists()));
+    assert!(whole.exists() && unknown.exists());
+
+    let kept = dir.path().join("clip.new2.mp4");
+    assert_eq!(rescue_finished_videos(dir.path()).unwrap(), [kept.clone()]);
+    assert_eq!(fs::read(&kept).unwrap(), whole_bytes);
+    assert_eq!(fs::read(&earlier).unwrap(), b"kept before");
+    assert!(!whole.exists());
+}
+
+#[test]
+fn a_frame_of_another_size_is_named_before_anything_is_encoded() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..10u32 {
+        let side = if i == 7 { 32 } else { 64 };
+        let path = dir.path().join(format!("f_{i:05}.png"));
+        write_png(&path, &make_rgb8(side, side, i), PngWriteOptions::default()).unwrap();
+    }
+    let film = dir.path().join("film.mp4");
+    fs::write(&film, b"old film").unwrap();
+    for expected in [Some(10), None] {
+        let mut config = VideoConfig::h264_bt709(64, 64, (24, 1));
+        config.expected_frames = expected;
+        // Whoever starts the encoder gets another error: there is none.
+        config.ffmpeg_bin = dir.path().join("no_ffmpeg");
+        let pattern = dir.path().join("f_%05d.png");
+        let err = encode_png_sequence_to_video(&pattern, 0, &film, config).unwrap_err();
+        assert_eq!(err.code.as_str(), "output.invalid_image", "{err}");
+        assert!(err.message.contains("frame 7 ") && err.message.contains("32x32"), "{err}");
+    }
+    assert_eq!(fs::read(&film).unwrap(), b"old film");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 11);
 }

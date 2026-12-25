@@ -1,14 +1,14 @@
 use crate::cache::{self, Version};
+use crate::engine::{self, LIBRARY};
 use crate::slang::{self, Input};
 use crate::spirv::keep_infinities;
-use crate::{Diagnostic, Error, Layout, Place, Result, default_cache_dir};
+use crate::{
+    Diagnostic, Engine, Error, Layout, Place, Result, default_cache_dir, engine_name, engine_path,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-/// Where the engine's own shader files seem to lie. No such folder exists on disk.
-const LIBRARY: &str = "<rendom>";
 
 /// How much work Slang puts into the SPIR-V. The driver optimises again in any case.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -120,7 +120,8 @@ pub struct Shader {
     pub layout: Layout,
     /// SHA-256 of the SPIR-V.
     pub hash: String,
-    /// Every file on disk it was made of.
+    /// Every file it was made of: those on disk, and those of the engine ([`crate::engine_name`]).
+    /// [`crate::read_file`] gives the text of both.
     pub files: Vec<PathBuf>,
     pub warnings: Vec<Diagnostic>,
     pub from_cache: bool,
@@ -144,15 +145,11 @@ impl Default for Compiler {
 impl Compiler {
     /// With the cache in the default folder.
     pub fn new() -> Self {
-        let c = Compiler {
+        Compiler {
             cache: Some(default_cache_dir().join("shaders")),
             dirs: vec![],
             library: BTreeMap::new(),
-        };
-        c.library(
-            "rendom/accel.slang",
-            include_str!("../slang/rendom/accel.slang"),
-        )
+        }
     }
 
     /// Another folder for the cache, or none at all.
@@ -190,15 +187,16 @@ impl Compiler {
         {
             if let Some(t) = path
                 .strip_prefix(d)
-                .and_then(|p| s.files.get(p.trim_start_matches('/')))
+                .map(|p| p.trim_start_matches('/'))
+                .and_then(|p| Some((p, s.files.get(p)?)))
             {
-                return Some(bytes(t));
+                return engine::newer(t.0).or(Some(bytes(t.1)));
             }
         }
         if let Some(t) = s.files.get(path) {
             return Some(bytes(t));
         }
-        std::fs::read(path).ok().map(Arc::from)
+        engine::read(path)
     }
 
     fn request(&self, s: &ShaderSource) -> String {
@@ -214,7 +212,7 @@ impl Compiler {
         let options = [s.optimize as u8, s.debug as u8];
         cache::hash(
             [
-                &b"rendom shader 3"[..],
+                &b"rendom shader 4"[..],
                 slang::RELEASE.as_bytes(),
                 s.path.as_bytes(),
                 s.entry.as_bytes(),
@@ -240,6 +238,7 @@ impl Compiler {
 
     fn build(&self, s: &ShaderSource, seen: &mut Seen) -> Result<Shader> {
         let start = Instant::now();
+        Engine::now()?;
         let mut known: HashMap<String, Option<Arc<[u8]>>> = HashMap::new();
         let mut read = |path: &str| -> Option<Arc<[u8]>> {
             let path = clean(path);
@@ -359,14 +358,35 @@ impl Shader {
             files: v
                 .files
                 .iter()
-                .filter(|(p, h)| h.is_some() && Path::new(p).is_file())
-                .map(|(p, _)| p.into())
+                .filter(|(_, h)| h.is_some())
+                .filter_map(|(p, _)| file_of(s, p))
                 .collect(),
-            warnings: v.warnings,
+            warnings: v.warnings.into_iter().map(open_place).collect(),
             from_cache,
             time: start.elapsed(),
         }
     }
+}
+
+/// The file behind a path that was looked at; None for a generated text. What another crate of the engine hands over
+/// as text, `rendom/shading/stone.slang`, is found in every folder, but it is one file.
+fn file_of(s: &ShaderSource, path: &str) -> Option<PathBuf> {
+    let mut handed = s.files.keys().filter(|name| name.starts_with("rendom/"));
+    if let Some(name) = handed.find(|name| path.strip_suffix(*name).is_some_and(|p| p.ends_with('/'))) {
+        return engine_path(name);
+    }
+    match engine_name(path) {
+        Some(name) => engine_path(&name),
+        None => Some(PathBuf::from(path)).filter(|path| path.is_file()),
+    }
+}
+
+/// The remark with a place that a person can open.
+fn open_place(mut d: Diagnostic) -> Diagnostic {
+    if let Some(p) = &mut d.place {
+        p.file = engine::shown(std::mem::take(&mut p.file));
+    }
+    d
 }
 
 /// Slang's lines for programs: code, severity, file, line, column, end line, end column, text; parted by tabs.
@@ -408,6 +428,7 @@ fn diagnostics(text: &str) -> Vec<Diagnostic> {
 }
 
 fn failure(s: &ShaderSource, step: &str, raw: &str, diagnostics: Vec<Diagnostic>) -> Error {
+    let diagnostics: Vec<_> = diagnostics.into_iter().map(open_place).collect();
     let errors: Vec<_> = diagnostics
         .iter()
         .filter(|d| d.severity == "error")
@@ -444,9 +465,12 @@ fn full(p: &Path) -> String {
     clean(&std::path::absolute(p).unwrap_or(p.into()).to_string_lossy())
 }
 
-/// Forward slashes, without `.` and `..`.
-fn clean(path: &str) -> String {
-    let path = path.replace('\\', "/");
+/// Forward slashes, without `.` and `..`. A file of the engine lies in no folder of the disk, whatever stands before.
+pub(crate) fn clean(path: &str) -> String {
+    let mut path = path.replace('\\', "/");
+    if let Some(at) = path.rfind(LIBRARY) {
+        path.drain(..at);
+    }
     let mut out: Vec<&str> = vec![];
     for part in path.split('/') {
         match part {

@@ -6,7 +6,7 @@ use crate::shaders::{Shaders, names, values};
 use rendom_core::math::Vec3;
 use rendom_core::{Error, Tick};
 use rendom_geometry::{
-    Compile, Counts, Field, HIT_BYTES, Now, Pieces as Stones, Plane, Seen, World as There, stone_of,
+    Compile, Counts, Field, HIT_BYTES, Now, Pieces as Stones, Plane, Seen, Shapes, World as There, stone_of,
 };
 use rendom_gpu::Kernel;
 use rendom_graph::{BufferId, Finished, Graph as Passes};
@@ -65,10 +65,15 @@ impl Geometry {
             pieces.push(Stones {
                 rest,
                 seen: object.map_or(Seen::Both, |object| seen(object.seen)),
+                casts: group.casts,
+                shapes: object.map_or(Shapes::default(), |object| {
+                    let (of, list) = object.shapes();
+                    Shapes { of, list }
+                }),
                 stone: look.map_or(Ok(None), |look| stone_of(look.kind.as_str(), &look.values))?,
             });
         }
-        let planes = scene.objects.iter();
+        let planes = scene.by_name().into_iter();
         let planes = planes.filter(|object| matches!(object.build, Build::Plane));
         let field = match &scene.film.distance {
             None => None,
@@ -80,7 +85,7 @@ impl Geometry {
         let there = There {
             pieces,
             planes: planes
-                .map(|o| Plane::new(o.id(), o.at, o.turn(), o.size).seen_by(seen(o.seen)))
+                .map(|o| Plane::new(o.id(), o.at, o.turn(), o.size).seen_by(seen(o.seen), o.casts))
                 .collect(),
             field,
             joined: Some(world.rest.clone()),
@@ -163,10 +168,28 @@ impl parts::Geometry for Geometry {
         hits
     }
 
-    fn shadow(&self, passes: &mut Passes, rays: BufferId, count: u32, _: &Moment) -> BufferId {
+    fn shadow(&self, passes: &mut Passes, rays: BufferId, count: u32, moment: &Moment) -> BufferId {
         let free = passes.temp_buffer("free", 4 * u64::from(count));
-        self.now().shadow(passes, rays, free, count);
+        // `ask` gives each pixel the same number of places
+        let each = count / moment.pixels();
+        assert_eq!(
+            count,
+            each * moment.pixels(),
+            "shadow rays of another picture"
+        );
+        self.now().shadow(passes, rays, free, moment.size, each);
         free
+    }
+
+    fn unlit(&self, passes: &mut Passes, rays: BufferId, moment: &Moment) -> BufferId {
+        let free = passes.temp_buffer("bare", 4 * u64::from(moment.pixels()));
+        self.now().unlit(passes, rays, free, moment.size, 1);
+        free
+    }
+
+    fn only_landed(&mut self, on: bool) {
+        let now = self.now.as_mut().expect("begin comes before the rays");
+        now.only_landed(on);
     }
 
     fn end(&mut self, passes: &mut Passes) -> Option<Now> {
@@ -181,7 +204,7 @@ impl parts::Geometry for Geometry {
 }
 
 /// A small table that is new in each sample.
-pub(super) fn upload<T: bytemuck::NoUninit>(
+pub(crate) fn upload<T: bytemuck::NoUninit>(
     passes: &mut Passes,
     name: &str,
     data: &[T],

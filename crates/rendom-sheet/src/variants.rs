@@ -63,6 +63,9 @@ impl VariantEntry {
     }
 }
 
+/// Maximum number of difference text lines drawn below each variant picture.
+pub const DEFAULT_MAX_DIFF_LINES: usize = 6;
+
 /// Layout options for [`build_variant_sheet`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VariantSheetOptions {
@@ -71,6 +74,7 @@ pub struct VariantSheetOptions {
     pub tile_width: u32,
     pub max_columns: u32,
     pub max_variants: usize,
+    pub max_diff_lines: usize,
     pub padding: u32,
 }
 
@@ -82,6 +86,7 @@ impl Default for VariantSheetOptions {
             tile_width: 420,
             max_columns: 4,
             max_variants: 12,
+            max_diff_lines: DEFAULT_MAX_DIFF_LINES,
             padding: 16,
         }
     }
@@ -163,18 +168,53 @@ pub fn build_variant_sheet(
     let line_h: u32 = 20;
     let text_max_w = img_w.saturating_sub(16);
 
-    // Pre-wrap every variant's difference lines so footer height fits the tallest card cleanly.
-    let mut wrapped_per_variant: Vec<Vec<String>> = Vec::with_capacity(variants.len());
+    // Pre-wrap every variant's difference lines, capping each card at `max_diff_lines` (default 6)
+    // so large multi-look variants never dwarf the pictures. Full diffs stay in `VariantSheetData`.
+    let cap = options.max_diff_lines.max(1);
+    let mut wrapped_per_variant: Vec<Vec<(String, bool)>> = Vec::with_capacity(variants.len());
     let mut max_lines: usize = 1;
     for v in variants {
-        let mut lines = Vec::new();
+        let mut lines: Vec<(String, bool)> = Vec::new();
         if v.diffs.is_empty() {
-            lines.push("(base scene — no changes)".to_string());
+            lines.push(("(base scene — no changes)".to_string(), true));
         } else {
+            let mut per_diff: Vec<Vec<String>> = Vec::with_capacity(v.diffs.len());
             for d in &v.diffs {
-                for l in wrap_text(&d.format_line(), text_max_w, text_px, false) {
-                    lines.push(l);
+                per_diff.push(wrap_text(&d.format_line(), text_max_w, text_px, false));
+            }
+            let total_lines: usize = per_diff.iter().map(Vec::len).sum();
+            if total_lines <= cap {
+                for diff_lines in per_diff {
+                    for l in diff_lines {
+                        lines.push((l, false));
+                    }
                 }
+            } else {
+                let budget = cap.saturating_sub(1);
+                let mut shown_diffs = 0usize;
+                for diff_lines in &per_diff {
+                    if lines.len() + diff_lines.len() <= budget {
+                        for l in diff_lines {
+                            lines.push((l.clone(), false));
+                        }
+                        shown_diffs += 1;
+                    } else if lines.len() < budget && shown_diffs == 0 {
+                        for l in diff_lines.iter().take(budget - lines.len()) {
+                            lines.push((l.clone(), false));
+                        }
+                        shown_diffs += 1;
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+                let hidden = v.diffs.len().saturating_sub(shown_diffs);
+                let more_label = if hidden > 0 {
+                    format!("+ {hidden} more diff(s) (all {} in JSON answer)", v.diffs.len())
+                } else {
+                    format!("(truncated; all {} diff(s) in JSON answer)", v.diffs.len())
+                };
+                lines.push((more_label, true));
             }
         }
         max_lines = max_lines.max(lines.len());
@@ -271,8 +311,8 @@ pub fn build_variant_sheet(
         canvas.blit_rgb8_resized(&bytes, sw, sh, ix, iy, img_w, img_h);
 
         let mut text_y = iy + img_h as i32 + 10;
-        for line in &wrapped_per_variant[idx] {
-            let color = if is_base {
+        for (line, muted) in &wrapped_per_variant[idx] {
+            let color = if *muted || is_base {
                 COLOR_TEXT_MUTED
             } else {
                 COLOR_DIFF_KEY

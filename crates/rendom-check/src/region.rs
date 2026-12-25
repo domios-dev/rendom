@@ -503,13 +503,17 @@ fn evaluate_triplet(
         flagged[idx] = ex >= config.block_abs_floor && rl >= config.block_rel_threshold;
     }
 
-    find_best_region(curr, &excess, &rel, &sign, &flagged, config)
+    find_best_region(curr, &excess, &rel, &sign, &flagged, config, |_| false)
 }
 
 /// Evaluates the first or last frame (`curr`) against its two consecutive same-side neighbours
 /// (`near` at distance 1 and `far` at distance 2). Smooth constant-velocity motion has
 /// `|curr - near| ≈ |near - far|` so `dn1 - neighbor_agree_weight * agree <= 0`, while a damaged
 /// region on `curr` stands out sharply against both `near` and `far`.
+///
+/// A thing that moves more than its overlap stands alone in `curr` as well. Such a region is left
+/// out if the same shift carries it to where `near` and `far` show that something moved away:
+/// see [`motion_explains`].
 fn evaluate_edge(
     curr: &BlockGridFrame,
     near: &BlockGridFrame,
@@ -563,7 +567,64 @@ fn evaluate_edge(
         flagged[idx] = ex >= config.block_abs_floor && rl >= config.block_rel_threshold;
     }
 
-    find_best_region(curr, &excess, &rel, &sign, &flagged, config)
+    find_best_region(curr, &excess, &rel, &sign, &flagged, config, |region| {
+        motion_explains(region, curr, near, far, config.block_abs_floor)
+    })
+}
+
+/// Whether one shift explains a region of an end frame: `near` has the same colours there, and
+/// between `near` and `far` just these blocks have changed. A hole or a missing tile fails the
+/// first test if nothing near it looks like it, and the second if the picture stands still.
+fn motion_explains(
+    region: &[usize],
+    curr: &BlockGridFrame,
+    near: &BlockGridFrame,
+    far: &BlockGridFrame,
+    floor: f64,
+) -> bool {
+    /// Steps of the search in one block.
+    const FINE: i32 = 4;
+    /// The part of a region that must fit; its rim is mixed with what lies behind.
+    const SHARE: f64 = 0.75;
+    let apart = |a: [f64; 3], b: [f64; 3]| (0..3).fold(0.0f64, |m, c| m.max((a[c] - b[c]).abs()));
+    let cols = curr.grid_cols as usize;
+    // At most a quarter of the picture's width in one frame.
+    let reach = (curr.grid_cols as i32 * FINE / 4).max(FINE);
+    let fits = |dx: f64, dy: f64| {
+        let (mut known, mut same, mut moved) = (0usize, 0usize, 0usize);
+        for &idx in region {
+            let (x, y) = ((idx % cols) as f64 + dx, (idx / cols) as f64 + dy);
+            // What came in over the border of the picture can not be compared.
+            let (Some(n), Some(f)) = (block_between(near, x, y), block_between(far, x, y)) else {
+                continue;
+            };
+            let deviation = apart(curr.blocks[idx], near.blocks[idx]);
+            known += 1;
+            same += usize::from(apart(curr.blocks[idx], n) <= (0.25 * deviation).max(floor));
+            moved += usize::from(apart(n, f) >= 0.5 * deviation);
+        }
+        let enough = SHARE * known as f64;
+        2 * known >= region.len() && same as f64 >= enough && moved as f64 >= enough
+    };
+    (-reach..=reach).any(|dy| {
+        (-reach..=reach).any(|dx| fits(f64::from(dx) / f64::from(FINE), f64::from(dy) / f64::from(FINE)))
+    })
+}
+
+/// The colour at a place between blocks, or nothing outside the picture.
+fn block_between(grid: &BlockGridFrame, x: f64, y: f64) -> Option<[f64; 3]> {
+    let (cols, rows) = (grid.grid_cols as usize, grid.grid_rows as usize);
+    if x < 0.0 || y < 0.0 || x > (cols - 1) as f64 || y > (rows - 1) as f64 {
+        return None;
+    }
+    let (x0, y0) = (x as usize, y as usize);
+    let (x1, y1) = ((x0 + 1).min(cols - 1), (y0 + 1).min(rows - 1));
+    let (u, v) = (x - x0 as f64, y - y0 as f64);
+    let at = |x: usize, y: usize| grid.blocks[y * cols + x];
+    let (a, b, c, d) = (at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1));
+    Some(std::array::from_fn(|i| {
+        (a[i] * (1.0 - u) + b[i] * u) * (1.0 - v) + (c[i] * (1.0 - u) + d[i] * u) * v
+    }))
 }
 
 fn find_best_region(
@@ -573,6 +634,7 @@ fn find_best_region(
     sign: &[i8],
     flagged: &[bool],
     config: RegionGlitchConfig,
+    explained: impl Fn(&[usize]) -> bool,
 ) -> Option<CandidateRegion> {
     let cols = curr.grid_cols as usize;
     let rows = curr.grid_rows as usize;
@@ -592,7 +654,7 @@ fn find_best_region(
             visited[start] = true;
             queue.push_back((x, y));
 
-            let mut count = 0usize;
+            let mut members = Vec::new();
             let mut score = 0.0f64;
             let mut max_ex = 0.0f64;
             let mut max_rl = 0.0f64;
@@ -603,7 +665,7 @@ fn find_best_region(
 
             while let Some((cx, cy)) = queue.pop_front() {
                 let idx = cy * cols + cx;
-                count += 1;
+                members.push(idx);
                 let ex = excess[idx];
                 let rl = rel[idx];
                 score += rl.min(4.0);
@@ -640,9 +702,12 @@ fn find_best_region(
 
             let bw = (x1 - x0 + 1) as u32;
             let bh = (y1 - y0 + 1) as u32;
+            let count = members.len();
             if count >= config.min_region_blocks
                 && bw >= config.min_region_side_blocks
                 && bh >= config.min_region_side_blocks
+                && best.is_none_or(|b| score > b.score)
+                && !explained(&members)
             {
                 let px_x0 = ((x0 as f64) * (curr.image_width as f64) / (cols as f64)).floor() as u32;
                 let px_x1 = (((x1 + 1) as f64) * (curr.image_width as f64) / (cols as f64))
@@ -667,15 +732,12 @@ fn find_best_region(
                     area_fraction: count as f64 / total.max(1) as f64,
                 };
 
-                let cand = CandidateRegion {
+                best = Some(CandidateRegion {
                     score,
                     region,
                     max_block_excess: max_ex,
                     max_block_rel_excess: max_rl,
-                };
-                if best.is_none_or(|b| cand.score > b.score) {
-                    best = Some(cand);
-                }
+                });
             }
         }
     }

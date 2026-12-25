@@ -2,11 +2,12 @@
 //! `rendom-layout`.
 
 use crate::check::{check_located, check_time, other_spelling};
-use crate::read::{load_scene, read_table_file};
+use crate::read::{load_scene, read_table_bytes, read_table_file};
+use crate::table_bin::{TableHeader, decode_rtab_header, encode_rtab, write_rtab_file};
 use crate::transform::place_table_in_world;
 use rendom_core::math::{Turn, Vec3, turn_around};
 use rendom_core::{
-    Camera, Column, Digest, Error, Failure, FilmTime, Name, ObjectId, PieceNow, Strikes, Table,
+    Camera, Column, Digest, Error, Failure, FilmTime, Name, ObjectId, PieceNow, Shape, Strikes, Table,
     Tick, When,
 };
 use rendom_motion::evaluate::pieces_at;
@@ -51,9 +52,51 @@ pub struct TableFile {
 }
 
 impl TableFile {
-    /// Reads and validates an external table file from JSON text.
+    /// Reads and validates an external table file from JSON text (`rendom.table/1`).
     pub fn read(file: &str, text: &str) -> Result<Self, Error> {
         read_table_file(file, text)
+    }
+
+    /// Reads and validates an external table file from raw bytes: accepts binary `.rtab`
+    /// (`rendom.table/2`) and JSON text (`rendom.table/1`).
+    pub fn read_bytes(file: &str, bytes: &[u8]) -> Result<Self, Error> {
+        read_table_bytes(file, bytes)
+    }
+
+    /// Reads and validates an external table file (`.rtab` or `.json`) from disk.
+    pub fn read_file(path: impl AsRef<Path>) -> Result<Self, Error> {
+        let path = path.as_ref();
+        let label = path.to_string_lossy().replace('\\', "/");
+        let bytes = std::fs::read(path).map_err(|error| {
+            let failure = match error.kind() {
+                std::io::ErrorKind::NotFound => Failure::NotFound,
+                _ => Failure::Engine,
+            };
+            Error::new(
+                failure,
+                "table.missing",
+                format!("cannot read table \"{label}\": {error}"),
+                "check the path to the table file",
+            )
+            .at(&label, 1)
+        })?;
+        Self::read_bytes(&label, &bytes)
+    }
+
+    /// Encodes this table into canonical binary `.rtab` bytes (`rendom.table/2`).
+    pub fn to_rtab_bytes(&self) -> Result<Vec<u8>, Error> {
+        encode_rtab(self)
+    }
+
+    /// Encodes and writes this table atomically as `.rtab` (`rendom.table/2`), returning the
+    /// SHA-256 digest of the written file.
+    pub fn write_rtab(&self, path: impl AsRef<Path>) -> Result<Digest, Error> {
+        write_rtab_file(self, path.as_ref())
+    }
+
+    /// Verifies and decodes only the header of a binary `.rtab` file without unpacking columns.
+    pub fn read_rtab_header(file: &str, bytes: &[u8]) -> Result<TableHeader, Error> {
+        decode_rtab_header(file, bytes).map(|(header, _)| header)
     }
 }
 
@@ -110,9 +153,22 @@ pub struct Object {
     /// Which rays meet it. A distance field is always seen by both.
     #[serde(default, skip_serializing_if = "Seen::is_both")]
     pub seen: Seen,
+    /// Does light notice it? `false`: it casts no shadow, and neither the light it gives nor the light it throws back
+    /// reaches anything. Camera and mirrors see it as [`Object::seen`] says. For small things in the air: snow, dust,
+    /// sparks, birds.
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub casts: bool,
     /// What it is made of.
     #[serde(default)]
     pub build: Build,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn is_yes(value: &bool) -> bool {
+    *value
 }
 
 /// Which rays meet an object. Shadow rays, also those of light in fog, meet what the camera sees
@@ -158,6 +214,9 @@ pub enum Build {
     Pieces {
         /// One row for each piece, in object space.
         table: Table,
+        /// What the column `shape` of the table counts, from 1 on: other convex bodies than boxes. 0 is a box.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        shapes: Vec<Shape>,
         /// How they move.
         #[serde(default)]
         operators: Graph,
@@ -209,6 +268,12 @@ pub struct Look {
     /// pass of its own, so that a change in it compiles nothing else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface: Option<String>,
+    /// For a light: the object or group it lights. It finds its place on the camera's side by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lights: Option<Name>,
+    /// For a light or the moon: the object or group it stands behind, seen by the camera at the start of the shot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behind: Option<Name>,
     /// Values that differ from the default of the kind; all values of a look of the film.
     /// One number stands without brackets, `"roughness": 0.8`; brackets are read as well.
     #[serde(default, with = "numbers")]
@@ -283,6 +348,9 @@ pub struct Film {
     /// Values of the last pass that differ from their defaults. A track `picture.<value>` moves one.
     #[serde(default, with = "numbers", skip_serializing_if = "BTreeMap::is_empty")]
     pub picture_values: BTreeMap<Name, Vec<f32>>,
+    /// Objects the last pass leaves bare, without a line: falling snow. At most four.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub picture_spared: Vec<Name>,
     /// Operators of the film.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub operators: Vec<Operator>,
@@ -383,7 +451,7 @@ impl Object {
                     .with("full_size", Column::Vec3(vec![self.size]));
                 Some((table, operators))
             }
-            Build::Pieces { table, operators } => {
+            Build::Pieces { table, operators, .. } => {
                 Some((place_table_in_world(self, table, true), operators))
             }
             _ => None,
@@ -397,6 +465,17 @@ impl Object {
                 Some((place_table_in_world(self, table, false), operators))
             }
             _ => None,
+        }
+    }
+
+    /// The shapes of its pieces: for each row 0, a box, or a number that counts the list from 1. Both are empty when all
+    /// are boxes.
+    pub fn shapes(&self) -> (&[u32], &[Shape]) {
+        match &self.build {
+            Build::Pieces { table, shapes, .. } if !shapes.is_empty() => {
+                table.u32s("shape").map_or((&[], &[]), |of| (of, &shapes[..]))
+            }
+            _ => (&[], &[]),
         }
     }
 
@@ -429,11 +508,24 @@ impl Scene {
     where
         F: FnMut(&str) -> Result<String, String>,
     {
+        let mut read_bytes = |rel: &str| read_file(rel).map(String::into_bytes);
+        load_scene(file, text, Some(&mut read_bytes), None)
+    }
+
+    /// Reads a scene and loads every external table file (`.rtab` binary or `.json` text)
+    /// through `read_file`. `read_file` receives the relative path written in the scene, so tests
+    /// need no disk. Missing, damaged or unfitting table files are reported with file, line where
+    /// possible, and next step.
+    pub fn load_bytes<F>(file: &str, text: &str, mut read_file: F) -> Result<Self, Error>
+    where
+        F: FnMut(&str) -> Result<Vec<u8>, String>,
+    {
         load_scene(file, text, Some(&mut read_file), None)
     }
 
-    /// Loads a scene file from disk together with any external table files relative to its folder.
-    /// Every path in it must be spelled as the file is, or another system would not find it.
+    /// Loads a scene file from disk together with any external table files (`.rtab` or `.json`)
+    /// relative to its folder. Every path in it must be spelled as the file is, or another system
+    /// would not find it.
     pub fn load_file(path: impl AsRef<Path>) -> Result<Self, Error> {
         let path = path.as_ref();
         let file_label = path.to_string_lossy().into_owned();
@@ -450,9 +542,17 @@ impl Scene {
             if let Some(real) = other_spelling(folder, rel) {
                 return Err(format!("on the disk it is spelled \"{real}\""));
             }
-            std::fs::read_to_string(folder.join(rel)).map_err(|error| error.to_string())
+            std::fs::read(folder.join(rel)).map_err(|error| error.to_string())
         };
         load_scene(&file_label, &text, Some(&mut read), Some(folder))
+    }
+
+    /// The objects in the order of their names. Whatever is drawn is joined in this order, so the order in the text of a
+    /// scene has no say in a picture: it would decide which of two stones that touch is met.
+    pub fn by_name(&self) -> Vec<&Object> {
+        let mut objects: Vec<_> = self.objects.iter().collect();
+        objects.sort_by(|a, b| a.name.cmp(&b.name));
+        objects
     }
 
     /// An object by name.
@@ -471,6 +571,12 @@ impl Scene {
     /// carried (class limits are checked by `rendom-layout`).
     pub fn check(&self) -> Vec<Error> {
         check_located(self, None, &BTreeMap::new(), None)
+    }
+
+    /// The same, and whether every file it names is spelled as on the disk, for a scene that was
+    /// not read by [`Scene::load_file`].
+    pub fn check_in(&self, folder: &Path) -> Vec<Error> {
+        check_located(self, None, &BTreeMap::new(), Some(folder))
     }
 
     /// Checks every time reference, shot boundary, and key ordering against `time`.

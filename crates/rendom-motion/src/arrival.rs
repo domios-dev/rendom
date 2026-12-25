@@ -81,7 +81,7 @@ pub fn operator() -> Operator {
         &[
             (
                 P::Time,
-                Knob::moment("land", "the moment the pieces with arrive 0 stop dead"),
+                Knob::moment("land", "the moment the last pieces stop dead in place"),
             ),
             (P::Span, flight(0.62)),
             (P::Number, power(2.2)),
@@ -107,6 +107,7 @@ pub(crate) fn step<'a>(needs: &Needs<'a>) -> Result<Step<'a>, Error> {
                 Ticks::at(i64::MIN)
             },
             rest: Ticks::column(arrive, land, true),
+            waits: Ticks::column(arrive, land - flight, true),
             ..Window::default()
         },
         move |row, rest, now, tick| {

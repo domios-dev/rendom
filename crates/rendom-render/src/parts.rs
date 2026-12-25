@@ -6,14 +6,17 @@
 use crate::error::refused;
 use crate::shaders::{Shaders, names, values};
 use crate::simple::{geometry, mover};
+use crate::values::Value;
 use rendom_core::{Camera, Error, Failure, FilmTime, ObjectId, PieceRest, Table, Tick};
 use rendom_geometry::{Counts, Now};
 use rendom_gpu::Buffer;
 use rendom_graph::{BufferId, Finished, Graph as Passes};
 use rendom_look::{Look, styles::Last};
-use rendom_motion::Graph;
+use rendom_motion::{Graph, Stored};
 use rendom_scene::{FrameState, Scene};
+use rendom_sim::Baked;
 use std::path::Path;
+use std::sync::Arc;
 
 /// A film as it lies on disk.
 #[derive(Debug, Clone, Copy)]
@@ -73,15 +76,19 @@ pub struct Group {
     pub graph: Graph,
     /// Its first row in the joined buffers.
     pub first: u32,
+    /// Does light notice it?
+    pub casts: bool,
+    /// Where its pieces are once they are simulated.
+    pub stored: Option<Arc<dyn Stored>>,
 }
 
-/// All pieces of the film. The records lie joined, objects in the order of the scene.
+/// All pieces of the film. The records lie joined, objects in the order of their names ([`Scene::by_name`]).
 pub struct World {
     /// `PieceRest` of every piece.
     pub rest: Buffer,
     /// Number of pieces.
     pub rows: u32,
-    /// The objects made of pieces.
+    /// The objects made of pieces, in the same order.
     pub groups: Vec<Group>,
 }
 
@@ -93,7 +100,7 @@ impl World {
     pub fn new(shaders: &Shaders, scene: &Scene) -> Result<Self, Error> {
         let mut joined: Vec<PieceRest> = Vec::new();
         let mut groups = Vec::new();
-        for object in &scene.objects {
+        for object in scene.by_name() {
             let Some((table, graph)) = object.pieces() else {
                 continue;
             };
@@ -106,6 +113,8 @@ impl World {
                     table,
                     graph,
                     first,
+                    casts: object.casts,
+                    stored: None,
                 });
             }
         }
@@ -135,20 +144,33 @@ impl World {
     }
 }
 
+impl World {
+    /// Gives each simulated object its stored places.
+    pub fn attach(&mut self, scene: &Scene, baked: &Baked) {
+        for group in &mut self.groups {
+            let object = scene.objects.iter().find(|object| object.id() == group.object);
+            group.stored = object.and_then(|object| baked.of(&object.name));
+        }
+    }
+}
+
 /// The joined buffers of all pieces inside one frame.
 #[derive(Debug, Clone, Copy)]
-pub struct Pieces {
+pub struct Pieces<'a> {
     /// `PieceRest`, as uploaded.
     pub rest: BufferId,
     /// `PieceNow` of the sample at hand.
     pub now: BufferId,
     /// Their number.
     pub rows: u32,
+    /// Values of the film that operators write or looks read, see [`crate::values`].
+    pub values: &'a [Value],
 }
 
 /// Moves the pieces of one object.
 pub trait Mover {
-    /// Writes the `PieceNow` of the object's own rows, and no others. `now` starts as zeros.
+    /// Writes the `PieceNow` of the object's own rows, and no others. `now` starts as zeros. The same goes for the
+    /// values of the film that its operators write; all other rows of `values` hold what the tables say.
     fn record(&self, passes: &mut Passes, pieces: Pieces, moment: &Moment) -> Result<(), Error>;
 }
 
@@ -171,6 +193,11 @@ pub trait Geometry {
     -> BufferId;
     /// One `uint` for each of `count` rays: 1 free, 0 blocked. A ray of length 0 is free.
     fn shadow(&self, passes: &mut Passes, rays: BufferId, count: u32, moment: &Moment) -> BufferId;
+    /// As [`Geometry::shadow`] with one ray for each pixel, but only pieces that light does not
+    /// notice stand in the way.
+    fn unlit(&self, passes: &mut Passes, rays: BufferId, moment: &Moment) -> BufferId;
+    /// From now on rays meet only what has landed, until this is taken back.
+    fn only_landed(&mut self, on: bool);
     /// Ends a frame, after its last sample. What it gives belongs to [`Geometry::finish`].
     fn end(&mut self, passes: &mut Passes) -> Option<Now>;
     /// Proves that the finished frame saw its own pieces, and tells what its rays did.
@@ -181,6 +208,8 @@ pub trait Geometry {
 pub(crate) struct Asked<'a> {
     pub geometry: &'a dyn Geometry,
     pub moment: &'a Moment<'a>,
+    /// Points that want to be seen in water.
+    pub catch: Option<&'a crate::points::Catch<'a>>,
 }
 
 impl rendom_look::Rays for Asked<'_> {
@@ -189,6 +218,15 @@ impl rendom_look::Rays for Asked<'_> {
     }
     fn shadow(&self, passes: &mut Passes, rays: BufferId, count: u32) -> BufferId {
         self.geometry.shadow(passes, rays, count, self.moment)
+    }
+    fn unlit(&self, passes: &mut Passes, rays: BufferId, count: u32) -> BufferId {
+        assert_eq!(count, self.moment.pixels(), "one ray for each pixel");
+        self.geometry.unlit(passes, rays, self.moment)
+    }
+    fn between(&self, passes: &mut Passes, between: rendom_look::Between) {
+        if let Some(catch) = self.catch {
+            catch.between(passes, between, self.moment);
+        }
     }
 }
 

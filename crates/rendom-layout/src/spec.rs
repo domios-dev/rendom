@@ -7,6 +7,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::error::Category;
 use std::collections::BTreeMap;
 
+fn yes() -> bool {
+    true
+}
+
+fn is_yes(value: &bool) -> bool {
+    *value
+}
+
 /// A scene as written by an agent, before relations and camera wishes are solved into plain
 /// coordinates.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -184,6 +192,10 @@ pub struct LayoutObject {
     /// Horizontal placement in screen points at one time, solved after the camera.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen: Option<ScreenSpec>,
+    /// Metres `[to the right, to the back]` away from the place that the other keys give: one of a
+    /// ring is the middle of the ring plus this. It fixes no direction by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aside: Option<[f64; 2]>,
     /// Turn around Z in degrees, counterclockwise seen from above.
     #[serde(default)]
     pub yaw: f32,
@@ -193,6 +205,9 @@ pub struct LayoutObject {
     /// Which rays meet it, carried into the scene.
     #[serde(default, skip_serializing_if = "Seen::is_both")]
     pub seen: Seen,
+    /// Does light notice it? Carried into the scene.
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub casts: bool,
     /// What the object is made of.
     #[serde(default)]
     pub build: Build,
@@ -221,7 +236,8 @@ pub struct LayoutGroup {
     /// Scale factor for size checks: real size = scene size * scale.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale: Option<f32>,
-    /// Optional vertical lift in metres inherited by all members of the group.
+    /// Metres by which the whole group is lifted: every member that stands on something outside the
+    /// group takes them, and what stands on members comes along.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lift: Option<f64>,
 }

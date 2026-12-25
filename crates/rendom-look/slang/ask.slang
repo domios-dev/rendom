@@ -1,25 +1,44 @@
 // Writes the list of shadow rays: for each pixel one place for each kind of light that is on.
+#include "slots.slang"
 #include "fog.slang"
+#include "kept.slang"
+#include "bake.slang"
 StructuredBuffer<Hit> hits;
 StructuredBuffer<Ray> rays;
 StructuredBuffer<LookStage> stage;
 StructuredBuffer<Lamp> lamps;
+StructuredBuffer<Brief> briefs;
+StructuredBuffer<Cluster> clusters;
 StructuredBuffer<Spot> spots;
+StructuredBuffer<Path> paths;
 RWStructuredBuffer<Ray> asked;
 RWStructuredBuffer<Pick> picks;
 
-static const uint LAMP_GROUPS = 32;
+static const uint PARTS = 32;      // sums kept on the way through the clusters
 
 // How much a lamp may give here, roughly; never 0 where it gives something.
-float guess(Lamp l, float3 p, float3 n)
+float guess(Brief l, float3 p, float3 n)
 {
     float3 to = l.place - p;
     float d2 = dot(to, to), d = sqrt(d2), open = l.radius / max(d, 1e-4);
     float here = dot(n, to) / max(d, 1e-4) + open;
     if (here <= 0.0) return 0.0;
     float there = 1.0;
-    if (any(l.across != 0.0)) there = min(1.0, abs(dot(normalize(cross(l.across, l.along)), to)) / max(d, 1e-4) + 0.25 * open + 0.02);
-    return brightness(l.power) * min(here, 1.0) * there / (d2 + 0.25 * l.radius * l.radius);
+    if (any(l.normal != 0.0)) there = min(1.0, abs(dot(l.normal, to)) / max(d, 1e-4) + 0.25 * open + 0.02);
+    return l.bright * min(here, 1.0) * there / (d2 + 0.25 * l.radius * l.radius);
+}
+
+// The same for a cluster. Near by its lamps are asked one by one; far away it is one lamp in its middle.
+float guess(Cluster c, float3 p, float3 n)
+{
+    if (c.bright <= 0.0) return 0.0;
+    float3 to = c.middle - p;
+    float up = dot(n, to) + c.reach, d2 = dot(to, to);
+    if (up <= 0.0) return 0.0;
+    if (d2 > 16.0 * c.reach * c.reach) return c.bright * min(up / sqrt(d2), 1.0) / d2;
+    float sum = 0.0;
+    for (uint i = c.first; i < c.first + c.count; i++) sum += guess(briefs[i], p, n);
+    return sum;
 }
 
 // A pane as seen from a point: a patch on the sphere of all directions. Directions spread evenly over this patch give
@@ -62,24 +81,25 @@ float3 patch_point(Patch p, float2 u)
     return p.x * x + p.y * y + p.z * p.z0;
 }
 
-[shader("compute")] [numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID)
+void ask(uint3 id)
 {
-    if (any(id.xy >= frame.size)) return;
     uint at = index_of(id.xy), first = at * frame.places;
     // a length of 0 is enough to say that there is no ray
     for (uint i = 0; i < frame.places; i++) asked[first + i].farthest = 0.0;
     if (rays[at].farthest <= 0.0) return;
     picks[at] = { NONE, 0.0 };
+    running = runs(paths[at].soft);
+    uint2 pixel = pixel_of(id.xy);
     Ray ray = rays[at];
+    ray.travelled = abs(ray.travelled);
     Hit h = hits[at];
     float path = ray.travelled + max(h.distance, 0.0);
 
     if (frame.place_beam != NONE)
     {
-        float2 u = even_here(id.xy, PAIR_BEAM);
+        float2 u = even_here(pixel, PAIR_BEAM);
         float weight;
-        uint which = spot_of(spots, even_here(id.xy, PAIR_FATE).y, weight);
+        uint which = spot_of(spots, even_here(pixel, PAIR_FATE).y, weight);
         if (which != NONE)
         {
             Spot s = spots[which];
@@ -91,27 +111,34 @@ void main(uint3 id : SV_DispatchThreadID)
             }
         }
     }
-    if (h.distance < 0.0) return;
+    if (has_shaft(paths[at].soft))
+    {
+        LookStage s = stage[0];
+        float limit = h.distance >= 0.0 ? min(h.distance, s.fog.far) : s.fog.far;
+        Shaft x = shaft_of(s, ray.from, ray.way, limit, even_here(pixel, PAIR_BEAM).y, even_here(pixel, PAIR_END).y, even_here(pixel, PAIR_KEY));
+        if (x.t >= 0.0) asked[first + frame.place_shaft] = { ray.from + ray.way * x.t, FARTHEST, x.to_light, ray.travelled + x.t };
+    }
+    if (h.distance < 0.0 || ends_baked(h, paths[at].soft)) return;
 
     Far far_lights[2] = { stage[0].key, stage[0].rim };
     uint far_places[2] = { frame.place_key, frame.place_rim }, far_pairs[2] = { PAIR_KEY, PAIR_RIM };
     for (uint i = 0; i < 2; i++)
     {
         if (far_places[i] == NONE) continue;
-        float3 way = far_way(far_lights[i], even_here(id.xy, far_pairs[i]));
+        float3 way = far_way(far_lights[i], even_here(pixel, far_pairs[i]));
         bool facing = dot(h.normal, way) > 0.0 && pool_of(far_lights[i], h.place) > 0.0;
         asked[first + far_places[i]] = { off_surface(h, ray.travelled, way), facing ? FARTHEST : 0.0, way, path };
     }
     if (frame.place_spot != NONE)
     {
         float weight;
-        uint which = spot_of(spots, even_here(id.xy, PAIR_FATE).y, weight);
+        uint which = spot_of(spots, even_here(pixel, PAIR_FATE).y, weight);
         if (which != NONE)
         {
             Spot s = spots[which];
             float3 a, b, axis = spot_axis(s);
             frame_of(axis, a, b);
-            float2 d = s.size * on_disc(even_here(id.xy, PAIR_SPOT));
+            float2 d = s.size * on_disc(even_here(pixel, PAIR_SPOT));
             float3 from = off_surface(h, ray.travelled, h.normal), to = s.place + a * d.x + b * d.y - from;
             bool facing = dot(h.normal, to) > 0.0 && any(spot_light(s, h.place) > 0.0);
             asked[first + frame.place_spot] = { from, facing ? length(to) : 0.0, normalize(to), path };
@@ -119,24 +146,41 @@ void main(uint3 id : SV_DispatchThreadID)
     }
     if (frame.place_lamp != NONE)
     {
-        // one lamp of all, chosen by what it may give here
+        // one lamp of all, chosen by what it may give here: first a cluster, then a lamp in it
         float sum = 0.0;
-        // The sum before every group is kept, so the choice looks into one group only.
-        float before[LAMP_GROUPS];
-        uint group = max((frame.lamps + LAMP_GROUPS - 1) / LAMP_GROUPS, 1);
-        for (uint i = 0; i < frame.lamps; i++)
+        // the sum before every part is kept, so the choice looks into one part only
+        float before[PARTS];
+        uint part = max((frame.clusters + PARTS - 1) / PARTS, 1);
+        for (uint i = 0; i < frame.clusters; i++)
         {
-            if (i % group == 0) before[i / group] = sum;
-            sum += guess(lamps[i], h.place, h.normal);
+            if (i % part == 0) before[i / part] = sum;
+            sum += guess(clusters[i], h.place, h.normal);
         }
         if (sum <= 0.0) return;
-        float wanted = even_here(id.xy, PAIR_CHOICE).x * sum, own = 0.0;
+        float wanted = even_here(pixel, PAIR_CHOICE).x * sum, own = 0.0;
         uint which = NONE, start = 0;
-        for (uint g = 0; g * group < frame.lamps && before[g] <= wanted && before[g] < sum; g++) start = g;
+        for (uint g = 0; g * part < frame.clusters && before[g] <= wanted && before[g] < sum; g++) start = g;
         float passed = before[start];
-        for (uint i = start * group; i < frame.lamps; i++)
+        for (uint i = start * part; i < frame.clusters; i++)
         {
-            float g = guess(lamps[i], h.place, h.normal);
+            float g = guess(clusters[i], h.place, h.normal);
+            if (g <= 0.0) continue;
+            which = i;
+            own = g;
+            if (passed + g > wanted) break;
+            passed += g;
+        }
+        if (which == NONE) return;
+        Cluster c = clusters[which];
+        float chance = own / sum, inside = 0.0;
+        for (uint i = c.first; i < c.first + c.count; i++) inside += guess(briefs[i], h.place, h.normal);
+        // what is left of the number chooses in the cluster
+        wanted = saturate((wanted - passed) / own) * inside;
+        which = NONE;
+        passed = 0.0;
+        for (uint i = c.first; i < c.first + c.count; i++)
+        {
+            float g = guess(briefs[i], h.place, h.normal);
             if (g <= 0.0) continue;
             which = i;
             own = g;
@@ -144,10 +188,11 @@ void main(uint3 id : SV_DispatchThreadID)
             if (passed > wanted) break;
         }
         if (which == NONE) return;
+        chance *= own / inside;
         Lamp l = lamps[which];
-        float2 u = even_here(id.xy, PAIR_LAMP);
+        float2 u = even_here(pixel, PAIR_LAMP);
         float3 from = off_surface(h, ray.travelled, h.normal), to;
-        float share = sum / own / PI;
+        float share = 1.0 / (chance * PI);
         if (any(l.across != 0.0))
         {
             float3 n = normalize(cross(l.across, l.along));
@@ -181,5 +226,33 @@ void main(uint3 id : SV_DispatchThreadID)
         if (d < 1e-3 || dot(h.normal, to) <= 0.0) return;
         asked[first + frame.place_lamp] = { from, d, to / d, path };
         picks[at] = { which, share };
+    }
+}
+
+// The answer is known: a ray that is blocked is not there, one that is free meets nothing on so short a way.
+void known(uint place, uint lit)
+{
+    if (asked[place].farthest > 0.0) asked[place].farthest = lit != 0 ? 1e-30 : 0.0;
+}
+
+[shader("compute")] [numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= frame.size)) return;
+    ask(id);
+    uint at = index_of(id.xy), first = at * frame.places;
+    if (frame.bounce > 0 || frame.memory != MEMORY_READ || rays[at].farthest <= 0.0 || !is_water(remembered(at))) return;
+    uint lit = memory[at].light.z;
+    if (frame.place_key != NONE) known(first + frame.place_key, lit & LIT_KEY);
+    if (frame.place_rim != NONE) known(first + frame.place_rim, lit & LIT_RIM);
+    if (frame.place_spot != NONE) known(first + frame.place_spot, lit & LIT_SPOT);
+    // the fog takes this one from the memory by itself
+    if (frame.place_beam != NONE) asked[first + frame.place_beam].farthest = 0.0;
+    if (frame.place_shaft != NONE) asked[first + frame.place_shaft].farthest = 0.0;
+    if (frame.place_lamp != NONE)
+    {
+        // a ray of length 0 is free, and without a lamp nobody asks for it
+        asked[first + frame.place_lamp].farthest = 0.0;
+        if ((lit & LIT_LAMP) == 0) picks[at].lamp = NONE;
     }
 }

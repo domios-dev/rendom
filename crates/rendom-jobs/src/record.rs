@@ -97,6 +97,12 @@ pub(crate) struct RecordsLogScan {
     pub(crate) needs_truncate: bool,
 }
 
+/// The latest record of every finished frame of a job, by its number. Nothing is written and no
+/// lock is taken, so it may be asked while others draw. A folder without a job has none.
+pub fn recorded_frames(job_dir: &Path) -> Result<HashMap<u32, FrameRecord>, JobError> {
+    scan_records_log(&job_dir.join("records.log")).map(|scan| scan.records)
+}
+
 /// Scan and validate all CRC32-framed entries in `records.log`.
 ///
 /// - Valid entries are collected into `records` (latest valid entry per frame wins).
