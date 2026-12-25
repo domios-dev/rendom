@@ -1,7 +1,7 @@
 //! The kinds of looks a scene may name, their values, units, ranges and defaults.
 
 use rendom_core::{Error, Failure, Knob, Name, Setting};
-use rendom_scene::{FrameState, Look, Scene};
+use rendom_scene::{BANDS, FrameState, Look, Scene};
 use rendom_shading::params::{self, ParamSet, Value};
 use rendom_shading::{Kind, param_block, param_set};
 use std::collections::BTreeMap;
@@ -736,6 +736,13 @@ pub fn check(scene: &Scene) -> Vec<Error> {
                 },
                 "a look with \"surface\": \"file.slang\" has the kind material.film, and no other"
                     .into(),
+            ));
+        }
+        if film && look.bands().is_none() && look.values.iter().any(|value| value.0.as_str() == BANDS) {
+            errors.push(refused(
+                "look.wrong_form",
+                format!("look \"{name}\": \"{BANDS}\" is a list of colours from shadow to light"),
+                "write them as [[0.1, 0.1, 0.2], [0.8, 0.7, 0.5]]; a fourth number is the light at which a colour begins".into(),
             ));
         }
         if (kind == SCREEN) == look.picture.is_empty() {

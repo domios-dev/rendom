@@ -1,4 +1,4 @@
-//! `rendom render clay|draft|look|final`: pipelined, crash-safe multi-process sequence rendering.
+//! `rendom render clay|raw|draft|look|final`: pipelined, crash-safe multi-process sequence rendering.
 //!
 //! Joins `rendom-render` (simple renderer), `rendom-jobs` (crash-safe multi-process queue),
 //! `rendom-check` (in-memory frame check before writing), and `rendom-output` (off-thread
@@ -208,11 +208,15 @@ fn run_fourth(rest: &[String]) -> Envelope {
     run_quality(3, rest)
 }
 
+fn run_fifth(rest: &[String]) -> Envelope {
+    run_quality(4, rest)
+}
+
 pub const COMMANDS: &[Command] = &[
     Command {
         path: &["render", Quality::NAMES[0]],
         topic: "rendering",
-        summary: "Render a sequence in clay: forms, flat colours, one light.",
+        summary: "Forms in flat colours, quickly.",
         usage: "rendom render clay [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
@@ -228,11 +232,11 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["render", Quality::NAMES[1]],
         topic: "rendering",
-        summary: "Render or resume a draft sequence, crash-safe.",
-        usage: "rendom render draft [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        summary: "Clay with colour bands and a shadow.",
+        usage: "rendom render raw [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
-            command: "rendom render draft --scene scene.json --range 0f..2f --out out/draft",
+            command: "rendom render raw --scene scene.json --range 0f..2f --out out/raw",
             needs_gpu: true,
             expect: "JSON envelope with ok=true, data.progress, data.plan, data.gpu_idle_share, and next commands.",
         },
@@ -244,11 +248,11 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["render", Quality::NAMES[2]],
         topic: "rendering",
-        summary: "Render or resume a look sequence, crash-safe.",
-        usage: "rendom render look [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        summary: "Render or resume a draft, crash-safe.",
+        usage: "rendom render draft [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
-            command: "rendom render look --scene scene.json --range 0f..1f --out out/look",
+            command: "rendom render draft --scene scene.json --range 0f..2f --out out/draft",
             needs_gpu: true,
             expect: "JSON envelope with ok=true, data.progress, data.plan, data.gpu_idle_share, and next commands.",
         },
@@ -260,7 +264,23 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["render", Quality::NAMES[3]],
         topic: "rendering",
-        summary: "Render or resume a final sequence, crash-safe.",
+        summary: "The same in look quality.",
+        usage: "rendom render look [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        args: RENDER_ARGS,
+        example: Example {
+            command: "rendom render look --scene scene.json --range 0f..1f --out out/look",
+            needs_gpu: true,
+            expect: "JSON envelope with ok=true, data.progress, data.plan, data.gpu_idle_share, and next commands.",
+        },
+        errors: RENDER_ERRORS,
+        next: "Run rendom film check on the output directory, then rendom export clip.",
+        needs_gpu: true,
+        run: Action::Json(run_fourth),
+    },
+    Command {
+        path: &["render", Quality::NAMES[4]],
+        topic: "rendering",
+        summary: "The same in final quality.",
         usage: "rendom render final [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
@@ -271,7 +291,7 @@ pub const COMMANDS: &[Command] = &[
         errors: RENDER_ERRORS,
         next: "Run rendom film check on the output directory, then rendom export clip.",
         needs_gpu: true,
-        run: Action::Json(run_fourth),
+        run: Action::Json(run_fifth),
     },
 ];
 

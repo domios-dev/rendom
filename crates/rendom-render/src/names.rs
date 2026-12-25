@@ -16,7 +16,7 @@ use crate::error::refused;
 use crate::values::{COPY_ROWS, buffer_name, known, slang, word};
 use rendom_core::{Error, Name};
 use rendom_look::Module;
-use rendom_scene::{FrameState, Look, Scene};
+use rendom_scene::{FrameState, Look, MOST_BANDS, Scene};
 use rendom_shader::read_file;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -26,6 +26,10 @@ use std::sync::Arc;
 const STEP_BITS: u32 = 20;
 /// Words that have room in the bits above.
 const MOST_WORDS: usize = 1 << (u32::BITS - STEP_BITS);
+
+/// The function that gives one of the [`rendom_scene::BANDS`] of a look by the light, and the word of that value.
+const BAND: &str = "filmBand";
+const BANDS_WORD: &str = "LOOK_BANDS";
 
 /// What the text of a shader and of all it includes speaks of.
 #[derive(Debug, Default)]
@@ -146,6 +150,10 @@ impl Spoken {
                 if word.starts_with("VALUE_") || word.starts_with("LOOK_") {
                     self.relates |= !stands_alone(&text[..start], &text[end..]);
                 }
+            }
+            // the function reads the value of this name
+            if word == BAND {
+                self.words.insert(BANDS_WORD.to_owned());
             }
             at = end;
         }
@@ -323,6 +331,12 @@ pub fn names_of(scene: &Scene, look: Option<&Look>, files: &[&Path], folder: &Pa
         text += &format!("public static const uint {word} = {value};\n");
     }
     text += &order.functions();
+    if look.is_some_and(|look| look.bands().is_some()) && spoken.speaks_of(BANDS_WORD) {
+        text += &format!(
+            "public float3 {BAND}(float light)\n{{ uint at = 0; for (uint i = 1; i < {MOST_BANDS}; i++) \
+             if (light >= filmValue({BANDS_WORD} + 4 * i + 3)) at = 4 * i; return filmValue3({BANDS_WORD} + at); }}\n"
+        );
+    }
     let count = scene.tracks.len();
     let numbers = move |state: &FrameState, look: Option<&Look>| {
         assert_eq!(state.values.len(), count, "a state has all tracks of its scene");
@@ -454,6 +468,19 @@ mod tests {
         assert_eq!(read(&after, &numbers, "VALUE_WALK", 0), 14.0);
         assert_eq!(read(&after, &numbers, "VALUE_A03", 5), 8.0);
         assert_eq!(read(&after, &numbers, "LOOK_COLOUR", 1), 101.0);
+    }
+
+    #[test]
+    fn a_shader_that_asks_for_a_band_gets_the_function_and_no_other_does() {
+        let folder = folder("band", &[("own.slang", "import names;\nfloat3 c(float l) { return filmBand(l); }\n")]);
+        let mut scene = scene();
+        scene["looks"]["own"]["values"]["bands"] = json!([[1, 2, 3], [4, 5, 6, 0.5]]);
+        let (text, numbers) = made(&scene, &folder);
+        assert!(text.contains("float3 filmBand("), "{text}");
+        let row = |i: i32| [0, 1, 2, 3].map(|n| read(&text, &numbers, "LOOK_BANDS", 4 * i + n));
+        assert_eq!([row(0), row(1), row(7)], [[1.0, 2.0, 3.0, 0.0], [4.0, 5.0, 6.0, 0.5], [4.0, 5.0, 6.0, 2.0]]);
+        let folder = self::folder("no_band", &[("own.slang", OWN), ("lib/figure.slang", FIGURE)]);
+        assert!(!made(&scene, &folder).0.contains("filmBand"));
     }
 
     #[test]
