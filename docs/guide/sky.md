@@ -6,7 +6,7 @@ Set the sky backdrop, place a moon disc behind the fog, and animate night into d
 
 ```sh gpu
 rendom scene new --name sky_demo --by anna
-rendom clock set end 2 --by anna
+rendom scene add keep class=tower size=[10,10,18] on=ground --by anna
 rendom scene set looks.sky.preset night_sky looks.sky.values.dawn 0.35 --by anna
 rendom scene set looks.moon.preset full_moon looks.moon.values.size 5 --by anna
 rendom frame --scene scene.json --at 0f
@@ -28,7 +28,7 @@ Sky and moon work on the whole scene by themselves (unlike material looks, which
 
 ## Picture
 
-Run `rendom guide sky --picture` to write `sky.png` from the example above (a large glowing moon over a twilight horizon).
+Run `rendom guide sky --picture` to write `sky.png` from the example above (a large glowing moon over a twilight horizon behind the tower).
 
 ## Usual mistake
 

@@ -6,7 +6,6 @@ Give objects stone, rock, water, metal, plain paint, or glowing window surfaces 
 
 ```sh gpu
 rendom scene new --name stone_demo --by anna
-rendom clock set end 2 --by anna
 rendom scene set looks.slate.preset wet_slate looks.slate.values.soaked 0.7 looks.slate.values.snow 0.6 --by anna
 rendom scene add keep class=tower size=[10,10,9] on=ground look=slate --by anna
 rendom frame --scene scene.json --at 0f
