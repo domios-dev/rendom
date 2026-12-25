@@ -126,6 +126,60 @@ pub fn graphs() -> Vec<(&'static str, Graph)> {
             ),
         ),
         (
+            "slide along a ball",
+            after(
+                r#"{"name": "now", "operator": "follow", "inputs": ["fly"], "set": {"at": 0, "lasts": 12, "shape": "ball", "middle": [10, -20, 5], "size": [90, 0, 0]}}"#,
+            ),
+        ),
+        (
+            "slide along a box",
+            after(
+                r#"{"name": "now", "operator": "follow", "inputs": ["fly"], "set": {"at": 0, "lasts": 12, "shape": "box", "middle": [10, -20, 5], "size": [90, 60, 120], "gap": 0.2}}"#,
+            ),
+        ),
+        (
+            "stop at a floor",
+            after(
+                r#"{"name": "now", "operator": "follow", "inputs": ["fly"], "set": {"at": 0, "lasts": 12, "way": "stop", "shape": "floor", "middle": [0, 0, -30]}}"#,
+            ),
+        ),
+        (
+            "keep to a ball",
+            after(
+                r#"{"name": "now", "operator": "follow", "inputs": ["fly"], "set": {"at": 0, "lasts": 12, "way": "keep", "shape": "ball", "middle": [10, -20, 5], "size": [90, 0, 0], "gap": -0.1}}"#,
+            ),
+        ),
+        (
+            "clear of a box",
+            after(
+                r#"{"name": "now", "operator": "follow", "inputs": ["fly"], "set": {"at": 0, "lasts": 12, "way": "clear", "shape": "box", "middle": [10, -20, 5], "size": [90, 60, 120]}}"#,
+            ),
+        ),
+        (
+            "attract to a point",
+            after(
+                r#"{"name": "now", "operator": "attract", "inputs": ["fly"], "set": {"at": "tower.hit", "middle": [10, -20, 5], "pull": 0.7, "far": 200, "spread": 2}}"#,
+            ),
+        ),
+        (
+            "attract to a line",
+            after(
+                r#"{"name": "now", "operator": "attract", "inputs": ["fly"], "set": {"at": "tower.hit", "to": "line", "size": [40, -90, 10], "takes": 3}}"#,
+            ),
+        ),
+        (
+            "attract home",
+            after(
+                r#"{"name": "now", "operator": "attract", "inputs": ["fly"], "set": {"at": "tower.hit-1", "to": "own", "takes": 4, "spread": 1}}"#,
+            ),
+        ),
+        (
+            "attract to a box",
+            after(
+                r#"{"name": "now", "operator": "attract", "inputs": ["fly"], "set": {"at": "tower.hit", "to": "box", "size": [40, 90, 10], "power": 0.5}}"#,
+            ),
+        ),
+        (
             "everything",
             after(
                 r#"{"name": "wait", "operator": "hang", "inputs": ["fly"], "set": {"at": 0, "rise": 1, "sway": [0.2, 0.1, 0.4], "period": 3}},

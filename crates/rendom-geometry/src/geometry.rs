@@ -293,8 +293,9 @@ fn full(path: &Path) -> Result<String> {
     Ok(path.to_string_lossy().replace('\\', "/"))
 }
 
-/// The film's file as a module of its own, so that its helpers cannot collide with ours.
-fn with_field(source: ShaderSource, field: Option<&Field>) -> Result<ShaderSource> {
+/// Gives a shader the film's distance function: the film's file as a module of its own, `film_field`, so that its helpers
+/// cannot collide with ours, and `FIELD` 1. Without a field `FIELD` is 0.
+pub fn with_field(source: ShaderSource, field: Option<&Field>) -> Result<ShaderSource> {
     let mut source = source.include_dir(rendom_core::SLANG_FOLDER);
     for (name, text) in rendom_shading::slang_files() {
         source = source.with_file(name, text);

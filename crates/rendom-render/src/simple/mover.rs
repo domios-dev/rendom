@@ -1,11 +1,14 @@
 //! The movers of `rendom-motion`, one for each object, behind the border of a frame.
 
 use crate::parts::{Film, Group, Moment, Mover, Pieces, World};
-use crate::shaders::Shaders;
+use crate::shaders::{self, Shaders, names};
+use crate::simple::geometry::upload;
+use crate::error::{of_card, refused};
 use rendom_core::{Error, Tick};
+use rendom_geometry::{Field, with_field};
 use rendom_gpu::Kernel;
 use rendom_graph::{BufferId, Graph as Passes};
-use rendom_motion::card;
+use rendom_motion::card::{self, FieldNow};
 use rendom_motion::operator::Port;
 
 struct Object {
@@ -32,8 +35,23 @@ fn object(shaders: &mut Shaders, group: &Group, film: Film) -> Result<Object, Er
         folder: film.folder,
     };
     let mover = card::Mover::new(shaders.gpu(), &group.table, &group.graph, &own)?;
+    let mut source = mover.source().clone();
+    if mover.asks_field() {
+        let Some(file) = &film.scene.film.distance else {
+            return Err(refused(
+                "operator.no_field",
+                "an operator has the shape \"film\", but the film has no distance field".into(),
+                "name its file under \"film\": {\"distance\": \"field.slang\"}, or take ball, box or floor",
+            ));
+        };
+        let field = Field {
+            files: vec![("names.slang".into(), names(film.scene, None)?)],
+            ..Field::new(shaders.film_file(file)?)
+        };
+        source = with_field(source, Some(&field)).map_err(of_card)?;
+    }
     Ok(Object {
-        kernel: shaders.kernel(mover.source())?,
+        kernel: shaders.kernel(&source)?,
         mover,
         first: group.first,
     })
@@ -56,7 +74,11 @@ impl Mover for Object {
         };
         let (strikes, tick) = (&moment.film.time.strikes, Tick(i64::from(moment.tick)));
         let rows = 0..self.mover.rows();
+        let field = self.mover.asks_field().then(|| FieldNow {
+            frame: moment.frame,
+            values: Some(upload(passes, "values", &shaders::values(moment.state, None))),
+        });
         self.mover
-            .pass(passes, &self.kernel, &to, strikes, tick, rows)
+            .pass_in_field(passes, &self.kernel, &to, strikes, tick, rows, field)
     }
 }
