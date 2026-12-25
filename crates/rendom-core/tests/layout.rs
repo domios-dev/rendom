@@ -3,10 +3,12 @@
 use rendom_core::{Hit, PieceNow, PieceRest, PointNow, PointRest, Ray};
 use std::mem::offset_of;
 
+const SLANG: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/slang");
+
 /// Name, first byte and Slang type of each field of a struct in a Slang file. All fields are
 /// 4 byte words without gaps, so the place follows from the order.
 fn slang(file: &str, name: &str) -> (Vec<(String, usize)>, usize) {
-    let path = format!("{}/{file}", rendom_core::SLANG_FOLDER);
+    let path = format!("{}/{file}", SLANG);
     let text = std::fs::read_to_string(path).unwrap();
     let body = text.split(&format!("struct {name}\n")).nth(1);
     let body = body
@@ -41,7 +43,7 @@ fn film_functions_know_the_light() {
     let field = |(name, at): (&str, usize)| (name.to_owned(), at);
     let light = [("way", 0), ("index", 12), ("colour", 16)].map(field);
     assert_eq!(slang("film.slang", "Light"), (light.to_vec(), 28));
-    let text = std::fs::read_to_string(format!("{}/film.slang", rendom_core::SLANG_FOLDER));
+    let text = std::fs::read_to_string(format!("{}/film.slang", SLANG));
     let signature = text.unwrap().replace("//", "");
     let signature: Vec<&str> = signature.split_whitespace().collect();
     let wanted = "float3 film_light(Hit hit, Surface surface, float3 view, float lit, \

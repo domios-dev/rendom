@@ -28,7 +28,8 @@ float block_shape(float3 p, float3 size, float3 point, uint seed, Stone s)
         if (piece_random(seed, 40 + i * 4 + side[a] * 2 + side[b]) >= s.chip_share) continue;
         // a break comes and goes along the edge and is made of facets itself
         float where = smoothstep(-0.05, 0.45, smooth_noise(point / s.chip_size, 301).height);
-        if (where <= 0.0) continue;
+        // the facets reach 1.74 at most, taken as 2: often that alone says that this break stays away
+        if (where <= 0.0 || corner + s.chip_depth * where * 1.7 <= d) continue;
         float cut = where * (1.0 + 0.35 * facets(point, s.chip_size * 0.45, 14.0, 0.0, 0.0, 311, none).height);
         d = max(d, corner + s.chip_depth * cut);
     }
@@ -50,6 +51,12 @@ float3 block_normal(float3 p, float3 size, float3 point, float pixel, uint seed,
     static const float3 WAYS[4] = { float3(1, -1, -1), float3(-1, -1, 1), float3(-1, 1, -1), float3(1, 1, 1) };
     float3 n = float3(0.0);
     for (uint i = 0; i < 4; i++) n += WAYS[i] * block_shape(p + WAYS[i] * e, size, point + WAYS[i] * e, seed, s);
-    return normalize(n);
+    if (dot(n, n) > 1e-4 * e * e) return normalize(n);
+    // A block thinner than the steps to its sides looks the same from all four: then the nearest side counts.
+    float3 q = abs(p) - 0.5 * size;
+    uint near = q.x >= q.y && q.x >= q.z ? 0 : q.y >= q.z ? 1 : 2;
+    float3 side = float3(0.0);
+    side[near] = p[near] < 0.0 ? -1.0 : 1.0;
+    return side;
 }
 #endif

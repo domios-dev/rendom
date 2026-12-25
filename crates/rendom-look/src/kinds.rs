@@ -130,6 +130,7 @@ param_block! {
         bounces: number "count", 0.0 to 6.0, [2.0], "how many times light bounces between surfaces";
         dots:    number "1", 0.05 to 1000.0, [3.0], "the brightest light one path may bring over a reflection; takes single bright dots away";
         focus:   number "0 to 1", 0.0 to 1.0, [0.0], "sends samples to where the noise is, such as windows in water, and away from calm sky: 1 quicker and a cleaner picture, 0 all pixels alike";
+        soften:  number "share", 0.0 to 1.0, [0.0], "smooths the light matte faces get from all around, along each face; colours, lamps, shadows and mirrors stay sharp";
         still:   number "0 or 1", 0.0 to 1.0, [0.0], "noise on resting things while the camera stands still: 1 keeps the grain still, 0 lets it change each frame";
         bake:    number "0 or 1", 0.0 to 1.0, [0.0], "what dull surfaces reflect: 1 calmer and faster on resting stones, 0 live bounce every frame";
     }
@@ -413,8 +414,14 @@ pub fn table() -> String {
             let place = k.first.iter().position(|f| *f == sk.name.as_ref());
             let row = format!("{} | {} | 0 to 1 | 0 | {} |", sk.name, sk.unit, sk.see);
             lines.push(match place {
-                Some(place) => (place, format!("| **`{}`**{}", sk.name, &row[sk.name.len()..])),
-                None => (usize::MAX, format!("| `{}`{}", sk.name, &row[sk.name.len()..])),
+                Some(place) => (
+                    place,
+                    format!("| **`{}`**{}", sk.name, &row[sk.name.len()..]),
+                ),
+                None => (
+                    usize::MAX,
+                    format!("| `{}`{}", sk.name, &row[sk.name.len()..]),
+                ),
             });
         }
         for (text, group) in [(&own, group), (&shading, there(group))] {
@@ -469,7 +476,13 @@ fn set(block: &mut Block, group: &str, name: &str, numbers: &[f32]) -> Result<()
         if matches!(group, "slate" | "rock") {
             known.push("soaked");
         }
-        known.sort_by_key(|k| (edit_distance(k, name), std::cmp::Reverse(alike(k, name)), *k));
+        known.sort_by_key(|k| {
+            (
+                edit_distance(k, name),
+                std::cmp::Reverse(alike(k, name)),
+                *k,
+            )
+        });
         return Err(Error::new(
             Failure::NotFound,
             "look.unknown_value",

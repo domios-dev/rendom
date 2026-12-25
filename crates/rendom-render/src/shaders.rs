@@ -5,11 +5,11 @@ use crate::error::{of_card, refused};
 use rendom_core::{Digest, Error, Failure, Name};
 use rendom_gpu::{Device, Kernel};
 use rendom_scene::{FrameState, Look, Scene};
-use rendom_shader::{Compiler, ShaderSource};
+use rendom_shader::{Compiler, ShaderSource, engine_name, engine_path, read_file};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-const ENGINE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/slang");
+const ENGINE: &str = "<rendom>/render";
 
 /// Makes kernels and remembers every file they were made of.
 pub struct Shaders {
@@ -88,18 +88,17 @@ impl Shaders {
             // The engine's own passes compile, so a mistake there is a film function that is
             // missing or has another signature. The author must not repair the engine.
             let place = error.place.as_ref();
-            let ours = [
-                ENGINE,
-                rendom_geometry::SLANG_FOLDER,
-                rendom_look::SLANG_FOLDER,
-            ]
-            .map(|f| f.replace('\\', "/"));
+            let ours = |name: String| {
+                let owner = name.split('/').next();
+                matches!(owner, Some("render" | "geometry" | "look"))
+            };
             if missing_include {
                 error.next = "check the #include path; shader includes resolve relative to the \
                               shader file and the scene folder"
                     .into();
             } else if place
-                .is_some_and(|place| ours.iter().any(|folder| place.file.starts_with(folder)))
+                .and_then(|place| engine_name(&place.file))
+                .is_some_and(ours)
             {
                 error.next = "write the film's function with its name and signature as shown in \
                               `rendom guide shaders` (film.slang)"
@@ -108,8 +107,8 @@ impl Shaders {
             error
         })?;
         for path in &shader.files {
-            let bytes = std::fs::read(path).map_err(|error| {
-                let message = format!("{} cannot be read: {error}", path.display());
+            let bytes = read_file(path).ok_or_else(|| {
+                let message = format!("{} cannot be read", path.display());
                 Error::new(Failure::Engine, "render.no_shader", message, "try again")
             })?;
             self.files.insert(self.short(path), Digest::of(&bytes));
@@ -127,36 +126,24 @@ impl Shaders {
     }
 
     fn short(&self, path: &Path) -> String {
-        let roots = roots(&self.folder);
-        let inside = roots.iter().find_map(|(root, name)| {
-            let root = std::path::absolute(root).ok()?;
-            Some(Path::new(name).join(path.strip_prefix(root).ok()?))
-        });
-        let short = inside.unwrap_or_else(|| path.into());
+        if let Some(name) = engine_name(path) {
+            return name;
+        }
+        let inside = path.strip_prefix(&self.folder);
+        let short = inside.map_or_else(|_| path.into(), |inside| Path::new("film").join(inside));
         short.to_string_lossy().replace('\\', "/")
     }
-}
-
-/// The folders of shader files, and how [`Shaders::files`] calls them.
-fn roots(folder: &Path) -> [(&Path, &'static str); 6] {
-    [
-        (folder, "film"),
-        (Path::new(ENGINE), "render"),
-        (Path::new(rendom_look::SLANG_FOLDER), "look"),
-        (Path::new(rendom_core::SLANG_FOLDER), "core"),
-        (Path::new(rendom_motion::SLANG_FOLDER), "motion"),
-        (Path::new(rendom_geometry::SLANG_FOLDER), "geometry"),
-    ]
 }
 
 /// The same files with their content of now, without compiling: which files a film takes follows from its scene and
 /// from these files. One that is gone is left out. `folder` holds the scene file.
 pub fn files_now(folder: &Path, names: impl IntoIterator<Item = String>) -> Vec<(String, Digest)> {
     let now = |name: String| {
-        let (root, rest) = name.split_once('/')?;
-        let known = roots(folder).into_iter().find(|(_, short)| *short == root);
-        let path = known.map_or_else(|| PathBuf::from(&name), |(root, _)| root.join(rest));
-        let bytes = std::fs::read(path).ok()?;
+        let path = match name.strip_prefix("film/") {
+            Some(rest) => folder.join(rest),
+            None => engine_path(&name).unwrap_or_else(|| PathBuf::from(&name)),
+        };
+        let bytes = read_file(std::path::absolute(&path).unwrap_or(path))?;
         Some((name, Digest::of(&bytes)))
     };
     names.into_iter().filter_map(now).collect()

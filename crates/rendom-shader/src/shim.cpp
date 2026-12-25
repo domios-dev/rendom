@@ -127,6 +127,9 @@ static int compile(void* global, const Request* r) {
         number(N::VulkanUseEntryPointName, 1),
         number(N::Optimization, r->optimize),
         number(N::DebugInformation, r->debug),
+        // The driver keeps two builds of a kernel and changes from one to the other while it draws. Left free to join
+        // multiply and add, they round differently, and then the same frame is not the same to the bit.
+        number(N::FloatingPointMode, SLANG_FLOATING_POINT_MODE_PRECISE),
         number(N::GLSLForceScalarLayout, 1),      // structures lie in memory as in C and Rust
         number(N::DefaultImageFormatUnknown, 1),  // the format of an image is decided by the engine, not guessed from the type
         number(N::EnableMachineReadableDiagnostics, 1),

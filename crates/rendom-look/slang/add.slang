@@ -1,12 +1,32 @@
 // Adds the light of one round. Rounds come in the order 0, 1, 2 ... In the first ones every pixel has one sample; in
 // the others plan.slang decides, and then each pixel looks up where its samples were drawn.
+import hit;
 #include "tiles.slang"
-struct Add { uint2 size; uint2 tile; uint sample; uint samples; uint first; };
+struct Add { uint2 size; uint2 tile; uint sample; uint samples; uint first; float softens; };
 ConstantBuffer<Add> add;
 StructuredBuffer<float3> light;
 StructuredBuffer<float> share;
 RWStructuredBuffer<float3> sum;
 RWStructuredBuffer<float> share_sum;
+#if SOFTENS
+// for soften.slang: its light, the colour it falls on, and where the face is
+StructuredBuffer<float3> bounced;
+StructuredBuffer<float4> dull;
+StructuredBuffer<Hit> hits;             // of the camera's rays
+RWStructuredBuffer<float3> bounced_sum;
+RWStructuredBuffer<float4> tint;
+RWStructuredBuffer<float3> place_sum;
+RWStructuredBuffer<float3> normal_sum;
+
+void add_dull(uint at, uint from)
+{
+    if (all(dull[from].rgb == 0.0)) return;
+    bounced_sum[at] += bounced[from];
+    tint[at] += float4(dull[from].rgb, 1.0);
+    place_sum[at] += hits[from].place;
+    normal_sum[at] += hits[from].normal;
+}
+#endif
 #if PLANNED
 StructuredBuffer<uint> starts;
 #else
@@ -27,6 +47,9 @@ void main(uint3 id : SV_DispatchThreadID)
         uint from = p.y * add.size.x + p.x;
         sum[at] += light[from];
         share_sum[at] += share[from];
+#if SOFTENS
+        add_dull(at, from);
+#endif
     }
     if (add.sample + 1 == add.samples)
     {
@@ -34,10 +57,22 @@ void main(uint3 id : SV_DispatchThreadID)
         float same = float(add.samples) / float(add.first + end - start);
         sum[at] *= same;
         share_sum[at] *= same;
+#if SOFTENS
+        bounced_sum[at] *= same;
+        tint[at] *= same;
+        place_sum[at] *= same;
+        normal_sum[at] *= same;
+#endif
     }
 #else
-    float3 c = light[at];
-    float b = max(c.r, max(c.g, c.b));
+    float3 c = light[at], rough = c;
+#if SOFTENS
+    if (add.sample == 0) { bounced_sum[at] = float3(0.0); tint[at] = float4(0.0); place_sum[at] = float3(0.0); normal_sum[at] = float3(0.0); }
+    add_dull(at, at);
+    // noise that is smoothed later needs fewer samples
+    rough -= bounced[at] * (0.7 * add.softens);
+#endif
+    float b = max(rough.r, max(rough.g, rough.b));
     bool begin = add.sample == 0;
     sum[at] = (begin ? float3(0.0) : sum[at]) + c;
     share_sum[at] = (begin ? 0.0 : share_sum[at]) + share[at];

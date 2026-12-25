@@ -6,7 +6,7 @@ mod shell;
 
 use rendom_core::{Digest, FilmTime};
 use rendom_jobs::{ClaimStatus, FrameSpec, JobQueue, JobSpec};
-use rendom_render::{FrameInputs, Quality};
+use rendom_render::{ENGINE, FrameInputs, Quality};
 use rendom_scene::Scene;
 use serde_json::{Value, json};
 use shell::split_cmd;
@@ -325,10 +325,14 @@ const SHORT: &str = r#"{"schema": "rendom.scene/1", "name": "short", "frame": [1
 
 /// Writes what a render of a draft leaves behind, frame by frame, without drawing.
 fn drawn(film: &Film, frames: std::ops::Range<u32>) {
+    drawn_by(film, frames, ENGINE);
+}
+
+fn drawn_by(film: &Film, frames: std::ops::Range<u32>, engine: &str) {
     let scene = Scene::load_file(film.path("scene.json")).unwrap();
     let time = rendom_clock::Clock::load(&film.path("clock.json")).unwrap().film_time().unwrap();
-    let identities = identities(&scene, &time, 0..288);
-    let specs: Vec<_> = frames.clone().map(|frame| FrameSpec::new(frame, identities[frame as usize].0.to_vec())).collect();
+    let identities = identities(&scene, &time, 0..288, engine);
+    let specs: Vec<_> = frames.clone().map(|frame| FrameSpec::new(frame, kept(&identities[frame as usize], engine))).collect();
     let status = film.ok("render draft --scene scene.json --out out --dry-run");
     let job = film.path(status["job_dir"].as_str().unwrap());
     let queue = JobQueue::open(&job, JobSpec::new(specs)).unwrap();
@@ -344,11 +348,16 @@ fn drawn(film: &Film, frames: std::ops::Range<u32>) {
     std::fs::write(job.join("job.json"), manifest.to_string()).unwrap();
 }
 
-fn identities(scene: &Scene, time: &FilmTime, frames: std::ops::Range<u32>) -> Vec<Digest> {
+/// As `rendom render` writes it: the identity, then the engine.
+fn kept(identity: &Digest, engine: &str) -> Vec<u8> {
+    [&identity.0[..], engine.as_bytes()].concat()
+}
+
+fn identities(scene: &Scene, time: &FilmTime, frames: std::ops::Range<u32>, engine: &str) -> Vec<Digest> {
     let quality = Quality::named("draft").unwrap();
     let inputs = FrameInputs {
         frame: 0, scene, time, shaders: &[], quality: &quality, caches: &[],
-        engine: concat!("rendom-cli/", env!("CARGO_PKG_VERSION")), tracing: "simple, instances, rebuild, query",
+        engine, tracing: "simple, instances, rebuild, query",
     };
     inputs.identities(frames).unwrap()
 }
@@ -385,6 +394,38 @@ fn dry_run_and_status_tell_old_frames_after_a_new_time_and_a_new_scene_without_t
     let next = film.run(&split_cmd("job status --out out"))["next"][0].as_str().unwrap().to_owned();
     film.ok(&format!("{} --dry-run", next.strip_prefix("rendom ").unwrap()));
     assert!(!Path::new(&film.path("out/.jobs/scene.lock")).exists());
+}
+
+#[test]
+fn frames_of_another_engine_say_so_and_how_to_finish_the_film() {
+    let film = Film::new(SHORT);
+    drawn(&film, 0..280);
+    let commands = ["render draft --scene scene.json --out out --dry-run", "job status --out out"];
+    for command in commands {
+        let answer = film.ok(command);
+        assert_eq!(answer["frames"]["by_another_engine"]["count"], 0, "{answer}");
+        assert!(!answer["status_message"].as_str().unwrap().contains("engine"), "{answer}");
+    }
+
+    // The same frames as an engine with another name would have written them, and as programs did before engines
+    // wrote their names. Everything else of the film is as it was.
+    let log = std::fs::read_dir(film.path("out/.jobs")).unwrap().map(|entry| entry.unwrap().path().join("records.log"));
+    let log = log.into_iter().find(|log| log.is_file()).unwrap();
+    std::fs::remove_dir_all(log.parent().unwrap()).unwrap();
+    for (engine, named) in [("0.1.0 0123456789abcdef", "0.1.0 0123456789abcdef"), ("", "an earlier one")] {
+        drawn_by(&film, 0..280, engine);
+        for command in commands {
+            let answer = film.ok(command);
+            let old = &answer["frames"]["by_another_engine"];
+            assert_eq!((&old["count"], &old["ranges"]), (&json!(280), &json!(["0f..280f"])), "{answer}");
+            assert_eq!(old["this_program"], ENGINE);
+            let words = answer["status_message"].as_str().unwrap();
+            for part in ["280 of the frames out of date were drawn by another version of the engine", named, ENGINE, "To finish the film as it was begun"] {
+                assert!(words.contains(part), "{part}: {words}");
+            }
+        }
+        std::fs::remove_dir_all(log.parent().unwrap()).unwrap();
+    }
 }
 
 #[test]

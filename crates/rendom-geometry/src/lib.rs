@@ -31,7 +31,7 @@
 //! - **New rays** from a hit start at `leaveHit` (`import start;` from [`SLANG_FOLDER`]).
 //! - **Seen.** An object may be met by the camera's rays only or by a mirror's only ([`Seen`]); shadow rays never meet
 //!   what only a mirror shows.
-//! - **Shadows** ([`Now::shadow`]) take any list of rays and know neither pixels nor lights.
+//! - **Shadows** ([`Now::shadow`]) take any list of rays and know no lights.
 //! - A ray that starts inside a stone or a field finds the way out. The normal always points out of the solid.
 mod geometry;
 mod layers;
@@ -46,4 +46,5 @@ pub use stone::stone_of;
 pub use world::{Field, MOST_PIECES, Pieces, Plane, Seen, World};
 
 /// The folder with this crate's shaders; `start.slang` is for others, too.
-pub const SLANG_FOLDER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/slang");
+/// `rendom_shader` knows this name; the files lie in the program.
+pub const SLANG_FOLDER: &str = "<rendom>/geometry";

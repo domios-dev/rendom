@@ -39,4 +39,5 @@ pub use look::{
 };
 
 /// The folder with this crate's shaders.
-pub const SLANG_FOLDER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/slang");
+/// `rendom_shader` knows this name; the files lie in the program.
+pub const SLANG_FOLDER: &str = "<rendom>/look";
