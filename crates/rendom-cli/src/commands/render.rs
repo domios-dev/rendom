@@ -20,7 +20,8 @@ use rendom_jobs::{
 };
 use rendom_output::{
     ExrWriteOptions, FrameWriteJob, FrameWriter, FrameWriterConfig, OutputError, OutputTarget,
-    PngCompression, PngWriteOptions, cleanup_temp_files, write_atomically,
+    PngCompression, PngWriteOptions, cleanup_temp_files, rescue_finished_videos,
+    write_atomically,
 };
 use rendom_render::{FileFormat, Film, FrameInputs, Quality, Renderer, Started, for_file};
 use crate::load::{self, Loaded};
@@ -438,7 +439,11 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         );
     }
 
-    // Remove leftover temp files from any previously killed process without touching live peers.
+    // What a killed process left: a whole film gets a normal name, unfinished files go. Files of
+    // live peers are not touched.
+    for film in rescue_finished_videos(&asked.out_dir).map_err(of_output)? {
+        log("output", format!("a stopped export left a whole film; kept as {}", shown(&film)));
+    }
     let cleaned_temps = cleanup_temp_files(&asked.out_dir).map_err(of_output)?;
     if cleaned_temps > 0 {
         log(

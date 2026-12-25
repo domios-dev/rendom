@@ -132,6 +132,11 @@ const EXPORT_CLIP_ERRORS: &[ErrorDoc] = &[
         when: "ffmpeg or ffprobe returned a non-zero exit status.",
     },
     ErrorDoc {
+        code: "output.permission_denied",
+        failure: Failure::Engine,
+        when: "Another program, such as a player, holds --out. The new film is finished and kept beside it as <name>.new.mp4; the message names it.",
+    },
+    ErrorDoc {
         code: "clip.mismatch",
         failure: Failure::Refused,
         when: "ffprobe metadata disagrees with clip.json on frame count, frame rate, or size.",

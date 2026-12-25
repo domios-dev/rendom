@@ -10,7 +10,10 @@ mod png_io;
 mod video;
 mod writer;
 
-pub use atomic::{TEMP_FILE_PREFIX, cleanup_temp_files, is_temp_file_name, temp_path_for, write_atomically};
+pub use atomic::{
+    TEMP_FILE_PREFIX, cleanup_temp_files, is_temp_file_name, rescue_finished_videos, temp_path_for,
+    write_atomically,
+};
 pub use error::{OutputError, OutputErrorCode};
 pub use exr_io::{
     ExrCompression, ExrWriteOptions, encode_exr_to_writer, read_exr, read_exr_from_reader,
