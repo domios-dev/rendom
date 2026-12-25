@@ -867,7 +867,11 @@ impl<'a> Look<'a> {
     fn blocks(&self, state: &FrameState) -> Result<BTreeMap<&'a Name, Block>, Error> {
         let looks = self.film.scene.looks.iter();
         looks
-            .map(|(name, look)| Ok((name, kinds::block(name, look, &state.values)?)))
+            .map(|(name, look)| {
+                let mut block = kinds::block(name, look, &state.values)?;
+                crate::aim::aim(self.film.scene, &state.shot, look, &mut block);
+                Ok((name, block))
+            })
             .collect()
     }
 

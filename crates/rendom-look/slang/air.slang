@@ -22,7 +22,7 @@ RWStructuredBuffer<float4> veil;        // the fog before the first thing: its l
 
 // Patches are looked for in so many places on the way; in a mirror fewer are enough, and what comes from a matte face
 // is mixed from all sides, so there the even fog is enough. All samples together see many more places.
-static const uint STEPS = 6, STEPS_MIRROR = 4;
+static const uint STEPS = 6, STEPS_MIRROR = 4, STEPS_LIT = 16;    // lit: banks before a light show every step
 static const float HALO_SIZES = 4.0;       // beyond so many sizes the glow is under a millionth
 
 // Light of the far lamps and of the sky that fog at p sends along `way`, for each unit of what it takes. `body`: the
@@ -121,7 +121,7 @@ void main(uint3 id : SV_DispatchThreadID)
     float jitter = even_here(pixel, PAIR_CHOICE).y;
     float3 sum = float3(0.0), shone = float3(0.0);
     float taken = 0.0, before = 0.0, even_before = 0.0, beam_left = 1.0;
-    uint steps = frame.bounce == 0 ? STEPS : STEPS_MIRROR;
+    uint steps = frame.bounce != 0 ? STEPS_MIRROR : frame.place_shaft != NONE ? STEPS_LIT : STEPS;
     bool stepped = high > low && (FILM_AIR || path.soft < 0.3);
     uint cells = stepped ? steps + 2 : 1;
     for (uint i = 0; i < cells; i++)

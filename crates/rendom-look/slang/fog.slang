@@ -143,7 +143,8 @@ Shaft shaft_of(LookStage s, float3 from, float3 way, float limit, float u, float
     pick *= sum;
     Far moon = s.key;
     moon.direction = s.moon.way;
-    moon.size = s.moon.size;
+    // a narrow key gives sharp shafts, also from a moon as wide as a house
+    moon.size = s.key.strength > 0.0 ? min(s.moon.size, s.key.size) : s.moon.size;
     uint which = pick < b0 ? 0 : pick < b0 + b1 ? 1 : 2;
     Far l = moon;
     if (which == 0) l = s.key;

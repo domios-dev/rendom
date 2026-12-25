@@ -35,6 +35,8 @@ param_block! {
         edges:     number "1", 0.0 to 20.0, [0.0, 0.0], "a thin line of this light on the edges of each stone that lead towards it, also on the dark side";
         edge_wide: number "m", 0.001 to 1.0, [0.03, 0.03], "width of these lines on the stone";
         draw_wide: number "share", 0.02 to 1.0, [0.30, 0.30], "how far this line reaches into the form";
+        aside: number "degrees", -180.0 to 180.0, [0.0, 0.0], "turns a light that names a thing (`lights`, `behind`) to the right of it, seen by the camera";
+        above: number "degrees", -90.0 to 90.0, [0.0, 0.0], "the same upwards";
     }
 }
 param_block! {
@@ -48,6 +50,8 @@ param_block! {
         edge:     number "share", 0.001 to 1.0, [0.35], "how much of the cone is its soft edge";
         size:     number "m", 0.0 to 100.0, [0.10], "radius of the lamp; large lamps give soft shadows";
         beam:     number "1", 0.0 to 100.0, [1.0], "how strong the beam is in the fog";
+        aside: number "degrees", -180.0 to 180.0, [-35.0], "turns a light that names a thing (`lights`, `behind`) to the right of it, seen by the camera";
+        above: number "degrees", -90.0 to 90.0, [35.0], "the same upwards";
     }
 }
 param_block! {
@@ -57,6 +61,8 @@ param_block! {
         colour:   colour "linear", 0.0 to 10.0, [[1.0, 0.56, 0.24]], "colour of the light";
         strength: number "1", 0.0 to 500.0, [1.0], "what a white matte face shows one metre away";
         size:     number "m", 0.001 to 100.0, [0.05], "radius; large ones give soft shadows";
+        aside: number "degrees", -180.0 to 180.0, [-35.0], "turns a light that names a thing (`lights`, `behind`) to the right of it, seen by the camera";
+        above: number "degrees", -90.0 to 90.0, [35.0], "the same upwards";
     }
 }
 param_block! {
@@ -89,6 +95,8 @@ param_block! {
         marks:  number "share", 0.0 to 1.0, [0.35], "how clear the grey plains on it are";
         halo:   number "share", 0.0 to 10.0, [0.06], "the glow around it in the sky and in the fog, against the disc";
         halo_size: number "degrees", 0.1 to 180.0, [9.0], "radius of this glow";
+        aside: number "degrees", -180.0 to 180.0, [0.0], "where a moon that stands `behind` a thing is, right of its middle";
+        above: number "degrees", -90.0 to 90.0, [0.0], "the same upwards";
     }
 }
 param_block! {
@@ -536,7 +544,7 @@ pub(crate) fn alike(a: &str, b: &str) -> usize {
 }
 
 /// Levenshtein edit distance (ASCII-lowercased), for ranking nearest knob and kind names.
-fn edit_distance(a: &str, b: &str) -> usize {
+pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
     let a: Vec<u8> = a.bytes().map(|c| c.to_ascii_lowercase()).collect();
     let b: Vec<u8> = b.bytes().map(|c| c.to_ascii_lowercase()).collect();
     let mut prev: Vec<usize> = (0..=b.len()).collect();
@@ -633,6 +641,7 @@ pub fn check(scene: &Scene) -> Vec<Error> {
                 keys.keys.iter().find_map(|key| one(key.value))
             })),
         }
+        errors.extend(crate::aim::check(scene, name, look));
         let kind = look.kind.as_str();
         let film = kind == "material.film";
         if film != look.surface.is_some() {

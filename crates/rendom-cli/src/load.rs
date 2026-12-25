@@ -100,7 +100,7 @@ pub fn unfold_presets(scene: &mut Value) -> Result<bool, Error> {
         }
         // Overrides written directly beside `"preset"` also apply on top of the preset defaults.
         for (k, v) in map {
-            if matches!(k.as_str(), "preset" | "kind" | "surface" | "values") {
+            if matches!(k.as_str(), "preset" | "kind" | "surface" | "values" | "lights" | "behind") {
                 continue;
             }
             hand_values.insert(k.clone(), v.clone());
@@ -127,8 +127,10 @@ pub fn unfold_presets(scene: &mut Value) -> Result<bool, Error> {
 
         let mut unfolded = serde_json::Map::new();
         unfolded.insert("kind".into(), Value::String(preset.kind.to_owned()));
-        if let Some(surface) = map.get("surface") {
-            unfolded.insert("surface".into(), surface.clone());
+        for word in ["surface", "lights", "behind"] {
+            if let Some(own) = map.get(word) {
+                unfolded.insert(word.into(), own.clone());
+            }
         }
         unfolded.insert("values".into(), Value::Object(merged));
         *entry = Value::Object(unfolded);

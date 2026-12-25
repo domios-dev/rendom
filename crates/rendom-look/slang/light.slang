@@ -51,7 +51,7 @@ float3 drawn(Far l, Skin k, float3 view, float3 way, float3 light, inout float3 
 
 // The edges of a stone catch light from behind it, also on its dark side: a thin line where a face ends towards the light.
 // Chosen, not calculated, like `drawn`: no shadow ray asks for it.
-float3 edge_light(Far l, Hit h, Skin k, float pixel)
+float3 edge_light(Far l, Hit h, Skin k, float3 view, float pixel)
 {
     if (l.edges <= 0.0 || l.strength <= 0.0 || h.row == NO_PIECE) return float3(0.0);
     PieceRest r = rest[h.row];
@@ -87,7 +87,10 @@ float3 edge_light(Far l, Hit h, Skin k, float pixel)
         sum = max(sum, line * smoothstep(-0.15, 0.75, dot(beyond, way_of(l))));
     }
     // the light creeps around a form: strong where it turns away from the eye, little in the middle of its dark side
-    float around = lerp(0.12, 1.0, smoothstep(-1.0, 0.1, dot(h.normal, way_of(l))));
+    float to_light = dot(h.normal, way_of(l));
+    float around = lerp(0.12, 1.0, smoothstep(-1.0, 0.1, to_light));
+    // a face in the light needs no line, and the inside of a joint is no edge
+    sum *= (1.0 - smoothstep(0.1, 0.5, to_light)) * smoothstep(0.03, 0.22, dot(h.normal, view));
     return far_light(l, h.place) * (l.edges * thin * sum * around * around * saturate(worn) * from_here(k.roughness)) * (0.25 + k.colour);
 }
 
@@ -162,7 +165,7 @@ void main(uint3 id : SV_DispatchThreadID)
     }
 
     if (frame.bounce == 0 || path.soft < 0.3)
-        for (uint i = 0; i < 2; i++) sum += path.carry * edge_light(far_lights[i], h, k, frame.pixel * (ray.travelled + h.distance));
+        for (uint i = 0; i < 2; i++) sum += path.carry * edge_light(far_lights[i], h, k, view, frame.pixel * (ray.travelled + h.distance));
 
     // how much light arrives at what the camera sees: 1 as much as the strongest lamp gives, 0 deep shadow
     float arrives = 0.0;

@@ -392,7 +392,7 @@ fn preset_override_warnings(
             }
         }
         for key in after_map.keys() {
-            if matches!(key.as_str(), "preset" | "kind" | "surface" | "values") {
+            if matches!(key.as_str(), "preset" | "kind" | "surface" | "values" | "lights" | "behind") {
                 continue;
             }
             if !touched_now(key) {
