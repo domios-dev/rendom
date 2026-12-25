@@ -178,6 +178,8 @@ A `Graph` is plain data: a list of nodes, each with a stable name, its operator,
 | `swap` | flies to another piece's place; `with_swaps` fills the columns. Who flies never counts as landed, who stays does | `swap_place`, `swap_turn` |
 | `grow` | opens along one `axis` out of the anchor, full at `land + arrive` | `arrive` |
 | `noise` | pushes neighbours about alike; also for points | - |
+| `drift` | wind carries points through a box of air without end | `air_place` |
+| `puff` | a grain is not there before its hit, then flies out, is braked, drifts, sinks and fades; `table make --builtin puffs` makes its rows from the hits of a bake | its birth, place and way |
 | `shatter` | shows a stone whole until `at + break_after`, from then on its parts | `part`, `break_after` |
 | `follow` | leads round a surface that a piece would go through: `slide`, `stop`, `keep`, `clear` | - |
 | `attract` | draws to a point, a line, a surface, or home, within `takes` seconds | `attract_place` for `own` |

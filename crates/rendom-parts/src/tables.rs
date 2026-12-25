@@ -5,7 +5,7 @@
 //! the size of the object. So a table cannot be old without being noticed, and equal copies share
 //! one file by themselves. Only the script itself counts, not what it imports.
 
-use crate::builtin;
+use crate::{builtin, puffs};
 use crate::measure::number;
 use crate::part::SEED;
 use crate::unfold::{Unfolded, unfold_value};
@@ -163,7 +163,7 @@ impl Unfolded {
                 ));
                 continue;
             };
-            match self.maker(name, made_by, *size, &mut scripts) {
+            match self.maker(name, made_by, *size, &mut scripts).and_then(|maker| self.with_hits(name, object, maker)) {
                 Ok(maker) => {
                     let key = maker.digest.to_string()[..16].to_owned();
                     wanted.insert(name.to_owned(), Wanted { maker, key });
@@ -247,6 +247,48 @@ impl Unfolded {
             parameters,
             digest,
         })
+    }
+
+    /// The recipe of dust that rises where stones strike holds the hits it is made from.
+    fn with_hits(&self, name: &str, object: &Map<String, Value>, maker: TableMaker) -> Result<TableMaker, Error> {
+        if maker.script != "builtin:puffs" {
+            return Ok(maker);
+        }
+        let object = Value::Object(object.clone());
+        let known = puffs::simulations(&self.scene);
+        let named = object.pointer("/build/table/made_by/with/on_hits").and_then(Value::as_str);
+        let simulation = named.ok_or_else(|| {
+            let next = format!("write with.on_hits, one of: {}", known.join(", "));
+            refused("knob.outside", format!("{name}: \"on_hits\" is missing, the simulation whose stones raise the dust"), next)
+        })?;
+        puffs::same_moment(&self.scene, &object, simulation)?;
+        let of = |hits: Value| -> Result<TableMaker, Error> {
+            let mut parameters = maker.parameters.clone();
+            // the box is only for finding it; the dust lies where the hits are
+            parameters.remove("size");
+            parameters.insert(puffs::ON_HITS.into(), simulation.into());
+            parameters.insert(puffs::HITS.into(), hits);
+            parameters.insert(puffs::MIDDLE.into(), puffs::middle(&object)?);
+            let text = json!(parameters).to_string();
+            let digest = Digest::of_parts([("recipe", &b"puffs 1"[..]), ("parameters", text.as_bytes())]);
+            Ok(TableMaker { script: maker.script.clone(), parameters, digest })
+        };
+        if let Some(hits) = puffs::hits_of(self.folder()?, simulation)? {
+            return of(hits);
+        }
+        // On a machine without the bake the table that lies there is still good, and `rendom bake` can begin with it.
+        let lines = self.tables.as_object().into_iter().flat_map(Map::values);
+        let files = lines.filter_map(|line| line.get("file")?.as_str()).filter(|file| stem_of(file) == Some(&stem(name)));
+        for file in files {
+            let there = self.file_in(file).ok().and_then(|bytes| TableFile::read_bytes(file, &bytes).ok());
+            if let Some(there) = there {
+                let same = of(there.maker.parameters.get(puffs::HITS).cloned().unwrap_or_default())?;
+                if same.digest == there.maker.digest {
+                    return Ok(same);
+                }
+            }
+        }
+        Err(refused("cache.missing", format!("{name}: \"{simulation}\" is not baked, so nobody knows where its stones strike"), "rendom bake --scene scene.json"))
     }
 
     /// File and digest on the line of the list `tables` with this key.
@@ -561,7 +603,7 @@ impl Plan {
 
         let mut tables = BTreeMap::new();
         for job in &self.jobs {
-            if let Some(columns) = builtin::make(&job.maker.script, &job.maker.parameters) {
+            if let Some(columns) = builtin::make(&job.maker.script, &job.maker.parameters, self.unfolded.folder().ok()) {
                 let columns = columns.map_err(|mut error| {
                     error.message = format!("{}: {}", job.objects.join(", "), error.message);
                     error
@@ -620,7 +662,7 @@ impl Plan {
     pub fn build_builtins_in_memory(&self) -> Result<BTreeMap<String, Table>, Error> {
         let mut out = BTreeMap::new();
         for job in &self.jobs {
-            if let Some(columns) = builtin::make(&job.maker.script, &job.maker.parameters) {
+            if let Some(columns) = builtin::make(&job.maker.script, &job.maker.parameters, self.unfolded.folder().ok()) {
                 let columns = columns.map_err(|mut error| {
                     error.message = format!("{}: {}", job.objects.join(", "), error.message);
                     error

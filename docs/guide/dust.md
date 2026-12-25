@@ -19,7 +19,7 @@ rendom frame --at 0f
 ## Five values
 
 - `looks.air.preset`: `floating_dust` (what `table make` takes), `falling_snow`, `sparks`, `embers`, `water_spray`.
-- `looks.air.values.bright` & `glow`: `bright` is lamp light thrown back (`0` none, `2` strong), `glow` light of their own; equal steps look equal.
+- `looks.air.values.bright` & `glow`: `bright` is lamp light thrown back (`0` none, `2` strong), `glow` light of their own (above `3` large grains burn white).
 - `looks.air.values.forward`: `0` alike from all sides, `0.7` grains shine up with a window or the moon behind them.
 - `with.count`, `with.grain`, `with.clumped`: how many, how wide the largest are in metres, and `0` spread evenly to `1` in drifts and thin streams.
 - `scene motion add air drift wind=[x,y,z]`: wind in m/s through the object's box without end; add `noise` after it for eddies.

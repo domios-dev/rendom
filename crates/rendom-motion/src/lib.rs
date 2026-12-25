@@ -18,6 +18,7 @@ pub mod fracture;
 pub mod motions;
 pub mod noise;
 pub mod operator;
+pub mod puff;
 pub mod scatter;
 pub mod shatter;
 pub mod simulate;
