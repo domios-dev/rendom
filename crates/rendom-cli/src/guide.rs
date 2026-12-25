@@ -312,7 +312,11 @@ pub fn overview(json_mode: bool) -> Output {
             };
             grouped.entry(noun).or_default().push(rest);
         }
-        for (noun, verbs) in grouped {
+        // what has no verbs shares one line, so that the screen has room for the next command
+        let (alone, with_verbs): (Vec<_>, Vec<_>) = grouped.into_iter().partition(|(_, verbs)| *verbs == ["(run)"]);
+        let alone: Vec<&str> = alone.into_iter().map(|(noun, _)| noun).collect();
+        writeln!(text, "  rendom {}", alone.join(" | ")).ok();
+        for (noun, verbs) in with_verbs {
             writeln!(text, "  rendom {:<12} {}", noun, verbs.join(", ")).ok();
         }
     }
