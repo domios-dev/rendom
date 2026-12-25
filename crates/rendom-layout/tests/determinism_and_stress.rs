@@ -303,6 +303,7 @@ fn build_200_object_scene() -> LayoutScene {
         clock: None,
         frame: [1080, 1920],
         seed: 7,
+        speed: None,
         film: Default::default(),
         objects,
         groups,

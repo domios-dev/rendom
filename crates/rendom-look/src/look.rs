@@ -980,7 +980,10 @@ impl<'a> Look<'a> {
     fn values(&self, g: &mut Graph, m: &Moment) -> Result<Buffers, Error> {
         let blocks = self.blocks(m.state)?;
         let scene = self.film.scene;
-        let mut set = LookStage::default();
+        let mut set = LookStage {
+            sampling: self.finish_values(m.state)?.1,
+            ..Default::default()
+        };
         (set.key.strength, set.rim.strength) = (0.0, 0.0);
         (set.fog.haze, set.fog.dense, set.fog.bands) = (0.0, 0.0, 0.0);
         let (mut spots, mut plains, mut stones) = (vec![], vec![], vec![]);
@@ -1022,7 +1025,6 @@ impl<'a> Look<'a> {
                 "light.sky" => set.sky = own.sky,
                 "light.moon" => set.moon = own.moon,
                 "air.fog" => set.fog = own.fog,
-                "picture.finish" => set.sampling = own.finish,
                 "light.spot" => {
                     spots.push(own.spot);
                     lights += 1;
@@ -2102,10 +2104,12 @@ fn finish_values(
     let mut looks = scene.looks.iter();
     let found = looks.find(|l| l.1.kind.as_str() == "picture.finish");
     let Some((name, look)) = found else {
-        let shading = rendom_shading::Look::default();
-        return Ok((shading.post, Own::default().finish));
+        let mut sampling = Own::default().finish;
+        crate::speed::settle(scene, &mut sampling);
+        return Ok((rendom_shading::Look::default().post, sampling));
     };
-    let block = kinds::block(name, look, &state.values)?;
+    let mut block = kinds::block(name, look, &state.values)?;
+    crate::speed::settle(scene, &mut block.own.finish);
     Ok((block.shading.post, block.own.finish))
 }
 

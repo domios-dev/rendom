@@ -176,6 +176,12 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/rendering.png"),
     },
     Topic {
+        name: "speed",
+        summary: "One word for how light is calculated: auto or exact",
+        markdown: include_str!("../../../docs/guide/speed.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/speed.png"),
+    },
+    Topic {
         name: "errors",
         summary: "JSON envelopes, exit codes (0, 2..6), error structure",
         markdown: include_str!("../../../docs/guide/errors.md"),

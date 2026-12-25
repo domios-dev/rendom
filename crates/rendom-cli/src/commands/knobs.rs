@@ -263,7 +263,7 @@ pub fn expand_set_path(scene: &Value, raw_path: &str) -> Result<Vec<String>, Err
         let key = segments[1];
         let reserved = [
             "looks", "objects", "groups", "parts", "shots", "tracks", "film", "frame", "seed",
-            "name", "schema",
+            "speed", "name", "schema",
         ];
         if reserved.contains(&left) {
             return Ok(vec![path.to_owned()]);

@@ -100,6 +100,16 @@ impl TableFile {
     }
 }
 
+/// How the light of a film is calculated, in one word. What each means stands in `rendom-look/src/speed.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Speed {
+    /// Quicker methods that come nearer to the truth, each where it pays.
+    Auto,
+    /// None of the methods that change the picture, for comparison and in doubt.
+    Exact,
+}
+
 /// A whole film without its times: those are in [`rendom_core::FilmTime`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -112,6 +122,9 @@ pub struct Scene {
     pub frame: [u32; 2],
     /// Source of all random choices of the film.
     pub seed: u64,
+    /// How its light is calculated; without the word as the finish says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<Speed>,
     /// The film's own shader functions and operators.
     #[serde(default)]
     pub film: Film,

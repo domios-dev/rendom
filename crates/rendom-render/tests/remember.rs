@@ -335,3 +335,27 @@ fn the_noise_stands_still_only_when_the_film_wants_it() {
     assert!(moving[1].1.0 != moving[2].1.0);
     assert!(standing[1].1.0 == standing[2].1.0);
 }
+
+/// The word is nothing but the values it stands for: written out they give the same bits. `exact` is the picture without
+/// any of them, whatever the finish says, and a film without the word is not touched.
+#[test]
+fn the_word_for_the_speed_is_the_values_it_stands_for() {
+    let (mut scene, time) = film();
+    let mut frame = |word: Option<&str>, values: Value| {
+        scene["speed"] = json!(word);
+        scene["looks"]["finish"]["values"] = values;
+        draw_with(32, &scene, &time, 0, &[30]).remove(0).1
+    };
+    let plain = frame(None, json!({}));
+    let quick = frame(None, json!({"focus": 1, "soften": 1, "calm_water": 1}));
+    assert!(plain != quick);
+    assert!(frame(Some("auto"), json!({})) == quick);
+    assert!(
+        frame(
+            Some("auto"),
+            json!({"focus": 0, "soften": 0, "calm_water": 0})
+        ) == plain
+    );
+    let all = json!({"focus": 1, "soften": 1, "calm_water": 1, "still": 1, "bake": 1});
+    assert!(frame(Some("exact"), all) == plain);
+}
