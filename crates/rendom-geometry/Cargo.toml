@@ -11,6 +11,7 @@ repository.workspace = true
 bytemuck = { version = "1", features = ["derive"] }
 rendom-core = { path = "../rendom-core" }
 rendom-gpu = { path = "../rendom-gpu" }
+rendom-kit = { path = "../rendom-kit" }
 rendom-graph = { path = "../rendom-graph" }
 rendom-shading = { path = "../rendom-shading" }
 rendom-shader = { path = "../rendom-shader" }

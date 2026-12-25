@@ -154,6 +154,7 @@ impl Geometry {
                         of,
                         list,
                         letters: words(object),
+                        form: None,
                     }
                 }),
                 stone: look.map_or(Ok(None), |look| stone_of(look.kind.as_str(), &look.values))?,

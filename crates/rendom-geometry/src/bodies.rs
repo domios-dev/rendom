@@ -1,5 +1,6 @@
 //! The convex bodies of a film on the card, each different one once.
 
+use crate::forms::{FORM, Forms};
 use crate::letters::{LETTERS, Words};
 use crate::world::World;
 use bytemuck::{Pod, Zeroable};
@@ -54,6 +55,8 @@ pub(crate) struct Bodies {
     pub count: usize,
     /// The words among them.
     pub words: Option<Words>,
+    /// The named shapes among them.
+    pub forms: Option<Forms>,
 }
 
 /// The two outer faces between which a body with cut faces is thinnest: relief must leave a middle between them. A part
@@ -175,6 +178,7 @@ impl Bodies {
         let mut known: HashMap<Vec<u32>, u32> = HashMap::new();
         let mut widest = 0.0f32;
         let (letters, words) = Words::new(gpu, world)?;
+        let (named, forms) = Forms::new(gpu, world)?;
         for (object, pieces) in world.pieces.iter().enumerate() {
             let list = pieces.shapes.list;
             let mut numbers = vec![0; list.len() + 1];
@@ -245,6 +249,7 @@ impl Bodies {
                     .get(row)
                     .map_or(0, |n| numbers[*n as usize]);
                 let n = letters[object].map_or(n, |word| LETTERS | word);
+                let n = named[object].map_or(n, |form| FORM | form);
                 of.push(n);
                 if n > 0 {
                     let long = rest.full_size.iter().map(|x| x * x).sum::<f32>().sqrt();
@@ -262,6 +267,7 @@ impl Bodies {
             boxes: of.contains(&0),
             count: shapes.len() - 1,
             words,
+            forms,
             buffers: [
                 gpu.upload("shape of each piece", &of)?,
                 gpu.upload("shapes", &shapes)?,

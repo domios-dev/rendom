@@ -13,12 +13,10 @@ struct Letters
 StructuredBuffer<Letters> letters;
 StructuredBuffer<float4> letter_grid;     // rows from the top: three distances that keep corners, and the true one
 
-static const uint LETTER_STEPS = 160;
-
-bool isLetters(uint shape) { return shape >> 31 != 0; }
+bool isLetters(uint shape) { return shape >> 30 == 2; }
 
 // The words in the box of a piece. Its x is the way they are read, its z is up, and they are read from -y.
-struct Word
+struct Word : IBody
 {
     Letters layer;
     float3 half_size;
@@ -26,12 +24,17 @@ struct Word
     float2 middle;
     float grown;         // metres in the box for one in the layer, the shorter side
     float bevel;
+
+    float3 halfSize() { return half_size; }
+    float distance(float3 p) { return wordDistance(this, p); }
+    float3 normal(float3 p, float pixel) { return wordNormal(this, p); }
+    float trust() { return 0.9; }        // near a corner the layer promises a little too much
 };
 
 Word wordOf(uint shape, float3 size)
 {
     Word w;
-    w.layer = letters[shape & 0x7fffffffu];
+    w.layer = letters[shape & 0x3fffffffu];
     w.half_size = 0.5 * size;
     float4 ink = w.layer.ink;
     w.into = (ink.zw - ink.xy) / size.xz;
@@ -91,56 +94,4 @@ float3 wordNormal(Word w, float3 p)
     if (size < 1e-6) return float3(0.0, side, 0.0);
     way *= share.x / size;
     return normalize(float3(way.x, side * share.y, way.y));
-}
-
-struct Written
-{
-    bool asked;          // the ray came into the box
-    bool hit;
-    bool ran_out;
-    bool leaves;         // it started in a letter and comes out here
-    float t;
-    float3 normal;
-};
-
-// `known`: the ray goes on from a hit on these very words, `inside` them or out of them.
-Written meetWord(Word w, float3 from, float3 way, float most, float travelled, float pixel, bool known, bool inside)
-{
-    Written m = { false, false, false, false, 0.0, float3(0.0) };
-    float3 safe = select(abs(way) < 1e-9, float3(1e-9), way);
-    float3 a = (-w.half_size - from) / safe, b = (w.half_size - from) / safe;
-    float3 near = min(a, b), far = max(a, b);
-    float enter = max(near.x, max(near.y, near.z)), leave = min(far.x, min(far.y, far.z));
-    float t = max(enter, 0.0), end = min(leave, most);
-    if (t >= end) return m;
-    m.asked = true;
-    float d = wordDistance(w, from + way * t);
-    // the front of a letter is the box itself; whoever goes on from there has met it
-    if (!known && enter > 0.0 && d <= 1e-5) m.hit = true;
-    m.leaves = !m.hit && (known ? inside : d < 0.0);
-    float side = m.leaves ? -1.0 : 1.0, before = t, last = max(side * d, 0.0);
-    // Whoever starts on the skin has to pass it before it counts. A hit is a change of the sign, so none is seen where
-    // nothing was passed. A ray that skims along a face has a long way in small steps, so they grow.
-    for (uint i = 0; !m.hit && t < end; i++)
-    {
-        if (i == LETTER_STEPS) { m.ran_out = true; break; }
-        before = t;
-        last = max(side * d, 0.0);
-        float fine = max(3e-5, 0.1 * pixel * (travelled + t)) * max(1.0, 0.01 * float(i * i));
-        t = min(t + max(0.9 * last, fine), end);
-        d = wordDistance(w, from + way * t);
-        if (side * d >= 0.0) continue;
-        for (uint k = 0; k < 12; k++)
-        {
-            float middle = 0.5 * (before + t), there = wordDistance(w, from + way * middle);
-            if (side * there < 0.0) { t = middle; d = there; } else { before = middle; last = side * there; }
-        }
-        t = before + (t - before) * last / max(last - side * d, 1e-12);
-        m.hit = true;
-    }
-    // the way out of a letter may be the box itself
-    if (m.leaves && !m.hit && !m.ran_out && end == leave) { m.hit = true; t = leave; }
-    m.t = t;
-    if (m.hit) m.normal = wordNormal(w, from + way * t);
-    return m;
 }

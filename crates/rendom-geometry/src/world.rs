@@ -1,5 +1,6 @@
 //! What there is to be met, as plain data.
 
+use crate::forms::FormKind;
 use bytemuck::{Pod, Zeroable};
 use rendom_core::math::{Turn, Vec3};
 use rendom_core::{ObjectId, PieceRest, Shape};
@@ -19,6 +20,8 @@ pub struct World<'a> {
     pub planes: Vec<Plane>,
     /// The distance field of the film.
     pub field: Option<Field>,
+    /// The kinds of named shapes that [`Form::kind`] counts. The passes are compiled for these.
+    pub forms: Vec<FormKind>,
     /// The records of all pieces, joined in this order, and behind them those of all bodies of the models in theirs, if
     /// they lie on the card already.
     pub joined: Option<Buffer>,
@@ -113,6 +116,17 @@ pub struct Shapes<'a> {
     pub list: &'a [Shape],
     /// Each piece of the object is these words, which fill its box. Then `of` and `list` are empty.
     pub letters: Option<Letters<'a>>,
+    /// Each piece of the object has this named shape. Then `of`, `list` and `letters` are empty.
+    pub form: Option<Form<'a>>,
+}
+
+/// A named shape with its values. It fills the box of the piece; what sticks out is cut off.
+#[derive(Debug, Clone, Copy)]
+pub struct Form<'a> {
+    /// Its number in [`World::forms`].
+    pub kind: usize,
+    /// One for each value of the shape, from `rendom_kit::Shape::values_of`.
+    pub values: &'a [f32],
 }
 
 /// Words as a solid body. In the box of the piece they are read along x, stand along z and are as deep as it is along y;

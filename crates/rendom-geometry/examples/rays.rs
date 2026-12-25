@@ -260,7 +260,7 @@ fn first(a: &Args, cut: Option<Stone>) -> Any<Stage> {
                 ));
                 paints.push(paint(object.id(), [0.07, 0.07, 0.08], 0.0, 0.25));
             }
-            Build::Field => {
+            Build::Field { .. } => {
                 for i in 0..3 {
                     let half = 0.5 * object.size[i] + 0.01;
                     field_box[0][i] = field_box[0][i].min(object.at[i] - half);

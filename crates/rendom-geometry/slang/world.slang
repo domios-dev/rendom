@@ -9,9 +9,19 @@
 #ifndef LETTERS
 #define LETTERS 0
 #endif
+// FORMS 1: some of them are named shapes, see forms.slang. Only together with SHAPES, too.
+#ifndef FORMS
+#define FORMS 0
+#endif
 #include "carve.slang"
+#if LETTERS || FORMS
+#include "body.slang"
+#endif
 #if LETTERS
 #include "letters.slang"
+#endif
+#if FORMS
+#include "forms.slang"
 #endif
 import hit;
 import piece;
@@ -600,16 +610,25 @@ void nearestShapes(uint kind, Ray ray, bool any, inout Found best, inout Carving
         {
             uint row = q.CandidateInstanceID();
             bool known = row == comes_from;
-#if LETTERS
-            // words are not convex: whoever has left them may meet them again
-            if (isLetters(shape_of[row]))
+#if LETTERS || FORMS
+            // these are not convex: whoever has left one may meet it again
+            if (shape_of[row] >> 31 != 0)
             {
                 if (!all(asked != row)) continue;
                 asked = uint4(row, asked.xyz);
                 Shaped s = {};
                 s.own = ownRay(ray, row, at_rest);
                 s.near = roundingAt(ray.from, ray.travelled);
-                Written m = meetWord(wordOf(shape_of[row], s.own.block.size), s.own.from, s.own.way, end, ray.travelled, params.pixel, known, comes_inside);
+                float3 size = s.own.block.size;
+                Walked m = {};
+#if LETTERS
+                if (isLetters(shape_of[row]))
+                    m = walkTo(wordOf(shape_of[row], size), s.own.from, s.own.way, end, ray.travelled, params.pixel, known, comes_inside);
+#endif
+#if FORMS
+                if (isForm(shape_of[row]))
+                    m = walkTo(formOf(shape_of[row], size, rest[row].seed), s.own.from, s.own.way, end, ray.travelled, params.pixel, known, comes_inside);
+#endif
                 carving.any = carving.any || m.asked;
                 carving.ran_out = carving.ran_out || m.ran_out;
                 if (m.hit) take(best, s, row, at_rest, m.t, m.normal, m.leaves);
