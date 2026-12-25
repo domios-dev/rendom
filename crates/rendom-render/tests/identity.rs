@@ -852,5 +852,16 @@ fn a_mesh_counts_by_what_its_file_holds() {
         };
         assert_eq!(after("file", json!("meshes/other.glb")), 0, "{place}");
         assert_eq!(after("digest", json!(Digest::of(b"other"))), before.len(), "{place}");
+        // 6 frames a second, so one lasts 8,000 ticks: another moment changes the frames in which it begins, or in
+        // which another form stands there
+        let film = |ticks: Value| {
+            let mut scene = own.scene.clone();
+            scene.pointer_mut(&place).unwrap()["ticks"] = ticks;
+            plain(&scene, &own.time)
+        };
+        let old = film(json!([0, 40_000, 80_000]));
+        let other = outdated(&old, &film(json!([0, 56_000, 80_000])));
+        assert!((5..7).all(|frame| other.contains(&frame)), "{place}: {other:?}");
+        assert!(other.iter().all(|frame| (4..=7).contains(frame)), "{place}: {other:?}");
     }
 }

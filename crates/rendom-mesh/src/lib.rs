@@ -15,7 +15,7 @@ pub use file::{Bytes, neighbours};
 pub use picture::Picture;
 
 use rendom_core::math::Vec3;
-use rendom_core::{Digest, Error, Failure, Name};
+use rendom_core::{Digest, Error, Failure, Name, Tick};
 use std::path::Path;
 
 /// A mesh with all its parts.
@@ -30,6 +30,8 @@ pub struct Mesh {
     pub pictures: Vec<Picture>,
     /// The lowest and the highest place of all triangles.
     pub bounds: [Vec3; 2],
+    /// A form that changes with time: one mesh of the file for each moment, in the order of time. Empty: one for ever.
+    pub moments: Vec<Moment>,
     /// What is in the file and not in the picture, each in one line for people.
     pub ignored: Vec<String>,
 }
@@ -44,6 +46,18 @@ pub struct Corner {
     pub uv: [f32; 2],
     /// Multiplies the colour of the material: linear light, and how much is there. White without any.
     pub colour: [f32; 4],
+}
+
+/// The triangles that stand there from a tick on, until the next moment; before the first one they stand there, too.
+///
+/// The file says so with one node and mesh for each moment, and in `asset.extras`
+/// `{"rendom": {"ticks": [0, 2000], "box": [[x, y, z], [x, y, z]]}}`: ticks from the start of the film, and the box
+/// around all moments in our axes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Moment {
+    pub tick: Tick,
+    pub first: u32,
+    pub count: u32,
 }
 
 impl Default for Corner {
@@ -129,6 +143,11 @@ impl Mesh {
     pub fn of(bytes: &Bytes) -> Result<Self, Error> {
         let all = file::parse(bytes)?;
         walk::mesh(bytes, &all)
+    }
+
+    /// The first ticks of its moments; empty when its form never changes.
+    pub fn ticks(&self) -> Vec<Tick> {
+        self.moments.iter().map(|moment| moment.tick).collect()
     }
 
     /// Width, depth and height, in the unit of the file.

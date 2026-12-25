@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// A change in one of these may change a pixel, so every frame drawn before counts as out of date.
-pub const DRAWING: [&str; 19] = [
+pub const DRAWING: [&str; 20] = [
     "rendom-cache",
     "rendom-core",
     "rendom-dust",
@@ -18,6 +18,7 @@ pub const DRAWING: [&str; 19] = [
     "rendom-layout",
     "rendom-letters",
     "rendom-look",
+    "rendom-mesh",
     "rendom-motion",
     "rendom-output",
     "rendom-parts",

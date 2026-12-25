@@ -3,6 +3,7 @@
 use crate::refused;
 use gltf::Gltf;
 use rendom_core::Error;
+use rendom_core::math::Vec3;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Component, Path};
@@ -22,6 +23,9 @@ pub(crate) struct Whole {
     pub gltf: Gltf,
     /// One for each buffer.
     pub buffers: Vec<Vec<u8>>,
+    /// See [`crate::Moment`].
+    pub ticks: Vec<i64>,
+    pub around: Option<[Vec3; 2]>,
 }
 
 impl Bytes {
@@ -200,6 +204,19 @@ pub(crate) fn parse(bytes: &Bytes) -> Result<Whole, Error> {
     if let Some(other) = needed.iter().find(|one| !READ.contains(&one.as_str())) {
         return Err(refused("mesh.file", format!("\"{name}\" needs {other}, which nobody here reads"), "export it without that extension"));
     }
+    let ours = &json["asset"]["extras"]["rendom"];
+    let read = |what: &str| broken(name, format_args!("asset.extras.rendom.{what} is not in the agreed form"));
+    let ticks: Vec<i64> = match &ours["ticks"] {
+        Value::Null => Vec::new(),
+        ticks => serde_json::from_value(ticks.clone()).map_err(|_| read("ticks"))?,
+    };
+    let around: Option<[Vec3; 2]> = match &ours["box"] {
+        Value::Null => None,
+        around => Some(serde_json::from_value(around.clone()).map_err(|_| read("box"))?),
+    };
+    if !ticks.is_sorted_by(|a, b| a < b) {
+        return Err(read("ticks"));
+    }
     // the library looks at the places before it has asked whether they are there
     let accessors = json["accessors"].as_array().map_or(0, Vec::len) as u64;
     let primitives = json["meshes"].as_array().into_iter().flatten().filter_map(|mesh| mesh["primitives"].as_array());
@@ -256,5 +273,5 @@ pub(crate) fn parse(bytes: &Bytes) -> Result<Whole, Error> {
             return Err(broken(name, format_args!("the numbers of accessor {} reach beyond their data", accessor.index())));
         }
     }
-    Ok(Whole { gltf, buffers })
+    Ok(Whole { gltf, buffers, ticks, around })
 }

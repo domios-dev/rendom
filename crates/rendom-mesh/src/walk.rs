@@ -2,10 +2,10 @@
 
 use crate::file::{Bytes, Whole, broken};
 use crate::picture::picture;
-use crate::{Beyond, Corner, Material, Mesh, Paint, Part, refused};
+use crate::{Beyond, Corner, Material, Mesh, Moment, Paint, Part, refused};
 use gltf::accessor::{DataType as Kind, Dimensions as Many};
 use gltf::mesh::Mode;
-use rendom_core::Error;
+use rendom_core::{Error, Tick};
 use rendom_core::math::{Vec3, cross, dot, sub};
 use std::collections::BTreeMap;
 
@@ -49,8 +49,10 @@ struct Walk<'a> {
     /// The matrix of each node, once it is known.
     world: BTreeMap<usize, Matrix>,
     corners: Vec<Corner>,
-    /// By part: node and material, then the triangles.
-    parts: Vec<(String, u32, Vec<[u32; 3]>)>,
+    /// By part: node and material, then the triangles, and the moment they belong to.
+    parts: Vec<(String, u32, Vec<[u32; 3]>, usize)>,
+    /// Nodes with a mesh so far. Of a form that changes each is a moment.
+    forms: usize,
     materials: Vec<Material>,
     /// Number of the file, `None` its nameless default, to ours.
     known: BTreeMap<Option<usize>, u32>,
@@ -68,6 +70,7 @@ pub(crate) fn mesh(bytes: &Bytes, whole: &Whole) -> Result<Mesh, Error> {
         world: BTreeMap::new(),
         corners: Vec::new(),
         parts: Vec::new(),
+        forms: 0,
         materials: Vec::new(),
         known: BTreeMap::new(),
         pictures: Vec::new(),
@@ -116,6 +119,7 @@ impl Walk<'_> {
         for primitive in mesh.primitives() {
             self.primitive(&name, &world, bones.as_deref(), &primitive)?;
         }
+        self.forms += 1;
         Ok(())
     }
 
@@ -257,9 +261,10 @@ impl Walk<'_> {
         self.flat += (before - triangles.len()) as u32;
         self.fill_normals(&mut triangles);
 
-        match self.parts.iter_mut().find(|(own, m, _)| own == node && *m == material) {
-            Some((.., all)) => all.extend(triangles),
-            None => self.parts.push((node.to_owned(), material, triangles)),
+        let moment = if self.whole.ticks.is_empty() { 0 } else { self.forms };
+        match self.parts.iter_mut().find(|(own, m, _, at)| own == node && *m == material && *at == moment) {
+            Some((_, _, all, _)) => all.extend(triangles),
+            None => self.parts.push((node.to_owned(), material, triangles, moment)),
         }
         Ok(())
     }
@@ -365,7 +370,19 @@ impl Walk<'_> {
     fn finish(self, document: &gltf::Document) -> Result<Mesh, Error> {
         let name = &self.bytes.name;
         let (mut triangles, mut parts) = (Vec::new(), Vec::new());
-        for (node, material, own) in self.parts.into_iter().filter(|(.., own)| !own.is_empty()) {
+        let mut moments: Vec<Moment> = Vec::new();
+        let ticks = &self.whole.ticks;
+        if !ticks.is_empty() && ticks.len() != self.forms {
+            return Err(broken(name, format_args!("{} ticks for {} meshes; each tick has one", ticks.len(), self.forms)));
+        }
+        for (node, material, own, moment) in self.parts.into_iter().filter(|(_, _, own, _)| !own.is_empty()) {
+            if let Some(tick) = ticks.get(moment) {
+                let (tick, count) = (Tick(*tick), own.len() as u32);
+                match moments.last_mut().filter(|last| last.tick == tick) {
+                    Some(last) => last.count += count,
+                    None => moments.push(Moment { tick, first: triangles.len() as u32, count }),
+                }
+            }
             parts.push(Part { node, material, first: triangles.len() as u32, count: own.len() as u32 });
             triangles.extend(own);
         }
@@ -384,7 +401,13 @@ impl Walk<'_> {
             *n = *new;
         }
         let of = |i: usize, pick: fn(f32, f32) -> f32| corners.iter().map(|c| c.place[i]).reduce(pick).unwrap_or_default();
-        let bounds = [std::array::from_fn(|i| of(i, f32::min)), std::array::from_fn(|i| of(i, f32::max))];
+        let mut bounds: [Vec3; 2] = [std::array::from_fn(|i| of(i, f32::min)), std::array::from_fn(|i| of(i, f32::max))];
+        if moments.len() != ticks.len() {
+            return Err(broken(name, "one of its moments has no triangles"));
+        }
+        if let Some([low, high]) = self.whole.around {
+            bounds = [std::array::from_fn(|i| bounds[0][i].min(low[i])), std::array::from_fn(|i| bounds[1][i].max(high[i]))];
+        }
         let images: Vec<gltf::image::Image> = document.images().collect();
         let pictures = self.pictures.iter().map(|n| picture(self.bytes, self.whole, &images[*n]));
         let pictures = pictures.collect::<Result<_, _>>()?;
@@ -396,7 +419,7 @@ impl Walk<'_> {
         if self.flat > 0 {
             ignored.push(format!("{} triangles without area", self.flat));
         }
-        Ok(Mesh { corners, triangles, parts, materials: self.materials, pictures, bounds, ignored })
+        Ok(Mesh { corners, triangles, parts, materials: self.materials, pictures, bounds, moments, ignored })
     }
 }
 

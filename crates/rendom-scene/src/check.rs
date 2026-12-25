@@ -551,6 +551,19 @@ pub(crate) fn check_located(
                 ));
             }
         }
+        if let Build::Mesh { ticks, .. } = &object.build
+            && (ticks.len() == 1 || !ticks.is_sorted_by(|a, b| a < b))
+        {
+            errors.push(locate(
+                refused(
+                    "mesh.ticks",
+                    format!("the ticks of the mesh of \"{}\" do not grow, or there is only one", object.name),
+                    "write those of the file, as rendom scene mesh show prints them; a form that never changes has none",
+                ),
+                &format!("{obj_path}/build/ticks"),
+                obj_path,
+            ));
+        }
         if let Build::Mesh { file, .. } = &object.build {
             let kind = file.rsplit('.').next().unwrap_or_default().to_lowercase();
             let fault = path_fault(file).map(str::to_owned).or_else(|| {

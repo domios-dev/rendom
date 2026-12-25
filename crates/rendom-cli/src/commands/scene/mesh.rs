@@ -57,6 +57,9 @@ fn about(file: &str, bytes: &Bytes, mesh: &Mesh) -> Value {
         "parts": parts.collect::<Vec<_>>(),
         "ignored": mesh.ignored,
     });
+    if !mesh.moments.is_empty() {
+        all["ticks"] = json!(mesh.ticks());
+    }
     if mesh.parts.len() > MOST {
         all["more_parts"] = json!(mesh.parts.len() - MOST);
     }
@@ -133,7 +136,11 @@ pub fn add(words: &Words) -> Answer {
     }
     item.insert("size".into(), json!(size(words, &mesh, asked)?));
     let about = about(&file, &bytes, &mesh);
-    item.insert("build".into(), json!({"kind": "mesh", "file": file, "digest": about["digest"]}));
+    let mut build = json!({"kind": "mesh", "file": file, "digest": about["digest"]});
+    if let Some(ticks) = about.get("ticks") {
+        build["ticks"] = ticks.clone();
+    }
+    item.insert("build".into(), build);
     let op = SceneOp::Add {
         collection: "objects".into(),
         item: Value::Object(item),

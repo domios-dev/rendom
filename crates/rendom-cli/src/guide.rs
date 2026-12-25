@@ -1821,7 +1821,13 @@ fn list_errors() -> (String, Value, Vec<String>) {
     // Commands that end in the same ways share a line, and codes of one family their first word.
     let mut lines: Vec<(Vec<String>, BTreeSet<&str>)> = Vec::new();
     let of_commands = table::all().into_iter().map(|cmd| (cmd.name(), cmd.errors.iter().map(|error| error.code).collect()));
-    let extra = EXTRA_ERRORS.iter().map(|(code, _, who, _)| ((*who).to_owned(), BTreeSet::from([*code])));
+    let mut extra: Vec<(String, BTreeSet<&str>)> = Vec::new();
+    for (code, _, who, _) in EXTRA_ERRORS {
+        match extra.iter_mut().find(|(name, _)| name == who) {
+            Some((_, codes)) => _ = codes.insert(code),
+            None => extra.push(((*who).to_owned(), BTreeSet::from([*code]))),
+        }
+    }
     for (name, codes) in of_commands.chain(extra) {
         match lines.iter_mut().find(|(_, known)| *known == codes) {
             Some((names, _)) if !names.contains(&name) => names.push(name),

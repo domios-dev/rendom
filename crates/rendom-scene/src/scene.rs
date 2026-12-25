@@ -290,6 +290,10 @@ pub enum Build {
         file: String,
         /// SHA-256 of the file and its neighbours, from `rendom scene mesh show`. Another file under this name is refused.
         digest: Digest,
+        /// When its form changes, if the file holds one for each of several moments: the first tick of each, from the
+        /// start of the film. As the file says it; `rendom scene mesh add` writes them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ticks: Vec<Tick>,
         /// As for [`Build::Solid`].
         #[serde(default, skip_serializing_if = "no_columns")]
         extra: Table,
@@ -858,6 +862,23 @@ impl Scene {
             std::fs::read(folder.join(rel)).map_err(|error| error.to_string())
         };
         load_scene(&file_label, &text, Some(&mut read), Some(folder))
+    }
+
+    /// The ticks at which the triangles of an object, or of a model it copies, become others, in the order of time.
+    pub fn changes(&self, object: &Object) -> Vec<Tick> {
+        let own = |object: &Object| match &object.build {
+            // from the beginning on the first form stands there
+            Build::Mesh { ticks, .. } => ticks.iter().skip(1).copied().collect(),
+            _ => Vec::new(),
+        };
+        let Build::Copies { of, .. } = &object.build else {
+            return own(object);
+        };
+        let models = of.iter().filter_map(|name| self.models.get(name));
+        let mut all: Vec<Tick> = models.flatten().flat_map(own).collect();
+        all.sort();
+        all.dedup();
+        all
     }
 
     /// The objects in the order of their names. Whatever is drawn is joined in this order, so the order in the text of a

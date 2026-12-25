@@ -52,6 +52,8 @@ fn mistakes_with_meshes_have_names_and_next_steps() {
     let cases: Vec<(&str, &str, Value)> = vec![
         ("mesh.file", "/objects/0/build/file", json!("../oak.glb")),
         ("mesh.file", "/objects/0/build/file", json!("meshes/oak.obj")),
+        ("mesh.ticks", "/objects/0/build/ticks", json!([0])),
+        ("mesh.ticks", "/models/oak/0/build/ticks", json!([0, 2000, 2000])),
         ("mesh.glass", "/objects/0/look", json!("glass")),
         ("model.pane", "/models/oak/0/look", json!("glass")),
         ("model.mesh", "/models/oak", json!([thing("oak_body"), {"name": "stump", "class": "tree", "size": [1, 1, 1], "at": [0, 0, 0], "look": "bark"}])),

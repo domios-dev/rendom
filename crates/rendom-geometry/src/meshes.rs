@@ -2,6 +2,7 @@
 
 use crate::world::{World, refused};
 use bytemuck::{Pod, Zeroable};
+use rendom_core::Tick;
 use rendom_core::math::Vec3;
 use rendom_gpu::{Accel, Buffer, Device, Mesh as Triangles, Result};
 use rendom_mesh::Mesh;
@@ -23,8 +24,12 @@ struct MeshRest {
 
 pub(crate) struct Meshes {
     pub buffers: [Buffer; 6],
-    /// One ray structure for each.
+    /// One ray structure for each, and one for each moment of a mesh that changes.
     pub shapes: Vec<Accel>,
+    /// What `meshes` holds at the end of the film.
+    last: Vec<MeshRest>,
+    /// The meshes that change: their number, and from which tick on they are which of these.
+    changing: Vec<(usize, Vec<(Tick, MeshRest)>)>,
     /// The number of each mesh of the world: the address where it lies, counted from 0.
     known: Vec<*const Mesh>,
 }
@@ -47,6 +52,14 @@ const NO_COLOURS: u32 = u32::MAX;
 fn pack([red, green, blue, _]: [f32; 4]) -> u32 {
     let ten = |x: f32| (x.clamp(0.0, 1.0).sqrt() * 1023.0).round() as u32;
     ten(red) | ten(green) << 10 | ten(blue) << 20
+}
+
+/// The first triangle and the number of triangles of each moment, or those of the one form.
+fn forms(mesh: &Mesh) -> Vec<(u32, u32)> {
+    match mesh.moments.is_empty() {
+        true => vec![(0, mesh.triangles.len() as u32)],
+        false => mesh.moments.iter().map(|moment| (moment.first, moment.count)).collect(),
+    }
 }
 
 /// The box of a mesh; one without any thickness gets a little, for nothing can be measured by zero.
@@ -95,36 +108,52 @@ impl Meshes {
         }
         let mut meshes = Vec::new();
         for (n, mesh) in known.iter().enumerate() {
-            let shape = Triangles {
-                corners: gpu.upload("corners of a mesh", &unit(mesh))?,
-                corner_count: mesh.corners.len() as u32,
-                indices: gpu.upload("triangles of a mesh", &mesh.triangles)?,
-                triangles: mesh.triangles.len() as u32,
-                asked: 0,
-            };
-            meshes.push((format!("mesh {n}"), shape));
+            let corners = unit(mesh);
+            for (first, count) in forms(mesh) {
+                // each moment has its own corners, one behind the other
+                let own = &mesh.triangles[first as usize..(first + count) as usize];
+                let low = own.iter().flatten().copied().min().unwrap_or(0);
+                let high = own.iter().flatten().copied().max().unwrap_or(0);
+                let own: Vec<[u32; 3]> = own.iter().map(|t| t.map(|n| n - low)).collect();
+                let shape = Triangles {
+                    corners: gpu.upload("corners of a mesh", &corners[low as usize..=high as usize])?,
+                    corner_count: high - low + 1,
+                    indices: gpu.upload("triangles of a mesh", &own)?,
+                    triangles: count,
+                    asked: 0,
+                };
+                meshes.push((format!("mesh {n}"), shape));
+            }
         }
         let shapes = gpu.packed_meshes(meshes)?;
         let (mut first_triangle, mut first_corner) = (0, 0);
         let mut colours: Vec<u32> = Vec::new();
-        let rest = known.iter().zip(&shapes).map(|(mesh, shape)| {
+        let (mut last, mut changing) = (Vec::new(), Vec::new());
+        let mut built = shapes.iter();
+        for (number, mesh) in known.iter().enumerate() {
             let coloured = mesh.corners.iter().any(|corner| corner.colour[..3] != [1.0; 3]);
             let first_colour = if coloured { colours.len() as u32 } else { NO_COLOURS };
             if coloured {
                 colours.extend(mesh.corners.iter().map(|corner| pack(corner.colour)));
             }
-            let rest = MeshRest {
-                shape: shape.address(),
-                first_triangle,
-                first_corner,
-                size: size(mesh),
-                first_colour,
-            };
+            let forms: Vec<MeshRest> = forms(mesh)
+                .into_iter()
+                .zip(built.by_ref())
+                .map(|((first, _), shape)| MeshRest {
+                    shape: shape.address(),
+                    first_triangle: first_triangle + first,
+                    first_corner,
+                    size: size(mesh),
+                    first_colour,
+                })
+                .collect();
+            last.push(*forms.last().expect("each mesh has a form"));
+            if forms.len() > 1 {
+                changing.push((number, mesh.ticks().into_iter().zip(forms).collect()));
+            }
             first_triangle += mesh.triangles.len() as u32;
             first_corner += mesh.corners.len() as u32;
-            rest
-        });
-        let rest: Vec<MeshRest> = rest.collect();
+        }
         // a buffer cannot be empty
         colours.resize(colours.len().max(1), 0);
         let corners: Vec<Vec3> = known.iter().flat_map(|mesh| unit(mesh)).collect();
@@ -133,21 +162,37 @@ impl Meshes {
         Ok(Some(Self {
             buffers: [
                 gpu.upload("mesh of each piece", &of)?,
-                gpu.upload("meshes", &rest)?,
+                gpu.upload("meshes", &last)?,
                 gpu.upload("triangles of all meshes", &triangles)?,
                 gpu.upload("corners of all meshes", &corners)?,
                 gpu.upload("normals of all meshes", &normals)?,
                 gpu.upload("colours of all meshes", &colours)?,
             ],
             shapes,
+            last,
+            changing,
             known: known.into_iter().map(std::ptr::from_ref).collect(),
         }))
     }
 
-    /// The structure of one of them.
+    /// What `meshes` holds at a moment: of each mesh that changes the form it has then. `None`: none of them changes.
+    pub fn at(&self, tick: Tick) -> Option<Vec<u8>> {
+        if self.changing.is_empty() {
+            return None;
+        }
+        let mut all = self.last.clone();
+        for (number, forms) in &self.changing {
+            let before = forms.partition_point(|(from, _)| *from <= tick);
+            all[*number] = forms[before.saturating_sub(1)].1;
+        }
+        Some(bytemuck::cast_slice(&all).to_vec())
+    }
+
+    /// The structure of one of them, for a model; the instances ask `meshes` for that of the moment.
     pub fn shape(&self, mesh: &Mesh) -> Accel {
-        let place = self.known.iter().position(|old| std::ptr::eq(*old, mesh));
-        self.shapes[place.expect("it is a mesh of this world")].clone()
+        let place = self.known.iter().position(|old| std::ptr::eq(*old, mesh)).expect("it is a mesh of this world");
+        let shape = self.shapes.iter().find(|shape| shape.address() == self.last[place].shape);
+        shape.expect("each form has a structure").clone()
     }
 
     /// Memory on the card.

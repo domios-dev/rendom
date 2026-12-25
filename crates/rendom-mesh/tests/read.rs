@@ -392,3 +392,23 @@ fn names_fit_into_a_scene() {
         assert_eq!(in_scene(file), scene);
     }
 }
+
+/// One mesh for each moment, never joined, also when they have one name; the box is that of all of them.
+#[test]
+fn a_form_that_changes_has_a_mesh_for_each_moment() {
+    let film = |ticks: Value, count: usize| {
+        let mut data = Data::default();
+        let primitive = body(&mut data);
+        let nodes: Vec<Value> = (0..count).map(|n| json!({ "name": "man", "mesh": 0, "translation": [n, 0, 0] })).collect();
+        let mut text = data.text(json!({ "nodes": nodes, "meshes": [{ "primitives": [primitive, primitive] }] }));
+        text["asset"]["extras"] = json!({ "rendom": { "ticks": ticks, "box": [[-1, -3, 0], [2, 1, 2]], "error": 0.1 } });
+        glb(text, data.bytes)
+    };
+    let mesh = Mesh::of(&film(json!([0, 2000, 4000]), 3)).unwrap();
+    let moments: Vec<_> = mesh.moments.iter().map(|m| (m.tick.0, m.first, m.count)).collect();
+    assert_eq!(moments, [(0, 0, 8), (2000, 8, 8), (4000, 16, 8)]);
+    assert_eq!(mesh.bounds, [[-1.0, -3.0, 0.0], [3.0, 1.0, 2.0]], "never smaller than what is there");
+    for (ticks, count) in [(json!([0, 2000]), 3), (json!([0, 0, 1]), 3), (json!("soon"), 1)] {
+        assert_eq!(code(&film(ticks, count)), "mesh.file");
+    }
+}

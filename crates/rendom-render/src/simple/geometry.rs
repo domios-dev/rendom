@@ -70,10 +70,20 @@ fn read_layer(shaders: &Shaders, object: &Object, layer: &LayerFile) -> Result<D
 fn read_meshes(shaders: &Shaders, scene: &Scene) -> Result<BTreeMap<Digest, Mesh>, Error> {
     let mut all = BTreeMap::new();
     for object in scene.objects.iter().chain(scene.model_objects()) {
-        let Build::Mesh { file, digest, .. } = &object.build else {
+        let Build::Mesh { file, digest, ticks, .. } = &object.build else {
             continue;
         };
-        if all.contains_key(digest) {
+        let right = |mesh: &Mesh| match mesh.ticks() == *ticks {
+            true => Ok(()),
+            false => Err(Error::new(
+                Failure::Refused,
+                "mesh.ticks",
+                format!("\"{file}\" changes its form at other ticks than \"{}\" says", object.name),
+                "add it anew with rendom scene mesh add, or write the ticks that rendom scene mesh show prints",
+            )),
+        };
+        if let Some(mesh) = all.get(digest) {
+            right(mesh)?;
             continue;
         }
         let mut bytes = Bytes::read(&shaders.film_path(file))?;
@@ -87,7 +97,9 @@ fn read_meshes(shaders: &Shaders, scene: &Scene) -> Result<BTreeMap<Digest, Mesh
                 format!("if the new file is right, take it: rendom scene set {}.build.digest {found}", object.name),
             ));
         }
-        all.insert(*digest, Mesh::of(&bytes)?);
+        let mesh = Mesh::of(&bytes)?;
+        right(&mesh)?;
+        all.insert(*digest, mesh);
     }
     Ok(all)
 }
@@ -407,7 +419,8 @@ impl parts::Geometry for Geometry {
         let groups = self.groups.iter();
         let landed = groups.map(|group| {
             let motion = Motion::new(&group.table, &group.graph, &film.time.strikes)?;
-            Ok(motion.landed(open, close))
+            // what lies in the structure of the landed is built once, so it keeps its form from then on
+            Ok(if group.changes_after(open) { 0 } else { motion.landed(open, close) })
         });
         let landed = landed.collect::<Result<Vec<_>, Error>>()?;
         self.now = Some(self.own.frame(passes, &landed).map_err(of_card)?);

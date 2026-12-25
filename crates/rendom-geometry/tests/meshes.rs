@@ -49,6 +49,7 @@ fn skin(across: u32, down: u32, at: impl Fn(f32, f32) -> Vec3) -> Mesh {
         materials: Vec::new(),
         pictures: Vec::new(),
         bounds: [[f32::MAX; 3], [f32::MIN; 3]],
+        moments: Vec::new(),
         ignored: Vec::new(),
     };
     for (row, column) in (0..=down).flat_map(|row| (0..=across).map(move |column| (row, column))) {
@@ -118,6 +119,10 @@ fn of_mesh<'a>(rest: &'a [PieceRest], mesh: &'a Mesh) -> Pieces<'a> {
 }
 
 fn ask(world: World, landed: &[usize], now: &[PieceNow], rays: &[Ray]) -> (Vec<Hit>, Vec<u32>) {
+    ask_at(Tick(0), world, landed, now, rays)
+}
+
+fn ask_at(tick: Tick, world: World, landed: &[usize], now: &[PieceNow], rays: &[Ray]) -> (Vec<Hit>, Vec<u32>) {
     let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
     let mut kernels = Kernels::new(&GPU, Compiler::new());
     let mut geometry = Geometry::new(&GPU, &mut kernels, &world).unwrap();
@@ -126,7 +131,7 @@ fn ask(world: World, landed: &[usize], now: &[PieceNow], rays: &[Ray]) -> (Vec<H
     let mut frame = geometry.frame(&mut g, landed).unwrap();
     let places = g.temp_buffer("places", PIECE_BYTES * now.len() as u64);
     g.upload(places, now);
-    let moment = Moment { tick: Tick(0), frame: 0, field: [[0.0; 3]; 2], pixel: 1e-3, values: None, lean: None };
+    let moment = Moment { tick, frame: 0, field: [[0.0; 3]; 2], pixel: 1e-3, values: None, lean: None };
     frame.sample(&mut g, Some(places), moment).unwrap();
     let count = rays.len() as u32;
     let list = g.temp_buffer("rays", RAY_BYTES * u64::from(count));
@@ -452,5 +457,56 @@ fn no_facet_shades_itself() {
         let dark = free.iter().filter(|free| **free == 0).count();
         println!("{dark} of {} in their own shadow", next.len());
         assert!(next.len() > 1000 && dark * 500 < next.len(), "{dark} of {}", next.len());
+    }
+}
+
+/// A form for each moment: at every tick rays meet the one that stands there then, alone and as a copy, and once
+/// it changes no more it may land.
+#[test]
+fn a_changing_mesh_has_the_form_of_the_moment() {
+    let forms = [ball(48, 32, 0.25), plain_leaf(), ball(16, 10, 0.0)];
+    let mut film = forms[0].clone();
+    film.moments.push(rendom_mesh::Moment { tick: Tick(100), first: 0, count: film.triangles.len() as u32 });
+    for (form, tick) in forms[1..].iter().zip([Tick(2000), Tick(4000)]) {
+        let (corners, first) = (film.corners.len() as u32, film.triangles.len() as u32);
+        film.corners.extend(&form.corners);
+        film.triangles.extend(form.triangles.iter().map(|t| t.map(|n| n + corners)));
+        film.moments.push(rendom_mesh::Moment { tick, first, count: form.triangles.len() as u32 });
+        for i in 0..3 {
+            film.bounds[0][i] = film.bounds[0][i].min(form.bounds[0][i]);
+            film.bounds[1][i] = film.bounds[1][i].max(form.bounds[1][i]);
+        }
+    }
+    let row = |object: u32, x: f32, size: Vec3| {
+        let table = Table::default()
+            .with("id", Column::U32(vec![1]))
+            .with("rest_place", Column::Vec3(vec![[x, 0.0, 0.0]]))
+            .with("full_size", Column::Vec3(vec![size]));
+        table.pieces(ObjectId(object)).unwrap()
+    };
+    let own = [2.0, 2.4, 3.0];
+    let (alone, body, copy) = (row(1, -1.6, own), row(2, 0.0, own), row(3, 1.6, own));
+    fn world<'a>(mesh: &'a Mesh, alone: &'a [PieceRest], body: &'a [PieceRest], copy: &'a [PieceRest]) -> World<'a> {
+        let copies = Copies { of: &[0], variant: &[], scale: &[], lean: &[] };
+        World {
+            models: vec![Model { pieces: vec![of_mesh(body, mesh)] }],
+            pieces: vec![of_mesh(alone, mesh), Pieces { copies: Some(copies), ..pieces(copy, None) }],
+            ..World::default()
+        }
+    }
+    let now = [alone[0].resting(0), copy[0].resting(1)];
+    let rays = rays(9000, 5_000);
+    for (tick, form, landed) in [(0, 0, 0), (100, 0, 0), (1999, 0, 0), (2000, 1, 0), (3999, 1, 0), (4000, 2, 0), (9000, 2, 1)] {
+        // the same form by itself, in the same box
+        let mut single = forms[form].clone();
+        single.bounds = film.bounds;
+        let there = ask_at(Tick(tick), world(&film, &alone, &body, &copy), &[landed; 2], &now, &rays);
+        let wanted = ask(world(&single, &alone, &body, &copy), &[landed; 2], &now, &rays);
+        let hits = wanted.0.iter().filter(|hit| hit.distance >= 0.0).count();
+        assert!(hits > 200, "{hits}");
+        for (a, b) in there.0.iter().zip(&wanted.0) {
+            assert!(a.piece == b.piece && (a.distance - b.distance).abs() < 1e-4, "tick {tick}: {a:?} {b:?}");
+        }
+        assert!(there.1 == wanted.1);
     }
 }

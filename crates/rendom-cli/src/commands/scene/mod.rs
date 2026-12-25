@@ -197,7 +197,7 @@ const MISSING_LETTER: ErrorDoc = ErrorDoc {
 const MESH_FILE: ErrorDoc = ErrorDoc {
     code: "mesh.file",
     failure: Failure::Refused,
-    when: "The file is missing, damaged, no glTF, or needs an extension that nobody here reads.",
+    when: "The file is missing, damaged, no glTF, or needs an extension that nobody here reads (mesh.numbers: a place in it is no number).",
 };
 
 const MESH_PACKED: ErrorDoc = ErrorDoc {
@@ -210,12 +210,6 @@ const MESH_PICTURE: ErrorDoc = ErrorDoc {
     code: "mesh.picture",
     failure: Failure::Refused,
     when: "A picture of it is missing or cannot be read.",
-};
-
-const MESH_NUMBERS: ErrorDoc = ErrorDoc {
-    code: "mesh.numbers",
-    failure: Failure::Refused,
-    when: "It holds places that are no numbers, or triangles without corners.",
 };
 
 const NO_FONT: ErrorDoc = ErrorDoc {
@@ -564,7 +558,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["scene", "add"],
         topic: "changing",
-        summary: "Add an object, a group or a shot; the keys say which it is.",
+        summary: "Add an object, a group or a shot; the keys say which.",
         usage: "rendom scene add (NAME KEY=VALUE... | JSON...) --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
         args: &[
             Arg {
@@ -827,7 +821,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["scene", "rename"],
         topic: "changing",
-        summary: "Another name, wherever it is said; the stones stay the same.",
+        summary: "Another name, wherever it is said; stones stay.",
         usage: "rendom scene rename OLD NEW [--confirm] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
         args: &[
             Arg {
@@ -1245,7 +1239,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["scene", "lock"],
         topic: "together",
-        summary: "Nobody changes this until it is unlocked, you included.",
+        summary: "Nobody changes this until unlocked, you included.",
         usage: "rendom scene lock NAME[.KEY] --why TEXT --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE]",
         args: &[
             Arg {
@@ -1588,16 +1582,11 @@ pub const COMMANDS: &[Command] = &[
             MESH_FILE,
             MESH_PACKED,
             MESH_PICTURE,
-            MESH_NUMBERS,
             CONFLICT,
             REV_CONFLICT,
             HELD,
             LOCKED,
             UNKNOWN_NAME,
-            FLOATING,
-            OVERLAP,
-            DUPLICATE,
-            UNKNOWN_KEY,
         ],
         next: "Look at it: rendom frame.",
         needs_gpu: false,
@@ -1621,7 +1610,7 @@ pub const COMMANDS: &[Command] = &[
             needs_gpu: false,
             expect: "data.digest, data.triangles, data.size, data.parts with their names, data.ignored.",
         },
-        errors: &[CLI, MESH_FILE, MESH_PACKED, MESH_PICTURE, MESH_NUMBERS],
+        errors: &[CLI, MESH_FILE],
         next: "Add it: rendom scene mesh add NAME FILE height=METRES on=ground.",
         needs_gpu: false,
         run: Action::Json(|rest| run_path(&["scene", "mesh", "show"], rest, mesh::show)),

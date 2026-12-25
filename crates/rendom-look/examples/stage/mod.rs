@@ -286,6 +286,7 @@ impl<'a> Player<'a> {
                         list: o.shapes.1,
                         letters: None,
                         form: None,
+                        mesh: None,
                     },
                 })
                 .collect(),

@@ -54,6 +54,8 @@ struct Thing<'a> {
     /// Its surface is a shader of the film.
     films: bool,
     uses: Option<Uses<'a>>,
+    /// When its triangles become others.
+    changes: Vec<Tick>,
     points: bool,
 }
 
@@ -215,6 +217,13 @@ impl FrameInputs<'_> {
             things.extend(thing.material.0);
             for pictures in &thing.pictures {
                 things.extend(self.pictures.digest(pictures, &time.strikes, open)?.0);
+            }
+            if !thing.changes.is_empty() {
+                // the form it has, and the ticks of this frame at which it becomes another; the last form may rest
+                let form = thing.changes.partition_point(|change| *change <= open);
+                let within = thing.changes[form..].iter().take_while(|change| **change <= last);
+                let within: Vec<i64> = within.map(|change| change.0 - open.0).collect();
+                things.extend(json(&(form, thing.changes.len() == form, within)));
             }
             if let Some(uses) = &thing.uses {
                 // the first rows that rest lie in a structure of their own
@@ -452,6 +461,7 @@ fn thing<'a>(
             // what the file holds counts, not its name
             file: _,
             digest,
+            ticks: _, // the form of a frame, in `one`
             extra: _,
             operators: _,
         } => {
@@ -545,6 +555,7 @@ fn thing<'a>(
         ("values", &values),
     ];
     Ok(Thing {
+        changes: scene.changes(object),
         hidden: Digest::of_parts(parts),
         whole: Digest::of_parts(parts.into_iter().chain(whole)),
         born: match waits {

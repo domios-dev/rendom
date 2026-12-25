@@ -409,6 +409,7 @@ const CHANGES: &[(&str, bool)] = &[
     ("scene unlock keep", false),
     ("scene undo", true),
     ("scene letters add title text=Oak height=0.5 at=[0,-9,20] hangs=air", false),
+    ("scene mesh add rock stone.glb height=0.5 at=[0,-9,20] hangs=air", false),
     ("scene letters set title text=Elm", false),
     ("scene motion add west arrival land=1.0 flight=0.6 from=[12,0,12]", false),
     ("scene motion set west.fly.flight 0.5", false),
@@ -466,6 +467,9 @@ fn every_change_needs_a_name_has_a_dry_run_and_changes_nothing_when_said_twice()
         }
         if line.starts_with("scene motion set ") || line.starts_with("scene motion rm ") {
             film.ok("scene motion add west arrival land=1.0 flight=0.6 from=[12,0,12] --by anna");
+        }
+        if line.starts_with("scene mesh ") {
+            std::fs::write(film.path("stone.glb"), include_bytes!("../../../tests/fixtures/mesh/stone.glb")).unwrap();
         }
         if line.starts_with("scene letters set ") {
             film.ok("scene letters add title text=Oak height=0.5 at=[0,-9,20] hangs=air --by anna");
@@ -827,8 +831,8 @@ const CASES: &[Case] = &[
     ),
 ];
 
-/// Codes that have a test of their own here.
-const ELSEWHERE: [&str; 1] = ["table.stale"];
+/// Codes that have a test of their own, here or, for files of triangles, in `rendom-mesh`.
+const ELSEWHERE: [&str; 4] = ["table.stale", "mesh.file", "mesh.packed", "mesh.picture"];
 
 #[test]
 fn every_error_of_these_commands_is_met_and_names_a_next_step() {

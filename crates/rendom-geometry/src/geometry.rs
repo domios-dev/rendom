@@ -15,6 +15,7 @@ use rendom_shader::ShaderSource;
 use rendom_shading::Stone;
 use serde::Serialize;
 use std::path::Path;
+use std::sync::Arc;
 
 /// Bytes of a [`Ray`] on the card.
 pub const RAY_BYTES: u64 = size_of::<Ray>() as u64;
@@ -162,7 +163,7 @@ pub struct Geometry {
     /// Models and their copies, if there are any.
     copies: Option<Copies>,
     /// Meshes of triangles, if there are any.
-    meshes: Option<Meshes>,
+    meshes: Option<Arc<Meshes>>,
     /// What an instance may point to: the unit box and every model.
     shapes: Vec<Accel>,
     steps: u32,
@@ -218,6 +219,8 @@ pub struct Now {
     forms: Option<[BufferId; 4]>,
     /// `mesh_of` and the others, as in meshes::NAMES.
     meshes: Option<[BufferId; 6]>,
+    /// The forms of those that change with time.
+    forms_of: Option<Arc<Meshes>>,
     /// `copy_rest` and the other two, and the row of the first body.
     pub(crate) copies: Option<([BufferId; 3], u32)>,
     /// `copy_rest` with the lean of the tables; the first of `copies` is that of the moment.
@@ -398,8 +401,8 @@ impl Geometry {
     pub fn new(gpu: &Device, compile: &mut dyn Compile, world: &World) -> Result<Self> {
         world.check()?;
         let bodies = Bodies::new(gpu, world)?;
-        let meshes = Meshes::new(gpu, world)?;
-        let copies = Copies::new(gpu, world, meshes.as_ref())?;
+        let meshes = Meshes::new(gpu, world)?.map(Arc::new);
+        let copies = Copies::new(gpu, world, meshes.as_deref())?;
         let bits = copies.as_ref().map_or(0, |c| c.bits);
         let words = bodies.as_ref().is_some_and(|bodies| bodies.words.is_some());
         let mut sources = sources(world.field.as_ref(), bodies.is_some(), words, meshes.is_some(), bits)?;
@@ -543,7 +546,7 @@ impl Geometry {
 
     /// Memory of all meshes with their ray structures, in bytes.
     pub fn mesh_bytes(&self) -> u64 {
-        self.meshes.as_ref().map_or(0, Meshes::bytes)
+        self.meshes.as_ref().map_or(0, |m| m.bytes())
     }
 
     /// Different bodies on the card. Equal shapes are stored once.
@@ -563,7 +566,8 @@ impl Geometry {
         accels.into_iter().flatten().map(Accel::bytes).sum()
     }
 
-    /// Begins a frame. `landed` has for each object the number of rows, from the top, that rest
+    /// Begins a frame. A mesh whose form still changes after this frame opens has not landed, however still it stands.
+    /// `landed` has for each object the number of rows, from the top, that rest
     /// while the shutter is open (`rendom_motion::Motion::landed`).
     pub fn frame(&mut self, g: &mut Graph, landed: &[usize]) -> Result<Now> {
         top_ranges(&self.objects, landed)?;
@@ -686,6 +690,7 @@ impl Geometry {
             words,
             forms,
             meshes,
+            forms_of: self.meshes.clone(),
             copies,
             copy_rest: copies.map(|(buffers, _)| buffers[0]),
             planes: g.buffer(&self.planes),
@@ -860,6 +865,11 @@ impl Now {
                 .write("copies_now", now)
                 .threads([count, 1, 1]);
             buffers[0] = now;
+        }
+        if let (Some(now), Some(buffers)) = (self.forms_of.as_ref().and_then(|m| m.at(moment.tick)), &mut self.meshes) {
+            let list = g.temp_buffer("meshes now", now.len() as u64);
+            g.upload(list, &now);
+            buffers[1] = list;
         }
         let both = [
             (["place", "build"], &self.flying_ranges, self.flying),

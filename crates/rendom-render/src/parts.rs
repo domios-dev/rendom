@@ -80,8 +80,19 @@ pub struct Group {
     pub casts: bool,
     /// Are its rows copies of models?
     pub copies: bool,
+    /// When its triangles become others, if it is a mesh that changes or copies one ([`Scene::changes`]).
+    pub changes: Vec<Tick>,
+    /// Is it a mesh of triangles? Then its box says little about its surface.
+    pub mesh: bool,
     /// Where its pieces are once they are simulated.
     pub stored: Option<Arc<dyn Stored>>,
+}
+
+impl Group {
+    /// Will its triangles become others after this tick?
+    pub fn changes_after(&self, tick: Tick) -> bool {
+        self.changes.last().is_some_and(|last| *last > tick)
+    }
 }
 
 /// All pieces of the film. The records lie joined, objects in the order of their names ([`Scene::by_name`]).
@@ -117,6 +128,8 @@ impl World {
                     first,
                     casts: object.casts,
                     copies: matches!(object.build, rendom_scene::Build::Copies { .. }),
+                    changes: scene.changes(object),
+                    mesh: matches!(object.build, rendom_scene::Build::Mesh { .. }),
                     stored: None,
                 });
             }
