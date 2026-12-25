@@ -82,6 +82,8 @@ pub struct Group {
     pub copies: bool,
     /// Where its pieces are once they are simulated.
     pub stored: Option<Arc<dyn Stored>>,
+    /// From this tick on they stand still, because their fall is not baked and nobody waits for it: in clay only.
+    pub still: Option<Tick>,
 }
 
 /// All pieces of the film. The records lie joined, objects in the order of their names ([`Scene::by_name`]).
@@ -118,6 +120,7 @@ impl World {
                     casts: object.casts,
                     copies: matches!(object.build, rendom_scene::Build::Copies { .. }),
                     stored: None,
+                    still: None,
                 });
             }
         }
@@ -158,6 +161,7 @@ impl World {
                 .iter()
                 .find(|object| object.id() == group.object);
             group.stored = object.and_then(|object| baked.of(&object.name));
+            group.still = object.and_then(|object| baked.still(&object.name));
         }
     }
 }

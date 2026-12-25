@@ -99,7 +99,7 @@ rendom-cli: rendom-core rendom-files rendom-form rendom-scene rendom-motion rend
 
 **4. State at a time.** `state_at(&Scene, &Strikes, Tick) -> FrameState`: camera, the world box of every named object, and the values of all tracks. Pure, no card. A solid object is followed in flight. A thing of many pieces has the box it is built up to, at every moment. While an operator of the film moves a solid object, its place is known only on the card: `state_at` still answers, and only `ObjectState::space()` of this object gives `operator.no_cpu_version`.
 
-**5. Quality** (`rendom-render`) has five fields: `size`, `samples`, `half_size` (names of passes), `denoise`, `file`. Preview and final are one path; nothing may ask which one is drawn. Proof: `git grep -nE '"(draft|final)"' -- 'crates/*/src/*' ':!crates/rendom-render/src/quality.rs'` finds nothing; a test in `rendom-render` runs the same search. The sample counts there are first values for the tower proof to set.
+**5. Quality** (`rendom-render`) has six fields: `size`, `samples`, `half_size` (names of passes), `denoise`, `file`, `way`. Preview and final are one path (`Way::Full`); nothing may ask which one is drawn. The only other way is clay (`clay.rs`): movement and ray structures of the first, none of its looks, light, memory or bakes, and shaders that are the same for every film. A distance function of the film stands in one of its own, once. Proof: `git grep -nE '"(clay|draft|final)"' -- 'crates/*/src/*' ':!crates/rendom-render/src/quality.rs'` finds nothing; a test in `rendom-render` runs the same search. The sample counts there are first values for the tower proof to set.
 
 ## 4. Pieces, points and their attributes
 

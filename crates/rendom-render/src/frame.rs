@@ -11,9 +11,9 @@ use crate::shaders::{Cost, Shaders};
 use crate::values::{COPY_ROWS, Values, buffer_name};
 use rendom_core::math::Vec3;
 use rendom_core::time::sample_tick;
-use rendom_core::{Digest, Error, Failure, PieceNow, Tick};
+use rendom_core::{Digest, Error, Failure, FilmTime, PieceNow, Tick};
 use rendom_gpu::{Device, Kernel};
-use rendom_graph::{BufferId, Graph as Passes, Readback, Report, Runner};
+use rendom_graph::{BufferId, Finished, Graph as Passes, Readback, Report, Runner};
 use rendom_image::{ColorSpace, Frame, FrameMetadata, Image, ImageDescriptor, Layer, PixelFormat};
 use rendom_look::{Sums, styles::Kept};
 use rendom_scene::{FrameState, state_at};
@@ -24,14 +24,24 @@ use std::sync::Arc;
 /// `Params` in `layers.slang`.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::NoUninit)]
-struct LayerParams {
+pub(crate) struct LayerParams {
     pos: Vec3,
     pixels: u32,
     forward: Vec3,
 }
 
-/// Draws the frames of one film in one quality.
-pub struct Renderer<'a> {
+impl LayerParams {
+    pub(crate) fn new(moment: &Moment) -> Self {
+        Self {
+            pos: moment.camera().pos,
+            pixels: moment.pixels(),
+            forward: moment.camera().axes()[1],
+        }
+    }
+}
+
+/// Draws the frames of one film with all light and air ([`crate::quality::Way::Full`]).
+pub(crate) struct Full<'a> {
     film: Film<'a>,
     quality: &'a Quality,
     runner: Runner,
@@ -50,16 +60,21 @@ pub struct Renderer<'a> {
 }
 
 /// A frame the card is working on.
-pub struct Started {
+pub(crate) struct FullStarted {
     frame: rendom_graph::Frame,
     metadata: FrameMetadata,
-    colour: Readback,
-    picture: Readback,
-    ids: Readback,
-    depth: Readback,
+    layers: Layers,
     asked: Option<rendom_geometry::Now>,
     remembered: Remembered,
     taken: Taken,
+}
+
+/// What comes back from the card of one frame.
+pub(crate) struct Layers {
+    pub colour: Readback,
+    pub picture: Readback,
+    pub ids: Readback,
+    pub depth: Readback,
 }
 
 /// A finished frame.
@@ -77,13 +92,8 @@ pub struct Drawn {
     pub remembered: Remembered,
 }
 
-impl<'a> Renderer<'a> {
+impl<'a> Full<'a> {
     /// Compiles all shaders and uploads the pieces.
-    pub fn new(gpu: &Device, film: Film<'a>, quality: &'a Quality) -> Result<Self, Error> {
-        Self::with(gpu, film, quality, Parts::simple)
-    }
-
-    /// The same with other parts.
     pub fn with(
         gpu: &Device,
         film: Film<'a>,
@@ -160,7 +170,7 @@ impl<'a> Renderer<'a> {
 
     /// Hands a frame to the card and returns. The next one may be started before this one is
     /// finished.
-    pub fn start(&mut self, frame: u32) -> Result<Started, Error> {
+    pub fn start(&mut self, frame: u32) -> Result<FullStarted, Error> {
         let started = self.begin(frame);
         let Err(error) = &started else {
             return started;
@@ -176,22 +186,11 @@ impl<'a> Renderer<'a> {
         self.begin(frame)
     }
 
-    fn begin(&mut self, frame: u32) -> Result<Started, Error> {
+    fn begin(&mut self, frame: u32) -> Result<FullStarted, Error> {
         let Film { scene, time, .. } = self.film;
         let open = time.rate.frame_to_tick(i64::from(frame));
         if open >= time.end {
-            return Err(Error::new(
-                Failure::NotFound,
-                "clock.outside",
-                format!(
-                    "frame {frame} begins at tick {}, the film ends at {}",
-                    open.0, time.end.0
-                ),
-                format!(
-                    "the last frame is {}",
-                    time.rate.tick_to_frame(time.end) - 1
-                ),
-            ));
+            return Err(outside(frame, open, time));
         }
         let first = state_at(scene, &time.strikes, open)?;
         // A cut closes the shutter, so that no frame holds two cameras.
@@ -317,15 +316,12 @@ impl<'a> Renderer<'a> {
         metadata.samples = Some(self.quality.samples);
         metadata.shot = Some(first.shot.to_string());
         let frame = self.runner.start(passes).map_err(of_card)?;
-        Ok(Started {
+        Ok(FullStarted {
             frame,
             taken: self.keeper.started(&plan),
             remembered: plan.done,
             metadata,
-            colour,
-            picture,
-            ids,
-            depth,
+            layers: Layers { colour, picture, ids, depth },
             asked,
         })
     }
@@ -442,11 +438,7 @@ impl<'a> Renderer<'a> {
         let pixels = moment.pixels();
         let ids = passes.temp_buffer("ids", 8 * u64::from(pixels));
         let depth = passes.temp_buffer("depth", 4 * u64::from(pixels));
-        let params = LayerParams {
-            pos: moment.camera().pos,
-            pixels,
-            forward: moment.camera().axes()[1],
-        };
+        let params = LayerParams::new(moment);
         passes
             .pass("layers", &self.layers)
             .constants("params", &params)
@@ -458,7 +450,7 @@ impl<'a> Renderer<'a> {
     }
 
     /// Waits for a frame. An error means there is no picture.
-    pub fn finish(&mut self, started: Started) -> Result<Drawn, Error> {
+    pub fn finish(&mut self, started: FullStarted) -> Result<Drawn, Error> {
         let taken = started.taken;
         let drawn = self.finished(started);
         if drawn.is_err() {
@@ -471,28 +463,13 @@ impl<'a> Renderer<'a> {
         Ok(drawn)
     }
 
-    fn finished(&mut self, started: Started) -> Result<Drawn, Error> {
+    fn finished(&mut self, started: FullStarted) -> Result<Drawn, Error> {
         let done = self.runner.finish(started.frame).map_err(of_card)?;
         let rays = match started.asked {
             Some(asked) => self.parts.geometry.finish(&done, asked)?,
             None => rendom_geometry::Counts::default(),
         };
-        let [width, height] = self.quality.size;
-        let image = |back: Readback, format: PixelFormat, space: ColorSpace| {
-            let form = ImageDescriptor::new(width, height, format, space).map_err(of_image)?;
-            let bytes = done.bytes(back).map_err(of_card)?;
-            // Buffers are rounded up to 16 bytes.
-            let used = width as usize * height as usize * format.bytes_per_pixel();
-            Image::from_le_bytes(form, &bytes[..used]).map_err(of_image)
-        };
-        let colour = image(started.colour, PixelFormat::Rgb32F, ColorSpace::LinearSrgb)?;
-        let picture = image(started.picture, PixelFormat::Rgb32F, ColorSpace::Srgb)?;
-        let ids = image(started.ids, PixelFormat::Rg32U, ColorSpace::Data)?;
-        let depth = image(started.depth, PixelFormat::R32F, ColorSpace::Data)?;
-        let frame = Frame::from_color(started.metadata, colour)
-            .and_then(|frame| frame.with_layer(Layer::ids("ids", ids)?))
-            .and_then(|frame| frame.with_layer(Layer::depth(depth)?))
-            .map_err(of_image)?;
+        let (frame, picture) = pack(&done, started.layers, started.metadata, self.quality.size)?;
         Ok(Drawn {
             frame,
             picture,
@@ -501,6 +478,42 @@ impl<'a> Renderer<'a> {
             rays,
         })
     }
+}
+
+/// A frame after the end of the film.
+pub(crate) fn outside(frame: u32, open: Tick, time: &FilmTime) -> Error {
+    Error::new(
+        Failure::NotFound,
+        "clock.outside",
+        format!("frame {frame} begins at tick {}, the film ends at {}", open.0, time.end.0),
+        format!("the last frame is {}", time.rate.tick_to_frame(time.end) - 1),
+    )
+}
+
+/// The layers of a frame and its finished picture, out of what the card has written.
+pub(crate) fn pack(
+    done: &Finished,
+    layers: Layers,
+    metadata: FrameMetadata,
+    size: [u32; 2],
+) -> Result<(Frame, Image), Error> {
+    let [width, height] = size;
+    let image = |back: Readback, format: PixelFormat, space: ColorSpace| {
+        let form = ImageDescriptor::new(width, height, format, space).map_err(of_image)?;
+        let bytes = done.bytes(back).map_err(of_card)?;
+        // Buffers are rounded up to 16 bytes.
+        let used = width as usize * height as usize * format.bytes_per_pixel();
+        Image::from_le_bytes(form, &bytes[..used]).map_err(of_image)
+    };
+    let colour = image(layers.colour, PixelFormat::Rgb32F, ColorSpace::LinearSrgb)?;
+    let picture = image(layers.picture, PixelFormat::Rgb32F, ColorSpace::Srgb)?;
+    let ids = image(layers.ids, PixelFormat::Rg32U, ColorSpace::Data)?;
+    let depth = image(layers.depth, PixelFormat::R32F, ColorSpace::Data)?;
+    let frame = Frame::from_color(metadata, colour)
+        .and_then(|frame| frame.with_layer(Layer::ids("ids", ids)?))
+        .and_then(|frame| frame.with_layer(Layer::depth(depth)?))
+        .map_err(of_image)?;
+    Ok((frame, picture))
 }
 
 /// Everything the scene or the quality asks for and nobody can do yet. It is refused, because a
