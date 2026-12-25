@@ -451,3 +451,60 @@ fn make_and_clean() {
     assert_eq!(clean(&["--yes"])["data"]["old"][0]["file"], "tables/wall.0123abcd.rtab");
     assert_eq!((alone.exists(), tables()), (false, 1));
 }
+
+#[test]
+fn table_make_and_builtin_work_with_preset_looks() {
+    let folder = TempDir::new().unwrap();
+    let scene_path = folder.path().join("scene.json");
+    let path = scene_path.to_str().unwrap();
+
+    let new = run_rendom(&["scene", "new", "--name", "preset_wall", "--scene", path, "--by", "anna"]);
+    assert_eq!(new.code, 0, "{}", new.stdout);
+    let set = run_rendom(&[
+        "scene",
+        "set",
+        "looks.slate",
+        r#"{"preset":"wet_slate"}"#,
+        "--scene",
+        path,
+        "--by",
+        "anna",
+    ]);
+    assert_eq!(set.code, 0, "{}", set.stdout);
+
+    // 1. Built-in wall table make succeeds when the scene uses a preset look.
+    let built = run_rendom(&[
+        "table",
+        "make",
+        "keep",
+        "--builtin",
+        "wall",
+        "class=tower",
+        "size=[10,10,18]",
+        "on=ground",
+        "look=slate",
+        "with.thick=1.2",
+        "with.teeth=1.2",
+        "--scene",
+        path,
+        "--by",
+        "anna",
+    ]);
+    assert_eq!(built.code, 0, "table make --builtin failed with preset: {}", built.stdout);
+    let built_env = parse_env(&built);
+    assert_eq!(built_env["ok"], true);
+    assert_eq!(built_env["data"]["files"].as_array().unwrap().len(), 1);
+
+    // 2. Plain `table make` rebuild after a size change also unfolds presets cleanly.
+    let resize = run_rendom(&["scene", "set", "keep.size.z", "20", "--scene", path, "--by", "anna"]);
+    assert_eq!(resize.code, 0, "{}", resize.stdout);
+    let rebuilt = run_rendom(&["table", "make", "keep", "--scene", path, "--by", "anna"]);
+    assert_eq!(rebuilt.code, 0, "table make rebuild failed with preset: {}", rebuilt.stdout);
+    let rebuilt_env = parse_env(&rebuilt);
+    assert_eq!(rebuilt_env["ok"], true);
+    assert_eq!(rebuilt_env["data"]["files"].as_array().unwrap().len(), 1);
+
+    // 3. The written scene still preserves `"preset": "wet_slate"` verbatim.
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&scene_path).unwrap()).unwrap();
+    assert_eq!(saved["looks"]["slate"]["preset"], "wet_slate");
+}

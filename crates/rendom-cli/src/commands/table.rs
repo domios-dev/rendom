@@ -2515,7 +2515,9 @@ fn exec_make(rest: &[String]) -> Result<(Value, Vec<String>), Error> {
     }
     let names: Vec<&str> = words.names.iter().map(String::as_str).collect();
     let label = shown(&words.scene);
-    let plan = rendom_parts::plan(&label, &scene, words.folder(), &names)?;
+    let mut expanded = scene.clone();
+    load::unfold_presets(&mut expanded)?;
+    let plan = rendom_parts::plan(&label, &expanded, words.folder(), &names)?;
     let python = std::env::var("RENDOM_PYTHON").unwrap_or_else(|_| "python".to_owned());
 
     let jobs = plan.jobs.iter().map(|job| {
@@ -2634,7 +2636,9 @@ fn make_builtin(
         after => after,
     };
     let label = shown(&words.scene);
-    let plan = rendom_parts::plan(&label, &after, words.folder(), &[name])?;
+    let mut expanded = after.clone();
+    load::unfold_presets(&mut expanded)?;
+    let plan = rendom_parts::plan(&label, &expanded, words.folder(), &[name])?;
     let jobs = plan.jobs.iter().map(|job| json!({"objects": job.objects, "builtin": builtin.name, "parameters": job.maker.parameters}));
     let mut data = json!({
         "dry_run": words.has("--dry-run"), "scene": label, "revision": rev, "tables": jobs.collect::<Vec<_>>(),
