@@ -114,6 +114,20 @@ pub const PRESETS: &[Preset] = &[
         ],
     },
     Preset {
+        name: "cracked_slate",
+        kind: "material.slate",
+        category: "material",
+        about: "Blue-grey slate split by thin dark cracks with pale broken edges, damp on top.",
+        values: &[("crack", N(1.0)), ("wet", N(0.6)), ("split_share", N(0.35))],
+    },
+    Preset {
+        name: "cracked_sandstone",
+        kind: "material.honey",
+        category: "material",
+        about: "Dry golden sandstone with fine cracks and freshly broken edges.",
+        values: &[("crack", N(1.0)), ("wet", N(0.0)), ("split_share", N(0.35))],
+    },
+    Preset {
         name: "wet_rock",
         kind: "material.rock",
         category: "material",

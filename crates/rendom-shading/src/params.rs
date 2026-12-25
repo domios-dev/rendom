@@ -468,6 +468,8 @@ param_block! {
         far:              number "m", 0.0001 to 10.0, [0.020, 0.030, 0.30], "distance where splits soften, measured as pixel width on the stone";
         split_gap:        number "1", 0.0 to 3.0, [0.85, 0.35, 0.8], "depth of a split against the depth of the facets";
         split_dark:       number "share", 0.0 to 1.0, [0.90, 0.40, 0.8], "how dark a split is inside";
+        crack:            number "share", 0.0 to 1.0, [0.0, 0.0, 0.0], "0 splits are soft grooves, 1 they are thin dark cracks with a pale broken edge";
+        crack_width:      number "m", 0.0002 to 0.05, [0.0022, 0.0018, 0.011], "how far a crack is open at its widest";
         grain_size:       number "m", 0.002 to 10.0, [0.060, 0.050, 0.24], "size of the largest bumps of the rough surface";
         grain_depth:      number "m", 0.0 to 0.1, [0.0030, 0.0047, 0.026], "height of the largest bumps";
         grain_rough:      number "share", 0.2 to 0.8, [0.64, 0.62, 0.64], "height of each finer set of bumps against the one before";
