@@ -682,7 +682,7 @@ For dark water, a second splat pass through the mirrored camera would bring the 
 - **It was the folder and not the pipelines.** The key of a compiled shader held the path of every folder that is searched, the film's among them. So each film in a new folder compiled the whole engine again, and so did every test in a temporary one. Now a folder on the disk counts by its place in the list. Files that were looked for in vain are looked for again in the new folder.
 - Shaders of the film itself are still compiled once for each folder: the pass names them with their full path, so that an error does.
 - The pipelines of the driver were on the disk already, one file for each hash of a shader. A second store of them in memory would save 0.02 to 0.13 s of a start, so there is none. Such a file now begins with a digest: a damaged one is made anew and never reaches the driver.
-- The first row now has more time in the pipelines only because the driver keeps a cache of its own, and it knew more of them in one run than in the other.
+- The first row has more time in the pipelines now. Nothing in the engine explains it; the driver keeps a cache of its own that `RENDOM_CACHE` does not empty, and it may have known more of them in the earlier run. Not examined.
 
 ## The card before and after
 

@@ -333,14 +333,13 @@ mod identity {
 
     const FRAMES: u32 = 18;
 
-    /// Each change goes on from the one before it, so that all kinds of films come up. 60 of them see each
-    /// kind once. Whoever changes `uses.rs` asks for `CHANGES=240`, also in parts with another `SEED` each: making the
-    /// pipelines of so many films takes far longer than drawing them.
+    /// Each change goes on from the one before it, so that all kinds of films come up. 200 of them take about a minute.
+    /// `CHANGES` asks for another number, `SEED` for others.
     #[test]
     fn no_frame_whose_pixels_change_keeps_its_identity() {
         let number =
             |name: &str, or: u32| std::env::var(name).map_or(or, |text| text.parse().unwrap());
-        let (wanted, seed) = (number("CHANGES", 60), number("SEED", 0));
+        let (wanted, seed) = (number("CHANGES", 200), number("SEED", 0));
         let gpu = gpu();
         // one folder for all: a film that changes stays where it is, and its shaders are found compiled
         let folder = tempfile::tempdir().unwrap();
