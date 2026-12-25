@@ -96,6 +96,7 @@ fn sixty_named_shapes_are_met_where_their_plain_versions_are() {
             form: Some(Form {
                 kind: thing.kind,
                 values,
+                layers: &[],
             }),
             ..Shapes::default()
         },
@@ -212,4 +213,136 @@ fn sixty_named_shapes_are_met_where_their_plain_versions_are() {
         // rays that graze an edge
         assert!(wrong * 200 < rays.len(), "{wrong} of {}", rays.len());
     }
+}
+
+/// Two things of one shape of a film, each with two grids of its own. Rays straight down meet the heights that the grids
+/// give at their places, in the part of them that the shape sees.
+#[test]
+fn a_shape_reads_its_own_layers() {
+    let folder = std::env::temp_dir().join(format!("rendom_relief_{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("relief.slang");
+    let text = "float relief(float3 p, ReliefIn my)\n{\n    float2 uv = p.xy / my.size.xy + 0.5;\n\
+                    float high = my.hills.at(uv).x + my.steps.at(uv).w * my.steps.rest.wide;\n    return 0.5 * (p.z - high);\n}\n";
+    std::fs::write(&file, text).unwrap();
+    let shape = r#"{"name": "relief", "about": "hills", "file": "relief.slang", "layers": ["hills", "steps"]}"#;
+    let shape: Shape = serde_json::from_str(shape).unwrap();
+    let mut dice = Dice(900);
+    // three grids: the first belongs to both things
+    let counts = [[5u32, 4], [3, 7], [6, 2]];
+    let grids = counts.map(|[across, down]| -> Vec<[f32; 4]> {
+        (0..across * down)
+            .map(|_| [0; 4].map(|_: u32| dice.between(-0.15, 0.15)))
+            .collect()
+    });
+    let part = [0.2, 0.1, 0.7, 0.8];
+    let numbers = |n: usize, part, wide| Numbers {
+        count: counts[n],
+        cells: &grids[n],
+        part,
+        wide,
+    };
+    let whole = [0.0, 0.0, 1.0, 1.0];
+    let layers = [
+        [numbers(0, whole, 1.0), numbers(1, part, 0.5)],
+        [numbers(0, part, 1.0), numbers(2, whole, 2.0)],
+    ];
+    let at = |layer: &Numbers, u: f32, v: f32| -> [f32; 4] {
+        let [left, low, right, top] = layer.part;
+        let [across, down] = layer.count;
+        let place = |share: f32, count: u32| (share * count as f32 - 0.5).clamp(0.0, count as f32 - 1.0);
+        let x = place(left + u * (right - left), across);
+        let y = place(1.0 - (low + v * (top - low)), down);
+        let cell = |x: f32, y: f32| {
+            let [x, y] = [x.min(across as f32 - 1.0), y.min(down as f32 - 1.0)];
+            layer.cells[y as usize * across as usize + x as usize]
+        };
+        let (a, b) = (x.floor(), y.floor());
+        std::array::from_fn(|k| {
+            let row = |y| cell(a, y)[k] + (cell(a + 1.0, y)[k] - cell(a, y)[k]) * (x - a);
+            row(b) + (row(b + 1.0) - row(b)) * (y - b)
+        })
+    };
+    let size = [4.0, 3.0, 2.0];
+    let middles = [[-3.0, 0.0, 0.0], [3.0, 1.0, 0.0]];
+    let tables: Vec<_> = middles
+        .iter()
+        .zip(1..)
+        .map(|(place, id)| {
+            let table = Table::default()
+                .with("id", Column::U32(vec![1]))
+                .with("rest_place", Column::Vec3(vec![*place]))
+                .with("full_size", Column::Vec3(vec![size]));
+            table.pieces(ObjectId(id)).unwrap()
+        })
+        .collect();
+    let pieces = tables.iter().zip(&layers).map(|(rest, layers)| Pieces {
+        rest,
+        stone: None,
+        seen: Seen::Both,
+        casts: true,
+        shapes: Shapes {
+            form: Some(Form {
+                kind: 0,
+                values: &[],
+                layers,
+            }),
+            ..Shapes::default()
+        },
+        copies: None,
+    });
+    let world = World {
+        pieces: pieces.collect(),
+        forms: vec![FormKind {
+            shape,
+            file: Some(file),
+        }],
+        ..World::default()
+    };
+    let mut rays = Vec::new();
+    let mut truth = Vec::new();
+    for n in 0..2000 {
+        let which = n % 2;
+        let [u, v] = [dice.between(0.01, 0.99), dice.between(0.01, 0.99)];
+        let foot = add(middles[which], [size[0] * (u - 0.5), size[1] * (v - 0.5), 3.0]);
+        let [hills, steps] = &layers[which];
+        truth.push(3.0 - at(hills, u, v)[0] - at(steps, u, v)[3] * steps.wide);
+        rays.push(Ray {
+            from: foot,
+            farthest: 50.0,
+            way: [0.0, 0.0, -1.0],
+            travelled: 0.0,
+        });
+    }
+    let options = DeviceOptions {
+        validation: true,
+        ..Default::default()
+    };
+    let gpu = Device::new(options).unwrap();
+    let mut kernels = Kernels::new(&gpu, Compiler::new());
+    let mut geometry = Geometry::new(&gpu, &mut kernels, &world).unwrap();
+    let mut g = Graph::new("layers");
+    let mut frame = geometry.frame(&mut g, &[1; 2]).unwrap();
+    let moment = Moment {
+        tick: Tick(0),
+        frame: 0,
+        field: [[0.0; 3]; 2],
+        pixel: 3e-4,
+        values: None,
+        lean: None,
+    };
+    frame.sample(&mut g, None, moment).unwrap();
+    let count = rays.len() as u32;
+    let list = g.temp_buffer("rays", RAY_BYTES * u64::from(count));
+    g.upload(list, &rays);
+    let hits = g.temp_buffer("hits", HIT_BYTES * u64::from(count));
+    frame.trace(&mut g, list, hits, [count, 1], false);
+    let hits = g.read_back(hits);
+    frame.end(&mut g);
+    let done = Runner::new(&gpu).run(g).unwrap();
+    geometry.finish(&done, frame).unwrap();
+    for (hit, truth) in done.values::<Hit>(hits).unwrap().iter().zip(&truth) {
+        assert!((hit.distance - truth).abs() < 2e-3, "{} m, not {truth}", hit.distance);
+    }
+    std::fs::remove_dir_all(folder).unwrap();
 }

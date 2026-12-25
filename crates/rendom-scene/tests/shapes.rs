@@ -79,3 +79,31 @@ fn what_no_shape_can_do_is_refused_with_its_place() {
     text["film"]["shapes"][0]["name"] = json!("rock");
     assert_eq!(read(&text).unwrap_err().code, "shape.name");
 }
+
+#[test]
+fn a_shape_gets_the_layers_it_reads() {
+    let digest = "0".repeat(64);
+    let text = |layers: Value| {
+        let mut text = scene(json!({"kind": "field", "shape": "bell", "layers": layers}));
+        text["film"]["shapes"][0]["layers"] = json!(["sheet"]);
+        text
+    };
+    let good = json!({"sheet": {"file": "layers/sheet.exr", "digest": digest}});
+    let done = read(&text(good.clone())).unwrap();
+    assert_eq!(serde_json::to_value(&done.objects[0].build).unwrap()["layers"], good);
+    for (layers, says) in [
+        (json!({}), "no file for the layer"),
+        (json!({"sheet": {"file": "sheet.png", "digest": digest}}), "neither .exr nor .rdl"),
+        (json!({"sheet": {"file": "../sheet.exr", "digest": digest}}), "sheet.exr"),
+        (json!({"sheet": good["sheet"], "other": good["sheet"]}), "does not read"),
+    ] {
+        let error = read(&text(layers)).unwrap_err();
+        assert_eq!(error.code, "shape.layer");
+        assert!(error.message.contains(says), "{}", error.message);
+    }
+    // the name of a value is taken
+    let mut twice = text(good);
+    twice["film"]["shapes"][0]["layers"] = json!(["lip"]);
+    let error = read(&twice).unwrap_err();
+    assert!(error.code == "shape.layer" && error.message.contains("lip"), "{error:?}");
+}

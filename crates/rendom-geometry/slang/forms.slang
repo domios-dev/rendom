@@ -1,15 +1,19 @@
 // Named shapes: a distance function by its number, with values and a seed of its own for each object.
 // Included by world.slang, and only when a film has some. src/forms.rs writes the module `form_kinds`, which knows the kinds.
 import form_kinds;
+import form_numbers;
 
 struct FormRest
 {
     uint kind;
     uint first;          // of its values in `form_values`
+    uint first_layer;    // in `form_layers`
 };
 
 StructuredBuffer<FormRest> form_rest;
 StructuredBuffer<float> form_values;      // at this moment
+StructuredBuffer<NumbersRest> form_layers;
+StructuredBuffer<float4> form_cells;
 
 bool isForm(uint shape) { return shape >> 30 == 3; }
 
@@ -20,7 +24,7 @@ struct Form : IBody
     uint seed;
 
     float3 halfSize() { return 0.5 * size; }
-    float distance(float3 p) { return formDistance(rest.kind, p, size, seed, form_values, rest.first); }
+    float distance(float3 p) { return formDistance(rest.kind, p, size, seed, form_values, rest.first, form_layers, rest.first_layer, form_cells); }
     float trust() { return 1.0; }
     float3 normal(float3 p, float pixel)
     {

@@ -93,12 +93,18 @@ fn files(scene: &Scene) -> Vec<(String, &str)> {
     files
 }
 
+fn is_layer(file: &str) -> bool {
+    let kind = file.rsplit('.').next().unwrap_or_default();
+    ["exr", "rdl"].contains(&kind.to_lowercase().as_str())
+}
+
 /// What is wrong with the shape an object names, and at which key.
 fn shape_faults(object: &Object, shapes: &[rendom_kit::Shape]) -> Vec<(&'static str, Error)> {
     let Build::Field {
         shape,
         set,
         seed,
+        layers,
         extra,
         operators,
     } = &object.build
@@ -106,7 +112,7 @@ fn shape_faults(object: &Object, shapes: &[rendom_kit::Shape]) -> Vec<(&'static 
         return Vec::new();
     };
     let Some(name) = shape else {
-        let bare = set.is_empty() && seed.is_none() && extra.columns.is_empty() && operators.nodes.is_empty();
+        let bare = set.is_empty() && layers.is_empty() && seed.is_none() && extra.columns.is_empty() && operators.nodes.is_empty();
         let error = || {
             refused(
                 "shape.none",
@@ -118,13 +124,37 @@ fn shape_faults(object: &Object, shapes: &[rendom_kit::Shape]) -> Vec<(&'static 
     };
     match shapes.iter().find(|shape| shape.name == *name) {
         None => vec![("shape", unknown("shape", name, shapes.iter().map(|shape| &shape.name)))],
-        Some(shape) => match shape.values_of(set) {
-            Err(mut error) => {
+        Some(shape) => {
+            let mut faults = Vec::new();
+            if let Err(mut error) = shape.values_of(set) {
                 error.message = format!("\"{}\": {}", object.name, error.message);
-                vec![("set", error)]
+                faults.push(("set", error));
             }
-            Ok(_) => Vec::new(),
-        },
+            for name in shape.layers.iter().filter(|name| !layers.contains_key(name)) {
+                let error = refused(
+                    "shape.layer",
+                    format!("\"{}\" gives no file for the layer \"{name}\" of its shape \"{}\"", object.name, shape.name),
+                    &format!("write \"layers\": {{\"{name}\": {{\"file\": \"layers/{name}.exr\", \"digest\": \"<sha256>\"}}}}"),
+                );
+                faults.push(("layers", error));
+            }
+            for (name, layer) in layers {
+                let known = shape.layers.contains(name);
+                let what = match path_fault(&layer.file) {
+                    _ if !known => format!("which the shape \"{}\" does not read", shape.name),
+                    Some(fault) => format!("\"{}\", {fault}", layer.file),
+                    None if !is_layer(&layer.file) => format!("\"{}\", which is neither .exr nor .rdl", layer.file),
+                    None => continue,
+                };
+                let error = refused(
+                    "shape.layer",
+                    format!("\"{}\" has a layer \"{name}\", {what}", object.name),
+                    "name the layers its shape declares, each with an .exr or .rdl file inside the film folder",
+                );
+                faults.push(("layers", error));
+            }
+            faults
+        }
     }
 }
 

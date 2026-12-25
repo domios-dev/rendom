@@ -38,6 +38,9 @@ pub struct Shape {
     /// Its values, each one number.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub values: Vec<Knob>,
+    /// Layers of numbers it reads, by name: `my.sheet.at(uv)`. A scene gives the file of each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<Name>,
 }
 
 type Plain = fn(Vec3, Vec3, u32, &[f32]) -> f32;
@@ -127,7 +130,8 @@ pub fn shapes() -> Vec<Shape> {
 pub fn slang_files() -> Vec<(String, &'static str)> {
     let own = OWN.iter().map(|own| (own.name, own.text));
     let parts = include_str!("../slang/rendom/kit/parts.slang");
-    own.chain([("parts", parts)])
+    let numbers = include_str!("../slang/rendom/kit/numbers.slang");
+    own.chain([("parts", parts), ("numbers", numbers)])
         .map(|(name, text)| (format!("rendom/kit/{name}.slang"), text))
         .collect()
 }
@@ -139,6 +143,7 @@ impl Shape {
             about: own.about.into(),
             file: None,
             values: own.values.to_vec(),
+            layers: Vec::new(),
         }
     }
 
@@ -191,6 +196,18 @@ impl Shape {
                 );
             }
         }
+        for (i, layer) in self.layers.iter().enumerate() {
+            let taken = ["size", "seed"].contains(&layer.as_str())
+                || self.values.iter().any(|knob| knob.name == layer.as_str())
+                || self.layers[..i].contains(layer);
+            if taken || layer.as_str().contains('.') {
+                wrong(
+                    "shape.layer",
+                    format!("the layer \"{layer}\" of the shape \"{}\" has a name that is taken, or one with a dot", self.name),
+                    "give each layer a name of its own that is no value; size and seed are there already",
+                );
+            }
+        }
         if self.file.is_some() && Self::find(self.name.as_str()).is_some() {
             wrong(
                 "shape.name",
@@ -211,11 +228,14 @@ impl Shape {
         words.collect::<String>() + "In"
     }
 
-    /// That type in Slang. Its fields lie one behind the other, and after `size` and `seed` come the values.
+    /// That type in Slang. Its fields lie one behind the other, and after `size` and `seed` come the values, then
+    /// the layers.
     pub fn slang_struct(&self) -> String {
         let values = self.values.iter().map(|knob| format!(" float {};", knob.name));
         let values: String = values.collect();
-        format!("struct {} {{ float3 size; uint seed;{values} }};\n", self.slang_type())
+        let layers = self.layers.iter().map(|layer| format!(" Numbers {layer};"));
+        let layers: String = layers.collect();
+        format!("struct {} {{ float3 size; uint seed;{values}{layers} }};\n", self.slang_type())
     }
 
     /// Metres to its surface on the processor: `place` from the middle of its box, `values` from [`Shape::values_of`].
