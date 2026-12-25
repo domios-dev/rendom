@@ -24,7 +24,7 @@ float stone_split(float pixel, uint seed, Stone s)
 Relief stone_forms(float3 point, float pixel, uint seed, Stone s, out float split)
 {
     float3 bed = stone_bed(seed, s);
-    Relief r = bent_facets(point, s.hew_size, s.hew_edge, s.split_gap, bed, s.hew_flat, pixel, 101, split) * s.hew_depth;
+    Relief r = bent_facets(point, s.hew_size, s.hew_edge, s.split_gap * (1.0 - 0.8 * s.crack), bed, s.hew_flat, pixel, 101, split) * s.hew_depth;
     if (s.layer_depth > 0.0)
     {
         // thick layers, and thin ones inside them
@@ -73,7 +73,19 @@ Skin stone(float3 point, float3 normal, float3 up, float edge, float pixel, uint
     colour *= 1.0 + 1.6 * s.speckle * grain;
     colour *= 1.0 + s.cavity * min(low, 0.35);
 
-    colour *= 1.0 - s.split_dark * split;
+    colour *= 1.0 - s.split_dark * split * (1.0 - 0.8 * s.crack);
+    Crack crack = { 0.0, 0.0, float3(0.0) };
+    if (s.crack > 0.0)
+    {
+        crack = cracks(point, normal, s.hew_size, s.crack_width, stone_bed(seed, s), s.hew_flat, pixel, 101);
+        // few and thin on a calm stone
+        float strong = s.crack * sqrt(stone_split(pixel, seed, s));
+        float bare = strong * (1.0 - 0.6 * wet);         // water fills the broken edge
+        crack.line *= strong;
+        // fresh stone is paler than its skin
+        colour *= 1.0 + 0.55 * bare * crack.lip;
+        r.slope += crack.slope * bare;
+    }
 
     // each piece has its own tone
     float warm = s.warm_spread * (2.0 * piece_random(seed, 12) - 1.0);
@@ -84,13 +96,13 @@ Skin stone(float3 point, float3 normal, float3 up, float edge, float pixel, uint
     colour *= 1.0 + s.wear * visible(s.wear_size * 2.0, pixel) * (1.0 - smoothstep(0.2 * rub, max(rub, 1e-5), edge));
 
     Skin o;
-    o.colour = saturate(colour * (1.0 - s.wet_dark * wet));
+    o.colour = saturate(colour * (1.0 - s.wet_dark * wet)) * (1.0 - 0.97 * crack.line);
     float kept = 1.0 - s.wet_flat * wet;                    // of the relief, above the water in it
     float3 slope = r.slope * kept;
     o.normal = normalize(normal - (slope - normal * dot(normal, slope)));
     float dry = s.roughness - s.roughness_spread * (0.7 * low + 0.6 * cloud - 0.5 * grain);
     o.roughness = widen(clamp(lerp(dry, s.wet_roughness, wet), 0.03, 1.0), r.lost * kept * kept);
-    o.mirror = float3(s.mirror);
+    o.mirror = float3(s.mirror * (1.0 - crack.line));
     o.chalk = s.chalk * (1.0 - wet);
     o.glow = float3(0.0);
     return o;

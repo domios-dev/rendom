@@ -153,6 +153,82 @@ Relief bent_facets(float3 p, float size, float edge, float gap, float3 up, float
     return r;
 }
 
+// Thin cracks along the borders of the same facets: `size`, `up`, `flat` and `salt` as in `bent_facets`.
+struct Crack
+{
+    float line;      // 1 in the crack; it pales instead of getting thinner than a pixel
+    float lip;       // 1 where its edge has broken off
+    float3 slope;    // of that broken edge: down to the crack, and rough
+};
+
+// `normal`: of the face that is seen; widths are measured along it. `width`: of an open crack, in metres.
+Crack cracks(float3 p, float3 normal, float size, float width, float3 up, float flat, float pixel, uint salt)
+{
+    static const float3 A = float3(0.62, -0.35, 0.70), B = float3(-0.55, -0.80, 0.24);
+    static const float OPEN = 0.45;                     // share of the borders that are cracks at all
+    Crack none = { 0.0, 0.0, float3(0.0) };
+    float seen = visible(size * 0.5, pixel);
+    if (seen <= 0.0) return none;
+    float bend = 0.55 * size, wide = 1.3 * size, narrow = 0.8 * size;
+    Relief a = smooth_noise(p / wide, salt + 10), b = smooth_noise(p / narrow + 7.7, salt + 11);
+    // stone breaks in small straight pieces, not in one long bow
+    Relief jag = bumps(p, 0.16 * size, 0.62, 0.0, 4, pixel, salt + 20);
+    float3 r = p + bend * (A * a.height + B * b.height) + normalize(A + 2.0 * B) * (0.035 * size * jag.height);
+    float3 q = (r + up * (dot(r, up) * (flat - 1.0))) / size, cell = floor(q);
+    float3 near[27];
+    uint names[27];
+    int own = 0;
+    float best = 1e9;
+    for (int i = 0; i < 27; i++)
+    {
+        int3 c = int3(cell) + int3(i % 3, (i / 3) % 3, i / 9) - 1;
+        names[i] = hash(c, salt);
+        near[i] = float3(c) + 0.15 + 0.7 * unit3(names[i]) - q;
+        float d = dot(near[i], near[i]);
+        if (d < best) { best = d; own = i; }
+    }
+    // the nearest border that is open
+    float far = 1e9;
+    float3 across = float3(0.0);
+    uint pair = 0;
+    bool own_first = false;
+    for (int i = 0; i < 27; i++)
+    {
+        if (i == own) continue;
+        uint both = mix_bits(names[i] ^ names[own]);    // the same from both sides
+        if (unit(both) > OPEN) continue;
+        float3 to = near[i] - near[own];
+        float long = length(to), d = dot(0.5 * (near[i] + near[own]), to) / long;
+        if (d < far) { far = d; across = to / long; pair = both; own_first = names[own] < names[i]; }
+    }
+    if (far > 0.5) return none;
+    // back from the bent space: how fast that distance grows for each metre
+    float3 g = across + up * (dot(across, up) * (flat - 1.0));
+    g += bend * (a.slope * (dot(A, g) / wide) + b.slope * (dot(B, g) / narrow));
+    g /= size;
+    float3 on = g - normal * dot(g, normal);
+    float steep = length(on);
+    // a border that runs nearly along the face would be a wide stain
+    seen *= smoothstep(0.25, 0.5, steep / length(g));
+    if (seen <= 0.0) return none;
+    float metres = far / steep;
+    // it opens and closes along its way, and ends in a point
+    float open = smooth_noise(p / (1.1 * size) + 3.3, salt + 24).height * 1.5 + 0.55 + 0.4 * unit(mix_bits(pair + 1u));
+    float w = 0.5 * width * saturate(open) * (1.0 + 0.5 * jag.height);
+    if (w <= 0.0) return none;
+    float drawn = max(w, 0.6 * pixel);
+    Crack o;
+    o.line = seen * (w / drawn) * (1.0 - smoothstep(0.6 * drawn, 1.4 * drawn, metres));
+    // one side has lost its edge, in splinters; the other nearly kept it
+    Relief large = smooth_noise(p / (7.0 * width) + 1.7, salt + 25), small = smooth_noise(p / (2.7 * width), salt + 26);
+    float chips = large.height + 0.6 * small.height;
+    float broken = w * (own_first ? 1.5 + 9.0 * max(chips + 0.15, 0.0) : 0.6 + 2.0 * max(chips, 0.0)), fine = max(broken, 0.8 * pixel);
+    o.lip = seen * (broken / fine) * (1.0 - smoothstep(0.75, 1.0, (metres - w) / fine)) * (1.0 - o.line);
+    float3 rough = 0.28 * large.slope + 0.12 * small.slope;
+    o.slope = (rough - normal * dot(rough, normal) - on * (0.7 / steep)) * o.lip;
+    return o;
+}
+
 // Layers with nearly flat treads and quick steps between them; heights about -1 to 1. `up`: across the layers.
 Relief layers(float3 p, float3 up, float size, float length, float pixel, uint salt)
 {
