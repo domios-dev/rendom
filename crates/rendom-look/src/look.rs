@@ -1895,7 +1895,7 @@ impl<'a> Look<'a> {
                 strong,
             };
             let mut from = hidden;
-            for far in [1, 2, 4, 8] {
+            for far in [1, 2, 4, 8, 16] {
                 let to = g.temp_buffer("missing light", 16 * u64::from(size[0] * size[1]));
                 Bind::new(g, "shade", &self.ours.shade[1])
                     .constants("shade", &step(far))

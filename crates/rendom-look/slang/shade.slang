@@ -19,6 +19,10 @@ void main(uint3 id : SV_DispatchThreadID)
     float4 own = from[at(here)];
     // near things are told apart by a few hundredths of their distance
     float apart = 0.04 * own.w + 1e-3 * float(shade.samples);
+    // the widest round only mixes shadows that are about as deep: it takes the slow boiling out of wide ones and leaves
+    // the borders of thin ones alone
+    static const float3 EYE = float3(0.2126, 0.7152, 0.0722);
+    float deep = dot(own.rgb, EYE), like = shade.far >= 16 ? 0.12 * deep + 1e-6 * float(shade.samples) : 1e30;
     float4 sum = float4(0.0);
     for (int y = -2; y <= 2; y++)
         for (int x = -2; x <= 2; x++)
@@ -26,8 +30,8 @@ void main(uint3 id : SV_DispatchThreadID)
             int2 p = here + int2(x, y) * int(shade.far);
             if (any(p < 0) || any(p >= int2(shade.size))) continue;
             float4 other = from[at(p)];
-            float off = (other.w - own.w) / apart;
-            sum += float4(other.rgb, 1.0) * (NEAR[abs(x)] * NEAR[abs(y)] * exp(-off * off));
+            float off = (other.w - own.w) / apart, unlike = (dot(other.rgb, EYE) - deep) / like;
+            sum += float4(other.rgb, 1.0) * (NEAR[abs(x)] * NEAR[abs(y)] * exp(-off * off - unlike * unlike));
         }
     result[at(here)] = float4(sum.rgb / sum.w, own.w);
 }
