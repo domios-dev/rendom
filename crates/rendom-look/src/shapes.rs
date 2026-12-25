@@ -1,6 +1,6 @@
 //! The faces of the pieces that are no box, so that a material finds their edges: slang/edges.slang.
 use rendom_core::Error;
-use rendom_scene::Scene;
+use rendom_scene::{Build, Object, Scene};
 
 /// For each row of pieces the first of its faces and their number, 0 for a box; and all faces, in the box from -1 to 1,
 /// inside where `dot(n, p) <= w`. A face along which the piece was cut from a larger one is twice as long as a normal;
@@ -13,7 +13,8 @@ pub(crate) struct Faces {
 
 pub(crate) fn faces(scene: &Scene) -> Result<Faces, Error> {
     let mut out = Faces::default();
-    let shaped = |o: &rendom_scene::Object| !o.shapes().1.is_empty();
+    let words = |o: &Object| matches!(o.build, Build::Letters { .. });
+    let shaped = |o: &Object| !o.shapes().1.is_empty() || words(o);
     if !scene.objects.iter().any(shaped) {
         return Ok(out);
     }
@@ -21,6 +22,12 @@ pub(crate) fn faces(scene: &Scene) -> Result<Faces, Error> {
         let Some((table, _)) = object.pieces() else {
             continue;
         };
+        if words(object) {
+            // front and back, which meet nowhere: no edge of a box may be drawn across letters
+            out.rows.push([out.all.len() as u32, 2]);
+            out.all.extend([[0.0, -1.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]]);
+            continue;
+        }
         let (of, shapes) = object.shapes();
         let mut known = vec![[0, 0]];
         for shape in shapes {

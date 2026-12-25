@@ -85,6 +85,31 @@ pub struct Shapes<'a> {
     pub of: &'a [u32],
     /// The shapes. Many pieces may share one.
     pub list: &'a [Shape],
+    /// Each piece of the object is these words, which fill its box. Then `of` and `list` are empty.
+    pub letters: Option<Letters<'a>>,
+}
+
+/// Words as a solid body. In the box of the piece they are read along x, stand along z and are as deep as it is along y;
+/// whoever reads them looks along +y.
+#[derive(Debug, Clone, Copy)]
+pub struct Letters<'a> {
+    /// What cuts them out.
+    pub layer: Layer<'a>,
+    /// How far their edges are rounded, in metres. 0: sharp.
+    pub bevel: f32,
+}
+
+/// Distances to the outline of a flat figure on a grid, in metres, below 0 inside.
+#[derive(Debug, Clone, Copy)]
+pub struct Layer<'a> {
+    /// Columns and rows of the grid.
+    pub size: [u32; 2],
+    /// The borders of the grid: left, bottom, right, top.
+    pub bounds: [f32; 4],
+    /// The box of the figure in it, which fills that of the piece.
+    pub ink: [f32; 4],
+    /// Row by row from the top. The middle one of the first three keeps corners sharp, the last is the true distance.
+    pub grid: &'a [[f32; 4]],
 }
 
 /// The flat top of an object's box. It is met from both sides, its normal points up.

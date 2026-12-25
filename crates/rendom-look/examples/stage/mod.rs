@@ -281,6 +281,7 @@ impl<'a> Player<'a> {
                     shapes: rendom_geometry::Shapes {
                         of: o.shapes.0,
                         list: o.shapes.1,
+                        letters: None,
                     },
                 })
                 .collect(),

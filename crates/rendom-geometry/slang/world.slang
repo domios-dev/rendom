@@ -5,7 +5,14 @@
 #ifndef SHAPES
 #define SHAPES 0
 #endif
+// LETTERS 1: some of the shapes are words, see letters.slang. Only together with SHAPES.
+#ifndef LETTERS
+#define LETTERS 0
+#endif
 #include "carve.slang"
+#if LETTERS
+#include "letters.slang"
+#endif
 import hit;
 import piece;
 import film;
@@ -466,6 +473,24 @@ void nearestShapes(uint kind, Ray ray, bool any, inout Found best, inout Carving
         {
             uint row = q.CandidateInstanceID();
             bool known = row == comes_from;
+#if LETTERS
+            // words are not convex: whoever has left them may meet them again
+            if (isLetters(shape_of[row]))
+            {
+                if (!all(asked != row)) continue;
+                asked = uint4(row, asked.xyz);
+                Shaped s = {};
+                s.own = ownRay(ray, row, at_rest);
+                s.near = roundingAt(ray.from, ray.travelled);
+                Written m = meetWord(wordOf(shape_of[row], s.own.block.size), s.own.from, s.own.way, end, ray.travelled, params.pixel, known, comes_inside);
+                carving.any = carving.any || m.asked;
+                carving.ran_out = carving.ran_out || m.ran_out;
+                if (m.hit) take(best, s, row, at_rest, m.t, m.normal, m.leaves);
+                if (any && best.row != NO_PIECE) return;
+                end = min(end, best.t);
+                continue;
+            }
+#endif
             if (all(asked != row) && !(known && !comes_inside))
             {
                 asked = uint4(row, asked.xyz);

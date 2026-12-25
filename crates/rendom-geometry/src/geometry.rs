@@ -196,6 +196,8 @@ pub struct Now {
     relief: [BufferId; 2],
     /// `shape_of` and the other three, as in shape.slang.
     bodies: Option<([BufferId; 4], f32, bool)>,
+    /// `letters` and `letter_grid`, as in letters.slang.
+    words: Option<[BufferId; 2]>,
     planes: BufferId,
     plane_count: u32,
     counts: BufferId,
@@ -354,7 +356,10 @@ impl Geometry {
         ];
         let bodies = Bodies::new(gpu, world)?;
         let shaped = u32::from(bodies.is_some());
-        let sources = sources.map(|source| source.define("SHAPES", shaped));
+        let mut sources = sources.map(|source| source.define("SHAPES", shaped));
+        if bodies.as_ref().is_some_and(|bodies| bodies.words.is_some()) {
+            sources = sources.map(|source| source.define("LETTERS", 1));
+        }
         let kernels = FrameKernels::new(&sources, compile)?;
 
         let mut rest: Vec<PieceRest> = Vec::new();
@@ -456,9 +461,12 @@ impl Geometry {
         self.steps = steps.max(1);
     }
 
-    /// Memory of the shapes, in bytes: a number for each piece, and the planes and edges of each different body.
+    /// Memory of the shapes, in bytes: a number for each piece, the planes and edges of each different body, and the
+    /// layers of letters.
     pub fn shape_bytes(&self) -> u64 {
-        let buffers = self.bodies.iter().flat_map(|b| &b.buffers);
+        let words = self.bodies.iter().flat_map(|b| &b.words);
+        let words = words.flat_map(|w| &w.buffers);
+        let buffers = self.bodies.iter().flat_map(|b| &b.buffers).chain(words);
         buffers.map(Buffer::size).sum()
     }
 
@@ -530,6 +538,8 @@ impl Geometry {
         let bodies = self.bodies.as_ref();
         let bodies = bodies.map(|b| (b.buffers.each_ref().map(|b| g.buffer(b)), b.widest, b.boxes));
         let shape_of = bodies.map(|(buffers, ..)| buffers[0]);
+        let words = self.bodies.as_ref().and_then(|b| b.words.as_ref());
+        let words = words.map(|w| w.buffers.each_ref().map(|b| g.buffer(b)));
         let stamp = g.buffer(&self.landed.stamp);
         let rows: Vec<u32> = landed.iter().map(|n| *n as u32).collect();
         let l = &mut self.landed;
@@ -583,6 +593,7 @@ impl Geometry {
             landed,
             relief: [0, 1].map(|i| g.buffer(&self.relief[i])),
             bodies,
+            words,
             planes: g.buffer(&self.planes),
             plane_count: self.plane_count,
             counts,
@@ -893,6 +904,11 @@ impl Now {
         let mut pass = g.pass(name, kernel);
         if let Some((buffers, ..)) = self.bodies {
             for (name, buffer) in crate::bodies::NAMES.into_iter().zip(buffers) {
+                pass = pass.read(name, buffer);
+            }
+        }
+        if let Some(words) = self.words {
+            for (name, buffer) in crate::letters::NAMES.into_iter().zip(words) {
                 pass = pass.read(name, buffer);
             }
         }
