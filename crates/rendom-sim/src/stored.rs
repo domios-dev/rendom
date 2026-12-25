@@ -100,6 +100,9 @@ pub struct Manifest {
     pub length: Tick,
     /// Whether everything rested at the end.
     pub rests: bool,
+    /// Pieces that still moved at the end.
+    #[serde(default)]
+    pub moving: usize,
     /// Pieces that fell out of the scene, below everything.
     pub lost: usize,
     /// Number of pieces.

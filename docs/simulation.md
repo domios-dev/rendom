@@ -22,7 +22,8 @@ What we added (`crates/rendom-sim/src/solver.rs`):
 
 - **Contact with the field.** Spots on the skin of a stone ask the grid for distance and way out. At most four of them hold the stone, and those of the step before are preferred. Without that, one stone in ten crept over uneven ground for ever.
 - **Stiffer contacts** (90 instead of 30 Hz): the deepest overlap of two stones fell from 67 to 9 mm at the same cost.
-- **Stones stick** when they are almost still, and one that moved less than 0.3 mm is stored where it was. The engine lets a heap rest only as a whole.
+- **A heap comes to rest.** The engine lets it rest only as a whole, and it holds a piece by other corners in each step, so the last ones creep for ever. Therefore: what has come less than 2 mm since the last stored frame loses its speed; what has come less than 1 cm in a second sleeps, and wakes when something that touches it moves; once 95 of 100 stones lie still, the others lose speed more and more as long as they touch something.
+- **No speed out of nothing.** A stone squeezed into a heavy lump was shot out of a quiet heap with up to 12 m/s. Now nothing gets faster by a push than it was, plus twice what pushed it.
 - **It is saved as a whole** after each second. Set up anew from places and speeds it forgets the forces between the stones, and the heap shivers.
 
 ## Mortar, by trial
@@ -34,7 +35,7 @@ Neighbours that touch hold together until a pull or a shear is beyond the streng
 | The untouched tower after 1 s | its top has sunk by 245 mm | 1 mm |
 | Work for that second | 6.6 s | 1.9 s |
 | Blown at the foot | the wall is drawn out like rubber before it tears | it tears at once |
-| Work for each second of the fall | 9 s | 3 s |
+| Work for each second of the fall | 9 s | 2 to 3 s |
 
 **Decision: lumps** (`crates/rendom-sim/src/mortar.rs`). What the joints inside a lump carry is calculated from the hits outside: the lump is taken as a net of stones and slightly soft joints, solved by conjugate gradients. A joint that carries too much breaks, and a lump whose joints no longer reach from one end to the other becomes two. No foreign code; the method is textbook.
 
@@ -49,15 +50,17 @@ Neighbours that touch hold together until a pull or a shear is beyond the streng
 
 | | 10,000 stones | 100,000 stones |
 |---|---|---|
-| Until everything rests | 18 s of film | not wholly within 20 s: 309 of 100,000 still moved more than 1 mm in the last one; after 8 s 744 |
-| Work | 18 s | 336 s for 20 s, about 16 s for each second and 33 s for the first |
-| On the disk | 296 MB | 3.4 GB for 20 s; with `seconds` 8 about 1.6 GB |
-| Reading one moment alone | 0.7 ms | 13 ms |
-| Deepest corner in the ground | 16 mm, 7 stones deeper than 10 mm | 38 mm, 311 stones deeper than 10 mm |
-| Stone in stone: median, 99 of 100, most | 0.2, 3.1, 12 mm | 0.3, 6.7, 39 mm |
-| Moving more than 1 mm in the last second | 4 | 309 |
+| Until everything rests | 13 s of film | not wholly within 20 s: 11 stones still moved |
+| Work | 11 s | 286 s for 20 s |
+| On the disk | 227 MB | 3.2 GB |
+| Reading one moment alone | 0.6 ms | 8 ms |
+| Deepest corner in the ground | 19 mm, 7 stones deeper than 10 mm | 42 mm, 316 stones deeper than 10 mm |
+| Stone in stone: median, 99 of 100, most | 0.2, 3.2, 14 mm | 0.3, 6.8, 38 mm |
+| Moving more than 1 mm in the last second | none | 53 |
 
-@@FILM@@
+Loose stones, without `mortar`. A tower in mortar takes two to three times the work while it breaks; with 100,000 stones the blow and the first second took 257 s on a busy machine, and more was not tried.
+
+The film `examples/pile` (a tower of 10,000 stones, 32 m high, `burst` 19 at one foot, `mortar` 0.7): all rests after 13 s of film, calculated in 21 s, 221 MB.
 
 **Tolerance.** A resting stone moves less than 10 mm in the last second before the end and not at all after it. A corner may stand 2 cm in the ground where the ground has a sharp fold, because the grid rounds it (its cells are half the edge of a middling stone).
 
@@ -70,7 +73,7 @@ Neighbours that touch hold together until a pull or a shear is beyond the streng
 - Pressure alone breaks no stone and no joint, only pull and shear do.
 - The same bits are proven on this machine. On another processor a new bake should agree, but that was not tried; the stored result can be copied there instead, and then it only draws.
 - The distance field is sampled by the card. Another card may give other last digits and thus another bake; a stored one stays good.
-- With 100,000 stones a few hundred never come wholly to rest, so the heap is stopped after 20 s or where `seconds` says. That end is a stop of single stones by some centimetres a second at most, not of the heap.
+- With 100,000 stones a few still creep after 20 s, and the heap is stopped there or where `seconds` says. `rendom bake` says how many (`moving`) and how to give it longer.
 - Stones themselves do not break or float.
 
 ## Water splash and smoke
