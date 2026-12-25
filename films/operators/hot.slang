@@ -14,7 +14,7 @@ Surface film_surface(Hit hit, float pixel, FilmMoment moment)
     Surface s = plainSurface(colour * (1.0 + 0.10 * fine.height), 0.85, hit.normal);
     float heat = piece_heat(hit);
     // red first, then orange; the pattern stays to be seen in it
-    s.glow = filmValue(LOOK_GLOW) * heat * heat * lerp(float3(1.0, 0.10, 0.01), float3(1.0, 0.42, 0.10), heat)
-           * (0.55 + 0.45 * saturate(0.5 - wide.height));
+    s.glow = filmValue(LOOK_GLOW) * heat * heat * heat * lerp(float3(1.0, 0.10, 0.01), float3(1.0, 0.42, 0.10), heat)
+           * (0.25 + 1.2 * saturate(0.5 - wide.height));
     return s;
 }

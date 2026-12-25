@@ -268,6 +268,10 @@ fn landed_rows_are_right_for_every_motion_also_with_a_later_fall() {
     let late = table.clone().with("birth", Column::I32(births.collect()));
     let some = |name: &str, graph: &Graph| -> usize {
         let mut some = 0;
+        // These touch only the pieces that meet something, and which ones that will be nobody knows beforehand. So they may
+        // count too few, never too many: the light memory would keep what moves.
+        let meets = graph.nodes.iter().any(|node| matches!(node.operator.as_str(), "follow" | "attract"));
+        let right = |counted: usize, resting: usize| if meets { counted <= resting } else { counted == resting };
         for table in [&table, &late] {
             let motion = Motion::new(table, graph, &strikes()).unwrap();
             for tick in ticks(150) {
@@ -276,11 +280,12 @@ fn landed_rows_are_right_for_every_motion_also_with_a_later_fall() {
                     now.iter().take_while(|now| now.at_rest == 1).count()
                 };
                 let landed = motion.landed(tick, tick);
-                assert_eq!(landed, resting(tick.0), "{name} {tick:?}");
+                assert!(right(landed, resting(tick.0)), "{name} {tick:?}: {landed} {}", resting(tick.0));
                 // Over a shutter: exactly those that rest at both ends and never move between.
                 let close = tick.0 + 1_000;
                 let both = resting(tick.0).min(resting(close));
-                assert_eq!(motion.landed(tick, Tick(close)), both, "{name} {tick:?}");
+                let counted = motion.landed(tick, Tick(close));
+                assert!(right(counted, both), "{name} {tick:?}: {counted} {both}");
                 some += usize::from(landed > 0 && landed < 400);
                 // To the end of the film: a later fall counts now already.
                 let ever = landed_rows(table, graph, &strikes(), tick).unwrap();
@@ -700,7 +705,7 @@ fn operators_and_graphs_survive_text_and_back() {
         names,
         [
             "arrival", "hang", "strike", "stop", "fall", "swap", "grow", "noise",
-            "simulate"
+            "follow", "attract", "shatter", "simulate"
         ]
     );
     assert_eq!(serde_json::to_string(&Kind::Turn).unwrap(), "\"turn\"");
