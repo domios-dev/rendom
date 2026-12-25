@@ -20,7 +20,7 @@ RWStructuredBuffer<float> shone_sum;
 
 void add_mirrored(uint at, uint from)
 {
-    if (add.calms != 0 && front[from].w > 0.0) mirrored[at] += float4(max(light[from] - front[from].rgb, 0.0), 1.0);
+    if (add.calms != 0 && front[from].w > 0.0) mirrored[at] += float4(max(light[from] - front[from].rgb, 0.0), front[from].w);
 }
 #if SOFTENS
 // for soften.slang: its light, the colour it falls on, and where the face is

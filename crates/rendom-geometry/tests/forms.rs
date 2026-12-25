@@ -7,6 +7,10 @@ use rendom_gpu::{Device, DeviceOptions};
 use rendom_graph::{Graph, Kernels, Runner};
 use rendom_kit::Shape;
 use rendom_shader::Compiler;
+use std::sync::{Mutex, PoisonError};
+
+/// One device for a process, so one test at a time.
+static ONE: Mutex<()> = Mutex::new(());
 
 struct Dice(u32);
 impl Dice {
@@ -112,6 +116,7 @@ fn sixty_named_shapes_are_met_where_their_plain_versions_are() {
         validation: true,
         ..Default::default()
     };
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
     let gpu = Device::new(options).unwrap();
     let mut kernels = Kernels::new(&gpu, Compiler::new());
     let mut geometry = Geometry::new(&gpu, &mut kernels, &world).unwrap();
@@ -318,6 +323,7 @@ fn a_shape_reads_its_own_layers() {
         validation: true,
         ..Default::default()
     };
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
     let gpu = Device::new(options).unwrap();
     let mut kernels = Kernels::new(&gpu, Compiler::new());
     let mut geometry = Geometry::new(&gpu, &mut kernels, &world).unwrap();
