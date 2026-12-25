@@ -19,7 +19,6 @@ Surface film_surface(Hit hit, float pixel, FilmMoment moment) {
 
 ```sh gpu
 rendom scene new --name shader_demo --by anna
-rendom clock set end 2 --by anna
 rendom scene set looks.lit.kind material.film looks.lit.surface glow.slang looks.lit.values.glow [2,0.8,0.1] --by anna
 rendom scene add keep class=tower size=[10,10,18] on=ground look=lit --by anna
 rendom frame --scene scene.json --at 0f

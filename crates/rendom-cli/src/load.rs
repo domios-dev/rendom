@@ -227,9 +227,20 @@ impl Laid {
 
     /// The same for a scene that is not in the file, such as one that is about to be written.
     pub fn of(scene: &Value, path: &Path, strikes: &Strikes) -> Result<Self, Error> {
+        Self::of_with_tables(scene, path, strikes, BTreeMap::new())
+    }
+
+    /// The same as [`Self::of`], substituting `extra_tables` in memory for objects whose built-in
+    /// tables were generated in memory (used by `--dry-run` so no `.rtab` files are written).
+    pub fn of_with_tables(
+        scene: &Value,
+        path: &Path,
+        strikes: &Strikes,
+        extra_tables: BTreeMap<String, rendom_core::Table>,
+    ) -> Result<Self, Error> {
         let mut expanded = scene.clone();
         unfold_presets(&mut expanded)?;
-        Self::solve(scene.clone(), unfold_value(&expanded)?, path, strikes)
+        Self::solve_with_tables(scene.clone(), unfold_value(&expanded)?, path, strikes, extra_tables)
     }
 
     fn solve(
@@ -238,19 +249,36 @@ impl Laid {
         path: &Path,
         strikes: &Strikes,
     ) -> Result<Self, Error> {
+        Self::solve_with_tables(written, unfolded, path, strikes, BTreeMap::new())
+    }
+
+    fn solve_with_tables(
+        written: Value,
+        unfolded: Unfolded,
+        path: &Path,
+        strikes: &Strikes,
+        extra_tables: BTreeMap<String, rendom_core::Table>,
+    ) -> Result<Self, Error> {
         let folder = folder_of(path);
         let mut unfolded = unfolded.in_folder(folder);
         let mut plan_scene = written.clone();
         unfold_presets(&mut plan_scene)?;
         let old = rendom_parts::plan(&crate::commands::shown(path), &plan_scene, folder, &[])?.jobs;
-        let is_old = |name: &str| old.iter().any(|job| job.objects.iter().any(|o| o == name));
+        let is_old = |name: &str| {
+            !extra_tables.contains_key(name)
+                && old.iter().any(|job| job.objects.iter().any(|o| o == name))
+        };
         let objects = unfolded.scene.get_mut("objects").and_then(Value::as_array_mut);
         for object in objects.into_iter().flatten() {
             if object["name"].as_str().is_some_and(is_old) {
                 object["build"] = json!({"kind": "solid"});
             }
         }
-        let solved = unfolded.solve(strikes)?;
+        let solved = if extra_tables.is_empty() {
+            unfolded.solve(strikes)?
+        } else {
+            unfolded.solve_with_tables(strikes, extra_tables)?
+        };
         let mut faults = solved.scene.check_in(folder);
         faults.extend(rendom_look::check(&solved.scene));
         faults.extend(rendom_look::styles::check(&solved.scene));

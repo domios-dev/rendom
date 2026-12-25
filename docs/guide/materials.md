@@ -6,7 +6,6 @@ Give objects stone, rock, water, metal, plain paint, or glowing window surfaces 
 
 ```sh gpu
 rendom scene new --name stone_demo --by anna
-rendom clock set end 2 --by anna
 rendom scene set looks.slate.preset wet_slate looks.slate.values.soaked 0.7 looks.slate.values.snow 0.6 --by anna
 rendom scene add keep class=tower size=[10,10,9] on=ground look=slate --by anna
 rendom frame --scene scene.json --at 0f
@@ -24,7 +23,7 @@ rendom frame --scene scene.json --at 0f
 - `looks.<name>.values.warmth` / `glow` / `cast` (`pane`, defaults `2500` K, `1.9`, `1`): `1900` amber to `5200` white; `cast` `12`–`18` lights dark stone.
 - `looks.<name>.values.roughness` (`plain` default `0.6`, `water` `0.035`, `metal` `0.3`): `0.03` crisp mirror, `0.3` satin sheen, `0.9` matte chalk.
 
-What is there already: `rendom scene show`. All 8 surface kinds and 26 presets: `rendom guide list materials` and `rendom guide list presets`.
+What is there already: `rendom scene show` and `rendom scene show <look>` (shows every value in force). All 8 surface kinds and 26 presets: `rendom guide list materials` and `rendom guide list presets`.
 
 ## Picture
 
@@ -32,4 +31,4 @@ Run `rendom guide materials --picture` to write `materials.png` from the example
 
 ## Usual mistake
 
-- Turning `wet` (upward tops only, default `0.9`) instead of `soaked`, or spelling `color` instead of `colour` (`look.unknown_value`).
+- Spelling `color` instead of `colour` (`look.unknown_value`), or putting `snow` on a flat roof above eye level where the camera cannot see it.

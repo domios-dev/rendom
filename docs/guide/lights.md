@@ -6,7 +6,6 @@ Light a scene with key light, rim outlines, spotlight cones, and small point lam
 
 ```sh gpu
 rendom scene new --name light_demo --by anna
-rendom clock set end 2 --by anna
 rendom table make keep --builtin round_wall class=tower size=[10,10,20] on=ground --scene scene.json --by anna
 rendom scene set looks.rim.preset silver_rim looks.rim.values.strength 3 looks.rim.values.draw 5 --by anna
 rendom frame --scene scene.json --at 0f
@@ -24,7 +23,7 @@ rendom frame --scene scene.json --at 0f
 - `looks.<name>.values.draw` & `draw_wide` (`rim`, `key`, defaults `0`, `0.3`): `draw` `3`–`5` rims curved or angled edges; `draw_wide` `0.08` hairline to `0.6` broad.
 - `looks.<name>.values.place` & `angle` (`small`, `spot`, `angle` default `24` deg): `place` in metres; `18` tight beam, `50` wide wash (`beam` default `1`).
 
-Lights work on the whole scene by themselves (unlike material looks, which objects name with `keep.look`). Existing looks: `rendom scene show`. All values: `rendom guide list materials key` and `rendom guide list presets`.
+Lights work on the whole scene by themselves (unlike material looks, which objects name with `keep.look`). Existing looks and active values: `rendom scene show` and `rendom scene show <look>`. All values: `rendom guide list materials key` and `rendom guide list presets`.
 
 ## Picture
 

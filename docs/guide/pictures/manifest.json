@@ -1,21 +1,21 @@
 {
   "camera": {
-    "bytes": 44177,
-    "example_sha256": "128cf81cae1cbd60160478c22c8add3f1650ce2fd6d86072ae65c0800146aba2",
+    "bytes": 47404,
+    "example_sha256": "bef68204bbe7444f4faf5a617f69cc72de559a33276e52f4effa5b5f2a9f0370",
     "height": 347,
     "width": 195
   },
   "changing": {
     "bytes": 49804,
-    "example_sha256": "7c363b1bc9dea371feed22eeef9cff50757433d2f99ad5b87efb996584443b57",
+    "example_sha256": "b373a1b8904782755a4221311ce953bf8d93b1fd0566053f23980275bec1c1b4",
     "height": 347,
     "width": 195
   },
   "clock": {
-    "bytes": 49179,
+    "bytes": 19827,
     "example_sha256": "e2d1d3d3845de660080e3a60dae98de46e8904b607d1ca46d584411bad21012b",
-    "height": 390,
-    "width": 294
+    "height": 290,
+    "width": 540
   },
   "errors": {
     "bytes": 30693,
@@ -25,61 +25,61 @@
   },
   "finish": {
     "bytes": 61412,
-    "example_sha256": "e15dfebd1a70e86d12578043f838df276e8a58217179009fe2a895007f6950f9",
+    "example_sha256": "81eea97d60cbc051f151db5ed00c30175022468c2beeed08c3df25449fcfe7b7",
     "height": 347,
     "width": 195
   },
   "fog": {
     "bytes": 48536,
-    "example_sha256": "57ec8bb87a978a43d350fa08add19537c561057282e0ecb7f9e2bc29ed62b072",
+    "example_sha256": "ea3b27737a4878ec2a897c23674c2afd7923b307b3645cd3f549c9aee47dcac4",
     "height": 347,
     "width": 195
   },
   "lights": {
     "bytes": 45358,
-    "example_sha256": "a816ffced788cc5714003a828eb2b96702cbafad34ea70c15e89b10cfd1e2a72",
+    "example_sha256": "afc87816f6097a21b3d49baa6fe519f5b8499ec7d04f66db2de56537bbaac652",
     "height": 295,
     "width": 166
   },
   "looking": {
     "bytes": 45731,
-    "example_sha256": "a6f2fbc91730681d6a0d2d35ceb863ce83c78fc587dac965e141ea5375cb89aa",
+    "example_sha256": "15ade4ee111c4e7f739f243062e57989f0b9b02f307fb8920a455f80d125d658",
     "height": 347,
     "width": 195
   },
   "materials": {
     "bytes": 50560,
-    "example_sha256": "acef2efaf68052fe6726bdaad9b2400f144bad54689eea087a8a6d9e37f88c71",
+    "example_sha256": "9092945b0004c164242cbb15f825b6342b86ef1e8ce55fed589d776f4d2d1402",
     "height": 347,
     "width": 195
   },
   "motions": {
-    "bytes": 55152,
-    "example_sha256": "bc5ad849080213de9bcaa6a191e6d9da3a45406f3594518477d511349201460d",
+    "bytes": 52541,
+    "example_sha256": "916a7e2b1befd5fd1336308a480d2216099cd4cc322811a4defd9674ce624e7e",
     "height": 275,
     "width": 390
   },
   "parts": {
     "bytes": 47479,
-    "example_sha256": "de283f355dae8b056cf7526322782dceec45a8358f0ceff4cf0b5fc2074e85c6",
+    "example_sha256": "131d9b530e3fdf95cf17ddd15bbaff370c94a4db7a1ff96621dd210340b9f20c",
     "height": 347,
     "width": 195
   },
   "pictures": {
     "bytes": 49058,
-    "example_sha256": "1d864c833e8d74d4c3b7769090940e50695d5af091689b527d325e85fc32ad15",
+    "example_sha256": "f84df4c0377318f99b040d3f17a57c369b863523d44b378a3cf0cfe31dce559c",
     "height": 295,
     "width": 166
   },
   "places": {
     "bytes": 46584,
-    "example_sha256": "735d2805de763d055cba80aca2be7cd9684958c7ec042d9d4a0719ed260f0a0b",
+    "example_sha256": "3c3cfb5b45800e535df7bdcb409a6d85ae50ec5318be14bfd8c5dc4bd4f8a4c7",
     "height": 347,
     "width": 195
   },
   "rendering": {
     "bytes": 45048,
-    "example_sha256": "79360748be0ed568e77fc9ebed875f4e60f08dcd62f9b644ec3f116866e4fc5a",
+    "example_sha256": "b6bb067ec811358b604010251cf3db7f226e164ffd0198a3263dbd849896b78e",
     "height": 295,
     "width": 166
   },
@@ -91,13 +91,13 @@
   },
   "shaders": {
     "bytes": 54041,
-    "example_sha256": "994d754310638d44c56209bb9b7a549ea8dcc583b120e0d5d9a015863ddb2704",
+    "example_sha256": "5892c1f32b2a6145c0cfd748a9c19f03d7d7edef496c048b890a0e70c490ff8d",
     "height": 347,
     "width": 195
   },
   "sheets": {
     "bytes": 60392,
-    "example_sha256": "850e8456f2f14a27d8ca9eabab3a15000f16ff9454d3d94df4d13b7d55fa38a6",
+    "example_sha256": "59098e7d81a0c74d226c11965f4511834474b61a881def37c5dbd0396afc51ed",
     "height": 247,
     "width": 332
   },
@@ -108,26 +108,26 @@
     "width": 540
   },
   "sky": {
-    "bytes": 46649,
-    "example_sha256": "07883ed0db8c3f07ed2e733a4689730023ad1d38b261c34178bfc5cded12a6fe",
+    "bytes": 50610,
+    "example_sha256": "41d6572c05e203dfae42b851a3e0a8025f42220feaac79330033d273d6cf6fe9",
     "height": 347,
     "width": 195
   },
   "start": {
     "bytes": 46878,
-    "example_sha256": "96265939708ccc7a0aa43bd588ecdfa26c2e23013e1f42616055f43430603230",
+    "example_sha256": "e055620f83b0137be04f7112705e9571dbc27f177e7ff0eff1269a9b9451cb79",
     "height": 295,
     "width": 166
   },
   "tables": {
-    "bytes": 45129,
-    "example_sha256": "07b81bbda9f655c4e859673b8ddbb12a194c7e66928948bcf5cc4d1a76342e9f",
+    "bytes": 44867,
+    "example_sha256": "ec7faae16c3687d94b439d374933dee1d7c3137eb1145436d2ee483d14e9df75",
     "height": 295,
     "width": 166
   },
   "time": {
     "bytes": 53318,
-    "example_sha256": "efab66225b297633eb6099d4c7c68bde65c91825fdc0925c87bbe99ab848e940",
+    "example_sha256": "71aa38924dfade66294c8cba73c29b47e83f47384f8329075ab34ed2160229aa",
     "height": 234,
     "width": 332
   },
