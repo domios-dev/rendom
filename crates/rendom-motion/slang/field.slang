@@ -48,7 +48,8 @@ float4 fieldOut(Shape shape, float3 place, int tick)
 #if FIELD
     FilmMoment now = { tick, moment.frame };
     float3 wide = abs(place);
-    float e = max(5e-4, 1e-5 * max(wide.x, max(wide.y, wide.z)));
+    // smaller, and the last bits of the four distances would turn the way
+    float e = max(2e-3, 2e-5 * max(wide.x, max(wide.y, wide.z)));
     float3 slope = float3(0.0);
     for (uint i = 0; i < 4; i++)     // the corners of a tetrahedron
     {
@@ -98,5 +99,37 @@ float3 fieldClear(Shape shape, float3 place, float room, int tick)
         place += f.xyz * (room - f.w);
     }
     return place;
+}
+
+// A place that many steps are added to, with what the last one lost: see `Sum` and `led` in src/field.rs.
+struct Sum
+{
+    float3 place;
+    float3 lost;
+
+    [mutating] void plus(float3 way)
+    {
+        precise float3 more = way + lost;
+        precise float3 next = place + more;
+        precise float3 came = next - place;
+        precise float3 left = more - came;
+        place = next;
+        lost = left;
+    }
+};
+
+// Goes `way` and out of the surface if that is too near; true if it was.
+bool fieldLed(Shape shape, inout Sum sum, float3 way, float room, int tick)
+{
+    sum.plus(way);
+    if (fieldFar(shape, sum.place, tick) - room >= 0.0) return false;
+    for (uint i = 0; i < NEARER; i++)
+    {
+        float4 f = fieldOut(shape, sum.place, tick);
+        // the first push is always given in full: whether a place is good to `CLOSE` hangs on the last bit
+        if (i > 0 && f.w - room >= -CLOSE) break;
+        sum.plus(f.xyz * (room - f.w));
+    }
+    return true;
 }
 #endif

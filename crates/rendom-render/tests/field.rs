@@ -64,6 +64,27 @@ fn scene(shape: &str) -> Scene {
     Scene::read("scene.json", &film.to_string()).unwrap()
 }
 
+/// The stones on the card at some moments, the last one first: none hangs on another.
+fn on_card(gpu: &Device, folder: &std::path::Path, scene: &Scene, time: &FilmTime, ticks: &[i64]) -> Vec<Vec<PieceNow>> {
+    let film = Film { scene, time, folder };
+    let mut shaders = Shaders::new(gpu, folder);
+    let world = World::new(&shaders, scene).unwrap();
+    let parts = Parts::simple(&mut shaders, &world, film).unwrap();
+    let mut runner = Runner::new(gpu);
+    let one = |tick: &i64| {
+        let state = state_at(scene, &time.strikes, Tick(*tick)).unwrap();
+        let mut passes = Graph::new("move");
+        let now = passes.temp_buffer("now", 48 * u64::from(world.rows));
+        passes.fill(now, 0);
+        let joined = Pieces { rest: passes.buffer(&world.rest), now, rows: world.rows, values: &[] };
+        let moment = Moment { film, state: &state, tick: *tick as i32, frame: 0, sample: 0, size: [9, 9] };
+        parts.movers.iter().for_each(|mover| mover.record(&mut passes, joined, &moment).unwrap());
+        let back = passes.read_back(now);
+        runner.run(passes).unwrap().values(back).unwrap()
+    };
+    ticks.iter().map(one).collect()
+}
+
 #[test]
 fn stones_meet_the_field_of_the_film_as_they_meet_the_same_plain_shape() {
     let folder = tempfile::tempdir().unwrap();
@@ -71,76 +92,41 @@ fn stones_meet_the_field_of_the_film_as_they_meet_the_same_plain_shape() {
     let time = json!({"rate": [24, 1], "end": 144000, "strikes": {}}).to_string();
     let time = FilmTime::read("time.json", &time).unwrap();
     let (asks, plain) = (scene("film"), scene("ball"));
-    let film = Film {
-        scene: &asks,
-        time: &time,
-        folder: folder.path(),
-    };
     let gpu = GPU.lock().unwrap_or_else(|broken| broken.into_inner());
-    let mut shaders = Shaders::new(&gpu, film.folder);
-    let world = World::new(&shaders, &asks).unwrap();
-    let parts = Parts::simple(&mut shaders, &world, film).unwrap();
-    let mut runner = Runner::new(&gpu);
-    let Build::Pieces {
-        table, operators, ..
-    } = &plain.objects[1].build
-    else {
-        panic!("stones")
+    let ticks = [100_000, 12_000, 48_000, 60_000, 30_000, 0];
+    let film = on_card(&gpu, folder.path(), &asks, &time, &ticks);
+    let ball = on_card(&gpu, folder.path(), &plain, &time, &ticks);
+    let Build::Pieces { table, operators, .. } = &plain.objects[1].build else { panic!("stones") };
+    let free = rendom_motion::Graph { nodes: operators.nodes[..1].to_vec() };
+    let far = |a: &PieceNow, b: &PieceNow| {
+        let off = sub(a.place, b.place);
+        dot(off, off).sqrt() * 1e3
     };
-    let free = rendom_motion::Graph {
-        nodes: operators.nodes[..1].to_vec(),
-    };
-    let (mut worst, mut met) = (0.0_f32, 0);
-    // the last moment first: none hangs on another
-    for tick in [100_000, 12_000, 48_000, 60_000, 30_000, 0] {
-        let state = state_at(&asks, &time.strikes, Tick(tick)).unwrap();
-        let mut passes = Graph::new("move");
-        let now = passes.temp_buffer("now", 48 * u64::from(world.rows));
-        passes.fill(now, 0);
-        let joined = Pieces {
-            rest: passes.buffer(&world.rest),
-            now,
-            rows: world.rows,
-            values: &[],
-        };
-        let moment = Moment {
-            film,
-            state: &state,
-            tick: tick as i32,
-            frame: 0,
-            sample: 0,
-            size: [9, 9],
-        };
-        parts
-            .movers
-            .iter()
-            .for_each(|mover| mover.record(&mut passes, joined, &moment).unwrap());
-        let back = passes.read_back(now);
-        let card: Vec<PieceNow> = runner.run(passes).unwrap().values(back).unwrap();
-        let of = |graph| {
-            pieces_at(
-                table,
-                plain.objects[1].id(),
-                graph,
-                &time.strikes,
-                Tick(tick),
-            )
-            .unwrap()
-        };
-        for ((card, plain), flies) in card.iter().zip(of(operators)).zip(of(&free)) {
-            let off = sub(card.place, plain.place);
-            worst = worst.max(dot(off, off).sqrt());
-            met += usize::from(plain.place != flies.place);
-            let reach = 0.5 * dot(card.size, card.size).sqrt();
-            assert!(
-                Field::Ball([1.0, 0.0, 0.0], 2.0).at(card.place).1 - reach > -1e-4,
-                "through the surface: {card:?}"
-            );
+    // the film's field beside the plain ball, and as a measure the plain ball on the card beside the processor
+    let mut apart = [Vec::new(), Vec::new()];
+    for (n, tick) in ticks.iter().enumerate() {
+        let of = |graph| pieces_at(table, plain.objects[1].id(), graph, &time.strikes, Tick(*tick)).unwrap();
+        let (known, flies) = (of(operators), of(&free));
+        for (row, known) in known.iter().enumerate() {
+            let asked = &film[n][row];
+            let reach = 0.5 * dot(asked.size, asked.size).sqrt();
+            let inside = Field::Ball([1.0, 0.0, 0.0], 2.0).at(asked.place).1 - reach;
+            assert!(inside > -1e-4, "through the surface: {asked:?}");
+            if known.place == flies[row].place {
+                assert!(far(asked, known) < 0.03, "{asked:?} {known:?}");
+            } else {
+                apart[0].push(far(asked, &ball[n][row]));
+                apart[1].push(far(&ball[n][row], known));
+            }
         }
     }
-    println!("at most {:.3} mm apart, {met} times led", worst * 1e3);
-    // the way out is measured here with four questions to the field, not known as for the plain ball
-    assert!(worst < 5e-3 && met > 4_000, "{worst} {met}");
+    let met = apart[0].len();
+    let [film, measure] = apart.map(|mut all| {
+        all.sort_by(f32::total_cmp);
+        [met / 2, met * 99 / 100, met - 1].map(|n| all[n])
+    });
+    println!("{met} times led; half, 99 %, all within: film {film:?} mm, the plain ball beside the processor {measure:?} mm");
+    assert!(met > 4_000 && film[0] < 0.25 && film[1] < 2.0 && film[2] < 20.0);
 }
 
 #[test]

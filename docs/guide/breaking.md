@@ -6,9 +6,9 @@ Let a blow break a thing into parts that fit exactly, lead them round a shape, d
 
 ```sh gpu
 rendom scene new --name breaking_demo --by anna
-rendom table make keep --builtin wall class=wall size=[6,0.6,4] on=ground with.stone=1.2 with.course=0.6 --by anna
-rendom scene motion add keep break at=0.5 from=[0,1,0] speed=9 --by anna
-rendom scene motion add keep attract at=1.2 to=point middle=[0,-3,3] takes=1 --by anna
+rendom table make keep --builtin wall class=wall size=[14,1,13] on=ground with.stone=2 with.course=1 --by anna
+rendom scene motion add keep break at=0.5 from=[0,1,0] reach=4 speed=14 grain=0.3 --by anna
+rendom scene motion add keep attract at=1.2 to=point middle=[0,-3,6] takes=1 --by anna
 rendom frame --at 0.8 --out out/breaking.png
 ```
 

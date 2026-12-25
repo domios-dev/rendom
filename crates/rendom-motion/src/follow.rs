@@ -14,7 +14,7 @@
 //! beside its old way in one step.
 
 use crate::evaluate::{Needs, Step, Ticks, Window};
-use crate::field::{self, Field};
+use crate::field::{self, Field, Sum};
 use crate::operator::{Node, Operator, ParameterKind as P, Value};
 use rendom_core::attribute::Kind;
 use rendom_core::math::{add, scale, sub};
@@ -131,38 +131,34 @@ pub(crate) fn step<'a>(needs: &Needs<'a>) -> Option<Step<'a>> {
         }
         let whole = (since - 1).min(i64::from(STEPS) * i64::from(length)) as i32 / length;
         let mut last = before(at).place;
-        let mut place = last;
+        let mut sum = Sum::new(last);
+        let mut met = false;
         'story: for i in 1..=whole + 1 {
             let next = match i <= whole {
                 true => before(at + i * length).place,
                 false => now.place,
             };
-            // as long as nothing was met the piece is where the nodes before say, to the bit
-            let there = match place == last {
-                true => next,
-                false => add(place, sub(next, last)),
-            };
+            let on = sub(next, last);
             last = next;
-            let way_on = sub(there, place);
             // farther away than it goes: it can meet nothing
-            if field.at(there).1 - room >= field::length(way_on) {
-                place = there;
-                continue;
-            }
-            let mut met = false;
-            for piece in 1..=pieces {
-                let goal = match piece == pieces && !met {
-                    true => there,
-                    false => add(place, scale(way_on, 1.0 / pieces as f32)),
-                };
-                place = field.clear(goal, room);
-                met |= place != goal;
-                if way == 1 && met {
-                    break 'story;
+            if field.at(add(sum.place, on)).1 - room < field::length(on) {
+                for _ in 0..pieces {
+                    let (there, hit) = field.led(sum, scale(on, 1.0 / pieces as f32), room);
+                    sum = there;
+                    met |= hit;
+                    if way == 1 && met {
+                        break 'story;
+                    }
                 }
+            } else if met {
+                sum = sum.plus(on);
+            }
+            // as long as nothing was met the piece is where the nodes before say, to the bit
+            if !met {
+                sum = Sum::new(next);
             }
         }
-        now.place = place;
+        now.place = sum.place;
         now
     }))
 }

@@ -15,25 +15,27 @@ FollowOut follow<Before : IBefore>(FollowIn my, Before before)
     int length = max(my.lasts / STEPS, 1);
     int pieces = min((length + PIECE - 1) / PIECE, PIECES);
     int whole = int(min(since - 1, int64_t(STEPS) * length)) / length;
-    float3 last = before.place(my.at), place = last;
+    float3 last = before.place(my.at);
+    Sum sum = { last, float3(0.0) };
+    bool met = false;
     for (int i = 1; i <= whole + 1; i++)
     {
         int tick = i <= whole ? my.at + i * length : my.tick;
         float3 next = i <= whole ? before.place(tick) : my.place;
-        // as long as nothing was met the piece is where the nodes before say, to the bit
-        float3 there = all(place == last) ? next : place + (next - last);
+        float3 on = next - last;
         last = next;
-        float3 way_on = there - place;
         // farther away than it goes: it can meet nothing
-        if (fieldFar(shape, there, tick) - room >= length3(way_on)) { place = there; continue; }
-        bool met = false;
-        for (int piece = 1; piece <= pieces; piece++)
+        if (fieldFar(shape, sum.place + on, tick) - room < length3(on))
         {
-            float3 goal = piece == pieces && !met ? there : place + way_on * (1.0 / pieces);
-            place = fieldClear(shape, goal, room, tick);
-            met = met || any(place != goal);
-            if (way == 1 && met) return { place };
+            for (int piece = 0; piece < pieces; piece++)
+            {
+                met = fieldLed(shape, sum, on * (1.0 / pieces), room, tick) || met;
+                if (way == 1 && met) return { sum.place };
+            }
         }
+        else if (met) sum.plus(on);
+        // as long as nothing was met the piece is where the nodes before say, to the bit
+        if (!met) sum = { next, float3(0.0) };
     }
-    return { place };
+    return { sum.place };
 }

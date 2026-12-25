@@ -103,6 +103,24 @@ impl Field {
         place
     }
 
+    /// [`Field::clear`] for a story of many steps: goes `way` from a place, and out of the surface if that is too near.
+    /// Says whether it was.
+    pub(crate) fn led(&self, from: Sum, way: Vec3, room: f32) -> (Sum, bool) {
+        let mut sum = from.plus(way);
+        let mut met = false;
+        for _ in 0..NEARER {
+            let (out, far) = self.at(sum.place);
+            // the first push is always given in full: whether a place is good to `CLOSE` hangs on the last bit
+            let good = if met { -CLOSE } else { 0.0 };
+            if far - room >= good {
+                break;
+            }
+            sum = sum.plus(scale(out, room - far));
+            met = true;
+        }
+        (sum, met)
+    }
+
     /// The same for a place that is nearer than `room`; every other stays, bit for bit.
     pub(crate) fn clear(&self, mut place: Vec3, room: f32) -> Vec3 {
         for _ in 0..NEARER {
@@ -123,4 +141,24 @@ pub(crate) const CLOSE: f32 = 2e-5;
 
 pub(crate) fn length(a: Vec3) -> f32 {
     (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
+}
+
+/// A place that many steps are added to. What the numbers of 32 bits lose at each one goes into the next, or the card and
+/// the plain version would part by a millimetre in some thousand steps on something as large as a house.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Sum {
+    pub place: Vec3,
+    lost: Vec3,
+}
+
+impl Sum {
+    pub(crate) fn new(place: Vec3) -> Self {
+        Self { place, lost: [0.0; 3] }
+    }
+
+    pub(crate) fn plus(self, way: Vec3) -> Self {
+        let way = add(way, self.lost);
+        let place = add(self.place, way);
+        Self { place, lost: sub(way, sub(place, self.place)) }
+    }
 }
