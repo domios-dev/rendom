@@ -139,6 +139,7 @@ pub(crate) struct Clay<'a> {
     bands: Vec<f32>,
     shaders: Vec<(String, Digest)>,
     costs: Vec<Cost>,
+    kernels: Vec<Kernel>,
     waited: Duration,
     caches: Vec<Bake>,
     notes: Vec<String>,
@@ -221,6 +222,7 @@ impl<'a> Clay<'a> {
         };
         let movers = mover::movers(&mut shaders, &world, film)?;
         let geometry = Geometry::bare(&mut shaders, &world, film)?;
+        world.at_hand = Vec::new();
         let raw = quality.way == Way::Raw;
         let rays = shaders.kernel(&shaders.engine("clay_rays.slang"))?;
         let shade = shaders.kernel(&shaders.engine("clay.slang").define("RAW", u32::from(raw)))?;
@@ -252,12 +254,17 @@ impl<'a> Clay<'a> {
             bands,
             shaders: shaders.files(),
             costs: shaders.costs(),
+            kernels: shaders.kernels(),
             waited,
             caches: baked.bakes().to_vec(),
             notes: baked.notes().to_vec(),
             pictures,
             world,
         })
+    }
+
+    pub(crate) fn learned(&mut self) -> (&mut Runner, &[Kernel]) {
+        (&mut self.runner, &self.kernels)
     }
 
     pub(crate) fn shaders(&self) -> &[(String, Digest)] {

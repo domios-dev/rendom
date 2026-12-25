@@ -1127,6 +1127,7 @@ name = "rendom-render"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "rayon",
  "rendom-core",
  "rendom-dust",
  "rendom-geometry",

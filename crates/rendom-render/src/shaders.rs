@@ -18,6 +18,8 @@ pub struct Shaders {
     folder: PathBuf,
     files: BTreeMap<String, Digest>,
     made: Vec<(String, Duration, bool, Kernel)>,
+    /// What each of them was made of. Objects that move alike ask for the same shader, each for itself.
+    sources: Vec<ShaderSource>,
     start: Instant,
 }
 
@@ -54,6 +56,7 @@ impl Shaders {
             folder,
             files: BTreeMap::new(),
             made: Vec::new(),
+            sources: Vec::new(),
             start: Instant::now(),
         }
     }
@@ -100,6 +103,9 @@ impl Shaders {
 
     /// Compiles and hands the shader to the driver.
     pub fn kernel(&mut self, source: &ShaderSource) -> Result<Kernel, Error> {
+        if let Some(i) = self.sources.iter().position(|made| made == source) {
+            return Ok(self.made[i].3.clone());
+        }
         let shader = self.compiler.compile(source).map_err(|error| {
             let mut error = of_card(error);
             let missing_include = error.message.contains("include file not found")
@@ -136,6 +142,7 @@ impl Shaders {
             self.files.insert(self.short(path), Digest::of(&bytes));
         }
         let kernel = self.gpu.kernel_ahead(&shader).map_err(of_card)?;
+        self.sources.push(source.clone());
         self.made.push((shader.name, shader.time, shader.from_cache, kernel.clone()));
         Ok(kernel)
     }
@@ -156,6 +163,11 @@ impl Shaders {
             kernel.wait().map_err(of_card)?;
         }
         Ok(self.start.elapsed())
+    }
+
+    /// All kernels so far. While somebody holds them, the next renderer need not make them again.
+    pub fn kernels(&self) -> Vec<Kernel> {
+        self.made.iter().map(|made| made.3.clone()).collect()
     }
 
     /// What each shader so far has cost, in the order in which they were asked for.

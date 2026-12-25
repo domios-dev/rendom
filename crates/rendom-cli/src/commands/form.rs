@@ -8,9 +8,10 @@ use crate::load;
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use rendom_core::math::{Vec3, add, scale, sub};
 use rendom_core::{Digest, Envelope, Error, Failure, Name, Tick};
-use rendom_form::{Baked, Extras, Mesh, Options, Said, bake, bake_painted, write_glb};
+use rendom_form::{Baked, Extras, Forms, Mesh, Options, Said, bake_all, write_glb};
+use rendom_kit::Shape;
 use rendom_layout::nearest_names;
-use rendom_render::field::{Field, Paint};
+use rendom_render::field::{Field, Moment, Paint};
 use rendom_render::{Film, shaders::files_now};
 use rendom_scene::{Build, Object, Scene, state_at};
 use serde_json::{Value, json};
@@ -21,7 +22,7 @@ use std::time::Instant;
 type Answer = Result<(Value, Vec<String>), Error>;
 
 /// The way of baking. Another number makes every file on disk out of date.
-const WAY: u32 = 1;
+const WAY: u32 = 3;
 
 pub const COMMANDS: &[Command] = &[Command {
     path: &["bake", "form"],
@@ -33,9 +34,9 @@ pub const COMMANDS: &[Command] = &[Command {
             name: "<name>",
             value: "",
             required: true,
-            unit: "an object, or with --function a function",
+            unit: "an object, a named shape with --box, or a function with --function",
             default: "none (required)",
-            about: "An object with a named shape, or one of the film's own distance function.",
+            about: "An object with a named shape or of the film's distance function; `rock` and its like also without a scene.",
         },
         Arg {
             name: "--cell",
@@ -113,8 +114,8 @@ pub const COMMANDS: &[Command] = &[Command {
         TIME,
     ],
     example: Example {
-        command: "rendom bake form ball --cell 0.05",
-        needs_gpu: true,
+        command: "rendom bake form rock --box -1,-1,0,1,1,2 --cell 0.05 --out rock.glb",
+        needs_gpu: false,
         expect: "data.file and digest, triangles, size and at for the scene, and error in mm: largest, mean, missed (function to triangles), lost (share of the surface).",
     },
     errors: &[
@@ -229,11 +230,70 @@ fn no_scene() -> Scene {
     Scene::read("form.json", &text.to_string()).expect("a scene of our own")
 }
 
+/// Who answers for the function.
+enum Of<'a> {
+    Card(&'a mut Field, Vec<Moment>, Option<&'a mut Paint>),
+    /// Shape and values at each moment.
+    Processor(&'a Object, u32, Vec<(Shape, Vec<f32>)>),
+}
+
+/// The function at all its moments.
+struct Moments<'a> {
+    film: Film<'a>,
+    ticks: &'a [Tick],
+    /// The number of the object that is baked.
+    id: u32,
+    cell: f32,
+    of: Of<'a>,
+    /// The brightest light the shader gives off by itself.
+    glow: f32,
+}
+
+impl Forms for Moments<'_> {
+    fn ask(&mut self, questions: &[(usize, &[Vec3])]) -> Result<Vec<Vec<Said>>, Error> {
+        match &mut self.of {
+            Of::Card(card, moments, _) => {
+                let questions: Vec<_> = questions.iter().map(|(moment, places)| (&moments[*moment], *places)).collect();
+                card.ask_at(&questions, |distance, object| Said { distance, ours: object == self.id })
+            }
+            Of::Processor(object, seed, shapes) => {
+                let one = |(moment, places): &(usize, &[Vec3])| {
+                    let (shape, values) = &shapes[*moment];
+                    let far = |place: &Vec3| shape.distance(*place, object.size, *seed, values).unwrap_or(f32::MAX);
+                    rendom_form::in_parallel(places, |place| Said { distance: far(place), ours: true })
+                };
+                Ok(questions.iter().map(one).collect())
+            }
+        }
+    }
+
+    fn paint(&mut self, moment: usize, places: &[(Vec3, Vec3)]) -> Result<Vec<Vec3>, Error> {
+        let Of::Card(_, _, Some(paint)) = &mut self.of else {
+            unreachable!("asked only with a shader");
+        };
+        let found = paint.ask(self.film, self.ticks[moment], places, self.cell)?;
+        self.glow = found.iter().flat_map(|one| one.glow).fold(self.glow, f32::max);
+        Ok(found.into_iter().map(|one| one.colour.map(|c| if c.is_finite() { c.max(0.0) } else { 0.0 })).collect())
+    }
+}
+
+/// A scene with one named shape of the engine in this box, for who has none yet.
+fn shape_alone(name: &str, space: [Vec3; 2]) -> Option<Scene> {
+    let shape = Shape::find(name)?;
+    let mut text = serde_json::to_value(no_scene()).ok()?;
+    text["objects"] = json!([{"name": shape.name, "class": "free", "size": sub(space[1], space[0]), "size_reason": "asked",
+        "at": scale(add(space[0], space[1]), 0.5), "look": "plain", "build": {"kind": "field", "shape": name}}]);
+    text["looks"] = json!({"plain": {"kind": "material.plain"}});
+    Scene::read("form.json", &text.to_string()).ok()
+}
+
 fn answer(words: &Words) -> Answer {
     let [name] = words.exactly("the name of a form")?;
     let path = words.scene();
     let function = words.get("--function").map(PathBuf::from);
-    let loaded = match function.is_some() && !path.exists() {
+    let mut given = space_of(words)?;
+    let shape = given.filter(|_| function.is_none()).and_then(|space| shape_alone(name, space));
+    let loaded = match (function.is_some() || shape.is_some()) && !path.exists() {
         true => None,
         false => {
             let strikes = words.strikes()?;
@@ -241,7 +301,11 @@ fn answer(words: &Words) -> Answer {
         }
     };
     let empty = no_scene();
-    let scene = loaded.as_ref().map_or(&empty, |loaded| &loaded.scene);
+    let mut scene = loaded.as_ref().map_or(&empty, |loaded| &loaded.scene);
+    // an object of the scene goes before a shape that is called the same
+    if let Some(shape) = shape.as_ref().filter(|_| !scene.objects.iter().any(|object| object.name.as_str() == name)) {
+        (scene, given) = (shape, None);
+    }
     let named = words.get("--time").map(Path::new);
     let time = film_time(&path, named, words.usage, scene)?;
     let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -271,7 +335,6 @@ fn answer(words: &Words) -> Answer {
         }
     };
     let ticks = moments(words, &time)?;
-    let given = space_of(words)?;
     let states: Vec<BTreeMap<Name, f32>> = ticks
         .iter()
         .map(|tick| Ok(state_at(scene, &time.strikes, *tick)?.values))
@@ -297,6 +360,8 @@ fn answer(words: &Words) -> Answer {
     let options = Options {
         cell,
         keep: words.number("--keep")?.unwrap_or(0.1 * cell),
+        // many frames of one form share the work of the measure
+        probes: (80_000 / ticks.len()).clamp(10_000, 40_000),
     };
     let out = words.get("--out").map_or_else(|| folder.join("meshes").join(format!("{name}.glb")), PathBuf::from);
 
@@ -383,7 +448,6 @@ fn answer(words: &Words) -> Answer {
             "leave out --colour; the look of the object gives the colour of a mesh as well",
         ));
     }
-    let mut glows = 0.0f32;
     let compiled = start.elapsed().as_secs_f64();
     if card.is_some() {
         log("form", format!("the function is on the card after {compiled:.1} s"));
@@ -392,46 +456,27 @@ fn answer(words: &Words) -> Answer {
         What::Part(object) => object.id().0,
         _ => 1,
     };
-    let mut all: Vec<Baked> = Vec::new();
-    for ((tick, space), values) in ticks.iter().zip(&spaces).zip(&states) {
-        let begun = Instant::now();
-        let mut tell = |text: &str| {
-            if ticks.len() == 1 {
-                log("form", text.to_owned());
-            }
-        };
-        let one = match (&mut card, &what) {
-            (Some(card), _) => {
-                card.set_moment(film, *tick)?;
-                let mut ask = |places: &[Vec3]| {
-                    let found = card.ask(places)?;
-                    Ok(found.into_iter().map(|(distance, object)| Said { distance, ours: object == id }).collect())
-                };
-                let mut colours = |places: &[(Vec3, Vec3)]| {
-                    let paint = paint.as_mut().expect("asked only with a shader");
-                    let found = paint.ask(film, *tick, places, options.cell)?;
-                    glows = found.iter().flat_map(|one| one.glow).fold(glows, f32::max);
-                    Ok(found.into_iter().map(|one| one.colour.map(|c| if c.is_finite() { c.max(0.0) } else { 0.0 })).collect())
-                };
-                bake_painted(&mut ask, coloured.then_some(&mut colours), *space, &options, &mut tell)?
-            }
-            (None, What::Shape(object)) => {
-                let (shape, values) = scene.shape_of(object, values)?.expect("it names a shape");
-                let seed = seed_of(object)?;
-                let mut ask = |places: &[Vec3]| {
-                    let far = |place: &Vec3| shape.distance(*place, object.size, seed, &values).unwrap_or(f32::MAX);
-                    Ok(rendom_form::in_parallel(places, |place| Said { distance: far(place), ours: true }))
-                };
-                bake(&mut ask, *space, &options, &mut tell)?
-            }
-            _ => unreachable!("only a shape of the engine is asked without the card"),
-        };
-        if ticks.len() > 1 {
-            let frame = time.rate.tick_to_frame(*tick);
-            log("form", format!("frame {frame}: {} triangles in {:.2} s", one.mesh.corners.len(), begun.elapsed().as_secs_f64()));
+    // two cores for each moment when there are many: eight in all
+    rendom_form::hold_to_cores(8);
+    let mut moments = Moments { film, ticks: &ticks, id, cell: options.cell, glow: 0.0, of: match (card.as_mut(), &what) {
+        (Some(card), _) => {
+            let moments = ticks.iter().map(|tick| card.moment_at(film, *tick)).collect::<Result<_, Error>>()?;
+            Of::Card(card, moments, paint.as_mut())
         }
-        all.push(one);
-    }
+        (None, What::Shape(object)) => {
+            let shapes = states.iter().map(|values| Ok(scene.shape_of(object, values)?.expect("it names a shape")));
+            Of::Processor(object, seed_of(object)?, shapes.collect::<Result<_, Error>>()?)
+        }
+        _ => unreachable!("only a shape of the engine is asked without the card"),
+    } };
+    let mut tell = |moment: usize, text: &str| match ticks.len() {
+        1 => log("form", text.to_owned()),
+        // of many moments only the last step of each
+        _ if text.contains("joined") => log("form", format!("frame {}: {text}", time.rate.tick_to_frame(ticks[moment]))),
+        _ => {}
+    };
+    let all: Vec<Baked> = bake_all(&mut moments, coloured, &spaces, &options, &mut tell)?;
+    let glows = moments.glow;
     let files = card.as_ref().map(|card| rendom_sim::Distances::files(card)).unwrap_or_default();
     drop(written);
 
@@ -476,9 +521,12 @@ fn answer(words: &Words) -> Answer {
         ("size", json!(near(size))),
         ("at", json!(near(at))),
         ("box", json!([sub(whole[0], middle), sub(whole[1], middle)])),
-        ("ticks", json!(ticks.iter().map(|tick| tick.0).collect::<Vec<_>>())),
     ] {
         extras.insert(key.into(), value);
+    }
+    // a form baked once stands at all times
+    if ticks.len() > 1 {
+        extras.insert("ticks".into(), json!(ticks.iter().map(|tick| tick.0).collect::<Vec<_>>()));
     }
     let bytes = write_glb(name, &meshes, &extras);
     write(&out, &bytes)?;
@@ -497,6 +545,17 @@ fn answer(words: &Words) -> Answer {
     }
     if ticks.len() > 1 {
         data["frames"] = json!(ticks.len());
+    }
+    let costs = [card.as_ref().map(|card| card.cost), paint.as_ref().map(|paint| paint.cost)];
+    if card.is_some() {
+        let (mut seconds, mut waited, mut submissions, mut longest) = (0.0, 0.0, 0, 0.0f64);
+        for cost in costs.iter().flatten() {
+            seconds += cost.card;
+            waited += cost.seconds;
+            submissions += cost.submissions;
+            longest = longest.max(cost.longest);
+        }
+        data["card"] = json!({"seconds": (seconds * 100.0).round() / 100.0, "with_waiting": (waited * 100.0).round() / 100.0, "submissions": submissions, "longest_ms": (longest * 1e3).round()});
     }
     let mut next = Vec::new();
     if lost > 0.01 {
@@ -535,7 +594,11 @@ fn digest_of(path: &Path) -> Result<String, Error> {
 /// The `build` of an object that is made of this file.
 fn build_of(path: &Path, folder: &Path) -> Result<Value, Error> {
     let file = path.strip_prefix(folder).unwrap_or(path);
-    Ok(json!({"kind": "mesh", "file": shown(file), "digest": digest_of(path)?}))
+    let mut build = json!({"kind": "mesh", "file": shown(file), "digest": digest_of(path)?});
+    if let Some(ticks) = extras_of(path).and_then(|own| own.get("ticks").cloned()) {
+        build["ticks"] = ticks;
+    }
+    Ok(build)
 }
 
 /// What an earlier bake wrote about itself.

@@ -25,11 +25,13 @@
 
 mod contour;
 mod glb;
+mod many;
 mod measure;
 mod mesh;
 
 pub use contour::Surface;
 pub use glb::{Extras, write_glb};
+pub use many::{Forms, bake_all};
 pub use measure::Measured;
 pub use mesh::Mesh;
 
@@ -57,6 +59,12 @@ impl<F: FnMut(&[Vec3]) -> Result<Vec<Said>, Error>> Form for F {
     }
 }
 
+/// This process works on no more than so many cores where a step is shared between them. Only the first word counts.
+pub fn hold_to_cores(count: usize) {
+    // somebody was first: that is no harm
+    let _ = rayon::ThreadPoolBuilder::new().num_threads(count).build_global();
+}
+
 /// Asks a function that is cheap enough for the processor, on all its cores.
 pub fn in_parallel(places: &[Vec3], say: impl Fn(&Vec3) -> Said + Send + Sync) -> Vec<Said> {
     use rayon::prelude::*;
@@ -70,12 +78,14 @@ pub struct Options {
     pub cell: f32,
     /// How far the surface may move to save triangles, in metres. 0 keeps all.
     pub keep: f32,
+    /// Random places in each direction for the measure of the error.
+    pub probes: usize,
 }
 
 impl Options {
     /// A cell, and a tenth of it to save triangles.
     pub fn new(cell: f32) -> Self {
-        Self { cell, keep: 0.1 * cell }
+        Self { cell, keep: 0.1 * cell, probes: 40_000 }
     }
 }
 
@@ -145,6 +155,6 @@ pub fn bake_painted(
     }
     let mesh = mesh::fewer(&full, options.keep);
     tell(&format!("{before} triangles, {} after flat places were joined", mesh.corners.len()));
-    let error = measure::measure(&mut form, &mesh, &surface, options.cell)?;
+    let error = measure::measure(&mut form, &mesh, &surface, options)?;
     Ok(Baked { mesh, error, before, asked: form.asked })
 }

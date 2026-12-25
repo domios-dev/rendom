@@ -120,6 +120,10 @@ struct Flight {
     what: String,
 }
 
+/// What passes have cost, see [`Runner::experience`].
+#[derive(Clone)]
+pub struct Experience(Costs);
+
 /// Draws graphs on the card, one after the other.
 pub struct Runner {
     gpu: Device,
@@ -178,8 +182,19 @@ impl Runner {
     }
 
     /// For how many passes and sizes the runner remembers what they cost. Stays small however long it runs.
-    pub fn experience(&self) -> usize {
+    pub fn known(&self) -> usize {
         self.costs.len()
+    }
+
+    /// What this runner has learned, for the runner of another film or of the same one after a change.
+    pub fn experience(&self) -> Experience {
+        Experience(self.costs.clone())
+    }
+
+    /// Takes over what another one has learned. Without it each pass goes to the card alone the first time, and waits
+    /// there behind the work of everybody else.
+    pub fn know(&mut self, experience: Experience) {
+        self.costs = experience.0.for_another();
     }
 
     /// Draws a frame and waits for it.
