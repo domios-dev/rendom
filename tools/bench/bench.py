@@ -528,7 +528,11 @@ def measure_frame_warm_alone(
         wrapped = wrap_card_cmd("alone", inner, card_py, use_card_lock)
         proc = subprocess.run(wrapped, capture_output=True, text=True, timeout=1200, check=False)
         if proc.returncode != 0:
-            if proc.returncode == 4 or "film-renders.txt" in proc.stderr:
+            if (
+                proc.returncode == 4
+                or "film-renders.txt" in proc.stderr
+                or "film is being rendered" in proc.stderr
+            ):
                 raise FilmRenderingError(proc.stderr.strip() or proc.stdout.strip())
             raise RuntimeError(
                 f"Timing turn failed (rc={proc.returncode}):\ncmd: {wrapped}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
@@ -1318,6 +1322,176 @@ def cmd_break_test(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_measure_memory(args: argparse.Namespace) -> int:
+    """Measure a memory round (REMEMBER side): first frame (cold) vs later frames (reading memory).
+
+    Follows Lovelace's rule: never flatter a memory by repeating the same frame 5 times.
+    Instead measures:
+      1. First frame alone (`--range Nf..=Nf --memory on`, nothing to read, writes memory).
+      2. A consecutive run (`--range Nf..=(N+K)f --memory on`, 1 cold + K later frames),
+         recording `later_ms = (gpu_ms_seq - gpu_ms_first) / K` and `remembered.{frames,samples,bytes}`.
+      3. Parity run (`--range Nf..=(N+K)f --memory off`) checking bit-identical output on every frame.
+    """
+    film_lock = Path(args.film_lock)
+    check_film_not_rendering(film_lock)
+
+    rendom_exe = Path(args.rendom).resolve()
+    film_dir = Path(args.film_dir).resolve()
+    out_dir = Path(args.out_dir).resolve()
+    card_py = Path(args.card_py).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    smi_before = capture_nvidia_smi()
+    time_path = film_dir / "time.json"
+    later_count = int(args.later_frames)
+    rows: list[dict[str, Any]] = []
+
+    for spec in TEST_FRAMES:
+        fid = spec["id"]
+        scene_path = film_dir / spec["scene"]
+        frame = int(spec["frame"])
+        end_frame = frame + later_count
+        fdir = out_dir / fid
+        if fdir.exists():
+            shutil.rmtree(fdir)
+        fdir.mkdir(parents=True, exist_ok=True)
+
+        # 1. Cold first frame (1 frame with --memory on): nothing to read, writes memory.
+        cold_runs: list[float] = []
+        for r in range(args.repeats):
+            c_out = fdir / f"cold_r{r}"
+            c_job = fdir / f"cold_job_r{r}"
+            cmd_cold = [
+                str(rendom_exe),
+                "render",
+                args.quality,
+                "--scene",
+                str(scene_path),
+                "--time",
+                str(time_path),
+                "--range",
+                f"{frame}f..={frame}f",
+                "--out",
+                str(c_out),
+                "--job",
+                str(c_job),
+                "--memory",
+                "on",
+                "--json",
+            ]
+            env = run_rendom_on_card("alone", cmd_cold, film_lock, card_py, not args.no_card_lock)
+            cold_runs.append(float(env["data"]["gpu_ms"]))
+        cold_med = float(statistics.median(cold_runs))
+
+        # 2. Sequence of 1 cold + later_count later frames (--memory on) in one process.
+        seq_runs: list[float] = []
+        seq_remembered: dict[str, Any] = {}
+        seq_on_out = fdir / "seq_on_r0"
+        for r in range(args.repeats):
+            s_out = fdir / f"seq_on_r{r}"
+            s_job = fdir / f"seq_on_job_r{r}"
+            cmd_seq = [
+                str(rendom_exe),
+                "render",
+                args.quality,
+                "--scene",
+                str(scene_path),
+                "--time",
+                str(time_path),
+                "--range",
+                f"{frame}f..={end_frame}f",
+                "--out",
+                str(s_out),
+                "--job",
+                str(s_job),
+                "--memory",
+                "on",
+                "--json",
+            ]
+            env = run_rendom_on_card("alone", cmd_seq, film_lock, card_py, not args.no_card_lock)
+            seq_runs.append(float(env["data"]["gpu_ms"]))
+            seq_remembered = env["data"].get("remembered", {})
+        seq_med = float(statistics.median(seq_runs))
+        later_ms = (seq_med - cold_med) / float(later_count)
+
+        # 3. Reference parity with --memory off (via card.py use) and bit-identical check.
+        off_out = fdir / "seq_off"
+        off_job = fdir / "seq_off_job"
+        cmd_off = [
+            str(rendom_exe),
+            "render",
+            args.quality,
+            "--scene",
+            str(scene_path),
+            "--time",
+            str(time_path),
+            "--range",
+            f"{frame}f..={end_frame}f",
+            "--out",
+            str(off_out),
+            "--job",
+            str(off_job),
+            "--memory",
+            "off",
+            "--json",
+        ]
+        off_env = run_rendom_on_card("use", cmd_off, film_lock, card_py, not args.no_card_lock)
+        off_gpu_ms_per_frame = float(off_env["data"]["gpu_ms"]) / float(later_count + 1)
+
+        parity_ok = True
+        parity_details: list[dict[str, Any]] = []
+        for idx in range(frame, end_frame + 1):
+            p_on = seq_on_out / f"f_{idx:05d}.png"
+            p_off = off_out / f"f_{idx:05d}.png"
+            _, raw_on, _ = metrics.load_srgb_image(p_on)
+            _, raw_off, _ = metrics.load_srgb_image(p_off)
+            cmp_bit = metrics.compare_raw_bit_identical(raw_on, raw_off)
+            if not cmp_bit["identical"]:
+                parity_ok = False
+            parity_details.append({"frame": idx, **cmp_bit})
+
+        rows.append(
+            {
+                "id": fid,
+                "frame": frame,
+                "later_count": later_count,
+                "first_gpu_ms_median": cold_med,
+                "first_gpu_ms_runs": cold_runs,
+                "seq_gpu_ms_median": seq_med,
+                "later_gpu_ms_avg": later_ms,
+                "memory_off_avg_ms_rough": off_gpu_ms_per_frame,
+                "remembered": seq_remembered,
+                "memory_on_vs_off_bit_identical": parity_ok,
+                "parity_details": parity_details,
+            }
+        )
+
+    smi_after = capture_nvidia_smi()
+    payload = {
+        "schema": "rendom.bench.memory/1",
+        "created_utc": datetime.now(timezone.utc).isoformat(),
+        "label": args.label,
+        "rendom_exe": str(rendom_exe),
+        "quality": args.quality,
+        "frames": rows,
+        "nvidia_smi_before": smi_before,
+        "nvidia_smi_after": smi_after,
+    }
+    out_json = out_dir / "memory_result.json"
+    out_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    print("| Frame | First (cold) ms | Later (avg of N) ms | Remembered (frames / samples / MB) | on==off bit-same |")
+    print("|---|---|---|---|---|")
+    for r in rows:
+        rem = r["remembered"]
+        rem_mb = float(rem.get("bytes", 0)) / (1024.0 * 1024.0)
+        print(
+            f"| {r['id']} ({r['frame']}f) | {r['first_gpu_ms_median']:.1f} | {r['later_gpu_ms_avg']:.1f} | "
+            f"{rem.get('frames', 0)}f / {rem.get('samples', 0)}s / {rem_mb:.0f} MB | {r['memory_on_vs_off_bit_identical']} |"
+        )
+    print(f"[measure-memory] saved {out_json}", flush=True)
+    return 0 if all(r["memory_on_vs_off_bit_identical"] for r in rows) else 2
+
+
 def cmd_format_round(args: argparse.Namespace) -> int:
     """Format one Markdown table row for docs/measurements.md from a result.json."""
     res = json.loads(Path(args.result_json).read_text(encoding="utf-8"))
@@ -1427,6 +1601,20 @@ def build_parser() -> argparse.ArgumentParser:
     pb.add_argument("--film-lock", default=str(DEFAULT_FILM_LOCK))
     pb.add_argument("--no-card-lock", action="store_true")
     pb.set_defaults(func=cmd_break_test)
+
+    # measure-memory
+    pmm = sub.add_parser("measure-memory", help="Measure cold first frame vs later remembered frames (REMEMBER side).")
+    pmm.add_argument("--rendom", required=True)
+    pmm.add_argument("--out-dir", required=True)
+    pmm.add_argument("--label", default="memory_round")
+    pmm.add_argument("--film-dir", default=str(DEFAULT_BENCH_FILM))
+    pmm.add_argument("--quality", default="final")
+    pmm.add_argument("--repeats", type=int, default=3)
+    pmm.add_argument("--later-frames", type=int, default=5)
+    pmm.add_argument("--card-py", default=str(DEFAULT_CARD_PY))
+    pmm.add_argument("--film-lock", default=str(DEFAULT_FILM_LOCK))
+    pmm.add_argument("--no-card-lock", action="store_true")
+    pmm.set_defaults(func=cmd_measure_memory)
 
     # format-round
     pfr = sub.add_parser("format-round", help="Format a docs/measurements.md table row from result.json.")
