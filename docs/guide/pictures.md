@@ -6,7 +6,6 @@ Redraw any finished scene as ink-and-wash, pencil, or two-ink print by setting `
 
 ```sh gpu
 rendom scene new --name wash_demo --by anna
-rendom clock set end 2 --by anna
 rendom table make keep --builtin wall class=tower size=[9,9,18] on=ground with.thick=1 --scene scene.json --by anna
 rendom scene set film.picture wash film.picture_values.bare 0.35 film.picture_values.dark 1.1 --by anna
 rendom frame --scene scene.json --at 0f

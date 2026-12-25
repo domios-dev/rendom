@@ -6,9 +6,9 @@ Frame a subject by screen wishes or move the camera along keyframes inside non-o
 
 ```sh gpu
 rendom scene new --name framing --by anna
-rendom clock set end 2 --by anna
 rendom scene add keep class=tower size=[10,10,30] on=ground --by anna
 rendom scene set s1.camera "{}" s1.camera.eye_z 14 s1.camera.vfov 34 s1.camera.want.keep.height 55 --by anna
+rendom scene set s1.camera.round 30 --by anna
 rendom frame --scene scene.json --at 0f
 ```
 
@@ -28,7 +28,7 @@ What is there already: `rendom scene show`. Check where wishes land (read-only):
 
 ## Picture
 
-Run `rendom guide camera --picture` to write `camera.png` from the example above (the 30 m tower framed at 55% height from `eye_z` 14 m).
+Run `rendom guide camera --picture` to write `camera.png` from the example above (the 30 m tower at 55% frame height from a 30-degree angle).
 
 ## Usual mistake
 

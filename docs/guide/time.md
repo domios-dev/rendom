@@ -14,7 +14,6 @@ add lantern class=tower size=[10,10,18] on=ground look=win
 
 ```sh gpu
 rendom scene new --name track_demo --by anna
-rendom clock set end 2 --by anna
 rendom clock set hit --at 1.0 --by anna
 rendom scene apply track.txt --by anna
 rendom sheet --at 0.5,1.25,1.7 --out out/time.png

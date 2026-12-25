@@ -6,7 +6,6 @@ Add low ground mist, distance haze, cloud bands, and backlit air around the scen
 
 ```sh gpu
 rendom scene new --name fog_demo --by anna
-rendom clock set end 2 --by anna
 rendom scene add keep class=tower size=[10,10,20] on=ground --by anna
 rendom scene set looks.fog.preset ground_mist looks.fog.values.height 6 looks.fog.values.patch_size 5 --by anna
 rendom frame --scene scene.json --at 0f
