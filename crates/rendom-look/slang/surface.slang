@@ -102,7 +102,7 @@ void main(uint3 id : SV_DispatchThreadID)
     if (!find(hits[at].object, n) || n.family != FAMILY_NUMBER) return;
     Hit h = hits[at];
     Ray ray = rays[at];
-    float path = ray.travelled + h.distance;
+    float path = abs(ray.travelled) + h.distance;
     float3 view = -ray.way;
     float flat_pixel = frame.pixel * path;
     // what is seen by way of a mirror needs no finer detail than it can show
@@ -145,5 +145,6 @@ void main(uint3 id : SV_DispatchThreadID)
 #endif
     paint_over(s, h, pixel);
     s.surface.normal = face_eye(s.surface.normal, view);
+    if (frame.unlit != 0 && (n.unlit != 0 || s.surface.roughness < A_MIRROR)) s.is_lamp |= RUNS;
     shown[at] = s;
 }

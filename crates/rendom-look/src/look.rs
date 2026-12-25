@@ -46,6 +46,8 @@ pub trait Rays {
     fn trace(&self, g: &mut Graph, rays: BufferId, size: [u32; 2], mirror: bool) -> BufferId;
     /// One `u32` for each of `count` rays: 1 free, 0 blocked. A ray of length 0 is free.
     fn shadow(&self, g: &mut Graph, rays: BufferId, count: u32) -> BufferId;
+    /// The same question, but only pieces that light does not notice stand in the way (`"casts": false` in the scene).
+    fn unlit(&self, g: &mut Graph, rays: BufferId, count: u32) -> BufferId;
 }
 
 /// One sample of a frame.
@@ -169,6 +171,8 @@ struct LookFrame {
     dawn: f32,
     keeps_water: u32,
     splits: u32,
+    unlit: u32,
+    covers: u32,
 }
 
 /// Samples for each cell of a bake.
@@ -217,6 +221,7 @@ struct Walk {
     veil: BufferId,
     rest: BufferId,
     known: BufferId,
+    bare: BufferId,
     bake_first: BufferId,
     baked: BufferId,
     lamps: BufferId,
@@ -251,6 +256,7 @@ struct Named {
     family: u32,
     slot: u32,
     snow: f32,
+    unlit: u32,
 }
 
 /// A lamp before its brightness is known: `LampAt` in slang/lamps.slang.
@@ -362,6 +368,7 @@ struct OurKernels {
     bake_start: Kernel,
     bake_sum: Kernel,
     recall: Kernel,
+    cover: [Kernel; 2],
     add: Kernel,
     divide: Kernel,
     noise: Kernel,
@@ -607,6 +614,10 @@ impl<'a> Look<'a> {
             bake_start: add(source("bake_start"))?,
             bake_sum: add(source("bake_sum"))?,
             recall: add(source("recall"))?,
+            cover: [
+                add(source("cover").define("PART", 0))?,
+                add(source("cover").define("PART", 1))?,
+            ],
             add: add(source("add"))?,
             noise: add(source("rest").define("TILE", 1))?,
             rest: add(source("rest").define("TILE", 0))?,
@@ -763,8 +774,8 @@ impl<'a> Look<'a> {
                 continue;
             }
             let object: &Object = &scene.objects[panes.object];
-            // what only a mirror shows is not there, so it gives no light either
-            if object.seen == rendom_scene::Seen::Mirror {
+            // what only a mirror shows is not there, so it gives no light either, and nor does what light passes by
+            if object.seen == rendom_scene::Seen::Mirror || !object.casts {
                 continue;
             }
             let now: Option<Vec<PieceNow>> = if panes.moves {
@@ -817,6 +828,7 @@ impl<'a> Look<'a> {
                     family: self.families.get(&o.look)?.number(),
                     slot: slots.get(&o.look).copied().unwrap_or(0),
                     snow: snow.get(&o.look).copied().unwrap_or(0.0),
+                    unlit: u32::from(!o.casts && o.pieces().is_some()),
                 })
             })
             .collect();
@@ -898,7 +910,10 @@ impl<'a> Look<'a> {
             Memory::Read(kept) => Some(kept),
             _ => None,
         };
-        let w = self.walk(g, &v, &frame, rest, known, baked);
+        let small = |o: &Object| !o.casts && o.pieces().is_some();
+        let covers = known.is_some() && self.film.scene.objects.iter().any(small);
+        frame.covers = u32::from(covers);
+        let mut w = self.walk(g, &v, &frame, rest, known, baked);
         Bind::new(g, "camera", &self.ours.camera)
             .constants("frame", &frame)
             .read("memory", w.known)
@@ -909,6 +924,25 @@ impl<'a> Look<'a> {
             .write("share", w.share)
             .write("veil", w.veil)
             .threads(m.size);
+        if covers {
+            // does something that no kept light knows of stand before what is kept?
+            let pixels = m.size[0] * m.size[1];
+            let bytes = size_of::<Ray>() as u64 * u64::from(pixels);
+            let ways = g.temp_buffer("ways to the known", bytes);
+            Bind::new(g, "cover", &self.ours.cover[0])
+                .constants("frame", &frame)
+                .read("memory", w.known)
+                .read("veil", w.veil)
+                .read("rays", w.rays)
+                .write("ways", ways)
+                .threads(m.size);
+            w.bare = geometry.unlit(g, ways, pixels);
+            Bind::new(g, "cover", &self.ours.cover[1])
+                .constants("frame", &frame)
+                .read("bare", w.bare)
+                .update("rays", w.rays)
+                .threads(m.size);
+        }
         let met = self.follow(g, &v, &mut frame, &w, geometry, None);
 
         let keeps = !matches!(memory, Memory::Off);
@@ -918,6 +952,8 @@ impl<'a> Look<'a> {
             .read("hits", met.hits[0])
             .read("free", met.free)
             .read("paths", w.paths)
+            .read("named", v.named)
+            .read("bare", w.bare)
             .update("light", w.light);
         match memory {
             Memory::Off => join,
@@ -1071,6 +1107,8 @@ impl<'a> Look<'a> {
             dawn: 0.0,
             keeps_water: u32::from(self.film.scene.film.light.is_none()),
             splits: u32::from(repeats),
+            unlit: u32::from(self.film.scene.objects.iter().any(|o| !o.casts)),
+            covers: 0,
         }
     }
 
@@ -1125,6 +1163,7 @@ impl<'a> Look<'a> {
             veil: per_pixel("veil", 16),
             rest,
             known: known.unwrap_or(nothing),
+            bare: nothing,
             bake_first: baked.map_or(nothing, |baked| baked.first),
             baked: baked.map_or(nothing, |baked| baked.light),
             lamps,
@@ -1152,6 +1191,7 @@ impl<'a> Look<'a> {
             veil,
             rest,
             known,
+            bare,
             bake_first,
             baked,
             lamps,
@@ -1178,6 +1218,7 @@ impl<'a> Look<'a> {
                     .constants("frame", frame)
                     .read("named", v.named)
                     .read("memory", known)
+                    .read("bare", bare)
                     .read("veil", veil)
                     .update("rays", rays)
                     .update("hits", hits)
@@ -1222,6 +1263,7 @@ impl<'a> Look<'a> {
                 .constants("frame", frame)
                 .read("bake_first", bake_first)
                 .read("memory", known)
+                .read("bare", bare)
                 .read("hits", hits)
                 .read("rays", rays)
                 .read("stage", v.stage)
@@ -1248,6 +1290,7 @@ impl<'a> Look<'a> {
                     .read("free", free)
                     .read("film_values", v.film_all)
                     .read("memory", known)
+                    .read("bare", bare)
                     .update("paths", paths)
                     .update("light", light)
                     .update("veil", veil)

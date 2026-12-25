@@ -153,9 +153,22 @@ pub struct Object {
     /// Which rays meet it. A distance field is always seen by both.
     #[serde(default, skip_serializing_if = "Seen::is_both")]
     pub seen: Seen,
+    /// Does light notice it? `false`: it casts no shadow, and neither the light it gives nor the light it throws back
+    /// reaches anything. Camera and mirrors see it as [`Object::seen`] says. For small things in the air: snow, dust,
+    /// sparks, birds.
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub casts: bool,
     /// What it is made of.
     #[serde(default)]
     pub build: Build,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn is_yes(value: &bool) -> bool {
+    *value
 }
 
 /// Which rays meet an object. Shadow rays, also those of light in fog, meet what the camera sees

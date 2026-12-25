@@ -1,5 +1,6 @@
 // Fog between the start of each ray and its hit: takes light from the path and adds its own.
 #include "fog.slang"
+#include "kept.slang"
 #if FILM_AIR
 #include "film_air.slang"
 #endif
@@ -11,7 +12,6 @@ StructuredBuffer<Brief> briefs;
 StructuredBuffer<Cluster> clusters;
 StructuredBuffer<Spot> spots;
 StructuredBuffer<uint> free;
-StructuredBuffer<Remembered> memory;
 RWStructuredBuffer<Path> paths;
 RWStructuredBuffer<float3> light;
 RWStructuredBuffer<float4> veil;        // the fog before the first thing: its light, and the share it lets through
@@ -59,7 +59,7 @@ void main(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= frame.size)) return;
     uint at = index_of(id.xy);
-    bool known = frame.bounce == 0 && frame.memory == MEMORY_READ && veil[at].w >= 0.0 && is_kept(memory[at]);
+    bool known = frame.bounce == 0 && frame.memory == MEMORY_READ && veil[at].w >= 0.0 && is_kept(remembered(at));
     if (rays[at].farthest <= 0.0 && !known) return;
     Ray ray = rays[at];
     LookStage s = stage[0];

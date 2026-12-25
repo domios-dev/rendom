@@ -4,7 +4,8 @@
 //! - `race same SCENE A..B[/STEP]...`: draws these frames in a row with the memory and without it, and counts bits.
 //! - `race error REF_FOLDER SCENE FRAME...`: against 1,024 samples, which are kept in the folder.
 //!
-//! The variable `QUALITY` names another quality than `final`, and `REPEATS` another count than 5 for each time.
+//! The variable `QUALITY` names another quality than `final`, `SAMPLES` another count of samples, and `REPEATS`
+//! another count than 5 for each time.
 //! The switches `still` and `bake` of the scene are set
 //! here; the file stays as it is.
 use rendom_core::FilmTime;
@@ -80,7 +81,10 @@ fn main() {
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     let gpu = Device::new(DeviceOptions::default()).unwrap();
     let quality = std::env::var("QUALITY").unwrap_or("final".into());
-    let quality = Quality::named(&quality).unwrap();
+    let mut quality = Quality::named(&quality).unwrap();
+    if let Ok(samples) = std::env::var("SAMPLES") {
+        quality.samples = samples.parse().unwrap();
+    }
     match &words[..] {
         ["time", path, frames @ ..] => {
             for frame in frames {
@@ -175,6 +179,28 @@ fn same(gpu: &Device, quality: &Quality, path: &Path, ranges: &[&str]) {
                     "frame {frame}: {differ} numbers differ, {} samples read",
                     a.remembered.read
                 );
+                if let Ok(file) = std::env::var("MAP") {
+                    // a grey picture, white where a number differs
+                    let (x, y) = (floats(&a)[0], floats(&b)[0]);
+                    let [w, h] = quality.size;
+                    let parts = x.len() / (w * h) as usize;
+                    let white = |i: usize| if x[i * parts..][..parts] == y[i * parts..][..parts] { 0u8 } else { 255 };
+                    let mut out = format!("P5 {w} {h} 255\n").into_bytes();
+                    out.extend((0..(w * h) as usize).map(white));
+                    std::fs::write(file, out).unwrap();
+                }
+                // where, and how much: the first few in the linear light
+                let (x, y) = (floats(&a)[0], floats(&b)[0]);
+                let wide = quality.size[0] as usize;
+                let list = x.iter().zip(y).enumerate().filter(|(_, (a, b))| a != b);
+                for (i, (a, b)) in list.take(8) {
+                    let (pixel, part) = (i / (x.len() / (wide * quality.size[1] as usize)), i % 3);
+                    println!(
+                        "  pixel {} {} ({part}): {a} and {b}",
+                        pixel % wide,
+                        pixel / wide
+                    );
+                }
                 other += 1;
             }
             frames += 1;
