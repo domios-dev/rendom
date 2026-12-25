@@ -356,11 +356,21 @@ impl Solid {
 struct Part {
     middle: Vec3,
     size: Vec3,
-    shape: Option<Shape>,
+    form: Form,
+}
+
+/// What a part looks like. Each knows which of its faces the break has made: those stay flat, without relief, so that no
+/// seam is seen before the parts move.
+#[derive(Debug)]
+enum Form {
+    Body(Shape),
+    /// A block of the size of the part; one bit for each fresh face, in the order of [`Solid::block`].
+    Block(u32),
 }
 
 impl Part {
-    fn of(solid: &Solid) -> Self {
+    /// `skin` holds the planes that are not fresh: the outside of the whole stone.
+    fn of(solid: &Solid, skin: &[Plane], tiny: f64) -> Self {
         let [low, high] = solid.bounds();
         // the middle as the card will have it, and the faces around exactly this place
         let middle = narrow(std::array::from_fn(|i| 0.5 * (low[i] + high[i])));
@@ -368,12 +378,21 @@ impl Part {
             let far = far - dot(*out, wide(middle));
             [out[0] as f32, out[1] as f32, out[2] as f32, far as f32]
         });
+        let fresh = |plane: &Plane| !skin.iter().any(|own| same(plane, own, tiny));
         Self {
             middle,
             size: narrow(minus(high, low)),
-            shape: Some(sharp(faces.collect())),
+            form: Form::Body(Shape {
+                cut: (0..solid.0.len() as u32).filter(|i| fresh(&solid.0[*i as usize].0)).collect(),
+                ..sharp(faces.collect())
+            }),
         }
     }
+}
+
+/// The same plane, but for rounding.
+fn same(a: &Plane, b: &Plane, tiny: f64) -> bool {
+    length(minus(a.0, b.0)) < 1e-9 && (a.1 - b.1).abs() <= 2.0 * tiny
 }
 
 /// Edges and corners as the cut has made them, whatever stone the look has.
@@ -474,22 +493,29 @@ pub fn fracture(
     let number =
         |one: &dyn Fn(&(usize, Option<usize>)) -> u32| Column::U32(rows.iter().map(one).collect());
 
-    // the old shapes stay, each new one comes after them; all parts that are blocks share one
+    // the old shapes stay, each new one comes after them; parts that are blocks with the same fresh
+    // faces share one
     let mut list = shapes.to_vec();
-    let mut cube = None;
+    let mut cubes: BTreeMap<u32, u32> = BTreeMap::new();
     let mut numbers = Vec::with_capacity(rows.len());
     for at in &rows {
         let n = match part(at) {
             None => of.map_or(0, |of| of[at.0]),
             Some(Part {
-                shape: Some(shape), ..
+                form: Form::Body(shape), ..
             }) => {
                 list.push(shape.clone());
                 list.len() as u32
             }
-            Some(_) => *cube.get_or_insert_with(|| {
-                let solid = Solid::block([0.5; 3]);
-                list.extend(Part::of(&solid).shape);
+            Some(Part {
+                form: Form::Block(fresh), ..
+            }) => *cubes.entry(*fresh).or_insert_with(|| {
+                let faces = Solid::block([0.5; 3]).0.into_iter();
+                let faces = faces.map(|((out, far), _)| [out[0] as f32, out[1] as f32, out[2] as f32, far as f32]);
+                list.push(Shape {
+                    cut: (0..6).filter(|face| fresh >> face & 1 == 1).collect(),
+                    ..sharp(faces.collect())
+                });
                 list.len() as u32
             }),
         };
@@ -586,10 +612,15 @@ fn parts(block: &PieceRest, body: Option<&Body>, how: &Fracture) -> Result<Vec<P
     let half = wide(block.full_size).map(|x| 0.5 * x);
     let mut whole = Solid::block(half);
     let tiny = 1e-9 * length(half);
+    // the outside of the stone; faces that an earlier break has made are none
+    let mut skin: Vec<Plane> = match body {
+        None => whole.0.iter().map(|(plane, _)| *plane).collect(),
+        Some(_) => Vec::new(),
+    };
     if let Some(body) = body {
         // as it stands in the box of the piece
         let [low, high] = body.bounds.map(wide);
-        for [x, y, z, d] in &body.faces {
+        for (face, [x, y, z, d]) in body.faces.iter().enumerate() {
             let out = wide([*x, *y, *z]);
             let middle: V = std::array::from_fn(|i| 0.5 * (low[i] + high[i]));
             let stretched: V =
@@ -599,6 +630,9 @@ fn parts(block: &PieceRest, body: Option<&Body>, how: &Fracture) -> Result<Vec<P
                 stretched.map(|x| x / long),
                 (f64::from(*d) - dot(out, middle)) / long,
             );
+            if body.cut_faces >> face & 1 == 0 {
+                skin.push(plane);
+            }
             whole = whole.cut(plane, tiny).ok_or_else(|| {
                 refused(
                     "shape.no_volume",
@@ -641,7 +675,10 @@ fn parts(block: &PieceRest, body: Option<&Body>, how: &Fracture) -> Result<Vec<P
                     return Some(Part {
                         middle: narrow(std::array::from_fn(|i| 0.5 * (low[i] + high[i]))),
                         size: narrow(minus(high, low)),
-                        shape: None,
+                        form: Form::Block((0..3).fold(0, |fresh, axis| {
+                            let [below, above] = [low[axis] > -half[axis], high[axis] < half[axis]];
+                            fresh | u32::from(below) << (2 * axis) | u32::from(above) << (2 * axis + 1)
+                        })),
                     });
                 }
                 let mut part = whole.clone();
@@ -652,7 +689,7 @@ fn parts(block: &PieceRest, body: Option<&Body>, how: &Fracture) -> Result<Vec<P
                     out[axis] = -1.0;
                     part = part.cut((out, -low[axis]), tiny)?;
                 }
-                worth(&part).then(|| Part::of(&part))
+                worth(&part).then(|| Part::of(&part, &skin, tiny))
             };
             Ok(boxes.into_iter().filter_map(one).collect())
         }
@@ -696,7 +733,7 @@ fn parts(block: &PieceRest, body: Option<&Body>, how: &Fracture) -> Result<Vec<P
                         part = now.cut(between(places[i], places[*j], i < *j), tiny);
                     }
                     match part.filter(worth) {
-                        Some(part) => few_faces(part, tiny, &mut all),
+                        Some(part) => few_faces(part, &skin, tiny, &mut all),
                         None => holes = true,
                     }
                 }
@@ -736,9 +773,9 @@ fn worth(part: &Solid) -> bool {
 }
 
 /// A shape has at most 32 faces, so a part with more is cut once more through its middle.
-fn few_faces(part: Solid, tiny: f64, all: &mut Vec<Part>) {
+fn few_faces(part: Solid, skin: &[Plane], tiny: f64, all: &mut Vec<Part>) {
     if part.0.len() <= MOST_FACES {
-        all.push(Part::of(&part));
+        all.push(Part::of(&part, skin, tiny));
         return;
     }
     let [low, high] = part.bounds();
@@ -749,7 +786,7 @@ fn few_faces(part: Solid, tiny: f64, all: &mut Vec<Part>) {
     let far = 0.5 * (low[axis] + high[axis]);
     for plane in [(out, far), (out.map(|x| -x), -far)] {
         if let Some(half) = part.cut(plane, tiny) {
-            few_faces(half, tiny, all);
+            few_faces(half, skin, tiny, all);
         }
     }
 }

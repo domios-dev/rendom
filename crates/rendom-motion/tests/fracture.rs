@@ -155,6 +155,68 @@ fn parts_fill_their_block_and_none_lies_in_another() {
     }
 }
 
+/// A look carves relief into the outside of a stone, never into a face that the break has made.
+#[test]
+fn a_part_knows_which_of_its_faces_are_fresh() {
+    let (table, shapes) = (blocks(40), [wedge()]);
+    for (list, way) in [(&[][..], WAYS[0]), (&[][..], WAYS[1]), (&shapes[..], WAYS[0]), (&shapes[..], WAYS[1])] {
+        let table = match list {
+            [] => table.clone(),
+            _ => table.clone().with("shape", Column::U32(vec![1; 40])),
+        };
+        let once = broken(&table, list, way);
+        // once more, the parts of the parts: what was fresh stays fresh
+        let again = Fracture { way, grain: 0.09, ..Fracture::default() };
+        let twice = fracture(&once.table, &once.shapes, object(), &again, &|_| true).unwrap();
+        for made in [&once, &twice] {
+            let area = |own: &dyn Fn(u32, usize) -> bool| -> f64 {
+                let numbers = made.table.u32s("shape").unwrap();
+                let sizes = made.table.vec3s("full_size").unwrap();
+                let one = |(n, size): (&u32, &Vec3)| {
+                    let body = made.shapes[*n as usize - 1].body().unwrap();
+                    (0..body.faces.len()).filter(|face| own(body.cut_faces, *face)).map(|face| area_of(&body, face, size)).sum::<f64>()
+                };
+                numbers.iter().zip(sizes).map(one).sum()
+            };
+            let outside = area(&|fresh, face| fresh >> face & 1 == 0);
+            let fresh = area(&|fresh, face| fresh >> face & 1 == 1);
+            let whole: f64 = match list {
+                [] => table.vec3s("full_size").unwrap().iter().map(|[x, y, z]| f64::from(2.0 * (x * y + y * z + z * x))).sum(),
+                _ => {
+                    let body = shapes[0].body().unwrap();
+                    let all = |size: &Vec3| (0..body.faces.len()).map(|face| area_of(&body, face, size)).sum::<f64>();
+                    table.vec3s("full_size").unwrap().iter().map(all).sum()
+                }
+            };
+            println!("{way:?}: outside {outside:.4} m2 of {whole:.4}, fresh {fresh:.4}");
+            assert!((outside / whole - 1.0).abs() < 1e-4 && fresh > 0.2 * whole);
+        }
+    }
+}
+
+/// Area of a face of a body that stands in a box of this size.
+fn area_of(body: &rendom_core::shape::Body, face: usize, size: &Vec3) -> f64 {
+    let [low, high] = body.bounds;
+    let [x, y, z, d] = body.faces[face];
+    let on = body.corners.iter().filter(|p| (x * p[0] + y * p[1] + z * p[2] - d).abs() < 1e-5 * (high[0] - low[0] + high[1] - low[1]));
+    let mut on: Vec<[f64; 3]> = on.map(|p| std::array::from_fn(|i| f64::from(p[i] * size[i] / (high[i] - low[i])))).collect();
+    let middle: [f64; 3] = std::array::from_fn(|i| on.iter().map(|p| p[i]).sum::<f64>() / on.len() as f64);
+    let minus = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    // round the middle: the longest two sides give the plane, the angle the order
+    let first = minus(on[0], middle);
+    let out = on.iter().map(|p| cross(first, minus(*p, middle))).max_by(|a, b| dot(*a, *a).total_cmp(&dot(*b, *b))).unwrap();
+    let second = cross(out, first);
+    let angle = |p: &[f64; 3]| {
+        let to = minus(*p, middle);
+        (dot(to, second) / dot(second, second).sqrt()).atan2(dot(to, first) / dot(first, first).sqrt())
+    };
+    on.sort_by(|a, b| angle(a).total_cmp(&angle(b)));
+    let pairs = (0..on.len()).map(|i| cross(minus(on[i], middle), minus(on[(i + 1) % on.len()], middle)));
+    pairs.map(|v| 0.5 * dot(v, v).sqrt()).sum()
+}
+
 #[test]
 fn the_pattern_runs_on_through_the_cut() {
     let table = blocks(30);
