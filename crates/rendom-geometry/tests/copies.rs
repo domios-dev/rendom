@@ -162,6 +162,7 @@ fn ask(
     now: &[PieceNow],
     pixel: f32,
     rays: &[Ray],
+    wind: Option<&[Vec3]>,
 ) -> (Vec<Hit>, Vec<u32>) {
     let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
     let mut kernels = Kernels::new(&GPU, Compiler::new());
@@ -171,12 +172,18 @@ fn ask(
     let mut frame = geometry.frame(&mut g, &[landed]).unwrap();
     let places = g.temp_buffer("places", PIECE_BYTES * now.len() as u64);
     g.upload(places, now);
+    let lean = wind.map(|leans| {
+        let lean = g.temp_buffer("lean", 12 * leans.len() as u64);
+        g.upload(lean, leans);
+        lean
+    });
     let moment = Moment {
         tick: Tick(0),
         frame: 0,
         field: [[0.0; 3]; 2],
         pixel,
         values: None,
+        lean,
     };
     frame.sample(&mut g, Some(places), moment).unwrap();
     let count = rays.len() as u32;
@@ -261,12 +268,13 @@ fn a_copy_is_what_its_bodies_would_be() {
             &resting(&set.rest),
             pixel,
             &rays,
+            None,
         );
         let plain = World {
             pieces: vec![pieces(&single, stone)],
             ..World::default()
         };
-        let (b, plain_free) = ask(plain, single.len(), &resting(&single), pixel, &rays);
+        let (b, plain_free) = ask(plain, single.len(), &resting(&single), pixel, &rays, None);
         let (mut met, mut other, mut turned) = (0, 0, 0);
         let mut far = [0.0f32; 2];
         for (a, b) in a.iter().zip(&b) {
@@ -387,7 +395,14 @@ fn a_copy_that_leans_flies_and_grows_is_met_where_it_is() {
     let set = Set::new(2000, 0.4);
     let now = set.now(3000);
     let rays = rays(6000, 30_000);
-    let (hits, free) = ask(world(&set, None), COPIES / 2, &now, 1e-3, &rays);
+    let (hits, free) = ask(world(&set, None), COPIES / 2, &now, 1e-3, &rays, None);
+    // The same lean from the wind of this moment, over tables that say something else. What has landed keeps its own.
+    let mut calm = Set::new(2000, 0.4);
+    calm.lean[COPIES / 2..].fill([0.3, -0.3, 0.0]);
+    let blown = ask(world(&calm, None), COPIES / 2, &now, 1e-3, &rays, Some(&set.lean));
+    assert!(bytemuck::cast_slice::<_, u8>(&hits) == bytemuck::cast_slice::<_, u8>(&blown.0) && free == blown.1);
+    let still = ask(world(&calm, None), COPIES / 2, &now, 1e-3, &rays, None);
+    assert!(hits.iter().zip(&still.0).filter(|(a, b)| a.piece != b.piece).count() > 1000);
     let (mut met, mut other, mut worst) = (0, 0, [0.0f32, 1.0, 0.0]);
     for ((ray, hit), free) in rays.iter().zip(&hits).zip(&free) {
         let plain = by_hand(&set, &now, ray);

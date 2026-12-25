@@ -364,6 +364,66 @@ fn a_copy_of_a_model_shows_the_picture_too() {
     assert_eq!(number(two), 0b101100);
 }
 
+/// The mean of the linear light in a part of the picture, given in shares of its width and height.
+fn light(drawn: &Drawn, x: [f32; 2], y: [f32; 2]) -> [f32; 3] {
+    let all = drawn.frame.color().unwrap().image().pixels().as_f32().unwrap();
+    let each = all.len() / (180 * 320);
+    let dots = |part: [f32; 2], of: f32| (part[0] * of) as usize..(part[1] * of) as usize;
+    let (mut sum, mut count) = ([0.0; 3], 0.0);
+    for (x, y) in dots(y, 320.0).flat_map(|y| dots(x, 180.0).map(move |x| (x, y))) {
+        (0..3).for_each(|i| sum[i] += all[(y * 180 + x) * each + i]);
+        count += 1.0;
+    }
+    sum.map(|sum| sum / count)
+}
+
+/// The light of the screen comes from its picture: red falls on the side where the picture is red, it goes when the
+/// picture goes, and it is as strong as that of the shining face itself, followed by chance without any lamp.
+#[test]
+fn its_light_is_that_of_the_picture() {
+    let folder = tempfile::tempdir().unwrap();
+    let paint = |name: &str, left: [u8; 3], right: [u8; 3]| {
+        let dots = (0..64 * 64).flat_map(|i| if i % 64 < 32 { left } else { right });
+        let size = Extent2D::new(64, 64).unwrap();
+        let image = Image::from_u8(size, PixelFormat::Rgb8, ColorSpace::Srgb, dots.collect()).unwrap();
+        rendom_output::write_png(&folder.path().join(name), &image, Default::default()).unwrap();
+    };
+    paint("a.png", [200, 20, 20], [20, 20, 200]);
+    paint("b.png", [20, 20, 200], [200, 20, 20]);
+    // a screen seen from behind its edge would light nothing there; the camera looks at a pale wall opposite of it
+    let scene = |picture: &str, cast: f32| {
+        json!({"schema": "rendom.scene/1", "name": "t", "frame": [9, 16], "seed": 3,
+            "objects": [
+                {"name": "wall", "class": "free", "size": [8, 0.2, 12], "at": [0, -4, 6], "look": "pale"},
+                {"name": "screen", "class": "free", "size": [4, 0.2, 4], "at": [0, 0, 6], "look": "film"}],
+            "looks": {
+                "pale": {"kind": "material.plain", "values": {"colour": [0.6, 0.6, 0.6], "roughness": 1, "chalk": 0, "mirror": 0}},
+                "film": {"kind": "material.screen", "picture": {"source": picture}, "values": {"cast": cast, "gloss": 0}},
+                "finish": {"kind": "picture.finish", "values": {"dots": 1000, "bounces": 1}},
+                "sky": {"kind": "light.sky", "values": {"low": [0, 0, 0], "high": [0, 0, 0]}}},
+            "shots": [{"name": "s", "from": 0, "to": 2, "shutter": 0,
+                "camera": [{"at": 0, "pos": [0, -0.3, 6], "target": [0, -4, 6], "vfov": 80, "focus": 4}]}]})
+    };
+    let of = |picture: &str, cast: f32, samples: u32| draw(&scene(picture, cast), &time(24), folder.path(), samples, &[0]).remove(0);
+    // the camera looks back, so the left of the screen is on its right
+    let [left, right] = [[0.05, 0.45], [0.55, 0.95]];
+    let lamps = of("a.png", 1.0, 32);
+    let (blue, red) = (light(&lamps, left, [0.3, 0.7]), light(&lamps, right, [0.3, 0.7]));
+    assert!(red[0] > 1.1 * blue[0] && blue[2] > 1.1 * red[2], "{red:?} {blue:?}");
+    let chance = of("a.png", 0.0, 256);
+    for (x, y) in [(left, [0.3, 0.7]), (right, [0.3, 0.7]), (left, [0.0, 0.2]), (right, [0.8, 1.0])] {
+        let (a, b) = (light(&lamps, x, y), light(&chance, x, y));
+        println!("lamps {a:?}, chance {b:?}");
+        assert!([0, 2].iter().all(|i| (a[*i] / b[*i] - 1.0).abs() < 0.03), "{a:?} is not {b:?}");
+    }
+    // the picture changes, and the light with it
+    let other = of("b.png", 1.0, 32);
+    let (a, b) = (light(&other, left, [0.3, 0.7]), light(&other, right, [0.3, 0.7]));
+    assert!((a[0] / red[0] - 1.0).abs() < 0.03 && (b[2] / blue[2] - 1.0).abs() < 0.03);
+    let twice = light(&of("a.png", 2.0, 32), left, [0.3, 0.7]);
+    assert!((twice[2] / blue[2] - 2.0).abs() < 0.05, "{twice:?} is not twice {blue:?}");
+}
+
 /// A file that changes between the identity of a frame and the drawing of it is refused.
 #[test]
 fn a_picture_that_changes_meanwhile_is_refused() {

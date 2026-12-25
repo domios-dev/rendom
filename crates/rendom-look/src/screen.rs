@@ -6,7 +6,7 @@ use bytemuck::{NoUninit, Pod, Zeroable};
 use rendom_core::math::{Turn, Vec3, add, rotate, rotate_back, scale, sub};
 use rendom_core::{Error, Name, PieceRest};
 use rendom_graph::BufferId;
-use rendom_scene::{Build, Fit, Object, Scene};
+use rendom_scene::{Build, Fit, Object, Scene, Seen};
 use rendom_shading::Post;
 
 /// The pictures of a frame, one for each look that names one and shows it now.
@@ -51,7 +51,8 @@ pub(crate) struct ScreenAt {
     white: f32,
     saturation: f32,
     fade: f32,
-    unused: [f32; 2],
+    cast: f32,
+    unused: f32,
 }
 
 const _: () = {
@@ -67,36 +68,139 @@ pub(crate) struct Screen {
     place: Vec3,
     turn: Turn,
     size: Vec3,
+    /// The pieces whose front it is, and how they move, if they do.
+    pub rest: Vec<PieceRest>,
+    pub moves: bool,
+    /// The parts of its face that shine on what is around it, each with one colour. Empty where it gives no light: in a
+    /// mirror only, passed by by light, a plane, or in a model.
+    pub cells: Vec<Cell>,
 }
+
+/// A part of the face of a screen that counts as one lamp.
+#[derive(Clone, Copy)]
+pub(crate) struct Cell {
+    /// The piece it lies on.
+    pub row: usize,
+    /// Its middle from the middle of the piece, along the piece's axes.
+    pub own: Vec3,
+    /// From the axes of the screen to those of the piece.
+    pub turn: Turn,
+    /// To the right and down from the middle of the screen.
+    pub at: [f32; 2],
+    /// Width and height.
+    pub size: [f32; 2],
+    /// The share of it that is there; a part that broke off fills its box only partly.
+    pub share: f32,
+}
+
+/// A whole screen has about so many cells. Their number does not depend on its size: from two widths away a finer light is
+/// not told apart.
+const CELLS: f32 = 96.0;
+/// A broken one has never more than so many.
+const MOST_CELLS: usize = 1024;
 
 /// All things with a screen, in the order of the scene, and behind them those in its models. In a model the box lies in
 /// the space of the model.
 pub(crate) fn screens(scene: &Scene) -> Result<Vec<Screen>, Error> {
     let mut all = Vec::new();
-    for object in scene.objects.iter().chain(scene.model_objects()) {
+    // the copies of a model are too many for lamps: their screens are seen, and shine by the light that goes on from there
+    let ours = scene.objects.iter().map(|object| (object, true));
+    for (object, shines) in ours.chain(scene.model_objects().map(|object| (object, false))) {
         let look = scene.looks.get(&object.look);
         if look.is_some_and(|look| look.kind.as_str() == kinds::SCREEN) {
-            all.push(screen(object)?);
+            all.push(screen(object, shines)?);
         }
     }
     Ok(all)
 }
 
-fn screen(object: &Object) -> Result<Screen, Error> {
+fn screen(object: &Object, shines: bool) -> Result<Screen, Error> {
     let rest = match object.pieces() {
         Some((table, _)) => table.pieces(object.id())?,
         None => Vec::new(),
     };
     let (place, turn, size) =
         common(&rest).unwrap_or((object.at, object.turn(), object.size));
-    Ok(Screen {
+    let mut screen = Screen {
         object: object.name.clone(),
         look: object.look.clone(),
         lies: matches!(object.build, Build::Plane),
         place,
         turn,
         size,
-    })
+        moves: object.pieces().is_some_and(|(_, graph)| *graph != Default::default()),
+        rest,
+        cells: Vec::new(),
+    };
+    if shines && object.casts && object.seen != Seen::Mirror {
+        screen.cells = cells(&screen, object)?;
+    }
+    Ok(screen)
+}
+
+/// Cuts the front into cells of one size, those of a piece together as large as its front.
+fn cells(screen: &Screen, object: &Object) -> Result<Vec<Cell>, Error> {
+    let (of, shapes) = object.shapes();
+    let fills = shapes.iter().map(|shape| {
+        let body = shape.body()?;
+        let [low, high] = body.bounds;
+        Ok(body.volume / (0..3).map(|i| high[i] - low[i]).product::<f32>())
+    });
+    let fills = fills.collect::<Result<Vec<f32>, Error>>()?;
+    let mut side = (screen.size[0] * screen.size[2] / CELLS).sqrt();
+    loop {
+        let mut all = Vec::new();
+        for (row, rest) in screen.rest.iter().enumerate() {
+            // the axes of the piece in the space of the screen
+            let turn = product(back(screen.turn), rest.rest_turn);
+            let middle = rotate_back(screen.turn, sub(rest.rest_place, screen.place));
+            let half = extent(turn, rest.full_size);
+            if middle[1] - half[1] > -0.5 * screen.size[1] + (0.02 * screen.size[1]).max(0.002) {
+                continue;
+            }
+            let share = match of.get(row) {
+                Some(shape) if *shape > 0 => fills[*shape as usize - 1],
+                _ => 1.0,
+            };
+            let count = [half[0], half[2]].map(|half| (2.0 * half / side).round().max(1.0));
+            let size = [2.0 * half[0] / count[0], 2.0 * half[2] / count[1]];
+            for z in 0..count[1] as u32 {
+                for x in 0..count[0] as u32 {
+                    let right = middle[0] - half[0] + (x as f32 + 0.5) * size[0];
+                    let up = middle[2] - half[2] + (z as f32 + 0.5) * size[1];
+                    let place = [right, middle[1] - half[1], up];
+                    all.push(Cell {
+                        row,
+                        own: rotate_back(turn, sub(place, middle)),
+                        turn: back(turn),
+                        at: [right, -up],
+                        size,
+                        share,
+                    });
+                }
+            }
+        }
+        if all.len() <= MOST_CELLS || all.len() <= screen.rest.len() {
+            return Ok(all);
+        }
+        side *= 1.5;
+    }
+}
+
+/// Half the box around a turned box.
+fn extent(turn: Turn, size: Vec3) -> Vec3 {
+    let mut half = [0.0; 3];
+    for (axis, long) in size.iter().enumerate() {
+        let mut own = [0.0; 3];
+        own[axis] = 0.5 * long;
+        let own = rotate(turn, own);
+        (0..3).for_each(|i| half[i] += own[i].abs());
+    }
+    half
+}
+
+fn back([x, y, z, w]: Turn) -> Turn {
+    [-x, -y, -z, w]
 }
 
 /// The box around all pieces along the axes of the block they were cut from. One piece alone is its own block, so a
@@ -131,7 +235,7 @@ fn common(rest: &[PieceRest]) -> Option<(Vec3, Turn, Vec3)> {
 }
 
 /// First `b`, then `a`.
-fn product(a: Turn, b: Turn) -> Turn {
+pub(crate) fn product(a: Turn, b: Turn) -> Turn {
     let ([ax, ay, az, aw], [bx, by, bz, bw]) = (a, b);
     [
         aw * bx + ax * bw + ay * bz - az * by,
@@ -167,7 +271,8 @@ impl Screen {
             white: post.white,
             saturation: post.saturation,
             fade: post.fade_colour,
-            unused: [0.0; 2],
+            cast: if self.cells.is_empty() { 0.0 } else { values.cast },
+            unused: 0.0,
         }
     }
 }

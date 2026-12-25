@@ -140,6 +140,12 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/fog.png"),
     },
     Topic {
+        name: "letters",
+        summary: "Words as solid things or flat signs, and warnings when nobody can read them",
+        markdown: include_str!("../../../docs/guide/letters.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/letters.png"),
+    },
+    Topic {
         name: "dust",
         summary: "Millions of lit points in the air: dust, snow, sparks, embers, spray",
         markdown: include_str!("../../../docs/guide/dust.md"),

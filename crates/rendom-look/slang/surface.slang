@@ -168,7 +168,7 @@ void main(uint3 id : SV_DispatchThreadID)
     s.surface = screen(screens[n.slot], place, normal, eye, flat_pixel * finer);
     s.surface.normal = h.normal;
     s.surface.glow *= h.colour;
-    s.is_lamp = 0;
+    s.is_lamp = screens[n.slot].cast > 0.0 ? 1 : 0;
 #else
     s.surface = film_surface(h, flat_pixel, moment_here());
     s.is_lamp = 0;

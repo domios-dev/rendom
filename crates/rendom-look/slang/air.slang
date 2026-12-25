@@ -44,7 +44,7 @@ float3 fog_shines(LookStage s, float3 p, float3 way, float body)
 
 // The glow around a lamp for its power, as if the fog there had the density `halo`. A chosen value: a lamp high above the layer
 // keeps its glow.
-float halo(Brief l, Fog f, float3 from, float3 way, float limit)
+float halo(Brief l, Fog f, float3 from, float3 way, float limit, bool one_side)
 {
     float near = 0.0, far = limit;
     float3 to = l.place - from;
@@ -56,7 +56,8 @@ float halo(Brief l, Fog f, float3 from, float3 way, float limit)
     {
         // only on the side of the pane the eye is on
         float h = -dot(l.normal, to), v = dot(l.normal, way);
-        if (h < 0.0) { h = -h; v = -v; }
+        if (one_side) { if (h < 0.0) { if (v <= 0.0) return 0.0; near = -h / v; h = 0.0; v = 1.0; } }
+        else if (h < 0.0) { h = -h; v = -v; }
         if (h + v * near <= 0.0) return 0.0;
         if (v < 0.0) far = min(far, -h / v);
     }
@@ -178,7 +179,7 @@ void main(uint3 id : SV_DispatchThreadID)
             if (dot(to, to) - t * t > wide * wide) continue;
             for (uint i = k.first; i < k.first + k.count; i++)
             {
-                float glow = halo(briefs[i], f, ray.from, ray.way, limit);
+                float glow = halo(briefs[i], f, ray.from, ray.way, limit, SCREENS != 0 && lamps[i].thick < 0.0);
                 if (glow > 0.0) sum += lamps[i].power * glow;
             }
         }

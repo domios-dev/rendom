@@ -283,6 +283,7 @@ impl<'a> Player<'a> {
                     shapes: rendom_geometry::Shapes {
                         of: o.shapes.0,
                         list: o.shapes.1,
+                        letters: None,
                     },
                 })
                 .collect(),
@@ -362,6 +363,7 @@ impl<'a> Player<'a> {
                     .camera
                     .pixel_size(1.0, size[1].max(rendom_look::DETAIL_ROWS)),
                 values: None,
+                lean: None,
             };
             met.sample(&mut g, Some(now), moment)?;
             let moment = Moment {

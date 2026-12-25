@@ -87,7 +87,7 @@ pub(crate) fn step<'a>(needs: &Needs<'a>) -> Result<Step<'a>, Error> {
 
 /// Mixes the random vectors at the 16 corners of a cell of space and time. Each part of the
 /// result lies between -1 and 1.
-fn vector(which: u32, cell: [i32; 4], part: [f32; 4]) -> Vec3 {
+pub(crate) fn vector(which: u32, cell: [i32; 4], part: [f32; 4]) -> Vec3 {
     let soft = part.map(|t| t * t * t * (t * (t * 6.0 - 15.0) + 10.0));
     let mut sum = [0.0; 3];
     for corner in 0..16 {

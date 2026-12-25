@@ -22,6 +22,7 @@ pub mod puff;
 pub mod scatter;
 pub mod shatter;
 pub mod simulate;
+pub mod sway;
 pub mod uses;
 
 pub use copy::copy_to_points;

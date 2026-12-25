@@ -592,6 +592,64 @@ fn a_blow_breaks_a_wall_by_one_command() {
     assert_eq!(TableFile::read_file(folder.path().join(&after)).unwrap().shapes, shapes);
 }
 
+/// `table apart` turns copies into the pieces they are made of, in the same places.
+#[test]
+fn a_copy_comes_apart_by_one_command() {
+    let folder = TempDir::new().unwrap();
+    let file = folder.path().join("scene.json");
+    let run = |words: &[&str]| {
+        let out = run_rendom(&[words, &["--scene", file.to_str().unwrap(), "--by", "anna"]].concat());
+        (out.code, parse_env(&out))
+    };
+    let thing = |name: &str, size: [f32; 3], at: [f32; 3]| {
+        json!({"name": name, "class": "tower", "size_reason": "a test", "size": size, "at": at, "look": "stone"})
+    };
+    let mut towers = thing("towers", [9.0, 1.0, 4.0], [40.0, 40.0, 2.0]);
+    towers["yaw"] = json!(30);
+    towers["build"] = json!({"kind": "copies", "of": ["tower"], "table": {"id": {"u32": [5, 6]}, "rest_place": {"vec3": [[-4, 0, -2], [4, 0, -2]]},
+        "scale": {"f32": [1, 0.5]}, "lean": {"vec3": [[0, 0, 0], [0.1, 0, 0]]}}});
+    let scene = json!({"schema": "rendom.scene/1", "name": "t", "frame": [9, 16], "seed": 3,
+        "models": {"tower": [thing("foot", [1.0, 1.0, 2.0], [0.0, 0.0, 1.0]), thing("top", [1.0, 1.0, 2.0], [0.0, 0.0, 3.0])]},
+        "objects": [thing("keep", [4.0, 4.0, 9.0], [0.0, 0.0, 4.5]), towers],
+        "looks": {"stone": {"kind": "material.slate"}},
+        "shots": [{"name": "s", "from": 0, "to": 1, "camera": [{"at": 0, "pos": [0, -9, 1], "target": [0, 0, 1], "vfov": 38}]}]});
+    std::fs::write(&file, scene.to_string()).unwrap();
+    std::fs::write(folder.path().join("time.json"), r#"{"rate": [24, 1], "end": 48000, "strikes": {}}"#).unwrap();
+
+    let (code, leans) = run(&["table", "apart", "towers", "--at", "0.5"]);
+    assert_eq!((code, &leans["error"]["code"]), (6, &json!("apart.leans")), "{leans}");
+    let (code, wall) = run(&["table", "apart", "keep", "--at", "0.5"]);
+    assert_eq!((code, &wall["error"]["code"]), (6, &json!("apart.no_copies")), "{wall}");
+    let words = ["table", "apart", "towers", "--at", "0.5", "--ids", "5"];
+    let (code, dry) = run(&[&words[..], &["--dry-run"]].concat());
+    assert_eq!((code, &dry["data"]["pieces"]), (0, &json!(2)), "{dry}");
+    let (code, done) = run(&words);
+    assert_eq!(code, 0, "{done}");
+    assert_eq!(done["data"]["objects"], json!(["towers_apart_1", "towers_apart_2"]));
+
+    // two words that only the layout knows
+    let mut plain: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    for object in plain["objects"].as_array_mut().unwrap() {
+        object.as_object_mut().unwrap().retain(|key, _| key != "hangs" && key != "into");
+    }
+    let solved = folder.path().join("plain.json");
+    std::fs::write(&solved, plain.to_string()).unwrap();
+    let scene = Scene::load_file(&solved).unwrap();
+    let at = |name: &str, tick| {
+        let now = scene.object(name).unwrap().pieces_at(&Default::default(), rendom_core::Tick(tick)).unwrap();
+        now.iter().flatten().map(|now| now.size[2] > 0.0).collect::<Vec<_>>()
+    };
+    assert_eq!([at("towers", 23_999), at("towers", 24_000)], [[true, true], [false, true]]);
+    assert_eq!([at("towers_apart_2", 23_999), at("towers_apart_2", 24_000)], [[false], [true]]);
+    // the top of the first tower stands where it stood in the copy
+    let place = scene.object("towers_apart_2").unwrap().pieces().unwrap().0.vec3s("rest_place").unwrap()[0];
+    let (sin, cos) = 30_f32.to_radians().sin_cos();
+    let wanted = [40.0 - 4.0 * cos, 40.0 - 4.0 * sin, 3.0];
+    assert!((0..3).all(|i| (place[i] - wanted[i]).abs() < 1e-4), "{place:?} {wanted:?}");
+    let (code, again) = run(&words);
+    assert_eq!((code, &again["error"]["code"]), (6, &json!("apart.already")), "{again}");
+}
+
 #[test]
 fn pebbles_lie_on_a_wall_by_one_command() {
     let folder = TempDir::new().unwrap();

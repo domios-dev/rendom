@@ -505,7 +505,7 @@ fn classify_object(scene: &Value, name: &str) -> Result<TargetKind, Error> {
         .and_then(Value::as_str)
         .unwrap_or("solid");
     match kind {
-        "solid" => Ok(TargetKind::Solid(name.to_owned())),
+        "solid" | "letters" => Ok(TargetKind::Solid(name.to_owned())),
         "pieces" | "points" | "copies" => Ok(TargetKind::TableObject(name.to_owned())),
         other => Err(Error::new(
             Failure::Refused,
@@ -1285,7 +1285,7 @@ fn analyze_motion(
             // For arrival/grow/strike/swap: strictly inside (start, end), or at t==start if start==0 and noise.
             let is_continuous = moving_objects
                 .iter()
-                .any(|(_, _, g)| g.nodes.iter().any(|n| matches!(n.operator.as_str(), "noise" | "drift")));
+                .any(|(_, _, g)| g.nodes.iter().any(|n| matches!(n.operator.as_str(), "noise" | "drift" | "sway")));
             if is_continuous {
                 t >= win_start && t < win_end
             } else {
@@ -1615,7 +1615,7 @@ fn operator_window(
                 end = Some(if seconds > 0 { (at + seconds).min(film_end) } else { film_end });
                 rest = None;
             }
-            "noise" | "drift" => {
+            "noise" | "drift" | "sway" => {
                 start = Some(start.map_or(0, |cur| cur.min(0)));
                 end = Some(film_end);
                 rest = None;

@@ -87,6 +87,7 @@ impl Heap {
                 shapes: Shapes {
                     of: &self.of,
                     list: &self.list,
+                    letters: None,
                 },
             }],
             planes: floor.into_iter().collect(),
@@ -180,6 +181,7 @@ fn moment(pixel: f32) -> Moment {
         field: [[0.0; 3]; 2],
         pixel,
         values: None,
+        lean: None,
     }
 }
 

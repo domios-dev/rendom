@@ -330,14 +330,14 @@ fn standing(object: &Object) -> Result<(Table, Vec<Shape>), Error> {
 }
 
 /// A finished table on its way to the folder `tables`.
-struct Made {
-    path: String,
+pub(super) struct Made {
+    pub path: String,
     digest: String,
     file: TableFile,
 }
 
 impl Made {
-    fn new(
+    pub fn new(
         name: &str,
         script: &str,
         parameters: BTreeMap<String, Value>,
@@ -368,12 +368,12 @@ impl Made {
     }
 
     /// How a scene speaks of it.
-    fn table(&self) -> Value {
+    pub fn table(&self) -> Value {
         json!({"file": self.path, "digest": self.digest})
     }
 
     /// Writes the file, then the scene. If the scene is refused, the file is gone again.
-    fn write(
+    pub fn write(
         &self,
         words: &Words,
         scene: impl FnOnce() -> Result<u64, Error>,

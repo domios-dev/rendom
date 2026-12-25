@@ -335,7 +335,7 @@ fn framing_warning_catches_cutoff_and_allows_just_inside_edge() {
     // 1. Place the word so its right edge lies 0.02 m *inside* the right frame edge.
     let x_inside = half_w - right_ink - 0.02;
     let inside_report = check_framing(
-        &layout,
+        &layout.words,
         &LetteringPlacement::upright([x_inside, 0.0, 0.0], 0.0, 0.0),
         &camera,
         frame,
@@ -351,7 +351,7 @@ fn framing_warning_catches_cutoff_and_allows_just_inside_edge() {
 
     // 2. With 5% safe edge, that same word near the edge triggers OutsideSafeEdge (not OutsideFrame).
     let safe_report = check_framing(
-        &layout,
+        &layout.words,
         &LetteringPlacement::upright([x_inside, 0.0, 0.0], 0.0, 0.0),
         &camera,
         frame,
@@ -364,7 +364,7 @@ fn framing_warning_catches_cutoff_and_allows_just_inside_edge() {
     // 3. Shift 0.08 m further right so "Castle" is cut off past the right frame edge.
     let x_cutoff = half_w - right_ink + 0.08;
     let cutoff_report = check_framing(
-        &layout,
+        &layout.words,
         &LetteringPlacement::upright([x_cutoff, 0.0, 0.0], 0.0, 0.0),
         &camera,
         frame,
@@ -512,4 +512,37 @@ fn knobs_keep_the_knob_rule_with_validation_presets_and_batch_undo() {
     assert!(history.undo());
     assert_eq!(history.revision(), 0);
     assert_eq!(*history.current(), LetteringSettings::default());
+}
+
+#[test]
+fn a_layer_holds_its_words_and_the_weight_of_its_strokes() {
+    let font = LoadedFont::builtin(BuiltinFont::Plain);
+    let mut settings = LetteringSettings::default();
+    settings.fine.resolution = 80.0;
+    let layer = |weight: f32| {
+        let settings = LetteringSettings { weight, ..settings };
+        let spec = TextSpec::new("Oak\nДуб", 1.0).with_settings(settings);
+        build_distance_layer(&set_text(&font, &spec).unwrap()).unwrap()
+    };
+    let (thin, thick) = (layer(0.0), layer(1.0));
+    let texts: Vec<&str> = thick.words.iter().map(|word| word.text.as_str()).collect();
+    assert_eq!(texts, ["Oak", "Дуб"]);
+    // a hundredth of the height on each side
+    let near = |a: f32, b: f32| (a - b).abs() < 1e-5;
+    assert!(near(thin.ink_bounds[2] + 0.01, thick.ink_bounds[2]));
+    assert!(near(thin.words[0].bounds[0] - 0.01, thick.words[0].bounds[0]));
+    assert!(near(thin.sample_true(0.1, 0.2) - 0.01, thick.sample_true(0.1, 0.2)));
+
+    let bytes = thick.to_bytes();
+    assert_eq!(DistanceLayer::from_bytes(&bytes).unwrap(), thick);
+    for cut in [90, 120, bytes.len() - 1] {
+        let error = DistanceLayer::from_bytes(&bytes[..cut]).unwrap_err();
+        assert_eq!(error.code, "letters.format");
+    }
+
+    let [left, low, right, top] = thick.ink_bounds;
+    let (width, height) = (right - left, top - low);
+    thick.check_size("title", [2.0 * width, 0.0, 2.0 * height]).unwrap();
+    let error = thick.check_size("title", [1.2 * width, 0.0, height]).unwrap_err();
+    assert_eq!(error.code, "letters.stretched");
 }

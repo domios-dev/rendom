@@ -120,7 +120,6 @@ pub fn generate_points(
     let h_m = layout.spec.height;
     let spacing = (h_m * (layout.spec.settings.fine.point_spacing * 0.01)).max(1e-4);
     let radius = (spacing * 0.34).max(1e-4);
-    let weight_offset = layout.spec.settings.weight_offset_m(h_m);
 
     // Deterministic base seed derived strictly from input digest and placement.
     let placement_tag = match placement {
@@ -147,7 +146,6 @@ pub fn generate_points(
                 layer,
                 spacing,
                 radius,
-                weight_offset,
                 base_seed,
                 &mut places,
                 &mut radii,
@@ -230,7 +228,6 @@ fn sample_interior_poisson(
     layer: &DistanceLayer,
     spacing: f32,
     radius: f32,
-    weight_offset: f32,
     base_seed: u32,
     places: &mut Vec<Vec3>,
     radii: &mut Vec<f32>,
@@ -272,7 +269,7 @@ fn sample_interior_poisson(
         let x = min_x + (ix as f32 + random::unit(h0)) * step;
         let z = min_z + (iz as f32 + random::unit(h1)) * step;
 
-        let d = layer.sample_sharp(x, z) - weight_offset;
+        let d = layer.sample_sharp(x, z);
         if d > -spacing * 0.12 {
             continue;
         }

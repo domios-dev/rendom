@@ -1,5 +1,6 @@
 //! The convex bodies of a film on the card, each different one once.
 
+use crate::letters::{LETTERS, Words};
 use crate::world::World;
 use bytemuck::{Pod, Zeroable};
 use rendom_core::math::Vec3;
@@ -51,6 +52,8 @@ pub(crate) struct Bodies {
     pub boxes: bool,
     /// Different shapes.
     pub count: usize,
+    /// The words among them.
+    pub words: Option<Words>,
 }
 
 /// The two outer faces between which a body with cut faces is thinnest: relief must leave a middle between them. A part
@@ -171,6 +174,7 @@ impl Bodies {
         let mut cuts: Vec<ShapeCut> = Vec::new();
         let mut known: HashMap<Vec<u32>, u32> = HashMap::new();
         let mut widest = 0.0f32;
+        let (letters, words) = Words::new(gpu, world)?;
         for (object, pieces) in world.pieces.iter().enumerate() {
             let list = pieces.shapes.list;
             let mut numbers = vec![0; list.len() + 1];
@@ -240,6 +244,7 @@ impl Bodies {
                     .of
                     .get(row)
                     .map_or(0, |n| numbers[*n as usize]);
+                let n = letters[object].map_or(n, |word| LETTERS | word);
                 of.push(n);
                 if n > 0 {
                     let long = rest.full_size.iter().map(|x| x * x).sum::<f32>().sqrt();
@@ -247,12 +252,16 @@ impl Bodies {
                 }
             }
         }
+        // a buffer cannot be empty; words have neither
+        faces.resize(faces.len().max(1), [0.0; 4]);
+        cuts.resize(cuts.len().max(1), ShapeCut::zeroed());
         if of.iter().all(|n| *n == 0) {
             return Ok(None);
         }
         Ok(Some(Self {
             boxes: of.contains(&0),
             count: shapes.len() - 1,
+            words,
             buffers: [
                 gpu.upload("shape of each piece", &of)?,
                 gpu.upload("shapes", &shapes)?,

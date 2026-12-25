@@ -390,7 +390,7 @@ fn a_camera_that_a_change_moves_is_told_and_so_is_a_wish_that_hides_a_new_size()
 }
 
 /// Every command with `--by`, one that changes something, on the castle or on the voice.
-const CHANGES: [(&str, bool); 26] = [
+const CHANGES: &[(&str, bool)] = &[
     ("scene new --name other --scene other.json", false),
     ("scene set main.yaw 10", false),
     ("scene add lamp class=free size=[1,1,2] size_reason=small on=ground right_of=main gap=30 look=stone", false),
@@ -408,6 +408,7 @@ const CHANGES: [(&str, bool); 26] = [
     ("scene lock west --why approved", false),
     ("scene unlock keep", false),
     ("scene undo", true),
+    ("scene letters add title text=Oak height=0.5 at=[0,-9,20] hangs=air", false),
     ("scene motion add west arrival land=1.0 flight=0.6 from=[12,0,12]", false),
     ("scene motion set west.fly.flight 0.5", false),
     ("scene motion rm west", false),
@@ -490,7 +491,7 @@ fn every_change_needs_a_name_has_a_dry_run_and_changes_nothing_when_said_twice()
         let twice = film.ok(line);
         assert_eq!(twice["data"]["noop"], true, "{line}\n{twice}");
         assert!(files(folder) == after, "the second time has written: {line}");
-        if is_step {
+        if *is_step {
             // Nobody may believe that something has moved.
             assert_eq!(twice["data"]["already_made_in"], made["data"]["rev"], "{twice}");
             assert_eq!(twice["data"]["moved"], json!([]));
@@ -809,6 +810,8 @@ const CASES: &[Case] = &[
         &["scene add pond class=lawn size=[4,3,0.05] on=ground front_of=main gap=5 look=stone build.kind=plane repeat.count=2 repeat.along=x repeat.gap=1 --by anna"],
         "scene split pond --by anna", 6, "split.no_seed",
     ),
+    (Film::boxes, &[], "scene letters add title text=☃ height=0.5 on=floor --by anna", 6, "letters.missing_character"),
+    (Film::boxes, &[], "scene letters add title text=Oak font=none.ttf height=0.5 on=floor --by anna", 3, "letters.font_not_found"),
     (Film::boxes, &[], "scene motion add cube arival land=1.0 --by anna", 3, "operator.unknown"),
     (Film::boxes, &[], "scene motion add cube arrival --by anna", 6, "operator.parameter"),
     (Film::boxes, &[], "scene motion add cube arrival land=1.0 fligt=0.5 --by anna", 6, "knob.unknown"),
@@ -1274,6 +1277,36 @@ fn bounce_motion_dry_run_preserves_maker_auto_offscreen_unifies_table_make_and_d
     assert_eq!(after_shot["data"]["shots"][0]["to"], 3.0, "{after_shot}");
     // Now `probe --at 2.5` succeeds because the shot was extended with the clock!
     f6.ok("probe --at 2.5");
+}
+
+/// Words become a thing of the scene whose size nobody has to calculate; what is refused leaves no file behind.
+#[test]
+fn words_become_a_thing_of_the_scene() {
+    let film = Film::boxes();
+    let layers = || {
+        let files = std::fs::read_dir(film.path("letters")).into_iter().flatten().flatten();
+        files.map(|file| file.file_name().into_string().unwrap()).collect::<Vec<_>>()
+    };
+    let missing = film.refused(r#"scene letters add title text="Oak ☃" height=0.5 on=floor --by anna"#, 6, "letters.missing_character");
+    assert!(missing["message"].as_str().unwrap().contains("SNOWMAN"), "{missing}");
+    film.refused("scene letters add cube text=Oak height=0.5 at=[9,9,9] --by anna", 4, "scene.duplicate_name");
+    film.refused("scene letters add title text=Oak height=0.5 size=[1,1,1] on=floor --by anna", 2, "cli.usage");
+    film.ok("scene letters add title text=Oak height=0.5 on=floor at=[4,0] --by anna --dry-run");
+    assert!(!film.path("letters").exists(), "{:?}", layers());
+
+    for (name, font, text) in [("plain_words", "plain", "Дуб"), ("title", "written", "Дуб\\nи снег")] {
+        let y = if name == "title" { 0 } else { 1 };
+        let line = format!(r#"scene letters add {name} text="{text}" height=0.5 depth=0 font={font} on=floor at=[4,{y}] --by anna"#);
+        film.ok(&line);
+    }
+    let scene: Value = serde_json::from_str(&film.read("scene.json")).unwrap();
+    let title = scene["objects"].as_array().unwrap().iter().find(|o| o["name"] == "title").unwrap();
+    let size: Vec<f64> = title["size"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+    assert!(size[0] > 0.5 && size[1] == 0.0 && size[2] > 1.0, "{size:?}");
+    assert_eq!(layers().len(), 2, "{:?}", layers());
+    // words move as a solid does
+    film.ok("scene motion add title arrival land=1.0 flight=0.6 from=[3,0,3] --by anna");
+    film.ok("scene motion show title");
 }
 
 #[test]

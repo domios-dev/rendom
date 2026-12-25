@@ -10,15 +10,15 @@
 //! (`<stem>.<digest8>.rdl`) via `rendom_files::replace`.
 
 use crate::error::{engine, not_found, refused};
-use crate::setting::{LayoutText, OutlineContour, OutlineSegment, PlacedGlyph};
+use crate::setting::{LayoutText, OutlineContour, OutlineSegment, PlacedGlyph, PlacedWord};
 use rendom_core::{Digest, Error};
 use rendom_image::{ColorSpace, Extent2D, Image, PixelFormat};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Binary file magic and format version for RENDOM distance layers.
-const MAGIC: &[u8; 4] = b"RDL1";
-const HEADER_VERSION: u32 = 1;
+const MAGIC: &[u8; 4] = b"RDL2";
+const HEADER_VERSION: u32 = 2;
 
 /// Sharp-corner threshold: edges whose tangents turn by more than ~3 degrees are split.
 const CORNER_COS_THRESHOLD: f32 = 0.9986;
@@ -41,6 +41,8 @@ pub struct DistanceLayer {
     /// Tightly-packed row-major texels, top row (`max_z`) to bottom row (`min_z`),
     /// each `[r, g, b, a]` in metres (negative inside, positive outside).
     pub texels: Vec<[f32; 4]>,
+    /// The words and the boxes of their ink, in the order of the text: for warnings, which speak of words.
+    pub words: Vec<PlacedWord>,
 }
 
 /// Summary returned when saving a distance layer file.
@@ -58,6 +60,23 @@ impl DistanceLayer {
         let dx = (self.bounds[2] - self.bounds[0]) / self.width as f32;
         let dz = (self.bounds[3] - self.bounds[1]) / self.height as f32;
         [dx, dz]
+    }
+
+    /// Are the words as wide for their height in a box of this size, that of the object `name`? Its depth is free.
+    pub fn check_size(&self, name: &str, size: [f32; 3]) -> Result<(), Error> {
+        let [left, low, right, top] = self.ink_bounds;
+        let fits = size[2] * (right - left) / (top - low);
+        if (size[0] / fits - 1.0).abs() < 0.01 {
+            return Ok(());
+        }
+        Err(refused(
+            "letters.stretched",
+            format!(
+                "\"{name}\" is {} m wide and {} m high: its words would be stretched",
+                size[0], size[2]
+            ),
+            format!("give it a width of {fits:.3} m, or another height"),
+        ))
     }
 
     /// Evaluates the sharp-corner signed distance in metres at object-space `(x, z)`.
@@ -100,7 +119,7 @@ impl DistanceLayer {
     }
 
     /// Evaluates the 3D signed distance of extruded, bevelled letters centered at `y = 0`
-    /// with full depth `thickness_m`, edge bevel `bevel_m`, and stroke offset `weight_offset_m`.
+    /// with full depth `thickness_m` and edge bevel `bevel_m`.
     ///
     /// Positive outside, negative inside, Lipschitz <= 1 in the far field.
     pub fn sample_solid_3d(
@@ -108,13 +127,11 @@ impl DistanceLayer {
         p: [f32; 3],
         thickness_m: f32,
         bevel_m: f32,
-        weight_offset_m: f32,
     ) -> f32 {
         let half_depth = (0.5 * thickness_m).max(1e-4);
         let r = bevel_m.clamp(0.0, half_depth * 0.85);
-        // Subtract weight_offset_m (positive weight grows letters outward -> smaller/more negative d).
         // Add r to shrink the sharp core before rounding outward by r so outer footprint stays exact.
-        let d2 = self.sample_sharp(p[0], p[2]) - weight_offset_m + r;
+        let d2 = self.sample_sharp(p[0], p[2]) + r;
         let dy = p[1].abs() - (half_depth - r).max(0.0);
         let ox = d2.max(0.0);
         let oy = dy.max(0.0);
@@ -199,6 +216,16 @@ impl DistanceLayer {
         }
         out.extend_from_slice(&canonical_f32(self.cap_height).to_le_bytes());
         out.extend_from_slice(&self.input_digest.0);
+        out.extend_from_slice(&(self.words.len() as u32).to_le_bytes());
+        for word in &self.words {
+            out.extend_from_slice(&word.index.to_le_bytes());
+            out.extend_from_slice(&word.line.to_le_bytes());
+            for v in word.bounds {
+                out.extend_from_slice(&canonical_f32(v).to_le_bytes());
+            }
+            out.extend_from_slice(&(word.text.len() as u32).to_le_bytes());
+            out.extend_from_slice(word.text.as_bytes());
+        }
         for t in &self.texels {
             for c in *t {
                 out.extend_from_slice(&canonical_f32(c).to_le_bytes());
@@ -213,7 +240,7 @@ impl DistanceLayer {
         if bytes.len() < header_len || &bytes[0..4] != MAGIC {
             return Err(refused(
                 "letters.format",
-                "file is not a valid RENDOM distance layer (RDL1)".to_owned(),
+                "file is not a valid RENDOM distance layer of version 2 (RDL2)".to_owned(),
                 "bake the distance layer again with rendom-letters",
             ));
         }
@@ -241,6 +268,13 @@ impl DistanceLayer {
         let mut digest_bytes = [0u8; 32];
         digest_bytes.copy_from_slice(&bytes[52..84]);
         let input_digest = Digest(digest_bytes);
+        let (words, header_len) = read_words(bytes, header_len).ok_or_else(|| {
+            refused(
+                "letters.format",
+                "the words of the distance layer are cut off".to_owned(),
+                "rebake the distance layer",
+            )
+        })?;
 
         let expected_texels = (width as usize)
             .checked_mul(height as usize)
@@ -277,6 +311,7 @@ impl DistanceLayer {
             cap_height,
             input_digest,
             texels,
+            words,
         })
     }
 
@@ -314,6 +349,35 @@ impl DistanceLayer {
         }
         Self::from_bytes(&bytes)
     }
+}
+
+/// The words of a file from byte `at` on, and where they end. `None`: the file ends before them.
+fn read_words(bytes: &[u8], mut at: usize) -> Option<(Vec<PlacedWord>, usize)> {
+    let mut take = |len: usize| {
+        let part = bytes.get(at..at.checked_add(len)?)?;
+        at += len;
+        Some(part)
+    };
+    let word = |part: &[u8]| <[u8; 4]>::try_from(part).ok();
+    let count = u32::from_le_bytes(word(take(4)?)?);
+    let mut words = Vec::new();
+    for _ in 0..count {
+        let index = u32::from_le_bytes(word(take(4)?)?);
+        let line = u32::from_le_bytes(word(take(4)?)?);
+        let mut bounds = [0.0; 4];
+        for side in &mut bounds {
+            *side = f32::from_le_bytes(word(take(4)?)?);
+        }
+        let long = u32::from_le_bytes(word(take(4)?)?) as usize;
+        let text = std::str::from_utf8(take(long)?).ok()?.to_owned();
+        words.push(PlacedWord {
+            index,
+            line,
+            text,
+            bounds,
+        });
+    }
+    Some((words, at))
 }
 
 /// Builds the sharp-corner MTSDF distance layer for a laid-out text.
@@ -443,14 +507,26 @@ pub fn build_distance_layer(layout: &LayoutText) -> Result<DistanceLayer, Error>
     // neutralize those clashing texels to true distance so no stray dots or inverted corners appear.
     neutralize_clashes(&mut texels, width, height, cell);
 
+    // The weight of the strokes is a part of the layer: whoever draws it need not know it.
+    let weight = layout.spec.settings.weight_offset_m(h_m);
+    for channel in texels.iter_mut().flatten() {
+        *channel -= weight;
+    }
+    let wider = |b: [f32; 4]| [b[0] - weight, b[1] - weight, b[2] + weight, b[3] + weight];
+    let words = layout.words.iter().map(|word| PlacedWord {
+        bounds: wider(word.bounds),
+        ..word.clone()
+    });
+
     Ok(DistanceLayer {
         width,
         height,
         bounds,
-        ink_bounds,
+        ink_bounds: wider(ink_bounds),
         cap_height: h_m,
         input_digest: layout.input_digest,
         texels,
+        words: words.collect(),
     })
 }
 

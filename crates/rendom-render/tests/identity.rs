@@ -283,7 +283,18 @@ mod identity {
                     }
                 }
             }
-            _ => match dice.below(4) {
+            _ => match dice.below(5) {
+                4 => {
+                    let objects = scene["objects"].as_array_mut().unwrap();
+                    let weeds = objects.iter_mut().find(|object| object["name"] == "weeds");
+                    let Some(weeds) = weeds else { return "nothing".into() };
+                    let operators = weeds["build"]["operators"].as_array_mut().unwrap();
+                    match operators.len() {
+                        1 => operators.push(json!({"name": "wind", "operator": "sway", "inputs": ["open"], "set": {"strength": 0.3}})),
+                        _ => operators.truncate(1),
+                    }
+                    "wind in the weeds".into()
+                }
                 0 => {
                     let there = scene["film"]["picture"].is_string();
                     scene["film"]["picture"] = if there { Value::Null } else { json!("plates") };
@@ -747,4 +758,27 @@ mod identity {
             assert!(cfg!(debug_assertions) || took < most, "{pieces}: {took} s");
         }
     }
+}
+
+/// Words count by what the file of their layer holds, by their edges and their depth, and not by the name of the file.
+#[test]
+fn words_count_by_what_their_layer_holds() {
+    let mut own = film();
+    let with = with_shaders();
+    let objects = with.scene["objects"].as_array().unwrap();
+    let title = objects.iter().find(|o| o["name"] == "title").unwrap();
+    own.scene["objects"].as_array_mut().unwrap().push(title.clone());
+    let at = own.scene["objects"].as_array().unwrap().len() - 1;
+    let before = plain(&own.scene, &own.time);
+    let after = |path: &str, value: Value| {
+        let mut scene = own.scene.clone();
+        *scene["objects"][at].pointer_mut(path).unwrap() = value;
+        outdated(&before, &plain(&scene, &own.time)).len()
+    };
+    assert_eq!(after("/build/layer/file", json!("words/other.rdl")), 0);
+    let all = before.len();
+    let other = json!(Digest::of(b"other words"));
+    assert_eq!(after("/build/layer/digest", other), all);
+    assert_eq!(after("/build/bevel", json!(0.011)), all);
+    assert_eq!(after("/size/1", json!(0.0)), all);
 }

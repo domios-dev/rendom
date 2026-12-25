@@ -206,7 +206,9 @@ pub(super) fn left_behind(scene: &Scene, simulation: &Simulation) -> Value {
         falling.iter().any(|[a, b]| (0..3).all(|i| low[i] <= b[i] + near && high[i] >= a[i] - near))
     };
     let own = |object: &Object| simulation.objects.iter().any(|one| one.name == object.name);
-    let solid = |object: &&Object| matches!(object.build, Build::Solid { .. } | Build::Pieces { .. });
+    let solid = |object: &&Object| {
+        matches!(object.build, Build::Solid { .. } | Build::Letters { .. } | Build::Pieces { .. })
+    };
     // what the falling ones stand on is no child of theirs
     let foot = falling.iter().map(|[low, _]| low[2]).fold(f32::INFINITY, f32::min);
     let things: Vec<&str> = scene

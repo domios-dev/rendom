@@ -210,9 +210,9 @@ fn space_at(
     let own = WorldBox {
         middle: object.at,
         turn: object.turn(),
-        size: object.size,
+        size: object.body(),
     };
-    let Build::Solid { .. } = object.build else {
+    let (Build::Solid { .. } | Build::Letters { .. }) = object.build else {
         return Ok(Ok(own));
     };
     let (table, graph) = object.pieces().expect("a solid object has one piece");

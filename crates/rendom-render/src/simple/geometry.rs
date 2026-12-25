@@ -4,16 +4,19 @@ use crate::error::of_card;
 use crate::parts::{self, Film, Moment, Pieces, World};
 use crate::shaders::{Shaders, names, values};
 use rendom_core::math::Vec3;
+use rendom_core::attribute::Kind;
 use rendom_core::{Error, Tick};
 use rendom_geometry::{
-    Compile, Copies, Counts, Field, HIT_BYTES, Model, Now, Pieces as Stones, Plane, Seen, Shapes,
-    World as There, stone_of,
+    Compile, Copies, Counts, Field, HIT_BYTES, Layer, Letters, Model, Now, Pieces as Stones, Plane,
+    Seen, Shapes, World as There, stone_of,
 };
 use rendom_gpu::{Buffer, Kernel};
 use rendom_graph::{BufferId, Finished, Graph as Passes};
+use rendom_letters::DistanceLayer;
 use rendom_motion::Motion;
-use rendom_scene::{Build, FrameState, Scene};
+use rendom_scene::{Build, FrameState, LayerFile, Object, Scene};
 use rendom_shader::ShaderSource;
+use std::collections::BTreeMap;
 
 /// Room around the boxes of the field's objects, in metres: a surface may lie exactly on them.
 const ROOM: f32 = 0.01;
@@ -52,6 +55,14 @@ fn seen(word: rendom_scene::Seen) -> Seen {
     }
 }
 
+/// The layer of an object made of words, if it is the one the scene names and its words fit the size.
+fn read_layer(shaders: &Shaders, object: &Object, layer: &LayerFile) -> Result<DistanceLayer, Error> {
+    let path = shaders.film_file(&layer.file)?;
+    let read = DistanceLayer::load(&path, Some(layer.digest))?;
+    read.check_size(object.name.as_str(), object.size)?;
+    Ok(read)
+}
+
 impl Geometry {
     /// Compiles the passes, the film's distance function in three of them.
     pub fn new(shaders: &mut Shaders, world: &World, film: Film) -> Result<Self, Error> {
@@ -59,6 +70,28 @@ impl Geometry {
         let rest = world.groups.iter();
         let rest = rest.map(|group| group.table.pieces(group.object));
         let rest = rest.collect::<Result<Vec<_>, _>>()?;
+        let layers = scene.objects.iter().filter_map(|object| {
+            let Build::Letters { layer, .. } = &object.build else {
+                return None;
+            };
+            Some(read_layer(shaders, object, layer).map(|read| (object.id(), read)))
+        });
+        let layers = layers.collect::<Result<BTreeMap<_, _>, Error>>()?;
+        let words = |object: &Object| {
+            let Build::Letters { bevel, .. } = object.build else {
+                return None;
+            };
+            let layer = &layers[&object.id()];
+            Some(Letters {
+                layer: Layer {
+                    size: [layer.width, layer.height],
+                    bounds: layer.bounds,
+                    ink: layer.ink_bounds,
+                    grid: &layer.texels,
+                },
+                bevel,
+            })
+        };
         let bodies = scene.models.values().map(|objects| {
             let rest = objects.iter().map(|object| {
                 let (table, _) = object.pieces().expect("a model is made of pieces");
@@ -117,7 +150,11 @@ impl Geometry {
                 casts: group.casts,
                 shapes: object.map_or(Shapes::default(), |object| {
                     let (of, list) = object.shapes();
-                    Shapes { of, list }
+                    Shapes {
+                        of,
+                        list,
+                        letters: words(object),
+                    }
                 }),
                 stone: look.map_or(Ok(None), |look| stone_of(look.kind.as_str(), &look.values))?,
             });
@@ -207,6 +244,7 @@ impl parts::Geometry for Geometry {
             field: field_box(moment.film.scene, moment.state)?,
             pixel: moment.pixel_size(),
             values: Some(upload(passes, "values", &values(moment.state, None))),
+            lean: pieces.values.iter().find(|value| value.name.as_str() == "lean" && value.kind == Kind::Vec3).map(|value| value.buffer),
         };
         let now = self.now.as_mut().expect("begin comes before the samples");
         now.sample(passes, Some(pieces.now), at).map_err(of_card)

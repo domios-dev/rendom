@@ -1655,7 +1655,7 @@ fn preserve_object_seed(obj: &mut Map<String, Value>, old_name: &str) -> KeptSee
     let old_id = object_id_for_name(old_name);
     let kind = obj.get("build").and_then(|b| b.get("kind")).and_then(Value::as_str);
     let (table, solid) = match kind {
-        None | Some("solid") => ("extra", true),
+        None | Some("solid" | "letters") => ("extra", true),
         Some("pieces" | "points") => ("table", false),
         Some(_) => return lost("a plane or a field takes its seed from its name, and there is no place to write it"),
     };

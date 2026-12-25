@@ -41,6 +41,8 @@ pub struct Moment {
     pub pixel: f32,
     /// The buffer `film_values`, if the field asks for one.
     pub values: Option<BufferId>,
+    /// The lean of each copy at this moment, a `float3` for each row of the world. `None`: that of its table.
+    pub lean: Option<BufferId>,
 }
 
 /// Makes kernels of shaders: [`Kernels`], or what a renderer has of its own.
@@ -129,7 +131,9 @@ struct WorldParams {
 /// [`Geometry::finish`] notices when they were not.
 pub struct Geometry {
     gpu: Device,
-    sources: [ShaderSource; 6],
+    sources: [ShaderSource; 7],
+    /// Bits of a body in the row of a hit in a copy, 0 without copies.
+    copy_bits: u32,
     kernels: FrameKernels,
     shape: Accel,
     empty: Accel,
@@ -181,6 +185,8 @@ pub(crate) struct FrameKernels {
     shadow: Kernel,
     pub layers: Kernel,
     pub mask: Kernel,
+    /// Only for a film with copies.
+    lean: Option<Kernel>,
 }
 
 /// The geometry of one frame, while its graph is written. First [`Now::sample`] for a moment,
@@ -202,8 +208,12 @@ pub struct Now {
     relief: [BufferId; 2],
     /// `shape_of` and the other three, as in shape.slang.
     bodies: Option<([BufferId; 4], f32, bool)>,
+    /// `letters` and `letter_grid`, as in letters.slang.
+    words: Option<[BufferId; 2]>,
     /// `copy_rest` and the other two, and the row of the first body.
     pub(crate) copies: Option<([BufferId; 3], u32)>,
+    /// `copy_rest` with the lean of the tables; the first of `copies` is that of the moment.
+    copy_rest: Option<BufferId>,
     planes: BufferId,
     plane_count: u32,
     counts: BufferId,
@@ -332,8 +342,8 @@ pub fn with_field(source: ShaderSource, field: Option<&Field>) -> Result<ShaderS
 }
 
 impl FrameKernels {
-    fn new(sources: &[ShaderSource; 6], compile: &mut dyn Compile) -> Result<Self> {
-        let [flying, landed, trace, shadow, layers, mask] = sources;
+    fn new(sources: &[ShaderSource; 7], copies: bool, compile: &mut dyn Compile) -> Result<Self> {
+        let [flying, landed, trace, shadow, layers, mask, lean] = sources;
         Ok(Self {
             flying: compile.kernel(flying)?,
             landed: compile.kernel(landed)?,
@@ -341,6 +351,7 @@ impl FrameKernels {
             shadow: compile.kernel(shadow)?,
             layers: compile.kernel(layers)?,
             mask: compile.kernel(mask)?,
+            lean: copies.then(|| compile.kernel(lean)).transpose()?,
         })
     }
 }
@@ -359,18 +370,22 @@ impl Geometry {
             with_field(source("shadow"), field)?,
             with_field(source("layers"), field)?,
             plain("mask"),
+            plain("lean"),
         ];
         let bodies = Bodies::new(gpu, world)?;
         let shaped = u32::from(bodies.is_some());
+        let mut sources = sources.map(|source| source.define("SHAPES", shaped));
+        if bodies.as_ref().is_some_and(|bodies| bodies.words.is_some()) {
+            sources = sources.map(|source| source.define("LETTERS", 1));
+        }
         let copies = Copies::new(gpu, world)?;
         let bits = copies.as_ref().map_or(0, |c| c.bits);
-        let sources = sources.map(|source| source.define("SHAPES", shaped));
         // a film without copies is compiled from the text it had
         let sources = sources.map(|source| match bits {
             0 => source,
             bits => source.define("COPY_BITS", bits),
         });
-        let kernels = FrameKernels::new(&sources, compile)?;
+        let kernels = FrameKernels::new(&sources, bits > 0, compile)?;
 
         let mut rest: Vec<PieceRest> = Vec::new();
         let mut objects = Vec::new();
@@ -403,6 +418,7 @@ impl Geometry {
         gpu.submit(commands)?;
         Ok(Self {
             sources,
+            copy_bits: bits,
             kernels,
             shape,
             empty,
@@ -437,7 +453,7 @@ impl Geometry {
 
     /// Takes the newest good kernels, after `Kernels::reload`. Frames under way keep theirs.
     pub fn reload(&mut self, compile: &mut dyn Compile) -> Result<()> {
-        self.kernels = FrameKernels::new(&self.sources, compile)?;
+        self.kernels = FrameKernels::new(&self.sources, self.copy_bits > 0, compile)?;
         Ok(())
     }
 
@@ -480,9 +496,12 @@ impl Geometry {
         self.steps = steps.max(1);
     }
 
-    /// Memory of the shapes, in bytes: a number for each piece, and the planes and edges of each different body.
+    /// Memory of the shapes, in bytes: a number for each piece, the planes and edges of each different body, and the
+    /// layers of letters.
     pub fn shape_bytes(&self) -> u64 {
-        let buffers = self.bodies.iter().flat_map(|b| &b.buffers);
+        let words = self.bodies.iter().flat_map(|b| &b.words);
+        let words = words.flat_map(|w| &w.buffers);
+        let buffers = self.bodies.iter().flat_map(|b| &b.buffers).chain(words);
         buffers.map(Buffer::size).sum()
     }
 
@@ -565,6 +584,8 @@ impl Geometry {
         let bodies = self.bodies.as_ref();
         let bodies = bodies.map(|b| (b.buffers.each_ref().map(|b| g.buffer(b)), b.widest, b.boxes));
         let shape_of = bodies.map(|(buffers, ..)| buffers[0]);
+        let words = self.bodies.as_ref().and_then(|b| b.words.as_ref());
+        let words = words.map(|w| w.buffers.each_ref().map(|b| g.buffer(b)));
         let copies = self.copies.as_ref();
         let copies = copies.map(|c| (c.buffers.each_ref().map(|b| g.buffer(b)), c.first_body));
         let stamp = g.buffer(&self.landed.stamp);
@@ -621,7 +642,9 @@ impl Geometry {
             landed,
             relief: [0, 1].map(|i| g.buffer(&self.relief[i])),
             bodies,
+            words,
             copies,
+            copy_rest: copies.map(|(buffers, _)| buffers[0]),
             planes: g.buffer(&self.planes),
             plane_count: self.plane_count,
             counts,
@@ -776,6 +799,20 @@ impl Now {
                 format!("a pixel cannot be {} m large", moment.pixel),
                 "Give Camera::pixel_size(1.0, height), or 0 for relief everywhere.",
             );
+        }
+        if let (Some(lean), Some(kernel), Some((buffers, _))) =
+            (moment.lean, &self.kernels.lean, &mut self.copies)
+        {
+            let count: u32 = self.objects.iter().map(|[_, rows]| rows).sum();
+            let now = g.temp_buffer("copies now", copies::BYTES * u64::from(count));
+            g.pass("lean", kernel)
+                .constants("params", &count)
+                .read("copy_rest", self.copy_rest.expect("there are copies"))
+                .read("rest", self.graph_rest)
+                .read("lean", lean)
+                .write("copies_now", now)
+                .threads([count, 1, 1]);
+            buffers[0] = now;
         }
         let both = [
             (["place", "build"], &self.flying_ranges, self.flying),
@@ -940,6 +977,11 @@ impl Now {
         let mut pass = g.pass(name, kernel);
         if let Some((buffers, ..)) = self.bodies {
             for (name, buffer) in crate::bodies::NAMES.into_iter().zip(buffers) {
+                pass = pass.read(name, buffer);
+            }
+        }
+        if let Some(words) = self.words {
+            for (name, buffer) in crate::letters::NAMES.into_iter().zip(words) {
                 pass = pass.read(name, buffer);
             }
         }

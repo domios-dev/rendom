@@ -100,6 +100,7 @@ impl Set {
             shapes: Shapes {
                 of: &self.of,
                 list: &self.list,
+                letters: None,
             },
         }
     }
@@ -171,6 +172,7 @@ impl Card {
             field: [[0.0; 3]; 2],
             pixel,
             values: None,
+            lean: None,
         };
         frame.sample(&mut g, Some(places), moment).unwrap();
         let count = rays.len() as u32;

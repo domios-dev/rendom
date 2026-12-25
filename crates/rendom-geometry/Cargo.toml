@@ -18,6 +18,7 @@ serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 rendom-image = { path = "../rendom-image" }
+rendom-letters = { path = "../rendom-letters" }
 rendom-motion = { path = "../rendom-motion", features = ["gpu"] }
 rendom-output = { path = "../rendom-output" }
 rendom-parts = { path = "../rendom-parts" }

@@ -233,6 +233,10 @@ fn draw(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
         "check": check,
     });
     loaded.tell(&mut data);
+    let words = crate::letters::judge(scene, &time, folder, open, &drawn)?;
+    if !words.is_empty() {
+        data["letters"] = json!(words);
+    }
     if let Some(linear_path) = &linear {
         data["linear"] = json!(shown(linear_path));
     }

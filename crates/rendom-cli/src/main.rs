@@ -6,6 +6,7 @@
 
 mod commands;
 mod guide;
+mod letters;
 mod load;
 mod still;
 mod table;
