@@ -5,18 +5,20 @@ use crate::parts::{self, Film, Moment, Pieces, World};
 use crate::shaders::{Shaders, names, values};
 use rendom_core::math::Vec3;
 use rendom_core::attribute::Kind;
-use rendom_core::{Error, Knob, Tick};
+use rendom_core::{Digest, Error, Failure, Knob, Tick};
 use rendom_geometry::{
-    Compile, Copies, Counts, Field, Form, FormKind, HIT_BYTES, Layer, Letters, Model, Now, Pieces as Stones, Plane,
+    Compile, Copies, Counts, Field, Form, FormKind, HIT_BYTES, Layer, Letters, Model, Now, Numbers, Pieces as Stones, Plane,
     Seen, Shapes, World as There, stone_of,
 };
 use rendom_gpu::{Buffer, Kernel};
 use rendom_graph::{BufferId, Finished, Graph as Passes};
 use rendom_letters::DistanceLayer;
 use rendom_motion::Motion;
+use rendom_output::read_exr_from_reader;
 use rendom_scene::{Build, FrameState, LayerFile, Object, Scene};
 use rendom_shader::ShaderSource;
 use std::collections::BTreeMap;
+use std::path::Path;
 
 /// Room around the boxes of the field's objects, in metres: a surface may lie exactly on them.
 const ROOM: f32 = 0.01;
@@ -61,6 +63,80 @@ fn read_layer(shaders: &Shaders, object: &Object, layer: &LayerFile) -> Result<D
     let read = DistanceLayer::load(&path, Some(layer.digest))?;
     read.check_size(object.name.as_str(), object.size)?;
     Ok(read)
+}
+
+/// A grid of numbers for a named shape, and what of it the shape sees.
+struct Sheet {
+    count: [u32; 2],
+    cells: Vec<[f32; 4]>,
+    part: [f32; 4],
+    wide: f32,
+}
+
+impl Sheet {
+    fn numbers(&self) -> Numbers<'_> {
+        Numbers {
+            count: self.count,
+            cells: &self.cells,
+            part: self.part,
+            wide: self.wide,
+        }
+    }
+}
+
+/// A layer that a named shape reads: words, or the first layer of an `.exr` with up to four channels.
+fn read_sheet(path: &Path, layer: &LayerFile) -> Result<Sheet, Error> {
+    if layer.file.to_lowercase().ends_with(".rdl") {
+        let read = DistanceLayer::load(path, Some(layer.digest))?;
+        let ([left, low, right, top], ink) = (read.bounds, read.ink_bounds);
+        let share = |at: f32, from: f32, to: f32| (at - from) / (to - from);
+        return Ok(Sheet {
+            count: [read.width, read.height],
+            part: [
+                share(ink[0], left, right),
+                share(ink[1], low, top),
+                share(ink[2], left, right),
+                share(ink[3], low, top),
+            ],
+            wide: ink[2] - ink[0],
+            cells: read.texels,
+        });
+    }
+    let wrong = |what: String, next: &str| {
+        let message = format!("the layer \"{}\" {what}", layer.file);
+        Error::new(Failure::Refused, "shape.layer", message, next)
+    };
+    let bytes = std::fs::read(path)
+        .map_err(|error| wrong(format!("cannot be read: {error}"), "check the path of the file"))?;
+    let digest = Digest::of(&bytes);
+    if digest != layer.digest {
+        return Err(wrong(
+            format!("has the digest {digest}, the scene names {}", layer.digest),
+            "write the digest of the new file into the scene, or bring back the old file",
+        ));
+    }
+    let form = "write one layer of 16 or 32 bit floats with 1 to 4 channels, all of them finite";
+    let frame = read_exr_from_reader(std::io::Cursor::new(bytes), Some(path))
+        .map_err(|error| wrong(format!("is no image: {error}"), form))?;
+    let first = frame.layers().first().ok_or_else(|| wrong("is empty".into(), form))?;
+    let (sort, pixels) = (first.image().descriptor(), first.image().pixels());
+    let numbers: Vec<f32> = match (pixels.as_f32(), pixels.as_f16()) {
+        (Some(numbers), _) => numbers.to_vec(),
+        (_, Some(numbers)) => numbers.iter().map(|number| number.to_f32()).collect(),
+        _ => return Err(wrong("holds no floats".into(), form)),
+    };
+    if !numbers.iter().all(|number| number.is_finite()) {
+        return Err(wrong("holds a number that is not finite".into(), form));
+    }
+    let cells = numbers.chunks(sort.format.channels()).map(|cell| {
+        std::array::from_fn(|channel| cell.get(channel).copied().unwrap_or(0.0))
+    });
+    Ok(Sheet {
+        count: [sort.size.width, sort.size.height],
+        cells: cells.collect(),
+        part: [0.0, 0.0, 1.0, 1.0],
+        wide: 1.0,
+    })
 }
 
 impl Geometry {
@@ -158,13 +234,25 @@ impl Geometry {
             .map(|group| object(group).map_or(Vec::new(), of))
             .collect();
         let mut pieces = Vec::new();
-        let named = named.iter().zip(&numbers);
+        // the layers of each named shape, in the order in which the shape declares them
+        let sheets = world.groups.iter().zip(&named).map(|(group, own)| {
+            let build = object(group).map(|object| &object.build);
+            let (Some((shape, _)), Some(Build::Field { layers, .. })) = (own, build) else {
+                return Ok(Vec::new());
+            };
+            let files = shape.layers.iter().filter_map(|name| layers.get(name));
+            files.map(|layer| read_sheet(&shaders.film_file(&layer.file)?, layer)).collect()
+        });
+        let sheets = sheets.collect::<Result<Vec<Vec<Sheet>>, Error>>()?;
+        let sheets: Vec<Vec<Numbers>> = sheets.iter().map(|own| own.iter().map(Sheet::numbers).collect()).collect();
+        let named = named.iter().zip(&numbers).zip(&sheets);
         let forms: Vec<Option<Form>> = named
-            .map(|(own, number)| {
+            .map(|((own, number), layers)| {
                 let (_, values) = own.as_ref()?;
                 Some(Form {
                     kind: (*number)?,
                     values,
+                    layers,
                 })
             })
             .collect();
@@ -366,4 +454,40 @@ pub(crate) fn upload<T: bytemuck::NoUninit>(
     let buffer = passes.temp_buffer(name, size_of_val(data) as u64);
     passes.upload(buffer, data);
     buffer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rendom_image::{ColorSpace, Extent2D, Frame, FrameMetadata, Image, PixelFormat};
+    use rendom_output::{ExrWriteOptions, write_exr};
+
+    #[test]
+    fn a_layer_of_an_image_comes_as_it_was_written() {
+        let folder = std::env::temp_dir().join(format!("rendom_layer_{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("sheet.exr");
+        // more than one means as a colour, and below zero
+        let numbers: Vec<f32> = (0..18).map(|n| 100.5 * n as f32 - 700.0).collect();
+        let image = Image::from_f32(Extent2D::new(3, 2).unwrap(), PixelFormat::Rgb32F, ColorSpace::LinearSrgb, numbers.clone());
+        let image = image.unwrap();
+        let frame = Frame::from_color(FrameMetadata::new(0), image).unwrap();
+        write_exr(&path, &frame, ExrWriteOptions::default()).unwrap();
+        let layer = |digest| LayerFile {
+            file: "sheet.exr".into(),
+            digest,
+        };
+        let digest = Digest::of(&std::fs::read(&path).unwrap());
+        let sheet = read_sheet(&path, &layer(digest)).unwrap();
+        assert_eq!((sheet.count, sheet.cells.len()), ([3, 2], 6));
+        for (cell, own) in sheet.cells.iter().zip(numbers.chunks(3)) {
+            assert_eq!((&cell[..3], cell[3]), (own, 0.0));
+        }
+        let error = read_sheet(&path, &layer(Digest::of(b"another"))).err().unwrap();
+        assert_eq!(error.code, "shape.layer");
+        std::fs::write(&path, b"no image").unwrap();
+        let error = read_sheet(&path, &layer(Digest::of(b"no image"))).err().unwrap();
+        assert!(error.message.contains("no image"), "{error:?}");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 }

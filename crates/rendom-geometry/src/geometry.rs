@@ -211,8 +211,8 @@ pub struct Now {
     bodies: Option<([BufferId; 4], f32, bool)>,
     /// `letters` and `letter_grid`, as in letters.slang.
     words: Option<[BufferId; 2]>,
-    /// `form_rest` and `form_values`, as in forms.slang.
-    forms: Option<[BufferId; 2]>,
+    /// `form_rest` and the other three, as in forms.slang.
+    forms: Option<[BufferId; 4]>,
     /// `copy_rest` and the other two, and the row of the first body.
     pub(crate) copies: Option<([BufferId; 3], u32)>,
     /// `copy_rest` with the lean of the tables; the first of `copies` is that of the moment.
@@ -866,7 +866,7 @@ impl Now {
     /// From now on the named shapes have these values: a number for each value of each object, in the order of the world,
     /// as in [`Form::values`](crate::Form::values). Nothing is compiled. Without a named shape nobody reads them.
     pub fn form_values(&mut self, values: BufferId) {
-        if let Some([_, own]) = &mut self.forms {
+        if let Some([_, own, ..]) = &mut self.forms {
             *own = values;
         }
     }

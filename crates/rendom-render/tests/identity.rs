@@ -806,6 +806,19 @@ fn a_named_shape_counts_by_its_values() {
     dome["objects"][at]["build"] = json!({"kind": "field", "shape": "dome", "seed": 3});
     assert_eq!(outdated(&before, &plain(&dome, &own.time)).len(), all);
 
+    // What a layer holds counts, the name of its file does not.
+    let layered = |file: &str, holds: &[u8]| {
+        let mut scene = own.scene.clone();
+        let values = json!([{"name": "deep", "range": [0, 1], "default": 0.1, "see": "how deep it is cut"}]);
+        scene["film"]["shapes"] = json!([{"name": "relief", "about": "a cut sheet", "file": "relief.slang", "values": values, "layers": ["sheet"]}]);
+        let sheet = json!({"file": file, "digest": Digest::of(holds)});
+        scene["objects"][at]["build"] = json!({"kind": "field", "shape": "relief", "layers": {"sheet": sheet}});
+        plain(&scene, &own.time)
+    };
+    let sheet = layered("a.exr", b"one");
+    assert_eq!(outdated(&sheet, &layered("b.exr", b"one")).len(), 0);
+    assert_eq!(outdated(&sheet, &layered("a.exr", b"two")).len(), all);
+
     // A track moves a value in the second of the three shots, and only there.
     let mut moved = own.scene.clone();
     let keys = json!([{"at": 0, "value": 0.8, "ease": "hold"}, {"at": 1.0, "value": 0.5, "ease": "hold"}, {"at": 2.0, "value": 0.8}]);

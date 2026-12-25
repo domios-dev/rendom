@@ -482,6 +482,7 @@ fn thing<'a>(
             shape: Some(_),
             set: _,  // with the defaults, below; a track that moves one is among the tracks
             seed: _, // of the piece
+            layers,
             extra: _,
             operators: _,
         } => {
@@ -490,7 +491,9 @@ fn thing<'a>(
             let rest = Digest::of(bytemuck::cast_slice(&rest));
             let shape = scene.shape_of(object, &BTreeMap::new())?;
             let shape = shape.map(|(shape, values)| (shape.name, shape.file, values));
-            ("pieces", json(&rest), json(&("shape", shape)))
+            // the content of each layer, not the name of its file
+            let layers: BTreeMap<_, _> = layers.iter().map(|(name, layer)| (name, layer.digest)).collect();
+            ("pieces", json(&rest), json(&("shape", shape, layers)))
         }
     };
     let rows = table.map_or(0, |(table, _)| table.rows() as u64);

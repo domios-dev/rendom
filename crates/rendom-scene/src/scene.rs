@@ -297,6 +297,9 @@ pub enum Build {
         /// Another number is another body of the same kind. Without it the name of the object decides.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         seed: Option<u32>,
+        /// Files with numbers, one for each layer the shape reads: `.exr`, or `.rdl` for words.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        layers: BTreeMap<Name, LayerFile>,
         /// As for [`Build::Solid`].
         #[serde(default, skip_serializing_if = "no_columns")]
         extra: Table,
@@ -306,7 +309,7 @@ pub enum Build {
     },
 }
 
-/// A layer of distances in a file of the film (`.rdl`, from `rendom-letters`).
+/// A layer in a file of the film: distances of words (`.rdl`, from `rendom-letters`), or numbers for a named shape.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LayerFile {

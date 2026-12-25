@@ -60,7 +60,7 @@ pub use forms::FormKind;
 pub use layers::{Layers, Next, View, Wanted};
 pub use stone::stone_of;
 pub use world::{
-    Copies, Field, Form, Layer, Letters, MOST_PIECES, Model, Pieces, Plane, Seen, Shapes, World,
+    Copies, Field, Form, Layer, Letters, MOST_PIECES, Model, Numbers, Pieces, Plane, Seen, Shapes, World,
 };
 
 /// The folder with this crate's shaders; `start.slang` is for others, too.

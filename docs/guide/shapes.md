@@ -26,7 +26,7 @@ rendom frame --at 0f
 
 Motions, looks and `seen` work as for a solid box: `rendom guide motions`. Simulation, contacts and things that lie on it take its box, not its shape.
 
-A shape of your own, in the scene: `"film": {"shapes": [{"name": "bell", "about": "a bell", "file": "bell.slang", "values": [..]}]}`. The file holds `float bell(float3 place, BellIn my)`: `place` in metres from the middle of the box, `my.size`, `my.seed`, and each value by name. It answers metres to the surface, below 0 inside, and never more than the truth; `#include "rendom/kit/parts.slang"` has parts that keep to that.
+A shape of your own, in the scene: `"film": {"shapes": [{"name": "bell", "about": "a bell", "file": "bell.slang", "values": [..]}]}`. The file holds `float bell(float3 place, BellIn my)`: `place` in metres from the middle of the box, `my.size`, `my.seed`, and each value by name. It answers metres to the surface, below 0 inside, and never more than the truth; `#include "rendom/kit/parts.slang"` has parts that keep to that. It may read numbers from an `.exr`: declare `"layers": ["sheet"]`, write `my.sheet.at(uv).x`, and give the object `"layers": {"sheet": {"file": .., "digest": ..}}`.
 
 ## Picture
 
