@@ -510,3 +510,82 @@ fn a_changing_mesh_has_the_form_of_the_moment() {
         assert!(there.1 == wanted.1);
     }
 }
+
+/// A picture cuts holes: near by along its edge, far away by the share that is there, and light agrees with the eye.
+#[test]
+fn what_a_picture_cuts_out_lets_rays_through() {
+    let high = 32u32;
+    // round leaves in every cell of a grid, a third of the picture or so
+    let there = |x: u32, y: u32| {
+        let of = |a: u32| (a % 16) as f32 - 7.5;
+        of(x).powi(2) + of(y).powi(2) < 30.0
+    };
+    let pixels = (0..high * high).flat_map(|at| [80, 90, 20, if there(at % high, at / high) { 255 } else { 0 }]);
+    let share = (0..high * high).filter(|at| there(at % high, at / high)).count() as f32 / (high * high) as f32;
+    let mut card = skin(10, 10, |u, v| [2.0 * u - 1.0, 0.0, 2.0 * v - 1.0]);
+    for corner in &mut card.corners {
+        // the picture stands twice each way, the second time mirrored
+        corner.uv = [corner.place[0] + 1.0, 1.0 - corner.place[2]];
+    }
+    card.pictures.push(rendom_mesh::Picture { name: "leaves".into(), size: [high, high], pixels: pixels.collect() });
+    card.materials.push(rendom_mesh::Material {
+        colour_picture: Some(rendom_mesh::Paint { picture: 0, beyond: [rendom_mesh::Beyond::Mirror; 2] }),
+        cut: Some(0.5),
+        ..Default::default()
+    });
+    // half of its triangles are solid, and stand in front of the others in the list
+    let solid = card.triangles.len() as u32 / 2;
+    let part = rendom_mesh::Part { node: "card".into(), material: 0, first: 0, count: solid, cut: false };
+    card.parts = vec![part.clone(), rendom_mesh::Part { first: solid, cut: true, ..part }];
+    let row = Table::default()
+        .with("id", Column::U32(vec![1, 2]))
+        .with("rest_place", Column::Vec3(vec![[0.0; 3], [0.0, 3.0, 0.0]]))
+        .with("full_size", Column::Vec3(vec![[2.0, 0.01, 2.0], [8.0, 0.1, 8.0]]));
+    let rest = row.pieces(ObjectId(1)).unwrap();
+    let now: Vec<PieceNow> = rest.iter().zip(0..).map(|(r, row)| r.resting(row)).collect();
+    // the card, and behind it a box
+    let world = || World { pieces: vec![of_mesh(&rest[..1], &card), pieces(&rest[1..], None)], ..World::default() };
+    let mut dice = Dice(300);
+    let rays: Vec<Ray> = (0..20_000)
+        .map(|_| {
+            let to = [1.9 * dice.next() - 0.95, 0.0, 1.9 * dice.next() - 0.95];
+            let from = [2.0 * dice.next() - 1.0, -4.0, 2.0 * dice.next() - 1.0];
+            Ray { from, farthest: 5.0, way: normalize(sub(to, from)), travelled: 0.0 }
+        })
+        .collect();
+    let mirrored = |at: i32| {
+        let own = at.rem_euclid(2 * high as i32);
+        (if own < high as i32 { own } else { 2 * high as i32 - 1 - own }) as u32
+    };
+    let alpha = |x: f32, z: f32| {
+        let (u, v) = ((x + 1.0) * high as f32 - 0.5, (1.0 - z) * high as f32 - 0.5);
+        let (f, g) = (u - u.floor(), v - v.floor());
+        let dot = |i: i32, j: i32| f32::from(u8::from(there(mirrored(u.floor() as i32 + i), mirrored(v.floor() as i32 + j))));
+        let top = dot(0, 0) * (1.0 - f) + dot(1, 0) * f;
+        top * (1.0 - g) + (dot(0, 1) * (1.0 - f) + dot(1, 1) * f) * g
+    };
+    let ray_at = |ray: &Ray| add(ray.from, scale(ray.way, -ray.from[1] / ray.way[1]));
+    // below the diagonal of the card's own order lie the solid ones: the lower half
+    let is_solid = |z: f32| z < 0.0;
+    let close = |travelled: f32| -> Vec<Ray> { rays.iter().map(|ray| Ray { travelled, ..*ray }).collect() };
+
+    let (hits, free) = ask(world(), &[1, 1], &now, &close(0.0));
+    let (mut other, mut on_card) = (0, 0);
+    for ((ray, hit), free) in rays.iter().zip(&hits).zip(&free) {
+        let [x, _, z] = ray_at(ray);
+        let wanted = is_solid(z) || alpha(x, z) >= 0.5;
+        on_card += usize::from(hit.piece == 1);
+        other += usize::from((hit.piece == 1) != wanted);
+        assert_eq!(*free == 0, hit.distance >= 0.0, "light and eye agree: {hit:?}");
+    }
+    println!("near: {on_card} on the card, {other} other");
+    assert!(on_card > 10_000 && other < 20, "{other}");
+
+    // so far that the whole picture is smaller than a pixel
+    let (hits, free) = ask(world(), &[1, 1], &now, &close(900.0));
+    let upper: Vec<bool> = rays.iter().zip(&hits).filter(|(ray, _)| !is_solid(ray_at(ray)[2])).map(|(_, hit)| hit.piece == 1).collect();
+    let held = upper.iter().filter(|held| **held).count() as f32 / upper.len() as f32;
+    println!("far: {held} of {share}");
+    assert!((held - share).abs() < 0.02, "{held} {share}");
+    assert!(hits.iter().zip(&free).all(|(hit, free)| (*free == 0) == (hit.distance >= 0.0)));
+}

@@ -1,5 +1,5 @@
-"""Meshes of triangles in the engine: a dead tree, a hut with poles and wires, three broken stones and an urn of 170,000
-triangles are written as .glb files, and a scene that draws them, the tree and the stones as copies.
+"""Meshes of triangles in the engine: a dead tree, a bush of leaves cut out of cards, a hut with poles and wires, three
+broken stones and an urn of 170,000 triangles are written as .glb files, and a scene that draws them, the tree and the stones as copies.
 
     py examples/meshes/make_meshes.py [STONES]      writes meshes/*.glb, meshes.scene.json and time.json beside this file
     rendom frame --scene examples/meshes/meshes.scene.json --at 0f --quality look
@@ -88,10 +88,11 @@ class Skin:
 
 
 def picture(size, dot):
-    """A PNG from a function that gives red, green and blue, 0 to 255, for each dot. It has to go on at its sides."""
+    """A PNG from a function that gives red, green and blue, 0 to 255, for each dot, and with a fourth number how much is there."""
+    kind = 2 if len(dot(0, 0)) == 3 else 6
     rows = b"".join(b"\0" + bytes(int(max(0, min(255, c))) for x in range(size) for c in dot(x / size, y / size)) for y in range(size))
     chunk = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
-    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b"")
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, kind, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b"")
 
 
 def waves(seed, stretch):
@@ -131,6 +132,8 @@ def write(name, skins, materials, pictures={}):
         data.extend(png + b"\0" * (-len(png) % 4))
         images.append({"bufferView": len(views) - 1, "mimeType": "image/png", "name": material})
         own[names.index(material)]["pbrMetallicRoughness"]["baseColorTexture"] = {"index": n}
+        if png[25] == 6:                                             # it has clear places
+            own[names.index(material)] |= {"alphaMode": "MASK", "doubleSided": True}
     text = {"asset": {"version": "2.0", "generator": "RENDOM examples/meshes"}, "scene": 0, "scenes": [{"nodes": list(range(len(nodes)))}],
             "nodes": nodes, "meshes": meshes, "materials": own, "accessors": accessors, "bufferViews": views, "buffers": [{"byteLength": len(data)}]}
     if images:
@@ -223,6 +226,33 @@ def hut():
         "wire": ([0.02, 0.02, 0.022], 0.5), "dark": ([0.012, 0.012, 0.014], 0.6)}, {"plaster": picture(256, plaster)})
 
 
+def bush(cards=520):
+    """Each card is two triangles with a twig of eleven leaves on it; what is between them is cut out by the picture."""
+    dice, green = random.Random(21), Skin("leaves", "leaf")
+
+    def twig(u, v):
+        x, y, there, tone = u - 0.5, 1 - v, abs(u - 0.5) < 0.008 and v > 0.12, 60
+        for n in range(11):
+            side, foot = (-1) ** n * (n < 10), 0.08 + 0.075 * n
+            dx, dy = x, y - foot
+            a = side * 1.05
+            along, across = dx * math.sin(a) + dy * math.cos(a), dx * math.cos(a) - dy * math.sin(a)
+            long = 0.34 - 0.017 * n
+            if 0 < along < long and abs(across) < 0.085 * math.sin(math.pi * (along / long) ** 0.8):
+                there, tone = True, 150 + 60 * (n % 3) / 2 - 45 * (abs(across) < 0.006)
+        return [0.62 * tone, tone, 0.30 * tone, 255 if there else 0]
+
+    for _ in range(cards):
+        out = unit([dice.gauss(0, 1), dice.gauss(0, 1), dice.uniform(-0.3, 1.2)])
+        middle = add(mul(out, dice.uniform(0.35, 0.95)), [0, 0, 0.75])
+        up = unit(add(mul(out, 0.7), [dice.gauss(0, 0.4), dice.gauss(0, 0.4), 0.6]))
+        side = unit(cross(up, [dice.gauss(0, 1), dice.gauss(0, 1), dice.gauss(0, 1)]))
+        s = dice.uniform(0.22, 0.38)
+        green.flat(*(add(middle, add(mul(side, a * s), mul(up, b * s))) for a, b in ((-1, -1), (1, -1), (1, 1), (-1, 1))),
+                   uv=[(0, 1), (1, 1), (1, 0), (0, 0)])
+    return write("bush", [green], {"leaf": ([0.42, 0.42, 0.42], 0.7)}, {"leaf": picture(128, twig)})
+
+
 def stone(seed):
     """A lump cut by a dozen planes: flat faces with sharp edges between them, some of them hewn once more."""
     dice, skin = random.Random(100 + seed), Skin("stone", "stone")
@@ -270,7 +300,7 @@ def urn(across=480, down=180):
 
 def scene(stones):
     dice = random.Random(7)
-    wood, house, lumps, vase = tree(), hut(), [stone(n) for n in range(3)], urn()
+    wood, house, lumps, vase, green = tree(), hut(), [stone(n) for n in range(3)], urn(), bush()
 
     def thing(name, look, mesh, high, at, yaw=0, kind="free"):
         """It stands with its lowest place at `at`."""
@@ -290,12 +320,14 @@ def scene(stones):
 
     models = {f"lump_{n}": [thing(f"lump_{n}_body", "stone", lump, 0.8, [0, 0, -0.06])] for n, lump in enumerate(lumps)}
     models["wood"] = [thing("wood_body", None, wood, 8, [0, 0, -0.1])]
+    models["shrub"] = [thing("shrub_body", None, green, 1.7, [0, 0, 0])]
     rubble = []
     while len(rubble) < stones:
         x, y = dice.gauss(0, 5), dice.uniform(-7, 14)
         if abs(x - 0.4) > 1.0 + 0.12 * (y + 7) or y > 7:
             rubble.append(([x, y, 0], dice.uniform(0, 6.28), 0.12 + 0.9 * dice.random() ** 4, dice.randrange(3)))
     woods = [([-4.6, 5.5, 0], 0.4, 1.0, 0), ([5.6, 9, 0], 2.1, 1.15, 0), ([-7.5, 13, 0], 4.0, 1.2, 0), ([1.5, 17, 0], 5.2, 1.0, 0), ([-1.8, 21, 0], 1.2, 1.25, 0)]
+    shrubs = [([-1.7, 0.6, 0], 0.3, 0.75, 0), ([-2.9, 3.4, 0], 2.2, 1.1, 0), ([3.2, 4.6, 0], 4.4, 1.0, 0), ([4.6, 6.2, 0], 1.1, 1.3, 0), ([-6.2, 9, 0], 5.0, 1.4, 0)]
     solid = lambda name, look, size, at: {"name": name, "class": "stage", "size_reason": "it carries the rest", "size": size, "at": at, "look": look}
     return {
         "schema": "rendom.scene/1", "name": "meshes", "frame": [1080, 1920], "seed": 5, "models": models,
@@ -305,6 +337,7 @@ def scene(stones):
             thing("hut", None, house, 6.4, [0.6, 9.5, 0], -14),
             copies("rubble", ["lump_0", "lump_1", "lump_2"], rubble, [40, 40, 2]),
             copies("trees", ["wood"], woods, [40, 50, 12]),
+            copies("shrubs", ["shrub"], shrubs, [40, 50, 3]),
             solid("ground", "wet", [80, 80, 0.4], [0, 10, -0.2]) | {"build": {"kind": "plane"}},
         ],
         "looks": {

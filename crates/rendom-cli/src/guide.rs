@@ -146,6 +146,12 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/shapes.png"),
     },
     Topic {
+        name: "meshes",
+        summary: "Things of triangles from .glb files, with their own colours or a look of the scene",
+        markdown: include_str!("../../../docs/guide/meshes.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/meshes.png"),
+    },
+    Topic {
         name: "letters",
         summary: "Words as solid things or flat signs, and warnings when nobody can read them",
         markdown: include_str!("../../../docs/guide/letters.md"),

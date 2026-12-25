@@ -77,6 +77,12 @@
     "height": 347,
     "width": 195
   },
+  "meshes": {
+    "bytes": 48729,
+    "example_sha256": "fe0b5e1deab380a04289fc8a9fc877376944150cf38a6a83f4b7cce35f5e1c40",
+    "height": 347,
+    "width": 195
+  },
   "motions": {
     "bytes": 52541,
     "example_sha256": "916a7e2b1befd5fd1336308a480d2216099cd4cc322811a4defd9674ce624e7e",

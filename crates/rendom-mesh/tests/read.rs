@@ -412,3 +412,46 @@ fn a_form_that_changes_has_a_mesh_for_each_moment() {
         assert_eq!(code(&film(ticks, count)), "mesh.file");
     }
 }
+
+/// Of a row of cards only those with an edge of the picture in them are asked for; empty ones are gone.
+#[test]
+fn only_triangles_with_an_edge_stay_cut_out() {
+    // eight dots across, the left half of them there
+    let mut png = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png, 8, 1);
+    encoder.set_color(png::ColorType::Rgba);
+    let dots: Vec<u8> = (0..8).flat_map(|x| [90, 90, 90, if x < 4 { 255 } else { 0 }]).collect();
+    encoder.write_header().unwrap().write_image_data(&dots).unwrap();
+    let file = |spans: &[[f32; 2]], extra: Value| {
+        let mut data = Data::default();
+        let row = |n: usize| [[n as f32, 0.0, 0.0], [n as f32 + 0.9, 0.0, 0.0], [n as f32, 1.0, 0.0]];
+        let places: Vec<[f32; 3]> = (0..spans.len()).flat_map(row).collect();
+        let uv: Vec<[f32; 2]> = spans.iter().flat_map(|[a, b]| [[*a, 0.5], [*b, 0.5], [*a, 0.5]]).collect();
+        let (place, uv) = (data.floats(&places), data.floats(&uv));
+        let view = data.add(png.clone());
+        let mut text = data.text(json!({
+            "nodes": [{ "name": "solid", "mesh": 1 }, { "name": "tree", "mesh": 0 }, { "name": "solid_too", "mesh": 1 }],
+            "meshes": [
+                { "primitives": [{ "attributes": { "POSITION": place, "TEXCOORD_0": uv }, "material": 0 }] },
+                { "primitives": [{ "attributes": { "POSITION": place } }] },
+            ],
+            "materials": [{ "name": "leaf", "alphaMode": "MASK", "pbrMetallicRoughness": { "baseColorTexture": { "index": 0 } } }],
+            "textures": [{ "source": 0 }], "images": [{ "bufferView": view, "mimeType": "image/png" }],
+        }));
+        text.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        Mesh::of(&glb(text, data.bytes))
+    };
+    // wholly there, with the edge in it, wholly empty, and there again one picture farther
+    let spans = [[0.1, 0.3], [0.3, 0.7], [0.7, 0.9], [1.1, 1.3]];
+    let mesh = file(&spans, json!({})).unwrap();
+    let parts: Vec<_> = mesh.parts.iter().map(|p| (p.node.as_str(), p.first, p.count, p.cut)).collect();
+    assert_eq!(parts, [("solid", 0, 4, false), ("tree", 4, 2, false), ("solid_too", 6, 4, false), ("tree", 10, 1, true)]);
+    assert_eq!(mesh.forms(), [[0, 11, 10]]);
+    let place = |n: usize| mesh.corners[mesh.triangles[n][0] as usize].place[0];
+    assert_eq!([place(4), place(5), place(10)], [0.0, 3.0, 1.0]);
+    // half clear counts as clear or not, as a whole
+    for (alpha, left) in [(0.4, 8), (0.6, 12)] {
+        let clear = json!({ "materials": [{ "alphaMode": "BLEND", "pbrMetallicRoughness": { "baseColorFactor": [1, 1, 1, alpha] } }] });
+        assert_eq!(file(&spans, clear).unwrap().triangles.len(), left);
+    }
+}

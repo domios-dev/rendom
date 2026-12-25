@@ -1,0 +1,38 @@
+# Meshes from Files
+
+Put a thing of triangles from another program into the scene: a tree, a statue, a hut. It stands, moves, is copied, lit and mirrored like any other thing.
+
+## Example
+
+```text crystal.gltf
+{"asset":{"version":"2.0"},"nodes":[{"name":"Crystal","mesh":0}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1,"material":0}]}],"materials":[{"name":"Quartz","pbrMetallicRoughness":{"baseColorFactor":[0.25,0.45,0.6,1],"roughnessFactor":0.2,"metallicFactor":0}}],"accessors":[{"bufferView":0,"componentType":5126,"count":13,"type":"VEC3","min":[-0.45,0,-0.39],"max":[0.45,2,0.39]},{"bufferView":1,"componentType":5121,"count":54,"type":"SCALAR"}],"bufferViews":[{"buffer":0,"byteLength":156},{"buffer":0,"byteOffset":156,"byteLength":54}],"buffers":[{"byteLength":210,"uri":"data:application/octet-stream;base64,AAAAAAAAAEAAAAAAZmbmPs3MrD8AAAAAZmZmPs3MrD8Ursc+ZmZmvs3MrD8Ursc+Zmbmvs3MrD8AAAAAZmZmvs3MrD8Urse+ZmZmPs3MrD8Urse+mpmZPgAAAAAAAAAAmpkZPgAAAAC4HoU+mpkZvgAAAAC4HoU+mpmZvgAAAAAAAAAAmpkZvgAAAAC4HoW+mpkZPgAAAAC4HoW+AAIBAQIIAQgHAAMCAgMJAgkIAAQDAwQKAwoJAAUEBAULBAsKAAYFBQYMBQwLAAEGBgEHBgcM"}]}
+```
+
+```sh gpu
+rendom scene new --name meshes_demo --by anna
+rendom scene mesh add crystal crystal.gltf height=2 on=ground yaw=20 --by anna
+rendom scene set s1.camera "{}" s1.camera.eye_z 1.4 s1.camera.vfov 30 s1.camera.want.crystal.height 60 --by anna
+rendom frame --at 0f
+```
+
+```json expect
+{"ok": true, "command": "frame", "data": {"frame": 0, "check": {"verdict": "pass"}}}
+```
+
+## Five values
+
+- File: `.glb`, or `.gltf` with what lies beside it, in the film folder. `rendom scene mesh show FILE` names parts, colours, size and what is not drawn.
+- `height`, `width` or `depth`: metres of one side; the other two follow. Without it the size of the file counts.
+- `look`: without it the thing has the colours and pictures of its file; with it that look replaces all of them.
+- `build.parts`: `{"leaves": "leaf"}` gives one part its own look, by the name of a node or a material.
+- `looks.mesh_colours`: of the kind `material.mesh`; its `tint`, `roughness`, `glow` and `snow` change the colours of all files.
+
+Up and front of the file are turned to those of the scene. Many of one kind are copies: write the mesh as the only thing of one of `models`, and an object of `copies` that names it (`rendom guide tables`); its triangles are stored once. Leaves cut out of cards by a picture work, near and far. A film of forms, one mesh for each moment, needs `asset.extras.rendom.ticks` in the file. Skeletons stand as the file leaves them.
+
+## Picture
+
+Run `rendom guide meshes --picture` to write `meshes.png` from the example above (a crystal of 18 triangles with its shadow).
+
+## Usual mistake
+
+- A new file under the old name (`mesh.digest`): the scene names the content. The error says the command that takes the new one.

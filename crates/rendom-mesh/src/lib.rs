@@ -7,6 +7,7 @@
 //!
 //! No card, no scene: whoever has the bytes has everything.
 
+mod cut;
 mod file;
 mod picture;
 mod walk;
@@ -76,6 +77,9 @@ pub struct Part {
     /// The first of its triangles, and how many.
     pub first: u32,
     pub count: u32,
+    /// Its picture cuts an edge through each of these triangles, so whoever meets one has to ask the picture. Those that
+    /// are wholly there are a part by themselves, with the same names. Such parts stand behind the others of a moment.
+    pub cut: bool,
 }
 
 /// The colours of the file.
@@ -148,6 +152,18 @@ impl Mesh {
     /// The first ticks of its moments; empty when its form never changes.
     pub fn ticks(&self) -> Vec<Tick> {
         self.moments.iter().map(|moment| moment.tick).collect()
+    }
+
+    /// For each moment, or for the one form: its first triangle, how many there are, and how many of them are solid.
+    pub fn forms(&self) -> Vec<[u32; 3]> {
+        let solid = |first: u32, count: u32| {
+            let cut = self.parts.iter().filter(|part| part.cut && (first..first + count).contains(&part.first));
+            [first, count, count - cut.map(|part| part.count).sum::<u32>()]
+        };
+        match self.moments.is_empty() {
+            true => vec![solid(0, self.triangles.len() as u32)],
+            false => self.moments.iter().map(|moment| solid(moment.first, moment.count)).collect(),
+        }
     }
 
     /// Width, depth and height, in the unit of the file.

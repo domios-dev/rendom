@@ -10,6 +10,8 @@ struct MeshRest
     uint first_corner;
     float3 size;             // of its box in the unit of its normals
     uint first_colour;       // of its corners; NO_COLOURS: it has none
+    uint solid;              // so many of its triangles are solid; those behind them have an edge of a picture in them
+    uint asks;               // are there such?
 };
 
 StructuredBuffer<uint> mesh_of;          // for each row of pieces and bodies: 0 no mesh, else its number counted from 1

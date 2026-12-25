@@ -66,7 +66,8 @@ void main(uint3 id : SV_DispatchThreadID)
         // the box from -1 to 1 again, and nobody asks a shader about its triangles
         i.shape = meshOf(row).shape;
         i.idAndMask = row & 0xffffffu | range.seen << 28;
-        i.offsetAndFlags = range.object | INSTANCE_OPAQUE << 24;
+        // but about those that a picture cuts: they say so themselves
+        i.offsetAndFlags = range.object | (meshOf(row).asks != 0 ? 0 : INSTANCE_OPAQUE << 24);
     }
 #endif
     // whatever does not exist yet must have no say in how the structure is built
@@ -97,7 +98,8 @@ void main(uint3 id : SV_DispatchThreadID)
                 float3 own = rotate(body.rest_turn, ways[a]) + (a == 3 ? body.rest_place : float3(0.0));
                 ways[a] = leanBy(k.lean, rotate(n.turn, own * grown));
             }
-            i = makeInstance(ways[0], ways[1], ways[2], n.place + ways[3], row, meshes[mesh_of[k.first] - 1].shape, range.seen << 4);
+            i = makeInstance(ways[0], ways[1], ways[2], n.place + ways[3], row, meshes[mesh_of[k.first] - 1].shape, range.seen << 4,
+                             meshes[mesh_of[k.first] - 1].asks != 0 ? 0 : INSTANCE_OPAQUE);
             i.offsetAndFlags |= range.object;
         }
 #endif

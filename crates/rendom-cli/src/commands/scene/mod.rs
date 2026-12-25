@@ -1536,7 +1536,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["scene", "mesh", "add"],
-        topic: "shapes",
+        topic: "meshes",
         summary: "Add a .glb of triangles.",
         usage: "rendom scene mesh add NAME FILE [KEY=VALUE...] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
         args: &[
@@ -1594,7 +1594,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         path: &["scene", "mesh", "show"],
-        topic: "shapes",
+        topic: "meshes",
         summary: "What a .glb holds.",
         usage: "rendom scene mesh show FILE",
         args: &[Arg {

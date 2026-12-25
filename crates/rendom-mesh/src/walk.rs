@@ -383,7 +383,7 @@ impl Walk<'_> {
                     None => moments.push(Moment { tick, first: triangles.len() as u32, count }),
                 }
             }
-            parts.push(Part { node, material, first: triangles.len() as u32, count: own.len() as u32 });
+            parts.push(Part { node, material, first: triangles.len() as u32, count: own.len() as u32, cut: false });
             triangles.extend(own);
         }
         if triangles.is_empty() {
@@ -419,7 +419,11 @@ impl Walk<'_> {
         if self.flat > 0 {
             ignored.push(format!("{} triangles without area", self.flat));
         }
-        Ok(Mesh { corners, triangles, parts, materials: self.materials, pictures, bounds, moments, ignored })
+        let mut mesh = Mesh { corners, triangles, parts, materials: self.materials, pictures, bounds, moments, ignored };
+        match crate::cut::sort(&mut mesh) {
+            true => Ok(mesh),
+            false => Err(refused("mesh.file", format!("\"{name}\" is all clear: its pictures cut out every triangle"), "export its materials as opaque, or with a picture whose alpha is not empty")),
+        }
     }
 }
 

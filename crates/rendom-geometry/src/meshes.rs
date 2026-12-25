@@ -5,7 +5,7 @@ use bytemuck::{Pod, Zeroable};
 use rendom_core::Tick;
 use rendom_core::math::Vec3;
 use rendom_gpu::{Accel, Buffer, Device, Mesh as Triangles, Result};
-use rendom_mesh::Mesh;
+use rendom_mesh::{Beyond, Mesh, Picture};
 
 /// The buffers of mesh.slang in rendom-core and of world.slang, in the order of [`Meshes::buffers`]. The passes that place instances read
 /// the first two.
@@ -20,6 +20,107 @@ struct MeshRest {
     first_corner: u32,
     size: Vec3,
     first_colour: u32,
+    solid: u32,
+    asks: u32,
+}
+
+/// The buffers of what pictures cut out, in the order of [`Cuts::buffers`]. Only trace and shadow read them.
+pub(crate) const CUT_NAMES: [&str; 4] = ["cut_meshes", "cut_parts", "cut_uv", "cut_dots"];
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct CutMesh {
+    first_triangle: u32,
+    first_uv: u32,
+    first_part: u32,
+    parts: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Pod, Zeroable)]
+struct CutPart {
+    first: u32,
+    first_dot: u32,
+    levels: u32,
+    size: [u32; 2],
+    beyond: u32,
+}
+
+/// What pictures cut out of meshes.
+struct Cuts {
+    buffers: [Buffer; 4],
+}
+
+/// Appends a picture as a shader asks it, and its smaller versions. In the first a half is where the edge runs; all others
+/// hold the share of the first that is there.
+fn dots_of(all: &mut Vec<u8>, picture: &Picture, share: f32, cut: f32) -> u32 {
+    let alpha = || picture.pixels.iter().skip(3).step_by(4).map(|a| f32::from(*a) / 255.0 * share);
+    all.extend(alpha().map(|a| (a / cut.max(1e-3) * 127.5).min(255.0).round() as u8));
+    let mut dots: Vec<f32> = alpha().map(|a| f32::from(u8::from(a >= cut))).collect();
+    let ([mut wide, mut high], mut levels) = (picture.size.map(|side| side as usize), 1);
+    while wide > 1 || high > 1 {
+        let (w, h) = ((wide / 2).max(1), (high / 2).max(1));
+        // an odd side gives its last dots to the last one
+        let from = |at: usize, less: usize, more: usize| at * more / less..((at + 1) * more).div_ceil(less).min(more);
+        let mean = |x: usize, y: usize| {
+            let own = from(y, h, high).flat_map(|v| from(x, w, wide).map(move |u| v * wide + u));
+            let (sum, count) = own.fold((0.0, 0.0), |(sum, count), at| (sum + dots[at], count + 1.0));
+            sum / count
+        };
+        let next: Vec<f32> = (0..w * h).map(|at| mean(at % w, at / w)).collect();
+        all.extend(next.iter().map(|share| (share * 255.0).round() as u8));
+        (dots, wide, high) = (next, w, h);
+        levels += 1;
+    }
+    levels
+}
+
+impl Cuts {
+    fn new(gpu: &Device, known: &[&Mesh]) -> Result<Option<Self>> {
+        if !known.iter().any(|mesh| mesh.parts.iter().any(|part| part.cut)) {
+            return Ok(None);
+        }
+        let (mut meshes, mut parts) = (Vec::new(), Vec::<CutPart>::new());
+        let (mut uv, mut dots, mut first_triangle) = (Vec::new(), Vec::<u8>::new(), 0);
+        for mesh in known {
+            let first_part = parts.len() as u32;
+            // each material once, however many parts have it
+            let mut done: Vec<(u32, CutPart)> = Vec::new();
+            for part in mesh.parts.iter().filter(|part| part.cut) {
+                let old = done.iter().find(|(material, _)| *material == part.material).map(|(_, old)| *old);
+                let own = old.unwrap_or_else(|| {
+                    let material = &mesh.materials[part.material as usize];
+                    let paint = material.colour_picture.expect("only a picture cuts through a triangle");
+                    let picture = &mesh.pictures[paint.picture as usize];
+                    let first_dot = dots.len() as u32;
+                    let levels = dots_of(&mut dots, picture, material.colour[3], material.cut.unwrap_or(0.5));
+                    let beyond = paint.beyond.map(|how| match how {
+                        Beyond::Repeat => 0,
+                        Beyond::Mirror => 1,
+                        Beyond::Hold => 2,
+                    });
+                    CutPart { first: 0, first_dot, levels, size: picture.size, beyond: beyond[0] | beyond[1] << 2 }
+                });
+                done.push((part.material, own));
+                parts.push(CutPart { first: part.first, ..own });
+            }
+            let count = parts.len() as u32 - first_part;
+            meshes.push(CutMesh { first_triangle, first_uv: uv.len() as u32, first_part, parts: count });
+            if count > 0 {
+                uv.extend(mesh.corners.iter().map(|corner| corner.uv));
+            }
+            first_triangle += mesh.triangles.len() as u32;
+        }
+        dots.resize(dots.len().next_multiple_of(4), 0);
+        Ok(Some(Self {
+            buffers: [
+                gpu.upload("meshes that are cut", &meshes)?,
+                gpu.upload("cut parts", &parts)?,
+                gpu.upload("uv of cut meshes", &uv)?,
+                gpu.upload("what is cut out", &dots)?,
+            ],
+        }))
+    }
 }
 
 pub(crate) struct Meshes {
@@ -30,6 +131,7 @@ pub(crate) struct Meshes {
     last: Vec<MeshRest>,
     /// The meshes that change: their number, and from which tick on they are which of these.
     changing: Vec<(usize, Vec<(Tick, MeshRest)>)>,
+    cuts: Option<Cuts>,
     /// The number of each mesh of the world: the address where it lies, counted from 0.
     known: Vec<*const Mesh>,
 }
@@ -52,14 +154,6 @@ const NO_COLOURS: u32 = u32::MAX;
 fn pack([red, green, blue, _]: [f32; 4]) -> u32 {
     let ten = |x: f32| (x.clamp(0.0, 1.0).sqrt() * 1023.0).round() as u32;
     ten(red) | ten(green) << 10 | ten(blue) << 20
-}
-
-/// The first triangle and the number of triangles of each moment, or those of the one form.
-fn forms(mesh: &Mesh) -> Vec<(u32, u32)> {
-    match mesh.moments.is_empty() {
-        true => vec![(0, mesh.triangles.len() as u32)],
-        false => mesh.moments.iter().map(|moment| (moment.first, moment.count)).collect(),
-    }
 }
 
 /// The box of a mesh; one without any thickness gets a little, for nothing can be measured by zero.
@@ -109,7 +203,7 @@ impl Meshes {
         let mut meshes = Vec::new();
         for (n, mesh) in known.iter().enumerate() {
             let corners = unit(mesh);
-            for (first, count) in forms(mesh) {
+            for [first, count, solid] in mesh.forms() {
                 // each moment has its own corners, one behind the other
                 let own = &mesh.triangles[first as usize..(first + count) as usize];
                 let low = own.iter().flatten().copied().min().unwrap_or(0);
@@ -119,8 +213,8 @@ impl Meshes {
                     corners: gpu.upload("corners of a mesh", &corners[low as usize..=high as usize])?,
                     corner_count: high - low + 1,
                     indices: gpu.upload("triangles of a mesh", &own)?,
-                    triangles: count,
-                    asked: 0,
+                    triangles: solid,
+                    asked: count - solid,
                 };
                 meshes.push((format!("mesh {n}"), shape));
             }
@@ -136,15 +230,18 @@ impl Meshes {
             if coloured {
                 colours.extend(mesh.corners.iter().map(|corner| pack(corner.colour)));
             }
-            let forms: Vec<MeshRest> = forms(mesh)
+            let forms: Vec<MeshRest> = mesh
+                .forms()
                 .into_iter()
                 .zip(built.by_ref())
-                .map(|((first, _), shape)| MeshRest {
+                .map(|([first, count, solid], shape)| MeshRest {
                     shape: shape.address(),
                     first_triangle: first_triangle + first,
                     first_corner,
                     size: size(mesh),
                     first_colour,
+                    solid,
+                    asks: u32::from(solid < count),
                 })
                 .collect();
             last.push(*forms.last().expect("each mesh has a form"));
@@ -171,8 +268,14 @@ impl Meshes {
             shapes,
             last,
             changing,
+            cuts: Cuts::new(gpu, &known)?,
             known: known.into_iter().map(std::ptr::from_ref).collect(),
         }))
+    }
+
+    /// The buffers of what pictures cut out, if they do.
+    pub fn cuts(&self) -> Option<&[Buffer; 4]> {
+        self.cuts.as_ref().map(|cuts| &cuts.buffers)
     }
 
     pub fn number(&self, mesh: &Mesh) -> Option<usize> {
@@ -202,7 +305,8 @@ impl Meshes {
     /// Memory on the card.
     pub fn bytes(&self) -> u64 {
         let structures: u64 = self.shapes.iter().map(Accel::bytes).sum();
-        structures + self.buffers.iter().map(Buffer::size).sum::<u64>()
+        let cuts = self.cuts.iter().flat_map(|cuts| &cuts.buffers);
+        structures + self.buffers.iter().chain(cuts).map(Buffer::size).sum::<u64>()
     }
 }
 
