@@ -17,8 +17,10 @@
 extern crate self as rendom_shading;
 
 pub mod params;
+pub mod presets;
 
 pub use params::{Group, Kind, Look, Metal, Pane, ParamBlock, ParamSet, Post, Stone, Value, Water};
+pub use presets::{PRESETS, Preset, PresetValue};
 
 /// Every Slang file of this crate: the name for `#include`, and the text.
 pub fn slang_files() -> Vec<(&'static str, String)> {

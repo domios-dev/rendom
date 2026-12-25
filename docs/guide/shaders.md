@@ -1,6 +1,6 @@
 # Film Shaders and Film Operators
 
-When built-in looks (`rendom guide list materials`) are not enough, supply custom Slang shaders beside `scene.json`. Paths in `scene.json` are relative to `scene.json` (works with `--scene scene.json`, `./scene.json`, or any folder path).
+When built-in looks (`rendom guide list materials`) are not enough, supply custom Slang shaders beside `scene.json`. Paths are relative to `scene.json`.
 
 ## Example: custom surface shader (`lantern.slang`)
 

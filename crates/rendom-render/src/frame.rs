@@ -159,7 +159,9 @@ impl<'a> Renderer<'a> {
 
         let mut passes = Passes::new(format!("frame {frame}"));
         let rest = passes.buffer(&self.world.rest);
-        let sums = Sums::new(&mut passes, self.quality.size);
+        let Quality { size, samples, .. } = *self.quality;
+        let sums = self.parts.look.sums(&mut passes, size, samples, &first)?;
+        let rounds = sums.rounds();
         let last = self.parts.last.as_ref();
         let kept = last.map(|last| last.keep(&mut passes, self.quality.size));
         let mut layers = None;
@@ -167,8 +169,7 @@ impl<'a> Renderer<'a> {
         self.parts
             .geometry
             .begin(&mut passes, self.film, open, close)?;
-        let samples = 0..self.quality.samples;
-        let ticks: Vec<Tick> = samples
+        let ticks: Vec<Tick> = (0..rounds)
             .map(|sample| sample_tick(open, length, sample))
             .collect();
         let states = ticks.iter();
@@ -211,11 +212,10 @@ impl<'a> Renderer<'a> {
         }
         let (ids, depth) = layers.expect("Quality::check asks for one sample at least");
         let asked = self.parts.geometry.end(&mut passes);
-        let Quality { size, samples, .. } = *self.quality;
         let finished = self
             .parts
             .look
-            .finish(&mut passes, sums, &first, size, samples, frame)?;
+            .finish(&mut passes, sums, &first, size, rounds, frame)?;
         // what a style holds on twos is taken from the last even frame, but never from before a cut
         let even = time.rate.frame_to_tick(i64::from(frame & !1));
         let held = match state_at(scene, &time.strikes, even) {
@@ -234,7 +234,7 @@ impl<'a> Renderer<'a> {
                 &first,
                 &held,
                 size,
-                samples,
+                rounds,
                 frame,
             )?,
             _ => finished,

@@ -137,7 +137,8 @@ impl Mover {
                 format!("{name}{byte:02x}")
             });
         Ok(Self {
-            source: ShaderSource::text(&format!("{name}.slang"), text)
+            // seems to lie with the operators of the engine, so they are found beside it
+            source: ShaderSource::text(&format!("{SLANG_FOLDER}/{name}.slang"), text)
                 .include_dir(SLANG_FOLDER)
                 .include_dir(rendom_core::SLANG_FOLDER),
             rows: table.rows() as u32,
@@ -327,14 +328,14 @@ impl<'a> Writer<'a> {
         for (i, (node, operator)) in self.chain.iter().enumerate() {
             let (function, types) = (ident(&operator.name), pascal(&operator.name));
             let ours = !film.operators.iter().any(|o| o.name == operator.name);
-            let path = if ours {
-                Path::new(SLANG_FOLDER).join(&operator.file)
+            let (file, there) = if ours {
+                (operator.file.clone(), true)
             } else {
-                film.folder.join(&operator.file)
+                let path = film.folder.join(&operator.file);
+                let path = std::path::absolute(&path).unwrap_or(path);
+                (path.to_string_lossy().replace('\\', "/"), path.is_file())
             };
-            let path = std::path::absolute(&path).unwrap_or(path);
-            let file = path.to_string_lossy().replace('\\', "/");
-            if !path.is_file() {
+            if !there {
                 return Err(Error::new(
                     Failure::NotFound,
                     "operator.file_missing",
@@ -343,7 +344,10 @@ impl<'a> Writer<'a> {
                 ));
             }
             // A wrong name or type of the function shows in the author's file, line 1.
-            let mark = line_mark(1, &file);
+            let mark = match ours {
+                true => line_mark(1, &format!("{SLANG_FOLDER}/{file}")),
+                false => line_mark(1, &file),
+            };
             if done.insert(operator.name.clone()) {
                 write!(
                     operators,

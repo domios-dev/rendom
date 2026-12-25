@@ -22,8 +22,8 @@ use crate::sys::{
     JobNotifyEvent, current_process_start_time, is_process_alive, now_unix_ns, write_all,
 };
 use crate::types::{
-    DrawContext, DrawError, ErrorCode, FailedFrame, FrameRecord, FrameSpec, HangEvent, JobError,
-    JobEvent, JobMode, JobPlan, JobSpec, MissingOutput, OutputCheck, Progress, QueueTiming,
+    DrawContext, DrawError, ErrorCode, FailedFrame, FrameRecord, FrameSpec, HangEvent, JobConfig,
+    JobError, JobEvent, JobMode, JobPlan, JobSpec, MissingOutput, OutputCheck, Progress, QueueTiming,
     RunReport, StopHandle, TicketFail, TicketFinish,
 };
 
@@ -1399,21 +1399,40 @@ impl SharedQueue {
                         }
                         modified_slots.push((idx, slot.clone()));
                     }
-                    if slot.state == SlotState::Open {
-                        // Handed on.
+                    let patience_ns = if slot.hangs < 2 {
+                        header.hang_timeout_ns
+                    } else {
+                        header
+                            .hang_timeout_ns
+                            .saturating_mul(u64::from(JobConfig::STUCK_AFTER))
+                    };
+                    if slot.hangs >= 2
+                        && slot.worker_id != self.worker_id
+                        && elapsed_ns >= patience_ns
+                    {
+                        // Two living workers are stuck on it. Give it up, so that nobody waits
+                        // for ever; a late result still counts.
+                        let failed = self.give_up_stuck_frame(&slot, &header)?;
+                        slot.state = SlotState::Failed;
+                        slot.worker_id = 0;
+                        slot.pid = 0;
+                        header.state_gen = header.state_gen.wrapping_add(1);
+                        write_slot(&mut local.state_file, idx, &slot)?;
+                        write_header(&mut local.state_file, &header)?;
+                        reclaimed_events.push(JobEvent::FramePermanentlyFailed(failed));
+                        self.notify_event.notify();
+                    }
+                    if matches!(slot.state, SlotState::Open | SlotState::Failed) {
+                        // Handed on, or given up.
                     } else if slot.worker_id == self.worker_id {
                         own_in_flight += 1;
                     } else {
                         peer_in_flight += 1;
-                        if !hung {
-                            let deadline = slot
-                                .last_heartbeat_unix_ns
-                                .saturating_add(header.hang_timeout_ns);
-                            earliest_peer_deadline_ns = Some(match earliest_peer_deadline_ns {
-                                Some(cur) => cur.min(deadline),
-                                None => deadline,
-                            });
-                        }
+                        let deadline = slot.last_heartbeat_unix_ns.saturating_add(patience_ns);
+                        earliest_peer_deadline_ns = Some(match earliest_peer_deadline_ns {
+                            Some(cur) => cur.min(deadline),
+                            None => deadline,
+                        });
                         if slot.pid != self.pid && !live_peer_pids.contains(&slot.pid) {
                             live_peer_pids.push(slot.pid);
                         }
@@ -1557,6 +1576,50 @@ impl SharedQueue {
             ));
         }
         Ok(FrameSlot::new_open(fspec.frame, id_hash))
+    }
+
+    /// Writes the report of a frame on which two living workers are stuck, and names them.
+    fn give_up_stuck_frame(
+        &self,
+        slot: &FrameSlot,
+        header: &QueueHeader,
+    ) -> Result<FailedFrame, JobError> {
+        let mut stuck: Vec<(u64, u32)> = read_events(&self.events_path, 0)
+            .into_iter()
+            .filter_map(|event| match event {
+                PersistedEvent::Hang(hang)
+                    if hang.frame == slot.frame
+                        && hang.claimed_at_unix_ns >= header.session_start_unix_ns =>
+                {
+                    Some((hang.worker_id, hang.pid))
+                }
+                _ => None,
+            })
+            .collect();
+        stuck.push((slot.worker_id, slot.pid));
+        stuck.sort_unstable();
+        stuck.dedup();
+        let names: Vec<String> = stuck
+            .iter()
+            .map(|(worker, pid)| format!("worker {worker} (process {pid})"))
+            .collect();
+        let limit = Duration::from_nanos(header.hang_timeout_ns);
+        let failed = FailedFrame {
+            frame: slot.frame,
+            attempts: slot.total_attempts,
+            code: ErrorCode::FrameStuck.as_str().to_string(),
+            message: format!(
+                "Frame {} is stuck: {} took it and gave no result, the last of them for {:?} without a sign (limit {limit:?}).",
+                slot.frame,
+                names.join(" and "),
+                limit * JobConfig::STUCK_AFTER,
+            ),
+            next_step: "Look at these processes and end those that do nothing, then run the job again: only the missing frames are drawn. If one of them still finishes the frame, its result counts."
+                .to_string(),
+        };
+        let tmp = fail_temp_path(&self.failures_dir, slot.frame, self.worker_id, slot.claim_token);
+        write_failure_report(&tmp, &fail_path(&self.failures_dir, slot.frame), &failed)?;
+        Ok(failed)
     }
 
     fn refresh_heartbeat(&self, slot_index: usize, claim_token: u64) -> Result<(), JobError> {

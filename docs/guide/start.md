@@ -4,7 +4,6 @@ Work in an empty folder. Begin with commands; nobody edits `scene.json` by hand:
 
 - `rendom scene new --name demo --by anna` writes a ground, a sun and one shot of 2 s.
 - `rendom clock set end 2 --by anna` gives the film its length.
-- Then build: `rendom guide changing`.
 
 ## 1. The same as text (3 objects, no custom shaders)
 
@@ -35,7 +34,7 @@ A whole scene at once: save it as `demo.json` and take it over with `rendom scen
 }
 ```
 
-Its times, if there is no `clock.json`, are in `time.json` beside it (24 fps, 2 s = 96,000 ticks):
+Without `clock.json` its times are in `time.json` (24 fps, 2 s = 96,000 ticks):
 
 ```json time
 {"rate": [24, 1], "end": 96000, "strikes": {}}
@@ -47,14 +46,14 @@ Its times, if there is no `clock.json`, are in `time.json` beside it (24 fps, 2 
 rendom frame --scene scene.json --at 0f --out out/demo_0.png
 ```
 
-Expected JSON envelope on stdout:
+The answer on stdout:
 
 ```json expect
 {"ok": true, "command": "frame", "data": {"file": "out/demo_0.png", "frame": 0, "tick": 0, "size": [540, 960], "samples": 32, "check": {"verdict": "pass"}}, "next": []}
 ```
 
 - `--quality` defaults to `draft` (`540x960`, 32 samples — half the `[1080, 1920]` full size).
-- Progress goes to stderr. Stdout holds only the JSON envelope.
+- Progress goes to stderr.
 
 ## 3. Move one object, then render a full film
 
@@ -64,19 +63,18 @@ rendom scene set cube.at [0.4,-1.2,0.5] --by anna
 
 Run `rendom frame` again with `--out out/demo_1.png`.
 
-When your stills look right, go from scene to video clip:
-1. Check GPU, driver, ffmpeg, and disk space: `rendom doctor`.
-2. Render a draft sequence (resumes automatically if interrupted): `rendom render draft --scene scene.json --out out/draft`.
-3. Check the sequence for missing frames, exposure, or jumps: `rendom film check --scene scene.json --dir out/draft`.
-4. Encode a verified MP4 + `clip.json`: `rendom export clip --scene scene.json --dir out/draft --out out/draft/clip.mp4`.
-5. Repeat with `rendom render final` (full 1080x1920, 32 samples) or `rendom render look` (64 samples for hero frames).
+From scene to clip:
+1. Check card, ffmpeg and disk: `rendom doctor`.
+2. Render a draft (goes on if interrupted): `rendom render draft --scene scene.json --out out/draft`.
+3. Look for missing frames, exposure, jumps: `rendom film check --scene scene.json --dir out/draft`.
+4. Make the MP4 and `clip.json`: `rendom export clip --scene scene.json --dir out/draft --out out/draft/clip.mp4`.
+5. Again with `rendom render final` (1080x1920).
 
 ## Defaults and key rules
 
-- Omitting `"build"` creates a solid box of `"size"` (`{"kind": "solid"}`).
-- `focus` (`1.0 m`), `aperture` (`0.0 m`, all sharp), `shift` (`[0, 0]`), and `ease` (`"line"`) are optional in camera keys.
+- Without `"build"` a thing is a solid box of `"size"`.
 - `frame` must have a 9:16 ratio (`[1080, 1920]`). Object names cannot contain dots.
-- Look values: single numbers need no brackets (`"roughness": 0.6`); colours/vectors take 3 numbers. Use spelling `colour`.
-- Times come from `clock.json` beside the scene, or from `time.json` if there is none; the answer says which. `--time FILE` shares one across several scenes.
+- Look values: a number (`"roughness": 0.6`), or 3 numbers for colours and directions. Spelling: `colour`.
+- `--time FILE` shares one time file across several scenes; the answer says which was read.
 
 Next: `rendom guide changing`, `rendom guide places`, `rendom guide materials`, `rendom guide rendering`.

@@ -10,7 +10,7 @@ use rendom_geometry::{Field, Geometry, HIT_BYTES, Now, Pieces, Plane, World, sto
 use rendom_gpu::{Buffer, Device, DeviceOptions, Kernel};
 use rendom_graph::{BufferId, Graph, Kernels, Report, Runner};
 use rendom_image::{ColorSpace, Extent2D, Image, PixelFormat};
-use rendom_look::{Film, Look, Moment, Rays, Sums};
+use rendom_look::{Film, Look, Moment, Rays};
 use rendom_motion::Motion;
 use rendom_motion::card::{Joined, Mover};
 use rendom_scene::{Build, Scene, state_at};
@@ -115,7 +115,7 @@ pub struct Player<'a> {
 }
 
 /// The geometry at one moment, as the look sees it.
-struct Met<'a>(&'a Now);
+struct Met<'a>(&'a Now, [u32; 2]);
 
 impl Rays for Met<'_> {
     fn trace(&self, g: &mut Graph, rays: BufferId, size: [u32; 2], mirror: bool) -> BufferId {
@@ -125,12 +125,13 @@ impl Rays for Met<'_> {
     }
     fn shadow(&self, g: &mut Graph, rays: BufferId, count: u32) -> BufferId {
         let free = g.temp_buffer("free", 4 * u64::from(count));
-        self.0.shadow(g, rays, free, count);
+        let each = count / (self.1[0] * self.1[1]);
+        self.0.shadow(g, rays, free, self.1, each);
         free
     }
     fn unlit(&self, g: &mut Graph, rays: BufferId, count: u32) -> BufferId {
         let free = g.temp_buffer("bare", 4 * u64::from(count));
-        self.0.unlit(g, rays, free, count);
+        self.0.unlit(g, rays, free, self.1, 1);
         free
     }
 }
@@ -294,7 +295,8 @@ impl<'a> Player<'a> {
             .collect::<Any<_>>()?;
         let mut g = Graph::new(format!("frame {frame}"));
         let mut met = self.geometry.frame(&mut g, &landed)?;
-        let sums = Sums::new(&mut g, size);
+        let sums = self.look.sums(&mut g, size, samples, &first)?;
+        let samples = sums.rounds();
         let rest = g.buffer(self.geometry.rest());
         for sample in 0..samples {
             let tick = sample_tick(open, length, sample);
@@ -328,7 +330,7 @@ impl<'a> Player<'a> {
                 sample,
                 size,
             };
-            let seen = self.look.sample(&mut g, &moment, rest, sums, &Met(&met))?;
+            let seen = self.look.sample(&mut g, &moment, rest, sums, &Met(&met, size))?;
             self.look.add(&mut g, &seen, sums, &moment)?;
         }
         let done = self

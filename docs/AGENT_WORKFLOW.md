@@ -118,7 +118,7 @@ films/castle/
 
 **Repeats.** `"repeat": {"count": 6, "along": "x", "gap": 4}`, or as a ring `{"count": 6, "around": "rock", "radius": 20}`. One entry; the name then stands for the whole, like a group. The relations place the whole row. The first of a ring stands to the right of the middle, the others follow counterclockwise seen from above.
 
-**Members** have a stroke in their name: `west_tower/roof`, `tower/3`. You can probe and find them, stand things beside them and point the camera at them. **You cannot change one alone.** Change the part or a parameter, or use `scene split`, which makes ordinary objects of them, once and for all, without changing the picture.
+**Members** have a stroke in their name: `west_tower/roof`, `tower/3`. You can probe and find them, stand things beside them and point the camera at them. **You cannot change one alone.** Change the part or a parameter, or use `scene split`: first it makes an object of each copy, which still uses the part, then of each member. Opening a part does not change the picture; the first step keeps places and sizes, but stones without a seed of their own may take another pattern.
 
 **Tables.** No list of stones stands in scene.json. The object says what makes its table, and the scene lists the tables that were made:
 
@@ -142,7 +142,7 @@ films/castle/
 |---|---|
 | `rendom scene copy <name> <new> right_of=X gap=3` | a second one; its place in the same words as in the scene. Of a group everything inside is copied too, with the new name in front: `castle2_hall` |
 | `rendom scene repeat <name> --count 6 --along x --gap 4` or `--around <name> --radius 20` | writes `repeat` |
-| `rendom scene split <name>` | makes ordinary objects of the members of a part or a repeat |
+| `rendom scene split <name>` | of a repeat: an object of each copy, which still uses the part; of an object with a part: ordinary objects of its members. `--all` does both at once |
 | `rendom scene move <name> 0 1.5 0` | moves by metres; they stand after the name, because `--by` says in every command who makes the change. If a relation holds the thing, its `gap` or `lift` changes and the relation stays. If there is no number to change (`align`, `inside`, `screen`, the middle of a neighbour): `place.held`, with the key |
 | `rendom scene swap <a> <b>` | the two exchange their places, and in the relations of all others the two names are exchanged. So the neighbours stay, apart from what differs in size |
 | `rendom scene rename <name> <new>` | with everything that refers to it. The old seed is written down, so the stones stay the same. Shader files that use the name are listed first |
@@ -165,7 +165,7 @@ To speak about many things with one word, add a group with `scene add`. All comm
 
 If the camera wants a thing that is itself placed by the screen, that is a circle and is refused (`place.circle`).
 
-After every change the answer says what you changed **and what moved because of it**. Read the second list.
+After every change the answer says what you changed, **what moved because of it, and which cameras moved**. If a thing gets another size and a shot wishes its height in the picture, the camera takes the new size back; the answer says so (`wishes_kept`) with the command that changes the wish.
 
 ## 5. Camera by intent
 
@@ -188,7 +188,7 @@ After every change the answer says what you changed **and what moved because of 
 
 | Error | Next step in the answer |
 |---|---|
-| `camera.no_answer` | each wish with asked, got and missing; the wish that costs most is named: "drop castle.x or raise vfov to 38" |
+| `camera.no_answer` | each wish with asked, got and missing; the commands that help were solved before: the largest height that holds, the key `horizon_y` removed, a wider `vfov` |
 | `camera.too_many` | the list of wishes; keep three, or place one thing by `screen` |
 | `place.circle` | the chain of names; "give person a place in the scene, or take it out of `want`" |
 
@@ -198,7 +198,7 @@ After every change the answer says what you changed **and what moved because of 
 
 ```json
 {"ok": true, "command": "probe", "data": {"person": {"at": "light.on", "in_frame": "no", "inside_share": 0.0, "screen": {"x0": 106.1, "y0": 64.5, "x1": 109.9, "y1": 71.2},
- "stands_on": "table", "gap_m": 0.0, "covered": null, "maybe_covered_by": [], "size_m": [0.5, 0.35, 1.75], "as_high_as": {"main_tower": 0.175}, "contrast": null, "null_because": "needs --picture"}},
+ "stands_on": "table", "gap_m": 0.0, "size_m": [0.5, 0.35, 1.75], "as_high_as": {"main_tower": 0.175}, "why": "a person is always asked for", "why_this_frame": "the worst of the 84 frames of shot model_shot"}},
  "next": ["rendom scene set person.screen.x 82 --dry-run"]}
 ```
 
@@ -232,7 +232,7 @@ All commands follow the old `drop` CLI (`docs/references.md`, entry 15): `noun v
 | `rendom scene log`, `scene diff A B` | revisions; changes in words | `scene.no_revision`: the last ten |
 
 ```json
-{"ok": true, "command": "scene show", "data": {"rev": 12, "objects": [{"name": "main_tower", "class": "fantasy_tower", "at": [2, 3.2, 7], "size": [1.6, 1.6, 10], "real": [38.4, 38.4, 240], "on": "base", "screen": [46.6, 29.0, 55.9, 60.9], "moves": []}], "warnings": []}, "next": []}
+{"ok": true, "command": "scene show", "data": {"rev": 12, "objects": [{"name": "main_tower", "class": "fantasy_tower", "at": [2, 3.2, 7], "size": [1.6, 1.6, 10], "real": [38.4, 38.4, 240], "on": "base", "screen": {"x0": 46.6, "y0": 29.0, "x1": 55.9, "y1": 60.9}}], "warnings": []}, "next": []}
 ```
 
 **Change by name**

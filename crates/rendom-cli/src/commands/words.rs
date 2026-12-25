@@ -151,6 +151,11 @@ impl Words {
 
     /// The answer of the command. Each command in its next steps can be run as it stands: it names
     /// the same scene, and the same writer where one is needed.
+    /// A text with commands in it, each with the scene, the times and the writer of this one.
+    pub fn completed(&self, text: &str) -> String {
+        complete(text, self.get("--scene"), self.get("--time"), self.get("--by"))
+    }
+
     pub fn envelope(
         &self,
         command: String,
@@ -195,7 +200,7 @@ pub fn quoted(word: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "_-+./:=,%".contains(c);
     if !word.is_empty() && word.chars().all(plain) {
         word.to_owned()
-    } else if word.contains('"') {
+    } else if word.contains(['"', '$']) {
         format!("'{word}'")
     } else {
         format!("\"{word}\"")
@@ -203,7 +208,7 @@ pub fn quoted(word: &str) -> String {
 }
 
 /// Gives every command that a text names the scene, the time file and the writer it needs.
-fn complete(text: &str, scene: Option<&str>, time: Option<&str>, by: Option<&str>) -> String {
+pub fn complete(text: &str, scene: Option<&str>, time: Option<&str>, by: Option<&str>) -> String {
     // Who works with the program alone has its guide, not the papers of the engine.
     let text = &text
         .replace("docs/AGENT_WORKFLOW.md, section 3,", "rendom guide parts")

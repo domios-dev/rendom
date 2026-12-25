@@ -289,3 +289,85 @@ fn parallel_sequence_check_preserves_frame_order_and_matches_single_frame_result
     }
     assert_eq!(par.findings, seq_findings);
 }
+
+/// One colour with rectangles `[x, y, width, height, grey]` on it, in a picture 960 wide.
+fn boxes(ground: u8, boxes: &[[i32; 5]]) -> Image {
+    let (w, h) = (960i32, 540i32);
+    let mut grey = vec![ground; (w * h) as usize];
+    for &[x, y, bw, bh, level] in boxes {
+        for row in y.max(0)..(y + bh).min(h) {
+            for col in x.max(0)..(x + bw).min(w) {
+                grey[(row * w + col) as usize] = level as u8;
+            }
+        }
+    }
+    let rgb = grey.into_iter().flat_map(|v| [v; 3]).collect();
+    let size = Extent2D::new(w as u32, h as u32).unwrap();
+    Image::from_u8(size, PixelFormat::Rgb8, ColorSpace::Srgb, rgb).unwrap()
+}
+
+fn blamed(frames: &[Image]) -> Vec<Option<u32>> {
+    let refs: Vec<_> = (0u32..).zip(frames).map(|(i, m)| (i, i64::from(i) * 2000, m)).collect();
+    let result = check_region_glitches(&refs, &[], RegionGlitchConfig::default()).unwrap();
+    result.findings.iter().map(|f| f.frame_index).collect()
+}
+
+#[test]
+fn a_box_moving_a_tenth_of_the_picture_passes_in_every_frame() {
+    // [x, y] of the first frame, the step, and the size of the box
+    let ways = [
+        ([0, 200], [96, 0], [160, 160]),
+        ([700, 200], [-96, 0], [160, 160]),
+        ([10, 100], [100, 0], [320, 200]),
+        ([20, 0], [68, 68], [200, 200]),
+        ([300, 5], [0, 96], [128, 128]),
+        ([7, 200], [96, 0], [100, 160]),
+    ];
+    for (start, step, size) in ways {
+        for (ground, level) in [(40, 200), (200, 40), (90, 230)] {
+            let frames: Vec<Image> = (0..5)
+                .map(|i| {
+                    let [x, y] = [0, 1].map(|a| start[a] + i * step[a]);
+                    boxes(ground, &[[x, y, size[0], size[1], level]])
+                })
+                .collect();
+            let found = blamed(&frames);
+            assert!(found.is_empty(), "{start:?} {step:?} {size:?} on {ground}: {found:?}");
+        }
+    }
+}
+
+#[test]
+fn a_damaged_end_frame_is_found_beside_a_moving_box() {
+    // a black tile far from the box, the box itself black, and a black tile under it
+    let damages: [fn(i32) -> Vec<[i32; 5]>; 3] = [
+        |x| vec![[x, 200, 160, 160, 200], [600, 0, 128, 128, 0]],
+        |x| vec![[x, 200, 160, 160, 200], [x, 200, 160, 160, 0]],
+        |x| vec![[x, 200, 160, 160, 200], [320, 380, 320, 160, 0]],
+    ];
+    for (which, damage) in damages.iter().enumerate() {
+        for bad in [0, 4] {
+            let frames: Vec<Image> = (0..5)
+                .map(|i| {
+                    let x = 96 * i;
+                    let clean = vec![[x, 200, 160, 160, 200]];
+                    boxes(90, &if i == bad { damage(x) } else { clean })
+                })
+                .collect();
+            assert_eq!(blamed(&frames), [Some(bad as u32)], "damage {which}");
+        }
+    }
+    // A standing thing is missing in the end frame, while the box moves elsewhere.
+    for bad in [0, 4] {
+        let frames: Vec<Image> = (0..5)
+            .map(|i| {
+                let mut all = vec![[96 * i, 0, 160, 160, 200]];
+                if i != bad {
+                    all.push([500, 300, 160, 160, 230]);
+                }
+                boxes(90, &all)
+            })
+            .collect();
+        assert_eq!(blamed(&frames), [Some(bad as u32)], "missing thing");
+    }
+}

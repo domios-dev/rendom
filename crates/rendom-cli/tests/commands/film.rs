@@ -205,3 +205,33 @@ fn frames_drawn_with_another_time_file_are_named_as_such() {
     let strange = run_rendom(&all);
     assert_eq!((strange.code, &strange.envelope["error"]["code"]), (3, &"clock.unknown_strike".into()));
 }
+
+#[test]
+fn a_new_time_in_the_clock_makes_the_drawn_frames_out_of_date_that_show_it() {
+    let film = crate::copy_fixture();
+    let path = |name: &str| film.path().join(name).to_string_lossy().into_owned();
+    let (scene, out) = (path("scene.json"), path("out"));
+    let clock = |words: &[&str]| {
+        let mut all = vec!["clock", "set"];
+        all.extend(words);
+        all.extend(["--by", "anna", "--scene", &scene]);
+        let answer = run_rendom(&all);
+        assert_eq!(answer.code, 0, "{}", answer.envelope);
+        answer.envelope
+    };
+    let draw = || {
+        let drawn = run_rendom(&["render", "draft", "--scene", &scene, "--range", "0f..3f", "--out", &out]);
+        assert_eq!(drawn.code, 0, "{}", drawn.envelope);
+        drawn.envelope["data"]["drawn_by_this_worker"].as_u64().unwrap()
+    };
+    let check = || run_rendom(&["film", "check", "--scene", &scene, "--range", "0f..3f", "--dir", &out]);
+    clock(&["end", "5"]);
+    assert_eq!((draw(), draw(), check().code), (3, 0, 0));
+
+    let moved = clock(&["box.hit", "--at", "1.2"]);
+    assert_eq!(moved["data"]["moved"][0]["name"], "box.hit");
+    assert!(moved["data"]["frames_out_of_date"].as_str().unwrap().starts_with("30 of 120 frames, if they are drawn already: 0f..30f"), "{moved}");
+    let old = check();
+    assert_eq!((old.code, &old.envelope["error"]["code"]), (6, &"film.other_time".into()), "{}", old.envelope);
+    assert_eq!((draw(), check().code), (3, 0));
+}

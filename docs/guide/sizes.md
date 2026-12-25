@@ -1,33 +1,22 @@
 # Sizes, Units, and Size Classes
 
-One scene unit is 1 metre (`m`). Every `size`, `at`, `pos`, `target`, `focus`, and `aperture` is in metres.
+One unit is 1 metre. Every size is the full `[width, depth, height]`, never a half.
 
-## Example: human-scale objects
+## Example: a door and a person beside it
 
-```json scene
-{
-  "schema": "rendom.scene/1",
-  "name": "sizes_demo",
-  "frame": [1080, 1920],
-  "seed": 1,
-  "objects": [
-    {"name": "floor", "class": "stage", "size": [40, 40, 0.2], "at": [0, 0, -0.1], "look": "mat", "build": {"kind": "plane"}},
-    {"name": "person_ref", "class": "person", "size": [0.5, 0.35, 1.75], "at": [-1.2, 0, 0.875], "look": "mat"},
-    {"name": "door_ref", "class": "door", "size": [0.9, 0.15, 2.1], "at": [0.8, 0, 1.05], "look": "mat"}
-  ],
-  "looks": {
-    "mat": {"kind": "material.plain", "values": {"colour": [0.35, 0.35, 0.38], "roughness": 0.8}},
-    "sun": {"kind": "light.key", "values": {"direction": [-0.4, -0.6, 0.7], "colour": [1.0, 0.93, 0.84], "strength": 2.5}}
-  },
-  "shots": [
-    {"name": "s1", "from": 0, "to": 1, "shutter": 0, "camera": [
-      {"at": 0, "pos": [0, -7, 1.6], "target": [0, 0, 1.0], "vfov": 34}
-    ]}
-  ]
-}
+```sh
+rendom scene add door class=door size=[0.9,0.15,2.1] on=floor right_of=cube gap=0.5 look=stone --by anna
+rendom scene add person class=person size=[0.5,0.35,1.75] on=floor right_of=door gap=0.3 look=warm --by anna
+rendom scene set door.size.z 2.2 --by anna
 ```
 
-## List all size classes from the binary
+```json expect
+{"ok": true, "command": "scene set", "data": {"changed": [{"what": "door.size"}], "moved": [{"name": "door", "because": "door.size"}], "check": {"failed": 0}}}
+```
+
+## Size classes
+
+`class` says what a thing is, and so how large it can be: `rendom guide list classes`, or `rendom guide list classes tower` for one.
 
 ```sh
 rendom guide list classes --json
@@ -37,19 +26,19 @@ rendom guide list classes --json
 {"ok": true, "command": "guide list", "data": {"kind": "classes", "items": [{"name": "person"}]}}
 ```
 
-Run `rendom guide list classes` for one line per class, or `rendom guide list classes <name>` for details on one class.
+- The ranges are for the **real** height and the longest side in metres.
+- A thing outside its range is refused (`size.outside_class`) by `rendom scene check`, by every command that changes the scene, and when a scene with relations is drawn. Only a scene in plain form is drawn without this check.
+- If it shall be so: `rendom scene set tower.size_reason "ruin, only its foot stands" --by anna`.
+- Class `free` allows any size and always needs `size_reason`.
 
-## What is enforced and where
+## Larger and smaller
 
-- Every command refuses a `"size"` that is not three finite numbers above `0` (`scene.bad_size`).
-- **Size class ranges** (height `z` and longest side `max(x, y, z)` in real metres) are checked by `rendom scene check` and before every change (`size.outside_class`). Keep every object inside its class range, or add `"size_reason": "why"`.
-- Class `"free"` allows any size and requires a non-empty `"size_reason"`.
+- `rendom scene scale castle 4/3 --by anna`: the thing, or all of the group with its distances and pieces, one third larger; with `--axis z` only taller. What stands keeps its foot.
+- A shot that wishes its height in the picture hides the new size: `rendom guide camera`.
 
-## Model scale (`groups[].scale`)
+## Models (`scale` of a group)
 
-- `size` is always full `[width_x, depth_y, height_z]` in metres, never half-extents.
-- A miniature model puts `"scale": 24` on its group (`1 m` in the scene = `24 m` real, 1:24).
-- `scale` does not move or resize geometry; it sets **real size = size * scale**.
-- Keep a real `person` (`1.75 m` high) outside the scaled model group. Never scale a person to fake a miniature.
+- A small model of something large has `scale` on its group: with `24`, one metre in the scene is 24 metres in truth. This moves and enlarges nothing; it says how large the things really are.
+- `rendom scene add model members='["wall","roof"]' scale=24 --by anna`
 
 Next: `rendom guide places`, `rendom guide camera`.

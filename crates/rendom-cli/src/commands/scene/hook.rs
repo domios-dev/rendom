@@ -1,7 +1,7 @@
 //! What stands between a change and the file: the check, and what else the change has moved.
 
 use super::read::around;
-use crate::load::Laid;
+use crate::load::{Laid, wishes};
 use rendom_core::{Error, Strikes};
 use rendom_layout::{diff_layouts, object_world_box};
 use rendom_scene::WorldBox;
@@ -22,10 +22,17 @@ pub struct Found {
     pub warnings: Vec<Error>,
     /// Things that stand still in the world, but are elsewhere in the picture.
     pub on_screen: Vec<Value>,
+    /// Cameras that stand or look elsewhere now, key by key.
+    pub cameras: Vec<Value>,
+    /// Things of another size that a wish of a shot keeps as high in the picture as before, each
+    /// with the command that changes the wish, if the picture has room.
+    pub wished: Vec<(String, Option<String>)>,
     /// Which copies of parts and repeats the change has reached, and by which way.
     pub reached: Vec<Value>,
     /// Objects whose stones have to be made anew.
     pub old: Vec<Vec<String>>,
+    /// The scene JSON after the change, captured for `--sheet` before/after previews.
+    pub after: Option<Value>,
 }
 
 /// The check before each change is written.
@@ -81,6 +88,8 @@ impl SceneHook for Check<'_> {
                             one.because = neighbour(&one.name, after, &names).unwrap_or_default();
                         }
                     }
+                    found.cameras = cameras(old, &new);
+                    found.wished = wished(old, &new);
                     found.reached = reached(before, after, &new);
                 }
             }
@@ -95,6 +104,7 @@ impl SceneHook for Check<'_> {
             outcome.check = CheckSummary::from_failures(all.collect());
         }
         // The text is not written yet, so a line of it would lead nowhere.
+        found.after = Some(after.clone());
         let lists = [&mut found.known, &mut found.warnings];
         let errors = lists.into_iter().flatten().chain(&mut found.refused);
         errors.for_each(without_place);
@@ -176,7 +186,9 @@ fn moved(old: &Laid, new: &Laid) -> (Vec<MovedEntry>, Vec<Value>) {
             let owner = new.owner(one.name.as_str()).to_owned();
             if !one.world_moved() {
                 if !world.contains_key(&owner) && seen.insert(format!("{shot} {owner}")) {
-                    screen.push(json!({"name": owner, "shot": shot, "screen_x": one.screen_x, "screen": one.screen}));
+                    // Of a repeat and a group of members the box of the whole, not of the first copy.
+                    let whole = |laid: &Laid| tick.and_then(|tick| laid.on_screen(&owner, tick));
+                    screen.push(json!({"name": owner, "shot": shot, "screen": [whole(old), whole(new)]}));
                 }
                 continue;
             }
@@ -222,6 +234,76 @@ fn moved(old: &Laid, new: &Laid) -> (Vec<MovedEntry>, Vec<Value>) {
         changes,
     };
     (world.into_iter().map(entry).collect(), screen)
+}
+
+/// The cameras that a change has moved, written or solved from a wish.
+fn cameras(old: &Laid, new: &Laid) -> Vec<Value> {
+    let mut moved = Vec::new();
+    for shot in &new.solved.scene.shots {
+        let Some(was) = old.solved.scene.shots.iter().find(|was| was.name == shot.name) else {
+            continue;
+        };
+        if was.camera.len() != shot.camera.len() {
+            moved.push(json!({"shot": shot.name, "keys": [was.camera.len(), shot.camera.len()]}));
+            continue;
+        }
+        for (from, to) in was.camera.iter().zip(&shot.camera) {
+            let differ = |a: &[f32], b: &[f32]| a.iter().zip(b).any(|(a, b)| (a - b).abs() > 5e-4);
+            let mut one = json!({});
+            for (key, a, b) in [
+                ("pos", &from.camera.pos[..], &to.camera.pos[..]),
+                ("target", &from.camera.target[..], &to.camera.target[..]),
+                ("vfov", &[from.camera.vfov][..], &[to.camera.vfov][..]),
+                ("shift", &from.camera.shift[..], &to.camera.shift[..]),
+            ] {
+                if differ(a, b) {
+                    one[key] = if key == "vfov" { json!([a[0], b[0]]) } else { json!([a, b]) };
+                }
+            }
+            if one != json!({}) {
+                one["shot"] = json!(shot.name);
+                one["at"] = json!(to.at);
+                moved.push(one);
+            }
+        }
+    }
+    moved
+}
+
+/// A shot that wishes a thing so high in the picture takes back what a new size would show.
+fn wished(old: &Laid, new: &Laid) -> Vec<(String, Option<String>)> {
+    let before = wishes(&old.written);
+    let height = |laid: &Laid, thing: &str| around(&laid.boxes(thing)).map(|(_, size)| size[2]);
+    let mut told = Vec::new();
+    for wish in wishes(&new.written) {
+        let (thing, shot, asked) = (&wish.thing, &wish.shot, wish.height);
+        let kept = before.iter().any(|was| was.path == wish.path && was.height == asked);
+        let (Some(was), Some(now)) = (height(old, thing), height(new, thing)) else {
+            continue;
+        };
+        let times = now / was;
+        if !kept || (times - 1.0).abs() < 1e-3 {
+            continue;
+        }
+        let kept = format!(
+            "{thing} is {times:.3} times as high in metres, but still {asked} points high in the picture: shot {shot} wishes {thing}.height {asked}, and its camera has moved for it"
+        );
+        let whole = (asked * times * 10.0).round() / 10.0;
+        // Only what was solved is proposed: near the edge the picture has no room for all of it.
+        let (note, command) = match new.largest_height(&wish, whole) {
+            Some(height) if height == whole => (format!("{kept}. To show the new size, change the wish"), Some(height)),
+            Some(height) if (height - asked) * (whole - asked) > 0.0 => (
+                format!("{kept}. The new size would be {whole} points; without cutting it the picture has room for {height}"),
+                Some(height),
+            ),
+            _ => (
+                format!("{kept}. The picture has no room to show the new size with these wishes: take another eye_z, horizon_y or vfov"),
+                None,
+            ),
+        };
+        told.push((note, command.map(|height| format!("rendom scene set {} {height}", wish.path))));
+    }
+    told
 }
 
 /// The copies of parts and repeats that a change has reached.

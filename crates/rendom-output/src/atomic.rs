@@ -1,6 +1,6 @@
 use crate::{OutputError, OutputErrorCode};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -216,14 +216,132 @@ fn is_process_alive_unix(pid: u32) -> bool {
     std::io::Error::last_os_error().raw_os_error() == Some(1)
 }
 
-/// Removes leftover `._tmp_rendom_*` temporary files in `dir` left behind by dead processes
-/// (for example after a hard crash). Never removes temporary files belonging to a living process.
+/// Removes the `._tmp_rendom_*` files in `dir` that are surely unfinished: their process is dead
+/// (for example after a hard crash), and the file itself is not a whole film.
+///
+/// A picture or a JSON file counts as finished only when it has its final name, and its writer
+/// gives it that name before it tells anybody. A film may take an hour, so its content is asked:
+/// see [`rescue_finished_videos`]. A file of another kind proves nothing and stays.
 /// Returns the number of temporary files removed.
 pub fn cleanup_temp_files(dir: &Path) -> Result<usize, OutputError> {
-    if !dir.exists() {
-        return Ok(0);
-    }
     let mut removed = 0usize;
+    for path in dead_temp_files(dir)? {
+        if is_surely_unfinished(&path) && fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Gives every whole film in `dir` that a dead process left under a temporary name a normal one,
+/// such as `clip.new.mp4`, and returns the new paths. A film that another program holds stays as
+/// it is; [`cleanup_temp_files`] does not touch it either.
+pub fn rescue_finished_videos(dir: &Path) -> Result<Vec<PathBuf>, OutputError> {
+    let mut rescued = Vec::new();
+    for path in dead_temp_files(dir)? {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        // `<pid>_<seq>_<name>`
+        let wanted = name
+            .strip_prefix(TEMP_FILE_PREFIX)
+            .and_then(|rest| rest.splitn(3, '_').nth(2));
+        if let Some(wanted) = wanted
+            && is_video_name(&path)
+            && matches!(is_whole_video(&path), Ok(true))
+            && let Ok(kept) = move_to_new_name(&path, &path.with_file_name(wanted))
+        {
+            rescued.push(kept);
+        }
+    }
+    Ok(rescued)
+}
+
+/// Moves a finished film to a free name beside `final_path`: `clip.new.mp4`, `clip.new2.mp4`, ...
+/// Never writes over a file that is there. After an error the film is still at `from`.
+pub(crate) fn move_to_new_name(from: &Path, final_path: &Path) -> std::io::Result<PathBuf> {
+    let part = |s: Option<&std::ffi::OsStr>| s.unwrap_or_default().to_string_lossy().into_owned();
+    let stem = part(final_path.file_stem());
+    let extension = part(final_path.extension());
+    let mut number = 1u32;
+    loop {
+        let count = if number == 1 { String::new() } else { number.to_string() };
+        let kept = final_path.with_file_name(format!("{stem}.new{count}.{extension}"));
+        // The empty file takes the name, so that two processes cannot choose the same one.
+        match OpenOptions::new().write(true).create_new(true).open(&kept) {
+            Ok(empty) => drop(empty),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                number += 1;
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+        return match rendom_files::replace(from, &kept) {
+            Ok(()) => Ok(kept),
+            Err(e) => {
+                let _ = fs::remove_file(&kept); // our own empty file
+                Err(e)
+            }
+        };
+    }
+}
+
+fn has_extension(path: &Path, any_of: &[&str]) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| any_of.iter().any(|known| e.eq_ignore_ascii_case(known)))
+}
+
+fn is_video_name(path: &Path) -> bool {
+    has_extension(path, &["mp4", "mov"])
+}
+
+fn is_surely_unfinished(path: &Path) -> bool {
+    if is_video_name(path) {
+        // A film that cannot be read has not been proved unfinished.
+        return matches!(is_whole_video(path), Ok(false));
+    }
+    has_extension(path, &["png", "exr", "json"])
+}
+
+/// Whether an MP4 or MOV file is whole: its top-level boxes fill the file exactly, with pictures
+/// (`mdat`) and the index (`moov`) among them. `ffmpeg` writes the index last of all.
+fn is_whole_video(path: &Path) -> std::io::Result<bool> {
+    let mut file = File::open(path)?;
+    let length = file.metadata()?.len();
+    let (mut at, mut pictures, mut index) = (0u64, false, false);
+    while at < length {
+        if length - at < 8 {
+            return Ok(false);
+        }
+        let mut head = [0u8; 8];
+        file.seek(SeekFrom::Start(at))?;
+        file.read_exact(&mut head)?;
+        let short = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
+        let (size, least) = match short {
+            0 => (length - at, 8), // up to the end of the file
+            1 if length - at < 16 => return Ok(false),
+            1 => {
+                let mut long = [0u8; 8];
+                file.read_exact(&mut long)?;
+                (u64::from_be_bytes(long), 16)
+            }
+            _ => (u64::from(short), 8),
+        };
+        if size < least || size > length - at {
+            return Ok(false);
+        }
+        pictures |= &head[4..] == b"mdat";
+        index |= &head[4..] == b"moov";
+        at += size;
+    }
+    Ok(pictures && index)
+}
+
+/// The temporary files in `dir` whose process is dead.
+fn dead_temp_files(dir: &Path) -> Result<Vec<PathBuf>, OutputError> {
+    let mut found = Vec::new();
+    if !dir.exists() {
+        return Ok(found);
+    }
     let entries =
         fs::read_dir(dir).map_err(|e| OutputError::from_io(e, dir, "read directory for cleanup"))?;
     for entry in entries {
@@ -233,10 +351,9 @@ pub fn cleanup_temp_files(dir: &Path) -> Result<usize, OutputError> {
             && is_temp_file_name(s)
             && let Some(pid) = temp_file_pid(s)
             && !is_process_alive(pid)
-            && fs::remove_file(entry.path()).is_ok()
         {
-            removed += 1;
+            found.push(entry.path());
         }
     }
-    Ok(removed)
+    Ok(found)
 }

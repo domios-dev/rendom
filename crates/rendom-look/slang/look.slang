@@ -48,6 +48,9 @@ struct LookFrame
     uint splits;                          // 1: the fog before the first thing stays apart until the pass `join`
     uint unlit;                           // 1: there are things that light does not notice
     uint covers;                          // 1: the buffer `bare` tells where such a thing stands before what is kept
+    uint tile_x;                          // tiles of the plan of samples, see slots.slang; 0: each place is its own pixel
+    uint tile_y;
+    uint softens;                         // 1: the light that soften.slang may smooth is also summed by itself
 };
 ConstantBuffer<LookFrame> frame;
 
@@ -69,7 +72,7 @@ static const uint NOT_KEPT = 0xffffffffu;  // in `far`: nothing is known of this
 static const uint IS_WATER = 0xffffffffu;  // no light has these bits
 static const uint LIT_KEY = 1, LIT_RIM = 2, LIT_SPOT = 4, LIT_LAMP = 8;
 static const float SKY = 1e30;
-static const float NO_SAMPLE = -1.0;       // in the fourth number of `veil`: this pixel takes no sample here
+static const float NO_SAMPLE = -1.0;       // in the fourth number of `veil`: this place takes no sample
 bool is_kept(Remembered r) { return r.far != NOT_KEPT; }
 bool is_water(Remembered r) { return is_kept(r) && r.light.x == IS_WATER; }
 bool is_dry(Remembered r) { return is_kept(r) && r.light.x != IS_WATER; }
@@ -164,10 +167,11 @@ uint stir(uint x, uint seed)
 
 // Two numbers from 0 to 1, evenly spread over the samples of this pixel: the first 2, 4, 8 ... samples fill the square
 // evenly for any count, and each pixel, frame and pair has an order of its own (Sobol's first two dimensions).
+static uint planned_sample = 0;
 float2 even(uint2 pixel, uint dimension)
 {
     uint seed = randomOfSample(frame.seed, noise_frame(), pixel, 0, dimension);
-    uint i = reversebits(stir(reversebits(frame.sample), seed));
+    uint i = reversebits(stir(reversebits(frame.tile_x != 0 ? planned_sample : frame.sample), seed));
     uint x = reversebits(i), y = 0;
     for (uint v = 1u << 31, k = i; k != 0; k >>= 1, v ^= v >> 1) if ((k & 1) != 0) y ^= v;
     x = stir(x, mix_bits(seed + 1u));

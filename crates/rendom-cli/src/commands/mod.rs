@@ -5,14 +5,21 @@
 //! tests all read the single table in `crate::table`.
 
 mod clock;
+mod compare;
 mod doctor;
+mod draw;
+mod drawn;
 mod export;
 mod film;
 mod job;
+pub(crate) mod knobs;
 mod probe;
 mod render;
 mod scene;
+mod sheet;
+mod size;
 mod table;
+mod variant;
 mod words;
 
 use crate::table::Command;
@@ -34,6 +41,10 @@ pub const GROUPS: &[&[Command]] = &[
     scene::COMMANDS,
     probe::COMMANDS,
     clock::COMMANDS,
+    size::COMMANDS,
+    sheet::COMMANDS,
+    compare::COMMANDS,
+    variant::COMMANDS,
 ];
 
 /// Film time from `--time FILE`, or from `clock.json` beside the scene, or from `time.json` there
@@ -71,7 +82,9 @@ pub(crate) fn shown(path: &Path) -> String {
 
 /// Logs one structured diagnostic line to stderr (never stdout).
 pub(super) fn log(who: &str, what: impl std::fmt::Display) {
-    eprintln!("{who:7} {what}");
+    // A reader that has closed its end is no reason to stop.
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{who:7} {what}");
 }
 
 /// Builds a `cli.usage` error whose next step points directly to the command's single usage text.
@@ -132,12 +145,13 @@ pub(crate) fn load_time(
     } else {
         FilmTime::read(&shown(&path), &text)?
     };
+    let clock_revision = if is_clock { read_scene_revision(&path) } else { 0 };
     Ok(LoadedTime {
         path,
         time,
         defaulted,
         passed_over,
-        clock_revision: 0,
+        clock_revision,
     })
 }
 
@@ -338,7 +352,7 @@ pub(super) fn single_job_manifest(out_dir: &Path) -> Option<serde_json::Value> {
     }
 }
 
-/// Reads the current scene revision from `rendom-store` if a `.scene.history` exists beside `scene`,
+/// Reads the current revision of a scene or a clock from `rendom-store` if its history exists beside it,
 /// otherwise returns `0`. Read-only; never creates history directories.
 pub(super) fn read_scene_revision(scene_path: &Path) -> u64 {
     let store = rendom_store::SceneStore::open(scene_path);
@@ -367,7 +381,8 @@ pub(super) fn of_job(error: JobError) -> Error {
         JobErrorCode::IoError
         | JobErrorCode::StateDamaged
         | JobErrorCode::RecordDamaged
-        | JobErrorCode::FrameFailed => Failure::Engine,
+        | JobErrorCode::FrameFailed
+        | JobErrorCode::FrameStuck => Failure::Engine,
     };
     Error::new(failure, error.code.as_str(), error.message, error.next_step)
 }

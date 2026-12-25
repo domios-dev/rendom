@@ -577,8 +577,8 @@ fn build_no_answer_error(
     });
 
     let next = match suggested_vfov {
-        Some(v) => format!("drop {hardest} or raise vfov to {:.0}", v.ceil()),
-        None => format!("drop {hardest}, lower {sub}.height, or adjust eye_z"),
+        Some(v) => format!("raise vfov to {:.0}, or remove the key {hardest} from want", v.ceil()),
+        None => format!("lower {sub}.height, remove the key {hardest} from want, or take another eye_z"),
     };
 
     Error::new(
@@ -587,6 +587,68 @@ fn build_no_answer_error(
         format!("camera wishes not reached ({detail}); {hardest} costs most"),
         next,
     )
+}
+
+/// Does the camera find its place, with nothing of the thing beyond any edge of the picture?
+fn holds(intent: &CameraIntent, boxes: &[WorldBox], aspect: f64) -> bool {
+    let Ok((camera, _)) = solve_camera_intent(intent, boxes, aspect) else {
+        return false;
+    };
+    project_boxes_camera(boxes, &camera, aspect as f32)
+        .is_some_and(|screen| [screen.x0, screen.y0, 100.0 - screen.x1, 100.0 - screen.y1].iter().all(|room| *room >= 0.0))
+}
+
+/// The largest height in the picture, in tenths of a point, from `low` up to `high`, at which all wishes are met and
+/// the whole thing is seen. Each answer was solved. `None`: not even `low` holds.
+pub fn largest_height(intent: &CameraIntent, boxes: &[WorldBox], aspect: f64, low: f64, high: f64) -> Option<f64> {
+    let tenths = |height: f64| (height * 10.0).round() as i64;
+    let good = |tenths: i64| {
+        let intent = CameraIntent { height: tenths as f64 / 10.0, ..intent.clone() };
+        holds(&intent, boxes, aspect)
+    };
+    let (mut low, mut high) = (tenths(low), tenths(high.min(100.0)));
+    if good(high) {
+        return Some(high as f64 / 10.0);
+    }
+    if !good(low) {
+        return None;
+    }
+    while high - low > 1 {
+        let middle = (low + high) / 2;
+        if good(middle) { low = middle } else { high = middle }
+    }
+    Some(low as f64 / 10.0)
+}
+
+/// Commands that make the wishes possible, best first, instead of the general advice in `error`. Each one alone was
+/// solved. `path` leads to the camera: `windows.camera.0`.
+pub(crate) fn with_ways_out(
+    mut error: Error,
+    path: &str,
+    intent: &CameraIntent,
+    boxes: &[WorldBox],
+    aspect: f64,
+) -> Error {
+    if boxes.is_empty() {
+        return error;
+    }
+    let mut ways = Vec::new();
+    if let Some(height) = largest_height(intent, boxes, aspect, 1.0, intent.height) {
+        ways.push(format!("rendom scene set {path}.want.{}.height {height} --dry-run is the largest that holds", intent.subject));
+    }
+    let free = CameraIntent { horizon_y: 45.0, ..intent.clone() };
+    if intent.horizon_explicit && holds(&free, boxes, aspect) {
+        ways.push(format!("rendom scene set {path}.want.horizon_y null --dry-run removes the key horizon_y"));
+    }
+    let wider = [8.0, 15.0, 30.0].map(|more| (intent.vfov + more).ceil());
+    let wider = wider.into_iter().filter(|vfov| *vfov < 100.0);
+    if let Some(vfov) = wider.into_iter().find(|vfov| holds(&CameraIntent { vfov: *vfov, ..intent.clone() }, boxes, aspect)) {
+        ways.push(format!("rendom scene set {path}.vfov {vfov} --dry-run sees more"));
+    }
+    if !ways.is_empty() {
+        error.next = ways.join("; or: ");
+    }
+    error
 }
 
 /// Solves world X for an object with known `y`, `z`, `size`, `yaw` so that its projected screen box

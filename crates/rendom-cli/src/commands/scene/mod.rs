@@ -5,7 +5,7 @@ mod hook;
 mod read;
 mod together;
 
-pub use change::{logged, made_already, refused, told_already};
+pub use change::{checked, keys_and_values, logged, made_already, refused, told_already};
 pub use read::short;
 
 use crate::commands::probe::{SCENE, TIME};
@@ -69,6 +69,12 @@ const NO_NAME: ErrorDoc = ErrorDoc {
     code: "cli.no_name",
     failure: Failure::Usage,
     when: "--by is missing: every change carries a name.",
+};
+
+const BROKEN: ErrorDoc = ErrorDoc {
+    code: "cli.broken_json",
+    failure: Failure::Usage,
+    when: "A value begins as JSON and is not complete: the shell has cut it. The answer names the way without quoting.",
 };
 
 const NO_FILE: ErrorDoc = ErrorDoc {
@@ -467,6 +473,7 @@ pub const COMMANDS: &[Command] = &[
             expect: "data.changed, data.moved with the reason, data.reached for copies of parts, data.check, and data.rev.",
         },
         errors: &[
+            BROKEN,
             NO_NAME,
             NO_FILE,
             CONFLICT,
@@ -512,6 +519,7 @@ pub const COMMANDS: &[Command] = &[
             expect: "data.changed, data.moved with the reason, data.reached for copies of parts, data.check, and data.rev.",
         },
         errors: &[
+            BROKEN,
             NO_NAME,
             NO_FILE,
             CONFLICT,
@@ -622,6 +630,7 @@ pub const COMMANDS: &[Command] = &[
             expect: "data.changed, data.moved with the reason, data.reached for copies of parts, data.check, and data.rev.",
         },
         errors: &[
+            BROKEN,
             NO_NAME,
             NO_FILE,
             CONFLICT,
@@ -807,8 +816,8 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["scene", "scale"],
         topic: "changing",
-        summary: "Multiply the written sizes of a thing or a group once.",
-        usage: "rendom scene scale NAME FACTOR [--again] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
+        summary: "Make a thing or a group larger as a whole, or only along one axis.",
+        usage: "rendom scene scale NAME FACTOR [--axis x|y|z] [--again] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
         args: &[
             Arg {
                 name: "<name>",
@@ -824,7 +833,15 @@ pub const COMMANDS: &[Command] = &[
                 required: true,
                 unit: "1.25 or 4/3",
                 default: "none (required)",
-                about: "One third larger is 4/3.",
+                about: "One third larger is 4/3. Every metre written inside is multiplied once: sizes, the distances between members of a group, tables of pieces. Distances to things outside stay, and what stands keeps its foot.",
+            },
+            Arg {
+                name: "--axis",
+                value: "AXIS",
+                required: false,
+                unit: "x, y or z",
+                default: "all three",
+                about: "Only the width, the depth or the height of each thing: z makes a tower taller, not wider.",
             },
             AGAIN,
             BY,
@@ -861,7 +878,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["scene", "repeat"],
         topic: "changing",
         summary: "Make a row or a ring of one thing.",
-        usage: "rendom scene repeat NAME --count N (--along x|y --gap METRES | --around NAME --radius METRES) --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
+        usage: "rendom scene repeat NAME --count N (--along x|y|z --gap METRES | --around NAME --radius METRES) --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
         args: &[
             Arg {
                 name: "<name>",
@@ -883,9 +900,9 @@ pub const COMMANDS: &[Command] = &[
                 name: "--along",
                 value: "AXIS",
                 required: false,
-                unit: "x or y",
+                unit: "x, y or z",
                 default: "none",
-                about: "A row in this direction.",
+                about: "A row in this direction; z is a pile, each on the one before.",
             },
             Arg {
                 name: "--gap",
@@ -944,8 +961,8 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["scene", "split"],
         topic: "changing",
-        summary: "Make ordinary objects of the copies and members of a thing, for good; the picture stays.",
-        usage: "rendom scene split NAME --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
+        summary: "Make objects of the copies of a repeat; of a thing without repeat, of the members of its part.",
+        usage: "rendom scene split NAME [--all] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
         args: &[
             Arg {
                 name: "<name>",
@@ -954,6 +971,14 @@ pub const COMMANDS: &[Command] = &[
                 unit: "object with a part or a repeat",
                 default: "none (required)",
                 about: "The whole thing, not one copy.",
+            },
+            Arg {
+                name: "--all",
+                value: "",
+                required: false,
+                unit: "switch",
+                default: "off",
+                about: "Open a repeat and its part at once. Without it the copies still use the part.",
             },
             BY,
             BASE_REV,
@@ -986,16 +1011,56 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["scene", "apply"],
         topic: "changing",
-        summary: "Many changes as one revision, all or none; one command in each line.",
-        usage: "rendom scene apply FILE|LINE [LINE...] [--again] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
+        summary: "Many changes as one revision, all or none; one command in each line. With --dry-run --sheet draws before and after.",
+        usage: "rendom scene apply FILE|-|LINE [LINE...] [--sheet] [--at T] [--quality NAME] [--samples N] [--out FILE] [--again] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
         args: &[
             Arg {
                 name: "<file>",
                 value: "",
                 required: true,
-                unit: "path, or the lines themselves, each in quotes",
+                unit: "path; or - for the lines on stdin; or the lines themselves, each in quotes",
                 default: "none (required)",
                 about: "Lines such as: set main.size [12,12,40]. All verbs of rendom scene that change something.",
+            },
+            Arg {
+                name: "--sheet",
+                value: "",
+                required: false,
+                unit: "switch",
+                default: "off",
+                about: "Render a before-and-after comparison sheet (with --dry-run, writes no revision).",
+            },
+            Arg {
+                name: "--at",
+                value: "T",
+                required: false,
+                unit: "frame (20f), seconds (1.5), or strike",
+                default: "start of the first shot",
+                about: "Moment for the --sheet preview.",
+            },
+            Arg {
+                name: "--quality",
+                value: "NAME",
+                required: false,
+                unit: "quality preset name",
+                default: rendom_render::Quality::DEFAULT,
+                about: "Render quality for --sheet.",
+            },
+            Arg {
+                name: "--samples",
+                value: "N",
+                required: false,
+                unit: "count (>= 1)",
+                default: "from --quality",
+                about: "Override samples per pixel for --sheet.",
+            },
+            Arg {
+                name: "--out",
+                value: "FILE",
+                required: false,
+                unit: "path (.png)",
+                default: "out/apply_preview.png",
+                about: "Output PNG path for --sheet.",
             },
             AGAIN,
             BY,

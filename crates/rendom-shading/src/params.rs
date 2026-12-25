@@ -60,6 +60,22 @@ pub struct Field {
     pub help: &'static str,
 }
 
+impl Field {
+    /// Converts this parameter row into a [`rendom_core::Knob`] for the given default column.
+    pub fn to_knob(&self, column: usize, fine: bool) -> rendom_core::Knob {
+        let default = self.defaults[column];
+        let knob = match self.kind {
+            Kind::Number => {
+                rendom_core::Knob::number(self.name, self.unit, [self.min, self.max], default[0], self.help)
+            }
+            Kind::Colour => {
+                rendom_core::Knob::three(self.name, self.unit, [self.min, self.max], default, self.help)
+            }
+        };
+        if fine { knob.fine() } else { knob }
+    }
+}
+
 /// A struct of parameters that lies the same way in Rust and in Slang. Made by [`param_block!`](crate::param_block).
 pub trait ParamBlock: Pod {
     const NAME: &'static str;
@@ -443,17 +459,17 @@ param_block! {
         speckle:          number "share", 0.0 to 1.0, [0.30, 0.42, 0.30], "strength of the single grains in the colour";
         speckle_size:     number "m", 0.0005 to 0.5, [0.0040, 0.0060, 0.0090], "size of the single grains";
         hew_size:         number "m", 0.01 to 10.0, [0.140, 0.085, 0.55], "size of the facets left by the chisel or by breaking";
-        hew_depth:        number "m", 0.0 to 0.5, [0.0036, 0.0028, 0.016], "how far the facets stand out";
+        hew_depth:        number "m", 0.0 to 0.1, [0.0036, 0.0028, 0.016], "how far the facets stand out";
         hew_edge:         number "1", 2.0 to 40.0, [38.0, 14.0, 40.0], "how sharp the facets meet; low is worn";
         hew_flat:         number "1", 1.0 to 8.0, [3.2, 1.2, 1.5], "how much flatter the facets lie along the layers";
         split_share:      number "share", 0.0 to 1.0, [0.27, 0.20, 1.0], "how many pieces are strongly split";
         calm:             number "share", 0.0 to 1.0, [0.45, 0.60, 1.0], "how strongly the other pieces are split against these";
         calm_far:         number "share", 0.0 to 1.0, [0.50, 0.80, 0.80], "how strongly pieces are split when seen from far";
-        far:              number "m", 0.0001 to 10.0, [0.020, 0.030, 0.30], "size of a pixel on the stone that counts as far";
+        far:              number "m", 0.0001 to 10.0, [0.020, 0.030, 0.30], "distance where splits soften, measured as pixel width on the stone";
         split_gap:        number "1", 0.0 to 3.0, [0.85, 0.35, 0.8], "depth of a split against the depth of the facets";
         split_dark:       number "share", 0.0 to 1.0, [0.90, 0.40, 0.8], "how dark a split is inside";
         grain_size:       number "m", 0.002 to 10.0, [0.060, 0.050, 0.24], "size of the largest bumps of the rough surface";
-        grain_depth:      number "m", 0.0 to 0.5, [0.0030, 0.0047, 0.026], "height of the largest bumps";
+        grain_depth:      number "m", 0.0 to 0.1, [0.0030, 0.0047, 0.026], "height of the largest bumps";
         grain_rough:      number "share", 0.2 to 0.8, [0.64, 0.62, 0.64], "height of each finer set of bumps against the one before";
         grain_ridge:      number "share", 0.0 to 1.0, [0.80, 0.45, 0.0], "0 soft bumps, 1 sharp creases";
         layer_size:       number "m", 0.002 to 5.0, [0.019, 0.045, 0.16], "thickness of the layers the stone was laid down in";
@@ -470,7 +486,7 @@ param_block! {
         bevel:            number "m", 0.0 to 0.5, [0.006, 0.005, 0.03], "radius of the edges";
         chip_share:       number "share", 0.0 to 1.0, [0.25, 0.20, 0.30], "how many of the twelve edges are chipped";
         chip_size:        number "m", 0.005 to 5.0, [0.085, 0.080, 0.40], "length of one chip";
-        chip_depth:       number "m", 0.0 to 0.5, [0.030, 0.030, 0.12], "depth of the chips";
+        chip_depth:       number "m", 0.0 to 0.25, [0.030, 0.030, 0.12], "depth of the chips";
         roughness:        number "share", 0.03 to 1.0, [0.66, 0.86, 0.85], "0.03 is a mirror, 1 is chalk";
         roughness_spread: number "share", 0.0 to 0.5, [0.10, 0.06, 0.12], "how much the roughness changes from place to place";
         chalk:            number "share", 0.0 to 1.0, [0.45, 0.80, 0.60], "how flat and dusty the colour looks from the side";
@@ -478,8 +494,8 @@ param_block! {
         wet:              number "share", 0.0 to 1.0, [0.90, 0.0, 0.5], "how wet the faces are that look up";
         wet_size:         number "m", 0.01 to 50.0, [0.24, 0.24, 1.5], "size of the wet and dry patches";
         wet_patches:      number "share", 0.0 to 1.0, [0.50, 0.50, 0.60], "0 wet all over, 1 half of it dry";
-        wet_from:         number "cosine", -1.0 to 1.0, [0.45, 0.45, 0.45], "a face as steep as this is still dry (0 upright, 1 flat)";
-        wet_to:           number "cosine", -1.0 to 1.0, [0.90, 0.90, 0.90], "a face as flat as this is fully wet";
+        wet_from:         number "cosine", -1.0 to 1.0, [0.45, 0.45, 0.45], "steepest slope that stays dry (0 vertical wall, 1 flat top)";
+        wet_to:           number "cosine", -1.0 to 1.0, [0.90, 0.90, 0.90], "flattest slope that becomes fully wet (0 vertical wall, 1 flat top)";
         wet_roughness:    number "share", 0.03 to 1.0, [0.24, 0.30, 0.45], "roughness of a wet face";
         wet_dark:         number "share", 0.0 to 1.0, [0.45, 0.35, 0.45], "how much darker a wet face is";
         wet_flat:         number "share", 0.0 to 1.0, [0.35, 0.35, 0.35], "how much the water fills the relief";
@@ -493,11 +509,11 @@ param_block! {
         mirror:        number "share", 0.0 to 0.2, [0.02], "how much it mirrors, seen from straight above";
         roughness:     number "share", 0.03 to 1.0, [0.035], "roughness between the ripples";
         ripple_size:   number "m", 0.005 to 50.0, [0.16], "length of the longest ripples";
-        ripple_height: number "m", 0.0 to 1.0, [0.00055], "height of the ripples";
+        ripple_height: number "m", 0.0 to 0.05, [0.00055], "height of the ripples";
         ripple_fine:   number "share", 0.0 to 1.0, [0.45], "how steep the finest ripples are against the longest";
         ripple_spread: number "degrees", 0.0 to 180.0, [115.0], "how far the ripples turn away from the wind";
         wind:          number "degrees", -360.0 to 360.0, [70.0], "where the ripples go, from x towards y";
-        patch_size:    number "m", 0.05 to 500.0, [1.4], "size of the calm and the ruffled places";
+        patch_size:    number "m", 0.05 to 50.0, [1.4], "size of the calm and the ruffled places";
         patches:       number "share", 0.0 to 1.0, [0.6], "how calm the calm places are";
     }
 }
@@ -505,9 +521,9 @@ param_block! {
 param_block! {
     /// A window pane with warm light behind it.
     Pane {
-        warmth:       number "kelvin", 1500.0 to 10000.0, [2500.0], "colour temperature of the light behind the pane";
+        warmth:       number "kelvin", 1500.0 to 10000.0, [2500.0], "colour of the window light on an untinted pane: 1900 deep amber-orange, 2500 candle gold, 5200 neutral white, 8500 cool blue-white";
         warmth_spread: number "kelvin", 0.0 to 2000.0, [150.0], "how much one window differs from the next";
-        glow:         number "1", 0.0 to 1000.0, [1.9], "brightness of the pane";
+        glow:         number "1", 0.0 to 25.0, [1.9], "brightness of the pane";
         glow_spread:  number "share", 0.0 to 1.0, [0.35], "how much dimmer one window may be than the next";
         dark_share:   number "share", 0.0 to 1.0, [0.10], "how many windows are dark";
         warmth_fall:  number "kelvin", 0.0 to 2000.0, [330.0], "how much redder the pane is far from the flame";
@@ -543,18 +559,18 @@ param_block! {
 param_block! {
     /// What happens to the finished picture. Lengths are shares of the picture height.
     Post {
-        exposure:      number "stops", -20.0 to 20.0, [0.0], "brighter by one doubling for each stop";
+        exposure:      number "stops", -8.0 to 8.0, [0.0], "brighter by one doubling for each stop";
         contrast:      number "1", 0.5 to 3.0, [1.22], "how fast it goes from dark to light";
-        middle_in:     number "1", 0.001 to 10.0, [0.18], "this brightness of the scene ...";
-        middle_out:    number "1", 0.01 to 0.6, [0.17], "... becomes this brightness of the screen";
+        middle_in:     number "1", 0.001 to 10.0, [0.18], "scene brightness that appears as middle grey on screen";
+        middle_out:    number "1", 0.01 to 0.6, [0.17], "screen brightness of middle grey";
         white:         number "1", 0.5 to 1.0, [0.94], "the brightest the screen ever gets; nothing reaches it";
-        saturation:    number "1", 0.0 to 2.0, [0.95], "0 is grey";
+        saturation:    number "1", 0.0 to 2.0, [0.95], "colour strength: 0 is grey, 1 is natural, 2 is vivid";
         fade_colour:   number "share", 0.0 to 1.0, [0.50], "how much very bright colours pale";
         bloom:         number "share", 0.0 to 1.0, [0.045], "share of the light that spreads";
         bloom_small:   number "height", 0.0005 to 0.2, [0.0035], "width of the inner glow";
         bloom_middle:  number "height", 0.0005 to 0.2, [0.012], "width of the middle glow";
         bloom_wide:    number "height", 0.0005 to 0.2, [0.045], "width of the outer glow";
-        bloom_fall:    number "share", 0.0 to 1.0, [0.55], "strength of each wider glow against the one before";
+        bloom_fall:    number "share", 0.0 to 1.0, [0.55], "how strongly the wide outer glow spreads beyond the tight halo";
         grain:         number "share", 0.0 to 0.2, [0.014], "strength of the film grain";
         grain_size:    number "height", 0.0002 to 0.02, [0.0011], "size of the film grain";
         grain_shadow:  number "share", 0.0 to 1.0, [0.45], "grain in the shadows against the grain in the middle tones";
@@ -572,4 +588,93 @@ param_set! {
         metal: Metal[0],
         post: Post[0],
     }
+}
+
+/// CPU-only compound knob for overall stone wetness on both walls and upward faces.
+/// `0` leaves today's bytes completely unchanged; `0.3` damp, `0.6` rain, `1` streaming.
+pub fn soaked_knob() -> rendom_core::Knob {
+    rendom_core::Knob {
+        name: std::borrow::Cow::Borrowed("soaked"),
+        unit: std::borrow::Cow::Borrowed("share"),
+        range: rendom_core::Range::Numbers([0.0, 1.0]),
+        default: Some(rendom_core::Setting::Number(0.0)),
+        see: std::borrow::Cow::Borrowed(
+            "overall wetness on walls and tops together: 0 dry default, 0.3 damp, 0.6 rain, 1 streaming",
+        ),
+        fine: false,
+    }
+}
+
+/// Applies the compound `soaked` knob (`0..=1`) on CPU to a [`Stone`] parameter block without
+/// changing any GPU struct or shader. `amount == 0.0` is an exact no-op (identical bytes).
+/// `column` selects the material's defaults (`0` = slate, `2` = rock).
+pub fn apply_soaked(stone: &mut Stone, column: usize, amount: f32) -> Result<(), Error> {
+    if !(0.0..=1.0).contains(&amount) {
+        return Err(Error::new(
+            Failure::Refused,
+            "param.outside_range",
+            format!(
+                "soaked is {amount}, allowed is 0 to 1 (share): overall wetness on walls and tops together: 0 dry default, 0.3 damp, 0.6 rain, 1 streaming"
+            ),
+            "Give soaked a value from 0 to 1; the default is 0.",
+        ));
+    }
+    if amount == 0.0 {
+        return Ok(());
+    }
+
+    #[derive(Clone, Copy)]
+    struct Knot {
+        wet: f32,
+        wet_from: f32,
+        wet_to: f32,
+        wet_patches: f32,
+        wet_size: f32,
+        wet_roughness: f32,
+        wet_dark: f32,
+        wet_flat: f32,
+        roughness: f32,
+        chalk: f32,
+        mirror: f32,
+    }
+
+    // 5 evenly spaced knots at s = 0.00, 0.25, 0.50, 0.75, 1.00.
+    // Knot 0 equals the exact Stone defaults; s = 0.60 sits between knots 2 and 3 (calibrated
+    // from trial v4_wet_gold with higher wet_flat and calmer wet_roughness so the wall foot does
+    // not sparkle).
+    const SLATE_KNOTS: [Knot; 5] = [
+        Knot { wet: 0.90, wet_from:  0.45, wet_to:  0.90, wet_patches: 0.50, wet_size: 0.24, wet_roughness: 0.24, wet_dark: 0.45, wet_flat: 0.35, roughness: 0.66, chalk: 0.45, mirror: 0.045 },
+        Knot { wet: 0.94, wet_from: -0.22, wet_to:  0.55, wet_patches: 0.50, wet_size: 0.50, wet_roughness: 0.24, wet_dark: 0.48, wet_flat: 0.48, roughness: 0.54, chalk: 0.34, mirror: 0.048 },
+        Knot { wet: 0.98, wet_from: -0.38, wet_to:  0.28, wet_patches: 0.40, wet_size: 0.70, wet_roughness: 0.20, wet_dark: 0.54, wet_flat: 0.62, roughness: 0.43, chalk: 0.22, mirror: 0.053 },
+        Knot { wet: 1.00, wet_from: -0.55, wet_to:  0.06, wet_patches: 0.28, wet_size: 0.90, wet_roughness: 0.15, wet_dark: 0.62, wet_flat: 0.76, roughness: 0.32, chalk: 0.12, mirror: 0.060 },
+        Knot { wet: 1.00, wet_from: -0.85, wet_to: -0.15, wet_patches: 0.12, wet_size: 1.15, wet_roughness: 0.10, wet_dark: 0.70, wet_flat: 0.88, roughness: 0.20, chalk: 0.04, mirror: 0.068 },
+    ];
+    const ROCK_KNOTS: [Knot; 5] = [
+        Knot { wet: 0.50, wet_from:  0.45, wet_to:  0.90, wet_patches: 0.60, wet_size: 1.50, wet_roughness: 0.45, wet_dark: 0.45, wet_flat: 0.35, roughness: 0.85, chalk: 0.60, mirror: 0.040 },
+        Knot { wet: 0.72, wet_from: -0.18, wet_to:  0.58, wet_patches: 0.54, wet_size: 1.50, wet_roughness: 0.32, wet_dark: 0.50, wet_flat: 0.48, roughness: 0.68, chalk: 0.44, mirror: 0.045 },
+        Knot { wet: 0.88, wet_from: -0.34, wet_to:  0.30, wet_patches: 0.42, wet_size: 1.50, wet_roughness: 0.22, wet_dark: 0.56, wet_flat: 0.60, roughness: 0.52, chalk: 0.28, mirror: 0.052 },
+        Knot { wet: 0.96, wet_from: -0.52, wet_to:  0.10, wet_patches: 0.28, wet_size: 1.50, wet_roughness: 0.15, wet_dark: 0.64, wet_flat: 0.74, roughness: 0.36, chalk: 0.14, mirror: 0.060 },
+        Knot { wet: 1.00, wet_from: -0.80, wet_to: -0.15, wet_patches: 0.12, wet_size: 1.50, wet_roughness: 0.09, wet_dark: 0.72, wet_flat: 0.86, roughness: 0.22, chalk: 0.04, mirror: 0.070 },
+    ];
+
+    let knots = if column == 2 { &ROCK_KNOTS } else { &SLATE_KNOTS };
+    let scaled = (amount * 4.0).clamp(0.0, 4.0);
+    let idx = (scaled.floor() as usize).min(3);
+    let t = scaled - idx as f32;
+    let a = knots[idx];
+    let b = knots[idx + 1];
+    let lerp = |x: f32, y: f32| x + (y - x) * t;
+
+    stone.wet = lerp(a.wet, b.wet);
+    stone.wet_from = lerp(a.wet_from, b.wet_from);
+    stone.wet_to = lerp(a.wet_to, b.wet_to);
+    stone.wet_patches = lerp(a.wet_patches, b.wet_patches);
+    stone.wet_size = lerp(a.wet_size, b.wet_size);
+    stone.wet_roughness = lerp(a.wet_roughness, b.wet_roughness);
+    stone.wet_dark = lerp(a.wet_dark, b.wet_dark);
+    stone.wet_flat = lerp(a.wet_flat, b.wet_flat);
+    stone.roughness = lerp(a.roughness, b.roughness);
+    stone.chalk = lerp(a.chalk, b.chalk);
+    stone.mirror = lerp(a.mirror, b.mirror);
+    Ok(())
 }

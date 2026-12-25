@@ -88,8 +88,21 @@ pub fn short(value: &Value) -> Value {
         }
         Value::Array(list) => list.iter().map(short).collect(),
         Value::Object(map) => map.iter().map(|(k, v)| (k.clone(), short(v))).collect(),
+        Value::Number(_) => tidy(value.clone()),
         value => value.clone(),
     }
+}
+
+/// A line of an object for people: the picture has names for its four numbers, and what stands
+/// still does not say so.
+fn plainly(mut line: Value) -> Value {
+    if let Some([x0, y0, x1, y1]) = line["screen"].as_array().map(Vec::as_slice) {
+        line["screen"] = json!({"x0": x0, "y0": y0, "x1": x1, "y1": y1});
+    }
+    if let Some(line) = line.as_object_mut() {
+        line.retain(|key, value| !value.is_null() && !(key == "moves" && *value == json!([])));
+    }
+    line
 }
 
 /// Everything of the scene that says it uses this part or look.
@@ -114,7 +127,7 @@ fn lines(laid: &Laid, all: &[ObjectSummary], at: Option<rendom_core::Tick>) -> V
     let camera = tick.and_then(|tick| state_at(scene, &laid.strikes, tick).ok());
     let line = |(owner, members): &(&str, Vec<&ObjectSummary>)| {
         if *owner == members[0].name.as_str() {
-            return json!(members[0]);
+            return plainly(json!(members[0]));
         }
         let boxes: Vec<WorldBox> = members
             .iter()
@@ -140,7 +153,7 @@ fn lines(laid: &Laid, all: &[ObjectSummary], at: Option<rendom_core::Tick>) -> V
         if !written["part"].is_null() {
             line["part"] = written["part"].clone();
         }
-        line
+        plainly(line)
     };
     groups.iter().map(line).collect()
 }
@@ -160,14 +173,15 @@ pub fn show(words: &Words) -> Answer {
     let rev = read_scene_revision(&path);
     let summary = summarize(&laid.solved, &strikes, at, None)?;
     let scene = &laid.written;
-    let warnings = summary.warnings;
+    let mut warnings = summary.warnings;
+    warnings.extend(laid.check().warnings.into_iter().filter(|one| one.code == "look.not_described"));
 
     if let Some(name) = words.plain.first() {
-        return show_one(&laid, name, rev, &summary.objects, at);
+        return show_one(&laid, &path, name, rev, &summary.objects, at);
     }
 
     let objects = match words.has("--full") {
-        true => summary.objects.iter().map(|one| json!(one)).collect(),
+        true => summary.objects.iter().map(|one| plainly(json!(one))).collect(),
         false => lines(&laid, &summary.objects, at),
     };
     let groups = scene.get("groups").and_then(Value::as_array).into_iter().flatten();
@@ -188,6 +202,7 @@ pub fn show(words: &Words) -> Answer {
         "groups": groups,
         "parts": parts,
         "looks": keys(scene, "looks"),
+        "looks_not_described": laid.undescribed_looks().into_keys().collect::<Vec<_>>(),
         "shots": shots.collect::<Vec<_>>(),
         "warnings": warnings,
         "tables_old": laid.old.iter().map(|job| job.objects.clone()).collect::<Vec<_>>(),
@@ -205,6 +220,7 @@ pub fn show(words: &Words) -> Answer {
 
 fn show_one(
     laid: &Laid,
+    scene_path: &std::path::Path,
     name: &str,
     rev: u64,
     all: &[ObjectSummary],
@@ -219,11 +235,22 @@ fn show_one(
         let own = own(&|one| laid.owner(one) == name);
         let mut data = json!({"objects": lines(laid, &own, at), "written": short(written)});
         if !laid.unfolded.members(name).is_empty() {
-            data["members"] = json!(own);
+            data["members"] = own.iter().map(|one| plainly(json!(one))).collect();
         }
         if let Some(part) = written["part"].as_str() {
             data["knobs"] = short(&scene["parts"][part]["with"]);
             next.push(format!("rendom scene show {part}"));
+        }
+        let target_names = vec![name.to_owned()];
+        let tints = crate::commands::knobs::detect_table_tints(
+            &laid.solved.scene,
+            scene_path,
+            Some(&target_names),
+            None,
+        );
+        if let Some(tint) = tints.first() {
+            data["table_colour_tint"] = tint.to_json();
+            next.push(tint.clear_command.clone());
         }
         data
     } else if let Some(written) = entry(scene, "groups", name) {
@@ -236,7 +263,7 @@ fn show_one(
         let own = own(&|one| one == name || one.starts_with(&format!("{name}_")));
         let owner = laid.owner(name);
         next.push(format!("rendom scene show {owner}"));
-        json!({"objects": own, "member_of": owner})
+        json!({"objects": own.iter().map(|one| plainly(json!(one))).collect::<Vec<_>>(), "member_of": owner})
     } else if let Some(written) = entry(scene, "shots", name) {
         next = vec![format!("rendom camera solve {name}"), format!("rendom probe --shot {name}")];
         json!({"written": short(written)})
@@ -246,7 +273,27 @@ fn show_one(
     {
         let uses = used_by(scene, key, name);
         next = uses.iter().take(1).map(|user| format!("rendom scene show {user}")).collect();
-        json!({"under": list, "written": short(&scene[list][name]), "used_by": uses})
+        let mut entry = json!({"under": list, "written": short(&scene[list][name]), "used_by": uses});
+        if list == "looks"
+            && let Some((kind, values)) = crate::commands::knobs::effective_look_values(scene, name)
+        {
+            entry["kind"] = json!(kind);
+            entry["values"] = values;
+            let tints = crate::commands::knobs::detect_table_tints(
+                &laid.solved.scene,
+                scene_path,
+                None,
+                Some(name),
+            );
+            if !tints.is_empty() {
+                entry["table_colour_tints"] =
+                    Value::Array(tints.iter().map(|t| t.to_json()).collect());
+                for t in &tints {
+                    next.push(t.clear_command.clone());
+                }
+            }
+        }
+        entry
     } else {
         let mut known: Vec<&str> = laid.unfolded.made.keys().map(String::as_str).collect();
         ["objects", "groups", "shots"].iter().for_each(|list| known.extend(names(scene, list)));
