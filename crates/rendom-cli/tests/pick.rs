@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::process::Command;
 
-const TOWER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../films/tower/tower.scene.json");
+const TOWER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/tower/tower.scene.json");
 
 fn rendom(words: &[&str]) -> (i32, Value) {
     let out = Command::new(env!("CARGO_BIN_EXE_rendom")).args(words).output().unwrap();

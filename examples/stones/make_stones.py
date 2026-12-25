@@ -1,8 +1,8 @@
 """A piece of a round wall with a pointed window, corbels above it and rows of slates: every stone of the mason close up.
 
-    py films/stones/make_stones.py            writes side, behind, far and nearer.scene.json and time.json beside this file
-    py films/stones/make_stones.py --boxes    and two of them with boxes in the same places
-    rendom table make --scene films/stones/side.scene.json      makes the stones of the window (once for each scene)
+    py examples/stones/make_stones.py            writes side, behind, far and nearer.scene.json and time.json beside this file
+    py examples/stones/make_stones.py --boxes    and two of them with boxes in the same places
+    rendom table make --scene examples/stones/side.scene.json      makes the stones of the window (once for each scene)
 
 All sizes in metres. The middle of the wall is at zero, the window looks to -Y.
 """

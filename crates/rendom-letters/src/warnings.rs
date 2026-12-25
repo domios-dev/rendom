@@ -332,7 +332,7 @@ fn format_edges(edges: &[FrameEdge]) -> String {
 
 /// Thresholds for judging whether words are too weak against their local ground.
 ///
-/// Calibrated on the 8-mix picture calibration sheet (`films/letters/`):
+/// Calibrated on the 8-mix picture calibration sheet:
 /// - Large display lettering over a clean or mildly textured ground stays comfortably legible
 ///   down to a WCAG luminance contrast ratio of `3.0:1` AND perceptual lightness separation
 ///   `|ΔL*| >= 24.0` (CIE L* on `0..=100`).
