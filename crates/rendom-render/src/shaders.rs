@@ -19,7 +19,8 @@ pub struct Shaders {
     compiler: Compiler,
     folder: PathBuf,
     files: BTreeMap<String, Digest>,
-    costs: Vec<Cost>,
+    made: Vec<(String, Duration, bool, Kernel)>,
+    start: Instant,
 }
 
 /// What a shader has cost at the start of a film.
@@ -54,7 +55,8 @@ impl Shaders {
                 .include_dir(&folder),
             folder,
             files: BTreeMap::new(),
-            costs: Vec::new(),
+            made: Vec::new(),
+            start: Instant::now(),
         }
     }
 
@@ -135,21 +137,40 @@ impl Shaders {
             })?;
             self.files.insert(self.short(path), Digest::of(&bytes));
         }
-        let start = Instant::now();
-        let kernel = self.gpu.kernel(&shader).map_err(of_card)?;
-        self.costs.push(Cost {
-            name: shader.name,
-            compile: shader.time,
-            compiled: shader.from_cache,
-            pipeline: start.elapsed(),
-            kept: kernel.from_cache(),
-        });
+        let kernel = self.gpu.kernel_ahead(&shader).map_err(of_card)?;
+        self.made.push((shader.name, shader.time, shader.from_cache, kernel.clone()));
         Ok(kernel)
     }
 
+    /// Compiles these beside each other into the cache on disk, where [`Shaders::kernel`] finds them. It also tells what
+    /// is wrong with one.
+    pub fn ahead(&self, sources: &[&ShaderSource]) {
+        std::thread::scope(|scope| {
+            for source in sources {
+                scope.spawn(|| self.compiler.compile(source).ok());
+            }
+        });
+    }
+
+    /// Waits until the driver has made them all. How long that took since the beginning.
+    pub fn wait(&self) -> Result<Duration, Error> {
+        for (.., kernel) in &self.made {
+            kernel.wait().map_err(of_card)?;
+        }
+        Ok(self.start.elapsed())
+    }
+
     /// What each shader so far has cost, in the order in which they were asked for.
-    pub fn costs(&self) -> &[Cost] {
-        &self.costs
+    /// Waits for the driver.
+    pub fn costs(&self) -> Vec<Cost> {
+        let cost = |(name, compile, compiled, kernel): &(String, Duration, bool, Kernel)| Cost {
+            name: name.clone(),
+            compile: *compile,
+            compiled: *compiled,
+            pipeline: kernel.time(),
+            kept: kernel.from_cache(),
+        };
+        self.made.iter().map(cost).collect()
     }
 
     /// Path and content of every file that was compiled, sorted, for
