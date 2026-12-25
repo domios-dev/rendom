@@ -7,7 +7,7 @@ use crate::measure::number;
 use crate::{refused, unknown};
 use rendom_core::random::{of_element, unit};
 use rendom_core::time::TICKS_PER_SECOND;
-use rendom_core::{Column, Digest, Error, Knob, Setting, Table};
+use rendom_core::{Column, Digest, Error, Knob, Setting, Shape, Table};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -20,27 +20,39 @@ pub struct Builtin {
     pub about: &'static str,
     knobs: fn() -> Vec<Knob>,
     make: fn(&Given) -> Vec<Piece>,
+    /// The shapes its pieces name; `None`: all are boxes.
+    shapes: Option<fn(&Given) -> Vec<Shape>>,
 }
 
 /// All of them.
-pub const BUILTINS: [Builtin; 3] = [
+pub const BUILTINS: [Builtin; 4] = [
     Builtin {
         name: "wall",
         about: "Stones in rows that fill the size: one straight wall, or with `thick` a square tower of four walls",
         knobs: || wall_knobs(0.0),
         make: wall,
+        shapes: None,
     },
     Builtin {
         name: "round_wall",
         about: "Stones in rows round a circle as wide as the size: a round tower, a well",
         knobs: || wall_knobs(0.5),
         make: round_wall,
+        shapes: None,
+    },
+    Builtin {
+        name: "window_frame",
+        about: "The stones round a window with a pointed arch: upright sides, arch stones, a sill; it can fall apart",
+        knobs: frame_knobs,
+        make: |given| frame(given).0,
+        shapes: Some(|given| frame(given).1),
     },
     Builtin {
         name: "scatter",
         about: "Small things spread by chance in the size: snow, ash, leaves",
         knobs: scatter_knobs,
         make: scatter,
+        shapes: None,
     },
 ];
 
@@ -66,6 +78,20 @@ fn wall_knobs(thick: f32) -> Vec<Knob> {
         Knob::number("uneven", "", [0.0, 1.0], 0.3, "how much the stones differ in length"),
         Knob::number("over", "s", [0.0, 600.0], 2.0, "when they fly in: how long before the last stone the first one lands"),
         Knob::number("far", "m", [0.0, 1000.0], 30.0, "when they fly in: from how far away they come"),
+        Knob::number("joint", "m", [0.0, 0.2], 0.008, "how wide the gap between two stones is").fine(),
+        seed(),
+    ]
+}
+
+fn frame_knobs() -> Vec<Knob> {
+    vec![
+        Knob::number("jamb", "m", [0.03, 5.0], 0.25, "how wide the stones round the opening are"),
+        Knob::number("course", "m", [0.03, 10.0], 0.4, "how high the stones of the sides are, and how long those of the arch"),
+        Knob::number("point", "", [0.55, 3.0], 1.0, "how steep the arch is: 0.55 nearly round, 1 as in most churches, 2 a lancet"),
+        Knob::number("splay", "share", [0.0, 0.9], 0.35, "how much the stones open outward, towards the front"),
+        Knob::number("sill", "m", [0.0, 5.0], 0.18, "how high the stone under the opening is; 0 has none"),
+        Knob::number("over", "s", [0.0, 600.0], 1.0, "when they fly in: how long before the last stone the first one lands"),
+        Knob::number("far", "m", [0.0, 1000.0], 15.0, "when they fly in: from how far away they come"),
         Knob::number("joint", "m", [0.0, 0.2], 0.008, "how wide the gap between two stones is").fine(),
         seed(),
     ]
@@ -148,6 +174,9 @@ pub(crate) fn make(maker: &str, parameters: &BTreeMap<String, Value>) -> Option<
         let size = with.remove("size").unwrap_or_default();
         let size = std::array::from_fn(|axis| size[axis].as_f64().unwrap_or(0.0));
         let given = Given { size, settings: builtin.settings(&with)? };
+        if name == "window_frame" {
+            given.fits_frame()?;
+        }
         let rough = given.count_at_most(name);
         if rough > MOST as f64 {
             return Err(refused(
@@ -163,6 +192,37 @@ pub(crate) fn make(maker: &str, parameters: &BTreeMap<String, Value>) -> Option<
 
 pub(crate) fn is_builtin(maker: &str) -> bool {
     maker.starts_with(MARK)
+}
+
+/// The shapes of the stones of a built-in table, if it has any. The same knobs and size as for its table.
+pub(crate) fn shapes_of(made_by: &Value, size: [f64; 3]) -> Result<Option<Vec<Shape>>, Error> {
+    let Some(name) = made_by.get("builtin").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    // a wrong name is told by whoever makes the table
+    let Some(shapes) = BUILTINS.iter().find(|one| one.name == name).and_then(|one| one.shapes) else {
+        return Ok(None);
+    };
+    let with = made_by.get("with").and_then(Value::as_object).cloned().unwrap_or_default();
+    let given = Given { size, settings: Builtin::named(name)?.settings(&with)? };
+    given.fits_frame()?;
+    Ok(Some(shapes(&given)))
+}
+
+/// A window with a pointed arch as single stones: the table of its pieces and the shapes they name. The front looks to
+/// -Y, zero is the middle of all. `with`: knobs that differ from the default, see [`BUILTINS`].
+pub fn pointed_frame(
+    width: f64,
+    height: f64,
+    depth: f64,
+    with: &[(&str, f64)],
+) -> Result<(Table, Vec<Shape>), Error> {
+    let with = with.iter().map(|(name, value)| ((*name).to_owned(), number(*value))).collect();
+    let builtin = Builtin::named("window_frame")?;
+    let given = Given { size: [width, depth, height], settings: builtin.settings(&with)? };
+    given.fits_frame()?;
+    let (pieces, shapes) = frame(&given);
+    Ok((table_of(pieces, false), shapes))
 }
 
 struct Given {
@@ -185,8 +245,36 @@ impl Given {
         2.0 * self.chance(id, which) - 1.0
     }
 
+    /// Where the arch begins above the foot of the whole, and its inner radius.
+    fn arch(&self) -> (f64, f64) {
+        let [w, _, h] = self.size;
+        let (jamb, half) = (self.get("jamb"), 0.5 * w - self.get("jamb"));
+        let radius = 2.0 * half * self.get("point");
+        let top = ((radius + jamb).powi(2) - (radius - half).powi(2)).max(0.0).sqrt();
+        (h - top, radius)
+    }
+
+    /// Is there room for a window in this size?
+    fn fits_frame(&self) -> Result<(), Error> {
+        let [w, d, h] = self.size;
+        let jamb = self.get("jamb");
+        if w <= 2.2 * jamb || d <= 0.0 {
+            let next = format!("make it wider, or set jamb below {:.2}", w / 2.2);
+            return Err(refused("table.window", format!("a frame {w} m wide has no opening between stones of {jamb} m"), next));
+        }
+        let (spring, _) = self.arch();
+        if spring < self.get("sill") + 0.02 {
+            let next = "make the size higher, or point or sill smaller";
+            return Err(refused("table.window", format!("the arch alone is {:.2} m high, the whole frame {h} m", h - spring), next));
+        }
+        Ok(())
+    }
+
     fn count_at_most(&self, name: &str) -> f64 {
         let [w, d, h] = self.size;
+        if name == "window_frame" {
+            return 4.0 * h / self.get("course") + 8.0;
+        }
         if name == "scatter" {
             return self.get("count") * (1.0 + self.get("speed") * self.get("over") / h);
         }
@@ -200,6 +288,10 @@ struct Piece {
     size: [f64; 3],
     /// Turn round the vertical axis.
     yaw: f64,
+    /// Turn round its own Y before that: a stone of an arch leans.
+    lean: f64,
+    /// 0: a box; else the number of its shape.
+    shape: u32,
     /// Seconds from the strike to its arrival, never above 0; only stones have one.
     arrive: f64,
     start: [f64; 3],
@@ -210,7 +302,7 @@ struct Piece {
 
 impl Piece {
     fn at(place: [f64; 3], size: [f64; 3], yaw: f64) -> Self {
-        Self { place, size, yaw, arrive: 0.0, start: place, spin: [0.0; 3], lift: 0.0, speed: [0.0; 3] }
+        Self { place, size, yaw, lean: 0.0, shape: 0, arrive: 0.0, start: place, spin: [0.0; 3], lift: 0.0, speed: [0.0; 3] }
     }
 }
 
@@ -355,6 +447,83 @@ fn flown(given: &Given, stones: Vec<Piece>) -> Vec<Piece> {
     stones
 }
 
+/// The stones of a pointed window and their shapes. The two halves are mirror images; each has the middle of its arch
+/// on the other side of the opening, which makes the point.
+fn frame(given: &Given) -> (Vec<Piece>, Vec<Shape>) {
+    let [w, d, h] = given.size;
+    let (jamb, gap, sill) = (given.get("jamb"), given.get("joint"), given.get("sill"));
+    let (spring, radius) = given.arch();
+    let (half, foot) = (0.5 * w - jamb, -0.5 * h);
+    let splay = given.get("splay") * jamb;
+    let mut shapes: Vec<Shape> = Vec::new();
+    let mut stones = Vec::new();
+    // Takes planes in the picture, x and z, turned by `lean` round Y, and closes them in front and behind.
+    let mut stone = |name: &str, planes: Vec<[f64; 4]>, at: [f64; 2], lean: f64| {
+        let (s, c) = lean.sin_cos();
+        let own = |[x, y, z, e]: [f64; 4]| [c * x - s * z, y, s * x + c * z, e - x * at[0] - z * at[1]];
+        let mut faces: Vec<[f64; 4]> = planes.into_iter().map(own).collect();
+        faces.extend([[0.0, -1.0, 0.0, 0.5 * d], [0.0, 1.0, 0.0, 0.5 * d]]);
+        let faces: Vec<[f32; 4]> = faces.into_iter().map(|f| f.map(|x| x as f32)).collect();
+        let shape = Shape { name: format!("{name}_{}", shapes.len() + 1), ..Shape::from_faces(faces) };
+        let ([mx, my, mz], size) = (shape.middle().map(f64::from), shape.size().map(f64::from));
+        if size.contains(&0.0) {
+            return; // thinner than nothing: only by a joint wider than the stone
+        }
+        shapes.push(shape);
+        let place = [at[0] + c * mx + s * mz, my, at[1] - s * mx + c * mz];
+        let mut piece = Piece::at(place, size, 0.0);
+        (piece.lean, piece.shape) = (lean, shapes.len() as u32);
+        stones.push(piece);
+    };
+    // the side towards the opening: it stands back by `splay` in front, by nothing behind
+    let open = |nx: f64, nz: f64, e: f64| [nx, -splay / d, nz, e - 0.5 * splay];
+    if sill > 0.0 {
+        let top = foot + sill - 0.5 * gap;
+        stone("sill", vec![[-1.0, 0.0, 0.0, 0.5 * w], [1.0, 0.0, 0.0, 0.5 * w], [0.0, 0.0, -1.0, -foot],
+            open(0.0, 1.0, top)], [0.0, foot + 0.5 * sill], 0.0);
+    }
+    let rows = ((spring - sill) / given.get("course")).round().max(1.0);
+    let high = (spring - sill) / rows;
+    let arc = (((radius - half) / (radius + jamb)).clamp(-1.0, 1.0)).acos();
+    let count = (arc * (radius + 0.5 * jamb) / given.get("course")).round().max(2.0);
+    let step = arc / count;
+    for side in [-1.0, 1.0] {
+        for row in 0..rows as usize {
+            let low = foot + sill + row as f64 * high;
+            let planes = vec![[side, 0.0, 0.0, 0.5 * w], open(-side, 0.0, -half),
+                [0.0, 0.0, -1.0, -low - 0.5 * gap], [0.0, 0.0, 1.0, low + high - 0.5 * gap]];
+            stone("jamb", planes, [side * (half + 0.5 * jamb), low + 0.5 * high], 0.0);
+        }
+        // the middle of this side of the arch
+        let (cx, cz) = (side * (half - radius), foot + spring);
+        let way = |angle: f64| [side * angle.cos(), angle.sin()];
+        let through = |[x, z]: [f64; 2], back: f64| [x, 0.0, z, x * cx + z * cz + back];
+        for i in 0..count as usize {
+            let (from, to) = (i as f64 * step, (i + 1) as f64 * step);
+            let middle = 0.5 * (from + to);
+            // along the arch, across the joints
+            let joint = |angle: f64, up: f64| [-side * angle.sin() * up, angle.cos() * up];
+            let mut planes = vec![through(joint(from, -1.0), -0.5 * gap), through(joint(to, 1.0), -0.5 * gap)];
+            // the back of the stone in two faces, so that the arch looks round
+            for part in [0.25, 0.75] {
+                let angle = from + part * step;
+                planes.push(through(way(angle), (radius + jamb) * (0.25 * step).cos()));
+            }
+            // the last stone ends where the two halves meet
+            planes.push([-side, 0.0, 0.0, -0.5 * gap]);
+            let tip = ((radius - half) / radius).clamp(-1.0, 1.0).acos();
+            let inner = 0.5 * (from + to.min(tip.max(from)));
+            let [x, z] = way(inner);
+            let chord = radius * (0.5 * (to.min(tip.max(from)) - from)).cos();
+            planes.push(open(-x, -z, -(x * cx + z * cz) - chord));
+            let [x, z] = way(middle);
+            let at = [cx + x * (radius + 0.5 * jamb), cz + z * (radius + 0.5 * jamb)];
+            stone("arch", planes, at, side * (0.5 * PI - middle));
+        }
+    }
+    (flown(given, stones), shapes)
+}
+
 fn scatter(given: &Given) -> Vec<Piece> {
     let [w, d, h] = given.size;
     let speed = given.get("speed");
@@ -379,7 +548,10 @@ fn table_of(pieces: Vec<Piece>, falls: bool) -> Table {
     let three = |of: fn(&Piece) -> [f64; 3]| Column::Vec3(pieces.iter().map(|one| of(one).map(|x| x as f32)).collect());
     let ticks = |seconds: f64| (seconds * TICKS_PER_SECOND as f64).round() as i32;
     let times = || Column::I32(pieces.iter().map(|one| ticks(one.arrive)).collect());
-    let turn = |one: &Piece| [0.0, 0.0, (0.5 * one.yaw).sin() as f32, (0.5 * one.yaw).cos() as f32];
+    let turn = |one: &Piece| {
+        let ((s, c), (ls, lc)) = ((0.5 * one.yaw).sin_cos(), (0.5 * one.lean).sin_cos());
+        if one.lean == 0.0 { [0.0, 0.0, s as f32, c as f32] } else { [-s * ls, c * ls, s * lc, c * lc].map(|x| x as f32) }
+    };
     let table = Table::default()
         .with("id", Column::U32((1..=pieces.len() as u32).collect()))
         .with("rest_place", three(|one| one.place))
@@ -392,6 +564,10 @@ fn table_of(pieces: Vec<Piece>, falls: bool) -> Table {
             .with("fall_speed", three(|one| one.speed))
             .with("tumble", three(|one| one.spin));
     }
+    let table = match pieces.iter().any(|one| one.shape > 0) {
+        true => table.with("shape", Column::U32(pieces.iter().map(|one| one.shape).collect())),
+        false => table,
+    };
     table
         .with("arrive", times())
         .with("start_place", three(|one| one.start))
@@ -450,6 +626,59 @@ mod tests {
         }
         let arrive = table.i32s("arrive").unwrap();
         assert!(arrive.is_sorted() && arrive[0] == -96000 && *arrive.last().unwrap() == 0);
+    }
+
+    /// The stones fill the frame, stay in the size, leave the opening free and do not cut each other.
+    #[test]
+    fn a_window_frame_is_closed_and_open_in_the_middle() {
+        for (size, with) in [
+            ([1.4, 0.5, 2.6], vec![]),
+            ([1.1, 0.4, 2.8], vec![("point", 2.0), ("jamb", 0.15), ("sill", 0.0), ("splay", 0.0)]),
+            ([2.4, 0.6, 2.4], vec![("point", 0.55), ("jamb", 0.3), ("course", 0.3), ("joint", 0.0)]),
+        ] {
+            let [w, d, h] = size;
+            let (table, shapes) = pointed_frame(w, h, d, &with).unwrap();
+            assert!(table.check_pieces().is_empty());
+            let pieces = table.pieces(rendom_core::ObjectId(1)).unwrap();
+            let of = table.u32s("shape").unwrap();
+            let bodies: Vec<_> = shapes.iter().map(|s| s.body().unwrap()).collect();
+            // which stones hold a place of the frame
+            let holds = |p: [f32; 3]| {
+                let inside = |i: &usize| {
+                    let (rest, shape) = (&pieces[*i], &shapes[of[*i] as usize - 1]);
+                    let own = rendom_core::math::rotate_back(rest.rest_turn, rendom_core::math::sub(p, rest.rest_place));
+                    let own = rendom_core::math::add(own, shape.middle());
+                    bodies[of[*i] as usize - 1].faces.iter().all(|f| f[0] * own[0] + f[1] * own[1] + f[2] * own[2] < f[3] - 1e-4)
+                };
+                (0..pieces.len()).filter(inside).count()
+            };
+            let (mut stone, mut all) = (0, 0);
+            let jamb = with.iter().find(|(k, _)| *k == "jamb").map_or(0.25, |(_, v)| *v);
+            for i in 0..4000u32 {
+                let p = [0, 1, 2].map(|axis| (f64::from(unit(of_element(i, axis))) - 0.5) * size[axis as usize]);
+                let count = holds(p.map(|x| x as f32));
+                assert!(count < 2, "{p:?} lies in {count} stones");
+                let beside = p[0].abs() > 0.5 * w - jamb && p[2] < 0.0;
+                if beside && p[1] > 0.45 * d {
+                    all += 1;
+                    stone += count;
+                }
+                let opening = p[0].abs() < 0.5 * w - jamb - 0.01 && p[2] > -0.5 * h + 0.2 && p[2] < 0.0;
+                assert!(!opening || count == 0, "{p:?} stands in the window");
+            }
+            assert!(f64::from(stone as u32) > 0.9 * f64::from(all), "{stone} of {all}");
+            for (rest, n) in pieces.iter().zip(of) {
+                let shape = &shapes[*n as usize - 1];
+                for corner in &bodies[*n as usize - 1].corners {
+                    let own = rendom_core::math::sub(*corner, shape.middle());
+                    let p = rendom_core::math::add(rest.rest_place, rendom_core::math::rotate(rest.rest_turn, own));
+                    let out = (0..3).map(|i| f64::from(p[i].abs()) - 0.5 * size[i]).fold(f64::MIN, f64::max);
+                    assert!(out < 0.03 * w, "{p:?} stands {out} out of {size:?}");
+                }
+            }
+        }
+        assert_eq!(pointed_frame(0.5, 2.0, 0.3, &[]).unwrap_err().code, "table.window");
+        assert_eq!(pointed_frame(2.0, 1.0, 0.3, &[]).unwrap_err().code, "table.window");
     }
 
     #[test]

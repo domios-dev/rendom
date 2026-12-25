@@ -43,6 +43,7 @@ The answer says what was solved: `"solved": {"objects": 7, "parts": 3, "repeats"
 - `rendom table make keep --builtin wall class=tower size=[6,6,12] on=ground behind=main gap=4 look=stone with.thick=1 with.teeth=1 --land 1.5 --scene scene.json --by anna`: a tower of stones that fly in and stand at 1.5 s. Also `round_wall`.
 - `rendom table make snow --builtin scatter size=[9,4,14] on=ground front_of=main look=stone with.count=200 --fall 1 --scene scene.json --by anna`
 - Again with other knobs (`rendom guide list tables wall`) it makes the stones anew.
+- `--builtin window_frame` makes a pointed window of single stones. `"shapes": [{"stone": "corbel"}]` in a `build` gives stones for its column `shape`: `rendom guide list stones`.
 
 ## Tables that a script makes
 

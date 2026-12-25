@@ -544,6 +544,7 @@ dependencies = [
  "rendom-image",
  "rendom-motion",
  "rendom-output",
+ "rendom-parts",
  "rendom-scene",
  "rendom-shader",
  "rendom-shading",

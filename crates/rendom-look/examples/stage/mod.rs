@@ -243,6 +243,7 @@ impl<'a> Player<'a> {
                     stone: o.stone,
                     seen: Default::default(),
                     casts: true,
+                    shapes: Default::default(),
                 })
                 .collect(),
             planes,

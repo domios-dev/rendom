@@ -108,10 +108,14 @@ impl Solid {
         let [low, high] = body.bounds.map(wide);
         let faces = body.faces.iter().map(|f| {
             let n = wide([f[0], f[1], f[2]]);
-            let slope: V = std::array::from_fn(|i| n[i] * (high[i] - low[i]) / f64::from(now.size[i]));
+            let slope: V =
+                std::array::from_fn(|i| n[i] * (high[i] - low[i]) / f64::from(now.size[i]));
             let long = length(slope);
             let to_middle = dot(n, scale(add(low, high), 0.5));
-            (scale(slope, 1.0 / long), (f64::from(f[3]) - to_middle) / long)
+            (
+                scale(slope, 1.0 / long),
+                (f64::from(f[3]) - to_middle) / long,
+            )
         });
         Self {
             faces: faces.collect(),
@@ -125,13 +129,22 @@ impl Solid {
 
     /// How far a place in the world stands out of the farthest face; below 0 it is inside.
     pub fn stands_out(&self, place: V) -> f64 {
-        let own = sub(rotate_back(self.now.turn, sub(place, wide(self.now.place))), self.middle);
-        self.faces.iter().map(|(n, d)| dot(*n, own) - d).fold(f64::NEG_INFINITY, f64::max)
+        let own = sub(
+            rotate_back(self.now.turn, sub(place, wide(self.now.place))),
+            self.middle,
+        );
+        self.faces
+            .iter()
+            .map(|(n, d)| dot(*n, own) - d)
+            .fold(f64::NEG_INFINITY, f64::max)
     }
 
     /// Both borders on a line: way, and whether it is the way out.
     pub fn borders(&self, from: V, way: V) -> Vec<(f64, bool)> {
-        let own = sub(rotate_back(self.now.turn, sub(from, wide(self.now.place))), self.middle);
+        let own = sub(
+            rotate_back(self.now.turn, sub(from, wide(self.now.place))),
+            self.middle,
+        );
         let way = rotate_back(self.now.turn, way);
         let at = |t: f64| self.holds(add(own, scale(way, t)));
         let mut all: Vec<(f64, bool)> = Vec::new();

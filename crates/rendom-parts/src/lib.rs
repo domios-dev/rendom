@@ -45,7 +45,8 @@
 //! a `seed` of its own, if none is given.
 //!
 //! Walls and falling snow need no script: `{"made_by": {"builtin": "wall", "with": {"course": 0.4}}}`, see
-//! [`BUILTINS`].
+//! [`BUILTINS`]. One of them, `window_frame`, brings the shapes of its stones along. Single stones have names too, for
+//! the list `shapes` of an object: [`STONES`].
 //!
 //! [`unfold`] does this, [`split`] writes the result into the scene for good, [`changes`] tells
 //! which uses a change has reached, and [`guard`] refuses to change one member alone.
@@ -56,12 +57,14 @@ mod measure;
 mod part;
 mod place;
 mod split;
+mod stones;
 mod tables;
 mod unfold;
 
-pub use builtin::{BUILTINS, Builtin};
+pub use builtin::{BUILTINS, Builtin, pointed_frame};
 pub use changes::{Changes, OwnChange, PartChange, changes, guard};
 pub use part::{Part, read_parts};
+pub use stones::{EDGES, Mason, STONES, unfold_stones};
 pub use split::{Split, repeats_a_part, split, split_copies, split_in};
 pub use tables::{Cleaned, Job, Made, OldTable, Plan, clean, plan};
 pub use unfold::{Counts, Origin, Unfolded, is_written, unfold, unfold_value};

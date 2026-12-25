@@ -41,7 +41,7 @@ const MAKE_ARGS: &[Arg] = &[
         name: "--builtin",
         value: "KIND",
         required: false,
-        unit: "wall, round_wall or scatter",
+        unit: "wall, round_wall, window_frame or scatter",
         default: "what the object says",
         about: "Gives the one object named a table that the engine makes, without a script. If there is no such object it is added, with the keys that follow as in scene add; with.KNOB=VALUE turns a knob. Knobs: rendom guide list tables wall.",
     },
@@ -2561,7 +2561,7 @@ fn motion_of(kind: &str, words: &Words) -> Result<Option<Value>, Error> {
             {"name": "drop", "operator": "fall", "set": {"at": at, "gravity": 0.1, "drag": 0}},
             {"name": "drift", "operator": "noise", "inputs": ["drop"], "set": {"amount": 0.4, "swirl": 3, "period": 4}}
         ]))),
-        ("wall" | "round_wall", Some(land), None) => Ok(Some(json!([
+        ("wall" | "round_wall" | "window_frame", Some(land), None) => Ok(Some(json!([
             {"name": "fly", "operator": "arrival", "set": {"land": land, "flight": 0.8}}
         ]))),
         _ => Err(usage_error("--land is for walls, --fall for scatter", MAKE_USAGE)),

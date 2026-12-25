@@ -47,13 +47,17 @@ Stone carvedStone(Stone s, float share)
 float3 stonePoint(Block b, float3 p) { return rotateBack(b.anchor_turn, p + b.to_anchor) + b.pattern_offset; }
 
 // `s` comes from carvedStone.
+#if SHAPES
+float carvedDistance(Block b, Stone s, float3 p, float pixel, float at)
+#else
 float carvedDistance(Block b, Stone s, float3 p, float pixel)
+#endif
 {
 #if SHAPES
     if (b.shaped)
     {
         float3 point = stonePoint(b, p);
-        float d = bodyDistance(p, point, s), reach = stone_reach(s), split;
+        float d = bodyDistanceOnRay(at, p, point, s), reach = stone_reach(s), split;
         return d > reach ? d : d + reach - stone_relief(point, pixel, b.seed, s, CARVE_SETS, split).height;
     }
 #endif
@@ -103,7 +107,11 @@ Carved carve(Block b, Stone s, float share, float pixel, float3 from, float3 way
     {
         bool halving = halves > 0;
         float at = halving ? 0.5 * (before + t) : t;
+#if SHAPES
+        float there = side * carvedDistance(b, s, from + way * at, pixel, at);
+#else
         float there = side * carvedDistance(b, s, from + way * at, pixel);
+#endif
         if (halving)
         {
             if (there < 0.0) { t = at; d = there; } else { before = at; last = there; }

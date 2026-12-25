@@ -31,7 +31,7 @@ struct ShapeCut {
     faces: u32,
     at: Vec3,
     along: Vec3,
-    unused: u32,
+    mask: u32,
 }
 
 pub(crate) struct Bodies {
@@ -63,12 +63,18 @@ fn unit(body: &Body) -> (Vec<[f32; 4]>, Vec<ShapeCut>, f32) {
         faces: c.faces[0] | c.faces[1] << 8 | if c.count == 3 { c.faces[2] } else { 255 } << 16,
         at: std::array::from_fn(|i| (c.at[i] - middle[i]) / half[i]),
         along: std::array::from_fn(|i| c.along[i] / half[i]),
-        unused: 0,
+        mask: c.faces[..c.count as usize]
+            .iter()
+            .fold(0, |mask, face| mask | 1 << face),
     });
     // a ball around the mean of the corners: not the largest one, but surely inside
     let count = body.corners.len() as f32;
     let heart: Vec3 = std::array::from_fn(|i| {
-        body.corners.iter().map(|c| (c[i] - middle[i]) / half[i]).sum::<f32>() / count
+        body.corners
+            .iter()
+            .map(|c| (c[i] - middle[i]) / half[i])
+            .sum::<f32>()
+            / count
     });
     let depth = |f: &[f32; 4]| f[3] - (0..3).map(|i| f[i] * heart[i]).sum::<f32>();
     let inner = faces.iter().map(depth).fold(f32::INFINITY, f32::min);
@@ -140,7 +146,11 @@ impl Bodies {
                 numbers.push(number);
             }
             for (row, rest) in pieces.rest.iter().enumerate() {
-                let n = pieces.shapes.of.get(row).map_or(0, |n| numbers[*n as usize]);
+                let n = pieces
+                    .shapes
+                    .of
+                    .get(row)
+                    .map_or(0, |n| numbers[*n as usize]);
                 of.push(n);
                 if n > 0 {
                     let long = rest.full_size.iter().map(|x| x * x).sum::<f32>().sqrt();

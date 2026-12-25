@@ -129,7 +129,11 @@ impl Shape {
         if corners.iter().flatten().any(|x| !x.is_finite()) {
             return not_a_number();
         }
-        if let Some(n) = triangles.iter().flatten().find(|n| **n as usize >= corners.len()) {
+        if let Some(n) = triangles
+            .iter()
+            .flatten()
+            .find(|n| **n as usize >= corners.len())
+        {
             return refused(
                 "shape.no_corner",
                 format!("a triangle names corner {n}, there are {}", corners.len()),
@@ -182,14 +186,19 @@ impl Shape {
         if triangles.is_empty() || open > 0 || twice {
             return refused(
                 "shape.open",
-                format!("the skin of triangles is not closed: {open} edges belong to one triangle only, or two beside each other turn different ways"),
+                format!(
+                    "the skin of triangles is not closed: {open} edges belong to one triangle only, or two beside each other turn different ways"
+                ),
                 "close the holes, and write the corners of each triangle counterclockwise seen from outside",
             );
         }
-        let volume: f64 = triangles.iter().map(|t| {
-            let [a, b, c] = t.map(at).map(|p| sub(p, used[0]));
-            dot(a, cross(b, c)) / 6.0
-        }).sum();
+        let volume: f64 = triangles
+            .iter()
+            .map(|t| {
+                let [a, b, c] = t.map(at).map(|p| sub(p, used[0]));
+                dot(a, cross(b, c)) / 6.0
+            })
+            .sum();
         if volume.abs() <= LEAST_VOLUME * size.powi(3) {
             return no_volume();
         }
@@ -216,7 +225,10 @@ impl Shape {
             }
         }
         let shape = Self::from_faces(
-            faces.iter().map(|f| f.map(|x| x as f32)).collect::<Vec<_>>(),
+            faces
+                .iter()
+                .map(|f| f.map(|x| x as f32))
+                .collect::<Vec<_>>(),
         );
         shape.body()?;
         Ok(shape)
@@ -243,7 +255,11 @@ impl Shape {
         if self.faces.iter().flatten().any(|x| !x.is_finite()) {
             return not_a_number();
         }
-        if let Some(x) = own.into_iter().flatten().find(|x| !(0.0..=10.0).contains(x)) {
+        if let Some(x) = own
+            .into_iter()
+            .flatten()
+            .find(|x| !(0.0..=10.0).contains(x))
+        {
             return refused(
                 "shape.edge",
                 format!("a bevel or chip of {x}"),
@@ -278,7 +294,10 @@ impl Shape {
                 if free(way) || free(way.map(|x| -x)) {
                     return refused(
                         "shape.open",
-                        format!("the body has no end towards {:?} or against it", narrow(way)),
+                        format!(
+                            "the body has no end towards {:?} or against it",
+                            narrow(way)
+                        ),
                         CLOSE_IT,
                     );
                 }
@@ -304,9 +323,8 @@ impl Shape {
                         continue;
                     }
                     let (ca, ab) = (cross(c.0, a.0), cross(a.0, b.0));
-                    let p: V = std::array::from_fn(|x| {
-                        (a.1 * bc[x] + b.1 * ca[x] + c.1 * ab[x]) / det
-                    });
+                    let p: V =
+                        std::array::from_fn(|x| (a.1 * bc[x] + b.1 * ca[x] + c.1 * ab[x]) / det);
                     let far = p.iter().fold(1e-9, |m: f64, x| m.max(x.abs()));
                     if faces.iter().all(|(n, d)| dot(*n, p) - d <= 1e-6 * far) {
                         found.push(p);
@@ -444,7 +462,11 @@ mod tests {
     fn a_cube_has_twelve_edges_and_eight_corners() {
         let mut faces = cube();
         // a face that only touches, one that says the same again, one far away, and one of another length
-        faces.extend([[1.0, 1.0, 0.0, 1.0], [1.0, 0.0, 0.0, 0.5], [0.0, 0.0, 1.0, 9.0]]);
+        faces.extend([
+            [1.0, 1.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0, 0.5],
+            [0.0, 0.0, 1.0, 9.0],
+        ]);
         faces[2] = faces[2].map(|x| 4.0 * x);
         let body = Shape::from_faces(faces).body().unwrap();
         assert_eq!((body.faces.len(), body.corners.len()), (6, 8));
@@ -461,11 +483,18 @@ mod tests {
         assert_eq!(code(Shape::from_faces(open).body()), "shape.open");
         assert_eq!(code(Shape::default().body()), "shape.open");
         let sides = vec![[1.0, 0.0, 0.0, 1.0], [-1.0, 0.0, 0.0, 1.0]];
-        assert_eq!(code(Shape::from_faces([&sides[..], &sides[..]].concat()).body()), "shape.open");
+        assert_eq!(
+            code(Shape::from_faces([&sides[..], &sides[..]].concat()).body()),
+            "shape.open"
+        );
         for d in [-0.5, -0.6] {
             let mut flat = cube();
             flat[5][3] = d;
-            assert_eq!(code(Shape::from_faces(flat).body()), "shape.no_volume", "{d}");
+            assert_eq!(
+                code(Shape::from_faces(flat).body()),
+                "shape.no_volume",
+                "{d}"
+            );
         }
         let mut wrong = cube();
         wrong[1][3] = f32::NAN;
@@ -475,17 +504,35 @@ mod tests {
             .map(|(s, c)| [c, s, 0.0, 1.0])
             .chain([[0.0, 0.0, 1.0, 1.0], [0.0, 0.0, -1.0, 1.0]])
             .collect();
-        assert_eq!(code(Shape::from_faces(round).body()), "shape.too_many_faces");
-        assert_eq!(code(Shape::from_faces(cube()).with_edges(-0.1, 0.0, 0.0).body()), "shape.edge");
+        assert_eq!(
+            code(Shape::from_faces(round).body()),
+            "shape.too_many_faces"
+        );
+        assert_eq!(
+            code(Shape::from_faces(cube()).with_edges(-0.1, 0.0, 0.0).body()),
+            "shape.edge"
+        );
     }
 
     const SKIN: [[u32; 3]; 12] = [
-        [0, 2, 1], [1, 2, 3], [4, 5, 6], [5, 7, 6], [0, 1, 4], [1, 5, 4],
-        [2, 6, 3], [3, 6, 7], [0, 4, 2], [2, 4, 6], [1, 3, 5], [3, 7, 5],
+        [0, 2, 1],
+        [1, 2, 3],
+        [4, 5, 6],
+        [5, 7, 6],
+        [0, 1, 4],
+        [1, 5, 4],
+        [2, 6, 3],
+        [3, 6, 7],
+        [0, 4, 2],
+        [2, 4, 6],
+        [1, 3, 5],
+        [3, 7, 5],
     ];
 
     fn corners() -> Vec<Vec3> {
-        (0..8).map(|i| [0, 1, 2].map(|a| if i >> a & 1 == 1 { 0.5 } else { -0.5 })).collect()
+        (0..8)
+            .map(|i| [0, 1, 2].map(|a| if i >> a & 1 == 1 { 0.5 } else { -0.5 }))
+            .collect()
     }
 
     #[test]

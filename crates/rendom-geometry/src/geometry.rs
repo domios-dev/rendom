@@ -1,7 +1,7 @@
 //! The passes that build the ray structures and answer rays.
 
-use crate::world::{CAMERA, Field, LIGHT, MIRROR, SHADOW, Seen, World, refused};
 use crate::bodies::Bodies;
+use crate::world::{CAMERA, Field, LIGHT, MIRROR, SHADOW, Seen, World, refused};
 use crate::{Plane, SLANG_FOLDER};
 use bytemuck::{Pod, Zeroable};
 use rendom_core::math::Vec3;
@@ -829,9 +829,11 @@ impl Now {
         let threads = [size[0], size[1] * each, 1];
         let count = size[0] * size[1] * each;
         let kernel = self.kernels.shadow.clone();
-        self.ask(g, "shadow", &kernel, rays, size, count, SHADOW, false, false)
-            .write("free", free)
-            .threads(threads);
+        self.ask(
+            g, "shadow", &kernel, rays, size, count, SHADOW, false, false,
+        )
+        .write("free", free)
+        .threads(threads);
     }
 
     /// As [`Now::shadow`], but only pieces that light does not notice stand in the way: is there one between the camera

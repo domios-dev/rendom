@@ -514,15 +514,22 @@ impl Work {
             return Err(error);
         }
 
-        for object in objects
-            .iter()
-            .filter(|o| o.pointer("/build/table/made_by").is_some())
-        {
-            let name = object["name"].as_str().unwrap_or_default();
+        for object in objects.iter_mut().filter_map(Value::as_object_mut) {
+            let name = name_of(object).to_owned();
+            let stones = crate::stones::unfold_in(object);
+            stones.map_err(|error| self.at(error, &name))?;
+            let Some(made_by) = object.get("build").and_then(|b| b.pointer("/table/made_by")).cloned() else {
+                continue;
+            };
             // Without a size the check has more to say than this.
-            if let Some(size) = self.sizes.get(name) {
-                out.metres
-                    .insert(name.to_owned(), self.all_metres(name, size)?.map(short));
+            if let Some(size) = self.sizes.get(&name) {
+                let size = self.all_metres(&name, size)?.map(short);
+                // a frame brings the shapes of its stones along, for they follow from the same knobs
+                let shapes = crate::builtin::shapes_of(&made_by, size);
+                if let Some(shapes) = shapes.map_err(|error| self.at(error, &name))? {
+                    object["build"]["shapes"] = serde_json::to_value(shapes).expect("numbers");
+                }
+                out.metres.insert(name, size);
             }
         }
 
@@ -837,7 +844,7 @@ fn own_stones(copy: &mut Value, name: &str) -> Result<(), Error> {
 }
 
 /// Every error by itself, without the others inside.
-fn flat(mut error: Error) -> Vec<Error> {
+pub(crate) fn flat(mut error: Error) -> Vec<Error> {
     let more = std::mem::take(&mut error.more);
     std::iter::once(error).chain(more).collect()
 }
