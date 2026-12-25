@@ -1,10 +1,14 @@
 # Start: Your First Still and Film
 
-Create a folder with two files: `scene.json` and `time.json`. Render one still, then a full clip.
+Work in an empty folder. Begin with commands; nobody edits `scene.json` by hand:
 
-## 1. Minimal scene (3 objects, no custom shaders)
+- `rendom scene new --name demo --by anna` writes a ground, a sun and one shot of 2 s.
+- `rendom clock set end 2 --by anna` gives the film its length.
+- Then build: `rendom guide changing`.
 
-Save as `scene.json`:
+## 1. The same as text (3 objects, no custom shaders)
+
+A whole scene at once: save it as `demo.json` and take it over with `rendom scene new demo.json --by anna`. It becomes `scene.json`.
 
 ```json scene
 {
@@ -31,7 +35,7 @@ Save as `scene.json`:
 }
 ```
 
-Save beside it as `time.json` (24 fps, 2 s = 96,000 ticks):
+Its times, if there is no `clock.json`, are in `time.json` beside it (24 fps, 2 s = 96,000 ticks):
 
 ```json time
 {"rate": [24, 1], "end": 96000, "strikes": {}}
@@ -49,13 +53,16 @@ Expected JSON envelope on stdout:
 {"ok": true, "command": "frame", "data": {"file": "out/demo_0.png", "frame": 0, "tick": 0, "size": [540, 960], "samples": 32, "check": {"verdict": "pass"}}, "next": []}
 ```
 
-- Missing parent folders for `--out` (like `out/`) are created automatically.
 - `--quality` defaults to `draft` (`540x960`, 32 samples — half the `[1080, 1920]` full size).
-- Progress lines go to stderr (one line per stage). Stdout holds only the JSON envelope.
+- Progress goes to stderr. Stdout holds only the JSON envelope.
 
 ## 3. Move one object, then render a full film
 
-Edit `"at"` on `"cube"` from `[1.0, 0.0, 0.5]` to `[0.4, -1.2, 0.5]` in `scene.json` and run `rendom frame` again with `--out out/demo_1.png`.
+```sh
+rendom scene set cube.at [0.4,-1.2,0.5] --by anna
+```
+
+Run `rendom frame` again with `--out out/demo_1.png`.
 
 When your stills look right, go from scene to video clip:
 1. Check GPU, driver, ffmpeg, and disk space: `rendom doctor`.
@@ -70,6 +77,6 @@ When your stills look right, go from scene to video clip:
 - `focus` (`1.0 m`), `aperture` (`0.0 m`, all sharp), `shift` (`[0, 0]`), and `ease` (`"line"`) are optional in camera keys.
 - `frame` must have a 9:16 ratio (`[1080, 1920]`). Object names cannot contain dots.
 - Look values: single numbers need no brackets (`"roughness": 0.6`); colours/vectors take 3 numbers. Use spelling `colour`.
-- Times come from `clock.json` beside the scene, or from `time.json` if there is none. If both lie there, `clock.json` is taken and the answer says so. `--time FILE` shares one time file across several scenes.
+- Times come from `clock.json` beside the scene, or from `time.json` if there is none; the answer says which. `--time FILE` shares one across several scenes.
 
-Next: `rendom guide places`, `rendom guide materials`, `rendom guide rendering`.
+Next: `rendom guide changing`, `rendom guide places`, `rendom guide materials`, `rendom guide rendering`.

@@ -12,7 +12,7 @@ RENDOM measures time in whole **ticks**: `48,000 ticks = 1 second` (one 48 kHz a
 - `end`: film length in ticks (`240,000 ticks = 5.0 s = 120 frames` at 24 fps).
 - `strikes`: map of named moments (`"box.hit"`, `"cut"`) to ticks.
 
-A film with a voice has a `clock.json` instead, whose strikes hang on spoken words. It is taken first, `time.json` only without it.
+A film with a voice has a `clock.json` instead, whose strikes hang on spoken words. It is taken first, `time.json` only without it: `rendom guide clock`.
 
 ## Three ways to write `--at` (or times in a scene)
 

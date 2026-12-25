@@ -26,7 +26,7 @@ pub struct Topic {
 pub const TOPICS: &[Topic] = &[
     Topic {
         name: "start",
-        summary: "Minimal 3-object scene, time.json, and your first still",
+        summary: "Your first film: begin by a command, first still, first clip",
         markdown: include_str!("../../../docs/guide/start.md"),
     },
     Topic {
@@ -58,6 +58,21 @@ pub const TOPICS: &[Topic] = &[
         name: "time",
         summary: "Ticks (48,000/s), time.json, strikes, --at forms, tracks",
         markdown: include_str!("../../../docs/guide/time.md"),
+    },
+    Topic {
+        name: "changing",
+        summary: "Read and change a scene by commands alone: probe, set, add, repeat, swap, split",
+        markdown: include_str!("../../../docs/guide/changing.md"),
+    },
+    Topic {
+        name: "together",
+        summary: "Several at once in one scene: names, conflicts, holds, log, undo",
+        markdown: include_str!("../../../docs/guide/together.md"),
+    },
+    Topic {
+        name: "clock",
+        summary: "clock.json: lines, words, strikes on words, a new take, subtitles",
+        markdown: include_str!("../../../docs/guide/clock.md"),
     },
     Topic {
         name: "motions",
@@ -197,17 +212,17 @@ pub fn overview(json_mode: bool) -> Output {
     writeln!(text, "STEPS OF WORK").ok();
     writeln!(
         text,
-        "  1. Check GPU, ffmpeg, and disk (`rendom doctor`), then write scene.json + time.json (`rendom guide start`)."
+        "  1. Check GPU, ffmpeg, and disk (`rendom doctor`), then begin a film: `rendom scene new --name castle --by anna` (`rendom guide start`)."
     )
     .ok();
     writeln!(
         text,
-        "  2. Set sizes, places, camera, and looks (`rendom guide sizes`, `places`, `camera`, `materials`)."
+        "  2. Build and change it by commands, never by hand (`rendom guide changing`; several at once: `together`; voice: `clock`)."
     )
     .ok();
     writeln!(
         text,
-        "  3. Inspect stills: `rendom frame --scene scene.json --at 0f --out out/a.png` (creates out/, reads time.json beside --scene)."
+        "  3. Ask for numbers with `rendom probe`, then look: `rendom frame --scene scene.json --at 0f --out out/a.png`."
     )
     .ok();
     writeln!(
@@ -685,12 +700,11 @@ fn list_all_help(json_mode: bool) -> Output {
     for cmd in &commands {
         let gpu = if cmd.needs_gpu { " [GPU]" } else { "" };
         writeln!(text, "  rendom {:<14} {}{}", cmd.name(), cmd.summary, gpu).ok();
-        writeln!(text, "    usage: {}", cmd.usage).ok();
     }
     writeln!(text).ok();
     writeln!(
         text,
-        "Run `rendom help <command>` or `rendom <command> --help` for full details."
+        "Run `rendom help <command>` or `rendom <command> --help` for its usage, arguments, example and errors."
     )
     .ok();
 
@@ -1270,6 +1284,23 @@ fn detail_quality(name: &str) -> Result<(String, Value, Vec<String>), Error> {
     Ok((text, item, vec!["rendom guide rendering".into()]))
 }
 
+/// As much of a sentence as one line of the list has room for.
+fn beginning(when: &str) -> String {
+    const ROOM: usize = 36;
+    if when.len() <= ROOM {
+        return when.to_owned();
+    }
+    let mut short = String::new();
+    for word in when.split(' ') {
+        if short.len() + word.len() > ROOM {
+            break;
+        }
+        short += word;
+        short.push(' ');
+    }
+    format!("{}...", short.trim_end().trim_end_matches([',', ';', ':']))
+}
+
 fn list_errors() -> (String, Value, Vec<String>) {
     let mut by_code: BTreeMap<&'static str, (BTreeSet<i32>, BTreeSet<String>, &'static str)> =
         BTreeMap::new();
@@ -1299,7 +1330,7 @@ fn list_errors() -> (String, Value, Vec<String>) {
     )
     .ok();
     writeln!(text).ok();
-    writeln!(text, "  {:<26} {:<6} {}", "CODE", "EXIT", "WHEN").ok();
+    writeln!(text, "  {:<26} {:<4} {}", "CODE", "EXIT", "WHEN").ok();
 
     let mut items = Vec::with_capacity(by_code.len());
     for (code, (exits, cmds, when)) in &by_code {
@@ -1310,7 +1341,7 @@ fn list_errors() -> (String, Value, Vec<String>) {
             .join("/");
         let first_exit = *exits.iter().next().unwrap_or(&5);
         let cmds_vec: Vec<&str> = cmds.iter().map(String::as_str).collect();
-        writeln!(text, "  {:<26} {:<6} {}", code, exit_str, when).ok();
+        writeln!(text, "  {code:<26} {exit_str:<4} {}", beginning(when)).ok();
         items.push(json!({
             "code": code,
             "exit": first_exit,

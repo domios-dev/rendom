@@ -71,6 +71,9 @@ fn compact_val(v: &Value) -> String {
 /// Sections of a scene that hold things by name and may be missing.
 const MAPS: [&str; 4] = ["parts", "looks", "tracks", "tables"];
 
+/// Other keys at the top of a file that may be missing: of a scene, and the mix of a clock.
+const MAY_BE_MISSING: [&str; 3] = ["film", "clock", "mix"];
+
 /// Collect all known entity names across `objects`, `groups`, `shots`, plus top-level keys.
 pub fn known_names(scene: &Value) -> Vec<String> {
     let mut names = BTreeSet::new();
@@ -357,11 +360,15 @@ pub fn set_path(scene: &mut Value, path: &str, value: Value) -> Result<(), Store
         && let Some(root) = scene.as_object_mut()
     {
         match segs[..] {
-            [section] if MAPS.contains(&section) || COLLECTIONS.contains(&section) => {
+            [section]
+                if MAPS.contains(&section)
+                    || COLLECTIONS.contains(&section)
+                    || MAY_BE_MISSING.contains(&section) =>
+            {
                 root.insert(section.to_string(), value);
                 return Ok(());
             }
-            [section, _, ..] if MAPS.contains(&section) => {
+            [section, _, ..] if MAPS.contains(&section) || section == "film" => {
                 root.insert(section.to_string(), Value::Object(Map::new()));
             }
             _ => {}

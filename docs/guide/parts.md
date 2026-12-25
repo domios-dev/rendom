@@ -41,4 +41,4 @@ The answer says what was solved: `"solved": {"objects": 7, "parts": 3, "repeats"
 - `rendom table make --scene scene.json` runs it. After a change of script, values or size every command refuses the old stones (`table.stale`) and names the command to run.
 - Old files stay, so an undo finds them. `rendom table clean --scene scene.json` shows what nothing uses any more.
 
-Next: `rendom guide camera`, `rendom guide sizes`.
+Next: `rendom guide changing`, `rendom guide camera`, `rendom guide sizes`.

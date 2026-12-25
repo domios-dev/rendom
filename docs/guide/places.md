@@ -33,8 +33,6 @@ RENDOM uses a right-handed world in metres:
 }
 ```
 
-Omitting `"build"` makes a solid box. Omitting `"focus"` in a camera key defaults to `1.0 m` (with `aperture: 0`, everything is sharp).
-
 ## Computing `at` (box middle)
 
 `at` is always the centre `[x, y, z]` of the object's box in metres:
@@ -56,6 +54,6 @@ Omitting `"build"` makes a solid box. Omitting `"focus"` in a camera key default
   Use `half_x` / `half_y` instead of `size[0] / 2` when placing a neighbour beside a turned box.
 - For `pieces` and `points`, `rest_place`, `rest_turn`, and `start_place` in `table` are in object space (relative to `at`, unturned). Moving `at` or changing `yaw` moves all pieces together.
 
-To let the engine do this arithmetic, write relations: `rendom guide parts`.
+The engine does this arithmetic for you with relations: `rendom guide parts`.
 
 Next: `rendom guide camera`, `rendom guide looking`.

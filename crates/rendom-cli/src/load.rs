@@ -5,7 +5,8 @@
 //! `rendom-parts` and `rendom-layout`, and is a plain scene from then on.
 
 use rendom_core::{Error, Failure, Strikes};
-use rendom_parts::{Counts, Unfolded, is_written, unfold};
+use rendom_layout::{CheckReport, SolvedLayout};
+use rendom_parts::{Counts, Job, Unfolded, is_written, unfold, unfold_value};
 use rendom_scene::{Build, Scene};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -39,6 +40,98 @@ impl Loaded {
                 format!("{objects}, solved from {parts} parts, {repeats} repeats and {tables} tables")
             }
         }
+    }
+}
+
+/// A scene in either form, solved for the commands that ask about it or change it.
+pub struct Laid {
+    /// The scene as it is written.
+    pub written: Value,
+    pub unfolded: Unfolded,
+    pub solved: SolvedLayout,
+    pub strikes: Strikes,
+    /// Tables that are out of date. Their objects are taken as plain boxes here, so that a change
+    /// may make a table old; nobody draws them so.
+    pub old: Vec<Job>,
+    /// Faults of the scene itself: unknown looks, bad cameras, shots that overlap.
+    faults: Vec<Error>,
+}
+
+impl Laid {
+    /// Reads and solves the scene file. An error names file and line.
+    pub fn read(path: &Path, strikes: &Strikes) -> Result<Self, Error> {
+        let shown = crate::commands::shown(path);
+        let text = read(path).ok_or_else(|| {
+            Error::new(
+                Failure::NotFound,
+                "scene.missing",
+                format!("there is no scene \"{shown}\""),
+                "give its path with --scene FILE, or make one: rendom scene new --name castle",
+            )
+        })?;
+        let unfolded = unfold(&shown, &text).map_err(|mut error| {
+            let history = rendom_store::SceneStore::open(path).history_dir().is_dir();
+            if error.code == "scene.invalid_json" && history {
+                error.next = "bring back the last good revision, this text is kept beside it: rendom scene undo".into();
+            }
+            error
+        })?;
+        let written = serde_json::from_str(&text).unwrap_or_default();
+        Self::solve(written, unfolded, path, strikes)
+    }
+
+    /// The same for a scene that is not in the file, such as one that is about to be written.
+    pub fn of(scene: &Value, path: &Path, strikes: &Strikes) -> Result<Self, Error> {
+        Self::solve(scene.clone(), unfold_value(scene)?, path, strikes)
+    }
+
+    fn solve(
+        written: Value,
+        unfolded: Unfolded,
+        path: &Path,
+        strikes: &Strikes,
+    ) -> Result<Self, Error> {
+        let folder = folder_of(path);
+        let mut unfolded = unfolded.in_folder(folder);
+        let old = rendom_parts::plan(&crate::commands::shown(path), &written, folder, &[])?.jobs;
+        let is_old = |name: &str| old.iter().any(|job| job.objects.iter().any(|o| o == name));
+        let objects = unfolded.scene.get_mut("objects").and_then(Value::as_array_mut);
+        for object in objects.into_iter().flatten() {
+            if object["name"].as_str().is_some_and(is_old) {
+                object["build"] = json!({"kind": "solid"});
+            }
+        }
+        let solved = unfolded.solve(strikes)?;
+        let faults = solved.scene.check_in(folder);
+        Ok(Self { written, unfolded, solved, strikes: strikes.clone(), old, faults })
+    }
+
+    /// Everything the check refuses, and its warnings.
+    pub fn check(&self) -> CheckReport {
+        let mut report = self.unfolded.check(&self.solved, &self.strikes);
+        for error in report.errors.iter_mut().filter(|error| error.code == "place.floating") {
+            if let Some(next) = self.back_down(&error.message) {
+                error.next = next;
+            }
+        }
+        report.errors.extend(self.faults.iter().cloned());
+        report
+    }
+
+    /// `still_box: floats +0.050 m from "floor" (...)`. What stands by numbers has no lift, it is
+    /// moved by what is missing.
+    fn back_down(&self, message: &str) -> Option<String> {
+        let (name, rest) = message.split_once(": floats ")?;
+        let metres: f64 = rest.split_once(" m ")?.0.parse().ok()?;
+        let owner = self.owner(name);
+        let object = self.written["objects"].as_array()?.iter().find(|one| one["name"] == owner)?;
+        object.get("at")?;
+        Some(format!("rendom scene move {owner} 0 0 {} --dry-run", -metres))
+    }
+
+    /// The object of the text that a solved object belongs to: `tower` of `tower/3_wall`.
+    pub fn owner<'a>(&'a self, name: &'a str) -> &'a str {
+        self.unfolded.made.get(name).map_or(name, |origin| &origin.object)
     }
 }
 
