@@ -47,6 +47,12 @@
     "height": 347,
     "width": 195
   },
+  "letters": {
+    "bytes": 51112,
+    "example_sha256": "ade1ad37f99aad5691e2f36f79a610c9bcfa8db6723428dd4e85b1b8ba59280b",
+    "height": 251,
+    "width": 141
+  },
   "lights": {
     "bytes": 45358,
     "example_sha256": "afc87816f6097a21b3d49baa6fe519f5b8499ec7d04f66db2de56537bbaac652",

@@ -6,11 +6,8 @@ Set a line of text as solid letters or as a flat sign. It stands, moves, is lit 
 
 ```sh gpu
 rendom scene new --name words_demo --by anna
-rendom scene add wall class=wall size=[9,0.4,5] on=ground look=slate --by anna
-rendom scene set looks.slate.kind material.slate looks.warm.kind material.plain looks.warm.values.colour [1,0.6,0.25] looks.warm.values.glow [5,2.2,0.7] --by anna
-rendom scene set s1.camera "[{\"at\": 0, \"pos\": [0, -16, 2.4], \"target\": [0, 0, 2.6], \"vfov\": 30}]" --by anna
-rendom scene letters add title text="NORTH\nWIND" height=0.8 depth=0.2 on=ground front_of=wall gap=1.2 yaw=-25 --by anna
-rendom scene letters add sign text="Hotel" font=written height=0.7 depth=0 look=warm on=ground front_of=wall gap=0.02 lift=3 hangs="on the wall" --by anna
+rendom scene letters add title text="NORTH\nWIND" height=0.8 depth=0.2 on=ground yaw=-25 --by anna
+rendom scene set s1.camera "{}" s1.camera.eye_z 1.2 s1.camera.vfov 30 s1.camera.want.title.height 30 --by anna
 rendom frame --at 0f
 ```
 
@@ -21,7 +18,7 @@ rendom frame --at 0f
 ## Five values
 
 - `height`: metres of a capital letter. The command measures the words and writes `size` itself.
-- `depth`: metres, default `0.14` of the height; `0` is a flat sign. `bevel` rounds the edges, in metres.
+- `depth`: metres, default `0.14` of the height; `0` is a flat sign: `on=ground front_of=wall lift=3 hangs="on the wall"`, and a look with `glow` lights it. `bevel` rounds the edges, in metres.
 - `font`: `plain`, `written` (both with Cyrillic), or a `.ttf` or `.otf` file beside the scene. A letter the font lacks is refused by name.
 - `text`: `\n` begins a new line, or `width=3` breaks lines at 3 metres; `text_align=left`.
 - `weight`, `spacing`, `line_gap`: thicker strokes (`-1` to `1`), wider gaps, distance of the lines in letter heights.
@@ -32,7 +29,7 @@ The answer of `rendom frame` has `data.letters` with `warnings`: `cut_off` at th
 
 ## Picture
 
-Run `rendom guide letters --picture` to write `letters.png` from the example above (solid words before a wall, a lit sign on it).
+Run `rendom guide letters --picture` to write `letters.png` from the example above (two lines of solid words with their shadow).
 
 ## Usual mistake
 
