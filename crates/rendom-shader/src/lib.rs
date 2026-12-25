@@ -10,6 +10,8 @@
 //!
 //! - **Settings.** `RENDOM_TOOLS` is the folder that holds the Slang release; `RENDOM_CACHE` is the folder of the
 //!   caches. Both have defaults ([`tools_dir`], [`default_cache_dir`]).
+//! - **The engine's own shaders** lie in the program. `RENDOM_SHADERS` ([`SWITCH`]) names a working tree to take them
+//!   from instead ([`Engine`]).
 //! - **Errors** ([`Error`]) carry a code, a message, the next step, and the author's file and line, through includes
 //!   and generated text as well. They can be written as JSON.
 //! - **Memory layout.** Structures lie in memory as in C (scalar layout), so a `#[repr(C)]` Rust struct of the same
@@ -19,6 +21,7 @@
 //! - **Images** have no format in the shader; the engine decides it.
 mod cache;
 mod compiler;
+mod engine;
 mod error;
 mod layout;
 mod slang;
@@ -27,16 +30,33 @@ mod watch;
 
 pub use cache::write_atomic;
 pub use compiler::{Compiler, Optimize, Shader, ShaderSource, line_mark};
+pub use engine::{Engine, SWITCH, engine_files, engine_name, engine_path, read_file};
 pub use error::{Diagnostic, Error, Place, Result};
 pub use layout::{Field, Layout, Param, ParamKind};
 pub use watch::Watched;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-/// The folder with Slang and the Vulkan SDK: `RENDOM_TOOLS`, or what it was when the program was built.
+/// The folder with Slang and the Vulkan SDK: `RENDOM_TOOLS`, or the folder of the program if Slang lies there, or what
+/// it was when the program was built.
 pub fn tools_dir() -> PathBuf {
-    std::env::var_os("RENDOM_TOOLS")
+    if let Some(dir) = std::env::var_os("RENDOM_TOOLS") {
+        return dir.into();
+    }
+    let program = std::env::current_exe().ok();
+    program
+        .as_deref()
+        .and_then(Path::parent)
+        .filter(|dir| slang_library(dir).is_file())
         .map_or_else(|| env!("RENDOM_BUILD_TOOLS").into(), PathBuf::from)
+}
+
+/// The library of the shader compiler in such a folder.
+pub fn slang_library(tools: &Path) -> PathBuf {
+    tools
+        .join(slang::RELEASE)
+        .join("bin")
+        .join("slang-compiler.dll")
 }
 
 /// The folder of all caches: `RENDOM_CACHE`, or `rendom/cache` in the user's local application data.
