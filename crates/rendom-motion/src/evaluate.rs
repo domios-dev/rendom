@@ -233,6 +233,42 @@ impl<'a> Motion<'a> {
         self.resting_rows(&self.steps, 0, open.0, close.0).min(born)
     }
 
+    /// Pieces that are exactly the same at all of these ticks, or `None` when one of them is not, or when only the
+    /// card could tell. `rest` holds the pieces of the table, `rows` says which are asked for. It looks at each tick
+    /// that is drawn, so it is a proof and no guess. A piece that is not there has no place: all its numbers are 0.
+    pub fn standing(
+        &self,
+        rest: &[PieceRest],
+        rows: std::ops::Range<usize>,
+        ticks: &[Tick],
+    ) -> Option<Vec<PieceNow>> {
+        if rows.is_empty() {
+            return Some(Vec::new());
+        }
+        if self.steps.iter().any(|(_, step)| step.is_none()) {
+            return None;
+        }
+        let ticks: Vec<i32> = ticks
+            .iter()
+            .map(|tick| small(*tick).ok())
+            .collect::<Option<_>>()?;
+        let at = |row: usize, tick: i32| {
+            let now = self.piece(&rest[row], row, tick);
+            match now.size.iter().all(|size| *size > 0.0) {
+                true => now,
+                false => bytemuck::Zeroable::zeroed(),
+            }
+        };
+        rows.map(|row| {
+            let (first, others) = ticks.split_first()?;
+            let first = at(row, *first);
+            let same =
+                |tick: &i32| bytemuck::bytes_of(&at(row, *tick)) == bytemuck::bytes_of(&first);
+            others.iter().all(same).then_some(first)
+        })
+        .collect()
+    }
+
     /// The end of the rows from `first` on that rest after these steps.
     fn resting_rows(
         &self,

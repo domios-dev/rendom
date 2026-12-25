@@ -1,5 +1,5 @@
 // The light that leaves each hit towards the eye, and the next ray of the path.
-#include "look.slang"
+#include "bake.slang"
 #if FILM_LIGHT
 #include "film_light.slang"
 #endif
@@ -11,6 +11,8 @@ StructuredBuffer<Spot> spots;
 StructuredBuffer<Ray> asked;
 StructuredBuffer<uint> free;
 StructuredBuffer<Pick> picks;
+StructuredBuffer<PieceRest> rest;
+StructuredBuffer<float3> baked;
 RWStructuredBuffer<Ray> rays;
 RWStructuredBuffer<Path> paths;
 RWStructuredBuffer<float3> light;
@@ -20,7 +22,7 @@ float3 leaves(Hit h, Shown s, Skin k, float3 view, float lit, float3 way, uint i
 {
 #if FILM_LIGHT
     Light l = { way, index, colour };
-    return film_light(h, s.surface, view, lit, l, frame.moment);
+    return film_light(h, s.surface, view, lit, l, moment_here());
 #else
     return lit > 0.0 ? surface_light(k, way, view) * colour : float3(0.0);
 #endif
@@ -54,6 +56,8 @@ void main(uint3 id : SV_DispatchThreadID)
     if (rays[at].farthest <= 0.0) return;
     Ray ray = rays[at];
     Path path = paths[at];
+    running = runs(path.soft);
+    path.soft = abs(path.soft);
     LookStage st = stage[0];
     Hit h = hits[at];
     rays[at].farthest = 0.0;
@@ -82,7 +86,16 @@ void main(uint3 id : SV_DispatchThreadID)
     // what is seen only in a dull surface may be dull itself
     s.surface.roughness = max(s.surface.roughness, 0.6 * path.soft);
     Skin k = skin_of(s);
-    float3 sum = (s.is_lamp != 0 ? path.shine : path.carry) * k.glow;
+    float3 sum = ((s.is_lamp & 1) != 0 ? path.shine : path.carry) * k.glow;
+    if (ends_baked(h, path.soft))
+    {
+        PieceRest r = rest[h.row];
+        uint cell = cell_at(h.row, r.anchor_place + rotate(r.anchor_turn, h.pattern_point), r.full_size);
+        float3 c = baked[cell];
+        if (frame.dawn > 0.0) c = lerp(c, baked[cell + frame.baked], frame.dawn);
+        light[at] += no_dot(sum + path.carry * c * (k.colour + k.mirror), st.sampling.dots);
+        return;
+    }
 
     // how much light arrives at what the camera sees: 1 as much as the strongest lamp gives, 0 deep shadow
     float arrives = 0.0;
@@ -132,6 +145,13 @@ void main(uint3 id : SV_DispatchThreadID)
     }
     light[at] += no_dot(sum, st.sampling.dots);
     if (frame.bounce == 0) share[at] = saturate(arrives / frame.strongest);
+    // On a dry path water stands still at `kept_time`: what a stone mirrors of it is kept too. Only water that the
+    // camera sees runs, and all that is seen in it.
+    if (frame.bounce == 0 && (s.is_lamp & RUNS) != 0)
+    {
+        running = true;
+        paths[at].soft = running_soft(path.soft);
+    }
     if (frame.bounce >= frame.bounces) return;
 
     float2 fate = even_here(id.xy, PAIR_FATE);
@@ -154,6 +174,7 @@ void main(uint3 id : SV_DispatchThreadID)
         next.carry /= stay;
         next.shine /= stay;
     }
+    if (running) next.soft = running_soft(next.soft);
     paths[at] = next;
     rays[at] = { off_surface(h, ray.travelled, way), FARTHEST, way, ray.travelled + h.distance };
 }

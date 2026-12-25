@@ -169,6 +169,11 @@ impl parts::Geometry for Geometry {
         free
     }
 
+    fn only_landed(&mut self, on: bool) {
+        let now = self.now.as_mut().expect("begin comes before the rays");
+        now.only_landed(on);
+    }
+
     fn end(&mut self, passes: &mut Passes) -> Option<Now> {
         let mut now = self.now.take()?;
         now.end(passes);

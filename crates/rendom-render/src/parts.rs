@@ -171,6 +171,8 @@ pub trait Geometry {
     -> BufferId;
     /// One `uint` for each of `count` rays: 1 free, 0 blocked. A ray of length 0 is free.
     fn shadow(&self, passes: &mut Passes, rays: BufferId, count: u32, moment: &Moment) -> BufferId;
+    /// From now on rays meet only what has landed, until this is taken back.
+    fn only_landed(&mut self, on: bool);
     /// Ends a frame, after its last sample. What it gives belongs to [`Geometry::finish`].
     fn end(&mut self, passes: &mut Passes) -> Option<Now>;
     /// Proves that the finished frame saw its own pieces, and tells what its rays did.

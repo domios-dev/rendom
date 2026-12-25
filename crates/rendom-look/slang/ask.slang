@@ -1,5 +1,6 @@
 // Writes the list of shadow rays: for each pixel one place for each kind of light that is on.
 #include "fog.slang"
+#include "bake.slang"
 StructuredBuffer<Hit> hits;
 StructuredBuffer<Ray> rays;
 StructuredBuffer<LookStage> stage;
@@ -7,6 +8,8 @@ StructuredBuffer<Lamp> lamps;
 StructuredBuffer<Brief> briefs;
 StructuredBuffer<Cluster> clusters;
 StructuredBuffer<Spot> spots;
+StructuredBuffer<Path> paths;
+StructuredBuffer<Remembered> memory;
 RWStructuredBuffer<Ray> asked;
 RWStructuredBuffer<Pick> picks;
 
@@ -77,15 +80,14 @@ float3 patch_point(Patch p, float2 u)
     return p.x * x + p.y * y + p.z * p.z0;
 }
 
-[shader("compute")] [numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID)
+void ask(uint3 id)
 {
-    if (any(id.xy >= frame.size)) return;
     uint at = index_of(id.xy), first = at * frame.places;
     // a length of 0 is enough to say that there is no ray
     for (uint i = 0; i < frame.places; i++) asked[first + i].farthest = 0.0;
     if (rays[at].farthest <= 0.0) return;
     picks[at] = { NONE, 0.0 };
+    running = runs(paths[at].soft);
     Ray ray = rays[at];
     Hit h = hits[at];
     float path = ray.travelled + max(h.distance, 0.0);
@@ -106,7 +108,7 @@ void main(uint3 id : SV_DispatchThreadID)
             }
         }
     }
-    if (h.distance < 0.0) return;
+    if (h.distance < 0.0 || ends_baked(h, paths[at].soft)) return;
 
     Far far_lights[2] = { stage[0].key, stage[0].rim };
     uint far_places[2] = { frame.place_key, frame.place_rim }, far_pairs[2] = { PAIR_KEY, PAIR_RIM };
@@ -214,5 +216,32 @@ void main(uint3 id : SV_DispatchThreadID)
         if (d < 1e-3 || dot(h.normal, to) <= 0.0) return;
         asked[first + frame.place_lamp] = { from, d, to / d, path };
         picks[at] = { which, share };
+    }
+}
+
+// The answer is known: a ray that is blocked is not there, one that is free meets nothing on so short a way.
+void known(uint place, uint lit)
+{
+    if (asked[place].farthest > 0.0) asked[place].farthest = lit != 0 ? 1e-30 : 0.0;
+}
+
+[shader("compute")] [numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= frame.size)) return;
+    ask(id);
+    uint at = index_of(id.xy), first = at * frame.places;
+    if (frame.bounce > 0 || frame.memory != MEMORY_READ || rays[at].farthest <= 0.0 || !is_water(memory[at])) return;
+    uint lit = memory[at].light.z;
+    if (frame.place_key != NONE) known(first + frame.place_key, lit & LIT_KEY);
+    if (frame.place_rim != NONE) known(first + frame.place_rim, lit & LIT_RIM);
+    if (frame.place_spot != NONE) known(first + frame.place_spot, lit & LIT_SPOT);
+    // the fog takes this one from the memory by itself
+    if (frame.place_beam != NONE) asked[first + frame.place_beam].farthest = 0.0;
+    if (frame.place_lamp != NONE)
+    {
+        // a ray of length 0 is free, and without a lamp nobody asks for it
+        asked[first + frame.place_lamp].farthest = 0.0;
+        if ((lit & LIT_LAMP) == 0) picks[at].lamp = NONE;
     }
 }

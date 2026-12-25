@@ -134,6 +134,8 @@ fn draw(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
         folder,
     };
     let mut renderer = Renderer::new(&gpu, film, &quality)?;
+    // there is no next frame that could use it
+    renderer.remember(0);
     let shaders = renderer.shaders();
     log("shader", format!("compiled from {} files", shaders.len()));
     let of_motion = shaders
