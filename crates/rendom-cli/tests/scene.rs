@@ -1093,6 +1093,19 @@ fn setting_preset_on_look_with_hand_values_warns_without_deleting_them() {
     // Hand-written values were NOT silently deleted!
     let shown = film.ok("scene show sun");
     assert!(shown["data"]["written"]["values"]["colour"].is_array(), "{shown}");
+
+    // Point 7: writing preset and values together in ONE command produces NO `look.preset_overridden` warning!
+    let one_cmd = film.ok(r#"scene set looks.wall '{"preset":"dry_slate","values":{"roughness":0.35}}' --by anna"#);
+    let has_warn = |res: &Value| {
+        res["data"]["check"]["warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|w| w["code"] == "look.preset_overridden")
+    };
+    assert!(!has_warn(&one_cmd), "preset + values in one command must not warn: {one_cmd}");
+    let one_cmd2 = film.ok("scene set looks.rock.preset wet_rock looks.rock.values.roughness 0.4 --by anna");
+    assert!(!has_warn(&one_cmd2), "preset + values via separate pairs in one command must not warn: {one_cmd2}");
 }
 
 #[test]
@@ -1121,4 +1134,137 @@ fn preset_does_not_lock_soaked_and_hand_fine_value_beats_soaked() {
     assert_eq!(with_fine["data"]["values"]["wet"]["from"], "written", "{with_fine}");
     assert_eq!(with_fine["data"]["values"]["wet"]["value"], 0.15, "{with_fine}");
     assert_eq!(with_fine["data"]["values"]["roughness"]["from"], "soaked", "{with_fine}");
+}
+
+#[test]
+fn bounce_motion_dry_run_preserves_maker_auto_offscreen_unifies_table_make_and_default_scene() {
+    let film = Film::empty();
+    film.ok("scene new --name t7_tower --by anna");
+    film.ok("clock set end 4 --by anna");
+    film.ok("clock set beat --at 2.5 --by anna");
+    film.ok("scene set looks.stone.preset dry_slate --by anna");
+
+    // 1 & 4. `table make --builtin round_wall ... --land beat --dry-run` works WITHOUT `--scene`,
+    // judges the built-in table in memory (no `.rtab` written), auto-places stones outside the
+    // picture, and reports `data.motion`.
+    let dry_make = film.ok(
+        "table make tower --builtin round_wall class=tower size=[9,9,16] on=ground look=stone --land beat --by anna --dry-run",
+    );
+    assert_eq!(dry_make["data"]["dry_run"], true, "{dry_make}");
+    assert!(!film.path("tables").exists(), "table make --dry-run must not write tables/");
+    assert_eq!(dry_make["data"]["motion"]["at_rest_from_frame"], 60, "{dry_make}");
+    assert_eq!(dry_make["data"]["motion"]["start_screen"]["in_frame"], "no", "{dry_make}");
+    assert_eq!(dry_make["data"]["motion"]["seen_by_camera"], true, "{dry_make}");
+    assert!(dry_make["data"]["motion"]["auto_from"].is_array(), "{dry_make}");
+    assert!(dry_make["data"]["motion"]["start_note"].is_string(), "{dry_make}");
+
+    // Now build a plain round_wall (without --land) so we test `scene motion add` + `spread` + `set`.
+    film.ok(
+        "table make tower --builtin round_wall class=tower size=[9,9,16] on=ground look=stone --by anna",
+    );
+    // Point camera at the tower from 60 m away (like t7) so default radial scatter would sit in frame.
+    film.ok("scene set shots.s1.camera.0.pos [0,-60,12] shots.s1.camera.0.target [0,0,8] --by anna");
+    let before_json = film.read("scene.json");
+    let tables_before: usize = std::fs::read_dir(film.path("tables")).unwrap().count();
+
+    // Point 1: `scene motion add tower arrival land=beat spread=1.5 --dry-run` judges in memory
+    // with NO `table.missing` and NO disk writes!
+    let dry_motion = film.ok("scene motion add tower arrival land=beat spread=1.5 --by anna --dry-run");
+    assert_eq!(dry_motion["data"]["dry_run"], true, "{dry_motion}");
+    assert_eq!(film.read("scene.json"), before_json);
+    assert_eq!(std::fs::read_dir(film.path("tables")).unwrap().count(), tables_before);
+    // Point 3: auto-places stones outside the picture without `from`, 0 start_in_frame warnings!
+    assert_eq!(dry_motion["data"]["motion"]["start_screen"]["in_frame"], "no", "{dry_motion}");
+    assert_eq!(dry_motion["data"]["motion"]["seen_by_camera"], true, "{dry_motion}");
+    assert!(dry_motion["data"]["motion"]["auto_from"].is_array(), "{dry_motion}");
+    assert!(dry_motion["data"]["motion"]["start_note"].is_string(), "{dry_motion}");
+    assert!(
+        !dry_motion["data"]["motion"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "motion.start_in_frame"),
+        "{dry_motion}"
+    );
+
+    // Apply motion + edit `from` in dry-run AND for real.
+    film.ok("scene motion add tower arrival land=beat spread=1.5 --by anna");
+    let dry_set = film.ok("scene motion set tower.fly.from [0,0,36] --by anna --dry-run");
+    assert_eq!(dry_set["data"]["dry_run"], true, "{dry_set}");
+    film.ok("scene motion set tower.fly.from [0,0,36] --by anna");
+
+    // Point 2: `made_by` stayed completely intact beside `motion`, so `tower` can be scaled
+    // (including in `--dry-run`) and rebuilt via `table make` without losing its motion!
+    let shown_tower = film.ok("scene show tower");
+    assert_eq!(
+        shown_tower["data"]["written"]["build"]["table"]["made_by"]["builtin"],
+        "round_wall",
+        "made_by must not be stripped by scene motion set: {shown_tower}"
+    );
+    assert_eq!(shown_tower["data"]["written"]["motion"]["from"], json!([0, 0, 36]), "{shown_tower}");
+    assert_eq!(shown_tower["data"]["written"]["motion"]["spread"], json!(1.5), "{shown_tower}");
+
+    // Dry-run `scene scale` and `scene apply` on the `made_by` table both succeed without error.
+    let dry_scale = film.ok("scene scale tower 1.2 --axis z --by anna --dry-run");
+    assert_eq!(dry_scale["data"]["dry_run"], true, "{dry_scale}");
+    let dry_apply = film.ok("scene apply 'scale tower 1.2 --axis z' --by anna --dry-run");
+    assert_eq!(dry_apply["data"]["dry_run"], true, "{dry_apply}");
+
+    // Scale for real, rebuild with `table make` (no --scene needed!), and confirm motion survives!
+    film.ok("scene scale tower 1.2 --axis z --by anna");
+    film.ok("table make tower --by anna");
+    assert_eq!(film.ok("scene check")["data"]["failed"], 0);
+    let m_after = film.ok("scene motion show tower");
+    assert_eq!(m_after["data"]["nodes"][0]["operator"], "arrival", "{m_after}");
+    assert_eq!(m_after["data"]["nodes"][0]["attributes"]["from"], json!([0, 0, 36]), "{m_after}");
+    assert_eq!(m_after["data"]["motion"]["at_rest_from_frame"], 60, "{m_after}");
+
+    // Point 4: help cross-references between `table make` and `scene motion add`.
+    let (_, h_make) = rendom(film.folder.path(), "help table make --json");
+    assert!(h_make["data"]["text"].as_str().unwrap().contains("scene motion add"), "{h_make}");
+    let (_, h_madd) = rendom(film.folder.path(), "help scene motion add --json");
+    assert!(h_madd["data"]["text"].as_str().unwrap().contains("table make"), "{h_madd}");
+
+    // Point 5: `table show tower` (positional, no --scene), `table filter tower`, `table clean`,
+    // `render draft --dry-run`, `export clip --dry-run` all default `--scene` to `scene.json`.
+    let t_show = film.ok("table show tower --limit 2");
+    assert!(t_show["data"]["rows_total"].as_u64().unwrap() > 100, "{t_show}");
+    let t_flt = film.ok("table filter tower --count-only");
+    assert_eq!(t_flt["data"]["matched"], t_show["data"]["rows_total"], "{t_flt}");
+    film.ok("table clean --dry-run");
+    let r_dry = film.ok("render draft --dry-run");
+    assert_eq!(r_dry["data"]["dry_run"], true, "{r_dry}");
+
+    // Point 6: `clock set end` offers `--shots` when the single shot ends at the old end,
+    // `--shots` takes the shot along, and `clock.outside` names `clock set end ... --shots`.
+    let f6 = Film::empty();
+    f6.ok("scene new --name len_test --by anna");
+    // A new scene is 2 s: asking for 2.0 s (`frame --at 2.0`) fails with `clock.outside` naming `clock set end ... --shots`.
+    let out_err = f6.refused("frame --at 2.0 --out out/f.png", 3, "clock.outside");
+    assert!(
+        out_err["next"].as_str().unwrap().contains("clock set end")
+            && out_err["next"].as_str().unwrap().contains("--shots"),
+        "clock.outside must name clock set end --shots: {out_err}"
+    );
+    // `clock set end 3` offers `--shots` in `shot_note` and `next`.
+    let ext_offer = f6.ok("clock set end 3 --by anna");
+    assert!(
+        ext_offer["data"]["shot_note"].as_str().unwrap().contains("--shots"),
+        "expected shot_note offering --shots: {ext_offer}"
+    );
+    assert!(
+        ext_offer["next"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s.as_str().is_some_and(|t| t.contains("clock set") && t.contains("end 3 --shots"))),
+        "expected next step offering --shots: {ext_offer}"
+    );
+    // Running with `--shots` takes the shot along to 3 s!
+    let ext_shots = f6.ok("clock set end 3 --shots --by anna");
+    assert_eq!(ext_shots["data"]["shot_updated"]["to"], 3, "{ext_shots}");
+    let after_shot = f6.ok("scene show");
+    assert_eq!(after_shot["data"]["shots"][0]["to"], 3.0, "{after_shot}");
+    // Now `probe --at 2.5` succeeds because the shot was extended with the clock!
+    f6.ok("probe --at 2.5");
 }
