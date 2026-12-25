@@ -6,7 +6,7 @@
 //! Strokes belong to the thing: they lie at its place in the finished building and fly with each
 //! stone. Paper and dots belong to the sheet and stand still. Edges are looked for in every sample.
 
-use crate::look::{Bind, Compile, Film, Finished, Moment, Seen, include, list};
+use crate::look::{Bind, Compile, Film, Finished, Moment, Numbers, Seen, include, list};
 use crate::{DETAIL_ROWS, SLANG_FOLDER};
 use bytemuck::NoUninit;
 use rendom_core::{Error, Failure, Knob, Name, Setting, TICKS_PER_SECOND};
@@ -14,6 +14,7 @@ use rendom_gpu::{Buffer, Kernel};
 use rendom_graph::{BufferId, Graph};
 use rendom_scene::{FrameState, Look, Scene};
 use rendom_shader::ShaderSource;
+use std::path::Path;
 use std::collections::BTreeMap;
 
 /// Bytes of `Cell` times `PARTS`, of `Border` and of `Air2` in slang/styles/records.slang.
@@ -575,6 +576,8 @@ pub struct Last<'a> {
     film: Film<'a>,
     gather: Kernel,
     last: Kernel,
+    /// Behind the names of its shader.
+    numbers: Numbers,
     copies: Option<Buffer>,
 }
 
@@ -619,8 +622,9 @@ impl<'a> Last<'a> {
                 bits => source.define("COPY_BITS", bits),
             }
         };
-        let last = source("last").with_file("names.slang", (film.names)(film.scene, Some(&look))?);
-        let last = match film.scene.film.picture_file() {
+        let last = source("last");
+        let names = |file: &Path| (film.names)(film.scene, Some(&look), file, film.folder);
+        let (last, names) = match film.scene.film.picture_file() {
             Some(file) => {
                 let path = film.folder.join(file);
                 if !path.is_file() {
@@ -631,21 +635,25 @@ impl<'a> Last<'a> {
                         "write the file, or correct its name; it is relative to the scene file",
                     ));
                 }
-                last.with_file("film_picture.slang", include(&path))
-                    .include_dir(path.parent().unwrap_or(film.folder))
+                let last = last
+                    .with_file("film_picture.slang", include(&path))
+                    .include_dir(path.parent().unwrap_or(film.folder));
+                (last, names(&path)?)
             }
             None => {
                 let name = film.scene.film.picture.as_deref().unwrap_or_default();
                 let style = STYLES.iter().find(|s| s.name == name);
                 let file = style.expect("settings has seen it").file;
                 // it lies beside `last.slang`
-                last.with_file("film_picture.slang", format!("#include \"{file}.slang\"\n"))
+                let last = last.with_file("film_picture.slang", format!("#include \"{file}.slang\"\n"));
+                (last, names(Path::new(&format!("{SLANG_FOLDER}/styles/{file}.slang")))?)
             }
         };
         Ok(Some(Self {
             film,
             gather: compile(&source("gather"))?,
-            last: compile(&last)?,
+            last: compile(&last.with_file("names.slang", names.text))?,
+            numbers: names.numbers,
             copies: None,
         }))
     }
@@ -732,7 +740,7 @@ impl<'a> Last<'a> {
     ) -> Result<Finished, Error> {
         let look =
             settings(self.film.scene, &Self::tracks(state, held))?.expect("Last::new has seen it");
-        let values = list(g, "film values", &(self.film.values)(state, Some(&look)));
+        let values = list(g, "film values", &(self.numbers)(state, Some(&look)));
         let constants = PictureFrame {
             size,
             samples: samples as f32,

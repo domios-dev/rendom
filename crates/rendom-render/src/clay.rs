@@ -11,7 +11,8 @@ use crate::parts::{Film, Geometry as _, Moment, Mover, Pieces, World, card_tick}
 use crate::pictures::Pictures;
 use crate::points::{self, Clouds};
 use crate::quality::Quality;
-use crate::shaders::{Cost, Shaders, names, values};
+use crate::names::names;
+use crate::shaders::{Cost, Shaders};
 use crate::simple::geometry::{Geometry, field_box, upload};
 use crate::simple::mover;
 use crate::values::Values;
@@ -116,6 +117,8 @@ pub(crate) struct Clay<'a> {
     points: Option<(Clouds, Kernel)>,
     rays: Kernel,
     field: Option<Kernel>,
+    /// The values behind the names of the film's field.
+    numbers: Option<rendom_look::Numbers>,
     shade: Kernel,
     layers: Kernel,
     colours: Vec<Colour>,
@@ -170,12 +173,16 @@ impl<'a> Clay<'a> {
         let baked = rendom_sim::open_as_it_is(scene, film.time, film.folder)?;
         let mut world = World::new(&shaders, scene)?;
         world.attach(scene, &baked);
+        let mut numbers = None;
         let field = match &scene.film.distance {
             None => None,
             Some(file) => {
+                let path = shaders.film_file(file)?;
+                let names = names(scene, None, &path, film.folder)?;
+                numbers = Some(names.numbers);
                 let field = Field {
-                    files: vec![("names.slang".into(), names(scene, None)?)],
-                    ..Field::new(shaders.film_file(file)?)
+                    files: vec![("names.slang".into(), names.text)],
+                    ..Field::new(path)
                 };
                 let source = with_field(shaders.engine("clay_field.slang"), Some(&field));
                 Some(shaders.kernel(&source.map_err(of_card)?)?)
@@ -203,6 +210,7 @@ impl<'a> Clay<'a> {
             points,
             rays,
             field,
+            numbers,
             shade,
             layers,
             colours: colours(film),
@@ -277,7 +285,8 @@ impl<'a> Clay<'a> {
         let light = normalize(add(add(scale(forward, -0.62), scale(right, -0.45)), scale(up, 0.65)));
         // a distance function that reads no track has no place for them
         let reads = self.field.as_ref().filter(|kernel| kernel.layout().param("film_values").is_some());
-        let film_values = reads.map(|_| upload(&mut passes, "values", &values(&state, None)));
+        let numbers = reads.and(self.numbers.as_ref());
+        let film_values = numbers.map(|numbers| upload(&mut passes, "values", &numbers(&state, None)));
         let colours = upload(&mut passes, "colours", &self.colours);
         let sum = passes.temp_buffer("sum", 12 * pixels);
         let picture = passes.temp_buffer("picture", 12 * pixels);

@@ -24,6 +24,7 @@ mod size;
 mod speed;
 mod table;
 mod variant;
+mod watch;
 mod words;
 
 use crate::table::Command;
@@ -53,6 +54,7 @@ pub const GROUPS: &[&[Command]] = &[
     sheet::COMMANDS,
     compare::COMMANDS,
     variant::COMMANDS,
+    watch::COMMANDS,
 ];
 
 /// Film time from `--time FILE`, or from `clock.json` beside the scene, or from `time.json` there

@@ -59,6 +59,8 @@ pub struct Quality {
 impl Quality {
     /// The name to take when nobody gives one.
     pub const DEFAULT: &str = "draft";
+    /// The quickest: shapes without looks and light.
+    pub const CLAY: &str = "clay";
     /// The one a finished film is drawn with.
     pub const FILM: &str = "final";
 
