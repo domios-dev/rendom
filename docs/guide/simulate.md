@@ -30,7 +30,7 @@ Bake again after a change of stones, ground or values (`cache.outdated`); camera
 
 ## Picture
 
-Run `rendom guide simulate --picture` to write `simulate.png` from the example above (the round tower bursting, its stones in the air and on the ground).
+Run `rendom guide simulate --picture` to write `simulate.png` from the example above (the round tower blown at its right foot, leaning and breaking into lumps).
 
 ## Usual mistake
 
