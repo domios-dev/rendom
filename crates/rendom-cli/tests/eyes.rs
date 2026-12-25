@@ -378,15 +378,15 @@ fn knob_sheet_works_for_look_operator_and_part_without_changing_scene() {
             "RED LINE: knob {spec} low and high look the same (max_diff={max_diff})"
         );
         if spec == "sun.strength" {
-            // Range goes to 1000 while HIGH is capped at 4x default: sheet must explain why!
+            // Range goes to 30 while HIGH is capped at 4x default: sheet must explain why!
             let note = env["data"]["range_note"]
                 .as_str()
                 .expect("capped knob sheet must explain range_note");
-            assert!(note.contains("1000"), "range_note must mention full range: {note}");
+            assert!(note.contains("30"), "range_note must mention full range: {note}");
             let hi_note = env["data"]["values"][2]["note"]
                 .as_str()
                 .expect("HIGH tile must carry note when capped");
-            assert!(hi_note.contains("1000"), "HIGH tile note must mention full range: {hi_note}");
+            assert!(hi_note.contains("30"), "HIGH tile note must mention full range: {hi_note}");
         }
         let img = read_png(&dir.path().join(out_name)).expect("sheet PNG readable");
         assert!(img.width() > 400 && img.height() > 200);
@@ -985,8 +985,18 @@ fn soaked_knob_window_presets_multi_look_shorthand_and_scene_show_defaults() {
     }
     let pane_knobs = rendom_look::knobs("material.pane");
     let warmth_see = &pane_knobs.iter().find(|k| k.name == "warmth").unwrap().see;
-    assert!(warmth_see.contains("1900") && warmth_see.contains("3300") && warmth_see.contains("5200"));
-    for (name, min_k, max_k) in [("candle_window", 3200.0, 3600.0), ("amber_window", 2900.0, 3300.0)] {
+    assert!(
+        warmth_see.contains("1900")
+            && warmth_see.contains("2500")
+            && warmth_see.contains("5200")
+            && warmth_see.contains("8500"),
+        "pane warmth see must describe untinted Kelvin scale: {warmth_see}"
+    );
+    for (name, min_k, max_k) in [
+        ("candle_window", 2350.0, 2700.0),
+        ("amber_window", 1950.0, 2200.0),
+        ("cool_window", 7500.0, 9500.0),
+    ] {
         let p = rendom_shading::presets::find(name).unwrap();
         let w = p
             .values
@@ -998,9 +1008,32 @@ fn soaked_knob_window_presets_multi_look_shorthand_and_scene_show_defaults() {
             .unwrap();
         assert!(
             (min_k..=max_k).contains(&w),
-            "preset {name} warmth {w} should sit in calibrated golden band {min_k}..{max_k}"
+            "preset {name} warmth {w} should sit in untinted band {min_k}..{max_k}"
         );
     }
+
+    // 2b. Table per-piece colour tint is surfaced on both `scene show <thing or look>` and `sheet --knob`!
+    let tower_scene = repo_root().join("films/tower/tower.scene.json");
+    let tower_str = tower_scene.to_string_lossy().to_string();
+    let show_obj = run_rendom(
+        &["scene", "show", "--scene", &tower_str, "tower_windows_lit"],
+        None,
+    );
+    assert_eq!(show_obj.code, 0, "{}", show_obj.stdout);
+    let show_obj_env = env_json(&show_obj);
+    let obj_tint = &show_obj_env["data"]["table_colour_tint"];
+    assert_eq!(obj_tint["object"], "tower_windows_lit");
+    assert_eq!(obj_tint["rows"], 27);
+    assert!(obj_tint["mean"][2].as_f64().unwrap() < 0.1, "expected orange mean tint: {obj_tint}");
+    assert!(obj_tint["clear"].as_str().unwrap().contains("rendom table set"));
+
+    let show_look = run_rendom(&["scene", "show", "--scene", &tower_str, "tower_pane"], None);
+    assert_eq!(show_look.code, 0, "{}", show_look.stdout);
+    let show_look_env = env_json(&show_look);
+    let look_tints = show_look_env["data"]["table_colour_tints"].as_array().unwrap();
+    assert_eq!(look_tints.len(), 1);
+    assert_eq!(look_tints[0]["object"], "tower_windows_lit");
+    assert!(look_tints[0]["clear"].as_str().unwrap().contains("rendom table set"));
 
     // 3. Multi-look knob sheet, wildcard & shorthand paths in `scene set` and `variant new`,
     //    and `scene show <look>` with defaults included and marked

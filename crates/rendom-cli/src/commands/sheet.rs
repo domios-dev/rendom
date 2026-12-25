@@ -4,8 +4,8 @@
 
 use crate::commands::draw::{film_time, open_gpu, render_frames, render_value_at, resolve_frame, resolve_quality};
 use crate::commands::knobs::{
-    KnobTarget, ResolvedKnob, apply_all_in_memory, choose_samples, format_setting, resolve_knobs,
-    setting_to_json,
+    KnobTarget, ResolvedKnob, TableTint, apply_all_in_memory, choose_samples, detect_table_tints,
+    format_setting, knob_multiplied_by_table_colour, resolve_knobs, setting_to_json,
 };
 use crate::commands::probe::{SCENE, TIME};
 use crate::commands::words::{Words, file, tidy};
@@ -589,6 +589,18 @@ fn run_knob_sheet(words: &Words) -> Answer {
     };
 
     let better = suggest_better_view(&base_loaded.scene, &written, &time, &resolved_list, frame_idx);
+    let table_tints = collect_knob_table_tints(&base_loaded.scene, &path, &resolved_list);
+    let tint_note = if table_tints.is_empty() {
+        None
+    } else {
+        Some(
+            table_tints
+                .iter()
+                .map(TableTint::summary_text)
+                .collect::<Vec<_>>()
+                .join(" | "),
+        )
+    };
 
     let opts = KnobSheetOptions {
         target: target_label.clone(),
@@ -600,6 +612,7 @@ fn run_knob_sheet(words: &Words) -> Answer {
         at: Some(at_raw.to_owned()),
         current: current_label,
         range_note: chosen.range_note.clone(),
+        tint_note,
         better_view: Some(better.message.clone()),
         ..Default::default()
     };
@@ -652,11 +665,22 @@ fn run_knob_sheet(words: &Words) -> Answer {
     {
         obj.insert("better_view".into(), Value::String(hint.clone()));
     }
+    if !table_tints.is_empty()
+        && let Some(obj) = data.as_object_mut()
+    {
+        obj.insert(
+            "table_tint".into(),
+            Value::Array(table_tints.iter().map(TableTint::to_json).collect()),
+        );
+    }
     let mut next = Vec::new();
     if built.data.barely_visible
         && let Some(retry_at) = better.retry_at
     {
         next.push(format!("rendom sheet --knob {spec} --at {retry_at}"));
+    }
+    for tint in &table_tints {
+        next.push(tint.clear_command.clone());
     }
     let next_set_target = if resolved_list.len() == 1 {
         primary.set_path.clone()
@@ -668,6 +692,35 @@ fn run_knob_sheet(words: &Words) -> Answer {
         next_set_target, high_val
     ));
     Ok((tidy(data), next))
+}
+
+fn collect_knob_table_tints(
+    scene: &rendom_scene::Scene,
+    scene_path: &Path,
+    resolved_list: &[ResolvedKnob],
+) -> Vec<TableTint> {
+    let mut found = Vec::new();
+    for resolved in resolved_list {
+        let KnobTarget::Look { look_name } = &resolved.target else {
+            continue;
+        };
+        let Some((_, look)) = scene
+            .looks
+            .iter()
+            .find(|(k, _)| k.as_str() == look_name.as_str())
+        else {
+            continue;
+        };
+        if !knob_multiplied_by_table_colour(look.kind.as_str(), resolved.knob.name.as_ref()) {
+            continue;
+        }
+        for tint in detect_table_tints(scene, scene_path, None, Some(look_name)) {
+            if !found.iter().any(|t: &TableTint| t.object == tint.object) {
+                found.push(tint);
+            }
+        }
+    }
+    found
 }
 
 struct BetterView {

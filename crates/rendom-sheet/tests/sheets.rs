@@ -576,6 +576,7 @@ fn knob_sheet_renders_low_default_high_and_reports_difference() {
         at: Some("0f".into()),
         current: Some("0.7 share".into()),
         range_note: Some("HIGH chosen at 4x default (range goes to 1000)".into()),
+        tint_note: None,
         better_view: None,
         tile_width: 240,
         padding: 12,
