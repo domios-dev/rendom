@@ -92,7 +92,7 @@ elif MOVE:
         thing["build"]["operators"] = [{"name": "push", "operator": "noise", "set": {"amount": 0.3, "period": 1.5, "swirl": 3}}]
 
 look = lambda kind, **values: {"kind": kind, "values": values}
-ground = {"name": "ground", "class": "stage", "size": [160, 160, 0.2], "at": [0, 40, -0.1], "look": "earth", "build": {"kind": "plane"}}
+ground = {"name": "ground", "class": "stage", "size": [4000, 4000, 0.2], "at": [0, 0, -0.1], "look": "earth", "build": {"kind": "plane"}}
 scene = {
     "schema": "rendom.scene/1", "name": "shapes", "frame": [1080, 1920], "seed": 11,
     **({"film": {"distance": "one.slang"}} if ONE else {}),
@@ -106,7 +106,7 @@ scene = {
         "sky": look("light.sky", low=[0.4, 0.5, 0.62], high=[0.12, 0.22, 0.42], fill=[0.16, 0.19, 0.25])},
     "tracks": tracks,
     "shots": [{"name": "s1", "from": 0, "to": SECONDS, "shutter": 0.5 if MOVE else 0,
-               "camera": [{"at": 0, "pos": [0, -30, 25], "target": [0, 19, 3], "vfov": 52}]}],
+               "camera": [{"at": 0, "pos": [-9, -30, 21], "target": [-0.5, 14, 1], "vfov": 47}]}],
 }
 (HERE / "shapes.scene.json").write_text(json.dumps(scene, indent=1), encoding="utf-8", newline="\n")
 (HERE / "time.json").write_text(json.dumps({"rate": [24, 1], "end": round(48000 * SECONDS), "strikes": {}}), encoding="utf-8", newline="\n")
