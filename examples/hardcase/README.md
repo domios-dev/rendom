@@ -38,7 +38,7 @@ What the dust costs in a frame, next to the rough numbers of `docs/measurements.
 | moving stones and grains (`move`) | 3.5 ms | 11.4 ms | 0.6 ms, stones alone |
 | memory of the dust | 455 MB | 1,416 MB | 41 MB |
 
-A grain with a real footprint, drawn as a stroke and blurred by the lens, costs forty times a grain of four pixels. A million stones are quicker than a hundred thousand: `trace` and `shadow` take 333 instead of 511 ms, probably because near stones hide what lies behind them. They cost what question 9 said: `build` 37 ms and `move` 4 ms a frame, against 5 and 1 ms.
+A grain with a real footprint, drawn as a stroke and blurred by the lens, costs forty times a grain of four pixels. A million stones are quicker than a hundred thousand: `trace` and `shadow` take 333 instead of 511 ms, probably because near stones hide what lies behind them. What they cost by themselves is as question 9 said, some 2 ms for each sample: `build` 37 ms and `move` 4 ms a frame, against 5 and 1 ms for a hundred thousand.
 
 **Limits.** All of this fits: a million flying stones take 2.5 of 24.5 GB. The next borders are in the engine and not in the card:
 
