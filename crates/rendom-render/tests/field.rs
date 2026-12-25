@@ -126,7 +126,9 @@ fn stones_meet_the_field_of_the_film_as_they_meet_the_same_plain_shape() {
         [met / 2, met * 99 / 100, met - 1].map(|n| all[n])
     });
     println!("{met} times led; half, 99 %, all within: film {film:?} mm, the plain ball beside the processor {measure:?} mm");
-    assert!(met > 4_000 && film[0] < 0.25 && film[1] < 2.0 && film[2] < 20.0);
+    // The way out is measured by six questions to the field, not known as for the plain ball. Whoever slides long, or meets
+    // the ball head on, adds up more of that than the 0.25 mm of all other operators.
+    assert!(met > 4_000 && film[1] < 0.25 && film[2] < 1.0, "{film:?}");
 }
 
 #[test]

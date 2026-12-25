@@ -48,13 +48,18 @@ float4 fieldOut(Shape shape, float3 place, int tick)
 #if FIELD
     FilmMoment now = { tick, moment.frame };
     float3 wide = abs(place);
-    // smaller, and the last bits of the four distances would turn the way
-    float e = max(2e-3, 2e-5 * max(wide.x, max(wide.y, wide.z)));
+    // How far apart the questions are hangs on how large the thing is: nearer, and the last bits of the distances turn the
+    // way; farther, and what is round looks flat. A hundredth of a radius is best for both.
+    float e = max(4e-3 * max(size.x, max(size.y, size.z)), 2e-5 * max(wide.x, max(wide.y, wide.z)));
+    e = max(e, 1e-4);
     float3 slope = float3(0.0);
-    for (uint i = 0; i < 4; i++)     // the corners of a tetrahedron
+    // In opposite pairs: four corners of a tetrahedron would be cheaper, but where a surface is round they lean to one side
+    // by `e` / radius, and over a slide that makes millimetres.
+    for (uint axis = 0; axis < 3; axis++)
     {
-        float3 to = float3((i & 1) != 0 ? 1.0 : -1.0, (i & 2) != 0 ? 1.0 : -1.0, i == 0 || i == 3 ? 1.0 : -1.0);
-        slope += to * fieldAt(place + to * e, now).distance;
+        float3 to = float3(0.0);
+        to[axis] = e;
+        slope[axis] = fieldAt(place + to, now).distance - fieldAt(place - to, now).distance;
     }
     float steep = length3(slope);
     return float4(steep > 0.0 ? slope / steep : float3(0, 0, 1), fieldAt(place, now).distance);
@@ -89,7 +94,7 @@ float3 fieldOnto(Shape shape, float3 place, float room, int tick)
 float3 fieldClear(Shape shape, float3 place, float room, int tick)
 {
 #if FIELD
-    // most places are far away, and then the way out, four times as dear, is not needed
+    // most places are far away, and then the way out, seven times as dear, is not needed
     if (shape.kind == SHAPE_FILM && fieldFar(shape, place, tick) - room >= -CLOSE) return place;
 #endif
     for (uint i = 0; i < NEARER; i++)

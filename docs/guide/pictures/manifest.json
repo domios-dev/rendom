@@ -1,9 +1,9 @@
 {
   "breaking": {
-    "bytes": 44124,
-    "example_sha256": "dc4405b1b9411ff1b44ea8472949f1d04e2d350a958a3002982fe584898a8830",
-    "height": 347,
-    "width": 195
+    "bytes": 45462,
+    "example_sha256": "ff59dc9762f86418f73819686536a5fdf5b59090bb2c7ae9cf1b9c4bd37d0779",
+    "height": 295,
+    "width": 166
   },
   "camera": {
     "bytes": 47404,

@@ -420,3 +420,28 @@ fn too_much_is_refused() {
         assert!(!error.next.is_empty());
     }
 }
+
+/// The word `into` says how the parts look, not how large they are: both ways are fine at the blow and coarse far away.
+#[test]
+fn blocks_grow_outwards_like_bodies() {
+    let slab = blocks(1).with("full_size", Column::Vec3(vec![[4.0, 0.4, 4.0]]));
+    let slab = slab.with("rest_place", Column::Vec3(vec![[0.0; 3]])).with("rest_turn", Column::Turn(vec![[0.0, 0.0, 0.0, 1.0]]));
+    let blow = Blow { from: [-2.0, -1.0, -2.0], reach: 1.5, grows: 4.0 };
+    let counts = WAYS.map(|way| {
+        let how = Fracture { way, grain: 0.12, blow: Some(blow), ..Fracture::default() };
+        let made = fracture(&slab, &[], object(), &how, &|_| true).unwrap().table;
+        let mean = |near: bool| {
+            let rows = made.vec3s("rest_place").unwrap().iter().zip(made.vec3s("full_size").unwrap());
+            let some: Vec<f32> = rows
+                .filter(|(p, _)| if near { p[0] + p[2] < -3.2 } else { p[0] + p[2] > 0.0 })
+                .map(|(_, s)| s.iter().product::<f32>().cbrt())
+                .collect();
+            some.iter().sum::<f32>() / some.len() as f32
+        };
+        println!("{way:?}: {} parts, {:.3} m near, {:.3} m far", made.rows(), mean(true), mean(false));
+        assert!(mean(false) > 1.8 * mean(true));
+        made.rows() as f32
+    });
+    let more = counts[0] / counts[1];
+    assert!((0.4..2.5).contains(&more), "{counts:?}");
+}

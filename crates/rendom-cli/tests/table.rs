@@ -584,6 +584,11 @@ fn pebbles_lie_on_a_wall_by_one_command() {
     let up = object["at"][2].as_f64().unwrap() as f32;
     let high = table.vec3s("rest_place").unwrap().iter().filter(|place| (up + place[2] - 3.0).abs() < 0.12).count();
     assert!((60..=130).contains(&high), "{high} of {}", table.rows());
+    assert_eq!(object["into"], json!(["keep"]));
+    let more = ["table", "make", "leaves", "--builtin", "scatter", "with.on=keep", "with.up=0.7", "into=[\"snow\"]"];
+    let (code, made) = run(&more);
+    assert_eq!(code, 0, "{made}");
+    assert_eq!(object_of(&folder, "leaves")["into"], json!(["snow", "keep"]));
     let (code, wrong) = run(&["table", "make", "ash", "--builtin", "scatter", "with.on=kep"]);
     assert_ne!(code, 0);
     assert!(wrong["error"].to_string().contains("keep"), "{wrong}");

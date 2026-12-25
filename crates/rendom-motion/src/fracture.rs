@@ -665,18 +665,22 @@ fn parts(block: &PieceRest, body: Option<&Body>, how: &Fracture) -> Result<Vec<P
     let too_many = |count: f64| {
         Err(refused(
             "fracture.too_many",
-            format!("piece {} would have {count:.0} parts, at most {MOST_PARTS}", block.id),
+            format!("piece {} would have {count:.0} parts or more, at most {MOST_PARTS}", block.id),
             "give a larger grain",
         ))
     };
     match how.way {
         Way::Blocks => {
-            let count: f64 = half.iter().map(|x| (2.0 * x / grain).round().max(1.0)).product();
-            if count > MOST_PARTS as f64 / 2.0 {
-                return too_many(count);
-            }
             let mut boxes = Vec::new();
-            halve(half.map(|x| -x), half, grain, f64::from(how.uneven), &mut dice, &mut boxes);
+            // as large as the grain is where the box comes nearest to the blow
+            let grain_of = |low: V, high: V| match struck {
+                Some((_, from)) => grain_at(std::array::from_fn(|i| from[i].clamp(low[i], high[i]))),
+                None => grain,
+            };
+            halve(half.map(|x| -x), half, &grain_of, f64::from(how.uneven), &mut dice, &mut boxes);
+            if boxes.len() > MOST_PARTS {
+                return too_many(boxes.len() as f64);
+            }
             let one = |(low, high): (V, V)| {
                 if body.is_none() {
                     return Some(Part {
@@ -800,11 +804,19 @@ fn few_faces(part: Solid, skin: &[Plane], tiny: f64, all: &mut Vec<Part>) {
 }
 
 /// Cuts a block across its longest side until all are about as large as the grain.
-fn halve(low: V, high: V, grain: f64, uneven: f64, dice: &mut Dice, all: &mut Vec<(V, V)>) {
+fn halve(
+    low: V,
+    high: V,
+    grain: &dyn Fn(V, V) -> f64,
+    uneven: f64,
+    dice: &mut Dice,
+    all: &mut Vec<(V, V)>,
+) {
     let size = minus(high, low);
     let axis = (0..3).fold(0, |a, b| if size[b] > size[a] { b } else { a });
-    let count = (size[axis] / grain).round();
-    if count < 2.0 {
+    let count = (size[axis] / grain(low, high)).round();
+    // one more than allowed is enough to refuse it
+    if count < 2.0 || all.len() > MOST_PARTS {
         all.push((low, high));
         return;
     }

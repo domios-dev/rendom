@@ -530,9 +530,13 @@ pub(super) fn lay(
             ("class", json!("free")),
             ("size_reason", json!("small things strewn over another one")),
             ("hangs", json!(format!("each one lies on {on}"))),
-            ("into", json!([on])),
         ] {
             given.entry(key).or_insert(value);
+        }
+        // whoever names more things to lie in still lies on this one
+        let into = given.entry("into").or_insert(json!([]));
+        if let Some(into) = into.as_array_mut().filter(|into| !into.contains(&json!(on))) {
+            into.push(json!(on));
         }
         vec![SceneOp::Add {
             collection: "objects".into(),
