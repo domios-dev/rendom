@@ -2522,7 +2522,11 @@ fn make_guide_pictures() {
             let env: Value = serde_json::from_str(last_stdout.as_deref().unwrap().trim()).unwrap();
             render_clock_card(&env)
         } else {
-            let png_path = match find_generated_png(temp.path()) {
+            // the example may draw several pictures; the last command tells which one it is about
+            let told = last_stdout.as_deref().and_then(|out| serde_json::from_str::<Value>(out.trim()).ok());
+            let told = told.and_then(|env| Some(temp.path().join(env["data"]["file"].as_str()?)));
+            let told = told.filter(|file| file.extension().is_some_and(|e| e == "png") && file.is_file());
+            let png_path = match told.or_else(|| find_generated_png(temp.path())) {
                 Some(p) => p,
                 None => {
                     if !temp.path().join("clock.json").exists()
