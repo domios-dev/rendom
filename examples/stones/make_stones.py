@@ -6,16 +6,21 @@
 
 All sizes in metres. The middle of the wall is at zero, the window looks to -Y.
 """
-import json, math, random, sys
+import itertools, json, math, random, sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 HERE = Path(__file__).parent
 OUT, THICK, COURSE, LONG, JOINT = 5.2, 0.5, 0.36, 0.74, 0.009       # wall: outer radius, depth, row, stone, gap
 WINDOW = dict(w=1.5, h=2.7, d=0.62, z=1.44, jamb=0.24, point=1.0)    # z: its foot
+STEP, SPLAY, SILL = 0.36, 0.45, 0.2      # of its stones: how high, how far they open to the front, the lowest
 SEEN = math.radians(62)                                             # only this much of the round is built
 WALL_TOP, SLOPE = 5.04, math.radians(58)
 dice = random.Random(7)
+
+
+def cross(a, b):
+    return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 
 
 def turn(yaw, lean=0.0):
@@ -184,25 +189,56 @@ def make_slates():
     return slates
 
 
-def make_mortar(reason):
-    """What lies in the joints of the window: the same frame once more, without gaps, each stone behind the faces of the
-    true one by the width of a bevel. Without it one looks through the open joints at the lit pane."""
-    w, back = WINDOW, 0.018
-    half, jamb = w["w"] / 2 - w["jamb"], w["jamb"]
-    radius = 2 * half * w["point"]
-    rise = lambda half, radius, jamb: math.sqrt((radius + jamb) ** 2 - (radius - half) ** 2)
-    spring = w["z"] + w["h"] - rise(half, radius, jamb)
-    # the arch keeps its middle, or its straight stones would look out from behind the true ones
-    half, radius, jamb = half + back, radius + back, jamb - 2 * back
-    foot = w["z"] + back
-    high = spring + rise(half, radius, jamb) - foot
-    deep = w["d"] - 2 * back
-    return {"name": "mortar", "look": "mortar", "hangs": "in the joints", **reason,
-            "size": [round(w["w"] - 2 * back, 4), round(deep, 4), round(high, 4)],
-            "at": [0, round(-OUT + 0.18, 4), round(foot + high / 2, 4)],
-            "build": {"kind": "pieces", "table": {"made_by": {"builtin": "window_frame", "with": {
-                "jamb": round(jamb, 4), "point": round(radius / (2 * half), 5), "course": 0.36,
-                "splay": round(0.45 * w["jamb"] / w["d"] * deep / jamb, 4), "sill": round(0.2 - 2 * back, 4), "joint": 0}}}}}
+def make_mortar():
+    """A layer in each joint of the window, 18 mm behind the faces of its stones: their bevels end there, and no chip
+    beside a joint shows it. Without it one looks through the open joints at the lit pane. The joints lie where the
+    table `window_frame` puts them."""
+    w, h, d, jamb = WINDOW["w"], WINDOW["h"], WINDOW["d"], WINDOW["jamb"]
+    back, thin, half, splay = 0.018, 0.006, w / 2 - jamb, SPLAY * jamb
+    radius = 2 * half * WINDOW["point"]
+    foot = WINDOW["z"]
+    spring = foot + h - math.sqrt((radius + jamb) ** 2 - (radius - half) ** 2)
+    mortar = Stones()
+
+    def layer(normal, distance, bounds):
+        """The thin plate on one plane, between bounds; both as direction and distance."""
+        planes = [(normal, distance + thin), ([-x for x in normal], thin - distance)] + bounds
+        planes += [([0, -1, 0], d / 2 - back), ([0, 1, 0], d / 2 - back)]
+        corners = []
+        for a, b, c in itertools.combinations(planes, 3):
+            bc, ca, ab = cross(b[0], c[0]), cross(c[0], a[0]), cross(a[0], b[0])
+            det = sum(x * y for x, y in zip(a[0], bc))
+            if abs(det) < 1e-9:
+                continue
+            p = [(a[1] * bc[k] + b[1] * ca[k] + c[1] * ab[k]) / det for k in range(3)]
+            if all(sum(x * y for x, y in zip(n, p)) < e + 1e-7 for n, e in planes):
+                corners.append(p)
+        low, high = [min(p[k] for p in corners) for k in range(3)], [max(p[k] for p in corners) for k in range(3)]
+        middle = [(a + b) / 2 for a, b in zip(low, high)]
+        faces = [[*(round(x, 6) for x in n), round(e - sum(x * y for x, y in zip(n, middle)), 6)] for n, e in planes]
+        mortar.add([middle[0], middle[1] - OUT + 0.18, middle[2]], [b - a for a, b in zip(low, high)], turn(0),
+                   mortar.shape(name="mortar", faces=faces))
+
+    rows = max(round((spring - foot - SILL) / STEP), 1)
+    arc = math.acos((radius - half) / (radius + jamb))
+    count = max(round(arc * (radius + jamb / 2) / STEP), 2)
+    for side in (-1, 1):
+        sides = [([side, 0, 0], w / 2 - back), ([-side, -splay / d, 0], -half - back - splay / 2)]
+        for row in range(rows + 1):
+            z = foot + SILL + row * (spring - foot - SILL) / rows
+            falls = splay if row == 0 else 0        # the sill falls towards the front
+            layer([0, -falls / d, 1], z - falls / 2, sides)
+        cx = side * (half - radius)
+        for i in range(1, count):
+            c, s = math.cos(i * arc / count), math.sin(i * arc / count)
+            here = side * c * cx + s * spring
+            layer([-side * s, 0, c], -side * s * cx + c * spring, [
+                ([side * c, 0, s], here + radius + jamb - back),
+                ([-side * c, -splay / d, -s], -here - radius - back - splay / 2), ([-side, 0, 0], 0)])
+    # the two halves of the arch meet in the middle
+    tip = lambda r: spring + math.sqrt(r ** 2 - (radius - half) ** 2)
+    layer([1, 0, 0], 0, [([0, 0, 1], tip(radius + jamb) - 2 * back), ([0, -splay / d, -1], -tip(radius) - 2 * back - splay / 2)])
+    return mortar.build(4)
 
 
 def scene(name, light, camera):
@@ -215,8 +251,8 @@ def scene(name, light, camera):
     objects.append({"name": "window", "look": "stone", "hangs": "in the wall", **reason, "size": [w["w"], w["d"], w["h"]],
                     "at": [0, round(-OUT + 0.18, 4), round(w["z"] + w["h"] / 2, 4)],
                     "build": {"kind": "pieces", "table": {"made_by": {"builtin": "window_frame", "with": {
-                        "jamb": w["jamb"], "point": w["point"], "course": 0.36, "splay": 0.45, "sill": 0.2, "joint": 0.005}}}}})
-    objects.append(make_mortar(reason))
+                        "jamb": w["jamb"], "point": w["point"], "course": STEP, "splay": SPLAY, "sill": SILL, "joint": 0.005}}}}})
+    objects.append({"name": "mortar", "look": "mortar", "hangs": "in the joints", **reason, **make_mortar()})
     objects.append({"name": "pane", "look": "pane", "hangs": "in the frame", **reason, "size": [1.03, 0.04, 2.3], "at": [0, -OUT + 0.44, 2.72]})
     objects.append({"name": "inside", "look": "dark", **reason, "size": [5.4, 2.6, 6.0], "at": [0, -2.2, 3.0]})
     objects.append({"name": "attic", "look": "dark", **reason, "size": [4.4, 1.6, 2.6], "at": [0, -2.6, 7.3]})
