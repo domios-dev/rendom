@@ -906,13 +906,17 @@ struct Marched
     bool started;
     bool ran_out;
     float t;
+    // only if asked for
+    float3 normal;
+    FieldPoint point;
 };
 
 // Goes along the ray by the distance to the field until the sign changes, then finds the
 // place between the last two. So a hit is a place where the surface was really passed, not a place near it.
-Marched march(Ray ray, float most)
+// `look`: also the normal and what the film says of the place.
+Marched march(Ray ray, float most, bool look)
 {
-    Marched m = { false, false, false, 0.0 };
+    Marched m = {};
     float3 a = (params.field_low - ray.from) / ray.way, b = (params.field_high - ray.from) / ray.way;
     float3 near = min(a, b), far = max(a, b);
     for (uint i = 0; i < 3; i++)
@@ -928,60 +932,108 @@ Marched march(Ray ray, float most)
     m.started = true;
 
     FilmMoment moment = momentNow();
-    float d = fieldAt(ray.from + ray.way * t, moment).distance;
-    if (d < 0.0 && t > 0.0)          // the field sticks out of its box: show it cut, not hollow
+    // The function of the film stands here once, though it is asked for three reasons: the driver writes out every place
+    // where it stands, and that took most of the time a film needed to start.
+    uint asks = 0;                      // 0: the start, 1: a step, 2: a closer look, 3: beside the hit, 4: the hit
+    float ask = t, side = 1.0, d = 0.0, last = 0.0, shortest = 0.0, before = t;
+    uint i = 0, k = 0;
+    float3 place = ray.from + ray.way * ask, slope = float3(0.0), to = float3(0.0);
+    float e = 0.0;
+    [loop] while (true)
     {
-        m.hit = true;
-        m.t = t;
-        return m;
-    }
-    float side = d < 0.0 ? -1.0 : 1.0;   // a start inside looks for the way out
-    d *= side;
-    float before = t;
-    for (uint i = 0; i < params.steps; i++)
-    {
-        if (t >= end) return m;
-        before = t;
-        // At least a tenth of a pixel of a normal lens, and up to a whole one for a ray that
-        // runs along the surface for long. Only a corner thinner than this can be stepped over.
-        float patience = clamp(exp2((float(i) - 64.0) / 32.0), 1.0, 10.0);
-        float last = d, shortest = patience * max(1e-4, 3e-5 * (ray.travelled + t));
-        t = min(t + max(d, shortest), end);
-        d = side * fieldAt(ray.from + ray.way * t, moment).distance;
-        if (d < 0.0)
+        FieldPoint point = fieldAt(place, moment);
+        float there = point.distance;
+        if (asks >= 3)
         {
-            // after a long step, which only a field makes that promises too much, look closer
-            for (uint k = 0; k < 24 && t - before > 5.0 * shortest; k++)
+            if (asks == 4) { m.point = point; return m; }
+            slope += to * there;
+            k++;
+            if (k == 4)
             {
-                float middle = 0.5 * (before + t), there = side * fieldAt(ray.from + ray.way * middle, moment).distance;
-                if (there < 0.0) { t = middle; d = there; } else { before = middle; last = there; }
+                float length2 = dot(slope, slope);
+                m.normal = length2 > 0.0 ? slope / sqrt(length2) : float3(0, 0, 1);
+                asks = 4;
+                place = ray.from + ray.way * m.t;
+                continue;
             }
-            m.hit = true;
-            m.t = before + (t - before) * last / (last - d);     // the last bit is straight
-            return m;
         }
+        else
+        {
+            if (asks == 0)
+            {
+                if (there < 0.0 && t > 0.0)      // the field sticks out of its box: show it cut, not hollow
+                {
+                    m.hit = true;
+                    m.t = t;
+                }
+                side = there < 0.0 ? -1.0 : 1.0; // a start inside looks for the way out
+                d = there * side;
+                asks = 1;
+            }
+            else
+            {
+                there *= side;
+                if (asks == 1)
+                {
+                    d = there;
+                    if (d < 0.0) { asks = 2; k = 0; }
+                }
+                else
+                {
+                    if (there < 0.0) { t = ask; d = there; } else { before = ask; last = there; }
+                    k++;
+                }
+                if (asks == 2)
+                {
+                    // after a long step, which only a field makes that promises too much, look closer
+                    if (k < 24 && t - before > 5.0 * shortest)
+                    {
+                        ask = 0.5 * (before + t);
+                        place = ray.from + ray.way * ask;
+                        continue;
+                    }
+                    m.hit = true;
+                    m.t = before + (t - before) * last / (last - d);     // the last bit is straight
+                }
+                i++;
+            }
+            if (!m.hit)
+            {
+                if (i >= params.steps)
+                {
+                    if (t >= end) return m;
+                    // Out of steps. Within some pixels of the surface it counts as met: a wrong hit there is
+                    // less bad than a hole.
+                    m.ran_out = true;
+                    m.hit = d < 0.001 + 0.002 * (ray.travelled + t);
+                    m.t = t;
+                    if (!m.hit) return m;
+                }
+                else
+                {
+                    if (t >= end) return m;
+                    before = t;
+                    // At least a tenth of a pixel of a normal lens, and up to a whole one for a ray that
+                    // runs along the surface for long. Only a corner thinner than this can be stepped over.
+                    float patience = clamp(exp2((float(i) - 64.0) / 32.0), 1.0, 10.0);
+                    last = d;
+                    shortest = patience * max(1e-4, 3e-5 * (ray.travelled + t));
+                    t = min(t + max(d, shortest), end);
+                    ask = t;
+                    place = ray.from + ray.way * ask;
+                    continue;
+                }
+            }
+            if (!look) return m;
+            // the hit is found; now the slope around it
+            asks = 3;
+            k = 0;
+            float3 size = abs(ray.from + ray.way * m.t);
+            e = max(max(5e-4, 1.5e-4 * (ray.travelled + m.t)), 1e-5 * max(size.x, max(size.y, size.z)));
+        }
+        // the corners of a tetrahedron
+        to = float3((k & 1) != 0 ? 1.0 : -1.0, (k & 2) != 0 ? 1.0 : -1.0, k == 0 || k == 3 ? 1.0 : -1.0);
+        place = ray.from + ray.way * m.t + to * e;
     }
-    if (t >= end) return m;
-    // Out of steps. Within some pixels of the surface it counts as met: a wrong hit there is
-    // less bad than a hole.
-    m.ran_out = true;
-    m.hit = d < 0.001 + 0.002 * (ray.travelled + t);
-    m.t = t;
-    return m;
-}
-
-float3 fieldNormal(float3 place, float way_length)
-{
-    float3 size = abs(place);
-    float e = max(max(5e-4, 1.5e-4 * way_length), 1e-5 * max(size.x, max(size.y, size.z)));
-    FilmMoment moment = momentNow();
-    float3 slope = float3(0.0);
-    for (uint i = 0; i < 4; i++)     // the corners of a tetrahedron
-    {
-        float3 to = float3((i & 1) != 0 ? 1.0 : -1.0, (i & 2) != 0 ? 1.0 : -1.0, i == 0 || i == 3 ? 1.0 : -1.0);
-        slope += to * fieldAt(place + to * e, moment).distance;
-    }
-    float length2 = dot(slope, slope);
-    return length2 > 0.0 ? slope / sqrt(length2) : float3(0, 0, 1);
 }
 #endif

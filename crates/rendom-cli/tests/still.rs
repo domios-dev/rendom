@@ -90,6 +90,34 @@ fn one_command_gives_a_checked_picture_and_two_processes_the_same() {
     assert!(a == b, "two processes, two pictures");
 }
 
+/// Also in an order in which no film would run, and of two scenes on one card.
+#[test]
+fn several_from_one_start_are_the_pictures_they_are_alone() {
+    let other = copy("scene.json", "\"seed\": 11", "\"seed\": 12");
+    let folder = tempfile::tempdir().unwrap();
+    let scenes = [Path::new(FOLDER), other.path()].map(|scene| scene.join("scene.json"));
+    let [one, two] = scenes.each_ref().map(|scene| scene.to_str().unwrap());
+    let out = folder.path().join("{scene}/{frame}.png");
+    let words = ["frame", "--scene", one, "--scene", two, "--at", "26f", "--at", "22f,30f", "--out"];
+    let answer = rendom(&[&words[..], &[out.to_str().unwrap()]].concat());
+    assert_eq!(answer.code, 0, "{}", answer.envelope);
+    let frames = answer.envelope["data"]["frames"].as_array().unwrap();
+    let numbers: Vec<_> = frames.iter().map(|data| data["frame"].as_u64().unwrap()).collect();
+    assert_eq!(numbers, [26, 22, 30, 26, 22, 30]);
+    let starts = |who: &str| answer.log.lines().filter(|line| line.starts_with(who)).count();
+    assert_eq!((starts("gpu "), starts("shader ")), (1, 2), "{}", answer.log);
+
+    for (scene, number) in [(0, 22), (0, 30), (1, 26)] {
+        let alone = folder.path().join("alone.png");
+        let data = &frame(scenes[scene].parent().unwrap(), &format!("{number}f"), &alone).envelope["data"];
+        let same = frames[scene * 3..].iter().find(|data| data["frame"] == number).unwrap();
+        assert_eq!(data["tick"], same["tick"]);
+        let file = same["file"].as_str().unwrap();
+        assert!(file.ends_with(&format!("/{number:05}.png")), "{file}");
+        assert!(read_png(&alone).unwrap() == read_png(Path::new(file)).unwrap(), "{scene} {number}");
+    }
+}
+
 #[test]
 fn the_three_ways_to_write_a_time_mean_the_same_frame() {
     let folder = tempfile::tempdir().unwrap();
@@ -219,7 +247,13 @@ fn wrong_words_never_reach_the_card() {
     wrong("", 2, "cli.usage");
     wrong("--scene SCENE", 2, "cli.usage");
     wrong("--scene --at 0f", 2, "cli.usage");
-    wrong("--scene SCENE --at 0f --at 1f", 2, "cli.usage");
+    wrong("--scene SCENE --at 0f --at 1f --out a.png", 2, "cli.usage");
+    wrong("--scene SCENE --at 0f,1f --out {scene}.png", 2, "cli.usage");
+    wrong("--scene SCENE --at 0f,1f --out {frame}.png --linear a.exr", 2, "cli.usage");
+    wrong("--scene SCENE --scene SCENE --at 0f --out {scene}_{frame}.png", 2, "cli.usage");
+    wrong("--scene SCENE --at 24f,0.96,1.0", 2, "cli.usage");
+    wrong("--scene SCENE --at 0f,,1f", 2, "cli.usage");
+    wrong("--scene SCENE --at 0f,120f", 3, "clock.outside");
     wrong("--scene SCENE --at 0f --fast", 2, "cli.usage");
     wrong("--scene SCENE --at 0f --out a.jpg", 2, "cli.usage");
     wrong("--scene SCENE --at 0f --samples 0", 2, "cli.usage");

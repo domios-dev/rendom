@@ -34,9 +34,31 @@ unsafe extern "C" {
 }
 
 struct Session(*mut c_void);
-// SAFETY: Slang's global session may be used from any thread, but only from one at a time: it lives behind a mutex.
+// SAFETY: Slang's global session may be used from any thread, but only from one at a time: whoever compiles takes it out
+// of the list and puts it back.
 unsafe impl Send for Session {}
-static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+/// Sessions that nobody uses now. As many are opened as compile at once.
+static IDLE: Mutex<Vec<Session>> = Mutex::new(Vec::new());
+
+/// A session for one compile.
+struct Taken(Option<Session>);
+
+impl Taken {
+    fn new() -> Result<Self> {
+        let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        Ok(Self(Some(match idle {
+            Some(session) => session,
+            None => open(&tools_dir())?,
+        })))
+    }
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        idle.extend(self.0.take());
+    }
+}
 
 /// Is that what the library of [`RELEASE`] calls itself?
 fn is_release(version: &str) -> bool {
@@ -185,10 +207,7 @@ pub(crate) fn compile(
         alive: vec![],
     };
 
-    let mut session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
-    if session.is_none() {
-        *session = Some(open(&tools_dir())?);
-    }
+    let session = Taken::new()?;
     let request = Request {
         name: c"shader".as_ptr(),
         path: path.as_ptr(),
@@ -204,7 +223,7 @@ pub(crate) fn compile(
         load,
         emit,
     };
-    let ok = unsafe { rendom_slang_compile(session.as_ref().unwrap().0, &request) };
+    let ok = unsafe { rendom_slang_compile(session.0.as_ref().expect("taken above").0, &request) };
     Ok((ok != 0, user.out))
 }
 

@@ -93,24 +93,49 @@ float3 placeNext(Hit hit)
     // A field is a formula: the same spot is where the same pattern point is found again.
     // Newton's method; if it does not find the spot, only the camera's motion counts.
     FilmMoment then = { params.next_tick, params.frame + 1 };
-    if (fieldAt(hit.place, { params.tick, params.frame }).object != hit.object) return hit.place;
     float3 place = hit.place, size3 = abs(place);
     float noise = 5e-6 + 5e-7 * max(size3.x, max(size3.y, size3.z));
-    for (uint i = 0; i < 4; i++)
+    const float e = 0.01;
+    // The function stands here once and is asked in turn: 0 is it the same thing now, 1 the place, 2 to 4 beside it,
+    // 5 the last look. See `march`.
+    float3 miss = float3(0.0), middle = float3(0.0), beside[3] = { float3(0.0), float3(0.0), float3(0.0) };
+    uint asks = 0, i = 0;
+    [loop] while (true)
     {
-        FieldPoint here = fieldAt(place, then);
-        float3 miss = hit.pattern_point - here.pattern_point;
-        if (i == 0 && length(miss) < noise) return hit.place;   // it stands still
-        const float e = 0.01;
-        float3 x = (fieldAt(place + float3(e, 0, 0), then).pattern_point - here.pattern_point) / e;
-        float3 y = (fieldAt(place + float3(0, e, 0), then).pattern_point - here.pattern_point) / e;
-        float3 z = (fieldAt(place + float3(0, 0, e), then).pattern_point - here.pattern_point) / e;
-        float size = dot(x, cross(y, z));
-        if (abs(size) < 1e-3) return hit.place;
-        place += float3(dot(miss, cross(y, z)), dot(x, cross(miss, z)), dot(x, cross(y, miss))) / size;
+        float3 off = float3(asks == 2 ? e : 0.0, asks == 3 ? e : 0.0, asks == 4 ? e : 0.0);
+        FilmMoment moment = then;
+        if (asks == 0) { moment.tick = params.tick; moment.frame = params.frame; }
+        FieldPoint found = fieldAt(asks >= 2 && asks <= 4 ? place + off : place, moment);
+        if (asks == 0)
+        {
+            if (found.object != hit.object) return hit.place;
+            asks = 1;
+        }
+        else if (asks == 1)
+        {
+            middle = found.pattern_point;
+            miss = hit.pattern_point - middle;
+            if (i == 0 && length(miss) < noise) return hit.place;   // it stands still
+            asks = 2;
+        }
+        else if (asks <= 4)
+        {
+            beside[asks - 2] = (found.pattern_point - middle) / e;
+            asks++;
+            if (asks < 5) continue;
+            float3 x = beside[0], y = beside[1], z = beside[2];
+            float size = dot(x, cross(y, z));
+            if (abs(size) < 1e-3) return hit.place;
+            place += float3(dot(miss, cross(y, z)), dot(x, cross(miss, z)), dot(x, cross(y, miss))) / size;
+            i++;
+            if (i < 4) asks = 1;
+        }
+        else
+        {
+            if (found.object == hit.object && distance(found.pattern_point, hit.pattern_point) < 0.002) return place;
+            return hit.place;
+        }
     }
-    FieldPoint found = fieldAt(place, then);
-    if (found.object == hit.object && distance(found.pattern_point, hit.pattern_point) < 0.002) return place;
 #endif
     return hit.place;
 }

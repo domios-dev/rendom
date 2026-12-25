@@ -25,6 +25,7 @@ use rendom_scene::state_at;
 use rendom_sim::Bake;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Rays end here, in metres.
 const FARTHEST: f32 = 1e6;
@@ -120,6 +121,7 @@ pub(crate) struct Clay<'a> {
     colours: Vec<Colour>,
     shaders: Vec<(String, Digest)>,
     costs: Vec<Cost>,
+    waited: Duration,
     caches: Vec<Bake>,
     notes: Vec<String>,
     pictures: Arc<Pictures>,
@@ -183,21 +185,30 @@ impl<'a> Clay<'a> {
             None => None,
             Some(clouds) => Some((clouds, shaders.kernel(&shaders.engine("clay_points.slang"))?)),
         };
+        let movers = mover::movers(&mut shaders, &world, film)?;
+        let geometry = Geometry::bare(&mut shaders, &world, film)?;
+        let [rays, shade, layers] = ["clay_rays.slang", "clay.slang", "layers.slang"].map(|file| {
+            let source = shaders.engine(file);
+            shaders.kernel(&source)
+        });
+        let (rays, shade, layers) = (rays?, shade?, layers?);
+        let waited = shaders.wait()?;
         Ok(Self {
             film,
             quality,
             runner: Runner::new(gpu),
             values: Values::new(gpu, film, &world, &BTreeSet::new())?,
-            movers: mover::movers(&mut shaders, &world, film)?,
-            geometry: Geometry::bare(&mut shaders, &world, film)?,
+            movers,
+            geometry,
             points,
-            rays: shaders.kernel(&shaders.engine("clay_rays.slang"))?,
+            rays,
             field,
-            shade: shaders.kernel(&shaders.engine("clay.slang"))?,
-            layers: shaders.kernel(&shaders.engine("layers.slang"))?,
+            shade,
+            layers,
             colours: colours(film),
             shaders: shaders.files(),
-            costs: shaders.costs().to_vec(),
+            costs: shaders.costs(),
+            waited,
             caches: baked.bakes().to_vec(),
             notes: baked.notes().to_vec(),
             pictures,
@@ -209,8 +220,8 @@ impl<'a> Clay<'a> {
         &self.shaders
     }
 
-    pub(crate) fn costs(&self) -> &[Cost] {
-        &self.costs
+    pub(crate) fn costs(&self) -> (&[Cost], Duration) {
+        (&self.costs, self.waited)
     }
 
     pub(crate) fn caches(&self) -> &[Bake] {

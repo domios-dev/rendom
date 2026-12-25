@@ -28,7 +28,7 @@ fn draw(film: &common::film::Film, folder: &Path, quality: &Quality, frame: u32)
     let mut renderer = Renderer::new(&GPU, Film { scene: &scene, time: &time, folder }, quality).unwrap();
     let started = renderer.start(frame).unwrap();
     let drawn = renderer.finish(started).unwrap();
-    let names = renderer.costs().iter().map(|cost| cost.name.replace('\\', "/")).collect();
+    let names = renderer.costs().0.iter().map(|cost| cost.name.replace('\\', "/")).collect();
     (drawn, names, renderer.notes().to_vec())
 }
 

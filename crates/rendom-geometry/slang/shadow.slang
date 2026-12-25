@@ -30,7 +30,7 @@ bool isFree(Ray ray, inout Carving carving, inout bool marched, inout bool ran_o
     if (flew + stood != 0 && nearestPieces(ray, true, carving).row != NO_PIECE) return false;
 #endif
 #if FIELD
-    Marched m = march(ray, ray.farthest);
+    Marched m = march(ray, ray.farthest, false);
     marched = m.started;
     ran_out = m.ran_out;
     return !m.hit;

@@ -10,6 +10,7 @@ use rendom_core::{Digest, Error};
 use rendom_gpu::Device;
 use rendom_sim::Bake;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Draws the frames of one film in one quality.
 pub struct Renderer<'a>(Own<'a>);
@@ -54,8 +55,8 @@ impl<'a> Renderer<'a> {
         }
     }
 
-    /// What each shader has cost at the start.
-    pub fn costs(&self) -> &[Cost] {
+    /// What each shader has cost at the start, and how long all of them took together, side by side.
+    pub fn costs(&self) -> (&[Cost], Duration) {
         match &self.0 {
             Own::Full(own) => own.costs(),
             Own::Clay(own) => own.costs(),
