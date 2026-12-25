@@ -25,7 +25,7 @@ fn value<'a>(sampling: &'a mut Sampling, name: &str) -> &'a mut f32 {
 }
 
 /// Does the finish of the scene name this value, or does a track move it?
-fn named(scene: &Scene, value: &str) -> bool {
+pub(crate) fn named(scene: &Scene, value: &str) -> bool {
     let finish = scene
         .looks
         .iter()

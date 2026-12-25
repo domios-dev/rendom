@@ -311,10 +311,66 @@ pub struct Look {
     /// For a light or the moon: the object or group it stands behind, seen by the camera at the start of the shot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behind: Option<Name>,
+    /// The pictures or frames it shows, for a kind that shows some: `material.screen`. The last one that has begun is
+    /// seen. One alone stands without brackets.
+    #[serde(default, with = "pictures", skip_serializing_if = "Vec::is_empty")]
+    pub picture: Vec<Picture>,
     /// Values that differ from the default of the kind; all values of a look of the film.
     /// One number stands without brackets, `"roughness": 0.8`; brackets are read as well.
     #[serde(default, with = "numbers")]
     pub values: BTreeMap<Name, Vec<f32>>,
+}
+
+/// A picture out of a file, or a row of frames that runs with the time of the film. It says nothing about what it lies on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Picture {
+    /// Relative to the scene file: one PNG, or a folder with numbered PNGs and `pictures.json`.
+    pub source: String,
+    /// When its first frame is seen; without it from the beginning of the film. Before it there is no picture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<When>,
+    /// 1 is the rate of the source, 0.5 half as fast, 0 its first frame for ever.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub speed: f32,
+    /// How it lies on a face of another shape.
+    #[serde(default)]
+    pub fit: Fit,
+    /// What comes after its last frame.
+    #[serde(default)]
+    pub end: End,
+}
+
+fn one() -> f32 {
+    1.0
+}
+
+fn is_one(value: &f32) -> bool {
+    *value == 1.0
+}
+
+/// How a picture lies on a face that has another shape.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fit {
+    /// It fills the face; what does not fit is cut off on both sides alike.
+    #[default]
+    Fill,
+    /// All of it is seen, with dark bars beside it.
+    Whole,
+}
+
+/// What comes after the last frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum End {
+    /// The last frame stays.
+    #[default]
+    Hold,
+    /// It begins again.
+    Loop,
+    /// No picture.
+    Black,
 }
 
 impl Film {
@@ -322,6 +378,30 @@ impl Film {
     /// name without `.slang`.
     pub fn picture_file(&self) -> Option<&str> {
         self.picture.as_deref().filter(|p| p.ends_with(".slang"))
+    }
+}
+
+/// One picture as `{..}`, several as `[{..}, {..}]`.
+mod pictures {
+    use super::Picture;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde_json::Value;
+
+    pub fn serialize<S: Serializer>(pictures: &[Picture], to: S) -> Result<S::Ok, S::Error> {
+        match pictures {
+            [one] => one.serialize(to),
+            _ => pictures.serialize(to),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<Picture>, D::Error> {
+        // read as plain data first, so that a wrong word is named and not only refused
+        let written = match Value::deserialize(from)? {
+            Value::Array(all) => all,
+            one => vec![one],
+        };
+        let read = written.into_iter().map(serde_json::from_value);
+        read.collect::<Result<_, _>>().map_err(serde::de::Error::custom)
     }
 }
 

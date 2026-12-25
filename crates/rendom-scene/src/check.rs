@@ -83,6 +83,8 @@ fn files(scene: &Scene) -> Vec<(String, &str)> {
     for (name, look) in &scene.looks {
         let file = look.surface.iter();
         files.extend(file.map(|file| (format!("/looks/{name}/surface"), file.as_str())));
+        let picture = look.picture.iter();
+        files.extend(picture.map(|p| (format!("/looks/{name}/picture"), p.source.as_str())));
     }
     files
 }
@@ -720,6 +722,9 @@ pub(crate) fn check_time(scene: &Scene, time: &FilmTime) -> Vec<Error> {
             }
         }
     }
+    let pictures = scene.looks.values().flat_map(|look| &look.picture);
+    let starts = pictures.filter_map(|picture| picture.start.as_ref());
+    errors.extend(starts.filter_map(|start| start.resolve(&time.strikes).err()));
     let mut operators = engine_operators();
     operators.extend(scene.film.operators.iter().cloned());
     for object in &scene.objects {

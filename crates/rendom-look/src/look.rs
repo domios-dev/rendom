@@ -3,6 +3,7 @@
 use crate::SLANG_FOLDER;
 use crate::clusters::{Cluster, clusters};
 use crate::kinds::{self, Block, LookStage, Own};
+use crate::screen::{Pictures, Screen, screens};
 use bytemuck::{NoUninit, Pod, Zeroable};
 use rendom_core::math::{Turn, Vec3, dot, mix};
 use rendom_core::{
@@ -129,6 +130,8 @@ pub struct Moment<'a> {
     /// Values of the film for single pieces at this moment, one for each row, under the names of their buffers in the
     /// module `names`. Those of [`Look::piece_values`] have to be there; others do no harm.
     pub pieces: &'a [(String, BufferId)],
+    /// The pictures that screens show in this frame.
+    pub pictures: Pictures<'a>,
 }
 
 /// Bytes a memory takes for each pixel of one sample: `Remembered` in slang/look.slang.
@@ -518,6 +521,7 @@ enum Family {
     Water,
     Pane,
     Metal,
+    Screen,
     /// A look of the film with its own shader: place in the list of these looks.
     Film(u32),
 }
@@ -530,7 +534,16 @@ impl Family {
             Family::Water => 2,
             Family::Pane => 3,
             Family::Metal => 4,
+            Family::Screen => 1000,
             Family::Film(i) => 5 + i,
+        }
+    }
+    /// Which part of slang/surface.slang is compiled for it.
+    fn part(self) -> u32 {
+        match self {
+            Family::Film(_) => 5,
+            Family::Screen => 6,
+            _ => self.number(),
         }
     }
     fn pass(self) -> &'static str {
@@ -540,6 +553,7 @@ impl Family {
             Family::Water => "surface.water",
             Family::Pane => "surface.pane",
             Family::Metal => "surface.metal",
+            Family::Screen => "surface.screen",
             Family::Film(_) => "surface.film",
         }
     }
@@ -552,6 +566,7 @@ fn family(kind: &str) -> Option<Family> {
         "material.water" => Family::Water,
         "material.pane" => Family::Pane,
         "material.metal" => Family::Metal,
+        kinds::SCREEN => Family::Screen,
         _ => return None,
     })
 }
@@ -604,6 +619,7 @@ pub struct Look<'a> {
     families: BTreeMap<Name, Family>,
     film_looks: Vec<Name>,
     panes: Vec<Panes<'a>>,
+    screens: Vec<Screen>,
     faces: crate::shapes::Faces,
     /// No shader of the film asks for the time.
     timeless: bool,
@@ -699,6 +715,8 @@ struct Buffers {
     named: BufferId,
     slots: BTreeMap<u32, BufferId>,
     casts: BufferId,
+    screens: BufferId,
+    texels: BufferId,
     spots: BufferId,
     film: Vec<BufferId>,
     film_all: BufferId,
@@ -800,7 +818,7 @@ impl<'a> Look<'a> {
         let mut surfaces = Vec::new();
         for f in used {
             let mut s = source("surface")
-                .define("FAMILY", f.number().min(5))
+                .define("FAMILY", f.part())
                 .define("FAMILY_NUMBER", format!("{}u", f.number()))
                 .define("SHAPES", shapes);
             if let Family::Film(i) = f {
@@ -927,6 +945,7 @@ impl<'a> Look<'a> {
             families,
             film_looks,
             panes,
+            screens: screens(film.scene)?,
             faces,
             timeless,
             copies: None,
@@ -1117,6 +1136,13 @@ impl<'a> Look<'a> {
         toward(&mut sky.glow, sky.dawn_glow);
         toward(&mut sky.fill, sky.dawn_fill);
         toward(&mut set.fog.colour, set.fog.dawn_colour);
+        let post = self.finish_values(m.state)?.0;
+        let shown = self.screens.iter().map(|screen| {
+            let pictures = m.pictures.shown.iter();
+            let picture = pictures.clone().find(|(look, _)| *look == screen.look);
+            screen.at(&blocks[&screen.look].own.screen, &post, picture.map(|(_, at)| *at))
+        });
+        let shown: Vec<_> = shown.collect();
         // a body in a copy that light does not notice runs with the time like any such thing
         let small = |o: &Object| !o.casts && matches!(o.build, rendom_scene::Build::Copies { .. });
         let unlit_copies = scene.objects.iter().any(small);
@@ -1129,7 +1155,11 @@ impl<'a> Look<'a> {
                 Some(Named {
                     object: o.id().0,
                     family: self.families.get(&o.look)?.number(),
-                    slot: slots.get(&o.look).copied().unwrap_or(0),
+                    // each thing has a screen of its own size, so they are counted by things
+                    slot: match self.screens.iter().position(|s| s.object == o.name) {
+                        Some(screen) => screen as u32,
+                        None => slots.get(&o.look).copied().unwrap_or(0),
+                    },
                     snow: snow.get(&o.look).copied().unwrap_or(0.0),
                     unlit: u32::from(unlit),
                 })
@@ -1152,6 +1182,8 @@ impl<'a> Look<'a> {
                 (4, list(g, "metals", &metals)),
             ]),
             casts: list(g, "casts", &casts),
+            screens: list(g, "screens", &shown),
+            texels: m.pictures.texels.unwrap_or_else(|| list(g, "no pictures", &[0u32])),
             spots: list(g, "spots", &spots),
             film,
             film_all: list(g, "film values", &(self.film.values)(m.state, None)),
@@ -1637,6 +1669,8 @@ impl<'a> Look<'a> {
                     .read("shape_rows", v.shape_rows)
                     .read("shape_faces", v.shape_faces)
                     .read("casts", v.casts)
+                    .read("screens", v.screens)
+                    .read("texels", v.texels)
                     .read("film_values", values);
                 for (number, name) in ["plains", "stones", "waters", "panes", "metals"]
                     .iter()
@@ -2127,14 +2161,31 @@ fn finish_values(
 ) -> Result<(rendom_shading::Post, kinds::Sampling), Error> {
     let mut looks = scene.looks.iter();
     let found = looks.find(|l| l.1.kind.as_str() == "picture.finish");
+    // A colour that has paled comes back by no light, so a film that shows pictures keeps bright colours as they are,
+    // on the screen and in its mirror image, unless its finish says otherwise.
+    let shows = |o: &Object| {
+        let look = scene.looks.get(&o.look);
+        look.is_some_and(|look| look.kind.as_str() == kinds::SCREEN)
+    };
+    let keeps = scene.objects.iter().chain(scene.model_objects()).any(shows);
+    let settle = |mut post: rendom_shading::Post| {
+        let free = |value: &str| keeps && !crate::speed::named(scene, value);
+        if free("fade_colour") {
+            post.fade_colour = 0.0;
+        }
+        if free("saturation") {
+            post.saturation = 1.0;
+        }
+        post
+    };
     let Some((name, look)) = found else {
         let mut sampling = Own::default().finish;
         crate::speed::settle(scene, &mut sampling);
-        return Ok((rendom_shading::Look::default().post, sampling));
+        return Ok((settle(rendom_shading::Look::default().post), sampling));
     };
     let mut block = kinds::block(name, look, &state.values)?;
     crate::speed::settle(scene, &mut block.own.finish);
-    Ok((block.shading.post, block.own.finish))
+    Ok((settle(block.shading.post), block.own.finish))
 }
 
 /// Does the value `bake` of the finish ask for baked light at this moment?

@@ -4,7 +4,7 @@ mod common {
     pub mod film;
 }
 
-use common::film::{Film, film, with_shaders};
+use common::film::{Film, film, with_screen, with_shaders};
 use rendom_core::random;
 use rendom_core::{Column, Digest, FilmTime, Table, Tick, time::sample_tick};
 use rendom_gpu::{Device, DeviceOptions};
@@ -57,6 +57,7 @@ fn inputs<'a>(
         shaders,
         quality,
         caches: &[],
+        pictures: rendom_render::Pictures::none(),
         engine: ENGINE,
         tracing: TRACING,
     }
@@ -138,7 +139,7 @@ mod identity {
 
     /// Changes something; says what. It may be nothing a film allows: then the film refuses it.
     fn change(dice: &mut Dice, film: &mut Film) -> String {
-        let which = dice.below(16);
+        let which = dice.below(17);
         let scene = &mut film.scene;
         let any = |dice: &mut Dice, scene: &mut Value, wanted: &dyn Fn(&str) -> bool| {
             let mut all = Vec::new();
@@ -214,8 +215,33 @@ mod identity {
                 *value = json!(value.as_i64().unwrap() + by);
                 format!("{path} by {by}")
             }
-            13 if !film.files.is_empty() => {
-                let names: Vec<String> = film.files.keys().cloned().collect();
+            15 => match dice.below(4) {
+                0 => {
+                    let names: Vec<String> = film.pictures.keys().cloned().collect();
+                    let name = dice.of(&names).clone();
+                    film.pictures.insert(name.clone(), dice.next());
+                    format!("picture {name}")
+                }
+                1 => {
+                    let speed = json!(*dice.of(&[0.0, 0.4, 0.5, 1.0, 2.0]));
+                    scene["looks"]["show"]["picture"][1]["speed"] = speed.clone();
+                    format!("speed of the video {speed}")
+                }
+                2 => {
+                    let start = json!(*dice.of(&["wall.hit", "wall.hit+0.2", "tower.up", "crash-0.1"]));
+                    scene["looks"]["show"]["picture"][1]["start"] = start.clone();
+                    format!("start of the video {start}")
+                }
+                _ => {
+                    let (key, words) = *dice.of(&[("end", ["hold", "loop", "black"]), ("fit", ["fill", "whole", "fill"])]);
+                    let word = json!(*dice.of(&words));
+                    scene["looks"]["show"]["picture"][1][key] = word.clone();
+                    format!("{key} of the video {word}")
+                }
+            },
+            13 if film.files.len() > 1 => {
+                let names = film.files.keys().filter(|name| name.ends_with(".slang"));
+                let names: Vec<String> = names.cloned().collect();
                 let name = dice.of(&names).clone();
                 let text = film.files.get_mut(&name).unwrap();
                 let (a, b) = text.split_once("0.").unwrap();
@@ -305,7 +331,8 @@ mod identity {
         };
         let mut renderer = Renderer::new(gpu, show, quality).map_err(told).ok()?;
         let shaders = renderer.shaders().to_vec();
-        let identities = inputs(&scene, &time, &shaders, quality)
+        let pictures = renderer.pictures();
+        let identities = FrameInputs { pictures: &pictures, ..inputs(&scene, &time, &shaders, quality) }
             .identities(0..FRAMES)
             .ok()?;
         let mut all = Vec::new();
@@ -362,7 +389,7 @@ mod identity {
         // from the beginning again now and then, or the film wears out
         while done < wanted {
             let shaders = done / 20 % 3 == 2;
-            let mut film = if shaders { with_shaders() } else { film() };
+            let mut film = with_screen(if shaders { with_shaders() } else { film() });
             if done / 20 % 3 == 1 {
                 film.scene["looks"]["finish"]["values"] = json!({"still": 1, "bake": 1});
                 // a light that names a group, and turns

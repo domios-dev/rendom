@@ -358,6 +358,7 @@ fn range_probe_catches_mid_shot_out_of_frame_on_castle_draft() {
             surface: None,
             lights: None,
             behind: None,
+            picture: Vec::new(),
             values: BTreeMap::new(),
         },
     );

@@ -487,7 +487,7 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
     let shaders = renderer.shaders().to_vec();
     log("shader", format!("compiled from {} files", shaders.len()));
 
-    let identities = identities(scene, time, &shaders, renderer.caches(), &quality, start_frame..end_frame)?;
+    let identities = identities(scene, time, &shaders, renderer.caches(), &renderer.pictures(), &quality, start_frame..end_frame)?;
     let frame_specs = (start_frame..end_frame).zip(identities);
     let frame_specs = frame_specs.map(|(frame, own)| FrameSpec::new(frame, kept(&own))).collect();
 

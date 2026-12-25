@@ -104,6 +104,12 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/materials.png"),
     },
     Topic {
+        name: "screens",
+        summary: "A picture, numbered frames or a video on the front of a thing",
+        markdown: include_str!("../../../docs/guide/screens.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/screens.png"),
+    },
+    Topic {
         name: "breaking",
         summary: "Break a thing, lead its parts round a shape, draw them together; strew things on a surface",
         markdown: include_str!("../../../docs/guide/breaking.md"),
