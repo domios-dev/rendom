@@ -1,6 +1,6 @@
 //! Visual knobs, fine tuning, presets, validation and batch undo for lettering.
 //!
-//! Keeps the knob rule (`docs/BRIEF.md`, 25 December, point 6):
+//! Keeps the knob rule (what an author turns must show at once):
 //! - At most seven primary knobs come first, each named by what one sees.
 //! - Unit, range, default and one sentence stand once in code (`PRIMARY_KNOBS` / `FINE_KNOBS`).
 //! - Wrong names or out-of-range values are refused with the nearest right one.

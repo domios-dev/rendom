@@ -1,6 +1,6 @@
 # Reference Study: Engine Architecture and Crate Borders
 
-This study examines 14 open-source graphics/rendering projects (cloned shallowly under `C:/Developer/art-engine-refs/`, never inside this repository) plus our existing Python/OpenGL engine (`dunebike` / `SIX`, read-only). Its goal is to give the contracts author a checked, source-verified basis for drawing `art-engine`'s crate borders for **offline art films** on a single Windows 11 RTX 4090 (24 GB): raymarched distance fields + thousands of moving solid pieces, deterministic out-of-order rendering, preview/final parity, hot-reloaded per-film shaders, gentle desktop mode, and an AI-agent-first CLI.
+This study examines 14 open-source graphics/rendering projects (cloned shallowly under `C:/Developer/art-engine-refs/`, never inside this repository) plus our existing Python/OpenGL engine (an earlier Python/OpenGL program of our own). Its goal is to give the contracts author a checked, source-verified basis for drawing `art-engine`'s crate borders for **offline art films** on a single Windows 11 RTX 4090 (24 GB): raymarched distance fields + thousands of moving solid pieces, deterministic out-of-order rendering, preview/final parity, hot-reloaded per-film shaders, gentle desktop mode, and an AI-agent-first CLI.
 
 All paths below for the 14 cloned projects are relative to `C:/Developer/art-engine-refs/` and were verified directly on disk.
 
@@ -24,7 +24,7 @@ All paths below for the 14 cloned projects are relative to `C:/Developer/art-eng
 | 12 | `Rust-GPU/rust-gpu` (sparse) | `d61f8dea6da90c68b5c88b64d943e78ddbdcd03f` | MIT OR Apache-2.0 (`rust-gpu/LICENSE-MIT`, `rust-gpu/LICENSE-APACHE`) | **YES** | Short |
 | 13 | `shader-slang/slang` | `1b2fae8b08db25bf11f6c51d3d51a0ba1612a40c` | Apache-2.0 WITH LLVM-exception (`slang/LICENSE`; third-party notices in `slang/LICENSES`) | **YES** | Short |
 | 14 | `mitsuba-renderer/mitsuba3` | `a000d03bd0a5c2efb0faf085b784ffc5cc488b98` | BSD 3-Clause + inbound enhancement grant (`mitsuba3/LICENSE`) | **YES** (note: published enhancements grant upstream a perpetual licence) | Short |
-| 15 | Old engine (`dunebike` / `SIX`) | Read-only snapshots (not git repos) | Internal / owner-owned | **YES** (ideas/contracts; sources are read-only) | Deep |
+| 15 | Old engine (ours) | Read-only snapshots (not git repos) | Internal / owner-owned | **YES** (ideas/contracts; sources are read-only) | Deep |
 
 ---
 
@@ -164,7 +164,7 @@ All paths below for the 14 cloned projects are relative to `C:/Developer/art-eng
 - **How it divides its code:** `bevy/crates/bevy_render/src/lib.rs` isolates rendering into a separate `SubApp` fed by `ExtractSchedule`, with `bevy/crates/bevy_render/src/renderer/mod.rs` (where `RenderGraph` is now a `bevy_ecs::Schedule` of `RenderGraphSystems::{Begin, Render, Submit, Finish}`), `bevy/crates/bevy_render/src/render_resource/pipeline_cache.rs` (async `PipelineCache` + `LayoutCache`), `bevy/crates/bevy_render/src/render_phase/`, `bevy/crates/bevy_render/src/diagnostic/tracy_gpu.rs`, and `bevy/crates/bevy_render/src/gpu_readback.rs`.
 - **What it does well for our case:** Shows the value of a clean **extract/snapshot boundary** between scene state and GPU render state, plus async pipeline caching and `gpu_readback.rs`.
 - **What we take:** Immutable snapshot extraction from CPU scene to GPU renderer, and `LayoutCache` deduplication.
-- **What we leave and why:** ECS-coupled rendering (`bevy_ecs` schedules, `ExtractComponentPlugin`, `RenderEntity`), game-frame pipelining (`pipelined_rendering.rs`), and frame pacing (`framepace`): `docs/BRIEF.md` explicitly rejects "ECS for its own sake" and 16 ms game loops.
+- **What we leave and why:** ECS-coupled rendering (`bevy_ecs` schedules, `ExtractComponentPlugin`, `RenderEntity`), game-frame pipelining (`pipelined_rendering.rs`), and frame pacing (`framepace`): the brief explicitly rejects "ECS for its own sake" and 16 ms game loops.
 
 ### 8. BVE-Reborn/rend3 (archived)
 - **Commit:** `d088a841b0469d07d5a7ff3f4d784e97b4a194d5`
@@ -204,7 +204,7 @@ All paths below for the 14 cloned projects are relative to `C:/Developer/art-eng
 - **How it divides its code:** `rust-gpu/Cargo.toml` splits the rustc SPIR-V codegen backend (`rust-gpu/crates/rustc_codegen_spirv/src/lib.rs`), GPU stdlib including RT intrinsics (`rust-gpu/crates/spirv-std/src/ray_tracing.rs`), build/watch orchestration (`rust-gpu/crates/spirv-builder/src/lib.rs`, `rust-gpu/crates/spirv-builder/src/watch.rs`), and CLI driver (`rust-gpu/crates/cargo-gpu/src/main.rs`).
 - **What it does well for our case:** Demonstrates true host/device type sharing and dependency-file hot-reload watching (`rust-gpu/crates/spirv-builder/src/depfile.rs`, `rust-gpu/crates/spirv-builder/src/watch.rs`).
 - **What we take:** Only the idea of `depfile`-style dependency tracking for shader hot reload.
-- **What we leave and why:** Nightly rustc toolchain coupling, slow compile times, and high friction for AI workers writing custom per-film shaders in minutes (`docs/BRIEF.md`).
+- **What we leave and why:** Nightly rustc toolchain coupling, slow compile times, and high friction for AI workers writing custom per-film shaders in minutes (the brief).
 
 ### 13. shader-slang/slang
 - **Commit:** `1b2fae8b08db25bf11f6c51d3d51a0ba1612a40c`
@@ -224,20 +224,20 @@ All paths below for the 14 cloned projects are relative to `C:/Developer/art-eng
 
 ---
 
-### 15. Our Old Engine (`dunebike` / `SIX`, read-only)
+### 15. Our Old Engine (an earlier Python/OpenGL program of our own)
 - **Commit / Snapshot:** Not git repositories. Read-only sources at:
-  - `C:/Developer/dunebike/work/banner/drop50/cli/engine.py` (465 lines)
-  - `C:/Developer/dunebike/work/banner/drop50/cli/drop.py` (816 lines)
-  - `C:/Developer/dunebike/work/banner/drop50/cli/CLI_DESIGN.md`
-  - `B:/Archive/SIX-2026-12-24/kepler/engine_scene/README.md`
-  - `B:/Archive/SIX-2026-12-24/kepler/engine_scene/glass_engine.py`
-  - `B:/Archive/SIX-2026-12-24/kepler/worlds/gentle.py`
+  - `cli/engine.py` (465 lines)
+  - `cli/drop.py` (816 lines)
+  - `cli/CLI_DESIGN.md`
+  - `engine_scene/README.md`
+  - `engine_scene/glass_engine.py`
+  - `worlds/gentle.py`
 - **Licence:** Internal owner-authored code. **Commercial code reuse: YES** (design/contracts; source directories are strictly read-only).
 - **How it divides its code:**
   - **Agent-first CLI & Revisioned Scene Store (`drop.py`, `CLI_DESIGN.md`):** `Store` keeps canonical scene JSON (`drop.scene/1`), atomic temp-file + `os.replace` saves, `.history/NNNNN.json` snapshots + `log.jsonl`, optimistic concurrency (`--expect-rev`), `--dry-run` diffs, idempotent ops, uniform JSON `{ok, command, data, next}` / `{ok, error:{code, message, hint}}` envelopes, distinct exit codes (2/3/4/5/6), and `drop doctor` byte/pixel parity checks.
   - **Monolithic GL Adapter (`engine.py`):** `SceneEngine` owns one `moderngl` context, concatenates GLSL text and patches literal strings in memory (`shader_sources()`), rebuilds meshes every frame, renders 7 shadow cubes + 3-bounce SH GI bake + reflection/main/resolve/post passes, and enforces a 4 GB RSS cap (`check_rss`).
-  - **Per-Film Subclass Override (`B:/Archive/SIX-2026-12-24/kepler/engine_scene/glass_engine.py`, `B:/Archive/SIX-2026-12-24/kepler/engine_scene/README.md`):** Because `SceneEngine` was hardcoded to THE DROP hall, SIX had to subclass `SceneEngine` (`GlassEngine`), bypass its entire renderer, and reuse only its GL context, `common.glsl`/`sdf_lib.glsl`, camera math, and `post.frag`.
-  - **Desktop Gentle Mode (`B:/Archive/SIX-2026-12-24/kepler/worlds/gentle.py`):** Sets `BELOW_NORMAL_PRIORITY_CLASS` (`0x4000`), coordinates single-GPU access via `gpu.lock` with stale-PID/hang recovery, and uses adaptive 64×64 tile slicing (`class Tiles`) where each tile learns its fractional share of a `12 ms` target slice (`SLICE=.012`), merges adjacent row tiles into one scissor draw, calls `finish()`, and optionally sleeps `SLICE_PAUSE`.
+  - **Per-Film Subclass Override (`engine_scene/glass_engine.py`, `engine_scene/README.md`):** Because `SceneEngine` was hardcoded to THE DROP hall, the earlier film had to subclass `SceneEngine` (`GlassEngine`), bypass its entire renderer, and reuse only its GL context, `common.glsl`/`sdf_lib.glsl`, camera math, and `post.frag`.
+  - **Desktop Gentle Mode (`worlds/gentle.py`):** Sets `BELOW_NORMAL_PRIORITY_CLASS` (`0x4000`), coordinates single-GPU access via `gpu.lock` with stale-PID/hang recovery, and uses adaptive 64×64 tile slicing (`class Tiles`) where each tile learns its fractional share of a `12 ms` target slice (`SLICE=.012`), merges adjacent row tiles into one scissor draw, calls `finish()`, and optionally sleeps `SLICE_PAUSE`.
 - **What it does well for our case:**
   - **`CLI_DESIGN.md` / `drop.py` is already an ideal AI-agent CLI contract.**
   - **`gentle.py` proved in real RTX 4090 production that adaptive ~12 ms tile slices keep Windows 11 usable at only modest throughput cost** (comment on line 3: `12 ms without pause = 0.61 s/frame, worst slice 9 ms, same pixels`).
@@ -258,7 +258,7 @@ All paths below for the 14 cloned projects are relative to `C:/Developer/art-eng
 ### 1. Where to draw the line between scene, renderer and GPU layer
 Draw **two hard, one-way borders** (`Scene` → `Renderer` → `GPU`):
 1. **Scene layer (pure CPU data + time evaluation, zero GPU types):** Owns the revisioned scene document, schema validation, and shot timeline/easing/strike evaluation at film time `t` (plus shutter interval `[t0, t1]` for motion blur). Outputs an immutable `FrameState` snapshot.
-   - *Supported by:* `pbrt-v4/src/pbrt/scene.h` (`SceneEntity` + `AnimatedTransform`), `cycles/src/scene/devicescene.h` (clean separation of authored `Scene` from packed `DeviceScene`), `bevy/crates/bevy_render/src/lib.rs` (snapshot extraction boundary), and `C:/Developer/dunebike/work/banner/drop50/cli/drop.py` (`Store`).
+   - *Supported by:* `pbrt-v4/src/pbrt/scene.h` (`SceneEntity` + `AnimatedTransform`), `cycles/src/scene/devicescene.h` (clean separation of authored `Scene` from packed `DeviceScene`), `bevy/crates/bevy_render/src/lib.rs` (snapshot extraction boundary), and `cli/drop.py` (`Store`).
 2. **GPU layer (thin hardware abstraction, zero film/scene semantics):** Owns the device, memory allocator, buffers/textures/samplers, BLAS/TLAS acceleration structures, command submission, GPU timestamp queries, crash markers, and queue priority. It never imports scene, lighting, or SDF types.
    - *Supported by:* `blade/blade-graphics/src/traits.rs` (`ResourceDevice`, `CommandDevice`, `AccelerationStructureEncoder`), `blade/blade-graphics/src/vulkan/command.rs` (`TimingState`, `CrashHandler`), `kajiya/crates/lib/kajiya-backend/src/vulkan/device.rs`, `kajiya/crates/lib/kajiya-backend/src/vulkan/ray_tracing.rs`, and `gpu-allocator/src/vulkan/mod.rs`.
 3. **Renderer layer (scene packing + passes):** Translates `FrameState` into flat GPU buffers (`DeviceScene` pattern: SDF parameter tables + moving stone transforms + BLAS/TLAS refit/build) and records the film's passes onto the render graph. **Preview and final execute the exact same renderer passes**—only resolution, SPP, and optional half-res/upscale toggles change.
@@ -281,7 +281,7 @@ Use a **compile-time-typed, per-frame builder render graph** (Kajiya/rend3 style
   - If the shader probe picks **GLSL**, emit `#line 1 "<canonical_path>"` before every included chunk and restore `#line <n> "<parent>"` after it, then parse compiler diagnostics into structured `{file, line, col, message}` records for the JSON CLI.
 - **Hot reload & killing the 7 s cold-start compile:**
   - Track the full transitive dependency set per shader (`blade/blade-asset/src/lib.rs` `Cooker::add_dependency`, `rust-gpu/crates/spirv-builder/src/depfile.rs`) and mark pipelines stale on file change (`kajiya/crates/lib/kajiya-backend/src/pipeline_cache.rs` `invalidate_stale_pipelines()`), keeping the last valid pipeline alive if recompilation fails.
-  - Persist a content-addressed on-disk cache of compiled SPIR-V + Vulkan `VkPipelineCache` keyed by `(compiler_version, entry_source_hash, sorted_dependency_hashes, defines)` so short-lived CLI processes never pay cold driver compiles (`C:/Developer/dunebike/work/banner/drop50/cli/CLI_DESIGN.md`).
+  - Persist a content-addressed on-disk cache of compiled SPIR-V + Vulkan `VkPipelineCache` keyed by `(compiler_version, entry_source_hash, sorted_dependency_hashes, defines)` so short-lived CLI processes never pay cold driver compiles (`cli/CLI_DESIGN.md`).
 
 ### 4. How samples, seeds and accumulation are organised in offline renderers
 - **Pure stateless indexing for full determinism:** Every random number is a pure function of `(pixel_x, pixel_y, frame_index, sample_index, dimension, base_seed)` using Owen-scrambled Sobol-Burley or blue-noise Morton-indexed Sobol—never a mutable thread-local RNG whose state depends on scheduling order.
@@ -295,15 +295,15 @@ Use a **compile-time-typed, per-frame builder render graph** (Kajiya/rend3 style
 ### 5. How tiles or short submissions keep a desktop usable
 Combine three mechanisms under one `GentleMode` policy (with `full` speed simply raising the slice target and disabling pauses):
 1. **Bounded spatial tiles × sample chunks:** Divide every frame into 64×64 tiles (or scanline bands) and small sample batches so no single command buffer risks Windows WDDM's ~2 s TDR kill.
-   - *Supported by:* `cycles/src/integrator/work_tile_scheduler.h`, `pbrt-v4/src/pbrt/wavefront/integrator.cpp` (`scanlinesPerPass`), `B:/Archive/SIX-2026-12-24/kepler/worlds/gentle.py` (`class Tiles`).
+   - *Supported by:* `cycles/src/integrator/work_tile_scheduler.h`, `pbrt-v4/src/pbrt/wavefront/integrator.cpp` (`scanlinesPerPass`), `worlds/gentle.py` (`class Tiles`).
 2. **Closed-loop adaptive slice packing:** Measure each submitted slice's actual duration (via calibrated GPU timestamps or fence wall time) and dynamically adjust how many tiles/samples go into the next submission to hit a target duration—e.g., `8–12 ms` in gentle mode (with optional duty-cycle pause) vs `100–250 ms` in full-speed mode.
-   - *Supported by:* `B:/Archive/SIX-2026-12-24/kepler/worlds/gentle.py` (`TARGET = 0.012`, per-tile learned share), `cycles/src/integrator/render_scheduler.cpp` (`calculate_num_samples_per_update()`), `blade/blade-graphics/src/vulkan/command.rs` (`TimingState`).
+   - *Supported by:* `worlds/gentle.py` (`TARGET = 0.012`, per-tile learned share), `cycles/src/integrator/render_scheduler.cpp` (`calculate_num_samples_per_update()`), `blade/blade-graphics/src/vulkan/command.rs` (`TimingState`).
 3. **OS/GPU priority + single-card lease:** Lower process priority (`BELOW_NORMAL_PRIORITY_CLASS`) and request a low-priority Vulkan queue when in gentle mode, plus coordinate multi-process renders through a single-card lockfile/lease with dead-PID and hung-driver recovery so concurrent workers never starve the desktop or collide on VRAM.
-   - *Supported by:* `B:/Archive/SIX-2026-12-24/kepler/worlds/gentle.py` (`SetPriorityClass(..., 0x4000)`, `take()`/`release()`), `cycles/src/session/tile.h`.
+   - *Supported by:* `worlds/gentle.py` (`SetPriorityClass(..., 0x4000)`, `take()`/`release()`), `cycles/src/session/tile.h`.
 
 ### 6. Which crates would always change together — and Proposed Crate Map
 
-Evaluating `docs/BRIEF.md`'s initial 15-crate brainstorm against the references shows **four merges** where splitting would cause constant lockstep edits without giving useful isolation:
+Evaluating the brief's initial 15-crate brainstorm against the references shows **four merges** where splitting would cause constant lockstep edits without giving useful isolation:
 1. **Merge `scene` + `timeline` → `art-scene`:** In `pbrt-v4/src/pbrt/scene.h` (`AnimatedTransform` on `SceneEntity`), `Falcor/Source/Falcor/Scene/Scene.h`, and `cycles/src/scene/devicescene.h`, time/shutter evaluation is inseparable from the scene schema. Whenever a new parameter becomes animatable or a shot cut changes camera/shutter state, both change together.
 2. **Merge `gpu` + `accel` → `art-gpu`:** In `blade/blade-graphics/src/traits.rs` (`AccelerationStructureEncoder`), `kajiya/crates/lib/kajiya-backend/src/vulkan/ray_tracing.rs`, and `wgpu/wgpu-core/src/ray_tracing.rs`, BLAS/TLAS build/refit is a handful of commands on the exact same device, command encoder, scratch buffer, and barrier types as `gpu`. Splitting `accel` out only duplicates device plumbing.
 3. **Merge `march` + `light and volume` + `post` → `art-render` (with internal modules):** In `kajiya/crates/lib/kajiya/src/renderers/`, `blade/blade-render/src/render/mod.rs`, and `cycles/src/integrator/`, all render passes share `FrameConstants`, `HitInfo`, ray payloads, SDF/solid scene buffers, and AOV targets. Separate crates would churn in lockstep on every shared shader struct change; internal modules (`march`, `solid`, `light_volume`, `accumulate`, `post`) keep it easy to open one file to extend one effect.
@@ -321,7 +321,7 @@ Evaluating `docs/BRIEF.md`'s initial 15-crate brainstorm against the references 
 | `art-render` | `DeviceScene` GPU packer (SDF params + instanced solid stones + BLAS/TLAS) and pass modules (`march`, `solid`, `light_volume`, `accumulate`, `post`) | `art-core`, `art-scene`, `art-shader`, `art-gpu`, `art-graph` | Merges `march` + `light/volume` + `post` (`kajiya/crates/lib/kajiya/src/renderers/`, `cycles/src/scene/devicescene.h`, `Falcor/Source/Falcor/Scene/Scene.h`). One place for preview=final rendering passes. |
 | `art-output` | Off-render-thread atomic PNG/EXR writer (temp + rename), multi-layer AOVs, ffmpeg pipe, built-in frame checks (missing/corrupt, detail loss, brightness jumps, draft/reference diff) | `art-core` | Pure-CPU I/O + QA (`cycles/src/session/output_driver.h`, `vello/vello_tests`). Never blocks the GPU render thread. |
 | `art-jobs` | Frame/tile/sample-subset scheduler, closed-loop gentle-mode slice budgeting, adaptive stopping, crash-resumable queue, single-card process lock | `art-core`, `art-scene`, `art-render`, `art-output` | Separates execution policy & desktop gentleness from shading (`cycles/src/session/session.h`, `cycles/src/integrator/render_scheduler.h`, `gentle.py`). |
-| `art-cli` | Agent-first CLI binary (`noun verb`, `--json` envelope, `--dry-run`, `--expect-rev`, `doctor`, `render`, `check`, `bench`, `scene`), plus thin Python bridge / JSON schema export | `art-core`, `art-scene`, `art-shader`, `art-render`, `art-output`, `art-jobs` | Explicit owner requirement (`docs/BRIEF.md`, `C:/Developer/dunebike/work/banner/drop50/cli/CLI_DESIGN.md`). Thin orchestration shell over library crates. |
+| `art-cli` | Agent-first CLI binary (`noun verb`, `--json` envelope, `--dry-run`, `--expect-rev`, `doctor`, `render`, `check`, `bench`, `scene`), plus thin Python bridge / JSON schema export | `art-core`, `art-scene`, `art-shader`, `art-render`, `art-output`, `art-jobs` | Explicit owner requirement (the brief, `cli/CLI_DESIGN.md`). Thin orchestration shell over library crates. |
 | `art-view` *(deferred)* | Optional live preview window (`winit`, swapchain/surface, flythrough camera, parameter gizmos) | `art-core`, `art-scene`, `art-gpu`, `art-render` | Keeps windowing completely out of headless batch renders (`kajiya/crates/bin/view`, `rend3/rend3-framework`, `cycles/src/session/display_driver.h`). Built only after first good offline frames. |
 
 #### Parallelization Fit

@@ -1,8 +1,8 @@
 //! What a scene costs on the card: each pass, the whole frame, and memory. And whether a preview shows the same picture.
 //!
 //! ```text
-//! cargo run --release -p rendom-dust --example measure -- examples/hardcase/hardcase.scene.json [frames, 24]
-//! cargo run --release -p rendom-dust --example measure -- preview draft.png final.png
+//! cargo run --release -p rendom-dust --example measure_dust -- examples/hardcase/hardcase.scene.json [frames, 24]
+//! cargo run --release -p rendom-dust --example measure_dust -- preview draft.png final.png
 //! ```
 //! For numbers that count, alone on the card. Median and 95th percentile over different frames, after two to warm up.
 

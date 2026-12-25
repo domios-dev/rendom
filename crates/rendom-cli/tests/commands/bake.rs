@@ -65,6 +65,15 @@ fn a_bake_says_what_it_costs_is_done_once_and_outlives_camera_light_and_look() {
     assert!(again["note"].as_str().unwrap().contains("nothing was calculated"));
     assert!(files(&folder.path().join("baked/crash")) == made);
 
+    // cut short it says how many still move, and how to give it longer
+    change(&scene, "/objects/1/build/operators/0/set/seconds", json!(0.5));
+    let short = run_rendom(&["bake", "--scene", &scene]);
+    let one = &short.envelope["data"]["simulations"][0];
+    assert!(one["rests"] == false && one["moving"].as_u64().unwrap() > 100, "{one}");
+    assert!(one["note"].as_str().unwrap().contains("still move after 0.5 s"), "{one}");
+    assert!(short.envelope["next"].to_string().contains("stones.crash.seconds 1"), "{}", short.envelope["next"]);
+    change(&scene, "/objects/1/build/operators/0/set/seconds", json!(3));
+
     change(&scene, "/objects/1/build/operators/0/set/burst", json!(3));
     assert_eq!(bake(&scene, &["--dry-run"])["nothing_to_do"], false);
 }
@@ -85,7 +94,11 @@ fn a_bake_killed_by_its_number_counts_for_nothing_and_goes_on_to_the_same_files(
         .unwrap();
     // once the first second is there it is in the middle of the second one
     let start = Instant::now();
-    let begun = || home.is_dir() && files(&home).keys().any(|name| name.ends_with(".state"));
+    // only the names: the bake renames its files under our hands, so one that was listed may be gone when it is opened
+    let begun = || {
+        let names = std::fs::read_dir(&home).into_iter().flatten().flatten();
+        names.into_iter().any(|file| file.file_name().to_string_lossy().ends_with(".state"))
+    };
     while !begun() {
         assert!(start.elapsed() < Duration::from_secs(60), "the bake never began");
         std::thread::sleep(Duration::from_millis(2));

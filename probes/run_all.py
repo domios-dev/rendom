@@ -28,7 +28,6 @@ for t in (8, 16): S[f"dust_{t}"] = ["dust", "--boxes", 100000, "--time-samples",
 S["compile"] = ["compile", "--repeats", 20]
 want = sys.argv[1:]                              # names or beginnings of names; series that have a result are skipped
 names = [k for k in S if (not want or any(k.startswith(w) for w in want)) and not (out / f"{k}.json").exists()]
-if not (out / "nvidia-smi_before.txt").exists(): (out / "nvidia-smi_before.txt").write_text(time.strftime("%F %T\n") + smi())
 with open(out / "log.txt", "a", buffering=1) as log:
     for k in names:
         noisy = 0
@@ -48,4 +47,3 @@ with open(out / "log.txt", "a", buffering=1) as log:
             if worst >= 1.5 and not k.endswith("_1") and noisy < 2: noisy += 1; log.write("   too noisy, once more\n"); continue
             (out / f"{k}.json").write_text(json.dumps(json.loads(r.stdout), indent=1)); break
 time.sleep(3)
-(out / "nvidia-smi_after.txt").write_text(time.strftime("%F %T\n") + smi())

@@ -333,14 +333,14 @@ fn the_solver_still_gives_what_its_name_says() {
     stage.bake();
     let end = stage.places(&stage.open().unwrap(), 4 * STRETCH);
     let bytes = [bytes(&end.place), bytes(&end.turn)].concat();
-    assert_eq!((rendom_sim::SOLVER, Digest::of(&bytes).to_string().as_str()), ("rendom-sim 2, rapier 0.36.1", GOLD));
+    assert_eq!((rendom_sim::SOLVER, Digest::of(&bytes).to_string().as_str()), ("rendom-sim 3, rapier 0.36.1", GOLD));
 }
 
 fn bytes<const N: usize>(list: &[[f32; N]]) -> Vec<u8> {
     list.iter().flatten().flat_map(|x| x.to_le_bytes()).collect()
 }
 
-const GOLD: &str = "2f4f3c11d622e529732e0a158ccb7bd667fd731d7e42e5a2210608c91724be7e";
+const GOLD: &str = "e6d557a3fbff48ecd2edb0df6bbf441550a964dcbca227dbd16ffa18bf70f2da";
 
 /// A tower of loose bricks, 16 around and 40 high, on flat ground, that breaks at 1 s.
 fn tower(mortar: f32, burst: f32, from: f32, seconds: f32) -> Value {

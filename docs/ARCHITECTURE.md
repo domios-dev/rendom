@@ -204,7 +204,7 @@ One file per object (`rendom-cache`; its first page describes each byte). The he
 
 ## 7. Hits and film shaders
 
-`Hit` (96 bytes, `hit.slang`) is the same for a piece, a plane and a field: place, distance, normal, object, pattern point, piece id, pattern offset, seed, colour, row, turn. For a field or plane, piece and row are `NO_PIECE`, the seed is the object's id and the colour white. `turn` leads from the axes of the pattern to the world (piece: its turn now with that of its anchor; plane: that of its object; field: none). **In or out:** the normal points out of the solid, so `leaves(hit, way)` (Rust: `Hit::leaves`) tells whether the ray came out of a body or into it. `Now::trace_on` goes on from known hits, through the surface or back from it, exactly at `Hit::place`: a ray meets two borders of a pane, and four of two panes that touch. That holds for pieces with a shape; a box one looks into gets the box as its shape. A material asks for normal and "up" in the pattern's axes and gives its normal back in them.
+`Hit` (96 bytes, `hit.slang`) is the same for a piece, a plane and a field: place, distance, normal, object, pattern point, piece id, pattern offset, seed, colour, row, turn. For a field or plane, piece and row are `NO_PIECE`, the seed is the object's id and the colour white. `turn` leads from the axes of the pattern to the world (piece: its turn now with that of its anchor; plane: that of its object; field: none). **In or out:** the normal points out of the solid, so `leaves(hit, way)` (Rust: `Hit::leaves`) tells whether the ray came out of a body or into it. `Now::trace_on` goes on from known hits, through the surface or back from it, exactly at `Hit::place`: a ray meets two borders of a pane, and four of two panes that touch. That holds for pieces with a shape; a box one looks into gets the box as its shape. A pass that reads hits asks `restOf(hit.row)` for the record of the piece and `storedRow(hit.row)` for what else is stored for its body (`#include "rest.slang"`), never `rest[hit.row]`. A material asks for normal and "up" in the pattern's axes and gives its normal back in them.
 
 **Tracing and looks are separate passes.** A pass writes `Ray` records (32 bytes), the trace pass turns them into `Hit` records, and all looks read the finished hits. The reason is the reload: one changed line costs 780 ms in one big shader, 190 ms in a pass with a quarter of the looks, 50 ms in a pass with one look (Volta, by Lovelace's message of 24 December 2026). So each film function has its own file, named in the scene, and becomes part of one pass:
 
@@ -407,7 +407,7 @@ What happens for sample 3 of frame 40:
 
 A new voice take moves `tower.hit`, and all stones land later without a change in the scene.
 
-Which of the owner's five needs (`docs/BRIEF.md`) is served by what:
+Which of the owner's five needs (the brief) is served by what:
 
 1. **Scripted motion of up to 1 million pieces:** `Operator`, `arrival`, `Motion::landed`, pure functions of the tick.
 2. **Millions of points:** `PointRest`, `PointNow`, splats, sums in whole numbers.
@@ -429,11 +429,8 @@ All allow commercial use. What these libraries bring along is under MIT, Apache-
 
 Foreign code: the mixing step of the random numbers follows the finalizer of MurmurHash3 (aappleby/smhasher, public domain), noted in both files.
 
-### Before the repository becomes public
+### What a public repository may hold
 
-Only the owner decides this. Until then nothing of it is urgent, except the first line, which holds for every new text.
-
-- Documents, guide, code, tests and examples carry no names of films, studios or artists. New texts keep to this now.
-- `docs/BRIEF.md` quotes the owner and names examples: take it out or rewrite it. The history of the repository holds it too, so decide between a new start and a cleaned history.
-- Tests and examples that name a film or read private files on this computer: `rendom-clock` (`tests/clock_tests.rs`, `examples/castle_clock.rs`, a comment in `src/voice.rs`) and `rendom-check` (`examples/check_f3.rs`). Replace them by small data of our own.
-- Look through paths of this computer, reference pictures, fonts and the notices for foreign code.
+- Documents, guide, code, tests and examples carry no names of films, studios or artists, no private files and no lists of what runs on somebody's computer.
+- Films and projects live outside; tests read only `tests/fixtures`.
+- Whatever is taken from others stands above with its source and licence.

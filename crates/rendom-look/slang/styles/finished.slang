@@ -31,7 +31,7 @@ StructuredBuffer<float> finished_share;
 StructuredBuffer<Air2> fog_sum;
 StructuredBuffer<Cell> cells;
 StructuredBuffer<Border> borders;
-StructuredBuffer<PieceRest> rest;
+#include "rest.slang"
 
 public uint pictureIndex(int2 p)
 {
@@ -73,7 +73,7 @@ public Part picturePart(int2 p, uint which)
     if (c.count <= 0.0) return { 0, 0, NO_PIECE, 0, NO_PIECE, false, 0, float3(0), float3(0), 1, 0, float3(0) };
     float one = 1.0 / c.count;
     float long = length(c.normal);
-    o = { c.count / all, c.object, c.row == NO_PIECE ? NO_PIECE : rest[c.row].id, c.seed, c.row, pictureSpared(c.object), c.away * one, c.home * one, long > 0.0 ? c.normal / long : float3(0.0),
+    o = { c.count / all, c.object, c.row == NO_PIECE ? NO_PIECE : restOf(c.row).id, c.seed, c.row, pictureSpared(c.object), c.away * one, c.home * one, long > 0.0 ? c.normal / long : float3(0.0),
           c.depth * one, c.share * one, c.light * one };
     return o;
 }
@@ -82,7 +82,7 @@ public Part picturePart(int2 p, uint which)
 public float3 picturePattern(Part part)
 {
     if (part.row == NO_PIECE) return part.home;
-    PieceRest r = rest[part.row];
+    PieceRest r = restOf(part.row);
     float3 own = rotateBack(r.rest_turn, part.home - r.rest_place);
     return rotateBack(r.anchor_turn, own - r.anchor_place) + r.pattern_offset;
 }
