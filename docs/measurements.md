@@ -737,6 +737,28 @@ Before the engine decided by the size of a pixel, 30,000 rough stones of a mason
 - The pipelines of the driver were on the disk already, one file for each hash of a shader. A second store of them in memory would save 0.02 to 0.13 s of a start, so there is none. Such a file now begins with a digest: a damaged one is made anew and never reaches the driver.
 - The first row has more time in the pipelines now. Nothing in the engine explains it; the driver keeps a cache of its own that `RENDOM_CACHE` does not empty, and it may have known more of them in the earlier run. Not examined.
 
+## 12. Copies of a model
+
+Measured on 25 December 2026, alone on the card (`card.py alone`), quality `final` (1080x1920, 32 samples), median of five frames after two for warming up, with `cargo run --release -p rendom-render --example pass_cost -- SCENE TIME FRAME 5`. "Room" is what the process holds on the card more than before the film; about 519 MB of it belong to any film.
+
+| Scene | Scene and tables | Read, s | Set up, s | Room for the film, MB | with its frames, MB | Trace, ms | Shadow, ms | Frame, ms |
+|---|---|---|---|---|---|---|---|---|
+| beat04, 91,303 blades as pieces, `main` before the copies | 22 MB of grass | 0.08 | 0.32 | 681 | 1,795 | 416 | 398 | 1,155 |
+| the same with the copies built in | 22 MB | 0.08 | 0.32 | 681 | 1,795 | 412 | 396 | 1,149 |
+| as many blades in 3,043 tufts from three models of 30 | 0.4 MB | 0.04 | 0.19 | 671 | 1,755 | 418 | 400 | 1,159 |
+| the same blades, each object one model with one copy | 12 MB | 0.19 | 0.31 | **803** | 1,883 | 419 | 405 | 1,166 |
+| a meadow, 1,023,318 boxes as pieces | 250 MB | 2.18 | 1.58 | 631 | 1,905 | 59.9 | 15.3 | 192 |
+| the same as 10,100 upright copies | 1.0 MB | 0.02 | 0.05 | 519 | 1,425 | 70.6 | 14.2 | 196 |
+| 10,100 copies that also lean | 1.2 MB | 0.02 | 0.05 | 519 | 1,423 | 70.2 | 14.2 | 196 |
+| a million blades of three boxes each, 30,600 copies | 3.6 MB | 0.06 | 0.08 | 522 | 1,436 | 91.0 | 18.3 | 221 |
+
+- **Copies are for size, not for speed.** A million boxes take 480 MB less and are read a hundred times faster; the trace costs 18 % more, because a ray that enters a copy has twelve triangles for each box in place of one instance. For the whole frame that is 2 %.
+- **A model that is copied once is dear:** about 1.3 kB for each body, where a piece takes 0.1 kB, and 0.5 kB with the buffers of a frame. So a model pays from about three copies on.
+- Films without copies are as fast as before: the four frames of the race are within 1.2 % either way over two runs of each, and bit for bit the same, as are the frames 48, 96 and 112 of the tower.
+- The first million is drawn with the ground of an older `make_meadow.py`, wider than the field; it is the same in all four rows.
+
+**What would change it:** models that are compacted after they are built would take less; not tried. Not measured: copies that all move at once, and models of more than 31,000 bodies.
+
 ## The card before and after
 
 Each series logs the load right before it (`probes/results/log.txt`, times in UTC): usually 30 to 45 % at an idle clock of 345 MHz and 70 W, which is about 10 % at full clock. The series began when another render had ended; the runner waited for it.
