@@ -390,7 +390,7 @@ fn a_camera_that_a_change_moves_is_told_and_so_is_a_wish_that_hides_a_new_size()
 }
 
 /// Every command with `--by`, one that changes something, on the castle or on the voice.
-const CHANGES: [(&str, bool); 25] = [
+const CHANGES: [(&str, bool); 26] = [
     ("scene new --name other --scene other.json", false),
     ("scene set main.yaw 10", false),
     ("scene add lamp class=free size=[1,1,2] size_reason=small on=ground right_of=main gap=30 look=stone", false),
@@ -408,6 +408,7 @@ const CHANGES: [(&str, bool); 25] = [
     ("scene lock west --why approved", false),
     ("scene unlock keep", false),
     ("scene undo", true),
+    ("scene letters add title text=Oak height=0.5 at=[0,-9,20] hangs=air", false),
     ("scene motion add west arrival land=1.0 flight=0.6 from=[12,0,12]", false),
     ("scene motion set west.fly.flight 0.5", false),
     ("scene motion rm west", false),
@@ -802,6 +803,8 @@ const CASES: &[Case] = &[
         &["scene add pond class=lawn size=[4,3,0.05] on=ground front_of=main gap=5 look=stone build.kind=plane repeat.count=2 repeat.along=x repeat.gap=1 --by anna"],
         "scene split pond --by anna", 6, "split.no_seed",
     ),
+    (Film::boxes, &[], "scene letters add title text=☃ height=0.5 on=floor --by anna", 6, "letters.missing_character"),
+    (Film::boxes, &[], "scene letters add title text=Oak font=none.ttf height=0.5 on=floor --by anna", 3, "letters.font_not_found"),
     (Film::boxes, &[], "scene motion add cube arival land=1.0 --by anna", 3, "operator.unknown"),
     (Film::boxes, &[], "scene motion add cube arrival --by anna", 6, "operator.parameter"),
     (Film::boxes, &[], "scene motion add cube arrival land=1.0 fligt=0.5 --by anna", 6, "knob.unknown"),
@@ -1279,7 +1282,6 @@ fn words_become_a_thing_of_the_scene() {
     };
     let missing = film.refused(r#"scene letters add title text="Oak ☃" height=0.5 on=floor --by anna"#, 6, "letters.missing_character");
     assert!(missing["message"].as_str().unwrap().contains("SNOWMAN"), "{missing}");
-    film.refused("scene letters add title text=Oak height=0.5 font=none.ttf on=floor --by anna", 3, "letters.font_not_found");
     film.refused("scene letters add cube text=Oak height=0.5 at=[9,9,9] --by anna", 4, "scene.duplicate_name");
     film.refused("scene letters add title text=Oak height=0.5 size=[1,1,1] on=floor --by anna", 2, "cli.usage");
     film.ok("scene letters add title text=Oak height=0.5 on=floor at=[4,0] --by anna --dry-run");
