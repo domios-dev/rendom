@@ -17,7 +17,7 @@ use rendom_core::{Digest, Error, Failure, PieceRest, Strikes, Tick};
 use rendom_gpu::{Buffer, Device, Memory as Place};
 use rendom_graph::Graph as Passes;
 use rendom_look::{Look, MEMORY_BYTES, Memory};
-use rendom_motion::Motion;
+use rendom_motion::{Motion, Operator};
 use rendom_scene::FrameState;
 use serde::Serialize;
 
@@ -140,7 +140,13 @@ impl Keeper {
         } else if !states.iter().all(|state| look.repeats(state)) {
             "the camera moves, a shader of the film asks for the time, or `still` of the finish is 0"
         } else {
-            match pieces(&world.groups, &self.rest, &film.time.strikes, ticks)? {
+            match pieces(
+                &world.groups,
+                &self.rest,
+                &film.scene.film.operators,
+                &film.time.strikes,
+                ticks,
+            )? {
                 None => "pieces move",
                 Some(pieces) => {
                     let film = self.film.get_or_insert_with(|| {
@@ -255,6 +261,7 @@ impl Keeper {
 fn pieces(
     groups: &[Group],
     rest: &[Vec<PieceRest>],
+    operators: &[Operator],
     strikes: &Strikes,
     ticks: &[Tick],
 ) -> Result<Option<Digest>, Error> {
@@ -270,11 +277,11 @@ fn pieces(
         let landed = motion.landed(open, close);
         // which structure a piece lies in decides which box is met first where two touch
         parts.push((landed as u64).to_le_bytes().to_vec());
+        // what has landed is proved, unless it cools or fades where it lies
+        let still = motion.still(operators, open, close);
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let share = (rest.len() - landed)
-            .div_ceil(threads)
-            .max(ROWS_OF_A_THREAD);
-        let starts = (landed..rest.len()).step_by(share);
+        let share = (rest.len() - still).div_ceil(threads).max(ROWS_OF_A_THREAD);
+        let starts = (still..rest.len()).step_by(share);
         let standing = std::thread::scope(|scope| {
             let motion = &motion;
             let asked: Vec<_> = starts
@@ -387,7 +394,8 @@ mod tests {
             let ticks: Vec<Tick> = (0..quality.samples)
                 .map(|sample| sample_tick(open, Tick(1000), sample))
                 .collect();
-            let pieces = pieces(&groups, &rest, &time.strikes, &ticks).unwrap()?;
+            let pieces =
+                pieces(&groups, &rest, &scene.film.operators, &time.strikes, &ticks).unwrap()?;
             let state = state_at(scene, &time.strikes, ticks[1]).unwrap();
             Some(key(&film, 1, &state, &pieces, None))
         };

@@ -7,6 +7,7 @@ use crate::parts::{Asked, Film, Moment, Parts, Pieces, World, card_tick};
 use crate::points;
 use crate::quality::Quality;
 use crate::shaders::Shaders;
+use crate::values::{Values, buffer_name};
 use rendom_core::math::Vec3;
 use rendom_core::time::sample_tick;
 use rendom_core::{Digest, Error, Failure, PieceNow, Tick};
@@ -31,6 +32,7 @@ pub struct Renderer<'a> {
     quality: &'a Quality,
     runner: Runner,
     world: World,
+    values: Values,
     parts: Parts<'a>,
     layers: Kernel,
     shaders: Vec<(String, Digest)>,
@@ -95,6 +97,7 @@ impl<'a> Renderer<'a> {
         Ok(Self {
             keeper: Keeper::new(gpu, film, &world)?,
             baker: Baker::new(gpu),
+            values: Values::new(gpu, film, &world, &parts.look.piece_values())?,
             film,
             quality,
             runner: Runner::new(gpu),
@@ -293,12 +296,23 @@ impl<'a> Renderer<'a> {
         let rows = self.world.rows;
         let now = passes.temp_buffer("pieces now", size_of::<PieceNow>() as u64 * u64::from(rows));
         passes.fill(now, 0);
-        let pieces = Pieces { rest, now, rows };
+        let values = self.values.bind(passes);
+        let pieces = Pieces {
+            rest,
+            now,
+            rows,
+            values: &values,
+        };
         for mover in movers {
             mover.record(passes, pieces, moment)?;
         }
         geometry.build(passes, pieces, moment)?;
+        let own: Vec<(String, BufferId)> = values
+            .iter()
+            .map(|value| (buffer_name(&value.name), value.buffer))
+            .collect();
         let at = rendom_look::Moment {
+            pieces: &own,
             state: moment.state,
             tick: moment.tick,
             frame: moment.frame,

@@ -16,6 +16,7 @@ pub mod quality;
 pub mod shaders;
 pub mod simple;
 mod uses;
+pub mod values;
 
 pub use frame::{Drawn, Renderer, Started};
 pub use identity::{ENGINE, FilmIdentity, FrameInputs};

@@ -6,6 +6,7 @@
 use crate::error::refused;
 use crate::shaders::{Shaders, names, values};
 use crate::simple::{geometry, mover};
+use crate::values::Value;
 use rendom_core::{Camera, Error, Failure, FilmTime, ObjectId, PieceRest, Table, Tick};
 use rendom_geometry::{Counts, Now};
 use rendom_gpu::Buffer;
@@ -155,18 +156,21 @@ impl World {
 
 /// The joined buffers of all pieces inside one frame.
 #[derive(Debug, Clone, Copy)]
-pub struct Pieces {
+pub struct Pieces<'a> {
     /// `PieceRest`, as uploaded.
     pub rest: BufferId,
     /// `PieceNow` of the sample at hand.
     pub now: BufferId,
     /// Their number.
     pub rows: u32,
+    /// Values of the film that operators write or looks read, see [`crate::values`].
+    pub values: &'a [Value],
 }
 
 /// Moves the pieces of one object.
 pub trait Mover {
-    /// Writes the `PieceNow` of the object's own rows, and no others. `now` starts as zeros.
+    /// Writes the `PieceNow` of the object's own rows, and no others. `now` starts as zeros. The same goes for the
+    /// values of the film that its operators write; all other rows of `values` hold what the tables say.
     fn record(&self, passes: &mut Passes, pieces: Pieces, moment: &Moment) -> Result<(), Error>;
 }
 

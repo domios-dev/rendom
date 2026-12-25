@@ -127,7 +127,7 @@ fn script(object: &Object, graph: &Graph, strikes: &Strikes, tick: Tick) -> Resu
         refused(
             "bake.film_operator",
             format!("\"{}\" is moved by an operator of the film, so nobody knows where its pieces come loose", object.name),
-            "end the film's operator with a `stop` or `strike` before it is simulated, or use operators of the engine",
+            "use only operators of the engine on an object that is simulated",
         )
     })
 }

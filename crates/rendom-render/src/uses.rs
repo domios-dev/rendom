@@ -95,7 +95,7 @@ impl FrameInputs<'_> {
                 .collect::<Result<_, _>>()?;
             let mut moving = Vec::new();
             for (motion, rows, strikes) in &movers {
-                let landed = motion.landed(open, open + length);
+                let landed = motion.still(&scene.film.operators, open, open + length);
                 moving.extend((landed as u64).to_le_bytes());
                 if landed < *rows {
                     moving.extend(strikes);

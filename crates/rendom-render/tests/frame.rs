@@ -271,6 +271,7 @@ fn the_card_moves_pieces_as_the_processor_does() {
             rest: passes.buffer(&world.rest),
             now,
             rows: world.rows,
+            values: &[],
         };
         for mover in &parts.movers {
             mover
