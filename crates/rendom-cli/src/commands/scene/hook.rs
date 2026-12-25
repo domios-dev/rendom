@@ -355,16 +355,33 @@ fn preset_override_warnings(
         let Some(new_preset) = after_map.get("preset").and_then(Value::as_str) else {
             continue;
         };
-        let old_preset = before_looks
-            .and_then(|looks| looks.get(look_name))
+        let before_entry = before_looks.and_then(|looks| looks.get(look_name));
+        let old_preset = before_entry
             .and_then(|entry| entry.get("preset"))
             .and_then(Value::as_str);
         if old_preset == Some(new_preset) {
             continue;
         }
+        // If this command wrote the whole look object (or the look did not exist before), then
+        // preset and any hand values were written together intentionally — no warning.
+        let look_path = format!("looks.{look_name}");
+        let values_path = format!("looks.{look_name}.values");
+        let whole_look_written = before_entry.is_none()
+            || changed
+                .iter()
+                .any(|c| c.what == look_path || c.what == "looks");
+        if whole_look_written {
+            continue;
+        }
         let Some(preset) = rendom_shading::presets::find(new_preset) else {
             continue;
         };
+
+        let whole_values_written = changed.iter().any(|c| c.what == values_path);
+        let before_vals = before_entry
+            .and_then(|entry| entry.get("values"))
+            .and_then(Value::as_object);
+        let before_map = before_entry.and_then(Value::as_object);
 
         // Which hand-written keys were written in this same edit vs left over from before?
         let val_prefix = format!("looks.{look_name}.values.");
@@ -383,11 +400,14 @@ fn preset_override_warnings(
 
         if let Some(vals) = after_map.get("values").and_then(Value::as_object) {
             total_in_values = vals.len();
-            for key in vals.keys() {
-                if !touched_now(key) {
-                    kept_old_in_values += 1;
-                    in_values.push(key.clone());
-                    all_overriding.push(key.clone());
+            if !whole_values_written {
+                for key in vals.keys() {
+                    let existed_before = before_vals.is_some_and(|m| m.contains_key(key));
+                    if existed_before && !touched_now(key) {
+                        kept_old_in_values += 1;
+                        in_values.push(key.clone());
+                        all_overriding.push(key.clone());
+                    }
                 }
             }
         }
@@ -395,7 +415,8 @@ fn preset_override_warnings(
             if matches!(key.as_str(), "preset" | "kind" | "surface" | "values") {
                 continue;
             }
-            if !touched_now(key) {
+            let existed_before = before_map.is_some_and(|m| m.contains_key(key));
+            if existed_before && !touched_now(key) {
                 beside_preset.push(key.clone());
                 if !all_overriding.contains(key) {
                     all_overriding.push(key.clone());

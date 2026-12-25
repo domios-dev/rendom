@@ -84,14 +84,14 @@ fn film_check_passes_clean_sequence_and_refuses_defects() {
     );
     std::fs::write(&frame3, saved_frame3).unwrap();
 
-    // 6. Missing --dir returns exit 3, missing --scene returns exit 2.
+    // 6. Missing --dir returns exit 3; omitting --scene defaults to scene.json (scene.missing when absent).
     let no_dir = run_rendom(&["film", "check", "--scene", &scene_s, "--dir", "no_such_dir"]);
     assert_eq!(no_dir.code, 3, "{}", no_dir.envelope);
     assert_eq!(no_dir.envelope["error"]["code"], "cli.no_file");
 
     let no_scene = run_rendom(&["film", "check"]);
-    assert_eq!(no_scene.code, 2, "{}", no_scene.envelope);
-    assert_eq!(no_scene.envelope["error"]["code"], "cli.usage");
+    assert_eq!(no_scene.code, 3, "{}", no_scene.envelope);
+    assert_eq!(no_scene.envelope["error"]["code"], "cli.no_file");
 }
 
 fn grey(path: &Path, value: u8) {

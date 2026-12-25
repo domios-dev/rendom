@@ -60,7 +60,12 @@ fn render_dry_run_changes_no_files_and_errors_return_envelopes() {
     assert!(!out.exists(), "--dry-run must not create output directory");
 
     // Usage and not-found error envelopes + exit codes.
-    let bad = run_rendom(&["render", "draft", "--json"]);
+    // Without --scene in a folder with no scene.json, defaults to scene.json -> scene.missing (exit 3).
+    let no_default_scene = run_rendom(&["render", "draft", "--json"]);
+    assert_eq!(no_default_scene.code, 3, "{}", no_default_scene.envelope);
+    assert_eq!(no_default_scene.envelope["error"]["code"], "scene.missing");
+
+    let bad = run_rendom(&["render", "draft", "--bogus", "--json"]);
     assert_eq!(bad.code, 2, "{}", bad.envelope);
     assert_eq!(bad.envelope["error"]["code"], "cli.usage");
 

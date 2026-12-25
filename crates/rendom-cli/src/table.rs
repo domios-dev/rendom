@@ -107,9 +107,9 @@ const FRAME_ARGS: &[Arg] = &[
     Arg {
         name: "--scene",
         value: "FILE",
-        required: true,
+        required: false,
         unit: "path",
-        default: "none (required)",
+        default: "scene.json in this folder",
         about: "Scene JSON file (schema rendom.scene/1).",
     },
     Arg {
@@ -411,7 +411,7 @@ const CORE_COMMANDS: &[Command] = &[
         path: &["frame"],
         topic: "looking",
         summary: "Render one checked PNG frame from a scene file.",
-        usage: "rendom frame --scene FILE --at 20f|1.5|box.hit+0.2 [--time FILE] [--quality NAME] [--samples N] [--out FILE] [--linear FILE]",
+        usage: "rendom frame [--scene FILE] --at 20f|1.5|box.hit+0.2 [--time FILE] [--quality NAME] [--samples N] [--out FILE] [--linear FILE]",
         args: FRAME_ARGS,
         example: Example {
             command: "rendom frame --scene scene.json --at 0f --out out/still.png",

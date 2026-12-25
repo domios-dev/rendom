@@ -860,6 +860,17 @@ pub fn command_help(cmd: &Command, json_mode: bool) -> Output {
         }
     }
     writeln!(text).ok();
+    if name == "clock import" {
+        writeln!(
+            text,
+            "  Take JSON keys: characters, character_start_times_seconds, character_end_times_seconds."
+        )
+        .ok();
+        writeln!(text).ok();
+    } else if name == "clock retake" {
+        writeln!(text, "  Also reports data.scene_faults when moved strikes break a scene.").ok();
+        writeln!(text).ok();
+    }
     let gpu_note = if cmd.example.needs_gpu {
         " (needs GPU card)"
     } else {
@@ -1059,6 +1070,12 @@ fn list_operators() -> (String, Value, Vec<String>) {
             "parameters": params_json,
         }));
     }
+    writeln!(text).ok();
+    writeln!(
+        text,
+        "Raw scene JSON graphs also support `extra`, `inputs`, and static columns (`anchor_place`, `anchor_turn`, `pattern_offset`, `rest_radius`)."
+    )
+    .ok();
     (
         text,
         Value::Array(items),
