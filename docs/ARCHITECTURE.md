@@ -32,8 +32,9 @@ rendom-letters: rendom-core rendom-files rendom-image
 rendom-geometry: rendom-core rendom-gpu rendom-shader rendom-graph rendom-shading rendom-kit
 rendom-look: rendom-core rendom-scene rendom-gpu rendom-shader rendom-graph rendom-shading
 rendom-dust: rendom-core rendom-gpu rendom-shader rendom-graph
+rendom-sim: rendom-core rendom-scene rendom-motion rendom-cache rendom-gpu rendom-shader rendom-graph
 rendom-render: rendom-core rendom-scene rendom-motion rendom-cache rendom-geometry rendom-look rendom-dust rendom-gpu rendom-shader rendom-graph rendom-image
-rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-layout rendom-parts rendom-kit rendom-letters rendom-clock rendom-store rendom-sheet rendom-render rendom-gpu rendom-shader rendom-shading rendom-look rendom-graph rendom-image rendom-output rendom-check rendom-jobs
+rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-sim rendom-layout rendom-parts rendom-kit rendom-letters rendom-clock rendom-store rendom-sheet rendom-render rendom-gpu rendom-shader rendom-shading rendom-look rendom-graph rendom-image rendom-output rendom-check rendom-jobs
 ```
 
 | Crate | Owns | Does not own | Main public types | Error codes |
@@ -113,8 +114,10 @@ rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-layout re
 | `anchor_place`, `anchor_turn` | vec3, turn | holds the pattern, section 5 | middle of the foot, no turn |
 | `pattern_offset` | vec3 | section 5 | from the seed, up to 64 m |
 | `arrive` | i32 | ticks from the strike to its arrival, mostly below 0 | - |
+| `shape` | u32 | 0: a box; n: the n-th of the list `shapes` of the object, from 1 | a box |
 
 - All of these are **static**. An operator writes only `place`, `turn`, `size` (points: `place`, `radius`) and attributes of the film. A declaration that wants to write a static one is refused (`operator.writes_static`).
+- **Shapes.** `Build::Pieces` may hold a list `shapes` of small convex bodies (`rendom_core::Shape`): at most 32 faces, before bevels, each an outward direction and a distance. The list belongs to the object, so parts carry it along; equal shapes are stored once on the card. In a scene text a stone of the mason stands there by name and knobs, `{"stone": "corbel", "round": 0.8}` (`rendom guide list stones`); `rendom-parts` writes its faces before the scene is read. Refused are `shape.open`, `shape.not_convex` (from triangles), `shape.no_volume`, `shape.too_many_faces`, `shape.unknown`. No record on the card grows: the number lies in a buffer of its own, and only when a film has shapes.
 - Points have the same, without size, turn and anchor, but with `rest_radius`. The column `full_size` tells pieces from points.
 - The check refuses a `turn` whose length is not 1 (`attribute.no_turn`); four decimals are exact enough.
 - **Object space.** In a scene or external table file, every `vec3` column whose name ends in `_place` (except `anchor_place`) is a place in the object's own unturned space, and every `turn` column whose name ends in `_turn` (except `anchor_turn`) is a turn in it — covering `rest_place`, `start_place`, `swap_place`, `rest_turn`, `swap_turn`, and any custom film columns following the rule. `Object::pieces()` and `Object::points()` add `at` and `yaw` once on the processor, so moving or turning an object carries every piece, point and flight along; `lift` stays upright, and `anchor_place`, `anchor_turn` and `pattern_offset` stay in the piece's own space. Motion, geometry and the card always receive places in the world.
@@ -143,6 +146,7 @@ A block is a window into solid stone. Each piece has three values that never cha
 - The hit gives the **pattern point**: metres from the anchor, along the pattern's axes, in the block's own unturned space. `PieceRest::pattern_point` and `patternPoint` in Slang are the one definition. A place 20 cm from the anchor always shows the same stone.
 - The material gets `pattern_point + pattern_offset`. There is no UV, in no type.
 - The size at a moment is `PieceNow::size`. When a block grows, it grows out of its anchor (`PieceRest::middle`): faces that touch the anchor stand still, the others move outward through the stone. **Never divide the pattern point by a size.**
+- **A shape is stretched like its box.** The box around the body is the box of the piece: `full_size` and `PieceNow::size` stretch the body onto it. A slanted face turns with that; bevels and chips are laid on afterwards and stay in metres; the pattern point is never stretched, on slanted faces neither.
 - **Growing along one axis** keeps the other two sizes full.
 - Parts of a broken piece keep the anchor and offset of their block, expressed in their own space. That is why the anchor has a turn.
 - **A distance field** gives its own pattern point: the place in the field's space at rest, in metres. The film function undoes exactly the moves and turns it has made. A plane uses the space of its object, from the object's middle.
@@ -187,7 +191,7 @@ One file per object (`rendom-cache`; its first page describes each byte). The he
 
 ## 7. Hits and film shaders
 
-`Hit` (96 bytes, `hit.slang`) is the same for a piece, a plane and a field: place, distance, normal, object, pattern point, piece id, pattern offset, seed, colour, row, turn. For a field or plane, piece and row are `NO_PIECE`, the seed is the object's id and the colour white. `turn` leads from the axes of the pattern to the world (piece: its turn now with that of its anchor; plane: that of its object; field: none). A material asks for normal and "up" in the pattern's axes and gives its normal back in them.
+`Hit` (96 bytes, `hit.slang`) is the same for a piece, a plane and a field: place, distance, normal, object, pattern point, piece id, pattern offset, seed, colour, row, turn. For a field or plane, piece and row are `NO_PIECE`, the seed is the object's id and the colour white. `turn` leads from the axes of the pattern to the world (piece: its turn now with that of its anchor; plane: that of its object; field: none). **In or out:** the normal points out of the solid, so `leaves(hit, way)` (Rust: `Hit::leaves`) tells whether the ray came out of a body or into it. `Now::trace_on` goes on from known hits, through the surface or back from it, exactly at `Hit::place`: a ray meets two borders of a pane, and four of two panes that touch. That holds for pieces with a shape; a box one looks into gets the box as its shape. A material asks for normal and "up" in the pattern's axes and gives its normal back in them.
 
 **Tracing and looks are separate passes.** A pass writes `Ray` records (32 bytes), the trace pass turns them into `Hit` records, and all looks read the finished hits. The reason is the reload: one changed line costs 780 ms in one big shader, 190 ms in a pass with a quarter of the looks, 50 ms in a pass with one look (Volta, by Lovelace's message of 24 December 2026). So each film function has its own file, named in the scene, and becomes part of one pass:
 
@@ -236,6 +240,8 @@ FrameState -> for each sample: move -> build -> camera
 **Adding up.** Samples are added in the order 0, 1, 2 ... in 32 bit floats, never split over processes. Where several threads add to one pixel, they add whole numbers (`docs/measurements.md`, question 8).
 
 **Pieces in ray structures.** Instances of one unit box, rebuilt for each sample. Landed pieces lie in a second structure that is rebuilt only when `Motion::landed(open, close)`, asked with the first and last moment of the shutter, has changed. Each instance carries its row in 24 bits. A piece may have bevels and chips by its seed, always inside its box.
+
+**Shapes** use the same instances: only a ray that enters the box of such a piece asks for the planes of its body, in the trace itself (`shape.slang`). Each edge may add one plane and each corner one, by the seed: a box as a shape has 6 + 12 + 8, the largest body 182. So bevels are real for every ray, also one that comes out; near the camera the relief of the stone lies on top. A film without shapes is compiled without these lines.
 
 **Points** are drawn as splats against the depth of the same sample, by `rendom-dust`, after the tower. Each point is lit once per frame with one shadow ray. Its light is added in whole numbers. `rendom-render/src/points.rs` is the slot, so `rendom-dust` needs no file of others. Known limits: points are missing in water reflections and in glass, and they only add light. A second splat pass through the mirrored camera, and a few larger points in the ray structure, stay possible; neither is built now.
 

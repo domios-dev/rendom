@@ -2,7 +2,7 @@
 
 use bytemuck::{Pod, Zeroable};
 use rendom_core::math::{Turn, Vec3};
-use rendom_core::{ObjectId, PieceRest};
+use rendom_core::{ObjectId, PieceRest, Shape};
 use rendom_gpu::{Buffer, Error, Result};
 use rendom_shading::Stone;
 use std::path::{Path, PathBuf};
@@ -73,6 +73,18 @@ pub struct Pieces<'a> {
     pub seen: Seen,
     /// Does light notice them? `false`: neither shadow rays nor those from dull surfaces meet them.
     pub casts: bool,
+    /// Those of them that are no boxes.
+    pub shapes: Shapes<'a>,
+}
+
+/// Which body fills the box of each piece of an object. Without any, all are boxes.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Shapes<'a> {
+    /// For each piece 0, a box, or the number of its shape in `list`, counted from 1: the column `shape` of its table.
+    /// Empty: all are boxes.
+    pub of: &'a [u32],
+    /// The shapes. Many pieces may share one.
+    pub list: &'a [Shape],
 }
 
 /// The flat top of an object's box. It is met from both sides, its normal points up.
@@ -156,6 +168,30 @@ impl World<'_> {
             );
         }
         for (i, pieces) in self.pieces.iter().enumerate() {
+            let shapes = pieces.shapes;
+            if !shapes.of.is_empty() && shapes.of.len() != pieces.rest.len() {
+                return refused(
+                    "shape.length",
+                    format!(
+                        "object {i} has {} pieces, but {} numbers of shapes",
+                        pieces.rest.len(),
+                        shapes.of.len()
+                    ),
+                    "Give one number for each piece, 0 for a box, or none at all.",
+                );
+            }
+            let missing = |n: &u32| *n as usize > shapes.list.len();
+            if let Some(row) = shapes.of.iter().position(missing) {
+                return refused(
+                    "shape.unknown",
+                    format!(
+                        "piece {row} of object {i} names shape {}, the list has {}",
+                        shapes.of[row],
+                        shapes.list.len()
+                    ),
+                    "Shapes count from 1; 0 is a box.",
+                );
+            }
             let flat = |rest: &PieceRest| !rest.full_size.iter().all(|x| *x > 0.0);
             if let Some(row) = pieces.rest.iter().position(flat) {
                 return refused(

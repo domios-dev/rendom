@@ -26,3 +26,6 @@ public struct Hit
     public uint row;
     public float4 turn;
 };
+
+// Did the ray that went this way leave the solid at this hit? false: it came in.
+public bool leaves(Hit hit, float3 way) { return dot(hit.normal, way) > 0.0; }

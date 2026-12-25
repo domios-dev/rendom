@@ -1146,3 +1146,204 @@ fn soaked_knob_window_presets_multi_look_shorthand_and_scene_show_defaults() {
     assert_eq!(show2_env["data"]["values"]["chalk"]["default"], false);
     assert_eq!(show2_env["data"]["values"]["chalk"]["from"], "soaked");
 }
+
+#[test]
+fn motion_command_soaked_presets_and_scene_new_draw_at_once() {
+    // 1. `scene new` followed immediately by `frame` draws without another command.
+    let new_dir = tempfile::tempdir().unwrap();
+    let created = run_rendom(&["scene", "new", "--name", "at_once", "--by", "laban"], Some(new_dir.path()));
+    assert_eq!(created.code, 0, "{}", created.stdout);
+    let drawn = run_rendom(
+        &["frame", "--scene", "scene.json", "--at", "0f", "--samples", "4", "--out", "out/f0.png"],
+        Some(new_dir.path()),
+    );
+    assert_eq!(drawn.code, 0, "{}\n{}", drawn.stdout, drawn.stderr);
+    assert!(new_dir.path().join("out/f0.png").exists());
+
+    // 2. `soaked` at 0, 0.5, 1 gives clearly different pictures on `dry_slate`, `wet_slate`, and
+    //    plain `material.slate`, while preset-alone scenes keep identical bytes.
+    for (label, look_json) in [
+        ("dry_slate", json!({"preset": "dry_slate"})),
+        ("wet_slate", json!({"preset": "wet_slate"})),
+        ("plain_slate", json!({"kind": "material.slate"})),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let scene_json = json!({
+            "schema": "rendom.scene/1",
+            "name": format!("soaked_{label}"),
+            "frame": [540, 960],
+            "seed": 7,
+            "objects": [
+                {"name": "ground", "class": "stage", "size": [40, 40, 0.2], "at": [0, 0, -0.1], "look": "earth", "build": {"kind": "plane"}},
+                {"name": "block", "class": "wall", "size": [4, 2, 5], "at": [0, 0, 2.5], "look": "stone", "build": {"kind": "solid"}}
+            ],
+            "looks": {
+                "earth": {"preset": "charcoal"},
+                "stone": look_json,
+                "sun": {"kind": "light.key", "values": {"direction": [-0.45, -0.65, 0.60], "colour": [1.0, 0.94, 0.86], "strength": 2.6}}
+            },
+            "shots": [
+                {"name": "s1", "from": 0, "to": 1, "camera": [{"at": 0, "pos": [0, -11, 3.2], "target": [0, 0, 2.5], "vfov": 35}]}
+            ]
+        });
+        std::fs::write(dir.path().join("scene.json"), serde_json::to_string_pretty(&scene_json).unwrap()).unwrap();
+        std::fs::write(dir.path().join("time.json"), r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
+
+        // Preset-only byte invariance: rendering `preset: dry_slate/wet_slate` matches the
+        // explicit preset values byte-for-byte.
+        if label != "plain_slate" {
+            let p_a = dir.path().join("out/preset_only.png");
+            let r_a = run_rendom(
+                &["frame", "--scene", "scene.json", "--at", "0f", "--samples", "4", "--out", p_a.to_str().unwrap()],
+                Some(dir.path()),
+            );
+            assert_eq!(r_a.code, 0, "{label}: {}\n{}", r_a.stdout, r_a.stderr);
+
+            let preset = rendom_shading::presets::find(label).unwrap();
+            let mut explicit = scene_json.clone();
+            explicit["looks"]["stone"] = json!({
+                "kind": preset.kind,
+                "values": preset.values_json(),
+            });
+            std::fs::write(dir.path().join("explicit.json"), serde_json::to_string_pretty(&explicit).unwrap()).unwrap();
+            let p_b = dir.path().join("out/explicit.png");
+            let r_b = run_rendom(
+                &["frame", "--scene", "explicit.json", "--at", "0f", "--samples", "4", "--out", p_b.to_str().unwrap()],
+                Some(dir.path()),
+            );
+            assert_eq!(r_b.code, 0, "{label} explicit: {}\n{}", r_b.stdout, r_b.stderr);
+            assert_eq!(
+                std::fs::read(&p_a).unwrap(),
+                std::fs::read(&p_b).unwrap(),
+                "{label}: preset alone must keep exact PNG bytes"
+            );
+        }
+
+        // Sweep soaked 0, 0.5, 1: all three must be clearly different (`barely_visible == false`)
+        // and each pair (0 vs 0.5, 0.5 vs 1) must differ on the stone block itself.
+        let ks = run_rendom(
+            &["sheet", "--knob", "stone.soaked", "--values", "0,0.5,1", "--at", "0f", "--samples", "4", "--out", "out/soaked.png"],
+            Some(dir.path()),
+        );
+        assert_eq!(ks.code, 0, "{label} sheet: {}\n{}", ks.stdout, ks.stderr);
+        let ks_env = env_json(&ks);
+        assert_eq!(
+            ks_env["data"]["barely_visible"], false,
+            "{label}: soaked 0,0.5,1 must be clearly visible: {ks_env}"
+        );
+        assert!(
+            ks_env["data"]["thing_p95_diff"].as_f64().unwrap() > 0.045,
+            "{label}: thing_p95_diff too small: {ks_env}"
+        );
+
+        let mut frames = Vec::new();
+        for (i, val) in ["0", "0.5", "1"].iter().enumerate() {
+            let set = run_rendom(
+                &["scene", "set", "looks.stone.values.soaked", val, "--by", "laban"],
+                Some(dir.path()),
+            );
+            assert_eq!(set.code, 0, "{label} set {val}: {}", set.stdout);
+            let out = dir.path().join(format!("out/s_{i}.png"));
+            let fr = run_rendom(
+                &["frame", "--scene", "scene.json", "--at", "0f", "--samples", "4", "--out", out.to_str().unwrap()],
+                Some(dir.path()),
+            );
+            assert_eq!(fr.code, 0, "{label} frame {val}: {}\n{}", fr.stdout, fr.stderr);
+            frames.push(std::fs::read(&out).unwrap());
+        }
+        assert_ne!(frames[0], frames[1], "{label}: soaked 0 and 0.5 must produce different frames");
+        assert_ne!(frames[1], frames[2], "{label}: soaked 0.5 and 1 must produce different frames");
+    }
+
+    // 3. Four motion cases (box, group, copy of a part, wall of pieces): one command makes each
+    //    fly in and stand still on `beat`; the drawn frame at `beat` equals the scene without movement!
+    let dir = tempfile::tempdir().unwrap();
+    let scene_json = json!({
+        "schema": "rendom.scene/1",
+        "name": "motion_four",
+        "frame": [540, 960],
+        "seed": 11,
+        "parts": {
+            "pillar_part": {
+                "objects": [
+                    {"name": "base", "class": "block", "size": ["self-0.2", "self-0.2", "self-0.5"], "on": "self", "look": "stone"},
+                    {"name": "cap", "class": "block", "size": ["self", "self", 0.5], "on": "base", "look": "warm"}
+                ]
+            }
+        },
+        "objects": [
+            {"name": "ground", "class": "stage", "size": [60, 60, 0.2], "at": [0, 0, -0.1], "look": "earth", "build": {"kind": "plane"}},
+            {"name": "lantern", "class": "block", "size": [0.8, 0.8, 0.8], "at": [-2.2, 0, 0.4], "look": "warm"},
+            {"name": "g1", "class": "block", "size": [0.7, 0.7, 0.7], "at": [-0.8, 0.5, 0.35], "look": "stone"},
+            {"name": "g2", "class": "block", "size": [0.7, 0.7, 0.7], "at": [0.2, 0.5, 0.35], "look": "stone"},
+            {"name": "post", "class": "block", "part": "pillar_part", "size": [1.0, 1.0, 1.4], "on": "ground", "right_of": "g2", "gap": 1.0}
+        ],
+        "groups": [
+            {"name": "stones", "members": ["g1", "g2"]}
+        ],
+        "looks": {
+            "earth": {"preset": "charcoal"},
+            "stone": {"preset": "dry_slate"},
+            "warm": {"kind": "material.plain", "values": {"colour": [0.7, 0.45, 0.2], "roughness": 0.6}},
+            "sun": {"kind": "light.key", "values": {"direction": [-0.5, -0.6, 0.62], "colour": [1.0, 0.92, 0.82], "strength": 2.4}}
+        },
+        "shots": [
+            {"name": "main", "from": 0, "to": 2, "camera": [{"at": 0, "pos": [0, -14, 3.5], "target": [0, 0, 1.5], "vfov": 35}]}
+        ]
+    });
+    std::fs::write(dir.path().join("scene.json"), serde_json::to_string_pretty(&scene_json).unwrap()).unwrap();
+    let take_over = run_rendom(&["scene", "new", "scene.json", "--by", "laban"], Some(dir.path()));
+    assert_eq!(take_over.code, 0, "{}", take_over.stdout);
+    assert_eq!(run_rendom(&["clock", "set", "end", "2", "--by", "laban"], Some(dir.path())).code, 0);
+    assert_eq!(run_rendom(&["clock", "set", "beat", "--at", "1.0", "--by", "laban"], Some(dir.path())).code, 0);
+    let wall_r = run_rendom(
+        &[
+            "table", "make", "brickwall", "--builtin", "wall",
+            "class=wall", "size=[3.6,0.5,1.8]", "at=[0,3,0.9]", "look=stone",
+            "--scene", "scene.json", "--by", "laban",
+        ],
+        Some(dir.path()),
+    );
+    assert_eq!(wall_r.code, 0, "{}\n{}", wall_r.stdout, wall_r.stderr);
+
+    // Baseline frame at `beat` WITHOUT any movement.
+    let base_out = dir.path().join("out/base_beat.png");
+    let base_r = run_rendom(
+        &["frame", "--scene", "scene.json", "--at", "beat", "--samples", "4", "--out", base_out.to_str().unwrap()],
+        Some(dir.path()),
+    );
+    assert_eq!(base_r.code, 0, "{}\n{}", base_r.stdout, base_r.stderr);
+    let base_bytes = std::fs::read(&base_out).unwrap();
+
+    // Add movement to all four targets with one command each!
+    for cmd in [
+        vec!["scene", "motion", "add", "lantern", "arrival", "land=beat", "flight=0.6", "from=[8,0,6]", "spin=[1,0.5,-1]", "--by", "laban"],
+        vec!["scene", "motion", "add", "stones", "arrival", "land=beat", "flight=0.5", "from=[-8,0,6]", "spread=0.4", "--by", "laban"],
+        vec!["scene", "motion", "add", "post", "arrival", "land=beat", "flight=0.6", "from=[0,0,8]", "--by", "laban"],
+        vec!["scene", "motion", "add", "brickwall", "arrival", "land=beat", "flight=0.5", "spread=0.4", "--by", "laban"],
+    ] {
+        let r = run_rendom(&cmd, Some(dir.path()));
+        assert_eq!(r.code, 0, "{cmd:?}: {}\n{}", r.stdout, r.stderr);
+    }
+
+    // Mid-flight frame differs from rest; strike frame at `beat` is BYTE-IDENTICAL to baseline!
+    let mid_out = dir.path().join("out/mid.png");
+    let mid_r = run_rendom(
+        &["frame", "--scene", "scene.json", "--at", "16f", "--samples", "4", "--out", mid_out.to_str().unwrap()],
+        Some(dir.path()),
+    );
+    assert_eq!(mid_r.code, 0, "{}\n{}", mid_r.stdout, mid_r.stderr);
+    assert_ne!(std::fs::read(&mid_out).unwrap(), base_bytes, "mid-flight frame must show motion");
+
+    let beat_out = dir.path().join("out/moving_beat.png");
+    let beat_r = run_rendom(
+        &["frame", "--scene", "scene.json", "--at", "beat", "--samples", "4", "--out", beat_out.to_str().unwrap()],
+        Some(dir.path()),
+    );
+    assert_eq!(beat_r.code, 0, "{}\n{}", beat_r.stdout, beat_r.stderr);
+    assert_eq!(
+        std::fs::read(&beat_out).unwrap(),
+        base_bytes,
+        "drawn frame at the strike must equal the scene without movement byte-for-byte"
+    );
+}

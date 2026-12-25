@@ -142,6 +142,7 @@ fn swap_of_two_stones_in_moved_and_turned_object_lands_on_each_others_rest() {
         .with("anchor_turn", Column::Turn(vec![[0.0, 0.0, 0.0, 1.0]; 2]));
     obj.build = Build::Pieces {
         table,
+        shapes: vec![],
         operators: Default::default(),
     };
 
@@ -457,4 +458,45 @@ fn careless_user_and_crash_inputs_fail_cleanly_without_panicking() {
             .code,
         "clock.outside"
     );
+}
+
+/// Pieces name their shapes by number, a bad shape is refused with its name and place, and a scene without shapes says
+/// nothing of them.
+#[test]
+fn shapes_are_checked_with_the_scene() {
+    let cube: Vec<[f32; 4]> = (0..6)
+        .map(|i| {
+            let mut face = [0.0, 0.0, 0.0, 0.5];
+            face[i / 2] = if i % 2 == 1 { 1.0 } else { -1.0 };
+            face
+        })
+        .collect();
+    let text = |of: &str, faces: &[[f32; 4]]| {
+        format!(
+            r#"{{"schema": "rendom.scene/1", "name": "s", "frame": [9, 16], "seed": 1,
+ "objects": [{{"name": "wall", "class": "block", "size": [2, 1, 1], "at": [0, 0, 0], "look": "stone",
+  "build": {{"kind": "pieces", "table": {{"id": {{"u32": [1, 2]}}, "rest_place": {{"vec3": [[0, 0, 0], [1, 0, 0]]}},
+   "full_size": {{"vec3": [[1, 1, 1], [1, 1, 1]]}}, "shape": {{"u32": {of}}}}},
+   "shapes": [
+    {{"name": "lid", "faces": {}}}]}}}}],
+ "looks": {{"stone": {{"kind": "material.slate"}}}},
+ "shots": [{{"name": "a", "from": 0, "to": 1, "camera": [{{"at": 0, "pos": [0, -9, 0], "target": [0, 0, 0], "vfov": 30}}]}}]}}"#,
+            serde_json::to_string(faces).unwrap()
+        )
+    };
+    let scene = Scene::read("s.json", &text("[0, 1]", &cube)).unwrap();
+    let (of, list) = scene.objects[0].shapes();
+    assert_eq!((of, list[0].name.as_str()), (&[0, 1][..], "lid"));
+    let refuse = |of: &str, faces: &[[f32; 4]]| Scene::read("s.json", &text(of, faces)).unwrap_err();
+    let open = refuse("[0, 1]", &cube[..5]);
+    assert_eq!((open.code.as_str(), open.place.unwrap().line), ("shape.open", 6));
+    assert!(open.message.contains("\"lid\" of \"wall\""), "{}", open.message);
+    assert_eq!(refuse("[0, 2]", &cube).code, "shape.unknown");
+
+    let mut plain = scene.clone();
+    if let Build::Pieces { shapes, table, .. } = &mut plain.objects[0].build {
+        shapes.clear();
+        table.columns.remove(&Name::new("shape").unwrap());
+    }
+    assert!(!serde_json::to_string(&plain).unwrap().contains("shape"));
 }

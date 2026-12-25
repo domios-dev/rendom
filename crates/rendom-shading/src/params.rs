@@ -610,6 +610,23 @@ pub fn soaked_knob() -> rendom_core::Knob {
     }
 }
 
+/// Fine stone parameters controlled by the compound [`apply_soaked`] knob.
+/// When an author sets `soaked` by hand on a preset (such as `dry_slate`), preset-supplied values
+/// for these fields yield to `soaked`, while fine values written by hand still win over `soaked`.
+pub const SOAKED_FIELDS: &[&str] = &[
+    "wet",
+    "wet_from",
+    "wet_to",
+    "wet_patches",
+    "wet_size",
+    "wet_roughness",
+    "wet_dark",
+    "wet_flat",
+    "roughness",
+    "chalk",
+    "mirror",
+];
+
 /// Applies the compound `soaked` knob (`0..=1`) on CPU to a [`Stone`] parameter block without
 /// changing any GPU struct or shader. `amount == 0.0` is an exact no-op (identical bytes).
 /// `column` selects the material's defaults (`0` = slate, `2` = rock).

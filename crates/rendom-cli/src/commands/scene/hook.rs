@@ -76,6 +76,7 @@ impl SceneHook for Check<'_> {
                 found.refused = Error::all(fresh);
                 found.warnings = report.warnings;
                 found.warnings.retain(|e| !was.as_ref().is_some_and(|was| said(&was.warnings, e)));
+                found.warnings.extend(preset_override_warnings(before, after, changed));
                 found.old = new.old.iter().map(|job| job.objects.clone()).collect();
                 if let Some(old) = &old {
                     (outcome.moved, found.on_screen) = moved(old, &new);
@@ -332,4 +333,118 @@ fn reached(before: &Value, after: &Value, new: &Laid) -> Vec<Value> {
         json!({"object": own.object, "keys": own.keys, "copies": copies(&own.object)})
     });
     parts.chain(own).collect()
+}
+
+/// When a command assigns a new `preset` on a look that already carries hand-written values, those
+/// old values stay in place and silently win over the new preset. Report every kept hand-written
+/// key and the exact command that clears them — never delete them silently.
+fn preset_override_warnings(
+    before: &Value,
+    after: &Value,
+    changed: &[FieldChange],
+) -> Vec<Error> {
+    let Some(after_looks) = after.get("looks").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let before_looks = before.get("looks").and_then(Value::as_object);
+    let mut warnings = Vec::new();
+    for (look_name, after_entry) in after_looks {
+        let Some(after_map) = after_entry.as_object() else {
+            continue;
+        };
+        let Some(new_preset) = after_map.get("preset").and_then(Value::as_str) else {
+            continue;
+        };
+        let old_preset = before_looks
+            .and_then(|looks| looks.get(look_name))
+            .and_then(|entry| entry.get("preset"))
+            .and_then(Value::as_str);
+        if old_preset == Some(new_preset) {
+            continue;
+        }
+        let Some(preset) = rendom_shading::presets::find(new_preset) else {
+            continue;
+        };
+
+        // Which hand-written keys were written in this same edit vs left over from before?
+        let val_prefix = format!("looks.{look_name}.values.");
+        let direct_prefix = format!("looks.{look_name}.");
+        let touched_now = |key: &str| {
+            changed.iter().any(|c| {
+                c.what == format!("{val_prefix}{key}") || c.what == format!("{direct_prefix}{key}")
+            })
+        };
+
+        let mut in_values = Vec::new();
+        let mut beside_preset = Vec::new();
+        let mut all_overriding = Vec::new();
+        let mut kept_old_in_values = 0usize;
+        let mut total_in_values = 0usize;
+
+        if let Some(vals) = after_map.get("values").and_then(Value::as_object) {
+            total_in_values = vals.len();
+            for key in vals.keys() {
+                if !touched_now(key) {
+                    kept_old_in_values += 1;
+                    in_values.push(key.clone());
+                    all_overriding.push(key.clone());
+                }
+            }
+        }
+        for key in after_map.keys() {
+            if matches!(key.as_str(), "preset" | "kind" | "surface" | "values") {
+                continue;
+            }
+            if !touched_now(key) {
+                beside_preset.push(key.clone());
+                if !all_overriding.contains(key) {
+                    all_overriding.push(key.clone());
+                }
+            }
+        }
+        if all_overriding.is_empty() {
+            continue;
+        }
+
+        // Highlight which of the kept keys directly shadow keys defined by the new preset.
+        let preset_keys: BTreeSet<&str> = preset.values.iter().map(|(k, _)| *k).collect();
+        let shadowed: Vec<&str> = all_overriding
+            .iter()
+            .map(String::as_str)
+            .filter(|k| preset_keys.contains(k))
+            .collect();
+        let mut clear_parts = Vec::new();
+        if !in_values.is_empty() {
+            if kept_old_in_values == total_in_values {
+                clear_parts.push(format!("looks.{look_name}.values null"));
+            } else {
+                for key in &in_values {
+                    clear_parts.push(format!("looks.{look_name}.values.{key} null"));
+                }
+            }
+        }
+        for key in &beside_preset {
+            clear_parts.push(format!("looks.{look_name}.{key} null"));
+        }
+        let clear_cmd = format!("rendom scene set {}", clear_parts.join(" "));
+        let detail = if shadowed.is_empty() {
+            format!(
+                "looks.{look_name}: preset \"{new_preset}\" is still overridden by hand-written values ({}); they were kept as written",
+                all_overriding.join(", ")
+            )
+        } else {
+            format!(
+                "looks.{look_name}: preset \"{new_preset}\" is overridden by existing hand-written values ({}; replaces preset's {}); they were kept as written",
+                all_overriding.join(", "),
+                shadowed.join(", ")
+            )
+        };
+        warnings.push(Error::new(
+            rendom_core::Failure::Refused,
+            "look.preset_overridden",
+            detail,
+            format!("to clear them and use the preset alone: {clear_cmd}"),
+        ));
+    }
+    warnings
 }

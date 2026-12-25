@@ -6,7 +6,7 @@ use crate::shaders::{Shaders, names, values};
 use rendom_core::math::Vec3;
 use rendom_core::{Error, Tick};
 use rendom_geometry::{
-    Compile, Counts, Field, HIT_BYTES, Now, Pieces as Stones, Plane, Seen, World as There, stone_of,
+    Compile, Counts, Field, HIT_BYTES, Now, Pieces as Stones, Plane, Seen, Shapes, World as There, stone_of,
 };
 use rendom_gpu::Kernel;
 use rendom_graph::{BufferId, Finished, Graph as Passes};
@@ -66,6 +66,10 @@ impl Geometry {
                 rest,
                 seen: object.map_or(Seen::Both, |object| seen(object.seen)),
                 casts: group.casts,
+                shapes: object.map_or(Shapes::default(), |object| {
+                    let (of, list) = object.shapes();
+                    Shapes { of, list }
+                }),
                 stone: look.map_or(Ok(None), |look| stone_of(look.kind.as_str(), &look.values))?,
             });
         }

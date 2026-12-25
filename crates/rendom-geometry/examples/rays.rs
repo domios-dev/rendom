@@ -671,6 +671,7 @@ impl<'a> Player<'a> {
                     stone: o.stone,
                     seen: Seen::Both,
                     casts: true,
+                    shapes: Shapes::default(),
                 })
                 .collect(),
             planes: stage.planes.clone(),

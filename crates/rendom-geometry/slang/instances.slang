@@ -3,6 +3,8 @@
 import piece;
 import ranges;
 
+static const uint INSTANCE_NOT_OPAQUE = 8;
+
 struct InstanceParams
 {
     uint64_t shape;
@@ -11,6 +13,9 @@ struct InstanceParams
 };
 [[vk::push_constant]] ConstantBuffer<InstanceParams> params;
 StructuredBuffer<PieceRest> rest;
+#if SHAPES
+StructuredBuffer<uint> shape_of;
+#endif
 #if !LANDED
 StructuredBuffer<PieceNow> now;
 #endif
@@ -32,9 +37,19 @@ void main(uint3 id : SV_DispatchThreadID)
     // a piece without size is not there: an entry without a shape is skipped by the build
     bool there = all(n.size > 0.0);
     float3 half_size = there ? 0.5 * n.size : float3(1.0);
+#if SHAPES
+    // The box of a shape is a little larger than the body, so that rounding loses no ray that grazes it. Its sides
+    // are no hits: the body decides.
+    bool shaped = shape_of[row] != 0;
+    float3 middle = abs(pieceMiddle(r, n));
+    if (shaped) half_size += 2e-5 + 1e-6 * max(middle.x, max(middle.y, middle.z));
+#endif
     Instance i = makeInstance(rotate(n.turn, float3(half_size.x, 0, 0)), rotate(n.turn, float3(0, half_size.y, 0)),
                               rotate(n.turn, float3(0, 0, half_size.z)), pieceMiddle(r, n), row,
                               there ? params.shape : 0, there ? range.seen : 0);
     i.offsetAndFlags |= range.object;
+#if SHAPES
+    if (shaped) i.offsetAndFlags = range.object | (INSTANCE_NOT_OPAQUE << 24);
+#endif
     instances[id.x] = i;
 }

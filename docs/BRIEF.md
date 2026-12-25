@@ -224,3 +224,5 @@ For agents: one word for a scene, `"speed": "auto" | "exact"`; a command that sa
 - Groups of instances: a tower, a tree, a tuft stored once and set many times, with own seed, tone, lean and size; groups in groups.
 - Brushes: "grass on this ground, this dense, this high, not under the hut, bent by wind, snow on it", or a stroke from a to b; also trees, ivy, leaves, icicles, stones on the shore. Same seed, same result; all of it editable by name; wind is a motion. The silhouette and the painted look count more than botany: large shapes of tufts, few tones, light from behind through the blades.
 - One guide page per subject: one line what it is for, the smallest example that runs, the five values that matter and what one sees, one picture, the usual mistake. Tested by an agent who has only this page.
+
+**First the engine** (25 December 2026). Asked whether painting comes next, the owner said: "more important is to finish the engine". So: frames drawn again only where something changed, operators, simulation, dust, shapes, groups, one word for speed. Painting, kit and window come after that.

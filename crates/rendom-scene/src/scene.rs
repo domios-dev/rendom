@@ -7,7 +7,7 @@ use crate::table_bin::{TableHeader, decode_rtab_header, encode_rtab, write_rtab_
 use crate::transform::place_table_in_world;
 use rendom_core::math::{Turn, Vec3, turn_around};
 use rendom_core::{
-    Camera, Column, Digest, Error, Failure, FilmTime, Name, ObjectId, PieceNow, Strikes, Table,
+    Camera, Column, Digest, Error, Failure, FilmTime, Name, ObjectId, PieceNow, Shape, Strikes, Table,
     Tick, When,
 };
 use rendom_motion::evaluate::pieces_at;
@@ -214,6 +214,9 @@ pub enum Build {
     Pieces {
         /// One row for each piece, in object space.
         table: Table,
+        /// What the column `shape` of the table counts, from 1 on: other convex bodies than boxes. 0 is a box.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        shapes: Vec<Shape>,
         /// How they move.
         #[serde(default)]
         operators: Graph,
@@ -442,7 +445,7 @@ impl Object {
                     .with("full_size", Column::Vec3(vec![self.size]));
                 Some((table, operators))
             }
-            Build::Pieces { table, operators } => {
+            Build::Pieces { table, operators, .. } => {
                 Some((place_table_in_world(self, table, true), operators))
             }
             _ => None,
@@ -456,6 +459,17 @@ impl Object {
                 Some((place_table_in_world(self, table, false), operators))
             }
             _ => None,
+        }
+    }
+
+    /// The shapes of its pieces: for each row 0, a box, or a number that counts the list from 1. Both are empty when all
+    /// are boxes.
+    pub fn shapes(&self) -> (&[u32], &[Shape]) {
+        match &self.build {
+            Build::Pieces { table, shapes, .. } if !shapes.is_empty() => {
+                table.u32s("shape").map_or((&[], &[]), |of| (of, &shapes[..]))
+            }
+            _ => (&[], &[]),
         }
     }
 
