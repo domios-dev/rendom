@@ -1,0 +1,10 @@
+{"schema": "rendom.scene/1", "name": "three_towers", "frame": [1080, 1920], "seed": 11,
+ "parts": {"tower": {"with": {"roof": {"unit": "m", "range": [3, 12], "default": 7, "see": "how tall the roof is"}}, "objects": [
+   {"name": "wall", "class": "tower", "size": ["self-1", "self-1", "self-$roof"], "look": "stone"},
+   {"name": "roof", "class": "wall", "size": ["self", "self", "$roof"], "on": "wall", "look": "tile"}]}},
+ "objects": [{"name": "ground", "class": "stage", "size": [300, 300, 1], "at": [0, 0, -0.5], "look": "stone"},
+  {"name": "main", "class": "tower", "size": [12, 12, 40], "on": "ground", "part": "tower", "with": {"roof": 12}},
+  {"name": "west", "class": "tower", "size": [8, 8, 25], "on": "ground", "left_of": "main", "gap": 3, "part": "tower"},
+  {"name": "east", "class": "tower", "size": [8, 8, 25], "on": "ground", "right_of": "main", "gap": 3, "part": "tower"}],
+ "looks": {"stone": {"kind": "material.slate"}, "tile": {"kind": "material.honey"}, "sun": {"kind": "light.key", "values": {"direction": [-0.5, -0.6, 0.62], "strength": 2.5}}},
+ "shots": [{"name": "s1", "from": 0, "to": 2, "camera": {"eye_z": 12, "vfov": 34, "want": {"main": {"height": 40, "x": 50}}}}]}

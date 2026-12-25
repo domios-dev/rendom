@@ -72,13 +72,10 @@ impl Film {
         error.clone()
     }
 
-    /// Three towers from one part, one of them in a row: the castle of the guide.
+    /// Three towers from one part, one of them in a row.
     fn castle() -> Self {
         let film = Self::empty();
-        let guide = blocks("guide/changing.md", "sh").remove(0);
-        for line in guide.lines().take(7) {
-            film.ok(&line.replace(" --scene castle.json", ""));
-        }
+        film.all(&include_str!("data/castle.txt").lines().collect::<Vec<_>>());
         film
     }
 
@@ -94,9 +91,8 @@ impl Film {
     /// Two boxes on a floor, and times.
     fn boxes() -> Self {
         let film = Self::empty();
-        for (tag, name) in [("json scene", "scene.json"), ("json time", "time.json")] {
-            film.write(name, blocks("guide/start.md", tag).remove(0));
-        }
+        film.write("scene.json", include_str!("data/boxes.scene.json"));
+        film.write("time.json", include_str!("data/boxes.time.json"));
         film
     }
 
