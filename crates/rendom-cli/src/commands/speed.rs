@@ -28,7 +28,7 @@ const TRIED: usize = 3;
 const TURNS: usize = 3;
 /// So many changes are measured so; which ones, a short trial of all on one frame says.
 const FINALISTS: usize = 4;
-/// A card whose own times differ by more than this share is busy with something else.
+/// A card on which even the two shortest times of a frame differ by more than this share is busy with something else.
 const QUIET: f64 = 0.03;
 /// Less is no gain worth a change.
 const WORTH: f64 = 0.03;
@@ -105,6 +105,13 @@ struct Change {
     /// What one gives away by it.
     loses: &'static str,
     scene: Scene,
+}
+
+impl Change {
+    /// It changes how the picture is calculated, not what it shows: so it is asked which one is nearer to the truth.
+    fn is_the_word(&self, old: &Scene) -> bool {
+        self.scene.speed != old.speed
+    }
 }
 
 fn name(text: &str) -> Name {
@@ -258,13 +265,21 @@ fn stand_for_all(mut probes: Vec<(u32, f64)>, count: usize) -> Vec<u32> {
     frames
 }
 
-fn median(mut values: Vec<f64>) -> f64 {
-    values.sort_by(f64::total_cmp);
-    match values.len() {
-        0 => 0.0,
-        n if n % 2 == 1 => values[n / 2],
-        n => 0.5 * (values[n / 2 - 1] + values[n / 2]),
-    }
+/// The two shortest of these times.
+fn two_shortest(times: &[f64]) -> [f64; 2] {
+    let mut times = times.to_vec();
+    times.sort_by(f64::total_cmp);
+    [times.first(), times.get(1).or(times.first())].map(|t| t.copied().unwrap_or(0.0))
+}
+
+fn shortest(times: &[f64]) -> f64 {
+    two_shortest(times).iter().sum::<f64>() / 2.0
+}
+
+/// By what share the two shortest times differ.
+fn apart_in_time(times: &[f64]) -> f64 {
+    let [a, b] = two_shortest(times);
+    (b - a) / a.max(1e-9)
 }
 
 /// A finished picture as means of squares, 0 to 255: single grains vanish in them, things do not.
@@ -272,6 +287,25 @@ struct Squares {
     across: usize,
     /// Red, green and blue of each square, row by row.
     means: Vec<[f32; 3]>,
+}
+
+/// A finished picture, 0 to 1, and its squares.
+struct Picture {
+    pixels: Vec<f32>,
+    squares: Squares,
+}
+
+impl Picture {
+    fn of(drawn: &Drawn) -> Self {
+        let pixels = drawn.picture.pixels().as_f32().unwrap_or_default().to_vec();
+        Self { pixels, squares: Squares::of(drawn) }
+    }
+
+    /// Root of the mean square of the differences, of 255: what the eye takes for noise and error together.
+    fn error(&self, truth: &Self) -> f32 {
+        let sum: f64 = self.pixels.iter().zip(&truth.pixels).map(|(a, b)| f64::from(a - b).powi(2)).sum();
+        255.0 * (sum / self.pixels.len().max(1) as f64).sqrt() as f32
+    }
 }
 
 /// The place where two pictures differ most, against what noise alone does there.
@@ -396,23 +430,23 @@ impl<'a> Bench<'a> {
             draw(&mut before, *frame)?;
             draw(&mut after, *frame)?;
             let (mut olds, mut news) = (Vec::new(), Vec::new());
-            for _ in 0..turns {
+            // somebody else on the card makes single times longer, never shorter: when the two shortest agree, they count
+            let mut unrest = f64::INFINITY;
+            while olds.len() < turns || (unrest > QUIET && turns > 1 && olds.len() < 3 * turns) {
                 olds.push(draw(&mut before, *frame)?.report.gpu_ms);
                 news.push(draw(&mut after, *frame)?.report.gpu_ms);
+                unrest = apart_in_time(&olds).max(apart_in_time(&news));
             }
-            let least = olds.iter().copied().fold(f64::INFINITY, f64::min);
-            let most = olds.iter().copied().fold(0.0, f64::max);
-            trial.unrest = trial.unrest.max((most - least) / least.max(1e-9));
-            trial.old += median(olds) / self.frames.len() as f64;
-            trial.new += median(news) / self.frames.len() as f64;
+            trial.unrest = trial.unrest.max(unrest);
+            trial.old += shortest(&olds) / self.frames.len() as f64;
+            trial.new += shortest(&news) / self.frames.len() as f64;
         }
         Ok(trial)
     }
 
-    /// Every frame as squares.
-    fn pictures(&self, scene: &'a Scene) -> Result<Vec<Squares>, Error> {
+    fn pictures(&self, scene: &'a Scene) -> Result<Vec<Picture>, Error> {
         let mut renderer = self.renderer(scene)?;
-        self.frames.iter().map(|frame| Ok(Squares::of(&draw(&mut renderer, *frame)?))).collect()
+        self.frames.iter().map(|frame| Ok(Picture::of(&draw(&mut renderer, *frame)?))).collect()
     }
 }
 
@@ -423,6 +457,14 @@ fn long(ms: f64) -> String {
         s if s >= 5400.0 => format!("{:.1} h", s / 3600.0),
         s if s >= 90.0 => format!("{:.0} min", s / 60.0),
         s => format!("{s:.0} s"),
+    }
+}
+
+/// What the picture has to do with a change that does it no harm.
+fn unharmed(errors: Option<[f32; 2]>) -> String {
+    match errors {
+        Some([old, new]) => format!("the picture comes nearer to the truth, error {new:.1} and not {old:.1} of 255"),
+        None => "one does not see it".into(),
     }
 }
 
@@ -494,10 +536,12 @@ fn answer(words: &Words) -> Answer {
     {
         let mut plain = bench.renderer(scene)?;
         for frame in &frames {
-            grain.push(Squares::of(&draw(&mut plain, *frame)?));
+            grain.push(Picture::of(&draw(&mut plain, *frame)?));
             let again = [draw(&mut plain, *frame)?, draw(&mut plain, *frame)?, draw(&mut plain, *frame)?];
-            now += median(again.iter().map(|d| d.report.gpu_ms).collect()) / frames.len() as f64;
-            for pass in &again[2].report.passes {
+            let times = again.each_ref().map(|d| d.report.gpu_ms);
+            now += shortest(&times) / frames.len() as f64;
+            let calm = again.iter().min_by(|a, b| a.report.gpu_ms.total_cmp(&b.report.gpu_ms));
+            for pass in calm.iter().flat_map(|d| &d.report.passes) {
                 *passes.entry(pass.name.clone()).or_default() += pass.ms / frames.len() as f64;
             }
         }
@@ -525,13 +569,30 @@ fn answer(words: &Words) -> Answer {
     let mut tried = Vec::new();
     for (change, _) in brief.iter().take(FINALISTS) {
         let trial = bench.try_out(scene, &change.scene, TURNS)?;
-        let new_pictures = finer.pictures(&change.scene)?;
+        let mut errors = None;
+        let new_pictures = if change.is_the_word(scene) {
+            // the fine picture without the word stands for the truth
+            let new = bench.pictures(&change.scene)?;
+            let mean = |of: &[Picture]| {
+                let all = of.iter().zip(&old_pictures).map(|(one, truth)| one.error(truth));
+                all.sum::<f32>() / of.len().max(1) as f32
+            };
+            errors = Some([mean(&grain), mean(&new)]);
+            new
+        } else {
+            finer.pictures(&change.scene)?
+        };
         let each = old_pictures.iter().zip(&new_pictures).zip(&grain);
-        let each = each.map(|((old, new), grain)| old.apart(new, grain, share));
-        let apart = each.max_by(|a, b| (a.seen, a.by - a.noise).partial_cmp(&(b.seen, b.by - b.noise)).unwrap_or(std::cmp::Ordering::Equal));
-        let apart = apart.unwrap_or_default();
+        let each = each.map(|((old, new), grain)| old.squares.apart(&new.squares, &grain.squares, share));
+        let apart = each.max_by(|a, b| {
+            (a.seen, a.by - a.noise).partial_cmp(&(b.seen, b.by - b.noise)).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let mut apart = apart.unwrap_or_default();
+        if let Some([old, new]) = errors {
+            apart.seen = new > old;
+        }
         log("speed", format!("{}: {} less, {apart:?}", change.what, percent(trial.gain())));
-        tried.push((*change, trial, apart));
+        tried.push((*change, trial, apart, errors));
     }
     let unrest = tried.iter().map(|t| t.1.unrest).fold(0.0, f64::max);
     let quiet = unrest <= QUIET;
@@ -542,7 +603,7 @@ fn answer(words: &Words) -> Answer {
     let chosen = frames.iter().map(of_probe).sum::<f64>() / frames.len() as f64;
     let a_frame = now * mean / chosen.max(1e-9);
     let spent: Vec<String> = shares(&passes).iter().map(|(part, share)| format!("{part} {}", percent(*share))).collect();
-    let about = |t: &(&Change, Trial, Apart)| {
+    let about = |t: &(&Change, Trial, Apart, Option<[f32; 2]>)| {
         format!("{}, {:.0} ms ({}) less", t.0.what, t.1.old - t.1.new, percent(t.1.gain()))
     };
     let unseen = tried.iter().find(|t| !t.2.seen && t.1.gain() >= WORTH);
@@ -555,13 +616,13 @@ fn answer(words: &Words) -> Answer {
     if quiet {
         says.push(match most {
             Some(t) if t.2.seen => format!("gains most: {}; side by side one sees it, most at {}", about(t), place(t.2.at)),
-            Some(t) => format!("gains most: {}; one does not see it", about(t)),
+            Some(t) => format!("gains most: {}; {}", about(t), unharmed(t.3)),
             None => format!("none of the {} changes it knows gains {} or more", changes.len(), percent(WORTH)),
         });
         if most.is_some_and(|t| t.2.seen) {
             says.push(match unseen {
-                Some(t) => format!("gains most without being seen: {}", about(t)),
-                None => "nothing it knows gains time without being seen".into(),
+                Some(t) => format!("gains most without harm: {}; {}", about(t), unharmed(t.3)),
+                None => "nothing else it knows gains time without being seen".into(),
             });
         }
         if let Some(t) = unseen {
@@ -571,7 +632,7 @@ fn answer(words: &Words) -> Answer {
             says.push(format!("if you can do without it: {}", t.0.command));
         }
     } else {
-        says.push(format!("the card is busy: the same frame took up to {} longer. No promise is made; ask again when it is free", percent(unrest)));
+        says.push(format!("the card is busy: even its two shortest times for a frame lie {} apart. No promise is made; ask again when it is free", percent(unrest)));
     }
     if let Some(style) = &style
         && says.len() < 5
@@ -580,10 +641,15 @@ fn answer(words: &Words) -> Answer {
     }
     let list: Vec<Value> = tried
         .iter()
-        .map(|(change, trial, apart)| {
-            json!({"change": change.what, "command": change.command, "loses": change.loses,
+        .map(|(change, trial, apart, errors)| {
+            let mut one = json!({"change": change.what, "command": change.command, "loses": change.loses,
                 "ms_before": trial.old, "ms_after": trial.new, "gain_share": trial.gain(),
-                "seen": apart.seen, "largest_difference_of_255": apart.by, "noise_there_of_255": apart.noise, "at": place(apart.at)})
+                "seen": apart.seen, "largest_difference_of_255": apart.by, "noise_there_of_255": apart.noise, "at": place(apart.at)});
+            if let Some([old, new]) = errors {
+                one["error_before_of_255"] = json!(old);
+                one["error_after_of_255"] = json!(new);
+            }
+            one
         })
         .collect();
     let mut data = json!({
@@ -633,6 +699,13 @@ mod tests {
         assert_eq!(stand_for_all(vec![(7, 1.0)], 3), [7]);
         let sorted: Vec<(u32, f64)> = (0..12).map(|i| (i, f64::from(i))).collect();
         assert_eq!(stand_for_all(sorted, 3), [2, 6, 10]);
+    }
+
+    #[test]
+    fn a_single_disturbance_does_not_count_and_a_busy_card_does() {
+        assert!(apart_in_time(&[100.0, 617.0, 101.0]) < QUIET);
+        assert_eq!(shortest(&[100.0, 617.0, 102.0]), 101.0);
+        assert!(apart_in_time(&[100.0, 120.0, 131.0]) > QUIET);
     }
 
     #[test]
