@@ -52,6 +52,9 @@ struct LookFrame
     uint tile_y;
     uint softens;                         // 1: the light that soften.slang may smooth is also summed by itself
     uint calms;                           // 1: the same for the light that calm.slang may spread
+    uint place_shaft;                     // shadow ray from a point in the fog to a light far away
+    uint shapes;                          // 1: some pieces are no boxes, see edges.slang
+    uint shafts;                          // 1: what is missing in the fog is summed by itself, see shade.slang
 };
 ConstantBuffer<LookFrame> frame;
 
@@ -71,9 +74,11 @@ struct Remembered
 };
 static const uint NOT_KEPT = 0xffffffffu;  // in `far`: nothing is known of this sample
 static const uint IS_WATER = 0xffffffffu;  // no light has these bits
-static const uint LIT_KEY = 1, LIT_RIM = 2, LIT_SPOT = 4, LIT_LAMP = 8;
+static const uint LIT_KEY = 1, LIT_RIM = 2, LIT_SPOT = 4, LIT_LAMP = 8, LIT_SHAFT = 16;
 static const float SKY = 1e30;
 bool is_kept(Remembered r) { return r.far != NOT_KEPT; }
+// Does the fog's point see its light? Light that is kept has the answer in the last bit of its red.
+bool shaft_free(Remembered r) { return r.light.x == IS_WATER ? (r.light.z & LIT_SHAFT) != 0 : (r.light.x & 1) != 0; }
 bool is_water(Remembered r) { return is_kept(r) && r.light.x == IS_WATER; }
 bool is_dry(Remembered r) { return is_kept(r) && r.light.x != IS_WATER; }
 // Water that can be kept: a level plane, not a piece.
@@ -100,7 +105,7 @@ struct Shown
     Surface surface;
     uint is_lamp;     // bit 0: its glow is also one of the lamps; bit 1: it runs with the time
 };
-static const uint RUNS = 2;
+static const uint RUNS = 2, DIM_AT = 8;    // from this bit on, 8 bits: how much less it mirrors than it should
 // Smoother than this a surface is a mirror, and shows what light does not notice. Its light is not kept where there is
 // such a thing, because the memory knows nothing of it.
 static const float A_MIRROR = 0.15;
@@ -257,9 +262,15 @@ float3 moon_disc(Moon m, float3 d)
     float r2 = dot(q, q);
     if (r2 >= 1.0) return float3(0.0);
     float3 ball = float3(q, sqrt(1.0 - r2));
+    if (m.turn != 0.0)
+    {
+        float c = cos(radians(m.turn)), s = sin(radians(m.turn));
+        ball = float3(c * ball.x + s * ball.z, ball.y, c * ball.z - s * ball.x);
+    }
     float plains = smooth_noise(ball * 1.5 + 4.2, 921).height + 0.55 * smooth_noise(ball * 3.3 + 1.7, 922).height + 0.25 * smooth_noise(ball * 7.5, 923).height;
+    float edge = m.soft > 0.0 ? 1.0 - smoothstep(1.0 - m.soft, 1.0, sqrt(r2)) : 1.0;
     float grey = 1.0 - 0.75 * m.marks * smoothstep(-0.05, 0.38, plains) - 0.12 * m.marks * smoothstep(0.1, 0.5, smooth_noise(ball * 11.0, 924).height);
-    return m.colour * (m.bright * grey * lerp(0.72, 1.0, ball.z));
+    return m.colour * (m.bright * grey * edge * lerp(0.72, 1.0, sqrt(1.0 - r2)));
 }
 
 // ---------------------------------------------------------------- surfaces

@@ -177,7 +177,10 @@ fn rust_and_slang_lay_the_parameters_out_the_same_way() {
     let at = |v: &f32| (v as *const f32 as usize - looks.as_ptr() as usize) / 4;
     let word = |n: &str| rows::<Look>().find(|r| r.name() == n).unwrap().word;
     assert_eq!(at(&looks[0].slate.wet_flat), word("slate.wet_flat"));
-    assert_eq!(at(&looks[0].rock.colour_light[0]), word("rock.colour_light"));
+    assert_eq!(
+        at(&looks[0].rock.colour_light[0]),
+        word("rock.colour_light")
+    );
     assert_eq!(
         at(&looks[0].metal.scale_colour[0]),
         word("metal.scale_colour")
@@ -433,7 +436,11 @@ fn far_relief_fades_out_without_shimmer() {
     light.key.elevation = 25.0;
     let n = SIDE as usize;
     // the camera moves straight away from a wall; the same points of the wall are watched
-    let mut unrest = |material, fade| {
+    let mut unrest = |material, crack: f32, fade| {
+        let mut look = still_look();
+        for stone in ["slate", "honey"] {
+            look.set(&format!("{stone}.crack"), crack).unwrap();
+        }
         let frames = 40;
         let mut seen: Vec<Vec<f64>> = vec![];
         for f in 0..frames {
@@ -448,7 +455,7 @@ fn far_relief_fades_out_without_shimmer() {
                 ..Shot::new(vec![wall], camera)
             };
             let p: Vec<f64> = c
-                .draw(&shot, &still_look(), &light, true)
+                .draw(&shot, &look, &light, true)
                 .unwrap()
                 .light
                 .iter()
@@ -484,10 +491,13 @@ fn far_relief_fades_out_without_shimmer() {
             light[frames as usize - 1] / light[0],
         )
     };
-    for material in [SLATE, HONEY] {
-        let ((on, kept), (off, _)) = (unrest(material, true), unrest(material, false));
+    for (material, crack) in [(SLATE, 0.0), (HONEY, 0.0), (SLATE, 1.0), (HONEY, 1.0)] {
+        let ((on, kept), (off, _)) = (
+            unrest(material, crack, true),
+            unrest(material, crack, false),
+        );
         println!(
-            "{}: unrest {on:.4} of the brightness, {off:.4} without fading; brightness at the end {kept:.3} of the start",
+            "{}, crack {crack}: unrest {on:.4} of the brightness, {off:.4} without fading; brightness at the end {kept:.3} of the start",
             NAMES[material as usize]
         );
         assert!(on < 0.05 && on < 0.5 * off, "{on} {off}");
@@ -647,11 +657,14 @@ fn every_value_changes_the_picture_and_none_needs_a_compile() {
             ("layer_colour", 0.3),
             ("split_share", 0.05),
             ("far", 0.003),
+            ("crack", 0.5),
         ] {
             for g in ["slate", "honey", "rock"] {
                 base.set(&format!("{g}.{name}"), v).unwrap();
             }
         }
+        // a window flares while it lights up, so the panes are caught half way
+        base.set("pane.lit", 0.5).unwrap();
         // the rock is made for a cliff; its sizes are brought down to the small block
         for name in ["wear_size", "chip_size", "chip_depth", "bevel"] {
             let v = base.get(&format!("slate.{name}")).unwrap();
