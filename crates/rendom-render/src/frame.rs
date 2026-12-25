@@ -114,6 +114,7 @@ impl<'a> Full<'a> {
         let mut world = World::new(&shaders, film.scene)?;
         world.attach(film.scene, &baked);
         let parts = parts(&mut shaders, &world, film)?;
+        world.at_hand = Vec::new();
         let points = Points::new(&mut shaders, film)?;
         let layers = shaders.kernel(&shaders.engine("layers.slang"))?;
         let values = Values::new(gpu, film, &world, &parts.look.piece_values())?;

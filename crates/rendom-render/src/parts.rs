@@ -91,6 +91,8 @@ pub struct Group {
 pub struct World {
     /// `PieceRest` of every piece, and behind them of every body of a model.
     pub rest: Buffer,
+    /// The same on this side, until the geometry has taken them: a million pieces are a hundred megabytes.
+    pub at_hand: Vec<PieceRest>,
     /// Number of pieces, copies among them.
     pub rows: u32,
     /// The objects made of pieces, in the same order.
@@ -147,6 +149,7 @@ impl World {
                 .gpu()
                 .upload("pieces at rest", &joined)
                 .map_err(crate::error::of_card)?,
+            at_hand: joined,
             rows: rows.max(1) as u32,
             groups,
         })

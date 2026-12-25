@@ -209,6 +209,7 @@ fn run(words: &[String]) -> Envelope {
         Ok(read) => read,
         Err(error) => return envelope(Err(error)),
     };
+    rendom_scene::keep_tables();
     let mut kept = Kept::default();
     // what was saved for this picture, and when
     let mut saved: (Vec<String>, Option<SystemTime>) = Default::default();

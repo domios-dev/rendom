@@ -195,6 +195,7 @@ impl<'a> Clay<'a> {
         };
         let movers = mover::movers(&mut shaders, &world, film)?;
         let geometry = Geometry::bare(&mut shaders, &world, film)?;
+        world.at_hand = Vec::new();
         let [rays, shade, layers] = ["clay_rays.slang", "clay.slang", "layers.slang"].map(|file| {
             let source = shaders.engine(file);
             shaders.kernel(&source)
