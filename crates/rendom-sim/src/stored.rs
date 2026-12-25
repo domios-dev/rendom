@@ -259,12 +259,24 @@ impl Stored for Track {
     }
 }
 
+/// What a frame has to know of a stored result to say whether it uses it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bake {
+    /// It changes with every stored byte.
+    pub digest: Digest,
+    /// The last tick of the script: no moment up to here reads the store.
+    pub at: Tick,
+    /// From here on everything lies still.
+    pub end: Tick,
+    /// The objects whose places it holds.
+    pub objects: Vec<Name>,
+}
+
 /// The stored results that belong to a scene. Without a simulation it is empty.
 #[derive(Clone, Default)]
 pub struct Baked {
     tracks: BTreeMap<Name, Arc<dyn Stored>>,
-    /// For each object in the order of the scene.
-    identities: Vec<Digest>,
+    bakes: Vec<Bake>,
 }
 
 impl Baked {
@@ -273,9 +285,9 @@ impl Baked {
         self.tracks.get(object).cloned()
     }
 
-    /// One digest for each simulation: it changes with every stored byte. For the identity of a frame.
-    pub fn identities(&self) -> &[Digest] {
-        &self.identities
+    /// One for each simulation. For the identity of a frame.
+    pub fn bakes(&self) -> &[Bake] {
+        &self.bakes
     }
 }
 
@@ -321,7 +333,12 @@ pub fn open(scene: &Scene, time: &FilmTime, folder: &Path) -> Result<Baked, Erro
             baked.tracks.insert(object.name.clone(), Arc::new(track));
         }
         let parts = serde_json::to_vec(&manifest.parts).expect("plain data can always be written");
-        baked.identities.push(Digest::of(&parts));
+        baked.bakes.push(Bake {
+            digest: Digest::of(&parts),
+            at: simulation.fall.at,
+            end: simulation.fall.at + manifest.length,
+            objects: simulation.objects.iter().map(|object| object.name.clone()).collect(),
+        });
     }
     Ok(baked)
 }

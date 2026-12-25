@@ -84,10 +84,10 @@ fn refused(code: &str, message: String, next: impl Into<String>) -> Error {
     Error::new(Failure::Refused, code, message, next)
 }
 
-/// The simulations of a scene, in the order they appear.
+/// The simulations of a scene, in the order of the names of their objects ([`Scene::by_name`]).
 pub fn simulations<'a>(scene: &'a Scene, strikes: &Strikes) -> Result<Vec<Simulation<'a>>, Error> {
     let mut all: Vec<Simulation> = Vec::new();
-    for object in &scene.objects {
+    for object in scene.by_name() {
         let graph = match &object.build {
             Build::Solid { operators, .. } | Build::Pieces { operators, .. } => operators,
             _ => continue,
@@ -169,7 +169,7 @@ impl Plan {
             ));
         }
         plan.burst(scene.seed);
-        for object in &scene.objects {
+        for object in scene.by_name() {
             if !simulation.objects.iter().any(|own| own.name == object.name) {
                 plan.stand(scene, object, strikes)?;
             }
@@ -389,7 +389,7 @@ pub fn words(scene: &Scene, strikes: &Strikes, simulation: &Simulation) -> Diges
         ("strikes", json(strikes)),
         ("seed", scene.seed.to_le_bytes().into()),
     ];
-    for object in &scene.objects {
+    for object in scene.by_name() {
         let look = scene.looks.get(&object.look);
         let water = look.is_some_and(|look| look.kind.as_str() == WATER);
         let place = (&object.name, object.size, object.at, object.yaw, object.casts, water);

@@ -25,7 +25,7 @@ pub mod stored;
 pub use bake::{Outcome, Said, bake, estimate};
 pub use grid::Distances;
 pub use plan::{Simulation, simulations};
-pub use stored::{Baked, open};
+pub use stored::{Bake, Baked, open};
 
 /// Raise it when the solver, or a value it is run with, gives other places for the same start. A
 /// test holds the places of a small pile and fails when this was forgotten.

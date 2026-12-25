@@ -9,6 +9,7 @@ use rendom_core::{Digest, Error, FilmTime};
 use rendom_jobs::{FrameRecord, OutputCheck, recorded_frames};
 use rendom_render::{ENGINE, FileFormat, FrameInputs, Quality, shaders::files_now};
 use rendom_scene::Scene;
+use rendom_sim::Bake;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
@@ -22,7 +23,7 @@ pub fn identities(
     scene: &Scene,
     time: &FilmTime,
     shaders: &[(String, Digest)],
-    caches: &[Digest],
+    caches: &[Bake],
     quality: &Quality,
     frames: Range<u32>,
 ) -> Result<Vec<Digest>, Error> {
@@ -135,7 +136,7 @@ impl Drawn {
                 let shaders = files_now(folder, names);
                 // Without a bake that belongs to the scene no frame of it is good.
                 match rendom_sim::open(scene, time, folder) {
-                    Ok(baked) => identities(scene, time, &shaders, baked.identities(), quality, frames.clone())?,
+                    Ok(baked) => identities(scene, time, &shaders, baked.bakes(), quality, frames.clone())?,
                     Err(error) if error.code.starts_with("cache.") => Vec::new(),
                     Err(error) => return Err(error),
                 }

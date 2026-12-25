@@ -16,6 +16,7 @@ use rendom_graph::{BufferId, Graph as Passes, Readback, Report, Runner};
 use rendom_image::{ColorSpace, Frame, FrameMetadata, Image, ImageDescriptor, Layer, PixelFormat};
 use rendom_look::{Sums, styles::Kept};
 use rendom_scene::{FrameState, state_at};
+use rendom_sim::Bake;
 
 /// `Params` in `layers.slang`.
 #[repr(C)]
@@ -36,7 +37,7 @@ pub struct Renderer<'a> {
     parts: Parts<'a>,
     layers: Kernel,
     shaders: Vec<(String, Digest)>,
-    caches: Vec<Digest>,
+    caches: Vec<Bake>,
     keeper: Keeper,
     baker: Baker,
 }
@@ -105,7 +106,7 @@ impl<'a> Renderer<'a> {
             parts,
             layers: shaders.kernel(&shaders.engine("layers.slang"))?,
             shaders: shaders.files(),
-            caches: baked.identities().to_vec(),
+            caches: baked.bakes().to_vec(),
         })
     }
 
@@ -115,7 +116,7 @@ impl<'a> Renderer<'a> {
     }
 
     /// The stored simulations in use, for [`crate::FrameInputs::caches`].
-    pub fn caches(&self) -> &[Digest] {
+    pub fn caches(&self) -> &[Bake] {
         &self.caches
     }
 

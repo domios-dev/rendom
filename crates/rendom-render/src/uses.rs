@@ -4,8 +4,10 @@
 //! open, never by comparing places: two motions that round to one place here need not do so on the card. In doubt a
 //! value counts. "Used" is enough, "seen" is not asked: what stands outside the picture may cast a shadow into it.
 //!
-//! In every frame count: number, ticks and samples; seed, quality, shader files, caches, engine; camera and tracks at
+//! In every frame count: number, ticks and samples; seed, quality, shader files, engine; camera and tracks at
 //! each sample; lights, air, finish and windows (a window is a lamp); the last pass; the order of all rows.
+//!
+//! A stored simulation counts from its beginning on.
 //!
 //! Only while something is there or moves count: the pieces of an object, before the birth of the first one of them
 //! only their number; the material they are made of; of their motion, only what does something in this shutter
@@ -26,6 +28,7 @@ use rendom_look::styles::TRACK;
 use rendom_look::{dawn_track, wants_bake};
 use rendom_motion::uses::Uses;
 use rendom_scene::{Build, Film, FrameState, Look, Object, Scene, camera_rests, state_at};
+use rendom_sim::Bake;
 use std::ops::Range;
 
 /// Part of every identity: with another way of calculating, old frames are outdated.
@@ -79,14 +82,13 @@ impl FrameInputs<'_> {
             .into_iter()
             .map(|object| (object, object.pieces().or_else(|| object.points())))
             .collect();
-        let parts = parts(self.scene, &tables, &self.time.strikes)?;
+        let parts = parts(self.scene, &tables, self.caches, &self.time.strikes)?;
         let common = Digest::of_parts([
             ("way", WAY),
             ("engine", self.engine.as_bytes()),
             ("tracing", self.tracing.as_bytes()),
             ("quality", &json(self.quality)),
             ("shaders", &json(&self.shaders)),
-            ("caches", &json(&self.caches)),
             ("rate", &json(&self.time.rate)),
             ("shape", &json(shape)),
             ("seed", &seed.to_le_bytes()),
@@ -180,6 +182,8 @@ impl FrameInputs<'_> {
 
         let there = |thing: &Thing| thing.born.is_none_or(|born| born <= end.0);
         let films = parts.films || parts.things.iter().any(|t| t.films && there(t));
+        let used = self.caches.iter().filter(|bake| bake.at < end);
+        let baked: Vec<u8> = used.flat_map(|bake| bake.digest.0).collect();
         let mut things = Vec::new();
         for thing in &parts.things {
             if !there(thing) && !films {
@@ -205,6 +209,8 @@ impl FrameInputs<'_> {
             ("held", &held.unwrap_or_default()),
             ("films", if films { &parts.all.0 } else { &[] }),
             ("things", &things),
+            // up to `at` the script moves the pieces and nobody reads the store
+            ("baked", &baked),
         ]))
     }
 }
@@ -217,6 +223,7 @@ type Tables<'a> = [(
 fn parts<'a>(
     scene: &'a Scene,
     tables: &'a Tables<'a>,
+    caches: &[Bake],
     strikes: &Strikes,
 ) -> Result<Parts<'a>, Error> {
     let (film, looks) = (&scene.film, &scene.looks);
@@ -237,6 +244,7 @@ fn parts<'a>(
                 table.as_ref(),
                 looks.get(&object.look),
                 scene,
+                caches,
                 strikes,
             )
         })
@@ -309,6 +317,7 @@ fn thing<'a>(
     table: Option<&'a (rendom_core::Table, &'a rendom_motion::Graph)>,
     look: Option<&Look>,
     scene: &Scene,
+    caches: &[Bake],
     strikes: &Strikes,
 ) -> Result<Thing<'a>, Error> {
     let Object {
@@ -386,7 +395,11 @@ fn thing<'a>(
         material: Digest::of(&json(&look)),
         films: look.is_some_and(|look| look.surface.is_some()),
         uses: table
-            .map(|(table, graph)| Uses::new(table, graph, &scene.film.operators, strikes))
+            .map(|(table, graph)| {
+                let end = caches.iter().find(|bake| bake.objects.contains(name));
+                Uses::new(table, graph, &scene.film.operators, strikes)
+                    .map(|uses| uses.stored_until(end.map(|bake| bake.end)))
+            })
             .transpose()?,
         points,
     })

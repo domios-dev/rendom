@@ -10,6 +10,7 @@ use rendom_core::{Column, Digest, FilmTime, Table, Tick, time::sample_tick};
 use rendom_gpu::{Device, DeviceOptions};
 use rendom_render::{ENGINE, FrameInputs, Quality, Renderer};
 use rendom_scene::{Build, Scene, state_at};
+use rendom_sim::Bake;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{LazyLock, Mutex, MutexGuard};
@@ -17,6 +18,16 @@ use std::sync::{LazyLock, Mutex, MutexGuard};
 /// A process has one device.
 static GPU: LazyLock<Mutex<Device>> =
     LazyLock::new(|| Mutex::new(Device::new(DeviceOptions::default()).unwrap()));
+
+/// A stored simulation that has begun before the film.
+fn bake(text: &[u8]) -> Bake {
+    Bake {
+        digest: Digest::of(text),
+        at: Tick(-1),
+        end: Tick(9),
+        objects: Vec::new(),
+    }
+}
 
 fn gpu() -> MutexGuard<'static, Device> {
     GPU.lock().unwrap_or_else(|broken| broken.into_inner())
@@ -524,7 +535,7 @@ mod identity {
             ..quality.clone()
         };
         let shaders = [("film/a.slang".to_owned(), Digest::of(b"a"))];
-        let caches = [Digest::of(b"a bake")];
+        let caches = [bake(b"a bake")];
         for other in [
             FrameInputs {
                 engine: "0.1.0 another",
