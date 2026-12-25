@@ -88,8 +88,28 @@ pub fn short(value: &Value) -> Value {
         }
         Value::Array(list) => list.iter().map(short).collect(),
         Value::Object(map) => map.iter().map(|(k, v)| (k.clone(), short(v))).collect(),
+        Value::Number(_) => tidy(value.clone()),
         value => value.clone(),
     }
+}
+
+/// The looks that objects name and the scene does not describe. They are drawn as plain grey.
+fn undescribed(laid: &Laid) -> BTreeSet<String> {
+    let objects = laid.unfolded.scene["objects"].as_array().into_iter().flatten();
+    let looks = objects.filter_map(|object| object["look"].as_str());
+    looks.filter(|look| laid.written["looks"].get(look).is_none()).map(str::to_owned).collect()
+}
+
+/// A line of an object for people: the picture has names for its four numbers, and what stands
+/// still does not say so.
+fn plainly(mut line: Value) -> Value {
+    if let Some([x0, y0, x1, y1]) = line["screen"].as_array().map(Vec::as_slice) {
+        line["screen"] = json!({"x0": x0, "y0": y0, "x1": x1, "y1": y1});
+    }
+    if let Some(line) = line.as_object_mut() {
+        line.retain(|key, value| !value.is_null() && !(key == "moves" && *value == json!([])));
+    }
+    line
 }
 
 /// Everything of the scene that says it uses this part or look.
@@ -114,7 +134,7 @@ fn lines(laid: &Laid, all: &[ObjectSummary], at: Option<rendom_core::Tick>) -> V
     let camera = tick.and_then(|tick| state_at(scene, &laid.strikes, tick).ok());
     let line = |(owner, members): &(&str, Vec<&ObjectSummary>)| {
         if *owner == members[0].name.as_str() {
-            return json!(members[0]);
+            return plainly(json!(members[0]));
         }
         let boxes: Vec<WorldBox> = members
             .iter()
@@ -140,7 +160,7 @@ fn lines(laid: &Laid, all: &[ObjectSummary], at: Option<rendom_core::Tick>) -> V
         if !written["part"].is_null() {
             line["part"] = written["part"].clone();
         }
-        line
+        plainly(line)
     };
     groups.iter().map(line).collect()
 }
@@ -167,7 +187,7 @@ pub fn show(words: &Words) -> Answer {
     }
 
     let objects = match words.has("--full") {
-        true => summary.objects.iter().map(|one| json!(one)).collect(),
+        true => summary.objects.iter().map(|one| plainly(json!(one))).collect(),
         false => lines(&laid, &summary.objects, at),
     };
     let groups = scene.get("groups").and_then(Value::as_array).into_iter().flatten();
@@ -188,10 +208,16 @@ pub fn show(words: &Words) -> Answer {
         "groups": groups,
         "parts": parts,
         "looks": keys(scene, "looks"),
+        "looks_not_described": undescribed(&laid),
         "shots": shots.collect::<Vec<_>>(),
         "warnings": warnings,
         "tables_old": laid.old.iter().map(|job| job.objects.clone()).collect::<Vec<_>>(),
     });
+    if data["looks_not_described"] != json!([]) {
+        data["looks_note"] = json!(
+            "objects name these looks, but the scene does not describe them, and they are drawn as plain grey: rendom scene set looks.NAME '{\"kind\":\"material.slate\"}'; kinds: rendom guide list materials"
+        );
+    }
     let store = SceneStore::open(&path);
     if store.history_dir().is_dir() {
         let held = store.locks().map_err(of_store)?;
@@ -219,7 +245,7 @@ fn show_one(
         let own = own(&|one| laid.owner(one) == name);
         let mut data = json!({"objects": lines(laid, &own, at), "written": short(written)});
         if !laid.unfolded.members(name).is_empty() {
-            data["members"] = json!(own);
+            data["members"] = own.iter().map(|one| plainly(json!(one))).collect();
         }
         if let Some(part) = written["part"].as_str() {
             data["knobs"] = short(&scene["parts"][part]["with"]);
@@ -236,7 +262,7 @@ fn show_one(
         let own = own(&|one| one == name || one.starts_with(&format!("{name}_")));
         let owner = laid.owner(name);
         next.push(format!("rendom scene show {owner}"));
-        json!({"objects": own, "member_of": owner})
+        json!({"objects": own.iter().map(|one| plainly(json!(one))).collect::<Vec<_>>(), "member_of": owner})
     } else if let Some(written) = entry(scene, "shots", name) {
         next = vec![format!("rendom camera solve {name}"), format!("rendom probe --shot {name}")];
         json!({"written": short(written)})

@@ -165,7 +165,7 @@ To speak about many things with one word, add a group with `scene add`. All comm
 
 If the camera wants a thing that is itself placed by the screen, that is a circle and is refused (`place.circle`).
 
-After every change the answer says what you changed **and what moved because of it**. Read the second list.
+After every change the answer says what you changed, **what moved because of it, and which cameras moved**. If a thing gets another size and a shot wishes its height in the picture, the camera takes the new size back; the answer says so (`wishes_kept`) with the command that changes the wish.
 
 ## 5. Camera by intent
 
@@ -198,7 +198,7 @@ After every change the answer says what you changed **and what moved because of 
 
 ```json
 {"ok": true, "command": "probe", "data": {"person": {"at": "light.on", "in_frame": "no", "inside_share": 0.0, "screen": {"x0": 106.1, "y0": 64.5, "x1": 109.9, "y1": 71.2},
- "stands_on": "table", "gap_m": 0.0, "covered": null, "maybe_covered_by": [], "size_m": [0.5, 0.35, 1.75], "as_high_as": {"main_tower": 0.175}, "contrast": null, "null_because": "needs --picture"}},
+ "stands_on": "table", "gap_m": 0.0, "size_m": [0.5, 0.35, 1.75], "as_high_as": {"main_tower": 0.175}, "why": "a person is always asked for", "why_this_frame": "the worst of the 84 frames of shot model_shot"}},
  "next": ["rendom scene set person.screen.x 82 --dry-run"]}
 ```
 
@@ -232,7 +232,7 @@ All commands follow the old `drop` CLI (`docs/references.md`, entry 15): `noun v
 | `rendom scene log`, `scene diff A B` | revisions; changes in words | `scene.no_revision`: the last ten |
 
 ```json
-{"ok": true, "command": "scene show", "data": {"rev": 12, "objects": [{"name": "main_tower", "class": "fantasy_tower", "at": [2, 3.2, 7], "size": [1.6, 1.6, 10], "real": [38.4, 38.4, 240], "on": "base", "screen": [46.6, 29.0, 55.9, 60.9], "moves": []}], "warnings": []}, "next": []}
+{"ok": true, "command": "scene show", "data": {"rev": 12, "objects": [{"name": "main_tower", "class": "fantasy_tower", "at": [2, 3.2, 7], "size": [1.6, 1.6, 10], "real": [38.4, 38.4, 240], "on": "base", "screen": {"x0": 46.6, "y0": 29.0, "x1": 55.9, "y1": 60.9}}], "warnings": []}, "next": []}
 ```
 
 **Change by name**

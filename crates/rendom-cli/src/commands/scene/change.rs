@@ -222,10 +222,14 @@ pub fn told(
     if result.noop {
         data["note"] = json!("it is so already; nothing was written");
     }
-    for (key, list) in [("on_screen", found.on_screen), ("reached", found.reached)] {
+    for (key, list) in [("on_screen", found.on_screen), ("cameras_moved", found.cameras), ("reached", found.reached)] {
         if !list.is_empty() {
             data[key] = tidy(list.into());
         }
+    }
+    if !found.wished.is_empty() {
+        let notes = found.wished.iter().map(|(note, set)| format!("{note}: {}", words.completed(set)));
+        data["wishes_kept"] = notes.collect();
     }
     if !found.warnings.is_empty() {
         data["check"]["warnings"] = json!(found.warnings);
@@ -252,6 +256,7 @@ pub fn told(
     }
     if !result.dry_run {
         next.push("rendom probe".to_owned());
+        next.extend(found.wished.iter().map(|(_, set)| format!("{set} --dry-run")));
         if !result.noop {
             next.push("rendom scene undo".to_owned());
         }
