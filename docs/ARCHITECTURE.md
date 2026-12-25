@@ -198,6 +198,8 @@ One file per object (`rendom-cache`; its first page describes each byte). The he
 - `rendom_sim::open(scene, time, folder)` is the only place that says whether a store belongs to a scene. `Renderer::new` asks it and refuses a missing, damaged or outdated one (`cache.missing`, `cache.damaged`, `cache.outdated`); `Renderer::caches` goes into `FrameInputs::caches`.
 - It depends on values at `at` and nothing else: start of each piece (place, turn, speed, spin, size, shape), what stands in the way, the knobs, `rendom_sim::SOLVER`. Times count from `at`. So camera, light, looks and a moved strike keep it.
 - The card is asked once for the film's distance field (`rendom_render::field::Field`). The solver runs on the processor and gives the same bits with any number of threads.
+- Beside them it writes `<object>.hits.<digest>.rtab`, a table of what hit what: `tick` from the beginning of the fall, `place`, `strength` (N s), `speed` (m/s), `stone` (the `id`). `bake.json` names it under `hits`. No frame reads it; dust and sparks are made from it.
+- An operator of the film that writes only values goes on after `at` on the card (`card::Mover::values_pass`), and the stored places are put over its places.
 - On the processor `Motion::with_stored` hands in the stored places; without them a moment after `at` is `operator.not_baked`. A simulated piece never counts as landed, but a pile that lies still is remembered like everything that stands.
 
 ## 7. Hits and film shaders

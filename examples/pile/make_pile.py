@@ -75,7 +75,7 @@ scene = {
          "build": {"kind": "pieces", "table": {"file": file, "digest": digest}, "operators": [
              {"name": "fly", "operator": "arrival", "set": {"land": "tower.hit", "flight": 0.7, "power": 2.2}},
              {"name": "crash", "operator": "simulate", "inputs": ["fly"],
-              "set": {"at": "tower.break", "burst": 18, "from": 200, "mortar": 0.7, "bounce": 0.12, "grip": 0.65}}]}},
+              "set": {"at": "tower.break", "burst": 19, "from": 200, "mortar": 0.7, "bounce": 0.12, "grip": 0.65}}]}},
     ],
     "looks": {
         "rock": {"kind": "material.rock"},

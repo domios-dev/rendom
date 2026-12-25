@@ -68,6 +68,8 @@ pub struct Outcome {
 const OLD: Duration = Duration::from_secs(600);
 /// Work for one piece and one second of film, in seconds. Measured with 10,000 stones falling into a heap.
 const WORK: f64 = 1.5e-4;
+/// So many times that, as long as mortar has to be broken.
+const IN_MORTAR: f64 = 2.0;
 const MAKER: &str = SOLVER;
 
 /// What the bake of a simulation would cost, and whether it is needed. Nothing is written and no card is asked.
@@ -92,7 +94,7 @@ fn say(simulation: &Simulation, plan: &Plan, up_to_date: bool) -> Said {
         obstacles: plan.obstacles.len(),
         field: plan.field.is_some(),
         seconds,
-        work_seconds: 0.5 + WORK * pieces as f64 * seconds,
+        work_seconds: 0.5 + WORK * if simulation.fall.mortar > 0.0 { IN_MORTAR } else { 1.0 } * pieces as f64 * seconds,
         bytes: (28 * (ticks / STEP) as u64 + 84 * seconds.ceil() as u64) * pieces as u64,
         up_to_date,
     }

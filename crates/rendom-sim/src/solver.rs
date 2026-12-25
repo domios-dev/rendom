@@ -7,7 +7,7 @@
 //! and speeds it has forgotten the forces between the stones, and the whole pile shivers.
 
 use crate::grid::Grid;
-use crate::mortar::{WITH_THE_WORST, Bond, Joint, Mass, Pair, as_one, balance, bonds, broken, grains, harder, parts, strain};
+use crate::mortar::{WITH_THE_WORST, Bond, Joint, Mass, Pair, Prop, pressed, as_one, balance, bonds, broken, grains, harder, parts, strain};
 use crate::plan::{Obstacle, Plan, Start};
 use crate::{LONGEST, STEP, STRETCH};
 use rapier3d::geometry::{ContactData, ContactManifoldData};
@@ -49,7 +49,7 @@ const DENSITY: f32 = 2_000.0;
 const HIT: f32 = 1.0;
 /// The blow at the beginning takes this long, in seconds: the shorter, the harder it tears. Against harder mortar
 /// it is as much harder: `burst` says how large the hole is, `mortar` how large the pieces are.
-const BLOW: f32 = 0.02;
+const BLOW: f32 = 0.0035;
 /// Rounds of breaking in the blow, and how far a push goes in each, in stones.
 const BLOWN: (usize, usize) = (50, 250);
 /// The same for a step.
@@ -57,12 +57,16 @@ const STEPPED: (usize, usize) = (3, 60);
 /// A stone passes on no more than this share of what all its bonds hold together. A harder hit crushes it, and then all
 /// stones of its grain feel the rest of it: so grains break off, and not single stones.
 const CRUSHED: f32 = 0.1;
-/// Share of a resting weight that tears at the bonds. How heavy a lump rests is right in the engine, but which of its
-/// stones bear it is a matter of chance there, and with all of it a tower that nobody touched fell to pieces.
-const RESTING: f32 = 0.06;
-/// How much of what a bond feels is new in each step: a hit goes through the wall in about ten,
-/// a weight in a third of a second.
-const THROUGH: [f32; 2] = [0.15, 0.03];
+/// How much of what a bond feels is new in each step: a hit takes its time to go through a wall, here about ten steps.
+const THROUGH: f32 = 0.15;
+/// The same for a resting weight.
+const SETTLES: f32 = 0.03;
+/// Closer than this, in metres, a stone rests on another.
+const TOUCHES: f32 = 0.002;
+/// Steps from one look at resting weights to the next.
+const WEIGHED: u32 = 4;
+/// Rounds in which it is found which props bear and which are only touched.
+const LIFTED: usize = 2;
 /// A lump whose hits cannot load its weakest bond more than this is not looked at.
 const HARMLESS: f32 = 0.2;
 
@@ -196,7 +200,7 @@ struct Stone {
     /// The middle of its box from its own zero, if the engine wants it there.
     seat: Vector,
     /// What it breaks off with.
-    grain: [u32; 2],
+    grain: u32,
     /// Half the longest way through it: how far a turn moves its corners.
     reach: f32,
 }
@@ -212,8 +216,10 @@ struct Lump {
     reach: f32,
     /// How its stones gave way in the step before: where the next answer is looked for.
     ways: Vec<Pair>,
-    /// What its bonds feel: see [`Felt`].
-    felt: Felt,
+    /// What its stones feel of the hits of the last steps: force, and torque about the middle of the stone.
+    felt: Vec<Pair>,
+    /// Force, and torque about the middle of the lump, with which it rests: the mean of about the last third of a second.
+    rests: Pair,
 }
 
 /// Something fell onto something.
@@ -239,23 +245,18 @@ struct Before {
     asleep: bool,
 }
 
-/// What the stones of a lump feel, by their place in its list: a force and a torque about the middle of the stone. The
-/// engine holds a wall by a few stones of its foot, others in each step, and with a push that jumps. That is good for
-/// its motion, but no mortar would stand it. A push takes its time to go through a wall ([`THROUGH`]), so what is
-/// kept here is the mean of the last steps.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct Felt {
-    /// From what fell onto them, or they onto.
-    hits: Vec<Pair>,
-    /// From what they only lie on, and what lies on them.
-    weight: Vec<Pair>,
-}
-
-/// What the stones of a lump got in one step, in newton seconds: as in [`Felt`], and all pushes together, whichever
-/// way they go.
+/// What the stones of a lump got in one step, by their place in its list.
 #[derive(Default)]
 struct Got {
-    felt: Felt,
+    /// Force and torque about the middle of the stone, times the step, from what fell onto it, or it onto.
+    hits: Vec<Pair>,
+    /// The same of all it only rests on and all that rests on it, together, about the zero of the world. Which stones
+    /// bear it is not asked: the engine holds a wall by a few stones of its foot, others in each step and with a push
+    /// that jumps. That is good for its motion, but a tower nobody touched fell to pieces of it.
+    weight: Pair,
+    /// Where it touches what it rests on. How much each of them bears follows from the net ([`strain`]).
+    props: Vec<Prop>,
+    /// All that pushed it, resting weight too and whichever way, in newton seconds.
     pushes: Vec<f32>,
 }
 
@@ -272,6 +273,8 @@ pub(crate) struct World {
     stones: Vec<Stone>,
     lumps: Vec<Lump>,
     floor: f32,
+    /// Steps done.
+    steps: u32,
 }
 
 impl World {
@@ -308,7 +311,7 @@ impl World {
         if floor == f32::INFINITY {
             floor = plan.bounds()[0][2];
         }
-        let mut world = Self { physics, stones: Vec::new(), lumps: Vec::new(), floor: floor - LOST };
+        let mut world = Self { physics, stones: Vec::new(), lumps: Vec::new(), floor: floor - LOST, steps: 0 };
         let mut solids: Vec<Option<ColliderBuilder>> = Vec::with_capacity(plan.starts.len());
         for Start { size, middle, shape, .. } in &plan.starts {
             let shape = shape.checked_sub(1).map(|n| &plan.shapes[n as usize]);
@@ -321,7 +324,7 @@ impl World {
                 own: Pose::IDENTITY,
                 // the corners of a shape have it in them
                 seat: if shape.is_some() { Vector::ZERO } else { v(*middle) },
-                grain: [0; 2],
+                grain: 0,
                 reach: 0.5 * size.iter().map(|x| x * x).sum::<f32>().sqrt(),
             });
         }
@@ -331,7 +334,7 @@ impl World {
             .map(|(solid, start)| Some((solid.as_ref()?.shape.clone(), pose(start.place, start.turn) * solid.as_ref()?.position)))
             .collect();
         let grains = grains(plan);
-        world.stones.iter_mut().zip(&grains).for_each(|(stone, grain)| stone.grain = *grain);
+        world.stones.iter_mut().zip(&grains).for_each(|(stone, grain)| stone.grain = grain[0]);
         let bonds = bonds(plan, &shapes, &grains);
         let (of, count) = parts(plan.starts.len(), bonds.iter().map(|bond| bond.stones.map(|n| n as usize)));
         let mut lumps: Vec<(Vec<u32>, Vec<Bond>)> = vec![Default::default(); count];
@@ -385,7 +388,7 @@ impl World {
             body.set_linvel(speed, true);
             body.set_angvel(spin, true);
         }
-        let mut lump = Lump { body, stones: rows, bonds, reach: 0.0, ways: Vec::new(), felt: Felt::default() };
+        let mut lump = Lump { body, stones: rows, bonds, reach: 0.0, ways: Vec::new(), felt: Vec::new(), rests: [Vector::ZERO; 2] };
         lump.reach = self.reach(&lump);
         self.lumps.push(lump);
     }
@@ -437,7 +440,7 @@ impl World {
                     let joints = self.joints(lump);
                     balance(&masses, &mut loads, Vector::ZERO);
                     let mut ways = lump.ways.clone();
-                    strain(&masses, &joints, &loads, &mut ways, BLOWN.1);
+                    strain(&masses, &joints, &loads, &[], &mut ways, BLOWN.1);
                     (*n, broken(&masses, &joints, &ways, 0.15), ways)
                 })
                 .collect();
@@ -488,7 +491,8 @@ impl World {
             bonds: Vec::new(),
             reach: 0.0,
             ways: Vec::new(),
-            felt: Felt::default(),
+            felt: Vec::new(),
+            rests: [Vector::ZERO; 2],
         });
         let mut kept = gone.iter().map(|gone| !gone);
         lump.bonds.retain(|_| kept.next().expect("a word for each bond"));
@@ -500,7 +504,7 @@ impl World {
         }
         let (ways, felt) = (std::mem::take(&mut lump.ways), std::mem::take(&mut lump.felt));
         let mut pieces: Vec<Lump> = (0..count)
-            .map(|_| Lump { body: lump.body, stones: Vec::new(), bonds: Vec::new(), reach: 0.0, ways: Vec::new(), felt: Felt::default() })
+            .map(|_| Lump { body: lump.body, stones: Vec::new(), bonds: Vec::new(), reach: 0.0, ways: Vec::new(), felt: Vec::new(), rests: [Vector::ZERO; 2] })
             .collect();
         for bond in lump.bonds {
             pieces[of[slot(bond.stones[0])]].bonds.push(bond);
@@ -510,9 +514,8 @@ impl World {
             if let Some(way) = ways.get(slot) {
                 pieces[*part].ways.push(*way);
             }
-            if let (Some(hits), Some(weight)) = (felt.hits.get(slot), felt.weight.get(slot)) {
-                pieces[*part].felt.hits.push(*hits);
-                pieces[*part].felt.weight.push(*weight);
+            if let Some(felt) = felt.get(slot) {
+                pieces[*part].felt.push(*felt);
             }
         }
         let largest = (0..count).rev().max_by_key(|n| pieces[*n].stones.len()).expect("there is one");
@@ -627,6 +630,8 @@ impl World {
     fn step(&mut self, ago: i64, hits: &mut BTreeMap<u32, Hit>) {
         let before = self.moving();
         self.physics.step();
+        self.steps += 1;
+        let weigh = self.steps.is_multiple_of(WEIGHED);
         let bonded = self.lumps.iter().any(|lump| !lump.bonds.is_empty());
         let mut got: Vec<Got> = self
             .lumps
@@ -634,21 +639,34 @@ impl World {
             .map(|lump| match lump.bonds.is_empty() {
                 true => Got::default(),
                 false => {
-                    let none = vec![[Vector::ZERO; 2]; lump.stones.len()];
-                    Got { felt: Felt { hits: none.clone(), weight: none }, pushes: vec![0.0; lump.stones.len()] }
+                    let count = lump.stones.len();
+                    Got { hits: vec![[Vector::ZERO; 2]; count], pushes: vec![0.0; count], ..Got::default() }
                 }
             })
             .collect();
         for pair in self.physics.contact_pairs() {
             let Some(met) = pair.rigid() else { continue };
-            if met.manifolds.iter().all(|m| m.points.iter().all(|p| p.data.impulse <= 0.0)) {
-                continue;
-            }
             let solids = [pair.collider1, pair.collider2].map(|solid| &self.physics.colliders[solid]);
             let rows = solids.map(|solid| (solid.user_data as u32).checked_sub(1));
             let speed = |side: usize, place| {
                 rows[side].map_or(Vector::ZERO, |row| before[self.stones[row as usize].lump].at(place))
             };
+            if weigh && bonded {
+                let touching = |m: &&ContactManifold<ContactManifoldData, ContactData>| m.points.iter().any(|p| p.dist < TOUCHES);
+                for manifold in met.manifolds.iter().filter(touching) {
+                    let near: Vec<Vector> = manifold.points.iter().filter(|p| p.dist < TOUCHES).map(|p| p.local_p1).collect();
+                    let spot = *solids[0].position() * (near.iter().sum::<Vector>() / near.len() as f32);
+                    for (side, way) in [(0, -1.0), (1, 1.0)] {
+                        let Some(stone) = rows[side].map(|row| &self.stones[row as usize]) else { continue };
+                        let edge = 2.0 * stone.reach / 3.0_f32.sqrt();
+                        let normal = manifold.data.normal * way;
+                        got[stone.lump].props.push(Prop { stone: stone.slot, spot, normal, area: 0.3 * edge * edge });
+                    }
+                }
+            }
+            if met.manifolds.iter().all(|m| m.points.iter().all(|p| p.data.impulse <= 0.0)) {
+                continue;
+            }
             let (mut push, mut meets, mut spot) = (0.0_f32, 0.0_f32, Vector::ZERO);
             let points = || {
                 let all = met.manifolds.iter().flat_map(|m| m.points.iter().map(move |point| (m.data.normal, point)));
@@ -668,7 +686,15 @@ impl World {
                     continue;
                 }
                 got.pushes[stone.slot] += push;
-                let load = if meets < HIT { &mut got.felt.weight[stone.slot] } else { &mut got.felt.hits[stone.slot] };
+                if meets < HIT {
+                    for (normal, point) in points() {
+                        let force = normal * (way * point.data.impulse);
+                        got.weight[0] += force;
+                        got.weight[1] += place(point.local_p1).cross(force);
+                    }
+                    continue;
+                }
+                let load = &mut got.hits[stone.slot];
                 let middle = place_of_middle(solids[side]);
                 for (normal, point) in points() {
                     let force = normal * (way * point.data.impulse);
@@ -691,21 +717,20 @@ impl World {
             }
         }
         if bonded {
-            self.crack(&before, got);
+            self.crack(&before, got, weigh);
         }
     }
 
     /// Breaks what the hits of a step were too much for.
-    fn crack(&mut self, before: &[Before], got: Vec<Got>) {
+    fn crack(&mut self, before: &[Before], got: Vec<Got>, weigh: bool) {
         let dt = self.physics.integration_parameters.dt;
         for (lump, got) in self.lumps.iter_mut().zip(&got).filter(|(_, got)| !got.pushes.is_empty()) {
-            let felt = &mut lump.felt;
-            let both = [(&mut felt.hits, &got.felt.hits), (&mut felt.weight, &got.felt.weight)];
-            for ((mean, new), through) in both.into_iter().zip(THROUGH) {
-                mean.resize(new.len(), [Vector::ZERO; 2]);
-                for (mean, new) in mean.iter_mut().zip(new) {
-                    *mean = [0, 1].map(|k| mean[k] + (new[k] / dt - mean[k]) * through);
-                }
+            let middle = self.physics.bodies[lump.body].center_of_mass();
+            let weight = [got.weight[0] / dt, (got.weight[1] - middle.cross(got.weight[0])) / dt];
+            lump.rests = [0, 1].map(|k| lump.rests[k] + (weight[k] - lump.rests[k]) * SETTLES);
+            lump.felt.resize(got.hits.len(), [Vector::ZERO; 2]);
+            for (mean, new) in lump.felt.iter_mut().zip(&got.hits) {
+                *mean = [0, 1].map(|k| mean[k] + (new[k] / dt - mean[k]) * THROUGH);
             }
         }
         let look: Vec<usize> = (0..self.lumps.len())
@@ -714,9 +739,9 @@ impl World {
                 let weakest = lump.bonds.iter().map(|bond| bond.pull * bond.area).fold(f32::INFINITY, f32::min);
                 let whirl = DENSITY * (before[*n].spin.length() * lump.reach).powi(2);
                 let weak = lump.bonds.iter().map(|bond| bond.pull).fold(f32::INFINITY, f32::min);
-                let sum = |all: &[Pair]| all.iter().map(|load| load[0].length()).sum::<f32>();
-                let pushed = sum(&lump.felt.hits) + RESTING * sum(&lump.felt.weight);
-                !lump.bonds.is_empty() && !before[*n].asleep && (pushed > HARMLESS * weakest || whirl > HARMLESS * weak)
+                let pushed: f32 = lump.felt.iter().map(|load| load[0].length()).sum();
+                let heavy = weigh && lump.rests[0].length() > HARMLESS * weakest;
+                !lump.bonds.is_empty() && !before[*n].asleep && (heavy || pushed > HARMLESS * weakest || whirl > HARMLESS * weak)
             })
             .collect();
         type Torn = (usize, Vec<bool>, Vec<Pair>);
@@ -726,10 +751,11 @@ impl World {
                 let lump = &self.lumps[*n];
                 let masses = self.masses(self.physics.bodies[lump.body].position(), &lump.stones);
                 let joints = self.joints(lump);
-                let Felt { hits, weight } = &lump.felt;
+                let hits = &lump.felt;
                 let mut ways = lump.ways.clone();
                 let mut gone = vec![false; joints.len()];
-                for _ in 0..STEPPED.0 {
+                let mut props = if weigh { got[*n].props.clone() } else { Vec::new() };
+                for round in 0..STEPPED.0 + LIFTED {
                     // each part that is left is balanced for itself
                     let kept: Vec<usize> = (0..joints.len()).filter(|k| !gone[*k]).collect();
                     let (of, count) = parts(masses.len(), kept.iter().map(|k| joints[*k].ends));
@@ -737,17 +763,15 @@ impl World {
                     for joint in kept.iter().map(|k| &joints[*k]) {
                         joint.ends.iter().for_each(|end| holds[*end] += joint.pull * joint.area);
                     }
-                    // what a stone cannot pass on alone is felt by its small grain; its share of the weight by the large one
+                    // what a stone cannot pass on alone is felt by its grain
                     let mut loads = vec![[Vector::ZERO; 2]; masses.len()];
-                    let mut spread: BTreeMap<(usize, usize, u32), Vec<(usize, Pair)>> = BTreeMap::new();
+                    let mut spread: BTreeMap<(usize, u32), Vec<(usize, Pair)>> = BTreeMap::new();
                     for (slot, row) in lump.stones.iter().enumerate() {
                         let share = (CRUSHED * holds[slot] / hits[slot][0].length().max(1e-6)).min(1.0);
                         loads[slot] = hits[slot].map(|x| x * share);
-                        let rest = [hits[slot].map(|x| x * (1.0 - share)), weight[slot].map(|x| x * RESTING)];
-                        for (size, rest) in rest.into_iter().enumerate() {
-                            let grain = self.stones[*row as usize].grain[size];
-                            spread.entry((of[slot], size, grain)).or_default().push((slot, rest));
-                        }
+                        let rest = hits[slot].map(|x| x * (1.0 - share));
+                        let grain = self.stones[*row as usize].grain;
+                        spread.entry((of[slot], grain)).or_default().push((slot, rest));
                     }
                     for all in spread.values().filter(|all| all.iter().any(|(_, load)| load[0] != Vector::ZERO)) {
                         let some: Vec<Mass> = all.iter().map(|(slot, _)| masses[*slot]).collect();
@@ -777,9 +801,27 @@ impl World {
                             .collect();
                         balance(&some, &mut load, before[*n].spin);
                         let mut way: Vec<Pair> = slots.iter().filter_map(|slot| ways.get(*slot).copied()).collect();
-                        strain(&some, &net, &load, &mut way, STEPPED.1);
-                        ways.resize(masses.len(), [Vector::ZERO; 2]);
-                        slots.iter().zip(&way).for_each(|(slot, way)| ways[*slot] = *way);
+                        // Its weight, once: parts that have just come off are weighed when they lie on their own.
+                        let weighed = count == 1 && !props.is_empty();
+                        if weighed {
+                            let sum: f32 = some.iter().map(|m| m.mass).sum();
+                            let middle = some.iter().map(|m| m.middle * m.mass).sum::<Vector>() / sum;
+                            for (load, own) in load.iter_mut().zip(as_one(&some, middle, lump.rests[0], lump.rests[1])) {
+                                *load = [load[0] - own[0], load[1] - own[1]];
+                            }
+                        }
+                        let on: &[Prop] = if weighed { &props } else { &[] };
+                        strain(&some, &net, &load, on, &mut way, STEPPED.1);
+                        // what is lifted off a prop does not hang on it
+                        let lifted: Vec<bool> = on.iter().map(|prop| pressed(prop, &some, &way) < 0.0).collect();
+                        if lifted.contains(&true) && round < LIFTED {
+                            let mut lifted = lifted.into_iter();
+                            props.retain(|_| !lifted.next().expect("a word for each prop"));
+                            more = true;
+                            slots.iter().zip(&way).for_each(|(slot, way)| set(&mut ways, *slot, masses.len(), *way));
+                            continue;
+                        }
+                        slots.iter().zip(&way).for_each(|(slot, way)| set(&mut ways, *slot, masses.len(), *way));
                         for (k, now) in ours.iter().zip(broken(&some, &net, &way, WITH_THE_WORST)) {
                             gone[*k] = now;
                             more |= now;
@@ -842,6 +884,12 @@ impl World {
         }
         hits.into_values().collect()
     }
+}
+
+/// Notes how a stone gives way; `count` is how many there are.
+fn set(ways: &mut Vec<Pair>, slot: usize, count: usize, way: Pair) {
+    ways.resize(count, [Vector::ZERO; 2]);
+    ways[slot] = way;
 }
 
 /// The middle of the mass of a piece in the world.

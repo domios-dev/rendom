@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 /// What a bond inside a lump holds at `mortar` 0.5, in newton for each square metre. Harder mortar holds a little more,
 /// and above all it breaks into larger lumps ([`grains`]).
-const STRENGTH: f32 = 400_000.0;
+const STRENGTH: f32 = 1_000_000.0;
 /// Shear against pull.
 const SHEAR: f32 = 1.5;
 /// Friction where a bond is pressed: what is pressed is harder to shear.
@@ -194,6 +194,24 @@ pub(crate) fn bonds(plan: &Plan, shapes: &[Option<(SharedShape, Pose)>], grains:
     found
 }
 
+/// Something a stone of a lump rests on.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Prop {
+    /// The place of the stone in the list of its lump.
+    pub stone: usize,
+    pub spot: Vector,
+    /// Out of what it rests on.
+    pub normal: Vector,
+    /// How stiff it is, as the area of a bond.
+    pub area: f32,
+}
+
+/// How far a stone is pressed into its prop. Below 0 it is lifted, and the prop holds nothing.
+pub(crate) fn pressed(prop: &Prop, masses: &[Mass], ways: &[Pair]) -> f32 {
+    let way = ways[prop.stone];
+    -(way[0] + way[1].cross(prop.spot - masses[prop.stone].middle)).dot(prop.normal)
+}
+
 /// Takes the motion of the lump as a whole out of the loads. What is left bends and tears it.
 pub(crate) fn balance(masses: &[Mass], loads: &mut [Pair], spin: Vector) {
     let all: f32 = masses.iter().map(|m| m.mass).sum();
@@ -234,10 +252,10 @@ fn dot(a: &[Pair], b: &[Pair]) -> f32 {
     a.iter().zip(b).map(|(a, b)| f64::from(a[0].dot(b[0]) + a[1].dot(b[1]))).sum::<f64>() as f32
 }
 
-/// How far each stone gives way under balanced loads when every bond is a little soft: the net at rest, by
+/// How far each stone gives way under loads that are balanced, or held by props, when every bond is a little soft: the net at rest, by
 /// conjugate gradients. `ways` is a first guess and becomes the answer. After `rounds` rounds a push has come
 /// that many stones far; what lies beyond feels it in the next step.
-pub(crate) fn strain(masses: &[Mass], joints: &[Joint], loads: &[Pair], ways: &mut Vec<Pair>, rounds: usize) {
+pub(crate) fn strain(masses: &[Mass], joints: &[Joint], loads: &[Pair], props: &[Prop], ways: &mut Vec<Pair>, rounds: usize) {
     const REST: Pair = [Vector::ZERO; 2];
     let mut soft = vec![[1e-9_f32; 2]; masses.len()];
     for joint in joints {
@@ -256,6 +274,13 @@ pub(crate) fn strain(masses: &[Mass], joints: &[Joint], loads: &[Pair], ways: &m
         own[a].push((b, arm(a), arm(b), joint.area));
         own[b].push((a, arm(b), arm(a), joint.area));
     }
+    let mut under: Vec<Vec<&Prop>> = vec![Vec::new(); masses.len()];
+    for prop in props {
+        let arm = (prop.spot - masses[prop.stone].middle).length_squared();
+        soft[prop.stone][0] += prop.area;
+        soft[prop.stone][1] += 0.67 * arm * prop.area;
+        under[prop.stone].push(prop);
+    }
     let press = |ways: &[Pair], out: &mut Vec<Pair>| {
         out.resize(masses.len(), REST);
         let one = |(n, out): (usize, &mut Pair)| {
@@ -265,6 +290,14 @@ pub(crate) fn strain(masses: &[Mass], joints: &[Joint], loads: &[Pair], ways: &m
                 let force = (me[0] + me[1].cross(*arm) - ways[*other][0] - ways[*other][1].cross(*its)) * *area;
                 out[0] += force;
                 out[1] += arm.cross(force) + (me[1] - ways[*other][1]) * (area * area / 12.0);
+            }
+            for Prop { spot, normal, area, .. } in &under[n] {
+                let arm = *spot - masses[n].middle;
+                let way = me[0] + me[1].cross(arm);
+                // along what it lies on it holds by friction, more softly
+                let force = (*normal * way.dot(*normal) * 0.7 + way * 0.3) * *area;
+                out[0] += force;
+                out[1] += arm.cross(force);
             }
         };
         out.par_iter_mut().enumerate().with_min_len(512).for_each(one);
@@ -388,7 +421,7 @@ mod tests {
         let total: Vector = loads.iter().map(|load| load[0]).sum();
         assert!(total.length() < 1e-4);
         let mut ways = Vec::new();
-        strain(&masses, &joints, &loads, &mut ways, 200);
+        strain(&masses, &joints, &loads, &[], &mut ways, 200);
         // by hand: 4 N on each stone, so the middle joint carries 4 * (0.5 + 1.5 + 2.5 + 3.5 + 4.5) - 20 * 0.5 = 40 Nm
         let [_, turn] = given(&joints[4], &masses, &ways);
         assert!((turn.length() / 12.0 - 40.0).abs() < 0.5, "{}", turn.length() / 12.0);
@@ -396,6 +429,19 @@ mod tests {
         assert!(gone[4] && !gone[0] && !gone[8], "{gone:?}");
         let ends = joints.iter().zip(&gone).filter(|(_, gone)| !**gone).map(|(joint, _)| joint.ends);
         assert!(parts(10, ends).1 >= 2);
+        // on two props under its ends it carries its own weight: 10 N each, half of it on each prop
+        let ends = [0, 9].map(|stone| Prop {
+            stone,
+            spot: masses[stone].middle - Vector::Z * 0.5,
+            normal: Vector::Z,
+            area: 1.0,
+        });
+        let weight = vec![[Vector::Z * -10.0, Vector::ZERO]; 10];
+        let mut ways = Vec::new();
+        strain(&masses, &joints, &weight, &ends, &mut ways, 400);
+        for prop in &ends {
+            assert!((pressed(prop, &masses, &ways) - 50.0).abs() < 1.0, "{}", pressed(prop, &masses, &ways));
+        }
         // under its own spin alone in one piece, and nothing for a push that all feel
         let mut same = vec![[Vector::Z * 50.0, Vector::ZERO]; 10];
         balance(&masses, &mut same, Vector::ZERO);

@@ -250,9 +250,9 @@ impl Plan {
         Ok(())
     }
 
-    /// The blow at one side of the foot, `from`. It sits inside near that side and pushes away from itself. What is near
-    /// flies, one patch hard and the next hardly; it dies out with distance, so the other side of a tower stays, and
-    /// what stands above leans into the gap and falls to that side.
+    /// The blow at one side of the foot, `from`. It pushes outward and to that side. What is near
+    /// flies, one patch hard and the next hardly; it dies out with distance upward and to the other side. That side of
+    /// a tower stays as a hinge, a tenth of its width, and what stands above falls over the gap.
     fn burst(&mut self) {
         let burst = self.fall.burst;
         if burst <= 0.0 {
@@ -263,25 +263,24 @@ impl Plan {
         let wide = (high[0] - low[0]).max(high[1] - low[1]).max(1e-3);
         let tall = high[2] - low[2];
         let side = self.fall.from.to_radians();
-        let heart = [
-            0.5 * (low[0] + high[0]) + 0.28 * wide * side.cos(),
-            0.5 * (low[1] + high[1]) + 0.28 * wide * side.sin(),
-            low[2] + (0.25 * tall).min(0.2 * wide),
-        ];
-        let reach = 0.68 * wide;
+        let (side, middle) = ([side.cos(), side.sin()], [0.5 * (low[0] + high[0]), 0.5 * (low[1] + high[1])]);
+        let heart = low[2] + (0.2 * tall).min(0.15 * wide);
         // stones in mortar are not thrown one by one
         let loose = if self.fall.mortar > 0.0 { 0.0 } else { 1.0 };
         let hit = |(id, start): (&u32, &Start)| {
             let dice = |n| random::unit(random::of_element(id ^ seed, n));
-            let out = sub(start.place, heart);
-            let far = out.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let out = [start.place[0] - middle[0], start.place[1] - middle[1], start.place[2] - heart];
+            // 0 at the side that is blown, 1 where the blow has lost half of its force: 0.9 of the width away
+            let across = out[0] * side[0] + out[1] * side[1];
+            let away = ((0.5 - across / wide) / 0.9).hypot((out[2] / (0.45 * wide)).max(0.0));
             // a wall breaks in patches: what lies together goes together, one patch hard and the next hardly
             let patch = out.map(|x| (x / (0.18 * wide)).floor() as i32 as u32);
             let patch = patch.iter().fold(seed, |all, n| random::of_element(all ^ n, 45));
-            let own = burst * (0.35 + 1.3 * random::unit(patch)) * (1.0 + 0.3 * loose * (dice(40) - 0.5)) / (1.0 + (far / reach).powi(6));
-            let mut way = scale(out, 1.0 / far.max(0.05 * wide));
-            // gas finds its way along the ground, not into it, and little of it goes up through a tower
-            way[2] = 0.4 * way[2] + 0.15;
+            let own = burst * (0.5 + random::unit(patch)) * (1.0 + 0.3 * loose * (dice(40) - 0.5)) / (1.0 + away.powi(8));
+            // outward and to the side that is blown, so that nothing stays under what shall fall there
+            let way = [out[0] + 0.4 * wide * side[0], out[1] + 0.4 * wide * side[1]];
+            let far = way[0].hypot(way[1]).max(0.1 * wide);
+            let way = [way[0] / far, way[1] / far, 0.15 + 0.2 * (out[2] / wide).clamp(-0.5, 0.5)];
             let edge = start.size.iter().copied().fold(0.05, f32::max);
             let twist = [dice(42) - 0.5, dice(43) - 0.5, dice(44) - 0.5];
             let edge = edge / loose.max(1e-6);
