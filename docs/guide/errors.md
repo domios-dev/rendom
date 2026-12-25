@@ -61,4 +61,4 @@ rendom guide list errors --json
 {"ok": true, "command": "guide list", "data": {"kind": "errors", "items": [{"code": "cli.usage"}]}}
 ```
 
-Run `rendom guide list errors` (plain text) for one line per error code, or `rendom guide list errors <code_name>` for details.
+`rendom guide list errors` names the codes of every command; `rendom guide list errors scene set` or `rendom guide list errors place.overlap` has the full text.
