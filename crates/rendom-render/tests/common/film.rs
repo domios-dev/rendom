@@ -1,0 +1,117 @@
+//! A small film with everything in it that a frame can use. Three shots of a second, six frames each.
+
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+#[derive(Clone, PartialEq)]
+pub struct Film {
+    pub scene: Value,
+    pub time: Value,
+    /// Its own shaders by name.
+    pub files: BTreeMap<String, String>,
+}
+
+impl Film {
+    /// Writes its shaders. The path plays no part in an identity.
+    pub fn folder(&self) -> tempfile::TempDir {
+        let folder = tempfile::tempdir().unwrap();
+        for (name, text) in &self.files {
+            std::fs::write(folder.path().join(name), text).unwrap();
+        }
+        folder
+    }
+}
+
+pub fn film() -> Film {
+    let size = json!([
+        [0.9, 0.6, 0.45],
+        [0.9, 0.6, 0.45],
+        [0.9, 0.6, 0.45],
+        [0.9, 0.6, 0.45]
+    ]);
+    let wall = json!({"id": {"u32": [1, 2, 3, 4]}, "seed": {"u32": [5, 6, 7, 8]},
+        "rest_place": {"vec3": [[-0.45, 0, -0.225], [0.45, 0, -0.225], [-0.45, 0, 0.225], [0.45, 0, 0.225]]}, "full_size": {"vec3": size},
+        "colour": {"vec3": [[1, 1, 1], [0.8, 0.9, 1], [1, 0.9, 0.7], [1, 1, 1]]},
+        "start_place": {"vec3": [[-2, 0, 2], [2, 0, 2], [-1, -1, 2.5], [1, 1, 2.5]]}, "spin": {"vec3": [[0, 0, 1], [0, 1, 0], [1, 0, 0], [0, 2, 0]]},
+        "lift": {"f32": [0.2, 0.2, 0.4, 0]}, "arrive": {"i32": [-2400, -1600, -800, 0]}});
+    let tower = json!({"id": {"u32": [1, 2]}, "birth": {"i32": [48000, 48000]},
+        "rest_place": {"vec3": [[0, 0, -0.5], [0, 0, 0.5]]}, "full_size": {"vec3": [[0.7, 0.7, 1], [0.6, 0.6, 1]]},
+        "arrive": {"i32": [0, 0]}});
+    let heap = json!({"id": {"u32": [1, 2, 3]}, "rest_place": {"vec3": [[0, 0, 0], [0, 0.4, 0.1], [0.2, 0.2, 0.3]]},
+        "full_size": {"vec3": [[0.3, 0.3, 0.2], [0.2, 0.3, 0.3], [0.3, 0.2, 0.3]]}, "fall_after": {"i32": [0, 900, 400]},
+        "fall_speed": {"vec3": [[-0.6, -0.5, 0.3], [0.5, -0.6, 0], [0, -0.9, 0.5]]}, "tumble": {"vec3": [[1, 2, 0], [0, 3, 1], [2, 0, 2]]}});
+    let scene = json!({"schema": "rendom.scene/1", "name": "small", "frame": [9, 16], "seed": 3, "film": {},
+        "objects": [
+            {"name": "lake", "class": "lake", "size": [60, 60, 0.2], "at": [0, 0, -0.1], "look": "lake", "build": {"kind": "plane"}},
+            {"name": "wall", "class": "wall", "size": [1.8, 0.6, 0.9], "at": [-0.6, 0.3, 0.45], "look": "stone", "build": {"kind": "pieces", "table": wall,
+                "operators": [{"name": "fly", "operator": "arrival", "set": {"land": "wall.hit", "flight": 0.25, "power": 2}}]}},
+            {"name": "window", "class": "window", "size": [0.4, 0.05, 0.5], "at": [-0.7, -0.05, 0.5], "look": "pane"},
+            {"name": "tower", "class": "tower", "size": [0.7, 0.7, 2], "at": [1.3, 0.6, 1.0], "yaw": 20, "look": "tower_stone", "build": {"kind": "pieces", "table": tower,
+                "operators": [{"name": "open", "operator": "grow", "set": {"land": "tower.up", "flight": 0.3}}]}},
+            {"name": "heap", "class": "wall", "size": [0.6, 0.8, 0.8], "at": [0.6, -0.9, 0.9], "look": "stone", "build": {"kind": "pieces", "table": heap,
+                "operators": [{"name": "drop", "operator": "fall", "set": {"at": "crash", "floor": 0}}]}},
+            {"name": "box", "class": "wall", "size": [0.4, 0.4, 0.4], "at": [0.2, -1.4, 0.2], "yaw": 30, "look": "paint"}],
+        "looks": {
+            "lake": {"kind": "material.water", "values": {"ripple_height": 0.002, "roughness": 0.05}},
+            "stone": {"kind": "material.slate", "values": {"snow": 0.1}},
+            "tower_stone": {"kind": "material.honey", "values": {"mottle": 0.4}},
+            "paint": {"kind": "material.plain", "values": {"colour": [0.5, 0.2, 0.1]}},
+            "pane": {"kind": "material.pane", "values": {}},
+            "key": {"kind": "light.key", "values": {"direction": [-0.6, -0.8, 0.7], "strength": 1}},
+            "lamp": {"kind": "light.spot", "values": {"place": [-3, -2, 5], "target": [0, 0, 1], "strength": 2, "angle": 40, "size": 0.05, "beam": 1}},
+            "spark": {"kind": "light.small", "values": {"place": [0.8, -1, 1.2], "strength": 0.4}},
+            "night": {"kind": "light.sky", "values": {"fill": [0.02, 0.03, 0.05]}},
+            "fog": {"kind": "air.fog", "values": {"dense": 0.05, "height": 1, "haze": 0.002}},
+            "finish": {"kind": "picture.finish", "values": {"grain": 0.0}}},
+        "tracks": {"pane.glow": [{"at": 0, "value": 1}, {"at": "flare", "value": 1}, {"at": "flare+0.1", "value": 5}, {"at": "flare+0.2", "value": 1}]},
+        "shots": [
+            {"name": "a", "from": 0, "to": 1, "shutter": 0.5, "camera": [
+                {"at": 0, "pos": [0, -7, 1.6], "target": [0, 0, 0.9], "vfov": 38, "focus": 7, "aperture": 0.02},
+                {"at": 1, "pos": [0, -7, 1.6], "target": [0, 0, 0.9], "vfov": 38, "focus": 7, "aperture": 0.02}]},
+            {"name": "b", "from": 1, "to": 2, "shutter": 0.5, "camera": [{"at": 1, "pos": [2, -6, 1.2], "target": [0.3, 0, 1], "vfov": 38, "focus": 6}]},
+            {"name": "c", "from": 2, "to": 4, "shutter": 0.5, "camera": [
+                {"at": "go", "pos": [-1, -6, 2], "target": [0, 0, 0.8], "vfov": 40, "focus": 6},
+                {"at": "go+0.2", "pos": [0, -6, 2], "target": [0, 0, 0.8], "vfov": 40, "focus": 6}]}]});
+    let time = json!({"rate": [6, 1], "end": 144000,
+        "strikes": {"wall.hit": 36000, "tower.up": 72000, "crash": 96000, "flare": 57600, "go": 100800}});
+    Film {
+        scene,
+        time,
+        files: BTreeMap::new(),
+    }
+}
+
+/// The same with a field, a surface and an operator of its own.
+pub fn with_shaders() -> Film {
+    let mut film = film();
+    let scene = &mut film.scene;
+    scene["film"] = json!({"distance": "field.slang", "operators": [{"name": "lean", "about": "leans aside", "file": "lean.slang",
+        "reads": [{"name": "place", "kind": "vec3"}], "writes": [{"name": "place", "kind": "vec3"}, {"name": "heat", "kind": "f32"}], "parameters": {"at": "time", "far": "number"}}]});
+    let objects = scene["objects"].as_array_mut().unwrap();
+    objects.push(json!({"name": "ball", "class": "free", "size": [0.8, 0.8, 0.8], "at": [-1.4, -0.8, 0.4], "look": "paint", "build": {"kind": "field"}}));
+    objects[3]["look"] = json!("checks");
+    // a value of its own that no motion reads, and one that is written in each sample
+    objects[3]["build"]["table"]["soot"] = json!({"f32": [0.2, 0.7]});
+    objects[5]["look"] = json!("checks");
+    objects[5]["build"] = json!({"kind": "solid", "operators": [{"name": "lean", "operator": "lean", "set": {"at": "flare", "far": 0.2}}]});
+    scene["looks"]["checks"] =
+        json!({"kind": "material.film", "surface": "checks.slang", "values": {"dark": 0.5}});
+    let files = [
+        (
+            "field.slang",
+            "import film;\nimport names;\nFieldPoint film_distance(float3 place, FilmMoment moment)\n{\n    float3 own = place - float3(-1.4, -0.8, 0.4);\n    return { length(own) - 0.3 * (1.0 + 0.1 * filmValue(VALUE_PANE_GLOW) / 5.0), OBJECT_BALL, own };\n}\n",
+        ),
+        (
+            "checks.slang",
+            "import film;\nimport hit;\nimport names;\nSurface film_surface(Hit hit, float pixel, FilmMoment moment)\n{\n    float3 p = floor(hit.pattern_point * 4.0);\n    float dark = fmod(abs(p.x + p.y + p.z), 2.0) < 1.0 ? 1.0 : filmValue(LOOK_DARK);\n    dark *= 1.0 - 0.8 * piece_soot(hit) + piece_heat(hit);\n    return plainSurface(float3(0.4) * dark, 0.8, hit.normal);\n}\n",
+        ),
+        (
+            "lean.slang",
+            "LeanOut lean(LeanIn my)\n{\n    float since = max(float(my.tick - my.at) / 48000.0, 0.0);\n    return { my.place + float3(my.far * min(since * 4.0, 1.0), 0.0, 0.0), exp(-since) * min(since * 9.0, 1.0) };\n}\n",
+        ),
+    ];
+    film.files = files
+        .map(|(name, text)| (name.to_owned(), text.to_owned()))
+        .into();
+    film
+}

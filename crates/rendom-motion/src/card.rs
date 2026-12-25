@@ -67,7 +67,7 @@ impl Default for Film<'_> {
     }
 }
 
-/// The buffers of all objects joined in the order of the scene, and where this object lies.
+/// The buffers of all objects joined in the order of their names, and where this object lies.
 #[derive(Debug, Clone, Copy)]
 pub struct Joined<'a> {
     /// `PieceRest` or `PointRest` of all rows.

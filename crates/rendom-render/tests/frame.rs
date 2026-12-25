@@ -72,7 +72,7 @@ fn colour(drawn: &Drawn) -> &[f32] {
 /// All pieces of the film at a tick, by the plain way, in the order of the joined buffers.
 fn pieces(scene: &Scene, time: &FilmTime, tick: Tick) -> Vec<(PieceRest, PieceNow)> {
     let mut all = Vec::new();
-    for object in &scene.objects {
+    for object in scene.by_name() {
         let Some((table, graph)) = object.pieces() else {
             continue;
         };
