@@ -101,7 +101,7 @@ impl Clock {
     /// Import voice lines from `lines.json` and take files in `takes_dir` (`<id>_t1.{mp3,wav,json}`).
     ///
     /// Optional `start_overrides` overrides the start tick for specific line IDs (used when
-    /// `lines.json` leaves starts at `0`, as in the castle draft's `sound/r4/lines.json`).
+    /// `lines.json` leaves starts at `0`).
     pub fn import_takes(
         lines_json_path: &Path,
         takes_dir: &Path,
@@ -424,8 +424,7 @@ impl Clock {
         )
     }
 
-    /// Replace a line's word timings from a JSON file (either `[["word", s, e], ...]` as in
-    /// `a08_later.json`/`a08_long.json` or an ElevenLabs character-alignment JSON).
+    /// Replace a line's word timings from a JSON file (either `[["word", s, e], ...]` or an ElevenLabs character-alignment JSON).
     pub fn retake_from_words_file(
         &mut self,
         line_id: &str,

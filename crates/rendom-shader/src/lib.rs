@@ -28,7 +28,7 @@ mod slang;
 mod spirv;
 mod watch;
 
-pub use cache::write_atomic;
+pub use cache::{hash, write_atomic};
 pub use compiler::{Compiler, Optimize, Shader, ShaderSource, line_mark};
 pub use engine::{Engine, SWITCH, engine_files, engine_name, engine_path, read_file};
 pub use error::{Diagnostic, Error, Place, Result};

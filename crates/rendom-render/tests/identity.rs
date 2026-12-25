@@ -10,13 +10,25 @@ use rendom_core::{Column, Digest, FilmTime, Table, Tick, time::sample_tick};
 use rendom_gpu::{Device, DeviceOptions};
 use rendom_render::{ENGINE, FrameInputs, Quality, Renderer};
 use rendom_scene::{Build, Scene, state_at};
+use rendom_sim::Bake;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 /// A process has one device.
 static GPU: LazyLock<Mutex<Device>> =
     LazyLock::new(|| Mutex::new(Device::new(DeviceOptions::default()).unwrap()));
+
+/// A stored simulation that has begun before the film.
+fn bake(text: &[u8]) -> Bake {
+    Bake {
+        digest: Digest::of(text),
+        at: Tick(-1),
+        end: Tick(9),
+        objects: Vec::new(),
+    }
+}
 
 fn gpu() -> MutexGuard<'static, Device> {
     GPU.lock().unwrap_or_else(|broken| broken.into_inner())
@@ -272,8 +284,8 @@ mod identity {
     type Frames = Vec<(Vec<u8>, Digest)>;
 
     /// Draws all frames. `None`: the film is refused.
-    fn draw(gpu: &Device, film: &Film, quality: &Quality) -> Option<Frames> {
-        let folder = film.folder();
+    fn draw(gpu: &Device, film: &Film, folder: &Path, quality: &Quality) -> Option<Frames> {
+        film.write(folder);
         let scene = Scene::read("scene.json", &film.scene.to_string()).ok()?;
         let time = FilmTime::read("time.json", &film.time.to_string()).ok()?;
         if !scene.check_time(&time).is_empty() {
@@ -282,7 +294,7 @@ mod identity {
         let show = rendom_render::Film {
             scene: &scene,
             time: &time,
-            folder: folder.path(),
+            folder,
         };
         let mut renderer = Renderer::new(gpu, show, quality).ok()?;
         let shaders = renderer.shaders().to_vec();
@@ -290,8 +302,16 @@ mod identity {
             .identities(0..FRAMES)
             .ok()?;
         let mut all = Vec::new();
-        for (frame, identity) in (0..FRAMES).zip(identities) {
-            let started = renderer.start(frame).ok()?;
+        // two frames under way at once, as in a film
+        let mut before = None;
+        for frame in 0..=FRAMES {
+            let next = match frame < FRAMES {
+                true => Some(renderer.start(frame).ok()?),
+                false => None,
+            };
+            let Some(started) = std::mem::replace(&mut before, next) else {
+                continue;
+            };
             let drawn = renderer.finish(started).ok()?;
             let mut bytes = Vec::new();
             for name in ["color", "ids", "depth"] {
@@ -306,22 +326,23 @@ mod identity {
                 );
             }
             bytes.extend(drawn.picture.pixels().to_le_bytes());
-            all.push((bytes, identity));
+            all.push((bytes, identities[frame as usize - 1]));
         }
         Some(all)
     }
 
     const FRAMES: u32 = 18;
 
-    /// Each change goes on from the one before it, so that all kinds of films come up. 60 of them see each
-    /// kind once. Whoever changes `uses.rs` asks for `CHANGES=240`, also in parts with another `SEED` each: making the
-    /// pipelines of so many films takes far longer than drawing them.
+    /// Each change goes on from the one before it, so that all kinds of films come up. 200 of them take about a minute.
+    /// `CHANGES` asks for another number, `SEED` for others.
     #[test]
     fn no_frame_whose_pixels_change_keeps_its_identity() {
         let number =
             |name: &str, or: u32| std::env::var(name).map_or(or, |text| text.parse().unwrap());
-        let (wanted, seed) = (number("CHANGES", 60), number("SEED", 0));
+        let (wanted, seed) = (number("CHANGES", 200), number("SEED", 0));
         let gpu = gpu();
+        // one folder for all: a film that changes stays where it is, and its shaders are found compiled
+        let folder = tempfile::tempdir().unwrap();
         let mut dice = Dice(seed.wrapping_mul(1_000_003));
         let (mut wrong, mut kinds) = (Vec::new(), BTreeMap::<&str, [usize; 3]>::new());
         let (mut done, mut refused) = (0, 0);
@@ -331,9 +352,15 @@ mod identity {
             let mut film = if shaders { with_shaders() } else { film() };
             if done / 20 % 3 == 1 {
                 film.scene["looks"]["finish"]["values"] = json!({"still": 1, "bake": 1});
+                // a light that names a group, and turns
+                film.scene["groups"] = json!([{"name": "pair", "members": ["tower", "box"]}]);
+                film.scene["looks"]["lamp"] = json!({"kind": "light.spot", "lights": "pair", "values": {"strength": 2, "beam": 1}});
+                film.scene["tracks"]["lamp.aside"] =
+                    json!([{"at": 0.2, "value": -20}, {"at": 2.8, "value": 40}]);
             }
             let quality = quality(3);
-            let mut before = draw(&gpu, &film, &quality).expect("the film as it is written");
+            let mut before =
+                draw(&gpu, &film, folder.path(), &quality).expect("the film as it is written");
             for _ in 0..20 {
                 let (what, next, after) = loop {
                     let mut next = film.clone();
@@ -341,7 +368,7 @@ mod identity {
                     if next == film {
                         continue;
                     }
-                    match draw(&gpu, &next, &quality) {
+                    match draw(&gpu, &next, folder.path(), &quality) {
                         Some(after) => break (what, next, after),
                         None => refused += 1,
                     }
@@ -525,7 +552,8 @@ mod identity {
         );
         assert_eq!(found, [6, 7, 8, 9, 10, 11]);
         let gpu = gpu();
-        let [rests, goes] = [film, goes].map(|film| draw(&gpu, &film, &quality(3)).unwrap());
+        let [rests, goes] =
+            [film, goes].map(|film| draw(&gpu, &film, film.folder().path(), &quality(3)).unwrap());
         assert!(rests[6].0 != goes[6].0, "the noise is another one");
         assert!((0..6).chain(12..18).all(|i| rests[i].0 == goes[i].0));
     }
@@ -559,7 +587,7 @@ mod identity {
             ..quality.clone()
         };
         let shaders = [("film/a.slang".to_owned(), Digest::of(b"a"))];
-        let caches = [Digest::of(b"a bake")];
+        let caches = [bake(b"a bake")];
         for other in [
             FrameInputs {
                 engine: "0.1.0 another",

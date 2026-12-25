@@ -1,8 +1,8 @@
 # Reference Study: Engine Architecture and Crate Borders
 
-This study examines 14 open-source graphics/rendering projects (cloned shallowly under `C:/Developer/art-engine-refs/`, never inside this repository) plus our existing Python/OpenGL engine (an earlier Python/OpenGL program of our own). Its goal is to give the contracts author a checked, source-verified basis for drawing `art-engine`'s crate borders for **offline art films** on a single Windows 11 RTX 4090 (24 GB): raymarched distance fields + thousands of moving solid pieces, deterministic out-of-order rendering, preview/final parity, hot-reloaded per-film shaders, gentle desktop mode, and an AI-agent-first CLI.
+This study examines 14 open-source graphics/rendering projects (cloned shallowly under `../art-engine-refs/`, never inside this repository) plus our existing Python/OpenGL engine (an earlier Python/OpenGL program of our own). Its goal is to give the contracts author a checked, source-verified basis for drawing `art-engine`'s crate borders for **offline art films** on a single Windows 11 RTX 4090 (24 GB): raymarched distance fields + thousands of moving solid pieces, deterministic out-of-order rendering, preview/final parity, hot-reloaded per-film shaders, gentle desktop mode, and an AI-agent-first CLI.
 
-All paths below for the 14 cloned projects are relative to `C:/Developer/art-engine-refs/` and were verified directly on disk.
+All paths below for the 14 cloned projects are relative to `../art-engine-refs/` and were verified directly on disk.
 
 ---
 

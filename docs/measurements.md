@@ -38,7 +38,7 @@ Hiding is right in both directions: stones fly in front of and behind the rock, 
 
 **Validation.** All Vulkan probes ran with the Khronos validation layer 1.4.370, synchronisation checks included, without a message (`--validate`; exit code 3 if there is one). That the layer really listens was checked with `probes fault`, which makes one deliberate mistake and must fail. The final timings ran without the layer.
 
-**Tools.** Slang 2026.24.2 and the LunarG SDK 1.4.370.0 are unpacked in `C:/Developer/art-engine-refs/tools`, without admin rights. The layer is found through an environment variable of the probe's own process; nothing was registered for other programs. The SDK's installer did leave one entry in the current user's list of installed apps. CMake was not needed.
+**Tools.** Slang 2026.24.2 and the LunarG SDK 1.4.370.0 are unpacked in `../art-engine-refs/tools`, without admin rights. The layer is found through an environment variable of the probe's own process; nothing was registered for other programs. The SDK's installer did leave one entry in the current user's list of installed apps. CMake was not needed.
 
 ### Commands
 
@@ -722,6 +722,21 @@ Measured on 25 December 2026 on the same card, alone (`card.py alone`), with `ca
 
 Before the engine decided by the size of a pixel, 30,000 rough stones of a mason took 8.5 ms to trace and 4.6 ms for the shadows, 100,000 rough shapes 5.0 and 3.1 ms, measured once each.
 
+## 11. The start of a film
+
+`Renderer::new` for a small film without shaders of its own (49 passes) and with three (50 passes), then one frame of 36 x 64. Test `rendom-render/tests/start.rs`; `EACH=1` lists every pass. Rough: other work ran on the machine. Seconds:
+
+| | Start before | of it Slang | of it pipelines | Start now | of it Slang | of it pipelines |
+|---|---|---|---|---|---|---|
+| Nothing in any cache | 6.8 | 5.5 | 1.2 | 9.8 | 5.3 | 4.4 |
+| The same film again **in a new folder** | 5.7 to 8.5 | 5.6 to 8.2 | 0.03 to 0.22 | **0.11 to 0.24** | 0.06 to 0.09 | 0.02 to 0.13 |
+| With shaders of its own, in a new folder | 5.9 to 7.8 | 5.7 to 7.7 | 0.03 to 0.13 | 0.7 to 2.0 | 0.6 to 1.9 | 0.03 to 0.13 |
+
+- **It was the folder and not the pipelines.** The key of a compiled shader held the path of every folder that is searched, the film's among them. So each film in a new folder compiled the whole engine again, and so did every test in a temporary one. Now a folder on the disk counts by its place in the list. Files that were looked for in vain are looked for again in the new folder.
+- Shaders of the film itself are still compiled once for each folder: the pass names them with their full path, so that an error does.
+- The pipelines of the driver were on the disk already, one file for each hash of a shader. A second store of them in memory would save 0.02 to 0.13 s of a start, so there is none. Such a file now begins with a digest: a damaged one is made anew and never reaches the driver.
+- The first row has more time in the pipelines now. Nothing in the engine explains it; the driver keeps a cache of its own that `RENDOM_CACHE` does not empty, and it may have known more of them in the earlier run. Not examined.
+
 ## The card before and after
 
 Each series logs the load right before it (`probes/results/log.txt`, times in UTC): usually 30 to 45 % at an idle clock of 345 MHz and 70 W, which is about 10 % at full clock. The series began when another render had ended; the runner waited for it.
@@ -730,9 +745,9 @@ The card's own state (RTX 4090, driver 617.42, 24,564 MiB): the list of the prog
 
 ## The race for speed
 
-Judged by Argus (`tools/bench/bench.py`) under `C:/Developer/art-engine-refs/bench/RULES.md`.
-Frozen test film: `C:/Developer/art-engine-refs/bench/film`, quality `final` (1080x1920, 32 samples baseline), warm `gpu_ms` median of 5 alone on the card (`card.py alone`, turns under 60 s, never while `film-renders.txt` exists).
-References: 1,024 samples (16-bit sRGB PNG + half-float linear EXR) of all four frames and their right neighbours, stored outside the repository at `C:/Developer/art-engine-refs/bench/refs/`.
+Judged by Argus (`tools/bench/bench.py`) under `../art-engine-refs/bench/RULES.md`.
+Frozen test film: `../art-engine-refs/bench/film`, quality `final` (1080x1920, 32 samples baseline), warm `gpu_ms` median of 5 alone on the card (`card.py alone`, turns under 60 s, never while `film-renders.txt` exists).
+References: 1,024 samples (16-bit sRGB PNG + half-float linear EXR) of all four frames and their right neighbours, stored outside the repository at `../art-engine-refs/bench/refs/`.
 
 | Round | Side | Commit | Idea | beat03 10.0s (240f) ms | beat03 13.7s (329f) ms | beat06b 31.0s (744f) ms | beat12 66.0s (1584f) ms | Sum ms (vs base) | Worst RMS sRGB / lin | Worst neighbour sRGB | Bit-same (alone/row/order/resume) | Bake (ms / MB / payback) | Verdict | Notes / why failed |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|

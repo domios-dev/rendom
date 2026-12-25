@@ -155,5 +155,5 @@ Shaft shaft_of(LookStage s, float3 from, float3 way, float limit, float u, float
     return o;
 }
 // What comes from a matte face is mixed from all sides; there the shafts are not looked for.
-bool has_shaft(float soft) { return frame.place_shaft != NONE && (frame.bounce == 0 || abs(soft) < 0.3); }
+bool has_shaft(float soft) { return SHAFTS != 0 && frame.place_shaft != NONE && (frame.bounce == 0 || abs(soft) < 0.3); }
 #endif

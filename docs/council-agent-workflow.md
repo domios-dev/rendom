@@ -2,7 +2,7 @@
 
 The evidence behind `docs/AGENT_WORKFLOW.md`, moved here so that the document itself stays short. You do not need it to make a film. "Section" means a section of that document.
 
-Socrates (Opus 5.6, chair), Hypatia (Gemini Neon), Euler (Codex gpt-6.2-sol). Papers and trial: `C:/Developer/art-engine-refs/council/` (`r1-*`, `r2-*`, `trial/`).
+Socrates (Opus 5.6, chair), Hypatia (Gemini Neon), Euler (Codex gpt-6.2-sol). Papers and trial: `../art-engine-refs/council/` (`r1-*`, `r2-*`, `trial/`).
 
 **Trial.** The shot of section 3 as an order in words, written in three forms: `raw` (coordinates), `prog` (Python computing coordinates), `rel` (relations, solved). First tries by hand, checked by `trial/trial.py`: 71 checks of size, contact, overlap, place, person in frame and places on the screen; 72 for the last order.
 Change 1: person from 82 to 72, castle 4/3 larger. Change 2: hall 1 m longer, camera walks 30 degrees round.

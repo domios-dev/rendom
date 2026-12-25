@@ -109,10 +109,10 @@ fn grain(place: Vec3, cell: f32, seed: u32) -> u32 {
     best.1
 }
 
-/// The simulations of a scene, in the order they appear.
+/// The simulations of a scene, in the order of the names of their objects ([`Scene::by_name`]).
 pub fn simulations<'a>(scene: &'a Scene, strikes: &Strikes) -> Result<Vec<Simulation<'a>>, Error> {
     let mut all: Vec<Simulation> = Vec::new();
-    for object in &scene.objects {
+    for object in scene.by_name() {
         let graph = match &object.build {
             Build::Solid { operators, .. } | Build::Pieces { operators, .. } => operators,
             _ => continue,
@@ -218,7 +218,7 @@ impl Plan {
             ));
         }
         plan.burst();
-        for object in &scene.objects {
+        for object in scene.by_name() {
             if !simulation.objects.iter().any(|own| own.name == object.name) {
                 plan.stand(scene, object, strikes)?;
             }
@@ -485,7 +485,7 @@ pub fn words(scene: &Scene, strikes: &Strikes, simulation: &Simulation) -> Diges
         ("strikes", json(strikes)),
         ("seed", scene.seed.to_le_bytes().into()),
     ];
-    for object in &scene.objects {
+    for object in scene.by_name() {
         // points stand in nobody's way, and dust is made from the hits of this very bake
         if matches!(object.build, Build::Points { .. }) {
             continue;

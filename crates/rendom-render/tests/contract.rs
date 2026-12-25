@@ -3,8 +3,19 @@
 use rendom_core::{Column, Digest, FilmTime, Table, Tick};
 use rendom_render::{FrameInputs, Quality};
 use rendom_scene::{Build, Scene};
+use rendom_sim::Bake;
 
 const FOLDER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/first");
+
+/// A stored simulation that has begun before the film.
+fn bake(text: &[u8]) -> Bake {
+    Bake {
+        digest: Digest::of(text),
+        at: Tick(-1),
+        end: Tick(9),
+        objects: Vec::new(),
+    }
+}
 
 fn fixture() -> (Scene, FilmTime) {
     let text = |file: &str| std::fs::read_to_string(format!("{FOLDER}/{file}")).unwrap();
@@ -74,7 +85,7 @@ fn every_change_gives_another_identity() {
     let (scene, time) = fixture();
     let quality = Quality::named("final").unwrap();
     let shaders = [("film.slang".to_owned(), Digest::of(b"a"))];
-    let caches = [Digest::of(b"bake")];
+    let caches = [bake(b"bake")];
     let first = FrameInputs {
         frame: 7,
         scene: &scene,
@@ -97,7 +108,7 @@ fn every_change_gives_another_identity() {
         ..quality.clone()
     };
     let other_shaders = [("film.slang".to_owned(), Digest::of(b"b"))];
-    let other_caches = [Digest::of(b"new bake")];
+    let other_caches = [bake(b"new bake")];
     let changed = [
         FrameInputs { frame: 8, ..first },
         FrameInputs {

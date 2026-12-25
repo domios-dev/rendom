@@ -4,6 +4,7 @@
 use crate::error::{of_card, refused};
 use crate::parts::{Asked, Film, Geometry, Moment, card_tick};
 use crate::shaders::Shaders;
+use rendom_core::time::sample_tick;
 use rendom_core::{Error, Name, PointNow, PointRest, Tick};
 use rendom_dust::{Dust, Lights, Lit, Mirror, Sample, Sums, Values, Water};
 use rendom_gpu::{Buffer, Kernel};
@@ -62,6 +63,27 @@ pub fn check(scene: &Scene) -> Vec<Error> {
     errors
 }
 
+/// Where the stroke of a sample ends that begins at `begins`, when `count` samples draw strokes.
+fn stroke_end(open: Tick, length: Tick, begins: Tick, count: u32) -> Tick {
+    // The shutter never opens beyond a cut, so the last stroke ends a tick before it closes.
+    let last = open + Tick((length.0 - 1).max(0));
+    let ends = begins + Tick(length.0 / i64::from(count));
+    Tick(ends.0.min(last.0).max(begins.0))
+}
+
+/// Every moment at which a stroke may end in a frame of any quality. Points and camera are asked there, beside the
+/// moments of the samples, so the identity of a frame needs them.
+pub(crate) fn stroke_ends(open: Tick, length: Tick) -> Vec<Tick> {
+    // how many samples draw strokes is known only once the noise has been planned: 8, 4, 2 or 1
+    let most = rendom_dust::samples(u32::MAX);
+    let counts = std::iter::successors(Some(most), |count| (*count > 1).then_some(count / 2));
+    let ends = counts.flat_map(|count| {
+        (0..count).map(move |s| stroke_end(open, length, sample_tick(open, length, s), count))
+    });
+    let ends: std::collections::BTreeSet<Tick> = ends.collect();
+    ends.into_iter().collect()
+}
+
 struct Cloud {
     mover: card::Mover,
     kernel: Kernel,
@@ -73,7 +95,7 @@ struct Cloud {
 /// All points of a film.
 pub struct Points {
     dust: Dust,
-    /// `PointRest` of all, objects in the order of the scene.
+    /// `PointRest` of all, objects in the order of their names.
     rest: Buffer,
     rows: u32,
     clouds: Vec<Cloud>,
@@ -122,7 +144,7 @@ impl Points {
         let mut joined: Vec<PointRest> = Vec::new();
         let mut clouds = Vec::new();
         let mut middle = [0.0_f64; 3];
-        for object in &scene.objects {
+        for object in scene.by_name() {
             let Some((table, graph)) = object.points() else {
                 continue;
             };
@@ -162,7 +184,7 @@ impl Points {
         let middle = middle.map(|sum| (sum / joined.len() as f64) as f32);
         // The largest water. A plane is the flat top of its box.
         let kind = |look: &Name| scene.looks.get(look).map(|look| look.kind.as_str());
-        let waters = scene.objects.iter().filter(|object| {
+        let waters = scene.by_name().into_iter().filter(|object| {
             matches!(object.build, Build::Plane) && kind(&object.look) == Some("material.water")
         });
         let water = waters
@@ -269,10 +291,7 @@ impl Points {
         let film = moment.film;
         let count = drawing.samples;
         let begins = Tick(moment.tick.into());
-        // The shutter never opens beyond a cut, so the last stroke ends a tick before it closes.
-        let last = drawing.open + Tick((drawing.length.0 - 1).max(0));
-        let ends = begins + Tick(drawing.length.0 / i64::from(count));
-        let ends = Tick(ends.0.min(last.0).max(begins.0));
+        let ends = stroke_end(drawing.open, drawing.length, begins, count);
         card_tick(ends)?;
         let share = |tick: Tick| ((tick - drawing.open).0 as f64 / drawing.length.0 as f64) as f32;
         let shutter = if ends > begins {

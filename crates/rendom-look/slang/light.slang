@@ -33,6 +33,8 @@ float3 leaves(Hit h, Shown s, Skin k, float3 view, float lit, float3 way, uint i
 }
 
 // Smooth things show a far light as bright as `glint` says, by its fourth power so that equal steps look equal; on rough ones it is only a sheen, and stays.
+// Ripples too far to be seen count as roughness; where a light is not to glint, water stays a mirror all the same.
+static const float SMOOTH = 0.24;
 float mirror_shows(Far l, float roughness) { return lerp(l.glint * l.glint * l.glint * l.glint, 1.0, smoothstep(0.25, 0.45, roughness)); }
 
 // How much of the mirrored light of a lamp is counted from here; the rest is seen by the next ray.
@@ -166,6 +168,7 @@ void main(uint3 id : SV_DispatchThreadID)
     if (frame.bounce == 0 || path.soft < 0.3)
         for (uint i = 0; i < 2; i++) sum += path.carry * edge_light(far_lights[i], h, k, view, frame.pixel * (ray.travelled + h.distance));
 
+    bool water = (s.is_lamp & RUNS) != 0 && min(st.key.glint, st.rim.glint) < 1.0;
     // how much light arrives at what the camera sees: 1 as much as the strongest lamp gives, 0 deep shadow
     float arrives = 0.0;
     uint far_places[2] = { frame.place_key, frame.place_rim };
@@ -184,7 +187,7 @@ void main(uint3 id : SV_DispatchThreadID)
         float3 colour = far_light(far_lights[i], h.place), line = drawn(far_lights[i], k, view, a.way, colour, colour);
         float3 all = leaves(h, s, k, view, lit, a.way, i, colour);
 #if !FILM_LIGHT
-        float shows = mirror_shows(far_lights[i], k.roughness);
+        float shows = mirror_shows(far_lights[i], water ? min(k.roughness, SMOOTH) : k.roughness);
         if (shows < 1.0 && lit > 0.0)
         {
             Skin only = k;
@@ -244,10 +247,11 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 whole = surface_light(k, way, view), all = whole / (PI * chance);
     Skin only = k;
     only.colour = float3(0.0);
-    float3 thrown = surface_light(only, way, view), shine = thrown * ((1.0 - from_here(k.roughness)) / (PI * chance));
+    float soft = water ? min(k.roughness, SMOOTH) : k.roughness;
+    float3 thrown = surface_light(only, way, view), shine = thrown * ((1.0 - from_here(soft)) / (PI * chance));
     if (frame.softens != 0 && frame.bounce == 0 && k.roughness > 0.3)
         dull[at].w = saturate(1.0 - brightness(thrown) / max(brightness(whole), 1e-9));
-    Path next = { path.carry * all, chance, path.carry * shine, max(path.soft, k.roughness) };
+    Path next = { path.carry * all, chance, path.carry * shine, max(path.soft, soft) };
     // a ripple can throw light below the level of the water; it comes up again
     float under = dot(way, h.normal);
     if (under <= 0.0) way = normalize(way + h.normal * (0.002 - 2.0 * under));

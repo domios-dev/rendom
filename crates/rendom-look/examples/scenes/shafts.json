@@ -4,10 +4,10 @@
   "rim_light": {"kind": "light.rim", "values": {"direction": [-0.9, -0.35, 0.5], "colour": [0.42, 0.66, 1.0], "strength": 0.45, "size": 30}},
   "moon": {"kind": "light.moon", "behind": "tower", "values": {"size": 10.5, "bright": 1.1, "soft": 0.03, "marks": 1, "halo": 0.04, "halo_size": 14, "colour": [0.62, 0.82, 1], "turn": 70, "aside": 3, "above": 1.6}},
   "night": {"kind": "light.sky", "values": {"low": [0.008, 0.026, 0.07], "high": [0.0003, 0.0015, 0.006], "fall": 0.6, "fill": [0.003, 0.006, 0.015]}},
-  "fog": {"kind": "air.fog", "values": {"floor": -13, "dense": 0.005, "height": 40, "patches": 0.5, "patch_size": 90, "haze": 0.0001, "drift": 2, "colour": [0.001, 0.003, 0.01], "key": 0.042, "shafts": 1, "halo": 0.06, "halo_size": 5, "forward": 0.75, "far": 520, "bands": 0, "band_low": 45, "band_high": 85, "band_thick": 8, "band_size": 110}},
-  "black_water": {"kind": "material.water", "values": {"dark": 0.25, "ripple_height": 0.035, "ripple_size": 5, "ripple_fine": 0.3, "ripple_spread": 40, "wind": 90, "patch_size": 20}},
+  "fog": {"kind": "air.fog", "values": {"floor": -13, "dense": 0.005, "height": 40, "patches": 0.5, "patch_size": 90, "haze": 0.0001, "drift": 2, "colour": [0.001, 0.003, 0.01], "key": 0.042, "shafts": 1, "halo": 0.15, "halo_size": 1.5, "forward": 0.75, "far": 520, "bands": 0, "band_low": 45, "band_high": 85, "band_thick": 8, "band_size": 110}},
+  "black_water": {"kind": "material.water", "values": {"dark": 0.25, "ripple_height": 0.045, "ripple_size": 5, "ripple_fine": 0.6, "ripple_spread": 40, "wind": 90, "patch_size": 20, "patches": 0.2}},
   "finish": {"kind": "picture.finish", "values": {"focus": 1, "soften": 1, "calm_water": 1, "contrast": 1.5}},
-  "tower_pane": {"kind": "material.pane", "values": {"dark_share": 0, "warmth": 5400, "flame_size": 0.7, "warmth_fall": 300, "warmth_spread": 0, "cast": 2, "glow": 2.8}},
+  "tower_pane": {"kind": "material.pane", "values": {"dark_share": 0, "warmth": 9000, "flame_size": 0.7, "warmth_fall": 300, "warmth_spread": 0, "cast": 4, "glow": 2.8}},
   "slate_plinth": {"kind": "material.slate", "values": {"colour_dark": [0.03, 0.034, 0.042], "colour_light": [0.115, 0.118, 0.13], "warm_spread": 0.1}},
   "slate_wall": {"kind": "material.slate", "values": {"colour_dark": [0.03, 0.034, 0.042], "colour_light": [0.115, 0.118, 0.13], "warm_spread": 0.1}},
   "slate_roof": {"kind": "material.slate", "values": {"colour_dark": [0.03, 0.034, 0.042], "colour_light": [0.115, 0.118, 0.13], "warm_spread": 0.1}}
