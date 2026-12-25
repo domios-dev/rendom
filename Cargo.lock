@@ -858,6 +858,7 @@ dependencies = [
  "rendom-graph",
  "rendom-image",
  "rendom-jobs",
+ "rendom-kit",
  "rendom-layout",
  "rendom-letters",
  "rendom-look",
