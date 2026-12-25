@@ -7,6 +7,7 @@ use crate::simple::geometry::upload;
 use rendom_core::math::Vec3;
 use rendom_core::{Digest, Error, Tick};
 use rendom_geometry::with_field;
+use std::path::Path;
 use rendom_gpu::{Device, Kernel};
 use rendom_graph::{Graph as Passes, Runner};
 use rendom_motion::scatter::Distance;
@@ -38,14 +39,39 @@ pub struct Field {
 impl Field {
     /// Compiles the film's file. The scene must name one.
     pub fn new(gpu: &Device, film: Film, tick: Tick) -> Result<Self, Error> {
-        let mut shaders = Shaders::new(gpu, film.folder);
+        let shaders = Shaders::new(gpu, film.folder);
         let file = film.scene.film.distance.as_deref().unwrap_or_default();
+        let file = shaders.film_file(file)?;
+        Self::of(gpu, shaders, film, &file, tick)
+    }
+
+    /// Compiles a file with a `film_distance` that no scene names, such as one written for a single function. `film` gives
+    /// the names and tracks it may ask for.
+    pub fn of_file(gpu: &Device, film: Film, file: &Path, tick: Tick) -> Result<Self, Error> {
+        Self::of(gpu, Shaders::new(gpu, film.folder), film, file, tick)
+    }
+
+    fn of(gpu: &Device, mut shaders: Shaders, film: Film, file: &Path, tick: Tick) -> Result<Self, Error> {
         let own = rendom_geometry::Field {
             files: vec![("names.slang".into(), names(film.scene, None)?)],
-            ..rendom_geometry::Field::new(shaders.film_file(file)?)
+            ..rendom_geometry::Field::new(file)
         };
         let source = with_field(shaders.engine("ask_field.slang"), Some(&own)).map_err(of_card)?;
         let kernel = shaders.kernel(&source)?;
+        let mut field = Self {
+            runner: Runner::new(gpu),
+            kernel,
+            files: shaders.files(),
+            values: Vec::new(),
+            tick: 0,
+            frame: 0,
+        };
+        field.set_moment(film, tick)?;
+        Ok(field)
+    }
+
+    /// From now on the function is asked at this moment. Nothing is compiled for it.
+    pub fn set_moment(&mut self, film: Film, tick: Tick) -> Result<(), Error> {
         // the objects are not asked: one of them comes loose at this very moment
         let scene = Scene {
             objects: Vec::new(),
@@ -53,26 +79,21 @@ impl Field {
             ..film.scene.clone()
         };
         let state = state_at(&scene, &film.time.strikes, tick)?;
-        Ok(Self {
-            runner: Runner::new(gpu),
-            kernel,
-            files: shaders.files(),
-            values: values(&state, None),
-            tick: card_tick(tick)?,
-            frame: film.time.rate.tick_to_frame(tick).max(0) as u32,
-        })
+        self.values = values(&state, None);
+        self.tick = card_tick(tick)?;
+        self.frame = film.time.rate.tick_to_frame(tick).max(0) as u32;
+        Ok(())
     }
-}
 
-impl Distances for Field {
-    fn at(&mut self, places: &[Vec3]) -> Result<Vec<f32>, Error> {
+    /// The distance at each place, and the number of the object it belongs to.
+    pub fn ask(&mut self, places: &[Vec3]) -> Result<Vec<(f32, u32)>, Error> {
         let mut all = Vec::with_capacity(places.len());
         for some in places.chunks(AT_ONCE) {
             let mut passes = Passes::new("distances");
             let wide: Vec<[f32; 4]> = some.iter().map(|p| [p[0], p[1], p[2], 0.0]).collect();
             let from = upload(&mut passes, "places", &wide);
             let values = upload(&mut passes, "values", &self.values);
-            let to = passes.temp_buffer("distances", 4 * some.len() as u64);
+            let to = passes.temp_buffer("answers", 8 * some.len() as u64);
             let params = Params {
                 tick: self.tick,
                 frame: self.frame,
@@ -82,7 +103,7 @@ impl Distances for Field {
                 .pass("ask field", &self.kernel)
                 .constants("params", &params)
                 .read("places", from)
-                .write("distances", to);
+                .write("answers", to);
             // a film that asks for no track has no such buffer
             if self.kernel.layout().param("film_values").is_some() {
                 pass = pass.read("film_values", values);
@@ -90,10 +111,16 @@ impl Distances for Field {
             pass.threads([some.len() as u32, 1, 1]);
             let back = passes.read_back(to);
             let done = self.runner.run(passes).map_err(of_card)?;
-            let found: Vec<f32> = done.values(back).map_err(of_card)?;
-            all.extend(&found[..some.len()]);
+            let found: Vec<[u32; 2]> = done.values(back).map_err(of_card)?;
+            all.extend(found[..some.len()].iter().map(|[bits, object]| (f32::from_bits(*bits), *object)));
         }
         Ok(all)
+    }
+}
+
+impl Distances for Field {
+    fn at(&mut self, places: &[Vec3]) -> Result<Vec<f32>, Error> {
+        Ok(self.ask(places)?.into_iter().map(|(distance, _)| distance).collect())
     }
 
     fn files(&self) -> Vec<(String, Digest)> {

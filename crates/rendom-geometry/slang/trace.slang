@@ -44,7 +44,7 @@ void main(uint3 id : SV_DispatchThreadID)
         }
         bool field = false;
 #if FIELD
-        Marched m = march(ray, most, true);
+        Marched m = march(ray, most);
         marched = m.started;
         ran_out = m.ran_out;
         field = m.hit;
@@ -54,9 +54,10 @@ void main(uint3 id : SV_DispatchThreadID)
         if (field)
         {
 #if FIELD
-            hit.normal = m.normal;
-            hit.object = m.point.object;
-            hit.pattern_point = m.point.pattern_point;
+            FieldPoint point = fieldAt(place, momentNow());
+            hit.normal = fieldNormal(place, ray.travelled + most);
+            hit.object = point.object;
+            hit.pattern_point = point.pattern_point;
 #endif
         }
         else if (plane != 0xffffffffu)

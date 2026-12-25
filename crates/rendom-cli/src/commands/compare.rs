@@ -24,7 +24,7 @@ type Answer = Result<(Value, Vec<String>), Error>;
 pub const COMMANDS: &[Command] = &[Command {
     path: &["compare"],
     topic: "sheets",
-    summary: "Compare two revisions, variants, qualities, or PNGs side by side with enlarged difference.",
+    summary: "Compare two revisions, variants, qualities or PNGs side by side.",
     usage: "rendom compare A B [--at T] [--fit] [--quality NAME] [--samples N] [--gain F] [--out FILE] [--scene FILE] [--time FILE]",
     args: &[
         Arg {

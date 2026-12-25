@@ -16,6 +16,8 @@ rendom-cache = { path = "../rendom-cache" }
 rendom-check = { path = "../rendom-check" }
 rendom-clock = { path = "../rendom-clock" }
 rendom-core = { path = "../rendom-core" }
+rendom-files = { path = "../rendom-files" }
+rendom-form = { path = "../rendom-form" }
 rendom-gpu = { path = "../rendom-gpu" }
 rendom-graph = { path = "../rendom-graph" }
 rendom-image = { path = "../rendom-image" }

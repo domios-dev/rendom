@@ -17,6 +17,7 @@ rendom-store: rendom-files
 rendom-shader:
 rendom-shading: rendom-core
 rendom-kit: rendom-core rendom-shading
+rendom-form: rendom-core
 rendom-gpu: rendom-shader
 rendom-graph: rendom-gpu rendom-shader
 rendom-output: rendom-files rendom-image
@@ -34,7 +35,7 @@ rendom-look: rendom-core rendom-scene rendom-gpu rendom-shader rendom-graph rend
 rendom-dust: rendom-core rendom-gpu rendom-shader rendom-graph
 rendom-sim: rendom-core rendom-scene rendom-motion rendom-cache rendom-gpu rendom-shader rendom-graph
 rendom-render: rendom-core rendom-kit rendom-scene rendom-motion rendom-cache rendom-sim rendom-geometry rendom-letters rendom-look rendom-dust rendom-gpu rendom-shader rendom-graph rendom-image rendom-output
-rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-sim rendom-layout rendom-parts rendom-kit rendom-letters rendom-clock rendom-store rendom-sheet rendom-render rendom-gpu rendom-shader rendom-shading rendom-look rendom-graph rendom-image rendom-output rendom-check rendom-jobs
+rendom-cli: rendom-core rendom-files rendom-form rendom-scene rendom-motion rendom-cache rendom-sim rendom-layout rendom-parts rendom-kit rendom-letters rendom-clock rendom-store rendom-sheet rendom-render rendom-gpu rendom-shader rendom-shading rendom-look rendom-graph rendom-image rendom-output rendom-check rendom-jobs
 ```
 
 | Crate | Owns | Does not own | Main public types | Error codes |
@@ -52,6 +53,7 @@ rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-sim rendo
 | `layout` * | relations, solver, size classes, check, probe, camera by intent | the plain types | text to `Scene` | `size.` `place.` `block.` `scale.` `camera.` `probe.` |
 | `clock` | `clock.json`; hands out `FilmTime` | the type `Tick` | `Clock` | `clock.` |
 | `kit` | whole shapes by name: distance functions on the card with plain versions, and their values | looks, how a ray meets them (`geometry`) | `Shape`, `shapes` | `shape.` `knob.` |
+| `form` | a distance function as triangles: sharp edges, few triangles, a measured error, the `.glb` | how a function is asked (`render::field`), how a mesh is drawn | `Form`, `bake`, `Baked`, `write_glb` | `form.` |
 | `parts` * | parts, repeats, tables that know when they are old; unfolds them into plain objects | the solver | functions | `part.` `table.` |
 | `letters` * | font and text to distance layer, paths and points; how a layer is read; are words cut off or too weak | how a ray meets them | functions | `letters.` |
 | `store` | revisions, undo, dry run, variants on plain JSON | what the JSON means | `SceneStore` | `scene.` `store.` `variant.` |
@@ -354,6 +356,7 @@ clock-and-revisions: crates/rendom-clock/** crates/rendom-store/**
 sheets: crates/rendom-sheet/**
 guide: crates/rendom-cli/src/main.rs crates/rendom-cli/src/table.rs crates/rendom-cli/src/guide.rs crates/rendom-cli/src/guide/** crates/rendom-cli/tests/guide.rs docs/guide/**
 kit: crates/rendom-kit/**
+form: crates/rendom-form/**
 parts: crates/rendom-parts/**
 letters: crates/rendom-letters/**
 ```
@@ -371,6 +374,7 @@ letters: crates/rendom-letters/**
 | sheets | `cargo test -p rendom-sheet` | `Image`, layer `ids` |
 | guide | `cargo test -p rendom-cli --test guide` | `rendom frame`, `Envelope`; its first commit, the table of commands, also changes `commands/mod.rs` |
 | kit | `cargo test -p rendom-kit` | `film.slang`, the field in `tests/fixtures/tower/shaders/`, own film with a distance file |
+| form | `cargo test --release -p rendom-form` | the shapes of `rendom-kit`, which need no card |
 | parts | `cargo test -p rendom-parts` | `docs/AGENT_WORKFLOW.md` section 3, `rendom-layout`, the tables of the tower; its one key for the ring lies in `rendom-layout` |
 | letters | `cargo test -p rendom-letters` | `film.slang`, `Table` |
 
