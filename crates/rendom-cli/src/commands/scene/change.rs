@@ -466,7 +466,11 @@ pub(super) fn sections(before: &Value, after: &Value) -> Vec<SceneOp> {
     let gone = before.as_object().into_iter().flatten().filter(|(key, _)| after.get(key).is_none());
     let gone = gone.map(|(key, value)| SceneOp::Set {
         path: key.clone(),
-        value: if value.is_array() { json!([]) } else { json!({}) },
+        value: match value {
+            Value::Array(_) => json!([]),
+            Value::Object(_) => json!({}),
+            _ => Value::Null,
+        },
     });
     let sections = after.as_object().into_iter().flatten();
     let different = sections.filter(|(key, value)| before.get(key) != Some(value));
@@ -489,6 +493,7 @@ fn may_go(scene: &Value, name: &str) -> Result<(), Error> {
     }
     match scene.get(name) {
         Some(Value::Array(_) | Value::Object(_)) => Ok(()),
+        _ if name == "speed" => Ok(()),
         Some(_) => Err(Error::new(
             Failure::Refused,
             "scene.invalid_value",
@@ -909,9 +914,12 @@ fn found_of(found: &Found) -> Found {
     Found { refused: found.refused.clone(), ..Found::default() }
 }
 
+/// The word a new film begins with, see `rendom guide speed`; none: it gets what its finish says.
+const SPEED_OF_NEW_FILMS: Option<rendom_scene::Speed> = None;
+
 /// A film to begin with: a ground, a light and one shot of two seconds.
 fn first_scene(name: &str) -> Value {
-    json!({
+    let mut scene = json!({
         "schema": rendom_scene::SCHEMA, "name": name, "frame": [1080, 1920], "seed": 1,
         "objects": [{"name": "ground", "class": "stage", "size": [300, 300, 1], "at": [0, 0, -0.5], "look": "earth"}],
         "looks": {
@@ -919,7 +927,11 @@ fn first_scene(name: &str) -> Value {
             "sun": {"kind": "light.key", "values": {"direction": [-0.5, -0.6, 0.62], "colour": [1, 0.93, 0.84], "strength": 2.5}}
         },
         "shots": [{"name": "s1", "from": 0, "to": 2, "camera": [{"at": 0, "pos": [0, -60, 12], "target": [0, 0, 10], "vfov": 34}]}]
-    })
+    });
+    if let Some(word) = SPEED_OF_NEW_FILMS {
+        scene["speed"] = json!(word);
+    }
+    scene
 }
 
 pub fn new(words: &Words) -> Answer {

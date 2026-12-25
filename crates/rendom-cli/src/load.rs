@@ -324,6 +324,15 @@ impl Laid {
                 },
             )
         }));
+        let overruled = rendom_look::speed::overruled(&self.solved.scene);
+        if !overruled.is_empty() {
+            report.warnings.push(Error::new(
+                Failure::Refused,
+                "speed.overruled",
+                format!("\"speed\": \"exact\" turns off what the finish names: {}", overruled.join(", ")),
+                "rendom scene set speed auto: there the finish wins; or take these values out of it",
+            ));
+        }
         report
     }
 

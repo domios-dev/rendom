@@ -202,6 +202,7 @@ pub fn show(words: &Words) -> Answer {
         "groups": groups,
         "parts": parts,
         "looks": keys(scene, "looks"),
+        "speed": scene.get("speed").filter(|word| word.is_string()).cloned().unwrap_or_else(|| json!("as the finish says")),
         "piece_values": piece_values(&laid.solved.scene, &|_| true),
         "looks_not_described": laid.undescribed_looks().into_keys().collect::<Vec<_>>(),
         "shots": shots.collect::<Vec<_>>(),

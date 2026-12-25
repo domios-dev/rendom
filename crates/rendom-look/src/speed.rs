@@ -1,0 +1,128 @@
+//! The one word with which a scene says how its light is calculated: `"speed": "auto"` or `"exact"`.
+//!
+//! `auto` turns on the methods that are quicker and nearer to the truth at once, `exact` turns off all that change the
+//! picture. A scene without the word gets what its finish says, and nothing else. This is the only place that reads the
+//! word; it asks the scene, never a clock, so a frame is the same on every machine.
+
+use crate::kinds::Sampling;
+use rendom_core::Name;
+use rendom_scene::{Scene, Speed};
+
+/// What `auto` turns on. The others of [`CHANGING`] make noise stand still or calm mirrors; nobody has judged them yet.
+pub const AUTO: [&str; 3] = ["focus", "soften", "calm_water"];
+/// Every value of the finish that chooses a quicker method and changes the picture. `exact` turns them off.
+pub const CHANGING: [&str; 5] = ["focus", "soften", "calm_water", "still", "bake"];
+
+fn value<'a>(sampling: &'a mut Sampling, name: &str) -> &'a mut f32 {
+    match name {
+        "focus" => &mut sampling.focus,
+        "soften" => &mut sampling.soften,
+        "calm_water" => &mut sampling.calm_water,
+        "still" => &mut sampling.still,
+        "bake" => &mut sampling.bake,
+        _ => unreachable!("only the names above are asked for"),
+    }
+}
+
+/// Does the finish of the scene name this value, or does a track move it?
+fn named(scene: &Scene, value: &str) -> bool {
+    let finish = scene
+        .looks
+        .iter()
+        .filter(|l| l.1.kind.as_str() == "picture.finish");
+    finish.into_iter().any(|(name, look)| {
+        let track = format!("{name}.{value}");
+        look.values.keys().any(|k| k.as_str() == value)
+            || scene.tracks.keys().any(|t: &Name| t.as_str() == track)
+    })
+}
+
+/// Gives the sampling of a scene the word's values. What the scene names itself wins over `auto`, not over `exact`.
+pub(crate) fn settle(scene: &Scene, sampling: &mut Sampling) {
+    match scene.speed {
+        None => {}
+        Some(Speed::Auto) => {
+            for name in AUTO.iter().filter(|name| !named(scene, name)) {
+                *value(sampling, name) = 1.0;
+            }
+        }
+        Some(Speed::Exact) => CHANGING
+            .iter()
+            .for_each(|name| *value(sampling, name) = 0.0),
+    }
+}
+
+/// Values that the finish names and `exact` turns off all the same.
+pub fn overruled(scene: &Scene) -> Vec<&'static str> {
+    let exact = scene.speed == Some(Speed::Exact);
+    CHANGING
+        .into_iter()
+        .filter(|name| exact && named(scene, name))
+        .collect()
+}
+
+/// Values of `auto` that do nothing in this film: its last pass counts the things in each pixel, so all pixels must be
+/// drawn alike.
+pub fn idle(scene: &Scene) -> &'static [&'static str] {
+    if scene.film.picture.is_some() {
+        &AUTO[..2]
+    } else {
+        &[]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn scene(speed: Option<&str>, values: Value, tracks: Value) -> Scene {
+        let mut scene = json!({"schema": "rendom.scene/1", "name": "t", "frame": [9, 16], "seed": 1, "objects": [],
+            "looks": {"end": {"kind": "picture.finish", "values": values}}, "tracks": tracks, "shots": []});
+        if let Some(word) = speed {
+            scene["speed"] = json!(word);
+        }
+        serde_json::from_value(scene).unwrap()
+    }
+
+    fn settled(scene: &Scene) -> [f32; 5] {
+        let look = &scene.looks[&Name::new("end").unwrap()];
+        let block = crate::kinds::block(&Name::new("end").unwrap(), look, &Default::default());
+        let mut sampling = block.unwrap().own.finish;
+        settle(scene, &mut sampling);
+        CHANGING.map(|name| *value(&mut sampling, name))
+    }
+
+    #[test]
+    fn a_scene_without_the_word_keeps_what_it_says() {
+        assert_eq!(settled(&scene(None, json!({}), json!({}))), [0.0; 5]);
+        let named = json!({"soften": 0.5, "bake": 1});
+        assert_eq!(
+            settled(&scene(None, named, json!({}))),
+            [0.0, 0.5, 0.0, 0.0, 1.0]
+        );
+    }
+
+    #[test]
+    fn auto_fills_in_and_exact_overrules() {
+        let own = json!({"focus": 0, "still": 1});
+        assert_eq!(
+            settled(&scene(Some("auto"), json!({}), json!({}))),
+            [1.0, 1.0, 1.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            settled(&scene(Some("auto"), own.clone(), json!({}))),
+            [0.0, 1.0, 1.0, 1.0, 0.0]
+        );
+        let track = json!({"end.soften": [{"at": 0, "value": 0.2}]});
+        assert_eq!(
+            settled(&scene(Some("auto"), json!({}), track))[1],
+            0.0,
+            "a track gives it, not the word"
+        );
+        let exact = scene(Some("exact"), own, json!({}));
+        assert_eq!(settled(&exact), [0.0; 5]);
+        assert_eq!(overruled(&exact), ["focus", "still"]);
+        assert!(overruled(&scene(Some("auto"), json!({"focus": 0}), json!({}))).is_empty());
+    }
+}
