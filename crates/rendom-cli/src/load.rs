@@ -729,8 +729,8 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         for file in [
             "tests/fixtures/first/scene.json",
-            "films/motion/motion.scene.json",
-            "films/tower/tower.scene.json",
+            "tests/fixtures/motion/motion.scene.json",
+            "tests/fixtures/tower/tower.scene.json",
         ] {
             let path = root.join(file);
             let loaded = scene(&path, || panic!("a plain scene needs no strikes")).unwrap();

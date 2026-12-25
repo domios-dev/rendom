@@ -35,9 +35,9 @@ fn strikes() -> Strikes {
     Strikes(list.map(at).into())
 }
 
-/// The stones of `films/tower/stones.csv`, with what the other motions need.
+/// The stones of `tests/fixtures/tower/stones.csv`, with what the other motions need.
 fn stones() -> Result<Table, Box<dyn std::error::Error>> {
-    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../films/tower/stones.csv");
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tower/stones.csv");
     let text = std::fs::read_to_string(file)?;
     let mut lines = text.lines();
     let head: Vec<&str> = lines.next().unwrap_or_default().split(',').collect();

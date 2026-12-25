@@ -24,7 +24,7 @@ const HELP: &str = "rays SCENE [options]
     first     tests/fixtures/first, the scene all crates share
     twin      one box as piece (left) and as field (right), parallel rays
     four      shadows and reflections between pieces and field, all four ways
-    tower     films/tower: 3,141 stones, core and rock, seen by the camera of its table (frame 112)
+    tower     tests/fixtures/tower: 3,141 stones, core and rock, seen by the camera of its table (frame 112)
     many      towers of flying stones around a rock
   --boxes N       stones of 'many' (3000)
   --samples N     time samples for each frame (16)
@@ -507,7 +507,7 @@ fn many(a: &Args, cut: Option<Stone>) -> Stage {
 
 /// The proof tower from its tables.
 fn tower(a: &Args, cut: Option<Stone>) -> Any<Stage> {
-    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../films/tower");
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tower");
     // the numbers of a table by the names of its columns; words become NaN
     let table = |name: &str| -> Any<Vec<std::collections::HashMap<String, f64>>> {
         let text = std::fs::read_to_string(folder.join(name))?;

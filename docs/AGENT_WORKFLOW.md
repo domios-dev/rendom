@@ -87,7 +87,7 @@ There is no "near" or "somewhere": the solver computes, it does not search. So i
 ### Where a film lives (design, added after the council, not tried)
 
 ```text
-films/castle/
+castle/            a folder of its own, outside the repository of the engine
   scene.json      the text you read and change: names, sizes, relations, parts, looks, light, shots
   clock.json      lines, words, strikes; the only file with times
   tables/         thousands of stones, one file for each object; made by a generator, never by hand
