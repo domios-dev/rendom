@@ -107,6 +107,7 @@ pub(crate) fn step<'a>(needs: &Needs<'a>) -> Result<Step<'a>, Error> {
                 Ticks::at(i64::MIN)
             },
             rest: Ticks::column(arrive, land, true),
+            waits: Ticks::column(arrive, land - flight, true),
             ..Window::default()
         },
         move |row, rest, now, tick| {
