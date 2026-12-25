@@ -287,7 +287,7 @@ def urn(across=480, down=180):
         p = [line[max(0, min(len(line) - 1, i + k))] for k in (-1, 0, 1, 2)]
         r, z = (0.5 * (2 * p[1][n] + (p[2][n] - p[0][n]) * t + (2 * p[0][n] - 5 * p[1][n] + 4 * p[2][n] - p[3][n]) * t * t
                        + (3 * p[1][n] - p[0][n] - 3 * p[2][n] + p[3][n]) * t ** 3) for n in (0, 1))
-        a = 2 * math.pi * u
+        a = 2 * math.pi * u - 1.2 * z  # the columns run along the flutes, so an edge between two is a row of triangle sides
         belly = math.exp(-((z - 0.52) / 0.2) ** 2) * (v < 0.65)
         band = math.exp(-((z - 0.9) / 0.07) ** 2) * (v < 0.65)
         r += -0.028 * belly * abs(math.sin(12 * (a + 1.2 * z))) + 0.03 * band * math.sin(9 * a + 14 * z) * math.sin(9 * a - 14 * z)
