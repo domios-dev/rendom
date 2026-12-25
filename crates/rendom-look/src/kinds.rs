@@ -133,17 +133,26 @@ param_block! {
     }
 }
 param_block! {
+    /// Glass with a picture behind it that shines by itself.
+    Screen {
+        bright: number "1", 0.0 to 20.0, [1.0], "1 shows the colours of the source as they are, up to near white; more burns out, 0 is switched off";
+        gloss:  number "share", 0.0 to 1.0, [0.15], "how much the glass mirrors what is before it: 0 dull, 1 bare window glass";
+        frame:  colour "linear", 0.0 to 1.0, [[0.012, 0.012, 0.013]], "colour of its back and its sides";
+    }
+}
+param_block! {
     /// Points in the air, drawn by `rendom-dust`.
     Dust {
         bright:  number "1", 0.0 to 4.0, [1.0], "how much light the grains throw back; 0 none, equal steps look alike";
         size:    number "times", 0.25 to 4.0, [1.0], "how large they are, against the radius in the table";
         colour:  colour "linear", 0.0 to 1.0, [[0.85, 0.85, 0.85]], "their colour; multiplies that of the table";
-        glow:    number "1", 0.0 to 6.0, [0.0], "light of their own, as embers and sparks have it; equal steps look alike";
+        glow:    number "1", 0.0 to 6.0, [0.0], "light of their own, as embers and sparks have it; above about 3 large grains burn to white and little more is seen";
         soft:    number "share", 0.0 to 1.0, [1.0], "0 large near grains have a clear edge, 1 they are soft all over";
         streak:  number "times", 0.0 to 4.0, [1.0], "length of the stroke a moving grain leaves while the shutter is open; 0 a dot, 1 as a real camera shows it";
         forward: number "share", -0.8 to 0.8, [0.5], "0 grains look alike from all sides, near 1 they shine up with the light behind them";
         near:    number "m", 0.0 to 100.0, [1.0], "grains nearer to the camera than this fade out";
         mirror:  number "share", 0.0 to 1.0, [1.0], "how much of them level water shows";
+        thin:    number "share", 0.0 to 1.0, [0.0], "how a grain goes that vanishes: 0 it gets smaller, 1 it stays as wide and gets fainter, as dust of stone does";
     }
 }
 param_block! {
@@ -181,6 +190,7 @@ param_set! {
         moon: Moon[0],
         fog: Fog[0],
         pane: Cast[0],
+        screen: Screen[0],
         dust: Dust[0],
         finish: Sampling[0],
     }
@@ -223,11 +233,14 @@ const fn kind(
     }
 }
 
+/// The one kind that shows a picture out of a file.
+pub const SCREEN: &str = "material.screen";
+
 /// The one kind that points are made of.
 pub const DUST: &str = "material.dust";
 
 /// Every kind.
-pub const KINDS: [LookKind; 17] = [
+pub const KINDS: [LookKind; 18] = [
     kind(
         "material.slate",
         "slate",
@@ -298,6 +311,12 @@ pub const KINDS: [LookKind; 17] = [
         ],
     ),
     kind(
+        SCREEN,
+        "screen",
+        "a glowing screen with a picture or a video on its front",
+        &["bright", "gloss", "frame"],
+    ),
+    kind(
         "material.metal",
         "metal",
         "forged iron",
@@ -313,9 +332,7 @@ pub const KINDS: [LookKind; 17] = [
         "material.dust",
         "dust",
         "points in the air: dust, snow, sparks, spray",
-        &[
-            "bright", "size", "colour", "glow", "streak", "forward",
-        ],
+        &["bright", "size", "colour", "glow", "streak", "forward"],
     ),
     kind(
         "material.film",
@@ -682,6 +699,28 @@ pub fn check(scene: &Scene) -> Vec<Error> {
                     .into(),
             ));
         }
+        if (kind == SCREEN) == look.picture.is_empty() {
+            errors.push(if kind == SCREEN {
+                refused(
+                    "look.no_picture",
+                    format!("look \"{name}\" is a {kind} and names no picture"),
+                    "rendom screen THING FILE puts a picture or a video on a thing; in the text it is \"picture\": {\"source\": \"pictures/still.png\"}".into(),
+                )
+            } else {
+                refused(
+                    "look.picture",
+                    format!("look \"{name}\" is a {kind} and names a picture"),
+                    format!("give it the kind {SCREEN}, or take \"picture\" out"),
+                )
+            });
+        }
+        for picture in look.picture.iter().filter(|p| !(0.0..=100.0).contains(&p.speed)) {
+            errors.push(refused(
+                "look.outside_range",
+                format!("look \"{name}\": the speed {} of its picture is not between 0 and 100", picture.speed),
+                "1 is the rate of the source, 0 holds its first frame".into(),
+            ));
+        }
         let single = [
             "light.key",
             "light.rim",
@@ -700,7 +739,7 @@ pub fn check(scene: &Scene) -> Vec<Error> {
             ));
         }
     }
-    for object in &scene.objects {
+    for object in scene.objects.iter().chain(scene.model_objects()) {
         if let Some(look) = scene.looks.get(&object.look)
             && !look.kind.as_str().starts_with("material.")
         {

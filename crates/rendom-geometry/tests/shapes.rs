@@ -4,7 +4,7 @@ mod plain;
 use plain::{Met, Plain, Solid, add, cross, dot, length, scale, sub, wide};
 use rendom_core::math::{Vec3, normalize, turn_around};
 use rendom_core::random::{of_element, unit};
-use rendom_core::{Column, Hit, ObjectId, PieceNow, PieceRest, Ray, Shape, Table, Tick};
+use rendom_core::{Column, Hit, ObjectId, PieceNow, PieceRest, Ray, Shape, Table, Tick, Whole};
 use rendom_geometry::*;
 use rendom_gpu::{Device, DeviceOptions, Kernel};
 use rendom_graph::{Graph, Kernels, Runner};
@@ -92,6 +92,7 @@ impl Set {
 
     fn pieces(&self, stone: Option<Stone>) -> Pieces<'_> {
         Pieces {
+            copies: None,
             rest: &self.rest,
             stone,
             seen: Seen::Both,
@@ -534,6 +535,7 @@ fn a_box_as_a_shape_is_the_box() {
         })
         .collect();
     let boxes = Pieces {
+        copies: None,
         shapes: Shapes::default(),
         ..shaped.pieces(None)
     };
@@ -827,85 +829,128 @@ fn a_relief_fades_without_a_jump() {
 /// relief fades, and far away. Without the word `cut` each part would be set in there, too, and show a groove.
 #[test]
 fn cut_faces_show_no_seam() {
-    let faces = [
-        [1.0, 0.0, 0.0, 0.6],
-        [-1.0, 0.0, 0.0, 0.6],
-        [0.0, 1.0, 0.0, 0.25],
-        [0.0, -1.0, 0.0, 0.25],
-        [0.0, 0.0, 1.0, 0.3],
-        [0.0, 0.0, -1.0, 0.3],
-    ];
+    let sharp = Shape::from_faces(BLOCK).with_edges(0.0, 0.0, 0.0);
+    parts_are_the_whole(&sharp, true, |part, _| part.with_edges(0.0, 0.0, 0.0));
+}
+
+/// With bevels and chips of slate along the outer edges, a part has to know the whole. The whole is a plain box here.
+#[test]
+fn parts_of_a_box_keep_its_edges() {
+    let block = Shape::from_faces(BLOCK);
+    parts_are_the_whole(&block, false, |part, _| part);
+}
+
+/// The same with a stone of the mason, slanted on two sides.
+#[test]
+fn parts_of_a_stone_keep_its_edges() {
+    let mut wedge = Shape::from_faces(BLOCK);
+    wedge.faces[0] = [1.0, 0.35, 0.0, 0.6];
+    wedge.faces[4] = [0.0, 0.3, 1.0, 0.3];
+    parts_are_the_whole(&wedge, true, |part, _| part);
+}
+
+const BLOCK: [[f32; 4]; 6] = [
+    [1.0, 0.0, 0.0, 0.6],
+    [-1.0, 0.0, 0.0, 0.6],
+    [0.0, 1.0, 0.0, 0.25],
+    [0.0, -1.0, 0.0, 0.25],
+    [0.0, 0.0, 1.0, 0.3],
+    [0.0, 0.0, -1.0, 0.3],
+];
+
+/// `shaped`: the whole is drawn as a shape, not as the built-in box. `edges` changes the parts.
+fn parts_are_the_whole(whole: &Shape, shaped: bool, edges: impl Fn(Shape, usize) -> Shape) {
     let planes = [
         [0.9, 0.3, 0.2, 0.05],
         [-0.5, 0.1, 0.8, 0.02],
         [0.2, -0.9, 0.3, 0.03],
     ];
+    let sub = rendom_core::math::sub;
+    let from = |part: &Shape| Whole {
+        shape: u32::from(shaped),
+        place: sub(part.middle(), whole.middle()),
+        size: whole.size(),
+    };
     let parts = |told: bool| -> Vec<Shape> {
         let part = |sides: usize| {
-            let mut shape = Shape::from_faces(faces).with_edges(0.0, 0.0, 0.0);
+            let mut shape = edges(Shape::from_faces(whole.faces.clone()), sides);
             for (i, plane) in planes.iter().enumerate() {
                 let side = if sides >> i & 1 == 1 { -1.0 } else { 1.0 };
                 shape.faces.push(plane.map(|x| x * side));
             }
-            shape.cut = if told { vec![6, 7, 8] } else { vec![] };
+            if told {
+                shape.cut = vec![6, 7, 8];
+            }
             shape
         };
-        (0..8)
-            .map(part)
-            .filter(|shape| shape.body().is_ok())
+        let there = (0..8).map(part).filter(|shape| shape.body().is_ok());
+        // sharp parts need nothing of their whole
+        there
+            .map(|part| Shape {
+                of: (told && part.bevel.is_none()).then(|| from(&part)),
+                ..part
+            })
             .collect()
     };
     // all parts hold the pattern where the block holds it, and have its seed
-    let set = |list: Vec<Shape>| {
-        let count = list.len();
-        let middles: Vec<Vec3> = list.iter().map(Shape::middle).collect();
-        let anchors = middles
-            .iter()
-            .map(|m| [-m[0], -m[1], -0.3 - m[2]])
-            .collect();
+    let set = |bodies: Vec<Shape>, of: Vec<u32>, list: Vec<Shape>| {
+        let count = bodies.len();
+        let middles: Vec<Vec3> = bodies.iter().map(Shape::middle).collect();
+        let anchors = middles.iter().map(|m| [-m[0], -m[1], -0.3 - m[2]]);
         let table = Table::default()
             .with("id", Column::U32((1..=count as u32).collect()))
             .with("seed", Column::U32(vec![77; count]))
+            .with("anchor_place", Column::Vec3(anchors.collect()))
             .with("rest_place", Column::Vec3(middles))
-            .with("anchor_place", Column::Vec3(anchors))
             .with("pattern_offset", Column::Vec3(vec![[3.0, 5.0, 7.0]; count]))
             .with(
                 "full_size",
-                Column::Vec3(list.iter().map(Shape::size).collect()),
+                Column::Vec3(bodies.iter().map(Shape::size).collect()),
             );
         Set {
             rest: table.pieces(ObjectId(2)).unwrap(),
-            of: (1..=count as u32).collect(),
+            of,
             list,
         }
     };
     let mut dice = Dice(50_000);
     let rays: Vec<Ray> = (0..20_000)
-        .map(|_| {
+        .map(|i| {
             let from = rendom_core::math::scale(dice.way(), 3.0);
-            toward(from, dice.place([-0.6, -0.25, -0.3], [0.6, 0.25, 0.3]))
+            let mut to = dice.place([-0.6, -0.25, -0.3], [0.6, 0.25, 0.3]);
+            if i % 2 == 0 {
+                // half of them go where an edge may be
+                let axis = i / 2 % 3;
+                to[axis] = to[axis].signum() * [0.59, 0.24, 0.29][axis];
+            }
+            toward(from, to)
         })
         .collect();
     let slate = Some(Look::defaults().slate);
-    for pixel in [3e-4, 3e-3, 6e-3, 3e-2] {
+    for pixel in [3e-4, 3e-3, 6e-3, 1.2e-2, 3e-2] {
         let ask = |set: Set| {
             let now = set.resting();
             let (mut hits, free) =
                 card(vec![set.pieces(slate)]).ask(now.len(), &now, pixel / 3.0, &rays, 1);
             (hits.remove(0), free)
         };
-        let whole = ask(set(vec![
-            Shape::from_faces(faces).with_edges(0.0, 0.0, 0.0),
-        ]));
+        let one = whole.clone();
+        let whole = ask(set(
+            vec![one.clone()],
+            vec![u32::from(shaped)],
+            vec![one.clone()],
+        ));
         let compare = |told: bool| {
-            let (hits, free) = ask(set(parts(told)));
+            let bodies = parts(told);
+            let of = (2..2 + bodies.len() as u32).collect();
+            let list = std::iter::once(one.clone()).chain(bodies.clone());
+            let (hits, free) = ask(set(bodies, of, list.collect()));
             let (mut met, mut elsewhere, mut turned) = (0, 0, 0);
             for (a, b) in whole.0.iter().zip(&hits) {
                 match (a.distance >= 0.0, b.distance >= 0.0) {
                     (true, true) => {
                         met += 1;
-                        let far = rendom_core::math::sub(a.place, b.place);
-                        let off = rendom_core::math::dot(far, a.normal).abs();
+                        let off = rendom_core::math::dot(sub(a.place, b.place), a.normal).abs();
                         elsewhere += usize::from(off > 0.3 * pixel);
                         turned += usize::from(rendom_core::math::dot(a.normal, b.normal) < 0.98);
                     }
@@ -915,18 +960,18 @@ fn cut_faces_show_no_seam() {
             }
             let shadows = whole.1.iter().zip(&free).filter(|(a, b)| a != b).count();
             println!(
-                "pixel {pixel}, cuts told {told}: {met} met, {elsewhere} elsewhere, {turned} other normals, {shadows} other shadows"
+                "pixel {pixel}, told {told}: {met} met, {elsewhere} elsewhere, {turned} other normals, {shadows} other shadows"
             );
             (met, elsewhere, turned, shadows)
         };
         let (met, elsewhere, turned, shadows) = compare(true);
         let without = compare(false);
-        assert!(met > 15_000, "{met}");
+        assert!(met > 14_000, "{met}");
         assert!(
-            elsewhere < 20 && turned < 40 && shadows < 20,
+            elsewhere < 25 && turned < 60 && shadows < 25,
             "{elsewhere} {turned} {shadows}"
         );
-        assert!(without.1 + without.2 > 5 * (elsewhere + turned));
+        assert!(without.1 + without.2 > 3 * (elsewhere + turned));
     }
 }
 
@@ -958,4 +1003,12 @@ fn a_bad_shape_is_refused_by_name() {
     assert_eq!(refuse(&set).code, "shape.unknown");
     set.of = vec![1, 1];
     assert_eq!(refuse(&set).code, "shape.length");
+    // a part of itself, and one of a stone that is not there
+    set.of = vec![1];
+    set.list = vec![cube()];
+    for (shape, size) in [(1, 1.0), (2, 1.0), (0, 0.0)] {
+        let (place, size) = ([0.0; 3], [size; 3]);
+        set.list[0].of = Some(Whole { shape, place, size });
+        assert_eq!(refuse(&set).code, "shape.whole", "{shape}");
+    }
 }

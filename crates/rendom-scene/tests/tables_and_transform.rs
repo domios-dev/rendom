@@ -294,6 +294,7 @@ fn external_table_file_loads_validates_checks_digest_and_affects_identity() {
             digest: Digest::of(b"make_wall.py:rows=4"),
         },
         columns: wall_table,
+        shapes: Vec::new(),
     };
     let table_text = serde_json::to_string_pretty(&table_file).unwrap();
     let table_digest = Digest::of(table_text.as_bytes());

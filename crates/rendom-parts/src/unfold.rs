@@ -6,6 +6,7 @@ use crate::place::{
     Inner, Solved, Within, carry, half_box, place_of, short, solve_inside, sources,
     stands_on_floor, way,
 };
+use crate::tables::Stored;
 use crate::{Entry, entries, name_of, refused, unknown};
 use rendom_core::Table;
 use rendom_core::{Error, Name, Strikes};
@@ -236,14 +237,14 @@ impl Unfolded {
         }
         let skip: BTreeSet<String> = extra_tables.keys().cloned().collect();
         let mut tables = self.read_tables_except(&skip)?;
-        tables.extend(extra_tables);
+        tables.extend(extra_tables.into_iter().map(|(name, table)| (name, table.into())));
         self.with_tables(tables)
     }
 
-    /// The scene with these tables, by the names of their objects.
+    /// The scene with these tables and their shapes, by the names of their objects.
     pub(crate) fn with_tables(
         &self,
-        mut tables: BTreeMap<String, Table>,
+        mut tables: BTreeMap<String, Stored>,
     ) -> Result<LayoutScene, Error> {
         let mut scene = self.scene.clone();
         let objects = scene.get_mut("objects").and_then(Value::as_array_mut);
@@ -255,11 +256,18 @@ impl Unfolded {
         }
         let mut layout = self.typed(scene)?;
         for object in &mut layout.objects {
-            if let Build::Pieces { table, operators, .. } | Build::Points { table, operators } =
-                &mut object.build
+            let mut own = tables.remove(object.name.as_str());
+            if let (Build::Pieces { shapes, .. }, Some(own)) = (&mut object.build, &mut own)
+                && !own.shapes.is_empty()
             {
-                if let Some(own) = tables.remove(object.name.as_str()) {
-                    *table = own;
+                *shapes = std::mem::take(&mut own.shapes);
+            }
+            if let Build::Pieces { table, operators, .. }
+            | Build::Copies { table, operators, .. }
+            | Build::Points { table, operators } = &mut object.build
+            {
+                if let Some(own) = own {
+                    *table = own.table;
                 }
                 // the middle of the air that carries points, for a table whose maker knows nothing of it
                 let drifts = operators.nodes.iter().any(|node| node.operator.as_str() == "drift");

@@ -21,7 +21,7 @@ uint3 cells_of(float3 size) { return clamp(uint3(ceil(size / CELL - 1e-4)), uint
 // The path ends here with baked light. `soft`: of the path, that is of the surface it comes from.
 bool ends_baked(Hit h, float soft)
 {
-    return frame.baked != 0 && frame.bounce > 0 && h.distance >= 0.0 && h.row != NO_PIECE && abs(soft) >= DULL
+    return frame.baked != 0 && frame.bounce > 0 && h.distance >= 0.0 && h.row >> 31 == 0 && abs(soft) >= DULL
         && bake_first[h.row + 1] > bake_first[h.row];
 }
 

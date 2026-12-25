@@ -70,11 +70,26 @@ void main(uint3 id : SV_DispatchThreadID)
         }
         else if (piece.row != NO_PIECE)
         {
+#if COPY_BITS
+            PieceRest r = restOf(piece.row);
+            PieceNow n = pieceAt(pieceRow(piece.row), piece.at_rest);
+            hit.normal = rotate(n.turn, piece.normal);
+            hit.pattern_point = patternPoint(r, n, place);
+            if (isInCopy(piece.row))
+            {
+                Copied c = copiedAt(piece.row, piece.at_rest);
+                OwnRay own = ownRay(ray, piece.row, piece.at_rest);
+                hit.normal = normalOf(c, piece.normal);
+                hit.pattern_point = rotateBack(r.anchor_turn, own.from + own.way * most - r.anchor_place);
+                n.turn = turnOf(n.turn, c.body.rest_turn);
+            }
+#else
             PieceRest r = rest[piece.row];
             PieceNow n = pieceAt(piece.row, piece.at_rest);
             hit.normal = rotate(n.turn, piece.normal);
-            hit.object = r.object;
             hit.pattern_point = patternPoint(r, n, place);
+#endif
+            hit.object = r.object;
             hit.piece = r.id;
             hit.pattern_offset = r.pattern_offset;
             hit.seed = r.seed;

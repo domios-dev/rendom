@@ -41,7 +41,7 @@ StructuredBuffer<PieceNow> now;
 StructuredBuffer<PieceNow> next;
 StructuredBuffer<RowRange> landed;
 StructuredBuffer<RowRange> standing;
-StructuredBuffer<PieceRest> rest;
+#include "rest.slang"
 RWStructuredBuffer<float> depth;
 RWStructuredBuffer<float3> normals;
 RWStructuredBuffer<float2> motion;
@@ -68,15 +68,25 @@ float3 placeNext(Hit hit)
 {
     if (hit.row != NO_PIECE)
     {
-        if (holds(standing, params.standing_ranges, hit.row)) return hit.place;
-        PieceNow b = next[hit.row], a;
-        if (holds(landed, params.landed_ranges, hit.row))
+        uint row = pieceRow(hit.row);
+        if (holds(standing, params.standing_ranges, row)) return hit.place;
+        PieceNow b = next[row], a;
+        if (holds(landed, params.landed_ranges, row))
         {
-            PieceRest r = rest[hit.row];
-            a = { r.rest_place, hit.row, r.rest_turn, r.full_size, 1 };
+            PieceRest r = rest[row];
+            a = { r.rest_place, row, r.rest_turn, r.full_size, 1 };
         }
-        else a = now[hit.row];
+        else a = now[row];
         if (a.at_rest != 0 && b.at_rest != 0) return hit.place;   // bit for bit the same place
+#if COPY_BITS
+        if (isInCopy(hit.row))
+        {
+            // a copy leans, and it may have grown
+            float2 lean = copy_rest[row].lean;
+            float3 own = rotateBack(a.turn, leanBy(-lean, hit.place - a.place)) * (b.size / a.size);
+            return b.place + leanBy(lean, rotate(b.turn, own));
+        }
+#endif
         return b.place + rotate(b.turn, rotateBack(a.turn, hit.place - a.place));
     }
 #if FIELD

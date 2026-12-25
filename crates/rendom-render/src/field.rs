@@ -1,4 +1,4 @@
-//! Asks the film's distance function on the card, so that a simulation knows its ground.
+//! Asks the film's distance function on the card, so that a simulation knows its ground and things can be strewn on it.
 
 use crate::error::of_card;
 use crate::parts::{Film, card_tick};
@@ -9,6 +9,7 @@ use rendom_core::{Digest, Error, Tick};
 use rendom_geometry::with_field;
 use rendom_gpu::{Device, Kernel};
 use rendom_graph::{Graph as Passes, Runner};
+use rendom_motion::scatter::Distance;
 use rendom_scene::{Scene, state_at};
 use rendom_sim::Distances;
 
@@ -97,5 +98,12 @@ impl Distances for Field {
 
     fn files(&self) -> Vec<(String, Digest)> {
         self.files.clone()
+    }
+}
+
+/// Things are strewn on the same field.
+impl Distance for Field {
+    fn distances(&mut self, places: &[Vec3]) -> Result<Vec<f32>, Error> {
+        self.at(places)
     }
 }

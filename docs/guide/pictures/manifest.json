@@ -5,6 +5,12 @@
     "height": 347,
     "width": 195
   },
+  "breaking": {
+    "bytes": 45462,
+    "example_sha256": "ff59dc9762f86418f73819686536a5fdf5b59090bb2c7ae9cf1b9c4bd37d0779",
+    "height": 295,
+    "width": 166
+  },
   "camera": {
     "bytes": 47404,
     "example_sha256": "bef68204bbe7444f4faf5a617f69cc72de559a33276e52f4effa5b5f2a9f0370",
@@ -89,6 +95,12 @@
     "height": 347,
     "width": 195
   },
+  "puffs": {
+    "bytes": 52883,
+    "example_sha256": "52ae08b85263e1a822abe15deec77543a459ecc641e0240e553b91a63b923d97",
+    "height": 347,
+    "width": 195
+  },
   "rendering": {
     "bytes": 45048,
     "example_sha256": "b6bb067ec811358b604010251cf3db7f226e164ffd0198a3263dbd849896b78e",
@@ -100,6 +112,12 @@
     "example_sha256": "6afa3f75f8016cef0fcaa978fe00eaed72ecd25777567154fdfc86400ee30894",
     "height": 295,
     "width": 166
+  },
+  "screens": {
+    "bytes": 47761,
+    "example_sha256": "3fa0fc9627affd143933ed17d186ab81d84e0f4841a4329bde5a851820b6fb3c",
+    "height": 347,
+    "width": 195
   },
   "shaders": {
     "bytes": 54041,

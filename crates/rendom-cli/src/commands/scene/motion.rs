@@ -49,6 +49,9 @@ fn default_node_name(op: &str) -> &'static str {
         "swap" => "swap",
         "grow" => "grow",
         "noise" => "noise",
+        "follow" => "follow",
+        "attract" => "attract",
+        "shatter" => "break",
         "drift" => "wind",
         // objects whose node has the same name fall together, so this one is always the same
         "simulate" => "crash",
@@ -503,12 +506,12 @@ fn classify_object(scene: &Value, name: &str) -> Result<TargetKind, Error> {
         .unwrap_or("solid");
     match kind {
         "solid" => Ok(TargetKind::Solid(name.to_owned())),
-        "pieces" | "points" => Ok(TargetKind::TableObject(name.to_owned())),
+        "pieces" | "points" | "copies" => Ok(TargetKind::TableObject(name.to_owned())),
         other => Err(Error::new(
             Failure::Refused,
             "scene.invalid_value",
             format!("\"{name}\" has build kind \"{other}\", which cannot carry motion operators"),
-            "choose a solid box, group, part, repeat, or pieces/points object",
+            "choose a solid box, group, part, repeat, or pieces/points/copies object",
         )),
     }
 }
@@ -978,7 +981,7 @@ fn auto_place_offscreen_arrival(
         .pointer("/build/kind")
         .and_then(Value::as_str)
         .unwrap_or("solid");
-    if !matches!(kind, "pieces" | "points") {
+    if !matches!(kind, "pieces" | "points" | "copies") {
         return Ok(None);
     }
 
@@ -1661,6 +1664,37 @@ fn compute_group_swaps(
     out
 }
 
+/// `scene motion add NAME break at=T`: the same as `table break NAME --at T`, because whoever wants a thing to break looks
+/// among the movements.
+fn add_break(words: &Words, target: &str, pairs: &[String]) -> Answer {
+    let (at, others): (Vec<&String>, Vec<&String>) =
+        pairs.iter().partition(|pair| pair.starts_with("at="));
+    let Some(at) = at.first().and_then(|at| at.split_once('=')) else {
+        return Err(words.wrong(format!(
+            "say when it breaks: scene motion add {target} break at=1.0"
+        )));
+    };
+    let mut rest = vec![target.to_owned()];
+    rest.extend(others.into_iter().cloned());
+    rest.extend(["--at".to_owned(), at.1.to_owned()]);
+    rest.extend([
+        "--scene".to_owned(),
+        words.scene().to_string_lossy().into_owned(),
+    ]);
+    for flag in ["--by", "--expect-rev"] {
+        rest.extend(
+            words
+                .get(flag)
+                .into_iter()
+                .flat_map(|value| [flag.to_owned(), value.to_owned()]),
+        );
+    }
+    if words.has("--dry-run") {
+        rest.push("--dry-run".into());
+    }
+    crate::commands::table::exec_break(&rest)
+}
+
 pub fn add(words: &Words) -> Answer {
     if words.plain.len() < 2 {
         return Err(words.wrong(
@@ -1671,6 +1705,9 @@ pub fn add(words: &Words) -> Answer {
     let op_name = words.plain[1].clone();
     let kv_words = words.plain[2..].to_vec();
     let requested_node = words.get("--name").map(str::to_owned);
+    if op_name == "break" {
+        return add_break(words, &target, &kv_words);
+    }
     let op = find_operator(&op_name)?;
     let time_opt = words.time()?;
 

@@ -94,7 +94,7 @@ fn kill_by_exact_pid_halfway_resumes_exact_missing_frames_with_identical_pixels(
     let scene = scene_str(Path::new(FIXTURE));
     let ref_s = dir_str(&ref_out);
     let kill_s = dir_str(&kill_out);
-    let frame_count: u32 = 16;
+    let frame_count: u32 = 32;
     let range = format!("0f..{frame_count}f");
 
     // 1. Undisturbed baseline run.
@@ -126,7 +126,6 @@ fn kill_by_exact_pid_halfway_resumes_exact_missing_frames_with_identical_pixels(
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn child render");
-    let child_pid = child.id();
 
     let stderr = child.stderr.take().expect("child stderr");
     let reader = BufReader::new(stderr);
@@ -137,7 +136,8 @@ fn kill_by_exact_pid_halfway_resumes_exact_missing_frames_with_identical_pixels(
         if line.contains("frame ") && line.contains(" done (") {
             seen_done += 1;
             if seen_done >= 4 {
-                kill_exact_pid(child_pid);
+                // by its handle: a program started for it (taskkill) takes longer than the frames that are left
+                child.kill().expect("kill the render");
                 killed = true;
                 break;
             }
@@ -531,25 +531,4 @@ fn multiple_beat_scenes_share_one_time_file_and_output_folder_without_disturbing
     ]);
     assert_eq!(exported.code, 0, "{}", exported.envelope);
     assert_eq!(exported.envelope["data"]["probe"]["frame_count"], 12);
-}
-
-#[cfg(windows)]
-fn kill_exact_pid(pid: u32) {
-    let status = Command::new("taskkill")
-        .args(["/F", "/PID", &pid.to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .expect("run taskkill");
-    assert!(status.success(), "taskkill failed for PID {pid}");
-}
-
-#[cfg(not(windows))]
-fn kill_exact_pid(pid: u32) {
-    let status = Command::new("kill")
-        .args(["-9", &pid.to_string()])
-        .status()
-        .expect("run kill -9");
-    assert!(status.success(), "kill -9 failed for PID {pid}");
 }

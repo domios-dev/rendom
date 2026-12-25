@@ -11,7 +11,7 @@
 //! let sums = look.sums(&mut g, [1080, 1920], 64, state)?;
 //! let rest = g.buffer(rest);
 //! for sample in 0..sums.rounds() {
-//!     let moment = Moment { state, tick: 80_750, frame: 40, sample, size: [1080, 1920], pieces: &[] };
+//!     let moment = Moment { state, tick: 80_750, frame: 40, sample, size: [1080, 1920], pieces: &[], pictures: Default::default() };
 //!     let seen = look.sample(&mut g, &moment, rest, sums, geometry)?;   // light of this sample
 //!     look.add(&mut g, &seen, sums, &moment)?;
 //! }
@@ -30,13 +30,15 @@ mod bake;
 mod clusters;
 mod kinds;
 mod look;
+mod screen;
 mod shapes;
 pub mod speed;
 pub mod styles;
 
 pub use aim::{Aimed, aimed};
 pub use bake::first_cells;
-pub use kinds::{DUST, Dust, KINDS, LookKind, check, knobs, table};
+pub use kinds::{DUST, Dust, KINDS, LookKind, SCREEN, check, knobs, table};
+pub use screen::{PictureAt, Pictures};
 pub use look::{
     BAKE_SAMPLES, Baked, BakedCells, Between, Compile, DETAIL_ROWS, Film, Finished, Lights, Look,
     LookFrame, MEMORY_BYTES, Memory, Moment, Names, Rays, Seen, Sums, Values, bake_size,

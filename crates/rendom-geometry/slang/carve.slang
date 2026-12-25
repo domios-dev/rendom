@@ -23,6 +23,7 @@ struct Block
     uint seed;
 #if SHAPES
     bool shaped;            // its planes stand in `near_planes`
+    bool cut_box;           // a part of a box: the relief is that of the box, only the cuts stand in `near_planes`
 #endif
 };
 
@@ -62,6 +63,9 @@ float carvedDistance(Block b, Stone s, float3 p, float pixel)
         else d += body_inset - stone_relief(point, pixel, b.seed, s, CARVE_SETS, split).height;
         return withCuts(d, at);
     }
+#endif
+#if SHAPES
+    if (b.cut_box) return withCuts(block_distance(p, b.size, stonePoint(b, p), pixel, b.seed, s, CARVE_SETS) + stone_reach(s), at);
 #endif
     return block_distance(p, b.size, stonePoint(b, p), pixel, b.seed, s, CARVE_SETS) + stone_reach(s);
 }
@@ -159,7 +163,13 @@ Carved carve(Block b, Stone s, float share, float pixel, float3 from, float3 way
     c.leaves = side < 0.0;
     if (b.shaped)
     {
-        c.normal = normalize(lerp(face, bodyNormal(p, stonePoint(b, p), pixel, s), saturate(4.0 * share)));
+        // the relief of a shape is faded before, so all of it is there
+        c.normal = normalize(bodyNormal(p, stonePoint(b, p), pixel, s));
+        return c;
+    }
+    if (b.cut_box && cut_answers >= 0)
+    {
+        c.normal = near_planes[cut_answers].xyz;
         return c;
     }
 #endif

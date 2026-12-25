@@ -7,6 +7,7 @@
 
 use crate::identity::{ENGINE, FilmIdentity, FrameInputs, json};
 use crate::parts::{Film, Group, World};
+use crate::pictures::Pictures;
 use crate::quality::Quality;
 use rendom_core::{Digest, Error, FilmTime, Name, PieceRest, Tick};
 use rendom_gpu::{Buffer, Device, Memory as Place};
@@ -67,8 +68,11 @@ impl Baker {
         frame: u32,
         ticks: &[Tick],
         states: &[FrameState],
+        stand: bool,
+        pictures: Option<Digest>,
     ) -> Result<Option<Plan>, Error> {
-        if !states.iter().all(|state| look.bakes(state)) {
+        // `stand`: no picture out of a file is another one in the frames beside this one; `pictures`: what they show
+        if !stand || !states.iter().all(|state| look.bakes(state)) {
             return Ok(None);
         }
         let dawn = look.dawn_track();
@@ -88,6 +92,7 @@ impl Baker {
                 shaders,
                 quality: &quality,
                 caches: &[],
+                            pictures: Pictures::none(),
                 engine: ENGINE,
                 tracing: "",
             }
@@ -97,6 +102,7 @@ impl Baker {
             ("film", common.frame(0).0.as_slice()),
             ("groups", json(&takes).as_slice()),
             ("values", json(&values).as_slice()),
+            ("pictures", json(&pictures).as_slice()),
         ]);
         if self.made.as_ref().is_some_and(|made| made.key == key) {
             return Ok(Some(Plan { key, make: false }));
@@ -225,7 +231,8 @@ fn resting_groups(
         if !whole && (landed > 0 || is_lamp(film, group, state)) {
             return Ok(None);
         }
-        takes.push(whole);
+        // a body in a copy has no light of its own to keep
+        takes.push(whole && !group.copies);
     }
     Ok(takes.contains(&true).then_some(takes))
 }

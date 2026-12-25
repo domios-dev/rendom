@@ -1,6 +1,7 @@
 // The share of each pixel that some objects or groups of pieces cover, over all samples.
 import hit;
 import piece;
+#include "rest.slang"
 
 struct MaskParams
 {
@@ -12,7 +13,6 @@ struct MaskParams
 };
 [[vk::push_constant]] ConstantBuffer<MaskParams> params;
 StructuredBuffer<uint> objects;
-StructuredBuffer<PieceRest> rest;
 StructuredBuffer<Hit> hits;
 RWStructuredBuffer<float> share;
 
@@ -26,7 +26,7 @@ void main(uint3 id : SV_DispatchThreadID)
     if (hit.distance >= 0.0)
     {
         for (uint i = 0; i < params.objects; i++) covered = covered || objects[i] == hit.object;
-        if (hit.row != NO_PIECE) covered = covered || (rest[hit.row].group & params.groups) != 0;
+        if (hit.row != NO_PIECE) covered = covered || (restOf(hit.row).group & params.groups) != 0;
     }
     // whole numbers until the last sample, so that a full pixel is exactly 1
     float sum = (params.sample == 0 ? 0.0 : share[at]) + (covered ? 1.0 : 0.0);

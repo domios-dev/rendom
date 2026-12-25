@@ -2,7 +2,7 @@
 
 use crate::operator::{Finished, Graph, Node, Operator};
 use crate::simulate::{self, Places, Stored, not_baked};
-use crate::{arrival, drift, motions, noise};
+use crate::{arrival, attract, drift, follow, motions, noise, puff, shatter};
 use rendom_core::attribute::{Kind, Table};
 use rendom_core::math::{Turn, UPRIGHT, Vec3};
 use rendom_core::{
@@ -22,8 +22,12 @@ pub fn engine_operators() -> Vec<Operator> {
         motions::swap_operator(),
         motions::grow_operator(),
         noise::operator(),
+        follow::operator(),
+        attract::operator(),
+        shatter::operator(),
         simulate::operator(),
         drift::operator(),
+        puff::operator(),
     ]
 }
 
@@ -51,8 +55,13 @@ fn step<'a>(node: &Node, table: &'a Table, strikes: &Strikes) -> Result<Option<S
         "swap" => motions::swap(&needs),
         "grow" => motions::grow(&needs),
         "noise" => noise::step(&needs),
+        "shatter" => shatter::step(&needs),
+        // `None`: they ask the film's own field, which only the card knows
+        "follow" => return Ok(follow::step(&needs)),
+        "attract" => return attract::step(&needs),
         simulate::SIMULATE => simulate::step(&needs),
         "drift" => drift::step(&needs),
+        "puff" => puff::step(&needs),
         other => unreachable!("{other} has no plain version"),
     }
     .map(Some)
@@ -85,6 +94,7 @@ macro_rules! column {
 impl<'a> Needs<'a> {
     column!(vec3s, Vec3, Vec3);
     column!(i32s, i32, I32);
+    column!(u32s, u32, U32);
     column!(f32s, f32, F32);
     column!(turns, Turn, Turn);
 
@@ -101,6 +111,17 @@ impl<'a> Needs<'a> {
             format!("\"{}\": the pieces are not sorted by \"arrive\"", self.name),
             "sort the rows by arrive, then by id",
         ))
+    }
+
+    /// The attribute `reach` that every operator may read, see [`crate::operator::GIVEN`].
+    pub fn reach(&self) -> impl Fn(usize, &PieceNow) -> f32 + Send + Sync + use<'a> {
+        let own = self.table.f32s("reach");
+        let points = self.table.is_points();
+        move |row, now| match own {
+            Some(own) => own[row],
+            None if points => now.size[0],
+            None => 0.5 * crate::field::length(now.size),
+        }
     }
 
     fn get(&self, name: &str) -> Finished {
@@ -127,11 +148,19 @@ impl<'a> Needs<'a> {
 }
 
 type Move<'a> = dyn Fn(usize, &PieceRest, PieceNow, i32) -> PieceNow + Send + Sync + 'a;
+/// The last argument gives what comes in at another tick.
+type Walk<'a> =
+    dyn Fn(usize, &PieceRest, PieceNow, i32, &dyn Fn(i32) -> PieceNow) -> PieceNow + Send + Sync + 'a;
+
+enum Go<'a> {
+    Move(Box<Move<'a>>),
+    Walk(Box<Walk<'a>>),
+}
 
 /// One operator, ready to be asked.
 pub(crate) struct Step<'a> {
     window: Window<'a>,
-    go: Box<Move<'a>>,
+    go: Go<'a>,
 }
 
 impl<'a> Step<'a> {
@@ -141,7 +170,21 @@ impl<'a> Step<'a> {
     ) -> Self {
         Self {
             window,
-            go: Box::new(go),
+            go: Go::Move(Box::new(go)),
+        }
+    }
+
+    /// An operator that also asks what the nodes before it gave at earlier ticks.
+    pub fn walking(
+        window: Window<'a>,
+        go: impl Fn(usize, &PieceRest, PieceNow, i32, &dyn Fn(i32) -> PieceNow) -> PieceNow
+        + Send
+        + Sync
+        + 'a,
+    ) -> Self {
+        Self {
+            window,
+            go: Go::Walk(Box::new(go)),
         }
     }
 }
@@ -168,6 +211,9 @@ pub(crate) struct Window<'a> {
     /// Up to here, this tick included, what it gives depends neither on the tick nor on a moment among its parameters:
     /// the piece waits. It must hold on the card to the bit. Without a word there is no such time, which is always safe.
     pub waits: Ticks<'a>,
+    /// Up to here, this tick included, a point is not there, whatever came in: its radius is 0. It must hold on the card
+    /// to the bit. Without a word there is no such time.
+    pub hidden: Ticks<'a>,
     /// The same from here on, for a piece that comes in at rest: it lies where it has fallen.
     pub done: Ticks<'a>,
     /// It asks the steps before it at other ticks than the one at hand. **Whoever does so must say it**: then all of
@@ -182,6 +228,7 @@ impl Default for Window<'_> {
             until: Ticks::at(i64::MAX),
             rest: Ticks::at(i64::MAX),
             waits: Ticks::at(i64::MIN),
+            hidden: Ticks::at(i64::MIN),
             done: Ticks::at(i64::MAX),
             looks_back: false,
         }
@@ -354,6 +401,20 @@ impl<'a> Motion<'a> {
         }
     }
 
+    /// The tick up to which no point of the table is there, whatever the table holds: a step says so, and none after it
+    /// writes a radius. `None`: nobody can tell.
+    pub fn hidden(&self) -> Option<i64> {
+        let engine = engine_operators();
+        let sizes = |name: &Name| {
+            let own = engine.iter().find(|operator| operator.name == *name);
+            own.is_none_or(|own| own.writes.iter().any(|port| port.name.as_str() == "radius"))
+        };
+        let last = self.steps.iter().rposition(|(name, _)| sizes(name))?;
+        let step = self.steps[last].1.as_ref()?;
+        let first = (0..self.rows).map(|row| step.window.hidden.of(row)).min()?;
+        (first > i64::MIN).then_some(first)
+    }
+
     /// Number of steps.
     pub(crate) fn steps(&self) -> usize {
         self.steps.len()
@@ -467,11 +528,7 @@ impl<'a> Motion<'a> {
     /// One piece at a tick.
     fn piece(&self, rest: &PieceRest, row: usize, tick: i32, places: Option<&Places>) -> PieceNow {
         let still = rest.resting(row as u32);
-        let mut now = self
-            .steps
-            .iter()
-            .filter_map(|(_, step)| step.as_ref())
-            .fold(still, |now, step| (step.go)(row, rest, now, tick));
+        let mut now = through(&self.steps, row, rest, tick);
         if let Some(places) = places {
             (now.place, now.turn) = (places.place[row], places.turn[row]);
         }
@@ -497,6 +554,26 @@ impl<'a> Motion<'a> {
             ))
         })
     }
+}
+
+/// What these steps, one after the other, make of a resting piece.
+fn through(
+    steps: &[(Name, Option<Step>)],
+    row: usize,
+    rest: &PieceRest,
+    tick: i32,
+) -> PieceNow {
+    let mut now = rest.resting(row as u32);
+    for (i, (_, step)) in steps.iter().enumerate() {
+        now = match step.as_ref().map(|step| &step.go) {
+            None => now,
+            Some(Go::Move(go)) => go(row, rest, now, tick),
+            Some(Go::Walk(go)) => {
+                go(row, rest, now, tick, &|tick| through(&steps[..i], row, rest, tick))
+            }
+        };
+    }
+    now
 }
 
 /// All pieces of an object at a tick, in the order of the table. A pure function: no other

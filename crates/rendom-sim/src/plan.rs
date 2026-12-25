@@ -115,6 +115,13 @@ pub fn simulations<'a>(scene: &'a Scene, strikes: &Strikes) -> Result<Vec<Simula
     for object in scene.by_name() {
         let graph = match &object.build {
             Build::Solid { operators, .. } | Build::Pieces { operators, .. } => operators,
+            Build::Copies { operators, .. } if simulate::node(operators).is_some() => {
+                return Err(refused(
+                    "simulate.copies",
+                    format!("\"{}\" holds copies, and copies cannot fall and collide yet", object.name),
+                    "write the pieces that fall as an object of pieces",
+                ));
+            }
             _ => continue,
         };
         let (Some(node), Some(fall)) = (simulate::node(graph), simulate::fall(graph, strikes)?) else {
@@ -486,6 +493,10 @@ pub fn words(scene: &Scene, strikes: &Strikes, simulation: &Simulation) -> Diges
         ("seed", scene.seed.to_le_bytes().into()),
     ];
     for object in scene.by_name() {
+        // points stand in nobody's way, and dust is made from the hits of this very bake
+        if matches!(object.build, Build::Points { .. }) {
+            continue;
+        }
         let look = scene.looks.get(&object.look);
         let water = look.is_some_and(|look| look.kind.as_str() == WATER);
         let place = (&object.name, object.size, object.at, object.yaw, object.casts, water);
@@ -493,7 +504,8 @@ pub fn words(scene: &Scene, strikes: &Strikes, simulation: &Simulation) -> Diges
         let (kind, table, graph): (_, Option<&Table>, Option<&Graph>) = match &object.build {
             Build::Solid { extra, operators } => ("solid", Some(extra), Some(operators)),
             Build::Pieces { table, operators, .. } => ("pieces", Some(table), Some(operators)),
-            Build::Points { .. } => ("points", None, None),
+            Build::Copies { table, operators, .. } => ("copies", Some(table), Some(operators)),
+            Build::Points { .. } => continue,
             Build::Plane => ("plane", None, None),
             Build::Field => ("field", None, None),
         };

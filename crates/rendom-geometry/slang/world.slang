@@ -43,6 +43,7 @@ struct WorldParams
     float widest;        // of all pieces with a shape: no ray stays longer in one of their boxes
     uint has_boxes;      // beside the shapes
     uint goes_on;        // 1: each ray starts at a hit that is known
+    uint first_body;     // with copies: the row of the first body of a model
 };
 [[vk::push_constant]] ConstantBuffer<WorldParams> params;
 
@@ -52,7 +53,10 @@ static uint seen_by = params.seen;
 RaytracingAccelerationStructure flying;
 RaytracingAccelerationStructure landed;
 RaytracingAccelerationStructure unlit;   // pieces that light does not notice
-StructuredBuffer<PieceRest> rest;
+#include "rest.slang"
+#if COPY_BITS
+StructuredBuffer<uint> body_objects;     // for each body of a model the number of its stone
+#endif
 StructuredBuffer<PieceNow> now;
 StructuredBuffer<float> depths;      // of the relief of each object, 0: plain boxes
 StructuredBuffer<Stone> stones;
@@ -117,8 +121,73 @@ struct OwnRay
     float3 way;
 };
 
+#if COPY_BITS
+// A body in a copy, in the space of the model but in metres: how the copy stands, and what it has grown to.
+struct Copied
+{
+    PieceNow now;
+    CopyRest rest;
+    float3 grown;        // 1 at full size
+    PieceRest body;
+};
+
+Copied copiedAt(uint row, bool at_rest)
+{
+    Copied c;
+    uint copy = pieceRow(row);
+    c.now = pieceAt(copy, at_rest);
+    c.rest = copy_rest[copy];
+    c.grown = c.now.size / rest[copy].full_size;
+    c.body = scaledBody(rest[storedRow(row)], c.rest.scale);
+    return c;
+}
+
+float3 intoCopy(Copied c, float3 way) { return rotateBack(c.now.turn, leanBy(-c.rest.lean, way)) / c.grown; }
+
+// A normal in the space of the body, brought into the world. A lean moves it the other way than a place.
+float3 normalOf(Copied c, float3 normal)
+{
+    float3 n = rotate(c.now.turn, rotate(c.body.rest_turn, normal) / c.grown);
+    n.z -= dot(c.rest.lean, n.xy);
+    return normalize(n);
+}
+
+// `way` keeps the length that makes the distance along the ray the same as in the world.
+OwnRay ownRayInCopy(Ray ray, uint row, bool at_rest)
+{
+    Copied c = copiedAt(row, at_rest);
+    OwnRay own;
+    own.block.size = c.body.full_size;
+    own.block.to_anchor = -c.body.anchor_place;
+    own.block.anchor_turn = c.body.anchor_turn;
+    own.block.pattern_offset = c.body.pattern_offset + rest[pieceRow(row)].pattern_offset;
+    own.block.seed = randomOfElement(rest[pieceRow(row)].seed, c.body.seed);
+#if SHAPES
+    own.block.shaped = false;
+#endif
+    own.from = rotateBack(c.body.rest_turn, intoCopy(c, ray.from - c.now.place) - c.body.rest_place);
+    own.way = rotateBack(c.body.rest_turn, intoCopy(c, ray.way));
+    return own;
+}
+
+// The row of what a ray met: a piece, or the body of a copy whose triangle it is.
+uint rowMet(uint instance, uint triangle)
+{
+    return copy_rest[instance].first == NO_COPY ? instance : rowInCopy(instance, triangle / 12);
+}
+uint sideMet(uint triangle) { return triangle % 12 / 2; }
+uint objectMet(uint row, uint object) { return isInCopy(row) ? body_objects[storedRow(row) - params.first_body] : object; }
+#else
+uint rowMet(uint instance, uint triangle) { return instance; }
+uint sideMet(uint triangle) { return triangle / 2; }
+uint objectMet(uint row, uint object) { return object; }
+#endif
+
 OwnRay ownRay(Ray ray, uint row, bool at_rest)
 {
+#if COPY_BITS
+    if (isInCopy(row)) return ownRayInCopy(ray, row, at_rest);
+#endif
     PieceRest r = rest[row];
     PieceNow n = pieceAt(row, at_rest);
     float3 middle = r.anchor_place * (1.0 - n.size / r.full_size);
@@ -130,6 +199,7 @@ OwnRay ownRay(Ray ray, uint row, bool at_rest)
     own.block.seed = r.seed;
 #if SHAPES
     own.block.shaped = false;
+    own.block.cut_box = false;
 #endif
     own.from = rotateBack(n.turn, ray.from - n.place) - middle;
     own.way = rotateBack(n.turn, ray.way);
@@ -174,7 +244,27 @@ struct Shaped
     Edges edges;
     float depth;         // of the relief
     float near;
+    // A part of another body lies in the space of the whole, and all above is that of the whole. Only the faces along
+    // which it was cut are its own.
+    bool is_part;
+    ShapeRest part;
+    float3 part_half;
+    float3 part_place;
 };
+
+// Cut face `i` of a part in the space of the whole.
+float4 cutFaceOf(Shaped s, uint i)
+{
+    float4 f = faceOf(s.part, i, s.part_half);
+    f.w += dot(f.xyz, s.part_place);
+    return f;
+}
+
+void clipPart(Shaped s, inout Clip c)
+{
+    if (!s.is_part) return;
+    for (uint left = s.part.cut; left != 0 && !misses(c); left &= left - 1) clipBy(c, cutFaceOf(s, firstbitlow(left)));
+}
 
 // Deeper than this under all planes a body is solid, whatever its relief does; and so much deeper under an edge that
 // breaks. `bodyDistance` has the 1.7.
@@ -191,9 +281,32 @@ Shaped shapedAt(Ray ray, uint row, bool at_rest, uint object)
 {
     Shaped s;
     s.own = ownRay(ray, row, at_rest);
-    s.own.block.shaped = true;
     s.shape = shapes[shape_of[row]];
     s.stone = stones[object];
+    s.near = roundingAt(ray.from, ray.travelled);
+    s.is_part = s.shape.whole != NO_PART;
+    s.part = s.shape;
+    s.part_half = 0.5 * s.own.block.size;
+    s.part_place = float3(0.0);
+    if (s.is_part)
+    {
+        // into the space of the whole; a part that is smaller than it was makes its whole smaller
+        float3 now = s.own.block.size / s.part.part_size;
+        s.part_place = s.part.place * now;
+        s.shape = shapes[s.part.whole];
+        s.own.from += s.part_place;
+        s.own.block.to_anchor -= s.part_place;
+        s.own.block.size = s.part.whole_size * now;
+        if (s.part.whole == 0)
+        {
+            // the way of nearestBoxes: bevels and chips are part of the relief
+            s.own.block.cut_box = true;
+            s.edges = { 0.0, 0.0, 0.0 };
+            s.depth = depths[object];
+            return s;
+        }
+    }
+    s.own.block.shaped = true;
     s.edges = edgesOf(s.shape, s.stone, s.own.block.size);
     s.stone.chip_depth = s.edges.chip_depth;
     s.stone.bevel = 0.0;     // bevels are planes here
@@ -209,7 +322,6 @@ Shaped shapedAt(Ray ray, uint row, bool at_rest, uint object)
         s.stone.pit_depth *= less;
     }
     s.depth = solidUnder(s) + breaksUnder(s) > 0.0 ? depths[object] : 0.0;
-    s.near = roundingAt(ray.from, ray.travelled);
     return s;
 }
 
@@ -340,6 +452,7 @@ struct Meeting
     float inset;         // how far the body is set into its faces
     float pixel;
     Clip clip;
+    float3 face;         // of the whole, where the ray comes in
 };
 
 // Is one of the edges that break so near to a place on the skin that the place may be gone?
@@ -375,7 +488,19 @@ Meeting meetShape(Shaped s, Ray ray, bool known)
     m.clip = startClip(s.own.from, s.own.way, s.near);
     m.clip.inside = known;
     m.clip = clipShape(s, false, 0.0, m.clip);
+    // a part sees the pixel its whole would see, so nothing changes when a body is taken apart
     m.pixel = params.pixel * (ray.travelled + max(m.clip.enter, 0.0));
+    m.face = m.clip.enter < 0.0 ? m.clip.out_normal : m.clip.in_normal;
+    clipPart(s, m.clip);
+    if (s.own.block.cut_box)
+    {
+        m.forms = carvedShare(s.depth, m.pixel);
+        m.nicks = 0.0;
+        m.inset = 0.0;
+        m.walks = !known && m.forms > 0.0;
+        m.met = !misses(m.clip);
+        return m;
+    }
     m.forms = carvedShare(reach, m.pixel);
     m.nicks = carvedShare(s.depth, m.pixel);
     m.inset = reach * m.nicks;
@@ -390,6 +515,7 @@ Meeting meetShape(Shaped s, Ray ray, bool known)
         c.inside = known;
         Clip faces = m.clip;
         m.clip = clipShape(s, edges, m.inset, c);
+        clipPart(s, m.clip);
         m.met = !misses(m.clip);
         bool out_there = known || m.clip.enter < 0.0;
         float3 p = s.own.from + s.own.way * (out_there ? m.clip.leave : m.clip.enter);
@@ -406,6 +532,7 @@ float surelyMet(Shaped s, Meeting m)
     // so far under all faces neither relief nor break nor bevel reaches, see `cutOf`
     float deep = solidUnder(s) + max(breaksUnder(s), 2.5 * s.edges.bevel);
     Clip solid = clipShape(s, false, deep, startClip(s.own.from, s.own.way, s.near));
+    clipPart(s, solid);
     if (misses(solid)) return 1e30;
     return m.clip.enter < 0.0 ? m.clip.leave : max(solid.enter, 0.0);
 }
@@ -524,11 +651,20 @@ void nearestShapes(uint kind, Ray ray, bool any, inout Found best, inout Carving
             Meeting m = meetShape(s, ray, false);
             float from = max(m.clip.enter, 0.0), to = min(m.clip.leave, best.t);
             if (!m.met || from >= to) continue;
-            fade(s.stone, m.forms, m.nicks);
-            body_inset = m.inset;
-            gather(s, from, to, 0.001 + m.pixel + m.inset);
+            float share = 1.0;
+            near_count = 0;
+            near_cut = 0;
+            if (s.own.block.cut_box) share = m.forms;
+            else
+            {
+                fade(s.stone, m.forms, m.nicks);
+                body_inset = m.inset;
+                gather(s, from, to, 0.001 + m.pixel + m.inset);
+            }
+            for (uint left = s.is_part ? s.part.cut : 0; left != 0; left &= left - 1) keep(s, cutFaceOf(s, firstbitlow(left)), 1e9, 0.0, true);
             float3 normal = m.clip.enter < 0.0 ? m.clip.out_normal : m.clip.in_normal;
-            Carved d = carve(s.own.block, s.stone, 1.0, m.pixel, s.own.from, s.own.way, from, to, normal, any);
+            if (s.is_part) normal = m.face;
+            Carved d = carve(s.own.block, s.stone, share, m.pixel, s.own.from, s.own.way, from, to, normal, any);
             carving.any = true;
             carving.ran_out = carving.ran_out || d.ran_out;
             if (!d.hit) continue;
@@ -555,13 +691,13 @@ uint anyPiece(RaytracingAccelerationStructure pieces, bool at_rest, Ray ray)
     uint answer = 0, seen_row = NO_PIECE;
     while (q.Proceed())
     {
-        uint row = q.CandidateInstanceID();
+        uint row = rowMet(q.CandidateInstanceID(), q.CandidatePrimitiveIndex());
         if (row == seen_row) continue;
         seen_row = row;
-        uint object = q.CandidateInstanceContributionToHitGroupIndex();
+        uint object = objectMet(row, q.CandidateInstanceContributionToHitGroupIndex());
 #if SHAPES
         // shapes are searched by nearestShapes, which ends as soon as one is surely met
-        if (shape_of[row] != 0 && params.only_unlit == 0) continue;
+        if (shape_of[q.CandidateInstanceID()] != 0 && params.only_unlit == 0) continue;
 #endif
         float depth = depths[object];
         bool plain = carvedShare(depth, params.pixel * (ray.travelled + q.CandidateTriangleRayT())) <= 0.0;
@@ -609,7 +745,8 @@ Found nearestPieces(Ray ray, bool any, inout Carving carving)
         bool done = q.CommittedStatus() != COMMITTED_TRIANGLE_HIT;
         if (!done)
         {
-            uint row = q.CommittedInstanceID(), object = q.CommittedInstanceContributionToHitGroupIndex();
+            uint row = rowMet(q.CommittedInstanceID(), q.CommittedPrimitiveIndex());
+            uint object = objectMet(row, q.CommittedInstanceContributionToHitGroupIndex());
             float depth = depths[object], way_there = ray.travelled + q.CommittedRayT();
             bool plain = carvedShare(depth, params.pixel * way_there) <= 0.0;
             if (plain && any)
@@ -619,7 +756,7 @@ Found nearestPieces(Ray ray, bool any, inout Carving carving)
             }
             OwnRay own = ownRay(ray, row, at_rest);
             // the unit box has two triangles for each side: -x +x -y +y -z +z
-            uint side = q.CommittedPrimitiveIndex() / 2, axis = side / 2;
+            uint side = sideMet(q.CommittedPrimitiveIndex()), axis = side / 2;
             float3 face = float3(0.0), half_size = 0.5 * own.block.size;
             face[axis] = (side & 1) != 0 ? 1.0 : -1.0;
             if (plain)

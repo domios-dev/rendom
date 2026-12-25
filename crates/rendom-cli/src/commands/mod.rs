@@ -17,6 +17,7 @@ pub(crate) mod knobs;
 mod probe;
 mod render;
 mod scene;
+mod screen;
 mod sheet;
 mod size;
 mod speed;
@@ -42,6 +43,7 @@ pub const GROUPS: &[&[Command]] = &[
     doctor::COMMANDS,
     table::COMMANDS,
     scene::COMMANDS,
+    screen::COMMANDS,
     probe::COMMANDS,
     clock::COMMANDS,
     size::COMMANDS,

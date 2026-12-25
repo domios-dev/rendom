@@ -685,3 +685,32 @@ fn every_style_of_the_engine_draws() {
         );
     }
 }
+
+/// Two objects that copy one model, and many copies: the bodies lie on the card once.
+#[test]
+fn a_model_is_stored_once_for_all_who_copy_it() {
+    let blades = serde_json::json!({"id": {"u32": [1, 2, 3]}, "rest_place": {"vec3": [[0, 0, 0.3], [0.1, 0, 0.2], [0, 0.1, 0.2]]},
+        "full_size": {"vec3": [[0.1, 0.1, 0.6], [0.1, 0.1, 0.4], [0.1, 0.1, 0.4]]}});
+    let gpu = gpu();
+    let rows = |copies: u32, objects: usize| {
+        let place: Vec<_> = (0..copies).map(|n| [n, 0, 0]).collect();
+        let table = serde_json::json!({"id": {"u32": (1..=copies).collect::<Vec<_>>()}, "rest_place": {"vec3": place}});
+        let field = |n: usize| {
+            serde_json::json!({"name": format!("field_{n}"), "class": "wall", "size": [9, 9, 1], "at": [0, 9 * n, 0], "look": "green",
+                "build": {"kind": "copies", "of": ["tuft"], "table": table}})
+        };
+        let scene = serde_json::json!({"schema": "rendom.scene/1", "name": "t", "frame": [9, 16], "seed": 3,
+            "models": {"tuft": [{"name": "blades", "class": "wall", "size": [1, 1, 1], "at": [0, 0, 0], "look": "green",
+                "build": {"kind": "pieces", "table": blades}}]},
+            "objects": (0..objects).map(field).collect::<Vec<_>>(),
+            "looks": {"green": {"kind": "material.plain"}},
+            "shots": [{"name": "s", "from": 0, "to": 1, "camera": [{"at": 0, "pos": [0, -9, 1], "target": [0, 0, 1], "vfov": 38}]}]});
+        let scene = Scene::read("scene.json", &scene.to_string()).unwrap();
+        let shaders = Shaders::new(&gpu, std::path::Path::new("."));
+        let world = World::new(&shaders, &scene).unwrap();
+        world.rest.size() / size_of::<rendom_core::PieceRest>() as u64
+    };
+    assert_eq!(rows(1, 1), 1 + 3);
+    assert_eq!(rows(1, 2), 2 + 3);
+    assert_eq!(rows(500, 2), 1000 + 3);
+}

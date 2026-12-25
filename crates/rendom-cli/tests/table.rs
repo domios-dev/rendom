@@ -62,6 +62,7 @@ fn make_25_piece_table() -> TableFile {
             digest: Digest::of(b"make_test.py:25"),
         },
         columns: table,
+        shapes: Vec::new(),
     }
 }
 
@@ -507,4 +508,108 @@ fn table_make_and_builtin_work_with_preset_looks() {
     // 3. The written scene still preserves `"preset": "wet_slate"` verbatim.
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(&scene_path).unwrap()).unwrap();
     assert_eq!(saved["looks"]["slate"]["preset"], "wet_slate");
+}
+
+/// A film with a wall, for the makers that work on what stands there. Answers the exit code and the envelope.
+fn with_a_wall(folder: &TempDir) -> impl Fn(&[&str]) -> (i32, Value) {
+    let scene = folder.path().join("scene.json").to_str().unwrap().to_owned();
+    let run = move |words: &[&str]| {
+        let out = run_rendom(&[words, &["--scene", &scene, "--by", "anna"]].concat());
+        (out.code, parse_env(&out))
+    };
+    let (code, new) = run(&["scene", "new", "--name", "broken"]);
+    assert_eq!(code, 0, "{new}");
+    let size = ["class=wall", "size=[4,0.5,3]", "on=ground", "with.stone=0.8", "with.course=0.5"];
+    let (code, made) = run(&[&["table", "make", "keep", "--builtin", "wall"], &size[..]].concat());
+    assert_eq!(code, 0, "{made}");
+    run
+}
+
+fn object_of(folder: &TempDir, name: &str) -> Value {
+    let text = std::fs::read_to_string(folder.path().join("scene.json")).unwrap();
+    let scene: Value = serde_json::from_str(&text).unwrap();
+    scene["objects"].as_array().unwrap().iter().find(|one| one["name"] == name).unwrap().clone()
+}
+
+fn with_table(folder: &TempDir, name: &str) -> (Value, Table) {
+    let object = object_of(folder, name);
+    let file = object["build"]["table"]["file"].as_str().unwrap();
+    let table = TableFile::read_file(&folder.path().join(file)).unwrap().columns;
+    (object, table)
+}
+
+/// `scene motion add NAME break` cuts the stones near the blow, keeps the others, and adds the two motions.
+#[test]
+fn a_blow_breaks_a_wall_by_one_command() {
+    let folder = TempDir::new().unwrap();
+    let run = with_a_wall(&folder);
+    let before = object_of(&folder, "keep");
+    let words = ["scene", "motion", "add", "keep", "break", "at=0.5", "from=[0,-1,0]", "reach=0.7", "grain=0.12"];
+    let (code, dry) = run(&[&words[..], &["--dry-run"]].concat());
+    assert_eq!((code, &dry["data"]["dry_run"]), (0, &json!(true)), "{dry}");
+    assert_eq!(object_of(&folder, "keep"), before, "a dry run changes nothing");
+    let (code, done) = run(&words);
+    assert_eq!(code, 0, "{done}");
+    let (object, after) = with_table(&folder, "keep");
+    let nodes: Vec<&str> = object["build"]["operators"].as_array().unwrap().iter().filter_map(|node| node["operator"].as_str()).collect();
+    assert_eq!(nodes, ["shatter", "fall"]);
+    let parts = after.u32s("part").unwrap().iter().filter(|part| **part != 0).count();
+    assert_eq!(done["data"]["parts"], parts);
+    let broken = done["data"]["broken"].as_u64().unwrap() as usize;
+    // the shapes of the parts lie in the table file; the scene stays short
+    assert!(object["build"].get("shapes").is_none(), "{object}");
+    let file = object["build"]["table"]["file"].as_str().unwrap().to_owned();
+    let shapes = TableFile::read_file(folder.path().join(&file)).unwrap().shapes;
+    assert_eq!(shapes.len(), parts);
+    let scene_file = folder.path().join("scene.json");
+    let shown = run_rendom(&["table", "show", "--scene", scene_file.to_str().unwrap(), "--object", "keep", "--json"]);
+    let told = &parse_env(&shown)["data"]["shapes"];
+    assert_eq!((&told["count"], &told["in"]), (&json!(parts), &json!("table file")), "{told}");
+    // every stone stays there whole until it is struck
+    let stones = done["data"]["stones"].as_u64().unwrap() as usize;
+    assert!(broken > 0 && broken < stones, "{broken} of {stones}");
+    assert_eq!(after.rows(), stones + parts);
+
+    let (code, again) = run(&["table", "break", "keep"]);
+    assert_eq!((code, &again["error"]["code"]), (6, &json!("fracture.already")), "{again}");
+    let (code, wrong) = run(&["scene", "motion", "add", "keep", "break", "at=1", "grian=0.2"]);
+    assert_ne!(code, 0);
+    assert!(wrong["error"]["next"].as_str().unwrap().contains("grain"), "{wrong}");
+    // one step back gives the wall as it was
+    assert_eq!(run(&["scene", "undo"]).0, 0);
+    assert_eq!(object_of(&folder, "keep"), before);
+    let (code, nobody) = run(&["table", "break", "keep", "--ids", "99999"]);
+    assert_eq!((code, &nobody["error"]["code"]), (6, &json!("fracture.no_hit")), "{nobody}");
+
+    // broken once more: a changed row takes the shapes along into the next file
+    assert_eq!(run(&words).0, 0);
+    let file = |object: &Value| object["build"]["table"]["file"].as_str().unwrap().to_owned();
+    let before = file(&object_of(&folder, "keep"));
+    let (code, set) = run(&["table", "set", "--object", "keep", "--rows", "0", "--set", "tumble=[0,0,1]"]);
+    assert_eq!(code, 0, "{set}");
+    let after = file(&object_of(&folder, "keep"));
+    assert_ne!(after, before);
+    assert_eq!(TableFile::read_file(folder.path().join(&after)).unwrap().shapes, shapes);
+}
+
+#[test]
+fn pebbles_lie_on_a_wall_by_one_command() {
+    let folder = TempDir::new().unwrap();
+    let run = with_a_wall(&folder);
+    let words = ["table", "make", "snow", "--builtin", "scatter", "with.on=keep", "with.dense=60", "with.grain=0.05", "with.up=0.7"];
+    let (code, made) = run(&words);
+    assert_eq!(code, 0, "{made}");
+    let (object, table) = with_table(&folder, "snow");
+    // on the top of a wall of 3 m, about 60 on each of its 2 square metres; ledges between the stones may hold some more
+    let up = object["at"][2].as_f64().unwrap() as f32;
+    let high = table.vec3s("rest_place").unwrap().iter().filter(|place| (up + place[2] - 3.0).abs() < 0.12).count();
+    assert!((60..=130).contains(&high), "{high} of {}", table.rows());
+    assert_eq!(object["into"], json!(["keep"]));
+    let more = ["table", "make", "leaves", "--builtin", "scatter", "with.on=keep", "with.up=0.7", "into=[\"snow\"]"];
+    let (code, made) = run(&more);
+    assert_eq!(code, 0, "{made}");
+    assert_eq!(object_of(&folder, "leaves")["into"], json!(["snow", "keep"]));
+    let (code, wrong) = run(&["table", "make", "ash", "--builtin", "scatter", "with.on=kep"]);
+    assert_ne!(code, 0);
+    assert!(wrong["error"].to_string().contains("keep"), "{wrong}");
 }

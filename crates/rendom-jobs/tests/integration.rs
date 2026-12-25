@@ -41,6 +41,7 @@ impl TempJobDir {
 impl Drop for TempJobDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(self.0.with_extension("ready"));
     }
 }
 
@@ -155,6 +156,15 @@ fn child_worker_entrypoint() {
             drop(held);
         }
         "parallel_1000" => {
+            // all begin together: on a busy machine the first could be through before the others have started
+            let ready = dir.with_extension("ready");
+            fs::create_dir_all(&ready).unwrap();
+            fs::write(ready.join(std::process::id().to_string()), b"").unwrap();
+            let start = std::time::Instant::now();
+            while fs::read_dir(&ready).unwrap().count() < 3 {
+                assert!(start.elapsed() < Duration::from_secs(60), "the others never came");
+                std::thread::sleep(Duration::from_millis(1));
+            }
             let report = queue
                 .run(|_ctx| {
                     precise_delay(Duration::from_micros(400));

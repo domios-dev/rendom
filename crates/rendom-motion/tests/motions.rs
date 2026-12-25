@@ -268,6 +268,10 @@ fn landed_rows_are_right_for_every_motion_also_with_a_later_fall() {
     let late = table.clone().with("birth", Column::I32(births.collect()));
     let some = |name: &str, graph: &Graph| -> usize {
         let mut some = 0;
+        // These touch only the pieces that meet something, and which ones that will be nobody knows beforehand. So they may
+        // count too few, never too many: the light memory would keep what moves.
+        let meets = graph.nodes.iter().any(|node| matches!(node.operator.as_str(), "follow" | "attract"));
+        let right = |counted: usize, resting: usize| if meets { counted <= resting } else { counted == resting };
         for table in [&table, &late] {
             let motion = Motion::new(table, graph, &strikes()).unwrap();
             for tick in ticks(150) {
@@ -276,11 +280,12 @@ fn landed_rows_are_right_for_every_motion_also_with_a_later_fall() {
                     now.iter().take_while(|now| now.at_rest == 1).count()
                 };
                 let landed = motion.landed(tick, tick);
-                assert_eq!(landed, resting(tick.0), "{name} {tick:?}");
+                assert!(right(landed, resting(tick.0)), "{name} {tick:?}: {landed} {}", resting(tick.0));
                 // Over a shutter: exactly those that rest at both ends and never move between.
                 let close = tick.0 + 1_000;
                 let both = resting(tick.0).min(resting(close));
-                assert_eq!(motion.landed(tick, Tick(close)), both, "{name} {tick:?}");
+                let counted = motion.landed(tick, Tick(close));
+                assert!(right(counted, both), "{name} {tick:?}: {counted} {both}");
                 some += usize::from(landed > 0 && landed < 400);
                 // To the end of the film: a later fall counts now already.
                 let ever = landed_rows(table, graph, &strikes(), tick).unwrap();
@@ -604,9 +609,9 @@ fn every_parameter_of_the_engine_has_a_knob_and_a_missing_one_takes_its_default(
             set.join(", ")
         };
         let (short, long) = (node(set(false)), node(set(true)));
-        if operator.name.as_str() == "drift" {
+        if ["drift", "puff"].contains(&operator.name.as_str()) {
             // made for points only
-            let points = air(50, [1.0, 2.0, 3.0]);
+            let points = struck(air(50, [1.0, 2.0, 3.0]));
             assert_eq!(short.check(&operators, &points), []);
             let at = |graph| points_at(&points, object(), graph, &strikes(), Tick(HIT)).unwrap();
             assert_eq!(at(&short), at(&long));
@@ -708,7 +713,7 @@ fn operators_and_graphs_survive_text_and_back() {
         names,
         [
             "arrival", "hang", "strike", "stop", "fall", "swap", "grow", "noise",
-            "simulate", "drift"
+            "follow", "attract", "shatter", "simulate", "drift", "puff"
         ]
     );
     assert_eq!(serde_json::to_string(&Kind::Turn).unwrap(), "\"turn\"");
@@ -752,4 +757,44 @@ fn wind_keeps_points_in_their_air_and_nobody_sees_them_turn_up() {
         }
     }
     assert!(jumps > 100, "{jumps}");
+}
+
+/// The same points, each raised by a strike: one every 1/50 s, thrown to all sides.
+fn struck(points: Table) -> Table {
+    let rows = points.rows() as i32;
+    let mut dice = Dice(8);
+    points
+        .with("born", Column::I32((0..rows).map(|row| 960 * row).collect()))
+        .with("throw", Column::Vec3((0..rows).map(|_| dice.vec3(-3.0, 3.0)).collect()))
+        .with("lasts", Column::F32((0..rows).map(|_| 0.5 + dice.unit()).collect()))
+}
+
+#[test]
+fn dust_rises_with_its_strike_and_is_gone_after_its_life() {
+    let points = struck(air(200, [0.0; 3]));
+    let puffs = graph(r#"[{"name": "puff", "operator": "puff", "set": {"at": "tower.hit", "life": 2, "sink": 0}}]"#);
+    let rest = points.points(object()).unwrap();
+    let at = |tick: i64| points_at(&points, object(), &puffs, &strikes(), Tick(HIT + tick)).unwrap();
+    let born = points.i32s("born").unwrap();
+    let lasts = points.f32s("lasts").unwrap();
+    for tick in [-1, 0, 960, 48_000, 150_000, 400_000] {
+        for (row, now) in at(tick).iter().enumerate() {
+            let age = tick - i64::from(born[row]);
+            let there = age > 0 && age < (96_000.0 * lasts[row]) as i64;
+            assert_eq!(now.radius > 0.0, there, "row {row}, {age} ticks old");
+            // before and after it does not depend on the time, to the bit
+            assert!(there || now.place == rest[row].rest_place);
+        }
+    }
+    // it is never thrown farther than its throw, its curl and the wind
+    let far = |now: &rendom_core::PointNow, row: usize| {
+        let way = sub(now.place, rest[row].rest_place);
+        way.iter().map(|x| x * x).sum::<f32>().sqrt()
+    };
+    assert!(at(96_000).iter().enumerate().all(|(row, now)| far(now, row) < 3.0 * 3.0_f32.sqrt() + 0.5 * 2.6 + 0.8));
+    let motion = rendom_motion::Motion::new(&points, &puffs, &strikes()).unwrap();
+    assert_eq!(motion.hidden(), Some(HIT));
+    // who writes a radius after it may bring the points back, so nobody can tell
+    let grown = graph(r#"[{"name": "puff", "operator": "puff", "set": {"at": "tower.hit"}}, {"name": "wind", "operator": "drift", "inputs": ["puff"], "set": {}}]"#);
+    assert_eq!(rendom_motion::Motion::new(&points, &grown, &strikes()).unwrap().hidden(), None);
 }

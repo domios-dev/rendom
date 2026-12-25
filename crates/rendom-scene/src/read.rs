@@ -2,7 +2,7 @@
 
 use crate::check::{check_located, path_fault};
 use crate::scene::{Build, Scene, TABLE_SCHEMA, TableFile};
-use rendom_core::{Digest, Error, Failure, Table};
+use rendom_core::{Digest, Error, Failure, Shape, Table};
 use serde_json::error::Category;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -16,7 +16,8 @@ const GROUP_RELATION_KEYS: &[&str] = &["centre_x", "center_x"];
 const CAMERA_WISH_KEYS: &[&str] = &["want", "eye_z", "round"];
 
 const ROOT_KEYS: &[&str] = &[
-    "schema", "name", "frame", "seed", "speed", "film", "objects", "groups", "looks", "tracks", "shots",
+    "schema", "name", "frame", "seed", "speed", "film", "objects", "models", "groups", "looks",
+    "tracks", "shots",
 ];
 const OBJECT_KEYS: &[&str] = &[
     "name",
@@ -36,7 +37,7 @@ const CAMERA_KEY_KEYS: &[&str] = &[
     "at", "ease", "pos", "target", "vfov", "focus", "aperture", "shift",
 ];
 const TRACK_KEY_KEYS: &[&str] = &["at", "value", "ease"];
-const LOOK_KEYS: &[&str] = &["kind", "surface", "lights", "behind", "values"];
+const LOOK_KEYS: &[&str] = &["kind", "surface", "lights", "behind", "picture", "values"];
 const FILM_KEYS: &[&str] = &[
     "distance",
     "light",
@@ -121,6 +122,20 @@ pub(crate) fn read_table_bytes(file: &str, bytes: &[u8]) -> Result<TableFile, Er
     read_table_file(file, text)
 }
 
+/// The shapes of an object stand in its table file or in the scene, never in both: nobody could tell which ones count.
+pub fn shapes_twice(object: &str, rel: &str, file: &[Shape], scene: usize) -> Option<Error> {
+    (scene > 0 && !file.is_empty()).then(|| {
+        refused(
+            "table.shapes_twice",
+            format!(
+                "object \"{object}\" has {scene} shapes in the scene and {} in its table \"{rel}\"",
+                file.len()
+            ),
+            "take \"shapes\" out of the build, or name a table without shapes",
+        )
+    })
+}
+
 /// Reads the table file `rel` that `object` of the scene `file` refers to, and refuses it if it is
 /// not there or is not the one with this digest. Everything that loads tables goes through here.
 pub fn read_table_ref(
@@ -169,13 +184,12 @@ pub(crate) fn load_scene(
     let lines = scan_json_lines(text);
 
     let mut pre_errors = check_raw_value(file, &value, &lines);
-    let mut table_sources: BTreeMap<usize, String> = BTreeMap::new();
-    let mut external_tables: BTreeMap<usize, Table> = BTreeMap::new();
+    let mut table_sources: BTreeMap<String, String> = BTreeMap::new();
+    let mut external_tables: BTreeMap<String, (Table, Vec<Shape>)> = BTreeMap::new();
     let mut resolved_any = false;
 
-    if let Some(objects) = value.get_mut("objects").and_then(|v| v.as_array_mut()) {
-        for (i, obj_val) in objects.iter_mut().enumerate() {
-            let obj_path = format!("/objects/{i}");
+    {
+        for (obj_path, obj_val) in written_objects(&mut value) {
             let table_path = format!("{obj_path}/build/table");
             let line = lines
                 .get(&table_path)
@@ -195,7 +209,7 @@ pub(crate) fn load_scene(
             };
             let is_table_build = matches!(
                 build.get("kind").and_then(|v| v.as_str()),
-                Some("pieces" | "points")
+                Some("pieces" | "points" | "copies")
             );
             if !is_table_build {
                 continue;
@@ -303,12 +317,16 @@ pub(crate) fn load_scene(
                     pre_errors.extend(error.more);
                 }
                 Ok(tf) => {
+                    let own = build.get("shapes").and_then(|v| v.as_array());
+                    if let Some(error) = shapes_twice(&label, &rel, &tf.shapes, own.map_or(0, Vec::len)) {
+                        pre_errors.push(error.at(file, line));
+                    }
                     build.insert(
                         "table".to_owned(),
                         serde_json::Value::Object(serde_json::Map::new()),
                     );
-                    external_tables.insert(i, tf.columns);
-                    table_sources.insert(i, rel);
+                    external_tables.insert(obj_path.clone(), (tf.columns, tf.shapes));
+                    table_sources.insert(obj_path, rel);
                     resolved_any = true;
                 }
             }
@@ -350,18 +368,57 @@ pub(crate) fn load_scene(
             .at(file, error.line() as u32)
         })?
     };
-    for (i, table) in external_tables {
-        if let Some(obj) = scene.objects.get_mut(i) {
-            match &mut obj.build {
-                Build::Pieces { table: slot, .. } | Build::Points { table: slot, .. } => {
-                    *slot = table;
+    let Scene {
+        objects, models, ..
+    } = &mut scene;
+    let named = models.iter_mut().flat_map(|(name, objects)| {
+        let objects = objects.iter_mut().enumerate();
+        objects.map(move |(i, object)| (format!("/models/{name}/{i}"), object))
+    });
+    let objects = objects.iter_mut().enumerate();
+    let all = objects.map(|(i, object)| (format!("/objects/{i}"), object));
+    for (path, object) in all.chain(named) {
+        let Some((table, own)) = external_tables.remove(&path) else {
+            continue;
+        };
+        match &mut object.build {
+            Build::Pieces { table: slot, shapes, .. } => {
+                *slot = table;
+                if !own.is_empty() {
+                    *shapes = own;
                 }
-                _ => {}
             }
+            Build::Points { table: slot, .. } | Build::Copies { table: slot, .. } => *slot = table,
+            _ => {}
         }
     }
+    scene.settle();
     let errors = check_located(&scene, Some((file, &lines)), &table_sources, folder);
     Error::all(errors).map_or(Ok(scene), Err)
+}
+
+/// Every object of the text with its path, those of the models too.
+fn written_objects(value: &mut serde_json::Value) -> Vec<(String, &mut serde_json::Value)> {
+    let mut all = Vec::new();
+    let Some(root) = value.as_object_mut() else {
+        return all;
+    };
+    for (key, value) in root {
+        match key.as_str() {
+            "objects" => {
+                let list = value.as_array_mut().into_iter().flatten().enumerate();
+                all.extend(list.map(|(i, object)| (format!("/objects/{i}"), object)));
+            }
+            "models" => {
+                for (name, list) in value.as_object_mut().into_iter().flatten() {
+                    let list = list.as_array_mut().into_iter().flatten().enumerate();
+                    all.extend(list.map(|(i, object)| (format!("/models/{name}/{i}"), object)));
+                }
+            }
+            _ => {}
+        }
+    }
+    all
 }
 
 /// Checks raw JSON for unsolved layout/camera-wish keys and unknown keys, reporting all of them
@@ -438,9 +495,15 @@ fn check_raw_value(
         }
     }
 
-    if let Some(objects) = root.get("objects").and_then(|v| v.as_array()) {
-        for (i, obj_val) in objects.iter().enumerate() {
-            let obj_path = format!("/objects/{i}");
+    let models = root.get("models").and_then(|v| v.as_object());
+    let models = models.into_iter().flatten();
+    let models = models.map(|(name, list)| (format!("/models/{name}"), list));
+    let objects = root
+        .get("objects")
+        .map(|list| ("/objects".to_owned(), list));
+    for (list, objects) in objects.into_iter().chain(models) {
+        for (i, obj_val) in objects.as_array().into_iter().flatten().enumerate() {
+            let obj_path = format!("{list}/{i}");
             let Some(obj) = obj_val.as_object() else {
                 continue;
             };
