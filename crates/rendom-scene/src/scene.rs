@@ -541,6 +541,14 @@ impl Scene {
         load_scene(&file_label, &text, Some(&mut read), Some(folder))
     }
 
+    /// The objects in the order of their names. Whatever is drawn is joined in this order, so the order in the text of a
+    /// scene has no say in a picture: it would decide which of two stones that touch is met.
+    pub fn by_name(&self) -> Vec<&Object> {
+        let mut objects: Vec<_> = self.objects.iter().collect();
+        objects.sort_by(|a, b| a.name.cmp(&b.name));
+        objects
+    }
+
     /// An object by name.
     pub fn object(&self, name: &str) -> Option<&Object> {
         self.objects

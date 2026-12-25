@@ -35,7 +35,7 @@ pub use bake::first_cells;
 pub use kinds::{KINDS, LookKind, check, knobs, table};
 pub use look::{
     BAKE_SAMPLES, Baked, BakedCells, Compile, DETAIL_ROWS, Film, Finished, Look, MEMORY_BYTES,
-    Memory, Moment, Names, Rays, Seen, Sums, Values, bake_size,
+    Memory, Moment, Names, Rays, Seen, Sums, Values, bake_size, dawn_track, wants_bake,
 };
 
 /// The folder with this crate's shaders.

@@ -140,6 +140,17 @@ impl<'a> Step<'a> {
     }
 }
 
+/// What a step does to a piece while a shutter is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Does {
+    /// What it gives does not depend on the time yet.
+    Waits = 1,
+    /// What it gives may depend on the tick and on every moment among its parameters.
+    Moves = 2,
+    /// What it gives does not depend on the time any more.
+    Lies = 3,
+}
+
 /// When an operator does something to a piece. Without a word it always does.
 pub(crate) struct Window<'a> {
     /// The first tick at which it may change what it takes.
@@ -148,6 +159,11 @@ pub(crate) struct Window<'a> {
     pub until: Ticks<'a>,
     /// From here on the piece is at rest, whatever came in.
     pub rest: Ticks<'a>,
+    /// Up to here, this tick included, what it gives depends neither on the tick nor on a moment among its parameters:
+    /// the piece waits. It must hold on the card to the bit. Without a word there is no such time, which is always safe.
+    pub waits: Ticks<'a>,
+    /// The same from here on, for a piece that comes in at rest: it lies where it has fallen.
+    pub done: Ticks<'a>,
 }
 
 impl Default for Window<'_> {
@@ -156,6 +172,8 @@ impl Default for Window<'_> {
             from: Ticks::at(i64::MIN),
             until: Ticks::at(i64::MAX),
             rest: Ticks::at(i64::MAX),
+            waits: Ticks::at(i64::MIN),
+            done: Ticks::at(i64::MAX),
         }
     }
 }
@@ -178,6 +196,14 @@ impl<'a> Ticks<'a> {
     /// A column and a tick added to it.
     pub fn column(column: &'a [i32], plus: i64, sorted: bool) -> Self {
         Self::Column(column, plus, sorted)
+    }
+
+    fn of(&self, row: usize) -> i64 {
+        match self {
+            Self::One(tick) => *tick,
+            Self::Column(column, plus, _) => i64::from(column[row]) + plus,
+            Self::Own(column) => column[row],
+        }
     }
 
     /// The end of the rows from `first` on that all are good. `good` splits time in two halves.
@@ -231,6 +257,59 @@ impl<'a> Motion<'a> {
             Ticks::column(births, 0, false).run(0, self.rows, |birth| birth <= open.0)
         });
         self.resting_rows(&self.steps, 0, open.0, close.0).min(born)
+    }
+
+    /// What each step does to a row at every tick from `open` to `last`, both included, in the order of the steps after
+    /// the last one that leaves it at rest; steps that change nothing are left out. Empty: it is exactly at rest, or not
+    /// there yet. It follows from whole numbers alone, so it says the same as the card.
+    pub(crate) fn doing(
+        &self,
+        row: usize,
+        open: i64,
+        last: i64,
+        mut tell: impl FnMut(usize, Does),
+    ) {
+        if self
+            .births
+            .is_some_and(|births| i64::from(births[row]) > last)
+        {
+            return;
+        }
+        let ends = |(_, step): &(Name, Option<Step>)| {
+            step.as_ref()
+                .is_some_and(|step| step.window.rest.of(row) <= open)
+        };
+        let from = self.steps.iter().rposition(ends).map_or(0, |at| at + 1);
+        let mut rests = true;
+        for (at, (_, step)) in self.steps.iter().enumerate().skip(from) {
+            let does = match step {
+                None => Does::Moves,
+                Some(Step { window, .. }) => {
+                    if window.from.of(row) > last || window.until.of(row) <= open {
+                        continue;
+                    }
+                    if window.waits.of(row) >= last {
+                        Does::Waits
+                    } else if rests && window.done.of(row) <= open {
+                        Does::Lies
+                    } else {
+                        Does::Moves
+                    }
+                }
+            };
+            rests = false;
+            tell(at, does);
+        }
+    }
+
+    /// Number of steps.
+    pub(crate) fn steps(&self) -> usize {
+        self.steps.len()
+    }
+
+    /// Number of rows.
+    pub(crate) fn rows(&self) -> usize {
+        self.rows
     }
 
     /// Pieces that are exactly the same at all of these ticks, or `None` when one of them is not, or when only the

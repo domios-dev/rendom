@@ -420,10 +420,10 @@ pub const STYLES: [Style; 4] = [
 ];
 
 /// Values that are held for two frames each, as a hand would move a plate.
-const ON_TWOS: [&str; 4] = ["slide_x", "slide_y", "blue_x", "blue_y"];
+pub const ON_TWOS: [&str; 4] = ["slide_x", "slide_y", "blue_x", "blue_y"];
 
 /// The start of the name of a track that moves a value of the last pass.
-const TRACK: &str = "picture.";
+pub const TRACK: &str = "picture.";
 
 /// The values of the last pass at one moment, all of them, in the form of a look.
 fn settings(scene: &Scene, tracks: &BTreeMap<Name, f32>) -> Result<Option<Look>, Error> {

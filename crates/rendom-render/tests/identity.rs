@@ -1,0 +1,582 @@
+//! The identity of a frame: never wrongly current, and no more frames outdated than have to be.
+
+mod common {
+    pub mod film;
+}
+
+use common::film::{Film, film, with_shaders};
+use rendom_core::random;
+use rendom_core::{Column, Digest, FilmTime, Table, Tick, time::sample_tick};
+use rendom_gpu::{Device, DeviceOptions};
+use rendom_render::{ENGINE, FrameInputs, Quality, Renderer};
+use rendom_scene::{Build, Scene, state_at};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+const TRACING: &str = "instances, rebuild, query";
+
+fn quality(samples: u32) -> Quality {
+    Quality {
+        size: [36, 64],
+        samples,
+        ..Quality::named("draft").unwrap()
+    }
+}
+
+fn inputs<'a>(
+    scene: &'a Scene,
+    time: &'a FilmTime,
+    shaders: &'a [(String, Digest)],
+    quality: &'a Quality,
+) -> FrameInputs<'a> {
+    FrameInputs {
+        frame: 0,
+        scene,
+        time,
+        shaders,
+        quality,
+        caches: &[],
+        engine: ENGINE,
+        tracing: TRACING,
+    }
+}
+
+/// Identities without the card, as `--dry-run` calculates them.
+fn plain(scene: &Value, time: &Value) -> Vec<Digest> {
+    let scene = Scene::read("scene.json", &scene.to_string()).unwrap();
+    let time = FilmTime::read("time.json", &time.to_string()).unwrap();
+    let frames = time.rate.tick_to_frame(time.end) as u32;
+    let quality = quality(4);
+    inputs(&scene, &time, &[], &quality)
+        .identities(0..frames)
+        .unwrap()
+}
+
+fn outdated(before: &[Digest], after: &[Digest]) -> Vec<u32> {
+    assert_eq!(before.len(), after.len());
+    let pairs = before.iter().zip(after).enumerate();
+    pairs
+        .filter(|(_, (a, b))| a != b)
+        .map(|(i, _)| i as u32)
+        .collect()
+}
+
+mod identity {
+    use super::*;
+
+    struct Dice(u32);
+
+    impl Dice {
+        fn next(&mut self) -> u32 {
+            self.0 += 1;
+            random::of_element(0x1eab, self.0)
+        }
+        fn below(&mut self, count: usize) -> usize {
+            self.next() as usize % count.max(1)
+        }
+        fn unit(&mut self) -> f64 {
+            f64::from(random::unit(self.next()))
+        }
+        fn of<'a, T>(&mut self, list: &'a [T]) -> &'a T {
+            &list[self.below(list.len())]
+        }
+    }
+
+    /// Places of all numbers, words and switches below a value.
+    fn leaves(value: &Value, path: &str, into: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                for (key, value) in map {
+                    leaves(value, &format!("{path}/{key}"), into);
+                }
+            }
+            Value::Array(list) => {
+                for (i, value) in list.iter().enumerate() {
+                    leaves(value, &format!("{path}/{i}"), into);
+                }
+            }
+            Value::Null => {}
+            _ => into.push(path.to_owned()),
+        }
+    }
+
+    fn turn_number(dice: &mut Dice, value: &mut Value) {
+        if let Some(whole) = value.as_i64() {
+            let step = *dice.of(&[1, 1, 7, 400, 8_000]);
+            let sign = if dice.below(2) == 0 { 1 } else { -1 };
+            *value = json!(whole + sign * step);
+            // where only 0 to 1 or a small number is allowed
+            if whole.abs() <= 10 && dice.below(2) == 0 {
+                *value = json!(whole as f64 + (dice.unit() - 0.5));
+            }
+        } else if let Some(x) = value.as_f64() {
+            let by = *dice.of(&[1e-6, 1e-3, 0.05, 0.6]);
+            *value = json!(x + (dice.unit() - 0.5) * by * x.abs().max(0.1));
+        }
+    }
+
+    /// Changes something; says what. It may be nothing a film allows: then the film refuses it.
+    fn change(dice: &mut Dice, film: &mut Film) -> String {
+        let which = dice.below(16);
+        let scene = &mut film.scene;
+        let any = |dice: &mut Dice, scene: &mut Value, wanted: &dyn Fn(&str) -> bool| {
+            let mut all = Vec::new();
+            leaves(scene, "", &mut all);
+            all.retain(|path| wanted(path) && scene.pointer(path).is_some_and(Value::is_number));
+            if all.is_empty() {
+                return "nothing".to_owned();
+            }
+            let path = dice.of(&all).clone();
+            let value = scene.pointer_mut(&path).unwrap();
+            let before = value.clone();
+            turn_number(dice, value);
+            format!("{path}: {before} to {value}")
+        };
+        match which {
+            // a cell of a table; a column first, so that long ones are not asked more often
+            0..=2 => {
+                let mut columns = Vec::new();
+                for (o, object) in scene["objects"].as_array().unwrap().iter().enumerate() {
+                    for part in ["table", "extra"] {
+                        let Some(table) = object["build"][part].as_object() else {
+                            continue;
+                        };
+                        columns.extend(
+                            table
+                                .keys()
+                                .map(|c| format!("/objects/{o}/build/{part}/{c}/")),
+                        );
+                    }
+                }
+                let column = dice.of(&columns).clone();
+                any(dice, scene, &|path| path.starts_with(&column))
+            }
+            3 => any(dice, scene, &|p| {
+                p.starts_with("/objects") && !p.contains("/build")
+            }),
+            4 => any(dice, scene, &|p| p.contains("/operators")),
+            5 => any(dice, scene, &|p| p.starts_with("/looks")),
+            // a value of a look that was not written before
+            6 | 7 => {
+                let names: Vec<String> = scene["looks"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .cloned()
+                    .collect();
+                let name = dice.of(&names).clone();
+                let look = &mut scene["looks"][&name];
+                let knobs = rendom_look::knobs(look["kind"].as_str().unwrap());
+                if knobs.is_empty() {
+                    return "nothing".into();
+                }
+                let knob = dice.of(&knobs);
+                let mut value = serde_json::to_value(&knob.default).unwrap();
+                match value.as_array_mut() {
+                    Some(three) => turn_number(dice, &mut three[0]),
+                    None => turn_number(dice, &mut value),
+                }
+                if knob.unit == "0 or 1" {
+                    value = json!(dice.below(2));
+                }
+                look["values"][knob.name.as_ref()] = value.clone();
+                format!("{name}.{} = {value}", knob.name)
+            }
+            8 => any(dice, scene, &|p| p.starts_with("/tracks")),
+            9 | 10 => any(dice, scene, &|p| p.starts_with("/shots")),
+            11 | 12 => {
+                let mut all = Vec::new();
+                leaves(&film.time["strikes"], "/strikes", &mut all);
+                let path = dice.of(&all).clone();
+                let by = *dice.of(&[-24_000, -1_000, -40, -1, 1, 40, 1_000, 24_000]);
+                let value = film.time.pointer_mut(&path).unwrap();
+                *value = json!(value.as_i64().unwrap() + by);
+                format!("{path} by {by}")
+            }
+            13 if !film.files.is_empty() => {
+                let names: Vec<String> = film.files.keys().cloned().collect();
+                let name = dice.of(&names).clone();
+                let text = film.files.get_mut(&name).unwrap();
+                let (a, b) = text.split_once("0.").unwrap();
+                *text = format!(
+                    "{a}0.{}{}",
+                    1 + dice.below(8),
+                    b.trim_start_matches(|c: char| c.is_ascii_digit())
+                );
+                format!("shader {name}")
+            }
+            13 => {
+                scene["seed"] = json!(dice.next());
+                "seed".into()
+            }
+            14 => {
+                let objects = scene["objects"].as_array_mut().unwrap();
+                let (a, b) = (dice.below(objects.len()), dice.below(objects.len()));
+                match dice.below(5) {
+                    0 => {
+                        objects.swap(a, b);
+                        format!("objects {a} and {b} in another order")
+                    }
+                    1 => {
+                        let casts = objects[a]["casts"].as_bool().unwrap_or(true);
+                        objects[a]["casts"] = json!(!casts);
+                        format!("casts of {}", objects[a]["name"])
+                    }
+                    2 => {
+                        objects[a]["seen"] = json!(*dice.of(&["both", "direct", "mirror"]));
+                        format!("seen of {}", objects[a]["name"])
+                    }
+                    3 => {
+                        objects[a]["look"] = objects[b]["look"].clone();
+                        format!("look of {}", objects[a]["name"])
+                    }
+                    _ => {
+                        let gone = objects.remove(a);
+                        format!("without {}", gone["name"])
+                    }
+                }
+            }
+            _ => match dice.below(4) {
+                0 => {
+                    let there = scene["film"]["picture"].is_string();
+                    scene["film"]["picture"] = if there { Value::Null } else { json!("plates") };
+                    format!("last pass {}", !there)
+                }
+                1 => {
+                    let ease = json!(*dice.of(&["line", "hold", "smooth", "in", "out", "spline"]));
+                    scene["shots"][0]["camera"][0]["ease"] = ease.clone();
+                    format!("way of the camera {ease}")
+                }
+                2 => {
+                    let ease = json!(*dice.of(&["line", "hold", "smooth"]));
+                    scene["tracks"]["pane.glow"][1]["ease"] = ease.clone();
+                    format!("way of a track {ease}")
+                }
+                _ => {
+                    film.time["end"] = json!(144_000 + 8_000 * dice.below(2));
+                    "end of the film".into()
+                }
+            },
+        }
+    }
+
+    type Frames = Vec<(Vec<u8>, Digest)>;
+
+    /// Draws all frames. `None`: the film is refused.
+    fn draw(gpu: &Device, film: &Film, quality: &Quality) -> Option<Frames> {
+        let folder = film.folder();
+        let scene = Scene::read("scene.json", &film.scene.to_string()).ok()?;
+        let time = FilmTime::read("time.json", &film.time.to_string()).ok()?;
+        if !scene.check_time(&time).is_empty() {
+            return None;
+        }
+        let show = rendom_render::Film {
+            scene: &scene,
+            time: &time,
+            folder: folder.path(),
+        };
+        let mut renderer = Renderer::new(gpu, show, quality).ok()?;
+        let shaders = renderer.shaders().to_vec();
+        let identities = inputs(&scene, &time, &shaders, quality)
+            .identities(0..FRAMES)
+            .ok()?;
+        let mut all = Vec::new();
+        for (frame, identity) in (0..FRAMES).zip(identities) {
+            let started = renderer.start(frame).ok()?;
+            let drawn = renderer.finish(started).ok()?;
+            let mut bytes = Vec::new();
+            for name in ["color", "ids", "depth"] {
+                bytes.extend(
+                    drawn
+                        .frame
+                        .layer(name)
+                        .unwrap()
+                        .image()
+                        .pixels()
+                        .to_le_bytes(),
+                );
+            }
+            bytes.extend(drawn.picture.pixels().to_le_bytes());
+            all.push((bytes, identity));
+        }
+        Some(all)
+    }
+
+    const FRAMES: u32 = 18;
+
+    /// Each change goes on from the one before it, so that all kinds of films come up. `CHANGES` asks for more, `SEED`
+    /// for others.
+    #[test]
+    fn no_frame_whose_pixels_change_keeps_its_identity() {
+        let number =
+            |name: &str, or: u32| std::env::var(name).map_or(or, |text| text.parse().unwrap());
+        let (wanted, seed) = (number("CHANGES", 240), number("SEED", 0));
+        let gpu = Device::new(DeviceOptions::default()).unwrap();
+        let mut dice = Dice(seed.wrapping_mul(1_000_003));
+        let (mut wrong, mut kinds) = (Vec::new(), BTreeMap::<&str, [usize; 3]>::new());
+        let (mut done, mut refused) = (0, 0);
+        // from the beginning again now and then, or the film wears out
+        while done < wanted {
+            let shaders = done / 20 % 3 == 2;
+            let mut film = if shaders { with_shaders() } else { film() };
+            if done / 20 % 3 == 1 {
+                film.scene["looks"]["finish"]["values"] = json!({"still": 1, "bake": 1});
+            }
+            let quality = quality(3);
+            let mut before = draw(&gpu, &film, &quality).expect("the film as it is written");
+            for _ in 0..20 {
+                let (what, next, after) = loop {
+                    let mut next = film.clone();
+                    let what = change(&mut dice, &mut next);
+                    if next == film {
+                        continue;
+                    }
+                    match draw(&gpu, &next, &quality) {
+                        Some(after) => break (what, next, after),
+                        None => refused += 1,
+                    }
+                };
+                let pairs = || before.iter().zip(&after);
+                let needless = pairs().filter(|(a, b)| a.0 == b.0 && a.1 != b.1).count();
+                if needless > 0 {
+                    println!("{needless} frames without need: {what}");
+                }
+                let kind = if shaders { "with shaders" } else { "without" };
+                let kind = kinds.entry(kind).or_default();
+                for (frame, (a, b)) in pairs().enumerate() {
+                    match (a.0 == b.0, a.1 == b.1) {
+                        (false, true) => {
+                            wrong.push(format!("change {done}, frame {frame}: {what}"))
+                        }
+                        (false, false) => kind[0] += 1,
+                        (true, true) => kind[1] += 1,
+                        (true, false) => kind[2] += 1,
+                    }
+                }
+                (film, before) = (next, after);
+                done += 1;
+            }
+        }
+        println!("{done} changes, {refused} more were refused");
+        for (kind, [new, kept, needless]) in kinds {
+            println!(
+                "{kind}: {new} frames changed, {kept} kept, {needless} outdated with the same pixels"
+            );
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} wrongly current:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    }
+
+    /// Everything a frame shows, by the plain way: camera, tracks, and each piece that is there.
+    fn shows(film: &Film, frame: u32) -> String {
+        let scene = Scene::read("scene.json", &film.scene.to_string()).unwrap();
+        let time = FilmTime::read("time.json", &film.time.to_string()).unwrap();
+        let open = time.rate.frame_to_tick(frame.into());
+        let first = state_at(&scene, &time.strikes, open).unwrap();
+        let length = time.rate.shutter(frame.into(), first.shutter);
+        let mut all = String::new();
+        for sample in 0..4 {
+            let tick = sample_tick(open, length.min(first.shot_end - open), sample);
+            let state = state_at(&scene, &time.strikes, tick).unwrap();
+            all += &format!("{:?} {:?}", state.camera, state.values);
+            for object in &scene.objects {
+                let now = object.pieces_at(&time.strikes, tick).unwrap();
+                let there = now.iter().flatten().filter(|now| !now.size.contains(&0.0));
+                there.for_each(|now| {
+                    all += &format!("{:?} {:?} {:?}", now.place, now.turn, now.size)
+                });
+            }
+        }
+        all
+    }
+
+    /// The film has 6 frames a second; frame n is open from n / 6 s for a twelfth of a second. Three frames are half a
+    /// second.
+    #[test]
+    fn a_moved_strike_outdates_exactly_the_frames_in_which_something_stands_elsewhere() {
+        const THREE: i64 = 24_000;
+        for (strike, by, named) in [
+            // the first stone of the wall leaves at 0.45 s, the last lands at 0.75 s; now 0.95 and 1.25 s. Between
+            // them it lay and waits now
+            ("wall.hit", THREE, vec![3, 4, 5, 6, 7]),
+            // the tower of the second shot grows from 1.2 to 1.5 s, now from 1.7 to 2.0 s
+            ("tower.up", THREE, vec![7, 8, 9, 10, 11]),
+            // stones break off at 2.0 s, now at 2.5 s, and fall until the end
+            ("crash", THREE, vec![12, 13, 14, 15, 16, 17]),
+            // by one frame only: the third, thrown up with 0.5 m/s from 1.1 m over its floor, falls for 0.53 s and lies
+            // still at 2.54 s, now at 2.70 s; frame 17 opens at 2.83 s and shows the same in both films
+            ("crash", 8_000, vec![12, 13, 14, 15, 16]),
+            // the window flares from 1.2 to 1.4 s, now from 1.7 to 1.9 s; frame 9 is open from 1.5 to 1.58 s
+            ("flare", THREE, vec![7, 8, 10, 11]),
+            // the camera of the last shot goes from 2.1 to 2.3 s, now from 2.6 to 2.8 s; frame 17 opens at 2.83 s
+            ("go", THREE, vec![13, 14, 15, 16]),
+        ] {
+            let before = film();
+            let mut after = before.clone();
+            let tick = after.time["strikes"][strike].as_i64().unwrap();
+            after.time["strikes"][strike] = json!(tick + by);
+            let elsewhere = |frame: &u32| shows(&before, *frame) != shows(&after, *frame);
+            let elsewhere: Vec<u32> = (0..FRAMES).filter(elsewhere).collect();
+            let found = outdated(
+                &plain(&before.scene, &before.time),
+                &plain(&after.scene, &after.time),
+            );
+            println!("{strike} by {by}: {found:?}");
+            assert_eq!(elsewhere, named, "{strike}: what stands elsewhere");
+            assert_eq!(found, named, "{strike}: what is outdated");
+        }
+    }
+
+    #[test]
+    fn a_look_of_one_shot_leaves_the_others_current() {
+        let Film { scene, time, .. } = film();
+        let first = plain(&scene, &time);
+        let with = |change: &dyn Fn(&mut Value)| {
+            let mut scene = scene.clone();
+            change(&mut scene);
+            outdated(&first, &plain(&scene, &time))
+        };
+        // the tower is born with the second shot, at frame 6
+        let late: Vec<u32> = (6..FRAMES).collect();
+        let look = with(&|s| s["looks"]["tower_stone"]["values"]["hew_depth"] = json!(0.01));
+        assert_eq!(look, late);
+        let place = with(&|s| s["objects"][3]["at"][0] = json!(1.31));
+        assert_eq!(place, late);
+        // where a piece comes from is of no use once it lies
+        let start =
+            with(&|s| s["objects"][1]["build"]["table"]["start_place"]["vec3"][0][0] = json!(-4.0));
+        assert_eq!(start, (0..5).collect::<Vec<_>>());
+        // a look that nothing is made of
+        assert!(
+            with(&|s| s["looks"]["nobody"] =
+                json!({"kind": "material.slate", "values": {"snow": 0.2}}))
+            .is_empty()
+        );
+        // what everything stands in the light of
+        let lamp = with(&|s| s["looks"]["key"]["values"]["strength"] = json!(1.01));
+        assert_eq!(lamp.len(), FRAMES as usize);
+    }
+
+    #[test]
+    fn words_and_order_change_nothing_and_the_way_of_calculating_everything() {
+        let Film { scene, time, .. } = film();
+        let first = plain(&scene, &time);
+        let mut other = scene.clone();
+        other["name"] = json!("another");
+        other["groups"] = json!([{"name": "all", "members": ["wall", "tower"], "scale": 0.5}]);
+        for object in other["objects"].as_array_mut().unwrap() {
+            object["class"] = json!("free");
+            object["size_reason"] = json!("a word about it");
+        }
+        other["objects"].as_array_mut().unwrap().reverse();
+        let mut longer = time.clone();
+        longer["strikes"]["nobody.asks"] = json!(5);
+        // written with other spaces and the keys in another order
+        let text = serde_json::to_string_pretty(&other).unwrap();
+        let other: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(plain(&other, &longer), first);
+
+        let read = Scene::read("scene.json", &scene.to_string()).unwrap();
+        let time = FilmTime::read("time.json", &time.to_string()).unwrap();
+        let quality = quality(4);
+        let first = inputs(&read, &time, &[], &quality);
+        let all = first.identities(0..FRAMES).unwrap();
+        let finer = Quality {
+            samples: 5,
+            ..quality.clone()
+        };
+        let shaders = [("film/a.slang".to_owned(), Digest::of(b"a"))];
+        let caches = [Digest::of(b"a bake")];
+        for other in [
+            FrameInputs {
+                engine: "0.1.0 another",
+                ..first
+            },
+            FrameInputs {
+                tracing: "instances, refit, query",
+                ..first
+            },
+            FrameInputs {
+                quality: &finer,
+                ..first
+            },
+            FrameInputs {
+                shaders: &shaders,
+                ..first
+            },
+            FrameInputs {
+                caches: &caches,
+                ..first
+            },
+        ] {
+            let other = other.identities(0..FRAMES).unwrap();
+            assert_eq!(outdated(&all, &other).len(), FRAMES as usize);
+        }
+        // a frame asked for alone has the same, and no two are the same
+        assert_eq!(first.identities(7..8).unwrap(), all[7..8]);
+        assert_eq!(
+            all.iter().collect::<std::collections::BTreeSet<_>>().len(),
+            all.len()
+        );
+    }
+
+    /// 1,500 frames, half of them with stones in the air, as many samples as a final.
+    #[test]
+    fn a_long_film_is_asked_in_seconds() {
+        for (pieces, most) in [(3_000, 10.0), (100_000, 60.0)] {
+            let Film {
+                scene, mut time, ..
+            } = film();
+            let mut scene = Scene::read("scene.json", &scene.to_string()).unwrap();
+            let some =
+                |seed: usize| move |i: usize| ((i * 7919 + seed) % 100_003) as f32 * 0.00137 + 0.01;
+            let vec3 = |seed: usize| {
+                let row = |i| [some(seed)(i), some(seed + 1)(i), some(seed + 2)(i)];
+                Column::Vec3((0..pieces).map(row).collect())
+            };
+            let table = Table::default()
+                .with("id", Column::U32((0..pieces as u32).collect()))
+                .with("rest_place", vec3(1))
+                .with("full_size", vec3(4))
+                .with("start_place", vec3(7))
+                .with("spin", vec3(10))
+                .with("lift", Column::F32((0..pieces).map(some(13)).collect()))
+                .with(
+                    "arrive",
+                    Column::I32(
+                        (0..pieces)
+                            .map(|i| ((i as f32 / pieces as f32 - 1.0) * 1_440_000.0) as i32)
+                            .collect(),
+                    ),
+                );
+            let wall = scene
+                .objects
+                .iter_mut()
+                .find(|o| o.name.as_str() == "wall")
+                .unwrap();
+            let Build::Pieces { table: old, .. } = &mut wall.build else {
+                unreachable!()
+            };
+            *old = table;
+            time["rate"] = json!([24, 1]);
+            time["end"] = json!(3_000_000);
+            time["strikes"]["wall.hit"] = json!(2_400_000);
+            let shot = scene.shots.last_mut().unwrap();
+            shot.to = rendom_core::When::tick(Tick(3_000_000));
+            let time = FilmTime::read("time.json", &time.to_string()).unwrap();
+            let quality = Quality::named("final").unwrap();
+            let start = std::time::Instant::now();
+            let all = inputs(&scene, &time, &[], &quality)
+                .identities(0..1_500)
+                .unwrap();
+            let took = start.elapsed().as_secs_f64();
+            println!("{pieces} pieces, {} frames: {took:.2} s", all.len());
+            // Without optimisation the same takes many times longer and says nothing.
+            assert!(cfg!(debug_assertions) || took < most, "{pieces}: {took} s");
+        }
+    }
+}

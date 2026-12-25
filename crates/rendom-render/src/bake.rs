@@ -8,12 +8,12 @@
 use crate::identity::{ENGINE, FilmIdentity, FrameInputs, json};
 use crate::parts::{Film, Group, World};
 use crate::quality::Quality;
-use rendom_core::{Digest, Error, PieceRest, Tick};
+use rendom_core::{Digest, Error, FilmTime, Name, PieceRest, Tick};
 use rendom_gpu::{Buffer, Device, Memory as Place};
 use rendom_graph::Graph as Passes;
 use rendom_look::{Baked, BakedCells, Look, first_cells};
 use rendom_motion::Motion;
-use rendom_scene::{FrameState, state_at};
+use rendom_scene::{FrameState, Scene, state_at};
 use std::collections::BTreeMap;
 
 /// What has been baked last.
@@ -175,20 +175,35 @@ fn standing_values(
     if states[1..].iter().any(|state| of(state) != first) {
         return Ok(None);
     }
-    for near in [i64::from(frame) - 1, i64::from(frame) + 1] {
-        let tick = film.time.rate.frame_to_tick(near);
-        if near < 0 || tick >= film.time.end {
-            continue;
-        }
-        // before the first shot and behind the last one there is nothing
-        let Ok(state) = state_at(film.scene, &film.time.strikes, tick) else {
-            continue;
-        };
-        if state.shot == states[0].shot && of(&state) != first {
-            return Ok(None);
-        }
-    }
-    Ok(Some(first))
+    let near = changes_near(film.scene, film.time, frame, &states[0], dawn);
+    Ok((!near).then_some(first))
+}
+
+/// Does a track without that of the dawn have another value one frame before or after this one, in the same shot?
+/// `first` is the state at the tick of the frame. The identity of a frame asks this too.
+pub(crate) fn changes_near(
+    scene: &Scene,
+    time: &FilmTime,
+    frame: u32,
+    first: &FrameState,
+    dawn: Option<&Name>,
+) -> bool {
+    [i64::from(frame) - 1, i64::from(frame) + 1]
+        .into_iter()
+        .any(|near| {
+            let tick = time.rate.frame_to_tick(near);
+            if near < 0 || tick >= time.end {
+                return false;
+            }
+            // before the first shot and behind the last one there is nothing
+            let Ok(state) = state_at(scene, &time.strikes, tick) else {
+                return false;
+            };
+            let differs = |(name, value): (&Name, &f32)| {
+                Some(name) != dawn && first.values.get(name) != Some(value)
+            };
+            state.shot == first.shot && state.values.iter().any(differs)
+        })
 }
 
 /// Which groups take part: those that rest as a whole. One that moves as a whole, such as snow, stays out. `None`: a
