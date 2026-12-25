@@ -135,12 +135,12 @@ fn apart(rest: &[String], words: &Words) -> Result<(Value, Vec<String>), Error> 
         node
     };
     let parameters = |of: &str| BTreeMap::from([("of".to_owned(), json!(of)), ("at".to_owned(), at_text.clone())]);
-    let make = |name: &str, table| Made::new(name, "rendom table apart", parameters(name), table, Vec::new());
+    let make = |name: &str, table, shapes| Made::new(name, "rendom table apart", parameters(name), table, shapes);
 
     // the copies go at the moment
     let after = ids.iter().map(|id| if which(*id) { 0 } else { NEVER }).collect();
     let copies = laid_table(table, vec![0; ids.len()], after);
-    let copies = make(name, copies)?;
+    let copies = make(name, copies, Vec::new())?;
     let mut nodes: Vec<Value> = old
         .pointer("/build/operators")
         .and_then(Value::as_array)
@@ -169,7 +169,7 @@ fn apart(rest: &[String], words: &Words) -> Result<(Value, Vec<String>), Error> 
         }
         let rows = table.rows();
         pieces += rows;
-        let file = make(&own, laid_table(table, vec![1; rows], vec![0; rows]))?;
+        let file = make(&own, laid_table(table, vec![1; rows], vec![0; rows]), inner.shapes().1.to_vec())?;
         let mut item = old.clone();
         item["name"] = json!(own);
         item["look"] = json!(inner.look);

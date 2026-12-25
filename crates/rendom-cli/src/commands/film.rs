@@ -192,7 +192,7 @@ const FILM_CHECK_ERRORS: &[ErrorDoc] = &[
 pub const COMMANDS: &[Command] = &[Command {
     path: &["film", "check"],
     topic: "looking",
-    summary: "Check rendered frames for missing/broken files, exposure, still stretches, brightness jumps, and damaged regions.",
+    summary: "Check rendered frames for missing or broken files, exposure, still stretches, jumps and damage.",
     usage: "rendom film check [--scene FILE]... [--dir DIR] [--time FILE] [--range A..B] [--quality NAME] [--max-black SHARE] [--max-burnt SHARE] [--min-brightness LUMA] [--max-brightness LUMA] [--max-jump DELTA] [--check-regions] [--json]",
     args: FILM_CHECK_ARGS,
     example: Example {

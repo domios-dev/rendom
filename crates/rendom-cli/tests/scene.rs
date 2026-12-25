@@ -1367,3 +1367,31 @@ fn one_word_for_the_speed_is_set_checked_and_taken_away() {
     film.ok("scene undo --by anna");
     assert_eq!(speed(&film), "exact");
 }
+
+/// A small film for `rendom speed`: a wall of stones before a lake, one lamp that shines on nothing.
+#[test]
+fn speed_tries_changes_on_a_copy_and_answers_in_five_lines() {
+    let film = Film::empty();
+    film.ok("scene new --name quick --by anna");
+    film.ok("scene set looks.far.kind light.small looks.far.values.place [0,900,-50] --by anna");
+    film.ok("clock set end 2 --by anna");
+    let before = film.read("scene.json");
+    let plan = film.ok("speed --dry-run");
+    let commands: Vec<&str> =
+        plan["data"]["would_try"].as_array().unwrap().iter().map(|c| c["command"].as_str().unwrap()).collect();
+    assert_eq!(commands, ["rendom scene set speed auto", "rendom scene set looks.far.values.strength 0"]);
+    let answer = film.ok("speed --quality draft");
+    let data = &answer["data"];
+    let says = data["says"].as_array().unwrap();
+    assert!((3..=5).contains(&says.len()), "{says:?}");
+    assert!(says[0].as_str().unwrap().contains("48 frames"), "{says:?}");
+    let tried = data["tried"].as_array().unwrap();
+    assert_eq!(tried.len(), 2);
+    let lamp = tried.iter().find(|t| t["command"].as_str().unwrap().contains("far")).unwrap();
+    assert_eq!(lamp["seen"], false, "a lamp far under the ground shines on nothing: {lamp}");
+    assert_eq!(film.read("scene.json"), before, "it only tries");
+    // with a style it says what the word cannot do there
+    film.ok("scene set film.picture wash --by anna");
+    let note = film.ok("speed --dry-run")["data"]["note"].to_string();
+    assert!(note.contains("focus and soften do nothing"), "{note}");
+}

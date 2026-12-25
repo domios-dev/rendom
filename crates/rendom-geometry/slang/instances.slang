@@ -64,7 +64,12 @@ void main(uint3 id : SV_DispatchThreadID)
         float3 g = k.scale * n.size / r.full_size;
         i = makeInstance(leanBy(k.lean, rotate(n.turn, float3(g.x, 0, 0))), leanBy(k.lean, rotate(n.turn, float3(0, g.y, 0))),
                          leanBy(k.lean, rotate(n.turn, float3(0, 0, g.z))), n.place, row, copy_models[k.model], range.seen);
+#if SHAPES
+        // the parts of the model say themselves which of their triangles are opaque
+        i.offsetAndFlags = range.object;
+#else
         i.offsetAndFlags |= range.object;
+#endif
     }
 #endif
     instances[id.x] = i;

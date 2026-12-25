@@ -20,6 +20,7 @@ mod scene;
 mod screen;
 mod sheet;
 mod size;
+mod speed;
 mod table;
 mod variant;
 mod words;
@@ -46,6 +47,7 @@ pub const GROUPS: &[&[Command]] = &[
     probe::COMMANDS,
     clock::COMMANDS,
     size::COMMANDS,
+    speed::COMMANDS,
     sheet::COMMANDS,
     compare::COMMANDS,
     variant::COMMANDS,

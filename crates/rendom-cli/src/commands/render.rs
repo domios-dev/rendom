@@ -208,7 +208,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["render", Quality::NAMES[0]],
         topic: "rendering",
-        summary: "Render or resume a draft-quality frame sequence through the crash-safe job queue.",
+        summary: "Render or resume a draft-quality frame sequence through the crash-safe queue.",
         usage: "rendom render draft [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
@@ -224,7 +224,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["render", Quality::NAMES[1]],
         topic: "rendering",
-        summary: "Render or resume a look-quality frame sequence through the crash-safe job queue.",
+        summary: "Render or resume a look-quality frame sequence through the crash-safe queue.",
         usage: "rendom render look [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
@@ -240,7 +240,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["render", Quality::NAMES[2]],
         topic: "rendering",
-        summary: "Render or resume a final-quality frame sequence through the crash-safe job queue.",
+        summary: "Render or resume a final-quality frame sequence through the crash-safe queue.",
         usage: "rendom render final [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {

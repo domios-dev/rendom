@@ -156,7 +156,8 @@ fn of_card(error: Refusal) -> Error {
 }
 
 impl Bodies {
-    /// Checks all shapes and brings them to the card. `None`: every piece is a box.
+    /// Checks all shapes, those of the models too, and brings them to the card. `None`: everything is a box. Objects are
+    /// counted with those of the models behind the others.
     pub fn new(gpu: &Device, world: &World) -> Result<Option<Self>> {
         // Number 0 is the box. Only its parts ask for it, and only for its six faces: its bevels are part of its relief.
         let cube = [0, 1, 2].iter().flat_map(|axis| {
@@ -179,7 +180,14 @@ impl Bodies {
         let mut widest = 0.0f32;
         let (letters, words) = Words::new(gpu, world)?;
         let (named, forms) = Forms::new(gpu, world)?;
-        for (object, pieces) in world.pieces.iter().enumerate() {
+        // the bodies of the models stand behind the pieces, in the order of `copies::bodies`
+        let of_models = world.models.iter().flat_map(|model| &model.pieces);
+        // the largest copy of any model
+        let copies = world.pieces.iter().filter_map(|pieces| pieces.copies);
+        let scales = copies.flat_map(|copies| copies.scale).copied();
+        let largest = scales.fold(1.0f32, f32::max);
+        for (object, pieces) in world.pieces.iter().chain(of_models).enumerate() {
+            let in_model = object >= world.pieces.len();
             let list = pieces.shapes.list;
             let mut numbers = vec![0; list.len() + 1];
             // whole bodies first, so that their parts find them
@@ -248,12 +256,12 @@ impl Bodies {
                     .of
                     .get(row)
                     .map_or(0, |n| numbers[*n as usize]);
-                let n = letters[object].map_or(n, |word| LETTERS | word);
-                let n = named[object].map_or(n, |form| FORM | form);
+                let n = letters.get(object).copied().flatten().map_or(n, |word| LETTERS | word);
+                let n = named.get(object).copied().flatten().map_or(n, |form| FORM | form);
                 of.push(n);
                 if n > 0 {
                     let long = rest.full_size.iter().map(|x| x * x).sum::<f32>().sqrt();
-                    widest = widest.max(long);
+                    widest = widest.max(if in_model { largest * long } else { long });
                 }
             }
         }

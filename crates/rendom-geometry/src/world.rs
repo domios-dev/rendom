@@ -88,8 +88,8 @@ pub struct Pieces<'a> {
 /// Bodies that are stored once and stand wherever a copy of them stands.
 #[derive(Debug, Clone, Default)]
 pub struct Model<'a> {
-    /// Its bodies, object by object, with places from the zero of the model. Only `rest` and `stone` count: they
-    /// neither move nor choose who sees them. All are boxes.
+    /// Its bodies, object by object, with places from the zero of the model. Only `rest`, `stone` and `shapes` count: they
+    /// neither move nor choose who sees them.
     pub pieces: Vec<Pieces<'a>>,
 }
 
@@ -240,17 +240,17 @@ impl World<'_> {
         }
         for (i, model) in self.models.iter().enumerate() {
             let bodies = || model.pieces.iter().flat_map(|p| p.rest);
-            let shaped = model.pieces.iter().any(|p| !p.shapes.of.is_empty());
             let flat = |rest: &PieceRest| !rest.full_size.iter().all(|x| *x > 0.0);
-            if bodies().next().is_none() || bodies().any(flat) || shaped {
+            if bodies().next().is_none() || bodies().any(flat) {
                 return refused(
                     "geometry.model",
-                    format!("model {i} has no bodies, one without size, or one that is no box"),
-                    "Give each model at least one box with a full size.",
+                    format!("model {i} has no bodies, or one without size"),
+                    "Give each model at least one body, and each body a full size.",
                 );
             }
         }
-        for (i, pieces) in self.pieces.iter().enumerate() {
+        let of_models = self.models.iter().flat_map(|model| &model.pieces);
+        for (i, pieces) in self.pieces.iter().chain(of_models).enumerate() {
             if let Some(copies) = &pieces.copies {
                 let rows = pieces.rest.len();
                 let fits = |len: usize| len == 0 || len == rows;

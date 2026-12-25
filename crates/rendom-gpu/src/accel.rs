@@ -27,6 +27,9 @@ pub struct Mesh {
     pub corner_count: u32,
     pub indices: Buffer,
     pub triangles: u32,
+    /// Behind these in `indices` so many more that are a second part of the shape and not opaque: a ray query asks the
+    /// shader about each. `CandidatePrimitiveIndex` counts from 0 in both parts.
+    pub asked: u32,
 }
 
 pub(crate) enum Kind {
@@ -55,7 +58,26 @@ fn at(device_address: u64) -> vk::DeviceOrHostAddressConstKHR {
 }
 
 impl Kind {
-    pub fn geometry(&self, instances: u64) -> vk::AccelerationStructureGeometryKHR<'static> {
+    /// The parts of a structure with the number of things in each. `count`: that of the instances.
+    pub fn parts(
+        &self,
+        instances: u64,
+        count: u32,
+    ) -> Vec<(vk::AccelerationStructureGeometryKHR<'static>, u32)> {
+        let first = self.geometry(instances);
+        let Kind::Mesh(m) = self else {
+            return vec![(first, count)];
+        };
+        let mut parts = vec![(first, m.triangles)];
+        if m.asked > 0 {
+            let mut second = self.geometry(instances).flags(vk::GeometryFlagsKHR::empty());
+            second.geometry.triangles.index_data =
+                at(m.indices.address() + 12 * u64::from(m.triangles));
+            parts.push((second, m.asked));
+        }
+        parts
+    }
+    fn geometry(&self, instances: u64) -> vk::AccelerationStructureGeometryKHR<'static> {
         let g = vk::AccelerationStructureGeometryKHR::default().flags(vk::GeometryFlagsKHR::OPAQUE);
         match self {
             Kind::Mesh(m) => g.geometry_type(vk::GeometryTypeKHR::TRIANGLES).geometry(
@@ -103,13 +125,13 @@ impl Device {
     /// Room for a structure over the triangles of a mesh. Build it with `Commands::build` or in a pass list.
     pub fn mesh_accel(&self, name: &str, mesh: Mesh) -> Result<Accel> {
         if mesh.corners.size() < mesh.corner_count as u64 * 12
-            || mesh.indices.size() < mesh.triangles as u64 * 12
+            || mesh.indices.size() < (mesh.triangles as u64 + mesh.asked as u64) * 12
         {
             return Err(Error::new(
                 "gpu.mesh_size",
                 format!(
                     "The buffers of the mesh '{name}' are smaller than its {} corners and {} triangles",
-                    mesh.corner_count, mesh.triangles
+                    mesh.corner_count, mesh.triangles + mesh.asked
                 ),
                 "Corners are three f32 without padding, indices are u32, three for each triangle.",
             ));
@@ -140,6 +162,7 @@ impl Device {
             corner_count: 8,
             indices: self.upload("unit box indices", &UNIT_BOX_SIDES)?,
             triangles: 12,
+            asked: 0,
         };
         let shape = self.mesh_accel("unit box", mesh)?;
         let mut c = self.commands()?;
@@ -151,7 +174,7 @@ impl Device {
     fn accel(&self, name: &str, kind: Kind, count: u32) -> Result<Accel> {
         let core = &self.0.core;
         core.alive()?;
-        let g = [kind.geometry(0)];
+        let (g, counts): (Vec<_>, Vec<u32>) = kind.parts(0, count).into_iter().unzip();
         let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
             .ty(kind.ty())
             .flags(kind.flags())
@@ -161,7 +184,7 @@ impl Device {
             core.accel.get_acceleration_structure_build_sizes(
                 vk::AccelerationStructureBuildTypeKHR::DEVICE,
                 &info,
-                &[count],
+                &counts,
                 &mut s,
             );
             let store = core.buffer(name, s.acceleration_structure_size, Memory::Device)?;
