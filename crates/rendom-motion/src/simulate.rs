@@ -6,8 +6,8 @@
 //! the pieces.
 
 use crate::evaluate::{Needs, Step, Ticks, Window};
-use crate::operator::{Graph, Node, Operator, ParameterKind as P};
-use rendom_core::attribute::Kind;
+use crate::operator::{Graph, Node, Operator, ParameterKind as P, Port};
+use rendom_core::attribute::{Kind, PIECE_MOVING};
 use rendom_core::math::{Turn, Vec3};
 use rendom_core::{Error, Failure, Knob, Name, Strikes, Tick};
 use std::sync::Arc;
@@ -41,8 +41,12 @@ pub struct Fall {
     pub bounce: f32,
     /// Friction.
     pub grip: f32,
-    /// Speed outward at the beginning.
+    /// How fast the blow at the beginning throws what lies next to it.
     pub burst: f32,
+    /// The side of the foot where it sits, seen from above: 0 is along x, 90 along y.
+    pub from: f32,
+    /// How strongly neighbours hold together: 0 not at all, 1 in large pieces.
+    pub mortar: f32,
     /// Pull downward.
     pub gravity: f32,
 }
@@ -73,7 +77,27 @@ pub fn operator() -> Operator {
                     "m/s",
                     [0.0, 30.0],
                     0.0,
-                    "how hard a blow low in the middle throws them; what stands high above comes down after; 0: they only drop, and a good wall stays up",
+                    "how hard a blow at one side of the foot throws what is near; the rest comes down after, to that side; 0: they only drop, and a good wall stays up",
+                ),
+            ),
+            (
+                P::Number,
+                Knob::number(
+                    "from",
+                    "degrees",
+                    [0.0, 360.0],
+                    0.0,
+                    "the side of the foot that is blown out, and to which it falls, seen from above: 0 along x, 90 along y",
+                ),
+            ),
+            (
+                P::Number,
+                Knob::number(
+                    "mortar",
+                    "",
+                    [0.0, 1.0],
+                    0.0,
+                    "how it breaks: 0 loose stones, 0.5 breaks into lumps, 1 falls in large pieces",
                 ),
             ),
             (
@@ -142,6 +166,8 @@ pub fn fall(graph: &Graph, strikes: &Strikes) -> Result<Option<Fall>, Error> {
         bounce: number("bounce"),
         grip: number("grip"),
         burst: number("burst"),
+        from: number("from"),
+        mortar: number("mortar"),
         gravity: number("gravity"),
     }))
 }
@@ -155,6 +181,30 @@ pub fn before(graph: &Graph) -> Graph {
             .cloned()
             .collect(),
     }
+}
+
+/// The same motion without the operators of the film that move nothing and only write values, such as heat. What is
+/// left says where the pieces are. `film` are the operators of the film.
+pub fn moving(graph: &Graph, film: &[Operator]) -> Graph {
+    let idle = |node: &Node| {
+        let own = film.iter().find(|operator| operator.name == node.operator);
+        own.is_some_and(|own| {
+            let moves = |port: &Port| PIECE_MOVING.iter().any(|(name, _)| *name == port.name.as_str());
+            !own.writes.iter().any(moves)
+        })
+    };
+    let mut left = graph.clone();
+    while let Some(n) = left.nodes.iter().position(idle) {
+        let gone = left.nodes.remove(n);
+        for node in &mut left.nodes {
+            // whoever took from it takes from what it took from
+            node.inputs = node.inputs.iter().flat_map(|input| match *input == gone.name {
+                true => gone.inputs.clone(),
+                false => vec![input.clone()],
+            }).collect();
+        }
+    }
+    left
 }
 
 /// Said to whoever asks for a moment after `at` without the stored places.

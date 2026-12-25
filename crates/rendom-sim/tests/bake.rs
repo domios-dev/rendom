@@ -210,7 +210,7 @@ fn a_longer_bake_keeps_its_beginning() {
     let done = stage.bake();
     assert_eq!((done.calculated, done.kept), (1, 2));
     let longer = stage.files();
-    let same = begin.iter().filter(|(name, _)| *name != "bake.json" && !name.ends_with(".world"));
+    let same = begin.iter().filter(|(name, _)| *name != "bake.json" && !name.ends_with(".world") && !name.ends_with(".rtab"));
     same.for_each(|(name, digest)| assert_eq!(longer.get(name), Some(digest), "{name}"));
 }
 
@@ -333,7 +333,7 @@ fn the_solver_still_gives_what_its_name_says() {
     stage.bake();
     let end = stage.places(&stage.open().unwrap(), 4 * STRETCH);
     let bytes = [bytes(&end.place), bytes(&end.turn)].concat();
-    assert_eq!((rendom_sim::SOLVER, Digest::of(&bytes).to_string().as_str()), ("rendom-sim 1, rapier 0.36.1", GOLD));
+    assert_eq!((rendom_sim::SOLVER, Digest::of(&bytes).to_string().as_str()), ("rendom-sim 2, rapier 0.36.1", GOLD));
 }
 
 fn bytes<const N: usize>(list: &[[f32; N]]) -> Vec<u8> {

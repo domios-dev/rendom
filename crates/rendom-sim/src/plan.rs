@@ -7,7 +7,9 @@ use crate::SOLVER;
 use rendom_core::math::{Turn, Vec3, add, cross, rotate, rotate_back, scale, sub};
 use rendom_core::{Digest, Error, Failure, Name, PieceNow, Shape, Strikes, Table, Tick, random};
 use rendom_motion::simulate::{self, Fall};
-use rendom_motion::{Graph, pieces_at};
+use rendom_motion::operator::Port;
+use rendom_motion::{Graph, Operator, pieces_at};
+use rendom_core::attribute::PIECE_MOVING;
 use rendom_scene::{Build, Object, Scene};
 
 /// Objects that fall together: their nodes `simulate` have the same name.
@@ -71,6 +73,10 @@ pub struct Plan {
     pub field: Option<[Vec3; 2]>,
     /// How they behave.
     pub fall: Fall,
+    /// The seed of the film, for everything that is uneven.
+    pub seed: u64,
+    /// What the blow at the beginning adds to the speed and spin of each loose piece. Empty without a blow.
+    pub blow: Vec<[Vec3; 2]>,
 }
 
 /// How far from its rest a piece may be looked for, in ticks, when its speed is asked.
@@ -117,6 +123,28 @@ pub fn simulations<'a>(scene: &'a Scene, strikes: &Strikes) -> Result<Vec<Simula
     Ok(all)
 }
 
+/// The motion of an object up to its simulation. An operator of the film that moves nothing and writes a value, such as
+/// heat, does not count here: it goes on while the pieces fall.
+fn motion(object: &Object, graph: &Graph, film: &[Operator]) -> Result<Graph, Error> {
+    let left = simulate::before(&simulate::moving(graph, film));
+    let mut gone = film.iter().filter(|operator| {
+        let used = |all: &Graph| all.nodes.iter().any(|node| node.operator == operator.name);
+        used(graph) && !used(&left)
+    });
+    let moving = |port: &&Port| PIECE_MOVING.iter().any(|(name, _)| *name == port.name.as_str());
+    if let Some((operator, port)) = gone.find_map(|o| Some((o, o.reads.iter().find(moving)?))) {
+        return Err(refused(
+            "bake.value_reads_place",
+            format!(
+                "\"{}\" of \"{}\" reads \"{}\" and would not see where the simulation brings the piece",
+                operator.name, object.name, port.name
+            ),
+            "read what the piece has at rest, such as rest_place or a column of the table",
+        ));
+    }
+    Ok(left)
+}
+
 /// Pieces of an object at a tick, by its script alone.
 fn script(object: &Object, graph: &Graph, strikes: &Strikes, tick: Tick) -> Result<Vec<PieceNow>, Error> {
     let (table, _) = object.pieces().expect("only pieces are asked");
@@ -127,7 +155,7 @@ fn script(object: &Object, graph: &Graph, strikes: &Strikes, tick: Tick) -> Resu
         refused(
             "bake.film_operator",
             format!("\"{}\" is moved by an operator of the film, so nobody knows where its pieces come loose", object.name),
-            "use only operators of the engine on an object that is simulated",
+            "move it with operators of the engine; an operator of the film may write values such as heat beside them",
         )
     })
 }
@@ -157,9 +185,11 @@ impl Plan {
             obstacles: Vec::new(),
             field: None,
             fall,
+            seed: scene.seed,
+            blow: Vec::new(),
         };
         for object in &simulation.objects {
-            plan.add(object, strikes)?;
+            plan.add(object, &scene.film.operators, strikes)?;
         }
         if plan.starts.iter().all(|start| start.size[0] <= 0.0) {
             return Err(refused(
@@ -168,7 +198,7 @@ impl Plan {
                 "begin later, or correct `birth` and `grow` of the pieces",
             ));
         }
-        plan.burst(scene.seed);
+        plan.burst();
         for object in &scene.objects {
             if !simulation.objects.iter().any(|own| own.name == object.name) {
                 plan.stand(scene, object, strikes)?;
@@ -178,10 +208,10 @@ impl Plan {
         Ok(plan)
     }
 
-    fn add(&mut self, object: &Object, strikes: &Strikes) -> Result<(), Error> {
+    fn add(&mut self, object: &Object, film: &[Operator], strikes: &Strikes) -> Result<(), Error> {
         let (table, graph) = object.pieces().expect("a simulation has only pieces");
         let rest = table.pieces(object.id())?;
-        let graph = simulate::before(graph);
+        let graph = motion(object, graph, film)?;
         let [now, one, two] = [0, NEAR, 2 * NEAR]
             .map(|ticks| script(object, &graph, strikes, Tick(self.fall.at.0 - ticks)));
         let (now, one, two) = (now?, one?, two?);
@@ -220,34 +250,44 @@ impl Plan {
         Ok(())
     }
 
-    /// Throws the pieces apart. The blow comes from low in the middle: what is near flies, what stands high
-    /// above is only shaken loose and comes down into the gap. A low heap flies as a whole.
-    fn burst(&mut self, seed: u64) {
+    /// The blow at one side of the foot, `from`. It sits inside near that side and pushes away from itself. What is near
+    /// flies, one patch hard and the next hardly; it dies out with distance, so the other side of a tower stays, and
+    /// what stands above leans into the gap and falls to that side.
+    fn burst(&mut self) {
         let burst = self.fall.burst;
         if burst <= 0.0 {
             return;
         }
+        let seed = self.seed as u32;
         let [low, high] = self.bounds();
         let wide = (high[0] - low[0]).max(high[1] - low[1]).max(1e-3);
         let tall = high[2] - low[2];
-        let heart = [0.5 * (low[0] + high[0]), 0.5 * (low[1] + high[1]), low[2] + 0.2 * tall];
-        let reach = (0.6 * wide).max(0.12 * tall);
-        for (id, start) in self.ids.iter().zip(&mut self.starts) {
-            let dice = |n| random::unit(random::of_element(id ^ seed as u32, n));
+        let side = self.fall.from.to_radians();
+        let heart = [
+            0.5 * (low[0] + high[0]) + 0.28 * wide * side.cos(),
+            0.5 * (low[1] + high[1]) + 0.28 * wide * side.sin(),
+            low[2] + (0.25 * tall).min(0.2 * wide),
+        ];
+        let reach = 0.68 * wide;
+        // stones in mortar are not thrown one by one
+        let loose = if self.fall.mortar > 0.0 { 0.0 } else { 1.0 };
+        let hit = |(id, start): (&u32, &Start)| {
+            let dice = |n| random::unit(random::of_element(id ^ seed, n));
             let out = sub(start.place, heart);
-            let far = (out[0] * out[0] + out[1] * out[1]).sqrt().max(1e-3);
-            let off = out[2] / reach;
-            let force = 0.04 + 0.96 / (1.0 + off * off * off * off);
+            let far = out.iter().map(|x| x * x).sum::<f32>().sqrt();
             // a wall breaks in patches: what lies together goes together, one patch hard and the next hardly
-            let patch = out.map(|x| (x / (0.22 * wide)).floor() as i32 as u32);
-            let patch = patch.iter().fold(seed as u32, |all, n| random::of_element(all ^ n, 45));
-            let own = burst * force * (0.15 + 1.7 * random::unit(patch)) * (0.8 + 0.4 * dice(40));
-            let way = [out[0] / far, out[1] / far, 0.25 * dice(41)];
-            start.speed = add(start.speed, scale(way, own));
+            let patch = out.map(|x| (x / (0.18 * wide)).floor() as i32 as u32);
+            let patch = patch.iter().fold(seed, |all, n| random::of_element(all ^ n, 45));
+            let own = burst * (0.35 + 1.3 * random::unit(patch)) * (1.0 + 0.3 * loose * (dice(40) - 0.5)) / (1.0 + (far / reach).powi(6));
+            let mut way = scale(out, 1.0 / far.max(0.05 * wide));
+            // gas finds its way along the ground, not into it, and little of it goes up through a tower
+            way[2] = 0.4 * way[2] + 0.15;
             let edge = start.size.iter().copied().fold(0.05, f32::max);
             let twist = [dice(42) - 0.5, dice(43) - 0.5, dice(44) - 0.5];
-            start.spin = add(start.spin, scale(add(cross([0.0, 0.0, 1.0], way), twist), 0.4 * own / edge));
-        }
+            let edge = edge / loose.max(1e-6);
+            [scale(way, own), scale(add(cross([0.0, 0.0, 1.0], way), twist), 0.4 * own / edge)]
+        };
+        self.blow = self.ids.iter().zip(&self.starts).map(hit).collect();
     }
 
     /// The lowest and highest place of the pieces.
@@ -281,7 +321,8 @@ impl Plan {
             return Ok(());
         };
         // One that is moved by the film or by another simulation is nobody's ground.
-        let now = match pieces_at(&table, object.id(), graph, strikes, self.fall.at) {
+        let graph = simulate::moving(graph, &scene.film.operators);
+        let now = match pieces_at(&table, object.id(), &graph, strikes, self.fall.at) {
             Ok(now) => now,
             Err(error) if matches!(error.code.as_str(), "operator.no_cpu_version" | "operator.not_baked") => {
                 return Ok(());
@@ -315,8 +356,9 @@ impl Plan {
             }
         }
         let [low, high] = self.bounds();
-        let fastest = self.starts.iter().map(|s| s.speed.iter().map(|x| x * x).sum::<f32>().sqrt());
-        let fastest = fastest.fold(0.0, f32::max);
+        let long = |v: &Vec3| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let fastest = self.starts.iter().map(|s| long(&s.speed)).fold(0.0, f32::max)
+            + self.blow.iter().map(|blow| long(&blow[0])).fold(0.0, f32::max);
         let drop = (high[2] - all[0][2]).max(0.0);
         let air = (2.0 * drop / self.fall.gravity.max(1.0)).sqrt();
         let reach = 5.0 + drop + fastest * air;
@@ -343,7 +385,7 @@ impl Plan {
     /// Digest of everything the places of the pieces follow from. `field` is that of the sampled
     /// distance field. How long it runs is not in it.
     pub fn source(&self, field: Option<Digest>) -> Digest {
-        let Fall { bounce, grip, gravity, .. } = self.fall;
+        let Fall { bounce, grip, gravity, mortar, .. } = self.fall;
         let mut pieces: Vec<u8> = Vec::with_capacity(self.starts.len() * 80);
         for (id, start) in self.ids.iter().zip(&self.starts) {
             pieces.extend(id.to_le_bytes());
@@ -364,14 +406,18 @@ impl Plan {
         });
         let obstacles: Vec<Vec<u8>> = obstacles.collect();
         let objects: Vec<u8> = serde_json::to_vec(&self.objects).expect("plain data");
-        let knobs = [bounce, grip, gravity];
+        let knobs = [bounce, grip, gravity, mortar];
         let field = field.map_or(Vec::new(), |digest| digest.0.to_vec());
+        let seed = if mortar > 0.0 { self.seed.to_le_bytes() } else { [0; 8] };
         let mut parts = vec![
             ("solver", SOLVER.as_bytes()),
             ("objects", &objects),
             ("pieces", &pieces),
             ("knobs", bytemuck::cast_slice(&knobs)),
             ("field", &field),
+            ("blow", bytemuck::cast_slice(&self.blow)),
+            // the mortar is uneven after it
+            ("seed", &seed),
         ];
         parts.extend(shapes.iter().map(|shape| ("shape", shape.as_slice())));
         parts.extend(obstacles.iter().map(|obstacle| ("obstacle", obstacle.as_slice())));
