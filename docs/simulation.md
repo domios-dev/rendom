@@ -39,7 +39,7 @@ What we added (`crates/rendom-sim/src/solver.rs`):
 | Stone in stone: median, 99 of 100, most | 0.2, 3.1, 12 mm | 0.3, 6.7, 39 mm |
 | Moving more than 1 mm in the last second | 4 | 309 |
 
-The film `films/pile` (10,000 stones of a tower, 32 m high, burst apart): 16 s of film in 11.5 s, 280 MB.
+The film `films/pile` (10,000 stones of a tower, 32 m high, burst apart): all rests after 14 s of film, calculated in 14.5 s, 246 MB.
 
 **Tolerance.** A resting stone moves less than 10 mm in the last second before the end and not at all after it. A corner may stand 2 cm in the ground where the ground has a sharp fold, because the grid rounds it (its cells are half the edge of a middling stone).
 
@@ -47,7 +47,7 @@ The film `films/pile` (10,000 stones of a tower, 32 m high, burst apart): 16 s o
 
 - The ground is taken as it is at `at`. A distance field that moves later is not followed.
 - Nothing moves the pieces on from their heap: `simulate` is the last node.
-- An operator of the film before `simulate` must end in a `stop` or `strike`, because only the card knows where it leaves the pieces.
+- An object that is simulated can have no operator of the film, not even one that only writes a value such as heat (`bake.film_operator`): only the card knows what it does.
 - The same bits are proven on this machine. On another processor a new bake should agree, but that was not tried; the stored result can be copied there instead, and then it only draws.
 - The distance field is sampled by the card. Another card may give other last digits and thus another bake; a stored one stays good.
 - With 100,000 stones a few hundred never come wholly to rest, so the heap is stopped after 20 s or where `seconds` says. That end is a stop of single stones by some centimetres a second at most, not of the heap.

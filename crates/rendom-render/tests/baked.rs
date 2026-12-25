@@ -7,19 +7,31 @@ use rendom_scene::Scene;
 use rendom_sim::{Distances, bake};
 use serde_json::json;
 use std::path::Path;
+use std::sync::{LazyLock, Mutex};
 
-fn film() -> (Scene, FilmTime) {
+/// A process has one device.
+static GPU: LazyLock<Mutex<Device>> = LazyLock::new(|| Mutex::new(Device::new(DeviceOptions::default()).unwrap()));
+
+/// Stones over a hill, or over flat ground: only without a distance field does a film keep the light of what rests.
+fn film(hill: bool) -> (Scene, FilmTime) {
     let place = |i: usize| [(i % 5) as f32 * 0.6 - 1.2, (i / 5 % 5) as f32 * 0.6 - 1.2, 0.5 * (i / 25) as f32];
-    let scene = json!({"schema": "rendom.scene/1", "name": "t", "frame": [9, 16], "seed": 3, "film": {"distance": "hill.slang"},
+    let ground = if hill {
+        json!({"name": "hill", "class": "rock", "size": [30, 30, 8], "at": [0, 0, -3], "look": "stone", "build": {"kind": "field"}})
+    } else {
+        json!({"name": "ground", "class": "ground", "size": [40, 40, 0.2], "at": [0, 0, -0.1], "look": "stone", "build": {"kind": "plane"}})
+    };
+    let field = if hill { json!({"distance": "hill.slang"}) } else { json!({}) };
+    let scene = json!({"schema": "rendom.scene/1", "name": "t", "frame": [9, 16], "seed": 3, "film": field,
         "objects": [
-            {"name": "hill", "class": "rock", "size": [30, 30, 8], "at": [0, 0, -3], "look": "stone", "build": {"kind": "field"}},
+            ground,
             {"name": "block", "class": "block", "size": [1, 1, 1], "at": [3, 0, 1.5], "look": "stone"},
             {"name": "stones", "class": "wall", "size": [3, 3, 3], "at": [0, 0, 1.5], "look": "stone", "build": {"kind": "pieces",
                 "table": {"id": {"u32": (1..=125).collect::<Vec<_>>()},
                     "rest_place": {"vec3": (0..125).map(place).collect::<Vec<_>>()},
                     "full_size": {"vec3": vec![[0.5, 0.45, 0.4]; 125]}},
                 "operators": [{"name": "crash", "operator": "simulate", "set": {"at": 0.5, "burst": 2}}]}}],
-        "looks": {"stone": {"kind": "material.slate"}, "sun": {"kind": "light.key", "values": {"strength": 2}}},
+        "looks": {"stone": {"kind": "material.slate"}, "sun": {"kind": "light.key", "values": {"strength": 2}},
+            "finish": {"kind": "picture.finish", "values": {"still": 1}}},
         "shots": [{"name": "s", "from": 0, "to": 12, "shutter": 0.5,
             "camera": [{"at": 0, "pos": [0, -12, 5], "target": [0, 0, 0.5], "vfov": 45}]}]});
     let time = json!({"rate": [24, 1], "end": 576_000, "strikes": {}});
@@ -38,9 +50,10 @@ FieldPoint film_distance(float3 place, FilmMoment moment)
 }
 ";
 
-fn draw(gpu: &Device, film: Film, frames: &[u32]) -> (Vec<(u32, Digest)>, u32) {
+fn draw(gpu: &Device, film: Film, frames: &[u32], keep: u32) -> (Vec<(u32, Digest)>, u32) {
     let quality = Quality { size: [180, 320], samples: 4, ..Quality::named("draft").unwrap() };
     let mut renderer = Renderer::new(gpu, film, &quality).unwrap();
+    renderer.remember(keep);
     assert_eq!(renderer.caches().len(), 1);
     let mut remembered = 0;
     let mut done: Vec<(u32, Digest)> = frames
@@ -57,12 +70,12 @@ fn draw(gpu: &Device, film: Film, frames: &[u32]) -> (Vec<(u32, Digest)>, u32) {
 }
 
 #[test]
-fn frames_of_a_pile_are_the_same_in_any_order_and_a_still_pile_is_remembered() {
-    let (scene, time) = film();
+fn frames_of_a_pile_are_the_same_in_any_order() {
+    let (scene, time) = film(true);
     let folder = tempfile::tempdir().unwrap();
     std::fs::write(folder.path().join("hill.slang"), HILL).unwrap();
     let film = Film { scene: &scene, time: &time, folder: folder.path() };
-    let gpu = Device::new(DeviceOptions::default()).unwrap();
+    let gpu = GPU.lock().unwrap_or_else(|broken| broken.into_inner());
     let quality = Quality::named("draft").unwrap();
     let error = Renderer::new(&gpu, film, &quality).err().unwrap();
     assert_eq!(error.code, "cache.missing");
@@ -81,10 +94,28 @@ fn frames_of_a_pile_are_the_same_in_any_order_and_a_still_pile_is_remembered() {
     // from the script over the change into the fall, and at the end
     let frames: Vec<u32> = (10..16).chain([20, 30]).chain(end..end + 4).collect();
     let mixed: Vec<u32> = [5, 9, 0, 11, 3, 7, 1, 10, 2, 8, 4, 6].map(|n| frames[n]).to_vec();
-    let (forward, remembered) = draw(&gpu, film, &frames);
-    assert_eq!(forward, draw(&gpu, film, &mixed).0);
-    assert!(remembered > 0, "a pile that lies still is not drawn anew");
+    let forward = draw(&gpu, film, &frames, u32::MAX).0;
+    assert_eq!(forward, draw(&gpu, film, &mixed, u32::MAX).0);
     let other = |a: u32, b: u32| forward.iter().find(|f| f.0 == a).unwrap().1 != forward.iter().find(|f| f.0 == b).unwrap().1;
     assert!(other(13, 14) && other(20, 30), "the stones move");
     assert!(Path::new(folder.path()).join("baked/crash/bake.json").is_file());
+}
+
+#[test]
+fn the_light_of_a_pile_that_lies_still_is_kept_and_changes_no_bit() {
+    let (scene, time) = film(false);
+    let folder = tempfile::tempdir().unwrap();
+    let film = Film { scene: &scene, time: &time, folder: folder.path() };
+    let gpu = GPU.lock().unwrap_or_else(|broken| broken.into_inner());
+    let mut ask = |_| -> Result<Box<dyn Distances>, Error> { panic!("flat ground needs no card") };
+    let done = bake(&scene, &time, folder.path(), None, &mut ask, &mut |_| {}).unwrap().remove(0);
+    assert!(done.rests, "{done:?}");
+    let end = 12 + (done.seconds * 24.0) as u32;
+    // while they fall nothing is kept
+    assert_eq!(draw(&gpu, film, &[16, 17, 18], u32::MAX).1, 0);
+    let frames: Vec<u32> = (end..end + 4).collect();
+    let (with, read) = draw(&gpu, film, &frames, u32::MAX);
+    let (without, none) = draw(&gpu, film, &frames, 0);
+    assert!(read > 0 && none == 0, "{read} and {none}");
+    assert_eq!(with, without);
 }

@@ -143,7 +143,7 @@ fn a_frame_after_the_break_is_refused_without_its_bake_and_outdated_with_another
     assert_eq!((drawn.code, &drawn.envelope["data"]["drawn_by_this_worker"]), (0, &json!(3)), "{}", drawn.envelope);
     assert_eq!(render(&[]).envelope["data"]["nothing_to_draw"], true);
     // another bake: its frames are out of date, and until it is made they are refused
-    change(&scene, "/objects/1/build/operators/0/set/grip", json!(0.1));
+    change(&scene, "/objects/1/build/operators/0/set/burst", json!(4));
     let old = render(&[]);
     assert_eq!(old.envelope["error"]["code"], "cache.outdated", "{}", old.envelope);
     let home = folder.path().join("baked/crash");
