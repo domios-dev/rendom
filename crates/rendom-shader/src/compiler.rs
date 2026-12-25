@@ -212,7 +212,7 @@ impl Compiler {
         let options = [s.optimize as u8, s.debug as u8];
         cache::hash(
             [
-                &b"rendom shader 3"[..],
+                &b"rendom shader 4"[..],
                 slang::RELEASE.as_bytes(),
                 s.path.as_bytes(),
                 s.entry.as_bytes(),

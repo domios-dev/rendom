@@ -113,7 +113,6 @@ fn shadows_come_from_every_kind_of_light() {
 
 /// Bit for bit, in any order: the rule of docs/ARCHITECTURE.md, section 2.
 #[test]
-#[ignore = "under load a pass now and then rounds its last bit another way, on main as well; Euclid looks for it, and whoever cures it takes this mark away"]
 fn the_same_frame_is_the_same() {
     let gpu = gpu();
     // all pixels alike, and samples that follow the noise of the frame
@@ -165,6 +164,35 @@ fn samples_that_follow_the_noise_show_the_same_picture() {
         );
         assert_eq!(result.verdict, Verdict::Pass, "{}", result.to_json());
     }
+}
+
+/// Smoothing the light from all around takes noise away and moves no light: nearer to a picture of many samples, and
+/// the same in its blocks.
+#[test]
+fn smoothed_light_is_nearer_to_many_samples() {
+    let gpu = gpu();
+    let size = [360, 640];
+    let draw = |soften: f32, samples| {
+        let set = [format!("finish.soften={soften}"), "finish.grain=0".into()];
+        let there = load("tower", &set).unwrap();
+        let mut player = Player::new(&gpu, &there).unwrap();
+        player.draw(112, size, samples).unwrap()
+    };
+    let many = draw(0.0, 512);
+    let far = |a: &stage::Picture| {
+        let all = a
+            .picture
+            .iter()
+            .flatten()
+            .zip(many.picture.iter().flatten());
+        all.map(|(a, b)| f64::from(a - b).powi(2)).sum::<f64>()
+    };
+    let (plain, smooth) = (draw(0.0, 16), draw(1.0, 16));
+    println!("error smoothed / plain: {:.2}", far(&smooth) / far(&plain));
+    assert!(far(&smooth) < 0.9 * far(&plain));
+    let (a, b) = (many.image().unwrap(), smooth.image().unwrap());
+    let result = check_preview_vs_final(&a, &b, PreviewFinalConfig::default());
+    assert_eq!(result.verdict, Verdict::Pass, "{}", result.to_json());
 }
 
 /// Second largest difference between the blocks of 1/60 of the width of two pictures, of 255.
