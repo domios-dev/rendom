@@ -24,7 +24,7 @@ const EXPORT_CLIP_ARGS: &[Arg] = &[
         required: false,
         unit: "path",
         default: "none (optional when --time is given)",
-        about: "Scene JSON file (used for scene revision and default time.json lookup).",
+        about: "Scene JSON file (for the scene revision and the time file beside it).",
     },
     Arg {
         name: "--dir",
@@ -39,7 +39,7 @@ const EXPORT_CLIP_ARGS: &[Arg] = &[
         value: "FILE",
         required: false,
         unit: "path",
-        default: "time.json beside --scene",
+        default: "clock.json beside --scene, else time.json there",
         about: "Film time JSON or clock.json file providing the exact rational frame rate.",
     },
     Arg {

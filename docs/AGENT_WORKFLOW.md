@@ -96,7 +96,7 @@ films/castle/
   out/            pictures, never in git
 ```
 
-(Until the tower proof is done, `films/tower/` still has a `time.json` with typed strikes. After it `clock.json` takes its place; it can hold fixed strikes too.)
+(`clock.json` is the time of a scene. A plain `time.json` with typed strikes is taken only where no `clock.json` lies beside the scene; if both do, the answer says which one was taken.)
 
 **Names** of objects and groups have no dots, because a dot leads to a key: `person.screen.x`.
 

@@ -49,8 +49,8 @@ const FILM_CHECK_ARGS: &[Arg] = &[
         value: "FILE",
         required: false,
         unit: "path",
-        default: "time.json beside --scene",
-        about: "Film time JSON or clock.json file supplying frame rate and strike ticks.",
+        default: "clock.json beside --scene, else time.json there",
+        about: "Times of the film (clock.json or a plain time file) supplying frame rate and strike ticks.",
     },
     Arg {
         name: "--range",

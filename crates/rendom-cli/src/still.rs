@@ -3,6 +3,7 @@
 //! It goes the whole way each time: scene and time file, state, card, check, file, check. The
 //! picture is on disk under its name only if every step was good.
 
+use crate::commands::{load_time, shown};
 use rendom_check::{
     CheckResult, FrameIntegrityMetrics, IntegrityConfig, check_frame, check_frame_file,
 };
@@ -32,7 +33,7 @@ pub fn run(words: &[String]) -> crate::Answer {
 /// The words of the command.
 struct Asked {
     scene: PathBuf,
-    time: PathBuf,
+    time: Option<PathBuf>,
     at: String,
     quality: String,
     samples: Option<u32>,
@@ -78,7 +79,7 @@ impl Asked {
         };
         let scene = PathBuf::from(scene.ok_or_else(|| usage("--scene is missing".into()))?);
         Ok(Self {
-            time: time.map_or_else(|| scene.with_file_name("time.json"), PathBuf::from),
+            time: time.map(PathBuf::from),
             scene,
             at: at.ok_or_else(|| usage("--at is missing".into()))?,
             quality: quality.unwrap_or_else(|| Quality::DEFAULT.into()),
@@ -96,14 +97,15 @@ fn log(who: &str, what: String) {
 
 fn draw(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
     let start = Instant::now();
-    let read_time = || FilmTime::read(&shown(&asked.time), &text(&asked.time)?);
-    let loaded = crate::load::scene(&asked.scene, || Ok(read_time()?.strikes))?;
+    let read_time = || load_time(Some(&asked.scene), asked.time.as_deref(), USAGE);
+    let loaded = crate::load::scene(&asked.scene, || Ok(read_time()?.time.strikes))?;
     let scene = &loaded.scene;
     log(
         "scene",
         format!("read {}: {}", shown(&asked.scene), loaded.words()),
     );
-    let time = read_time()?;
+    let loaded_time = read_time()?;
+    let time = loaded_time.time.clone();
     if let Some(err) = Error::all(scene.check_time(&time)) {
         return Err(err);
     }
@@ -205,7 +207,8 @@ fn draw(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
         "seconds": open.seconds(),
         "shot": metadata.shot,
         "scene": shown(&asked.scene),
-        "time": shown(&asked.time),
+        "time": shown(&loaded_time.path),
+        "time_note": loaded_time.source_note(),
         "quality": asked.quality,
         "size": [size.width, size.height],
         "samples": quality.samples,
@@ -222,29 +225,6 @@ fn draw(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
         data["linear"] = json!(shown(linear_path));
     }
     Ok((data, Vec::new()))
-}
-
-/// A path as people and shells read it.
-fn shown(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
-}
-
-fn text(path: &Path) -> Result<String, Error> {
-    let text = std::fs::read_to_string(path).map_err(|error| {
-        let kind = match error.kind() {
-            std::io::ErrorKind::NotFound => Failure::NotFound,
-            _ => Failure::Engine,
-        };
-        let message = format!("{} cannot be read: {error}", shown(path));
-        Error::new(
-            kind,
-            "cli.no_file",
-            message,
-            format!("correct the path; {USAGE}"),
-        )
-    })?;
-    // Some Windows editors put this mark in front.
-    Ok(text.trim_start_matches('\u{feff}').to_owned())
 }
 
 /// `20f` is a frame; everything else is a time, which belongs to the first frame at or after it.

@@ -70,6 +70,6 @@ When your stills look right, go from scene to video clip:
 - `focus` (`1.0 m`), `aperture` (`0.0 m`, all sharp), `shift` (`[0, 0]`), and `ease` (`"line"`) are optional in camera keys.
 - `frame` must have a 9:16 ratio (`[1080, 1920]`). Object names cannot contain dots.
 - Look values: single numbers need no brackets (`"roughness": 0.6`); colours/vectors take 3 numbers. Use spelling `colour`.
-- `time.json` is loaded beside `--scene` by default; pass `--time FILE` to share one time file across several scenes.
+- Times come from `clock.json` beside the scene, or from `time.json` if there is none. If both lie there, `clock.json` is taken and the answer says so. `--time FILE` shares one time file across several scenes.
 
 Next: `rendom guide places`, `rendom guide materials`, `rendom guide rendering`.
