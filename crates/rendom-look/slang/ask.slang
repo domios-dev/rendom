@@ -1,4 +1,5 @@
 // Writes the list of shadow rays: for each pixel one place for each kind of light that is on.
+#include "slots.slang"
 #include "fog.slang"
 #include "kept.slang"
 #include "bake.slang"
@@ -88,6 +89,7 @@ void ask(uint3 id)
     if (rays[at].farthest <= 0.0) return;
     picks[at] = { NONE, 0.0 };
     running = runs(paths[at].soft);
+    uint2 pixel = pixel_of(id.xy);
     Ray ray = rays[at];
     ray.travelled = abs(ray.travelled);
     Hit h = hits[at];
@@ -95,9 +97,9 @@ void ask(uint3 id)
 
     if (frame.place_beam != NONE)
     {
-        float2 u = even_here(id.xy, PAIR_BEAM);
+        float2 u = even_here(pixel, PAIR_BEAM);
         float weight;
-        uint which = spot_of(spots, even_here(id.xy, PAIR_FATE).y, weight);
+        uint which = spot_of(spots, even_here(pixel, PAIR_FATE).y, weight);
         if (which != NONE)
         {
             Spot s = spots[which];
@@ -116,20 +118,20 @@ void ask(uint3 id)
     for (uint i = 0; i < 2; i++)
     {
         if (far_places[i] == NONE) continue;
-        float3 way = far_way(far_lights[i], even_here(id.xy, far_pairs[i]));
+        float3 way = far_way(far_lights[i], even_here(pixel, far_pairs[i]));
         bool facing = dot(h.normal, way) > 0.0 && pool_of(far_lights[i], h.place) > 0.0;
         asked[first + far_places[i]] = { off_surface(h, ray.travelled, way), facing ? FARTHEST : 0.0, way, path };
     }
     if (frame.place_spot != NONE)
     {
         float weight;
-        uint which = spot_of(spots, even_here(id.xy, PAIR_FATE).y, weight);
+        uint which = spot_of(spots, even_here(pixel, PAIR_FATE).y, weight);
         if (which != NONE)
         {
             Spot s = spots[which];
             float3 a, b, axis = spot_axis(s);
             frame_of(axis, a, b);
-            float2 d = s.size * on_disc(even_here(id.xy, PAIR_SPOT));
+            float2 d = s.size * on_disc(even_here(pixel, PAIR_SPOT));
             float3 from = off_surface(h, ray.travelled, h.normal), to = s.place + a * d.x + b * d.y - from;
             bool facing = dot(h.normal, to) > 0.0 && any(spot_light(s, h.place) > 0.0);
             asked[first + frame.place_spot] = { from, facing ? length(to) : 0.0, normalize(to), path };
@@ -148,7 +150,7 @@ void ask(uint3 id)
             sum += guess(clusters[i], h.place, h.normal);
         }
         if (sum <= 0.0) return;
-        float wanted = even_here(id.xy, PAIR_CHOICE).x * sum, own = 0.0;
+        float wanted = even_here(pixel, PAIR_CHOICE).x * sum, own = 0.0;
         uint which = NONE, start = 0;
         for (uint g = 0; g * part < frame.clusters && before[g] <= wanted && before[g] < sum; g++) start = g;
         float passed = before[start];
@@ -181,7 +183,7 @@ void ask(uint3 id)
         if (which == NONE) return;
         chance *= own / inside;
         Lamp l = lamps[which];
-        float2 u = even_here(id.xy, PAIR_LAMP);
+        float2 u = even_here(pixel, PAIR_LAMP);
         float3 from = off_surface(h, ray.travelled, h.normal), to;
         float share = 1.0 / (chance * PI);
         if (any(l.across != 0.0))

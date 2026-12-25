@@ -355,3 +355,7 @@ Read on 24 December 2026 for `docs/AGENT_WORKFLOW.md`. The numbers of the first 
 **What is not proven.** None of the tests has a film camera, wishes on the screen, two scales in one picture, or a second change to the same scene. So the council ran its own small trial (`docs/council-agent-workflow.md`).
 **We take:** few relations with metres and an escape to plain coordinates; a solver that never searches or guesses and names the conflict; numbers before pictures; marks and measures drawn into sheets; pictures compared in pairs.
 **We leave:** search with a time limit, neural or gradient optimisers, solving for single stones, a picture as proof of place, size or contact.
+
+## Where the samples of a frame go
+
+`crates/rendom-look/slang/plan.slang` gives each tile samples in proportion to its noise. That this makes the error of the whole smallest for a given number of samples is a result of J. Neyman, "On the Two Different Aspects of the Representative Method", Journal of the Royal Statistical Society 97 (1934). The way it is laid out on the card (rounds that are always full, a line of samples whose neighbours go to different rounds) is our own; no code was taken.

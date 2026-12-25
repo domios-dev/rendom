@@ -1,4 +1,5 @@
 // Fog between the start of each ray and its hit: takes light from the path and adds its own.
+#include "slots.slang"
 #include "fog.slang"
 #include "kept.slang"
 #if FILM_AIR
@@ -60,6 +61,7 @@ float halo(Brief l, Fog f, float3 from, float3 way, float limit)
 void main(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= frame.size)) return;
+    uint2 pixel = pixel_of(id.xy);
     uint at = index_of(id.xy);
     bool known = frame.bounce == 0 && frame.memory == MEMORY_READ && veil[at].w >= 0.0 && is_kept(remembered(at));
     if (rays[at].farthest <= 0.0 && !known) return;
@@ -97,12 +99,12 @@ void main(uint3 id : SV_DispatchThreadID)
     float weight = 0.0;
     if (frame.place_beam != NONE)
     {
-        which = spot_of(spots, even_here(id.xy, PAIR_FATE).y, weight);
-        if (which != NONE) beam = beam_point(spots[which], ray.from, ray.way, thing >= 0.0 ? thing : f.far, even_here(id.xy, PAIR_BEAM).x);
+        which = spot_of(spots, even_here(pixel, PAIR_FATE).y, weight);
+        if (which != NONE) beam = beam_point(spots[which], ray.from, ray.way, thing >= 0.0 ? thing : f.far, even_here(pixel, PAIR_BEAM).x);
     }
     // the choice of the beam's point belongs to its shadow, which is kept; from here on the fog drifts
     running = running || frame.bounce == 0;
-    float jitter = even_here(id.xy, PAIR_CHOICE).y;
+    float jitter = even_here(pixel, PAIR_CHOICE).y;
     float3 sum = float3(0.0);
     float taken = 0.0, before = 0.0, even_before = 0.0, beam_left = 1.0;
     uint steps = frame.bounce == 0 ? STEPS : STEPS_MIRROR;

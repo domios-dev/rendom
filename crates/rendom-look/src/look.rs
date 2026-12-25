@@ -115,21 +115,34 @@ pub struct Sums {
     pub light: BufferId,
     share: BufferId,
     moments: BufferId,
-    resting: BufferId,
+    rounds: u32,
+    /// Where the samples after the first ones go; none: every pixel has one in each round.
+    plan: Option<Plan>,
+}
+
+#[derive(Clone, Copy)]
+struct Plan {
+    tile: [u32; 2],
+    focus: f32,
+    starts: BufferId,
 }
 
 impl Sums {
-    /// Empty sums for a picture of this size.
-    pub fn new(g: &mut Graph, size: [u32; 2]) -> Self {
+    /// Empty sums for a picture of this size and so many samples, all pixels alike. See [`Look::sums`].
+    pub fn new(g: &mut Graph, size: [u32; 2], samples: u32) -> Self {
         let pixels = u64::from(size[0] * size[1]);
-        let resting = g.temp_buffer("tiles at rest", 4 * tiles(size));
-        g.fill(resting, 0);
         Self {
             light: g.temp_buffer("sum", 12 * pixels),
             share: g.temp_buffer("sum of shares", 4 * pixels),
             moments: g.temp_buffer("moments", 8 * pixels),
-            resting,
+            rounds: samples,
+            plan: None,
         }
+    }
+
+    /// How many rounds of [`Look::sample`] and [`Look::add`] the frame takes, and the `samples` for [`Look::finish`].
+    pub fn rounds(&self) -> u32 {
+        self.rounds
     }
 }
 
@@ -173,6 +186,8 @@ struct LookFrame {
     splits: u32,
     unlit: u32,
     covers: u32,
+    tile_x: u32,
+    tile_y: u32,
 }
 
 /// Samples for each cell of a bake.
@@ -222,6 +237,7 @@ struct Walk {
     rest: BufferId,
     known: BufferId,
     bare: BufferId,
+    slots: BufferId,
     bake_first: BufferId,
     baked: BufferId,
     lamps: BufferId,
@@ -285,19 +301,58 @@ struct Finish {
     way: u32,
 }
 
+/// `Plan` in slang/plan.slang.
 #[repr(C)]
 #[derive(Clone, Copy, NoUninit)]
-struct Resting {
+struct PlanStep {
     size: [u32; 2],
-    samples: u32,
-    noise: f32,
+    tile: [u32; 2],
+    first: u32,
+    rounds: u32,
+    round: u32,
+    focus: f32,
 }
 
-/// Pixels along a side of a tile, as in slang/tiles.slang.
-const TILE: u32 = 8;
+/// `Add` in slang/add.slang.
+#[repr(C)]
+#[derive(Clone, Copy, NoUninit)]
+struct Adding {
+    size: [u32; 2],
+    tile: [u32; 2],
+    sample: u32,
+    samples: u32,
+    first: u32,
+}
 
-fn tiles(size: [u32; 2]) -> u64 {
-    u64::from(size[0].div_ceil(TILE) * size[1].div_ceil(TILE))
+/// The passes of slang/plan.slang, in their order; the last one runs in every round.
+const PLAN_PARTS: [&str; 7] = [
+    "NOISE", "AROUND", "SOLVE", "ROWS", "BEFORE", "STARTS", "SLOTS",
+];
+
+fn tiles(size: [u32; 2], tile: [u32; 2]) -> u64 {
+    u64::from(size[0] / tile[0] * (size[1] / tile[1]))
+}
+
+impl Plan {
+    fn step(&self, size: [u32; 2], samples: u32, round: u32) -> PlanStep {
+        PlanStep {
+            size,
+            tile: self.tile,
+            first: FIRST,
+            rounds: samples - FIRST,
+            round,
+            focus: self.focus,
+        }
+    }
+}
+
+/// So many samples every pixel has, before the noise decides.
+const FIRST: u32 = 8;
+
+/// Tiles of 8 x 8 pixels, or of 4 where the picture does not divide; none for a size that fits neither.
+fn tile_of(size: [u32; 2]) -> Option<[u32; 2]> {
+    let side = |n: u32| [8, 4].into_iter().find(|t| n.is_multiple_of(*t));
+    Some([side(size[0])?, side(size[1])?])
 }
 
 /// The families of materials that share a pass. The number is that in slang/look.slang.
@@ -371,8 +426,9 @@ struct OurKernels {
     cover: [Kernel; 2],
     add: Kernel,
     divide: Kernel,
-    noise: Kernel,
-    rest: Kernel,
+    planned: Kernel,
+    /// In the order of [`PLAN_PARTS`].
+    plan: Vec<Kernel>,
     small: Kernel,
     blur: Kernel,
     last: Kernel,
@@ -618,9 +674,15 @@ impl<'a> Look<'a> {
                 add(source("cover").define("PART", 0))?,
                 add(source("cover").define("PART", 1))?,
             ],
-            add: add(source("add"))?,
-            noise: add(source("rest").define("TILE", 1))?,
-            rest: add(source("rest").define("TILE", 0))?,
+            add: add(source("add").define("PLANNED", 0))?,
+            planned: add(source("add").define("PLANNED", 1))?,
+            plan: PLAN_PARTS
+                .iter()
+                .map(|part| {
+                    let parts = PLAN_PARTS.iter();
+                    add(parts.fold(source("plan"), |s, p| s.define(p, u32::from(p == part))))
+                })
+                .collect::<Result<_, _>>()?,
             divide: add(finish("DIVIDE"))?,
             small: add(finish("SMALL"))?,
             blur: add(finish("BLUR"))?,
@@ -914,10 +976,21 @@ impl<'a> Look<'a> {
         let covers = known.is_some() && self.film.scene.objects.iter().any(small);
         frame.covers = u32::from(covers);
         let mut w = self.walk(g, &v, &frame, rest, known, baked);
+        if let Some(plan) = sums.plan
+            && m.sample >= FIRST
+        {
+            [frame.tile_x, frame.tile_y] = plan.tile;
+            w.slots = g.temp_buffer("tiles of this round", 8 * tiles(m.size, plan.tile));
+            Bind::new(g, "plan", &self.ours.plan[6])
+                .constants("plan", &plan.step(m.size, sums.rounds, m.sample - FIRST))
+                .read("starts", plan.starts)
+                .write("slots", w.slots)
+                .threads([0, 1].map(|i| m.size[i] / plan.tile[i]));
+        }
         Bind::new(g, "camera", &self.ours.camera)
             .constants("frame", &frame)
+            .read("slots", w.slots)
             .read("memory", w.known)
-            .read("resting", sums.resting)
             .write("rays", w.rays)
             .write("paths", w.paths)
             .write("light", w.light)
@@ -1109,6 +1182,8 @@ impl<'a> Look<'a> {
             splits: u32::from(repeats),
             unlit: u32::from(self.film.scene.objects.iter().any(|o| !o.casts)),
             covers: 0,
+            tile_x: 0,
+            tile_y: 0,
         }
     }
 
@@ -1164,6 +1239,7 @@ impl<'a> Look<'a> {
             rest,
             known: known.unwrap_or(nothing),
             bare: nothing,
+            slots: nothing,
             bake_first: baked.map_or(nothing, |baked| baked.first),
             baked: baked.map_or(nothing, |baked| baked.light),
             lamps,
@@ -1192,6 +1268,7 @@ impl<'a> Look<'a> {
             rest,
             known,
             bare,
+            slots,
             bake_first,
             baked,
             lamps,
@@ -1261,6 +1338,7 @@ impl<'a> Look<'a> {
             let picks = per_pixel(g, "picks", PICK);
             Bind::new(g, "ask", &self.ours.ask)
                 .constants("frame", frame)
+                .read("slots", slots)
                 .read("bake_first", bake_first)
                 .read("memory", known)
                 .read("bare", bare)
@@ -1280,6 +1358,7 @@ impl<'a> Look<'a> {
             if air && made.is_none() {
                 Bind::new(g, "air", &self.ours.air)
                     .constants("frame", frame)
+                    .read("slots", slots)
                     .read("hits", hits)
                     .read("rays", rays)
                     .read("stage", v.stage)
@@ -1309,6 +1388,7 @@ impl<'a> Look<'a> {
             }
             Bind::new(g, "light", &self.ours.light)
                 .constants("frame", frame)
+                .read("slots", slots)
                 .read("bake_first", bake_first)
                 .read("baked", baked)
                 .read("rest", rest)
@@ -1348,56 +1428,122 @@ impl<'a> Look<'a> {
         Ok((block.shading.post, block.own.finish))
     }
 
-    /// Adds a sample to the sums of the frame. Samples in the order 0, 1, 2 ... After 8, 12, 16, 24, 32 ... of them the
-    /// calm parts of the picture go to rest: they take no more samples, and add their mean instead.
+    /// Empty sums for a picture. The value `focus` of the finish sends the samples after the first ones to where the
+    /// noise is. Then a round is not one sample of each pixel, so two things keep all pixels alike: a memory of single
+    /// samples (`still`), and a last pass of the film, which counts the things in each pixel. `state` is that at the
+    /// frame's own tick. `samples` says how good the picture is to be; a planned frame reaches that in fewer rounds,
+    /// so ask [`Sums::rounds`] how many to draw.
+    pub fn sums(
+        &self,
+        g: &mut Graph,
+        size: [u32; 2],
+        samples: u32,
+        state: &FrameState,
+    ) -> Result<Sums, Error> {
+        let sampling = self.finish_values(state)?.1;
+        let mut sums = Sums::new(g, size, samples);
+        let rounds = (samples * 5).div_ceil(8);
+        let alike = sampling.still >= 0.5 || self.film.scene.film.picture.is_some();
+        if let Some(tile) = tile_of(size)
+            && !alike
+            && sampling.focus > 0.0
+            && rounds > FIRST
+        {
+            sums.rounds = rounds;
+            sums.plan = Some(Plan {
+                tile,
+                focus: sampling.focus,
+                starts: g.temp_buffer("first samples of tiles", 4 * (tiles(size, tile) + 1)),
+            });
+        }
+        Ok(sums)
+    }
+
+    /// Adds a round to the sums of the frame. Rounds in the order 0, 1, 2 ...
     pub fn add(&self, g: &mut Graph, seen: &Seen, sums: Sums, m: &Moment) -> Result<(), Error> {
-        let pass = Bind::new(g, "add", &self.ours.add)
-            .constants("add", &[m.size[0], m.size[1], m.sample])
+        let plan = sums.plan.filter(|_| m.sample >= FIRST);
+        let add = Adding {
+            size: m.size,
+            tile: sums.plan.map_or([1, 1], |p| p.tile),
+            sample: m.sample,
+            samples: sums.rounds,
+            first: FIRST,
+        };
+        let kernel = if plan.is_some() {
+            &self.ours.planned
+        } else {
+            &self.ours.add
+        };
+        let mut pass = Bind::new(g, "add", kernel)
+            .constants("add", &add)
             .read("light", seen.light)
-            .read("share", seen.share)
-            .read("resting", sums.resting);
-        if m.sample == 0 {
+            .read("share", seen.share);
+        pass = if m.sample == 0 {
             pass.write("sum", sums.light)
                 .write("share_sum", sums.share)
                 .write("moments", sums.moments)
         } else {
             pass.update("sum", sums.light)
                 .update("share_sum", sums.share)
-                .update("moments", sums.moments)
-        }
-        .threads(m.size);
-        let samples = m.sample + 1;
-        if samples < 8
-            || !(samples.is_power_of_two()
-                || samples.is_multiple_of(3) && (samples / 3).is_power_of_two())
-        {
-            return Ok(());
-        }
-        let (post, sampling) = self.finish_values(m.state)?;
-        if sampling.noise <= 0.0 {
-            return Ok(());
-        }
-        let rest = Resting {
-            size: m.size,
-            samples,
-            // Doubling the samples of a calm part helps less than doubling those of a noisy one. For the smallest
-            // error of the whole picture they stand like its noise, so noisy parts may keep a little more of it.
-            noise: sampling.noise * (samples as f32 / 32.0).sqrt(),
         };
-        let post = list(g, "post", &[post]);
-        let noise = g.temp_buffer("noise of tiles", 4 * tiles(m.size));
-        let threads = m.size.map(|n| n.div_ceil(TILE));
-        Bind::new(g, "rest", &self.ours.noise)
-            .constants("rest", &rest)
+        pass = match plan {
+            Some(plan) => pass.read("starts", plan.starts),
+            None if m.sample > 0 => pass.update("moments", sums.moments),
+            None => pass,
+        };
+        pass.threads(m.size);
+        match sums.plan {
+            Some(plan) if m.sample + 1 == FIRST => self.plan(g, sums, plan, m),
+            _ => Ok(()),
+        }
+    }
+
+    /// Decides after the first rounds where all others go: slang/plan.slang.
+    fn plan(&self, g: &mut Graph, sums: Sums, plan: Plan, m: &Moment) -> Result<(), Error> {
+        let step = plan.step(m.size, sums.rounds, 0);
+        let [wide, high] = [0, 1].map(|i| m.size[i] / plan.tile[i]);
+        let count = tiles(m.size, plan.tile);
+        let post = list(g, "post", &[self.finish_values(m.state)?.0]);
+        let noise = g.temp_buffer("noise of tiles", 4 * count);
+        let wanted = g.temp_buffer("wishes of tiles", 4 * count);
+        let bins = g.temp_buffer("bins of noise", 4 * 256);
+        let scale = g.temp_buffer("scale of wishes", 4);
+        let rows = g.temp_buffer("wishes of rows", 4 * u64::from(high));
+        let rows_before = g.temp_buffer("wishes before rows", 4 * u64::from(high + 1));
+        g.fill(bins, 0);
+        fn pass<'g, 'k>(g: &'g mut Graph, kernel: &'k Kernel, step: &PlanStep) -> Bind<'g, 'k> {
+            Bind::new(g, "plan", kernel).constants("plan", step)
+        }
+        let parts = &self.ours.plan;
+        pass(g, &parts[0], &step)
             .read("moments", sums.moments)
             .read("post", post)
             .write("noise", noise)
-            .threads(threads);
-        Bind::new(g, "rest", &self.ours.rest)
-            .constants("rest", &rest)
+            .threads([wide, high]);
+        pass(g, &parts[1], &step)
             .read("noise", noise)
-            .update("resting", sums.resting)
-            .threads(threads);
+            .write("wanted", wanted)
+            .update("bins", bins)
+            .threads([wide, high]);
+        pass(g, &parts[2], &step)
+            .read("bins", bins)
+            .write("scale", scale)
+            .threads([1, 1]);
+        pass(g, &parts[3], &step)
+            .read("wanted", wanted)
+            .read("scale", scale)
+            .write("rows", rows)
+            .threads([high, 1]);
+        pass(g, &parts[4], &step)
+            .read("rows", rows)
+            .write("rows_before", rows_before)
+            .threads([1, 1]);
+        pass(g, &parts[5], &step)
+            .read("wanted", wanted)
+            .read("scale", scale)
+            .read("rows_before", rows_before)
+            .write("starts", plan.starts)
+            .threads([high, 1]);
         Ok(())
     }
 

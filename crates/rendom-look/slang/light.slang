@@ -1,4 +1,5 @@
 // The light that leaves each hit towards the eye, and the next ray of the path.
+#include "slots.slang"
 #include "bake.slang"
 #if FILM_LIGHT
 #include "film_light.slang"
@@ -52,6 +53,7 @@ float3 no_dot(float3 c, float most)
 void main(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= frame.size)) return;
+    uint2 pixel = pixel_of(id.xy);
     uint at = index_of(id.xy), first = at * frame.places;
     if (rays[at].farthest <= 0.0) return;
     Ray ray = rays[at];
@@ -120,7 +122,7 @@ void main(uint3 id : SV_DispatchThreadID)
     {
         Ray a = asked[first + frame.place_spot];
         float weight;
-        uint which = spot_of(spots, even_here(id.xy, PAIR_FATE).y, weight);
+        uint which = spot_of(spots, even_here(pixel, PAIR_FATE).y, weight);
         float lit = a.farthest > 0.0 ? float(free[first + frame.place_spot]) : 0.0;
         if (which != NONE) arrives += lit * saturate(dot(k.normal, a.way)) * weight * brightness(spot_light(spots[which], h.place));
         if (which != NONE && (FILM_LIGHT || lit > 0.0))
@@ -155,8 +157,8 @@ void main(uint3 id : SV_DispatchThreadID)
     }
     if (frame.bounce >= frame.bounces) return;
 
-    float2 fate = even_here(id.xy, PAIR_FATE);
-    float3 way = chosen_way(k, view, fate.x, even_here(id.xy, PAIR_NEXT));
+    float2 fate = even_here(pixel, PAIR_FATE);
+    float3 way = chosen_way(k, view, fate.x, even_here(pixel, PAIR_NEXT));
     float chance = chance_of(k, way, view);
     if (chance <= 0.0) return;
     float3 all = surface_light(k, way, view) / (PI * chance);
@@ -171,7 +173,7 @@ void main(uint3 id : SV_DispatchThreadID)
     if (k.roughness > 0.3)
     {
         float stay = saturate(8.0 * max(next.carry.r, max(next.carry.g, next.carry.b)));
-        if (even_here(id.xy, PAIR_END).x >= stay) return;
+        if (even_here(pixel, PAIR_END).x >= stay) return;
         next.carry /= stay;
         next.shine /= stay;
     }

@@ -10,7 +10,7 @@ use rendom_geometry::{Field, Geometry, HIT_BYTES, Now, Pieces, Plane, World, sto
 use rendom_gpu::{Buffer, Device, DeviceOptions, Kernel};
 use rendom_graph::{BufferId, Graph, Kernels, Report, Runner};
 use rendom_image::{ColorSpace, Extent2D, Image, PixelFormat};
-use rendom_look::{Film, Look, Moment, Rays, Sums};
+use rendom_look::{Film, Look, Moment, Rays};
 use rendom_motion::Motion;
 use rendom_motion::card::{Joined, Mover};
 use rendom_scene::{Build, Scene, state_at};
@@ -294,7 +294,8 @@ impl<'a> Player<'a> {
             .collect::<Any<_>>()?;
         let mut g = Graph::new(format!("frame {frame}"));
         let mut met = self.geometry.frame(&mut g, &landed)?;
-        let sums = Sums::new(&mut g, size);
+        let sums = self.look.sums(&mut g, size, samples, &first)?;
+        let samples = sums.rounds();
         let rest = g.buffer(self.geometry.rest());
         for sample in 0..samples {
             let tick = sample_tick(open, length, sample);
