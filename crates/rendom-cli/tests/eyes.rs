@@ -1149,12 +1149,12 @@ fn soaked_knob_window_presets_multi_look_shorthand_and_scene_show_defaults() {
 
 #[test]
 fn motion_command_soaked_presets_and_scene_new_draw_at_once() {
-    // 1. `scene new` followed immediately by `frame` draws without another command.
+    // 1. `scene new` followed immediately by `frame` (even without `--scene`) draws without another command.
     let new_dir = tempfile::tempdir().unwrap();
     let created = run_rendom(&["scene", "new", "--name", "at_once", "--by", "laban"], Some(new_dir.path()));
     assert_eq!(created.code, 0, "{}", created.stdout);
     let drawn = run_rendom(
-        &["frame", "--scene", "scene.json", "--at", "0f", "--samples", "4", "--out", "out/f0.png"],
+        &["frame", "--at", "0f", "--samples", "4", "--out", "out/f0.png"],
         Some(new_dir.path()),
     );
     assert_eq!(drawn.code, 0, "{}\n{}", drawn.stdout, drawn.stderr);

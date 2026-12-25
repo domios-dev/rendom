@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const USAGE: &str = "rendom frame --scene FILE --at 20f|1.5|box.hit+0.2 [--time FILE] \
+const USAGE: &str = "rendom frame [--scene FILE] --at 20f|1.5|box.hit+0.2 [--time FILE] \
                      [--quality draft|look|final] [--samples N] [--out FILE] [--linear FILE]";
 
 /// Takes `frame ...`.
@@ -26,7 +26,17 @@ pub fn run(words: &[String]) -> crate::Answer {
     let (first, rest) = words.split_first()?;
     (first == "frame").then(|| Envelope {
         command: "frame".into(),
-        result: Asked::read(rest).and_then(|asked| draw(&asked)),
+        result: Asked::read(rest)
+            .and_then(|asked| draw(&asked))
+            .map_err(|mut err| {
+                if err.code == "clock.outside" && !err.next.contains("clock set end") {
+                    err.next = format!(
+                        "{}; to lengthen film and shot: rendom clock set end SECONDS --shots --by NAME",
+                        err.next
+                    );
+                }
+                err
+            }),
     })
 }
 
@@ -77,7 +87,7 @@ impl Asked {
                     .ok_or_else(|| usage(format!("--samples \"{raw}\" must be an integer >= 1")))?,
             ),
         };
-        let scene = PathBuf::from(scene.ok_or_else(|| usage("--scene is missing".into()))?);
+        let scene = PathBuf::from(scene.unwrap_or_else(|| "scene.json".to_owned()));
         Ok(Self {
             time: time.map(PathBuf::from),
             scene,
@@ -243,14 +253,21 @@ fn frame_at(at: &str, time: &FilmTime) -> Result<u32, Error> {
     };
     let inside = |frame: &u32| time.rate.frame_to_tick(i64::from(*frame)) < time.end;
     u32::try_from(frame).ok().filter(inside).ok_or_else(|| {
+        let last_f = time.rate.tick_to_frame(time.end) - 1;
+        let next = if frame >= 0 {
+            let need = time.rate.frame_to_tick(frame + 1).seconds().ceil().max(1.0) as u64;
+            format!(
+                "the film runs from 0f to {last_f}f ({:.2} s); to lengthen film and shot: rendom clock set end {need} --shots --by NAME",
+                time.end.seconds()
+            )
+        } else {
+            format!("the film runs from 0f to {last_f}f")
+        };
         Error::new(
             Failure::NotFound,
             "clock.outside",
             format!("\"{at}\" is frame {frame}, outside the film"),
-            format!(
-                "the film runs from 0f to {}f",
-                time.rate.tick_to_frame(time.end) - 1
-            ),
+            next,
         )
     })
 }
