@@ -3,7 +3,7 @@
 
 use crate::commands::drawn::{identities, in_words};
 use crate::commands::probe::{SCENE, TIME};
-use crate::commands::scene::{
+use crate::commands::scene::{TRIES, let_others_pass,
     BASE_REV, BY, DRY_RUN, EXPECT_REV, logged, made_already, refused, short, told_already,
 };
 use crate::commands::words::{Words, file, of_store, quoted};
@@ -95,6 +95,14 @@ pub const COMMANDS: &[Command] = &[
                 default: "that of the clock, else one second after the last line",
                 about: "Length of the film.",
             },
+            Arg {
+                name: "--shots",
+                value: "",
+                required: false,
+                unit: "switch",
+                default: "off",
+                about: "With `end SECONDS`, also update the single shot (or the last shot ending at the old end) in scene.json to the new end.",
+            },
             FPS,
             BY,
             BASE_REV,
@@ -127,7 +135,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["clock", "set"],
         topic: "clock",
         summary: "Set a strike, the start of a line, the length of the film, or the approved mix.",
-        usage: "rendom clock set NAME --at T | NAME --on LINE:WORDS [--edge end] [--nth N] [--add SECONDS] | NAME --remove | LINE --start SECONDS | end SECONDS [--fps 24] | mix FILE [--revision N] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
+        usage: "rendom clock set NAME --at T | NAME --on LINE:WORDS [--edge end] [--nth N] [--add SECONDS] | NAME --remove | LINE --start SECONDS | end SECONDS [--fps 24] [--shots] | mix FILE [--revision N] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
         args: &[
             Arg {
                 name: "<name>",
@@ -208,6 +216,14 @@ pub const COMMANDS: &[Command] = &[
                 unit: "number",
                 default: "none",
                 about: "Revision of the mix in the studio.",
+            },
+            Arg {
+                name: "--shots",
+                value: "",
+                required: false,
+                unit: "switch",
+                default: "off",
+                about: "With `end SECONDS`, also update the single shot (or the last shot ending at the old end) in scene.json to the new end.",
             },
             FPS,
             BY,
@@ -475,7 +491,6 @@ fn change(
         return tell(&command, words, &before, &clock, rev, false, Vec::new(), more);
     }
 
-    const TRIES: usize = 8;
     for attempt in 1.. {
         let (rev, text) = store.load().map_err(of_store)?;
         let mut clock = read_clock(&path, &text)?;
@@ -504,6 +519,7 @@ fn change(
             Err(mut error) => {
                 let quicker = error.code == "scene.rev_conflict" && options.expect_rev.is_none();
                 if quicker && attempt < TRIES {
+                    let_others_pass(attempt);
                     continue;
                 }
                 if let Some(message) = conflict_of_lines(&error) {
@@ -608,7 +624,7 @@ fn outdated(scene: &Path, before: &FilmTime, now: &FilmTime) -> String {
     // The frames of both lengths; the most samples of all qualities, since each takes the first of them.
     let shared = 0..total.min(count(before));
     let quality = Quality::named("look").expect("it has a name");
-    let of = |time: &FilmTime| identities(&new, time, &[], &quality, shared.clone()).ok();
+    let of = |time: &FilmTime| identities(&new, time, &[], &[], &quality, shared.clone()).ok();
     let (Some(old), Some(new)) = (of(before), of(now)) else {
         return all("a frame has no shot with one of the two times");
     };
@@ -673,6 +689,115 @@ fn tell(
         false => "rendom clock show".to_owned(),
     };
     Ok((data, vec![next]))
+}
+
+fn read_clock_end(path: &Path) -> Option<Tick> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let val: Value = serde_json::from_str(&text).ok()?;
+    let clock = read_clock(path, &val).ok()?;
+    Some(clock.end)
+}
+
+/// Checks whether the scene has a single shot (or its last shot ended at the old film end) whose
+/// `to` differs from `new_end`. With `--shots`, updates that shot's `to` right along with the
+/// clock; without `--shots`, offers the exact command in `data.shot_note` and `next`.
+fn apply_or_offer_shot_end(
+    words: &Words,
+    old_end: Option<Tick>,
+    new_end: Tick,
+    with_shots: bool,
+    data: &mut Value,
+    next: &mut Vec<String>,
+) -> Result<(), Error> {
+    let scene_path = words.scene();
+    if !scene_path.exists() {
+        return Ok(());
+    }
+    let store = rendom_store::SceneStore::open(&scene_path);
+    let Ok((_rev, scene_val)) = store.load() else {
+        return Ok(());
+    };
+    let Some(shots) = scene_val.get("shots").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    if shots.is_empty() {
+        return Ok(());
+    }
+    let last_idx = shots.len() - 1;
+    let last_shot = &shots[last_idx];
+    let shot_name = last_shot
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("s1")
+        .to_owned();
+    let Some(shot_to) = last_shot.get("to").and_then(Value::as_f64) else {
+        return Ok(());
+    };
+    let shot_from = last_shot.get("from").and_then(Value::as_f64).unwrap_or(0.0);
+    let new_secs = new_end.seconds();
+    if (shot_to - new_secs).abs() < 1e-4 || new_secs <= shot_from {
+        return Ok(());
+    }
+    let ended_at_old = old_end.is_some_and(|old| (shot_to - old.seconds()).abs() < 1e-3);
+    if shots.len() != 1 && !ended_at_old && !with_shots {
+        return Ok(());
+    }
+    if shots.len() != 1 && !ended_at_old && with_shots && shot_to > new_secs {
+        // Multi-shot film whose last shot runs past the new end: also safe to trim on `--shots`.
+    } else if shots.len() != 1 && !ended_at_old && !with_shots {
+        return Ok(());
+    }
+
+    let clean_secs = (new_secs * 1000.0).round() / 1000.0;
+    let clean_val = if (clean_secs - clean_secs.round()).abs() < 1e-6 {
+        json!(clean_secs.round() as i64)
+    } else {
+        json!(clean_secs)
+    };
+    let secs_str = if (clean_secs - clean_secs.round()).abs() < 1e-6 {
+        format!("{}", clean_secs.round() as i64)
+    } else {
+        format!("{clean_secs}")
+    };
+
+    if with_shots {
+        let dry_run = words.has("--dry-run");
+        let by = words.by()?;
+        if !dry_run {
+            let store = rendom_store::SceneStore::open(&scene_path).by(by);
+            let op_text = format!("clock set end {secs_str} --shots");
+            let opts = MutateOptions {
+                dry_run: false,
+                expect_rev: None,
+            };
+            let ops = vec![SceneOp::Set {
+                path: format!("{shot_name}.to"),
+                value: clean_val.clone(),
+            }];
+            store
+                .apply_observed(&ops, &op_text, &opts, &NoopHook, None)
+                .map_err(of_store)?;
+        }
+        data["shot_updated"] = json!({
+            "shot": shot_name,
+            "from_to": shot_to,
+            "to": clean_val,
+            "dry_run": dry_run,
+        });
+        // Re-check scene faults against the updated shot when not dry-run.
+        if !dry_run {
+            data.as_object_mut().expect("object").remove("scene_faults");
+        }
+    } else {
+        let offer = format!("rendom clock set end {secs_str} --shots");
+        data["shot_note"] = json!(format!(
+            "shot \"{shot_name}\" still ends at {shot_to} s while the film ends at {secs_str} s; take the shot along with `{offer}`"
+        ));
+        if !words.has("--dry-run") {
+            next.insert(0, offer);
+        }
+    }
+    Ok(())
 }
 
 fn import(words: &Words) -> Answer {
@@ -747,7 +872,9 @@ fn set(words: &Words) -> Answer {
                 return Err(words.wrong("a film is longer than nothing"));
             }
             let path = clock_path(words);
-            change("set", words, Some(&|| first_clock(&path, end, fps)), &|clock| {
+            let old_end = read_clock_end(&path);
+            let with_shots = words.has("--shots");
+            let (mut data, mut next) = change("set", words, Some(&|| first_clock(&path, end, fps)), &|clock| {
                 clock.end = end;
                 clock.fps = fps.unwrap_or(clock.fps);
                 if let Some(clash) = clock.clashes().into_iter().find(|clash| clash.into == "end") {
@@ -759,7 +886,9 @@ fn set(words: &Words) -> Answer {
                     ));
                 }
                 one("end", json!({"seconds": clock.end.seconds(), "frames": clock.fps.tick_to_frame(clock.end)}))
-            })
+            })?;
+            apply_or_offer_shot_end(words, old_end, end, with_shots, &mut data, &mut next)?;
+            Ok((data, next))
         }
         ([what, mix], []) if what == "mix" => {
             let revision = words.number("--revision")?;

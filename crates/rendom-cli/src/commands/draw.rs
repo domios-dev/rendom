@@ -48,11 +48,20 @@ pub fn resolve_frame(at: &str, time: &FilmTime) -> Result<u32, Error> {
     let frame = time.rate.tick_to_frame(tick);
     let total = total_frames(time)?;
     if frame < 0 || frame >= i64::from(total) {
+        let next = if frame >= i64::from(total) {
+            let need = time.rate.frame_to_tick(frame + 1).seconds().ceil().max(1.0) as u64;
+            format!(
+                "choose a moment from 0f to {}f, or lengthen film and shot: rendom clock set end {need} --shots --by NAME",
+                total - 1
+            )
+        } else {
+            format!("choose a moment from 0f to {}f", total - 1)
+        };
         return Err(Error::new(
             Failure::NotFound,
             "clock.outside",
             format!("\"{at}\" is frame {frame}, outside the film (0f..{}f)", total - 1),
-            format!("choose a moment from 0f to {}f", total - 1),
+            next,
         ));
     }
     Ok(frame as u32)

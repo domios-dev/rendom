@@ -368,6 +368,7 @@ impl<'a> Player<'a> {
                 frame,
                 sample,
                 size,
+                pieces: &[],
             };
             let seen = self
                 .look

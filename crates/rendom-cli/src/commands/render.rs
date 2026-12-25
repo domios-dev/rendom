@@ -42,9 +42,9 @@ const RENDER_ARGS: &[Arg] = &[
     Arg {
         name: "--scene",
         value: "FILE",
-        required: true,
+        required: false,
         unit: "path",
-        default: "none (required)",
+        default: "scene.json in this folder",
         about: "Scene JSON file (schema rendom.scene/1).",
     },
     Arg {
@@ -209,7 +209,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["render", Quality::NAMES[0]],
         topic: "rendering",
         summary: "Render or resume a draft-quality frame sequence through the crash-safe job queue.",
-        usage: "rendom render draft --scene FILE [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        usage: "rendom render draft [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
             command: "rendom render draft --scene scene.json --range 0f..2f --out out/draft",
@@ -225,7 +225,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["render", Quality::NAMES[1]],
         topic: "rendering",
         summary: "Render or resume a look-quality frame sequence through the crash-safe job queue.",
-        usage: "rendom render look --scene FILE [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        usage: "rendom render look [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
             command: "rendom render look --scene scene.json --range 0f..1f --out out/look",
@@ -241,7 +241,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["render", Quality::NAMES[2]],
         topic: "rendering",
         summary: "Render or resume a final-quality frame sequence through the crash-safe job queue.",
-        usage: "rendom render final --scene FILE [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        usage: "rendom render final [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
             command: "rendom render final --scene scene.json --range 0f..2f --out out/final",
@@ -322,9 +322,7 @@ impl Asked {
             }
         }
 
-        let scene = PathBuf::from(
-            scene.ok_or_else(|| usage_error("--scene is required", usage))?,
-        );
+        let scene = PathBuf::from(scene.unwrap_or_else(|| "scene.json".to_owned()));
         let out_dir = out.map_or_else(|| default_out_dir(quality_name), PathBuf::from);
         let job_dir =
             job.map_or_else(|| default_job_dir_for_scene(&out_dir, &scene), PathBuf::from);
@@ -489,7 +487,7 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
     let shaders = renderer.shaders().to_vec();
     log("shader", format!("compiled from {} files", shaders.len()));
 
-    let identities = identities(scene, time, &shaders, &quality, start_frame..end_frame)?;
+    let identities = identities(scene, time, &shaders, renderer.caches(), &quality, start_frame..end_frame)?;
     let frame_specs = (start_frame..end_frame).zip(identities);
     let frame_specs = frame_specs.map(|(frame, own)| FrameSpec::new(frame, kept(&own))).collect();
 

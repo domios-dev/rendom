@@ -63,6 +63,9 @@ pub struct Moment<'a> {
     pub sample: u32,
     /// Width and height of the picture in pixels.
     pub size: [u32; 2],
+    /// Values of the film for single pieces at this moment, one for each row, under the names of their buffers in the
+    /// module `names`. Those of [`Look::piece_values`] have to be there; others do no harm.
+    pub pieces: &'a [(String, BufferId)],
 }
 
 /// Bytes a memory takes for each pixel of one sample: `Remembered` in slang/look.slang.
@@ -861,6 +864,16 @@ impl<'a> Look<'a> {
         from.ease == Ease::Hold || from.camera == to.camera
     }
 
+    /// The buffers with values of single pieces that the looks of the film read, by name. The caller gives them in
+    /// [`Moment::pieces`].
+    pub fn piece_values(&self) -> std::collections::BTreeSet<String> {
+        let films = self.surfaces.iter();
+        let films = films.filter(|(family, _)| matches!(family, Family::Film(_)));
+        let params = films.flat_map(|(_, kernel)| &kernel.layout().params);
+        let names = params.map(|param| param.name.clone());
+        names.filter(|name| name.starts_with("piece_values_")).collect()
+    }
+
     /// Takes over a changed scene. When `compile` keeps its kernels, other values cost next to nothing.
     pub fn update(&mut self, film: Film<'a>, compile: Compile) -> Result<(), Error> {
         *self = Self::new(film, compile)?;
@@ -1147,7 +1160,7 @@ impl<'a> Look<'a> {
                 .update("rays", w.rays)
                 .threads(m.size);
         }
-        let met = self.follow(g, &v, &mut frame, &w, geometry, None);
+        let met = self.follow(g, &v, &mut frame, &w, geometry, m.pieces, None);
 
         let keeps = !matches!(memory, Memory::Off);
         let join = Bind::new(g, "join", &self.ours.join[usize::from(keeps)])
@@ -1235,7 +1248,7 @@ impl<'a> Look<'a> {
                 .write("share", w.share)
                 .write("veil", w.veil)
                 .threads(m.size);
-            let met = self.follow(g, &v, &mut frame, &w, geometry, Some([hits, shown]));
+            let met = self.follow(g, &v, &mut frame, &w, geometry, m.pieces, Some([hits, shown]));
             let pass = Bind::new(g, "bake.sum", &self.ours.bake_sum)
                 .constants("frame", &frame)
                 .constants("cells", &[cells.count, first_cell, BAKE_SAMPLES])
@@ -1416,6 +1429,7 @@ impl<'a> Look<'a> {
 
     /// Follows the paths from their first rays to their end. `start`: hits and surfaces of these rays, if somebody
     /// else has made them; then there is no fog before them either.
+    #[allow(clippy::too_many_arguments)]
     fn follow(
         &self,
         g: &mut Graph,
@@ -1423,6 +1437,7 @@ impl<'a> Look<'a> {
         frame: &mut LookFrame,
         w: &Walk,
         geometry: &impl Rays,
+        pieces: &[(String, BufferId)],
         start: Option<[BufferId; 2]>,
     ) -> Met {
         let Walk {
@@ -1497,6 +1512,11 @@ impl<'a> Look<'a> {
                     .enumerate()
                 {
                     pass = pass.read(name, v.slots[&(number as u32)]);
+                }
+                if let Family::Film(_) = family {
+                    for (name, values) in pieces {
+                        pass = pass.read(name, *values);
+                    }
                 }
                 if *family == Family::Plain {
                     pass.write("shown", shown)

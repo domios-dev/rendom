@@ -355,10 +355,21 @@ impl Unfolded {
 
     /// All table files of the scene, by the names of their objects. All mistakes come at once.
     pub(crate) fn read_tables(&self) -> Result<BTreeMap<String, Table>, Error> {
+        self.read_tables_except(&BTreeSet::new())
+    }
+
+    /// The same, skipping disk reads for objects whose tables are supplied in memory.
+    pub(crate) fn read_tables_except(
+        &self,
+        skip: &BTreeSet<String>,
+    ) -> Result<BTreeMap<String, Table>, Error> {
         let mut tables = BTreeMap::new();
         let mut errors = Vec::new();
         let mut shared: BTreeMap<String, Table> = BTreeMap::new();
         for (name, wanted) in self.wanted()? {
+            if skip.contains(&name) {
+                continue;
+            }
             let table = match shared.get(&wanted.key) {
                 Some(table) => Ok(table.clone()),
                 None => self.table_of(&name, &wanted),
@@ -376,6 +387,9 @@ impl Unfolded {
             let (name, Some(file)) = (name_of(object), table.and_then(|t| t.get("file"))) else {
                 continue;
             };
+            if skip.contains(name) {
+                continue;
+            }
             // A column may be called "file"; only a text is a reference.
             let Some(file) = file.as_str() else { continue };
             let read = || {
@@ -579,6 +593,25 @@ impl Plan {
         let mut scene = self.scene;
         scene["tables"] = lines.into();
         Ok(Made { scene, files })
+    }
+
+    /// Builds every built-in table in `self.jobs` in memory without writing any `.rtab` file to
+    /// disk (used by `--dry-run` to judge built-in tables and their motion overlays in memory).
+    pub fn build_builtins_in_memory(&self) -> Result<BTreeMap<String, Table>, Error> {
+        let mut out = BTreeMap::new();
+        for job in &self.jobs {
+            if let Some(columns) = builtin::make(&job.maker.script, &job.maker.parameters) {
+                let columns = columns.map_err(|mut error| {
+                    error.message = format!("{}: {}", job.objects.join(", "), error.message);
+                    error
+                })?;
+                let tf = finished(job, columns)?;
+                for obj in &job.objects {
+                    out.insert(obj.clone(), tf.columns.clone());
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// The check of the scene, for the new tables together with the build of their objects.

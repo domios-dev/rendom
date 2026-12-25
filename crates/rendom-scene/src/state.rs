@@ -49,6 +49,7 @@ impl ObjectState {
     ///
     /// `operator.no_cpu_version`: an operator of the film moves this solid object, so its place is
     /// known only on the card. From a `stop` or `strike` after it on, the place is known again.
+    /// `operator.not_baked`: it is simulated at this tick, and its place lies in the stored result.
     pub fn space(&self) -> Result<WorldBox, Error> {
         self.space.clone()
     }
@@ -216,7 +217,11 @@ fn space_at(
         )));
     }
     let rest = table.pieces(object.id())?[0];
-    let now = pieces_at(&table, object.id(), graph, strikes, tick)?[0];
+    let now = match pieces_at(&table, object.id(), graph, strikes, tick) {
+        // its place is in the store of the simulation, which this function does not read
+        Err(error) if error.code == "operator.not_baked" => return Ok(Err(error)),
+        now => now?[0],
+    };
     Ok(Ok(WorldBox {
         middle: rest.middle(&now),
         turn: now.turn,

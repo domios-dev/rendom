@@ -1,0 +1,31 @@
+[package]
+name = "rendom-sim"
+description = "Pieces that collide and pile up: calculated once, stored, and read by any frame."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+rendom-cache = { path = "../rendom-cache" }
+rendom-core = { path = "../rendom-core" }
+rendom-motion = { path = "../rendom-motion" }
+rendom-scene = { path = "../rendom-scene" }
+rendom-shader = { path = "../rendom-shader" }
+bincode = { version = "1", optional = true }
+bytemuck = { version = "1", features = ["derive"] }
+rapier3d = { version = "=0.36.1", features = ["parallel", "enhanced-determinism", "serde-serialize"], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[features]
+# The physics. Whoever only draws reads the stored result and does not need it.
+solver = ["dep:rapier3d", "dep:bincode"]
+
+[dev-dependencies]
+tempfile = "3"
+
+[[test]]
+name = "bake"
+required-features = ["solver"]

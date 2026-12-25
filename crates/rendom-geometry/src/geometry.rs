@@ -294,7 +294,9 @@ fn full(path: &Path) -> Result<String> {
 }
 
 /// The film's file as a module of its own, so that its helpers cannot collide with ours.
-fn with_field(source: ShaderSource, field: Option<&Field>) -> Result<ShaderSource> {
+///
+/// Then `import film_field;` gives `fieldAt(place, moment)`. Without a field, `FIELD` is 0.
+pub fn with_field(source: ShaderSource, field: Option<&Field>) -> Result<ShaderSource> {
     let mut source = source.include_dir(rendom_core::SLANG_FOLDER);
     for (name, text) in rendom_shading::slang_files() {
         source = source.with_file(name, text);

@@ -22,7 +22,7 @@ rendom-graph: rendom-gpu rendom-shader
 rendom-output: rendom-files rendom-image
 rendom-check: rendom-image rendom-output
 rendom-clock: rendom-core rendom-files
-rendom-cache: rendom-core
+rendom-cache: rendom-core rendom-files
 rendom-motion: rendom-core rendom-gpu rendom-shader rendom-graph
 rendom-scene: rendom-core rendom-motion
 rendom-layout: rendom-core rendom-scene
@@ -33,7 +33,7 @@ rendom-geometry: rendom-core rendom-gpu rendom-shader rendom-graph rendom-shadin
 rendom-look: rendom-core rendom-scene rendom-gpu rendom-shader rendom-graph rendom-shading
 rendom-dust: rendom-core rendom-gpu rendom-shader rendom-graph
 rendom-sim: rendom-core rendom-scene rendom-motion rendom-cache rendom-gpu rendom-shader rendom-graph
-rendom-render: rendom-core rendom-scene rendom-motion rendom-cache rendom-geometry rendom-look rendom-dust rendom-gpu rendom-shader rendom-graph rendom-image
+rendom-render: rendom-core rendom-scene rendom-motion rendom-cache rendom-sim rendom-geometry rendom-look rendom-dust rendom-gpu rendom-shader rendom-graph rendom-image
 rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-sim rendom-layout rendom-parts rendom-kit rendom-letters rendom-clock rendom-store rendom-sheet rendom-render rendom-gpu rendom-shader rendom-shading rendom-look rendom-graph rendom-image rendom-output rendom-check rendom-jobs
 ```
 
@@ -43,7 +43,8 @@ rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-sim rendo
 | `files` | moving a finished file onto its final name, patient with other programs | anything else | `replace` | - |
 | `motion` | operators: declaration, graph, processor version, Slang | ray structures, drawing | `Operator`, `Graph`, `Motion`, `pieces_at`, `card::Mover`, `copy_to_points` | `operator.` |
 | `scene` | objects, groups, shots, state at a time | relations, revisions, quality | `Scene`, `FrameState`, `state_at` | `scene.` |
-| `cache` | file format and reader of a bake | simulation | `Reader`, `Header` | `cache.` |
+| `cache` | file format, writer and reader of a bake | simulation | `Reader`, `Writer`, `Header` | `cache.` |
+| `sim` | pieces that fall and collide: the plan read from a scene, the solver (feature `solver`), the store beside the scene, and whether it belongs to it | drawing | `open`, `Baked`, `bake`, `Distances` | `bake.` `cache.` |
 | `geometry` * | ray structures, marching, hits, data layers | how pieces move, light | its passes | `geometry.` |
 | `look` * | light, fog, water, sampling plan, post in the frame | materials as such (`shading`) | its passes | `look.` |
 | `dust` * | drawing points, after the tower | how points move | its passes | `dust.` |
@@ -123,6 +124,8 @@ rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-sim rendo
 - **Object space.** In a scene or external table file, every `vec3` column whose name ends in `_place` (except `anchor_place`) is a place in the object's own unturned space, and every `turn` column whose name ends in `_turn` (except `anchor_turn`) is a turn in it — covering `rest_place`, `start_place`, `swap_place`, `rest_turn`, `swap_turn`, and any custom film columns following the rule. `Object::pieces()` and `Object::points()` add `at` and `yaw` once on the processor, so moving or turning an object carries every piece, point and flight along; `lift` stays upright, and `anchor_place`, `anchor_turn` and `pattern_offset` stay in the piece's own space. Motion, geometry and the card always receive places in the world.
 - **External tables.** `table` of pieces or points may be inline or `{"file": "tables/tower_wall.<digest8>.json", "digest": "<sha256>"}` (schema `rendom.table/1`, holding `maker` and `columns`). `Scene::load` loads them through a caller-provided reader and checks `digest` when present.
 - **A film adds a value** by adding a column with a new name. It goes to the card as its own buffer without gaps, with the row as index.
+- **A look reads it** by its name: in `film_surface`, `import names;` gives `piece_heat(hit)` for `heat`, in the type of the value, whether it stands in the table or an operator of the film writes it for each time sample. 0 where there is none: on a field, a plane, or a piece without it. `Hit` carries nothing of it. A name with two types in one film has no function. `rendom-render/src/values.rs` makes the buffers. Columns that only tell an operator of the engine how to move, such as `spin`, are not offered.
+- **"It rests" has two meanings.** `Motion::landed` speaks of places. `Motion::still` also says that no operator writes a value of the film there: a stone that lies still may go on cooling. Whoever keeps light, a bake or a picture asks `still`.
 - **The row on the card** counts through the pieces of all objects, joined in the order of the scene; columns of a film are joined in the same order. `pieces_at` answers for one object and counts from 0.
 - **Order.** Rows of pieces are sorted by `arrive`, so the landed ones are always the first so many: `Motion::new(table, graph, strikes)?.landed(open, close)` counts the rows that are exactly at rest at every tick from `open` to `close`. The row is therefore not a name. Whatever has to stay the same from frame to frame uses `id` or `seed`.
 - **On the card** the built-in columns are packed: `PieceRest` (112 bytes, uploaded once), `PieceNow` (48 bytes, one per time sample), `PointRest` (48), `PointNow` (16). Size 0 means: not there. Ticks have 32 bits there, enough for twelve hours; `When::resolve` refuses a moment beyond them (`clock.outside`).
@@ -187,7 +190,15 @@ One file per object (`rendom-cache`; its first page describes each byte). The he
 - `Reader::open` reads the header only. `stored(7)` reads frame 7 and no other. `at(tick)` reads at most two and keeps the last four, so that the samples of a picture read each frame once.
 - Between stored frames places and numbers go straight, turns go the shorter way at even speed, whole numbers keep the earlier value. Before the first and after the last frame the motion stands still.
 - Wrong or missing bytes, a column twice, or a turn whose length is not 1: `cache.damaged`. Made from other values: `cache.outdated`. Another version: `cache.schema`. None of these gives data.
-- Place and turn take 28 bytes per piece: 100,000 pieces need 2.8 MB for each stored frame.
+- Place and turn take 28 bytes per piece: 100,000 pieces need 2.8 MB for each stored frame. A frame that equals an earlier one takes no room.
+
+**A simulation** is the operator `simulate`, always the last node. Up to its moment `at`, that tick included, the nodes before it move the pieces; afterwards their places come from the store. Objects whose nodes have the same name fall together. `docs/simulation.md` has the solver, the numbers and the limits.
+
+- `rendom bake` is the only place that calculates. It writes `baked/<name>/` beside the scene: one cache for each object and second, the state at the end of each second, and last of all `bake.json`. Without that file nothing counts. Each second has a digest of all before it, so a longer simulation keeps its beginning, and a killed one goes on.
+- `rendom_sim::open(scene, time, folder)` is the only place that says whether a store belongs to a scene. `Renderer::new` asks it and refuses a missing, damaged or outdated one (`cache.missing`, `cache.damaged`, `cache.outdated`); `Renderer::caches` goes into `FrameInputs::caches`.
+- It depends on values at `at` and nothing else: start of each piece (place, turn, speed, spin, size, shape), what stands in the way, the knobs, `rendom_sim::SOLVER`. Times count from `at`. So camera, light, looks and a moved strike keep it.
+- The card is asked once for the film's distance field (`rendom_render::field::Field`). The solver runs on the processor and gives the same bits with any number of threads.
+- On the processor `Motion::with_stored` hands in the stored places; without them a moment after `at` is `operator.not_baked`. A simulated piece never counts as landed, but a pile that lies still is remembered like everything that stands.
 
 ## 7. Hits and film shaders
 
@@ -403,6 +414,8 @@ All allow commercial use. What these libraries bring along is under MIT, Apache-
 - Zlib, Apache-2.0 or MIT: bytemuck, fontdue
 - BSD-3-Clause: exr
 - The licence of the DejaVu fonts, beside them in `rendom-sheet/assets/fonts`
+- Apache-2.0: rapier3d and parry3d (the physics of `rendom bake`, linked as libraries; whoever only draws does not call them)
+- MIT: bincode
 - Apache-2.0 with LLVM exception: Slang 2026.24.2, a tool outside the repository
 
 Foreign code: the mixing step of the random numbers follows the finalizer of MurmurHash3 (aappleby/smhasher, public domain), noted in both files.

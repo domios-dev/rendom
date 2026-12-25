@@ -6,7 +6,6 @@ Place objects by relations (`on`, `left_of`, `front_of`), by screen position (`s
 
 ```sh gpu
 rendom scene new --name place_demo --by anna
-rendom clock set end 2 --by anna
 rendom scene add keep class=tower size=[8,8,20] on=ground --by anna
 rendom scene add west class=wall size=[6,6,11] on=ground left_of=keep gap=2 yaw=30 --by anna
 rendom frame --scene scene.json --at 0f

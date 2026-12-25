@@ -16,7 +16,6 @@ set s1.camera {} s1.camera.eye_z 24 s1.camera.round 22 s1.camera.vfov 42 s1.came
 
 ```sh gpu
 rendom scene new --name parts_demo --by anna
-rendom clock set end 2 --by anna
 rendom scene apply tower.txt --by anna
 rendom scene repeat row --count 3 --along x --gap 3 --by anna
 rendom frame --scene scene.json --at 0f

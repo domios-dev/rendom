@@ -202,6 +202,7 @@ pub fn show(words: &Words) -> Answer {
         "groups": groups,
         "parts": parts,
         "looks": keys(scene, "looks"),
+        "piece_values": piece_values(&laid.solved.scene, &|_| true),
         "looks_not_described": laid.undescribed_looks().into_keys().collect::<Vec<_>>(),
         "shots": shots.collect::<Vec<_>>(),
         "warnings": warnings,
@@ -216,6 +217,23 @@ pub fn show(words: &Words) -> Answer {
     }
     let first = names(scene, "objects").last().map(|name| format!("rendom scene show {name}"));
     Ok((tidy(data), first.into_iter().collect()))
+}
+
+/// What a look of the film can ask of the pieces of these objects, with the function it writes for it.
+fn piece_values(scene: &rendom_scene::Scene, of: &dyn Fn(&str) -> bool) -> Map<String, Value> {
+    let mut all = Map::new();
+    for object in scene.objects.iter().filter(|object| of(object.name.as_str())) {
+        let values: Vec<String> = rendom_render::values::of_object(scene, object)
+            .iter()
+            .map(|(name, kind)| {
+                format!("{} piece_{}(hit)", rendom_render::values::slang(*kind), rendom_render::values::word(name))
+            })
+            .collect();
+        if !values.is_empty() {
+            all.insert(object.name.to_string(), json!(values));
+        }
+    }
+    all
 }
 
 fn show_one(
@@ -240,6 +258,10 @@ fn show_one(
         if let Some(part) = written["part"].as_str() {
             data["knobs"] = short(&scene["parts"][part]["with"]);
             next.push(format!("rendom scene show {part}"));
+        }
+        let values = piece_values(&laid.solved.scene, &|one| laid.owner(one) == name);
+        if !values.is_empty() {
+            data["piece_values"] = json!(values);
         }
         let target_names = vec![name.to_owned()];
         let tints = crate::commands::knobs::detect_table_tints(
