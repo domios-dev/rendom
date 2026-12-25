@@ -1,6 +1,13 @@
 // One hit for each ray: the nearest of pieces, planes and field.
 #include "world.slang"
 RWStructuredBuffer<Hit> hits;
+// SKINS 1: a look asks which triangle of a mesh was met, and where.
+#ifndef SKINS
+#define SKINS 0
+#endif
+#if SKINS
+RWStructuredBuffer<uint2> skins;
+#endif
 #if SHAPES
 StructuredBuffer<Hit> before;     // where the rays come from, if `goes_on` says so
 #endif
@@ -73,6 +80,21 @@ void main(uint3 id : SV_DispatchThreadID)
 #if COPY_BITS
             PieceRest r = restOf(piece.row);
             PieceNow n = pieceAt(pieceRow(piece.row), piece.at_rest);
+            float3 shift = float3(0.0);
+#if MESHES
+            if (isMesh(piece.row))
+            {
+                meshFace(ownRay(ray, piece.row, piece.at_rest), piece.row, piece.triangle, piece.shares, piece.normal, shift);
+                float3 way = shift;
+                if (isInCopy(piece.row))
+                {
+                    Copied c = copiedAt(piece.row, piece.at_rest);
+                    way = rotate(c.body.rest_turn, shift) * c.grown;
+                }
+                way = rotate(n.turn, way);
+                place += isInCopy(piece.row) ? leanBy(copy_rest[pieceRow(piece.row)].lean, way) : way;
+            }
+#endif
             hit.normal = rotate(n.turn, piece.normal);
             hit.pattern_point = patternPoint(r, n, place);
             if (isInCopy(piece.row))
@@ -80,20 +102,38 @@ void main(uint3 id : SV_DispatchThreadID)
                 Copied c = copiedAt(piece.row, piece.at_rest);
                 OwnRay own = ownRay(ray, piece.row, piece.at_rest);
                 hit.normal = normalOf(c, piece.normal);
-                hit.pattern_point = rotateBack(r.anchor_turn, own.from + own.way * most - r.anchor_place);
+                hit.pattern_point = rotateBack(r.anchor_turn, own.from + own.way * most + shift - r.anchor_place);
                 n.turn = turnOf(n.turn, c.body.rest_turn);
             }
 #else
             PieceRest r = rest[piece.row];
             PieceNow n = pieceAt(piece.row, piece.at_rest);
+#if MESHES
+            if (isMesh(piece.row))
+            {
+                float3 shift;
+                meshFace(ownRay(ray, piece.row, piece.at_rest), piece.row, piece.triangle, piece.shares, piece.normal, shift);
+                place += rotate(n.turn, shift);
+            }
+#endif
             hit.normal = rotate(n.turn, piece.normal);
             hit.pattern_point = patternPoint(r, n, place);
+#endif
+#if MESHES
+            if (isMesh(piece.row)) hit.normal = facingRay(hit.normal, ray.way);
 #endif
             hit.object = r.object;
             hit.piece = r.id;
             hit.pattern_offset = r.pattern_offset;
             hit.seed = r.seed;
             hit.colour = r.colour;
+#if MESHES
+            if (isMesh(piece.row)) hit.colour *= meshColour(piece.row, piece.triangle, piece.shares);
+#if SKINS
+            uint2 shares = uint2(saturate(piece.shares) * 65535.0 + 0.5);
+            if (inside) skins[at] = uint2(piece.triangle, shares.x | shares.y << 16);
+#endif
+#endif
             hit.row = piece.row;
             hit.turn = turnAfter(n.turn, r.anchor_turn);
         }

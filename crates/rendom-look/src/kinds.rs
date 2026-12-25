@@ -19,6 +19,17 @@ param_block! {
     }
 }
 param_block! {
+    /// What a file of triangles says of its own surface, and how it is changed.
+    Mesh {
+        tint:      colour "linear", 0.0 to 4.0, [[1.0, 1.0, 1.0]], "multiplies the colours of the file";
+        roughness: number "times", 0.0 to 4.0, [1.0], "multiplies the roughness of the file";
+        glow:      number "times", 0.0 to 25.0, [1.0], "multiplies what glows in the file; 0 puts it out";
+        mirror:    number "share", 0.0 to 0.2, [0.04], "how much it mirrors, seen from straight above";
+        chalk:     number "share", 0.0 to 1.0, [0.0], "how flat and dusty the colour looks from the side";
+        snow:      number "share", 0.0 to 1.0, [0.0], "snow on what looks up: 0 none, 0.5 on flat places, 1 on roofs as well";
+    }
+}
+param_block! {
     /// A light far away: all its rays run the same way.
     Far {
         //                 unit                      range              key                  rim
@@ -179,6 +190,7 @@ param_set! {
     /// The values of this crate; those of the materials and of the finish are in `rendom_shading::Look`.
     Own {
         plain: Plain[0],
+        mesh: Mesh[0],
         slate: Cover[0],
         honey: Cover[0],
         rock: Cover[0],
@@ -241,7 +253,7 @@ pub const SCREEN: &str = "material.screen";
 pub const DUST: &str = "material.dust";
 
 /// Every kind.
-pub const KINDS: [LookKind; 18] = [
+pub const KINDS: [LookKind; 19] = [
     kind(
         "material.slate",
         "slate",
@@ -328,6 +340,12 @@ pub const KINDS: [LookKind; 18] = [
         "plain",
         "one colour without a pattern",
         &["colour", "roughness", "glow"],
+    ),
+    kind(
+        rendom_scene::OWN_COLOURS,
+        "mesh",
+        "the colours, roughness, glow and pictures of a .glb file; a mesh without a look has it",
+        &["tint", "roughness", "glow"],
     ),
     kind(
         "material.dust",
@@ -587,6 +605,14 @@ pub(crate) fn alike(a: &str, b: &str) -> usize {
     start + 3 * part
 }
 
+/// The three of these names that are written most like this one.
+pub fn nearest<'a>(name: &str, known: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut known: Vec<&str> = known.collect();
+    known.sort_by_key(|k| (edit_distance(k, name), *k));
+    known.truncate(3);
+    known
+}
+
 /// Levenshtein edit distance (ASCII-lowercased), for ranking nearest knob and kind names.
 pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
     let a: Vec<u8> = a.bytes().map(|c| c.to_ascii_lowercase()).collect();
@@ -697,6 +723,8 @@ pub fn flat_colour(look: &Look) -> Option<([f32; 3], bool)> {
         "material.pane" => return Some(([1.0, 0.72, 0.38], true)),
         SCREEN => return Some(([0.62, 0.78, 1.0], true)),
         "material.water" => return Some(([0.02, 0.05, 0.07], false)),
+        // the hits bring the colours of the file
+        rendom_scene::OWN_COLOURS => return Some((value("tint")?, false)),
         _ => {}
     }
     if let (Some(light), Some(dark)) = (value("colour_light"), value("colour_dark")) {
@@ -785,15 +813,16 @@ pub fn check(scene: &Scene) -> Vec<Error> {
             ));
         }
     }
-    for object in scene.objects.iter().chain(scene.model_objects()) {
-        if let Some(look) = scene.looks.get(&object.look)
+    let things = scene.objects.iter().chain(scene.model_objects());
+    for (object, name) in things.flat_map(|object| object.looks().map(move |look| (object, look))) {
+        if let Some(look) = scene.looks.get(name)
             && !look.kind.as_str().starts_with("material.")
         {
             errors.push(refused(
                 "look.no_material",
                 format!(
                     "\"{}\" is made of \"{}\", which is a {}",
-                    object.name, object.look, look.kind
+                    object.name, name, look.kind
                 ),
                 "give the object a look whose kind begins with material.".into(),
             ));

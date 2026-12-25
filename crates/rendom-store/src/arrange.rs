@@ -1659,7 +1659,7 @@ fn preserve_object_seed(obj: &mut Map<String, Value>, old_name: &str) -> KeptSee
     let (table, solid) = match kind {
         Some("field") if has("shape") && has("seed") => return KeptSeed::Nothing,
         Some("field") if has("shape") => ("extra", true),
-        None | Some("solid" | "letters") => ("extra", true),
+        None | Some("solid" | "letters" | "mesh") => ("extra", true),
         Some("pieces" | "points") => ("table", false),
         Some(_) => return lost("a plane or a field takes its seed from its name, and there is no place to write it"),
     };

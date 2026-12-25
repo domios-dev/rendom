@@ -317,15 +317,21 @@ pub fn solve(layout: &LayoutScene, strikes: &Strikes) -> Result<SolvedLayout, Er
     let mut plain_objects = Vec::with_capacity(layout.objects.len());
 
     for o in &layout.objects {
-        let look_name = o.look.clone().unwrap_or_else(|| default_look_name.clone());
-        looks.entry(look_name.clone()).or_insert_with(|| Look {
-            kind: Name::new("material.plain").expect("valid literal name"),
-            surface: None,
-            lights: None,
-            behind: None,
-            picture: Vec::new(),
-            values: BTreeMap::new(),
-        });
+        // a mesh without a look has the colours of its file
+        let (default_look_name, kind) = match o.build {
+            rendom_scene::Build::Mesh { .. } => (rendom_scene::own_colours(), rendom_scene::OWN_COLOURS),
+            _ => (default_look_name.clone(), "material.plain"),
+        };
+        let look_name = match &o.look {
+            None => {
+                looks.entry(default_look_name.clone()).or_insert_with(|| Look::plain(kind));
+                default_look_name
+            }
+            Some(name) => {
+                looks.entry(name.clone()).or_insert_with(|| Look::plain("material.plain"));
+                name.clone()
+            }
+        };
         let c = centres[&o.name];
         let s = sizes[&o.name];
         plain_objects.push(Object {

@@ -764,7 +764,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["table", "break"],
         topic: "breaking",
-        summary: "Cut a thing into parts that fit together exactly, and throw them with a blow.",
+        summary: "Cut a thing into parts that fit together, and throw them with a blow.",
         usage: BREAK_USAGE,
         args: BREAK_ARGS,
         example: Example {

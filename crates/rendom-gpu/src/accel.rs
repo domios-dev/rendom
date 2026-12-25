@@ -32,8 +32,29 @@ pub struct Mesh {
     pub asked: u32,
 }
 
+impl Mesh {
+    fn check(&self, name: &str) -> Result<()> {
+        let triangles = u64::from(self.triangles) + u64::from(self.asked);
+        if self.corners.size() >= u64::from(self.corner_count) * 12 && self.indices.size() >= triangles * 12 {
+            return Ok(());
+        }
+        Err(Error::new(
+            "gpu.mesh_size",
+            format!(
+                "The buffers of the mesh '{name}' are smaller than its {} corners and {triangles} triangles",
+                self.corner_count
+            ),
+            "Corners are three f32 without padding, indices are u32, three for each triangle.",
+        ))
+    }
+}
+
 pub(crate) enum Kind {
     Mesh(Mesh),
+    /// A mesh for ever: [`Device::packed_meshes`] builds it, lets the card write it anew without gaps, and forgets what
+    /// it was made of.
+    Packing(Mesh),
+    Packed,
     Instances { most: u32, shapes: Vec<Accel> },
 }
 
@@ -49,7 +70,8 @@ pub(crate) struct AccelInner {
     addr: u64,
     bytes: u64,
     _store: BufferInner,
-    pub scratch: BufferInner,
+    /// Room for building; a packed one is never built again.
+    pub scratch: Option<BufferInner>,
     pub touched: Mutex<Touched>,
 }
 
@@ -65,7 +87,7 @@ impl Kind {
         count: u32,
     ) -> Vec<(vk::AccelerationStructureGeometryKHR<'static>, u32)> {
         let first = self.geometry(instances);
-        let Kind::Mesh(m) = self else {
+        let (Kind::Mesh(m) | Kind::Packing(m)) = self else {
             return vec![(first, count)];
         };
         let mut parts = vec![(first, m.triangles)];
@@ -80,7 +102,8 @@ impl Kind {
     fn geometry(&self, instances: u64) -> vk::AccelerationStructureGeometryKHR<'static> {
         let g = vk::AccelerationStructureGeometryKHR::default().flags(vk::GeometryFlagsKHR::OPAQUE);
         match self {
-            Kind::Mesh(m) => g.geometry_type(vk::GeometryTypeKHR::TRIANGLES).geometry(
+            Kind::Packed => g,
+            Kind::Mesh(m) | Kind::Packing(m) => g.geometry_type(vk::GeometryTypeKHR::TRIANGLES).geometry(
                 vk::AccelerationStructureGeometryDataKHR {
                     triangles: vk::AccelerationStructureGeometryTrianglesDataKHR::default()
                         .vertex_format(vk::Format::R32G32B32_SFLOAT)
@@ -101,7 +124,9 @@ impl Kind {
     }
     pub fn ty(&self) -> vk::AccelerationStructureTypeKHR {
         match self {
-            Kind::Mesh(_) => vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,
+            Kind::Mesh(_) | Kind::Packing(_) | Kind::Packed => {
+                vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL
+            }
             Kind::Instances { .. } => vk::AccelerationStructureTypeKHR::TOP_LEVEL,
         }
     }
@@ -109,6 +134,10 @@ impl Kind {
     pub fn flags(&self) -> vk::BuildAccelerationStructureFlagsKHR {
         match self {
             Kind::Mesh(_) => vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE,
+            Kind::Packing(_) | Kind::Packed => {
+                vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE
+                    | vk::BuildAccelerationStructureFlagsKHR::ALLOW_COMPACTION
+            }
             Kind::Instances { .. } => vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_BUILD,
         }
     }
@@ -124,20 +153,51 @@ pub const UNIT_BOX_SIDES: [u32; 36] = [
 impl Device {
     /// Room for a structure over the triangles of a mesh. Build it with `Commands::build` or in a pass list.
     pub fn mesh_accel(&self, name: &str, mesh: Mesh) -> Result<Accel> {
-        if mesh.corners.size() < mesh.corner_count as u64 * 12
-            || mesh.indices.size() < (mesh.triangles as u64 + mesh.asked as u64) * 12
-        {
-            return Err(Error::new(
-                "gpu.mesh_size",
-                format!(
-                    "The buffers of the mesh '{name}' are smaller than its {} corners and {} triangles",
-                    mesh.corner_count, mesh.triangles + mesh.asked
-                ),
-                "Corners are three f32 without padding, indices are u32, three for each triangle.",
-            ));
-        }
+        mesh.check(name)?;
         let n = mesh.triangles;
         self.accel(name, Kind::Mesh(mesh), n)
+    }
+
+    /// Structures over meshes that are built once and hit often, ready to use: no gaps are left in them, and neither
+    /// room for building nor the meshes themselves are kept. Waits for the card.
+    pub fn packed_meshes(&self, meshes: Vec<(String, Mesh)>) -> Result<Vec<Accel>> {
+        let mut all = Vec::new();
+        // a few at a time, so that the room for building does not grow with their number
+        let mut rest = meshes.into_iter().peekable();
+        while rest.peek().is_some() {
+            let (mut some, mut triangles) = (Vec::new(), 0);
+            while let Some((name, mesh)) = rest.next_if(|(_, m)| some.is_empty() || triangles + m.triangles < 4_000_000) {
+                mesh.check(&name)?;
+                triangles += mesh.triangles + mesh.asked;
+                let n = mesh.triangles;
+                some.push(self.accel(&name, Kind::Packing(mesh), n)?);
+            }
+            all.extend(self.pack(&some)?);
+        }
+        Ok(all)
+    }
+
+    fn pack(&self, loose: &[Accel]) -> Result<Vec<Accel>> {
+        let core = &self.0.core;
+        let mut commands = self.commands()?;
+        for accel in loose {
+            commands.build(accel, None)?;
+        }
+        let sizes = commands.packed_sizes(loose)?;
+        let work = self.submit(commands)?;
+        self.wait(&work, "build meshes")?;
+        let sizes = sizes.read()?;
+        let mut packed = Vec::new();
+        let mut commands = self.commands()?;
+        for (from, size) in loose.iter().zip(sizes) {
+            let store = core.buffer(from.name(), size, Memory::Device)?;
+            let to = self.accel_in(from.name(), Kind::Packed, store, size, None)?;
+            commands.pack(from, &to);
+            packed.push(to);
+        }
+        let work = self.submit(commands)?;
+        self.wait(&work, "pack meshes")?;
+        Ok(packed)
     }
 
     /// Room for a structure over at most `most` placed shapes. `shapes` are all shapes the instances may point to.
@@ -187,18 +247,33 @@ impl Device {
                 &counts,
                 &mut s,
             );
-            let store = core.buffer(name, s.acceleration_structure_size, Memory::Device)?;
-            let scratch = core.buffer(
-                &format!("{name} (scratch)"),
-                s.build_scratch_size + core.scratch_align,
-                Memory::Device,
-            )?;
+        }
+        let size = s.acceleration_structure_size;
+        let store = core.buffer(name, size, Memory::Device)?;
+        let scratch = core.buffer(
+            &format!("{name} (scratch)"),
+            s.build_scratch_size + core.scratch_align,
+            Memory::Device,
+        )?;
+        self.accel_in(name, kind, store, size, Some(scratch))
+    }
+
+    fn accel_in(
+        &self,
+        name: &str,
+        kind: Kind,
+        store: BufferInner,
+        size: u64,
+        scratch: Option<BufferInner>,
+    ) -> Result<Accel> {
+        let core = &self.0.core;
+        unsafe {
             let handle = core
                 .accel
                 .create_acceleration_structure(
                     &vk::AccelerationStructureCreateInfoKHR::default()
                         .buffer(store.buf)
-                        .size(s.acceleration_structure_size)
+                        .size(size)
                         .ty(kind.ty()),
                     None,
                 )
@@ -213,7 +288,7 @@ impl Device {
                 kind,
                 handle,
                 addr,
-                bytes: store.size + scratch.size,
+                bytes: store.size + scratch.as_ref().map_or(0, |s| s.size),
                 _store: store,
                 scratch,
                 touched: Mutex::default(),

@@ -106,7 +106,7 @@ fn ask(world: &World, now: PieceNow, landed: usize, rays: &[Ray]) -> (Vec<Vec<Hi
         match before {
             None => frame.trace(&mut g, list, hits, [count, 1], false),
             Some(before) => frame.trace_on(&mut g, before, list, hits, [count, 1], false),
-        }
+        };
         before = Some(hits);
         g.pass("follow", kernels.get(follow))
             .read("hits", hits)

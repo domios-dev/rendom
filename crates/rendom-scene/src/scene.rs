@@ -170,7 +170,8 @@ pub struct Object {
     /// Turn around Z in degrees, counterclockwise seen from above.
     #[serde(default)]
     pub yaw: f32,
-    /// Name of its material in [`Scene::looks`].
+    /// Name of its material in [`Scene::looks`]. A mesh without one has the colours of its file: [`own_colours`].
+    #[serde(default = "own_colours")]
     pub look: Name,
     /// Which rays meet it. A distance field is always seen by both.
     #[serde(default, skip_serializing_if = "Seen::is_both")]
@@ -184,6 +185,14 @@ pub struct Object {
     #[serde(default)]
     pub build: Build,
 }
+
+/// The look of a mesh that names none. Whoever describes it in the scene changes all such meshes.
+pub fn own_colours() -> Name {
+    Name::new("mesh_colours").expect("a good name")
+}
+
+/// The kind of look that shows a mesh as its file says.
+pub const OWN_COLOURS: &str = "material.mesh";
 
 fn yes() -> bool {
     true
@@ -280,6 +289,29 @@ pub enum Build {
         extra: Table,
         /// How they move.
         #[serde(default)]
+        operators: Graph,
+    },
+    /// Triangles from a glTF file, which fill the box of the object: Z is up and its front looks to -Y, whatever the
+    /// file says. It is stored once, however often it stands in the film. For everybody but rays it is its box, and it
+    /// moves as a solid does.
+    Mesh {
+        /// Its place, relative to the scene file: `.glb`, or `.gltf` with what lies beside it.
+        file: String,
+        /// SHA-256 of the file and its neighbours, from `rendom scene mesh show`. Another file under this name is refused.
+        digest: Digest,
+        /// Looks for some of its parts, by the name of a node, of a material, or `node/material`, in small letters with
+        /// `_` for everything else: `{"leaves": "leaf"}`. All others have the look of the object.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        parts: BTreeMap<String, Name>,
+        /// When its form changes, if the file holds one for each of several moments: the first tick of each, from the
+        /// start of the film. As the file says it; `rendom scene mesh add` writes them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ticks: Vec<Tick>,
+        /// As for [`Build::Solid`].
+        #[serde(default, skip_serializing_if = "no_columns")]
+        extra: Table,
+        /// How it moves.
+        #[serde(default, skip_serializing_if = "no_nodes")]
         operators: Graph,
     },
     /// The flat top of the object's box, such as water or a table.
@@ -390,6 +422,18 @@ pub const BANDS: &str = "bands";
 pub const MOST_BANDS: usize = 8;
 
 impl Look {
+    /// A look of this kind with its default values.
+    pub fn plain(kind: &str) -> Self {
+        Self {
+            kind: Name::new(kind).expect("a kind is a name"),
+            surface: None,
+            lights: None,
+            behind: None,
+            picture: Vec::new(),
+            values: BTreeMap::new(),
+        }
+    }
+
     /// Its [`BANDS`]: red, green, blue and the light at which each begins, always [`MOST_BANDS`] rows; those that nobody
     /// has written begin above 1.
     pub fn bands(&self) -> Option<&[f32]> {
@@ -710,6 +754,15 @@ impl Scene {
 }
 
 impl Object {
+    /// The looks it is made of: its own, and those of the parts of a mesh.
+    pub fn looks(&self) -> impl Iterator<Item = &Name> {
+        let parts = match &self.build {
+            Build::Mesh { parts, .. } => Some(parts.values()),
+            _ => None,
+        };
+        std::iter::once(&self.look).chain(parts.into_iter().flatten())
+    }
+
     /// Its number on the card.
     pub fn id(&self) -> ObjectId {
         self.name.object_id()
@@ -726,6 +779,9 @@ impl Object {
         match &self.build {
             Build::Solid { extra, operators }
             | Build::Letters {
+                extra, operators, ..
+            }
+            | Build::Mesh {
                 extra, operators, ..
             }
             | Build::Field {
@@ -904,6 +960,23 @@ impl Scene {
         load_scene(&file_label, &text, Some(&mut read), Some(folder))
     }
 
+    /// The ticks at which the triangles of an object, or of a model it copies, become others, in the order of time.
+    pub fn changes(&self, object: &Object) -> Vec<Tick> {
+        let own = |object: &Object| match &object.build {
+            // from the beginning on the first form stands there
+            Build::Mesh { ticks, .. } => ticks.iter().skip(1).copied().collect(),
+            _ => Vec::new(),
+        };
+        let Build::Copies { of, .. } = &object.build else {
+            return own(object);
+        };
+        let models = of.iter().filter_map(|name| self.models.get(name));
+        let mut all: Vec<Tick> = models.flatten().flat_map(own).collect();
+        all.sort();
+        all.dedup();
+        all
+    }
+
     /// The objects in the order of their names. Whatever is drawn is joined in this order, so the order in the text of a
     /// scene has no say in a picture: it would decide which of two stones that touch is met.
     pub fn by_name(&self) -> Vec<&Object> {
@@ -936,6 +1009,11 @@ impl Scene {
     /// Measures the models and tells the copies. Whoever builds or changes a scene in memory calls it before
     /// [`Scene::check`]; reading a scene does it.
     pub fn settle(&mut self) {
+        let own = own_colours();
+        let bare = |object: &Object| object.look == own && matches!(object.build, Build::Mesh { .. });
+        if self.objects.iter().chain(self.model_objects()).any(bare) {
+            self.looks.entry(own).or_insert_with(|| Look::plain(OWN_COLOURS));
+        }
         let sizes: BTreeMap<&Name, Vec3> = self
             .models
             .iter()

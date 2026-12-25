@@ -89,6 +89,7 @@ impl Heap {
                     list: &self.list,
                     letters: None,
                     form: None,
+                    mesh: None,
                 },
             }],
             planes: floor.into_iter().collect(),
@@ -457,7 +458,7 @@ fn through(
         match before {
             None => now.trace(&mut g, list, hits, SIZE, false),
             Some(before) => now.trace_on(&mut g, before, list, hits, SIZE, false),
-        }
+        };
         let pass = g
             .pass("glass", &glass)
             .constants("params", &[count, leg, legs])
