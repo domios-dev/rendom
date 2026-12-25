@@ -78,14 +78,16 @@ pub struct Options {
     pub cell: f32,
     /// How far the surface may move to save triangles, in metres. 0 keeps all.
     pub keep: f32,
+    /// How far a normal may turn for that, in degrees.
+    pub turn: f32,
     /// Random places in each direction for the measure of the error.
     pub probes: usize,
 }
 
 impl Options {
-    /// A cell, and a tenth of it to save triangles.
+    /// A cell, and a tenth of it and four degrees to save triangles.
     pub fn new(cell: f32) -> Self {
-        Self { cell, keep: 0.1 * cell, probes: 40_000 }
+        Self { cell, keep: 0.1 * cell, turn: 4.0, probes: 40_000 }
     }
 }
 
@@ -153,7 +155,7 @@ pub fn bake_painted(
         let places: Vec<(Vec3, Vec3)> = full.places.iter().copied().zip(full.normals.iter().copied()).collect();
         full.colours = painter(&places)?;
     }
-    let mesh = mesh::fewer(&full, options.keep);
+    let mesh = mesh::fewer(&full, options.keep, options.turn, options.cell);
     tell(&format!("{before} triangles, {} after flat places were joined", mesh.corners.len()));
     let error = measure::measure(&mut form, &mesh, &surface, options)?;
     Ok(Baked { mesh, error, before, asked: form.asked })

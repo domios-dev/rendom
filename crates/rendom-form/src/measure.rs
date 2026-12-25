@@ -1,6 +1,6 @@
 //! How far the triangles lie from the function, in both directions.
 
-use crate::contour::{Surface, onto, slopes};
+use crate::contour::{Surface, normals, onto, slopes};
 use crate::{Form, Mesh, Options};
 use rayon::prelude::*;
 use rendom_core::Error;
@@ -21,6 +21,10 @@ pub struct Measured {
     pub missed: f32,
     /// The share of places on the function that are farther than half a cell from any triangle.
     pub lost: f32,
+    /// Degrees between the normal of the triangles and that of the function at the same place: 99 of 100 are smaller.
+    pub turned: f32,
+    /// The share of the surface where it is more than [`Options::turn`]. No distance tells of it, a look with bands does.
+    pub bent: f32,
 }
 
 pub(crate) fn measure(form: &mut dyn Form, mesh: &Mesh, surface: &Surface, options: &Options) -> Result<Measured, Error> {
@@ -37,7 +41,7 @@ pub(crate) fn measure(form: &mut dyn Form, mesh: &Mesh, surface: &Surface, optio
         sums.push(all);
     }
     let chance = |n: usize, k: u32| unit(of_element(of_element(77, n as u32), k));
-    let on: Vec<Vec3> = (0..count)
+    let (on, own): (Vec<Vec3>, Vec<Vec3>) = (0..count)
         .map(|n| {
             let at = (n as f64 + f64::from(chance(n, 0))) / count as f64 * all;
             let face = sums.partition_point(|sum| *sum < at).min(sums.len() - 1);
@@ -46,9 +50,11 @@ pub(crate) fn measure(form: &mut dyn Form, mesh: &Mesh, surface: &Surface, optio
             if u + v > 1.0 {
                 (u, v) = (1.0 - u, 1.0 - v);
             }
-            add(a, add(scale(sub(b, a), u), scale(sub(c, a), v)))
+            let [na, nb, nc] = mesh.corners[face].map(|corner| mesh.normals[corner as usize]);
+            let normal = add(scale(na, 1.0 - u - v), add(scale(nb, u), scale(nc, v)));
+            (add(a, add(scale(sub(b, a), u), scale(sub(c, a), v))), normal)
         })
-        .collect();
+        .unzip();
     let mut there = on.clone();
     onto(form, &mut there, cell, 4.0 * cell, 4)?;
     let said = form.ask(&there)?;
@@ -63,6 +69,13 @@ pub(crate) fn measure(form: &mut dyn Form, mesh: &Mesh, surface: &Surface, optio
         .map(|((a, b), _)| long(a, b))
         .collect();
     far.sort_unstable_by(f32::total_cmp);
+    let flat: Vec<Vec3> = own.iter().map(|way| scale(*way, 1.0 / dot(*way, *way).sqrt().max(1e-6))).collect();
+    let ways = normals(form, &there, &flat, cell)?;
+    let pairs = own.iter().zip(&ways).zip(&said).filter(|(_, said)| said.distance.abs() < 0.02 * cell);
+    let angle = |a: &Vec3, b: &Vec3| (dot(*a, *b) / (dot(*a, *a) * dot(*b, *b)).sqrt().max(1e-12)).clamp(-1.0, 1.0).acos().to_degrees();
+    let mut turned: Vec<f32> = pairs.map(|((own, way), _)| angle(own, way)).collect();
+    turned.sort_unstable_by(f32::total_cmp);
+    let straight = turned.partition_point(|angle| *angle <= options.turn);
 
     // the other direction, from beside the places that were found, and from everywhere the function calls near: there a
     // sheet may stand that no edge of the grid has met
@@ -97,18 +110,20 @@ pub(crate) fn measure(form: &mut dyn Form, mesh: &Mesh, surface: &Surface, optio
         most: far.get(far.len() * 99 / 100).copied().unwrap_or(0.0),
         missed: away.iter().copied().fold(0.0, f32::max),
         lost: lost as f32 / away.len().max(1) as f32,
+        turned: turned.get(turned.len() * 99 / 100).copied().unwrap_or(0.0),
+        bent: (turned.len() - straight) as f32 / turned.len().max(1) as f32,
     })
 }
 
 /// Finds the nearest triangle, within the side of a box and a little more.
-struct Near<'a> {
+pub(crate) struct Near<'a> {
     mesh: &'a Mesh,
     side: f32,
     boxes: HashMap<[i32; 3], Vec<u32>>,
 }
 
 impl<'a> Near<'a> {
-    fn new(mesh: &'a Mesh, side: f32) -> Self {
+    pub(crate) fn new(mesh: &'a Mesh, side: f32) -> Self {
         let mut boxes: HashMap<[i32; 3], Vec<u32>> = HashMap::new();
         for (n, corners) in mesh.corners.iter().enumerate() {
             let three = corners.map(|corner| mesh.places[corner as usize]);
@@ -140,32 +155,72 @@ impl<'a> Near<'a> {
     }
 
     fn distance(&self, place: Vec3) -> f32 {
-        let at = place.map(|x| (x / self.side).floor() as i32);
-        let mut best = 2.0 * self.side;
-        for n in 0..27 {
-            let to = [at[0] + n % 3 - 1, at[1] + n / 3 % 3 - 1, at[2] + n / 9 - 1];
-            for face in self.boxes.get(&to).into_iter().flatten() {
-                let [a, b, c] = self.mesh.corners[*face as usize].map(|corner| self.mesh.places[corner as usize]);
-                best = best.min(to_triangle(place, a, b, c));
+        let around = (0..27).map(|n| [n % 3 - 1, n / 3 % 3 - 1, n / 9 - 1]);
+        let far = |face| to_triangle(place, self.places_of(face)).0;
+        self.faces(place, around).map(far).fold(2.0 * self.side, f32::min)
+    }
+
+    /// How well a normal at this place is found on a triangle that is no farther than `within`: the cosine of the angle
+    /// between them, the best of all. A triangle that looks the other way does not count.
+    pub(crate) fn likeness(&self, place: Vec3, normal: Vec3, within: f32) -> f32 {
+        // the box of the place, and those that begin within reach
+        let at = place.map(|x| x / self.side);
+        let reach = within / self.side;
+        let around = (0..27).map(|n| [n % 3 - 1, n / 3 % 3 - 1, n / 9 - 1]).filter(move |to| {
+            (0..3).all(|i| match to[i] {
+                -1 => at[i] - at[i].floor() < reach,
+                1 => at[i].ceil() - at[i] < reach,
+                _ => true,
+            })
+        });
+        let one = |face: u32| {
+            let three = self.places_of(face);
+            let (far, share) = to_triangle(place, three);
+            let [a, b, c] = three;
+            let flat = cross(sub(b, a), sub(c, a));
+            if far > within || dot(flat, normal) < 0.5 * dot(flat, flat).sqrt() {
+                return -1.0;
             }
-        }
-        best
+            let own = self.mesh.corners[face as usize].map(|corner| self.mesh.normals[corner as usize]);
+            let own = (0..3).fold([0.0; 3], |sum, i| add(sum, scale(own[i], share[i])));
+            dot(own, normal) / dot(own, own).sqrt().max(1e-6)
+        };
+        self.faces(place, around).map(one).fold(-1.0, f32::max)
+    }
+
+    fn places_of(&self, face: u32) -> [Vec3; 3] {
+        self.mesh.corners[face as usize].map(|corner| self.mesh.places[corner as usize])
+    }
+
+    /// The triangles in some boxes around that of the place.
+    fn faces(&self, place: Vec3, around: impl Iterator<Item = [i32; 3]>) -> impl Iterator<Item = u32> {
+        let at = place.map(|x| (x / self.side).floor() as i32);
+        around.flat_map(move |to| self.boxes.get(&std::array::from_fn(|i| at[i] + to[i])).into_iter().flatten().copied())
     }
 }
 
-/// The distance from a place to a triangle: to its plane if it lies over it, else to the nearest side.
-fn to_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f32 {
+/// The distance from a place to a triangle: to its plane if it lies over it, else to the nearest side. And the shares of the
+/// three corners in the place on it that is nearest.
+fn to_triangle(p: Vec3, [a, b, c]: [Vec3; 3]) -> (f32, [f32; 3]) {
     let n = cross(sub(b, a), sub(c, a));
     let over = |from: Vec3, to: Vec3| dot(cross(sub(to, from), sub(p, from)), n) >= 0.0;
     let flat = dot(n, n);
     if flat > 0.0 && over(a, b) && over(b, c) && over(c, a) {
-        return dot(sub(p, a), n).abs() / flat.sqrt();
+        let share = |from: Vec3, to: Vec3| dot(cross(sub(to, from), sub(p, from)), n) / flat;
+        return (dot(sub(p, a), n).abs() / flat.sqrt(), [share(b, c), share(c, a), share(a, b)]);
     }
     let side = |from: Vec3, to: Vec3| {
         let way = sub(to, from);
         let t = (dot(sub(p, from), way) / dot(way, way).max(1e-20)).clamp(0.0, 1.0);
         let off = sub(p, add(from, scale(way, t)));
-        dot(off, off).sqrt()
+        (dot(off, off).sqrt(), t)
     };
-    side(a, b).min(side(b, c)).min(side(c, a))
+    let (ab, bc, ca) = (side(a, b), side(b, c), side(c, a));
+    if ab.0 <= bc.0 && ab.0 <= ca.0 {
+        (ab.0, [1.0 - ab.1, ab.1, 0.0])
+    } else if bc.0 <= ca.0 {
+        (bc.0, [0.0, 1.0 - bc.1, bc.1])
+    } else {
+        (ca.0, [ca.1, 0.0, 1.0 - ca.1])
+    }
 }
