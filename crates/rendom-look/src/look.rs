@@ -1056,7 +1056,6 @@ impl<'a> Look<'a> {
             Bind::new(g, "cover", &self.ours.cover[0])
                 .constants("frame", &frame)
                 .read("memory", w.known)
-                .read("veil", w.veil)
                 .read("rays", w.rays)
                 .write("ways", ways)
                 .threads(m.size);
@@ -1363,7 +1362,6 @@ impl<'a> Look<'a> {
                     .read("named", v.named)
                     .read("memory", known)
                     .read("bare", bare)
-                    .read("veil", veil)
                     .update("rays", rays)
                     .update("hits", hits)
                     .threads(size);

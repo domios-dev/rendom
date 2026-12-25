@@ -4,7 +4,6 @@
 #include "look.slang"
 #if PART == 0
 StructuredBuffer<Remembered> memory;
-StructuredBuffer<float4> veil;
 StructuredBuffer<Ray> rays;
 RWStructuredBuffer<Ray> ways;
 #else
@@ -20,7 +19,7 @@ void main(uint3 id : SV_DispatchThreadID)
 #if PART == 0
     Ray ray = rays[at];
     ray.farthest = 0.0;
-    if (veil[at].w >= 0.0 && is_kept(memory[at])) ray.farthest = min(abs(asfloat(memory[at].far)) * 1.0001 + 0.001, FARTHEST);
+    if (is_kept(memory[at])) ray.farthest = min(abs(asfloat(memory[at].far)) * 1.0001 + 0.001, FARTHEST);
     ways[at] = ray;
 #else
     if (bare[at] == 0) rays[at].farthest = FARTHEST;

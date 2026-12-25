@@ -2,7 +2,6 @@
 // calculated here for every such hit, also for one that was just traced: two shaders may round the same line in two ways.
 #include "named.slang"
 #include "kept.slang"
-StructuredBuffer<float4> veil;
 RWStructuredBuffer<Ray> rays;
 RWStructuredBuffer<Hit> hits;
 
@@ -11,7 +10,6 @@ void main(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= frame.size)) return;
     uint at = index_of(id.xy);
-    if (veil[at].w < 0.0) return;
     float far;
     if (frame.memory == MEMORY_READ && is_water(remembered(at)))
     {
