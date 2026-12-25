@@ -262,6 +262,34 @@ fn scene_strike_and_shader_changes_invalidate_all_frames_and_repeat_draws_nothin
     assert_eq!(repeat2.envelope["data"]["drawn_by_this_worker"], 0);
 }
 
+/// The proof that no frame counts as current whose picture would change: behind the later of two times of a strike the
+/// stones rest, and the frames that are kept are those of a new run, pixel by pixel.
+#[test]
+fn a_moved_strike_draws_only_the_frames_that_show_it_and_the_others_are_those_of_a_new_run() {
+    let fixture = copy_fixture();
+    let scene = scene_str(fixture.path());
+    let [kept, fresh] = ["kept", "fresh"].map(|name| dir_str(&fixture.path().join(name)));
+    let draw = |out: &str, more: &[&str]| {
+        let mut words = vec!["render", "draft", "--scene", &scene, "--range", "22f..34f", "--out", out];
+        words.extend(more);
+        let drawn = run_rendom(&words);
+        assert_eq!(drawn.code, 0, "{}", drawn.envelope);
+        drawn.envelope["data"].clone()
+    };
+    draw(&kept, &[]);
+    // Frame 24 becomes frame 28. The track jumps with it, and the light of a frame may look at the one before.
+    patch_file(fixture.path(), "time.json", "\"box.hit\": 48000", "\"box.hit\": 56000");
+    let told = draw(&kept, &["--dry-run"]);
+    assert_eq!(told["frames"]["out_of_date"]["ranges"], serde_json::json!(["22f..29f"]), "{told}");
+    let drawn = draw(&kept, &[]);
+    assert_eq!((&drawn["drawn_by_this_worker"], &drawn["plan"]["up_to_date"]), (&7.into(), &5.into()));
+    draw(&fresh, &[]);
+    for frame in 22..34 {
+        let read = |out: &str| read_png(&Path::new(out).join(format!("f_{frame:05}.png"))).unwrap();
+        assert!(read(&kept) == read(&fresh), "frame {frame}");
+    }
+}
+
 #[test]
 fn two_processes_on_one_job_draw_every_frame_once_and_match_single_process() {
     let tmp = tempfile::tempdir().unwrap();

@@ -25,8 +25,8 @@ pub struct Found {
     /// Cameras that stand or look elsewhere now, key by key.
     pub cameras: Vec<Value>,
     /// Things of another size that a wish of a shot keeps as high in the picture as before, each
-    /// with the command that changes the wish.
-    pub wished: Vec<(String, String)>,
+    /// with the command that changes the wish, if the picture has room.
+    pub wished: Vec<(String, Option<String>)>,
     /// Which copies of parts and repeats the change has reached, and by which way.
     pub reached: Vec<Value>,
     /// Objects whose stones have to be made anew.
@@ -271,7 +271,7 @@ fn cameras(old: &Laid, new: &Laid) -> Vec<Value> {
 }
 
 /// A shot that wishes a thing so high in the picture takes back what a new size would show.
-fn wished(old: &Laid, new: &Laid) -> Vec<(String, String)> {
+fn wished(old: &Laid, new: &Laid) -> Vec<(String, Option<String>)> {
     let before = wishes(&old.written);
     let height = |laid: &Laid, thing: &str| around(&laid.boxes(thing)).map(|(_, size)| size[2]);
     let mut told = Vec::new();
@@ -285,11 +285,23 @@ fn wished(old: &Laid, new: &Laid) -> Vec<(String, String)> {
         if !kept || (times - 1.0).abs() < 1e-3 {
             continue;
         }
-        let note = format!(
-            "{thing} is {times:.3} times as high in metres, but still {asked} points high in the picture: shot {shot} wishes {thing}.height {asked}, and its camera has moved for it. To show the new size, change the wish"
+        let kept = format!(
+            "{thing} is {times:.3} times as high in metres, but still {asked} points high in the picture: shot {shot} wishes {thing}.height {asked}, and its camera has moved for it"
         );
-        let command = format!("rendom scene set {} {}", wish.path, (asked * times * 10.0).round() / 10.0);
-        told.push((note, command));
+        let whole = (asked * times * 10.0).round() / 10.0;
+        // Only what was solved is proposed: near the edge the picture has no room for all of it.
+        let (note, command) = match new.largest_height(&wish, whole) {
+            Some(height) if height == whole => (format!("{kept}. To show the new size, change the wish"), Some(height)),
+            Some(height) if (height - asked) * (whole - asked) > 0.0 => (
+                format!("{kept}. The new size would be {whole} points; without cutting it the picture has room for {height}"),
+                Some(height),
+            ),
+            _ => (
+                format!("{kept}. The picture has no room to show the new size with these wishes: take another eye_z, horizon_y or vfov"),
+                None,
+            ),
+        };
+        told.push((note, command.map(|height| format!("rendom scene set {} {height}", wish.path))));
     }
     told
 }

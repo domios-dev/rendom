@@ -29,14 +29,20 @@ The answer says what was solved: `"solved": {"objects": 7, "parts": 3, "repeats"
 
 ## Parts and repeats
 
-- `self` is the size that the object gives; the members together must fill it (`part.box`). A member without `on` stands on the floor of this box.
+- `self` is the size that the object gives, `self/2` half of it; the members together must fill it (`part.box`), and on each axis one of them says `self`. A member without `on` stands on the floor of this box.
 - `$roof` takes the value of a knob. Change the part, and all its uses change; change `with`, and one changes.
-- `"repeat": {"count": 6, "along": "x", "gap": 4}` makes a row, `{"count": 6, "around": "main", "radius": 30}` a ring.
-- A row stands with its middle where the relations put it; beside a neighbour it begins there. A ring begins on the right and goes counterclockwise, seen from above.
+- `"repeat": {"count": 6, "along": "x", "gap": 4}` makes a row (`"z"`: a pile), `{"count": 6, "around": "main", "radius": 30}` a ring.
+- A row stands with its middle where the relations put it; beside a neighbour it begins there. A ring begins on the right and goes counterclockwise, seen from above; its copies do not turn, all keep the `yaw` of the object.
 - At once with the thing: `rendom scene add ring class=tower size=[10,10,24] on=ground part=tower repeat.count=4 repeat.around=main repeat.radius=28 --by anna`.
-- Things may touch (`gap` 0); more than 1 cm into each other is refused.
+- Things may touch (`gap` 0); more than 1 cm into each other is refused, unless one says `"into": ["rock"]`: these it may cut.
 - `rendom scene split ring` makes one object of each copy (`ring_1`), which still uses the part. A second split, of `ring_1`, opens the part.
 - Names: `west/wall`, `tower/3`, `tower/3_wall`. Use them in relations and in `want`. One member alone cannot be changed without a split.
+
+## Many stones, falling snow
+
+- `rendom table make keep --builtin wall class=tower size=[6,6,12] on=ground behind=main gap=4 look=stone with.thick=1 with.teeth=1 --land 1.5 --scene scene.json --by anna`: a tower of stones that fly in and stand at 1.5 s. Also `round_wall`.
+- `rendom table make snow --builtin scatter size=[9,4,14] on=ground front_of=main look=stone with.count=200 --fall 1 --scene scene.json --by anna`
+- Again with other knobs (`rendom guide list tables wall`) it makes the stones anew.
 
 ## Tables that a script makes
 

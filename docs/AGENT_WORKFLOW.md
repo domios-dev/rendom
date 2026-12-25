@@ -188,7 +188,7 @@ After every change the answer says what you changed, **what moved because of it,
 
 | Error | Next step in the answer |
 |---|---|
-| `camera.no_answer` | each wish with asked, got and missing; the wish that costs most is named: "drop castle.x or raise vfov to 38" |
+| `camera.no_answer` | each wish with asked, got and missing; the commands that help were solved before: the largest height that holds, the key `horizon_y` removed, a wider `vfov` |
 | `camera.too_many` | the list of wishes; keep three, or place one thing by `screen` |
 | `place.circle` | the chain of names; "give person a place in the scene, or take it out of `want`" |
 

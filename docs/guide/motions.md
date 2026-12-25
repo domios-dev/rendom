@@ -1,7 +1,6 @@
 # Motions and Operators
 
-Every built-in motion is a pure function of film time (`tick`), attributes, and parameters.
-No earlier frame is needed, so any frame renders alone in any order.
+Every motion follows from film time, attributes and parameters alone, so any frame can be drawn by itself.
 
 ## Example: a flying box with `arrival`
 
@@ -51,7 +50,7 @@ rendom guide list operators --json
 {"ok": true, "command": "guide list", "data": {"kind": "operators", "items": [{"name": "arrival"}]}}
 ```
 
-Run `rendom guide list operators` for one line per operator, or `rendom guide list operators arrival` for every parameter's unit, range, default, and visual meaning.
+`rendom guide list operators arrival` has unit, range, default and look of every parameter.
 
 ## Operator graph rules
 
@@ -62,12 +61,14 @@ Run `rendom guide list operators` for one line per operator, or `rendom guide li
 - `set`: map of parameters. Omitted parameters use their default; only required parameters (such as `land` or `at`) must be set. For `grow`, `axis` takes `"x"`, `"y"`, or `"z"` (default `"z"`).
 
 Rules checked when loading `scene.json`:
-- Cycles are impossible: an input must stand earlier in the list (`operator.input`).
-- Every node must feed the last node; unused nodes are refused (`operator.unused`).
-- Missing required columns in `table` / `extra` fail with `operator.missing_attribute`.
+- An input stands earlier in the list (`operator.input`), and every node feeds the last one (`operator.unused`).
+- A missing column in `table` or `extra` is `operator.missing_attribute`.
 
 ## Static vs moving attributes
 
+- Times are ticks, 48000 a second. `arrive` counts from `land`, below zero is earlier. `fall_after` counts from `at`, above zero is later. Before the tick `birth` of the film a piece is not there.
+- `floor` of `fall` is a height in the world, as `at` of an object: 0 is the ground. `fall_speed` is `[right, back, up]`, so down is below zero.
+- `fall` moves `pieces` only; `points` have no `full_size` (but `rest_radius`) and are not drawn yet.
 - Built-in static piece columns: `id` (`u32`), `rest_place` (`vec3`), `full_size` (`vec3`), `rest_turn` (`turn`), `seed` (`u32`), `birth` (`i32`), `group` (`u32`), `colour` (`vec3`), `anchor_place` (`vec3`), `anchor_turn` (`turn`), `pattern_offset` (`vec3`), `arrive` (`i32`).
 - Operators may write only moving attributes (`place`, `turn`, `size` for pieces; `place`, `radius` for points) or custom film columns. Writing a static attribute is refused (`operator.writes_static`).
 - `rest_place`, `rest_turn`, and `start_place` are in object space (relative to `at`, `yaw = 0`).

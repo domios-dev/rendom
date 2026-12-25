@@ -43,7 +43,7 @@ The folder has two files for each line, the sound `a01_t1.wav` (or `.mp3`) and t
 
 `rendom clock retake a02 takes/a02_t2 --by anna --dry-run` tells first what it would do: `bound_strikes` with old and new frame, `fixed_strike_notices` for those that stay. If the take runs into the next line (`clock.overrun`), `--ripple` moves all later lines.
 
-Every change of time makes all drawn frames old (`frames_out_of_date`). `scene_faults`: what does not fit the scene now.
+`frames_out_of_date` names the frames that a new time changes; the others stay as they are. `scene_faults`: what does not fit the scene now.
 
 ## For sound and cut
 

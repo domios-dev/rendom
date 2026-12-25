@@ -648,6 +648,27 @@ fn guide_lists_are_generated_directly_from_engine_crates() {
             "error {code} from `help frame` missing in `guide list errors`"
         );
     }
+    // The list names every code in a page, and a command or a code has its full text.
+    assert!(err_text.stdout.len() <= 6144, "{}", err_text.stdout.len());
+    for code in &err_codes {
+        let (family, rest) = code.split_once('.').unwrap();
+        let named = err_text.stdout.split_whitespace().any(|word| {
+            word.split_once('.').is_some_and(|(first, codes)| first == family && codes.split('|').any(|one| one == rest))
+        });
+        assert!(named, "{code} is not in the list");
+    }
+    for asked in [&["frame"][..], &["scene", "set"], &["scene set"]] {
+        let shown = run_rendom(&[&["guide", "list", "errors"], asked].concat(), None);
+        let help = parse_envelope(&run_rendom(&["help", &asked.join(" "), "--json"], None));
+        let errors = help["data"]["errors"].as_array().unwrap();
+        assert!(shown.code == 0 && shown.stdout.len() <= 6144 && !errors.is_empty(), "{asked:?}: {}", shown.stdout);
+        for error in errors {
+            assert!(shown.stdout.contains(error["code"].as_str().unwrap()), "{asked:?} lacks {}", error["code"]);
+            assert!(shown.stdout.contains(error["when"].as_str().unwrap()), "{asked:?} lacks {}", error["when"]);
+        }
+    }
+    let near = run_rendom(&["guide", "list", "errors", "scene", "sett"], None);
+    assert!(near.code == 3 && near.stdout.contains("scene set"), "{}{}", near.stdout, near.stderr);
 }
 
 #[test]

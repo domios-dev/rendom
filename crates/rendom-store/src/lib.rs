@@ -43,6 +43,7 @@ mod error;
 mod lock;
 mod log;
 mod path;
+mod scale;
 mod scene_lock;
 mod store;
 mod write;
@@ -60,6 +61,7 @@ pub use path::{
     COLLECTIONS, ChangeOp, DanglingReference, FieldChange, diff_scenes, find_dangling_references,
     find_dependents, known_names, validate_entity_name, validate_scene_names,
 };
+pub use scale::not_scaled;
 pub use scene_lock::SceneLock;
 pub use store::{
     ChangesSince, CheckFailure, CheckSummary, CreateOptions, DiffResult, FnHook, HookOutcome,

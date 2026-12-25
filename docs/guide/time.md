@@ -21,7 +21,7 @@ All three below resolve to frame `26` with the `time.json` above (`box.hit = 48,
 - Seconds: `1.07` (rounded to nearest tick, then mapped to frame).
 - Strike expression: `box.hit+0.08` or `box.hit-0.25` (strike tick plus/minus seconds).
 
-Check `rendom frame` help for `--at` and `--time`:
+In the help:
 
 ```sh
 rendom help frame --json
@@ -35,7 +35,7 @@ rendom help frame --json
 
 - `frame_to_tick(f)` rounds **up** to a whole tick.
 - `tick_to_frame(t)` returns the **first frame at or after tick `t`**. An event belongs to that frame.
-- Valid frames satisfy `frame_to_tick(f) < end`. Asking for `-1f` or `120f` (when `end = 240000` at 24 fps) fails with `clock.outside` (exit 3).
+- A frame outside the film, `-1f` or here `120f`, is `clock.outside`.
 
 ## Tracks in `scene.json`
 

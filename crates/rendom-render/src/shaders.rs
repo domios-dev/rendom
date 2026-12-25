@@ -127,14 +127,7 @@ impl Shaders {
     }
 
     fn short(&self, path: &Path) -> String {
-        let roots = [
-            (self.folder.as_path(), "film"),
-            (Path::new(ENGINE), "render"),
-            (Path::new(rendom_look::SLANG_FOLDER), "look"),
-            (Path::new(rendom_core::SLANG_FOLDER), "core"),
-            (Path::new(rendom_motion::SLANG_FOLDER), "motion"),
-            (Path::new(rendom_geometry::SLANG_FOLDER), "geometry"),
-        ];
+        let roots = roots(&self.folder);
         let inside = roots.iter().find_map(|(root, name)| {
             let root = std::path::absolute(root).ok()?;
             Some(Path::new(name).join(path.strip_prefix(root).ok()?))
@@ -142,6 +135,31 @@ impl Shaders {
         let short = inside.unwrap_or_else(|| path.into());
         short.to_string_lossy().replace('\\', "/")
     }
+}
+
+/// The folders of shader files, and how [`Shaders::files`] calls them.
+fn roots(folder: &Path) -> [(&Path, &'static str); 6] {
+    [
+        (folder, "film"),
+        (Path::new(ENGINE), "render"),
+        (Path::new(rendom_look::SLANG_FOLDER), "look"),
+        (Path::new(rendom_core::SLANG_FOLDER), "core"),
+        (Path::new(rendom_motion::SLANG_FOLDER), "motion"),
+        (Path::new(rendom_geometry::SLANG_FOLDER), "geometry"),
+    ]
+}
+
+/// The same files with their content of now, without compiling: which files a film takes follows from its scene and
+/// from these files. One that is gone is left out. `folder` holds the scene file.
+pub fn files_now(folder: &Path, names: impl IntoIterator<Item = String>) -> Vec<(String, Digest)> {
+    let now = |name: String| {
+        let (root, rest) = name.split_once('/')?;
+        let known = roots(folder).into_iter().find(|(_, short)| *short == root);
+        let path = known.map_or_else(|| PathBuf::from(&name), |(root, _)| root.join(rest));
+        let bytes = std::fs::read(path).ok()?;
+        Some((name, Digest::of(&bytes)))
+    };
+    names.into_iter().filter_map(now).collect()
 }
 
 /// Text of the module `names`: ids of the objects, and places in the buffer `film_values`. The

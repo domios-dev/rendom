@@ -5,6 +5,7 @@
 //! the size of the object. So a table cannot be old without being noticed, and equal copies share
 //! one file by themselves. Only the script itself counts, not what it imports.
 
+use crate::builtin;
 use crate::measure::number;
 use crate::part::SEED;
 use crate::unfold::{Unfolded, unfold_value};
@@ -186,16 +187,19 @@ impl Unfolded {
             .ok_or_else(|| wrong("\"made_by\" is not an object"))?;
         if let Some(key) = keys
             .keys()
-            .find(|key| !["script", "with"].contains(&key.as_str()))
+            .find(|key| !["script", "builtin", "with"].contains(&key.as_str()))
         {
             return Err(refused(
                 "scene.unknown_key",
-                format!("{name}: unknown field `{key}` in \"made_by\"; allowed: script, with"),
+                format!("{name}: unknown field `{key}` in \"made_by\"; allowed: script or builtin, with"),
                 FORM,
             ));
         }
         let script = made_by.get("script").and_then(Value::as_str);
-        let script = script.ok_or_else(|| wrong("\"made_by\" names no script"))?;
+        let builtin = made_by.get("builtin").and_then(Value::as_str);
+        if script.is_some() == builtin.is_some() {
+            return Err(wrong("\"made_by\" names one script or one builtin"));
+        }
         let with = match made_by.get("with") {
             None => Map::new(),
             Some(with) => with
@@ -212,17 +216,26 @@ impl Unfolded {
                 "the script gets the size of the object by itself",
             ));
         }
-        let mut parameters: BTreeMap<String, Value> =
-            with.iter().map(|(k, v)| (k.clone(), plain(v))).collect();
-        parameters.insert("size".into(), size.map(number).to_vec().into());
-        let code = match scripts.get(script) {
-            Some(code) => *code,
-            None => {
-                let code = script_digest(&script_path(self.folder()?, script)?)?;
-                scripts.insert(script.to_owned(), code);
-                code
+        let (script, code, mut parameters) = match (builtin, script) {
+            (Some(builtin), _) => builtin::asked(builtin, &with).map_err(|mut error| {
+                error.message = format!("{name}: {}", error.message);
+                error
+            })?,
+            (None, script) => {
+                let script = script.expect("one of the two is there");
+                let code = match scripts.get(script) {
+                    Some(code) => *code,
+                    None => {
+                        let code = script_digest(&script_path(self.folder()?, script)?)?;
+                        scripts.insert(script.to_owned(), code);
+                        code
+                    }
+                };
+                let with = with.iter().map(|(k, v)| (k.clone(), plain(v)));
+                (script.to_owned(), code, with.collect())
             }
         };
+        parameters.insert("size".into(), size.map(number).to_vec().into());
         let text = json!(parameters).to_string();
         let digest = Digest::of_parts([
             ("script", script.as_bytes()),
@@ -230,7 +243,7 @@ impl Unfolded {
             ("parameters", text.as_bytes()),
         ]);
         Ok(TableMaker {
-            script: script.to_owned(),
+            script,
             parameters,
             digest,
         })
@@ -474,6 +487,7 @@ impl Plan {
             .jobs
             .iter()
             .map(|job| job.maker.script.as_str())
+            .filter(|script| !builtin::is_builtin(script))
             .collect();
         let words = |script| {
             [python, "-B", "run_tables.py", script]
@@ -512,6 +526,15 @@ impl Plan {
         }
 
         let mut tables = BTreeMap::new();
+        for job in &self.jobs {
+            if let Some(columns) = builtin::make(&job.maker.script, &job.maker.parameters) {
+                let columns = columns.map_err(|mut error| {
+                    error.message = format!("{}: {}", job.objects.join(", "), error.message);
+                    error
+                })?;
+                tables.insert(job.maker.digest, finished(job, columns)?);
+            }
+        }
         for words in self.commands(python) {
             let script = &words[3];
             let jobs: Vec<&Job> = self

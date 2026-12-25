@@ -278,8 +278,11 @@ fn execute(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
         next.push("Card is currently busy; consider --mode gentle for render jobs.".to_owned());
     } else {
         next.push(
-            "rendom frame --scene tests/fixtures/first/scene.json --at 22f --out out/first.png"
-                .to_owned(),
+            match std::path::Path::new("scene.json").is_file() {
+                true => "rendom scene check --scene scene.json",
+                false => "rendom scene new --name demo --by anna",
+            }
+            .to_owned(),
         );
     }
 

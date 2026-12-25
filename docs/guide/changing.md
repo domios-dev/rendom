@@ -36,7 +36,8 @@ rendom scene swap main west --scene castle.json --by anna
 
 - `rendom scene set NAME.KEY VALUE [NAME.KEY VALUE...]`: one step for all. `person.screen.x 93`, `main.size.z 42`, `s1.camera.vfov 30`, `looks.stone.values.roughness 0.6`, `parts.tower.with.roof.default 9`. The value `null` takes a key away.
 - `rendom scene move NAME X Y Z`: metres to the right, to the back, up.
-- `rendom scene scale NAME 4/3`: a thing or a group.
+- `rendom scene scale NAME 4/3`: a thing or a group as a whole; with `--axis z` only taller.
+- A track of a look: `rendom scene set tracks.lamp.glow '[{"at":0,"value":1}]'`.
 - `rendom scene add`, `copy`, `rm`, `rename`, `repeat`, `swap` as above.
 - One copy, `back/2`, is not changed alone: change the part, a knob of its object, or `rendom scene split back`: then `back_2` is an object that still uses the part.
 - `rendom scene apply "move main 0 2 0" "set west.size.z 30"`: one step, all or none.

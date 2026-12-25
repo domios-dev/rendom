@@ -1,6 +1,6 @@
 use crate::arrange::{
     KeptSeed, ShaderReference, copy_in_scene, move_in_scene, rename_in_scene, rename_in_variant,
-    scale_in_scene, scan_shader_references, swap_in_scene,
+    scan_shader_references, swap_in_scene,
 };
 use crate::atomic::{AtomicWriteObserver, atomic_write, atomic_write_if};
 use crate::batch::parse_batch_text;
@@ -210,6 +210,8 @@ pub enum SceneOp {
     Scale {
         name: String,
         factor: f64,
+        /// 0, 1 or 2: only the metres along x, y or z.
+        axis: Option<usize>,
     },
 }
 
@@ -678,6 +680,7 @@ impl SceneStore {
         let ops = [SceneOp::Scale {
             name: name.to_string(),
             factor,
+            axis: None,
         }];
         self.apply_observed(&ops, "scale", options, hook, None)
     }
@@ -1034,8 +1037,8 @@ impl SceneStore {
                             SceneOp::Swap { a, b } => {
                                 swap_in_scene(&mut after, a, b).map_err(tag)?;
                             }
-                            SceneOp::Scale { name, factor } => {
-                                scale_in_scene(&mut after, name, *factor).map_err(tag)?;
+                            SceneOp::Scale { name, factor, axis } => {
+                                crate::scale::scale_in_scene(&mut after, name, *factor, *axis).map_err(tag)?;
                             }
                             SceneOp::Rename {
                                 old_name,

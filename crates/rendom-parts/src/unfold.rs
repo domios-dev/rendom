@@ -557,7 +557,7 @@ impl Work {
                     Some("self") => size[axis].on(&own[axis]),
                     Some(other) => Measure {
                         of: Some(uses.member(other)),
-                        add: size[axis].add,
+                        ..size[axis].clone()
                     },
                     None => size[axis].clone(),
                 });
@@ -569,6 +569,7 @@ impl Work {
     /// A measure in metres.
     fn metres(&self, who: &str, measure: &Measure, axis: usize) -> Result<f64, Error> {
         let mut metres = measure.add;
+        let mut share = 1.0;
         let mut at = measure;
         // A longer chain than there are things is a circle.
         for _ in 0..=self.sizes.len() {
@@ -585,14 +586,24 @@ impl Work {
                     ),
                 ));
             };
+            share *= at.by;
             at = &next[axis];
-            metres += at.add;
+            metres += share * at.add;
         }
         Err(refused(
             "place.circle",
             format!("the size of {who} leads back to itself"),
             "give one of these objects a plain number for its size",
         ))
+    }
+
+    /// A size as the solver of the layout reads it, which knows no shares.
+    fn written(&self, who: &str, size: &[Measure; 3]) -> Result<Value, Error> {
+        let one = |axis: usize| match &size[axis] {
+            share if share.by != 1.0 => Ok(number(short(self.metres(who, share, axis)?))),
+            whole => Ok(whole.write()),
+        };
+        Ok(json!([one(0)?, one(1)?, one(2)?]))
     }
 
     fn all_metres(&self, who: &str, size: &[Measure; 3]) -> Result<[f64; 3], Error> {
@@ -620,7 +631,7 @@ impl Work {
             let mut entry = entry.clone();
             let named = |name: &str| out.like.contains_key(name);
             if let Some(own) = own.filter(|_| names_in_size(&entry).any(named)) {
-                entry.insert("size".into(), own.iter().map(Measure::write).collect());
+                entry.insert("size".into(), self.written(name, own)?);
             }
             return Ok(vec![entry.into()]);
         }
@@ -641,7 +652,21 @@ impl Work {
         };
 
         let mut objects = Vec::new();
-        for (copy, spot) in copies.iter().zip(&spots) {
+        // Upwards each copy stands on the one before, in its middle.
+        let pile = entry.get("repeat").filter(|repeat| repeat["along"] == "z");
+        let gap = pile.and_then(|repeat| repeat["gap"].as_f64()).unwrap_or(0.0);
+        let below = copies.iter().map(|copy| {
+            let mut place = Entry::from_iter([("on".to_owned(), copy.name.as_str().into())]);
+            if gap != 0.0 {
+                place.insert("lift".into(), number(gap));
+            }
+            place
+        });
+        let places: Vec<Entry> = match pile {
+            None => copies.iter().map(|_| place.clone()).collect(),
+            Some(_) => std::iter::once(place).chain(below).take(copies.len()).collect(),
+        };
+        for ((copy, spot), place) in copies.iter().zip(&spots).zip(&places) {
             let origin = |member: Option<&str>| Origin {
                 object: name.to_owned(),
                 part: copy.uses.as_ref().map(|uses| uses.part.name.clone()),
@@ -655,15 +680,15 @@ impl Work {
                 let mut one = entry.clone();
                 one.remove("repeat");
                 one.insert("name".into(), copy.name.as_str().into());
-                one.insert("size".into(), own.iter().map(Measure::write).collect());
+                one.insert("size".into(), self.written(name, own)?);
                 PLACE.iter().for_each(|key| drop(one.remove(*key)));
-                one.extend(carry(&place, spot));
+                one.extend(carry(place, spot));
                 let mut one = Value::Object(one);
                 own_stones(&mut one, &copy.name)?;
                 objects.push(one);
                 continue;
             };
-            let made = self.place_members(entry, &place, uses, spot, size, yaw)?;
+            let made = self.place_members(entry, place, uses, spot, size, yaw)?;
             let names: Vec<&str> = made.iter().map(name_of).collect();
             for (full, member) in names.iter().zip(&uses.part.objects) {
                 out.made
@@ -715,7 +740,7 @@ impl Work {
                 yaw: own,
                 place: place_of(&member),
             };
-            let written: Value = written.iter().map(Measure::write).collect();
+            let written = self.written(&full, written)?;
             members.push((member, full, written, inner));
         }
         let inner: Vec<&Inner> = members.iter().map(|(.., inner)| inner).collect();
@@ -959,11 +984,15 @@ fn all_like(all: &[(&Entry, Vec<Copy>)]) -> BTreeMap<String, [Measure; 3]> {
     {
         let measure = |axis: usize| {
             let members = uses.part.objects.iter().zip(&uses.sizes);
-            let mut own = members.filter(|(_, size)| size[axis].of.as_deref() == Some("self"));
-            let (member, size) = own.next().expect("checked: one member has it from self");
+            let own = members.filter(|(_, size)| size[axis].of.as_deref() == Some("self"));
+            // The whole of it if a member has that, else back from its share.
+            let own = own.min_by_key(|(_, size)| size[axis].by != 1.0);
+            let (member, size) = own.expect("checked: one member has it from self");
+            let share = size[axis].by;
             Measure {
                 of: Some(uses.member(name_of(member))),
-                add: 0.0 - size[axis].add,
+                by: 1.0 / share,
+                add: 0.0 - size[axis].add / share,
             }
         };
         like.insert(uses.name.clone(), std::array::from_fn(measure));
@@ -987,9 +1016,17 @@ fn own_size(
         return Ok(None);
     }
     let values = three(name_of(entry), entry.get("size"))?;
-    let mut size = [const { Measure { of: None, add: 0.0 } }; 3];
+    let mut size = [0.0; 3].map(Measure::plain);
     for (axis, value) in values.iter().enumerate() {
-        size[axis] = through(Measure::read(value, no_knob)?, axis, like);
+        let read = Measure::read(value, no_knob)?;
+        if read.by != 1.0 {
+            return Err(refused(
+                "size.invalid_ref",
+                format!("{value} takes a share of another thing; only a member of a part can do that"),
+                "write metres, or a whole measure with metres: \"lawn-2\"",
+            ));
+        }
+        size[axis] = through(read, axis, like);
     }
     Ok(Some(size))
 }
@@ -1085,9 +1122,13 @@ fn spots(
     let axis = match repeat.get("along").and_then(Value::as_str) {
         Some("x") => 0,
         Some("y") => 1,
-        _ => return Err(wrong("\"along\" is x or y")),
+        Some("z") => 2,
+        _ => return Err(wrong("\"along\" is x, y or z")),
     };
     let gap = metres("gap").ok_or_else(|| wrong("\"gap\" must be a number of metres"))?;
+    if axis == 2 {
+        return Ok((place.clone(), spots));
+    }
     let step = 2.0 * half[axis] + gap;
     for (i, spot) in spots.iter_mut().enumerate() {
         let (i, last) = (i as f64, count as f64 - 1.0);
