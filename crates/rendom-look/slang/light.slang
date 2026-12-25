@@ -20,7 +20,7 @@ RWStructuredBuffer<float3> light;
 RWStructuredBuffer<float> share;
 RWStructuredBuffer<float3> bounced;     // the part of `light` that soften.slang may smooth
 RWStructuredBuffer<float4> dull;        // colour of the first face; w: how much of the path went on from it as from a matte one
-RWStructuredBuffer<float4> front;       // w 1: the camera sees a mirror; the light up to there. The rest came by way of it
+RWStructuredBuffer<float4> front;       // w above 0: the camera sees a mirror, so rough, less for what is close to it; the light up to there. The rest came by way of it
 
 float3 leaves(Hit h, Shown s, Skin k, float3 view, float lit, float3 way, uint index, float3 colour)
 {
@@ -124,6 +124,10 @@ void main(uint3 id : SV_DispatchThreadID)
     Hit h = hits[at];
     rays[at].farthest = 0.0;
     Far far_lights[2] = { st.key, st.rim };
+
+    // a rough mirror shows a thing close to it sharply, and one far away as blurred as the sky
+    if (frame.calms != 0 && frame.bounce == 1 && front[at].w > 0.0 && h.distance >= 0.0)
+        front[at].w = max(front[at].w * sqrt(h.distance / (ray.travelled + h.distance)), 1e-4);
 
     if (h.distance < 0.0)
     {
@@ -237,7 +241,7 @@ void main(uint3 id : SV_DispatchThreadID)
     }
     // what a memory may keep has no such light here, with or without one
     if (frame.calms != 0 && frame.bounce == 0 && (running || (frame.splits == 0 && k.roughness < 0.3)))
-        front[at] = float4(light[at], 1.0);
+        front[at] = float4(light[at], max(k.roughness, 0.001));
     if (frame.bounce >= frame.bounces) return;
 
     float2 fate = even_here(pixel, PAIR_FATE);
