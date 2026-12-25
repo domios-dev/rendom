@@ -412,7 +412,7 @@ fn preset_override_warnings(
             }
         }
         for key in after_map.keys() {
-            if matches!(key.as_str(), "preset" | "kind" | "surface" | "values") {
+            if matches!(key.as_str(), "preset" | "kind" | "surface" | "values" | "lights" | "behind") {
                 continue;
             }
             let existed_before = before_map.is_some_and(|m| m.contains_key(key));

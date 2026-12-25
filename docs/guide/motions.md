@@ -18,7 +18,7 @@ rendom sheet --at 0.65,0.85,1.0 --out out/motion.png
 
 ## Five values
 
-- `scene motion add TARGET OP`: adds motion (`arrival`, `hang`, `strike`, `stop`, `fall`, `swap`, `grow`, `noise`); points also take wind, `add air drift wind=[0.4,0,0.1]` (`rendom guide dust`); `arrival` names its node `fly`.
+- `scene motion add TARGET OP`: adds motion (`arrival`, `hang`, `strike`, `stop`, `fall`, `swap`, `grow`, `noise`); points: `drift` (`rendom guide dust`); `arrival` names its node `fly`.
 - `land` / `at` (required): strike or seconds when motion stops dead (`arrival`, `strike`, `swap`, `grow`) or starts (`hang`, `stop`, `fall`).
 - `flight` & `power` (`arrival` defaults `0.62` s, `2.2`): travel span and curve (`1` even, `> 1` whips hard, `< 1` eases).
 - `from`, `spin`, `spread`: `from` in `[right, away from the camera, up]` metres; `spin` is total turn in radians about those axes; `spread` staggers copies.

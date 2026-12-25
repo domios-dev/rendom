@@ -1025,6 +1025,7 @@ dependencies = [
  "rendom-scene",
  "rendom-shader",
  "rendom-shading",
+ "serde",
  "serde_json",
 ]
 

@@ -486,6 +486,8 @@ fn settings(scene: &Scene, tracks: &BTreeMap<Name, f32>) -> Result<Option<Look>,
     let look = Look {
         kind: Name::new("material.film")?,
         surface: None,
+        lights: None,
+        behind: None,
         values,
     };
     Error::all(errors).map_or(Ok(Some(look)), Err)

@@ -268,7 +268,7 @@ pub fn expand_set_path(scene: &Value, raw_path: &str) -> Result<Vec<String>, Err
         if reserved.contains(&left) {
             return Ok(vec![path.to_owned()]);
         }
-        let structural_look_key = matches!(key, "kind" | "preset" | "surface" | "values");
+        let structural_look_key = matches!(key, "kind" | "preset" | "surface" | "values" | "lights" | "behind");
 
         // Exact look name shorthand: `slate_wall.wet_from` -> `looks.slate_wall.values.wet_from`
         if scene
@@ -379,7 +379,7 @@ pub fn effective_look_values(scene: &Value, look_name: &str) -> Option<(String, 
             .and_then(|m| m.get(kname))
             .or_else(|| {
                 if preset_name.is_some()
-                    && !matches!(kname, "preset" | "kind" | "values" | "surface")
+                    && !matches!(kname, "preset" | "kind" | "values" | "surface" | "lights" | "behind")
                 {
                     raw_look.get(kname)
                 } else {
@@ -1262,7 +1262,7 @@ pub fn apply_in_memory(scene: &Value, resolved: &ResolvedKnob, setting: &Setting
                 .and_then(Value::as_object_mut)
             {
                 let kname = resolved.knob.name.as_ref();
-                if !matches!(kname, "preset" | "kind" | "surface" | "values") {
+                if !matches!(kname, "preset" | "kind" | "surface" | "values" | "lights" | "behind") {
                     look.remove(kname);
                 }
                 let values = look

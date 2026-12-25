@@ -8,8 +8,7 @@ Fill the air with up to millions of lit points that fall into shadow, fade in fo
 rendom scene new --name dust_demo --by anna
 rendom scene add keep class=tower size=[8,8,16] on=ground --by anna
 rendom table make air --builtin dust size=[40,40,24] on=ground with.count=60000 with.grain=0.1 --by anna
-rendom scene motion add air drift wind=[0.6,0,-1.2] --by anna
-rendom scene set looks.air.preset falling_snow s1.shutter 0.5 --by anna
+rendom scene set looks.air.preset falling_snow --by anna
 rendom frame --at 0f
 ```
 
@@ -33,4 +32,4 @@ Run `rendom guide dust --picture` to write `dust.png` from the example above (sn
 
 ## Usual mistake
 
-- Few large grains look like snow or noise, not like air: for dust take `with.grain` smaller (default `0.04` m) and `with.count` larger (default `200000`), and give the camera an `aperture`, so that near grains blur.
+- Few large grains look like snow, not like air: take a smaller `with.grain`, a larger `with.count`, and an `aperture` that blurs near ones.
