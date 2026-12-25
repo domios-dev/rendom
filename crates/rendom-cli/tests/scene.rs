@@ -390,7 +390,7 @@ fn a_camera_that_a_change_moves_is_told_and_so_is_a_wish_that_hides_a_new_size()
 }
 
 /// Every command with `--by`, one that changes something, on the castle or on the voice.
-const CHANGES: [(&str, bool); 22] = [
+const CHANGES: [(&str, bool); 25] = [
     ("scene new --name other --scene other.json", false),
     ("scene set main.yaw 10", false),
     ("scene add lamp class=free size=[1,1,2] size_reason=small on=ground right_of=main gap=30 look=stone", false),
@@ -408,6 +408,9 @@ const CHANGES: [(&str, bool); 22] = [
     ("scene lock west --why approved", false),
     ("scene unlock keep", false),
     ("scene undo", true),
+    ("scene motion add west arrival land=1.0 flight=0.6 from=[12,0,12]", false),
+    ("scene motion set west.fly.flight 0.5", false),
+    ("scene motion rm west", false),
     ("clock import lines2.json takes", false),
     ("clock set flash --on \"a1:tower\"", false),
     ("clock set a2 --start 2.5", false),
@@ -451,6 +454,9 @@ fn every_change_needs_a_name_has_a_dry_run_and_changes_nothing_when_said_twice()
         film.write("lines2.json", r#"[[0.5, "a1", "Tall tower"]]"#);
         if line.starts_with("variant ") {
             film.ok("variant new alt --set main.yaw 18");
+        }
+        if line.starts_with("scene motion set ") || line.starts_with("scene motion rm ") {
+            film.ok("scene motion add west arrival land=1.0 flight=0.6 from=[12,0,12] --by anna");
         }
         let folder = film.folder.path();
         let start = files(folder);
@@ -796,6 +802,15 @@ const CASES: &[Case] = &[
         &["scene add pond class=lawn size=[4,3,0.05] on=ground front_of=main gap=5 look=stone build.kind=plane repeat.count=2 repeat.along=x repeat.gap=1 --by anna"],
         "scene split pond --by anna", 6, "split.no_seed",
     ),
+    (Film::boxes, &[], "scene motion add cube arival land=1.0 --by anna", 3, "operator.unknown"),
+    (Film::boxes, &[], "scene motion add cube arrival --by anna", 6, "operator.parameter"),
+    (Film::boxes, &[], "scene motion add cube arrival land=1.0 fligt=0.5 --by anna", 6, "knob.unknown"),
+    (Film::boxes, &[], "scene motion add cube arrival land=1.0 flight=9999 --by anna", 6, "knob.outside"),
+    (
+        Film::boxes,
+        &["scene motion add cube arrival land=1.0 --by anna"],
+        "scene motion add cube arrival land=1.5 --name fly --by anna", 4, "operator.node_twice",
+    ),
 ];
 
 /// Codes that have a test of their own here.
@@ -844,4 +859,266 @@ fn every_error_of_these_commands_is_met_and_names_a_next_step() {
     assert!(missing.is_empty(), "promised, but never met here: {missing:?}");
     let unsaid: Vec<&String> = met.difference(&promised).collect();
     assert!(unsaid.is_empty(), "met here, but the help does not know them: {unsaid:?}");
+}
+
+#[test]
+fn scene_motion_all_eight_operators_dry_run_undo_and_nearest_suggestions() {
+    let film = Film::boxes();
+    film.ok("clock set end 3 --by anna");
+    film.ok("clock set beat --at 1.5 --by anna");
+
+    // Wrong operator, wrong key, wrong value all suggest the nearest right one.
+    let bad_op = film.refused("scene motion add cube arival land=beat --by anna", 3, "operator.unknown");
+    assert!(bad_op["next"].as_str().unwrap().contains("arrival"), "{bad_op}");
+    let bad_key = film.refused("scene motion add cube arrival land=beat start_place=[5,0,5] --by anna", 6, "knob.unknown");
+    assert!(bad_key["next"].as_str().unwrap().contains("from"), "{bad_key}");
+    let bad_word = film.refused("scene motion add cube grow land=beat axis=w --by anna", 6, "knob.outside");
+    assert!(bad_word["next"].as_str().unwrap().contains("x"), "{bad_word}");
+    let bad_val = film.refused("scene motion add cube arrival land=beat power=99 --by anna", 6, "knob.outside");
+    assert!(bad_val["message"].as_str().unwrap().contains("power"), "{bad_val}");
+
+    let cases = [
+        ("arrival", "fly", "land=beat flight=0.8 from=[15,0,12] spin=[1,0.5,-1] lift=1.5", "flight", "0.5"),
+        ("hang", "hang", "at=0.2 rise=0.4 offset=[0,0,3] sway=[0.1,0.1,0.2]", "rise", "0.6"),
+        ("strike", "strike", "land=beat flight=0.4 power=2.5", "power", "3.0"),
+        ("stop", "stop", "at=beat", "at", "2.0"),
+        ("fall", "fall", "at=0.5 floor=0 gravity=9.81 speed=[1,0,2] tumble=[0.5,0,0]", "gravity", "5.0"),
+        ("swap", "swap", "land=beat flight=0.8 to=[4,0,0] turn=90 side=1.2", "side", "2.0"),
+        ("grow", "grow", "land=beat axis=z flight=0.8 power=1.5", "axis", "x"),
+        ("noise", "noise", "amount=0.4 swirl=3.0 period=2.0", "amount", "0.8"),
+    ];
+
+    for (op, node, args, set_key, set_val) in cases {
+        let before = film.read("scene.json");
+        let add_cmd = format!("scene motion add cube {op} {args} --by anna");
+        let dry = film.ok(&format!("{add_cmd} --dry-run"));
+        assert_eq!(dry["data"]["dry_run"], true, "{op} dry-run");
+        assert_eq!(film.read("scene.json"), before, "{op} dry-run touched disk");
+
+        let added = film.ok(&add_cmd);
+        assert_eq!(added["data"]["motion"]["operator"], op, "{op}");
+        assert!(added["data"]["motion"]["units"].is_object(), "{op} units");
+
+        let shown = film.ok("scene motion show cube");
+        assert_eq!(shown["data"]["nodes"][0]["operator"], op, "{op} show");
+        assert_eq!(shown["data"]["nodes"][0]["name"], node, "{op} show node");
+
+        let set_cmd = format!("scene motion set cube.{node}.{set_key} {set_val} --by anna");
+        let set_dry = film.ok(&format!("{set_cmd} --dry-run"));
+        assert_eq!(set_dry["data"]["dry_run"], true, "{op} set dry-run");
+        let after_set = film.ok(&set_cmd);
+        assert_eq!(after_set["data"]["noop"], false, "{op} set");
+
+        // Undo set -> restores before set
+        film.ok("scene undo --by anna");
+
+        // Remove motion + undo rm
+        let rm_dry = film.ok("scene motion rm cube --dry-run --by anna");
+        assert_eq!(rm_dry["data"]["dry_run"], true, "{op} rm dry-run");
+        film.ok("scene motion rm cube --by anna");
+        let after_rm = film.ok("scene motion show cube");
+        assert_eq!(after_rm["data"]["nodes"].as_array().unwrap().len(), 0, "{op} rm");
+
+        // Undo rm brings it back, then remove cleanly for next operator
+        film.ok("scene undo --by anna");
+        let restored = film.ok("scene motion show cube");
+        assert_eq!(restored["data"]["nodes"].as_array().unwrap().len(), 1, "{op} undo rm");
+        film.ok("scene motion rm cube --by anna");
+    }
+}
+
+#[test]
+fn scene_motion_warns_when_start_is_in_frame_or_flight_is_never_seen() {
+    let film = Film::boxes();
+    film.ok("clock set end 2 --by anna");
+    film.ok("clock set beat --at 1.0 --by anna");
+
+    // 1. Starts right inside the picture (`from=[0,0,1]` on cube at [0,0,0.5]): warns `motion.start_in_frame`.
+    let inside = film.ok("scene motion add cube arrival land=beat flight=0.6 from=[0,0,1] --by anna");
+    let motion = &inside["data"]["motion"];
+    assert!(motion["first_moving_frame"].as_u64().is_some(), "{inside}");
+    assert!(motion["last_moving_frame"].as_u64().is_some(), "{inside}");
+    assert_eq!(motion["at_rest_from_frame"], 24, "{inside}");
+    assert_ne!(motion["start_screen"]["in_frame"], "no", "{inside}");
+    assert!(
+        motion["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "motion.start_in_frame"),
+        "expected motion.start_in_frame warning: {inside}"
+    );
+    film.ok("scene motion rm cube --by anna");
+
+    // 2. Clean entrance from outside right edge: NO start_in_frame and NO never_seen!
+    let clean = film.ok("scene motion add cube arrival land=beat flight=0.6 from=[3,0,1.5] --by anna");
+    assert_eq!(clean["data"]["motion"]["start_screen"]["in_frame"], "no", "{clean}");
+    assert_eq!(clean["data"]["motion"]["seen_by_camera"], true, "{clean}");
+    assert!(clean["data"]["motion"]["warnings"].as_array().unwrap().is_empty(), "{clean}");
+    film.ok("scene motion rm cube --by anna");
+
+    // 3a. Flight occurs during the shot, yet starts so far off-screen that every moving frame lies
+    // outside the narrow portrait picture: warns `motion.never_seen`.
+    let far = film.ok("scene motion add cube arrival land=beat flight=0.6 from=[40,0,15] --by anna");
+    assert!(far["data"]["motion"]["moving_frames"].as_u64().unwrap() > 0, "{far}");
+    assert_eq!(far["data"]["motion"]["seen_by_camera"], false, "{far}");
+    assert!(
+        far["data"]["motion"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "motion.never_seen"),
+        "expected motion.never_seen warning for off-screen flight: {far}"
+    );
+    film.ok("scene motion rm cube --by anna");
+
+    // 3b. Flight happens completely after the 2-second film (`land=5.0 flight=0.5`): warns `motion.never_seen`.
+    let never = film.ok("scene motion add cube arrival land=5.0 flight=0.5 from=[3,0,1.5] --by anna");
+    assert_eq!(never["data"]["motion"]["moving_frames"], 0, "{never}");
+    assert_eq!(never["data"]["motion"]["seen_by_camera"], false, "{never}");
+    assert!(
+        never["data"]["motion"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "motion.never_seen"),
+        "expected motion.never_seen warning: {never}"
+    );
+}
+
+#[test]
+fn scene_motion_works_on_group_part_repeat_and_pieces_table() {
+    let film = Film::castle();
+    film.ok("clock set end 3 --by anna");
+    film.ok("clock set beat --at 1.5 --by anna");
+
+    // 1. Copy of a part (`west` uses part `tower`)
+    let part_m = film.ok("scene motion add west arrival land=beat flight=0.8 from=[-20,0,15] --by anna");
+    assert_eq!(part_m["data"]["motion"]["at_rest_from_frame"], 36, "{part_m}");
+    assert_eq!(film.ok("scene check")["data"]["failed"], 0);
+
+    // 2. Repeated part (`back` repeats part `tower` x3) with `spread`
+    let rep_m = film.ok("scene motion add back arrival land=beat flight=0.6 from=[0,15,20] spread=0.8 --by anna");
+    assert_eq!(rep_m["data"]["motion"]["at_rest_from_frame"], 36, "{rep_m}");
+    assert_eq!(film.ok("scene check")["data"]["failed"], 0);
+
+    // 3. Group of boxes with `spread`, each keeping its own seed
+    film.ok("scene add b1 class=block size=[1,1,1] at=[-2,-10,0.5] look=stone --by anna");
+    film.ok("scene add b2 class=block size=[1,1,1] at=[0,-10,0.5] look=stone --by anna");
+    film.ok("scene add b3 class=block size=[1,1,1] at=[2,-10,0.5] look=stone --by anna");
+    film.ok("scene add stones 'members=[\"b1\",\"b2\",\"b3\"]' --by anna");
+    let grp_m = film.ok("scene motion add stones arrival land=beat flight=0.5 from=[18,0,12] spread=0.6 --by anna");
+    assert_eq!(grp_m["data"]["motion"]["at_rest_from_frame"], 36, "{grp_m}");
+    let b1_arrive = film.ok("scene show b1")["data"]["written"]["build"]["extra"]["arrive"]["i32"][0].as_i64().unwrap();
+    let b3_arrive = film.ok("scene show b3")["data"]["written"]["build"]["extra"]["arrive"]["i32"][0].as_i64().unwrap();
+    assert!(b1_arrive < 0 && b3_arrive == 0, "group spread: b1={b1_arrive}, b3={b3_arrive}");
+    film.ok("scene motion set stones.fly.flight 0.4 --by anna");
+    film.ok("scene motion rm stones --by anna");
+
+    // 4. Wall of pieces (builtin wall) -> one command makes it fly in and land on beat
+    film.ok("table make brickwall --builtin wall class=wall size=[6,0.6,3] at=[0,-15,1.5] look=stone --scene scene.json --by anna");
+    let wall_m = film.ok("scene motion add brickwall arrival land=beat flight=0.7 spread=1.0 --by anna");
+    assert_eq!(wall_m["data"]["motion"]["at_rest_from_frame"], 36, "{wall_m}");
+    assert_eq!(film.ok("scene check")["data"]["failed"], 0);
+
+    // 5. Chaining two operators (`hang` then `strike`) and removing one node preserves the other.
+    film.ok("scene motion add b1 hang at=0.2 offset=[0,0,2] --by anna");
+    film.ok("scene motion add b1 strike land=beat flight=0.4 --by anna");
+    let chained = film.ok("scene motion show b1");
+    assert_eq!(chained["data"]["nodes"].as_array().unwrap().len(), 2, "{chained}");
+    film.ok("scene motion rm b1 strike --by anna");
+    let after_rm_one = film.ok("scene motion show b1");
+    assert_eq!(after_rm_one["data"]["nodes"].as_array().unwrap().len(), 1, "{after_rm_one}");
+    assert_eq!(after_rm_one["data"]["nodes"][0]["name"], "hang");
+}
+
+#[test]
+fn scene_new_writes_clock_missing_times_names_command_and_clock_show_is_time_ordered() {
+    let film = Film::empty();
+    let dry = film.ok("scene new --name demo --by anna --dry-run");
+    assert_eq!(dry["data"]["dry_run"], true);
+    assert!(!film.folder.path().join("clock.json").exists(), "dry-run must not write clock.json");
+
+    let created = film.ok("scene new --name demo --by anna");
+    assert!(film.folder.path().join("clock.json").exists(), "scene new must write clock.json: {created}");
+
+    // Clock show lists strikes in time order, and `--at lamp.on+1.2` notes it is NOT tied.
+    film.ok("clock set end 3 --by anna");
+    film.ok("clock set lamp.off --at 2.0 --by anna");
+    film.ok("clock set lamp.on --at 0.6 --by anna");
+    let rel = film.ok("clock set lamp.off --at lamp.on+1.2 --by anna");
+    assert!(
+        rel["data"]["note"].as_str().unwrap().contains("lamp.on")
+            && rel["data"]["note"].as_str().unwrap().contains("NOT"),
+        "expected untied note: {rel}"
+    );
+    let shown = film.ok("clock show");
+    let names: Vec<&str> = shown["data"]["strikes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["lamp.on", "lamp.off"], "clock show must sort by time");
+
+    // Removing clock.json leaves a hand-written scene without times; `frame` refuses with `cli.no_file`
+    // naming `rendom clock set end`.
+    std::fs::remove_file(film.folder.path().join("clock.json")).unwrap();
+    let err = film.refused("frame --scene scene.json --at 0f --out out/a.png", 3, "cli.no_file");
+    assert!(
+        err["next"].as_str().unwrap().contains("rendom clock set end"),
+        "cli.no_file must name rendom clock set end: {err}"
+    );
+}
+
+#[test]
+fn setting_preset_on_look_with_hand_values_warns_without_deleting_them() {
+    let film = Film::empty();
+    film.ok("scene new --name sun_test --by anna");
+    // `first_scene` defines looks.sun with hand-written colour, direction, strength.
+    let res = film.ok("scene set looks.sun.preset moonlight --by anna");
+    let warnings = res["data"]["check"]["warnings"].as_array().unwrap();
+    let warn = warnings
+        .iter()
+        .find(|w| w["code"] == "look.preset_overridden")
+        .unwrap_or_else(|| panic!("expected look.preset_overridden warning: {res}"));
+    assert!(warn["message"].as_str().unwrap().contains("colour"), "{warn}");
+    assert!(
+        warn["next"]
+            .as_str()
+            .unwrap()
+            .contains("looks.sun.values null"),
+        "{warn}"
+    );
+    // Hand-written values were NOT silently deleted!
+    let shown = film.ok("scene show sun");
+    assert!(shown["data"]["written"]["values"]["colour"].is_array(), "{shown}");
+}
+
+#[test]
+fn preset_does_not_lock_soaked_and_hand_fine_value_beats_soaked() {
+    let film = Film::boxes();
+    // Set `stone` to preset `dry_slate` (which defines wet=0, roughness=0.72, chalk=0.55, tone_spread=0.34).
+    film.ok("scene set looks.stone.preset dry_slate looks.stone.kind null --by anna");
+    let preset_only = film.ok("scene show stone");
+    assert_eq!(preset_only["data"]["values"]["wet"]["value"], 0.0, "{preset_only}");
+    assert_eq!(preset_only["data"]["values"]["wet"]["from"], "preset", "{preset_only}");
+    assert_eq!(preset_only["data"]["values"]["roughness"]["from"], "preset", "{preset_only}");
+
+    // Setting `soaked` by hand beats the preset's `wet`, `roughness`, `chalk`, while keeping
+    // unrelated preset fields (`tone_spread`).
+    film.ok("scene set looks.stone.values.soaked 0.5 --by anna");
+    let with_soaked = film.ok("scene show stone");
+    assert_eq!(with_soaked["data"]["values"]["soaked"]["from"], "written", "{with_soaked}");
+    assert_eq!(with_soaked["data"]["values"]["wet"]["from"], "soaked", "{with_soaked}");
+    assert!(with_soaked["data"]["values"]["wet"]["value"].as_f64().unwrap() > 0.9, "{with_soaked}");
+    assert_eq!(with_soaked["data"]["values"]["roughness"]["from"], "soaked", "{with_soaked}");
+    assert_eq!(with_soaked["data"]["values"]["tone_spread"]["from"], "preset", "{with_soaked}");
+
+    // A fine value written by hand (`wet=0.15`) beats `soaked`, while `roughness` stays from `soaked`.
+    film.ok("scene set looks.stone.values.wet 0.15 --by anna");
+    let with_fine = film.ok("scene show stone");
+    assert_eq!(with_fine["data"]["values"]["wet"]["from"], "written", "{with_fine}");
+    assert_eq!(with_fine["data"]["values"]["wet"]["value"], 0.15, "{with_fine}");
+    assert_eq!(with_fine["data"]["values"]["roughness"]["from"], "soaked", "{with_fine}");
 }

@@ -88,7 +88,7 @@ pub fn is_written(scene: &Value) -> bool {
                 .is_some_and(|v| v.iter().any(Value::is_string))
         };
         has(entry, &PLACE[1..])
-            || has(entry, &["part", "with", "repeat", "land", "hangs", "into"])
+            || has(entry, &["part", "with", "repeat", "land", "hangs", "into", "motion"])
             || entry.get("size").is_some_and(texts)
             || entry
                 .get("at")
@@ -629,9 +629,13 @@ impl Work {
         };
         if first.number.is_none() && first.uses.is_none() {
             let mut entry = entry.clone();
+            let motion = entry.remove("motion");
             let named = |name: &str| out.like.contains_key(name);
             if let Some(own) = own.filter(|_| names_in_size(&entry).any(named)) {
                 entry.insert("size".into(), self.written(name, own)?);
+            }
+            if let Some(motion) = motion {
+                apply_motion_to_member(&mut entry, &motion, 0, 1)?;
             }
             return Ok(vec![entry.into()]);
         }
@@ -666,7 +670,9 @@ impl Work {
             None => copies.iter().map(|_| place.clone()).collect(),
             Some(_) => std::iter::once(place).chain(below).take(copies.len()).collect(),
         };
-        for ((copy, spot), place) in copies.iter().zip(&spots).zip(&places) {
+        let total_copies = copies.len();
+        let entry_motion = entry.get("motion").cloned();
+        for (copy_idx, ((copy, spot), place)) in copies.iter().zip(&spots).zip(&places).enumerate() {
             let origin = |member: Option<&str>| Origin {
                 object: name.to_owned(),
                 part: copy.uses.as_ref().map(|uses| uses.part.name.clone()),
@@ -679,16 +685,25 @@ impl Work {
             let Some(uses) = &copy.uses else {
                 let mut one = entry.clone();
                 one.remove("repeat");
+                one.remove("motion");
                 one.insert("name".into(), copy.name.as_str().into());
                 one.insert("size".into(), self.written(name, own)?);
                 PLACE.iter().for_each(|key| drop(one.remove(*key)));
                 one.extend(carry(place, spot));
+                if let Some(motion) = &entry_motion {
+                    apply_motion_to_member(&mut one, motion, copy_idx, total_copies)?;
+                }
                 let mut one = Value::Object(one);
                 own_stones(&mut one, &copy.name)?;
                 objects.push(one);
                 continue;
             };
-            let made = self.place_members(entry, place, uses, spot, size, yaw)?;
+            let mut made = self.place_members(entry, place, uses, spot, size, yaw)?;
+            if let Some(motion) = &entry_motion {
+                for member in &mut made {
+                    apply_motion_to_member(member, motion, copy_idx, total_copies)?;
+                }
+            }
             let names: Vec<&str> = made.iter().map(name_of).collect();
             for (full, member) in names.iter().zip(&uses.part.objects) {
                 out.made
@@ -859,7 +874,7 @@ fn copies<'a>(entry: &Entry, parts: &'a BTreeMap<String, Part>) -> Result<Vec<Co
         return Err(stroke("object", name));
     }
     let mut plain = entry.clone();
-    for key in ["part", "with", "repeat", "build"] {
+    for key in ["part", "with", "repeat", "build", "motion"] {
         plain.remove(key);
     }
     serde_json::from_value::<LayoutObject>(plain.into())
@@ -1261,7 +1276,7 @@ fn rename_sibling(name: &mut Value, uses: &Use) -> Result<(), Error> {
 fn hand_down(entry: &Entry, member: &mut Entry, on_floor: bool) {
     for (key, value) in entry {
         match key.as_str() {
-            "name" | "class" | "size" | "part" | "with" | "repeat" | "yaw" => {}
+            "name" | "class" | "size" | "part" | "with" | "repeat" | "yaw" | "motion" => {}
             key if PLACE.contains(&key) => {}
             // Why the whole hangs says nothing of what stands on its members.
             "hangs" if !on_floor => {}
@@ -1279,4 +1294,138 @@ fn hand_down(entry: &Entry, member: &mut Entry, on_floor: bool) {
             }
         }
     }
+}
+
+/// Unfolds a written-scene `"motion"` block (`{"operators": [...], "extra": {...}, "spread": S}`)
+/// onto one unfolded member or repeat copy, rotating world-space `*_place` offsets into the
+/// member's unturned object space and staggering `arrive` / `fall_after` across repeat copies.
+pub(crate) fn apply_motion_to_member(
+    member: &mut Entry,
+    motion: &Value,
+    copy_idx: usize,
+    total_copies: usize,
+) -> Result<(), Error> {
+    let Some(motion_map) = motion.as_object() else {
+        return Err(refused(
+            "scene.invalid_value",
+            format!("{}: \"motion\" must be an object", name_of(member)),
+            "use rendom scene motion add NAME OPERATOR ...",
+        ));
+    };
+    let ops = motion_map
+        .get("operators")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if ops.is_empty() {
+        return Ok(());
+    }
+    let spread = motion_map
+        .get("spread")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let arrive_shift = if total_copies > 1 && spread > 0.0 {
+        -((spread * 48_000.0 * (total_copies - 1 - copy_idx) as f64 / (total_copies - 1) as f64)
+            .round() as i64)
+    } else {
+        0
+    };
+    let fall_shift = if total_copies > 1 && spread > 0.0 {
+        (spread * 48_000.0 * copy_idx as f64 / (total_copies - 1) as f64).round() as i64
+    } else {
+        0
+    };
+
+    let member_yaw = member.get("yaw").and_then(Value::as_f64).unwrap_or(0.0);
+    let build = member
+        .entry("build")
+        .or_insert_with(|| json!({"kind": "solid"}));
+    let Some(build_map) = build.as_object_mut() else {
+        return Ok(());
+    };
+    let kind = build_map
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("solid")
+        .to_owned();
+    if matches!(kind.as_str(), "plane" | "field") {
+        return Ok(());
+    }
+
+    if kind == "solid"
+        && let Some(extra_src) = motion_map.get("extra").and_then(Value::as_object)
+    {
+        let extra_dst = build_map
+            .entry("extra")
+            .or_insert_with(|| json!({}));
+        if let Some(dst) = extra_dst.as_object_mut() {
+            for (col_name, col_val) in extra_src {
+                let mut val = col_val.clone();
+                // Rotate world-space *_place offsets by -member_yaw into member's object space.
+                if col_name.ends_with("_place")
+                    && col_name != "anchor_place"
+                    && member_yaw != 0.0
+                    && let Some(rows) = val.get_mut("vec3").and_then(Value::as_array_mut)
+                {
+                    let [cos, sin] = way(-member_yaw);
+                    for row in rows {
+                        if let Some(arr) = row.as_array_mut()
+                            && arr.len() == 3
+                        {
+                            let x = arr[0].as_f64().unwrap_or(0.0);
+                            let y = arr[1].as_f64().unwrap_or(0.0);
+                            arr[0] = number(short(cos * x - sin * y));
+                            arr[1] = number(short(sin * x + cos * y));
+                        }
+                    }
+                }
+                if col_name == "arrive"
+                    && arrive_shift != 0
+                    && let Some(rows) = val.get_mut("i32").and_then(Value::as_array_mut)
+                {
+                    for row in rows {
+                        if let Some(v) = row.as_i64() {
+                            *row = json!(v + arrive_shift);
+                        }
+                    }
+                }
+                if col_name == "fall_after"
+                    && fall_shift != 0
+                    && let Some(rows) = val.get_mut("i32").and_then(Value::as_array_mut)
+                {
+                    for row in rows {
+                        if let Some(v) = row.as_i64() {
+                            *row = json!(v + fall_shift);
+                        }
+                    }
+                }
+                dst.insert(col_name.clone(), val);
+            }
+        }
+    }
+
+    let existing_ops = build_map
+        .entry("operators")
+        .or_insert_with(|| json!([]));
+    if let Some(list) = existing_ops.as_array_mut() {
+        let prev_last = list
+            .last()
+            .and_then(|n| n.get("name"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        for (idx, mut node) in ops.into_iter().enumerate() {
+            if idx == 0
+                && let Some(prev) = &prev_last
+                && let Some(obj) = node.as_object_mut()
+                && obj
+                    .get("inputs")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty)
+            {
+                obj.insert("inputs".into(), json!([prev]));
+            }
+            list.push(node);
+        }
+    }
+    Ok(())
 }

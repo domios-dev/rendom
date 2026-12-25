@@ -672,7 +672,11 @@ fn find_object<'a>(scene: &'a Value, name: &str) -> Option<&'a Value> {
 fn operator_knobs_of_object(obj: &Value) -> Vec<Knob> {
     let ops = engine_operators();
     let mut out = Vec::new();
-    let Some(nodes) = obj.pointer("/build/operators").and_then(Value::as_array) else {
+    let Some(nodes) = obj
+        .pointer("/build/operators")
+        .or_else(|| obj.pointer("/motion/operators"))
+        .and_then(Value::as_array)
+    else {
         return out;
     };
     for node in nodes {
@@ -693,7 +697,11 @@ fn resolve_operator_on_object(
     knob_name: &str,
 ) -> Result<Option<ResolvedKnob>, Error> {
     let ops = engine_operators();
-    let Some(nodes) = obj.pointer("/build/operators").and_then(Value::as_array) else {
+    let (nodes, path_prefix) = if let Some(nodes) = obj.pointer("/build/operators").and_then(Value::as_array) {
+        (nodes, "build.operators")
+    } else if let Some(nodes) = obj.pointer("/motion/operators").and_then(Value::as_array) {
+        (nodes, "motion.operators")
+    } else {
         return Ok(None);
     };
     for node in nodes {
@@ -718,7 +726,7 @@ fn resolve_operator_on_object(
                 .and_then(|v| value_to_setting(v, &knob));
             return Ok(Some(ResolvedKnob {
                 target_label: format!("{obj_name}.{node_name}"),
-                set_path: format!("{obj_name}.build.operators.{node_name}.set.{knob_name}"),
+                set_path: format!("{obj_name}.{path_prefix}.{node_name}.set.{knob_name}"),
                 target: KnobTarget::OperatorNode {
                     object_name: obj_name.to_owned(),
                     node_name: node_name.to_owned(),
@@ -1245,21 +1253,26 @@ pub fn apply_in_memory(scene: &Value, resolved: &ResolvedKnob, setting: &Setting
     let val = setting_to_json(setting);
     match &resolved.target {
         KnobTarget::Look { look_name } => {
-            // Unfold presets first so overrides apply cleanly onto `"values"`.
-            let _ = unfold_presets(&mut out);
+            // Write the swept value BEFORE unfolding presets so compound knobs like `soaked`
+            // take hand-written precedence over preset fine values (e.g. `dry_slate`'s `wet: 0`).
             if let Some(look) = out
                 .get_mut("looks")
                 .and_then(Value::as_object_mut)
                 .and_then(|looks| looks.get_mut(look_name))
                 .and_then(Value::as_object_mut)
             {
+                let kname = resolved.knob.name.as_ref();
+                if !matches!(kname, "preset" | "kind" | "surface" | "values") {
+                    look.remove(kname);
+                }
                 let values = look
                     .entry("values")
                     .or_insert_with(|| Value::Object(Map::new()));
                 if let Some(map) = values.as_object_mut() {
-                    map.insert(resolved.knob.name.to_string(), val);
+                    map.insert(kname.to_owned(), val);
                 }
             }
+            let _ = unfold_presets(&mut out);
             // If a time track animates this exact `<look>.<knob>`, drop it in the in-memory copy
             // so the swept low/default/high values are actually visible on the sheet.
             let track_key = format!("{look_name}.{}", resolved.knob.name);
@@ -1327,20 +1340,23 @@ pub fn apply_in_memory(scene: &Value, resolved: &ResolvedKnob, setting: &Setting
         } => {
             if let Some(objects) = out.get_mut("objects").and_then(Value::as_array_mut) {
                 for obj in objects {
-                    if obj.get("name").and_then(Value::as_str) == Some(object_name)
-                        && let Some(nodes) = obj
-                            .pointer_mut("/build/operators")
-                            .and_then(Value::as_array_mut)
-                    {
-                        for node in nodes {
-                            if node.get("name").and_then(Value::as_str) == Some(node_name)
-                                && let Some(nmap) = node.as_object_mut()
-                            {
-                                let set = nmap
-                                    .entry("set")
-                                    .or_insert_with(|| Value::Object(Map::new()));
-                                if let Some(smap) = set.as_object_mut() {
-                                    smap.insert(resolved.knob.name.to_string(), val.clone());
+                    if obj.get("name").and_then(Value::as_str) == Some(object_name) {
+                        let ptr = if obj.pointer("/build/operators").is_some() {
+                            "/build/operators"
+                        } else {
+                            "/motion/operators"
+                        };
+                        if let Some(nodes) = obj.pointer_mut(ptr).and_then(Value::as_array_mut) {
+                            for node in nodes {
+                                if node.get("name").and_then(Value::as_str) == Some(node_name)
+                                    && let Some(nmap) = node.as_object_mut()
+                                {
+                                    let set = nmap
+                                        .entry("set")
+                                        .or_insert_with(|| Value::Object(Map::new()));
+                                    if let Some(smap) = set.as_object_mut() {
+                                        smap.insert(resolved.knob.name.to_string(), val.clone());
+                                    }
                                 }
                             }
                         }
