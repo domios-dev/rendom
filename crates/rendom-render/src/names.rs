@@ -3,11 +3,11 @@
 //! A shader finds in it only what its own text speaks of, and the text of the module stays the same whatever else the
 //! scene holds: another object, track or value compiles nothing anew.
 //!
-//! **Places.** `VALUE_WALK` is the place of the track `walk` in `film_values`, with its neighbours beside it in the order
-//! of the names: films write a whole figure into tracks and read `filmValue(VALUE_AAF0000 + 96 * i + j)`. So each name a
-//! text uses has a window of its own, with the name in the middle and all tracks around it as they always stood. Its place
-//! follows from the text of the shader alone. A window has room for many more tracks than there are; only when their
-//! number outgrows it (more than 512, then 1,024, and so on) the places change.
+//! **Places.** `VALUE_WALK` is not where the track `walk` lies: tracks come and go, and their places with them. It is a
+//! number that follows from the text of the shader alone: which of its words this is, and the middle of a million. The
+//! buffer begins with one number for each word, where its track lies now, and `filmValue` adds what the film has added.
+//! Behind that stand all tracks once, in the order of their names: films write a whole figure into tracks and read
+//! `filmValue(VALUE_AAF0000 + 96 * i + j)`.
 //!
 //! **Doubt.** A text may do more with places than add to one: compare two, or build a name out of pieces (`##`). Then it
 //! gets all names, and the places stand close together as before; such a shader compiles anew when tracks come or go.
@@ -22,9 +22,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Tracks and values of a look that have room in a window of the smallest size.
-const TRACKS: usize = 512;
-const VALUES: usize = 32;
+/// Bits of a place that count from the track of its word, half of them backwards.
+const STEP_BITS: u32 = 20;
+/// Words that have room in the bits above.
+const MOST_WORDS: usize = 1 << (u32::BITS - STEP_BITS);
 
 /// What the text of a shader and of all it includes speaks of.
 #[derive(Debug, Default)]
@@ -177,59 +178,52 @@ fn stands_alone(before: &str, after: &str) -> bool {
     !casts.contains(&call) && (after.starts_with(')') || (after.starts_with('+') && !after.starts_with("++")))
 }
 
-/// Where the numbers of one kind lie, tracks or values of the look.
+/// How the shader calls the places of its words.
 #[derive(Debug, Clone)]
 enum Order {
-    /// One behind the other.
+    /// By the places themselves, first the tracks, then the values of the look.
     Close,
-    /// A window for each word of the text, all of this size.
-    Windows { words: Vec<String>, size: usize },
+    /// By the number of the word in this list, see the head of this file.
+    Words(Vec<String>),
 }
 
 impl Order {
-    fn new(spoken: &Spoken, kind: &str, count: usize, least: usize) -> Self {
-        if spoken.all || spoken.relates {
-            return Self::Close;
-        }
-        Self::Windows {
-            words: spoken.of_kind(kind),
-            size: 2 * count.max(least).next_power_of_two(),
+    fn new(spoken: &Spoken) -> Self {
+        let words = [spoken.of_kind("VALUE_"), spoken.of_kind("LOOK_")].concat();
+        match spoken.all || spoken.relates || words.len() > MOST_WORDS {
+            true => Self::Close,
+            false => Self::Words(words),
         }
     }
 
-    /// The place of a word in this part of the buffer, if the text speaks of it. `close`: its place one behind the other.
-    fn place(&self, word: &str, close: usize) -> Option<usize> {
+    /// What the shader calls the place, if its text speaks of the word.
+    fn place(&self, word: &str, place: usize) -> Option<usize> {
         match self {
-            Self::Close => Some(close),
-            Self::Windows { words, size } => {
-                let window = words.iter().position(|own| own == word)?;
-                Some(window * size + size / 2)
+            Self::Close => Some(place),
+            Self::Words(words) => {
+                let number = words.iter().position(|own| own == word)?;
+                Some((number << STEP_BITS) + (1 << (STEP_BITS - 1)))
             }
         }
     }
 
-    /// The length of this part, for so many numbers.
-    fn len(&self, count: usize) -> usize {
-        match self {
-            Self::Close => count,
-            Self::Windows { words, size } => words.len() * size,
-        }
-    }
-
-    /// Adds this part to the buffer: `numbers` one behind the other, `at` the words with their places among them.
-    fn write(&self, to: &mut Vec<f32>, numbers: &[f32], at: impl Fn(&str) -> Option<usize>) {
-        let Self::Windows { words, size } = self else {
-            to.extend_from_slice(numbers);
-            return;
+    /// Finds the number behind a place.
+    fn functions(&self) -> String {
+        let find = match self {
+            Self::Close => "return place;".to_owned(),
+            Self::Words(_) => format!(
+                "return uint(film_values[place >> {STEP_BITS}]) + (place & {:#x}u) - {:#x}u;",
+                (1 << STEP_BITS) - 1,
+                1 << (STEP_BITS - 1)
+            ),
         };
-        for word in words {
-            let first = to.len();
-            to.resize(first + size, 0.0);
-            if let Some(own) = at(word) {
-                let first = first + size / 2 - own;
-                to[first..first + numbers.len()].copy_from_slice(numbers);
-            }
-        }
+        format!(
+            "public StructuredBuffer<float> film_values;\n\
+             uint filmPlace(uint place) {{ {find} }}\n\
+             public float filmValue(uint place) {{ return film_values[filmPlace(place)]; }}\n\
+             public float3 filmValue3(uint place)\n\
+             {{ uint at = filmPlace(place); return float3(film_values[at], film_values[at + 1], film_values[at + 2]); }}\n"
+        )
     }
 }
 
@@ -264,18 +258,21 @@ pub fn names(scene: &Scene, look: Option<&Look>, file: &Path, folder: &Path) -> 
     for object in &scene.objects {
         add(format!("OBJECT_{}", object.name.in_shader()), Some(format!("{:#010x}", object.id().0)))?;
     }
-    let tracks = Order::new(&spoken, "VALUE_", scene.tracks.len(), TRACKS);
+    let order = Order::new(&spoken);
+    // where the words lie among the tracks; the state of every moment has the same tracks
+    let mut at = BTreeMap::new();
     for (i, name) in scene.tracks.keys().enumerate() {
         let word = track_word(name);
-        let place = tracks.place(&word, i).map(|place| place.to_string());
+        let place = order.place(&word, i).map(|place| place.to_string());
+        if place.is_some() {
+            at.insert(word.clone(), i);
+        }
         add(word, place)?;
     }
-    let count = look.map_or(0, |look| look.values.values().map(Vec::len).sum());
-    let values = Order::new(&spoken, "LOOK_", count, VALUES);
-    let (first, mut close) = (tracks.len(scene.tracks.len()), 0);
+    let mut close = scene.tracks.len();
     for (name, numbers) in look.iter().flat_map(|look| &look.values) {
         let word = look_word(name);
-        let place = values.place(&word, close).map(|place| (first + place).to_string());
+        let place = order.place(&word, close).map(|place| place.to_string());
         add(word, place)?;
         close += numbers.len();
     }
@@ -320,24 +317,25 @@ pub fn names(scene: &Scene, look: Option<&Look>, file: &Path, folder: &Path) -> 
     for (word, value) in lines {
         text += &format!("public static const uint {word} = {value};\n");
     }
-    text += "public StructuredBuffer<float> film_values;\n\
-             public float filmValue(uint place) { return film_values[place]; }\n\
-             public float3 filmValue3(uint place)\n\
-             { return float3(film_values[place], film_values[place + 1], film_values[place + 2]); }\n";
+    text += &order.functions();
+    let count = scene.tracks.len();
     let numbers = move |state: &FrameState, look: Option<&Look>| {
-        let mut all = Vec::new();
-        let own: Vec<f32> = state.values.values().copied().collect();
-        tracks.write(&mut all, &own, |word| state.values.keys().position(|name| track_word(name) == word));
+        assert_eq!(state.values.len(), count, "a state has all tracks of its scene");
         let look = look.iter().flat_map(|look| &look.values);
-        let own: Vec<f32> = look.clone().flat_map(|(_, numbers)| numbers).copied().collect();
-        values.write(&mut all, &own, |word| {
-            let mut close = 0;
-            look.clone().find_map(|(name, numbers)| {
-                let place = close;
+        let mut all = Vec::new();
+        if let Order::Words(words) = &order {
+            let mut own = BTreeMap::new();
+            let mut close = count;
+            for (name, numbers) in look.clone() {
+                own.insert(look_word(name), close);
                 close += numbers.len();
-                (look_word(name) == word).then_some(place)
-            })
-        });
+            }
+            // a word that the scene does not have is an error of the compiler
+            let place = |word: &String| at.get(word).or_else(|| own.get(word)).copied().unwrap_or(0);
+            all.extend(words.iter().map(|word| (words.len() + place(word)) as f32));
+        }
+        all.extend(state.values.values());
+        all.extend(look.flat_map(|(_, numbers)| numbers));
         // a buffer cannot be empty
         if all.is_empty() {
             all.push(0.0);
@@ -401,26 +399,33 @@ mod tests {
         line.unwrap_or_else(|| panic!("no {word} in {text}")).trim_end_matches(';').parse().unwrap()
     }
 
+    /// The number that the shader reads for `word + step`.
+    fn read(text: &str, numbers: &[f32], word: &str, step: i32) -> f32 {
+        let place = (place(text, word) as i64 + i64::from(step)) as usize;
+        let step = (place & 0xf_ffff) as i64 - 0x8_0000;
+        numbers[(numbers[place >> 20] as i64 + step) as usize]
+    }
+
     const OWN: &str = "import film; import hit;\nimport names;\n#include \"lib/figure.slang\"\n// OBJECT_LAMP is only spoken of\n\
         uint me() { return OBJECT_BALL; }\nfloat3 c() { return filmValue3(LOOK_COLOUR) * filmValue(LOOK_WIDTH) * filmValue( VALUE_WALK ); }\n";
     const FIGURE: &str = "#define JOINT(i, j) filmValue(VALUE_A03 + 4 * (i) + (j))\n";
 
     #[test]
-    fn a_name_keeps_its_neighbours_wherever_its_window_lies() {
+    fn a_name_keeps_its_neighbours() {
         let folder = folder("window", &[("own.slang", OWN), ("lib/figure.slang", FIGURE)]);
         let (text, numbers) = made(&scene(), &folder);
         for (word, own) in [("VALUE_A03", 3), ("VALUE_WALK", 14)] {
-            let place = place(&text, word);
-            for (n, there) in (0..15).map(|n| (n, numbers[place + n - own])) {
-                assert_eq!(there, n as f32, "{word}, track {n}");
+            for n in 0..15 {
+                assert_eq!(read(&text, &numbers, word, n - own), n as f32, "{word}, track {n}");
             }
         }
         for (word, own) in [("LOOK_COLOUR", 0), ("LOOK_WIDTH", 4)] {
-            let place = place(&text, word);
-            for (n, there) in (0..5).map(|n| (n, numbers[place + n - own])) {
-                assert_eq!(there, 100.0 + n as f32, "{word}, value {n}");
+            for n in 0..5 {
+                assert_eq!(read(&text, &numbers, word, n - own), 100.0 + n as f32, "{word}, value {n}");
             }
         }
+        // the tracks stand there once, however many names a shader uses
+        assert_eq!(numbers.len(), 4 + 15 + 5);
         assert!(text.contains("OBJECT_BALL"));
         assert!(!text.contains("VALUE_GLOW") && !text.contains("LOOK_DEEP"), "{text}");
     }
@@ -440,10 +445,10 @@ mod tests {
         more["objects"].as_array_mut().unwrap().insert(0, lamp);
         let (after, numbers) = made(&more, &folder);
         assert_eq!(text, after);
-        // and the numbers have moved within their windows
-        assert_eq!(numbers[place(&after, "VALUE_WALK")], 14.0);
-        assert_eq!(numbers[place(&after, "VALUE_A03") + 5], 8.0);
-        assert_eq!(numbers[place(&after, "LOOK_COLOUR") + 1], 101.0);
+        // and the numbers have moved
+        assert_eq!(read(&after, &numbers, "VALUE_WALK", 0), 14.0);
+        assert_eq!(read(&after, &numbers, "VALUE_A03", 5), 8.0);
+        assert_eq!(read(&after, &numbers, "LOOK_COLOUR", 1), 101.0);
     }
 
     #[test]

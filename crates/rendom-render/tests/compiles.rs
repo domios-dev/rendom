@@ -23,7 +23,7 @@ fn compiled(gpu: &Device, film: &Small) -> Vec<String> {
     };
     let quality = Quality::named(Quality::DEFAULT).unwrap();
     let renderer = Renderer::new(gpu, show, &quality).unwrap();
-    let anew = renderer.costs().iter().filter(|cost| !cost.compiled);
+    let anew = renderer.costs().0.iter().filter(|cost| !cost.compiled);
     anew.map(|cost| cost.name.clone()).collect()
 }
 
