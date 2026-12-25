@@ -415,7 +415,7 @@ const CORE_COMMANDS: &[Command] = &[
     Command {
         path: &["frame"],
         topic: "looking",
-        summary: "Render checked PNG frames, several from one start.",
+        summary: "Render checked PNGs, several from one start.",
         usage: "rendom frame [--scene FILE]... --at 20f|1.5|box.hit+0.2[,...] [--time FILE] [--quality NAME] [--samples N] [--out FILE] [--linear FILE]",
         args: FRAME_ARGS,
         example: Example {
