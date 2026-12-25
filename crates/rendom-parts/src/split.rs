@@ -337,6 +337,8 @@ fn write_seed(entry: &mut Entry, old: &str, folder: Option<&Path>) -> Result<(),
     }
     let (table, ids) = match kind {
         "solid" | "letters" => ("extra", vec![1]),
+        // a named shape is one piece like a solid
+        "field" if build.get("shape").is_some() => ("extra", vec![1]),
         "pieces" | "points" => {
             let ids = build.pointer("/table/id/u32").and_then(Value::as_array);
             let ids = ids.into_iter().flatten().filter_map(Value::as_u64);

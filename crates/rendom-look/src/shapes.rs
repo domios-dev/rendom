@@ -13,7 +13,10 @@ pub(crate) struct Faces {
 
 pub(crate) fn faces(scene: &Scene) -> Result<Faces, Error> {
     let mut out = Faces::default();
-    let words = |o: &Object| matches!(o.build, Build::Letters { .. });
+    // neither has edges that anybody could name
+    let words = |o: &Object| {
+        matches!(o.build, Build::Letters { .. } | Build::Field { shape: Some(_), .. })
+    };
     let shaped = |o: &Object| !o.shapes().1.is_empty() || words(o);
     if !scene.objects.iter().chain(scene.models.values().flatten()).any(shaped) {
         return Ok(out);
@@ -24,7 +27,7 @@ pub(crate) fn faces(scene: &Scene) -> Result<Faces, Error> {
             continue;
         };
         if words(object) {
-            // front and back, which meet nowhere: no edge of a box may be drawn across letters
+            // front and back, which meet nowhere: no edge of a box may be drawn across them
             out.rows.push([out.all.len() as u32, 2]);
             out.all.extend([[0.0, -1.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]]);
             continue;

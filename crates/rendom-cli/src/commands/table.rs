@@ -860,7 +860,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["table", "convert"],
         topic: "scene",
-        summary: "Convert one JSON table, one scene, or a whole film folder to .rtab without touching old files.",
+        summary: "Convert a JSON table, a scene or a film folder to .rtab; old files stay.",
         usage: CONVERT_USAGE,
         args: CONVERT_ARGS,
         example: Example {

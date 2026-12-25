@@ -33,6 +33,8 @@
 //!   without shapes is compiled without a line of that.
 //! - **Letters.** A piece may be words, cut out of its box by a layer of distances ([`Letters`]). A ray that enters the
 //!   box walks along the layer. Words are not convex: a ray that has left one letter may meet the next.
+//! - **Named shapes.** A piece may have a distance function by name ([`Form`]), of `rendom-kit` or of the film. Each has
+//!   its own box, values and seed; only another set of kinds ([`World::forms`]) compiles anew.
 //! - **In and out.** `Hit::leaves` tells whether the ray came out of a solid. [`Now::trace_on`] goes on through a surface,
 //!   or back into the body from inside: a ray through a pane meets two borders, through two panes that touch four.
 //! - **The field** is marched until its sign changes, so a hit is a place where the surface was passed.
@@ -43,6 +45,7 @@
 //! - A ray that starts inside a stone or a field finds the way out. The normal always points out of the solid.
 mod bodies;
 mod copies;
+mod forms;
 mod geometry;
 mod layers;
 mod letters;
@@ -53,10 +56,11 @@ pub use geometry::{
     Compile, Counts, EVERYWHERE, Geometry, HIT_BYTES, Moment, Now, PIECE_BYTES, RAY_BYTES,
     with_field,
 };
+pub use forms::FormKind;
 pub use layers::{Layers, Next, View, Wanted};
 pub use stone::stone_of;
 pub use world::{
-    Copies, Field, Layer, Letters, MOST_PIECES, Model, Pieces, Plane, Seen, Shapes, World,
+    Copies, Field, Form, Layer, Letters, MOST_PIECES, Model, Numbers, Pieces, Plane, Seen, Shapes, World,
 };
 
 /// The folder with this crate's shaders; `start.slang` is for others, too.

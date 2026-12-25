@@ -45,6 +45,7 @@ const FILM_KEYS: &[&str] = &[
     "picture",
     "picture_values",
     "picture_spared",
+    "shapes",
     "operators",
 ];
 

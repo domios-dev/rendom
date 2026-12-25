@@ -153,13 +153,20 @@ pub fn with_shaders() -> Film {
     let mut film = film();
     let scene = &mut film.scene;
     scene["film"] = json!({"distance": "field.slang", "operators": [{"name": "lean", "about": "leans aside", "file": "lean.slang",
-        "reads": [{"name": "place", "kind": "vec3"}], "writes": [{"name": "place", "kind": "vec3"}, {"name": "heat", "kind": "f32"}], "parameters": {"at": "time", "far": "number"}}]});
+        "reads": [{"name": "place", "kind": "vec3"}], "writes": [{"name": "place", "kind": "vec3"}, {"name": "heat", "kind": "f32"}], "parameters": {"at": "time", "far": "number"}}],
+        "shapes": [{"name": "bell", "about": "a bell", "file": "bell.slang", "values": [{"name": "lip", "range": [0, 1], "default": 0.3, "see": "how far its rim stands out"}]}]});
+    scene["tracks"]["crag.sharp"] = json!([{"at": 0, "value": 0.7}, {"at": "flare", "value": 0.7}, {"at": "flare+0.2", "value": 0.2}]);
     let objects = scene["objects"].as_array_mut().unwrap();
     objects.push(json!({"name": "ball", "class": "free", "size": [0.8, 0.8, 0.8], "at": [-1.4, -0.8, 0.4], "look": "paint", "build": {"kind": "field"}}));
     let (layer, [width, height]) = &*WORDS;
     let layer = json!({"file": "words.rdl", "digest": rendom_core::Digest::of(layer)});
     objects.push(json!({"name": "title", "class": "free", "size": [width, 0.08, height], "at": [-0.4, -2.0, 0.5], "yaw": -15, "look": "tower_stone",
         "build": {"kind": "letters", "layer": layer, "bevel": 0.01, "extra": {"arrive": {"i32": [0]}}, "operators": [{"name": "open", "operator": "grow", "set": {"land": "tower.up", "flight": 0.3}}]}}));
+    // two named shapes, one of the engine, whose value a track moves, and one of the film
+    objects.push(json!({"name": "crag", "class": "free", "size": [0.7, 0.6, 1.4], "at": [1.7, -1.2, 0.7], "yaw": 40, "look": "tower_stone",
+        "build": {"kind": "field", "shape": "rock", "set": {"sharp": 0.7, "ledges": 0.4}, "seed": 5}}));
+    objects.push(json!({"name": "bump", "class": "free", "size": [0.5, 0.5, 0.4], "at": [-1.2, -1.9, 0.2], "look": "paint",
+        "build": {"kind": "field", "shape": "bell", "extra": {"arrive": {"i32": [0]}}, "operators": [{"name": "open", "operator": "grow", "set": {"land": "tower.up", "flight": 0.3}}]}}));
     objects[3]["look"] = json!("checks");
     // a value of its own that no motion reads, and one that is written in each sample
     objects[3]["build"]["table"]["soot"] = json!({"f32": [0.2, 0.7]});
@@ -172,6 +179,10 @@ pub fn with_shaders() -> Film {
         (
             "field.slang",
             "import film;\nimport names;\nFieldPoint film_distance(float3 place, FilmMoment moment)\n{\n    float3 own = place - float3(-1.4, -0.8, 0.4);\n    return { length(own) - 0.3 * (1.0 + 0.1 * filmValue(VALUE_PANE_GLOW) / 5.0), OBJECT_BALL, own };\n}\n",
+        ),
+        (
+            "bell.slang",
+            "float bell(float3 place, BellIn my)\n{\n    float half_height = 0.5 * my.size.z, r = length(place.xy);\n    float skirt = 0.5 * my.size.x * (1.0 - 0.5 * my.lip);\n    return max(length(float3(place.xy, max(place.z, 0.0))) - skirt, abs(place.z) - half_height);\n}\n",
         ),
         (
             "checks.slang",

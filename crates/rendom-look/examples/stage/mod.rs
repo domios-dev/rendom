@@ -231,7 +231,7 @@ impl<'a> Player<'a> {
         for o in &play.scene.objects {
             match o.build {
                 Build::Plane => planes.push(Plane::new(o.id(), o.at, o.turn(), o.size)),
-                Build::Field => {
+                Build::Field { .. } => {
                     for i in 0..3 {
                         field_box[0][i] = field_box[0][i].min(o.at[i] - 0.5 * o.size[i]);
                         field_box[1][i] = field_box[1][i].max(o.at[i] + 0.5 * o.size[i]);
@@ -271,6 +271,7 @@ impl<'a> Player<'a> {
             }
         };
         let world = World {
+            forms: Vec::new(),
             models: Vec::new(),
             pieces: objects
                 .iter()
@@ -284,6 +285,7 @@ impl<'a> Player<'a> {
                         of: o.shapes.0,
                         list: o.shapes.1,
                         letters: None,
+                        form: None,
                     },
                 })
                 .collect(),

@@ -782,3 +782,51 @@ fn words_count_by_what_their_layer_holds() {
     assert_eq!(after("/build/bevel", json!(0.011)), all);
     assert_eq!(after("/size/1", json!(0.0)), all);
 }
+
+/// A named shape counts by its name, its seed and the values it has in the end; the same value said twice changes nothing.
+#[test]
+fn a_named_shape_counts_by_its_values() {
+    let mut own = film();
+    let rock = json!({"name": "crag", "class": "free", "size": [1, 1, 2], "at": [2, 1, 1], "look": "paint",
+        "build": {"kind": "field", "shape": "rock", "set": {"sharp": 0.8}, "seed": 3}});
+    own.scene["objects"].as_array_mut().unwrap().push(rock);
+    let at = own.scene["objects"].as_array().unwrap().len() - 1;
+    let before = plain(&own.scene, &own.time);
+    let after = |path: &str, value: Value| {
+        let mut scene = own.scene.clone();
+        *scene["objects"][at].pointer_mut(path).unwrap() = value;
+        outdated(&before, &plain(&scene, &own.time)).len()
+    };
+    // 11 faces is the default
+    assert_eq!(after("/build/set", json!({"sharp": 0.8, "faces": 11})), 0);
+    let all = before.len();
+    assert_eq!(after("/build/set", json!({"sharp": 0.7})), all);
+    assert_eq!(after("/build/seed", json!(4)), all);
+    let mut dome = own.scene.clone();
+    dome["objects"][at]["build"] = json!({"kind": "field", "shape": "dome", "seed": 3});
+    assert_eq!(outdated(&before, &plain(&dome, &own.time)).len(), all);
+
+    // What a layer holds counts, the name of its file does not.
+    let layered = |file: &str, holds: &[u8]| {
+        let mut scene = own.scene.clone();
+        let values = json!([{"name": "deep", "range": [0, 1], "default": 0.1, "see": "how deep it is cut"}]);
+        scene["film"]["shapes"] = json!([{"name": "relief", "about": "a cut sheet", "file": "relief.slang", "values": values, "layers": ["sheet"]}]);
+        let sheet = json!({"file": file, "digest": Digest::of(holds)});
+        scene["objects"][at]["build"] = json!({"kind": "field", "shape": "relief", "layers": {"sheet": sheet}});
+        plain(&scene, &own.time)
+    };
+    let sheet = layered("a.exr", b"one");
+    assert_eq!(outdated(&sheet, &layered("b.exr", b"one")).len(), 0);
+    assert_eq!(outdated(&sheet, &layered("a.exr", b"two")).len(), all);
+
+    // A track moves a value in the second of the three shots, and only there.
+    let mut moved = own.scene.clone();
+    let keys = json!([{"at": 0, "value": 0.8, "ease": "hold"}, {"at": 1.0, "value": 0.5, "ease": "hold"}, {"at": 2.0, "value": 0.8}]);
+    moved["tracks"]["crag.sharp"] = keys.clone();
+    let mut still = own.scene.clone();
+    still["tracks"]["crag.sharp"] = json!([{"at": 0, "value": 0.8}]);
+    let (still, moved) = (plain(&still, &own.time), plain(&moved, &own.time));
+    let frames = outdated(&still, &moved);
+    assert!(frames.iter().all(|frame| (5..=12).contains(frame)), "{frames:?}");
+    assert!((6..12).all(|frame| frames.contains(&frame)), "{frames:?}");
+}

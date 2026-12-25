@@ -11,6 +11,7 @@ use rendom_core::{
     Table, Tick, When,
 };
 use rendom_motion::evaluate::pieces_at;
+use rendom_kit::Shape as FieldShape;
 use rendom_motion::{Graph, Operator};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -283,11 +284,32 @@ pub enum Build {
     },
     /// The flat top of the object's box, such as water or a table.
     Plane,
-    /// A part of the film's distance field; its box says where it is.
-    Field,
+    /// A body that a distance function gives. With `shape` a named one, of `rendom-kit` or of the film: its own box holds
+    /// it, what sticks out is cut off, and it moves as a solid does. Without `shape` a part of the film's one distance
+    /// field; then the box says where it is, and nothing else may be given.
+    Field {
+        /// The name of its shape.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shape: Option<Name>,
+        /// Values that differ from the defaults of the shape. A track `<object>.<value>` moves one.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        set: BTreeMap<Name, f32>,
+        /// Another number is another body of the same kind. Without it the name of the object decides.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seed: Option<u32>,
+        /// Files with numbers, one for each layer the shape reads: `.exr`, or `.rdl` for words.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        layers: BTreeMap<Name, LayerFile>,
+        /// As for [`Build::Solid`].
+        #[serde(default, skip_serializing_if = "no_columns")]
+        extra: Table,
+        /// How it moves.
+        #[serde(default, skip_serializing_if = "no_nodes")]
+        operators: Graph,
+    },
 }
 
-/// A layer of distances in a file of the film (`.rdl`, from `rendom-letters`).
+/// A layer in a file of the film: distances of words (`.rdl`, from `rendom-letters`), or numbers for a named shape.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LayerFile {
@@ -302,6 +324,10 @@ pub const FLAT: f32 = 0.001;
 
 fn no_columns(table: &Table) -> bool {
     table.columns.is_empty()
+}
+
+fn no_nodes(graph: &Graph) -> bool {
+    graph.nodes.is_empty()
 }
 
 fn is_zero(value: &f32) -> bool {
@@ -507,6 +533,9 @@ pub struct Film {
     /// Operators of the film.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub operators: Vec<Operator>,
+    /// Shapes of the film, for objects that name them: `"build": {"kind": "field", "shape": ...}`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shapes: Vec<FieldShape>,
 }
 
 /// The way from one key to the next.
@@ -581,6 +610,43 @@ pub struct Shot {
     pub camera: Vec<CameraKey>,
 }
 
+impl Scene {
+    /// A shape by its name: of the engine or of this film.
+    pub fn shape(&self, name: &Name) -> Option<FieldShape> {
+        let own = self.film.shapes.iter().find(|shape| shape.name == *name);
+        own.cloned().or_else(|| FieldShape::find(name.as_str()))
+    }
+
+    /// The named shape of an object and its values, one for each value of the shape: a track `<object>.<value>` in
+    /// `tracks`, else what the object sets, else the default. `None` for every other object.
+    pub fn shape_of(
+        &self,
+        object: &Object,
+        tracks: &BTreeMap<Name, f32>,
+    ) -> Result<Option<(FieldShape, Vec<f32>)>, Error> {
+        let Build::Field {
+            shape: Some(name),
+            set,
+            ..
+        } = &object.build
+        else {
+            return Ok(None);
+        };
+        // `Scene::check` has refused a name that nobody knows
+        let Some(shape) = self.shape(name) else {
+            return Ok(None);
+        };
+        let mut values = shape.values_of(set)?;
+        for (value, knob) in values.iter_mut().zip(&shape.values) {
+            let track = Name::new(&format!("{}.{}", object.name, knob.name));
+            if let Some(moved) = track.ok().and_then(|track| tracks.get(&track)) {
+                *value = *moved;
+            }
+        }
+        Ok(Some((shape, values)))
+    }
+}
+
 impl Object {
     /// Its number on the card.
     pub fn id(&self) -> ObjectId {
@@ -599,12 +665,24 @@ impl Object {
             Build::Solid { extra, operators }
             | Build::Letters {
                 extra, operators, ..
+            }
+            | Build::Field {
+                shape: Some(_),
+                extra,
+                operators,
+                ..
             } => {
-                let table = place_table_in_world(self, extra, true)
+                let mut table = place_table_in_world(self, extra, true)
                     .with("id", Column::U32(vec![1]))
                     .with("rest_place", Column::Vec3(vec![self.at]))
                     .with("rest_turn", Column::Turn(vec![self.turn()]))
                     .with("full_size", Column::Vec3(vec![self.body()]));
+                if let Build::Field {
+                    seed: Some(seed), ..
+                } = self.build
+                {
+                    table = table.with("seed", Column::U32(vec![seed]));
+                }
                 Some((table, operators))
             }
             Build::Pieces {
@@ -618,6 +696,11 @@ impl Object {
             } => Some((self.copies(table, sizes), operators)),
             _ => None,
         }
+    }
+
+    /// Is it a part of the film's one distance field?
+    pub fn is_film_field(&self) -> bool {
+        matches!(self.build, Build::Field { shape: None, .. })
     }
 
     /// Its full size as a body: that of the scene, but a flat sign has two sides.

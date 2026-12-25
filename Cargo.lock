@@ -858,6 +858,7 @@ dependencies = [
  "rendom-graph",
  "rendom-image",
  "rendom-jobs",
+ "rendom-kit",
  "rendom-layout",
  "rendom-letters",
  "rendom-look",
@@ -930,6 +931,7 @@ dependencies = [
  "rendom-gpu",
  "rendom-graph",
  "rendom-image",
+ "rendom-kit",
  "rendom-letters",
  "rendom-motion",
  "rendom-output",
@@ -980,6 +982,15 @@ name = "rendom-jobs"
 version = "0.1.0"
 dependencies = [
  "rendom-files",
+]
+
+[[package]]
+name = "rendom-kit"
+version = "0.1.0"
+dependencies = [
+ "rendom-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1087,6 +1098,7 @@ dependencies = [
  "rendom-gpu",
  "rendom-graph",
  "rendom-image",
+ "rendom-kit",
  "rendom-letters",
  "rendom-look",
  "rendom-motion",
@@ -1104,6 +1116,7 @@ name = "rendom-scene"
 version = "0.1.0"
 dependencies = [
  "rendom-core",
+ "rendom-kit",
  "rendom-motion",
  "serde",
  "serde_json",

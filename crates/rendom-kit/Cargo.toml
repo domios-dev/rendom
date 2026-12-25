@@ -1,0 +1,15 @@
+[package]
+name = "rendom-kit"
+description = "Shapes by name: distance functions for the card, each with its values and a plain version."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+rendom-core = { path = "../rendom-core" }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"

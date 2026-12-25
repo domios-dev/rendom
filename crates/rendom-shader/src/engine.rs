@@ -61,10 +61,11 @@ pub fn engine_files() -> usize {
 fn in_tree(tree: &Path, name: &str) -> Option<PathBuf> {
     let (owner, rest) = name.split_once('/')?;
     Some(match owner {
-        "rendom" if rest.starts_with("shading/") => {
-            tree.join("crates/rendom-shading/slang").join(name)
+        // some crates hold files under this common name
+        "rendom" => {
+            let owner = ["shading", "kit"].into_iter().find(|own| rest.starts_with(&format!("{own}/")));
+            tree.join(format!("crates/rendom-{}/slang", owner.unwrap_or("shader"))).join(name)
         }
-        "rendom" => tree.join("crates/rendom-shader/slang").join(name),
         _ => tree.join(format!("crates/rendom-{owner}/slang")).join(rest),
     })
 }

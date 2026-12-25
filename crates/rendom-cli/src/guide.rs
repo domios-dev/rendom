@@ -140,6 +140,12 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/fog.png"),
     },
     Topic {
+        name: "shapes",
+        summary: "Towers, rocks, arches, columns and domes by name, with values that can move",
+        markdown: include_str!("../../../docs/guide/shapes.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/shapes.png"),
+    },
+    Topic {
         name: "letters",
         summary: "Words as solid things or flat signs, and warnings when nobody can read them",
         markdown: include_str!("../../../docs/guide/letters.md"),
@@ -248,6 +254,10 @@ pub const LIST_KINDS: &[ListKind] = &[
     ListKind {
         name: "stones",
         summary: "Stones of a mason for the list \"shapes\" of an object: corbel, voussoir, slate (pass a name for knobs)",
+    },
+    ListKind {
+        name: "shapes",
+        summary: "Whole shapes for an object of kind \"field\": tower, rock, arch, column, dome (pass a name for its values)",
     },
     ListKind {
         name: "classes",
@@ -677,6 +687,7 @@ pub fn run_list(args: &[String], json_mode: bool) -> Output {
         "pictures" => list_pictures(),
         "tables" => list_tables(),
         "stones" => list_stones(),
+        "shapes" => list_shapes(),
         "classes" => list_classes(),
         "qualities" => list_qualities(),
         "errors" => list_errors(),
@@ -716,6 +727,7 @@ fn run_list_detail(kind: &str, name: &str, json_mode: bool) -> Output {
         "operators" => detail_operator(name),
         "tables" => detail_table(name),
         "stones" => detail_stone(name),
+        "shapes" => detail_shape(name),
         "classes" => detail_class(name),
         "qualities" => detail_quality(name),
         "errors" => detail_error(name),
@@ -1548,6 +1560,42 @@ fn detail_stone(asked: &str) -> Result<(String, Value, Vec<String>), Error> {
     }
     let item = json!({"name": stone.name, "about": stone.about, "parameters": rows});
     Ok((text, item, vec!["rendom guide parts".into()]))
+}
+
+fn list_shapes() -> (String, Value, Vec<String>) {
+    let mut text = String::from("SHAPES — in \"build\": {\"kind\": \"field\", \"shape\": \"rock\"}; run `rendom guide list shapes <name>` for values\n\n");
+    let mut items = Vec::new();
+    for shape in rendom_kit::shapes() {
+        writeln!(text, "  {:<12} {}", shape.name, shape.about).ok();
+        items.push(json!({"name": shape.name, "about": shape.about}));
+    }
+    let next = ["rendom guide list shapes rock", "rendom guide shapes"];
+    (text, Value::Array(items), next.map(String::from).to_vec())
+}
+
+fn detail_shape(asked: &str) -> Result<(String, Value, Vec<String>), Error> {
+    let shapes = rendom_kit::shapes();
+    let Some(shape) = shapes.iter().find(|shape| shape.name.as_str() == asked) else {
+        let near = nearest_from(asked, shapes.iter().map(|shape| shape.name.as_str()), 3);
+        return Err(Error::new(
+            Failure::NotFound,
+            "cli.unknown_item",
+            format!("no shape \"{asked}\""),
+            format!("nearest shapes: {}; run `rendom guide list shapes` to see all", near.join(", ")),
+        ));
+    };
+    let mut text = format!("{} - {}\n\nVALUES, in \"set\", or moved by a track NAME.VALUE\n", shape.name, shape.about);
+    let mut rows = Vec::new();
+    for knob in &shape.values {
+        let default = knob.default.as_ref().map_or("none".into(), |default| default.to_string());
+        writeln!(text, "  {}: {}, default {default} — {}", knob.name, knob.allowed(), knob.see).ok();
+        rows.push(json!({
+            "name": knob.name, "unit": knob.unit, "range": knob.range, "default": knob.default,
+            "meaning": knob.see, "primary": !knob.fine,
+        }));
+    }
+    let item = json!({"name": shape.name, "about": shape.about, "parameters": rows});
+    Ok((text, item, vec!["rendom guide shapes".into()]))
 }
 
 fn list_classes() -> (String, Value, Vec<String>) {

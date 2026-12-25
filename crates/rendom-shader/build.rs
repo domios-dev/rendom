@@ -8,8 +8,8 @@ const DEFAULT_TOOLS: &str = "C:/Developer/art-engine-refs/tools";
 const SLANG: &str = "slang-2026.24.2";
 
 /// The crates with a folder `slang/`. A test in `src/engine.rs` fails when one is missing here.
-const WITH_SHADERS: [&str; 8] = [
-    "core", "dust", "geometry", "look", "motion", "render", "shader", "shading",
+const WITH_SHADERS: [&str; 9] = [
+    "core", "dust", "geometry", "kit", "look", "motion", "render", "shader", "shading",
 ];
 
 fn main() {
