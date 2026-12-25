@@ -908,7 +908,7 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
     );
     if !other_engine.frames.is_empty() {
         status_message += &format!(
-            " {} frames were drawn by another version of the engine before and are out of date.",
+            " {} of the frames were drawn anew because another version of the engine had drawn them.",
             other_engine.frames.len()
         );
     }
