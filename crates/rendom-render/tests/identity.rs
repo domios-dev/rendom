@@ -12,6 +12,15 @@ use rendom_render::{ENGINE, FrameInputs, Quality, Renderer};
 use rendom_scene::{Build, Scene, state_at};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::sync::{LazyLock, Mutex, MutexGuard};
+
+/// A process has one device.
+static GPU: LazyLock<Mutex<Device>> =
+    LazyLock::new(|| Mutex::new(Device::new(DeviceOptions::default()).unwrap()));
+
+fn gpu() -> MutexGuard<'static, Device> {
+    GPU.lock().unwrap_or_else(|broken| broken.into_inner())
+}
 
 const TRACING: &str = "instances, rebuild, query";
 
@@ -312,7 +321,7 @@ mod identity {
         let number =
             |name: &str, or: u32| std::env::var(name).map_or(or, |text| text.parse().unwrap());
         let (wanted, seed) = (number("CHANGES", 60), number("SEED", 0));
-        let gpu = Device::new(DeviceOptions::default()).unwrap();
+        let gpu = gpu();
         let mut dice = Dice(seed.wrapping_mul(1_000_003));
         let (mut wrong, mut kinds) = (Vec::new(), BTreeMap::<&str, [usize; 3]>::new());
         let (mut done, mut refused) = (0, 0);
@@ -480,7 +489,7 @@ mod identity {
             &plain(&goes.scene, &goes.time),
         );
         assert_eq!(found, [6, 7, 8, 9, 10, 11]);
-        let gpu = Device::new(DeviceOptions::default()).unwrap();
+        let gpu = gpu();
         let [rests, goes] = [film, goes].map(|film| draw(&gpu, &film, &quality(3)).unwrap());
         assert!(rests[6].0 != goes[6].0, "the noise is another one");
         assert!((0..6).chain(12..18).all(|i| rests[i].0 == goes[i].0));

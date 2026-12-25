@@ -86,10 +86,13 @@ pub fn with_shaders() -> Film {
     let mut film = film();
     let scene = &mut film.scene;
     scene["film"] = json!({"distance": "field.slang", "operators": [{"name": "lean", "about": "leans aside", "file": "lean.slang",
-        "reads": [{"name": "place", "kind": "vec3"}], "writes": [{"name": "place", "kind": "vec3"}], "parameters": {"at": "time", "far": "number"}}]});
+        "reads": [{"name": "place", "kind": "vec3"}], "writes": [{"name": "place", "kind": "vec3"}, {"name": "heat", "kind": "f32"}], "parameters": {"at": "time", "far": "number"}}]});
     let objects = scene["objects"].as_array_mut().unwrap();
     objects.push(json!({"name": "ball", "class": "free", "size": [0.8, 0.8, 0.8], "at": [-1.4, -0.8, 0.4], "look": "paint", "build": {"kind": "field"}}));
     objects[3]["look"] = json!("checks");
+    // a value of its own that no motion reads, and one that is written in each sample
+    objects[3]["build"]["table"]["soot"] = json!({"f32": [0.2, 0.7]});
+    objects[5]["look"] = json!("checks");
     objects[5]["build"] = json!({"kind": "solid", "operators": [{"name": "lean", "operator": "lean", "set": {"at": "flare", "far": 0.2}}]});
     scene["looks"]["checks"] =
         json!({"kind": "material.film", "surface": "checks.slang", "values": {"dark": 0.5}});
@@ -100,11 +103,11 @@ pub fn with_shaders() -> Film {
         ),
         (
             "checks.slang",
-            "import film;\nimport hit;\nimport names;\nSurface film_surface(Hit hit, float pixel, FilmMoment moment)\n{\n    float3 p = floor(hit.pattern_point * 4.0);\n    float dark = fmod(abs(p.x + p.y + p.z), 2.0) < 1.0 ? 1.0 : filmValue(LOOK_DARK);\n    return plainSurface(float3(0.4) * dark, 0.8, hit.normal);\n}\n",
+            "import film;\nimport hit;\nimport names;\nSurface film_surface(Hit hit, float pixel, FilmMoment moment)\n{\n    float3 p = floor(hit.pattern_point * 4.0);\n    float dark = fmod(abs(p.x + p.y + p.z), 2.0) < 1.0 ? 1.0 : filmValue(LOOK_DARK);\n    dark *= 1.0 - 0.8 * piece_soot(hit) + piece_heat(hit);\n    return plainSurface(float3(0.4) * dark, 0.8, hit.normal);\n}\n",
         ),
         (
             "lean.slang",
-            "LeanOut lean(LeanIn my)\n{\n    float since = max(float(my.tick - my.at) / 48000.0, 0.0);\n    return { my.place + float3(my.far * min(since * 4.0, 1.0), 0.0, 0.0) };\n}\n",
+            "LeanOut lean(LeanIn my)\n{\n    float since = max(float(my.tick - my.at) / 48000.0, 0.0);\n    return { my.place + float3(my.far * min(since * 4.0, 1.0), 0.0, 0.0), exp(-since) * min(since * 9.0, 1.0) };\n}\n",
         ),
     ];
     film.files = files

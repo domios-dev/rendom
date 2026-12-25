@@ -220,7 +220,8 @@ fn resting_groups(
     for group in groups {
         let motion = Motion::new(&group.table, &group.graph, &film.time.strikes)?;
         let landed = motion.landed(open, close);
-        let whole = landed == group.table.rows();
+        // a stone that lies still and cools gives another light in each frame
+        let whole = motion.still(&film.scene.film.operators, open, close) == group.table.rows();
         if !whole && (landed > 0 || is_lamp(film, group, state)) {
             return Ok(None);
         }

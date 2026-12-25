@@ -19,6 +19,7 @@
 
 use crate::bake::changes_near;
 use crate::identity::{FrameInputs, json};
+use crate::values::of_object;
 use rendom_core::time::sample_tick;
 use rendom_core::{Digest, Error, Strikes, Tick};
 use rendom_look::styles::TRACK;
@@ -66,10 +67,10 @@ impl FrameInputs<'_> {
             name: _,
             frame: shape,
             seed,
-            film,
+            film: _, // in `parts`, like the objects
             objects: _,
             groups: _,
-            looks,
+            looks: _,
             tracks: _, // their values, below
             shots: _,  // the state they give, below
         } = self.scene;
@@ -78,7 +79,7 @@ impl FrameInputs<'_> {
             .into_iter()
             .map(|object| (object, object.pieces().or_else(|| object.points())))
             .collect();
-        let parts = parts(film, looks, &tables, &self.time.strikes)?;
+        let parts = parts(self.scene, &tables, &self.time.strikes)?;
         let common = Digest::of_parts([
             ("way", WAY),
             ("engine", self.engine.as_bytes()),
@@ -214,11 +215,11 @@ type Tables<'a> = [(
 )];
 
 fn parts<'a>(
-    film: &'a Film,
-    looks: &'a std::collections::BTreeMap<rendom_core::Name, Look>,
+    scene: &'a Scene,
     tables: &'a Tables<'a>,
     strikes: &Strikes,
 ) -> Result<Parts<'a>, Error> {
+    let (film, looks) = (&scene.film, &scene.looks);
     let Film {
         distance,
         light,
@@ -235,7 +236,7 @@ fn parts<'a>(
                 object,
                 table.as_ref(),
                 looks.get(&object.look),
-                film,
+                scene,
                 strikes,
             )
         })
@@ -307,7 +308,7 @@ fn thing<'a>(
     object: &'a Object,
     table: Option<&'a (rendom_core::Table, &'a rendom_motion::Graph)>,
     look: Option<&Look>,
-    film: &Film,
+    scene: &Scene,
     strikes: &Strikes,
 ) -> Result<Thing<'a>, Error> {
     let Object {
@@ -322,6 +323,13 @@ fn thing<'a>(
         casts,
         build,
     } = object;
+    // Columns the engine does not know: a surface of the film may read them, however still the pieces lie.
+    let mut values = Vec::new();
+    for (name, _) in of_object(scene, object) {
+        let column = table.and_then(|(table, _)| table.column(name.as_str()));
+        let column = column.map(|column| (column.kind(), Digest::of(column.bytes())));
+        values.extend(json(&(name, column)));
+    }
     let mut points = false;
     // Place and turn of an object with a table are in the places of its rows.
     let (kind, rest, shapes) = match build {
@@ -369,6 +377,7 @@ fn thing<'a>(
         ("seen", &json(seen)),
         ("look", material.as_str().as_bytes()),
         ("rest", &rest),
+        ("values", &values),
     ];
     Ok(Thing {
         hidden: Digest::of_parts(parts),
@@ -377,7 +386,7 @@ fn thing<'a>(
         material: Digest::of(&json(&look)),
         films: look.is_some_and(|look| look.surface.is_some()),
         uses: table
-            .map(|(table, graph)| Uses::new(table, graph, &film.operators, strikes))
+            .map(|(table, graph)| Uses::new(table, graph, &scene.film.operators, strikes))
             .transpose()?,
         points,
     })

@@ -44,10 +44,7 @@ impl<'a> Uses<'a> {
             let Some(operator) = operator else {
                 return Ok(unknown(node, table, strikes));
             };
-            writes_values |= operator
-                .writes
-                .iter()
-                .any(|port| !in_record(port.name.as_str()));
+            writes_values |= operator.writes_values();
             StepUse::new(node, operator, theirs.is_some(), table, strikes)
         });
         let steps = steps.collect::<Result<_, Error>>()?;

@@ -312,6 +312,21 @@ impl<'a> Motion<'a> {
         self.rows
     }
 
+    /// How many rows from the top of the table look the same at every tick from `open` to `close`: they have landed,
+    /// and no operator writes a value of the film for them, such as a heat that goes on cooling. **Whoever keeps light
+    /// or a picture because things rest asks this**; [`Motion::landed`] speaks of places alone. `film` are the
+    /// operators of the film.
+    pub fn still(&self, film: &[Operator], open: Tick, close: Tick) -> usize {
+        let writes = |name: &Name| {
+            let own = film.iter().find(|operator| operator.name == *name);
+            own.is_some_and(Operator::writes_values)
+        };
+        match self.steps.iter().any(|(name, _)| writes(name)) {
+            true => 0,
+            false => self.landed(open, close),
+        }
+    }
+
     /// Pieces that are exactly the same at all of these ticks, or `None` when one of them is not, or when only the
     /// card could tell. `rest` holds the pieces of the table, `rows` says which are asked for. It looks at each tick
     /// that is drawn, so it is a proof and no guess. A piece that is not there has no place: all its numbers are 0.
