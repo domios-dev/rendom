@@ -37,7 +37,7 @@ pub struct ExtractedTakeWords {
 }
 
 /// Parse `lines.json` in either the tuple array form (`[[start_sec, id, text], ...]`,
-/// as in `domios-promo/film/hogwarts/sound/r4/lines.json` and `sound/lines.json`)
+/// as a script of a film has them)
 /// or an array of objects (`[{"id": "...", "text": "...", "start": 0.3}, ...]`).
 pub fn parse_lines_json(path: &Path) -> Result<Vec<LineSpec>, Error> {
     let bytes = fs::read(path).map_err(|e| {
@@ -141,7 +141,10 @@ pub fn parse_lines_json(path: &Path) -> Result<Vec<LineSpec>, Error> {
                 return Err(Error::new(
                     Failure::Refused,
                     "clock.invalid_json",
-                    format!("unsupported line entry at index {idx} in {}", path.display()),
+                    format!(
+                        "unsupported line entry at index {idx} in {}",
+                        path.display()
+                    ),
                     "use [start_seconds, id, text] or {\"id\", \"text\", \"start\"}",
                 ));
             }
@@ -152,7 +155,7 @@ pub fn parse_lines_json(path: &Path) -> Result<Vec<LineSpec>, Error> {
 
 /// Extract word timings from ElevenLabs-style character alignment JSON bytes.
 ///
-/// Mirrors the council's `clock.py`: skips any leading `[style]` tag and following spaces,
+/// Skips any leading `[style]` tag and following spaces,
 /// measures every word relative to the first spoken character, and strips `.,?!` separators.
 pub fn extract_words_from_char_alignment(
     take_label: &str,
@@ -163,7 +166,9 @@ pub fn extract_words_from_char_alignment(
             Failure::Refused,
             "clock.no_words",
             format!("take '{take_label}' has no valid character word times: {e}"),
-            format!("re-export word times for take '{take_label}' before running rendom clock import"),
+            format!(
+                "re-export word times for take '{take_label}' before running rendom clock import"
+            ),
         )
     })?;
 
@@ -247,9 +252,10 @@ fn is_word_sep(ch: &str) -> bool {
         .all(|c| c.is_whitespace() || matches!(c, '.' | ',' | '?' | '!'))
 }
 
-/// Parse a standalone word-list JSON file (e.g. `[["By", 0, 7680], ...]`, like `a08_later.json`
-/// and `a08_long.json`), OR fall back to character-alignment JSON if an object is provided.
-pub fn parse_words_file(path: &Path) -> Result<(Vec<WordTiming>, Option<ExtractedTakeWords>), Error> {
+/// Parse a standalone word-list JSON file (e.g. `[["By", 0, 7680], ...]`, one word a row), OR fall back to character-alignment JSON if an object is provided.
+pub fn parse_words_file(
+    path: &Path,
+) -> Result<(Vec<WordTiming>, Option<ExtractedTakeWords>), Error> {
     let take_label = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -335,14 +341,13 @@ pub fn hash_single_file(path: &Path) -> Result<String, Error> {
 }
 
 /// Check whether `actual_full_hex` matches a stored `expected_hex` (supporting both full 64-char
-/// hashes and the 16-char shortened hashes used in the council's trial `clock.json`).
+/// hashes and the 16-char shortened hashes of an early `clock.json`).
 pub fn hash_matches(expected_hex: &str, actual_full_hex: &str) -> bool {
     expected_hex.len() >= 16 && actual_full_hex.starts_with(expected_hex)
 }
 
 /// Compute the line's `[lead, tail]` span from its audio sample count (at 48 kHz) and alignment.
 ///
-/// Mirrors `clock.py`:
 /// `cut = max(0, T(p0) - 1920)`
 /// `span = [-1920, max(audio_samples_48k - cut - 1920, T(last_char_end - p0))]`
 pub fn compute_span(audio_samples_48k: i64, extracted: &ExtractedTakeWords) -> [Tick; 2] {
@@ -350,22 +355,25 @@ pub fn compute_span(audio_samples_48k: i64, extracted: &ExtractedTakeWords) -> [
     let cut = (p0_ticks - DEFAULT_PREROLL_TICKS).max(0);
     let audio_tail = audio_samples_48k - cut - DEFAULT_PREROLL_TICKS;
     let text_tail = Tick::from_seconds(extracted.last_char_end_sec - extracted.first_spoken_sec).0;
-    [Tick(-DEFAULT_PREROLL_TICKS), Tick(audio_tail.max(text_tail))]
+    [
+        Tick(-DEFAULT_PREROLL_TICKS),
+        Tick(audio_tail.max(text_tail)),
+    ]
 }
 
 /// Return the number of 48,000 Hz mono samples in `audio_path`.
 ///
 /// Parses uncompressed PCM `.wav` headers directly (zero subprocess cost in tests) and decodes
-/// `.mp3` or other compressed formats via `ffmpeg -v error -i <path> -ac 1 -ar 48000 -f s16le -`,
-/// matching the council's `clock.py`.
+/// `.mp3` or other compressed formats via `ffmpeg -v error -i <path> -ac 1 -ar 48000 -f s16le -`.
 pub fn audio_duration_samples_48k(audio_path: &Path) -> Result<i64, Error> {
     if audio_path
         .extension()
         .and_then(|s| s.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
-        && let Ok(samples) = wav_duration_samples_48k(audio_path) {
-            return Ok(samples);
-        }
+        && let Ok(samples) = wav_duration_samples_48k(audio_path)
+    {
+        return Ok(samples);
+    }
 
     let output = Command::new("ffmpeg")
         .args([
@@ -429,7 +437,8 @@ fn wav_duration_samples_48k(path: &Path) -> Result<i64, ()> {
         }
         if id == b"fmt " && size >= 16 {
             let sr = u32::from_le_bytes(bytes[body_start + 4..body_start + 8].try_into().unwrap());
-            let ba = u16::from_le_bytes(bytes[body_start + 12..body_start + 14].try_into().unwrap());
+            let ba =
+                u16::from_le_bytes(bytes[body_start + 12..body_start + 14].try_into().unwrap());
             sample_rate = Some(sr);
             block_align = Some(ba);
         } else if id == b"data" {
@@ -479,7 +488,10 @@ pub fn resolve_take_files(takes_dir: &Path, take_name: &str) -> Result<(PathBuf,
             "no audio file found for take '{take_name}' in {}",
             takes_dir.display()
         ),
-        format!("place {take_name}.mp3 or {take_name}.wav in {}", takes_dir.display()),
+        format!(
+            "place {take_name}.mp3 or {take_name}.wav in {}",
+            takes_dir.display()
+        ),
     ))
 }
 

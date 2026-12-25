@@ -16,8 +16,8 @@ const GROUP_RELATION_KEYS: &[&str] = &["centre_x", "center_x"];
 const CAMERA_WISH_KEYS: &[&str] = &["want", "eye_z", "round"];
 
 const ROOT_KEYS: &[&str] = &[
-    "schema", "name", "frame", "seed", "film", "objects", "models", "groups", "looks", "tracks",
-    "shots",
+    "schema", "name", "frame", "seed", "speed", "film", "objects", "models", "groups", "looks",
+    "tracks", "shots",
 ];
 const OBJECT_KEYS: &[&str] = &[
     "name",
@@ -474,7 +474,9 @@ fn check_raw_value(
     let models = root.get("models").and_then(|v| v.as_object());
     let models = models.into_iter().flatten();
     let models = models.map(|(name, list)| (format!("/models/{name}"), list));
-    let objects = root.get("objects").map(|list| ("/objects".to_owned(), list));
+    let objects = root
+        .get("objects")
+        .map(|list| ("/objects".to_owned(), list));
     for (list, objects) in objects.into_iter().chain(models) {
         for (i, obj_val) in objects.as_array().into_iter().flatten().enumerate() {
             let obj_path = format!("{list}/{i}");

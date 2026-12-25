@@ -95,10 +95,13 @@ impl Mover for Object {
         if let Some(own) = self.simulated.as_ref().filter(|own| tick > own.at) {
             // a stone that glows goes on cooling while it falls
             if !values.is_empty() {
-                self.mover.values_pass(passes, &self.kernel, &to, strikes, tick)?;
+                self.mover
+                    .values_pass(passes, &self.kernel, &to, strikes, tick)?;
             }
             let motion = Motion::new(&own.table, &own.graph, strikes)?;
-            let mut now = motion.with_stored(Some(&*own.stored)).pieces(&own.rest, tick)?;
+            let mut now = motion
+                .with_stored(Some(&*own.stored))
+                .pieces(&own.rest, tick)?;
             now.iter_mut().for_each(|piece| piece.row += self.first);
             let from = upload(passes, "stored pieces", &now);
             let params = Params {

@@ -292,6 +292,57 @@ fn the_cache_knows_what_a_shader_is_made_of() {
     assert!(c.compile(&film).unwrap().from_cache);
 }
 
+/// The passes of the engine are the same for every film. A film in another folder finds them compiled, but never one
+/// that would look different there.
+#[test]
+fn another_film_finds_what_the_first_has_compiled() {
+    let (one, two) = (Film::new(), Film::new());
+    let c = one.compiler();
+    // as a pass of the engine: its text comes from the program, and the folder of the film is searched
+    let text = "#include \"look/stone.slang\"\nRWStructuredBuffer<float3> o;\n[shader(\"compute\")] [numthreads(1,1,1)] void main(uint3 i : SV_DispatchThreadID) { o[0] = stone(1.5); }";
+    let pass =
+        |film: &Film| ShaderSource::text("<rendom>/any/pass.slang", text).include_dir(&film.0);
+    let first = c.compile(&pass(&one)).unwrap();
+    let same = c.compile(&pass(&two)).unwrap();
+    assert!(!first.from_cache && same.from_cache && same.hash == first.hash);
+    // each names its own file, so a change in it is noticed and an error points to it
+    assert_eq!(
+        same.files,
+        [two.0.join("look/stone.slang")]
+            .map(|p| PathBuf::from(p.to_string_lossy().replace('\\', "/")))
+    );
+
+    two.write(
+        "look/stone.slang",
+        &STONE.replace("frac(t)", "frac(t * 2.0)"),
+    );
+    let own = c.compile(&pass(&two)).unwrap();
+    assert!(!own.from_cache && own.hash != first.hash);
+    assert!(c.compile(&pass(&one)).unwrap().from_cache);
+
+    // something lies in the second film where the first one had looked in vain
+    let lib = |film: &Film| pass(film).include_dir(one.0.join("../rendom-shader-lib"));
+    fs::create_dir_all(one.0.join("../rendom-shader-lib/look")).unwrap();
+    fs::write(one.0.join("../rendom-shader-lib/look/stone.slang"), STONE).unwrap();
+    let three = Film::new();
+    fs::remove_file(three.0.join("look/stone.slang")).unwrap();
+    let from_lib = c.compile(&lib(&three)).unwrap();
+    let shadowed = c.compile(&lib(&two)).unwrap();
+    assert!(!from_lib.from_cache && from_lib.hash == first.hash);
+    assert_eq!(
+        shadowed.hash, own.hash,
+        "its own stone and not that of the library"
+    );
+    fs::remove_dir_all(one.0.join("../rendom-shader-lib")).ok();
+
+    // folders in one another have two names for one file: then nothing is shared
+    let inner = |film: &Film| pass(film).include_dir(film.0.join("look"));
+    let first = c.compile(&inner(&one)).unwrap();
+    assert!(!first.from_cache && c.compile(&inner(&one)).unwrap().from_cache);
+    let four = Film::new();
+    assert!(!c.compile(&inner(&four)).unwrap().from_cache);
+}
+
 #[test]
 fn a_broken_edit_keeps_the_last_good_version() {
     let f = Film::new();

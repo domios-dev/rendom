@@ -273,7 +273,12 @@ fn frame_at(at: &str, time: &FilmTime) -> Result<u32, Error> {
 }
 
 /// The file to write: asked for, or `out/f_00020.png`. Its ending must tell what is in it.
-fn target(flag: &str, asked: Option<&Path>, frame: u32, format: FileFormat) -> Result<PathBuf, Error> {
+fn target(
+    flag: &str,
+    asked: Option<&Path>,
+    frame: u32,
+    format: FileFormat,
+) -> Result<PathBuf, Error> {
     let ending = match format {
         FileFormat::Png8Fast | FileFormat::Png16Small => "png",
         FileFormat::Exr => "exr",

@@ -6,11 +6,12 @@
 //! to disk. Each frame's ticket is finished or failed strictly from its per-frame `FrameWriter`
 //! completion report, only after its file reaches its final name on disk.
 
+use crate::commands::drawn::{Drawn, OtherEngine, identities, kept, ranges, verify_existing_frame};
 use crate::commands::{
     default_job_dir_for_scene, default_out_dir, format_extension, frame_file_path, load_time, log,
     of_job, of_output, parse_range, read_scene_revision, shown, total_frames, usage_error,
 };
-use crate::commands::drawn::{Drawn, OtherEngine, identities, kept, ranges, verify_existing_frame};
+use crate::load::{self, Loaded};
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use rendom_check::{IntegrityConfig, check_frame};
 use rendom_core::{Envelope, Error, Failure};
@@ -21,11 +22,9 @@ use rendom_jobs::{
 };
 use rendom_output::{
     ExrWriteOptions, FrameWriteJob, FrameWriter, FrameWriterConfig, OutputError, OutputTarget,
-    PngCompression, PngWriteOptions, cleanup_temp_files, rescue_finished_videos,
-    write_atomically,
+    PngCompression, PngWriteOptions, cleanup_temp_files, rescue_finished_videos, write_atomically,
 };
 use rendom_render::{FileFormat, Film, Quality, Renderer, Started, for_file};
-use crate::load::{self, Loaded};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
@@ -324,8 +323,10 @@ impl Asked {
 
         let scene = PathBuf::from(scene.unwrap_or_else(|| "scene.json".to_owned()));
         let out_dir = out.map_or_else(|| default_out_dir(quality_name), PathBuf::from);
-        let job_dir =
-            job.map_or_else(|| default_job_dir_for_scene(&out_dir, &scene), PathBuf::from);
+        let job_dir = job.map_or_else(
+            || default_job_dir_for_scene(&out_dir, &scene),
+            PathBuf::from,
+        );
 
         let mode = match mode_str.as_deref() {
             None | Some("full") => JobMode::Full,
@@ -351,16 +352,12 @@ impl Asked {
 
         let max_attempts = match max_attempts_str.as_deref() {
             None => 3,
-            Some(s) => s
-                .parse::<u32>()
-                .ok()
-                .filter(|&n| n >= 1)
-                .ok_or_else(|| {
-                    usage_error(
-                        format!("--max-attempts \"{s}\" must be an integer >= 1"),
-                        usage,
-                    )
-                })?,
+            Some(s) => s.parse::<u32>().ok().filter(|&n| n >= 1).ok_or_else(|| {
+                usage_error(
+                    format!("--max-attempts \"{s}\" must be an integer >= 1"),
+                    usage,
+                )
+            })?,
         };
 
         let memory = match memory.as_deref() {
@@ -444,7 +441,13 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
     // What a killed process left: a whole film gets a normal name, unfinished files go. Files of
     // live peers are not touched.
     for film in rescue_finished_videos(&asked.out_dir).map_err(of_output)? {
-        log("output", format!("a stopped export left a whole film; kept as {}", shown(&film)));
+        log(
+            "output",
+            format!(
+                "a stopped export left a whole film; kept as {}",
+                shown(&film)
+            ),
+        );
     }
     let cleaned_temps = cleanup_temp_files(&asked.out_dir).map_err(of_output)?;
     if cleaned_temps > 0 {
@@ -487,9 +490,18 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
     let shaders = renderer.shaders().to_vec();
     log("shader", format!("compiled from {} files", shaders.len()));
 
-    let identities = identities(scene, time, &shaders, renderer.caches(), &quality, start_frame..end_frame)?;
+    let identities = identities(
+        scene,
+        time,
+        &shaders,
+        renderer.caches(),
+        &quality,
+        start_frame..end_frame,
+    )?;
     let frame_specs = (start_frame..end_frame).zip(identities);
-    let frame_specs = frame_specs.map(|(frame, own)| FrameSpec::new(frame, kept(&own))).collect();
+    let frame_specs = frame_specs
+        .map(|(frame, own)| FrameSpec::new(frame, kept(&own)))
+        .collect();
 
     let job_spec = JobSpec::new(frame_specs).with_config(JobConfig {
         mode: asked.mode,
@@ -589,10 +601,10 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
     let mut queue_commit_error: Option<Error> = None;
 
     let drain_outcomes = |rx: &mpsc::Receiver<WriteOutcome>,
-                              pending: &mut usize,
-                              drawn: &mut u64,
-                              late: &mut u64,
-                              commit_err: &mut Option<Error>| {
+                          pending: &mut usize,
+                          drawn: &mut u64,
+                          late: &mut u64,
+                          commit_err: &mut Option<Error>| {
         while let Ok(ev) = rx.try_recv() {
             *pending = pending.saturating_sub(1);
             handle_write_outcome(ev, drawn, late, commit_err);
@@ -787,9 +799,7 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
 
         match queue_status {
             Some(ClaimStatus::Finished) | Some(ClaimStatus::Stopped) => break,
-            Some(ClaimStatus::Waiting {
-                peer_in_flight, ..
-            }) if peer_in_flight > 0 => {
+            Some(ClaimStatus::Waiting { peer_in_flight, .. }) if peer_in_flight > 0 => {
                 // OS-event wait (zero fixed sleep) until a peer finishes, crashes, or hangs.
                 match queue.claim().map_err(of_job)? {
                     ClaimStatus::Claimed(ticket) => {

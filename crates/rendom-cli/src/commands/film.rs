@@ -292,7 +292,10 @@ impl Asked {
                     .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
                     .map(Some)
                     .ok_or_else(|| {
-                        usage_error(format!("{name} \"{s}\" must be a number in 0.0..=1.0"), usage)
+                        usage_error(
+                            format!("{name} \"{s}\" must be a number in 0.0..=1.0"),
+                            usage,
+                        )
                     }),
             }
         };
@@ -384,7 +387,10 @@ fn misfits(
         .filter_map(|job| {
             let manifest = read_job_manifest(&job)?;
             let (start, end) = manifest_range(Some(&manifest))?;
-            let written = std::fs::metadata(job.join("job.json")).ok()?.modified().ok()?;
+            let written = std::fs::metadata(job.join("job.json"))
+                .ok()?
+                .modified()
+                .ok()?;
             Some((written, job, manifest, start..end))
         })
         .collect();
@@ -434,8 +440,13 @@ fn misfits(
             None if !scenes.is_empty() => Error::new(
                 Failure::Refused,
                 "film.no_scene",
-                format!("frames {} were drawn from {file}, which is not among the scenes", stretches(own.iter().copied())),
-                format!("add --scene {file}, or if the film has it no more, draw these frames from the scene that is there now"),
+                format!(
+                    "frames {} were drawn from {file}, which is not among the scenes",
+                    stretches(own.iter().copied())
+                ),
+                format!(
+                    "add --scene {file}, or if the film has it no more, draw these frames from the scene that is there now"
+                ),
             ),
             Some(scene) if !drawn.clone().all(|frame| scene.has(frame)) => {
                 let now = stretches(scene.shots.iter().cloned().flatten());
@@ -443,15 +454,22 @@ fn misfits(
                 Error::new(
                     Failure::Refused,
                     "film.other_time",
-                    format!("frames {old} were drawn with another time file: {path} runs {now} with {time_file}"),
+                    format!(
+                        "frames {old} were drawn with another time file: {path} runs {now} with {time_file}"
+                    ),
                     redraw(&path, now.split(", ").next().unwrap_or(&now)),
                 )
             }
             _ if other_file || other_rate => Error::new(
                 Failure::Refused,
                 "film.other_time",
-                format!("frames {old} of {file} were drawn with another time file than {time_file}, or it was changed since"),
-                redraw(&scene.map_or(file.to_owned(), |scene| shown(&scene.path)), &old),
+                format!(
+                    "frames {old} of {file} were drawn with another time file than {time_file}, or it was changed since"
+                ),
+                redraw(
+                    &scene.map_or(file.to_owned(), |scene| shown(&scene.path)),
+                    &old,
+                ),
             ),
             _ => continue,
         };
@@ -503,9 +521,7 @@ fn execute(asked: &Asked, usage: &str) -> Result<(Value, Vec<String>), Error> {
             Failure::NotFound,
             "cli.no_file",
             format!("frame directory {} does not exist", shown(&out_dir)),
-            format!(
-                "render frames first or pass --dir with an existing folder; {usage}"
-            ),
+            format!("render frames first or pass --dir with an existing folder; {usage}"),
         ));
     }
 
@@ -541,9 +557,13 @@ fn execute(asked: &Asked, usage: &str) -> Result<(Value, Vec<String>), Error> {
     };
 
     let time_file = shown(&loaded_time.path);
-    if let Some(error) =
-        Error::all(misfits(&scenes, time, &time_file, &out_dir, start_frame..end_frame))
-    {
+    if let Some(error) = Error::all(misfits(
+        &scenes,
+        time,
+        &time_file,
+        &out_dir,
+        start_frame..end_frame,
+    )) {
         return Err(error);
     }
 
@@ -823,12 +843,7 @@ fn manifest_range(manifest: Option<&Value>) -> Option<(u32, u32)> {
     (a < b).then_some((a, b))
 }
 
-fn first_frame_size(
-    dir: &Path,
-    start: u32,
-    end: u32,
-    format: FileFormat,
-) -> Option<Extent2D> {
+fn first_frame_size(dir: &Path, start: u32, end: u32, format: FileFormat) -> Option<Extent2D> {
     for f in start..end {
         let path = frame_file_path(dir, f, format);
         if let Some(img) = load_color_image(&path, format) {

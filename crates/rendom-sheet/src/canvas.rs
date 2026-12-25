@@ -422,13 +422,7 @@ impl Canvas {
 
         // Arms
         self.fill_rect(cx - shoulder_w / 2, torso_y, arm_w, arm_h, color);
-        self.fill_rect(
-            cx + shoulder_w / 2 - arm_w,
-            torso_y,
-            arm_w,
-            arm_h,
-            color,
-        );
+        self.fill_rect(cx + shoulder_w / 2 - arm_w, torso_y, arm_w, arm_h, color);
 
         // Legs reaching exact ground_y - 1
         let left_leg_x = cx - leg_gap / 2 - leg_w;
@@ -689,11 +683,10 @@ pub fn resize_ids_nearest(
 ) -> Vec<u32> {
     let mut out = vec![0u32; (dst_w as usize) * (dst_h as usize)];
     for dy in 0..dst_h {
-        let sy = (((dy as f64 + 0.5) * src_h as f64 / dst_h as f64).floor() as u32)
-            .min(src_h - 1);
+        let sy = (((dy as f64 + 0.5) * src_h as f64 / dst_h as f64).floor() as u32).min(src_h - 1);
         for dx in 0..dst_w {
-            let sx = (((dx as f64 + 0.5) * src_w as f64 / dst_w as f64).floor() as u32)
-                .min(src_w - 1);
+            let sx =
+                (((dx as f64 + 0.5) * src_w as f64 / dst_w as f64).floor() as u32).min(src_w - 1);
             let sidx = ((sy as usize) * (src_w as usize) + sx as usize) * channels;
             out[(dy as usize) * (dst_w as usize) + dx as usize] = src[sidx];
         }

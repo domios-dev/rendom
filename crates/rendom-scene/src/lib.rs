@@ -13,8 +13,8 @@ mod transform;
 pub use check::{other_spelling, path_fault};
 pub use read::read_table_ref;
 pub use scene::{
-    Build, CameraKey, Ease, Film, Group, Look, Object, SCHEMA, Scene, Seen, Shot, TABLE_SCHEMA,
-    TableFile, TableMaker, Track, TrackKey,
+    Build, CameraKey, Ease, Film, Group, Look, Object, SCHEMA, Scene, Seen, Shot, Speed,
+    TABLE_SCHEMA, TableFile, TableMaker, Track, TrackKey,
 };
 pub use state::{FrameState, ObjectState, WorldBox, camera_rests, event_ticks, state_at};
 pub use table_bin::{

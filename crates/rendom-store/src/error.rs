@@ -193,7 +193,10 @@ impl StoreError {
             ),
             None => (
                 format!("'{name}' is gone: removed by {by} in revision {rev}"),
-                format!("read the scene again; look at it before with: rendom scene diff {} {rev}", rev - 1),
+                format!(
+                    "read the scene again; look at it before with: rendom scene diff {} {rev}",
+                    rev - 1
+                ),
             ),
         };
         Self::new("scene.conflict", message, next, ExitCode::Conflict).with_details(
@@ -258,7 +261,10 @@ impl StoreError {
         Self::new(
             "store.log_gap",
             format!("{} has no readable line for revision {rev}", path.display()),
-            format!("compare the revisions themselves: rendom scene diff {} {rev}", rev - 1),
+            format!(
+                "compare the revisions themselves: rendom scene diff {} {rev}",
+                rev - 1
+            ),
             ExitCode::Engine,
         )
         .with_details(serde_json::json!({ "rev": rev }))

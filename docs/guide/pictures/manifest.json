@@ -1,6 +1,6 @@
 {
   "backlight": {
-    "bytes": 59830,
+    "bytes": 59908,
     "example_sha256": "f428c24c8c8658f505d77dd9c12827c92a34d48763628e279eb29ef8c93ebcd0",
     "height": 347,
     "width": 195
@@ -114,7 +114,7 @@
     "width": 332
   },
   "simulate": {
-    "bytes": 52658,
+    "bytes": 52651,
     "example_sha256": "888e371038f2b5c551ce7c6712ef2879e39a814b6d956ecc1dd0a579f6d6485f",
     "height": 347,
     "width": 195
@@ -128,6 +128,12 @@
   "sky": {
     "bytes": 50610,
     "example_sha256": "41d6572c05e203dfae42b851a3e0a8025f42220feaac79330033d273d6cf6fe9",
+    "height": 347,
+    "width": 195
+  },
+  "speed": {
+    "bytes": 54309,
+    "example_sha256": "ce2aeb222536069b3d9abc4093e72f6caa968e1d5dc4b1775f0d2aeb9522e683",
     "height": 347,
     "width": 195
   },

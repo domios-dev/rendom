@@ -30,13 +30,25 @@ pub const DRAWING: [&str; 17] = [
 #[allow(dead_code)] // for the test
 pub const NOT_DRAWING: [(&str, &str); 8] = [
     ("rendom-check", "looks at finished frames"),
-    ("rendom-cli", "commands and guide; a frame is drawn by rendom-render"),
-    ("rendom-clock", "makes the times, and these are in the identity themselves"),
+    (
+        "rendom-cli",
+        "commands and guide; a frame is drawn by rendom-render",
+    ),
+    (
+        "rendom-clock",
+        "makes the times, and these are in the identity themselves",
+    ),
     ("rendom-files", "locks and names of files"),
     ("rendom-jobs", "who draws which frame, not how"),
-    ("rendom-letters", "makes files of a film, which are read like all others"),
+    (
+        "rendom-letters",
+        "makes files of a film, which are read like all others",
+    ),
     ("rendom-sheet", "puts finished frames side by side"),
-    ("rendom-store", "keeps the scene file, whose content is in the identity itself"),
+    (
+        "rendom-store",
+        "keeps the scene file, whose content is in the identity itself",
+    ),
 ];
 
 /// Files of the drawing crates that work on finished frames only, or, in `rendom-sim`, long before a frame: a frame
@@ -61,7 +73,12 @@ pub fn digest(crates: &Path) -> (Digest, Vec<PathBuf>) {
         files.insert(format!("{name}/Cargo.toml"), manifest.into_bytes());
         for folder in ["src", "slang"] {
             if home.join(folder).is_dir() {
-                walk(&home.join(folder), &format!("{name}/{folder}"), &mut files, &mut seen);
+                walk(
+                    &home.join(folder),
+                    &format!("{name}/{folder}"),
+                    &mut files,
+                    &mut seen,
+                );
             }
         }
         if home.join("build.rs").is_file() {
@@ -71,7 +88,9 @@ pub fn digest(crates: &Path) -> (Digest, Vec<PathBuf>) {
     }
     let lock = text(&crates.join("../Cargo.lock"), &mut seen);
     files.insert("libraries".into(), libraries(&lock, &uses).into_bytes());
-    let parts = files.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice()));
+    let parts = files
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()));
     (Digest::of_parts(parts), seen)
 }
 
@@ -105,9 +124,14 @@ fn text(path: &Path, seen: &mut Vec<PathBuf>) -> String {
 fn needs(manifest: &str) -> String {
     let mut counts = false;
     let mut kept = String::new();
-    for line in manifest.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')) {
+    for line in manifest
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+    {
         if line.starts_with('[') {
-            counts = line.contains("dependencies") && !line.contains("dev-dependencies") || line == "[features]";
+            counts = line.contains("dependencies") && !line.contains("dev-dependencies")
+                || line == "[features]";
         }
         if counts {
             kept += line;
@@ -120,20 +144,28 @@ fn needs(manifest: &str) -> String {
 /// The libraries that such sections name.
 pub fn names(needs: &str) -> BTreeSet<String> {
     let lines = needs.lines().filter(|line| !line.starts_with('['));
-    lines.filter_map(|line| Some(line.split_once('=')?.0.trim().trim_matches('"').to_owned())).collect()
+    lines
+        .filter_map(|line| Some(line.split_once('=')?.0.trim().trim_matches('"').to_owned()))
+        .collect()
 }
 
 /// Name, version and checksum of every foreign library that the drawing crates use, directly or not, from Cargo.lock.
 /// The other crates of the workspace may change theirs.
 fn libraries(lock: &str, uses: &BTreeMap<&str, BTreeSet<String>>) -> String {
     let field = |package: &str, key: &str| {
-        let line = package.lines().find_map(|line| line.strip_prefix(key)?.strip_prefix(" = "));
+        let line = package
+            .lines()
+            .find_map(|line| line.strip_prefix(key)?.strip_prefix(" = "));
         line.unwrap_or_default().trim_matches('"').to_owned()
     };
     let needed = |package: &str| -> Vec<String> {
-        let list = package.split_once("dependencies = [").map_or("", |(_, list)| list);
+        let list = package
+            .split_once("dependencies = [")
+            .map_or("", |(_, list)| list);
         let list = list.split(']').next().unwrap_or_default().lines();
-        list.map(|line| line.trim_matches([' ', ',', '"']).to_owned()).filter(|line| !line.is_empty()).collect()
+        list.map(|line| line.trim_matches([' ', ',', '"']).to_owned())
+            .filter(|line| !line.is_empty())
+            .collect()
     };
     let packages: Vec<&str> = lock.split("[[package]]").skip(1).collect();
     let find = |wanted: &str| -> Vec<&str> {
@@ -153,7 +185,9 @@ fn libraries(lock: &str, uses: &BTreeMap<&str, BTreeSet<String>>) -> String {
     while let Some(wanted) = open.pop() {
         for package in find(&wanted) {
             // the crates of the workspace have no source and count by their files
-            let line = ["name", "version", "checksum"].map(|key| field(package, key)).join(" ");
+            let line = ["name", "version", "checksum"]
+                .map(|key| field(package, key))
+                .join(" ");
             if !field(package, "source").is_empty() && found.insert(line) {
                 open.extend(needed(package));
             }

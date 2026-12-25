@@ -494,7 +494,10 @@ fn probe_entity_in_state(
         .filter(|os| os.space().is_err())
         .map(|os| os.name.clone())
         .collect();
-    if known_only_on_the_card.iter().any(|n| member_set.contains(n)) {
+    if known_only_on_the_card
+        .iter()
+        .any(|n| member_set.contains(n))
+    {
         return ObjectProbe {
             at: at_label.to_owned(),
             tick: state.tick,
@@ -582,7 +585,10 @@ fn probe_entity_in_state(
             .object(name.as_str())
             .is_some_and(|o| o.class == "person");
         if !is_person
-            && let Some(p) = scene.objects.iter().find(|o| o.class == "person" && o.size[2] > 0.0)
+            && let Some(p) = scene
+                .objects
+                .iter()
+                .find(|o| o.class == "person" && o.size[2] > 0.0)
         {
             as_high_as.insert(p.name.clone(), my_h / f64::from(p.size[2]));
         }

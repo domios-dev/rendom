@@ -1,12 +1,12 @@
 //! `rendom table show|filter|set|convert|make|clean`: inspect, filter, edit (with one-revision undo via
 //! `rendom-store`), and convert piece/point tables (`.rtab` and legacy `.json`).
 
+use crate::commands::words::{complete, of_store};
 use crate::commands::{shown, usage_error};
 use crate::load;
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use rendom_core::{Column, Digest, Envelope, Error, Failure, Kind, Name, Table};
 use rendom_scene::{TABLE_BIN_SCHEMA, TABLE_EXT, TableFile, TableMaker};
-use crate::commands::words::{complete, of_store};
 use rendom_store::{MutateOptions, NoopHook, SceneStore, StoreError};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -700,7 +700,10 @@ fn load_source(source: &TableSource, to_change: bool) -> Result<LoadedSource, Er
                     return Err(Error::new(
                         Failure::Refused,
                         "scene.unknown_name",
-                        format!("object \"{object}\" has build {:?}, which holds no table", other),
+                        format!(
+                            "object \"{object}\" has build {:?}, which holds no table",
+                            other
+                        ),
                         "choose a pieces or points object",
                     ));
                 }
@@ -838,7 +841,10 @@ fn eval_predicate_rows(table: &Table, pred: &Predicate, usage: &str) -> Result<V
         Column::U32(v) => {
             if pred.component.is_some() {
                 return Err(usage_error(
-                    format!("column \"{}\" is scalar u32 and has no component", pred.column),
+                    format!(
+                        "column \"{}\" is scalar u32 and has no component",
+                        pred.column
+                    ),
                     usage,
                 ));
             }
@@ -848,12 +854,17 @@ fn eval_predicate_rows(table: &Table, pred: &Predicate, usage: &str) -> Result<V
                     usage,
                 )
             })?;
-            Ok(v.iter().map(|&x| cmp_ord(i128::from(x).cmp(&rhs))).collect())
+            Ok(v.iter()
+                .map(|&x| cmp_ord(i128::from(x).cmp(&rhs)))
+                .collect())
         }
         Column::I32(v) => {
             if pred.component.is_some() {
                 return Err(usage_error(
-                    format!("column \"{}\" is scalar i32 and has no component", pred.column),
+                    format!(
+                        "column \"{}\" is scalar i32 and has no component",
+                        pred.column
+                    ),
                     usage,
                 ));
             }
@@ -863,18 +874,31 @@ fn eval_predicate_rows(table: &Table, pred: &Predicate, usage: &str) -> Result<V
                     usage,
                 )
             })?;
-            Ok(v.iter().map(|&x| cmp_ord(i128::from(x).cmp(&rhs))).collect())
+            Ok(v.iter()
+                .map(|&x| cmp_ord(i128::from(x).cmp(&rhs)))
+                .collect())
         }
         Column::F32(v) => {
             if pred.component.is_some() {
                 return Err(usage_error(
-                    format!("column \"{}\" is scalar f32 and has no component", pred.column),
+                    format!(
+                        "column \"{}\" is scalar f32 and has no component",
+                        pred.column
+                    ),
                     usage,
                 ));
             }
-            let rhs: f64 = pred.rhs_str.parse::<f64>().ok().filter(|x| x.is_finite()).ok_or_else(
-                || usage_error(format!("predicate \"{}\": expected finite number", pred.raw), usage),
-            )?;
+            let rhs: f64 = pred
+                .rhs_str
+                .parse::<f64>()
+                .ok()
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| {
+                    usage_error(
+                        format!("predicate \"{}\": expected finite number", pred.raw),
+                        usage,
+                    )
+                })?;
             Ok(v.iter()
                 .map(|&x| cmp_ord(f64::from(x).total_cmp(&rhs)))
                 .collect())
@@ -891,13 +915,24 @@ fn eval_predicate_rows(table: &Table, pred: &Predicate, usage: &str) -> Result<V
             })?;
             if comp >= 3 {
                 return Err(usage_error(
-                    format!("column \"{}\" is vec3 (only components 0..2 / x,y,z)", pred.column),
+                    format!(
+                        "column \"{}\" is vec3 (only components 0..2 / x,y,z)",
+                        pred.column
+                    ),
                     usage,
                 ));
             }
-            let rhs: f64 = pred.rhs_str.parse::<f64>().ok().filter(|x| x.is_finite()).ok_or_else(
-                || usage_error(format!("predicate \"{}\": expected finite number", pred.raw), usage),
-            )?;
+            let rhs: f64 = pred
+                .rhs_str
+                .parse::<f64>()
+                .ok()
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| {
+                    usage_error(
+                        format!("predicate \"{}\": expected finite number", pred.raw),
+                        usage,
+                    )
+                })?;
             Ok(v.iter()
                 .map(|x| cmp_ord(f64::from(x[comp]).total_cmp(&rhs)))
                 .collect())
@@ -912,9 +947,17 @@ fn eval_predicate_rows(table: &Table, pred: &Predicate, usage: &str) -> Result<V
                     usage,
                 )
             })?;
-            let rhs: f64 = pred.rhs_str.parse::<f64>().ok().filter(|x| x.is_finite()).ok_or_else(
-                || usage_error(format!("predicate \"{}\": expected finite number", pred.raw), usage),
-            )?;
+            let rhs: f64 = pred
+                .rhs_str
+                .parse::<f64>()
+                .ok()
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| {
+                    usage_error(
+                        format!("predicate \"{}\": expected finite number", pred.raw),
+                        usage,
+                    )
+                })?;
             let mut out = Vec::with_capacity(rows);
             for x in v {
                 out.push(cmp_ord(f64::from(x[comp]).total_cmp(&rhs)));
@@ -987,15 +1030,22 @@ fn parse_f32_vec(raw: &str, expected: usize, usage: &str) -> Result<Vec<f32>, Er
     let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
     if parts.len() != expected {
         return Err(usage_error(
-            format!("expected {expected} numbers in \"{raw}\", got {}", parts.len()),
+            format!(
+                "expected {expected} numbers in \"{raw}\", got {}",
+                parts.len()
+            ),
             usage,
         ));
     }
     let mut out = Vec::with_capacity(expected);
     for p in parts {
-        let v: f32 = p.parse::<f32>().ok().filter(|x| x.is_finite()).ok_or_else(|| {
-            usage_error(format!("invalid finite number \"{p}\" in \"{raw}\""), usage)
-        })?;
+        let v: f32 = p
+            .parse::<f32>()
+            .ok()
+            .filter(|x| x.is_finite())
+            .ok_or_else(|| {
+                usage_error(format!("invalid finite number \"{p}\" in \"{raw}\""), usage)
+            })?;
         out.push(v);
     }
     Ok(out)
@@ -1006,8 +1056,17 @@ fn factor_of(assign: &Assignment, usage: &str) -> Result<f64, Error> {
     if assign.op != SetOp::Mul {
         return Ok(1.0);
     }
-    let factor = assign.rhs.parse::<f64>().ok().filter(|factor| factor.is_finite());
-    factor.ok_or_else(|| usage_error(format!("--set \"{}\": expected finite number", assign.raw), usage))
+    let factor = assign
+        .rhs
+        .parse::<f64>()
+        .ok()
+        .filter(|factor| factor.is_finite());
+    factor.ok_or_else(|| {
+        usage_error(
+            format!("--set \"{}\": expected finite number", assign.raw),
+            usage,
+        )
+    })
 }
 
 /// All numbers of a row. `full_size*=1.2` makes every one of them larger.
@@ -1024,12 +1083,8 @@ fn apply_assignment(
     assign: &Assignment,
     usage: &str,
 ) -> Result<(), Error> {
-    let key = Name::new(&assign.column).map_err(|_| {
-        usage_error(
-            format!("invalid column name \"{}\"", assign.column),
-            usage,
-        )
-    })?;
+    let key = Name::new(&assign.column)
+        .map_err(|_| usage_error(format!("invalid column name \"{}\"", assign.column), usage))?;
     let Some(col) = table.columns.get_mut(&key) else {
         let known: Vec<&str> = table.columns.keys().map(Name::as_str).collect();
         return Err(usage_error(
@@ -1051,11 +1106,13 @@ fn apply_assignment(
                 ));
             }
             let times = factor_of(assign, usage)?;
-            let rhs: i64 = if assign.op == SetOp::Mul { Ok(0) } else { assign.rhs.parse() }.map_err(|_: std::num::ParseIntError| {
-                usage_error(
-                    format!("--set \"{}\": expected integer", assign.raw),
-                    usage,
-                )
+            let rhs: i64 = if assign.op == SetOp::Mul {
+                Ok(0)
+            } else {
+                assign.rhs.parse()
+            }
+            .map_err(|_: std::num::ParseIntError| {
+                usage_error(format!("--set \"{}\": expected integer", assign.raw), usage)
             })?;
             for &i in indices {
                 let next = match assign.op {
@@ -1066,7 +1123,10 @@ fn apply_assignment(
                 };
                 v[i] = u32::try_from(next).map_err(|_| {
                     usage_error(
-                        format!("--set \"{}\": result {next} out of u32 range on row {i}", assign.raw),
+                        format!(
+                            "--set \"{}\": result {next} out of u32 range on row {i}",
+                            assign.raw
+                        ),
                         usage,
                     )
                 })?;
@@ -1080,7 +1140,12 @@ fn apply_assignment(
                 ));
             }
             let times = factor_of(assign, usage)?;
-            let rhs: i64 = if assign.op == SetOp::Mul { Ok(0) } else { assign.rhs.parse() }.map_err(|_: std::num::ParseIntError| {
+            let rhs: i64 = if assign.op == SetOp::Mul {
+                Ok(0)
+            } else {
+                assign.rhs.parse()
+            }
+            .map_err(|_: std::num::ParseIntError| {
                 usage_error(
                     format!("--set \"{}\": expected signed integer", assign.raw),
                     usage,
@@ -1095,7 +1160,10 @@ fn apply_assignment(
                 };
                 v[i] = i32::try_from(next).map_err(|_| {
                     usage_error(
-                        format!("--set \"{}\": result {next} out of i32 range on row {i}", assign.raw),
+                        format!(
+                            "--set \"{}\": result {next} out of i32 range on row {i}",
+                            assign.raw
+                        ),
                         usage,
                     )
                 })?;
@@ -1248,17 +1316,17 @@ fn select_columns(
                 if table.column(name).is_none() {
                     let known: Vec<&str> = table.columns.keys().map(Name::as_str).collect();
                     return Err(usage_error(
-                        format!(
-                            "no column \"{name}\" in table; known: {}",
-                            known.join(", ")
-                        ),
+                        format!("no column \"{name}\" in table; known: {}", known.join(", ")),
                         usage,
                     ));
                 }
                 cols.push(name.to_owned());
             }
             if cols.is_empty() {
-                return Err(usage_error("--columns requires at least one column name", usage));
+                return Err(usage_error(
+                    "--columns requires at least one column name",
+                    usage,
+                ));
             }
             Ok(cols)
         }
@@ -1362,7 +1430,10 @@ fn parse_u32_list(raw: &str, flag: &str, usage: &str) -> Result<Vec<u32>, Error>
         out.push(v);
     }
     if out.is_empty() {
-        return Err(usage_error(format!("{flag} needs at least one number"), usage));
+        return Err(usage_error(
+            format!("{flag} needs at least one number"),
+            usage,
+        ));
     }
     Ok(out)
 }
@@ -1380,7 +1451,10 @@ fn parse_usize_list(raw: &str, flag: &str, usage: &str) -> Result<Vec<usize>, Er
         out.push(v);
     }
     if out.is_empty() {
-        return Err(usage_error(format!("{flag} needs at least one index"), usage));
+        return Err(usage_error(
+            format!("{flag} needs at least one index"),
+            usage,
+        ));
     }
     Ok(out)
 }
@@ -1401,7 +1475,10 @@ fn parse_source(
             "pass either --file FILE or NAME / --object NAME (with optional --scene FILE), not both",
             usage,
         )),
-        (None, Some(_), None) => Err(usage_error("--scene requires an object NAME or --object NAME", usage)),
+        (None, Some(_), None) => Err(usage_error(
+            "--scene requires an object NAME or --object NAME",
+            usage,
+        )),
         (None, None, None) => Err(usage_error(
             "pass an object NAME (like `rendom table show tower`) or --file FILE",
             usage,
@@ -1456,7 +1533,10 @@ fn exec_show(words: &[String]) -> Result<(Value, Vec<String>), Error> {
             "--limit" => &mut limit_str,
             w if !w.starts_with('-') => {
                 if object.replace(word.clone()).is_some() {
-                    return Err(usage_error(format!("unexpected extra word \"{word}\""), SHOW_USAGE));
+                    return Err(usage_error(
+                        format!("unexpected extra word \"{word}\""),
+                        SHOW_USAGE,
+                    ));
                 }
                 continue;
             }
@@ -1505,11 +1585,7 @@ fn exec_show(words: &[String]) -> Result<(Value, Vec<String>), Error> {
         (0..total).collect()
     };
 
-    let page: Vec<usize> = matching
-        .into_iter()
-        .skip(offset)
-        .take(limit)
-        .collect();
+    let page: Vec<usize> = matching.into_iter().skip(offset).take(limit).collect();
     let (rows_json, text) = format_rows(&loaded.table, &cols, &page);
     let col_meta: Vec<Value> = loaded
         .table
@@ -1582,11 +1658,19 @@ fn exec_filter(words: &[String]) -> Result<(Value, Vec<String>), Error> {
             "--limit" => &mut limit_str,
             w if !w.starts_with('-') => {
                 if object.replace(word.clone()).is_some() {
-                    return Err(usage_error(format!("unexpected extra word \"{word}\""), FILTER_USAGE));
+                    return Err(usage_error(
+                        format!("unexpected extra word \"{word}\""),
+                        FILTER_USAGE,
+                    ));
                 }
                 continue;
             }
-            _ => return Err(usage_error(format!("unknown flag \"{word}\""), FILTER_USAGE)),
+            _ => {
+                return Err(usage_error(
+                    format!("unknown flag \"{word}\""),
+                    FILTER_USAGE,
+                ));
+            }
         };
         let value = iter
             .next()
@@ -1635,7 +1719,10 @@ fn exec_filter(words: &[String]) -> Result<(Value, Vec<String>), Error> {
     let matched_count = matched_indices.len();
 
     let (rows_json, text) = if count_only {
-        (Vec::new(), format!("{matched_count} of {total} rows matched"))
+        (
+            Vec::new(),
+            format!("{matched_count} of {total} rows matched"),
+        )
     } else {
         let page: Vec<usize> = matched_indices
             .into_iter()
@@ -1708,7 +1795,9 @@ fn exec_set(words: &[String]) -> Result<(Value, Vec<String>), Error> {
                 let value = iter
                     .next()
                     .filter(|v| !v.starts_with("--"))
-                    .ok_or_else(|| usage_error("--set requires COL[.COMP][+|-|*]=VAL", SET_USAGE))?;
+                    .ok_or_else(|| {
+                        usage_error("--set requires COL[.COMP][+|-|*]=VAL", SET_USAGE)
+                    })?;
                 set_raw.push(value.clone());
                 continue;
             }
@@ -1723,7 +1812,10 @@ fn exec_set(words: &[String]) -> Result<(Value, Vec<String>), Error> {
             "--expect-rev" => &mut expect_rev_str,
             w if !w.starts_with('-') => {
                 if object.replace(word.clone()).is_some() {
-                    return Err(usage_error(format!("unexpected extra word \"{word}\""), SET_USAGE));
+                    return Err(usage_error(
+                        format!("unexpected extra word \"{word}\""),
+                        SET_USAGE,
+                    ));
                 }
                 continue;
             }
@@ -1739,9 +1831,13 @@ fn exec_set(words: &[String]) -> Result<(Value, Vec<String>), Error> {
     }
 
     let scene_path = PathBuf::from(scene.unwrap_or_else(|| "scene.json".to_owned()));
-    let object_name = object.ok_or_else(|| usage_error("give an object NAME or --object NAME", SET_USAGE))?;
+    let object_name =
+        object.ok_or_else(|| usage_error("give an object NAME or --object NAME", SET_USAGE))?;
     if set_raw.is_empty() {
-        return Err(usage_error("at least one --set assignment is required", SET_USAGE));
+        return Err(usage_error(
+            "at least one --set assignment is required",
+            SET_USAGE,
+        ));
     }
     if !all && where_raw.is_empty() && ids_str.is_none() && rows_str.is_none() {
         return Err(usage_error(
@@ -1766,10 +1862,13 @@ fn exec_set(words: &[String]) -> Result<(Value, Vec<String>), Error> {
         .map(|spec| parse_assignment(spec, SET_USAGE))
         .collect::<Result<_, _>>()?;
 
-    let mut loaded = load_source(&TableSource::SceneObject {
-        scene: scene_path.clone(),
-        object: object_name.clone(),
-    }, true)?;
+    let mut loaded = load_source(
+        &TableSource::SceneObject {
+            scene: scene_path.clone(),
+            object: object_name.clone(),
+        },
+        true,
+    )?;
     let total = loaded.table.rows();
 
     // Compute selected row indices (intersection of all specified selectors).
@@ -1975,10 +2074,7 @@ fn convert_one_table_file(
     let digest_hex = digest.to_string();
     let short = &digest_hex[..8];
 
-    let stem = src
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("table");
+    let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("table");
     let base = base_table_stem(stem);
     let out_path = if let Some(explicit) = dst_override {
         explicit.to_path_buf()
@@ -2047,7 +2143,11 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), Error> {
                 Error::new(
                     Failure::Engine,
                     "table.write",
-                    format!("cannot copy \"{}\" to \"{}\": {e}", shown(&from), shown(&to)),
+                    format!(
+                        "cannot copy \"{}\" to \"{}\": {e}",
+                        shown(&from),
+                        shown(&to)
+                    ),
                     "check disk space and permissions",
                 )
             })?;
@@ -2076,15 +2176,16 @@ fn convert_scene_entry(
             "check the path to the scene file",
         )
     })?;
-    let mut val: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| {
-        Error::new(
-            Failure::Refused,
-            "scene.invalid_json",
-            e.to_string(),
-            "fix the scene JSON file",
-        )
-        .at(&shown(scene_src), e.line() as u32)
-    })?;
+    let mut val: Value =
+        serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| {
+            Error::new(
+                Failure::Refused,
+                "scene.invalid_json",
+                e.to_string(),
+                "fix the scene JSON file",
+            )
+            .at(&shown(scene_src), e.line() as u32)
+        })?;
 
     // Validate the source scene (including digests and tables) before converting anything.
     load::builds(scene_src)?;
@@ -2236,14 +2337,22 @@ fn exec_convert(words: &[String]) -> Result<(Value, Vec<String>), Error> {
             "--scene" => &mut scene,
             "--file" => &mut file,
             "--out" => &mut out,
-            _ => return Err(usage_error(format!("unknown flag \"{word}\""), CONVERT_USAGE)),
+            _ => {
+                return Err(usage_error(
+                    format!("unknown flag \"{word}\""),
+                    CONVERT_USAGE,
+                ));
+            }
         };
         let value = iter
             .next()
             .filter(|v| !v.starts_with("--"))
             .ok_or_else(|| usage_error(format!("{word} requires a value"), CONVERT_USAGE))?;
         if slot.replace(value.clone()).is_some() {
-            return Err(usage_error(format!("{word} was given twice"), CONVERT_USAGE));
+            return Err(usage_error(
+                format!("{word} was given twice"),
+                CONVERT_USAGE,
+            ));
         }
     }
 
@@ -2487,7 +2596,8 @@ impl Words {
             let known = |list: &[&'static str]| list.iter().copied().find(|known| known == word);
             let twice = if let Some(known) = known(with_value) {
                 let value = words.next().filter(|value| !value.starts_with("--"));
-                let value = value.ok_or_else(|| usage_error(format!("{word} needs a value"), usage))?;
+                let value =
+                    value.ok_or_else(|| usage_error(format!("{word} needs a value"), usage))?;
                 values.insert(known, value.clone())
             } else if let Some(known) = known(switches) {
                 values.insert(known, String::new())
@@ -2505,7 +2615,11 @@ impl Words {
             .get("--scene")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("scene.json"));
-        Ok(Self { scene, values, names })
+        Ok(Self {
+            scene,
+            values,
+            names,
+        })
     }
 
     fn has(&self, word: &str) -> bool {
@@ -2528,12 +2642,22 @@ fn run_make(rest: &[String]) -> Envelope {
 }
 
 fn exec_make(rest: &[String]) -> Result<(Value, Vec<String>), Error> {
-    let with_value = ["--scene", "--by", "--expect-rev", "--builtin", "--land", "--fall"];
+    let with_value = [
+        "--scene",
+        "--by",
+        "--expect-rev",
+        "--builtin",
+        "--land",
+        "--fall",
+    ];
     let words = Words::read(rest, &with_value, &["--dry-run", "--json"], MAKE_USAGE)?;
     let expect_rev = match words.values.get("--expect-rev") {
         None => None,
         Some(rev) => Some(rev.parse().map_err(|_| {
-            usage_error(format!("--expect-rev {rev} is not a revision number"), MAKE_USAGE)
+            usage_error(
+                format!("--expect-rev {rev} is not a revision number"),
+                MAKE_USAGE,
+            )
         })?),
     };
     let mut store = SceneStore::open(&words.scene);
@@ -2552,7 +2676,10 @@ fn exec_make(rest: &[String]) -> Result<(Value, Vec<String>), Error> {
         });
     }
     if let Some(flag) = ["--land", "--fall"].iter().find(|flag| words.has(flag)) {
-        return Err(usage_error(format!("{flag} belongs to --builtin"), MAKE_USAGE));
+        return Err(usage_error(
+            format!("{flag} belongs to --builtin"),
+            MAKE_USAGE,
+        ));
     }
     let names: Vec<&str> = words.names.iter().map(String::as_str).collect();
     let label = shown(&words.scene);
@@ -2585,18 +2712,35 @@ fn exec_make(rest: &[String]) -> Result<(Value, Vec<String>), Error> {
     // On the revision that was read: what others have changed meanwhile stays.
     let store = if rev > 0 { store.based_on(rev) } else { store };
     let done = store
-        .set(&[("tables", made.scene["tables"].clone())], &options, &NoopHook)
+        .set(
+            &[("tables", made.scene["tables"].clone())],
+            &options,
+            &NoopHook,
+        )
         .map_err(of_store)?;
     data["revision"] = json!(done.rev);
-    data["files"] = made.files.iter().map(|(file, objects)| json!({"file": file, "objects": objects})).collect();
-    Ok((data, vec![format!("rendom table show --file {}", shown(&words.folder().join(&made.files[0].0)))]))
+    data["files"] = made
+        .files
+        .iter()
+        .map(|(file, objects)| json!({"file": file, "objects": objects}))
+        .collect();
+    Ok((
+        data,
+        vec![format!(
+            "rendom table show --file {}",
+            shown(&words.folder().join(&made.files[0].0))
+        )],
+    ))
 }
 
 /// The motion of a built-in table, and what it needs of the object.
 fn motion_of(kind: &str, words: &Words) -> Result<Option<Value>, Error> {
     let time = |flag: &str| {
         let text = words.values.get(flag)?;
-        Some(text.parse::<f64>().map_or_else(|_| json!(text), |seconds| json!(seconds)))
+        Some(
+            text.parse::<f64>()
+                .map_or_else(|_| json!(text), |seconds| json!(seconds)),
+        )
     };
     match (kind, time("--land"), time("--fall")) {
         (_, None, None) => Ok(None),
@@ -2607,7 +2751,10 @@ fn motion_of(kind: &str, words: &Words) -> Result<Option<Value>, Error> {
         ("wall" | "round_wall" | "window_frame", Some(land), None) => Ok(Some(json!([
             {"name": "fly", "operator": "arrival", "set": {"land": land, "flight": 0.8}}
         ]))),
-        _ => Err(usage_error("--land is for walls, --fall for scatter", MAKE_USAGE)),
+        _ => Err(usage_error(
+            "--land is for walls, --fall for scatter",
+            MAKE_USAGE,
+        )),
     }
 }
 
@@ -2625,32 +2772,65 @@ fn make_builtin(
     };
     let (rev, scene) = store.load().map_err(of_store)?;
     let mut given = crate::commands::scene::keys_and_values(name, pairs)?;
-    let mut knobs = given.remove("with").and_then(|with| with.as_object().cloned()).unwrap_or_default();
+    let mut knobs = given
+        .remove("with")
+        .and_then(|with| with.as_object().cloned())
+        .unwrap_or_default();
     let land_raw = match (kind, words.values.get("--land"), words.values.get("--fall")) {
         ("wall" | "round_wall" | "window_frame", Some(land), None) => Some(land.clone()),
         (_, None, _) => None,
-        _ => return Err(usage_error("--land is for walls, --fall for scatter", MAKE_USAGE)),
+        _ => {
+            return Err(usage_error(
+                "--land is for walls, --fall for scatter",
+                MAKE_USAGE,
+            ));
+        }
     };
     let motion = if land_raw.is_some() {
         None
     } else {
         motion_of(kind, words)?
     };
-    let time = Some(crate::commands::load_time(Some(&words.scene), None, MAKE_USAGE)).and_then(Result::ok).map(|loaded| loaded.time);
-    if let Some(at) = words.values.get("--fall").filter(|_| !knobs.contains_key("birth")) {
-        let strikes = time.as_ref().map(|time| time.strikes.clone()).unwrap_or_default();
+    let time = Some(crate::commands::load_time(
+        Some(&words.scene),
+        None,
+        MAKE_USAGE,
+    ))
+    .and_then(Result::ok)
+    .map(|loaded| loaded.time);
+    if let Some(at) = words
+        .values
+        .get("--fall")
+        .filter(|_| !knobs.contains_key("birth"))
+    {
+        let strikes = time
+            .as_ref()
+            .map(|time| time.strikes.clone())
+            .unwrap_or_default();
         let at = crate::commands::moment(at, time.as_ref())?.resolve(&strikes)?;
         knobs.insert("birth".into(), json!((at.seconds() * 1e4).round() / 1e4));
     }
 
     let objects = scene["objects"].as_array();
-    let there = objects.into_iter().flatten().find(|object| object["name"] == name.as_str());
-    let old = there.map(|object| object["build"].clone()).unwrap_or_default();
+    let there = objects
+        .into_iter()
+        .flatten()
+        .find(|object| object["name"] == name.as_str());
+    let old = there
+        .map(|object| object["build"].clone())
+        .unwrap_or_default();
     let mut build = json!({"kind": if kind == "dust" { "points" } else { "pieces" }});
     // The same kind again turns only the knobs that are given.
-    if old.pointer("/table/made_by/builtin").is_some_and(|old| *old == builtin.name) {
+    if old
+        .pointer("/table/made_by/builtin")
+        .is_some_and(|old| *old == builtin.name)
+    {
         build = old.clone();
-        let mut before = old.pointer("/table/made_by/with").and_then(Value::as_object).cloned().unwrap_or_default();
+        let mut before = old
+            .pointer("/table/made_by/with")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
         before.extend(knobs);
         knobs = before;
     }
@@ -2662,33 +2842,60 @@ fn make_builtin(
     let mut ops: Vec<rendom_store::SceneOp> = Vec::new();
     if there.is_some() {
         let keys = given.into_iter().filter(|(key, _)| key != "name");
-        ops.extend(keys.map(|(key, value)| rendom_store::SceneOp::Set { path: format!("{name}.{key}"), value }));
+        ops.extend(keys.map(|(key, value)| rendom_store::SceneOp::Set {
+            path: format!("{name}.{key}"),
+            value,
+        }));
     } else {
         if kind == "dust" && !given.contains_key("look") {
             // dust is seen only with a look of its kind
             given.insert("look".into(), json!(name));
             if scene["looks"].get(name.as_str()).is_none() {
                 let look = json!({"preset": "floating_dust"});
-                ops.push(rendom_store::SceneOp::Set { path: format!("looks.{name}"), value: look });
+                ops.push(rendom_store::SceneOp::Set {
+                    path: format!("looks.{name}"),
+                    value: look,
+                });
             }
         }
         if matches!(kind, "scatter" | "dust") {
-            for (key, value) in [("class", json!("free")), ("size_reason", json!("the air that they fill")), ("casts", json!(false))] {
+            for (key, value) in [
+                ("class", json!("free")),
+                ("size_reason", json!("the air that they fill")),
+                ("casts", json!(false)),
+            ] {
                 given.entry(key).or_insert(value);
             }
         }
-        ops.push(rendom_store::SceneOp::Add { collection: "objects".into(), item: given.into() });
+        ops.push(rendom_store::SceneOp::Add {
+            collection: "objects".into(),
+            item: given.into(),
+        });
     }
 
     // First what the scene would be, then its table, then both together through the check.
     let seen = std::cell::RefCell::new(Value::Null);
-    let look = rendom_store::FnHook::new(|_: &Value, after: &Value, _: &[rendom_store::FieldChange]| {
-        seen.replace(after.clone());
-        rendom_store::HookOutcome::default()
-    });
-    let op = format!("table make {}", rest.iter().filter(|word| *word != "--dry-run").cloned().collect::<Vec<_>>().join(" "));
-    let dry = MutateOptions { dry_run: true, expect_rev };
-    store.apply_observed(&ops, &op, &dry, &look, None).map_err(of_store)?;
+    let look = rendom_store::FnHook::new(
+        |_: &Value, after: &Value, _: &[rendom_store::FieldChange]| {
+            seen.replace(after.clone());
+            rendom_store::HookOutcome::default()
+        },
+    );
+    let op = format!(
+        "table make {}",
+        rest.iter()
+            .filter(|word| *word != "--dry-run")
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let dry = MutateOptions {
+        dry_run: true,
+        expect_rev,
+    };
+    store
+        .apply_observed(&ops, &op, &dry, &look, None)
+        .map_err(of_store)?;
     let after = match seen.into_inner() {
         Value::Null => scene.clone(),
         after => after,
@@ -2704,8 +2911,15 @@ fn make_builtin(
     let mut after_with_tables = after.clone();
     let in_memory_tables = if !plan.jobs.is_empty() && !words.has("--dry-run") {
         let made = plan.run("")?;
-        data["files"] = made.files.iter().map(|(file, objects)| json!({"file": file, "objects": objects})).collect();
-        ops.push(rendom_store::SceneOp::Set { path: "tables".into(), value: made.scene["tables"].clone() });
+        data["files"] = made
+            .files
+            .iter()
+            .map(|(file, objects)| json!({"file": file, "objects": objects}))
+            .collect();
+        ops.push(rendom_store::SceneOp::Set {
+            path: "tables".into(),
+            value: made.scene["tables"].clone(),
+        });
         after_with_tables["tables"] = made.scene["tables"].clone();
         BTreeMap::new()
     } else if !plan.jobs.is_empty() {
@@ -2760,7 +2974,10 @@ fn make_builtin(
     }
 
     let strikes = time.map(|time| time.strikes).unwrap_or_default();
-    let own = MutateOptions { dry_run: words.has("--dry-run"), expect_rev: Some(rev) };
+    let own = MutateOptions {
+        dry_run: words.has("--dry-run"),
+        expect_rev: Some(rev),
+    };
     let moved = crate::commands::scene::checked(store, &words.scene, &strikes, &ops, &op, &own)?;
     data["revision"] = json!(moved);
     let next = match words.has("--dry-run") {
@@ -2778,12 +2995,20 @@ fn run_clean(rest: &[String]) -> Envelope {
 }
 
 fn exec_clean(rest: &[String]) -> Result<(Value, Vec<String>), Error> {
-    let words = Words::read(rest, &["--scene"], &["--yes", "--dry-run", "--json"], CLEAN_USAGE)?;
+    let words = Words::read(
+        rest,
+        &["--scene"],
+        &["--yes", "--dry-run", "--json"],
+        CLEAN_USAGE,
+    )?;
     if let Some(name) = words.names.first() {
         return Err(usage_error(format!("unknown word \"{name}\""), CLEAN_USAGE));
     }
     if words.has("--yes") && words.has("--dry-run") {
-        return Err(usage_error("--yes and --dry-run exclude each other", CLEAN_USAGE));
+        return Err(usage_error(
+            "--yes and --dry-run exclude each other",
+            CLEAN_USAGE,
+        ));
     }
     if !words.scene.is_file() {
         return Err(Error::new(

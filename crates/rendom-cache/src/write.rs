@@ -179,11 +179,16 @@ pub fn put(path: &Path, bytes: &[u8]) -> Result<(), Error> {
         Error::new(
             Failure::Engine,
             "cache.write",
-            format!("cannot write {}: {error}", path.to_string_lossy().replace('\\', "/")),
+            format!(
+                "cannot write {}: {error}",
+                path.to_string_lossy().replace('\\', "/")
+            ),
             "check the folder and the room on the disk, then run the command again",
         )
     };
-    let folder = path.parent().filter(|folder| !folder.as_os_str().is_empty());
+    let folder = path
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty());
     if let Some(folder) = folder {
         std::fs::create_dir_all(folder).map_err(failed)?;
     }

@@ -66,7 +66,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for idx in 0..total_frames {
         let img = render_test_frame(width, height, idx);
-        let frame = Frame::from_color(FrameMetadata::at_frame_rate(idx, frame_rate.0, frame_rate.1), img)?;
+        let frame = Frame::from_color(
+            FrameMetadata::at_frame_rate(idx, frame_rate.0, frame_rate.1),
+            img,
+        )?;
         writer.submit(FrameWriteJob {
             frame,
             targets: vec![OutputTarget::Png {
@@ -81,7 +84,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let video_path = out_dir.join("demo_48.mp4");
     let config = VideoConfig::h264_bt709(width, height, frame_rate)
         .with_expected_frames(total_frames as usize);
-    let summary = encode_png_sequence_to_video(&frames_dir.join("f_%05d.png"), 0, &video_path, config)?;
+    let summary =
+        encode_png_sequence_to_video(&frames_dir.join("f_%05d.png"), 0, &video_path, config)?;
     let probe = probe_video(&video_path, None)?;
 
     println!("frames_written_png: {}", stats.completed);

@@ -4,8 +4,10 @@
 //! open, never by comparing places: two motions that round to one place here need not do so on the card. In doubt a
 //! value counts. "Used" is enough, "seen" is not asked: what stands outside the picture may cast a shadow into it.
 //!
-//! In every frame count: number, ticks and samples; seed, quality, shader files, caches, engine; camera and tracks at
+//! In every frame count: number, ticks and samples; seed, quality, shader files, engine; camera and tracks at
 //! each sample; lights, air, finish and windows (a window is a lamp); the last pass; the order of all rows.
+//!
+//! A stored simulation counts from its beginning on.
 //!
 //! Only while something is there or moves count: the pieces of an object, before the birth of the first one of them
 //! only their number; the material they are made of; of their motion, only what does something in this shutter
@@ -19,14 +21,16 @@
 
 use crate::bake::changes_near;
 use crate::identity::{FrameInputs, json};
+use crate::points::stroke_ends;
 use crate::values::of_object;
-use rendom_core::time::sample_tick;
 use rendom_core::attribute::COPY_STATIC;
+use rendom_core::time::sample_tick;
 use rendom_core::{Digest, Error, Name, Strikes, Tick};
 use rendom_look::styles::TRACK;
 use rendom_look::{aimed, dawn_track, wants_bake};
 use rendom_motion::uses::Uses;
 use rendom_scene::{Build, Film, FrameState, Look, Object, Scene, camera_rests, state_at};
+use rendom_sim::Bake;
 use std::collections::BTreeSet;
 use std::ops::Range;
 
@@ -69,6 +73,7 @@ impl FrameInputs<'_> {
             name: _,
             frame: shape,
             seed,
+            speed,
             film: _, // in `parts`, like the objects
             objects: _,
             models: _, // with the objects that copy them
@@ -82,17 +87,17 @@ impl FrameInputs<'_> {
             .into_iter()
             .map(|object| (object, object.pieces().or_else(|| object.points())))
             .collect();
-        let parts = parts(self.scene, &tables, &self.time.strikes)?;
+        let parts = parts(self.scene, &tables, self.caches, &self.time.strikes)?;
         let common = Digest::of_parts([
             ("way", WAY),
             ("engine", self.engine.as_bytes()),
             ("tracing", self.tracing.as_bytes()),
             ("quality", &json(self.quality)),
             ("shaders", &json(&self.shaders)),
-            ("caches", &json(&self.caches)),
             ("rate", &json(&self.time.rate)),
             ("shape", &json(shape)),
             ("seed", &seed.to_le_bytes()),
+            ("speed", &json(speed)),
             ("scene", &parts.common.0),
         ]);
         // Where the objects are is asked of their motion, once for each and not per sample.
@@ -142,6 +147,7 @@ impl FrameInputs<'_> {
 
         let mut seen = Vec::new();
         let mut last = open;
+        let mut lights = json(&aimed(self.scene, &first)?);
         let mut tell = |state: &FrameState| {
             let FrameState {
                 tick: _,
@@ -154,17 +160,25 @@ impl FrameInputs<'_> {
             } = state;
             seen.extend(json(&(camera, values)));
             seen.push(u8::from(camera_rests(light, &time.strikes, state)));
+            // They are found anew in each sample, because a track may turn them. Two cameras that give the same light
+            // here need not do so there, for its height has a limit.
+            if *values != first.values {
+                lights.extend(json(&aimed(self.scene, state)?));
+            }
+            Ok::<(), Error>(())
         };
-        tell(&first);
+        tell(&first)?;
         for sample in 0..self.quality.samples {
             let tick = sample_tick(open, length, sample);
             last = last.max(tick);
-            tell(&state(tick)?);
+            tell(&state(tick)?)?;
         }
-        // points are strokes that end with the last tick of the shutter
+        // points are strokes, and the camera is asked where each of them ends
         let end = last.max(Tick(close.0 - 1));
         if parts.points {
-            tell(&state(end)?);
+            for tick in stroke_ends(open, length) {
+                tell(&state(tick)?)?;
+            }
         }
         // whether light is baked depends on the tracks one frame before and after, and on nothing else of them
         let near = wants_bake(light, &first)
@@ -183,6 +197,8 @@ impl FrameInputs<'_> {
 
         let there = |thing: &Thing| thing.born.is_none_or(|born| born <= end.0);
         let films = parts.films || parts.things.iter().any(|t| t.films && there(t));
+        let used = self.caches.iter().filter(|bake| bake.at < end);
+        let baked: Vec<u8> = used.flat_map(|bake| bake.digest.0).collect();
         let mut things = Vec::new();
         for thing in &parts.things {
             if !there(thing) && !films {
@@ -206,11 +222,12 @@ impl FrameInputs<'_> {
             ("seen", &seen),
             ("near", &[u8::from(near)]),
             ("held", &held.unwrap_or_default()),
-            // where the lights stand that name a thing: they follow its box and the first camera key of the shot, and
-            // their values count by themselves in `seen`
-            ("aimed", &json(&aimed(self.scene, &first)?)),
+            // where the lights stand that name a thing: they follow its box and the first camera key of the shot
+            ("aimed", &lights),
             ("films", if films { &parts.all.0 } else { &[] }),
             ("things", &things),
+            // up to `at` the script moves the pieces and nobody reads the store
+            ("baked", &baked),
         ]))
     }
 }
@@ -223,6 +240,7 @@ type Tables<'a> = [(
 fn parts<'a>(
     scene: &'a Scene,
     tables: &'a Tables<'a>,
+    caches: &[Bake],
     strikes: &Strikes,
 ) -> Result<Parts<'a>, Error> {
     let (film, looks) = (&scene.film, &scene.looks);
@@ -242,14 +260,7 @@ fn parts<'a>(
         .collect();
     let things: Vec<Thing> = tables
         .iter()
-        .map(|(object, table)| {
-            thing(
-                object,
-                table.as_ref(),
-                scene,
-                strikes,
-            )
-        })
+        .map(|(object, table)| thing(object, table.as_ref(), scene, caches, strikes))
         .collect::<Result<_, _>>()?;
 
     let mut always = Vec::new();
@@ -278,7 +289,10 @@ fn parts<'a>(
         let objects = tables.iter().map(|(object, table)| {
             let unlit = !object.casts && table.is_some();
             let own = looks_of(scene, object);
-            let own: Vec<_> = own.into_iter().map(|name| (name, looks.get(name))).collect();
+            let own: Vec<_> = own
+                .into_iter()
+                .map(|name| (name, looks.get(name)))
+                .collect();
             (&object.name, unlit, own)
         });
         objects.collect()
@@ -336,13 +350,18 @@ fn looks_of<'a>(scene: &'a Scene, object: &'a Object) -> Vec<&'a Name> {
     if models.is_empty() {
         return vec![&object.look];
     }
-    models.into_iter().flatten().map(|object| &object.look).collect()
+    models
+        .into_iter()
+        .flatten()
+        .map(|object| &object.look)
+        .collect()
 }
 
 fn thing<'a>(
     object: &'a Object,
     table: Option<&'a (rendom_core::Table, &'a rendom_motion::Graph)>,
     scene: &Scene,
+    caches: &[Bake],
     strikes: &Strikes,
 ) -> Result<Thing<'a>, Error> {
     let Object {
@@ -410,7 +429,9 @@ fn thing<'a>(
             let mut rest = json(&Digest::of(bytemuck::cast_slice(&rest)));
             // the record of a piece knows nothing of these
             for (name, _) in COPY_STATIC {
-                rest.extend(json(&table.column(name).map(|column| Digest::of(column.bytes()))));
+                rest.extend(json(
+                    &table.column(name).map(|column| Digest::of(column.bytes())),
+                ));
             }
             // it decides how many bodies there are in all, and so the rows of everything behind
             let variants = table.u32s("variant").map(bytemuck::cast_slice);
@@ -425,13 +446,17 @@ fn thing<'a>(
             let (table, _) = table.expect("it is made of points");
             let rest = table.points(object.id())?;
             let rest = Digest::of(bytemuck::cast_slice(&rest));
-            ("points", json(&rest), Vec::new())
+            // the water mirrors them as seen from the middle of the clouds, which follows from the places of the objects
+            ("points", json(&(rest, at)), Vec::new())
         }
         Build::Plane => ("plane", json(&(at, yaw, size)), Vec::new()),
         Build::Field => ("field", json(&(at, yaw, size)), Vec::new()),
     };
     let rows = table.map_or(0, |(table, _)| table.rows() as u64);
-    let pane = looks.iter().flatten().any(|look| look.kind.as_str() == "material.pane");
+    let pane = looks
+        .iter()
+        .flatten()
+        .any(|look| look.kind.as_str() == "material.pane");
     let births = table.and_then(|(table, _)| table.i32s("birth"));
     // A window counts as a lamp before it is there, and nobody knows what dust will ask.
     let births = births.filter(|_| matches!(kind, "pieces" | "copies") && !pane);
@@ -457,7 +482,11 @@ fn thing<'a>(
         material: Digest::of(&json(&looks)),
         films: looks.iter().flatten().any(|look| look.surface.is_some()),
         uses: table
-            .map(|(table, graph)| Uses::new(table, graph, &scene.film.operators, strikes))
+            .map(|(table, graph)| {
+                let end = caches.iter().find(|bake| bake.objects.contains(name));
+                Uses::new(table, graph, &scene.film.operators, strikes)
+                    .map(|uses| uses.stored_until(end.map(|bake| bake.end)))
+            })
             .transpose()?,
         points,
     })

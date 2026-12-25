@@ -95,7 +95,8 @@ impl Kind {
 /// The triangles of [`Device::unit_box`], two for each side: -x +x -y +y -z +z. Corner `c` lies at the high end of axis
 /// `a` where bit `a` of `c` is set.
 pub const UNIT_BOX_SIDES: [u32; 36] = [
-    0, 2, 6, 0, 6, 4, 1, 5, 7, 1, 7, 3, 0, 4, 5, 0, 5, 1, 2, 3, 7, 2, 7, 6, 0, 1, 3, 0, 3, 2, 4, 6, 7, 4, 7, 5,
+    0, 2, 6, 0, 6, 4, 1, 5, 7, 1, 7, 3, 0, 4, 5, 0, 5, 1, 2, 3, 7, 2, 7, 6, 0, 1, 3, 0, 3, 2, 4, 6,
+    7, 4, 7, 5,
 ];
 
 impl Device {

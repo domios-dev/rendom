@@ -46,85 +46,96 @@ fn workflow_section_3_castle() -> Value {
 /// Lightweight dependency-tracking `SceneHook` (no solver crate needed):
 /// whenever an object's placement or size changes, propagates downstream moves
 /// across `on`, `left_of`, `right_of`, `front_of`, `behind`, and `align`.
-fn dependency_move_hook() -> FnHook<impl Fn(&Value, &Value, &[rendom_store::FieldChange]) -> HookOutcome>
-{
-    FnHook::new(|_before: &Value, after: &Value, changed: &[rendom_store::FieldChange]| {
-        let mut dependents: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        if let Some(objs) = after.get("objects").and_then(Value::as_array) {
-            for obj in objs {
-                let Some(name) = obj.get("name").and_then(Value::as_str) else {
-                    continue;
-                };
-                for rel in ["on", "left_of", "right_of", "front_of", "behind"] {
-                    if let Some(target) = obj.get(rel).and_then(Value::as_str) {
-                        dependents
-                            .entry(target.to_string())
-                            .or_default()
-                            .push(name.to_string());
+fn dependency_move_hook()
+-> FnHook<impl Fn(&Value, &Value, &[rendom_store::FieldChange]) -> HookOutcome> {
+    FnHook::new(
+        |_before: &Value, after: &Value, changed: &[rendom_store::FieldChange]| {
+            let mut dependents: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            if let Some(objs) = after.get("objects").and_then(Value::as_array) {
+                for obj in objs {
+                    let Some(name) = obj.get("name").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    for rel in ["on", "left_of", "right_of", "front_of", "behind"] {
+                        if let Some(target) = obj.get(rel).and_then(Value::as_str) {
+                            dependents
+                                .entry(target.to_string())
+                                .or_default()
+                                .push(name.to_string());
+                        }
                     }
-                }
-                if let Some(align) = obj.get("align").and_then(Value::as_object) {
-                    for target in align.values().filter_map(Value::as_str) {
-                        dependents
-                            .entry(target.to_string())
-                            .or_default()
-                            .push(name.to_string());
-                    }
-                }
-            }
-        }
-
-        let mut seeds = BTreeSet::new();
-        for ch in changed {
-            let mut segs = ch.what.split('.');
-            let Some(entity) = segs.next() else { continue };
-            let field = segs.next().unwrap_or("");
-            if matches!(
-                field,
-                "at" | "on" | "lift" | "left_of" | "right_of" | "front_of" | "behind" | "gap"
-                    | "align" | "inside" | "screen" | "size"
-            ) {
-                seeds.insert(entity.to_string());
-            }
-        }
-
-        let mut moved = Vec::new();
-        let mut visited = BTreeSet::new();
-        let mut queue: VecDeque<(String, String)> = VecDeque::new();
-
-        for s in &seeds {
-            visited.insert(s.clone());
-            if let Some(children) = dependents.get(s) {
-                for child in children {
-                    if visited.insert(child.clone()) {
-                        queue.push_back((child.clone(), s.clone()));
+                    if let Some(align) = obj.get("align").and_then(Value::as_object) {
+                        for target in align.values().filter_map(Value::as_str) {
+                            dependents
+                                .entry(target.to_string())
+                                .or_default()
+                                .push(name.to_string());
+                        }
                     }
                 }
             }
-        }
 
-        while let Some((node, cause)) = queue.pop_front() {
-            let mut changes = Map::new();
-            changes.insert("moved_with".to_string(), json!(cause));
-            moved.push(MovedEntry {
-                name: node.clone(),
-                changes,
-                because: format!("{cause} moved"),
-            });
-            if let Some(children) = dependents.get(&node) {
-                for child in children {
-                    if visited.insert(child.clone()) {
-                        queue.push_back((child.clone(), cause.clone()));
+            let mut seeds = BTreeSet::new();
+            for ch in changed {
+                let mut segs = ch.what.split('.');
+                let Some(entity) = segs.next() else { continue };
+                let field = segs.next().unwrap_or("");
+                if matches!(
+                    field,
+                    "at" | "on"
+                        | "lift"
+                        | "left_of"
+                        | "right_of"
+                        | "front_of"
+                        | "behind"
+                        | "gap"
+                        | "align"
+                        | "inside"
+                        | "screen"
+                        | "size"
+                ) {
+                    seeds.insert(entity.to_string());
+                }
+            }
+
+            let mut moved = Vec::new();
+            let mut visited = BTreeSet::new();
+            let mut queue: VecDeque<(String, String)> = VecDeque::new();
+
+            for s in &seeds {
+                visited.insert(s.clone());
+                if let Some(children) = dependents.get(s) {
+                    for child in children {
+                        if visited.insert(child.clone()) {
+                            queue.push_back((child.clone(), s.clone()));
+                        }
                     }
                 }
             }
-        }
 
-        HookOutcome {
-            check: CheckSummary::ok(),
-            moved,
-        }
-    })
+            while let Some((node, cause)) = queue.pop_front() {
+                let mut changes = Map::new();
+                changes.insert("moved_with".to_string(), json!(cause));
+                moved.push(MovedEntry {
+                    name: node.clone(),
+                    changes,
+                    because: format!("{cause} moved"),
+                });
+                if let Some(children) = dependents.get(&node) {
+                    for child in children {
+                        if visited.insert(child.clone()) {
+                            queue.push_back((child.clone(), cause.clone()));
+                        }
+                    }
+                }
+            }
+
+            HookOutcome {
+                check: CheckSummary::ok(),
+                moved,
+            }
+        },
+    )
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -166,7 +177,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 4. Lock `keep_tower` with an approval reason.
     let lock_reason = "owner approved the keep tower placement";
     let lock_res = store.lock("keep_tower", lock_reason, &opts)?;
-    println!("4. lock keep_tower: noop={}, reason=\"{lock_reason}\"", lock_res.noop);
+    println!(
+        "4. lock keep_tower: noop={}, reason=\"{lock_reason}\"",
+        lock_res.noop
+    );
 
     // 5. Try to move what `keep_tower` stands on (`base`) up by 0.5 m -> MUST be refused!
     match store.move_by("base", [0.0, 0.0, 0.5], &opts, &hook) {

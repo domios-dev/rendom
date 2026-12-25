@@ -34,7 +34,11 @@ pub fn parse_batch_text(text: &str) -> Result<Vec<BatchCommand>, StoreError> {
 
         // Allow optional `rendom scene ...` or `scene ...` prefix.
         let mut slice = tokens.as_slice();
-        if slice.len() >= 2 && !slice[0].quoted && slice[0].text == "rendom" && slice[1].text == "scene" {
+        if slice.len() >= 2
+            && !slice[0].quoted
+            && slice[0].text == "rendom"
+            && slice[1].text == "scene"
+        {
             slice = &slice[2..];
         } else if !slice.is_empty() && !slice[0].quoted && slice[0].text == "scene" {
             slice = &slice[1..];
@@ -368,7 +372,13 @@ fn parse_scale(line: usize, args: &[Token]) -> Result<Vec<SceneOp>, StoreError> 
     let (name, factor, axis) = match texts[..] {
         [name, factor] => (name, factor, None),
         [name, factor, "--axis", axis] => (name, factor, Some(axis)),
-        _ => return Err(StoreError::apply_syntax(line, "scale requires <name> <factor>", usage)),
+        _ => {
+            return Err(StoreError::apply_syntax(
+                line,
+                "scale requires <name> <factor>",
+                usage,
+            ));
+        }
     };
     let axis = axis.map(|axis| {
         let known = ["x", "y", "z"].iter().position(|one| *one == axis);
@@ -381,7 +391,11 @@ fn parse_scale(line: usize, args: &[Token]) -> Result<Vec<SceneOp>, StoreError> 
             "use a positive number: scale castle 1.25",
         )
     })?;
-    Ok(vec![SceneOp::Scale { name: name.to_owned(), factor, axis: axis.transpose()? }])
+    Ok(vec![SceneOp::Scale {
+        name: name.to_owned(),
+        factor,
+        axis: axis.transpose()?,
+    }])
 }
 
 fn parse_value_str(raw: &str, was_quoted: bool) -> Value {

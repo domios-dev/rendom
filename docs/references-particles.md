@@ -1,8 +1,8 @@
 # Reference Study: Many Moving Pieces and Particles
 
-This study examines 14 open-source procedural geometry, particle, sparse-volume, and physics projects cloned shallowly under `C:/Developer/art-engine-refs/` (never inside this repository). Its goal is to give the contracts author a checked, source-verified basis for designing how **RENDOM** describes, moves, stores, caches, and draws thousands to millions of pieces and points on one RTX 4090 (24 GB) alongside raymarched distance fields, following the five needs added to `docs/BRIEF.md` on 24 December 2026.
+This study examines 14 open-source procedural geometry, particle, sparse-volume, and physics projects cloned shallowly under `../art-engine-refs/` (never inside this repository). Its goal is to give the contracts author a checked, source-verified basis for designing how **RENDOM** describes, moves, stores, caches, and draws thousands to millions of pieces and points on one RTX 4090 (24 GB) alongside raymarched distance fields, following the five needs added to the brief on 24 December 2026.
 
-All repository paths below are relative to `C:/Developer/art-engine-refs/` and were opened and verified on disk. Entries marked **ideas only** describe data models and algorithms strictly in our own words with no quoted code so builders can work from this document alone without opening those sources.
+All repository paths below are relative to `../art-engine-refs/` and were opened and verified on disk. Entries marked **ideas only** describe data models and algorithms strictly in our own words with no quoted code so builders can work from this document alone without opening those sources.
 
 ---
 
@@ -267,7 +267,7 @@ cache/<sim_name>/
 
 ### 4. Pure function of film time vs. history needed (the five needs, one by one)
 
-| Owner's Need (`docs/BRIEF.md`) | Pure `f(film_time)` or History? | Exact reasoning & boundary | Supporting references |
+| Owner's Need (the brief) | Pure `f(film_time)` or History? | Exact reasoning & boundary | Supporting references |
 |---|---|---|---|
 | **1. Scripted motion of 3k–1M pieces** (assemble, hang and wait, strike, dead stop, fall, swap with exact arrival time and place) | **Pure function of film time `t` (100%)** | Every stone has static `(rest_pos, rest_rot, start_pos, t_depart, t_arrive, seed)` and deterministic easing/strike/arc formulas. Both `pos(t)` and exact shutter poses `pos(t_s)` for `t_s ∈ [t0, t1]` evaluate in one stateless GPU pass in any frame order, with zero history and zero cache. | `blender/source/blender/functions/FN_field.hh`, `SPlisHSPlasH/SPlisHSPlasH/AnimationField.h` |
 | **2. Points and dust in the millions** (snow, sparks, spray, embers, lit in fog, motion blur) | **Pure `f(t)` for ~80% of shots; History only for multi-bounce / fluid-advected spray** | Falling snow, ambient dust motes, embers/sparks under gravity + linear air drag (`p(t) = p0 + v0*(1 - e^{-kt})/k + ...`) + deterministic 4D curl-noise displacement around a ballistic curve are pure functions of `(id, seed, birth, t)`. **History is needed only** when particles must accumulate multi-bounce collisions off moving walls or advect through a non-analytical velocity grid. | `warp/warp/native/noise.h`, `bevy_hanabi/src/graph/expr.rs`, `openvdb/nanovdb/nanovdb/examples/ex_collide_level_set/nanovdb.cu` |
@@ -282,7 +282,7 @@ cache/<sim_name>/
 - **Anti-flicker rendering (no 1-pixel strobing):**
   - Never rasterize raw 1-pixel `POINT_LIST` primitives: sub-pixel particles pop between pixels and cause severe temporal shimmer.
   - Render points as **camera-facing soft-Gaussian quads** (instanced via indirect draw, `bevy_hanabi/src/render/vfx_render.wesl`, `bevy_hanabi/src/render/effect_cache.rs`) with a **minimum screen-space radius clamp** (`r_px = max(r_projected, 0.85 px)`) and **energy-conserving opacity scaling** (`alpha_eff = alpha * (r_projected / r_px)^2`). Sub-pixel dust dims smoothly rather than blinking on and off.
-  - For **motion blur**, we have two clean modes (matching `docs/BRIEF.md`'s switchable per-shot blur):
+  - For **motion blur**, we have two clean modes (matching the brief's switchable per-shot blur):
     1. *Exact multi-sample shutter blur (offline final):* Because RENDOM already accumulates `N` samples per pixel across shutter time `t_s ∈ [t0, t1]` (`docs/references.md`), evaluate `pos(t_s)` (from pure `f(t_s)` or `pos + vel * (t_s - t_center)`) per sample batch — producing exact curved motion blur, DoF, and reflections with zero artifacts.
     2. *Fast velocity-stretched capsules (preview or 2M dust in one pass):* Stretch each billboard along screen-space `p(t1) - p(t0)` into an oriented capsule and divide brightness/opacity by `(1 + streak_len / (2 * r_px))` to conserve energy.
 - **Unified lighting and fog:**
@@ -309,7 +309,7 @@ cache/<sim_name>/
 
 ## Worked Example: The Flying Stones of the Tower (One-Page Contract Sketch)
 
-This shows how the recommended attribute and operator contracts express our first proof (`docs/BRIEF.md`: 3,000 flying stones building a castle tower, scaling unchanged to 100,000 stones + 2,000,000 dust motes) as a **pure function of film time `t`**, with **zero simulation cache on disk**.
+This shows how the recommended attribute and operator contracts express our first proof (the brief: 3,000 flying stones building a castle tower, scaling unchanged to 100,000 stones + 2,000,000 dust motes) as a **pure function of film time `t`**, with **zero simulation cache on disk**.
 
 ### 1. Schema: `tower_stones` (`Instance` domain, N = 3,000 .. 100,000)
 

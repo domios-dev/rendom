@@ -20,7 +20,13 @@ fn make_rgb8(w: u32, h: u32, seed: u32) -> Image {
             data.push(((x ^ y ^ seed) % 256) as u8);
         }
     }
-    Image::from_u8(Extent2D::new(w, h).unwrap(), PixelFormat::Rgb8, ColorSpace::Srgb, data).unwrap()
+    Image::from_u8(
+        Extent2D::new(w, h).unwrap(),
+        PixelFormat::Rgb8,
+        ColorSpace::Srgb,
+        data,
+    )
+    .unwrap()
 }
 
 #[cfg(windows)]
@@ -109,7 +115,9 @@ fn finding_5_frame_target_held_500ms_delays_and_loses_nothing() {
             })
             .expect("submit must not fail due to a 500 ms transient hold");
     }
-    let stats = writer.finish().expect("writer must succeed after 500 ms hold clears");
+    let stats = writer
+        .finish()
+        .expect("writer must succeed after 500 ms hold clears");
     releaser.join().unwrap();
 
     assert!(started.elapsed() >= Duration::from_millis(450));
@@ -150,9 +158,10 @@ fn finding_6_cleanup_removes_dead_pid_and_never_living_pid() {
     fs::write(&dead_tmp, b"orphan").unwrap();
 
     // Also create a temp file belonging to our own living process, both closed and actively written.
-    let live_closed_tmp = dir
-        .path()
-        .join(format!("{TEMP_FILE_PREFIX}{}_999999_live.png", std::process::id()));
+    let live_closed_tmp = dir.path().join(format!(
+        "{TEMP_FILE_PREFIX}{}_999999_live.png",
+        std::process::id()
+    ));
     fs::write(&live_closed_tmp, b"in-flight").unwrap();
 
     let final_path = dir.path().join("f.png");
@@ -308,7 +317,11 @@ fn finding_5_sequence_encode_held_old_film_keeps_new_video_and_names_its_path() 
                     .is_some_and(|n| n.ends_with(".mp4"))
         })
         .collect();
-    assert_eq!(kept.len(), 1, "expected newly encoded sequence video to stay on disk; err: {err}");
+    assert_eq!(
+        kept.len(),
+        1,
+        "expected newly encoded sequence video to stay on disk; err: {err}"
+    );
     assert!(err.to_string().contains(&kept[0].display().to_string()));
     assert_eq!(probe_video(&kept[0], None).unwrap().frame_count, 8);
 }
@@ -542,7 +555,10 @@ fn a_frame_of_another_size_is_named_before_anything_is_encoded() {
         let pattern = dir.path().join("f_%05d.png");
         let err = encode_png_sequence_to_video(&pattern, 0, &film, config).unwrap_err();
         assert_eq!(err.code.as_str(), "output.invalid_image", "{err}");
-        assert!(err.message.contains("frame 7 ") && err.message.contains("32x32"), "{err}");
+        assert!(
+            err.message.contains("frame 7 ") && err.message.contains("32x32"),
+            "{err}"
+        );
     }
     assert_eq!(fs::read(&film).unwrap(), b"old film");
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 11);

@@ -340,7 +340,11 @@ fn table_convert_converts_whole_film_folder_without_touching_old_files() {
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
-    assert_eq!(src_tables.len(), 2, "source tables dir must not gain or lose files");
+    assert_eq!(
+        src_tables.len(),
+        2,
+        "source tables dir must not gain or lose files"
+    );
 
     // Converted folder loads bit-for-bit identically to the original JSON folder.
     let s1_old = Scene::load_file(&scene_src).unwrap();
@@ -429,26 +433,47 @@ fn make_and_clean() {
     assert_eq!(dry["data"]["commands"][0][3], "stones.py");
     assert_eq!(dry["data"]["tables"][0]["code"], "table.stale");
     let (code, made) = make(&[]);
-    assert_eq!((code, &made["data"]["revision"], tables()), (0, &json!(2), 1), "{made}");
+    assert_eq!(
+        (code, &made["data"]["revision"], tables()),
+        (0, &json!(2), 1),
+        "{made}"
+    );
     let (code, again) = make(&[]);
-    assert_eq!((code, &again["data"]["tables"], &again["data"]["revision"]), (0, &json!([]), &json!(2)));
+    assert_eq!(
+        (code, &again["data"]["tables"], &again["data"]["revision"]),
+        (0, &json!([]), &json!(2))
+    );
 
     let before = std::fs::read(&scene).unwrap();
     script("0");
     let (code, failed) = make(&[]);
-    assert_eq!((code, &failed["error"]["code"]), (5, &json!("table.maker_failed")));
+    assert_eq!(
+        (code, &failed["error"]["code"]),
+        (5, &json!("table.maker_failed"))
+    );
     assert_eq!((std::fs::read(&scene).unwrap(), tables()), (before, 1));
 
     let alone = folder.path().join("tables/wall.0123abcd.rtab");
     std::fs::write(&alone, "old").unwrap();
     let file = std::fs::File::options().write(true).open(&alone).unwrap();
-    file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600)).unwrap();
+    file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+        .unwrap();
     drop(file);
-    let clean = |more: &[&str]| parse_env(&run_rendom(&[&["table", "clean", "--scene", path], more].concat()));
+    let clean = |more: &[&str]| {
+        parse_env(&run_rendom(
+            &[&["table", "clean", "--scene", path], more].concat(),
+        ))
+    };
     let shown = clean(&[]);
-    assert_eq!((&shown["data"]["old_bytes"], &shown["data"]["removed"]), (&json!(3), &json!(false)));
+    assert_eq!(
+        (&shown["data"]["old_bytes"], &shown["data"]["removed"]),
+        (&json!(3), &json!(false))
+    );
     assert!(alone.exists());
-    assert_eq!(clean(&["--yes"])["data"]["old"][0]["file"], "tables/wall.0123abcd.rtab");
+    assert_eq!(
+        clean(&["--yes"])["data"]["old"][0]["file"],
+        "tables/wall.0123abcd.rtab"
+    );
     assert_eq!((alone.exists(), tables()), (false, 1));
 }
 
@@ -458,7 +483,16 @@ fn table_make_and_builtin_work_with_preset_looks() {
     let scene_path = folder.path().join("scene.json");
     let path = scene_path.to_str().unwrap();
 
-    let new = run_rendom(&["scene", "new", "--name", "preset_wall", "--scene", path, "--by", "anna"]);
+    let new = run_rendom(&[
+        "scene",
+        "new",
+        "--name",
+        "preset_wall",
+        "--scene",
+        path,
+        "--by",
+        "anna",
+    ]);
     assert_eq!(new.code, 0, "{}", new.stdout);
     let set = run_rendom(&[
         "scene",
@@ -490,21 +524,39 @@ fn table_make_and_builtin_work_with_preset_looks() {
         "--by",
         "anna",
     ]);
-    assert_eq!(built.code, 0, "table make --builtin failed with preset: {}", built.stdout);
+    assert_eq!(
+        built.code, 0,
+        "table make --builtin failed with preset: {}",
+        built.stdout
+    );
     let built_env = parse_env(&built);
     assert_eq!(built_env["ok"], true);
     assert_eq!(built_env["data"]["files"].as_array().unwrap().len(), 1);
 
     // 2. Plain `table make` rebuild after a size change also unfolds presets cleanly.
-    let resize = run_rendom(&["scene", "set", "keep.size.z", "20", "--scene", path, "--by", "anna"]);
+    let resize = run_rendom(&[
+        "scene",
+        "set",
+        "keep.size.z",
+        "20",
+        "--scene",
+        path,
+        "--by",
+        "anna",
+    ]);
     assert_eq!(resize.code, 0, "{}", resize.stdout);
     let rebuilt = run_rendom(&["table", "make", "keep", "--scene", path, "--by", "anna"]);
-    assert_eq!(rebuilt.code, 0, "table make rebuild failed with preset: {}", rebuilt.stdout);
+    assert_eq!(
+        rebuilt.code, 0,
+        "table make rebuild failed with preset: {}",
+        rebuilt.stdout
+    );
     let rebuilt_env = parse_env(&rebuilt);
     assert_eq!(rebuilt_env["ok"], true);
     assert_eq!(rebuilt_env["data"]["files"].as_array().unwrap().len(), 1);
 
     // 3. The written scene still preserves `"preset": "wet_slate"` verbatim.
-    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&scene_path).unwrap()).unwrap();
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(&scene_path).unwrap()).unwrap();
     assert_eq!(saved["looks"]["slate"]["preset"], "wet_slate");
 }

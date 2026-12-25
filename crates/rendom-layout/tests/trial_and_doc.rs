@@ -1,5 +1,5 @@
-//! Tests for `docs/AGENT_WORKFLOW.md` section 3-7 example, all nine council trial answers
-//! (plus round-4 doc_1 answers), Change 1 / Change 2 diffs ("what moved"), and `scene show`.
+//! Tests for `docs/AGENT_WORKFLOW.md` section 3-7 example, nine answers of a trial
+//! (and one in the final form), Change 1 / Change 2 diffs ("what moved"), and `scene show`.
 
 use rendom_core::{FilmTime, FrameRate, Name, Strikes, Tick, When};
 use rendom_layout::{
@@ -10,7 +10,6 @@ use rendom_layout::{
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::path::Path;
 
 fn extract_doc_scene() -> String {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/AGENT_WORKFLOW.md");
@@ -129,7 +128,11 @@ fn section_3_example_matches_sections_5_to_7_and_trial_py() {
     assert_eq!(mt.on.as_ref().map(Name::as_str), Some("base"));
     let mt_scr = mt.screen.expect("main_tower screen");
     for (a, b) in mt_scr.iter().zip([46.6, 29.0, 55.9, 60.9]) {
-        assert!((a - b).abs() <= 0.1, "screen {:?} != [46.6, 29.0, 55.9, 60.9]", mt_scr);
+        assert!(
+            (a - b).abs() <= 0.1,
+            "screen {:?} != [46.6, 29.0, 55.9, 60.9]",
+            mt_scr
+        );
     }
 
     // 5. Check section 6 probe when person is moved to screen.x = 108.
@@ -166,7 +169,11 @@ fn section_3_example_matches_sections_5_to_7_and_trial_py() {
     assert_eq!(p.covered, None);
     assert_eq!(p.contrast, None);
     assert_eq!(p.null_because, "needs --picture");
-    assert!(near(p.as_high_as[&Name::new("main_tower").unwrap()], 0.175, 1e-4));
+    assert!(near(
+        p.as_high_as[&Name::new("main_tower").unwrap()],
+        0.175,
+        1e-4
+    ));
     assert!(
         p.next.iter().any(|s| s.contains("person.screen.x 82")),
         "next: {:?}",
@@ -174,9 +181,24 @@ fn section_3_example_matches_sections_5_to_7_and_trial_py() {
     );
 
     // 6. Check default_looks synthesis (section 3 has no top-level `looks` map).
-    assert!(solved.scene.looks.contains_key(&Name::new("slate").unwrap()));
-    assert!(solved.scene.looks.contains_key(&Name::new("charcoal").unwrap()));
-    assert!(solved.scene.looks.contains_key(&Name::new("dark_coat").unwrap()));
+    assert!(
+        solved
+            .scene
+            .looks
+            .contains_key(&Name::new("slate").unwrap())
+    );
+    assert!(
+        solved
+            .scene
+            .looks
+            .contains_key(&Name::new("charcoal").unwrap())
+    );
+    assert!(
+        solved
+            .scene
+            .looks
+            .contains_key(&Name::new("dark_coat").unwrap())
+    );
     assert!(solved.scene.check().is_empty());
 
     // 7. Run full 71 trial.py order checks.
@@ -265,7 +287,11 @@ fn assert_trial_order_checks(solved: &SolvedLayout, change: bool, second: bool) 
     let (h_lo, _) = aabb("hall");
     let (l_lo, l_hi) = aabb("lawn");
     assert!(near(h_lo[1] - l_hi[1], 1.0, 0.0101));
-    assert!(near(f64::from(get("lawn").at[0]), f64::from(get("hall").at[0]), 0.0101));
+    assert!(near(
+        f64::from(get("lawn").at[0]),
+        f64::from(get("hall").at[0]),
+        0.0101
+    ));
     passed += 2;
 
     // 6. Walls touching lawn, height 0.3, thickness 0.15, corners closed
@@ -290,11 +316,22 @@ fn assert_trial_order_checks(solved: &SolvedLayout, change: bool, second: bool) 
     let walls = ["wall_left", "wall_right", "wall_front", "wall_back"];
     for ix in [0usize, 1] {
         for iy in [0usize, 1] {
-            let px = if ix == 0 { l_lo[0] - 0.075 } else { l_hi[0] + 0.075 };
-            let py = if iy == 0 { l_lo[1] - 0.075 } else { l_hi[1] + 0.075 };
+            let px = if ix == 0 {
+                l_lo[0] - 0.075
+            } else {
+                l_hi[0] + 0.075
+            };
+            let py = if iy == 0 {
+                l_lo[1] - 0.075
+            } else {
+                l_hi[1] + 0.075
+            };
             let covered = walls.iter().any(|w| {
                 let (wlo, whi) = aabb(w);
-                wlo[0] - 0.001 <= px && px <= whi[0] + 0.001 && wlo[1] - 0.001 <= py && py <= whi[1] + 0.001
+                wlo[0] - 0.001 <= px
+                    && px <= whi[0] + 0.001
+                    && wlo[1] - 0.001 <= py
+                    && py <= whi[1] + 0.001
             });
             assert!(covered, "corner ({ix}, {iy}) not closed");
             passed += 1;
@@ -309,7 +346,11 @@ fn assert_trial_order_checks(solved: &SolvedLayout, change: bool, second: bool) 
     // 8. Scales
     for &(n, _) in want_sizes {
         let sc = solved.scales[&Name::new(n).unwrap()];
-        let expected = if n == "person" || n == "table" { 1.0 } else { 24.0 };
+        let expected = if n == "person" || n == "table" {
+            1.0
+        } else {
+            24.0
+        };
         assert!(near(f64::from(sc), expected, 0.01), "{n}: scale {sc}");
         passed += 1;
     }
@@ -324,12 +365,21 @@ fn assert_trial_order_checks(solved: &SolvedLayout, change: bool, second: bool) 
     let castle_boxes: Vec<_> = cs.iter().map(|n| object_world_box(get(n))).collect();
     let sb = project_boxes_camera(&castle_boxes, cam, aspect).expect("castle screen");
     let want_h = if change || second { 42.7 } else { 32.0 };
-    assert!(near(sb.height(), want_h, 0.1), "castle h {} != {want_h}", sb.height());
+    assert!(
+        near(sb.height(), want_h, 0.1),
+        "castle h {} != {want_h}",
+        sb.height()
+    );
     assert!(near(sb.mid_x(), 40.0, 0.1), "castle x {} != 40", sb.mid_x());
     assert!(near(horizon_y_camera(cam), 45.0, 0.1), "horizon != 45");
-    let pb = project_boxes_camera(&[object_world_box(get("person"))], cam, aspect).expect("person screen");
+    let pb = project_boxes_camera(&[object_world_box(get("person"))], cam, aspect)
+        .expect("person screen");
     let want_px = if change || second { 72.0 } else { 82.0 };
-    assert!(near(pb.mid_x(), want_px, 0.1), "person x {} != {want_px}", pb.mid_x());
+    assert!(
+        near(pb.mid_x(), want_px, 0.1),
+        "person x {} != {want_px}",
+        pb.mid_x()
+    );
     passed += 4;
 
     if second {
@@ -463,6 +513,7 @@ fn convert_trial_rel_to_final(raw_json: &str) -> LayoutScene {
         clock: Some("clock.json".to_owned()),
         frame: [1080, 1920],
         seed: 11,
+        speed: None,
         film: Default::default(),
         objects,
         models: Default::default(),
@@ -749,18 +800,7 @@ fn all_nine_council_trial_answers_pass_every_check() {
         ),
     ];
 
-    let refs_dir = Path::new("C:/Developer/art-engine-refs/council/trial/answers");
-
     for &(rel_path, embedded, change, second, exp_pos, exp_tgt) in cases {
-        // When the read-only council folder is present on disk, verify our embedded JSON is identical.
-        let disk_path = refs_dir.join(rel_path);
-        if disk_path.exists() {
-            let disk_val: Value =
-                serde_json::from_str(&std::fs::read_to_string(&disk_path).unwrap()).unwrap();
-            let emb_val: Value = serde_json::from_str(embedded).unwrap();
-            assert_eq!(disk_val, emb_val, "embedded copy drifted from {rel_path}");
-        }
-
         let layout = convert_trial_rel_to_final(embedded);
         let solved = solve(&layout, &time.strikes)
             .unwrap_or_else(|e| panic!("{rel_path} failed to solve: {e}"));
@@ -789,7 +829,11 @@ fn all_nine_council_trial_answers_pass_every_check() {
         )
         .unwrap();
         let person = &probes[&Name::new("person").unwrap()];
-        assert_eq!(person.in_frame, InFrame::Yes, "{rel_path}: person not in frame");
+        assert_eq!(
+            person.in_frame,
+            InFrame::Yes,
+            "{rel_path}: person not in frame"
+        );
         assert!(
             person.maybe_covered_by.is_empty(),
             "{rel_path}: person maybe covered by {:?}",
@@ -815,25 +859,20 @@ fn all_nine_council_trial_answers_pass_every_check() {
         );
     }
 
-    // Also verify the round-4 final-form doc_1.json files directly if present on disk.
-    for doc_file in ["codex/doc_1.json", "neon/doc_1.json"] {
-        let p = refs_dir.join(doc_file);
-        if p.exists() {
-            let text = std::fs::read_to_string(&p).unwrap();
-            let layout = LayoutScene::read(doc_file, &text).unwrap();
-            let solved = solve(&layout, &time.strikes).unwrap();
-            let check = check_layout(&solved, &time.strikes);
-            assert!(check.errors.is_empty(), "{doc_file}: {:?}", check.errors);
-            let cam = &solved.scene.shots[0].camera[0].camera;
-            assert!(
-                near_vec3(cam.pos, [-20.389, -53.019, 7.0], 0.002),
-                "{doc_file} cam pos {:?}",
-                cam.pos
-            );
-            let lawn = solved.scene.object("lawn").unwrap();
-            assert!(near_vec3(lawn.at, [3.9, 0.0, 2.025], 0.001));
-        }
-    }
+    // The same scene written in the final form.
+    let text = include_str!("../../../tests/fixtures/layout/final_form.json");
+    let layout = LayoutScene::read("final_form.json", text).unwrap();
+    let solved = solve(&layout, &time.strikes).unwrap();
+    let check = check_layout(&solved, &time.strikes);
+    assert!(check.errors.is_empty(), "{:?}", check.errors);
+    let cam = &solved.scene.shots[0].camera[0].camera;
+    assert!(
+        near_vec3(cam.pos, [-20.389, -53.019, 7.0], 0.002),
+        "{:?}",
+        cam.pos
+    );
+    let lawn = solved.scene.object("lawn").unwrap();
+    assert!(near_vec3(lawn.at, [3.9, 0.0, 2.025], 0.001));
 }
 
 #[test]

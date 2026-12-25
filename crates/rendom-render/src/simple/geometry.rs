@@ -6,7 +6,8 @@ use crate::shaders::{Shaders, names, values};
 use rendom_core::math::Vec3;
 use rendom_core::{Error, Tick};
 use rendom_geometry::{
-    Compile, Copies, Counts, Field, HIT_BYTES, Model, Now, Pieces as Stones, Plane, Seen, Shapes, World as There, stone_of,
+    Compile, Copies, Counts, Field, HIT_BYTES, Model, Now, Pieces as Stones, Plane, Seen, Shapes,
+    World as There, stone_of,
 };
 use rendom_gpu::{Buffer, Kernel};
 use rendom_graph::{BufferId, Finished, Graph as Passes};
@@ -70,10 +71,20 @@ impl Geometry {
         for (objects, rest) in scene.models.values().zip(&bodies) {
             let own = objects.iter().zip(rest).map(|(object, rest)| {
                 let look = scene.looks.get(&object.look);
-                let stone = look.map_or(Ok(None), |look| stone_of(look.kind.as_str(), &look.values))?;
-                Ok(Stones { rest, stone, seen: Seen::Both, casts: true, shapes: Shapes::default(), copies: None })
+                let stone =
+                    look.map_or(Ok(None), |look| stone_of(look.kind.as_str(), &look.values))?;
+                Ok(Stones {
+                    rest,
+                    stone,
+                    seen: Seen::Both,
+                    casts: true,
+                    shapes: Shapes::default(),
+                    copies: None,
+                })
             });
-            models.push(Model { pieces: own.collect::<Result<_, Error>>()? });
+            models.push(Model {
+                pieces: own.collect::<Result<_, Error>>()?,
+            });
         }
         let models_by_name: Vec<_> = scene.models.keys().collect();
         let of = |object: &rendom_scene::Object| -> Vec<usize> {
@@ -84,7 +95,11 @@ impl Geometry {
             of.iter().filter_map(place).collect()
         };
         let object = |group: &parts::Group| scene.objects.iter().find(|o| o.id() == group.object);
-        let of: Vec<_> = world.groups.iter().map(|group| object(group).map_or(Vec::new(), of)).collect();
+        let of: Vec<_> = world
+            .groups
+            .iter()
+            .map(|group| object(group).map_or(Vec::new(), of))
+            .collect();
         let mut pieces = Vec::new();
         for ((rest, group), of) in rest.iter().zip(&world.groups).zip(&of) {
             let object = scene.objects.iter().find(|o| o.id() == group.object);

@@ -244,7 +244,13 @@ impl DistanceLayer {
 
         let expected_texels = (width as usize)
             .checked_mul(height as usize)
-            .ok_or_else(|| refused("letters.format", "distance layer size overflow", "use a smaller grid"))?;
+            .ok_or_else(|| {
+                refused(
+                    "letters.format",
+                    "distance layer size overflow",
+                    "use a smaller grid",
+                )
+            })?;
         let expected_len = header_len + expected_texels * 16;
         if bytes.len() != expected_len {
             return Err(refused(
@@ -357,7 +363,10 @@ pub fn build_distance_layer(layout: &LayoutText) -> Result<DistanceLayer, Error>
     let prepared_ref = &prepared;
 
     std::thread::scope(|scope| {
-        for (chunk_idx, chunk) in texels.chunks_mut(rows_per_chunk * width as usize).enumerate() {
+        for (chunk_idx, chunk) in texels
+            .chunks_mut(rows_per_chunk * width as usize)
+            .enumerate()
+        {
             let row_start = chunk_idx * rows_per_chunk;
             scope.spawn(move || {
                 let mut z_winding_glyphs: Vec<usize> = Vec::with_capacity(prepared_ref.len());
@@ -375,7 +384,8 @@ pub fn build_distance_layer(layout: &LayoutText) -> Result<DistanceLayer, Error>
                         }
                     }
 
-                    let row_slice = &mut chunk[local_row * width as usize..(local_row + 1) * width as usize];
+                    let row_slice =
+                        &mut chunk[local_row * width as usize..(local_row + 1) * width as usize];
                     for col in 0..width {
                         let x = bounds[0] + (col as f32 + 0.5) * cell_w;
                         let p = [x, z];
@@ -893,11 +903,7 @@ fn split_segments_into_three(segs: Vec<OutlineSegment>) -> [Vec<OutlineSegment>;
     if segs.len() >= 3 {
         let a = segs.len() / 3;
         let b = (2 * segs.len()) / 3;
-        return [
-            segs[..a].to_vec(),
-            segs[a..b].to_vec(),
-            segs[b..].to_vec(),
-        ];
+        return [segs[..a].to_vec(), segs[a..b].to_vec(), segs[b..].to_vec()];
     }
     // Subdivide a single segment into three sub-segments using midpoint splitting.
     let mut flat = Vec::new();

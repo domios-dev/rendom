@@ -111,8 +111,16 @@ fn png_8bit_and_16bit_round_trip_identical_pixels() {
         let path = dir.path().join(name);
         write_png(&path, &original, opts).unwrap();
         let decoded = read_png(&path).unwrap();
-        assert_eq!(decoded.descriptor(), original.descriptor(), "descriptor mismatch for {name}");
-        assert_eq!(decoded.pixels(), original.pixels(), "pixel mismatch for {name}");
+        assert_eq!(
+            decoded.descriptor(),
+            original.descriptor(),
+            "descriptor mismatch for {name}"
+        );
+        assert_eq!(
+            decoded.pixels(),
+            original.pixels(),
+            "pixel mismatch for {name}"
+        );
     }
 }
 
@@ -133,8 +141,13 @@ fn exr_all_layers_round_trip_and_external_ffmpeg_readback() {
             color_f32.push(((x + y) as f32) / ((w + h - 2) as f32));
         }
     }
-    let color = Image::from_f32(size, PixelFormat::Rgb32F, ColorSpace::LinearSrgb, color_f32.clone())
-        .unwrap();
+    let color = Image::from_f32(
+        size,
+        PixelFormat::Rgb32F,
+        ColorSpace::LinearSrgb,
+        color_f32.clone(),
+    )
+    .unwrap();
 
     // Depth layer (R32F)
     let depth_data: Vec<f32> = (0..px).map(|i| 1.5 + i as f32 * 0.25).collect();
@@ -151,7 +164,8 @@ fn exr_all_layers_round_trip_and_external_ffmpeg_readback() {
             ]
         })
         .collect();
-    let normals = Image::from_f16(size, PixelFormat::Rgb16F, ColorSpace::Data, normals_data).unwrap();
+    let normals =
+        Image::from_f16(size, PixelFormat::Rgb16F, ColorSpace::Data, normals_data).unwrap();
 
     // Motion layer (Rg32F)
     let motion_data: Vec<f32> = (0..px)
@@ -160,7 +174,9 @@ fn exr_all_layers_round_trip_and_external_ffmpeg_readback() {
     let motion = Image::from_f32(size, PixelFormat::Rg32F, ColorSpace::Data, motion_data).unwrap();
 
     // Mask layer (R32F)
-    let mask_data: Vec<f32> = (0..px).map(|i| if i % 2 == 0 { 1.0 } else { 0.25 }).collect();
+    let mask_data: Vec<f32> = (0..px)
+        .map(|i| if i % 2 == 0 { 1.0 } else { 0.25 })
+        .collect();
     let mask = Image::from_f32(size, PixelFormat::R32F, ColorSpace::Data, mask_data).unwrap();
 
     // Ids layer (R32U)
@@ -206,7 +222,10 @@ fn exr_all_layers_round_trip_and_external_ffmpeg_readback() {
             .layer(orig_layer.name())
             .unwrap_or_else(|| panic!("missing EXR layer '{}'", orig_layer.name()));
         assert_eq!(dec_layer.kind(), orig_layer.kind());
-        assert_eq!(dec_layer.image().descriptor(), orig_layer.image().descriptor());
+        assert_eq!(
+            dec_layer.image().descriptor(),
+            orig_layer.image().descriptor()
+        );
         assert_eq!(
             dec_layer.image().pixels(),
             orig_layer.image().pixels(),
@@ -258,9 +277,11 @@ fn exr_all_layers_round_trip_and_external_ffmpeg_readback() {
 
     // 3) Also verify external Python OpenCV (when enabled) can read a single-layer EXR written by us.
     let single_exr = dir.path().join("single_color.exr");
-    let single_frame =
-        Frame::from_color(FrameMetadata::at_frame_rate(0, 24, 1), frame.color().unwrap().image().clone())
-            .unwrap();
+    let single_frame = Frame::from_color(
+        FrameMetadata::at_frame_rate(0, 24, 1),
+        frame.color().unwrap().image().clone(),
+    )
+    .unwrap();
     write_exr(&single_exr, &single_frame, ExrWriteOptions::default()).unwrap();
     let py = Command::new("py")
         .args([
@@ -287,7 +308,10 @@ fn bounded_writer_enforces_max_waiting_frames_and_slow_disk_backpressure() {
     impl WriteBackend for SlowBackend {
         fn write_job(&self, job: &FrameWriteJob) -> Result<(), OutputError> {
             thread::sleep(self.delay);
-            self.written.lock().unwrap().push(job.frame.metadata().frame_index);
+            self.written
+                .lock()
+                .unwrap()
+                .push(job.frame.metadata().frame_index);
             Ok(())
         }
     }
@@ -345,7 +369,10 @@ fn bounded_writer_enforces_max_waiting_frames_and_slow_disk_backpressure() {
     let mut written = backend.written.lock().unwrap().clone();
     written.sort_unstable();
     let expected: Vec<u32> = (0..total_frames).collect();
-    assert_eq!(written, expected, "every submitted frame must be written with none lost");
+    assert_eq!(
+        written, expected,
+        "every submitted frame must be written with none lost"
+    );
 }
 
 #[test]
@@ -356,7 +383,10 @@ fn full_disk_and_refused_write_return_error_with_next_step_and_no_finished_frame
     let full_target = dir.path().join("disk_full_frame.png");
     let err = write_atomically(&full_target, true, |_file| {
         Err(OutputError::from_io(
-            io::Error::new(io::ErrorKind::StorageFull, "simulated no space left on device"),
+            io::Error::new(
+                io::ErrorKind::StorageFull,
+                "simulated no space left on device",
+            ),
             &full_target,
             "write PNG data",
         ))
@@ -392,7 +422,11 @@ fn full_disk_and_refused_write_return_error_with_next_step_and_no_finished_frame
     let leftover_temps = fs::read_dir(dir.path())
         .unwrap()
         .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_str().is_some_and(rendom_output::is_temp_file_name))
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(rendom_output::is_temp_file_name)
+        })
         .count();
     assert_eq!(leftover_temps, 0);
 
@@ -470,9 +504,11 @@ fn video_48_frames_24fps_colour_tags_verified_by_ffprobe() {
     })
     .unwrap();
     for f in 0..12u32 {
-        let frame =
-            Frame::from_color(FrameMetadata::at_frame_rate(f, 24, 1), make_rgb8_pattern(w, h, f))
-                .unwrap();
+        let frame = Frame::from_color(
+            FrameMetadata::at_frame_rate(f, 24, 1),
+            make_rgb8_pattern(w, h, f),
+        )
+        .unwrap();
         writer
             .submit(FrameWriteJob {
                 frame,
@@ -488,13 +524,8 @@ fn video_48_frames_24fps_colour_tags_verified_by_ffprobe() {
     assert_eq!(wstats.completed, 12);
 
     let seq_mp4 = dir.path().join("seq_12.mp4");
-    let seq_summary = encode_png_sequence_to_video(
-        &seq_dir.join("f_%05d.png"),
-        0,
-        &seq_mp4,
-        config,
-    )
-    .unwrap();
+    let seq_summary =
+        encode_png_sequence_to_video(&seq_dir.join("f_%05d.png"), 0, &seq_mp4, config).unwrap();
     assert_eq!(seq_summary.frames_written, 12);
     let seq_probe = probe_video(&seq_mp4, None).unwrap();
     assert_eq!(seq_probe.frame_count, 12);

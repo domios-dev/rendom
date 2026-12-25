@@ -25,7 +25,10 @@ fn meadow() -> Value {
 }
 
 fn read(scene: &Value) -> Result<Scene, Error> {
-    Scene::read("meadow.scene.json", &serde_json::to_string_pretty(scene).unwrap())
+    Scene::read(
+        "meadow.scene.json",
+        &serde_json::to_string_pretty(scene).unwrap(),
+    )
 }
 
 /// The one mistake after this change.
@@ -61,7 +64,10 @@ fn yaw_turns_the_lean_of_copies_too() {
     let scene = read(&scene).unwrap();
     let (table, _) = scene.objects[0].pieces().unwrap();
     let lean = table.vec3s("lean").unwrap()[1];
-    assert!((lean[1] - 0.1).abs() < 1e-6 && lean[0].abs() < 1e-6, "{lean:?}");
+    assert!(
+        (lean[1] - 0.1).abs() < 1e-6 && lean[0].abs() < 1e-6,
+        "{lean:?}"
+    );
 }
 
 #[test]
@@ -81,17 +87,49 @@ fn a_model_reads_its_table_from_a_file() {
 #[test]
 fn mistakes_with_copies_have_names_and_places() {
     let cases: Vec<(&str, &str, Value)> = vec![
-        ("scene.unknown_name", "/objects/0/build/of/0", json!("tufts")),
-        ("copies.variant", "/objects/0/build/table/variant", json!({"u32": [0, 1]})),
-        ("copies.scale", "/objects/0/build/table/scale/f32/1", json!(0)),
-        ("copies.lean", "/objects/0/build/table/lean/vec3/1", json!([0, 0, 0.2])),
-        ("copies.of_the_model", "/objects/0/build/table/full_size", json!({"vec3": [[1, 1, 1], [1, 1, 1]]})),
+        (
+            "scene.unknown_name",
+            "/objects/0/build/of/0",
+            json!("tufts"),
+        ),
+        (
+            "copies.variant",
+            "/objects/0/build/table/variant",
+            json!({"u32": [0, 1]}),
+        ),
+        (
+            "copies.scale",
+            "/objects/0/build/table/scale/f32/1",
+            json!(0),
+        ),
+        (
+            "copies.lean",
+            "/objects/0/build/table/lean/vec3/1",
+            json!([0, 0, 0.2]),
+        ),
+        (
+            "copies.of_the_model",
+            "/objects/0/build/table/full_size",
+            json!({"vec3": [[1, 1, 1], [1, 1, 1]]}),
+        ),
         ("model.empty", "/models/spare", json!([])),
         ("model.pane", "/models/tuft/0/look", json!("glass")),
         ("model.seen", "/models/tuft/0/casts", json!(false)),
-        ("model.build", "/models/tuft/0/build", json!({"kind": "plane"})),
-        ("scene.duplicate_name", "/models/tuft/0/name", json!("grass_front")),
-        ("scene.unknown_key", "/models/tuft/0/colour", json!([1, 1, 1])),
+        (
+            "model.build",
+            "/models/tuft/0/build",
+            json!({"kind": "plane"}),
+        ),
+        (
+            "scene.duplicate_name",
+            "/models/tuft/0/name",
+            json!("grass_front"),
+        ),
+        (
+            "scene.unknown_key",
+            "/models/tuft/0/colour",
+            json!([1, 1, 1]),
+        ),
     ];
     for (code, path, value) in cases {
         let (place, key) = path.rsplit_once('/').unwrap();

@@ -71,9 +71,7 @@ impl TextSpec {
     /// Deterministic SHA-256 digest of the font digest and all setting inputs.
     pub fn input_digest(&self, font: &FontInfo) -> Digest {
         let json = serde_json::to_vec(self).expect("TextSpec serializes deterministically");
-        let wght = font
-            .variation_weight
-            .map_or([0u8; 4], f32::to_le_bytes);
+        let wght = font.variation_weight.map_or([0u8; 4], f32::to_le_bytes);
         Digest::of_parts([
             ("font_digest", font.digest.0.as_slice()),
             ("font_weight", &wght),
@@ -395,7 +393,10 @@ pub fn set_text(font: &LoadedFont, spec: &TextSpec) -> Result<LayoutText, Error>
     if !spec.height.is_finite() || spec.height <= 0.0 {
         return Err(refused(
             "letters.invalid_height",
-            format!("letter height {} m must be positive and finite", spec.height),
+            format!(
+                "letter height {} m must be positive and finite",
+                spec.height
+            ),
             "pass a height in metres greater than 0 (for example 1.0)",
         ));
     }
@@ -738,7 +739,10 @@ fn split_script_runs(line: &str) -> Vec<(usize, &str, Script)> {
 
 fn char_strong_script(ch: char) -> Option<Script> {
     let cp = ch as u32;
-    if (0x0400..=0x052F).contains(&cp) || (0x2DE0..=0x2DFF).contains(&cp) || (0xA640..=0xA69F).contains(&cp) {
+    if (0x0400..=0x052F).contains(&cp)
+        || (0x2DE0..=0x2DFF).contains(&cp)
+        || (0xA640..=0xA69F).contains(&cp)
+    {
         Some(script::CYRILLIC)
     } else if ch.is_alphabetic() {
         Some(script::LATIN)
@@ -884,7 +888,10 @@ struct ContourCollector {
 
 impl ContourCollector {
     fn pt(&self, x: f32, y: f32) -> [f32; 2] {
-        [self.origin[0] + x * self.scale, self.origin[1] + y * self.scale]
+        [
+            self.origin[0] + x * self.scale,
+            self.origin[1] + y * self.scale,
+        ]
     }
 }
 
@@ -999,7 +1006,12 @@ pub(crate) fn contours_bounds(contours: &[OutlineContour]) -> Option<[f32; 4]> {
 }
 
 fn union_bounds(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
-    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
+    ]
 }
 
 fn shift_bounds(b: [f32; 4], dx: f32, dz: f32) -> [f32; 4] {

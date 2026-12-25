@@ -18,7 +18,9 @@ pub enum ImageError {
     },
 
     /// Buffer sample type did not match the descriptor's pixel format.
-    #[error("pixel buffer sample type {actual:?} does not match format {format:?} (expected {expected:?})")]
+    #[error(
+        "pixel buffer sample type {actual:?} does not match format {format:?} (expected {expected:?})"
+    )]
     SampleTypeMismatch {
         format: PixelFormat,
         expected: SampleType,
@@ -100,16 +102,34 @@ impl ImageError {
     pub fn next_step(&self) -> &'static str {
         match self {
             Self::ZeroDimension { .. } => "Provide non-zero width and height values.",
-            Self::SizeOverflow { .. } => "Reduce image dimensions so total buffer size fits in memory.",
-            Self::SampleTypeMismatch { .. } => "Supply a PixelBuffer matching the descriptor's PixelFormat::sample_type().",
-            Self::BufferLengthMismatch { .. } => "Ensure buffer length equals width * height * format.channels().",
-            Self::InvalidByteLength { .. } => "Ensure byte slice length equals descriptor.byte_len().",
-            Self::IncompatibleLayerFormat { .. } => "Choose a PixelFormat allowed by LayerKind (e.g. R32F for depth, Rgb32F for normals, R32U for ids).",
-            Self::InvalidColorSpaceForLayer { .. } => "Use a colour space (e.g. LinearSrgb or Srgb) for Color layers and ColorSpace::Data for non-colour layers.",
-            Self::LayerSizeMismatch { .. } => "Resize or render all layers of a Frame to the same Extent2D.",
-            Self::DuplicateLayerName { .. } => "Assign a unique name to each layer in a Frame (e.g. 'mask.glass', 'mask.stone').",
+            Self::SizeOverflow { .. } => {
+                "Reduce image dimensions so total buffer size fits in memory."
+            }
+            Self::SampleTypeMismatch { .. } => {
+                "Supply a PixelBuffer matching the descriptor's PixelFormat::sample_type()."
+            }
+            Self::BufferLengthMismatch { .. } => {
+                "Ensure buffer length equals width * height * format.channels()."
+            }
+            Self::InvalidByteLength { .. } => {
+                "Ensure byte slice length equals descriptor.byte_len()."
+            }
+            Self::IncompatibleLayerFormat { .. } => {
+                "Choose a PixelFormat allowed by LayerKind (e.g. R32F for depth, Rgb32F for normals, R32U for ids)."
+            }
+            Self::InvalidColorSpaceForLayer { .. } => {
+                "Use a colour space (e.g. LinearSrgb or Srgb) for Color layers and ColorSpace::Data for non-colour layers."
+            }
+            Self::LayerSizeMismatch { .. } => {
+                "Resize or render all layers of a Frame to the same Extent2D."
+            }
+            Self::DuplicateLayerName { .. } => {
+                "Assign a unique name to each layer in a Frame (e.g. 'mask.glass', 'mask.stone')."
+            }
             Self::EmptyLayerName => "Provide a non-empty layer name.",
-            Self::UnsupportedConversion { .. } => "Convert from a colour image (RGB/RGBA) or extract raw channels directly.",
+            Self::UnsupportedConversion { .. } => {
+                "Convert from a colour image (RGB/RGBA) or extract raw channels directly."
+            }
         }
     }
 }

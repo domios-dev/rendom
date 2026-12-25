@@ -579,8 +579,7 @@ pub fn check_contrast(
     let local_p20 = if local_ratios.is_empty() {
         contrast_ratio
     } else {
-        let idx = ((local_ratios.len() as f32 * 0.20).floor() as usize)
-            .min(local_ratios.len() - 1);
+        let idx = ((local_ratios.len() as f32 * 0.20).floor() as usize).min(local_ratios.len() - 1);
         local_ratios[idx]
     };
 

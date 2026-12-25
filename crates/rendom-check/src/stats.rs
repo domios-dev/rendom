@@ -52,10 +52,7 @@ pub(crate) fn rgb_luma(r: f64, g: f64, b: f64) -> f64 {
 }
 
 /// Computes plain exposure statistics for a colour [`Image`].
-pub fn compute_frame_stats(
-    image: &Image,
-    config: FrameStatsConfig,
-) -> Result<FrameStats, String> {
+pub fn compute_frame_stats(image: &Image, config: FrameStatsConfig) -> Result<FrameStats, String> {
     let (nan_count, inf_count) = image.count_non_finite();
 
     // Zero-allocation fast path for 8-bit sRGB images (e.g. decoded PNG frames).
@@ -332,7 +329,9 @@ pub fn check_frame_stats(
                     "burnt-out pixel share {:.5} exceeds limit {:.5}",
                     stats.burnt_out_share, max_burnt
                 ),
-                next_step: "Lower highlight intensity or adjust tone curve so highlights do not clip.".to_string(),
+                next_step:
+                    "Lower highlight intensity or adjust tone curve so highlights do not clip."
+                        .to_string(),
                 measured: Some(stats.burnt_out_share),
                 limit: Some(max_burnt),
             });

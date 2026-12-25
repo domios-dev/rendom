@@ -6,7 +6,9 @@ pub(crate) mod motion;
 mod read;
 mod together;
 
-pub use change::{TRIES, let_others_pass, checked, keys_and_values, logged, made_already, refused, told_already};
+pub use change::{
+    TRIES, checked, keys_and_values, let_others_pass, logged, made_already, refused, told_already,
+};
 pub use read::short;
 
 use crate::commands::probe::{SCENE, TIME};
@@ -276,10 +278,7 @@ pub const COMMANDS: &[Command] = &[
         topic: "changing",
         summary: "Find every fault of size, place, look and camera; draws nothing.",
         usage: "rendom scene check [--scene FILE] [--time FILE]",
-        args: &[
-            SCENE,
-            TIME,
-        ],
+        args: &[SCENE, TIME],
         example: Example {
             command: "rendom scene check",
             needs_gpu: false,
@@ -336,11 +335,7 @@ pub const COMMANDS: &[Command] = &[
             needs_gpu: false,
             expect: "data.objects with at, size, real, on, screen; for one name also data.written.",
         },
-        errors: &[
-            UNKNOWN_NAME,
-            NO_SCENE,
-            UNKNOWN_STRIKE,
-        ],
+        errors: &[UNKNOWN_NAME, NO_SCENE, UNKNOWN_STRIKE],
         next: "Change what you see: rendom scene set NAME.KEY VALUE.",
         needs_gpu: false,
         run: Action::Json(|rest| run("show", rest, read::show)),
@@ -415,11 +410,7 @@ pub const COMMANDS: &[Command] = &[
             needs_gpu: false,
             expect: "data.names, and data.emptied_by if nothing is left.",
         },
-        errors: &[
-            UNKNOWN_NAME,
-            NO_SCENE,
-            CLI,
-        ],
+        errors: &[UNKNOWN_NAME, NO_SCENE, CLI],
         next: "Look at one of them: rendom scene show NAME.",
         needs_gpu: false,
         run: Action::Json(|rest| run("find", rest, read::find)),
@@ -458,13 +449,7 @@ pub const COMMANDS: &[Command] = &[
             needs_gpu: false,
             expect: "data.rev = 1 and data.check.",
         },
-        errors: &[
-            NO_NAME,
-            EXISTS,
-            UNKNOWN_KEY,
-            OUTSIDE_CLASS,
-            BAD_JSON,
-        ],
+        errors: &[NO_NAME, EXISTS, UNKNOWN_KEY, OUTSIDE_CLASS, BAD_JSON],
         next: "Set the length of the film, then add things.",
         needs_gpu: false,
         run: Action::Json(|rest| run("new", rest, change::new)),
@@ -1158,14 +1143,7 @@ pub const COMMANDS: &[Command] = &[
             needs_gpu: false,
             expect: "data.held lists all holds and locks.",
         },
-        errors: &[
-            NO_NAME,
-            NO_FILE,
-            HELD,
-            LOCKED,
-            UNKNOWN_NAME,
-            MEMBER,
-        ],
+        errors: &[NO_NAME, NO_FILE, HELD, LOCKED, UNKNOWN_NAME, MEMBER],
         next: "Release it when you are done.",
         needs_gpu: false,
         run: Action::Json(|rest| run("hold", rest, together::hold)),
@@ -1195,11 +1173,7 @@ pub const COMMANDS: &[Command] = &[
             needs_gpu: false,
             expect: "data.held without it.",
         },
-        errors: &[
-            NO_NAME,
-            NO_FILE,
-            HELD,
-        ],
+        errors: &[NO_NAME, NO_FILE, HELD],
         next: "Others can change it now.",
         needs_gpu: false,
         run: Action::Json(|rest| run("release", rest, together::release)),
@@ -1237,13 +1211,7 @@ pub const COMMANDS: &[Command] = &[
             needs_gpu: false,
             expect: "data.held lists all holds and locks.",
         },
-        errors: &[
-            NO_NAME,
-            NO_FILE,
-            HELD,
-            UNKNOWN_NAME,
-            MEMBER,
-        ],
+        errors: &[NO_NAME, NO_FILE, HELD, UNKNOWN_NAME, MEMBER],
         next: "Unlock it: rendom scene unlock NAME.",
         needs_gpu: false,
         run: Action::Json(|rest| run("lock", rest, together::lock)),
@@ -1273,11 +1241,7 @@ pub const COMMANDS: &[Command] = &[
             needs_gpu: false,
             expect: "data.held without it.",
         },
-        errors: &[
-            NO_NAME,
-            NO_FILE,
-            HELD,
-        ],
+        errors: &[NO_NAME, NO_FILE, HELD],
         next: "It can be changed again.",
         needs_gpu: false,
         run: Action::Json(|rest| run("unlock", rest, together::unlock)),
@@ -1303,10 +1267,7 @@ pub const COMMANDS: &[Command] = &[
             needs_gpu: false,
             expect: "data.revisions with rev, by, command and changes in words; data.rev for the next time.",
         },
-        errors: &[
-            NO_FILE,
-            NO_REVISION,
-        ],
+        errors: &[NO_FILE, NO_REVISION],
         next: "Compare two of them: rendom scene diff A B.",
         needs_gpu: false,
         run: Action::Json(|rest| run("log", rest, together::log)),
@@ -1340,10 +1301,7 @@ pub const COMMANDS: &[Command] = &[
             needs_gpu: false,
             expect: "data.changed with from and to, and data.words.",
         },
-        errors: &[
-            NO_FILE,
-            NO_REVISION,
-        ],
+        errors: &[NO_FILE, NO_REVISION],
         next: "Go back to one: rendom scene undo --to N.",
         needs_gpu: false,
         run: Action::Json(|rest| run("diff", rest, together::diff)),
@@ -1489,11 +1447,7 @@ pub const COMMANDS: &[Command] = &[
             needs_gpu: false,
             expect: "data.moving (or data.nodes and data.motion with frames, start_screen, seen_by_camera and warnings).",
         },
-        errors: &[
-            NO_SCENE,
-            UNKNOWN_NAME,
-            UNKNOWN_STRIKE,
-        ],
+        errors: &[NO_SCENE, UNKNOWN_NAME, UNKNOWN_STRIKE],
         next: "Adjust a knob with `rendom scene motion set TARGET.NODE.KEY VALUE`.",
         needs_gpu: false,
         run: Action::Json(|rest| run_path(&["scene", "motion", "show"], rest, motion::show)),
@@ -1616,11 +1570,7 @@ fn command_path(path: &[&str]) -> &'static Command {
 
 type Answer = Result<(Value, Vec<String>), Error>;
 
-fn run(
-    verb: &str,
-    rest: &[String],
-    work: fn(&Words) -> Answer,
-) -> Envelope {
+fn run(verb: &str, rest: &[String], work: fn(&Words) -> Answer) -> Envelope {
     let command = command(verb);
     match Words::read(command, rest) {
         Ok(words) => words.envelope(command.name(), work(&words)),
@@ -1631,11 +1581,7 @@ fn run(
     }
 }
 
-fn run_path(
-    path: &[&str],
-    rest: &[String],
-    work: fn(&Words) -> Answer,
-) -> Envelope {
+fn run_path(path: &[&str], rest: &[String], work: fn(&Words) -> Answer) -> Envelope {
     let command = command_path(path);
     match Words::read(command, rest) {
         Ok(words) => words.envelope(command.name(), work(&words)),

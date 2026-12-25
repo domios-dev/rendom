@@ -20,7 +20,10 @@ pub(crate) fn parse_size_ref(text: &str) -> Result<(&str, f64), String> {
     }
     if let Some(pos) = trimmed.find(['+', '-']) {
         let name = trimmed[..pos].trim();
-        let rest: String = trimmed[pos..].chars().filter(|c| !c.is_whitespace()).collect();
+        let rest: String = trimmed[pos..]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
         let offset = rest
             .parse::<f64>()
             .map_err(|_| format!("invalid offset in \"{text}\""))?;
@@ -102,7 +105,10 @@ fn resolve_size(
         return Err(Error::new(
             Failure::Refused,
             "size.missing",
-            format!("{name}: size must have 3 values [x, y, z], got {}", raw.len()),
+            format!(
+                "{name}: size must have 3 values [x, y, z], got {}",
+                raw.len()
+            ),
             format!("write \"size\": [width, depth, height] in metres for {name}"),
         ));
     }

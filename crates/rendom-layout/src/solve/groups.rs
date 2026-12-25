@@ -45,7 +45,10 @@ pub(crate) fn validate_groups(
             errors.push(Error::new(
                 Failure::Refused,
                 "size.invalid_value",
-                format!("group \"{}\": scale {sc} must be finite and above zero", g.name),
+                format!(
+                    "group \"{}\": scale {sc} must be finite and above zero",
+                    g.name
+                ),
                 format!("set a positive scale on group \"{}\"", g.name),
             ));
         }
@@ -122,7 +125,9 @@ fn stands_inside(
         let Some(on) = obj_map.get(at).and_then(|o| o.on.as_ref()) else {
             continue;
         };
-        let below = group_members.get(on).map_or(std::slice::from_ref(on), Vec::as_slice);
+        let below = group_members
+            .get(on)
+            .map_or(std::slice::from_ref(on), Vec::as_slice);
         for thing in below.iter().filter(|thing| seen.insert(*thing)) {
             if members.contains(thing) {
                 return true;

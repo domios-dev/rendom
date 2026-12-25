@@ -19,7 +19,13 @@ use rendom_sheet::{
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-fn render_synthetic_scene(w: u32, h: u32, frame_idx: u32, strike_flash: bool, shift_x: i32) -> Image {
+fn render_synthetic_scene(
+    w: u32,
+    h: u32,
+    frame_idx: u32,
+    strike_flash: bool,
+    shift_x: i32,
+) -> Image {
     let mut buf = vec![0u8; (w as usize) * (h as usize) * 3];
     let horizon = (h as f32 * 0.62) as u32;
     let tower_x0 = ((w as i32) * 42 / 100 + shift_x).clamp(10, w as i32 - 30) as u32;
@@ -53,7 +59,10 @@ fn render_synthetic_scene(w: u32, h: u32, frame_idx: u32, strike_flash: bool, sh
                 // Warm lit windows on strike or later frames
                 let wx = x - tower_x0;
                 let wy = y - tower_y0;
-                if frame_idx >= 12 && (wx % 12 >= 4 && wx % 12 <= 7) && (wy % 18 >= 5 && wy % 18 <= 11) {
+                if frame_idx >= 12
+                    && (wx % 12 >= 4 && wx % 12 <= 7)
+                    && (wy % 18 >= 5 && wy % 18 <= 11)
+                {
                     rgb = [245, 194, 92];
                 }
             }
@@ -73,7 +82,13 @@ fn render_synthetic_scene(w: u32, h: u32, frame_idx: u32, strike_flash: bool, sh
         }
     }
 
-    Image::from_u8(Extent2D::new(w, h).unwrap(), PixelFormat::Rgb8, ColorSpace::Srgb, buf).unwrap()
+    Image::from_u8(
+        Extent2D::new(w, h).unwrap(),
+        PixelFormat::Rgb8,
+        ColorSpace::Srgb,
+        buf,
+    )
+    .unwrap()
 }
 
 fn main() {
@@ -91,9 +106,10 @@ fn main() {
     write_json_atomic(&tower.data, &out_dir.join("scale_tower_34m.json")).unwrap();
 
     // 2. Scale sheet: 7 m model tower at 1:24 (real 168 m, both persons + stone detail)
-    let model_in = ScaleSheetInput::single_box("west_tower_model", "fantasy_tower", [1.2, 1.2, 7.0])
-        .with_scale(24.0)
-        .with_stone(StoneSpec::new(0.8 / 24.0, 0.4 / 24.0, 0.4 / 24.0));
+    let model_in =
+        ScaleSheetInput::single_box("west_tower_model", "fantasy_tower", [1.2, 1.2, 7.0])
+            .with_scale(24.0)
+            .with_stone(StoneSpec::new(0.8 / 24.0, 0.4 / 24.0, 0.4 / 24.0));
     let model = build_scale_sheet(&model_in, &ScaleSheetOptions::default()).unwrap();
     write_sheet_png(&model.image, &out_dir.join("scale_model_7m_1_24.png")).unwrap();
     write_json_atomic(&model.data, &out_dir.join("scale_model_7m_1_24.json")).unwrap();
@@ -173,14 +189,23 @@ fn main() {
         amplification: 4.0,
         ..CompareOptions::default()
     };
-    let cmp = compare_images(&cmp_a, &cmp_b, Some(&IdLayerMap::new(id_img, names)), &cmp_opts)
-        .unwrap();
+    let cmp = compare_images(
+        &cmp_a,
+        &cmp_b,
+        Some(&IdLayerMap::new(id_img, names)),
+        &cmp_opts,
+    )
+    .unwrap();
     write_sheet_png(&cmp.image, &out_dir.join("compare_changed_square.png")).unwrap();
     write_json_atomic(&cmp.data, &out_dir.join("compare_changed_square.json")).unwrap();
 
     // 6. Variant sheet side by side with differences below
     let variants = vec![
-        VariantEntry::new("scene", render_synthetic_scene(320, 180, 12, false, 0), vec![]),
+        VariantEntry::new(
+            "scene",
+            render_synthetic_scene(320, 180, 12, false, 0),
+            vec![],
+        ),
         VariantEntry::new(
             "tower_left",
             render_synthetic_scene(320, 180, 12, false, -32),

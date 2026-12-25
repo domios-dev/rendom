@@ -10,7 +10,11 @@ use std::time::{Duration, Instant};
 
 /// Opens a file so that nobody else may delete or rename it.
 fn hold(path: &Path) -> File {
-    OpenOptions::new().read(true).share_mode(1).open(path).unwrap()
+    OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(path)
+        .unwrap()
 }
 
 #[test]
@@ -51,7 +55,10 @@ fn a_mistake_is_reported_at_once() {
     let dir = tempfile::tempdir().unwrap();
     let new = dir.path().join("new");
     let start = Instant::now();
-    assert!(replace(&new, &dir.path().join("old")).is_err(), "nothing to move");
+    assert!(
+        replace(&new, &dir.path().join("old")).is_err(),
+        "nothing to move"
+    );
     fs::write(&new, "2").unwrap();
     assert!(replace(&new, dir.path()).is_err(), "the target is a folder");
     assert!(start.elapsed() < Duration::from_millis(500));

@@ -8,8 +8,7 @@ use crate::error::{ExitCode, StoreError, VariantConflict};
 use crate::lock::{DEFAULT_LOCK_TIMEOUT, lock_exclusive, lock_shared_if_exists};
 use crate::log::{LogEntry, Renamed, append, tail};
 use crate::path::{
-    FieldChange, add_item, diff_scenes, get_path, remove_item, set_path,
-    validate_scene_names,
+    FieldChange, add_item, diff_scenes, get_path, remove_item, set_path, validate_scene_names,
 };
 use crate::scene_lock::{
     LockFile, SceneLock, check_locks, path_overlaps, put_lock, rename_locks, take_lock,
@@ -287,7 +286,12 @@ impl SceneOp {
 
 impl Present {
     /// If a name is taken because somebody has added it since the base, the error says who.
-    fn explain_duplicate(&self, error: StoreError, name: &str, yours: Option<&Value>) -> StoreError {
+    fn explain_duplicate(
+        &self,
+        error: StoreError,
+        name: &str,
+        yours: Option<&Value>,
+    ) -> StoreError {
         if error.code != "scene.duplicate_name" {
             return error;
         }
@@ -353,10 +357,7 @@ impl SceneStore {
     /// Bind a handle to `path` without touching disk.
     pub fn open(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("scene");
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("scene");
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
         let history_dir = parent.join(format!(".{stem}.history"));
         Self {
@@ -914,9 +915,8 @@ impl SceneStore {
         options: &MutateOptions,
         hook: &dyn SceneHook,
     ) -> Result<MutationResult, StoreError> {
-        let text = fs::read_to_string(file).map_err(|e| {
-            StoreError::io(&format!("read apply file {}", file.display()), e)
-        })?;
+        let text = fs::read_to_string(file)
+            .map_err(|e| StoreError::io(&format!("read apply file {}", file.display()), e))?;
         self.apply_text(&text, options, hook)
     }
 
@@ -1013,11 +1013,12 @@ impl SceneStore {
                                 set_path(&mut after, path, value.clone()).map_err(tag)?;
                             }
                             SceneOp::Add { collection, item } => {
-                                let _ = add_item(&mut after, collection, item.clone())
-                                    .map_err(|e| {
+                                let _ = add_item(&mut after, collection, item.clone()).map_err(
+                                    |e| {
                                         let name = item["name"].as_str().unwrap_or_default();
                                         tag(present.explain_duplicate(e, name, Some(item)))
-                                    })?;
+                                    },
+                                )?;
                             }
                             SceneOp::Rm { name } => {
                                 remove_item(&mut after, name).map_err(tag)?;
@@ -1038,7 +1039,8 @@ impl SceneStore {
                                 swap_in_scene(&mut after, a, b).map_err(tag)?;
                             }
                             SceneOp::Scale { name, factor, axis } => {
-                                crate::scale::scale_in_scene(&mut after, name, *factor, *axis).map_err(tag)?;
+                                crate::scale::scale_in_scene(&mut after, name, *factor, *axis)
+                                    .map_err(tag)?;
                             }
                             SceneOp::Rename {
                                 old_name,
@@ -1052,9 +1054,7 @@ impl SceneStore {
                                     if !shader_files.is_empty() {
                                         let files_json: Vec<Value> = shader_files
                                             .iter()
-                                            .map(|r| {
-                                                serde_json::to_value(r).unwrap_or(Value::Null)
-                                            })
+                                            .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
                                             .collect();
                                         let ident = shader_files[0].identifier.clone();
                                         return Err(tag(StoreError::shader_uses_name(
@@ -1070,7 +1070,9 @@ impl SceneStore {
                                 )?;
                                 rename_pair = Some((old_name.as_str(), new_name.as_str()));
                             }
-                            SceneOp::Lock { .. } | SceneOp::Unlock { .. } | SceneOp::Hold { .. } => {
+                            SceneOp::Lock { .. }
+                            | SceneOp::Unlock { .. }
+                            | SceneOp::Hold { .. } => {
                                 unreachable!()
                             }
                         }
@@ -1353,9 +1355,14 @@ impl SceneStore {
 
     /// Beside the scene file and named by its content, so that nothing is ever written over.
     fn broken_path(&self, bytes: &[u8]) -> PathBuf {
-        let stem = self.path.file_stem().and_then(|s| s.to_str()).unwrap_or("scene");
+        let stem = self
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("scene");
         let digest = sha256_hex(bytes);
-        self.path.with_file_name(format!("{stem}.broken-{}.txt", &digest[..8]))
+        self.path
+            .with_file_name(format!("{stem}.broken-{}.txt", &digest[..8]))
     }
 
     /// The error for a scene file that is no JSON. Undo is a way out only if there is a history.
@@ -1372,11 +1379,7 @@ impl SceneStore {
     // -----------------------------------------------------------------------
 
     /// Create a variant storing ONLY its differences from the current scene.
-    pub fn variant_new(
-        &self,
-        name: &str,
-        pairs: &[(&str, Value)],
-    ) -> Result<Variant, StoreError> {
+    pub fn variant_new(&self, name: &str, pairs: &[(&str, Value)]) -> Result<Variant, StoreError> {
         validate_variant_name(name)?;
         self.with_write_lock(|| {
             let Present {
@@ -1392,8 +1395,9 @@ impl SceneStore {
                 set_path(&mut candidate, path, to.clone())?;
                 if from != *to {
                     // Keep latest value if same path appears twice in `pairs`.
-                    if let Some(existing) =
-                        differs.iter_mut().find(|d: &&mut VariantDiff| d.what == *path)
+                    if let Some(existing) = differs
+                        .iter_mut()
+                        .find(|d: &&mut VariantDiff| d.what == *path)
                     {
                         existing.to = to.clone();
                     } else {
@@ -1555,8 +1559,7 @@ impl SceneStore {
     /// unless this is a dry run; then it is only counted.
     fn present(&self, dry_run: bool) -> Result<Present, StoreError> {
         let bytes = self.read_scene_bytes()?;
-        let scene = read_json(&bytes)
-            .map_err(|e| self.not_json(e))?;
+        let scene = read_json(&bytes).map_err(|e| self.not_json(e))?;
         let digest = sha256_hex(&bytes);
         let last = self.last_entry()?;
         let mut present = Present {
@@ -1582,7 +1585,10 @@ impl SceneStore {
         if self.by.is_empty() || self.by == OUTSIDE || self.by.chars().any(char::is_control) {
             return Err(StoreError::invalid_value(
                 "by",
-                &format!("'{}' cannot be the name of a writer", self.by.escape_debug()),
+                &format!(
+                    "'{}' cannot be the name of a writer",
+                    self.by.escape_debug()
+                ),
                 "give a short name, for example: --by anna",
             ));
         }
@@ -1690,8 +1696,7 @@ impl SceneStore {
 
     fn load_unlocked(&self) -> Result<(u64, Value), StoreError> {
         let bytes = self.read_scene_bytes()?;
-        let scene = read_json(&bytes)
-            .map_err(|e| self.not_json(e))?;
+        let scene = read_json(&bytes).map_err(|e| self.not_json(e))?;
         match self.last_entry()? {
             None => Ok((0, scene)),
             Some(last) if last.sha256 == sha256_hex(&bytes) => Ok((last.rev, scene)),
@@ -1742,8 +1747,7 @@ impl SceneStore {
             return Err(self.no_revision(rev)?);
         }
         let bytes = fs::read(&snap).map_err(|e| StoreError::io("read revision snapshot", e))?;
-        read_json(&bytes)
-            .map_err(|e| StoreError::invalid_json(&format!("revision {rev}"), e))
+        read_json(&bytes).map_err(|e| StoreError::invalid_json(&format!("revision {rev}"), e))
     }
 
     /// The error `scene.no_revision`, with the last ten there are.
@@ -2002,8 +2006,8 @@ impl SceneStore {
             return Ok(Vec::new());
         }
         let bytes = fs::read(&path).map_err(|e| StoreError::io("read locks", e))?;
-        let mut lf: LockFile =
-            serde_json::from_slice(&bytes).map_err(|e| StoreError::invalid_json("locks.json", e))?;
+        let mut lf: LockFile = serde_json::from_slice(&bytes)
+            .map_err(|e| StoreError::invalid_json("locks.json", e))?;
         lf.locks.sort_by(|a, b| a.target.cmp(&b.target));
         Ok(lf.locks)
     }
@@ -2025,7 +2029,10 @@ fn diff_locks(before: &[SceneLock], after: &[SceneLock]) -> Vec<FieldChange> {
             Some(name) => serde_json::json!([l.why, name]),
             None => Value::String(l.why.clone()),
         };
-        locks.iter().map(|l| (format!("lock.{}", l.target), value(l))).collect()
+        locks
+            .iter()
+            .map(|l| (format!("lock.{}", l.target), value(l)))
+            .collect()
     };
     diff_scenes(&shown(before), &shown(after))
 }

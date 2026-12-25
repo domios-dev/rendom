@@ -133,9 +133,8 @@ pub fn scan_shader_references(
 
     let mut refs = Vec::new();
     for file_path in files {
-        let content = fs::read_to_string(&file_path).map_err(|e| {
-            StoreError::io(&format!("read shader file {}", file_path.display()), e)
-        })?;
+        let content = fs::read_to_string(&file_path)
+            .map_err(|e| StoreError::io(&format!("read shader file {}", file_path.display()), e))?;
         let mut lines = Vec::new();
         for (idx, line) in content.lines().enumerate() {
             if contains_whole_identifier(line, &identifier) {
@@ -268,8 +267,12 @@ fn copy_object_in_scene(
 
     // Check existing entry for idempotency or conflict.
     if let Some(existing_loc) = locate_root(scene, new_name) {
-        if let TargetLocation::ArrayItem { coll: "objects", .. }
-        | TargetLocation::MapItem { coll: "objects", .. } = &existing_loc
+        if let TargetLocation::ArrayItem {
+            coll: "objects", ..
+        }
+        | TargetLocation::MapItem {
+            coll: "objects", ..
+        } = &existing_loc
             && get_entity(scene, &existing_loc) == Some(&cloned)
         {
             return Ok(());
@@ -400,8 +403,13 @@ fn copy_group_in_scene(
             Some(loc) => {
                 if matches!(
                     loc,
-                    TargetLocation::ArrayItem { coll: "objects", .. }
-                        | TargetLocation::MapItem { coll: "objects", .. }
+                    TargetLocation::ArrayItem {
+                        coll: "objects",
+                        ..
+                    } | TargetLocation::MapItem {
+                        coll: "objects",
+                        ..
+                    }
                 ) && get_entity(scene, &loc) == Some(val)
                 {
                     // Identical copy already exists.
@@ -412,10 +420,10 @@ fn copy_group_in_scene(
             None => all_present_and_equal = false,
         }
     }
-    for (name, val) in ordered_subgroups
-        .iter()
-        .chain(std::iter::once(&(new_name.to_string(), new_group_val.clone())))
-    {
+    for (name, val) in ordered_subgroups.iter().chain(std::iter::once(&(
+        new_name.to_string(),
+        new_group_val.clone(),
+    ))) {
         match locate_root(scene, name) {
             Some(loc) => {
                 if matches!(
@@ -488,15 +496,9 @@ fn apply_group_copy_overrides(
         return Ok(());
     }
 
-    let sets_x = obj_overrides
-        .iter()
-        .any(|(k, _)| override_touches_x(k));
-    let sets_y = obj_overrides
-        .iter()
-        .any(|(k, _)| override_touches_y(k));
-    let sets_z = obj_overrides
-        .iter()
-        .any(|(k, _)| override_touches_z(k));
+    let sets_x = obj_overrides.iter().any(|(k, _)| override_touches_x(k));
+    let sets_y = obj_overrides.iter().any(|(k, _)| override_touches_y(k));
+    let sets_z = obj_overrides.iter().any(|(k, _)| override_touches_z(k));
 
     if sets_x && !group_overrides.iter().any(|(k, _)| k == "centre_x") {
         group_map.remove("centre_x");
@@ -537,7 +539,9 @@ fn apply_group_copy_overrides(
         // Choose anchor(s): members without an internal relation on the overridden horizontal axis.
         let mut anchor_idx: Option<usize> = None;
         for (idx, (_, obj_val)) in objects.iter().enumerate() {
-            let Some(map) = obj_val.as_object() else { continue };
+            let Some(map) = obj_val.as_object() else {
+                continue;
+            };
             let internal_x = has_internal_x_relation(map, copied_names);
             let internal_y = has_internal_y_relation(map, copied_names);
             let free = (!sets_x || !internal_x) && (!sets_y || !internal_y);
@@ -694,7 +698,9 @@ fn apply_object_overrides(
             }
             "front_of" | "behind" => {
                 clear_y_placement(map);
-                if !has_gap_override && !map.contains_key("left_of") && !map.contains_key("right_of")
+                if !has_gap_override
+                    && !map.contains_key("left_of")
+                    && !map.contains_key("right_of")
                 {
                     map.remove("gap");
                 }
@@ -926,11 +932,7 @@ fn check_no_new_dangling(before: &Value, after: &Value) -> Result<(), StoreError
 ///
 /// Refuses with `place.held` (naming the holding key and way out) whenever a non-zero axis
 /// is held by `align`, `screen`, `inside`, `centre_x`/`centre_y`, or a neighbour's middle.
-pub(crate) fn move_in_scene(
-    scene: &mut Value,
-    name: &str,
-    by: [f64; 3],
-) -> Result<(), StoreError> {
+pub(crate) fn move_in_scene(scene: &mut Value, name: &str, by: [f64; 3]) -> Result<(), StoreError> {
     if !by.iter().all(|v| v.is_finite()) {
         return Err(StoreError::invalid_value(
             "by",
@@ -950,8 +952,12 @@ pub(crate) fn move_in_scene(
     }
 
     match loc {
-        TargetLocation::ArrayItem { coll: "objects", .. }
-        | TargetLocation::MapItem { coll: "objects", .. } => {
+        TargetLocation::ArrayItem {
+            coll: "objects", ..
+        }
+        | TargetLocation::MapItem {
+            coll: "objects", ..
+        } => {
             let group_hold = find_group_centre_hold(scene, name);
             let known = known_names(scene);
             let obj = get_entity_mut(scene, &loc)
@@ -998,7 +1004,11 @@ fn find_group_centre_hold(scene: &Value, obj_name: &str) -> GroupCentreHold {
     hold
 }
 
-fn move_group_in_scene(scene: &mut Value, group_name: &str, by: [f64; 3]) -> Result<(), StoreError> {
+fn move_group_in_scene(
+    scene: &mut Value,
+    group_name: &str,
+    by: [f64; 3],
+) -> Result<(), StoreError> {
     let [dx, dy, dz] = by;
     if let Some(loc) = locate_root(scene, group_name)
         && let Some(grp) = get_entity(scene, &loc).and_then(Value::as_object)
@@ -1290,9 +1300,7 @@ fn explain_x_hold(
             if align.contains_key(edge) {
                 return (
                     format!("{name}.align.{edge}"),
-                    format!(
-                        "remove {name}.align.{edge} and place with left_of/right_of or at"
-                    ),
+                    format!("remove {name}.align.{edge} and place with left_of/right_of or at"),
                 );
             }
         }
@@ -1300,9 +1308,7 @@ fn explain_x_hold(
     if let Some(gkey) = &group_hold.centre_x {
         return (
             gkey.clone(),
-            format!(
-                "remove {gkey} or give '{name}' an explicit left_of/right_of relation or at"
-            ),
+            format!("remove {gkey} or give '{name}' an explicit left_of/right_of relation or at"),
         );
     }
     for rel in ["front_of", "behind", "on"] {
@@ -1353,9 +1359,7 @@ fn explain_y_hold(
             if align.contains_key(edge) {
                 return (
                     format!("{name}.align.{edge}"),
-                    format!(
-                        "remove {name}.align.{edge} and place with front_of/behind or at"
-                    ),
+                    format!("remove {name}.align.{edge} and place with front_of/behind or at"),
                 );
             }
         }
@@ -1363,9 +1367,7 @@ fn explain_y_hold(
     if let Some(gkey) = &group_hold.centre_y {
         return (
             gkey.clone(),
-            format!(
-                "remove {gkey} or give '{name}' an explicit front_of/behind relation or at"
-            ),
+            format!("remove {gkey} or give '{name}' an explicit front_of/behind relation or at"),
         );
     }
     for rel in ["left_of", "right_of", "on"] {
@@ -1410,10 +1412,7 @@ fn explain_z_hold(name: &str, obj: &Map<String, Value>) -> (String, String) {
 pub(crate) fn clean_number(val: f64) -> Value {
     let v = if val.abs() < 1e-12 { 0.0 } else { val };
     let rounded = v.round();
-    if (v - rounded).abs() < 1e-9
-        && rounded >= (i64::MIN as f64)
-        && rounded <= (i64::MAX as f64)
-    {
+    if (v - rounded).abs() < 1e-9 && rounded >= (i64::MIN as f64) && rounded <= (i64::MAX as f64) {
         return Value::from(rounded as i64);
     }
     // Strip trailing IEEE-754 representation dust at 1e-9 while keeping exact decimals like 1.5.
@@ -1447,8 +1446,13 @@ pub(crate) fn swap_in_scene(scene: &mut Value, a: &str, b: &str) -> Result<(), S
 
     if !matches!(
         loc_a,
-        TargetLocation::ArrayItem { coll: "objects", .. }
-            | TargetLocation::MapItem { coll: "objects", .. }
+        TargetLocation::ArrayItem {
+            coll: "objects",
+            ..
+        } | TargetLocation::MapItem {
+            coll: "objects",
+            ..
+        }
     ) {
         return Err(StoreError::invalid_value(
             a,
@@ -1458,8 +1462,13 @@ pub(crate) fn swap_in_scene(scene: &mut Value, a: &str, b: &str) -> Result<(), S
     }
     if !matches!(
         loc_b,
-        TargetLocation::ArrayItem { coll: "objects", .. }
-            | TargetLocation::MapItem { coll: "objects", .. }
+        TargetLocation::ArrayItem {
+            coll: "objects",
+            ..
+        } | TargetLocation::MapItem {
+            coll: "objects",
+            ..
+        }
     ) {
         return Err(StoreError::invalid_value(
             b,
@@ -1473,16 +1482,32 @@ pub(crate) fn swap_in_scene(scene: &mut Value, a: &str, b: &str) -> Result<(), S
     }
 
     // 1. Extract all place keys from `a` and `b`.
-    let place_a = take_place_keys(get_entity_mut(scene, &loc_a).unwrap().as_object_mut().unwrap());
-    let place_b = take_place_keys(get_entity_mut(scene, &loc_b).unwrap().as_object_mut().unwrap());
+    let place_a = take_place_keys(
+        get_entity_mut(scene, &loc_a)
+            .unwrap()
+            .as_object_mut()
+            .unwrap(),
+    );
+    let place_b = take_place_keys(
+        get_entity_mut(scene, &loc_b)
+            .unwrap()
+            .as_object_mut()
+            .unwrap(),
+    );
 
     // 2. Insert `b`'s place keys into `a` and `a`'s place keys into `b`.
     put_place_keys(
-        get_entity_mut(scene, &loc_a).unwrap().as_object_mut().unwrap(),
+        get_entity_mut(scene, &loc_a)
+            .unwrap()
+            .as_object_mut()
+            .unwrap(),
         place_b,
     );
     put_place_keys(
-        get_entity_mut(scene, &loc_b).unwrap().as_object_mut().unwrap(),
+        get_entity_mut(scene, &loc_b)
+            .unwrap()
+            .as_object_mut()
+            .unwrap(),
         place_a,
     );
 
@@ -1649,17 +1674,28 @@ fn preserve_object_seed(obj: &mut Map<String, Value>, old_name: &str) -> KeptSee
     let lost = |why: &str| KeptSeed::Lost(format!("the pattern of '{old_name}' may change: {why}"));
     for key in ["part", "repeat"] {
         if obj.contains_key(key) {
-            return lost("its members take their seeds from its name, and there is no place to write them");
+            return lost(
+                "its members take their seeds from its name, and there is no place to write them",
+            );
         }
     }
     let old_id = object_id_for_name(old_name);
-    let kind = obj.get("build").and_then(|b| b.get("kind")).and_then(Value::as_str);
+    let kind = obj
+        .get("build")
+        .and_then(|b| b.get("kind"))
+        .and_then(Value::as_str);
     let (table, solid) = match kind {
         None | Some("solid") => ("extra", true),
         Some("pieces" | "points") => ("table", false),
-        Some(_) => return lost("a plane or a field takes its seed from its name, and there is no place to write it"),
+        Some(_) => {
+            return lost(
+                "a plane or a field takes its seed from its name, and there is no place to write it",
+            );
+        }
     };
-    let build = obj.entry("build").or_insert_with(|| json!({"kind": "solid"}));
+    let build = obj
+        .entry("build")
+        .or_insert_with(|| json!({"kind": "solid"}));
     let Some(build) = build.as_object_mut() else {
         return KeptSeed::Nothing;
     };
@@ -1671,15 +1707,28 @@ fn preserve_object_seed(obj: &mut Map<String, Value>, old_name: &str) -> KeptSee
         return KeptSeed::Nothing;
     }
     if columns.contains_key("file") {
-        return lost("if its table file has no column \"seed\", its stones take their seeds from its name");
+        return lost(
+            "if its table file has no column \"seed\", its stones take their seeds from its name",
+        );
     }
-    let ids: Vec<u32> = match columns.get("id").and_then(|c| c.get("u32")).and_then(Value::as_array) {
+    let ids: Vec<u32> = match columns
+        .get("id")
+        .and_then(|c| c.get("u32"))
+        .and_then(Value::as_array)
+    {
         // A solid is one piece with the id 1.
         _ if solid => vec![1],
-        Some(ids) => ids.iter().filter_map(Value::as_u64).map(|id| id as u32).collect(),
+        Some(ids) => ids
+            .iter()
+            .filter_map(Value::as_u64)
+            .map(|id| id as u32)
+            .collect(),
         None => return KeptSeed::Nothing,
     };
-    let seeds: Vec<u32> = ids.iter().map(|id| default_element_seed(old_id, *id)).collect();
+    let seeds: Vec<u32> = ids
+        .iter()
+        .map(|id| default_element_seed(old_id, *id))
+        .collect();
     columns.insert("seed".into(), json!({ "u32": seeds }));
     KeptSeed::Written(old_id)
 }
@@ -1753,11 +1802,7 @@ fn rewrite_variant_path(path: &str, old_name: &str, new_name: &str) -> String {
     segs.join(".")
 }
 
-fn rewrite_variant_field_value(
-    what: &str,
-    val: &Value,
-    map: &BTreeMap<String, String>,
-) -> Value {
+fn rewrite_variant_field_value(what: &str, val: &Value, map: &BTreeMap<String, String>) -> Value {
     let segs: Vec<&str> = what.split('.').collect();
     let field = segs.get(1).copied().unwrap_or("");
     match field {
@@ -1848,7 +1893,12 @@ fn rewrite_object_refs_with_map(obj: &mut Map<String, Value>, map: &BTreeMap<Str
             *s = rewrite_ref_str(s, map);
         }
     }
-    for name in obj.get_mut("into").and_then(Value::as_array_mut).into_iter().flatten() {
+    for name in obj
+        .get_mut("into")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
         *name = rewrite_ref_value_with_map(name, map);
     }
     if let Some(align) = obj.get_mut("align").and_then(Value::as_object_mut) {

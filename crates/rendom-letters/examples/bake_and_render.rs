@@ -166,14 +166,29 @@ fn main() {
     // 1. Glowing sign still (1080x1920)
     let glow_settings = LetteringSettings::from_preset(Preset::GlowSign);
     let glow_still = render_glow_sign_scene(&layer, &glow_settings, 1080, 1920).unwrap();
-    let glow_contrast = check_contrast(&glow_still.color, &glow_still.mask, ContrastConfig::default()).unwrap();
-    write_png(&out_dir.join("still_glow_1080x1920.png"), &glow_still.color, png_opts).unwrap();
+    let glow_contrast = check_contrast(
+        &glow_still.color,
+        &glow_still.mask,
+        ContrastConfig::default(),
+    )
+    .unwrap();
+    write_png(
+        &out_dir.join("still_glow_1080x1920.png"),
+        &glow_still.color,
+        png_opts,
+    )
+    .unwrap();
     println!("Wrote still_glow_1080x1920.png ({})", glow_contrast.message);
 
     // 2. Solid 3D bevelled letters with real raymarched shadow (1080x1920)
     let solid_settings = LetteringSettings::from_preset(Preset::SolidCarved);
     let solid_still = render_solid_shadow_scene(&layer, &solid_settings, 1080, 1920).unwrap();
-    let solid_contrast = check_contrast(&solid_still.color, &solid_still.mask, ContrastConfig::default()).unwrap();
+    let solid_contrast = check_contrast(
+        &solid_still.color,
+        &solid_still.mask,
+        ContrastConfig::default(),
+    )
+    .unwrap();
     write_png(
         &out_dir.join("still_solid_shadow_1080x1920.png"),
         &solid_still.color,
@@ -240,17 +255,14 @@ fn main() {
     let mut pt_tiles = Vec::new();
     let rest_places = interior_pts.columns.vec3s("rest_place").unwrap();
     let end_places = scatter_and_return(&interior_pts.columns, 1.0, 2.2).unwrap();
-    assert_eq!(rest_places, end_places.as_slice(), "points must return bit-for-bit");
+    assert_eq!(
+        rest_places,
+        end_places.as_slice(),
+        "points must return bit-for-bit"
+    );
     for (idx, t) in [0.0f32, 0.25, 0.50, 0.75, 1.00].into_iter().enumerate() {
-        let img = render_points_frame(
-            &interior_pts.columns,
-            layer.ink_bounds,
-            t,
-            2.2,
-            480,
-            270,
-        )
-        .unwrap();
+        let img =
+            render_points_frame(&interior_pts.columns, layer.ink_bounds, t, 2.2, 480, 270).unwrap();
         let tag = match idx {
             0 => "t=0.00 (rest)",
             2 => "t=0.50 (fallen apart)",
@@ -271,7 +283,12 @@ fn main() {
         360,
         202,
     );
-    write_png(&out_dir.join("points_return_sheet.png"), &points_sheet, png_opts).unwrap();
+    write_png(
+        &out_dir.join("points_return_sheet.png"),
+        &points_sheet,
+        png_opts,
+    )
+    .unwrap();
     println!("Wrote points_return_sheet.png");
 
     // 5. 7-Knob LOW / DEFAULT / HIGH calibration sheet for Lovelace
@@ -281,7 +298,12 @@ fn main() {
 
     // 6. 8-Mix Brightness & Ground Contrast calibration sheet for Lovelace
     let contrast_sheet = build_contrast_sheet(&layer);
-    write_png(&out_dir.join("contrast_sheet.png"), &contrast_sheet, png_opts).unwrap();
+    write_png(
+        &out_dir.join("contrast_sheet.png"),
+        &contrast_sheet,
+        png_opts,
+    )
+    .unwrap();
     println!("Wrote contrast_sheet.png");
 }
 
@@ -331,17 +353,25 @@ fn build_knob_sheet() -> Image {
     // Pre-bake base distance layers for knobs that do not change layout (weight, thickness, bevel, glow, halo).
     let mut base_set = LetteringSettings::default();
     base_set.fine.resolution = 150.0;
-    let base_written_layout =
-        set_text(&written, &TextSpec::new("It isn't there\nat all.", 1.0).with_settings(base_set))
-            .unwrap();
+    let base_written_layout = set_text(
+        &written,
+        &TextSpec::new("It isn't there\nat all.", 1.0).with_settings(base_set),
+    )
+    .unwrap();
     let base_written_layer = build_distance_layer(&base_written_layout).unwrap();
 
-    let base_plain_layout =
-        set_text(&plain, &TextSpec::new("WINTER\nCASTLE", 1.0).with_settings(base_set)).unwrap();
+    let base_plain_layout = set_text(
+        &plain,
+        &TextSpec::new("WINTER\nCASTLE", 1.0).with_settings(base_set),
+    )
+    .unwrap();
     let base_plain_layer = build_distance_layer(&base_plain_layout).unwrap();
 
-    let solid_knob_layout =
-        set_text(&plain, &TextSpec::new("CASTLE", 1.0).with_settings(base_set)).unwrap();
+    let solid_knob_layout = set_text(
+        &plain,
+        &TextSpec::new("CASTLE", 1.0).with_settings(base_set),
+    )
+    .unwrap();
     let solid_knob_layer = build_distance_layer(&solid_knob_layout).unwrap();
 
     let col_names = ["LOW", "DEFAULT", "HIGH"];
@@ -385,16 +415,19 @@ fn build_knob_sheet() -> Image {
             s.set(spec.name, val).unwrap();
 
             let tile_img = match spec.name {
-                "weight" => {
-                    render_flat_sign_tile(&base_plain_layer, &s, tile_w, tile_h)
-                }
+                "weight" => render_flat_sign_tile(&base_plain_layer, &s, tile_w, tile_h),
                 "spacing" => {
-                    let lay = set_text(&plain, &TextSpec::new("WINTER SKY", 1.0).with_settings(s)).unwrap();
+                    let lay = set_text(&plain, &TextSpec::new("WINTER SKY", 1.0).with_settings(s))
+                        .unwrap();
                     let lyr = build_distance_layer(&lay).unwrap();
                     render_flat_sign_tile_fixed_scale(&lyr, &s, 8.6, tile_w, tile_h)
                 }
                 "line_gap" => {
-                    let lay = set_text(&written, &TextSpec::new("It isn't there\nat all.", 1.0).with_settings(s)).unwrap();
+                    let lay = set_text(
+                        &written,
+                        &TextSpec::new("It isn't there\nat all.", 1.0).with_settings(s),
+                    )
+                    .unwrap();
                     let lyr = build_distance_layer(&lay).unwrap();
                     render_flat_sign_tile_fixed_scale(&lyr, &s, 7.6, tile_w, tile_h)
                 }
@@ -420,16 +453,30 @@ fn build_knob_sheet() -> Image {
             };
 
             blit_rgb8(&mut canvas, &tile_img, x0, y0);
-            canvas.stroke_rect_inside(x0 as i32, y0 as i32, tile_w as i32, tile_h as i32, 1, [58, 68, 86]);
+            canvas.stroke_rect_inside(
+                x0 as i32,
+                y0 as i32,
+                tile_w as i32,
+                tile_h as i32,
+                1,
+                [58, 68, 86],
+            );
 
-            let lbl = format!("{} = {:.2} {} [{}]", spec.name, val, spec.unit, col_names[c]);
+            let lbl = format!(
+                "{} = {:.2} {} [{}]",
+                spec.name, val, spec.unit, col_names[c]
+            );
             sheet_font::draw_text(
                 &mut canvas,
                 (x0 + 6) as i32,
                 (y0 + tile_h + 5) as i32,
                 &lbl,
                 14.0,
-                if c == 1 { [248, 226, 178] } else { [200, 210, 224] },
+                if c == 1 {
+                    [248, 226, 178]
+                } else {
+                    [200, 210, 224]
+                },
                 c == 1,
             );
         }
@@ -488,14 +535,62 @@ fn render_flat_sign_tile_fixed_scale(
 fn build_contrast_sheet(layer: &DistanceLayer) -> Image {
     let cfg = ContrastConfig::default();
     let cases = [
-        ("1. Bright cream / dark night", [0.96, 0.91, 0.80], [0.06, 0.11, 0.22], [0.08, 0.14, 0.28], false),
-        ("2. Dark ink / bright snow", [0.08, 0.09, 0.13], [0.85, 0.89, 0.95], [0.80, 0.85, 0.92], false),
-        ("3. Warm cream / mid dusk", [0.95, 0.90, 0.78], [0.18, 0.28, 0.44], [0.22, 0.32, 0.48], false),
-        ("4. Light silver / slate", [0.78, 0.84, 0.92], [0.24, 0.29, 0.37], [0.26, 0.31, 0.39], false),
-        ("5. Pale grey / mid sky", [0.68, 0.73, 0.80], [0.42, 0.48, 0.56], [0.45, 0.51, 0.59], false),
-        ("6. Dim slate / dark navy", [0.26, 0.31, 0.40], [0.10, 0.14, 0.22], [0.12, 0.16, 0.25], false),
-        ("7. White / sunlit snow", [0.97, 0.96, 0.94], [0.84, 0.87, 0.91], [0.88, 0.90, 0.93], false),
-        ("8. Cream crossing cloud", [0.94, 0.90, 0.82], [0.08, 0.14, 0.26], [0.12, 0.19, 0.34], true),
+        (
+            "1. Bright cream / dark night",
+            [0.96, 0.91, 0.80],
+            [0.06, 0.11, 0.22],
+            [0.08, 0.14, 0.28],
+            false,
+        ),
+        (
+            "2. Dark ink / bright snow",
+            [0.08, 0.09, 0.13],
+            [0.85, 0.89, 0.95],
+            [0.80, 0.85, 0.92],
+            false,
+        ),
+        (
+            "3. Warm cream / mid dusk",
+            [0.95, 0.90, 0.78],
+            [0.18, 0.28, 0.44],
+            [0.22, 0.32, 0.48],
+            false,
+        ),
+        (
+            "4. Light silver / slate",
+            [0.78, 0.84, 0.92],
+            [0.24, 0.29, 0.37],
+            [0.26, 0.31, 0.39],
+            false,
+        ),
+        (
+            "5. Pale grey / mid sky",
+            [0.68, 0.73, 0.80],
+            [0.42, 0.48, 0.56],
+            [0.45, 0.51, 0.59],
+            false,
+        ),
+        (
+            "6. Dim slate / dark navy",
+            [0.26, 0.31, 0.40],
+            [0.10, 0.14, 0.22],
+            [0.12, 0.16, 0.25],
+            false,
+        ),
+        (
+            "7. White / sunlit snow",
+            [0.97, 0.96, 0.94],
+            [0.84, 0.87, 0.91],
+            [0.88, 0.90, 0.93],
+            false,
+        ),
+        (
+            "8. Cream crossing cloud",
+            [0.94, 0.90, 0.82],
+            [0.08, 0.14, 0.26],
+            [0.12, 0.19, 0.34],
+            true,
+        ),
     ];
 
     let tile_w = 420u32;
@@ -526,12 +621,24 @@ fn build_contrast_sheet(layer: &DistanceLayer) -> Image {
         let x0 = pad + col * (tile_w + pad);
         let y0 = header_h + pad + row * (tile_h + caption_h + pad);
 
-        let panel = render_contrast_panel(layer, *letter, *gl, *gr, *cloud, tile_w, tile_h).unwrap();
+        let panel =
+            render_contrast_panel(layer, *letter, *gl, *gr, *cloud, tile_w, tile_h).unwrap();
         let rep = check_contrast(&panel.color, &panel.mask, cfg).unwrap();
 
         blit_rgb8(&mut canvas, &panel.color, x0, y0);
-        let border = if rep.too_weak { [220, 72, 64] } else { [76, 196, 118] };
-        canvas.stroke_rect_inside(x0 as i32, y0 as i32, tile_w as i32, tile_h as i32, 3, border);
+        let border = if rep.too_weak {
+            [220, 72, 64]
+        } else {
+            [76, 196, 118]
+        };
+        canvas.stroke_rect_inside(
+            x0 as i32,
+            y0 as i32,
+            tile_w as i32,
+            tile_h as i32,
+            3,
+            border,
+        );
 
         let verdict = if rep.too_weak { "WEAK" } else { "PASS" };
         sheet_font::draw_text(
@@ -588,7 +695,14 @@ fn compose_grid_sheet(
         let y0 = header_h + pad + row * (tile_h + label_h + pad);
         let resized = resize_nearest_bilinear(img, tile_w, tile_h);
         blit_rgb8(&mut canvas, &resized, x0, y0);
-        canvas.stroke_rect_inside(x0 as i32, y0 as i32, tile_w as i32, tile_h as i32, 1, [60, 72, 90]);
+        canvas.stroke_rect_inside(
+            x0 as i32,
+            y0 as i32,
+            tile_w as i32,
+            tile_h as i32,
+            1,
+            [60, 72, 90],
+        );
         sheet_font::draw_text(
             &mut canvas,
             (x0 + 4) as i32,

@@ -94,7 +94,7 @@ fn kill_by_exact_pid_halfway_resumes_exact_missing_frames_with_identical_pixels(
     let scene = scene_str(Path::new(FIXTURE));
     let ref_s = dir_str(&ref_out);
     let kill_s = dir_str(&kill_out);
-    let frame_count: u32 = 16;
+    let frame_count: u32 = 32;
     let range = format!("0f..{frame_count}f");
 
     // 1. Undisturbed baseline run.
@@ -102,7 +102,10 @@ fn kill_by_exact_pid_halfway_resumes_exact_missing_frames_with_identical_pixels(
         "render", "draft", "--scene", &scene, "--range", &range, "--out", &ref_s, "--json",
     ]);
     assert_eq!(baseline.code, 0, "{}", baseline.envelope);
-    assert_eq!(baseline.envelope["data"]["drawn_by_this_worker"], frame_count);
+    assert_eq!(
+        baseline.envelope["data"]["drawn_by_this_worker"],
+        frame_count
+    );
     let idle_share = baseline.envelope["data"]["gpu_idle_share"]
         .as_f64()
         .expect("gpu_idle_share");
@@ -126,7 +129,6 @@ fn kill_by_exact_pid_halfway_resumes_exact_missing_frames_with_identical_pixels(
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn child render");
-    let child_pid = child.id();
 
     let stderr = child.stderr.take().expect("child stderr");
     let reader = BufReader::new(stderr);
@@ -137,20 +139,28 @@ fn kill_by_exact_pid_halfway_resumes_exact_missing_frames_with_identical_pixels(
         if line.contains("frame ") && line.contains(" done (") {
             seen_done += 1;
             if seen_done >= 4 {
-                kill_exact_pid(child_pid);
+                // by its handle: a program started for it (taskkill) takes longer than the frames that are left
+                child.kill().expect("kill the render");
                 killed = true;
                 break;
             }
         }
     }
     let _status = child.wait().expect("wait killed child");
-    assert!(killed, "child finished too quickly before reaching 4 frames");
+    assert!(
+        killed,
+        "child finished too quickly before reaching 4 frames"
+    );
 
     // 3. Check job status after hard kill: done > 0, open > 0, no half-written PNGs.
     let status = run_rendom(&["job", "status", "--out", &kill_s, "--json"]);
     assert_eq!(status.code, 0, "{}", status.envelope);
-    let done_before = status.envelope["data"]["progress"]["done"].as_u64().unwrap();
-    let total_before = status.envelope["data"]["progress"]["total"].as_u64().unwrap();
+    let done_before = status.envelope["data"]["progress"]["done"]
+        .as_u64()
+        .unwrap();
+    let total_before = status.envelope["data"]["progress"]["total"]
+        .as_u64()
+        .unwrap();
     assert_eq!(total_before, u64::from(frame_count));
     assert!(
         done_before >= 1 && done_before < u64::from(frame_count),
@@ -172,19 +182,25 @@ fn kill_by_exact_pid_halfway_resumes_exact_missing_frames_with_identical_pixels(
     ]);
     assert_eq!(resumed.code, 0, "{}", resumed.envelope);
     assert_eq!(
-        resumed.envelope["data"]["plan"]["up_to_date"].as_u64().unwrap(),
+        resumed.envelope["data"]["plan"]["up_to_date"]
+            .as_u64()
+            .unwrap(),
         done_before,
         "{}",
         resumed.envelope
     );
     assert_eq!(
-        resumed.envelope["data"]["plan"]["missing_count"].as_u64().unwrap(),
+        resumed.envelope["data"]["plan"]["missing_count"]
+            .as_u64()
+            .unwrap(),
         expected_missing,
         "{}",
         resumed.envelope
     );
     assert_eq!(
-        resumed.envelope["data"]["drawn_by_this_worker"].as_u64().unwrap(),
+        resumed.envelope["data"]["drawn_by_this_worker"]
+            .as_u64()
+            .unwrap(),
         expected_missing,
         "{}",
         resumed.envelope
@@ -194,7 +210,10 @@ fn kill_by_exact_pid_halfway_resumes_exact_missing_frames_with_identical_pixels(
     for f in 0..frame_count {
         let a = read_png(&ref_out.join(format!("f_{f:05}.png"))).expect("read ref png");
         let b = read_png(&kill_out.join(format!("f_{f:05}.png"))).expect("read resumed png");
-        assert!(a == b, "frame {f} pixels differ between undisturbed and kill+resume runs");
+        assert!(
+            a == b,
+            "frame {f} pixels differ between undisturbed and kill+resume runs"
+        );
     }
 }
 
@@ -232,7 +251,12 @@ fn scene_strike_and_shader_changes_invalidate_all_frames_and_repeat_draws_nothin
     );
 
     // 1. Change one scene value -> all 4 frames out of date.
-    patch_file(fixture.path(), "scene.json", "\"roughness\": [0.4]", "\"roughness\": [0.45]");
+    patch_file(
+        fixture.path(),
+        "scene.json",
+        "\"roughness\": [0.4]",
+        "\"roughness\": [0.45]",
+    );
     let after_scene = run_rendom(&[
         "render", "draft", "--scene", &scene, "--range", range, "--out", &out_s, "--json",
     ]);
@@ -241,12 +265,20 @@ fn scene_strike_and_shader_changes_invalidate_all_frames_and_repeat_draws_nothin
     assert_eq!(after_scene.envelope["data"]["drawn_by_this_worker"], 4);
 
     // 2. Change one strike -> all 4 frames out of date.
-    patch_file(fixture.path(), "time.json", "\"box.hit\": 48000", "\"box.hit\": 50000");
+    patch_file(
+        fixture.path(),
+        "time.json",
+        "\"box.hit\": 48000",
+        "\"box.hit\": 50000",
+    );
     let after_strike = run_rendom(&[
         "render", "draft", "--scene", &scene, "--range", range, "--out", &out_s, "--json",
     ]);
     assert_eq!(after_strike.code, 0, "{}", after_strike.envelope);
-    assert_eq!(after_strike.envelope["data"]["plan"]["out_of_date_count"], 4);
+    assert_eq!(
+        after_strike.envelope["data"]["plan"]["out_of_date_count"],
+        4
+    );
     assert_eq!(after_strike.envelope["data"]["drawn_by_this_worker"], 4);
 
     // 3. Change one film shader -> all 4 frames out of date.
@@ -255,7 +287,10 @@ fn scene_strike_and_shader_changes_invalidate_all_frames_and_repeat_draws_nothin
         "render", "draft", "--scene", &scene, "--range", range, "--out", &out_s, "--json",
     ]);
     assert_eq!(after_shader.code, 0, "{}", after_shader.envelope);
-    assert_eq!(after_shader.envelope["data"]["plan"]["out_of_date_count"], 4);
+    assert_eq!(
+        after_shader.envelope["data"]["plan"]["out_of_date_count"],
+        4
+    );
     assert_eq!(after_shader.envelope["data"]["drawn_by_this_worker"], 4);
 
     // Repeat again draws nothing.
@@ -275,7 +310,9 @@ fn a_moved_strike_draws_only_the_frames_that_show_it_and_the_others_are_those_of
     let scene = scene_str(fixture.path());
     let [kept, fresh] = ["kept", "fresh"].map(|name| dir_str(&fixture.path().join(name)));
     let draw = |out: &str, more: &[&str]| {
-        let mut words = vec!["render", "draft", "--scene", &scene, "--range", "22f..34f", "--out", out];
+        let mut words = vec![
+            "render", "draft", "--scene", &scene, "--range", "22f..34f", "--out", out,
+        ];
         words.extend(more);
         let drawn = run_rendom(&words);
         assert_eq!(drawn.code, 0, "{}", drawn.envelope);
@@ -283,11 +320,23 @@ fn a_moved_strike_draws_only_the_frames_that_show_it_and_the_others_are_those_of
     };
     draw(&kept, &[]);
     // Frame 24 becomes frame 28. The track jumps with it. No light is baked here, so no frame looks at the one before it.
-    patch_file(fixture.path(), "time.json", "\"box.hit\": 48000", "\"box.hit\": 56000");
+    patch_file(
+        fixture.path(),
+        "time.json",
+        "\"box.hit\": 48000",
+        "\"box.hit\": 56000",
+    );
     let told = draw(&kept, &["--dry-run"]);
-    assert_eq!(told["frames"]["out_of_date"]["ranges"], serde_json::json!(["22f..28f"]), "{told}");
+    assert_eq!(
+        told["frames"]["out_of_date"]["ranges"],
+        serde_json::json!(["22f..28f"]),
+        "{told}"
+    );
     let drawn = draw(&kept, &[]);
-    assert_eq!((&drawn["drawn_by_this_worker"], &drawn["plan"]["up_to_date"]), (&6.into(), &6.into()));
+    assert_eq!(
+        (&drawn["drawn_by_this_worker"], &drawn["plan"]["up_to_date"]),
+        (&6.into(), &6.into())
+    );
     draw(&fresh, &[]);
     for frame in 22..34 {
         let read = |out: &str| read_png(&Path::new(out).join(format!("f_{frame:05}.png"))).unwrap();
@@ -329,11 +378,23 @@ fn two_processes_on_one_job_draw_every_frame_once_and_match_single_process() {
     let out1 = p1.wait_with_output().expect("wait p1");
     let out2 = p2.wait_with_output().expect("wait p2");
 
-    assert_eq!(out1.status.code(), Some(0), "p1 stderr: {}", String::from_utf8_lossy(&out1.stderr));
-    assert_eq!(out2.status.code(), Some(0), "p2 stderr: {}", String::from_utf8_lossy(&out2.stderr));
+    assert_eq!(
+        out1.status.code(),
+        Some(0),
+        "p1 stderr: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    assert_eq!(
+        out2.status.code(),
+        Some(0),
+        "p2 stderr: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
 
-    let env1: Value = serde_json::from_str(std::str::from_utf8(&out1.stdout).unwrap().trim()).unwrap();
-    let env2: Value = serde_json::from_str(std::str::from_utf8(&out2.stdout).unwrap().trim()).unwrap();
+    let env1: Value =
+        serde_json::from_str(std::str::from_utf8(&out1.stdout).unwrap().trim()).unwrap();
+    let env2: Value =
+        serde_json::from_str(std::str::from_utf8(&out2.stdout).unwrap().trim()).unwrap();
     assert_eq!(env1["ok"], true, "{env1}");
     assert_eq!(env2["ok"], true, "{env2}");
 
@@ -348,7 +409,10 @@ fn two_processes_on_one_job_draw_every_frame_once_and_match_single_process() {
     for f in 0..frame_count {
         let a = read_png(&single_out.join(format!("f_{f:05}.png"))).expect("read single png");
         let b = read_png(&dual_out.join(format!("f_{f:05}.png"))).expect("read dual png");
-        assert!(a == b, "frame {f} pixels differ between 1-process and 2-process runs");
+        assert!(
+            a == b,
+            "frame {f} pixels differ between 1-process and 2-process runs"
+        );
     }
 }
 
@@ -454,7 +518,11 @@ fn multiple_beat_scenes_share_one_time_file_and_output_folder_without_disturbing
     // Give beat2 a distinct scene file (same looks/objects so brightness stays smooth across the seam).
     std::fs::write(&beat2_path, &base_scene).unwrap();
 
-    let time_s = fixture.path().join("time.json").to_string_lossy().into_owned();
+    let time_s = fixture
+        .path()
+        .join("time.json")
+        .to_string_lossy()
+        .into_owned();
     let beat1_s = beat1_path.to_string_lossy().into_owned();
     let beat2_s = beat2_path.to_string_lossy().into_owned();
     let shared_out = fixture.path().join("shared_frames");
@@ -485,28 +553,46 @@ fn multiple_beat_scenes_share_one_time_file_and_output_folder_without_disturbing
 
     let o1 = p1.wait_with_output().unwrap();
     let o2 = p2.wait_with_output().unwrap();
-    assert_eq!(o1.status.code(), Some(0), "beat1 stderr: {}", String::from_utf8_lossy(&o1.stderr));
-    assert_eq!(o2.status.code(), Some(0), "beat2 stderr: {}", String::from_utf8_lossy(&o2.stderr));
+    assert_eq!(
+        o1.status.code(),
+        Some(0),
+        "beat1 stderr: {}",
+        String::from_utf8_lossy(&o1.stderr)
+    );
+    assert_eq!(
+        o2.status.code(),
+        Some(0),
+        "beat2 stderr: {}",
+        String::from_utf8_lossy(&o2.stderr)
+    );
 
     let e1: Value = serde_json::from_str(std::str::from_utf8(&o1.stdout).unwrap().trim()).unwrap();
     let e2: Value = serde_json::from_str(std::str::from_utf8(&o2.stdout).unwrap().trim()).unwrap();
     assert_eq!(e1["data"]["drawn_by_this_worker"], 6);
     assert_eq!(e2["data"]["drawn_by_this_worker"], 6);
-    assert_ne!(e1["data"]["job_dir"], e2["data"]["job_dir"], "each scene must have its own job dir");
+    assert_ne!(
+        e1["data"]["job_dir"], e2["data"]["job_dir"],
+        "each scene must have its own job dir"
+    );
 
     // Mutate beat1 only: re-running beat1 redraws 0..6, while beat2 stays up to date (draws 0).
-    patch_file(fixture.path(), "beat1.scene.json", "\"roughness\": [0.4]", "\"roughness\": [0.42]");
+    patch_file(
+        fixture.path(),
+        "beat1.scene.json",
+        "\"roughness\": [0.4]",
+        "\"roughness\": [0.42]",
+    );
     let b1_again = run_rendom(&[
-        "render", "draft", "--scene", &beat1_s, "--time", &time_s, "--range", "0f..6f",
-        "--out", &out_s, "--json",
+        "render", "draft", "--scene", &beat1_s, "--time", &time_s, "--range", "0f..6f", "--out",
+        &out_s, "--json",
     ]);
     assert_eq!(b1_again.code, 0, "{}", b1_again.envelope);
     assert_eq!(b1_again.envelope["data"]["plan"]["out_of_date_count"], 6);
     assert_eq!(b1_again.envelope["data"]["drawn_by_this_worker"], 6);
 
     let b2_again = run_rendom(&[
-        "render", "draft", "--scene", &beat2_s, "--time", &time_s, "--range", "6f..12f",
-        "--out", &out_s, "--json",
+        "render", "draft", "--scene", &beat2_s, "--time", &time_s, "--range", "6f..12f", "--out",
+        &out_s, "--json",
     ]);
     assert_eq!(b2_again.code, 0, "{}", b2_again.envelope);
     assert_eq!(b2_again.envelope["data"]["nothing_to_draw"], true);
@@ -520,7 +606,9 @@ fn multiple_beat_scenes_share_one_time_file_and_output_folder_without_disturbing
     assert_eq!(status.envelope["data"]["progress"]["done"], 12);
 
     // film check and export clip work across the whole shared folder using --time alone (no --scene).
-    let check = run_rendom(&["film", "check", "--time", &time_s, "--dir", &out_s, "--json"]);
+    let check = run_rendom(&[
+        "film", "check", "--time", &time_s, "--dir", &out_s, "--json",
+    ]);
     assert_eq!(check.code, 0, "{}", check.envelope);
     assert_eq!(check.envelope["data"]["frames_passed"], 12);
 
@@ -531,25 +619,4 @@ fn multiple_beat_scenes_share_one_time_file_and_output_folder_without_disturbing
     ]);
     assert_eq!(exported.code, 0, "{}", exported.envelope);
     assert_eq!(exported.envelope["data"]["probe"]["frame_count"], 12);
-}
-
-#[cfg(windows)]
-fn kill_exact_pid(pid: u32) {
-    let status = Command::new("taskkill")
-        .args(["/F", "/PID", &pid.to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .expect("run taskkill");
-    assert!(status.success(), "taskkill failed for PID {pid}");
-}
-
-#[cfg(not(windows))]
-fn kill_exact_pid(pid: u32) {
-    let status = Command::new("kill")
-        .args(["-9", &pid.to_string()])
-        .status()
-        .expect("run kill -9");
-    assert!(status.success(), "kill -9 failed for PID {pid}");
 }

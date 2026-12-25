@@ -83,7 +83,9 @@ pub fn check_fine_detail(
                     candidate.size(),
                     reference.size()
                 ),
-                next_step: "Compare candidate and reference images rendered at the same resolution.".to_string(),
+                next_step:
+                    "Compare candidate and reference images rendered at the same resolution."
+                        .to_string(),
                 measured: Some(candidate.width() as f64),
                 limit: Some(reference.width() as f64),
             }],

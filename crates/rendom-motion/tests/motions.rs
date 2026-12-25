@@ -707,8 +707,8 @@ fn operators_and_graphs_survive_text_and_back() {
     assert_eq!(
         names,
         [
-            "arrival", "hang", "strike", "stop", "fall", "swap", "grow", "noise",
-            "simulate", "drift"
+            "arrival", "hang", "strike", "stop", "fall", "swap", "grow", "noise", "simulate",
+            "drift"
         ]
     );
     assert_eq!(serde_json::to_string(&Kind::Turn).unwrap(), "\"turn\"");

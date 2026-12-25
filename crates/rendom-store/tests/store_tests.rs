@@ -101,7 +101,11 @@ fn dry_run_expect_rev_undo_and_idempotency() {
         .unwrap_err();
     assert_eq!(err.code, "scene.rev_conflict");
     assert_eq!(err.exit_code, ExitCode::Conflict);
-    assert!(err.message.contains("1"), "message must report present rev: {}", err.message);
+    assert!(
+        err.message.contains("1"),
+        "message must report present rev: {}",
+        err.message
+    );
     assert_eq!(err.details.as_ref().unwrap()["present_rev"], json!(1));
     assert!(!err.next.is_empty());
     assert_eq!(snapshot_tree(dir.path()), tree_before);
@@ -186,7 +190,11 @@ fn dry_run_expect_rev_undo_and_idempotency() {
 
     let diff = store.diff(1, 2).unwrap();
     assert_eq!(diff.changed.len(), 2);
-    assert!(diff.words.iter().any(|w| w.contains("person.screen.x") && w.contains("108") && w.contains("82")));
+    assert!(
+        diff.words
+            .iter()
+            .any(|w| w.contains("person.screen.x") && w.contains("108") && w.contains("82"))
+    );
     assert!(diff.words.iter().any(|w| w.contains("hall.size")));
 
     let diff_same = store.diff(1, 5).unwrap();
@@ -234,8 +242,14 @@ fn variants_hold_only_diffs_keep_is_one_rev_and_conflict_reports_both_values() {
             .join("person_left.json"),
     )
     .unwrap();
-    assert!(!raw_variant.contains("west_tower"), "variant must not copy full scene");
-    assert!(!raw_variant.contains("dark_coat"), "variant must not store unchanged keys");
+    assert!(
+        !raw_variant.contains("west_tower"),
+        "variant must not copy full scene"
+    );
+    assert!(
+        !raw_variant.contains("dark_coat"),
+        "variant must not store unchanged keys"
+    );
 
     // Preview does not change the scene on disk.
     let preview = store.variant_preview("person_left").unwrap();
@@ -377,7 +391,10 @@ fn all_section_7_store_errors_carry_code_and_next() {
     // scene.unknown_key on create with allowed keys
     let scene_path = dir.path().join("castle.json");
     let mut bad_scene = castle_scene();
-    bad_scene.as_object_mut().unwrap().insert("bogus_key".to_string(), json!(1));
+    bad_scene
+        .as_object_mut()
+        .unwrap()
+        .insert("bogus_key".to_string(), json!(1));
     let e = SceneStore::create_with_options(
         &scene_path,
         bad_scene,
@@ -398,27 +415,43 @@ fn all_section_7_store_errors_carry_code_and_next() {
     .unwrap_err();
     assert_eq!(e.code, "scene.unknown_key");
     assert_eq!(e.exit_code, ExitCode::Usage);
-    assert!(e.next.contains("objects"), "next must list allowed keys: {}", e.next);
+    assert!(
+        e.next.contains("objects"),
+        "next must list allowed keys: {}",
+        e.next
+    );
 
     let store = SceneStore::create(&scene_path, castle_scene(), &NoopHook).unwrap();
 
     // scene.unknown_name with nearest known names
     let e = store
-        .set(&[("persn.screen.x", json!(50))], &MutateOptions::default(), &NoopHook)
+        .set(
+            &[("persn.screen.x", json!(50))],
+            &MutateOptions::default(),
+            &NoopHook,
+        )
         .unwrap_err();
     assert_eq!(e.code, "scene.unknown_name");
     assert_eq!(e.exit_code, ExitCode::NotFound);
-    assert!(e.next.contains("person"), "expected nearest match 'person' in: {}", e.next);
+    assert!(
+        e.next.contains("person"),
+        "expected nearest match 'person' in: {}",
+        e.next
+    );
 
     // scene.in_use when removing base (hall, west_tower, lawn, model all depend on it)
-    let e = store.rm("base", &MutateOptions::default(), &NoopHook).unwrap_err();
+    let e = store
+        .rm("base", &MutateOptions::default(), &NoopHook)
+        .unwrap_err();
     assert_eq!(e.code, "scene.in_use");
     assert_eq!(e.exit_code, ExitCode::RefusedByCheck);
     assert!(e.message.contains("hall") && e.message.contains("model"));
     assert!(!e.next.is_empty());
 
     // scene.in_use via size reference (wall_front references "lawn+0.3")
-    let e = store.rm("lawn", &MutateOptions::default(), &NoopHook).unwrap_err();
+    let e = store
+        .rm("lawn", &MutateOptions::default(), &NoopHook)
+        .unwrap_err();
     assert_eq!(e.code, "scene.in_use");
     assert!(e.message.contains("wall_front"));
 
@@ -448,7 +481,9 @@ fn all_section_7_store_errors_carry_code_and_next() {
         .unwrap_err();
     assert_eq!(e.code, "scene.no_revision");
     assert_eq!(e.exit_code, ExitCode::NotFound);
-    let last_ten = e.details.as_ref().unwrap()["last_revisions"].as_array().unwrap();
+    let last_ten = e.details.as_ref().unwrap()["last_revisions"]
+        .as_array()
+        .unwrap();
     assert_eq!(last_ten.len(), 10);
     assert_eq!(last_ten[0], json!(3));
     assert_eq!(last_ten[9], json!(12));
@@ -464,7 +499,9 @@ fn all_section_7_store_errors_carry_code_and_next() {
     assert!(!e.next.is_empty());
 
     store.variant_new("v1", &[("seed", json!(100))]).unwrap();
-    let e = store.variant_new("v1", &[("seed", json!(200))]).unwrap_err();
+    let e = store
+        .variant_new("v1", &[("seed", json!(200))])
+        .unwrap_err();
     assert_eq!(e.code, "variant.exists");
     assert_eq!(e.exit_code, ExitCode::Conflict);
     assert!(!e.next.is_empty());
@@ -527,7 +564,13 @@ fn kill_worker_entry() {
     let obs = SignalAndPauseObserver {
         stop_after_chunk: stop_chunk,
     };
-    let _ = store.apply_observed(&ops, "set", &MutateOptions::default(), &NoopHook, Some(&obs));
+    let _ = store.apply_observed(
+        &ops,
+        "set",
+        &MutateOptions::default(),
+        &NoopHook,
+        Some(&obs),
+    );
 }
 
 fn kill_exact_pid(pid: u32) {
@@ -753,7 +796,11 @@ fn concurrent_set_worker_entry() {
     let store = SceneStore::open(&scene_path);
     for i in 1..=count {
         let res = store
-            .set(&[(key.as_str(), json!(i))], &MutateOptions::default(), &NoopHook)
+            .set(
+                &[(key.as_str(), json!(i))],
+                &MutateOptions::default(),
+                &NoopHook,
+            )
             .unwrap_or_else(|e| panic!("worker {key} step {i} failed: {e}"));
         assert!(!res.noop, "worker {key} step {i} unexpectedly noop");
     }
@@ -806,8 +853,16 @@ fn two_processes_30_changes_each_give_61_revisions_and_both_last_values() {
     let (rev, scene) = store.load().unwrap();
     assert_eq!(rev, 61, "1 initial + 30 + 30 must equal 61 revisions");
     assert_eq!(store.log().unwrap().len(), 61);
-    assert_eq!(scene["objects"][8]["step"], json!(30), "person last value must be 30");
-    assert_eq!(scene["objects"][3]["step"], json!(30), "hall last value must be 30");
+    assert_eq!(
+        scene["objects"][8]["step"],
+        json!(30),
+        "person last value must be 30"
+    );
+    assert_eq!(
+        scene["objects"][3]["step"],
+        json!(30),
+        "hall last value must be 30"
+    );
 
     // Every single revision snapshot 1..=61 must be intact and readable.
     for r in 1..=61 {
@@ -825,7 +880,10 @@ fn expect_rev_race_worker_entry() {
     let scene_path = PathBuf::from(std::env::var("RENDOM_RACE_SCENE").unwrap());
     let key = std::env::var("RENDOM_RACE_KEY").unwrap();
     let val: i64 = std::env::var("RENDOM_RACE_VAL").unwrap().parse().unwrap();
-    let expect_rev: u64 = std::env::var("RENDOM_RACE_EXPECT").unwrap().parse().unwrap();
+    let expect_rev: u64 = std::env::var("RENDOM_RACE_EXPECT")
+        .unwrap()
+        .parse()
+        .unwrap();
 
     println!("READY");
     let _ = std::io::stdout().flush();
@@ -939,10 +997,14 @@ fn killed_lock_holder_causes_scene_busy_while_alive_and_releases_on_death() {
     let tmp_path = PathBuf::from(info.split('|').next().unwrap());
 
     // While child holds the OS lock, another writer with a short timeout gets `scene.busy`.
-    let busy_store = SceneStore::open(&scene_path)
-        .with_lock_timeout(std::time::Duration::from_millis(120));
+    let busy_store =
+        SceneStore::open(&scene_path).with_lock_timeout(std::time::Duration::from_millis(120));
     let busy_err = busy_store
-        .set(&[("seed", json!(777))], &MutateOptions::default(), &NoopHook)
+        .set(
+            &[("seed", json!(777))],
+            &MutateOptions::default(),
+            &NoopHook,
+        )
         .unwrap_err();
     assert_eq!(busy_err.code, "scene.busy");
     assert_eq!(busy_err.exit_code, ExitCode::Conflict);
@@ -957,7 +1019,11 @@ fn killed_lock_holder_causes_scene_busy_while_alive_and_releases_on_death() {
     // Next writer is NOT blocked: reconciles the killed write and commits rev 2 cleanly.
     let res = SceneStore::open(&scene_path)
         .with_lock_timeout(std::time::Duration::from_millis(500))
-        .set(&[("seed", json!(777))], &MutateOptions::default(), &NoopHook)
+        .set(
+            &[("seed", json!(777))],
+            &MutateOptions::default(),
+            &NoopHook,
+        )
         .unwrap();
     assert_eq!(res.rev, 2);
     assert_eq!(store.load().unwrap().1["seed"], json!(777));

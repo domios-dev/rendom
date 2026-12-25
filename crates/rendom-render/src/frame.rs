@@ -16,6 +16,7 @@ use rendom_graph::{BufferId, Graph as Passes, Readback, Report, Runner};
 use rendom_image::{ColorSpace, Frame, FrameMetadata, Image, ImageDescriptor, Layer, PixelFormat};
 use rendom_look::{Sums, styles::Kept};
 use rendom_scene::{FrameState, state_at};
+use rendom_sim::Bake;
 
 /// `Params` in `layers.slang`.
 #[repr(C)]
@@ -37,7 +38,7 @@ pub struct Renderer<'a> {
     points: Option<Points>,
     layers: Kernel,
     shaders: Vec<(String, Digest)>,
-    caches: Vec<Digest>,
+    caches: Vec<Bake>,
     keeper: Keeper,
     baker: Baker,
 }
@@ -108,7 +109,7 @@ impl<'a> Renderer<'a> {
             points,
             layers: shaders.kernel(&shaders.engine("layers.slang"))?,
             shaders: shaders.files(),
-            caches: baked.identities().to_vec(),
+            caches: baked.bakes().to_vec(),
         })
     }
 
@@ -118,7 +119,7 @@ impl<'a> Renderer<'a> {
     }
 
     /// The stored simulations in use, for [`crate::FrameInputs::caches`].
-    pub fn caches(&self) -> &[Digest] {
+    pub fn caches(&self) -> &[Bake] {
         &self.caches
     }
 
@@ -228,7 +229,15 @@ impl<'a> Renderer<'a> {
                 sample,
                 size: self.quality.size,
             };
-            let hits = self.sample(&mut passes, rest, sums, kept, &moment, &mut plan, &mut drawing)?;
+            let hits = self.sample(
+                &mut passes,
+                rest,
+                sums,
+                kept,
+                &moment,
+                &mut plan,
+                &mut drawing,
+            )?;
             if sample == 0 {
                 layers = Some(self.layers(&mut passes, hits, &moment));
             }
@@ -325,7 +334,11 @@ impl<'a> Renderer<'a> {
         let own: Vec<(String, BufferId)> = values
             .iter()
             .map(|value| (buffer_name(&value.name), value.buffer))
-            .chain(self.values.copy_rows(passes).map(|rows| (COPY_ROWS.to_owned(), rows)))
+            .chain(
+                self.values
+                    .copy_rows(passes)
+                    .map(|rows| (COPY_ROWS.to_owned(), rows)),
+            )
             .collect();
         let at = rendom_look::Moment {
             pieces: &own,

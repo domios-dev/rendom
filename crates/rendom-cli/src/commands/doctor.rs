@@ -5,9 +5,7 @@ use crate::commands::{shown, usage_error};
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use rendom_core::{Envelope, Error, Failure};
 use rendom_gpu::{Device, DeviceOptions};
-use rendom_shader::{
-    Engine, SWITCH, default_cache_dir, engine_files, slang_library, tools_dir,
-};
+use rendom_shader::{Engine, SWITCH, default_cache_dir, engine_files, slang_library, tools_dir};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};

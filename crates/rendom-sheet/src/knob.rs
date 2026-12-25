@@ -47,11 +47,7 @@ pub struct KnobTile {
 }
 
 impl KnobTile {
-    pub fn new(
-        role: impl Into<String>,
-        value_label: impl Into<String>,
-        image: Image,
-    ) -> Self {
+    pub fn new(role: impl Into<String>, value_label: impl Into<String>, image: Image) -> Self {
         Self {
             role: role.into(),
             value_label: value_label.into(),
@@ -193,7 +189,10 @@ pub fn build_knob_sheet(
         return Err(Error::new(
             Failure::Usage,
             "sheet.invalid_option",
-            format!("tile_width {} is too narrow for readable labels", options.tile_width),
+            format!(
+                "tile_width {} is too narrow for readable labels",
+                options.tile_width
+            ),
             "use tile_width >= 160 (default 440)",
         ));
     }
@@ -313,11 +312,22 @@ pub fn build_knob_sheet(
         Some(at) => format!("KNOB  —  {knob_id}  @ {at}"),
         None => format!("KNOB  —  {knob_id}"),
     };
-    draw_text(&mut canvas, pad as i32, 17, &title, 22.0, COLOR_TEXT_MAIN, true);
+    draw_text(
+        &mut canvas,
+        pad as i32,
+        17,
+        &title,
+        22.0,
+        COLOR_TEXT_MAIN,
+        true,
+    );
     let badge = if options.range.is_empty() {
         format!("default {}", options.default_label)
     } else {
-        format!("range {}  |  default {}", options.range, options.default_label)
+        format!(
+            "range {}  |  default {}",
+            options.range, options.default_label
+        )
     };
     draw_text_right(
         &mut canvas,
@@ -330,23 +340,53 @@ pub fn build_knob_sheet(
     );
 
     // Subtitle bar with visual description and optional range-window note
-    canvas.fill_rect(0, header_h as i32, canvas_w as i32, sub_h as i32, COLOR_SUB_BG);
+    canvas.fill_rect(
+        0,
+        header_h as i32,
+        canvas_w as i32,
+        sub_h as i32,
+        COLOR_SUB_BG,
+    );
     let mut sy = header_h as i32 + 10;
     for line in &see_lines {
-        draw_text(&mut canvas, pad as i32 + 4, sy, line, 15.0, COLOR_TEXT_MAIN, false);
+        draw_text(
+            &mut canvas,
+            pad as i32 + 4,
+            sy,
+            line,
+            15.0,
+            COLOR_TEXT_MAIN,
+            false,
+        );
         sy += 20;
     }
     if !note_lines.is_empty() {
         sy += 4;
         for line in &note_lines {
-            draw_text(&mut canvas, pad as i32 + 4, sy, line, 13.0, COLOR_ACCENT, false);
+            draw_text(
+                &mut canvas,
+                pad as i32 + 4,
+                sy,
+                line,
+                13.0,
+                COLOR_ACCENT,
+                false,
+            );
             sy += 18;
         }
     }
     if !tint_lines.is_empty() {
         sy += 4;
         for line in &tint_lines {
-            draw_text(&mut canvas, pad as i32 + 4, sy, line, 13.0, COLOR_ACCENT, false);
+            draw_text(
+                &mut canvas,
+                pad as i32 + 4,
+                sy,
+                line,
+                13.0,
+                COLOR_ACCENT,
+                false,
+            );
             sy += 18;
         }
     }
@@ -368,7 +408,13 @@ pub fn build_knob_sheet(
     for (idx, tile) in tiles.iter().enumerate() {
         let cx = pad + (idx as u32) * (card_w + pad);
         let is_default = tile.role.eq_ignore_ascii_case("default");
-        canvas.fill_rect(cx as i32, cards_y as i32, card_w as i32, card_h as i32, COLOR_CARD_BG);
+        canvas.fill_rect(
+            cx as i32,
+            cards_y as i32,
+            card_w as i32,
+            card_h as i32,
+            COLOR_CARD_BG,
+        );
         canvas.stroke_rect_inside(
             cx as i32,
             cards_y as i32,
@@ -439,7 +485,11 @@ pub fn build_knob_sheet(
             foot_y,
             &foot_text,
             foot_px,
-            if tile.note.is_some() { COLOR_ACCENT } else { COLOR_TEXT_MUTED },
+            if tile.note.is_some() {
+                COLOR_ACCENT
+            } else {
+                COLOR_TEXT_MUTED
+            },
             false,
         );
 
@@ -466,7 +516,11 @@ pub fn build_knob_sheet(
         stats_w as i32,
         stats_h as i32,
         1,
-        if barely_visible { COLOR_ACCENT } else { COLOR_CARD_BORDER },
+        if barely_visible {
+            COLOR_ACCENT
+        } else {
+            COLOR_CARD_BORDER
+        },
     );
     let summary = if !barely_visible {
         format!(
@@ -500,7 +554,15 @@ pub fn build_knob_sheet(
     if !better_lines.is_empty() {
         let mut by = stats_y as i32 + 37;
         for line in &better_lines {
-            draw_text(&mut canvas, pad as i32 + 14, by, line, 14.0, COLOR_TEXT_MAIN, false);
+            draw_text(
+                &mut canvas,
+                pad as i32 + 14,
+                by,
+                line,
+                14.0,
+                COLOR_TEXT_MAIN,
+                false,
+            );
             by += 20;
         }
     }
@@ -544,7 +606,10 @@ fn extract_object_ids(ids: &Image, expected: rendom_image::Extent2D) -> Option<V
         return None;
     }
     let fmt = ids.format();
-    if !matches!(fmt, rendom_image::PixelFormat::R32U | rendom_image::PixelFormat::Rg32U) {
+    if !matches!(
+        fmt,
+        rendom_image::PixelFormat::R32U | rendom_image::PixelFormat::Rg32U
+    ) {
         return None;
     }
     let raw = ids.pixels().as_u32()?;
@@ -620,7 +685,8 @@ fn low_high_difference(
         frame_max = frame_max.max(px_peak);
 
         if let Some((lo_ids, hi_ids)) = &mask_ids {
-            if target_object_ids.contains(&lo_ids[idx]) || target_object_ids.contains(&hi_ids[idx]) {
+            if target_object_ids.contains(&lo_ids[idx]) || target_object_ids.contains(&hi_ids[idx])
+            {
                 thing_sum += px_mean;
                 thing_peak.push(px_peak);
             }

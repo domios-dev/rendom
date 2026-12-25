@@ -9,7 +9,12 @@ use std::path::Path;
 
 /// Maps a [`rendom_output::OutputError`] into the shared [`rendom_core::Error`].
 pub(crate) fn map_output_error(err: OutputError) -> Error {
-    Error::new(Failure::Engine, err.code.as_str(), err.message, err.next_step)
+    Error::new(
+        Failure::Engine,
+        err.code.as_str(),
+        err.message,
+        err.next_step,
+    )
 }
 
 /// Atomically writes a sheet `Image` to a PNG file via `rendom-output`.

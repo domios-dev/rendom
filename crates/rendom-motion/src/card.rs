@@ -171,7 +171,10 @@ impl Mover {
     /// The last tick at which this mover knows the places. Afterwards they are read from the store
     /// of the simulation.
     pub fn simulated_at(&self, strikes: &Strikes) -> Result<Option<Tick>, Error> {
-        let last = self.chain.last().filter(|(node, _)| node.operator.as_str() == SIMULATE);
+        let last = self
+            .chain
+            .last()
+            .filter(|(node, _)| node.operator.as_str() == SIMULATE);
         let Some((node, operator)) = last else {
             return Ok(None);
         };

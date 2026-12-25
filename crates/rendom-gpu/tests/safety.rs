@@ -274,3 +274,35 @@ fn push_constants_of_every_size_arrive() {
     assert_eq!(code(large), "gpu.constants_size");
     gpu.check().unwrap();
 }
+
+/// The file with what the driver made of a shader may be cut, empty or changed: that costs time and nothing else.
+#[test]
+fn a_damaged_pipeline_file_is_made_anew() {
+    let (_one, _) = gpu();
+    let text = "RWStructuredBuffer<float> o;\n[shader(\"compute\")] [numthreads(1, 1, 1)]\nvoid main(uint3 i : SV_DispatchThreadID) { o[i.x] = sin(o[i.x] * 0.8125); }\n";
+    let name = format!("{}.pipe", kernel(text).unwrap().hash());
+    let folders = std::fs::read_dir(rendom_shader::default_cache_dir().join("pipelines")).unwrap();
+    // one folder for each driver that was ever here; the newest file is ours
+    let files = folders.map(|folder| folder.unwrap().path().join(&name));
+    let file = files
+        .filter(|file| file.is_file())
+        .max_by_key(|file| std::fs::metadata(file).unwrap().modified().unwrap())
+        .unwrap();
+    let good = std::fs::read(&file).unwrap();
+    assert!(good.len() > 64);
+    assert!(kernel(text).unwrap().from_cache());
+    let mut changed = good.clone();
+    changed[good.len() / 2] ^= 1;
+    for bad in [
+        &good[..good.len() - 1],
+        &good[..20],
+        &[],
+        &good[64..],
+        &changed,
+    ] {
+        std::fs::write(&file, bad).unwrap();
+        kernel(text).unwrap();
+        assert!(std::fs::read(&file).unwrap() == good, "{} bytes", bad.len());
+    }
+    GPU.check().unwrap();
+}

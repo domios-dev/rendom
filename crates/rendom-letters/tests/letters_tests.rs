@@ -373,10 +373,9 @@ fn framing_warning_catches_cutoff_and_allows_just_inside_edge() {
     );
     assert!(cutoff_report.has_cutoff());
     assert!(
-        cutoff_report
-            .warnings
-            .iter()
-            .any(|w| w.word == "Castle" && w.severity == FramingSeverity::OutsideFrame && w.edges.contains(&FrameEdge::Right)),
+        cutoff_report.warnings.iter().any(|w| w.word == "Castle"
+            && w.severity == FramingSeverity::OutsideFrame
+            && w.edges.contains(&FrameEdge::Right)),
         "expected cutoff warning on 'Castle' at right edge: {:?}",
         cutoff_report.warnings
     );
@@ -391,14 +390,70 @@ fn contrast_warning_judges_eight_brightness_and_ground_mixes() {
 
     // 8 mixes: (label, letter_srgb, ground_left, ground_right, cloud_patch, expected_too_weak)
     let cases = [
-        ("1. bright cream on dark night", [0.96, 0.91, 0.80], [0.06, 0.11, 0.22], [0.08, 0.14, 0.28], false, false),
-        ("2. dark ink on bright snow", [0.08, 0.09, 0.13], [0.85, 0.89, 0.95], [0.80, 0.85, 0.92], false, false),
-        ("3. warm cream on mid dusk", [0.95, 0.90, 0.78], [0.18, 0.28, 0.44], [0.22, 0.32, 0.48], false, false),
-        ("4. crisp light blue on slate", [0.78, 0.84, 0.92], [0.24, 0.29, 0.37], [0.26, 0.31, 0.39], false, false),
-        ("5. pale grey on mid sky (weak)", [0.68, 0.73, 0.80], [0.42, 0.48, 0.56], [0.45, 0.51, 0.59], false, true),
-        ("6. dim slate on dark navy (weak)", [0.26, 0.31, 0.40], [0.10, 0.14, 0.22], [0.12, 0.16, 0.25], false, true),
-        ("7. white on sunlit snow (weak)", [0.97, 0.96, 0.94], [0.84, 0.87, 0.91], [0.88, 0.90, 0.93], false, true),
-        ("8. cream crossing bright cloud (weak)", [0.94, 0.90, 0.82], [0.08, 0.14, 0.26], [0.12, 0.19, 0.34], true, true),
+        (
+            "1. bright cream on dark night",
+            [0.96, 0.91, 0.80],
+            [0.06, 0.11, 0.22],
+            [0.08, 0.14, 0.28],
+            false,
+            false,
+        ),
+        (
+            "2. dark ink on bright snow",
+            [0.08, 0.09, 0.13],
+            [0.85, 0.89, 0.95],
+            [0.80, 0.85, 0.92],
+            false,
+            false,
+        ),
+        (
+            "3. warm cream on mid dusk",
+            [0.95, 0.90, 0.78],
+            [0.18, 0.28, 0.44],
+            [0.22, 0.32, 0.48],
+            false,
+            false,
+        ),
+        (
+            "4. crisp light blue on slate",
+            [0.78, 0.84, 0.92],
+            [0.24, 0.29, 0.37],
+            [0.26, 0.31, 0.39],
+            false,
+            false,
+        ),
+        (
+            "5. pale grey on mid sky (weak)",
+            [0.68, 0.73, 0.80],
+            [0.42, 0.48, 0.56],
+            [0.45, 0.51, 0.59],
+            false,
+            true,
+        ),
+        (
+            "6. dim slate on dark navy (weak)",
+            [0.26, 0.31, 0.40],
+            [0.10, 0.14, 0.22],
+            [0.12, 0.16, 0.25],
+            false,
+            true,
+        ),
+        (
+            "7. white on sunlit snow (weak)",
+            [0.97, 0.96, 0.94],
+            [0.84, 0.87, 0.91],
+            [0.88, 0.90, 0.93],
+            false,
+            true,
+        ),
+        (
+            "8. cream crossing bright cloud (weak)",
+            [0.94, 0.90, 0.82],
+            [0.08, 0.14, 0.26],
+            [0.12, 0.19, 0.34],
+            true,
+            true,
+        ),
     ];
 
     for (label, letter, gl, gr, cloud, expected_weak) in cases {
@@ -418,8 +473,20 @@ fn deterministic_bake_has_no_font_files_and_matches_byte_for_byte() {
     let dir_b = tempfile::tempdir().unwrap();
 
     let spec = TextSpec::new("It isn't there\nat all.", 1.2);
-    let baked_a = bake_all(&FontSource::Builtin(BuiltinFont::Written), &spec, dir_a.path(), "title").unwrap();
-    let baked_b = bake_all(&FontSource::Builtin(BuiltinFont::Written), &spec, dir_b.path(), "title").unwrap();
+    let baked_a = bake_all(
+        &FontSource::Builtin(BuiltinFont::Written),
+        &spec,
+        dir_a.path(),
+        "title",
+    )
+    .unwrap();
+    let baked_b = bake_all(
+        &FontSource::Builtin(BuiltinFont::Written),
+        &spec,
+        dir_b.path(),
+        "title",
+    )
+    .unwrap();
 
     // Byte-for-byte identical files and identical digests.
     let pairs = [
@@ -455,9 +522,21 @@ fn deterministic_bake_has_no_font_files_and_matches_byte_for_byte() {
     }
 
     // Everything reloads cleanly from baked files alone without any font.
-    let layer = DistanceLayer::load(&baked_a.distance_layer.path, Some(baked_a.distance_layer.digest)).unwrap();
-    let paths = PathSet::load(&baked_a.centre_paths.path, Some(baked_a.centre_paths.digest)).unwrap();
-    let pts = PointTableFile::load(&baked_a.interior_points.path, Some(baked_a.interior_points.digest)).unwrap();
+    let layer = DistanceLayer::load(
+        &baked_a.distance_layer.path,
+        Some(baked_a.distance_layer.digest),
+    )
+    .unwrap();
+    let paths = PathSet::load(
+        &baked_a.centre_paths.path,
+        Some(baked_a.centre_paths.digest),
+    )
+    .unwrap();
+    let pts = PointTableFile::load(
+        &baked_a.interior_points.path,
+        Some(baked_a.interior_points.digest),
+    )
+    .unwrap();
     let _ = render_glow_sign_scene(&layer, &spec.settings, 180, 320).unwrap();
     let _ = render_writing_frame(&paths, 0.5, 180, 120).unwrap();
     let _ = render_points_frame(&pts.columns, layer.ink_bounds, 0.5, 0.5, 180, 120).unwrap();
@@ -499,7 +578,11 @@ fn knobs_keep_the_knob_rule_with_validation_presets_and_batch_undo() {
     // Batch edit is one revision with one undo; a failing batch changes nothing.
     let mut history = KnobHistory::new(LetteringSettings::default());
     assert_eq!(history.revision(), 0);
-    assert!(history.apply_batch(&[("weight", 0.5), ("glow", 99.0)]).is_err());
+    assert!(
+        history
+            .apply_batch(&[("weight", 0.5), ("glow", 99.0)])
+            .is_err()
+    );
     assert_eq!(history.revision(), 0);
     assert_eq!(history.current().weight, 0.0);
 

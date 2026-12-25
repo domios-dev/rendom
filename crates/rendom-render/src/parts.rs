@@ -129,9 +129,7 @@ impl World {
         if rows > MOST_ROWS {
             return Err(refused(
                 "render.too_many_pieces",
-                format!(
-                    "{rows} pieces; the card can tell {MOST_ROWS} apart"
-                ),
+                format!("{rows} pieces; the card can tell {MOST_ROWS} apart"),
                 "take larger pieces",
             ));
         }
@@ -155,7 +153,10 @@ impl World {
     /// Gives each simulated object its stored places.
     pub fn attach(&mut self, scene: &Scene, baked: &Baked) {
         for group in &mut self.groups {
-            let object = scene.objects.iter().find(|object| object.id() == group.object);
+            let object = scene
+                .objects
+                .iter()
+                .find(|object| object.id() == group.object);
             group.stored = object.and_then(|object| baked.of(&object.name));
         }
     }

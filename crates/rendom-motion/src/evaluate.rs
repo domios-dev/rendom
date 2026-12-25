@@ -282,7 +282,11 @@ impl<'a> Motion<'a> {
             return Err(Error::new(
                 Failure::Engine,
                 "operator.stored_rows",
-                format!("{} stored places for {} pieces", places.place.len(), self.rows),
+                format!(
+                    "{} stored places for {} pieces",
+                    places.place.len(),
+                    self.rows
+                ),
                 "rendom bake --scene scene.json",
             ));
         }

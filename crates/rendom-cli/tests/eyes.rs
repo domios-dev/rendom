@@ -40,8 +40,12 @@ fn run_rendom(args: &[&str], cwd: Option<&Path>) -> RunOut {
 }
 
 fn env_json(out: &RunOut) -> Value {
-    serde_json::from_str(out.stdout.trim())
-        .unwrap_or_else(|e| panic!("invalid JSON: {e}\nstdout: {}\nstderr: {}", out.stdout, out.stderr))
+    serde_json::from_str(out.stdout.trim()).unwrap_or_else(|e| {
+        panic!(
+            "invalid JSON: {e}\nstdout: {}\nstderr: {}",
+            out.stdout, out.stderr
+        )
+    })
 }
 
 fn seed_fixture(dir: &Path) {
@@ -72,7 +76,11 @@ fn every_material_light_operator_and_part_knob_is_sound_and_refuses_wrong_with_n
         );
         let direct_knobs = rendom_look::knobs(k.name);
         if k.name != "material.film" {
-            assert!(!direct_knobs.is_empty(), "rendom_look::knobs({}) is empty", k.name);
+            assert!(
+                !direct_knobs.is_empty(),
+                "rendom_look::knobs({}) is empty",
+                k.name
+            );
             let direct_first = direct_knobs.iter().filter(|kn| !kn.fine).count();
             assert_eq!(
                 direct_first,
@@ -82,7 +90,12 @@ fn every_material_light_operator_and_part_knob_is_sound_and_refuses_wrong_with_n
             );
             for kn in &direct_knobs {
                 assert!(!kn.unit.is_empty(), "{}.{} missing unit", k.name, kn.name);
-                assert!(kn.default.is_some(), "{}.{} missing default", k.name, kn.name);
+                assert!(
+                    kn.default.is_some(),
+                    "{}.{} missing default",
+                    k.name,
+                    kn.name
+                );
                 assert!(
                     kn.see.split_whitespace().count() >= 2,
                     "{}.{} `see` must be a full visual sentence, got {:?}",
@@ -111,9 +124,21 @@ fn every_material_light_operator_and_part_knob_is_sound_and_refuses_wrong_with_n
         );
         for p in params {
             let name = p["name"].as_str().unwrap();
-            assert!(!p["unit"].as_str().unwrap().trim().is_empty(), "{}.{name} empty unit", k.name);
-            assert!(!p["range"].as_str().unwrap().trim().is_empty(), "{}.{name} empty range", k.name);
-            assert!(!p["default"].as_str().unwrap().trim().is_empty(), "{}.{name} empty default", k.name);
+            assert!(
+                !p["unit"].as_str().unwrap().trim().is_empty(),
+                "{}.{name} empty unit",
+                k.name
+            );
+            assert!(
+                !p["range"].as_str().unwrap().trim().is_empty(),
+                "{}.{name} empty range",
+                k.name
+            );
+            assert!(
+                !p["default"].as_str().unwrap().trim().is_empty(),
+                "{}.{name} empty default",
+                k.name
+            );
             let meaning = p["meaning"].as_str().unwrap().trim();
             assert!(!meaning.is_empty(), "{}.{name} empty sentence", k.name);
         }
@@ -122,12 +147,31 @@ fn every_material_light_operator_and_part_knob_is_sound_and_refuses_wrong_with_n
     // 2. Every built-in picture style
     for style in &STYLES {
         let primary = style.knobs.iter().filter(|k| !k.fine).count();
-        assert!(primary <= 7, "style {} has {primary} primary knobs", style.name);
+        assert!(
+            primary <= 7,
+            "style {} has {primary} primary knobs",
+            style.name
+        );
         for knob in style.knobs {
             assert_eq!(knob.check(), vec![], "{}.{}", style.name, knob.name);
-            assert!(!knob.unit.is_empty(), "{}.{} empty unit", style.name, knob.name);
-            assert!(style.default_of(knob).is_some(), "{}.{} missing default", style.name, knob.name);
-            assert!(!knob.see.trim().is_empty(), "{}.{} empty see", style.name, knob.name);
+            assert!(
+                !knob.unit.is_empty(),
+                "{}.{} empty unit",
+                style.name,
+                knob.name
+            );
+            assert!(
+                style.default_of(knob).is_some(),
+                "{}.{} missing default",
+                style.name,
+                knob.name
+            );
+            assert!(
+                !knob.see.trim().is_empty(),
+                "{}.{} empty see",
+                style.name,
+                knob.name
+            );
         }
     }
 
@@ -136,14 +180,33 @@ fn every_material_light_operator_and_part_knob_is_sound_and_refuses_wrong_with_n
     assert!(!ops.is_empty());
     for op in &ops {
         let primary = op.knobs.iter().filter(|k| !k.fine).count();
-        assert!(primary <= 7, "operator {} has {primary} primary knobs", op.name);
-        assert_eq!(op.knobs.len(), op.parameters.len(), "operator {} knob count", op.name);
+        assert!(
+            primary <= 7,
+            "operator {} has {primary} primary knobs",
+            op.name
+        );
+        assert_eq!(
+            op.knobs.len(),
+            op.parameters.len(),
+            "operator {} knob count",
+            op.name
+        );
         for knob in &op.knobs {
             assert_eq!(knob.check(), vec![], "operator {}.{}", op.name, knob.name);
-            assert!(!knob.see.trim().is_empty(), "operator {}.{} empty see", op.name, knob.name);
+            assert!(
+                !knob.see.trim().is_empty(),
+                "operator {}.{} empty see",
+                op.name,
+                knob.name
+            );
             // Moment knobs have Range::Open & default None; all others have range and default.
             if knob.range != Range::Open {
-                assert!(knob.default.is_some(), "operator {}.{} missing default", op.name, knob.name);
+                assert!(
+                    knob.default.is_some(),
+                    "operator {}.{} missing default",
+                    op.name,
+                    knob.name
+                );
             }
         }
         // Wrong operator parameter name gets nearest right parameter
@@ -179,8 +242,14 @@ fn every_material_light_operator_and_part_knob_is_sound_and_refuses_wrong_with_n
             );
         }
         // Out-of-range numeric knob gets allowed range and default
-        if let Some(num_knob) = op.knobs.iter().find(|k| matches!(k.range, Range::Numbers(_))) {
-            let Range::Numbers([_, hi]) = num_knob.range else { unreachable!() };
+        if let Some(num_knob) = op
+            .knobs
+            .iter()
+            .find(|k| matches!(k.range, Range::Numbers(_)))
+        {
+            let Range::Numbers([_, hi]) = num_knob.range else {
+                unreachable!()
+            };
             let err = num_knob
                 .setting(Some(Setting::Number(hi + 100.0)))
                 .unwrap_err();
@@ -335,7 +404,11 @@ fn knob_sheet_works_for_look_operator_and_part_without_changing_scene() {
     let scene_path = dir.path().join("scene.json");
     let before_bytes = serde_json::to_string_pretty(&scene_json).unwrap();
     std::fs::write(&scene_path, &before_bytes).unwrap();
-    std::fs::write(dir.path().join("time.json"), serde_json::to_string_pretty(&time_json).unwrap()).unwrap();
+    std::fs::write(
+        dir.path().join("time.json"),
+        serde_json::to_string_pretty(&time_json).unwrap(),
+    )
+    .unwrap();
 
     // 1. Look knob (`sun.strength` and `slate.wet`), 2. Part knob (`keep.roof`), 3. Operator knob (`flyer.power`)
     for (spec, out_name, at) in [
@@ -368,7 +441,11 @@ fn knob_sheet_works_for_look_operator_and_part_without_changing_scene() {
         assert_eq!(env["data"]["mode"], "knob");
         assert_eq!(env["data"]["scene_unchanged"], true);
         let tiles = env["data"]["tiles"].as_array().unwrap();
-        assert_eq!(tiles.len(), 3, "{spec} must draw 3 tiles (low, default, high)");
+        assert_eq!(
+            tiles.len(),
+            3,
+            "{spec} must draw 3 tiles (low, default, high)"
+        );
         assert_eq!(tiles[0]["role"], "LOW");
         assert_eq!(tiles[1]["role"], "DEFAULT");
         assert_eq!(tiles[2]["role"], "HIGH");
@@ -382,11 +459,17 @@ fn knob_sheet_works_for_look_operator_and_part_without_changing_scene() {
             let note = env["data"]["range_note"]
                 .as_str()
                 .expect("capped knob sheet must explain range_note");
-            assert!(note.contains("30"), "range_note must mention full range: {note}");
+            assert!(
+                note.contains("30"),
+                "range_note must mention full range: {note}"
+            );
             let hi_note = env["data"]["values"][2]["note"]
                 .as_str()
                 .expect("HIGH tile must carry note when capped");
-            assert!(hi_note.contains("30"), "HIGH tile note must mention full range: {hi_note}");
+            assert!(
+                hi_note.contains("30"),
+                "HIGH tile note must mention full range: {hi_note}"
+            );
         }
         let img = read_png(&dir.path().join(out_name)).expect("sheet PNG readable");
         assert!(img.width() > 400 && img.height() > 200);
@@ -429,7 +512,10 @@ fn knob_sheet_works_for_look_operator_and_part_without_changing_scene() {
 
     // Scene file is bit-for-bit untouched and no history directory was created!
     let after_bytes = std::fs::read_to_string(&scene_path).unwrap();
-    assert_eq!(before_bytes, after_bytes, "sheet --knob must not change scene.json");
+    assert_eq!(
+        before_bytes, after_bytes,
+        "sheet --knob must not change scene.json"
+    );
     assert!(
         !dir.path().join(".scene.history").exists(),
         "sheet --knob must not create .scene.history"
@@ -459,7 +545,12 @@ fn presets_unfold_with_overrides_stay_right_and_guide_lists_them_from_code() {
     let bad_p = run_rendom(&["guide", "list", "presets", "wet_slat", "--json"], None);
     assert_eq!(bad_p.code, 3);
     let bad_env = env_json(&bad_p);
-    assert!(bad_env["error"]["next"].as_str().unwrap().contains("wet_slate"));
+    assert!(
+        bad_env["error"]["next"]
+            .as_str()
+            .unwrap()
+            .contains("wet_slate")
+    );
 
     // Every single built-in preset passes `scene check` cleanly!
     let dir = tempfile::tempdir().unwrap();
@@ -487,7 +578,10 @@ fn presets_unfold_with_overrides_stay_right_and_guide_lists_them_from_code() {
         });
         let p = dir.path().join("check.json");
         std::fs::write(&p, serde_json::to_string(&scene).unwrap()).unwrap();
-        let chk = run_rendom(&["scene", "check", "--scene", "check.json"], Some(dir.path()));
+        let chk = run_rendom(
+            &["scene", "check", "--scene", "check.json"],
+            Some(dir.path()),
+        );
         assert_eq!(
             chk.code, 0,
             "preset '{}' ({}) failed scene check:\n{}",
@@ -511,12 +605,27 @@ fn presets_unfold_with_overrides_stay_right_and_guide_lists_them_from_code() {
         },
         "shots": [{"name": "s1", "from": 0, "to": 1, "camera": [{"at": 0, "pos": [0, -8, 2], "target": [0, 0, 0], "vfov": 34}]}]
     });
-    std::fs::write(film.path().join("scene.json"), serde_json::to_string_pretty(&base).unwrap()).unwrap();
-    std::fs::write(film.path().join("time.json"), r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
+    std::fs::write(
+        film.path().join("scene.json"),
+        serde_json::to_string_pretty(&base).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        film.path().join("time.json"),
+        r#"{"rate":[24,1],"end":48000,"strikes":{}}"#,
+    )
+    .unwrap();
 
     // Re-set the preset key on wall: the two overridden values MUST remain 0.42 and 0.15!
     let reset = run_rendom(
-        &["scene", "set", "looks.wall.preset", "wet_slate", "--by", "anna"],
+        &[
+            "scene",
+            "set",
+            "looks.wall.preset",
+            "wet_slate",
+            "--by",
+            "anna",
+        ],
         Some(film.path()),
     );
     assert_eq!(reset.code, 0, "{}", reset.stdout);
@@ -547,7 +656,11 @@ fn batch_of_ten_changes_dry_run_sheet_then_one_revision_and_one_undo() {
         Some(dir.path()),
     );
     assert_eq!(new_out.code, 0, "{}", new_out.stdout);
-    std::fs::write(dir.path().join("time.json"), r#"{"rate":[24,1],"end":96000,"strikes":{}}"#).unwrap();
+    std::fs::write(
+        dir.path().join("time.json"),
+        r#"{"rate":[24,1],"end":96000,"strikes":{}}"#,
+    )
+    .unwrap();
 
     // Add an initial pillar so we can edit 10 fields cleanly in one batch file.
     let add_out = run_rendom(
@@ -602,13 +715,20 @@ add wing class=hall size=[12,8,10] on=ground right_of=pillar gap=2 look=stone
         ],
         Some(dir.path()),
     );
-    assert_eq!(dry.code, 0, "dry-run sheet failed:\n{}\n{}", dry.stdout, dry.stderr);
+    assert_eq!(
+        dry.code, 0,
+        "dry-run sheet failed:\n{}\n{}",
+        dry.stdout, dry.stderr
+    );
     let dry_env = env_json(&dry);
     assert_eq!(dry_env["data"]["dry_run"], true);
     assert_eq!(dry_env["data"]["rev"], 2);
     assert_eq!(dry_env["data"]["file"], "out/ten_preview.png");
     assert!(
-        dry_env["data"]["sheet"]["mean_difference"].as_f64().unwrap() > 0.001,
+        dry_env["data"]["sheet"]["mean_difference"]
+            .as_f64()
+            .unwrap()
+            > 0.001,
         "before and after sheet must show a visible difference"
     );
     assert!(dir.path().join("out/ten_preview.png").is_file());
@@ -696,11 +816,22 @@ fn size_sheet_four_sheet_forms_compare_and_variants_match_agent_workflow_and_con
             "light.off": 96000
         }
     });
-    std::fs::write(dir.path().join("scene.json"), serde_json::to_string_pretty(&castle_scene).unwrap()).unwrap();
-    std::fs::write(dir.path().join("time.json"), serde_json::to_string_pretty(&time_json).unwrap()).unwrap();
+    std::fs::write(
+        dir.path().join("scene.json"),
+        serde_json::to_string_pretty(&castle_scene).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("time.json"),
+        serde_json::to_string_pretty(&time_json).unwrap(),
+    )
+    .unwrap();
 
     // 1. `rendom size sheet castle` (group inside 1:24 model -> two reference persons!)
-    let ss = run_rendom(&["size", "sheet", "castle", "--out", "out/size_castle.png"], Some(dir.path()));
+    let ss = run_rendom(
+        &["size", "sheet", "castle", "--out", "out/size_castle.png"],
+        Some(dir.path()),
+    );
     assert_eq!(ss.code, 0, "{}", ss.stdout);
     let ss_env = env_json(&ss);
     assert_eq!(ss_env["command"], "size sheet");
@@ -716,10 +847,23 @@ fn size_sheet_four_sheet_forms_compare_and_variants_match_agent_workflow_and_con
     assert_eq!(too_many.code, 6);
     let tm_env = env_json(&too_many);
     assert_eq!(tm_env["error"]["code"], "sheet.too_many");
-    assert!(tm_env["error"]["next"].as_str().unwrap().contains("--every"));
+    assert!(
+        tm_env["error"]["next"]
+            .as_str()
+            .unwrap()
+            .contains("--every")
+    );
 
     let every = run_rendom(
-        &["sheet", "--every", "1.0", "--samples", "2", "--out", "out/s_every.png"],
+        &[
+            "sheet",
+            "--every",
+            "1.0",
+            "--samples",
+            "2",
+            "--out",
+            "out/s_every.png",
+        ],
         Some(dir.path()),
     );
     assert_eq!(every.code, 0, "{}\n{}", every.stdout, every.stderr);
@@ -728,7 +872,14 @@ fn size_sheet_four_sheet_forms_compare_and_variants_match_agent_workflow_and_con
 
     // 2b. --strikes (before / at / after)
     let strikes = run_rendom(
-        &["sheet", "--strikes", "--samples", "2", "--out", "out/s_strikes.png"],
+        &[
+            "sheet",
+            "--strikes",
+            "--samples",
+            "2",
+            "--out",
+            "out/s_strikes.png",
+        ],
         Some(dir.path()),
     );
     assert_eq!(strikes.code, 0, "{}\n{}", strikes.stdout, strikes.stderr);
@@ -739,7 +890,17 @@ fn size_sheet_four_sheet_forms_compare_and_variants_match_agent_workflow_and_con
 
     // 2c. --shot
     let shot = run_rendom(
-        &["sheet", "--shot", "model_shot", "--max", "4", "--samples", "2", "--out", "out/s_shot.png"],
+        &[
+            "sheet",
+            "--shot",
+            "model_shot",
+            "--max",
+            "4",
+            "--samples",
+            "2",
+            "--out",
+            "out/s_shot.png",
+        ],
         Some(dir.path()),
     );
     assert_eq!(shot.code, 0, "{}\n{}", shot.stdout, shot.stderr);
@@ -748,7 +909,15 @@ fn size_sheet_four_sheet_forms_compare_and_variants_match_agent_workflow_and_con
 
     // 2d. --at T1,T2
     let at = run_rendom(
-        &["sheet", "--at", "light.on,light.off-0.1", "--samples", "2", "--out", "out/s_at.png"],
+        &[
+            "sheet",
+            "--at",
+            "light.on,light.off-0.1",
+            "--samples",
+            "2",
+            "--out",
+            "out/s_at.png",
+        ],
         Some(dir.path()),
     );
     assert_eq!(at.code, 0, "{}\n{}", at.stdout, at.stderr);
@@ -757,7 +926,14 @@ fn size_sheet_four_sheet_forms_compare_and_variants_match_agent_workflow_and_con
 
     // 3. Variants: new, sheet, compare, conflict, keep, rm
     let vnew = run_rendom(
-        &["variant", "new", "person_left", "--set", "person.screen.x", "72"],
+        &[
+            "variant",
+            "new",
+            "person_left",
+            "--set",
+            "person.screen.x",
+            "72",
+        ],
         Some(dir.path()),
     );
     assert_eq!(vnew.code, 0, "{}", vnew.stdout);
@@ -784,7 +960,13 @@ fn size_sheet_four_sheet_forms_compare_and_variants_match_agent_workflow_and_con
         Some(dir.path()),
     );
     assert_eq!(vsheet.code, 0, "{}\n{}", vsheet.stdout, vsheet.stderr);
-    assert_eq!(env_json(&vsheet)["data"]["variants"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        env_json(&vsheet)["data"]["variants"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
     assert!(dir.path().join("out/vsheet.png").is_file());
 
     // Compare scene vs variant
@@ -805,7 +987,12 @@ fn size_sheet_four_sheet_forms_compare_and_variants_match_agent_workflow_and_con
     assert_eq!(cmp_var.code, 0, "{}\n{}", cmp_var.stdout, cmp_var.stderr);
     let cv_env = env_json(&cmp_var);
     assert_eq!(cv_env["command"], "compare");
-    assert!(cv_env["data"]["largest_difference"]["value"].as_f64().unwrap() > 0.05);
+    assert!(
+        cv_env["data"]["largest_difference"]["value"]
+            .as_f64()
+            .unwrap()
+            > 0.05
+    );
     assert!(cv_env["data"]["largest_difference"]["screen"].is_array());
     assert!(dir.path().join("out/cmp_var.png").is_file());
 
@@ -816,7 +1003,12 @@ fn size_sheet_four_sheet_forms_compare_and_variants_match_agent_workflow_and_con
     );
     assert_eq!(cmp_size.code, 6, "{}", cmp_size.stdout);
     assert_eq!(env_json(&cmp_size)["error"]["code"], "compare.size");
-    assert!(env_json(&cmp_size)["error"]["next"].as_str().unwrap().contains("--fit"));
+    assert!(
+        env_json(&cmp_size)["error"]["next"]
+            .as_str()
+            .unwrap()
+            .contains("--fit")
+    );
 
     let cmp_fit = run_rendom(
         &[
@@ -886,7 +1078,11 @@ fn size_sheet_four_sheet_forms_compare_and_variants_match_agent_workflow_and_con
 
     let log_out = run_rendom(&["scene", "log", "--since", "0"], Some(dir.path()));
     let log_env = env_json(&log_out);
-    let last_rev = log_env["data"]["revisions"].as_array().unwrap().last().unwrap();
+    let last_rev = log_env["data"]["revisions"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
     assert_eq!(last_rev["rev"], kept_rev);
     assert_eq!(last_rev["by"], "anna");
     assert_eq!(last_rev["command"], "variant keep bright_sun");
@@ -910,7 +1106,12 @@ fn size_sheet_four_sheet_forms_compare_and_variants_match_agent_workflow_and_con
     let cr_env = env_json(&cmp_revs);
     assert_eq!(cr_env["data"]["a"], "rev 1");
     assert_eq!(cr_env["data"]["b"], "rev 2");
-    assert!(cr_env["data"]["largest_difference"]["value"].as_f64().unwrap() > 0.05);
+    assert!(
+        cr_env["data"]["largest_difference"]["value"]
+            .as_f64()
+            .unwrap()
+            > 0.05
+    );
 }
 
 // =========================================================================
@@ -927,15 +1128,43 @@ fn tower_scene_still_gives_identical_frames() {
     let o2 = out2.to_string_lossy().to_string();
 
     let r1 = run_rendom(
-        &["frame", "--scene", &scene_str, "--at", "96f", "--samples", "4", "--out", &o1],
+        &[
+            "frame",
+            "--scene",
+            &scene_str,
+            "--at",
+            "96f",
+            "--samples",
+            "4",
+            "--out",
+            &o1,
+        ],
         None,
     );
-    assert_eq!(r1.code, 0, "tower frame 1 failed:\n{}\n{}", r1.stdout, r1.stderr);
+    assert_eq!(
+        r1.code, 0,
+        "tower frame 1 failed:\n{}\n{}",
+        r1.stdout, r1.stderr
+    );
     let r2 = run_rendom(
-        &["frame", "--scene", &scene_str, "--at", "96f", "--samples", "4", "--out", &o2],
+        &[
+            "frame",
+            "--scene",
+            &scene_str,
+            "--at",
+            "96f",
+            "--samples",
+            "4",
+            "--out",
+            &o2,
+        ],
         None,
     );
-    assert_eq!(r2.code, 0, "tower frame 2 failed:\n{}\n{}", r2.stdout, r2.stderr);
+    assert_eq!(
+        r2.code, 0,
+        "tower frame 2 failed:\n{}\n{}",
+        r2.stdout, r2.stderr
+    );
 
     let img1 = read_png(&out1).unwrap();
     let img2 = read_png(&out2).unwrap();
@@ -972,8 +1201,14 @@ fn soaked_knob_window_presets_multi_look_shorthand_and_scene_show_defaults() {
     );
     let mut wet_slate = orig.slate;
     rendom_shading::params::apply_soaked(&mut wet_slate, 0, 0.6).unwrap();
-    assert!(wet_slate.wet_from < 0.0, "soaked=0.6 must wet vertical walls too");
-    assert!(wet_slate.wet_flat > orig.slate.wet_flat, "soaked=0.6 must raise wet_flat to prevent sparkle");
+    assert!(
+        wet_slate.wet_from < 0.0,
+        "soaked=0.6 must wet vertical walls too"
+    );
+    assert!(
+        wet_slate.wet_flat > orig.slate.wet_flat,
+        "soaked=0.6 must raise wet_flat to prevent sparkle"
+    );
 
     // 2. `wet_slate` and `wet_rock` presets use `soaked`; window presets are calibrated non-red
     for name in ["wet_slate", "wet_rock"] {
@@ -1024,16 +1259,34 @@ fn soaked_knob_window_presets_multi_look_shorthand_and_scene_show_defaults() {
     let obj_tint = &show_obj_env["data"]["table_colour_tint"];
     assert_eq!(obj_tint["object"], "tower_windows_lit");
     assert_eq!(obj_tint["rows"], 27);
-    assert!(obj_tint["mean"][2].as_f64().unwrap() < 0.1, "expected orange mean tint: {obj_tint}");
-    assert!(obj_tint["clear"].as_str().unwrap().contains("rendom table set"));
+    assert!(
+        obj_tint["mean"][2].as_f64().unwrap() < 0.1,
+        "expected orange mean tint: {obj_tint}"
+    );
+    assert!(
+        obj_tint["clear"]
+            .as_str()
+            .unwrap()
+            .contains("rendom table set")
+    );
 
-    let show_look = run_rendom(&["scene", "show", "--scene", &tower_str, "tower_pane"], None);
+    let show_look = run_rendom(
+        &["scene", "show", "--scene", &tower_str, "tower_pane"],
+        None,
+    );
     assert_eq!(show_look.code, 0, "{}", show_look.stdout);
     let show_look_env = env_json(&show_look);
-    let look_tints = show_look_env["data"]["table_colour_tints"].as_array().unwrap();
+    let look_tints = show_look_env["data"]["table_colour_tints"]
+        .as_array()
+        .unwrap();
     assert_eq!(look_tints.len(), 1);
     assert_eq!(look_tints[0]["object"], "tower_windows_lit");
-    assert!(look_tints[0]["clear"].as_str().unwrap().contains("rendom table set"));
+    assert!(
+        look_tints[0]["clear"]
+            .as_str()
+            .unwrap()
+            .contains("rendom table set")
+    );
 
     // 3. Multi-look knob sheet, wildcard & shorthand paths in `scene set` and `variant new`,
     //    and `scene show <look>` with defaults included and marked
@@ -1061,8 +1314,16 @@ fn soaked_knob_window_presets_multi_look_shorthand_and_scene_show_defaults() {
             {"name": "s1", "from": 0, "to": 1, "camera": [{"at": 0, "pos": [0, -18, 5], "target": [0, 0, 3], "vfov": 35}]}
         ]
     });
-    std::fs::write(dir.path().join("scene.json"), serde_json::to_string_pretty(&scene_json).unwrap()).unwrap();
-    std::fs::write(dir.path().join("time.json"), r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
+    std::fs::write(
+        dir.path().join("scene.json"),
+        serde_json::to_string_pretty(&scene_json).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("time.json"),
+        r#"{"rate":[24,1],"end":48000,"strikes":{}}"#,
+    )
+    .unwrap();
 
     // `scene show slate_a` includes values in force with defaults marked
     let show = run_rendom(&["scene", "show", "slate_a"], Some(dir.path()));
@@ -1093,7 +1354,13 @@ fn soaked_knob_window_presets_multi_look_shorthand_and_scene_show_defaults() {
     );
     assert_eq!(ks.code, 0, "{}\n{}", ks.stdout, ks.stderr);
     let ks_env = env_json(&ks);
-    assert_eq!(ks_env["data"]["knob"]["set_paths"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        ks_env["data"]["knob"]["set_paths"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
     assert!(ks_env["data"]["max_low_high_diff"].as_f64().unwrap() > 0.05);
 
     // Wildcard `--set looks.slate_*.values.soaked 0.6` and shorthand `slate_a.wet_from -0.2` in `variant new`
@@ -1114,9 +1381,21 @@ fn soaked_knob_window_presets_multi_look_shorthand_and_scene_show_defaults() {
     assert_eq!(vnew.code, 0, "{}", vnew.stdout);
     let vnew_env = env_json(&vnew);
     let differs = vnew_env["data"]["differs"].as_array().unwrap();
-    assert!(differs.iter().any(|d| d["what"] == "looks.slate_a.values.soaked" && d["to"] == 0.6));
-    assert!(differs.iter().any(|d| d["what"] == "looks.slate_b.values.soaked" && d["to"] == 0.6));
-    assert!(differs.iter().any(|d| d["what"] == "looks.slate_a.values.wet_from" && d["to"] == -0.2));
+    assert!(
+        differs
+            .iter()
+            .any(|d| d["what"] == "looks.slate_a.values.soaked" && d["to"] == 0.6)
+    );
+    assert!(
+        differs
+            .iter()
+            .any(|d| d["what"] == "looks.slate_b.values.soaked" && d["to"] == 0.6)
+    );
+    assert!(
+        differs
+            .iter()
+            .any(|d| d["what"] == "looks.slate_a.values.wet_from" && d["to"] == -0.2)
+    );
 
     // Shorthand `slate_a.wet_from -0.3` and wildcard `looks.slate_*.values.soaked 0.6` in `scene set`
     let sset = run_rendom(
@@ -1151,10 +1430,21 @@ fn soaked_knob_window_presets_multi_look_shorthand_and_scene_show_defaults() {
 fn motion_command_soaked_presets_and_scene_new_draw_at_once() {
     // 1. `scene new` followed immediately by `frame` (even without `--scene`) draws without another command.
     let new_dir = tempfile::tempdir().unwrap();
-    let created = run_rendom(&["scene", "new", "--name", "at_once", "--by", "laban"], Some(new_dir.path()));
+    let created = run_rendom(
+        &["scene", "new", "--name", "at_once", "--by", "laban"],
+        Some(new_dir.path()),
+    );
     assert_eq!(created.code, 0, "{}", created.stdout);
     let drawn = run_rendom(
-        &["frame", "--at", "0f", "--samples", "4", "--out", "out/f0.png"],
+        &[
+            "frame",
+            "--at",
+            "0f",
+            "--samples",
+            "4",
+            "--out",
+            "out/f0.png",
+        ],
         Some(new_dir.path()),
     );
     assert_eq!(drawn.code, 0, "{}\n{}", drawn.stdout, drawn.stderr);
@@ -1186,15 +1476,33 @@ fn motion_command_soaked_presets_and_scene_new_draw_at_once() {
                 {"name": "s1", "from": 0, "to": 1, "camera": [{"at": 0, "pos": [0, -11, 3.2], "target": [0, 0, 2.5], "vfov": 35}]}
             ]
         });
-        std::fs::write(dir.path().join("scene.json"), serde_json::to_string_pretty(&scene_json).unwrap()).unwrap();
-        std::fs::write(dir.path().join("time.json"), r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
+        std::fs::write(
+            dir.path().join("scene.json"),
+            serde_json::to_string_pretty(&scene_json).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("time.json"),
+            r#"{"rate":[24,1],"end":48000,"strikes":{}}"#,
+        )
+        .unwrap();
 
         // Preset-only byte invariance: rendering `preset: dry_slate/wet_slate` matches the
         // explicit preset values byte-for-byte.
         if label != "plain_slate" {
             let p_a = dir.path().join("out/preset_only.png");
             let r_a = run_rendom(
-                &["frame", "--scene", "scene.json", "--at", "0f", "--samples", "4", "--out", p_a.to_str().unwrap()],
+                &[
+                    "frame",
+                    "--scene",
+                    "scene.json",
+                    "--at",
+                    "0f",
+                    "--samples",
+                    "4",
+                    "--out",
+                    p_a.to_str().unwrap(),
+                ],
                 Some(dir.path()),
             );
             assert_eq!(r_a.code, 0, "{label}: {}\n{}", r_a.stdout, r_a.stderr);
@@ -1205,13 +1513,31 @@ fn motion_command_soaked_presets_and_scene_new_draw_at_once() {
                 "kind": preset.kind,
                 "values": preset.values_json(),
             });
-            std::fs::write(dir.path().join("explicit.json"), serde_json::to_string_pretty(&explicit).unwrap()).unwrap();
+            std::fs::write(
+                dir.path().join("explicit.json"),
+                serde_json::to_string_pretty(&explicit).unwrap(),
+            )
+            .unwrap();
             let p_b = dir.path().join("out/explicit.png");
             let r_b = run_rendom(
-                &["frame", "--scene", "explicit.json", "--at", "0f", "--samples", "4", "--out", p_b.to_str().unwrap()],
+                &[
+                    "frame",
+                    "--scene",
+                    "explicit.json",
+                    "--at",
+                    "0f",
+                    "--samples",
+                    "4",
+                    "--out",
+                    p_b.to_str().unwrap(),
+                ],
                 Some(dir.path()),
             );
-            assert_eq!(r_b.code, 0, "{label} explicit: {}\n{}", r_b.stdout, r_b.stderr);
+            assert_eq!(
+                r_b.code, 0,
+                "{label} explicit: {}\n{}",
+                r_b.stdout, r_b.stderr
+            );
             assert_eq!(
                 std::fs::read(&p_a).unwrap(),
                 std::fs::read(&p_b).unwrap(),
@@ -1222,7 +1548,19 @@ fn motion_command_soaked_presets_and_scene_new_draw_at_once() {
         // Sweep soaked 0, 0.5, 1: all three must be clearly different (`barely_visible == false`)
         // and each pair (0 vs 0.5, 0.5 vs 1) must differ on the stone block itself.
         let ks = run_rendom(
-            &["sheet", "--knob", "stone.soaked", "--values", "0,0.5,1", "--at", "0f", "--samples", "4", "--out", "out/soaked.png"],
+            &[
+                "sheet",
+                "--knob",
+                "stone.soaked",
+                "--values",
+                "0,0.5,1",
+                "--at",
+                "0f",
+                "--samples",
+                "4",
+                "--out",
+                "out/soaked.png",
+            ],
             Some(dir.path()),
         );
         assert_eq!(ks.code, 0, "{label} sheet: {}\n{}", ks.stdout, ks.stderr);
@@ -1239,20 +1577,47 @@ fn motion_command_soaked_presets_and_scene_new_draw_at_once() {
         let mut frames = Vec::new();
         for (i, val) in ["0", "0.5", "1"].iter().enumerate() {
             let set = run_rendom(
-                &["scene", "set", "looks.stone.values.soaked", val, "--by", "laban"],
+                &[
+                    "scene",
+                    "set",
+                    "looks.stone.values.soaked",
+                    val,
+                    "--by",
+                    "laban",
+                ],
                 Some(dir.path()),
             );
             assert_eq!(set.code, 0, "{label} set {val}: {}", set.stdout);
             let out = dir.path().join(format!("out/s_{i}.png"));
             let fr = run_rendom(
-                &["frame", "--scene", "scene.json", "--at", "0f", "--samples", "4", "--out", out.to_str().unwrap()],
+                &[
+                    "frame",
+                    "--scene",
+                    "scene.json",
+                    "--at",
+                    "0f",
+                    "--samples",
+                    "4",
+                    "--out",
+                    out.to_str().unwrap(),
+                ],
                 Some(dir.path()),
             );
-            assert_eq!(fr.code, 0, "{label} frame {val}: {}\n{}", fr.stdout, fr.stderr);
+            assert_eq!(
+                fr.code, 0,
+                "{label} frame {val}: {}\n{}",
+                fr.stdout, fr.stderr
+            );
             frames.push(std::fs::read(&out).unwrap());
         }
-        assert_ne!(frames[0], frames[1], "{label}: soaked 0 and 0.5 must produce different frames");
-        assert_ne!(frames[1], frames[2], "{label}: soaked 0.5 and 1 must produce different frames");
+        assert_ne!(
+            frames[0], frames[1],
+            "{label}: soaked 0 and 0.5 must produce different frames"
+        );
+        assert_ne!(
+            frames[1], frames[2],
+            "{label}: soaked 0.5 and 1 must produce different frames"
+        );
     }
 
     // 3. Four motion cases (box, group, copy of a part, wall of pieces): one command makes each
@@ -1291,16 +1656,47 @@ fn motion_command_soaked_presets_and_scene_new_draw_at_once() {
             {"name": "main", "from": 0, "to": 2, "camera": [{"at": 0, "pos": [0, -14, 3.5], "target": [0, 0, 1.5], "vfov": 35}]}
         ]
     });
-    std::fs::write(dir.path().join("scene.json"), serde_json::to_string_pretty(&scene_json).unwrap()).unwrap();
-    let take_over = run_rendom(&["scene", "new", "scene.json", "--by", "laban"], Some(dir.path()));
+    std::fs::write(
+        dir.path().join("scene.json"),
+        serde_json::to_string_pretty(&scene_json).unwrap(),
+    )
+    .unwrap();
+    let take_over = run_rendom(
+        &["scene", "new", "scene.json", "--by", "laban"],
+        Some(dir.path()),
+    );
     assert_eq!(take_over.code, 0, "{}", take_over.stdout);
-    assert_eq!(run_rendom(&["clock", "set", "end", "2", "--by", "laban"], Some(dir.path())).code, 0);
-    assert_eq!(run_rendom(&["clock", "set", "beat", "--at", "1.0", "--by", "laban"], Some(dir.path())).code, 0);
+    assert_eq!(
+        run_rendom(
+            &["clock", "set", "end", "2", "--by", "laban"],
+            Some(dir.path())
+        )
+        .code,
+        0
+    );
+    assert_eq!(
+        run_rendom(
+            &["clock", "set", "beat", "--at", "1.0", "--by", "laban"],
+            Some(dir.path())
+        )
+        .code,
+        0
+    );
     let wall_r = run_rendom(
         &[
-            "table", "make", "brickwall", "--builtin", "wall",
-            "class=wall", "size=[3.6,0.5,1.8]", "at=[0,3,0.9]", "look=stone",
-            "--scene", "scene.json", "--by", "laban",
+            "table",
+            "make",
+            "brickwall",
+            "--builtin",
+            "wall",
+            "class=wall",
+            "size=[3.6,0.5,1.8]",
+            "at=[0,3,0.9]",
+            "look=stone",
+            "--scene",
+            "scene.json",
+            "--by",
+            "laban",
         ],
         Some(dir.path()),
     );
@@ -1309,7 +1705,17 @@ fn motion_command_soaked_presets_and_scene_new_draw_at_once() {
     // Baseline frame at `beat` WITHOUT any movement.
     let base_out = dir.path().join("out/base_beat.png");
     let base_r = run_rendom(
-        &["frame", "--scene", "scene.json", "--at", "beat", "--samples", "4", "--out", base_out.to_str().unwrap()],
+        &[
+            "frame",
+            "--scene",
+            "scene.json",
+            "--at",
+            "beat",
+            "--samples",
+            "4",
+            "--out",
+            base_out.to_str().unwrap(),
+        ],
         Some(dir.path()),
     );
     assert_eq!(base_r.code, 0, "{}\n{}", base_r.stdout, base_r.stderr);
@@ -1317,10 +1723,56 @@ fn motion_command_soaked_presets_and_scene_new_draw_at_once() {
 
     // Add movement to all four targets with one command each!
     for cmd in [
-        vec!["scene", "motion", "add", "lantern", "arrival", "land=beat", "flight=0.6", "from=[8,0,6]", "spin=[1,0.5,-1]", "--by", "laban"],
-        vec!["scene", "motion", "add", "stones", "arrival", "land=beat", "flight=0.5", "from=[-8,0,6]", "spread=0.4", "--by", "laban"],
-        vec!["scene", "motion", "add", "post", "arrival", "land=beat", "flight=0.6", "from=[0,0,8]", "--by", "laban"],
-        vec!["scene", "motion", "add", "brickwall", "arrival", "land=beat", "flight=0.5", "spread=0.4", "--by", "laban"],
+        vec![
+            "scene",
+            "motion",
+            "add",
+            "lantern",
+            "arrival",
+            "land=beat",
+            "flight=0.6",
+            "from=[8,0,6]",
+            "spin=[1,0.5,-1]",
+            "--by",
+            "laban",
+        ],
+        vec![
+            "scene",
+            "motion",
+            "add",
+            "stones",
+            "arrival",
+            "land=beat",
+            "flight=0.5",
+            "from=[-8,0,6]",
+            "spread=0.4",
+            "--by",
+            "laban",
+        ],
+        vec![
+            "scene",
+            "motion",
+            "add",
+            "post",
+            "arrival",
+            "land=beat",
+            "flight=0.6",
+            "from=[0,0,8]",
+            "--by",
+            "laban",
+        ],
+        vec![
+            "scene",
+            "motion",
+            "add",
+            "brickwall",
+            "arrival",
+            "land=beat",
+            "flight=0.5",
+            "spread=0.4",
+            "--by",
+            "laban",
+        ],
     ] {
         let r = run_rendom(&cmd, Some(dir.path()));
         assert_eq!(r.code, 0, "{cmd:?}: {}\n{}", r.stdout, r.stderr);
@@ -1329,15 +1781,39 @@ fn motion_command_soaked_presets_and_scene_new_draw_at_once() {
     // Mid-flight frame differs from rest; strike frame at `beat` is BYTE-IDENTICAL to baseline!
     let mid_out = dir.path().join("out/mid.png");
     let mid_r = run_rendom(
-        &["frame", "--scene", "scene.json", "--at", "16f", "--samples", "4", "--out", mid_out.to_str().unwrap()],
+        &[
+            "frame",
+            "--scene",
+            "scene.json",
+            "--at",
+            "16f",
+            "--samples",
+            "4",
+            "--out",
+            mid_out.to_str().unwrap(),
+        ],
         Some(dir.path()),
     );
     assert_eq!(mid_r.code, 0, "{}\n{}", mid_r.stdout, mid_r.stderr);
-    assert_ne!(std::fs::read(&mid_out).unwrap(), base_bytes, "mid-flight frame must show motion");
+    assert_ne!(
+        std::fs::read(&mid_out).unwrap(),
+        base_bytes,
+        "mid-flight frame must show motion"
+    );
 
     let beat_out = dir.path().join("out/moving_beat.png");
     let beat_r = run_rendom(
-        &["frame", "--scene", "scene.json", "--at", "beat", "--samples", "4", "--out", beat_out.to_str().unwrap()],
+        &[
+            "frame",
+            "--scene",
+            "scene.json",
+            "--at",
+            "beat",
+            "--samples",
+            "4",
+            "--out",
+            beat_out.to_str().unwrap(),
+        ],
         Some(dir.path()),
     );
     assert_eq!(beat_r.code, 0, "{}\n{}", beat_r.stdout, beat_r.stderr);

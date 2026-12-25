@@ -191,7 +191,9 @@ impl Unfolded {
         {
             return Err(refused(
                 "scene.unknown_key",
-                format!("{name}: unknown field `{key}` in \"made_by\"; allowed: script or builtin, with"),
+                format!(
+                    "{name}: unknown field `{key}` in \"made_by\"; allowed: script or builtin, with"
+                ),
                 FORM,
             ));
         }
@@ -675,6 +677,7 @@ impl Plan {
             name: layout.name,
             frame: [1, 1],
             seed: layout.seed,
+            speed: layout.speed,
             film: layout.film,
             objects,
             models: layout.models,

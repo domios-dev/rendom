@@ -98,7 +98,10 @@ pub fn summarize(
                 return Err(Error::new(
                     Failure::NotFound,
                     "scene.unknown_name",
-                    format!("no object or group \"{name}\"; nearest: {}", near.join(", ")),
+                    format!(
+                        "no object or group \"{name}\"; nearest: {}",
+                        near.join(", ")
+                    ),
                     "rendom scene show",
                 ));
             }
@@ -112,14 +115,7 @@ pub fn summarize(
         let screen = cam
             .as_ref()
             .and_then(|c| project_boxes_camera(&[object_world_box(o)], c, aspect))
-            .map(|s| {
-                [
-                    round1(s.x0),
-                    round1(s.y0),
-                    round1(s.x1),
-                    round1(s.y1),
-                ]
-            });
+            .map(|s| [round1(s.x0), round1(s.y0), round1(s.x1), round1(s.y1)]);
         let moves = describe_moves(o);
         objects.push(ObjectSummary {
             name: o.name.clone(),

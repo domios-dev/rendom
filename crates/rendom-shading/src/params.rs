@@ -65,12 +65,20 @@ impl Field {
     pub fn to_knob(&self, column: usize, fine: bool) -> rendom_core::Knob {
         let default = self.defaults[column];
         let knob = match self.kind {
-            Kind::Number => {
-                rendom_core::Knob::number(self.name, self.unit, [self.min, self.max], default[0], self.help)
-            }
-            Kind::Colour => {
-                rendom_core::Knob::three(self.name, self.unit, [self.min, self.max], default, self.help)
-            }
+            Kind::Number => rendom_core::Knob::number(
+                self.name,
+                self.unit,
+                [self.min, self.max],
+                default[0],
+                self.help,
+            ),
+            Kind::Colour => rendom_core::Knob::three(
+                self.name,
+                self.unit,
+                [self.min, self.max],
+                default,
+                self.help,
+            ),
         };
         if fine { knob.fine() } else { knob }
     }
@@ -665,21 +673,145 @@ pub fn apply_soaked(stone: &mut Stone, column: usize, amount: f32) -> Result<(),
     // from trial v4_wet_gold with higher wet_flat and calmer wet_roughness so the wall foot does
     // not sparkle).
     const SLATE_KNOTS: [Knot; 5] = [
-        Knot { wet: 0.90, wet_from:  0.45, wet_to:  0.90, wet_patches: 0.50, wet_size: 0.24, wet_roughness: 0.24, wet_dark: 0.45, wet_flat: 0.35, roughness: 0.66, chalk: 0.45, mirror: 0.045 },
-        Knot { wet: 0.94, wet_from: -0.22, wet_to:  0.55, wet_patches: 0.50, wet_size: 0.50, wet_roughness: 0.24, wet_dark: 0.48, wet_flat: 0.48, roughness: 0.54, chalk: 0.34, mirror: 0.048 },
-        Knot { wet: 0.98, wet_from: -0.38, wet_to:  0.28, wet_patches: 0.40, wet_size: 0.70, wet_roughness: 0.20, wet_dark: 0.54, wet_flat: 0.62, roughness: 0.43, chalk: 0.22, mirror: 0.053 },
-        Knot { wet: 1.00, wet_from: -0.55, wet_to:  0.06, wet_patches: 0.28, wet_size: 0.90, wet_roughness: 0.15, wet_dark: 0.62, wet_flat: 0.76, roughness: 0.32, chalk: 0.12, mirror: 0.060 },
-        Knot { wet: 1.00, wet_from: -0.85, wet_to: -0.15, wet_patches: 0.12, wet_size: 1.15, wet_roughness: 0.10, wet_dark: 0.70, wet_flat: 0.88, roughness: 0.20, chalk: 0.04, mirror: 0.068 },
+        Knot {
+            wet: 0.90,
+            wet_from: 0.45,
+            wet_to: 0.90,
+            wet_patches: 0.50,
+            wet_size: 0.24,
+            wet_roughness: 0.24,
+            wet_dark: 0.45,
+            wet_flat: 0.35,
+            roughness: 0.66,
+            chalk: 0.45,
+            mirror: 0.045,
+        },
+        Knot {
+            wet: 0.94,
+            wet_from: -0.22,
+            wet_to: 0.55,
+            wet_patches: 0.50,
+            wet_size: 0.50,
+            wet_roughness: 0.24,
+            wet_dark: 0.48,
+            wet_flat: 0.48,
+            roughness: 0.54,
+            chalk: 0.34,
+            mirror: 0.048,
+        },
+        Knot {
+            wet: 0.98,
+            wet_from: -0.38,
+            wet_to: 0.28,
+            wet_patches: 0.40,
+            wet_size: 0.70,
+            wet_roughness: 0.20,
+            wet_dark: 0.54,
+            wet_flat: 0.62,
+            roughness: 0.43,
+            chalk: 0.22,
+            mirror: 0.053,
+        },
+        Knot {
+            wet: 1.00,
+            wet_from: -0.55,
+            wet_to: 0.06,
+            wet_patches: 0.28,
+            wet_size: 0.90,
+            wet_roughness: 0.15,
+            wet_dark: 0.62,
+            wet_flat: 0.76,
+            roughness: 0.32,
+            chalk: 0.12,
+            mirror: 0.060,
+        },
+        Knot {
+            wet: 1.00,
+            wet_from: -0.85,
+            wet_to: -0.15,
+            wet_patches: 0.12,
+            wet_size: 1.15,
+            wet_roughness: 0.10,
+            wet_dark: 0.70,
+            wet_flat: 0.88,
+            roughness: 0.20,
+            chalk: 0.04,
+            mirror: 0.068,
+        },
     ];
     const ROCK_KNOTS: [Knot; 5] = [
-        Knot { wet: 0.50, wet_from:  0.45, wet_to:  0.90, wet_patches: 0.60, wet_size: 1.50, wet_roughness: 0.45, wet_dark: 0.45, wet_flat: 0.35, roughness: 0.85, chalk: 0.60, mirror: 0.040 },
-        Knot { wet: 0.72, wet_from: -0.18, wet_to:  0.58, wet_patches: 0.54, wet_size: 1.50, wet_roughness: 0.32, wet_dark: 0.50, wet_flat: 0.48, roughness: 0.68, chalk: 0.44, mirror: 0.045 },
-        Knot { wet: 0.88, wet_from: -0.34, wet_to:  0.30, wet_patches: 0.42, wet_size: 1.50, wet_roughness: 0.22, wet_dark: 0.56, wet_flat: 0.60, roughness: 0.52, chalk: 0.28, mirror: 0.052 },
-        Knot { wet: 0.96, wet_from: -0.52, wet_to:  0.10, wet_patches: 0.28, wet_size: 1.50, wet_roughness: 0.15, wet_dark: 0.64, wet_flat: 0.74, roughness: 0.36, chalk: 0.14, mirror: 0.060 },
-        Knot { wet: 1.00, wet_from: -0.80, wet_to: -0.15, wet_patches: 0.12, wet_size: 1.50, wet_roughness: 0.09, wet_dark: 0.72, wet_flat: 0.86, roughness: 0.22, chalk: 0.04, mirror: 0.070 },
+        Knot {
+            wet: 0.50,
+            wet_from: 0.45,
+            wet_to: 0.90,
+            wet_patches: 0.60,
+            wet_size: 1.50,
+            wet_roughness: 0.45,
+            wet_dark: 0.45,
+            wet_flat: 0.35,
+            roughness: 0.85,
+            chalk: 0.60,
+            mirror: 0.040,
+        },
+        Knot {
+            wet: 0.72,
+            wet_from: -0.18,
+            wet_to: 0.58,
+            wet_patches: 0.54,
+            wet_size: 1.50,
+            wet_roughness: 0.32,
+            wet_dark: 0.50,
+            wet_flat: 0.48,
+            roughness: 0.68,
+            chalk: 0.44,
+            mirror: 0.045,
+        },
+        Knot {
+            wet: 0.88,
+            wet_from: -0.34,
+            wet_to: 0.30,
+            wet_patches: 0.42,
+            wet_size: 1.50,
+            wet_roughness: 0.22,
+            wet_dark: 0.56,
+            wet_flat: 0.60,
+            roughness: 0.52,
+            chalk: 0.28,
+            mirror: 0.052,
+        },
+        Knot {
+            wet: 0.96,
+            wet_from: -0.52,
+            wet_to: 0.10,
+            wet_patches: 0.28,
+            wet_size: 1.50,
+            wet_roughness: 0.15,
+            wet_dark: 0.64,
+            wet_flat: 0.74,
+            roughness: 0.36,
+            chalk: 0.14,
+            mirror: 0.060,
+        },
+        Knot {
+            wet: 1.00,
+            wet_from: -0.80,
+            wet_to: -0.15,
+            wet_patches: 0.12,
+            wet_size: 1.50,
+            wet_roughness: 0.09,
+            wet_dark: 0.72,
+            wet_flat: 0.86,
+            roughness: 0.22,
+            chalk: 0.04,
+            mirror: 0.070,
+        },
     ];
 
-    let knots = if column == 2 { &ROCK_KNOTS } else { &SLATE_KNOTS };
+    let knots = if column == 2 {
+        &ROCK_KNOTS
+    } else {
+        &SLATE_KNOTS
+    };
     let scaled = (amount * 4.0).clamp(0.0, 4.0);
     let idx = (scaled.floor() as usize).min(3);
     let t = scaled - idx as f32;

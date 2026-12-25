@@ -170,7 +170,9 @@ impl Values {
         });
         let copies = world.groups.iter().filter(|group| group.copies);
         let rows = copies.flat_map(|group| group.first..group.first + group.table.rows() as u32);
-        let rows = asked.contains(COPY_ROWS).then(|| rows.collect::<Vec<u32>>());
+        let rows = asked
+            .contains(COPY_ROWS)
+            .then(|| rows.collect::<Vec<u32>>());
         let rows = rows.map(|rows| gpu.upload(COPY_ROWS, &rows).map_err(of_card));
         Ok(Self {
             all: all.collect::<Result<_, Error>>()?,

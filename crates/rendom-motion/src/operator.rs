@@ -499,7 +499,10 @@ impl Graph {
             if node.operator.as_str() == crate::simulate::SIMULATE && i + 1 < self.nodes.len() {
                 errors.push(refused(
                     "operator.simulate_last",
-                    format!("\"{}\" is simulated, and another node comes after it", node.name),
+                    format!(
+                        "\"{}\" is simulated, and another node comes after it",
+                        node.name
+                    ),
                     "make it the last node; nothing can move a piece on from its pile yet",
                 ));
             }
@@ -584,12 +587,11 @@ fn parameters(node: &Node, operator: &Operator) -> Vec<Error> {
         .keys()
         .filter(|name| !operator.parameters.contains_key(name))
     {
-        let nearest = nearest_names(
-            name.as_str(),
-            operator.parameters.keys().map(Name::as_str),
-        );
+        let nearest = nearest_names(name.as_str(), operator.parameters.keys().map(Name::as_str));
         let hint = match nearest.first() {
-            Some(best) => format!("nearest parameter: \"{best}\"; take one of these names, or remove it from the node"),
+            Some(best) => format!(
+                "nearest parameter: \"{best}\"; take one of these names, or remove it from the node"
+            ),
             None => "remove it from the node".to_owned(),
         };
         errors.push(refused(

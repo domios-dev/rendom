@@ -25,7 +25,10 @@ pub fn temp_path_for(final_path: &Path) -> Result<PathBuf, OutputError> {
         .ok_or_else(|| {
             OutputError::new(
                 OutputErrorCode::OutputInvalidPath,
-                format!("output path '{}' has no valid file name", final_path.display()),
+                format!(
+                    "output path '{}' has no valid file name",
+                    final_path.display()
+                ),
                 "Provide a file path ending in a valid UTF-8 filename (e.g. f_00000.png).",
                 Some(final_path.to_path_buf()),
             )
@@ -96,19 +99,21 @@ where
     if let Err(err) = rendom_files::replace(&tmp_path, final_path) {
         let _ = fs::remove_file(&tmp_path);
         let mapped = OutputError::from_io(err, final_path, "atomic rename into final path");
-        return Err(if matches!(
-            mapped.code,
-            OutputErrorCode::OutputDiskFull | OutputErrorCode::OutputPermissionDenied
-        ) {
-            mapped
-        } else {
-            OutputError::new(
-                OutputErrorCode::OutputAtomicCommitFailed,
-                mapped.message,
-                "Ensure the target path is not a directory or locked by another process, then retry.",
-                Some(final_path.to_path_buf()),
-            )
-        });
+        return Err(
+            if matches!(
+                mapped.code,
+                OutputErrorCode::OutputDiskFull | OutputErrorCode::OutputPermissionDenied
+            ) {
+                mapped
+            } else {
+                OutputError::new(
+                    OutputErrorCode::OutputAtomicCommitFailed,
+                    mapped.message,
+                    "Ensure the target path is not a directory or locked by another process, then retry.",
+                    Some(final_path.to_path_buf()),
+                )
+            },
+        );
     }
 
     Ok(())
@@ -239,7 +244,10 @@ pub fn cleanup_temp_files(dir: &Path) -> Result<usize, OutputError> {
 pub fn rescue_finished_videos(dir: &Path) -> Result<Vec<PathBuf>, OutputError> {
     let mut rescued = Vec::new();
     for path in dead_temp_files(dir)? {
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
         // `<pid>_<seq>_<name>`
         let wanted = name
             .strip_prefix(TEMP_FILE_PREFIX)
@@ -263,7 +271,11 @@ pub(crate) fn move_to_new_name(from: &Path, final_path: &Path) -> std::io::Resul
     let extension = part(final_path.extension());
     let mut number = 1u32;
     loop {
-        let count = if number == 1 { String::new() } else { number.to_string() };
+        let count = if number == 1 {
+            String::new()
+        } else {
+            number.to_string()
+        };
         let kept = final_path.with_file_name(format!("{stem}.new{count}.{extension}"));
         // The empty file takes the name, so that two processes cannot choose the same one.
         match OpenOptions::new().write(true).create_new(true).open(&kept) {
@@ -342,8 +354,8 @@ fn dead_temp_files(dir: &Path) -> Result<Vec<PathBuf>, OutputError> {
     if !dir.exists() {
         return Ok(found);
     }
-    let entries =
-        fs::read_dir(dir).map_err(|e| OutputError::from_io(e, dir, "read directory for cleanup"))?;
+    let entries = fs::read_dir(dir)
+        .map_err(|e| OutputError::from_io(e, dir, "read directory for cleanup"))?;
     for entry in entries {
         let entry = entry.map_err(|e| OutputError::from_io(e, dir, "iterate directory entry"))?;
         let name = entry.file_name();

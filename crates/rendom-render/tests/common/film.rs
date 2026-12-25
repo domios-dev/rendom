@@ -12,13 +12,18 @@ pub struct Film {
 }
 
 impl Film {
-    /// Writes its shaders. The path plays no part in an identity.
+    /// Writes its shaders into a new folder. The path plays no part in an identity.
     pub fn folder(&self) -> tempfile::TempDir {
         let folder = tempfile::tempdir().unwrap();
-        for (name, text) in &self.files {
-            std::fs::write(folder.path().join(name), text).unwrap();
-        }
+        self.write(folder.path());
         folder
+    }
+
+    /// Writes its shaders over those of a film before it.
+    pub fn write(&self, folder: &std::path::Path) {
+        for (name, text) in &self.files {
+            std::fs::write(folder.join(name), text).unwrap();
+        }
     }
 }
 
@@ -48,6 +53,8 @@ pub fn film() -> Film {
     let blades = json!({"id": {"u32": [1, 2]}, "rest_place": {"vec3": [[0, 0, 0.2], [0.1, 0.05, 0.12]]},
         "full_size": {"vec3": [[0.08, 0.05, 0.4], [0.1, 0.06, 0.24]]}, "colour": {"vec3": [[1, 1, 1], [0.6, 0.9, 0.5]]}});
     let model = |name: &str, look: &str, build: Value| json!([{"name": name, "class": "wall", "size": [0.3, 0.2, 0.4], "at": [0, 0, 0], "look": look, "build": build}]);
+    let motes = json!({"id": {"u32": [1, 2, 3, 4, 5]}, "rest_radius": {"f32": [0.05, 0.04, 0.06, 0.03, 0.05]},
+        "rest_place": {"vec3": [[-0.6, 0, 0.3], [0.3, 0.2, -0.2], [0, -0.4, 0], [0.7, 0.1, 0.4], [-0.2, 0.5, -0.4]]}});
     let scene = json!({"schema": "rendom.scene/1", "name": "small", "frame": [9, 16], "seed": 3, "film": {},
         "models": {"tuft": model("blades", "paint", json!({"kind": "pieces", "table": blades})), "pebble": model("pebble_stone", "stone", json!({"kind": "solid"}))},
         "objects": [
@@ -61,16 +68,20 @@ pub fn film() -> Film {
                 "operators": [{"name": "drop", "operator": "fall", "set": {"at": "crash", "floor": 0}}]}},
             {"name": "box", "class": "wall", "size": [0.4, 0.4, 0.4], "at": [0.2, -1.4, 0.2], "yaw": 30, "look": "paint"},
             {"name": "weeds", "class": "wall", "size": [1.6, 1, 0.4], "at": [-0.2, -1.6, 0.2], "look": "paint", "build": {"kind": "copies", "of": ["tuft", "pebble"], "table": weeds,
-                "operators": [{"name": "open", "operator": "grow", "set": {"land": "tower.up", "flight": 0.3}}]}}],
+                "operators": [{"name": "open", "operator": "grow", "set": {"land": "tower.up", "flight": 0.3}}]}},
+            {"name": "motes", "class": "free", "size": [2, 2, 1], "at": [0, -2, 1], "look": "motes", "build": {"kind": "points", "table": motes,
+                "operators": [{"name": "air", "operator": "noise", "set": {"amount": 0.3}}]}}],
         "looks": {
             "lake": {"kind": "material.water", "values": {"ripple_height": 0.002, "roughness": 0.05}},
             "stone": {"kind": "material.slate", "values": {"snow": 0.1}},
             "tower_stone": {"kind": "material.honey", "values": {"mottle": 0.4}},
             "paint": {"kind": "material.plain", "values": {"colour": [0.5, 0.2, 0.1]}},
             "pane": {"kind": "material.pane", "values": {}},
+            "motes": {"kind": "material.dust", "values": {"bright": 2}},
             "key": {"kind": "light.key", "values": {"direction": [-0.6, -0.8, 0.7], "strength": 1}},
             "lamp": {"kind": "light.spot", "values": {"place": [-3, -2, 5], "target": [0, 0, 1], "strength": 2, "angle": 40, "size": 0.05, "beam": 1}},
             "spark": {"kind": "light.small", "values": {"place": [0.8, -1, 1.2], "strength": 0.4}},
+            "edge": {"kind": "light.rim", "behind": "heap", "values": {"strength": 0.5, "above": 30}},
             "night": {"kind": "light.sky", "values": {"fill": [0.02, 0.03, 0.05]}},
             "fog": {"kind": "air.fog", "values": {"dense": 0.05, "height": 1, "haze": 0.002}},
             "finish": {"kind": "picture.finish", "values": {"grain": 0.0}}},

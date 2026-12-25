@@ -3,6 +3,7 @@
 use crate::quality::Quality;
 use rendom_core::{Digest, FilmTime};
 use rendom_scene::Scene;
+use rendom_sim::Bake;
 
 /// Version of the engine and of its source, for [`FrameInputs::engine`]: `0.1.0 5f1c0b7a9d3e2468`.
 /// It follows from the source files alone, never from the bytes of a program, so two machines or
@@ -23,8 +24,8 @@ pub struct FrameInputs<'a> {
     pub shaders: &'a [(String, Digest)],
     /// How well it is drawn.
     pub quality: &'a Quality,
-    /// Identity of every baked cache that is read, in the order of the scene.
-    pub caches: &'a [Digest],
+    /// Every stored simulation, from [`rendom_sim::Baked::bakes`]. A frame before it begins does not use it.
+    pub caches: &'a [Bake],
     /// The version of the engine's source: [`ENGINE`].
     pub engine: &'a str,
     /// The way ray structures are built and traced: `instances, rebuild, query`. Another way
@@ -65,7 +66,7 @@ impl FrameInputs<'_> {
             ("strikes", &json(&self.time.strikes)),
             ("shaders", &json(&self.shaders)),
             ("quality", &json(self.quality)),
-            ("caches", &json(&self.caches)),
+            ("caches", format!("{:?}", self.caches).as_bytes()),
             ("engine", self.engine.as_bytes()),
             ("tracing", self.tracing.as_bytes()),
         ]))

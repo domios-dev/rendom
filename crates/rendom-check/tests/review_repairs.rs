@@ -55,8 +55,12 @@ fn finding_7_single_nan_fails_every_check() {
             "check_frame must fail on single NaN"
         );
         assert_eq!(
-            check_frame_stats(bad, FrameStatsConfig::default(), FrameStatsLimits::default())
-                .verdict,
+            check_frame_stats(
+                bad,
+                FrameStatsConfig::default(),
+                FrameStatsLimits::default()
+            )
+            .verdict,
             Verdict::Fail,
             "check_frame_stats must fail on single NaN"
         );
@@ -258,16 +262,40 @@ fn parallel_sequence_check_preserves_frame_order_and_matches_single_frame_result
                     vec![80u8; 64 * 64 * 3],
                 )
                 .unwrap();
-                write_png(&path, &flat, PngWriteOptions { sync_to_disk: false, ..Default::default() }).unwrap();
+                write_png(
+                    &path,
+                    &flat,
+                    PngWriteOptions {
+                        sync_to_disk: false,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
             }
             17 => {
                 // Wrong size
                 let small = make_gradient_f32(32, 32).to_srgb_rgb8().unwrap();
-                write_png(&path, &small, PngWriteOptions { sync_to_disk: false, ..Default::default() }).unwrap();
+                write_png(
+                    &path,
+                    &small,
+                    PngWriteOptions {
+                        sync_to_disk: false,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
             }
             _ => {
                 let good = make_gradient_f32(64, 64).to_srgb_rgb8().unwrap();
-                write_png(&path, &good, PngWriteOptions { sync_to_disk: false, ..Default::default() }).unwrap();
+                write_png(
+                    &path,
+                    &good,
+                    PngWriteOptions {
+                        sync_to_disk: false,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
             }
         }
         entries.push((i, i as i64 * 2000, path));
@@ -284,7 +312,10 @@ fn parallel_sequence_check_preserves_frame_order_and_matches_single_frame_result
     let mut seq_findings = Vec::new();
     for (slot, (idx, tick, path)) in entries.iter().enumerate() {
         let single = check_frame_file(path, Some(*idx), Some(*tick), cfg);
-        assert_eq!(par.metrics.per_frame[slot], single.metrics, "mismatch at slot {slot}");
+        assert_eq!(
+            par.metrics.per_frame[slot], single.metrics,
+            "mismatch at slot {slot}"
+        );
         seq_findings.extend(single.findings);
     }
     assert_eq!(par.findings, seq_findings);
@@ -307,7 +338,10 @@ fn boxes(ground: u8, boxes: &[[i32; 5]]) -> Image {
 }
 
 fn blamed(frames: &[Image]) -> Vec<Option<u32>> {
-    let refs: Vec<_> = (0u32..).zip(frames).map(|(i, m)| (i, i64::from(i) * 2000, m)).collect();
+    let refs: Vec<_> = (0u32..)
+        .zip(frames)
+        .map(|(i, m)| (i, i64::from(i) * 2000, m))
+        .collect();
     let result = check_region_glitches(&refs, &[], RegionGlitchConfig::default()).unwrap();
     result.findings.iter().map(|f| f.frame_index).collect()
 }
@@ -332,7 +366,10 @@ fn a_box_moving_a_tenth_of_the_picture_passes_in_every_frame() {
                 })
                 .collect();
             let found = blamed(&frames);
-            assert!(found.is_empty(), "{start:?} {step:?} {size:?} on {ground}: {found:?}");
+            assert!(
+                found.is_empty(),
+                "{start:?} {step:?} {size:?} on {ground}: {found:?}"
+            );
         }
     }
 }

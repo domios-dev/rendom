@@ -47,7 +47,10 @@ pub fn run_rendom(args: &[&str]) -> CliAnswer {
         args
     );
     let envelope: Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
-        panic!("invalid JSON on stdout for {:?}: {e}\nstdout: {stdout}", args)
+        panic!(
+            "invalid JSON on stdout for {:?}: {e}\nstdout: {stdout}",
+            args
+        )
     });
     assert!(
         envelope.get("ok").and_then(Value::as_bool).is_some(),
@@ -58,13 +61,28 @@ pub fn run_rendom(args: &[&str]) -> CliAnswer {
         "envelope missing string command: {envelope}"
     );
     if envelope["ok"] == true {
-        assert!(envelope.get("data").is_some(), "ok envelope missing data: {envelope}");
-        assert!(envelope.get("next").is_some(), "ok envelope missing next: {envelope}");
+        assert!(
+            envelope.get("data").is_some(),
+            "ok envelope missing data: {envelope}"
+        );
+        assert!(
+            envelope.get("next").is_some(),
+            "ok envelope missing next: {envelope}"
+        );
     } else {
         let err = &envelope["error"];
-        assert!(err["code"].as_str().is_some_and(|s| s.contains('.')), "bad error code: {envelope}");
-        assert!(err["message"].as_str().is_some_and(|s| !s.is_empty()), "empty error message: {envelope}");
-        assert!(err["next"].as_str().is_some_and(|s| !s.is_empty()), "empty error next: {envelope}");
+        assert!(
+            err["code"].as_str().is_some_and(|s| s.contains('.')),
+            "bad error code: {envelope}"
+        );
+        assert!(
+            err["message"].as_str().is_some_and(|s| !s.is_empty()),
+            "empty error message: {envelope}"
+        );
+        assert!(
+            err["next"].as_str().is_some_and(|s| !s.is_empty()),
+            "empty error next: {envelope}"
+        );
     }
     CliAnswer {
         code: output.status.code().unwrap_or(-1),

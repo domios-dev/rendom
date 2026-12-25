@@ -29,7 +29,7 @@ Hiding is right in both directions: stones fly in front of and behind the rock, 
 
 **Numbers.** `a / b` is median / 95th percentile. 60 repeats after warm-up; 20 for questions 5 and 7. GPU time comes from timestamps, wall time from the processor's clock around recording, submitting and waiting. Variants take turns frame by frame (A B C A B C), so that the desktop disturbs all of them alike.
 
-**The desktop was in use.** A video player, Wallpaper Engine, Chrome and Discord ran all the time and took about 10 % of the card at full clock. One turn of the desktop costs a frame up to about 5 ms, which is why the 95th percentile of the shortest frames is 2 to 3 times their median. While Blender renders of the film team used the card, the runner waited; series they had touched were thrown away and repeated (`probes/results/log.txt`). Where a difference is smaller than this noise, the text says so.
+**The desktop was in use.** Ordinary desktop programs ran all the time and took about 10 % of the card at full clock. One turn of the desktop costs a frame up to about 5 ms, which is why the 95th percentile of the shortest frames is 2 to 3 times their median. While Blender renders of the film team used the card, the runner waited; series they had touched were thrown away and repeated (`probes/results/log.txt`). Where a difference is smaller than this noise, the text says so.
 
 **The clock is a trap.** This card needs about 6 s of steady work to climb from 1.3 to 2.7 GHz, and falls back when the work has gaps. The same variant costs 8.3 ms in one series and 15.1 ms in another, only because wgpu's work on the processor leaves gaps in the second. So:
 - compare numbers only within one table and one time-sample count, never between tables;
@@ -38,7 +38,7 @@ Hiding is right in both directions: stones fly in front of and behind the rock, 
 
 **Validation.** All Vulkan probes ran with the Khronos validation layer 1.4.370, synchronisation checks included, without a message (`--validate`; exit code 3 if there is one). That the layer really listens was checked with `probes fault`, which makes one deliberate mistake and must fail. The final timings ran without the layer.
 
-**Tools.** Slang 2026.24.2 and the LunarG SDK 1.4.370.0 are unpacked in `C:/Developer/art-engine-refs/tools`, without admin rights. The layer is found through an environment variable of the probe's own process; nothing was registered for other programs. The SDK's installer did leave one entry in the current user's list of installed apps. CMake was not needed.
+**Tools.** Slang 2026.24.2 and the LunarG SDK 1.4.370.0 are unpacked in `../art-engine-refs/tools`, without admin rights. The layer is found through an environment variable of the probe's own process; nothing was registered for other programs. The SDK's installer did leave one entry in the current user's list of installed apps. CMake was not needed.
 
 ### Commands
 
@@ -535,7 +535,7 @@ GLSL (shaderc):
 
 So short submissions are there for other reasons: staying far from the driver's limit of about 2 s, stopping quickly, showing progress. With no cost, 16 ms is enough.
 
-**What would change it:** a desktop that stutters all the same. SIX froze it with OpenGL and full-screen fragment draws; **that case was not measured**, nor was a second program with real work of its own (it would share the card with us), nor whether the owner's video dropped frames. Queue priority "high" was not tried. The limit of 2 s is taken from SIX, not tested.
+**What would change it:** a desktop that stutters all the same. An earlier film froze it with OpenGL and full-screen fragment draws; **that case was not measured**, nor was a second program with real work of its own (it would share the card with us), nor whether the owner's video dropped frames. Queue priority "high" was not tried. The limit of 2 s is taken from the earlier film, not tested.
 
 ## 8. Is the picture the same
 
@@ -722,114 +722,70 @@ Measured on 25 December 2026 on the same card, alone (`card.py alone`), with `ca
 
 Before the engine decided by the size of a pixel, 30,000 rough stones of a mason took 8.5 ms to trace and 4.6 ms for the shadows, 100,000 rough shapes 5.0 and 3.1 ms, measured once each.
 
+## 11. The start of a film
+
+`Renderer::new` for a small film without shaders of its own (49 passes) and with three (50 passes), then one frame of 36 x 64. Test `rendom-render/tests/start.rs`; `EACH=1` lists every pass. Rough: other work ran on the machine. Seconds:
+
+| | Start before | of it Slang | of it pipelines | Start now | of it Slang | of it pipelines |
+|---|---|---|---|---|---|---|
+| Nothing in any cache | 6.8 | 5.5 | 1.2 | 9.8 | 5.3 | 4.4 |
+| The same film again **in a new folder** | 5.7 to 8.5 | 5.6 to 8.2 | 0.03 to 0.22 | **0.11 to 0.24** | 0.06 to 0.09 | 0.02 to 0.13 |
+| With shaders of its own, in a new folder | 5.9 to 7.8 | 5.7 to 7.7 | 0.03 to 0.13 | 0.7 to 2.0 | 0.6 to 1.9 | 0.03 to 0.13 |
+
+- **It was the folder and not the pipelines.** The key of a compiled shader held the path of every folder that is searched, the film's among them. So each film in a new folder compiled the whole engine again, and so did every test in a temporary one. Now a folder on the disk counts by its place in the list. Files that were looked for in vain are looked for again in the new folder.
+- Shaders of the film itself are still compiled once for each folder: the pass names them with their full path, so that an error does.
+- The pipelines of the driver were on the disk already, one file for each hash of a shader. A second store of them in memory would save 0.02 to 0.13 s of a start, so there is none. Such a file now begins with a digest: a damaged one is made anew and never reaches the driver.
+- The first row has more time in the pipelines now. Nothing in the engine explains it; the driver keeps a cache of its own that `RENDOM_CACHE` does not empty, and it may have known more of them in the earlier run. Not examined.
+
 ## The card before and after
 
-Each series logs the load right before it (`probes/results/log.txt`, times in UTC): usually 30 to 45 % at an idle clock of 345 MHz and 70 W, which is about 10 % at full clock. The first reading below was taken while a Blender render of the film team was ending; the runner waited for it. N/A: Windows does not report memory per process.
+Each series logs the load right before it (`probes/results/log.txt`, times in UTC): usually 30 to 45 % at an idle clock of 345 MHz and 70 W, which is about 10 % at full clock. The series began when another render had ended; the runner waited for it.
 
-Before the series:
+The card's own state (RTX 4090, driver 617.42, 24,564 MiB): the list of the programs that were open is left out.
 
-<!-- smi_before -->
-```text
-2026-12-24 20:41:12
-Thu Dec 24 20:41:12 2026       
-+-----------------------------------------------------------------------------------------+
-| NVIDIA-SMI 617.42                 KMD Version: 617.42        CUDA UMD Version: 13.4     |
-+-----------------------------------------+------------------------+----------------------+
-| GPU  Name                  Driver-Model | Bus-Id          Disp.A | Volatile Uncorr. ECC |
-| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
-|                                         |                        |               MIG M. |
-|=========================================+========================+======================|
-|   0  NVIDIA GeForce RTX 4090      WDDM  |   00000000:01:00.0  On |                  Off |
-| 30%   50C    P2            126W /  450W |    5634MiB /  24564MiB |     91%      Default |
-|                                         |                        |                  N/A |
-+-----------------------------------------+------------------------+----------------------+
+## The race for speed
 
-+-----------------------------------------------------------------------------------------+
-| Processes:                                                                              |
-|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
-|        ID   ID                                                               Usage      |
-|=========================================================================================|
-|    0   N/A  N/A            1272    C+G   ....0.4402.55\msedgewebview2.exe      N/A      |
-|    0   N/A  N/A            1516      C   ...mfy\python_embeded\python.exe      N/A      |
-|    0   N/A  N/A            2632    C+G   ...Chrome\Application\chrome.exe      N/A      |
-|    0   N/A  N/A            6860    C+G   ...indows\System32\ShellHost.exe      N/A      |
-|    0   N/A  N/A           11496    C+G   ...lpaper_engine\wallpaper64.exe      N/A      |
-|    0   N/A  N/A           11524    C+G   ...em32\ApplicationFrameHost.exe      N/A      |
-|    0   N/A  N/A           12688    C+G   C:\Windows\explorer.exe               N/A      |
-|    0   N/A  N/A           13032    C+G   ...2txyewy\CrossDeviceResume.exe      N/A      |
-|    0   N/A  N/A           13500    C+G   ...Chrome\Application\chrome.exe      N/A      |
-|    0   N/A  N/A           14968    C+G   ..._cw5n1h2txyewy\SearchHost.exe      N/A      |
-|    0   N/A  N/A           14992    C+G   ...y\StartMenuExperienceHost.exe      N/A      |
-|    0   N/A  N/A           15168    C+G   ...-player\resources\mpv\mpv.exe      N/A      |
-|    0   N/A  N/A           16508    C+G   ...xyewy\ShellExperienceHost.exe      N/A      |
-|    0   N/A  N/A           16700    C+G   ....0.4402.55\msedgewebview2.exe      N/A      |
-|    0   N/A  N/A           18428    C+G   ...SnippingTool\SnippingTool.exe      N/A      |
-|    0   N/A  N/A           18684    C+G   ...IA app\CEF\NVIDIA Overlay.exe      N/A      |
-|    0   N/A  N/A           18956    C+G   ...IA app\CEF\NVIDIA Overlay.exe      N/A      |
-|    0   N/A  N/A           21320    C+G   ...5n1h2txyewy\TextInputHost.exe      N/A      |
-|    0   N/A  N/A           22152    C+G   ...4.5.9-windows-x64\blender.exe      N/A      |
-|    0   N/A  N/A           23244    C+G   ...4.5.9-windows-x64\blender.exe      N/A      |
-|    0   N/A  N/A           29808    C+G   ....0.4402.78\msedgewebview2.exe      N/A      |
-|    0   N/A  N/A           32116    C+G   ...4.5.9-windows-x64\blender.exe      N/A      |
-|    0   N/A  N/A           37712    C+G   ...s\Python\Python312\python.exe      N/A      |
-|    0   N/A  N/A           38120    C+G   ...8bbwe\PhoneExperienceHost.exe      N/A      |
-|    0   N/A  N/A           44376    C+G   ...4__t4vj0pshhgkwm\Telegram.exe      N/A      |
-|    0   N/A  N/A           44796    C+G   ...4.5.9-windows-x64\blender.exe      N/A      |
-|    0   N/A  N/A           46496    C+G   C:\Windows\explorer.exe               N/A      |
-|    0   N/A  N/A           48560    C+G   ...cord\app-1.0.9274\Discord.exe      N/A      |
-|    0   N/A  N/A           48632    C+G   ...ub-player\Kino.pub Player.exe      N/A      |
-+-----------------------------------------------------------------------------------------+
-```
-<!-- /smi_before -->
+Judged by Argus (`tools/bench/bench.py`) under `../art-engine-refs/bench/RULES.md`.
+Frozen test film: `../art-engine-refs/bench/film`, quality `final` (1080x1920, 32 samples baseline), warm `gpu_ms` median of 5 alone on the card (`card.py alone`, turns under 60 s, never while `film-renders.txt` exists).
+References: 1,024 samples (16-bit sRGB PNG + half-float linear EXR) of all four frames and their right neighbours, stored outside the repository at `../art-engine-refs/bench/refs/`.
 
-After:
+| Round | Side | Commit | Idea | beat03 10.0s (240f) ms | beat03 13.7s (329f) ms | beat06b 31.0s (744f) ms | beat12 66.0s (1584f) ms | Sum ms (vs base) | Worst RMS sRGB / lin | Worst neighbour sRGB | Bit-same (alone/row/order/resume) | Bake (ms / MB / payback) | Verdict | Notes / why failed |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 0 | main | `3051586` | baseline (32 samples, start of race) | 903.3 | 910.0 | 2351.2 | 1978.1 | **6142.6** (baseline) | 0.01818 / 0.01319 | 0.02963 | yes | - | BASELINE | Repeatability vs run 2: 1.80% / 0.04% / 0.07% / 0.38% (sum 0.11%) |
+| 1-3+fog | main (`focus=0`) | `0cf81ab` | Euclid R1+R2+R3+R5 + Caravaggio clusters+fog + precise arithmetic (`focus=0`) | 593.3 | 610.1 | 1161.0 | 870.1 | **3234.4** (-47.3%) | 0.01821 / 0.01322 | 0.02957 | yes | - | strict rule failed, accepted by Lovelace | Huge speed gain (-47.3%, bit-same PASS), but `beat06b` sRGB/lin RMS +0.14%/+0.98% & `beat12` +0.27%/+0.28% vs `3051586` (fog-step bias ~0.05/255) |
+| 1-3+focus | main (`focus=1`) | `0cf81ab` | same `0cf81ab` with `finish.focus=1` (22 planned rounds) | 445.6 | 451.0 | 1069.5 | 737.9 | **2704.0** (-56.0%) | 0.01525 / 0.01211 | 0.02847 | yes | - | **PASS** | Faster on all 4 (-50% to -63%), lower sRGB & lin RMS and calmer neighbours on all 4 vs `3051586`; bit-same PASS; 4 adv frames -14%..-54% |
+| 4 | COMPUTE LESS | `f3aa151` | Caravaggio `focus=1, soften=1` (18 rounds, flake-safe matte smoothing) | 381.7 | 378.9 | 867.2 | 602.4 | **2230.1** (-63.7%) | 0.01694 / 0.01289 | 0.02810 | yes | - | **PASS** | Beats `3051586` on every frame in time, sRGB/lin RMS, neighbours & dots; slight dark-40% uptick on `beat06b` (`0.00625->0.00648`) |
+| 5a | COMPUTE LESS | `0c758cd` | Caravaggio `focus=1, soften=1, calm_water=1` (`afe2d22`, pre-flicker fix) | 386.7 | 382.8 | 865.4 | 603.5 | **2238.4** (-63.6%) | 0.01405 / 0.01200 | 0.02636 | yes | - | SUPERSEDED | Superseded by `6114a6f` / `ab566aa` (calm-water square/flicker fix) |
+| 5b | main (`f1s1c1`) | `c45f71a` | `focus=1, soften=1, calm_water=1` with `6114a6f` (`ab566aa`) soft calm water | 387.7 | 394.7 | 909.7 | 606.8 | **2298.8** (-62.6%) | 0.01405 / 0.01200 | 0.02636 | yes | - | **PASS** | Clean sweep vs `3051586` and `focus=0`: -62.6% time (-28.9% vs `focus=0`), -16%..-23% sRGB RMS, -9%..-18% lin RMS, -19%..-34% dark-40% RMS, calmer neighbours, fewer single dots, `beat05 602f` flake OK, 4 adv frames clean at 200% |
+| 6 (open) | COMPUTE LESS | `3f67b5b` | `wip/euclid-round4-shade` (sub-pixel facets become shade) | - | - | - | - | - | - | - | - | - | built, not judged | built, not judged: flicker at the slab edge in beat03 is known, goes to AE-60 |
 
-<!-- smi_after -->
-```text
-2026-12-24 21:12:23
-Thu Dec 24 21:12:23 2026       
-+-----------------------------------------------------------------------------------------+
-| NVIDIA-SMI 617.42                 KMD Version: 617.42        CUDA UMD Version: 13.4     |
-+-----------------------------------------+------------------------+----------------------+
-| GPU  Name                  Driver-Model | Bus-Id          Disp.A | Volatile Uncorr. ECC |
-| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
-|                                         |                        |               MIG M. |
-|=========================================+========================+======================|
-|   0  NVIDIA GeForce RTX 4090      WDDM  |   00000000:01:00.0  On |                  Off |
-| 30%   47C    P3             72W /  450W |    3372MiB /  24564MiB |     45%      Default |
-|                                         |                        |                  N/A |
-+-----------------------------------------+------------------------+----------------------+
+### Final default comparison (`3051586` start vs `0cf81ab focus=0` vs `c45f71a focus=1, soften=1, calm_water=1`)
 
-+-----------------------------------------------------------------------------------------+
-| Processes:                                                                              |
-|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
-|        ID   ID                                                               Usage      |
-|=========================================================================================|
-|    0   N/A  N/A            1272    C+G   ....0.4402.55\msedgewebview2.exe      N/A      |
-|    0   N/A  N/A            1516      C   ...mfy\python_embeded\python.exe      N/A      |
-|    0   N/A  N/A            2632    C+G   ...Chrome\Application\chrome.exe      N/A      |
-|    0   N/A  N/A            6860    C+G   ...indows\System32\ShellHost.exe      N/A      |
-|    0   N/A  N/A           11496    C+G   ...lpaper_engine\wallpaper64.exe      N/A      |
-|    0   N/A  N/A           11524    C+G   ...em32\ApplicationFrameHost.exe      N/A      |
-|    0   N/A  N/A           12688    C+G   C:\Windows\explorer.exe               N/A      |
-|    0   N/A  N/A           13032    C+G   ...2txyewy\CrossDeviceResume.exe      N/A      |
-|    0   N/A  N/A           13500    C+G   ...Chrome\Application\chrome.exe      N/A      |
-|    0   N/A  N/A           13836    C+G   ...-player\resources\mpv\mpv.exe      N/A      |
-|    0   N/A  N/A           14968    C+G   ..._cw5n1h2txyewy\SearchHost.exe      N/A      |
-|    0   N/A  N/A           14992    C+G   ...y\StartMenuExperienceHost.exe      N/A      |
-|    0   N/A  N/A           16508    C+G   ...xyewy\ShellExperienceHost.exe      N/A      |
-|    0   N/A  N/A           16700    C+G   ....0.4402.55\msedgewebview2.exe      N/A      |
-|    0   N/A  N/A           18428    C+G   ...SnippingTool\SnippingTool.exe      N/A      |
-|    0   N/A  N/A           18684    C+G   ...IA app\CEF\NVIDIA Overlay.exe      N/A      |
-|    0   N/A  N/A           18956    C+G   ...IA app\CEF\NVIDIA Overlay.exe      N/A      |
-|    0   N/A  N/A           21320    C+G   ...5n1h2txyewy\TextInputHost.exe      N/A      |
-|    0   N/A  N/A           29808    C+G   ....0.4402.78\msedgewebview2.exe      N/A      |
-|    0   N/A  N/A           37712    C+G   ...s\Python\Python312\python.exe      N/A      |
-|    0   N/A  N/A           38120    C+G   ...8bbwe\PhoneExperienceHost.exe      N/A      |
-|    0   N/A  N/A           44376    C+G   ...4__t4vj0pshhgkwm\Telegram.exe      N/A      |
-|    0   N/A  N/A           46496    C+G   C:\Windows\explorer.exe               N/A      |
-|    0   N/A  N/A           48560    C+G   ...cord\app-1.0.9274\Discord.exe      N/A      |
-|    0   N/A  N/A           48632    C+G   ...ub-player\Kino.pub Player.exe      N/A      |
-+-----------------------------------------------------------------------------------------+
-```
-<!-- /smi_after -->
+| Frame | Start `3051586` ms | `focus=0` ms | `f1+s1+c1` ms (vs start / vs `f0`) | sRGB RMS (start -> f0 -> f1s1c1) | Lin RMS (start -> f0 -> f1s1c1) | Neighbour sRGB (start -> f0 -> f1s1c1) | Single bright dots (start -> f0 -> f1s1c1) | Dark-40% RMS (start -> f1s1c1) |
+|---|---|---|---|---|---|---|---|---|
+| beat03_10s (240f) | 903.3 | 593.3 | **387.7** (-57.1% / -34.7%) | 0.00983 -> 0.00971 -> **0.00767** | 0.00550 -> 0.00547 -> **0.00452** | 0.01845 -> 0.01824 -> **0.01506** | 1921 -> 1924 -> **1828** | 0.01015 -> **0.00712** |
+| beat03_13_7s (329f) | 910.0 | 610.1 | **394.7** (-56.6% / -35.3%) | 0.01060 -> 0.01046 -> **0.00866** | 0.00669 -> 0.00666 -> **0.00585** | 0.01935 -> 0.01910 -> **0.01616** | 4250 -> 4240 -> **4089** | 0.01057 -> **0.00785** |
+| beat06b_31s (744f) | 2351.2 | 1161.0 | **909.7** (-61.3% / -21.6%) | 0.01818 -> 0.01821 -> **0.01405** | 0.00953 -> 0.00962 -> **0.00812** | 0.02688 -> 0.02690 -> **0.02086** | 4402 -> 4393 -> **4174** | 0.00625 -> **0.00414** |
+| beat12_66s (1584f) | 1978.1 | 870.1 | **606.8** (-69.3% / -30.3%) | 0.01365 -> 0.01369 -> **0.01145** | 0.01319 -> 0.01322 -> **0.01200** | 0.02963 -> 0.02957 -> **0.02636** | 5043 -> 5014 -> **4765** | 0.01384 -> **0.01119** |
+| **SUM** | **6142.6** | **3234.4** | **2298.8 (-62.6% / -28.9%)** | | | | | |
+
+### Harness validation (deliberate faults on `3051586`, `tools/bench/fault_test.py`)
+
+| Deliberate fault | Exit code | Caught? | Failing checks |
+|---|---|---|---|
+| `one_sample_less` (`final` = 31 instead of 32 samples) | 2 | yes | Higher sRGB RMS, linear RMS, neighbour sRGB & neighbour linear on all 4 frames |
+| `shadow_left_out` (key/rim shadow forced lit in `light.slang`) | 2 | yes | Large sRGB RMS (`0.026..0.080`) and linear RMS (`0.014..0.110`) jump on all 4 frames |
+| `noise_from_prev_frame` (prior-frame state leaked in `Renderer`) | 2 | yes | `determinism failed on beat03_13_7s` (`row=False, row_nb=False, coarse=False`) |
+| `film-renders.txt` active | 4 | yes | Refuses immediately before any GPU call (verified in unit test & live film renders) |
+
+### Round 0 baseline detail (`3051586`, 32 samples vs 1,024-sample references)
+
+| Frame | gpu_ms med (min..max, spread) | Run 2 med (diff %) | Top passes (% share) | Err sRGB RMS | Err Lin RMS | Neighbour sRGB | Neighbour Lin | Worst patch (x%, y%) |
+|---|---|---|---|---|---|---|---|---|
+| beat03_10s (240f) | 903.27 (901.55..904.94, 0.4%) | 919.81 (1.80%) | trace 26.7%, air 21.0%, shadow 19.9%, ask 16.1% | 0.009834 | 0.005500 | 0.018450 | 0.009088 | (65.9%, 89.2%) rms=0.02715 |
+| beat03_13_7s (329f) | 909.98 (899.89..1422.60, 57.4%) | 909.59 (0.04%) | trace 26.5%, air 21.6%, shadow 18.2%, ask 16.4% | 0.010604 | 0.006686 | 0.019351 | 0.014357 | (65.6%, 89.2%) rms=0.02603 |
+| beat06b_31s (744f) | 2351.20 (2343.99..2357.98, 0.6%) | 2349.45 (0.07%) | shadow 28.8%, air 23.0%, trace 22.6%, ask 20.2% | 0.018181 | 0.009528 | 0.026880 | 0.014002 | (20.6%, 75.2%) rms=0.05308 |
+| beat12_66s (1584f) | 1978.12 (1972.23..1980.64, 0.4%) | 1970.65 (0.38%) | air 41.0%, ask 37.9%, shadow 7.1%, trace 6.2% | 0.013653 | 0.013185 | 0.029630 | 0.032241 | (57.3%, 70.9%) rms=0.03490 |
+| **SUM** | **6142.57** | **6149.50 (0.11%)** | | | | | | |
+
+

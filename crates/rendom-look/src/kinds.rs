@@ -313,9 +313,7 @@ pub const KINDS: [LookKind; 17] = [
         "material.dust",
         "dust",
         "points in the air: dust, snow, sparks, spray",
-        &[
-            "bright", "size", "colour", "glow", "streak", "forward",
-        ],
+        &["bright", "size", "colour", "glow", "streak", "forward"],
     ),
     kind(
         "material.film",

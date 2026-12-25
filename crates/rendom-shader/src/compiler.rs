@@ -199,12 +199,14 @@ impl Compiler {
         engine::read(path)
     }
 
-    fn request(&self, s: &ShaderSource) -> String {
-        let dirs = s
+    fn request(&self, s: &ShaderSource, places: &Places) -> String {
+        let dirs: Vec<String> = s
             .dirs
             .iter()
             .chain(&self.dirs)
-            .flat_map(|d| [&b"dir"[..], d.as_bytes()]);
+            .map(|dir| places.short(dir))
+            .collect();
+        let dirs = dirs.iter().flat_map(|d| [&b"dir"[..], d.as_bytes()]);
         let defines = s
             .defines
             .iter()
@@ -212,7 +214,7 @@ impl Compiler {
         let options = [s.optimize as u8, s.debug as u8];
         cache::hash(
             [
-                &b"rendom shader 4"[..],
+                &b"rendom shader 5"[..],
                 slang::RELEASE.as_bytes(),
                 s.path.as_bytes(),
                 s.entry.as_bytes(),
@@ -247,10 +249,17 @@ impl Compiler {
                 .or_insert_with(|| self.load(s, &path))
                 .clone()
         };
-        let request = self.request(s);
+        // names and lines kept in the SPIR-V are those of this film
+        let places = match s.debug {
+            true => Places(vec![]),
+            false => Places::new(s.dirs.iter().chain(&self.dirs)),
+        };
+        let request = self.request(s, &places);
         if let Some(dir) = &self.cache
-            && let Some((v, spirv)) = cache::find(dir, &request, |p| read(p).map(digest))
+            && let Some((v, spirv)) =
+                cache::find(dir, &request, |p| read(&places.long(p)).map(digest))
         {
+            let v = v.map_paths(|path| places.long(path));
             seen.clone_from(&v.files);
             return Ok(Shader::new(s, spirv, v, true, start));
         }
@@ -313,7 +322,12 @@ impl Compiler {
             warnings,
         };
         if let Some(dir) = &self.cache
-            && let Err(e) = cache::store(dir, &request, &version, &bytes)
+            && let Err(e) = cache::store(
+                dir,
+                &request,
+                &version.clone().map_paths(|path| places.short(path)),
+                &bytes,
+            )
         {
             version.warnings.push(Diagnostic {
                 code: "CACHE".into(),
@@ -332,6 +346,52 @@ impl Compiler {
     pub(crate) fn differs(&self, s: &ShaderSource, seen: &Seen) -> bool {
         seen.iter().any(|(p, h)| self.load(s, p).map(digest) != *h)
     }
+}
+
+/// The folders on the disk that are searched, such as that of a film. The cache calls them by their place in the list,
+/// so that the passes of the engine are compiled once and not again for every film.
+struct Places(Vec<String>);
+
+impl Places {
+    fn new<'a>(dirs: impl Iterator<Item = &'a String>) -> Self {
+        let mut own: Vec<String> = Vec::new();
+        for dir in dirs.filter(|dir| !dir.starts_with(LIBRARY)) {
+            if !own.contains(dir) {
+                own.push(dir.clone());
+            }
+        }
+        // Where one lies in another, a path has two names, and one of them could be left unchecked in another film.
+        // Then all keep their own.
+        let inside = |a: &String, b: &String| rest(a, b).is_some();
+        if own
+            .iter()
+            .any(|a| own.iter().any(|b| a != b && inside(a, b)))
+        {
+            own.clear();
+        }
+        Self(own)
+    }
+
+    /// `C:/film/a.slang` as `?0/a.slang`; no file can have such a name.
+    fn short(&self, path: &str) -> String {
+        let mut all = self.0.iter().enumerate();
+        let found = all.find_map(|(i, dir)| Some(format!("?{i}{}", rest(path, dir)?)));
+        found.unwrap_or_else(|| path.into())
+    }
+
+    fn long(&self, path: &str) -> String {
+        let found = path.strip_prefix('?').and_then(|path| {
+            let (i, rest) = path.split_at(path.find('/').unwrap_or(path.len()));
+            Some(format!("{}{rest}", self.0.get(i.parse::<usize>().ok()?)?))
+        });
+        found.unwrap_or_else(|| path.into())
+    }
+}
+
+/// What comes behind a folder in a path: nothing, or `/a.slang`.
+fn rest<'a>(path: &'a str, dir: &str) -> Option<&'a str> {
+    let rest = path.strip_prefix(dir)?;
+    (rest.is_empty() || rest.starts_with('/')).then_some(rest)
 }
 
 /// Files and the hashes of their text, the ones looked for in vain included.
@@ -372,7 +432,9 @@ impl Shader {
 /// as text, `rendom/shading/stone.slang`, is found in every folder, but it is one file.
 fn file_of(s: &ShaderSource, path: &str) -> Option<PathBuf> {
     let mut handed = s.files.keys().filter(|name| name.starts_with("rendom/"));
-    if let Some(name) = handed.find(|name| path.strip_suffix(*name).is_some_and(|p| p.ends_with('/'))) {
+    if let Some(name) =
+        handed.find(|name| path.strip_suffix(*name).is_some_and(|p| p.ends_with('/')))
+    {
         return engine_path(name);
     }
     match engine_name(path) {

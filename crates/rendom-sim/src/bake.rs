@@ -54,6 +54,8 @@ pub struct Outcome {
     pub kept: usize,
     /// Everything rests at the end.
     pub rests: bool,
+    /// Pieces that still moved when it ended: they stand still from then on, as if held.
+    pub moving: usize,
     /// Pieces that fell below everything.
     pub lost: usize,
     /// The tables of hits, one for each object, for dust and sparks.
@@ -94,7 +96,15 @@ fn say(simulation: &Simulation, plan: &Plan, up_to_date: bool) -> Said {
         obstacles: plan.obstacles.len(),
         field: plan.field.is_some(),
         seconds,
-        work_seconds: 0.5 + WORK * if simulation.fall.mortar > 0.0 { IN_MORTAR } else { 1.0 } * pieces as f64 * seconds,
+        work_seconds: 0.5
+            + WORK
+                * if simulation.fall.mortar > 0.0 {
+                    IN_MORTAR
+                } else {
+                    1.0
+                }
+                * pieces as f64
+                * seconds,
         bytes: (28 * (ticks / STEP) as u64 + 84 * seconds.ceil() as u64) * pieces as u64,
         up_to_date,
     }
@@ -116,11 +126,19 @@ fn current(
         return Ok(None);
     }
     let own = |part: &Part| {
-        let n = manifest.parts.iter().filter(|other| other.object == part.object);
+        let n = manifest
+            .parts
+            .iter()
+            .filter(|other| other.object == part.object);
         let n = n.take_while(|other| other.file != part.file).count();
-        manifest.stretches.get(n).is_some_and(|source| whole(&home, part, *source))
+        manifest
+            .stretches
+            .get(n)
+            .is_some_and(|source| whole(&home, part, *source))
     };
-    let hits = |hits: &Hits| std::fs::read(home.join(&hits.file)).is_ok_and(|bytes| Digest::of(&bytes) == hits.digest);
+    let hits = |hits: &Hits| {
+        std::fs::read(home.join(&hits.file)).is_ok_and(|bytes| Digest::of(&bytes) == hits.digest)
+    };
     let good = manifest.parts.iter().all(own) && manifest.hits.iter().all(hits);
     Ok(good.then_some(manifest))
 }
@@ -149,8 +167,12 @@ pub fn bake<'d>(
     tell: &mut dyn FnMut(String),
 ) -> Result<Vec<Outcome>, Error> {
     let all = simulations(scene, &time.strikes)?;
-    let wanted = all.iter().filter(|one| only.is_none_or(|only| one.name == *only));
-    wanted.map(|simulation| one(scene, time, folder, simulation, field, tell)).collect()
+    let wanted = all
+        .iter()
+        .filter(|one| only.is_none_or(|only| one.name == *only));
+    wanted
+        .map(|simulation| one(scene, time, folder, simulation, field, tell))
+        .collect()
 }
 
 fn one<'d>(
@@ -173,7 +195,11 @@ fn one<'d>(
     tell(format!(
         "{name}: {} pieces for {}{} s of film; about {:.0} s of work and {} MB at most",
         said.pieces,
-        if simulation.fall.seconds.0 > 0 { "" } else { "at most " },
+        if simulation.fall.seconds.0 > 0 {
+            ""
+        } else {
+            "at most "
+        },
         said.seconds,
         said.work_seconds,
         said.bytes / 1_000_000,
@@ -194,6 +220,7 @@ fn one<'d>(
         asked: simulation.fall.seconds,
         length: Tick(0),
         rests: false,
+        moving: 0,
         lost: 0,
         pieces: plan.starts.len(),
         field,
@@ -224,34 +251,49 @@ fn one<'d>(
     }
     let mut calculated = 0;
     if done < stretches.len() && !(done > 0 && state.rests()) {
-        let saved = done.checked_sub(1).and_then(|last| load_world(&home, last, stretches[last].0, grid.as_ref()));
+        let saved = done
+            .checked_sub(1)
+            .and_then(|last| load_world(&home, last, stretches[last].0, grid.as_ref()));
         let mut world = match saved {
             Some(world) => world,
             None => {
                 // Nothing to go on from. The seconds that are there are calculated once more, to the same bytes.
                 (done, state) = (0, State::begin(&plan));
-                (manifest.parts, manifest.stretches, manifest.length) = (Vec::new(), Vec::new(), Tick(0));
+                (manifest.parts, manifest.stretches, manifest.length) =
+                    (Vec::new(), Vec::new(), Tick(0));
                 World::new(&plan, grid.as_ref())?
             }
         };
         let threads = World::threads()?;
         for (n, (own, first, ticks)) in stretches.iter().enumerate().skip(done) {
-            let parts = threads.install(|| calculate(&home, &plan, &mut world, &mut state, n, *own, *first, *ticks))?;
+            let parts = threads.install(|| {
+                calculate(
+                    &home, &plan, &mut world, &mut state, n, *own, *first, *ticks,
+                )
+            })?;
             manifest.add(parts, *own, *ticks);
             calculated += 1;
-            tell(format!("{name}: second {} of at most {:.0}", n + 1, said.seconds.ceil()));
+            tell(format!(
+                "{name}: second {} of at most {:.0}",
+                n + 1,
+                said.seconds.ceil()
+            ));
             if state.rests() {
                 break;
             }
         }
     }
     manifest.rests = state.rests();
+    manifest.moving = state.moving();
     manifest.lost = state.lost(&plan);
     manifest.hits = join_hits(&home, &plan, &manifest)?;
     put(&home.join(MANIFEST), &manifest.bytes())?;
     clean(&home, &manifest);
     if manifest.lost > 0 {
-        tell(format!("{name}: {} pieces fell out of the scene: nothing was under them", manifest.lost));
+        tell(format!(
+            "{name}: {} pieces fell out of the scene: nothing was under them",
+            manifest.lost
+        ));
     }
     Ok(outcome(&home, &manifest, calculated, start, false))
 }
@@ -266,9 +308,18 @@ fn about(object: Name, source: Digest, first: Tick) -> About {
     }
 }
 
-fn outcome(home: &Path, manifest: &Manifest, calculated: usize, start: Instant, up_to_date: bool) -> Outcome {
+fn outcome(
+    home: &Path,
+    manifest: &Manifest,
+    calculated: usize,
+    start: Instant,
+    up_to_date: bool,
+) -> Outcome {
     let files = std::fs::read_dir(home).into_iter().flatten().flatten();
-    let bytes = files.filter_map(|file| file.metadata().ok()).map(|data| data.len()).sum();
+    let bytes = files
+        .filter_map(|file| file.metadata().ok())
+        .map(|data| data.len())
+        .sum();
     Outcome {
         name: manifest.name.clone(),
         up_to_date,
@@ -277,6 +328,7 @@ fn outcome(home: &Path, manifest: &Manifest, calculated: usize, start: Instant, 
         calculated,
         kept: manifest.stretches.len() - calculated,
         rests: manifest.rests,
+        moving: manifest.moving,
         lost: manifest.lost,
         hits: manifest.hits.clone(),
         bytes,
@@ -296,29 +348,46 @@ fn ground<'d>(
     let file = |digest: Digest| home.join(format!("field.{}.grid", short(digest)));
     // It has a record of its own, so that whoever goes on after an interruption needs no card.
     let record = home.join(FIELD);
-    let old = std::fs::read(&record).ok().and_then(|text| serde_json::from_slice::<Field>(&text).ok());
+    let old = std::fs::read(&record)
+        .ok()
+        .and_then(|text| serde_json::from_slice::<Field>(&text).ok());
     if let Some(field) = old.filter(|field| field.holds(scene, time, folder, plan))
         && let Some(grid) = Grid::read(&file(field.grid), field.grid)
     {
         return Ok((field, grid));
     }
     let mut distances = ask(plan.fall.at)?;
-    let grid = Grid::sample(&mut *distances, plan.field.expect("the film has a field"), plan.stone())?;
+    let grid = Grid::sample(
+        &mut *distances,
+        plan.field.expect("the film has a field"),
+        plan.stone(),
+    )?;
     let (bytes, digest) = grid.bytes();
     if Grid::read(&file(digest), digest).is_none() {
         put(&file(digest), &bytes)?;
     }
     let field = Field::new(scene, time, folder, plan, distances.files(), digest)?;
-    put(&record, &serde_json::to_vec_pretty(&field).expect("plain data can always be written"))?;
+    put(
+        &record,
+        &serde_json::to_vec_pretty(&field).expect("plain data can always be written"),
+    )?;
     Ok((field, grid))
 }
 
 fn file_name(object: &Name, n: usize, source: Digest) -> String {
-    format!("{}.{n:03}.{}.bake", object.as_str().replace('/', "~"), short(source))
+    format!(
+        "{}.{n:03}.{}.bake",
+        object.as_str().replace('/', "~"),
+        short(source)
+    )
 }
 
 fn hits_name(object: &Name, n: usize, source: Digest) -> String {
-    format!("{}.{n:03}.{}.hits", object.as_str().replace('/', "~"), short(source))
+    format!(
+        "{}.{n:03}.{}.hits",
+        object.as_str().replace('/', "~"),
+        short(source)
+    )
 }
 
 /// Hits as a table that `rendom table` and the makers of tables read. `tick` counts from the beginning.
@@ -328,7 +397,9 @@ fn hits_file(plan: &Plan, hits: Table, source: Digest) -> TableFile {
         schema: TABLE_BIN_SCHEMA.into(),
         maker: TableMaker {
             script: "rendom bake".into(),
-            parameters: burst.map(|(name, value)| (name.to_owned(), f64::from(value).into())).into(),
+            parameters: burst
+                .map(|(name, value)| (name.to_owned(), f64::from(value).into()))
+                .into(),
             digest: source,
         },
         columns: hits,
@@ -337,13 +408,35 @@ fn hits_file(plan: &Plan, hits: Table, source: Digest) -> TableFile {
 
 /// The hits of one object out of those of all.
 fn hits_of(plan: &Plan, rows: &std::ops::Range<usize>, hits: &[(i64, Hit)]) -> Table {
-    let own: Vec<&(i64, Hit)> = hits.iter().filter(|(_, hit)| rows.contains(&(hit.stone as usize))).collect();
+    let own: Vec<&(i64, Hit)> = hits
+        .iter()
+        .filter(|(_, hit)| rows.contains(&(hit.stone as usize)))
+        .collect();
     Table::default()
-        .with("tick", Column::I32(own.iter().map(|(tick, _)| *tick as i32).collect()))
-        .with("place", Column::Vec3(own.iter().map(|(_, hit)| hit.place).collect()))
-        .with("strength", Column::F32(own.iter().map(|(_, hit)| hit.strength).collect()))
-        .with("speed", Column::F32(own.iter().map(|(_, hit)| hit.speed).collect()))
-        .with("stone", Column::U32(own.iter().map(|(_, hit)| plan.ids[hit.stone as usize]).collect()))
+        .with(
+            "tick",
+            Column::I32(own.iter().map(|(tick, _)| *tick as i32).collect()),
+        )
+        .with(
+            "place",
+            Column::Vec3(own.iter().map(|(_, hit)| hit.place).collect()),
+        )
+        .with(
+            "strength",
+            Column::F32(own.iter().map(|(_, hit)| hit.strength).collect()),
+        )
+        .with(
+            "speed",
+            Column::F32(own.iter().map(|(_, hit)| hit.speed).collect()),
+        )
+        .with(
+            "stone",
+            Column::U32(
+                own.iter()
+                    .map(|(_, hit)| plan.ids[hit.stone as usize])
+                    .collect(),
+            ),
+        )
 }
 
 /// One table for each object out of those of the seconds.
@@ -359,9 +452,18 @@ fn join_hits(home: &Path, plan: &Plan, manifest: &Manifest) -> Result<Vec<Hits>,
         let rows = joined.i32s("tick").map_or(0, <[i32]>::len);
         let bytes = hits_file(plan, joined, manifest.source).to_rtab_bytes()?;
         let digest = Digest::of(&bytes);
-        let file = format!("{}.hits.{}.rtab", object.as_str().replace('/', "~"), short(digest));
+        let file = format!(
+            "{}.hits.{}.rtab",
+            object.as_str().replace('/', "~"),
+            short(digest)
+        );
         put(&home.join(&file), &bytes)?;
-        Ok(Hits { object: object.clone(), file, digest, rows })
+        Ok(Hits {
+            object: object.clone(),
+            file,
+            digest,
+            rows,
+        })
     });
     all.collect()
 }
@@ -388,7 +490,9 @@ fn world_name(n: usize, source: Digest) -> String {
 fn stored_second(home: &Path, plan: &Plan, n: usize, source: Digest) -> Option<(Vec<Part>, State)> {
     let open = |path: &Path| Reader::open(std::fs::File::open(path).ok()?, source).ok();
     let state = State::from_table(&open(&home.join(state_name(n, source)))?.stored(0).ok()?)?;
-    let hits = |(object, _): &(Name, usize)| TableFile::read_file(home.join(hits_name(object, n, source))).is_ok();
+    let hits = |(object, _): &(Name, usize)| {
+        TableFile::read_file(home.join(hits_name(object, n, source))).is_ok()
+    };
     if !plan.objects.iter().all(hits) {
         return None;
     }
@@ -425,9 +529,18 @@ fn calculate(
     ticks: i64,
 ) -> Result<Vec<Part>, Error> {
     let all = plan.starts.len();
-    let last = plan.objects.iter().skip(1).map(|(_, first)| *first).chain([all]);
-    let rows: Vec<std::ops::Range<usize>> =
-        plan.objects.iter().zip(last).map(|((_, first), last)| *first..last).collect();
+    let last = plan
+        .objects
+        .iter()
+        .skip(1)
+        .map(|(_, first)| *first)
+        .chain([all]);
+    let rows: Vec<std::ops::Range<usize>> = plan
+        .objects
+        .iter()
+        .zip(last)
+        .map(|((_, first), last)| *first..last)
+        .collect();
     let mut writers = Vec::new();
     for ((object, _), rows) in plan.objects.iter().zip(&rows) {
         let ids = Table::default().with("id", Column::U32(plan.ids[rows.clone()].to_vec()));
@@ -439,7 +552,11 @@ fn calculate(
         // both ends of a second are stored, so that a moment needs one file only
         if frame > 0 {
             let end = first.0 + frame * STEP;
-            let mut new: Vec<(i64, Hit)> = world.advance(state).into_iter().map(|hit| (end - hit.ago, hit)).collect();
+            let mut new: Vec<(i64, Hit)> = world
+                .advance(state)
+                .into_iter()
+                .map(|hit| (end - hit.ago, hit))
+                .collect();
             new.sort_by_key(|(tick, hit)| (*tick, hit.stone));
             hits.extend(new);
         }
@@ -451,21 +568,35 @@ fn calculate(
             writer.frame(&table)?;
         }
     }
-    let written = plan.objects.iter().zip(&writers).map(|((object, _), writer)| {
-        let file = file_name(object, n, source);
-        let identity = writer.write(&home.join(&file))?;
-        Ok(Part { object: object.clone(), file, identity })
-    });
+    let written = plan
+        .objects
+        .iter()
+        .zip(&writers)
+        .map(|((object, _), writer)| {
+            let file = file_name(object, n, source);
+            let identity = writer.write(&home.join(&file))?;
+            Ok(Part {
+                object: object.clone(),
+                file,
+                identity,
+            })
+        });
     let parts = written.collect::<Result<_, Error>>()?;
     for ((object, _), rows) in plan.objects.iter().zip(&rows) {
         let table = hits_file(plan, hits_of(plan, rows, &hits), source);
-        put(&home.join(hits_name(object, n, source)), &table.to_rtab_bytes()?)?;
+        put(
+            &home.join(hits_name(object, n, source)),
+            &table.to_rtab_bytes()?,
+        )?;
     }
     state.note_still(&before, world);
     // what comes loose no more needs nothing to go on from
     if !state.rests() {
         let saved = world.save()?;
-        put(&home.join(world_name(n, source)), &[&Digest::of(&saved).0[..], &saved].concat())?;
+        put(
+            &home.join(world_name(n, source)),
+            &[&Digest::of(&saved).0[..], &saved].concat(),
+        )?;
     }
     let rows = Table::default().with("id", Column::U32((0..plan.ids.len() as u32).collect()));
     let mut writer = Writer::new(about(object_of(plan), source, Tick(first.0 + ticks)), &rows)?;
@@ -488,22 +619,42 @@ fn object_of(plan: &Plan) -> Name {
 
 /// Takes away what no longer belongs to the bake. Only files with our own endings are touched.
 fn clean(home: &Path, manifest: &Manifest) {
-    let mut good: BTreeSet<String> = manifest.parts.iter().map(|part| part.file.clone()).collect();
+    let mut good: BTreeSet<String> = manifest
+        .parts
+        .iter()
+        .map(|part| part.file.clone())
+        .collect();
     good.extend(manifest.hits.iter().map(|hits| hits.file.clone()));
     for (n, own) in manifest.stretches.iter().enumerate() {
-        good.extend(manifest.hits.iter().map(|hits| hits_name(&hits.object, n, *own)));
+        good.extend(
+            manifest
+                .hits
+                .iter()
+                .map(|hits| hits_name(&hits.object, n, *own)),
+        );
     }
     let states = manifest.stretches.iter().enumerate();
     good.extend(states.map(|(n, own)| state_name(n, *own)));
     if let (false, Some(last)) = (manifest.rests, manifest.stretches.last()) {
         good.insert(world_name(manifest.stretches.len() - 1, *last));
     }
-    good.extend(manifest.field.iter().map(|field| format!("field.{}.grid", short(field.grid))));
+    good.extend(
+        manifest
+            .field
+            .iter()
+            .map(|field| format!("field.{}.grid", short(field.grid))),
+    );
     for file in std::fs::read_dir(home).into_iter().flatten().flatten() {
         let name = file.file_name().to_string_lossy().into_owned();
-        let ours = [".bake", ".state", ".world", ".grid", ".hits", ".rtab"].iter().any(|end| name.ends_with(end));
-        let age = file.metadata().ok().and_then(|data| data.modified().ok()?.elapsed().ok());
-        let half = name.starts_with('.') && name.ends_with(".half") && age.is_some_and(|age| age > OLD);
+        let ours = [".bake", ".state", ".world", ".grid", ".hits", ".rtab"]
+            .iter()
+            .any(|end| name.ends_with(end));
+        let age = file
+            .metadata()
+            .ok()
+            .and_then(|data| data.modified().ok()?.elapsed().ok());
+        let half =
+            name.starts_with('.') && name.ends_with(".half") && age.is_some_and(|age| age > OLD);
         if half || ours && !good.contains(&name) {
             // one that another program reads right now goes next time
             let _ = std::fs::remove_file(file.path());
@@ -529,11 +680,13 @@ fn short(digest: Digest) -> String {
 fn ends(asked: Tick) -> impl Iterator<Item = i64> {
     let whole = (asked.0 + STEP - 1) / STEP * STEP;
     let end = if asked.0 <= 0 { LONGEST } else { whole };
-    (1..).map(move |n| (n * STRETCH).min(end)).scan(0, move |last, now| {
-        let more = *last < end;
-        *last = now;
-        more.then_some(now)
-    })
+    (1..)
+        .map(move |n| (n * STRETCH).min(end))
+        .scan(0, move |last, now| {
+            let more = *last < end;
+            *last = now;
+            more.then_some(now)
+        })
 }
 
 impl Manifest {

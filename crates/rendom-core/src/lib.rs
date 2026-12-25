@@ -25,7 +25,7 @@ pub use hit::{Hit, Ray};
 pub use knob::{Knob, Range, Setting};
 pub use name::{Name, ObjectId};
 pub use piece::{PieceNow, PieceRest, PointNow, PointRest};
-pub use shape::Shape;
+pub use shape::{Shape, Whole};
 pub use time::{FilmTime, FrameRate, Strikes, TICKS_PER_SECOND, Tick, When};
 
 /// The folder with the shared Slang declarations, for the search path of the shader compiler.

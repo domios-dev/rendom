@@ -421,7 +421,10 @@ impl Dust {
         sums: Sums,
         size: [u32; 2],
     ) {
-        let depth = g.temp_buffer("depth for dust", 4 * u64::from(size[0]) * u64::from(size[1]));
+        let depth = g.temp_buffer(
+            "depth for dust",
+            4 * u64::from(size[0]) * u64::from(size[1]),
+        );
         Bind::new(g, "dust.depth", &self.depth)
             .constants("frame", &sample.frame)
             .constants(

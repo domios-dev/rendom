@@ -448,7 +448,10 @@ pub fn build_scale_sheet(
     let dim_right: u32 = 36;
     let front_person_reserve: u32 = if is_model { 290 } else { 195 };
 
-    let avail_front_w = (front_plot.width.saturating_sub(dim_left + front_person_reserve)).max(80) as f64;
+    let avail_front_w = (front_plot
+        .width
+        .saturating_sub(dim_left + front_person_reserve))
+    .max(80) as f64;
     let avail_front_h = (front_plot.height.saturating_sub(dim_top + dim_bottom)).max(80) as f64;
     let avail_side_w = (side_plot.width.saturating_sub(dim_left + dim_right)).max(80) as f64;
     let avail_side_h = (side_plot.height.saturating_sub(dim_top + dim_bottom)).max(80) as f64;
@@ -525,8 +528,8 @@ pub fn build_scale_sheet(
     let ground_y = (front_plot.bottom() - dim_bottom) as i32;
 
     // 1. FRONT VIEW (X horizontal, Z vertical up)
-    let front_obj_x0 = (front_plot.x + dim_left) as i32
-        + ((avail_front_w as i32 - width_px as i32).max(0) / 3);
+    let front_obj_x0 =
+        (front_plot.x + dim_left) as i32 + ((avail_front_w as i32 - width_px as i32).max(0) / 3);
     draw_ortho_grid(
         &mut canvas,
         front_plot,
@@ -585,7 +588,12 @@ pub fn build_scale_sheet(
     let real_person_w_est = ((real_person_px as f64) * 0.30).ceil().max(10.0) as i32;
     let real_person_cx = (front_obj_x1 + 56 + real_person_w_est / 2)
         .min(front_plot.right() as i32 - if is_model { 185 } else { 95 });
-    canvas.draw_person_silhouette(real_person_cx, ground_y, real_person_px as i32, COLOR_REAL_PERSON);
+    canvas.draw_person_silhouette(
+        real_person_cx,
+        ground_y,
+        real_person_px as i32,
+        COLOR_REAL_PERSON,
+    );
 
     // Callout for real person
     let real_person_top = ground_y - real_person_px as i32;
@@ -678,8 +686,8 @@ pub fn build_scale_sheet(
     }
 
     // 2. SIDE VIEW (Y depth horizontal, Z height vertical up, aligned on ground_y)
-    let side_obj_x0 = (side_plot.x + dim_left) as i32
-        + ((avail_side_w as i32 - depth_px as i32).max(0) / 2);
+    let side_obj_x0 =
+        (side_plot.x + dim_left) as i32 + ((avail_side_w as i32 - depth_px as i32).max(0) / 2);
     draw_ortho_grid(
         &mut canvas,
         side_plot,
@@ -730,8 +738,8 @@ pub fn build_scale_sheet(
     );
 
     // 3. TOP VIEW (X width horizontal, Y depth vertical; -Y front at bottom)
-    let top_obj_x0 = (top_plot.x + dim_left) as i32
-        + ((avail_top_w as i32 - width_px as i32).max(0) / 2);
+    let top_obj_x0 =
+        (top_plot.x + dim_left) as i32 + ((avail_top_w as i32 - width_px as i32).max(0) / 2);
     let top_obj_y_bot = (top_plot.bottom() - dim_bottom) as i32
         - ((avail_top_h as i32 - depth_px as i32).max(0) / 2);
     let top_obj_y_top = top_obj_y_bot - depth_px as i32;
@@ -933,7 +941,10 @@ fn validate_input(input: &ScaleSheetInput, options: &ScaleSheetOptions) -> Resul
                 return Err(Error::new(
                     Failure::Refused,
                     "size.missing",
-                    format!("stone size must be positive and finite, got {:?}", stone.size_m),
+                    format!(
+                        "stone size must be positive and finite, got {:?}",
+                        stone.size_m
+                    ),
                     "give positive stone [length, depth, height] in metres",
                 ));
             }
@@ -980,7 +991,10 @@ fn draw_header(
             fmt_m(grid_step_real_m)
         )
     } else {
-        format!("SCALE {scale_label}  |  GRID {} m", fmt_m(grid_step_scene_m))
+        format!(
+            "SCALE {scale_label}  |  GRID {} m",
+            fmt_m(grid_step_scene_m)
+        )
     };
     let (bw, _) = measure_text(&badge, 16.0, true);
     draw_text_pill(
@@ -1108,7 +1122,15 @@ fn draw_ortho_grid(
             && step_px >= 28.0
         {
             let lbl = format!("{}m", fmt_m(k as f64 * grid_step_m));
-            draw_text(canvas, left + 6, gy - 14, &lbl, 11.0, COLOR_MUTED_INK, false);
+            draw_text(
+                canvas,
+                left + 6,
+                gy - 14,
+                &lbl,
+                11.0,
+                COLOR_MUTED_INK,
+                false,
+            );
         }
     }
 }
@@ -1190,7 +1212,15 @@ fn draw_vertical_dimension(
         canvas.fill_rect(bx, by, box_w, 38, COLOR_PILL_BG);
         canvas.stroke_rect_inside(bx, by, box_w, 38, 1, COLOR_PILL_BORDER);
         draw_text(canvas, bx + 6, by + 3, first, 13.0, COLOR_INK, true);
-        draw_text(canvas, bx + 6, by + 20, &second, 12.0, COLOR_MUTED_INK, false);
+        draw_text(
+            canvas,
+            bx + 6,
+            by + 20,
+            &second,
+            12.0,
+            COLOR_MUTED_INK,
+            false,
+        );
     } else {
         let px = (dim_x - 10 - (tw as i32 + 12)).max(bounds.x as i32 + 6);
         draw_text_pill(
@@ -1251,12 +1281,25 @@ fn draw_facts_strip(
     }
 
     let c0 = rect.x as i32 + 16;
-    draw_text(canvas, c0, rect.y as i32 + 12, "SCENE SIZE (W x D x H)", 13.0, COLOR_MUTED_INK, true);
+    draw_text(
+        canvas,
+        c0,
+        rect.y as i32 + 12,
+        "SCENE SIZE (W x D x H)",
+        13.0,
+        COLOR_MUTED_INK,
+        true,
+    );
     draw_text(
         canvas,
         c0,
         rect.y as i32 + 36,
-        &format!("{} x {} x {} m", fmt_m(scene[0]), fmt_m(scene[1]), fmt_m(scene[2])),
+        &format!(
+            "{} x {} x {} m",
+            fmt_m(scene[0]),
+            fmt_m(scene[1]),
+            fmt_m(scene[2])
+        ),
         20.0,
         COLOR_INK,
         true,
@@ -1276,14 +1319,27 @@ fn draw_facts_strip(
         canvas,
         c1,
         rect.y as i32 + 36,
-        &format!("{} x {} x {} m", fmt_m(real[0]), fmt_m(real[1]), fmt_m(real[2])),
+        &format!(
+            "{} x {} x {} m",
+            fmt_m(real[0]),
+            fmt_m(real[1]),
+            fmt_m(real[2])
+        ),
         20.0,
         COLOR_INK,
         true,
     );
 
     let c2 = (rect.x + 2 * col_w) as i32 + 16;
-    draw_text(canvas, c2, rect.y as i32 + 12, "PROJECTION SCALE & GRID", 13.0, COLOR_MUTED_INK, true);
+    draw_text(
+        canvas,
+        c2,
+        rect.y as i32 + 12,
+        "PROJECTION SCALE & GRID",
+        13.0,
+        COLOR_MUTED_INK,
+        true,
+    );
     draw_text(
         canvas,
         c2,
@@ -1295,7 +1351,15 @@ fn draw_facts_strip(
     );
 
     let c3 = (rect.x + 3 * col_w) as i32 + 16;
-    draw_text(canvas, c3, rect.y as i32 + 12, "REFERENCE PERSONS", 13.0, COLOR_MUTED_INK, true);
+    draw_text(
+        canvas,
+        c3,
+        rect.y as i32 + 12,
+        "REFERENCE PERSONS",
+        13.0,
+        COLOR_MUTED_INK,
+        true,
+    );
     if is_model {
         let m_px = model_person_px.unwrap_or(0);
         draw_text(
@@ -1387,7 +1451,12 @@ fn draw_stone_panel(
         2,
         COLOR_STONE_BORDER,
     );
-    canvas.draw_dim_arrow_h(stone_x0, stone_x0 + stone_w_px as i32, base_y + 8, COLOR_DIM_LINE);
+    canvas.draw_dim_arrow_h(
+        stone_x0,
+        stone_x0 + stone_w_px as i32,
+        base_y + 8,
+        COLOR_DIM_LINE,
+    );
     draw_text_centered(
         canvas,
         stone_x0 + stone_w_px as i32 / 2,
@@ -1426,7 +1495,12 @@ fn draw_stone_panel(
         2,
         COLOR_HAND_BORDER,
     );
-    canvas.draw_dim_arrow_h(hand_x0, hand_x0 + hand_w_px as i32, base_y + 8, COLOR_DIM_LINE);
+    canvas.draw_dim_arrow_h(
+        hand_x0,
+        hand_x0 + hand_w_px as i32,
+        base_y + 8,
+        COLOR_DIM_LINE,
+    );
     draw_text_centered(
         canvas,
         hand_x0 + hand_w_px as i32 / 2,

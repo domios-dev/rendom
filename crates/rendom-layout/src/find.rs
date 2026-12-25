@@ -201,9 +201,7 @@ fn find_internal(
     if let Some(ref look) = query.look {
         let label = format!("look = \"{look}\"");
         apply(label, &|name| {
-            scene
-                .object(name.as_str())
-                .is_some_and(|o| o.look == *look)
+            scene.object(name.as_str()).is_some_and(|o| o.look == *look)
         });
     }
 
@@ -256,16 +254,17 @@ fn find_internal(
             9.0 / 16.0
         };
         let label = format!("in_frame at {when_label}");
-        apply(label, &|name| {
-            match st.object(name.as_str()).map(ObjectState::space) {
+        apply(
+            label,
+            &|name| match st.object(name.as_str()).map(ObjectState::space) {
                 Some(Ok(wb)) => is_visible_in_frame(&wb, &st.camera, aspect),
                 Some(Err(_)) => {
                     unknown.borrow_mut().insert(name.clone());
                     false
                 }
                 None => false,
-            }
-        });
+            },
+        );
     }
 
     Ok(FindResult {
@@ -298,11 +297,8 @@ fn is_visible_in_frame(wb: &WorldBox, camera: &Camera, aspect: f32) -> bool {
 }
 
 fn expand_groups(scene: &Scene) -> BTreeMap<Name, Vec<Name>> {
-    let grp_map: BTreeMap<&Name, &Vec<Name>> = scene
-        .groups
-        .iter()
-        .map(|g| (&g.name, &g.members))
-        .collect();
+    let grp_map: BTreeMap<&Name, &Vec<Name>> =
+        scene.groups.iter().map(|g| (&g.name, &g.members)).collect();
     let mut out = BTreeMap::new();
     for g in &scene.groups {
         let mut flat = Vec::new();

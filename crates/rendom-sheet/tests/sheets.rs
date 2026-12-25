@@ -13,7 +13,11 @@ use std::collections::BTreeMap;
 
 /// Scans `rect` inside `image` and returns `(width_px, height_px)` of the tight bounding box of
 /// pixels matching `predicate`.
-fn measure_pixel_bbox(image: &Image, rect: RectPx, predicate: impl Fn(Rgb) -> bool) -> Option<(u32, u32)> {
+fn measure_pixel_bbox(
+    image: &Image,
+    rect: RectPx,
+    predicate: impl Fn(Rgb) -> bool,
+) -> Option<(u32, u32)> {
     let w = image.width();
     let bytes = image.pixels().as_u8().expect("sheet image must be Rgb8");
     let mut min_x = u32::MAX;
@@ -61,7 +65,13 @@ fn make_solid_rgb8(w: u32, h: u32, color: Rgb) -> Image {
     for px in chunks {
         *px = color;
     }
-    Image::from_u8(Extent2D::new(w, h).unwrap(), PixelFormat::Rgb8, ColorSpace::Srgb, data).unwrap()
+    Image::from_u8(
+        Extent2D::new(w, h).unwrap(),
+        PixelFormat::Rgb8,
+        ColorSpace::Srgb,
+        data,
+    )
+    .unwrap()
 }
 
 fn paint_square(img: &mut Image, x0: u32, y0: u32, size: u32, color: Rgb) {
@@ -281,13 +291,24 @@ fn contact_sheet_24_frames_and_strike_sheet_and_too_many() {
     assert_eq!(strike_sheet.data.rows, 3);
     assert_eq!(strike_sheet.data.tile_count, 9);
 
-    let indices: Vec<Option<u32>> = strike_sheet.data.tiles.iter().map(|t| t.frame_index).collect();
+    let indices: Vec<Option<u32>> = strike_sheet
+        .data
+        .tiles
+        .iter()
+        .map(|t| t.frame_index)
+        .collect();
     assert_eq!(
         indices,
         vec![
-            Some(3), Some(4), Some(5),
-            Some(11), Some(12), Some(13),
-            Some(19), Some(20), Some(21),
+            Some(3),
+            Some(4),
+            Some(5),
+            Some(11),
+            Some(12),
+            Some(13),
+            Some(19),
+            Some(20),
+            Some(21),
         ]
     );
     let roles: Vec<Option<&str>> = strike_sheet
@@ -299,7 +320,10 @@ fn contact_sheet_24_frames_and_strike_sheet_and_too_many() {
     assert_eq!(roles[0], Some("BEFORE"));
     assert_eq!(roles[1], Some("AT STRIKE"));
     assert_eq!(roles[2], Some("AFTER"));
-    assert_eq!(strike_sheet.data.tiles[4].strike.as_deref(), Some("tower.hit"));
+    assert_eq!(
+        strike_sheet.data.tiles[4].strike.as_deref(),
+        Some("tower.hit")
+    );
 }
 
 #[test]
@@ -334,7 +358,8 @@ fn compare_equal_images_and_changed_square_with_id_layer() {
     names.insert(1, "background".to_string());
     names.insert(7, "person".to_string());
 
-    let frame_a = Frame::from_color(FrameMetadata::at_frame_rate(10, 24, 1), img_a.clone()).unwrap();
+    let frame_a =
+        Frame::from_color(FrameMetadata::at_frame_rate(10, 24, 1), img_a.clone()).unwrap();
     let frame_b = Frame::from_color(FrameMetadata::at_frame_rate(10, 24, 1), img_b.clone())
         .unwrap()
         .with_layer(Layer::ids("ids", id_img.clone()).unwrap())
@@ -360,14 +385,25 @@ fn compare_equal_images_and_changed_square_with_id_layer() {
     assert_eq!(region.width, 20);
     assert_eq!(region.height, 20);
 
-    let peak_px = cmp.data.largest_difference.pixel.expect("peak pixel present");
+    let peak_px = cmp
+        .data
+        .largest_difference
+        .pixel
+        .expect("peak pixel present");
     assert!((60..80).contains(&peak_px[0]));
     assert!((40..60).contains(&peak_px[1]));
-    let screen = cmp.data.largest_difference.screen.expect("screen pct present");
+    let screen = cmp
+        .data
+        .largest_difference
+        .screen
+        .expect("screen pct present");
     assert!((screen[0] - 35.0).abs() <= 1.0, "screen x {screen:?}");
     assert!((screen[1] - 50.0).abs() <= 1.0, "screen y {screen:?}");
     assert_eq!(cmp.data.largest_difference.object_id, Some(7));
-    assert_eq!(cmp.data.largest_difference.object.as_deref(), Some("person"));
+    assert_eq!(
+        cmp.data.largest_difference.object.as_deref(),
+        Some("person")
+    );
 
     // Also test IdLayerMap directly
     let id_map = IdLayerMap::new(id_img, names);
@@ -431,10 +467,8 @@ fn variant_sheet_lists_differences_below_each_variant() {
 
 #[test]
 fn clip_json_agrees_with_ffprobe_on_real_test_clip() {
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "rendom_sheet_clip_test_{}",
-        std::process::id()
-    ));
+    let tmp_dir =
+        std::env::temp_dir().join(format!("rendom_sheet_clip_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).unwrap();
 
@@ -505,7 +539,11 @@ fn identical_inputs_produce_byte_identical_sheets_every_run() {
                 make_solid_rgb8(96, 54, [20 * i as u8, 60, 120]),
                 i,
                 i as f64 / 24.0,
-                if i == 3 { Some("hit".to_string()) } else { None },
+                if i == 3 {
+                    Some("hit".to_string())
+                } else {
+                    None
+                },
             )
         })
         .collect();
@@ -514,8 +552,18 @@ fn identical_inputs_produce_byte_identical_sheets_every_run() {
     assert_eq!(c1.image, c2.image);
     assert_eq!(c1.data, c2.data);
 
-    let st1 = build_strike_sheet(&frames, &[StrikeMarker::new("hit", 3)], &ContactSheetOptions::default()).unwrap();
-    let st2 = build_strike_sheet(&frames, &[StrikeMarker::new("hit", 3)], &ContactSheetOptions::default()).unwrap();
+    let st1 = build_strike_sheet(
+        &frames,
+        &[StrikeMarker::new("hit", 3)],
+        &ContactSheetOptions::default(),
+    )
+    .unwrap();
+    let st2 = build_strike_sheet(
+        &frames,
+        &[StrikeMarker::new("hit", 3)],
+        &ContactSheetOptions::default(),
+    )
+    .unwrap();
     assert_eq!(st1.image, st2.image);
     assert_eq!(st1.data, st2.data);
 

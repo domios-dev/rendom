@@ -270,14 +270,25 @@ impl Part {
     /// Which member should take the measure of the whole on an axis on which all have numbers, and how it is written
     /// if the others stay: the largest one, in height less what stands on it and what it stands on.
     fn from_self(&self, axis: usize) -> (usize, String) {
-        let size = |member: &Entry| member.get("size").and_then(|size| size.get(axis)).cloned().unwrap_or_default();
+        let size = |member: &Entry| {
+            member
+                .get("size")
+                .and_then(|size| size.get(axis))
+                .cloned()
+                .unwrap_or_default()
+        };
         let metres = |i: usize| size(&self.objects[i]).as_f64().unwrap_or(0.0);
-        let largest = (0..self.objects.len()).rev().max_by(|a, b| metres(*a).total_cmp(&metres(*b))).unwrap_or(0);
+        let largest = (0..self.objects.len())
+            .rev()
+            .max_by(|a, b| metres(*a).total_cmp(&metres(*b)))
+            .unwrap_or(0);
         let mut measure = "self".to_owned();
         if axis == 2 {
             let on = |i: usize| {
                 let below = self.objects[i].get("on")?.as_str()?;
-                self.objects.iter().position(|member| name_of(member) == below)
+                self.objects
+                    .iter()
+                    .position(|member| name_of(member) == below)
             };
             let mut stack = vec![largest];
             let mut i = largest;
@@ -286,13 +297,17 @@ impl Part {
                 i = below;
             }
             i = largest;
-            while let Some(above) = (0..self.objects.len()).find(|above| on(*above) == Some(i) && !stack.contains(above)) {
+            while let Some(above) = (0..self.objects.len())
+                .find(|above| on(*above) == Some(i) && !stack.contains(above))
+            {
                 stack.push(above);
                 i = above;
             }
             for other in &stack[1..] {
                 match size(&self.objects[*other]) {
-                    Value::String(text) if text.starts_with('$') && !text.contains(['+', '-', '/', '*']) => {
+                    Value::String(text)
+                        if text.starts_with('$') && !text.contains(['+', '-', '/', '*']) =>
+                    {
                         measure += &format!("-{text}");
                     }
                     Value::Number(metres) => measure += &format!("-{metres}"),

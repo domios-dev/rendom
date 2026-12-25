@@ -176,6 +176,12 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/rendering.png"),
     },
     Topic {
+        name: "speed",
+        summary: "One word for how light is calculated: auto or exact",
+        markdown: include_str!("../../../docs/guide/speed.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/speed.png"),
+    },
+    Topic {
         name: "errors",
         summary: "JSON envelopes, exit codes (0, 2..6), error structure",
         markdown: include_str!("../../../docs/guide/errors.md"),
@@ -306,7 +312,13 @@ pub fn overview(json_mode: bool) -> Output {
             };
             grouped.entry(noun).or_default().push(rest);
         }
-        for (noun, verbs) in grouped {
+        // what has no verbs shares one line, so that the screen has room for the next command
+        let (alone, with_verbs): (Vec<_>, Vec<_>) = grouped
+            .into_iter()
+            .partition(|(_, verbs)| *verbs == ["(run)"]);
+        let alone: Vec<&str> = alone.into_iter().map(|(noun, _)| noun).collect();
+        writeln!(text, "  rendom {}", alone.join(" | ")).ok();
+        for (noun, verbs) in with_verbs {
             writeln!(text, "  rendom {:<12} {}", noun, verbs.join(", ")).ok();
         }
     }
@@ -338,7 +350,11 @@ pub fn overview(json_mode: bool) -> Output {
     )
     .ok();
     writeln!(text).ok();
-    writeln!(text, "TOPICS (run `rendom guide <topic>`, add `--picture` for its image)").ok();
+    writeln!(
+        text,
+        "TOPICS (run `rendom guide <topic>`, add `--picture` for its image)"
+    )
+    .ok();
     for topic in TOPICS {
         writeln!(text, "  {:<12} {}", topic.name, topic.summary).ok();
     }
@@ -744,7 +760,10 @@ pub fn run_help(args: &[String], json_mode: bool) -> Output {
 /// Renders help for a word sequence (exact command, subcommand group, or unknown -> exit 3).
 pub fn help_by_words(words: &[String], json_mode: bool) -> Output {
     // `help "scene set"` means the same as `help scene set`.
-    let refs: Vec<&str> = words.iter().flat_map(|word| word.split_whitespace()).collect();
+    let refs: Vec<&str> = words
+        .iter()
+        .flat_map(|word| word.split_whitespace())
+        .collect();
     if let Some(cmd) = table::by_name(&refs) {
         return command_help(cmd, json_mode);
     }
@@ -804,7 +823,14 @@ pub fn help_by_words(words: &[String], json_mode: bool) -> Output {
 /// Renders full help for one registered command (arguments with unit & default, example, errors, next).
 /// Flags and errors that all commands which change a scene or a clock have in common. They are
 /// said once, in the help of the noun.
-const SHARED_FLAGS: [&str; 6] = ["--by", "--base-rev", "--expect-rev", "--dry-run", "--scene", "--time"];
+const SHARED_FLAGS: [&str; 6] = [
+    "--by",
+    "--base-rev",
+    "--expect-rev",
+    "--dry-run",
+    "--scene",
+    "--time",
+];
 const SHARED_ERRORS: [&str; 6] = [
     "cli.no_name",
     "scene.not_found",
@@ -816,33 +842,63 @@ const SHARED_ERRORS: [&str; 6] = [
 
 /// The errors of a command alone, and the names of the flags that it shares with others.
 fn own_and_shared(cmd: &Command) -> (Vec<&'static table::ErrorDoc>, Vec<&'static str>) {
-    let changes = ["scene", "clock"].contains(&cmd.path[0]) && cmd.args.iter().any(|arg| arg.name == "--by");
+    let changes =
+        ["scene", "clock"].contains(&cmd.path[0]) && cmd.args.iter().any(|arg| arg.name == "--by");
     if !changes {
         return (cmd.errors.iter().collect(), Vec::new());
     }
-    let own = cmd.errors.iter().filter(|error| !SHARED_ERRORS.contains(&error.code));
-    let shared = cmd.args.iter().map(|arg| arg.name).filter(|name| SHARED_FLAGS.contains(name));
+    let own = cmd
+        .errors
+        .iter()
+        .filter(|error| !SHARED_ERRORS.contains(&error.code));
+    let shared = cmd
+        .args
+        .iter()
+        .map(|arg| arg.name)
+        .filter(|name| SHARED_FLAGS.contains(name));
     (own.collect(), shared.collect())
 }
 
 /// What the commands of one noun share, once.
 fn shared_help(group: &[&'static Command], text: &mut String) {
-    let changing: Vec<&&Command> = group.iter().filter(|cmd| !own_and_shared(cmd).1.is_empty()).collect();
+    let changing: Vec<&&Command> = group
+        .iter()
+        .filter(|cmd| !own_and_shared(cmd).1.is_empty())
+        .collect();
     if changing.len() < 2 {
         return;
     }
     writeln!(text, "FLAGS OF EVERY CHANGE").ok();
     for name in SHARED_FLAGS {
-        if let Some(arg) = changing.iter().flat_map(|cmd| cmd.args).find(|arg| arg.name == name) {
+        if let Some(arg) = changing
+            .iter()
+            .flat_map(|cmd| cmd.args)
+            .find(|arg| arg.name == name)
+        {
             let label = format!("{} {}", arg.name, arg.value);
-            writeln!(text, "  {label:<17} {} (default: {})", arg.about, arg.default).ok();
+            writeln!(
+                text,
+                "  {label:<17} {} (default: {})",
+                arg.about, arg.default
+            )
+            .ok();
         }
     }
     writeln!(text).ok();
     writeln!(text, "ERRORS OF EVERY CHANGE").ok();
     for code in SHARED_ERRORS {
-        if let Some(error) = changing.iter().flat_map(|cmd| cmd.errors).find(|error| error.code == code) {
-            writeln!(text, "  {code:<20} exit {}  {}", error.failure.exit_code(), error.when).ok();
+        if let Some(error) = changing
+            .iter()
+            .flat_map(|cmd| cmd.errors)
+            .find(|error| error.code == code)
+        {
+            writeln!(
+                text,
+                "  {code:<20} exit {}  {}",
+                error.failure.exit_code(),
+                error.when
+            )
+            .ok();
         }
     }
     writeln!(text).ok();
@@ -863,7 +919,12 @@ pub fn command_help(cmd: &Command, json_mode: bool) -> Output {
         let shared: Vec<&str> = own_and_shared(cmd).1;
         if !shared.is_empty() {
             writeln!(text, "  {}", shared.join(" ")).ok();
-            writeln!(text, "    the same in every command: rendom help {}", cmd.path[0]).ok();
+            writeln!(
+                text,
+                "    the same in every command: rendom help {}",
+                cmd.path[0]
+            )
+            .ok();
         }
         for arg in cmd.args.iter().filter(|arg| !shared.contains(&arg.name)) {
             let req = if arg.required { "required" } else { "optional" };
@@ -886,7 +947,11 @@ pub fn command_help(cmd: &Command, json_mode: bool) -> Output {
         .ok();
         writeln!(text).ok();
     } else if name == "clock retake" {
-        writeln!(text, "  Also reports data.scene_faults when moved strikes break a scene.").ok();
+        writeln!(
+            text,
+            "  Also reports data.scene_faults when moved strikes break a scene."
+        )
+        .ok();
         writeln!(text).ok();
     }
     let gpu_note = if cmd.example.needs_gpu {
@@ -1011,7 +1076,12 @@ fn list_all_help(json_mode: bool) -> Output {
 fn list_commands() -> (String, Value, Vec<String>) {
     let commands = table::all();
     let mut text = String::new();
-    writeln!(text, "COMMANDS ({}) — run `rendom <command>`", commands.len()).ok();
+    writeln!(
+        text,
+        "COMMANDS ({}) — run `rendom <command>`",
+        commands.len()
+    )
+    .ok();
     writeln!(text).ok();
     for cmd in &commands {
         let gpu = if cmd.needs_gpu { " [GPU]" } else { "" };
@@ -1297,7 +1367,11 @@ fn detail_material(asked: &str) -> Result<(String, Value, Vec<String>), Error> {
 fn format_knob_range(range: &rendom_core::Range) -> String {
     match range {
         rendom_core::Range::Numbers([a, b]) => format!("{a} to {b}"),
-        rendom_core::Range::Words(words) => words.iter().map(AsRef::as_ref).collect::<Vec<_>>().join(" | "),
+        rendom_core::Range::Words(words) => words
+            .iter()
+            .map(AsRef::as_ref)
+            .collect::<Vec<_>>()
+            .join(" | "),
         rendom_core::Range::Open => "any".to_owned(),
     }
 }
@@ -1349,7 +1423,11 @@ fn detail_preset(asked: &str) -> Result<(String, Value, Vec<String>), Error> {
     let mut text = String::new();
     writeln!(text, "preset: {} ({}) - {}", p.name, p.kind, p.about).ok();
     writeln!(text).ok();
-    writeln!(text, "VALUES (override any of them beside \"preset\" or under \"values\")").ok();
+    writeln!(
+        text,
+        "VALUES (override any of them beside \"preset\" or under \"values\")"
+    )
+    .ok();
     for &(k, v) in p.values {
         writeln!(text, "  {:<16} {}", k, v.to_json()).ok();
     }
@@ -1430,7 +1508,8 @@ fn detail_picture(asked: &str) -> Result<(String, Value, Vec<String>), Error> {
 }
 
 fn list_tables() -> (String, Value, Vec<String>) {
-    let mut text = String::from("BUILT-IN TABLES — run `rendom guide list tables <name>` for knobs\n\n");
+    let mut text =
+        String::from("BUILT-IN TABLES — run `rendom guide list tables <name>` for knobs\n\n");
     let mut items = Vec::new();
     for table in &rendom_parts::BUILTINS {
         writeln!(text, "  {:<12} {}", table.name, table.about).ok();
@@ -1441,14 +1520,29 @@ fn list_tables() -> (String, Value, Vec<String>) {
 }
 
 fn detail_table(asked: &str) -> Result<(String, Value, Vec<String>), Error> {
-    let table = rendom_parts::Builtin::named(asked)
-        .map_err(|error| Error { code: "cli.unknown_item".into(), ..error })?;
-    let mut text = format!("{} - {}\n\nKNOBS, set with with.KNOB=VALUE\n", table.name, table.about);
+    let table = rendom_parts::Builtin::named(asked).map_err(|error| Error {
+        code: "cli.unknown_item".into(),
+        ..error
+    })?;
+    let mut text = format!(
+        "{} - {}\n\nKNOBS, set with with.KNOB=VALUE\n",
+        table.name, table.about
+    );
     let mut rows = Vec::new();
     for knob in table.knobs() {
-        let default = knob.default.as_ref().map_or("none".into(), |default| default.to_string());
+        let default = knob
+            .default
+            .as_ref()
+            .map_or("none".into(), |default| default.to_string());
         let tier = if knob.fine { " (fine tuning)" } else { "" };
-        writeln!(text, "  {}: {}, default {default} — {}{tier}", knob.name, knob.allowed(), knob.see).ok();
+        writeln!(
+            text,
+            "  {}: {}, default {default} — {}{tier}",
+            knob.name,
+            knob.allowed(),
+            knob.see
+        )
+        .ok();
         rows.push(json!({
             "name": knob.name, "unit": knob.unit, "range": knob.range, "default": knob.default,
             "meaning": knob.see, "primary": !knob.fine,
@@ -1459,24 +1553,45 @@ fn detail_table(asked: &str) -> Result<(String, Value, Vec<String>), Error> {
 }
 
 fn list_stones() -> (String, Value, Vec<String>) {
-    let mut text = String::from("STONES — in \"build\": {\"shapes\": [{\"stone\": \"corbel\"}]}; run `rendom guide list stones <name>` for knobs\n\n");
+    let mut text = String::from(
+        "STONES — in \"build\": {\"shapes\": [{\"stone\": \"corbel\"}]}; run `rendom guide list stones <name>` for knobs\n\n",
+    );
     let mut items = Vec::new();
     for stone in &rendom_parts::STONES {
         writeln!(text, "  {:<12} {}", stone.name, stone.about).ok();
         items.push(json!({"name": stone.name, "about": stone.about}));
     }
-    let next = ["rendom guide list stones corbel", "rendom guide list tables window_frame", "rendom guide parts"];
+    let next = [
+        "rendom guide list stones corbel",
+        "rendom guide list tables window_frame",
+        "rendom guide parts",
+    ];
     (text, Value::Array(items), next.map(String::from).to_vec())
 }
 
 fn detail_stone(asked: &str) -> Result<(String, Value, Vec<String>), Error> {
-    let stone = rendom_parts::Mason::named(asked)
-        .map_err(|error| Error { code: "cli.unknown_item".into(), ..error })?;
-    let mut text = format!("{} - {}\n\nKNOBS, beside \"stone\"\n", stone.name, stone.about);
+    let stone = rendom_parts::Mason::named(asked).map_err(|error| Error {
+        code: "cli.unknown_item".into(),
+        ..error
+    })?;
+    let mut text = format!(
+        "{} - {}\n\nKNOBS, beside \"stone\"\n",
+        stone.name, stone.about
+    );
     let mut rows = Vec::new();
     for knob in stone.knobs() {
-        let default = knob.default.as_ref().map_or("none".into(), |default| default.to_string());
-        writeln!(text, "  {}: {}, default {default} — {}", knob.name, knob.allowed(), knob.see).ok();
+        let default = knob
+            .default
+            .as_ref()
+            .map_or("none".into(), |default| default.to_string());
+        writeln!(
+            text,
+            "  {}: {}, default {default} — {}",
+            knob.name,
+            knob.allowed(),
+            knob.see
+        )
+        .ok();
         rows.push(json!({
             "name": knob.name, "unit": knob.unit, "range": knob.range, "default": knob.default,
             "meaning": knob.see, "primary": !knob.fine,
@@ -1569,7 +1684,12 @@ fn detail_class(name: &str) -> Result<(String, Value, Vec<String>), Error> {
         writeln!(text, "  alias:        {alias}").ok();
     }
     writeln!(text, "  height (m):   {}", format_range(cls.height)).ok();
-    writeln!(text, "  longest side: {} m, of width, depth and height", format_range(cls.side)).ok();
+    writeln!(
+        text,
+        "  longest side: {} m, of width, depth and height",
+        format_range(cls.side)
+    )
+    .ok();
     writeln!(text, "  reference:    {}", cls.is_reference).ok();
     writeln!(
         text,
@@ -1713,8 +1833,15 @@ fn list_errors() -> (String, Value, Vec<String>) {
     );
     // Commands that end in the same ways share a line, and codes of one family their first word.
     let mut lines: Vec<(Vec<String>, BTreeSet<&str>)> = Vec::new();
-    let of_commands = table::all().into_iter().map(|cmd| (cmd.name(), cmd.errors.iter().map(|error| error.code).collect()));
-    let extra = EXTRA_ERRORS.iter().map(|(code, _, who, _)| ((*who).to_owned(), BTreeSet::from([*code])));
+    let of_commands = table::all().into_iter().map(|cmd| {
+        (
+            cmd.name(),
+            cmd.errors.iter().map(|error| error.code).collect(),
+        )
+    });
+    let extra = EXTRA_ERRORS
+        .iter()
+        .map(|(code, _, who, _)| ((*who).to_owned(), BTreeSet::from([*code])));
     for (name, codes) in of_commands.chain(extra) {
         match lines.iter_mut().find(|(_, known)| *known == codes) {
             Some((names, _)) if !names.contains(&name) => names.push(name),
@@ -1727,7 +1854,10 @@ fn list_errors() -> (String, Value, Vec<String>) {
         for (family, rest) in codes.iter().filter_map(|code| code.split_once('.')) {
             families.entry(family).or_default().push(rest);
         }
-        let families: Vec<String> = families.iter().map(|(family, rest)| format!("{family}.{}", rest.join("|"))).collect();
+        let families: Vec<String> = families
+            .iter()
+            .map(|(family, rest)| format!("{family}.{}", rest.join("|")))
+            .collect();
         writeln!(text, "{}: {}", names.join(", "), families.join(" ")).ok();
     }
 
@@ -1753,7 +1883,10 @@ fn list_errors() -> (String, Value, Vec<String>) {
 fn detail_error(code: &str) -> Result<(String, Value, Vec<String>), Error> {
     let (_, items, _) = list_errors();
     let arr = items.as_array().expect("items is array");
-    if let Some(command) = table::all().into_iter().find(|command| command.name() == code) {
+    if let Some(command) = table::all()
+        .into_iter()
+        .find(|command| command.name() == code)
+    {
         let mut text = format!("errors of rendom {code}\n\n");
         let mut own = Vec::new();
         for error in command.errors {
@@ -1761,10 +1894,17 @@ fn detail_error(code: &str) -> Result<(String, Value, Vec<String>), Error> {
             writeln!(text, "  {} (exit {exit}): {}", error.code, error.when).ok();
             own.push(json!({"code": error.code, "exit": exit, "when": error.when}));
         }
-        return Ok((text, json!({"command": code, "errors": own}), vec![format!("rendom help {code}")]));
+        return Ok((
+            text,
+            json!({"command": code, "errors": own}),
+            vec![format!("rendom help {code}")],
+        ));
     }
     let Some(found) = arr.iter().find(|e| e["code"].as_str() == Some(code)) else {
-        let commands: Vec<String> = table::all().into_iter().map(|command| command.name()).collect();
+        let commands: Vec<String> = table::all()
+            .into_iter()
+            .map(|command| command.name())
+            .collect();
         let codes = arr.iter().filter_map(|e| e["code"].as_str());
         let near = nearest_from(code, codes.chain(commands.iter().map(String::as_str)), 3);
         return Err(Error::new(

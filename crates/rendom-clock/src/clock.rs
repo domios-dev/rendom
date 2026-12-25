@@ -101,7 +101,7 @@ impl Clock {
     /// Import voice lines from `lines.json` and take files in `takes_dir` (`<id>_t1.{mp3,wav,json}`).
     ///
     /// Optional `start_overrides` overrides the start tick for specific line IDs (used when
-    /// `lines.json` leaves starts at `0`, as in the castle draft's `sound/r4/lines.json`).
+    /// `lines.json` leaves starts at `0`).
     pub fn import_takes(
         lines_json_path: &Path,
         takes_dir: &Path,
@@ -350,7 +350,11 @@ impl Clock {
 
     /// Move a line's start time (`rendom clock set <line> --start <tick>`).
     /// Refuses with `clock.overrun` if the new start causes any line overlap or runs past `end`.
-    pub fn set_line_start(&mut self, line_id: &str, start: Tick) -> Result<Vec<StrikeMovement>, Error> {
+    pub fn set_line_start(
+        &mut self,
+        line_id: &str,
+        start: Tick,
+    ) -> Result<Vec<StrikeMovement>, Error> {
         let idx = self.find_line_index(line_id)?;
         let before_strikes = self.strikes_table()?;
 
@@ -368,9 +372,7 @@ impl Clock {
                     first.overrun_ms(),
                     first.into
                 ),
-                format!(
-                    "choose an earlier start for {line_id} or shift later lines first"
-                ),
+                format!("choose an earlier start for {line_id} or shift later lines first"),
             ));
         }
 
@@ -424,8 +426,7 @@ impl Clock {
         )
     }
 
-    /// Replace a line's word timings from a JSON file (either `[["word", s, e], ...]` as in
-    /// `a08_later.json`/`a08_long.json` or an ElevenLabs character-alignment JSON).
+    /// Replace a line's word timings from a JSON file (either `[["word", s, e], ...]` or an ElevenLabs character-alignment JSON).
     pub fn retake_from_words_file(
         &mut self,
         line_id: &str,
@@ -438,14 +439,16 @@ impl Clock {
         let new_span = if let Some(ref ext) = maybe_extracted {
             let old_text_tail = old_line.words.last().map(|w| w.end.0).unwrap_or(0);
             let new_text_tail = new_words.last().map(|w| w.end.0).unwrap_or(0);
-            let char_tail =
-                Tick::from_seconds(ext.last_char_end_sec - ext.first_spoken_sec).0;
+            let char_tail = Tick::from_seconds(ext.last_char_end_sec - ext.first_spoken_sec).0;
             let tail = (old_line.span[1].0 + new_text_tail - old_text_tail).max(char_tail);
             [old_line.span[0], Tick(tail)]
         } else {
             let old_last = old_line.words.last().map(|w| w.end.0).unwrap_or(0);
             let new_last = new_words.last().map(|w| w.end.0).unwrap_or(0);
-            [old_line.span[0], Tick(old_line.span[1].0 + new_last - old_last)]
+            [
+                old_line.span[0],
+                Tick(old_line.span[1].0 + new_last - old_last),
+            ]
         };
         let take_label = words_path
             .file_stem()
@@ -455,7 +458,13 @@ impl Clock {
         let new_sha = match words_path
             .parent()
             // Of a bare file name the folder is the one where the command runs.
-            .map(|dir| if dir.as_os_str().is_empty() { Path::new(".") } else { dir })
+            .map(|dir| {
+                if dir.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    dir
+                }
+            })
             .and_then(|dir| resolve_take_files(dir, &take_label).ok())
         {
             Some((audio_path, _)) => hash_take_files(&audio_path, words_path)?,
@@ -501,13 +510,7 @@ impl Clock {
         ];
 
         self.apply_retake(
-            line_id,
-            take_name,
-            None,
-            new_words,
-            new_span,
-            new_sha256,
-            options,
+            line_id, take_name, None, new_words, new_span, new_sha256, options,
         )
     }
 
@@ -648,7 +651,8 @@ impl Clock {
                 continue;
             }
             let sentences = split_sentences(&line.text);
-            let sentence_word_counts: Vec<usize> = sentences.iter().map(|s| count_words(s)).collect();
+            let sentence_word_counts: Vec<usize> =
+                sentences.iter().map(|s| count_words(s)).collect();
             let total_sentence_words: usize = sentence_word_counts.iter().sum();
 
             if sentences.len() > 1 && total_sentence_words == line.words.len() {
@@ -721,15 +725,16 @@ impl Clock {
         let mut out = Vec::new();
         for (name, binding) in &self.strikes {
             if matches!(binding, StrikeBinding::Bound { .. })
-                && let (Some(&old_tick), Some(&new_tick)) = (before.0.get(name), after.0.get(name)) {
-                    out.push(StrikeMovement {
-                        name: name.clone(),
-                        old_tick,
-                        new_tick,
-                        old_frame: self.fps.tick_to_frame(old_tick),
-                        new_frame: self.fps.tick_to_frame(new_tick),
-                    });
-                }
+                && let (Some(&old_tick), Some(&new_tick)) = (before.0.get(name), after.0.get(name))
+            {
+                out.push(StrikeMovement {
+                    name: name.clone(),
+                    old_tick,
+                    new_tick,
+                    old_frame: self.fps.tick_to_frame(old_tick),
+                    new_frame: self.fps.tick_to_frame(new_tick),
+                });
+            }
         }
         out
     }
@@ -752,15 +757,19 @@ impl Clock {
             // Check relative order / shift against moved bound strikes.
             for (other_name, other_binding) in &self.strikes {
                 if matches!(other_binding, StrikeBinding::Bound { .. })
-                    && let (Some(&b), Some(&a)) =
-                        (before_strikes.0.get(other_name), after_strikes.0.get(other_name))
-                        && b != a && (at.cmp(&b) != at.cmp(&a)) {
-                            notes.push(format!(
-                                "crossed bound strike '{other_name}' ({:.3} s -> {:.3} s)",
-                                b.seconds(),
-                                a.seconds()
-                            ));
-                        }
+                    && let (Some(&b), Some(&a)) = (
+                        before_strikes.0.get(other_name),
+                        after_strikes.0.get(other_name),
+                    )
+                    && b != a
+                    && (at.cmp(&b) != at.cmp(&a))
+                {
+                    notes.push(format!(
+                        "crossed bound strike '{other_name}' ({:.3} s -> {:.3} s)",
+                        b.seconds(),
+                        a.seconds()
+                    ));
+                }
             }
 
             // Check relative order / containment against moved lines.
@@ -806,7 +815,10 @@ fn find_words_tick(
 ) -> Result<Tick, Error> {
     let q: Vec<String> = query
         .split_whitespace()
-        .map(|w| w.trim_matches(|c| matches!(c, '.' | ',' | '?' | '!')).to_lowercase())
+        .map(|w| {
+            w.trim_matches(|c| matches!(c, '.' | ',' | '?' | '!'))
+                .to_lowercase()
+        })
         .filter(|w| !w.is_empty())
         .collect();
 
@@ -832,10 +844,7 @@ fn find_words_tick(
         return Err(Error::new(
             Failure::Refused,
             "clock.words",
-            format!(
-                "'{query}' found 0 times in {}: {}",
-                line.id, line.text
-            ),
+            format!("'{query}' found 0 times in {}: {}", line.id, line.text),
             format!("pick words from {}: \"{}\"", line.id, line.text),
         ));
     }
