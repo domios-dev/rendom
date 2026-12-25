@@ -218,6 +218,7 @@ fn samples_that_follow_the_noise_go_beside_the_memory() {
     let (mut scene, time) = film();
     scene["looks"]["finish"]["values"]["focus"] = json!(1);
     scene["looks"]["finish"]["values"]["soften"] = json!(1);
+    scene["looks"]["finish"]["values"]["calm_water"] = json!(1);
     let camera = scene["shots"][0]["camera"].as_array_mut().unwrap();
     let first = camera[0].clone();
     for (at, x) in [(1.2, 0.0), (1.4, 0.5)] {

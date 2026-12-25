@@ -20,9 +20,14 @@ const COLOR_LOW_BG: Rgb = [60, 82, 110];
 const COLOR_DEFAULT_BG: Rgb = [52, 108, 170];
 const COLOR_HIGH_BG: Rgb = [168, 106, 36];
 
-/// Below this mean sRGB difference across the frame, LOW and HIGH look nearly identical at this shot.
-pub const NEAR_ZERO_MEAN_DIFF: f64 = 0.0005;
-/// Below this peak sRGB channel difference, no pixel changes visibly between LOW and HIGH.
+/// Below this mean sRGB difference on the thing itself, LOW and HIGH look nearly identical.
+pub const NEAR_ZERO_MEAN_DIFF: f64 = 0.025;
+/// Below this 95th-percentile per-pixel peak channel sRGB difference on the thing itself,
+/// fewer than 5% of the thing's pixels change noticeably between LOW and HIGH.
+pub const THING_VISIBLE_P95_DIFF: f32 = 0.045;
+/// Floor on 95th-percentile peak channel diff when `thing_mean_diff >= NEAR_ZERO_MEAN_DIFF`.
+pub const THING_VISIBLE_P95_FLOOR: f32 = 0.03;
+/// Legacy peak single-pixel threshold kept for callers that inspect it.
 pub const NEAR_ZERO_MAX_DIFF: f32 = 0.02;
 
 /// One rendered setting on a knob sheet (typically `LOW`, `DEFAULT`, `HIGH`).
@@ -36,6 +41,9 @@ pub struct KnobTile {
     pub note: Option<String>,
     /// Rendered colour image for this setting.
     pub image: Image,
+    /// Optional co-registered integer object ID layer (`R32U` or `Rg32U`) so `barely_visible`
+    /// is judged on the affected thing itself rather than diluted by background pixels.
+    pub ids: Option<Image>,
 }
 
 impl KnobTile {
@@ -49,11 +57,17 @@ impl KnobTile {
             value_label: value_label.into(),
             note: None,
             image,
+            ids: None,
         }
     }
 
     pub fn with_note(mut self, note: impl Into<String>) -> Self {
         self.note = Some(note.into());
+        self
+    }
+
+    pub fn with_ids(mut self, ids: Image) -> Self {
+        self.ids = Some(ids);
         self
     }
 }
@@ -83,6 +97,9 @@ pub struct KnobSheetOptions {
     pub tint_note: Option<String>,
     /// Optional suggestion of a better shot or time shown when LOW and HIGH look nearly the same.
     pub better_view: Option<String>,
+    /// Optional object IDs of the affected thing(s). When non-empty and tiles carry an `ids` layer,
+    /// `barely_visible` is judged on the pixels of these objects rather than the whole picture.
+    pub target_object_ids: Vec<u32>,
     /// Width of each tile image in pixels (default `440`).
     pub tile_width: u32,
     /// Outer and inter-tile padding in pixels (default `16`).
@@ -103,6 +120,7 @@ impl Default for KnobSheetOptions {
             range_note: None,
             tint_note: None,
             better_view: None,
+            target_object_ids: Vec::new(),
             tile_width: 440,
             padding: 16,
         }
@@ -139,6 +157,10 @@ pub struct KnobSheetData {
     pub tint_note: Option<String>,
     pub mean_low_high_diff: f64,
     pub max_low_high_diff: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thing_mean_diff: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thing_p95_diff: Option<f32>,
     pub barely_visible: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub better_view: Option<String>,
@@ -189,11 +211,17 @@ pub fn build_knob_sheet(
         }
     }
 
-    // Measure LOW vs HIGH difference in sRGB [0, 1] space.
-    let (mean_low_high_diff, max_low_high_diff) =
-        low_high_difference(&tiles[0].image, &tiles[tiles.len() - 1].image)?;
-    let barely_visible =
-        mean_low_high_diff < NEAR_ZERO_MEAN_DIFF || max_low_high_diff < NEAR_ZERO_MAX_DIFF;
+    // Measure LOW vs HIGH difference in sRGB [0, 1] space, judging visibility on the thing itself
+    // (when target object IDs and ID layers are present) using perceptual percentiles instead of
+    // whole-frame mean or single-pixel max.
+    let diff = low_high_difference(
+        &tiles[0],
+        &tiles[tiles.len() - 1],
+        &options.target_object_ids,
+    )?;
+    let mean_low_high_diff = diff.frame_mean;
+    let max_low_high_diff = diff.frame_max;
+    let barely_visible = diff.barely_visible;
     let better_view = if barely_visible {
         Some(options.better_view.clone().unwrap_or_else(|| {
             "Try a closer shot or a moment when this object is larger or in motion.".to_owned()
@@ -492,6 +520,8 @@ pub fn build_knob_sheet(
         tint_note: options.tint_note.clone(),
         mean_low_high_diff,
         max_low_high_diff,
+        thing_mean_diff: diff.thing_mean,
+        thing_p95_diff: diff.thing_p95,
         barely_visible,
         better_view,
         image_size: [canvas_w, canvas_h],
@@ -501,8 +531,42 @@ pub fn build_knob_sheet(
     Ok(KnobSheetResult { image, data })
 }
 
-fn low_high_difference(low: &Image, high: &Image) -> Result<(f64, f32), Error> {
-    let a = low.to_srgb_rgb_f32().map_err(|e| {
+struct DiffStats {
+    frame_mean: f64,
+    frame_max: f32,
+    thing_mean: Option<f64>,
+    thing_p95: Option<f32>,
+    barely_visible: bool,
+}
+
+fn extract_object_ids(ids: &Image, expected: rendom_image::Extent2D) -> Option<Vec<u32>> {
+    if ids.size() != expected {
+        return None;
+    }
+    let fmt = ids.format();
+    if !matches!(fmt, rendom_image::PixelFormat::R32U | rendom_image::PixelFormat::Rg32U) {
+        return None;
+    }
+    let raw = ids.pixels().as_u32()?;
+    let ch = fmt.channels();
+    Some(raw.chunks_exact(ch).map(|px| px[0]).collect())
+}
+
+fn percentile_95(mut values: Vec<f32>) -> f32 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.sort_unstable_by(|a, b| a.total_cmp(b));
+    let idx = ((values.len() - 1) * 95) / 100;
+    values[idx]
+}
+
+fn low_high_difference(
+    low: &KnobTile,
+    high: &KnobTile,
+    target_object_ids: &[u32],
+) -> Result<DiffStats, Error> {
+    let a = low.image.to_srgb_rgb_f32().map_err(|e| {
         Error::new(
             Failure::Refused,
             "sheet.invalid_image",
@@ -510,7 +574,7 @@ fn low_high_difference(low: &Image, high: &Image) -> Result<(f64, f32), Error> {
             "provide RGB colour images",
         )
     })?;
-    let b = high.to_srgb_rgb_f32().map_err(|e| {
+    let b = high.image.to_srgb_rgb_f32().map_err(|e| {
         Error::new(
             Failure::Refused,
             "sheet.invalid_image",
@@ -519,16 +583,76 @@ fn low_high_difference(low: &Image, high: &Image) -> Result<(f64, f32), Error> {
         )
     })?;
     if a.len() != b.len() || a.is_empty() {
-        return Ok((0.0, 0.0));
+        return Ok(DiffStats {
+            frame_mean: 0.0,
+            frame_max: 0.0,
+            thing_mean: None,
+            thing_p95: None,
+            barely_visible: true,
+        });
     }
-    let mut sum = 0.0f64;
-    let mut max_d = 0.0f32;
-    for (pa, pb) in a.iter().zip(&b) {
+
+    let expected = low.image.size();
+    let mask_ids = if !target_object_ids.is_empty() {
+        match (&low.ids, &high.ids) {
+            (Some(lo_ids), Some(hi_ids)) => {
+                extract_object_ids(lo_ids, expected).zip(extract_object_ids(hi_ids, expected))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let mut frame_sum = 0.0f64;
+    let mut frame_max = 0.0f32;
+    let mut all_peak = Vec::with_capacity(if mask_ids.is_none() { a.len() } else { 0 });
+    let mut thing_sum = 0.0f64;
+    let mut thing_peak = Vec::new();
+
+    for (idx, (pa, pb)) in a.iter().zip(&b).enumerate() {
         let dr = (pa[0] - pb[0]).abs();
         let dg = (pa[1] - pb[1]).abs();
         let db = (pa[2] - pb[2]).abs();
-        sum += (dr as f64 + dg as f64 + db as f64) / 3.0;
-        max_d = max_d.max(dr.max(dg).max(db));
+        let px_mean = (dr as f64 + dg as f64 + db as f64) / 3.0;
+        let px_peak = dr.max(dg).max(db);
+        frame_sum += px_mean;
+        frame_max = frame_max.max(px_peak);
+
+        if let Some((lo_ids, hi_ids)) = &mask_ids {
+            if target_object_ids.contains(&lo_ids[idx]) || target_object_ids.contains(&hi_ids[idx]) {
+                thing_sum += px_mean;
+                thing_peak.push(px_peak);
+            }
+        } else {
+            all_peak.push(px_peak);
+        }
     }
-    Ok((sum / a.len() as f64, max_d))
+
+    let frame_mean = frame_sum / a.len() as f64;
+    let (judge_mean, judge_p95, thing_mean, thing_p95) = if mask_ids.is_some() {
+        if thing_peak.is_empty() {
+            (0.0, 0.0, Some(0.0), Some(0.0))
+        } else {
+            let tm = thing_sum / thing_peak.len() as f64;
+            let tp = percentile_95(thing_peak);
+            (tm, tp, Some(tm), Some(tp))
+        }
+    } else {
+        let fp = percentile_95(all_peak);
+        (frame_mean, fp, None, Some(fp))
+    };
+
+    // Visible on the thing itself when at least 5% of its pixels change noticeably (p95 >= 0.045,
+    // ~11.5/255 sRGB) or the average pixel on the thing shifts clearly (mean >= 0.025 and p95 >= 0.03).
+    let visible = judge_p95 >= THING_VISIBLE_P95_DIFF
+        || (judge_mean >= NEAR_ZERO_MEAN_DIFF && judge_p95 >= THING_VISIBLE_P95_FLOOR);
+
+    Ok(DiffStats {
+        frame_mean,
+        frame_max,
+        thing_mean,
+        thing_p95,
+        barely_visible: !visible,
+    })
 }

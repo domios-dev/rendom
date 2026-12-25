@@ -958,13 +958,13 @@ fn list_all_help(json_mode: bool) -> Output {
 fn list_commands() -> (String, Value, Vec<String>) {
     let commands = table::all();
     let mut text = String::new();
-    writeln!(text, "COMMANDS ({})", commands.len()).ok();
+    writeln!(text, "COMMANDS ({}) — run `rendom <command>`", commands.len()).ok();
     writeln!(text).ok();
     for cmd in &commands {
         let gpu = if cmd.needs_gpu { " [GPU]" } else { "" };
         writeln!(
             text,
-            "  rendom {:<14} [{}] {}{}",
+            "  {:<18} [{}] {}{}",
             cmd.name(),
             cmd.topic,
             cmd.summary,

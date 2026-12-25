@@ -777,10 +777,24 @@ fn set(words: &Words) -> Answer {
         }
         ([name], ["--at"]) => {
             let name = strike(name)?;
+            let at_raw = words.get("--at").unwrap_or_default();
             change("set", words, None, &|clock| {
-                let when = moment(words.get("--at").unwrap_or_default(), Some(&clock.film_time()?))?;
+                let when = moment(at_raw, Some(&clock.film_time()?))?;
+                let from_strike = when.strike.clone();
                 let at = when.resolve(&clock.strikes_table()?)?;
-                one("strike", json!(clock.set_fixed_strike(&name, at)?))
+                let row = clock.set_fixed_strike(&name, at)?;
+                let mut more = Map::from_iter([("strike".to_owned(), json!(row))]);
+                if let Some(ref_strike) = from_strike {
+                    more.insert(
+                        "note".into(),
+                        json!(format!(
+                            "fixed at {:.3} s (frame {}): it does NOT stay tied to \"{ref_strike}\" if \"{ref_strike}\" moves later",
+                            at.seconds(),
+                            clock.fps.tick_to_frame(at)
+                        )),
+                    );
+                }
+                Ok(more)
             })
         }
         ([name], ["--on"]) => {
@@ -859,28 +873,37 @@ fn show(words: &Words) -> Answer {
         "end": {"tick": time.end, "seconds": time.end.seconds(), "frames": time.rate.tick_to_frame(time.end)},
     });
     let text: Value = serde_json::from_str(&read_text(&loaded.path, words.usage)?).unwrap_or_default();
-    if text["schema"] == CLOCK_SCHEMA {
+    let first_strike = if text["schema"] == CLOCK_SCHEMA {
         let clock = Clock::load(&loaded.path)?;
         if let Some(takes) = words.get("--takes") {
             clock.verify_takes(Path::new(takes))?;
             clock.verify_mix(loaded.path.parent().unwrap_or(Path::new(".")))?;
         }
-        data["strikes"] = json!(clock.show()?);
+        let mut rows = clock.show()?;
+        rows.sort_by(|a, b| a.tick.cmp(&b.tick).then_with(|| a.name.cmp(&b.name)));
+        let first = rows.first().map(|r| r.name.to_string());
+        data["strikes"] = json!(rows);
         data["lines"] = lines_of(&clock);
         data["mix"] = json!(clock.mix);
         let clashes = clock.clashes();
         if !clashes.is_empty() {
             data["clashes"] = json!(clashes);
         }
+        first
     } else {
+        let mut pairs: Vec<(&Name, &Tick)> = time.strikes.0.iter().collect();
+        pairs.sort_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)));
+        let first = pairs.first().map(|(n, _)| n.to_string());
         let row = |(name, tick): (&Name, &Tick)| {
             json!({"name": name, "tick": tick, "seconds": tick.seconds(), "frame": time.rate.tick_to_frame(*tick), "bound": false})
         };
-        data["strikes"] = time.strikes.0.iter().map(row).collect();
+        data["strikes"] = pairs.into_iter().map(row).collect();
         data["lines"] = json!([]);
-    }
-    let first = time.strikes.0.keys().next();
-    let next = first.map_or_else(|| "rendom scene show".to_owned(), |name| format!("rendom probe --at {name}"));
+        first
+    };
+    let next = first_strike
+        .as_deref()
+        .map_or_else(|| "rendom scene show".to_owned(), |name| format!("rendom probe --at {name}"));
     Ok((data, vec![next]))
 }
 

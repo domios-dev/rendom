@@ -548,6 +548,9 @@ fn run_knob_sheet(words: &Words) -> Answer {
             .clone();
         let value_label = format_setting(&choice.setting, &primary.knob.unit);
         let mut tile = KnobTile::new(choice.role.clone(), value_label.clone(), color);
+        if let Some(ids_layer) = frame.layers_of_kind(rendom_image::LayerKind::Ids).next() {
+            tile = tile.with_ids(ids_layer.image().clone());
+        }
         if let Some(note) = &choice.note {
             tile = tile.with_note(note.clone());
         }
@@ -602,6 +605,7 @@ fn run_knob_sheet(words: &Words) -> Answer {
         )
     };
 
+    let target_object_ids = collect_target_object_ids(&base_loaded.scene, &written, &resolved_list);
     let opts = KnobSheetOptions {
         target: target_label.clone(),
         knob: primary.knob.name.to_string(),
@@ -614,6 +618,7 @@ fn run_knob_sheet(words: &Words) -> Answer {
         range_note: chosen.range_note.clone(),
         tint_note,
         better_view: Some(better.message.clone()),
+        target_object_ids,
         ..Default::default()
     };
     let built = build_knob_sheet(&tiles, &opts)?;
@@ -655,6 +660,16 @@ fn run_knob_sheet(words: &Words) -> Answer {
         "image_size": built.data.image_size,
         "tiles": built.data.tiles,
     });
+    if let Some(tm) = built.data.thing_mean_diff
+        && let Some(obj) = data.as_object_mut()
+    {
+        obj.insert("thing_mean_diff".into(), json!(tm));
+    }
+    if let Some(tp) = built.data.thing_p95_diff
+        && let Some(obj) = data.as_object_mut()
+    {
+        obj.insert("thing_p95_diff".into(), json!(tp));
+    }
     if let Some(note) = &built.data.range_note
         && let Some(obj) = data.as_object_mut()
     {
@@ -692,6 +707,59 @@ fn run_knob_sheet(words: &Words) -> Answer {
         next_set_target, high_val
     ));
     Ok((tidy(data), next))
+}
+
+/// Collects the `ObjectId`s of the specific objects affected by `resolved_list` so `barely_visible`
+/// can judge perceptual change on the thing itself. Returns empty for global looks (lights, sky,
+/// moon, fog, finish, picture style, or `material.pane`'s `cast` which lights nearby surfaces).
+fn collect_target_object_ids(
+    scene: &rendom_scene::Scene,
+    written: &Value,
+    resolved_list: &[ResolvedKnob],
+) -> Vec<u32> {
+    let mut ids = Vec::new();
+    for r in resolved_list {
+        match &r.target {
+            KnobTarget::Look { look_name } => {
+                let Some((_, look)) = scene
+                    .looks
+                    .iter()
+                    .find(|(k, _)| k.as_str() == look_name.as_str())
+                else {
+                    return Vec::new();
+                };
+                let kind = look.kind.as_str();
+                if !kind.starts_with("material.") || (kind == "material.pane" && r.knob.name == "cast") {
+                    return Vec::new();
+                }
+                for obj in &scene.objects {
+                    if obj.look.as_str() == look_name.as_str() && !ids.contains(&obj.id().0) {
+                        ids.push(obj.id().0);
+                    }
+                }
+            }
+            KnobTarget::PictureStyle => return Vec::new(),
+            KnobTarget::OperatorNode { object_name, .. } | KnobTarget::PartObject { object_name } => {
+                let slash_prefix = format!("{object_name}/");
+                for obj in &scene.objects {
+                    let n = obj.name.as_str();
+                    if (n == object_name || n.starts_with(&slash_prefix)) && !ids.contains(&obj.id().0) {
+                        ids.push(obj.id().0);
+                    }
+                }
+            }
+            KnobTarget::PartDef { .. } => {
+                for name in target_object_names(scene, written, r) {
+                    if let Some(obj) = scene.object(&name)
+                        && !ids.contains(&obj.id().0)
+                    {
+                        ids.push(obj.id().0);
+                    }
+                }
+            }
+        }
+    }
+    ids
 }
 
 fn collect_knob_table_tints(

@@ -580,6 +580,7 @@ fn knob_sheet_renders_low_default_high_and_reports_difference() {
         better_view: None,
         tile_width: 240,
         padding: 12,
+        ..Default::default()
     };
 
     let res = build_knob_sheet(&tiles, &opts).expect("knob sheet builds");
@@ -637,4 +638,72 @@ fn knob_sheet_renders_low_default_high_and_reports_difference() {
     // Refuses fewer than 2 tiles
     let err = build_knob_sheet(&tiles[..1], &opts).unwrap_err();
     assert_eq!(err.code, "sheet.empty");
+
+    // Nearly equal pictures across the whole frame (mean ~0.008, ~2/255) MUST be called barely_visible.
+    let low_008 = make_solid_rgb8(160, 120, [60, 68, 82]);
+    let high_008 = make_solid_rgb8(160, 120, [62, 70, 84]);
+    let eq_tiles = vec![
+        KnobTile::new("LOW", "0", low_008.clone()),
+        KnobTile::new("MID", "0.5", low_008),
+        KnobTile::new("HIGH", "1", high_008),
+    ];
+    let eq_res = build_knob_sheet(&eq_tiles, &opts).expect("0.008 sheet builds");
+    assert!(
+        (eq_res.data.mean_low_high_diff - 0.0078).abs() < 0.002,
+        "mean diff was {}",
+        eq_res.data.mean_low_high_diff
+    );
+    assert!(
+        eq_res.data.barely_visible,
+        "mean ~0.008 across nearly identical tiles must be barely_visible"
+    );
+
+    // Small target object (2% of frame) with strong change (+100/255) judged via IDs layer:
+    // whole-frame mean is tiny (~0.008), yet on the thing itself the eye clearly sees the change!
+    let w = 100u32;
+    let h = 100u32;
+    let mut lo_rgb = vec![30u8; (w * h * 3) as usize];
+    let mut hi_rgb = vec![30u8; (w * h * 3) as usize];
+    let mut ids_u32 = vec![0u32; (w * h * 2) as usize];
+    let target_id = 42u32;
+    for y in 40..50 {
+        for x in 40..60 {
+            let idx = (y * w + x) as usize;
+            lo_rgb[idx * 3] = 50;
+            lo_rgb[idx * 3 + 1] = 60;
+            lo_rgb[idx * 3 + 2] = 80;
+            hi_rgb[idx * 3] = 160;
+            hi_rgb[idx * 3 + 1] = 170;
+            hi_rgb[idx * 3 + 2] = 190;
+            ids_u32[idx * 2] = target_id;
+            ids_u32[idx * 2 + 1] = 1;
+        }
+    }
+    let ext = Extent2D::new(w, h).unwrap();
+    let lo_img = Image::from_u8(ext, PixelFormat::Rgb8, ColorSpace::Srgb, lo_rgb).unwrap();
+    let hi_img = Image::from_u8(ext, PixelFormat::Rgb8, ColorSpace::Srgb, hi_rgb).unwrap();
+    let id_img = Image::from_u32(ext, PixelFormat::Rg32U, ColorSpace::Data, ids_u32).unwrap();
+    let small_tiles = vec![
+        KnobTile::new("LOW", "0", lo_img.clone()).with_ids(id_img.clone()),
+        KnobTile::new("HIGH", "1", hi_img).with_ids(id_img),
+    ];
+    let small_opts = KnobSheetOptions {
+        target_object_ids: vec![target_id],
+        ..opts.clone()
+    };
+    let small_res = build_knob_sheet(&small_tiles, &small_opts).expect("masked sheet builds");
+    assert!(
+        small_res.data.mean_low_high_diff < 0.01,
+        "whole-frame mean should stay tiny: {}",
+        small_res.data.mean_low_high_diff
+    );
+    assert!(
+        small_res.data.thing_mean_diff.unwrap() > 0.3,
+        "thing mean should be large: {:?}",
+        small_res.data.thing_mean_diff
+    );
+    assert!(
+        !small_res.data.barely_visible,
+        "clear change on the thing itself must NOT be barely_visible"
+    );
 }
