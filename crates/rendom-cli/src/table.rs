@@ -170,7 +170,7 @@ const FRAME_ARGS: &[Arg] = &[
     },
 ];
 
-const FRAME_ERRORS: &[ErrorDoc] = &[
+pub(crate) const FRAME_ERRORS: &[ErrorDoc] = &[
     ErrorDoc {
         code: "table.stale",
         failure: Failure::Refused,
@@ -415,7 +415,7 @@ const CORE_COMMANDS: &[Command] = &[
     Command {
         path: &["frame"],
         topic: "looking",
-        summary: "Render checked PNG frames, several from one start.",
+        summary: "Render checked PNGs, one or several.",
         usage: "rendom frame [--scene FILE]... --at 20f|1.5|box.hit+0.2[,...] [--time FILE] [--quality NAME] [--samples N] [--out FILE] [--linear FILE]",
         args: FRAME_ARGS,
         example: Example {
@@ -431,7 +431,7 @@ const CORE_COMMANDS: &[Command] = &[
     Command {
         path: &["guide"],
         topic: "start",
-        summary: "Show the one-screen overview, read a manual topic, or write its example picture.",
+        summary: "Show the overview, read a topic, or write its picture.",
         usage: "rendom guide [topic] [--picture [FILE]] [--json]",
         args: GUIDE_ARGS,
         example: Example {
@@ -447,7 +447,7 @@ const CORE_COMMANDS: &[Command] = &[
     Command {
         path: &["guide", "list"],
         topic: "start",
-        summary: "List live engine choices (one line each; pass a name for details).",
+        summary: "List live engine choices; a name gives its details.",
         usage: "rendom guide list [kind] [name] [--json]",
         args: GUIDE_LIST_ARGS,
         example: Example {

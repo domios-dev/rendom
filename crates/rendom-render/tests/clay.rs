@@ -208,3 +208,25 @@ fn a_distance_function_throws_a_shadow_in_raw() {
     let free = light(&film);
     assert!(under < 0.7 * free, "{under} under the roof, {free} without it");
 }
+
+/// The shader of a look reads the same bands, by the light it wants.
+#[test]
+fn a_surface_of_the_film_reads_its_bands() {
+    let mut film = bare();
+    film.scene["looks"]["checks"]["values"]["bands"] = serde_json::json!([[0.0, 0.0, 9.0], [0.0, 9.0, 0.0, 0.5]]);
+    let blue_and_green = |light: f32| {
+        let mut film = film.clone();
+        let surface = format!(
+            "import film;\nimport hit;\nimport names;\nSurface film_surface(Hit hit, float pixel, FilmMoment moment)\n{{\n    \
+             Surface s = plainSurface(float3(0.0), 1.0, hit.normal);\n    s.glow = filmBand({light:.1});\n    return s;\n}}\n"
+        );
+        film.files.insert("checks.slang".into(), surface);
+        let (drawn, ..) = draw(&film, film.folder().path(), &quality("draft"), 1);
+        let all = colours(&drawn, number(&film, "box"));
+        [2, 1].map(|i| all.iter().map(|colour| colour[i]).sum::<f32>())
+    };
+    let [blue, green] = blue_and_green(0.4);
+    assert!(blue > 10.0 * green, "{blue} {green}");
+    let [blue, green] = blue_and_green(0.6);
+    assert!(green > 10.0 * blue, "{blue} {green}");
+}

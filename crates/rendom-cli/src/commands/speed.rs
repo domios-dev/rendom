@@ -45,7 +45,7 @@ const FINER: u32 = 4;
 pub const COMMANDS: &[Command] = &[Command {
     path: &["speed"],
     topic: "speed",
-    summary: "Say where the time of a film goes and which one change gains most, by trying it.",
+    summary: "Where the time of a film goes and what gains most, by trying it.",
     usage: "rendom speed [--dry-run] [--quality draft|look|final] [--scene FILE] [--time FILE]",
     args: &[
         Arg {

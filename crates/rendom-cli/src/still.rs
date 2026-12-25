@@ -49,11 +49,11 @@ pub fn run(words: &[String]) -> crate::Answer {
     })
 }
 
-/// The words of the command.
-struct Asked {
+/// The words of the command, and of `rendom watch`.
+pub(crate) struct Asked {
     /// At least one, each drawn at every moment.
-    scenes: Vec<PathBuf>,
-    time: Option<PathBuf>,
+    pub scenes: Vec<PathBuf>,
+    pub time: Option<PathBuf>,
     /// At least one, as written.
     at: Vec<String>,
     quality: String,
@@ -62,12 +62,15 @@ struct Asked {
     linear: Option<PathBuf>,
 }
 
+/// The card is opened on the first call, when nothing else can be wrong with the words any more.
+pub(crate) type Open<'g> = &'g mut dyn FnMut() -> Result<Device, Error>;
+
 fn usage(message: String) -> Error {
     Error::new(Failure::Usage, "cli.usage", message, USAGE)
 }
 
 impl Asked {
-    fn read(words: &[String]) -> Result<Self, Error> {
+    pub fn read(words: &[String]) -> Result<Self, Error> {
         let (mut scenes, mut at) = (Vec::new(), Vec::new());
         let (mut time, mut quality, mut samples, mut out, mut linear) =
             (None, None, None, None, None);
@@ -165,6 +168,20 @@ struct Shot {
 }
 
 fn draw(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
+    let data = draw_on(asked, &mut open_card, &mut Vec::new())?;
+    Ok((data, Vec::new()))
+}
+
+/// Opens the card and tells its name.
+pub(crate) fn open_card() -> Result<Device, Error> {
+    let gpu = Device::new(DeviceOptions::default()).map_err(rendom_render::error::of_card)?;
+    let info = gpu.info();
+    log("gpu", format!("{}, driver {}", info.name, info.driver));
+    Ok(gpu)
+}
+
+/// Draws all that is asked and gives the answer. `shaders` gets the files of the film's own shaders.
+pub(crate) fn draw_on(asked: &Asked, open: Open, shaders: &mut Vec<PathBuf>) -> Result<Value, Error> {
     let start = Instant::now();
     let scenes = asked.scenes.iter();
     let mut reads = scenes
@@ -180,12 +197,11 @@ fn draw(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
     each_has_its_own_file(&reads)?;
     let many = reads.len() > 1 || reads[0].shots.len() > 1;
 
-    let gpu = Device::new(DeviceOptions::default()).map_err(rendom_render::error::of_card)?;
-    let info = gpu.info();
-    log("gpu", format!("{}, driver {}", info.name, info.driver));
+    let gpu = open()?;
     let mut frames = Vec::new();
     for read in &reads {
-        draw_scene(&gpu, read, asked, &quality, start, many, &mut frames)?;
+        let own = draw_scene(&gpu, read, asked, &quality, start, many, &mut frames)?;
+        shaders.extend(own);
     }
     let wall_ms = start.elapsed().as_secs_f64() * 1e3;
     log("cli", format!("{wall_ms:.0} ms in all"));
@@ -193,7 +209,7 @@ fn draw(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
         false => frames.remove(0),
         true => json!({"frames": frames, "wall_ms": wall_ms}),
     };
-    Ok((data, Vec::new()))
+    Ok(data)
 }
 
 /// Reads a scene and its times and finds the frames, all without the card.
@@ -294,7 +310,7 @@ fn each_has_its_own_file(reads: &[Read]) -> Result<(), Error> {
 }
 
 /// Draws what is asked of one scene. `start` is the start of the program, `many` says that this picture is not
-/// the only one.
+/// the only one. Gives the files of the film's own shaders.
 fn draw_scene(
     gpu: &Device,
     read: &Read,
@@ -303,7 +319,7 @@ fn draw_scene(
     start: Instant,
     many: bool,
     done: &mut Vec<Value>,
-) -> Result<(), Error> {
+) -> Result<Vec<PathBuf>, Error> {
     let film = Film {
         scene: &read.loaded.scene,
         time: &read.time.time,
@@ -327,6 +343,8 @@ fn draw_scene(
         "motion",
         format!("operators in use: {}", of_motion.join(", ")),
     );
+    let own = shaders.iter().filter_map(|(path, _)| path.strip_prefix("film/"));
+    let own: Vec<PathBuf> = own.map(|path| film.folder.join(path)).collect();
     for shot in &read.shots {
         // of several, each tells its own time, and the answer the whole
         let start = if many { Instant::now() } else { start };
@@ -343,7 +361,7 @@ fn draw_scene(
         })?;
         done.push(data);
     }
-    Ok(())
+    Ok(own)
 }
 
 /// Draws, checks and writes one picture and tells about it.

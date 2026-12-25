@@ -41,7 +41,7 @@ pub use kinds::{DUST, Dust, KINDS, LookKind, SCREEN, check, dust_of, flat_colour
 pub use screen::{PictureAt, Pictures};
 pub use look::{
     BAKE_SAMPLES, Baked, BakedCells, Between, Compile, DETAIL_ROWS, Film, Finished, Lights, Look,
-    LookFrame, MEMORY_BYTES, Memory, Moment, Names, Rays, Seen, Sums, Values, bake_size,
+    LookFrame, MEMORY_BYTES, Memory, Module, Moment, Names, Numbers, Rays, Seen, Sums, bake_size,
     dawn_track, wants_bake, with_library,
 };
 
