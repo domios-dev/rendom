@@ -749,7 +749,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["scene", "swap"],
         topic: "changing",
-        summary: "Two objects exchange their places, also in the relations of all others.",
+        summary: "Two objects exchange their places, also in all relations.",
         usage: "rendom scene swap A B [--again] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
         args: &[
             Arg {
