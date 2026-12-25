@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// A change in one of these may change a pixel, so every frame drawn before counts as out of date.
-pub const DRAWING: [&str; 17] = [
+pub const DRAWING: [&str; 18] = [
     "rendom-cache",
     "rendom-core",
     "rendom-dust",
@@ -15,6 +15,7 @@ pub const DRAWING: [&str; 17] = [
     "rendom-graph",
     "rendom-image",
     "rendom-layout",
+    "rendom-letters",
     "rendom-look",
     "rendom-motion",
     "rendom-output",
@@ -28,13 +29,12 @@ pub const DRAWING: [&str; 17] = [
 
 /// A change in one of these costs nobody a film; with the reason.
 #[allow(dead_code)] // for the test
-pub const NOT_DRAWING: [(&str, &str); 8] = [
+pub const NOT_DRAWING: [(&str, &str); 7] = [
     ("rendom-check", "looks at finished frames"),
     ("rendom-cli", "commands and guide; a frame is drawn by rendom-render"),
     ("rendom-clock", "makes the times, and these are in the identity themselves"),
     ("rendom-files", "locks and names of files"),
     ("rendom-jobs", "who draws which frame, not how"),
-    ("rendom-letters", "makes files of a film, which are read like all others"),
     ("rendom-sheet", "puts finished frames side by side"),
     ("rendom-store", "keeps the scene file, whose content is in the identity itself"),
 ];

@@ -145,6 +145,7 @@ pub fn summarize(
 fn describe_moves(o: &Object) -> Vec<String> {
     let graph = match &o.build {
         Build::Solid { operators, .. }
+        | Build::Letters { operators, .. }
         | Build::Pieces { operators, .. }
         | Build::Points { operators, .. } => operators,
         Build::Plane | Build::Field => return Vec::new(),

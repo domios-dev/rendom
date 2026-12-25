@@ -229,10 +229,46 @@ pub enum Build {
         #[serde(default)]
         operators: Graph,
     },
+    /// Words, as solid as the object is deep. Its `size` is the box of their ink: width, depth, height. A depth of 0 is
+    /// a flat sign. They are read along x by whoever looks along +y; `yaw` turns them. They move as a solid does.
+    Letters {
+        /// What cuts them out, written by `rendom scene letters add`.
+        layer: LayerFile,
+        /// How far their edges are rounded, in metres.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        bevel: f32,
+        /// As for [`Build::Solid`].
+        #[serde(default, skip_serializing_if = "no_columns")]
+        extra: Table,
+        /// How they move.
+        #[serde(default)]
+        operators: Graph,
+    },
     /// The flat top of the object's box, such as water or a table.
     Plane,
     /// A part of the film's distance field; its box says where it is.
     Field,
+}
+
+/// A layer of distances in a file of the film (`.rdl`, from `rendom-letters`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayerFile {
+    /// Its place, relative to the scene file.
+    pub file: String,
+    /// SHA-256 of its bytes. Whoever reads another file under this name refuses it.
+    pub digest: Digest,
+}
+
+/// How deep a flat sign is, in metres: it is seen from both sides and casts a shadow.
+pub const FLAT: f32 = 0.001;
+
+fn no_columns(table: &Table) -> bool {
+    table.columns.is_empty()
+}
+
+fn is_zero(value: &f32) -> bool {
+    *value == 0.0
 }
 
 impl Default for Build {
@@ -443,18 +479,30 @@ impl Object {
     /// of one row, whose id is 1. `None` for planes, fields and points.
     pub fn pieces(&self) -> Option<(Table, &Graph)> {
         match &self.build {
-            Build::Solid { extra, operators } => {
+            Build::Solid { extra, operators }
+            | Build::Letters {
+                extra, operators, ..
+            } => {
                 let table = place_table_in_world(self, extra, true)
                     .with("id", Column::U32(vec![1]))
                     .with("rest_place", Column::Vec3(vec![self.at]))
                     .with("rest_turn", Column::Turn(vec![self.turn()]))
-                    .with("full_size", Column::Vec3(vec![self.size]));
+                    .with("full_size", Column::Vec3(vec![self.body()]));
                 Some((table, operators))
             }
             Build::Pieces { table, operators, .. } => {
                 Some((place_table_in_world(self, table, true), operators))
             }
             _ => None,
+        }
+    }
+
+    /// Its full size as a body: that of the scene, but a flat sign has two sides.
+    pub fn body(&self) -> Vec3 {
+        let [width, depth, height] = self.size;
+        match self.build {
+            Build::Letters { .. } => [width, depth.max(FLAT), height],
+            _ => self.size,
         }
     }
 

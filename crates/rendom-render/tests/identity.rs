@@ -642,3 +642,26 @@ mod identity {
         }
     }
 }
+
+/// Words count by what the file of their layer holds, by their edges and their depth, and not by the name of the file.
+#[test]
+fn words_count_by_what_their_layer_holds() {
+    let mut own = film();
+    let with = with_shaders();
+    let objects = with.scene["objects"].as_array().unwrap();
+    let title = objects.iter().find(|o| o["name"] == "title").unwrap();
+    own.scene["objects"].as_array_mut().unwrap().push(title.clone());
+    let at = own.scene["objects"].as_array().unwrap().len() - 1;
+    let before = plain(&own.scene, &own.time);
+    let after = |path: &str, value: Value| {
+        let mut scene = own.scene.clone();
+        *scene["objects"][at].pointer_mut(path).unwrap() = value;
+        outdated(&before, &plain(&scene, &own.time)).len()
+    };
+    assert_eq!(after("/build/layer/file", json!("words/other.rdl")), 0);
+    let all = before.len();
+    let other = json!(Digest::of(b"other words"));
+    assert_eq!(after("/build/layer/digest", other), all);
+    assert_eq!(after("/build/bevel", json!(0.011)), all);
+    assert_eq!(after("/size/1", json!(0.0)), all);
+}

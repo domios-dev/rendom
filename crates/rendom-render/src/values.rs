@@ -51,7 +51,10 @@ pub fn written(graph: &Graph, operators: &[Operator]) -> BTreeMap<Name, Kind> {
 /// A column such as `spin`, which only tells an operator of the engine how to move, is none.
 pub fn of_object(scene: &Scene, object: &Object) -> Vec<(Name, Kind)> {
     let (table, graph) = match &object.build {
-        Build::Solid { extra, operators } => (extra, operators),
+        Build::Solid { extra, operators }
+        | Build::Letters {
+            extra, operators, ..
+        } => (extra, operators),
         Build::Pieces {
             table, operators, ..
         } => (table, operators),

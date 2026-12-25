@@ -28,7 +28,7 @@ use rendom_core::{Digest, Error, Strikes, Tick};
 use rendom_look::styles::TRACK;
 use rendom_look::{aimed, dawn_track, wants_bake};
 use rendom_motion::uses::Uses;
-use rendom_scene::{Build, Film, FrameState, Look, Object, Scene, camera_rests, state_at};
+use rendom_scene::{Build, Film, FrameState, LayerFile, Look, Object, Scene, camera_rests, state_at};
 use rendom_sim::Bake;
 use std::ops::Range;
 
@@ -370,6 +370,18 @@ fn thing<'a>(
             let rest = table.pieces(object.id())?;
             let rest = Digest::of(bytemuck::cast_slice(&rest));
             ("pieces", json(&rest), json(&object.shapes()))
+        }
+        Build::Letters {
+            // what the file holds counts, not its name
+            layer: LayerFile { file: _, digest },
+            bevel,
+            extra: _,
+            operators: _,
+        } => {
+            let (table, _) = table.expect("words are one piece");
+            let rest = table.pieces(object.id())?;
+            let rest = Digest::of(bytemuck::cast_slice(&rest));
+            ("pieces", json(&rest), json(&("letters", digest, bevel)))
         }
         Build::Points {
             table: _,

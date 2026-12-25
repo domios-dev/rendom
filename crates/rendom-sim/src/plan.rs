@@ -114,7 +114,9 @@ pub fn simulations<'a>(scene: &'a Scene, strikes: &Strikes) -> Result<Vec<Simula
     let mut all: Vec<Simulation> = Vec::new();
     for object in scene.by_name() {
         let graph = match &object.build {
-            Build::Solid { operators, .. } | Build::Pieces { operators, .. } => operators,
+            Build::Solid { operators, .. }
+            | Build::Letters { operators, .. }
+            | Build::Pieces { operators, .. } => operators,
             _ => continue,
         };
         let (Some(node), Some(fall)) = (simulate::node(graph), simulate::fall(graph, strikes)?) else {
@@ -492,6 +494,10 @@ pub fn words(scene: &Scene, strikes: &Strikes, simulation: &Simulation) -> Diges
         parts.push(("object", json(&place)));
         let (kind, table, graph): (_, Option<&Table>, Option<&Graph>) = match &object.build {
             Build::Solid { extra, operators } => ("solid", Some(extra), Some(operators)),
+            // they fall as their box, whatever they say
+            Build::Letters {
+                extra, operators, ..
+            } => ("letters", Some(extra), Some(operators)),
             Build::Pieces { table, operators, .. } => ("pieces", Some(table), Some(operators)),
             Build::Points { .. } => ("points", None, None),
             Build::Plane => ("plane", None, None),
