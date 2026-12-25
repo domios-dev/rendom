@@ -201,7 +201,7 @@ pub const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "speed",
-        summary: "One word for how light is calculated: auto or exact",
+        summary: "One word, auto or exact, and what gains most (rendom speed)",
         markdown: include_str!("../../../docs/guide/speed.md"),
         picture: include_bytes!("../../../docs/guide/pictures/speed.png"),
     },
