@@ -1,6 +1,73 @@
 use crate::{FIXTURE, run_rendom};
+use rendom_image::{ColorSpace, Extent2D, Image, PixelFormat};
+use rendom_output::{PngWriteOptions, probe_video, write_png};
 use rendom_sheet::ClipMetadata;
 use std::path::Path;
+
+/// Grey frames `f_00000.png`, ..., so that an export needs no card.
+fn grey_frames(dir: &Path, count: u32, width: u32, height: u32) {
+    let size = Extent2D::new(width, height).unwrap();
+    let grey = vec![90; (width * height * 3) as usize];
+    let image = Image::from_u8(size, PixelFormat::Rgb8, ColorSpace::Srgb, grey).unwrap();
+    for frame in 0..count {
+        let path = dir.join(format!("f_{frame:05}.png"));
+        write_png(&path, &image, PngWriteOptions::default()).unwrap();
+    }
+}
+
+/// `render` cleans the folder before it opens the card, so this test hides the card from it.
+#[cfg(windows)]
+#[test]
+fn a_film_exported_beside_an_open_player_outlives_the_next_render() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path();
+    grey_frames(out, 6, 64, 64);
+    let clip = out.join("clip.mp4");
+    std::fs::write(&clip, b"old film").unwrap();
+    let player = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1 | 2) // others may read and write, not delete or replace
+        .open(&clip)
+        .unwrap();
+
+    let scene = Path::new(FIXTURE).join("scene.json").to_string_lossy().into_owned();
+    let folder = out.to_string_lossy().into_owned();
+    let export = run_rendom(&["export", "clip", "--scene", &scene, "--dir", &folder]);
+    assert_eq!(export.code, 5, "{}", export.envelope);
+    assert_eq!(export.envelope["error"]["code"], "output.permission_denied");
+    let message = export.envelope["error"]["message"].as_str().unwrap();
+    let named = message.split('\'').rev().nth(1).expect("a name in quotes");
+    let film = Path::new(named).to_path_buf();
+    assert!(film.is_file(), "the answer names no file: {message}");
+
+    // What a killed render leaves shows that the cleaning has run.
+    let dead = {
+        let mut child = std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        child.wait().unwrap();
+        child.id()
+    };
+    let half = out.join(format!("._tmp_rendom_{dead}_0_f_00003.png"));
+    std::fs::write(&half, b"half").unwrap();
+    let render = std::process::Command::new(env!("CARGO_BIN_EXE_rendom"))
+        .args(["render", "draft", "--scene", &scene, "--range", "0f..6f", "--out", &folder])
+        .env("VK_DRIVER_FILES", out.join("no_card.json"))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&render.stderr);
+    assert_eq!(render.status.code(), Some(5), "no card, no picture: {said}");
+    assert!(!half.exists(), "the cleaning did not run: {said}");
+
+    assert_eq!(probe_video(&film, None).expect("the film is gone").frame_count, 6);
+    assert_eq!(film, out.join("clip.new.mp4"));
+    assert_eq!(std::fs::read(&clip).unwrap(), b"old film");
+    drop(player);
+}
 
 #[test]
 fn export_clip_dry_run_and_verified_mp4_with_sidecar() {

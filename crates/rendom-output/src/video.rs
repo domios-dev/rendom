@@ -1,3 +1,4 @@
+use crate::atomic::move_to_new_name;
 use crate::{OutputError, OutputErrorCode, temp_path_for};
 use rendom_image::{ColorSpace, Image, PixelBuffer, PixelFormat};
 use serde::{Deserialize, Serialize};
@@ -439,7 +440,7 @@ impl Drop for VideoEncoder {
 ///
 /// Verifies there are no missing frames (gaps) in the sequence, matches [`VideoConfig::expected_frames`]
 /// when set, probes the newly encoded temporary video BEFORE replacing `output_path`, and keeps the
-/// newly encoded file on disk if another program holds `output_path`.
+/// newly encoded film as `<name>.new.<ext>` if another program holds `output_path`.
 pub fn encode_png_sequence_to_video(
     input_pattern: &Path,
     start_number: u32,
@@ -505,10 +506,18 @@ pub fn encode_png_sequence_to_video(
     // Probe the newly encoded temp file BEFORE touching any existing output_path.
     let probed = match probe_video(&tmp_path, None) {
         Ok(p) => p,
-        Err(err) => {
+        // The probe has read the film and found it bad.
+        Err(err)
+            if matches!(
+                err.code,
+                OutputErrorCode::OutputFfmpegFailed | OutputErrorCode::OutputDecodeFailed
+            ) =>
+        {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
         }
+        // The probe did not run, which says nothing against the film.
+        Err(err) => return Err(keep_finished_video(&tmp_path, output_path, err)),
     };
 
     if let Some(expected) = expected_count
@@ -543,26 +552,37 @@ pub fn encode_png_sequence_to_video(
 }
 
 /// Moves a finished temporary video into `final_path` using [`rendom_files::replace`].
-/// If another program holds `final_path`, keeps `tmp_path` on disk and names it in the error.
+/// If another program holds `final_path`, keeps the film under a normal name of its own.
 fn replace_finished_video(tmp_path: &Path, final_path: &Path) -> Result<(), OutputError> {
     if let Err(err) = rendom_files::replace(tmp_path, final_path) {
         let mapped = OutputError::from_io(err, final_path, "atomic rename of encoded video");
-        return Err(OutputError::new(
-            mapped.code,
-            format!(
-                "{}; newly encoded video was kept at '{}'",
-                mapped.message,
-                tmp_path.display()
-            ),
-            format!(
-                "Close any program holding '{}' and move '{}' into place, or retry.",
-                final_path.display(),
-                tmp_path.display()
-            ),
-            Some(tmp_path.to_path_buf()),
-        ));
+        return Err(keep_finished_video(tmp_path, final_path, mapped));
     }
     Ok(())
+}
+
+/// Gives a finished film that could not get `final_path` a name that no cleaning touches, such as
+/// `clip.new.mp4`, and adds that name to the error.
+fn keep_finished_video(tmp_path: &Path, final_path: &Path, why: OutputError) -> OutputError {
+    let kept = move_to_new_name(tmp_path, final_path).unwrap_or_else(|_| tmp_path.to_path_buf());
+    OutputError::new(
+        why.code,
+        format!(
+            "{}; the new film is finished and was kept at '{}'",
+            why.message,
+            kept.display()
+        ),
+        if why.code == OutputErrorCode::OutputFfmpegNotFound {
+            format!("{} The film at '{}' is not checked.", why.next_step, kept.display())
+        } else {
+            format!(
+                "Use '{}', or close the program that holds '{}' and repeat the same command.",
+                kept.display(),
+                final_path.display()
+            )
+        },
+        Some(kept),
+    )
 }
 
 struct SequencePattern {
