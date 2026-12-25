@@ -26,7 +26,7 @@ const WAY: u32 = 1;
 pub const COMMANDS: &[Command] = &[Command {
     path: &["bake", "form"],
     topic: "shapes",
-    summary: "Turn a distance form into triangles once: a named shape, a thing of film.distance, or a function.",
+    summary: "Turn a distance form into triangles, once.",
     usage: "rendom bake form NAME [--cell M] [--keep M] [--at T | --frames A..B] [--function FILE] [--box X,Y,Z,X,Y,Z] [--out FILE] [--again] [--scene FILE] [--time FILE]",
     args: &[
         Arg {
@@ -105,8 +105,8 @@ pub const COMMANDS: &[Command] = &[Command {
         TIME,
     ],
     example: Example {
-        command: "rendom bake form crag --cell 0.02",
-        needs_gpu: false,
+        command: "rendom bake form ball --cell 0.05",
+        needs_gpu: true,
         expect: "data.file and digest, triangles, size and at for the scene, and error in mm: largest, mean, missed (function to triangles), lost (share of the surface).",
     },
     errors: &[
@@ -129,16 +129,6 @@ pub const COMMANDS: &[Command] = &[Command {
             code: "form.nothing",
             failure: Failure::Refused,
             when: "The function has no surface in the box at this moment, or none that a cell can see.",
-        },
-        ErrorDoc {
-            code: "form.too_fine",
-            failure: Failure::Refused,
-            when: "The box holds more cells than a bake can take.",
-        },
-        ErrorDoc {
-            code: "form.space",
-            failure: Failure::Refused,
-            when: "The box has no room, or the cell is no length.",
         },
     ],
     next: "Put it into the scene in place of the function: data.build, data.size and data.at.",
