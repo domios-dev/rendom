@@ -5,13 +5,13 @@
 
 mod bake;
 pub mod error;
+pub mod field;
 pub mod frame;
 pub mod identity;
 pub mod memory;
 pub mod parts;
 pub mod picture;
 pub mod points;
-pub mod probe;
 pub mod quality;
 pub mod shaders;
 pub mod simple;

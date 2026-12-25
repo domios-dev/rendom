@@ -47,10 +47,10 @@ fn spread_evenly(what: &str, table: &Table, area: f32) {
 fn points_lie_on_the_surface_and_evenly() {
     let how = Scatter { amount: Amount::Count(3_000), ..Scatter::default() };
     let pi = std::f32::consts::PI;
-    let fields: [(&str, &dyn Distance, Vec3, Vec3, f32); 3] = [
-        ("ball", &Field::Ball([10.0, 0.0, 0.0], 2.0), [7.0, -3.0, -3.0], [13.0, 3.0, 3.0], 16.0 * pi),
-        ("box", &Field::Box([0.0; 3], [4.0, 3.0, 2.0]), [-3.0; 3], [3.0; 3], 52.0),
-        ("ring and ball", &Plain(ring), [-1.5, -1.5, -1.0], [3.0, 1.5, 1.0], 4.0 * pi * pi * 0.3 + pi),
+    let fields: [(&str, &mut dyn Distance, Vec3, Vec3, f32); 3] = [
+        ("ball", &mut Field::Ball([10.0, 0.0, 0.0], 2.0), [7.0, -3.0, -3.0], [13.0, 3.0, 3.0], 16.0 * pi),
+        ("box", &mut Field::Box([0.0; 3], [4.0, 3.0, 2.0]), [-3.0; 3], [3.0; 3], 52.0),
+        ("ring and ball", &mut Plain(ring), [-1.5, -1.5, -1.0], [3.0, 1.5, 1.0], 4.0 * pi * pi * 0.3 + pi),
     ];
     for (what, field, low, high, area) in fields {
         let table = on_field(field, low, high, &how).unwrap();
@@ -75,7 +75,7 @@ fn points_lie_on_the_surface_and_evenly() {
 fn the_same_seed_gives_the_same_points_and_another_seed_others() {
     let field = Field::Ball([0.0; 3], 1.0);
     let how = Scatter { amount: Amount::Dense(40.0), uneven: 0.5, ..Scatter::default() };
-    let make = |how: &Scatter| on_field(&field, [-2.0; 3], [2.0; 3], how).unwrap();
+    let make = |how: &Scatter| on_field(&mut field.clone(), [-2.0; 3], [2.0; 3], how).unwrap();
     let once = make(&how);
     // 40 for each of 12.57 square metres
     assert!((480..525).contains(&once.rows()), "{}", once.rows());
@@ -164,11 +164,11 @@ fn nothing_lies_in_another_thing_or_under_a_roof() {
 fn what_cannot_be_is_refused() {
     let ball = Field::Ball([0.0; 3], 1.0);
     let how = Scatter::default();
-    let code = |low, high, how: &Scatter| on_field(&ball, low, high, how).unwrap_err().code;
+    let code = |low, high, how: &Scatter| on_field(&mut ball.clone(), low, high, how).unwrap_err().code;
     assert_eq!(code([5.0; 3], [6.0; 3], &how), "scatter.no_surface");
     assert_eq!(code([1.0; 3], [0.0; 3], &how), "scatter.no_space");
     assert_eq!(code([-2.0; 3], [2.0; 3], &Scatter { amount: Amount::Count(0), ..how }), "scatter.count");
     assert_eq!(code([-2.0; 3], [2.0; 3], &Scatter { radius: 0.0, ..how }), "scatter.value");
-    let nothing = on_field(&Plain(|_| f32::NAN), [-2.0; 3], [2.0; 3], &how).unwrap_err();
+    let nothing = on_field(&mut Plain(|_| f32::NAN), [-2.0; 3], [2.0; 3], &how).unwrap_err();
     assert_eq!(nothing.code, "scatter.no_distance");
 }

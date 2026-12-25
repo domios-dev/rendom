@@ -1,6 +1,7 @@
 //! The plain, slow way through a graph, on the processor, and the rows that have landed.
 
 use crate::operator::{Finished, Graph, Node, Operator};
+use crate::simulate::{self, Places, Stored, not_baked};
 use crate::{arrival, attract, follow, motions, noise, shatter};
 use rendom_core::attribute::{Kind, Table};
 use rendom_core::math::{Turn, UPRIGHT, Vec3};
@@ -8,6 +9,7 @@ use rendom_core::{
     Error, Failure, Name, ObjectId, PieceNow, PieceRest, PointNow, PointRest, Strikes, Tick,
 };
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// The operators of the engine. A film adds its own to this list.
 pub fn engine_operators() -> Vec<Operator> {
@@ -23,6 +25,7 @@ pub fn engine_operators() -> Vec<Operator> {
         follow::operator(),
         attract::operator(),
         shatter::operator(),
+        simulate::operator(),
     ]
 }
 
@@ -54,6 +57,7 @@ fn step<'a>(node: &Node, table: &'a Table, strikes: &Strikes) -> Result<Option<S
         // `None`: they ask the film's own field, which only the card knows
         "follow" => return Ok(follow::step(&needs)),
         "attract" => return attract::step(&needs),
+        simulate::SIMULATE => simulate::step(&needs),
         other => unreachable!("{other} has no plain version"),
     }
     .map(Some)
@@ -248,6 +252,9 @@ pub struct Motion<'a> {
     births: Option<&'a [i32]>,
     /// From the resting piece to the result, with the name of the operator.
     steps: Vec<(Name, Option<Step<'a>>)>,
+    /// The last tick before a simulation takes over.
+    simulated: Option<i64>,
+    stored: Option<&'a dyn Stored>,
 }
 
 impl<'a> Motion<'a> {
@@ -262,7 +269,33 @@ impl<'a> Motion<'a> {
             rows: table.rows(),
             births: table.i32s("birth"),
             steps: steps.collect::<Result<_, Error>>()?,
+            simulated: simulate::fall(graph, strikes)?.map(|fall| fall.at.0),
+            stored: None,
         })
+    }
+
+    /// Hands in the stored places of a simulation.
+    pub fn with_stored(mut self, stored: Option<&'a dyn Stored>) -> Self {
+        self.stored = stored;
+        self
+    }
+
+    /// The stored places, if the pieces are simulated at this tick.
+    fn places(&self, tick: i64) -> Result<Option<Arc<Places>>, Error> {
+        if self.simulated.is_none_or(|at| tick <= at) {
+            return Ok(None);
+        }
+        let stored = self.stored.ok_or_else(|| not_baked(tick))?;
+        let places = stored.places(Tick(tick))?;
+        if places.place.len() != self.rows || places.turn.len() != self.rows {
+            return Err(Error::new(
+                Failure::Engine,
+                "operator.stored_rows",
+                format!("{} stored places for {} pieces", places.place.len(), self.rows),
+                "rendom bake --scene scene.json",
+            ));
+        }
+        Ok(Some(places))
     }
 
     /// How many rows from the top of the table are exactly at rest at every tick from `open` to
@@ -304,12 +337,12 @@ impl<'a> Motion<'a> {
         if self.steps.iter().any(|(_, step)| step.is_none()) {
             return None;
         }
-        let ticks: Vec<i32> = ticks
+        let ticks: Vec<(i32, Option<Arc<Places>>)> = ticks
             .iter()
-            .map(|tick| small(*tick).ok())
+            .map(|tick| Some((small(*tick).ok()?, self.places(tick.0).ok()?)))
             .collect::<Option<_>>()?;
-        let at = |row: usize, tick: i32| {
-            let now = self.piece(&rest[row], row, tick);
+        let at = |row: usize, (tick, places): &(i32, Option<Arc<Places>>)| {
+            let now = self.piece(&rest[row], row, *tick, places.as_deref());
             match now.size.iter().all(|size| *size > 0.0) {
                 true => now,
                 false => bytemuck::Zeroable::zeroed(),
@@ -317,12 +350,24 @@ impl<'a> Motion<'a> {
         };
         rows.map(|row| {
             let (first, others) = ticks.split_first()?;
-            let first = at(row, *first);
-            let same =
-                |tick: &i32| bytemuck::bytes_of(&at(row, *tick)) == bytemuck::bytes_of(&first);
+            let first = at(row, first);
+            let same = |tick: &(i32, Option<Arc<Places>>)| {
+                bytemuck::bytes_of(&at(row, tick)) == bytemuck::bytes_of(&first)
+            };
             others.iter().all(same).then_some(first)
         })
         .collect()
+    }
+
+    /// All pieces at a tick, in the order of the table. `rest` holds the pieces of the table.
+    pub fn pieces(&self, rest: &[PieceRest], tick: Tick) -> Result<Vec<PieceNow>, Error> {
+        self.all_have_a_plain_version()?;
+        let places = self.places(tick.0)?;
+        let tick = small(tick)?;
+        let rows = rest.iter().enumerate();
+        Ok(rows
+            .map(|(row, rest)| self.piece(rest, row, tick, places.as_deref()))
+            .collect())
     }
 
     /// The end of the rows from `first` on that rest after these steps.
@@ -363,9 +408,12 @@ impl<'a> Motion<'a> {
     }
 
     /// One piece at a tick.
-    fn piece(&self, rest: &PieceRest, row: usize, tick: i32) -> PieceNow {
+    fn piece(&self, rest: &PieceRest, row: usize, tick: i32, places: Option<&Places>) -> PieceNow {
         let still = rest.resting(row as u32);
         let mut now = through(&self.steps, row, rest, tick);
+        if let Some(places) = places {
+            (now.place, now.turn) = (places.place[row], places.turn[row]);
+        }
         if tick < rest.birth {
             now.size = [0.0; 3];
         }
@@ -411,7 +459,7 @@ fn through(
 }
 
 /// All pieces of an object at a tick, in the order of the table. A pure function: no other
-/// tick is needed.
+/// tick is needed. Pieces that are simulated at this tick are refused: [`stored_pieces_at`].
 pub fn pieces_at(
     table: &Table,
     object: ObjectId,
@@ -419,13 +467,22 @@ pub fn pieces_at(
     strikes: &Strikes,
     tick: Tick,
 ) -> Result<Vec<PieceNow>, Error> {
+    stored_pieces_at(table, object, graph, strikes, tick, None)
+}
+
+/// The same with the stored places of a simulation.
+pub fn stored_pieces_at(
+    table: &Table,
+    object: ObjectId,
+    graph: &Graph,
+    strikes: &Strikes,
+    tick: Tick,
+    stored: Option<&dyn Stored>,
+) -> Result<Vec<PieceNow>, Error> {
     let rest = table.pieces(object)?;
-    let motion = checked(table, graph, strikes)?;
-    let tick = small(tick)?;
-    let rows = rest.iter().enumerate();
-    Ok(rows
-        .map(|(row, rest)| motion.piece(rest, row, tick))
-        .collect())
+    checked(table, graph, strikes)?
+        .with_stored(stored)
+        .pieces(&rest, tick)
 }
 
 /// All points of an object at a tick, the same way.
@@ -442,7 +499,7 @@ pub fn points_at(
     let rows = points.iter().enumerate();
     Ok(rows
         .map(|(row, point)| {
-            let now = motion.piece(&as_piece(point), row, tick);
+            let now = motion.piece(&as_piece(point), row, tick, None);
             PointNow {
                 place: now.place,
                 radius: now.size[0],

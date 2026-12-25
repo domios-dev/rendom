@@ -36,6 +36,7 @@ pub struct Renderer<'a> {
     parts: Parts<'a>,
     layers: Kernel,
     shaders: Vec<(String, Digest)>,
+    caches: Vec<Digest>,
     keeper: Keeper,
     baker: Baker,
 }
@@ -88,7 +89,10 @@ impl<'a> Renderer<'a> {
             return Err(error);
         }
         let mut shaders = Shaders::new(gpu, film.folder);
-        let world = World::new(&shaders, film.scene)?;
+        // refuses a missing or outdated bake, so nobody draws a wrong pile
+        let baked = rendom_sim::open(film.scene, film.time, film.folder)?;
+        let mut world = World::new(&shaders, film.scene)?;
+        world.attach(film.scene, &baked);
         let parts = parts(&mut shaders, &world, film)?;
         Ok(Self {
             keeper: Keeper::new(gpu, film, &world)?,
@@ -101,12 +105,18 @@ impl<'a> Renderer<'a> {
             parts,
             layers: shaders.kernel(&shaders.engine("layers.slang"))?,
             shaders: shaders.files(),
+            caches: baked.identities().to_vec(),
         })
     }
 
     /// Path and content of every shader file in use, for [`crate::FrameInputs::shaders`].
     pub fn shaders(&self) -> &[(String, Digest)] {
         &self.shaders
+    }
+
+    /// The stored simulations in use, for [`crate::FrameInputs::caches`].
+    pub fn caches(&self) -> &[Digest] {
+        &self.caches
     }
 
     /// Keeps the light of resting things for at most so many samples: 0 turns the memory off, `u32::MAX` keeps what

@@ -8,7 +8,7 @@ use rendom_motion::field::Field;
 use rendom_motion::pieces_at;
 use rendom_motion::scatter::{Amount, Distance, Scatter, on_field};
 use rendom_render::parts::{Moment, Pieces, World};
-use rendom_render::probe::Probe;
+use rendom_render::field::Field as FilmField;
 use rendom_render::shaders::Shaders;
 use rendom_render::{Film, Parts};
 use rendom_scene::{Build, Scene, state_at};
@@ -147,14 +147,18 @@ fn stones_meet_the_field_of_the_film_as_they_meet_the_same_plain_shape() {
 fn points_are_strewn_on_the_field_of_the_film() {
     let folder = tempfile::tempdir().unwrap();
     std::fs::write(folder.path().join("ball.slang"), BALL).unwrap();
+    let time = json!({"rate": [24, 1], "end": 144000, "strikes": {}}).to_string();
+    let time = FilmTime::read("time.json", &time).unwrap();
+    let scene = scene("film");
+    let film = Film { scene: &scene, time: &time, folder: folder.path() };
     let gpu = GPU.lock().unwrap_or_else(|broken| broken.into_inner());
-    let probe = Probe::new(&gpu, &scene("film"), folder.path(), Tick(0)).unwrap();
-    let ball = Field::Ball([1.0, 0.0, 0.0], 2.0);
+    let mut probe = FilmField::new(&gpu, film, Tick(0)).unwrap();
+    let mut ball = Field::Ball([1.0, 0.0, 0.0], 2.0);
     let how = Scatter {
         amount: Amount::Count(2_000),
         ..Scatter::default()
     };
-    let points = on_field(&probe, [-1.1, -2.1, -2.1], [3.1, 2.1, 2.1], &how).unwrap();
+    let points = on_field(&mut probe, [-1.1, -2.1, -2.1], [3.1, 2.1, 2.1], &how).unwrap();
     let places = points.vec3s("rest_place").unwrap();
     let off = ball
         .distances(places)

@@ -104,6 +104,12 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/materials.png"),
     },
     Topic {
+        name: "simulate",
+        summary: "Stones that come loose, collide and pile up; baked once",
+        markdown: include_str!("../../../docs/guide/simulate.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/simulate.png"),
+    },
+    Topic {
         name: "lights",
         summary: "Key light, rim outline, spotlight cones, small lamps",
         markdown: include_str!("../../../docs/guide/lights.md"),

@@ -572,9 +572,11 @@ fn on_film_field(
     field: &Object,
     how: &Scatter,
 ) -> Result<Table, Error> {
+    // a value of the field may hang on a strike
+    let time = load_time(Some(&words.scene), None, super::MAKE_USAGE)?.time;
+    let film = rendom_render::Film { scene, time: &time, folder: words.folder() };
     let gpu = crate::commands::draw::open_gpu()?;
-    let probe =
-        rendom_render::probe::Probe::new(&gpu, scene, words.folder(), rendom_core::Tick(0))?;
+    let mut asked = rendom_render::field::Field::new(&gpu, film, rendom_core::Tick(0))?;
     // a surface may lie exactly on the box of its object
     let half = field.size.map(|x| 0.5 * x + 0.01);
     let turn = field.turn();
@@ -587,7 +589,7 @@ fn on_film_field(
     });
     let [low, high] =
         [-1.0, 1.0].map(|side| std::array::from_fn(|i| field.at[i] + side * reach[i]));
-    scatter::on_field(&probe, low, high, how)
+    scatter::on_field(&mut asked, low, high, how)
 }
 
 /// Stones in the place of points: size, middle and table of their object. A stone is a little flat, and sits as deep as

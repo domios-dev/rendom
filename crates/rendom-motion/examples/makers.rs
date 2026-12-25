@@ -35,7 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         let start = Instant::now();
         let ball = Field::Ball([0.0; 3], 10.0);
-        say("scatter on a ball", &on_field(&ball, [-11.0; 3], [11.0; 3], &how)?, start);
+        say("scatter on a ball", &on_field(&mut ball.clone(), [-11.0; 3], [11.0; 3], &how)?, start);
         let still = wall(count / 100).pieces(ObjectId::NONE)?;
         let start = Instant::now();
         say("scatter on pieces", &on_pieces(&still, (&[], &[]), &[], &how)?, start);

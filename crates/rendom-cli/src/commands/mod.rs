@@ -4,6 +4,7 @@
 //! [`GROUPS`] below. Dispatch (`main.rs`), `rendom help`, `rendom guide`, and completeness
 //! tests all read the single table in `crate::table`.
 
+mod bake;
 mod clock;
 mod compare;
 mod doctor;
@@ -33,6 +34,7 @@ use std::path::{Path, PathBuf};
 /// Command groups registered from `commands/`. One entry per noun file.
 pub const GROUPS: &[&[Command]] = &[
     render::COMMANDS,
+    bake::COMMANDS,
     film::COMMANDS,
     export::COMMANDS,
     job::COMMANDS,

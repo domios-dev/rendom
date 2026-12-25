@@ -11,8 +11,12 @@
 //! | after it | the blobs, at the places the header names |
 //!
 //! A blob holds the columns one after the other, each with one value for each row, without
-//! gaps. The rows are the same elements in the same order in every stored frame. The writer
-//! comes with the simulation; it writes to a temporary file and renames it.
+//! gaps. The rows are the same elements in the same order in every stored frame. Frames that are
+//! equal may name the same blob. [`Writer`] writes to another name first and renames the whole file.
+
+mod write;
+
+pub use write::{About, Writer, put};
 
 use rendom_core::math::{Vec3, is_turn, mix, slerp};
 use rendom_core::{Column, Digest, Error, Failure, Kind, Name, Table, Tick};

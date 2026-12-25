@@ -19,14 +19,15 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
 /// Somebody who knows how far a surface is. Many places at once, because a graphics card answers that way.
-pub trait Distance: Sync {
+pub trait Distance {
     /// Metres to the surface for each place, never more than the truth, below 0 inside.
-    fn distances(&self, places: &[Vec3]) -> Result<Vec<f32>, Error>;
+    fn distances(&mut self, places: &[Vec3]) -> Result<Vec<f32>, Error>;
 }
 
 impl Distance for Field {
-    fn distances(&self, places: &[Vec3]) -> Result<Vec<f32>, Error> {
-        Ok(shared(places.len(), |i| self.at(places[i]).1))
+    fn distances(&mut self, places: &[Vec3]) -> Result<Vec<f32>, Error> {
+        let own: &Self = self;
+        Ok(shared(places.len(), |i| own.at(places[i]).1))
     }
 }
 
@@ -34,8 +35,9 @@ impl Distance for Field {
 pub struct Plain<F>(pub F);
 
 impl<F: Fn(Vec3) -> f32 + Sync> Distance for Plain<F> {
-    fn distances(&self, places: &[Vec3]) -> Result<Vec<f32>, Error> {
-        Ok(shared(places.len(), |i| (self.0)(places[i])))
+    fn distances(&mut self, places: &[Vec3]) -> Result<Vec<f32>, Error> {
+        let own = &self.0;
+        Ok(shared(places.len(), |i| own(places[i])))
     }
 }
 
@@ -172,7 +174,7 @@ fn shared<T: Send>(count: usize, one: impl Fn(usize) -> T + Sync) -> Vec<T> {
 
 /// Points on the surface of a distance field inside a box.
 pub fn on_field(
-    field: &dyn Distance,
+    field: &mut dyn Distance,
     low: Vec3,
     high: Vec3,
     how: &Scatter,
@@ -267,7 +269,7 @@ struct Line {
 
 /// Where these lines cross the surface, in the order of the lines.
 fn crossings(
-    field: &dyn Distance,
+    field: &mut dyn Distance,
     low: Vec3,
     high: Vec3,
     middle: Vec3,
@@ -356,7 +358,7 @@ fn crossings(
 }
 
 /// The way out of the surface at each place, of length 1.
-fn ways_out(field: &dyn Distance, places: &[Vec3], round: f32) -> Result<Vec<Vec3>, Error> {
+fn ways_out(field: &mut dyn Distance, places: &[Vec3], round: f32) -> Result<Vec<Vec3>, Error> {
     const TO: [Vec3; 4] = [
         [-1.0, -1.0, 1.0],
         [1.0, -1.0, -1.0],
