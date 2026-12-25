@@ -9,284 +9,279 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 use tempfile::TempDir;
 
-const R4_LINES: &str = "C:/Developer/domios-promo/film/hogwarts/sound/r4/lines.json";
-const R4_TAKES: &str = "C:/Developer/domios-promo/film/hogwarts/sound/r4/vo/takes";
-const OLD_LINES: &str = "C:/Developer/domios-promo/film/hogwarts/sound/lines.json";
-const OLD_TAKES: &str = "C:/Developer/domios-promo/film/hogwarts/sound/vo/takes";
-const COUNCIL_CLOCK: &str = "C:/Developer/art-engine-refs/council/trial/clock.json";
-const A08_LATER: &str = "C:/Developer/art-engine-refs/council/trial/a08_later.json";
-const A08_LONG: &str = "C:/Developer/art-engine-refs/council/trial/a08_long.json";
-
-fn castle_starts() -> BTreeMap<String, Tick> {
-    [
-        ("a01", 0.3),
-        ("a02", 4.7),
-        ("a03", 8.35),
-        ("a04", 16.1),
-        ("a05", 21.7),
-        ("a06", 25.9),
-        ("a07", 31.0),
-        ("a08", 39.4),
-        ("a09", 45.5),
-        ("a10", 49.9),
-        ("a11", 55.1),
-        ("a12", 61.2),
-    ]
-    .into_iter()
-    .map(|(k, s)| (k.to_string(), Tick::from_seconds(s)))
-    .collect()
+/// Lines about nothing, letter times and the clock they give, all made by `make_voice.py` beside them.
+fn voice(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/voice").join(name)
 }
 
-fn import_castle_clock() -> Clock {
+fn json(name: &str) -> Value {
+    serde_json::from_slice(&fs::read(voice(name)).unwrap()).unwrap()
+}
+
+/// Samples a second of the takes.
+const RATE: u32 = 8_000;
+
+/// The takes as a voice tool leaves them: letter times beside a sound. No voice was recorded: a tone sounds where a word
+/// stands, and the rest is silence. `clock.json` holds the digests of exactly these bytes.
+fn takes() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    let samples = json("samples.json");
+    let clock = json("clock.json");
+    for line in clock["lines"].as_array().unwrap() {
+        let take = line["take"].as_str().unwrap();
+        let bytes = fs::read(voice("takes").join(format!("{take}.json"))).unwrap();
+        fs::write(dir.path().join(format!("{take}.json")), &bytes).unwrap();
+        let letters: Value = serde_json::from_slice(&bytes).unwrap();
+        // behind a direction such as [calm] the first letter that is spoken
+        let all: Vec<&str> = letters["characters"].as_array().unwrap().iter().map(|c| c.as_str().unwrap()).collect();
+        let behind = all.iter().position(|c| *c == "]").map_or(0, |n| n + 1);
+        let first = behind + all[behind..].iter().position(|c| *c != " ").unwrap();
+        let zero = (letters["character_start_times_seconds"][first].as_f64().unwrap() * 48_000.0).round() as i64;
+        let mut sound = vec![0_i16; samples[take].as_u64().unwrap() as usize];
+        for word in line["words"].as_array().unwrap() {
+            let [from, to] = [1, 2].map(|n| (zero + word[n].as_i64().unwrap()) as usize * RATE as usize / 48_000);
+            let end = to.min(sound.len());
+            for (n, sample) in sound[..end].iter_mut().enumerate().skip(from) {
+                *sample = if n / 20 % 2 == 0 { 6_000 } else { -6_000 };
+            }
+        }
+        write_wav(&dir.path().join(format!("{take}.wav")), RATE, &sound);
+    }
+    dir
+}
+
+fn starts() -> BTreeMap<String, Tick> {
+    let starts: BTreeMap<String, f64> = serde_json::from_value(json("starts.json")).unwrap();
+    starts.into_iter().map(|(line, seconds)| (line, Tick::from_seconds(seconds))).collect()
+}
+
+fn import(takes: &Path) -> Clock {
     let fps = FrameRate::new(24, 1).unwrap();
-    let end = Tick::from_seconds(65.0);
-    let starts = castle_starts();
-    let mut clock = Clock::import_takes(
-        Path::new(R4_LINES),
-        Path::new(R4_TAKES),
-        fps,
-        end,
-        Some(&starts),
-    )
-    .unwrap();
+    let end = Tick::from_seconds(62.0);
+    let mut clock = Clock::import_takes(&voice("lines.json"), takes, fps, end, Some(&starts())).unwrap();
+    clock.set_fixed_strike("lamp.on", Tick::from_seconds(1.0)).unwrap();
+    clock.set_fixed_strike("lamp.off", Tick::from_seconds(4.0)).unwrap();
     clock
-        .set_fixed_strike("light.on", Tick::from_seconds(0.8))
+        .set_bound_strike("bowl.rings", "l08", "blue bowl", StrikeEdge::Start, None, Tick::from_seconds(0.2))
         .unwrap();
+    clock.set_bound_strike("door.shuts", "l08", "walk by", StrikeEdge::Start, None, Tick(0)).unwrap();
     clock
-        .set_fixed_strike("light.off", Tick::from_seconds(4.3))
-        .unwrap();
-    clock
-        .set_bound_strike(
-            "tower.hit",
-            "a08",
-            "tall tower",
-            StrikeEdge::Start,
-            None,
-            Tick::from_seconds(0.2),
-        )
-        .unwrap();
-    clock
-        .set_bound_strike(
-            "towers.fall",
-            "a08",
-            "come down",
-            StrikeEdge::Start,
-            None,
-            Tick(0),
-        )
-        .unwrap();
-    clock
+}
+
+fn imported() -> Clock {
+    import(takes().path())
 }
 
 #[test]
 fn section_8_worked_example_and_all_four_take_rows() {
-    let mut clock = import_castle_clock();
-    let tower_hit = Name::new("tower.hit").unwrap();
-    let towers_fall = Name::new("towers.fall").unwrap();
-    let light_on = Name::new("light.on").unwrap();
-    let light_off = Name::new("light.off").unwrap();
+    let mut clock = imported();
+    let bowl_rings = Name::new("bowl.rings").unwrap();
+    let door_shuts = Name::new("door.shuts").unwrap();
+    let lamp_on = Name::new("lamp.on").unwrap();
+    let lamp_off = Name::new("lamp.off").unwrap();
 
-    // Row 1 (now): exact section 8 worked example numbers.
+    // Row 1 (now): l08 begins at 36.000 s, "blue" 2.450 s and "walk" 4.700 s after its first letter.
     let table = clock.strikes_table().unwrap();
-    assert_eq!(table.get(&tower_hit).unwrap(), Tick(2_016_000));
-    assert!((table.get(&tower_hit).unwrap().seconds() - 42.000).abs() < 1e-9);
-    assert_eq!(clock.fps.tick_to_frame(Tick(2_016_000)), 1008);
+    assert_eq!(table.get(&bowl_rings).unwrap(), Tick(1_855_200));
+    assert!((table.get(&bowl_rings).unwrap().seconds() - 38.650).abs() < 1e-9);
+    assert_eq!(clock.fps.tick_to_frame(Tick(1_855_200)), 928);
 
-    assert_eq!(table.get(&towers_fall).unwrap(), Tick(2_125_440));
-    assert!((table.get(&towers_fall).unwrap().seconds() - 44.280).abs() < 1e-9);
-    assert_eq!(clock.fps.tick_to_frame(Tick(2_125_440)), 1063);
+    assert_eq!(table.get(&door_shuts).unwrap(), Tick(1_953_600));
+    assert!((table.get(&door_shuts).unwrap().seconds() - 40.700).abs() < 1e-9);
+    assert_eq!(clock.fps.tick_to_frame(Tick(1_953_600)), 977);
 
-    assert_eq!(table.get(&light_on).unwrap(), Tick(38_400));
-    assert_eq!(clock.fps.tick_to_frame(Tick(38_400)), 20);
-    assert_eq!(table.get(&light_off).unwrap(), Tick(206_400));
-    assert_eq!(clock.fps.tick_to_frame(Tick(206_400)), 104);
+    assert_eq!(table.get(&lamp_on).unwrap(), Tick(48_000));
+    assert_eq!(clock.fps.tick_to_frame(Tick(48_000)), 24);
+    assert_eq!(table.get(&lamp_off).unwrap(), Tick(192_000));
+    assert_eq!(clock.fps.tick_to_frame(Tick(192_000)), 96);
 
-    let a09_now = clock.lines.iter().find(|l| l.id == "a09").unwrap().start;
-    assert_eq!(a09_now, Tick(2_184_000)); // 45.500 s
+    let l09_now = clock.lines.iter().find(|l| l.id == "l09").unwrap().start;
+    assert_eq!(l09_now, Tick(2_040_000)); // 42.500 s
 
     // FilmTime carries exact rate, end, and plain Strikes table.
     let film_time = clock.film_time().unwrap();
     assert_eq!(film_time.rate, FrameRate::new(24, 1).unwrap());
-    assert_eq!(film_time.end, Tick(3_120_000));
-    assert_eq!(film_time.strikes.get(&tower_hit).unwrap(), Tick(2_016_000));
+    assert_eq!(film_time.end, Tick(2_976_000));
+    assert_eq!(film_time.strikes.get(&bowl_rings).unwrap(), Tick(1_855_200));
 
-    // Row 2: "the story ..." comes 125 ms later (a08_later.json).
+    // Row 2: "find one blue ..." comes 125 ms later (l08_later.json).
     let mut clock_row2 = clock.clone();
     let r2 = clock_row2
-        .retake_from_words_file("a08", Path::new(A08_LATER), RetakeOptions { ripple: false })
+        .retake_from_words_file("l08", &voice("l08_later.json"), RetakeOptions { ripple: false })
         .unwrap();
     assert_eq!(r2.rippled_by, Tick(0));
     assert!(r2.moved_lines.is_empty());
-    let t2_hit = clock_row2.resolve_strike(&tower_hit).unwrap();
-    let t2_fall = clock_row2.resolve_strike(&towers_fall).unwrap();
-    assert_eq!(t2_hit, Tick(2_022_000));
-    assert!((t2_hit.seconds() - 42.125).abs() < 1e-9);
-    assert_eq!(clock_row2.fps.tick_to_frame(t2_hit), 1011);
-    assert_eq!(t2_fall, Tick(2_131_440));
-    assert!((t2_fall.seconds() - 44.405).abs() < 1e-9);
-    assert_eq!(clock_row2.fps.tick_to_frame(t2_fall), 1066);
+    let t2_hit = clock_row2.resolve_strike(&bowl_rings).unwrap();
+    let t2_fall = clock_row2.resolve_strike(&door_shuts).unwrap();
+    assert_eq!(t2_hit, Tick(1_861_200));
+    assert!((t2_hit.seconds() - 38.775).abs() < 1e-9);
+    assert_eq!(clock_row2.fps.tick_to_frame(t2_hit), 931);
+    assert_eq!(t2_fall, Tick(1_959_600));
+    assert!((t2_fall.seconds() - 40.825).abs() < 1e-9);
+    assert_eq!(clock_row2.fps.tick_to_frame(t2_fall), 980);
     assert_eq!(
-        clock_row2.lines.iter().find(|l| l.id == "a09").unwrap().start,
-        Tick(2_184_000),
-        "a09 must stay at 45.500 s"
+        clock_row2.lines.iter().find(|l| l.id == "l09").unwrap().start,
+        Tick(2_040_000),
+        "l09 must stay at 42.500 s"
     );
 
-    // Row 3: 600 ms later (a08_long.json) WITHOUT --ripple -> REFUSED (runs 140 ms into a09).
+    // Row 3: 1,105 ms later (l08_long.json) WITHOUT --ripple -> REFUSED (runs 140 ms into l09).
     let before_refused = clock.clone();
     let err = clock
-        .retake_from_words_file("a08", Path::new(A08_LONG), RetakeOptions { ripple: false })
+        .retake_from_words_file("l08", &voice("l08_long.json"), RetakeOptions { ripple: false })
         .unwrap_err();
     assert_eq!(err.code, "clock.overrun");
     assert_eq!(err.failure, Failure::Refused);
     assert!(
-        err.message.contains("a08") && err.message.contains("140 ms") && err.message.contains("a09"),
+        err.message.contains("l08") && err.message.contains("140 ms") && err.message.contains("l09"),
         "unexpected overrun message: {}",
         err.message
     );
     assert!(err.next.contains("--ripple"));
     assert_eq!(clock, before_refused, "refused retake must not mutate clock");
 
-    // Add a fixed strike at 45.550 s (just after a09's original start) to verify fixed strikes
+    // Add a fixed strike at 42.550 s (just after l09's original start) to verify fixed strikes
     // NEVER move with --ripple and are reported in fixed_strike_notices!
     clock
-        .set_fixed_strike("cue.fixed", Tick::from_seconds(45.550))
+        .set_fixed_strike("cue.fixed", Tick::from_seconds(42.550))
         .unwrap();
 
-    // Row 4: 600 ms later (a08_long.json) WITH --ripple -> shifts a09..a12 by 140 ms (6720 ticks).
+    // Row 4: 1,105 ms later (l08_long.json) WITH --ripple -> shifts l09..l12 by 140 ms (6720 ticks).
     let r4 = clock
-        .retake_from_words_file("a08", Path::new(A08_LONG), RetakeOptions { ripple: true })
+        .retake_from_words_file("l08", &voice("l08_long.json"), RetakeOptions { ripple: true })
         .unwrap();
     assert_eq!(r4.rippled_by, Tick(6_720)); // 140 ms
-    assert_eq!(r4.moved_lines.len(), 4); // a09, a10, a11, a12
-    assert_eq!(r4.moved_lines[0].id, "a09");
-    assert_eq!(r4.moved_lines[0].old_start, Tick(2_184_000));
-    assert_eq!(r4.moved_lines[0].new_start, Tick(2_190_720)); // 45.640 s
+    assert_eq!(r4.moved_lines.len(), 4); // l09, l10, l11, l12
+    assert_eq!(r4.moved_lines[0].id, "l09");
+    assert_eq!(r4.moved_lines[0].old_start, Tick(2_040_000));
+    assert_eq!(r4.moved_lines[0].new_start, Tick(2_046_720)); // 42.640 s
 
-    let t4_hit = clock.resolve_strike(&tower_hit).unwrap();
-    let t4_fall = clock.resolve_strike(&towers_fall).unwrap();
-    assert_eq!(t4_hit, Tick(2_044_800));
-    assert!((t4_hit.seconds() - 42.600).abs() < 1e-9);
-    assert_eq!(clock.fps.tick_to_frame(t4_hit), 1023);
-    assert_eq!(t4_fall, Tick(2_154_240));
-    assert!((t4_fall.seconds() - 44.880).abs() < 1e-9);
-    assert_eq!(clock.fps.tick_to_frame(t4_fall), 1078);
+    let t4_hit = clock.resolve_strike(&bowl_rings).unwrap();
+    let t4_fall = clock.resolve_strike(&door_shuts).unwrap();
+    assert_eq!(t4_hit, Tick(1_908_240));
+    assert!((t4_hit.seconds() - 39.755).abs() < 1e-9);
+    assert_eq!(clock.fps.tick_to_frame(t4_hit), 955);
+    assert_eq!(t4_fall, Tick(2_006_640));
+    assert!((t4_fall.seconds() - 41.805).abs() < 1e-9);
+    assert_eq!(clock.fps.tick_to_frame(t4_fall), 1004);
 
     // Verify all later lines moved by exactly +140 ms (+6,720 ticks).
-    let starts = castle_starts();
-    for id in ["a09", "a10", "a11", "a12"] {
+    let starts = starts();
+    for id in ["l09", "l10", "l11", "l12"] {
         let ln = clock.lines.iter().find(|l| l.id == id).unwrap();
         assert_eq!(ln.start, starts[id] + Tick(6_720));
     }
 
-    // Verify fixed strike did NOT move and was reported as shifted relative to a09!
+    // Verify fixed strike did NOT move and was reported as shifted relative to l09!
     assert_eq!(
         clock.resolve_strike(&Name::new("cue.fixed").unwrap()).unwrap(),
-        Tick::from_seconds(45.550)
+        Tick::from_seconds(42.550)
     );
     assert_eq!(r4.fixed_strike_notices.len(), 1);
     assert_eq!(r4.fixed_strike_notices[0].name.as_str(), "cue.fixed");
-    assert!(r4.fixed_strike_notices[0].note.contains("a09"));
+    assert!(r4.fixed_strike_notices[0].note.contains("l09"));
 
     // Verify bound_strikes report carries old and new frames.
     let hit_mv = r4
         .bound_strikes
         .iter()
-        .find(|m| m.name == tower_hit)
+        .find(|m| m.name == bowl_rings)
         .unwrap();
-    assert_eq!(hit_mv.old_frame, 1008);
-    assert_eq!(hit_mv.new_frame, 1023);
+    assert_eq!(hit_mv.old_frame, 928);
+    assert_eq!(hit_mv.new_frame, 955);
 }
 
 #[test]
-fn twelve_real_castle_lines_agree_exactly_with_council_clock_py() {
-    let imported = import_castle_clock();
-    let council = Clock::load(Path::new(COUNCIL_CLOCK)).unwrap();
-
+fn twelve_imported_lines_agree_exactly_with_a_clock_calculated_by_other_code() {
+    let takes = takes();
+    let imported = import(takes.path());
+    let right = Clock::load(&voice("clock.json")).unwrap();
     assert_eq!(imported.lines.len(), 12);
-    assert_eq!(council.lines.len(), 12);
-    assert_eq!(imported.fps, council.fps);
-    assert_eq!(imported.end, council.end);
-
-    for (imp, ref_ln) in imported.lines.iter().zip(council.lines.iter()) {
-        assert_eq!(imp.id, ref_ln.id, "line id mismatch");
-        assert_eq!(imp.text, ref_ln.text, "text mismatch on {}", imp.id);
-        assert_eq!(imp.take, ref_ln.take, "take mismatch on {}", imp.id);
-        assert_eq!(imp.start, ref_ln.start, "start mismatch on {}", imp.id);
-        assert_eq!(imp.span, ref_ln.span, "span mismatch on {}", imp.id);
-        assert_eq!(imp.words, ref_ln.words, "words mismatch on {}", imp.id);
-        assert!(
-            imp.sha256.starts_with(&ref_ln.sha256),
-            "sha256 prefix mismatch on {}: imported {} vs council {}",
-            imp.id,
-            imp.sha256,
-            ref_ln.sha256
-        );
-        assert_eq!(imp.sha256.len(), 64, "imported hash should be full 64-char sha256");
+    for (line, right) in imported.lines.iter().zip(&right.lines) {
+        assert_eq!(line, right, "{}", right.id);
+        assert_eq!(line.sha256.len(), 64);
     }
-
-    // Strikes agree bit-for-bit with council's clock.json.
-    assert_eq!(imported.strikes_table().unwrap(), council.strikes_table().unwrap());
+    assert_eq!(imported, right);
+    assert_eq!(imported.strikes_table().unwrap(), right.strikes_table().unwrap());
     assert!(imported.clashes().is_empty());
+    // A direction is not spoken, and one take ends before its last letter does.
+    assert_eq!(imported.lines[1].text, "Rain begins, and nobody minds.");
+    let late = &imported.lines[4];
+    assert!(late.span[1] >= late.words.last().unwrap().end);
 
-    // Both council's 16-char hashes and our 64-char hashes verify cleanly against disk!
-    council.verify_takes(Path::new(R4_TAKES)).unwrap();
-    imported.verify_takes(Path::new(R4_TAKES)).unwrap();
+    // The digests hold on the disk, and so do short ones of 16 letters.
+    imported.verify_takes(takes.path()).unwrap();
+    let mut short = right.clone();
+    short.lines.iter_mut().for_each(|line| line.sha256.truncate(16));
+    short.verify_takes(takes.path()).unwrap();
 
-    // Also verify the 10-line older draft (`sound/lines.json` + `sound/vo/takes/`) imports cleanly.
-    let old_clock = Clock::import_takes(
-        Path::new(OLD_LINES),
-        Path::new(OLD_TAKES),
-        FrameRate::new(24, 1).unwrap(),
-        Tick::from_seconds(65.0),
-        None,
-    )
-    .unwrap();
-    assert_eq!(old_clock.lines.len(), 10);
-    assert_eq!(old_clock.lines[0].id, "h1");
-    assert_eq!(old_clock.lines[0].start, Tick::from_seconds(0.3));
+    // Lines that have their starts already need none beside them.
+    let rate = FrameRate::new(24, 1).unwrap();
+    let timed = Clock::import_takes(&voice("lines_with_starts.json"), takes.path(), rate, right.end, None).unwrap();
+    assert_eq!(timed.lines, right.lines[..3]);
+}
+
+/// A sound that is not a plain WAV is decoded by ffmpeg, to the same length.
+#[test]
+fn a_packed_take_gives_the_same_line() {
+    let (plain, packed) = (takes(), takes());
+    let wav = packed.path().join("l03_t1.wav");
+    let done = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(&wav)
+        .arg(packed.path().join("l03_t1.flac"))
+        .status()
+        .unwrap();
+    assert!(done.success());
+    fs::remove_file(&wav).unwrap();
+    let [plain, packed] = [plain, packed].map(|takes| import(takes.path()).lines[2].clone());
+    assert_eq!(plain.words, packed.words);
+    let apart = (plain.span[1].0 - packed.span[1].0).abs();
+    assert!(apart <= 48, "{apart} ticks");
+    assert_ne!(plain.sha256, packed.sha256);
 }
 
 #[test]
 fn bound_strike_time_never_stored_in_clock_json_and_hand_edit_moves_strike() {
     let dir = TempDir::new().unwrap();
     let clock_path = dir.path().join("clock.json");
-    let clock = import_castle_clock();
+    let clock = imported();
     clock.save(&clock_path).unwrap();
 
     // Raw text inspection: computed times of bound strikes must NOT appear in clock.json!
     let raw = fs::read_to_string(&clock_path).unwrap();
     assert!(
-        !raw.contains("2016000") && !raw.contains("2125440"),
+        !raw.contains("1855200") && !raw.contains("1953600"),
         "computed bound strike ticks must never appear in clock.json"
     );
     let json_val: Value = serde_json::from_str(&raw).unwrap();
-    let tower_hit_obj = json_val["strikes"]["tower.hit"].as_object().unwrap();
-    assert!(tower_hit_obj.contains_key("line"));
-    assert!(tower_hit_obj.contains_key("words"));
-    assert!(!tower_hit_obj.contains_key("at"));
-    assert!(!tower_hit_obj.contains_key("tick"));
-    assert!(!tower_hit_obj.contains_key("seconds"));
-    assert!(!tower_hit_obj.contains_key("frame"));
+    let bowl_rings_obj = json_val["strikes"]["bowl.rings"].as_object().unwrap();
+    assert!(bowl_rings_obj.contains_key("line"));
+    assert!(bowl_rings_obj.contains_key("words"));
+    assert!(!bowl_rings_obj.contains_key("at"));
+    assert!(!bowl_rings_obj.contains_key("tick"));
+    assert!(!bowl_rings_obj.contains_key("seconds"));
+    assert!(!bowl_rings_obj.contains_key("frame"));
 
-    let towers_fall_obj = json_val["strikes"]["towers.fall"].as_object().unwrap();
-    assert_eq!(towers_fall_obj.len(), 2); // only "line" and "words"
+    let door_shuts_obj = json_val["strikes"]["door.shuts"].as_object().unwrap();
+    assert_eq!(door_shuts_obj.len(), 2); // only "line" and "words"
 
-    // Hand-edit one word time ("tall" in a08 shifted by +24,000 ticks = +0.500 s)
-    // and verify reloading moves tower.hit automatically!
+    // Hand-edit one word time ("blue" in l08 shifted by +24,000 ticks = +0.500 s)
+    // and verify reloading moves bowl.rings automatically!
     let mut edited = json_val;
-    let a08_words = edited["lines"][7]["words"].as_array_mut().unwrap();
-    assert_eq!(a08_words[7][0], Value::String("tall".to_string()));
-    let old_tall_start = a08_words[7][1].as_i64().unwrap();
-    assert_eq!(old_tall_start, 115_200);
-    a08_words[7][1] = Value::from(old_tall_start + 24_000);
+    let words = edited["lines"][7]["words"].as_array_mut().unwrap();
+    assert_eq!(words[8][0], Value::String("blue".to_string()));
+    let old_start = words[8][1].as_i64().unwrap();
+    assert_eq!(old_start, 117_600);
+    words[8][1] = Value::from(old_start + 24_000);
     fs::write(&clock_path, serde_json::to_vec_pretty(&edited).unwrap()).unwrap();
 
     let reloaded = Clock::load(&clock_path).unwrap();
     let moved_tick = reloaded
-        .resolve_strike(&Name::new("tower.hit").unwrap())
+        .resolve_strike(&Name::new("bowl.rings").unwrap())
         .unwrap();
-    assert_eq!(moved_tick, Tick(2_016_000 + 24_000));
-    assert_eq!(reloaded.fps.tick_to_frame(moved_tick), 1020);
+    assert_eq!(moved_tick, Tick(1_855_200 + 24_000));
+    assert_eq!(reloaded.fps.tick_to_frame(moved_tick), 940);
 }
 
 #[test]
@@ -295,18 +290,19 @@ fn tampered_audio_word_json_or_mix_file_is_refused_with_changed_file() {
     let takes_dir = dir.path().join("takes");
     fs::create_dir_all(&takes_dir).unwrap();
 
-    // Copy a08_t1.mp3 and a08_t1.json into our temp folder.
-    let src_mp3 = Path::new(R4_TAKES).join("a08_t1.mp3");
-    let src_json = Path::new(R4_TAKES).join("a08_t1.json");
-    let dst_mp3 = takes_dir.join("a08_t1.mp3");
-    let dst_json = takes_dir.join("a08_t1.json");
-    fs::copy(&src_mp3, &dst_mp3).unwrap();
+    // l08_t1 alone in a folder of its own.
+    let made = takes();
+    let src_wav = made.path().join("l08_t1.wav");
+    let src_json = made.path().join("l08_t1.json");
+    let dst_wav = takes_dir.join("l08_t1.wav");
+    let dst_json = takes_dir.join("l08_t1.json");
+    fs::copy(&src_wav, &dst_wav).unwrap();
     fs::copy(&src_json, &dst_json).unwrap();
 
     let lines_path = dir.path().join("lines.json");
     fs::write(
         &lines_path,
-        r#"[[39.4, "a08", "By film six, the story needs one tall tower. So two old ones come down."]]"#,
+        r#"[[36.0, "l08", "On a warm day the birds find one blue bowl. Later two quiet cats walk by."]]"#,
     )
     .unwrap();
 
@@ -314,15 +310,15 @@ fn tampered_audio_word_json_or_mix_file_is_refused_with_changed_file() {
         &lines_path,
         &takes_dir,
         FrameRate::new(24, 1).unwrap(),
-        Tick::from_seconds(65.0),
+        Tick::from_seconds(62.0),
         None,
     )
     .unwrap();
     clock
         .set_bound_strike(
-            "tower.hit",
-            "a08",
-            "tall tower",
+            "bowl.rings",
+            "l08",
+            "blue bowl",
             StrikeEdge::Start,
             None,
             Tick::from_seconds(0.2),
@@ -333,10 +329,10 @@ fn tampered_audio_word_json_or_mix_file_is_refused_with_changed_file() {
     assert_eq!(clock.show_verified(&takes_dir).unwrap().len(), 1);
 
     // Tamper with 1 byte of the audio file under the same name -> MUST be refused!
-    let mut mp3_bytes = fs::read(&dst_mp3).unwrap();
-    let last = mp3_bytes.len() - 1;
-    mp3_bytes[last] ^= 0xFF;
-    fs::write(&dst_mp3, &mp3_bytes).unwrap();
+    let mut wav_bytes = fs::read(&dst_wav).unwrap();
+    let last = wav_bytes.len() - 1;
+    wav_bytes[last] ^= 0xFF;
+    fs::write(&dst_wav, &wav_bytes).unwrap();
 
     let err = clock.show_verified(&takes_dir).unwrap_err();
     assert_eq!(err.code, "clock.changed_file");
@@ -344,7 +340,7 @@ fn tampered_audio_word_json_or_mix_file_is_refused_with_changed_file() {
     assert!(err.next.contains("clock retake"));
 
     // Restore audio, tamper with word JSON -> MUST also be refused!
-    fs::copy(&src_mp3, &dst_mp3).unwrap();
+    fs::copy(&src_wav, &dst_wav).unwrap();
     let mut json_bytes = fs::read(&dst_json).unwrap();
     json_bytes.push(b' ');
     fs::write(&dst_json, &json_bytes).unwrap();
@@ -367,23 +363,23 @@ fn tampered_audio_word_json_or_mix_file_is_refused_with_changed_file() {
 #[test]
 fn all_section_8_errors_have_code_and_next_plus_edge_nth_and_srt() {
     let dir = TempDir::new().unwrap();
-    let mut clock = import_castle_clock();
+    let mut clock = imported();
 
     // 1. clock.no_words: missing word JSON file beside audio.
     let bad_takes = dir.path().join("bad_takes");
     fs::create_dir_all(&bad_takes).unwrap();
     fs::copy(
-        Path::new(R4_TAKES).join("a08_t1.mp3"),
-        bad_takes.join("a08_t1.mp3"),
+        takes().path().join("l08_t1.wav"),
+        bad_takes.join("l08_t1.wav"),
     )
     .unwrap();
     let one_line = dir.path().join("one.json");
-    fs::write(&one_line, r#"[[39.4, "a08", "By film six"]]"#).unwrap();
+    fs::write(&one_line, r#"[[36.0, "l08", "On a warm day"]]"#).unwrap();
     let err = Clock::import_takes(
         &one_line,
         &bad_takes,
         FrameRate::new(24, 1).unwrap(),
-        Tick::from_seconds(65.0),
+        Tick::from_seconds(62.0),
         None,
     )
     .unwrap_err();
@@ -395,8 +391,8 @@ fn all_section_8_errors_have_code_and_next_plus_edge_nth_and_srt() {
     let err = clock
         .set_bound_strike(
             "bad.zero",
-            "a08",
-            "dragon fire",
+            "l08",
+            "green fire",
             StrikeEdge::Start,
             None,
             Tick(0),
@@ -404,14 +400,13 @@ fn all_section_8_errors_have_code_and_next_plus_edge_nth_and_srt() {
         .unwrap_err();
     assert_eq!(err.code, "clock.words");
     assert_eq!(err.failure, Failure::Refused);
-    assert!(err.message.contains("found 0 times") && err.message.contains("tall tower"));
+    assert!(err.message.contains("found 0 times") && err.message.contains("blue bowl"));
     assert!(!err.next.is_empty());
 
     // 3. clock.words: ambiguous (>1 match without --nth) -> suggests --nth!
-    // In a04: "They copied its walls, added a hall like the one in Oxford, and Scotland gave the lake."
-    // The word "the" occurs twice!
+    // The word "the" stands twice in l04.
     let err = clock
-        .set_bound_strike("bad.ambig", "a04", "the", StrikeEdge::Start, None, Tick(0))
+        .set_bound_strike("bad.ambig", "l04", "the", StrikeEdge::Start, None, Tick(0))
         .unwrap_err();
     assert_eq!(err.code, "clock.words");
     assert!(err.message.contains("found 2 times"));
@@ -420,20 +415,20 @@ fn all_section_8_errors_have_code_and_next_plus_edge_nth_and_srt() {
     // Disambiguated with --nth 2 and --edge end succeeds!
     let nth_row = clock
         .set_bound_strike(
-            "lake.the",
-            "a04",
+            "rain.the",
+            "l04",
             "the",
             StrikeEdge::End,
             Some(2),
             Tick(0),
         )
         .unwrap();
-    // a04 start = 772_800; 2nd "the" end = 218_880 -> 991_680
-    assert_eq!(nth_row.tick, Tick(772_800 + 218_880));
+    // l04 starts at 14.000 s, and its second "the" ends 3.473 s later
+    assert_eq!(nth_row.tick, Tick(672_000 + 166_704));
 
     // Out-of-range --nth fails with clock.words.
     let err = clock
-        .set_bound_strike("bad.nth", "a04", "the", StrikeEdge::Start, Some(5), Tick(0))
+        .set_bound_strike("bad.nth", "l04", "the", StrikeEdge::Start, Some(5), Tick(0))
         .unwrap_err();
     assert_eq!(err.code, "clock.words");
 
@@ -457,17 +452,17 @@ fn all_section_8_errors_have_code_and_next_plus_edge_nth_and_srt() {
     let err = clock.check_in_bounds(Tick::from_seconds(70.0)).unwrap_err();
     assert_eq!(err.code, "clock.outside");
     assert_eq!(err.failure, Failure::Refused);
-    assert!(err.message.contains("65.000"));
+    assert!(err.message.contains("62.000"));
     assert!(!err.next.is_empty());
 
     let err = clock
-        .set_fixed_strike("too.late", Tick::from_seconds(65.0))
+        .set_fixed_strike("too.late", Tick::from_seconds(62.0))
         .unwrap_err();
     assert_eq!(err.code, "clock.outside");
 
     // 7. clock.overrun on set_line_start
     let err = clock
-        .set_line_start("a08", Tick::from_seconds(40.5))
+        .set_line_start("l08", Tick::from_seconds(37.1))
         .unwrap_err();
     assert_eq!(err.code, "clock.overrun");
     assert_eq!(err.failure, Failure::Refused);
@@ -475,25 +470,25 @@ fn all_section_8_errors_have_code_and_next_plus_edge_nth_and_srt() {
 
     // 8. SRT export reflects line starts & moves on --ripple!
     let srt_before = clock.export_srt();
-    assert!(srt_before.contains("00:00:00,300 --> "));
-    assert!(srt_before.contains("Hogwarts was a model."));
-    assert!(srt_before.contains("00:00:45,500 --> "));
-    assert!(srt_before.contains("By the last film, every trace of that real place was gone."));
+    assert!(srt_before.contains("00:00:00,500 --> "));
+    assert!(srt_before.contains("Morning is a quiet hour."));
+    assert!(srt_before.contains("00:00:42,500 --> "));
+    assert!(srt_before.contains("By evening every cup is back on its shelf."));
 
     clock
-        .retake_from_words_file("a08", Path::new(A08_LONG), RetakeOptions { ripple: true })
+        .retake_from_words_file("l08", &voice("l08_long.json"), RetakeOptions { ripple: true })
         .unwrap();
     let srt_after = clock.export_srt();
     assert!(
-        srt_after.contains("00:00:45,640 --> "),
-        "a09 subtitle must shift by +140 ms after ripple"
+        srt_after.contains("00:00:42,640 --> "),
+        "l09 subtitle must shift by +140 ms after ripple"
     );
 
     // 9. clock.overrun into `end` even with --ripple (when film end is too short).
-    let mut short_clock = import_castle_clock();
-    short_clock.end = Tick(3_025_000); // a12 ends at 3_022_080; +6720 ripple -> 3_028_800 > 3_025_000
+    let mut short_clock = imported();
+    short_clock.end = Tick(2_841_000); // l12 ends at 2_838_006, and 6_720 later with the ripple
     let err = short_clock
-        .retake_from_words_file("a08", Path::new(A08_LONG), RetakeOptions { ripple: true })
+        .retake_from_words_file("l08", &voice("l08_long.json"), RetakeOptions { ripple: true })
         .unwrap_err();
     assert_eq!(err.code, "clock.overrun");
     assert!(err.message.contains("end"));
@@ -511,30 +506,30 @@ fn all_section_8_errors_have_code_and_next_plus_edge_nth_and_srt() {
     assert_eq!(err_schema.code, "clock.bad_schema");
 }
 
-/// Write a minimal valid 48 kHz mono 16-bit PCM WAV file of `num_samples` silent samples.
-fn write_pcm_wav(path: &Path, num_samples: u32) {
-    let data_bytes = num_samples * 2;
-    let riff_size = 36 + data_bytes;
-    let mut buf = Vec::with_capacity(44 + data_bytes as usize);
-    buf.extend_from_slice(b"RIFF");
-    buf.extend_from_slice(&riff_size.to_le_bytes());
-    buf.extend_from_slice(b"WAVE");
-    buf.extend_from_slice(b"fmt ");
-    buf.extend_from_slice(&16u32.to_le_bytes());
-    buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    buf.extend_from_slice(&1u16.to_le_bytes()); // mono
-    buf.extend_from_slice(&48_000u32.to_le_bytes()); // sample rate
-    buf.extend_from_slice(&96_000u32.to_le_bytes()); // byte rate
-    buf.extend_from_slice(&2u16.to_le_bytes()); // block align
-    buf.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
-    buf.extend_from_slice(b"data");
-    buf.extend_from_slice(&data_bytes.to_le_bytes());
-    buf.resize(44 + data_bytes as usize, 0);
-    fs::write(path, buf).unwrap();
+/// Writes one channel of 16 bit samples.
+fn write_wav(path: &Path, rate: u32, samples: &[i16]) {
+    let body: Vec<u8> = samples.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+    let mut file = Vec::with_capacity(44 + body.len());
+    file.extend_from_slice(b"RIFF");
+    file.extend_from_slice(&(36 + body.len() as u32).to_le_bytes());
+    file.extend_from_slice(b"WAVEfmt ");
+    file.extend_from_slice(&16_u32.to_le_bytes());
+    for short in [1_u16, 1] {
+        file.extend_from_slice(&short.to_le_bytes()); // plain samples, one channel
+    }
+    file.extend_from_slice(&rate.to_le_bytes());
+    file.extend_from_slice(&(2 * rate).to_le_bytes());
+    for short in [2_u16, 16] {
+        file.extend_from_slice(&short.to_le_bytes()); // bytes and bits of a sample
+    }
+    file.extend_from_slice(b"data");
+    file.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    file.extend(body);
+    fs::write(path, file).unwrap();
 }
 
 #[test]
-fn retake_from_real_audio_and_alignment_files_updates_hash_and_moves_bound_strike() {
+fn retake_from_audio_and_alignment_files_updates_hash_and_moves_bound_strike() {
     let dir = TempDir::new().unwrap();
     let takes_dir = dir.path().join("takes");
     fs::create_dir_all(&takes_dir).unwrap();
@@ -542,7 +537,7 @@ fn retake_from_real_audio_and_alignment_files_updates_hash_and_moves_bound_strik
     // Take 1: "Go now." where "now" starts at 0.50 s (relative to "G" at 0.10 s -> 0.40 s = 19,200 ticks).
     let wav1 = takes_dir.join("l01_t1.wav");
     let json1 = takes_dir.join("l01_t1.json");
-    write_pcm_wav(&wav1, 96_000); // 2.0 s
+    write_wav(&wav1, 48_000, &vec![0; 96_000]); // 2.0 s
     fs::write(
         &json1,
         r#"{
@@ -575,7 +570,7 @@ fn retake_from_real_audio_and_alignment_files_updates_hash_and_moves_bound_strik
     // Take 2: "now" starts 250 ms later (at 0.75 s -> relative 0.65 s = 31,200 ticks).
     let wav2 = takes_dir.join("l01_t2.wav");
     let json2 = takes_dir.join("l01_t2.json");
-    write_pcm_wav(&wav2, 120_000); // 2.5 s
+    write_wav(&wav2, 48_000, &vec![0; 120_000]); // 2.5 s
     fs::write(
         &json2,
         r#"{
@@ -631,8 +626,8 @@ fn clock_conc_worker_entry() {
                     .update(|c| {
                         c.set_bound_strike(
                             &sname,
-                            "a08",
-                            "tall tower",
+                            "l08",
+                            "blue bowl",
                             StrikeEdge::Start,
                             None,
                             Tick(i as i64 * 48),
@@ -645,11 +640,11 @@ fn clock_conc_worker_entry() {
         }
         "line_starts" => {
             for i in 1..=20u32 {
-                // Shift a08 start incrementally up to +50 ms (39.400 -> 39.450 s, well below a09).
-                let start = Tick::from_seconds(39.4) + Tick(i as i64 * 120);
+                // Shift l08 start incrementally up to +50 ms (36.000 -> 36.050 s, well below l09).
+                let start = Tick::from_seconds(36.0) + Tick(i as i64 * 120);
                 store
                     .update(|c| {
-                        c.set_line_start("a08", start)?;
+                        c.set_line_start("l08", start)?;
                         Ok(())
                     })
                     .unwrap_or_else(|e| panic!("line_start worker {i} failed: {e}"));
@@ -697,7 +692,7 @@ fn wait_for_clock_line(reader: &mut BufReader<impl std::io::Read>, expected: &st
 fn two_processes_updating_clock_preserve_both_strikes_and_line_starts_and_recover_killed_lock() {
     let dir = TempDir::new().unwrap();
     let clock_path = dir.path().join("clock.json");
-    let initial = import_castle_clock();
+    let initial = imported();
     let store = ClockStore::open(&clock_path);
     store.save(&initial).unwrap();
     let exe = std::env::current_exe().unwrap();
@@ -735,16 +730,16 @@ fn two_processes_updating_clock_preserve_both_strikes_and_line_starts_and_recove
     assert!(c2.wait().unwrap().success());
 
     let final_clock = store.load().unwrap();
-    // Line a08 must have process 2's final start (+2400 ticks = +50 ms).
-    let expected_a08_start = Tick::from_seconds(39.4) + Tick(2_400);
-    let a08 = final_clock.lines.iter().find(|l| l.id == "a08").unwrap();
-    assert_eq!(a08.start, expected_a08_start);
+    // Line l08 must have process 2's final start (+2400 ticks = +50 ms).
+    let expected_start = Tick::from_seconds(36.0) + Tick(2_400);
+    let l08 = final_clock.lines.iter().find(|l| l.id == "l08").unwrap();
+    assert_eq!(l08.start, expected_start);
 
-    // Every single one of process 1's 20 bound strikes must be present and resolve against a08's new start!
+    // Every single one of process 1's 20 bound strikes must be present and resolve against l08's new start!
     for i in 1..=20u32 {
         let name = Name::new(&format!("beat.s{i:02}")).unwrap();
         let resolved = final_clock.resolve_strike(&name).unwrap();
-        assert_eq!(resolved, expected_a08_start + Tick(115_200) + Tick(i as i64 * 48));
+        assert_eq!(resolved, expected_start + Tick(117_600) + Tick(i as i64 * 48));
     }
 
     // Part B: killed lock holder produces `clock.busy` while alive and does not block after death.

@@ -1,5 +1,5 @@
-//! Tests for `docs/AGENT_WORKFLOW.md` section 3-7 example, all nine council trial answers
-//! (plus round-4 doc_1 answers), Change 1 / Change 2 diffs ("what moved"), and `scene show`.
+//! Tests for `docs/AGENT_WORKFLOW.md` section 3-7 example, nine answers of a trial
+//! (and one in the final form), Change 1 / Change 2 diffs ("what moved"), and `scene show`.
 
 use rendom_core::{FilmTime, FrameRate, Name, Strikes, Tick, When};
 use rendom_layout::{
@@ -10,7 +10,6 @@ use rendom_layout::{
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::path::Path;
 
 fn extract_doc_scene() -> String {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/AGENT_WORKFLOW.md");
@@ -748,18 +747,7 @@ fn all_nine_council_trial_answers_pass_every_check() {
         ),
     ];
 
-    let refs_dir = Path::new("C:/Developer/art-engine-refs/council/trial/answers");
-
     for &(rel_path, embedded, change, second, exp_pos, exp_tgt) in cases {
-        // When the read-only council folder is present on disk, verify our embedded JSON is identical.
-        let disk_path = refs_dir.join(rel_path);
-        if disk_path.exists() {
-            let disk_val: Value =
-                serde_json::from_str(&std::fs::read_to_string(&disk_path).unwrap()).unwrap();
-            let emb_val: Value = serde_json::from_str(embedded).unwrap();
-            assert_eq!(disk_val, emb_val, "embedded copy drifted from {rel_path}");
-        }
-
         let layout = convert_trial_rel_to_final(embedded);
         let solved = solve(&layout, &time.strikes)
             .unwrap_or_else(|e| panic!("{rel_path} failed to solve: {e}"));
@@ -814,25 +802,16 @@ fn all_nine_council_trial_answers_pass_every_check() {
         );
     }
 
-    // Also verify the round-4 final-form doc_1.json files directly if present on disk.
-    for doc_file in ["codex/doc_1.json", "neon/doc_1.json"] {
-        let p = refs_dir.join(doc_file);
-        if p.exists() {
-            let text = std::fs::read_to_string(&p).unwrap();
-            let layout = LayoutScene::read(doc_file, &text).unwrap();
-            let solved = solve(&layout, &time.strikes).unwrap();
-            let check = check_layout(&solved, &time.strikes);
-            assert!(check.errors.is_empty(), "{doc_file}: {:?}", check.errors);
-            let cam = &solved.scene.shots[0].camera[0].camera;
-            assert!(
-                near_vec3(cam.pos, [-20.389, -53.019, 7.0], 0.002),
-                "{doc_file} cam pos {:?}",
-                cam.pos
-            );
-            let lawn = solved.scene.object("lawn").unwrap();
-            assert!(near_vec3(lawn.at, [3.9, 0.0, 2.025], 0.001));
-        }
-    }
+    // The same scene written in the final form.
+    let text = include_str!("../../../tests/fixtures/layout/final_form.json");
+    let layout = LayoutScene::read("final_form.json", text).unwrap();
+    let solved = solve(&layout, &time.strikes).unwrap();
+    let check = check_layout(&solved, &time.strikes);
+    assert!(check.errors.is_empty(), "{:?}", check.errors);
+    let cam = &solved.scene.shots[0].camera[0].camera;
+    assert!(near_vec3(cam.pos, [-20.389, -53.019, 7.0], 0.002), "{:?}", cam.pos);
+    let lawn = solved.scene.object("lawn").unwrap();
+    assert!(near_vec3(lawn.at, [3.9, 0.0, 2.025], 0.001));
 }
 
 #[test]
