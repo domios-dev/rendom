@@ -9,6 +9,7 @@ use rendom_scene::{FrameState, Look, Scene};
 use rendom_shader::{Compiler, ShaderSource, engine_name, engine_path, read_file};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 const ENGINE: &str = "<rendom>/render";
 
@@ -18,6 +19,22 @@ pub struct Shaders {
     compiler: Compiler,
     folder: PathBuf,
     files: BTreeMap<String, Digest>,
+    costs: Vec<Cost>,
+}
+
+/// What a shader has cost at the start of a film.
+#[derive(Debug, Clone)]
+pub struct Cost {
+    /// File and entry point.
+    pub name: String,
+    /// From Slang to SPIR-V, or out of the cache on disk.
+    pub compile: Duration,
+    /// It was in that cache.
+    pub compiled: bool,
+    /// From SPIR-V to a pipeline of the driver.
+    pub pipeline: Duration,
+    /// The driver took it from our file.
+    pub kept: bool,
 }
 
 impl Shaders {
@@ -37,6 +54,7 @@ impl Shaders {
                 .include_dir(&folder),
             folder,
             files: BTreeMap::new(),
+            costs: Vec::new(),
         }
     }
 
@@ -117,7 +135,21 @@ impl Shaders {
             })?;
             self.files.insert(self.short(path), Digest::of(&bytes));
         }
-        self.gpu.kernel(&shader).map_err(of_card)
+        let start = Instant::now();
+        let kernel = self.gpu.kernel(&shader).map_err(of_card)?;
+        self.costs.push(Cost {
+            name: shader.name,
+            compile: shader.time,
+            compiled: shader.from_cache,
+            pipeline: start.elapsed(),
+            kept: kernel.from_cache(),
+        });
+        Ok(kernel)
+    }
+
+    /// What each shader so far has cost, in the order in which they were asked for.
+    pub fn costs(&self) -> &[Cost] {
+        &self.costs
     }
 
     /// Path and content of every file that was compiled, sorted, for
