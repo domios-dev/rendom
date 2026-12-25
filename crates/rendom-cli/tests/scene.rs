@@ -1268,3 +1268,29 @@ fn bounce_motion_dry_run_preserves_maker_auto_offscreen_unifies_table_make_and_d
     // Now `probe --at 2.5` succeeds because the shot was extended with the clock!
     f6.ok("probe --at 2.5");
 }
+
+#[test]
+fn one_word_for_the_speed_is_set_checked_and_taken_away() {
+    let film = Film::empty();
+    film.ok("scene new --name quick --by anna");
+    let speed = |film: &Film| film.ok("scene show")["data"]["speed"].clone();
+    assert_eq!(speed(&film), "as the finish says", "a new film asks for nothing by itself");
+    film.ok("scene set speed auto --by anna");
+    assert_eq!(speed(&film), "auto");
+    let error = film.refused("scene set speed fast --by anna", 6, "scene.invalid_value");
+    assert!(error["message"].as_str().unwrap().contains("`auto` or `exact`"), "{error}");
+    // `exact` is stronger than the finish, and says so
+    let told = |answer: &Value| {
+        let warnings = answer["data"]["warnings"].as_array().unwrap().iter();
+        warnings.filter(|w| w["code"] == "speed.overruled").map(|w| w["message"].to_string()).collect::<String>()
+    };
+    film.ok("scene set looks.end.kind picture.finish looks.end.values.focus 1 --by anna");
+    assert_eq!(told(&film.ok("scene check")), "");
+    film.ok("scene set speed exact --by anna");
+    assert!(told(&film.ok("scene check")).contains("focus"));
+    film.ok("scene set speed null --by anna");
+    assert_eq!(speed(&film), "as the finish says");
+    assert_eq!(told(&film.ok("scene check")), "");
+    film.ok("scene undo --by anna");
+    assert_eq!(speed(&film), "exact");
+}

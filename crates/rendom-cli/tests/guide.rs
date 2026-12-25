@@ -314,6 +314,7 @@ fn overview_fits_one_screen_and_names_capabilities_steps_and_topics() {
             "looking",
             "sheets",
             "rendering",
+            "speed",
             "errors",
         ] {
             assert!(
@@ -3013,7 +3014,7 @@ fn topic_default_scopes(topic: &str) -> &'static [&'static str] {
         "dust" => &["dust", "drift"],
         "puffs" => &["puffs", "puff"],
         "backlight" => &["key", "fog"],
-        "finish" => &["finish"],
+        "finish" | "speed" => &["finish"],
         "pictures" => &["wash", "plates", "pencil", "black_plate"],
         "tables" => &["wall", "round_wall", "scatter", "dust"],
         "simulate" => &["simulate"],

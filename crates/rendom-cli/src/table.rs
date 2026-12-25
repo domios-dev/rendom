@@ -262,6 +262,11 @@ const FRAME_ERRORS: &[ErrorDoc] = &[
         when: "Two looks share a single-instance kind (light.key, light.rim, light.sky, light.moon, air.fog, picture.finish).",
     },
     ErrorDoc {
+        code: "speed.overruled",
+        failure: Failure::Refused,
+        when: "Warning: `speed` is `exact` and the finish names values that it turns off.",
+    },
+    ErrorDoc {
         code: "look.no_material",
         failure: Failure::Refused,
         when: "An object refers to a look whose kind does not start with `material.`.",

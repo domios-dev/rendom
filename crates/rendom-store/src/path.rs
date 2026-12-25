@@ -72,7 +72,7 @@ fn compact_val(v: &Value) -> String {
 const MAPS: [&str; 4] = ["parts", "looks", "tracks", "tables"];
 
 /// Other keys at the top of a file that may be missing: of a scene, and the mix of a clock.
-const MAY_BE_MISSING: [&str; 3] = ["film", "clock", "mix"];
+const MAY_BE_MISSING: [&str; 4] = ["film", "clock", "mix", "speed"];
 
 /// Collect all known entity names across `objects`, `groups`, `shots`, plus top-level keys.
 pub fn known_names(scene: &Value) -> Vec<String> {
