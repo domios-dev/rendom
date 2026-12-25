@@ -15,6 +15,7 @@ pub mod motions;
 pub mod noise;
 pub mod operator;
 pub mod simulate;
+pub mod uses;
 
 pub use copy::copy_to_points;
 pub use evaluate::{Motion, landed_rows, pieces_at, points_at, stored_pieces_at};

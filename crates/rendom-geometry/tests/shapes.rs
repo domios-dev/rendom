@@ -823,6 +823,113 @@ fn a_relief_fades_without_a_jump() {
     assert!(worst < 0.15 && worst_other < 40, "{worst} {worst_other}");
 }
 
+/// A block of slate cut into parts that lie where they were: rays meet what they meet on the whole block. Near, where its
+/// relief fades, and far away. Without the word `cut` each part would be set in there, too, and show a groove.
+#[test]
+fn cut_faces_show_no_seam() {
+    let faces = [
+        [1.0, 0.0, 0.0, 0.6],
+        [-1.0, 0.0, 0.0, 0.6],
+        [0.0, 1.0, 0.0, 0.25],
+        [0.0, -1.0, 0.0, 0.25],
+        [0.0, 0.0, 1.0, 0.3],
+        [0.0, 0.0, -1.0, 0.3],
+    ];
+    let planes = [
+        [0.9, 0.3, 0.2, 0.05],
+        [-0.5, 0.1, 0.8, 0.02],
+        [0.2, -0.9, 0.3, 0.03],
+    ];
+    let parts = |told: bool| -> Vec<Shape> {
+        let part = |sides: usize| {
+            let mut shape = Shape::from_faces(faces).with_edges(0.0, 0.0, 0.0);
+            for (i, plane) in planes.iter().enumerate() {
+                let side = if sides >> i & 1 == 1 { -1.0 } else { 1.0 };
+                shape.faces.push(plane.map(|x| x * side));
+            }
+            shape.cut = if told { vec![6, 7, 8] } else { vec![] };
+            shape
+        };
+        (0..8)
+            .map(part)
+            .filter(|shape| shape.body().is_ok())
+            .collect()
+    };
+    // all parts hold the pattern where the block holds it, and have its seed
+    let set = |list: Vec<Shape>| {
+        let count = list.len();
+        let middles: Vec<Vec3> = list.iter().map(Shape::middle).collect();
+        let anchors = middles
+            .iter()
+            .map(|m| [-m[0], -m[1], -0.3 - m[2]])
+            .collect();
+        let table = Table::default()
+            .with("id", Column::U32((1..=count as u32).collect()))
+            .with("seed", Column::U32(vec![77; count]))
+            .with("rest_place", Column::Vec3(middles))
+            .with("anchor_place", Column::Vec3(anchors))
+            .with("pattern_offset", Column::Vec3(vec![[3.0, 5.0, 7.0]; count]))
+            .with(
+                "full_size",
+                Column::Vec3(list.iter().map(Shape::size).collect()),
+            );
+        Set {
+            rest: table.pieces(ObjectId(2)).unwrap(),
+            of: (1..=count as u32).collect(),
+            list,
+        }
+    };
+    let mut dice = Dice(50_000);
+    let rays: Vec<Ray> = (0..20_000)
+        .map(|_| {
+            let from = rendom_core::math::scale(dice.way(), 3.0);
+            toward(from, dice.place([-0.6, -0.25, -0.3], [0.6, 0.25, 0.3]))
+        })
+        .collect();
+    let slate = Some(Look::defaults().slate);
+    for pixel in [3e-4, 3e-3, 6e-3, 3e-2] {
+        let ask = |set: Set| {
+            let now = set.resting();
+            let (mut hits, free) =
+                card(vec![set.pieces(slate)]).ask(now.len(), &now, pixel / 3.0, &rays, 1);
+            (hits.remove(0), free)
+        };
+        let whole = ask(set(vec![
+            Shape::from_faces(faces).with_edges(0.0, 0.0, 0.0),
+        ]));
+        let compare = |told: bool| {
+            let (hits, free) = ask(set(parts(told)));
+            let (mut met, mut elsewhere, mut turned) = (0, 0, 0);
+            for (a, b) in whole.0.iter().zip(&hits) {
+                match (a.distance >= 0.0, b.distance >= 0.0) {
+                    (true, true) => {
+                        met += 1;
+                        let far = rendom_core::math::sub(a.place, b.place);
+                        let off = rendom_core::math::dot(far, a.normal).abs();
+                        elsewhere += usize::from(off > 0.3 * pixel);
+                        turned += usize::from(rendom_core::math::dot(a.normal, b.normal) < 0.98);
+                    }
+                    (false, false) => {}
+                    _ => elsewhere += 1,
+                }
+            }
+            let shadows = whole.1.iter().zip(&free).filter(|(a, b)| a != b).count();
+            println!(
+                "pixel {pixel}, cuts told {told}: {met} met, {elsewhere} elsewhere, {turned} other normals, {shadows} other shadows"
+            );
+            (met, elsewhere, turned, shadows)
+        };
+        let (met, elsewhere, turned, shadows) = compare(true);
+        let without = compare(false);
+        assert!(met > 15_000, "{met}");
+        assert!(
+            elsewhere < 20 && turned < 40 && shadows < 20,
+            "{elsewhere} {turned} {shadows}"
+        );
+        assert!(without.1 + without.2 > 5 * (elsewhere + turned));
+    }
+}
+
 #[test]
 fn a_bad_shape_is_refused_by_name() {
     let mut open = cube();

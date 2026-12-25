@@ -10,7 +10,7 @@ use rendom_core::{
 };
 use rendom_gpu::{Format, ImageDesc, Kernel};
 use rendom_graph::{BufferId, Graph, Id, PassBuilder};
-use rendom_scene::{CameraKey, Ease, FrameState, Look as SceneLook, Object, Scene};
+use rendom_scene::{FrameState, Look as SceneLook, Object, Scene};
 use rendom_shader::ShaderSource;
 use rendom_shading::params;
 use std::collections::BTreeMap;
@@ -536,8 +536,8 @@ fn family(kind: &str) -> Option<Family> {
 }
 
 /// Pieces of one object made of a `material.pane`.
-struct Panes {
-    object: usize,
+struct Panes<'a> {
+    object: &'a Object,
     look: Name,
     rest: Vec<PieceRest>,
     moves: bool,
@@ -580,7 +580,7 @@ pub struct Look<'a> {
     /// Each material look with its family.
     families: BTreeMap<Name, Family>,
     film_looks: Vec<Name>,
-    panes: Vec<Panes>,
+    panes: Vec<Panes<'a>>,
     /// No shader of the film asks for the time.
     timeless: bool,
 }
@@ -840,20 +840,23 @@ impl<'a> Look<'a> {
             last: add(finish("LAST"))?,
         };
         let mut panes = Vec::new();
-        for (i, object) in film.scene.objects.iter().enumerate() {
+        for object in film.scene.by_name() {
             if families.get(&object.look) != Some(&Family::Pane) {
                 continue;
             }
             if let Some((table, graph)) = object.pieces() {
                 panes.push(Panes {
-                    object: i,
+                    object,
                     look: object.look.clone(),
                     rest: table.pieces(object.id())?,
                     moves: *graph != Default::default(),
                 });
             }
         }
-        let looks = film.scene.looks.values();
+        // the file of a look that nothing is made of is not compiled, and so it is not in the identity of a frame
+        let looks = film.scene.looks.iter();
+        let used = |name: &Name| film.scene.objects.iter().any(|o| o.look == *name);
+        let looks = looks.filter(|(name, _)| used(name)).map(|(_, look)| look);
         let mut theirs = looks
             .filter_map(|look| look.surface.as_ref())
             .chain(&films.air)
@@ -891,18 +894,7 @@ impl<'a> Look<'a> {
         if !wanted || !self.timeless {
             return false;
         }
-        let shot = self.film.scene.shots.iter().find(|s| s.name == state.shot);
-        let Some(shot) = shot else { return false };
-        let begun = |key: &CameraKey| {
-            let at = key.at.resolve(self.film.strikes);
-            at.is_ok_and(|at| at <= state.tick)
-        };
-        let next = shot.camera.partition_point(begun);
-        let (Some(from), Some(to)) = (next.checked_sub(1), shot.camera.get(next)) else {
-            return true;
-        };
-        let from = &shot.camera[from];
-        from.ease == Ease::Hold || from.camera == to.camera
+        rendom_scene::camera_rests(self.film.scene, self.film.strikes, state)
     }
 
     /// The buffers with values of single pieces that the looks of the film read, by name. The caller gives them in
@@ -1005,7 +997,7 @@ impl<'a> Look<'a> {
             if cast <= 0.0 || block.shading.pane.glow <= 0.0 {
                 continue;
             }
-            let object: &Object = &scene.objects[panes.object];
+            let object = panes.object;
             // what only a mirror shows is not there, so it gives no light either, and nor does what light passes by
             if object.seen == rendom_scene::Seen::Mirror || !object.casts {
                 continue;
@@ -1228,20 +1220,16 @@ impl<'a> Look<'a> {
         })
     }
 
-    /// Is light baked at this moment? Only when the value `bake` of the finish wants it, and not where the film has a
-    /// light or a field of its own, or a shader that asks for the time.
+    /// Is light baked at this moment? Only when [`wants_bake`] says so, and not where the film has a light or a field of
+    /// its own, or a shader that asks for the time.
     pub fn bakes(&self, state: &FrameState) -> bool {
-        let wanted = self.finish_values(state).is_ok_and(|v| v.1.bake >= 0.5);
-        wanted && self.timeless && self.film.scene.film.light.is_none()
+        let scene = self.film.scene;
+        wants_bake(scene, state) && self.timeless && scene.film.light.is_none()
     }
 
-    /// The name of the track that moves the light from night to dawn. All other lights must stand still for a bake,
-    /// this one need not: everything between two skies is a mix of both.
+    /// See [`dawn_track`].
     pub fn dawn_track(&self) -> Option<Name> {
-        let mut looks = self.film.scene.looks.iter();
-        let (name, _) = looks.find(|(_, look)| look.kind.as_str() == "light.sky")?;
-        let track = Name::new(&format!("{name}.dawn")).ok()?;
-        self.film.scene.tracks.contains_key(&track).then_some(track)
+        dawn_track(self.film.scene)
     }
 
     /// Calculates the light in all cells ([`first_cells`](crate::first_cells)) and writes it into `into`, `float3` for
@@ -1648,14 +1636,7 @@ impl<'a> Look<'a> {
         &self,
         state: &FrameState,
     ) -> Result<(rendom_shading::Post, kinds::Sampling), Error> {
-        let looks = &self.film.scene.looks;
-        let found = looks.iter().find(|l| l.1.kind.as_str() == "picture.finish");
-        let Some((name, look)) = found else {
-            let shading = rendom_shading::Look::default();
-            return Ok((shading.post, Own::default().finish));
-        };
-        let block = kinds::block(name, look, &state.values)?;
-        Ok((block.shading.post, block.own.finish))
+        finish_values(self.film.scene, state)
     }
 
     /// Empty sums for a picture. The value `focus` of the finish sends the samples after the first ones to where the
@@ -1974,6 +1955,34 @@ impl<'a> Look<'a> {
             share,
         })
     }
+}
+
+fn finish_values(
+    scene: &Scene,
+    state: &FrameState,
+) -> Result<(rendom_shading::Post, kinds::Sampling), Error> {
+    let mut looks = scene.looks.iter();
+    let found = looks.find(|l| l.1.kind.as_str() == "picture.finish");
+    let Some((name, look)) = found else {
+        let shading = rendom_shading::Look::default();
+        return Ok((shading.post, Own::default().finish));
+    };
+    let block = kinds::block(name, look, &state.values)?;
+    Ok((block.shading.post, block.own.finish))
+}
+
+/// Does the value `bake` of the finish ask for baked light at this moment?
+pub fn wants_bake(scene: &Scene, state: &FrameState) -> bool {
+    finish_values(scene, state).is_ok_and(|v| v.1.bake >= 0.5)
+}
+
+/// The name of the track that moves the light from night to dawn. All other lights must stand still for a bake,
+/// this one need not: everything between two skies is a mix of both.
+pub fn dawn_track(scene: &Scene) -> Option<Name> {
+    let mut looks = scene.looks.iter();
+    let (name, _) = looks.find(|(_, look)| look.kind.as_str() == "light.sky")?;
+    let track = Name::new(&format!("{name}.dawn")).ok()?;
+    scene.tracks.contains_key(&track).then_some(track)
 }
 
 fn list_lamps(g: &mut Graph, places: &[LampAt]) -> BufferId {

@@ -1,4 +1,4 @@
-//! A film brings its own attribute and its own operator: `films/motion/`. The engine knows
+//! A film brings its own attribute and its own operator: `tests/fixtures/motion/`. The engine knows
 //! nothing of either.
 
 mod common;
@@ -10,7 +10,7 @@ use rendom_scene::Scene;
 use std::path::{Path, PathBuf};
 
 fn folder() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../films/motion")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/motion")
 }
 
 fn film() -> (Scene, FilmTime) {

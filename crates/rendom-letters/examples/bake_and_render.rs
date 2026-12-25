@@ -1,5 +1,5 @@
-//! Bakes `films/letters/baked/` (with ZERO font files in `films/letters/`) and renders all
-//! visual proof deliverables into `films/letters/out/` purely from the baked files:
+//! Bakes `out/letters/baked/` (with ZERO font files in `out/letters/`) and renders all
+//! visual proof deliverables into `out/letters/out/` purely from the baked files:
 //!
 //! - `still_glow_1080x1920.png`         — target two lines standing as a glowing sign in a scene
 //! - `still_solid_shadow_1080x1920.png` — target two lines as solid 3D bevelled letters with shadow
@@ -41,13 +41,13 @@ struct ManifestFile {
 
 fn main() {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let film_dir = repo_root.join("films/letters");
+    let film_dir = repo_root.join("out/letters");
     let baked_dir = film_dir.join("baked");
     let out_dir = film_dir.join("out");
     std::fs::create_dir_all(&baked_dir).unwrap();
     std::fs::create_dir_all(&out_dir).unwrap();
 
-    // Remove any stale baked files from prior runs so films/letters/baked/ stays clean.
+    // Remove any stale baked files from prior runs so out/letters/baked/ stays clean.
     for entry in std::fs::read_dir(&baked_dir).unwrap() {
         let path = entry.unwrap().path();
         if path.is_file() {
@@ -56,7 +56,7 @@ fn main() {
     }
 
     // -------------------------------------------------------------------------
-    // Phase 1: Bake target two lines ("It isn't there\nat all.") into films/letters/baked/
+    // Phase 1: Bake target two lines ("It isn't there\nat all.") into out/letters/baked/
     // -------------------------------------------------------------------------
     let text = "It isn't there\nat all.";
     let mut bake_settings = LetteringSettings::from_preset(Preset::GlowSign);
@@ -75,7 +75,7 @@ fn main() {
     )
     .expect("bake target title");
 
-    // Verify ZERO font files exist anywhere inside films/letters/.
+    // Verify ZERO font files exist anywhere inside out/letters/.
     verify_no_font_files(&film_dir);
 
     let rel = |p: &Path| -> String {
@@ -294,7 +294,7 @@ fn verify_no_font_files(dir: &Path) {
             let low = ext.to_ascii_lowercase();
             assert!(
                 !matches!(low.as_str(), "ttf" | "otf" | "woff" | "woff2"),
-                "font file found inside films/letters/: {}",
+                "font file found inside out/letters/: {}",
                 path.display()
             );
         }

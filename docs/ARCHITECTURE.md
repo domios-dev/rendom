@@ -118,7 +118,7 @@ rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-sim rendo
 | `shape` | u32 | 0: a box; n: the n-th of the list `shapes` of the object, from 1 | a box |
 
 - All of these are **static**. An operator writes only `place`, `turn`, `size` (points: `place`, `radius`) and attributes of the film. A declaration that wants to write a static one is refused (`operator.writes_static`).
-- **Shapes.** `Build::Pieces` may hold a list `shapes` of small convex bodies (`rendom_core::Shape`): at most 32 faces, before bevels, each an outward direction and a distance. The list belongs to the object, so parts carry it along; equal shapes are stored once on the card. In a scene text a stone of the mason stands there by name and knobs, `{"stone": "corbel", "round": 0.8}` (`rendom guide list stones`); `rendom-parts` writes its faces before the scene is read. Refused are `shape.open`, `shape.not_convex` (from triangles), `shape.no_volume`, `shape.too_many_faces`, `shape.unknown`. No record on the card grows: the number lies in a buffer of its own, and only when a film has shapes.
+- **Shapes.** `Build::Pieces` may hold a list `shapes` of small convex bodies (`rendom_core::Shape`): at most 32 faces, before bevels, each an outward direction and a distance. The list belongs to the object, so parts carry it along; equal shapes are stored once on the card. In a scene text a stone of the mason stands there by name and knobs, `{"stone": "corbel", "round": 0.8}` (`rendom guide list stones`); `rendom-parts` writes its faces before the scene is read. Refused are `shape.open`, `shape.not_convex` (from triangles), `shape.no_volume`, `shape.too_many_faces`, `shape.cut`, `shape.unknown`. **Cut faces:** `cut: [2, 5]` names faces, counted from 0, along which a part was cut from a larger stone. They stay flat, without relief, bevel or chip, and the relief of the outside runs on over the seam, so parts that lie together show no joint until they move. For that the parts need the same seed, stone and pattern point, and edges of width 0. No record on the card grows: the number lies in a buffer of its own, and only when a film has shapes.
 - Points have the same, without size, turn and anchor, but with `rest_radius`. The column `full_size` tells pieces from points.
 - The check refuses a `turn` whose length is not 1 (`attribute.no_turn`); four decimals are exact enough.
 - **Object space.** In a scene or external table file, every `vec3` column whose name ends in `_place` (except `anchor_place`) is a place in the object's own unturned space, and every `turn` column whose name ends in `_turn` (except `anchor_turn`) is a turn in it — covering `rest_place`, `start_place`, `swap_place`, `rest_turn`, `swap_turn`, and any custom film columns following the rule. `Object::pieces()` and `Object::points()` add `at` and `yaw` once on the processor, so moving or turning an object carries every piece, point and flight along; `lift` stays upright, and `anchor_place`, `anchor_turn` and `pattern_offset` stay in the piece's own space. Motion, geometry and the card always receive places in the world.
@@ -126,7 +126,7 @@ rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-sim rendo
 - **A film adds a value** by adding a column with a new name. It goes to the card as its own buffer without gaps, with the row as index.
 - **A look reads it** by its name: in `film_surface`, `import names;` gives `piece_heat(hit)` for `heat`, in the type of the value, whether it stands in the table or an operator of the film writes it for each time sample. 0 where there is none: on a field, a plane, or a piece without it. `Hit` carries nothing of it. A name with two types in one film has no function. `rendom-render/src/values.rs` makes the buffers. Columns that only tell an operator of the engine how to move, such as `spin`, are not offered.
 - **"It rests" has two meanings.** `Motion::landed` speaks of places. `Motion::still` also says that no operator writes a value of the film there: a stone that lies still may go on cooling. Whoever keeps light, a bake or a picture asks `still`.
-- **The row on the card** counts through the pieces of all objects, joined in the order of the scene; columns of a film are joined in the same order. `pieces_at` answers for one object and counts from 0.
+- **The row on the card** counts through the pieces of all objects, joined in the order of the **names** of the objects (`Scene::by_name`), and so are planes and lamps; columns of a film are joined in the same order. So a picture depends on what is in the scene and not on the order of the text. A new name may change by a hair which of two touching faces is met, and the noise of lamps. `pieces_at` answers for one object and counts from 0.
 - **Order.** Rows of pieces are sorted by `arrive`, so the landed ones are always the first so many: `Motion::new(table, graph, strikes)?.landed(open, close)` counts the rows that are exactly at rest at every tick from `open` to `close`. The row is therefore not a name. Whatever has to stay the same from frame to frame uses `id` or `seed`.
 - **On the card** the built-in columns are packed: `PieceRest` (112 bytes, uploaded once), `PieceNow` (48 bytes, one per time sample), `PointRest` (48), `PointNow` (16). Size 0 means: not there. Ticks have 32 bits there, enough for twelve hours; `When::resolve` refuses a moment beyond them (`clock.outside`).
 
@@ -178,7 +178,7 @@ A `Graph` is plain data: a list of nodes, each with a stable name, its operator,
 | `grow` | opens along one `axis` out of the anchor, full at `land + arrive` | `arrive` |
 | `noise` | pushes neighbours about alike; also for points | - |
 
-- **On the card** `card::Mover` (feature `gpu`) makes one shader of a whole graph and writes the asked rows into the joined `PieceNow` buffer. The first page of `card.rs` shows it, and how a film writes an operator of its own; `films/motion/` is an example.
+- **On the card** `card::Mover` (feature `gpu`) makes one shader of a whole graph and writes the asked rows into the joined `PieceNow` buffer. The first page of `card.rs` shows it, and how a film writes an operator of its own; `tests/fixtures/motion/` is an example.
 - A film's operator has no plain version: `pieces_at` answers `operator.no_cpu_version`, and its pieces count as never landed until a `strike` or `stop` after it.
 - Operators that **create** elements (scatter, fracture, copy to points) run once, before the film, and write a new `Table`. They may fill static attributes; those in a graph may not.
 - What needs history is baked, see below.
@@ -269,7 +269,14 @@ FrameState -> for each sample: move -> build -> camera
 | `ids` | `Rg32U` | object id and piece id, sample 0; background 0, 0 |
 | `mask.<name>` | `R16F` | covered share by an object or group, all samples |
 
-**Identity.** `FrameInputs::identity()` is a SHA-256 over: frame number, scene, frame rate, strikes, all film and engine shaders, quality, caches, engine, and the way of building and tracing. The engine is named by `rendom_render::ENGINE`, a digest of its source, not of a program; so two machines with one source find each other's frames good. The digest covers the crates that decide pixels: their Rust and C++ source, shaders, build scripts, dependencies, and the versions of the libraries they use. `rendom-render/build/drawing.rs` is the one list of them, and of the crates that decide none (commands, guide, store, queue, clock, sheets, checks); a new crate must be put on one of the two, or `rendom-render/tests/drawing.rs` fails. A comment in a drawing crate counts as a change; the version of the Rust compiler does not. For the same reason every path in a scene is relative to it, with `/`, and spelled as the file is (`scene.path`). `rendom-jobs` gets its 32 bytes and behind them the name of the engine, so `render`, `render --dry-run` and `job status` can say how many frames another version of the engine has drawn. To finish a film as it was begun, keep the program that began it (`tools/pack.py`); `rendom doctor` names the version of a program. For many frames ask `FrameInputs::film()` once and it for each `frame(number)`: the same values, but the scene is read only once. Driver and card are written beside the frame, not into the identity. The queue gets the identities of `FrameInputs::identities(frames)`: the same, but of the strikes only what a frame uses (`rendom-render/src/uses.rs`): camera, shot and tracks at its samples and beside them, the keys of its shot, and the strikes of each object whose pieces do not all rest while the shutter is open. So a moved strike makes only those frames outdated, and a changed scene value still **every** frame of the film. `job.json` lists the shader files, so `--dry-run` and `job status` calculate the same without the card.
+**Identity.** `FrameInputs::identities(frames)` gives the queue a SHA-256 for each frame, over the **values the frame is calculated from** while its shutter is open, never over the text of the scene (`rendom-render/src/uses.rs`). The rule is never wrongly current: in doubt a value counts, and "used" is enough, "seen" is not asked. The engine is named by `rendom_render::ENGINE`, a digest of its source, not of a program; so two machines with one source find each other's frames good. The digest covers the crates that decide pixels: their Rust and C++ source, shaders, build scripts, dependencies, and the versions of the libraries they use. `rendom-render/build/drawing.rs` is the one list of them, and of the crates that decide none (commands, guide, store, queue, clock, sheets, checks); a new crate must be put on one of the two, or `rendom-render/tests/drawing.rs` fails. A comment in a drawing crate counts as a change; the version of the Rust compiler does not. For the same reason every path in a scene is relative to it, with `/`, and spelled as the file is (`scene.path`). `rendom-jobs` gets its 32 bytes and behind them the name of the engine, so `render`, `render --dry-run` and `job status` can say how many frames another version of the engine has drawn. To finish a film as it was begun, keep the program that began it (`tools/pack.py`); `rendom doctor` names the version of a program. Driver and card are written beside the frame, not into the identity.
+
+- **In every frame:** number, ticks and samples; seed, quality, all shader files, caches, engine, way of tracing; camera and tracks at each sample; the looks `light.*`, `air.*`, `picture.*` and `material.pane` (a window is a lamp); the last pass; planes and fields; kind and shader of every material in use; number, shapes and `casts` of the pieces of every object.
+- **From the birth of its first piece on:** the rest of an object: its records, the values of its pieces that a look may read, `seen`, name and material.
+- **Only while it does something:** each step of a motion. `rendom_motion::uses` asks for each row and step whether it waits, moves or lies, in whole ticks; moments count only for a step that moves a row in this shutter. An object whose operators write a value of the film always counts as moving. It never compares places, because two motions that round to one place here need not do so on the card. A new operator counts as moving from `Window::from` to `Window::rest`, until it says when it `waits` and is `done`.
+- **Shaders of the film** can reach what lies in the same buffers. In a frame with a light, air, last pass, operator or visible surface of the film every object and look counts, there or not. A field may answer with any object, so with one all materials count.
+
+So a moved strike makes only those frames outdated in which something stands elsewhere, and words such as `class`, `size_reason`, `groups` and the order of the objects none. `Scene`, `Object`, `Build`, `Film`, `Look` and `FrameState` are taken apart there without `..`: a new field does not compile before somebody says who uses it. `FrameInputs::film()` and `identity()` are coarser, over the whole scene; the memory of light and the bake use them inside one process. `job.json` lists the shader files, so `--dry-run` and `job status` calculate the same without the card.
 
 **Errors.** `Error` has `code`, `message`, `next`, and `file` and `line` where they apply; `more` holds further failures of the same run. **Codes are lower case with a dot: `scene.unknown_name`.** One exception on standard output: `rendom` alone, `guide` and `help` print plain text, and the envelope with `--json`. `Envelope` writes `{ok, command, data, next}` or `{ok: false, command, error}`. Exit codes: 0 good, 2 usage, 3 not found, 4 conflict, 5 engine, 6 refused by a check. Crates without `rendom-core` have their own error types with code, message and next step; `rendom-render` and `rendom-cli` translate them, each in one file.
 
@@ -314,18 +321,18 @@ As they are on main.
 
 ```text files
 first-frame: crates/rendom-render/** crates/rendom-cli/Cargo.toml crates/rendom-cli/src/still.rs crates/rendom-cli/tests/still.rs
-motion: crates/rendom-motion/** films/motion/**
+motion: crates/rendom-motion/** tests/fixtures/motion/**
 geometry: crates/rendom-geometry/**
 look: crates/rendom-look/**
-film: crates/rendom-scene/** films/tower/make_tower.py films/tower/tower.scene.json films/tower/time.json films/tower/shaders/**
+film: crates/rendom-scene/** tests/fixtures/tower/**
 operations: crates/rendom-cli/src/commands/** crates/rendom-cli/tests/commands/** crates/rendom-cli/tests/commands.rs
 layout: crates/rendom-layout/**
 clock-and-revisions: crates/rendom-clock/** crates/rendom-store/**
 sheets: crates/rendom-sheet/**
 guide: crates/rendom-cli/src/main.rs crates/rendom-cli/src/table.rs crates/rendom-cli/src/guide.rs crates/rendom-cli/src/guide/** crates/rendom-cli/tests/guide.rs docs/guide/**
-kit: crates/rendom-kit/** films/kit/**
+kit: crates/rendom-kit/**
 parts: crates/rendom-parts/**
-letters: crates/rendom-letters/** films/letters/**
+letters: crates/rendom-letters/**
 ```
 
 | Worker | Test command | Start from |
@@ -334,13 +341,13 @@ letters: crates/rendom-letters/** films/letters/**
 | motion | `cargo test -p rendom-motion --features gpu` | `operator.rs`, `evaluate.rs` |
 | geometry | `cargo test -p rendom-geometry` | `piece.slang`, `hit.slang`, `pieces_at` as mover |
 | look | `cargo test -p rendom-look` | `Hit`, `Surface`, `looks`, fixture |
-| film | `cargo test -p rendom-scene` | `scene.rs`, `state.rs`, the tables in `films/tower/` |
+| film | `cargo test -p rendom-scene` | `scene.rs`, `state.rs`, the tables in `tests/fixtures/tower/` |
 | operations | `cargo test -p rendom-cli --test commands` | `Envelope`, `FrameInputs`, `rendom-jobs` |
 | layout | `cargo test -p rendom-layout` | `Scene`, `FrameState`, `Camera::screen` |
 | clock and revisions | `cargo test -p rendom-store -p rendom-clock` | `FilmTime`, `When`, `Error` |
 | sheets | `cargo test -p rendom-sheet` | `Image`, layer `ids` |
 | guide | `cargo test -p rendom-cli --test guide` | `rendom frame`, `Envelope`; its first commit, the table of commands, also changes `commands/mod.rs` |
-| kit | `cargo test -p rendom-kit` | `film.slang`, the field in `films/tower/shaders/`, own film with a distance file |
+| kit | `cargo test -p rendom-kit` | `film.slang`, the field in `tests/fixtures/tower/shaders/`, own film with a distance file |
 | parts | `cargo test -p rendom-parts` | `docs/AGENT_WORKFLOW.md` section 3, `rendom-layout`, the tables of the tower; its one key for the ring lies in `rendom-layout` |
 | letters | `cargo test -p rendom-letters` | `film.slang`, `Table` |
 
@@ -354,7 +361,7 @@ letters: crates/rendom-letters/** films/letters/**
 
 **First frame (AE-22).** The command is `rendom frame`. It needs a time file: `--time FILE`, or `time.json` beside the scene. Frame 0 shows the box still waiting; use frame 20 (in flight) and 24 (landed). Compare memory through the `fields` in `rendom_shader::Layout`. Parts of a frame are core, motion, scene, shader, gpu, graph, render, image, output, check, cli; not cache and jobs. The simple passes of section 7 live in `rendom-render/slang/`: rays, hits and looks in separate shaders from the start. Leave `src/points.rs` as an empty slot. Create `names`.
 
-**Motion (AE-12).** Test command with `--features gpu`. The draft's arc and turn are now `lift` and `spin`. `Motion::landed(open, close)` is right for every motion, also for a fall after the landing; `landed_rows` means "for the rest of the film". Arrival times are relative to a strike. The own film folder of the fixture is `films/motion/`. Copy to points writes a table before the film.
+**Motion (AE-12).** Test command with `--features gpu`. The draft's arc and turn are now `lift` and `spin`. `Motion::landed(open, close)` is right for every motion, also for a fall after the landing; `landed_rows` means "for the rest of the film". Arrival times are relative to a strike. The own film folder of the fixture is `tests/fixtures/motion/`. Copy to points writes a table before the film.
 
 **Geometry (AE-5).** Add: the second structure for landed pieces; the plane as a third kind of thing; bevels stay inside the box. "Time samples" are the samples of section 8. The mover of the fixtures is `pieces_at`. Rays and hits are buffers between passes; a second pass answers shadow rays.
 
@@ -362,7 +369,7 @@ letters: crates/rendom-letters/** films/letters/**
 
 **Film (AE-7).** Revisions are gone from here; they are in `rendom-store`. `rendom scene validate` does not exist: use `Scene::read` in a test. From the layout tables: sort stones by arrival; write `arrive` as ticks before `tower.hit` (frame 96); one object for each of the three materials, together in the group `tower`; spin and lift as columns; panes as pieces with a track `window_light`; the core as a distance field that rises. The tables themselves belong to the layout designer. Strikes for the checks are a plain list of ticks.
 
-**Operations (AE-8).** Files `src/commands/` and tests only; `main.rs` calls them already. Every scene change makes all frames outdated. Finish a frame's ticket after its file is written.
+**Operations (AE-8).** Files `src/commands/` and tests only; `main.rs` calls them already. Finish a frame's ticket after its file is written.
 
 **Layout (AE-24).** `Group` with `scale`, and the plain `Object`, exist in `rendom-scene`; own only relations and wishes. The result must have a `looks` entry for each `look`; the example in section 3 has none, so give defaults. `clock` in the example's text is not a key of the plain scene. A thing of many pieces has its built-up box at any time, so `place.floating` needs no knowledge of flights.
 
@@ -370,7 +377,7 @@ letters: crates/rendom-letters/** films/letters/**
 
 **Sheets (AE-25).** On main. Names for the id layer come from the scene: name and `ObjectId`; object is the first channel, piece the second.
 
-**Later tasks.** *Agent commands (AE-26)*: relations become places in the CLI, by a call to `rendom-layout` before `rendom-scene`; no change in the scene crate. A strike makes only the frames outdated that use it; a finer identity for the rest of the scene is a task of its own. *Dust (AE-13)*: `rendom-dust` and `rendom-render/src/points.rs`. *Operators (AE-14)*: scatter and fracture run before the film. *Simulation (AE-15)*: also writes the cache's writer. *Shading (AE-20)*: its input is `pattern_point + pattern_offset`.
+**Later tasks.** *Agent commands (AE-26)*: relations become places in the CLI, by a call to `rendom-layout` before `rendom-scene`; no change in the scene crate. *Dust (AE-13)*: `rendom-dust` and `rendom-render/src/points.rs`. *Operators (AE-14)*: scatter and fracture run before the film. *Simulation (AE-15)*: also writes the cache's writer. *Shading (AE-20)*: its input is `pattern_point + pattern_offset`.
 
 ## 11. Worked example: the tower's flying stones
 

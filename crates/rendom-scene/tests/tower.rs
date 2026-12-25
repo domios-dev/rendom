@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 fn tower_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../films/tower")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tower")
 }
 
 fn load_tower() -> (Scene, FilmTime) {
@@ -82,7 +82,7 @@ fn tower_scene_is_short_validates_and_matches_tables_row_by_row() {
         );
     }
 
-    // Compare ALL 3,141 stones row by row against films/tower/stones.csv.
+    // Compare ALL 3,141 stones row by row against tests/fixtures/tower/stones.csv.
     let stones_csv = read_csv("stones.csv");
     assert_eq!(stones_csv.len(), 3141);
     let tower_hit = time.strikes.0[&Name::new("tower.hit").unwrap()].0;
@@ -197,7 +197,7 @@ fn tower_scene_is_short_validates_and_matches_tables_row_by_row() {
         assert_eq!(table.i32s("arrive").unwrap()[*r] as i64, expected_arrive);
     }
 
-    // Compare ALL 30 window panes row by row against films/tower/panes.csv.
+    // Compare ALL 30 window panes row by row against tests/fixtures/tower/panes.csv.
     let panes_csv = read_csv("panes.csv");
     assert_eq!(panes_csv.len(), 30);
     assert_eq!(
@@ -698,7 +698,7 @@ fn timeline_gives_strikes_and_cuts_as_plain_ticks_including_frame_96() {
 }
 
 // ---------------------------------------------------------------------------
-// Plain CPU mirror of films/tower/shaders/field.slang for core & rock SDF checks
+// Plain CPU mirror of tests/fixtures/tower/shaders/field.slang for core & rock SDF checks
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]

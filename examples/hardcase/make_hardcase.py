@@ -1,11 +1,11 @@
 """The hard case: the finished tower at night, 100,000 stones in flight around it and 2,000,000 lit grains of dust.
 
-    python films/hardcase/make_hardcase.py                               writes hardcase.scene.json, tables/ and shaders/ here
-    python films/hardcase/make_hardcase.py --stones 1000000 --points 0   a limit: writes stones1000000_points0.scene.json
-    python films/hardcase/make_hardcase.py --still                       everything rests but the camera: a test of steadiness
-    rendom render final --scene films/hardcase/hardcase.scene.json   48 frames
+    python examples/hardcase/make_hardcase.py                               writes hardcase.scene.json, tables/ and shaders/ here
+    python examples/hardcase/make_hardcase.py --stones 1000000 --points 0   a limit: writes stones1000000_points0.scene.json
+    python examples/hardcase/make_hardcase.py --still                       everything rests but the camera: a test of steadiness
+    rendom render final --scene examples/hardcase/hardcase.scene.json   48 frames
 
-Needs numpy. The tower comes from films/tower. All sizes in metres.
+Needs numpy. The tower comes from tests/fixtures/tower. All sizes in metres.
 """
 import argparse, json, shutil, sys
 from pathlib import Path
@@ -128,15 +128,15 @@ def main():
     asked = words.parse_args()
     dice = np.random.default_rng(1868)
 
-    scene = json.loads((ROOT / "films/tower/tower.scene.json").read_text())
+    scene = json.loads((ROOT / "tests/fixtures/tower/tower.scene.json").read_text())
     for folder in ("tables", "shaders"):
         (HERE / folder).mkdir(exist_ok=True)
-    shutil.copyfile(ROOT / "films/tower/shaders/field.slang", HERE / "shaders/field.slang")
+    shutil.copyfile(ROOT / "tests/fixtures/tower/shaders/field.slang", HERE / "shaders/field.slang")
     for thing in scene["objects"]:
         for step in thing["build"].get("operators", []):
             step["set"]["land"] = "tower.stood"
         if "table" in thing["build"]:
-            columns = json.loads((ROOT / "films/tower" / thing["build"]["table"]["file"]).read_text())["columns"]
+            columns = json.loads((ROOT / "tests/fixtures/tower" / thing["build"]["table"]["file"]).read_text())["columns"]
             columns.pop("birth", None)      # the tower stands from the first frame on
             thing["build"]["table"] = table(thing["name"], {n: next(iter(c.items())) for n, c in columns.items()})
 
