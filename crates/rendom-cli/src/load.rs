@@ -17,9 +17,21 @@ use std::path::Path;
 /// Unfolds any `"preset": "<name>"` entries inside `"looks"` into plain `{"kind": ..., "values": {...}}`
 /// before `rendom-parts`, `rendom-layout`, or `rendom-scene` reads the JSON.
 ///
-/// Overrides may sit under `"values"` or directly beside `"preset"`; explicit values always win
-/// over the preset's defaults. Returns `true` if at least one preset was unfolded.
+/// Precedence from weak to strong: material defaults < preset < compound knob set by hand (`soaked`)
+/// < fine value set by hand. Overrides may sit under `"values"` or directly beside `"preset"`.
+/// A look with a preset alone keeps its exact unfolded values. Returns `true` if at least one preset
+/// was unfolded.
 pub fn unfold_presets(scene: &mut Value) -> Result<bool, Error> {
+    let soaked_tracks: std::collections::BTreeSet<String> = scene
+        .get("tracks")
+        .and_then(Value::as_object)
+        .map(|tracks| {
+            tracks
+                .keys()
+                .filter_map(|k| k.strip_suffix(".soaked").map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
     let Some(looks) = scene.get_mut("looks").and_then(Value::as_object_mut) else {
         return Ok(false);
     };
@@ -69,7 +81,7 @@ pub fn unfold_presets(scene: &mut Value) -> Result<bool, Error> {
             continue;
         }
 
-        let mut merged = preset.values_json();
+        let mut hand_values = serde_json::Map::new();
         if let Some(explicit) = map.get("values") {
             let Some(explicit_map) = explicit.as_object() else {
                 errors.push(Error::new(
@@ -81,7 +93,7 @@ pub fn unfold_presets(scene: &mut Value) -> Result<bool, Error> {
                 continue;
             };
             for (k, v) in explicit_map {
-                merged.insert(k.clone(), v.clone());
+                hand_values.insert(k.clone(), v.clone());
             }
         }
         // Overrides written directly beside `"preset"` also apply on top of the preset defaults.
@@ -89,7 +101,26 @@ pub fn unfold_presets(scene: &mut Value) -> Result<bool, Error> {
             if matches!(k.as_str(), "preset" | "kind" | "surface" | "values") {
                 continue;
             }
-            merged.insert(k.clone(), v.clone());
+            hand_values.insert(k.clone(), v.clone());
+        }
+
+        let mut merged = preset.values_json();
+        // A preset must not lock a compound knob set by hand: when `soaked` (> 0 or driven by a
+        // track) is set by hand on a stone preset, preset-supplied fine fields controlled by
+        // `soaked` yield to `soaked`, while fine values written by hand still win over `soaked`.
+        let hand_soaked_active = matches!(preset.kind, "material.slate" | "material.rock")
+            && (hand_values
+                .get("soaked")
+                .and_then(Value::as_f64)
+                .is_some_and(|v| v > 0.0)
+                || soaked_tracks.contains(look_name.as_str()));
+        if hand_soaked_active {
+            for field in rendom_shading::params::SOAKED_FIELDS {
+                merged.remove(*field);
+            }
+        }
+        for (k, v) in hand_values {
+            merged.insert(k, v);
         }
 
         let mut unfolded = serde_json::Map::new();

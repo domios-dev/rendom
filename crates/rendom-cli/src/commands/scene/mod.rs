@@ -2,6 +2,7 @@
 
 mod change;
 mod hook;
+mod motion;
 mod read;
 mod together;
 
@@ -239,6 +240,36 @@ const STALE: ErrorDoc = ErrorDoc {
     when: "Stones are out of date; the answer names the command that makes them anew.",
 };
 
+const UNKNOWN_OPERATOR: ErrorDoc = ErrorDoc {
+    code: "operator.unknown",
+    failure: Failure::NotFound,
+    when: "No built-in operator has this name; the answer gives the nearest ones.",
+};
+
+const UNKNOWN_KNOB: ErrorDoc = ErrorDoc {
+    code: "knob.unknown",
+    failure: Failure::Refused,
+    when: "The operator has no key of this name; the answer gives the nearest right one.",
+};
+
+const OUTSIDE_KNOB: ErrorDoc = ErrorDoc {
+    code: "knob.outside",
+    failure: Failure::Refused,
+    when: "A value lies outside its allowed range or choices.",
+};
+
+const OPERATOR_PARAM: ErrorDoc = ErrorDoc {
+    code: "operator.parameter",
+    failure: Failure::Refused,
+    when: "A required moment such as land or at is missing.",
+};
+
+const NODE_TWICE: ErrorDoc = ErrorDoc {
+    code: "operator.node_twice",
+    failure: Failure::Conflict,
+    when: "A motion node of this name already exists on the thing.",
+};
+
 pub const COMMANDS: &[Command] = &[
     Command {
         path: &["scene", "check"],
@@ -396,7 +427,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["scene", "new"],
         topic: "changing",
-        summary: "Begin a scene: from a file or a text, or with a first ground, light and shot.",
+        summary: "Start a new scene from a file, JSON, or a default stage.",
         usage: "rendom scene new [FILE|JSON] [--name NAME] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
         args: &[
             Arg {
@@ -441,7 +472,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["scene", "set"],
         topic: "changing",
-        summary: "Change values; all pairs of one call are one revision. null takes a key away.",
+        summary: "Change values in one revision; null removes a key.",
         usage: "rendom scene set NAME.KEY VALUE [NAME.KEY VALUE...] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
         args: &[
             Arg {
@@ -582,7 +613,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["scene", "copy"],
         topic: "changing",
-        summary: "A second one, placed in the words of the scene; of a group everything inside.",
+        summary: "Copy an object or group and place it.",
         usage: "rendom scene copy NAME NEW [--set] [KEY=VALUE...] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
         args: &[
             Arg {
@@ -961,7 +992,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["scene", "split"],
         topic: "changing",
-        summary: "Make objects of the copies of a repeat; of a thing without repeat, of the members of its part.",
+        summary: "Turn repeat copies or part members into separate objects.",
         usage: "rendom scene split NAME [--all] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
         args: &[
             Arg {
@@ -1011,7 +1042,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["scene", "apply"],
         topic: "changing",
-        summary: "Many changes as one revision, all or none; one command in each line. With --dry-run --sheet draws before and after.",
+        summary: "Run many scene commands as one revision; --dry-run --sheet compares before/after.",
         usage: "rendom scene apply FILE|-|LINE [LINE...] [--sheet] [--at T] [--quality NAME] [--samples N] [--out FILE] [--again] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
         args: &[
             Arg {
@@ -1366,12 +1397,221 @@ pub const COMMANDS: &[Command] = &[
         needs_gpu: false,
         run: Action::Json(|rest| run("undo", rest, together::undo)),
     },
+    Command {
+        path: &["scene", "motion", "add"],
+        topic: "motions",
+        summary: "Add motion to a box, group, part, repeat or pieces.",
+        usage: "rendom scene motion add TARGET OPERATOR [KEY=VALUE...] [--name NODE] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
+        args: &[
+            Arg {
+                name: "<target>",
+                value: "",
+                required: true,
+                unit: "object, group, part user, repeat or piece table",
+                default: "none (required)",
+                about: "What moves.",
+            },
+            Arg {
+                name: "<operator>",
+                value: "",
+                required: true,
+                unit: "arrival, hang, strike, stop, fall, swap, grow or noise",
+                default: "none (required)",
+                about: "Which motion operator from `rendom guide list operators`.",
+            },
+            Arg {
+                name: "[key=value...]",
+                value: "",
+                required: false,
+                unit: "land=beat flight=0.8 from=[6,-4,12] spin=[1,0.5,-1] spread=1",
+                default: "operator defaults",
+                about: "Operator knobs and start values; `from` is metres [right, away from the camera, up] from rest.",
+            },
+            Arg {
+                name: "--name",
+                value: "NODE",
+                required: false,
+                unit: "node name",
+                default: "fly for arrival, else the operator name",
+                about: "Stable name of this motion node, used by `scene motion set` and `rm`.",
+            },
+            BY,
+            BASE_REV,
+            EXPECT_REV,
+            DRY_RUN,
+            SCENE,
+            TIME,
+        ],
+        example: Example {
+            command: "rendom scene motion add still_box arrival land=1.0 flight=0.8 from=[6,-4,12] spin=[1,0.5,-1] --by anna --dry-run",
+            needs_gpu: false,
+            expect: "data.motion with first/last moving frame, start_screen, seen_by_camera, units, warnings, and data.rev.",
+        },
+        errors: &[
+            NO_NAME,
+            NO_FILE,
+            UNKNOWN_NAME,
+            UNKNOWN_OPERATOR,
+            UNKNOWN_KNOB,
+            OUTSIDE_KNOB,
+            OPERATOR_PARAM,
+            NODE_TWICE,
+            UNKNOWN_STRIKE,
+            CONFLICT,
+            REV_CONFLICT,
+            HELD,
+            LOCKED,
+            MEMBER,
+        ],
+        next: "Draw a mid-flight frame or inspect with `rendom scene motion show TARGET`.",
+        needs_gpu: false,
+        run: Action::Json(|rest| run_path(&["scene", "motion", "add"], rest, motion::add)),
+    },
+    Command {
+        path: &["scene", "motion", "show"],
+        topic: "motions",
+        summary: "Show motion nodes, moving frames and visibility.",
+        usage: "rendom scene motion show [TARGET] [--scene FILE] [--time FILE]",
+        args: &[
+            Arg {
+                name: "[target]",
+                value: "",
+                required: false,
+                unit: "object or group name",
+                default: "every moving object",
+                about: "What to inspect.",
+            },
+            SCENE,
+            TIME,
+        ],
+        example: Example {
+            command: "rendom scene motion show",
+            needs_gpu: false,
+            expect: "data.moving (or data.nodes and data.motion with frames, start_screen, seen_by_camera and warnings).",
+        },
+        errors: &[
+            NO_SCENE,
+            UNKNOWN_NAME,
+            UNKNOWN_STRIKE,
+        ],
+        next: "Adjust a knob with `rendom scene motion set TARGET.NODE.KEY VALUE`.",
+        needs_gpu: false,
+        run: Action::Json(|rest| run_path(&["scene", "motion", "show"], rest, motion::show)),
+    },
+    Command {
+        path: &["scene", "motion", "set"],
+        topic: "motions",
+        summary: "Change knobs on a motion node.",
+        usage: "rendom scene motion set TARGET.NODE.KEY VALUE [TARGET.NODE.KEY VALUE...] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
+        args: &[
+            Arg {
+                name: "<target.node.key>",
+                value: "",
+                required: true,
+                unit: "path: lantern.fly.flight, lantern.fly.from, stones.fly.spread",
+                default: "none (required)",
+                about: "Which target, motion node and key to change.",
+            },
+            Arg {
+                name: "<value>",
+                value: "",
+                required: true,
+                unit: "number, [x,y,z], word, or moment",
+                default: "none (required)",
+                about: "The new value.",
+            },
+            BY,
+            BASE_REV,
+            EXPECT_REV,
+            DRY_RUN,
+            SCENE,
+            TIME,
+        ],
+        example: Example {
+            command: "rendom scene motion set flying_box.fly.flight 0.5 --by anna --dry-run",
+            needs_gpu: false,
+            expect: "data.changed, data.motion with updated frames and visibility, and data.rev.",
+        },
+        errors: &[
+            NO_NAME,
+            NO_FILE,
+            UNKNOWN_NAME,
+            UNKNOWN_KNOB,
+            OUTSIDE_KNOB,
+            UNKNOWN_STRIKE,
+            CONFLICT,
+            REV_CONFLICT,
+            HELD,
+            LOCKED,
+            MEMBER,
+        ],
+        next: "Inspect with `rendom scene motion show TARGET` or draw a frame.",
+        needs_gpu: false,
+        run: Action::Json(|rest| run_path(&["scene", "motion", "set"], rest, motion::set)),
+    },
+    Command {
+        path: &["scene", "motion", "rm"],
+        topic: "motions",
+        summary: "Remove motion from a target.",
+        usage: "rendom scene motion rm TARGET [NODE] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
+        args: &[
+            Arg {
+                name: "<target>",
+                value: "",
+                required: true,
+                unit: "object or group name",
+                default: "none (required)",
+                about: "What loses its motion.",
+            },
+            Arg {
+                name: "[node]",
+                value: "",
+                required: false,
+                unit: "motion node name",
+                default: "all motion nodes on target",
+                about: "Remove only this node and reconnect the remaining chain.",
+            },
+            BY,
+            BASE_REV,
+            EXPECT_REV,
+            DRY_RUN,
+            SCENE,
+            TIME,
+        ],
+        example: Example {
+            command: "rendom scene motion rm flying_box --by anna --dry-run",
+            needs_gpu: false,
+            expect: "data.changed and data.rev.",
+        },
+        errors: &[
+            NO_NAME,
+            NO_FILE,
+            UNKNOWN_NAME,
+            CONFLICT,
+            REV_CONFLICT,
+            HELD,
+            LOCKED,
+            MEMBER,
+        ],
+        next: "The way back: rendom scene undo.",
+        needs_gpu: false,
+        run: Action::Json(|rest| run_path(&["scene", "motion", "rm"], rest, motion::rm)),
+    },
 ];
 
 /// The command `scene <verb>`.
 fn command(verb: &str) -> &'static Command {
-    let found = COMMANDS.iter().find(|command| command.path[1] == verb);
+    let found = COMMANDS
+        .iter()
+        .find(|command| command.path.len() == 2 && command.path[1] == verb);
     found.expect("every verb stands in the table")
+}
+
+fn command_path(path: &[&str]) -> &'static Command {
+    COMMANDS
+        .iter()
+        .find(|command| command.path == path)
+        .expect("every path stands in the table")
 }
 
 type Answer = Result<(Value, Vec<String>), Error>;
@@ -1382,6 +1622,21 @@ fn run(
     work: fn(&Words) -> Answer,
 ) -> Envelope {
     let command = command(verb);
+    match Words::read(command, rest) {
+        Ok(words) => words.envelope(command.name(), work(&words)),
+        Err(error) => Envelope {
+            command: command.name(),
+            result: Err(error),
+        },
+    }
+}
+
+fn run_path(
+    path: &[&str],
+    rest: &[String],
+    work: fn(&Words) -> Answer,
+) -> Envelope {
+    let command = command_path(path);
     match Words::read(command, rest) {
         Ok(words) => words.envelope(command.name(), work(&words)),
         Err(error) => Envelope {
