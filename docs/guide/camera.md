@@ -1,49 +1,35 @@
 # Camera and Shots
 
-A film is a list of ordered shots that do not overlap. Each shot has a camera. Say what it shall show, and it finds its own place; or give its place yourself.
+Frame a subject by screen wishes or move the camera along keyframes inside non-overlapping shots.
 
-## Example: a camera from wishes
+## Example
 
-```sh
-rendom scene set main.camera '{"eye_z":2.2,"vfov":34,"want":{"cube":{"height":20,"x":60},"horizon_y":45}}' --by anna
-rendom camera solve main
+```sh gpu
+rendom scene new --name framing --by anna
+rendom clock set end 2 --by anna
+rendom scene add keep class=tower size=[10,10,30] on=ground --by anna
+rendom scene set s1.camera "{}" s1.camera.eye_z 14 s1.camera.vfov 34 s1.camera.want.keep.height 55 --by anna
+rendom frame --scene scene.json --at 0f
 ```
 
 ```json expect
-{"ok": true, "command": "camera solve", "data": {"shot": "main", "pos": [0, 0, 0], "target": [0, 0, 0], "vfov": 34, "wishes": [{"what": "cube.height", "asked": 20, "got": 20}]}}
+{"ok": true, "command": "frame", "data": {"frame": 0, "check": {"verdict": "pass"}}}
 ```
 
-- `want`: one thing or one group (`rendom scene add castle members='["main","west"]'`), and what of the picture it shall take. `height`: how high it is there. `x`: where its middle is. `horizon_y`: where the horizon is, from the top (45 if left out).
-- **The picture runs from 0 to 100**: `x` from left to right, `y` from top to bottom. All commands count so.
-- `eye_z`: height of the camera in metres. `vfov`: how many degrees it sees from bottom to top (30 to 40 is a natural lens). `round` (default `0`, from the front): degrees that the camera walks round the thing, above zero to the right. `35` with a higher `eye_z` is a three-quarter view: `rendom scene set main.camera.round 35 main.camera.eye_z 4 --by anna`.
+## Five values
 
-**The edge.** A wide thing can meet its wishes and still be cut at the sides. `rendom camera solve` then answers `cut_by_the_edge` with the height that fits.
+- `s1.camera.want.<name>.height` / `x`: screen height (`0..100`) and horizontal centre (`0` left, `50` middle, `100` right); `s1.camera.want.horizon_y` (default `45`).
+- `s1.camera.round` (default `0` deg): `0` straight front, `+30` walks right for three-quarter view, `-30` walks left.
+- `s1.camera.eye_z`: camera height in `[right, away from the camera, up]` metres (`2` eye level, `14` high overview).
+- `s1.camera.vfov`: vertical lens angle in degrees (required on wish cameras; `24` telephoto, `34` natural, `55` wide).
+- `s1.shutter` (default `0`): motion-blur share per frame (`0` sharp freeze, `0.5` filmic blur).
 
-**A wish is kept.** If the thing becomes larger, the camera goes back, and it stays as high in the picture. The answer of a change says so (`cameras_moved`, `wishes_kept`). To show the new size, change the wish: `rendom scene set main.camera.want.cube.height 26 --by anna`; the answer names the largest height that fits.
+What is there already: `rendom scene show`. Check where wishes land (read-only): `rendom camera solve s1`. Keyframes (`pos`, `target`, `ease`, `focus`, `aperture`, `shift`, `from`, `to`): `rendom help camera solve`.
 
-## Example: a camera by numbers, in motion
+## Picture
 
-```sh
-rendom scene set main.camera '[{"at":0,"pos":[0,-10,2.5],"target":[0,0,1],"vfov":34,"ease":"smooth"},{"at":2,"pos":[2,-8,2.2],"target":[0,0,1],"vfov":34}]' --by anna
-rendom scene set main.camera.0.pos.y -9 main.shutter 0.5 --by anna
-```
+Run `rendom guide camera --picture` to write `camera.png` from the example above (the 30 m tower framed at 55% height from `eye_z` 14 m).
 
-```json expect
-{"ok": true, "command": "scene set", "data": {"cameras_moved": [{"shot": "main", "pos": [[0, -10, 2.5], [0, -9, 2.5]]}]}}
-```
+## Usual mistake
 
-- `at`: seconds or a strike (`"box.hit+0.2"`), each later than the one before.
-- `pos`: place of the camera. `target`: the point in the middle of the picture, not straight above or below `pos`.
-- `focus` (default `1.0`): metres to what is sharp. `aperture` (default `0`): opening of the lens in metres; at `0` everything is sharp.
-- `shift` (default `[0, 0]`): shares of the picture height; `[0, 0.25]` shows more sky and keeps walls upright.
-- `ease` (default `"line"`): `"line"`, `"hold"`, `"smooth"`, `"in"`, `"out"` (or `"stop"`), `"spline"`.
-- Keys may have wishes too; between them the camera flies.
-
-## Shots
-
-`rendom scene add close from=2 to=4 camera.eye_z=1.5 camera.vfov=30 camera.want.cube.height=30 --by anna`
-
-- `from`, `to`: seconds or strikes. `shutter` (default `0`): share of a frame that is open; `0.5` is the usual blur of motion.
-- At `d` metres the picture is `2 * d * tan(vfov / 2)` metres high, and as wide as `frame` says.
-
-Next: `rendom guide time`, `rendom guide looking`.
+- Setting `s1.camera.eye_z` on a keyframe camera (`scene.unknown_key`): reset to wishes first with `s1.camera "{}"` in the same command (`wishes_kept`, `cut_by_the_edge`).

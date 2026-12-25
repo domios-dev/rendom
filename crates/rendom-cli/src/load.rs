@@ -207,7 +207,9 @@ impl Laid {
     ) -> Result<Self, Error> {
         let folder = folder_of(path);
         let mut unfolded = unfolded.in_folder(folder);
-        let old = rendom_parts::plan(&crate::commands::shown(path), &written, folder, &[])?.jobs;
+        let mut plan_scene = written.clone();
+        unfold_presets(&mut plan_scene)?;
+        let old = rendom_parts::plan(&crate::commands::shown(path), &plan_scene, folder, &[])?.jobs;
         let is_old = |name: &str| old.iter().any(|job| job.objects.iter().any(|o| o == name));
         let objects = unfolded.scene.get_mut("objects").and_then(Value::as_array_mut);
         for object in objects.into_iter().flatten() {
