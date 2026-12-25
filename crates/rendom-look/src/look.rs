@@ -489,7 +489,6 @@ struct Calming {
     share: f32,
     samples: u32,
     pixel: f32,
-    unused: u32,
 }
 
 /// The passes of slang/calm.slang.
@@ -2109,7 +2108,6 @@ impl<'a> Look<'a> {
                 share: calm.share,
                 samples,
                 pixel: state.camera.pixel_size(1.0, size[1]),
-                unused: 0,
             };
             let [gives, even, given, thin, row] = [
                 "light of rough mirrors",

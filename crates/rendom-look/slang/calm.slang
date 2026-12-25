@@ -6,13 +6,13 @@
 //
 // Where water is rough so many paths meet the window that no dot stands alone any more, and its streak is all grain,
 // another one in each frame. But a rough mirror shows nothing finer than its own blur. So before the dots are looked for,
-// each pixel shares its light with the mirrors as far away as a part of that blur.
+// each pixel shares its light with the mirrors as far away as a part of that blur. Close to a thing the blur is small.
 //
 // Near pixels take only as much as nobody notices; the rest of a strong dot goes far and thin. Otherwise it would show
 // as a square for one frame.
 struct Calm { uint2 size; float share; uint samples; float pixel; };     // pixel: its size one metre away
 ConstantBuffer<Calm> calm;
-StructuredBuffer<float4> mirrored;      // sum of the light in question; w: of the roughness of what mirrors it, 0: none does
+StructuredBuffer<float4> mirrored;      // sum of the light in question; w: of how rough the mirror looks for what it shows, 0: there is none
 
 static const int NEAR = 2, FAR = 16;    // pixels to each side
 static const float NOTICED = 0.1, NOTICED_DARK = 0.002;    // against the light there, and for each sample in the dark
@@ -37,6 +37,8 @@ static const float MOST = 2.0;          // of the spread, in pixels
 // `rough`: the mean over its samples.
 float spread_of(float rough) { return min(0.07 * rough * rough / calm.pixel, MOST); }
 float falls(int x, int y, float spread) { return exp(-0.5 * float(x * x + y * y) / (spread * spread)); }
+// A pixel that is water only in part, or shows something close, takes less than one like the giver.
+float takes(int2 p, float giver) { return is_mirror(p) ? min(mirrored[at(p)].w / giver, 1.0) : 0.0; }
 #endif
 
 #if SPREAD
@@ -53,7 +55,7 @@ void main(uint3 id : SV_DispatchThreadID)
     if (spread < 0.3) { gives[at(here)] = float4(own.rgb, 0.0); return; }
     float all = 0.0;
     for (int y = -ROUND; y <= ROUND; y++)
-        for (int x = -ROUND; x <= ROUND; x++) if (is_mirror(here + int2(x, y))) all += falls(x, y, spread);
+        for (int x = -ROUND; x <= ROUND; x++) all += takes(here + int2(x, y), own.w) * falls(x, y, spread);
     gives[at(here)] = float4(own.rgb / all, spread);
 }
 #endif
@@ -78,7 +80,7 @@ void main(uint3 id : SV_DispatchThreadID)
             int2 p = here + int2(x, y);
             if (!is_mirror(p)) continue;
             float4 g = gives[at(p)];
-            if (g.w > 0.0) got += g.rgb * falls(x, y, g.w);
+            if (g.w > 0.0) got += g.rgb * (takes(here, mirrored[at(p)].w) * falls(x, y, g.w));
             else if (x == 0 && y == 0) got += g.rgb;
         }
     got = lerp(own.rgb, got, calm.share);
