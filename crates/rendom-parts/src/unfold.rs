@@ -1,18 +1,21 @@
 //! Parts and repeats become ordinary objects and groups.
 
 use crate::measure::{Measure, number};
-use crate::part::{PLACE, Part, read_parts, turn_knobs};
+use crate::part::{PLACE, Part, SEED, read_parts, turn_knobs};
 use crate::place::{
     Inner, Solved, Within, carry, half_box, place_of, short, solve_inside, sources,
     stands_on_floor, way,
 };
 use crate::{Entry, entries, name_of, refused, unknown};
+use rendom_core::Table;
 use rendom_core::{Error, Name, Strikes};
 use rendom_layout::{
     CheckReport, LayoutObject, LayoutScene, SolvedLayout, check_layout, check_scene,
 };
+use rendom_scene::Build;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 /// Most copies of one repeat. More things than this are pieces of one object.
 const MOST_COPIES: u64 = 1000;
@@ -50,9 +53,69 @@ pub struct Unfolded {
     pub(crate) like: BTreeMap<String, [Measure; 3]>,
     /// For each object of the text: what it became, first and behind the last.
     pub(crate) became: Vec<std::ops::Range<usize>>,
-    file: String,
+    /// The size in metres of each object with a table that a script makes.
+    pub(crate) metres: BTreeMap<String, [f64; 3]>,
+    /// The tables that were made, as the scene lists them.
+    pub(crate) tables: Value,
+    pub(crate) file: String,
+    /// Where scripts and tables lie.
+    pub(crate) folder: Option<PathBuf>,
     lines: BTreeMap<String, u32>,
+    /// The line on which each text in quotes stands first, for names that nothing has.
+    quoted: BTreeMap<String, u32>,
     wholes: Vec<Whole>,
+}
+
+/// What a written scene was made of.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counts {
+    /// Uses of parts; each copy of a repeat counts.
+    pub parts: usize,
+    /// Objects that repeat.
+    pub repeats: usize,
+    /// Table files.
+    pub tables: usize,
+}
+
+/// Does the text of a scene need a solver: relations, parts, repeats, camera wishes or tables that
+/// scripts make? Otherwise it is a plain scene, which `rendom_scene::Scene` reads.
+pub fn is_written(scene: &Value) -> bool {
+    let has = |entry: &Entry, keys: &[&str]| keys.iter().any(|key| entry.contains_key(*key));
+    let object = |entry: &Entry| {
+        let texts = |value: &Value| {
+            value
+                .as_array()
+                .is_some_and(|v| v.iter().any(Value::is_string))
+        };
+        has(entry, &PLACE[1..])
+            || has(entry, &["part", "with", "repeat", "land", "hangs", "into"])
+            || entry.get("size").is_some_and(texts)
+            || entry
+                .get("at")
+                .and_then(Value::as_array)
+                .is_some_and(|at| at.len() == 2)
+            || entry
+                .get("build")
+                .is_some_and(|b| b.pointer("/table/made_by").is_some())
+    };
+    let wish = |camera: &Value| {
+        let keys = camera.as_object();
+        keys.is_some_and(|keys| has(keys, &["want", "eye_z", "round"]))
+    };
+    let shot = |entry: &Entry| {
+        entry.contains_key("show")
+            || match entry.get("camera") {
+                Some(Value::Array(keys)) => keys.iter().any(wish),
+                Some(Value::Object(_)) => true,
+                _ => false,
+            }
+    };
+    scene
+        .as_object()
+        .is_some_and(|root| has(root, &["parts", "tables", "clock"]))
+        || entries(scene, "objects").any(object)
+        || entries(scene, "groups").any(|group| has(group, &["centre_x", "lift"]))
+        || entries(scene, "shots").any(shot)
 }
 
 /// Reads a scene text and unfolds it. A text without parts and repeats comes through unchanged.
@@ -66,7 +129,9 @@ pub fn unfold(file: &str, text: &str) -> Result<Unfolded, Error> {
         )
         .at(file, error.line() as u32)
     })?;
-    Work::new(file, lines_of_names(text)).run(&scene)
+    let mut unfolded = Work::new(file, lines_of_names(text)).run(&scene)?;
+    unfolded.quoted = lines_of_texts(text);
+    Ok(unfolded)
 }
 
 /// The same for a scene that is already read, such as one from the store.
@@ -89,10 +154,100 @@ fn lines_of_names(text: &str) -> BTreeMap<String, u32> {
     lines
 }
 
+/// The line of each text in quotes; of `"lawn+0.3"` also that of `lawn`.
+fn lines_of_texts(text: &str) -> BTreeMap<String, u32> {
+    let mut lines = BTreeMap::new();
+    for (i, line) in text.lines().enumerate() {
+        for quoted in line.split('"').skip(1).step_by(2) {
+            let name = quoted.split(['+', '-']).next().unwrap_or_default();
+            for text in [quoted, name.trim()] {
+                lines.entry(text.to_owned()).or_insert(i as u32 + 1);
+            }
+        }
+    }
+    lines
+}
+
 impl Unfolded {
-    /// The scene as the solver takes it.
+    /// What the scene was made of.
+    pub fn counts(&self) -> Result<Counts, Error> {
+        let origins = self.made.values().filter(|origin| origin.part.is_some());
+        let parts: BTreeSet<_> = origins
+            .map(|origin| (&origin.object, origin.copy))
+            .collect();
+        let copies = self.made.values().filter(|origin| origin.copy == Some(1));
+        let repeats: BTreeSet<_> = copies.map(|origin| &origin.object).collect();
+        let files = self.table_files()?;
+        let tables: BTreeSet<_> = files.values().map(|(file, _)| file).collect();
+        Ok(Counts {
+            parts: parts.len(),
+            repeats: repeats.len(),
+            tables: tables.len(),
+        })
+    }
+
+    /// Gives an error of the solver or the check, and those inside it, the line of the text it
+    /// speaks about: that of the unknown name, else that of the first thing it names.
+    fn placed(&self, mut error: Error) -> Error {
+        let more = std::mem::take(&mut error.more);
+        if error.place.is_none() {
+            let word = |c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '/'));
+            let line = match error.code.as_str() {
+                "scene.unknown_name" => {
+                    let name = error.message.split('"').nth(1).unwrap_or_default();
+                    self.quoted.get(name)
+                }
+                _ => error.message.split(word).find_map(|name| {
+                    let object = self.made.get(name).map_or(name, |origin| &origin.object);
+                    self.lines.get(object)
+                }),
+            };
+            let line = line.copied().unwrap_or(1);
+            error = error.at(&self.file, line);
+        }
+        error.more = more.into_iter().map(|error| self.placed(error)).collect();
+        error
+    }
+
+    /// Tells the folder of the film. A scene with table files cannot be solved without it.
+    pub fn in_folder(mut self, folder: impl AsRef<Path>) -> Self {
+        self.folder = Some(folder.as_ref().to_owned());
+        self
+    }
+
+    /// The scene as the solver takes it, with its tables. If a table is not the one that script,
+    /// parameters and size ask for (`table.stale`), or its file is not the one that was made,
+    /// nothing is given.
     pub fn layout(&self) -> Result<LayoutScene, Error> {
-        serde_json::from_value(self.scene.clone()).map_err(|error| {
+        self.with_tables(self.read_tables()?)
+    }
+
+    /// The scene with these tables, by the names of their objects.
+    pub(crate) fn with_tables(
+        &self,
+        mut tables: BTreeMap<String, Table>,
+    ) -> Result<LayoutScene, Error> {
+        let mut scene = self.scene.clone();
+        let objects = scene.get_mut("objects").and_then(Value::as_array_mut);
+        for object in objects.into_iter().flatten() {
+            let name = object["name"].as_str().unwrap_or_default();
+            if tables.contains_key(name) {
+                object["build"]["table"] = json!({});
+            }
+        }
+        let mut layout = self.typed(scene)?;
+        for object in &mut layout.objects {
+            if let (Some(own), Build::Pieces { table, .. } | Build::Points { table, .. }) =
+                (tables.remove(object.name.as_str()), &mut object.build)
+            {
+                *table = own;
+            }
+        }
+        Ok(layout)
+    }
+
+    fn typed(&self, scene: Value) -> Result<LayoutScene, Error> {
+        serde_json::from_value(scene).map_err(|error| {
             // The line of the unfolded text helps nobody; the object at fault does.
             for entry in entries(&self.scene, "objects") {
                 let one = serde_json::from_value::<LayoutObject>(Value::Object(entry.clone()));
@@ -103,13 +258,18 @@ impl Unfolded {
                     return located(found, &self.file, self.lines.get(object));
                 }
             }
+            for shot in entries(&self.scene, "shots") {
+                if let Some(found) = wrong_camera(name_of(shot), &shot["camera"]) {
+                    return located(found, &self.file, self.lines.get(name_of(shot)));
+                }
+            }
             not_a_scene(error.to_string(), &error)
         })
     }
 
     /// Solves all places, sizes and cameras.
     pub fn solve(&self, strikes: &Strikes) -> Result<SolvedLayout, Error> {
-        rendom_layout::solve(&self.layout()?, strikes)
+        rendom_layout::solve(&self.layout()?, strikes).map_err(|error| self.placed(error))
     }
 
     /// The check of the layout, and in the same way the class and size of each use as a whole,
@@ -144,7 +304,7 @@ impl Unfolded {
                 class: text("class").unwrap_or_default(),
                 size: whole.size.map(|x| x as f32),
                 size_reason: text("size_reason"),
-                build: rendom_scene::Build::default(),
+                build: Build::default(),
                 ..like.clone()
             });
         }
@@ -152,7 +312,21 @@ impl Unfolded {
         // Two scales are already said of the members.
         let own = |e: &Error| e.code.starts_with("size.") && e.code != "size.scale_twice";
         report.errors.extend(sizes.filter(own));
+        let placed = |errors: &mut Vec<Error>| {
+            *errors = std::mem::take(errors)
+                .into_iter()
+                .map(|e| self.placed(e))
+                .collect();
+        };
+        placed(&mut report.errors);
+        placed(&mut report.warnings);
         report
+    }
+
+    /// The error with the line of the object it speaks about.
+    pub(crate) fn at(&self, error: Error, name: &str) -> Error {
+        let object = self.made.get(name).map_or(name, |origin| &origin.object);
+        located(error, &self.file, self.lines.get(object))
     }
 
     /// Names of the objects, without groups, that an object of the text became.
@@ -161,6 +335,48 @@ impl Unfolded {
         let of = |name: &&str| self.made.get(*name).is_some_and(|o| o.object == object);
         names.filter(of).map(str::to_owned).collect()
     }
+}
+
+/// What is wrong with the camera of a shot, by its keys. The two forms it can have hide this from
+/// the reader of the text.
+fn wrong_camera(shot: &str, camera: &Value) -> Option<Error> {
+    const KEYS: [&str; 9] = ["eye_z", "vfov", "round", "want", "pos", "target", "focus", "aperture", "shift"];
+    let (all, timed) = match camera {
+        Value::Array(keys) => (keys.iter().collect(), true),
+        one => (vec![one], false),
+    };
+    for (i, camera) in all.into_iter().enumerate() {
+        let path = if timed { format!("{shot}.camera.{i}") } else { format!("{shot}.camera") };
+        let Some(camera) = camera.as_object() else {
+            return Some(refused("scene.invalid_value", format!("{path} is no camera"), "rendom guide camera"));
+        };
+        let known = |key: &str| KEYS.contains(&key) || (timed && ["at", "ease"].contains(&key));
+        if let Some(key) = camera.keys().find(|key| !known(key)) {
+            // Words that others use for the way round the thing.
+            let asked = match key.as_str() {
+                "angle" | "azimuth" | "orbit" | "direction" | "heading" | "yaw" | "turn" => "round",
+                key => key,
+            };
+            let mut all: Vec<&str> = KEYS.to_vec();
+            if timed {
+                all.extend(["at", "ease"]);
+            }
+            let near = rendom_layout::nearest_names(asked, all.iter().copied(), all.len());
+            return Some(refused(
+                "scene.unknown_key",
+                format!("{path} has no key \"{key}\"; nearest: {}; all of them: {}", near[0], near.join(", ")),
+                "rendom guide camera; round is the way round the thing in degrees",
+            ));
+        }
+        let wrong = match timed {
+            true => serde_json::from_value::<rendom_layout::LayoutCameraKey>(camera.clone().into()).err(),
+            false => serde_json::from_value::<rendom_layout::CameraSpec>(camera.clone().into()).err(),
+        };
+        if let Some(error) = wrong {
+            return Some(refused("scene.invalid_value", format!("{path}: {error}"), "rendom guide camera"));
+        }
+    }
+    None
 }
 
 fn not_a_scene(message: String, error: &serde_json::Error) -> Error {
@@ -172,7 +388,7 @@ fn not_a_scene(message: String, error: &serde_json::Error) -> Error {
     refused(code, message, next)
 }
 
-fn located(error: Error, file: &str, line: Option<&u32>) -> Error {
+pub(crate) fn located(error: Error, file: &str, line: Option<&u32>) -> Error {
     match line {
         Some(line) if error.place.is_none() => error.at(file, *line),
         _ => error,
@@ -275,8 +491,12 @@ impl Work {
             made: BTreeMap::new(),
             like,
             became: Vec::new(),
+            metres: BTreeMap::new(),
+            tables: scene.get("tables").cloned().unwrap_or(Value::Null),
             file: self.file.clone(),
+            folder: None,
             lines: self.lines.clone(),
+            quoted: BTreeMap::new(),
             wholes: Vec::new(),
         };
         let mut objects = Vec::new();
@@ -294,9 +514,22 @@ impl Work {
             return Err(error);
         }
 
+        for object in objects
+            .iter()
+            .filter(|o| o.pointer("/build/table/made_by").is_some())
+        {
+            let name = object["name"].as_str().unwrap_or_default();
+            // Without a size the check has more to say than this.
+            if let Some(size) = self.sizes.get(name) {
+                out.metres
+                    .insert(name.to_owned(), self.all_metres(name, size)?.map(short));
+            }
+        }
+
         let mut scene = scene.clone();
         if let Some(root) = scene.as_object_mut() {
             root.remove("parts");
+            root.remove("tables");
             root.insert("objects".into(), objects.into());
             if !groups.is_empty() {
                 let list = root.entry("groups").or_insert_with(|| json!([]));
@@ -425,7 +658,9 @@ impl Work {
                 one.insert("size".into(), own.iter().map(Measure::write).collect());
                 PLACE.iter().for_each(|key| drop(one.remove(*key)));
                 one.extend(carry(&place, spot));
-                objects.push(one.into());
+                let mut one = Value::Object(one);
+                own_stones(&mut one, &copy.name)?;
+                objects.push(one);
                 continue;
             };
             let made = self.place_members(entry, &place, uses, spot, size, yaw)?;
@@ -556,6 +791,24 @@ impl Work {
         }
         Ok(made)
     }
+}
+
+/// A copy without a part has no knob `seed`, so its table gets one here.
+fn own_stones(copy: &mut Value, name: &str) -> Result<(), Error> {
+    if let Some(made_by) = copy
+        .pointer_mut("/build/table/made_by")
+        .and_then(Value::as_object_mut)
+        && let Some(with) = made_by
+            .entry("with")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+        && !with.contains_key(SEED)
+    {
+        // As large as a knob can hold, so that a script gets the same kind of number everywhere.
+        let seed = Name::new(name)?.object_id().0 % (1 << 24);
+        with.insert(SEED.into(), seed.into());
+    }
+    Ok(())
 }
 
 /// Every error by itself, without the others inside.

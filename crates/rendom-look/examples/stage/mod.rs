@@ -129,6 +129,11 @@ impl Rays for Met<'_> {
         self.0.shadow(g, rays, free, self.1, each);
         free
     }
+    fn unlit(&self, g: &mut Graph, rays: BufferId, count: u32) -> BufferId {
+        let free = g.temp_buffer("bare", 4 * u64::from(count));
+        self.0.unlit(g, rays, free, self.1, 1);
+        free
+    }
 }
 
 pub struct Picture {
@@ -237,6 +242,7 @@ impl<'a> Player<'a> {
                     rest: &o.rest,
                     stone: o.stone,
                     seen: Default::default(),
+                    casts: true,
                 })
                 .collect(),
             planes,

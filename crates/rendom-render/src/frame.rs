@@ -1,6 +1,8 @@
 //! Puts the passes of a frame together (`docs/ARCHITECTURE.md`, section 8).
 
+use crate::bake::Baker;
 use crate::error::{of_card, of_image, refused};
+use crate::memory::{Keeper, Plan, Remembered, Taken};
 use crate::parts::{Asked, Film, Moment, Parts, Pieces, World, card_tick};
 use crate::points;
 use crate::quality::Quality;
@@ -12,7 +14,7 @@ use rendom_gpu::{Device, Kernel};
 use rendom_graph::{BufferId, Graph as Passes, Readback, Report, Runner};
 use rendom_image::{ColorSpace, Frame, FrameMetadata, Image, ImageDescriptor, Layer, PixelFormat};
 use rendom_look::{Sums, styles::Kept};
-use rendom_scene::state_at;
+use rendom_scene::{FrameState, state_at};
 
 /// `Params` in `layers.slang`.
 #[repr(C)]
@@ -32,6 +34,8 @@ pub struct Renderer<'a> {
     parts: Parts<'a>,
     layers: Kernel,
     shaders: Vec<(String, Digest)>,
+    keeper: Keeper,
+    baker: Baker,
 }
 
 /// A frame the card is working on.
@@ -43,6 +47,8 @@ pub struct Started {
     ids: Readback,
     depth: Readback,
     asked: Option<rendom_geometry::Now>,
+    remembered: Remembered,
+    taken: Taken,
 }
 
 /// A finished frame.
@@ -56,6 +62,8 @@ pub struct Drawn {
     pub report: Report,
     /// How many rays were traced, and how many marches ran out of steps.
     pub rays: rendom_geometry::Counts,
+    /// What was read from the memory instead of being calculated.
+    pub remembered: Remembered,
 }
 
 impl<'a> Renderer<'a> {
@@ -81,6 +89,8 @@ impl<'a> Renderer<'a> {
         let world = World::new(&shaders, film.scene)?;
         let parts = parts(&mut shaders, &world, film)?;
         Ok(Self {
+            keeper: Keeper::new(gpu, film, &world)?,
+            baker: Baker::new(gpu),
             film,
             quality,
             runner: Runner::new(gpu),
@@ -96,9 +106,36 @@ impl<'a> Renderer<'a> {
         &self.shaders
     }
 
+    /// Keeps the light of resting things for at most so many samples: 0 turns the memory off, `u32::MAX` keeps what
+    /// the card has room for, as from the beginning. No picture changes by it, only the time.
+    pub fn remember(&mut self, samples: u32) {
+        self.keeper.keep(samples);
+    }
+
+    /// What the bake takes on the card, in bytes.
+    pub fn baked_bytes(&self) -> u64 {
+        self.baker.bytes()
+    }
+
     /// Hands a frame to the card and returns. The next one may be started before this one is
     /// finished.
     pub fn start(&mut self, frame: u32) -> Result<Started, Error> {
+        let started = self.begin(frame);
+        let Err(error) = &started else {
+            return started;
+        };
+        // part of its passes may be on the card already, so what is kept is no longer known
+        self.keeper.release();
+        self.baker.forget();
+        if error.code != "gpu.out_of_memory" {
+            return started;
+        }
+        // the memory may have taken the room; without it the frame is as good, only slower
+        self.keeper.keep(0);
+        self.begin(frame)
+    }
+
+    fn begin(&mut self, frame: u32) -> Result<Started, Error> {
         let Film { scene, time, .. } = self.film;
         let open = time.rate.frame_to_tick(i64::from(frame));
         if open >= time.end {
@@ -130,18 +167,44 @@ impl<'a> Renderer<'a> {
         self.parts
             .geometry
             .begin(&mut passes, self.film, open, close)?;
-        for sample in 0..self.quality.samples {
-            let tick = sample_tick(open, length, sample);
-            let state = state_at(scene, &time.strikes, tick)?;
+        let samples = 0..self.quality.samples;
+        let ticks: Vec<Tick> = samples
+            .map(|sample| sample_tick(open, length, sample))
+            .collect();
+        let states = ticks.iter();
+        let states: Vec<FrameState> = states
+            .map(|tick| state_at(scene, &time.strikes, *tick))
+            .collect::<Result<_, _>>()?;
+        let bake = self.baker.plan(
+            &self.parts.look,
+            self.film,
+            &self.world,
+            self.keeper.rest(),
+            &self.shaders,
+            frame,
+            &ticks,
+            &states,
+        )?;
+        let mut plan = self.keeper.plan(
+            &self.parts.look,
+            self.film,
+            &self.world,
+            self.quality,
+            &self.shaders,
+            &ticks,
+            &states,
+            bake,
+        )?;
+        for (sample, (tick, state)) in (0..).zip(ticks.iter().zip(&states)) {
             let moment = Moment {
                 film: self.film,
-                state: &state,
-                tick: card_tick(tick)?,
+                state,
+                tick: card_tick(*tick)?,
                 frame,
                 sample,
                 size: self.quality.size,
             };
-            let hits = self.sample(&mut passes, rest, sums, kept, &moment)?;
+            let hits = self.sample(&mut passes, rest, sums, kept, &moment, &mut plan)?;
             if sample == 0 {
                 layers = Some(self.layers(&mut passes, hits, &moment));
             }
@@ -153,6 +216,15 @@ impl<'a> Renderer<'a> {
             .parts
             .look
             .finish(&mut passes, sums, &first, size, samples, frame)?;
+        // what a style holds on twos is taken from the last even frame, but never from before a cut
+        let even = time.rate.frame_to_tick(i64::from(frame & !1));
+        let held = match state_at(scene, &time.strikes, even) {
+            Ok(state) if state.shot == first.shot => state,
+            Ok(_) => first.clone(),
+            // the scene of one beat begins with this frame; before it there is no shot
+            Err(error) if error.code == "clock.outside" => first.clone(),
+            Err(error) => return Err(error),
+        };
         let finished = match (&self.parts.last, kept) {
             (Some(last), Some(kept)) => last.finish(
                 &mut passes,
@@ -160,6 +232,7 @@ impl<'a> Renderer<'a> {
                 kept,
                 rest,
                 &first,
+                &held,
                 size,
                 samples,
                 frame,
@@ -174,8 +247,11 @@ impl<'a> Renderer<'a> {
         metadata.seed = Some(scene.seed);
         metadata.samples = Some(self.quality.samples);
         metadata.shot = Some(first.shot.to_string());
+        let frame = self.runner.start(passes).map_err(of_card)?;
         Ok(Started {
-            frame: self.runner.start(passes).map_err(of_card)?,
+            frame,
+            taken: self.keeper.started(&plan),
+            remembered: plan.done,
             metadata,
             colour,
             picture,
@@ -193,7 +269,11 @@ impl<'a> Renderer<'a> {
         sums: Sums,
         kept: Option<Kept>,
         moment: &Moment,
+        plan: &mut Plan,
     ) -> Result<BufferId, Error> {
+        let taken = self.runner.temporary_bytes();
+        let (sample, pixels) = (moment.sample as usize, moment.pixels());
+        let memory = self.keeper.sample(passes, plan, sample, pixels, taken);
         let Parts {
             movers,
             geometry,
@@ -215,11 +295,52 @@ impl<'a> Renderer<'a> {
             sample: moment.sample,
             size: moment.size,
         };
+        let bound = plan.bake.map(|bake| (bake, self.baker.bind(passes)));
+        if let Some((bake, bound)) = &bound
+            && bake.make
+            && moment.sample == 0
+        {
+            geometry.only_landed(true);
+            let size = rendom_look::bake_size(bound.cells.count);
+            let cells = Asked {
+                geometry: &**geometry,
+                moment: &Moment { size, ..*moment },
+            };
+            passes.fill(bound.baked.light, 0);
+            let mut state = moment.state.clone();
+            let layers: &[f32] = if bound.baked.dawn {
+                &[0.0, 1.0]
+            } else {
+                &[0.0]
+            };
+            for (layer, dawn) in (0..).zip(layers) {
+                if let Some(track) = look.dawn_track() {
+                    state.values.insert(track, *dawn);
+                }
+                let at = rendom_look::Moment {
+                    state: &state,
+                    size,
+                    ..at
+                };
+                let first = layer * bound.cells.count;
+                look.bake(
+                    passes,
+                    &at,
+                    rest,
+                    &cells,
+                    bound.cells,
+                    first,
+                    bound.baked.light,
+                )?;
+            }
+            geometry.only_landed(false);
+        }
         let asked = Asked {
             geometry: &**geometry,
             moment,
         };
-        let seen = look.sample(passes, &at, rest, sums, &asked)?;
+        let baked = bound.map(|(_, bound)| bound.baked);
+        let seen = look.sample_with(passes, &at, rest, sums, &asked, memory, baked)?;
         look.add(passes, &seen, sums, &at)?;
         if let (Some(last), Some(kept)) = (last, kept) {
             last.gather(passes, &at, &seen, rest, kept);
@@ -248,6 +369,19 @@ impl<'a> Renderer<'a> {
 
     /// Waits for a frame. An error means there is no picture.
     pub fn finish(&mut self, started: Started) -> Result<Drawn, Error> {
+        let taken = started.taken;
+        let drawn = self.finished(started);
+        if drawn.is_err() {
+            self.keeper.forget();
+            self.baker.forget();
+        }
+        // a failure of its own says more than that of the frame before it
+        let drawn = drawn?;
+        self.keeper.check(taken)?;
+        Ok(drawn)
+    }
+
+    fn finished(&mut self, started: Started) -> Result<Drawn, Error> {
         let done = self.runner.finish(started.frame).map_err(of_card)?;
         let rays = match started.asked {
             Some(asked) => self.parts.geometry.finish(&done, asked)?,
@@ -273,6 +407,7 @@ impl<'a> Renderer<'a> {
             frame,
             picture,
             report: done.report,
+            remembered: started.remembered,
             rays,
         })
     }

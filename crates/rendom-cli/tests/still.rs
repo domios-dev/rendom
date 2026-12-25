@@ -235,3 +235,15 @@ fn wrong_words_never_reach_the_card() {
     wrong("--scene SCENE --at tower.hit", 3, "clock.unknown_strike");
     wrong("--scene SCENE --at NaN", 6, "clock.bad_time");
 }
+
+/// Each beat of a film may be a scene of its own that begins in the middle of the film, also with
+/// an odd frame: nothing may ask for a moment before it.
+#[test]
+fn the_first_frame_of_a_scene_that_begins_later_is_drawn() {
+    let folder = copy("scene.json", "\"from\": 0,", "\"from\": 0.375,");
+    let out = folder.path().join("first.png");
+    let answer = frame(folder.path(), "9f", &out);
+    assert_eq!(answer.envelope["ok"], true, "{}", answer.envelope);
+    let before = frame(folder.path(), "8f", &out);
+    assert_eq!(before.envelope["error"]["code"], "clock.outside");
+}

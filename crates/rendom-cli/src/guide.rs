@@ -6,6 +6,7 @@
 use crate::table::{self, Command, Output, edit_distance};
 use rendom_core::{Envelope, Error, Failure};
 use rendom_layout::CLASSES;
+use rendom_look::styles::STYLES;
 use rendom_look::{KINDS as LOOK_KINDS, LookKind, table as look_table};
 use rendom_motion::evaluate::engine_operators;
 use rendom_motion::operator::ParameterKind;
@@ -25,7 +26,7 @@ pub struct Topic {
 pub const TOPICS: &[Topic] = &[
     Topic {
         name: "start",
-        summary: "Minimal 3-object scene, time.json, and your first still",
+        summary: "Your first film: begin by a command, first still, first clip",
         markdown: include_str!("../../../docs/guide/start.md"),
     },
     Topic {
@@ -44,6 +45,11 @@ pub const TOPICS: &[Topic] = &[
         markdown: include_str!("../../../docs/guide/places.md"),
     },
     Topic {
+        name: "parts",
+        summary: "Relations instead of numbers, one thing used many times, rows and rings, made tables",
+        markdown: include_str!("../../../docs/guide/parts.md"),
+    },
+    Topic {
         name: "camera",
         summary: "Shots, camera keyframes, lens, shift, easing, framing",
         markdown: include_str!("../../../docs/guide/camera.md"),
@@ -54,6 +60,21 @@ pub const TOPICS: &[Topic] = &[
         markdown: include_str!("../../../docs/guide/time.md"),
     },
     Topic {
+        name: "changing",
+        summary: "Read and change a scene by commands alone: probe, set, add, repeat, swap, split",
+        markdown: include_str!("../../../docs/guide/changing.md"),
+    },
+    Topic {
+        name: "together",
+        summary: "Several at once in one scene: names, conflicts, holds, log, undo",
+        markdown: include_str!("../../../docs/guide/together.md"),
+    },
+    Topic {
+        name: "clock",
+        summary: "clock.json: lines, words, strikes on words, a new take, subtitles",
+        markdown: include_str!("../../../docs/guide/clock.md"),
+    },
+    Topic {
         name: "motions",
         summary: "Pure-time operators, operator graphs, piece attributes",
         markdown: include_str!("../../../docs/guide/motions.md"),
@@ -62,6 +83,11 @@ pub const TOPICS: &[Topic] = &[
         name: "materials",
         summary: "Materials, lights, sky, fog, tone curve, and brightness",
         markdown: include_str!("../../../docs/guide/materials.md"),
+    },
+    Topic {
+        name: "pictures",
+        summary: "The same film as ink and wash, pencil or two-ink print; a last pass of your own",
+        markdown: include_str!("../../../docs/guide/pictures.md"),
     },
     Topic {
         name: "shaders",
@@ -104,6 +130,10 @@ pub const LIST_KINDS: &[ListKind] = &[
     ListKind {
         name: "materials",
         summary: "Built-in materials, lights, sky, fog, and finish (pass a name for knobs)",
+    },
+    ListKind {
+        name: "pictures",
+        summary: "Styles for film.picture (pass a name for knobs)",
     },
     ListKind {
         name: "classes",
@@ -182,17 +212,17 @@ pub fn overview(json_mode: bool) -> Output {
     writeln!(text, "STEPS OF WORK").ok();
     writeln!(
         text,
-        "  1. Check GPU, ffmpeg, and disk (`rendom doctor`), then write scene.json + time.json (`rendom guide start`)."
+        "  1. Check GPU, ffmpeg, and disk (`rendom doctor`), then begin a film: `rendom scene new --name castle --by anna` (`rendom guide start`)."
     )
     .ok();
     writeln!(
         text,
-        "  2. Set sizes, places, camera, and looks (`rendom guide sizes`, `places`, `camera`, `materials`)."
+        "  2. Build and change it by commands, never by hand (`rendom guide changing`; several at once: `together`; voice: `clock`)."
     )
     .ok();
     writeln!(
         text,
-        "  3. Inspect stills: `rendom frame --scene scene.json --at 0f --out out/a.png` (creates out/, reads time.json beside --scene)."
+        "  3. Ask for numbers with `rendom probe`, then look: `rendom frame --scene scene.json --at 0f --out out/a.png`."
     )
     .ok();
     writeln!(
@@ -408,6 +438,7 @@ pub fn run_list(args: &[String], json_mode: bool) -> Output {
         "commands" => list_commands(),
         "operators" => list_operators(),
         "materials" => list_materials(),
+        "pictures" => list_pictures(),
         "classes" => list_classes(),
         "qualities" => list_qualities(),
         "errors" => list_errors(),
@@ -442,6 +473,7 @@ fn run_list_detail(kind: &str, name: &str, json_mode: bool) -> Output {
     let result = match kind {
         "commands" => return help_by_words(&[name.to_owned()], json_mode),
         "materials" => detail_material(name),
+        "pictures" => detail_picture(name),
         "operators" => detail_operator(name),
         "classes" => detail_class(name),
         "qualities" => detail_quality(name),
@@ -517,6 +549,7 @@ pub fn help_by_words(words: &[String], json_mode: bool) -> Output {
             writeln!(text, "  rendom {:<18} {}", cmd.name(), cmd.summary).ok();
         }
         writeln!(text).ok();
+        shared_help(&group, &mut text);
         writeln!(
             text,
             "Run `rendom help <command>` for arguments, example, and errors."
@@ -560,6 +593,52 @@ pub fn help_by_words(words: &[String], json_mode: bool) -> Output {
 }
 
 /// Renders full help for one registered command (arguments with unit & default, example, errors, next).
+/// Flags and errors that all commands which change a scene or a clock have in common. They are
+/// said once, in the help of the noun.
+const SHARED_FLAGS: [&str; 6] = ["--by", "--base-rev", "--expect-rev", "--dry-run", "--scene", "--time"];
+const SHARED_ERRORS: [&str; 6] = [
+    "cli.no_name",
+    "scene.not_found",
+    "scene.conflict",
+    "scene.rev_conflict",
+    "scene.held",
+    "scene.locked",
+];
+
+/// The errors of a command alone, and the names of the flags that it shares with others.
+fn own_and_shared(cmd: &Command) -> (Vec<&'static table::ErrorDoc>, Vec<&'static str>) {
+    let changes = ["scene", "clock"].contains(&cmd.path[0]) && cmd.args.iter().any(|arg| arg.name == "--by");
+    if !changes {
+        return (cmd.errors.iter().collect(), Vec::new());
+    }
+    let own = cmd.errors.iter().filter(|error| !SHARED_ERRORS.contains(&error.code));
+    let shared = cmd.args.iter().map(|arg| arg.name).filter(|name| SHARED_FLAGS.contains(name));
+    (own.collect(), shared.collect())
+}
+
+/// What the commands of one noun share, once.
+fn shared_help(group: &[&'static Command], text: &mut String) {
+    let changing: Vec<&&Command> = group.iter().filter(|cmd| !own_and_shared(cmd).1.is_empty()).collect();
+    if changing.len() < 2 {
+        return;
+    }
+    writeln!(text, "FLAGS OF EVERY CHANGE").ok();
+    for name in SHARED_FLAGS {
+        if let Some(arg) = changing.iter().flat_map(|cmd| cmd.args).find(|arg| arg.name == name) {
+            let label = format!("{} {}", arg.name, arg.value);
+            writeln!(text, "  {label:<17} {} (default: {})", arg.about, arg.default).ok();
+        }
+    }
+    writeln!(text).ok();
+    writeln!(text, "ERRORS OF EVERY CHANGE").ok();
+    for code in SHARED_ERRORS {
+        if let Some(error) = changing.iter().flat_map(|cmd| cmd.errors).find(|error| error.code == code) {
+            writeln!(text, "  {code:<20} exit {}  {}", error.failure.exit_code(), error.when).ok();
+        }
+    }
+    writeln!(text).ok();
+}
+
 pub fn command_help(cmd: &Command, json_mode: bool) -> Output {
     let name = cmd.name();
     let mut text = String::new();
@@ -572,7 +651,12 @@ pub fn command_help(cmd: &Command, json_mode: bool) -> Output {
     if cmd.args.is_empty() {
         writeln!(text, "  (none)").ok();
     } else {
-        for arg in cmd.args {
+        let shared: Vec<&str> = own_and_shared(cmd).1;
+        if !shared.is_empty() {
+            writeln!(text, "  {}", shared.join(" ")).ok();
+            writeln!(text, "    the same in every command: rendom help {}", cmd.path[0]).ok();
+        }
+        for arg in cmd.args.iter().filter(|arg| !shared.contains(&arg.name)) {
             let req = if arg.required { "required" } else { "optional" };
             let label = if arg.value.is_empty() {
                 arg.name.to_owned()
@@ -595,7 +679,11 @@ pub fn command_help(cmd: &Command, json_mode: bool) -> Output {
     writeln!(text, "  -> {}", cmd.example.expect).ok();
     writeln!(text).ok();
     writeln!(text, "ERRORS").ok();
-    for err in cmd.errors {
+    let (own, _) = own_and_shared(cmd);
+    if own.len() < cmd.errors.len() {
+        writeln!(text, "  those of every change: rendom help {}", cmd.path[0]).ok();
+    }
+    for err in own {
         writeln!(
             text,
             "  {:<24} exit {}  {}",
@@ -668,12 +756,11 @@ fn list_all_help(json_mode: bool) -> Output {
     for cmd in &commands {
         let gpu = if cmd.needs_gpu { " [GPU]" } else { "" };
         writeln!(text, "  rendom {:<14} {}{}", cmd.name(), cmd.summary, gpu).ok();
-        writeln!(text, "    usage: {}", cmd.usage).ok();
     }
     writeln!(text).ok();
     writeln!(
         text,
-        "Run `rendom help <command>` or `rendom <command> --help` for full details."
+        "Run `rendom help <command>` or `rendom <command> --help` for its usage, arguments, example and errors."
     )
     .ok();
 
@@ -751,7 +838,14 @@ fn list_operators() -> (String, Value, Vec<String>) {
     let mut items = Vec::with_capacity(ops.len());
     for op in &ops {
         let knobs: Vec<&str> = op.knobs.iter().map(|k| k.name.as_ref()).collect();
-        writeln!(text, "  {:<10} {} ({})", op.name, op.about, knobs.join(", ")).ok();
+        writeln!(
+            text,
+            "  {:<10} {} ({})",
+            op.name,
+            op.about,
+            knobs.join(", ")
+        )
+        .ok();
         let params_json: Vec<Value> = op
             .knobs
             .iter()
@@ -873,11 +967,7 @@ fn parsed_look_knobs() -> BTreeMap<String, Vec<(String, String, String, String, 
             current = Some(kind);
         } else if line.starts_with("| ") && !line.starts_with("| Value |") {
             let Some(kind) = &current else { continue };
-            let cols: Vec<&str> = line
-                .trim_matches('|')
-                .split('|')
-                .map(str::trim)
-                .collect();
+            let cols: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
             if cols.len() >= 5 {
                 let primary = cols[0].starts_with("**");
                 let name = cols[0].trim_matches(|c| c == '*' || c == '`').to_owned();
@@ -1003,6 +1093,58 @@ fn detail_material(asked: &str) -> Result<(String, Value, Vec<String>), Error> {
     Ok((text, item, vec!["rendom guide materials".into()]))
 }
 
+fn list_pictures() -> (String, Value, Vec<String>) {
+    let mut text = format!(
+        "STYLES FOR film.picture ({}) — run `rendom guide list pictures <name>` for knobs\n\n",
+        STYLES.len()
+    );
+    let mut items = Vec::new();
+    for style in &STYLES {
+        writeln!(text, "  {:<12} {}", style.name, style.about).ok();
+        items.push(json!({"name": style.name, "about": style.about}));
+    }
+    let next = ["rendom guide list pictures wash", "rendom guide pictures"];
+    (text, Value::Array(items), next.map(String::from).to_vec())
+}
+
+fn detail_picture(asked: &str) -> Result<(String, Value, Vec<String>), Error> {
+    let Some(style) = STYLES.iter().find(|style| style.name == asked) else {
+        let near = nearest_from(asked, STYLES.iter().map(|style| style.name), 3);
+        return Err(Error::new(
+            Failure::NotFound,
+            "cli.unknown_item",
+            format!("no style \"{asked}\""),
+            format!(
+                "nearest styles: {}; run `rendom guide list pictures` to see all",
+                near.join(", ")
+            ),
+        ));
+    };
+    let mut text = format!("{} - {}\n\nMAIN KNOBS\n", style.name, style.about);
+    let mut rows = Vec::new();
+    for fine in [false, true] {
+        if fine {
+            text += "\nFINE TUNING\n";
+        }
+        for knob in style.knobs.iter().filter(|knob| knob.fine == fine) {
+            let default = style.default_of(knob);
+            let shown = default.as_ref().map_or("none".into(), |d| d.to_string());
+            let (name, allowed, see) = (&knob.name, knob.allowed(), &knob.see);
+            writeln!(text, "  {name}: {allowed}, default {shown} — {see}").ok();
+            rows.push(json!({
+                "name": name,
+                "unit": knob.unit,
+                "range": knob.range,
+                "default": default,
+                "meaning": see,
+                "primary": !fine,
+            }));
+        }
+    }
+    let item = json!({"name": style.name, "about": style.about, "parameters": rows});
+    Ok((text, item, vec!["rendom guide pictures".into()]))
+}
+
 fn list_classes() -> (String, Value, Vec<String>) {
     let mut text = String::new();
     writeln!(
@@ -1015,7 +1157,7 @@ fn list_classes() -> (String, Value, Vec<String>) {
     writeln!(
         text,
         "  {:<16} {:<12} {:<16} {:<16} {}",
-        "CLASS", "ALIAS", "HEIGHT (m)", "SIDE (m)", "NOTES"
+        "CLASS", "ALIAS", "HEIGHT (m)", "LONGEST SIDE (m)", "NOTES"
     )
     .ok();
 
@@ -1053,7 +1195,7 @@ fn list_classes() -> (String, Value, Vec<String>) {
     writeln!(text).ok();
     writeln!(
         text,
-        "Note: rendom frame checks size > 0 today; class ranges are reference limits for scene checks."
+        "Note: outside its range a thing needs size_reason; without it rendom scene check, every scene command that changes something, and drawing a scene with relations refuse it (size.outside_class). Only a scene in plain form is drawn without this check."
     )
     .ok();
     (text, Value::Array(items), vec!["rendom guide sizes".into()])
@@ -1081,7 +1223,7 @@ fn detail_class(name: &str) -> Result<(String, Value, Vec<String>), Error> {
         writeln!(text, "  alias:        {alias}").ok();
     }
     writeln!(text, "  height (m):   {}", format_range(cls.height)).ok();
-    writeln!(text, "  side (m):     {}", format_range(cls.side)).ok();
+    writeln!(text, "  longest side: {} m, of width, depth and height", format_range(cls.side)).ok();
     writeln!(text, "  reference:    {}", cls.is_reference).ok();
     writeln!(
         text,
@@ -1095,7 +1237,7 @@ fn detail_class(name: &str) -> Result<(String, Value, Vec<String>), Error> {
     .ok();
     writeln!(
         text,
-        "  enforced:     rendom frame checks size > 0 today; ranges are reference limits for scene checks."
+        "  enforced:     outside its range a thing needs size_reason; without it rendom scene check, every scene command that changes something, and drawing a scene with relations refuse it (size.outside_class). Only a scene in plain form is drawn without this check."
     )
     .ok();
     let item = json!({
@@ -1198,6 +1340,23 @@ fn detail_quality(name: &str) -> Result<(String, Value, Vec<String>), Error> {
     Ok((text, item, vec!["rendom guide rendering".into()]))
 }
 
+/// As much of a sentence as one line of the list has room for.
+fn beginning(when: &str) -> String {
+    const ROOM: usize = 36;
+    if when.len() <= ROOM {
+        return when.to_owned();
+    }
+    let mut short = String::new();
+    for word in when.split(' ') {
+        if short.len() + word.len() > ROOM {
+            break;
+        }
+        short += word;
+        short.push(' ');
+    }
+    format!("{}...", short.trim_end().trim_end_matches([',', ';', ':']))
+}
+
 fn list_errors() -> (String, Value, Vec<String>) {
     let mut by_code: BTreeMap<&'static str, (BTreeSet<i32>, BTreeSet<String>, &'static str)> =
         BTreeMap::new();
@@ -1227,7 +1386,7 @@ fn list_errors() -> (String, Value, Vec<String>) {
     )
     .ok();
     writeln!(text).ok();
-    writeln!(text, "  {:<26} {:<6} {}", "CODE", "EXIT", "WHEN").ok();
+    writeln!(text, "  {:<26} {:<4} {}", "CODE", "EXIT", "WHEN").ok();
 
     let mut items = Vec::with_capacity(by_code.len());
     for (code, (exits, cmds, when)) in &by_code {
@@ -1238,7 +1397,7 @@ fn list_errors() -> (String, Value, Vec<String>) {
             .join("/");
         let first_exit = *exits.iter().next().unwrap_or(&5);
         let cmds_vec: Vec<&str> = cmds.iter().map(String::as_str).collect();
-        writeln!(text, "  {:<26} {:<6} {}", code, exit_str, when).ok();
+        writeln!(text, "  {code:<26} {exit_str:<4} {}", beginning(when)).ok();
         items.push(json!({
             "code": code,
             "exit": first_exit,
@@ -1247,7 +1406,11 @@ fn list_errors() -> (String, Value, Vec<String>) {
             "when": when,
         }));
     }
-    (text, Value::Array(items), vec!["rendom guide errors".into()])
+    (
+        text,
+        Value::Array(items),
+        vec!["rendom guide errors".into()],
+    )
 }
 
 fn detail_error(code: &str) -> Result<(String, Value, Vec<String>), Error> {

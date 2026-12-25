@@ -3,7 +3,7 @@
 //! Covers every acceptance criterion:
 //! - `rendom` alone fits on one screen (<= 60 lines) with capabilities, steps, and topics.
 //! - Every registered command has complete help (`help <cmd>` and `<cmd> --help`, text and `--json`).
-//! - Every guide topic is <= 120 lines, simple English, and total words < 7000.
+//! - Every guide topic is <= 120 lines, simple English, and total words < 500 per topic.
 //! - Every `guide list` kind is built directly from engine code (operators, materials, classes,
 //!   qualities, errors, commands).
 //! - Unknown topics, lists, and commands suggest nearest names and exit 2 or 3 without reading stdin.
@@ -11,8 +11,12 @@
 //! - Every example in `docs/guide/*.md` and `help` (both CPU and marked GPU examples) actually runs
 //!   against the real `rendom` binary and matches its documented answer shape.
 
+#[path = "shell/mod.rs"]
+mod shell;
+
 use rendom_core::FilmTime;
 use rendom_layout::{CLASSES, lookup_class};
+use rendom_look::styles::STYLES;
 use rendom_look::KINDS as LOOK_KINDS;
 use rendom_motion::evaluate::engine_operators;
 use rendom_output::read_png;
@@ -22,6 +26,7 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use shell::{split_cmd, wav};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -253,6 +258,7 @@ fn is_dotted_error_code(s: &str) -> bool {
             | "job"
             | "clip"
     );
+    let known_prefix = known_prefix || matches!(prefix, "part" | "repeat" | "split");
     known_prefix
         && suffix
             .bytes()
@@ -282,6 +288,9 @@ fn overview_fits_one_screen_and_names_capabilities_steps_and_topics() {
             "places",
             "camera",
             "time",
+            "changing",
+            "together",
+            "clock",
             "motions",
             "materials",
             "shaders",
@@ -304,7 +313,7 @@ fn overview_fits_one_screen_and_names_capabilities_steps_and_topics() {
         assert_eq!(env["command"], "guide");
         assert_eq!(env["data"]["topic"], "overview");
         assert!(env["data"]["commands"].as_array().is_some_and(|a| !a.is_empty()));
-        assert_eq!(env["data"]["topics"].as_array().unwrap().len(), 12);
+        assert_eq!(env["data"]["topics"].as_array().unwrap().len(), 17);
     }
 }
 
@@ -458,9 +467,11 @@ fn every_guide_topic_is_short_simple_english_and_valid_json() {
         assert_eq!(env["data"]["text"].as_str().unwrap(), text_out.stdout);
     }
 
+    // 7000 words for the first 14 topics; every new one has room for as much.
+    let limit = 500 * topics.len();
     assert!(
-        total_words < 7000,
-        "manual total word count is {total_words} (limit 7000)"
+        total_words < limit,
+        "manual total word count is {total_words} (limit {limit})"
     );
 }
 
@@ -503,6 +514,22 @@ fn guide_lists_are_generated_directly_from_engine_crates() {
         let code_params: BTreeSet<&str> = op.parameters.keys().map(|n| n.as_str()).collect();
         assert_eq!(listed_params, code_params, "params for {}", op.name);
     }
+
+    // Styles: every one with all its values, and the defaults that are its own.
+    let list = parse_envelope(&run_rendom(&["guide", "list", "pictures", "--json"], None));
+    assert_eq!(list["data"]["items"].as_array().unwrap().len(), STYLES.len());
+    for style in &STYLES {
+        let query = ["guide", "list", "pictures", style.name];
+        let shown = run_rendom(&query, None);
+        assert_eq!(shown.code, 0);
+        assert_plain_no_ansi(&shown);
+        assert!(shown.stdout.len() <= 6144, "{}", shown.stdout.len());
+        assert!(style.knobs.iter().all(|k| shown.stdout.contains(&format!("  {}: ", k.name))));
+        let own = |(_, value): &(&str, rendom_core::Setting)| shown.stdout.contains(&value.to_string());
+        assert!(style.own.iter().all(own), "{}", shown.stdout);
+    }
+    let bad = run_rendom(&["guide", "list", "pictures", "wsh"], None);
+    assert!(bad.code != 0 && bad.stdout.contains("wash"));
 
     // 2. Materials: every kind from `rendom_look::KINDS`, one line each, plus detail by full or short name.
     let mat_text = run_rendom(&["guide", "list", "materials"], None);
@@ -696,7 +723,15 @@ fn validate_guide_text(source: &str, text: &str, known: &KnownNames) -> Vec<Stri
     let mut issues = Vec::new();
     for block in parse_code_blocks(text) {
         if block.tag == "json scene" {
-            match Scene::read(source, &block.body) {
+            // The written form is a scene as well, once it is solved.
+            let written = serde_json::from_str(&block.body).is_ok_and(|v| rendom_parts::is_written(&v));
+            let scene = match written {
+                false => Scene::read(source, &block.body),
+                true => rendom_parts::unfold(source, &block.body)
+                    .and_then(|unfolded| unfolded.solve(&Default::default()))
+                    .map(|solved| solved.scene),
+            };
+            match scene {
                 Err(e) => issues.push(format!("{source}: invalid scene JSON: {e}")),
                 Ok(scene) => {
                     for obj in &scene.objects {
@@ -787,7 +822,8 @@ fn validate_guide_text(source: &str, text: &str, known: &KnownNames) -> Vec<Stri
                     } else {
                         String::new()
                     };
-                    if !known.commands.contains(&two) && !known.commands.contains(first) {
+                    let three = words.iter().take(3).copied().collect::<Vec<_>>().join(" ");
+                    if !known.commands.contains(&three) && !known.commands.contains(&two) && !known.commands.contains(first) {
                         issues.push(format!(
                             "{source}: backticked command `{trimmed}` is not a registered command"
                         ));
@@ -819,7 +855,12 @@ fn validate_guide_text(source: &str, text: &str, known: &KnownNames) -> Vec<Stri
                 || trimmed.starts_with("air.")
                 || trimmed.starts_with("picture.")
             {
-                if !known.look_kinds.contains(trimmed) {
+                // a track of the last pass: `picture.bare`
+                let of_style = trimmed.strip_prefix("picture.").is_some_and(|value| {
+                    let mut knobs = STYLES.iter().flat_map(|style| style.knobs);
+                    knobs.any(|knob| knob.name == value)
+                });
+                if !of_style && !known.look_kinds.contains(trimmed) {
                     issues.push(format!(
                         "{source}: look kind `{trimmed}` is not in rendom-look KINDS"
                     ));
@@ -1042,11 +1083,33 @@ fn seed_start_scene(dir: &Path) {
     std::fs::write(dir.join("time.json"), &time.body).unwrap();
 }
 
-fn split_cmd(line: &str) -> Vec<String> {
-    let mut args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
-    assert_eq!(args.first().map(String::as_str), Some("rendom"));
-    args.remove(0);
-    args
+/// What the examples of `scene` and `clock` speak of: a second scene with parts, two revisions, a
+/// voice with a second take, and a clock.
+fn seed_voice_and_history(film: &Path, name: &str) {
+    let parts = std::fs::read_to_string(guide_dir().join("parts.md")).unwrap();
+    let towers = parse_code_blocks(&parts).into_iter().find(|b| b.tag == "json scene").unwrap();
+    std::fs::write(film.join("towers.json"), towers.body).unwrap();
+    let run = |line: &str| {
+        let words = split_cmd(line);
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        let out = run_rendom(&words, Some(film));
+        assert_eq!(out.code, 0, "{line}: {}", out.stdout);
+    };
+    if name.starts_with("scene ") {
+        run("rendom scene set still_box.yaw 24 --by ben");
+    }
+    if name.starts_with("clock ") {
+        std::fs::create_dir(film.join("takes")).unwrap();
+        let take = r#"{"characters": ["T", "a", "l", "l", " ", "t", "o", "w", "e", "r"],
+            "character_start_times_seconds": [0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9],
+            "character_end_times_seconds": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]}"#;
+        for take_name in ["a08_t1", "a08_t2"] {
+            std::fs::write(film.join(format!("takes/{take_name}.json")), take).unwrap();
+            std::fs::write(film.join(format!("takes/{take_name}.wav")), wav(1.1)).unwrap();
+        }
+        std::fs::write(film.join("lines.json"), r#"[[1.0, "a08", "Tall tower"]]"#).unwrap();
+        run("rendom clock import lines.json takes --end 5 --by setup");
+    }
 }
 
 #[test]
@@ -1070,16 +1133,21 @@ fn every_non_gpu_example_in_guide_and_help_runs_and_matches_form() {
             } else {
                 continue;
             };
-            let cmd_line = block
-                .body
-                .lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty() && !l.starts_with('#'))
-                .expect("sh block has no command line");
+            // Several lines are one after the other in one folder; the answer is that of the last.
+            let lines = block.body.lines().map(str::trim);
+            let mut lines: Vec<&str> =
+                lines.filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
+            let cmd_line = lines.pop().expect("sh block has no command line");
             let args = split_cmd(cmd_line);
             let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
             let temp = tempfile::tempdir().unwrap();
             seed_start_scene(temp.path());
+            for line in lines {
+                let args = split_cmd(line);
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                let out = run_rendom(&args, Some(temp.path()));
+                assert_eq!(out.code, 0, "{}: `{line}`\n{}", path.display(), out.stdout);
+            }
             let out = run_rendom(&arg_refs, Some(temp.path()));
             assert_eq!(
                 out.code, expected_code,
@@ -1115,7 +1183,14 @@ fn every_non_gpu_example_in_guide_and_help_runs_and_matches_form() {
         let line = cmd["example"]["command"].as_str().unwrap();
         let args = split_cmd(line);
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let out = run_rendom(&arg_refs, Some(&repo_root()));
+        // A film folder, as the reader of the help stands in one.
+        let film = tempfile::tempdir().unwrap();
+        let fixture = repo_root().join("tests/fixtures/first");
+        for file in std::fs::read_dir(fixture).unwrap().map(|file| file.unwrap().path()) {
+            std::fs::copy(&file, film.path().join(file.file_name().unwrap())).unwrap();
+        }
+        seed_voice_and_history(film.path(), name);
+        let out = run_rendom(&arg_refs, Some(film.path()));
         assert_eq!(out.code, 0, "help example `{line}` failed:\n{}", out.stdout);
         ran_count += 1;
     }

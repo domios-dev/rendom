@@ -73,6 +73,8 @@ pub struct Group {
     pub graph: Graph,
     /// Its first row in the joined buffers.
     pub first: u32,
+    /// Does light notice it?
+    pub casts: bool,
 }
 
 /// All pieces of the film. The records lie joined, objects in the order of the scene.
@@ -106,6 +108,7 @@ impl World {
                     table,
                     graph,
                     first,
+                    casts: object.casts,
                 });
             }
         }
@@ -171,6 +174,11 @@ pub trait Geometry {
     -> BufferId;
     /// One `uint` for each of `count` rays: 1 free, 0 blocked. A ray of length 0 is free.
     fn shadow(&self, passes: &mut Passes, rays: BufferId, count: u32, moment: &Moment) -> BufferId;
+    /// As [`Geometry::shadow`] with one ray for each pixel, but only pieces that light does not
+    /// notice stand in the way.
+    fn unlit(&self, passes: &mut Passes, rays: BufferId, moment: &Moment) -> BufferId;
+    /// From now on rays meet only what has landed, until this is taken back.
+    fn only_landed(&mut self, on: bool);
     /// Ends a frame, after its last sample. What it gives belongs to [`Geometry::finish`].
     fn end(&mut self, passes: &mut Passes) -> Option<Now>;
     /// Proves that the finished frame saw its own pieces, and tells what its rays did.
@@ -189,6 +197,10 @@ impl rendom_look::Rays for Asked<'_> {
     }
     fn shadow(&self, passes: &mut Passes, rays: BufferId, count: u32) -> BufferId {
         self.geometry.shadow(passes, rays, count, self.moment)
+    }
+    fn unlit(&self, passes: &mut Passes, rays: BufferId, count: u32) -> BufferId {
+        assert_eq!(count, self.moment.pixels(), "one ray for each pixel");
+        self.geometry.unlit(passes, rays, self.moment)
     }
 }
 

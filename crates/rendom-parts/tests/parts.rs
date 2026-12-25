@@ -683,3 +683,81 @@ fn a_castle_is_short_and_forty_towers_are_quick() {
     println!("40 towers unfolded, solved and checked in {took:?}");
     assert!(took.as_millis() < 200, "{took:?}");
 }
+
+#[test]
+fn a_group_is_lifted_once() {
+    let objects = r#",
+  {"name": "west", "class": "tower", "size": [6, 6, 25], "on": "rock", "hangs": "a floating castle", "part": "tower"},
+  {"name": "tray", "class": "stage", "size": [2, 2, 0.5], "on": "west"},
+  {"name": "flag", "class": "wall", "size": [1, 1, 3], "on": "tray"},
+  {"name": "hut", "class": "hall", "size": [10, 6, 6], "on": "rock", "left_of": "west", "gap": 9, "hangs": "floats too"}"#;
+    // The tray is not in the group, but it stands on a member, and the flag in the group on it.
+    let group = |lift: f32| {
+        let group =
+            format!(r#"{{"name": "castle", "members": ["west", "flag", "hut"], "lift": {lift}}}"#);
+        let scene = solved(&scene(TOWER, objects, &group)).scene;
+        ["west/wall", "west/roof", "tray", "flag", "hut"]
+            .map(|name| scene.object(name).unwrap().at[2])
+    };
+    assert_eq!(group(4.0), group(0.0).map(|z| z + 4.0));
+}
+
+#[test]
+fn a_renamed_object_can_be_read_and_keeps_its_stones() {
+    let objects = format!(
+        r#",
+  {{"name": "stone", "class": "wall", "size": [2, 1, 2], "on": "rock"}},
+  {{"name": "wall", "on": "rock", "aside": [0, 20], {WALL}}},
+  {{"name": "west", "class": "tower", "size": [6, 6, 25], "on": "rock", "aside": [0, -20], "part": "tower"}},
+  {{"name": "pond", "class": "stage", "size": [4, 4, 0.1], "on": "sea", "aside": [100, 0], "build": {{"kind": "plane"}}}}"#
+    );
+    let before = value(&scene(TOWER, &objects, ""));
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("scene.json");
+    let store = SceneStore::create(&file, before.clone(), &NoopHook).unwrap();
+    let rename = |old: &str, new: &str| {
+        let done = store
+            .rename(old, new, &Default::default(), &NoopHook)
+            .unwrap();
+        (done.written_seed.is_some(), done.seed_lost.is_some())
+    };
+    assert_eq!(rename("stone", "pebble"), (true, false));
+    assert_eq!(rename("wall", "fence"), (true, false));
+    assert_eq!(
+        rename("pebble", "rubble"),
+        (false, false),
+        "it has its seed by now"
+    );
+    let picture = |scene: &Value| {
+        unfold_value(scene)
+            .unwrap()
+            .solve(&Strikes::default())
+            .unwrap()
+            .scene
+    };
+    assert_same_picture(&picture(&before), &picture(&store.load().unwrap().1));
+    // Where no seed can be written, the answer says so, and the scene can still be read.
+    assert_eq!(rename("west", "east"), (false, true));
+    assert_eq!(rename("pond", "lake"), (false, true));
+    solved(&std::fs::read_to_string(&file).unwrap());
+}
+
+#[test]
+fn a_castle_stays_short_when_the_store_writes_it() {
+    let towers: String = (0..10)
+        .map(|i| format!(r#", {{"name": "t{i}", "class": "tower", "size": [8, 8, 30], "on": "rock", "aside": [{}, 0], "part": "tower"}}"#, i * 11 - 50))
+        .collect();
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("scene.json");
+    let store = SceneStore::create(&file, value(&scene(TOWER, &towers, "")), &NoopHook).unwrap();
+    store
+        .set(
+            &[("t4.with", json!({"roof": 9}))],
+            &MutateOptions::default(),
+            &NoopHook,
+        )
+        .unwrap();
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.lines().count() < 60, "{text}");
+    assert_eq!(solved(&text).scene.objects.len(), 22);
+}

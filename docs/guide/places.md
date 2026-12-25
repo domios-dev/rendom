@@ -1,59 +1,45 @@
 # Places, Axes, and Turns
 
-RENDOM uses a right-handed world in metres:
-- `+X` is right in the picture.
-- `+Y` is forward (away from a camera looking from `-Y` towards `+Y`).
-- `+Z` is up. `X cross Y = Z`.
+The world is in metres: `+X` is right, `+Y` is to the back, away from the camera, `+Z` is up.
 
-## Example: resting, stacking, and turning
+## Example: standing on, standing beside, turned
 
-```json scene
-{
-  "schema": "rendom.scene/1",
-  "name": "places_demo",
-  "frame": [1080, 1920],
-  "seed": 1,
-  "objects": [
-    {"name": "floor", "class": "stage", "size": [40, 40, 0.2], "at": [0, 0, -0.1], "look": "dark", "build": {"kind": "plane"}},
-    {"name": "base", "class": "block", "size": [2.0, 1.2, 0.8], "at": [0.0, 0.0, 0.4], "look": "stone"},
-    {"name": "top_box", "class": "block", "size": [0.8, 0.8, 0.6], "at": [0.0, 0.0, 1.1], "yaw": 30, "look": "warm"},
-    {"name": "side_box", "class": "block", "size": [0.6, 0.6, 1.0], "at": [1.5, 0.0, 0.5], "look": "stone"}
-  ],
-  "looks": {
-    "dark": {"kind": "material.plain", "values": {"colour": [0.03, 0.035, 0.045], "roughness": 0.5}},
-    "stone": {"kind": "material.slate"},
-    "warm": {"kind": "material.plain", "values": {"colour": [0.55, 0.35, 0.18], "roughness": 0.7}},
-    "sun": {"kind": "light.key", "values": {"direction": [-0.5, -0.6, 0.62], "colour": [1.0, 0.93, 0.84], "strength": 2.4}}
-  },
-  "shots": [
-    {"name": "s1", "from": 0, "to": 1, "shutter": 0, "camera": [
-      {"at": 0, "pos": [0, -7, 2.0], "target": [0.3, 0, 0.7], "vfov": 34}
-    ]}
-  ]
-}
+```sh
+rendom scene add base class=block size=[2,1.2,0.8] on=floor left_of=pillar gap=1 look=stone --by anna
+rendom scene add top class=block size=[0.8,0.8,0.6] on=base yaw=30 look=warm --by anna
+rendom scene add side class=block size=[0.6,0.6,1] on=floor left_of=base gap=0.2 look=stone --by anna
+rendom scene show top
 ```
 
-Omitting `"build"` makes a solid box. Omitting `"focus"` in a camera key defaults to `1.0 m` (with `aperture: 0`, everything is sharp).
+```json expect
+{"ok": true, "command": "scene show", "data": {"objects": [{"name": "top", "on": "base", "at": [0, 0, 0], "size": [0.8, 0.8, 0.6]}], "written": {"on": "base", "yaw": 30}}}
+```
 
-## Computing `at` (box middle)
+Say on what and beside what a thing stands; the engine finds the numbers, and everything follows when the neighbour moves. All relations: `rendom guide parts`.
 
-`at` is always the centre `[x, y, z]` of the object's box in metres:
-- Floor plane at `z = 0`: `"size": [40, 40, 0.2], "at": [0, 0, -0.1], "build": {"kind": "plane"}`.
-  A plane sits on the TOP face of its box (`-0.1 + 0.2 / 2 = 0.0 m`).
-- Standing on `z = 0`: set `at[2] = size[2] / 2`. Example: `base` (`height = 0.8 m`) has `at[2] = 0.4 m`.
-- Stacking B on A: set `B.at[2] = A.at[2] + A.size[2] / 2 + B.size[2] / 2`.
-  Example: `top_box` (`height = 0.6 m`) on `base` (`top = 0.8 m`) has `at[2] = 0.8 + 0.3 = 1.1 m`.
-- Side-by-side (`yaw = 0`) with a `gap` in metres:
-  `B.at[0] = A.at[0] + A.size[0] / 2 + gap + B.size[0] / 2`.
-  Example: `side_box` right of `base` with `0.2 m` gap: `0 + 1.0 + 0.2 + 0.3 = 1.5 m`.
+## Placed by the picture: `screen`
 
-## Turns (`yaw`) and rotated footprints
+```sh
+rendom scene add person class=person size=[0.5,0.35,1.75] on=floor screen='{"x":80,"at":0}' front_of=cube gap=0.5 --by anna
+rendom scene set person.screen.x 70 --by anna
+```
 
-- `yaw` turns an object around Z in degrees, counterclockwise seen from above (`+Z`). Default is `0`.
-- When a box is turned (`yaw != 0`, `r = radians(yaw)`), its world half-width along X is:
-  `half_x = 0.5 * (size[0] * |cos(r)| + size[1] * |sin(r)|)`
-  and along Y is `half_y = 0.5 * (size[0] * |sin(r)| + size[1] * |cos(r)|)`.
-  Use `half_x` / `half_y` instead of `size[0] / 2` when placing a neighbour beside a turned box.
-- For `pieces` and `points`, `rest_place`, `rest_turn`, and `start_place` in `table` are in object space (relative to `at`, unturned). Moving `at` or changing `yaw` moves all pieces together.
+```json expect
+{"ok": true, "command": "scene set", "data": {"changed": [{"what": "person.screen.x"}], "moved": [{"name": "person", "because": "person.screen.x"}]}}
+```
 
-Next: `rendom guide camera`, `rendom guide looking`.
+- `screen.x`: where the **middle** of the thing is in the picture, 0 (left) to 100 (right). 10 points further left is 10 less.
+- `screen.at`: the time at which this holds, in seconds or as a strike. The thing then stands still in the world; if the camera moves, it leaves this point.
+- `screen` fixes left and right only. How near it stands comes from `front_of`, `behind` or the thing it stands on.
+
+## Placed by numbers: `at`
+
+- `at` is the **middle** of the box, `[x, y, z]`. What stands on height 0 has `z` = half its height.
+- `rendom scene move cube 0.5 0 0 --by anna` moves by metres, whatever holds the thing; a gap or `at` changes.
+
+## Turns
+
+- `yaw`: degrees round the vertical axis, counterclockwise seen from above.
+- Relations count with the box round the turned thing. Two things that go into each other, or one that floats, are refused.
+
+Next: `rendom guide camera`, `rendom guide changing`.

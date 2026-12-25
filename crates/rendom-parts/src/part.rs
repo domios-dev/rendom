@@ -106,7 +106,7 @@ fn mentioned(member: &Entry) -> BTreeSet<String> {
 }
 
 /// A setting as a scene text holds it. Its 32 bits become the shortest number that reads back.
-fn written(setting: &Setting) -> Value {
+pub(crate) fn written(setting: &Setting) -> Value {
     let one = |x: f32| number(x.to_string().parse().expect("a number reads back"));
     match setting {
         Setting::Number(x) => one(*x),
@@ -322,7 +322,7 @@ impl Part {
 }
 
 /// A whole number in the range of the knob that depends on the name alone.
-fn own_seed(copy: &str, knob: &Knob) -> Option<Setting> {
+pub(crate) fn own_seed(copy: &str, knob: &Knob) -> Option<Setting> {
     let rendom_core::Range::Numbers([low, high]) = knob.range else {
         return None;
     };

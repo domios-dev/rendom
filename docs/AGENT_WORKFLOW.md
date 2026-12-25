@@ -2,7 +2,7 @@
 
 You are an AI agent. You see numbers and still pictures, never the running film. This document is the way of work from the story to the final film. Read it and `docs/SCALE.md` as a whole before you start; together under 7000 words.
 
-**State on 24 December 2026.** The commands below are a specification; the CLI does not exist yet. A council of three models wrote it. What was tried in a small trial is marked **[tried]**, the rest is a design. The evidence is in `docs/council-agent-workflow.md`, section 12 says what the contracts needed first.
+**State on 25 December 2026.** The program exists: what a command is called, how it is used and what it answers stands in `rendom guide` and `rendom help`, and only there. This document is the way of work and the reasons. **Still to come, and marked so below:** `rendom variant`, `sheet`, `compare`, `size sheet`, and `probe --picture`. A council of three models wrote it. What was tried in a small trial is marked **[tried]**. The evidence is in `docs/council-agent-workflow.md`, section 12 says what the contracts needed first.
 
 ## 1. Five rules
 
@@ -20,11 +20,11 @@ You are an AI agent. You see numbers and still pictures, never the running film.
 | 2. Voice | record one take per line with word times | (voice tool) |
 | 3. Clock | read takes, set line starts, name the strikes | `rendom clock import`, `clock set a08 --start 39.4`, `clock set tower.hit --on ...`, `clock show` |
 | 4. Scene | write objects, groups, shots; read the summary | `rendom scene new`, `scene check`, `scene show` |
-| 5. Sizes | look at one scale sheet per main object | `rendom size sheet castle` |
+| 5. Sizes | look at one scale sheet per main object | `rendom size sheet castle` (to come) |
 | 6. Numbers | probe every main object over every shot | `rendom probe --shot model_shot` |
 | 7. Moving draft | whole film, true times | `rendom render draft`, then `rendom film check` |
-| 8. Council on the video | send clip and sheets; collect wishes | `rendom export clip`, `rendom sheet` |
-| 9. Changes | by name, dry run first; variants for matters of taste | `rendom scene set`, `variant` |
+| 8. Council on the video | send clip and sheets; collect wishes | `rendom export clip`, `rendom sheet` (to come) |
+| 9. Changes | by name, dry run first; variants for matters of taste | `rendom scene set`, `variant` (to come) |
 | 10. Look stills | full size frames **from the same file** | `rendom frame --at light.on+0.5 --quality look` |
 | 11. Final | all frames, resumed after a stop | `rendom render final`, `rendom film check` |
 | 12. Cut and delivery | clip, sound, subtitles, export | Video Studio, section 9 |
@@ -68,6 +68,7 @@ JSON, one object per line. This is the full example: the opening shot of the cas
 | `align` | `{"back": "hall"}` same back face (also `front`, `left`, `right`); `{"x": "hall"}` same middle |
 | `inside` | `{"back": 1}` one metre in from that edge of the thing it stands on |
 | `screen` | `{"x": 82, "at": "light.on"}` x on the screen in points at that time. Solved once, then the thing stands still in the scene |
+| `aside` | `[1, -2]` one metre to the right and two to the front of the place that the other keys give. It fixes nothing by itself |
 | `at` | `[x, y]` or `[x, y, z]`, the plain middle. For the first object, or as a way out |
 | `size` | numbers, or another object's measure on the same axis, plus or minus metres: `"lawn"`, `"lawn+0.3"`, `"hall-1"`. Nothing else, and no groups |
 | `look` | name of a material. Materials and light are data of the same file; their form is not settled here |
@@ -95,54 +96,64 @@ films/castle/
   out/            pictures, never in git
 ```
 
-(Until the tower proof is done, `films/tower/` still has a `time.json` with typed strikes. After it `clock.json` takes its place; it can hold fixed strikes too.)
+(`clock.json` is the time of a scene. A plain `time.json` with typed strikes is taken only where no `clock.json` lies beside the scene; if both do, the answer says which one was taken.)
 
 **Names** of objects and groups have no dots, because a dot leads to a key: `person.screen.x`.
 
 **Parts.** A thing used more than once stands once under `parts` in scene.json, so there is one file, one history and one undo:
 
 ```json
-"parts": {"tower": {"with": {"windows": 30, "seed": 7}, "objects": [
-  {"name": "wall", "class": "tower", "size": ["self", "self", "self-7"], "look": "slate"},
-  {"name": "roof", "class": "tower", "size": ["self", "self", 7], "on": "wall", "look": "slate"}]}}
+"parts": {"tower": {
+  "with": {"roof": {"unit": "m", "range": [3, 12], "default": 7, "see": "how tall the pointed roof is"}},
+  "objects": [
+   {"name": "wall", "class": "tower", "size": ["self", "self", "self-$roof"], "look": "slate"},
+   {"name": "roof", "class": "wall", "size": ["self", "self", "$roof"], "on": "wall", "look": "slate"}]}}
 ```
 
-- An object uses it: `{"name": "west_tower", "class": "tower", "size": [10, 10, 41], "on": "rock", "part": "tower", "with": {"windows": 12}}`. Ten towers are ten short lines.
+- An object uses it: `{"name": "west_tower", "class": "tower", "size": [10, 10, 41], "on": "rock", "part": "tower", "with": {"roof": 9}}`. Ten towers are ten short lines.
 - **Measures come from the object's `size` only** (`self`). `with` holds what `size` cannot say. Nothing stands in two places.
+- **`self`** is the box that this size gives; the members together fill it. A member that names no support stands on its floor, in the middle; `on`, `align` and `inside` may name `self`.
+- **Each parameter is a knob** with range, default and one sentence; `$roof` in a member takes its value. The knob `seed` is special: left out, every copy gets its own stones; given, all copies share them.
 - A change of the part changes all its uses, a parameter changes one. There are no parts inside parts.
 
-**Repeats.** `"repeat": {"count": 6, "along": "x", "gap": 4}`, or as a ring `{"count": 6, "around": "rock", "radius": 20}`. One entry; the name then stands for the whole, like a group.
+**Repeats.** `"repeat": {"count": 6, "along": "x", "gap": 4}`, or as a ring `{"count": 6, "around": "rock", "radius": 20}`. One entry; the name then stands for the whole, like a group. The relations place the whole row. The first of a ring stands to the right of the middle, the others follow counterclockwise seen from above.
 
-**Members** have a stroke in their name: `west_tower/roof`, `tower/3`. You can probe and find them, stand things beside them and point the camera at them. **You cannot change one alone.** Change the part or a parameter, or use `scene split`, which makes ordinary objects of them, once and for all, without changing the picture.
+**Members** have a stroke in their name: `west_tower/roof`, `tower/3`. You can probe and find them, stand things beside them and point the camera at them. **You cannot change one alone.** Change the part or a parameter, or use `scene split`: first it makes an object of each copy, which still uses the part, then of each member. Opening a part does not change the picture; the first step keeps places and sizes, but stones without a seed of their own may take another pattern.
 
-**Tables.** No list of stones stands in scene.json, only the file and what made it:
+**Tables.** No list of stones stands in scene.json. The object says what makes its table, and the scene lists the tables that were made:
 
 ```json
-"table": {"file": "tables/tower_wall.3fa9c2e1.json", "made_by": {"script": "layout.py", "with": {"seed": 42}}}
+"build": {"kind": "pieces", "table": {"made_by": {"script": "stones.py", "with": {"seed": 42}}}}
+
+"tables": {
+  "5b1f0c9e27aa4d10": {"file": "tables/tower_wall.3fa9c2e1.rtab", "digest": "3fa9c2e1..."}}
 ```
+
+- The script lies in the folder of the film and holds `def table(size, seed): ...`, which gives the columns: `{"id": ("u32", [...]), "rest_place": ("vec3", [...]), ...}`. The size comes from the object. In a part write `"seed": "$seed"`; in a repeat without a part every copy gets its own `seed`.
+- The list `tables` at the top of the scene is written by `table make`, one line for each table, found by the digest of script, parameters and size. Copies made from the same values share a line and a file. Only the script counts, not what it imports.
 
 - Places in a table count from the middle of the object, unturned. So its stones and their starting places come along when the object is moved, turned, copied or swapped.
 - The name of the file carries the digest of its content. Making a table anew writes a new file and a new revision; the old file stays. So undo finds the old stones.
-- If script, parameters or the object's size have changed, `scene check` says `table.stale` and names the command that makes the table anew. If the content does not fit the name, it says `table.changed`. The check itself runs nothing.
+- If script, parameters or the object's size have changed, `scene check` says `table.stale` and names the command that makes the table anew. If the content does not fit the name, it says `table.digest_mismatch`. The check itself runs nothing.
 
 **Arranging.** Besides `set`, `add`, `rm` and `scale` (section 7):
 
 | Command | Does |
 |---|---|
-| `rendom scene copy <name> <new> --set right_of=X gap=3` | a second one; its place in the same words as in the scene. Of a group everything inside is copied too, with the new name in front: `castle2_hall` |
+| `rendom scene copy <name> <new> right_of=X gap=3` | a second one; its place in the same words as in the scene. Of a group everything inside is copied too, with the new name in front: `castle2_hall` |
 | `rendom scene repeat <name> --count 6 --along x --gap 4` or `--around <name> --radius 20` | writes `repeat` |
-| `rendom scene split <name>` | makes ordinary objects of the members of a part or a repeat |
-| `rendom scene move <name> --by 0 1.5 0` | moves by metres. If a relation holds the thing, its `gap` or `lift` changes and the relation stays. If there is no number to change (`align`, `inside`, `screen`, the middle of a neighbour): `place.held`, with the key |
+| `rendom scene split <name>` | of a repeat: an object of each copy, which still uses the part; of an object with a part: ordinary objects of its members. `--all` does both at once |
+| `rendom scene move <name> 0 1.5 0` | moves by metres; they stand after the name, because `--by` says in every command who makes the change. If a relation holds the thing, its `gap` or `lift` changes and the relation stays. If there is no number to change (`align`, `inside`, `screen`, the middle of a neighbour): `place.held`, with the key |
 | `rendom scene swap <a> <b>` | the two exchange their places, and in the relations of all others the two names are exchanged. So the neighbours stay, apart from what differs in size |
 | `rendom scene rename <name> <new>` | with everything that refers to it. The old seed is written down, so the stones stay the same. Shader files that use the name are listed first |
 | `rendom scene lock <name>[.<key>] --why "owner approved"`, `scene unlock` | refuses every change of the thing, also when something below it would move it, and an undo that would change it. The reason stands in every refusal |
 | `rendom scene apply <file>` | one change per line, in the words of these commands; one revision, all or none |
 | `rendom scene find [--class tower] [--in-frame --at T] [--near X --within 5]` | names, not pictures |
 | `rendom pick --at T --screen 47 31` | what is at this point of the picture: object, stone, look, distance |
-| `rendom table make <name>` | makes the table of an object anew |
-| `rendom table clean` | shows how much room old tables take, and removes only those that no revision and no variant refers to. First with `--dry-run` |
+| `rendom table make [<name>...]` | makes the tables anew that are out of date, as one revision. `--dry-run` shows the program it will start. If the script fails or its table does not pass the check, the scene stays as it was |
+| `rendom table clean` | shows how much room old tables take, and with `--yes` removes those that no revision, no variant and no other text of the film speaks of. Without `--yes` it removes nothing |
 
-To speak about many things with one word, add a group with `scene add`. All commands that change something take `--dry-run` and `--expect-rev` and answer with what changed and what moved because of it. All changes of the scene can be undone; a table that `table clean` has removed can only be made anew.
+To speak about many things with one word, add a group with `scene add`. All commands that change something need `--by <name>`, take `--dry-run`, `--base-rev` and `--expect-rev`, and answer with what changed and what moved because of it. All changes of the scene can be undone; a table that `table clean` has removed can only be made anew.
 
 ## 4. Who gives way
 
@@ -154,7 +165,7 @@ To speak about many things with one word, add a group with `scene add`. All comm
 
 If the camera wants a thing that is itself placed by the screen, that is a circle and is refused (`place.circle`).
 
-After every change the answer says what you changed **and what moved because of it**. Read the second list.
+After every change the answer says what you changed, **what moved because of it, and which cameras moved**. If a thing gets another size and a shot wishes its height in the picture, the camera takes the new size back; the answer says so (`wishes_kept`) with the command that changes the wish.
 
 ## 5. Camera by intent
 
@@ -183,28 +194,34 @@ After every change the answer says what you changed **and what moved because of 
 
 ## 6. Probe: is it there, can it be seen **[tried without pictures]**
 
-`rendom probe [name...] [--at T | --range A..B | --shot S] [--picture]`. Without names: every object with class `person` and every object or group the camera wants.
+`rendom probe [name...] [--at T | --range A..B | --shot S]`; `--picture` is to come. Without names: every object with class `person` and every object or group the camera wants.
 
 ```json
 {"ok": true, "command": "probe", "data": {"person": {"at": "light.on", "in_frame": "no", "inside_share": 0.0, "screen": {"x0": 106.1, "y0": 64.5, "x1": 109.9, "y1": 71.2},
- "stands_on": "table", "gap_m": 0.0, "covered": null, "maybe_covered_by": [], "size_m": [0.5, 0.35, 1.75], "as_high_as": {"main_tower": 0.175}, "contrast": null, "null_because": "needs --picture"}},
+ "stands_on": "table", "gap_m": 0.0, "size_m": [0.5, 0.35, 1.75], "as_high_as": {"main_tower": 0.175}, "why": "a person is always asked for", "why_this_frame": "the worst of the 84 frames of shot model_shot"}},
  "next": ["rendom scene set person.screen.x 82 --dry-run"]}
 ```
 
 - `in_frame` is `yes`, `part`, `no`, or `unknown` when only the card knows the place. With `x1` over 100 the thing leaves to the right.
 - **Over a range you get the worst time, and the first and last bad frame.** Never probe only the ends: in the castle draft the person was in frame at 0.8 s and at 3.2 s and outside from about 0.9 to 1.9 s.
-- From boxes alone we only know `maybe_covered_by`: one can look through the gaps of a wall. True cover comes with `--picture`.
-- `--picture` draws one small frame and adds `covered`, `contrast` (brightness of the thing against the ring around it) and exposure. It needs the graphics card. Black on black is found only here. **The number from which contrast is too low is open; it must be set with rendered frames.**
+- From boxes alone we only know `maybe_covered_by`: one can look through the gaps of a wall. True cover comes with `--picture` (to come).
+- `--picture` (to come) draws one small frame and adds `covered`, `contrast` (brightness of the thing against the ring around it) and exposure. It needs the graphics card. Black on black is found only here. **The number from which contrast is too low is open; it must be set with rendered frames.**
 
 | Error | Next step |
 |---|---|
 | `scene.unknown_name` | the nearest known names |
 | `clock.unknown_strike` | list of strikes; `rendom clock show` |
-| `probe.no_picture` | the card is busy or missing; the answer still has all numbers that need no picture |
+| `probe.no_picture` (to come) | the card is busy or missing; the answer still has all numbers that need no picture |
 
 ## 7. The other commands
 
 All commands follow the old `drop` CLI (`docs/references.md`, entry 15): `noun verb`, always JSON, one envelope `{ok, command, data, next}` or `{ok: false, error: {code, message, next}}`, no questions, same command twice changes nothing. Exit codes: 2 usage, 3 not found, 4 conflict, 5 engine, 6 refused by a check. Every changing command takes `--dry-run` and `--expect-rev N`.
+
+**Several at once.** Every changing command needs `--by <name>` and refuses without it (`cli.no_name`). `--base-rev N` says on which revision a change was thought out: other keys go through, the same key gives `scene.conflict` with both values and the name. `scene hold` keeps a thing for one writer (`scene.held`), `scene lock` keeps it from everybody. An undo takes back what others did only with `--including <names>`.
+
+**Said twice.** What sets a value is the same the second time. A step (`move`, `scale`, `swap`, `apply`, `undo` without a number) given twice in a row by the same name is answered with `"noop": true` and the revision it made; `--again` makes one more step.
+
+**The check** runs before a change is written. It refuses what the change brings; faults that were there before are only named (`check.known_before`), so that a broken scene can be repaired step by step. An undo is never refused by the check. A change that makes a table old is written and says so (`tables_old`).
 
 **Read**
 
@@ -215,25 +232,25 @@ All commands follow the old `drop` CLI (`docs/references.md`, entry 15): `noun v
 | `rendom scene log`, `scene diff A B` | revisions; changes in words | `scene.no_revision`: the last ten |
 
 ```json
-{"ok": true, "command": "scene show", "data": {"rev": 12, "objects": [{"name": "main_tower", "class": "fantasy_tower", "at": [2, 3.2, 7], "size": [1.6, 1.6, 10], "real": [38.4, 38.4, 240], "on": "base", "screen": [46.6, 29.0, 55.9, 60.9], "moves": []}], "warnings": []}, "next": []}
+{"ok": true, "command": "scene show", "data": {"rev": 12, "objects": [{"name": "main_tower", "class": "fantasy_tower", "at": [2, 3.2, 7], "size": [1.6, 1.6, 10], "real": [38.4, 38.4, 240], "on": "base", "screen": {"x0": 46.6, "y0": 29.0, "x1": 55.9, "y1": 60.9}}], "warnings": []}, "next": []}
 ```
 
 **Change by name**
 
 | Command | Does | Errors, next step |
 |---|---|---|
-| `rendom scene new <file>` | takes over a scene text after all checks | `scene.unknown_key`: allowed keys |
-| `rendom scene set <name>.<key> <value>` | one value; several pairs in one call are one revision | `place.twice`: "x is fixed by right_of and at; remove one" |
-| `rendom scene add '<json>'`, `scene rm <name>` | `rm` is refused while others stand on the thing | `scene.in_use`: who uses it |
+| `rendom scene new <file>`, or `--name <film>` | takes over a scene text after all checks; or begins with a ground, a sun and one shot | `scene.unknown_key`: allowed keys |
+| `rendom scene set <name>.<key> <value>` | one value, `null` takes the key away; several pairs in one call are one revision | `place.twice`: "x is fixed by right_of and at; remove one" |
+| `rendom scene add <name> KEY=VALUE...` or `'<json>'`, `scene rm <name>` | `rm` is refused while others stand on the thing | `scene.in_use`: who uses it |
 | `rendom scene scale <name> <factor>` | multiplies the **written** sizes once. No factor stays in the text | `size.outside_class` |
 | `rendom scene undo [--to REV]` | makes a new revision equal to the old one | `scene.no_revision` |
 
 ```json
 {"ok": true, "command": "scene set", "data": {"dry_run": true, "rev": 12, "changed": [{"what": "person.screen.x", "from": 108, "to": 82}],
- "moved": [{"name": "person", "screen_x": [108.0, 82.0], "because": "person.screen"}], "check": {"failed": 0}}, "next": ["repeat without --dry-run"]}
+ "moved": [{"name": "person", "screen_x": [108.0, 82.0], "because": "person.screen.x"}], "check": {"failed": 0}}, "next": ["rendom scene set person.screen.x 82 --by anna"]}
 ```
 
-**Variants.** `rendom variant new <name> --set K V ...` keeps only the differences to the scene, `variant sheet A B --at T` draws them side by side, `variant keep <name>` makes them one revision, `variant rm` drops them. If the scene has changed under a variant in the same key: `variant.conflict`, with both values.
+**Variants (to come).** `rendom variant new <name> --set K V ...` keeps only the differences to the scene, `variant sheet A B --at T` draws them side by side, `variant keep <name>` makes them one revision, `variant rm` drops them. If the scene has changed under a variant in the same key: `variant.conflict`, with both values.
 
 ```json
 {"ok": true, "command": "variant new", "data": {"name": "person_left", "base_rev": 12, "differs": [{"what": "person.screen.x", "from": 82, "to": 72}]}, "next": ["rendom variant sheet scene person_left --at light.on"]}
@@ -244,9 +261,9 @@ All commands follow the old `drop` CLI (`docs/references.md`, entry 15): `noun v
 | Command | Gives | Errors, next step |
 |---|---|---|
 | `rendom frame --at T [--quality draft]` | one picture. Wish: under a second. A process that stays open will be needed; to be measured | `clock.outside`: length of the film |
-| `rendom sheet --every S`, `--strikes`, `--shot N`, `--at T1,T2` | contact sheet with time, frame and strike name on each picture; `--strikes` draws the frame before, at and after | `sheet.too_many`: the step that fits |
-| `rendom compare A B --at T` | A, B and the enlarged difference in one picture, with numbers. A and B are revisions, variants or qualities | `compare.size`: both are brought to the smaller size with `--fit` |
-| `rendom size sheet <name>` | see `docs/SCALE.md`, 5 | `size.missing` |
+| to come: `rendom sheet --every S`, `--strikes`, `--shot N`, `--at T1,T2` | contact sheet with time, frame and strike name on each picture; `--strikes` draws the frame before, at and after | `sheet.too_many`: the step that fits |
+| to come: `rendom compare A B --at T` | A, B and the enlarged difference in one picture, with numbers. A and B are revisions, variants or qualities | `compare.size`: both are brought to the smaller size with `--fit` |
+| to come: `rendom size sheet <name>` | see `docs/SCALE.md`, 5 | `size.missing` |
 
 ```json
 {"ok": true, "command": "compare", "data": {"a": "rev 11", "b": "rev 12", "at": "light.on", "file": "out/compare_11_12.png", "mean_difference": 0.012, "largest_difference": {"value": 0.61, "screen": [82, 68], "object": "person"}}, "next": []}
@@ -257,14 +274,14 @@ All commands follow the old `drop` CLI (`docs/references.md`, entry 15): `noun v
 `rendom render draft|look|final [--range A..B]` draws the missing frames only. `rendom film check` reads the frames that exist: exposure, share of black, burnt out share, still stretches (start, end), jumps in brightness, missing or broken frames. The limits are open until the tower proof has given real frames.
 
 ```json
-{"ok": false, "command": "film check", "error": {"code": "film.jump", "message": "brightness jumps by 0.31 at frame 104, no strike there", "next": "rendom sheet --at 103f,104f,105f; if wanted: rendom clock set light.off --at 104f"}}
+{"ok": false, "command": "film check", "error": {"code": "check.brightness_jump", "message": "brightness jumps by 0.31 at frame 104, no strike or cut there", "next": "look at frames 103 to 105; if wanted: rendom clock set light.off --at 104f"}}
 ```
 
 (The numbers in this section's examples for `compare` and `film check` only show the form.)
 
 ## 8. The film clock **[tried]**
 
-**Owner: `clock.json` beside the scene file. `rendom clock` is the only writer.** Neither studio can own it: Audio Studio counts in bars and beats and has no spoken words, Video Studio places clips. Everybody else reads it.
+**Owner: `clock.json` beside the scene file. `rendom clock` is the only writer**, through the same store as the scene: names, revisions, conflicts, `rendom scene log --scene clock.json`. Neither studio can own it: Audio Studio counts in bars and beats and has no spoken words, Video Studio places clips. Everybody else reads it.
 
 - Times are whole ticks, 48 000 per second (one sound sample). At 24 frames per second a frame is 2000 ticks; at 25, 30 and 60 it is whole too. For other rates calculate with the fraction and round up once. An event belongs to the first frame at or after it.
 - A line has a start and its words **relative to the first spoken word**. `span` is the space the line needs: from the earlier of sound start and first word to the later of sound end and last letter.
@@ -301,6 +318,7 @@ Found on the way: in the draft the tower strikes at 44.40 s, but "tall tower" is
 | Command | Does | Errors, next step |
 |---|---|---|
 | `rendom clock import <lines.json> <takes>` | reads voice files and their letter times, writes lines and words | `clock.no_words`: the take without word times |
+| `rendom clock set end 65` | the length of the film; makes the clock where there is none, with the strikes of a `time.json` | |
 | `rendom clock set <strike> --on a08:"tall tower" [--edge end] [--nth 2] --add 0.2` or `--at 0.8` | one strike | `clock.words`: "found 0 times in a08", with the text of the line; found twice: use `--nth` |
 | `rendom clock set a08 --start 39.4`, `rendom clock set mix <file>` | start of a line; the approved mix | `clock.overrun`: as below |
 | `rendom clock retake a08 <take> [--ripple]` | new take; answers with old and new frame of every bound strike | `clock.overrun`: ms and line; `--ripple` or a shorter take |
@@ -308,7 +326,7 @@ Found on the way: in the draft the tower strikes at 44.40 s, but "tall tower" is
 | `rendom clock export srt` | subtitles from words | |
 
 ```json
-{"ok": false, "command": "clock retake", "error": {"code": "clock.overrun", "message": "a08 runs 140 ms into a09", "next": "rendom clock retake a08 takes/a08_t2 --ripple --dry-run"}}
+{"ok": false, "command": "clock retake", "error": {"code": "clock.overrun", "message": "a08 runs 140 ms into a09", "next": "rendom clock retake --by anna a08 takes/a08_t2 --ripple --dry-run; or record a shorter take"}}
 ```
 
 ## 9. The studios

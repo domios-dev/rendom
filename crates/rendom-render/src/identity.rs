@@ -72,6 +72,6 @@ impl FrameInputs<'_> {
 }
 
 /// Plain data as JSON; its maps have a fixed order.
-fn json(value: &impl serde::Serialize) -> Vec<u8> {
+pub(crate) fn json(value: &impl serde::Serialize) -> Vec<u8> {
     serde_json::to_vec(value).expect("plain data can always be written")
 }

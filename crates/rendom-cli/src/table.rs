@@ -125,8 +125,8 @@ const FRAME_ARGS: &[Arg] = &[
         value: "FILE",
         required: false,
         unit: "path",
-        default: "time.json beside --scene",
-        about: "Film time JSON file with frame rate, end tick, and named strikes.",
+        default: "clock.json beside --scene, else time.json there",
+        about: "Times of the film, a clock.json or a plain time file: frame rate, end tick and named strikes.",
     },
     Arg {
         name: "--quality",
@@ -171,6 +171,21 @@ const FRAME_ARGS: &[Arg] = &[
 ];
 
 const FRAME_ERRORS: &[ErrorDoc] = &[
+    ErrorDoc {
+        code: "table.stale",
+        failure: Failure::Refused,
+        when: "Script, parameters or size of an object have changed since its table was made; the answer names the command.",
+    },
+    ErrorDoc {
+        code: "place.twice",
+        failure: Failure::Refused,
+        when: "Two keys fix one direction of an object; layout errors name file and line.",
+    },
+    ErrorDoc {
+        code: "part.box",
+        failure: Failure::Refused,
+        when: "The members of a part do not fill the size that the object gives.",
+    },
     ErrorDoc {
         code: "cli.usage",
         failure: Failure::Usage,
@@ -539,7 +554,16 @@ pub fn unknown(words: &[String]) -> Envelope {
     } else {
         format!("no command \"{command}\"")
     };
-    let next = if candidates.is_empty() {
+    // Of a noun that exists all its verbs are said: the nearest word is seldom the one meant.
+    let noun = clean.first().copied().unwrap_or_default();
+    let verbs: Vec<String> = all()
+        .into_iter()
+        .filter(|one| one.path.len() > 1 && one.path[0] == noun)
+        .map(|one| one.path[1..].join(" "))
+        .collect();
+    let next = if verbs.len() > 1 {
+        format!("rendom help {noun}; {noun} knows: {}", verbs.join(", "))
+    } else if candidates.is_empty() {
         "run `rendom guide`".to_owned()
     } else {
         format!(

@@ -10,7 +10,7 @@ use rendom_core::{
 };
 use rendom_gpu::{Format, ImageDesc, Kernel};
 use rendom_graph::{BufferId, Graph, Id, PassBuilder};
-use rendom_scene::{FrameState, Look as SceneLook, Object, Scene};
+use rendom_scene::{CameraKey, Ease, FrameState, Look as SceneLook, Object, Scene};
 use rendom_shader::ShaderSource;
 use rendom_shading::params;
 use std::collections::BTreeMap;
@@ -46,6 +46,8 @@ pub trait Rays {
     fn trace(&self, g: &mut Graph, rays: BufferId, size: [u32; 2], mirror: bool) -> BufferId;
     /// One `u32` for each of `count` rays: 1 free, 0 blocked. A ray of length 0 is free.
     fn shadow(&self, g: &mut Graph, rays: BufferId, count: u32) -> BufferId;
+    /// The same question, but only pieces that light does not notice stand in the way (`"casts": false` in the scene).
+    fn unlit(&self, g: &mut Graph, rays: BufferId, count: u32) -> BufferId;
 }
 
 /// One sample of a frame.
@@ -61,6 +63,23 @@ pub struct Moment<'a> {
     pub sample: u32,
     /// Width and height of the picture in pixels.
     pub size: [u32; 2],
+}
+
+/// Bytes a memory takes for each pixel of one sample: `Remembered` in slang/look.slang.
+pub const MEMORY_BYTES: u64 = 16;
+
+/// What a sample does with the light of a frame before it. The picture is the same to the bit in all three cases.
+/// Whoever says `Read` has proof that nothing the light depends on has changed since `Store`.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum Memory {
+    /// Everything is calculated and nothing kept.
+    #[default]
+    Off,
+    /// Everything is calculated; what does not run with the time is kept here.
+    Store(BufferId),
+    /// Only the rest is calculated; a pixel whose tile took no sample so far is filled in. [`Seen::hits`] and
+    /// [`Seen::share`] then hold the rest alone.
+    Read(BufferId),
 }
 
 /// What a sample leaves behind.
@@ -143,7 +162,80 @@ struct LookFrame {
     place_spot: u32,
     place_beam: u32,
     strongest: f32,
+    kept_frame: u32,
+    kept_time: f32,
+    kept_tick: i32,
+    memory: u32,
     clusters: u32,
+    baked: u32,
+    dawn: f32,
+    keeps_water: u32,
+    splits: u32,
+    unlit: u32,
+    covers: u32,
+}
+
+/// Samples for each cell of a bake.
+pub const BAKE_SAMPLES: u32 = 32;
+/// Size of a pixel one metre away, for the paths of a bake: that of a common lens. A camera has no say in a bake.
+const BAKE_PIXEL: f32 = 4e-4;
+/// Cells in a row of the "picture" they are calculated in.
+const BAKE_ROW: u32 = 2048;
+
+/// Width and height of a picture that has a place for so many cells.
+pub fn bake_size(cells: u32) -> [u32; 2] {
+    [BAKE_ROW, cells.div_ceil(BAKE_ROW).max(1)]
+}
+
+/// The cells of a bake: the numbers of [`first_cells`](crate::first_cells) on the card.
+#[derive(Clone, Copy, Debug)]
+pub struct BakedCells {
+    /// One `u32` for each row of pieces, and one more.
+    pub first: BufferId,
+    /// Rows of pieces.
+    pub rows: u32,
+    /// All cells.
+    pub count: u32,
+}
+
+/// Light that [`Look::bake`] has made, for [`Look::sample_with`].
+#[derive(Clone, Copy, Debug)]
+pub struct Baked {
+    /// As in [`BakedCells`].
+    pub first: BufferId,
+    /// `float3` for each cell, and behind them, if `dawn` is true, for each cell once more.
+    pub light: BufferId,
+    /// Number of cells.
+    pub cells: u32,
+    /// The first half was made at dawn 0 and the second at dawn 1.
+    pub dawn: bool,
+}
+
+/// The buffers along the paths of one sample.
+#[derive(Clone, Copy)]
+struct Walk {
+    rays: BufferId,
+    paths: BufferId,
+    light: BufferId,
+    share: BufferId,
+    veil: BufferId,
+    rest: BufferId,
+    known: BufferId,
+    bare: BufferId,
+    bake_first: BufferId,
+    baked: BufferId,
+    lamps: BufferId,
+    briefs: BufferId,
+    clusters: BufferId,
+}
+
+/// What the paths of a sample have met.
+struct Met {
+    /// For the first rays and for each reflection.
+    hits: Vec<BufferId>,
+    /// The answers of the first shadow rays.
+    free: BufferId,
+    fog: Option<BufferId>,
 }
 
 const NONE: u32 = u32::MAX;
@@ -164,6 +256,7 @@ struct Named {
     family: u32,
     slot: u32,
     snow: f32,
+    unlit: u32,
 }
 
 /// A lamp before its brightness is known: `LampAt` in slang/lamps.slang.
@@ -270,6 +363,12 @@ struct OurKernels {
     /// Keeps the fog for a last pass of the film.
     fog: Option<Kernel>,
     light: Kernel,
+    /// Without and with keeping the light.
+    join: [Kernel; 2],
+    bake_start: Kernel,
+    bake_sum: Kernel,
+    recall: Kernel,
+    cover: [Kernel; 2],
     add: Kernel,
     divide: Kernel,
     noise: Kernel,
@@ -288,6 +387,28 @@ pub struct Look<'a> {
     families: BTreeMap<Name, Family>,
     film_looks: Vec<Name>,
     panes: Vec<Panes>,
+    /// No shader of the film asks for the time.
+    timeless: bool,
+}
+
+/// Does a film's shader give the same at every moment? Only a file that never touches its parameter `moment` and
+/// takes nothing from other files of the film is believed; `names` and the library of the engine know no time.
+fn is_timeless(text: &str) -> bool {
+    let ours = |line: &str| {
+        let what = line
+            .trim_start_matches("#include")
+            .trim_start_matches("import");
+        let what = what.trim().trim_matches([';', '"', '<', '>', ' ']);
+        what.starts_with("rendom/") || ["film", "hit", "piece", "names", "random"].contains(&what)
+    };
+    let mut lines = text.lines().map(str::trim_start);
+    let from_ours = lines.all(|line| {
+        let takes = line.starts_with("#include") || line.starts_with("import");
+        !takes || ours(line.split("//").next().unwrap_or(line))
+    });
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let count = |name: &str| text.split(|c| !word(c)).filter(|w| *w == name).count();
+    from_ours && count("moment") <= 1 && count("FilmMoment") <= 1
 }
 
 pub(crate) fn include(text: &Path) -> String {
@@ -356,6 +477,13 @@ struct Buffers {
     spot_count: u32,
     brightest_spot: f32,
     set: LookStage,
+}
+
+impl Buffers {
+    fn foggy(&self) -> bool {
+        let fog = &self.set.fog;
+        fog.haze > 0.0 || fog.dense > 0.0 || fog.bands > 0.0
+    }
 }
 
 pub(crate) fn list<T: NoUninit + Zeroable>(g: &mut Graph, name: &str, data: &[T]) -> BufferId {
@@ -479,6 +607,17 @@ impl<'a> Look<'a> {
                 None => None,
             },
             light: add(light)?,
+            join: [
+                add(source("join").define("KEEP", 0))?,
+                add(source("join").define("KEEP", 1))?,
+            ],
+            bake_start: add(source("bake_start"))?,
+            bake_sum: add(source("bake_sum"))?,
+            recall: add(source("recall"))?,
+            cover: [
+                add(source("cover").define("PART", 0))?,
+                add(source("cover").define("PART", 1))?,
+            ],
             add: add(source("add"))?,
             noise: add(source("rest").define("TILE", 1))?,
             rest: add(source("rest").define("TILE", 0))?,
@@ -501,6 +640,15 @@ impl<'a> Look<'a> {
                 });
             }
         }
+        let looks = film.scene.looks.values();
+        let mut theirs = looks
+            .filter_map(|look| look.surface.as_ref())
+            .chain(&films.air)
+            .chain(&films.light);
+        let timeless = films.distance.is_none()
+            && theirs.all(|file| {
+                std::fs::read_to_string(film.folder.join(file)).is_ok_and(|t| is_timeless(&t))
+            });
         Ok(Self {
             film,
             ours,
@@ -508,7 +656,31 @@ impl<'a> Look<'a> {
             families,
             film_looks,
             panes,
+            timeless,
         })
+    }
+
+    /// Does the light of resting things repeat from frame to frame at this moment? It does while the camera rests, that
+    /// is between two equal keys, after a key that holds, and outside the first and last key, when no shader of the film
+    /// asks for the time. Then the noise on such things stands still as well. It follows from the keys and the moment
+    /// alone, so a frame drawn by itself has the same. The value `still` of the finish turns it off.
+    pub fn repeats(&self, state: &FrameState) -> bool {
+        let wanted = self.finish_values(state).is_ok_and(|v| v.1.still >= 0.5);
+        if !wanted || !self.timeless {
+            return false;
+        }
+        let shot = self.film.scene.shots.iter().find(|s| s.name == state.shot);
+        let Some(shot) = shot else { return false };
+        let begun = |key: &CameraKey| {
+            let at = key.at.resolve(self.film.strikes);
+            at.is_ok_and(|at| at <= state.tick)
+        };
+        let next = shot.camera.partition_point(begun);
+        let (Some(from), Some(to)) = (next.checked_sub(1), shot.camera.get(next)) else {
+            return true;
+        };
+        let from = &shot.camera[from];
+        from.ease == Ease::Hold || from.camera == to.camera
     }
 
     /// Takes over a changed scene. When `compile` keeps its kernels, other values cost next to nothing.
@@ -602,8 +774,8 @@ impl<'a> Look<'a> {
                 continue;
             }
             let object: &Object = &scene.objects[panes.object];
-            // what only a mirror shows is not there, so it gives no light either
-            if object.seen == rendom_scene::Seen::Mirror {
+            // what only a mirror shows is not there, so it gives no light either, and nor does what light passes by
+            if object.seen == rendom_scene::Seen::Mirror || !object.casts {
                 continue;
             }
             let now: Option<Vec<PieceNow>> = if panes.moves {
@@ -656,6 +828,7 @@ impl<'a> Look<'a> {
                     family: self.families.get(&o.look)?.number(),
                     slot: slots.get(&o.look).copied().unwrap_or(0),
                     snow: snow.get(&o.look).copied().unwrap_or(0.0),
+                    unlit: u32::from(!o.casts && o.pieces().is_some()),
                 })
             })
             .collect();
@@ -699,9 +872,178 @@ impl<'a> Look<'a> {
         sums: Sums,
         geometry: &impl Rays,
     ) -> Result<Seen, Error> {
+        self.sample_with(g, m, rest, sums, geometry, Memory::Off, None)
+    }
+
+    /// The same with a memory, only where [`Look::repeats`] says so; elsewhere it must be `Off`. `baked` comes from
+    /// [`Look::bake`] for the pieces and lights of this moment.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_with(
+        &self,
+        g: &mut Graph,
+        m: &Moment,
+        rest: BufferId,
+        sums: Sums,
+        geometry: &impl Rays,
+        memory: Memory,
+        baked: Option<Baked>,
+    ) -> Result<Seen, Error> {
+        let repeats = self.repeats(m.state);
+        assert!(
+            repeats || matches!(memory, Memory::Off),
+            "a memory in a shot whose light does not repeat"
+        );
         let v = self.values(g, m)?;
+        let mut frame = self.frame_of(&v, m, repeats);
+        frame.memory = match memory {
+            Memory::Off => 0,
+            Memory::Store(_) => 1,
+            Memory::Read(_) => 2,
+        };
+        if let Some(baked) = &baked {
+            frame.baked = baked.cells;
+            // `values` mixes night and dawn by the square
+            let dawn = v.set.sky.dawn;
+            frame.dawn = if baked.dawn { dawn * dawn } else { 0.0 };
+        }
+        let known = match memory {
+            Memory::Read(kept) => Some(kept),
+            _ => None,
+        };
+        let small = |o: &Object| !o.casts && o.pieces().is_some();
+        let covers = known.is_some() && self.film.scene.objects.iter().any(small);
+        frame.covers = u32::from(covers);
+        let mut w = self.walk(g, &v, &frame, rest, known, baked);
+        Bind::new(g, "camera", &self.ours.camera)
+            .constants("frame", &frame)
+            .read("memory", w.known)
+            .read("resting", sums.resting)
+            .write("rays", w.rays)
+            .write("paths", w.paths)
+            .write("light", w.light)
+            .write("share", w.share)
+            .write("veil", w.veil)
+            .threads(m.size);
+        if covers {
+            // does something that no kept light knows of stand before what is kept?
+            let pixels = m.size[0] * m.size[1];
+            let bytes = size_of::<Ray>() as u64 * u64::from(pixels);
+            let ways = g.temp_buffer("ways to the known", bytes);
+            Bind::new(g, "cover", &self.ours.cover[0])
+                .constants("frame", &frame)
+                .read("memory", w.known)
+                .read("veil", w.veil)
+                .read("rays", w.rays)
+                .write("ways", ways)
+                .threads(m.size);
+            w.bare = geometry.unlit(g, ways, pixels);
+            Bind::new(g, "cover", &self.ours.cover[1])
+                .constants("frame", &frame)
+                .read("bare", w.bare)
+                .update("rays", w.rays)
+                .threads(m.size);
+        }
+        let met = self.follow(g, &v, &mut frame, &w, geometry, None);
+
+        let keeps = !matches!(memory, Memory::Off);
+        let join = Bind::new(g, "join", &self.ours.join[usize::from(keeps)])
+            .constants("frame", &frame)
+            .read("veil", w.veil)
+            .read("hits", met.hits[0])
+            .read("free", met.free)
+            .read("paths", w.paths)
+            .read("named", v.named)
+            .read("bare", w.bare)
+            .update("light", w.light);
+        match memory {
+            Memory::Off => join,
+            Memory::Store(kept) => join.write("memory", kept),
+            Memory::Read(kept) => join.update("memory", kept),
+        }
+        .threads(m.size);
+        Ok(Seen {
+            light: w.light,
+            share: w.share,
+            hits: met.hits[0],
+            fog: met.fog,
+        })
+    }
+
+    /// Is light baked at this moment? Only when the value `bake` of the finish wants it, and not where the film has a
+    /// light or a field of its own, or a shader that asks for the time.
+    pub fn bakes(&self, state: &FrameState) -> bool {
+        let wanted = self.finish_values(state).is_ok_and(|v| v.1.bake >= 0.5);
+        wanted && self.timeless && self.film.scene.film.light.is_none()
+    }
+
+    /// The name of the track that moves the light from night to dawn. All other lights must stand still for a bake,
+    /// this one need not: everything between two skies is a mix of both.
+    pub fn dawn_track(&self) -> Option<Name> {
+        let mut looks = self.film.scene.looks.iter();
+        let (name, _) = looks.find(|(_, look)| look.kind.as_str() == "light.sky")?;
+        let track = Name::new(&format!("{name}.dawn")).ok()?;
+        self.film.scene.tracks.contains_key(&track).then_some(track)
+    }
+
+    /// Calculates the light in all cells ([`first_cells`](crate::first_cells)) and writes it into `into`, `float3` for
+    /// each cell, from cell `first_cell` on. The geometry must show nothing but pieces that rest, and answer for a
+    /// picture of the size of `m`, which has room for all cells ([`bake_size`]). It depends on the scene, on `m.state`
+    /// without its camera, and on nothing else.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bake(
+        &self,
+        g: &mut Graph,
+        m: &Moment,
+        rest: BufferId,
+        geometry: &impl Rays,
+        cells: BakedCells,
+        first_cell: u32,
+        into: BufferId,
+    ) -> Result<(), Error> {
+        let sum = g.temp_buffer("sum of cells", 16 * u64::from(m.size[0] * m.size[1]));
+        let v = self.values(g, m)?;
+        for sample in 0..BAKE_SAMPLES {
+            let m = Moment { sample, ..*m };
+            let mut frame = self.frame_of(&v, &m, true);
+            frame.bounces = 1;
+            frame.pixel = BAKE_PIXEL;
+            let mut w = self.walk(g, &v, &frame, rest, None, None);
+            w.bake_first = cells.first;
+            let pixels = u64::from(m.size[0] * m.size[1]);
+            let hits = g.temp_buffer("cell hits", size_of::<rendom_core::Hit>() as u64 * pixels);
+            let shown = g.temp_buffer("shown", SHOWN * pixels);
+            Bind::new(g, "bake.start", &self.ours.bake_start)
+                .constants("frame", &frame)
+                .constants("cells", &[cells.count, cells.rows])
+                .read("bake_first", cells.first)
+                .read("rest", rest)
+                .write("hits", hits)
+                .write("shown", shown)
+                .write("rays", w.rays)
+                .write("paths", w.paths)
+                .write("light", w.light)
+                .write("share", w.share)
+                .write("veil", w.veil)
+                .threads(m.size);
+            let met = self.follow(g, &v, &mut frame, &w, geometry, Some([hits, shown]));
+            let pass = Bind::new(g, "bake.sum", &self.ours.bake_sum)
+                .constants("frame", &frame)
+                .constants("cells", &[cells.count, first_cell, BAKE_SAMPLES])
+                .read("light", w.light)
+                .read("next", met.hits[1]);
+            match sample {
+                0 => pass.write("sum", sum),
+                _ => pass.update("sum", sum),
+            }
+            .update("baked", into)
+            .threads(m.size);
+        }
+        Ok(())
+    }
+
+    /// What is the same for all passes of a sample.
+    fn frame_of(&self, v: &Buffers, m: &Moment, repeats: bool) -> LookFrame {
         let [width, height] = m.size;
-        let pixels = width * height;
         let camera = &m.state.camera;
         let [right, middle, up] = camera.frame(width as f32 / height as f32);
 
@@ -712,9 +1054,7 @@ impl<'a> Look<'a> {
             places += u32::from(on);
             at
         };
-        let fog = &v.set.fog;
-        let foggy = fog.haze > 0.0 || fog.dense > 0.0 || fog.bands > 0.0;
-        let film_air = self.film.scene.film.air.is_some();
+        let foggy = v.foggy();
         let place_key = place(v.set.key.strength > 0.0);
         let place_rim = place(v.set.rim.strength > 0.0);
         let place_lamp = place(!v.places.is_empty());
@@ -731,7 +1071,8 @@ impl<'a> Look<'a> {
         // only small lamps: a face half a metre from an ordinary window counts as fully lit
         let strongest = if strongest > 0.0 { strongest } else { 1.0 };
         let seed = self.film.scene.seed;
-        let mut frame = LookFrame {
+        let time = (f64::from(m.tick) / TICKS_PER_SECOND as f64) as f32;
+        LookFrame {
             eye: camera.pos,
             lens: 0.5 * camera.aperture,
             right,
@@ -744,7 +1085,7 @@ impl<'a> Look<'a> {
             seed: [seed as u32, (seed >> 32) as u32],
             tick: m.tick,
             frame: m.frame,
-            time: (f64::from(m.tick) / TICKS_PER_SECOND as f64) as f32,
+            time,
             bounce: 0,
             bounces: v.set.sampling.bounces.round() as u32,
             objects: v.objects,
@@ -757,8 +1098,32 @@ impl<'a> Look<'a> {
             place_spot,
             place_beam,
             strongest,
+            kept_frame: if repeats { 0 } else { m.frame },
+            kept_time: if repeats { 0.0 } else { time },
+            kept_tick: if repeats { 0 } else { m.tick },
+            memory: 0,
             clusters: v.clusters.len() as u32,
-        };
+            baked: 0,
+            dawn: 0.0,
+            keeps_water: u32::from(self.film.scene.film.light.is_none()),
+            splits: u32::from(repeats),
+            unlit: u32::from(self.film.scene.objects.iter().any(|o| !o.casts)),
+            covers: 0,
+        }
+    }
+
+    /// The buffers of the paths of one sample, and its lamps.
+    fn walk(
+        &self,
+        g: &mut Graph,
+        v: &Buffers,
+        frame: &LookFrame,
+        rest: BufferId,
+        known: Option<BufferId>,
+        baked: Option<Baked>,
+    ) -> Walk {
+        // a buffer has to be there; nobody reads it
+        let nothing = list(g, "nothing", &[0u32; 4]);
         let count = v.places.len().max(1) as u64;
         let lamps = g.temp_buffer("lamps", LAMP * count);
         let briefs = g.temp_buffer("briefs of lamps", BRIEF * count);
@@ -774,52 +1139,107 @@ impl<'a> Look<'a> {
             let at = list_lamps(g, &v.places);
             let balls = list(g, "cluster places", &v.clusters);
             Bind::new(g, "lamps", &self.ours.lamps)
-                .constants("frame", &frame)
+                .constants("frame", frame)
                 .read("places", at)
                 .read("panes", v.slots[&3])
                 .write("lamps", lamps)
                 .write("briefs", briefs)
                 .threads([frame.lamps, 1]);
             Bind::new(g, "lamps", &self.ours.clusters)
-                .constants("frame", &frame)
+                .constants("frame", frame)
                 .read("cluster_places", balls)
                 .read("briefs", briefs)
                 .write("clusters", clusters)
                 .threads([frame.clusters, 1]);
         }
 
+        let pixels = u64::from(frame.size[0] * frame.size[1]);
+        let mut per_pixel = |name: &str, bytes: u64| g.temp_buffer(name, bytes * pixels);
+        Walk {
+            rays: per_pixel("rays", size_of::<Ray>() as u64),
+            paths: per_pixel("paths", PATH),
+            light: per_pixel("light", 12),
+            share: per_pixel("share", 4),
+            veil: per_pixel("veil", 16),
+            rest,
+            known: known.unwrap_or(nothing),
+            bare: nothing,
+            bake_first: baked.map_or(nothing, |baked| baked.first),
+            baked: baked.map_or(nothing, |baked| baked.light),
+            lamps,
+            briefs,
+            clusters,
+        }
+    }
+
+    /// Follows the paths from their first rays to their end. `start`: hits and surfaces of these rays, if somebody
+    /// else has made them; then there is no fog before them either.
+    fn follow(
+        &self,
+        g: &mut Graph,
+        v: &Buffers,
+        frame: &mut LookFrame,
+        w: &Walk,
+        geometry: &impl Rays,
+        start: Option<[BufferId; 2]>,
+    ) -> Met {
+        let Walk {
+            rays,
+            paths,
+            light,
+            share,
+            veil,
+            rest,
+            known,
+            bare,
+            bake_first,
+            baked,
+            lamps,
+            briefs,
+            clusters,
+        } = *w;
+        let (size, places) = (frame.size, frame.places);
+        let pixels = size[0] * size[1];
         let per_pixel =
             |g: &mut Graph, name: &str, bytes: u64| g.temp_buffer(name, bytes * u64::from(pixels));
-        let rays = per_pixel(g, "rays", size_of::<Ray>() as u64);
-        let paths = per_pixel(g, "paths", PATH);
-        let light = per_pixel(g, "light", 12);
-        let share = per_pixel(g, "share", 4);
-        Bind::new(g, "camera", &self.ours.camera)
-            .constants("frame", &frame)
-            .read("resting", sums.resting)
-            .write("rays", rays)
-            .write("paths", paths)
-            .write("light", light)
-            .write("share", share)
-            .threads(m.size);
-
-        let (mut first, mut fog) = (None, None);
+        let air = v.foggy() || self.film.scene.film.air.is_some();
+        let (mut all_hits, mut fog, mut first_free) = (Vec::new(), None, None);
         for bounce in 0..=frame.bounces {
             frame.bounce = bounce;
-            let hits = geometry.trace(g, rays, m.size, bounce > 0);
-            first.get_or_insert(hits);
+            let frame = &*frame;
+            let made = start.filter(|_| bounce == 0);
+            let hits = match made {
+                Some([hits, _]) => hits,
+                None => geometry.trace(g, rays, size, bounce > 0),
+            };
+            all_hits.push(hits);
+            if bounce == 0 && made.is_none() && frame.splits != 0 {
+                Bind::new(g, "recall", &self.ours.recall)
+                    .constants("frame", frame)
+                    .read("named", v.named)
+                    .read("memory", known)
+                    .read("bare", bare)
+                    .read("veil", veil)
+                    .update("rays", rays)
+                    .update("hits", hits)
+                    .threads(size);
+            }
 
-            let shown = per_pixel(g, "shown", SHOWN);
+            let shown = made.map_or_else(|| per_pixel(g, "shown", SHOWN), |[_, shown]| shown);
             for (family, kernel) in &self.surfaces {
+                if made.is_some() {
+                    break;
+                }
                 let values = match family {
                     Family::Film(i) => v.film[*i as usize],
                     _ => v.film_all,
                 };
                 let mut pass = Bind::new(g, family.pass(), kernel)
-                    .constants("frame", &frame)
+                    .constants("frame", frame)
                     .read("hits", hits)
                     .read("rays", rays)
                     .read("named", v.named)
+                    .read("paths", paths)
                     .read("rest", rest)
                     .read("casts", v.casts)
                     .read("film_values", values);
@@ -834,13 +1254,16 @@ impl<'a> Look<'a> {
                 } else {
                     pass.update("shown", shown)
                 }
-                .threads(m.size);
+                .threads(size);
             }
 
             let asked = per_pixel(g, "asked", size_of::<Ray>() as u64 * u64::from(places));
             let picks = per_pixel(g, "picks", PICK);
             Bind::new(g, "ask", &self.ours.ask)
-                .constants("frame", &frame)
+                .constants("frame", frame)
+                .read("bake_first", bake_first)
+                .read("memory", known)
+                .read("bare", bare)
                 .read("hits", hits)
                 .read("rays", rays)
                 .read("stage", v.stage)
@@ -848,13 +1271,15 @@ impl<'a> Look<'a> {
                 .read("briefs", briefs)
                 .read("clusters", clusters)
                 .read("spots", v.spots)
+                .read("paths", paths)
                 .write("asked", asked)
                 .write("picks", picks)
-                .threads(m.size);
+                .threads(size);
             let free = geometry.shadow(g, asked, pixels * places);
-            if foggy || film_air {
+            first_free.get_or_insert(free);
+            if air && made.is_none() {
                 Bind::new(g, "air", &self.ours.air)
-                    .constants("frame", &frame)
+                    .constants("frame", frame)
                     .read("hits", hits)
                     .read("rays", rays)
                     .read("stage", v.stage)
@@ -864,22 +1289,29 @@ impl<'a> Look<'a> {
                     .read("spots", v.spots)
                     .read("free", free)
                     .read("film_values", v.film_all)
+                    .read("memory", known)
+                    .read("bare", bare)
                     .update("paths", paths)
                     .update("light", light)
-                    .threads(m.size);
+                    .update("veil", veil)
+                    .threads(size);
             }
-            if let (0, Some(kernel)) = (bounce, &self.ours.fog) {
+            if let (0, None, Some(kernel)) = (bounce, made, &self.ours.fog) {
                 let kept = per_pixel(g, "fog", crate::styles::FOG);
                 Bind::new(g, "picture.fog", kernel)
-                    .constants("frame", &frame)
+                    .constants("frame", frame)
                     .read("paths", paths)
                     .read("light", light)
+                    .read("veil", veil)
                     .write("fog", kept)
-                    .threads(m.size);
+                    .threads(size);
                 fog = Some(kept);
             }
             Bind::new(g, "light", &self.ours.light)
-                .constants("frame", &frame)
+                .constants("frame", frame)
+                .read("bake_first", bake_first)
+                .read("baked", baked)
+                .read("rest", rest)
                 .read("hits", hits)
                 .read("shown", shown)
                 .read("stage", v.stage)
@@ -893,14 +1325,13 @@ impl<'a> Look<'a> {
                 .update("paths", paths)
                 .update("light", light)
                 .update("share", share)
-                .threads(m.size);
+                .threads(size);
         }
-        Ok(Seen {
-            light,
-            share,
-            hits: first.expect("the camera's rays are always traced"),
+        Met {
+            hits: all_hits,
+            free: first_free.expect("a path has at least one thing to meet"),
             fog,
-        })
+        }
     }
 
     fn finish_values(

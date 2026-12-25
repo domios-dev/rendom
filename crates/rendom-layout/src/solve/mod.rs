@@ -334,6 +334,7 @@ pub fn solve(layout: &LayoutScene, strikes: &Strikes) -> Result<SolvedLayout, Er
             yaw: o.yaw,
             look: look_name,
             seen: o.seen,
+            casts: o.casts,
             build: o.build.clone(),
         });
     }

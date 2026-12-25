@@ -20,6 +20,7 @@ public struct PictureFrame
     public float4 up;
     public FilmMoment moment;
     public float time;         // seconds
+    public uint4 spared;       // objects without a line, `film.picture_spared`; 0: none
     public float unit;         // pixels of this picture for one of a picture of 1920 rows
 };
 public ConstantBuffer<PictureFrame> picture;
@@ -52,12 +53,15 @@ public struct Part
     public uint piece;         // NO_PIECE for sky, planes and fields
     public uint seed;
     public uint row;
+    public bool spared;        // the scene wants it bare: no line and no colour
+    public float away;         // 1: its piece is not at its place in the building, but on its way or fallen
     public float3 home;        // its place in the finished building in metres. It flies with the piece. Sky: the way there
     public float3 normal;      // where it is now, in the world; 0 for the sky
     public float depth;        // metres from the camera; 1 for the sky
     public float share;        // 1 fully lit, 0 deep shadow
     public float3 light;       // linear, with fog
 };
+public bool pictureSpared(uint object) { return object != 0 && any(picture.spared == object); }
 public static const uint PICTURE_PARTS = PARTS;
 public Part picturePart(int2 p, uint which)
 {
@@ -66,10 +70,10 @@ public Part picturePart(int2 p, uint which)
     for (uint i = 0; i < PARTS; i++) all += cells[first + i].count;
     Cell c = cells[first + which];
     Part o;
-    if (c.count <= 0.0) return { 0, 0, NO_PIECE, 0, NO_PIECE, float3(0), float3(0), 1, 0, float3(0) };
+    if (c.count <= 0.0) return { 0, 0, NO_PIECE, 0, NO_PIECE, false, 0, float3(0), float3(0), 1, 0, float3(0) };
     float one = 1.0 / c.count;
     float long = length(c.normal);
-    o = { c.count / all, c.object, c.piece, c.seed, c.row, c.home * one, long > 0.0 ? c.normal / long : float3(0.0),
+    o = { c.count / all, c.object, c.row == NO_PIECE ? NO_PIECE : rest[c.row].id, c.seed, c.row, pictureSpared(c.object), c.away * one, c.home * one, long > 0.0 ? c.normal / long : float3(0.0),
           c.depth * one, c.share * one, c.light * one };
     return o;
 }
@@ -83,11 +87,19 @@ public float3 picturePattern(Part part)
     return rotateBack(r.anchor_turn, own - r.anchor_place) + r.pattern_offset;
 }
 
+// The first thing met in a pixel, without the rest of it; and whether it is the sky, a plane or a field.
+public uint pictureObject(int2 p) { return cells[PARTS * pictureIndex(p)].object; }
+public bool pictureFlat(int2 p) { return cells[PARTS * pictureIndex(p)].row == NO_PIECE; }
+
+public float pictureAway(int2 p) { Cell c = cells[PARTS * pictureIndex(p)]; return c.count > 0.0 ? c.away / c.count : 0.0; }
+
 public struct Edges
 {
     public float outline;      // pixels from the nearest outline, as of a picture of 1920 rows
     public float joint;        // the same from the border of two pieces that lie in one face
     public float crease;       // the same from a corner of a thing
+    public float crowd;        // how many outlines run here for each pixel, 0 to 1: 0.1 is one line alone
+    public float grid;         // the same for joints and corners
     public float jump;         // log2(1 + metres) from the near to the far side of the outline
     public float depth;        // metres to the near side
     public float3 home;        // the near side's place in the finished building
@@ -111,7 +123,7 @@ public Edges pictureEdges(int2 p)
     float width = max(1.6 * picture.unit, 0.8);
     int reach = int(ceil(2.6 * width));
     float2 outline = float2(0.0), joint = float2(0.0), crease = float2(0.0);
-    float jump = 0.0, depth = 0.0, sum = 0.0;
+    float jump = 0.0, depth = 0.0, sum = 0.0, crowd = 0.0, grid = 0.0, all = 0.0;
     float3 home = float3(0.0);
     for (int y = -reach; y <= reach; y++)
         for (int x = -reach; x <= reach; x++)
@@ -119,6 +131,7 @@ public Edges pictureEdges(int2 p)
             int2 q = p + int2(x, y);
             if (any(q < 0) || any(q >= int2(picture.size))) continue;
             uint at = pictureIndex(q);
+            all += 1.0;
             if (borders[at].weight <= 0.0) continue;
             Border b = borders[at];
             // the border lies half a pixel to the right, or below
@@ -128,14 +141,15 @@ public Edges pictureEdges(int2 p)
             outline += k * b.outline;
             joint += k * b.joint;
             crease += k * b.crease;
+            crowd += length(b.outline); grid += length(b.joint + b.crease);
             float w = 0.5 * (kx + ky);
             jump += w * b.jump; depth += w * b.depth; home += w * b.home; sum += w * b.weight;
         }
     float even = 1.0 / (2.50663 * width * picture.samples);
-    if (sum <= 0.0) return { NO_EDGE, NO_EDGE, NO_EDGE, 0, 1, float3(0) };
-    float back = 1.0 / picture.unit;
+    if (sum <= 0.0) return { NO_EDGE, NO_EDGE, NO_EDGE, 0, 0, 0, 1, float3(0) };
+    float back = 1.0 / picture.unit, near = 1.0 / (max(all, 1.0) * picture.samples);
     return { back * from_line(outline * even, width), back * from_fine_line(joint * even, width),
-             back * from_fine_line(crease * even, width), jump / sum, depth / sum, home / sum };
+             back * from_fine_line(crease * even, width), crowd * near, grid * near, jump / sum, depth / sum, home / sum };
 }
 
 // The way from the camera through a pixel, length 1.

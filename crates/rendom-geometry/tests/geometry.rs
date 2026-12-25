@@ -207,11 +207,13 @@ fn compare_with_plain(shift: f32) {
                     rest: &first,
                     stone: None,
                     seen: Seen::Both,
+                    casts: true,
                 },
                 Pieces {
                     rest: &second,
                     stone: None,
                     seen: Seen::Both,
+                    casts: true,
                 },
             ],
             planes: vec![floor],
@@ -437,6 +439,7 @@ fn a_piece_is_where_the_motion_says_and_stops_dead() {
             rest: &rest,
             stone: None,
             seen: Seen::Both,
+            casts: true,
         }],
         ..World::default()
     });
@@ -594,6 +597,7 @@ fn the_pattern_stays_with_the_block() {
             rest: &rest,
             stone: None,
             seen: Seen::Both,
+            casts: true,
         }],
         ..World::default()
     });
@@ -735,6 +739,7 @@ fn a_frame_does_not_depend_on_its_neighbours() {
             rest: &rest,
             stone: Some(slate()),
             seen: Seen::Both,
+            casts: true,
         }],
         planes: vec![],
         field: field("balls"),
@@ -820,11 +825,13 @@ fn the_layers_tell_the_truth() {
                 rest: &a,
                 stone: None,
                 seen: Seen::Both,
+                casts: true,
             },
             Pieces {
                 rest: &b,
                 stone: None,
                 seen: Seen::Both,
+                casts: true,
             },
         ],
         planes: vec![],
@@ -1029,6 +1036,7 @@ fn a_box_is_the_same_as_piece_and_as_field() {
             rest: &rest,
             stone: None,
             seen: Seen::Both,
+            casts: true,
         };
         let mut card = card(&World {
             pieces: if as_piece { vec![pieces] } else { vec![] },
@@ -1123,6 +1131,7 @@ fn near_stones_carry_their_relief() {
             rest: &rest,
             stone,
             seen: Seen::Both,
+            casts: true,
         }],
         ..World::default()
     };
@@ -1287,6 +1296,7 @@ fn every_shadow_ray_gets_its_own_answer() {
             rest: &rest,
             stone: None,
             seen: Seen::Both,
+            casts: true,
         }],
         ..World::default()
     });
@@ -1329,6 +1339,7 @@ fn a_mirror_may_show_another_thing_than_the_camera_sees() {
         rest,
         stone: None,
         seen,
+        casts: true,
     };
     let mut card = card(&World {
         pieces: vec![
@@ -1343,8 +1354,8 @@ fn a_mirror_may_show_another_thing_than_the_camera_sees() {
                 [0.0, 0.0, 0.0, 1.0],
                 [50.0, 50.0, 0.0],
             ),
-            flat(11, -2.0).seen_by(Seen::Direct),
-            flat(12, 0.0).seen_by(Seen::Mirror),
+            flat(11, -2.0).seen_by(Seen::Direct, true),
+            flat(12, 0.0).seen_by(Seen::Mirror, true),
             flat(13, 2.0),
         ],
         ..World::default()
@@ -1399,6 +1410,166 @@ fn a_mirror_may_show_another_thing_than_the_camera_sees() {
     }
 }
 
+/// `casts` false: camera and mirror see it as before; shadow rays and those of dull surfaces pass, and only the question
+/// for such things meets it. Beside it stands the same thing with `casts` true, once at rest and once flying.
+#[test]
+fn light_passes_by_what_casts_nothing() {
+    let make = |id: u32, x: f32| {
+        let places = vec![[x, 0.0, 2.0], [x, 3.0, 2.0]];
+        let sizes = vec![[1.0; 3]; 2];
+        Table::default()
+            .with("id", Column::U32(vec![1, 2]))
+            .with("rest_place", Column::Vec3(places))
+            .with("full_size", Column::Vec3(sizes))
+            .pieces(ObjectId(id))
+            .unwrap()
+    };
+    let (plain, unlit) = (make(1, -2.0), make(2, 0.0));
+    let piece = |rest, casts| Pieces {
+        rest,
+        stone: None,
+        seen: Seen::Both,
+        casts,
+    };
+    let flat = |id: u32, x: f32, casts| {
+        let turn = [0.0, 0.0, 0.0, 1.0];
+        Plane::new(ObjectId(id), [x, 10.0, 2.0], turn, [1.0, 1.0, 0.0]).seen_by(Seen::Both, casts)
+    };
+    let mut card = card(&World {
+        pieces: vec![piece(&plain[..], true), piece(&unlit[..], false)],
+        planes: vec![flat(11, -2.0, true), flat(12, 0.0, false)],
+        ..World::default()
+    });
+    let now = resting(&[plain.clone(), unlit.clone()].concat());
+    let ways = |travelled: f32| -> Vec<Ray> {
+        let places = [0.0, 3.0, 10.0].iter();
+        let places = places.flat_map(|y| [[-2.0, *y, 6.0], [0.0, *y, 6.0]]);
+        let ray = |p: Vec3| Ray {
+            travelled,
+            ..ray(p, [0.0, 0.0, -1.0])
+        };
+        places.map(ray).collect()
+    };
+    let mut g = Graph::new("casts");
+    let mut frame = card.geometry.frame(&mut g, &[1, 1]).unwrap();
+    let places = g.temp_buffer("places", PIECE_BYTES * now.len() as u64);
+    g.upload(places, &now);
+    frame.sample(&mut g, Some(places), moment(0)).unwrap();
+    let mut read = Vec::new();
+    for (mirror, travelled) in [(false, 0.0), (true, 1.0), (true, -1.0)] {
+        let list = g.temp_buffer("rays", RAY_BYTES * 6);
+        g.upload(list, &ways(travelled));
+        let hits = g.temp_buffer("hits", HIT_BYTES * 6);
+        frame.trace(&mut g, list, hits, [6, 1], mirror);
+        read.push(g.read_back(hits));
+    }
+    let list = g.temp_buffer("rays", RAY_BYTES * 6);
+    g.upload(list, &ways(0.0));
+    let [free, bare] = ["free", "bare"].map(|name| g.temp_buffer(name, 4 * 6));
+    frame.shadow(&mut g, list, free, [6, 1], 1);
+    frame.unlit(&mut g, list, bare, [6, 1], 1);
+    let answers = [g.read_back(free), g.read_back(bare)];
+    frame.end(&mut g);
+    let done = card.runner.run(g).unwrap();
+    card.geometry.finish(&done, frame).unwrap();
+    let met = read.iter().map(|read| {
+        let hits = done.values::<Hit>(*read).unwrap();
+        let object = |h: &Hit| if h.distance < 0.0 { 0 } else { h.object };
+        hits[..6].iter().map(object).collect::<Vec<u32>>()
+    });
+    let met: Vec<_> = met.collect();
+    assert_eq!(met[0], [1, 2, 1, 2, 11, 12]);
+    assert_eq!(met[1], met[0]);
+    assert_eq!(met[2], [1, 0, 1, 0, 11, 0]);
+    let answers = answers.map(|read| done.values::<u32>(read).unwrap()[..6].to_vec());
+    assert_eq!(answers[0], [0, 1, 0, 1, 0, 1]);
+    // planes rest, so whoever keeps light knows them
+    assert_eq!(answers[1], [1, 0, 1, 0, 1, 1]);
+}
+
+/// Flakes in the boxes of stones, before, in and behind their relief: a ray that meets the stone meets it to the last bit
+/// as if there were no flakes. Whoever has kept the stone need not know of them.
+#[test]
+fn a_flake_changes_no_bit_of_the_stone_behind_it() {
+    // plates of many heights that overlap and end in one plane at the top, as in a meadow: the ray structure decides
+    // which of them is met
+    let plate = |i: usize| {
+        let (high, wide) = (0.2 + 0.1 * (i % 7) as f32, 0.3 + 0.05 * (i % 5) as f32);
+        let at = |by: usize| ((i * by) % 499) as f32 / 499.0 * 2.0 - 1.0;
+        ([at(83), at(191), 1.0 - 0.5 * high], [wide, wide, high])
+    };
+    let (places, sizes) = (0..400).map(plate).unzip();
+    let wall = Table::default()
+        .with("id", Column::U32((1..=400).collect()))
+        .with("seed", Column::U32((1..=400).collect()))
+        .with("rest_place", Column::Vec3(places))
+        .with("full_size", Column::Vec3(sizes))
+        .pieces(ObjectId(1))
+        .unwrap();
+    let table = |places: Vec<Vec3>, size: f32| {
+        let count = places.len();
+        Table::default()
+            .with("id", Column::U32((1..=count as u32).collect()))
+            .with("rest_place", Column::Vec3(places))
+            .with("full_size", Column::Vec3(vec![[size; 3]; count]))
+            .pieces(ObjectId(2))
+            .unwrap()
+    };
+    let near = |i: usize, by: usize| ((i * by) % 997) as f32 / 997.0 * 2.4 - 1.2;
+    let places = (0..900).map(|i| [near(i, 101), near(i, 211), near(i, 331)]);
+    let flakes = table(places.collect(), 0.03);
+    // so that both worlds have the same rows
+    let nowhere = table(vec![[0.0, 0.0, -90.0]; 900], 0.03);
+    let rays: Vec<Ray> = (0..6000)
+        .map(|i| ray([near(i, 13), near(i, 59), 4.0], [0.0, 0.0, -1.0]))
+        .collect();
+    let draw = |snow: &[PieceRest], landed: usize| {
+        let piece = |rest, stone, casts| Pieces {
+            rest,
+            stone,
+            seen: Seen::Both,
+            casts,
+        };
+        let mut card = card(&World {
+            pieces: vec![
+                piece(&wall[..], Some(slate()), true),
+                piece(snow, None, false),
+            ],
+            ..World::default()
+        });
+        let now = resting(&[wall.clone(), snow.to_vec()].concat());
+        let mut g = Graph::new("flakes");
+        let mut frame = card.geometry.frame(&mut g, &[wall.len(), landed]).unwrap();
+        let places = g.temp_buffer("places", PIECE_BYTES * now.len() as u64);
+        g.upload(places, &now);
+        frame.sample(&mut g, Some(places), moment(0)).unwrap();
+        let list = g.temp_buffer("rays", RAY_BYTES * rays.len() as u64);
+        g.upload(list, &rays);
+        let hits = g.temp_buffer("hits", HIT_BYTES * rays.len() as u64);
+        frame.trace(&mut g, list, hits, [rays.len() as u32, 1], false);
+        let read = g.read_back(hits);
+        frame.end(&mut g);
+        let done = card.runner.run(g).unwrap();
+        card.geometry.finish(&done, frame).unwrap();
+        done.values::<Hit>(read).unwrap()[..rays.len()].to_vec()
+    };
+    let without = draw(&nowhere, 0);
+    for landed in [0, 300, 900] {
+        let (mut same, mut covered, mut other) = (0, 0, 0);
+        for (with, without) in draw(&flakes, landed).iter().zip(&without) {
+            if with.object == 2 && with.distance >= 0.0 {
+                covered += 1;
+            } else if bytemuck::bytes_of(with) == bytemuck::bytes_of(without) {
+                same += u32::from(with.distance >= 0.0);
+            } else {
+                other += 1;
+            }
+        }
+        assert_eq!(other, 0, "{landed} landed; {same} same, {covered} covered");
+        assert!(same > 1000 && covered > 100, "{same} and {covered}");
+    }
+}
+
 /// What a careless caller may do.
 #[test]
 fn careless_calls_are_named() {
@@ -1408,6 +1579,7 @@ fn careless_calls_are_named() {
         rest: &rest,
         stone: Some(slate()),
         seen: Seen::Both,
+        casts: true,
     }];
     let mut card = card(&World {
         pieces: pieces.clone(),

@@ -24,6 +24,7 @@ rendom-look = { path = "../rendom-look" }
 rendom-jobs = { path = "../rendom-jobs" }
 rendom-motion = { path = "../rendom-motion" }
 rendom-output = { path = "../rendom-output" }
+rendom-parts = { path = "../rendom-parts" }
 rendom-render = { path = "../rendom-render" }
 rendom-scene = { path = "../rendom-scene" }
 rendom-shader = { path = "../rendom-shader" }

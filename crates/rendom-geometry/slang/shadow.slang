@@ -5,6 +5,8 @@ RWStructuredBuffer<uint> free;
 
 bool isFree(Ray ray, inout Carving carving, inout bool marched, inout bool ran_out)
 {
+    // whoever asks this draws again where the answer is no: the box is enough, and may not miss
+    if (params.only_unlit != 0) return anyPiece(unlit, false, ray) == 0;
     for (uint i = 0; i < params.planes; i++)
     {
         float t;
