@@ -176,6 +176,12 @@ impl Words {
                         self.again(&command, "")
                     );
                 }
+                if error.code == "clock.outside" && !error.next.contains("clock set end") {
+                    error.next = format!(
+                        "{}; to lengthen film and shot: rendom clock set end SECONDS --shots",
+                        error.next
+                    );
+                }
                 // Only the one who holds a thing can release it.
                 let holder = (error.code == "scene.held")
                     .then(|| error.message.split(" is held by ").nth(1)?.split(" (").next())

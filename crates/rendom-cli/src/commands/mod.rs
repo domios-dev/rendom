@@ -281,13 +281,22 @@ pub(super) fn parse_range(range: &str, time: &FilmTime, usage: &str) -> Result<(
 
     if start_raw < 0 || end_excl < 0 || start_raw >= i64::from(total) || end_excl > i64::from(total)
     {
+        let next = if end_excl > i64::from(total) {
+            let need = time.rate.frame_to_tick(end_excl).seconds().ceil().max(1.0) as u64;
+            format!(
+                "use a range inside 0f..{total}f (frames 0f..={}f), or lengthen film and shot: rendom clock set end {need} --shots --by NAME",
+                total - 1
+            )
+        } else {
+            format!("use a range inside 0f..{total}f (frames 0f..={}f)", total - 1)
+        };
         return Err(Error::new(
             Failure::NotFound,
             "clock.outside",
             format!(
                 "--range \"{range}\" resolves to {start_raw}..{end_excl}, outside the film (0..{total})"
             ),
-            format!("use a range inside 0f..{total}f (frames 0f..={}f)", total - 1),
+            next,
         ));
     }
     if start_raw >= end_excl {

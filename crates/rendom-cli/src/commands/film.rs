@@ -33,7 +33,7 @@ const FILM_CHECK_ARGS: &[Arg] = &[
         value: "FILE",
         required: false,
         unit: "path",
-        default: "none (optional when --time is given)",
+        default: "scene.json in this folder (optional when --time is given)",
         about: "Scene JSON file; give it once for each scene of the film. Cuts, strikes and held steps of all of them are no jumps.",
     },
     Arg {
@@ -281,10 +281,7 @@ impl Asked {
         }
 
         if scenes.is_empty() && time.is_none() {
-            return Err(usage_error(
-                "pass --scene FILE or --time FILE",
-                usage,
-            ));
+            scenes.push(PathBuf::from("scene.json"));
         }
         let parse_unit = |raw: Option<String>, name: &str| -> Result<Option<f64>, Error> {
             match raw {

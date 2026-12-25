@@ -6,7 +6,6 @@ Inspect and edit any object, group, look, part, or shot through commands that ch
 
 ```sh gpu
 rendom scene new --name castle --by anna
-rendom clock set end 2 --by anna
 rendom scene add keep class=tower size=[8,8,18] on=ground --by anna
 rendom scene apply "copy keep west left_of=keep gap=2" "scale keep 4/3 --axis z" "set west.size.z 12" --by anna
 rendom frame --scene scene.json --at 0f

@@ -11,7 +11,7 @@ rendom table make keep --builtin round_wall class=tower size=[6,6,9] on=ground w
 rendom scene set looks.slate.preset wet_slate keep.look slate --by anna
 rendom scene motion add keep simulate at=1 burst=5 seconds=4 --by anna
 rendom bake
-rendom frame --at 2.2
+rendom frame --at 2.2 --out out/simulate.png
 ```
 
 ```json expect

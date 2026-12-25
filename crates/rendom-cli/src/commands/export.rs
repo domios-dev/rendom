@@ -23,7 +23,7 @@ const EXPORT_CLIP_ARGS: &[Arg] = &[
         value: "FILE",
         required: false,
         unit: "path",
-        default: "none (optional when --time is given)",
+        default: "scene.json in this folder (optional when --time is given)",
         about: "Scene JSON file (for the scene revision and the time file beside it).",
     },
     Arg {
@@ -223,7 +223,7 @@ impl Asked {
         }
 
         if scene.is_none() && time.is_none() {
-            return Err(usage_error("pass --scene FILE or --time FILE", usage));
+            scene = Some("scene.json".to_owned());
         }
         let codec = match codec_str.as_deref() {
             None | Some("h264") => VideoCodec::H264,
