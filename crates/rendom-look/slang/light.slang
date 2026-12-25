@@ -76,7 +76,7 @@ float3 edge_light(Far l, Hit h, Skin k, float3 view, float pixel)
         }
         else
         {
-            if (i == mine) continue;
+            if (!shape_ends(shape, mine, i)) continue;
             float4 other = shape_face(shape, i, half_size);
             far = shape_edge(own, other, p);
             beyond = other.xyz;

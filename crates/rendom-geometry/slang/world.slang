@@ -199,7 +199,7 @@ Shaped shapedAt(Ray ray, uint row, bool at_rest, uint object)
     s.stone.bevel = 0.0;     // bevels are planes here
     // a thin plate is not carved through: its relief is no deeper than leaves it a middle
     float3 half_size = 0.5 * s.own.block.size;
-    float thick = s.shape.inner * min(half_size.x, min(half_size.y, half_size.z)), deep = solidUnder(s);
+    float thick = thickness(s.shape, half_size), deep = solidUnder(s);
     if (deep > 0.6 * thick)
     {
         float less = 0.6 * thick / deep;
@@ -235,24 +235,26 @@ bool canCut(uint mask, Near a, Near b)
     return (mask & (corner ? a.corner : a.edge)) == mask || (mask & (corner ? b.corner : b.edge)) == mask;
 }
 
-// The way of the ray through the body. `edges`: with bevels and broken corners. `in_by`: with all faces moved inward.
+// The way of the ray through the body. `edges`: with bevels and broken corners. `in_by`: with all planes but cut faces moved inward.
 Clip clipShape(Shaped s, bool edges, float in_by, Clip c)
 {
     float3 half_size = 0.5 * s.own.block.size;
     for (uint i = 0; i < s.shape.faces && !misses(c); i++)
     {
         float4 f = faceOf(s.shape, i, half_size);
-        f.w -= in_by;
+        if (!isCutFace(s.shape, i)) f.w -= in_by;
         clipBy(c, f);
     }
     if (!edges || misses(c)) return c;
     // A plane changes the way between two places only if it cuts off one of them.
-    Near b, a = nearAt(s, max(c.enter, 0.0), max(c.leave, 0.0), reachOf(s.edges, 0.0) + 2.0 * s.near, b);
+    Near b, a = nearAt(s, max(c.enter, 0.0), max(c.leave, 0.0), reachOf(s.edges, in_by) + 2.0 * s.near, b);
     for (uint k = 0; k < s.shape.cuts && !misses(c); k++)
     {
         float4 f;
         if (!canCut(shape_cuts[s.shape.first_cut + k].mask, a, b)) continue;
-        if (cutOf(s.shape, k, half_size, s.own.block.seed, s.edges, f)) clipBy(c, f);
+        if (!cutOf(s.shape, k, half_size, s.own.block.seed, s.edges, f)) continue;
+        f.w -= in_by;
+        clipBy(c, f);
     }
     return c;
 }
@@ -262,7 +264,7 @@ bool showsEdges(Shaped s, float pixel) { return max(s.edges.bevel, 0.5 * s.edges
 static float near_worth[MOST_NEAR];
 
 // Keeps a plane for a march if the ray comes near enough to it; without room, instead of the one that is farthest away.
-void keep(Shaped s, float4 plane, float close, float deep)
+void keep(Shaped s, float4 plane, float close, float deep, bool cut = false)
 {
     if (close <= -deep) return;
     uint place = near_count;
@@ -274,6 +276,7 @@ void keep(Shaped s, float4 plane, float close, float deep)
         if (near_worth[place] >= close) return;
     }
     near_planes[place] = plane;
+    near_cut = near_cut & ~(1u << place) | uint(cut) << place;
     near_lines[place] = float2(dot(plane.xyz, s.own.from) - plane.w, dot(plane.xyz, s.own.way));
     near_worth[place] = close;
 }
@@ -289,6 +292,7 @@ void gather(Shaped s, float t, float end, float more)
     Near at_start = { 0, 0 }, at_end = { 0, 0 };
     uint breaks_start = 0, breaks_end = 0;
     near_count = 0;
+    near_cut = 0;
     nick_count = 0;
     for (uint i = 0; i < s.shape.faces; i++)
     {
@@ -299,7 +303,7 @@ void gather(Shaped s, float t, float end, float more)
         nearTo(at_end, i, behind, reach);
         if (ahead > -2.0 * broken) breaks_start |= 1u << i;
         if (behind > -2.0 * broken) breaks_end |= 1u << i;
-        keep(s, f, max(ahead, behind), deep);
+        keep(s, f, max(ahead, behind), deep, isCutFace(s.shape, i));
     }
     for (uint k = 0; k < s.shape.cuts; k++)
     {
@@ -315,29 +319,83 @@ void gather(Shaped s, float t, float end, float more)
     }
 }
 
+// What is left of the relief of a stone.
+void fade(inout Stone s, float forms, float nicks)
+{
+    s.hew_depth *= forms;
+    s.layer_depth *= forms;
+    s.grain_depth *= forms;
+    s.pit_depth *= forms;
+    s.chip_depth *= nicks;
+}
+
 // What the planes alone say of a body.
 struct Meeting
 {
     bool met;
     bool known;          // it is the body the ray comes from
-    bool edges;
-    float share;         // of the relief; above 0 the hit lies somewhere behind the planes
+    bool walks;          // the hit lies somewhere behind the planes; only a walk can tell where
+    float forms;         // share of the facets and the grain that is shape at this distance
+    float nicks;         // the same of what is broken from the edges
+    float inset;         // how far the body is set into its faces
     float pixel;
     Clip clip;
 };
 
+// Is one of the edges that break so near to a place on the skin that the place may be gone?
+bool atBreak(Shaped s, float3 p, float deep)
+{
+    if (deep <= 0.0 || s.edges.chip_share <= 0.0) return false;
+    float3 half_size = 0.5 * s.own.block.size;
+    uint near = 0;
+    for (uint i = 0; i < s.shape.faces; i++)
+    {
+        float4 f = faceOf(s.shape, i, half_size);
+        if (dot(f.xyz, p) - f.w > -2.0 * deep) near |= 1u << i;
+    }
+    for (uint k = 0; k < s.shape.cuts; k++)
+    {
+        ShapeCut c = shape_cuts[s.shape.first_cut + k];
+        float4 f;
+        if ((near & c.mask) != c.mask || c.faces >> 16 != 255 || !breaks(k, s.own.block.seed, s.edges)) continue;
+        if (edgeOf(faceOf(s.shape, c.faces & 255, half_size), faceOf(s.shape, c.faces >> 8 & 255, half_size), f)
+            && dot(f.xyz, p) - f.w > -deep) return true;
+    }
+    return false;
+}
+
+// Facets and grain finer than a pixel are no shape any more: the look draws them as shade. Then the planes are the
+// answer, but where an edge is broken. All of it fades from two pixels to one, so nothing jumps when the camera comes
+// near; and the body stays set in while its facets fade, or it would grow into its neighbours.
 Meeting meetShape(Shaped s, Ray ray, bool known)
 {
     Meeting m;
+    float reach = stone_reach(s.stone);
     m.known = known;
     m.clip = startClip(s.own.from, s.own.way, s.near);
     m.clip.inside = known;
     m.clip = clipShape(s, false, 0.0, m.clip);
     m.pixel = params.pixel * (ray.travelled + max(m.clip.enter, 0.0));
-    m.edges = !misses(m.clip) && showsEdges(s, m.pixel);
-    if (m.edges) m.clip = clipShape(s, true, 0.0, m.clip);
+    m.forms = carvedShare(reach, m.pixel);
+    m.nicks = carvedShare(s.depth, m.pixel);
+    m.inset = reach * m.nicks;
+    m.walks = !known && m.forms > 0.0;
     m.met = !misses(m.clip);
-    m.share = known ? 0.0 : carvedShare(s.depth, m.pixel);
+    // a walk along the relief asks for the edges itself, and may begin at the faces
+    if (!m.met || m.walks) return m;
+    bool edges = showsEdges(s, m.pixel);
+    if (edges || m.inset > 0.0)
+    {
+        Clip c = startClip(s.own.from, s.own.way, s.near);
+        c.inside = known;
+        Clip faces = m.clip;
+        m.clip = clipShape(s, edges, m.inset, c);
+        m.met = !misses(m.clip);
+        bool out_there = known || m.clip.enter < 0.0;
+        float3 p = s.own.from + s.own.way * (out_there ? m.clip.leave : m.clip.enter);
+        float deep = 1.7 * s.stone.chip_depth * m.nicks + m.inset;
+        if (m.met && !known && atBreak(s, p, deep)) { m.walks = true; m.clip = faces; }
+    }
     return m;
 }
 
@@ -414,7 +472,7 @@ void nearestShapes(uint kind, Ray ray, bool any, inout Found best, inout Carving
                 uint object = q.CandidateInstanceContributionToHitGroupIndex();
                 Shaped s = shapedAt(ray, row, at_rest, object);
                 Meeting m = meetShape(s, ray, known);
-                if (m.met && m.share <= 0.0)
+                if (m.met && !m.walks)
                 {
                     bool leaves = known || m.clip.enter < 0.0;
                     take(best, s, row, at_rest, leaves ? max(m.clip.leave, 0.0) : m.clip.enter, leaves ? m.clip.out_normal : m.clip.in_normal, leaves);
@@ -466,9 +524,11 @@ void nearestShapes(uint kind, Ray ray, bool any, inout Found best, inout Carving
             Meeting m = meetShape(s, ray, false);
             float from = max(m.clip.enter, 0.0), to = min(m.clip.leave, best.t);
             if (!m.met || from >= to) continue;
-            gather(s, from, to, 0.001 + m.pixel);
+            fade(s.stone, m.forms, m.nicks);
+            body_inset = m.inset;
+            gather(s, from, to, 0.001 + m.pixel + m.inset);
             float3 normal = m.clip.enter < 0.0 ? m.clip.out_normal : m.clip.in_normal;
-            Carved d = carve(s.own.block, s.stone, m.share, m.pixel, s.own.from, s.own.way, from, to, normal, any);
+            Carved d = carve(s.own.block, s.stone, 1.0, m.pixel, s.own.from, s.own.way, from, to, normal, any);
             carving.any = true;
             carving.ran_out = carving.ran_out || d.ran_out;
             if (!d.hit) continue;

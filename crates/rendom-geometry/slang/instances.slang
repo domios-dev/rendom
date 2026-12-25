@@ -51,5 +51,7 @@ void main(uint3 id : SV_DispatchThreadID)
 #if SHAPES
     if (shaped) i.offsetAndFlags = range.object | (INSTANCE_NOT_OPAQUE << 24);
 #endif
+    // whatever does not exist yet must have no say in how the structure is built
+    if (!there) i = makeInstance(float3(0.0), float3(0.0), float3(0.0), float3(0.0), 0, 0, 0, 0);
     instances[id.x] = i;
 }

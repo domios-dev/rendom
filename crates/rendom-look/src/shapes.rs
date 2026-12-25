@@ -3,7 +3,8 @@ use rendom_core::Error;
 use rendom_scene::Scene;
 
 /// For each row of pieces the first of its faces and their number, 0 for a box; and all faces, in the box from -1 to 1,
-/// inside where `dot(n, p) <= w`. Both empty when all pieces are boxes.
+/// inside where `dot(n, p) <= w`. A face along which the piece was cut from a larger one is twice as long as a normal;
+/// the plane is the same. Both empty when all pieces are boxes.
 #[derive(Default)]
 pub(crate) struct Faces {
     pub rows: Vec<[u32; 2]>,
@@ -26,12 +27,13 @@ pub(crate) fn faces(scene: &Scene) -> Result<Faces, Error> {
             let body = shape.body()?;
             let [low, high] = body.bounds;
             let first = out.all.len() as u32;
-            out.all.extend(body.faces.iter().map(|f| {
+            out.all.extend(body.faces.iter().enumerate().map(|(i, f)| {
                 let n = [0, 1, 2].map(|i| 0.5 * f[i] * (high[i] - low[i]));
                 let middle = [0, 1, 2].map(|i| 0.5 * f[i] * (high[i] + low[i]));
                 let long = n.iter().map(|x| x * x).sum::<f32>().sqrt();
                 let d = f[3] - middle.iter().sum::<f32>();
-                [n[0] / long, n[1] / long, n[2] / long, d / long]
+                let by = (1 + (body.cut_faces >> i & 1)) as f32 / long;
+                [n[0] * by, n[1] * by, n[2] * by, d * by]
             }));
             known.push([first, body.faces.len() as u32]);
         }
@@ -55,7 +57,7 @@ mod tests {
                 "rest_place": {"vec3": [[0, 0, 0], [3, 0, 0]]}, "full_size": {"vec3": [[2, 1, 1], [2, 1, 1]]}})
         };
         // a wedge 2 wide, 1 deep and 1 high, whose slanted face leads from its left foot to its right top
-        let wedge = json!({"faces": [[0, -1, 0, 0.5], [0, 1, 0, 0.5], [0, 0, -1, 0.5], [1, 0, 0, 1], [-1, 0, 2, 0]]});
+        let wedge = json!({"faces": [[0, -1, 0, 0.5], [0, 1, 0, 0.5], [0, 0, -1, 0.5], [1, 0, 0, 1], [-1, 0, 2, 0]], "cut": [3]});
         let object = |name: &str, of, shapes| {
             json!({"name": name, "class": "wall", "size": [5, 1, 1], "at": [0, 0, 0], "look": "stone",
                 "build": {"kind": "pieces", "table": pieces(of), "shapes": shapes}})
@@ -77,5 +79,9 @@ mod tests {
             "{:?}",
             found.all
         );
+        // the back was cut from a larger stone: twice as long, the same plane
+        let long = |f: &[f32; 4]| f[0] * f[0] + f[1] * f[1] + f[2] * f[2] > 2.0;
+        let cut: Vec<_> = found.all.iter().filter(|f| long(f)).collect();
+        assert_eq!(cut, [&[2.0, 0.0, 0.0, 2.0]]);
     }
 }

@@ -282,12 +282,12 @@ fn a_moved_strike_draws_only_the_frames_that_show_it_and_the_others_are_those_of
         drawn.envelope["data"].clone()
     };
     draw(&kept, &[]);
-    // Frame 24 becomes frame 28. The track jumps with it, and the light of a frame may look at the one before.
+    // Frame 24 becomes frame 28. The track jumps with it. No light is baked here, so no frame looks at the one before it.
     patch_file(fixture.path(), "time.json", "\"box.hit\": 48000", "\"box.hit\": 56000");
     let told = draw(&kept, &["--dry-run"]);
-    assert_eq!(told["frames"]["out_of_date"]["ranges"], serde_json::json!(["22f..29f"]), "{told}");
+    assert_eq!(told["frames"]["out_of_date"]["ranges"], serde_json::json!(["22f..28f"]), "{told}");
     let drawn = draw(&kept, &[]);
-    assert_eq!((&drawn["drawn_by_this_worker"], &drawn["plan"]["up_to_date"]), (&7.into(), &5.into()));
+    assert_eq!((&drawn["drawn_by_this_worker"], &drawn["plan"]["up_to_date"]), (&6.into(), &6.into()));
     draw(&fresh, &[]);
     for frame in 22..34 {
         let read = |out: &str| read_png(&Path::new(out).join(format!("f_{frame:05}.png"))).unwrap();

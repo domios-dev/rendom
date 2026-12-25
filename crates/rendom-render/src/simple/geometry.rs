@@ -73,7 +73,7 @@ impl Geometry {
                 stone: look.map_or(Ok(None), |look| stone_of(look.kind.as_str(), &look.values))?,
             });
         }
-        let planes = scene.objects.iter();
+        let planes = scene.by_name().into_iter();
         let planes = planes.filter(|object| matches!(object.build, Build::Plane));
         let field = match &scene.film.distance {
             None => None,

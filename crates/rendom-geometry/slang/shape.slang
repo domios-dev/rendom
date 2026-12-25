@@ -12,6 +12,8 @@ struct ShapeRest
     float bevel;         // below 0: that of the stone; so for the next two
     float chip_depth;
     float chip_share;
+    uint cut;            // one bit for each face that is a cut: it stays flat, and nothing is set in there
+    uint thin;           // with cut faces: the two outer ones between which it is thinnest, 8 bits each; 0xffff: none
 };
 
 // An edge (two faces) or a corner (three) that the seed may take off.
@@ -56,6 +58,16 @@ float4 faceOf(ShapeRest shape, uint i, float3 half_size)
     float4 f = shape_faces[shape.first_face + i];
     float3 n = f.xyz / half_size;
     return float4(n, f.w) / length(n);
+}
+
+bool isCutFace(ShapeRest shape, uint i) { return (shape.cut >> i & 1) != 0; }
+
+// Half of what a relief must leave a middle of. A cut face does not count: behind it the stone goes on.
+float thickness(ShapeRest shape, float3 half_size)
+{
+    if (shape.cut == 0) return shape.inner * min(half_size.x, min(half_size.y, half_size.z));
+    if (shape.thin == 0xffff) return 1e9;
+    return 0.5 * (faceOf(shape, shape.thin & 255, half_size).w + faceOf(shape, shape.thin >> 8, half_size).w);
 }
 
 // Five chances of an edge or corner, each of 64 steps, out of one random number.
@@ -198,6 +210,9 @@ static float4 near_planes[MOST_NEAR];
 static float4 all_faces[32];
 static float2 near_lines[MOST_NEAR]; // the same planes along the ray: distance at its start, and what a metre adds
 static uint near_count;
+static uint near_cut;                // one bit for each of them that is a cut face
+static int cut_answers;              // the cut face that gave the last distance of a march, or -1: the stone did
+static float body_inset;             // how far the relief is set into the planes
 static float4 nicks[MOST_NICKS];     // edges that break: the plane through the edge that faces outward
 static uint nick_count;
 
@@ -217,11 +232,11 @@ float withNicks(float d, float3 p, float3 point, Stone s)
     return d;
 }
 
-// Metres to the body, without the relief of its stone; negative inside.
+// Metres to the body, without the relief of its stone and without its cut faces; negative inside.
 float bodyDistance(float3 p, float3 point, Stone s)
 {
     float d = -1e9;
-    for (uint i = 0; i < near_count; i++) d = max(d, dot(near_planes[i].xyz, p) - near_planes[i].w);
+    for (uint i = 0; i < near_count; i++) if ((near_cut >> i & 1) == 0) d = max(d, dot(near_planes[i].xyz, p) - near_planes[i].w);
     return withNicks(d, p, point, s);
 }
 
@@ -229,16 +244,31 @@ float bodyDistance(float3 p, float3 point, Stone s)
 float bodyDistanceOnRay(float t, float3 p, float3 point, Stone s)
 {
     float d = -1e9;
-    for (uint i = 0; i < near_count; i++) d = max(d, near_lines[i].x + near_lines[i].y * t);
+    for (uint i = 0; i < near_count; i++) if ((near_cut >> i & 1) == 0) d = max(d, near_lines[i].x + near_lines[i].y * t);
     return withNicks(d, p, point, s);
+}
+
+// Cuts the stone, relief and all, by the cut faces. `d`: metres to the stone.
+float withCuts(float d, float t)
+{
+    cut_answers = -1;
+    for (uint left = near_cut; left != 0; left &= left - 1)
+    {
+        uint i = firstbitlow(left);
+        float own = near_lines[i].x + near_lines[i].y * t;
+        if (own > d) { d = own; cut_answers = int(i); }
+    }
+    return d;
 }
 
 float3 bodyNormal(float3 p, float3 point, float pixel, Stone s)
 {
+    if (cut_answers >= 0) return near_planes[cut_answers].xyz;
     float e = max(0.0004, 0.5 * pixel), d = -1e9;
     uint face = 0;
     for (uint i = 0; i < near_count; i++)
     {
+        if ((near_cut >> i & 1) != 0) continue;
         float own = dot(near_planes[i].xyz, p) - near_planes[i].w;
         if (own > d) { d = own; face = i; }
     }

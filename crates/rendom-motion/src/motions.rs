@@ -238,9 +238,27 @@ pub(crate) fn fall<'a>(needs: &Needs<'a>) -> Result<Step<'a>, Error> {
     let at = needs.tick("at");
     let (gravity, drag) = (needs.number("gravity"), needs.number("drag"));
     let floor = needs.number("floor");
+    let (rests, sizes) = (needs.vec3s("rest_place")?, needs.vec3s("full_size")?);
+    // When a piece that falls from its rest lies still. The card may take a bit more or less, so a little later.
+    let lies = (0..after.len()).map(|row| {
+        let up = speeds[row][2];
+        let [wide, deep, tall] = sizes[row];
+        let high = rests[row][2] - (floor + 0.5 * wide.min(deep).min(tall));
+        let root = (up * up + 2.0 * gravity * high).max(0.0).sqrt();
+        let touch = if up > 0.0 {
+            (up + root) / gravity
+        } else if high > 0.0 {
+            2.0 * high / (root - up)
+        } else {
+            0.0
+        };
+        let ticks = (f64::from(touch) * 1.001 + 0.01) * TICKS_PER_SECOND as f64;
+        i64::from(at) + i64::from(after[row]) + ticks.ceil() as i64
+    });
     Ok(Step::new(
         Window {
             from: Ticks::column(after, i64::from(at) + 1, false),
+            done: Ticks::Own(lies.collect()),
             ..Window::default()
         },
         move |row, rest, mut now, tick| {
@@ -342,6 +360,7 @@ pub(crate) fn swap<'a>(needs: &Needs<'a>) -> Result<Step<'a>, Error> {
     Ok(Step::new(
         Window {
             from: Ticks::Own(starts.collect()),
+            done: Ticks::at(land.into()),
             ..Window::default()
         },
         move |row, rest, mut now, tick| {
@@ -442,6 +461,7 @@ pub(crate) fn grow<'a>(needs: &Needs<'a>) -> Result<Step<'a>, Error> {
     Ok(Step::new(
         Window {
             until: Ticks::column(arrive, land.into(), true),
+            waits: Ticks::column(arrive, i64::from(land) - i64::from(flight), true),
             ..Window::default()
         },
         move |row, _, mut now, tick| {
