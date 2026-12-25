@@ -93,6 +93,7 @@ fn every_change_gives_another_identity() {
         shaders: &shaders,
         quality: &quality,
         caches: &caches,
+        pictures: rendom_render::Pictures::none(),
         engine: "0.1.0 abc",
         tracing: "instances, rebuild, query",
     };
@@ -194,6 +195,7 @@ fn the_identities_of_a_long_film_take_less_than_a_second() {
         shaders: &[],
         quality: &quality,
         caches: &[],
+        pictures: rendom_render::Pictures::none(),
         engine: rendom_render::ENGINE,
         tracing: "instances, rebuild, query",
     };

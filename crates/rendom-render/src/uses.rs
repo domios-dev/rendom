@@ -29,7 +29,7 @@ use rendom_core::{Digest, Error, Name, Strikes, Tick};
 use rendom_look::styles::TRACK;
 use rendom_look::{aimed, dawn_track, wants_bake};
 use rendom_motion::uses::Uses;
-use rendom_scene::{Build, Film, FrameState, Look, Object, Scene, camera_rests, state_at};
+use rendom_scene::{Build, Film, FrameState, Look, Object, Picture, Scene, camera_rests, state_at};
 use rendom_sim::Bake;
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -47,6 +47,8 @@ struct Thing<'a> {
     /// `None`: from the beginning, and also where nobody can tell.
     born: Option<i64>,
     material: Digest,
+    /// What its surface shows out of files.
+    pictures: Vec<&'a [Picture]>,
     /// Its surface is a shader of the film.
     films: bool,
     uses: Option<Uses<'a>>,
@@ -183,7 +185,8 @@ impl FrameInputs<'_> {
         }
         // whether light is baked depends on the tracks one frame before and after, and on nothing else of them
         let near = wants_bake(light, &first)
-            && changes_near(light, time, frame, &first, dawn_track(light).as_ref());
+            && (changes_near(light, time, frame, &first, dawn_track(light).as_ref())
+                || !self.pictures.stand(self.scene, time, frame)?);
         // the last pass holds some of its values since the last even frame, but not from before a cut
         let held = light.film.picture.as_ref().map(|_| {
             let even = time.rate.frame_to_tick(i64::from(frame & !1));
@@ -208,6 +211,9 @@ impl FrameInputs<'_> {
             }
             things.extend(thing.whole.0);
             things.extend(thing.material.0);
+            for pictures in &thing.pictures {
+                things.extend(self.pictures.digest(pictures, &time.strikes, open)?.0);
+            }
             if let Some(uses) = &thing.uses {
                 // the first rows that rest lie in a structure of their own
                 things.extend((uses.motion().landed(open, close) as u64).to_le_bytes());
@@ -275,6 +281,7 @@ fn parts<'a>(
             values: _,
             lights: _, // the places these two give, in `one`
             behind: _,
+            picture: _, // the content of what is seen, in `one`
         } = look;
         let kind = kind.as_str();
         let made = made.contains(name);
@@ -358,10 +365,14 @@ fn looks_of<'a>(scene: &'a Scene, object: &'a Object) -> Vec<&'a Name> {
         .collect()
 }
 
+fn without_pictures(look: &Look) -> Look {
+    Look { picture: Vec::new(), ..look.clone() }
+}
+
 fn thing<'a>(
     object: &'a Object,
     table: Option<&'a (rendom_core::Table, &'a rendom_motion::Graph)>,
-    scene: &Scene,
+    scene: &'a Scene,
     caches: &[Bake],
     strikes: &Strikes,
 ) -> Result<Thing<'a>, Error> {
@@ -384,7 +395,7 @@ fn thing<'a>(
         let column = column.map(|column| (column.kind(), Digest::of(column.bytes())));
         values.extend(json(&(name, column)));
     }
-    let looks: Vec<Option<&Look>> = looks_of(scene, object)
+    let looks: Vec<Option<&'a Look>> = looks_of(scene, object)
         .into_iter()
         .map(|name| scene.looks.get(name))
         .collect();
@@ -493,7 +504,9 @@ fn thing<'a>(
             Some(last) => Some(last + 1),
             None => births.and_then(|births| births.iter().min().map(|tick| i64::from(*tick))),
         },
-        material: Digest::of(&json(&looks)),
+        // of its pictures only the content of the one that is seen counts, not how it is named or chosen
+        material: Digest::of(&json(&looks.iter().map(|look| look.map(without_pictures)).collect::<Vec<_>>())),
+        pictures: looks.iter().flatten().map(|look| look.picture.as_slice()).filter(|p| !p.is_empty()).collect(),
         films: looks.iter().flatten().any(|look| look.surface.is_some()),
         uses,
         points,

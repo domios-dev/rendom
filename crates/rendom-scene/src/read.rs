@@ -37,7 +37,7 @@ const CAMERA_KEY_KEYS: &[&str] = &[
     "at", "ease", "pos", "target", "vfov", "focus", "aperture", "shift",
 ];
 const TRACK_KEY_KEYS: &[&str] = &["at", "value", "ease"];
-const LOOK_KEYS: &[&str] = &["kind", "surface", "lights", "behind", "values"];
+const LOOK_KEYS: &[&str] = &["kind", "surface", "lights", "behind", "picture", "values"];
 const FILM_KEYS: &[&str] = &[
     "distance",
     "light",

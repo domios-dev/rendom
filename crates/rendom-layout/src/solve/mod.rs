@@ -323,6 +323,7 @@ pub fn solve(layout: &LayoutScene, strikes: &Strikes) -> Result<SolvedLayout, Er
             surface: None,
             lights: None,
             behind: None,
+            picture: Vec::new(),
             values: BTreeMap::new(),
         });
         let c = centres[&o.name];

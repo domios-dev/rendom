@@ -1,0 +1,94 @@
+// A screen: a picture that shines out of the front of a thing.
+#ifndef RENDOM_SCREEN
+#define RENDOM_SCREEN
+#include "pictures.slang"
+
+// `ScreenAt` in src/screen.rs.
+struct ScreenAt
+{
+    float3 place;       // the middle of the box the picture lies on, while the thing rests
+    uint first;
+    float4 turn;
+    float3 size;
+    uint levels;
+    uint2 picture;
+    uint whole;         // 1: bars beside it, 0: it fills the face
+    uint lies;          // 1: it lies on the top of a plane
+    float3 frame;
+    float bright;
+    float gloss;
+    // the tone curve of the finish without its exposure
+    float contrast;
+    float k;
+    float white;
+    float saturation;
+    float fade;
+    float2 unused;
+};
+StructuredBuffer<ScreenAt> screens;
+
+// One colour of the scene that the tone curve makes to `y`, if the brightest one is `most` and becomes `top`.
+float screen_one(ScreenAt s, float y, float top, float most)
+{
+    float low = 0.0, high = most, x = most * saturate(y / top), slope = top / most;
+    for (int i = 0; i < 8; i++)
+    {
+        float t = pow(max(x, 1e-9), s.contrast), under = t / s.white + s.k;
+        float off = 0.5 * (x * slope + t / under) - y;
+        if (off > 0.0) high = x; else low = x;
+        float next = x - off / (0.5 * (slope + s.contrast * t * s.k / (max(x, 1e-9) * under * under)));
+        x = next > low && next < high ? next : 0.5 * (low + high);
+    }
+    return x;
+}
+
+// The light of the scene that the finish shows as `want`: the tone curve of post.slang backwards. White does not exist
+// after a tone curve, so what is nearly white is pressed together a little below it.
+float3 screen_light(ScreenAt s, float3 want)
+{
+    float top = max(want.r, max(want.g, want.b));
+    if (top <= 1e-7) return float3(0.0);
+    float knee = 0.745 * s.white, room = 0.17 * s.white, over = top - knee;
+    float y = over > 0.0 ? knee + over / (1.0 + over * (1.0 / room - 1.0 / max(1.0 - knee, 0.01))) : top;
+    want *= y / top;
+    float most = pow(s.k * y / (1.0 - y / s.white), 1.0 / s.contrast);
+    // bright colours pale there, so they start with more colour here
+    float pale = 0.75 * s.fade * smoothstep(0.35, 1.0, y / s.white);
+    want = max((want - pale * y) / (1.0 - pale), 0.0);
+    float3 x = float3(screen_one(s, want.r, y, most), screen_one(s, want.g, y, most), screen_one(s, want.b, y, most));
+    x = select(want >= y * 0.99999, float3(most), x);
+    float grey = dot(x, float3(0.2126, 0.7152, 0.0722));
+    return max(grey + (x - grey) / max(s.saturation, 0.1), 0.0);
+}
+
+// place, normal: while the thing rests. view: to the eye, in the same space. pixel: its size there on a face seen straight.
+Surface screen(ScreenAt s, float3 place, float3 normal, float3 view, float pixel)
+{
+    Surface o = plainSurface(s.frame, 0.45, normal);
+    float3 p = rotateBack(s.turn, place - s.place), n = rotateBack(s.turn, normal), v = rotateBack(s.turn, view);
+    // what the crack of a broken screen shows also looks forward, but it lies deeper
+    bool front = s.lies != 0 ? n.z > 0.7 : n.y < -0.7 && p.y < -0.5 * s.size.y + max(0.02 * s.size.y, 0.002);
+    if (!front) return o;
+    o.colour = float3(0.004);
+    o.roughness = lerp(0.5, 0.04, sqrt(s.gloss));
+    o.mirror = 0.04 * s.gloss;
+    o.chalk = 0.0;
+    if (s.levels == 0) return o;
+
+    float2 face = s.lies != 0 ? s.size.xy : s.size.xz;
+    float2 at = s.lies != 0 ? float2(p.x, -p.y) : float2(p.x, -p.z);
+    // metres that the whole picture is wide and high
+    float2 shape = float2(s.picture), by = face / shape;
+    float2 metres = shape * (s.whole != 0 ? min(by.x, by.y) : max(by.x, by.y));
+    at = at / metres + 0.5;
+    if (any(at < 0.0) || any(at > 1.0)) return o;
+    // what a pixel covers here: as wide as it is, and longer the more it is seen from the side
+    float2 aside = s.lies != 0 ? float2(v.x, -v.y) : float2(v.x, -v.z);
+    float facing = max(abs(s.lies != 0 ? v.z : v.y), 0.01), far = length(aside);
+    aside = far > 1e-4 ? aside / far : float2(1.0, 0.0);
+    float2 along = aside * pixel / facing / metres, across = float2(-aside.y, aside.x) * pixel / metres;
+    PictureAt picture = { s.first, s.levels, s.picture };
+    o.glow = s.bright * screen_light(s, picture_read(picture, at, along, across));
+    return o;
+}
+#endif

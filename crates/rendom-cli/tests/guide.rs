@@ -301,6 +301,7 @@ fn overview_fits_one_screen_and_names_capabilities_steps_and_topics() {
             "clock",
             "motions",
             "breaking",
+            "screens",
             "simulate",
             "materials",
             "lights",
@@ -1192,6 +1193,12 @@ fn seed_voice_and_history(film: &Path, name: &str) {
     }
     if name.starts_with("scene ") {
         run("rendom scene set still_box.yaw 24 --by ben");
+    }
+    if name == "screen" {
+        let size = rendom_image::Extent2D::new(9, 16).unwrap();
+        let (format, colours) = (rendom_image::PixelFormat::Rgb8, rendom_image::ColorSpace::Srgb);
+        let image = rendom_image::Image::from_u8(size, format, colours, vec![90; 9 * 16 * 3]).unwrap();
+        rendom_output::write_png(&film.join("still.png"), &image, Default::default()).unwrap();
     }
     if name.starts_with("variant ") {
         run("rendom variant new alt --set still_box.yaw 30");
@@ -3032,6 +3039,7 @@ fn topic_default_scopes(topic: &str) -> &'static [&'static str] {
         "pictures" => &["wash", "plates", "pencil", "black_plate"],
         "tables" => &["wall", "round_wall", "scatter", "dust"],
         "simulate" => &["simulate"],
+        "screens" => &["screen"],
         "breaking" => &["break", "lie", "follow", "attract"],
         "motions" => &["arrival", "fall", "hang", "strike", "swap", "grow", "noise"],
         _ => &["scene", "cli"],

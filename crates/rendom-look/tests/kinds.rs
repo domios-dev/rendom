@@ -40,6 +40,8 @@ fn every_kind_is_good_with_no_values() {
         let film = kind == "material.film";
         let look = if film {
             json!({"kind": kind, "surface": "a.slang"})
+        } else if kind == "material.screen" {
+            json!({"kind": kind, "picture": {"source": "a.png"}})
         } else {
             json!({"kind": kind})
         };

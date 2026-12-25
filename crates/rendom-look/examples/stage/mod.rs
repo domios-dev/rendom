@@ -372,6 +372,7 @@ impl<'a> Player<'a> {
                 sample,
                 size,
                 pieces: &[],
+                pictures: Default::default(),
             };
             let seen = self
                 .look
