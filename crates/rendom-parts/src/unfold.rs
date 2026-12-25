@@ -261,6 +261,12 @@ impl Unfolded {
                 if let Some(own) = tables.remove(object.name.as_str()) {
                     *table = own;
                 }
+                // the middle of the air that carries points, for a table whose maker knows nothing of it
+                let drifts = operators.nodes.iter().any(|node| node.operator.as_str() == "drift");
+                if drifts && table.is_points() && table.column("air_place").is_none() {
+                    let middle = rendom_core::Column::Vec3(vec![[0.0; 3]; table.rows()]);
+                    *table = std::mem::take(table).with("air_place", middle);
+                }
                 if let Some(overlay) = self.table_motions.get(object.name.as_str()) {
                     let op_names: Vec<&str> =
                         operators.nodes.iter().map(|n| n.operator.as_str()).collect();

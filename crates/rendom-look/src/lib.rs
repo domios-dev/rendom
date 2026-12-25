@@ -35,10 +35,11 @@ pub mod styles;
 
 pub use aim::{Aimed, aimed};
 pub use bake::first_cells;
-pub use kinds::{KINDS, LookKind, check, knobs, table};
+pub use kinds::{DUST, Dust, KINDS, LookKind, check, knobs, table};
 pub use look::{
-    BAKE_SAMPLES, Baked, BakedCells, Compile, DETAIL_ROWS, Film, Finished, Look, MEMORY_BYTES,
-    Memory, Moment, Names, Rays, Seen, Sums, Values, bake_size, dawn_track, wants_bake,
+    BAKE_SAMPLES, Baked, BakedCells, Between, Compile, DETAIL_ROWS, Film, Finished, Lights, Look,
+    LookFrame, MEMORY_BYTES, Memory, Moment, Names, Rays, Seen, Sums, Values, bake_size, dawn_track,
+    wants_bake, with_library,
 };
 
 /// The folder with this crate's shaders.
