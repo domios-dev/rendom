@@ -348,7 +348,6 @@ pub fn overview(json_mode: bool) -> Output {
     for topic in TOPICS {
         writeln!(text, "  {:<12} {}", topic.name, topic.summary).ok();
     }
-    writeln!(text).ok();
     let list_names: Vec<&str> = LIST_KINDS.iter().map(|k| k.name).collect();
     writeln!(
         text,

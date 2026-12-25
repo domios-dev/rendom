@@ -143,7 +143,10 @@ impl Points {
         let scene = film.scene;
         let mut joined: Vec<PointRest> = Vec::new();
         let mut clouds = Vec::new();
-        let mut middle = [0.0_f64; 3];
+        // The middle of the dust, for the water. Dust that rises later has no say in it: another one would change the frames
+        // before it, and those after it would jump. Where there is no other, the one that rises first decides.
+        let (mut middle, mut always) = ([0.0_f64; 3], 0);
+        let mut first: Option<(i64, [f32; 3])> = None;
         for object in scene.by_name() {
             let Some((table, graph)) = object.points() else {
                 continue;
@@ -166,8 +169,15 @@ impl Points {
                     "write place or radius only",
                 ));
             }
-            for (sum, at) in middle.iter_mut().zip(object.at) {
-                *sum += f64::from(at) * table.rows() as f64;
+            match rendom_motion::Motion::new(&table, graph, &film.time.strikes)?.hidden() {
+                Some(rises) if first.is_none_or(|(tick, _)| rises < tick) => first = Some((rises, object.at)),
+                Some(_) => {}
+                None => {
+                    always += table.rows();
+                    for (sum, at) in middle.iter_mut().zip(object.at) {
+                        *sum += f64::from(at) * table.rows() as f64;
+                    }
+                }
             }
             clouds.push(Cloud {
                 kernel: shaders.kernel(mover.source())?,
@@ -181,7 +191,10 @@ impl Points {
         if joined.is_empty() {
             return Ok(None);
         }
-        let middle = middle.map(|sum| (sum / joined.len() as f64) as f32);
+        let middle = match first {
+            Some((_, at)) if always == 0 => at,
+            _ => middle.map(|sum| (sum / always as f64) as f32),
+        };
         // The largest water. A plane is the flat top of its box.
         let kind = |look: &Name| scene.looks.get(look).map(|look| look.kind.as_str());
         let waters = scene.by_name().into_iter().filter(|object| {

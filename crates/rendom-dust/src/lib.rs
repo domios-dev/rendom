@@ -118,7 +118,7 @@ pub struct Water {
     pub object: u32,
     /// Its height.
     pub level: f32,
-    /// The middle of all grains: how far away most of them are.
+    /// The middle of the grains that are always there: how far away most of them are.
     pub middle: Vec3,
 }
 
