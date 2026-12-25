@@ -19,4 +19,5 @@ pub use evaluate::{Motion, landed_rows, pieces_at, points_at};
 pub use operator::{Graph, Node, Operator, Value};
 
 /// The folder with the operators as Slang functions.
-pub const SLANG_FOLDER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/slang");
+/// `rendom_shader` knows this name; the files lie in the program.
+pub const SLANG_FOLDER: &str = "<rendom>/motion";

@@ -58,6 +58,8 @@ rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-layout re
 
 \* Not there yet; its worker creates it. The others are in section 9.
 
+- **The program stands alone.** Everything of the source tree that it reads at run time lies in it. The engine's Slang files are put there by `rendom-shader/build.rs` and are called `<rendom>/look/surface.slang` for `crates/rendom-look/slang/surface.slang`, in search paths, errors and caches. `RENDOM_SHADERS=<working tree>` takes them from that tree instead, so a changed shader needs no new build; `rendom doctor` says which source is in use (`engine_shaders`). Identities are the same either way. A crate with a new folder `slang/` is entered in `build.rs`; a test reminds of it. `rendom-cli/tests/alone.rs` fails when a path of the source tree stands in the program.
+- **Slang itself** is two libraries, `slang-2026.24.2/bin/slang-compiler.dll` and `slang-glslang.dll` there. They are looked for in `RENDOM_TOOLS`, then beside the program, then where they were when it was built. `py tools/pack.py <new folder>` makes a folder from which the program runs, and prints its files, sizes and licences.
 - Tests of core, motion, scene, cache, layout, clock, store and sheet need neither card nor Slang tools. Therefore the card part of `rendom-motion` sits behind its feature `gpu`, which `rendom-render` switches on.
 - `rendom-scene` does not depend on `rendom-render`, so it cannot know how well a frame is drawn.
 - One device per process. **No lock lets only one process use the card.**

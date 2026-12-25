@@ -612,27 +612,32 @@ impl<'a> Last<'a> {
             }
             source
         };
-        let path = match film.scene.film.picture_file() {
-            Some(file) => film.folder.join(file),
+        let last = source("last").with_file(
+            "names.slang",
+            (film.names)(film.scene, Some(&look))?,
+        );
+        let last = match film.scene.film.picture_file() {
+            Some(file) => {
+                let path = film.folder.join(file);
+                if !path.is_file() {
+                    return Err(Error::new(
+                        Failure::NotFound,
+                        "look.no_shader",
+                        format!("film.picture names {}, which is not there", path.display()),
+                        "write the file, or correct its name; it is relative to the scene file",
+                    ));
+                }
+                last.with_file("film_picture.slang", include(&path))
+                    .include_dir(path.parent().unwrap_or(film.folder))
+            }
             None => {
                 let name = film.scene.film.picture.as_deref().unwrap_or_default();
                 let style = STYLES.iter().find(|s| s.name == name);
                 let file = style.expect("settings has seen it").file;
-                format!("{SLANG_FOLDER}/styles/{file}.slang").into()
+                // it lies beside `last.slang`
+                last.with_file("film_picture.slang", format!("#include \"{file}.slang\"\n"))
             }
         };
-        if !path.is_file() {
-            return Err(Error::new(
-                Failure::NotFound,
-                "look.no_shader",
-                format!("film.picture names {}, which is not there", path.display()),
-                "write the file, or correct its name; it is relative to the scene file",
-            ));
-        }
-        let last = source("last")
-            .with_file("film_picture.slang", include(&path))
-            .with_file("names.slang", (film.names)(film.scene, Some(&look))?)
-            .include_dir(path.parent().unwrap_or(film.folder));
         Ok(Some(Self {
             film,
             gather: compile(&source("gather"))?,
