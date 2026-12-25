@@ -20,7 +20,7 @@ rendom frame --at 1.9 --out out/puffs.png
 ## Five values
 
 - `with.spread` (default `2.2` m): how far a blow drives the dust; `1` small puffs, `4` one large cloud.
-- `with.haze` (default `0.6`): `0` only single grains, `0.2` a thin veil, `1` a thick white cloud.
+- `with.haze` (default `0.6`): `0` only single grains, `0.2` a thin veil, `1` a thick cloud.
 - `with.weakest` (default `0.05`): weaker strikes, as a share of the hardest, raise nothing; `table make` says how many are left and from which strength.
 - `smoke.build.operators.0.set.life` (default `6` s): how long it hangs; `2` a short burst, `20` a fog that stays.
 - `smoke.build.operators.0.set.wind` (default `[0.4,0,0]` m/s): where it drifts; `sink` and `curl` beside it settle and swirl it.
