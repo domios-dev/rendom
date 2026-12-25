@@ -2,6 +2,7 @@
 #include "named.slang"
 StructuredBuffer<float4> veil;          // light of that fog, and the share it lets through
 RWStructuredBuffer<float3> light;
+RWStructuredBuffer<float4> front;       // see light.slang
 #if KEEP
 StructuredBuffer<Hit> hits;             // of the camera's rays
 StructuredBuffer<uint> free;            // the answers of their shadow rays
@@ -41,4 +42,5 @@ void main(uint3 id : SV_DispatchThreadID)
 #endif
     // one line for both ways, so that both round alike
     light[at] = veil[at].xyz + veil[at].w * own;
+    if (frame.calms != 0) front[at].rgb = veil[at].xyz + veil[at].w * front[at].rgb;
 }

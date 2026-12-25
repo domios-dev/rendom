@@ -51,6 +51,7 @@ struct LookFrame
     uint tile_x;                          // tiles of the plan of samples, see slots.slang; 0: each place is its own pixel
     uint tile_y;
     uint softens;                         // 1: the light that soften.slang may smooth is also summed by itself
+    uint calms;                           // 1: the same for the light that calm.slang may spread
 };
 ConstantBuffer<LookFrame> frame;
 

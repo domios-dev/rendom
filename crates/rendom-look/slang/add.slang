@@ -2,12 +2,20 @@
 // the others plan.slang decides, and then each pixel looks up where its samples were drawn.
 import hit;
 #include "tiles.slang"
-struct Add { uint2 size; uint2 tile; uint sample; uint samples; uint first; float softens; };
+struct Add { uint2 size; uint2 tile; uint sample; uint samples; uint first; float softens; uint calms; };
 ConstantBuffer<Add> add;
 StructuredBuffer<float3> light;
 StructuredBuffer<float> share;
 RWStructuredBuffer<float3> sum;
 RWStructuredBuffer<float> share_sum;
+// for calm.slang, only with `calms`: the light that came by way of a mirror
+StructuredBuffer<float4> front;
+RWStructuredBuffer<float4> mirrored;
+
+void add_mirrored(uint at, uint from)
+{
+    if (add.calms != 0 && front[from].w > 0.0) mirrored[at] += float4(max(light[from] - front[from].rgb, 0.0), 1.0);
+}
 #if SOFTENS
 // for soften.slang: its light, the colour it falls on, and where the face is
 StructuredBuffer<float3> bounced;
@@ -47,6 +55,7 @@ void main(uint3 id : SV_DispatchThreadID)
         uint from = p.y * add.size.x + p.x;
         sum[at] += light[from];
         share_sum[at] += share[from];
+        add_mirrored(at, from);
 #if SOFTENS
         add_dull(at, from);
 #endif
@@ -57,6 +66,7 @@ void main(uint3 id : SV_DispatchThreadID)
         float same = float(add.samples) / float(add.first + end - start);
         sum[at] *= same;
         share_sum[at] *= same;
+        if (add.calms != 0) mirrored[at] *= same;
 #if SOFTENS
         bounced_sum[at] *= same;
         tint[at] *= same;
@@ -72,6 +82,8 @@ void main(uint3 id : SV_DispatchThreadID)
     // noise that is smoothed later needs fewer samples
     rough -= bounced[at] * (0.7 * add.softens);
 #endif
+    if (add.calms != 0 && add.sample == 0) mirrored[at] = float4(0.0);
+    add_mirrored(at, at);
     float b = max(rough.r, max(rough.g, rough.b));
     bool begin = add.sample == 0;
     sum[at] = (begin ? float3(0.0) : sum[at]) + c;
