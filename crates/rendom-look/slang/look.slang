@@ -37,8 +37,8 @@ struct LookFrame
     uint place_spot;
     uint place_beam;
     float strongest;                      // what the brightest lamp shows on a white matte face
-    uint kept_frame;                     // frame and time for all that may be kept: the same in every frame of a
-    float kept_time;                      // shot whose camera stands still, otherwise those of this frame
+    uint kept_frame;                     // frame and time for all that may be kept: the same in every frame while
+    float kept_time;                      // the camera stands still, otherwise those of this frame
     int kept_tick;
     uint memory;                          // MEMORY_OFF, MEMORY_STORE or MEMORY_READ
     uint clusters;                        // of lamps

@@ -4,7 +4,8 @@
 //! - `race same SCENE A..B[/STEP]...`: draws these frames in a row with the memory and without it, and counts bits.
 //! - `race error REF_FOLDER SCENE FRAME...`: against 1,024 samples, which are kept in the folder.
 //!
-//! The variable `QUALITY` names another quality than `final`. The switches `still` and `bake` of the scene are set
+//! The variable `QUALITY` names another quality than `final`, and `REPEATS` another count than 5 for each time.
+//! The switches `still` and `bake` of the scene are set
 //! here; the file stays as it is.
 use rendom_core::FilmTime;
 use rendom_gpu::{Device, DeviceOptions};
@@ -98,6 +99,7 @@ fn main() {
 }
 
 fn times(gpu: &Device, quality: &Quality, path: &Path, frame: u32) {
+    let repeats = std::env::var("REPEATS").map_or(5, |n| n.parse().unwrap());
     let time = time_of(path);
     for (still, bake) in SWITCHES {
         if std::env::var("ONLY").is_ok_and(|only| only != format!("{still}{bake}")) {
@@ -113,12 +115,16 @@ fn times(gpu: &Device, quality: &Quality, path: &Path, frame: u32) {
         r.remember(0);
         // it also tells the runner what the passes cost
         let first = draw(&mut r, frame).report.gpu_ms;
-        let alone = median((0..5).map(|_| draw(&mut r, frame).report.gpu_ms).collect());
+        let alone = median(
+            (0..repeats)
+                .map(|_| draw(&mut r, frame).report.gpu_ms)
+                .collect(),
+        );
         r.remember(u32::MAX);
         let store = draw(&mut r, frame).report.gpu_ms;
-        let later: Vec<Drawn> = (0..5).map(|_| draw(&mut r, frame)).collect();
+        let later: Vec<Drawn> = (0..repeats).map(|_| draw(&mut r, frame)).collect();
         let ms = median(later.iter().map(|d| d.report.gpu_ms).collect());
-        let last = &later[4];
+        let last = &later[later.len() - 1];
         let passes = last.report.passes.iter().filter(|p| p.ms > 0.02 * ms);
         let passes: Vec<String> = passes.map(|p| format!("{} {:.0}", p.name, p.ms)).collect();
         println!(
