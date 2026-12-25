@@ -5,3 +5,6 @@ cache/
 .env
 
 probes/target/
+
+# films are made outside the engine; here are only tests/fixtures and small examples
+/films/
