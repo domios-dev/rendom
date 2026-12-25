@@ -71,7 +71,9 @@ pub(crate) fn shown(path: &Path) -> String {
 
 /// Logs one structured diagnostic line to stderr (never stdout).
 pub(super) fn log(who: &str, what: impl std::fmt::Display) {
-    eprintln!("{who:7} {what}");
+    // A reader that has closed its end is no reason to stop.
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{who:7} {what}");
 }
 
 /// Builds a `cli.usage` error whose next step points directly to the command's single usage text.

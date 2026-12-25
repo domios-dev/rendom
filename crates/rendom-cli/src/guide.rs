@@ -1157,7 +1157,7 @@ fn list_classes() -> (String, Value, Vec<String>) {
     writeln!(
         text,
         "  {:<16} {:<12} {:<16} {:<16} {}",
-        "CLASS", "ALIAS", "HEIGHT (m)", "SIDE (m)", "NOTES"
+        "CLASS", "ALIAS", "HEIGHT (m)", "LONGEST SIDE (m)", "NOTES"
     )
     .ok();
 
@@ -1223,7 +1223,7 @@ fn detail_class(name: &str) -> Result<(String, Value, Vec<String>), Error> {
         writeln!(text, "  alias:        {alias}").ok();
     }
     writeln!(text, "  height (m):   {}", format_range(cls.height)).ok();
-    writeln!(text, "  side (m):     {}", format_range(cls.side)).ok();
+    writeln!(text, "  longest side: {} m, of width, depth and height", format_range(cls.side)).ok();
     writeln!(text, "  reference:    {}", cls.is_reference).ok();
     writeln!(
         text,

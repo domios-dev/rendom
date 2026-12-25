@@ -40,6 +40,5 @@ rendom guide list classes --json
 
 - A small model of something large has `scale` on its group: with `24`, one metre in the scene is 24 metres in truth. This moves and enlarges nothing; it says how large the things really are.
 - `rendom scene add model members='["wall","roof"]' scale=24 --by anna`
-- A person beside the model stays 1.75 m high, outside the group.
 
 Next: `rendom guide places`, `rendom guide camera`.

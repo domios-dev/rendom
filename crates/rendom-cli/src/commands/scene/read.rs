@@ -93,13 +93,6 @@ pub fn short(value: &Value) -> Value {
     }
 }
 
-/// The looks that objects name and the scene does not describe. They are drawn as plain grey.
-fn undescribed(laid: &Laid) -> BTreeSet<String> {
-    let objects = laid.unfolded.scene["objects"].as_array().into_iter().flatten();
-    let looks = objects.filter_map(|object| object["look"].as_str());
-    looks.filter(|look| laid.written["looks"].get(look).is_none()).map(str::to_owned).collect()
-}
-
 /// A line of an object for people: the picture has names for its four numbers, and what stands
 /// still does not say so.
 fn plainly(mut line: Value) -> Value {
@@ -180,7 +173,8 @@ pub fn show(words: &Words) -> Answer {
     let rev = read_scene_revision(&path);
     let summary = summarize(&laid.solved, &strikes, at, None)?;
     let scene = &laid.written;
-    let warnings = summary.warnings;
+    let mut warnings = summary.warnings;
+    warnings.extend(laid.check().warnings.into_iter().filter(|one| one.code == "look.not_described"));
 
     if let Some(name) = words.plain.first() {
         return show_one(&laid, name, rev, &summary.objects, at);
@@ -208,16 +202,11 @@ pub fn show(words: &Words) -> Answer {
         "groups": groups,
         "parts": parts,
         "looks": keys(scene, "looks"),
-        "looks_not_described": undescribed(&laid),
+        "looks_not_described": laid.undescribed_looks().into_keys().collect::<Vec<_>>(),
         "shots": shots.collect::<Vec<_>>(),
         "warnings": warnings,
         "tables_old": laid.old.iter().map(|job| job.objects.clone()).collect::<Vec<_>>(),
     });
-    if data["looks_not_described"] != json!([]) {
-        data["looks_note"] = json!(
-            "objects name these looks, but the scene does not describe them, and they are drawn as plain grey: rendom scene set looks.NAME '{\"kind\":\"material.slate\"}'; kinds: rendom guide list materials"
-        );
-    }
     let store = SceneStore::open(&path);
     if store.history_dir().is_dir() {
         let held = store.locks().map_err(of_store)?;

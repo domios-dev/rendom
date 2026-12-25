@@ -258,6 +258,11 @@ impl Unfolded {
                     return located(found, &self.file, self.lines.get(object));
                 }
             }
+            for shot in entries(&self.scene, "shots") {
+                if let Some(found) = wrong_camera(name_of(shot), &shot["camera"]) {
+                    return located(found, &self.file, self.lines.get(name_of(shot)));
+                }
+            }
             not_a_scene(error.to_string(), &error)
         })
     }
@@ -330,6 +335,48 @@ impl Unfolded {
         let of = |name: &&str| self.made.get(*name).is_some_and(|o| o.object == object);
         names.filter(of).map(str::to_owned).collect()
     }
+}
+
+/// What is wrong with the camera of a shot, by its keys. The two forms it can have hide this from
+/// the reader of the text.
+fn wrong_camera(shot: &str, camera: &Value) -> Option<Error> {
+    const KEYS: [&str; 9] = ["eye_z", "vfov", "round", "want", "pos", "target", "focus", "aperture", "shift"];
+    let (all, timed) = match camera {
+        Value::Array(keys) => (keys.iter().collect(), true),
+        one => (vec![one], false),
+    };
+    for (i, camera) in all.into_iter().enumerate() {
+        let path = if timed { format!("{shot}.camera.{i}") } else { format!("{shot}.camera") };
+        let Some(camera) = camera.as_object() else {
+            return Some(refused("scene.invalid_value", format!("{path} is no camera"), "rendom guide camera"));
+        };
+        let known = |key: &str| KEYS.contains(&key) || (timed && ["at", "ease"].contains(&key));
+        if let Some(key) = camera.keys().find(|key| !known(key)) {
+            // Words that others use for the way round the thing.
+            let asked = match key.as_str() {
+                "angle" | "azimuth" | "orbit" | "direction" | "heading" | "yaw" | "turn" => "round",
+                key => key,
+            };
+            let mut all: Vec<&str> = KEYS.to_vec();
+            if timed {
+                all.extend(["at", "ease"]);
+            }
+            let near = rendom_layout::nearest_names(asked, all.iter().copied(), all.len());
+            return Some(refused(
+                "scene.unknown_key",
+                format!("{path} has no key \"{key}\"; nearest: {}; all of them: {}", near[0], near.join(", ")),
+                "rendom guide camera; round is the way round the thing in degrees",
+            ));
+        }
+        let wrong = match timed {
+            true => serde_json::from_value::<rendom_layout::LayoutCameraKey>(camera.clone().into()).err(),
+            false => serde_json::from_value::<rendom_layout::CameraSpec>(camera.clone().into()).err(),
+        };
+        if let Some(error) = wrong {
+            return Some(refused("scene.invalid_value", format!("{path}: {error}"), "rendom guide camera"));
+        }
+    }
+    None
 }
 
 fn not_a_scene(message: String, error: &serde_json::Error) -> Error {

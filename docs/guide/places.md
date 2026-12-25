@@ -36,12 +36,10 @@ rendom scene set person.screen.x 70 --by anna
 
 - `at` is the **middle** of the box, `[x, y, z]`. What stands on height 0 has `z` = half its height.
 - `rendom scene move cube 0.5 0 0 --by anna` moves by metres, whatever holds the thing; a gap or `at` changes.
-- A `plane` lies on the top of its box.
 
 ## Turns
 
 - `yaw`: degrees round the vertical axis, counterclockwise seen from above.
 - Relations count with the box round the turned thing. Two things that go into each other, or one that floats, are refused.
-- Stones of a table count from the middle of the object, unturned, so they come along.
 
 Next: `rendom guide camera`, `rendom guide changing`.
