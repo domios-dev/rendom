@@ -7,7 +7,7 @@ use crate::table_bin::{TableHeader, decode_rtab_header, encode_rtab, write_rtab_
 use crate::transform::place_table_in_world;
 use rendom_core::math::{Turn, UPRIGHT, Vec3, rotate, rotate_back, turn_around};
 use rendom_core::{
-    Camera, Column, Digest, Error, Failure, FilmTime, Name, ObjectId, PieceNow, Shape, Strikes,
+    Camera, Column, Digest, Error, Failure, FilmTime, Name, ObjectId, PieceRest, PieceNow, Shape, Strikes,
     Table, Tick, When,
 };
 use rendom_motion::evaluate::pieces_at;
@@ -670,13 +670,85 @@ impl Scene {
             .collect();
         for object in &mut self.objects {
             if let Build::Copies {
-                of, sizes: found, ..
+                of,
+                sizes: found,
+                table,
+                operators,
             } = &mut object.build
             {
+                // wind leans what stands upright, without a word in the table
+                let sways = operators.nodes.iter().any(|node| node.operator.as_str() == rendom_motion::sway::NAME);
+                if sways && table.column("lean").is_none() {
+                    let upright = Column::Vec3(vec![[0.0; 3]; table.rows()]);
+                    *table = std::mem::take(table).with("lean", upright);
+                }
                 let size = |name| sizes.get(name).copied().unwrap_or([0.0; 3]);
                 *found = of.iter().map(size).collect();
             }
         }
+    }
+
+    /// The bodies of these copies as pieces, in the own space of the object that sets them: one table for each object
+    /// of its models. Place, size, turn, tone, seed and pattern are those that a ray meets in the copy; a lean is lost,
+    /// because a box cannot have it. `which` gets the id of a copy.
+    pub fn written_out(
+        &self,
+        object: &Object,
+        which: impl Fn(u32) -> bool,
+    ) -> Result<Vec<(&Object, Table)>, Error> {
+        let Build::Copies { of, table, .. } = &object.build else {
+            return Ok(Vec::new());
+        };
+        let own = Object {
+            at: [0.0; 3],
+            yaw: 0.0,
+            ..object.clone()
+        };
+        let (records, _) = own.pieces().expect("copies are pieces");
+        let copies = records.pieces(object.id())?;
+        let (variant, scale) = (table.u32s("variant"), table.f32s("scale"));
+        let mut all = Vec::new();
+        for (n, name) in of.iter().enumerate() {
+            let ours = |row: &usize| {
+                which(copies[*row].id) && variant.map_or(0, |all| all[*row] as usize) == n
+            };
+            let rows: Vec<usize> = (0..copies.len()).filter(ours).collect();
+            for inner in self.models.get(name).into_iter().flatten() {
+                let Some((bodies, _)) = inner.pieces().filter(|_| !rows.is_empty()) else {
+                    continue;
+                };
+                let bodies = bodies.pieces(inner.id())?;
+                let found = rows.iter().flat_map(|row| {
+                    let scale = scale.map_or(1.0, |all| all[*row]);
+                    let copy = &copies[*row];
+                    bodies.iter().map(move |body| body.in_copy(copy, scale, [0.0; 3]))
+                });
+                let mut found: Vec<PieceRest> = found.collect();
+                // ids are mixed of two numbers, so among very many two may be the same
+                let mut taken = std::collections::BTreeSet::new();
+                for piece in &mut found {
+                    while !taken.insert(piece.id) {
+                        piece.id = piece.id.wrapping_add(1);
+                    }
+                }
+                let vec3 = |of: fn(&PieceRest) -> Vec3| Column::Vec3(found.iter().map(of).collect());
+                let turn = |of: fn(&PieceRest) -> Turn| Column::Turn(found.iter().map(of).collect());
+                let u32 = |of: fn(&PieceRest) -> u32| Column::U32(found.iter().map(of).collect());
+                let table = Table::default()
+                    .with("id", u32(|p| p.id))
+                    .with("seed", u32(|p| p.seed))
+                    .with("group", u32(|p| p.group))
+                    .with("rest_place", vec3(|p| p.rest_place))
+                    .with("rest_turn", turn(|p| p.rest_turn))
+                    .with("full_size", vec3(|p| p.full_size))
+                    .with("anchor_place", vec3(|p| p.anchor_place))
+                    .with("anchor_turn", turn(|p| p.anchor_turn))
+                    .with("pattern_offset", vec3(|p| p.pattern_offset))
+                    .with("colour", vec3(|p| p.colour));
+                all.push((inner, table));
+            }
+        }
+        Ok(all)
     }
 
     /// An object by name.

@@ -761,6 +761,7 @@ impl<'a> Player<'a> {
                 field: stage.field_box,
                 pixel: stage.parallel.map_or(camera.pixel_size(1.0, h), |_| 0.0),
                 values: None,
+                lean: None,
             };
             now.sample(&mut g, Some(places), moment)?;
             let [mut right, middle, mut up] = camera.frame(w as f32 / h as f32);

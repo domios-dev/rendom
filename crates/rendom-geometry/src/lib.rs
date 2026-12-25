@@ -12,7 +12,7 @@
 //! let (rays, hits) = (g.buffer(camera_rays), g.temp_buffer("hits", 1080 * 1920 * HIT_BYTES));
 //! let pieces = g.temp_buffer("pieces now", 48 * geometry.rows() as u64);
 //! g.upload(pieces, places);                                          // or a pass of rendom-motion
-//! now.sample(&mut g, Some(pieces), Moment { tick: Tick(80_750), frame: 40, field: EVERYWHERE, pixel: 3e-4, values: None })?;
+//! now.sample(&mut g, Some(pieces), Moment { tick: Tick(80_750), frame: 40, field: EVERYWHERE, pixel: 3e-4, values: None, lean: None })?;
 //! now.trace(&mut g, rays, hits, [1080, 1920], false);                   // Ray -> Hit
 //! let hits = g.read_back(hits);
 //! now.end(&mut g);

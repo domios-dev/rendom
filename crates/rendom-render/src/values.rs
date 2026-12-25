@@ -7,7 +7,7 @@
 
 use crate::error::of_card;
 use crate::parts::{Film, World};
-use rendom_core::attribute::{COPY_STATIC, Kind, PIECE_MOVING, PIECE_STATIC};
+use rendom_core::attribute::{COPY_STATIC, Kind, PIECE_MOVING, PIECE_STATIC, POINT_MOVING};
 use rendom_core::{Error, Name, Table};
 use rendom_gpu::{Buffer, Device};
 use rendom_graph::{BufferId, Graph as Passes};
@@ -33,9 +33,11 @@ pub fn word(name: &Name) -> String {
     name.as_str().replace('.', "_")
 }
 
-/// Attributes of the film that these operators write for the pieces of a graph.
+/// Attributes beside place, turn and size that a graph writes for its pieces: with operators of the film, and with those
+/// of the engine, as the wind writes the lean of copies.
 pub fn written(graph: &Graph, operators: &[Operator]) -> BTreeMap<Name, Kind> {
-    let used = operators.iter().filter(|operator| {
+    let engine = engine_operators();
+    let used = operators.iter().chain(&engine).filter(|operator| {
         graph
             .nodes
             .iter()
@@ -44,7 +46,7 @@ pub fn written(graph: &Graph, operators: &[Operator]) -> BTreeMap<Name, Kind> {
     let ports = used.flat_map(|operator| &operator.writes);
     ports
         .filter(|port| {
-            let engine = PIECE_MOVING.iter().chain(PIECE_STATIC);
+            let engine = [PIECE_MOVING, PIECE_STATIC, POINT_MOVING].into_iter().flatten();
             !engine.clone().any(|(name, _)| *name == port.name.as_str())
         })
         .map(|port| (port.name.clone(), port.kind))

@@ -66,6 +66,9 @@ fn mesh(gpu: &Device, name: &str, bodies: &[PieceRest]) -> Result<Accel> {
     Ok(accel)
 }
 
+/// Bytes of a copy in `copy_rest`.
+pub(crate) const BYTES: u64 = size_of::<CopyRest>() as u64;
+
 impl Copies {
     /// `None`: the world has no copies.
     pub fn new(gpu: &Device, world: &World) -> Result<Option<Self>> {

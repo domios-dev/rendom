@@ -257,7 +257,18 @@ mod identity {
                     }
                 }
             }
-            _ => match dice.below(4) {
+            _ => match dice.below(5) {
+                4 => {
+                    let objects = scene["objects"].as_array_mut().unwrap();
+                    let weeds = objects.iter_mut().find(|object| object["name"] == "weeds");
+                    let Some(weeds) = weeds else { return "nothing".into() };
+                    let operators = weeds["build"]["operators"].as_array_mut().unwrap();
+                    match operators.len() {
+                        1 => operators.push(json!({"name": "wind", "operator": "sway", "inputs": ["open"], "set": {"strength": 0.3}})),
+                        _ => operators.truncate(1),
+                    }
+                    "wind in the weeds".into()
+                }
                 0 => {
                     let there = scene["film"]["picture"].is_string();
                     scene["film"]["picture"] = if there { Value::Null } else { json!("plates") };

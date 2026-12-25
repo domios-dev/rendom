@@ -4,6 +4,7 @@ use crate::error::of_card;
 use crate::parts::{self, Film, Moment, Pieces, World};
 use crate::shaders::{Shaders, names, values};
 use rendom_core::math::Vec3;
+use rendom_core::attribute::Kind;
 use rendom_core::{Error, Tick};
 use rendom_geometry::{
     Compile, Copies, Counts, Field, HIT_BYTES, Model, Now, Pieces as Stones, Plane, Seen, Shapes,
@@ -207,6 +208,7 @@ impl parts::Geometry for Geometry {
             field: field_box(moment.film.scene, moment.state)?,
             pixel: moment.pixel_size(),
             values: Some(upload(passes, "values", &values(moment.state, None))),
+            lean: pieces.values.iter().find(|value| value.name.as_str() == "lean" && value.kind == Kind::Vec3).map(|value| value.buffer),
         };
         let now = self.now.as_mut().expect("begin comes before the samples");
         now.sample(passes, Some(pieces.now), at).map_err(of_card)

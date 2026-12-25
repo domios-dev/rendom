@@ -617,6 +617,12 @@ fn every_parameter_of_the_engine_has_a_knob_and_a_missing_one_takes_its_default(
             assert_eq!(at(&short), at(&long));
             continue;
         }
+        if operator.name.as_str() == "sway" {
+            // it leans copies and moves nothing else: tests/card.rs
+            let leaning = table.clone().with("lean", Column::Vec3(vec![[0.0; 3]; table.rows()]));
+            assert_eq!(long.check(&operators, &leaning), []);
+            continue;
+        }
         assert_eq!(short.check(&operators, &table), [], "{}", operator.name);
         for tick in [HIT - 9_000, HIT + 9_000] {
             // after its moment a simulation needs its store: tests/simulate.rs
@@ -713,7 +719,7 @@ fn operators_and_graphs_survive_text_and_back() {
         names,
         [
             "arrival", "hang", "strike", "stop", "fall", "swap", "grow", "noise",
-            "follow", "attract", "shatter", "simulate", "drift", "puff"
+            "follow", "attract", "shatter", "simulate", "drift", "puff", "sway"
         ]
     );
     assert_eq!(serde_json::to_string(&Kind::Turn).unwrap(), "\"turn\"");

@@ -302,3 +302,53 @@ fn the_card_agrees_at_the_ends_of_its_ticks() {
         }
     }
 }
+
+/// The wind writes no place but the lean of a copy, a value of the film.
+#[test]
+fn the_wind_of_the_card_is_that_of_the_plain_version() {
+    let (_one, gpu) = gpu();
+    let rows = 10_000;
+    let leans: Vec<_> = (0..rows).map(|n| [0.001 * (n % 300) as f32 - 0.15, 0.1, 0.0]).collect();
+    let table = pieces(rows).with("lean", Column::Vec3(leans.clone()));
+    let nodes = r#"[{"name": "wind", "operator": "sway", "set": {"wind": [3, -2, 1], "strength": 0.2, "which": 7}}]"#;
+    let mover = Mover::new(gpu, &table, &graph(nodes), &Film::default()).unwrap();
+    assert_eq!(mover.values()[0].name.as_str(), "lean");
+    let mut kernels = Kernels::new(gpu, Compiler::new());
+    let kernel = kernels.add(mover.source().clone()).unwrap();
+    let at_rest = table.pieces(object()).unwrap();
+    let rest = gpu.upload("rest", &at_rest).unwrap();
+    let mut runner = Runner::new(gpu);
+    let wind = rendom_motion::sway::Wind {
+        wind: [3.0, -2.0, 1.0],
+        strength: 0.2,
+        gusts: 0.9,
+        swirl: 3.0,
+        flutter: 0.025,
+        quick: 33_600,
+        which: 7.0,
+    };
+    let (mut worst, mut changed, mut before) = (0.0_f64, 0, vec![[0.0; 3]; rows]);
+    for tick in [-70_001, 0, 143_999, 144_000, 1_000_003, 5_000_000] {
+        let mut frame = Frame::new("wind");
+        let lean = frame.temp_buffer("lean", 12 * rows as u64);
+        let to = Joined {
+            rest: frame.buffer(&rest),
+            now: frame.temp_buffer("now", 48 * rows as u64),
+            rows: rows as u32,
+            first: 0,
+            values: &[lean],
+        };
+        mover.pass(&mut frame, kernels.get(kernel), &to, &strikes(), Tick(tick), 0..rows as u32).unwrap();
+        let (now, lean) = (frame.read_back(to.now), frame.read_back(lean));
+        let done = runner.run(frame).unwrap();
+        assert!(done.values::<PieceNow>(now).unwrap().iter().all(|now| now.at_rest == 1));
+        let card = done.values::<[f32; 3]>(lean).unwrap();
+        for (row, card) in card.iter().enumerate() {
+            worst = worst.max(apart(wind.lean(&at_rest[row], leans[row], tick as i32), *card));
+            changed += usize::from(apart(before[row], *card) > 1e-3);
+        }
+        before = card.to_vec();
+    }
+    println!("{worst} apart, {changed} changed");
+    assert!(worst < 2e-4 && changed > 49 * rows / 10, "{worst}, {changed}");
+}

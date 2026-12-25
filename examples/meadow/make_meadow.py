@@ -1,4 +1,5 @@
-"""A meadow from three tufts, each stored once: 5,000 copies with their own place, size, turn, lean, seed and tone.
+"""A meadow from three tufts, each stored once: 5,000 copies with their own place, size, turn, lean, seed and tone, in
+wind that runs over them.
 
     py examples/meadow/make_meadow.py [COPIES]      writes meadow.scene.json and time.json beside this file
     rendom frame --scene examples/meadow/meadow.scene.json --at 0f --quality look
@@ -72,7 +73,8 @@ def scene(count):
         "schema": "rendom.scene/1", "name": "meadow", "frame": [1080, 1920], "seed": 5,
         "models": models,
         "objects": [
-            thing("grass_field", "grass", [15, 22, 0.6], [0, 4, 0.3], {"kind": "copies", "of": names, "table": meadow(dice, count)}),
+            thing("grass_field", "grass", [15, 22, 0.6], [0, 4, 0.3], {"kind": "copies", "of": names, "table": meadow(dice, count),
+                   "operators": [{"name": "wind", "operator": "sway", "set": {"wind": [4, 1.5, 0]}}]}),
             thing("ground", "soil", [15, 22, 0.1], [0, 4, -0.05], {"kind": "plane"}, "stage"),
         ],
         "looks": {
@@ -81,7 +83,7 @@ def scene(count):
             "grass": {"kind": "material.plain", "values": {"colour": [0.06, 0.1, 0.025], "roughness": 0.6}},
             "soil": {"kind": "material.plain", "values": {"colour": [0.007, 0.0065, 0.004], "roughness": 0.95}},
         },
-        "shots": [{"name": "main", "from": 0, "to": 1, "shutter": 0.5, "camera": [
+        "shots": [{"name": "main", "from": 0, "to": 3, "shutter": 0.5, "camera": [
             {"at": 0, "pos": [0, -8.4, 1.15], "target": [0, 2, 0.55], "vfov": 34}]}],
     }
 
@@ -90,5 +92,5 @@ if __name__ == "__main__":
     count = int(sys.argv[1]) if len(sys.argv) > 1 else 5000
     text = json.dumps(scene(count)) + "\n"
     (HERE / "meadow.scene.json").write_text(text, encoding="utf-8", newline="\n")
-    (HERE / "time.json").write_text(json.dumps({"rate": [24, 1], "end": 48000, "strikes": {}}) + "\n", encoding="utf-8", newline="\n")
+    (HERE / "time.json").write_text(json.dumps({"rate": [24, 1], "end": 144000, "strikes": {}}) + "\n", encoding="utf-8", newline="\n")
     print(count, "copies,", sum(3 * n for n in BLADES), "bodies stored,", len(text), "bytes")

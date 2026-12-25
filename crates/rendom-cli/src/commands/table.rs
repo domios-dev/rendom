@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+mod apart;
 mod makers;
 
 pub(crate) use makers::exec_break;
@@ -31,6 +32,8 @@ const CONVERT_USAGE: &str = "rendom table convert (--dir DIR | --scene FILE | --
 const MAKE_USAGE: &str = "rendom table make ([NAME]... | NAME --builtin KIND [KEY=VALUE]... [--land T | --fall T]) \
                           [--scene FILE] [--by NAME] [--expect-rev N] [--dry-run] [--json]";
 const BREAK_USAGE: &str = "rendom table break NAME [KEY=VALUE]... [--at T] [--ids ID1,ID2] \
+                           [--scene FILE] [--by NAME] [--expect-rev N] [--dry-run] [--json]";
+const APART_USAGE: &str = "rendom table apart NAME --at T [--ids ID1,ID2] \
                            [--scene FILE] [--by NAME] [--expect-rev N] [--dry-run] [--json]";
 const CLEAN_USAGE: &str = "rendom table clean [--scene FILE] [--yes] [--dry-run] [--json]";
 
@@ -106,6 +109,106 @@ const MAKE_ARGS: &[Arg] = &[
         unit: "switch",
         default: "always on",
         about: "Accepted for consistency; always prints one JSON envelope on stdout.",
+    },
+];
+
+const APART_ARGS: &[Arg] = &[
+    Arg {
+        name: "NAME",
+        value: "",
+        required: true,
+        unit: "object name",
+        default: "none (required)",
+        about: "An object of copies. They must stand upright and at rest at the moment.",
+    },
+    Arg {
+        name: "--at",
+        value: "T",
+        required: true,
+        unit: "a strike or seconds",
+        default: "none (required)",
+        about: "The first moment at which the pieces are there and the copy is not. Nothing is to be seen of it.",
+    },
+    Arg {
+        name: "--ids",
+        value: "ID1,ID2",
+        required: false,
+        unit: "comma-separated whole numbers",
+        default: "all copies",
+        about: "Only these copies; the others stay copies.",
+    },
+    Arg {
+        name: "--scene",
+        value: "FILE",
+        required: false,
+        unit: "path",
+        default: "scene.json in this folder",
+        about: "Scene JSON file updated as one revision with undo; the table is written beside it.",
+    },
+    Arg {
+        name: "--by",
+        value: "NAME",
+        required: false,
+        unit: "writer name",
+        default: "unnamed",
+        about: "Writer name recorded in the revision log.",
+    },
+    Arg {
+        name: "--expect-rev",
+        value: "N",
+        required: false,
+        unit: "revision number",
+        default: "none",
+        about: "Refuse with scene.rev_conflict if the current revision differs.",
+    },
+    Arg {
+        name: "--dry-run",
+        value: "",
+        required: false,
+        unit: "switch",
+        default: "off",
+        about: "Cut and check, and say how many parts there would be; write nothing.",
+    },
+    Arg {
+        name: "--json",
+        value: "",
+        required: false,
+        unit: "switch",
+        default: "always on",
+        about: "Accepted for consistency; always prints one JSON envelope on stdout.",
+    },
+];
+
+const APART_ERRORS: &[ErrorDoc] = &[
+    ErrorDoc {
+        code: "cli.usage",
+        failure: Failure::Usage,
+        when: "An unknown word, no NAME or no --at.",
+    },
+    ErrorDoc {
+        code: "scene.unknown_name",
+        failure: Failure::NotFound,
+        when: "No object of this name.",
+    },
+    ErrorDoc {
+        code: "apart.no_copies",
+        failure: Failure::Refused,
+        when: "The object holds no copies, or none with these ids.",
+    },
+    ErrorDoc {
+        code: "apart.leans",
+        failure: Failure::Refused,
+        when: "A copy leans, by its table or in the wind; its pieces are boxes and stand upright.",
+    },
+    ErrorDoc {
+        code: "apart.moves",
+        failure: Failure::Refused,
+        when: "A copy still moves at that moment, or is not there yet.",
+    },
+    ErrorDoc {
+        code: "apart.already",
+        failure: Failure::Refused,
+        when: "Copies of this object come apart already.",
     },
 ];
 
@@ -675,9 +778,25 @@ pub const COMMANDS: &[Command] = &[
         run: Action::Json(makers::run_break),
     },
     Command {
+        path: &["table", "apart"],
+        topic: "breaking",
+        summary: "Turn copies into flying pieces at T.",
+        usage: APART_USAGE,
+        args: APART_ARGS,
+        example: Example {
+            command: "rendom table apart towers --at 2.0 --ids 3 --by anna --dry-run",
+            needs_gpu: false,
+            expect: "JSON envelope with ok=true, data.copies, data.pieces, data.objects and data.dry_run=true.",
+        },
+        errors: APART_ERRORS,
+        next: "Give the new object its motion: rendom scene motion add NAME_apart fall at=2.0.",
+        needs_gpu: false,
+        run: Action::Json(apart::run_apart),
+    },
+    Command {
         path: &["table", "clean"],
         topic: "scene",
-        summary: "Show table files that no revision, variant or other text of the film speaks of; --yes removes them.",
+        summary: "Show table files that nothing in the film speaks of; --yes removes them.",
         usage: CLEAN_USAGE,
         args: CLEAN_ARGS,
         example: Example {
@@ -693,7 +812,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["table", "show"],
         topic: "scene",
-        summary: "Show columns, metadata, and rows of a piece or point table as text and JSON.",
+        summary: "Show columns and rows of a table as text and JSON.",
         usage: SHOW_USAGE,
         args: SHOW_ARGS,
         example: Example {
