@@ -39,6 +39,8 @@ After editing `scene.json`, write to a new `--out` path (for example `out/v1.png
 
 After `rendom render draft` (or `look` / `final`), check every rendered frame on disk without using the GPU:
 - Usage: `rendom film check --scene scene.json --dir out/draft [--time FILE] [--range A..B] [--check-regions]`
+- A film of many scenes: give `--scene` once for each of them. Cuts, strikes and held steps of all scenes are no jumps.
+- Frames that were drawn with another time file are named (`film.other_time`) before anything is compared; frames of a scene that is not given are `film.no_scene`.
 - Checks: missing or unreadable frames, wrong dimensions, leftover temp files, dark/burnt exposure share, frozen still stretches, unexpected brightness jumps (allowing jumps on strikes and shot cuts), and optional single-frame `--check-regions` glitches.
 - Exits `0` when clean or `6` (`check.*`) with exact frame numbers and next steps.
 

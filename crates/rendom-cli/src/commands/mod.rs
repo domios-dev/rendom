@@ -115,6 +115,13 @@ pub(super) fn load_time(
     })
 }
 
+/// Stands for one time file in the manifest of a job, so that frames can say what they were
+/// drawn with.
+pub(super) fn time_digest(time: &FilmTime) -> String {
+    let text = serde_json::to_vec(time).expect("times serialize");
+    rendom_core::Digest::of(&text).to_string()
+}
+
 /// Total number of frames in `time` (`0..total_frames`).
 pub(super) fn total_frames(time: &FilmTime) -> Result<u32, Error> {
     let count = time.rate.tick_to_frame(time.end);

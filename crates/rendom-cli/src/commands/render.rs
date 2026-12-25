@@ -1104,6 +1104,7 @@ fn write_job_manifest(
         "scene": shown(&asked.scene),
         "time": shown(&loaded_time.path),
         "time_from_default": loaded_time.defaulted,
+        "time_digest": crate::commands::time_digest(&loaded_time.time),
         "scene_revision": scene_revision,
         "clock_revision": loaded_time.clock_revision,
         "quality": quality_name,

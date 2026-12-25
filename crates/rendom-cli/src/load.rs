@@ -125,6 +125,63 @@ pub fn builds(path: &Path) -> Result<Vec<Built>, Error> {
     }
 }
 
+/// The shots and tracks of a scene in either form, for its cuts and held steps. Its objects are
+/// left out, so no table is read and nothing is solved. The place of a camera that is only wished
+/// for is not known here; two wishes are the same camera if they are the same text.
+pub fn shots(path: &Path) -> Result<Scene, Error> {
+    let shown = crate::commands::shown(path);
+    let text = read(path).ok_or_else(|| {
+        Error::new(
+            Failure::NotFound,
+            "scene.missing",
+            format!("cannot read {shown}"),
+            "check the path to the scene file",
+        )
+    })?;
+    let wrong = |error: serde_json::Error| {
+        Error::new(
+            Failure::Refused,
+            "scene.invalid_json",
+            format!("the shots cannot be read: {error}"),
+            format!("rendom render draft --scene {shown} --dry-run names every mistake"),
+        )
+        .at(shown.as_str(), error.line().max(1) as u32)
+    };
+    let mut scene: Value = serde_json::from_str(&text).map_err(wrong)?;
+    if let Some(root) = scene.as_object_mut() {
+        root.retain(|key, _| {
+            ["schema", "name", "frame", "seed", "shots", "tracks"].contains(&key.as_str())
+        });
+        root.insert("objects".into(), json!([]));
+    }
+    let mut wishes: Vec<Value> = Vec::new();
+    let shots = scene.get_mut("shots").and_then(Value::as_array_mut);
+    for shot in shots.into_iter().flatten().filter_map(Value::as_object_mut) {
+        shot.remove("show");
+        let from = shot.get("from").cloned().unwrap_or_default();
+        let Some(camera) = shot.get_mut("camera") else { continue };
+        if let Some(single) = camera.as_object_mut() {
+            single.insert("at".into(), from);
+            *camera = json!([camera.take()]);
+        }
+        let keys = camera.as_array_mut().into_iter().flatten();
+        for key in keys.filter(|key| key.get("want").is_some() || key.get("eye_z").is_some()) {
+            let mut wish = key.clone();
+            let place = wish.as_object_mut().map(|wish| [wish.remove("at"), wish.remove("ease")]);
+            let [at, ease] = place.unwrap_or_default().map(Option::unwrap_or_default);
+            let number = wishes.iter().position(|known| *known == wish).unwrap_or_else(|| {
+                wishes.push(wish);
+                wishes.len() - 1
+            });
+            *key = json!({"at": at, "pos": [number, -1, 0], "target": [number, 0, 0], "vfov": 30});
+            if !ease.is_null() {
+                key["ease"] = ease;
+            }
+        }
+    }
+    serde_json::from_value(scene).map_err(wrong)
+}
+
 enum Form {
     Plain(Box<Scene>),
     Written(Box<Unfolded>),

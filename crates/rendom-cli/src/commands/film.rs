@@ -1,10 +1,15 @@
 //! `rendom film check`: automated integrity, exposure, still-stretch, brightness-jump,
 //! and damaged-region checks over rendered frame sequences (`rendom-check`).
+//!
+//! Cuts, strikes and held steps of all scenes of the film are no jumps. Frames that were drawn at
+//! other times than the scenes have now are named as such before anything is compared.
 
 use crate::commands::{
-    default_out_dir, format_extension, frame_file_path, load_time, log, parse_frame_filename,
-    parse_range, shown, single_job_manifest, total_frames, usage_error,
+    default_job_dir_for_scene, default_out_dir, discover_job_dirs, format_extension,
+    frame_file_path, load_time, log, parse_frame_filename, parse_range, read_job_manifest, shown,
+    single_job_manifest, time_digest, total_frames, usage_error,
 };
+use crate::load;
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use rendom_check::{
     BlockGridFrame, BrightnessJumpConfig, BrightnessSample, CheckFinding, FrameStatsConfig,
@@ -12,11 +17,14 @@ use rendom_check::{
     check_frame_stats, check_region_glitches_from_grids, check_sequence_integrity,
     extract_block_grid,
 };
-use rendom_core::{Envelope, Error, Failure};
+use rendom_core::{Envelope, Error, Failure, FilmTime};
 use rendom_image::Extent2D;
 use rendom_output::{read_exr, read_png};
 use rendom_render::{FileFormat, Quality};
+use rendom_scene::event_ticks;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 const FILM_CHECK_ARGS: &[Arg] = &[
@@ -26,7 +34,7 @@ const FILM_CHECK_ARGS: &[Arg] = &[
         required: false,
         unit: "path",
         default: "none (optional when --time is given)",
-        about: "Scene JSON file (used to locate default time.json when --time is omitted).",
+        about: "Scene JSON file; give it once for each scene of the film. Cuts, strikes and held steps of all of them are no jumps.",
     },
     Arg {
         name: "--dir",
@@ -125,6 +133,21 @@ const FILM_CHECK_ERRORS: &[ErrorDoc] = &[
         when: "Missing --scene, unknown or duplicate flag, or invalid numeric threshold/range.",
     },
     ErrorDoc {
+        code: "film.other_time",
+        failure: Failure::Refused,
+        when: "Frames were drawn with another time file, or when their scene ran at other times; the answer names frames and scene.",
+    },
+    ErrorDoc {
+        code: "film.no_scene",
+        failure: Failure::Refused,
+        when: "Frames belong to no shot of the scenes given with --scene; the answer names frames and, if known, their scene.",
+    },
+    ErrorDoc {
+        code: "clock.unknown_strike",
+        failure: Failure::NotFound,
+        when: "A scene speaks of a strike that the time file does not have: they do not belong together.",
+    },
+    ErrorDoc {
         code: "cli.no_file",
         failure: Failure::NotFound,
         when: "The --dir directory or --time file does not exist.",
@@ -170,7 +193,7 @@ pub const COMMANDS: &[Command] = &[Command {
     path: &["film", "check"],
     topic: "looking",
     summary: "Check rendered frames for missing/broken files, exposure, still stretches, brightness jumps, and damaged regions.",
-    usage: "rendom film check [--scene FILE] [--dir DIR] [--time FILE] [--range A..B] [--quality NAME] [--max-black SHARE] [--max-burnt SHARE] [--min-brightness LUMA] [--max-brightness LUMA] [--max-jump DELTA] [--check-regions] [--json]",
+    usage: "rendom film check [--scene FILE]... [--dir DIR] [--time FILE] [--range A..B] [--quality NAME] [--max-black SHARE] [--max-burnt SHARE] [--min-brightness LUMA] [--max-brightness LUMA] [--max-jump DELTA] [--check-regions] [--json]",
     args: FILM_CHECK_ARGS,
     example: Example {
         command: "rendom film check --scene scene.json --dir out/draft --range 0f..2f",
@@ -192,7 +215,7 @@ fn run_check(rest: &[String]) -> Envelope {
 }
 
 struct Asked {
-    scene: Option<PathBuf>,
+    scenes: Vec<PathBuf>,
     dir: Option<PathBuf>,
     time: Option<PathBuf>,
     range: Option<String>,
@@ -204,7 +227,7 @@ struct Asked {
 
 impl Asked {
     fn read(words: &[String], usage: &str) -> Result<Self, Error> {
-        let mut scene: Option<String> = None;
+        let mut scenes: Vec<PathBuf> = Vec::new();
         let mut dir: Option<String> = None;
         let mut time: Option<String> = None;
         let mut range: Option<String> = None;
@@ -224,10 +247,19 @@ impl Asked {
                     check_regions = true;
                     continue;
                 }
+                "--scene" => {
+                    let file = iter.next().filter(|v| !v.starts_with("--"));
+                    let file =
+                        file.ok_or_else(|| usage_error("--scene requires a value", usage))?;
+                    let file = PathBuf::from(file);
+                    if !scenes.contains(&file) {
+                        scenes.push(file);
+                    }
+                    continue;
+                }
                 _ => {}
             }
             let slot = match word.as_str() {
-                "--scene" => &mut scene,
                 "--dir" => &mut dir,
                 "--time" => &mut time,
                 "--range" => &mut range,
@@ -248,7 +280,7 @@ impl Asked {
             }
         }
 
-        if scene.is_none() && time.is_none() {
+        if scenes.is_empty() && time.is_none() {
             return Err(usage_error(
                 "pass --scene FILE or --time FILE",
                 usage,
@@ -269,7 +301,7 @@ impl Asked {
         };
 
         Ok(Self {
-            scene: scene.map(PathBuf::from),
+            scenes,
             dir: dir.map(PathBuf::from),
             time: time.map(PathBuf::from),
             range,
@@ -292,9 +324,177 @@ struct StillStretch {
     count: u32,
 }
 
+/// One scene of the film: when its shots run, and what may change at once.
+struct FilmScene {
+    path: PathBuf,
+    shots: Vec<Range<u32>>,
+    events: Vec<i64>,
+}
+
+impl FilmScene {
+    fn read(path: &Path, time: &FilmTime) -> Result<Self, Error> {
+        let scene = load::shots(path)?;
+        let in_scene = |mut error: Error| {
+            error.message = format!("{}: {}", shown(path), error.message);
+            error
+        };
+        let frame = |when: &rendom_core::When| {
+            let frame = time.rate.tick_to_frame(when.resolve(&time.strikes)?);
+            Ok(u32::try_from(frame.max(0)).unwrap_or(u32::MAX))
+        };
+        let shots = scene
+            .shots
+            .iter()
+            .map(|shot| Ok(frame(&shot.from)?..frame(&shot.to)?))
+            .collect::<Result<_, Error>>()
+            .map_err(in_scene)?;
+        Ok(Self {
+            path: path.to_owned(),
+            shots,
+            events: event_ticks(&scene, time).map_err(in_scene)?,
+        })
+    }
+
+    fn has(&self, frame: u32) -> bool {
+        self.shots.iter().any(|shot| shot.contains(&frame))
+    }
+}
+
+/// The frames as stretches: `0f..49f, 77f..124f`.
+fn stretches(frames: impl IntoIterator<Item = u32>) -> String {
+    let mut found: Vec<Range<u32>> = Vec::new();
+    for frame in frames {
+        match found.last_mut() {
+            Some(last) if last.end == frame => last.end += 1,
+            _ => found.push(frame..frame + 1),
+        }
+    }
+    let words = found.iter().map(|r| format!("{}f..{}f", r.start, r.end));
+    words.collect::<Vec<_>>().join(", ")
+}
+
+/// Do the frames on disk belong to these scenes at these times? Jumps would say nothing if not.
+fn misfits(
+    scenes: &[FilmScene],
+    time: &FilmTime,
+    time_file: &str,
+    dir: &Path,
+    frames: Range<u32>,
+) -> Vec<Error> {
+    // Who has drawn each frame: the last one who began to.
+    let mut jobs: Vec<_> = discover_job_dirs(dir)
+        .into_iter()
+        .filter_map(|job| {
+            let manifest = read_job_manifest(&job)?;
+            let (start, end) = manifest_range(Some(&manifest))?;
+            let written = std::fs::metadata(job.join("job.json")).ok()?.modified().ok()?;
+            Some((written, job, manifest, start..end))
+        })
+        .collect();
+    jobs.sort_by_key(|job| job.0);
+    let count = frames.len();
+    let mut drawn_by: Vec<Option<usize>> = vec![None; count];
+    for (i, (.., drawn)) in jobs.iter().enumerate() {
+        for frame in drawn.start.max(frames.start)..drawn.end.min(frames.end) {
+            drawn_by[(frame - frames.start) as usize] = Some(i);
+        }
+    }
+
+    let digest = time_digest(time);
+    let mut errors = Vec::new();
+    let mut said: BTreeSet<u32> = BTreeSet::new();
+    for (i, (_, job, manifest, drawn)) in jobs.iter().enumerate() {
+        let own: Vec<u32> = frames
+            .clone()
+            .zip(&drawn_by)
+            .filter_map(|(frame, by)| (*by == Some(i)).then_some(frame))
+            .collect();
+        if own.is_empty() {
+            continue;
+        }
+        let word = |key: &str| manifest.get(key).and_then(Value::as_str);
+        let file = word("scene").unwrap_or("an unknown scene");
+        let base = |path: &str| path.rsplit('/').next().unwrap_or_default().to_owned();
+        let folder = |scene: &FilmScene| default_job_dir_for_scene(dir, &scene.path);
+        let scene = scenes
+            .iter()
+            .find(|scene| folder(scene).file_name() == job.file_name())
+            .or_else(|| scenes.iter().find(|s| base(&shown(&s.path)) == base(file)));
+        let quality = word("quality").unwrap_or(Quality::DEFAULT);
+        let redraw = |scene: &str, range: &str| {
+            format!(
+                "draw them again: rendom render {quality} --scene {scene} --time {time_file} --range {range} --out {}; or give the time file they were drawn with",
+                shown(dir)
+            )
+        };
+        let old = format!("{}f..{}f", drawn.start, drawn.end);
+        let other_file = word("time_digest").is_some_and(|other| other != digest);
+        let other_rate = manifest
+            .get("rate")
+            .is_some_and(|rate| *rate != json!([time.rate.parts().0, time.rate.parts().1]));
+        let error = match scene {
+            None if scenes.is_empty() && !other_file && !other_rate => continue,
+            None if !scenes.is_empty() => Error::new(
+                Failure::Refused,
+                "film.no_scene",
+                format!("frames {} were drawn from {file}, which is not among the scenes", stretches(own.iter().copied())),
+                format!("add --scene {file}, or if the film has it no more, draw these frames from the scene that is there now"),
+            ),
+            Some(scene) if !drawn.clone().all(|frame| scene.has(frame)) => {
+                let now = stretches(scene.shots.iter().cloned().flatten());
+                let path = shown(&scene.path);
+                Error::new(
+                    Failure::Refused,
+                    "film.other_time",
+                    format!("frames {old} were drawn with another time file: {path} runs {now} with {time_file}"),
+                    redraw(&path, now.split(", ").next().unwrap_or(&now)),
+                )
+            }
+            _ if other_file || other_rate => Error::new(
+                Failure::Refused,
+                "film.other_time",
+                format!("frames {old} of {file} were drawn with another time file than {time_file}, or it was changed since"),
+                redraw(&scene.map_or(file.to_owned(), |scene| shown(&scene.path)), &old),
+            ),
+            _ => continue,
+        };
+        said.extend(own);
+        errors.push(error);
+    }
+    if !scenes.is_empty() {
+        let nobody = frames.filter(|f| !said.contains(f) && !scenes.iter().any(|s| s.has(*f)));
+        let nobody = stretches(nobody);
+        if !nobody.is_empty() {
+            errors.push(Error::new(
+                Failure::Refused,
+                "film.no_scene",
+                format!("no shot of the scenes runs at frames {nobody} with {time_file}"),
+                "give every scene of the film with its own --scene, or narrow --range to these scenes",
+            ));
+        }
+    }
+    errors
+}
+
 fn execute(asked: &Asked, usage: &str) -> Result<(Value, Vec<String>), Error> {
-    let loaded_time = load_time(asked.scene.as_deref(), asked.time.as_deref(), usage)?;
+    if asked.time.is_none() {
+        let mut folders = asked.scenes.iter().map(|scene| scene.parent());
+        let first = folders.next();
+        if folders.any(|folder| Some(folder) != first) {
+            return Err(usage_error(
+                "the scenes lie in different folders, so --time must name the one time file",
+                usage,
+            ));
+        }
+    }
+    let first_scene = asked.scenes.first().map(PathBuf::as_path);
+    let loaded_time = load_time(first_scene, asked.time.as_deref(), usage)?;
     let time = &loaded_time.time;
+    let scenes = asked
+        .scenes
+        .iter()
+        .map(|path| FilmScene::read(path, time))
+        .collect::<Result<Vec<_>, _>>()?;
     let film_total = total_frames(time)?;
 
     let out_dir = asked.dir.clone().unwrap_or_else(|| {
@@ -342,6 +542,13 @@ fn execute(asked: &Asked, usage: &str) -> Result<(Value, Vec<String>), Error> {
             ),
         ));
     };
+
+    let time_file = shown(&loaded_time.path);
+    if let Some(error) =
+        Error::all(misfits(&scenes, time, &time_file, &out_dir, start_frame..end_frame))
+    {
+        return Err(error);
+    }
 
     let file_format = if let Some((_, ref q)) = explicit_quality {
         q.file
@@ -453,14 +660,17 @@ fn execute(asked: &Asked, usage: &str) -> Result<(Value, Vec<String>), Error> {
     }
 
     let still_stretches = detect_still_stretches(&block_grids);
-    let strike_ticks: Vec<i64> = time.strikes.0.values().map(|t| t.0).collect();
+    // Every scene knows the strikes; cuts and held steps come from its own shots.
+    let mut events: BTreeSet<i64> = time.strikes.0.values().map(|t| t.0).collect();
+    events.extend(scenes.iter().flat_map(|scene| &scene.events));
+    let event_ticks: Vec<i64> = events.into_iter().collect();
 
     let brightness_res = if brightness_samples.is_empty() {
         None
     } else {
         let res = check_brightness_jumps(
             &brightness_samples,
-            &strike_ticks,
+            &event_ticks,
             BrightnessJumpConfig::fixed(asked.max_jump),
         );
         all_findings.extend(res.findings.clone());
@@ -469,7 +679,7 @@ fn execute(asked: &Asked, usage: &str) -> Result<(Value, Vec<String>), Error> {
 
     let mut warnings: Vec<CheckFinding> = Vec::new();
     let region_res = if block_grids.len() >= 3 {
-        let res = check_region_glitches_from_grids(&block_grids, &strike_ticks, glitch_cfg);
+        let res = check_region_glitches_from_grids(&block_grids, &event_ticks, glitch_cfg);
         if asked.check_regions {
             all_findings.extend(res.findings.clone());
         } else {
@@ -488,11 +698,24 @@ fn execute(asked: &Asked, usage: &str) -> Result<(Value, Vec<String>), Error> {
                     Some(idx) => format!("frame {idx}: "),
                     None => String::new(),
                 };
+                let next = match f.frame_index {
+                    Some(idx) if f.code == "check.brightness_jump" => {
+                        let scene = scenes.iter().find(|scene| scene.has(idx));
+                        match scene.map(|scene| shown(&scene.path)) {
+                            None => "if this is a cut, name its scenes: --scene FILE, once for each".to_owned(),
+                            Some(scene) => format!(
+                                "look: rendom frame --scene {scene} --time {time_file} --at {}f --out out/before.png, and --at {idx}f; if it is wanted, put a strike at frame {idx} into {time_file}",
+                                idx.saturating_sub(1)
+                            ),
+                        }
+                    }
+                    _ => f.next_step,
+                };
                 Error::new(
                     Failure::Refused,
                     &f.code,
                     format!("{prefix}{}", f.message),
-                    &f.next_step,
+                    next,
                 )
             })
             .collect();
@@ -525,14 +748,15 @@ fn execute(asked: &Asked, usage: &str) -> Result<(Value, Vec<String>), Error> {
         .as_ref()
         .map(|(name, _)| format!(" --quality {name}"))
         .unwrap_or_default();
-    let scene_flag = asked
-        .scene
-        .as_ref()
-        .map(|p| format!(" --scene {}", shown(p)))
-        .unwrap_or_default();
+    // A clip has one scene revision; of several scenes the time file alone is common to all.
+    let (scene_flag, own_time) = match &asked.scenes[..] {
+        [scene] => (format!(" --scene {}", shown(scene)), None),
+        _ => (String::new(), Some(loaded_time.path.clone())),
+    };
     let time_flag = asked
         .time
         .as_ref()
+        .or(own_time.as_ref())
         .map(|p| format!(" --time {}", shown(p)))
         .unwrap_or_default();
     let next = vec![format!(
@@ -547,7 +771,8 @@ fn execute(asked: &Asked, usage: &str) -> Result<(Value, Vec<String>), Error> {
 
     let data = json!({
         "verdict": "pass",
-        "scene": asked.scene.as_deref().map(shown),
+        "scenes": asked.scenes.iter().map(|scene| shown(scene)).collect::<Vec<_>>(),
+        "allowed_events": event_ticks.len(),
         "dir": shown(&out_dir),
         "time": shown(&loaded_time.path),
         "time_from_default": loaded_time.defaulted,
