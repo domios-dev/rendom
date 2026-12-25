@@ -304,13 +304,14 @@ mod identity {
 
     const FRAMES: u32 = 18;
 
-    /// Each change goes on from the one before it, so that all kinds of films come up. `CHANGES` asks for more, `SEED`
-    /// for others.
+    /// Each change goes on from the one before it, so that all kinds of films come up. 60 of them see each
+    /// kind once. Whoever changes `uses.rs` asks for `CHANGES=240`, also in parts with another `SEED` each: making the
+    /// pipelines of so many films takes far longer than drawing them.
     #[test]
     fn no_frame_whose_pixels_change_keeps_its_identity() {
         let number =
             |name: &str, or: u32| std::env::var(name).map_or(or, |text| text.parse().unwrap());
-        let (wanted, seed) = (number("CHANGES", 240), number("SEED", 0));
+        let (wanted, seed) = (number("CHANGES", 60), number("SEED", 0));
         let gpu = Device::new(DeviceOptions::default()).unwrap();
         let mut dice = Dice(seed.wrapping_mul(1_000_003));
         let (mut wrong, mut kinds) = (Vec::new(), BTreeMap::<&str, [usize; 3]>::new());
@@ -474,7 +475,10 @@ mod identity {
         keys.push(key);
         let mut goes = film.clone();
         goes.scene["shots"][1]["camera"][1]["pos"][0] = json!(2.5);
-        let found = outdated(&plain(&film.scene, &film.time), &plain(&goes.scene, &goes.time));
+        let found = outdated(
+            &plain(&film.scene, &film.time),
+            &plain(&goes.scene, &goes.time),
+        );
         assert_eq!(found, [6, 7, 8, 9, 10, 11]);
         let gpu = Device::new(DeviceOptions::default()).unwrap();
         let [rests, goes] = [film, goes].map(|film| draw(&gpu, &film, &quality(3)).unwrap());
