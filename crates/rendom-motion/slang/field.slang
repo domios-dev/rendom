@@ -62,6 +62,16 @@ float4 fieldOut(Shape shape, float3 place, int tick)
 #endif
 }
 
+// Metres to the surface alone, below 0 inside.
+float fieldFar(Shape shape, float3 place, int tick)
+{
+#if FIELD
+    FilmMoment now = { tick, moment.frame };
+    if (shape.kind == SHAPE_FILM) return fieldAt(place, now).distance;
+#endif
+    return fieldOut(shape, place, tick).w;
+}
+
 // The nearest place that is `room` away from the surface.
 float3 fieldOnto(Shape shape, float3 place, float room, int tick)
 {
@@ -79,8 +89,7 @@ float3 fieldClear(Shape shape, float3 place, float room, int tick)
 {
 #if FIELD
     // most places are far away, and then the way out, four times as dear, is not needed
-    FilmMoment now = { tick, moment.frame };
-    if (shape.kind == SHAPE_FILM && fieldAt(place, now).distance - room >= -CLOSE) return place;
+    if (shape.kind == SHAPE_FILM && fieldFar(shape, place, tick) - room >= -CLOSE) return place;
 #endif
     for (uint i = 0; i < NEARER; i++)
     {

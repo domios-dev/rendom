@@ -7,19 +7,26 @@
 //! No other frame is asked, and a moment asked alone gives the same place.
 //!
 //! The price: the nodes before it are calculated up to [`STEPS`] times for each piece. So a graph may hold only one such
-//! node, and `lasts` should be no longer than needed: a step is `lasts` / [`STEPS`], and a piece that goes farther in it
-//! than a thing is thick can miss that thing. After `lasts` the piece goes on beside its old way in one step.
+//! node. Near the surface a step is cut into up to [`PIECES`] pieces of a 480th of a second, straight on between the two
+//! places known; that asks the surface more often, but not the nodes before. So up to a `lasts` of 8 s a longer one is no
+//! coarser; beyond that a piece of a step is `lasts` / 3840, at 20 s 5 ms. **What goes through:** who flies farther in one
+//! piece of a step than half the thickness of a thing, its own `reach` and `gap` together. After `lasts` the piece goes on
+//! beside its old way in one step.
 
 use crate::evaluate::{Needs, Step, Ticks, Window};
 use crate::field::{self, Field};
 use crate::operator::{Node, Operator, ParameterKind as P, Value};
 use rendom_core::attribute::Kind;
-use rendom_core::math::{add, sub};
+use rendom_core::math::{add, scale, sub};
 use rendom_core::{Error, Failure, Knob, Name};
 use std::borrow::Cow;
 
 /// The most steps of a story.
 pub const STEPS: i32 = 240;
+/// The most pieces of a step near the surface.
+pub const PIECES: i32 = 16;
+/// How long such a piece lasts if there are enough of them, in ticks.
+const PIECE: i32 = 100;
 
 const WAYS: &[Cow<str>] = &[
     Cow::Borrowed("slide"),
@@ -100,6 +107,8 @@ pub(crate) fn step<'a>(needs: &Needs<'a>) -> Option<Step<'a>> {
     let field = Field::of(needs, needs.number("shape") as u32)?;
     let (gap, at) = (needs.number("gap"), needs.tick("at"));
     let length = (needs.tick("lasts") / STEPS).max(1);
+    // it hangs on the knob alone: a number that changed on the way would make the piece jump
+    let pieces = ((length + PIECE - 1) / PIECE).min(PIECES);
     let reach = needs.reach();
     let window = Window {
         from: Ticks::at(i64::from(at) + 1),
@@ -123,7 +132,7 @@ pub(crate) fn step<'a>(needs: &Needs<'a>) -> Option<Step<'a>> {
         let whole = (since - 1).min(i64::from(STEPS) * i64::from(length)) as i32 / length;
         let mut last = before(at).place;
         let mut place = last;
-        for i in 1..=whole + 1 {
+        'story: for i in 1..=whole + 1 {
             let next = match i <= whole {
                 true => before(at + i * length).place,
                 false => now.place,
@@ -133,10 +142,24 @@ pub(crate) fn step<'a>(needs: &Needs<'a>) -> Option<Step<'a>> {
                 true => next,
                 false => add(place, sub(next, last)),
             };
-            place = field.clear(there, room);
             last = next;
-            if way == 1 && place != there {
-                break;
+            let way_on = sub(there, place);
+            // farther away than it goes: it can meet nothing
+            if field.at(there).1 - room >= field::length(way_on) {
+                place = there;
+                continue;
+            }
+            let mut met = false;
+            for piece in 1..=pieces {
+                let goal = match piece == pieces && !met {
+                    true => there,
+                    false => add(place, scale(way_on, 1.0 / pieces as f32)),
+                };
+                place = field.clear(goal, room);
+                met |= place != goal;
+                if way == 1 && met {
+                    break 'story;
+                }
             }
         }
         now.place = place;

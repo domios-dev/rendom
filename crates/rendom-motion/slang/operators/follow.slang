@@ -1,7 +1,7 @@
 // src/follow.rs
 #include "../field.slang"
 
-static const int STEPS = 240;
+static const int STEPS = 240, PIECES = 16, PIECE = 100;
 
 FollowOut follow<Before : IBefore>(FollowIn my, Before before)
 {
@@ -13,6 +13,7 @@ FollowOut follow<Before : IBefore>(FollowIn my, Before before)
     if (way == 2) return { fieldOnto(shape, my.place, room, my.tick) };
     if (way == 3) return { fieldClear(shape, my.place, room, my.tick) };
     int length = max(my.lasts / STEPS, 1);
+    int pieces = min((length + PIECE - 1) / PIECE, PIECES);
     int whole = int(min(since - 1, int64_t(STEPS) * length)) / length;
     float3 last = before.place(my.at), place = last;
     for (int i = 1; i <= whole + 1; i++)
@@ -21,9 +22,18 @@ FollowOut follow<Before : IBefore>(FollowIn my, Before before)
         float3 next = i <= whole ? before.place(tick) : my.place;
         // as long as nothing was met the piece is where the nodes before say, to the bit
         float3 there = all(place == last) ? next : place + (next - last);
-        place = fieldClear(shape, there, room, tick);
         last = next;
-        if (way == 1 && any(place != there)) break;
+        float3 way_on = there - place;
+        // farther away than it goes: it can meet nothing
+        if (fieldFar(shape, there, tick) - room >= length3(way_on)) { place = there; continue; }
+        bool met = false;
+        for (int piece = 1; piece <= pieces; piece++)
+        {
+            float3 goal = piece == pieces && !met ? there : place + way_on * (1.0 / pieces);
+            place = fieldClear(shape, goal, room, tick);
+            met = met || any(place != goal);
+            if (way == 1 && met) return { place };
+        }
     }
     return { place };
 }

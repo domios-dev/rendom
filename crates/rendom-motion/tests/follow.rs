@@ -131,6 +131,74 @@ fn who_slides_never_jumps() {
     }
 }
 
+/// The time samples of one frame lie much closer than the steps of the story. Whoever is led all through a shutter moves
+/// from sample to sample by almost the same way, also over the border between two steps, slow or fast, with short and with
+/// long steps. Otherwise the blur would be uneven.
+#[test]
+fn a_blurred_stone_is_smeared_evenly() {
+    // 62 ticks: a sixteenth of half a frame
+    const SAMPLE: i64 = 62;
+    for (lasts, slow) in [(2.0, 1.0), (20.0, 1.0), (2.0, 0.05), (20.0, 0.05)] {
+        let table = thrown(3_000);
+        let speeds = table.vec3s("fall_speed").unwrap().iter().map(|v| v.map(|x| x * slow)).collect();
+        // the slow ones begin near the ball
+        let near = |p: &Vec3| [p[0] * 0.05 - 0.85, p[1] * 0.3, (p[2] - 3.0) * 0.3];
+        let places: Vec<Vec3> = table.vec3s("rest_place").unwrap().iter().map(near).collect();
+        let table = if slow < 1.0 { table.with("rest_place", Column::Vec3(places)) } else { table };
+        let table = table.with("fall_speed", Column::Vec3(speeds));
+        let mut graph = follow("slide", &format!(r#""lasts": {lasts}, {}"#, SHAPES[0].0));
+        let gravity = if slow < 1.0 { 0.1 } else { 1.5 };
+        graph.nodes[0].set.insert(Name::new("gravity").unwrap(), rendom_motion::operator::Value::Number(gravity));
+        let border = (lasts * 200.0) as i64;
+        let (mut worst, mut uneven, mut seen) = (0.0_f32, 0.0_f32, 0);
+        for n in [1, 2, 5, 9, 14, 20, 33, 47, 70, 100] {
+            // the border lies in the middle of these nine samples
+            let ticks = (0..9).map(|i| n * border + (i - 4) * SAMPLE).filter(|tick| *tick > 0);
+            let all: Vec<_> = ticks.map(|tick| at(&table, &graph, tick)).collect();
+            for row in (0..table.rows()).filter(|_| all.len() == 9) {
+                let touches = |now: &PieceNow| (BALL.at(now.place).1 - 0.5 * far(now.size)).abs() < 1e-4;
+                if !all.iter().all(|now| touches(&now[row])) {
+                    continue;
+                }
+                seen += 1;
+                let steps: Vec<Vec3> = all.windows(2).map(|two| sub(two[1][row].place, two[0][row].place)).collect();
+                let mean = far(sub(all[8][row].place, all[0][row].place)) / 8.0;
+                for two in steps.windows(2) {
+                    let off = far(sub(two[1], two[0]));
+                    worst = worst.max(off);
+                    // each place is good to 0.02 mm, so three of them may differ by some of it: a fiftieth of a pixel
+                    uneven = uneven.max((off - 1e-4).max(0.0) / mean);
+                }
+            }
+        }
+        println!("lasts {lasts}, speed x{slow}: {seen} times seen, steps differ by at most {:.3} mm, {:.1} % of a step", worst * 1e3, uneven * 100.0);
+        assert!(seen > 100 && uneven < 0.05, "{lasts} {slow}: {seen} {uneven}");
+    }
+}
+
+/// Twenty seconds are the coarsest that somebody would ask. A plate thinner than the stones, met at up to 25 m/s.
+#[test]
+fn long_stories_do_not_let_fast_stones_through_a_thin_plate() {
+    let table = thrown(4_000);
+    let speeds = table.vec3s("fall_speed").unwrap().iter().map(|v| v.map(|x| x * 3.0)).collect();
+    let sizes = vec![[0.1, 0.1, 0.1]; 4_000];
+    let table = table.with("fall_speed", Column::Vec3(speeds)).with("full_size", Column::Vec3(sizes));
+    let plate = r#""shape": "box", "middle": [1, 0, 0], "size": [0.1, 200, 200]"#;
+    for lasts in [2, 8, 20] {
+        for way in ["slide", "stop"] {
+            let graph = follow(way, &format!(r#""lasts": {lasts}, {plate}"#));
+            let through: usize = [20_000, 48_000, 96_000]
+                .map(|tick| at(&table, &graph, tick).iter().filter(|now| now.place[0] > 1.0).count())
+                .iter()
+                .sum();
+            assert_eq!(through, 0, "{way}, lasts {lasts}");
+        }
+    }
+    // and all of them would be there without it
+    let free = at(&table, &then("").without_last(), 96_000);
+    assert!(free.iter().filter(|now| now.place[0] > 1.0).count() > 3_900);
+}
+
 #[test]
 fn two_stories_in_each_other_are_refused() {
     let mut graph = follow("slide", SHAPES[0].0);
