@@ -6,7 +6,7 @@ use crate::names::names;
 use crate::shaders::Shaders;
 use rendom_core::math::Vec3;
 use rendom_core::attribute::Kind;
-use rendom_core::{Digest, Error, Failure, Knob, Name, Tick};
+use rendom_core::{Digest, Error, Failure, Knob, Name, PieceRest, Tick};
 use rendom_geometry::{
     Compile, Copies, Counts, Field, Form, FormKind, HIT_BYTES, Layer, Letters, Model, Now, Numbers, Pieces as Stones, Plane,
     Seen, Shapes, World as There, stone_of,
@@ -261,9 +261,11 @@ impl Geometry {
     fn make(shaders: &mut Shaders, world: &World, film: Film, whole: bool) -> Result<Self, Error> {
         let stone_of = |kind: &str, values: &_| if whole { stone_of(kind, values) } else { Ok(None) };
         let scene = film.scene;
-        let rest = world.groups.iter();
-        let rest = rest.map(|group| group.table.pieces(group.object));
-        let rest = rest.collect::<Result<Vec<_>, _>>()?;
+        let rows = |group: &parts::Group| {
+            let first = group.first as usize;
+            &world.at_hand[first..first + group.table.rows()]
+        };
+        let rest: Vec<&[PieceRest]> = world.groups.iter().map(rows).collect();
         let layers = scene.objects.iter().filter_map(|object| {
             let Build::Letters { layer, .. } = &object.build else {
                 return None;
@@ -382,7 +384,7 @@ impl Geometry {
                 })
             })
             .collect();
-        for (((rest, group), of), form) in rest.iter().zip(&world.groups).zip(&of).zip(forms) {
+        for (((rest, group), of), form) in rest.iter().copied().zip(&world.groups).zip(&of).zip(forms) {
             let object = scene.objects.iter().find(|o| o.id() == group.object);
             let look = object.and_then(|object| scene.looks.get(&object.look));
             let copies = group.copies.then(|| Copies {

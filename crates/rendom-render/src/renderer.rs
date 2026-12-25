@@ -7,7 +7,8 @@ use crate::pictures::Pictures;
 use crate::quality::{Quality, Way};
 use crate::shaders::{Cost, Shaders};
 use rendom_core::{Digest, Error};
-use rendom_gpu::Device;
+use rendom_gpu::{Device, Kernel};
+use rendom_graph::Runner;
 use rendom_sim::Bake;
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,6 +19,12 @@ pub struct Renderer<'a>(Own<'a>);
 enum Own<'a> {
     Full(Box<Full<'a>>),
     Clay(Box<Clay<'a>>),
+}
+
+/// What stays of a renderer: the kernels of its film, and what its passes have cost.
+pub struct Experience {
+    costs: rendom_graph::Experience,
+    _kernels: Vec<Kernel>,
 }
 
 /// A frame the card is working on.
@@ -33,7 +40,7 @@ impl<'a> Renderer<'a> {
     pub fn new(gpu: &Device, film: Film<'a>, quality: &'a Quality) -> Result<Self, Error> {
         match quality.way {
             Way::Full => Self::with(gpu, film, quality, Parts::simple),
-            Way::Clay => Ok(Self(Own::Clay(Box::new(Clay::new(gpu, film, quality)?)))),
+            Way::Clay | Way::Raw => Ok(Self(Own::Clay(Box::new(Clay::new(gpu, film, quality)?)))),
         }
     }
 
@@ -45,6 +52,25 @@ impl<'a> Renderer<'a> {
         parts: impl FnOnce(&mut Shaders, &World, Film<'a>) -> Result<Parts<'a>, Error>,
     ) -> Result<Self, Error> {
         Ok(Self(Own::Full(Box::new(Full::with(gpu, film, quality, parts)?))))
+    }
+
+    fn learned(&mut self) -> (&mut Runner, &[Kernel]) {
+        match &mut self.0 {
+            Own::Full(own) => own.learned(),
+            Own::Clay(own) => own.learned(),
+        }
+    }
+
+    /// For the renderer that comes after this one.
+    pub fn experience(&mut self) -> Experience {
+        let (runner, kernels) = self.learned();
+        Experience { costs: runner.experience(), _kernels: kernels.to_vec() }
+    }
+
+    /// Takes over what the renderer before this one has learned. No picture changes by it, only the time. Whoever holds the
+    /// experience until then spares the new renderer the making of all shaders that have stayed the same.
+    pub fn know(&mut self, experience: Experience) {
+        self.learned().0.know(experience.costs);
     }
 
     /// Path and content of every shader file in use, for [`crate::FrameInputs::shaders`].

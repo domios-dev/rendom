@@ -1799,6 +1799,9 @@ fn detail_quality(name: &str) -> Result<(String, Value, Vec<String>), Error> {
     Ok((text, item, vec!["rendom guide rendering".into()]))
 }
 
+/// How every command ends that writes a revision of a scene: said once in the list, for it stands in twenty lines.
+const WRITERS: [&str; 4] = ["conflict", "held", "locked", "rev_conflict"];
+
 fn list_errors() -> (String, Value, Vec<String>) {
     let mut by_code: BTreeMap<&'static str, (BTreeSet<i32>, BTreeSet<String>, &'static str)> =
         BTreeMap::new();
@@ -1821,8 +1824,9 @@ fn list_errors() -> (String, Value, Vec<String>) {
     }
 
     let mut text = format!(
-        "ERROR CODES ({}) BY COMMAND; more: `rendom guide list errors CODE`\n\n",
-        by_code.len()
+        "ERROR CODES ({}) BY COMMAND; more: `rendom guide list errors CODE`\n\n* = whoever writes a scene: scene.{}\n",
+        by_code.len(),
+        WRITERS.join("|"),
     );
     // Commands that end in the same ways share a line, and codes of one family their first word.
     let mut lines: Vec<(Vec<String>, BTreeSet<&str>)> = Vec::new();
@@ -1845,6 +1849,12 @@ fn list_errors() -> (String, Value, Vec<String>) {
         let mut families: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for (family, rest) in codes.iter().filter_map(|code| code.split_once('.')) {
             families.entry(family).or_default().push(rest);
+        }
+        if let Some(scene) = families.get_mut("scene")
+            && WRITERS.iter().all(|one| scene.contains(one))
+        {
+            scene.retain(|one| !WRITERS.contains(one));
+            scene.insert(0, "*");
         }
         let families: Vec<String> = families
             .iter()

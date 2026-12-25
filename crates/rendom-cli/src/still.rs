@@ -15,7 +15,7 @@ use rendom_output::{
     ExrWriteOptions, FrameWriteJob, FrameWriter, FrameWriterConfig, OutputError, OutputTarget,
     PngCompression, PngWriteOptions,
 };
-use rendom_render::{FileFormat, Film, Quality, Renderer, for_file};
+use rendom_render::{FileFormat, Film, Experience, Quality, Renderer, for_file};
 use rendom_render::shaders::Cost;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "rendom frame [--scene FILE]... --at 20f|1.5|box.hit+0.2[,...] [--time FILE] \
-                     [--quality clay|draft|look|final] [--samples N] [--out FILE] [--linear FILE]";
+                     [--quality clay|raw|draft|look|final] [--samples N] [--out FILE] [--linear FILE]";
 
 /// Stands in `--out` and `--linear` for the number of the frame, with five digits.
 const FRAME: &str = "{frame}";
@@ -62,8 +62,29 @@ pub(crate) struct Asked {
     linear: Option<PathBuf>,
 }
 
-/// The card is opened on the first call, when nothing else can be wrong with the words any more.
-pub(crate) type Open<'g> = &'g mut dyn FnMut() -> Result<Device, Error>;
+/// What stays between the pictures of one program.
+#[derive(Default)]
+pub(crate) struct Kept {
+    /// Opened for the first picture, when nothing can be wrong with the words any more.
+    gpu: Option<Device>,
+    experience: Option<Experience>,
+    /// The files of the film's own shaders in the last picture.
+    pub shaders: Vec<PathBuf>,
+}
+
+impl Kept {
+    /// The card; the first time it is opened and tells its name.
+    fn gpu(&mut self) -> Result<Device, Error> {
+        if let Some(gpu) = &self.gpu {
+            return Ok(gpu.clone());
+        }
+        let gpu = Device::new(DeviceOptions::default()).map_err(rendom_render::error::of_card)?;
+        let info = gpu.info();
+        log("gpu", format!("{}, driver {}", info.name, info.driver));
+        self.gpu = Some(gpu.clone());
+        Ok(gpu)
+    }
+}
 
 fn usage(message: String) -> Error {
     Error::new(Failure::Usage, "cli.usage", message, USAGE)
@@ -168,20 +189,12 @@ struct Shot {
 }
 
 fn draw(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
-    let data = draw_on(asked, &mut open_card, &mut Vec::new())?;
+    let data = draw_on(asked, &mut Kept::default())?;
     Ok((data, Vec::new()))
 }
 
-/// Opens the card and tells its name.
-pub(crate) fn open_card() -> Result<Device, Error> {
-    let gpu = Device::new(DeviceOptions::default()).map_err(rendom_render::error::of_card)?;
-    let info = gpu.info();
-    log("gpu", format!("{}, driver {}", info.name, info.driver));
-    Ok(gpu)
-}
-
-/// Draws all that is asked and gives the answer. `shaders` gets the files of the film's own shaders.
-pub(crate) fn draw_on(asked: &Asked, open: Open, shaders: &mut Vec<PathBuf>) -> Result<Value, Error> {
+/// Draws all that is asked and gives the answer.
+pub(crate) fn draw_on(asked: &Asked, kept: &mut Kept) -> Result<Value, Error> {
     let start = Instant::now();
     let scenes = asked.scenes.iter();
     let mut reads = scenes
@@ -197,12 +210,12 @@ pub(crate) fn draw_on(asked: &Asked, open: Open, shaders: &mut Vec<PathBuf>) -> 
     each_has_its_own_file(&reads)?;
     let many = reads.len() > 1 || reads[0].shots.len() > 1;
 
-    let gpu = open()?;
+    let mut shaders = Vec::new();
     let mut frames = Vec::new();
     for read in &reads {
-        let own = draw_scene(&gpu, read, asked, &quality, start, many, &mut frames)?;
-        shaders.extend(own);
+        shaders.extend(draw_scene(kept, read, asked, &quality, start, many, &mut frames)?);
     }
+    kept.shaders = shaders;
     let wall_ms = start.elapsed().as_secs_f64() * 1e3;
     log("cli", format!("{wall_ms:.0} ms in all"));
     let data = match many {
@@ -312,7 +325,7 @@ fn each_has_its_own_file(reads: &[Read]) -> Result<(), Error> {
 /// Draws what is asked of one scene. `start` is the start of the program, `many` says that this picture is not
 /// the only one. Gives the files of the film's own shaders.
 fn draw_scene(
-    gpu: &Device,
+    kept: &mut Kept,
     read: &Read,
     asked: &Asked,
     quality: &Quality,
@@ -325,7 +338,11 @@ fn draw_scene(
         time: &read.time.time,
         folder: read.path.parent().unwrap_or(Path::new(".")),
     };
+    let gpu = &kept.gpu()?;
     let mut renderer = Renderer::new(gpu, film, quality)?;
+    if let Some(experience) = kept.experience.take() {
+        renderer.know(experience);
+    }
     for note in renderer.notes() {
         log("bake", note.clone());
     }
@@ -361,6 +378,7 @@ fn draw_scene(
         })?;
         done.push(data);
     }
+    kept.experience = Some(renderer.experience());
     Ok(own)
 }
 

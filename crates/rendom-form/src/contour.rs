@@ -53,6 +53,32 @@ pub(crate) fn slopes(form: &mut dyn Form, places: &[Vec3], step: f32) -> Result<
     Ok(said.chunks(4).zip(places).map(one).collect())
 }
 
+/// The normals at places on the surface, as they are seen. `flat`: which way the triangle there looks.
+///
+/// - Outside an edge the function is round, and inside a groove: there it knows no side. So it is asked a little within and
+///   a little without, and the answer nearer to the triangle counts.
+/// - Far from the middle of the world the numbers of the function are rough, and a narrow step takes the roughness for form.
+///   A wide one does not, but sees around an edge; so it counts where both agree.
+pub(crate) fn normals(form: &mut dyn Form, places: &[Vec3], flat: &[Vec3], cell: f32) -> Result<Vec<Vec3>, Error> {
+    let far = places.iter().flatten().fold(0.0f32, |most, x| most.max(x.abs()));
+    let wide = (0.05 * cell).max(1.2e-4 * far).min(0.4 * cell);
+    let mut best: Vec<Vec3> = vec![[0.0; 3]; places.len()];
+    for side in [-0.06, 0.06] {
+        let beside: Vec<Vec3> = places.iter().zip(flat).map(|(place, flat)| add(*place, scale(*flat, side * cell))).collect();
+        let narrow = slopes(form, &beside, 0.02 * cell)?;
+        let wide = slopes(form, &beside, wide)?;
+        for (((best, narrow), wide), flat) in best.iter_mut().zip(narrow).zip(wide).zip(flat) {
+            let (narrow, wide) = (unit(narrow), unit(wide));
+            // 6 degrees
+            let one = if dot(narrow, wide) > 0.9945 { wide } else { narrow };
+            if *best == [0.0; 3] || dot(one, *flat) > dot(*best, *flat) {
+                *best = one;
+            }
+        }
+    }
+    Ok(best)
+}
+
 fn unit(v: Vec3) -> Vec3 {
     let long = dot(v, v).sqrt();
     if long > 1e-12 { scale(v, 1.0 / long) } else { [0.0; 3] }

@@ -1,13 +1,15 @@
 use crate::commands::{Commands, Submission};
+use crate::kernel::KernelInner;
 use crate::memory::{Buffer, Memory};
 use crate::{Error, Result};
 use ash::{ext, khr, vk};
 use rendom_shader::{default_cache_dir, tools_dir};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::ffi::{CStr, c_void};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 /// How the card is shared with everybody else.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -71,6 +73,8 @@ pub(crate) struct Shared {
     pub core: Arc<Core>,
     pub flying: Mutex<Vec<Arc<Submission>>>,
     pub free: Mutex<Vec<Commands>>,
+    /// Those somebody holds, by the hash of their SPIR-V.
+    pub kernels: Mutex<HashMap<String, Weak<KernelInner>>>,
 }
 
 pub(crate) struct Core {
@@ -167,6 +171,7 @@ impl Device {
             core: Arc::new(Core::open(options)?),
             flying: Mutex::default(),
             free: Mutex::default(),
+            kernels: Mutex::default(),
         })))
     }
 

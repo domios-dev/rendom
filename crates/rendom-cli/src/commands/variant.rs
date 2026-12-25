@@ -89,7 +89,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["variant", "sheet"],
         topic: "sheets",
-        summary: "Draw the scene and one or more variants side by side with their differences listed.",
+        summary: "Draw the scene and variants side by side with their differences listed.",
         usage: "rendom variant sheet [NAME...] --at T [--quality NAME] [--samples N] [--out FILE] [--scene FILE] [--time FILE]",
         args: &[
             Arg {

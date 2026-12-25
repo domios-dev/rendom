@@ -21,7 +21,7 @@ rendom frame --at 0f
 
 ## Five values
 
-- File: `.glb`, or `.gltf` with what lies beside it, in the film folder. `rendom scene mesh show FILE` names parts, colours, size and what is not drawn.
+- File: `.glb`, or `.gltf` with what lies beside it. `rendom scene mesh show FILE` names parts, colours, size and what is not drawn.
 - `height`, `width` or `depth`: metres of one side; the other two follow. Without it the size of the file counts.
 - `look`: without it the thing has the colours and pictures of its file; with it that look replaces all of them.
 - `build.parts`: `{"leaves": "leaf"}` gives one part its own look, by the name of a node or a material.

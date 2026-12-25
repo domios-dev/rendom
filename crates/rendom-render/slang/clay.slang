@@ -1,5 +1,6 @@
 // Clay: one flat colour for each object, one light over the left shoulder of the camera, the open sky, and lines where one
-// thing ends and another begins. Nothing here asks a second ray, and nothing depends on the film.
+// thing ends and another begins. Nothing depends on the film but what stands in the buffers.
+// With RAW the colours are those of the film: its bands by the light of the key, whose shadow is asked before this pass.
 import hit;
 
 struct Colour
@@ -7,6 +8,7 @@ struct Colour
     uint object;
     float3 colour;
     float shines;        // 1: light of its own, no shade on it
+    uint bands;          // its place among the bands, eight each
 };
 
 struct Params
@@ -26,6 +28,22 @@ StructuredBuffer<Colour> colours; // by number of the object
 StructuredBuffer<uint> dots;      // the light of the points, see clay_points.slang
 RWStructuredBuffer<float3> sum;
 RWStructuredBuffer<float3> picture;
+#if RAW
+StructuredBuffer<float4> bands;   // colour, and the light at which it begins
+StructuredBuffer<Hit> before_light;
+
+// `light` is what a face gets, 0 in shadow and 1 when it is turned to the key.
+float3 banded(Colour own, float3 tint, float light)
+{
+    if (own.shines > 0.0) return own.colour * tint;
+    // three steps of its own colour for a look that names none
+    if (own.bands == NO_PIECE) return own.colour * tint * (light >= 0.6 ? 1.0 : light >= 0.15 ? 0.6 : 0.3);
+    uint at = 8 * own.bands;
+    float3 colour = bands[at].rgb;
+    for (uint i = 1; i < 8; i++) if (light >= bands[at + i].a) colour = bands[at + i].rgb;
+    return colour * tint;
+}
+#endif
 
 Colour colour_of(uint object)
 {
@@ -39,7 +57,7 @@ Colour colour_of(uint object)
     // an object that only the film's distance function knows
     uint mix = object * 2654435769u;
     float tone = 0.42 + 0.22 * float(mix >> 24) / 255.0;
-    return { object, float3(tone, tone, tone), 0.0 };
+    return { object, float3(tone, tone, tone), 0.0, NO_PIECE };
 }
 
 // How much of a line lies between this hit and the one beside it: 1 another object, less for a corner or a joint.
@@ -72,20 +90,28 @@ void main(uint3 id : SV_DispatchThreadID)
     else
     {
         Colour own = colour_of(hit.object);
+        float3 normal = dot(hit.normal, ray.way) > 0.0 ? -hit.normal : hit.normal;
+#if RAW
+        float light = before_light[at].distance < 0.0 ? saturate(dot(normal, params.light)) : 0.0;
+        float3 lit = banded(own, hit.colour, light);
+        float line_dark = 0.35;
+#else
         // a dark thing would hide its form, so clay is never darker than this, and its hue stays
         float3 colour = own.colour * hit.colour;
         float bright = dot(colour, float3(0.2126, 0.7152, 0.0722));
         colour = bright > 1e-5 ? colour * (0.16 + 0.55 * sqrt(saturate(bright))) / bright : float3(0.16);
-        float3 normal = dot(hit.normal, ray.way) > 0.0 ? -hit.normal : hit.normal;
         float key = saturate(0.6 * dot(normal, params.light) + 0.4);
         float shade = own.shines > 0.0 ? 1.2 : 0.95 * key * key + 0.22 + 0.16 * normal.z;
+        float3 lit = min(colour, 1.0) * shade;
+        float line_dark = 0.7;
+#endif
         float edge = 0.0;
         int2 here = int2(id.xy);
         edge = max(edge, line_to(hit, ray, here + int2(1, 0)));
         edge = max(edge, line_to(hit, ray, here - int2(1, 0)));
         edge = max(edge, line_to(hit, ray, here + int2(0, 1)));
         edge = max(edge, line_to(hit, ray, here - int2(0, 1)));
-        seen = min(colour, 1.0) * shade * (1.0 - 0.7 * edge);
+        seen = lit * (1.0 - line_dark * edge);
     }
     float3 all = sum[at] + seen / float(params.samples);
     if (params.sample + 1 == params.samples)

@@ -3,7 +3,7 @@ use crate::{Device, Error, Result};
 use ash::vk;
 use rendom_shader::{Layout, ParamKind, Shader, hash, write_atomic};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Weak, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -142,7 +142,8 @@ const DIGEST: usize = 64;
 
 impl Device {
     /// Hands the shader to the driver. The result is kept on disk under the hash of the SPIR-V and the version of the
-    /// driver: a new process has it in about a millisecond.
+    /// driver: a new process has it in about a millisecond. While somebody holds the kernel of the same shader, that one
+    /// is given again.
     pub fn kernel(&self, s: &Shader) -> Result<Kernel> {
         self.make(s, false)
     }
@@ -156,6 +157,14 @@ impl Device {
     fn make(&self, s: &Shader, later: bool) -> Result<Kernel> {
         let core = &self.0.core;
         core.alive()?;
+        let same = |k: &Kernel| k.0.name == s.name && k.0.layout == s.layout && k.0.made.get().is_none_or(|made| made.pipe.is_ok());
+        let held = lock(&self.0.kernels).get(&s.hash).and_then(Weak::upgrade).map(Kernel);
+        if let Some(kernel) = held.filter(same) {
+            if !later {
+                kernel.wait()?;
+            }
+            return Ok(kernel);
+        }
         let start = Instant::now();
         let most = core.limits.max_push_constants_size;
         for p in &s.layout.params {
@@ -271,6 +280,10 @@ impl Device {
                 k.made.set(work.pipeline()).ok();
             }
             let k = Kernel(Arc::new(k));
+            let mut held = lock(&self.0.kernels);
+            held.retain(|_, kernel| kernel.strong_count() > 0);
+            held.insert(s.hash.clone(), Arc::downgrade(&k.0));
+            drop(held);
             if !later {
                 k.wait()?;
             }

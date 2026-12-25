@@ -41,25 +41,41 @@ impl Size {
     }
 }
 
+#[derive(Clone)]
 struct Seen {
     size: Size,
     slices: Vec<Option<f64>>,
+    /// From another film: only a guess, which the first measurement replaces.
+    guess: bool,
 }
 
 /// Experience with one pass, the newest size last.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Pass {
     sizes: Vec<Seen>,
     used: u64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Costs {
     passes: HashMap<String, Pass>,
     clock: u64,
 }
 
+/// The same shader may have more to do in another film. It is planned as if it took so many times as long: then even
+/// with forty times the work no submission comes near the 2 s after which Windows takes the card away.
+const DOUBT: f64 = 4.0;
+
 impl Costs {
+    /// What is worth knowing in another film. Costs that were a guess already do not grow by it.
+    pub fn for_another(mut self) -> Self {
+        for seen in self.passes.values_mut().flat_map(|pass| &mut pass.sizes).filter(|seen| !seen.guess) {
+            seen.slices.iter_mut().flatten().for_each(|ms| *ms *= DOUBT);
+            seen.guess = true;
+        }
+        self
+    }
+
     /// How many sizes of passes are remembered.
     pub fn len(&self) -> usize {
         self.passes.values().map(|p| p.sizes.len()).sum()
@@ -101,7 +117,7 @@ impl Costs {
     pub fn learn(&mut self, pass: &str, size: Size, slices: Range<usize>, ms: f64) {
         let mut known = self.of(pass, size);
         let own = self.passes.get(pass).and_then(|p| {
-            let s = p.sizes.iter().find(|s| s.size == size)?;
+            let s = p.sizes.iter().find(|s| s.size == size && !s.guess)?;
             s.slices[slices.clone()]
                 .iter()
                 .any(Option::is_some)
@@ -125,8 +141,10 @@ impl Costs {
             None => Seen {
                 size,
                 slices: vec![None; size.slices()],
+                guess: false,
             },
         };
+        seen.guess = false;
         seen.slices[slices.clone()].copy_from_slice(&known[slices]);
         p.sizes.push(seen);
         if p.sizes.len() > SIZES {
@@ -183,4 +201,27 @@ pub(crate) fn plan(costs: &[Option<f64>], at: usize, room: f64, empty: bool) -> 
         n += 1;
     }
     (n, ms, blind == 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SIZE: Size = Size { groups: [64, 1, 1], whole: false };
+
+    #[test]
+    fn another_film_is_planned_with_doubt_and_measured_once() {
+        let mut first = Costs::default();
+        first.learn("trace", SIZE, 0..64, 64.0);
+        let mut other = first.clone().for_another();
+        let planned = |costs: &Costs| costs.of("trace", SIZE).iter().flatten().sum::<f64>();
+        assert!((planned(&other) - 64.0 * DOUBT).abs() < 1e-6);
+        // a guess handed on is no worse a guess
+        assert!((planned(&other.clone().for_another()) - 64.0 * DOUBT).abs() < 1e-6);
+        // forty times the work goes to the card in pieces below 2 s
+        let (slices, _, sure) = plan(&other.of("trace", SIZE), 0, 200.0, true);
+        assert!(sure && slices as f64 * 40.0 <= 2000.0, "{slices}");
+        other.learn("trace", SIZE, 0..64, 10.0);
+        assert!((planned(&other) - 10.0).abs() < 1e-6);
+    }
 }

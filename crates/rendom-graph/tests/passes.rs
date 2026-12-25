@@ -626,7 +626,7 @@ fn a_pass_that_changes_its_size_each_frame_never_stops_the_card() {
         let mut stops = 0;
         for i in 0..100 {
             stops += frame(&mut r, (from + step * i) as u32).stops;
-            known = known.max(r.experience());
+            known = known.max(r.known());
         }
         assert_eq!(stops, 0, "full stops in 100 frames from {from} groups on");
     }

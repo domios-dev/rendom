@@ -415,6 +415,12 @@ pub struct Look {
     pub values: BTreeMap<Name, Vec<f32>>,
 }
 
+/// The value of a `material.film` that holds its colours from shadow to light. `raw` draws with them, and its shader gets
+/// one with `filmBand(light)`. `air.fog` has a number of this name; only a list of colours is meant here.
+pub const BANDS: &str = "bands";
+/// So many colours at most.
+pub const MOST_BANDS: usize = 8;
+
 impl Look {
     /// A look of this kind with its default values.
     pub fn plain(kind: &str) -> Self {
@@ -426,6 +432,13 @@ impl Look {
             picture: Vec::new(),
             values: BTreeMap::new(),
         }
+    }
+
+    /// Its [`BANDS`]: red, green, blue and the light at which each begins, always [`MOST_BANDS`] rows; those that nobody
+    /// has written begin above 1.
+    pub fn bands(&self) -> Option<&[f32]> {
+        let (_, all) = self.values.iter().find(|(name, _)| name.as_str() == BANDS)?;
+        (all.len() == 4 * MOST_BANDS).then_some(all)
     }
 }
 
@@ -527,13 +540,54 @@ mod numbers {
     enum Written {
         One(f32),
         Many(Vec<f32>),
+        Rows(Vec<Vec<f32>>),
     }
+
+    const BANDS: &str = super::BANDS;
+
+    /// [`BANDS`] as shaders read them: always eight rows of red, green, blue and the light at which it begins. Rows that
+    /// nobody has written begin beyond all light.
+    fn bands(rows: &[Vec<f32>]) -> Result<Vec<f32>, String> {
+        let number = rows.len();
+        if !(1..=super::MOST_BANDS).contains(&number) {
+            return Err(format!("\"{BANDS}\" has {number} colours; 1 to {} are possible", super::MOST_BANDS));
+        }
+        let mut all: Vec<f32> = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            let begins = match row[..] {
+                [_, _, _] => i as f32 / number as f32,
+                [_, _, _, begins] => begins,
+                _ => return Err(format!("a colour of \"{BANDS}\" is [red, green, blue], or with the light at which it begins, 0 to 1")),
+            };
+            if !row.iter().all(|share| share.is_finite() && *share >= 0.0) {
+                return Err(format!("\"{BANDS}\" holds a number below 0"));
+            }
+            let before = all.last().copied();
+            if i == 0 && begins != 0.0 || before.is_some_and(|before| begins <= before) || begins > 1.0 {
+                return Err(format!("\"{BANDS}\" go from shadow to light: the first begins at 0, each one above the one before it, none above 1"));
+            }
+            all.extend([row[0], row[1], row[2], begins]);
+        }
+        let last = [all[all.len() - 4], all[all.len() - 3], all[all.len() - 2], NEVER];
+        while all.len() < 4 * super::MOST_BANDS {
+            all.extend(last);
+        }
+        Ok(all)
+    }
+
+    /// More than any light.
+    const NEVER: f32 = 2.0;
 
     pub fn serialize<S: Serializer>(
         values: &BTreeMap<Name, Vec<f32>>,
         to: S,
     ) -> Result<S::Ok, S::Error> {
         to.collect_map(values.iter().map(|(name, v)| match v[..] {
+            // the fog has a value of this name, too, and it is one number
+            _ if name.as_str() == BANDS && v.len() == 4 * super::MOST_BANDS => {
+                let rows = v.chunks(4).filter(|row| row.last().is_some_and(|begins| *begins < NEVER));
+                (name, Written::Rows(rows.map(<[f32]>::to_vec).collect()))
+            }
             [one] => (name, Written::One(one)),
             _ => (name, Written::Many(v.clone())),
         }))
@@ -544,10 +598,16 @@ mod numbers {
     ) -> Result<BTreeMap<Name, Vec<f32>>, D::Error> {
         let written = BTreeMap::<Name, Written>::deserialize(from)?;
         let values = written.into_iter().map(|(name, value)| match value {
-            Written::One(one) => (name, vec![one]),
-            Written::Many(many) => (name, many),
+            Written::Rows(rows) if name.as_str() == BANDS => {
+                bands(&rows).map(|all| (name, all)).map_err(serde::de::Error::custom)
+            }
+            Written::Rows(_) => Err(serde::de::Error::custom(format!(
+                "\"{name}\" is a number or a list of numbers: 0.8 or [1, 0.8, 0.6]"
+            ))),
+            Written::One(one) => Ok((name, vec![one])),
+            Written::Many(many) => Ok((name, many)),
         });
-        Ok(values.collect())
+        values.collect()
     }
 }
 

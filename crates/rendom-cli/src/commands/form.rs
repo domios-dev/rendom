@@ -22,13 +22,13 @@ use std::time::Instant;
 type Answer = Result<(Value, Vec<String>), Error>;
 
 /// The way of baking. Another number makes every file on disk out of date.
-const WAY: u32 = 2;
+const WAY: u32 = 4;
 
 pub const COMMANDS: &[Command] = &[Command {
     path: &["bake", "form"],
     topic: "shapes",
     summary: "Turn a distance form into triangles, once.",
-    usage: "rendom bake form NAME [--cell M] [--keep M] [--at T | --frames A..B] [--function FILE] [--box X,Y,Z,X,Y,Z] [--colour] [--out FILE] [--again] [--scene FILE] [--time FILE]",
+    usage: "rendom bake form NAME [--cell M] [--keep M] [--turn DEGREES] [--at T | --frames A..B] [--function FILE] [--box X,Y,Z,X,Y,Z] [--colour] [--out FILE] [--again] [--scene FILE] [--time FILE]",
     args: &[
         Arg {
             name: "<name>",
@@ -53,6 +53,14 @@ pub const COMMANDS: &[Command] = &[Command {
             unit: "metres",
             default: "a tenth of the cell",
             about: "How far the surface may move to save triangles; 0 keeps all.",
+        },
+        Arg {
+            name: "--turn",
+            value: "DEGREES",
+            required: false,
+            unit: "degrees",
+            default: "4",
+            about: "How far a normal may turn to save triangles: less for bands of light.",
         },
         Arg {
             name: "--at",
@@ -116,7 +124,7 @@ pub const COMMANDS: &[Command] = &[Command {
     example: Example {
         command: "rendom bake form rock --box -1,-1,0,1,1,2 --cell 0.05 --out rock.glb",
         needs_gpu: false,
-        expect: "data.file and digest, triangles, size and at for the scene, and error in mm: largest, mean, missed (function to triangles), lost (share of the surface).",
+        expect: "data.file and digest, triangles, size and at for the scene, and error in mm: largest, mean, missed (function to triangles), lost (share of the surface); normals_degrees.",
     },
     errors: &[
         ErrorDoc {
@@ -360,6 +368,7 @@ fn answer(words: &Words) -> Answer {
     let options = Options {
         cell,
         keep: words.number("--keep")?.unwrap_or(0.1 * cell),
+        turn: words.number("--turn")?.unwrap_or(4.0),
         // many frames of one form share the work of the measure
         probes: (80_000 / ticks.len()).clamp(10_000, 40_000),
     };
@@ -372,7 +381,7 @@ fn answer(words: &Words) -> Answer {
         What::Function(file) => json!([slang_path(file), name]),
     };
     let coloured = words.has("--colour");
-    let follows = json!([WAY, coloured, object, spaces, [options.cell, options.keep], ticks.iter().map(|t| t.0).collect::<Vec<_>>(), states]);
+    let follows = json!([WAY, coloured, object, spaces, [options.cell, options.keep, options.turn], ticks.iter().map(|t| t.0).collect::<Vec<_>>(), states]);
     let stamp = |files: &[(String, Digest)]| {
         let files: Vec<_> = files.iter().filter(|(name, _)| !name.contains("rendom_form_")).collect();
         Digest::of(json!([follows, files]).to_string().as_bytes()).to_string()
@@ -383,7 +392,7 @@ fn answer(words: &Words) -> Answer {
         let names = old["files"].as_array().into_iter().flatten().filter_map(|name| name.as_str().map(String::from));
         if old["stamp"] == json!(stamp(&files_now(folder, names))) {
             let mut data = json!({"up_to_date": true, "file": shown(&out)});
-            for key in ["digest", "triangles", "size", "at", "error_mm", "build"] {
+            for key in ["digest", "triangles", "size", "at", "error_mm", "normals_degrees", "build"] {
                 data[key] = old[key].clone();
             }
             data["digest"] = json!(digest_of(&out)?);
@@ -490,6 +499,9 @@ fn answer(words: &Words) -> Answer {
     let mm = |metres: f32| (f64::from(metres) * 1e6).round() / 1e3;
     let error = json!({"largest": mm(worst(|e| e.largest)), "mean": mm(worst(|e| e.mean)), "99_percent_below": mm(worst(|e| e.most)),
         "missed": mm(worst(|e| e.missed)), "lost_percent": (f64::from(worst(|e| e.lost)) * 1e4).round() / 1e2});
+    // what no distance shows
+    let turned = json!({"99_percent_below": (f64::from(worst(|e| e.turned)) * 1e2).round() / 1e2, "over_percent": (f64::from(worst(|e| e.bent)) * 1e4).round() / 1e2,
+        "over": options.turn});
     let lost = worst(|e| e.lost);
     let triangles: Vec<usize> = all.iter().map(|one| one.mesh.corners.len()).collect();
     let open: usize = all.iter().map(|one| one.mesh.open_edges()).sum();
@@ -517,20 +529,24 @@ fn answer(words: &Words) -> Answer {
         ("stamp", json!(stamp(&files))),
         ("files", json!(names)),
         ("error_mm", error.clone()),
+        ("normals_degrees", turned.clone()),
         ("triangles", count.clone()),
         ("size", json!(near(size))),
         ("at", json!(near(at))),
         ("box", json!([sub(whole[0], middle), sub(whole[1], middle)])),
-        ("ticks", json!(ticks.iter().map(|tick| tick.0).collect::<Vec<_>>())),
     ] {
         extras.insert(key.into(), value);
+    }
+    // a form baked once stands at all times
+    if ticks.len() > 1 {
+        extras.insert("ticks".into(), json!(ticks.iter().map(|tick| tick.0).collect::<Vec<_>>()));
     }
     let bytes = write_glb(name, &meshes, &extras);
     write(&out, &bytes)?;
     let mut data = json!({
         "file": shown(&out), "digest": Digest::of(&bytes).to_string(), "bytes": bytes.len(),
         "triangles": count, "before": before, "closed": open == 0, "open_edges": open,
-        "cell": options.cell, "error_mm": error, "size": near(size), "at": near(at), "build": build_of(&out, folder)?,
+        "cell": options.cell, "error_mm": error, "normals_degrees": turned, "size": near(size), "at": near(at), "build": build_of(&out, folder)?,
         "asked": asked, "function_seconds": (compiled * 100.0).round() / 100.0, "seconds": (start.elapsed().as_secs_f64() * 100.0).round() / 100.0,
     });
     if coloured {
@@ -591,7 +607,11 @@ fn digest_of(path: &Path) -> Result<String, Error> {
 /// The `build` of an object that is made of this file.
 fn build_of(path: &Path, folder: &Path) -> Result<Value, Error> {
     let file = path.strip_prefix(folder).unwrap_or(path);
-    Ok(json!({"kind": "mesh", "file": shown(file), "digest": digest_of(path)?}))
+    let mut build = json!({"kind": "mesh", "file": shown(file), "digest": digest_of(path)?});
+    if let Some(ticks) = extras_of(path).and_then(|own| own.get("ticks").cloned()) {
+        build["ticks"] = ticks;
+    }
+    Ok(build)
 }
 
 /// What an earlier bake wrote about itself.
