@@ -919,7 +919,7 @@ fn size_sheet_four_sheet_forms_compare_and_variants_match_agent_workflow_and_con
 #[test]
 fn tower_scene_still_gives_identical_frames() {
     let dir = tempfile::tempdir().unwrap();
-    let tower_scene = repo_root().join("films/tower/tower.scene.json");
+    let tower_scene = repo_root().join("tests/fixtures/tower/tower.scene.json");
     let out1 = dir.path().join("tower_a.png");
     let out2 = dir.path().join("tower_b.png");
     let scene_str = tower_scene.to_string_lossy().to_string();
@@ -1013,7 +1013,7 @@ fn soaked_knob_window_presets_multi_look_shorthand_and_scene_show_defaults() {
     }
 
     // 2b. Table per-piece colour tint is surfaced on both `scene show <thing or look>` and `sheet --knob`!
-    let tower_scene = repo_root().join("films/tower/tower.scene.json");
+    let tower_scene = repo_root().join("tests/fixtures/tower/tower.scene.json");
     let tower_str = tower_scene.to_string_lossy().to_string();
     let show_obj = run_rendom(
         &["scene", "show", "--scene", &tower_str, "tower_windows_lit"],

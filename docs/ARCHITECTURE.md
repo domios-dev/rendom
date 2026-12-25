@@ -178,7 +178,7 @@ A `Graph` is plain data: a list of nodes, each with a stable name, its operator,
 | `grow` | opens along one `axis` out of the anchor, full at `land + arrive` | `arrive` |
 | `noise` | pushes neighbours about alike; also for points | - |
 
-- **On the card** `card::Mover` (feature `gpu`) makes one shader of a whole graph and writes the asked rows into the joined `PieceNow` buffer. The first page of `card.rs` shows it, and how a film writes an operator of its own; `films/motion/` is an example.
+- **On the card** `card::Mover` (feature `gpu`) makes one shader of a whole graph and writes the asked rows into the joined `PieceNow` buffer. The first page of `card.rs` shows it, and how a film writes an operator of its own; `tests/fixtures/motion/` is an example.
 - A film's operator has no plain version: `pieces_at` answers `operator.no_cpu_version`, and its pieces count as never landed until a `strike` or `stop` after it.
 - Operators that **create** elements (scatter, fracture, copy to points) run once, before the film, and write a new `Table`. They may fill static attributes; those in a graph may not.
 - What needs history is baked, see below.
@@ -321,18 +321,18 @@ As they are on main.
 
 ```text files
 first-frame: crates/rendom-render/** crates/rendom-cli/Cargo.toml crates/rendom-cli/src/still.rs crates/rendom-cli/tests/still.rs
-motion: crates/rendom-motion/** films/motion/**
+motion: crates/rendom-motion/** tests/fixtures/motion/**
 geometry: crates/rendom-geometry/**
 look: crates/rendom-look/**
-film: crates/rendom-scene/** films/tower/make_tower.py films/tower/tower.scene.json films/tower/time.json films/tower/shaders/**
+film: crates/rendom-scene/** tests/fixtures/tower/**
 operations: crates/rendom-cli/src/commands/** crates/rendom-cli/tests/commands/** crates/rendom-cli/tests/commands.rs
 layout: crates/rendom-layout/**
 clock-and-revisions: crates/rendom-clock/** crates/rendom-store/**
 sheets: crates/rendom-sheet/**
 guide: crates/rendom-cli/src/main.rs crates/rendom-cli/src/table.rs crates/rendom-cli/src/guide.rs crates/rendom-cli/src/guide/** crates/rendom-cli/tests/guide.rs docs/guide/**
-kit: crates/rendom-kit/** films/kit/**
+kit: crates/rendom-kit/**
 parts: crates/rendom-parts/**
-letters: crates/rendom-letters/** films/letters/**
+letters: crates/rendom-letters/**
 ```
 
 | Worker | Test command | Start from |
@@ -341,13 +341,13 @@ letters: crates/rendom-letters/** films/letters/**
 | motion | `cargo test -p rendom-motion --features gpu` | `operator.rs`, `evaluate.rs` |
 | geometry | `cargo test -p rendom-geometry` | `piece.slang`, `hit.slang`, `pieces_at` as mover |
 | look | `cargo test -p rendom-look` | `Hit`, `Surface`, `looks`, fixture |
-| film | `cargo test -p rendom-scene` | `scene.rs`, `state.rs`, the tables in `films/tower/` |
+| film | `cargo test -p rendom-scene` | `scene.rs`, `state.rs`, the tables in `tests/fixtures/tower/` |
 | operations | `cargo test -p rendom-cli --test commands` | `Envelope`, `FrameInputs`, `rendom-jobs` |
 | layout | `cargo test -p rendom-layout` | `Scene`, `FrameState`, `Camera::screen` |
 | clock and revisions | `cargo test -p rendom-store -p rendom-clock` | `FilmTime`, `When`, `Error` |
 | sheets | `cargo test -p rendom-sheet` | `Image`, layer `ids` |
 | guide | `cargo test -p rendom-cli --test guide` | `rendom frame`, `Envelope`; its first commit, the table of commands, also changes `commands/mod.rs` |
-| kit | `cargo test -p rendom-kit` | `film.slang`, the field in `films/tower/shaders/`, own film with a distance file |
+| kit | `cargo test -p rendom-kit` | `film.slang`, the field in `tests/fixtures/tower/shaders/`, own film with a distance file |
 | parts | `cargo test -p rendom-parts` | `docs/AGENT_WORKFLOW.md` section 3, `rendom-layout`, the tables of the tower; its one key for the ring lies in `rendom-layout` |
 | letters | `cargo test -p rendom-letters` | `film.slang`, `Table` |
 
@@ -361,7 +361,7 @@ letters: crates/rendom-letters/** films/letters/**
 
 **First frame (AE-22).** The command is `rendom frame`. It needs a time file: `--time FILE`, or `time.json` beside the scene. Frame 0 shows the box still waiting; use frame 20 (in flight) and 24 (landed). Compare memory through the `fields` in `rendom_shader::Layout`. Parts of a frame are core, motion, scene, shader, gpu, graph, render, image, output, check, cli; not cache and jobs. The simple passes of section 7 live in `rendom-render/slang/`: rays, hits and looks in separate shaders from the start. Leave `src/points.rs` as an empty slot. Create `names`.
 
-**Motion (AE-12).** Test command with `--features gpu`. The draft's arc and turn are now `lift` and `spin`. `Motion::landed(open, close)` is right for every motion, also for a fall after the landing; `landed_rows` means "for the rest of the film". Arrival times are relative to a strike. The own film folder of the fixture is `films/motion/`. Copy to points writes a table before the film.
+**Motion (AE-12).** Test command with `--features gpu`. The draft's arc and turn are now `lift` and `spin`. `Motion::landed(open, close)` is right for every motion, also for a fall after the landing; `landed_rows` means "for the rest of the film". Arrival times are relative to a strike. The own film folder of the fixture is `tests/fixtures/motion/`. Copy to points writes a table before the film.
 
 **Geometry (AE-5).** Add: the second structure for landed pieces; the plane as a third kind of thing; bevels stay inside the box. "Time samples" are the samples of section 8. The mover of the fixtures is `pieces_at`. Rays and hits are buffers between passes; a second pass answers shadow rays.
 

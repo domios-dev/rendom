@@ -226,3 +226,5 @@ For agents: one word for a scene, `"speed": "auto" | "exact"`; a command that sa
 - One guide page per subject: one line what it is for, the smallest example that runs, the five values that matter and what one sees, one picture, the usual mistake. Tested by an agent who has only this page.
 
 **First the engine** (25 December 2026). Asked whether painting comes next, the owner said: "more important is to finish the engine". So: frames drawn again only where something changed, operators, simulation, dust, shapes, groups, one word for speed. Painting, kit and window come after that.
+
+**No films in the engine** (25 December 2026). The owner's words, passed on: "Why is there a folder films inside? It is not a part of the engine, it should not be committed." And: "if they are tests or examples it is all right, but not projects." So: scenes of tests in `tests/fixtures`, small generators in `examples/`, every film and project in a folder of its own outside the repository.
