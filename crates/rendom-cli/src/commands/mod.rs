@@ -29,19 +29,28 @@ pub const GROUPS: &[&[Command]] = &[
     table::COMMANDS,
 ];
 
-/// Film time loaded from `--time FILE` or defaulted to `time.json` beside the scene.
-pub(super) struct LoadedTime {
+/// Film time from `--time FILE`, or from `clock.json` beside the scene, or from `time.json` there
+/// if it has no clock.
+pub(crate) struct LoadedTime {
     pub path: PathBuf,
     pub time: FilmTime,
     pub defaulted: bool,
+    /// A `time.json` that lies beside the `clock.json` that was taken.
+    pub passed_over: Option<PathBuf>,
     pub clock_revision: u64,
 }
 
 impl LoadedTime {
-    /// Short note for JSON output stating whether `time.json` beside the scene was used.
+    /// Which file the times came from, in words.
     pub fn source_note(&self) -> String {
-        if self.defaulted {
-            format!("using default time.json beside scene: {}", shown(&self.path))
+        if let Some(other) = &self.passed_over {
+            format!(
+                "both files lie beside the scene: {} was taken, {} was not read",
+                shown(&self.path),
+                shown(other)
+            )
+        } else if self.defaulted {
+            format!("taken from beside the scene: {}", shown(&self.path))
         } else {
             format!("using explicit time file: {}", shown(&self.path))
         }
@@ -49,7 +58,7 @@ impl LoadedTime {
 }
 
 /// A path formatted with forward slashes for JSON envelopes and logs.
-pub(super) fn shown(path: &Path) -> String {
+pub(crate) fn shown(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
@@ -59,7 +68,7 @@ pub(super) fn log(who: &str, what: impl std::fmt::Display) {
 }
 
 /// Builds a `cli.usage` error whose next step points directly to the command's single usage text.
-pub(super) fn usage_error(message: impl Into<String>, usage: &str) -> Error {
+pub(crate) fn usage_error(message: impl Into<String>, usage: &str) -> Error {
     Error::new(Failure::Usage, "cli.usage", message, usage)
 }
 
@@ -80,19 +89,28 @@ pub(super) fn read_text(path: &Path, usage: &str) -> Result<String, Error> {
     Ok(text.trim_start_matches('\u{feff}').to_owned())
 }
 
-/// Loads `FilmTime` from an explicit `--time FILE`, or defaults to `time.json` beside `scene`.
-/// Accepts both plain `time.json` (`FilmTime`) and `clock.json` (`rendom.clock/1`).
-pub(super) fn load_time(
+/// Loads the times of the film: from `--time FILE`, else from `clock.json` beside the scene, else
+/// from `time.json` there. Both forms are read: plain times and `rendom.clock/1`.
+pub(crate) fn load_time(
     scene_path: Option<&Path>,
     explicit: Option<&Path>,
     usage: &str,
 ) -> Result<LoadedTime, Error> {
+    let mut passed_over = None;
     let (path, defaulted) = match (explicit, scene_path) {
         (Some(p), _) => (p.to_path_buf(), false),
-        (None, Some(scene)) => (scene.with_file_name("time.json"), true),
+        (None, Some(scene)) => {
+            let [clock, plain] = ["clock.json", "time.json"].map(|name| scene.with_file_name(name));
+            if clock.exists() {
+                passed_over = plain.exists().then_some(plain);
+                (clock, true)
+            } else {
+                (plain, true)
+            }
+        }
         (None, None) => {
             return Err(usage_error(
-                "pass --time FILE or --scene FILE (to use time.json beside the scene)",
+                "pass --time FILE or --scene FILE (for the clock.json or time.json beside the scene)",
                 usage,
             ));
         }
@@ -111,6 +129,7 @@ pub(super) fn load_time(
         path,
         time,
         defaulted,
+        passed_over,
         clock_revision: 0,
     })
 }

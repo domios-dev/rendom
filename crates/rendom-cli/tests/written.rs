@@ -103,3 +103,31 @@ fn made_tables_are_read_and_old_ones_refused_by_every_command() {
     assert_eq!(rendom(path, &["table", "make", "--scene", "scene.json"]).0, 0);
     refused(&set("one"), "table.made");
 }
+
+/// `clock.json` is the time of a scene; `time.json` only where there is none.
+#[test]
+fn the_clock_beside_the_scene_is_taken_and_the_answer_says_so() {
+    let (folder, scene) = film();
+    let write = |name: &str, text: &str| std::fs::write(folder.path().join(name), text).unwrap();
+    // The end of the shot hangs on a strike that only the clock has.
+    write("scene.json", &scene.replace("\"to\": 2", "\"to\": \"tower.done\""));
+    let (code, answer) = rendom(folder.path(), &DRY);
+    assert_eq!((code, &answer["error"]["code"]), (3, &json!("clock.unknown_strike")), "{answer}");
+
+    write("clock.json", r#"{"schema": "rendom.clock/1", "fps": [24, 1], "end": 72000, "lines": [], "strikes": {"tower.done": {"at": 72000}}}"#);
+    let (code, answer) = rendom(folder.path(), &DRY);
+    assert_eq!((code, &answer["data"]["range"]), (0, &json!([0, 36])), "{answer}");
+    let note = answer["data"]["time_note"].as_str().unwrap();
+    assert!(note.contains("clock.json was taken") && note.contains("time.json was not read"), "{note}");
+
+    std::fs::remove_file(folder.path().join("time.json")).unwrap();
+    let (code, answer) = rendom(folder.path(), &DRY);
+    assert_eq!((code, &answer["data"]["time"]), (0, &json!("clock.json")), "{answer}");
+    assert!(!answer["data"]["time_note"].as_str().unwrap().contains("time.json"), "{answer}");
+
+    // One that is named goes before both.
+    write("other.json", r#"{"rate": [24, 1], "end": 48000, "strikes": {"tower.done": 48000}}"#);
+    let named: Vec<&str> = DRY.iter().copied().chain(["--time", "other.json"]).collect();
+    let (code, answer) = rendom(folder.path(), &named);
+    assert_eq!((code, &answer["data"]["range"]), (0, &json!([0, 24])), "{answer}");
+}

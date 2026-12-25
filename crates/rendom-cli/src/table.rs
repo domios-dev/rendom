@@ -125,8 +125,8 @@ const FRAME_ARGS: &[Arg] = &[
         value: "FILE",
         required: false,
         unit: "path",
-        default: "time.json beside --scene",
-        about: "Film time JSON file with frame rate, end tick, and named strikes.",
+        default: "clock.json beside --scene, else time.json there",
+        about: "Times of the film, a clock.json or a plain time file: frame rate, end tick and named strikes.",
     },
     Arg {
         name: "--quality",

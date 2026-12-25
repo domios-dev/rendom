@@ -52,8 +52,8 @@ const RENDER_ARGS: &[Arg] = &[
         value: "FILE",
         required: false,
         unit: "path",
-        default: "time.json beside --scene",
-        about: "Film time JSON or clock.json file; defaults to time.json beside the scene.",
+        default: "clock.json beside --scene, else time.json there",
+        about: "Times of the film: a clock.json or a plain time file.",
     },
     Arg {
         name: "--range",
