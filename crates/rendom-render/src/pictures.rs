@@ -92,7 +92,7 @@ fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The looks with pictures that something is made of, in the order of their names.
 fn looks(scene: &Scene) -> impl Iterator<Item = (&Name, &[Picture])> {
     let looks = scene.looks.iter();
-    let made = |name: &Name| scene.objects.iter().any(|object| object.look == *name);
+    let made = |name: &Name| scene.objects.iter().chain(scene.model_objects()).any(|object| object.look == *name);
     looks
         .filter(move |(name, look)| !look.picture.is_empty() && made(name))
         .map(|(name, look)| (name, look.picture.as_slice()))

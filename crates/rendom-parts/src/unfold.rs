@@ -262,8 +262,9 @@ impl Unfolded {
             {
                 *shapes = std::mem::take(&mut own.shapes);
             }
-            if let Build::Pieces { table, operators, .. } | Build::Points { table, operators } =
-                &mut object.build
+            if let Build::Pieces { table, operators, .. }
+            | Build::Copies { table, operators, .. }
+            | Build::Points { table, operators } = &mut object.build
             {
                 if let Some(own) = own {
                     *table = own.table;

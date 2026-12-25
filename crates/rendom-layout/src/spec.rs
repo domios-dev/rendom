@@ -39,6 +39,9 @@ pub struct LayoutScene {
     pub film: Film,
     /// Objects with plain places or relations.
     pub objects: Vec<LayoutObject>,
+    /// Things that are drawn only as copies. Their objects have plain places, counted from the zero of the model.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<Name, Vec<rendom_scene::Object>>,
     /// Named groups, optionally with `centre_x` or `scale`.
     #[serde(default)]
     pub groups: Vec<LayoutGroup>,

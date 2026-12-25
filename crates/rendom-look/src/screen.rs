@@ -69,10 +69,11 @@ pub(crate) struct Screen {
     size: Vec3,
 }
 
-/// All things with a screen, in the order of the scene.
+/// All things with a screen, in the order of the scene, and behind them those in its models. In a model the box lies in
+/// the space of the model.
 pub(crate) fn screens(scene: &Scene) -> Result<Vec<Screen>, Error> {
     let mut all = Vec::new();
-    for object in &scene.objects {
+    for object in scene.objects.iter().chain(scene.model_objects()) {
         let look = scene.looks.get(&object.look);
         if look.is_some_and(|look| look.kind.as_str() == kinds::SCREEN) {
             all.push(screen(object)?);

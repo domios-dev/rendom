@@ -1,0 +1,4 @@
+# made by make_meadow.py
+*.json
+tables/
+.*.history/

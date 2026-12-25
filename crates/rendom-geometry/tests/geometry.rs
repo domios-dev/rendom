@@ -204,6 +204,7 @@ fn compare_with_plain(shift: f32) {
         let mut card = card(&World {
             pieces: vec![
                 Pieces {
+                    copies: None,
                     rest: &first,
                     stone: None,
                     seen: Seen::Both,
@@ -211,6 +212,7 @@ fn compare_with_plain(shift: f32) {
                     shapes: Shapes::default(),
                 },
                 Pieces {
+                    copies: None,
                     rest: &second,
                     stone: None,
                     seen: Seen::Both,
@@ -438,6 +440,7 @@ fn a_piece_is_where_the_motion_says_and_stops_dead() {
     let graph = arrival(0.5);
     let mut card = card(&World {
         pieces: vec![Pieces {
+            copies: None,
             rest: &rest,
             stone: None,
             seen: Seen::Both,
@@ -597,6 +600,7 @@ fn the_pattern_stays_with_the_block() {
     let rest = table.pieces(ObjectId(3)).unwrap();
     let mut card = card(&World {
         pieces: vec![Pieces {
+            copies: None,
             rest: &rest,
             stone: None,
             seen: Seen::Both,
@@ -740,6 +744,7 @@ fn a_frame_does_not_depend_on_its_neighbours() {
     let graph = arrival(1.0);
     let world = World {
         pieces: vec![Pieces {
+            copies: None,
             rest: &rest,
             stone: Some(slate()),
             seen: Seen::Both,
@@ -827,6 +832,7 @@ fn the_layers_tell_the_truth() {
     let mut card = card(&World {
         pieces: vec![
             Pieces {
+                copies: None,
                 rest: &a,
                 stone: None,
                 seen: Seen::Both,
@@ -834,6 +840,7 @@ fn the_layers_tell_the_truth() {
                 shapes: Shapes::default(),
             },
             Pieces {
+                copies: None,
                 rest: &b,
                 stone: None,
                 seen: Seen::Both,
@@ -1040,6 +1047,7 @@ fn a_box_is_the_same_as_piece_and_as_field() {
     // 0 nothing or floor in light, 1 floor in shadow, 2 the box
     let look = |as_piece: bool| -> Vec<u8> {
         let pieces = Pieces {
+            copies: None,
             rest: &rest,
             stone: None,
             seen: Seen::Both,
@@ -1129,6 +1137,7 @@ fn near_stones_carry_their_relief() {
     let at = Moment { pixel, ..moment(0) };
     let world = |stone| World {
         pieces: vec![Pieces {
+            copies: None,
             rest: &rest,
             stone,
             seen: Seen::Both,
@@ -1294,6 +1303,7 @@ fn every_shadow_ray_gets_its_own_answer() {
     rays[7].farthest = 0.0;
     let mut card = card(&World {
         pieces: vec![Pieces {
+            copies: None,
             rest: &rest,
             stone: None,
             seen: Seen::Both,
@@ -1338,6 +1348,7 @@ fn a_mirror_may_show_another_thing_than_the_camera_sees() {
         )
     };
     let pieces = |rest, seen| Pieces {
+        copies: None,
         rest,
         stone: None,
         seen,
@@ -1429,6 +1440,7 @@ fn light_passes_by_what_casts_nothing() {
     };
     let (plain, unlit) = (make(1, -2.0), make(2, 0.0));
     let piece = |rest, casts| Pieces {
+        copies: None,
         rest,
         stone: None,
         seen: Seen::Both,
@@ -1529,6 +1541,7 @@ fn a_flake_changes_no_bit_of_the_stone_behind_it() {
         .collect();
     let draw = |snow: &[PieceRest], landed: usize| {
         let piece = |rest, stone, casts| Pieces {
+            copies: None,
             rest,
             stone,
             seen: Seen::Both,
@@ -1581,6 +1594,7 @@ fn careless_calls_are_named() {
     let mut dice = Dice(1);
     let rest = boxes(&mut dice, 10, [-3.0; 3], [3.0; 3], 1);
     let pieces = vec![Pieces {
+        copies: None,
         rest: &rest,
         stone: Some(slate()),
         seen: Seen::Both,

@@ -332,9 +332,7 @@ pub const KINDS: [LookKind; 18] = [
         "material.dust",
         "dust",
         "points in the air: dust, snow, sparks, spray",
-        &[
-            "bright", "size", "colour", "glow", "streak", "forward",
-        ],
+        &["bright", "size", "colour", "glow", "streak", "forward"],
     ),
     kind(
         "material.film",
@@ -741,7 +739,7 @@ pub fn check(scene: &Scene) -> Vec<Error> {
             ));
         }
     }
-    for object in &scene.objects {
+    for object in scene.objects.iter().chain(scene.model_objects()) {
         if let Some(look) = scene.looks.get(&object.look)
             && !look.kind.as_str().starts_with("material.")
         {

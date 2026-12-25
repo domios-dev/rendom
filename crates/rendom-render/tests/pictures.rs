@@ -344,6 +344,26 @@ fn parts_take_their_piece_of_the_picture_along() {
     assert_eq!(number(two), 0b110010);
 }
 
+/// A screen in a model shows its picture in every copy, whatever the copy's size and place.
+#[test]
+fn a_copy_of_a_model_shows_the_picture_too() {
+    let folder = tempfile::tempdir().unwrap();
+    write(&folder.path().join("still.png"), 0b101100);
+    let whole = hall(json!({"source": "still.png"}));
+    let mut copies = whole.clone();
+    copies["models"] = json!({"set": [{"name": "glass", "class": "free", "size": [2.25, 0.1, 4], "at": [0, 0, 2], "look": "film"}]});
+    copies["objects"][2]["look"] = json!("stone");
+    copies["objects"][2]["build"] = json!({"kind": "copies", "of": ["set"], "table": {"id": {"u32": [1, 2]},
+        "rest_place": {"vec3": [[0, 0, -4], [9, 3, -4]]}, "scale": {"f32": [2, 0.7]}}});
+    let one = &draw(&whole, &time(24), folder.path(), 8, &[0])[0];
+    let two = &draw(&copies, &time(24), folder.path(), 8, &[0])[0];
+    for (u, v) in [(0.08, 0.2), (0.4, 0.2), (0.92, 0.2), (0.12, 0.62), (0.62, 0.9), (0.88, 0.62)] {
+        let (a, b) = (seen(one, u, v), seen(two, u, v));
+        assert!((0..3).all(|c| (a[c] - b[c]).abs() < 1.5), "at {u}, {v}: {a:?} and {b:?}");
+    }
+    assert_eq!(number(two), 0b101100);
+}
+
 /// A file that changes between the identity of a frame and the drawing of it is refused.
 #[test]
 fn a_picture_that_changes_meanwhile_is_refused() {

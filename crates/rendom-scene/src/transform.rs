@@ -9,20 +9,8 @@
 //!   upright along +Z.
 
 use crate::scene::Object;
-use rendom_core::math::{Turn, Vec3, add, rotate};
+use rendom_core::math::{Turn, Vec3, add, rotate, turn_after};
 use rendom_core::{Column, Table};
-
-/// Quaternion composition: `a` after `b`.
-pub(crate) fn turn_after(a: Turn, b: Turn) -> Turn {
-    let [ax, ay, az, aw] = a;
-    let [bx, by, bz, bw] = b;
-    [
-        aw * bx + ax * bw + ay * bz - az * by,
-        aw * by - ax * bz + ay * bw + az * bx,
-        aw * bz + ax * by - ay * bx + az * bw,
-        aw * bw - ax * bx - ay * by - az * bz,
-    ]
-}
 
 /// Transforms every object-space `*_place` and `*_turn` column of `source` into world space by
 /// applying `object.yaw` and `object.at`.

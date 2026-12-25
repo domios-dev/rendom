@@ -848,14 +848,15 @@ fn load_source(source: &TableSource, to_change: bool) -> Result<LoadedSource, Er
             let external_rel = obj.file.clone();
 
             let (table, is_points) = match &obj.build {
-                rendom_scene::Build::Pieces { table, .. } => (table.clone(), false),
+                rendom_scene::Build::Pieces { table, .. }
+                | rendom_scene::Build::Copies { table, .. } => (table.clone(), false),
                 rendom_scene::Build::Points { table, .. } => (table.clone(), true),
                 other => {
                     return Err(Error::new(
                         Failure::Refused,
                         "scene.unknown_name",
                         format!("object \"{object}\" has build {:?}, which holds no table", other),
-                        "choose a pieces or points object",
+                        "choose an object of pieces, points or copies",
                     ));
                 }
             };
@@ -1990,6 +1991,9 @@ fn exec_set(words: &[String]) -> Result<(Value, Vec<String>), Error> {
 
     let validation = if loaded.is_points {
         loaded.table.check_points()
+    } else if loaded.table.column("full_size").is_none() {
+        // copies; how many models there are, the scene knows
+        loaded.table.check_copies(usize::MAX)
     } else {
         loaded.table.check_pieces()
     };

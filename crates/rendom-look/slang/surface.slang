@@ -141,6 +141,8 @@ void main(uint3 id : SV_DispatchThreadID)
     k.normal = rotate(h.turn, k.normal);
     s = shown_of(k, h.colour, 1.0);
 #elif FAMILY == 6
+    // a small picture shows it as fine as it can, not as the final
+    float finer = clamp(1920.0 / float(max(frame.size.y, 1u)), 1.0, 4.0);
     // where the thing rests: there the picture lies on it, and it takes it along
     float3 place = h.place, normal = h.normal, eye = view;
     float4 turn = float4(0, 0, 0, 1);
@@ -148,13 +150,21 @@ void main(uint3 id : SV_DispatchThreadID)
     {
         Inside o = own_of(h);
         PieceRest r = restOf(h.row);
+#if COPY_BITS
+        // the screen of a model lies in the model, whatever its copy does
+        if (isInCopy(h.row))
+        {
+            float scale = copy_rest[pieceRow(h.row)].scale;
+            r = rest[storedRow(h.row)];
+            o.from_middle /= scale;
+            finer /= scale;
+        }
+#endif
         place = r.rest_place + rotate(r.rest_turn, o.from_middle);
         // `turn` of a hit leads from the pattern to the world, and the pattern may be turned in its piece
         normal = rotate(r.rest_turn, rotate(r.anchor_turn, o.normal));
         eye = rotate(r.rest_turn, rotate(r.anchor_turn, rotateBack(h.turn, view)));
     }
-    // a small picture shows it as fine as it can, not as the final
-    float finer = clamp(1920.0 / float(max(frame.size.y, 1u)), 1.0, 4.0);
     s.surface = screen(screens[n.slot], place, normal, eye, flat_pixel * finer);
     s.surface.normal = h.normal;
     s.surface.glow *= h.colour;
