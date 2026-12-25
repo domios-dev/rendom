@@ -17,6 +17,8 @@ pub struct Uses<'a> {
     steps: Vec<StepUse>,
     /// An operator writes a value of its own, which no rest takes back: then nothing ever counts as standing.
     writes_values: bool,
+    /// The step whose places are stored, and the tick from which they stand still.
+    stored: Option<(usize, i64)>,
 }
 
 struct StepUse {
@@ -52,7 +54,16 @@ impl<'a> Uses<'a> {
             motion: Motion::new(table, graph, strikes)?,
             steps,
             writes_values,
+            stored: None,
         })
+    }
+
+    /// The stored places of a simulation stand still from this tick on: then its moments do not count any more.
+    pub fn stored_until(mut self, end: Option<Tick>) -> Self {
+        // it is always the last step
+        let last = self.steps.len().checked_sub(1);
+        self.stored = last.zip(end.map(|end| end.0));
+        self
     }
 
     /// The motion itself.
@@ -75,6 +86,10 @@ impl<'a> Uses<'a> {
         for row in 0..self.motion.rows() {
             now.clear();
             let mut tell = |at: usize, does: Does| {
+                let lies = self
+                    .stored
+                    .is_some_and(|(step, end)| step == at && end <= open.0);
+                let does = if lies { Does::Lies } else { does };
                 first[at].get_or_insert(row);
                 moves[at] |= does == Does::Moves;
                 now.extend((at as u32).to_le_bytes());

@@ -722,6 +722,21 @@ Measured on 25 December 2026 on the same card, alone (`card.py alone`), with `ca
 
 Before the engine decided by the size of a pixel, 30,000 rough stones of a mason took 8.5 ms to trace and 4.6 ms for the shadows, 100,000 rough shapes 5.0 and 3.1 ms, measured once each.
 
+## 11. The start of a film
+
+`Renderer::new` for a small film without shaders of its own (49 passes) and with three (50 passes), then one frame of 36 x 64. Test `rendom-render/tests/start.rs`; `EACH=1` lists every pass. Rough: other work ran on the machine. Seconds:
+
+| | Start before | of it Slang | of it pipelines | Start now | of it Slang | of it pipelines |
+|---|---|---|---|---|---|---|
+| Nothing in any cache | 6.8 | 5.5 | 1.2 | 9.8 | 5.3 | 4.4 |
+| The same film again **in a new folder** | 5.7 to 8.5 | 5.6 to 8.2 | 0.03 to 0.22 | **0.11 to 0.24** | 0.06 to 0.09 | 0.02 to 0.13 |
+| With shaders of its own, in a new folder | 5.9 to 7.8 | 5.7 to 7.7 | 0.03 to 0.13 | 0.7 to 2.0 | 0.6 to 1.9 | 0.03 to 0.13 |
+
+- **It was the folder and not the pipelines.** The key of a compiled shader held the path of every folder that is searched, the film's among them. So each film in a new folder compiled the whole engine again, and so did every test in a temporary one. Now a folder on the disk counts by its place in the list. Files that were looked for in vain are looked for again in the new folder.
+- Shaders of the film itself are still compiled once for each folder: the pass names them with their full path, so that an error does.
+- The pipelines of the driver were on the disk already, one file for each hash of a shader. A second store of them in memory would save 0.02 to 0.13 s of a start, so there is none. Such a file now begins with a digest: a damaged one is made anew and never reaches the driver.
+- The first row has more time in the pipelines now. Nothing in the engine explains it; the driver keeps a cache of its own that `RENDOM_CACHE` does not empty, and it may have known more of them in the earlier run. Not examined.
+
 ## The card before and after
 
 Each series logs the load right before it (`probes/results/log.txt`, times in UTC): usually 30 to 45 % at an idle clock of 345 MHz and 70 W, which is about 10 % at full clock. The series began when another render had ended; the runner waited for it.
