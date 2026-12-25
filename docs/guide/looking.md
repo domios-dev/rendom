@@ -17,8 +17,8 @@ rendom frame --scene scene.json --at 0f --out out/look_0.png
 ## Five values
 
 - `--at TIME`: check start (`0f`), mid-motion (`20f`), or strike (`hit-0.15`); write a fresh `--out` path (default `out/f_NNNNN.png`) to compare.
-- `data.check` & `data.file`: PNG is written atomically only when all checks pass (`verdict: "pass"`).
-- `data.gpu_ms` & `data.passes`: per-pass card timings and `wall_ms` (progress logs to stderr; `--quality` defaults to `draft`).
+- Several moments: `--at 1.2,4.8 --out "out/v2_{frame}.png"` pays the start once; several `--scene` too, with `{scene}`. The answer lists `data.frames`.
+- `data.check`, `data.file`, `data.gpu_ms`, `data.passes`: the PNG is written only when all checks pass (`verdict: "pass"`); logs go to stderr; `--quality` defaults to `draft`.
 - `rendom film check --scene scene.json --dir out/draft`: checks rendered sequences on CPU for missing frames, exposure, and jumps (`--check-regions`).
 - Multiple `--scene` flags: cuts and strikes across listed scenes are allowed; unlisted scenes or mismatched clocks fail (`film.no_scene`, `film.other_time`).
 
