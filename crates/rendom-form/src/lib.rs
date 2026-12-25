@@ -1,0 +1,131 @@
+//! Turns a distance function into triangles, once, so that nobody pays for the function again.
+//!
+//! ```
+//! use rendom_form::{Options, Said, bake};
+//! // a ball of 1 m
+//! let mut ball = |places: &[[f32; 3]]| {
+//!     let far = |p: &[f32; 3]| (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt() - 1.0;
+//!     Ok(places.iter().map(|p| Said { distance: far(p), ours: true }).collect())
+//! };
+//! let options = Options::new(0.1);
+//! let baked = bake(&mut ball, [[-1.2; 3], [1.2; 3]], &options, &mut |_| {}).unwrap();
+//! assert!(baked.mesh.open_edges() == 0 && baked.error.largest < 0.03);
+//! ```
+//!
+//! - **The function** answers for many places at once ([`Form`]): metres to its surface, never more than the truth and below
+//!   0 inside, and whether the nearest thing there is the one that is wanted. So one thing of a film's common function comes
+//!   out alone, and closed, also where it touches another.
+//! - **The surface** is found where the sign changes along the edges of a grid, and one corner is set for each piece of
+//!   surface in a cell, where the planes of these places meet (dual contouring, Ju et al. 2002; one corner for each piece
+//!   of surface: Nielson 2004, both from the papers). So an edge between two cut faces stays sharp.
+//! - **Few triangles**: corners are taken away as long as the surface moves by less than [`Options::keep`] (meshoptimizer,
+//!   MIT, used as a library).
+//! - **The error is measured**, not guessed: from random places on the triangles to the function, and from random places on
+//!   the function to the triangles, which finds what is thinner than a cell and was lost.
+
+mod contour;
+mod glb;
+mod measure;
+mod mesh;
+
+pub use contour::Surface;
+pub use glb::{Extras, write_glb};
+pub use measure::Measured;
+pub use mesh::Mesh;
+
+use rendom_core::Error;
+use rendom_core::math::Vec3;
+
+/// What a function says of a place.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Said {
+    /// Metres to the nearest surface, never more than the truth, below 0 inside.
+    pub distance: f32,
+    /// The nearest thing is the one that is baked.
+    pub ours: bool,
+}
+
+/// A distance function that is asked for many places at once.
+pub trait Form {
+    /// One answer for each place.
+    fn ask(&mut self, places: &[Vec3]) -> Result<Vec<Said>, Error>;
+}
+
+impl<F: FnMut(&[Vec3]) -> Result<Vec<Said>, Error>> Form for F {
+    fn ask(&mut self, places: &[Vec3]) -> Result<Vec<Said>, Error> {
+        self(places)
+    }
+}
+
+/// Asks a function that is cheap enough for the processor, on all its cores.
+pub fn in_parallel(places: &[Vec3], say: impl Fn(&Vec3) -> Said + Send + Sync) -> Vec<Said> {
+    use rayon::prelude::*;
+    places.par_iter().with_min_len(256).map(say).collect()
+}
+
+/// How fine a form is baked.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Options {
+    /// Side of a cell in metres. What is thinner than that may be lost; the measure tells.
+    pub cell: f32,
+    /// How far the surface may move to save triangles, in metres. 0 keeps all.
+    pub keep: f32,
+}
+
+impl Options {
+    /// A cell, and a tenth of it to save triangles.
+    pub fn new(cell: f32) -> Self {
+        Self { cell, keep: 0.1 * cell }
+    }
+}
+
+/// A form as triangles.
+#[derive(Debug, Clone)]
+pub struct Baked {
+    /// Its triangles.
+    pub mesh: Mesh,
+    /// How far they lie from the function.
+    pub error: Measured,
+    /// Triangles before corners were taken away.
+    pub before: usize,
+    /// Places the function was asked for.
+    pub asked: u64,
+}
+
+/// Counts, and holds the thing inside its box.
+struct Boxed<'a> {
+    form: &'a mut dyn Form,
+    space: [Vec3; 2],
+    asked: u64,
+}
+
+impl Form for Boxed<'_> {
+    fn ask(&mut self, places: &[Vec3]) -> Result<Vec<Said>, Error> {
+        if places.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.asked += places.len() as u64;
+        let mut said = self.form.ask(places)?;
+        let [low, high] = self.space;
+        for (one, place) in said.iter_mut().zip(places) {
+            one.ours &= (0..3).all(|i| place[i] >= low[i] && place[i] <= high[i]);
+            // what is no number is no surface
+            if !one.distance.is_finite() {
+                *one = Said { distance: f32::MAX, ours: false };
+            }
+        }
+        Ok(said)
+    }
+}
+
+/// Bakes what lies in the box `space`, lowest and highest corner. `tell` hears of each step.
+pub fn bake(form: &mut dyn Form, space: [Vec3; 2], options: &Options, tell: &mut dyn FnMut(&str)) -> Result<Baked, Error> {
+    let mut form = Boxed { form, space, asked: 0 };
+    let surface = contour::contour(&mut form, space, options.cell, tell)?;
+    let before = surface.corners.len();
+    let full = mesh::with_normals(&mut form, &surface, options.cell)?;
+    let mesh = mesh::fewer(&full, options.keep);
+    tell(&format!("{before} triangles, {} after flat places were joined", mesh.corners.len()));
+    let error = measure::measure(&mut form, &mesh, &surface, options.cell)?;
+    Ok(Baked { mesh, error, before, asked: form.asked })
+}

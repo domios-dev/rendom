@@ -31,7 +31,7 @@ const DEFAULT_SHOT_TILES: usize = 12;
 pub const COMMANDS: &[Command] = &[Command {
     path: &["sheet"],
     topic: "sheets",
-    summary: "Draw a contact sheet (--every, --strikes, --shot, --at) or a knob sheet (--knob THING.KNOB --at T).",
+    summary: "Draw a contact sheet of moments, or a knob sheet (--knob THING.KNOB --at T).",
     usage: "rendom sheet (--knob THING.KNOB --at T | --every S | --strikes | --shot N | --at T1,T2) [--range A..B] [--low V] [--high V] [--values V1,V2,V3] [--quality NAME] [--samples N] [--dir DIR] [--columns N] [--max N] [--out FILE] [--scene FILE] [--time FILE]",
     args: &[
         Arg {
