@@ -875,6 +875,8 @@ dependencies = [
  "rendom-check",
  "rendom-clock",
  "rendom-core",
+ "rendom-files",
+ "rendom-form",
  "rendom-gpu",
  "rendom-graph",
  "rendom-image",

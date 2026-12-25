@@ -34,8 +34,8 @@ pub(crate) fn measure(form: &mut dyn Form, mesh: &Mesh, surface: &Surface, cell:
     };
     let mut sums = Vec::with_capacity(mesh.corners.len());
     let mut all = 0.0;
-    for (corners, cut) in mesh.corners.iter().zip(&mesh.cut) {
-        all += if *cut { 0.0 } else { area(corners) };
+    for corners in &mesh.corners {
+        all += if corners.iter().any(|corner| mesh.cut[*corner as usize]) { 0.0 } else { area(corners) };
         sums.push(all);
     }
     let chance = |n: usize, k: u32| unit(of_element(of_element(77, n as u32), k));

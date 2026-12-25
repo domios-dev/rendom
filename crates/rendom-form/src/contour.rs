@@ -2,7 +2,7 @@
 
 use crate::{Form, Said};
 use rayon::prelude::*;
-use rendom_core::math::{Vec3, add, dot, scale, sub};
+use rendom_core::math::{Vec3, add, cross, dot, scale, sub};
 use rendom_core::{Error, Failure};
 use std::collections::{HashMap, HashSet};
 
@@ -328,14 +328,15 @@ fn meet(planes: &[(Vec3, Vec3)], low: Vec3, cell: f32) -> Vec3 {
 
 /// An edge or a corner of the form can lie in a cell whose edges do not tell of all its sides: a tip that comes through a
 /// face of the cell, say. So each corner that is not smooth looks around itself for all planes near it, and goes to the place
-/// where they meet, if the function agrees that this is on the surface.
-fn sharpen(form: &mut dyn Form, places: &mut [Vec3], cell: f32) -> Result<(), Error> {
+/// where they meet, if the function agrees that this is on the surface. Says which have gone there.
+fn sharpen(form: &mut dyn Form, places: &mut [Vec3], cell: f32) -> Result<Vec<bool>, Error> {
     let around: Vec<Vec3> = (0..27)
         .map(|n| [n % 3 - 1, n / 3 % 3 - 1, n / 9 - 1].map(|i| i as f32))
         .filter(|to| *to != [0.0; 3])
         .map(unit)
         .collect();
     let mut open: Vec<usize> = (0..places.len()).collect();
+    let mut sharp = vec![false; places.len()];
     for reach in [0.7, 0.35] {
         let mut on: Vec<Vec3> = open
             .iter()
@@ -396,13 +397,14 @@ fn sharpen(form: &mut dyn Form, places: &mut [Vec3], cell: f32) -> Result<(), Er
         for (((i, there), tried), said) in open.iter().zip(&asked).zip(&tried).zip(&said) {
             if there.is_some() && said.distance.abs() < 0.01 * cell {
                 places[*i] = *tried;
+                sharp[*i] = true;
             } else {
                 left.push(*i);
             }
         }
         open = left;
     }
-    Ok(())
+    Ok(sharp)
 }
 
 /// Eigenvalues and vectors of a symmetric matrix, by Jacobi's turns.
@@ -451,6 +453,62 @@ pub(crate) fn onto(form: &mut dyn Form, places: &mut [Vec3], cell: f32, most: f3
         }
     }
     Ok(())
+}
+
+fn root(to: &mut [u32], mut i: u32) -> u32 {
+    while to[i as usize] != i {
+        to[i as usize] = to[to[i as usize] as usize];
+        i = to[i as usize];
+    }
+    i
+}
+
+/// Joins corners that were drawn to one place, and drops the triangles between them: they have no side of their own. A
+/// corner may also have gone past its neighbour; then a triangle looks back, and its shortest side is joined at the sharper
+/// end. Both triangles at a side go together, so a closed surface stays closed. `ways`: where each triangle has to look;
+/// `sharp`: the corner lies on an edge of the form.
+fn weld(surface: &mut Surface, ways: &mut Vec<Vec3>, sharp: &[bool], near: f32) {
+    let long = |surface: &Surface, a: u32, b: u32| {
+        let way = sub(surface.places[a as usize], surface.places[b as usize]);
+        dot(way, way)
+    };
+    for round in 0..8 {
+        let mut to: Vec<u32> = (0..surface.places.len() as u32).collect();
+        let mut any = false;
+        for (corners, way) in surface.corners.iter().zip(&*ways) {
+            let mut pairs = Vec::new();
+            if round == 0 {
+                pairs.extend((0..3).map(|k| (corners[k], corners[(k + 1) % 3])).filter(|(a, b)| long(surface, *a, *b) < near * near));
+            } else {
+                let [a, b, c] = corners.map(|i| surface.places[i as usize]);
+                let n = cross(sub(b, a), sub(c, a));
+                if dot(n, *way) < -0.5 * dot(n, n).sqrt() {
+                    let sides = (0..3).map(|k| (corners[k], corners[(k + 1) % 3]));
+                    pairs.extend(sides.min_by(|x, y| long(surface, x.0, x.1).total_cmp(&long(surface, y.0, y.1))));
+                }
+            }
+            for (a, b) in pairs {
+                let (a, b) = (root(&mut to, a), root(&mut to, b));
+                if a != b && surface.cut[a as usize] == surface.cut[b as usize] {
+                    let (stays, goes) = if (sharp[b as usize], a) > (sharp[a as usize], b) { (b, a) } else { (a, b) };
+                    to[goes as usize] = stays;
+                    any = true;
+                }
+            }
+        }
+        if !any && round > 0 {
+            break;
+        }
+        for corners in &mut surface.corners {
+            *corners = corners.map(|corner| root(&mut to, corner));
+        }
+        let left = |[a, b, c]: &[u32; 3]| a != b && b != c && c != a;
+        let stays: Vec<bool> = surface.corners.iter().map(left).collect();
+        let mut one = stays.iter();
+        surface.corners.retain(|_| *one.next().expect("one for each"));
+        let mut one = stays.iter();
+        ways.retain(|_| *one.next().expect("one for each"));
+    }
 }
 
 pub(crate) fn contour(form: &mut dyn Form, space: [Vec3; 2], cell: f32, tell: &mut dyn FnMut(&str)) -> Result<Surface, Error> {
@@ -579,16 +637,17 @@ pub(crate) fn contour(form: &mut dyn Form, space: [Vec3; 2], cell: f32, tell: &m
         (0..bent.len()).filter(|i| bent[*i] && !surface.cut[*i]).collect()
     };
     let mut places: Vec<Vec3> = bent.iter().map(|i| surface.places[*i]).collect();
-    sharpen(form, &mut places, cell)?;
+    let on_edge = sharpen(form, &mut places, cell)?;
+    let mut sharp = vec![false; surface.places.len()];
+    bent.iter().zip(on_edge).for_each(|(i, own)| sharp[*i] = own);
     for (i, place) in bent.iter().zip(places) {
         surface.places[*i] = place;
     }
-
     // of the two ways to fold a quad the one whose middle lies nearer to the surface
     let middle = |a: u32, b: u32| scale(add(surface.places[a as usize], surface.places[b as usize]), 0.5);
     let middles: Vec<Vec3> = quads.iter().flat_map(|q| [middle(q[0], q[2]), middle(q[1], q[3])]).collect();
     let said = form.ask(&middles)?;
-    for (q, said) in quads.iter().zip(said.chunks(2)) {
+    for ((q, crossing), said) in quads.iter().zip(&crossings).zip(said.chunks(2)) {
         let [one, other] = [said[0], said[1]].map(|said| said.distance.abs());
         let long = |a: u32, b: u32| {
             let way = sub(surface.places[a as usize], surface.places[b as usize]);
@@ -597,8 +656,18 @@ pub(crate) fn contour(form: &mut dyn Form, space: [Vec3; 2], cell: f32, tell: &m
         let near = (one - other).abs() < 1e-3 * cell;
         let by_first = if near { long(q[0], q[2]) <= long(q[1], q[3]) } else { one < other };
         let [a, b, c, d] = *q;
+        // and never one that folds back
+        let faces = |a: u32, b: u32, d: u32| {
+            let [a, b, d] = [a, b, d].map(|i| surface.places[i as usize]);
+            let n = cross(sub(b, a), sub(d, a));
+            crossing.cut || dot(n, crossing.normal) >= -0.5 * dot(n, n).sqrt()
+        };
+        let (first, second) = (faces(a, b, c) && faces(a, c, d), faces(a, b, d) && faces(b, c, d));
+        let by_first = if first == second { by_first } else { first };
         surface.corners.extend(if by_first { [[a, b, c], [a, c, d]] } else { [[a, b, d], [b, c, d]] });
     }
+    let mut ways: Vec<Vec3> = crossings.iter().flat_map(|c| [if c.cut { [0.0; 3] } else { c.normal }; 2]).collect();
+    weld(&mut surface, &mut ways, &sharp, 0.05 * cell);
     surface.near = blocks_near;
     surface.found = crossings.iter().filter(|c| !c.cut).map(|c| c.place).collect();
     Ok(surface)

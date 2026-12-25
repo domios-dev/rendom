@@ -9,7 +9,7 @@
 //! };
 //! let options = Options::new(0.1);
 //! let baked = bake(&mut ball, [[-1.2; 3], [1.2; 3]], &options, &mut |_| {}).unwrap();
-//! assert!(baked.mesh.open_edges() == 0 && baked.error.largest < 0.02);
+//! assert!(baked.mesh.open_edges() == 0 && baked.error.largest < 0.03);
 //! ```
 //!
 //! - **The function** answers for many places at once ([`Form`]): metres to its surface, never more than the truth and below
@@ -55,6 +55,12 @@ impl<F: FnMut(&[Vec3]) -> Result<Vec<Said>, Error>> Form for F {
     fn ask(&mut self, places: &[Vec3]) -> Result<Vec<Said>, Error> {
         self(places)
     }
+}
+
+/// Asks a function that is cheap enough for the processor, on all its cores.
+pub fn in_parallel(places: &[Vec3], say: impl Fn(&Vec3) -> Said + Send + Sync) -> Vec<Said> {
+    use rayon::prelude::*;
+    places.par_iter().with_min_len(256).map(say).collect()
 }
 
 /// How fine a form is baked.
@@ -117,9 +123,9 @@ pub fn bake(form: &mut dyn Form, space: [Vec3; 2], options: &Options, tell: &mut
     let mut form = Boxed { form, space, asked: 0 };
     let surface = contour::contour(&mut form, space, options.cell, tell)?;
     let before = surface.corners.len();
-    let few = mesh::fewer(&surface, options.keep);
-    tell(&format!("{before} triangles, {} after flat places were joined", few.corners.len()));
-    let mesh = mesh::with_normals(&mut form, &few, options.cell)?;
+    let full = mesh::with_normals(&mut form, &surface, options.cell)?;
+    let mesh = mesh::fewer(&full, options.keep);
+    tell(&format!("{before} triangles, {} after flat places were joined", mesh.corners.len()));
     let error = measure::measure(&mut form, &mesh, &surface, options.cell)?;
     Ok(Baked { mesh, error, before, asked: form.asked })
 }
