@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 bytemuck = { version = "1", features = ["derive"] }
 rendom-core = { path = "../rendom-core" }
+rendom-dust = { path = "../rendom-dust" }
 rendom-geometry = { path = "../rendom-geometry" }
 rendom-gpu = { path = "../rendom-gpu" }
 rendom-graph = { path = "../rendom-graph" }

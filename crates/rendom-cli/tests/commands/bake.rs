@@ -85,7 +85,11 @@ fn a_bake_killed_by_its_number_counts_for_nothing_and_goes_on_to_the_same_files(
         .unwrap();
     // once the first second is there it is in the middle of the second one
     let start = Instant::now();
-    let begun = || home.is_dir() && files(&home).keys().any(|name| name.ends_with(".state"));
+    // only the names: the bake renames its files under our hands, so one that was listed may be gone when it is opened
+    let begun = || {
+        let names = std::fs::read_dir(&home).into_iter().flatten().flatten();
+        names.into_iter().any(|file| file.file_name().to_string_lossy().ends_with(".state"))
+    };
     while !begun() {
         assert!(start.elapsed() < Duration::from_secs(60), "the bake never began");
         std::thread::sleep(Duration::from_millis(2));

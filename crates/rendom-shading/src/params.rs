@@ -468,6 +468,8 @@ param_block! {
         far:              number "m", 0.0001 to 10.0, [0.020, 0.030, 0.30], "distance where splits soften, measured as pixel width on the stone";
         split_gap:        number "1", 0.0 to 3.0, [0.85, 0.35, 0.8], "depth of a split against the depth of the facets";
         split_dark:       number "share", 0.0 to 1.0, [0.90, 0.40, 0.8], "how dark a split is inside";
+        crack:            number "share", 0.0 to 1.0, [0.0, 0.0, 0.0], "0 splits are soft grooves, 1 they are thin dark cracks with a pale broken edge";
+        crack_width:      number "m", 0.0002 to 0.05, [0.0022, 0.0018, 0.011], "how far a crack is open at its widest";
         grain_size:       number "m", 0.002 to 10.0, [0.060, 0.050, 0.24], "size of the largest bumps of the rough surface";
         grain_depth:      number "m", 0.0 to 0.1, [0.0030, 0.0047, 0.026], "height of the largest bumps";
         grain_rough:      number "share", 0.2 to 0.8, [0.64, 0.62, 0.64], "height of each finer set of bumps against the one before";
@@ -507,6 +509,7 @@ param_block! {
     Water {
         colour:         colour "linear", 0.0 to 1.0, [[0.0010, 0.0018, 0.0028]], "what little comes back out of the depth";
         mirror:        number "share", 0.0 to 0.2, [0.02], "how much it mirrors, seen from straight above";
+        dark:          number "share", 0.0 to 0.6, [0.0], "how much darker a reflection is than the thing it shows: 0 as real water, 0.5 black mirror";
         roughness:     number "share", 0.03 to 1.0, [0.035], "roughness between the ripples";
         ripple_size:   number "m", 0.005 to 50.0, [0.16], "length of the longest ripples";
         ripple_height: number "m", 0.0 to 0.05, [0.00055], "height of the ripples";
@@ -524,6 +527,8 @@ param_block! {
         warmth:       number "kelvin", 1500.0 to 10000.0, [2500.0], "colour of the window light on an untinted pane: 1900 deep amber-orange, 2500 candle gold, 5200 neutral white, 8500 cool blue-white";
         warmth_spread: number "kelvin", 0.0 to 2000.0, [150.0], "how much one window differs from the next";
         glow:         number "1", 0.0 to 25.0, [1.9], "brightness of the pane";
+        lit:          number "share", 0.0 to 1.0, [1.0], "how far the windows have lit up: as a track from 0 to 1 they light one after another";
+        flare:        number "1", 0.0 to 4.0, [1.5], "how much brighter a window is for the moment in which `lit` reaches it";
         glow_spread:  number "share", 0.0 to 1.0, [0.35], "how much dimmer one window may be than the next";
         dark_share:   number "share", 0.0 to 1.0, [0.10], "how many windows are dark";
         warmth_fall:  number "kelvin", 0.0 to 2000.0, [330.0], "how much redder the pane is far from the flame";

@@ -111,6 +111,13 @@ void ask(uint3 id)
             }
         }
     }
+    if (has_shaft(paths[at].soft))
+    {
+        LookStage s = stage[0];
+        float limit = h.distance >= 0.0 ? min(h.distance, s.fog.far) : s.fog.far;
+        Shaft x = shaft_of(s, ray.from, ray.way, limit, even_here(pixel, PAIR_BEAM).y, even_here(pixel, PAIR_END).y, even_here(pixel, PAIR_KEY));
+        if (x.t >= 0.0) asked[first + frame.place_shaft] = { ray.from + ray.way * x.t, FARTHEST, x.to_light, ray.travelled + x.t };
+    }
     if (h.distance < 0.0 || ends_baked(h, paths[at].soft)) return;
 
     Far far_lights[2] = { stage[0].key, stage[0].rim };
@@ -241,6 +248,7 @@ void main(uint3 id : SV_DispatchThreadID)
     if (frame.place_spot != NONE) known(first + frame.place_spot, lit & LIT_SPOT);
     // the fog takes this one from the memory by itself
     if (frame.place_beam != NONE) asked[first + frame.place_beam].farthest = 0.0;
+    if (frame.place_shaft != NONE) asked[first + frame.place_shaft].farthest = 0.0;
     if (frame.place_lamp != NONE)
     {
         // a ray of length 0 is free, and without a lamp nobody asks for it

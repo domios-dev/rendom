@@ -1415,7 +1415,7 @@ pub const COMMANDS: &[Command] = &[
                 name: "<operator>",
                 value: "",
                 required: true,
-                unit: "arrival, hang, strike, stop, fall, swap, grow or noise",
+                unit: "arrival, hang, strike, stop, fall, swap, grow, noise or drift",
                 default: "none (required)",
                 about: "Which motion operator from `rendom guide list operators`.",
             },

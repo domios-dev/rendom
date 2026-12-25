@@ -4,7 +4,8 @@ Small scenes that show one ability of the engine. Each is a generator and a few 
 
 | Folder | Shows |
 |---|---|
-| `pile` | a baked fall: stones collide and lie in a pile |
+| `pile` | a baked fall: a tower in mortar is blown at one foot, leans, breaks into lumps and lies in a pile |
+| `hardcase` | the limits: 100,000 flying stones and 2,000,000 lit grains around a tower |
 | `stones` | bodies of a mason: corbels, voussoirs, slates, mortar |
 
 Films and projects do not belong in this repository, nor do their tables, letters or drawings. They live in a folder of their own and call the program `rendom`. Scenes that tests need are in `tests/fixtures`.
