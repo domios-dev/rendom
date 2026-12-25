@@ -1,44 +1,35 @@
-# Sizes, Units, and Size Classes
+# Sizes and Classes
 
-One unit is 1 metre. Every size is the full `[width, depth, height]`, never a half.
+Declare real full-box dimensions in metres so checks catch wrong proportions and `size sheet` compares against a person.
 
-## Example: a door and a person beside it
+## Example
 
 ```sh
-rendom scene add door class=door size=[0.9,0.15,2.1] on=floor right_of=cube gap=0.5 look=stone --by anna
-rendom scene add person class=person size=[0.5,0.35,1.75] on=floor right_of=door gap=0.3 look=warm --by anna
-rendom scene set door.size.z 2.2 --by anna
+rendom scene new --name size_demo --by anna
+rendom scene add door class=door size=[0.9,0.2,2.1] on=ground --by anna
+rendom scene add person class=person size=[0.5,0.35,1.75] on=ground right_of=door gap=0.4 --by anna
+rendom size sheet door --out out/size_door.png
 ```
 
 ```json expect
-{"ok": true, "command": "scene set", "data": {"changed": [{"what": "door.size"}], "moved": [{"name": "door", "because": "door.size"}], "check": {"failed": 0}}}
+{"ok": true, "command": "size sheet", "data": {"name": "door", "class": "door", "file": "out/size_door.png"}}
 ```
 
-## Size classes
+## Five values
 
-`class` says what a thing is, and so how large it can be: `rendom guide list classes`, or `rendom guide list classes tower` for one.
+- `size`: full `[width, depth, height]` in metres (never half-sizes); may reference another object (`"keep"`, `"keep-2"`).
+- `class`: real-world category (`person`, `door`, `block`, `wall`, `hall`, `tower`, `rock`, `stage`, `free`) checking height and longest side.
+- `size_reason`: required explanation for `class: "free"` or any size intentionally outside its class range (`size.outside_class`).
+- `scene scale NAME FACTOR`: enlarges a thing or group (`4/3` = one third larger; `--axis z` height only) while feet stay grounded.
+- `groups[].scale`: real-to-model ratio (`24` means 1 scene metre = 24 real metres for class checks without moving anything).
 
-```sh
-rendom guide list classes --json
-```
+All values (all 20 size classes): `rendom guide list classes` and `rendom help size sheet`.
 
-```json expect
-{"ok": true, "command": "guide list", "data": {"kind": "classes", "items": [{"name": "person"}]}}
-```
+## Picture
 
-- The ranges are for the **real** height and the longest side in metres.
-- A thing outside its range is refused (`size.outside_class`) by `rendom scene check`, by every command that changes the scene, and when a scene with relations is drawn. Only a scene in plain form is drawn without this check.
-- If it shall be so: `rendom scene set tower.size_reason "ruin, only its foot stands" --by anna`.
-- Class `free` allows any size and always needs `size_reason`.
+Run `rendom guide sizes --picture` to write `sizes.png` from the example above (the scale sheet showing the 2.1 m door beside a 1.75 m person).
 
-## Larger and smaller
+## Usual mistake
 
-- `rendom scene scale castle 4/3 --by anna`: the thing, or all of the group with its distances and pieces, one third larger; with `--axis z` only taller. What stands keeps its foot.
-- A shot that wishes its height in the picture hides the new size: `rendom guide camera`.
-
-## Models (`scale` of a group)
-
-- A small model of something large has `scale` on its group: with `24`, one metre in the scene is 24 metres in truth. This moves and enlarges nothing; it says how large the things really are.
-- `rendom scene add model members='["wall","roof"]' scale=24 --by anna`
-
-Next: `rendom guide places`, `rendom guide camera`.
+- Writing a size outside its class range (`size.outside_class`, e.g. `tower` requires `8..160 m`): check `rendom guide list classes <name>` or set `size_reason`.
+- Scaling a subject in a wish-camera shot and seeing no change on screen: the camera backed up (`wishes_kept`; see `rendom guide camera`).

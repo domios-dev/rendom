@@ -292,6 +292,7 @@ fn overview_fits_one_screen_and_names_capabilities_steps_and_topics() {
             "sizes",
             "places",
             "parts",
+            "tables",
             "camera",
             "time",
             "changing",
@@ -325,7 +326,7 @@ fn overview_fits_one_screen_and_names_capabilities_steps_and_topics() {
         assert_eq!(env["command"], "guide");
         assert_eq!(env["data"]["topic"], "overview");
         assert!(env["data"]["commands"].as_array().is_some_and(|a| !a.is_empty()));
-        assert_eq!(env["data"]["topics"].as_array().unwrap().len(), 22);
+        assert_eq!(env["data"]["topics"].as_array().unwrap().len(), 23);
     }
 }
 
@@ -1152,9 +1153,17 @@ fn starts_fresh_scene(lines: &[&str]) -> bool {
 /// What the examples of `scene` and `clock` speak of: a second scene with parts, two revisions, a
 /// voice with a second take, and a clock.
 fn seed_voice_and_history(film: &Path, name: &str) {
-    let parts = std::fs::read_to_string(guide_dir().join("parts.md")).unwrap();
-    let towers = parse_code_blocks(&parts).into_iter().find(|b| b.tag == "json scene").unwrap();
-    std::fs::write(film.join("towers.json"), towers.body).unwrap();
+    let towers = r#"{"schema": "rendom.scene/1", "name": "three_towers", "frame": [1080, 1920], "seed": 11,
+ "parts": {"tower": {"with": {"roof": {"unit": "m", "range": [3, 12], "default": 7, "see": "how tall the roof is"}}, "objects": [
+   {"name": "wall", "class": "tower", "size": ["self-1", "self-1", "self-$roof"], "look": "stone"},
+   {"name": "roof", "class": "wall", "size": ["self", "self", "$roof"], "on": "wall", "look": "tile"}]}},
+ "objects": [{"name": "ground", "class": "stage", "size": [300, 300, 1], "at": [0, 0, -0.5], "look": "stone"},
+  {"name": "main", "class": "tower", "size": [12, 12, 40], "on": "ground", "part": "tower", "with": {"roof": 12}},
+  {"name": "west", "class": "tower", "size": [8, 8, 25], "on": "ground", "left_of": "main", "gap": 3, "part": "tower"},
+  {"name": "east", "class": "tower", "size": [8, 8, 25], "on": "ground", "right_of": "main", "gap": 3, "part": "tower"}],
+ "looks": {"stone": {"kind": "material.slate"}, "tile": {"kind": "material.honey"}, "sun": {"kind": "light.key", "values": {"direction": [-0.5, -0.6, 0.62], "strength": 2.5}}},
+ "shots": [{"name": "s1", "from": 0, "to": 2, "camera": {"eye_z": 12, "vfov": 34, "want": {"main": {"height": 40, "x": 50}}}}]}"#;
+    std::fs::write(film.join("towers.json"), towers).unwrap();
     let run = |line: &str| {
         let words = split_cmd(line);
         let words: Vec<&str> = words.iter().map(String::as_str).collect();
@@ -1591,6 +1600,14 @@ const CONVERTED_TOPICS: &[&str] = &[
     "sky",
     "fog",
     "finish",
+    "places",
+    "sizes",
+    "parts",
+    "tables",
+    "time",
+    "clock",
+    "motions",
+    "together",
 ];
 
 const MAX_NON_EXAMPLE_LINES: usize = 40;
@@ -2171,7 +2188,7 @@ fn make_guide_pictures() {
             }
         }
 
-        // If the example did not write a PNG directly, render its scene at 0f.
+        // If the example did not write a PNG directly, render its scene or sheet from the example.
         let png_path = match find_generated_png(temp.path()) {
             Some(p) => p,
             None => {
@@ -2180,23 +2197,36 @@ fn make_guide_pictures() {
                     let c = run_rendom(&["clock", "set", "end", "2", "--by", "anna"], Some(temp.path()));
                     assert_eq!(c.code, 0, "{topic}: clock set failed: {}", c.stdout);
                 }
-                let frame = run_rendom(
-                    &[
-                        "frame",
-                        "--scene",
-                        "scene.json",
-                        "--at",
-                        "0f",
-                        "--quality",
-                        "draft",
-                        "--out",
-                        "out/guide_pic.png",
+                let render_args: &[&str] = match topic {
+                    "tables" => &[
+                        "frame", "--scene", "scene.json", "--at", "1.5", "--quality", "draft",
+                        "--out", "out/guide_pic.png",
                     ],
-                    Some(temp.path()),
-                );
+                    "time" => &[
+                        "sheet", "--scene", "scene.json", "--at", "0,0.9,1.2", "--quality", "draft",
+                        "--out", "out/guide_pic.png",
+                    ],
+                    "clock" => &[
+                        "sheet", "--scene", "scene.json", "--strikes", "--quality", "draft",
+                        "--out", "out/guide_pic.png",
+                    ],
+                    "motions" => &[
+                        "sheet", "--scene", "scene.json", "--at", "0.35,0.7,1.1", "--quality", "draft",
+                        "--out", "out/guide_pic.png",
+                    ],
+                    "together" => &[
+                        "compare", "2", "4", "--scene", "scene.json", "--at", "0f",
+                        "--out", "out/guide_pic.png",
+                    ],
+                    _ => &[
+                        "frame", "--scene", "scene.json", "--at", "0f", "--quality", "draft",
+                        "--out", "out/guide_pic.png",
+                    ],
+                };
+                let frame = run_rendom(render_args, Some(temp.path()));
                 assert_eq!(
                     frame.code, 0,
-                    "{topic}: rendering example failed:\nstdout: {}\nstderr: {}",
+                    "{topic}: rendering example failed ({render_args:?}):\nstdout: {}\nstderr: {}",
                     frame.stdout, frame.stderr
                 );
                 temp.path().join("out/guide_pic.png")

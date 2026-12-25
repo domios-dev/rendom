@@ -1,45 +1,35 @@
-# Places, Axes, and Turns
+# Places, Relations, and Turns
 
-The world is in metres: `+X` is right, `+Y` is to the back, away from the camera, `+Z` is up.
+Place objects by relations (`on`, `left_of`, `front_of`), by screen position (`screen`), or by metre coordinates (`at`).
 
-## Example: standing on, standing beside, turned
+## Example
 
 ```sh
-rendom scene add base class=block size=[2,1.2,0.8] on=floor left_of=pillar gap=1 look=stone --by anna
-rendom scene add top class=block size=[0.8,0.8,0.6] on=base yaw=30 look=warm --by anna
-rendom scene add side class=block size=[0.6,0.6,1] on=floor left_of=base gap=0.2 look=stone --by anna
-rendom scene show top
+rendom scene new --name place_demo --by anna
+rendom scene add keep class=tower size=[8,8,20] on=ground --by anna
+rendom scene add west class=wall size=[6,6,11] on=ground left_of=keep gap=2 yaw=30 --by anna
+rendom scene add person class=person size=[0.5,0.35,1.75] on=ground front_of=keep gap=12 screen='{"x":78,"at":0}' --by anna
 ```
 
 ```json expect
-{"ok": true, "command": "scene show", "data": {"objects": [{"name": "top", "on": "base", "at": [0, 0, 0], "size": [0.8, 0.8, 0.6]}], "written": {"on": "base", "yaw": 30}}}
+{"ok": true, "command": "scene add", "data": {"rev": 4, "check": {"failed": 0}}}
 ```
 
-Say on what and beside what a thing stands; the engine finds the numbers, and everything follows when the neighbour moves. All relations: `rendom guide parts`.
+## Five values
 
-## Placed by the picture: `screen`
+- `on` / `left_of` / `right_of` / `front_of` / `behind`: place against a neighbour (`gap` metres away, `lift` raises above `on`, `aside` `[x,y]` nudges right/back); an unset axis shares the neighbour's centre.
+- `screen`: `{"x": 78, "at": 0}` sets the object's horizontal centre (`0` left to `100` right) at `screen.at`; `front_of`/`behind` sets depth.
+- `yaw`: degrees around vertical `+Z`, counterclockwise seen from above (`+X` right, `+Y` back, `+Z` up).
+- `align` / `inside`: `align: {"back": "keep"}` matches faces or centres; `inside: {"left": 2}` steps inward from the edge of what it stands on.
+- `at`: `[x, y, z]` box **middle** in metres (on height `0`, `z` = half the height); `into: ["rock"]` allows cutting into named neighbours.
 
-```sh
-rendom scene add person class=person size=[0.5,0.35,1.75] on=floor screen='{"x":80,"at":0}' front_of=cube gap=0.5 --by anna
-rendom scene set person.screen.x 70 --by anna
-```
+All values: `rendom guide parts`, `rendom guide changing`, `rendom help scene move`.
 
-```json expect
-{"ok": true, "command": "scene set", "data": {"changed": [{"what": "person.screen.x"}], "moved": [{"name": "person", "because": "person.screen.x"}]}}
-```
+## Picture
 
-- `screen.x`: where the **middle** of the thing is in the picture, 0 (left) to 100 (right). 10 points further left is 10 less.
-- `screen.at`: the time at which this holds, in seconds or as a strike. The thing then stands still in the world; if the camera moves, it leaves this point.
-- `screen` fixes left and right only. How near it stands comes from `front_of`, `behind` or the thing it stands on.
+Run `rendom guide places --picture` to write `places.png` from the example above (the keep, the turned wall on its left, and the foreground person at `x = 78`).
 
-## Placed by numbers: `at`
+## Usual mistake
 
-- `at` is the **middle** of the box, `[x, y, z]`. What stands on height 0 has `z` = half its height.
-- `rendom scene move cube 0.5 0 0 --by anna` moves by metres, whatever holds the thing; a gap or `at` changes.
-
-## Turns
-
-- `yaw`: degrees round the vertical axis, counterclockwise seen from above.
-- Relations count with the box round the turned thing. Two things that go into each other, or one that floats, are refused.
-
-Next: `rendom guide camera`, `rendom guide changing`.
+- Fixing the same axis twice (`place.twice`), or overlapping another object by more than 1 cm (`place.overlap`): `gap: 0` touches cleanly; list intentional cuts in `into`.
+- Expecting `screen.x` to track a moving camera: `screen` holds at `screen.at` only; afterwards the object stays fixed in world space.

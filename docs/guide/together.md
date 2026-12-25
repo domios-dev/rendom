@@ -1,82 +1,36 @@
-# Several in One Scene
+# Working Together in One Scene
 
-Every change has a name (`--by`) and a revision. A clash is refused, never decided silently.
+Let several authors edit one scene safely with optimistic revisions, holds, locks, history, and undo.
 
-## Say which revision you thought about
-
-`rendom scene show` answers with `rev`. Give it back: `--base-rev 12`. If somebody has changed the **same** key since, you get `scene.conflict`; other keys go through, yours and theirs.
-
-```sh fail=4
-rendom scene new --name castle --scene castle.json --by anna
-rendom scene add keep class=tower size=[12,12,40] on=ground --scene castle.json --by anna
-rendom scene set keep.size [12,12,44] --base-rev 2 --scene castle.json --by anna
-rendom scene set keep.yaw 10 --base-rev 2 --scene castle.json --by ben
-rendom scene set keep.size [12,12,36] --base-rev 2 --scene castle.json --by ben
-```
-
-```json expect
-{"ok": false, "command": "scene set", "error": {"code": "scene.conflict", "message": "keep.size: anna wrote [12,12,44] in revision 3, you want [12,12,36]", "next": "rendom scene log --since 2"}}
-```
-
-Look, decide, repeat with the revision that `next` names. `--expect-rev N` refuses if anything at all has changed.
-
-## Hold what you work on
-
-A held thing is neither changed nor moved by others, also not through its neighbour.
-
-```sh fail=6
-rendom scene hold cube --why "finding its place" --by anna
-rendom scene set cube.yaw 20 --by ben
-```
-
-```json expect
-{"ok": false, "command": "scene set", "error": {"code": "scene.held", "message": "cube is held by anna"}}
-```
+## Example
 
 ```sh
-rendom scene hold cube --by anna
-rendom scene release cube --by anna
-```
-
-```json expect
-{"ok": true, "command": "scene release", "data": {"held": []}}
-```
-
-- One key only: `rendom scene hold cube.size --by anna`.
-- `rendom scene lock cube --why "approved"` holds for everybody, until `rendom scene unlock cube`.
-
-## Who did what
-
-```sh
-rendom scene set cube.yaw 20 --by anna
-rendom scene set pillar.yaw 30 --by ben
+rendom scene new --name shared --by anna
+rendom scene add keep class=tower size=[8,8,18] on=ground --by anna
+rendom scene set keep.size.z 24 --base-rev 2 --by anna
+rendom scene set keep.yaw 25 --base-rev 2 --by ben
 rendom scene log --since 2
 ```
 
 ```json expect
-{"ok": true, "command": "scene log", "data": {"rev": 3, "revisions": [{"rev": 3, "by": "ben", "command": "set pillar.yaw 30", "changed": ["changed pillar.yaw from 15 to 30"]}]}}
+{"ok": true, "command": "scene log", "data": {"rev": 4, "revisions": [{"rev": 4, "by": "ben", "command": "set keep.yaw 25"}]}}
 ```
 
-`rendom scene diff 1 3` compares two revisions.
+## Five values
 
-## Go back
+- `--base-rev N`: revision you read from `scene show`; edits to **other** keys merge cleanly, while a clash on the same key refuses (`scene.conflict`); `--expect-rev N` refuses any change at all.
+- `scene hold` / `release`: reserves an object or key (`keep.size`) for `--by NAME`, blocking others (`scene.held`) including indirect moves.
+- `scene lock` / `unlock`: protects an approved object from everyone until unlocked.
+- `scene log` / `diff`: lists revisions (`--since N`), authors, and commands, or compares two revisions (`scene diff 2 4`); works on `--scene clock.json` too.
+- `scene undo`: reverts the last revision (`--to N` jumps to revision `N`) as a new revision so nothing is lost; pass `--including NAME` to undo another author's work (`scene.undo_others`) or `--again` to step further back.
 
-`rendom scene undo` takes back the last revision, `--to N` goes back to revision N. An undo is a new revision, so nothing is lost. What others did since goes only if you name them:
+All values: `rendom help scene undo`, `rendom help scene hold`, `rendom guide errors`.
 
-```sh
-rendom scene set cube.yaw 20 --by anna
-rendom scene set pillar.yaw 30 --by ben
-rendom scene undo --to 1 --including ben --by anna
-```
+## Picture
 
-```json expect
-{"ok": true, "command": "scene undo", "data": {"rev": 4, "changed": [{"what": "pillar.yaw"}]}}
-```
+Run `rendom guide together --picture` to write `together.png` from the example above (before/after comparison of revision 2 and revision 4 after anna's height change and ben's turn merged).
 
-Without `--including` the answer is `scene.undo_others`. A second `undo` right after the first does nothing; `--again` goes one more step back.
+## Usual mistake
 
-If the file was broken by hand (`scene.invalid_json`), `rendom scene undo` brings back the last good revision and keeps the broken text in a file that `broken_text_kept_in` names.
-
-`clock.json` has the same names, log and undo: `rendom scene log --scene clock.json`.
-
-Next: `rendom guide changing`, `rendom guide errors`.
+- Running `scene undo` over another author's revision without `--including` (`scene.undo_others`): check `rendom scene log`, then pass `--including <name>`.
+- Breaking `scene.json` by hand (`scene.invalid_json`): `rendom scene undo` restores the last good revision and saves the broken text under `broken_text_kept_in`.
