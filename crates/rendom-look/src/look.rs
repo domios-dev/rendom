@@ -48,6 +48,69 @@ pub trait Rays {
     fn shadow(&self, g: &mut Graph, rays: BufferId, count: u32) -> BufferId;
     /// The same question, but only pieces that light does not notice stand in the way (`"casts": false` in the scene).
     fn unlit(&self, g: &mut Graph, rays: BufferId, count: u32) -> BufferId;
+    /// Called when the first reflection has been traced and before it is lit: whoever draws something else into mirrors
+    /// takes here what the later passes write over.
+    fn between(&self, _: &mut Graph, _: Between) {}
+}
+
+/// What is known between the light of the first hits and that of the first reflection.
+#[derive(Clone, Copy)]
+pub struct Between {
+    /// The constants of all passes.
+    pub frame: LookFrame,
+    /// Hits of the camera's rays.
+    pub hits: BufferId,
+    /// Hits of the rays that go on from there.
+    pub next: BufferId,
+    /// These rays; length 0: the path has ended.
+    pub rays: BufferId,
+    /// `Path` in slang/look.slang.
+    pub paths: BufferId,
+    /// The fog before the first hits, if it is not in the paths: `w` is the share it lets through.
+    pub veil: BufferId,
+}
+
+/// The lamps, the sky and the fog of a sample, for others that are lit by them, such as dust. The records are those of
+/// slang/look.slang.
+#[derive(Clone, Copy)]
+pub struct Lights {
+    /// The constants of all passes.
+    pub frame: LookFrame,
+    /// `LookStage`.
+    pub stage: BufferId,
+    /// `Spot`.
+    pub spots: BufferId,
+    /// `Lamp`.
+    pub lamps: BufferId,
+    /// `Brief`.
+    pub briefs: BufferId,
+    /// `Cluster`.
+    pub clusters: BufferId,
+}
+
+/// Lets a shader of another crate include the files of slang/.
+pub fn with_library(mut source: ShaderSource) -> ShaderSource {
+    source = source
+        .include_dir(rendom_core::SLANG_FOLDER)
+        .include_dir(SLANG_FOLDER)
+        .with_file("look_params.slang", own_params());
+    for (name, text) in rendom_shading::slang_files() {
+        source = source.with_file(name, text);
+    }
+    source
+}
+
+/// The text of the structs `Own` and `LookStage`.
+fn own_params() -> String {
+    let own = params::slang_file::<Own>("LOOK_OWN");
+    // both sets are made of the same structs, so the second gives only its own
+    let stage = params::slang_file::<LookStage>("LOOK_STAGE");
+    let stage = stage
+        .split("struct LookStage")
+        .nth(1)
+        .map(|body| format!("struct LookStage{}", body.replace("#endif", "")))
+        .unwrap_or_default();
+    own.replace("#endif", &format!("{stage}\n#endif"))
 }
 
 /// One sample of a frame.
@@ -94,6 +157,8 @@ pub struct Seen {
     pub share: BufferId,
     /// The hits of the camera's rays, for the layers and for dust.
     pub hits: BufferId,
+    /// What has lit it.
+    pub lights: Lights,
     /// What the fog did before these hits; only when the film has a last pass of its own.
     pub(crate) fog: Option<BufferId>,
     bounced: BufferId,
@@ -175,6 +240,12 @@ impl Sums {
         }
     }
 
+    /// The part of [`Sums::light`] that came by way of a mirror, `float4` for each pixel, if [`Look::finish`] is to
+    /// spread its single bright dots. Whoever adds such light adds it here as well.
+    pub fn mirrored(&self) -> Option<BufferId> {
+        self.calm.map(|calm| calm.mirrored)
+    }
+
     /// How many rounds of [`Look::sample`] and [`Look::add`] the frame takes, and the `samples` for [`Look::finish`].
     pub fn rounds(&self) -> u32 {
         self.rounds
@@ -184,7 +255,7 @@ impl Sums {
 /// The same fields as `LookFrame` in slang/look.slang.
 #[repr(C)]
 #[derive(Clone, Copy, NoUninit)]
-struct LookFrame {
+pub struct LookFrame {
     eye: Vec3,
     lens: f32,
     right: Vec3,
@@ -668,15 +739,7 @@ impl<'a> Look<'a> {
             return Err(error);
         }
         let library: Vec<(&str, String)> = rendom_shading::slang_files();
-        let own = params::slang_file::<Own>("LOOK_OWN");
-        // both sets are made of the same structs, so the second gives only its own
-        let stage = params::slang_file::<LookStage>("LOOK_STAGE");
-        let stage = stage
-            .split("struct LookStage")
-            .nth(1)
-            .map(|body| format!("struct LookStage{}", body.replace("#endif", "")))
-            .unwrap_or_default();
-        let own = own.replace("#endif", &format!("{stage}\n#endif"));
+        let own = own_params();
         let source = |file: &str| {
             let mut source = ShaderSource::file(format!("{SLANG_FOLDER}/{file}.slang"))
                 .include_dir(rendom_core::SLANG_FOLDER)
@@ -859,6 +922,15 @@ impl<'a> Look<'a> {
             faces,
             timeless,
         })
+    }
+
+    /// The values of a `material.dust` at one moment, `None` for a look of another kind.
+    pub fn dust(&self, name: &Name, state: &FrameState) -> Result<Option<kinds::Dust>, Error> {
+        let look = self.film.scene.looks.get(name);
+        let Some(look) = look.filter(|look| look.kind.as_str() == kinds::DUST) else {
+            return Ok(None);
+        };
+        Ok(Some(kinds::block(name, look, &state.values)?.own.dust))
     }
 
     /// Does the light of resting things repeat from frame to frame at this moment? It does while the camera rests, that
@@ -1194,6 +1266,14 @@ impl<'a> Look<'a> {
             light: w.light,
             share: w.share,
             hits: met.hits[0],
+            lights: Lights {
+                frame,
+                stage: v.stage,
+                spots: v.spots,
+                lamps: w.lamps,
+                briefs: w.briefs,
+                clusters: w.clusters,
+            },
             fog: met.fog,
             bounced: w.bounced,
             dull: w.dull,
@@ -1491,6 +1571,17 @@ impl<'a> Look<'a> {
                 None => geometry.trace(g, rays, size, bounce > 0),
             };
             all_hits.push(hits);
+            if bounce == 1 && start.is_none() {
+                let between = Between {
+                    frame: *frame,
+                    hits: all_hits[0],
+                    next: hits,
+                    rays,
+                    paths,
+                    veil,
+                };
+                geometry.between(g, between);
+            }
             if bounce == 0 && made.is_none() && frame.splits != 0 {
                 Bind::new(g, "recall", &self.ours.recall)
                     .constants("frame", frame)

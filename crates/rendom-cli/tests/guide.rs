@@ -305,6 +305,7 @@ fn overview_fits_one_screen_and_names_capabilities_steps_and_topics() {
             "lights",
             "sky",
             "fog",
+            "dust",
             "backlight",
             "finish",
             "pictures",
@@ -329,7 +330,7 @@ fn overview_fits_one_screen_and_names_capabilities_steps_and_topics() {
         assert_eq!(env["command"], "guide");
         assert_eq!(env["data"]["topic"], "overview");
         assert!(env["data"]["commands"].as_array().is_some_and(|a| !a.is_empty()));
-        assert_eq!(env["data"]["topics"].as_array().unwrap().len(), 25);
+        assert_eq!(env["data"]["topics"].as_array().unwrap().len(), 26);
     }
 }
 
@@ -2126,7 +2127,7 @@ fn collect_discoverable_corpus() -> String {
         corpus.push_str(&out.stdout);
         corpus.push('\n');
     }
-    for builder in ["wall", "round_wall", "scatter"] {
+    for builder in ["wall", "round_wall", "scatter", "dust"] {
         let out = run_rendom(&["guide", "list", "tables", builder], None);
         assert_eq!(out.code, 0);
         corpus.push_str(&out.stdout);
@@ -2812,7 +2813,7 @@ impl LiveDefaults {
         }
 
         // 4. Built-in table builders from `rendom guide list tables <name> --json`.
-        for builder in ["wall", "round_wall", "scatter"] {
+        for builder in ["wall", "round_wall", "scatter", "dust"] {
             let out = run_rendom(&["guide", "list", "tables", builder, "--json"], None);
             assert_eq!(out.code, 0, "guide list tables {builder} failed");
             let env = parse_envelope(&out);
@@ -3007,10 +3008,11 @@ fn topic_default_scopes(topic: &str) -> &'static [&'static str] {
         "lights" => &["key", "rim", "spot", "small"],
         "sky" => &["sky", "moon"],
         "fog" => &["fog"],
+        "dust" => &["dust", "drift"],
         "backlight" => &["key", "fog"],
         "finish" => &["finish"],
         "pictures" => &["wash", "plates", "pencil", "black_plate"],
-        "tables" => &["wall", "round_wall", "scatter"],
+        "tables" => &["wall", "round_wall", "scatter", "dust"],
         "simulate" => &["simulate"],
         "motions" => &["arrival", "fall", "hang", "strike", "swap", "grow", "noise"],
         _ => &["scene", "cli"],

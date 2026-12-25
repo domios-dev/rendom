@@ -1,6 +1,6 @@
 //! How long a pile takes, how large it gets, and how still it lies.
 //!
-//! `cargo run --release -p rendom-sim --features solver --example measure -- <stones> <seconds, 0: until rest> [grip]`
+//! `cargo run --release -p rendom-sim --features solver --example measure_sim -- <stones> <seconds, 0: until rest> [grip]`
 //! Stones fall in a loose block onto a hill with a ring around it, given as a distance field.
 
 use rendom_core::math::{Vec3, add, rotate, sub};
