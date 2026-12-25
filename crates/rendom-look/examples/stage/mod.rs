@@ -115,7 +115,7 @@ pub struct Player<'a> {
 }
 
 /// The geometry at one moment, as the look sees it.
-struct Met<'a>(&'a Now);
+struct Met<'a>(&'a Now, [u32; 2]);
 
 impl Rays for Met<'_> {
     fn trace(&self, g: &mut Graph, rays: BufferId, size: [u32; 2], mirror: bool) -> BufferId {
@@ -125,12 +125,13 @@ impl Rays for Met<'_> {
     }
     fn shadow(&self, g: &mut Graph, rays: BufferId, count: u32) -> BufferId {
         let free = g.temp_buffer("free", 4 * u64::from(count));
-        self.0.shadow(g, rays, free, count);
+        let each = count / (self.1[0] * self.1[1]);
+        self.0.shadow(g, rays, free, self.1, each);
         free
     }
     fn unlit(&self, g: &mut Graph, rays: BufferId, count: u32) -> BufferId {
         let free = g.temp_buffer("bare", 4 * u64::from(count));
-        self.0.unlit(g, rays, free, count);
+        self.0.unlit(g, rays, free, self.1, 1);
         free
     }
 }
@@ -329,7 +330,7 @@ impl<'a> Player<'a> {
                 sample,
                 size,
             };
-            let seen = self.look.sample(&mut g, &moment, rest, sums, &Met(&met))?;
+            let seen = self.look.sample(&mut g, &moment, rest, sums, &Met(&met, size))?;
             self.look.add(&mut g, &seen, sums, &moment)?;
         }
         let done = self

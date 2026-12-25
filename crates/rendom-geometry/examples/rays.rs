@@ -829,7 +829,7 @@ impl<'a> Player<'a> {
                     .write("questions", questions)
                     .threads(threads);
                 let free = g.temp_buffer("free", 4 * pixels);
-                now.shadow(&mut g, questions, free, w * h);
+                now.shadow(&mut g, questions, free, [w, h], 1);
                 let light = g
                     .pass("light", &self.ours[2])
                     .constants("params", &params)

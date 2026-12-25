@@ -164,15 +164,18 @@ impl parts::Geometry for Geometry {
         hits
     }
 
-    fn shadow(&self, passes: &mut Passes, rays: BufferId, count: u32, _: &Moment) -> BufferId {
+    fn shadow(&self, passes: &mut Passes, rays: BufferId, count: u32, moment: &Moment) -> BufferId {
         let free = passes.temp_buffer("free", 4 * u64::from(count));
-        self.now().shadow(passes, rays, free, count);
+        // `ask` gives each pixel the same number of places
+        let each = count / moment.pixels();
+        assert_eq!(count, each * moment.pixels(), "shadow rays of another picture");
+        self.now().shadow(passes, rays, free, moment.size, each);
         free
     }
 
-    fn unlit(&self, passes: &mut Passes, rays: BufferId, count: u32) -> BufferId {
-        let free = passes.temp_buffer("bare", 4 * u64::from(count));
-        self.now().unlit(passes, rays, free, count);
+    fn unlit(&self, passes: &mut Passes, rays: BufferId, moment: &Moment) -> BufferId {
+        let free = passes.temp_buffer("bare", 4 * u64::from(moment.pixels()));
+        self.now().unlit(passes, rays, free, moment.size, 1);
         free
     }
 
