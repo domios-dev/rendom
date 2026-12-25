@@ -81,12 +81,7 @@ pub const COMMANDS: &[Command] = &[Command {
         ErrorDoc {
             code: "quality.unknown",
             failure: Failure::Usage,
-            when: "The quality is none of draft, look and final.",
-        },
-        ErrorDoc {
-            code: "speed.no_light",
-            failure: Failure::Refused,
-            when: "The quality is clay, which has no light to calculate.",
+            when: "The quality is none of draft, look and final; clay has no light to make quicker.",
         },
     ],
     next: "Run the command in the last line, then ask again.",
@@ -496,8 +491,8 @@ fn answer(words: &Words) -> Answer {
     let quality = resolve_quality(Some(named), None)?;
     if quality.way != Way::Full {
         return Err(Error::new(
-            Failure::Refused,
-            "speed.no_light",
+            Failure::Usage,
+            "quality.unknown",
             format!("\"{named}\" has no light that could be made quicker"),
             "ask for the quality the film is finished in; --quality may be left out for that",
         ));
