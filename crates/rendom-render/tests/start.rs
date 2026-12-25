@@ -72,7 +72,14 @@ fn how_long_a_start_takes() {
         if std::env::var("EACH").is_ok() {
             for c in &costs {
                 let ms = |d: Duration| d.as_secs_f64() * 1e3;
-                println!("  {:7.1} {:5} {:7.1} {:5} {}", ms(c.compile), c.compiled, ms(c.pipeline), c.kept, c.name);
+                println!(
+                    "  {:7.1} {:5} {:7.1} {:5} {}",
+                    ms(c.compile),
+                    c.compiled,
+                    ms(c.pipeline),
+                    c.kept,
+                    c.name
+                );
             }
         }
     }

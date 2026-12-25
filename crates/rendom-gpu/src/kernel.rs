@@ -34,6 +34,8 @@ pub(crate) fn descriptor(kind: ParamKind) -> Option<vk::DescriptorType> {
     })
 }
 
+/// Programs before this one kept the bare bytes as `.bin`. Another name keeps the two from spoiling each other's files.
+///
 /// What the driver gave us for a pipeline, if the file still holds just that: a digest stands in front. The driver may
 /// trust these bytes, so it never sees damaged ones; whether they are from it, it finds out itself.
 fn kept(file: &Path) -> Option<Vec<u8>> {
@@ -73,7 +75,7 @@ impl Device {
             .options
             .cache
             .as_ref()
-            .map(|d| d.join(&core.pipeline_key).join(format!("{}.bin", s.hash)));
+            .map(|d| d.join(&core.pipeline_key).join(format!("{}.pipe", s.hash)));
         let old = file.as_deref().and_then(kept).unwrap_or_default();
         unsafe {
             let mut k = KernelInner {

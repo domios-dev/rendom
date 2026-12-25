@@ -280,7 +280,7 @@ fn push_constants_of_every_size_arrive() {
 fn a_damaged_pipeline_file_is_made_anew() {
     let (_one, _) = gpu();
     let text = "RWStructuredBuffer<float> o;\n[shader(\"compute\")] [numthreads(1, 1, 1)]\nvoid main(uint3 i : SV_DispatchThreadID) { o[i.x] = sin(o[i.x] * 0.8125); }\n";
-    let name = format!("{}.bin", kernel(text).unwrap().hash());
+    let name = format!("{}.pipe", kernel(text).unwrap().hash());
     let folders = std::fs::read_dir(rendom_shader::default_cache_dir().join("pipelines")).unwrap();
     // one folder for each driver that was ever here; the newest file is ours
     let files = folders.map(|folder| folder.unwrap().path().join(&name));

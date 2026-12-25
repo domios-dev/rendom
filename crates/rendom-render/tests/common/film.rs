@@ -12,13 +12,18 @@ pub struct Film {
 }
 
 impl Film {
-    /// Writes its shaders. The path plays no part in an identity.
+    /// Writes its shaders into a new folder. The path plays no part in an identity.
     pub fn folder(&self) -> tempfile::TempDir {
         let folder = tempfile::tempdir().unwrap();
-        for (name, text) in &self.files {
-            std::fs::write(folder.path().join(name), text).unwrap();
-        }
+        self.write(folder.path());
         folder
+    }
+
+    /// Writes its shaders over those of a film before it.
+    pub fn write(&self, folder: &std::path::Path) {
+        for (name, text) in &self.files {
+            std::fs::write(folder.join(name), text).unwrap();
+        }
     }
 }
 
