@@ -266,6 +266,15 @@ fn the_same_values_give_the_same_table_and_whoever_is_not_asked_stays() {
     }
 }
 
+/// A roof slate: a grain in it is as wide as asked, and as thick as the slate.
+#[test]
+fn a_thin_plate_breaks_into_as_many_parts_as_its_face_has_grains() {
+    let slate = blocks(1).with("full_size", Column::Vec3(vec![[2.0, 0.04, 1.0]]));
+    let how = Fracture { grain: 0.25, ..Fracture::default() };
+    let parts = fracture(&slate, &[], object(), &how, &|_| true).unwrap().table.rows();
+    assert!((24..=40).contains(&parts), "{parts} instead of 32");
+}
+
 #[test]
 fn a_blow_throws_the_near_ones_first_and_fastest() {
     let table = broken(&blocks(20), &[], Way::Bodies).table;

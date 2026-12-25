@@ -1,7 +1,7 @@
 """Makes operators.scene.json by the commands a film maker would type: a wall breaks, its parts glow and cool, flow round
 a ball and are drawn onto it. Pebbles lie on the ball from the beginning.
 
-    py films/operators/make.py [path of the program]        run it anywhere; it writes into its own folder
+    py examples/operators/make.py [path of the program]        run it anywhere; it writes into its own folder
 """
 import json, os, subprocess, sys
 from pathlib import Path

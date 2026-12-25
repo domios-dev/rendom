@@ -240,6 +240,13 @@ type Plane = (V, f64);
 struct Solid(Vec<(Plane, Vec<V>)>);
 
 impl Solid {
+    /// How much room a part of a grain takes: in a plate it is no thicker than the plate.
+    fn room(&self) -> impl Fn(f64) -> f64 + use<> {
+        let [low, high] = self.bounds();
+        let size = minus(high, low);
+        move |grain| size.iter().map(|side| side.min(grain)).product()
+    }
+
     fn block(half: V) -> Self {
         let mut faces = Vec::with_capacity(6);
         for axis in 0..3 {
@@ -699,7 +706,8 @@ fn parts(block: &PieceRest, body: Option<&Body>, how: &Fracture) -> Result<Vec<P
             let asked: Vec<V> = std::iter::from_fn(|| Some(inside(&whole, &mut dice)))
                 .take(tries)
                 .collect();
-            let shares = asked.iter().map(|place| grain_at(*place).powi(-3));
+            let room = whole.room();
+            let shares = asked.iter().map(|place| 1.0 / room(grain_at(*place)));
             let share = shares.sum::<f64>() / tries as f64;
             let count = (whole.volume() * share).round().max(1.0);
             if count > MOST_PARTS as f64 {
@@ -839,6 +847,7 @@ fn strewn(
     dice: &mut Dice,
 ) -> Vec<V> {
     let tries = 1 + ((1.0 - uneven) * 11.0).round() as usize;
+    let room = solid.room();
     let mut places: Vec<V> = Vec::with_capacity(count);
     while places.len() < count {
         let mut best: Option<(f64, V)> = None;
@@ -846,7 +855,7 @@ fn strewn(
             // of large grains fewer are wanted: ask again, but not for ever
             let mut place = inside(solid, dice);
             for _ in 0..200 {
-                if dice.unit() <= (least / grain_at(place)).powi(3) {
+                if dice.unit() <= room(least) / room(grain_at(place)) {
                     break;
                 }
                 place = inside(solid, dice);
