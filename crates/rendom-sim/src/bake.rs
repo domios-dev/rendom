@@ -337,6 +337,7 @@ fn hits_file(plan: &Plan, hits: Table, source: Digest) -> TableFile {
             digest: source,
         },
         columns: hits,
+        shapes: Vec::new(),
     }
 }
 

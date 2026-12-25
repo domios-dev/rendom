@@ -10,13 +10,14 @@
 //! | `48..48+len` | UTF-8 JSON [`TableHeader`] |
 //! | `..data_start` | `0x00` padding to a 16-byte boundary |
 //! | `data_start..` | little-endian column arrays at 16-byte-aligned offsets |
+//! | after them | the shapes, if the table has any, see [`TableShapes`] |
 //!
 //! Every numeric value is stored in little-endian byte order without gaps inside a column:
 //! `u32`/`i32`/`f32` = 4 bytes, `vec3` = 12 bytes, `vec4`/`turn` = 16 bytes.
 //! A damaged, truncated, or trailing-garbage file is refused completely before returning any data.
 
 use crate::scene::{TableFile, TableMaker};
-use rendom_core::{Column, Digest, Error, Failure, Kind, Name, Table};
+use rendom_core::{Column, Digest, Error, Failure, Kind, Name, Shape, Table, Whole};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -63,6 +64,106 @@ pub struct TableHeader {
     pub rows: u64,
     /// Columns stored in the payload section.
     pub columns: Vec<TableColumnInfo>,
+    /// The shapes behind the last column. A table without shapes has not even this key, so its file is as ever.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shapes: Option<TableShapes>,
+}
+
+/// Where the shapes lie. First 12 words of 32 bits for each: number of faces; one bit for each face that is a cut; 0, or
+/// one more than the number of the whole; its place and size; bevel, depth and share of the chips, each no number if the
+/// stone of the look says it. Then all faces, four numbers each.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableShapes {
+    /// How many.
+    pub count: u64,
+    /// Faces of all together.
+    pub faces: u64,
+    /// Byte offset from `data_start`, 16-byte aligned.
+    pub offset: u64,
+    /// SHA-256 of these bytes.
+    pub sha256: Digest,
+    /// Their names, one for each; empty if none has one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<String>,
+}
+
+/// Words of a shape before its faces.
+const SHAPE_WORDS: usize = 12;
+
+impl TableShapes {
+    fn bytes(&self) -> Option<u64> {
+        let heads = self.count.checked_mul(4 * SHAPE_WORDS as u64)?;
+        heads.checked_add(self.faces.checked_mul(16)?)
+    }
+}
+
+fn write_shapes(shapes: &[Shape], data: &mut Vec<u8>) -> Result<(), Error> {
+    for shape in shapes {
+        let mut cut = 0_u32;
+        for face in &shape.cut {
+            cut |= 1_u32.checked_shl(*face).ok_or_else(|| {
+                Error::new(
+                    Failure::Refused,
+                    "shape.cut",
+                    format!("`cut` names face {face}, a shape has at most 32"),
+                    "count the faces from 0, in the order of `faces`",
+                )
+            })?;
+        }
+        let of = shape.of;
+        let mut words = vec![shape.faces.len() as u32, cut, of.map_or(0, |of| of.shape + 1)];
+        let place = of.map_or([0.0; 6], |of| {
+            let ([a, b, c], [d, e, f]) = (of.place, of.size);
+            [a, b, c, d, e, f]
+        });
+        let edges = [shape.bevel, shape.chip_depth, shape.chip_share].map(|x| x.unwrap_or(f32::NAN));
+        words.extend(place.iter().chain(&edges).map(|x| x.to_bits()));
+        data.extend(words.iter().flat_map(|word| word.to_le_bytes()));
+    }
+    let faces = shapes.iter().flat_map(|shape| shape.faces.iter().flatten());
+    data.extend(faces.flat_map(|x| x.to_le_bytes()));
+    Ok(())
+}
+
+/// `None`: the numbers of faces do not add up, or the names do not.
+fn read_shapes(info: &TableShapes, bytes: &[u8]) -> Option<Vec<Shape>> {
+    let words = |bytes: &[u8]| -> Vec<u32> {
+        let four = |b: &[u8]| u32::from_le_bytes(b.try_into().expect("4 bytes"));
+        bytes.chunks(4).map(four).collect()
+    };
+    let (heads, faces) = bytes.split_at(4 * SHAPE_WORDS * info.count as usize);
+    let mut faces = faces.chunks(16).map(|face| {
+        let face = words(face);
+        std::array::from_fn(|i| f32::from_bits(face[i]))
+    });
+    if !(info.names.is_empty() || info.names.len() as u64 == info.count) {
+        return None;
+    }
+    let mut shapes = Vec::with_capacity(info.count as usize);
+    for (n, head) in heads.chunks(4 * SHAPE_WORDS).enumerate() {
+        let head = words(head);
+        let number = |i: usize| f32::from_bits(head[i]);
+        let own: Vec<[f32; 4]> = faces.by_ref().take(head[0] as usize).collect();
+        if own.len() != head[0] as usize {
+            return None;
+        }
+        let given = |i: usize| Some(number(i)).filter(|x| !x.is_nan());
+        shapes.push(Shape {
+            name: info.names.get(n).cloned().unwrap_or_default(),
+            faces: own,
+            bevel: given(9),
+            chip_depth: given(10),
+            chip_share: given(11),
+            cut: (0..32).filter(|face| head[1] >> face & 1 == 1).collect(),
+            of: head[2].checked_sub(1).map(|shape| Whole {
+                shape,
+                place: std::array::from_fn(|i| number(3 + i)),
+                size: std::array::from_fn(|i| number(6 + i)),
+            }),
+        });
+    }
+    faces.next().is_none().then_some(shapes)
 }
 
 fn align16(n: usize) -> Option<usize> {
@@ -142,11 +243,30 @@ pub fn encode_rtab(table: &TableFile) -> Result<Vec<u8>, Error> {
         });
     }
 
+    let shapes = match table.shapes.is_empty() {
+        true => None,
+        false => {
+            data.resize(data.len().next_multiple_of(TABLE_ALIGN), 0);
+            let start = data.len();
+            write_shapes(&table.shapes, &mut data)?;
+            let named = table.shapes.iter().any(|shape| !shape.name.is_empty());
+            let names = table.shapes.iter().filter(|_| named).map(|shape| shape.name.clone());
+            Some(TableShapes {
+                count: table.shapes.len() as u64,
+                faces: table.shapes.iter().map(|shape| shape.faces.len() as u64).sum(),
+                offset: start as u64,
+                sha256: Digest::of(&data[start..]),
+                names: names.collect(),
+            })
+        }
+    };
+
     let header = TableHeader {
         schema: TABLE_BIN_SCHEMA.to_owned(),
         maker: table.maker.clone(),
         rows: rows as u64,
         columns,
+        shapes,
     };
     let hdr_bytes = serde_json::to_vec(&header).map_err(|e| {
         Error::new(
@@ -293,6 +413,18 @@ pub fn decode_rtab_header(file: &str, bytes: &[u8]) -> Result<(TableHeader, usiz
         cursor = col_end;
     }
 
+    if let Some(shapes) = &header.shapes {
+        let end = shapes.bytes().and_then(|bytes| shapes.offset.checked_add(bytes));
+        if align16_u64(cursor) != Some(shapes.offset) || end.is_none_or(|end| end > payload_len) {
+            return Err(damaged(file, "the shapes lie outside the file or in a column"));
+        }
+        let gap = data_start + cursor as usize..data_start + shapes.offset as usize;
+        if bytes[gap].iter().any(|&b| b != 0) {
+            return Err(damaged(file, "padding before the shapes contains non-zero bytes"));
+        }
+        cursor = end.expect("it was there");
+    }
+
     if cursor != payload_len {
         return Err(damaged(
             file,
@@ -331,10 +463,21 @@ pub fn decode_rtab(file: &str, bytes: &[u8]) -> Result<TableFile, Error> {
         })?;
         table.columns.insert(col.name.clone(), decoded);
     }
+    let shapes = match &header.shapes {
+        None => Vec::new(),
+        Some(info) => {
+            let own = &data[info.offset as usize..];
+            if Digest::of(own) != info.sha256 {
+                return Err(damaged(file, "the shapes do not fit their SHA-256 digest"));
+            }
+            read_shapes(info, own).ok_or_else(|| damaged(file, "the shapes and their faces do not add up"))?
+        }
+    };
     Ok(TableFile {
         schema: header.schema,
         maker: header.maker,
         columns: table,
+        shapes,
     })
 }
 

@@ -4,7 +4,7 @@
 //! object, one file for equal values, `table.stale` when something has changed. The same values give the same bytes.
 
 use crate::measure::number;
-use crate::{refused, unknown};
+use crate::{puffs, refused, unknown};
 use rendom_core::random::{of_element, unit};
 use rendom_core::time::TICKS_PER_SECOND;
 use rendom_core::{Column, Digest, Error, Knob, Setting, Shape, Table};
@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
+use std::path::Path;
 
 /// A table that the engine can make.
 pub struct Builtin {
@@ -25,7 +26,7 @@ pub struct Builtin {
 }
 
 /// All of them.
-pub const BUILTINS: [Builtin; 5] = [
+pub const BUILTINS: [Builtin; 6] = [
     Builtin {
         name: "wall",
         about: "Stones in rows that fill the size: one straight wall, or with `thick` a square tower of four walls",
@@ -59,6 +60,13 @@ pub const BUILTINS: [Builtin; 5] = [
         about: "Up to millions of points in the size, for a look of the kind material.dust: dusty air, snow, embers, spray",
         knobs: dust_knobs,
         make: dust,
+        shapes: None,
+    },
+    Builtin {
+        name: "puffs",
+        about: "Dust that rises where the stones of a simulation strike, more where they strike harder; needs `rendom bake`; with.on_hits names it, left out it is the only one",
+        knobs: puffs::knobs,
+        make: |_| unreachable!("made from hits"),
         shapes: None,
     },
 ];
@@ -152,7 +160,9 @@ impl Builtin {
     fn settings(&self, with: &Map<String, Value>) -> Result<BTreeMap<String, f64>, Error> {
         let knobs = self.knobs();
         let mut errors = Vec::new();
-        for name in with.keys().filter(|name| !knobs.iter().any(|knob| knob.name == **name)) {
+        // what dust is made from is no number
+        let known = |name: &str| self.name == "puffs" && [puffs::ON_HITS, puffs::HITS, puffs::MIDDLE].contains(&name);
+        for name in with.keys().filter(|name| !known(name) && !knobs.iter().any(|knob| knob.name == **name)) {
             let known = knobs.iter().map(|knob| knob.name.as_ref());
             errors.push(unknown("knob", name, known, format!("rendom guide list tables {}", self.name)));
         }
@@ -188,7 +198,8 @@ pub(crate) fn asked(name: &str, with: &Map<String, Value>) -> Result<Asked, Erro
 }
 
 /// Makes the table if its maker is one of the engine's.
-pub(crate) fn make(maker: &str, parameters: &BTreeMap<String, Value>) -> Option<Result<Table, Error>> {
+/// `folder` is that of the scene, where the hits of a simulation lie.
+pub(crate) fn make(maker: &str, parameters: &BTreeMap<String, Value>, folder: Option<&Path>) -> Option<Result<Table, Error>> {
     let name = maker.strip_prefix(MARK)?;
     let work = || {
         let builtin = Builtin::named(name)?;
@@ -200,7 +211,7 @@ pub(crate) fn make(maker: &str, parameters: &BTreeMap<String, Value>) -> Option<
             given.fits_frame()?;
         }
         let rough = given.count_at_most(name);
-        let most = if name == "dust" { MOST_POINTS } else { MOST };
+        let most = if matches!(name, "dust" | "puffs") { MOST_POINTS } else { MOST };
         if rough > most as f64 {
             return Err(refused(
                 "table.too_many",
@@ -208,7 +219,11 @@ pub(crate) fn make(maker: &str, parameters: &BTreeMap<String, Value>) -> Option<
                 "take larger stones, or fewer",
             ));
         }
-        Ok((builtin.make)(&given))
+        match folder {
+            _ if name != "puffs" => Ok((builtin.make)(&given)),
+            Some(folder) => puffs::make(&given, folder, parameters),
+            None => unreachable!("a scene with puffs has a folder"),
+        }
     };
     Some(work())
 }
@@ -248,18 +263,18 @@ pub fn pointed_frame(
     Ok((table_of(pieces, false), shapes))
 }
 
-struct Given {
+pub(crate) struct Given {
     size: [f64; 3],
     settings: BTreeMap<String, f64>,
 }
 
 impl Given {
-    fn get(&self, knob: &str) -> f64 {
+    pub(crate) fn get(&self, knob: &str) -> f64 {
         self.settings[knob]
     }
 
     /// Chance number `which` of thing `id`, from 0 to 1.
-    fn chance(&self, id: usize, which: u32) -> f64 {
+    pub(crate) fn chance(&self, id: usize, which: u32) -> f64 {
         f64::from(unit(of_element(of_element(self.get("seed") as u32, id as u32), which)))
     }
 
@@ -298,7 +313,7 @@ impl Given {
         if name == "window_frame" {
             return 4.0 * h / self.get("course") + 8.0;
         }
-        if name == "dust" {
+        if matches!(name, "dust" | "puffs") {
             return self.get("count");
         }
         if name == "scatter" {
@@ -683,7 +698,7 @@ mod tests {
     fn table(name: &str, size: [f64; 3], with: Value) -> Table {
         let (maker, _, mut values) = asked(name, with.as_object().unwrap()).unwrap();
         values.insert("size".into(), size.map(number).to_vec().into());
-        make(&maker, &values).unwrap().unwrap()
+        make(&maker, &values, None).unwrap().unwrap()
     }
 
     /// Grains lie in the size, gather in clouds when asked to, and the same values give the same table.

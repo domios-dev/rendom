@@ -1141,7 +1141,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["scene", "hold"],
         topic: "together",
-        summary: "Keep others off a thing or one key while you work on it; others get your name.",
+        summary: "Keep others off a thing or one key while you work on it.",
         usage: "rendom scene hold NAME[.KEY] [--why TEXT] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE]",
         args: &[
             Arg {
@@ -1220,7 +1220,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["scene", "lock"],
         topic: "together",
-        summary: "Nobody changes this any more, you included, until it is unlocked.",
+        summary: "Nobody changes this until it is unlocked, you included.",
         usage: "rendom scene lock NAME[.KEY] --why TEXT --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE]",
         args: &[
             Arg {
@@ -1364,7 +1364,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["scene", "undo"],
         topic: "together",
-        summary: "Go back one revision or to an earlier one; this is a new revision. Repairs a broken file.",
+        summary: "Go back to an earlier revision, as a new one. Repairs a broken file.",
         usage: "rendom scene undo [--to N] [--including NAMES] [--again] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
         args: &[
             Arg {
@@ -1413,7 +1413,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["scene", "letters", "add"],
         topic: "letters",
-        summary: "Add a line of words as a solid thing or a flat sign.",
+        summary: "Add solid words or a flat sign.",
         usage: "rendom scene letters add NAME text=\"...\" height=METRES [KEY=VALUE...] --by NAME [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
         args: &[
             Arg {

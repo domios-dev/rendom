@@ -5,15 +5,15 @@
 //! the size of the object. So a table cannot be old without being noticed, and equal copies share
 //! one file by themselves. Only the script itself counts, not what it imports.
 
-use crate::builtin;
+use crate::{builtin, puffs};
 use crate::measure::number;
 use crate::part::SEED;
 use crate::unfold::{Unfolded, unfold_value};
 use crate::{entries, name_of, refused, unknown};
 use rendom_core::random::of_element;
-use rendom_core::{Column, Digest, Error, Failure, Table, Tick, When};
+use rendom_core::{Column, Digest, Error, Failure, Shape, Table, Tick, When};
 use rendom_scene::{
-    Build, CameraKey, Object, Scene, Shot, TABLE_BIN_SCHEMA, TableFile, TableMaker, other_spelling,
+    Build, CameraKey, Object, Scene, Shot, TABLE_BIN_SCHEMA, TableFile, TableMaker, other_spelling, shapes_twice,
     path_fault, read_table_ref,
 };
 use serde_json::{Map, Value, json};
@@ -163,7 +163,7 @@ impl Unfolded {
                 ));
                 continue;
             };
-            match self.maker(name, made_by, *size, &mut scripts) {
+            match self.maker(name, made_by, *size, &mut scripts).and_then(|maker| self.with_hits(name, object, maker)) {
                 Ok(maker) => {
                     let key = maker.digest.to_string()[..16].to_owned();
                     wanted.insert(name.to_owned(), Wanted { maker, key });
@@ -247,6 +247,48 @@ impl Unfolded {
             parameters,
             digest,
         })
+    }
+
+    /// The recipe of dust that rises where stones strike holds the hits it is made from.
+    fn with_hits(&self, name: &str, object: &Map<String, Value>, maker: TableMaker) -> Result<TableMaker, Error> {
+        if maker.script != "builtin:puffs" {
+            return Ok(maker);
+        }
+        let object = Value::Object(object.clone());
+        let known = puffs::simulations(&self.scene);
+        let named = object.pointer("/build/table/made_by/with/on_hits").and_then(Value::as_str);
+        let simulation = named.ok_or_else(|| {
+            let next = format!("write with.on_hits, one of: {}", known.join(", "));
+            refused("knob.outside", format!("{name}: \"on_hits\" is missing, the simulation whose stones raise the dust"), next)
+        })?;
+        puffs::same_moment(&self.scene, &object, simulation)?;
+        let of = |hits: Value| -> Result<TableMaker, Error> {
+            let mut parameters = maker.parameters.clone();
+            // the box is only for finding it; the dust lies where the hits are
+            parameters.remove("size");
+            parameters.insert(puffs::ON_HITS.into(), simulation.into());
+            parameters.insert(puffs::HITS.into(), hits);
+            parameters.insert(puffs::MIDDLE.into(), puffs::middle(&object)?);
+            let text = json!(parameters).to_string();
+            let digest = Digest::of_parts([("recipe", &b"puffs 1"[..]), ("parameters", text.as_bytes())]);
+            Ok(TableMaker { script: maker.script.clone(), parameters, digest })
+        };
+        if let Some(hits) = puffs::hits_of(self.folder()?, simulation)? {
+            return of(hits);
+        }
+        // On a machine without the bake the table that lies there is still good, and `rendom bake` can begin with it.
+        let lines = self.tables.as_object().into_iter().flat_map(Map::values);
+        let files = lines.filter_map(|line| line.get("file")?.as_str()).filter(|file| stem_of(file) == Some(&stem(name)));
+        for file in files {
+            let there = self.file_in(file).ok().and_then(|bytes| TableFile::read_bytes(file, &bytes).ok());
+            if let Some(there) = there {
+                let same = of(there.maker.parameters.get(puffs::HITS).cloned().unwrap_or_default())?;
+                if same.digest == there.maker.digest {
+                    return Ok(same);
+                }
+            }
+        }
+        Err(refused("cache.missing", format!("{name}: \"{simulation}\" is not baked, so nobody knows where its stones strike"), "rendom bake --scene scene.json"))
     }
 
     /// File and digest on the line of the list `tables` with this key.
@@ -354,7 +396,7 @@ impl Unfolded {
     }
 
     /// All table files of the scene, by the names of their objects. All mistakes come at once.
-    pub(crate) fn read_tables(&self) -> Result<BTreeMap<String, Table>, Error> {
+    pub(crate) fn read_tables(&self) -> Result<BTreeMap<String, Stored>, Error> {
         self.read_tables_except(&BTreeSet::new())
     }
 
@@ -362,7 +404,7 @@ impl Unfolded {
     pub(crate) fn read_tables_except(
         &self,
         skip: &BTreeSet<String>,
-    ) -> Result<BTreeMap<String, Table>, Error> {
+    ) -> Result<BTreeMap<String, Stored>, Error> {
         let mut tables = BTreeMap::new();
         let mut errors = Vec::new();
         let mut shared: BTreeMap<String, Table> = BTreeMap::new();
@@ -377,7 +419,7 @@ impl Unfolded {
             match table {
                 Ok(table) => {
                     shared.entry(wanted.key).or_insert_with(|| table.clone());
-                    tables.insert(name, table);
+                    tables.insert(name, table.into());
                 }
                 Err(error) => errors.push(self.at(error, &name)),
             }
@@ -408,11 +450,31 @@ impl Unfolded {
                 read_table_ref(name, &self.file, file, digest, &mut |rel| self.file_in(rel))
             };
             match read() {
-                Ok(table) => drop(tables.insert(name.to_owned(), table.columns)),
+                Ok(own) => {
+                    let scene = object["build"].get("shapes").and_then(Value::as_array).map_or(0, Vec::len);
+                    if let Some(error) = shapes_twice(name, file, &own.shapes, scene) {
+                        errors.push(self.at(error, name));
+                    }
+                    tables.insert(name.to_owned(), Stored { table: own.columns, shapes: own.shapes });
+                }
                 Err(error) => errors.push(self.at(error, name)),
             }
         }
         Error::all(errors).map_or(Ok(tables), Err)
+    }
+}
+
+/// What a table file holds for an object.
+#[derive(Debug, Clone)]
+pub(crate) struct Stored {
+    pub table: Table,
+    /// Empty: those of the scene count, if it has any.
+    pub shapes: Vec<Shape>,
+}
+
+impl From<Table> for Stored {
+    fn from(table: Table) -> Self {
+        Self { table, shapes: Vec::new() }
     }
 }
 
@@ -541,7 +603,7 @@ impl Plan {
 
         let mut tables = BTreeMap::new();
         for job in &self.jobs {
-            if let Some(columns) = builtin::make(&job.maker.script, &job.maker.parameters) {
+            if let Some(columns) = builtin::make(&job.maker.script, &job.maker.parameters, self.unfolded.folder().ok()) {
                 let columns = columns.map_err(|mut error| {
                     error.message = format!("{}: {}", job.objects.join(", "), error.message);
                     error
@@ -600,7 +662,7 @@ impl Plan {
     pub fn build_builtins_in_memory(&self) -> Result<BTreeMap<String, Table>, Error> {
         let mut out = BTreeMap::new();
         for job in &self.jobs {
-            if let Some(columns) = builtin::make(&job.maker.script, &job.maker.parameters) {
+            if let Some(columns) = builtin::make(&job.maker.script, &job.maker.parameters, self.unfolded.folder().ok()) {
                 let columns = columns.map_err(|mut error| {
                     error.message = format!("{}: {}", job.objects.join(", "), error.message);
                     error
@@ -630,7 +692,7 @@ impl Plan {
             let columns = &tables[&job.maker.digest].columns;
             job.objects
                 .iter()
-                .map(|name| (name.clone(), columns.clone()))
+                .map(|name| (name.clone(), columns.clone().into()))
         });
         let layout = only.with_tables(own.collect())?;
         let default = rendom_core::Name::new("default")?;
@@ -724,6 +786,7 @@ fn finished(job: &Job, mut columns: Table) -> Result<TableFile, Error> {
         schema: TABLE_BIN_SCHEMA.into(),
         maker: job.maker.clone(),
         columns,
+        shapes: Vec::new(),
     })
 }
 

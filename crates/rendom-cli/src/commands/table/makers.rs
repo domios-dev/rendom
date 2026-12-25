@@ -265,11 +265,11 @@ fn break_it(rest: &[String], words: &Words) -> Answer {
             operators.push(node);
         }
     }
-    let made = Made::new(name, "rendom table break", turned.json(), table)?;
-    let build = json!({"kind": "pieces", "table": made.table(), "shapes": broken.shapes, "operators": operators});
+    let made = Made::new(name, "rendom table break", turned.json(), table, broken.shapes)?;
+    let build = json!({"kind": "pieces", "table": made.table(), "operators": operators});
     let dry_run = words.has("--dry-run");
     let mut data = json!({
-        "dry_run": dry_run, "scene": shown(&words.scene), "object": name, "parts": parts, "stones": stones, "broken": struck, "shapes": broken.shapes.len(),
+        "dry_run": dry_run, "scene": shown(&words.scene), "object": name, "parts": parts, "stones": stones, "broken": struck, "shapes": made.file.shapes.len(),
         "largest": (f64::from(largest) * 1e3).round() / 1e3, "knobs": turned.json(), "revision": rev,
     });
     if dry_run {
@@ -342,6 +342,7 @@ impl Made {
         script: &str,
         parameters: BTreeMap<String, Value>,
         columns: Table,
+        shapes: Vec<Shape>,
     ) -> Result<Self, Error> {
         let maker = TableMaker {
             script: script.into(),
@@ -356,6 +357,7 @@ impl Made {
             schema: TABLE_BIN_SCHEMA.into(),
             maker,
             columns,
+            shapes,
         };
         let digest = Digest::of(&file.to_rtab_bytes()?).to_string();
         Ok(Self {
@@ -505,6 +507,7 @@ pub(super) fn lay(
         "rendom table make --builtin scatter",
         knobs.clone(),
         table,
+        Vec::new(),
     )?;
     let round = |v: [f32; 3]| v.map(|x| (f64::from(x) * 1e4).round() / 1e4);
     given.insert(

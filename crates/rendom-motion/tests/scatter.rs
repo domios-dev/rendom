@@ -71,6 +71,23 @@ fn points_lie_on_the_surface_and_evenly() {
     }
 }
 
+/// Two stones on each other, the upper one set back: things lie on the step if there is room for half of them.
+#[test]
+fn nothing_lies_on_a_ledge_that_is_too_narrow() {
+    let on_the_step = |deep: f32| {
+        let table = Table::default()
+            .with("id", Column::U32(vec![0, 1]))
+            .with("rest_place", Column::Vec3(vec![[0.0, 0.0, 0.5], [0.0, deep, 1.5]]))
+            .with("full_size", Column::Vec3(vec![[4.0, 1.0, 1.0]; 2]));
+        let still = table.pieces(object()).unwrap();
+        let how = Scatter { amount: Amount::Dense(300.0), radius: 0.1, up: 0.9, ..Scatter::default() };
+        let points = on_pieces(&still, (&[], &[]), &[], &how).unwrap();
+        points.vec3s("rest_place").unwrap().iter().filter(|place| place[2] < 1.5).count()
+    };
+    assert_eq!(on_the_step(0.04), 0);
+    assert!(on_the_step(0.3) > 150, "{}", on_the_step(0.3));
+}
+
 #[test]
 fn a_ball_has_a_flat_top_to_the_eye() {
     let how = Scatter { amount: Amount::Dense(200.0), up: 1.0, ..Scatter::default() };

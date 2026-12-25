@@ -452,9 +452,13 @@ pub fn on_pieces(
         let place = add(a, add(scale(sub(b, a), u), scale(sub(c, a), v)));
         let out = normalize(cross(sub(b, a), sub(c, a)));
         let above = add(place, scale(out, 0.01));
-        let inside =
-            |other: u32| other != row && holds(&all[other as usize], body(other as usize), above);
-        let covered = near.of(above).iter().any(|other| inside(*other));
+        let inside = |place: Vec3| {
+            let mut here = near.of(place).iter().map(|other| *other as usize);
+            here.any(|other| other != row as usize && holds(&all[other], body(other), place))
+        };
+        // Free is also the room beside it, or things would stick to a wall on ledges of a few millimetres.
+        let beside = across(out).map(|way| scale(way, 0.5 * how.radius));
+        let covered = inside(above) || beside.iter().any(|way| inside(add(above, *way)) || inside(sub(above, *way)));
         let roofed = over.as_ref().is_some_and(|over| {
             let mut above_it = over.of([place[0], place[1], 0.0]).iter();
             above_it.any(|other| *other != row && stands_over(&all[*other as usize], above))
