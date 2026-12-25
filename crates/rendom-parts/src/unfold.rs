@@ -496,6 +496,16 @@ impl Work {
     }
 
     fn run(mut self, scene: &Value) -> Result<Unfolded, Error> {
+        let own;
+        let scene = match scene.get("models") {
+            None => scene,
+            Some(_) => {
+                let mut changed = scene.clone();
+                crate::stones::unfold_models(&mut changed)?;
+                own = changed;
+                &own
+            }
+        };
         let parts = read_parts(scene)?;
         if scene
             .get("objects")

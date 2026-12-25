@@ -609,9 +609,8 @@ fn a_copy_comes_apart_by_one_command() {
     towers["build"] = json!({"kind": "copies", "of": ["tower"], "table": {"id": {"u32": [5, 6]}, "rest_place": {"vec3": [[-4, 0, -2], [4, 0, -2]]},
         "scale": {"f32": [1, 0.5]}, "lean": {"vec3": [[0, 0, 0], [0.1, 0, 0]]}}});
     // the top is a wedge, which goes along into the pieces
-    let wedge = rendom_parts::STONES.iter().find(|stone| stone.name == "wedge").unwrap();
     let mut top = thing("top", [1.0, 1.0, 2.0], [0.0, 0.0, 3.0]);
-    top["build"] = json!({"kind": "pieces", "shapes": [wedge.shape(&Default::default()).unwrap()],
+    top["build"] = json!({"kind": "pieces", "shapes": [{"stone": "wedge"}],
         "table": {"id": {"u32": [1]}, "rest_place": {"vec3": [[0, 0, 0]]}, "full_size": {"vec3": [[1, 1, 2]]}, "shape": {"u32": [1]}}});
     let scene = json!({"schema": "rendom.scene/1", "name": "t", "frame": [9, 16], "seed": 3,
         "models": {"tower": [thing("foot", [1.0, 1.0, 2.0], [0.0, 0.0, 1.0]), top]},
@@ -632,11 +631,12 @@ fn a_copy_comes_apart_by_one_command() {
     assert_eq!(code, 0, "{done}");
     assert_eq!(done["data"]["objects"], json!(["towers_apart_1", "towers_apart_2"]));
 
-    // two words that only the layout knows
+    // two words that only the layout knows, and the name of a stone
     let mut plain: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     for object in plain["objects"].as_array_mut().unwrap() {
         object.as_object_mut().unwrap().retain(|key, _| key != "hangs" && key != "into");
     }
+    rendom_parts::unfold_stones(&mut plain).unwrap();
     let solved = folder.path().join("plain.json");
     std::fs::write(&solved, plain.to_string()).unwrap();
     let scene = Scene::load_file(&solved).unwrap();
