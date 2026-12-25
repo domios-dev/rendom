@@ -3,7 +3,7 @@
 
 use crate::commands::drawn::{identities, in_words};
 use crate::commands::probe::{SCENE, TIME};
-use crate::commands::scene::{
+use crate::commands::scene::{TRIES, let_others_pass,
     BASE_REV, BY, DRY_RUN, EXPECT_REV, logged, made_already, refused, short, told_already,
 };
 use crate::commands::words::{Words, file, of_store, quoted};
@@ -491,7 +491,6 @@ fn change(
         return tell(&command, words, &before, &clock, rev, false, Vec::new(), more);
     }
 
-    const TRIES: usize = 8;
     for attempt in 1.. {
         let (rev, text) = store.load().map_err(of_store)?;
         let mut clock = read_clock(&path, &text)?;
@@ -520,6 +519,7 @@ fn change(
             Err(mut error) => {
                 let quicker = error.code == "scene.rev_conflict" && options.expect_rev.is_none();
                 if quicker && attempt < TRIES {
+                    let_others_pass(attempt);
                     continue;
                 }
                 if let Some(message) = conflict_of_lines(&error) {
