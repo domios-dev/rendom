@@ -191,7 +191,9 @@ impl Unfolded {
         {
             return Err(refused(
                 "scene.unknown_key",
-                format!("{name}: unknown field `{key}` in \"made_by\"; allowed: script or builtin, with"),
+                format!(
+                    "{name}: unknown field `{key}` in \"made_by\"; allowed: script or builtin, with"
+                ),
                 FORM,
             ));
         }
@@ -707,6 +709,7 @@ impl Plan {
                     surface: None,
                     lights: None,
                     behind: None,
+                    picture: Vec::new(),
                     values: BTreeMap::new(),
                 });
             let size = self.unfolded.metres[object.name.as_str()].map(|x| x as f32);
@@ -740,6 +743,7 @@ impl Plan {
             speed: layout.speed,
             film: layout.film,
             objects,
+            models: layout.models,
             groups: Vec::new(),
             looks,
             tracks: BTreeMap::new(),

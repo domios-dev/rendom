@@ -78,15 +78,17 @@ pub struct Group {
     pub first: u32,
     /// Does light notice it?
     pub casts: bool,
+    /// Are its rows copies of models?
+    pub copies: bool,
     /// Where its pieces are once they are simulated.
     pub stored: Option<Arc<dyn Stored>>,
 }
 
 /// All pieces of the film. The records lie joined, objects in the order of their names ([`Scene::by_name`]).
 pub struct World {
-    /// `PieceRest` of every piece.
+    /// `PieceRest` of every piece, and behind them of every body of a model.
     pub rest: Buffer,
-    /// Number of pieces.
+    /// Number of pieces, copies among them.
     pub rows: u32,
     /// The objects made of pieces, in the same order.
     pub groups: Vec<Group>,
@@ -114,17 +116,20 @@ impl World {
                     graph,
                     first,
                     casts: object.casts,
+                    copies: matches!(object.build, rendom_scene::Build::Copies { .. }),
                     stored: None,
                 });
             }
         }
-        if joined.len() > MOST_ROWS {
+        let rows = joined.len();
+        for object in scene.model_objects() {
+            let (table, _) = object.pieces().expect("a model is made of pieces");
+            joined.extend(table.pieces(object.id())?);
+        }
+        if rows > MOST_ROWS {
             return Err(refused(
                 "render.too_many_pieces",
-                format!(
-                    "{} pieces; the card can tell {MOST_ROWS} apart",
-                    joined.len()
-                ),
+                format!("{rows} pieces; the card can tell {MOST_ROWS} apart"),
                 "take larger pieces",
             ));
         }
@@ -138,7 +143,7 @@ impl World {
                 .gpu()
                 .upload("pieces at rest", &joined)
                 .map_err(crate::error::of_card)?,
-            rows: joined.len() as u32,
+            rows: rows.max(1) as u32,
             groups,
         })
     }
@@ -148,7 +153,10 @@ impl World {
     /// Gives each simulated object its stored places.
     pub fn attach(&mut self, scene: &Scene, baked: &Baked) {
         for group in &mut self.groups {
-            let object = scene.objects.iter().find(|object| object.id() == group.object);
+            let object = scene
+                .objects
+                .iter()
+                .find(|object| object.id() == group.object);
             group.stored = object.and_then(|object| baked.of(&object.name));
         }
     }
@@ -253,11 +261,15 @@ impl<'a> Parts<'a> {
             names,
             values,
         };
+        let geometry = geometry::Geometry::new(shaders, world, film)?;
+        let copies = geometry.copies();
+        let look = Look::new(own, &mut |source| shaders.kernel(source))?;
+        let last = Last::new(own, &mut |source| shaders.kernel(source))?;
         Ok(Self {
             movers: mover::movers(shaders, world, film)?,
-            geometry: Box::new(geometry::Geometry::new(shaders, world, film)?),
-            look: Look::new(own, &mut |source| shaders.kernel(source))?,
-            last: Last::new(own, &mut |source| shaders.kernel(source))?,
+            geometry: Box::new(geometry),
+            look: look.with_copies(copies.clone()),
+            last: last.map(|last| last.with_copies(copies)),
         })
     }
 }

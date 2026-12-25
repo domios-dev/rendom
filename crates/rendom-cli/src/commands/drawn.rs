@@ -7,7 +7,7 @@
 use super::{format_extension, frame_file_path, of_job, read_job_manifest, shown};
 use rendom_core::{Digest, Error, FilmTime};
 use rendom_jobs::{FrameRecord, OutputCheck, recorded_frames};
-use rendom_render::{ENGINE, FileFormat, FrameInputs, Quality, shaders::files_now};
+use rendom_render::{ENGINE, FileFormat, FrameInputs, Pictures, Quality, shaders::files_now};
 use rendom_scene::Scene;
 use rendom_sim::Bake;
 use serde_json::{Value, json};
@@ -24,6 +24,7 @@ pub fn identities(
     time: &FilmTime,
     shaders: &[(String, Digest)],
     caches: &[Bake],
+    pictures: &Pictures,
     quality: &Quality,
     frames: Range<u32>,
 ) -> Result<Vec<Digest>, Error> {
@@ -34,6 +35,7 @@ pub fn identities(
         shaders,
         quality,
         caches,
+        pictures,
         engine: ENGINE,
         tracing: TRACING_ID,
     };
@@ -136,7 +138,11 @@ impl Drawn {
                 let shaders = files_now(folder, names);
                 // Without a bake that belongs to the scene no frame of it is good.
                 match rendom_sim::open(scene, time, folder) {
-                    Ok(baked) => identities(scene, time, &shaders, baked.bakes(), quality, frames.clone())?,
+                    // a missing picture is told by whoever draws; until then no frame that shows it is good
+                    Ok(baked) => match Pictures::open(scene, folder) {
+                        Ok(pictures) => identities(scene, time, &shaders, baked.bakes(), &pictures, quality, frames.clone())?,
+                        Err(_) => Vec::new(),
+                    },
                     Err(error) if error.code.starts_with("cache.") => Vec::new(),
                     Err(error) => return Err(error),
                 }

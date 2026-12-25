@@ -18,7 +18,8 @@ pub(crate) fn faces(scene: &Scene) -> Result<Faces, Error> {
     if !scene.objects.iter().any(shaped) {
         return Ok(out);
     }
-    for object in &scene.objects {
+    // the order in which their rows lie on the card
+    for object in scene.by_name().into_iter().chain(scene.model_objects()) {
         let Some((table, _)) = object.pieces() else {
             continue;
         };
@@ -69,8 +70,9 @@ mod tests {
             json!({"name": name, "class": "wall", "size": [5, 1, 1], "at": [0, 0, 0], "look": "stone",
                 "build": {"kind": "pieces", "table": pieces(of), "shapes": shapes}})
         };
+        // rows go by name, not by the order of the text
         let scene = json!({"schema": "rendom.scene/1", "name": "t", "frame": [9, 16], "seed": 1,
-            "objects": [object("a", [0, 0], json!([])), object("b", [0, 1], json!([wedge]))],
+            "objects": [object("b", [0, 1], json!([wedge])), object("a", [0, 0], json!([]))],
             "looks": {"stone": {"kind": "material.slate"}}, "shots": []});
         let scene: Scene = serde_json::from_value(scene).unwrap();
         let found = faces(&scene).unwrap();

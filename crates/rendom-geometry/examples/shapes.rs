@@ -79,6 +79,7 @@ impl Heap {
         });
         World {
             pieces: vec![Pieces {
+                copies: None,
                 rest: &self.rest,
                 stone,
                 seen: Seen::Both,

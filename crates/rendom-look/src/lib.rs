@@ -30,13 +30,15 @@ mod bake;
 mod clusters;
 mod kinds;
 mod look;
+mod screen;
 mod shapes;
 pub mod speed;
 pub mod styles;
 
 pub use aim::{Aimed, aimed};
 pub use bake::first_cells;
-pub use kinds::{DUST, Dust, KINDS, LookKind, check, knobs, table};
+pub use kinds::{DUST, Dust, KINDS, LookKind, SCREEN, check, knobs, table};
+pub use screen::{PictureAt, Pictures};
 pub use look::{
     BAKE_SAMPLES, Baked, BakedCells, Between, Compile, DETAIL_ROWS, Film, Finished, Lights, Look,
     LookFrame, MEMORY_BYTES, Memory, Moment, Names, Rays, Seen, Sums, Values, bake_size,

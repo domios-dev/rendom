@@ -417,6 +417,7 @@ const CHANGES: [(&str, bool); 26] = [
     ("clock set a2 --start 2.5", false),
     ("clock retake a1 takes/a1_t2", false),
     ("variant keep alt", false),
+    ("screen ground still.png", false),
 ];
 
 /// All files of the film with their bytes, histories included.
@@ -453,6 +454,12 @@ fn every_change_needs_a_name_has_a_dry_run_and_changes_nothing_when_said_twice()
     for (line, is_step) in CHANGES {
         let film = if line.starts_with("clock") { Film::voice() } else { Film::castle() };
         film.write("lines2.json", r#"[[0.5, "a1", "Tall tower"]]"#);
+        if line.starts_with("screen ") {
+            let size = rendom_image::Extent2D::new(9, 16).unwrap();
+            let (format, colours) = (rendom_image::PixelFormat::Rgb8, rendom_image::ColorSpace::Srgb);
+            let image = rendom_image::Image::from_u8(size, format, colours, vec![90; 9 * 16 * 3]).unwrap();
+            rendom_output::write_png(&film.folder.path().join("still.png"), &image, Default::default()).unwrap();
+        }
         if line.starts_with("variant ") {
             film.ok("variant new alt --set main.yaw 18");
         }

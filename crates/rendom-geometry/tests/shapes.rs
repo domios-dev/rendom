@@ -92,6 +92,7 @@ impl Set {
 
     fn pieces(&self, stone: Option<Stone>) -> Pieces<'_> {
         Pieces {
+            copies: None,
             rest: &self.rest,
             stone,
             seen: Seen::Both,
@@ -535,6 +536,7 @@ fn a_box_as_a_shape_is_the_box() {
         })
         .collect();
     let boxes = Pieces {
+        copies: None,
         shapes: Shapes::default(),
         ..shaped.pieces(None)
     };
@@ -1002,4 +1004,12 @@ fn a_bad_shape_is_refused_by_name() {
     assert_eq!(refuse(&set).code, "shape.unknown");
     set.of = vec![1, 1];
     assert_eq!(refuse(&set).code, "shape.length");
+    // a part of itself, and one of a stone that is not there
+    set.of = vec![1];
+    set.list = vec![cube()];
+    for (shape, size) in [(1, 1.0), (2, 1.0), (0, 0.0)] {
+        let (place, size) = ([0.0; 3], [size; 3]);
+        set.list[0].of = Some(Whole { shape, place, size });
+        assert_eq!(refuse(&set).code, "shape.whole", "{shape}");
+    }
 }

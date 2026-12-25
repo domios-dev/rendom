@@ -29,6 +29,7 @@ fn a_moved_thing_makes_every_frame_that_sees_its_light_outdated() {
             shaders: &[],
             quality: &Quality::named("draft").unwrap(),
             caches: &[],
+            pictures: rendom_render::Pictures::none(),
             engine: "test",
             tracing: "",
         };

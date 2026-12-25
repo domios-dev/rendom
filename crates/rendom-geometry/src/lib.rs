@@ -42,6 +42,7 @@
 //! - **Shadows** ([`Now::shadow`]) take any list of rays and know no lights.
 //! - A ray that starts inside a stone or a field finds the way out. The normal always points out of the solid.
 mod bodies;
+mod copies;
 mod geometry;
 mod layers;
 mod letters;
@@ -54,7 +55,9 @@ pub use geometry::{
 };
 pub use layers::{Layers, Next, View, Wanted};
 pub use stone::stone_of;
-pub use world::{Field, Layer, Letters, MOST_PIECES, Pieces, Plane, Seen, Shapes, World};
+pub use world::{
+    Copies, Field, Layer, Letters, MOST_PIECES, Model, Pieces, Plane, Seen, Shapes, World,
+};
 
 /// The folder with this crate's shaders; `start.slang` is for others, too.
 /// `rendom_shader` knows this name; the files lie in the program.

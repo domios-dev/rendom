@@ -1,6 +1,7 @@
 //! The passes that build the ray structures and answer rays.
 
 use crate::bodies::Bodies;
+use crate::copies::{self, Copies};
 use crate::world::{CAMERA, Field, LIGHT, MIRROR, SHADOW, Seen, World, refused};
 use crate::{Plane, SLANG_FOLDER};
 use bytemuck::{Pod, Zeroable};
@@ -119,6 +120,7 @@ struct WorldParams {
     widest: f32,
     has_boxes: u32,
     goes_on: u32,
+    first_body: u32,
 }
 
 /// Everything rays can meet, on the card.
@@ -151,6 +153,10 @@ pub struct Geometry {
     unlit: Option<Accel>,
     /// The bodies that are no boxes, if there are any.
     bodies: Option<Bodies>,
+    /// Models and their copies, if there are any.
+    copies: Option<Copies>,
+    /// What an instance may point to: the unit box and every model.
+    shapes: Vec<Accel>,
     steps: u32,
 }
 
@@ -198,6 +204,8 @@ pub struct Now {
     bodies: Option<([BufferId; 4], f32, bool)>,
     /// `letters` and `letter_grid`, as in letters.slang.
     words: Option<[BufferId; 2]>,
+    /// `copy_rest` and the other two, and the row of the first body.
+    pub(crate) copies: Option<([BufferId; 3], u32)>,
     planes: BufferId,
     plane_count: u32,
     counts: BufferId,
@@ -360,6 +368,13 @@ impl Geometry {
         if bodies.as_ref().is_some_and(|bodies| bodies.words.is_some()) {
             sources = sources.map(|source| source.define("LETTERS", 1));
         }
+        let copies = Copies::new(gpu, world)?;
+        let bits = copies.as_ref().map_or(0, |c| c.bits);
+        // a film without copies is compiled from the text it had
+        let sources = sources.map(|source| match bits {
+            0 => source,
+            bits => source.define("COPY_BITS", bits),
+        });
         let kernels = FrameKernels::new(&sources, compile)?;
 
         let mut rest: Vec<PieceRest> = Vec::new();
@@ -372,7 +387,12 @@ impl Geometry {
                 rest.extend_from_slice(pieces.rest);
             }
         }
-        let stones: Vec<Option<Stone>> = world.pieces.iter().map(|p| p.stone).collect();
+        if world.joined.is_none() {
+            rest.extend(copies::bodies(world));
+        }
+        let of_models = world.models.iter().flat_map(|model| &model.pieces);
+        let stones = world.pieces.iter().chain(of_models).map(|p| p.stone);
+        let stones: Vec<Option<Stone>> = stones.collect();
         let mut planes = world.planes.clone();
         // a buffer cannot be empty; nobody reads these
         rest.resize(rest.len().max(1), PieceRest::zeroed());
@@ -380,6 +400,8 @@ impl Geometry {
 
         let shape = gpu.unit_box()?;
         let empty = gpu.scene_accel("no pieces", 1, std::slice::from_ref(&shape))?;
+        let models = copies.iter().flat_map(|c| &c.models);
+        let shapes = std::iter::once(&shape).chain(models).cloned().collect();
         let nothing = gpu.upload("no instance", &[Instance::zeroed()])?;
         let mut commands = gpu.commands()?;
         commands.build(&empty, Some((&nothing, 1)))?;
@@ -404,6 +426,8 @@ impl Geometry {
             flying: None,
             unlit: None,
             bodies,
+            copies,
+            shapes,
             landed: Landed {
                 accel: None,
                 rows: Vec::new(),
@@ -470,6 +494,17 @@ impl Geometry {
         buffers.map(Buffer::size).sum()
     }
 
+    /// Memory of the models and of what is known of each copy, in bytes, without the records at rest.
+    pub fn copies_bytes(&self) -> u64 {
+        self.copies.as_ref().map_or(0, Copies::bytes)
+    }
+
+    /// For passes that read hits through `rest.slang`: the value of `COPY_BITS` they are compiled with, and the buffer
+    /// `copy_rest`. `None`: the film has no copies.
+    pub fn copies(&self) -> Option<(u32, &Buffer)> {
+        self.copies.as_ref().map(|c| (c.bits, &c.buffers[0]))
+    }
+
     /// Different bodies on the card. Equal shapes are stored once.
     pub fn shape_count(&self) -> usize {
         self.bodies.as_ref().map_or(0, |b| b.count)
@@ -511,7 +546,7 @@ impl Geometry {
             n => {
                 room(
                     &self.gpu,
-                    &self.shape,
+                    &self.shapes,
                     "flying pieces",
                     &mut self.flying,
                     n,
@@ -525,7 +560,7 @@ impl Geometry {
             n => {
                 room(
                     &self.gpu,
-                    &self.shape,
+                    &self.shapes,
                     "unlit pieces",
                     &mut self.unlit,
                     n,
@@ -540,6 +575,8 @@ impl Geometry {
         let shape_of = bodies.map(|(buffers, ..)| buffers[0]);
         let words = self.bodies.as_ref().and_then(|b| b.words.as_ref());
         let words = words.map(|w| w.buffers.each_ref().map(|b| g.buffer(b)));
+        let copies = self.copies.as_ref();
+        let copies = copies.map(|c| (c.buffers.each_ref().map(|b| g.buffer(b)), c.first_body));
         let stamp = g.buffer(&self.landed.stamp);
         let rows: Vec<u32> = landed.iter().map(|n| *n as u32).collect();
         let l = &mut self.landed;
@@ -553,7 +590,7 @@ impl Geometry {
             n => {
                 let (accel, new) = room(
                     &self.gpu,
-                    &self.shape,
+                    &self.shapes,
                     "landed pieces",
                     &mut l.accel,
                     n,
@@ -572,6 +609,7 @@ impl Geometry {
                     ranges: &down,
                     shape: self.shape.address(),
                     shape_of,
+                    copies,
                 };
                 build.add(g, graph_rest, None, landed);
             }
@@ -594,6 +632,7 @@ impl Geometry {
             relief: [0, 1].map(|i| g.buffer(&self.relief[i])),
             bodies,
             words,
+            copies,
             planes: g.buffer(&self.planes),
             plane_count: self.plane_count,
             counts,
@@ -648,7 +687,7 @@ impl Geometry {
 /// much too large. True: it is new and empty.
 fn room(
     gpu: &Device,
-    shape: &Accel,
+    shapes: &[Accel],
     name: &str,
     old: &mut Option<Accel>,
     need: u32,
@@ -661,7 +700,7 @@ fn room(
         return Ok((old.clone(), false));
     }
     let most = (need.next_multiple_of(4096) + need / 4).min(all).max(need);
-    let new = gpu.scene_accel(name, most, std::slice::from_ref(shape))?;
+    let new = gpu.scene_accel(name, most, shapes)?;
     *old = Some(new.clone());
     Ok((new, true))
 }
@@ -673,6 +712,7 @@ struct Build<'a> {
     ranges: &'a [Range],
     shape: u64,
     shape_of: Option<BufferId>,
+    copies: Option<([BufferId; 3], u32)>,
 }
 
 impl Build<'_> {
@@ -697,6 +737,11 @@ impl Build<'_> {
         }
         if let Some(shape_of) = self.shape_of {
             pass = pass.read("shape_of", shape_of);
+        }
+        if let Some(([copy_rest, models, _], _)) = self.copies {
+            pass = pass
+                .read("copy_rest", copy_rest)
+                .read("copy_models", models);
         }
         pass.threads([count, 1, 1]);
         g.build_scene(self.names[1], into, instances, count);
@@ -761,6 +806,7 @@ impl Now {
                 ranges,
                 shape: self.shape,
                 shape_of: self.bodies.map(|(buffers, ..)| buffers[0]),
+                copies: self.copies,
             };
             build.add(g, self.graph_rest, places, into);
         }
@@ -900,6 +946,7 @@ impl Now {
             widest: self.bodies.map_or(0.0, |(_, widest, _)| widest),
             has_boxes: u32::from(self.bodies.is_none_or(|(.., boxes)| boxes)),
             goes_on: u32::from(goes_on),
+            first_body: self.copies.map_or(0, |(_, first)| first),
         };
         let mut pass = g.pass(name, kernel);
         if let Some((buffers, ..)) = self.bodies {
@@ -911,6 +958,11 @@ impl Now {
             for (name, buffer) in crate::letters::NAMES.into_iter().zip(words) {
                 pass = pass.read(name, buffer);
             }
+        }
+        if let Some(([copy_rest, _, objects], _)) = self.copies {
+            pass = pass
+                .read("copy_rest", copy_rest)
+                .read("body_objects", objects);
         }
         let pass = match moment.values {
             Some(values) if kernel.layout().param(VALUES).is_some() => pass.read(VALUES, values),

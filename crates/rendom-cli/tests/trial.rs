@@ -343,7 +343,7 @@ fn kept(identity: &Digest, engine: &str) -> Vec<u8> {
 fn identities(scene: &Scene, time: &FilmTime, frames: std::ops::Range<u32>, engine: &str) -> Vec<Digest> {
     let quality = Quality::named("draft").unwrap();
     let inputs = FrameInputs {
-        frame: 0, scene, time, shaders: &[], quality: &quality, caches: &[],
+        frame: 0, scene, time, shaders: &[], quality: &quality, caches: &[], pictures: rendom_render::Pictures::none(),
         engine, tracing: "simple, instances, rebuild, query",
     };
     inputs.identities(frames).unwrap()

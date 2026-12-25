@@ -12,7 +12,10 @@ struct InstanceParams
     uint range_count;
 };
 [[vk::push_constant]] ConstantBuffer<InstanceParams> params;
-StructuredBuffer<PieceRest> rest;
+#include "rest.slang"
+#if COPY_BITS
+StructuredBuffer<uint64_t> copy_models;     // the ray structure of each model
+#endif
 #if SHAPES
 StructuredBuffer<uint> shape_of;
 #endif
@@ -53,5 +56,16 @@ void main(uint3 id : SV_DispatchThreadID)
 #endif
     // whatever does not exist yet must have no say in how the structure is built
     if (!there) i = makeInstance(float3(0.0), float3(0.0), float3(0.0), float3(0.0), 0, 0, 0, 0);
+#if COPY_BITS
+    CopyRest k = copy_rest[row];
+    if (k.first != NO_COPY && there)
+    {
+        // The zero of the model is that of the copy. Both turn, grow and lean about it.
+        float3 g = k.scale * n.size / r.full_size;
+        i = makeInstance(leanBy(k.lean, rotate(n.turn, float3(g.x, 0, 0))), leanBy(k.lean, rotate(n.turn, float3(0, g.y, 0))),
+                         leanBy(k.lean, rotate(n.turn, float3(0, 0, g.z))), n.place, row, copy_models[k.model], range.seen);
+        i.offsetAndFlags |= range.object;
+    }
+#endif
     instances[id.x] = i;
 }

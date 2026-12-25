@@ -4,7 +4,7 @@ mod common {
     pub mod film;
 }
 
-use common::film::{Film, film, with_shaders};
+use common::film::{Film, film, with_screen, with_shaders};
 use rendom_core::random;
 use rendom_core::{Column, Digest, FilmTime, Table, Tick, time::sample_tick};
 use rendom_gpu::{Device, DeviceOptions};
@@ -57,6 +57,7 @@ fn inputs<'a>(
         shaders,
         quality,
         caches: &[],
+        pictures: rendom_render::Pictures::none(),
         engine: ENGINE,
         tracing: TRACING,
     }
@@ -138,7 +139,7 @@ mod identity {
 
     /// Changes something; says what. It may be nothing a film allows: then the film refuses it.
     fn change(dice: &mut Dice, film: &mut Film) -> String {
-        let which = dice.below(16);
+        let which = dice.below(17);
         let scene = &mut film.scene;
         let any = |dice: &mut Dice, scene: &mut Value, wanted: &dyn Fn(&str) -> bool| {
             let mut all = Vec::new();
@@ -157,23 +158,23 @@ mod identity {
             // a cell of a table; a column first, so that long ones are not asked more often
             0..=2 => {
                 let mut columns = Vec::new();
-                for (o, object) in scene["objects"].as_array().unwrap().iter().enumerate() {
+                let objects = scene["objects"].as_array().unwrap().iter().enumerate();
+                let objects = objects.map(|(o, object)| (format!("/objects/{o}"), object));
+                let models = scene["models"].as_object().into_iter().flatten();
+                let models = models.map(|(name, list)| (format!("/models/{name}/0"), &list[0]));
+                for (place, object) in objects.chain(models) {
                     for part in ["table", "extra"] {
                         let Some(table) = object["build"][part].as_object() else {
                             continue;
                         };
-                        columns.extend(
-                            table
-                                .keys()
-                                .map(|c| format!("/objects/{o}/build/{part}/{c}/")),
-                        );
+                        columns.extend(table.keys().map(|c| format!("{place}/build/{part}/{c}/")));
                     }
                 }
                 let column = dice.of(&columns).clone();
                 any(dice, scene, &|path| path.starts_with(&column))
             }
             3 => any(dice, scene, &|p| {
-                p.starts_with("/objects") && !p.contains("/build")
+                (p.starts_with("/objects") || p.starts_with("/models")) && !p.contains("/build")
             }),
             4 => any(dice, scene, &|p| p.contains("/operators")),
             5 => any(dice, scene, &|p| p.starts_with("/looks")),
@@ -214,8 +215,33 @@ mod identity {
                 *value = json!(value.as_i64().unwrap() + by);
                 format!("{path} by {by}")
             }
-            13 if !film.files.is_empty() => {
-                let names: Vec<String> = film.files.keys().cloned().collect();
+            15 => match dice.below(4) {
+                0 => {
+                    let names: Vec<String> = film.pictures.keys().cloned().collect();
+                    let name = dice.of(&names).clone();
+                    film.pictures.insert(name.clone(), dice.next());
+                    format!("picture {name}")
+                }
+                1 => {
+                    let speed = json!(*dice.of(&[0.0, 0.4, 0.5, 1.0, 2.0]));
+                    scene["looks"]["show"]["picture"][1]["speed"] = speed.clone();
+                    format!("speed of the video {speed}")
+                }
+                2 => {
+                    let start = json!(*dice.of(&["wall.hit", "wall.hit+0.2", "tower.up", "crash-0.1"]));
+                    scene["looks"]["show"]["picture"][1]["start"] = start.clone();
+                    format!("start of the video {start}")
+                }
+                _ => {
+                    let (key, words) = *dice.of(&[("end", ["hold", "loop", "black"]), ("fit", ["fill", "whole", "fill"])]);
+                    let word = json!(*dice.of(&words));
+                    scene["looks"]["show"]["picture"][1][key] = word.clone();
+                    format!("{key} of the video {word}")
+                }
+            },
+            13 if film.files.len() > 1 => {
+                let names = film.files.keys().filter(|name| name.ends_with(".slang"));
+                let names: Vec<String> = names.cloned().collect();
                 let name = dice.of(&names).clone();
                 let text = film.files.get_mut(&name).unwrap();
                 let (a, b) = text.split_once("0.").unwrap();
@@ -283,6 +309,13 @@ mod identity {
 
     type Frames = Vec<(Vec<u8>, Digest)>;
 
+    /// With `SAY=1` the test says why a film is refused.
+    fn told<E: std::fmt::Debug>(error: E) {
+        if std::env::var_os("SAY").is_some() {
+            println!("{error:?}");
+        }
+    }
+
     /// Draws all frames. `None`: the film is refused.
     fn draw(gpu: &Device, film: &Film, folder: &Path, quality: &Quality) -> Option<Frames> {
         film.write(folder);
@@ -296,9 +329,10 @@ mod identity {
             time: &time,
             folder,
         };
-        let mut renderer = Renderer::new(gpu, show, quality).ok()?;
+        let mut renderer = Renderer::new(gpu, show, quality).map_err(told).ok()?;
         let shaders = renderer.shaders().to_vec();
-        let identities = inputs(&scene, &time, &shaders, quality)
+        let pictures = renderer.pictures();
+        let identities = FrameInputs { pictures: &pictures, ..inputs(&scene, &time, &shaders, quality) }
             .identities(0..FRAMES)
             .ok()?;
         let mut all = Vec::new();
@@ -306,13 +340,13 @@ mod identity {
         let mut before = None;
         for frame in 0..=FRAMES {
             let next = match frame < FRAMES {
-                true => Some(renderer.start(frame).ok()?),
+                true => Some(renderer.start(frame).map_err(told).ok()?),
                 false => None,
             };
             let Some(started) = std::mem::replace(&mut before, next) else {
                 continue;
             };
-            let drawn = renderer.finish(started).ok()?;
+            let drawn = renderer.finish(started).map_err(told).ok()?;
             let mut bytes = Vec::new();
             for name in ["color", "ids", "depth"] {
                 bytes.extend(
@@ -333,6 +367,12 @@ mod identity {
 
     const FRAMES: u32 = 18;
 
+    #[test]
+    fn a_film_with_shaders_of_its_own_and_copies_is_drawn() {
+        let film = with_shaders();
+        assert!(draw(&gpu(), &film, film.folder().path(), &quality(3)).is_some());
+    }
+
     /// Each change goes on from the one before it, so that all kinds of films come up. 200 of them take about a minute.
     /// `CHANGES` asks for another number, `SEED` for others.
     #[test]
@@ -349,7 +389,7 @@ mod identity {
         // from the beginning again now and then, or the film wears out
         while done < wanted {
             let shaders = done / 20 % 3 == 2;
-            let mut film = if shaders { with_shaders() } else { film() };
+            let mut film = with_screen(if shaders { with_shaders() } else { film() });
             if done / 20 % 3 == 1 {
                 film.scene["looks"]["finish"]["values"] = json!({"still": 1, "bake": 1});
                 // a light that names a group, and turns

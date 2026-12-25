@@ -5,10 +5,10 @@ use crate::check::{check_located, check_time, other_spelling};
 use crate::read::{load_scene, read_table_bytes, read_table_file};
 use crate::table_bin::{TableHeader, decode_rtab_header, encode_rtab, write_rtab_file};
 use crate::transform::place_table_in_world;
-use rendom_core::math::{Turn, Vec3, turn_around};
+use rendom_core::math::{Turn, UPRIGHT, Vec3, rotate, rotate_back, turn_around};
 use rendom_core::{
-    Camera, Column, Digest, Error, Failure, FilmTime, Name, ObjectId, PieceNow, Shape, Strikes, Table,
-    Tick, When,
+    Camera, Column, Digest, Error, Failure, FilmTime, Name, ObjectId, PieceNow, Shape, Strikes,
+    Table, Tick, When,
 };
 use rendom_motion::evaluate::pieces_at;
 use rendom_motion::{Graph, Operator};
@@ -134,6 +134,10 @@ pub struct Scene {
     pub film: Film,
     /// Everything that can be seen.
     pub objects: Vec<Object>,
+    /// Things that are drawn only as copies ([`Build::Copies`]), by name. `at` counts from the zero of the model, and
+    /// that is where a copy stands.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<Name, Vec<Object>>,
     /// Things one speaks about together.
     #[serde(default)]
     pub groups: Vec<Group>,
@@ -238,6 +242,22 @@ pub enum Build {
         #[serde(default)]
         operators: Graph,
     },
+    /// Many copies of models, stored once: a meadow of three tufts. A copy moves as a whole, like a piece.
+    Copies {
+        /// Names in [`Scene::models`]. The column `variant` counts them, from 0.
+        of: Vec<Name>,
+        /// One row for each copy, in object space: `rest_place` is where the zero of the model stands. Beside the
+        /// attributes of pieces `variant` (left out: 0), `scale` (1) and `lean` ([0, 0, 0]): metres sideways for each
+        /// metre of height.
+        table: Table,
+        /// How they move.
+        #[serde(default)]
+        operators: Graph,
+        /// For each of `of` the full size of the box around the zero of the model that holds it. [`Scene::settle`]
+        /// writes it.
+        #[serde(skip)]
+        sizes: Vec<Vec3>,
+    },
     /// Many points, with places relative to the object's middle, unturned.
     Points {
         /// One row for each point, in object space.
@@ -327,10 +347,66 @@ pub struct Look {
     /// For a light or the moon: the object or group it stands behind, seen by the camera at the start of the shot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behind: Option<Name>,
+    /// The pictures or frames it shows, for a kind that shows some: `material.screen`. The last one that has begun is
+    /// seen. One alone stands without brackets.
+    #[serde(default, with = "pictures", skip_serializing_if = "Vec::is_empty")]
+    pub picture: Vec<Picture>,
     /// Values that differ from the default of the kind; all values of a look of the film.
     /// One number stands without brackets, `"roughness": 0.8`; brackets are read as well.
     #[serde(default, with = "numbers")]
     pub values: BTreeMap<Name, Vec<f32>>,
+}
+
+/// A picture out of a file, or a row of frames that runs with the time of the film. It says nothing about what it lies on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Picture {
+    /// Relative to the scene file: one PNG, or a folder with numbered PNGs and `pictures.json`.
+    pub source: String,
+    /// When its first frame is seen; without it from the beginning of the film. Before it there is no picture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<When>,
+    /// 1 is the rate of the source, 0.5 half as fast, 0 its first frame for ever.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub speed: f32,
+    /// How it lies on a face of another shape.
+    #[serde(default)]
+    pub fit: Fit,
+    /// What comes after its last frame.
+    #[serde(default)]
+    pub end: End,
+}
+
+fn one() -> f32 {
+    1.0
+}
+
+fn is_one(value: &f32) -> bool {
+    *value == 1.0
+}
+
+/// How a picture lies on a face that has another shape.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fit {
+    /// It fills the face; what does not fit is cut off on both sides alike.
+    #[default]
+    Fill,
+    /// All of it is seen, with dark bars beside it.
+    Whole,
+}
+
+/// What comes after the last frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum End {
+    /// The last frame stays.
+    #[default]
+    Hold,
+    /// It begins again.
+    Loop,
+    /// No picture.
+    Black,
 }
 
 impl Film {
@@ -338,6 +414,30 @@ impl Film {
     /// name without `.slang`.
     pub fn picture_file(&self) -> Option<&str> {
         self.picture.as_deref().filter(|p| p.ends_with(".slang"))
+    }
+}
+
+/// One picture as `{..}`, several as `[{..}, {..}]`.
+mod pictures {
+    use super::Picture;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde_json::Value;
+
+    pub fn serialize<S: Serializer>(pictures: &[Picture], to: S) -> Result<S::Ok, S::Error> {
+        match pictures {
+            [one] => one.serialize(to),
+            _ => pictures.serialize(to),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<Picture>, D::Error> {
+        // read as plain data first, so that a wrong word is named and not only refused
+        let written = match Value::deserialize(from)? {
+            Value::Array(all) => all,
+            one => vec![one],
+        };
+        let read = written.into_iter().map(serde_json::from_value);
+        read.collect::<Result<_, _>>().map_err(serde::de::Error::custom)
     }
 }
 
@@ -507,9 +607,15 @@ impl Object {
                     .with("full_size", Column::Vec3(vec![self.body()]));
                 Some((table, operators))
             }
-            Build::Pieces { table, operators, .. } => {
-                Some((place_table_in_world(self, table, true), operators))
-            }
+            Build::Pieces {
+                table, operators, ..
+            } => Some((place_table_in_world(self, table, true), operators)),
+            Build::Copies {
+                table,
+                operators,
+                sizes,
+                ..
+            } => Some((self.copies(table, sizes), operators)),
             _ => None,
         }
     }
@@ -521,6 +627,26 @@ impl Object {
             Build::Letters { .. } => [width, depth.max(FLAT), height],
             _ => self.size,
         }
+    }
+
+    /// Copies as pieces: each is a box around the zero of its model, and grows out of it.
+    fn copies(&self, table: &Table, sizes: &[Vec3]) -> Table {
+        let rows = table.rows();
+        let scale = |row: usize| table.f32s("scale").map_or(1.0, |all| all[row]);
+        let size = |row: usize| {
+            let variant = table.u32s("variant").map_or(0, |all| all[row] as usize);
+            sizes.get(variant).copied().unwrap_or([0.0; 3])
+        };
+        let full = (0..rows).map(|row| size(row).map(|x| x * scale(row)));
+        let full = Column::Vec3(full.collect());
+        let mut placed = place_table_in_world(self, table, true)
+            .with("full_size", full)
+            .with("anchor_place", Column::Vec3(vec![[0.0; 3]; rows]));
+        if let (Some(leans), true) = (table.vec3s("lean"), self.yaw != 0.0) {
+            let turned = leans.iter().map(|lean| rotate(self.turn(), *lean));
+            placed = placed.with("lean", Column::Vec3(turned.collect()));
+        }
+        placed
     }
 
     /// Table and motion of its points, transformed into world space. `None` for non-point builds.
@@ -537,9 +663,9 @@ impl Object {
     /// are boxes.
     pub fn shapes(&self) -> (&[u32], &[Shape]) {
         match &self.build {
-            Build::Pieces { table, shapes, .. } if !shapes.is_empty() => {
-                table.u32s("shape").map_or((&[], &[]), |of| (of, &shapes[..]))
-            }
+            Build::Pieces { table, shapes, .. } if !shapes.is_empty() => table
+                .u32s("shape")
+                .map_or((&[], &[]), |of| (of, &shapes[..])),
             _ => (&[], &[]),
         }
     }
@@ -552,6 +678,27 @@ impl Object {
         };
         pieces_at(&table, self.id(), operators, strikes, tick).map(Some)
     }
+}
+
+/// The full size of the box around zero that holds all pieces of a model.
+fn around_zero(objects: &[Object]) -> Vec3 {
+    let mut far = [0.0f32; 3];
+    for (table, _) in objects.iter().filter_map(Object::pieces) {
+        let places = table.vec3s("rest_place").unwrap_or_default();
+        let sizes = table.vec3s("full_size").unwrap_or_default();
+        for (row, (place, size)) in places.iter().zip(sizes).enumerate() {
+            let turn = table.turns("rest_turn").map_or(UPRIGHT, |turns| turns[row]);
+            for axis in 0..3 {
+                // how far the box reaches along this axis of the world
+                let mut unit = [0.0; 3];
+                unit[axis] = 1.0;
+                let own = rotate_back(turn, unit);
+                let reach: f32 = (0..3).map(|i| 0.5 * size[i] * own[i].abs()).sum();
+                far[axis] = far[axis].max(place[axis].abs() + reach);
+            }
+        }
+    }
+    far.map(|x| 2.0 * x)
 }
 
 impl Scene {
@@ -618,6 +765,46 @@ impl Scene {
         let mut objects: Vec<_> = self.objects.iter().collect();
         objects.sort_by(|a, b| a.name.cmp(&b.name));
         objects
+    }
+
+    /// The objects of all models, in the order in which their bodies lie on the card: models by name, their objects as
+    /// written.
+    pub fn model_objects(&self) -> impl Iterator<Item = &Object> {
+        self.models.values().flatten()
+    }
+
+    /// So many bits the row of a hit keeps for the number of a body in its model: `COPY_BITS` of `rest.slang`. 0 without
+    /// copies.
+    pub fn copy_bits(&self) -> u32 {
+        let copies = |object: &Object| matches!(object.build, Build::Copies { .. });
+        if !self.objects.iter().any(copies) {
+            return 0;
+        }
+        let bodies = |objects: &Vec<Object>| {
+            let tables = objects.iter().filter_map(Object::pieces);
+            tables.map(|(table, _)| table.rows()).sum::<usize>()
+        };
+        let most = self.models.values().map(bodies).max().unwrap_or(0);
+        usize::BITS - most.saturating_sub(1).max(1).leading_zeros()
+    }
+
+    /// Measures the models and tells the copies. Whoever builds or changes a scene in memory calls it before
+    /// [`Scene::check`]; reading a scene does it.
+    pub fn settle(&mut self) {
+        let sizes: BTreeMap<&Name, Vec3> = self
+            .models
+            .iter()
+            .map(|(name, objects)| (name, around_zero(objects)))
+            .collect();
+        for object in &mut self.objects {
+            if let Build::Copies {
+                of, sizes: found, ..
+            } = &mut object.build
+            {
+                let size = |name| sizes.get(name).copied().unwrap_or([0.0; 3]);
+                *found = of.iter().map(size).collect();
+            }
+        }
     }
 
     /// An object by name.

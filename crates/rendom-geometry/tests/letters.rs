@@ -152,6 +152,7 @@ fn words_are_met_where_the_processor_meets_them() {
             stone: None,
             seen: Seen::Both,
             casts: true,
+            copies: None,
             shapes: Shapes {
                 letters: Some(letters),
                 ..Shapes::default()

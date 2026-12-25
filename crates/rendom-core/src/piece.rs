@@ -3,7 +3,7 @@
 //! Every record is made of 4 byte words in groups of 16 bytes, so Rust, Slang's scalar
 //! layout and std430 agree. `slang/piece.slang` declares the same.
 
-use crate::math::{Turn, Vec3, add, rotate, rotate_back, scale, sub};
+use crate::math::{Turn, Vec3, add, rotate, rotate_back, scale, sub, turn_after};
 use crate::random;
 use bytemuck::{Pod, Zeroable};
 
@@ -96,6 +96,29 @@ pub fn pattern_offset(seed: u32) -> Vec3 {
 }
 
 impl PieceRest {
+    /// This body of a model as a piece of the world, where this copy of the model rests. `scale` and `lean` are those of
+    /// the copy ([`COPY_STATIC`](crate::attribute::COPY_STATIC)). `restOf` in `slang/rest.slang` does the same.
+    ///
+    /// Id and seed are mixed of both, so each body in each copy has its own and keeps it. A lean shifts the body and does
+    /// not turn it: its box, which leans on the card, stands upright here.
+    pub fn in_copy(&self, copy: &PieceRest, size: f32, lean: Vec3) -> PieceRest {
+        let place = rotate(copy.rest_turn, scale(self.rest_place, size));
+        let place = add(place, scale([lean[0], lean[1], 0.0], place[2]));
+        PieceRest {
+            rest_place: add(copy.rest_place, place),
+            rest_turn: turn_after(copy.rest_turn, self.rest_turn),
+            full_size: scale(self.full_size, size),
+            anchor_place: scale(self.anchor_place, size),
+            pattern_offset: add(self.pattern_offset, copy.pattern_offset),
+            colour: std::array::from_fn(|i| self.colour[i] * copy.colour[i]),
+            id: random::of_element(copy.id, self.id),
+            seed: random::of_element(copy.seed, self.seed),
+            group: self.group | copy.group,
+            birth: copy.birth,
+            ..*self
+        }
+    }
+
     /// The piece at rest.
     pub fn resting(&self, row: u32) -> PieceNow {
         PieceNow {

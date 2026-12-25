@@ -4,10 +4,11 @@ use crate::bake::Baker;
 use crate::error::{of_card, of_image, refused};
 use crate::memory::{Keeper, Plan, Remembered, Taken};
 use crate::parts::{Asked, Film, Moment, Parts, Pieces, World, card_tick};
+use crate::pictures::Pictures;
 use crate::points::{self, Drawing, Points};
 use crate::quality::Quality;
 use crate::shaders::Shaders;
-use crate::values::{Values, buffer_name};
+use crate::values::{COPY_ROWS, Values, buffer_name};
 use rendom_core::math::Vec3;
 use rendom_core::time::sample_tick;
 use rendom_core::{Digest, Error, Failure, PieceNow, Tick};
@@ -17,6 +18,7 @@ use rendom_image::{ColorSpace, Frame, FrameMetadata, Image, ImageDescriptor, Lay
 use rendom_look::{Sums, styles::Kept};
 use rendom_scene::{FrameState, state_at};
 use rendom_sim::Bake;
+use std::sync::Arc;
 
 /// `Params` in `layers.slang`.
 #[repr(C)]
@@ -39,6 +41,7 @@ pub struct Renderer<'a> {
     layers: Kernel,
     shaders: Vec<(String, Digest)>,
     caches: Vec<Bake>,
+    pictures: Arc<Pictures>,
     keeper: Keeper,
     baker: Baker,
 }
@@ -90,6 +93,7 @@ impl<'a> Renderer<'a> {
         if let Some(error) = Error::all(errors) {
             return Err(error);
         }
+        let pictures = Arc::new(Pictures::open(film.scene, film.folder)?);
         let mut shaders = Shaders::new(gpu, film.folder);
         // refuses a missing or outdated bake, so nobody draws a wrong pile
         let baked = rendom_sim::open(film.scene, film.time, film.folder)?;
@@ -110,6 +114,7 @@ impl<'a> Renderer<'a> {
             layers: shaders.kernel(&shaders.engine("layers.slang"))?,
             shaders: shaders.files(),
             caches: baked.bakes().to_vec(),
+            pictures,
         })
     }
 
@@ -121,6 +126,11 @@ impl<'a> Renderer<'a> {
     /// The stored simulations in use, for [`crate::FrameInputs::caches`].
     pub fn caches(&self) -> &[Bake] {
         &self.caches
+    }
+
+    /// The pictures of the film, for [`crate::FrameInputs::pictures`].
+    pub fn pictures(&self) -> Arc<Pictures> {
+        self.pictures.clone()
     }
 
     /// Keeps the light of resting things for at most so many samples: 0 turns the memory off, `u32::MAX` keeps what
@@ -200,6 +210,21 @@ impl<'a> Renderer<'a> {
         let states: Vec<FrameState> = states
             .map(|tick| state_at(scene, &time.strikes, *tick))
             .collect::<Result<_, _>>()?;
+        let strikes = &time.strikes;
+        let contents = self.pictures.all(scene, strikes, open)?;
+        let (dots, shown) = self.pictures.dots(scene, strikes, open)?;
+        let texels = (!dots.is_empty()).then(|| {
+            // one at least, or there would be no picture
+            let all: Vec<u32> = dots.iter().flat_map(|dots| &dots.texels).copied().collect();
+            let texels = passes.temp_buffer("pictures", 4 * all.len() as u64);
+            passes.upload(texels, &all);
+            texels
+        });
+        let pictures = rendom_look::Pictures {
+            texels,
+            shown: &shown,
+        };
+        let stand = contents.is_none() || self.pictures.stand(scene, time, frame)?;
         let bake = self.baker.plan(
             &self.parts.look,
             self.film,
@@ -209,6 +234,8 @@ impl<'a> Renderer<'a> {
             frame,
             &ticks,
             &states,
+            stand,
+            contents,
         )?;
         let mut plan = self.keeper.plan(
             &self.parts.look,
@@ -219,6 +246,7 @@ impl<'a> Renderer<'a> {
             &ticks,
             &states,
             bake,
+            contents,
         )?;
         for (sample, (tick, state)) in (0..).zip(ticks.iter().zip(&states)) {
             let moment = Moment {
@@ -229,7 +257,7 @@ impl<'a> Renderer<'a> {
                 sample,
                 size: self.quality.size,
             };
-            let hits = self.sample(&mut passes, rest, sums, kept, &moment, &mut plan, &mut drawing)?;
+            let hits = self.sample(&mut passes, rest, sums, kept, &moment, pictures, &mut plan, &mut drawing)?;
             if sample == 0 {
                 layers = Some(self.layers(&mut passes, hits, &moment));
             }
@@ -297,6 +325,7 @@ impl<'a> Renderer<'a> {
         sums: Sums,
         kept: Option<Kept>,
         moment: &Moment,
+        pictures: rendom_look::Pictures,
         plan: &mut Plan,
         drawing: &mut Option<Drawing>,
     ) -> Result<BufferId, Error> {
@@ -326,9 +355,11 @@ impl<'a> Renderer<'a> {
         let own: Vec<(String, BufferId)> = values
             .iter()
             .map(|value| (buffer_name(&value.name), value.buffer))
+            .chain(self.values.copy_rows(passes).map(|rows| (COPY_ROWS.to_owned(), rows)))
             .collect();
         let at = rendom_look::Moment {
             pieces: &own,
+            pictures,
             state: moment.state,
             tick: moment.tick,
             frame: moment.frame,

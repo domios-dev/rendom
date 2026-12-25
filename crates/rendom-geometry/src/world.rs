@@ -13,11 +13,14 @@ use std::path::{Path, PathBuf};
 pub struct World<'a> {
     /// The pieces, object by object. The rows of all objects are counted on, in this order.
     pub pieces: Vec<Pieces<'a>>,
+    /// What is copied, each stored once. [`Copies::of`] counts them.
+    pub models: Vec<Model<'a>>,
     /// Flat things: water, a floor.
     pub planes: Vec<Plane>,
     /// The distance field of the film.
     pub field: Option<Field>,
-    /// The records of all pieces, joined in this order, if they lie on the card already.
+    /// The records of all pieces, joined in this order, and behind them those of all bodies of the models in theirs, if
+    /// they lie on the card already.
     pub joined: Option<Buffer>,
 }
 
@@ -75,6 +78,29 @@ pub struct Pieces<'a> {
     pub casts: bool,
     /// Those of them that are no boxes.
     pub shapes: Shapes<'a>,
+    /// These are no pieces but copies of models: `full_size` is a box around the zero of the model.
+    pub copies: Option<Copies<'a>>,
+}
+
+/// Bodies that are stored once and stand wherever a copy of them stands.
+#[derive(Debug, Clone, Default)]
+pub struct Model<'a> {
+    /// Its bodies, object by object, with places from the zero of the model. Only `rest` and `stone` count: they
+    /// neither move nor choose who sees them. All are boxes.
+    pub pieces: Vec<Pieces<'a>>,
+}
+
+/// What the rows of an object copy, and how.
+#[derive(Debug, Clone, Copy)]
+pub struct Copies<'a> {
+    /// For each variant the number of its model in [`World::models`].
+    pub of: &'a [usize],
+    /// For each copy the number of its variant. Empty: all have the first.
+    pub variant: &'a [u32],
+    /// How large it is; 1 is the size of the model. Empty: 1.
+    pub scale: &'a [f32],
+    /// Metres sideways, x and y, for each metre of height. Empty: upright.
+    pub lean: &'a [Vec3],
 }
 
 /// Which body fills the box of each piece of an object. Without any, all are boxes.
@@ -183,8 +209,14 @@ impl World<'_> {
                 "Make fewer and larger pieces, or draw the smallest as points.",
             );
         }
+        let bodies: usize = self
+            .models
+            .iter()
+            .flat_map(|model| &model.pieces)
+            .map(|p| p.rest.len())
+            .sum();
         if let Some(joined) = &self.joined
-            && joined.size() < (rows * size_of::<PieceRest>()) as u64
+            && joined.size() < ((rows + bodies) * size_of::<PieceRest>()) as u64
         {
             return refused(
                 "geometry.joined",
@@ -192,7 +224,41 @@ impl World<'_> {
                 "Join the tables of all objects in the order of World::pieces.",
             );
         }
+        for (i, model) in self.models.iter().enumerate() {
+            let bodies = || model.pieces.iter().flat_map(|p| p.rest);
+            let shaped = model.pieces.iter().any(|p| !p.shapes.of.is_empty());
+            let flat = |rest: &PieceRest| !rest.full_size.iter().all(|x| *x > 0.0);
+            if bodies().next().is_none() || bodies().any(flat) || shaped {
+                return refused(
+                    "geometry.model",
+                    format!("model {i} has no bodies, one without size, or one that is no box"),
+                    "Give each model at least one box with a full size.",
+                );
+            }
+        }
         for (i, pieces) in self.pieces.iter().enumerate() {
+            if let Some(copies) = &pieces.copies {
+                let rows = pieces.rest.len();
+                let fits = |len: usize| len == 0 || len == rows;
+                let known = |n: &u32| {
+                    let model = copies.of.get(*n as usize);
+                    model.is_some_and(|model| *model < self.models.len())
+                };
+                if !fits(copies.variant.len())
+                    || !fits(copies.scale.len())
+                    || !fits(copies.lean.len())
+                    || !known(&0)
+                    || !copies.variant.iter().all(known)
+                {
+                    return refused(
+                        "geometry.copies",
+                        format!(
+                            "the copies of object {i} name a model that is not there, or have too few values"
+                        ),
+                        "Give variant, scale and lean one value for each copy or none at all; variants count from 0.",
+                    );
+                }
+            }
             let shapes = pieces.shapes;
             if !shapes.of.is_empty() && shapes.of.len() != pieces.rest.len() {
                 return refused(

@@ -323,6 +323,7 @@ pub fn solve(layout: &LayoutScene, strikes: &Strikes) -> Result<SolvedLayout, Er
             surface: None,
             lights: None,
             behind: None,
+            picture: Vec::new(),
             values: BTreeMap::new(),
         });
         let c = centres[&o.name];
@@ -351,7 +352,7 @@ pub fn solve(layout: &LayoutScene, strikes: &Strikes) -> Result<SolvedLayout, Er
         })
         .collect();
 
-    let scene = Scene {
+    let mut scene = Scene {
         schema: layout.schema.clone(),
         name: layout.name.clone(),
         frame: layout.frame,
@@ -359,11 +360,13 @@ pub fn solve(layout: &LayoutScene, strikes: &Strikes) -> Result<SolvedLayout, Er
         speed: layout.speed,
         film: layout.film.clone(),
         objects: plain_objects,
+        models: layout.models.clone(),
         groups: plain_groups,
         looks,
         tracks: layout.tracks.clone(),
         shots: solved_shots,
     };
+    scene.settle();
 
     // Defer `attribute.no_size` / `scene.bad_size` for objects already flagged in
     // `authored_missing_size` so `check_layout` reports `size.missing` together with all faults.

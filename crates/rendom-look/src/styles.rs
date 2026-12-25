@@ -10,7 +10,7 @@ use crate::look::{Bind, Compile, Film, Finished, Moment, Seen, include, list};
 use crate::{DETAIL_ROWS, SLANG_FOLDER};
 use bytemuck::NoUninit;
 use rendom_core::{Error, Failure, Knob, Name, Setting, TICKS_PER_SECOND};
-use rendom_gpu::Kernel;
+use rendom_gpu::{Buffer, Kernel};
 use rendom_graph::{BufferId, Graph};
 use rendom_scene::{FrameState, Look, Scene};
 use rendom_shader::ShaderSource;
@@ -488,6 +488,7 @@ fn settings(scene: &Scene, tracks: &BTreeMap<Name, f32>) -> Result<Option<Look>,
         surface: None,
         lights: None,
         behind: None,
+        picture: Vec::new(),
         values,
     };
     Error::all(errors).map_or(Ok(Some(look)), Err)
@@ -574,6 +575,7 @@ pub struct Last<'a> {
     film: Film<'a>,
     gather: Kernel,
     last: Kernel,
+    copies: Option<Buffer>,
 }
 
 /// The numbers of the objects without a line.
@@ -612,7 +614,10 @@ impl<'a> Last<'a> {
             for (name, text) in rendom_shading::slang_files() {
                 source = source.with_file(name, text);
             }
-            source
+            match film.scene.copy_bits() {
+                0 => source,
+                bits => source.define("COPY_BITS", bits),
+            }
         };
         let last = source("last").with_file("names.slang", (film.names)(film.scene, Some(&look))?);
         let last = match film.scene.film.picture_file() {
@@ -641,7 +646,14 @@ impl<'a> Last<'a> {
             film,
             gather: compile(&source("gather"))?,
             last: compile(&last)?,
+            copies: None,
         }))
+    }
+
+    /// As [`Look::with_copies`](crate::Look::with_copies).
+    pub fn with_copies(mut self, copies: Option<Buffer>) -> Self {
+        self.copies = copies;
+        self
     }
 
     /// Room for what the samples leave.
@@ -668,10 +680,12 @@ impl<'a> Last<'a> {
         let fog = seen
             .fog
             .expect("Look keeps the fog when film.picture is there");
+        let copies = self.copies.as_ref().map_or(rest, |copies| g.buffer(copies));
         let mut pass = Bind::new(g, "picture.gather", &self.gather)
             .constants("gather", &constants)
             .read("hits", seen.hits)
             .read("rest", rest)
+            .read("copy_rest", copies)
             .read("light", seen.light)
             .read("share", seen.share)
             .read("fog", fog);
@@ -733,6 +747,7 @@ impl<'a> Last<'a> {
         let bytes = 12 * u64::from(size[0]) * u64::from(size[1]);
         let picture = g.temp_buffer("styled", bytes);
         let linear = g.temp_buffer("styled linear", bytes);
+        let copies = self.copies.as_ref().map_or(rest, |copies| g.buffer(copies));
         Bind::new(g, "picture", &self.last)
             .constants("picture", &constants)
             .read("finished_colour", done.picture)
@@ -742,6 +757,7 @@ impl<'a> Last<'a> {
             .read("cells", kept.cells)
             .read("borders", kept.borders)
             .read("rest", rest)
+            .read("copy_rest", copies)
             .read("film_values", values)
             .write("result", picture)
             .write("result_linear", linear)

@@ -271,9 +271,11 @@ impl<'a> Player<'a> {
             }
         };
         let world = World {
+            models: Vec::new(),
             pieces: objects
                 .iter()
                 .map(|o| Pieces {
+                    copies: None,
                     rest: &o.rest,
                     stone: o.stone,
                     seen: Default::default(),
@@ -370,6 +372,7 @@ impl<'a> Player<'a> {
                 sample,
                 size,
                 pieces: &[],
+                pictures: Default::default(),
             };
             let seen = self
                 .look

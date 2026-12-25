@@ -117,6 +117,13 @@ pub fn simulations<'a>(scene: &'a Scene, strikes: &Strikes) -> Result<Vec<Simula
             Build::Solid { operators, .. }
             | Build::Letters { operators, .. }
             | Build::Pieces { operators, .. } => operators,
+            Build::Copies { operators, .. } if simulate::node(operators).is_some() => {
+                return Err(refused(
+                    "simulate.copies",
+                    format!("\"{}\" holds copies, and copies cannot fall and collide yet", object.name),
+                    "write the pieces that fall as an object of pieces",
+                ));
+            }
             _ => continue,
         };
         let (Some(node), Some(fall)) = (simulate::node(graph), simulate::fall(graph, strikes)?) else {
@@ -503,6 +510,7 @@ pub fn words(scene: &Scene, strikes: &Strikes, simulation: &Simulation) -> Diges
                 extra, operators, ..
             } => ("letters", Some(extra), Some(operators)),
             Build::Pieces { table, operators, .. } => ("pieces", Some(table), Some(operators)),
+            Build::Copies { table, operators, .. } => ("copies", Some(table), Some(operators)),
             Build::Points { .. } => continue,
             Build::Plane => ("plane", None, None),
             Build::Field => ("field", None, None),
