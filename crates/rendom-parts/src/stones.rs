@@ -271,7 +271,14 @@ fn plain(asked: &Entry) -> Result<Value, Error> {
 pub fn unfold_stones(scene: &mut Value) -> Result<bool, Error> {
     let mut changed = false;
     let mut errors = Vec::new();
-    for object in scene.get_mut("objects").and_then(Value::as_array_mut).into_iter().flatten() {
+    let Some(scene) = scene.as_object_mut() else { return Ok(false) };
+    // the objects, and those of the models
+    let lists = scene.iter_mut().flat_map(|(key, value)| match key.as_str() {
+        "objects" => vec![value],
+        "models" => value.as_object_mut().into_iter().flat_map(|models| models.values_mut()).collect(),
+        _ => Vec::new(),
+    });
+    for object in lists.filter_map(Value::as_array_mut).flatten() {
         let Some(object) = object.as_object_mut() else { continue };
         let name = crate::name_of(object).to_owned();
         match unfold_in(object) {
@@ -312,6 +319,9 @@ mod tests {
 
     #[test]
     fn stones_in_a_scene_become_faces() {
+        let mut model = json!({"models": {"tower": [{"name": "eaves", "build": {"kind": "pieces", "shapes": [{"stone": "corbel"}]}}]}});
+        assert!(unfold_stones(&mut model).unwrap());
+        assert!(model.pointer("/models/tower/0/build/shapes/0/faces").is_some());
         let mut scene = json!({"objects": [{"name": "eaves", "build": {"kind": "pieces", "shapes": [
             {"stone": "corbel", "round": 0.5, "bevel": 0.02}, {"name": "left", "stone": "wedge", "lean": -1}]}}]});
         assert!(unfold_stones(&mut scene).unwrap());
