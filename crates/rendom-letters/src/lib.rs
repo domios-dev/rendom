@@ -19,7 +19,7 @@ pub mod setting;
 pub mod warnings;
 
 pub use distance::{
-    DistanceLayer, ExactOutlineOracle, SavedFile, build_distance_layer,
+    DistanceLayer, ExactOutlineOracle, LayerMaker, SavedFile, build_distance_layer,
     exact_outline_signed_distance,
 };
 pub use font::{

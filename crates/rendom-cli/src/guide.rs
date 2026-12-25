@@ -1050,7 +1050,7 @@ fn list_commands() -> (String, Value, Vec<String>) {
         let gpu = if cmd.needs_gpu { " [GPU]" } else { "" };
         writeln!(
             text,
-            "  {:<18} [{}] {}{}",
+            "{:<18} [{}] {}{}",
             cmd.name(),
             cmd.topic,
             cmd.summary,
