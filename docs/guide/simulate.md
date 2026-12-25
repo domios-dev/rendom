@@ -19,7 +19,7 @@ rendom frame --at 1.5 --out out/simulate.png
 ## Five values
 
 - `at` (required): strike or seconds when the pieces come loose, at the speed the motion before gave them; always the last motion.
-- `burst` (default `0` m/s): a blow low in the middle; what is above comes down after. `0` leaves a wall standing, `4` crumbles, `12` blows it out.
+- `burst` (default `0` m/s): a blow low in the middle; the top follows. `0` leaves a wall standing, `4` crumbles, `12` blows it out.
 - `bounce` (default `0.1`): `0` dead like wet clay, `0.1` stone, `0.6` rubber.
 - `grip` (default `0.6`): how steep the heap is; `0` flat like ice, `1.2` a high rough heap.
 - `seconds` (default `0`): how long they may move; `0` until all lies still, at most 20 s.

@@ -133,7 +133,7 @@ fn a_frame_after_the_break_is_refused_without_its_bake_and_outdated_with_another
     let scene = film(folder.path(), 100);
     let out = folder.path().join("out").to_string_lossy().into_owned();
     let render = |more: &[&str]| {
-        run_rendom(&[&["render", "draft", "--samples", "2", "--scene", &scene, "--range", "20f..23f", "--out", &out], more].concat())
+        run_rendom(&[&["render", "draft", "--scene", &scene, "--range", "20f..23f", "--out", &out], more].concat())
     };
     let missing = render(&[]);
     assert_eq!((missing.code, &missing.envelope["error"]["code"]), (6, &json!("cache.missing")), "{}", missing.envelope);
