@@ -390,7 +390,7 @@ fn a_camera_that_a_change_moves_is_told_and_so_is_a_wish_that_hides_a_new_size()
 }
 
 /// Every command with `--by`, one that changes something, on the castle or on the voice.
-const CHANGES: [(&str, bool); 26] = [
+const CHANGES: &[(&str, bool)] = &[
     ("scene new --name other --scene other.json", false),
     ("scene set main.yaw 10", false),
     ("scene add lamp class=free size=[1,1,2] size_reason=small on=ground right_of=main gap=30 look=stone", false),
@@ -491,7 +491,7 @@ fn every_change_needs_a_name_has_a_dry_run_and_changes_nothing_when_said_twice()
         let twice = film.ok(line);
         assert_eq!(twice["data"]["noop"], true, "{line}\n{twice}");
         assert!(files(folder) == after, "the second time has written: {line}");
-        if is_step {
+        if *is_step {
             // Nobody may believe that something has moved.
             assert_eq!(twice["data"]["already_made_in"], made["data"]["rev"], "{twice}");
             assert_eq!(twice["data"]["moved"], json!([]));
