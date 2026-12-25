@@ -204,7 +204,7 @@ impl parts::Geometry for Geometry {
 }
 
 /// A small table that is new in each sample.
-pub(super) fn upload<T: bytemuck::NoUninit>(
+pub(crate) fn upload<T: bytemuck::NoUninit>(
     passes: &mut Passes,
     name: &str,
     data: &[T],

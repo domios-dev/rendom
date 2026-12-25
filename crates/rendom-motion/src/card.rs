@@ -35,7 +35,7 @@
 //! `import random;` give what the engine's own operators use.
 
 use crate::operator::{Finished, Graph, Node, Operator, Port, ident, pascal};
-use crate::{SLANG_FOLDER, evaluate::engine_operators, evaluate::small};
+use crate::{SLANG_FOLDER, evaluate::engine_operators, evaluate::small, simulate::SIMULATE};
 use rendom_core::attribute::{Kind, PIECE_MOVING, PIECE_STATIC, POINT_MOVING, POINT_STATIC, Table};
 use rendom_core::{Digest, Error, Failure, Name, Strikes, Tick};
 use rendom_gpu::{Buffer, Device, Kernel};
@@ -168,6 +168,17 @@ impl Mover {
         self.columns.iter().map(|(_, buffer)| buffer.size()).sum()
     }
 
+    /// The last tick at which this mover knows the places. Afterwards they are read from the store
+    /// of the simulation.
+    pub fn simulated_at(&self, strikes: &Strikes) -> Result<Option<Tick>, Error> {
+        let last = self.chain.last().filter(|(node, _)| node.operator.as_str() == SIMULATE);
+        let Some((node, operator)) = last else {
+            return Ok(None);
+        };
+        let set = operator.finish(node, strikes)?;
+        Ok(Some(Tick(i64::from(set[&Name::new("at")?].tick()))))
+    }
+
     /// Adds one pass that calculates the given rows of the object at a tick. For the pieces that
     /// have not landed these are `landed..rows`, with [`crate::Motion::landed`].
     #[track_caller]
@@ -205,6 +216,9 @@ impl Mover {
         }
         if rows.is_empty() {
             return Ok(());
+        }
+        if self.simulated_at(strikes)?.is_some_and(|at| tick > at) {
+            return Err(crate::simulate::not_baked(tick.0));
         }
         let count = rows.end - rows.start;
         let mut words = vec![small(tick)? as u32, to.first, rows.start, count];

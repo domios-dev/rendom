@@ -1,6 +1,8 @@
 //! End-to-end tests of operational CLI commands (`rendom render`, `film check`,
 //! `export clip`, `job status`, `doctor`), one module per noun.
 
+#[path = "commands/bake.rs"]
+mod bake;
 #[path = "commands/doctor.rs"]
 mod doctor;
 #[path = "commands/export.rs"]
