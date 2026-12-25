@@ -6,9 +6,9 @@ use crate::shaders::{Shaders, names, values};
 use rendom_core::math::Vec3;
 use rendom_core::{Error, Tick};
 use rendom_geometry::{
-    Compile, Counts, Field, HIT_BYTES, Now, Pieces as Stones, Plane, Seen, Shapes, World as There, stone_of,
+    Compile, Copies, Counts, Field, HIT_BYTES, Model, Now, Pieces as Stones, Plane, Seen, Shapes, World as There, stone_of,
 };
-use rendom_gpu::Kernel;
+use rendom_gpu::{Buffer, Kernel};
 use rendom_graph::{BufferId, Finished, Graph as Passes};
 use rendom_motion::Motion;
 use rendom_scene::{Build, FrameState, Scene};
@@ -58,12 +58,45 @@ impl Geometry {
         let rest = world.groups.iter();
         let rest = rest.map(|group| group.table.pieces(group.object));
         let rest = rest.collect::<Result<Vec<_>, _>>()?;
+        let bodies = scene.models.values().map(|objects| {
+            let rest = objects.iter().map(|object| {
+                let (table, _) = object.pieces().expect("a model is made of pieces");
+                table.pieces(object.id())
+            });
+            rest.collect::<Result<Vec<_>, _>>()
+        });
+        let bodies = bodies.collect::<Result<Vec<_>, _>>()?;
+        let mut models = Vec::new();
+        for (objects, rest) in scene.models.values().zip(&bodies) {
+            let own = objects.iter().zip(rest).map(|(object, rest)| {
+                let look = scene.looks.get(&object.look);
+                let stone = look.map_or(Ok(None), |look| stone_of(look.kind.as_str(), &look.values))?;
+                Ok(Stones { rest, stone, seen: Seen::Both, casts: true, shapes: Shapes::default(), copies: None })
+            });
+            models.push(Model { pieces: own.collect::<Result<_, Error>>()? });
+        }
+        let models_by_name: Vec<_> = scene.models.keys().collect();
+        let of = |object: &rendom_scene::Object| -> Vec<usize> {
+            let Build::Copies { of, .. } = &object.build else {
+                return Vec::new();
+            };
+            let place = |name| models_by_name.iter().position(|known| *known == name);
+            of.iter().filter_map(place).collect()
+        };
+        let object = |group: &parts::Group| scene.objects.iter().find(|o| o.id() == group.object);
+        let of: Vec<_> = world.groups.iter().map(|group| object(group).map_or(Vec::new(), of)).collect();
         let mut pieces = Vec::new();
-        for (rest, group) in rest.iter().zip(&world.groups) {
+        for ((rest, group), of) in rest.iter().zip(&world.groups).zip(&of) {
             let object = scene.objects.iter().find(|o| o.id() == group.object);
             let look = object.and_then(|object| scene.looks.get(&object.look));
+            let copies = group.copies.then(|| Copies {
+                of,
+                variant: group.table.u32s("variant").unwrap_or_default(),
+                scale: group.table.f32s("scale").unwrap_or_default(),
+                lean: group.table.vec3s("lean").unwrap_or_default(),
+            });
             pieces.push(Stones {
-                copies: None,
+                copies,
                 rest,
                 seen: object.map_or(Seen::Both, |object| seen(object.seen)),
                 casts: group.casts,
@@ -84,7 +117,7 @@ impl Geometry {
             }),
         };
         let there = There {
-            models: Vec::new(),
+            models,
             pieces,
             planes: planes
                 .map(|o| Plane::new(o.id(), o.at, o.turn(), o.size).seen_by(seen(o.seen), o.casts))
@@ -103,6 +136,12 @@ impl Geometry {
             groups: world.groups.clone(),
             now: None,
         })
+    }
+
+    /// What the looks have to know of copies, if the film has any.
+    pub fn copies(&self) -> Option<Buffer> {
+        let (_, buffer) = self.own.copies()?;
+        Some(buffer.clone())
     }
 
     fn now(&self) -> &Now {

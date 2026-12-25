@@ -622,6 +622,27 @@ impl Scene {
         objects
     }
 
+    /// The objects of all models, in the order in which their bodies lie on the card: models by name, their objects as
+    /// written.
+    pub fn model_objects(&self) -> impl Iterator<Item = &Object> {
+        self.models.values().flatten()
+    }
+
+    /// So many bits the row of a hit keeps for the number of a body in its model: `COPY_BITS` of `rest.slang`. 0 without
+    /// copies.
+    pub fn copy_bits(&self) -> u32 {
+        let copies = |object: &Object| matches!(object.build, Build::Copies { .. });
+        if !self.objects.iter().any(copies) {
+            return 0;
+        }
+        let bodies = |objects: &Vec<Object>| {
+            let tables = objects.iter().filter_map(Object::pieces);
+            tables.map(|(table, _)| table.rows()).sum::<usize>()
+        };
+        let most = self.models.values().map(bodies).max().unwrap_or(0);
+        usize::BITS - most.saturating_sub(1).max(1).leading_zeros()
+    }
+
     /// Measures the models and tells the copies. Whoever builds or changes a scene in memory calls it before
     /// [`Scene::check`]; reading a scene does it.
     pub fn settle(&mut self) {

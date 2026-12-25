@@ -225,7 +225,8 @@ fn resting_groups(
         if !whole && (landed > 0 || is_lamp(film, group, state)) {
             return Ok(None);
         }
-        takes.push(whole);
+        // a body in a copy has no light of its own to keep
+        takes.push(whole && !group.copies);
     }
     Ok(takes.contains(&true).then_some(takes))
 }

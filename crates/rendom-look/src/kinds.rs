@@ -700,7 +700,7 @@ pub fn check(scene: &Scene) -> Vec<Error> {
             ));
         }
     }
-    for object in &scene.objects {
+    for object in scene.objects.iter().chain(scene.model_objects()) {
         if let Some(look) = scene.looks.get(&object.look)
             && !look.kind.as_str().starts_with("material.")
         {

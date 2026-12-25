@@ -370,6 +370,7 @@ mod tests {
                 graph: graph.clone(),
                 first: 0,
                 casts: object.casts,
+                copies: false,
                 stored: None,
             })
         });
