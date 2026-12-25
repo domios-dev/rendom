@@ -1,7 +1,8 @@
 //! Time, error and sameness of frames with and without the memory and the bake, for the speed of the film.
 //!
 //! - `race time SCENE FRAME...`: milliseconds on the card, alone and with a memory of the frame before.
-//! - `race row SCENE A..B`: these frames one after the other: samples read, room, milliseconds and wall time of each.
+//! - `race row SCENE A..B[/STEP]`: these frames one after the other: samples read, room, milliseconds and wall time of
+//!   each. With a step each frame comes after the one before it, which is drawn as well but not told.
 //! - `race same SCENE A..B[/STEP]...`: draws these frames in a row with the memory and without it, and counts bits.
 //! - `race error REF_FOLDER SCENE FRAME...`: against 1,024 samples, which are kept in the folder.
 //!
@@ -148,14 +149,28 @@ fn times(gpu: &Device, quality: &Quality, path: &Path, frame: u32) {
 
 fn row(gpu: &Device, quality: &Quality, path: &Path, range: &str) {
     let time = time_of(path);
+    let (range, step) = range.split_once('/').unwrap_or((range, "1"));
     let (a, b) = range.split_once("..").unwrap();
+    let frames = a.parse::<u32>().unwrap()..b.parse().unwrap();
+    let step: usize = step.parse().unwrap();
     for (still, bake) in SWITCHES {
         if std::env::var("ONLY").is_ok_and(|only| only != format!("{still}{bake}")) {
             continue;
         }
         let scene = scene_of(path, &[("still", still), ("bake", bake)]);
         let mut r = Renderer::new(gpu, film_of(&scene, &time, path), quality).unwrap();
-        for frame in a.parse().unwrap()..b.parse().unwrap() {
+        // the first one also tells the runner what the passes cost
+        draw(&mut r, frames.start);
+        r.remember(0);
+        r.remember(u32::MAX);
+        for frame in frames.clone().step_by(step) {
+            // the first frame of a shot has none before it
+            if step > 1
+                && still > 0
+                && let Ok(before) = r.start(frame - 1)
+            {
+                r.finish(before).unwrap();
+            }
             let begun = std::time::Instant::now();
             let started = r.start(frame).unwrap();
             let handed = begun.elapsed().as_secs_f64() * 1e3;
