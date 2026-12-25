@@ -305,6 +305,19 @@ fn each_of_the_seven_scale_codes_is_caught() {
         let rep = check_layout(&solved, &time.strikes);
         assert!(rep.errors.iter().any(|e| e.code == "place.overlap"));
 
+        // Dust is in the air around it, that is no overlap.
+        let mut dusty = s.clone();
+        dusty.objects.last_mut().unwrap().build = rendom_scene::Build::Points {
+            table: rendom_core::Table::default()
+                .with("id", rendom_core::Column::U32(vec![1]))
+                .with("rest_place", rendom_core::Column::Vec3(vec![[0.0; 3]]))
+                .with("rest_radius", rendom_core::Column::F32(vec![0.01])),
+            operators: Default::default(),
+        };
+        let solved = solve(&dusty, &time.strikes).unwrap();
+        let rep = check_layout(&solved, &time.strikes);
+        assert!(!rep.errors.iter().any(|e| e.code == "place.overlap"));
+
         // Adding `into: ["person"]` clears the overlap error.
         s.objects.last_mut().unwrap().into.push(Name::new("person").unwrap());
         let solved2 = solve(&s, &time.strikes).unwrap();

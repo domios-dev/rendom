@@ -109,7 +109,7 @@ impl Shaders {
             let place = error.place.as_ref();
             let ours = |name: String| {
                 let owner = name.split('/').next();
-                matches!(owner, Some("render" | "geometry" | "look"))
+                matches!(owner, Some("render" | "geometry" | "look" | "dust"))
             };
             if missing_include {
                 error.next = "check the #include path; shader includes resolve relative to the \

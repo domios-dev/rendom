@@ -21,6 +21,7 @@
 
 use crate::bake::changes_near;
 use crate::identity::{FrameInputs, json};
+use crate::points::stroke_ends;
 use crate::values::of_object;
 use rendom_core::time::sample_tick;
 use rendom_core::{Digest, Error, Strikes, Tick};
@@ -167,10 +168,12 @@ impl FrameInputs<'_> {
             last = last.max(tick);
             tell(&state(tick)?)?;
         }
-        // points are strokes that end with the last tick of the shutter
+        // points are strokes, and the camera is asked where each of them ends
         let end = last.max(Tick(close.0 - 1));
         if parts.points {
-            tell(&state(end)?)?;
+            for tick in stroke_ends(open, length) {
+                tell(&state(tick)?)?;
+            }
         }
         // whether light is baked depends on the tracks one frame before and after, and on nothing else of them
         let near = wants_bake(light, &first)
@@ -376,7 +379,8 @@ fn thing<'a>(
             let (table, _) = table.expect("it is made of points");
             let rest = table.points(object.id())?;
             let rest = Digest::of(bytemuck::cast_slice(&rest));
-            ("points", json(&rest), Vec::new())
+            // the water mirrors them as seen from the middle of the clouds, which follows from the places of the objects
+            ("points", json(&(rest, at)), Vec::new())
         }
         Build::Plane => ("plane", json(&(at, yaw, size)), Vec::new()),
         Build::Field => ("field", json(&(at, yaw, size)), Vec::new()),

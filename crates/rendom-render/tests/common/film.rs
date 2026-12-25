@@ -45,6 +45,8 @@ pub fn film() -> Film {
     let heap = json!({"id": {"u32": [1, 2, 3]}, "rest_place": {"vec3": [[0, 0, 0], [0, 0.4, 0.1], [0.2, 0.2, 0.3]]},
         "full_size": {"vec3": [[0.3, 0.3, 0.2], [0.2, 0.3, 0.3], [0.3, 0.2, 0.3]]}, "fall_after": {"i32": [0, 900, 400]},
         "fall_speed": {"vec3": [[-0.6, -0.5, 0.3], [0.5, -0.6, 0], [0, -0.9, 0.5]]}, "tumble": {"vec3": [[1, 2, 0], [0, 3, 1], [2, 0, 2]]}});
+    let motes = json!({"id": {"u32": [1, 2, 3, 4, 5]}, "rest_radius": {"f32": [0.05, 0.04, 0.06, 0.03, 0.05]},
+        "rest_place": {"vec3": [[-0.6, 0, 0.3], [0.3, 0.2, -0.2], [0, -0.4, 0], [0.7, 0.1, 0.4], [-0.2, 0.5, -0.4]]}});
     let scene = json!({"schema": "rendom.scene/1", "name": "small", "frame": [9, 16], "seed": 3, "film": {},
         "objects": [
             {"name": "lake", "class": "lake", "size": [60, 60, 0.2], "at": [0, 0, -0.1], "look": "lake", "build": {"kind": "plane"}},
@@ -55,13 +57,16 @@ pub fn film() -> Film {
                 "operators": [{"name": "open", "operator": "grow", "set": {"land": "tower.up", "flight": 0.3}}]}},
             {"name": "heap", "class": "wall", "size": [0.6, 0.8, 0.8], "at": [0.6, -0.9, 0.9], "look": "stone", "build": {"kind": "pieces", "table": heap,
                 "operators": [{"name": "drop", "operator": "fall", "set": {"at": "crash", "floor": 0}}]}},
-            {"name": "box", "class": "wall", "size": [0.4, 0.4, 0.4], "at": [0.2, -1.4, 0.2], "yaw": 30, "look": "paint"}],
+            {"name": "box", "class": "wall", "size": [0.4, 0.4, 0.4], "at": [0.2, -1.4, 0.2], "yaw": 30, "look": "paint"},
+            {"name": "motes", "class": "free", "size": [2, 2, 1], "at": [0, -2, 1], "look": "motes", "build": {"kind": "points", "table": motes,
+                "operators": [{"name": "air", "operator": "noise", "set": {"amount": 0.3}}]}}],
         "looks": {
             "lake": {"kind": "material.water", "values": {"ripple_height": 0.002, "roughness": 0.05}},
             "stone": {"kind": "material.slate", "values": {"snow": 0.1}},
             "tower_stone": {"kind": "material.honey", "values": {"mottle": 0.4}},
             "paint": {"kind": "material.plain", "values": {"colour": [0.5, 0.2, 0.1]}},
             "pane": {"kind": "material.pane", "values": {}},
+            "motes": {"kind": "material.dust", "values": {"bright": 2}},
             "key": {"kind": "light.key", "values": {"direction": [-0.6, -0.8, 0.7], "strength": 1}},
             "lamp": {"kind": "light.spot", "values": {"place": [-3, -2, 5], "target": [0, 0, 1], "strength": 2, "angle": 40, "size": 0.05, "beam": 1}},
             "spark": {"kind": "light.small", "values": {"place": [0.8, -1, 1.2], "strength": 0.4}},

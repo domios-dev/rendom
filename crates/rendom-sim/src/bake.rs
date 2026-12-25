@@ -54,6 +54,8 @@ pub struct Outcome {
     pub kept: usize,
     /// Everything rests at the end.
     pub rests: bool,
+    /// Pieces that still moved when it ended: they stand still from then on, as if held.
+    pub moving: usize,
     /// Pieces that fell below everything.
     pub lost: usize,
     /// The tables of hits, one for each object, for dust and sparks.
@@ -194,6 +196,7 @@ fn one<'d>(
         asked: simulation.fall.seconds,
         length: Tick(0),
         rests: false,
+        moving: 0,
         lost: 0,
         pieces: plan.starts.len(),
         field,
@@ -246,6 +249,7 @@ fn one<'d>(
         }
     }
     manifest.rests = state.rests();
+    manifest.moving = state.moving();
     manifest.lost = state.lost(&plan);
     manifest.hits = join_hits(&home, &plan, &manifest)?;
     put(&home.join(MANIFEST), &manifest.bytes())?;
@@ -277,6 +281,7 @@ fn outcome(home: &Path, manifest: &Manifest, calculated: usize, start: Instant, 
         calculated,
         kept: manifest.stretches.len() - calculated,
         rests: manifest.rests,
+        moving: manifest.moving,
         lost: manifest.lost,
         hits: manifest.hits.clone(),
         bytes,

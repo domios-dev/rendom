@@ -19,13 +19,13 @@ use rapier3d::parry::query::{
 };
 use rapier3d::parry::shape::{PackedFeatureId, Shape as Solid};
 use rapier3d::prelude::{
-    Collider, ColliderBuilder, ColliderHandle, NarrowPhase, PhysicsWorld, Pose, RigidBodyBuilder, RigidBodyHandle, Rotation, Vector,
+    Collider, ColliderBuilder, ColliderHandle, NarrowPhase, PhysicsWorld, Pose, RigidBodyBuilder, RigidBodyHandle, RigidBodyType, Rotation, Vector,
 };
 use rapier3d::rayon::prelude::*;
 use rendom_core::math::{Turn, Vec3};
 use rendom_core::{Column, Error, Failure, Shape, TICKS_PER_SECOND, Table};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Steps of the physics between two stored frames.
@@ -34,12 +34,27 @@ const FINE: i64 = 2;
 /// engine lets a heap rest only as a whole, and one stone that rolls would keep the others creeping. A stone in the
 /// air gains more than this in one step, so none hangs there.
 const STICKS: f32 = 0.08;
+/// Once fewer than this share of all stones move, what touches another sticks at a higher speed: by so much of
+/// [`STICKS`] more in each second, up to so many times. Without it the last few of 10,000 roll on for ever.
+const FEW: f32 = 0.05;
+const RUBS: f32 = 1.5;
+const MOST: f32 = 8.0;
 /// What is left of its speed then.
 const SLOWER: f32 = 0.5;
-/// A lump that sticks and has come less far than this since the last stored frame, in metres, stays where it was. The
-/// engine holds it by other stones in each step, and between them it would creep down every slope. One that loses its
-/// hold is faster than [`STICKS`] after one frame.
+/// What has come less far than this since the last stored frame, in metres, loses all its speed. The engine holds
+/// it by other stones in each step, and between them it would creep down every slope. What loses its hold falls 3 mm in
+/// that time.
 const SLIPS: f32 = 0.002;
+/// What is pushed gets no faster than it was, and twice what pushed it was, and this, in metres a second: a little more
+/// than what it falls in a step. A stone that was squeezed into a heavy lump would be shot out of a quiet heap
+/// otherwise.
+const FROM_NOTHING: f32 = 0.2;
+/// Not so a lump that reaches farther than this many stones: a shaft begins to tip as slowly as that.
+const TALL: f32 = 10.0;
+/// So many stored frames without a way worth a word, and a piece sleeps.
+const SLEEPS: u32 = (STRETCH / STEP) as u32;
+/// It wakes when something that touches it is faster than this, in metres a second.
+const WAKES: f32 = 0.1;
 /// A piece that has moved less than this since it was last stored, in metres, is stored where it was. A pile in which
 /// one stone still rolls would tremble by hundredths of a millimetre otherwise.
 const HOLD: f32 = 0.000_3;
@@ -140,6 +155,11 @@ impl State {
         }
     }
 
+    /// Pieces that have not come to rest.
+    pub fn moving(&self) -> usize {
+        self.how.iter().zip(&self.still).filter(|(how, still)| **how == AWAKE && **still == 0).count()
+    }
+
     /// Pieces that fell out of the scene.
     pub fn lost(&self, plan: &Plan) -> usize {
         let rows = self.how.iter().zip(&plan.starts);
@@ -229,7 +249,12 @@ struct Lump {
     /// Force, and torque about the middle of the lump, with which it rests: the mean of about the last third of a second.
     rests: Pair,
     /// Where its body was at the last stored frame.
+    last: Pose,
+    /// Where it lies, and for how many stored frames it has not come farther than [`STILL`] from there, or was only
+    /// shuffled ([`SLIPS`]). After a second it sleeps: it is a part of the ground until something that touches it moves.
     lies: Pose,
+    calm: u32,
+    sleeps: bool,
 }
 
 /// Something fell onto something.
@@ -285,6 +310,8 @@ pub(crate) struct World {
     floor: f32,
     /// Steps done.
     steps: u32,
+    /// Stored frames since nearly all lay still for the first time.
+    quiet: u32,
 }
 
 impl World {
@@ -296,7 +323,7 @@ impl World {
         set.dt = (STEP as f64 / FINE as f64 / TICKS_PER_SECOND as f64) as f32;
         set.length_unit = plan.stone().clamp(0.02, 5.0);
         // Three times as stiff as the engine's own value. With 10,000 stones the deepest overlap falls from 67 to
-        // 9 mm and the work stays the same (examples/measure.rs).
+        // 9 mm and the work stays the same (examples/measure_sim.rs).
         set.contact_softness.natural_frequency = 90.0;
         // the slots of our contacts are kept from step to step; see `Ground::meet`
         set.contact_clustering = false;
@@ -321,7 +348,7 @@ impl World {
         if floor == f32::INFINITY {
             floor = plan.bounds()[0][2];
         }
-        let mut world = Self { physics, stones: Vec::new(), lumps: Vec::new(), floor: floor - LOST, steps: 0 };
+        let mut world = Self { physics, stones: Vec::new(), lumps: Vec::new(), floor: floor - LOST, steps: 0, quiet: 0 };
         let mut solids: Vec<Option<ColliderBuilder>> = Vec::with_capacity(plan.starts.len());
         for Start { size, middle, shape, .. } in &plan.starts {
             let shape = shape.checked_sub(1).map(|n| &plan.shapes[n as usize]);
@@ -398,7 +425,7 @@ impl World {
             body.set_linvel(speed, true);
             body.set_angvel(spin, true);
         }
-        let mut lump = Lump { body, stones: rows, bonds, reach: 0.0, ways: Vec::new(), felt: Vec::new(), rests: [Vector::ZERO; 2], lies: Pose::IDENTITY };
+        let mut lump = Lump { body, stones: rows, bonds, reach: 0.0, ways: Vec::new(), felt: Vec::new(), rests: [Vector::ZERO; 2], last: Pose::IDENTITY, lies: Pose::IDENTITY, calm: 0, sleeps: false };
         lump.reach = self.reach(&lump);
         self.lumps.push(lump);
     }
@@ -503,7 +530,10 @@ impl World {
             ways: Vec::new(),
             felt: Vec::new(),
             rests: [Vector::ZERO; 2],
+            last: Pose::IDENTITY,
             lies: Pose::IDENTITY,
+            calm: 0,
+            sleeps: false,
         });
         let mut kept = gone.iter().map(|gone| !gone);
         lump.bonds.retain(|_| kept.next().expect("a word for each bond"));
@@ -515,7 +545,7 @@ impl World {
         }
         let (ways, felt) = (std::mem::take(&mut lump.ways), std::mem::take(&mut lump.felt));
         let mut pieces: Vec<Lump> = (0..count)
-            .map(|_| Lump { body: lump.body, stones: Vec::new(), bonds: Vec::new(), reach: 0.0, ways: Vec::new(), felt: Vec::new(), rests: [Vector::ZERO; 2], lies: Pose::IDENTITY })
+            .map(|_| Lump { body: lump.body, stones: Vec::new(), bonds: Vec::new(), reach: 0.0, ways: Vec::new(), felt: Vec::new(), rests: [Vector::ZERO; 2], last: Pose::IDENTITY, lies: Pose::IDENTITY, calm: 0, sleeps: false })
             .collect();
         for bond in lump.bonds {
             pieces[of[slot(bond.stones[0])]].bonds.push(bond);
@@ -630,7 +660,7 @@ impl World {
                 middle: body.center_of_mass(),
                 speed: body.linvel(),
                 spin: body.angvel(),
-                asleep: body.is_sleeping(),
+                asleep: body.is_sleeping() || lump.sleeps,
             },
             _ => Before { middle: Vector::ZERO, speed: Vector::ZERO, spin: Vector::ZERO, asleep: true },
         };
@@ -638,7 +668,7 @@ impl World {
     }
 
     /// One step of the engine, what broke in it, and who hit whom.
-    fn step(&mut self, ago: i64, hits: &mut BTreeMap<u32, Hit>) {
+    fn step(&mut self, ago: i64, hits: &mut BTreeMap<u32, Hit>, touched: &mut BTreeSet<usize>) {
         let before = self.moving();
         self.physics.step();
         self.steps += 1;
@@ -655,6 +685,9 @@ impl World {
                 }
             })
             .collect();
+        let mut woken: BTreeSet<usize> = BTreeSet::new();
+        // how fast what pushed each lump was
+        let mut pushers: Vec<Option<f32>> = vec![None; self.lumps.len()];
         for pair in self.physics.contact_pairs() {
             let Some(met) = pair.rigid() else { continue };
             let solids = [pair.collider1, pair.collider2].map(|solid| &self.physics.colliders[solid]);
@@ -662,6 +695,15 @@ impl World {
             let speed = |side: usize, place| {
                 rows[side].map_or(Vector::ZERO, |row| before[self.stones[row as usize].lump].at(place))
             };
+            let lumps = rows.map(|row| row.map(|row| self.stones[row as usize].lump));
+            for side in [0, 1] {
+                let Some(sleeper) = lumps[side].filter(|n| self.lumps[*n].sleeps) else { continue };
+                let points = met.manifolds.iter().flat_map(|m| &m.points);
+                let mut touching = points.filter(|p| p.dist < TOUCHES || p.data.impulse > 0.0);
+                if touching.any(|p| speed(1 - side, *solids[0].position() * p.local_p1).length() > WAKES) {
+                    woken.insert(sleeper);
+                }
+            }
             if weigh && bonded {
                 let touching = |m: &&ContactManifold<ContactManifoldData, ContactData>| m.points.iter().any(|p| p.dist < TOUCHES);
                 for manifold in met.manifolds.iter().filter(touching) {
@@ -689,6 +731,12 @@ impl World {
                 push += strength;
                 spot += place * strength;
                 meets = meets.max((speed(0, place) - speed(1, place)).dot(normal));
+            }
+            for side in [0, 1] {
+                if let Some(n) = lumps[side] {
+                    let pusher = speed(1 - side, spot / push).length();
+                    pushers[n] = Some(pushers[n].map_or(pusher, |known| known.max(pusher)));
+                }
             }
             for (side, way) in [(0, -1.0), (1, 1.0)].into_iter().filter(|_| bonded) {
                 let Some(stone) = rows[side].map(|row| &self.stones[row as usize]) else { continue };
@@ -726,6 +774,26 @@ impl World {
             if hit.strength > known.strength {
                 *known = hit;
             }
+        }
+        for (n, pusher) in pushers.iter().enumerate() {
+            if pusher.is_some() {
+                touched.insert(n);
+            }
+            let Some(pusher) = pusher.filter(|_| !self.lumps[n].sleeps) else { continue };
+            let reach = self.lumps[n].reach;
+            let most = before[n].speed.length() + before[n].spin.length() * reach + 2.0 * pusher + FROM_NOTHING;
+            let body = &mut self.physics.bodies[self.lumps[n].body];
+            let (speed, spin) = (body.linvel(), body.angvel());
+            let now = speed.length() + spin.length() * reach;
+            if now > most {
+                body.set_linvel(speed * (most / now), false);
+                body.set_angvel(spin * (most / now), false);
+            }
+        }
+        for n in woken {
+            let lump = &mut self.lumps[n];
+            (lump.sleeps, lump.calm) = (false, 0);
+            self.physics.bodies[lump.body].set_body_type(RigidBodyType::Dynamic, true);
         }
         if bonded {
             self.crack(&before, got, weigh);
@@ -855,30 +923,46 @@ impl World {
 
     /// Goes on to the next stored frame. Gives the hardest hit of each stone in it.
     pub fn advance(&mut self, state: &mut State) -> Vec<Hit> {
-        let mut hits = BTreeMap::new();
+        let (mut hits, mut touched) = (BTreeMap::new(), BTreeSet::new());
         for step in 1..=FINE {
-            self.step((FINE - step) * STEP / FINE, &mut hits);
+            self.step((FINE - step) * STEP / FINE, &mut hits, &mut touched);
         }
+        // the last of a heap comes to rest by rubbing: more and more, once nearly all lie still
+        let moving = |lump: &&Lump| lump.calm == 0 && !lump.sleeps;
+        let moves: usize = self.lumps.iter().filter(moving).map(|lump| lump.stones.len()).sum();
+        let all: usize = self.lumps.iter().map(|lump| lump.stones.len()).sum();
+        if self.quiet > 0 || (moves as f32) < FEW * all as f32 && self.steps > SLEEPS {
+            self.quiet += 1;
+        }
+        let sticks = STICKS * (1.0 + RUBS * self.quiet as f32 / SLEEPS as f32).min(MOST);
+        let tall = TALL * self.physics.integration_parameters.length_unit;
         for n in 0..self.lumps.len() {
             let Lump { body: handle, reach, .. } = self.lumps[n];
-            let many = self.lumps[n].stones.len() > 1;
             if self.lumps[n].stones.is_empty() {
                 continue;
             }
             let body = &mut self.physics.bodies[handle];
             let (speed, spin) = (body.linvel(), body.angvel());
-            if !body.is_sleeping() && speed.length() + spin.length() * reach < STICKS {
-                let held = many && slip(&self.lumps[n].lies, body.position(), reach) < SLIPS;
+            let held = reach < tall && slip(&self.lumps[n].last, body.position(), reach) < SLIPS;
+            let slow = speed.length() + spin.length() * reach < if touched.contains(&n) { sticks } else { STICKS };
+            if !body.is_sleeping() && !self.lumps[n].sleeps && (held || slow) {
                 let slower = if held { 0.0 } else { SLOWER };
                 body.set_linvel(speed * slower, false);
                 body.set_angvel(spin * slower, false);
-                if held {
-                    body.set_position(self.lumps[n].lies, false);
-                }
             }
-            self.lumps[n].lies = *body.position();
+            let lump = &mut self.lumps[n];
+            lump.last = *body.position();
+            if held || slip(&lump.lies, &lump.last, reach) < STILL {
+                lump.calm += 1;
+            } else {
+                (lump.lies, lump.calm) = (lump.last, 0);
+            }
+            if lump.calm >= SLEEPS && !lump.sleeps {
+                lump.sleeps = true;
+                body.set_body_type(RigidBodyType::Fixed, false);
+            }
             let at = *body.position();
-            let how = if body.is_sleeping() { ASLEEP } else { AWAKE };
+            let how = if body.is_sleeping() || self.lumps[n].sleeps { ASLEEP } else { AWAKE };
             let gone = body.center_of_mass().z < self.floor;
             for row in self.lumps[n].stones.iter().map(|row| *row as usize) {
                 let stone = &mut self.stones[row];

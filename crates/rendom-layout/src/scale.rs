@@ -461,7 +461,8 @@ fn check_internal(
 
     // 2. place.floating
     for (o, wb, lo, _hi) in &valid_boxes {
-        if o.class == "stage" {
+        // the air stands on nothing
+        if o.class == "stage" || matches!(o.build, Build::Points { .. }) {
             continue;
         }
         if let Some(reason) = hangs.get(&o.name) {
@@ -566,6 +567,10 @@ fn check_internal(
     for i in 0..valid_boxes.len() {
         let (a, wb_a, lo_a, hi_a) = &valid_boxes[i];
         for (b, wb_b, lo_b, hi_b) in &valid_boxes[i + 1..] {
+            // Points are air: dust and snow lie around everything, also around what stands in them.
+            if [a, b].iter().any(|o| matches!(o.build, Build::Points { .. })) {
+                continue;
+            }
             // Fast AABB rejection: must overlap by more than 1 cm on all 3 axes to exceed tolerance.
             if hi_a[0] <= lo_b[0] + OVERLAP_TOLERANCE_M
                 || hi_b[0] <= lo_a[0] + OVERLAP_TOLERANCE_M
