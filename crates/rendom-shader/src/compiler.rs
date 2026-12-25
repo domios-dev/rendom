@@ -200,6 +200,16 @@ impl Compiler {
     }
 
     fn request(&self, s: &ShaderSource, places: &Places) -> String {
+        // Each film file has records of its own. Else all scenes on this machine would share the few places of one pass
+        // of the engine, and push each other out.
+        let own: Vec<String> = s
+            .files
+            .iter()
+            .flat_map(|(name, text)| {
+                let included = text.lines().filter_map(|line| line.strip_prefix("#include \"")?.strip_suffix('"'));
+                included.map(move |path| format!("{name} {}", places.short(path)))
+            })
+            .collect();
         let dirs: Vec<String> = s
             .dirs
             .iter()
@@ -211,10 +221,11 @@ impl Compiler {
             .defines
             .iter()
             .flat_map(|(n, v)| [&b"define"[..], n.as_bytes(), v.as_bytes()]);
+        let theirs = own.iter().flat_map(|t| [&b"includes"[..], t.as_bytes()]);
         let options = [s.optimize as u8, s.debug as u8];
         cache::hash(
             [
-                &b"rendom shader 5"[..],
+                &b"rendom shader 6"[..],
                 slang::RELEASE.as_bytes(),
                 s.path.as_bytes(),
                 s.entry.as_bytes(),
@@ -222,7 +233,8 @@ impl Compiler {
             ]
             .into_iter()
             .chain(dirs)
-            .chain(defines),
+            .chain(defines)
+            .chain(theirs),
         )
     }
 
@@ -255,13 +267,19 @@ impl Compiler {
             false => Places::new(s.dirs.iter().chain(&self.dirs)),
         };
         let request = self.request(s, &places);
-        if let Some(dir) = &self.cache
-            && let Some((v, spirv)) =
-                cache::find(dir, &request, |p| read(&places.long(p)).map(digest))
-        {
-            let v = v.map_paths(|path| places.long(path));
-            seen.clone_from(&v.files);
-            return Ok(Shader::new(s, spirv, v, true, start));
+        // Several processes often start with the same new shader: one compiles it, the others wait and take it.
+        let mut turn = None;
+        if let Some(dir) = &self.cache {
+            for _ in 0..2 {
+                if let Some((v, spirv)) = cache::find(dir, &request, |p| read(&places.long(p)).map(digest)) {
+                    let v = v.map_paths(|path| places.long(path));
+                    seen.clone_from(&v.files);
+                    return Ok(Shader::new(s, spirv, v, true, start));
+                }
+                if turn.is_none() {
+                    turn = cache::turn(dir, &request);
+                }
+            }
         }
 
         let main = read(&s.path);
@@ -339,6 +357,7 @@ impl Compiler {
                 place: None,
             });
         }
+        drop(turn);
         Ok(Shader::new(s, spirv, version, false, start))
     }
 

@@ -56,6 +56,17 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     })
 }
 
+/// The right to compile this request, until it is dropped. It ends with the process, however that ends. `None`: the folder
+/// cannot be written, and then nobody has to wait.
+pub(crate) fn turn(dir: &Path, request: &str) -> Option<std::fs::File> {
+    let dir = dir.join("turns");
+    std::fs::create_dir_all(&dir).ok()?;
+    // so many files at most; two requests that share one only wait for each other
+    let file = std::fs::File::create(dir.join(request.get(..3)?)).ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
+
 fn versions(dir: &Path, request: &str) -> Vec<Version> {
     std::fs::read(dir.join(format!("{request}.json")))
         .ok()
