@@ -1,62 +1,35 @@
-# Materials, Light, Sky, Snow, Moon, Dawn, and Fog
+# Materials
 
-Materials, lights, sky, moon, fog, and tone curve live under `"looks"` in `scene.json`. Each entry has `"kind"`, optional `"surface"` (only for `material.film`), and optional `"values"` (defaults to `{}`).
+Give objects stone, rock, water, metal, plain paint, or glowing window surfaces under `"looks"` with no UVs.
 
-## Example: slate with snow, glowing pane, key light, moon, and sky
-
-```json scene
-{
-  "schema": "rendom.scene/1",
-  "name": "mat_demo",
-  "frame": [1080, 1920],
-  "seed": 1,
-  "objects": [
-    {"name": "floor", "class": "stage", "size": [40, 40, 0.2], "at": [0, 0, -0.1], "look": "ground", "build": {"kind": "plane"}},
-    {"name": "stone_block", "class": "block", "size": [0.9, 0.9, 1.4], "at": [0, 0, 0.7], "look": "slate"},
-    {"name": "lantern", "class": "block", "size": [0.35, 0.35, 0.35], "at": [0, 0, 1.575], "look": "lamp"}
-  ],
-  "looks": {
-    "ground": {"kind": "material.plain", "values": {"colour": [0.03, 0.035, 0.045], "roughness": 0.6, "snow": 0.4}},
-    "slate": {"kind": "material.slate", "values": {"wet": 0.5, "snow": 0.6}},
-    "lamp": {"kind": "material.pane", "values": {"glow": 2.0, "warmth": 2500, "cast": 2.0, "dark_share": 0}},
-    "sun": {"kind": "light.key", "values": {"direction": [-0.25, 1.0, 0.30], "colour": [0.75, 0.86, 1.0], "strength": 2.2}},
-    "moon": {"kind": "light.moon", "values": {"way": [-0.25, 1.0, 0.30], "bright": 3.0, "size": 3.5}},
-    "sky": {"kind": "light.sky", "values": {"low": [0.015, 0.023, 0.037], "high": [0.002, 0.003, 0.005], "dawn": 0.0}}
-  },
-  "shots": [
-    {"name": "s1", "from": 0, "to": 1, "shutter": 0, "camera": [
-      {"at": 0, "pos": [0, -6, 1.8], "target": [0, 0, 0.9], "vfov": 34}
-    ]}
-  ]
-}
-```
-
-## List all built-in looks and knobs
+## Example
 
 ```sh
-rendom guide list materials --json
+rendom scene new --name stone_demo --by anna
+rendom scene set looks.slate '{"preset":"wet_slate","values":{"soaked":0.7,"snow":0.5}}' looks.win '{"preset":"candle_window","values":{"warmth":3000,"glow":2.6,"cast":2.5}}' --by anna
+rendom scene add keep class=tower size=[10,10,22] on=ground look=slate --by anna
+rendom scene add lantern class=window size=[2.4,2.4,3.2] on=keep look=win --by anna
 ```
 
 ```json expect
-{"ok": true, "command": "guide list", "data": {"kind": "materials", "items": [{"name": "material.slate"}]}}
+{"ok": true, "command": "scene add", "data": {"rev": 4, "check": {"failed": 0}}}
 ```
 
-Run `rendom guide list materials` for one line per kind, `rendom guide list materials slate` (or `plain`, `pane`, `key`, `moon`, `sky`, `fog`, `finish`) for its knobs with main knobs first, or `rendom guide list presets` for ready-made looks and lights (`"preset": "wet_slate"` with overrides beside it or in `"values"`).
+## Five values
 
-## Writing values, snow, moon, and dawn
+- `preset`: tested starting point (`wet_slate`, `dry_slate`, `wet_rock`, `still_water`, `candle_window`, `forged_iron`); override any knob in `values`.
+- `soaked` (`slate`, `rock`): wetness on walls and tops together — `0` dry chalky stone, `0.3` damp sheen, `0.6` rain-slick dark stone, `1` streaming gloss.
+- `snow` (`slate`, `honey`, `rock`, `plain`, `metal`): lying snow on upward faces — `0` bare, `0.5` flat tops white, `1` steep roofs covered too.
+- `warmth` (`pane`, Kelvin): `1900` fiery orange-red, `2500`–`3200` warm candle gold, `5200` neutral white, `8500` cold blue (`cast` throws light onto nearby stone).
+- `roughness` (`plain`, `water`, `metal`): `0.03` crisp mirror reflections, `0.3` satin sheen, `0.9` dry matte chalk.
 
-- Single numbers take no brackets: `"roughness": 0.6`, `"strength": 2.2`, `"snow": 0.6`. Colours/vectors take 3 numbers. Always spell `colour`.
-- Animate any scalar knob without a shader using a track named `"<look>.<knob>"` (e.g. `"lamp.glow"` or `"sky.dawn"`).
-- **Snow:** `snow` (`0..1`) on `material.plain`, `slate`, `honey` and `rock` lies on what faces up (`0.5` flat tops, `1` steeper roofs too).
-- **Moon:** `light.moon` draws a glowing disc in the sky behind fog (`way`, `bright`, `size`, `colour`, `halo`, `halo_size`, `marks`). It is visual only — give `light.key`'s `direction` the same vector as `way` to cast moonlight from it.
-- **Dawn:** `dawn` (`0..1`) on `light.sky` blends from night (`low`, `high`, `glow`, `fill`) to dawn (`dawn_low`, `dawn_high`, `dawn_glow`, `dawn_fill`), and `air.fog`'s `dawn_colour` follows it. Animate `"sky.dawn"` with a track.
-- `material.plain` has `glow` (self-emission only); `material.pane` glows **and** casts real light onto nearby objects (`cast`).
-- At most one each of `light.key`, `light.rim`, `light.sky`, `light.moon`, `air.fog`, and `picture.finish` (`look.twice`).
+All values (all 8 surface kinds, 26 presets): `rendom guide list materials` and `rendom guide list presets` (also `rendom guide lights`, `rendom guide sky`, `rendom guide fog`, `rendom guide finish`).
 
-## Sky, tone curve, and how bright is bright
+## Picture
 
-- **Default sky** (if `light.sky` is omitted) is dark night blue (`low: [0.015, 0.023, 0.037]`, `high: [0.0016, 0.0026, 0.0044]`).
-- **Tone curve and bloom** (`picture.finish`) run automatically: linear `0.18` maps to `0.17` on screen (mid grey); `0.02` is dark charcoal; linear values **above `1.0`** (`strength: 2.2`, `glow: 2.0..6.0`) roll off smoothly towards `white: 0.94` with soft bloom. Very high `glow` (`> 8`) washes faces flat bright.
-- There are no UVs: 3D patterns use `hit.pattern_point + hit.pattern_offset` in metres.
+Run `rendom guide materials --picture` to write `materials.png` from the example above (rain-soaked snow-topped slate lit by a warm candle-gold window lantern).
 
-Next: `rendom guide shaders`, `rendom guide rendering`.
+## Usual mistake
+
+- Raising `wet` instead of `soaked` on a vertical wall: `wet` only wets upward tops (defaults to `0.9` already); use `soaked` for walls and tops together.
+- Spelling `color` instead of `colour` (`look.unknown_value`), or setting `glow > 8` which washes faces flat white.

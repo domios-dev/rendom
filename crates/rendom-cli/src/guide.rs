@@ -20,6 +20,7 @@ pub struct Topic {
     pub name: &'static str,
     pub summary: &'static str,
     pub markdown: &'static str,
+    pub picture: Option<&'static [u8]>,
 }
 
 /// All manual topics, in reading order.
@@ -28,91 +29,133 @@ pub const TOPICS: &[Topic] = &[
         name: "start",
         summary: "Your first film: begin by a command, first still, first clip",
         markdown: include_str!("../../../docs/guide/start.md"),
+        picture: Some(include_bytes!("../../../docs/guide/pictures/start.png")),
     },
     Topic {
         name: "scene",
         summary: "Scene JSON schema (rendom.scene/1), build kinds, external tables",
         markdown: include_str!("../../../docs/guide/scene.md"),
+        picture: None,
     },
     Topic {
         name: "sizes",
         summary: "Metres, full box sizes, size classes, model scale",
         markdown: include_str!("../../../docs/guide/sizes.md"),
+        picture: None,
     },
     Topic {
         name: "places",
         summary: "Axes (X right, +Y forward, Z up), box middle, stacking, yaw",
         markdown: include_str!("../../../docs/guide/places.md"),
+        picture: None,
     },
     Topic {
         name: "parts",
         summary: "Relations instead of numbers, one thing used many times, rows and rings, made tables",
         markdown: include_str!("../../../docs/guide/parts.md"),
+        picture: None,
     },
     Topic {
         name: "camera",
-        summary: "Shots, camera keyframes, lens, shift, easing, framing",
+        summary: "Framing by wishes or keyframes, lens, round, shutter",
         markdown: include_str!("../../../docs/guide/camera.md"),
+        picture: Some(include_bytes!("../../../docs/guide/pictures/camera.png")),
     },
     Topic {
         name: "time",
         summary: "Ticks (48,000/s), time.json, strikes, --at forms, tracks",
         markdown: include_str!("../../../docs/guide/time.md"),
+        picture: None,
     },
     Topic {
         name: "changing",
-        summary: "Read and change a scene by commands alone: probe, set, add, repeat, swap, split",
+        summary: "Read and change a scene by commands: show, set, scale, apply, dry-run",
         markdown: include_str!("../../../docs/guide/changing.md"),
+        picture: Some(include_bytes!("../../../docs/guide/pictures/changing.png")),
     },
     Topic {
         name: "together",
         summary: "Several at once in one scene: names, conflicts, holds, log, undo",
         markdown: include_str!("../../../docs/guide/together.md"),
+        picture: None,
     },
     Topic {
         name: "clock",
         summary: "clock.json: lines, words, strikes on words, a new take, subtitles",
         markdown: include_str!("../../../docs/guide/clock.md"),
+        picture: None,
     },
     Topic {
         name: "motions",
         summary: "Pure-time operators, operator graphs, piece attributes",
         markdown: include_str!("../../../docs/guide/motions.md"),
+        picture: None,
     },
     Topic {
         name: "materials",
-        summary: "Materials, lights, sky, fog, tone curve, and brightness",
+        summary: "Surface materials, presets, wetness, snow, glowing panes",
         markdown: include_str!("../../../docs/guide/materials.md"),
+        picture: Some(include_bytes!("../../../docs/guide/pictures/materials.png")),
+    },
+    Topic {
+        name: "lights",
+        summary: "Key light, rim outline, spotlight cones, small lamps",
+        markdown: include_str!("../../../docs/guide/lights.md"),
+        picture: Some(include_bytes!("../../../docs/guide/pictures/lights.png")),
+    },
+    Topic {
+        name: "sky",
+        summary: "Sky backdrop, moon disc, and night-to-dawn transition",
+        markdown: include_str!("../../../docs/guide/sky.md"),
+        picture: Some(include_bytes!("../../../docs/guide/pictures/sky.png")),
+    },
+    Topic {
+        name: "fog",
+        summary: "Ground mist, distance haze, cloud bands, backlit air",
+        markdown: include_str!("../../../docs/guide/fog.md"),
+        picture: Some(include_bytes!("../../../docs/guide/pictures/fog.png")),
+    },
+    Topic {
+        name: "finish",
+        summary: "Tone curve, exposure, contrast, bloom, grain, calm sampling",
+        markdown: include_str!("../../../docs/guide/finish.md"),
+        picture: Some(include_bytes!("../../../docs/guide/pictures/finish.png")),
     },
     Topic {
         name: "pictures",
         summary: "The same film as ink and wash, pencil or two-ink print; a last pass of your own",
         markdown: include_str!("../../../docs/guide/pictures.md"),
+        picture: None,
     },
     Topic {
         name: "shaders",
         summary: "Film Slang shaders (distance, surface, light, air) and film operators",
         markdown: include_str!("../../../docs/guide/shaders.md"),
+        picture: None,
     },
     Topic {
         name: "looking",
         summary: "Rendering checked stills, reading pass timings and stderr logs",
         markdown: include_str!("../../../docs/guide/looking.md"),
+        picture: None,
     },
     Topic {
         name: "sheets",
         summary: "Choosing with the eyes: knob sheets, presets, contact sheets, compare, variants",
         markdown: include_str!("../../../docs/guide/sheets.md"),
+        picture: None,
     },
     Topic {
         name: "rendering",
         summary: "Qualities, five-field rule, output formats, atomic checks",
         markdown: include_str!("../../../docs/guide/rendering.md"),
+        picture: None,
     },
     Topic {
         name: "errors",
         summary: "JSON envelopes, exit codes (0, 2..6), error structure",
         markdown: include_str!("../../../docs/guide/errors.md"),
+        picture: None,
     },
 ];
 
@@ -249,7 +292,7 @@ pub fn overview(json_mode: bool) -> Output {
     )
     .ok();
     writeln!(text).ok();
-    writeln!(text, "TOPICS (run `rendom guide <topic>`)").ok();
+    writeln!(text, "TOPICS (run `rendom guide <topic>`, add `--picture` for its image)").ok();
     for topic in TOPICS {
         writeln!(text, "  {:<12} {}", topic.name, topic.summary).ok();
     }
@@ -309,37 +352,83 @@ pub fn overview(json_mode: bool) -> Output {
     })
 }
 
-/// Entry point for `rendom guide [topic]`.
+/// Entry point for `rendom guide [topic] [--picture [FILE]]`.
 pub fn run_guide(args: &[String], json_mode: bool) -> Output {
     if args.is_empty() {
         return overview(json_mode);
     }
-    if let Some(flag) = args.iter().find(|a| a.starts_with('-')) {
+
+    let mut topic_arg: Option<&str> = None;
+    let mut want_picture = false;
+    let mut picture_out: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--picture" {
+            if want_picture {
+                return error_output(
+                    "guide",
+                    Error::new(
+                        Failure::Usage,
+                        "cli.usage",
+                        "duplicate flag \"--picture\" for rendom guide",
+                        "use `rendom guide <topic> --picture [FILE]`",
+                    ),
+                    json_mode,
+                );
+            }
+            want_picture = true;
+            if let Some(next) = args.get(i + 1)
+                && !next.starts_with('-')
+                && (topic_arg.is_some() || args.len() > i + 2)
+            {
+                picture_out = Some(next.as_str());
+                i += 1;
+            }
+        } else if arg.starts_with('-') {
+            return error_output(
+                "guide",
+                Error::new(
+                    Failure::Usage,
+                    "cli.usage",
+                    format!("unknown flag \"{arg}\" for rendom guide"),
+                    "use `rendom guide [topic] [--picture [FILE]] [--json]`",
+                ),
+                json_mode,
+            );
+        } else if topic_arg.is_none() {
+            topic_arg = Some(arg);
+        } else if want_picture && picture_out.is_none() {
+            picture_out = Some(arg);
+        } else {
+            return error_output(
+                "guide",
+                Error::new(
+                    Failure::Usage,
+                    "cli.usage",
+                    format!("expected one topic name, got \"{}\"", args.join(" ")),
+                    "use `rendom guide <topic> [--picture [FILE]]` or `rendom guide list <kind> [name]`",
+                ),
+                json_mode,
+            );
+        }
+        i += 1;
+    }
+
+    let Some(asked) = topic_arg else {
         return error_output(
             "guide",
             Error::new(
                 Failure::Usage,
                 "cli.usage",
-                format!("unknown flag \"{flag}\" for rendom guide"),
-                "use `rendom guide [topic] [--json]`",
+                "--picture requires a topic name",
+                "use `rendom guide <topic> --picture [FILE]`",
             ),
             json_mode,
         );
-    }
-    if args.len() > 1 {
-        return error_output(
-            "guide",
-            Error::new(
-                Failure::Usage,
-                "cli.usage",
-                format!("expected one topic name, got \"{}\"", args.join(" ")),
-                "use `rendom guide <topic>` or `rendom guide list <kind> [name]`",
-            ),
-            json_mode,
-        );
-    }
-    let asked = &args[0];
-    let Some(topic) = TOPICS.iter().find(|t| t.name == asked.as_str()) else {
+    };
+
+    let Some(topic) = TOPICS.iter().find(|t| t.name == asked) else {
         let near = nearest_from(asked, TOPICS.iter().map(|t| t.name), 3);
         return error_output(
             "guide",
@@ -356,19 +445,15 @@ pub fn run_guide(args: &[String], json_mode: bool) -> Output {
         );
     };
 
-    let mut rendered = render_markdown(topic.markdown);
+    if want_picture {
+        return write_topic_picture(topic, picture_out, json_mode);
+    }
+
+    let rendered = render_markdown(topic.markdown);
     let related: Vec<&'static Command> = table::all()
         .into_iter()
         .filter(|c| c.topic == topic.name)
         .collect();
-    if topic.name != "start" && !related.is_empty() {
-        writeln!(rendered).ok();
-        writeln!(rendered, "## Commands in this topic").ok();
-        writeln!(rendered).ok();
-        for cmd in &related {
-            writeln!(rendered, "- `rendom {}`: {}", cmd.name(), cmd.summary).ok();
-        }
-    }
 
     if !json_mode {
         return Output::Text {
@@ -382,11 +467,73 @@ pub fn run_guide(args: &[String], json_mode: bool) -> Output {
         "topic": topic.name,
         "summary": topic.summary,
         "commands": commands_json,
+        "has_picture": topic.picture.is_some(),
         "text": rendered,
     });
     Output::Json(Envelope {
         command: "guide".into(),
         result: Ok((data, vec!["rendom guide".into()])),
+    })
+}
+
+fn write_topic_picture(topic: &Topic, out_arg: Option<&str>, json_mode: bool) -> Output {
+    let Some(bytes) = topic.picture else {
+        return error_output(
+            "guide",
+            Error::new(
+                Failure::NotFound,
+                "cli.no_file",
+                format!("guide topic \"{}\" has no picture yet", topic.name),
+                format!("run `rendom guide {}` to read the page", topic.name),
+            ),
+            json_mode,
+        );
+    };
+    let file_name = out_arg
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{}.png", topic.name));
+    let path = std::path::Path::new(&file_name);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(err) = std::fs::create_dir_all(parent)
+    {
+        return error_output(
+            "guide",
+            Error::new(
+                Failure::Engine,
+                "output.io_error",
+                format!("cannot create folder for \"{file_name}\": {err}"),
+                "choose a writable path after --picture",
+            ),
+            json_mode,
+        );
+    }
+    if let Err(err) = std::fs::write(path, bytes) {
+        return error_output(
+            "guide",
+            Error::new(
+                Failure::Engine,
+                "output.io_error",
+                format!("cannot write picture \"{file_name}\": {err}"),
+                "choose a writable path after --picture",
+            ),
+            json_mode,
+        );
+    }
+    if !json_mode {
+        return Output::Text {
+            text: format!("wrote {file_name} ({} bytes)\n", bytes.len()),
+            exit: 0,
+        };
+    }
+    let data = json!({
+        "topic": topic.name,
+        "file": file_name,
+        "bytes": bytes.len(),
+    });
+    Output::Json(Envelope {
+        command: "guide".into(),
+        result: Ok((data, vec![format!("rendom guide {}", topic.name)])),
     })
 }
 

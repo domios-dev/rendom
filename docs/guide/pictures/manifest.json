@@ -1,0 +1,50 @@
+{
+  "camera": {
+    "bytes": 45065,
+    "example_sha256": "550006a2f9592e5e8465786b40588656e6990467bed713bdae35fd121c839bdb",
+    "height": 347,
+    "width": 195
+  },
+  "changing": {
+    "bytes": 49802,
+    "example_sha256": "80da4178a85838dbf901d1c394f8c0ce6bf2003289709e0b9b2b2120ce593271",
+    "height": 347,
+    "width": 195
+  },
+  "finish": {
+    "bytes": 56794,
+    "example_sha256": "090676b42bee4be07fd1bd77edc1e9717399b23bb5432b48fc3ca3bfc4cc775b",
+    "height": 347,
+    "width": 195
+  },
+  "fog": {
+    "bytes": 48068,
+    "example_sha256": "b3bb281e6a3716eb1e0b2ec51c76ca0f5e92ecf220559e266520a332d9616a0b",
+    "height": 347,
+    "width": 195
+  },
+  "lights": {
+    "bytes": 54655,
+    "example_sha256": "faf3883e9f7e1cca5a31927d21a7a554eae43030c82a1f14869f4fb83daa37be",
+    "height": 347,
+    "width": 195
+  },
+  "materials": {
+    "bytes": 49404,
+    "example_sha256": "8d1ff4e66aed27ee04634e1f68405581a2a0632f13c28d9dd561551d27c14771",
+    "height": 295,
+    "width": 166
+  },
+  "sky": {
+    "bytes": 51243,
+    "example_sha256": "02ed237f8a22c1dd711b756ae456158ec4e0f23618b603d4136e5220d35717a6",
+    "height": 347,
+    "width": 195
+  },
+  "start": {
+    "bytes": 44682,
+    "example_sha256": "e7d6636b865c29749e276cda243a33a287fa78651427a3802834dab4a7b3032a",
+    "height": 347,
+    "width": 195
+  }
+}

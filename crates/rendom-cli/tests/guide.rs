@@ -14,16 +14,18 @@
 #[path = "shell/mod.rs"]
 mod shell;
 
-use rendom_core::FilmTime;
+use rendom_core::{Digest, FilmTime};
+use rendom_image::{ColorSpace, Extent2D, Image, PixelFormat};
 use rendom_layout::{CLASSES, lookup_class};
 use rendom_look::styles::STYLES;
 use rendom_look::KINDS as LOOK_KINDS;
 use rendom_motion::evaluate::engine_operators;
-use rendom_output::read_png;
+use rendom_output::{PngCompression, PngWriteOptions, encode_png_to_writer, read_png, read_png_from_reader};
 use rendom_render::Quality;
 use rendom_scene::Scene;
-use serde_json::Value;
-use std::collections::BTreeSet;
+use rendom_sheet::canvas::{image_to_srgb_rgb8_bytes, resize_rgb8};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use shell::{split_cmd, wav};
@@ -228,6 +230,9 @@ fn is_dotted_error_code(s: &str) -> bool {
     if prefix.is_empty() || suffix.is_empty() || suffix.contains('.') {
         return false;
     }
+    if matches!(suffix, "png" | "json" | "exr" | "mp4" | "wav" | "mp3" | "slang" | "txt" | "srt" | "rtab") {
+        return false;
+    }
     let known_prefix = matches!(
         prefix,
         "cli"
@@ -286,6 +291,7 @@ fn overview_fits_one_screen_and_names_capabilities_steps_and_topics() {
             "scene",
             "sizes",
             "places",
+            "parts",
             "camera",
             "time",
             "changing",
@@ -293,8 +299,14 @@ fn overview_fits_one_screen_and_names_capabilities_steps_and_topics() {
             "clock",
             "motions",
             "materials",
+            "lights",
+            "sky",
+            "fog",
+            "finish",
+            "pictures",
             "shaders",
             "looking",
+            "sheets",
             "rendering",
             "errors",
         ] {
@@ -313,7 +325,7 @@ fn overview_fits_one_screen_and_names_capabilities_steps_and_topics() {
         assert_eq!(env["command"], "guide");
         assert_eq!(env["data"]["topic"], "overview");
         assert!(env["data"]["commands"].as_array().is_some_and(|a| !a.is_empty()));
-        assert_eq!(env["data"]["topics"].as_array().unwrap().len(), 18);
+        assert_eq!(env["data"]["topics"].as_array().unwrap().len(), 22);
     }
 }
 
@@ -864,8 +876,10 @@ fn validate_guide_text(source: &str, text: &str, known: &KnownNames) -> Vec<Stri
                         } else {
                             String::new()
                         };
+                        let prefix_match = format!("{} ", words[1]);
                         if !known.commands.contains(&target_two)
                             && !known.commands.contains(words[1])
+                            && !known.commands.iter().any(|c| c.starts_with(&prefix_match))
                         {
                             issues.push(format!("{source}: unknown help target in `{trimmed}`"));
                         }
@@ -1096,12 +1110,43 @@ fn every_guide_output_is_under_6kb_and_has_no_repo_paths_or_rust_jargon() {
 }
 
 fn seed_start_scene(dir: &Path) {
-    let raw = std::fs::read_to_string(guide_dir().join("start.md")).unwrap();
-    let blocks = parse_code_blocks(&raw);
-    let scene = blocks.iter().find(|b| b.tag == "json scene").unwrap();
-    let time = blocks.iter().find(|b| b.tag == "json time").unwrap();
-    std::fs::write(dir.join("scene.json"), &scene.body).unwrap();
-    std::fs::write(dir.join("time.json"), &time.body).unwrap();
+    let scene = r#"{
+  "schema": "rendom.scene/1",
+  "name": "demo",
+  "frame": [1080, 1920],
+  "seed": 1,
+  "objects": [
+    {"name": "floor", "class": "stage", "size": [40, 40, 0.2], "at": [0, 0, -0.1], "look": "ground", "build": {"kind": "plane"}},
+    {"name": "pillar", "class": "block", "size": [0.8, 0.8, 1.4], "at": [-0.9, 0.5, 0.7], "yaw": 15, "look": "stone"},
+    {"name": "cube", "class": "block", "size": [1.0, 1.0, 1.0], "at": [1.0, 0.0, 0.5], "look": "warm"}
+  ],
+  "looks": {
+    "ground": {"kind": "material.plain", "values": {"colour": [0.04, 0.045, 0.055], "roughness": 0.6}},
+    "stone": {"kind": "material.slate"},
+    "warm": {"kind": "material.plain", "values": {"colour": [0.55, 0.38, 0.20], "roughness": 0.7}},
+    "sun": {"kind": "light.key", "values": {"direction": [-0.5, -0.6, 0.62], "colour": [1.0, 0.92, 0.82], "strength": 2.4}}
+  },
+  "shots": [
+    {"name": "main", "from": 0, "to": 2, "shutter": 0, "camera": [
+      {"at": 0, "pos": [0, -8, 2.2], "target": [0, 0, 0.8], "vfov": 34}
+    ]}
+  ]
+}"#;
+    let time = r#"{"rate": [24, 1], "end": 96000, "strikes": {}}"#;
+    std::fs::write(dir.join("scene.json"), scene).unwrap();
+    std::fs::write(dir.join("time.json"), time).unwrap();
+}
+
+/// Returns true when a command sequence begins in an empty folder via `rendom scene new`
+/// targeting the default `scene.json`.
+fn starts_fresh_scene(lines: &[&str]) -> bool {
+    lines.iter().any(|l| {
+        let args = split_cmd(l);
+        args.len() >= 2
+            && args[0] == "scene"
+            && args[1] == "new"
+            && !args.iter().any(|a| a == "--scene")
+    })
 }
 
 /// What the examples of `scene` and `clock` speak of: a second scene with parts, two revisions, a
@@ -1165,7 +1210,10 @@ fn every_non_gpu_example_in_guide_and_help_runs_and_matches_form() {
             let args = split_cmd(cmd_line);
             let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
             let temp = tempfile::tempdir().unwrap();
-            seed_start_scene(temp.path());
+            let all_lines: Vec<&str> = lines.iter().copied().chain(std::iter::once(cmd_line)).collect();
+            if !starts_fresh_scene(&all_lines) {
+                seed_start_scene(temp.path());
+            }
             for line in lines {
                 let args = split_cmd(line);
                 let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -1242,22 +1290,36 @@ fn every_gpu_example_in_guide_and_help_runs_on_card_and_matches_form() {
             if block.tag != "sh gpu" {
                 continue;
             }
-            let cmd_line = block
+            let mut lines: Vec<&str> = block
                 .body
                 .lines()
                 .map(str::trim)
-                .find(|l| !l.is_empty() && !l.starts_with('#'))
-                .expect("sh gpu block has no command line");
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .collect();
+            let cmd_line = lines.pop().expect("sh gpu block has no command line");
             let temp = tempfile::tempdir().unwrap();
+            let all_lines: Vec<&str> = lines.iter().copied().chain(std::iter::once(cmd_line)).collect();
             let args = split_cmd(cmd_line);
 
             // If this topic defines inline `scene.json` + `time.json`, write them into `temp`;
-            // otherwise seed `start.md`'s minimal scene so every example runs standalone.
+            // if the block runs `scene new`, start empty; otherwise seed the minimal scene.
             if let (Some(sb), Some(tb)) = (scene_block, time_block) {
                 std::fs::write(temp.path().join("scene.json"), &sb.body).unwrap();
                 std::fs::write(temp.path().join("time.json"), &tb.body).unwrap();
-            } else {
+            } else if !starts_fresh_scene(&all_lines) {
                 seed_start_scene(temp.path());
+            }
+            for line in lines {
+                let step = split_cmd(line);
+                let step_refs: Vec<&str> = step.iter().map(String::as_str).collect();
+                let step_out = run_rendom(&step_refs, Some(temp.path()));
+                assert_eq!(
+                    step_out.code, 0,
+                    "{}: setup `{line}` failed:\nstdout: {}\nstderr: {}",
+                    path.display(),
+                    step_out.stdout,
+                    step_out.stderr
+                );
             }
 
             let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -1285,20 +1347,20 @@ fn every_gpu_example_in_guide_and_help_runs_on_card_and_matches_form() {
                 assert_json_shape(&actual, &expected, &format!("{}:{cmd_line}", path.display()));
             }
 
-            // For start.md, also verify step 3 (moving `cube` changes the rendered image).
+            // For start.md, also verify that changing the tower changes the rendered image.
             if path.file_stem().and_then(|s| s.to_str()) == Some("start") {
-                let moved = scene_block
-                    .unwrap()
-                    .body
-                    .replace("[1.0, 0.0, 0.5]", "[0.4, -1.2, 0.5]");
-                std::fs::write(temp.path().join("scene.json"), moved).unwrap();
+                let edit = run_rendom(
+                    &["scene", "move", "keep", "4", "0", "0", "--by", "anna"],
+                    Some(temp.path()),
+                );
+                assert_eq!(edit.code, 0, "moving keep failed: {}", edit.stdout);
                 let out2 = run_rendom(
-                    &["frame", "--scene", "scene.json", "--at", "0f", "--out", "out/demo_1.png"],
+                    &["frame", "--scene", "scene.json", "--at", "0f", "--out", "out/still_1.png"],
                     Some(temp.path()),
                 );
                 assert_eq!(out2.code, 0, "moved render failed: {}", out2.stdout);
-                let img2 = read_png(&temp.path().join("out/demo_1.png")).unwrap();
-                assert!(img != img2, "moving cube must change the rendered picture");
+                let img2 = read_png(&temp.path().join("out/still_1.png")).unwrap();
+                assert!(img != img2, "moving keep must change the rendered picture");
             }
             ran_count += 1;
         }
@@ -1512,4 +1574,652 @@ Surface film_surface(Hit hit, float pixel, FilmMoment moment)
         !next.contains("signature") && !next.contains("crates/"),
         "missing include must not give signature advice or repo paths, got: {next}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// New-form guide checks: 5-part order, <= 40 lines beside example,
+// example-driven <= 60 kB pictures with freshness digest, and setting coverage.
+// ---------------------------------------------------------------------------
+
+/// Topics already converted to the new 5-part form (grows wave by wave until every topic is in).
+const CONVERTED_TOPICS: &[&str] = &[
+    "start",
+    "changing",
+    "camera",
+    "materials",
+    "lights",
+    "sky",
+    "fog",
+    "finish",
+];
+
+const MAX_NON_EXAMPLE_LINES: usize = 40;
+const MAX_PICTURE_BYTES: usize = 60 * 1024;
+const REGEN_CMD: &str =
+    "py C:/Developer/art-engine-refs/card.py use -- cargo test -p rendom-cli --test guide make_guide_pictures -- --ignored --nocapture";
+
+fn pictures_dir() -> PathBuf {
+    guide_dir().join("pictures")
+}
+
+fn manifest_path() -> PathBuf {
+    pictures_dir().join("manifest.json")
+}
+
+/// Extracts the exact text of the `## Example` section (from `## Example` up to the next `## `).
+fn example_section(raw: &str) -> Option<String> {
+    let mut in_example = false;
+    let mut out = String::new();
+    for line in raw.lines() {
+        if line.starts_with("## ") {
+            if in_example {
+                break;
+            }
+            if line.trim() == "## Example" {
+                in_example = true;
+            }
+        }
+        if in_example {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if in_example { Some(out) } else { None }
+}
+
+/// SHA-256 hex digest of a topic's `## Example` section (normalised to `\n`).
+fn example_digest(raw: &str) -> Option<String> {
+    let sec = example_section(raw)?;
+    Some(Digest::of(sec.as_bytes()).to_string())
+}
+
+/// Validates the strict 5-part structure and <= 40 lines beside the example.
+fn validate_five_part_page(topic: &str, raw: &str) -> Vec<String> {
+    let mut issues = Vec::new();
+    let lines: Vec<&str> = raw.lines().collect();
+
+    // Part 1: `# Title`, then blank line, then exactly one non-empty line before `## Example`.
+    let mut non_empty_intro = 0usize;
+    let mut saw_title = false;
+    let mut headings: Vec<&str> = Vec::new();
+    let mut in_fence = false;
+    let mut in_example = false;
+    let mut non_example_lines = 0usize;
+    let mut example_blocks = 0usize;
+    let mut five_value_bullets = 0usize;
+    let mut picture_lines: Vec<&str> = Vec::new();
+    let mut mistake_non_empty = 0usize;
+    let mut current_section = "";
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            if !in_fence {
+                in_fence = true;
+                if current_section == "## Example" {
+                    example_blocks += 1;
+                }
+            } else {
+                in_fence = false;
+            }
+            if current_section != "## Example" {
+                non_example_lines += 1;
+            }
+            continue;
+        }
+        if in_fence {
+            if current_section != "## Example" {
+                non_example_lines += 1;
+            }
+            continue;
+        }
+
+        non_example_lines += 1;
+
+        if idx == 0 {
+            if trimmed.starts_with("# ") && trimmed.len() > 2 {
+                saw_title = true;
+            } else {
+                issues.push(format!("{topic}: must start with `# <Title>`"));
+            }
+            continue;
+        }
+
+        if trimmed.starts_with("## ") {
+            headings.push(trimmed);
+            current_section = trimmed;
+            in_example = trimmed == "## Example";
+            continue;
+        }
+        if trimmed.starts_with("# ") || trimmed.starts_with("### ") {
+            issues.push(format!("{topic}: unexpected heading `{trimmed}`"));
+            continue;
+        }
+
+        match current_section {
+            "" => {
+                if !trimmed.is_empty() {
+                    non_empty_intro += 1;
+                }
+            }
+            "## Example" => {
+                let _ = in_example;
+            }
+            "## Five values" => {
+                if trimmed.starts_with("- ") {
+                    five_value_bullets += 1;
+                }
+            }
+            "## Picture" => {
+                if !trimmed.is_empty() {
+                    picture_lines.push(trimmed);
+                }
+            }
+            "## Usual mistake" => {
+                if !trimmed.is_empty() {
+                    mistake_non_empty += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if saw_title && non_empty_intro != 1 {
+        issues.push(format!(
+            "{topic}: part 1 (what it is for) must be exactly 1 line, got {non_empty_intro}"
+        ));
+    }
+
+    let expected_headings = ["## Example", "## Five values", "## Picture", "## Usual mistake"];
+    if headings != expected_headings {
+        issues.push(format!(
+            "{topic}: headings must be exactly {expected_headings:?} in order, got {headings:?}"
+        ));
+    }
+    if example_blocks == 0 {
+        issues.push(format!("{topic}: `## Example` must contain a runnable code block"));
+    }
+    if five_value_bullets == 0 || five_value_bullets > 5 {
+        issues.push(format!(
+            "{topic}: `## Five values` must have 1..=5 bullet items, got {five_value_bullets}"
+        ));
+    }
+    let expected_pic_cmd = format!("rendom guide {topic} --picture");
+    if !picture_lines.iter().any(|l| l.contains(&expected_pic_cmd)) {
+        issues.push(format!(
+            "{topic}: `## Picture` must name `{expected_pic_cmd}`"
+        ));
+    }
+    if mistake_non_empty == 0 {
+        issues.push(format!("{topic}: `## Usual mistake` cannot be empty"));
+    }
+    if non_example_lines > MAX_NON_EXAMPLE_LINES {
+        issues.push(format!(
+            "{topic}: {non_example_lines} lines beside the example (limit {MAX_NON_EXAMPLE_LINES})"
+        ));
+    }
+    issues
+}
+
+/// Validates a topic's embedded PNG against size limit, PNG readability, and example digest.
+fn validate_guide_picture(
+    topic: &str,
+    raw: &str,
+    png_bytes: &[u8],
+    manifest: &Value,
+) -> Vec<String> {
+    let mut issues = Vec::new();
+    if png_bytes.is_empty() {
+        issues.push(format!("{topic}: picture is empty; regenerate with `{REGEN_CMD}`"));
+        return issues;
+    }
+    if png_bytes.len() > MAX_PICTURE_BYTES {
+        issues.push(format!(
+            "{topic}: picture is {} bytes (limit {MAX_PICTURE_BYTES} bytes)",
+            png_bytes.len()
+        ));
+    }
+    if let Err(err) = read_png_from_reader(std::io::Cursor::new(png_bytes), None) {
+        issues.push(format!("{topic}: invalid PNG bytes: {err}"));
+    }
+    let Some(current_digest) = example_digest(raw) else {
+        issues.push(format!("{topic}: missing `## Example` section for picture digest"));
+        return issues;
+    };
+    let recorded = manifest
+        .get(topic)
+        .and_then(|entry| entry.get("example_sha256"))
+        .and_then(Value::as_str);
+    if recorded != Some(current_digest.as_str()) {
+        issues.push(format!(
+            "{topic}: example changed since picture was made (recorded={recorded:?}, current={current_digest}); regenerate with: {REGEN_CMD}"
+        ));
+    }
+    issues
+}
+
+#[test]
+fn converted_pages_have_five_parts_in_order_and_at_most_40_lines_beside_example() {
+    let mut issues = Vec::new();
+    for topic in CONVERTED_TOPICS {
+        let raw = std::fs::read_to_string(guide_dir().join(format!("{topic}.md"))).unwrap();
+        issues.extend(validate_five_part_page(topic, &raw));
+
+        // Rendered `rendom guide <topic>` output must keep the exact same 5 parts and <= 40 lines.
+        let out = run_rendom(&["guide", topic], None);
+        assert_eq!(out.code, 0, "guide {topic} failed: {}", out.stdout);
+        issues.extend(validate_five_part_page(topic, &out.stdout));
+    }
+    assert!(
+        issues.is_empty(),
+        "five-part / 40-line violations:\n{}",
+        issues.join("\n")
+    );
+}
+
+#[test]
+fn five_part_validator_fails_on_wrong_order_extra_section_six_values_or_over_40_lines() {
+    let wrong_order = "# Demo\n\nOne line.\n\n## Five values\n\n- `a`: see a\n\n## Example\n\n```sh\nrendom doctor\n```\n\n## Picture\n\nRun `rendom guide demo --picture`.\n\n## Usual mistake\n\n- Bad.\n";
+    let e1 = validate_five_part_page("demo", wrong_order);
+    assert!(e1.iter().any(|m| m.contains("in order")), "{e1:?}");
+
+    let six_values = "# Demo\n\nOne line.\n\n## Example\n\n```sh\nrendom doctor\n```\n\n## Five values\n\n- `a`: 1\n- `b`: 2\n- `c`: 3\n- `d`: 4\n- `e`: 5\n- `f`: 6\n\n## Picture\n\nRun `rendom guide demo --picture`.\n\n## Usual mistake\n\n- Bad.\n";
+    let e2 = validate_five_part_page("demo", six_values);
+    assert!(e2.iter().any(|m| m.contains("1..=5")), "{e2:?}");
+
+    let extra_lines = format!(
+        "# Demo\n\nOne line.\n\n## Example\n\n```sh\nrendom doctor\n```\n\n## Five values\n\n- `a`: 1\n\n## Picture\n\nRun `rendom guide demo --picture`.\n\n## Usual mistake\n\n{}",
+        "- line\n".repeat(35)
+    );
+    let e3 = validate_five_part_page("demo", &extra_lines);
+    assert!(e3.iter().any(|m| m.contains("limit 40")), "{e3:?}");
+}
+
+#[test]
+fn picture_validator_asks_for_new_picture_when_example_changes() {
+    let raw = "# Demo\n\nOne line.\n\n## Example\n\n```sh\nrendom scene new --name a --by anna\n```\n\n## Five values\n\n- `a`: 1\n\n## Picture\n\nRun `rendom guide demo --picture`.\n\n## Usual mistake\n\n- Bad.\n";
+    let digest = example_digest(raw).unwrap();
+    let img = Image::from_u8(
+        Extent2D::new(4, 4).unwrap(),
+        PixelFormat::Rgb8,
+        ColorSpace::Srgb,
+        vec![40u8; 4 * 4 * 3],
+    )
+    .unwrap();
+    let mut png = Vec::new();
+    encode_png_to_writer(
+        &mut png,
+        &img,
+        PngWriteOptions {
+            compression: PngCompression::Best,
+            sync_to_disk: false,
+        },
+        None,
+    )
+    .unwrap();
+    let manifest = json!({"demo": {"example_sha256": digest}});
+    assert!(validate_guide_picture("demo", raw, &png, &manifest).is_empty());
+
+    // Changing one character in the example must make the check fail and ask for a new picture.
+    let edited = raw.replace("--name a", "--name b");
+    let issues = validate_guide_picture("demo", &edited, &png, &manifest);
+    assert!(
+        issues
+            .iter()
+            .any(|m| m.contains("example changed") && m.contains("make_guide_pictures")),
+        "expected stale picture failure, got: {issues:?}"
+    );
+}
+
+#[test]
+fn every_converted_guide_picture_matches_example_fits_60kb_and_cli_writes_it() {
+    let manifest_text = std::fs::read_to_string(manifest_path())
+        .unwrap_or_else(|e| panic!("missing {}: {e}\nrun: {REGEN_CMD}", manifest_path().display()));
+    let manifest: Value = serde_json::from_str(&manifest_text).unwrap();
+
+    let mut issues = Vec::new();
+    for topic in CONVERTED_TOPICS {
+        let raw = std::fs::read_to_string(guide_dir().join(format!("{topic}.md"))).unwrap();
+        let disk_png = std::fs::read(pictures_dir().join(format!("{topic}.png")))
+            .unwrap_or_else(|e| panic!("missing picture for {topic}: {e}\nrun: {REGEN_CMD}"));
+        issues.extend(validate_guide_picture(topic, &raw, &disk_png, &manifest));
+
+        // Verify `rendom guide <topic> --picture` writes the exact embedded file and names it.
+        let tmp = tempfile::tempdir().unwrap();
+        let plain = run_rendom(&["guide", topic, "--picture"], Some(tmp.path()));
+        assert_eq!(plain.code, 0, "guide {topic} --picture failed: {}", plain.stdout);
+        assert_plain_no_ansi(&plain);
+        assert!(
+            plain.stdout.contains(&format!("{topic}.png")),
+            "expected file name in output: {}",
+            plain.stdout
+        );
+        let written = std::fs::read(tmp.path().join(format!("{topic}.png"))).unwrap();
+        assert_eq!(written, disk_png, "embedded picture for {topic} differs from disk");
+
+        // Verify `--picture custom/out.png --json`.
+        let custom = format!("sub/{topic}_copy.png");
+        let j = run_rendom(&["guide", topic, "--picture", &custom, "--json"], Some(tmp.path()));
+        assert_eq!(j.code, 0, "guide {topic} --picture {custom} --json failed: {}", j.stdout);
+        let env = parse_envelope(&j);
+        assert_eq!(env["ok"], true);
+        assert_eq!(env["data"]["topic"], *topic);
+        assert_eq!(env["data"]["file"], custom);
+        assert_eq!(env["data"]["bytes"].as_u64().unwrap() as usize, disk_png.len());
+        assert_eq!(std::fs::read(tmp.path().join(&custom)).unwrap(), disk_png);
+    }
+
+    // `--picture` without a topic exits 2 (`cli.usage`).
+    let bad = run_rendom(&["guide", "--picture", "--json"], None);
+    assert_eq!(bad.code, 2);
+    assert_eq!(parse_envelope(&bad)["error"]["code"], "cli.usage");
+
+    assert!(issues.is_empty(), "guide picture issues:\n{}", issues.join("\n"));
+}
+
+/// Every setting, key, flag, look kind, and error name explained in the original 18 guide pages
+/// before the new-form rewrite. Every one must remain discoverable through a guide page,
+/// `rendom guide list`, or `rendom help`.
+const BEFORE_SETTINGS: &[&str] = &[
+    // camera
+    "aperture", "cameras_moved", "cut_by_the_edge", "ease", "eye_z", "focus", "frame", "from",
+    "horizon_y", "pos", "round", "shift", "shutter", "target", "to", "vfov", "want", "wishes_kept",
+    // changing
+    "--again", "--by", "--dry-run", "--group", "--look", "--scene", "apply", "changed",
+    "cli.broken_json", "copy", "move", "moved", "noop", "on_screen", "reached", "rename", "repeat",
+    "rev", "rm", "scale", "swap", "tables_old",
+    // clock
+    "bound_strikes", "character_end_times_seconds", "character_start_times_seconds", "characters",
+    "clock.changed_file", "clock.json", "clock.overrun", "fixed_strike_notices",
+    "frames_out_of_date", "--ripple", "scene_faults", "strikes",
+    // errors
+    "clock.outside", "code", "error", "line", "message", "more", "next", "scene.shot_overlap",
+    "scene.unknown_key",
+    // looking
+    "--at", "--check-regions", "--out", "film.no_scene", "film.other_time", "passes", "samples",
+    "verdict",
+    // materials / lights / sky / fog / finish
+    "air.fog", "bright", "cast", "colour", "dark_share", "dawn", "dawn_colour", "dawn_fill",
+    "dawn_glow", "dawn_high", "dawn_low", "direction", "fill", "glow", "halo", "halo_size", "high",
+    "kind", "light.key", "light.moon", "light.rim", "light.sky", "look.twice", "looks", "low",
+    "marks", "material.film", "material.pane", "material.plain", "material.slate", "picture.finish",
+    "preset", "roughness", "snow", "strength", "values", "warmth", "way", "wet",
+    // motions
+    "anchor_place", "anchor_turn", "arrival", "arrive", "axis", "birth", "extra", "fall",
+    "fall_after", "fall_speed", "film.operators", "flight", "floor", "full_size", "group", "grow",
+    "id", "inputs", "land", "lift", "operator.input", "operator.missing_attribute",
+    "operator.unused", "operator.writes_static", "operators", "pattern_offset", "pieces", "place",
+    "points", "power", "radius", "rest_place", "rest_radius", "rest_turn", "spin", "start_place",
+    "turn",
+    // parts / places / sizes
+    "align", "along", "around", "aside", "behind", "count", "front_of", "gap", "inside", "into",
+    "left_of", "made_by", "on", "part", "part.box", "parts", "place.twice", "radius", "right_of",
+    "round_wall", "script", "self", "size", "size.outside_class", "size_reason", "table",
+    "table.stale", "with", "yaw", "screen", "screen.at", "screen.x", "free",
+    // pictures
+    "bare", "dark", "far", "ink_two", "light", "picture", "picture_spared", "picture_values",
+    "slide_x",
+    // rendering
+    "clip.json", "denoise", "draft", "final", "half_size", "--quality", "quality.wrong_shape",
+    // scene
+    "build", "casts", "class", "columns", "digest", "field", "film", "film.distance", "groups",
+    "maker", "members", "objects", "parameters", "schema", "seed", "seen", "shots", "tracks",
+    // shaders
+    "film.air", "film.light", "film.picture", "light.small", "pixel", "scene.no_field",
+    "shader.compile", "surface",
+    // sheets
+    "compare.size", "--fit", "--max", "sheet.too_many", "--strikes", "variant.conflict",
+    // time & together
+    "rate", "scene.key_order", "time.json", "broken_text_kept_in", "held", "--including",
+    "revisions", "scene.conflict", "scene.invalid_json", "scene.undo_others", "undo",
+];
+
+fn collect_discoverable_corpus() -> String {
+    let mut corpus = String::new();
+    let overview = run_rendom(&["guide"], None);
+    assert_eq!(overview.code, 0);
+    corpus.push_str(&overview.stdout);
+    corpus.push('\n');
+
+    let overview_env = parse_envelope(&run_rendom(&["guide", "--json"], None));
+    for t in overview_env["data"]["topics"].as_array().unwrap() {
+        let name = t["name"].as_str().unwrap();
+        let raw = std::fs::read_to_string(guide_dir().join(format!("{name}.md"))).unwrap();
+        corpus.push_str(&raw);
+        corpus.push('\n');
+    }
+    for l in overview_env["data"]["lists"].as_array().unwrap() {
+        let kind = l["name"].as_str().unwrap();
+        let list_out = run_rendom(&["guide", "list", kind], None);
+        assert_eq!(list_out.code, 0);
+        corpus.push_str(&list_out.stdout);
+        corpus.push('\n');
+    }
+    for k in &LOOK_KINDS {
+        let out = run_rendom(&["guide", "list", "materials", k.name], None);
+        assert_eq!(out.code, 0);
+        corpus.push_str(&out.stdout);
+        corpus.push('\n');
+    }
+    for op in engine_operators() {
+        let out = run_rendom(&["guide", "list", "operators", op.name.as_str()], None);
+        assert_eq!(out.code, 0);
+        corpus.push_str(&out.stdout);
+        corpus.push('\n');
+    }
+    for style in &STYLES {
+        let out = run_rendom(&["guide", "list", "pictures", style.name], None);
+        assert_eq!(out.code, 0);
+        corpus.push_str(&out.stdout);
+        corpus.push('\n');
+    }
+    for cmd in overview_env["data"]["commands"].as_array().unwrap() {
+        let name = cmd["name"].as_str().unwrap();
+        let mut args = vec!["help"];
+        args.extend(name.split_whitespace());
+        let out = run_rendom(&args, None);
+        assert_eq!(out.code, 0);
+        corpus.push_str(&out.stdout);
+        corpus.push('\n');
+    }
+    corpus
+}
+
+fn find_missing_settings<'a>(settings: &[&'a str], corpus: &str) -> Vec<&'a str> {
+    settings
+        .iter()
+        .copied()
+        .filter(|name| !corpus.contains(*name))
+        .collect()
+}
+
+#[test]
+fn every_previous_setting_is_still_found_in_guide_or_lists() {
+    let corpus = collect_discoverable_corpus();
+    let missing = find_missing_settings(BEFORE_SETTINGS, &corpus);
+    assert!(
+        missing.is_empty(),
+        "settings from the previous guide missing from all guide pages, guide lists, and help: {missing:?}"
+    );
+    // Negative proof: a vanishing setting is caught.
+    let fake_missing = find_missing_settings(&["nonexistent_knob_xyz"], &corpus);
+    assert_eq!(fake_missing, vec!["nonexistent_knob_xyz"]);
+}
+
+/// Encodes `img` resized to fit `<= MAX_PICTURE_BYTES` with `PngCompression::Best`.
+fn compress_guide_picture(img: &Image) -> (Vec<u8>, u32, u32) {
+    let (src_w, src_h, rgb) = image_to_srgb_rgb8_bytes(img).expect("image_to_srgb_rgb8_bytes");
+    // Start at half-size for portrait 540x960 frames (270x480), or cap longest side at 540 px.
+    let mut scale = if src_w == 540 && src_h == 960 {
+        0.5_f64
+    } else {
+        (540.0 / f64::from(src_w.max(src_h))).min(1.0)
+    };
+
+    for _ in 0..10 {
+        let dst_w = ((f64::from(src_w) * scale).round() as u32).max(64);
+        let dst_h = ((f64::from(src_h) * scale).round() as u32).max(64);
+        let resized = resize_rgb8(&rgb, src_w, src_h, dst_w, dst_h);
+        let out_img = Image::from_u8(
+            Extent2D::new(dst_w, dst_h).unwrap(),
+            PixelFormat::Rgb8,
+            ColorSpace::Srgb,
+            resized,
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        encode_png_to_writer(
+            &mut buf,
+            &out_img,
+            PngWriteOptions {
+                compression: PngCompression::Best,
+                sync_to_disk: false,
+            },
+            None,
+        )
+        .unwrap();
+        if buf.len() <= MAX_PICTURE_BYTES {
+            return (buf, dst_w, dst_h);
+        }
+        scale *= 0.85;
+    }
+    panic!("could not compress guide picture under {MAX_PICTURE_BYTES} bytes");
+}
+
+/// Finds the newest PNG created inside `dir` (searching `out/` and `dir`).
+fn find_generated_png(dir: &Path) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    for folder in [dir.join("out"), dir.to_path_buf()] {
+        if let Ok(entries) = std::fs::read_dir(folder) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("png") {
+                    candidates.push(p);
+                }
+            }
+        }
+    }
+    candidates.sort();
+    candidates.pop()
+}
+
+/// Generates `docs/guide/pictures/<topic>.png` directly from each page's `## Example` section
+/// and writes `docs/guide/pictures/manifest.json`.
+///
+/// Run via the GPU lock wrapper:
+/// `py C:/Developer/art-engine-refs/card.py use -- cargo test -p rendom-cli --test guide make_guide_pictures -- --ignored --nocapture`
+/// Optional filter: `GUIDE_TOPICS=start,changing` regenerates only listed topics.
+#[test]
+#[ignore]
+fn make_guide_pictures() {
+    std::fs::create_dir_all(pictures_dir()).unwrap();
+
+    let mut manifest: BTreeMap<String, Value> = std::fs::read_to_string(manifest_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+
+    let filter: Option<BTreeSet<String>> = std::env::var("GUIDE_TOPICS").ok().map(|s| {
+        s.split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .collect()
+    });
+
+    for &topic in CONVERTED_TOPICS {
+        if let Some(f) = &filter
+            && !f.contains(topic)
+        {
+            continue;
+        }
+        let raw = std::fs::read_to_string(guide_dir().join(format!("{topic}.md"))).unwrap();
+        let ex_text = example_section(&raw)
+            .unwrap_or_else(|| panic!("{topic}: missing `## Example` section"));
+        let digest = Digest::of(ex_text.as_bytes()).to_string();
+        let blocks = parse_code_blocks(&ex_text);
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut ran_sh = false;
+        for block in &blocks {
+            if block.tag == "json scene" {
+                std::fs::write(temp.path().join("scene.json"), &block.body).unwrap();
+            } else if block.tag == "json time" {
+                std::fs::write(temp.path().join("time.json"), &block.body).unwrap();
+            } else if block.tag == "sh" || block.tag == "sh gpu" {
+                let lines: Vec<&str> = block
+                    .body
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                    .collect();
+                if !ran_sh && !starts_fresh_scene(&lines) && !temp.path().join("scene.json").exists()
+                {
+                    seed_start_scene(temp.path());
+                }
+                ran_sh = true;
+                for line in lines {
+                    let args = split_cmd(line);
+                    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                    let out = run_rendom(&refs, Some(temp.path()));
+                    assert_eq!(
+                        out.code, 0,
+                        "{topic}: example command `{line}` failed:\nstdout: {}\nstderr: {}",
+                        out.stdout, out.stderr
+                    );
+                }
+            }
+        }
+
+        // If the example did not write a PNG directly, render its scene at 0f.
+        let png_path = match find_generated_png(temp.path()) {
+            Some(p) => p,
+            None => {
+                if !temp.path().join("clock.json").exists() && !temp.path().join("time.json").exists()
+                {
+                    let c = run_rendom(&["clock", "set", "end", "2", "--by", "anna"], Some(temp.path()));
+                    assert_eq!(c.code, 0, "{topic}: clock set failed: {}", c.stdout);
+                }
+                let frame = run_rendom(
+                    &[
+                        "frame",
+                        "--scene",
+                        "scene.json",
+                        "--at",
+                        "0f",
+                        "--quality",
+                        "draft",
+                        "--out",
+                        "out/guide_pic.png",
+                    ],
+                    Some(temp.path()),
+                );
+                assert_eq!(
+                    frame.code, 0,
+                    "{topic}: rendering example failed:\nstdout: {}\nstderr: {}",
+                    frame.stdout, frame.stderr
+                );
+                temp.path().join("out/guide_pic.png")
+            }
+        };
+
+        let img = read_png(&png_path)
+            .unwrap_or_else(|e| panic!("{topic}: failed to read {}: {e}", png_path.display()));
+        let (bytes, w, h) = compress_guide_picture(&img);
+        let dest = pictures_dir().join(format!("{topic}.png"));
+        std::fs::write(&dest, &bytes).unwrap();
+        manifest.insert(
+            topic.to_owned(),
+            json!({
+                "example_sha256": digest,
+                "bytes": bytes.len(),
+                "width": w,
+                "height": h,
+            }),
+        );
+        eprintln!("guide picture {topic}: {w}x{h}, {} bytes -> {}", bytes.len(), dest.display());
+    }
+
+    let manifest_json = serde_json::to_string_pretty(&manifest).unwrap() + "\n";
+    std::fs::write(manifest_path(), manifest_json).unwrap();
 }
