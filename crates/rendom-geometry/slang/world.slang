@@ -171,6 +171,7 @@ OwnRay ownRayInCopy(Ray ray, uint row, bool at_rest)
     own.block.seed = randomOfElement(rest[pieceRow(row)].seed, c.body.seed);
 #if SHAPES
     own.block.shaped = false;
+    own.block.cut_box = false;
 #endif
     own.from = rotateBack(c.body.rest_turn, intoCopy(c, ray.from - c.now.place) - c.body.rest_place);
     own.way = rotateBack(c.body.rest_turn, intoCopy(c, ray.way));
@@ -288,7 +289,7 @@ Shaped shapedAt(Ray ray, uint row, bool at_rest, uint object)
 {
     Shaped s;
     s.own = ownRay(ray, row, at_rest);
-    s.shape = shapes[shape_of[row]];
+    s.shape = shapes[shape_of[storedRow(row)]];
     s.stone = stones[object];
     s.near = roundingAt(ray.from, ray.travelled);
     s.is_part = s.shape.whole != NO_PART;
@@ -598,18 +599,18 @@ void nearestShapes(uint kind, Ray ray, bool any, inout Found best, inout Carving
         uint4 asked = uint4(NO_PIECE);
         while (q.Proceed())
         {
-            uint row = q.CandidateInstanceID();
+            uint row = rowMet(q.CandidateInstanceID(), q.CandidatePrimitiveIndex());
             bool known = row == comes_from;
 #if LETTERS
             // words are not convex: whoever has left them may meet them again
-            if (isLetters(shape_of[row]))
+            if (isLetters(shape_of[storedRow(row)]))
             {
                 if (!all(asked != row)) continue;
                 asked = uint4(row, asked.xyz);
                 Shaped s = {};
                 s.own = ownRay(ray, row, at_rest);
                 s.near = roundingAt(ray.from, ray.travelled);
-                Written m = meetWord(wordOf(shape_of[row], s.own.block.size), s.own.from, s.own.way, end, ray.travelled, params.pixel, known, comes_inside);
+                Written m = meetWord(wordOf(shape_of[storedRow(row)], s.own.block.size), s.own.from, s.own.way, end, ray.travelled, params.pixel, known, comes_inside);
                 carving.any = carving.any || m.asked;
                 carving.ran_out = carving.ran_out || m.ran_out;
                 if (m.hit) take(best, s, row, at_rest, m.t, m.normal, m.leaves);
@@ -621,7 +622,7 @@ void nearestShapes(uint kind, Ray ray, bool any, inout Found best, inout Carving
             if (all(asked != row) && !(known && !comes_inside))
             {
                 asked = uint4(row, asked.xyz);
-                uint object = q.CandidateInstanceContributionToHitGroupIndex();
+                uint object = objectMet(row, q.CandidateInstanceContributionToHitGroupIndex());
                 Shaped s = shapedAt(ray, row, at_rest, object);
                 Meeting m = meetShape(s, ray, known);
                 if (m.met && !m.walks)
@@ -722,7 +723,7 @@ uint anyPiece(RaytracingAccelerationStructure pieces, bool at_rest, Ray ray)
         uint object = objectMet(row, q.CandidateInstanceContributionToHitGroupIndex());
 #if SHAPES
         // shapes are searched by nearestShapes, which ends as soon as one is surely met
-        if (shape_of[q.CandidateInstanceID()] != 0 && params.only_unlit == 0) continue;
+        if (shape_of[storedRow(row)] != 0 && params.only_unlit == 0) continue;
 #endif
         float depth = depths[object];
         bool plain = carvedShare(depth, params.pixel * (ray.travelled + q.CandidateTriangleRayT())) <= 0.0;

@@ -665,7 +665,16 @@ impl Commands {
         );
         self.keep.push(Held::Accel(a.0.clone()));
         self.flush();
-        let g = [a.0.kind.geometry(input)];
+        let (g, ranges): (Vec<_>, Vec<_>) = a
+            .0
+            .kind
+            .parts(input, count)
+            .into_iter()
+            .map(|(part, count)| {
+                let range = vk::AccelerationStructureBuildRangeInfoKHR::default();
+                (part, range.primitive_count(count))
+            })
+            .unzip();
         let scratch = a.0.scratch.addr.next_multiple_of(self.core.scratch_align);
         let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
             .ty(a.0.kind.ty())
@@ -680,12 +689,7 @@ impl Commands {
             self.core.accel.cmd_build_acceleration_structures(
                 self.cb,
                 &[info],
-                &[
-                    &[
-                        vk::AccelerationStructureBuildRangeInfoKHR::default()
-                            .primitive_count(count),
-                    ],
-                ],
+                &[&ranges[..]],
             )
         };
         Ok(())

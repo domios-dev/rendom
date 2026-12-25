@@ -106,12 +106,13 @@ impl Geometry {
                 let look = scene.looks.get(&object.look);
                 let stone =
                     look.map_or(Ok(None), |look| stone_of(look.kind.as_str(), &look.values))?;
+                let (of, list) = object.shapes();
                 Ok(Stones {
                     rest,
                     stone,
                     seen: Seen::Both,
                     casts: true,
-                    shapes: Shapes::default(),
+                    shapes: Shapes { of, list, ..Shapes::default() },
                     copies: None,
                 })
             });

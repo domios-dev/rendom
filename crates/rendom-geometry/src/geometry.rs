@@ -341,6 +341,31 @@ pub fn with_field(source: ShaderSource, field: Option<&Field>) -> Result<ShaderS
     Ok(source)
 }
 
+/// The passes of a film that has these things. `bits`: those of a body in the row of a hit in a copy, 0 without copies.
+fn sources(field: Option<&Field>, shapes: bool, words: bool, bits: u32) -> Result<[ShaderSource; 7]> {
+    let source = |name: &str| ShaderSource::file(format!("{SLANG_FOLDER}/{name}.slang"));
+    let plain = |name: &str| source(name).include_dir(rendom_core::SLANG_FOLDER);
+    let sources = [
+        plain("instances").define("LANDED", 0),
+        plain("instances").define("LANDED", 1),
+        with_field(source("trace"), field)?,
+        with_field(source("shadow"), field)?,
+        with_field(source("layers"), field)?,
+        plain("mask"),
+        plain("lean"),
+    ];
+    let sources = sources.map(|source| source.define("SHAPES", u32::from(shapes)));
+    // a film without words or copies is compiled from the text it had
+    let sources = sources.map(|source| match words {
+        false => source,
+        true => source.define("LETTERS", 1),
+    });
+    Ok(sources.map(|source| match bits {
+        0 => source,
+        bits => source.define("COPY_BITS", bits),
+    }))
+}
+
 impl FrameKernels {
     fn new(sources: &[ShaderSource; 7], copies: bool, compile: &mut dyn Compile) -> Result<Self> {
         let [flying, landed, trace, shadow, layers, mask, lean] = sources;
@@ -360,31 +385,11 @@ impl Geometry {
     /// Brings a world to the card and compiles the shaders, the film's field among them.
     pub fn new(gpu: &Device, compile: &mut dyn Compile, world: &World) -> Result<Self> {
         world.check()?;
-        let source = |name: &str| ShaderSource::file(format!("{SLANG_FOLDER}/{name}.slang"));
-        let plain = |name: &str| source(name).include_dir(rendom_core::SLANG_FOLDER);
-        let field = world.field.as_ref();
-        let sources = [
-            plain("instances").define("LANDED", 0),
-            plain("instances").define("LANDED", 1),
-            with_field(source("trace"), field)?,
-            with_field(source("shadow"), field)?,
-            with_field(source("layers"), field)?,
-            plain("mask"),
-            plain("lean"),
-        ];
         let bodies = Bodies::new(gpu, world)?;
-        let shaped = u32::from(bodies.is_some());
-        let mut sources = sources.map(|source| source.define("SHAPES", shaped));
-        if bodies.as_ref().is_some_and(|bodies| bodies.words.is_some()) {
-            sources = sources.map(|source| source.define("LETTERS", 1));
-        }
         let copies = Copies::new(gpu, world)?;
         let bits = copies.as_ref().map_or(0, |c| c.bits);
-        // a film without copies is compiled from the text it had
-        let sources = sources.map(|source| match bits {
-            0 => source,
-            bits => source.define("COPY_BITS", bits),
-        });
+        let words = bodies.as_ref().is_some_and(|bodies| bodies.words.is_some());
+        let sources = sources(world.field.as_ref(), bodies.is_some(), words, bits)?;
         let kernels = FrameKernels::new(&sources, bits > 0, compile)?;
 
         let mut rest: Vec<PieceRest> = Vec::new();
@@ -433,7 +438,7 @@ impl Geometry {
             objects,
             seen: world.pieces.iter().map(|p| p.seen.bits(p.casts)).collect(),
             casts: world.pieces.iter().map(|p| p.casts).collect(),
-            has_field: field.is_some(),
+            has_field: world.field.is_some(),
             flying: None,
             unlit: None,
             bodies,
@@ -1010,5 +1015,27 @@ impl Now {
     /// Ends the frame, after its last question.
     pub fn end(&mut self, g: &mut Graph) {
         self.read = Some([g.read_back(self.counts), g.read_back(self.stamp)]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A film has shapes, words and copies in any company. No card is needed to see that each compiles.
+    #[test]
+    fn every_company_of_things_compiles() {
+        let compiler = rendom_shader::Compiler::new();
+        for (shapes, words) in [(false, false), (true, false), (true, true)] {
+            for bits in [0, 7] {
+                let all = sources(None, shapes, words, bits).unwrap();
+                // the last one is only for copies
+                for source in &all[..if bits > 0 { 7 } else { 6 }] {
+                    if let Err(error) = compiler.compile(source) {
+                        panic!("shapes {shapes}, words {words}, copies {bits}: {error}");
+                    }
+                }
+            }
+        }
     }
 }

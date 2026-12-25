@@ -33,4 +33,4 @@ Run `rendom guide letters --picture` to write `letters.png` from the example abo
 
 ## Usual mistake
 
-- Another text for the same words: `scene rm title`, then `letters add` again with all values; motion and tracks of the old one are gone.
+- Removing words to write others: `scene letters set title text="SOUTH"` changes text, `font` or `height`, and place, look, motion and tracks stay.

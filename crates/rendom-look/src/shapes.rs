@@ -15,7 +15,7 @@ pub(crate) fn faces(scene: &Scene) -> Result<Faces, Error> {
     let mut out = Faces::default();
     let words = |o: &Object| matches!(o.build, Build::Letters { .. });
     let shaped = |o: &Object| !o.shapes().1.is_empty() || words(o);
-    if !scene.objects.iter().any(shaped) {
+    if !scene.objects.iter().chain(scene.models.values().flatten()).any(shaped) {
         return Ok(out);
     }
     // the order in which their rows lie on the card

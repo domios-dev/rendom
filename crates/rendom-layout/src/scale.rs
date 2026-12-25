@@ -207,7 +207,7 @@ pub struct CheckReport {
     /// Refusals that block rendering (`size.missing`, `size.outside_class`, `size.scale_twice`,
     /// `place.floating`, `place.overlap`).
     pub errors: Vec<Error>,
-    /// Non-blocking warnings (`block.too_large`, `scale.compare`).
+    /// Non-blocking warnings (`copies.leans_far`, `block.too_large`, `scale.compare`).
     pub warnings: Vec<Error>,
 }
 
@@ -227,6 +227,8 @@ impl CheckReport {
 pub const CONTACT_TOLERANCE_M: f64 = 0.01;
 /// Overlap tolerance in metres (1 cm, `docs/SCALE.md` section 4).
 pub const OVERLAP_TOLERANCE_M: f64 = 0.01;
+/// Metres sideways for each metre of height, beyond which `copies.leans_far` warns: a blade is 12 % longer there.
+pub const MOST_LEAN: f32 = 0.5;
 /// Maximum stone width as percentage of frame width before warning `block.too_large`.
 pub const MAX_BLOCK_FRAME_PCT: f64 = 1.5;
 
@@ -613,7 +615,30 @@ fn check_internal(
         }
     }
 
-    // 4. Shot-dependent warnings: block.too_large and scale.compare
+    // 4. Copies that lean so far that one sees their blades grow longer
+    for object in objs.iter() {
+        let Build::Copies { table, .. } = &object.build else {
+            continue;
+        };
+        let lean = |lean: &Vec3| lean[0].hypot(lean[1]);
+        let far = table.vec3s("lean").unwrap_or_default().iter().map(lean);
+        let count = far.clone().filter(|lean| *lean > MOST_LEAN).count();
+        if count > 0 {
+            let most = far.fold(0.0, f32::max);
+            warnings.push(Error::new(
+                Failure::Refused,
+                "copies.leans_far",
+                format!(
+                    "{}: {count} copies lean by more than {MOST_LEAN}, up to {most:.2}; a lean pushes and does not turn, so they grow {:.0}% longer",
+                    object.name,
+                    100.0 * (f64::from(1.0 + most * most).sqrt() - 1.0)
+                ),
+                "lean them less, or turn them with rest_turn",
+            ));
+        }
+    }
+
+    // 5. Shot-dependent warnings: block.too_large and scale.compare
     let aspect = if scene.frame[1] > 0 {
         f64::from(scene.frame[0]) / f64::from(scene.frame[1])
     } else {

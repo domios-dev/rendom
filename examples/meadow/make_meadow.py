@@ -65,7 +65,7 @@ def meadow(dice, count):
 def scene(count):
     dice = random.Random(11)
     names = ["tuft_full", "tuft_loose", "tuft_short"]
-    thing = lambda name, look, size, at, build, kind="block": {"name": name, "class": kind, "size_reason": "a meadow to look at",
+    thing = lambda name, look, size, at, build, kind="free": {"name": name, "class": kind, "size_reason": "a meadow to look at",
                                                  "size": size, "at": at, "look": look, "build": build}
     models = {name: [thing(name.replace("tuft", "blades"), "grass", [0.5, 0.5, h], [0, 0, 0], {"kind": "pieces", "table": tuft(dice, n, h)})]
               for name, n, h in zip(names, BLADES, HEIGHT)}

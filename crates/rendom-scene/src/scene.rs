@@ -817,7 +817,7 @@ impl Scene {
     }
 
     /// The bodies of these copies as pieces, in the own space of the object that sets them: one table for each object
-    /// of its models. Place, size, turn, tone, seed and pattern are those that a ray meets in the copy; a lean is lost,
+    /// of its models, whose list of shapes belongs to it. Place, size, turn, tone, seed and pattern are those that a ray meets in the copy; a lean is lost,
     /// because a box cannot have it. `which` gets the id of a copy.
     pub fn written_out(
         &self,
@@ -873,6 +873,14 @@ impl Scene {
                     .with("anchor_turn", turn(|p| p.anchor_turn))
                     .with("pattern_offset", vec3(|p| p.pattern_offset))
                     .with("colour", vec3(|p| p.colour));
+                let (of, _) = inner.shapes();
+                let table = match of.is_empty() {
+                    true => table,
+                    false => {
+                        let of = rows.iter().flat_map(|_| of).copied().collect();
+                        table.with("shape", Column::U32(of))
+                    }
+                };
                 all.push((inner, table));
             }
         }

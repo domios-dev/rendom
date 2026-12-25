@@ -10,15 +10,15 @@
 //! (`<stem>.<digest8>.rdl`) via `rendom_files::replace`.
 
 use crate::error::{engine, not_found, refused};
-use crate::setting::{LayoutText, OutlineContour, OutlineSegment, PlacedGlyph, PlacedWord};
+use crate::setting::{LayoutText, OutlineContour, OutlineSegment, PlacedGlyph, PlacedWord, TextSpec};
 use rendom_core::{Digest, Error};
 use rendom_image::{ColorSpace, Extent2D, Image, PixelFormat};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Binary file magic and format version for RENDOM distance layers.
-const MAGIC: &[u8; 4] = b"RDL2";
-const HEADER_VERSION: u32 = 2;
+const MAGIC: &[u8; 4] = b"RDL3";
+const HEADER_VERSION: u32 = 3;
 
 /// Sharp-corner threshold: edges whose tangents turn by more than ~3 degrees are split.
 const CORNER_COS_THRESHOLD: f32 = 0.9986;
@@ -43,6 +43,17 @@ pub struct DistanceLayer {
     pub texels: Vec<[f32; 4]>,
     /// The words and the boxes of their ink, in the order of the text: for warnings, which speak of words.
     pub words: Vec<PlacedWord>,
+    /// What it was made of, so that other words can be set in the same way.
+    pub maker: LayerMaker,
+}
+
+/// The font and the text of a layer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LayerMaker {
+    /// `plain` or `written`; of another font the name, or the file if whoever saves the layer says so.
+    pub font: String,
+    /// The text and how it is set.
+    pub spec: TextSpec,
 }
 
 /// Summary returned when saving a distance layer file.
@@ -226,6 +237,9 @@ impl DistanceLayer {
             out.extend_from_slice(&(word.text.len() as u32).to_le_bytes());
             out.extend_from_slice(word.text.as_bytes());
         }
+        let maker = serde_json::to_vec(&self.maker).expect("text and numbers");
+        out.extend_from_slice(&(maker.len() as u32).to_le_bytes());
+        out.extend_from_slice(&maker);
         for t in &self.texels {
             for c in *t {
                 out.extend_from_slice(&canonical_f32(c).to_le_bytes());
@@ -240,7 +254,7 @@ impl DistanceLayer {
         if bytes.len() < header_len || &bytes[0..4] != MAGIC {
             return Err(refused(
                 "letters.format",
-                "file is not a valid RENDOM distance layer of version 2 (RDL2)".to_owned(),
+                "file is not a valid RENDOM distance layer of version 3 (RDL3)".to_owned(),
                 "bake the distance layer again with rendom-letters",
             ));
         }
@@ -268,10 +282,10 @@ impl DistanceLayer {
         let mut digest_bytes = [0u8; 32];
         digest_bytes.copy_from_slice(&bytes[52..84]);
         let input_digest = Digest(digest_bytes);
-        let (words, header_len) = read_words(bytes, header_len).ok_or_else(|| {
+        let (words, maker, header_len) = read_words(bytes, header_len).ok_or_else(|| {
             refused(
                 "letters.format",
-                "the words of the distance layer are cut off".to_owned(),
+                "the words of the distance layer cannot be read".to_owned(),
                 "rebake the distance layer",
             )
         })?;
@@ -312,6 +326,7 @@ impl DistanceLayer {
             input_digest,
             texels,
             words,
+            maker,
         })
     }
 
@@ -351,8 +366,8 @@ impl DistanceLayer {
     }
 }
 
-/// The words of a file from byte `at` on, and where they end. `None`: the file ends before them.
-fn read_words(bytes: &[u8], mut at: usize) -> Option<(Vec<PlacedWord>, usize)> {
+/// The words of a file from byte `at` on, what they were made of, and where that ends. `None`: the file ends before.
+fn read_words(bytes: &[u8], mut at: usize) -> Option<(Vec<PlacedWord>, LayerMaker, usize)> {
     let mut take = |len: usize| {
         let part = bytes.get(at..at.checked_add(len)?)?;
         at += len;
@@ -377,7 +392,9 @@ fn read_words(bytes: &[u8], mut at: usize) -> Option<(Vec<PlacedWord>, usize)> {
             bounds,
         });
     }
-    Some((words, at))
+    let long = u32::from_le_bytes(word(take(4)?)?) as usize;
+    let maker = serde_json::from_slice(take(long)?).ok()?;
+    Some((words, maker, at))
 }
 
 /// Builds the sharp-corner MTSDF distance layer for a laid-out text.
@@ -527,6 +544,13 @@ pub fn build_distance_layer(layout: &LayoutText) -> Result<DistanceLayer, Error>
         input_digest: layout.input_digest,
         texels,
         words: words.collect(),
+        maker: LayerMaker {
+            font: match layout.font.style.as_str() {
+                "external" => layout.font.name.clone(),
+                style => style.to_owned(),
+            },
+            spec: layout.spec.clone(),
+        },
     })
 }
 

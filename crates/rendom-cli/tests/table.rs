@@ -608,8 +608,13 @@ fn a_copy_comes_apart_by_one_command() {
     towers["yaw"] = json!(30);
     towers["build"] = json!({"kind": "copies", "of": ["tower"], "table": {"id": {"u32": [5, 6]}, "rest_place": {"vec3": [[-4, 0, -2], [4, 0, -2]]},
         "scale": {"f32": [1, 0.5]}, "lean": {"vec3": [[0, 0, 0], [0.1, 0, 0]]}}});
+    // the top is a wedge, which goes along into the pieces
+    let wedge = rendom_parts::STONES.iter().find(|stone| stone.name == "wedge").unwrap();
+    let mut top = thing("top", [1.0, 1.0, 2.0], [0.0, 0.0, 3.0]);
+    top["build"] = json!({"kind": "pieces", "shapes": [wedge.shape(&Default::default()).unwrap()],
+        "table": {"id": {"u32": [1]}, "rest_place": {"vec3": [[0, 0, 0]]}, "full_size": {"vec3": [[1, 1, 2]]}, "shape": {"u32": [1]}}});
     let scene = json!({"schema": "rendom.scene/1", "name": "t", "frame": [9, 16], "seed": 3,
-        "models": {"tower": [thing("foot", [1.0, 1.0, 2.0], [0.0, 0.0, 1.0]), thing("top", [1.0, 1.0, 2.0], [0.0, 0.0, 3.0])]},
+        "models": {"tower": [thing("foot", [1.0, 1.0, 2.0], [0.0, 0.0, 1.0]), top]},
         "objects": [thing("keep", [4.0, 4.0, 9.0], [0.0, 0.0, 4.5]), towers],
         "looks": {"stone": {"kind": "material.slate"}},
         "shots": [{"name": "s", "from": 0, "to": 1, "camera": [{"at": 0, "pos": [0, -9, 1], "target": [0, 0, 1], "vfov": 38}]}]});
@@ -641,6 +646,8 @@ fn a_copy_comes_apart_by_one_command() {
     };
     assert_eq!([at("towers", 23_999), at("towers", 24_000)], [[true, true], [false, true]]);
     assert_eq!([at("towers_apart_2", 23_999), at("towers_apart_2", 24_000)], [[false], [true]]);
+    let shapes = |name: &str| scene.object(name).unwrap().shapes().1.len();
+    assert_eq!((shapes("towers_apart_1"), shapes("towers_apart_2")), (0, 1));
     // the top of the first tower stands where it stood in the copy
     let place = scene.object("towers_apart_2").unwrap().pieces().unwrap().0.vec3s("rest_place").unwrap()[0];
     let (sin, cos) = 30_f32.to_radians().sin_cos();

@@ -535,6 +535,8 @@ fn a_layer_holds_its_words_and_the_weight_of_its_strokes() {
 
     let bytes = thick.to_bytes();
     assert_eq!(DistanceLayer::from_bytes(&bytes).unwrap(), thick);
+    assert_eq!(thick.maker.font, "plain");
+    assert_eq!((thick.maker.spec.text.as_str(), thick.maker.spec.settings.weight), ("Oak\nДуб", 1.0));
     for cut in [90, 120, bytes.len() - 1] {
         let error = DistanceLayer::from_bytes(&bytes[..cut]).unwrap_err();
         assert_eq!(error.code, "letters.format");
