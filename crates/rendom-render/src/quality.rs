@@ -1,6 +1,6 @@
 //! How well a frame is drawn (`docs/AGENT_WORKFLOW.md`, section 10). Everything else is the scene.
 //!
-//! This is the only file that knows the words clay, draft, look and final.
+//! This is the only file that knows the words clay, raw, draft, look and final.
 
 use rendom_core::{Error, Failure, Name};
 use rendom_scene::Scene;
@@ -28,6 +28,8 @@ pub enum Way {
     Full,
     /// At once, while a scene is built: forms, flat colours and one light. It compiles and bakes nothing of the others.
     Clay,
+    /// Clay with the colours of the film: its `bands`, and one key light with shadow.
+    Raw,
 }
 
 impl Way {
@@ -63,13 +65,13 @@ impl Quality {
     pub const FILM: &str = "final";
 
     /// All names, from the quickest to the best.
-    pub const NAMES: [&str; 4] = ["clay", "draft", "look", "final"];
+    pub const NAMES: [&str; 5] = ["clay", "raw", "draft", "look", "final"];
 
-    /// The named settings of the command line: `clay`, `draft`, `look` and `final`. The sample
+    /// The named settings of the command line: `clay`, `raw`, `draft`, `look` and `final`. The sample
     /// counts are first values, to be set by the tower proof.
     pub fn named(name: &str) -> Result<Self, Error> {
         let (size, samples, file) = match name {
-            "clay" => ([540, 960], 4, FileFormat::Png8Fast),
+            "clay" | "raw" => ([540, 960], 4, FileFormat::Png8Fast),
             "draft" => ([540, 960], 32, FileFormat::Png8Fast),
             "look" => ([1080, 1920], 64, FileFormat::Png16Small),
             "final" => ([1080, 1920], 32, FileFormat::Png16Small),
@@ -88,7 +90,11 @@ impl Quality {
             half_size: BTreeSet::new(),
             denoise: false,
             file,
-            way: if name == "clay" { Way::Clay } else { Way::Full },
+            way: match name {
+                "clay" => Way::Clay,
+                "raw" => Way::Raw,
+                _ => Way::Full,
+            },
         })
     }
 

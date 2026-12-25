@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "rendom frame [--scene FILE]... --at 20f|1.5|box.hit+0.2[,...] [--time FILE] \
-                     [--quality clay|draft|look|final] [--samples N] [--out FILE] [--linear FILE]";
+                     [--quality clay|raw|draft|look|final] [--samples N] [--out FILE] [--linear FILE]";
 
 /// Stands in `--out` and `--linear` for the number of the frame, with five digits.
 const FRAME: &str = "{frame}";

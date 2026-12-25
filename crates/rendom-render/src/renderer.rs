@@ -33,7 +33,7 @@ impl<'a> Renderer<'a> {
     pub fn new(gpu: &Device, film: Film<'a>, quality: &'a Quality) -> Result<Self, Error> {
         match quality.way {
             Way::Full => Self::with(gpu, film, quality, Parts::simple),
-            Way::Clay => Ok(Self(Own::Clay(Box::new(Clay::new(gpu, film, quality)?)))),
+            Way::Clay | Way::Raw => Ok(Self(Own::Clay(Box::new(Clay::new(gpu, film, quality)?)))),
         }
     }
 

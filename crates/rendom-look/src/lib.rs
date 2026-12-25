@@ -35,7 +35,7 @@ mod shapes;
 pub mod speed;
 pub mod styles;
 
-pub use aim::{Aimed, aimed};
+pub use aim::{Aimed, aimed, key_way};
 pub use bake::first_cells;
 pub use kinds::{DUST, Dust, KINDS, LookKind, SCREEN, check, dust_of, flat_colour, knobs, table};
 pub use screen::{PictureAt, Pictures};

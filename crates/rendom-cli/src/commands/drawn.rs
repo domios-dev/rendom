@@ -140,7 +140,7 @@ impl Drawn {
                 let baked = match quality.way {
                     Way::Full => rendom_sim::open(scene, time, folder),
                     // it shows what lies there
-                    Way::Clay => rendom_sim::open_as_it_is(scene, time, folder),
+                    Way::Clay | Way::Raw => rendom_sim::open_as_it_is(scene, time, folder),
                 };
                 match baked {
                     // a missing picture is told by whoever draws; until then no frame that shows it is good

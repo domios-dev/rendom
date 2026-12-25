@@ -5,7 +5,7 @@ use crate::error::{of_card, refused};
 use crate::values::{buffer_name, known, slang, word};
 use rendom_core::{Digest, Error, Failure, Name};
 use rendom_gpu::{Device, Kernel};
-use rendom_scene::{FrameState, Look, Scene};
+use rendom_scene::{FrameState, Look, MOST_BANDS, Scene};
 use rendom_shader::{Compiler, ShaderSource, engine_name, engine_path, read_file};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -279,6 +279,12 @@ pub fn names(scene: &Scene, look: Option<&Look>) -> Result<String, Error> {
              public float filmValue(uint place) { return film_values[place]; }\n\
              public float3 filmValue3(uint place)\n\
              { return float3(film_values[place], film_values[place + 1], film_values[place + 2]); }\n";
+    if look.is_some_and(|look| look.bands().is_some()) {
+        text += &format!(
+            "public float3 filmBand(float light)\n{{ uint at = LOOK_BANDS; for (uint i = 1; i < {MOST_BANDS}; i++) \
+             if (light >= film_values[LOOK_BANDS + 4 * i + 3]) at = LOOK_BANDS + 4 * i; return filmValue3(at); }}\n"
+        );
+    }
     Ok(text)
 }
 

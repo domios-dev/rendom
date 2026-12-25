@@ -2,7 +2,7 @@
 //!
 //! It has the movement and the ray structures of the whole way and none of its light: one sample in time, the first hit,
 //! a flat colour, one light. Its shaders are the engine's own and the same for every film, so they are compiled once on a
-//! machine. Only a distance function of the film brings a shader of its own, in which it stands once (`clay_field.slang`).
+//! machine. Raw is the same with the colour bands of the film and the shadow of its key light. Only a distance function of the film brings a shader of its own, in which it stands once (`clay_field.slang`).
 
 use crate::error::of_card;
 use crate::frame::{Drawn, LayerParams, Layers, outside, pack};
@@ -10,7 +10,7 @@ use crate::memory::Remembered;
 use crate::parts::{Film, Geometry as _, Moment, Mover, Pieces, World, card_tick};
 use crate::pictures::Pictures;
 use crate::points::{self, Clouds};
-use crate::quality::Quality;
+use crate::quality::{Quality, Way};
 use crate::shaders::{Cost, Shaders, names, values};
 use crate::simple::geometry::{Geometry, field_box, upload};
 use crate::simple::mover;
@@ -19,7 +19,7 @@ use rendom_core::math::{Vec3, add, dot, normalize, scale};
 use rendom_core::{Digest, Error, PieceNow};
 use rendom_geometry::{Field, Now, with_field};
 use rendom_gpu::{Device, Kernel};
-use rendom_graph::{Graph as Passes, Runner};
+use rendom_graph::{BufferId, Graph as Passes, Runner};
 use rendom_image::FrameMetadata;
 use rendom_scene::state_at;
 use rendom_sim::Bake;
@@ -95,6 +95,14 @@ struct PointParams {
     size: [u32; 2],
 }
 
+/// `Params` in `clay_sun.slang`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::NoUninit)]
+struct SunParams {
+    light: Vec3,
+    pixels: u32,
+}
+
 /// `Colour` in `clay.slang`.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::NoUninit)]
@@ -102,7 +110,11 @@ struct Colour {
     object: u32,
     colour: Vec3,
     shines: f32,
+    /// Its place among the bands, or [`NO_BANDS`].
+    bands: u32,
 }
+
+const NO_BANDS: u32 = u32::MAX;
 
 /// Draws a film in clay.
 pub(crate) struct Clay<'a> {
@@ -118,7 +130,10 @@ pub(crate) struct Clay<'a> {
     field: Option<Kernel>,
     shade: Kernel,
     layers: Kernel,
+    sun: Option<[Kernel; 2]>,
     colours: Vec<Colour>,
+    /// Colours with the light at which they begin, eight for each look that has them, and never none.
+    bands: Vec<f32>,
     shaders: Vec<(String, Digest)>,
     costs: Vec<Cost>,
     waited: Duration,
@@ -135,18 +150,30 @@ pub(crate) struct Started {
     asked: Option<Now>,
 }
 
-/// The flat colour of every object, by its number.
-fn colours(film: Film) -> Vec<Colour> {
+/// The flat colour of every object, by its number, and the bands they name.
+fn colours(film: Film) -> (Vec<Colour>, Vec<f32>) {
     let scene = film.scene;
+    let mut bands = Vec::new();
+    let mut place = BTreeMap::new();
+    for (name, look) in &scene.looks {
+        if let Some(own) = look.bands() {
+            place.insert(name, (bands.len() / own.len()) as u32);
+            bands.extend(own);
+        }
+    }
+    if bands.is_empty() {
+        bands.push(0.0);
+    }
     let all = scene.objects.iter().chain(scene.model_objects());
     let all = all.map(|object| {
         let id = object.id().0;
         let flat = scene.looks.get(&object.look).and_then(rendom_look::flat_colour);
         let (colour, shines) = flat.unwrap_or_else(|| (grey(id), false));
         let shines = f32::from(u8::from(shines));
-        (id, Colour { object: id, colour, shines })
+        let bands = place.get(&object.look).copied().unwrap_or(NO_BANDS);
+        (id, Colour { object: id, colour, shines, bands })
     });
-    all.collect::<BTreeMap<_, _>>().into_values().collect()
+    (all.collect::<BTreeMap<_, _>>().into_values().collect(), bands)
 }
 
 /// A light grey with a breath of colour, so that two things whose look says no colour can be told apart.
@@ -187,11 +214,18 @@ impl<'a> Clay<'a> {
         };
         let movers = mover::movers(&mut shaders, &world, film)?;
         let geometry = Geometry::bare(&mut shaders, &world, film)?;
-        let [rays, shade, layers] = ["clay_rays.slang", "clay.slang", "layers.slang"].map(|file| {
-            let source = shaders.engine(file);
-            shaders.kernel(&source)
-        });
-        let (rays, shade, layers) = (rays?, shade?, layers?);
+        let raw = quality.way == Way::Raw;
+        let rays = shaders.kernel(&shaders.engine("clay_rays.slang"))?;
+        let shade = shaders.kernel(&shaders.engine("clay.slang").define("RAW", u32::from(raw)))?;
+        let layers = shaders.kernel(&shaders.engine("layers.slang"))?;
+        let sun = match raw {
+            false => None,
+            true => {
+                let mut half = |ask| shaders.kernel(&shaders.engine("clay_sun.slang").define("ASK", ask));
+                Some([half(1)?, half(0)?])
+            }
+        };
+        let (colours, bands) = colours(film);
         let waited = shaders.wait()?;
         Ok(Self {
             film,
@@ -205,7 +239,9 @@ impl<'a> Clay<'a> {
             field,
             shade,
             layers,
-            colours: colours(film),
+            sun,
+            colours,
+            bands,
             shaders: shaders.files(),
             costs: shaders.costs(),
             waited,
@@ -274,11 +310,17 @@ impl<'a> Clay<'a> {
         let camera = moment.camera();
         let [right, forward, up] = camera.axes();
         let [wide, middle, high] = camera.frame(size[0] as f32 / size[1] as f32);
-        let light = normalize(add(add(scale(forward, -0.62), scale(right, -0.45)), scale(up, 0.65)));
+        let mut light = normalize(add(add(scale(forward, -0.62), scale(right, -0.45)), scale(up, 0.65)));
+        if self.sun.is_some()
+            && let Some(key) = rendom_look::key_way(scene, &state)?
+        {
+            light = key;
+        }
         // a distance function that reads no track has no place for them
         let reads = self.field.as_ref().filter(|kernel| kernel.layout().param("film_values").is_some());
         let film_values = reads.map(|_| upload(&mut passes, "values", &values(&state, None)));
         let colours = upload(&mut passes, "colours", &self.colours);
+        let bands = self.sun.as_ref().map(|_| upload(&mut passes, "bands", &self.bands));
         let sum = passes.temp_buffer("sum", 12 * pixels);
         let picture = passes.temp_buffer("picture", 12 * pixels);
         let ids = passes.temp_buffer("ids", 8 * pixels);
@@ -307,7 +349,8 @@ impl<'a> Clay<'a> {
                 .write("rays", rays)
                 .threads([size[0], size[1], 1]);
             let hits = self.geometry.trace(&mut passes, rays, &moment, false);
-            if let Some(kernel) = &self.field {
+            let march = |passes: &mut Passes, rays: BufferId, hits: BufferId| -> Result<(), Error> {
+                let Some(kernel) = &self.field else { return Ok(()) };
                 let [low, high] = field_box(scene, &state)?;
                 let params = FieldParams {
                     size,
@@ -327,7 +370,35 @@ impl<'a> Clay<'a> {
                     pass = pass.read("film_values", film_values);
                 }
                 pass.threads([size[0], size[1], 1]);
-            }
+                Ok(())
+            };
+            march(&mut passes, rays, hits)?;
+            // what stands between a hit and the key light: `HIT_BYTES` for each ray, met or not, as from the camera
+            let shade = match &self.sun {
+                None => None,
+                Some([ask, answer]) => {
+                    let params = SunParams { light, pixels: moment.pixels() };
+                    let threads = [moment.pixels(), 1, 1];
+                    let ways = passes.temp_buffer("ways to the light", RAY_BYTES * pixels);
+                    passes
+                        .pass("ask light", ask)
+                        .constants("params", &params)
+                        .read("hits", hits)
+                        .write("rays", ways)
+                        .threads(threads);
+                    let free = self.geometry.shadow(&mut passes, ways, moment.pixels(), &moment);
+                    let before = passes.temp_buffer("before the light", rendom_geometry::HIT_BYTES * pixels);
+                    passes
+                        .pass("answer light", answer)
+                        .constants("params", &params)
+                        .read("asked", ways)
+                        .read("free", free)
+                        .write("before", before)
+                        .threads(threads);
+                    march(&mut passes, ways, before)?;
+                    Some(before)
+                }
+            };
             if sample == 0 {
                 let params = LayerParams::new(&moment);
                 passes
@@ -377,7 +448,7 @@ impl<'a> Clay<'a> {
                 samples,
                 pixel: camera.pixel_size(1.0, size[1]),
             };
-            passes
+            let mut pass = passes
                 .pass("shade", &self.shade)
                 .constants("params", &params)
                 .read("rays", rays)
@@ -385,8 +456,11 @@ impl<'a> Clay<'a> {
                 .read("colours", colours)
                 .read("dots", dots)
                 .update("sum", sum)
-                .update("picture", picture)
-                .threads([size[0], size[1], 1]);
+                .update("picture", picture);
+            if let (Some(bands), Some(shade)) = (bands, shade) {
+                pass = pass.read("bands", bands).read("before_light", shade);
+            }
+            pass.threads([size[0], size[1], 1]);
         }
         let asked = self.geometry.end(&mut passes);
         let layers = Layers {
