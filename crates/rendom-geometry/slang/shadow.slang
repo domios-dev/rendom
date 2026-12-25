@@ -27,11 +27,15 @@ bool isFree(Ray ray, inout Carving carving, inout bool marched, inout bool ran_o
 #endif
 }
 
-[shader("compute")] [numthreads(64, 1, 1)]
+// In the list the rays of one pixel lie together: to the moon, to a lamp, into the fog. The card is
+// fast when neighbours go the same way, so the work goes ray by ray over the whole picture, in small
+// squares. This changes the order and no answer.
+[shader("compute")] [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
-    uint at = id.y * params.size.x + id.x;
-    bool inside = id.x < params.size.x && at < params.rays;
+    uint which = id.y / params.size.y, row = id.y % params.size.y;
+    uint at = (row * params.size.x + id.x) * params.each + which;
+    bool inside = id.x < params.size.x && which < params.each;
     Ray ray = { float3(0.0), 0.0, float3(0, 0, 1), 0.0 };
     if (inside) ray = rays[at];
     uint kind = kindOf(ray);

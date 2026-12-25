@@ -68,6 +68,19 @@ impl Card {
         at: Moment,
         rays: &[Ray],
     ) -> (Vec<Hit>, Vec<u32>, Counts) {
+        self.ask_as(landed, now, at, rays, [rays.len() as u32, 1], 1)
+    }
+
+    /// The same, with the rays as a picture of this size with `each` rays for every pixel.
+    fn ask_as(
+        &mut self,
+        landed: &[usize],
+        now: &[PieceNow],
+        at: Moment,
+        rays: &[Ray],
+        size: [u32; 2],
+        each: u32,
+    ) -> (Vec<Hit>, Vec<u32>, Counts) {
         let mut g = Graph::new(format!("tick {}", at.tick.0));
         let mut frame = self.geometry.frame(&mut g, landed).unwrap();
         let places = (!now.is_empty()).then(|| {
@@ -81,7 +94,7 @@ impl Card {
         let hits = g.temp_buffer("hits", HIT_BYTES * rays.len() as u64);
         frame.trace(&mut g, list, hits, [rays.len() as u32, 1], false);
         let free = g.temp_buffer("free", 4 * rays.len() as u64);
-        frame.shadow(&mut g, list, free, rays.len() as u32);
+        frame.shadow(&mut g, list, free, size, each);
         let (hits, free) = (g.read_back(hits), g.read_back(free));
         frame.end(&mut g);
         let done = self.runner.run(g).unwrap();
@@ -1254,6 +1267,42 @@ fn marches_that_run_out_are_counted() {
     assert_eq!(counts.marched, 0);
 }
 
+/// The order in which the card works through a list of shadow rays gives no other answers, and
+/// every ray gets its own: 13 x 29 pixels with 5 rays each fit into no square of 8 x 8.
+#[test]
+fn every_shadow_ray_gets_its_own_answer() {
+    let mut dice = Dice(77);
+    let rest = boxes(&mut dice, 60, [-3.0; 3], [3.0; 3], 1);
+    let now = resting(&rest);
+    let mut rays: Vec<Ray> = (0..13 * 29 * 5)
+        .map(|_| {
+            toward(
+                dice.place([-5.0; 3], [5.0; 3]),
+                dice.place([-3.0; 3], [3.0; 3]),
+            )
+        })
+        .collect();
+    rays[7].farthest = 0.0;
+    let mut card = card(&World {
+        pieces: vec![Pieces {
+            rest: &rest,
+            stone: None,
+            seen: Seen::Both,
+            casts: true,
+        }],
+        ..World::default()
+    });
+    let (hits, row, _) = card.ask(&[30], &now, moment(0), &rays);
+    let (_, picture, counts) = card.ask_as(&[30], &now, moment(0), &rays, [13, 29], 5);
+    let blocked = row.iter().filter(|free| **free == 0).count();
+    assert!(blocked > 300 && blocked < rays.len() - 300, "{blocked}");
+    assert_eq!(row, picture);
+    assert_eq!(counts.rays, 2 * (rays.len() as u64 - 1));
+    for (hit, free) in hits.iter().zip(&picture) {
+        assert_eq!(*free, u32::from(hit.distance < 0.0));
+    }
+}
+
 /// Two boxes over water, one for the camera and one for the mirror, and a third for both. Each
 /// kind of ray meets its own, among landed pieces and among flying ones; so do planes.
 #[test]
@@ -1328,7 +1377,7 @@ fn a_mirror_may_show_another_thing_than_the_camera_sees() {
         let hits = g.temp_buffer("hits", HIT_BYTES * rays.len() as u64);
         frame.trace(&mut g, list, hits, [rays.len() as u32, 1], mirror);
         let free = g.temp_buffer("free", 4 * rays.len() as u64);
-        frame.shadow(&mut g, list, free, rays.len() as u32);
+        frame.shadow(&mut g, list, free, [rays.len() as u32, 1], 1);
         let read = [g.read_back(hits), g.read_back(free)];
         frame.end(&mut g);
         let done = card.runner.run(g).unwrap();
@@ -1409,8 +1458,8 @@ fn light_passes_by_what_casts_nothing() {
     let list = g.temp_buffer("rays", RAY_BYTES * 6);
     g.upload(list, &ways(0.0));
     let [free, bare] = ["free", "bare"].map(|name| g.temp_buffer(name, 4 * 6));
-    frame.shadow(&mut g, list, free, 6);
-    frame.unlit(&mut g, list, bare, 6);
+    frame.shadow(&mut g, list, free, [6, 1], 1);
+    frame.unlit(&mut g, list, bare, [6, 1], 1);
     let answers = [g.read_back(free), g.read_back(bare)];
     frame.end(&mut g);
     let done = card.runner.run(g).unwrap();

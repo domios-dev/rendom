@@ -23,7 +23,6 @@ pub const EVERYWHERE: [Vec3; 2] = [[-1e5; 3], [1e5; 3]];
 /// The buffer a film's field may read, by the module `names` of the renderer.
 pub(crate) const VALUES: &str = "film_values";
 /// The length of a row of shadow rays: the card takes at most 65,535 groups in one direction.
-const SHADOW_ROW: u32 = 4096;
 
 /// The time of one sample.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -115,6 +114,8 @@ struct WorldParams {
     seen_dull: u32,
     has_unlit: u32,
     only_unlit: u32,
+    each: u32,
+    unused: [u32; 3],
 }
 
 /// Everything rays can meet, on the card.
@@ -759,46 +760,32 @@ impl Now {
         .threads(threads);
     }
 
-    /// Answers a list of `count` [`Ray`]s with one `u32` each: 1 the way is free, 0 it is not.
+    /// Answers a list of [`Ray`]s with one `u32` each: 1 the way is free, 0 it is not.
     /// A ray of length 0 gets 1.
+    ///
+    /// The list has `each` rays for every pixel of a picture of this `size`, those of one pixel
+    /// together. That decides only in which order the card works, never an answer; any other list
+    /// is a picture of one row with one ray for each pixel.
     #[track_caller]
-    pub fn shadow(&self, g: &mut Graph, rays: BufferId, free: BufferId, count: u32) {
-        let row = SHADOW_ROW.min(count);
-        let threads = [row, count.div_ceil(SHADOW_ROW), 1];
+    pub fn shadow(&self, g: &mut Graph, rays: BufferId, free: BufferId, size: [u32; 2], each: u32) {
+        let threads = [size[0], size[1] * each, 1];
+        let count = size[0] * size[1] * each;
         let kernel = self.kernels.shadow.clone();
-        self.ask(
-            g,
-            "shadow",
-            &kernel,
-            rays,
-            [row, threads[1]],
-            count,
-            SHADOW,
-            false,
-        )
-        .write("free", free)
-        .threads(threads);
+        self.ask(g, "shadow", &kernel, rays, size, count, SHADOW, false)
+            .write("free", free)
+            .threads(threads);
     }
 
     /// As [`Now::shadow`], but only pieces that light does not notice stand in the way: is there one between the camera
     /// and what it saw before? Their boxes count, without the relief, so the answer may be a wrong no, but never a wrong yes.
     #[track_caller]
-    pub fn unlit(&self, g: &mut Graph, rays: BufferId, free: BufferId, count: u32) {
-        let row = SHADOW_ROW.min(count);
-        let threads = [row, count.div_ceil(SHADOW_ROW), 1];
+    pub fn unlit(&self, g: &mut Graph, rays: BufferId, free: BufferId, size: [u32; 2], each: u32) {
+        let threads = [size[0], size[1] * each, 1];
+        let count = size[0] * size[1] * each;
         let kernel = self.kernels.shadow.clone();
-        self.ask(
-            g,
-            "unlit",
-            &kernel,
-            rays,
-            [row, threads[1]],
-            count,
-            CAMERA,
-            true,
-        )
-        .write("free", free)
-        .threads(threads);
+        self.ask(g, "unlit", &kernel, rays, size, count, CAMERA, true)
+            .write("free", free)
+            .threads(threads);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -835,6 +822,8 @@ impl Now {
                 seen != SHADOW && !self.only_landed && !self.unlit_ranges.is_empty(),
             ),
             only_unlit: u32::from(only_unlit),
+            each: count / (size[0] * size[1]).max(1),
+            unused: [0; 3],
         };
         let pass = g.pass(name, kernel);
         let pass = match moment.values {

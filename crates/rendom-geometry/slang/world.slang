@@ -34,6 +34,8 @@ struct WorldParams
     uint seen_dull;      // the bit of those among them that come from a dull surface
     uint has_unlit;
     uint only_unlit;     // 1: these rays ask for nothing else
+    uint each;           // rays of one pixel in a list for shadow
+    uint unused, unused2, unused3;
 };
 [[vk::push_constant]] ConstantBuffer<WorldParams> params;
 
