@@ -536,3 +536,46 @@ fn identical_inputs_produce_byte_identical_sheets_every_run() {
     assert_eq!(v1.image, v2.image);
     assert_eq!(v1.data, v2.data);
 }
+
+#[test]
+fn knob_sheet_renders_low_default_high_and_reports_difference() {
+    use rendom_sheet::{KnobSheetOptions, KnobTile, build_knob_sheet};
+
+    let low = make_solid_rgb8(160, 120, [30, 40, 55]);
+    let def = make_solid_rgb8(160, 120, [80, 100, 130]);
+    let high = make_solid_rgb8(160, 120, [200, 215, 235]);
+    let tiles = vec![
+        KnobTile::new("LOW", "0 share", low),
+        KnobTile::new("DEFAULT", "0.5 share", def),
+        KnobTile::new("HIGH", "1 share", high),
+    ];
+    let opts = KnobSheetOptions {
+        target: "slate".into(),
+        knob: "wet".into(),
+        unit: "share".into(),
+        range: "0 to 1 share".into(),
+        default_label: "0.5 share".into(),
+        see: "how wet the faces are that look up".into(),
+        at: Some("0f".into()),
+        current: Some("0.7 share".into()),
+        tile_width: 240,
+        padding: 12,
+    };
+
+    let res = build_knob_sheet(&tiles, &opts).expect("knob sheet builds");
+    assert_eq!(res.data.schema, "rendom.knob_sheet/1");
+    assert_eq!(res.data.tiles.len(), 3);
+    assert_eq!(res.data.tiles[0].role, "LOW");
+    assert_eq!(res.data.tiles[1].role, "DEFAULT");
+    assert_eq!(res.data.tiles[2].role, "HIGH");
+    assert!(res.data.mean_low_high_diff > 0.5);
+    assert!(res.data.max_low_high_diff > 0.6);
+
+    // Deterministic output across repeated runs
+    let res2 = build_knob_sheet(&tiles, &opts).unwrap();
+    assert_eq!(res.image, res2.image);
+
+    // Refuses fewer than 2 tiles
+    let err = build_knob_sheet(&tiles[..1], &opts).unwrap_err();
+    assert_eq!(err.code, "sheet.empty");
+}

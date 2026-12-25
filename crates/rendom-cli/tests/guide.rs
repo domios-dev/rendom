@@ -313,7 +313,7 @@ fn overview_fits_one_screen_and_names_capabilities_steps_and_topics() {
         assert_eq!(env["command"], "guide");
         assert_eq!(env["data"]["topic"], "overview");
         assert!(env["data"]["commands"].as_array().is_some_and(|a| !a.is_empty()));
-        assert_eq!(env["data"]["topics"].as_array().unwrap().len(), 17);
+        assert_eq!(env["data"]["topics"].as_array().unwrap().len(), 18);
     }
 }
 
@@ -1097,6 +1097,9 @@ fn seed_voice_and_history(film: &Path, name: &str) {
     };
     if name.starts_with("scene ") {
         run("rendom scene set still_box.yaw 24 --by ben");
+    }
+    if name.starts_with("variant ") {
+        run("rendom variant new alt --set still_box.yaw 30");
     }
     if name.starts_with("clock ") {
         std::fs::create_dir(film.join("takes")).unwrap();

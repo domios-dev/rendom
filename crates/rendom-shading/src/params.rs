@@ -60,6 +60,22 @@ pub struct Field {
     pub help: &'static str,
 }
 
+impl Field {
+    /// Converts this parameter row into a [`rendom_core::Knob`] for the given default column.
+    pub fn to_knob(&self, column: usize, fine: bool) -> rendom_core::Knob {
+        let default = self.defaults[column];
+        let knob = match self.kind {
+            Kind::Number => {
+                rendom_core::Knob::number(self.name, self.unit, [self.min, self.max], default[0], self.help)
+            }
+            Kind::Colour => {
+                rendom_core::Knob::three(self.name, self.unit, [self.min, self.max], default, self.help)
+            }
+        };
+        if fine { knob.fine() } else { knob }
+    }
+}
+
 /// A struct of parameters that lies the same way in Rust and in Slang. Made by [`param_block!`](crate::param_block).
 pub trait ParamBlock: Pod {
     const NAME: &'static str;
@@ -449,7 +465,7 @@ param_block! {
         split_share:      number "share", 0.0 to 1.0, [0.27, 0.20, 1.0], "how many pieces are strongly split";
         calm:             number "share", 0.0 to 1.0, [0.45, 0.60, 1.0], "how strongly the other pieces are split against these";
         calm_far:         number "share", 0.0 to 1.0, [0.50, 0.80, 0.80], "how strongly pieces are split when seen from far";
-        far:              number "m", 0.0001 to 10.0, [0.020, 0.030, 0.30], "size of a pixel on the stone that counts as far";
+        far:              number "m", 0.0001 to 10.0, [0.020, 0.030, 0.30], "distance where splits soften, measured as pixel width on the stone";
         split_gap:        number "1", 0.0 to 3.0, [0.85, 0.35, 0.8], "depth of a split against the depth of the facets";
         split_dark:       number "share", 0.0 to 1.0, [0.90, 0.40, 0.8], "how dark a split is inside";
         grain_size:       number "m", 0.002 to 10.0, [0.060, 0.050, 0.24], "size of the largest bumps of the rough surface";
@@ -478,8 +494,8 @@ param_block! {
         wet:              number "share", 0.0 to 1.0, [0.90, 0.0, 0.5], "how wet the faces are that look up";
         wet_size:         number "m", 0.01 to 50.0, [0.24, 0.24, 1.5], "size of the wet and dry patches";
         wet_patches:      number "share", 0.0 to 1.0, [0.50, 0.50, 0.60], "0 wet all over, 1 half of it dry";
-        wet_from:         number "cosine", -1.0 to 1.0, [0.45, 0.45, 0.45], "a face as steep as this is still dry (0 upright, 1 flat)";
-        wet_to:           number "cosine", -1.0 to 1.0, [0.90, 0.90, 0.90], "a face as flat as this is fully wet";
+        wet_from:         number "cosine", -1.0 to 1.0, [0.45, 0.45, 0.45], "steepest slope that stays dry (0 vertical wall, 1 flat top)";
+        wet_to:           number "cosine", -1.0 to 1.0, [0.90, 0.90, 0.90], "flattest slope that becomes fully wet (0 vertical wall, 1 flat top)";
         wet_roughness:    number "share", 0.03 to 1.0, [0.24, 0.30, 0.45], "roughness of a wet face";
         wet_dark:         number "share", 0.0 to 1.0, [0.45, 0.35, 0.45], "how much darker a wet face is";
         wet_flat:         number "share", 0.0 to 1.0, [0.35, 0.35, 0.35], "how much the water fills the relief";
@@ -545,16 +561,16 @@ param_block! {
     Post {
         exposure:      number "stops", -20.0 to 20.0, [0.0], "brighter by one doubling for each stop";
         contrast:      number "1", 0.5 to 3.0, [1.22], "how fast it goes from dark to light";
-        middle_in:     number "1", 0.001 to 10.0, [0.18], "this brightness of the scene ...";
-        middle_out:    number "1", 0.01 to 0.6, [0.17], "... becomes this brightness of the screen";
+        middle_in:     number "1", 0.001 to 10.0, [0.18], "scene brightness that appears as middle grey on screen";
+        middle_out:    number "1", 0.01 to 0.6, [0.17], "screen brightness of middle grey";
         white:         number "1", 0.5 to 1.0, [0.94], "the brightest the screen ever gets; nothing reaches it";
-        saturation:    number "1", 0.0 to 2.0, [0.95], "0 is grey";
+        saturation:    number "1", 0.0 to 2.0, [0.95], "colour strength: 0 is grey, 1 is natural, 2 is vivid";
         fade_colour:   number "share", 0.0 to 1.0, [0.50], "how much very bright colours pale";
         bloom:         number "share", 0.0 to 1.0, [0.045], "share of the light that spreads";
         bloom_small:   number "height", 0.0005 to 0.2, [0.0035], "width of the inner glow";
         bloom_middle:  number "height", 0.0005 to 0.2, [0.012], "width of the middle glow";
         bloom_wide:    number "height", 0.0005 to 0.2, [0.045], "width of the outer glow";
-        bloom_fall:    number "share", 0.0 to 1.0, [0.55], "strength of each wider glow against the one before";
+        bloom_fall:    number "share", 0.0 to 1.0, [0.55], "how strongly the wide outer glow spreads beyond the tight halo";
         grain:         number "share", 0.0 to 0.2, [0.014], "strength of the film grain";
         grain_size:    number "height", 0.0002 to 0.02, [0.0011], "size of the film grain";
         grain_shadow:  number "share", 0.0 to 1.0, [0.45], "grain in the shadows against the grain in the middle tones";
