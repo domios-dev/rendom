@@ -789,5 +789,41 @@ References: 1,024 samples (16-bit sRGB PNG + half-float linear EXR) of all four 
 
 | Round | Side | Commit | Idea | beat03 10.0s (240f) ms | beat03 13.7s (329f) ms | beat06b 31.0s (744f) ms | beat12 66.0s (1584f) ms | Sum ms (vs base) | Worst RMS sRGB / lin | Worst neighbour sRGB | Bit-same (alone/row/order/resume) | Bake (ms / MB / payback) | Verdict | Notes / why failed |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| 0 | main | `pending` | baseline (awaiting `film-renders.txt` to clear) | - | - | - | - | - | - | - | - | - | PENDING | References and baseline blocked while Animo's castle film draft renders |
+| 0 | main | `3051586` | baseline (32 samples, start of race) | 903.3 | 910.0 | 2351.2 | 1978.1 | **6142.6** (baseline) | 0.01818 / 0.01319 | 0.02963 | yes | - | BASELINE | Repeatability vs run 2: 1.80% / 0.04% / 0.07% / 0.38% (sum 0.11%) |
+| 1-3+fog | main (`focus=0`) | `0cf81ab` | Euclid R1+R2+R3+R5 + Caravaggio clusters+fog + precise arithmetic (`focus=0`) | 593.3 | 610.1 | 1161.0 | 870.1 | **3234.4** (-47.3%) | 0.01821 / 0.01322 | 0.02957 | yes | - | accepted by Lovelace, strict rule failed | Huge speed gain (-47.3%, bit-same PASS), but `beat06b` sRGB/lin RMS +0.14%/+0.98% & `beat12` +0.27%/+0.28% vs `3051586` (fog-step bias ~0.05/255) |
+| 1-3+focus | main (`focus=1`) | `0cf81ab` | same `0cf81ab` with `finish.focus=1` (22 planned rounds) | 445.6 | 451.0 | 1069.5 | 737.9 | **2704.0** (-56.0%) | 0.01525 / 0.01211 | 0.02847 | yes | - | **PASS** | Faster on all 4 (-50% to -63%), lower sRGB & lin RMS and calmer neighbours on all 4 vs `3051586`; bit-same PASS; 4 adv frames -14%..-54% |
+| 4 | COMPUTE LESS | `f3aa151` | Caravaggio `focus=1, soften=1` (18 rounds, flake-safe matte smoothing) | 381.7 | 378.9 | 867.2 | 602.4 | **2230.1** (-63.7%) | 0.01694 / 0.01289 | 0.02810 | yes | - | **PASS** | Beats `3051586` on every frame in time, sRGB/lin RMS, neighbours & dots; slight dark-40% uptick on `beat06b` (`0.00625->0.00648`) |
+| 5a | COMPUTE LESS | `0c758cd` | Caravaggio `focus=1, soften=1, calm_water=1` (`afe2d22`, pre-flicker fix) | 386.7 | 382.8 | 865.4 | 603.5 | **2238.4** (-63.6%) | 0.01405 / 0.01200 | 0.02636 | yes | - | SUPERSEDED | Superseded by `6114a6f` / `ab566aa` (calm-water square/flicker fix) |
+| 5b | main (`f1s1c1`) | `c45f71a` | `focus=1, soften=1, calm_water=1` with `6114a6f` (`ab566aa`) soft calm water | 387.7 | 394.7 | 909.7 | 606.8 | **2298.8** (-62.6%) | 0.01405 / 0.01200 | 0.02636 | yes | - | **PASS** | Clean sweep vs `3051586` and `focus=0`: -62.6% time (-28.9% vs `focus=0`), -16%..-23% sRGB RMS, -9%..-18% lin RMS, -19%..-34% dark-40% RMS, calmer neighbours, fewer single dots, `beat05 602f` flake OK, 4 adv frames clean at 200% |
+| 6 (open) | COMPUTE LESS | `3f67b5b` | `wip/euclid-round4-shade` (sub-pixel facets become shade) | - | - | - | - | - | - | - | - | - | NOT RUN | Built in `wt-euclid-r4`; held behind 4h castle film render; race closed by Lovelace |
+
+### Final default comparison (`3051586` start vs `0cf81ab focus=0` vs `c45f71a focus=1, soften=1, calm_water=1`)
+
+| Frame | Start `3051586` ms | `focus=0` ms | `f1+s1+c1` ms (vs start / vs `f0`) | sRGB RMS (start -> f0 -> f1s1c1) | Lin RMS (start -> f0 -> f1s1c1) | Neighbour sRGB (start -> f0 -> f1s1c1) | Single bright dots (start -> f0 -> f1s1c1) | Dark-40% RMS (start -> f1s1c1) |
+|---|---|---|---|---|---|---|---|---|
+| beat03_10s (240f) | 903.3 | 593.3 | **387.7** (-57.1% / -34.7%) | 0.00983 -> 0.00971 -> **0.00767** | 0.00550 -> 0.00547 -> **0.00452** | 0.01845 -> 0.01824 -> **0.01506** | 1921 -> 1924 -> **1828** | 0.01015 -> **0.00712** |
+| beat03_13_7s (329f) | 910.0 | 610.1 | **394.7** (-56.6% / -35.3%) | 0.01060 -> 0.01046 -> **0.00866** | 0.00669 -> 0.00666 -> **0.00585** | 0.01935 -> 0.01910 -> **0.01616** | 4250 -> 4240 -> **4089** | 0.01057 -> **0.00785** |
+| beat06b_31s (744f) | 2351.2 | 1161.0 | **909.7** (-61.3% / -21.6%) | 0.01818 -> 0.01821 -> **0.01405** | 0.00953 -> 0.00962 -> **0.00812** | 0.02688 -> 0.02690 -> **0.02086** | 4402 -> 4393 -> **4174** | 0.00625 -> **0.00414** |
+| beat12_66s (1584f) | 1978.1 | 870.1 | **606.8** (-69.3% / -30.3%) | 0.01365 -> 0.01369 -> **0.01145** | 0.01319 -> 0.01322 -> **0.01200** | 0.02963 -> 0.02957 -> **0.02636** | 5043 -> 5014 -> **4765** | 0.01384 -> **0.01119** |
+| **SUM** | **6142.6** | **3234.4** | **2298.8 (-62.6% / -28.9%)** | | | | | |
+
+### Harness validation (deliberate faults on `3051586`, `tools/bench/fault_test.py`)
+
+| Deliberate fault | Exit code | Caught? | Failing checks |
+|---|---|---|---|
+| `one_sample_less` (`final` = 31 instead of 32 samples) | 2 | yes | Higher sRGB RMS, linear RMS, neighbour sRGB & neighbour linear on all 4 frames |
+| `shadow_left_out` (key/rim shadow forced lit in `light.slang`) | 2 | yes | Large sRGB RMS (`0.026..0.080`) and linear RMS (`0.014..0.110`) jump on all 4 frames |
+| `noise_from_prev_frame` (prior-frame state leaked in `Renderer`) | 2 | yes | `determinism failed on beat03_13_7s` (`row=False, row_nb=False, coarse=False`) |
+| `film-renders.txt` active | 4 | yes | Refuses immediately before any GPU call (verified in unit test & live film renders) |
+
+### Round 0 baseline detail (`3051586`, 32 samples vs 1,024-sample references)
+
+| Frame | gpu_ms med (min..max, spread) | Run 2 med (diff %) | Top passes (% share) | Err sRGB RMS | Err Lin RMS | Neighbour sRGB | Neighbour Lin | Worst patch (x%, y%) |
+|---|---|---|---|---|---|---|---|---|
+| beat03_10s (240f) | 903.27 (901.55..904.94, 0.4%) | 919.81 (1.80%) | trace 26.7%, air 21.0%, shadow 19.9%, ask 16.1% | 0.009834 | 0.005500 | 0.018450 | 0.009088 | (65.9%, 89.2%) rms=0.02715 |
+| beat03_13_7s (329f) | 909.98 (899.89..1422.60, 57.4%) | 909.59 (0.04%) | trace 26.5%, air 21.6%, shadow 18.2%, ask 16.4% | 0.010604 | 0.006686 | 0.019351 | 0.014357 | (65.6%, 89.2%) rms=0.02603 |
+| beat06b_31s (744f) | 2351.20 (2343.99..2357.98, 0.6%) | 2349.45 (0.07%) | shadow 28.8%, air 23.0%, trace 22.6%, ask 20.2% | 0.018181 | 0.009528 | 0.026880 | 0.014002 | (20.6%, 75.2%) rms=0.05308 |
+| beat12_66s (1584f) | 1978.12 (1972.23..1980.64, 0.4%) | 1970.65 (0.38%) | air 41.0%, ask 37.9%, shadow 7.1%, trace 6.2% | 0.013653 | 0.013185 | 0.029630 | 0.032241 | (57.3%, 70.9%) rms=0.03490 |
+| **SUM** | **6142.57** | **6149.50 (0.11%)** | | | | | | |
+
 

@@ -92,43 +92,43 @@ ADVERSARIAL_FRAMES: tuple[dict[str, Any], ...] = (
         "id": "adv_moon_edge_beat02a",
         "category": "edges_against_moon",
         "scene": "beat02a.scene.json",
-        "at": "5.5",
-        "note": "beat02a @ 5.5s: dark stonework silhouettes against bright moon",
+        "at": "6.0",
+        "note": "beat02a @ 6.0s: dark stonework silhouettes against bright moon",
     },
     {
         "id": "adv_stones_flight_beat01b",
         "category": "stones_in_flight",
         "scene": "beat01b.scene.json",
-        "at": "3.5",
-        "note": "beat01b @ 3.5s: 9 moving stone groups mid-flight",
+        "at": "4.0",
+        "note": "beat01b @ 4.0s: 9 moving stone groups mid-flight between stone.two and stone.three",
     },
     {
         "id": "adv_thin_poles_beat05",
         "category": "thin_poles_bridge",
         "scene": "beat05.scene.json",
-        "at": "25.2",
-        "note": "beat05 @ 25.2s: bridge falling, thin structural geometry",
+        "at": "27.0",
+        "note": "beat05 @ 27.0s: bridge.falls, thin structural geometry",
     },
     {
-        "id": "adv_light_before_beat10",
+        "id": "adv_light_before_beat13",
         "category": "light_switches",
-        "scene": "beat10.scene.json",
-        "at": "59.70",
-        "note": "beat10 @ 59.70s: just before lights strike (59.74s)",
+        "scene": "beat13.scene.json",
+        "at": "75.20",
+        "note": "beat13 @ 75.20s: just before lights strike (75.26s)",
     },
     {
-        "id": "adv_light_after_beat10",
+        "id": "adv_light_after_beat13",
         "category": "light_switches",
-        "scene": "beat10.scene.json",
-        "at": "59.79",
-        "note": "beat10 @ 59.79s: just after lights strike (59.74s)",
+        "scene": "beat13.scene.json",
+        "at": "75.35",
+        "note": "beat13 @ 75.35s: just after lights strike (75.26s)",
     },
     {
         "id": "adv_first_frame_beat07",
         "category": "first_frame_of_shot",
         "scene": "beat07.scene.json",
-        "at": "34.3",
-        "note": "beat07 @ 34.3s: first frame of multi-pane shot",
+        "at": "33.2",
+        "note": "beat07 @ 33.2s: first frame of multi-pane shot",
     },
 )
 
@@ -282,11 +282,10 @@ def wrap_card_cmd(
     inner_cmd: list[str],
     card_py: Path,
     use_card_lock: bool,
-    wait_secs: int = 900,
 ) -> list[str]:
     if not use_card_lock:
         return inner_cmd
-    return ["py", str(card_py), mode, "--wait", str(wait_secs), "--", *inner_cmd]
+    return ["py", str(card_py), mode, "--", *inner_cmd]
 
 
 def run_rendom_on_card(
@@ -295,7 +294,7 @@ def run_rendom_on_card(
     film_lock: Path,
     card_py: Path,
     use_card_lock: bool,
-    timeout_secs: int = 600,
+    timeout_secs: int = 7500,
 ) -> dict[str, Any]:
     check_film_not_rendering(film_lock)
     wrapped = wrap_card_cmd(mode, cmd, card_py, use_card_lock)
@@ -526,7 +525,14 @@ def measure_frame_warm_alone(
             inner.extend(["--linear-exr", str(linear_exr), "--save-linear"])
 
         wrapped = wrap_card_cmd("alone", inner, card_py, use_card_lock)
-        proc = subprocess.run(wrapped, capture_output=True, text=True, timeout=1200, check=False)
+        proc = subprocess.run(wrapped, capture_output=True, text=True, timeout=7500, check=False)
+        if proc.returncode == 75:
+            print(
+                f"[measure] card.py returned 75 (film started mid-turn); discarding turn {turn_idx} and re-measuring after film clears",
+                file=sys.stderr,
+                flush=True,
+            )
+            continue
         if proc.returncode != 0:
             if (
                 proc.returncode == 4
