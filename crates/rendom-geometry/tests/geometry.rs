@@ -1096,7 +1096,6 @@ fn a_box_is_the_same_as_piece_and_as_field() {
 #[test]
 fn near_stones_carry_their_relief() {
     let mut dice = Dice(20_000);
-    let pixel = 3e-4;
     let mut rest = boxes(&mut dice, 40, [-1.6; 3], [1.6; 3], 1);
     for (i, rest) in rest.iter_mut().enumerate() {
         if i % 2 == 0 {
@@ -1118,7 +1117,15 @@ fn near_stones_carry_their_relief() {
             }
         })
         .collect();
-    let at = Moment { pixel, ..moment(0) };
+    // near by, and where facets and grain are finer than a pixel and only bevels and chips are left
+    let near = Moment {
+        pixel: 3e-4,
+        ..moment(0)
+    };
+    let middle = Moment {
+        pixel: 1.9e-3,
+        ..moment(0)
+    };
     let world = |stone| World {
         pieces: vec![Pieces {
             rest: &rest,
@@ -1128,11 +1135,8 @@ fn near_stones_carry_their_relief() {
         }],
         ..World::default()
     };
-    let (plain, ..) = card(&world(None)).ask(&[20], &now, at, &rays);
+    let (plain, ..) = card(&world(None)).ask(&[20], &now, near, &rays);
     let mut card = card(&world(Some(slate())));
-    let (hits, free, counts) = card.ask(&[20], &now, at, &rays);
-    assert!(counts.carved_ran_out < 5, "{counts:?}");
-
     let mut kernels = Kernels::new(&GPU, Compiler::new());
     let mut source = ShaderSource::file(format!("{}/tests/walk.slang", env!("CARGO_MANIFEST_DIR")))
         .include_dir(SLANG_FOLDER)
@@ -1141,79 +1145,86 @@ fn near_stones_carry_their_relief() {
         source = source.with_file(name, text);
     }
     let walk = kernels.add(source).unwrap();
-    let mut g = Graph::new("walk");
-    let rest_there = g.buffer(card.geometry.rest());
-    let places = g.temp_buffer("places", PIECE_BYTES * now.len() as u64);
-    g.upload(places, &now);
-    let list = g.temp_buffer("rays", RAY_BYTES * rays.len() as u64);
-    g.upload(list, &rays);
-    let stones = g.temp_buffer("stones", size_of::<rendom_shading::Stone>() as u64);
-    g.upload(stones, &[slate()]);
-    let found = g.temp_buffer("found", 8 * rays.len() as u64);
-    g.pass("walk", kernels.get(walk))
-        .constants(
-            "params",
-            &[rays.len() as f32, now.len() as f32, pixel, 0.03],
-        )
-        .read("rest", rest_there)
-        .read("now", places)
-        .read("rays", list)
-        .read("stones", stones)
-        .write("found", found)
-        .threads([rays.len() as u32, 1, 1]);
-    let found = g.read_back(found);
-    let walked = card
-        .runner
-        .run(g)
-        .unwrap()
-        .values::<[f32; 2]>(found)
-        .unwrap();
+    for (at, enough, apart, past) in [(near, 1000, 0, 15), (middle, 1000, 4, 41)] {
+        let (hits, free, counts) = card.ask(&[20], &now, at, &rays);
+        assert!(counts.carved_ran_out < 5, "{counts:?}");
 
-    let (mut worst, mut other, mut deep, mut shown) = (0.0f32, 0, 0.0f32, 0);
-    for (i, hit) in hits.iter().enumerate() {
-        let [t, row] = walked[i];
-        assert_eq!(
-            free[i],
-            u32::from(hit.distance < 0.0),
-            "ray {i}: shadow and hit differ"
-        );
-        let same = if t < 0.0 {
-            hit.distance < 0.0
-        } else {
-            hit.row == row as u32 && (hit.distance - t).abs() < 0.004
-        };
-        if !same {
-            other += 1; // past a ledge or a thin corner
-            continue;
+        let mut g = Graph::new("walk");
+        let rest_there = g.buffer(card.geometry.rest());
+        let places = g.temp_buffer("places", PIECE_BYTES * now.len() as u64);
+        g.upload(places, &now);
+        let list = g.temp_buffer("rays", RAY_BYTES * rays.len() as u64);
+        g.upload(list, &rays);
+        let stones = g.temp_buffer("stones", size_of::<rendom_shading::Stone>() as u64);
+        g.upload(stones, &[slate()]);
+        let found = g.temp_buffer("found", 8 * rays.len() as u64);
+        g.pass("walk", kernels.get(walk))
+            .constants(
+                "params",
+                &[rays.len() as f32, now.len() as f32, at.pixel, 0.0],
+            )
+            .read("rest", rest_there)
+            .read("now", places)
+            .read("rays", list)
+            .read("stones", stones)
+            .write("found", found)
+            .threads([rays.len() as u32, 1, 1]);
+        let found = g.read_back(found);
+        let walked = card
+            .runner
+            .run(g)
+            .unwrap()
+            .values::<[f32; 2]>(found)
+            .unwrap();
+
+        let (mut worst, mut other, mut deep, mut shown) = (0.0f32, 0, 0.0f32, 0);
+        let (mut differ, mut turned) = (0, 0);
+        for (i, hit) in hits.iter().enumerate() {
+            let [t, row] = walked[i];
+            // a shadow goes in longer steps along an edge, so far away one in a thousand may differ
+            differ += usize::from(free[i] != u32::from(hit.distance < 0.0));
+            // the walk ends a tenth of a pixel before the stone; along a face seen from the side that is a long way
+            let across =
+                ((hit.distance - t) * dot(wide(hit.normal), wide(rays[i].way)) as f32).abs();
+            let same = if t < 0.0 {
+                hit.distance < 0.0
+            } else {
+                hit.row == row as u32
+                    && ((hit.distance - t).abs() < 0.004 || across < 0.15 * at.pixel * (3.0 + t))
+            };
+            if !same {
+                other += 1; // past a ledge or a thin corner
+                continue;
+            }
+            if t < 0.0 {
+                continue;
+            }
+            worst = worst.max((hit.distance - t).abs());
+            assert!(
+                hit.distance >= plain[i].distance - 1e-4,
+                "ray {i} met stone outside of the box"
+            );
+            if hit.row == plain[i].row {
+                deep = deep.max(hit.distance - plain[i].distance);
+                shown += usize::from(hit.distance - plain[i].distance > 0.001);
+            }
+            let own = rest[hit.row as usize].pattern_point(&now[hit.row as usize], hit.place);
+            assert!(length(sub(wide(own), wide(hit.pattern_point))) < 2.5e-4);
+            assert!((length(wide(hit.normal)) - 1.0).abs() < 1e-3, "{hit:?}");
+            // a normal is the mean of half a pixel around: beside an edge it has a part of the face behind
+            turned += usize::from(dot(wide(hit.normal), wide(rays[i].way)) >= 0.3);
         }
-        if t < 0.0 {
-            continue;
-        }
-        worst = worst.max((hit.distance - t).abs());
-        assert!(
-            hit.distance >= plain[i].distance - 1e-4,
-            "ray {i} met stone outside of the box"
+        println!(
+            "worst {:.2} mm, {other} of {} rays end elsewhere, deepest {:.1} mm, {shown} more than 1 mm deep, {turned} normals turned away, {differ} shadows differ",
+            worst * 1e3,
+            hits.len(),
+            deep * 1e3
         );
-        if hit.row == plain[i].row {
-            deep = deep.max(hit.distance - plain[i].distance);
-            shown += usize::from(hit.distance - plain[i].distance > 0.001);
-        }
-        let own = rest[hit.row as usize].pattern_point(&now[hit.row as usize], hit.place);
-        assert!(length(sub(wide(own), wide(hit.pattern_point))) < 2.5e-4);
-        assert!(
-            (length(wide(hit.normal)) - 1.0).abs() < 1e-3
-                && dot(wide(hit.normal), wide(rays[i].way)) < 0.3,
-            "{hit:?}"
-        );
+        assert!(other < past, "{other}");
+        assert!(shown > enough && deep > 0.01);
+        assert!(turned <= apart, "{turned} normals turned away");
+        assert!(differ <= apart, "{differ} shadows and hits differ");
     }
-    println!(
-        "worst {:.2} mm, {other} of {} rays end elsewhere, deepest {:.1} mm, {shown} more than 1 mm deep",
-        worst * 1e3,
-        hits.len(),
-        deep * 1e3
-    );
-    assert!(other < 15, "{other}");
-    assert!(shown > 1000 && deep > 0.01);
 
     // far away the box is all, and in between the relief comes in without a jump
     let mut last = plain.clone();
@@ -1221,7 +1232,7 @@ fn near_stones_carry_their_relief() {
     let mut changed = false;
     // the rays have gone 4 to 10 m, so the first stones reach a pixel of 3 cm / 4 m
     for pixel in (0..24).map(|i| 0.0079 * 0.95f32.powi(i)) {
-        let (hits, ..) = card.ask(&[20], &now, Moment { pixel, ..at }, &rays);
+        let (hits, ..) = card.ask(&[20], &now, Moment { pixel, ..near }, &rays);
         let far = hits
             .iter()
             .zip(&last)

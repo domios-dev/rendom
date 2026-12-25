@@ -218,7 +218,7 @@ Found nearestPieces(Ray ray, bool any, inout Carving carving)
                     float enter = max(0.0, max(near.x, max(near.y, near.z)));
                     float leave = min(best.t, min(far.x, min(far.y, far.z)));
                     float pixel = params.pixel * (ray.travelled + enter);
-                    Carved c = carve(own.block, stones[object], carvedShare(depth, pixel), pixel, own.from, own.way, enter, leave, face, any);
+                    Carved c = carve(own.block, stones[object], pixel, own.from, own.way, enter, leave, face, any);
                     carving.any = true;
                     carving.ran_out = carving.ran_out || c.ran_out;
                     if (c.hit && c.t < best.t)
