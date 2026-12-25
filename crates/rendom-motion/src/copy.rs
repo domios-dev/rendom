@@ -147,7 +147,7 @@ pub fn copy_to_points(pieces: &Table, points: &Table) -> Result<Table, Error> {
 }
 
 /// The values of these rows.
-fn picked(column: &Column, rows: impl Iterator<Item = usize>) -> Column {
+pub(crate) fn picked(column: &Column, rows: impl Iterator<Item = usize>) -> Column {
     match column {
         Column::U32(v) => Column::U32(rows.map(|row| v[row]).collect()),
         Column::I32(v) => Column::I32(rows.map(|row| v[row]).collect()),

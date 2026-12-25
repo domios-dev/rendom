@@ -6,20 +6,27 @@
 //! whole graph into one shader.
 
 pub mod arrival;
+pub mod attract;
 #[cfg(feature = "gpu")]
 pub mod card;
 pub mod copy;
 pub mod drift;
 pub mod evaluate;
+pub mod field;
+pub mod follow;
+pub mod fracture;
 pub mod motions;
 pub mod noise;
 pub mod operator;
 pub mod puff;
+pub mod scatter;
+pub mod shatter;
 pub mod simulate;
 pub mod uses;
 
 pub use copy::copy_to_points;
 pub use evaluate::{Motion, landed_rows, pieces_at, points_at, stored_pieces_at};
+pub use fracture::{Fracture, fracture};
 pub use operator::{Graph, Node, Operator, Value};
 pub use simulate::{Fall, Places, Stored};
 

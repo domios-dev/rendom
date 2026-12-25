@@ -13,6 +13,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+mod makers;
+
+pub(crate) use makers::exec_break;
+
 const SHOW_USAGE: &str = "rendom table show (NAME | --object NAME | --file FILE) [--scene FILE] \
                           [--columns C1,C2] [--ids ID1,ID2] [--offset N] [--limit N] [--json]";
 const FILTER_USAGE: &str = "rendom table filter (NAME | --object NAME | --file FILE) [--scene FILE] \
@@ -26,6 +30,8 @@ const CONVERT_USAGE: &str = "rendom table convert (--dir DIR | --scene FILE | --
 
 const MAKE_USAGE: &str = "rendom table make ([NAME]... | NAME --builtin KIND [KEY=VALUE]... [--land T | --fall T]) \
                           [--scene FILE] [--by NAME] [--expect-rev N] [--dry-run] [--json]";
+const BREAK_USAGE: &str = "rendom table break NAME [KEY=VALUE]... [--at T] [--ids ID1,ID2] \
+                           [--scene FILE] [--by NAME] [--expect-rev N] [--dry-run] [--json]";
 const CLEAN_USAGE: &str = "rendom table clean [--scene FILE] [--yes] [--dry-run] [--json]";
 
 const MAKE_ARGS: &[Arg] = &[
@@ -43,7 +49,7 @@ const MAKE_ARGS: &[Arg] = &[
         required: false,
         unit: "wall, round_wall, window_frame, scatter or dust",
         default: "what the object says",
-        about: "Gives the one object named a table that the engine makes, without a script. If there is no such object it is added, with the keys that follow as in scene add; with.KNOB=VALUE turns a knob. Knobs: rendom guide list tables wall.",
+        about: "Gives the one object named a table that the engine makes, without a script. If there is no such object it is added, with the keys that follow as in scene add; with.KNOB=VALUE turns a knob. Knobs: rendom guide list tables wall. A scatter with with.on=THING lies on that thing instead of hanging in the air: rendom guide list tables lie.",
     },
     Arg {
         name: "--land",
@@ -100,6 +106,119 @@ const MAKE_ARGS: &[Arg] = &[
         unit: "switch",
         default: "always on",
         about: "Accepted for consistency; always prints one JSON envelope on stdout.",
+    },
+];
+
+const BREAK_ARGS: &[Arg] = &[
+    Arg {
+        name: "NAME",
+        value: "",
+        required: true,
+        unit: "object name",
+        default: "none (required)",
+        about: "A solid object or one of pieces. Each stone stays one piece until the blow reaches it; those out of reach stay whole.",
+    },
+    Arg {
+        name: "KEY=VALUE",
+        value: "",
+        required: false,
+        unit: "grain, grows, into, from, speed, along, reach and fine ones",
+        default: "those of rendom guide list tables break",
+        about: "How it is cut (grain, into) and how the parts fly (from, speed, along, reach, tumble). Ranges and meaning: rendom guide list tables break.",
+    },
+    Arg {
+        name: "--at",
+        value: "T",
+        required: false,
+        unit: "a strike or seconds",
+        default: "it is cut at once and stands",
+        about: "The moment of the blow: adds the motions shatter and fall. Turn it later with scene motion set NAME.fall.gravity 5, and lead the parts round things with scene motion add NAME follow.",
+    },
+    Arg {
+        name: "--ids",
+        value: "ID1,ID2",
+        required: false,
+        unit: "comma-separated whole numbers",
+        default: "all pieces",
+        about: "Break only these pieces of the object; the others stay whole, and stay where they are if the blow does not reach them.",
+    },
+    Arg {
+        name: "--scene",
+        value: "FILE",
+        required: false,
+        unit: "path",
+        default: "scene.json in this folder",
+        about: "Scene JSON file updated as one revision with undo; the table is written beside it.",
+    },
+    Arg {
+        name: "--by",
+        value: "NAME",
+        required: false,
+        unit: "writer name",
+        default: "unnamed",
+        about: "Writer name recorded in the revision log.",
+    },
+    Arg {
+        name: "--expect-rev",
+        value: "N",
+        required: false,
+        unit: "revision number",
+        default: "none",
+        about: "Refuse with scene.rev_conflict if the current revision differs.",
+    },
+    Arg {
+        name: "--dry-run",
+        value: "",
+        required: false,
+        unit: "switch",
+        default: "off",
+        about: "Cut and check, and say how many parts there would be; write nothing.",
+    },
+    Arg {
+        name: "--json",
+        value: "",
+        required: false,
+        unit: "switch",
+        default: "always on",
+        about: "Accepted for consistency; always prints one JSON envelope on stdout.",
+    },
+];
+
+const BREAK_ERRORS: &[ErrorDoc] = &[
+    ErrorDoc {
+        code: "cli.usage",
+        failure: Failure::Usage,
+        when: "An unknown word, or no NAME.",
+    },
+    ErrorDoc {
+        code: "scene.unknown_name",
+        failure: Failure::NotFound,
+        when: "No object of this name; a part, repeat or group cannot be broken.",
+    },
+    ErrorDoc {
+        code: "knob.unknown",
+        failure: Failure::Refused,
+        when: "No knob is called so; the answer names the nearest.",
+    },
+    ErrorDoc {
+        code: "knob.outside",
+        failure: Failure::Refused,
+        when: "A knob is outside its range.",
+    },
+    ErrorDoc {
+        code: "fracture.too_many",
+        failure: Failure::Refused,
+        when: "The grain is so small that a piece falls into more than 4096 parts.",
+    },
+    ErrorDoc {
+        code: "fracture.no_hit",
+        failure: Failure::Refused,
+        when: "The blow is so far away that no stone breaks.",
+    },
+    ErrorDoc {
+        code: "fracture.already",
+        failure: Failure::Refused,
+        when: "The object was broken before; undo that, or name the pieces with --ids.",
     },
 ];
 
@@ -538,6 +657,22 @@ pub const COMMANDS: &[Command] = &[
         next: "Look at the rows with rendom table show --file, or undo the revision: the old files stay.",
         needs_gpu: false,
         run: Action::Json(run_make),
+    },
+    Command {
+        path: &["table", "break"],
+        topic: "breaking",
+        summary: "Cut a thing into parts that fit together exactly, and throw them with a blow.",
+        usage: BREAK_USAGE,
+        args: BREAK_ARGS,
+        example: Example {
+            command: "rendom table break still_box grain=0.3 speed=5 --at 1.0 --by anna --dry-run",
+            needs_gpu: false,
+            expect: "JSON envelope with ok=true, data.parts, data.largest and data.dry_run=true.",
+        },
+        errors: BREAK_ERRORS,
+        next: "Draw a frame shortly after the blow, or lead the parts with rendom scene motion add NAME follow.",
+        needs_gpu: false,
+        run: Action::Json(makers::run_break),
     },
     Command {
         path: &["table", "clean"],
@@ -2520,6 +2655,19 @@ impl Words {
     }
 }
 
+fn expect_rev_of(words: &Words, usage: &'static str) -> Result<Option<u64>, Error> {
+    let Some(rev) = words.values.get("--expect-rev") else {
+        return Ok(None);
+    };
+    let wrong = |_| {
+        usage_error(
+            format!("--expect-rev {rev} is not a revision number"),
+            usage,
+        )
+    };
+    rev.parse().map(Some).map_err(wrong)
+}
+
 fn run_make(rest: &[String]) -> Envelope {
     Envelope {
         command: "table make".into(),
@@ -2530,12 +2678,7 @@ fn run_make(rest: &[String]) -> Envelope {
 fn exec_make(rest: &[String]) -> Result<(Value, Vec<String>), Error> {
     let with_value = ["--scene", "--by", "--expect-rev", "--builtin", "--land", "--fall"];
     let words = Words::read(rest, &with_value, &["--dry-run", "--json"], MAKE_USAGE)?;
-    let expect_rev = match words.values.get("--expect-rev") {
-        None => None,
-        Some(rev) => Some(rev.parse().map_err(|_| {
-            usage_error(format!("--expect-rev {rev} is not a revision number"), MAKE_USAGE)
-        })?),
-    };
+    let expect_rev = expect_rev_of(&words, MAKE_USAGE)?;
     let mut store = SceneStore::open(&words.scene);
     if let Some(writer) = words.values.get("--by") {
         store = store.by(writer);
@@ -2649,6 +2792,12 @@ fn make_builtin(
     let (rev, scene) = store.load().map_err(of_store)?;
     let mut given = crate::commands::scene::keys_and_values(name, pairs)?;
     let mut knobs = given.remove("with").and_then(|with| with.as_object().cloned()).unwrap_or_default();
+    if kind == "scatter" && knobs.contains_key("on") {
+        if let Some(flag) = ["--land", "--fall"].iter().find(|flag| words.has(flag)) {
+            return Err(usage_error(format!("{flag} is not for things that lie on another one"), MAKE_USAGE));
+        }
+        return makers::lay(rest, words, name, given, knobs, store, expect_rev);
+    }
     let land_raw = match (kind, words.values.get("--land"), words.values.get("--fall")) {
         ("wall" | "round_wall" | "window_frame", Some(land), None) => Some(land.clone()),
         (_, None, _) => None,

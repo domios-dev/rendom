@@ -130,6 +130,7 @@ OwnRay ownRay(Ray ray, uint row, bool at_rest)
     own.block.seed = r.seed;
 #if SHAPES
     own.block.shaped = false;
+    own.block.cut_box = false;
 #endif
     own.from = rotateBack(n.turn, ray.from - n.place) - middle;
     own.way = rotateBack(n.turn, ray.way);
@@ -174,7 +175,27 @@ struct Shaped
     Edges edges;
     float depth;         // of the relief
     float near;
+    // A part of another body lies in the space of the whole, and all above is that of the whole. Only the faces along
+    // which it was cut are its own.
+    bool is_part;
+    ShapeRest part;
+    float3 part_half;
+    float3 part_place;
 };
+
+// Cut face `i` of a part in the space of the whole.
+float4 cutFaceOf(Shaped s, uint i)
+{
+    float4 f = faceOf(s.part, i, s.part_half);
+    f.w += dot(f.xyz, s.part_place);
+    return f;
+}
+
+void clipPart(Shaped s, inout Clip c)
+{
+    if (!s.is_part) return;
+    for (uint left = s.part.cut; left != 0 && !misses(c); left &= left - 1) clipBy(c, cutFaceOf(s, firstbitlow(left)));
+}
 
 // Deeper than this under all planes a body is solid, whatever its relief does; and so much deeper under an edge that
 // breaks. `bodyDistance` has the 1.7.
@@ -191,9 +212,32 @@ Shaped shapedAt(Ray ray, uint row, bool at_rest, uint object)
 {
     Shaped s;
     s.own = ownRay(ray, row, at_rest);
-    s.own.block.shaped = true;
     s.shape = shapes[shape_of[row]];
     s.stone = stones[object];
+    s.near = roundingAt(ray.from, ray.travelled);
+    s.is_part = s.shape.whole != NO_PART;
+    s.part = s.shape;
+    s.part_half = 0.5 * s.own.block.size;
+    s.part_place = float3(0.0);
+    if (s.is_part)
+    {
+        // into the space of the whole; a part that is smaller than it was makes its whole smaller
+        float3 now = s.own.block.size / s.part.part_size;
+        s.part_place = s.part.place * now;
+        s.shape = shapes[s.part.whole];
+        s.own.from += s.part_place;
+        s.own.block.to_anchor -= s.part_place;
+        s.own.block.size = s.part.whole_size * now;
+        if (s.part.whole == 0)
+        {
+            // the way of nearestBoxes: bevels and chips are part of the relief
+            s.own.block.cut_box = true;
+            s.edges = { 0.0, 0.0, 0.0 };
+            s.depth = depths[object];
+            return s;
+        }
+    }
+    s.own.block.shaped = true;
     s.edges = edgesOf(s.shape, s.stone, s.own.block.size);
     s.stone.chip_depth = s.edges.chip_depth;
     s.stone.bevel = 0.0;     // bevels are planes here
@@ -209,7 +253,6 @@ Shaped shapedAt(Ray ray, uint row, bool at_rest, uint object)
         s.stone.pit_depth *= less;
     }
     s.depth = solidUnder(s) + breaksUnder(s) > 0.0 ? depths[object] : 0.0;
-    s.near = roundingAt(ray.from, ray.travelled);
     return s;
 }
 
@@ -340,6 +383,7 @@ struct Meeting
     float inset;         // how far the body is set into its faces
     float pixel;
     Clip clip;
+    float3 face;         // of the whole, where the ray comes in
 };
 
 // Is one of the edges that break so near to a place on the skin that the place may be gone?
@@ -375,7 +419,19 @@ Meeting meetShape(Shaped s, Ray ray, bool known)
     m.clip = startClip(s.own.from, s.own.way, s.near);
     m.clip.inside = known;
     m.clip = clipShape(s, false, 0.0, m.clip);
+    // a part sees the pixel its whole would see, so nothing changes when a body is taken apart
     m.pixel = params.pixel * (ray.travelled + max(m.clip.enter, 0.0));
+    m.face = m.clip.enter < 0.0 ? m.clip.out_normal : m.clip.in_normal;
+    clipPart(s, m.clip);
+    if (s.own.block.cut_box)
+    {
+        m.forms = carvedShare(s.depth, m.pixel);
+        m.nicks = 0.0;
+        m.inset = 0.0;
+        m.walks = !known && m.forms > 0.0;
+        m.met = !misses(m.clip);
+        return m;
+    }
     m.forms = carvedShare(reach, m.pixel);
     m.nicks = carvedShare(s.depth, m.pixel);
     m.inset = reach * m.nicks;
@@ -390,6 +446,7 @@ Meeting meetShape(Shaped s, Ray ray, bool known)
         c.inside = known;
         Clip faces = m.clip;
         m.clip = clipShape(s, edges, m.inset, c);
+        clipPart(s, m.clip);
         m.met = !misses(m.clip);
         bool out_there = known || m.clip.enter < 0.0;
         float3 p = s.own.from + s.own.way * (out_there ? m.clip.leave : m.clip.enter);
@@ -406,6 +463,7 @@ float surelyMet(Shaped s, Meeting m)
     // so far under all faces neither relief nor break nor bevel reaches, see `cutOf`
     float deep = solidUnder(s) + max(breaksUnder(s), 2.5 * s.edges.bevel);
     Clip solid = clipShape(s, false, deep, startClip(s.own.from, s.own.way, s.near));
+    clipPart(s, solid);
     if (misses(solid)) return 1e30;
     return m.clip.enter < 0.0 ? m.clip.leave : max(solid.enter, 0.0);
 }
@@ -524,11 +582,20 @@ void nearestShapes(uint kind, Ray ray, bool any, inout Found best, inout Carving
             Meeting m = meetShape(s, ray, false);
             float from = max(m.clip.enter, 0.0), to = min(m.clip.leave, best.t);
             if (!m.met || from >= to) continue;
-            fade(s.stone, m.forms, m.nicks);
-            body_inset = m.inset;
-            gather(s, from, to, 0.001 + m.pixel + m.inset);
+            float share = 1.0;
+            near_count = 0;
+            near_cut = 0;
+            if (s.own.block.cut_box) share = m.forms;
+            else
+            {
+                fade(s.stone, m.forms, m.nicks);
+                body_inset = m.inset;
+                gather(s, from, to, 0.001 + m.pixel + m.inset);
+            }
+            for (uint left = s.is_part ? s.part.cut : 0; left != 0; left &= left - 1) keep(s, cutFaceOf(s, firstbitlow(left)), 1e9, 0.0, true);
             float3 normal = m.clip.enter < 0.0 ? m.clip.out_normal : m.clip.in_normal;
-            Carved d = carve(s.own.block, s.stone, 1.0, m.pixel, s.own.from, s.own.way, from, to, normal, any);
+            if (s.is_part) normal = m.face;
+            Carved d = carve(s.own.block, s.stone, share, m.pixel, s.own.from, s.own.way, from, to, normal, any);
             carving.any = true;
             carving.ran_out = carving.ran_out || d.ran_out;
             if (!d.hit) continue;

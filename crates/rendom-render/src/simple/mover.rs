@@ -1,13 +1,16 @@
 //! The movers of `rendom-motion`, one for each object, behind the border of a frame.
 
 use crate::parts::{Film, Group, Moment, Mover, Pieces, World};
-use crate::shaders::Shaders;
+use crate::shaders::{self, Shaders, names};
 use crate::simple::geometry::upload;
+use crate::error::{of_card, refused};
 use rendom_core::{Error, PieceRest, Table, Tick};
+use rendom_geometry::{Field, with_field};
 use rendom_gpu::Kernel;
 use rendom_graph::{BufferId, Graph as Passes};
+use rendom_motion::card::{self, FieldNow};
 use rendom_motion::operator::Port;
-use rendom_motion::{Graph, Motion, Stored, card};
+use rendom_motion::{Graph, Motion, Stored};
 use std::sync::Arc;
 
 struct Object {
@@ -55,6 +58,21 @@ fn object(shaders: &mut Shaders, group: &Group, film: Film) -> Result<Object, Er
         folder: film.folder,
     };
     let mover = card::Mover::new(shaders.gpu(), &group.table, &group.graph, &own)?;
+    let mut source = mover.source().clone();
+    if mover.asks_field() {
+        let Some(file) = &film.scene.film.distance else {
+            return Err(refused(
+                "operator.no_field",
+                "an operator has the shape \"film\", but the film has no distance field",
+                "name its file under \"film\": {\"distance\": \"field.slang\"}, or take ball, box or floor",
+            ));
+        };
+        let field = Field {
+            files: vec![("names.slang".into(), names(film.scene, None)?)],
+            ..Field::new(shaders.film_file(file)?)
+        };
+        source = with_field(source, Some(&field)).map_err(of_card)?;
+    }
     let at = mover.simulated_at(&film.time.strikes)?;
     let simulated = match (at, &group.stored) {
         (Some(at), Some(stored)) => Some(Simulated {
@@ -69,7 +87,7 @@ fn object(shaders: &mut Shaders, group: &Group, film: Film) -> Result<Object, Er
         _ => None,
     };
     Ok(Object {
-        kernel: shaders.kernel(mover.source())?,
+        kernel: shaders.kernel(&source)?,
         mover,
         first: group.first,
         simulated,
@@ -92,10 +110,17 @@ impl Mover for Object {
             values: &values,
         };
         let (strikes, tick) = (&moment.film.time.strikes, Tick(i64::from(moment.tick)));
+        let mut field = || {
+            self.mover.asks_field().then(|| FieldNow {
+                frame: moment.frame,
+                values: Some(upload(passes, "values", &shaders::values(moment.state, None))),
+            })
+        };
         if let Some(own) = self.simulated.as_ref().filter(|own| tick > own.at) {
             // a stone that glows goes on cooling while it falls
             if !values.is_empty() {
-                self.mover.values_pass(passes, &self.kernel, &to, strikes, tick)?;
+                let field = field();
+                self.mover.values_pass(passes, &self.kernel, &to, strikes, tick, field)?;
             }
             let motion = Motion::new(&own.table, &own.graph, strikes)?;
             let mut now = motion.with_stored(Some(&*own.stored)).pieces(&own.rest, tick)?;
@@ -114,7 +139,8 @@ impl Mover for Object {
             return Ok(());
         }
         let rows = 0..self.mover.rows();
+        let field = field();
         self.mover
-            .pass(passes, &self.kernel, &to, strikes, tick, rows)
+            .pass_in_field(passes, &self.kernel, &to, strikes, tick, rows, field)
     }
 }

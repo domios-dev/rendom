@@ -5,6 +5,12 @@
     "height": 347,
     "width": 195
   },
+  "breaking": {
+    "bytes": 45462,
+    "example_sha256": "ff59dc9762f86418f73819686536a5fdf5b59090bb2c7ae9cf1b9c4bd37d0779",
+    "height": 295,
+    "width": 166
+  },
   "camera": {
     "bytes": 47404,
     "example_sha256": "bef68204bbe7444f4faf5a617f69cc72de559a33276e52f4effa5b5f2a9f0370",
