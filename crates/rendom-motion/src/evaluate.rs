@@ -2,7 +2,7 @@
 
 use crate::operator::{Finished, Graph, Node, Operator};
 use crate::simulate::{self, Places, Stored, not_baked};
-use crate::{arrival, attract, follow, motions, noise, shatter};
+use crate::{arrival, attract, drift, follow, motions, noise, shatter};
 use rendom_core::attribute::{Kind, Table};
 use rendom_core::math::{Turn, UPRIGHT, Vec3};
 use rendom_core::{
@@ -26,6 +26,7 @@ pub fn engine_operators() -> Vec<Operator> {
         attract::operator(),
         shatter::operator(),
         simulate::operator(),
+        drift::operator(),
     ]
 }
 
@@ -58,6 +59,7 @@ fn step<'a>(node: &Node, table: &'a Table, strikes: &Strikes) -> Result<Option<S
         "follow" => return Ok(follow::step(&needs)),
         "attract" => return attract::step(&needs),
         simulate::SIMULATE => simulate::step(&needs),
+        "drift" => drift::step(&needs),
         other => unreachable!("{other} has no plain version"),
     }
     .map(Some)
@@ -604,7 +606,7 @@ pub fn points_at(
         .collect())
 }
 
-/// Operators that fit points move only the place, so a point can go the way of a piece whose
+/// Operators that fit points change only the place and the radius, so a point can go the way of a piece whose
 /// size is its radius.
 fn as_piece(point: &PointRest) -> PieceRest {
     PieceRest {

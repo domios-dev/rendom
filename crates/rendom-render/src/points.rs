@@ -1,24 +1,377 @@
-//! The slot for points, drawn as splats against the depth of the same sample. `rendom-dust`
-//! fills it; until then a film with points is refused, so that none are missing unseen.
+//! Points in a frame: `rendom-motion` moves them, `rendom-dust` lights and draws them against the depth of the same
+//! sample, and their light is added before the finish (`docs/ARCHITECTURE.md`, section 8).
 
-use crate::error::refused;
-use rendom_core::Error;
-use rendom_scene::{Build, Scene};
+use crate::error::{of_card, refused};
+use crate::parts::{Asked, Film, Geometry, Moment, card_tick};
+use crate::shaders::Shaders;
+use rendom_core::time::sample_tick;
+use rendom_core::{Error, Name, PointNow, PointRest, Tick};
+use rendom_dust::{Dust, Lights, Lit, Mirror, Sample, Sums, Values, Water};
+use rendom_gpu::{Buffer, Kernel};
+use rendom_graph::{BufferId, Graph as Passes};
+use rendom_look::{DUST, Look, Memory, Seen as Shown};
+use rendom_motion::card;
+use rendom_scene::{Build, FrameState, Scene, Seen, state_at};
+use std::cell::Cell;
 
-/// Everything in the scene that cannot be drawn yet.
+/// So many threads the card starts for one object: 65,535 groups of 128.
+const MOST_ROWS: usize = 65_535 * 128;
+
+/// Everything about the points of a scene that cannot be drawn.
 pub fn check(scene: &Scene) -> Vec<Error> {
-    let points = |build: &Build| matches!(build, Build::Points { .. });
-    let objects = scene.objects.iter().filter(|object| points(&object.build));
-    objects
-        .map(|object| {
-            refused(
-                "render.no_points",
+    let mut errors = Vec::new();
+    for object in &scene.objects {
+        let points = match &object.build {
+            Build::Points { table, .. } => Some(table.rows()),
+            _ => None,
+        };
+        let dusty = scene.looks.get(&object.look);
+        let dusty = dusty.is_some_and(|look| look.kind.as_str() == DUST);
+        let name = &object.name;
+        if points.is_some() && !dusty {
+            errors.push(refused(
+                "render.points_look",
                 format!(
-                    "\"{}\" is made of points; they cannot be drawn yet",
-                    object.name
+                    "\"{name}\" is made of points, and its look \"{}\" is no {DUST}",
+                    object.look
                 ),
-                "remove the object until rendom-dust is there",
-            )
+                "give it a look of the kind material.dust; `rendom guide dust` shows one",
+            ));
+        }
+        if points.is_none() && dusty {
+            errors.push(refused(
+                "render.points_look",
+                format!("\"{name}\" is no cloud of points, but its look is a {DUST}"),
+                "give it another material, or build it of points",
+            ));
+        }
+        if points.is_some() && object.seen == Seen::Mirror {
+            errors.push(refused(
+                "render.points_look",
+                format!("the points of \"{name}\" cannot be seen in a mirror only"),
+                "remove \"seen\", or set it to direct",
+            ));
+        }
+        if points.is_some_and(|rows| rows > MOST_ROWS) {
+            errors.push(refused(
+                "render.too_many_points",
+                format!("\"{name}\" has more than {MOST_ROWS} points"),
+                "split it into several objects",
+            ));
+        }
+    }
+    errors
+}
+
+/// Where the stroke of a sample ends that begins at `begins`, when `count` samples draw strokes.
+fn stroke_end(open: Tick, length: Tick, begins: Tick, count: u32) -> Tick {
+    // The shutter never opens beyond a cut, so the last stroke ends a tick before it closes.
+    let last = open + Tick((length.0 - 1).max(0));
+    let ends = begins + Tick(length.0 / i64::from(count));
+    Tick(ends.0.min(last.0).max(begins.0))
+}
+
+/// Every moment at which a stroke may end in a frame of any quality. Points and camera are asked there, beside the
+/// moments of the samples, so the identity of a frame needs them.
+pub(crate) fn stroke_ends(open: Tick, length: Tick) -> Vec<Tick> {
+    // how many samples draw strokes is known only once the noise has been planned: 8, 4, 2 or 1
+    let most = rendom_dust::samples(u32::MAX);
+    let counts = std::iter::successors(Some(most), |count| (*count > 1).then_some(count / 2));
+    let ends = counts.flat_map(|count| {
+        (0..count).map(move |s| stroke_end(open, length, sample_tick(open, length, s), count))
+    });
+    let ends: std::collections::BTreeSet<Tick> = ends.collect();
+    ends.into_iter().collect()
+}
+
+struct Cloud {
+    mover: card::Mover,
+    kernel: Kernel,
+    look: Name,
+    first: u32,
+    direct: bool,
+}
+
+/// All points of a film.
+pub struct Points {
+    dust: Dust,
+    /// `PointRest` of all, objects in the order of their names.
+    rest: Buffer,
+    rows: u32,
+    clouds: Vec<Cloud>,
+    water: Option<Water>,
+}
+
+/// The points of one frame.
+pub(crate) struct Drawing {
+    open: Tick,
+    length: Tick,
+    samples: u32,
+    values: Vec<Values>,
+    sums: Sums,
+    lit: Option<Lit>,
+}
+
+/// Stands between the look and the points while a sample is lit, and takes what the water sees.
+pub(crate) struct Catch<'a> {
+    points: &'a Points,
+    mirror: Cell<Option<Mirror>>,
+}
+
+impl Catch<'_> {
+    pub fn between(&self, passes: &mut Passes, between: rendom_look::Between, moment: &Moment) {
+        let Some(water) = &self.points.water else {
+            return;
+        };
+        let between = rendom_dust::Between {
+            frame: between.frame,
+            hits: between.hits,
+            next: between.next,
+            rays: between.rays,
+            paths: between.paths,
+            veil: between.veil,
+        };
+        let dust = &self.points.dust;
+        let mirror = dust.keep(passes, &between, water, moment.camera(), moment.size);
+        self.mirror.set(Some(mirror));
+    }
+}
+
+impl Points {
+    /// Uploads the points and compiles their shaders; `None` for a film without any, which costs nothing then.
+    pub fn new(shaders: &mut Shaders, film: Film) -> Result<Option<Self>, Error> {
+        let scene = film.scene;
+        let mut joined: Vec<PointRest> = Vec::new();
+        let mut clouds = Vec::new();
+        let mut middle = [0.0_f64; 3];
+        for object in scene.by_name() {
+            let Some((table, graph)) = object.points() else {
+                continue;
+            };
+            if table.rows() == 0 {
+                continue;
+            }
+            let own = card::Film {
+                operators: &scene.film.operators,
+                folder: film.folder,
+            };
+            let mover = card::Mover::new(shaders.gpu(), &table, graph, &own)?;
+            if let Some(value) = mover.values().first() {
+                return Err(refused(
+                    "render.not_there_yet",
+                    format!(
+                        "an operator writes \"{}\", which no look can read yet",
+                        value.name
+                    ),
+                    "write place or radius only",
+                ));
+            }
+            for (sum, at) in middle.iter_mut().zip(object.at) {
+                *sum += f64::from(at) * table.rows() as f64;
+            }
+            clouds.push(Cloud {
+                kernel: shaders.kernel(mover.source())?,
+                mover,
+                look: object.look.clone(),
+                first: joined.len() as u32,
+                direct: object.seen == Seen::Direct,
+            });
+            joined.extend(table.points(object.id())?);
+        }
+        if joined.is_empty() {
+            return Ok(None);
+        }
+        let middle = middle.map(|sum| (sum / joined.len() as f64) as f32);
+        // The largest water. A plane is the flat top of its box.
+        let kind = |look: &Name| scene.looks.get(look).map(|look| look.kind.as_str());
+        let waters = scene.by_name().into_iter().filter(|object| {
+            matches!(object.build, Build::Plane) && kind(&object.look) == Some("material.water")
+        });
+        let water = waters
+            .max_by(|a, b| (a.size[0] * a.size[1]).total_cmp(&(b.size[0] * b.size[1])))
+            .map(|object| Water {
+                object: object.id().0,
+                level: object.at[2] + 0.5 * object.size[2],
+                middle,
+            });
+        Ok(Some(Self {
+            dust: Dust::new(rendom_look::with_library, |source| shaders.kernel(source))?,
+            rest: shaders
+                .gpu()
+                .upload("points at rest", &joined)
+                .map_err(of_card)?,
+            rows: joined.len() as u32,
+            clouds,
+            water,
+        }))
+    }
+
+    /// Begins a frame whose shutter is open from `open` for `length`.
+    pub(crate) fn begin(
+        &self,
+        passes: &mut Passes,
+        look: &Look,
+        state: &FrameState,
+        (open, length): (Tick, Tick),
+        rounds: u32,
+        size: [u32; 2],
+    ) -> Result<Drawing, Error> {
+        let values = self.clouds.iter().map(|cloud| {
+            let v = look.dust(&cloud.look, state)?.unwrap_or_else(|| {
+                unreachable!("`check` has seen that points have a look of their kind")
+            });
+            Ok(Values {
+                colour: v.colour,
+                bright: v.bright,
+                size: v.size,
+                glow: v.glow,
+                soft: v.soft,
+                streak: v.streak,
+                forward: v.forward,
+                near: v.near,
+                mirror: if cloud.direct { 0.0 } else { v.mirror },
+                first: cloud.first,
+                count: cloud.mover.rows(),
+            })
+        });
+        Ok(Drawing {
+            open,
+            length,
+            samples: rendom_dust::samples(rounds),
+            values: values.collect::<Result<_, Error>>()?,
+            sums: Sums::new(passes, size, self.water.is_some()),
+            lit: None,
         })
-        .collect()
+    }
+
+    /// What has to listen while this sample is lit; `None` when the sample draws no points.
+    pub(crate) fn catch(&self, drawing: &Drawing, sample: u32) -> Option<Catch<'_>> {
+        (sample < drawing.samples).then_some(Catch {
+            points: self,
+            mirror: Cell::new(None),
+        })
+    }
+
+    fn at(&self, passes: &mut Passes, film: Film, tick: Tick) -> Result<BufferId, Error> {
+        let bytes = size_of::<PointNow>() as u64 * u64::from(self.rows);
+        let now = passes.temp_buffer("points now", bytes);
+        if self.clouds.len() > 1 {
+            passes.fill(now, 0);
+        }
+        let rest = passes.buffer(&self.rest);
+        for cloud in &self.clouds {
+            let to = card::Joined {
+                rest,
+                now,
+                rows: self.rows,
+                first: cloud.first,
+                values: &[],
+            };
+            let rows = 0..cloud.mover.rows();
+            let strikes = &film.time.strikes;
+            cloud
+                .mover
+                .pass(passes, &cloud.kernel, &to, strikes, tick, rows)?;
+        }
+        Ok(now)
+    }
+
+    /// Draws the points of one sample, after its light and while the geometry still stands at its moment.
+    pub(crate) fn draw(
+        &self,
+        passes: &mut Passes,
+        drawing: &mut Drawing,
+        moment: &Moment,
+        geometry: &dyn Geometry,
+        seen: &Shown,
+        memory: Memory,
+        catch: Catch,
+    ) -> Result<(), Error> {
+        let film = moment.film;
+        let count = drawing.samples;
+        let begins = Tick(moment.tick.into());
+        let ends = stroke_end(drawing.open, drawing.length, begins, count);
+        card_tick(ends)?;
+        let share = |tick: Tick| ((tick - drawing.open).0 as f64 / drawing.length.0 as f64) as f32;
+        let shutter = if ends > begins {
+            [share(begins), share(ends)]
+        } else {
+            [0.0, 1.0]
+        };
+        let before = self.at(passes, film, begins)?;
+        let after = self.at(passes, film, ends)?;
+        let lit = match drawing.lit {
+            Some(lit) => lit,
+            None => {
+                let l = &seen.lights;
+                let lights = Lights {
+                    frame: l.frame,
+                    stage: l.stage,
+                    spots: l.spots,
+                    lamps: l.lamps,
+                    briefs: l.briefs,
+                    clusters: l.clusters,
+                };
+                let rest = passes.buffer(&self.rest);
+                let asked = self.dust.light(
+                    passes,
+                    &lights,
+                    &drawing.values,
+                    rest,
+                    before,
+                    self.rows,
+                    self.water,
+                );
+                let [wide, high] = asked.size;
+                let list = Moment {
+                    size: asked.size,
+                    ..*moment
+                };
+                let free = geometry.shadow(passes, asked.rays, wide * high, &list);
+                *drawing.lit.insert(Dust::lit(asked, free))
+            }
+        };
+        let close = state_at(film.scene, &film.time.strikes, ends)?;
+        let sample = Sample {
+            frame: seen.lights.frame,
+            cameras: [moment.camera(), &close.camera],
+            points: [before, after],
+            shutter,
+            hits: seen.hits,
+            memory: match memory {
+                Memory::Read(kept) => Some(kept),
+                _ => None,
+            },
+            water: self.water.zip(catch.mirror.get()),
+        };
+        let (values, size) = (&drawing.values, moment.size);
+        self.dust
+            .draw(passes, &sample, values, lit, drawing.sums, size);
+        Ok(())
+    }
+
+    /// Adds the points to the light of the frame.
+    pub(crate) fn end(
+        &self,
+        passes: &mut Passes,
+        drawing: &Drawing,
+        sums: rendom_look::Sums,
+        size: [u32; 2],
+    ) {
+        let (samples, rounds) = (drawing.samples, sums.rounds());
+        let (light, mirrored) = (sums.light, sums.mirrored());
+        self.dust
+            .add(passes, drawing.sums, samples, light, mirrored, rounds, size);
+    }
+}
+
+impl<'a> Asked<'a> {
+    /// Rays without anybody who listens.
+    pub(crate) fn new(geometry: &'a dyn Geometry, moment: &'a Moment<'a>) -> Self {
+        Self {
+            geometry,
+            moment,
+            catch: None,
+        }
+    }
 }

@@ -641,7 +641,9 @@ fn finish(
     count: usize,
     how: &Scatter,
 ) -> Result<Table, Error> {
-    spots.retain(|spot| spot.out[2] >= how.up);
+    // flat to the eye: 8 degrees and less. Nothing round would have a place otherwise.
+    let up = how.up.min(0.99);
+    spots.retain(|spot| spot.out[2] >= up);
     let count = match how.amount {
         // fewer square metres look up, so fewer points lie there
         Amount::Dense(dense) => (area(spots.len()) * f64::from(dense)).round() as usize,

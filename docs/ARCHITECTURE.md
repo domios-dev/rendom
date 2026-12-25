@@ -126,7 +126,7 @@ rendom-cli: rendom-core rendom-scene rendom-motion rendom-cache rendom-sim rendo
 - **A film adds a value** by adding a column with a new name. It goes to the card as its own buffer without gaps, with the row as index.
 - **A look reads it** by its name: in `film_surface`, `import names;` gives `piece_heat(hit)` for `heat`, in the type of the value, whether it stands in the table or an operator of the film writes it for each time sample. 0 where there is none: on a field, a plane, or a piece without it. `Hit` carries nothing of it. A name with two types in one film has no function. `rendom-render/src/values.rs` makes the buffers. Columns that only tell an operator of the engine how to move, such as `spin`, are not offered.
 - **"It rests" has two meanings.** `Motion::landed` speaks of places. `Motion::still` also says that no operator writes a value of the film there: a stone that lies still may go on cooling. Whoever keeps light, a bake or a picture asks `still`.
-- **The row on the card** counts through the pieces of all objects, joined in the order of the **names** of the objects (`Scene::by_name`), and so are planes and lamps; columns of a film are joined in the same order. So a picture depends on what is in the scene and not on the order of the text. A new name may change by a hair which of two touching faces is met, and the noise of lamps. `pieces_at` answers for one object and counts from 0.
+- **The row on the card** counts through the pieces of all objects, joined in the order of the **names** of the objects (`Scene::by_name`), and so are planes, lamps and points; columns of a film are joined in the same order. So a picture depends on what is in the scene and not on the order of the text. A new name may change by a hair which of two touching faces is met, and the noise of lamps. `pieces_at` answers for one object and counts from 0.
 - **Order.** Rows of pieces are sorted by `arrive`, so the landed ones are always the first so many: `Motion::new(table, graph, strikes)?.landed(open, close)` counts the rows that are exactly at rest at every tick from `open` to `close`. The row is therefore not a name. Whatever has to stay the same from frame to frame uses `id` or `seed`.
 - **On the card** the built-in columns are packed: `PieceRest` (112 bytes, uploaded once), `PieceNow` (48 bytes, one per time sample), `PointRest` (48), `PointNow` (16). Size 0 means: not there. Ticks have 32 bits there, enough for twelve hours; `When::resolve` refuses a moment beyond them (`clock.outside`).
 
@@ -205,11 +205,13 @@ One file per object (`rendom-cache`; its first page describes each byte). The he
 - `rendom_sim::open(scene, time, folder)` is the only place that says whether a store belongs to a scene. `Renderer::new` asks it and refuses a missing, damaged or outdated one (`cache.missing`, `cache.damaged`, `cache.outdated`); `Renderer::caches` goes into `FrameInputs::caches`.
 - It depends on values at `at` and nothing else: start of each piece (place, turn, speed, spin, size, shape), what stands in the way, the knobs, `rendom_sim::SOLVER`. Times count from `at`. So camera, light, looks and a moved strike keep it.
 - The card is asked once for the film's distance field (`rendom_render::field::Field`). The solver runs on the processor and gives the same bits with any number of threads.
+- Beside them it writes `<object>.hits.<digest>.rtab`, a table of what hit what: `tick` from the beginning of the fall, `place`, `strength` (N s), `speed` (m/s), `stone` (the `id`). `bake.json` names it under `hits`. No frame reads it; dust and sparks are made from it.
+- An operator of the film that writes only values goes on after `at` on the card (`card::Mover::values_pass`), and the stored places are put over its places.
 - On the processor `Motion::with_stored` hands in the stored places; without them a moment after `at` is `operator.not_baked`. A simulated piece never counts as landed, but a pile that lies still is remembered like everything that stands.
 
 ## 7. Hits and film shaders
 
-`Hit` (96 bytes, `hit.slang`) is the same for a piece, a plane and a field: place, distance, normal, object, pattern point, piece id, pattern offset, seed, colour, row, turn. For a field or plane, piece and row are `NO_PIECE`, the seed is the object's id and the colour white. `turn` leads from the axes of the pattern to the world (piece: its turn now with that of its anchor; plane: that of its object; field: none). **In or out:** the normal points out of the solid, so `leaves(hit, way)` (Rust: `Hit::leaves`) tells whether the ray came out of a body or into it. `Now::trace_on` goes on from known hits, through the surface or back from it, exactly at `Hit::place`: a ray meets two borders of a pane, and four of two panes that touch. That holds for pieces with a shape; a box one looks into gets the box as its shape. A material asks for normal and "up" in the pattern's axes and gives its normal back in them.
+`Hit` (96 bytes, `hit.slang`) is the same for a piece, a plane and a field: place, distance, normal, object, pattern point, piece id, pattern offset, seed, colour, row, turn. For a field or plane, piece and row are `NO_PIECE`, the seed is the object's id and the colour white. `turn` leads from the axes of the pattern to the world (piece: its turn now with that of its anchor; plane: that of its object; field: none). **In or out:** the normal points out of the solid, so `leaves(hit, way)` (Rust: `Hit::leaves`) tells whether the ray came out of a body or into it. `Now::trace_on` goes on from known hits, through the surface or back from it, exactly at `Hit::place`: a ray meets two borders of a pane, and four of two panes that touch. That holds for pieces with a shape; a box one looks into gets the box as its shape. A pass that reads hits asks `restOf(hit.row)` for the record of the piece and `storedRow(hit.row)` for what else is stored for its body (`#include "rest.slang"`), never `rest[hit.row]`. A material asks for normal and "up" in the pattern's axes and gives its normal back in them.
 
 **Tracing and looks are separate passes.** A pass writes `Ray` records (32 bytes), the trace pass turns them into `Hit` records, and all looks read the finished hits. The reason is the reload: one changed line costs 780 ms in one big shader, 190 ms in a pass with a quarter of the looks, 50 ms in a pass with one look (Volta, by Lovelace's message of 24 December 2026). So each film function has its own file, named in the scene, and becomes part of one pass:
 
@@ -278,8 +280,9 @@ FrameState -> for each sample: move -> build -> camera
 
 **Identity.** `FrameInputs::identities(frames)` gives the queue a SHA-256 for each frame, over the **values the frame is calculated from** while its shutter is open, never over the text of the scene (`rendom-render/src/uses.rs`). The rule is never wrongly current: in doubt a value counts, and "used" is enough, "seen" is not asked. The engine is named by `rendom_render::ENGINE`, a digest of its source, not of a program; so two machines with one source find each other's frames good. The digest covers the crates that decide pixels: their Rust and C++ source, shaders, build scripts, dependencies, and the versions of the libraries they use. `rendom-render/build/drawing.rs` is the one list of them, and of the crates that decide none (commands, guide, store, queue, clock, sheets, checks); a new crate must be put on one of the two, or `rendom-render/tests/drawing.rs` fails. A comment in a drawing crate counts as a change; the version of the Rust compiler does not. For the same reason every path in a scene is relative to it, with `/`, and spelled as the file is (`scene.path`). `rendom-jobs` gets its 32 bytes and behind them the name of the engine, so `render`, `render --dry-run` and `job status` can say how many frames another version of the engine has drawn. To finish a film as it was begun, keep the program that began it (`tools/pack.py`); `rendom doctor` names the version of a program. Driver and card are written beside the frame, not into the identity.
 
-- **In every frame:** number, ticks and samples; seed, quality, all shader files, caches, engine, way of tracing; camera and tracks at each sample; the looks `light.*`, `air.*`, `picture.*` and `material.pane` (a window is a lamp); the last pass; planes and fields; kind and shader of every material in use; number, shapes and `casts` of the pieces of every object.
+- **In every frame:** number, ticks and samples; seed, quality, all shader files, engine, way of tracing; camera and tracks at each sample; the looks `light.*`, `air.*`, `picture.*` and `material.pane` (a window is a lamp); the last pass; planes and fields; kind and shader of every material in use; number, shapes and `casts` of the pieces of every object.
 - **From the birth of its first piece on:** the rest of an object: its records, the values of its pieces that a look may read, `seen`, name and material.
+- **A stored simulation** (`rendom_sim::Bake`) from the first sample behind its moment `at` on, and the moment itself until its end. So a crash that is moved leaves the frames before it current, and those in which the pile lies in both films.
 - **Only while it does something:** each step of a motion. `rendom_motion::uses` asks for each row and step whether it waits, moves or lies, in whole ticks; moments count only for a step that moves a row in this shutter. An object whose operators write a value of the film always counts as moving. It never compares places, because two motions that round to one place here need not do so on the card. A new operator counts as moving from `Window::from` to `Window::rest`, until it says when it `waits` and is `done`.
 - **Shaders of the film** can reach what lies in the same buffers. In a frame with a light, air, last pass, operator or visible surface of the film every object and look counts, there or not. A field may answer with any object, so with one all materials count.
 
@@ -412,7 +415,7 @@ What happens for sample 3 of frame 40:
 
 A new voice take moves `tower.hit`, and all stones land later without a change in the scene.
 
-Which of the owner's five needs (`docs/BRIEF.md`) is served by what:
+Which of the owner's five needs (the brief) is served by what:
 
 1. **Scripted motion of up to 1 million pieces:** `Operator`, `arrival`, `Motion::landed`, pure functions of the tick.
 2. **Millions of points:** `PointRest`, `PointNow`, splats, sums in whole numbers.
@@ -434,11 +437,8 @@ All allow commercial use. What these libraries bring along is under MIT, Apache-
 
 Foreign code: the mixing step of the random numbers follows the finalizer of MurmurHash3 (aappleby/smhasher, public domain), noted in both files.
 
-### Before the repository becomes public
+### What a public repository may hold
 
-Only the owner decides this. Until then nothing of it is urgent, except the first line, which holds for every new text.
-
-- Documents, guide, code, tests and examples carry no names of films, studios or artists. New texts keep to this now.
-- `docs/BRIEF.md` quotes the owner and names examples: take it out or rewrite it. The history of the repository holds it too, so decide between a new start and a cleaned history.
-- Tests and examples that name a film or read private files on this computer: `rendom-clock` (`tests/clock_tests.rs`, `examples/castle_clock.rs`, a comment in `src/voice.rs`) and `rendom-check` (`examples/check_f3.rs`). Replace them by small data of our own.
-- Look through paths of this computer, reference pictures, fonts and the notices for foreign code.
+- Documents, guide, code, tests and examples carry no names of films, studios or artists, no private files and no lists of what runs on somebody's computer.
+- Films and projects live outside; tests read only `tests/fixtures`.
+- Whatever is taken from others stands above with its source and licence.

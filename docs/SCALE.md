@@ -86,4 +86,4 @@ Grid and numbers must be in the picture. In a published test, models placed thin
 
 ## 6. Grain and pattern
 
-The pattern of stone or wood is measured in metres and belongs to the piece (`docs/BRIEF.md`, material patterns). `rendom scene scale` enlarges a thing, not its grain. `show` changes the scale of the whole group in the picture, so its grain grows with it. How this looks must be decided by rendering.
+The pattern of stone or wood is measured in metres and belongs to the piece. `rendom scene scale` enlarges a thing, not its grain. `show` changes the scale of the whole group in the picture, so its grain grows with it. How this looks must be decided by rendering.

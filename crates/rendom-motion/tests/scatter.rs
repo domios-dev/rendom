@@ -72,6 +72,15 @@ fn points_lie_on_the_surface_and_evenly() {
 }
 
 #[test]
+fn a_ball_has_a_flat_top_to_the_eye() {
+    let how = Scatter { amount: Amount::Dense(200.0), up: 1.0, ..Scatter::default() };
+    let table = on_field(&mut Field::Ball([0.0; 3], 2.0), [-2.5; 3], [2.5; 3], &how).unwrap();
+    // a cap of 8 degrees is a quarter of a square metre
+    assert!((35..=65).contains(&table.rows()), "{}", table.rows());
+    assert!(table.vec3s("rest_place").unwrap().iter().all(|place| place[2] > 1.97));
+}
+
+#[test]
 fn the_same_seed_gives_the_same_points_and_another_seed_others() {
     let field = Field::Ball([0.0; 3], 1.0);
     let how = Scatter { amount: Amount::Dense(40.0), uneven: 0.5, ..Scatter::default() };

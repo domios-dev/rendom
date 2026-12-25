@@ -10,6 +10,7 @@ pub mod attract;
 #[cfg(feature = "gpu")]
 pub mod card;
 pub mod copy;
+pub mod drift;
 pub mod evaluate;
 pub mod field;
 pub mod follow;

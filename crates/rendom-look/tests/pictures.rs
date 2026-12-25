@@ -239,6 +239,76 @@ fn calm_water_spreads_dots_and_keeps_their_light() {
     assert!(many > 100 && few * 4 < many);
 }
 
+/// A thing before the light throws a dark shaft through the fog towards the eye. Without the thing the shaft is gone,
+/// and a shaft takes only light that shone.
+#[test]
+fn a_thing_throws_a_shaft_through_the_fog() {
+    // the camera looks towards the light; the plate stands above its sight and shades the fog before it
+    let fog = |shafts: f32| {
+        json!({"it": {"kind": "light.key", "values": {"direction": [0, 1, 0.5], "strength": [1], "size": [0.5]}},
+            "air": {"kind": "air.fog", "values": {"haze": [0], "dense": [0.02], "height": [500], "patches": [0], "key": [1], "far": [40], "colour": [0, 0, 0], "shafts": [shafts]}}})
+    };
+    let plate = json!({"name": "plate", "class": "block", "size": [60, 0.2, 16], "at": [0, 20, 18.5], "look": "white"});
+    let draw = |shafts: f32, more: &[Value]| {
+        let mut p = floor(fog(shafts), more);
+        p.scene.shots[0].camera[0].camera.pos = [0.0, 0.0, 5.0];
+        p.scene.shots[0].camera[0].camera.target = [0.0, 10.0, 5.0];
+        light(&p, 256)[1]
+    };
+    let there = std::slice::from_ref(&plate);
+    let (lit, open, dark, none) = (
+        draw(0.0, &[]),
+        draw(1.0, &[]),
+        draw(1.0, there),
+        draw(0.0, there),
+    );
+    println!(
+        "fog {lit:.4}, with shafts {open:.4}, behind the plate {dark:.4}, without shafts {none:.4}"
+    );
+    assert!(
+        (open - lit).abs() < 0.01 * lit,
+        "nothing stands there, but light is missing"
+    );
+    assert!((none - lit).abs() < 0.01 * lit, "a shaft without `shafts`");
+    // the shadow ends where the light passes below the plate at 10.5: (10.5 - 5) / 0.5 = 11 m before it, 9 m from the eye
+    let share = |from: f32, to: f32| (-0.02 * from).exp() - (-0.02 * to).exp();
+    let left = 1.0 - share(9.0, 20.0) / share(0.0, 40.0);
+    println!("left {:.3}, calculated {left:.3}", dark / lit);
+    assert!((dark / lit - left).abs() < 0.03);
+}
+
+/// The light of a pane falls on the sides of its opening, and none of it comes through the wall.
+#[test]
+fn a_deep_window_lights_its_sides_and_nothing_through_the_wall() {
+    // a wall one metre thick around an opening; the pane lies deep in it. The floor before the wall is lit through the
+    // opening only, and the other side of the wall not at all, but for what goes round it: there is no light all around
+    let block = |name: &str, size: [f32; 3], at: [f32; 3]| json!({"name": name, "class": "wall", "size": size, "at": at, "look": "white"});
+    let wall = [
+        block("left", [20.0, 1.0, 20.0], [-10.5, 0.0, 10.0]),
+        block("right", [20.0, 1.0, 20.0], [10.5, 0.0, 10.0]),
+        block("top", [1.0, 1.0, 17.0], [0.0, 0.0, 11.5]),
+        json!({"name": "pane", "class": "window", "size": [1, 0.04, 3], "at": [0, 0.3, 1.5], "look": "flame"}),
+        block("back", [41.0, 0.2, 20.0], [0.0, 0.42, 10.0]),
+    ];
+    let looks = json!({"flame": {"kind": "material.pane", "values": {"dark_share": [0], "glow_spread": [0], "warmth_spread": [0]}}});
+    let seen = |eye: [f32; 3], at: [f32; 3]| {
+        let mut p = floor(looks.clone(), &wall);
+        p.scene.shots[0].camera[0].camera.pos = eye;
+        p.scene.shots[0].camera[0].camera.target = at;
+        light(&p, 32)[0]
+    };
+    let side = seen([-0.3, -6.0, 1.5], [0.5, -0.1, 1.5]);
+    let front = seen([3.0, -6.0, 1.5], [3.0, -0.5, 1.5]);
+    let ground = seen([0.0, -3.0, 5.0], [0.0, -1.5, 0.0]);
+    let behind = seen([0.0, 6.0, 1.5], [0.0, 0.5, 1.5]);
+    println!("side {side:.3}, front {front:.4}, ground {ground:.3}, behind {behind}");
+    assert!(side > 0.1 && ground > 0.01, "the light does not come out");
+    assert!(
+        front == 0.0 && behind == 0.0,
+        "light comes through the wall"
+    );
+}
+
 /// Second largest difference between the blocks of 1/60 of the width of two pictures, of 255.
 fn second_worst_block(a: &Image, b: &Image) -> f32 {
     let blocks = |image: &Image| {

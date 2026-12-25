@@ -37,7 +37,7 @@ pub struct ExtractedTakeWords {
 }
 
 /// Parse `lines.json` in either the tuple array form (`[[start_sec, id, text], ...]`,
-/// as in `domios-promo/film/hogwarts/sound/r4/lines.json` and `sound/lines.json`)
+/// as a script of a film has them)
 /// or an array of objects (`[{"id": "...", "text": "...", "start": 0.3}, ...]`).
 pub fn parse_lines_json(path: &Path) -> Result<Vec<LineSpec>, Error> {
     let bytes = fs::read(path).map_err(|e| {
@@ -152,7 +152,7 @@ pub fn parse_lines_json(path: &Path) -> Result<Vec<LineSpec>, Error> {
 
 /// Extract word timings from ElevenLabs-style character alignment JSON bytes.
 ///
-/// Mirrors the council's `clock.py`: skips any leading `[style]` tag and following spaces,
+/// Skips any leading `[style]` tag and following spaces,
 /// measures every word relative to the first spoken character, and strips `.,?!` separators.
 pub fn extract_words_from_char_alignment(
     take_label: &str,
@@ -247,8 +247,7 @@ fn is_word_sep(ch: &str) -> bool {
         .all(|c| c.is_whitespace() || matches!(c, '.' | ',' | '?' | '!'))
 }
 
-/// Parse a standalone word-list JSON file (e.g. `[["By", 0, 7680], ...]`, like `a08_later.json`
-/// and `a08_long.json`), OR fall back to character-alignment JSON if an object is provided.
+/// Parse a standalone word-list JSON file (e.g. `[["By", 0, 7680], ...]`, one word a row), OR fall back to character-alignment JSON if an object is provided.
 pub fn parse_words_file(path: &Path) -> Result<(Vec<WordTiming>, Option<ExtractedTakeWords>), Error> {
     let take_label = path
         .file_stem()
@@ -335,14 +334,13 @@ pub fn hash_single_file(path: &Path) -> Result<String, Error> {
 }
 
 /// Check whether `actual_full_hex` matches a stored `expected_hex` (supporting both full 64-char
-/// hashes and the 16-char shortened hashes used in the council's trial `clock.json`).
+/// hashes and the 16-char shortened hashes of an early `clock.json`).
 pub fn hash_matches(expected_hex: &str, actual_full_hex: &str) -> bool {
     expected_hex.len() >= 16 && actual_full_hex.starts_with(expected_hex)
 }
 
 /// Compute the line's `[lead, tail]` span from its audio sample count (at 48 kHz) and alignment.
 ///
-/// Mirrors `clock.py`:
 /// `cut = max(0, T(p0) - 1920)`
 /// `span = [-1920, max(audio_samples_48k - cut - 1920, T(last_char_end - p0))]`
 pub fn compute_span(audio_samples_48k: i64, extracted: &ExtractedTakeWords) -> [Tick; 2] {
@@ -356,8 +354,7 @@ pub fn compute_span(audio_samples_48k: i64, extracted: &ExtractedTakeWords) -> [
 /// Return the number of 48,000 Hz mono samples in `audio_path`.
 ///
 /// Parses uncompressed PCM `.wav` headers directly (zero subprocess cost in tests) and decodes
-/// `.mp3` or other compressed formats via `ffmpeg -v error -i <path> -ac 1 -ar 48000 -f s16le -`,
-/// matching the council's `clock.py`.
+/// `.mp3` or other compressed formats via `ffmpeg -v error -i <path> -ac 1 -ar 48000 -f s16le -`.
 pub fn audio_duration_samples_48k(audio_path: &Path) -> Result<i64, Error> {
     if audio_path
         .extension()

@@ -216,6 +216,39 @@ impl Mover {
         rows: Range<u32>,
         field: Option<FieldNow>,
     ) -> Result<(), Error> {
+        if !rows.is_empty() && self.simulated_at(strikes)?.is_some_and(|at| tick > at) {
+            return Err(crate::simulate::not_baked(tick.0));
+        }
+        self.record(frame, kernel, to, strikes, tick, rows, field)
+    }
+
+    /// The same for all rows at a tick after [`Mover::simulated_at`]: the values the film's operators write are right
+    /// then, the places are not. The stored ones have to be put over them.
+    #[track_caller]
+    pub fn values_pass(
+        &self,
+        frame: &mut rendom_graph::Graph,
+        kernel: &Kernel,
+        to: &Joined,
+        strikes: &Strikes,
+        tick: Tick,
+        field: Option<FieldNow>,
+    ) -> Result<(), Error> {
+        self.record(frame, kernel, to, strikes, tick, 0..self.rows, field)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[track_caller]
+    fn record(
+        &self,
+        frame: &mut rendom_graph::Graph,
+        kernel: &Kernel,
+        to: &Joined,
+        strikes: &Strikes,
+        tick: Tick,
+        rows: Range<u32>,
+        field: Option<FieldNow>,
+    ) -> Result<(), Error> {
         let frame_number = field.map_or(0, |field| field.frame);
         if self.asks_field && field.is_none() {
             return Err(Error::new(
@@ -250,9 +283,6 @@ impl Mover {
         }
         if rows.is_empty() {
             return Ok(());
-        }
-        if self.simulated_at(strikes)?.is_some_and(|at| tick > at) {
-            return Err(crate::simulate::not_baked(tick.0));
         }
         let count = rows.end - rows.start;
         let mut words = vec![small(tick)? as u32, to.first, rows.start, count, frame_number];

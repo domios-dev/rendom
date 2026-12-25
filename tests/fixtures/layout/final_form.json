@@ -1,0 +1,30 @@
+{
+  "schema": "rendom.scene/1",
+  "name": "lawn_at_gate",
+  "clock": "clock.json",
+  "frame": [1080, 1920],
+  "seed": 11,
+  "objects": [
+    {"name":"table","class":"stage","size":[60,60,0.2],"at":[0,0,-0.1],"look":"charcoal"},
+    {"name":"base","class":"rock","size":[15,10,2],"on":"table"},
+    {"name":"west_tower","class":"fantasy_tower","size":[1.2,1.2,7],"on":"base","inside":{"back":1}},
+    {"name":"hall","class":"hall","size":[5,2,2.2],"on":"base","right_of":"west_tower","align":{"back":"west_tower"}},
+    {"name":"main_tower","class":"fantasy_tower","size":[1.6,1.6,10],"on":"base","right_of":"hall","align":{"back":"west_tower"}},
+    {"name":"gate","class":"gatehouse","size":[2.2,1.5,1.8],"on":"base","right_of":"main_tower","align":{"back":"west_tower"}},
+    {"name":"lawn","class":"lawn","size":[4,3,0.05],"on":"base","front_of":"gate","gap":1,"align":{"x":"gate"}},
+    {"name":"wall_front","class":"wall","size":["lawn+0.3",0.15,0.3],"on":"base","front_of":"lawn"},
+    {"name":"wall_back","class":"wall","size":["lawn+0.3",0.15,0.3],"on":"base","behind":"lawn"},
+    {"name":"wall_left","class":"wall","size":[0.15,"lawn",0.3],"on":"base","left_of":"lawn"},
+    {"name":"wall_right","class":"wall","size":[0.15,"lawn",0.3],"on":"base","right_of":"lawn"},
+    {"name":"person","class":"person","size":[0.5,0.35,1.75],"on":"table","front_of":"base","gap":1.5,"screen":{"x":82,"at":1}}
+  ],
+  "groups": [
+    {"name":"castle","members":["west_tower","hall","main_tower","gate"],"centre_x":"base"},
+    {"name":"model","members":["base","castle","lawn","wall_front","wall_back","wall_left","wall_right"],"scale":24}
+  ],
+  "shots": [
+    {"name":"model_shot","from":1,"to":3.8,"camera":{
+      "eye_z":7,"vfov":30,"round":-20,"want":{"castle":{"height":32,"x":40},"horizon_y":45}
+    }}
+  ]
+}

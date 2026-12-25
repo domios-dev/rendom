@@ -5,6 +5,8 @@
 //! baked/crash/tower_wall.000.5f1c0b7a.bake   one object, one second: a cache of `rendom-cache`
 //! baked/crash/000.5f1c0b7a.state             all pieces at the end of that second; written last of it
 //! baked/crash/005.77aa01f2.world             the engine at the end of the newest second, to go on from
+//! baked/crash/tower_wall.hits.1c09be77.rtab  where, when and how hard its stones hit: a table for dust and sparks
+//! baked/crash/tower_wall.000.5f1c0b7a.hits   the same of one second, to go on from
 //! baked/crash/field.91ab23cd.grid            the distance field they fell on
 //! baked/crash/field.json                     what it was sampled from
 //! ```
@@ -64,6 +66,22 @@ pub struct Part {
     pub identity: Digest,
 }
 
+/// The table of hits of one object: `tick` counts from the moment the simulation begins, so it holds for a moved strike
+/// too; `place` in metres in the world, `strength` in newton seconds, `speed` at which the two met in metres a second,
+/// `stone` is the `id` of the piece. At most one hit of a stone for each stored frame, the hardest, in the order of time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hits {
+    /// The object.
+    pub object: Name,
+    /// The file, beside the manifest.
+    pub file: String,
+    /// Digest of the file.
+    pub digest: Digest,
+    /// How many.
+    pub rows: usize,
+}
+
 /// A whole bake. It holds nothing that differs from one run to the next, such as times.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,6 +100,9 @@ pub struct Manifest {
     pub length: Tick,
     /// Whether everything rested at the end.
     pub rests: bool,
+    /// Pieces that still moved at the end.
+    #[serde(default)]
+    pub moving: usize,
     /// Pieces that fell out of the scene, below everything.
     pub lost: usize,
     /// Number of pieces.
@@ -92,6 +113,9 @@ pub struct Manifest {
     pub stretches: Vec<Digest>,
     /// The files.
     pub parts: Vec<Part>,
+    /// What hit what. No frame reads it.
+    #[serde(default)]
+    pub hits: Vec<Hits>,
 }
 
 fn refused(code: &str, message: String) -> Error {
@@ -259,12 +283,24 @@ impl Stored for Track {
     }
 }
 
+/// What a frame has to know of a stored result to say whether it uses it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bake {
+    /// It changes with every stored byte.
+    pub digest: Digest,
+    /// The last tick of the script: no moment up to here reads the store.
+    pub at: Tick,
+    /// From here on everything lies still.
+    pub end: Tick,
+    /// The objects whose places it holds.
+    pub objects: Vec<Name>,
+}
+
 /// The stored results that belong to a scene. Without a simulation it is empty.
 #[derive(Clone, Default)]
 pub struct Baked {
     tracks: BTreeMap<Name, Arc<dyn Stored>>,
-    /// For each object in the order of the scene.
-    identities: Vec<Digest>,
+    bakes: Vec<Bake>,
 }
 
 impl Baked {
@@ -273,9 +309,9 @@ impl Baked {
         self.tracks.get(object).cloned()
     }
 
-    /// One digest for each simulation: it changes with every stored byte. For the identity of a frame.
-    pub fn identities(&self) -> &[Digest] {
-        &self.identities
+    /// One for each simulation. For the identity of a frame.
+    pub fn bakes(&self) -> &[Bake] {
+        &self.bakes
     }
 }
 
@@ -321,7 +357,12 @@ pub fn open(scene: &Scene, time: &FilmTime, folder: &Path) -> Result<Baked, Erro
             baked.tracks.insert(object.name.clone(), Arc::new(track));
         }
         let parts = serde_json::to_vec(&manifest.parts).expect("plain data can always be written");
-        baked.identities.push(Digest::of(&parts));
+        baked.bakes.push(Bake {
+            digest: Digest::of(&parts),
+            at: simulation.fall.at,
+            end: simulation.fall.at + manifest.length,
+            objects: simulation.objects.iter().map(|object| object.name.clone()).collect(),
+        });
     }
     Ok(baked)
 }

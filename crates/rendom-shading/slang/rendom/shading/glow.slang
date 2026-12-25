@@ -18,10 +18,20 @@ float3 glowing(float kelvin)
     return max(float3(dot(c, float3(3.2406, -1.5372, -0.4986)), dot(c, float3(-0.9689, 1.8758, 0.0415)), dot(c, float3(0.0557, -0.2040, 1.0570))), 0.0);
 }
 
+// Windows light up one after another as `lit` goes from 0 to 1, each with a short flare.
+float pane_lit(uint seed, Pane p)
+{
+    if (p.lit >= 1.0) return 1.0;
+    // each needs a quarter of the way
+    float x = (p.lit - 0.75 * piece_random(seed, 64)) * 4.0;
+    if (x <= 0.0) return 0.0;
+    return smoothstep(0.0, 0.3, x) * (1.0 + p.flare * smoothstep(0.1, 0.35, x) * (1.0 - smoothstep(0.35, 1.0, x)));
+}
+
 // How bright the whole window is, 0 for a dark one. The same seed always gives the same window.
 float pane_light(uint seed, Pane p)
 {
-    return piece_random(seed, 61) < p.dark_share ? 0.0 : p.glow * (1.0 - p.glow_spread * piece_random(seed, 62));
+    return piece_random(seed, 61) < p.dark_share ? 0.0 : p.glow * (1.0 - p.glow_spread * piece_random(seed, 62)) * pane_lit(seed, p);
 }
 
 // A pane at one point. point, normal, pixel and seed as for `stone`. from_middle: metres from the middle of the pane, in

@@ -26,6 +26,7 @@ struct Simulated {
     at: Tick,
     stored: Arc<dyn Stored>,
     table: Table,
+    /// Without what only writes values: those are calculated on the card.
     graph: Graph,
     rest: Vec<PieceRest>,
     kernel: Kernel,
@@ -78,7 +79,7 @@ fn object(shaders: &mut Shaders, group: &Group, film: Film) -> Result<Object, Er
             at,
             stored: stored.clone(),
             table: group.table.clone(),
-            graph: group.graph.clone(),
+            graph: rendom_motion::simulate::moving(&group.graph, &film.scene.film.operators),
             rest: group.table.pieces(group.object)?,
             kernel: shaders.kernel(&shaders.engine("stored.slang"))?,
         }),
@@ -109,7 +110,18 @@ impl Mover for Object {
             values: &values,
         };
         let (strikes, tick) = (&moment.film.time.strikes, Tick(i64::from(moment.tick)));
+        let mut field = || {
+            self.mover.asks_field().then(|| FieldNow {
+                frame: moment.frame,
+                values: Some(upload(passes, "values", &shaders::values(moment.state, None))),
+            })
+        };
         if let Some(own) = self.simulated.as_ref().filter(|own| tick > own.at) {
+            // a stone that glows goes on cooling while it falls
+            if !values.is_empty() {
+                let field = field();
+                self.mover.values_pass(passes, &self.kernel, &to, strikes, tick, field)?;
+            }
             let motion = Motion::new(&own.table, &own.graph, strikes)?;
             let mut now = motion.with_stored(Some(&*own.stored)).pieces(&own.rest, tick)?;
             now.iter_mut().for_each(|piece| piece.row += self.first);
@@ -127,10 +139,7 @@ impl Mover for Object {
             return Ok(());
         }
         let rows = 0..self.mover.rows();
-        let field = self.mover.asks_field().then(|| FieldNow {
-            frame: moment.frame,
-            values: Some(upload(passes, "values", &shaders::values(moment.state, None))),
-        });
+        let field = field();
         self.mover
             .pass_in_field(passes, &self.kernel, &to, strikes, tick, rows, field)
     }

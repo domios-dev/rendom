@@ -423,13 +423,13 @@ glsl -O1: front 1950.875 driver cold 1615.5525 (no optimizer 1634.2535) driver c
 --- unknown name, really at film.inc:68
 [slang]
 error[E30015]: undefined identifier
-  --> C:/Developer/art-engine-worktrees/pl-02xpru-task-rih8yd-679d685d/probes/out/compile/film.inc:68:16
+  --> ../art-engine-worktrees/pl-02xpru-task-rih8yd-679d685d/probes/out/compile/film.inc:68:16
    |
 68 | float seam = wobble * smoothstep(0.483 * 0.1, 0.12, ring);
    |              ^^^^^^ undefined identifier 'wobble'.
 ---'
 warning[E41012]: profile implicitly upgraded
-   --> C:/Developer/art-engine-worktrees/pl-02xpru-task-rih8yd-679d685d/probes/out/compile/trace.slang:124:6
+   --> ../art-engine-worktrees/pl-02xpru-task-rih8yd-679d685d/probes/out/compile/trace.slang:124:6
     |
 124 | void main(uint3 id : SV_DispatchThreadID) {
     |      ^^^^ entry point 'main' uses additional capabilities that are not part of the specified profile 'spirv_1_5'. The profile setting is automatically updated to include these capabilities: 'spvRayQueryKHR'
@@ -439,18 +439,18 @@ fatal error[E40003]: compilation ceased
 abort compilation: fatal error[E40003]: compilation ceased
 
 [glsl]
-C:\Developer\art-engine-worktrees\pl-02xpru-task-rih8yd-679d685d\probes\out/compile/film.inc:68: error: 'wobble' : undeclared identifier
+probes\out/compile/film.inc:68: error: 'wobble' : undeclared identifier
 
 --- wrong type, really at film.inc:67
 [slang]
 error[E30019]: type mismatch in expression
-  --> C:/Developer/art-engine-worktrees/pl-02xpru-task-rih8yd-679d685d/probes/out/compile/film.inc:67:18
+  --> ../art-engine-worktrees/pl-02xpru-task-rih8yd-679d685d/probes/out/compile/film.inc:67:18
    |
 67 | float ring = p + abs(fract(length(q.xz) * 4.145 + b) - 0.5);
    |                ^ expected an expression of type 'float', got 'vector<float,3>'
 ---'
 warning[E41012]: profile implicitly upgraded
-   --> C:/Developer/art-engine-worktrees/pl-02xpru-task-rih8yd-679d685d/probes/out/compile/trace.slang:124:6
+   --> ../art-engine-worktrees/pl-02xpru-task-rih8yd-679d685d/probes/out/compile/trace.slang:124:6
     |
 124 | void main(uint3 id : SV_DispatchThreadID) {
     |      ^^^^ entry point 'main' uses additional capabilities that are not part of the specified profile 'spirv_1_5'. The profile setting is automatically updated to include these capabilities: 'spvRayQueryKHR'
@@ -460,18 +460,18 @@ fatal error[E40003]: compilation ceased
 abort compilation: fatal error[E40003]: compilation ceased
 
 [glsl]
-C:\Developer\art-engine-worktrees\pl-02xpru-task-rih8yd-679d685d\probes\out/compile/film.inc:67: error: '=' :  cannot convert from ' temp highp 3-component vector of float' to ' temp highp float'
+probes\out/compile/film.inc:67: error: '=' :  cannot convert from ' temp highp 3-component vector of float' to ' temp highp float'
 
 --- missing semicolon, really at film.inc:68
 [slang]
 error[E20001]: unexpected token
-  --> C:/Developer/art-engine-worktrees/pl-02xpru-task-rih8yd-679d685d/probes/out/compile/film.inc:69:3
+  --> ../art-engine-worktrees/pl-02xpru-task-rih8yd-679d685d/probes/out/compile/film.inc:69:3
    |
 69 | vec3 tint = mix(base, vec3(0.837, 0.115, 0.364), a * seam);
    | ^^^^ unexpected identifier, expected ';'
 ---'
 warning[E41012]: profile implicitly upgraded
-   --> C:/Developer/art-engine-worktrees/pl-02xpru-task-rih8yd-679d685d/probes/out/compile/trace.slang:124:6
+   --> ../art-engine-worktrees/pl-02xpru-task-rih8yd-679d685d/probes/out/compile/trace.slang:124:6
     |
 124 | void main(uint3 id : SV_DispatchThreadID) {
     |      ^^^^ entry point 'main' uses additional capabilities that are not part of the specified profile 'spirv_1_5'. The profile setting is automatically updated to include these capabilities: 'spvRayQueryKHR'
@@ -481,7 +481,7 @@ fatal error[E40003]: compilation ceased
 abort compilation: fatal error[E40003]: compilation ceased
 
 [glsl]
-C:\Developer\art-engine-worktrees\pl-02xpru-task-rih8yd-679d685d\probes\out/compile/film.inc:69: error: '' :  syntax error, unexpected VEC3, expecting COMMA or SEMICOLON
+probes\out/compile/film.inc:69: error: '' :  syntax error, unexpected VEC3, expecting COMMA or SEMICOLON
 
 
 == 21:09:06 same_S: load before: 46 %, 330 MHz, 72.58 W, 3374 MiB; worst p95/median 1.00

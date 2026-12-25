@@ -85,9 +85,8 @@ def looks():
     for t in (8, 16):
         for l in J(f"dust_{t}")["looks"]: o.append(f"| {t} | {l['dust'].lower()} | {l['mean_brightness']:.4f} | {l['rms_between_two_seeds']:.4f} | {l['rms_against_128_samples']:.4f} |")
     return o
-def smi(n): return lambda: ["```text", (R / f"nvidia-smi_{n}.txt").read_text().strip(), "```"]
 T = {"api": lambda: passes("api"), "pictures": pictures, "accel": lambda: passes("accel"), "memory": memory, "pipeline": lambda: passes("pipeline"), "field": lambda: passes("field"),
-     "compile": compile_, "errors": errors, "timing": timing, "gentle": gentle, "same": same, "pieces": pieces, "dust": dust, "looks": looks, "smi_before": smi("before"), "smi_after": smi("after")}
+     "compile": compile_, "errors": errors, "timing": timing, "gentle": gentle, "same": same, "pieces": pieces, "dust": dust, "looks": looks}
 if __name__ == "__main__":
     if len(sys.argv) > 1: print("\n".join(T[sys.argv[1]]())); sys.exit()
     p = here.parent / "docs/measurements.md"; s = p.read_text(encoding="utf8")

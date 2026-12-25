@@ -4,7 +4,8 @@ Small scenes that show one ability of the engine. Each is a generator and a few 
 
 | Folder | Shows |
 |---|---|
-| `pile` | a baked fall: stones collide and lie in a pile |
+| `pile` | a baked fall: a tower in mortar is blown at one foot, leans, breaks into lumps and lies in a pile |
+| `hardcase` | the limits: 100,000 flying stones and 2,000,000 lit grains around a tower |
 | `stones` | bodies of a mason: corbels, voussoirs, slates, mortar |
 | `operators` | a wall that breaks, glows, flows round a ball and gathers on it: scatter, break, follow, attract, and an operator and a look of its own |
 

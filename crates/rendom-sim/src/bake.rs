@@ -2,12 +2,12 @@
 
 use crate::grid::{Distances, Grid};
 use crate::plan::{Plan, Simulation, simulations, words};
-use crate::solver::{State, World};
-use crate::stored::{FIELD, Field, MANIFEST, Manifest, Part, SCHEMA, belongs, home, second};
+use crate::solver::{Hit, State, World};
+use crate::stored::{FIELD, Field, Hits, MANIFEST, Manifest, Part, SCHEMA, belongs, home, second};
 use crate::{LONGEST, SOLVER, STEP, STRETCH};
 use rendom_cache::{About, Reader, Writer, put};
 use rendom_core::{Column, Digest, Error, FilmTime, Name, Table, Tick};
-use rendom_scene::Scene;
+use rendom_scene::{Scene, TABLE_BIN_SCHEMA, TableFile, TableMaker};
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -54,8 +54,12 @@ pub struct Outcome {
     pub kept: usize,
     /// Everything rests at the end.
     pub rests: bool,
+    /// Pieces that still moved when it ended: they stand still from then on, as if held.
+    pub moving: usize,
     /// Pieces that fell below everything.
     pub lost: usize,
+    /// The tables of hits, one for each object, for dust and sparks.
+    pub hits: Vec<Hits>,
     /// Bytes on the disk.
     pub bytes: u64,
     /// Seconds of work.
@@ -66,6 +70,8 @@ pub struct Outcome {
 const OLD: Duration = Duration::from_secs(600);
 /// Work for one piece and one second of film, in seconds. Measured with 10,000 stones falling into a heap.
 const WORK: f64 = 1.5e-4;
+/// So many times that, as long as mortar has to be broken.
+const IN_MORTAR: f64 = 2.0;
 const MAKER: &str = SOLVER;
 
 /// What the bake of a simulation would cost, and whether it is needed. Nothing is written and no card is asked.
@@ -90,7 +96,7 @@ fn say(simulation: &Simulation, plan: &Plan, up_to_date: bool) -> Said {
         obstacles: plan.obstacles.len(),
         field: plan.field.is_some(),
         seconds,
-        work_seconds: 0.5 + WORK * pieces as f64 * seconds,
+        work_seconds: 0.5 + WORK * if simulation.fall.mortar > 0.0 { IN_MORTAR } else { 1.0 } * pieces as f64 * seconds,
         bytes: (28 * (ticks / STEP) as u64 + 84 * seconds.ceil() as u64) * pieces as u64,
         up_to_date,
     }
@@ -116,7 +122,9 @@ fn current(
         let n = n.take_while(|other| other.file != part.file).count();
         manifest.stretches.get(n).is_some_and(|source| whole(&home, part, *source))
     };
-    Ok(manifest.parts.iter().all(own).then_some(manifest))
+    let hits = |hits: &Hits| std::fs::read(home.join(&hits.file)).is_ok_and(|bytes| Digest::of(&bytes) == hits.digest);
+    let good = manifest.parts.iter().all(own) && manifest.hits.iter().all(hits);
+    Ok(good.then_some(manifest))
 }
 
 /// Is a stored second there, with every frame in it good?
@@ -188,11 +196,13 @@ fn one<'d>(
         asked: simulation.fall.seconds,
         length: Tick(0),
         rests: false,
+        moving: 0,
         lost: 0,
         pieces: plan.starts.len(),
         field,
         stretches: Vec::new(),
         parts: Vec::new(),
+        hits: Vec::new(),
     };
     let stretches: Vec<(Digest, Tick, i64)> = ends(simulation.fall.seconds)
         .enumerate()
@@ -239,7 +249,9 @@ fn one<'d>(
         }
     }
     manifest.rests = state.rests();
+    manifest.moving = state.moving();
     manifest.lost = state.lost(&plan);
+    manifest.hits = join_hits(&home, &plan, &manifest)?;
     put(&home.join(MANIFEST), &manifest.bytes())?;
     clean(&home, &manifest);
     if manifest.lost > 0 {
@@ -269,7 +281,9 @@ fn outcome(home: &Path, manifest: &Manifest, calculated: usize, start: Instant, 
         calculated,
         kept: manifest.stretches.len() - calculated,
         rests: manifest.rests,
+        moving: manifest.moving,
         lost: manifest.lost,
+        hits: manifest.hits.clone(),
         bytes,
         work_seconds: start.elapsed().as_secs_f64(),
     }
@@ -308,6 +322,65 @@ fn file_name(object: &Name, n: usize, source: Digest) -> String {
     format!("{}.{n:03}.{}.bake", object.as_str().replace('/', "~"), short(source))
 }
 
+fn hits_name(object: &Name, n: usize, source: Digest) -> String {
+    format!("{}.{n:03}.{}.hits", object.as_str().replace('/', "~"), short(source))
+}
+
+/// Hits as a table that `rendom table` and the makers of tables read. `tick` counts from the beginning.
+fn hits_file(plan: &Plan, hits: Table, source: Digest) -> TableFile {
+    let burst = [("burst", plan.fall.burst), ("mortar", plan.fall.mortar)];
+    TableFile {
+        schema: TABLE_BIN_SCHEMA.into(),
+        maker: TableMaker {
+            script: "rendom bake".into(),
+            parameters: burst.map(|(name, value)| (name.to_owned(), f64::from(value).into())).into(),
+            digest: source,
+        },
+        columns: hits,
+    }
+}
+
+/// The hits of one object out of those of all.
+fn hits_of(plan: &Plan, rows: &std::ops::Range<usize>, hits: &[(i64, Hit)]) -> Table {
+    let own: Vec<&(i64, Hit)> = hits.iter().filter(|(_, hit)| rows.contains(&(hit.stone as usize))).collect();
+    Table::default()
+        .with("tick", Column::I32(own.iter().map(|(tick, _)| *tick as i32).collect()))
+        .with("place", Column::Vec3(own.iter().map(|(_, hit)| hit.place).collect()))
+        .with("strength", Column::F32(own.iter().map(|(_, hit)| hit.strength).collect()))
+        .with("speed", Column::F32(own.iter().map(|(_, hit)| hit.speed).collect()))
+        .with("stone", Column::U32(own.iter().map(|(_, hit)| plan.ids[hit.stone as usize]).collect()))
+}
+
+/// One table for each object out of those of the seconds.
+fn join_hits(home: &Path, plan: &Plan, manifest: &Manifest) -> Result<Vec<Hits>, Error> {
+    let all = plan.objects.iter().map(|(object, _)| {
+        let mut joined = hits_of(plan, &(0..0), &[]);
+        for (n, source) in manifest.stretches.iter().enumerate() {
+            let one = TableFile::read_file(home.join(hits_name(object, n, *source)))?.columns;
+            for (name, column) in &mut joined.columns {
+                append(column, &one.columns[name]);
+            }
+        }
+        let rows = joined.i32s("tick").map_or(0, <[i32]>::len);
+        let bytes = hits_file(plan, joined, manifest.source).to_rtab_bytes()?;
+        let digest = Digest::of(&bytes);
+        let file = format!("{}.hits.{}.rtab", object.as_str().replace('/', "~"), short(digest));
+        put(&home.join(&file), &bytes)?;
+        Ok(Hits { object: object.clone(), file, digest, rows })
+    });
+    all.collect()
+}
+
+fn append(to: &mut Column, more: &Column) {
+    match (to, more) {
+        (Column::I32(to), Column::I32(more)) => to.extend(more),
+        (Column::U32(to), Column::U32(more)) => to.extend(more),
+        (Column::F32(to), Column::F32(more)) => to.extend(more),
+        (Column::Vec3(to), Column::Vec3(more)) => to.extend(more),
+        _ => unreachable!("tables of hits have the same columns"),
+    }
+}
+
 fn state_name(n: usize, source: Digest) -> String {
     format!("{n:03}.{}.state", short(source))
 }
@@ -320,6 +393,10 @@ fn world_name(n: usize, source: Digest) -> String {
 fn stored_second(home: &Path, plan: &Plan, n: usize, source: Digest) -> Option<(Vec<Part>, State)> {
     let open = |path: &Path| Reader::open(std::fs::File::open(path).ok()?, source).ok();
     let state = State::from_table(&open(&home.join(state_name(n, source)))?.stored(0).ok()?)?;
+    let hits = |(object, _): &(Name, usize)| TableFile::read_file(home.join(hits_name(object, n, source))).is_ok();
+    if !plan.objects.iter().all(hits) {
+        return None;
+    }
     let parts = plan.objects.iter().map(|(object, _)| {
         let file = file_name(object, n, source);
         let mut reader = open(&home.join(&file))?;
@@ -362,10 +439,14 @@ fn calculate(
         writers.push(Writer::new(about(object.clone(), source, first), &ids)?);
     }
     let before = state.shown.clone();
+    let mut hits: Vec<(i64, Hit)> = Vec::new();
     for frame in 0..=ticks / STEP {
         // both ends of a second are stored, so that a moment needs one file only
         if frame > 0 {
-            world.advance(state);
+            let end = first.0 + frame * STEP;
+            let mut new: Vec<(i64, Hit)> = world.advance(state).into_iter().map(|hit| (end - hit.ago, hit)).collect();
+            new.sort_by_key(|(tick, hit)| (*tick, hit.stone));
+            hits.extend(new);
         }
         for (writer, rows) in writers.iter_mut().zip(&rows) {
             let (place, turn) = (&state.shown.0[rows.clone()], &state.shown.1[rows.clone()]);
@@ -381,6 +462,10 @@ fn calculate(
         Ok(Part { object: object.clone(), file, identity })
     });
     let parts = written.collect::<Result<_, Error>>()?;
+    for ((object, _), rows) in plan.objects.iter().zip(&rows) {
+        let table = hits_file(plan, hits_of(plan, rows, &hits), source);
+        put(&home.join(hits_name(object, n, source)), &table.to_rtab_bytes()?)?;
+    }
     state.note_still(&before, world);
     // what comes loose no more needs nothing to go on from
     if !state.rests() {
@@ -409,6 +494,10 @@ fn object_of(plan: &Plan) -> Name {
 /// Takes away what no longer belongs to the bake. Only files with our own endings are touched.
 fn clean(home: &Path, manifest: &Manifest) {
     let mut good: BTreeSet<String> = manifest.parts.iter().map(|part| part.file.clone()).collect();
+    good.extend(manifest.hits.iter().map(|hits| hits.file.clone()));
+    for (n, own) in manifest.stretches.iter().enumerate() {
+        good.extend(manifest.hits.iter().map(|hits| hits_name(&hits.object, n, *own)));
+    }
     let states = manifest.stretches.iter().enumerate();
     good.extend(states.map(|(n, own)| state_name(n, *own)));
     if let (false, Some(last)) = (manifest.rests, manifest.stretches.last()) {
@@ -417,7 +506,7 @@ fn clean(home: &Path, manifest: &Manifest) {
     good.extend(manifest.field.iter().map(|field| format!("field.{}.grid", short(field.grid))));
     for file in std::fs::read_dir(home).into_iter().flatten().flatten() {
         let name = file.file_name().to_string_lossy().into_owned();
-        let ours = [".bake", ".state", ".world", ".grid"].iter().any(|end| name.ends_with(end));
+        let ours = [".bake", ".state", ".world", ".grid", ".hits", ".rtab"].iter().any(|end| name.ends_with(end));
         let age = file.metadata().ok().and_then(|data| data.modified().ok()?.elapsed().ok());
         let half = name.starts_with('.') && name.ends_with(".half") && age.is_some_and(|age| age > OLD);
         if half || ours && !good.contains(&name) {

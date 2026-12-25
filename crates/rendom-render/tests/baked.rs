@@ -1,10 +1,11 @@
 //! Frames of a pile read from its bake: the same in any order and from two renderers, and never without it.
 
+use rendom_core::time::sample_tick;
 use rendom_core::{Digest, Error, FilmTime};
 use rendom_gpu::{Device, DeviceOptions};
-use rendom_render::{Film, Quality, Renderer, field::Field};
-use rendom_scene::Scene;
-use rendom_sim::{Distances, bake};
+use rendom_render::{ENGINE, Film, FrameInputs, Quality, Renderer, field::Field};
+use rendom_scene::{Build, Scene, state_at};
+use rendom_sim::{Bake, Distances, bake, open};
 use serde_json::json;
 use std::path::Path;
 use std::sync::{LazyLock, Mutex};
@@ -118,4 +119,143 @@ fn the_light_of_a_pile_that_lies_still_is_kept_and_changes_no_bit() {
     let (without, none) = draw(&gpu, film, &frames, 0);
     assert!(read > 0 && none == 0, "{read} and {none}");
     assert_eq!(with, without);
+}
+
+/// What the queue keeps of these frames, and what they show.
+fn seen(gpu: &Device, film: Film, frames: &[u32]) -> Vec<(u32, Digest, Digest)> {
+    let quality = Quality { size: [180, 320], samples: 4, ..Quality::named("draft").unwrap() };
+    let renderer = Renderer::new(gpu, film, &quality).unwrap();
+    let inputs = FrameInputs {
+        frame: 0,
+        scene: film.scene,
+        time: film.time,
+        shaders: renderer.shaders(),
+        quality: &quality,
+        caches: renderer.caches(),
+        engine: ENGINE,
+        tracing: "",
+    };
+    let identities = inputs.identities(0..288).unwrap();
+    let pictures = draw(gpu, film, frames, u32::MAX).0;
+    pictures.into_iter().map(|(frame, picture)| (frame, identities[frame as usize], picture)).collect()
+}
+
+/// Up to the moment `at` nobody reads the store, and behind the later of two ends the pile lies as it lay.
+#[test]
+fn a_moved_fall_leaves_the_frames_before_it_and_the_pile_after_it_current() {
+    let (scene, time) = film(false);
+    let mut later = scene.clone();
+    let Build::Pieces { operators, .. } = &mut later.objects[2].build else { unreachable!() };
+    let at = operators.nodes[0].set.values_mut().find(|value| **value == rendom_motion::Value::Number(0.5)).unwrap();
+    // 3 frames
+    *at = rendom_motion::Value::Number(0.625);
+    let mut ask = |_| -> Result<Box<dyn Distances>, Error> { panic!("flat ground needs no card") };
+    let mut frames = Vec::new();
+    let mut films = Vec::new();
+    for scene in [&scene, &later] {
+        let folder = tempfile::tempdir().unwrap();
+        let done = bake(scene, &time, folder.path(), None, &mut ask, &mut |_| {}).unwrap().remove(0);
+        let end = 15 + (done.seconds * 24.0).ceil() as u32;
+        // the last frames of the script, the first of the fall, and the pile
+        frames = (9..18).chain([30]).chain(end..end + 3).collect();
+        films.push((scene, folder));
+    }
+    let bakes: Vec<Bake> = films.iter().map(|(scene, folder)| open(scene, &time, folder.path()).unwrap().bakes()[0].clone()).collect();
+    assert_eq!(bakes[0].digest, bakes[1].digest, "a moved moment keeps the bake");
+    let gpu = GPU.lock().unwrap_or_else(|broken| broken.into_inner());
+    let [before, after] = [0, 1].map(|i| {
+        let (scene, folder) = &films[i];
+        seen(&gpu, Film { scene, time: &time, folder: folder.path() }, &frames)
+    });
+    let mut outdated = Vec::new();
+    for ((frame, a, shown), (_, b, now)) in before.iter().zip(&after) {
+        assert!(a != b || shown == now, "frame {frame} is wrongly current");
+        if a != b {
+            outdated.push(*frame);
+        }
+    }
+    // frame 12 opens at 0.5 s, and its later samples fall already; at 0.625 s frame 15 does the same
+    assert_eq!(outdated, [12, 13, 14, 15, 16, 17, 30]);
+}
+
+#[test]
+fn another_bake_is_no_matter_of_the_frames_before_it_and_the_order_of_the_text_of_none() {
+    let (mut scene, time) = film(false);
+    let quality = Quality::named("draft").unwrap();
+    let ask = |scene: &Scene, bakes: &[Bake]| {
+        let inputs = FrameInputs { frame: 0, scene, time: &time, shaders: &[], quality: &quality, caches: bakes, engine: ENGINE, tracing: "" };
+        inputs.identities(0..288).unwrap()
+    };
+    let bake = |text: &[u8]| Bake {
+        digest: Digest::of(text),
+        at: rendom_core::Tick(24_000),
+        end: rendom_core::Tick(96_000),
+        objects: vec![rendom_core::Name::new("stones").unwrap()],
+    };
+    let first = ask(&scene, &[bake(b"a")]);
+    let other = ask(&scene, &[bake(b"b")]);
+    let outdated: Vec<usize> = (0..288).filter(|i| first[*i] != other[*i]).collect();
+    assert_eq!(outdated, (12..288).collect::<Vec<_>>());
+
+    let folder = tempfile::tempdir().unwrap();
+    let mut dry = |_| -> Result<Box<dyn Distances>, Error> { panic!("flat ground needs no card") };
+    rendom_sim::bake(&scene, &time, folder.path(), None, &mut dry, &mut |_| {}).unwrap();
+    let bakes = open(&scene, &time, folder.path()).unwrap().bakes().to_vec();
+    let first = ask(&scene, &bakes);
+    scene.objects.reverse();
+    let turned = open(&scene, &time, folder.path()).expect("the bake still belongs to the scene");
+    assert_eq!(turned.bakes(), bakes);
+    assert_eq!(ask(&scene, turned.bakes()), first);
+}
+
+/// Halves every half second.
+const COOL: &str = "CoolOut cool(CoolIn my) { return { exp2(-float(max(my.tick - my.at, 0)) / 24000.0) }; }
+";
+const GLOW: &str = "import film;
+import hit;
+import names;
+Surface film_surface(Hit hit, float pixel, FilmMoment moment)
+{
+    Surface s = plainSurface(float3(0.0), 1.0, hit.normal);
+    s.glow = float3(piece_heat(hit));
+    return s;
+}
+";
+
+/// The places come from the store, the heat from an operator of the film: it goes on after the stones have come loose.
+#[test]
+fn stones_that_glow_go_on_cooling_while_they_fall() {
+    let (mut scene, time) = film(false);
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("cool.slang"), COOL).unwrap();
+    std::fs::write(folder.path().join("glow.slang"), GLOW).unwrap();
+    let mut text = serde_json::to_value(&scene).unwrap();
+    text["film"]["operators"] = json!([{"name": "cool", "about": "cools", "file": "cool.slang", "reads": [],
+        "writes": [{"name": "heat", "kind": "f32"}], "parameters": {"at": "time"}}]);
+    let stones = text["objects"].as_array_mut().unwrap().iter_mut().find(|o| o["name"] == "stones").unwrap();
+    stones["look"] = json!("hot");
+    stones["build"]["operators"] = json!([{"name": "cooling", "operator": "cool", "set": {"at": 0}},
+        {"name": "crash", "operator": "simulate", "inputs": ["cooling"], "set": {"at": 0.5, "burst": 2}}]);
+    text["looks"] = json!({"hot": {"kind": "material.film", "surface": "glow.slang"}, "stone": {"kind": "material.slate"},
+        "night": {"kind": "light.sky", "values": {"low": [0, 0, 0], "high": [0, 0, 0]}},
+        "finish": {"kind": "picture.finish", "values": {"bounces": 0}}});
+    scene = Scene::read("scene.json", &text.to_string()).unwrap();
+    let film = Film { scene: &scene, time: &time, folder: folder.path() };
+    let gpu = GPU.lock().unwrap_or_else(|broken| broken.into_inner());
+    let mut ask = |_| -> Result<Box<dyn Distances>, Error> { panic!("flat ground needs no card") };
+    bake(&scene, &time, folder.path(), None, &mut ask, &mut |_| {}).unwrap();
+    let quality = Quality { size: [180, 320], samples: 4, ..Quality::named("draft").unwrap() };
+    let mut renderer = Renderer::new(&gpu, film, &quality).unwrap();
+    // it comes loose at frame 12
+    for frame in [5_i64, 13, 20, 36] {
+        let started = renderer.start(frame as u32).unwrap();
+        let drawn = renderer.finish(started).unwrap();
+        let open = time.rate.frame_to_tick(frame);
+        let state = state_at(&scene, &time.strikes, open).unwrap();
+        let length = time.rate.shutter(frame, state.shutter);
+        let heat = (0..4).map(|s| (-sample_tick(open, length, s).0 as f64 / 24_000.0).exp2()).sum::<f64>() / 4.0;
+        let picture = drawn.frame.color().unwrap().image();
+        let most = picture.pixels().as_f32().unwrap().iter().copied().fold(0.0, f32::max);
+        assert!((f64::from(most) - heat).abs() < 1e-5, "frame {frame}: {most} for {heat}");
+    }
 }

@@ -19,17 +19,19 @@ pub mod grid;
 pub mod plan;
 #[cfg(feature = "solver")]
 mod solver;
+#[cfg(feature = "solver")]
+mod mortar;
 pub mod stored;
 
 #[cfg(feature = "solver")]
 pub use bake::{Outcome, Said, bake, estimate};
 pub use grid::Distances;
 pub use plan::{Simulation, simulations};
-pub use stored::{Baked, open};
+pub use stored::{Bake, Baked, Hits, open};
 
 /// Raise it when the solver, or a value it is run with, gives other places for the same start. A
 /// test holds the places of a small pile and fails when this was forgotten.
-pub const SOLVER: &str = "rendom-sim 1, rapier 0.36.1";
+pub const SOLVER: &str = "rendom-sim 3, rapier 0.36.1";
 /// Ticks from one stored frame to the next: 48 a second.
 pub const STEP: i64 = 1_000;
 /// Ticks of a stretch.

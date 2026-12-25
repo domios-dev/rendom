@@ -4,7 +4,7 @@ use crate::bake::Baker;
 use crate::error::{of_card, of_image, refused};
 use crate::memory::{Keeper, Plan, Remembered, Taken};
 use crate::parts::{Asked, Film, Moment, Parts, Pieces, World, card_tick};
-use crate::points;
+use crate::points::{self, Drawing, Points};
 use crate::quality::Quality;
 use crate::shaders::Shaders;
 use crate::values::{Values, buffer_name};
@@ -16,6 +16,7 @@ use rendom_graph::{BufferId, Graph as Passes, Readback, Report, Runner};
 use rendom_image::{ColorSpace, Frame, FrameMetadata, Image, ImageDescriptor, Layer, PixelFormat};
 use rendom_look::{Sums, styles::Kept};
 use rendom_scene::{FrameState, state_at};
+use rendom_sim::Bake;
 
 /// `Params` in `layers.slang`.
 #[repr(C)]
@@ -34,9 +35,10 @@ pub struct Renderer<'a> {
     world: World,
     values: Values,
     parts: Parts<'a>,
+    points: Option<Points>,
     layers: Kernel,
     shaders: Vec<(String, Digest)>,
-    caches: Vec<Digest>,
+    caches: Vec<Bake>,
     keeper: Keeper,
     baker: Baker,
 }
@@ -94,6 +96,7 @@ impl<'a> Renderer<'a> {
         let mut world = World::new(&shaders, film.scene)?;
         world.attach(film.scene, &baked);
         let parts = parts(&mut shaders, &world, film)?;
+        let points = Points::new(&mut shaders, film)?;
         Ok(Self {
             keeper: Keeper::new(gpu, film, &world)?,
             baker: Baker::new(gpu),
@@ -103,9 +106,10 @@ impl<'a> Renderer<'a> {
             runner: Runner::new(gpu),
             world,
             parts,
+            points,
             layers: shaders.kernel(&shaders.engine("layers.slang"))?,
             shaders: shaders.files(),
-            caches: baked.identities().to_vec(),
+            caches: baked.bakes().to_vec(),
         })
     }
 
@@ -115,7 +119,7 @@ impl<'a> Renderer<'a> {
     }
 
     /// The stored simulations in use, for [`crate::FrameInputs::caches`].
-    pub fn caches(&self) -> &[Digest] {
+    pub fn caches(&self) -> &[Bake] {
         &self.caches
     }
 
@@ -179,6 +183,13 @@ impl<'a> Renderer<'a> {
         let kept = last.map(|last| last.keep(&mut passes, self.quality.size));
         let mut layers = None;
         let close = open + length;
+        let mut drawing = match &self.points {
+            Some(points) => {
+                let shutter = (open, length);
+                Some(points.begin(&mut passes, &self.parts.look, &first, shutter, rounds, size)?)
+            }
+            None => None,
+        };
         self.parts
             .geometry
             .begin(&mut passes, self.film, open, close)?;
@@ -218,13 +229,16 @@ impl<'a> Renderer<'a> {
                 sample,
                 size: self.quality.size,
             };
-            let hits = self.sample(&mut passes, rest, sums, kept, &moment, &mut plan)?;
+            let hits = self.sample(&mut passes, rest, sums, kept, &moment, &mut plan, &mut drawing)?;
             if sample == 0 {
                 layers = Some(self.layers(&mut passes, hits, &moment));
             }
         }
         let (ids, depth) = layers.expect("Quality::check asks for one sample at least");
         let asked = self.parts.geometry.end(&mut passes);
+        if let (Some(points), Some(drawing)) = (&self.points, &drawing) {
+            points.end(&mut passes, drawing, sums, size);
+        }
         let finished = self
             .parts
             .look
@@ -275,6 +289,7 @@ impl<'a> Renderer<'a> {
     }
 
     /// The passes of one sample, added to the sum. Gives the hits of the camera's rays.
+    #[allow(clippy::too_many_arguments)]
     fn sample(
         &mut self,
         passes: &mut Passes,
@@ -283,6 +298,7 @@ impl<'a> Renderer<'a> {
         kept: Option<Kept>,
         moment: &Moment,
         plan: &mut Plan,
+        drawing: &mut Option<Drawing>,
     ) -> Result<BufferId, Error> {
         let taken = self.runner.temporary_bytes();
         let (sample, pixels) = (moment.sample as usize, moment.pixels());
@@ -326,10 +342,8 @@ impl<'a> Renderer<'a> {
         {
             geometry.only_landed(true);
             let size = rendom_look::bake_size(bound.cells.count);
-            let cells = Asked {
-                geometry: &**geometry,
-                moment: &Moment { size, ..*moment },
-            };
+            let cells_moment = Moment { size, ..*moment };
+            let cells = Asked::new(&**geometry, &cells_moment);
             passes.fill(bound.baked.light, 0);
             let mut state = moment.state.clone();
             let layers: &[f32] = if bound.baked.dawn {
@@ -359,13 +373,20 @@ impl<'a> Renderer<'a> {
             }
             geometry.only_landed(false);
         }
+        let catch = match (&self.points, &*drawing) {
+            (Some(points), Some(drawing)) => points.catch(drawing, moment.sample),
+            _ => None,
+        };
         let asked = Asked {
-            geometry: &**geometry,
-            moment,
+            catch: catch.as_ref(),
+            ..Asked::new(&**geometry, moment)
         };
         let baked = bound.map(|(_, bound)| bound.baked);
         let seen = look.sample_with(passes, &at, rest, sums, &asked, memory, baked)?;
         look.add(passes, &seen, sums, &at)?;
+        if let (Some(points), Some(drawing), Some(catch)) = (&self.points, drawing, catch) {
+            points.draw(passes, drawing, moment, &**geometry, &seen, memory, catch)?;
+        }
         if let (Some(last), Some(kept)) = (last, kept) {
             last.gather(passes, &at, &seen, rest, kept);
         }

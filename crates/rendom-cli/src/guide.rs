@@ -134,6 +134,18 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/fog.png"),
     },
     Topic {
+        name: "dust",
+        summary: "Millions of lit points in the air: dust, snow, sparks, embers, spray",
+        markdown: include_str!("../../../docs/guide/dust.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/dust.png"),
+    },
+    Topic {
+        name: "backlight",
+        summary: "Moon behind a tower, shafts in fog, edges, lights that find a thing",
+        markdown: include_str!("../../../docs/guide/backlight.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/backlight.png"),
+    },
+    Topic {
         name: "finish",
         summary: "Tone curve, exposure, contrast, bloom, grain, calm sampling",
         markdown: include_str!("../../../docs/guide/finish.md"),
@@ -300,7 +312,11 @@ pub fn overview(json_mode: bool) -> Output {
             };
             grouped.entry(noun).or_default().push(rest);
         }
-        for (noun, verbs) in grouped {
+        // those with nothing after their name share the first line
+        let (alone, more): (Vec<_>, Vec<_>) = grouped.into_iter().partition(|(_, verbs)| verbs[..] == ["(run)"]);
+        let alone: Vec<String> = alone.iter().map(|(noun, _)| format!("rendom {noun}")).collect();
+        writeln!(text, "  {}", alone.join(", ")).ok();
+        for (noun, verbs) in more {
             writeln!(text, "  rendom {:<12} {}", noun, verbs.join(", ")).ok();
         }
     }

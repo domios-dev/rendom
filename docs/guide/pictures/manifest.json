@@ -1,4 +1,10 @@
 {
+  "backlight": {
+    "bytes": 59908,
+    "example_sha256": "f428c24c8c8658f505d77dd9c12827c92a34d48763628e279eb29ef8c93ebcd0",
+    "height": 347,
+    "width": 195
+  },
   "breaking": {
     "bytes": 45462,
     "example_sha256": "ff59dc9762f86418f73819686536a5fdf5b59090bb2c7ae9cf1b9c4bd37d0779",
@@ -22,6 +28,12 @@
     "example_sha256": "e2d1d3d3845de660080e3a60dae98de46e8904b607d1ca46d584411bad21012b",
     "height": 290,
     "width": 540
+  },
+  "dust": {
+    "bytes": 60659,
+    "example_sha256": "f18e18bd3e9a5a1d0940539be5ef58ce7127ca93d0295579f1b4ee99f9e562b3",
+    "height": 251,
+    "width": 141
   },
   "errors": {
     "bytes": 30693,
@@ -108,8 +120,8 @@
     "width": 332
   },
   "simulate": {
-    "bytes": 55211,
-    "example_sha256": "b3146d4d5f271e759a0e22d39b3d7a8ee9004304566e442ab8064cfaa5bc9e17",
+    "bytes": 52651,
+    "example_sha256": "888e371038f2b5c551ce7c6712ef2879e39a814b6d956ecc1dd0a579f6d6485f",
     "height": 347,
     "width": 195
   },

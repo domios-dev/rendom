@@ -10,11 +10,11 @@ use crate::load::Laid;
 use crate::table::edit_distance;
 use rendom_core::math::{Turn, turn_around};
 use rendom_core::{
-    Error, Failure, FilmTime, FrameRate, Knob, Name, Range, Setting, Strikes, Table, Tick,
+    Column, Error, Failure, FilmTime, FrameRate, Knob, Name, Range, Setting, Strikes, Table, Tick,
     TICKS_PER_SECOND,
 };
 use rendom_layout::{ScreenBox, nearest_names, project_boxes_camera};
-use rendom_motion::evaluate::{engine_operators, pieces_at};
+use rendom_motion::evaluate::{engine_operators, pieces_at, points_at};
 use rendom_motion::operator::{Operator, ParameterKind};
 use rendom_motion::simulate;
 use rendom_scene::{Object, WorldBox, state_at};
@@ -52,6 +52,7 @@ fn default_node_name(op: &str) -> &'static str {
         "follow" => "follow",
         "attract" => "attract",
         "shatter" => "break",
+        "drift" => "wind",
         // objects whose node has the same name fall together, so this one is always the same
         "simulate" => "crash",
         _ => "move",
@@ -857,7 +858,9 @@ fn apply_add_to_part_or_repeat(
 /// `spread`, `offset`, `speed`, `tumble`, `to`, `turn`, `pairs`) live alongside `build` in
 /// `object.motion`, where `rendom-parts` lays them over the table in memory every time the table
 /// is loaded (including `--dry-run`, scaling, and rebuilding via `table make`).
+/// `size`: that of the object in metres, for the air that `drift` fills.
 fn apply_add_to_table_object(
+    size: Option<[f32; 3]>,
     after: &mut Value,
     obj_name: &str,
     op: &Operator,
@@ -885,8 +888,16 @@ fn apply_add_to_table_object(
     {
         node["inputs"] = json!([prev]);
     }
-    if !parsed.op_set.is_empty() {
-        node["set"] = Value::Object(parsed.op_set.clone());
+    let mut op_set = parsed.op_set.clone();
+    if op.name.as_str() == "drift" {
+        // the air is that of the object, and grains vanish in its outer twentieth
+        let size = size.unwrap_or([20.0; 3]);
+        let thin = size.iter().copied().fold(f32::INFINITY, f32::min);
+        op_set.entry("air").or_insert_with(|| round3(size));
+        op_set.entry("edge").or_insert_with(|| clean_number(f64::from((0.05 * thin).clamp(0.001, 1000.0))));
+    }
+    if !op_set.is_empty() {
+        node["set"] = Value::Object(op_set);
     }
     ops_arr.push(node);
 }
@@ -1115,7 +1126,7 @@ pub(crate) fn apply_arrival_for_table_make(
     {
         ops.retain(|n| n.get("name").and_then(Value::as_str) != Some("fly"));
     }
-    apply_add_to_table_object(after, target, &op, "fly", &parsed);
+    apply_add_to_table_object(None, after, target, &op, "fly", &parsed);
 
     let strikes = time_opt.map(|t| t.strikes.clone()).unwrap_or_default();
     let laid_probe = Laid::of_with_tables(after, scene_path, &strikes, in_memory_tables.clone())?;
@@ -1223,7 +1234,8 @@ fn analyze_motion(
     let mut moving_objects: Vec<(&Object, Table, &rendom_motion::Graph)> = Vec::new();
 
     for obj in &objects {
-        let Some((table, graph)) = obj.pieces() else {
+        let points = || obj.points().map(|(table, graph)| (thinned(&table), graph));
+        let Some((table, graph)) = obj.pieces().or_else(points) else {
             continue;
         };
         if graph.nodes.is_empty() || table.rows() == 0 {
@@ -1273,7 +1285,7 @@ fn analyze_motion(
             // For arrival/grow/strike/swap: strictly inside (start, end), or at t==start if start==0 and noise.
             let is_continuous = moving_objects
                 .iter()
-                .any(|(_, _, g)| g.nodes.iter().any(|n| n.operator.as_str() == "noise"));
+                .any(|(_, _, g)| g.nodes.iter().any(|n| matches!(n.operator.as_str(), "noise" | "drift")));
             if is_continuous {
                 t >= win_start && t < win_end
             } else {
@@ -1304,6 +1316,15 @@ fn analyze_motion(
     let boxes_at = |tick: Tick| -> Vec<WorldBox> {
         let mut boxes = Vec::new();
         for (obj, table, graph) in &moving_objects {
+            if table.is_points() {
+                let nows = points_at(table, obj.id(), graph, &time.strikes, tick).unwrap_or_default();
+                boxes.extend(nows.iter().filter(|now| now.radius > 0.0).map(|now| WorldBox {
+                    middle: now.place,
+                    turn: [0.0, 0.0, 0.0, 1.0],
+                    size: [2.0 * now.radius; 3],
+                }));
+                continue;
+            }
             let Ok(rests) = table.pieces(obj.id()) else {
                 continue;
             };
@@ -1451,6 +1472,26 @@ fn analyze_motion(
     Ok((tidy(report), warnings))
 }
 
+/// A few rows out of millions of points: enough to say where they are.
+fn thinned(table: &Table) -> Table {
+    fn some<T: Copy>(values: &[T], step: usize) -> Vec<T> {
+        values.iter().step_by(step).copied().collect()
+    }
+    let step = (table.rows() / 64).max(1);
+    let columns = table.columns.iter().map(|(name, column)| {
+        let column = match column {
+            Column::U32(v) => Column::U32(some(v, step)),
+            Column::I32(v) => Column::I32(some(v, step)),
+            Column::F32(v) => Column::F32(some(v, step)),
+            Column::Vec3(v) => Column::Vec3(some(v, step)),
+            Column::Vec4(v) => Column::Vec4(some(v, step)),
+            Column::Turn(v) => Column::Turn(some(v, step)),
+        };
+        (name.clone(), column)
+    });
+    Table { columns: columns.collect() }
+}
+
 fn classify_screen_box(sb: ScreenBox) -> &'static str {
     if sb.x1 <= 0.0 || sb.x0 >= 100.0 || sb.y1 <= 0.0 || sb.y0 >= 100.0 {
         "no"
@@ -1574,7 +1615,7 @@ fn operator_window(
                 end = Some(if seconds > 0 { (at + seconds).min(film_end) } else { film_end });
                 rest = None;
             }
-            "noise" => {
+            "noise" | "drift" => {
                 start = Some(start.map_or(0, |cur| cur.min(0)));
                 end = Some(film_end);
                 rest = None;
@@ -1761,6 +1802,7 @@ pub fn add(words: &Words) -> Answer {
                 }
                 TargetKind::TableObject(name) => {
                     apply_add_to_table_object(
+                        laid_before.solved.scene.object(name).map(|object| object.size),
                         &mut after,
                         name,
                         &op,
