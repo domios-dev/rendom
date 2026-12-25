@@ -6,7 +6,6 @@ Draw one checked still at any moment with `rendom frame`, and validate whole ren
 
 ```sh gpu
 rendom scene new --name look_demo --by anna
-rendom clock set end 2 --by anna
 rendom scene add keep class=tower size=[10,10,20] on=ground --by anna
 rendom frame --scene scene.json --at 0f --out out/look_0.png
 ```

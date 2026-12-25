@@ -6,7 +6,6 @@ Render draft previews and full-resolution finals from the same `scene.json`, res
 
 ```sh gpu
 rendom scene new --name film_demo --by anna
-rendom clock set end 1 --by anna
 rendom table make keep --builtin wall class=tower size=[9,9,18] on=ground with.thick=1 --scene scene.json --by anna
 rendom scene set looks.slate.preset wet_slate keep.look slate --by anna
 rendom render draft --scene scene.json --range 0f..2f --out out/draft

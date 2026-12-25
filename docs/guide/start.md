@@ -6,7 +6,6 @@ Create `scene.json` in the current folder, add a stone tower, and draw one check
 
 ```sh gpu
 rendom scene new --name demo --by anna
-rendom clock set end 2 --by anna
 rendom scene set looks.stone.kind material.slate --by anna
 rendom scene add keep class=tower size=[10,10,22] on=ground look=stone --by anna
 rendom frame --scene scene.json --at 0f --out out/still.png

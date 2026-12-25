@@ -6,7 +6,6 @@ Light a scene with key light, rim outlines, spotlight cones, and small point lam
 
 ```sh gpu
 rendom scene new --name light_demo --by anna
-rendom clock set end 2 --by anna
 rendom table make keep --builtin round_wall class=tower size=[10,10,20] on=ground --scene scene.json --by anna
 rendom scene set looks.rim.preset silver_rim looks.rim.values.strength 3 looks.rim.values.draw 5 --by anna
 rendom frame --scene scene.json --at 0f

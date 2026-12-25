@@ -6,7 +6,6 @@ Compare looks, knobs, moments, and scene variants side by side with `sheet`, `co
 
 ```sh gpu
 rendom scene new --name sheet_demo --by anna
-rendom clock set end 2 --by anna
 rendom scene set looks.slate.preset wet_slate --by anna
 rendom scene add keep class=tower size=[10,10,22] on=ground look=slate --by anna
 rendom sheet --knob slate.soaked --values 0,0.5,1 --at 0f --out out/soaked.png
