@@ -18,6 +18,7 @@ use rendom_image::{ColorSpace, Frame, FrameMetadata, Image, ImageDescriptor, Lay
 use rendom_look::{Sums, styles::Kept};
 use rendom_scene::{FrameState, state_at};
 use rendom_sim::Bake;
+use std::time::Duration;
 use std::sync::Arc;
 
 /// `Params` in `layers.slang`.
@@ -41,6 +42,7 @@ pub struct Renderer<'a> {
     layers: Kernel,
     shaders: Vec<(String, Digest)>,
     costs: Vec<Cost>,
+    waited: Duration,
     caches: Vec<Bake>,
     pictures: Arc<Pictures>,
     keeper: Keeper,
@@ -102,19 +104,24 @@ impl<'a> Renderer<'a> {
         world.attach(film.scene, &baked);
         let parts = parts(&mut shaders, &world, film)?;
         let points = Points::new(&mut shaders, film)?;
+        let layers = shaders.kernel(&shaders.engine("layers.slang"))?;
+        let values = Values::new(gpu, film, &world, &parts.look.piece_values())?;
+        let keeper = Keeper::new(gpu, film, &world)?;
+        let waited = shaders.wait()?;
         Ok(Self {
-            keeper: Keeper::new(gpu, film, &world)?,
+            keeper,
             baker: Baker::new(gpu),
-            values: Values::new(gpu, film, &world, &parts.look.piece_values())?,
+            values,
             film,
             quality,
             runner: Runner::new(gpu),
             world,
             parts,
             points,
-            layers: shaders.kernel(&shaders.engine("layers.slang"))?,
+            layers,
             shaders: shaders.files(),
-            costs: shaders.costs().to_vec(),
+            costs: shaders.costs(),
+            waited,
             caches: baked.bakes().to_vec(),
             pictures,
         })
@@ -125,9 +132,9 @@ impl<'a> Renderer<'a> {
         &self.shaders
     }
 
-    /// What each shader has cost at the start.
-    pub fn costs(&self) -> &[Cost] {
-        &self.costs
+    /// What each shader has cost at the start, and how long all of them took together, side by side.
+    pub fn costs(&self) -> (&[Cost], Duration) {
+        (&self.costs, self.waited)
     }
 
     /// The stored simulations in use, for [`crate::FrameInputs::caches`].

@@ -20,7 +20,7 @@ use rendom_render::shaders::Cost;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const USAGE: &str = "rendom frame [--scene FILE]... --at 20f|1.5|box.hit+0.2[,...] [--time FILE] \
                      [--quality draft|look|final] [--samples N] [--out FILE] [--linear FILE]";
@@ -126,9 +126,9 @@ impl Asked {
 }
 
 /// What the shaders have cost at the start, and which of them had to be compiled: `25 shaders in 0.2 s, all kept`.
-pub(crate) fn cost_of(costs: &[Cost]) -> String {
+pub(crate) fn cost_of((costs, waited): (&[Cost], Duration)) -> String {
     let seconds = |cost: &Cost| (cost.compile + cost.pipeline).as_secs_f64();
-    let all: f64 = costs.iter().map(seconds).sum();
+    let all = waited.as_secs_f64();
     let mut anew: Vec<&Cost> = costs.iter().filter(|cost| !cost.compiled || !cost.kept).collect();
     let start = format!("{} shaders in {all:.1} s", costs.len());
     if anew.is_empty() {

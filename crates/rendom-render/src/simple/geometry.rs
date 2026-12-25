@@ -50,6 +50,10 @@ impl Compile for With<'_> {
             same
         })
     }
+
+    fn ahead(&mut self, sources: &[&ShaderSource]) {
+        self.shaders.ahead(sources);
+    }
 }
 
 /// The word of the scene for the geometry.

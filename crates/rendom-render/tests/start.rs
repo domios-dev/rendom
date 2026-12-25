@@ -30,7 +30,7 @@ fn start(gpu: &Device, film: &common::film::Film) -> (Duration, Duration, Vec<Co
     let begin = Instant::now();
     let renderer = Renderer::with(gpu, show, &quality, |shaders, world, film| {
         let parts = Parts::simple(shaders, world, film);
-        costs = shaders.costs().to_vec();
+        costs = shaders.costs();
         parts
     });
     let mut renderer = renderer.unwrap();

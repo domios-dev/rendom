@@ -1,9 +1,10 @@
-use crate::device::Core;
+use crate::device::{Core, lock};
 use crate::{Device, Error, Result};
 use ash::vk;
 use rendom_shader::{Layout, ParamKind, Shader, hash, write_atomic};
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// A shader made ready for the card.
@@ -17,9 +18,101 @@ pub(crate) struct KernelInner {
     pub hash: String,
     pub sets: Vec<vk::DescriptorSetLayout>,
     pub pipe_layout: vk::PipelineLayout,
-    pub pipe: vk::Pipeline,
+    made: OnceLock<Made>,
+    thread: Mutex<Option<JoinHandle<Made>>>,
+}
+
+/// A pipeline of the driver.
+#[derive(Clone, Copy)]
+struct Made {
+    pipe: std::result::Result<vk::Pipeline, vk::Result>,
     from_cache: bool,
     time: Duration,
+}
+
+/// What the driver needs for it, also on another thread.
+struct Work {
+    core: Arc<Core>,
+    layout: vk::PipelineLayout,
+    spirv: Arc<[u32]>,
+    entry: std::ffi::CString,
+    file: Option<PathBuf>,
+    old: Vec<u8>,
+    start: Instant,
+}
+
+/// So many shaders at once in the driver: the few large ones of a film beside each other, and cores left for others.
+const AT_ONCE: usize = 6;
+static FREE: (Mutex<usize>, Condvar) = (Mutex::new(AT_ONCE), Condvar::new());
+
+struct Turn;
+
+impl Turn {
+    fn new() -> Self {
+        let mut free = lock(&FREE.0);
+        while *free == 0 {
+            free = FREE.1.wait(free).unwrap_or_else(|e| e.into_inner());
+        }
+        *free -= 1;
+        Self
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        *lock(&FREE.0) += 1;
+        FREE.1.notify_one();
+    }
+}
+
+impl Work {
+    /// # Safety
+    /// The layout is alive and fits the shader.
+    unsafe fn pipeline(self) -> Made {
+        let mut from_cache = false;
+        let dev = &self.core.dev;
+        let mut make = || unsafe {
+            let info = vk::PipelineCacheCreateInfo::default().initial_data(&self.old);
+            let cache = dev.create_pipeline_cache(&info, None)?;
+            let module = dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&self.spirv), None);
+            let made = module.and_then(|m| {
+                let mut whole = vk::PipelineCreationFeedback::default();
+                let mut stage = [vk::PipelineCreationFeedback::default()];
+                let mut feedback = vk::PipelineCreationFeedbackCreateInfo::default()
+                    .pipeline_creation_feedback(&mut whole)
+                    .pipeline_stage_creation_feedbacks(&mut stage);
+                let entry = vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::COMPUTE)
+                    .module(m)
+                    .name(&self.entry);
+                // DISPATCH_BASE: a pass can be cut into parts that keep the thread numbers of the whole
+                let ci = vk::ComputePipelineCreateInfo::default()
+                    .layout(self.layout)
+                    .stage(entry)
+                    .flags(vk::PipelineCreateFlags::DISPATCH_BASE)
+                    .push_next(&mut feedback);
+                let made = dev.create_compute_pipelines(cache, &[ci], None).map(|p| p[0]).map_err(|(_, r)| r);
+                dev.destroy_shader_module(m, None);
+                from_cache = whole
+                    .flags
+                    .contains(vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT);
+                made
+            });
+            let data = dev.get_pipeline_cache_data(cache);
+            dev.destroy_pipeline_cache(cache, None);
+            let made = made?;
+            // A cache that cannot be written only costs time at the next start; the kernel is good.
+            if let (Some(f), Ok(d)) = (&self.file, data)
+                && d != self.old
+            {
+                let digest = hash([&d[..]]);
+                write_atomic(f, &[digest.as_bytes(), &d].concat()).ok();
+            }
+            Ok(made)
+        };
+        let pipe = make();
+        Made { pipe, from_cache, time: self.start.elapsed() }
+    }
 }
 
 pub(crate) fn descriptor(kind: ParamKind) -> Option<vk::DescriptorType> {
@@ -51,6 +144,16 @@ impl Device {
     /// Hands the shader to the driver. The result is kept on disk under the hash of the SPIR-V and the version of the
     /// driver: a new process has it in about a millisecond.
     pub fn kernel(&self, s: &Shader) -> Result<Kernel> {
+        self.make(s, false)
+    }
+
+    /// The same without waiting for the driver, which works on several shaders at once. The first use waits, and tells
+    /// what went wrong; so does [`Kernel::wait`].
+    pub fn kernel_ahead(&self, s: &Shader) -> Result<Kernel> {
+        self.make(s, true)
+    }
+
+    fn make(&self, s: &Shader, later: bool) -> Result<Kernel> {
         let core = &self.0.core;
         core.alive()?;
         let start = Instant::now();
@@ -85,9 +188,8 @@ impl Device {
                 hash: s.hash.clone(),
                 sets: vec![],
                 pipe_layout: vk::PipelineLayout::null(),
-                pipe: vk::Pipeline::null(),
-                from_cache: false,
-                time: Duration::ZERO,
+                made: OnceLock::new(),
+                thread: Mutex::new(None),
             };
             for set in 0..s
                 .layout
@@ -148,56 +250,31 @@ impl Device {
                 )
                 .map_err(err)?;
 
-            let cache = core
-                .dev
-                .create_pipeline_cache(
-                    &vk::PipelineCacheCreateInfo::default().initial_data(&old),
-                    None,
-                )
-                .map_err(err)?;
-            let module = core
-                .dev
-                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&s.spirv), None);
-            let made = module.and_then(|m| {
-                let mut whole = vk::PipelineCreationFeedback::default();
-                let mut stage = [vk::PipelineCreationFeedback::default()];
-                let mut feedback = vk::PipelineCreationFeedbackCreateInfo::default()
-                    .pipeline_creation_feedback(&mut whole)
-                    .pipeline_stage_creation_feedbacks(&mut stage);
-                let entry = vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::COMPUTE)
-                    .module(m)
-                    .name(c"main");
-                let name = std::ffi::CString::new(s.entry.as_str()).unwrap_or_default();
-                // DISPATCH_BASE: a pass can be cut into parts that keep the thread numbers of the whole
-                let ci = vk::ComputePipelineCreateInfo::default()
-                    .layout(k.pipe_layout)
-                    .stage(entry.name(&name))
-                    .flags(vk::PipelineCreateFlags::DISPATCH_BASE)
-                    .push_next(&mut feedback);
-                let r = core
-                    .dev
-                    .create_compute_pipelines(cache, &[ci], None)
-                    .map(|p| p[0])
-                    .map_err(|(_, r)| r);
-                core.dev.destroy_shader_module(m, None);
-                k.from_cache = whole
-                    .flags
-                    .contains(vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT);
-                r
-            });
-            let data = core.dev.get_pipeline_cache_data(cache);
-            core.dev.destroy_pipeline_cache(cache, None);
-            k.pipe = made.map_err(err)?;
-            // A cache that cannot be written only costs time at the next start; the kernel is good.
-            if let (Some(f), Ok(d)) = (file, data)
-                && d != old
-            {
-                let digest = hash([&d[..]]);
-                write_atomic(&f, &[digest.as_bytes(), &d].concat()).ok();
+            let work = Work {
+                core: core.clone(),
+                layout: k.pipe_layout,
+                spirv: s.spirv.clone(),
+                entry: std::ffi::CString::new(s.entry.as_str()).unwrap_or_default(),
+                file,
+                old,
+                start,
+            };
+            if later {
+                let run = move || {
+                    let _turn = Turn::new();
+                    // SAFETY: the kernel lets go of its layout only after this thread has ended.
+                    work.pipeline()
+                };
+                let thread = std::thread::Builder::new().name("driver".into()).spawn(run);
+                k.thread = Mutex::new(Some(thread.map_err(|_| err(vk::Result::ERROR_OUT_OF_HOST_MEMORY))?));
+            } else {
+                k.made.set(work.pipeline()).ok();
             }
-            k.time = start.elapsed();
-            Ok(Kernel(Arc::new(k)))
+            let k = Kernel(Arc::new(k));
+            if !later {
+                k.wait()?;
+            }
+            Ok(k)
         }
     }
 }
@@ -213,20 +290,40 @@ impl Kernel {
     pub fn hash(&self) -> &str {
         &self.0.hash
     }
-    /// Did the driver take it from our file?
-    pub fn from_cache(&self) -> bool {
-        self.0.from_cache
+    /// Until the driver is done.
+    pub fn wait(&self) -> Result<()> {
+        self.0.pipe().map(|_| ())
     }
-    /// How long the driver took.
+    /// Did the driver take it from our file? Waits for it.
+    pub fn from_cache(&self) -> bool {
+        self.0.made().from_cache
+    }
+    /// How long the driver took, the time it had no core for this one included. Waits for it.
     pub fn time(&self) -> Duration {
-        self.0.time
+        self.0.made().time
+    }
+}
+
+impl KernelInner {
+    fn made(&self) -> Made {
+        *self.made.get_or_init(|| {
+            let thread = lock(&self.thread).take();
+            let made = thread.and_then(|thread| thread.join().ok());
+            made.unwrap_or(Made { pipe: Err(vk::Result::ERROR_UNKNOWN), from_cache: false, time: Duration::ZERO })
+        })
+    }
+
+    pub fn pipe(&self) -> Result<vk::Pipeline> {
+        let what = || format!("make a pipeline of {}", self.name);
+        self.made().pipe.map_err(|r| self.core.error(&what(), r))
     }
 }
 
 impl Drop for KernelInner {
     fn drop(&mut self) {
+        let pipe = self.made().pipe.unwrap_or_default();
         unsafe {
-            self.core.dev.destroy_pipeline(self.pipe, None);
+            self.core.dev.destroy_pipeline(pipe, None);
             self.core
                 .dev
                 .destroy_pipeline_layout(self.pipe_layout, None);
