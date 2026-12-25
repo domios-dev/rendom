@@ -230,7 +230,7 @@ fn a_new_time_in_the_clock_makes_the_drawn_frames_out_of_date_that_show_it() {
 
     let moved = clock(&["box.hit", "--at", "1.2"]);
     assert_eq!(moved["data"]["moved"][0]["name"], "box.hit");
-    assert!(moved["data"]["frames_out_of_date"].as_str().unwrap().starts_with("30 of 120 frames, if they are drawn already: 0f..30f"), "{moved}");
+    assert!(moved["data"]["frames_out_of_date"].as_str().unwrap().starts_with("29 of 120 frames, if they are drawn already: 0f..29f"), "{moved}");
     let old = check();
     assert_eq!((old.code, &old.envelope["error"]["code"]), (6, &"film.other_time".into()), "{}", old.envelope);
     assert_eq!((draw(), check().code), (3, 0));

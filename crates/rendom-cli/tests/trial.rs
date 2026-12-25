@@ -365,10 +365,10 @@ fn dry_run_and_status_tell_old_frames_after_a_new_time_and_a_new_scene_without_t
     };
     both([json!(["0f..280f"]), json!([]), json!(["280f..288f"])], "done");
 
-    // 2.5 s is frame 60. Behind the later of both times the stone rests; the second shot begins with frame 96.
+    // 2.5 s is frame 60. The stone sets off half a second before, and at the tick of frame 48 it still waits. Behind the later of both times the stone rests; the second shot begins with frame 96.
     let moved = film.ok("clock set beat --at 3 --by anna");
-    assert_eq!(moved["frames_out_of_date"], "72 of 288 frames, if they are drawn already: 0f..72f");
-    both([json!(["72f..280f"]), json!(["0f..72f"]), json!(["280f..288f"])], "out_of_date");
+    assert_eq!(moved["frames_out_of_date"], "23 of 288 frames, if they are drawn already: 49f..72f");
+    both([json!(["0f..49f", "72f..280f"]), json!(["49f..72f"]), json!(["280f..288f"])], "out_of_date");
     film.ok("clock set beat --at 2.5 --by anna");
     both([json!(["0f..280f"]), json!([]), json!(["280f..288f"])], "done");
 
