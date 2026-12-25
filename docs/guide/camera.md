@@ -1,66 +1,48 @@
 # Camera and Shots
 
-A film is a list of ordered, non-overlapping `shots`. Each shot defines a camera path over time.
+A film is a list of ordered shots that do not overlap. Each shot has a camera. Say what it shall show, and it finds its own place; or give its place yourself.
 
-## Example: two shots with camera motion
+## Example: a camera from wishes
 
-```json scene
-{
-  "schema": "rendom.scene/1",
-  "name": "cam_demo",
-  "frame": [1080, 1920],
-  "seed": 1,
-  "objects": [
-    {"name": "floor", "class": "stage", "size": [40, 40, 0.2], "at": [0, 0, -0.1], "look": "mat", "build": {"kind": "plane"}},
-    {"name": "pillar", "class": "block", "size": [0.8, 0.8, 1.4], "at": [0, 0, 0.7], "look": "mat"}
-  ],
-  "looks": {
-    "mat": {"kind": "material.plain", "values": {"colour": [0.35, 0.38, 0.42], "roughness": 0.8}},
-    "sun": {"kind": "light.key", "values": {"direction": [-0.5, -0.6, 0.62], "colour": [1.0, 0.93, 0.84], "strength": 2.4}}
-  },
-  "shots": [
-    {
-      "name": "wide", "from": 0, "to": 2, "shutter": 0.5,
-      "camera": [
-        {"at": 0, "pos": [0, -10, 2.5], "target": [0, 0, 1.0], "vfov": 34, "focus": 10, "aperture": 0.0, "shift": [0, 0.05], "ease": "smooth"},
-        {"at": 2, "pos": [2, -8, 2.2], "target": [0, 0, 1.0], "vfov": 34}
-      ]
-    },
-    {
-      "name": "close", "from": 2, "to": 4, "shutter": 0,
-      "camera": [
-        {"at": 2, "pos": [0, -5, 1.5], "target": [0, 0, 0.7], "vfov": 30}
-      ]
-    }
-  ]
-}
+```sh
+rendom scene set main.camera '{"eye_z":2.2,"vfov":34,"want":{"cube":{"height":20,"x":60},"horizon_y":45}}' --by anna
+rendom camera solve main
 ```
 
-## Shot keys
+```json expect
+{"ok": true, "command": "camera solve", "data": {"shot": "main", "pos": [0, 0, 0], "target": [0, 0, 0], "vfov": 34, "wishes": [{"what": "cube.height", "asked": 20, "got": 20}]}}
+```
 
-- `name`: unique shot name.
-- `from`, `to`: start and end time (seconds or strike expression). Must satisfy `from < to`.
-- `shutter` (optional, default `0`): fraction of one frame (`0` to `1`) open for motion blur. `0` is no blur; `0.5` is a 180-degree shutter.
-- `camera`: one or more keyframes in strictly increasing `at` order.
+- `want`: one thing or group, and what of the picture it shall take. `height`: how high it is there. `x`: where its middle is. `horizon_y`: where the horizon is, from the top (45 if left out).
+- **The picture runs from 0 to 100**: `x` from left to right, `y` from top to bottom. All commands count so.
+- `eye_z`: height of the camera in metres. `vfov`: how many degrees it sees from bottom to top (30 to 40 is a natural lens). `round` (optional): degrees that it walks round the thing, to the right above zero.
+- Also possible beside `want`: `focus`, `aperture`, `shift`, as below.
 
-## Camera keyframe fields
+**A wish is kept.** If the thing becomes larger, the camera goes back, and it stays as high in the picture. The answer of a change says so (`cameras_moved`, `wishes_kept`). To show the new size, change the wish: `rendom scene set main.camera.want.cube.height 26 --by anna`.
 
-Required:
-- `at`: time in seconds or strike expression (e.g. `0`, `"cut"`, `"box.hit+0.2"`).
-- `pos`: camera position `[x, y, z]` in metres.
-- `target`: point `[x, y, z]` at screen centre (when `shift` is `[0, 0]`). Must not lie straight above or below `pos`.
-- `vfov`: vertical field of view in degrees (`30` to `40` is a natural lens).
+## Example: a camera by numbers, in motion
 
-Optional:
-- `focus` (default `1.0`): sharp focus distance in metres along the view axis.
-- `aperture` (default `0.0`): lens opening diameter in metres. `0` keeps everything sharp (so `focus` has no blur effect when `aperture` is `0`).
-- `shift` (default `[0, 0]`): `[x, y]` shift in shares of picture height. `[0, 0.25]` shows more sky while keeping vertical walls upright.
-- `ease` (default `"line"`): `"line"`, `"hold"`, `"smooth"` (smoothstep), `"in"` (`u^2`), `"out"` (alias `"stop"`), or `"spline"` (monotone cubic).
+```sh
+rendom scene set main.camera '[{"at":0,"pos":[0,-10,2.5],"target":[0,0,1],"vfov":34,"ease":"smooth"},{"at":2,"pos":[2,-8,2.2],"target":[0,0,1],"vfov":34}]' --by anna
+rendom scene set main.camera.0.pos.y -9 main.shutter 0.5 --by anna
+```
 
-## Screen coordinates and framing
+```json expect
+{"ok": true, "command": "scene set", "data": {"cameras_moved": [{"shot": "main", "pos": [[0, -10, 2.5], [0, -9, 2.5]]}]}}
+```
 
-- Screen `x` runs `0` (left) to `1` (right); `y` runs `0` (top) to `1` (bottom). No camera roll.
-- At distance `d` metres, visible height is `H = 2 * d * tan(vfov / 2)` metres, and visible width is `W = H * (frame[0] / frame[1])`.
-  For 9:16 (`[1080, 1920]`) with `vfov = 34` degrees at `d = 8 m`: `H = 4.89 m`, `W = 2.75 m`.
+- `at`: seconds or a strike (`"box.hit+0.2"`), each later than the one before.
+- `pos`: place of the camera. `target`: the point in the middle of the picture, not straight above or below `pos`.
+- `focus` (default `1.0`): metres to what is sharp. `aperture` (default `0`): opening of the lens in metres; at `0` everything is sharp.
+- `shift` (default `[0, 0]`): shares of the picture height; `[0, 0.25]` shows more sky and keeps walls upright.
+- `ease` (default `"line"`): `"line"`, `"hold"`, `"smooth"`, `"in"`, `"out"` (or `"stop"`), `"spline"`.
+- Keys with wishes work too: they hold at their times, and the camera flies between them.
+
+## Shots
+
+`rendom scene add close from=2 to=4 camera.eye_z=1.5 camera.vfov=30 camera.want.cube.height=30 --by anna`
+
+- `from`, `to`: seconds or strikes. `shutter` (default `0`): share of a frame that is open; `0.5` is the usual blur of motion.
+- At `d` metres the picture is `2 * d * tan(vfov / 2)` metres high, and as wide as `frame` says.
 
 Next: `rendom guide time`, `rendom guide looking`.

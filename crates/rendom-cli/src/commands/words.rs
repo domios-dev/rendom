@@ -151,6 +151,11 @@ impl Words {
 
     /// The answer of the command. Each command in its next steps can be run as it stands: it names
     /// the same scene, and the same writer where one is needed.
+    /// A text with commands in it, each with the scene, the times and the writer of this one.
+    pub fn completed(&self, text: &str) -> String {
+        complete(text, self.get("--scene"), self.get("--time"), self.get("--by"))
+    }
+
     pub fn envelope(
         &self,
         command: String,

@@ -309,8 +309,30 @@ fn probe(words: &Words) -> Answer {
         next.extend(probe.next.clone());
         let mut one = tidy(json!(probe));
         if let (Some(one), Some(counts)) = (one.as_object_mut(), counts.as_object()) {
-            one.remove("next");
             one.extend(counts.clone());
+            // What only a picture could tell, and what there is nothing to say about.
+            let empty = |key: &str, value: &Value| match key {
+                "next" | "covered" | "contrast" | "null_because" => true,
+                "first_bad_frame" | "last_bad_frame" => value.is_null(),
+                "maybe_covered_by" => *value == json!([]),
+                _ => false,
+            };
+            one.retain(|key, value| !empty(key, value));
+            let is_person = solved.scene.object(name.as_str()).is_some_and(|object| object.class == "person");
+            let why = match (&words.plain[..], is_person, solved.wanted_subjects.contains(&name)) {
+                ([_, ..], ..) => "you named it",
+                (_, true, _) => "a person is always asked for; name others: rendom probe NAME",
+                (_, _, true) => "the camera of a shot wishes it; name others: rendom probe NAME",
+                _ => "there is no person and no wish, so all but the ground is asked for",
+            };
+            one.insert("why".into(), json!(why));
+            let frames = counts.get("total_frames").unwrap_or(&Value::Null);
+            let moment = match (counts.get("shot").and_then(Value::as_str), words.get("--range")) {
+                (Some(shot), _) => format!("the worst of the {frames} frames of shot {shot}"),
+                (_, Some(range)) => format!("the worst of the {frames} frames of {range}"),
+                _ => "the time you gave".to_owned(),
+            };
+            one.insert("why_this_frame".into(), json!(moment));
         }
         data[name.as_str()] = one;
     }

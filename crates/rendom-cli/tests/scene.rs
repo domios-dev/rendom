@@ -263,6 +263,31 @@ fn what_moved_with_a_change_is_told_with_old_and_new() {
     assert_eq!(entry(&larger["data"]["moved"], "west")["size"][1], json!([10.0, 10.0, 31.25]));
 }
 
+#[test]
+fn a_camera_that_a_change_moves_is_told_and_so_is_a_wish_that_hides_a_new_size() {
+    let film = Film::model();
+    let made = film.ok("scene scale castle 4/3 --by anna");
+    let camera = &made["data"]["cameras_moved"][0];
+    assert_eq!(camera["shot"], "model_shot");
+    let y = |i: usize| camera["pos"][i][1].as_f64().unwrap();
+    assert!((y(0) + 56.22).abs() < 0.01 && (y(1) + 76.29).abs() < 0.01, "{camera}");
+    let note = made["data"]["wishes_kept"][0].as_str().unwrap();
+    assert!(note.contains("1.333 times") && note.contains("castle.height 32"), "{note}");
+
+    // The command of the note shows the new size, and brings the camera nearly back.
+    let line = &note[note.find("rendom scene set").unwrap()..];
+    let wish = film.ok(line);
+    assert_eq!(wish["data"]["changed"][0]["what"], "model_shot.camera.want.castle.height");
+    assert_eq!(wish["data"]["wishes_kept"], Value::Null, "{wish}");
+    let castle = film.ok("probe castle")["data"]["castle"]["screen"].clone();
+    let high = castle["y1"].as_f64().unwrap() - castle["y0"].as_f64().unwrap();
+    assert!((high - 42.7).abs() < 0.2, "{castle}");
+
+    // Nothing is said where no camera moves.
+    let person = film.ok("scene set person.screen.x 72 --by anna");
+    assert_eq!((&person["data"]["cameras_moved"], &person["data"]["wishes_kept"]), (&Value::Null, &Value::Null));
+}
+
 /// Every command with `--by`, one that changes something, on the castle or on the voice.
 const CHANGES: [(&str, bool); 21] = [
     ("scene new --name other --scene other.json", false),

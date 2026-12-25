@@ -549,6 +549,7 @@ pub fn help_by_words(words: &[String], json_mode: bool) -> Output {
             writeln!(text, "  rendom {:<18} {}", cmd.name(), cmd.summary).ok();
         }
         writeln!(text).ok();
+        shared_help(&group, &mut text);
         writeln!(
             text,
             "Run `rendom help <command>` for arguments, example, and errors."
@@ -592,6 +593,52 @@ pub fn help_by_words(words: &[String], json_mode: bool) -> Output {
 }
 
 /// Renders full help for one registered command (arguments with unit & default, example, errors, next).
+/// Flags and errors that all commands which change a scene or a clock have in common. They are
+/// said once, in the help of the noun.
+const SHARED_FLAGS: [&str; 6] = ["--by", "--base-rev", "--expect-rev", "--dry-run", "--scene", "--time"];
+const SHARED_ERRORS: [&str; 6] = [
+    "cli.no_name",
+    "scene.not_found",
+    "scene.conflict",
+    "scene.rev_conflict",
+    "scene.held",
+    "scene.locked",
+];
+
+/// The errors of a command alone, and the names of the flags that it shares with others.
+fn own_and_shared(cmd: &Command) -> (Vec<&'static table::ErrorDoc>, Vec<&'static str>) {
+    let changes = ["scene", "clock"].contains(&cmd.path[0]) && cmd.args.iter().any(|arg| arg.name == "--by");
+    if !changes {
+        return (cmd.errors.iter().collect(), Vec::new());
+    }
+    let own = cmd.errors.iter().filter(|error| !SHARED_ERRORS.contains(&error.code));
+    let shared = cmd.args.iter().map(|arg| arg.name).filter(|name| SHARED_FLAGS.contains(name));
+    (own.collect(), shared.collect())
+}
+
+/// What the commands of one noun share, once.
+fn shared_help(group: &[&'static Command], text: &mut String) {
+    let changing: Vec<&&Command> = group.iter().filter(|cmd| !own_and_shared(cmd).1.is_empty()).collect();
+    if changing.len() < 2 {
+        return;
+    }
+    writeln!(text, "FLAGS OF EVERY CHANGE").ok();
+    for name in SHARED_FLAGS {
+        if let Some(arg) = changing.iter().flat_map(|cmd| cmd.args).find(|arg| arg.name == name) {
+            let label = format!("{} {}", arg.name, arg.value);
+            writeln!(text, "  {label:<17} {} (default: {})", arg.about, arg.default).ok();
+        }
+    }
+    writeln!(text).ok();
+    writeln!(text, "ERRORS OF EVERY CHANGE").ok();
+    for code in SHARED_ERRORS {
+        if let Some(error) = changing.iter().flat_map(|cmd| cmd.errors).find(|error| error.code == code) {
+            writeln!(text, "  {code:<20} exit {}  {}", error.failure.exit_code(), error.when).ok();
+        }
+    }
+    writeln!(text).ok();
+}
+
 pub fn command_help(cmd: &Command, json_mode: bool) -> Output {
     let name = cmd.name();
     let mut text = String::new();
@@ -604,7 +651,12 @@ pub fn command_help(cmd: &Command, json_mode: bool) -> Output {
     if cmd.args.is_empty() {
         writeln!(text, "  (none)").ok();
     } else {
-        for arg in cmd.args {
+        let shared: Vec<&str> = own_and_shared(cmd).1;
+        if !shared.is_empty() {
+            writeln!(text, "  {}", shared.join(" ")).ok();
+            writeln!(text, "    the same in every command: rendom help {}", cmd.path[0]).ok();
+        }
+        for arg in cmd.args.iter().filter(|arg| !shared.contains(&arg.name)) {
             let req = if arg.required { "required" } else { "optional" };
             let label = if arg.value.is_empty() {
                 arg.name.to_owned()
@@ -627,7 +679,11 @@ pub fn command_help(cmd: &Command, json_mode: bool) -> Output {
     writeln!(text, "  -> {}", cmd.example.expect).ok();
     writeln!(text).ok();
     writeln!(text, "ERRORS").ok();
-    for err in cmd.errors {
+    let (own, _) = own_and_shared(cmd);
+    if own.len() < cmd.errors.len() {
+        writeln!(text, "  those of every change: rendom help {}", cmd.path[0]).ok();
+    }
+    for err in own {
         writeln!(
             text,
             "  {:<24} exit {}  {}",
@@ -1139,7 +1195,7 @@ fn list_classes() -> (String, Value, Vec<String>) {
     writeln!(text).ok();
     writeln!(
         text,
-        "Note: rendom frame checks size > 0 today; class ranges are reference limits for scene checks."
+        "Note: outside its range a thing needs size_reason; without it rendom scene check, every scene command that changes something, and drawing a scene with relations refuse it (size.outside_class). Only a scene in plain form is drawn without this check."
     )
     .ok();
     (text, Value::Array(items), vec!["rendom guide sizes".into()])
@@ -1181,7 +1237,7 @@ fn detail_class(name: &str) -> Result<(String, Value, Vec<String>), Error> {
     .ok();
     writeln!(
         text,
-        "  enforced:     rendom frame checks size > 0 today; ranges are reference limits for scene checks."
+        "  enforced:     outside its range a thing needs size_reason; without it rendom scene check, every scene command that changes something, and drawing a scene with relations refuse it (size.outside_class). Only a scene in plain form is drawn without this check."
     )
     .ok();
     let item = json!({
