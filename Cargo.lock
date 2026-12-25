@@ -983,6 +983,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rendom-kit"
+version = "0.1.0"
+dependencies = [
+ "rendom-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rendom-layout"
 version = "0.1.0"
 dependencies = [
