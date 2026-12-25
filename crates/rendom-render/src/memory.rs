@@ -241,7 +241,7 @@ impl Keeper {
     }
 }
 
-/// A digest of where every piece is, or `None` when one of them moves between these ticks. `rest` holds the resting
+/// A digest of where every piece is that light notices, or `None` when one of them moves between these ticks. `rest` holds the resting
 /// pieces of each group.
 fn pieces(
     groups: &[Group],
@@ -253,6 +253,10 @@ fn pieces(
     let close = *ticks.iter().max().expect("a frame has a sample");
     let mut parts: Vec<Vec<u8>> = Vec::new();
     for (group, rest) in groups.iter().zip(rest) {
+        // no kept light has met it, and every sample asks anew whether it stands before what is kept
+        if !group.casts {
+            continue;
+        }
         let motion = Motion::new(&group.table, &group.graph, strikes)?;
         let landed = motion.landed(open, close);
         // which structure a piece lies in decides which box is met first where two touch
@@ -349,6 +353,7 @@ mod tests {
                 table,
                 graph: graph.clone(),
                 first: 0,
+                casts: object.casts,
             })
         });
         let groups: Vec<Group> = groups.collect();

@@ -40,15 +40,24 @@ pub(crate) const CAMERA: u32 = 1;
 pub(crate) const MIRROR: u32 = 2;
 /// Rays towards lights.
 pub(crate) const SHADOW: u32 = 4;
+/// Rays that look for light and make no picture: from a dull surface.
+pub(crate) const LIGHT: u32 = 8;
 
 impl Seen {
     /// The mask of the hardware: a ray passes by what has not its bit.
-    pub(crate) const fn bits(self) -> u32 {
-        match self {
-            Self::Both => CAMERA | MIRROR | SHADOW,
-            Self::Direct => CAMERA | SHADOW,
+    pub(crate) const fn bits(self, casts: bool) -> u32 {
+        let eyes = match self {
+            Self::Both => CAMERA | MIRROR,
+            Self::Direct => CAMERA,
             Self::Mirror => MIRROR,
-        }
+        };
+        // what only a mirror shows casts no shadow; what no mirror shows gives nothing to the light of a dull face
+        let light = match self {
+            Self::Both => SHADOW | LIGHT,
+            Self::Direct => SHADOW,
+            Self::Mirror => LIGHT,
+        };
+        if casts { eyes | light } else { eyes }
     }
 }
 
@@ -62,6 +71,8 @@ pub struct Pieces<'a> {
     pub stone: Option<Stone>,
     /// Which rays meet them.
     pub seen: Seen,
+    /// Does light notice them? `false`: neither shadow rays nor those from dull surfaces meet them.
+    pub casts: bool,
 }
 
 /// The flat top of an object's box. It is met from both sides, its normal points up.
@@ -83,14 +94,14 @@ impl Plane {
             object: object.0,
             turn,
             size,
-            seen: Seen::Both.bits(),
+            seen: Seen::Both.bits(true),
         }
     }
 
-    /// The same plane for some rays only.
-    pub fn seen_by(self, seen: Seen) -> Self {
+    /// The same plane for some rays only. `casts`: does light notice it, as in [`Pieces::casts`]?
+    pub fn seen_by(self, seen: Seen, casts: bool) -> Self {
         Self {
-            seen: seen.bits(),
+            seen: seen.bits(casts),
             ..self
         }
     }

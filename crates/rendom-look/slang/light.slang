@@ -55,6 +55,7 @@ void main(uint3 id : SV_DispatchThreadID)
     uint at = index_of(id.xy), first = at * frame.places;
     if (rays[at].farthest <= 0.0) return;
     Ray ray = rays[at];
+    ray.travelled = abs(ray.travelled);
     Path path = paths[at];
     running = runs(path.soft);
     path.soft = abs(path.soft);
@@ -176,5 +177,9 @@ void main(uint3 id : SV_DispatchThreadID)
     }
     if (running) next.soft = running_soft(next.soft);
     paths[at] = next;
-    rays[at] = { off_surface(h, ray.travelled, way), FARTHEST, way, ray.travelled + h.distance };
+    float travelled = ray.travelled + h.distance;
+    // only a mirror shows what light does not notice, and only on paths of which nothing is kept; the sign tells it
+    bool mirror = running && (k.roughness < A_MIRROR || (frame.bounce == 0 && h.row == NO_PIECE));
+    if (frame.unlit != 0 && !mirror) travelled = -travelled;
+    rays[at] = { off_surface(h, ray.travelled, way), FARTHEST, way, travelled };
 }

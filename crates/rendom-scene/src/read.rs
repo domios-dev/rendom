@@ -26,6 +26,7 @@ const OBJECT_KEYS: &[&str] = &[
     "at",
     "yaw",
     "seen",
+    "casts",
     "look",
     "build",
 ];

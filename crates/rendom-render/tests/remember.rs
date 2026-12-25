@@ -198,6 +198,50 @@ fn each_rest_of_a_camera_is_remembered() {
     }
 }
 
+/// Snow that light does not notice falls before stones, window, water and sky. What rests behind it is remembered, and no
+/// frame differs from the same one drawn without a memory. With `casts` true the same snow leaves nothing to remember.
+#[test]
+fn snow_falls_before_what_is_remembered() {
+    let (mut scene, time) = film();
+    let count = 60;
+    let spread = |i: usize, by: usize| ((i * by) % count) as f32 / count as f32 - 0.5;
+    let places: Vec<_> = (0..count)
+        .map(|i| [4.0 * spread(i, 23), 2.0 * spread(i, 37), 3.0 * spread(i, 1)])
+        .collect();
+    let table = json!({"id": {"u32": (1..=count).collect::<Vec<_>>()}, "seed": {"u32": (1..=count).collect::<Vec<_>>()},
+        "rest_place": {"vec3": places}, "full_size": {"vec3": vec![[0.09, 0.09, 0.09]; count]},
+        "fall_speed": {"vec3": vec![[0.3, 0.0, -1.0]; count]}, "tumble": {"vec3": vec![[2.0, 1.0, 0.0]; count]},
+        "fall_after": {"i32": vec![0; count]}});
+    let fall = json!([{"name": "snow", "operator": "fall", "set": {"at": 0.9, "drag": 0.0, "floor": 0.0, "gravity": 0.1}}]);
+    let mut frames = |casts: bool| {
+        let objects = scene["objects"].as_array_mut().unwrap();
+        objects.truncate(4);
+        objects.push(json!({"name": "flakes", "class": "free", "size": [4.2, 2.2, 3.2], "at": [0, -2.5, 2], "look": "stone",
+            "casts": casts, "build": {"kind": "pieces", "table": table, "operators": fall}}));
+        let list = [28, 29, 30, 31];
+        let with = draw(&scene, &time, u32::MAX, &list);
+        let plain = draw(&scene, &time, 0, &list);
+        for (with, plain) in with.iter().zip(&plain) {
+            let differ = (with.1.0.iter().zip(&plain.1.0))
+                .filter(|(a, b)| a != b)
+                .count();
+            assert!(
+                with.1 == plain.1,
+                "frame {} casts {casts}: {differ}",
+                with.0
+            );
+        }
+        with
+    };
+    let (unlit, lit) = (frames(false), frames(true));
+    assert_eq!(unlit.iter().map(|f| f.2).collect::<Vec<_>>(), [0, 4, 4, 4]);
+    assert!(lit.iter().all(|f| f.2 == 0));
+    // and it is there
+    scene["objects"].as_array_mut().unwrap().truncate(4);
+    let bare = draw(&scene, &time, 0, &[30]);
+    assert!(bare[0].1.0 != unlit[2].1.0);
+}
+
 /// `still` 0: nothing is kept, and the noise on resting stones changes with the frame. Without water, fog and film
 /// grain nothing else can change, so with `still` 1 the light of two frames is the same.
 #[test]

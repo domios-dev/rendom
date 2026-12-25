@@ -312,6 +312,20 @@ pub(crate) fn check_located(
                 &obj_path,
             ));
         }
+        if object.build == Build::Field && !object.casts {
+            errors.push(locate(
+                refused(
+                    "scene.casts",
+                    format!(
+                        "\"{}\" is part of a distance field and cannot be hidden from light",
+                        object.name
+                    ),
+                    "remove \"casts\", or build this object of pieces, as a solid or as a plane",
+                ),
+                &format!("{obj_path}/casts"),
+                &obj_path,
+            ));
+        }
         if object.build == Build::Field && scene.film.distance.is_none() {
             errors.push(locate(
                 refused(

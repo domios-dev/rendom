@@ -1,7 +1,7 @@
 // Puts the remembered hits on water back, after the camera's rays have been traced without them. The place on the water is
 // calculated here for every such hit, also for one that was just traced: two shaders may round the same line in two ways.
 #include "named.slang"
-StructuredBuffer<Remembered> memory;
+#include "kept.slang"
 StructuredBuffer<float4> veil;
 RWStructuredBuffer<Ray> rays;
 RWStructuredBuffer<Hit> hits;
@@ -13,7 +13,7 @@ void main(uint3 id : SV_DispatchThreadID)
     uint at = index_of(id.xy);
     if (veil[at].w < 0.0) return;
     float far;
-    if (frame.memory == MEMORY_READ && is_water(memory[at]))
+    if (frame.memory == MEMORY_READ && is_water(remembered(at)))
     {
         uint object = memory[at].light.y;
         far = abs(asfloat(memory[at].far));

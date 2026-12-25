@@ -1,5 +1,6 @@
 // Writes the list of shadow rays: for each pixel one place for each kind of light that is on.
 #include "fog.slang"
+#include "kept.slang"
 #include "bake.slang"
 StructuredBuffer<Hit> hits;
 StructuredBuffer<Ray> rays;
@@ -9,7 +10,6 @@ StructuredBuffer<Brief> briefs;
 StructuredBuffer<Cluster> clusters;
 StructuredBuffer<Spot> spots;
 StructuredBuffer<Path> paths;
-StructuredBuffer<Remembered> memory;
 RWStructuredBuffer<Ray> asked;
 RWStructuredBuffer<Pick> picks;
 
@@ -89,6 +89,7 @@ void ask(uint3 id)
     picks[at] = { NONE, 0.0 };
     running = runs(paths[at].soft);
     Ray ray = rays[at];
+    ray.travelled = abs(ray.travelled);
     Hit h = hits[at];
     float path = ray.travelled + max(h.distance, 0.0);
 
@@ -231,7 +232,7 @@ void main(uint3 id : SV_DispatchThreadID)
     if (any(id.xy >= frame.size)) return;
     ask(id);
     uint at = index_of(id.xy), first = at * frame.places;
-    if (frame.bounce > 0 || frame.memory != MEMORY_READ || rays[at].farthest <= 0.0 || !is_water(memory[at])) return;
+    if (frame.bounce > 0 || frame.memory != MEMORY_READ || rays[at].farthest <= 0.0 || !is_water(remembered(at))) return;
     uint lit = memory[at].light.z;
     if (frame.place_key != NONE) known(first + frame.place_key, lit & LIT_KEY);
     if (frame.place_rim != NONE) known(first + frame.place_rim, lit & LIT_RIM);

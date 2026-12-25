@@ -65,6 +65,7 @@ impl Geometry {
             pieces.push(Stones {
                 rest,
                 seen: object.map_or(Seen::Both, |object| seen(object.seen)),
+                casts: group.casts,
                 stone: look.map_or(Ok(None), |look| stone_of(look.kind.as_str(), &look.values))?,
             });
         }
@@ -80,7 +81,7 @@ impl Geometry {
         let there = There {
             pieces,
             planes: planes
-                .map(|o| Plane::new(o.id(), o.at, o.turn(), o.size).seen_by(seen(o.seen)))
+                .map(|o| Plane::new(o.id(), o.at, o.turn(), o.size).seen_by(seen(o.seen), o.casts))
                 .collect(),
             field,
             joined: Some(world.rest.clone()),
@@ -166,6 +167,12 @@ impl parts::Geometry for Geometry {
     fn shadow(&self, passes: &mut Passes, rays: BufferId, count: u32, _: &Moment) -> BufferId {
         let free = passes.temp_buffer("free", 4 * u64::from(count));
         self.now().shadow(passes, rays, free, count);
+        free
+    }
+
+    fn unlit(&self, passes: &mut Passes, rays: BufferId, count: u32) -> BufferId {
+        let free = passes.temp_buffer("bare", 4 * u64::from(count));
+        self.now().unlit(passes, rays, free, count);
         free
     }
 

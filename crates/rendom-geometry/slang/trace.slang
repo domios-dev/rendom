@@ -15,6 +15,9 @@ void main(uint3 id : SV_DispatchThreadID)
     bool inside = all(id.xy < params.size) && at < params.rays;
     Ray ray = { float3(0.0), 0.0, float3(0, 0, 1), 0.0 };
     if (inside) ray = rays[at];
+    // the sign tells that this ray comes from a dull surface
+    if (asuint(ray.travelled) >> 31 != 0) seen_by = params.seen_dull;
+    ray.travelled = abs(ray.travelled);
     uint kind = kindOf(ray);
     Hit hit = { float3(0.0), -1.0, float3(0.0), 0, float3(0.0), NO_PIECE, float3(0.0), 0, float3(0.0), NO_PIECE, float4(0, 0, 0, 1) };
     bool marched = false, ran_out = false;

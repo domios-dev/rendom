@@ -46,6 +46,8 @@ struct LookFrame
     float dawn;                           // how far the light has gone from the first bake to the second
     uint keeps_water;                     // 0: a light of the film may shine where no lamp does
     uint splits;                          // 1: the fog before the first thing stays apart until the pass `join`
+    uint unlit;                           // 1: there are things that light does not notice
+    uint covers;                          // 1: the buffer `bare` tells where such a thing stands before what is kept
 };
 ConstantBuffer<LookFrame> frame;
 
@@ -86,7 +88,7 @@ FilmMoment moment_here()
 }
 
 // Which look an object has. Sorted by object.
-struct Named { uint object; uint family; uint slot; float snow; };
+struct Named { uint object; uint family; uint slot; float snow; uint unlit; };
 static const uint PLAIN = 0, STONE = 1, WATER = 2, PANE = 3, METAL = 4;       // from 5 on: looks of the film
 
 // A surface between the passes.
@@ -96,6 +98,9 @@ struct Shown
     uint is_lamp;     // bit 0: its glow is also one of the lamps; bit 1: it runs with the time
 };
 static const uint RUNS = 2;
+// Smoother than this a surface is a mirror, and shows what light does not notice. Its light is not kept where there is
+// such a thing, because the memory knows nothing of it.
+static const float A_MIRROR = 0.15;
 
 // What a light path has gone through so far.
 struct Path

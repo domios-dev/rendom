@@ -599,6 +599,7 @@ impl Plan {
                 yaw: 0.0,
                 look,
                 seen: object.seen,
+                casts: object.casts,
                 build: object.build,
             });
         }
