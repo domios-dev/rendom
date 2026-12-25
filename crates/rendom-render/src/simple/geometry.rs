@@ -2,10 +2,11 @@
 
 use crate::error::of_card;
 use crate::parts::{self, Film, Moment, Pieces, World};
-use crate::shaders::{Shaders, names, values};
+use crate::names::names;
+use crate::shaders::Shaders;
 use rendom_core::math::Vec3;
 use rendom_core::attribute::Kind;
-use rendom_core::{Digest, Error, Failure, Knob, Tick};
+use rendom_core::{Digest, Error, Failure, Knob, Name, PieceRest, Tick};
 use rendom_geometry::{
     Compile, Copies, Counts, Field, Form, FormKind, HIT_BYTES, Layer, Letters, Model, Now, Numbers, Pieces as Stones, Plane,
     Seen, Shapes, World as There, stone_of,
@@ -13,6 +14,9 @@ use rendom_geometry::{
 use rendom_gpu::{Buffer, Kernel};
 use rendom_graph::{BufferId, Finished, Graph as Passes};
 use rendom_letters::DistanceLayer;
+use rendom_look::{MeshSkins, Numbers as Track, asks_for_skins};
+use rendom_mesh::{Bytes, Mesh};
+use std::cell::RefCell;
 use rendom_motion::Motion;
 use rendom_output::read_exr_from_reader;
 use rendom_scene::{Build, FrameState, LayerFile, Object, Scene};
@@ -27,8 +31,13 @@ const ROOM: f32 = 0.01;
 pub struct Geometry {
     own: rendom_geometry::Geometry,
     groups: Vec<parts::Group>,
+    /// The values behind the names of the film's field, if it has one.
+    numbers: Option<Track>,
     /// The frame whose passes are being written.
     now: Option<Now>,
+    /// The colours of the meshes, if a look asks for them, and which hits have told their triangles.
+    colours: MeshSkins,
+    skins: RefCell<Vec<(BufferId, BufferId)>>,
 }
 
 /// Lets the geometry compile with the compiler of the film, which remembers every file. Its
@@ -67,6 +76,101 @@ fn read_layer(shaders: &Shaders, object: &Object, layer: &LayerFile) -> Result<D
     let read = DistanceLayer::load(&path, Some(layer.digest))?;
     read.check_size(object.name.as_str(), object.size)?;
     Ok(read)
+}
+
+/// Each different mesh of the film once, by its digest.
+fn read_meshes(shaders: &Shaders, scene: &Scene) -> Result<BTreeMap<Digest, Mesh>, Error> {
+    let mut all = BTreeMap::new();
+    for object in scene.objects.iter().chain(scene.model_objects()) {
+        let Build::Mesh { file, digest, ticks, .. } = &object.build else {
+            continue;
+        };
+        let right = |mesh: &Mesh| match mesh.ticks() == *ticks {
+            true => Ok(()),
+            false => Err(Error::new(
+                Failure::Refused,
+                "mesh.ticks",
+                format!("\"{file}\" changes its form at other ticks than \"{}\" says", object.name),
+                "add it anew with rendom scene mesh add, or write the ticks that rendom scene mesh show prints",
+            )),
+        };
+        if let Some(mesh) = all.get(digest) {
+            right(mesh)?;
+            continue;
+        }
+        let mut bytes = Bytes::read(&shaders.film_path(file))?;
+        bytes.name = file.clone();
+        let found = rendom_mesh::digest(&bytes);
+        if found != *digest {
+            return Err(Error::new(
+                Failure::Refused,
+                "mesh.digest",
+                format!("the mesh \"{file}\" of \"{}\" has the digest {found}, the scene names {digest}", object.name),
+                format!("if the new file is right, take it: rendom scene set {}.build.digest {found}", object.name),
+            ));
+        }
+        let mesh = Mesh::of(&bytes)?;
+        right(&mesh)?;
+        all.insert(*digest, mesh);
+    }
+    Ok(all)
+}
+
+/// Clay has no materials: there the corners take the colours of the file along, a picture as its mean, for every mesh that
+/// nobody gives another look.
+fn colour_corners(scene: &Scene, meshes: &mut BTreeMap<Digest, Mesh>) {
+    for (digest, mesh) in meshes {
+        let mut users = scene.objects.iter().chain(scene.model_objects());
+        let own = |object: &Object| {
+            let look = scene.looks.get(&object.look);
+            look.is_some_and(|look| look.kind.as_str() == rendom_scene::OWN_COLOURS)
+        };
+        let is_this = |object: &Object| matches!(&object.build, Build::Mesh { digest: own, .. } if own == digest);
+        if users.any(|object| is_this(object) && !own(object)) {
+            continue;
+        }
+        let light = |byte: u8| rendom_image::srgb_to_linear(f32::from(byte) / 255.0);
+        let means = mesh.pictures.iter().map(|picture| {
+            // a few thousand dots say enough
+            let step = 4 * (picture.pixels.len() / 16_384).max(1);
+            let dots = picture.pixels.chunks_exact(4).step_by(step / 4).filter(|dot| dot[3] > 127);
+            let sum = dots.fold([0.0; 4], |sum, dot| [sum[0] + light(dot[0]), sum[1] + light(dot[1]), sum[2] + light(dot[2]), sum[3] + 1.0]);
+            [0, 1, 2].map(|i| sum[i] / f32::max(sum[3], 1.0))
+        });
+        let means: Vec<Vec3> = means.collect();
+        let flat = mesh.materials.iter().map(|own| {
+            let mean = own.colour_picture.map_or([1.0; 3], |paint| means[paint.picture as usize]);
+            [0, 1, 2].map(|i| own.colour[i] * mean[i])
+        });
+        let flat: Vec<Vec3> = flat.collect();
+        let mut done = vec![false; mesh.corners.len()];
+        for part in &mesh.parts {
+            for n in mesh.triangles[part.first as usize..(part.first + part.count) as usize].iter().flatten() {
+                // a corner belongs to one material
+                if !std::mem::replace(&mut done[*n as usize], true) {
+                    let colour = &mut mesh.corners[*n as usize].colour;
+                    (0..3).for_each(|i| colour[i] *= flat[part.material as usize][i]);
+                }
+            }
+        }
+    }
+}
+
+/// The look that the scene gives to each part of a mesh. A part may be named in three ways; the longest name counts.
+fn looks_of_parts(object: &Object, mesh: &Mesh, parts: &BTreeMap<String, Name>) -> Result<Vec<Option<Name>>, Error> {
+    let names: Vec<[String; 3]> = mesh.parts.iter().map(|part| mesh.names(part)).collect();
+    if let Some(wrong) = parts.keys().find(|name| !names.iter().flatten().any(|known| known == *name)) {
+        let known = names.iter().flat_map(|[_, node, material]| [node.as_str(), material.as_str()]);
+        let known: std::collections::BTreeSet<&str> = known.collect();
+        let near = rendom_look::nearest(wrong, known.iter().copied());
+        return Err(Error::new(
+            Failure::NotFound,
+            "mesh.part",
+            format!("the mesh of \"{}\" has no part \"{wrong}\"; nearest: {}", object.name, near.join(", ")),
+            "see all its parts: rendom scene mesh show FILE",
+        ));
+    }
+    Ok(names.iter().map(|names| names.iter().find_map(|name| parts.get(name)).cloned()).collect())
 }
 
 /// A grid of numbers for a named shape, and what of it the shape sees.
@@ -157,9 +261,11 @@ impl Geometry {
     fn make(shaders: &mut Shaders, world: &World, film: Film, whole: bool) -> Result<Self, Error> {
         let stone_of = |kind: &str, values: &_| if whole { stone_of(kind, values) } else { Ok(None) };
         let scene = film.scene;
-        let rest = world.groups.iter();
-        let rest = rest.map(|group| group.table.pieces(group.object));
-        let rest = rest.collect::<Result<Vec<_>, _>>()?;
+        let rows = |group: &parts::Group| {
+            let first = group.first as usize;
+            &world.at_hand[first..first + group.table.rows()]
+        };
+        let rest: Vec<&[PieceRest]> = world.groups.iter().map(rows).collect();
         let layers = scene.objects.iter().filter_map(|object| {
             let Build::Letters { layer, .. } = &object.build else {
                 return None;
@@ -181,6 +287,14 @@ impl Geometry {
                 },
                 bevel,
             })
+        };
+        let mut meshes = read_meshes(shaders, scene)?;
+        if !whole {
+            colour_corners(scene, &mut meshes);
+        }
+        let mesh = |object: &Object| match &object.build {
+            Build::Mesh { digest, .. } => meshes.get(digest),
+            _ => None,
         };
         // Only the kinds this film uses are compiled, in the order of their names.
         let mut kinds: BTreeMap<_, FormKind> = BTreeMap::new();
@@ -225,7 +339,7 @@ impl Geometry {
                     stone,
                     seen: Seen::Both,
                     casts: true,
-                    shapes: Shapes { of, list, ..Shapes::default() },
+                    shapes: Shapes { of, list, mesh: mesh(object), ..Shapes::default() },
                     copies: None,
                 })
             });
@@ -270,7 +384,7 @@ impl Geometry {
                 })
             })
             .collect();
-        for (((rest, group), of), form) in rest.iter().zip(&world.groups).zip(&of).zip(forms) {
+        for (((rest, group), of), form) in rest.iter().copied().zip(&world.groups).zip(&of).zip(forms) {
             let object = scene.objects.iter().find(|o| o.id() == group.object);
             let look = object.and_then(|object| scene.looks.get(&object.look));
             let copies = group.copies.then(|| Copies {
@@ -291,6 +405,7 @@ impl Geometry {
                         list,
                         letters: words(object),
                         form,
+                        mesh: mesh(object),
                     }
                 }),
                 stone: look.map_or(Ok(None), |look| stone_of(look.kind.as_str(), &look.values))?,
@@ -298,15 +413,21 @@ impl Geometry {
         }
         let planes = scene.by_name().into_iter();
         let planes = planes.filter(|object| matches!(object.build, Build::Plane));
-        let field = match &scene.film.distance {
-            _ if !whole => None,
-            None => None,
-            Some(file) => Some(Field {
-                files: vec![("names.slang".into(), names(scene, None)?)],
-                ..Field::new(shaders.film_file(file)?)
-            }),
+        let (field, numbers) = match &scene.film.distance {
+            _ if !whole => (None, None),
+            None => (None, None),
+            Some(file) => {
+                let path = shaders.film_file(file)?;
+                let names = names(scene, None, &path, film.folder)?;
+                let field = Field {
+                    files: vec![("names.slang".into(), names.text)],
+                    ..Field::new(path)
+                };
+                (Some(field), Some(names.numbers))
+            }
         };
         let there = There {
+            skins: whole && asks_for_skins(scene),
             models,
             pieces,
             planes: planes
@@ -322,11 +443,33 @@ impl Geometry {
             error: None,
         };
         let own = rendom_geometry::Geometry::new(&gpu, &mut with, &there);
+        let own = own.map_err(|error| with.error.take().unwrap_or_else(|| of_card(error)))?;
+        let mut colours = MeshSkins::default();
+        if whole && asks_for_skins(scene) {
+            let mut all: Vec<&Mesh> = meshes.values().collect();
+            all.sort_by_key(|mesh| own.mesh_number(mesh));
+            colours.buffers = super::skins::skins(&gpu, &all)?;
+            for object in scene.objects.iter().chain(scene.model_objects()) {
+                if let (Build::Mesh { parts, .. }, Some(mesh)) = (&object.build, mesh(object))
+                    && !parts.is_empty()
+                {
+                    colours.parts.insert(object.name.clone(), looks_of_parts(object, mesh, parts)?);
+                }
+            }
+        }
         Ok(Self {
-            own: own.map_err(|error| with.error.take().unwrap_or_else(|| of_card(error)))?,
+            own,
             groups: world.groups.clone(),
+            numbers,
             now: None,
+            colours,
+            skins: RefCell::default(),
         })
+    }
+
+    /// What the looks have to know of the colours of meshes.
+    pub fn mesh_skins(&self) -> MeshSkins {
+        self.colours.clone()
     }
 
     /// What the looks have to know of copies, if the film has any.
@@ -390,10 +533,12 @@ impl parts::Geometry for Geometry {
         let landed = groups.map(|group| {
             let motion = Motion::new(&group.table, &group.graph, &film.time.strikes)?;
             let until = |tick: Tick| group.still.map_or(tick, |still| tick.min(still));
-            Ok(motion.landed(until(open), until(close)))
+            // what lies in the structure of the landed is built once, so it keeps its form from then on
+            Ok(if group.changes_after(open) { 0 } else { motion.landed(until(open), until(close)) })
         });
         let landed = landed.collect::<Result<Vec<_>, Error>>()?;
         self.now = Some(self.own.frame(passes, &landed).map_err(of_card)?);
+        self.skins.borrow_mut().clear();
         Ok(())
     }
 
@@ -403,7 +548,7 @@ impl parts::Geometry for Geometry {
             frame: moment.frame,
             field: field_box(moment.film.scene, moment.state)?,
             pixel: moment.pixel_size(),
-            values: Some(upload(passes, "values", &values(moment.state, None))),
+            values: self.numbers.as_ref().map(|numbers| upload(passes, "values", &numbers(moment.state, None))),
             lean: pieces.values.iter().find(|value| value.name.as_str() == "lean" && value.kind == Kind::Vec3).map(|value| value.buffer),
         };
         let forms = self.form_values(moment)?;
@@ -422,8 +567,17 @@ impl parts::Geometry for Geometry {
         mirror: bool,
     ) -> BufferId {
         let hits = passes.temp_buffer("hits", HIT_BYTES * u64::from(moment.pixels()));
-        self.now().trace(passes, rays, hits, moment.size, mirror);
+        let skins = self.now().trace(passes, rays, hits, moment.size, mirror);
+        self.skins.borrow_mut().extend(skins.map(|skins| (hits, skins)));
         hits
+    }
+
+    fn skins(&self, hits: BufferId) -> Option<BufferId> {
+        self.skins.borrow().iter().find(|(of, _)| *of == hits).map(|(_, skins)| *skins)
+    }
+
+    fn meshes(&self) -> Vec<(&'static str, BufferId)> {
+        if self.colours.buffers.is_empty() { Vec::new() } else { self.now().mesh_buffers() }
     }
 
     fn shadow(&self, passes: &mut Passes, rays: BufferId, count: u32, moment: &Moment) -> BufferId {

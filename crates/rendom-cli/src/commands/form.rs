@@ -478,7 +478,7 @@ fn answer(words: &Words) -> Answer {
     rendom_form::hold_to_cores(8);
     let mut moments = Moments { film, ticks: &ticks, id, cell: options.cell, glow: 0.0, of: match (card.as_mut(), &what) {
         (Some(card), _) => {
-            let moments = ticks.iter().map(|tick| Moment::new(film, *tick)).collect::<Result<_, Error>>()?;
+            let moments = ticks.iter().map(|tick| card.moment_at(film, *tick)).collect::<Result<_, Error>>()?;
             Of::Card(card, moments, paint.as_mut())
         }
         (None, What::Shape(object)) => {

@@ -16,11 +16,22 @@ use rendom_shader::ShaderSource;
 use rendom_shading::params;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-/// Text of the module `names` for a film function, and for one look the places of its values.
-pub type Names = fn(&Scene, Option<&SceneLook>) -> Result<String, Error>;
-/// The numbers behind [`Names`] at one moment, never none.
-pub type Values = fn(&FrameState, Option<&SceneLook>) -> Vec<f32>;
+/// The module `names` for one shader file, and for one look the places of its values. The last path is the folder of the
+/// film.
+pub type Names = fn(&Scene, Option<&SceneLook>, &Path, &Path) -> Result<Module, Error>;
+/// The numbers of `film_values` at one moment, never none.
+pub type Numbers = Arc<dyn Fn(&FrameState, Option<&SceneLook>) -> Vec<f32> + Send + Sync>;
+
+/// What [`Names`] writes for a file: both parts belong together, because the text holds the places of the numbers.
+#[derive(Clone)]
+pub struct Module {
+    /// The text of `names.slang`.
+    pub text: String,
+    /// Fills the buffer behind it.
+    pub numbers: Numbers,
+}
 
 /// Makes a kernel of a shader; the caller keeps what is compiled already.
 pub type Compile<'c> = &'c mut dyn FnMut(&ShaderSource) -> Result<Kernel, Error>;
@@ -36,8 +47,6 @@ pub struct Film<'a> {
     pub folder: &'a Path,
     /// Writes the module `names`.
     pub names: Names,
-    /// Fills the buffer behind it.
-    pub values: Values,
 }
 
 /// Who answers rays. The buffers hold the records of `rendom-core`.
@@ -49,6 +58,14 @@ pub trait Rays {
     fn shadow(&self, g: &mut Graph, rays: BufferId, count: u32) -> BufferId;
     /// The same question, but only pieces that light does not notice stand in the way (`"casts": false` in the scene).
     fn unlit(&self, g: &mut Graph, rays: BufferId, count: u32) -> BufferId;
+    /// Which triangle of a mesh each of these hits lies on, for a film that [`asks_for_skins`].
+    fn skins(&self, _hits: BufferId) -> Option<BufferId> {
+        None
+    }
+    /// The buffers of rendom-core's mesh.slang at this moment, with `mesh_triangles` and `mesh_corners`.
+    fn meshes(&self) -> Vec<(&'static str, BufferId)> {
+        Vec::new()
+    }
     /// Called when the first reflection has been traced and before it is lit: whoever draws something else into mirrors
     /// takes here what the later passes write over.
     fn between(&self, _: &mut Graph, _: Between) {}
@@ -394,6 +411,27 @@ struct Named {
     slot: u32,
     snow: f32,
     unlit: u32,
+    /// The first of its parts, counted from 1.
+    parts: u32,
+}
+
+/// The colours of the files of triangles, as `mesh_skin.slang` reads them.
+#[derive(Clone, Default)]
+pub struct MeshSkins {
+    /// By the names the shaders have for them.
+    pub buffers: Vec<(&'static str, Buffer)>,
+    /// For each object with parts that have a look of their own: the look of every part, `None`: that of the object.
+    pub parts: BTreeMap<Name, Vec<Option<Name>>>,
+}
+
+/// Does anything in this scene look as the parts of its mesh say? Then the geometry has to tell which triangle was met.
+pub fn asks_for_skins(scene: &Scene) -> bool {
+    let kind = |name: &Name| scene.looks.get(name).map(|look| look.kind.as_str());
+    let asks = |o: &Object| {
+        let parts = matches!(&o.build, rendom_scene::Build::Mesh { parts, .. } if !parts.is_empty());
+        parts || kind(&o.look) == Some(rendom_scene::OWN_COLOURS)
+    };
+    scene.objects.iter().chain(scene.model_objects()).any(asks)
 }
 
 /// A lamp before its brightness is known: `LampAt` in slang/lamps.slang.
@@ -525,6 +563,8 @@ enum Family {
     Pane,
     Metal,
     Screen,
+    /// The colours of a file of triangles.
+    Mesh,
     /// A look of the film with its own shader: place in the list of these looks.
     Film(u32),
 }
@@ -538,6 +578,7 @@ impl Family {
             Family::Pane => 3,
             Family::Metal => 4,
             Family::Screen => 1000,
+            Family::Mesh => 1001,
             Family::Film(i) => 5 + i,
         }
     }
@@ -546,6 +587,7 @@ impl Family {
         match self {
             Family::Film(_) => 5,
             Family::Screen => 6,
+            Family::Mesh => 7,
             _ => self.number(),
         }
     }
@@ -557,6 +599,7 @@ impl Family {
             Family::Pane => "surface.pane",
             Family::Metal => "surface.metal",
             Family::Screen => "surface.screen",
+            Family::Mesh => "surface.mesh",
             Family::Film(_) => "surface.film",
         }
     }
@@ -570,6 +613,7 @@ fn family(kind: &str) -> Option<Family> {
         "material.pane" => Family::Pane,
         "material.metal" => Family::Metal,
         kinds::SCREEN => Family::Screen,
+        rendom_scene::OWN_COLOURS => Family::Mesh,
         _ => return None,
     })
 }
@@ -621,12 +665,17 @@ pub struct Look<'a> {
     /// Each material look with its family.
     families: BTreeMap<Name, Family>,
     film_looks: Vec<Name>,
+    /// The numbers behind the names of each shader of the film; the key counts `film_looks`.
+    film_numbers: BTreeMap<u32, Numbers>,
+    air_numbers: Option<Numbers>,
+    light_numbers: Option<Numbers>,
     panes: Vec<Panes<'a>>,
     screens: Vec<Screen>,
     faces: crate::shapes::Faces,
     /// No shader of the film asks for the time.
     timeless: bool,
     copies: Option<Buffer>,
+    meshes: MeshSkins,
 }
 
 /// May things throw shafts through the fog in this film? The scene says so, not the moment, so that all samples of a
@@ -716,13 +765,16 @@ impl<'g, 'k> Bind<'g, 'k> {
 struct Buffers {
     stage: BufferId,
     named: BufferId,
+    part_named: BufferId,
+    mesh_looks: BufferId,
     slots: BTreeMap<u32, BufferId>,
     casts: BufferId,
     screens: BufferId,
     texels: BufferId,
     spots: BufferId,
-    film: Vec<BufferId>,
-    film_all: BufferId,
+    film: BTreeMap<u32, BufferId>,
+    film_air: BufferId,
+    film_light: BufferId,
     shape_rows: BufferId,
     shape_faces: BufferId,
     places: Vec<LampAt>,
@@ -788,11 +840,12 @@ impl<'a> Look<'a> {
                     "write the file, or correct its name; it is relative to the scene file",
                 ));
             }
-            let names = (film.names)(film.scene, look)?;
-            Ok(source
+            let names = (film.names)(film.scene, look, &path, film.folder)?;
+            let source = source
                 .with_file(name, include(&path))
-                .with_file("names.slang", names)
-                .include_dir(path.parent().unwrap_or(film.folder)))
+                .with_file("names.slang", names.text)
+                .include_dir(path.parent().unwrap_or(film.folder));
+            Ok((source, names.numbers))
         };
 
         let mut families = BTreeMap::new();
@@ -812,40 +865,49 @@ impl<'a> Look<'a> {
                 .objects
                 .iter()
                 .chain(film.scene.model_objects())
-                .filter_map(|o| families.get(&o.look)),
+                .flat_map(|o| o.looks())
+                .filter_map(|look| families.get(look)),
         );
         used.sort();
         used.dedup();
         let faces = crate::shapes::faces(film.scene)?;
         let shapes = u32::from(!faces.all.is_empty());
+        let skins = asks_for_skins(film.scene);
         let mut surfaces = Vec::new();
+        let mut film_numbers = BTreeMap::new();
         for f in used {
             let mut s = source("surface")
                 .define("FAMILY", f.part())
                 .define("FAMILY_NUMBER", format!("{}u", f.number()))
                 .define("SHAPES", shapes);
+            if skins {
+                s = s.define("MESHES", 1);
+            }
             if let Family::Film(i) = f {
                 let look = &film.scene.looks[&film_looks[i as usize]];
                 let file = look.surface.as_deref().unwrap_or_default();
-                s = theirs(s, "film_surface.slang", file, Some(look))?;
+                let (own, numbers) = theirs(s, "film_surface.slang", file, Some(look))?;
+                s = own;
+                film_numbers.insert(i, numbers);
             }
             surfaces.push((f, compile(&s)?));
         }
         let with = |file: &str, name: &str, define: &str, own: &Option<String>| {
             let s = source(file).define(define, u32::from(own.is_some()));
             match own {
-                Some(path) => theirs(s, name, path, None),
-                None => Ok(s),
+                Some(path) => theirs(s, name, path, None).map(|(s, numbers)| (s, Some(numbers))),
+                None => Ok((s, None)),
             }
         };
         let screens = screens(film.scene, film.strikes)?;
         let shines = u32::from(screens.iter().any(|screen| !screen.cells.is_empty()));
         let films = &film.scene.film;
-        let air = with("air", "film_air.slang", "FILM_AIR", &films.air)?
+        let (air, air_numbers) = with("air", "film_air.slang", "FILM_AIR", &films.air)?;
+        let air = air
             .define("SHAFTS", u32::from(has_shafts(film.scene)))
             .define("SCREENS", shines);
-        let light =
-            with("light", "film_light.slang", "FILM_LIGHT", &films.light)?.define("SHAPES", shapes);
+        let (light, light_numbers) = with("light", "film_light.slang", "FILM_LIGHT", &films.light)?;
+        let light = light.define("SHAPES", shapes);
         let mut add = |s: ShaderSource| compile(&s);
         let finish = |part: &str| {
             let mut s = source("finish");
@@ -933,7 +995,7 @@ impl<'a> Look<'a> {
         let looks = film.scene.looks.iter();
         let used = |name: &Name| {
             let mut all = film.scene.objects.iter().chain(film.scene.model_objects());
-            all.any(|o| o.look == *name)
+            all.any(|o| o.looks().any(|look| look == name))
         };
         let looks = looks.filter(|(name, _)| used(name)).map(|(_, look)| look);
         let mut theirs = looks
@@ -950,11 +1012,15 @@ impl<'a> Look<'a> {
             surfaces,
             families,
             film_looks,
+            film_numbers,
+            air_numbers,
+            light_numbers,
             panes,
             screens,
             faces,
             timeless,
             copies: None,
+            meshes: MeshSkins::default(),
         })
     }
 
@@ -999,6 +1065,12 @@ impl<'a> Look<'a> {
         Ok(())
     }
 
+    /// What the files of its meshes say of their colours, for a film that [`asks_for_skins`].
+    pub fn with_meshes(mut self, meshes: MeshSkins) -> Self {
+        self.meshes = meshes;
+        self
+    }
+
     fn blocks(&self, state: &FrameState) -> Result<BTreeMap<&'a Name, Block>, Error> {
         let aimed = crate::aim::aimed(self.film.scene, state)?;
         let looks = self.film.scene.looks.iter();
@@ -1022,7 +1094,7 @@ impl<'a> Look<'a> {
         };
         (set.key.strength, set.rim.strength) = (0.0, 0.0);
         (set.fog.haze, set.fog.dense, set.fog.bands) = (0.0, 0.0, 0.0);
-        let (mut spots, mut plains, mut stones) = (vec![], vec![], vec![]);
+        let (mut spots, mut plains, mut stones, mut mesh_looks) = (vec![], vec![], vec![], vec![]);
         let (mut waters, mut pane_values, mut metals, mut casts) = (vec![], vec![], vec![], vec![]);
         let mut slots: BTreeMap<&Name, u32> = BTreeMap::new();
         let mut snow: BTreeMap<&Name, f32> = BTreeMap::new();
@@ -1042,6 +1114,7 @@ impl<'a> Look<'a> {
                 "material.rock" => own.rock.snow,
                 "material.metal" => own.metal.snow,
                 "material.plain" => own.plain.snow,
+                rendom_scene::OWN_COLOURS => own.mesh.snow,
                 _ => 0.0,
             };
             snow.insert(*name, own_snow);
@@ -1052,6 +1125,7 @@ impl<'a> Look<'a> {
                 "material.water" => slot!(waters, shading.water),
                 "material.metal" => slot!(metals, shading.metal),
                 "material.plain" => slot!(plains, own.plain),
+                rendom_scene::OWN_COLOURS => slot!(mesh_looks, own.mesh),
                 "material.pane" => {
                     casts.push(own.pane);
                     slot!(pane_values, shading.pane);
@@ -1185,6 +1259,25 @@ impl<'a> Look<'a> {
         // a body in a copy that light does not notice runs with the time like any such thing
         let small = |o: &Object| !o.casts && matches!(o.build, rendom_scene::Build::Copies { .. });
         let unlit_copies = scene.objects.iter().any(small);
+        let mut part_named: Vec<Named> = Vec::new();
+        let mut parts: BTreeMap<&Name, u32> = BTreeMap::new();
+        for object in scene.objects.iter().chain(scene.model_objects()) {
+            let Some(own) = self.meshes.parts.get(&object.name) else {
+                continue;
+            };
+            parts.insert(&object.name, part_named.len() as u32 + 1);
+            for part in own {
+                let look = part.as_ref().unwrap_or(&object.look);
+                part_named.push(Named {
+                    object: object.id().0,
+                    family: self.families.get(look).map_or(NONE, |family| family.number()),
+                    slot: slots.get(look).copied().unwrap_or(0),
+                    snow: snow.get(look).copied().unwrap_or(0.0),
+                    unlit: u32::from(!object.casts || unlit_copies),
+                    parts: 0,
+                });
+            }
+        }
         let mut named: Vec<Named> = scene
             .objects
             .iter()
@@ -1201,18 +1294,31 @@ impl<'a> Look<'a> {
                     },
                     snow: snow.get(&o.look).copied().unwrap_or(0.0),
                     unlit: u32::from(unlit),
+                    parts: parts.get(&o.name).copied().unwrap_or(0),
                 })
             })
             .collect();
         named.sort_by_key(|n| n.object);
         let film_looks = self.film_looks.iter().map(|name| &scene.looks[name]);
-        let film: Vec<BufferId> = film_looks
-            .map(|look| list(g, "film values", &(self.film.values)(m.state, Some(look))))
+        // each shader has its own places; a look that nothing is made of has no shader
+        let film: BTreeMap<u32, BufferId> = (0..)
+            .zip(film_looks)
+            .filter_map(|(i, look)| {
+                let numbers = self.film_numbers.get(&i)?;
+                Some((i, list(g, "film values", &numbers(m.state, Some(look)))))
+            })
             .collect();
+        let mut of = |numbers: &Option<Numbers>| {
+            let own = numbers.as_ref().map(|numbers| numbers(m.state, None));
+            list(g, "film values", &own.unwrap_or_else(|| vec![0.0]))
+        };
+        let (film_air, film_light) = (of(&self.air_numbers), of(&self.light_numbers));
         Ok(Buffers {
             stage: list(g, "stage", &[set]),
             objects: named.len() as u32,
             named: list(g, "named", &named),
+            part_named: list(g, "named parts", &part_named),
+            mesh_looks: list(g, "looks of meshes", &mesh_looks),
             slots: BTreeMap::from([
                 (0, list(g, "plains", &plains)),
                 (1, list(g, "stones", &stones)),
@@ -1225,7 +1331,8 @@ impl<'a> Look<'a> {
             texels: m.pictures.texels.unwrap_or_else(|| list(g, "no pictures", &[0u32])),
             spots: list(g, "spots", &spots),
             film,
-            film_all: list(g, "film values", &(self.film.values)(m.state, None)),
+            film_air,
+            film_light,
             shape_rows: list(g, "faces of rows", &self.faces.rows),
             shape_faces: list(g, "faces", &self.faces.all),
             places,
@@ -1653,6 +1760,8 @@ impl<'a> Look<'a> {
         } = *w;
         // without copies no kernel asks for it
         let copies = self.copies.as_ref().map_or(rest, |copies| g.buffer(copies));
+        let mut meshes = geometry.meshes();
+        meshes.extend(self.meshes.buffers.iter().map(|(name, buffer)| (*name, g.buffer(buffer))));
         let (size, places) = (frame.size, frame.places);
         let pixels = size[0] * size[1];
         let per_pixel =
@@ -1690,14 +1799,16 @@ impl<'a> Look<'a> {
                     .threads(size);
             }
 
+            let skins = geometry.skins(hits);
             let shown = made.map_or_else(|| per_pixel(g, "shown", SHOWN), |[_, shown]| shown);
             for (family, kernel) in &self.surfaces {
                 if made.is_some() {
                     break;
                 }
                 let values = match family {
-                    Family::Film(i) => v.film[*i as usize],
-                    _ => v.film_all,
+                    Family::Film(i) => v.film[i],
+                    // these shaders read none
+                    _ => v.film_light,
                 };
                 let mut pass = Bind::new(g, family.pass(), kernel)
                     .constants("frame", frame)
@@ -1712,7 +1823,15 @@ impl<'a> Look<'a> {
                     .read("casts", v.casts)
                     .read("screens", v.screens)
                     .read("texels", v.texels)
+                    .read("part_named", v.part_named)
+                    .read("mesh_looks", v.mesh_looks)
                     .read("film_values", values);
+                if let Some(skins) = skins {
+                    pass = pass.read("skins", skins);
+                    for (name, buffer) in &meshes {
+                        pass = pass.read(name, *buffer);
+                    }
+                }
                 for (number, name) in ["plains", "stones", "waters", "panes", "metals"]
                     .iter()
                     .enumerate()
@@ -1765,7 +1884,7 @@ impl<'a> Look<'a> {
                     .read("clusters", clusters)
                     .read("spots", v.spots)
                     .read("free", free)
-                    .read("film_values", v.film_all)
+                    .read("film_values", v.film_air)
                     .read("memory", known)
                     .read("bare", bare)
                     .update("paths", paths)
@@ -1805,7 +1924,7 @@ impl<'a> Look<'a> {
                 .read("asked", asked)
                 .read("free", free)
                 .read("picks", picks)
-                .read("film_values", v.film_all)
+                .read("film_values", v.film_light)
                 .update("rays", rays)
                 .update("paths", paths)
                 .update("light", light)
@@ -2099,32 +2218,34 @@ impl<'a> Look<'a> {
                 .threads(size);
         }
         if let Some(calm) = sums.calm {
-            let step = Calming {
+            let picture = |g: &mut Graph, name| g.temp_buffer(name, 16 * u64::from(size[0] * size[1]));
+            // Up to 1 only the dots that stand alone, as in all films made before the streaks were evened out: their
+            // pictures must stay the same to the last bit. What is above 1 is the share of the evened streaks.
+            let part = |share: f32| Calming {
                 size,
-                share: calm.share,
+                share: share.clamp(0.0, 1.0),
                 samples,
                 pixel: state.camera.pixel_size(1.0, size[1]),
             };
-            let [gives, even, given, thin, row] = [
-                "light of rough mirrors",
-                "the same, even",
-                "light of dots, near",
-                "light of dots, far",
-                "its rows",
-            ]
-                .map(|name| g.temp_buffer(name, 16 * u64::from(size[0] * size[1])));
-            Bind::new(g, "calm", &self.ours.calm[0])
-                .constants("calm", &step)
-                .read("mirrored", calm.mirrored)
-                .write("gives", gives)
-                .threads(size);
-            Bind::new(g, "calm", &self.ours.calm[1])
-                .constants("calm", &step)
-                .read("mirrored", calm.mirrored)
-                .read("gives", gives)
-                .write("even", even)
-                .update("sum", sums.light)
-                .threads(size);
+            let (step, streaks) = (part(calm.share), part(calm.share - 1.0));
+            let mut even = calm.mirrored;
+            if streaks.share > 0.0 {
+                let gives = picture(g, "light of rough mirrors");
+                even = picture(g, "the same, even");
+                Bind::new(g, "calm", &self.ours.calm[0])
+                    .constants("calm", &streaks)
+                    .read("mirrored", calm.mirrored)
+                    .write("gives", gives)
+                    .threads(size);
+                Bind::new(g, "calm", &self.ours.calm[1])
+                    .constants("calm", &streaks)
+                    .read("mirrored", calm.mirrored)
+                    .read("gives", gives)
+                    .write("even", even)
+                    .update("sum", sums.light)
+                    .threads(size);
+            }
+            let [given, thin, row] = ["light of dots, near", "light of dots, far", "its rows"].map(|name| picture(g, name));
             Bind::new(g, "calm", &self.ours.calm[2])
                 .constants("calm", &step)
                 .read("mirrored", even)

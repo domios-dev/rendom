@@ -212,7 +212,7 @@ fn space_at(
         turn: object.turn(),
         size: object.body(),
     };
-    let (Build::Solid { .. } | Build::Letters { .. } | Build::Field { shape: Some(_), .. }) = object.build
+    let (Build::Solid { .. } | Build::Letters { .. } | Build::Mesh { .. } | Build::Field { shape: Some(_), .. }) = object.build
     else {
         return Ok(Ok(own));
     };

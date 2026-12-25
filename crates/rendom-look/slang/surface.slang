@@ -1,5 +1,9 @@
 // The surface at each hit, one pass for each family of looks. A pixel without a hit keeps what it had; nobody reads it.
 #include "named.slang"
+#if MESHES
+#include "mesh_skin.slang"
+StructuredBuffer<Named> part_named;
+#endif
 StructuredBuffer<Hit> hits;
 StructuredBuffer<Ray> rays;
 #if FAMILY == 2 || FAMILY == 5
@@ -17,12 +21,14 @@ StructuredBuffer<Pane> panes;
 StructuredBuffer<Cast> casts;
 #elif FAMILY == 4
 StructuredBuffer<Metal> metals;
+#elif FAMILY == 7
+StructuredBuffer<Mesh> mesh_looks;
 #elif FAMILY == 6
 #include "screen.slang"
 #else
 #include "film_surface.slang"
 #endif
-#if FAMILY != 0 && FAMILY != 2 && FAMILY != 5
+#if FAMILY != 0 && FAMILY != 2 && FAMILY != 5 && FAMILY != 7
 #include "edges.slang"
 
 // The hit in the unturned space of the pattern.
@@ -101,7 +107,13 @@ void main(uint3 id : SV_DispatchThreadID)
     // most pixels end here: ask only for what decides that
     if (rays[at].farthest <= 0.0 || hits[at].distance < 0.0) return;
     Named n;
+#if MESHES
+    if (!find(hits[at].object, n)) return;
+    if (n.parts != 0) n = part_named[n.parts - 1 + meshPartOf(hits[at].row, skins[at].x)];
+    if (n.family != FAMILY_NUMBER) return;
+#else
     if (!find(hits[at].object, n) || n.family != FAMILY_NUMBER) return;
+#endif
     Hit h = hits[at];
     Ray ray = rays[at];
     float path = abs(ray.travelled) + h.distance;
@@ -140,6 +152,20 @@ void main(uint3 id : SV_DispatchThreadID)
     Skin k = metal(o.point, o.normal, pixel, h.seed, metals[n.slot]);
     k.normal = rotate(h.turn, k.normal);
     s = shown_of(k, h.colour, 1.0);
+#elif FAMILY == 7
+    Mesh look = mesh_looks[n.slot];
+    PieceRest piece = restOf(h.row);
+    MeshUv uv = meshUvAt(h.row, skins[at], rotate(piece.anchor_turn, rotateBack(h.turn, view)), flat_pixel);
+    MeshMaterial own = mesh_materials[mesh_parts[mesh_skins[mesh_of[storedRow(h.row)] - 1].first_part + meshPartOf(h.row, skins[at].x)].material];
+    float3 rough = mesh_paint(own.roughs, uv);
+    s.surface.colour = saturate(own.colour * mesh_paint(own.colours, uv) * look.tint * h.colour);
+    s.surface.roughness = clamp(own.roughness * rough.g * look.roughness, 0.03, 1.0);
+    s.surface.normal = h.normal;
+    s.surface.metal = saturate(own.metal * rough.b);
+    s.surface.glow = own.glow * mesh_paint(own.glows, uv) * look.glow;
+    s.surface.mirror = look.mirror;
+    s.surface.chalk = look.chalk;
+    s.is_lamp = 0;
 #elif FAMILY == 6
     // a small picture shows it as fine as it can, not as the final
     float finer = clamp(1920.0 / float(max(frame.size.y, 1u)), 1.0, 4.0);
@@ -173,7 +199,7 @@ void main(uint3 id : SV_DispatchThreadID)
     s.surface = film_surface(h, flat_pixel, moment_here());
     s.is_lamp = 0;
 #endif
-#if FAMILY == 0 || FAMILY == 1 || FAMILY == 4
+#if FAMILY == 0 || FAMILY == 1 || FAMILY == 4 || FAMILY == 7
     snow_over(s, h, n.snow, pixel);
 #endif
     paint_over(s, h, pixel);

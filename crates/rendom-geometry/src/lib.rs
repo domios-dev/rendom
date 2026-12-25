@@ -35,6 +35,8 @@
 //!   box walks along the layer. Words are not convex: a ray that has left one letter may meet the next.
 //! - **Named shapes.** A piece may have a distance function by name ([`Form`]), of `rendom-kit` or of the film. Each has
 //!   its own box, values and seed; only another set of kinds ([`World::forms`]) compiles anew.
+//! - **Meshes.** A piece may be a mesh of triangles ([`Shapes::mesh`]), scaled into its box. The hardware meets it alone, no
+//!   shader is asked; equal ones are stored once. It is seen from both sides, so nothing ever comes out of a mesh.
 //! - **In and out.** `Hit::leaves` tells whether the ray came out of a solid. [`Now::trace_on`] goes on through a surface,
 //!   or back into the body from inside: a ray through a pane meets two borders, through two panes that touch four.
 //! - **The field** is marched until its sign changes, so a hit is a place where the surface was passed.
@@ -49,6 +51,7 @@ mod forms;
 mod geometry;
 mod layers;
 mod letters;
+mod meshes;
 mod stone;
 mod world;
 

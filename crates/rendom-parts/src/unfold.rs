@@ -1456,7 +1456,7 @@ pub(crate) fn apply_motion_to_member(
         table_motions.insert(member_name, Value::Object(overlay));
     }
 
-    if (named || matches!(kind.as_str(), "solid" | "letters"))
+    if (named || matches!(kind.as_str(), "solid" | "letters" | "mesh"))
         && let Some(extra_src) = motion_map.get("extra").and_then(Value::as_object)
     {
         let extra_dst = build_map

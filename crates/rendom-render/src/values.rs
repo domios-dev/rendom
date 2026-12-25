@@ -1,7 +1,7 @@
 //! Values of single pieces that a film adds, on their way to the looks: heat, soot, age.
 //!
 //! A value is a column of the table that the engine does not know, or it is written by an operator of the film, then
-//! for each time sample anew. A look of the film asks for `heat` with `piece_heat(hit)` ([`crate::shaders::names`]).
+//! for each time sample anew. A look of the film asks for `heat` with `piece_heat(hit)` ([`crate::names::names`]).
 //! `Hit` carries nothing of it: the row that is in it finds the value in a buffer of its own. There is one buffer for
 //! each value that an operator writes, and in a film with a surface shader of its own for each that the pieces have.
 
@@ -59,6 +59,9 @@ pub fn of_object(scene: &Scene, object: &Object) -> Vec<(Name, Kind)> {
     let (table, graph) = match &object.build {
         Build::Solid { extra, operators }
         | Build::Letters {
+            extra, operators, ..
+        }
+        | Build::Mesh {
             extra, operators, ..
         }
         | Build::Field {

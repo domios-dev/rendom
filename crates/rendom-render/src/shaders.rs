@@ -1,11 +1,9 @@
 //! Compiles the shaders of a film: the engine's passes, with the film's own functions in them,
-//! and the module `names`.
+//! and the module `names` ([`crate::names`]).
 
-use crate::error::{of_card, refused};
-use crate::values::{buffer_name, known, slang, word};
-use rendom_core::{Digest, Error, Failure, Name};
+use crate::error::of_card;
+use rendom_core::{Digest, Error, Failure};
 use rendom_gpu::{Device, Kernel};
-use rendom_scene::{FrameState, Look, Scene};
 use rendom_shader::{Compiler, ShaderSource, engine_name, engine_path, read_file};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -20,6 +18,8 @@ pub struct Shaders {
     folder: PathBuf,
     files: BTreeMap<String, Digest>,
     made: Vec<(String, Duration, bool, Kernel)>,
+    /// What each of them was made of. Objects that move alike ask for the same shader, each for itself.
+    sources: Vec<ShaderSource>,
     start: Instant,
 }
 
@@ -56,6 +56,7 @@ impl Shaders {
             folder,
             files: BTreeMap::new(),
             made: Vec::new(),
+            sources: Vec::new(),
             start: Instant::now(),
         }
     }
@@ -83,6 +84,11 @@ impl Shaders {
         Ok(source.with_file(name, format!("#include \"{path}\"\n")))
     }
 
+    /// Where a file would lie that the scene names.
+    pub fn film_path(&self, file: &str) -> PathBuf {
+        self.folder.join(file)
+    }
+
     /// Where a file lies that the scene names.
     pub fn film_file(&self, file: &str) -> Result<PathBuf, Error> {
         let path = self.folder.join(file);
@@ -102,6 +108,9 @@ impl Shaders {
 
     /// Compiles and hands the shader to the driver.
     pub fn kernel(&mut self, source: &ShaderSource) -> Result<Kernel, Error> {
+        if let Some(i) = self.sources.iter().position(|made| made == source) {
+            return Ok(self.made[i].3.clone());
+        }
         let shader = self.compiler.compile(source).map_err(|error| {
             let mut error = of_card(error);
             let missing_include = error.message.contains("include file not found")
@@ -138,6 +147,7 @@ impl Shaders {
             self.files.insert(self.short(path), Digest::of(&bytes));
         }
         let kernel = self.gpu.kernel_ahead(&shader).map_err(of_card)?;
+        self.sources.push(source.clone());
         self.made.push((shader.name, shader.time, shader.from_cache, kernel.clone()));
         Ok(kernel)
     }
@@ -158,6 +168,11 @@ impl Shaders {
             kernel.wait().map_err(of_card)?;
         }
         Ok(self.start.elapsed())
+    }
+
+    /// All kernels so far. While somebody holds them, the next renderer need not make them again.
+    pub fn kernels(&self) -> Vec<Kernel> {
+        self.made.iter().map(|made| made.3.clone()).collect()
     }
 
     /// What each shader so far has cost, in the order in which they were asked for.
@@ -204,91 +219,4 @@ pub fn files_now(folder: &Path, names: impl IntoIterator<Item = String>) -> Vec<
         Some((name, Digest::of(&bytes)))
     };
     names.into_iter().filter_map(now).collect()
-}
-
-/// Text of the module `names`: ids of the objects, and places in the buffer `film_values`. The
-/// values of `look` are there only in the pass of this look, and so are the functions for the values of its pieces:
-/// `piece_heat(hit)`.
-pub fn names(scene: &Scene, look: Option<&Look>) -> Result<String, Error> {
-    let mut lines = BTreeMap::new();
-    let mut add = |prefix: &str, name: &Name, value: String| {
-        let word = format!("{prefix}_{}", name.in_shader());
-        match lines.insert(word.clone(), value) {
-            None => Ok(()),
-            Some(_) => Err(refused(
-                "render.name_twice",
-                format!("two names become {word} in shaders"),
-                "rename one of them; a dot and an underscore look the same there",
-            )),
-        }
-    };
-    for object in &scene.objects {
-        add("OBJECT", &object.name, format!("{:#010x}", object.id().0))?;
-    }
-    let mut place = 0;
-    for name in scene.tracks.keys() {
-        add("VALUE", name, place.to_string())?;
-        place += 1;
-    }
-    for (name, numbers) in look.iter().flat_map(|look| &look.values) {
-        add("LOOK", name, place.to_string())?;
-        place += numbers.len();
-    }
-    let mut text = String::from("module names;\n");
-    let mut own = BTreeMap::new();
-    // the last pass of a film asks for names as well, but it has no hit
-    if look.is_some_and(|look| look.surface.is_some()) {
-        for (name, kind) in known(scene) {
-            if let Some(other) = own.insert(word(&name), (name.clone(), kind)) {
-                return Err(refused(
-                    "render.name_twice",
-                    format!(
-                        "\"{}\" and \"{name}\" of the pieces become one name in shaders",
-                        other.0
-                    ),
-                    "rename one of the two columns; a dot and an underscore look the same there",
-                ));
-            }
-        }
-    }
-    if !own.is_empty() {
-        text += "import hit;\n";
-    }
-    // the value of a body in a copy is that of the copy
-    let row = match scene.copy_bits() {
-        0 => "hit.row".to_owned(),
-        // passes without such functions do not get the table either
-        _ if own.is_empty() => String::new(),
-        bits => {
-            let rows = crate::values::COPY_ROWS;
-            text += &format!("public StructuredBuffer<uint> {rows};\n");
-            format!("hit.row >> 31 != 0 ? {rows}[(hit.row & 0x7fffffffu) >> {bits}] : hit.row")
-        }
-    };
-    for (short, (name, kind)) in own {
-        let (kind, buffer) = (slang(kind), buffer_name(&name));
-        text += &format!(
-            "public StructuredBuffer<{kind}> {buffer};\npublic {kind} piece_{short}(Hit hit)\n\
-             {{ if (hit.row == NO_PIECE) return {kind}(0); return {buffer}[{row}]; }}\n"
-        );
-    }
-    for (word, value) in lines {
-        text += &format!("public static const uint {word} = {value};\n");
-    }
-    text += "public StructuredBuffer<float> film_values;\n\
-             public float filmValue(uint place) { return film_values[place]; }\n\
-             public float3 filmValue3(uint place)\n\
-             { return float3(film_values[place], film_values[place + 1], film_values[place + 2]); }\n";
-    Ok(text)
-}
-
-/// The numbers behind [`names`] at one moment, never none.
-pub fn values(state: &FrameState, look: Option<&Look>) -> Vec<f32> {
-    let tracks = state.values.values().copied();
-    let own = look.iter().flat_map(|look| look.values.values().flatten());
-    let mut all: Vec<f32> = tracks.chain(own.copied()).collect();
-    if all.is_empty() {
-        all.push(0.0);
-    }
-    all
 }

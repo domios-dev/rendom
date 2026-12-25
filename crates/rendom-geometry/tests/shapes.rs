@@ -102,6 +102,7 @@ impl Set {
                 list: &self.list,
                 letters: None,
                 form: None,
+                mesh: None,
             },
         }
     }
@@ -189,7 +190,7 @@ impl Card {
                 match before {
                     None => frame.trace(&mut g, list, hits, [count, 1], false),
                     Some(before) => frame.trace_on(&mut g, before, list, hits, [count, 1], false),
-                }
+                };
                 before = Some(hits);
                 g.pass("follow", &self.follow)
                     .read("hits", hits)

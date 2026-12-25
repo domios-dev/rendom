@@ -1,0 +1,4 @@
+# made by make_meshes.py
+*.json
+meshes/
+.*.history/

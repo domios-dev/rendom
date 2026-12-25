@@ -64,8 +64,8 @@ fn parse_envelope(out: &RunOut) -> Value {
     assert_eq!(
         out.stdout.lines().count(),
         1,
-        "expected exactly one JSON line on stdout, got:\n{}",
-        out.stdout
+        "expected exactly one JSON line on stdout, got with exit code {}:\n{}\nand on stderr:\n{}",
+        out.code, out.stdout, out.stderr
     );
     let val: Value = serde_json::from_str(out.stdout.trim())
         .unwrap_or_else(|e| panic!("invalid JSON envelope: {e}\nstdout: {}", out.stdout));
@@ -308,6 +308,7 @@ fn overview_fits_one_screen_and_names_capabilities_steps_and_topics() {
             "sky",
             "fog",
             "shapes",
+            "meshes",
             "letters",
             "dust",
             "puffs",
@@ -1202,6 +1203,11 @@ fn seed_voice_and_history(film: &Path, name: &str) {
         scene["objects"].as_array_mut().unwrap().push(json!({"name": "towers", "class": "tower", "size_reason": "a test",
             "size": [12, 2, 4], "at": [0, 60, 2], "look": look, "build": {"kind": "copies", "of": ["tower"], "table": table}}));
         std::fs::write(&file, scene.to_string()).unwrap();
+    }
+    if name.starts_with("scene mesh") {
+        std::fs::create_dir(film.join("meshes")).unwrap();
+        let stone = include_bytes!("../../../tests/fixtures/mesh/stone.glb");
+        std::fs::write(film.join("meshes/stone.glb"), stone).unwrap();
     }
     if name.starts_with("scene ") {
         run("rendom scene set still_box.yaw 24 --by ben");

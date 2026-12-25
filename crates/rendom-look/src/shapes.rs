@@ -13,9 +13,9 @@ pub(crate) struct Faces {
 
 pub(crate) fn faces(scene: &Scene) -> Result<Faces, Error> {
     let mut out = Faces::default();
-    // neither has edges that anybody could name
+    // none of these has edges that anybody could name
     let words = |o: &Object| {
-        matches!(o.build, Build::Letters { .. } | Build::Field { shape: Some(_), .. })
+        matches!(o.build, Build::Letters { .. } | Build::Mesh { .. } | Build::Field { shape: Some(_), .. })
     };
     let shaped = |o: &Object| !o.shapes().1.is_empty() || words(o);
     if !scene.objects.iter().chain(scene.models.values().flatten()).any(shaped) {

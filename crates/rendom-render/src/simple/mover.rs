@@ -1,7 +1,8 @@
 //! The movers of `rendom-motion`, one for each object, behind the border of a frame.
 
 use crate::parts::{Film, Group, Moment, Mover, Pieces, World};
-use crate::shaders::{self, Shaders, names};
+use crate::names::names;
+use crate::shaders::Shaders;
 use crate::simple::geometry::upload;
 use crate::error::{of_card, refused};
 use rendom_core::{Error, PieceRest, Table, Tick};
@@ -10,6 +11,7 @@ use rendom_gpu::Kernel;
 use rendom_graph::{BufferId, Graph as Passes};
 use rendom_motion::card::{self, FieldNow};
 use rendom_motion::operator::Port;
+use rendom_look::Numbers;
 use rendom_motion::{Graph, Motion, Stored};
 use std::sync::Arc;
 
@@ -19,6 +21,8 @@ struct Object {
     first: u32,
     still: Option<Tick>,
     simulated: Option<Simulated>,
+    /// The values behind the names of the film's field, if an operator asks it.
+    numbers: Option<Numbers>,
 }
 
 /// What an object needs once its pieces are simulated: then its places are read, not calculated.
@@ -60,6 +64,7 @@ fn object(shaders: &mut Shaders, group: &Group, film: Film) -> Result<Object, Er
     };
     let mover = card::Mover::new(shaders.gpu(), &group.table, &group.graph, &own)?;
     let mut source = mover.source().clone();
+    let mut numbers = None;
     if mover.asks_field() {
         let Some(file) = &film.scene.film.distance else {
             return Err(refused(
@@ -68,10 +73,13 @@ fn object(shaders: &mut Shaders, group: &Group, film: Film) -> Result<Object, Er
                 "name its file under \"film\": {\"distance\": \"field.slang\"}, or take ball, box or floor",
             ));
         };
+        let path = shaders.film_file(file)?;
+        let names = names(film.scene, None, &path, film.folder)?;
         let field = Field {
-            files: vec![("names.slang".into(), names(film.scene, None)?)],
-            ..Field::new(shaders.film_file(file)?)
+            files: vec![("names.slang".into(), names.text)],
+            ..Field::new(path)
         };
+        numbers = Some(names.numbers);
         source = with_field(source, Some(&field)).map_err(of_card)?;
     }
     let at = mover.simulated_at(&film.time.strikes)?;
@@ -93,6 +101,7 @@ fn object(shaders: &mut Shaders, group: &Group, film: Film) -> Result<Object, Er
         first: group.first,
         still: group.still,
         simulated,
+        numbers,
     })
 }
 
@@ -114,9 +123,9 @@ impl Mover for Object {
         let (strikes, tick) = (&moment.film.time.strikes, Tick(i64::from(moment.tick)));
         let tick = self.still.map_or(tick, |still| tick.min(still));
         let mut field = || {
-            self.mover.asks_field().then(|| FieldNow {
+            self.numbers.as_ref().map(|numbers| FieldNow {
                 frame: moment.frame,
-                values: Some(upload(passes, "values", &shaders::values(moment.state, None))),
+                values: Some(upload(passes, "values", &numbers(moment.state, None))),
             })
         };
         if let Some(own) = self.simulated.as_ref().filter(|own| tick > own.at) {

@@ -2,7 +2,8 @@
 
 use crate::error::of_card;
 use crate::parts::{Film, card_tick};
-use crate::shaders::{Shaders, names, values};
+use crate::names::{names, names_of};
+use crate::shaders::Shaders;
 use crate::simple::geometry::upload;
 use rendom_core::math::Vec3;
 use rendom_core::{Digest, Error, Tick};
@@ -12,6 +13,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::time::Instant;
 use rendom_gpu::{Device, Kernel};
+use rendom_look::Numbers;
 use rendom_graph::{Graph as Passes, Runner};
 use rendom_motion::scatter::Distance;
 use rendom_scene::{Scene, state_at};
@@ -120,6 +122,7 @@ pub struct Field {
     runner: Runner,
     kernel: Kernel,
     files: Vec<(String, Digest)>,
+    numbers: Numbers,
     moment: Moment,
     /// The ticks that were asked.
     known: Vec<i32>,
@@ -133,24 +136,6 @@ pub struct Moment {
     values: Vec<f32>,
     tick: i32,
     frame: u32,
-}
-
-impl Moment {
-    /// The tracks of the film at this tick.
-    pub fn new(film: Film, tick: Tick) -> Result<Self, Error> {
-        // the objects are not asked: one of them comes loose at this very moment
-        let scene = Scene {
-            objects: Vec::new(),
-            groups: Vec::new(),
-            ..film.scene.clone()
-        };
-        let state = state_at(&scene, &film.time.strikes, tick)?;
-        Ok(Self {
-            values: values(&state, None),
-            tick: card_tick(tick)?,
-            frame: film.time.rate.tick_to_frame(tick).max(0) as u32,
-        })
-    }
 }
 
 impl Field {
@@ -169,19 +154,39 @@ impl Field {
     }
 
     fn of(gpu: &Device, mut shaders: Shaders, film: Film, file: &Path, tick: Tick) -> Result<Self, Error> {
+        let names = names(film.scene, None, file, film.folder)?;
         let own = rendom_geometry::Field {
-            files: vec![("names.slang".into(), names(film.scene, None)?)],
+            files: vec![("names.slang".into(), names.text)],
             ..rendom_geometry::Field::new(file)
         };
         let source = with_field(shaders.engine("ask_field.slang"), Some(&own)).map_err(of_card)?;
         let kernel = shaders.kernel(&source)?;
-        Ok(Self {
+        let mut field = Self {
             runner: Runner::new(gpu),
             kernel,
             files: shaders.files(),
-            moment: Moment::new(film, tick)?,
+            numbers: names.numbers,
+            moment: Moment::default(),
             known: Vec::new(),
             cost: Cost::default(),
+        };
+        field.moment = field.moment_at(film, tick)?;
+        Ok(field)
+    }
+
+    /// The film at this tick, to ask about. Nothing is compiled for it.
+    pub fn moment_at(&self, film: Film, tick: Tick) -> Result<Moment, Error> {
+        // the objects are not asked: one of them comes loose at this very moment
+        let scene = Scene {
+            objects: Vec::new(),
+            groups: Vec::new(),
+            ..film.scene.clone()
+        };
+        let state = state_at(&scene, &film.time.strikes, tick)?;
+        Ok(Moment {
+            values: (self.numbers)(&state, None),
+            tick: card_tick(tick)?,
+            frame: film.time.rate.tick_to_frame(tick).max(0) as u32,
         })
     }
 
@@ -322,6 +327,7 @@ struct SurfaceParams {
 pub struct Paint {
     runner: Runner,
     kernel: Kernel,
+    numbers: Numbers,
     values: Vec<f32>,
     object: u32,
     /// Of all questions so far.
@@ -338,10 +344,11 @@ impl Paint {
             return Ok(None);
         };
         let mut shaders = Shaders::new(gpu, film.folder);
-        // the values of the look stand behind the tracks, so its names are right for both files
+        let (distance, own) = (shaders.film_file(distance)?, shaders.film_file(surface)?);
+        let names = names_of(film.scene, Some(look), &[&distance, &own], film.folder)?;
         let own = rendom_geometry::Field {
-            files: vec![("names.slang".into(), names(film.scene, Some(look))?)],
-            ..rendom_geometry::Field::new(shaders.film_file(distance)?)
+            files: vec![("names.slang".into(), names.text)],
+            ..rendom_geometry::Field::new(distance)
         };
         let source = with_field(shaders.engine("ask_surface.slang"), Some(&own)).map_err(of_card)?;
         let source = shaders.with_film(source, "film_surface.slang", surface)?;
@@ -350,6 +357,7 @@ impl Paint {
         Ok(Some(Self {
             runner: Runner::new(gpu),
             kernel: shaders.kernel(&source)?,
+            numbers: names.numbers,
             values: Vec::new(),
             object: object.id().0,
             cost: Cost::default(),
@@ -361,7 +369,7 @@ impl Paint {
         let scene = Scene { objects: Vec::new(), groups: Vec::new(), ..film.scene.clone() };
         let state = state_at(&scene, &film.time.strikes, tick)?;
         let object = film.scene.objects.iter().find(|object| object.id().0 == self.object);
-        self.values = values(&state, object.and_then(|object| film.scene.looks.get(&object.look)));
+        self.values = (self.numbers)(&state, object.and_then(|object| film.scene.looks.get(&object.look)));
         in_portions(places.len(), &mut self.cost, |some| {
             let mut passes = Passes::new("colours");
             let wide: Vec<Asked> = some

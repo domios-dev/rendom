@@ -15,7 +15,7 @@ use rendom_output::{
     ExrWriteOptions, FrameWriteJob, FrameWriter, FrameWriterConfig, OutputError, OutputTarget,
     PngCompression, PngWriteOptions,
 };
-use rendom_render::{FileFormat, Film, Quality, Renderer, for_file};
+use rendom_render::{FileFormat, Film, Experience, Quality, Renderer, for_file};
 use rendom_render::shaders::Cost;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "rendom frame [--scene FILE]... --at 20f|1.5|box.hit+0.2[,...] [--time FILE] \
-                     [--quality clay|draft|look|final] [--samples N] [--out FILE] [--linear FILE]";
+                     [--quality clay|raw|draft|look|final] [--samples N] [--out FILE] [--linear FILE]";
 
 /// Stands in `--out` and `--linear` for the number of the frame, with five digits.
 const FRAME: &str = "{frame}";
@@ -49,11 +49,11 @@ pub fn run(words: &[String]) -> crate::Answer {
     })
 }
 
-/// The words of the command.
-struct Asked {
+/// The words of the command, and of `rendom watch`.
+pub(crate) struct Asked {
     /// At least one, each drawn at every moment.
-    scenes: Vec<PathBuf>,
-    time: Option<PathBuf>,
+    pub scenes: Vec<PathBuf>,
+    pub time: Option<PathBuf>,
     /// At least one, as written.
     at: Vec<String>,
     quality: String,
@@ -62,12 +62,36 @@ struct Asked {
     linear: Option<PathBuf>,
 }
 
+/// What stays between the pictures of one program.
+#[derive(Default)]
+pub(crate) struct Kept {
+    /// Opened for the first picture, when nothing can be wrong with the words any more.
+    gpu: Option<Device>,
+    experience: Option<Experience>,
+    /// The files of the film's own shaders in the last picture.
+    pub shaders: Vec<PathBuf>,
+}
+
+impl Kept {
+    /// The card; the first time it is opened and tells its name.
+    fn gpu(&mut self) -> Result<Device, Error> {
+        if let Some(gpu) = &self.gpu {
+            return Ok(gpu.clone());
+        }
+        let gpu = Device::new(DeviceOptions::default()).map_err(rendom_render::error::of_card)?;
+        let info = gpu.info();
+        log("gpu", format!("{}, driver {}", info.name, info.driver));
+        self.gpu = Some(gpu.clone());
+        Ok(gpu)
+    }
+}
+
 fn usage(message: String) -> Error {
     Error::new(Failure::Usage, "cli.usage", message, USAGE)
 }
 
 impl Asked {
-    fn read(words: &[String]) -> Result<Self, Error> {
+    pub fn read(words: &[String]) -> Result<Self, Error> {
         let (mut scenes, mut at) = (Vec::new(), Vec::new());
         let (mut time, mut quality, mut samples, mut out, mut linear) =
             (None, None, None, None, None);
@@ -165,6 +189,12 @@ struct Shot {
 }
 
 fn draw(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
+    let data = draw_on(asked, &mut Kept::default())?;
+    Ok((data, Vec::new()))
+}
+
+/// Draws all that is asked and gives the answer.
+pub(crate) fn draw_on(asked: &Asked, kept: &mut Kept) -> Result<Value, Error> {
     let start = Instant::now();
     let scenes = asked.scenes.iter();
     let mut reads = scenes
@@ -180,20 +210,19 @@ fn draw(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
     each_has_its_own_file(&reads)?;
     let many = reads.len() > 1 || reads[0].shots.len() > 1;
 
-    let gpu = Device::new(DeviceOptions::default()).map_err(rendom_render::error::of_card)?;
-    let info = gpu.info();
-    log("gpu", format!("{}, driver {}", info.name, info.driver));
+    let mut shaders = Vec::new();
     let mut frames = Vec::new();
     for read in &reads {
-        draw_scene(&gpu, read, asked, &quality, start, many, &mut frames)?;
+        shaders.extend(draw_scene(kept, read, asked, &quality, start, many, &mut frames)?);
     }
+    kept.shaders = shaders;
     let wall_ms = start.elapsed().as_secs_f64() * 1e3;
     log("cli", format!("{wall_ms:.0} ms in all"));
     let data = match many {
         false => frames.remove(0),
         true => json!({"frames": frames, "wall_ms": wall_ms}),
     };
-    Ok((data, Vec::new()))
+    Ok(data)
 }
 
 /// Reads a scene and its times and finds the frames, all without the card.
@@ -294,22 +323,26 @@ fn each_has_its_own_file(reads: &[Read]) -> Result<(), Error> {
 }
 
 /// Draws what is asked of one scene. `start` is the start of the program, `many` says that this picture is not
-/// the only one.
+/// the only one. Gives the files of the film's own shaders.
 fn draw_scene(
-    gpu: &Device,
+    kept: &mut Kept,
     read: &Read,
     asked: &Asked,
     quality: &Quality,
     start: Instant,
     many: bool,
     done: &mut Vec<Value>,
-) -> Result<(), Error> {
+) -> Result<Vec<PathBuf>, Error> {
     let film = Film {
         scene: &read.loaded.scene,
         time: &read.time.time,
         folder: read.path.parent().unwrap_or(Path::new(".")),
     };
+    let gpu = &kept.gpu()?;
     let mut renderer = Renderer::new(gpu, film, quality)?;
+    if let Some(experience) = kept.experience.take() {
+        renderer.know(experience);
+    }
     for note in renderer.notes() {
         log("bake", note.clone());
     }
@@ -327,6 +360,8 @@ fn draw_scene(
         "motion",
         format!("operators in use: {}", of_motion.join(", ")),
     );
+    let own = shaders.iter().filter_map(|(path, _)| path.strip_prefix("film/"));
+    let own: Vec<PathBuf> = own.map(|path| film.folder.join(path)).collect();
     for shot in &read.shots {
         // of several, each tells its own time, and the answer the whole
         let start = if many { Instant::now() } else { start };
@@ -343,7 +378,8 @@ fn draw_scene(
         })?;
         done.push(data);
     }
-    Ok(())
+    kept.experience = Some(renderer.experience());
+    Ok(own)
 }
 
 /// Draws, checks and writes one picture and tells about it.

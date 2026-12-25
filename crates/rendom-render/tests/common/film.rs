@@ -16,6 +16,9 @@ pub static WORDS: LazyLock<(Vec<u8>, [f32; 2])> = LazyLock::new(|| {
     (layer.to_bytes(), [right - left, top - low])
 });
 
+/// A broken stone of 64 triangles.
+pub const STONE: &[u8] = include_bytes!("../../../../tests/fixtures/mesh/stone.glb");
+
 #[derive(Clone, PartialEq)]
 pub struct Film {
     pub scene: Value,
@@ -28,6 +31,7 @@ pub struct Film {
 
 impl Film {
     /// Writes its shaders into a new folder. The path plays no part in an identity.
+    #[allow(dead_code)] // who changes a film keeps its folder
     pub fn folder(&self) -> tempfile::TempDir {
         let folder = tempfile::tempdir().unwrap();
         self.write(folder.path());
@@ -51,6 +55,7 @@ impl Film {
             rendom_output::write_png(&path, &image, Default::default()).unwrap();
         }
         std::fs::write(folder.join("words.rdl"), &WORDS.0).unwrap();
+        std::fs::write(folder.join("stone.glb"), STONE).unwrap();
     }
 }
 
@@ -167,12 +172,23 @@ pub fn with_shaders() -> Film {
         "build": {"kind": "field", "shape": "rock", "set": {"sharp": 0.7, "ledges": 0.4}, "seed": 5}}));
     objects.push(json!({"name": "bump", "class": "free", "size": [0.5, 0.5, 0.4], "at": [-1.2, -1.9, 0.2], "look": "paint",
         "build": {"kind": "field", "shape": "bell", "extra": {"arrive": {"i32": [0]}}, "operators": [{"name": "open", "operator": "grow", "set": {"land": "tower.up", "flight": 0.3}}]}}));
+    // a mesh that grows, and the same file as copies that fly
+    let mesh = json!({"kind": "mesh", "file": "stone.glb", "digest": rendom_core::Digest::of(STONE)});
+    let mut pebble = json!({"name": "pebble", "class": "free", "size": [0.5, 0.4, 0.4], "at": [1.0, -1.9, 0.2], "yaw": 25, "look": "tower_stone", "build": mesh});
+    pebble["build"]["extra"] = json!({"arrive": {"i32": [0]}});
+    pebble["build"]["operators"] = json!([{"name": "open", "operator": "grow", "set": {"land": "tower.up", "flight": 0.3}}]);
+    objects.push(pebble);
+    let table = json!({"id": {"u32": [1, 2]}, "rest_place": {"vec3": [[-0.4, 0, 0], [0.4, 0.1, 0.1]]}, "scale": {"f32": [1, 0.7]}, "seed": {"u32": [5, 6]},
+        "start_place": {"vec3": [[0, 0, 2], [0, 0, 2]]}, "arrive": {"i32": [0, 4000]}, "spin": {"vec3": [[0, 0, 0], [0, 2, 0]]}, "lift": {"f32": [0, 0]}});
+    objects.push(json!({"name": "lumps", "class": "free", "size": [1.4, 0.6, 0.6], "at": [0.4, -2.4, 0.3], "look": "paint",
+        "build": {"kind": "copies", "of": ["lump"], "table": table, "operators": [{"name": "fly", "operator": "arrival", "set": {"land": "tower.up", "flight": 0.3}}]}}));
     objects[3]["look"] = json!("checks");
     // a value of its own that no motion reads, and one that is written in each sample
     objects[3]["build"]["table"]["soot"] = json!({"f32": [0.2, 0.7]});
     objects[5]["look"] = json!("checks");
     objects[5]["build"] = json!({"kind": "solid", "operators": [{"name": "lean", "operator": "lean", "set": {"at": "flare", "far": 0.2}}]});
     scene["models"]["tuft"][0]["look"] = json!("checks");
+    scene["models"]["lump"] = json!([{"name": "lump_body", "class": "free", "size": [0.4, 0.3, 0.3], "at": [0, 0, 0.1], "look": "tower_stone", "build": mesh}]);
     scene["looks"]["checks"] =
         json!({"kind": "material.film", "surface": "checks.slang", "values": {"dark": 0.5}});
     let files = [

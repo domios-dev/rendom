@@ -19,6 +19,12 @@ StructuredBuffer<uint64_t> copy_models;     // the ray structure of each model
 #if SHAPES
 StructuredBuffer<uint> shape_of;
 #endif
+#ifndef MESHES
+#define MESHES 0
+#endif
+#if MESHES
+#include "mesh.slang"
+#endif
 #if !LANDED
 StructuredBuffer<PieceNow> now;
 #endif
@@ -54,6 +60,16 @@ void main(uint3 id : SV_DispatchThreadID)
 #if SHAPES
     if (shaped) i.offsetAndFlags = range.object | (INSTANCE_NOT_OPAQUE << 24);
 #endif
+#if MESHES
+    if (there && isMesh(row))
+    {
+        // the box from -1 to 1 again, and nobody asks a shader about its triangles
+        i.shape = meshOf(row).shape;
+        i.idAndMask = row & 0xffffffu | range.seen << 28;
+        // but about those that a picture cuts: they say so themselves
+        i.offsetAndFlags = range.object | (meshOf(row).asks != 0 ? 0 : INSTANCE_OPAQUE << 24);
+    }
+#endif
     // whatever does not exist yet must have no say in how the structure is built
     if (!there) i = makeInstance(float3(0.0), float3(0.0), float3(0.0), float3(0.0), 0, 0, 0, 0);
 #if COPY_BITS
@@ -69,6 +85,23 @@ void main(uint3 id : SV_DispatchThreadID)
         i.offsetAndFlags = range.object;
 #else
         i.offsetAndFlags |= range.object;
+#endif
+#if MESHES
+        if (mesh_of[k.first] != 0)
+        {
+            // its model is the mesh itself, and the place of the mesh in the model goes into the instance
+            PieceRest body = scaledBody(rest[k.first], k.scale);
+            float3 grown = n.size / r.full_size, h = 0.5 * body.full_size;
+            float3 ways[4] = { float3(h.x, 0, 0), float3(0, h.y, 0), float3(0, 0, h.z), float3(0.0) };
+            for (uint a = 0; a < 4; a++)
+            {
+                float3 own = rotate(body.rest_turn, ways[a]) + (a == 3 ? body.rest_place : float3(0.0));
+                ways[a] = leanBy(k.lean, rotate(n.turn, own * grown));
+            }
+            i = makeInstance(ways[0], ways[1], ways[2], n.place + ways[3], row, meshes[mesh_of[k.first] - 1].shape, range.seen << 4,
+                             meshes[mesh_of[k.first] - 1].asks != 0 ? 0 : INSTANCE_OPAQUE);
+            i.offsetAndFlags |= range.object;
+        }
 #endif
     }
 #endif

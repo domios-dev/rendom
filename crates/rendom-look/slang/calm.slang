@@ -7,6 +7,7 @@
 // Where water is rough so many paths meet the window that no dot stands alone any more, and its streak is all grain,
 // another one in each frame. But a rough mirror shows nothing finer than its own blur. So before the dots are looked for,
 // each pixel shares its light with the mirrors as far away as a part of that blur. Close to a thing the blur is small.
+// Only a `calm_water` above 1 asks for that; `share` is what it has above 1 there, and up to 1 everywhere else.
 //
 // Near pixels take only as much as nobody notices; the rest of a strong dot goes far and thin. Otherwise it would show
 // as a square for one frame.

@@ -203,8 +203,7 @@ fn film(play: &Play) -> Film<'_> {
         scene: &play.scene,
         strikes: &play.time.strikes,
         folder: &play.folder,
-        names: rendom_render::shaders::names,
-        values: rendom_render::shaders::values,
+        names: rendom_render::names::names,
     }
 }
 
@@ -260,8 +259,10 @@ impl<'a> Player<'a> {
             None => None,
             Some(file) => {
                 // the field of the examples uses no values, so it gets the names only
-                let names = rendom_render::shaders::names(&play.scene, None)?;
+                let path = play.folder.join(file);
+                let names = rendom_render::names::names(&play.scene, None, &path, &play.folder)?;
                 let names = names
+                    .text
                     .split("public StructuredBuffer")
                     .next()
                     .unwrap_or_default();
@@ -271,6 +272,7 @@ impl<'a> Player<'a> {
             }
         };
         let world = World {
+            skins: false,
             forms: Vec::new(),
             models: Vec::new(),
             pieces: objects
@@ -286,6 +288,7 @@ impl<'a> Player<'a> {
                         list: o.shapes.1,
                         letters: None,
                         form: None,
+                        mesh: None,
                     },
                 })
                 .collect(),

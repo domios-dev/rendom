@@ -1,7 +1,7 @@
 //! The kinds of looks a scene may name, their values, units, ranges and defaults.
 
 use rendom_core::{Error, Failure, Knob, Name, Setting};
-use rendom_scene::{FrameState, Look, Scene};
+use rendom_scene::{BANDS, FrameState, Look, Scene};
 use rendom_shading::params::{self, ParamSet, Value};
 use rendom_shading::{Kind, param_block, param_set};
 use std::collections::BTreeMap;
@@ -15,6 +15,17 @@ param_block! {
         mirror:    number "share", 0.0 to 0.2, [0.04], "how much it mirrors, seen from straight above";
         chalk:     number "share", 0.0 to 1.0, [0.3], "how flat and dusty the colour looks from the side";
         glow:      colour "linear", 0.0 to 25.0, [[0.0, 0.0, 0.0]], "light of its own";
+        snow:      number "share", 0.0 to 1.0, [0.0], "snow on what looks up: 0 none, 0.5 on flat places, 1 on roofs as well";
+    }
+}
+param_block! {
+    /// What a file of triangles says of its own surface, and how it is changed.
+    Mesh {
+        tint:      colour "linear", 0.0 to 4.0, [[1.0, 1.0, 1.0]], "multiplies the colours of the file";
+        roughness: number "times", 0.0 to 4.0, [1.0], "multiplies the roughness of the file";
+        glow:      number "times", 0.0 to 25.0, [1.0], "multiplies what glows in the file; 0 puts it out";
+        mirror:    number "share", 0.0 to 0.2, [0.04], "how much it mirrors, seen from straight above";
+        chalk:     number "share", 0.0 to 1.0, [0.0], "how flat and dusty the colour looks from the side";
         snow:      number "share", 0.0 to 1.0, [0.0], "snow on what looks up: 0 none, 0.5 on flat places, 1 on roofs as well";
     }
 }
@@ -169,7 +180,7 @@ param_block! {
         dots:    number "1", 0.05 to 1000.0, [3.0], "the brightest light one path may bring over a reflection; takes single bright dots away";
         focus:   number "0 to 1", 0.0 to 1.0, [0.0], "sends samples to where the noise is, such as windows in water, and away from calm sky: 1 quicker and a cleaner picture, 0 all pixels alike";
         soften:  number "share", 0.0 to 1.0, [0.0], "smooths the light matte faces get from all around, along each face; colours, lamps, shadows and mirrors stay sharp";
-        calm_water: number "share", 0.0 to 1.0, [0.0], "spreads single bright dots in water and mirrors over the pixels beside them, without losing their light; streaks and clear images stay";
+        calm_water: number "0 to 2", 0.0 to 2.0, [0.0], "up to 1 spreads single bright dots in water and mirrors over the pixels beside them; from 1 to 2 also evens the grain in streaks on rough water. No light is lost, clear images stay";
         still:   number "0 or 1", 0.0 to 1.0, [0.0], "noise on resting things while the camera stands still: 1 keeps the grain still, 0 lets it change each frame";
         bake:    number "0 or 1", 0.0 to 1.0, [0.0], "what dull surfaces reflect: 1 calmer and faster on resting stones, 0 live bounce every frame";
     }
@@ -179,6 +190,7 @@ param_set! {
     /// The values of this crate; those of the materials and of the finish are in `rendom_shading::Look`.
     Own {
         plain: Plain[0],
+        mesh: Mesh[0],
         slate: Cover[0],
         honey: Cover[0],
         rock: Cover[0],
@@ -241,7 +253,7 @@ pub const SCREEN: &str = "material.screen";
 pub const DUST: &str = "material.dust";
 
 /// Every kind.
-pub const KINDS: [LookKind; 18] = [
+pub const KINDS: [LookKind; 19] = [
     kind(
         "material.slate",
         "slate",
@@ -328,6 +340,12 @@ pub const KINDS: [LookKind; 18] = [
         "plain",
         "one colour without a pattern",
         &["colour", "roughness", "glow"],
+    ),
+    kind(
+        rendom_scene::OWN_COLOURS,
+        "mesh",
+        "the colours, roughness, glow and pictures of a .glb file; a mesh without a look has it",
+        &["tint", "roughness", "glow"],
     ),
     kind(
         "material.dust",
@@ -533,8 +551,8 @@ fn set(block: &mut Block, group: &str, name: &str, numbers: &[f32]) -> Result<()
     }
     let own = format!("{group}.{name}");
     let shading = format!("{}.{name}", there(group));
-    let in_own = params::rows::<Own>().find(|r| r.name() == own);
-    let in_shading = params::rows::<rendom_shading::Look>().find(|r| r.name() == shading);
+    let in_own = params::rows::<Own>().find(|r| r.is(&own));
+    let in_shading = params::rows::<rendom_shading::Look>().find(|r| r.is(&shading));
     let Some(row) = in_own.or(in_shading) else {
         let mut known: Vec<&str> = params::rows::<Own>()
             .filter(|r| r.group.name == group)
@@ -587,6 +605,14 @@ pub(crate) fn alike(a: &str, b: &str) -> usize {
     start + 3 * part
 }
 
+/// The three of these names that are written most like this one.
+pub fn nearest<'a>(name: &str, known: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut known: Vec<&str> = known.collect();
+    known.sort_by_key(|k| (edit_distance(k, name), *k));
+    known.truncate(3);
+    known
+}
+
 /// Levenshtein edit distance (ASCII-lowercased), for ranking nearest knob and kind names.
 pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
     let a: Vec<u8> = a.bytes().map(|c| c.to_ascii_lowercase()).collect();
@@ -625,7 +651,9 @@ pub fn block(name: &Name, look: &Look, tracks: &BTreeMap<Name, f32>) -> Result<B
         .iter()
         .map(|(n, v)| (n.as_str().to_owned(), v.clone()));
     let start = format!("{name}.");
-    let moving = tracks.iter().filter_map(|(track, value)| {
+    // the tracks lie in the order of their names, and a film has thousands
+    let near = tracks.range(name..).take_while(|(track, _)| track.as_str().starts_with(name.as_str()));
+    let moving = near.filter_map(|(track, value)| {
         let value_name = track.as_str().strip_prefix(&start)?;
         Some((value_name.to_owned(), vec![*value]))
     });
@@ -697,6 +725,8 @@ pub fn flat_colour(look: &Look) -> Option<([f32; 3], bool)> {
         "material.pane" => return Some(([1.0, 0.72, 0.38], true)),
         SCREEN => return Some(([0.62, 0.78, 1.0], true)),
         "material.water" => return Some(([0.02, 0.05, 0.07], false)),
+        // the hits bring the colours of the file
+        rendom_scene::OWN_COLOURS => return Some((value("tint")?, false)),
         _ => {}
     }
     if let (Some(light), Some(dark)) = (value("colour_light"), value("colour_dark")) {
@@ -736,6 +766,13 @@ pub fn check(scene: &Scene) -> Vec<Error> {
                 },
                 "a look with \"surface\": \"file.slang\" has the kind material.film, and no other"
                     .into(),
+            ));
+        }
+        if film && look.bands().is_none() && look.values.iter().any(|value| value.0.as_str() == BANDS) {
+            errors.push(refused(
+                "look.wrong_form",
+                format!("look \"{name}\": \"{BANDS}\" is a list of colours from shadow to light"),
+                "write them as [[0.1, 0.1, 0.2], [0.8, 0.7, 0.5]]; a fourth number is the light at which a colour begins".into(),
             ));
         }
         if (kind == SCREEN) == look.picture.is_empty() {
@@ -778,15 +815,16 @@ pub fn check(scene: &Scene) -> Vec<Error> {
             ));
         }
     }
-    for object in scene.objects.iter().chain(scene.model_objects()) {
-        if let Some(look) = scene.looks.get(&object.look)
+    let things = scene.objects.iter().chain(scene.model_objects());
+    for (object, name) in things.flat_map(|object| object.looks().map(move |look| (object, look))) {
+        if let Some(look) = scene.looks.get(name)
             && !look.kind.as_str().starts_with("material.")
         {
             errors.push(refused(
                 "look.no_material",
                 format!(
                     "\"{}\" is made of \"{}\", which is a {}",
-                    object.name, object.look, look.kind
+                    object.name, name, look.kind
                 ),
                 "give the object a look whose kind begins with material.".into(),
             ));
