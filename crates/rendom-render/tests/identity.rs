@@ -517,7 +517,8 @@ mod identity {
             objects.push(json!({"name": "smoke", "class": "free", "size": [9, 9, 9], "at": [0, 0, 1], "look": "smoke", "casts": false,
                 "build": {"kind": "points", "table": table, "operators": [{"name": "puff", "operator": "puff", "set": {"at": 1.25}}]}}));
             film.scene["looks"]["smoke"] = json!({"kind": "material.dust", "values": {"glow": 2}});
-            draw(&gpu(), &film, &quality(4)).unwrap()
+            let folder = film.folder();
+            draw(&gpu(), &film, folder.path(), &quality(4)).unwrap()
         };
         let (first, other) = (with(40, 1.0), with(70, -2.0));
         let rate = FilmTime::read("time.json", &film().time.to_string()).unwrap().rate;
