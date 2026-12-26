@@ -10,17 +10,34 @@ use rendom_check::{
     CheckResult, FrameIntegrityMetrics, IntegrityConfig, check_frame, check_frame_file,
 };
 use rendom_core::{Envelope, Error, Failure, FilmTime, Tick, When};
-use rendom_gpu::{Device, DeviceOptions};
+use rendom_gpu::{Device, DeviceInfo, DeviceOptions};
 use rendom_output::{
-    ExrWriteOptions, FrameWriteJob, FrameWriter, FrameWriterConfig, OutputError, OutputTarget,
-    PngCompression, PngWriteOptions,
+    DiskWriteBackend, ExrWriteOptions, FrameWriteJob, OutputError, OutputTarget, PngCompression,
+    PngWriteOptions, WriteBackend,
 };
-use rendom_render::{FileFormat, Film, Experience, Quality, Renderer, for_file};
+use rendom_render::{Drawn, Experience, FileFormat, Film, Quality, Renderer, for_file};
 use rendom_render::shaders::Cost;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
+
+/// Pictures the card may work on at once.
+const GPU_IN_FLIGHT_LIMIT: usize = 2;
+/// Completed pictures waiting for a worker thread to check and pack them, so memory stays bounded.
+const FINISHERS_MAX_WAITING: usize = 2;
+
+/// Threads that check, pack, write and re-read finished pictures beside the card.
+fn finisher_workers(format: FileFormat, has_linear: bool, shots: usize) -> usize {
+    let want = match (format, has_linear) {
+        (FileFormat::Png16Small, _) | (_, true) => 4,
+        (FileFormat::Png8Fast | FileFormat::Exr, false) => 2,
+    };
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    want.min(shots).min(cores).max(1)
+}
 
 const USAGE: &str = "rendom frame [--scene FILE]... --at 20f|1.5|box.hit+0.2[,...] [--time FILE] \
                      [--quality clay|raw|draft|look|final] [--samples N] [--out FILE] [--linear FILE]";
@@ -215,18 +232,76 @@ pub(crate) fn draw_on(asked: &Asked, kept: &mut Kept) -> Result<Value, Error> {
     }
     each_has_its_own_file(&reads)?;
     let many = reads.len() > 1 || reads[0].shots.len() > 1;
+    let gpu = kept.gpu()?;
+    let card_info = gpu.info().clone();
 
     let mut shaders = Vec::new();
-    let mut frames = Vec::new();
-    for read in &reads {
-        shaders.extend(draw_scene(kept, read, asked, &quality, start, many, &mut frames)?);
-    }
-    kept.shaders = shaders;
-    let wall_ms = start.elapsed().as_secs_f64() * 1e3;
-    log("cli", format!("{wall_ms:.0} ms in all"));
-    let data = match many {
-        false => frames.remove(0),
-        true => json!({"frames": frames, "wall_ms": wall_ms}),
+    let data = if !many {
+        let read = &reads[0];
+        let shot = &read.shots[0];
+        let (mut renderer, own) = open_scene(&gpu, kept, read, &quality)?;
+        shaders.extend(own);
+        let started = renderer.start(shot.frame)?;
+        let drawn = renderer.finish(started)?;
+        log_graph(&drawn);
+        let data = finish_shot(&card_info, read, shot, asked, &quality, drawn, start, || false)?
+            .expect("single picture is never stopped");
+        kept.experience = Some(renderer.experience());
+        kept.shaders = shaders;
+        let wall_ms = start.elapsed().as_secs_f64() * 1e3;
+        log("cli", format!("{wall_ms:.0} ms in all"));
+        data
+    } else {
+        let scene_counts: Vec<usize> = reads.iter().map(|read| read.shots.len()).collect();
+        let total_shots: usize = scene_counts.iter().sum();
+        let workers = finisher_workers(quality.file, asked.linear.is_some(), total_shots);
+        let labels: Vec<(String, String)> = reads
+            .iter()
+            .flat_map(|read| {
+                let scene = shown(read.path);
+                read.shots
+                    .iter()
+                    .map(move |shot| (scene.clone(), shot.at.clone()))
+            })
+            .collect();
+        let mut state = (kept, &mut shaders);
+        let frames = run_pipeline(
+            &scene_counts,
+            workers,
+            &mut state,
+            |index| (labels[index].0.as_str(), labels[index].1.as_str()),
+            |(kept, shaders), scene_idx| {
+                let (renderer, own) = open_scene(&gpu, kept, &reads[scene_idx], &quality)?;
+                shaders.extend(own);
+                Ok(renderer)
+            },
+            |renderer, scene_idx, shot_idx| renderer.start(reads[scene_idx].shots[shot_idx].frame),
+            |renderer, started| {
+                let drawn = renderer.finish(started)?;
+                log_graph(&drawn);
+                Ok(drawn)
+            },
+            |(kept, _), mut renderer| {
+                kept.experience = Some(renderer.experience());
+            },
+            |scene_idx, shot_idx, drawn, shot_start, stopped| {
+                finish_shot(
+                    &card_info,
+                    &reads[scene_idx],
+                    &reads[scene_idx].shots[shot_idx],
+                    asked,
+                    &quality,
+                    drawn,
+                    shot_start,
+                    stopped,
+                )
+            },
+        )?;
+        let (kept, _) = state;
+        kept.shaders = shaders;
+        let wall_ms = start.elapsed().as_secs_f64() * 1e3;
+        log("cli", format!("{wall_ms:.0} ms in all"));
+        json!({"frames": frames, "wall_ms": wall_ms})
     };
     Ok(data)
 }
@@ -328,23 +403,18 @@ fn each_has_its_own_file(reads: &[Read]) -> Result<(), Error> {
     Ok(())
 }
 
-/// Draws what is asked of one scene. `start` is the start of the program, `many` says that this picture is not
-/// the only one. Gives the files of the film's own shaders.
-fn draw_scene(
+/// Opens a renderer for one scene, logs its shaders and operators, and returns the film's own shader files.
+fn open_scene<'a>(
+    gpu: &Device,
     kept: &mut Kept,
-    read: &Read,
-    asked: &Asked,
-    quality: &Quality,
-    start: Instant,
-    many: bool,
-    done: &mut Vec<Value>,
-) -> Result<Vec<PathBuf>, Error> {
+    read: &'a Read<'a>,
+    quality: &'a Quality,
+) -> Result<(Renderer<'a>, Vec<PathBuf>), Error> {
     let film = Film {
         scene: &read.loaded.scene,
         time: &read.time.time,
         folder: read.path.parent().unwrap_or(Path::new(".")),
     };
-    let gpu = &kept.gpu()?;
     let mut renderer = Renderer::new(gpu, film, quality)?;
     if let Some(experience) = kept.experience.take() {
         renderer.know(experience);
@@ -379,40 +449,10 @@ fn draw_scene(
     );
     let own = shaders.iter().filter_map(|(path, _)| path.strip_prefix("film/"));
     let own: Vec<PathBuf> = own.map(|path| film.folder.join(path)).collect();
-    for shot in &read.shots {
-        // of several, each tells its own time, and the answer the whole
-        let start = if many { Instant::now() } else { start };
-        let data = draw_shot(gpu, &mut renderer, read, shot, asked, quality, start);
-        let data = data.map_err(|mut error| {
-            if many {
-                error.message = format!("{} at {}: {}", shown(read.path), shot.at, error.message);
-            }
-            if let Some(last) = done.last() {
-                let count = done.len();
-                error.next += &format!("; {count} of the pictures are written, the last is {}", last["file"]);
-            }
-            error
-        })?;
-        done.push(data);
-    }
-    kept.experience = Some(renderer.experience());
-    Ok(own)
+    Ok((renderer, own))
 }
 
-/// Draws, checks and writes one picture and tells about it.
-fn draw_shot(
-    gpu: &Device,
-    renderer: &mut Renderer,
-    read: &Read,
-    shot: &Shot,
-    asked: &Asked,
-    quality: &Quality,
-    start: Instant,
-) -> Result<Value, Error> {
-    let (time, frame) = (&read.time.time, shot.frame);
-    let open = time.rate.frame_to_tick(i64::from(frame));
-    let started = renderer.start(frame)?;
-    let drawn = renderer.finish(started)?;
+fn log_graph(drawn: &Drawn) {
     let report = &drawn.report;
     log(
         "graph",
@@ -422,6 +462,231 @@ fn draw_shot(
             report.gpu_ms
         ),
     );
+}
+
+struct Work<D> {
+    index: usize,
+    scene: usize,
+    shot: usize,
+    drawn: D,
+    start: Instant,
+}
+
+enum ShotOutcome {
+    Written(Value),
+    Failed(Error),
+}
+
+/// Runs a list of shots across one or more scenes: at most `GPU_IN_FLIGHT_LIMIT` pictures on the card at once,
+/// while `workers` threads check, pack, write and re-read finished pictures beside the card.
+///
+/// Answers stay in requested order. On a fault, the earliest failing shot (or scene setup before it) is returned,
+/// with the shot's scene and moment named and any already-written pictures counted.
+#[allow(clippy::too_many_arguments)]
+fn run_pipeline<'a, C, R, S, D>(
+    scene_counts: &[usize],
+    workers: usize,
+    state: &mut C,
+    shot_label: impl Fn(usize) -> (&'a str, &'a str),
+    mut open_scene: impl FnMut(&mut C, usize) -> Result<R, Error>,
+    mut start_shot: impl FnMut(&mut R, usize, usize) -> Result<S, Error>,
+    mut finish_card: impl FnMut(&mut R, S) -> Result<D, Error>,
+    mut close_scene: impl FnMut(&mut C, R),
+    pack_shot: impl Fn(usize, usize, D, Instant, &dyn Fn() -> bool) -> Result<Option<Value>, Error> + Sync,
+) -> Result<Vec<Value>, Error>
+where
+    D: Send,
+{
+    let total: usize = scene_counts.iter().sum();
+    let (to, from) = mpsc::sync_channel::<Work<D>>(FINISHERS_MAX_WAITING);
+    let from = Mutex::new(from);
+    let failed_at = AtomicUsize::new(usize::MAX);
+    let results: Mutex<Vec<Option<ShotOutcome>>> =
+        Mutex::new((0..total).map(|_| None).collect());
+
+    let scene_error = std::thread::scope(|scope| -> Result<Option<(usize, Error)>, Error> {
+        let to = to;
+        for number in 0..workers {
+            let from = &from;
+            let failed_at = &failed_at;
+            let results = &results;
+            let pack = &pack_shot;
+            std::thread::Builder::new()
+                .name(format!("rendom-frame-{number}"))
+                .spawn_scoped(scope, move || {
+                    loop {
+                        let next = from.lock().unwrap_or_else(|b| b.into_inner()).recv();
+                        let Ok(work) = next else { break };
+                        if failed_at.load(Ordering::Acquire) < work.index {
+                            drop(work.drawn);
+                            continue;
+                        }
+                        let stopped = || failed_at.load(Ordering::Acquire) < work.index;
+                        let outcome =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                pack(work.scene, work.shot, work.drawn, work.start, &stopped)
+                            }))
+                            .unwrap_or_else(|_| {
+                                Err(Error::new(
+                                    Failure::Engine,
+                                    "render.finish_failed",
+                                    "a picture could not be checked or written",
+                                    "run the command again; if it comes back, report it",
+                                ))
+                            });
+                        match outcome {
+                            Ok(Some(value)) => {
+                                results.lock().unwrap_or_else(|b| b.into_inner())[work.index] =
+                                    Some(ShotOutcome::Written(value));
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                failed_at.fetch_min(work.index, Ordering::AcqRel);
+                                results.lock().unwrap_or_else(|b| b.into_inner())[work.index] =
+                                    Some(ShotOutcome::Failed(error));
+                            }
+                        }
+                    }
+                })
+                .map_err(|error| {
+                    Error::new(
+                        Failure::Engine,
+                        "render.finish_failed",
+                        format!("no thread could be started: {error}"),
+                        "end other programs, then try again",
+                    )
+                })?;
+        }
+
+        let mut scene_error: Option<(usize, Error)> = None;
+        let mut base = 0usize;
+        for (scene_idx, &shot_count) in scene_counts.iter().enumerate() {
+            if failed_at.load(Ordering::Acquire) <= base {
+                break;
+            }
+            let mut renderer = match open_scene(state, scene_idx) {
+                Ok(renderer) => renderer,
+                Err(error) => {
+                    failed_at.fetch_min(base, Ordering::AcqRel);
+                    scene_error = Some((base, error));
+                    break;
+                }
+            };
+            let mut next_shot = 0usize;
+            let mut gpu_queue: VecDeque<(usize, usize, Instant, S)> =
+                VecDeque::with_capacity(GPU_IN_FLIGHT_LIMIT);
+            loop {
+                while gpu_queue.len() < GPU_IN_FLIGHT_LIMIT && next_shot < shot_count {
+                    let index = base + next_shot;
+                    if failed_at.load(Ordering::Acquire) <= index {
+                        break;
+                    }
+                    let shot_start = Instant::now();
+                    match start_shot(&mut renderer, scene_idx, next_shot) {
+                        Ok(started) => {
+                            gpu_queue.push_back((index, next_shot, shot_start, started));
+                            next_shot += 1;
+                        }
+                        Err(error) => {
+                            failed_at.fetch_min(index, Ordering::AcqRel);
+                            results.lock().unwrap_or_else(|b| b.into_inner())[index] =
+                                Some(ShotOutcome::Failed(error));
+                            break;
+                        }
+                    }
+                }
+                let Some((index, shot_idx, shot_start, started)) = gpu_queue.pop_front() else {
+                    break;
+                };
+                let drawn = finish_card(&mut renderer, started);
+                if failed_at.load(Ordering::Acquire) < index {
+                    drop(drawn);
+                    continue;
+                }
+                match drawn {
+                    Ok(drawn) => {
+                        if failed_at.load(Ordering::Acquire) < index {
+                            drop(drawn);
+                            continue;
+                        }
+                        to.send(Work {
+                            index,
+                            scene: scene_idx,
+                            shot: shot_idx,
+                            drawn,
+                            start: shot_start,
+                        })
+                        .expect("finisher threads live until `to` is dropped");
+                    }
+                    Err(error) => {
+                        failed_at.fetch_min(index, Ordering::AcqRel);
+                        results.lock().unwrap_or_else(|b| b.into_inner())[index] =
+                            Some(ShotOutcome::Failed(error));
+                    }
+                }
+            }
+            if failed_at.load(Ordering::Acquire) == usize::MAX {
+                close_scene(state, renderer);
+            }
+            base += shot_count;
+        }
+        drop(to);
+        Ok(scene_error)
+    })?;
+
+    let mut frames = Vec::with_capacity(total);
+    let mut first_error: Option<(usize, Error)> = None;
+    for (index, slot) in results
+        .into_inner()
+        .unwrap_or_else(|b| b.into_inner())
+        .into_iter()
+        .enumerate()
+    {
+        match slot {
+            Some(ShotOutcome::Written(data)) => frames.push(data),
+            Some(ShotOutcome::Failed(error)) if first_error.is_none() => {
+                first_error = Some((index, error));
+            }
+            Some(ShotOutcome::Failed(_)) | None => {}
+        }
+    }
+    if let Some((shot_index, mut error)) = first_error {
+        if let Some((scene_at, err)) = scene_error
+            && scene_at < shot_index
+        {
+            return Err(err);
+        }
+        let (scene_label, shot_at) = shot_label(shot_index);
+        error.message = format!("{scene_label} at {shot_at}: {}", error.message);
+        if let Some(last) = frames.last() {
+            let count = frames.len();
+            error.next += &format!(
+                "; {count} of the pictures are written, the last is {}",
+                last["file"]
+            );
+        }
+        return Err(error);
+    }
+    if let Some((_, err)) = scene_error {
+        return Err(err);
+    }
+    Ok(frames)
+}
+
+/// Checks, packs, writes and re-reads one drawn picture, and tells about it.
+#[allow(clippy::too_many_arguments)]
+fn finish_shot(
+    info: &DeviceInfo,
+    read: &Read,
+    shot: &Shot,
+    asked: &Asked,
+    quality: &Quality,
+    drawn: Drawn,
+    start: Instant,
+    stopped: impl Fn() -> bool,
+) -> Result<Option<Value>, Error> {
+    let (time, frame) = (&read.time.time, shot.frame);
+    let open = time.rate.frame_to_tick(i64::from(frame));
     let size = drawn.frame.size();
     let expected = IntegrityConfig {
         expected_size: Some(size),
@@ -429,12 +694,30 @@ fn draw_shot(
     };
     // Before the file: only here a value that is no number can still be seen.
     good(check_frame(&drawn.frame, expected))?;
+    if stopped() {
+        return Ok(None);
+    }
     let ready = for_file(&drawn, quality.file)?;
     let linear_ready = shot
         .linear
         .as_ref()
         .map(|_| for_file(&drawn, FileFormat::Exr))
         .transpose()?;
+    let folder = read.path.parent().unwrap_or(Path::new("."));
+    let words = crate::letters::judge(&read.loaded.scene, time, folder, open, &drawn)?;
+    let metadata = drawn.frame.metadata().clone();
+    let Drawn {
+        frame: raw_frame,
+        picture,
+        report,
+        rays,
+        ..
+    } = drawn;
+    // Free the float32 layers before packing and re-reading the file.
+    drop((raw_frame, picture));
+    if stopped() {
+        return Ok(None);
+    }
     log(
         "render",
         format!("frame {frame} with {} samples", quality.samples),
@@ -443,7 +726,6 @@ fn draw_shot(
     log("image", format!("{size}, layers {}", names.join(", ")));
     write(ready, &shot.out, quality.file)?;
     log("output", format!("wrote {}", shown(&shot.out)));
-    let metadata = drawn.frame.metadata();
     let check = good(check_frame_file(&shot.out, Some(frame), metadata.tick, expected))?;
     if let (Some(linear_path), Some(linear_ready)) = (&shot.linear, linear_ready) {
         write(linear_ready, linear_path, FileFormat::Exr)?;
@@ -461,7 +743,6 @@ fn draw_shot(
     let passes: Vec<Value> = passes
         .map(|pass| json!({"name": pass.name, "ms": pass.ms, "runs": pass.runs}))
         .collect();
-    let info = gpu.info();
     let mut data = json!({
         "file": shown(&shot.out),
         "frame": frame,
@@ -475,23 +756,21 @@ fn draw_shot(
         "size": [size.width, size.height],
         "samples": quality.samples,
         "gpu_ms": report.gpu_ms,
-        "rays": drawn.rays,
-        "ran_out_share": drawn.rays.ran_out_share(),
+        "rays": rays,
+        "ran_out_share": rays.ran_out_share(),
         "passes": passes,
         "wall_ms": start.elapsed().as_secs_f64() * 1e3,
         "card": {"name": info.name, "driver": info.driver},
         "check": check,
     });
     read.loaded.tell(&mut data);
-    let folder = read.path.parent().unwrap_or(Path::new("."));
-    let words = crate::letters::judge(&read.loaded.scene, time, folder, open, &drawn)?;
     if !words.is_empty() {
         data["letters"] = json!(words);
     }
     if let Some(linear_path) = &shot.linear {
         data["linear"] = json!(shown(linear_path));
     }
-    Ok(data)
+    Ok(Some(data))
 }
 
 /// `20f` is a frame; everything else is a time, which belongs to the first frame at or after it.
@@ -552,7 +831,7 @@ fn target(flag: &str, asked: Option<&Path>, frame: u32, format: FileFormat) -> R
     Ok(path.into())
 }
 
-/// Hands the frame to the writer and waits until the file has its final name.
+/// Writes the picture atomically to its final name.
 fn write(frame: rendom_image::Frame, path: &Path, format: FileFormat) -> Result<(), Error> {
     let path = path.to_path_buf();
     let png = |compression| OutputTarget::Png {
@@ -571,18 +850,11 @@ fn write(frame: rendom_image::Frame, path: &Path, format: FileFormat) -> Result<
             options: ExrWriteOptions::default(),
         },
     };
-    let writer = FrameWriter::new(FrameWriterConfig {
-        workers: 1,
-        max_waiting_frames: 1,
-    });
     let job = FrameWriteJob {
         frame,
         targets: vec![target],
     };
-    writer
-        .and_then(|writer| writer.submit(job)?.wait().and_then(|()| writer.finish()))
-        .map(|_| ())
-        .map_err(of_output)
+    DiskWriteBackend.write_job(&job).map_err(of_output)
 }
 
 /// An error of the writer in the words of the envelope.
@@ -600,4 +872,209 @@ pub(crate) fn good(
         .map(|f| Error::new(Failure::Refused, &f.code, &f.message, &f.next_step))
         .collect();
     Error::all(errors).map_or(Ok(result), Err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    fn fake_error(code: &str, message: &str) -> Error {
+        Error::new(Failure::Refused, code, message, "fix it")
+    }
+
+    #[test]
+    fn pipeline_keeps_answer_order_limits_card_to_two_and_overlaps_packing() {
+        let in_flight = AtomicUsize::new(0);
+        let peak_in_flight = AtomicUsize::new(0);
+        let packing_active = AtomicUsize::new(0);
+        let drew_while_packing = AtomicBool::new(false);
+        let labels = [
+            ("a.json", "26f"),
+            ("a.json", "22f"),
+            ("a.json", "30f"),
+            ("b.json", "26f"),
+            ("b.json", "22f"),
+            ("b.json", "30f"),
+        ];
+
+        let frames = run_pipeline(
+            &[3, 3],
+            4,
+            &mut (),
+            |i| labels[i],
+            |_, _scene| Ok(()),
+            |_, scene, shot| {
+                let now = in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+                peak_in_flight.fetch_max(now, Ordering::AcqRel);
+                if packing_active.load(Ordering::Acquire) > 0 {
+                    drew_while_packing.store(true, Ordering::Release);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                Ok((scene, shot))
+            },
+            |_, started| {
+                std::thread::sleep(Duration::from_millis(10));
+                if packing_active.load(Ordering::Acquire) > 0 {
+                    drew_while_packing.store(true, Ordering::Release);
+                }
+                in_flight.fetch_sub(1, Ordering::AcqRel);
+                Ok(started)
+            },
+            |_, _| {},
+            |scene, shot, drawn, _, _| {
+                assert_eq!(drawn, (scene, shot));
+                packing_active.fetch_add(1, Ordering::AcqRel);
+                // Earlier shots sleep longer so workers finish out of order.
+                let idx = scene * 3 + shot;
+                std::thread::sleep(Duration::from_millis(60 - (idx as u64) * 8));
+                packing_active.fetch_sub(1, Ordering::AcqRel);
+                Ok(Some(json!({"scene": scene, "shot": shot, "file": format!("f_{idx}.png")})))
+            },
+        )
+        .unwrap();
+
+        assert_eq!(in_flight.load(Ordering::Acquire), 0);
+        assert_eq!(peak_in_flight.load(Ordering::Acquire), GPU_IN_FLIGHT_LIMIT);
+        assert!(drew_while_packing.load(Ordering::Acquire), "drawing must overlap with packing");
+        let order: Vec<_> = frames
+            .iter()
+            .map(|v| (v["scene"].as_u64().unwrap(), v["shot"].as_u64().unwrap()))
+            .collect();
+        assert_eq!(order, [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2)]);
+    }
+
+    #[test]
+    fn pipeline_fault_in_start_finishes_earlier_in_flight_shot_and_names_fault() {
+        let started_shots = Mutex::new(Vec::new());
+        let labels = [("a.json", "0f"), ("a.json", "1f"), ("a.json", "2f")];
+
+        let err = run_pipeline(
+            &[3],
+            2,
+            &mut (),
+            |i| labels[i],
+            |_, _| Ok(()),
+            |_, _, shot| {
+                started_shots.lock().unwrap().push(shot);
+                if shot == 1 {
+                    return Err(fake_error("clock.outside", "outside the film"));
+                }
+                Ok(shot)
+            },
+            |_, shot| Ok(shot),
+            |_, _| {},
+            |_, shot, _, _, _| Ok(Some(json!({"file": format!("out/f_{shot:05}.png")}))),
+        )
+        .unwrap_err();
+
+        assert_eq!(*started_shots.lock().unwrap(), vec![0, 1]);
+        assert_eq!(err.code, "clock.outside");
+        assert_eq!(err.message, "a.json at 1f: outside the film");
+        assert!(
+            err.next.contains("1 of the pictures are written, the last is \"out/f_00000.png\""),
+            "{}",
+            err.next
+        );
+    }
+
+    #[test]
+    fn pipeline_fault_in_worker_names_earliest_failing_shot_and_stops_later_work() {
+        let labels = [
+            ("a.json", "0f"),
+            ("a.json", "1f"),
+            ("a.json", "2f"),
+            ("a.json", "3f"),
+        ];
+        let err = run_pipeline(
+            &[4],
+            2,
+            &mut (),
+            |i| labels[i],
+            |_, _| Ok(()),
+            |_, _, shot| Ok(shot),
+            |_, shot| {
+                std::thread::sleep(Duration::from_millis(5));
+                Ok(shot)
+            },
+            |_, _| {},
+            |_, shot, _, _, stopped| {
+                if shot == 0 {
+                    return Ok(Some(json!({"file": "out/f_00000.png"})));
+                }
+                if shot == 1 {
+                    std::thread::sleep(Duration::from_millis(20));
+                    return Err(fake_error("check.frame_nan_or_inf", "has NaN"));
+                }
+                if shot == 2 {
+                    return Err(fake_error("output.io_error", "later fault"));
+                }
+                if stopped() {
+                    return Ok(None);
+                }
+                Ok(Some(json!({"file": format!("out/f_{shot:05}.png")})))
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(err.code, "check.frame_nan_or_inf");
+        assert_eq!(err.message, "a.json at 1f: has NaN");
+        assert!(
+            err.next.contains("1 of the pictures are written, the last is \"out/f_00000.png\""),
+            "{}",
+            err.next
+        );
+    }
+
+    #[test]
+    fn pipeline_scene_setup_error_respects_earlier_shot_fault() {
+        let labels = [("a.json", "0f"), ("b.json", "0f")];
+        // When scene 0's shot fails while scene 1 fails to open, scene 0's fault wins.
+        let err = run_pipeline(
+            &[1, 1],
+            2,
+            &mut (),
+            |i| labels[i],
+            |_, scene| {
+                if scene == 1 {
+                    return Err(fake_error("shader.compile", "bad shader in b"));
+                }
+                Ok(())
+            },
+            |_, _, shot| Ok(shot),
+            |_, shot| Ok(shot),
+            |_, _| {},
+            |scene, _, _, _, _| {
+                if scene == 0 {
+                    std::thread::sleep(Duration::from_millis(25));
+                    return Err(fake_error("check.frame_nan_or_inf", "bad pixel in a"));
+                }
+                Ok(Some(json!({"file": "b.png"})))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "check.frame_nan_or_inf");
+        assert_eq!(err.message, "a.json at 0f: bad pixel in a");
+
+        // When scene 0 succeeds and scene 1 fails to open, scene 1's setup error is returned as-is.
+        let err = run_pipeline(
+            &[1, 1],
+            2,
+            &mut (),
+            |i| labels[i],
+            |_, scene| {
+                if scene == 1 {
+                    return Err(fake_error("shader.compile", "bad shader in b"));
+                }
+                Ok(())
+            },
+            |_, _, shot| Ok(shot),
+            |_, shot| Ok(shot),
+            |_, _| {},
+            |_, _, _, _, _| Ok(Some(json!({"file": "a.png"}))),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "shader.compile");
+        assert_eq!(err.message, "bad shader in b");
+    }
 }
