@@ -218,16 +218,55 @@ pub(crate) fn draw_on(asked: &Asked, kept: &mut Kept) -> Result<Value, Error> {
 
     let mut shaders = Vec::new();
     let mut frames = Vec::new();
+    let mut field_acc: Option<(&Read, f64, f64, u64)> = None;
     for read in &reads {
+        let before = frames.len();
         shaders.extend(draw_scene(kept, read, asked, &quality, start, many, &mut frames)?);
+        if crate::commands::speed::has_distance_field(&read.loaded.scene) {
+            let mut ts_ms = 0.0;
+            let mut gpu_ms = 0.0;
+            let mut count = 0u64;
+            for item in &frames[before..] {
+                gpu_ms += item["gpu_ms"].as_f64().unwrap_or(0.0);
+                if let Some(passes) = item["passes"].as_array() {
+                    for p in passes {
+                        if matches!(p["name"].as_str(), Some("trace" | "shadow")) {
+                            ts_ms += p["ms"].as_f64().unwrap_or(0.0);
+                        }
+                    }
+                }
+                count += 1;
+            }
+            match &mut field_acc {
+                Some((_, acc_ts, acc_gpu, acc_n)) => {
+                    *acc_ts += ts_ms;
+                    *acc_gpu += gpu_ms;
+                    *acc_n += count;
+                }
+                None => field_acc = Some((read, ts_ms, gpu_ms, count)),
+            }
+        }
     }
     kept.shaders = shaders;
     let wall_ms = start.elapsed().as_secs_f64() * 1e3;
     log("cli", format!("{wall_ms:.0} ms in all"));
-    let data = match many {
+    let mut data = match many {
         false => frames.remove(0),
         true => json!({"frames": frames, "wall_ms": wall_ms}),
     };
+    if let Some((first_read, ts_ms, gpu_ms, count)) = field_acc
+        && let Some(note) = crate::commands::speed::field_note(
+            &asked.quality,
+            &first_read.loaded.scene,
+            first_read.path,
+            ts_ms,
+            gpu_ms,
+            count,
+        )
+    {
+        log("speed", note.clone());
+        data["note"] = json!(note);
+    }
     Ok(data)
 }
 

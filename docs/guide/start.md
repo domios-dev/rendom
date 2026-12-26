@@ -23,6 +23,8 @@ rendom frame --scene scene.json --at 0f --out out/still.png
 - `--quality NAME` (default `draft`): `clay` (forms and flat colours, at once, while you build), `draft` (540x960 fast still), `look` (1080x1920 clean still), `final` (1080x1920 film).
 - `--out FILE` (default `out/f_NNNNN.png`): PNG written only after checks pass; pick a new name to compare edits.
 
+Solid things are 3D models (`rendom guide meshes`); keep `film.distance` only where it measures faster or for things that flow, else bake it (`rendom bake form`).
+
 What is there already: `rendom scene show`. All values: `rendom help frame`, `rendom guide changing`, `rendom guide materials`, `rendom guide rendering`.
 
 ## Picture

@@ -38,6 +38,8 @@ rendom frame --scene scene.json --at 0f
 
 A look's `bands` are its colours from shadow to light, at most 8: `[[0.1,0.1,0.2],[0.8,0.7,0.5,0.4]]`. A fourth number is the light at which one begins. The shader reads one with `filmBand(light)`; `--quality raw` draws with them and compiles no surface.
 
+Solid things are 3D models (`rendom guide meshes`); keep `film.distance` only where it measures faster or for things that flow, else bake it (`rendom bake form`).
+
 What is there already: `rendom scene show`. More: `rendom guide pictures`, `rendom guide motions`, `rendom guide materials`.
 
 ## Picture

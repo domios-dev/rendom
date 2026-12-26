@@ -1054,6 +1054,11 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         return Err(Error::all(errors).expect("non-empty failed_frames"));
     }
 
+    let trace_shadow_ms: f64 = pass_totals
+        .iter()
+        .filter(|(name, _)| matches!(name.as_str(), "trace" | "shadow"))
+        .map(|(_, (ms, _))| *ms)
+        .sum();
     let passes: Vec<Value> = pass_totals
         .into_iter()
         .map(|(name, (ms, runs))| json!({ "name": name, "ms": ms, "runs": runs }))
@@ -1110,6 +1115,19 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         "card": {"name": card_info.name, "driver": card_info.driver},
     });
     loaded.tell(&mut data);
+    if drawn_by_this_worker > 0
+        && let Some(note) = crate::commands::speed::field_note(
+            quality_name,
+            scene,
+            &asked.scene,
+            trace_shadow_ms,
+            total_gpu_ms,
+            drawn_by_this_worker,
+        )
+    {
+        log("speed", note.clone());
+        data["note"] = json!(note);
+    }
     Ok((data, next))
 }
 
