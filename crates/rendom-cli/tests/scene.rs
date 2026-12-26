@@ -1372,6 +1372,20 @@ fn one_word_for_the_speed_is_set_checked_and_taken_away() {
     assert_eq!(speed(&film), "exact");
 }
 
+#[test]
+fn speed_budget_dry_run_names_fixed_frames_without_card() {
+    let film = Film::empty();
+    film.ok("scene new --name quick --by anna");
+    film.ok("clock set end 2 --by anna");
+    let first = film.ok("speed --dry-run --budget 0.5s");
+    let second = film.ok("speed --dry-run --budget 500ms");
+    assert_eq!(first["data"]["dry_run"], true);
+    assert_eq!(first["data"]["budget_ms"], 500.0);
+    assert_eq!(first["data"]["frames_would_try"], second["data"]["frames_would_try"]);
+    assert_eq!(first["data"]["frames_would_try"].as_array().unwrap().len(), 4);
+    film.refused("speed --dry-run --budget 0s", 2, "cli.usage");
+}
+
 /// A small film for `rendom speed`: a wall of stones before a lake, one lamp that shines on nothing.
 #[test]
 fn speed_tries_changes_on_a_copy_and_answers_in_five_lines() {

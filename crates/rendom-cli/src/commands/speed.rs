@@ -25,6 +25,8 @@ type Answer = Result<(Value, Vec<String>), Error>;
 const PROBES: u32 = 12;
 /// Frames on which each change is tried.
 const TRIED: usize = 3;
+/// Frames on which `--budget` checks time and grain, spread evenly without asking a clock.
+const BUDGET_FRAMES: usize = 4;
 /// So often old and new are drawn in turn, after one of each that does not count.
 const TURNS: usize = 3;
 /// So many changes are measured so; which ones, a short trial of all on one frame says.
@@ -52,7 +54,7 @@ pub const COMMANDS: &[Command] = &[Command {
     path: &["speed"],
     topic: "speed",
     summary: "Where the time of a film goes and what gains most, by trying it.",
-    usage: "rendom speed [--dry-run | --budget TIME] [--quality draft|look|final] [--scene FILE] [--time FILE]",
+    usage: "rendom speed [--dry-run] [--budget TIME] [--quality draft|look|final] [--scene FILE] [--time FILE]",
     args: &[
         Arg {
             name: "--dry-run",
@@ -232,9 +234,10 @@ fn changes(scene: &Scene, written: &[&str]) -> Vec<Change> {
 fn part_of(pass: &str) -> &'static str {
     match pass {
         "ask" | "shadow" | "lamps" => "shadows and lamps",
-        "camera" | "trace" | "place" | "build" | "move" | "fill" | "place landed" | "build landed" => "finding what is seen",
-        "air" | "shade" => "fog",
-        "light" | "join" => "light on things",
+        "camera" | "trace" | "unlit" | "place" | "build" | "move" | "fill" | "lean"
+        | "read stored" | "place landed" | "build landed" | "place unlit" | "build unlit" => "finding what is seen",
+        "air" | "shade" | "picture.fog" => "fog",
+        "light" | "join" | "recall" | "bake.start" | "bake.sum" => "light on things",
         _ if pass.starts_with("surface.") => "surfaces",
         _ => "finishing the picture",
     }
@@ -277,6 +280,17 @@ fn covered(scene: &Scene, time: &FilmTime) -> Result<Vec<u32>, Error> {
         ));
     }
     Ok(frames)
+}
+
+/// `count` frames spread evenly over `covered`, chosen without a clock.
+fn spread_frames(covered: &[u32], count: usize) -> Vec<u32> {
+    let count = count.min(covered.len());
+    let mut frames: Vec<u32> = (0..count)
+        .map(|i| covered[(2 * i + 1) * covered.len() / (2 * count)])
+        .collect();
+    frames.sort_unstable();
+    frames.dedup();
+    frames
 }
 
 /// Frames that stand for all: of the probes sorted by their time, the middle one of each part of equal size.
@@ -541,6 +555,60 @@ fn fitting(budget: f64, few: (u32, f64), many: (u32, f64)) -> u32 {
     fit.clamp(1.0, f64::from(many.0 - 1)) as u32
 }
 
+fn sample_words(samples: u32) -> String {
+    if samples == 1 { "1 sample".into() } else { format!("{samples} samples") }
+}
+
+fn told_seconds(ms: f64) -> String {
+    format!("{:.2} s", ms / 1000.0)
+}
+
+/// The refusal error when a frame time budget cannot be met without visible grain.
+#[allow(clippy::too_many_arguments)]
+fn budget_refused(
+    budget: f64,
+    now: f64,
+    ms: f64,
+    samples: u32,
+    full: u32,
+    first: (f32, [f32; 2]),
+    enough_samples: u32,
+    seen: (f32, [f32; 2]),
+    lowest: f64,
+    render_cmd: String,
+) -> Error {
+    let why = match ms > budget {
+        true => format!("even 1 sample takes {}", told_seconds(ms)),
+        false => format!(
+            "{} would fit, with grain of {:.1} of 255 at {}, and from {GRAIN} on one sees it",
+            sample_words(samples),
+            first.0,
+            place(first.1)
+        ),
+    };
+    let reach = match (enough_samples == full, seen.0 > GRAIN) {
+        (true, true) => format!(
+            "nothing can be lowered unseen ({} already have grain {:.1} of 255 at {}): {} stays",
+            sample_words(full),
+            seen.0,
+            place(seen.1),
+            told_seconds(now)
+        ),
+        (true, false) => format!("nothing can be lowered unseen: {} stays", told_seconds(now)),
+        (false, _) => format!(
+            "{} can be reached, with {} and not {full}",
+            told_seconds(lowest),
+            sample_words(enough_samples)
+        ),
+    };
+    Error::new(
+        Failure::Refused,
+        "speed.budget",
+        format!("{} for a frame cannot be kept: {why}; {reach}", told_seconds(budget)),
+        format!("{render_cmd}; rendom speed without --budget names what else takes the time"),
+    )
+}
+
 /// Finds the samples for a time. The times are of the dearest frame, so all others take less.
 fn keep_to(budget: f64, bench: Bench, scene: &Scene, named: &str, words: &Words) -> Answer {
     let full = bench.quality.samples;
@@ -551,7 +619,7 @@ fn keep_to(budget: f64, bench: Bench, scene: &Scene, named: &str, words: &Words)
     };
     let cost = |samples: u32| -> Result<f64, Error> {
         let cost = Bench { quality: &with(samples), ..bench }.cost(scene)?;
-        log("speed", format!("{samples} samples: {:.0} ms for the dearest frame", cost.ms));
+        log("speed", format!("{}: {:.0} ms for the dearest frame", sample_words(samples), cost.ms));
         if cost.unrest > QUIET { Err(busy(cost.unrest)) } else { Ok(cost.ms) }
     };
     let clock = words.get("--time").map_or(String::new(), |time| format!(" --time {}", shown(Path::new(time))));
@@ -559,9 +627,12 @@ fn keep_to(budget: f64, bench: Bench, scene: &Scene, named: &str, words: &Words)
         format!("rendom render {named} --scene {}{clock}{}", shown(&words.scene()), samples_words(named, samples))
     };
     let now = cost(full)?;
-    let told = |ms: f64| format!("{:.2} s", ms / 1000.0);
     if now <= budget || full < 2 {
-        let says = vec![format!("the dearest frame takes {} at {named}, inside {} already; nothing is lowered", told(now), told(budget))];
+        let says = vec![format!(
+            "the dearest frame takes {} at {named}, inside {} already; nothing is lowered",
+            told_seconds(now),
+            told_seconds(budget)
+        )];
         return Ok((json!({"says": says, "quality": named, "samples": full, "ms_before": now, "ms_after": now, "frames_tried": bench.frames}), vec![render(full)]));
     }
     let truth = Bench { quality: &with(FINER * full), ..bench }.pictures(scene)?;
@@ -569,7 +640,7 @@ fn keep_to(budget: f64, bench: Bench, scene: &Scene, named: &str, words: &Words)
         let pictures = Bench { quality: &with(samples), ..bench }.pictures(scene)?;
         let each = pictures.iter().zip(&truth).map(|(one, truth)| one.grain(truth, bench.quality.size.map(|n| n as usize)));
         let worst = each.max_by(|a, b| a.0.total_cmp(&b.0)).unwrap_or_default();
-        log("speed", format!("{samples} samples: grain {:.1} of 255 at {}", worst.0, place(worst.1)));
+        log("speed", format!("{}: grain {:.1} of 255 at {}", sample_words(samples), worst.0, place(worst.1)));
         Ok(worst)
     };
     let few = (full / 4).max(1);
@@ -583,7 +654,12 @@ fn keep_to(budget: f64, bench: Bench, scene: &Scene, named: &str, words: &Words)
     let first = grain(samples)?;
     if ms <= budget && first.0 <= GRAIN {
         let says = vec![
-            format!("{} for the dearest frame and not {}: {samples} samples and not {full}, nothing else is lowered", told(ms), told(now)),
+            format!(
+                "{} for the dearest frame and not {}: {} and not {full}, nothing else is lowered",
+                told_seconds(ms),
+                told_seconds(now),
+                sample_words(samples)
+            ),
             format!("one does not see it: grain {:.1} of 255 at the worst place, {}; from {GRAIN} on one would", first.0, place(first.1)),
             format!("do it: {}", render(samples)),
         ];
@@ -597,21 +673,14 @@ fn keep_to(budget: f64, bench: Bench, scene: &Scene, named: &str, words: &Words)
         enough_samples = enough(enough_samples, seen.0).min(full);
         seen = grain(enough_samples)?;
     }
-    let lowest = if enough_samples == full { now } else { cost(enough_samples)? };
-    let why = match ms > budget {
-        true => format!("even one sample takes {}", told(ms)),
-        false => format!("{samples} samples would fit, with grain of {:.1} of 255 at {}, and from {GRAIN} on one sees it", first.0, place(first.1)),
+    let lowest = if enough_samples == full {
+        now
+    } else if enough_samples == samples {
+        ms
+    } else {
+        cost(enough_samples)?
     };
-    let reach = match enough_samples == full {
-        true => format!("nothing can be lowered unseen: {} stays", told(now)),
-        false => format!("{} can be reached, with {enough_samples} samples and not {full}", told(lowest)),
-    };
-    Err(Error::new(
-        Failure::Refused,
-        "speed.budget",
-        format!("{} for a frame cannot be kept: {why}; {reach}", told(budget)),
-        format!("{}; rendom speed without --budget names what else takes the time", render(enough_samples)),
-    ))
+    Err(budget_refused(budget, now, ms, samples, full, first, enough_samples, seen, lowest, render(enough_samples)))
 }
 
 /// Hours, minutes or seconds, whatever one says.
@@ -673,12 +742,29 @@ fn answer(words: &Words) -> Answer {
     let covered = covered(scene, &time)?;
     let total = covered.len() as u32;
     if words.has("--dry-run") {
+        if let Some(budget) = budget {
+            let frames = spread_frames(&covered, BUDGET_FRAMES);
+            let data = json!({
+                "dry_run": true,
+                "budget_ms": budget,
+                "frames_would_try": frames,
+                "quality": named,
+                "samples_before": quality.samples,
+            });
+            return Ok((data, vec![words.again("speed", "--dry-run")]));
+        }
         let list: Vec<Value> = changes
             .iter()
             .map(|c| json!({"change": c.what, "command": c.command, "loses": c.loses}))
             .collect();
         let measured = 2 * TRIED * (1 + TURNS) * FINALISTS.min(changes.len());
-        let pictures = PROBES.min(total) as usize + (4 + FINER as usize) * TRIED + 4 * changes.len() + measured + FINER as usize * TRIED * FINALISTS.min(changes.len());
+        let field_draws = usize::from(without_the_field_plain(scene).is_some()) * 2 * TRIED * (1 + TURNS);
+        let pictures = PROBES.min(total) as usize
+            + (4 + FINER as usize) * TRIED
+            + 4 * changes.len()
+            + measured
+            + field_draws
+            + FINER as usize * TRIED * FINALISTS.min(changes.len());
         let mut data = json!({"dry_run": true, "would_try": list, "pictures": pictures, "quality": named});
         if let Some(style) = style {
             data["note"] = json!(style);
@@ -688,10 +774,17 @@ fn answer(words: &Words) -> Answer {
 
     let gpu = open_gpu()?;
     let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    if let Some(budget) = budget {
+        // fixed spread across the clip, chosen without a clock so repeated runs judge the same frames
+        let frames = spread_frames(&covered, BUDGET_FRAMES);
+        log("speed", format!("frames {frames:?} stand for {total} (fixed spread)"));
+        let bench = Bench { gpu: &gpu, time: &time, folder, quality: &quality, frames: &frames };
+        return keep_to(budget, bench, scene, named, words);
+    }
+
     // a rough look at the whole film
     let rough = resolve_quality(Some(Quality::DEFAULT), Some(8))?;
-    let count = PROBES.min(total);
-    let spread: Vec<u32> = (0..count).map(|i| covered[((2 * i + 1) * total / (2 * count)) as usize]).collect();
+    let spread = spread_frames(&covered, PROBES as usize);
     let bench = Bench { gpu: &gpu, time: &time, folder, quality: &rough, frames: &spread };
     let mut probe = bench.renderer(scene)?;
     draw(&mut probe, spread[0])?;
@@ -702,16 +795,6 @@ fn answer(words: &Words) -> Answer {
     drop(probe);
     let frames = stand_for_all(probes.clone(), TRIED);
     log("speed", format!("frames {frames:?} stand for {total}; {} changes to try", changes.len()));
-
-    if let Some(budget) = budget {
-        // the dearest frame sets the time, and grain may be worst in another one
-        let dearest = probes.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|p| p.0);
-        let mut frames: Vec<u32> = frames.into_iter().chain(dearest).collect();
-        frames.sort_unstable();
-        frames.dedup();
-        let bench = Bench { gpu: &gpu, time: &time, folder, quality: &quality, frames: &frames };
-        return keep_to(budget, bench, scene, named, words);
-    }
 
     // the film as it is: its passes, and how much its noise alone moves the picture
     let bench = Bench { gpu: &gpu, time: &time, folder, quality: &quality, frames: &frames };
@@ -777,7 +860,7 @@ fn answer(words: &Words) -> Answer {
         log("speed", format!("{}: {} less, {apart:?}", change.what, percent(trial.gain())));
         tried.push((*change, trial, apart, errors));
     }
-    let field = without_the_field(scene);
+    let field = without_the_field(scene, &time, folder);
     let field = field.as_ref().map(|without| bench.try_out(scene, without, TURNS)).transpose()?;
     if let Some(trial) = &field {
         log("speed", format!("without the distance function: {} less", percent(trial.gain())));
@@ -790,56 +873,18 @@ fn answer(words: &Words) -> Answer {
     let mean = probes.iter().map(|p| p.1).sum::<f64>() / probes.len() as f64;
     let chosen = frames.iter().map(of_probe).sum::<f64>() / frames.len() as f64;
     let a_frame = now * mean / chosen.max(1e-9);
-    let spent: Vec<String> = shares(&passes).iter().map(|(part, share)| format!("{part} {}", percent(*share))).collect();
-    let about = |t: &(&Change, Trial, Apart, Option<[f32; 2]>)| {
-        format!("{}, {:.0} ms ({}) less", t.0.what, t.1.old - t.1.new, percent(t.1.gain()))
-    };
-    let unseen = tried.iter().find(|t| !t.2.seen && t.1.gain() >= WORTH);
-    let most = tried.iter().find(|t| t.1.gain() >= WORTH);
-    let mut says = vec![
-        format!("{a_frame:.0} ms a frame at {named}, {total} frames: {} on the card", long(a_frame * f64::from(total))),
-        spent.join(", "),
-    ];
-    let mut next = Vec::new();
-    // it says so only where nothing else it knows would gain as much
-    let most_gain = most.map_or(WORTH, |t| t.1.gain());
-    let field_first = field.as_ref().filter(|t| quiet && t.gain() > most_gain);
-    if let Some(t) = field_first {
-        says.push(field_words(t));
-    }
-    if quiet && field_first.is_some() && most.is_some_and(|t| t.2.seen) {
-        // the line for what one sees gives way to the one above
-        if let Some(t) = unseen {
-            says.push(format!("gains most without harm: {}; {}", about(t), unharmed(t.3)));
-            says.push(format!("do it: {}", t.0.command));
-            next.push(t.0.command.clone());
-        }
-    } else if quiet {
-        says.push(match most {
-            Some(t) if t.2.seen => format!("gains most: {}; side by side one sees it, most at {}", about(t), place(t.2.at)),
-            Some(t) => format!("gains most: {}; {}", about(t), unharmed(t.3)),
-            None => format!("none of the {} changes it knows gains {} or more", changes.len(), percent(WORTH)),
-        });
-        if most.is_some_and(|t| t.2.seen) {
-            says.push(match unseen {
-                Some(t) => format!("gains most without harm: {}; {}", about(t), unharmed(t.3)),
-                None => "nothing else it knows gains time without being seen".into(),
-            });
-        }
-        if let Some(t) = unseen {
-            next.push(t.0.command.clone());
-            says.push(format!("do it: {}", t.0.command));
-        } else if let Some(t) = most {
-            says.push(format!("if you can do without it: {}", t.0.command));
-        }
-    } else {
-        says.push(format!("the card is busy: even its two shortest times for a frame lie {} apart. No promise is made; ask again when it is free", percent(unrest)));
-    }
-    if let Some(style) = &style
-        && says.len() < 5
-    {
-        says.push(style.clone());
-    }
+    let (says, next) = summarize_speed(
+        a_frame,
+        named,
+        total,
+        &passes,
+        &tried,
+        changes.len(),
+        field.as_ref(),
+        quiet,
+        unrest,
+        style.as_deref(),
+    );
     let list: Vec<Value> = tried
         .iter()
         .map(|(change, trial, apart, errors)| {
@@ -866,12 +911,110 @@ fn answer(words: &Words) -> Answer {
     Ok((data, next))
 }
 
-/// The scene without the distance function of the film. Its things are not there then, so this says what they cost at
-/// most, and is no change to make.
-fn without_the_field(scene: &Scene) -> Option<Scene> {
+/// Builds the at-most-five-line summary and next command for `rendom speed`.
+#[allow(clippy::too_many_arguments)]
+fn summarize_speed(
+    a_frame: f64,
+    named: &str,
+    total: u32,
+    passes: &BTreeMap<String, f64>,
+    tried: &[(&Change, Trial, Apart, Option<[f32; 2]>)],
+    change_count: usize,
+    field: Option<&Trial>,
+    quiet: bool,
+    unrest: f64,
+    style: Option<&str>,
+) -> (Vec<String>, Vec<String>) {
+    let spent: Vec<String> = shares(passes).iter().map(|(part, share)| format!("{part} {}", percent(*share))).collect();
+    let about = |t: &(&Change, Trial, Apart, Option<[f32; 2]>)| {
+        format!("{}, {:.0} ms ({}) less", t.0.what, t.1.old - t.1.new, percent(t.1.gain()))
+    };
+    let unseen = tried.iter().find(|t| !t.2.seen && t.1.gain() >= WORTH);
+    let most = tried.iter().find(|t| t.1.gain() >= WORTH);
+    let mut says = vec![
+        format!("{a_frame:.0} ms a frame at {named}, {total} frames: {} on the card", long(a_frame * f64::from(total))),
+        spent.join(", "),
+    ];
+    let mut next = Vec::new();
+    // it says so only where nothing else it knows would gain as much
+    let most_gain = most.map_or(WORTH, |t| t.1.gain());
+    let field_first = field.filter(|t| quiet && t.gain() > most_gain);
+    if let Some(t) = field_first {
+        says.push(field_words(t));
+    }
+    if quiet && field_first.is_some() && most.is_some_and(|t| t.2.seen) {
+        // the line for what one sees gives way to the one above
+        if let Some(t) = unseen {
+            says.push(format!("gains most without harm: {}; {}", about(t), unharmed(t.3)));
+            says.push(format!("do it: {}", t.0.command));
+            next.push(t.0.command.clone());
+        }
+    } else if quiet {
+        says.push(match most {
+            Some(t) if t.2.seen => format!("gains most: {}; side by side one sees it, most at {}", about(t), place(t.2.at)),
+            Some(t) => format!("gains most: {}; {}", about(t), unharmed(t.3)),
+            None if change_count == 0 => "no change it knows applies to this scene".into(),
+            None => format!("none of the {change_count} changes it knows gains {} or more", percent(WORTH)),
+        });
+        if most.is_some_and(|t| t.2.seen) {
+            says.push(match unseen {
+                Some(t) => format!("gains most without harm: {}; {}", about(t), unharmed(t.3)),
+                None => "nothing else it knows gains time without being seen".into(),
+            });
+        }
+        if let Some(t) = unseen {
+            next.push(t.0.command.clone());
+            says.push(format!("do it: {}", t.0.command));
+        } else if let Some(t) = most {
+            says.push(format!("if you can do without it: {}", t.0.command));
+        }
+    } else {
+        says.push(format!("the card is busy: even its two shortest times for a frame lie {} apart. No promise is made; ask again when it is free", percent(unrest)));
+    }
+    if let Some(style) = style
+        && says.len() < 5
+    {
+        says.push(style.to_owned());
+    }
+    (says, next)
+}
+
+/// Does any operator in the scene ask the film's own distance field (e.g. `follow`/`attract` on `film`)?
+fn asks_film_field(scene: &Scene) -> bool {
+    let known = rendom_motion::evaluate::known_operators();
+    scene.objects.iter().any(|object| {
+        let nodes = match &object.build {
+            Build::Solid { operators, .. }
+            | Build::Pieces { operators, .. }
+            | Build::Points { operators, .. }
+            | Build::Letters { operators, .. }
+            | Build::Mesh { operators, .. }
+            | Build::Copies { operators, .. }
+            | Build::Field { operators, .. } => &operators.nodes[..],
+            Build::Plane => &[],
+        };
+        nodes.iter().any(|node| known.iter().any(|op| op.name == node.operator && op.asks_field(node)))
+    })
+}
+
+/// The scene without the distance function of the film, when no motion operator requires it.
+fn without_the_field_plain(scene: &Scene) -> Option<Scene> {
     scene.film.distance.as_ref()?;
+    if asks_film_field(scene) {
+        return None;
+    }
     let mut without = scene.clone();
     without.film.distance = None;
+    Some(without)
+}
+
+/// The scene without the distance function of the film. Its things are not there then, so this says what they cost at
+/// most, and is no change to make. Skipped when an operator or a stored simulation bake depends on `film.distance`.
+fn without_the_field(scene: &Scene, time: &FilmTime, folder: &Path) -> Option<Scene> {
+    let without = without_the_field_plain(scene)?;
+    if rendom_sim::open(&without, time, folder).is_err() {
+        return None;
+    }
     Some(without)
 }
 
@@ -969,6 +1112,114 @@ mod tests {
         assert_eq!(all[0].0, "shadows and lamps");
         assert!((all[0].1 - 0.6).abs() < 1e-9 && (all.iter().map(|p| p.1).sum::<f64>() - 1.0).abs() < 1e-9);
         assert_eq!(all.last().unwrap().0, "finishing the picture");
+        assert_eq!(part_of("unlit"), "finding what is seen");
+        assert_eq!(part_of("lean"), "finding what is seen");
+        assert_eq!(part_of("read stored"), "finding what is seen");
+        assert_eq!(part_of("picture.fog"), "fog");
+        assert_eq!(part_of("recall"), "light on things");
+    }
+
+    #[test]
+    fn budget_frames_are_spread_without_a_clock() {
+        let covered: Vec<u32> = (0..283).collect();
+        let a = spread_frames(&covered, BUDGET_FRAMES);
+        let b = spread_frames(&covered, BUDGET_FRAMES);
+        assert_eq!(a, b);
+        assert_eq!(a, [35, 106, 176, 247]);
+        assert_eq!(spread_frames(&[5], BUDGET_FRAMES), [5]);
+        assert_eq!(spread_frames(&[10, 20], BUDGET_FRAMES), [10, 20]);
+    }
+
+    #[test]
+    fn budget_refusal_explains_existing_grain_and_reachable_time() {
+        let over = budget_refused(
+            560.0, 1130.0, 529.0, 11, 32, (9.5, [0.77, 0.62]),
+            32, (4.2, [0.77, 0.62]), 1130.0, "rendom render final".into(),
+        );
+        assert_eq!(over.code, "speed.budget");
+        assert!(over.message.contains("32 samples already have grain 4.2"), "{}", over.message);
+        assert!(over.message.contains("1.13 s stays"), "{}", over.message);
+
+        let reachable = budget_refused(
+            400.0, 1000.0, 390.0, 10, 32, (4.8, [0.5, 0.5]),
+            18, (3.1, [0.5, 0.5]), 610.0, "rendom render final --samples 18".into(),
+        );
+        assert!(reachable.message.contains("0.61 s can be reached, with 18 samples and not 32"), "{}", reachable.message);
+
+        let floor = budget_refused(
+            100.0, 1000.0, 150.0, 1, 32, (2.0, [0.5, 0.5]),
+            1, (2.0, [0.5, 0.5]), 150.0, "rendom render final --samples 1".into(),
+        );
+        assert!(floor.message.contains("even 1 sample takes 0.15 s"), "{}", floor.message);
+        assert!(floor.message.contains("with 1 sample and not 32"), "{}", floor.message);
+    }
+
+    #[test]
+    fn without_the_field_skips_scenes_whose_operators_ask_the_film_field() {
+        let plain = scene(json!({"film": {"distance": "field.slang"}}));
+        assert!(without_the_field_plain(&plain).is_some());
+        let with_follow = scene(json!({
+            "film": {"distance": "field.slang"},
+            "objects": [{
+                "name": "box", "class": "block", "size": [1, 1, 1], "at": [0, 0, 0], "look": "pane",
+                "build": {"kind": "solid", "operators": [{"name": "slide", "operator": "follow", "set": {"at": 0, "lasts": 1, "shape": "film"}}]}
+            }]
+        }));
+        assert!(without_the_field_plain(&with_follow).is_none());
+        let with_attract = scene(json!({
+            "film": {"distance": "field.slang"},
+            "objects": [{
+                "name": "box", "class": "block", "size": [1, 1, 1], "at": [0, 0, 0], "look": "pane",
+                "build": {"kind": "solid", "operators": [{"name": "pull", "operator": "attract", "set": {"at": 0, "to": "film"}}]}
+            }]
+        }));
+        assert!(without_the_field_plain(&with_attract).is_none());
+        let with_ball = scene(json!({
+            "film": {"distance": "field.slang"},
+            "objects": [{
+                "name": "box", "class": "block", "size": [1, 1, 1], "at": [0, 0, 0], "look": "pane",
+                "build": {"kind": "solid", "operators": [{"name": "slide", "operator": "follow", "set": {"at": 0, "lasts": 1, "shape": "ball"}}]}
+            }]
+        }));
+        assert!(without_the_field_plain(&with_ball).is_some());
+    }
+
+    #[test]
+    fn speed_summary_stays_within_five_lines_in_every_branch() {
+        let dummy = scene(json!({}));
+        let c_seen = Change { what: "fog off".into(), command: "rendom scene set a 0".into(), loses: "fog", scene: dummy.clone() };
+        let c_unseen = Change { what: "speed auto".into(), command: "rendom scene set speed auto".into(), loses: "none", scene: dummy };
+        let passes: BTreeMap<String, f64> = [("trace".into(), 60.0), ("shadow".into(), 40.0)].into();
+        let big_field = Trial { old: 1000.0, new: 100.0, unrest: 0.01 };
+        let t_seen = Trial { old: 1000.0, new: 600.0, unrest: 0.01 };
+        let t_unseen = Trial { old: 1000.0, new: 800.0, unrest: 0.01 };
+        let seen_apart = Apart { by: 10.0, noise: 1.0, at: [0.5, 0.5], seen: true };
+        let unseen_apart = Apart { by: 0.5, noise: 1.0, at: [0.5, 0.5], seen: false };
+
+        let cases: Vec<(Vec<(&Change, Trial, Apart, Option<[f32; 2]>)>, usize, Option<&Trial>, bool, Option<&str>)> = vec![
+            // field largest + seen + unseen
+            (vec![(&c_seen, Trial { old: 1000.0, new: 600.0, unrest: 0.01 }, seen_apart, None), (&c_unseen, Trial { old: 1000.0, new: 800.0, unrest: 0.01 }, unseen_apart, Some([4.0, 3.0]))], 2, Some(&big_field), true, Some("style note")),
+            // field largest + unseen only
+            (vec![(&c_unseen, Trial { old: 1000.0, new: 800.0, unrest: 0.01 }, unseen_apart, None)], 1, Some(&big_field), true, Some("style note")),
+            // field largest + no changes
+            (vec![], 0, Some(&big_field), true, Some("style note")),
+            // no field + seen + unseen
+            (vec![(&c_seen, t_seen, seen_apart, None), (&c_unseen, t_unseen, unseen_apart, None)], 2, None, true, Some("style note")),
+            // no field + seen only
+            (vec![(&c_seen, Trial { old: 1000.0, new: 600.0, unrest: 0.01 }, seen_apart, None)], 1, None, true, Some("style note")),
+            // busy card
+            (vec![(&c_unseen, Trial { old: 1000.0, new: 800.0, unrest: 0.1 }, unseen_apart, None)], 1, Some(&big_field), false, Some("style note")),
+        ];
+        for (idx, (tried, count, field, quiet, style)) in cases.iter().enumerate() {
+            let (says, _) = summarize_speed(1000.0, "final", 100, &passes, tried, *count, *field, *quiet, 0.05, *style);
+            assert!((3..=5).contains(&says.len()), "case {idx} had {} lines: {says:?}", says.len());
+            if *quiet && field.is_some() {
+                assert!(says[2].contains("distance function"), "case {idx}: {says:?}");
+            }
+            if *count == 0 && *quiet {
+                assert!(says.iter().any(|l| l.contains("no change it knows applies")), "case {idx}: {says:?}");
+            }
+        }
     }
 
     #[test]
