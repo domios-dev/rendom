@@ -553,8 +553,8 @@ fn write(frame: rendom_image::Frame, path: &Path, format: FileFormat) -> Result<
         },
     };
     let target = match format {
-        FileFormat::Png8Fast => png(PngCompression::Fast),
-        FileFormat::Png16Small => png(PngCompression::Best),
+        // as `rendom render` packs them, and for the same reason
+        FileFormat::Png8Fast | FileFormat::Png16Small => png(PngCompression::Fast),
         FileFormat::Exr => OutputTarget::Exr {
             path: path.clone(),
             options: ExrWriteOptions::default(),
