@@ -328,3 +328,61 @@ One scene with a large distance function that reads two `static const` tables of
 | the same numbers as a `switch` | 33,872 | the same 33,872 |
 
 With such tables the driver lets the picture depend on how the shader is written; the cause is not known. Median difference 1 of 255, along outlines. **So look at it:** that much in a scene that reads tables may come from this; faces that change, or a shift, do not.
+
+## 14. Opening shot: distance formulas vs baked models
+
+Measured 26 December 2026 (`c15f7e4`), RTX 4090, quiet card (`card.py alone`, `tools/bench/realtime_bench.py`), 1080×1920 `final`, median of 5 across 3 moments (M1 = early daylight, M2 = mid daylight, M3 = nightfall) plus a 48-frame continuous sequence.
+
+### Baseline breakdown (monolithic distance function for 10 objects)
+
+| Samples / Variant | M1, ms | M2, ms | M3, ms | Mean, ms | Notes |
+|---|---:|---:|---:|---:|---|
+| 1 sample | 152.5 (18.0 %) | 165.5 (19.6 %) | 116.9 (5.7 %) | 145.0 | `focus=1, soften=1` |
+| 4 samples | 576.1 (14.0 %) | 630.4 (18.1 %) | 423.7 (1.3 %) | 543.4 | |
+| 8 samples | 1,093.1 (6.2 %) | 1,246.4 (7.7 %) | 1,002.5 (24.7 %) | 1,114.0 | 8 rounds (`FIRST = 8`) |
+| **16 samples** | **1,289.6** (11.5 %) | **1,420.9** (8.3 %) | **1,000.9** (1.4 %) | **1,237.1** | 9 rounds; repeatability **0.06–0.50 %** |
+| **32 samples** | **3,125.0** (8.3 %) | **3,454.5** (10.9 %) | **2,333.5** (13.9 %) | **2,971.0** | 18 rounds; repeatability 0.29–4.40 % |
+| Empty fields (16s / 32s) | 77.6 / 139.8 | 77.5 / 140.9 | 76.7 / 140.2 | **77.3 / 140.3** | **-93.7 % / -95.0 %** (formulas share) |
+| No shadows (16s / 32s) | 281.3 / 707.9 | 288.7 / 754.6 | 231.1 / 559.6 | 267.0 / 674.0 | -79.0 % / -77.8 % |
+| No haze/fog (16s / 32s) | 612.7 / 1,730.8 | 823.6 / 2,170.5 | 561.0 / 1,425.2 | 665.8 / 1,775.5 | -46.7 % / -43.7 % (`fog.shafts` traced formulas) |
+
+- **Baseline pass shares (16s, M2 = 1,420.9 ms):** `shadow` **1,121.6 ms (78.9 %)**, `trace` **207.2 ms (14.6 %)**, `surface.film` 40.5 ms (2.9 %), `air` 15.0 ms (1.1 %), `light` 9.0 ms (0.6 %), rest 27.6 ms (1.9 %).
+- **Start, packing and writing (16s, `--memory off`):** 1 picture = 1,376.2 ms GPU / 2,256.6 ms wall; 48 pictures = 1,296.0 ms/f GPU / 1,299.2 ms/f loop wall / 1,317.9 ms/f total wall (`gpu_idle` 0.2 %, estimated warm startup 959 ms; cold shader compile 20.0 s). Standalone 16-bit PNG write (10.55 MB/frame): 459 ms/f (1 thread), **114.2 ms/f** (4 threads).
+- **Crowding (16s, M2, concurrent processes):** 1 proc = 1,530 ms GPU / 2,349 ms wall (0.41 fps); 2 procs = 4,453 ms GPU (2.9×) / 5,540 ms wall (0.35 fps); 5 procs = 11,564 ms GPU (7.6×) / 13,058 ms wall (0.37 fps).
+
+### After baking all solid forms (`rendom bake form --for --pattern`)
+
+All solid forms baked to triangles (far stairs once; moving colossus head and 5 figures per-frame across 25 frames for 1 s of motion plus M1); dead zero-surface plate removed; lantern glass kept as a tiny 18-line formula (`1.9 ms` total, within `0.34 ms` of mesh).
+
+| Metric (1080×1920, warm clock) | Before (formulas) | After (models) | Gain |
+|---|---:|---:|---:|
+| M1 / M2 / M3 GPU at **16 samples**, ms | 1,400.6 / 1,582.0 / 1,020.3 | **108.8 / 107.9 / 103.7** | **12.9× / 14.7× / 9.8×** |
+| M1 / M2 / M3 GPU at **32 samples**, ms | 3,043.6 / 3,276.7 / 2,370.4 | **208.0 / 207.7 / 195.9** | **14.6× / 15.8× / 12.1×** |
+| **48-frame continuous run (16s, `--memory off`) GPU**, ms/f | 1,296.0 | **107.0** | **12.1×** |
+| **48-frame continuous run (16s, `--memory off`) steady loop wall**, ms/f | 1,299.2 | **110.6** (idle 3.3 %) | **11.7×** |
+| **48-frame continuous run (16s, `--memory off`) total wall**, ms/f | 1,317.9 | **297.0** (14.25 s; incl. 8.95 s 1.3 GB GLB load) | **4.4×** |
+| 48-frame continuous run (16s, `--memory on`) GPU / loop / total wall, ms/f | — | 109.2 / 112.7 / 302.1 | — |
+
+- **Where the remaining 107.0 ms/f (16s) goes (48-frame run):** `surface.film` **39.8 ms (37.2 %)**, `air` **13.8 ms (12.9 %)**, `light` 8.9 ms (8.3 %), `add` 8.0 ms (7.5 %), `read back` 6.9 ms (6.4 %), `ask` 5.7 ms (5.4 %), **`trace` 5.4 ms (5.1 %, 38× faster)**, `camera` 4.6 ms (4.3 %), **`shadow` 4.5 ms (4.2 %, 249× faster)**, rest 9.4 ms (8.8 %). Ray intersection (`trace + shadow`) fell from **1,328.8 ms (93.5 %)** to **9.9 ms (9.3 %)** (**134× faster**).
+- **Post-bake fog and shafts (16s, M1, warm clock):** full = **107.4 ms** -> `fog.shafts = 0` = **93.8 ms** (**-13.6 ms**, already under 0.10 s) -> fog removed = **87.9 ms** (**-19.5 ms** total: shafts = 13.6 ms, plain fog = 5.9 ms; vs -580 ms before baking).
+- **Clock-drop & startup lesson:** Loading 1.3 GB of 25-frame baked `.glb` meshes takes ~8.9 s once at process start (amortized to 186 ms/f over 48 frames; single-frame `rendom frame` invocations also cool the GPU during that 8.9 s gap, reading ~175 ms vs 107 ms warm). Skeleton-driven/rigidly-transformed single meshes avoid both multi-frame bake time and the 8.9 s load.
+
+### Per-form weighing (M1, 16 samples, interleaved vs all-mesh baseline `~107.4 ms`)
+
+| Form | Isolated formula, ms | As model, ms | Delta, ms | Bake time (1f / 25f) | Tris/frame | MB (1f / 25f) | Mean / 99 % err, mm |
+|---|---:|---:|---:|---|---:|---|---|
+| Colossus head (`--cell 0.32`) | 283.4 | 107.4 | +176.0 (2.64×) | 30.8 s / 389.7 s | 433k–737k | 14.1 / 877.8 | 1.54 / 19.0 (1f) |
+| Far stairs (static, `--cell 0.04`) | 108.0 | 107.3 | +0.7 (1.01×) | 111.1 s (once) | 1,763k | 54.6 (once) | 0.19 / 1.56 |
+| All 5 figures (shared `act`) | 311.2 | 108.3 | +202.9 (2.87×) | 33.6 s / 247.0 s | ~567k | 18.1 / 420.3 | 0.08–0.16 / 0.51–0.68 |
+| — coat (5 figures) | 209.9 | 107.6 | +102.3 (1.95×) | 18.4 s / 99.0 s | 251k–283k | 8.95 / 210.8 | 0.12 / 0.60 |
+| — hair & lantern frames | 129.3 | 107.4 | +22.0 (1.20×) | 3.1 s / 29.7 s | 45k–52k | 1.73 / 39.5 | 0.16 / 0.68 |
+| — skin | 123.6 | 107.0 | +16.6 (1.15×) | 3.2 s / 31.0 s | 59k–68k | 2.22 / 51.5 | 0.16 / 0.65 |
+| — legs | 121.6 | 107.1 | +14.5 (1.14×) | 4.3 s / 36.1 s | 77k–103k | 3.24 / 70.8 | 0.16 / 0.65 |
+| — shoes | 122.1 | 108.5 | +13.5 (1.12×) | 2.4 s / 26.9 s | 40k–41k | 1.32 / 32.1 | 0.08 / 0.55 |
+| — scarf (hero only) | 109.4 | 111.2 | -1.7 (0.98×) | 2.2 s / 24.3 s | 18k–21k | 0.62 / 15.7 | 0.12 / 0.51 |
+| Lantern flame (kept formula) | 107.5 | 107.2 | +0.3 (1.00×) | 1.1 s (1f) | 2.6k | 0.07 | 0.21 / 0.64 |
+
+The monolithic baseline (`1,401 ms`) is 3.7× slower than the sum of isolated formulas (`+380 ms`) because sharing one distance shader across all 10 bounding volumes forces every ray through all branches and lowers occupancy.
+
+- **Visual check (16s vs frozen formula stills & 24-frame 1 s motion):** M1 RMS 4.08/255 (MAE 0.35), M2 RMS 2.97/255 (MAE 0.21), M3 RMS 1.53/255 (MAE 0.17); 1 s motion mean RMS 3.02/255 (MAE 0.22, figures region RMS 2.15/255). Three named differences: (1) `frac(pattern_point.z)` in the head shader required `abs(key - round(key)) > 0.25` to prevent barycentric `k - 1e-6` rounding across triangles; (2) on M1 at the 0.02°-grazing slice gap, exact triangle rays pass through to the bright sun where the formula raymarcher hit its step limit; (3) at the top of the far stairs, exact triangle rays hit the head behind the stair instead of triggering the formula's raymarch-runout sky fallback.
+
