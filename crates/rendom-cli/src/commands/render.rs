@@ -36,13 +36,25 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const GPU_IN_FLIGHT_LIMIT: usize = 2;
-const WRITER_WORKERS: usize = 2;
-const WRITER_MAX_WAITING: usize = 4;
 /// Threads that check finished frames and make them ready for the file, and frames that may wait for them.
 const FINISHERS: usize = 2;
 const FINISHERS_MAX_WAITING: usize = 2;
-const MAX_TICKETS_PER_WORKER: usize =
-    GPU_IN_FLIGHT_LIMIT + WRITER_MAX_WAITING + FINISHERS + FINISHERS_MAX_WAITING;
+
+/// Threads that pack and write files. A small 16 bit PNG of 1080x1920 takes a thread more than a second, far longer than
+/// the card needs for many frames; a third of the machine is left to it, because several clips are often drawn side by
+/// side. The files are the same with any number.
+fn writer_workers(format: FileFormat) -> usize {
+    let machine = std::thread::available_parallelism().map_or(1, |threads| threads.get());
+    match format {
+        FileFormat::Png16Small => (machine / 3).clamp(2, 8),
+        FileFormat::Png8Fast | FileFormat::Exr => 2,
+    }
+}
+
+/// Frames the writer holds at most, those it is writing among them.
+fn writer_max_waiting(format: FileFormat) -> usize {
+    writer_workers(format) + 2
+}
 
 const RENDER_ARGS: &[Arg] = &[
     Arg {
@@ -697,7 +709,10 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         mode: asked.mode,
         order: asked.order.clone(),
         max_attempts: asked.max_attempts,
-        max_in_flight_per_worker: MAX_TICKETS_PER_WORKER,
+        max_in_flight_per_worker: GPU_IN_FLIGHT_LIMIT
+            + FINISHERS
+            + FINISHERS_MAX_WAITING
+            + writer_max_waiting(quality.file),
         ..JobConfig::default()
     });
 
@@ -769,8 +784,8 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
     }
 
     let writer = FrameWriter::new(FrameWriterConfig {
-        workers: WRITER_WORKERS,
-        max_waiting_frames: WRITER_MAX_WAITING,
+        workers: writer_workers(quality.file),
+        max_waiting_frames: writer_max_waiting(quality.file),
     })
     .map_err(of_output)?;
 
