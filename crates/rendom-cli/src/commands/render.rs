@@ -40,13 +40,11 @@ const GPU_IN_FLIGHT_LIMIT: usize = 2;
 const FINISHERS: usize = 2;
 const FINISHERS_MAX_WAITING: usize = 2;
 
-/// Threads that pack and write files. A small 16 bit PNG of 1080x1920 takes a thread more than a second, far longer than
-/// the card needs for many frames; a third of the machine is left to it, because several clips are often drawn side by
-/// side. The files are the same with any number.
+/// Threads that pack and write files. A 16 bit PNG of 1080x1920 takes a thread about a tenth of a second, longer than the
+/// card needs for some frames. The files are the same with any number.
 fn writer_workers(format: FileFormat) -> usize {
-    let machine = std::thread::available_parallelism().map_or(1, |threads| threads.get());
     match format {
-        FileFormat::Png16Small => (machine / 3).clamp(2, 8),
+        FileFormat::Png16Small => 4,
         FileFormat::Png8Fast | FileFormat::Exr => 2,
     }
 }
@@ -1199,19 +1197,14 @@ fn failed_frame_to_error(failed: &FailedFrame, resume_cmd: &str) -> Error {
 
 fn build_output_target(path: PathBuf, format: FileFormat) -> OutputTarget {
     match format {
-        FileFormat::Png8Fast => OutputTarget::Png {
+        // Both are packed the fast way. The small way takes a thread twelve times as long for a picture of 1080x1920 and
+        // saves a tenth of the file; the pixels are the same. It is said here and not in the quality, because whoever
+        // looks for finished frames asks for their pixels: those of the small way stay good, and a film may have both.
+        FileFormat::Png8Fast | FileFormat::Png16Small => OutputTarget::Png {
             path,
             layer_name: None,
             options: PngWriteOptions {
                 compression: PngCompression::Fast,
-                ..Default::default()
-            },
-        },
-        FileFormat::Png16Small => OutputTarget::Png {
-            path,
-            layer_name: None,
-            options: PngWriteOptions {
-                compression: PngCompression::Best,
                 ..Default::default()
             },
         },
