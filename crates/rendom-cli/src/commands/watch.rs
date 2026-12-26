@@ -9,8 +9,8 @@ use crate::table::{Action, Arg, Command, Example, FRAME_ERRORS};
 use rendom_core::{Envelope, Error, Failure};
 use rendom_render::Quality;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -131,31 +131,18 @@ fn read(words: &[String]) -> Result<(Asked, Option<u32>), Error> {
 
 type Stamp = Option<(SystemTime, u64)>;
 
-/// Time and size of each of these files, `None` if it is not there. A folder is listed once: that is many times quicker
-/// than to ask for each file.
-fn stamps(paths: impl IntoIterator<Item = PathBuf>) -> BTreeMap<PathBuf, Stamp> {
-    let mut folders: BTreeMap<PathBuf, BTreeMap<OsString, PathBuf>> = BTreeMap::new();
-    let mut all = BTreeMap::new();
-    for path in paths {
-        if let (Some(folder), Some(name)) = (path.parent(), path.file_name()) {
-            // Windows takes both spellings for one file
-            folders.entry(folder.to_owned()).or_default().insert(name.to_ascii_lowercase(), path.clone());
-        }
-        all.insert(path, None);
-    }
-    for (folder, names) in folders {
-        let folder = if folder.as_os_str().is_empty() { PathBuf::from(".") } else { folder };
-        for file in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-            let Some(path) = names.get(&file.file_name().to_ascii_lowercase()) else { continue };
-            let about = file.metadata().ok();
-            all.insert(path.clone(), about.and_then(|about| Some((about.modified().ok()?, about.len()))));
-        }
-    }
-    all
-}
+/// The files that a film is made of, by their folders: a folder is listed once, and that is many times quicker than to
+/// ask for each file. Names are kept in small letters, for Windows takes both spellings for one file.
+struct Files(HashMap<PathBuf, HashMap<OsString, (PathBuf, Stamp)>>);
 
-/// The files that a film is made of.
-struct Files(BTreeMap<PathBuf, Stamp>);
+/// Time and size of what lies in a folder.
+fn list(folder: &Path) -> impl Iterator<Item = (OsString, Stamp)> {
+    let folder = if folder.as_os_str().is_empty() { Path::new(".") } else { folder };
+    std::fs::read_dir(folder).into_iter().flatten().flatten().map(|file| {
+        let about = file.metadata().ok();
+        (file.file_name(), about.and_then(|about| Some((about.modified().ok()?, about.len()))))
+    })
+}
 
 impl Files {
     /// As they are now. `shaders` are those of the last good picture.
@@ -172,21 +159,59 @@ impl Files {
                 named(&value, folder, &mut all);
             }
         }
-        // what a shader includes most often lies beside it; so a new file mends a picture that failed
-        let slang = |path: &PathBuf| path.extension().is_some_and(|ending| ending == "slang");
-        let folders: BTreeSet<PathBuf> = all.iter().filter(|path| slang(path)).filter_map(|path| Some(path.parent()?.to_owned())).collect();
-        for folder in folders {
-            let beside = std::fs::read_dir(folder).into_iter().flatten().flatten();
-            all.extend(beside.map(|file| file.path()).filter(slang));
+        let mut folders: HashMap<PathBuf, HashMap<OsString, (PathBuf, Stamp)>> = HashMap::new();
+        let mut shading = BTreeSet::new();
+        for path in all {
+            let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { continue };
+            if is_slang(name) {
+                shading.insert(folder.to_owned());
+            }
+            let name = name.to_ascii_lowercase();
+            folders.entry(folder.to_owned()).or_default().insert(name, (path, None));
         }
-        Self(stamps(all))
+        for (folder, own) in &mut folders {
+            // what a shader includes most often lies beside it; so a new file mends a picture that failed
+            let shading = shading.contains(folder);
+            for (name, stamp) in list(folder) {
+                let small = name.to_ascii_lowercase();
+                match own.get_mut(&small) {
+                    Some(file) => file.1 = stamp,
+                    None if shading && is_slang(&name) => {
+                        own.insert(small, (folder.join(name), stamp));
+                    }
+                    None => {}
+                }
+            }
+        }
+        Self(folders)
     }
 
     /// Those that have changed since, as they are now.
     fn changed(&self) -> Vec<(PathBuf, Stamp)> {
-        let now = stamps(self.0.keys().cloned());
-        now.into_iter().filter(|(path, own)| self.0.get(path) != Some(own)).collect()
+        let mut changed = Vec::new();
+        for (folder, own) in &self.0 {
+            let mut there = 0;
+            for (name, stamp) in list(folder) {
+                let Some((path, old)) = own.get(&name.to_ascii_lowercase()) else { continue };
+                there += usize::from(old.is_some());
+                if *old != stamp {
+                    changed.push((path.clone(), stamp));
+                }
+            }
+            if there < own.values().filter(|(_, old)| old.is_some()).count() {
+                // rare: a file is gone
+                let left: HashSet<OsString> = list(folder).map(|(name, _)| name.to_ascii_lowercase()).collect();
+                let gone = own.iter().filter(|(name, (_, old))| old.is_some() && !left.contains(*name));
+                changed.extend(gone.map(|(_, (path, _))| (path.clone(), None)));
+            }
+        }
+        changed.sort();
+        changed
     }
+}
+
+fn is_slang(name: &OsStr) -> bool {
+    Path::new(name).extension().is_some_and(|ending| ending == "slang")
 }
 
 /// Every text in the scene that is the name of a file beside it.
