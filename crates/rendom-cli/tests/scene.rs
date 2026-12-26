@@ -1386,6 +1386,17 @@ fn speed_budget_dry_run_names_fixed_frames_without_card() {
     film.refused("speed --dry-run --budget 0s", 2, "cli.usage");
 }
 
+#[test]
+fn scene_set_object_casts_is_not_hijacked_by_look_with_same_name() {
+    let film = Film::empty();
+    film.ok("scene new --name same_name --by anna");
+    film.ok("scene set looks.slate.kind material.plain --by anna");
+    film.ok("scene add slate class=block size=[1,1,1] at=[0,0,0.5] look=slate --by anna");
+    let set = film.ok("scene set slate.casts false --by anna");
+    assert_eq!(set["data"]["changed"][0]["what"], "slate.casts");
+    assert_eq!(set["data"]["changed"][0]["to"], false);
+}
+
 /// A small film for `rendom speed`: a wall of stones before a lake, one lamp that shines on nothing.
 #[test]
 fn speed_tries_changes_on_a_copy_and_answers_in_five_lines() {

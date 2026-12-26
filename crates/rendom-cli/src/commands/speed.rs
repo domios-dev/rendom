@@ -145,14 +145,19 @@ fn name(text: &str) -> Name {
 }
 
 /// Every change this command knows for the scene. `written`: names of the objects that stand in the scene file
-/// themselves and are not made from a part.
-fn changes(scene: &Scene, written: &[&str]) -> Vec<Change> {
+/// themselves and are not made from a part. `scene_flag`: ` --scene FILE` when the caller named one.
+fn changes(scene: &Scene, written: &[&str], scene_flag: &str) -> Vec<Change> {
     let mut all = Vec::new();
     let mut add = |what: String, command: String, loses, change: &dyn Fn(&mut Scene)| {
         let mut other = scene.clone();
         change(&mut other);
         if other != *scene {
-            all.push(Change { what, command: format!("rendom scene set {command}"), loses, scene: other });
+            all.push(Change {
+                what,
+                command: format!("rendom scene set {command}{scene_flag}"),
+                loses,
+                scene: other,
+            });
         }
     };
     if scene.speed != Some(Speed::Auto) {
@@ -734,7 +739,10 @@ fn answer(words: &Words) -> Answer {
     let laid = load::Laid::read(&path, &strikes)?;
     let written: Vec<&str> =
         laid.written["objects"].as_array().into_iter().flatten().filter_map(|o| o["name"].as_str()).collect();
-    let changes = changes(scene, &written);
+    let scene_flag = words
+        .get("--scene")
+        .map_or(String::new(), |file| format!(" --scene {}", shown(Path::new(file))));
+    let changes = changes(scene, &written, &scene_flag);
     let idle = idle(scene);
     let style = (!idle.is_empty()).then(|| {
         format!("the style of this film needs all pixels drawn alike: {} do nothing here", idle.join(" and "))
@@ -942,12 +950,14 @@ fn summarize_speed(
     if let Some(t) = field_first {
         says.push(field_words(t));
     }
+    let do_cmd = |command: &str| format!("{command} --by NAME");
     if quiet && field_first.is_some() && most.is_some_and(|t| t.2.seen) {
         // the line for what one sees gives way to the one above
         if let Some(t) = unseen {
+            let cmd = do_cmd(&t.0.command);
             says.push(format!("gains most without harm: {}; {}", about(t), unharmed(t.3)));
-            says.push(format!("do it: {}", t.0.command));
-            next.push(t.0.command.clone());
+            says.push(format!("do it: {cmd}"));
+            next.push(cmd);
         }
     } else if quiet {
         says.push(match most {
@@ -963,10 +973,11 @@ fn summarize_speed(
             });
         }
         if let Some(t) = unseen {
-            next.push(t.0.command.clone());
-            says.push(format!("do it: {}", t.0.command));
+            let cmd = do_cmd(&t.0.command);
+            next.push(cmd.clone());
+            says.push(format!("do it: {cmd}"));
         } else if let Some(t) = most {
-            says.push(format!("if you can do without it: {}", t.0.command));
+            says.push(format!("if you can do without it: {}", do_cmd(&t.0.command)));
         }
     } else {
         says.push(format!("the card is busy: even its two shortest times for a frame lie {} apart. No promise is made; ask again when it is free", percent(unrest)));
@@ -1046,7 +1057,7 @@ mod tests {
     #[test]
     fn it_knows_what_can_be_changed_and_leaves_out_what_would_change_nothing() {
         let commands = |scene: &Scene, written: &[&str]| -> Vec<String> {
-            changes(scene, written).iter().map(|c| c.command.replace("rendom scene set ", "")).collect()
+            changes(scene, written, "").iter().map(|c| c.command.replace("rendom scene set ", "")).collect()
         };
         let all = commands(&scene(json!({})), &["window"]);
         let expected = ["speed auto", "looks.fog.values.shafts 0", "looks.lamp.values.strength 0", "window.casts false", "looks.end.values.bounces 1"];

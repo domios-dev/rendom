@@ -269,12 +269,41 @@ pub fn expand_set_path(scene: &Value, raw_path: &str) -> Result<Vec<String>, Err
             return Ok(vec![path.to_owned()]);
         }
         let structural_look_key = matches!(key, "kind" | "preset" | "surface" | "values" | "lights" | "behind");
+        let object_field = matches!(
+            key,
+            "name"
+                | "class"
+                | "size"
+                | "size_reason"
+                | "at"
+                | "yaw"
+                | "look"
+                | "casts"
+                | "seen"
+                | "build"
+                | "on"
+                | "in"
+                | "above"
+                | "below"
+                | "left_of"
+                | "right_of"
+                | "front_of"
+                | "gap"
+                | "into"
+                | "hangs"
+                | "screen"
+                | "part"
+                | "with"
+                | "repeat"
+        );
 
-        // Exact look name shorthand: `slate_wall.wet_from` -> `looks.slate_wall.values.wet_from`
-        if scene
-            .get("looks")
-            .and_then(Value::as_object)
-            .is_some_and(|looks| looks.contains_key(left))
+        // Exact look name shorthand: `slate_wall.wet_from` -> `looks.slate_wall.values.wet_from`.
+        // Do not hijack object fields (e.g. `slate.casts`) when an object shares the look's name.
+        if !(object_field && find_object(scene, left).is_some())
+            && scene
+                .get("looks")
+                .and_then(Value::as_object)
+                .is_some_and(|looks| looks.contains_key(left))
         {
             let full = if structural_look_key {
                 format!("looks.{left}.{key}")
