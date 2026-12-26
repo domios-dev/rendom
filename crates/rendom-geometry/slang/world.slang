@@ -21,6 +21,10 @@
 #ifndef CUTS
 #define CUTS 0
 #endif
+// PATTERNS 1: some meshes carry baked `pattern_point` from `_RENDOM_PATTERN` (only on trace.slang).
+#ifndef PATTERNS
+#define PATTERNS 0
+#endif
 #include "carve.slang"
 #if LETTERS || FORMS
 #include "body.slang"
@@ -401,6 +405,24 @@ float3 meshColour(uint row, uint triangle, float2 shares)
     }
     return colour;
 }
+
+#if PATTERNS
+StructuredBuffer<uint> mesh_pattern_first;  // for each mesh: first corner in mesh_patterns, or NO_PATTERNS
+StructuredBuffer<float3> mesh_patterns;
+static const uint NO_PATTERNS = 0xffffffffu;
+
+// Baked `pattern_point` from `_RENDOM_PATTERN` when this mesh carries it; false leaves the piece's own patternPoint.
+bool meshPattern(uint row, uint triangle, float2 shares, out float3 pattern)
+{
+    uint first = mesh_pattern_first[mesh_of[storedRow(row)] - 1];
+    if (first == NO_PATTERNS) { pattern = float3(0.0); return false; }
+    MeshRest m = meshOf(row);
+    uint3 corners = mesh_triangles[m.first_triangle + triangle] + first;
+    float3 share = float3(1.0 - shares.x - shares.y, shares);
+    pattern = share.x * mesh_patterns[corners.x] + share.y * mesh_patterns[corners.y] + share.z * mesh_patterns[corners.z];
+    return true;
+}
+#endif
 
 // A normal between corners may look away from a ray that grazes the triangle. Then it is turned as little as needed.
 float3 facingRay(float3 normal, float3 way)

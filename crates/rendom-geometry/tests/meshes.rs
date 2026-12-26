@@ -50,6 +50,7 @@ fn skin(across: u32, down: u32, at: impl Fn(f32, f32) -> Vec3) -> Mesh {
         pictures: Vec::new(),
         bounds: [[f32::MAX; 3], [f32::MIN; 3]],
         moments: Vec::new(),
+        patterns: Vec::new(),
         ignored: Vec::new(),
     };
     for (row, column) in (0..=down).flat_map(|row| (0..=across).map(move |column| (row, column))) {

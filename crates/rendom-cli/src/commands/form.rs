@@ -22,13 +22,13 @@ use std::time::Instant;
 type Answer = Result<(Value, Vec<String>), Error>;
 
 /// The way of baking. Another number makes every file on disk out of date.
-const WAY: u32 = 8;
+const WAY: u32 = 9;
 
 pub const COMMANDS: &[Command] = &[Command {
     path: &["bake", "form"],
     topic: "shapes",
     summary: "Turn a distance form into triangles, once.",
-    usage: "rendom bake form NAME [--cell M] [--fine M] [--for FILE] [--keep M] [--turn DEGREES] [--at T | --frames A..B] [--function FILE] [--box X,Y,Z,X,Y,Z] [--colour] [--out FILE] [--again] [--scene FILE] [--time FILE]",
+    usage: "rendom bake form NAME [--cell M] [--fine M] [--for FILE] [--keep M] [--turn DEGREES] [--at T | --frames A..B] [--function FILE] [--box X,Y,Z,X,Y,Z] [--colour] [--pattern] [--out FILE] [--again] [--scene FILE] [--time FILE]",
     args: &[
         Arg {
             name: "<name>",
@@ -117,6 +117,14 @@ pub const COMMANDS: &[Command] = &[Command {
             unit: "switch",
             default: "off",
             about: "Ask the film's surface shader for a colour at each corner; only for a part of film.distance.",
+        },
+        Arg {
+            name: "--pattern",
+            value: "",
+            required: false,
+            unit: "switch",
+            default: "off",
+            about: "Store pattern_point from film.distance as _RENDOM_PATTERN (VEC3), splitting vertices across jumps; only for a part of film.distance.",
         },
         Arg {
             name: "--out",
@@ -304,6 +312,13 @@ impl Forms for Moments<'_> {
         self.glow = found.iter().flat_map(|one| one.glow).fold(self.glow, f32::max);
         Ok(found.into_iter().map(|one| one.colour.map(|c| if c.is_finite() { c.max(0.0) } else { 0.0 })).collect())
     }
+
+    fn pattern(&mut self, moment: usize, places: &[Vec3]) -> Result<Vec<Vec3>, Error> {
+        let Of::Card(card, moments, _) = &mut self.of else {
+            unreachable!("asked only for a part of film.distance");
+        };
+        card.pattern_at(&moments[moment], places)
+    }
 }
 
 /// A scene with one named shape of the engine in this box, for who has none yet.
@@ -430,12 +445,13 @@ fn answer(words: &Words) -> Answer {
         What::Function(file) => json!([slang_path(file), name]),
     };
     let coloured = words.has("--colour");
+    let patterned = words.has("--pattern");
     let view_stamp: Vec<[f32; 9]> = options
         .views
         .iter()
         .map(|v| [v.pos[0], v.pos[1], v.pos[2], v.forward[0], v.forward[1], v.forward[2], v.tan_half_x, v.tan_half_y, v.pixel_at_one])
         .collect();
-    let follows = json!([WAY, coloured, object, spaces, [options.cell, options.fine, options.max_cell, options.keep, options.turn], view_stamp, ticks.iter().map(|t| t.0).collect::<Vec<_>>(), states]);
+    let follows = json!([WAY, coloured, patterned, object, spaces, [options.cell, options.fine, options.max_cell, options.keep, options.turn], view_stamp, ticks.iter().map(|t| t.0).collect::<Vec<_>>(), states]);
     let stamp = |files: &[(String, Digest)]| {
         let files: Vec<_> = files.iter().filter(|(name, _)| !name.contains("rendom_form_")).collect();
         Digest::of(json!([follows, files]).to_string().as_bytes()).to_string()
@@ -468,8 +484,16 @@ fn answer(words: &Words) -> Answer {
         }
         Ok(device.get().expect("just opened"))
     };
+    if patterned && !matches!(&what, What::Part(_)) {
+        return Err(refused(
+            "form.no_pattern",
+            format!("\"{name}\" is not part of film.distance and has no pattern_point to bake"),
+            "leave out --pattern; meshes without it already get pattern_point from their box",
+        ));
+    }
     let open = |file: Option<&Path>| -> Result<Field, Error> {
         match file {
+            None if patterned => Field::new_with_pattern(gpu()?, film, ticks[0]),
             None => Field::new(gpu()?, film, ticks[0]),
             Some(file) => Field::of_file(gpu()?, film, file, ticks[0]),
         }
@@ -540,7 +564,7 @@ fn answer(words: &Words) -> Answer {
         _ if text.contains("joined") => log("form", format!("frame {}: {text}", time.rate.tick_to_frame(ticks[moment]))),
         _ => {}
     };
-    let all: Vec<Baked> = bake_all(&mut moments, coloured, &spaces, &options, &mut tell)?;
+    let all: Vec<Baked> = bake_all(&mut moments, coloured, patterned, &spaces, &options, &mut tell)?;
     let glows = moments.glow;
     let files = card.as_ref().map(|card| rendom_sim::Distances::files(card)).unwrap_or_default();
     drop(written);
@@ -627,6 +651,9 @@ fn answer(words: &Words) -> Answer {
             data["glow"] = json!(glows);
             data["note"] = json!("the shader also paints light of its own (glow), which lamps and camera change; it is not in the file");
         }
+    }
+    if patterned {
+        data["pattern"] = json!("_RENDOM_PATTERN, VEC3: pattern_point from film.distance");
     }
     if ticks.len() > 1 {
         data["frames"] = json!(ticks.len());

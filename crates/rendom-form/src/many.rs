@@ -1,7 +1,7 @@
 //! Many moments of a form at once: each on a core of its own, and their questions together in one, because the way to the
 //! card and back costs more than what the card does there.
 
-use crate::{Baked, Form, Options, Said, bake_painted};
+use crate::{Baked, Form, Options, Said, bake_with};
 use rendom_core::math::Vec3;
 use rendom_core::{Error, Failure};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -20,11 +20,17 @@ pub trait Forms {
 
     /// Colours of places on the surface, each with its normal.
     fn paint(&mut self, moment: usize, places: &[(Vec3, Vec3)]) -> Result<Vec<Vec3>, Error>;
+
+    /// `pattern_point` of places at a moment, asked only when `--pattern` is on.
+    fn pattern(&mut self, _moment: usize, _places: &[Vec3]) -> Result<Vec<Vec3>, Error> {
+        unreachable!("asked only when --pattern is requested")
+    }
 }
 
 enum Word {
     Ask { who: usize, moment: usize, places: Vec<Vec3> },
     Paint { who: usize, moment: usize, places: Vec<(Vec3, Vec3)> },
+    Pattern { who: usize, moment: usize, places: Vec<Vec3> },
     Step { moment: usize, text: String },
     Done { moment: usize, baked: Box<Result<Baked, Error>> },
 }
@@ -32,6 +38,7 @@ enum Word {
 enum Answer {
     Said(Vec<Said>),
     Colours(Vec<Vec3>),
+    Patterns(Vec<Vec3>),
 }
 
 /// What a moment asks; the answer comes from the one thread that has the card.
@@ -62,6 +69,7 @@ impl Form for Asker<'_> {
 pub fn bake_all(
     forms: &mut dyn Forms,
     painted: bool,
+    patterned: bool,
     spaces: &[[Vec3; 2]],
     options: &Options,
     tell: &mut dyn FnMut(usize, &str),
@@ -89,8 +97,15 @@ pub fn bake_all(
                                 _ => Err(silent()),
                             }
                         };
+                        let mut pat = |places: &[Vec3]| {
+                            to.send(Word::Pattern { who, moment, places: places.to_vec() }).map_err(|_| silent())?;
+                            match from.recv() {
+                                Ok(Answer::Patterns(patterns)) => Ok(patterns),
+                                _ => Err(silent()),
+                            }
+                        };
                         let mut tell = |text: &str| drop(to.send(Word::Step { moment, text: text.into() }));
-                        bake_painted(&mut form, painted.then_some(&mut paint), *space, options, &mut tell)
+                        bake_with(&mut form, painted.then_some(&mut paint), patterned.then_some(&mut pat), *space, options, &mut tell)
                     };
                     let baked = Box::new(one(&to));
                     let failed = baked.is_err();
@@ -114,6 +129,19 @@ pub fn bake_all(
                         Ok(colours) => {
                             if let Some(to) = &answers[who] {
                                 let _ = to.send(Answer::Colours(colours));
+                            }
+                        }
+                        Err(error) => {
+                            wrong.get_or_insert(error);
+                        }
+                    }
+                    false
+                }
+                Ok(Word::Pattern { who, moment, places }) => {
+                    match forms.pattern(moment, &places) {
+                        Ok(patterns) => {
+                            if let Some(to) = &answers[who] {
+                                let _ = to.send(Answer::Patterns(patterns));
                             }
                         }
                         Err(error) => {

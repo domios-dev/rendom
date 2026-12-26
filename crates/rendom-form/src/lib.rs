@@ -117,6 +117,9 @@ pub struct Baked {
 /// Gives colours to places on the surface, each with its normal.
 pub type Painter<'a> = &'a mut dyn FnMut(&[(Vec3, Vec3)]) -> Result<Vec<Vec3>, Error>;
 
+/// Gives `pattern_point` from the distance function at places on or just inside the surface.
+pub type Patterner<'a> = &'a mut dyn FnMut(&[Vec3]) -> Result<Vec<Vec3>, Error>;
+
 /// Counts, and holds the thing inside its box.
 struct Boxed<'a> {
     form: &'a mut dyn Form,
@@ -157,6 +160,19 @@ pub fn bake_painted(
     options: &Options,
     tell: &mut dyn FnMut(&str),
 ) -> Result<Baked, Error> {
+    bake_with(form, painter, None, space, options, tell)
+}
+
+/// The same with optional vertex colours and optional `pattern_point` (`--pattern`).
+/// Jumps in `pattern_point` split vertices like a crease and are never averaged.
+pub fn bake_with(
+    form: &mut dyn Form,
+    painter: Option<Painter>,
+    pattern: Option<Patterner>,
+    space: [Vec3; 2],
+    options: &Options,
+    tell: &mut dyn FnMut(&str),
+) -> Result<Baked, Error> {
     let mut form = Boxed { form, space, asked: 0 };
     let surface = if options.views.is_empty() {
         contour::contour(&mut form, space, options.cell, options.fine, options.keep, tell)?
@@ -164,7 +180,7 @@ pub fn bake_painted(
         octree::contour_adaptive(&mut form, space, &options.views, options.cell, options.max_cell, tell)?
     };
     let before = surface.corners.len();
-    let mut full = mesh::with_normals(&mut form, &surface, options.cell)?;
+    let mut full = mesh::with_normals(&mut form, &surface, pattern, options.cell)?;
     if let Some(painter) = painter {
         let places: Vec<(Vec3, Vec3)> = full.places.iter().copied().zip(full.normals.iter().copied()).collect();
         full.colours = painter(&places)?;

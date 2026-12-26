@@ -457,3 +457,162 @@ fn camera_adaptive_sizes_by_distance_and_frustum() {
     assert_eq!(baked.mesh.open_edges(), 0);
     assert!(baked.error.largest < 0.008, "{:?}", baked.error);
 }
+
+/// Soft curved forms (a wavy scarf ribbon and a smooth rounded head) must stay smooth under B's crease limits,
+/// not faceted: share of unique vertices carrying >1 normal stays near zero on smooth surfaces.
+#[test]
+fn a_soft_scarf_stays_smooth() {
+    let multi_share = |mesh: &Mesh| -> (usize, usize, f32) {
+        let mut counts: std::collections::HashMap<[u32; 3], usize> = std::collections::HashMap::new();
+        for p in &mesh.places {
+            *counts.entry(p.map(f32::to_bits)).or_default() += 1;
+        }
+        let uniq = counts.len();
+        let multi = counts.values().filter(|&&c| c > 1).count();
+        (multi, uniq, 100.0 * multi as f32 / uniq.max(1) as f32)
+    };
+
+    // 1. Wavy cloth scarf: 14 mm thick ribbon with rounded edges and strong sine folds, baked at 6 mm cell
+    let mut scarf = plain(|p| {
+        let wave = 0.045 * (8.0 * p[0]).sin() + 0.025 * (12.0 * p[1]).cos();
+        let q = [p[0].abs() - 0.30, p[1].abs() - 0.09, (p[2] - wave).abs() - 0.001];
+        let out = q.iter().map(|x| x.max(0.0).powi(2)).sum::<f32>().sqrt();
+        // round by 7 mm radius -> 16 mm smooth cloth with soft hems
+        out + q[0].max(q[1]).max(q[2]).min(0.0) - 0.007
+    });
+    let opts = Options { fine: 0.006, keep: 0.0006, probes: 6_000, ..Options::new(0.006) };
+    let baked_scarf = bake(&mut scarf, [[-0.34, -0.13, -0.10], [0.34, 0.13, 0.10]], &opts, &mut quiet).unwrap();
+    let (sm, su, sp) = multi_share(&baked_scarf.mesh);
+    // Separate scarf body (away from the 7 mm rounded hem) from whole scarf
+    let mut body_counts: std::collections::HashMap<[u32; 3], usize> = std::collections::HashMap::new();
+    for p in &baked_scarf.mesh.places {
+        if p[0].abs() < 0.27 && p[1].abs() < 0.07 {
+            *body_counts.entry(p.map(f32::to_bits)).or_default() += 1;
+        }
+    }
+    let bu = body_counts.len();
+    let bm = body_counts.values().filter(|&&c| c > 1).count();
+    let bp = 100.0 * bm as f32 / bu.max(1) as f32;
+    println!(
+        "wavy scarf: whole={sm}/{su} ({sp:.2}%), body={bm}/{bu} ({bp:.2}%), {} tris, open={}",
+        baked_scarf.mesh.corners.len(),
+        baked_scarf.mesh.open_edges()
+    );
+
+    // 2. Smooth sculpted head (cranium + smooth-min jaw + smooth-min nose ridge), baked at 8 mm cell
+    let smin = |a: f32, b: f32, k: f32| {
+        let h = (k - (a - b).abs()).max(0.0) / k;
+        a.min(b) - h * h * k * 0.25
+    };
+    let mut head = plain(move |p| {
+        let cranium = ((p[0] / 0.11).powi(2) + (p[1] / 0.13).powi(2) + ((p[2] - 0.02) / 0.14).powi(2)).sqrt() * 0.11 - 0.11;
+        let jaw = ((p[0] / 0.075).powi(2) + ((p[1] + 0.03) / 0.09).powi(2) + ((p[2] + 0.09) / 0.08).powi(2)).sqrt() * 0.075 - 0.075;
+        let nose = (p[0].powi(2) + (p[1] + 0.125).powi(2) + (p[2] + 0.01).powi(2)).sqrt() - 0.028;
+        smin(smin(cranium, jaw, 0.04), nose, 0.025)
+    });
+    let opts_h = Options { fine: 0.008, keep: 0.0008, probes: 6_000, ..Options::new(0.008) };
+    let baked_head = bake(&mut head, [[-0.16, -0.18, -0.20], [0.16, 0.16, 0.20]], &opts_h, &mut quiet).unwrap();
+    let (hm, hu, hp) = multi_share(&baked_head.mesh);
+    println!("smooth head: {hm}/{hu} multi-normal ({hp:.2}%), {} tris, open={}", baked_head.mesh.corners.len(), baked_head.mesh.open_edges());
+    assert_eq!(baked_scarf.mesh.open_edges(), 0);
+    assert_eq!(baked_head.mesh.open_edges(), 0);
+    assert!(sp < 12.0, "wavy scarf whole became faceted: {sp:.2}% multi-normal vertices");
+    assert!(bp < 1.0, "wavy scarf body became faceted: {bp:.2}% multi-normal vertices");
+    assert!(hp < 1.0, "smooth head became faceted: {hp:.2}% multi-normal vertices");
+}
+
+/// `--pattern` writes `_RENDOM_PATTERN` only when asked for, splits vertices across discontinuous jumps
+/// (band numbers `k` and `10 * who`) like a crease, and never averages across a jump before or after simplification.
+#[test]
+fn pattern_point_stays_sharp_across_jumps_and_round_trips() {
+    let half = [0.6, 0.4, 0.3];
+    let mut form = plain(move |p| {
+        let d: Vec3 = std::array::from_fn(|i| p[i].abs() - half[i]);
+        let out = d.iter().map(|x| x.max(0.0).powi(2)).sum::<f32>().sqrt();
+        out + d[0].max(d[1]).max(d[2]).min(0.0)
+    });
+    let space = [[-0.8, -0.6, -0.5], [0.8, 0.6, 0.5]];
+    let options = Options { fine: 0.04, keep: 0.004, probes: 4_000, ..Options::new(0.04) };
+
+    // 1. Without --pattern: patterns stays empty and GLB carries no _RENDOM_PATTERN attribute
+    let without = bake(&mut form, space, &options, &mut quiet).unwrap();
+    assert!(without.mesh.patterns.is_empty());
+    let glb_plain = write_glb("box", &[without.mesh], &Extras::new());
+    let jlen = u32::from_le_bytes(glb_plain[12..16].try_into().unwrap()) as usize;
+    let j_plain: serde_json::Value = serde_json::from_slice(&glb_plain[20..20 + jlen]).unwrap();
+    assert!(j_plain["meshes"][0]["primitives"][0]["attributes"].get("_RENDOM_PATTERN").is_none());
+
+    // 2. With --pattern: x has 10*who jump at y = 0 (who = 0 vs 1), z has band index k in {0, 1, 2} along x
+    let mut pat = |places: &[Vec3]| -> Result<Vec<Vec3>, Error> {
+        Ok(places
+            .iter()
+            .map(|p| {
+                let who = if p[1] >= 0.0 { 1.0 } else { 0.0 };
+                let k = if p[0] < -0.2 { 0.0 } else if p[0] < 0.2 { 1.0 } else { 2.0 };
+                [p[0] + 10.0 * who, p[1], k]
+            })
+            .collect())
+    };
+    let with_pat = bake_with(&mut form, None, Some(&mut pat), space, &options, &mut quiet).unwrap();
+    let mesh = &with_pat.mesh;
+    assert_eq!(mesh.open_edges(), 0);
+    assert_eq!(mesh.patterns.len(), mesh.places.len());
+    // Flat faces inside each band still simplified cleanly
+    assert!(mesh.corners.len() < with_pat.before / 2, "simplified {} from {}", mesh.corners.len(), with_pat.before);
+
+    // Every single triangle must stay on one side of every jump: never an averaged k=0.5 or 10*who=5.0
+    let mut seen_k = [false; 3];
+    let mut seen_who = [false; 2];
+    for tri in &mesh.corners {
+        let pats = tri.map(|i| mesh.patterns[i as usize]);
+        let ks = pats.map(|p| p[2]);
+        for k in ks {
+            assert!(
+                (k - 0.0).abs() < 1e-3 || (k - 1.0).abs() < 1e-3 || (k - 2.0).abs() < 1e-3,
+                "averaged band k={k} in triangle {pats:?}"
+            );
+            seen_k[k.round() as usize] = true;
+        }
+        assert!(
+            (ks[0] - ks[1]).abs() < 1e-3 && (ks[1] - ks[2]).abs() < 1e-3,
+            "triangle interpolates across band jump k: {pats:?}"
+        );
+        let whos = pats.map(|p| if p[0] > 5.0 { 1usize } else { 0usize });
+        for w in whos {
+            seen_who[w] = true;
+        }
+        assert!(whos[0] == whos[1] && whos[1] == whos[2], "triangle interpolates across 10*who jump: {pats:?}");
+        // Also verify continuous x component is preserved within 10*who + actual x
+        for (&idx, &p) in tri.iter().zip(&pats) {
+            let expected_who = if p[0] > 5.0 { 10.0 } else { 0.0 };
+            let continuous_x = p[0] - expected_who;
+            assert!(
+                (continuous_x - mesh.places[idx as usize][0]).abs() < 0.05,
+                "continuous x drifted: pat={p:?} place={:?}",
+                mesh.places[idx as usize]
+            );
+        }
+    }
+    assert!(seen_k.iter().all(|&s| s), "all three bands k=0,1,2 must appear: {seen_k:?}");
+    assert!(seen_who.iter().all(|&s| s), "both who=0,1 sides must appear: {seen_who:?}");
+
+    // Seam vertices must actually be split into >= 2 corners with different pattern_points
+    let mut by_pos: std::collections::HashMap<[u32; 3], Vec<Vec3>> = std::collections::HashMap::new();
+    for (&place, &p) in mesh.places.iter().zip(&mesh.patterns) {
+        by_pos.entry(place.map(f32::to_bits)).or_default().push(p);
+    }
+    let split_seams = by_pos
+        .values()
+        .filter(|ps| ps.len() > 1 && ps[1..].iter().any(|q| (q[2] - ps[0][2]).abs() > 0.5 || (q[0] - ps[0][0]).abs() > 5.0))
+        .count();
+    assert!(split_seams > 10, "expected jump seams to split vertices, got {split_seams}");
+
+    // GLB writes _RENDOM_PATTERN as VEC3 FLOAT
+    let glb_pat = write_glb("box", std::slice::from_ref(mesh), &Extras::new());
+    let jlen = u32::from_le_bytes(glb_pat[12..16].try_into().unwrap()) as usize;
+    let j_pat: serde_json::Value = serde_json::from_slice(&glb_pat[20..20 + jlen]).unwrap();
+    let acc_idx = j_pat["meshes"][0]["primitives"][0]["attributes"]["_RENDOM_PATTERN"].as_u64().unwrap() as usize;
+    assert_eq!(j_pat["accessors"][acc_idx]["type"], "VEC3");
+    assert_eq!(j_pat["accessors"][acc_idx]["componentType"], 5126);
+    println!("pattern bake: {} of {} tris, {split_seams} split seam vertices, open=0", mesh.corners.len(), with_pat.before);
+}
