@@ -3,7 +3,7 @@
 //! It compares no places: two different motions may round to the same place here and not on the card. It says which
 //! steps do something to which rows, from whole ticks, and gives the values those steps are calculated from.
 
-use crate::evaluate::{Does, Motion, engine_operators};
+use crate::evaluate::{Does, Motion, known_operators};
 use crate::operator::{Finished, Graph, Node, Operator, ParameterKind};
 use rendom_core::attribute::{
     Column, PIECE_MOVING, PIECE_STATIC, POINT_MOVING, POINT_STATIC, Table,
@@ -38,7 +38,7 @@ impl<'a> Uses<'a> {
         films: &[Operator],
         strikes: &Strikes,
     ) -> Result<Self, Error> {
-        let engine = engine_operators();
+        let engine = known_operators();
         let mut writes_values = false;
         let steps = graph.chain()?.into_iter().map(|node| {
             let theirs = films.iter().find(|o| o.name == node.operator);

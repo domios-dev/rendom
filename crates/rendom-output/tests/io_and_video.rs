@@ -2,7 +2,7 @@ use rendom_image::{ColorSpace, Extent2D, Frame, FrameMetadata, Image, Layer, Pix
 use rendom_output::{
     ExrCompression, ExrWriteOptions, FrameWriteJob, FrameWriter, FrameWriterConfig, OutputError,
     OutputErrorCode, OutputTarget, PngCompression, PngWriteOptions, VideoColorTags, VideoConfig,
-    VideoEncoder, WriteBackend, encode_png_sequence_to_video, probe_video, read_exr, read_png,
+    VideoEncoder, WriteBackend, encode_png_sequence_to_video, encode_png_to_writer, probe_video, read_exr, read_png,
     write_atomically, write_exr, write_png,
 };
 use std::fs;
@@ -500,4 +500,32 @@ fn video_48_frames_24fps_colour_tags_verified_by_ffprobe() {
     assert_eq!(seq_probe.frame_count, 12);
     assert_eq!(seq_probe.frame_rate, (24, 1));
     assert_eq!(seq_probe.color_space.as_deref(), Some("bt709"));
+}
+
+/// Finished films, read only: every PNG in the folder `RENDOM_PNGS`, packed again the fast way, must give the same pixels
+/// and the same head (size, form and colours). `cargo test --release ... -- --ignored --nocapture`
+#[test]
+#[ignore = "needs a folder of pictures"]
+fn finished_pictures_packed_fast_have_the_same_pixels() {
+    let folder = std::env::var("RENDOM_PNGS").unwrap();
+    let mut files: Vec<_> = std::fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().path()).collect();
+    files.retain(|path| path.extension().is_some_and(|ending| ending == "png"));
+    assert!(!files.is_empty());
+    let (mut old, mut new, mut time) = (0, 0, std::time::Duration::ZERO);
+    for path in &files {
+        let there = std::fs::read(path).unwrap();
+        let image = read_png(path).unwrap();
+        let start = std::time::Instant::now();
+        let mut fast = Vec::new();
+        encode_png_to_writer(&mut fast, &image, PngWriteOptions { compression: PngCompression::Fast, ..Default::default() }, None).unwrap();
+        time += start.elapsed();
+        let again = rendom_output::read_png_from_reader(fast.as_slice(), None).unwrap();
+        assert_eq!(again.descriptor(), image.descriptor(), "{}", path.display());
+        assert!(again.pixels() == image.pixels(), "{}", path.display());
+        // everything before the first packed bytes
+        let head = |bytes: &[u8]| bytes.windows(4).position(|four| four == b"IDAT").map(|at| bytes[..at - 4].to_vec()).unwrap();
+        assert_eq!(head(&there), head(&fast), "{}", path.display());
+        (old, new) = (old + there.len(), new + fast.len());
+    }
+    println!("{} pictures: {:.1} MB, fast {:.1} MB, {:.0} ms each", files.len(), old as f64 / 1e6, new as f64 / 1e6, time.as_secs_f64() * 1e3 / files.len() as f64);
 }

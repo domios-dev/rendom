@@ -207,11 +207,12 @@ fn film(play: &Play) -> Film<'_> {
     }
 }
 
-fn compile(kernels: &mut Kernels, source: &ShaderSource) -> Result<Kernel, rendom_core::Error> {
-    let made = kernels
-        .add(source.clone())
-        .map_err(rendom_motion::card::translate)?;
-    Ok(kernels.get(made).clone())
+fn compile(kernels: &mut Kernels, sources: &[ShaderSource]) -> Result<Vec<Kernel>, rendom_core::Error> {
+    let one = |source: &ShaderSource| {
+        let made = kernels.add(source.clone()).map_err(rendom_motion::card::translate)?;
+        Ok(kernels.get(made).clone())
+    };
+    sources.iter().map(one).collect()
 }
 
 pub fn card() -> Any<Device> {

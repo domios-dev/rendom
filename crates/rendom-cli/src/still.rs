@@ -159,6 +159,12 @@ pub(crate) fn cost_of((costs, waited): (&[Cost], Duration)) -> String {
         return format!("{start}, all kept from before");
     }
     anew.sort_by(|a, b| seconds(b).total_cmp(&seconds(a)));
+    if std::env::var_os("RENDOM_COSTS").is_some() {
+        for cost in &anew {
+            let (slang, driver) = (cost.compile.as_secs_f64(), cost.pipeline.as_secs_f64());
+            eprintln!("        {slang:6.1} s slang {driver:6.1} s driver  {}", cost.name);
+        }
+    }
     let slowest = anew.iter().take(3).map(|cost| {
         let name = cost.name.rsplit('/').next().unwrap_or(&cost.name);
         format!("{name} {:.1}", seconds(cost))
@@ -547,8 +553,8 @@ fn write(frame: rendom_image::Frame, path: &Path, format: FileFormat) -> Result<
         },
     };
     let target = match format {
-        FileFormat::Png8Fast => png(PngCompression::Fast),
-        FileFormat::Png16Small => png(PngCompression::Best),
+        // as `rendom render` packs them, and for the same reason
+        FileFormat::Png8Fast | FileFormat::Png16Small => png(PngCompression::Fast),
         FileFormat::Exr => OutputTarget::Exr {
             path: path.clone(),
             options: ExrWriteOptions::default(),
