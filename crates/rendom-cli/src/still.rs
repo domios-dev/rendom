@@ -475,7 +475,12 @@ fn open_scene<'a>(
         time: &read.time.time,
         folder: read.path.parent().unwrap_or(Path::new(".")),
     };
-    let mut renderer = Renderer::new(gpu, film, quality)?;
+    let intervals = crate::load::frame_tick_intervals(
+        &read.loaded.scene,
+        &read.time.time,
+        read.shots.iter().map(|shot| shot.frame),
+    );
+    let mut renderer = rendom_render::with_moment_ticks(&intervals, || Renderer::new(gpu, film, quality))?;
     if let Some(experience) = kept.experience.take() {
         renderer.know(experience);
     }

@@ -50,7 +50,7 @@ fn unit(v: Vec3) -> Option<Vec3> {
 
 struct Walk<'a> {
     bytes: &'a Bytes,
-    whole: &'a Whole,
+    whole: &'a Whole<'a>,
     /// The matrix of each node, once it is known.
     world: BTreeMap<usize, Matrix>,
     /// Parent glTF node index of each visited node.
@@ -70,6 +70,8 @@ struct Walk<'a> {
     parts: Vec<(String, u32, Vec<[u32; 3]>, usize)>,
     /// Nodes with a mesh so far. Of a form that changes each is a moment.
     forms: usize,
+    /// Exact engine-space bounds contributed by skipped pure-translation moment nodes via accessor min/max.
+    skipped_bounds: Option<[Vec3; 2]>,
     materials: Vec<Material>,
     /// Number of the file, `None` its nameless default, to ours.
     known: BTreeMap<Option<usize>, u32>,
@@ -79,7 +81,56 @@ struct Walk<'a> {
     flat: u32,
 }
 
-pub(crate) fn mesh(bytes: &Bytes, whole: &Whole) -> Result<Mesh, Error> {
+/// True when `m` is a pure translation (identity upper-left 3x3), so axis-aligned accessor `min`/`max`
+/// transforms without overestimation into engine coordinates.
+fn is_pure_translation(m: &Matrix) -> bool {
+    m[0] == [1.0, 0.0, 0.0, 0.0]
+        && m[1] == [0.0, 1.0, 0.0, 0.0]
+        && m[2] == [0.0, 0.0, 1.0, 0.0]
+        && m[3][3] == 1.0
+}
+
+/// Exact engine-space `[min, max]` of a mesh node from JSON `POSITION` accessor `min`/`max`,
+/// when the node has no skin, has a pure-translation world matrix, and every triangle primitive carries `min`/`max`.
+fn node_json_bounds(node: &gltf::Node, mesh: &gltf::Mesh, world: &Matrix) -> Option<[Vec3; 2]> {
+    if node.skin().is_some() || !is_pure_translation(world) {
+        return None;
+    }
+    let mut bounds: Option<[Vec3; 2]> = None;
+    for primitive in mesh.primitives() {
+        if !matches!(primitive.mode(), Mode::Triangles | Mode::TriangleStrip | Mode::TriangleFan) {
+            continue;
+        }
+        let pos = primitive.get(&gltf::Semantic::Positions)?;
+        let min_val = pos.min()?;
+        let max_val = pos.max()?;
+        let min_arr = min_val.as_array()?;
+        let max_arr = max_val.as_array()?;
+        if min_arr.len() != 3 || max_arr.len() != 3 {
+            return None;
+        }
+        let lo = [min_arr[0].as_f64()?, min_arr[1].as_f64()?, min_arr[2].as_f64()?];
+        let hi = [max_arr[0].as_f64()?, max_arr[1].as_f64()?, max_arr[2].as_f64()?];
+        if !lo.iter().chain(&hi).all(|x| x.is_finite()) {
+            return None;
+        }
+        // Under pure translation t and ours([x, y, z]) = [x, -z, y]:
+        // x' = x + tx, y' = -(z + tz), z' = y + ty.
+        let t = [world[3][0], world[3][1], world[3][2]];
+        let eng_lo: Vec3 = [(lo[0] + t[0]) as f32, -(hi[2] + t[2]) as f32, (lo[1] + t[1]) as f32];
+        let eng_hi: Vec3 = [(hi[0] + t[0]) as f32, -(lo[2] + t[2]) as f32, (hi[1] + t[1]) as f32];
+        bounds = Some(match bounds {
+            None => [eng_lo, eng_hi],
+            Some([cur_lo, cur_hi]) => [
+                std::array::from_fn(|i| cur_lo[i].min(eng_lo[i])),
+                std::array::from_fn(|i| cur_hi[i].max(eng_hi[i])),
+            ],
+        });
+    }
+    bounds
+}
+
+pub(crate) fn mesh(bytes: &Bytes, whole: &Whole<'_>, selected: Option<&BTreeSet<usize>>) -> Result<Mesh, Error> {
     let document = &whole.gltf.document;
     let mut walk = Walk {
         bytes,
@@ -95,6 +146,7 @@ pub(crate) fn mesh(bytes: &Bytes, whole: &Whole) -> Result<Mesh, Error> {
         skin_joints: Vec::new(),
         parts: Vec::new(),
         forms: 0,
+        skipped_bounds: None,
         materials: Vec::new(),
         known: BTreeMap::new(),
         pictures: Vec::new(),
@@ -124,15 +176,54 @@ pub(crate) fn mesh(bytes: &Bytes, whole: &Whole) -> Result<Mesh, Error> {
         open.extend(children.into_iter().rev().map(|child| (child, world, Some(node.index()))));
         order.push(node);
     }
+    // Only apply selective moment skipping when the file has multiple moments and full-sequence bounds
+    // can be preserved exactly (either via `asset.extras.rendom.box` or exact JSON accessor bounds).
+    let active_selected = selected.filter(|_| !whole.ticks.is_empty()).and_then(|keep| {
+        if whole.around.is_some() {
+            return Some(keep);
+        }
+        let mut form_idx = 0usize;
+        for node in &order {
+            if let Some(m) = node.mesh() {
+                if !keep.contains(&form_idx) && node_json_bounds(node, &m, &walk.world[&node.index()]).is_none() {
+                    return None;
+                }
+                form_idx += 1;
+            }
+        }
+        Some(keep)
+    });
     for node in &order {
         if node.camera().is_some() {
             *walk.ignored.entry("cameras").or_default() += 1;
         }
         if let Some(mesh) = node.mesh() {
+            if let Some(keep) = active_selected
+                && !keep.contains(&walk.forms)
+            {
+                if node.skin().is_some() && whole.ticks.len() > 1 {
+                    return Err(refused(
+                        "mesh.file",
+                        format!("\"{}\" carries both a skeleton and {} baked moments", bytes.name, whole.ticks.len()),
+                        "use either a skeleton or --frames (one mesh per moment), not both",
+                    ));
+                }
+                if let Some([eng_lo, eng_hi]) = node_json_bounds(node, &mesh, &walk.world[&node.index()]) {
+                    walk.skipped_bounds = Some(match walk.skipped_bounds {
+                        None => [eng_lo, eng_hi],
+                        Some([cur_lo, cur_hi]) => [
+                            std::array::from_fn(|i| cur_lo[i].min(eng_lo[i])),
+                            std::array::from_fn(|i| cur_hi[i].max(eng_hi[i])),
+                        ],
+                    });
+                }
+                walk.forms += 1;
+                continue;
+            }
             walk.node(node, &mesh)?;
         }
     }
-    walk.finish(document, &order)
+    walk.finish(document, &order, active_selected)
 }
 
 impl Walk<'_> {
@@ -155,7 +246,7 @@ impl Walk<'_> {
             return Ok(existing.clone());
         }
         let buffers = &self.whole.buffers;
-        let reader = skin.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
+        let reader = skin.reader(|buffer| buffers.get(buffer.index()).map(|b| b.as_ref()));
         if skin.inverse_bind_matrices().is_some_and(|all| !written(&all, &[Many::Mat4], &[Kind::F32])) {
             return Err(broken(&self.bytes.name, "its skeleton has no matrices"));
         }
@@ -226,7 +317,7 @@ impl Walk<'_> {
             return Err(broken(file, format_args!("the list of corners of \"{node}\" is no list of numbers")));
         }
         let whole = self.whole;
-        let reader = primitive.reader(|buffer| whole.buffers.get(buffer.index()).map(Vec::as_slice));
+        let reader = primitive.reader(|buffer| whole.buffers.get(buffer.index()).map(|b| b.as_ref()));
         let Some(places) = reader.read_positions() else {
             return Err(broken(file, format_args!("\"{node}\" has triangles without places")));
         };
@@ -248,7 +339,7 @@ impl Walk<'_> {
         let patterns: Option<Vec<Vec3>> = primitive
             .get(&gltf::Semantic::Extras("RENDOM_PATTERN".into()))
             .or_else(|| primitive.get(&gltf::Semantic::Extras("_RENDOM_PATTERN".into())))
-            .and_then(|accessor| gltf::accessor::Iter::<Vec3>::new(accessor, |buffer| whole.buffers.get(buffer.index()).map(Vec::as_slice)))
+            .and_then(|accessor| gltf::accessor::Iter::<Vec3>::new(accessor, |buffer| whole.buffers.get(buffer.index()).map(|b| b.as_ref())))
             .map(Iterator::collect);
         patterns.as_ref().map_or(Ok(()), |all| same("pattern points", all.len()))?;
         let bones = skin.map(|(_, b)| b);
@@ -538,7 +629,7 @@ impl Walk<'_> {
         Ok(number)
     }
 
-    fn finish(self, document: &gltf::Document, order: &[gltf::Node]) -> Result<Mesh, Error> {
+    fn finish(self, document: &gltf::Document, order: &[gltf::Node], selected: Option<&BTreeSet<usize>>) -> Result<Mesh, Error> {
         let name = &self.bytes.name;
         let (mut triangles, mut parts) = (Vec::new(), Vec::new());
         let mut moments: Vec<Moment> = Vec::new();
@@ -587,13 +678,17 @@ impl Walk<'_> {
         }
         let of = |i: usize, pick: fn(f32, f32) -> f32| corners.iter().map(|c| c.place[i]).reduce(pick).unwrap_or_default();
         let mut bounds: [Vec3; 2] = [std::array::from_fn(|i| of(i, f32::min)), std::array::from_fn(|i| of(i, f32::max))];
-        if moments.len() != ticks.len() {
+        if let Some([low, high]) = self.skipped_bounds {
+            bounds = [std::array::from_fn(|i| bounds[0][i].min(low[i])), std::array::from_fn(|i| bounds[1][i].max(high[i]))];
+        }
+        let expected_moments = selected.map_or(ticks.len(), BTreeSet::len);
+        if !ticks.is_empty() && moments.len() != expected_moments {
             return Err(broken(name, "one of its moments has no triangles"));
         }
-        if has_skin && moments.len() > 1 {
+        if has_skin && ticks.len() > 1 {
             return Err(refused(
                 "mesh.file",
-                format!("\"{name}\" carries both a skeleton and {} baked moments", moments.len()),
+                format!("\"{name}\" carries both a skeleton and {} baked moments", ticks.len()),
                 "use either a skeleton or --frames (one mesh per moment), not both",
             ));
         }
@@ -736,7 +831,7 @@ fn build_skeleton(
                 gltf::animation::Interpolation::Linear => Interpolation::Linear,
                 gltf::animation::Interpolation::CubicSpline => Interpolation::CubicSpline,
             };
-            let reader = chan.reader(|buffer| whole.buffers.get(buffer.index()).map(Vec::as_slice));
+            let reader = chan.reader(|buffer| whole.buffers.get(buffer.index()).map(|b| b.as_ref()));
             let Some(times) = reader.read_inputs() else {
                 return Err(broken(file, "animation channel is missing keyframe times"));
             };

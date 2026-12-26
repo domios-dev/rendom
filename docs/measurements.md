@@ -475,3 +475,19 @@ Re-timed 26 December 2026 on `b9438ec`, portrait `1080×1920`, `final` 16 spp (`
   - **Peak VRAM delta:** **+117 MiB (+122.7 MB)** (`1,559 → 1,676 MiB`)
   - **Steady GPU delta:** **+2.74 ms/f** (`74.80 → 77.54 ms/f`, of which `skin + dynamic BLAS build` is only **+0.24 ms/f**; the rest is tracing and shading the added character's pixels).
 - **Scratch I/O note:** Writing `10.9 MB` 16-bit PNGs to a spinning HDD bottlenecks wall time at `~233–293 ms/f` (`~40 MB/s`) regardless of GPU speed; fast NVMe scratch is needed to keep steady wall near GPU time (`~54–78 ms/f`).
+
+## 16. Lazy moment loading on multi-frame baked meshes
+
+Measured 26 December 2026 on RTX 4090 (24,564 MiB, driver 617.42), alternating baseline (`9808fa7`) vs lazy moment loading (`Mesh::read_moments` + zero-copy GLB binary slice + parallel unique-mesh read) on the 6-part walking figure scene (`25` baked moments per `.glb`, `420 MB` total across 6 `.glb` files, `1080×1920`, `final` `16 spp`).
+
+- **Card condition (rough — desktop load present):** `card.py alone` waited `600 s` without acquiring `util <= 12 %` because desktop background apps held idle GPU utilization at `31–42 %` (`330–360 MHz`), with `0` other engine seats active. Measurements therefore ran under `card.py use` (`nvidia-smi` before: `37 %`, `40 °C`, `4,415 MiB`, `360 MHz`; after: `100 %`, `44 °C`, `4,945 MiB`, `1,740 MHz`) and should be re-stamped via `card.py alone` once desktop load is quiet.
+- **Bit-identity:** `100 %` bit-for-bit identical PNG SHA-256 across all `20/20` single-frame pairs (`306f` and `318f`), all `4/4` sub-range PNGs (`306f..310f`), and all `24/24` full-sequence PNGs (`306f..330f`), preserving exact full-sequence `bounds`.
+
+| Workload (`1080×1920`, `final` 16 spp, `420 MB` / 25-moment `.glb` set) | Baseline (`9808fa7`) wall (med / p95), ms | Lazy moments wall (med / p95), ms | GPU (old -> new med / p95), ms | Speedup |
+|---|---:|---:|---:|---:|
+| Single-frame cold start (`rendom frame --at 306f`, 20 alternating pairs, external wall) | `3,094.1` / `3,269.0` | **`771.1`** / **`858.4`** | `43.7/65.3` -> `37.6/43.3` | **`4.01×`** |
+| Single-frame cold start (internal `wall_ms`, 20 alternating pairs) | `2,973.6` / `3,112.1` | **`692.2`** / **`768.7`** | `43.7/65.3` -> `37.6/43.3` | **`4.30×`** |
+| 4-frame sub-range (`rendom render final --range 306f..310f`, 3 alternating pairs, external wall) | `3,320.6` | **`1,129.5`** | — | **`2.94×`** |
+| Full 24-frame sequence (`rendom render final --range 306f..330f`, 3 alternating pairs, external wall) | `4,278.0` | **`3,172.9`** | `1,133.7` -> `1,043.5` | **`1.35×`** |
+
+- **Against Blender EEVEE Next (`1,843 ms`) & Cycles OptiX (`2,820 ms`) on the same scene:** single-frame cold start drops well below the `< 1.0 s` target (`692 ms` internal / `771 ms` external vs `2,998 ms` before), reversing the Scene 4 cold-start loss into a **`2.39×` win over EEVEE Next** and **`3.66×` win over Cycles OptiX**.

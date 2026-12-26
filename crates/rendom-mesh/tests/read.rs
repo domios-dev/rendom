@@ -844,3 +844,135 @@ fn animations_without_node_or_with_pointer_are_skipped_cleanly() {
     assert_eq!(skel.clips.len(), 1);
     assert_eq!(skel.clips[0].channels.len(), 1);
 }
+
+/// Selective moment loading decodes only the moments needed for requested ticks, follows exact hold
+/// semantics across all boundary cases, preserves full-sequence `bounds`, and matches the corresponding
+/// slice of `Mesh::of` corner-for-corner, triangle-for-triangle, and pattern-for-pattern.
+#[test]
+fn read_moments_loads_only_requested_moments_preserving_bounds_and_geometry() {
+    use rendom_core::Tick;
+
+    // Build a 4-moment GLB with distinct triangle counts, positions, and _RENDOM_PATTERN per moment.
+    let mut data = Data::default();
+    let mut meshes_json = Vec::new();
+    let mut nodes_json = Vec::new();
+    let ticks = [1000i64, 3000, 5000, 7000];
+    for (m, &tick) in ticks.iter().enumerate() {
+        let base_x = m as f32 * 5.0;
+        // Moment m has (m + 1) distinct triangles so triangle/corner counts differ across moments.
+        let mut places: Vec<[f32; 3]> = Vec::new();
+        let mut normals: Vec<[f32; 3]> = Vec::new();
+        let mut patterns: Vec<[f32; 3]> = Vec::new();
+        let mut indices: Vec<u16> = Vec::new();
+        for t in 0..=(m as u32) {
+            let y0 = t as f32 * 2.0;
+            let base = places.len() as u16;
+            places.push([base_x, y0, 0.0]);
+            places.push([base_x + 1.0, y0, 0.0]);
+            places.push([base_x, y0 + 1.0, 0.5 + m as f32]);
+            normals.extend([[0.0, 0.0, 1.0]; 3]);
+            let p_tag = tick as f32 * 0.001;
+            patterns.push([p_tag, y0, 1.0]);
+            patterns.push([p_tag, y0, 2.0]);
+            patterns.push([p_tag, y0, 3.0]);
+            indices.extend([base, base + 1, base + 2]);
+        }
+        let pos = data.floats(&places);
+        let nrm = data.floats(&normals);
+        let pat = data.floats(&patterns);
+        let idx = data.list(&indices);
+        let label = format!("fig.{m:04}");
+        meshes_json.push(json!({
+            "name": label,
+            "primitives": [{
+                "attributes": { "POSITION": pos, "NORMAL": nrm, "_RENDOM_PATTERN": pat },
+                "indices": idx,
+            }]
+        }));
+        nodes_json.push(json!({ "name": label, "mesh": m }));
+    }
+    // Engine axes: glTF (x, y, z) -> engine (x, -z, y).
+    // Full sequence spans x in [0, 16], y in [-3.5, 0], z in [0, 7].
+    let full_box = [[0.0, -3.5, 0.0], [16.0, 0.0, 7.0]];
+    let mut text = data.text(json!({ "nodes": nodes_json, "meshes": meshes_json }));
+    text["asset"]["extras"] = json!({ "rendom": { "ticks": ticks, "box": full_box } });
+    let bytes = glb(text, data.bytes);
+
+    let full = Mesh::of(&bytes).unwrap();
+    assert_eq!(full.moments.len(), 4);
+    assert_eq!(full.bounds, [[0.0, -3.5, 0.0], [16.0, 0.0, 7.0]]);
+    assert_eq!(Mesh::file_ticks(&bytes).unwrap(), ticks.map(Tick));
+
+    // Helper: extracts corners, triangles, and patterns for a single moment index from a Mesh.
+    let moment_slice = |mesh: &Mesh, moment_idx: usize| {
+        let m = mesh.moments[moment_idx];
+        let tris = &mesh.triangles[m.first as usize..(m.first + m.count) as usize];
+        let mut out_tris = Vec::with_capacity(tris.len());
+        let mut out_corners = Vec::new();
+        let mut out_patterns = Vec::new();
+        let mut remap = std::collections::BTreeMap::new();
+        for &tri in tris {
+            let remapped = tri.map(|c| {
+                *remap.entry(c).or_insert_with(|| {
+                    let next = out_corners.len() as u32;
+                    out_corners.push(mesh.corners[c as usize]);
+                    out_patterns.push(mesh.patterns[c as usize]);
+                    next
+                })
+            });
+            out_tris.push(remapped);
+        }
+        (m.tick, out_corners, out_tris, out_patterns)
+    };
+
+    // Boundary cases: before first tick, exact tick, between ticks, after last tick, empty slice.
+    let single_cases: &[(&str, &[Tick], usize)] = &[
+        ("before_first", &[Tick(-500)], 0),
+        ("exact_first", &[Tick(1000)], 0),
+        ("between_0_and_1", &[Tick(2999)], 0),
+        ("exact_second", &[Tick(3000)], 1),
+        ("between_1_and_2", &[Tick(4500)], 1),
+        ("exact_third", &[Tick(5000)], 2),
+        ("exact_last", &[Tick(7000)], 3),
+        ("after_last", &[Tick(99999)], 3),
+        ("duplicates_same_moment", &[Tick(3000), Tick(3500), Tick(4999)], 1),
+        ("empty_slice_defaults_to_first", &[], 0),
+    ];
+    for &(label, asked, expected_idx) in single_cases {
+        let lazy = Mesh::read_moments(&bytes, Some(asked)).unwrap();
+        assert_eq!(lazy.moments.len(), 1, "{label}: must load exactly 1 moment");
+        assert_eq!(lazy.bounds, full.bounds, "{label}: must preserve exact full-sequence bounds");
+        assert_eq!(lazy.triangles.len(), full.moments[expected_idx].count as usize, "{label}: exact triangle count");
+        assert_eq!(
+            moment_slice(&lazy, 0),
+            moment_slice(&full, expected_idx),
+            "{label}: decoded moment must match Mesh::of slice corner-for-corner and triangle-for-triangle"
+        );
+    }
+
+    // Shutter spanning two moments (unsorted input ticks must still produce sorted moments).
+    let span = Mesh::read_moments(&bytes, Some(&[Tick(5500), Tick(2500)])).unwrap();
+    assert_eq!(span.ticks(), vec![Tick(1000), Tick(5000)]);
+    assert_eq!(span.bounds, full.bounds);
+    assert_eq!(span.triangles.len(), (full.moments[0].count + full.moments[2].count) as usize);
+    assert_eq!(moment_slice(&span, 0), moment_slice(&full, 0));
+    assert_eq!(moment_slice(&span, 1), moment_slice(&full, 2));
+
+    // Static and skeletal meshes ignore requested ticks and behave identically to Mesh::of.
+    let arm = two_bone_arm_glb();
+    let arm_full = Mesh::of(&arm).unwrap();
+    let arm_lazy = Mesh::read_moments(&arm, Some(&[Tick(12345)])).unwrap();
+    assert_eq!(arm_lazy, arm_full);
+
+    // Multi-frame GLB with translated nodes exceeding extras.rendom.box preserves exact full bounds.
+    let mut tdata = Data::default();
+    let prim = body(&mut tdata);
+    let tnodes: Vec<Value> = (0..3).map(|n| json!({ "name": "man", "mesh": 0, "translation": [n, 0, 0] })).collect();
+    let mut ttext = tdata.text(json!({ "nodes": tnodes, "meshes": [{ "primitives": [prim] }] }));
+    ttext["asset"]["extras"] = json!({ "rendom": { "ticks": [0, 2000, 4000], "box": [[-1, -3, 0], [2, 1, 2]] } });
+    let tbytes = glb(ttext, tdata.bytes);
+    let tfull = Mesh::of(&tbytes).unwrap();
+    let tlazy = Mesh::read_moments(&tbytes, Some(&[Tick(0)])).unwrap();
+    assert_eq!(tlazy.moments.len(), 1);
+    assert_eq!(tlazy.bounds, tfull.bounds);
+}

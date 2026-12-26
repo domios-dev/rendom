@@ -2,9 +2,10 @@
 
 use crate::refused;
 use gltf::Gltf;
-use rendom_core::Error;
 use rendom_core::math::Vec3;
+use rendom_core::{Error, Tick};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Component, Path};
 
@@ -19,10 +20,10 @@ pub struct Bytes {
 }
 
 /// What stands behind a name in a file that carries it itself.
-pub(crate) struct Whole {
+pub(crate) struct Whole<'a> {
     pub gltf: Gltf,
-    /// One for each buffer.
-    pub buffers: Vec<Vec<u8>>,
+    /// One for each buffer; GLB binary chunks and `.gltf` neighbours borrow directly from `Bytes`.
+    pub buffers: Vec<Cow<'a, [u8]>>,
     /// See [`crate::Moment`].
     pub ticks: Vec<i64>,
     pub around: Option<[Vec3; 2]>,
@@ -52,11 +53,16 @@ impl Bytes {
 
     /// What `text` stands for: bytes in the text itself, or a file beside.
     pub(crate) fn named(&self, text: &str) -> Result<Vec<u8>, Error> {
+        self.named_cow(text).map(Cow::into_owned)
+    }
+
+    /// Borrows a neighbour file directly when possible; allocates only for inline `data:` base64.
+    pub(crate) fn named_cow<'a>(&'a self, text: &str) -> Result<Cow<'a, [u8]>, Error> {
         match text.strip_prefix("data:") {
-            Some(data) => inline(data).ok_or_else(|| {
+            Some(data) => inline(data).map(Cow::Owned).ok_or_else(|| {
                 broken(&self.name, "data in the text is not base64")
             }),
-            None => self.beside.get(text).cloned().ok_or_else(|| {
+            None => self.beside.get(text).map(|v| Cow::Borrowed(v.as_slice())).ok_or_else(|| {
                 refused("mesh.file", format!("\"{}\" names \"{text}\", which was not read", self.name), "export one .glb, which carries everything itself")
             }),
         }
@@ -184,8 +190,24 @@ const PACKED: [&str; 7] = [
     "EXT_texture_avif",
 ];
 
+/// Reads only `asset.extras.rendom.ticks` from the JSON header without decoding any buffers.
+pub(crate) fn ticks(bytes: &Bytes) -> Result<Vec<Tick>, Error> {
+    let name = &bytes.name;
+    let json = json(bytes)?;
+    let ours = &json["asset"]["extras"]["rendom"];
+    let read = |what: &str| broken(name, format_args!("asset.extras.rendom.{what} is not in the agreed form"));
+    let ticks: Vec<i64> = match &ours["ticks"] {
+        Value::Null => Vec::new(),
+        ticks => serde_json::from_value(ticks.clone()).map_err(|_| read("ticks"))?,
+    };
+    if !ticks.is_sorted_by(|a, b| a < b) {
+        return Err(read("ticks"));
+    }
+    Ok(ticks.into_iter().map(Tick).collect())
+}
+
 /// Reads the text, gets all bytes and makes sure that nobody can reach beyond them.
-pub(crate) fn parse(bytes: &Bytes) -> Result<Whole, Error> {
+pub(crate) fn parse<'a>(bytes: &'a Bytes) -> Result<Whole<'a>, Error> {
     let name = &bytes.name;
     let mut json = json(bytes)?;
     let needed: Vec<String> = json["extensionsRequired"]
@@ -286,17 +308,23 @@ pub(crate) fn parse(bytes: &Bytes) -> Result<Whole, Error> {
     // the library refuses what it was built without, and we have just decided about that
     json.as_object_mut().map(|json| json.remove("extensionsRequired"));
     let text = serde_json::to_vec(&json).map_err(|error| broken(name, error))?;
-    let mut gltf = Gltf::from_slice(&text).map_err(|error| broken(name, error))?;
-    if bytes.file.starts_with(b"glTF") {
+    let gltf = Gltf::from_slice(&text).map_err(|error| broken(name, error))?;
+    let glb_bin: Option<&'a [u8]> = if bytes.file.starts_with(b"glTF") {
         let glb = gltf::Glb::from_slice(&bytes.file).map_err(|error| broken(name, error))?;
-        gltf.blob = glb.bin.map(|bin| bin.into_owned());
-    }
+        match glb.bin {
+            Some(Cow::Borrowed(slice)) => Some(slice),
+            Some(Cow::Owned(_)) => unreachable!("Glb::from_slice borrows from bytes.file"),
+            None => None,
+        }
+    } else {
+        None
+    };
 
-    let mut buffers = Vec::new();
+    let mut buffers: Vec<Cow<'a, [u8]>> = Vec::new();
     for buffer in gltf.document.buffers() {
         let own = match buffer.source() {
-            gltf::buffer::Source::Bin => gltf.blob.clone().ok_or_else(|| broken(name, "it speaks of data that is not in it"))?,
-            gltf::buffer::Source::Uri(text) => bytes.named(text)?,
+            gltf::buffer::Source::Bin => Cow::Borrowed(glb_bin.ok_or_else(|| broken(name, "it speaks of data that is not in it"))?),
+            gltf::buffer::Source::Uri(text) => bytes.named_cow(text)?,
         };
         if own.len() < buffer.length() {
             return Err(broken(name, format_args!("data of {} bytes, {} are there", buffer.length(), own.len())));

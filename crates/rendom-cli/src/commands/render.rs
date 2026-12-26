@@ -840,7 +840,8 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         time,
         folder,
     };
-    let mut renderer = Renderer::new(&gpu, film, &quality)?;
+    let intervals = load::frame_tick_intervals(scene, time, start_frame..end_frame);
+    let mut renderer = render::with_moment_ticks(&intervals, || Renderer::new(&gpu, film, &quality))?;
     for note in renderer.notes() {
         log("bake", note);
     }
