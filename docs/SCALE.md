@@ -1,30 +1,16 @@
 # Sizes in RENDOM
 
-Read this with `docs/AGENT_WORKFLOW.md` before you start a film. It says how large things are, how a model beside a person is written, and what the check refuses.
-
 ## 1. Units
 
-- One unit is one metre. Z is up, X is right in the picture, the camera looks towards +Y. "Front" is the side towards the camera (-Y).
-- `size` is the full width, depth and height `[x, y, z]` of the box around the thing, not half of it.
-- Every size, gap and place in the scene text is what a tape measure would show **in the scene**. There is no second unit.
-- Every object has a `size` and a `class`. The class says what it is compared with.
-- "10 percent" in an order is not clear. In the scene text a share of the frame is always a **point** of frame width (x) or frame height (y, height). A thing made larger is a factor: `4/3`.
+One unit is one metre. Z is up, X right in the picture, the camera looks towards +Y; "front" is -Y. `size` is the full `[width, depth, height]` of the box round a thing, as a tape would show it **in the scene**. Every object has a `size` and a `class`. A share of the picture is counted in **points** of its width or height; a thing made larger is a factor (`4/3`), never "10 percent".
 
 ## 2. Model and world
 
-A model carries its scale on its group: `{"name": "model", "members": [...], "scale": 24}`. It means: 1 metre in the scene stands for 24 metres of the real thing (1:24).
+A model carries its scale on its group: `{"name": "model", "members": [...], "scale": 24}`, one metre in the scene for 24 real ones. The scale moves nothing, it feeds the check: **real size = size x scale**. The person beside the model is not in the group and is 1.75 m, always: never enlarge a person to make a model look small. One object has one scale. `rendom scene scale castle 4/3` is something else: the castle itself grows.
 
-- The scale moves nothing. It is used for the check: **real size = size x scale**. A tower 7 m high in the model stands for 168 m.
-- A person beside the model is not in that group. The person is 1.75 m, always. **Never enlarge a person to make a model look small.**
-- One object has one scale. A second one from another group is refused.
-- To show the same castle as a model in one shot and as a real place in the next, the shot says `"show": {"model": 1}`: the group is shown at 1:1, here 24 times larger. All its sizes and gaps grow with it, its real size stays the same, the class check does not change. (Designed, not tried in the trial.)
-- `rendom scene scale castle 4/3` is something else: the castle itself becomes larger, and the class check runs again.
+## 3. Classes
 
-**Why this rule is here.** The castle draft (`mock3.py`) had one hidden number for all this. It says "70 m = 15 m" (1:4.7), the film's facts say 1:24, and the person was made 8.2 m high to fit. With `size` and `class` that person is refused at once. And with 1:24 the group of buildings, 71 m wide in the script, would be a model of 3 m, not of 15 m. Nobody saw it in three drafts.
-
-## 3. Reference sizes and classes
-
-Height is z, side is the longest of the three. Real metres. The first block holds things to compare with. **The ranges are working values, chosen by the council so that a wrong factor (x 2.5 and more) is caught in small things and a wrong scale in large ones. They are not research.** Change them here and in the engine's class table together.
+Real metres; height is z, side the longest of the three. The ranges are working values that catch a wrong factor, not research. The engine's table and this one are compared by a test.
 
 | Class | Typical | Height allowed | Side allowed |
 |---|---|---|---|
@@ -49,12 +35,11 @@ Height is z, side is the longest of the three. Real metres. The first block hold
 | `stage` (table, floor, water) | flat | 0 to 1 | 1 to 5000 |
 | `free` | none | any | any, but needs `size_reason` |
 
-- `fantasy_tower` exists because the trial's castle, taken as 1:24, has a tower of 240 m. That is not a building one can visit. The class says so openly.
-- A thing of thousands of pieces is one object with one size. Its stones get one `block` size with a spread, not one entry each.
+`fantasy_tower` says openly that nobody could visit it. A thing of thousands of pieces is one object with one size.
 
-## 4. What the check does
+## 4. What the check refuses
 
-`rendom scene check` runs before every render and after every change. It needs no graphics card.
+`rendom scene check` runs before every render and after every change, without the card.
 
 | Code | Refuse or warn | When | What to do next |
 |---|---|---|---|
@@ -66,24 +51,12 @@ Height is z, side is the longest of the three. Real metres. The first block hold
 | `block.too_large` | warn | in a wide shot a stone is wider than 1.5 percent of the frame | smaller stones, or accept it: in a near shot it is right |
 | `scale.compare` | warn | no `person` or other known thing in the whole shot | add one, or accept it |
 
-- The checks use the box around each **named** thing, turned with it. They do not look at single stones. Round and hollow things can overlap as boxes without touching; that is what `into` is for.
-- `size_reason` and `hangs` are sentences for the next reader, not switches. An empty one is refused.
-- A piece in flight is not floating. During a move the checks run at its start and at its end.
-
-**Block width, an example.** A stone 1.75 m long, seen with the draft's lens (34 mm on a 36 mm high frame): from 205 m the frame is 122 m wide, the stone is 1.4 percent, good. From 63 m the frame is 37.5 m wide, the stone is 4.7 percent, a warning. In the near lawn shot that may be what we want; hence only a warning.
+Boxes are compared, not stones: round and hollow things may overlap without touching, `into` is for that. `size_reason` and `hangs` are sentences for the next reader. In a move, start and end are checked.
 
 ## 5. The scale sheet
 
-`rendom size sheet <name>` draws one picture and prints the same facts as JSON. It holds:
-
-1. front, side and top, without perspective, all three in the same scale, with a grid (1 m, 10 m or 100 m, written on it);
-2. measuring lines with numbers for width, depth and height, as scene size and as real size;
-3. the person, 1.75 m, standing beside the object twice when the object is a model: once as the real person beside the model, once as a person of the model's world (1.75 / 24 = 0.07 m);
-4. one line of text: name, class, allowed range, scale, "as high as N persons";
-5. for things made of stones: one stone drawn beside a hand's width of 0.1 m, and its size.
-
-Grid and numbers must be in the picture. In a published test, models placed things worse when such marks were left out (LayoutVLM, see `docs/references.md`, part 4).
+`rendom size sheet NAME`: front, side and top in one scale with a grid, measures in scene and real metres, a person of 1.75 m beside it (for a model also one of the model's world), and one stone beside a hand. The same facts come as JSON.
 
 ## 6. Grain and pattern
 
-The pattern of stone or wood is measured in metres and belongs to the piece. `rendom scene scale` enlarges a thing, not its grain. `show` changes the scale of the whole group in the picture, so its grain grows with it. How this looks must be decided by rendering.
+The pattern of stone or wood is measured in metres and belongs to the piece: `scene scale` enlarges the thing, not its grain.

@@ -1,6 +1,6 @@
 # RENDOM
 
-An offline renderer for short vertical art films, in Rust on raw Vulkan with ray queries. It draws raymarched worlds and very many moving solid pieces (stones, dust, blades) in one picture, and it is made to be driven from the command line, by people and by AI agents.
+An offline renderer for short vertical art films, in Rust on raw Vulkan with ray queries. It draws 3D models and very many moving pieces (stones, dust, blades) in one picture, and it is made to be driven from the command line, by people and by AI agents. Its rule: beautiful, quick to make, quick to draw (`AGENTS.md`). From a story to a film: `docs/AGENT_WORKFLOW.md`.
 
 - **Every frame stands alone.** A frame drawn by itself, in a row or after a restart has the same bytes, and after a change only the frames that show it are drawn again.
 - **A scene is text.** Names, relations and strikes of a clock instead of loose numbers; every change is a command with a dry run and an undo.
