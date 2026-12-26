@@ -975,6 +975,7 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
     let mut forgotten: BTreeMap<&str, u64> = BTreeMap::new();
     let mut least_room = u64::MAX;
     let mut pass_totals: BTreeMap<String, (f64, u64)> = BTreeMap::new();
+    let mut focus_off: Option<&'static str> = None;
     let mut first_gpu_start: Option<Instant> = None;
     let mut last_gpu_finish: Option<Instant> = None;
     let mut queue_commit_error: Option<Error> = None;
@@ -1089,6 +1090,9 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
                     least_room = least_room.min(drawn.remembered.room);
                     if !drawn.remembered.why.is_empty() {
                         *forgotten.entry(drawn.remembered.why).or_default() += 1;
+                    }
+                    if focus_off.is_none() {
+                        focus_off = drawn.focus_off;
                     }
                     for p in &drawn.report.passes {
                         let entry = pass_totals.entry(p.name.clone()).or_insert((0.0, 0));
@@ -1355,6 +1359,10 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
     loaded.tell(&mut data);
     if !camera_warnings.is_empty() {
         data["warnings"] = json!(camera_warnings);
+    }
+    if let Some(reason) = focus_off {
+        log("speed", reason.to_owned());
+        data["focus_off"] = json!(reason);
     }
     if drawn_by_this_worker > 0
         && let Some(note) = crate::commands::speed::field_note(
@@ -1767,6 +1775,7 @@ mod tests {
             },
             rays: Default::default(),
             remembered: Default::default(),
+            focus_off: None,
         };
         let expected = IntegrityConfig {
             expected_size: Some(size),

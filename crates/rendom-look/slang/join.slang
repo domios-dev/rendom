@@ -1,5 +1,6 @@
 // The end of a sample: the light of the path, calculated or remembered, behind the fog before its first thing.
 #include "named.slang"
+#include "slots.slang"
 StructuredBuffer<float4> veil;          // light of that fog, and the share it lets through
 RWStructuredBuffer<float3> light;
 RWStructuredBuffer<float4> front;       // see light.slang
@@ -17,6 +18,7 @@ uint lit(uint at, uint place, uint bit) { return place != NONE && free[at * fram
 void main(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= frame.size)) return;
+    if (slot_empty(id.xy)) return;
     uint at = index_of(id.xy);
     float3 own = light[at];
     // the last bit is free to keep whether the fog sees its light

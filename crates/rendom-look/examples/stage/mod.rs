@@ -179,6 +179,7 @@ pub struct Picture {
     /// Share of light at what is seen, 0 to 1.
     pub share: Vec<f32>,
     pub report: Report,
+    pub rays: rendom_geometry::Counts,
 }
 
 impl Picture {
@@ -427,6 +428,7 @@ impl<'a> Player<'a> {
             picture: read(picture)?,
             share: done.values::<f32>(share)?[..pixels].to_vec(),
             report: done.report,
+            rays: counts,
         })
     }
 }

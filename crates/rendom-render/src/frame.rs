@@ -75,6 +75,7 @@ pub(crate) struct FullStarted {
     asked: Option<rendom_geometry::Now>,
     remembered: Remembered,
     taken: Taken,
+    focus_off: Option<&'static str>,
 }
 
 /// What comes back from the card of one frame.
@@ -98,6 +99,8 @@ pub struct Drawn {
     pub rays: rendom_geometry::Counts,
     /// What was read from the memory instead of being calculated.
     pub remembered: Remembered,
+    /// If `focus` was requested but disabled by a style or kept light, why.
+    pub focus_off: Option<&'static str>,
 }
 
 impl<'a> Full<'a> {
@@ -196,6 +199,11 @@ impl<'a> Full<'a> {
     /// Intended for window playback where only `Drawn::picture` is shown.
     pub fn set_picture_only(&mut self, on: bool) {
         self.picture_only = on;
+    }
+
+    /// Sets the number of initial samples per pixel before adaptive stopping (at least 2).
+    pub fn set_focus_first(&mut self, first: u32) {
+        self.parts.look.set_focus_first(first);
     }
 
     /// What the bake takes on the card, in bytes.
@@ -411,6 +419,7 @@ impl<'a> Full<'a> {
             metadata,
             layers: Layers { colour, picture, ids, depth },
             asked,
+            focus_off: sums.focus_off(),
         })
     }
 
@@ -589,6 +598,7 @@ impl<'a> Full<'a> {
             report: done.report,
             remembered: started.remembered,
             rays,
+            focus_off: started.focus_off,
         })
     }
 }

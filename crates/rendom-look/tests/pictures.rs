@@ -494,3 +494,139 @@ fn a_film_shader_with_a_mistake_names_its_own_line() {
         "{place:?} {error}"
     );
 }
+
+/// Thin moving pole and scarf crossing calm tiles: never lost, error and neighbour-frame change not larger than
+/// uniform 16 samples, calm tiles stop early (fewer rays), and frames stay bit-identical alone/in-a-row/reordered.
+#[test]
+fn thin_moving_pole_and_scarf_are_not_lost_and_calm_tiles_stop_early() {
+    let gpu = gpu();
+    let size = [360, 640];
+    // Flat calm sky + matte backdrop wall + thin vertical pole (~1.3 px wide) + thin tilted scarf strips (~1.8 px)
+    // moving smoothly across calm tiles from frame 0 to frame 23.
+    let make = |focus: f32| {
+        let scene = json!({
+            "schema": "rendom.scene/1", "name": "thin_motion", "frame": [9, 16], "seed": 7,
+            "objects": [
+                {"name": "back", "class": "wall", "size": [30, 0.2, 30], "at": [0, 6, 1.5], "look": "backdrop"},
+                {"name": "pole", "class": "block", "size": [1, 1, 1], "at": [0, 0, 0], "look": "pole_look",
+                 "build": {"kind": "pieces",
+                     "table": {
+                         "id": {"u32": [1]}, "seed": {"u32": [11]},
+                         "rest_place": {"vec3": [[1.4, 0.0, 1.5]]},
+                         "full_size": {"vec3": [[0.016, 0.016, 4.2]]},
+                         "start_place": {"vec3": [[-1.4, 0.0, 1.5]]},
+                         "spin": {"vec3": [[0, 0, 0]]},
+                         "lift": {"f32": [0.0]},
+                         "arrive": {"i32": [48000]}
+                     },
+                     "operators": [{"name": "fly", "operator": "arrival", "set": {"land": "end", "flight": 1.0, "power": 1.0}}]
+                 }},
+                {"name": "scarf", "class": "block", "size": [1, 1, 1], "at": [0, 0, 0], "look": "scarf_look",
+                 "build": {"kind": "pieces",
+                     "table": {
+                         "id": {"u32": [1, 2, 3]}, "seed": {"u32": [21, 22, 23]},
+                         "rest_place": {"vec3": [[1.2, -0.2, 1.8], [1.45, -0.2, 1.72], [1.7, -0.2, 1.62]]},
+                         "full_size": {"vec3": [[0.32, 0.015, 0.022], [0.30, 0.015, 0.020], [0.28, 0.015, 0.018]]},
+                         "start_place": {"vec3": [[-1.2, -0.2, 1.5], [-0.95, -0.2, 1.58], [-0.7, -0.2, 1.66]]},
+                         "spin": {"vec3": [[0, 0, 0], [0, 0, 0], [0, 0, 0]]},
+                         "lift": {"f32": [0.0, 0.0, 0.0]},
+                         "arrive": {"i32": [48000, 48000, 48000]}
+                     },
+                     "operators": [{"name": "fly", "operator": "arrival", "set": {"land": "end", "flight": 1.0, "power": 1.0}}]
+                 }}
+            ],
+            "looks": {
+                "backdrop": {"kind": "material.plain", "values": {"colour": [0.16, 0.22, 0.30], "roughness": [1.0], "mirror": [0.0], "chalk": [0.0]}},
+                "pole_look": {"kind": "material.plain", "values": {"colour": [0.95, 0.85, 0.25], "roughness": [0.8], "mirror": [0.0], "chalk": [0.0]}},
+                "scarf_look": {"kind": "material.plain", "values": {"colour": [0.90, 0.15, 0.12], "roughness": [0.8], "mirror": [0.0], "chalk": [0.0]}},
+                "key": {"kind": "light.key", "values": {"direction": [-0.3, -0.8, 0.5], "colour": [1, 1, 1], "strength": [1.2], "size": [1.5]}},
+                "sky": {"kind": "light.sky", "values": {"low": [0.05, 0.08, 0.12], "high": [0.02, 0.04, 0.07]}},
+                "end": {"kind": "picture.finish", "values": {"bounces": [0], "grain": [0.0], "bloom": [0.0], "focus": [focus]}}
+            },
+            "shots": [{"name": "s", "from": 0, "to": 2, "shutter": 0, "camera": [
+                {"at": 0, "pos": [0, -7.0, 1.5], "target": [0, 0, 1.5], "vfov": 42}
+            ]}]
+        });
+        let time = json!({"rate": [24, 1], "end": 96000, "strikes": {"end": 48000}});
+        play(scene, time, stage::scenes(), Path::new("thin_motion.json")).unwrap()
+    };
+    let (plain_play, focus_play) = (make(0.0), make(1.0));
+    let mut ref_player = Player::new(&gpu, &plain_play).unwrap();
+    let mut uni_player = Player::new(&gpu, &plain_play).unwrap();
+    let mut foc_player = Player::new(&gpu, &focus_play).unwrap();
+
+    let rms_255 = |a: &[[f32; 3]], b: &[[f32; 3]]| -> f64 {
+        let s: f64 = a.iter().flatten().zip(b.iter().flatten()).map(|(x, y)| f64::from(x - y).powi(2)).sum();
+        255.0 * (s / (3 * a.len()) as f64).sqrt()
+    };
+    let worst_tile_255 = |a: &[[f32; 3]], b: &[[f32; 3]]| -> f64 {
+        let (w, h) = (size[0] as usize, size[1] as usize);
+        let mut worst = 0.0f64;
+        for ty in 0..h / 8 {
+            for tx in 0..w / 8 {
+                let mut s = 0.0f64;
+                for dy in 0..8 {
+                    for dx in 0..8 {
+                        let i = (ty * 8 + dy) * w + (tx * 8 + dx);
+                        for c in 0..3 {
+                            s += f64::from(a[i][c] - b[i][c]).powi(2);
+                        }
+                    }
+                }
+                worst = worst.max(255.0 * (s / (3 * 64) as f64).sqrt());
+            }
+        }
+        worst
+    };
+    let fg_pixels = |p: &[[f32; 3]]| -> usize {
+        // Pole (yellow) or scarf (red) has R significantly higher than blue-grey backdrop
+        p.iter().filter(|c| c[0] - c[2] > 0.08).count()
+    };
+
+    let frames = [6u32, 7, 8, 9, 10, 11];
+    let mut uni_pics = Vec::new();
+    let mut foc_pics = Vec::new();
+    let mut ref_pics = Vec::new();
+    let mut uni_rays = 0u64;
+    let mut foc_rays = 0u64;
+    for &f in &frames {
+        let r = ref_player.draw(f, size, 256).unwrap();
+        let u = uni_player.draw(f, size, 16).unwrap();
+        let a = foc_player.draw(f, size, 16).unwrap();
+        uni_rays += u.rays.rays;
+        foc_rays += a.rays.rays;
+        let (fg_r, fg_u, fg_a) = (fg_pixels(&r.picture), fg_pixels(&u.picture), fg_pixels(&a.picture));
+        let (e_u, e_a) = (rms_255(&u.picture, &r.picture), rms_255(&a.picture, &r.picture));
+        let (wt_u, wt_a) = (worst_tile_255(&u.picture, &r.picture), worst_tile_255(&a.picture, &r.picture));
+        println!("frame {f}: fg ref={fg_r} uni={fg_u} foc={fg_a} | rms uni={e_u:.3} foc={e_a:.3} | worst8x8 uni={wt_u:.3} foc={wt_a:.3} | rays foc/uni={:.1}%", 100.0 * a.rays.rays as f64 / u.rays.rays as f64);
+        assert!(fg_r > 200, "pole/scarf must be visible in frame {f}: {fg_r}");
+        assert!(fg_a + 10 >= fg_u && (fg_a as isize - fg_r as isize).abs() <= (fg_u as isize - fg_r as isize).abs() + 10, "frame {f}: thin moving object lost? fg_a={fg_a} vs fg_u={fg_u} vs fg_r={fg_r}");
+        assert!(e_a <= e_u + 0.05, "frame {f}: focus rms {e_a:.4} > uniform {e_u:.4}");
+        assert!(wt_a <= wt_u + 0.5, "frame {f}: focus worst tile {wt_a:.4} > uniform {wt_u:.4}");
+        ref_pics.push(r.picture);
+        uni_pics.push(u.picture);
+        foc_pics.push(a.picture);
+    }
+    // Calm tiles must actually stop early and save rays!
+    let ray_ratio = foc_rays as f64 / uni_rays as f64;
+    println!("total rays ratio (focus/uniform): {:.1}%", 100.0 * ray_ratio);
+    assert!(ray_ratio < 0.45, "calm tiles did not stop early: ratio {ray_ratio:.3}");
+
+    // Neighbour-frame change must not be larger than uniform 16s
+    for i in 0..frames.len() - 1 {
+        let du = rms_255(&uni_pics[i], &uni_pics[i + 1]);
+        let da = rms_255(&foc_pics[i], &foc_pics[i + 1]);
+        let dr = rms_255(&ref_pics[i], &ref_pics[i + 1]);
+        assert!((da - dr).abs() <= (du - dr).abs() + 0.05, "pair {}: focus step {da:.4} vs uni {du:.4} vs ref {dr:.4}", frames[i]);
+    }
+
+    // Determinism: frame 8 alone in a fresh player and in reverse order must be bit-identical
+    let mut alone_player = Player::new(&gpu, &focus_play).unwrap();
+    let alone_8 = alone_player.draw(8, size, 16).unwrap().linear;
+    let mut rev_player = Player::new(&gpu, &focus_play).unwrap();
+    let _ = rev_player.draw(11, size, 16).unwrap();
+    let _ = rev_player.draw(10, size, 16).unwrap();
+    let rev_8 = rev_player.draw(8, size, 16).unwrap().linear;
+    let row_8 = foc_player.draw(8, size, 16).unwrap().linear;
+    assert!(alone_8 == rev_8 && alone_8 == row_8, "focus early-stop frame differed alone vs row vs reverse order");
+}

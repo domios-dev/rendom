@@ -12,7 +12,7 @@ use crate::load;
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use rendom_core::{Envelope, Error, Failure, FilmTime, Name};
 use rendom_gpu::Device;
-use rendom_look::speed::idle;
+use rendom_look::speed::{focus_off, idle};
 use rendom_render::{Drawn, Film, Quality, Renderer, Way};
 use rendom_scene::{Build, Scene, Speed};
 use serde_json::{Value, json};
@@ -767,11 +767,22 @@ fn answer(words: &Words) -> Answer {
         .get("--scene")
         .map_or(String::new(), |file| format!(" --scene {}", shown(Path::new(file))));
     let changes = changes(scene, &written, &scene_flag);
-    let idle = idle(scene);
-    let style = (!idle.is_empty()).then(|| {
-        format!("the style of this film needs all pixels drawn alike: {} do nothing here", idle.join(" and "))
-    });
+    let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let covered = covered(scene, &time)?;
+    let idle = idle(scene);
+    let kept_off = covered.iter().find_map(|frame| {
+        let tick = time.rate.frame_to_tick(i64::from(*frame));
+        let state = rendom_scene::state_at(scene, &time.strikes, tick).ok()?;
+        focus_off(scene, &time.strikes, folder, &state, true)
+    });
+    let style = if !idle.is_empty() {
+        Some(format!(
+            "the style of this film needs all pixels drawn alike: {} do nothing here",
+            idle.join(" and ")
+        ))
+    } else {
+        kept_off.map(str::to_owned)
+    };
     let total = covered.len() as u32;
     if words.has("--dry-run") {
         if let Some(budget) = budget {
@@ -805,7 +816,6 @@ fn answer(words: &Words) -> Answer {
     }
 
     let gpu = open_gpu()?;
-    let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     if let Some(budget) = budget {
         // fixed spread across the clip, chosen without a clock so repeated runs judge the same frames
         let frames = spread_frames(&covered, BUDGET_FRAMES);

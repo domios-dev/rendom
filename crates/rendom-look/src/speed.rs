@@ -5,8 +5,10 @@
 //! word; it asks the scene, never a clock, so a frame is the same on every machine.
 
 use crate::kinds::Sampling;
-use rendom_core::Name;
-use rendom_scene::{Scene, Speed};
+use crate::look::{finish_values, is_timeless_scene};
+use rendom_core::{Name, Strikes};
+use rendom_scene::{FrameState, Scene, Speed};
+use std::path::Path;
 
 /// What `auto` turns on. The others of [`CHANGING`] make noise stand still or calm mirrors; nobody has judged them yet.
 pub const AUTO: [&str; 3] = ["focus", "soften", "calm_water"];
@@ -72,6 +74,29 @@ pub fn idle(scene: &Scene) -> &'static [&'static str] {
     }
 }
 
+/// If `focus` is off (by a style or by kept light) for this scene and state, returns a human-readable reason.
+/// When `assume_auto` is true, also reports what would disable `focus` under `speed auto`.
+pub fn focus_off(
+    scene: &Scene,
+    strikes: &Strikes,
+    folder: &Path,
+    state: &FrameState,
+    assume_auto: bool,
+) -> Option<&'static str> {
+    let sampling = finish_values(scene, state).ok()?.1;
+    let wanted = sampling.focus > 0.0 || (assume_auto && scene.speed != Some(Speed::Exact) && !named(scene, "focus"));
+    if !wanted {
+        return None;
+    }
+    if scene.film.picture.is_some() {
+        return Some("focus is off: the style of this film (film.picture) needs all pixels drawn alike");
+    }
+    if sampling.still >= 0.5 && is_timeless_scene(scene, folder) && rendom_scene::camera_rests(scene, strikes, state) {
+        return Some("focus is off: light is kept between frames (still is on, the camera rests, and no shader asks for the time)");
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,5 +150,62 @@ mod tests {
         assert_eq!(settled(&exact), [0.0; 5]);
         assert_eq!(overruled(&exact), ["focus", "still"]);
         assert!(overruled(&scene(Some("auto"), json!({"focus": 0}), json!({}))).is_empty());
+    }
+
+    #[test]
+    fn focus_off_names_style_and_kept_light() {
+        let strikes = Strikes::default();
+        let folder = Path::new(".");
+        let make = |extra: Value| -> (Scene, FrameState) {
+            let mut v = json!({
+                "schema": "rendom.scene/1", "name": "t", "frame": [9, 16], "seed": 1, "objects": [],
+                "looks": {"end": {"kind": "picture.finish", "values": {"focus": 1}}},
+                "tracks": {},
+                "shots": [{"name": "s", "from": 0, "to": 2, "camera": [
+                    {"at": 0, "pos": [0, -5, 1], "target": [0, 0, 1], "vfov": 40}
+                ]}]
+            });
+            for (k, val) in extra.as_object().unwrap() {
+                v[k] = val.clone();
+            }
+            let s: Scene = serde_json::from_value(v).unwrap();
+            let st = rendom_scene::state_at(&s, &strikes, rendom_core::Tick(0)).unwrap();
+            (s, st)
+        };
+        // Normal scene with focus=1, still=0: active (None)
+        let (s, st) = make(json!({}));
+        assert_eq!(focus_off(&s, &strikes, folder, &st, false), None);
+
+        // Style (film.picture): off and says style
+        let (s, st) = make(json!({"film": {"picture": "wash"}}));
+        let why = focus_off(&s, &strikes, folder, &st, false).expect("style disables focus");
+        assert!(why.contains("style") && why.contains("film.picture"), "{why}");
+
+        // Kept light (still=1, resting camera, timeless): off and says kept light / still
+        let (s, st) = make(json!({"looks": {"end": {"kind": "picture.finish", "values": {"focus": 1, "still": 1}}}}));
+        let why = focus_off(&s, &strikes, folder, &st, false).expect("kept light disables focus");
+        assert!(why.contains("kept") && why.contains("still"), "{why}");
+
+        // With film.distance present, timeless is false so focus stays on even when still=1
+        let (s, st) = make(json!({
+            "film": {"distance": "field.slang"},
+            "looks": {"end": {"kind": "picture.finish", "values": {"focus": 1, "still": 1}}}
+        }));
+        assert_eq!(focus_off(&s, &strikes, folder, &st, false), None);
+
+        // Moving camera disables repeats so focus stays on even when still=1
+        let (s, st) = make(json!({
+            "looks": {"end": {"kind": "picture.finish", "values": {"focus": 1, "still": 1}}},
+            "shots": [{"name": "s", "from": 0, "to": 2, "camera": [
+                {"at": 0, "pos": [0, -5, 1], "target": [0, 0, 1], "vfov": 40},
+                {"at": 2, "pos": [1, -5, 1], "target": [0, 0, 1], "vfov": 40}
+            ]}]
+        }));
+        assert_eq!(focus_off(&s, &strikes, folder, &st, false), None);
+
+        // Without focus requested (and assume_auto=false): None
+        let (s, st) = make(json!({"looks": {"end": {"kind": "picture.finish", "values": {"still": 1}}}}));
+        assert_eq!(focus_off(&s, &strikes, folder, &st, false), None);
+        assert!(focus_off(&s, &strikes, folder, &st, true).is_some());
     }
 }

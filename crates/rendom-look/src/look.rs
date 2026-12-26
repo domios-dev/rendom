@@ -217,6 +217,8 @@ pub struct Sums {
     calm: Option<Calm>,
     /// The sum for slang/shade.slang, when the fog has shafts.
     shafts: Option<[BufferId; 2]>,
+    /// If `focus` was asked for but disabled by a style or kept light, why.
+    focus_off: Option<&'static str>,
 }
 
 /// The sum for slang/calm.slang.
@@ -239,8 +241,12 @@ struct Soft {
 #[derive(Clone, Copy)]
 struct Plan {
     tile: [u32; 2],
+    first: u32,
+    base_extra: u32,
+    max_extra: u32,
     focus: f32,
     starts: BufferId,
+    marks: BufferId,
 }
 
 impl Sums {
@@ -257,6 +263,7 @@ impl Sums {
             soft: None,
             calm: None,
             shafts: None,
+            focus_off: None,
         }
     }
 
@@ -269,6 +276,11 @@ impl Sums {
     /// How many rounds of [`Look::sample`] and [`Look::add`] the frame takes, and the `samples` for [`Look::finish`].
     pub fn rounds(&self) -> u32 {
         self.rounds
+    }
+
+    /// If `focus` was requested by the scene or `speed auto` but turned off (by a style or kept light), why.
+    pub fn focus_off(&self) -> Option<&'static str> {
+        self.focus_off
     }
 }
 
@@ -470,6 +482,8 @@ struct PlanStep {
     first: u32,
     rounds: u32,
     round: u32,
+    base_extra: u32,
+    max_extra: u32,
     focus: f32,
 }
 
@@ -488,8 +502,8 @@ struct Adding {
 }
 
 /// The passes of slang/plan.slang, in their order; the last one runs in every round.
-const PLAN_PARTS: [&str; 7] = [
-    "NOISE", "AROUND", "SOLVE", "ROWS", "BEFORE", "STARTS", "SLOTS",
+const PLAN_PARTS: [&str; 6] = [
+    "NOISE", "AROUND", "ROWS", "BEFORE", "STARTS", "SLOTS",
 ];
 
 fn tiles(size: [u32; 2], tile: [u32; 2]) -> u64 {
@@ -501,9 +515,11 @@ impl Plan {
         PlanStep {
             size,
             tile: self.tile,
-            first: FIRST,
-            rounds: samples - FIRST,
+            first: self.first,
+            rounds: samples - self.first,
             round,
+            base_extra: self.base_extra,
+            max_extra: self.max_extra,
             focus: self.focus,
         }
     }
@@ -546,12 +562,14 @@ struct Shading {
 /// The passes of slang/soften.slang.
 const SOFTEN_PARTS: [&str; 3] = ["START", "STEP", "END"];
 
-/// So many samples every pixel has, before the noise decides.
-const FIRST: u32 = 8;
+/// So many samples every pixel takes before the plan decides which tiles may stop.
+pub const FIRST: u32 = 2;
+/// Scenes with dust clouds draw up to 8 point strokes against pixel-order camera hits, so their plan starts after 8.
+const FIRST_POINTS: u32 = 8;
 
-/// Tiles of 8 x 8 pixels, or of 4 where the picture does not divide; none for a size that fits neither.
+/// Tiles of 4 x 4 pixels (or 8 where needed); none for a size that fits neither.
 fn tile_of(size: [u32; 2]) -> Option<[u32; 2]> {
-    let side = |n: u32| [8, 4].into_iter().find(|t| n.is_multiple_of(*t));
+    let side = |n: u32| [4, 8].into_iter().find(|t| n.is_multiple_of(*t));
     Some([side(size[0])?, side(size[1])?])
 }
 
@@ -642,8 +660,8 @@ struct OurKernels<K = Kernel> {
     bake_sum: K,
     recall: K,
     cover: [K; 2],
-    /// Alike or planned, without or with the sums for smoothing.
-    add: [[K; 2]; 2],
+    /// Plain, marked first rounds, or planned later rounds; without or with the sums for smoothing.
+    add: [[K; 2]; 3],
     divide: K,
     /// In the order of [`SOFTEN_PARTS`].
     soften: Vec<K>,
@@ -675,13 +693,14 @@ impl<K> OurKernels<K> {
             }
             s
         };
-        let mut adding = |planned: u32, softens: u32| {
-            let s = source("add").define("PLANNED", planned);
+        let mut adding = |planned: u32, marks: u32, softens: u32| {
+            let s = source("add").define("PLANNED", planned).define("MARKS", marks);
             add(s.define("SOFTENS", softens))
         };
         let adds = [
-            [adding(0, 0), adding(0, 1)],
-            [adding(1, 0), adding(1, 1)],
+            [adding(0, 0, 0), adding(0, 0, 1)],
+            [adding(0, 1, 0), adding(0, 1, 1)],
+            [adding(1, 0, 0), adding(1, 0, 1)],
         ];
         OurKernels {
             camera: add(source("camera")),
@@ -753,6 +772,10 @@ pub struct Look<'a> {
     faces: crate::shapes::Faces,
     /// No shader of the film asks for the time.
     timeless: bool,
+    /// Whether any object in the scene is a cloud of points (which splats against pixel-order camera hits).
+    has_points: bool,
+    /// First-sample count before the adaptive plan runs (default [`FIRST`]).
+    first: u32,
     copies: Option<Buffer>,
     meshes: MeshSkins,
 }
@@ -769,8 +792,23 @@ fn has_shafts(scene: &Scene) -> bool {
     })
 }
 
-/// Does a film's shader give the same at every moment? Only a file that never touches its parameter `moment` and
-/// takes nothing from other files of the film is believed; `names` and the library of the engine know no time.
+/// Does no shader or distance function of the film ask for the time?
+pub(crate) fn is_timeless_scene(scene: &Scene, folder: &Path) -> bool {
+    let films = &scene.film;
+    if films.distance.is_some() {
+        return false;
+    }
+    let used = |name: &Name| {
+        let mut all = scene.objects.iter().chain(scene.model_objects());
+        all.any(|o| o.looks().any(|look| look == name))
+    };
+    let looks = scene.looks.iter().filter(|(name, _)| used(name)).map(|(_, look)| look);
+    let mut theirs = looks
+        .filter_map(|look| look.surface.as_ref())
+        .chain(&films.air)
+        .chain(&films.light);
+    theirs.all(|file| std::fs::read_to_string(folder.join(file)).is_ok_and(|t| is_timeless(&t)))
+}
 fn is_timeless(text: &str) -> bool {
     let ours = |line: &str| {
         let what = line
@@ -1008,21 +1046,12 @@ impl<'a> Look<'a> {
                 });
             }
         }
-        // the file of a look that nothing is made of is not compiled, and so it is not in the identity of a frame
-        let looks = film.scene.looks.iter();
-        let used = |name: &Name| {
-            let mut all = film.scene.objects.iter().chain(film.scene.model_objects());
-            all.any(|o| o.looks().any(|look| look == name))
-        };
-        let looks = looks.filter(|(name, _)| used(name)).map(|(_, look)| look);
-        let mut theirs = looks
-            .filter_map(|look| look.surface.as_ref())
-            .chain(&films.air)
-            .chain(&films.light);
-        let timeless = films.distance.is_none()
-            && theirs.all(|file| {
-                std::fs::read_to_string(film.folder.join(file)).is_ok_and(|t| is_timeless(&t))
-            });
+        let timeless = is_timeless_scene(film.scene, film.folder);
+        let has_points = film
+            .scene
+            .objects
+            .iter()
+            .any(|o| matches!(o.build, rendom_scene::Build::Points { .. }));
         Ok(Self {
             film,
             ours,
@@ -1036,6 +1065,8 @@ impl<'a> Look<'a> {
             screens,
             faces,
             timeless,
+            has_points,
+            first: FIRST,
             copies: None,
             meshes: MeshSkins::default(),
         })
@@ -1044,6 +1075,26 @@ impl<'a> Look<'a> {
     /// The values of a `material.dust` at one moment, `None` for a look of another kind.
     pub fn dust(&self, name: &Name, state: &FrameState) -> Result<Option<kinds::Dust>, Error> {
         kinds::dust_of(self.film.scene, name, state)
+    }
+
+    /// Sets the number of initial samples per pixel before adaptive stopping (at least 2).
+    pub fn set_focus_first(&mut self, first: u32) {
+        self.first = first.max(2);
+    }
+
+    /// If `focus` was asked for (by the scene or `speed auto`) but is disabled at this state, returns why.
+    pub fn focus_off(&self, state: &FrameState) -> Option<&'static str> {
+        let wanted = self.finish_values(state).is_ok_and(|v| v.1.focus > 0.0);
+        if !wanted {
+            return None;
+        }
+        if self.film.scene.film.picture.is_some() {
+            return Some("focus is off: the style of this film (film.picture) needs all pixels drawn alike");
+        }
+        if self.repeats(state) {
+            return Some("focus is off: light is kept between frames (still is on, the camera rests, and no shader asks for the time)");
+        }
+        None
     }
 
     /// Does the light of resting things repeat from frame to frame at this moment? It does while the camera rests, that
@@ -1417,12 +1468,12 @@ impl<'a> Look<'a> {
         frame.calms = u32::from(sums.calm.is_some());
         let mut w = self.walk(g, &v, &frame, rest, known, baked);
         if let Some(plan) = sums.plan
-            && m.sample >= FIRST
+            && m.sample >= plan.first
         {
             [frame.tile_x, frame.tile_y] = plan.tile;
             w.slots = g.temp_buffer("tiles of this round", 8 * tiles(m.size, plan.tile));
-            Bind::new(g, "plan", &self.ours.plan[6])
-                .constants("plan", &plan.step(m.size, sums.rounds, m.sample - FIRST))
+            Bind::new(g, "plan", &self.ours.plan[5])
+                .constants("plan", &plan.step(m.size, sums.rounds, m.sample - plan.first))
                 .read("starts", plan.starts)
                 .write("slots", w.slots)
                 .threads([0, 1].map(|i| m.size[i] / plan.tile[i]));
@@ -1465,6 +1516,7 @@ impl<'a> Look<'a> {
         let keeps = !matches!(memory, Memory::Off);
         let join = Bind::new(g, "join", &self.ours.join[usize::from(keeps)])
             .constants("frame", &frame)
+            .read("slots", w.slots)
             .read("veil", w.veil)
             .read("hits", met.hits[0])
             .read("free", met.free)
@@ -1829,6 +1881,7 @@ impl<'a> Look<'a> {
                 };
                 let mut pass = Bind::new(g, family.pass(), kernel)
                     .constants("frame", frame)
+                    .read("slots", slots)
                     .read("hits", hits)
                     .read("rays", rays)
                     .read("named", v.named)
@@ -1987,21 +2040,30 @@ impl<'a> Look<'a> {
     ) -> Result<Sums, Error> {
         let sampling = self.finish_values(state)?.1;
         let mut sums = Sums::new(g, size, samples);
-        // With so many rounds the test frames have less error than with samples spread evenly. Fewer are enough where
-        // the light on matte faces is smoothed.
+        sums.focus_off = self.focus_off(state);
+        // Upper cap on rounds; calm tiles stop after `first` samples so frames with flat tones end early.
+        let first = if self.has_points { FIRST_POINTS } else { self.first };
         let share = if sampling.soften >= 0.5 { 9 } else { 11 };
-        let rounds = (samples * share).div_ceil(16);
+        let rounds = (samples * share).div_ceil(16).min(samples);
         let alike = self.repeats(state) || self.film.scene.film.picture.is_some();
         if let Some(tile) = tile_of(size)
             && !alike
             && sampling.focus > 0.0
-            && rounds > FIRST
+            && rounds > first
+            && samples > first
         {
+            let pixels = u64::from(size[0] * size[1]);
+            let base_extra = samples - first;
+            let max_extra = ((samples * 3) / 2).saturating_sub(first).max(base_extra);
             sums.rounds = rounds;
             sums.plan = Some(Plan {
                 tile,
+                first,
+                base_extra,
+                max_extra,
                 focus: sampling.focus,
                 starts: g.temp_buffer("first samples of tiles", 4 * (tiles(size, tile) + 1)),
+                marks: g.temp_buffer("marks of pixels", 16 * pixels),
             });
         }
         if !alike && sampling.soften > 0.0 {
@@ -2032,18 +2094,26 @@ impl<'a> Look<'a> {
 
     /// Adds a round to the sums of the frame. Rounds in the order 0, 1, 2 ...
     pub fn add(&self, g: &mut Graph, seen: &Seen, sums: Sums, m: &Moment) -> Result<(), Error> {
-        let plan = sums.plan.filter(|_| m.sample >= FIRST);
+        let planned = sums.plan.filter(|p| m.sample >= p.first);
+        let marked = sums.plan.filter(|p| m.sample < p.first);
+        let mode = if planned.is_some() {
+            2
+        } else if marked.is_some() {
+            1
+        } else {
+            0
+        };
         let add = Adding {
             size: m.size,
             tile: sums.plan.map_or([1, 1], |p| p.tile),
             sample: m.sample,
             samples: sums.rounds,
-            first: FIRST,
+            first: sums.plan.map_or(FIRST, |p| p.first),
             softens: sums.soft.map_or(0.0, |s| s.share),
             calms: u32::from(sums.calm.is_some()),
             shafts: u32::from(sums.shafts.is_some()),
         };
-        let kernel = &self.ours.add[usize::from(plan.is_some())][usize::from(sums.soft.is_some())];
+        let kernel = &self.ours.add[mode][usize::from(sums.soft.is_some())];
         let mut pass = Bind::new(g, "add", kernel)
             .constants("add", &add)
             .read("light", seen.light)
@@ -2056,11 +2126,17 @@ impl<'a> Look<'a> {
             pass.update("sum", sums.light)
                 .update("share_sum", sums.share)
         };
-        pass = match plan {
+        pass = match planned {
             Some(plan) => pass.read("starts", plan.starts),
             None if m.sample > 0 => pass.update("moments", sums.moments),
             None => pass,
         };
+        if let Some(plan) = marked {
+            pass = match m.sample {
+                0 => pass.write("marks", plan.marks),
+                _ => pass.update("marks", plan.marks),
+            };
+        }
         // a buffer has to be there; nobody reads it without `calms`
         pass = pass.read("front", seen.front);
         pass = match (sums.calm, m.sample) {
@@ -2077,11 +2153,13 @@ impl<'a> Look<'a> {
             0 => pass.write("hidden_sum", hidden).write("shone_sum", shone),
             _ => pass.update("hidden_sum", hidden).update("shone_sum", shone),
         };
+        if marked.is_some() || sums.soft.is_some() {
+            pass = pass.read("hits", seen.hits);
+        }
         if let Some(soft) = sums.soft {
             pass = pass
                 .read("bounced", seen.bounced)
-                .read("dull", seen.dull)
-                .read("hits", seen.hits);
+                .read("dull", seen.dull);
             for (name, id) in [
                 ("bounced_sum", soft.bounced),
                 ("tint", soft.tint),
@@ -2096,7 +2174,7 @@ impl<'a> Look<'a> {
         }
         pass.threads(m.size);
         match sums.plan {
-            Some(plan) if m.sample + 1 == FIRST => self.plan(g, sums, plan, m),
+            Some(plan) if m.sample + 1 == plan.first => self.plan(g, sums, plan, m),
             _ => Ok(()),
         }
     }
@@ -2109,41 +2187,34 @@ impl<'a> Look<'a> {
         let post = list(g, "post", &[self.finish_values(m.state)?.0]);
         let noise = g.temp_buffer("noise of tiles", 4 * count);
         let wanted = g.temp_buffer("wishes of tiles", 4 * count);
-        let bins = g.temp_buffer("bins of noise", 4 * 256);
-        let scale = g.temp_buffer("scale of wishes", 4);
         let rows = g.temp_buffer("wishes of rows", 4 * u64::from(high));
         let rows_before = g.temp_buffer("wishes before rows", 4 * u64::from(high + 1));
-        g.fill(bins, 0);
         fn pass<'g, 'k>(g: &'g mut Graph, kernel: &'k Kernel, step: &PlanStep) -> Bind<'g, 'k> {
             Bind::new(g, "plan", kernel).constants("plan", step)
         }
         let parts = &self.ours.plan;
         pass(g, &parts[0], &step)
             .read("moments", sums.moments)
+            .read("sum", sums.light)
+            .read("share_sum", sums.share)
+            .read("marks", plan.marks)
             .read("post", post)
             .write("noise", noise)
             .threads([wide, high]);
         pass(g, &parts[1], &step)
             .read("noise", noise)
             .write("wanted", wanted)
-            .update("bins", bins)
             .threads([wide, high]);
         pass(g, &parts[2], &step)
-            .read("bins", bins)
-            .write("scale", scale)
-            .threads([1, 1]);
-        pass(g, &parts[3], &step)
             .read("wanted", wanted)
-            .read("scale", scale)
             .write("rows", rows)
             .threads([high, 1]);
-        pass(g, &parts[4], &step)
+        pass(g, &parts[3], &step)
             .read("rows", rows)
             .write("rows_before", rows_before)
             .threads([1, 1]);
-        pass(g, &parts[5], &step)
+        pass(g, &parts[4], &step)
             .read("wanted", wanted)
-            .read("scale", scale)
             .read("rows_before", rows_before)
             .write("starts", plan.starts)
             .threads([high, 1]);
@@ -2353,7 +2424,7 @@ impl<'a> Look<'a> {
     }
 }
 
-fn finish_values(
+pub(crate) fn finish_values(
     scene: &Scene,
     state: &FrameState,
 ) -> Result<(rendom_shading::Post, kinds::Sampling), Error> {

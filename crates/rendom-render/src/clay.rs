@@ -524,6 +524,7 @@ impl<'a> Clay<'a> {
             report: done.report,
             rays,
             remembered: Remembered::default(),
+            focus_off: None,
         })
     }
 }

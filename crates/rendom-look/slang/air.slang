@@ -72,6 +72,7 @@ float halo(Brief l, Fog f, float3 from, float3 way, float limit, bool one_side)
 void main(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= frame.size)) return;
+    if (slot_empty(id.xy)) return;
     uint2 pixel = pixel_of(id.xy);
     uint at = index_of(id.xy);
     bool known = frame.bounce == 0 && frame.memory == MEMORY_READ && is_kept(remembered(at));

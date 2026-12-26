@@ -86,7 +86,7 @@ void ask(uint3 id)
     uint at = index_of(id.xy), first = at * frame.places;
     // a length of 0 is enough to say that there is no ray
     for (uint i = 0; i < frame.places; i++) asked[first + i].farthest = 0.0;
-    if (rays[at].farthest <= 0.0) return;
+    if (slot_empty(id.xy) || rays[at].farthest <= 0.0) return;
     picks[at] = { NONE, 0.0 };
     running = runs(paths[at].soft);
     uint2 pixel = pixel_of(id.xy);
