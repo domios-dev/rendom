@@ -13,7 +13,7 @@ use rendom_kit::Shape;
 use rendom_layout::nearest_names;
 use rendom_render::field::{Field, Moment, Paint};
 use rendom_render::{Film, shaders::files_now};
-use rendom_scene::{Build, Object, Scene, state_at};
+use rendom_scene::{Build, OBJECT_RELATION_KEYS, Object, Scene, state_at};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -52,7 +52,7 @@ pub const COMMANDS: &[Command] = &[Command {
             required: false,
             unit: "metres",
             default: "a quarter of the cell",
-            about: "Side of a cell where a wall or a gap is thinner than 1.5 cells; as large as the cell: none.",
+            about: "Side of a cell where a wall is thin, or an edge is off by more than --keep; as large as the cell: none.",
         },
         Arg {
             name: "--keep",
@@ -579,13 +579,22 @@ fn answer(words: &Words) -> Answer {
         }
         data["card"] = json!({"seconds": (seconds * 100.0).round() / 100.0, "with_waiting": (waited * 100.0).round() / 100.0, "submissions": submissions, "longest_ms": (longest * 1e3).round()});
     }
-    // the words that put it where the function was, beside it under a name of its own
+    // the words that put it into the scene
     let file = out.strip_prefix(folder).unwrap_or(&out);
-    let mut add = format!("rendom scene mesh add {name}_mesh {} height={} at=[{},{},{}]", shown(file), near(size)[2], near(at)[0], near(at)[1], near(at)[2]);
-    if let What::Shape(object) = &what && object.yaw != 0.0 {
-        add += &format!(" yaw={}", object.yaw);
-    }
-    let mut next = vec![add + " --by NAME"];
+    let words_of = |v: Vec3| near(v).map(|x| x.to_string()).join(",");
+    let there = scene.objects.iter().any(|object| object.name.as_str() == name) && loaded.as_ref().is_some_and(|l| std::ptr::eq(scene, &l.scene));
+    let mut next = vec![match there {
+        // in place of the function: beside it both would stand in one another
+        true => {
+            // the place is given in numbers now, so the words that gave it before go away
+            let text = std::fs::read(&path).ok().and_then(|text| serde_json::from_slice::<Value>(&text).ok()).unwrap_or_default();
+            let own = text["objects"].as_array().into_iter().flatten().find(|object| object["name"] == name);
+            let gone = OBJECT_RELATION_KEYS.iter().filter(|key| own.is_some_and(|own| own.get(key).is_some()));
+            let gone: String = gone.map(|key| format!(" {name}.{key} null")).collect();
+            format!("rendom scene set {name}.build '{}' {name}.size [{}] {name}.at [{}]{gone} --by NAME", build_of(&out, folder)?, words_of(size), words_of(at))
+        }
+        false => format!("rendom scene mesh add {name} {} height={} at=[{}] --by NAME", shown(file), near(size)[2], words_of(at)),
+    }];
     if lost > 0.01 {
         let mut again = format!("rendom bake form {name} --cell {}", 0.5 * options.cell);
         for (flag, value) in words.given().filter(|(flag, _)| *flag != "--cell") {

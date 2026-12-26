@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 /// Keys belonging to `rendom-layout` relations rather than a plain scene.
-const OBJECT_RELATION_KEYS: &[&str] = &[
+pub const OBJECT_RELATION_KEYS: &[&str] = &[
     "on", "lift", "left_of", "right_of", "front_of", "behind", "gap", "align", "inside", "screen",
     "aside",
 ];

@@ -705,6 +705,7 @@ pub(crate) fn contour(
     space: [Vec3; 2],
     cell: f32,
     fine: f32,
+    keep: f32,
     tell: &mut dyn FnMut(&str),
 ) -> Result<Surface, Error> {
     let refused = |code: &str, message: String, next: &str| Err(Error::new(Failure::Refused, code, message, next));
@@ -733,9 +734,9 @@ pub(crate) fn contour(
     let little = Grid { low: grid.low, cell: cell / parts as f32, count: grid.count.map(|n| n * parts) };
     let mut split = if parts > 1 { thin(form, &grid, parts, &crossings)? } else { HashSet::new() };
     crossings.iter_mut().for_each(|c| c.corner = c.corner.map(|i| i * parts));
+    let grids = Grids { grid: &grid, little: &little, parts, keep };
     if parts > 1 {
         // the first time only to learn where the large cells do not tell an edge
-        let grids = Grids { grid: &grid, little: &little, parts };
         match joined(form, &grids, crossings.clone(), split.clone(), true, tell)? {
             Built::Blurred(more) => split.extend(more),
             Built::Done(mut surface) => {
@@ -744,7 +745,7 @@ pub(crate) fn contour(
             }
         }
     }
-    match joined(form, &Grids { grid: &grid, little: &little, parts }, crossings, split, false, tell)? {
+    match joined(form, &grids, crossings, split, false, tell)? {
         Built::Blurred(_) => unreachable!("asked only the first time"),
         Built::Done(mut surface) => {
             surface.near = blocks_near;
@@ -758,6 +759,8 @@ struct Grids<'a> {
     little: &'a Grid,
     /// How many small cells go along a large one.
     parts: i32,
+    /// How far the surface may lie off beside an edge that is not clear before small cells are taken.
+    keep: f32,
 }
 
 enum Built {
@@ -769,7 +772,7 @@ enum Built {
 /// The surface out of the crossings of the large grid, with small cells in the blocks of `split`.
 fn joined(
     form: &mut dyn Form,
-    Grids { grid, little, parts }: &Grids,
+    Grids { grid, little, parts, keep }: &Grids,
     mut crossings: Vec<Crossing>,
     mut split: HashSet<Cell>,
     learn: bool,
@@ -896,8 +899,15 @@ fn joined(
         }
         if learn && *cell == grid.cell {
             let of_corner = |i: usize| of_cells[first.partition_point(|start| *start as usize <= i) - 1][0].0.0;
-            let blurred = some.iter().filter(|i| !sharp[**i]).map(|i| of_corner(*i));
-            let more: HashSet<Cell> = blurred.flat_map(|low| blocks_around(low, parts)).collect();
+            let mut blurred = vec![false; surface.places.len()];
+            some.iter().for_each(|i| blurred[*i] = !sharp[*i]);
+            // many a rounded edge is told well enough: what counts is how far the surface lies off beside it
+            let near: Vec<&[u32; 4]> = quads.iter().filter(|q| q.iter().any(|i| blurred[*i as usize])).collect();
+            let middle = |q: &&[u32; 4]| scale(q.iter().fold([0.0; 3], |sum, i| add(sum, surface.places[*i as usize])), 0.25);
+            let said = form.ask(&near.iter().map(middle).collect::<Vec<_>>())?;
+            let off = near.iter().zip(&said).filter(|(_, said)| said.distance.abs() > *keep);
+            let off = off.flat_map(|(q, _)| q.iter().map(|i| *i as usize)).filter(|i| blurred[*i]).map(of_corner);
+            let more: HashSet<Cell> = off.flat_map(|low| blocks_around(low, parts)).collect();
             if !more.is_empty() {
                 return Ok(Built::Blurred(more));
             }
