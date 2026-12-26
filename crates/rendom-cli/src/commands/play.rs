@@ -31,7 +31,7 @@ const WAIT_STEP: Duration = Duration::from_millis(2);
 pub const COMMANDS: &[Command] = &[Command {
     path: &["play"],
     topic: "looking",
-    summary: "Play a shot in a window in film time.",
+    summary: "Play a shot in film time.",
     usage: "rendom play [--shot NAME] [--scene FILE] [--time FILE] [--quality NAME] [--samples N] [--seconds S] [--once] [--json]",
     args: &[
         Arg {
