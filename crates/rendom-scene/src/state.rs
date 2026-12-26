@@ -4,7 +4,7 @@ use crate::check::{camera_of, check_camera, key_order, track_of};
 use crate::scene::{Build, CameraKey, Ease, Object, Scene, Shot};
 use rendom_core::math::{Turn, Vec3, add, rotate};
 use rendom_core::{Camera, Error, Failure, FilmTime, Name, ObjectId, Strikes, Tick, When};
-use rendom_motion::evaluate::engine_operators;
+use rendom_motion::evaluate::known_operators;
 use rendom_motion::{Motion, Node, pieces_at};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -217,7 +217,7 @@ fn space_at(
         return Ok(Ok(own));
     };
     let (table, graph) = object.pieces().expect("a solid object has one piece");
-    let engine = engine_operators();
+    let engine = known_operators();
     let films = |node: &&Node| !engine.iter().any(|known| known.name == node.operator);
     if let Some(node) = graph.nodes.iter().find(films) {
         // Whatever the film's operator did, a stop or strike after it ends exactly at rest.

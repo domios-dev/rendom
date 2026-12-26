@@ -32,11 +32,17 @@ pub fn engine_operators() -> Vec<Operator> {
     ]
 }
 
+/// The same list, made once in a program: whoever asks for places in each sample must not make it each time.
+pub fn known_operators() -> &'static [Operator] {
+    static ALL: std::sync::LazyLock<Vec<Operator>> = std::sync::LazyLock::new(engine_operators);
+    &ALL
+}
+
 /// The plain version of an operator of the engine. `None`: a film's own, which only the card can
 /// calculate.
 fn step<'a>(node: &Node, table: &'a Table, strikes: &Strikes) -> Result<Option<Step<'a>>, Error> {
-    let operator = engine_operators()
-        .into_iter()
+    let operator = known_operators()
+        .iter()
         .find(|operator| operator.name == node.operator);
     let Some(operator) = operator else {
         return Ok(None);
@@ -406,7 +412,7 @@ impl<'a> Motion<'a> {
     /// The tick up to which no point of the table is there, whatever the table holds: a step says so, and none after it
     /// writes a radius. `None`: nobody can tell.
     pub fn hidden(&self) -> Option<i64> {
-        let engine = engine_operators();
+        let engine = known_operators();
         let sizes = |name: &Name| {
             let own = engine.iter().find(|operator| operator.name == *name);
             own.is_none_or(|own| own.writes.iter().any(|port| port.name.as_str() == "radius"))
@@ -649,10 +655,10 @@ fn as_piece(point: &PointRest) -> PieceRest {
 }
 
 fn checked<'a>(table: &'a Table, graph: &Graph, strikes: &Strikes) -> Result<Motion<'a>, Error> {
-    let engine = engine_operators();
+    let engine = known_operators();
     let known = |node: &Node| engine.iter().any(|operator| operator.name == node.operator);
     if graph.nodes.iter().all(known)
-        && let Some(error) = Error::all(graph.check(&engine, table))
+        && let Some(error) = Error::all(graph.check(engine, table))
     {
         return Err(error);
     }
