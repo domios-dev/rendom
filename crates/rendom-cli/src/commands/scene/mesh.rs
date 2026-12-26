@@ -3,11 +3,12 @@
 use super::change::{Made, keys_and_values, perform};
 use crate::commands::words::Words;
 use rendom_core::{Error, Failure};
-use rendom_mesh::{Bytes, Mesh, Paint, digest, in_scene};
+use rendom_mesh::{Bytes, Mesh, Paint, digest, in_scene, neighbours};
 use rendom_scene::{other_spelling, path_fault};
 use rendom_store::SceneOp;
 use serde_json::{Map, Value, json};
-use std::path::Path;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
 
 type Answer = Result<(Value, Vec<String>), Error>;
 
@@ -92,6 +93,130 @@ fn size(words: &Words, mesh: &Mesh, asked: Option<(usize, f32)>) -> Result<[f64;
     }
 }
 
+fn refused(message: String, next: impl Into<String>) -> Error {
+    Error::new(Failure::Refused, "mesh.file", message, next)
+}
+
+/// A mesh that lies outside the film folder comes into it: a film can be moved and drawn elsewhere only with all it names.
+struct Coming {
+    /// Where the scene finds it, from the film folder.
+    file: String,
+    /// Each file by its place in the film folder.
+    files: Vec<(String, Vec<u8>)>,
+    /// What this command has made, folders before what lies in them.
+    made: Vec<PathBuf>,
+}
+
+impl Coming {
+    /// Into `meshes/`; one that names others gets a folder of its own there, for many call theirs `scene.bin`.
+    fn new(bytes: &Bytes, from: &Path) -> Result<Self, Error> {
+        let name = from.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        let beside = neighbours(bytes)?;
+        let folder = match from.file_stem() {
+            Some(stem) if !beside.is_empty() => format!("meshes/{}", stem.to_string_lossy()),
+            _ => "meshes".to_owned(),
+        };
+        let file = format!("{folder}/{name}");
+        let mut files = vec![(file.clone(), bytes.file.clone())];
+        for own in beside {
+            // `./scene.bin` is `scene.bin`
+            let parts: Vec<&str> = own.path.split(['/', '\\']).filter(|part| *part != ".").collect();
+            let path = parts.join("/");
+            if let Some(fault) = path_fault(&path) {
+                return Err(refused(
+                    format!("\"{}\" names \"{}\", which {fault}", bytes.name, own.path),
+                    "export one .glb, which carries everything itself",
+                ));
+            }
+            files.push((format!("{folder}/{path}"), bytes.beside[&own.text].clone()));
+        }
+        Ok(Self { file, files, made: Vec::new() })
+    }
+
+    /// Never over a file with other content; one with the same is taken as it is.
+    fn check(&self, film: &Path) -> Result<(), Error> {
+        for (place, own) in &self.files {
+            match std::fs::read(film.join(place)) {
+                Ok(there) if there == *own => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Ok(_) => {
+                    return Err(refused(
+                        format!("the film has another \"{place}\" already, and it stays"),
+                        "give the new file another name, or, if the film's own is meant, name that one",
+                    ));
+                }
+                Err(error) => return Err(refused(format!("cannot read \"{place}\" of the film: {error}"), "look at what lies there")),
+            }
+        }
+        Ok(())
+    }
+
+    fn copy(&mut self, film: &Path) -> Result<(), Error> {
+        self.check(film)?;
+        let done = self.write(film);
+        done.map_err(|(place, error)| {
+            self.take_back();
+            refused(format!("cannot copy to \"{place}\": {error}"), "look whether the disk is full or the folder closed")
+        })
+    }
+
+    fn write(&mut self, film: &Path) -> Result<(), (String, std::io::Error)> {
+        for (place, own) in &self.files {
+            let fault = |error| (place.clone(), error);
+            let path = film.join(place);
+            let folders: Vec<&Path> = path.ancestors().skip(1).take_while(|folder| *folder != film).collect();
+            for folder in folders.into_iter().rev() {
+                match std::fs::create_dir(folder) {
+                    Ok(()) => self.made.push(folder.to_owned()),
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(fault(error)),
+                }
+            }
+            // `create_new`: whatever has come there since the check stays
+            match std::fs::File::create_new(&path) {
+                Ok(mut file) => {
+                    self.made.push(path.clone());
+                    file.write_all(own).and_then(|()| file.sync_all()).map_err(fault)?;
+                }
+                Err(error) if error.kind() == ErrorKind::AlreadyExists && std::fs::read(&path).is_ok_and(|there| there == *own) => {}
+                Err(error) => return Err(fault(error)),
+            }
+        }
+        Ok(())
+    }
+
+    /// The scene did not take the mesh: what this command made goes, and nothing else. A folder goes only if it is empty.
+    fn take_back(&mut self) {
+        for path in self.made.drain(..).rev() {
+            let gone = if path.is_dir() { std::fs::remove_dir(&path) } else { std::fs::remove_file(&path) };
+            gone.ok();
+        }
+    }
+}
+
+/// The mesh the words mean: in the film folder by its place there, or, outside of it, where it comes from.
+fn found(film: &Path, file: &str) -> Result<(String, Option<PathBuf>), Error> {
+    let from_film = film.join(file);
+    if path_fault(file).is_none() && from_film.is_file() {
+        return Ok((other_spelling(film, file).unwrap_or_else(|| file.to_owned()), None));
+    }
+    let here = PathBuf::from(file);
+    let Some(from) = [from_film, here].into_iter().find(|path| path.is_file()) else {
+        return Err(refused(
+            format!("there is no \"{file}\", neither from the folder of the scene nor from here"),
+            "check the path; a file from elsewhere is copied into meshes/ of the film",
+        ));
+    };
+    // the film's own file by its full path
+    let film = if film.as_os_str().is_empty() { Path::new(".") } else { film };
+    if let (Ok(film), Ok(real)) = (film.canonicalize(), from.canonicalize())
+        && let Ok(own) = real.strip_prefix(&film)
+    {
+        return Ok((own.to_string_lossy().replace('\\', "/"), None));
+    }
+    Ok((file.to_owned(), Some(from)))
+}
+
 pub fn add(words: &Words) -> Answer {
     let [name, file, pairs @ ..] = &words.plain[..] else {
         return Err(words.wrong("give a name and a .glb or .gltf file"));
@@ -117,18 +242,14 @@ pub fn add(words: &Words) -> Answer {
     let scene = words.scene();
     let folder = scene.parent().unwrap_or(Path::new("."));
     let file = file.replace('\\', "/");
-    if let Some(fault) = path_fault(&file) {
-        return Err(Error::new(
-            Failure::Refused,
-            "mesh.file",
-            format!("\"{file}\" {fault}"),
-            "copy it into the film folder, with what lies beside it, and name it from there: meshes/oak.glb",
-        ));
-    }
-    let file = other_spelling(folder, &file).unwrap_or(file);
-    let mut bytes = Bytes::read(&folder.join(&file))?;
+    let (mut file, from) = found(folder, &file)?;
+    let mut bytes = Bytes::read(&from.clone().unwrap_or_else(|| folder.join(&file)))?;
     bytes.name = file.clone();
     let mesh = Mesh::of(&bytes)?;
+    let mut coming = from.map(|from| Coming::new(&bytes, &from)).transpose()?;
+    if let Some(coming) = &coming {
+        file = coming.file.clone();
+    }
     let mut item = keys_and_values(name, &rest)?;
     if !item.contains_key("class") {
         item.insert("class".into(), json!("free"));
@@ -145,11 +266,24 @@ pub fn add(words: &Words) -> Answer {
         collection: "objects".into(),
         item: Value::Object(item),
     };
-    perform("mesh add", words, false, |_| {
+    let mut more = Map::from_iter([("mesh".to_owned(), about)]);
+    if let Some(coming) = &mut coming {
+        let places: Vec<&String> = coming.files.iter().map(|(place, _)| place).collect();
+        more.insert("copied".to_owned(), json!(places));
+        match words.has("--dry-run") {
+            true => coming.check(folder)?,
+            false => coming.copy(folder)?,
+        }
+    }
+    let answer = perform("mesh add", words, false, |_| {
         Ok(Made {
             ops: vec![op.clone()],
-            more: Map::from_iter([("mesh".to_owned(), about.clone())]),
+            more: more.clone(),
             ..Made::default()
         })
-    })
+    });
+    if let (Err(_), Some(coming)) = (&answer, &mut coming) {
+        coming.take_back();
+    }
+    answer
 }

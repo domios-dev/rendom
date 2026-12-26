@@ -1554,7 +1554,7 @@ pub const COMMANDS: &[Command] = &[
                 required: true,
                 unit: "meshes/oak.glb",
                 default: "none (required)",
-                about: "Its place, counted from the folder of the scene. Up and front are turned to those of the scene.",
+                about: "Its place, counted from the folder of the scene. One from elsewhere is copied into meshes/ there, with the files it names, never over another. Up and front are turned to those of the scene.",
             },
             Arg {
                 name: "<key=value...>",
