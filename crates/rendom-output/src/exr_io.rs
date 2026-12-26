@@ -7,7 +7,7 @@ use rendom_image::{
 };
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Seek, Write};
+use std::io::{BufReader, BufWriter, Cursor, Read, Seek, Write};
 use std::path::Path;
 
 /// Lossless OpenEXR compression mode.
@@ -102,9 +102,9 @@ pub fn write_exr_image(
     write_exr(path, &frame, options)
 }
 
-/// Encodes a [`Frame`] into an OpenEXR stream.
+/// Encodes a [`Frame`] into an OpenEXR stream. The same frame gives the same bytes.
 pub fn encode_exr_to_writer<W: Write + Seek>(
-    writer: W,
+    mut writer: W,
     frame: &Frame,
     options: ExrWriteOptions,
     path_for_error: Option<&Path>,
@@ -153,12 +153,60 @@ pub fn encode_exr_to_writer<W: Write + Seek>(
     let image_attrs = ImageAttributes::new(IntegerBounds::from_dimensions(resolution));
 
     let exr_image = exr::image::Image::from_layers(image_attrs, exr_layers);
+    let mut file = Cursor::new(Vec::new());
     let write_res = if options.parallel {
-        exr_image.write().to_buffered(writer)
+        exr_image.write().to_buffered(&mut file)
     } else {
-        exr_image.write().non_parallel().to_buffered(writer)
+        exr_image.write().non_parallel().to_buffered(&mut file)
     };
-    write_res.map_err(|e| map_exr_write_error(e, path_for_error))
+    let mut file = file.into_inner();
+    write_res
+        .and_then(|()| sort_own_entries(&mut file).ok_or_else(|| exr::error::Error::Invalid("the header just written cannot be read".into())))
+        .and_then(|()| writer.write_all(&file).map_err(exr::error::Error::from))
+        .map_err(|e| map_exr_write_error(e, path_for_error))
+}
+
+/// Puts the `rendom.` entries of every header in the order of their names. `exr` keeps them in a map whose order is another
+/// one each time. They only change places among themselves, so nothing behind them moves. `None`: this is no OpenEXR file.
+fn sort_own_entries(file: &mut [u8]) -> Option<()> {
+    const MANY_PARTS: u32 = 0x1000;
+    let four = |file: &[u8], at: usize| Some(u32::from_le_bytes(file.get(at..at + 4)?.try_into().ok()?));
+    let text = |file: &[u8], at: usize| file.get(at..)?.iter().position(|byte| *byte == 0).map(|len| at + len + 1);
+    let many = four(file, 4)? & MANY_PARTS != 0;
+    let mut at = 8;
+    // a header ends with an empty name; behind the last of many stands another one
+    while *file.get(at)? != 0 {
+        let mut own: Vec<Vec<u8>> = Vec::new();
+        let mut from = at;
+        loop {
+            let ends = *file.get(at)? == 0;
+            let is_own = file[at..].starts_with(b"rendom.");
+            if !is_own && !own.is_empty() {
+                own.sort();
+                file[from..at].copy_from_slice(&own.concat());
+                own.clear();
+            }
+            if ends {
+                break;
+            }
+            // name, kind, length of the value, value
+            let value = text(file, text(file, at)?)?;
+            let next = value + 4 + four(file, value)? as usize;
+            let entry = file.get(at..next)?;
+            if is_own {
+                if own.is_empty() {
+                    from = at;
+                }
+                own.push(entry.to_vec());
+            }
+            at = next;
+        }
+        at += 1;
+        if !many {
+            break;
+        }
+    }
+    Some(())
 }
 
 fn build_exr_layer(
