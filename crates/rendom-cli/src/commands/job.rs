@@ -3,14 +3,15 @@
 //! Reads `job.json`, `queue.state`, and `failures/*.fail` strictly read-only without taking
 //! write locks or creating files, so it is always safe to call while render workers are active.
 
+use crate::commands::draw::resolve_quality;
 use crate::commands::drawn::Drawn;
+use crate::commands::render::samples_words;
 use crate::commands::{
     default_job_dir_for_scene, discover_job_dirs, load_time, read_job_manifest, shown, total_frames, usage_error,
 };
 use crate::load;
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use rendom_core::{Envelope, Error, Failure};
-use rendom_render::Quality;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
@@ -389,8 +390,10 @@ fn inspect_one_job(job_dir: &Path) -> Result<(Value, Vec<String>), Error> {
                     .filter(|a| a.len() == 2)
                     .and_then(|a| Some(format!(" --range {}f..{}f", a[0].as_u64()?, a[1].as_u64()?)))
                     .unwrap_or_default();
+                let samples = m.get("samples").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
+                let samples = samples.map_or(String::new(), |n| samples_words(q, n));
                 next.push(format!(
-                    "rendom render {q} --scene {scene}{range_part} --out {out_dir}"
+                    "rendom render {q} --scene {scene}{range_part}{samples} --out {out_dir}"
                 ));
             } else {
                 next.push("re-run rendom render with the same arguments to resume".to_owned());
@@ -464,7 +467,8 @@ fn frames_now(manifest: &Value, job_dir: &Path) -> Result<Drawn, Error> {
     if let Some(error) = Error::all(loaded.scene.check_time(&time)) {
         return Err(error);
     }
-    let quality = Quality::named(text("quality"))?;
+    let samples = manifest["samples"].as_u64().and_then(|n| u32::try_from(n).ok());
+    let quality = resolve_quality(Some(text("quality")), samples)?;
     let frame = |i: usize| manifest["range"][i].as_u64().unwrap_or_default() as u32;
     let end = total_frames(&time)?;
     let frames = frame(0).min(end)..frame(1).min(end);

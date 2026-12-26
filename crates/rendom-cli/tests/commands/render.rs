@@ -532,3 +532,37 @@ fn multiple_beat_scenes_share_one_time_file_and_output_folder_without_disturbing
     assert_eq!(exported.code, 0, "{}", exported.envelope);
     assert_eq!(exported.envelope["data"]["probe"]["frame_count"], 12);
 }
+
+/// The grain of a clip may not change inside it, whoever goes on with it.
+#[test]
+fn a_clip_keeps_the_samples_it_was_begun_with() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (scene, out) = (scene_str(Path::new(FIXTURE)), dir_str(&tmp.path().join("clip")));
+    let render = |range: &str, more: &[&str]| {
+        run_rendom(&[&["render", "draft", "--scene", &scene, "--range", range, "--out", &out], more].concat())
+    };
+    let begun = render("0f..2f", &["--samples", "2"]);
+    assert_eq!((begun.code, &begun.envelope["data"]["samples"]), (0, &2.into()), "{}", begun.envelope);
+    let first = std::fs::read(tmp.path().join("clip/f_00000.png")).unwrap();
+
+    for (more, asked) in [(vec![], "32"), (vec!["--samples", "3"], "3"), (vec!["--samples", "3", "--dry-run"], "3")] {
+        let other = render("1f..3f", &more);
+        let error = &other.envelope["error"];
+        assert_eq!(error["code"], "render.other_samples", "{}", other.envelope);
+        let (says, next) = (error["message"].as_str().unwrap(), error["next"].as_str().unwrap());
+        assert!(says.contains("2 frames") && says.contains("with 2 samples") && says.contains(asked), "{says}");
+        assert!(next.contains("--samples 2") && next.contains("--out"), "{next}");
+    }
+    assert!(!tmp.path().join("clip/f_00002.png").exists());
+    assert!(std::fs::read(tmp.path().join("clip/f_00000.png")).unwrap() == first);
+
+    // the job knows its number: its frames are not taken for old ones, and the way on names it
+    let status = run_rendom(&["job", "status", "--out", &out]);
+    assert_eq!(status.envelope["data"]["frames"]["up_to_date"]["count"], 2, "{}", status.envelope);
+    let on = render("0f..3f", &["--samples", "2"]);
+    assert_eq!(on.envelope["data"]["drawn_by_this_worker"], 1, "{}", on.envelope);
+
+    // frames that are gone bind nobody
+    std::fs::remove_dir_all(tmp.path().join("clip")).unwrap();
+    assert_eq!(render("0f..1f", &["--samples", "3"]).code, 0);
+}
