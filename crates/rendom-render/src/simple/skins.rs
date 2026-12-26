@@ -88,12 +88,18 @@ impl Texels {
     }
 }
 
-/// The buffers by the names the shaders have for them. `meshes`: in the order of their numbers on the card. `asked`: a
-/// function of the film may ask for uv where the file has no picture.
+/// The buffers by the names the shaders have for them. `meshes`: in the order of their entries on the card
+/// (multiple skinned actors sharing one mesh deduplicate UVs, materials, parts and textures).
+/// `asked`: a function of the film may ask for uv where the file has no picture.
 pub fn skins(gpu: &Device, meshes: &[&Mesh], asked: bool) -> Result<Vec<(&'static str, Buffer)>, Error> {
     let (mut all, mut parts, mut materials) = (Vec::new(), Vec::new(), Vec::new());
     let (mut uv, mut texels, mut first_triangle) = (Vec::new(), Texels::default(), 0);
+    let mut seen: Vec<(*const Mesh, Skin)> = Vec::new();
     for (number, mesh) in meshes.iter().enumerate() {
+        if let Some(&(_, cached)) = seen.iter().find(|(ptr, _)| std::ptr::eq(*ptr, *mesh)) {
+            all.push(cached);
+            continue;
+        }
         let first_material = materials.len() as u32;
         materials.extend(mesh.materials.iter().map(|own| {
             let [red, green, blue, _] = own.colour;
@@ -109,12 +115,14 @@ pub fn skins(gpu: &Device, meshes: &[&Mesh], asked: bool) -> Result<Vec<(&'stati
         }));
         let has_uv = || mesh.corners.iter().any(|corner| corner.uv != [0.0; 2]);
         let painted = !mesh.pictures.is_empty() || asked && has_uv();
-        all.push(Skin {
+        let skin = Skin {
             first_triangle,
             first_uv: if painted { uv.len() as u32 } else { NO_UV },
             first_part: parts.len() as u32,
             parts: mesh.parts.len() as u32,
-        });
+        };
+        seen.push((std::ptr::from_ref(*mesh), skin));
+        all.push(skin);
         parts.extend(mesh.parts.iter().map(|part| Part {
             first: part.first,
             material: first_material + part.material,

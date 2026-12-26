@@ -477,4 +477,201 @@ fn pattern_attribute_round_trips_verbatim_and_is_empty_when_absent() {
     let mesh = Mesh::of(&bytes).unwrap();
     assert_eq!(mesh.patterns.len(), mesh.corners.len());
     assert_eq!(mesh.patterns, want_pat, "_RENDOM_PATTERN must not be rotated or altered");
+    assert!(mesh.skeleton.is_none(), "unskinned mesh must carry no skeleton");
+}
+
+impl Data {
+    fn u16x4(&mut self, all: &[[u16; 4]]) -> usize {
+        let view = self.add(all.iter().flatten().flat_map(|x| x.to_le_bytes()).collect());
+        self.accessors.push(json!({ "bufferView": view, "componentType": 5123, "count": all.len(), "type": "VEC4" }));
+        self.accessors.len() - 1
+    }
+
+    fn mat4(&mut self, all: &[[[f32; 4]; 4]]) -> usize {
+        let view = self.add(all.iter().flatten().flatten().flat_map(|x| x.to_le_bytes()).collect());
+        self.accessors.push(json!({ "bufferView": view, "componentType": 5126, "count": all.len(), "type": "MAT4" }));
+        self.accessors.len() - 1
+    }
+
+    fn scalars(&mut self, all: &[f32]) -> usize {
+        let view = self.add(all.iter().flat_map(|x| x.to_le_bytes()).collect());
+        let lo = all.iter().copied().reduce(f32::min).unwrap();
+        let hi = all.iter().copied().reduce(f32::max).unwrap();
+        self.accessors.push(json!({
+            "bufferView": view, "componentType": 5126, "count": all.len(), "type": "SCALAR",
+            "min": [lo], "max": [hi],
+        }));
+        self.accessors.len() - 1
+    }
+}
+
+/// Builds a small 2-bone skinned tube (height 2 along glTF +Y = engine +Z) with a non-joint root
+/// and an animation clip bending the upper bone by 90 degrees and translating the root.
+fn two_bone_arm_glb() -> Bytes {
+    let mut data = Data::default();
+    let mut places: Vec<[f32; 3]> = Vec::new();
+    let mut normals: Vec<[f32; 3]> = Vec::new();
+    let mut joints: Vec<[u16; 4]> = Vec::new();
+    let mut weights: Vec<[f32; 4]> = Vec::new();
+    let rings = 9usize;
+    let sides = 8usize;
+    for r in 0..rings {
+        let y = 2.0 * r as f32 / (rings - 1) as f32;
+        let w1 = ((y - 0.5) / 1.0).clamp(0.0, 1.0);
+        let w0 = 1.0 - w1;
+        for s in 0..sides {
+            let a = std::f32::consts::TAU * s as f32 / sides as f32;
+            let (ca, sa) = (a.cos(), a.sin());
+            places.push([0.2 * ca, y, 0.2 * sa]);
+            normals.push([ca, 0.0, sa]);
+            joints.push([0, 1, 0, 0]);
+            weights.push([w0, w1, 0.0, 0.0]);
+        }
+    }
+    let mut indices: Vec<u16> = Vec::new();
+    for r in 0..rings - 1 {
+        for s in 0..sides {
+            let ns = (s + 1) % sides;
+            let a = (r * sides + s) as u16;
+            let b = (r * sides + ns) as u16;
+            let c = ((r + 1) * sides + s) as u16;
+            let d = ((r + 1) * sides + ns) as u16;
+            indices.extend([a, c, b, b, c, d]);
+        }
+    }
+    let pos_acc = data.floats(&places);
+    let nrm_acc = data.floats(&normals);
+    let jnt_acc = data.u16x4(&joints);
+    let wgt_acc = data.floats(&weights);
+    let idx_acc = data.list(&indices);
+    // Inverse bind matrices (column-major): bone 0 at (0,0,0), bone 1 at (0,1,0) in glTF Y-up
+    let ibm0 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let ibm1 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 1.0]];
+    let ibm_acc = data.mat4(&[ibm0, ibm1]);
+
+    // Animation: 0 -> 1 s. Bone 1 bends +90 deg around glTF +X (engine +X: tilts +Z toward -Y),
+    // and root node (node 0, non-joint parent!) translates along glTF +Z (engine -Y) by 0.5 m.
+    let times = data.scalars(&[0.0, 0.5, 1.0]);
+    let s45 = (std::f32::consts::FRAC_PI_4 * 0.5).sin();
+    let c45 = (std::f32::consts::FRAC_PI_4 * 0.5).cos();
+    let s90 = (std::f32::consts::FRAC_PI_2 * 0.5).sin();
+    let c90 = (std::f32::consts::FRAC_PI_2 * 0.5).cos();
+    let rots = data.floats(&[[0.0, 0.0, 0.0, 1.0], [s45, 0.0, 0.0, c45], [s90, 0.0, 0.0, c90]]);
+    let root_tr = data.floats(&[[0.0, 0.0, 0.0], [0.0, 0.0, 0.25], [0.0, 0.0, 0.5]]);
+    let scales = data.floats(&[[1.0, 1.0, 1.0], [1.2, 1.0, 0.8], [1.0, 1.0, 1.0]]);
+
+    data.glb(json!({
+        "scene": 0,
+        "scenes": [{ "nodes": [0, 3] }],
+        "nodes": [
+            { "name": "rig_root", "children": [1] },
+            { "name": "lower", "children": [2] },
+            { "name": "upper", "translation": [0.0, 1.0, 0.0] },
+            { "name": "arm_mesh", "mesh": 0, "skin": 0 }
+        ],
+        "skins": [{ "joints": [1, 2], "inverseBindMatrices": ibm_acc }],
+        "meshes": [{
+            "name": "arm",
+            "primitives": [{
+                "attributes": { "POSITION": pos_acc, "NORMAL": nrm_acc, "JOINTS_0": jnt_acc, "WEIGHTS_0": wgt_acc },
+                "indices": idx_acc
+            }]
+        }],
+        "animations": [{
+            "name": "bend",
+            "channels": [
+                { "sampler": 0, "target": { "node": 2, "path": "rotation" } },
+                { "sampler": 1, "target": { "node": 0, "path": "translation" } },
+                { "sampler": 2, "target": { "node": 1, "path": "scale" } }
+            ],
+            "samplers": [
+                { "input": times, "interpolation": "LINEAR", "output": rots },
+                { "input": times, "interpolation": "LINEAR", "output": root_tr },
+                { "input": times, "interpolation": "LINEAR", "output": scales }
+            ]
+        }]
+    }))
+}
+
+#[test]
+fn skeleton_weights_and_animation_clips_are_kept_and_skinned_on_cpu() {
+    let bytes = two_bone_arm_glb();
+    let mesh = Mesh::of(&bytes).unwrap();
+    assert!(mesh.ignored.is_empty(), "skeleton and its clip must not be ignored: {:?}", mesh.ignored);
+    let skel = mesh.skeleton.as_ref().expect("skeleton kept");
+    assert_eq!(skel.joints.len(), 2);
+    assert_eq!(skel.nodes.len(), 3, "non-joint parent rig_root + 2 joints");
+    assert_eq!(skel.weights.len(), mesh.corners.len());
+    assert_eq!(skel.rest_places.len(), mesh.corners.len());
+    assert_eq!(skel.rest_normals.len(), mesh.corners.len());
+    assert_eq!(skel.clips.len(), 1);
+    assert_eq!(skel.clips[0].name, "bend");
+    assert!((skel.clips[0].duration - 1.0).abs() < 1e-6);
+
+    // Rest pose matches default mesh corners bit-closely.
+    let rest = skel.skin(&skel.rest_bones());
+    for (i, c) in mesh.corners.iter().enumerate() {
+        assert!(near(rest.places[i], c.place), "rest place {i}: {:?} vs {:?}", rest.places[i], c.place);
+        assert!(near(rest.normals[i], c.normal), "rest normal {i}: {:?} vs {:?}", rest.normals[i], c.normal);
+    }
+
+    // At t = 1.0: root moved to engine (0, -0.5, 0); bone 1 rotated +90 deg around +X at z=1.
+    // A tip corner originally at glTF (0.2, 2.0, 0) = engine (0.2, 0, 2.0):
+    // local offset from joint 1 (0, 0, 1) is (0.2, 0, 1.0).
+    // +90 deg around +X maps (0, 0, 1) -> (0, -1, 0), so relative to root it is (0.2, -1.0, 1.0),
+    // plus root translation (0, -0.5, 0) -> (0.2, -1.5, 1.0)!
+    let posed = skel.skin(&skel.bones_at(0, 1.0, false));
+    let tip_idx = skel
+        .rest_places
+        .iter()
+        .position(|p| (p[0] - 0.2).abs() < 1e-4 && p[1].abs() < 1e-4 && (p[2] - 2.0).abs() < 1e-4)
+        .expect("tip corner");
+    assert!(near(posed.places[tip_idx], [0.2, -1.5, 1.0]), "got {:?}", posed.places[tip_idx]);
+    assert!(near(posed.normals[tip_idx], [1.0, 0.0, 0.0]), "got {:?}", posed.normals[tip_idx]);
+
+    // At t = 0.5 (non-uniform scale [1.2, 0.8, 1.0] in engine axes on bone 0): normals stay unit length and finite.
+    let mid = skel.skin(&skel.bones_at(0, 0.5, false));
+    for (p, n) in mid.places.iter().zip(&mid.normals) {
+        assert!(p.iter().all(|v| v.is_finite()));
+        assert!((dot(*n, *n) - 1.0).abs() < 1e-4, "normal not unit: {n:?}");
+    }
+    // Looping wraps cleanly: t = 1.5 matches t = 0.5.
+    let wrapped = skel.skin(&skel.bones_at(0, 1.5, true));
+    for (a, b) in mid.places.iter().zip(&wrapped.places) {
+        assert!(near(*a, *b));
+    }
+}
+
+#[test]
+fn frame_from_axes_and_bones_from_world_compose_rigidly() {
+    use rendom_mesh::{bone_rotation, frame_from_axes, invert_rigid, mul_bone};
+    let rest_frame = frame_from_axes([0.1, -0.2, 0.9], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let inv = invert_rigid(&rest_frame);
+    let id = mul_bone(&rest_frame, &inv);
+    for r in 0..3 {
+        for c in 0..4 {
+            let want = if r == c { 1.0 } else { 0.0 };
+            assert!((id[r][c] - want).abs() < 1e-5, "id[{r}][{c}] = {}", id[r][c]);
+        }
+    }
+    let tilted = frame_from_axes([0.5, 0.3, 1.1], [0.2, 0.6, 0.8], [0.9, -0.1, 0.2]);
+    let q = bone_rotation(&tilted);
+    let qlen: f32 = q.iter().map(|x| x * x).sum::<f32>().sqrt();
+    assert!((qlen - 1.0).abs() < 1e-5, "quaternion length {qlen}");
+    // Verify rotated local Z axis equals normalized primary direction.
+    let rz = rendom_core::math::rotate(q, [0.0, 0.0, 1.0]);
+    let want_z = rendom_core::math::normalize([0.2, 0.6, 0.8]);
+    assert!(near(rz, want_z), "rotated Z {rz:?} vs {want_z:?}");
+}
+
+#[test]
+fn damaged_bytes_in_skinned_glb_never_panic() {
+    let whole = two_bone_arm_glb();
+    for at in 0..whole.file.len() {
+        for change in [0x01, 0x80, 0xff] {
+            let mut own = whole.clone();
+            own.file[at] ^= change;
+            let _ = Mesh::of(&own);
+        }
+    }
 }

@@ -635,7 +635,7 @@ impl Commands {
         let wrong = |m: String, next: &str| Err(Error::new("gpu.accel_build", m, next));
         let build = S::ACCELERATION_STRUCTURE_BUILD_KHR;
         let (input, count) = match (&a.0.kind, instances) {
-            (Kind::Mesh(m) | Kind::Packing(m), None) => {
+            (Kind::Mesh(m) | Kind::DynamicMesh(m) | Kind::Packing(m), None) => {
                 self.hold(&m.corners, false)?;
                 self.hold(&m.indices, false)?;
                 self.touch_buffer(&m.corners, build, A::SHADER_READ, false);
@@ -672,7 +672,7 @@ impl Commands {
                     "Use it as it is; another mesh is another structure.",
                 );
             }
-            (Kind::Mesh(_) | Kind::Packing(_), Some(_)) => {
+            (Kind::Mesh(_) | Kind::DynamicMesh(_) | Kind::Packing(_), Some(_)) => {
                 return wrong(
                     format!("'{}' is a mesh, but instances were given", a.name()),
                     "Build it without instances.",

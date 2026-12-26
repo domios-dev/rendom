@@ -2,12 +2,17 @@
 
 use crate::file::{Bytes, Whole, broken};
 use crate::picture::picture;
+use crate::skin::{
+    BoneMatrix, BoneNode, Channel, Clip, Interpolation, Joint, Skeleton, SkinWeight, Track,
+    mat_to_engine, mat4d_to_bone, quat_raw_to_engine, quat_to_engine, scale_to_engine, vec_to_engine,
+};
 use crate::{Beyond, Corner, Material, Mesh, Moment, Paint, Part, refused};
 use gltf::accessor::{DataType as Kind, Dimensions as Many};
+use gltf::animation::util::ReadOutputs;
 use gltf::mesh::Mode;
 use rendom_core::{Error, Tick};
 use rendom_core::math::{Vec3, cross, dot, sub};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Column by column, as the file writes it.
 type Matrix = [[f64; 4]; 4];
@@ -48,9 +53,19 @@ struct Walk<'a> {
     whole: &'a Whole,
     /// The matrix of each node, once it is known.
     world: BTreeMap<usize, Matrix>,
+    /// Parent glTF node index of each visited node.
+    parent: BTreeMap<usize, Option<usize>>,
     corners: Vec<Corner>,
     /// Optional `_RENDOM_PATTERN` per corner, kept in sync with `corners` only when present in the file.
     patterns: Vec<Vec3>,
+    /// Bind-pose places/normals and weights, kept in sync with `corners` once a skin is seen.
+    rest_places: Vec<Vec3>,
+    rest_normals: Vec<Vec3>,
+    weights: Vec<SkinWeight>,
+    /// Skin index -> (joint offset in `skin_joints`, default-pose matrices for rest evaluation).
+    skins: BTreeMap<usize, (u16, Vec<Matrix>)>,
+    /// `(name, gltf_node_index, inverse_bind_engine)` for every joint across all skins.
+    skin_joints: Vec<(String, usize, BoneMatrix)>,
     /// By part: node and material, then the triangles, and the moment they belong to.
     parts: Vec<(String, u32, Vec<[u32; 3]>, usize)>,
     /// Nodes with a mesh so far. Of a form that changes each is a moment.
@@ -70,8 +85,14 @@ pub(crate) fn mesh(bytes: &Bytes, whole: &Whole) -> Result<Mesh, Error> {
         bytes,
         whole,
         world: BTreeMap::new(),
+        parent: BTreeMap::new(),
         corners: Vec::new(),
         patterns: Vec::new(),
+        rest_places: Vec::new(),
+        rest_normals: Vec::new(),
+        weights: Vec::new(),
+        skins: BTreeMap::new(),
+        skin_joints: Vec::new(),
         parts: Vec::new(),
         forms: 0,
         materials: Vec::new(),
@@ -91,15 +112,16 @@ pub(crate) fn mesh(bytes: &Bytes, whole: &Whole) -> Result<Mesh, Error> {
     };
     // first where everything is, because a skeleton may stand behind what hangs on it
     let mut order = Vec::new();
-    let mut open: Vec<(gltf::Node, Matrix)> = roots.into_iter().rev().map(|node| (node, ONE)).collect();
-    while let Some((node, above)) = open.pop() {
+    let mut open: Vec<(gltf::Node, Matrix, Option<usize>)> = roots.into_iter().rev().map(|node| (node, ONE, None)).collect();
+    while let Some((node, above, parent)) = open.pop() {
         let own = node.transform().matrix().map(|column| column.map(f64::from));
         let world = after(&above, &own);
         if walk.world.insert(node.index(), world).is_some() {
             return Err(broken(&bytes.name, "a node hangs in two places"));
         }
+        walk.parent.insert(node.index(), parent);
         let children: Vec<gltf::Node> = node.children().collect();
-        open.extend(children.into_iter().rev().map(|child| (child, world)));
+        open.extend(children.into_iter().rev().map(|child| (child, world, Some(node.index()))));
         order.push(node);
     }
     for node in &order {
@@ -110,41 +132,65 @@ pub(crate) fn mesh(bytes: &Bytes, whole: &Whole) -> Result<Mesh, Error> {
             walk.node(node, &mesh)?;
         }
     }
-    walk.finish(document)
+    walk.finish(document, &order)
 }
 
 impl Walk<'_> {
     fn node(&mut self, node: &gltf::Node, mesh: &gltf::Mesh) -> Result<(), Error> {
         let name = node.name().or(mesh.name()).map_or_else(|| format!("part_{}", node.index()), str::to_owned);
-        let bones = node.skin().map(|skin| self.bones(&skin)).transpose()?;
+        let skin_info = node.skin().map(|skin| self.bones(&skin)).transpose()?;
         // what hangs on a skeleton stands where its bones are, whatever the node says
-        let world = if bones.is_some() { ONE } else { self.world[&node.index()] };
+        let world = if skin_info.is_some() { ONE } else { self.world[&node.index()] };
         for primitive in mesh.primitives() {
-            self.primitive(&name, &world, bones.as_deref(), &primitive)?;
+            self.primitive(&name, &world, skin_info.as_ref().map(|(off, b)| (*off, b.as_slice())), &primitive)?;
         }
         self.forms += 1;
         Ok(())
     }
 
-    /// For each bone the way from the mesh at rest to where the file leaves it.
-    fn bones(&mut self, skin: &gltf::Skin) -> Result<Vec<Matrix>, Error> {
-        *self.ignored.entry("skeletons (it stands as the file leaves it)").or_default() += 1;
+    /// Registers a skin once, keeping its joints and inverse bind matrices in engine axes,
+    /// and returns `(joint_offset, default_pose_matrices)`.
+    fn bones(&mut self, skin: &gltf::Skin) -> Result<(u16, Vec<Matrix>), Error> {
+        if let Some(existing) = self.skins.get(&skin.index()) {
+            return Ok(existing.clone());
+        }
         let buffers = &self.whole.buffers;
         let reader = skin.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
         if skin.inverse_bind_matrices().is_some_and(|all| !written(&all, &[Many::Mat4], &[Kind::F32])) {
             return Err(broken(&self.bytes.name, "its skeleton has no matrices"));
         }
+        let offset = u16::try_from(self.skin_joints.len())
+            .map_err(|_| broken(&self.bytes.name, "its skeleton has more than 65,535 bones"))?;
         let mut back = reader.read_inverse_bind_matrices();
-        let bones = skin.joints().map(|joint| {
+        let mut bones = Vec::new();
+        let mut joints = Vec::new();
+        for (i, joint) in skin.joints().enumerate() {
             let world = self.world.get(&joint.index());
             let world = world.ok_or_else(|| broken(&self.bytes.name, "a bone of its skeleton is in no scene"))?;
-            let back = back.as_mut().and_then(Iterator::next);
-            Ok(back.map_or(*world, |back| after(world, &back.map(|column| column.map(f64::from)))))
-        });
-        bones.collect()
+            let inv_gltf = back
+                .as_mut()
+                .and_then(Iterator::next)
+                .map_or(ONE, |m| m.map(|col| col.map(f64::from)));
+            if !inv_gltf.iter().flatten().all(|x| x.is_finite()) {
+                return Err(broken(&self.bytes.name, "a bone inverse bind matrix has non-finite numbers"));
+            }
+            let inv_engine = mat4d_to_bone(&mat_to_engine(&inv_gltf));
+            let joint_name = joint.name().map_or_else(|| format!("joint_{i}"), str::to_owned);
+            joints.push((joint_name, joint.index(), inv_engine));
+            bones.push(after(world, &inv_gltf));
+        }
+        if bones.is_empty() {
+            return Err(broken(&self.bytes.name, "its skeleton has no bones"));
+        }
+        if self.skin_joints.len() + joints.len() > usize::from(u16::MAX) {
+            return Err(broken(&self.bytes.name, "its skeleton has more than 65,535 bones"));
+        }
+        self.skin_joints.extend(joints);
+        self.skins.insert(skin.index(), (offset, bones.clone()));
+        Ok((offset, bones))
     }
 
-    fn primitive(&mut self, node: &str, world: &Matrix, bones: Option<&[Matrix]>, primitive: &gltf::Primitive) -> Result<(), Error> {
+    fn primitive(&mut self, node: &str, world: &Matrix, skin: Option<(u16, &[Matrix])>, primitive: &gltf::Primitive) -> Result<(), Error> {
         let file = &self.bytes.name;
         let strip = match primitive.mode() {
             Mode::Triangles => false,
@@ -205,6 +251,8 @@ impl Walk<'_> {
             .and_then(|accessor| gltf::accessor::Iter::<Vec3>::new(accessor, |buffer| whole.buffers.get(buffer.index()).map(Vec::as_slice)))
             .map(Iterator::collect);
         patterns.as_ref().map_or(Ok(()), |all| same("pattern points", all.len()))?;
+        let bones = skin.map(|(_, b)| b);
+        let joint_offset = skin.map_or(0, |(off, _)| off);
         let hangs: Option<Vec<([u16; 4], [f32; 4])>> = match (bones, reader.read_joints(0), reader.read_weights(0)) {
             (Some(_), Some(joints), Some(weights)) => Some(joints.into_u16().zip(weights.into_f32()).collect()),
             _ => None,
@@ -236,15 +284,27 @@ impl Walk<'_> {
             self.patterns.extend(self.corners.iter().map(|corner| corner.place));
         }
         let keep_patterns = !self.patterns.is_empty() || patterns.is_some();
+        let is_skinned = bones.is_some() && hangs.is_some();
+        if is_skinned && self.weights.is_empty() && !self.corners.is_empty() {
+            // earlier primitives were rigid/unskinned: keep their places and normals untouched by bones
+            self.rest_places.extend(self.corners.iter().map(|corner| corner.place));
+            self.rest_normals.extend(self.corners.iter().map(|corner| corner.normal));
+            self.weights.resize(self.corners.len(), SkinWeight::default());
+        }
+        let keep_skin = !self.weights.is_empty() || is_skinned;
         let transform = set.1;
         for (n, own) in places.iter().enumerate() {
             let moved;
-            let matrix = match (bones, &hangs) {
+            let (matrix, weight) = match (bones, &hangs) {
                 (Some(bones), Some(hangs)) => {
                     moved = between(bones, &hangs[n]).ok_or_else(|| broken(file, format_args!("\"{node}\" hangs on a bone that is not there")))?;
-                    &moved
+                    let (j, w) = hangs[n];
+                    let sum: f32 = w.iter().copied().sum();
+                    let joints = j.map(|idx| idx.saturating_add(joint_offset));
+                    let weights = w.map(|wk| if wk != 0.0 { wk / sum } else { 0.0 });
+                    (&moved, SkinWeight { joints, weights })
                 }
-                _ => world,
+                _ => (world, SkinWeight::default()),
             };
             let turned = |normal: Vec3| {
                 let by = cofactors(matrix);
@@ -269,6 +329,26 @@ impl Walk<'_> {
             self.corners.push(corner);
             if keep_patterns {
                 self.patterns.push(pattern.unwrap_or(corner.place));
+            }
+            if keep_skin {
+                if is_skinned {
+                    let rp = vec_to_engine(*own);
+                    let rn = normals.as_ref().and_then(|all| unit(vec_to_engine(all[n]))).unwrap_or_default();
+                    if !rp.iter().chain(&rn).copied().all(f32::is_finite) {
+                        return Err(refused(
+                            "mesh.numbers",
+                            format!("\"{file}\": bind corner {n} of \"{node}\" is not finite"),
+                            "export it again",
+                        ));
+                    }
+                    self.rest_places.push(rp);
+                    self.rest_normals.push(rn);
+                    self.weights.push(weight);
+                } else {
+                    self.rest_places.push(corner.place);
+                    self.rest_normals.push(corner.normal);
+                    self.weights.push(SkinWeight::default());
+                }
             }
         }
         for triangle in &mut triangles {
@@ -300,6 +380,12 @@ impl Walk<'_> {
             let own = triangle.map(|n| self.corners[n as usize]);
             let [a, b, c] = own.map(|corner| corner.place);
             let normal = unit(cross(sub(b, a), sub(c, a))).expect("it has an area");
+            let rest_normal = if !self.rest_places.is_empty() {
+                let [ra, rb, rc] = triangle.map(|n| self.rest_places[n as usize]);
+                unit(cross(sub(rb, ra), sub(rc, ra))).unwrap_or(normal)
+            } else {
+                normal
+            };
             for (n, mut corner) in triangle.iter_mut().zip(own) {
                 if corner.normal == [0.0; 3] {
                     let old = *n as usize;
@@ -308,6 +394,11 @@ impl Walk<'_> {
                     self.corners.push(corner);
                     if !self.patterns.is_empty() {
                         self.patterns.push(self.patterns[old]);
+                    }
+                    if !self.weights.is_empty() {
+                        self.rest_places.push(self.rest_places[old]);
+                        self.rest_normals.push(rest_normal);
+                        self.weights.push(self.weights[old]);
                     }
                 }
             }
@@ -393,7 +484,7 @@ impl Walk<'_> {
         Ok(number)
     }
 
-    fn finish(self, document: &gltf::Document) -> Result<Mesh, Error> {
+    fn finish(self, document: &gltf::Document, order: &[gltf::Node]) -> Result<Mesh, Error> {
         let name = &self.bytes.name;
         let (mut triangles, mut parts) = (Vec::new(), Vec::new());
         let mut moments: Vec<Moment> = Vec::new();
@@ -419,7 +510,11 @@ impl Walk<'_> {
         let mut place = vec![u32::MAX; self.corners.len()];
         let mut corners = Vec::new();
         let mut patterns = Vec::new();
+        let mut rest_places = Vec::new();
+        let mut rest_normals = Vec::new();
+        let mut weights = Vec::new();
         let has_patterns = !self.patterns.is_empty();
+        let has_skin = !self.weights.is_empty();
         for n in triangles.iter_mut().flatten() {
             let new = &mut place[*n as usize];
             if *new == u32::MAX {
@@ -427,6 +522,11 @@ impl Walk<'_> {
                 corners.push(self.corners[*n as usize]);
                 if has_patterns {
                     patterns.push(self.patterns[*n as usize]);
+                }
+                if has_skin {
+                    rest_places.push(self.rest_places[*n as usize]);
+                    rest_normals.push(self.rest_normals[*n as usize]);
+                    weights.push(self.weights[*n as usize]);
                 }
             }
             *n = *new;
@@ -443,19 +543,193 @@ impl Walk<'_> {
         let pictures = self.pictures.iter().map(|n| picture(self.bytes, self.whole, &images[*n]));
         let pictures = pictures.collect::<Result<_, _>>()?;
         let mut ignored: Vec<String> = self.ignored.iter().map(|(what, count)| format!("{count} {what}")).collect();
-        let clips = document.animations().count();
-        if clips > 0 {
-            ignored.push(format!("{clips} animations"));
-        }
+        let skeleton = if has_skin {
+            let (skel, skipped_clips) = build_skeleton(
+                name,
+                self.whole,
+                document,
+                order,
+                &self.parent,
+                &self.skin_joints,
+                rest_places,
+                rest_normals,
+                weights,
+            )?;
+            if skipped_clips > 0 {
+                ignored.push(format!("{skipped_clips} animations"));
+            }
+            Some(skel)
+        } else {
+            let clips = document.animations().count();
+            if clips > 0 {
+                ignored.push(format!("{clips} animations"));
+            }
+            None
+        };
         if self.flat > 0 {
             ignored.push(format!("{} triangles without area", self.flat));
         }
-        let mut mesh = Mesh { corners, triangles, parts, materials: self.materials, pictures, bounds, moments, patterns, ignored };
+        let mut mesh = Mesh { corners, triangles, parts, materials: self.materials, pictures, bounds, moments, patterns, skeleton, ignored };
         match crate::cut::sort(&mut mesh) {
             true => Ok(mesh),
             false => Err(refused("mesh.file", format!("\"{name}\" is all clear: its pictures cut out every triangle"), "export its materials as opaque, or with a picture whose alpha is not empty")),
         }
     }
+}
+
+/// Builds the ancestor-closed node tree, joints, and animation clips of a skinned mesh in engine axes.
+/// Returns `(skeleton, skipped_animation_count)`.
+#[allow(clippy::too_many_arguments)]
+fn build_skeleton(
+    file: &str,
+    whole: &Whole,
+    document: &gltf::Document,
+    order: &[gltf::Node],
+    parents: &BTreeMap<usize, Option<usize>>,
+    skin_joints: &[(String, usize, BoneMatrix)],
+    rest_places: Vec<Vec3>,
+    rest_normals: Vec<Vec3>,
+    weights: Vec<SkinWeight>,
+) -> Result<(Skeleton, usize), Error> {
+    let mut needed = BTreeSet::new();
+    for (_, node_idx, _) in skin_joints {
+        let mut cur = Some(*node_idx);
+        while let Some(idx) = cur {
+            if !needed.insert(idx) {
+                break;
+            }
+            cur = parents.get(&idx).copied().flatten();
+        }
+    }
+    let mut gltf_to_skel: BTreeMap<usize, u32> = BTreeMap::new();
+    let mut nodes = Vec::with_capacity(needed.len());
+    for node in order {
+        if !needed.contains(&node.index()) {
+            continue;
+        }
+        let skel_idx = nodes.len() as u32;
+        gltf_to_skel.insert(node.index(), skel_idx);
+        let parent = parents
+            .get(&node.index())
+            .copied()
+            .flatten()
+            .and_then(|p| gltf_to_skel.get(&p).copied());
+        let (t, r, s) = node.transform().decomposed();
+        let matrix = match node.transform() {
+            gltf::scene::Transform::Matrix { matrix } => {
+                let m = mat_to_engine(&matrix.map(|col| col.map(f64::from)));
+                Some(m.map(|col| col.map(|x| x as f32)))
+            }
+            gltf::scene::Transform::Decomposed { .. } => None,
+        };
+        let translation = vec_to_engine(t);
+        let rotation = quat_to_engine(r);
+        let scale = scale_to_engine(s);
+        if !translation.iter().chain(&rotation).chain(&scale).copied().all(f32::is_finite) {
+            return Err(broken(file, "a skeleton node transform has non-finite numbers"));
+        }
+        let name = node.name().map_or_else(|| format!("node_{}", node.index()), str::to_owned);
+        nodes.push(BoneNode { name, parent, translation, rotation, scale, matrix });
+    }
+    let joints: Vec<Joint> = skin_joints
+        .iter()
+        .map(|(jname, gltf_node, inverse_bind)| Joint {
+            name: jname.clone(),
+            node: gltf_to_skel[gltf_node],
+            inverse_bind: *inverse_bind,
+        })
+        .collect();
+    let mut clips = Vec::new();
+    let mut skipped = 0;
+    for (clip_i, anim) in document.animations().enumerate() {
+        let mut channels = Vec::new();
+        let mut duration = 0.0f32;
+        for chan in anim.channels() {
+            let Some(&node) = gltf_to_skel.get(&chan.target().node().index()) else {
+                continue;
+            };
+            let prop = chan.target().property();
+            if matches!(prop, gltf::animation::Property::MorphTargetWeights) {
+                continue;
+            }
+            let sampler = chan.sampler();
+            let input = sampler.input();
+            let output = sampler.output();
+            if !written(&input, &[Many::Scalar], &[Kind::F32]) {
+                return Err(broken(file, "animation times are not float scalars"));
+            }
+            let ok_out = match prop {
+                gltf::animation::Property::Translation | gltf::animation::Property::Scale => {
+                    written(&output, &[Many::Vec3], &[Kind::F32])
+                }
+                gltf::animation::Property::Rotation => {
+                    written(&output, &[Many::Vec4], &[Kind::F32, Kind::I8, Kind::U8, Kind::I16, Kind::U16])
+                }
+                gltf::animation::Property::MorphTargetWeights => false,
+            };
+            if !ok_out {
+                return Err(broken(file, "animation values have an unsupported type"));
+            }
+            let interpolation = match sampler.interpolation() {
+                gltf::animation::Interpolation::Step => Interpolation::Step,
+                gltf::animation::Interpolation::Linear => Interpolation::Linear,
+                gltf::animation::Interpolation::CubicSpline => Interpolation::CubicSpline,
+            };
+            let reader = chan.reader(|buffer| whole.buffers.get(buffer.index()).map(Vec::as_slice));
+            let Some(times) = reader.read_inputs() else {
+                return Err(broken(file, "animation channel is missing keyframe times"));
+            };
+            let times: Vec<f32> = times.collect();
+            if times.is_empty() || !times.iter().all(|t| t.is_finite()) || !times.windows(2).all(|w| w[0] <= w[1]) {
+                return Err(broken(file, "animation keyframe times are invalid or unsorted"));
+            }
+            let expected = match interpolation {
+                Interpolation::CubicSpline => times.len() * 3,
+                Interpolation::Step | Interpolation::Linear => times.len(),
+            };
+            let Some(outputs) = reader.read_outputs() else {
+                return Err(broken(file, "animation channel is missing keyframe values"));
+            };
+            let values = match outputs {
+                ReadOutputs::Translations(iter) => {
+                    let v: Vec<Vec3> = iter.map(vec_to_engine).collect();
+                    if v.len() != expected || !v.iter().flatten().copied().all(f32::is_finite) {
+                        return Err(broken(file, "animation translation values do not match keyframe count"));
+                    }
+                    Track::Translation(v)
+                }
+                ReadOutputs::Rotations(iter) => {
+                    let v: Vec<[f32; 4]> = match interpolation {
+                        Interpolation::CubicSpline => iter.into_f32().map(quat_raw_to_engine).collect(),
+                        Interpolation::Step | Interpolation::Linear => iter.into_f32().map(quat_to_engine).collect(),
+                    };
+                    if v.len() != expected || !v.iter().flatten().copied().all(f32::is_finite) {
+                        return Err(broken(file, "animation rotation values do not match keyframe count"));
+                    }
+                    Track::Rotation(v)
+                }
+                ReadOutputs::Scales(iter) => {
+                    let v: Vec<Vec3> = iter.map(scale_to_engine).collect();
+                    if v.len() != expected || !v.iter().flatten().copied().all(f32::is_finite) {
+                        return Err(broken(file, "animation scale values do not match keyframe count"));
+                    }
+                    Track::Scale(v)
+                }
+                ReadOutputs::MorphTargetWeights(_) => continue,
+            };
+            if let Some(&last) = times.last() {
+                duration = duration.max(last);
+            }
+            channels.push(Channel { node, interpolation, times, values });
+        }
+        if channels.is_empty() {
+            skipped += 1;
+        } else {
+            let clip_name = anim.name().map_or_else(|| format!("clip_{clip_i}"), str::to_owned);
+            clips.push(Clip { name: clip_name, duration, channels });
+        }
+    }
+    Ok((Skeleton { nodes, joints, rest_places, rest_normals, weights, clips }, skipped))
 }
 
 /// Are the numbers of this list written as one of these? The library takes it for granted.

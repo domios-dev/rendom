@@ -10,10 +10,15 @@
 mod cut;
 mod file;
 mod picture;
+mod skin;
 mod walk;
 
 pub use file::{Bytes, neighbours};
 pub use picture::Picture;
+pub use skin::{
+    BoneMatrix, BoneNode, Channel, Clip, IDENTITY_BONE, Interpolation, Joint, Skeleton, SkinWeight, Skinned, Track,
+    bone_rotation, frame_from_axes, invert_rigid, mul_bone,
+};
 
 use rendom_core::math::Vec3;
 use rendom_core::{Digest, Error, Failure, Name, Tick};
@@ -35,6 +40,8 @@ pub struct Mesh {
     pub moments: Vec<Moment>,
     /// Baked `pattern_point` from `_RENDOM_PATTERN`, one for each corner when present; empty otherwise.
     pub patterns: Vec<Vec3>,
+    /// Skeleton, per-corner weights, bind-pose geometry, and animations when the file has a skin.
+    pub skeleton: Option<Skeleton>,
     /// What is in the file and not in the picture, each in one line for people.
     pub ignored: Vec<String>,
 }

@@ -1,0 +1,551 @@
+//! Skeletons, animation clips, and plain (CPU) linear-blend skinning, all in engine axes (Z up, front -Y).
+
+use rendom_core::math::{Turn, Vec3, cross, dot, normalize, slerp};
+
+/// Affine transform in engine axes, stored as three rows `[row0, row1, row2]`:
+/// `out[r] = row[r][0]*x + row[r][1]*y + row[r][2]*z + row[r][3]`.
+///
+/// Matches the 48-byte `BoneMatrix` layout read by the skinning shader on the card.
+pub type BoneMatrix = [[f32; 4]; 3];
+
+/// Identity affine transform.
+pub const IDENTITY_BONE: BoneMatrix = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+];
+
+/// A node in the skeleton's transform hierarchy (parents always precede children).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoneNode {
+    pub name: String,
+    /// Parent index in [`Skeleton::nodes`], or `None` for a root node.
+    pub parent: Option<u32>,
+    /// Rest local translation in engine axes.
+    pub translation: Vec3,
+    /// Rest local rotation quaternion `[x, y, z, w]` in engine axes.
+    pub rotation: Turn,
+    /// Rest local scale in engine axes.
+    pub scale: Vec3,
+    /// Explicit local matrix in engine axes when the file supplied a raw matrix (kept verbatim when not animated).
+    pub matrix: Option<[[f32; 4]; 4]>,
+}
+
+/// One joint of a skin, referencing a node in [`Skeleton::nodes`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Joint {
+    pub name: String,
+    /// Index in [`Skeleton::nodes`].
+    pub node: u32,
+    /// Inverse bind matrix in engine axes (mesh bind space -> joint space).
+    pub inverse_bind: BoneMatrix,
+}
+
+/// Up to four bone influences for one corner of a skinned mesh.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SkinWeight {
+    /// Four joint indices into [`Skeleton::joints`].
+    pub joints: [u16; 4],
+    /// Four weights summing to 1.0, or all 0.0 for rigid/unskinned corners in a mixed file.
+    pub weights: [f32; 4],
+}
+
+impl Default for SkinWeight {
+    fn default() -> Self {
+        Self { joints: [0; 4], weights: [0.0; 4] }
+    }
+}
+
+/// How an animation channel moves between keyframes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Interpolation {
+    Step,
+    Linear,
+    CubicSpline,
+}
+
+/// Keyframe values of one animation channel, in engine axes.
+///
+/// For [`Interpolation::CubicSpline`], each keyframe stores three consecutive entries: `[in_tangent, value, out_tangent]`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Track {
+    Translation(Vec<Vec3>),
+    Rotation(Vec<Turn>),
+    Scale(Vec<Vec3>),
+}
+
+/// One animated property of one node in [`Skeleton::nodes`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Channel {
+    /// Index in [`Skeleton::nodes`].
+    pub node: u32,
+    pub interpolation: Interpolation,
+    /// Keyframe times in seconds, non-decreasing.
+    pub times: Vec<f32>,
+    pub values: Track,
+}
+
+/// One named animation clip over the skeleton.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Clip {
+    pub name: String,
+    /// Duration in seconds (greatest keyframe time across channels).
+    pub duration: f32,
+    pub channels: Vec<Channel>,
+}
+
+/// A skeleton kept after reading a glTF file, ready for plain (CPU) or card (GPU) skinning.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Skeleton {
+    /// Ancestor-closed transform hierarchy in topological order (parents before children).
+    pub nodes: Vec<BoneNode>,
+    /// Skin joints indexed by [`SkinWeight::joints`].
+    pub joints: Vec<Joint>,
+    /// Bind-pose corner places in engine axes, one per corner in [`crate::Mesh::corners`].
+    pub rest_places: Vec<Vec3>,
+    /// Bind-pose unit corner normals in engine axes, one per corner in [`crate::Mesh::corners`].
+    pub rest_normals: Vec<Vec3>,
+    /// Per-corner bone influences, one per corner in [`crate::Mesh::corners`].
+    pub weights: Vec<SkinWeight>,
+    /// Animation clips targeting nodes of this skeleton.
+    pub clips: Vec<Clip>,
+}
+
+/// Corner places and unit normals after skinning.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Skinned {
+    pub places: Vec<Vec3>,
+    pub normals: Vec<Vec3>,
+}
+
+/// Column-major 4x4 matrix in `f64` for exact hierarchy composition.
+pub(crate) type Mat4d = [[f64; 4]; 4];
+
+pub(crate) const ONE_D: Mat4d = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+/// Rotation from glTF axes (Y up, +Z front) to engine axes (Z up, -Y front): `(x, y, z) -> (x, -z, y)`.
+const C_TO_ENGINE: Mat4d = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, -1.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+/// Inverse of [`C_TO_ENGINE`]: `(x, y, z) -> (x, z, -y)`.
+const C_TO_GLTF: Mat4d = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 0.0, -1.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+pub(crate) fn mul_d(a: &Mat4d, b: &Mat4d) -> Mat4d {
+    std::array::from_fn(|col| std::array::from_fn(|row| (0..4).map(|k| a[k][row] * b[col][k]).sum()))
+}
+
+/// Converts a glTF vector `(x, y, z)` to engine axes `(x, -z, y)`.
+pub(crate) fn vec_to_engine(v: [f32; 3]) -> Vec3 {
+    [v[0], -v[2], v[1]]
+}
+
+/// Converts a glTF scale `(sx, sy, sz)` to engine axes `(sx, sz, sy)`.
+pub(crate) fn scale_to_engine(s: [f32; 3]) -> Vec3 {
+    [s[0], s[2], s[1]]
+}
+
+/// Converts a glTF quaternion `[x, y, z, w]` to engine axes `[x, -z, y, w]`.
+pub(crate) fn quat_to_engine(q: [f32; 4]) -> Turn {
+    let out = [q[0], -q[2], q[1], q[3]];
+    let len = (out[0] * out[0] + out[1] * out[1] + out[2] * out[2] + out[3] * out[3]).sqrt();
+    if len > 1e-20 && len.is_finite() {
+        out.map(|x| x / len)
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+}
+
+/// Linear map for cubic-spline quaternion tangents/values before normalization.
+pub(crate) fn quat_raw_to_engine(q: [f32; 4]) -> [f32; 4] {
+    [q[0], -q[2], q[1], q[3]]
+}
+
+/// Conjugates a glTF column-major 4x4 matrix into engine axes: `C * m * C^T`.
+pub(crate) fn mat_to_engine(m: &Mat4d) -> Mat4d {
+    mul_d(&mul_d(&C_TO_ENGINE, m), &C_TO_GLTF)
+}
+
+pub(crate) fn mat4d_to_bone(m: &Mat4d) -> BoneMatrix {
+    [
+        [m[0][0] as f32, m[1][0] as f32, m[2][0] as f32, m[3][0] as f32],
+        [m[0][1] as f32, m[1][1] as f32, m[2][1] as f32, m[3][1] as f32],
+        [m[0][2] as f32, m[1][2] as f32, m[2][2] as f32, m[3][2] as f32],
+    ]
+}
+
+pub(crate) fn bone_to_mat4d(b: &BoneMatrix) -> Mat4d {
+    [
+        [f64::from(b[0][0]), f64::from(b[1][0]), f64::from(b[2][0]), 0.0],
+        [f64::from(b[0][1]), f64::from(b[1][1]), f64::from(b[2][1]), 0.0],
+        [f64::from(b[0][2]), f64::from(b[1][2]), f64::from(b[2][2]), 0.0],
+        [f64::from(b[0][3]), f64::from(b[1][3]), f64::from(b[2][3]), 1.0],
+    ]
+}
+
+/// Composes `T * R * S` in `f64` (column-major).
+pub(crate) fn trs_to_mat4d(t: Vec3, r: Turn, s: Vec3) -> Mat4d {
+    let [qx, qy, qz, qw] = r.map(f64::from);
+    let len = (qx * qx + qy * qy + qz * qz + qw * qw).sqrt();
+    let (x, y, z, w) = if len > 1e-20 {
+        (qx / len, qy / len, qz / len, qw / len)
+    } else {
+        (0.0, 0.0, 0.0, 1.0)
+    };
+    let (xx, yy, zz) = (x * x, y * y, z * z);
+    let (xy, xz, yz) = (x * y, x * z, y * z);
+    let (wx, wy, wz) = (w * x, w * y, w * z);
+    let [sx, sy, sz] = s.map(f64::from);
+    let [tx, ty, tz] = t.map(f64::from);
+    [
+        [(1.0 - 2.0 * (yy + zz)) * sx, (2.0 * (xy + wz)) * sx, (2.0 * (xz - wy)) * sx, 0.0],
+        [(2.0 * (xy - wz)) * sy, (1.0 - 2.0 * (xx + zz)) * sy, (2.0 * (yz + wx)) * sy, 0.0],
+        [(2.0 * (xz + wy)) * sz, (2.0 * (yz - wx)) * sz, (1.0 - 2.0 * (xx + yy)) * sz, 0.0],
+        [tx, ty, tz, 1.0],
+    ]
+}
+
+/// Multiplies two affine [`BoneMatrix`] transforms: `a * b`.
+pub fn mul_bone(a: &BoneMatrix, b: &BoneMatrix) -> BoneMatrix {
+    mat4d_to_bone(&mul_d(&bone_to_mat4d(a), &bone_to_mat4d(b)))
+}
+
+/// Builds a rigid orthonormal [`BoneMatrix`] from an origin, a primary Z axis direction (`tip - origin`),
+/// and a secondary X hint direction (orthogonalized against Z; Y = Z x X).
+///
+/// Falls back to an arbitrary perpendicular axis if `secondary` is parallel to `primary`.
+pub fn frame_from_axes(origin: Vec3, primary_z: Vec3, secondary_x: Vec3) -> BoneMatrix {
+    let z_len = dot(primary_z, primary_z).sqrt();
+    let z = if z_len > 1e-12 && z_len.is_finite() {
+        primary_z.map(|v| v / z_len)
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+    let proj = dot(secondary_x, z);
+    let raw_x = [
+        secondary_x[0] - z[0] * proj,
+        secondary_x[1] - z[1] * proj,
+        secondary_x[2] - z[2] * proj,
+    ];
+    let x_len = dot(raw_x, raw_x).sqrt();
+    let x = if x_len > 1e-8 && x_len.is_finite() {
+        raw_x.map(|v| v / x_len)
+    } else {
+        let fallback = if z[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+        normalize(cross(fallback, z))
+    };
+    let y = cross(z, x);
+    [
+        [x[0], y[0], z[0], origin[0]],
+        [x[1], y[1], z[1], origin[1]],
+        [x[2], y[2], z[2], origin[2]],
+    ]
+}
+
+/// Inverts a rigid orthonormal [`BoneMatrix`] (rotation + translation).
+pub fn invert_rigid(b: &BoneMatrix) -> BoneMatrix {
+    let t = [b[0][3], b[1][3], b[2][3]];
+    let r = [
+        [b[0][0], b[1][0], b[2][0]],
+        [b[0][1], b[1][1], b[2][1]],
+        [b[0][2], b[1][2], b[2][2]],
+    ];
+    [
+        [r[0][0], r[0][1], r[0][2], -dot(r[0], t)],
+        [r[1][0], r[1][1], r[1][2], -dot(r[1], t)],
+        [r[2][0], r[2][1], r[2][2], -dot(r[2], t)],
+    ]
+}
+
+/// Extracts the unit quaternion `[x, y, z, w]` from the upper-left 3x3 rotation of a rigid [`BoneMatrix`].
+pub fn bone_rotation(b: &BoneMatrix) -> Turn {
+    let m00 = f64::from(b[0][0]);
+    let m01 = f64::from(b[0][1]);
+    let m02 = f64::from(b[0][2]);
+    let m10 = f64::from(b[1][0]);
+    let m11 = f64::from(b[1][1]);
+    let m12 = f64::from(b[1][2]);
+    let m20 = f64::from(b[2][0]);
+    let m21 = f64::from(b[2][1]);
+    let m22 = f64::from(b[2][2]);
+    let trace = m00 + m11 + m22;
+    let (x, y, z, w) = if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0;
+        ((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s)
+    } else if m00 > m11 && m00 > m22 {
+        let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
+        (0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s)
+    } else if m11 > m22 {
+        let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
+        ((m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s)
+    } else {
+        let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
+        ((m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s)
+    };
+    let len = (x * x + y * y + z * z + w * w).sqrt();
+    if len > 1e-20 {
+        [(x / len) as f32, (y / len) as f32, (z / len) as f32, (w / len) as f32]
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+}
+
+fn hermite_vec3(v0: Vec3, b0: Vec3, v1: Vec3, a1: Vec3, dt: f32, s: f32) -> Vec3 {
+    let s2 = s * s;
+    let s3 = s2 * s;
+    let h00 = 2.0 * s3 - 3.0 * s2 + 1.0;
+    let h10 = s3 - 2.0 * s2 + s;
+    let h01 = -2.0 * s3 + 3.0 * s2;
+    let h11 = s3 - s2;
+    std::array::from_fn(|i| h00 * v0[i] + h10 * dt * b0[i] + h01 * v1[i] + h11 * dt * a1[i])
+}
+
+fn hermite_quat(v0: Turn, b0: Turn, v1: Turn, a1: Turn, dt: f32, s: f32) -> Turn {
+    let s2 = s * s;
+    let s3 = s2 * s;
+    let h00 = 2.0 * s3 - 3.0 * s2 + 1.0;
+    let h10 = s3 - 2.0 * s2 + s;
+    let h01 = -2.0 * s3 + 3.0 * s2;
+    let h11 = s3 - s2;
+    let q: [f32; 4] = std::array::from_fn(|i| h00 * v0[i] + h10 * dt * b0[i] + h01 * v1[i] + h11 * dt * a1[i]);
+    let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    if len > 1e-20 && len.is_finite() {
+        q.map(|x| x / len)
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+}
+
+fn key_segment(times: &[f32], t: f32) -> (usize, usize, f32, f32) {
+    if times.len() <= 1 || t <= times[0] {
+        return (0, 0, 0.0, 0.0);
+    }
+    let last = times.len() - 1;
+    if t >= times[last] {
+        return (last, last, 0.0, 0.0);
+    }
+    let next = times.partition_point(|&key| key <= t).min(last);
+    let prev = next.saturating_sub(1);
+    let dt = times[next] - times[prev];
+    let s = if dt > 0.0 { ((t - times[prev]) / dt).clamp(0.0, 1.0) } else { 0.0 };
+    (prev, next, dt, s)
+}
+
+impl Channel {
+    fn sample_vec3(values: &[Vec3], times: &[f32], interpolation: Interpolation, t: f32) -> Vec3 {
+        let (i0, i1, dt, s) = key_segment(times, t);
+        match interpolation {
+            Interpolation::Step => values[i0],
+            Interpolation::Linear => {
+                if i0 == i1 {
+                    values[i0]
+                } else {
+                    std::array::from_fn(|k| values[i0][k] + (values[i1][k] - values[i0][k]) * s)
+                }
+            }
+            Interpolation::CubicSpline => {
+                if i0 == i1 {
+                    values[3 * i0 + 1]
+                } else {
+                    hermite_vec3(values[3 * i0 + 1], values[3 * i0 + 2], values[3 * i1 + 1], values[3 * i1], dt, s)
+                }
+            }
+        }
+    }
+
+    fn sample_quat(values: &[Turn], times: &[f32], interpolation: Interpolation, t: f32) -> Turn {
+        let (i0, i1, dt, s) = key_segment(times, t);
+        match interpolation {
+            Interpolation::Step => values[i0],
+            Interpolation::Linear => {
+                if i0 == i1 {
+                    values[i0]
+                } else {
+                    slerp(values[i0], values[i1], s)
+                }
+            }
+            Interpolation::CubicSpline => {
+                if i0 == i1 {
+                    let q = values[3 * i0 + 1];
+                    let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+                    if len > 1e-20 { q.map(|x| x / len) } else { [0.0, 0.0, 0.0, 1.0] }
+                } else {
+                    hermite_quat(values[3 * i0 + 1], values[3 * i0 + 2], values[3 * i1 + 1], values[3 * i1], dt, s)
+                }
+            }
+        }
+    }
+}
+
+impl Skeleton {
+    /// Skinning matrices (`world[joint] * inverse_bind[joint]`) for the file's default rest pose.
+    pub fn rest_bones(&self) -> Vec<BoneMatrix> {
+        let locals: Vec<Mat4d> = self
+            .nodes
+            .iter()
+            .map(|node| match node.matrix {
+                Some(m) => m.map(|col| col.map(f64::from)),
+                None => trs_to_mat4d(node.translation, node.rotation, node.scale),
+            })
+            .collect();
+        self.bones_from_locals(&locals)
+    }
+
+    /// Evaluates clip `clip_index` at `time_seconds` into per-joint skinning matrices.
+    ///
+    /// When `looping` is true and the clip has positive duration, `time_seconds` wraps modulo `duration`.
+    /// If `clip_index` is out of range, returns [`Skeleton::rest_bones`].
+    pub fn bones_at(&self, clip_index: usize, time_seconds: f32, looping: bool) -> Vec<BoneMatrix> {
+        let Some(clip) = self.clips.get(clip_index) else {
+            return self.rest_bones();
+        };
+        let t = if looping && clip.duration > 0.0 {
+            time_seconds.rem_euclid(clip.duration)
+        } else {
+            time_seconds.clamp(0.0, clip.duration.max(0.0))
+        };
+        let mut trs: Vec<(Vec3, Turn, Vec3, bool)> = self
+            .nodes
+            .iter()
+            .map(|node| (node.translation, node.rotation, node.scale, false))
+            .collect();
+        for channel in &clip.channels {
+            let idx = channel.node as usize;
+            if idx >= trs.len() || channel.times.is_empty() {
+                continue;
+            }
+            trs[idx].3 = true;
+            match &channel.values {
+                Track::Translation(vals) => {
+                    trs[idx].0 = Channel::sample_vec3(vals, &channel.times, channel.interpolation, t);
+                }
+                Track::Rotation(vals) => {
+                    trs[idx].1 = Channel::sample_quat(vals, &channel.times, channel.interpolation, t);
+                }
+                Track::Scale(vals) => {
+                    trs[idx].2 = Channel::sample_vec3(vals, &channel.times, channel.interpolation, t);
+                }
+            }
+        }
+        let locals: Vec<Mat4d> = self
+            .nodes
+            .iter()
+            .zip(trs)
+            .map(|(node, (tr, rot, sc, animated))| {
+                if !animated
+                    && let Some(m) = node.matrix
+                {
+                    m.map(|col| col.map(f64::from))
+                } else {
+                    trs_to_mat4d(tr, rot, sc)
+                }
+            })
+            .collect();
+        self.bones_from_locals(&locals)
+    }
+
+    /// Computes skinning matrices from explicit world-space transforms for each joint in engine axes.
+    pub fn bones_from_world(&self, joint_worlds: &[BoneMatrix]) -> Vec<BoneMatrix> {
+        self.joints
+            .iter()
+            .enumerate()
+            .map(|(j, joint)| {
+                let world = joint_worlds.get(j).copied().unwrap_or(IDENTITY_BONE);
+                mul_bone(&world, &joint.inverse_bind)
+            })
+            .collect()
+    }
+
+    fn bones_from_locals(&self, locals: &[Mat4d]) -> Vec<BoneMatrix> {
+        let mut worlds = vec![ONE_D; self.nodes.len()];
+        for (i, node) in self.nodes.iter().enumerate() {
+            worlds[i] = match node.parent {
+                Some(parent) => mul_d(&worlds[parent as usize], &locals[i]),
+                None => locals[i],
+            };
+        }
+        self.joints
+            .iter()
+            .map(|joint| {
+                let inv = bone_to_mat4d(&joint.inverse_bind);
+                mat4d_to_bone(&mul_d(&worlds[joint.node as usize], &inv))
+            })
+            .collect()
+    }
+
+    /// Plain (CPU) linear-blend skinning of all corners by `bones`.
+    ///
+    /// Matches the GPU skinning pass formula: 4-bone affine blend for positions and cofactor of the blended 3x3
+    /// for normals (exact under non-uniform scale and reflection).
+    pub fn skin(&self, bones: &[BoneMatrix]) -> Skinned {
+        let n = self.rest_places.len();
+        let mut places = Vec::with_capacity(n);
+        let mut normals = Vec::with_capacity(n);
+        for i in 0..n {
+            let w = self.weights[i];
+            let sum = w.weights[0] + w.weights[1] + w.weights[2] + w.weights[3];
+            if sum <= 0.0 {
+                places.push(self.rest_places[i]);
+                normals.push(self.rest_normals[i]);
+                continue;
+            }
+            let mut m = [[0.0f32; 4]; 3];
+            for k in 0..4 {
+                let wk = w.weights[k];
+                if wk != 0.0 {
+                    let b = bones.get(usize::from(w.joints[k])).copied().unwrap_or(IDENTITY_BONE);
+                    for r in 0..3 {
+                        for c in 0..4 {
+                            m[r][c] += b[r][c] * wk;
+                        }
+                    }
+                }
+            }
+            let p = self.rest_places[i];
+            let place = [
+                m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * p[2] + m[0][3],
+                m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2] + m[1][3],
+                m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2] + m[2][3],
+            ];
+            let r0 = [m[0][0], m[0][1], m[0][2]];
+            let r1 = [m[1][0], m[1][1], m[1][2]];
+            let r2 = [m[2][0], m[2][1], m[2][2]];
+            let c0 = cross(r1, r2);
+            let c1 = cross(r2, r0);
+            let c2 = cross(r0, r1);
+            let sign = if dot(r0, c0) < 0.0 { -1.0 } else { 1.0 };
+            let rn = self.rest_normals[i];
+            let raw_n = [sign * dot(c0, rn), sign * dot(c1, rn), sign * dot(c2, rn)];
+            let len = dot(raw_n, raw_n).sqrt();
+            let normal = if len > 1e-20 && len.is_finite() {
+                [raw_n[0] / len, raw_n[1] / len, raw_n[2] / len]
+            } else {
+                self.rest_normals[i]
+            };
+            places.push(place);
+            normals.push(normal);
+        }
+        Skinned { places, normals }
+    }
+
+    /// Finds a clip by exact name (case-sensitive, then case-insensitive fallback).
+    pub fn clip_index(&self, name: &str) -> Option<usize> {
+        self.clips
+            .iter()
+            .position(|clip| clip.name == name)
+            .or_else(|| self.clips.iter().position(|clip| clip.name.eq_ignore_ascii_case(name)))
+    }
+}

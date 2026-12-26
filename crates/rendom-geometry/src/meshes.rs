@@ -1,11 +1,11 @@
-//! Meshes of triangles on the card, each different one once.
+//! Meshes of triangles on the card, each different one once (and each skinned instance with its own posed corners and BLAS).
 
 use crate::world::{World, refused};
 use bytemuck::{Pod, Zeroable};
 use rendom_core::Tick;
 use rendom_core::math::Vec3;
 use rendom_gpu::{Accel, Buffer, Device, Mesh as Triangles, Result};
-use rendom_mesh::{Beyond, Mesh, Picture};
+use rendom_mesh::{Beyond, BoneMatrix, Mesh, Picture, Skeleton};
 
 /// The buffers of mesh.slang in rendom-core and of world.slang, in the order of [`Meshes::buffers`]. The passes that place instances read
 /// the first two.
@@ -24,6 +24,71 @@ struct MeshRest {
     asks: u32,
 }
 
+/// Push constants for `skin.slang`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct SkinParams {
+    pub middle: Vec3,
+    pub count: u32,
+    pub size: Vec3,
+    pub first_rest: u32,
+    pub first_out: u32,
+    pub first_bone: u32,
+    pub _pad: [u32; 2],
+}
+
+/// Matches `SkinWeight` in `skin.slang` (32 bytes, 16-byte aligned).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuSkinWeight {
+    joints: [u32; 4],
+    weights: [f32; 4],
+}
+
+/// One skinned instance (actor) sharing bind-pose buffers with any other actor using the same model,
+/// while owning its own posed corners slice and dynamic BLAS.
+pub(crate) struct SkinnedActor {
+    pub middle: Vec3,
+    pub size: Vec3,
+    pub corner_count: u32,
+    pub first_rest: u32,
+    pub first_out: u32,
+    pub first_bone: u32,
+    pub blas_corners: Buffer,
+    pub blas: Accel,
+    pub skeleton: Skeleton,
+}
+
+/// Shared bind-pose buffers and per-actor dynamic state for all skinned meshes in the world.
+pub(crate) struct Skinning {
+    /// `[rest_places, rest_normals, skin_weights]`, uploaded once per unique skinned model.
+    pub rest_buffers: [Buffer; 3],
+    pub actors: Vec<SkinnedActor>,
+    pub total_bones: u32,
+}
+
+impl Skinning {
+    pub fn bytes(&self) -> u64 {
+        let rest: u64 = self.rest_buffers.iter().map(Buffer::size).sum();
+        let actors: u64 = self.actors.iter().map(|a| a.blas_corners.size()).sum();
+        rest + actors
+    }
+
+    /// Evaluates default bone matrices (clip 0 looping if present, else rest pose) for all actors at `tick`.
+    pub fn default_bones(&self, tick: Tick) -> Vec<BoneMatrix> {
+        let t = tick.0 as f32 / 48_000.0;
+        let mut all = Vec::with_capacity(self.total_bones as usize);
+        for actor in &self.actors {
+            if actor.skeleton.clips.is_empty() {
+                all.extend(actor.skeleton.rest_bones());
+            } else {
+                all.extend(actor.skeleton.bones_at(0, t, true));
+            }
+        }
+        all
+    }
+}
+
 /// The buffers of what pictures cut out, in the order of [`Cuts::buffers`]. Only trace and shadow read them.
 pub(crate) const CUT_NAMES: [&str; 4] = ["cut_meshes", "cut_parts", "cut_uv", "cut_dots"];
 
@@ -39,17 +104,22 @@ struct Patterns {
 }
 
 impl Patterns {
-    fn new(gpu: &Device, known: &[&Mesh]) -> Result<Option<Self>> {
-        if !known.iter().any(|mesh| !mesh.patterns.is_empty()) {
+    fn new(gpu: &Device, entries: &[&Mesh]) -> Result<Option<Self>> {
+        if !entries.iter().any(|mesh| !mesh.patterns.is_empty()) {
             return Ok(None);
         }
-        let mut first: Vec<u32> = Vec::with_capacity(known.len());
+        let mut first: Vec<u32> = Vec::with_capacity(entries.len());
         let mut all: Vec<Vec3> = Vec::new();
-        for mesh in known {
+        let mut seen: Vec<(*const Mesh, u32)> = Vec::new();
+        for mesh in entries {
             if mesh.patterns.is_empty() {
                 first.push(NO_PATTERNS);
+            } else if let Some(&(_, offset)) = seen.iter().find(|(ptr, _)| std::ptr::eq(*ptr, *mesh)) {
+                first.push(offset);
             } else {
-                first.push(all.len() as u32);
+                let offset = all.len() as u32;
+                seen.push((std::ptr::from_ref(*mesh), offset));
+                first.push(offset);
                 all.extend_from_slice(&mesh.patterns);
             }
         }
@@ -113,13 +183,18 @@ fn dots_of(all: &mut Vec<u8>, picture: &Picture, share: f32, cut: f32) -> u32 {
 }
 
 impl Cuts {
-    fn new(gpu: &Device, known: &[&Mesh]) -> Result<Option<Self>> {
-        if !known.iter().any(|mesh| mesh.parts.iter().any(|part| part.cut)) {
+    fn new(gpu: &Device, entries: &[&Mesh], first_triangles: &[u32]) -> Result<Option<Self>> {
+        if !entries.iter().any(|mesh| mesh.parts.iter().any(|part| part.cut)) {
             return Ok(None);
         }
         let (mut meshes, mut parts) = (Vec::new(), Vec::<CutPart>::new());
-        let (mut uv, mut dots, mut first_triangle) = (Vec::new(), Vec::<u8>::new(), 0);
-        for mesh in known {
+        let (mut uv, mut dots) = (Vec::new(), Vec::<u8>::new());
+        let mut seen: Vec<(*const Mesh, CutMesh)> = Vec::new();
+        for (mesh, &first_triangle) in entries.iter().zip(first_triangles) {
+            if let Some(&(_, cached)) = seen.iter().find(|(ptr, _)| std::ptr::eq(*ptr, *mesh)) {
+                meshes.push(cached);
+                continue;
+            }
             let first_part = parts.len() as u32;
             // each material once, however many parts have it
             let mut done: Vec<(u32, CutPart)> = Vec::new();
@@ -142,11 +217,12 @@ impl Cuts {
                 parts.push(CutPart { first: part.first, ..own });
             }
             let count = parts.len() as u32 - first_part;
-            meshes.push(CutMesh { first_triangle, first_uv: uv.len() as u32, first_part, parts: count });
+            let entry = CutMesh { first_triangle, first_uv: uv.len() as u32, first_part, parts: count };
             if count > 0 {
                 uv.extend(mesh.corners.iter().map(|corner| corner.uv));
             }
-            first_triangle += mesh.triangles.len() as u32;
+            seen.push((std::ptr::from_ref(*mesh), entry));
+            meshes.push(entry);
         }
         dots.resize(dots.len().next_multiple_of(4), 0);
         Ok(Some(Self {
@@ -162,16 +238,18 @@ impl Cuts {
 
 pub(crate) struct Meshes {
     pub buffers: [Buffer; 6],
-    /// One ray structure for each, and one for each moment of a mesh that changes.
+    /// One ray structure for each static form and one dynamic structure for each skinned actor.
     pub shapes: Vec<Accel>,
     /// What `meshes` holds at the end of the film.
     last: Vec<MeshRest>,
-    /// The meshes that change: their number, and from which tick on they are which of these.
+    /// The meshes that change by baked moments: their number, and from which tick on they are which of these.
     changing: Vec<(usize, Vec<(Tick, MeshRest)>)>,
     cuts: Option<Cuts>,
     patterns: Option<Patterns>,
-    /// The number of each mesh of the world: the address where it lies, counted from 0.
-    known: Vec<*const Mesh>,
+    /// Skinned actors and their shared bind-pose buffers, if any mesh carries a skeleton.
+    pub skinning: Option<Skinning>,
+    /// The `&Mesh` behind each entry of `meshes` (static deduplicated; one entry per skinned actor).
+    entries: Vec<*const Mesh>,
 }
 
 /// A direction in two times 16 bits: folded onto an octahedron and that laid flat. No direction is off by more than
@@ -208,41 +286,73 @@ fn unit(mesh: &Mesh) -> Vec<Vec3> {
     mesh.corners.iter().map(|corner| into(corner.place)).collect()
 }
 
+/// Shared static data uploaded once per unique skinned `&Mesh`.
+struct SharedSkinned {
+    ptr: *const Mesh,
+    first_triangle: u32,
+    first_colour: u32,
+    first_rest: u32,
+    blas_indices: Buffer,
+}
+
 impl Meshes {
-    /// `None`: the world has no meshes. Waits until the card has built them.
+    /// `None`: the world has no meshes. Waits until the card has built static meshes.
     pub fn new(gpu: &Device, world: &World) -> Result<Option<Self>> {
         let of_models = world.models.iter().flat_map(|model| &model.pieces);
         let all = || world.pieces.iter().chain(of_models.clone());
-        let mut known: Vec<&Mesh> = Vec::new();
+        // Entries in `meshes`: static meshes deduplicated by pointer; each skinned object gets its own actor entry.
+        let mut entries: Vec<&Mesh> = Vec::new();
         let mut of: Vec<u32> = Vec::new();
         for pieces in all() {
             let number = pieces.shapes.mesh.map_or(0, |mesh| {
-                let place = known.iter().position(|old| std::ptr::eq(*old, mesh));
-                place.unwrap_or_else(|| {
-                    known.push(mesh);
-                    known.len() - 1
-                }) as u32
-                    + 1
+                if mesh.skeleton.is_some() {
+                    entries.push(mesh);
+                    entries.len() as u32
+                } else {
+                    let place = entries
+                        .iter()
+                        .position(|old| old.skeleton.is_none() && std::ptr::eq(*old, mesh));
+                    place.unwrap_or_else(|| {
+                        entries.push(mesh);
+                        entries.len() - 1
+                    }) as u32
+                        + 1
+                }
             });
             of.resize(of.len() + pieces.rest.len(), number);
         }
-        if known.is_empty() {
+        if entries.is_empty() {
             return Ok(None);
         }
-        let (corners, triangles) = known.iter().fold((0, 0), |(c, t), mesh| (c + mesh.corners.len(), t + mesh.triangles.len()));
-        // the card counts the bytes of a buffer in 32 bits
-        if triangles.max(corners) * 12 > u32::MAX as usize {
+        // Check 32-bit buffer limits (accounting for shared triangles across skinned actors).
+        let mut unique_tris = 0usize;
+        let mut seen_ptrs: Vec<*const Mesh> = Vec::new();
+        for mesh in &entries {
+            if !seen_ptrs.iter().any(|p| std::ptr::eq(*p, *mesh)) {
+                seen_ptrs.push(std::ptr::from_ref(*mesh));
+                unique_tris += mesh.triangles.len();
+            }
+        }
+        let total_corners: usize = entries.iter().map(|m| m.corners.len()).sum();
+        if unique_tris.max(total_corners) * 12 > u32::MAX as usize {
             return refused(
                 "mesh.too_many",
-                format!("{} different meshes with {triangles} triangles together", known.len()),
-                "Use simpler files, or draw one mesh many times: copies cost no triangles.",
+                format!("{} meshes with {unique_tris} triangles and {total_corners} corners together", entries.len()),
+                "Use simpler files, or draw one static mesh many times: copies cost no triangles.",
             );
         }
-        let mut meshes = Vec::new();
-        for (n, mesh) in known.iter().enumerate() {
+
+        // Build static compacted BLASes in one batch (bit-identical to before when no skinned meshes exist).
+        let mut static_to_pack = Vec::new();
+        let mut static_entry_counts: Vec<(usize, usize)> = Vec::new();
+        for (n, mesh) in entries.iter().enumerate() {
+            if mesh.skeleton.is_some() {
+                continue;
+            }
             let corners = unit(mesh);
-            for [first, count, solid] in mesh.forms() {
-                // each moment has its own corners, one behind the other
+            let forms = mesh.forms();
+            static_entry_counts.push((n, forms.len()));
+            for [first, count, solid] in forms {
                 let own = &mesh.triangles[first as usize..(first + count) as usize];
                 let low = own.iter().flatten().copied().min().unwrap_or(0);
                 let high = own.iter().flatten().copied().max().unwrap_or(0);
@@ -254,46 +364,160 @@ impl Meshes {
                     triangles: solid,
                     asked: count - solid,
                 };
-                meshes.push((format!("mesh {n}"), shape));
+                static_to_pack.push((format!("mesh {n}"), shape));
             }
         }
-        let shapes = gpu.packed_meshes(meshes)?;
-        let (mut first_triangle, mut first_corner) = (0, 0);
+        let packed_shapes = if static_to_pack.is_empty() {
+            Vec::new()
+        } else {
+            gpu.packed_meshes(static_to_pack)?
+        };
+        let mut packed_iter = packed_shapes.iter();
+        let mut shapes: Vec<Accel> = packed_shapes.clone();
+
+        // Assemble shared buffers + per-actor dynamic BLASes & skinning metadata.
+        let mut triangles: Vec<[u32; 3]> = Vec::new();
+        let mut corners: Vec<Vec3> = Vec::new();
+        let mut normals: Vec<u32> = Vec::new();
         let mut colours: Vec<u32> = Vec::new();
-        let (mut last, mut changing) = (Vec::new(), Vec::new());
-        let mut built = shapes.iter();
-        for (number, mesh) in known.iter().enumerate() {
-            let coloured = mesh.corners.iter().any(|corner| corner.colour[..3] != [1.0; 3]);
-            let first_colour = if coloured { colours.len() as u32 } else { NO_COLOURS };
-            if coloured {
-                colours.extend(mesh.corners.iter().map(|corner| pack(corner.colour)));
-            }
-            let forms: Vec<MeshRest> = mesh
-                .forms()
-                .into_iter()
-                .zip(built.by_ref())
-                .map(|([first, count, solid], shape)| MeshRest {
-                    shape: shape.address(),
-                    first_triangle: first_triangle + first,
-                    first_corner,
+        let mut last: Vec<MeshRest> = Vec::new();
+        let mut changing: Vec<(usize, Vec<(Tick, MeshRest)>)> = Vec::new();
+        let mut first_triangles: Vec<u32> = Vec::with_capacity(entries.len());
+
+        let mut shared_skinned: Vec<SharedSkinned> = Vec::new();
+        let mut rest_places: Vec<Vec3> = Vec::new();
+        let mut rest_normals: Vec<Vec3> = Vec::new();
+        let mut skin_weights: Vec<GpuSkinWeight> = Vec::new();
+        let mut actors: Vec<SkinnedActor> = Vec::new();
+        let mut total_bones: u32 = 0;
+
+        for (number, mesh) in entries.iter().enumerate() {
+            if let Some(skel) = &mesh.skeleton {
+                let shared_idx = if let Some(idx) = shared_skinned.iter().position(|s| std::ptr::eq(s.ptr, *mesh)) {
+                    idx
+                } else {
+                    let first_triangle = triangles.len() as u32;
+                    triangles.extend_from_slice(&mesh.triangles);
+                    let coloured = mesh.corners.iter().any(|corner| corner.colour[..3] != [1.0; 3]);
+                    let first_colour = if coloured { colours.len() as u32 } else { NO_COLOURS };
+                    if coloured {
+                        colours.extend(mesh.corners.iter().map(|corner| pack(corner.colour)));
+                    }
+                    let first_rest = rest_places.len() as u32;
+                    rest_places.extend_from_slice(&skel.rest_places);
+                    rest_normals.extend_from_slice(&skel.rest_normals);
+                    skin_weights.extend(skel.weights.iter().map(|w| GpuSkinWeight {
+                        joints: w.joints.map(u32::from),
+                        weights: w.weights,
+                    }));
+                    let blas_indices = gpu.upload("triangles of skinned mesh", &mesh.triangles)?;
+                    shared_skinned.push(SharedSkinned {
+                        ptr: std::ptr::from_ref(*mesh),
+                        first_triangle,
+                        first_colour,
+                        first_rest,
+                        blas_indices,
+                    });
+                    shared_skinned.len() - 1
+                };
+                let shared = &shared_skinned[shared_idx];
+                let first_out = corners.len() as u32;
+                let init_corners = unit(mesh);
+                corners.extend_from_slice(&init_corners);
+                normals.extend(mesh.corners.iter().map(|c| fold(c.normal)));
+
+                let [_, count, solid] = mesh.forms()[0];
+                let blas_corners = gpu.upload(&format!("skinned corners {number}"), &init_corners)?;
+                let blas = gpu.dynamic_mesh_accel(
+                    &format!("skinned mesh {number}"),
+                    Triangles {
+                        corners: blas_corners.clone(),
+                        corner_count: mesh.corners.len() as u32,
+                        indices: shared.blas_indices.clone(),
+                        triangles: solid,
+                        asked: count - solid,
+                    },
+                )?;
+                let rest = MeshRest {
+                    shape: blas.address(),
+                    first_triangle: shared.first_triangle,
+                    first_corner: first_out,
                     size: size(mesh),
-                    first_colour,
+                    first_colour: shared.first_colour,
                     solid,
                     asks: u32::from(solid < count),
-                })
-                .collect();
-            last.push(*forms.last().expect("each mesh has a form"));
-            if forms.len() > 1 {
-                changing.push((number, mesh.ticks().into_iter().zip(forms).collect()));
+                };
+                last.push(rest);
+                first_triangles.push(shared.first_triangle);
+                shapes.push(blas.clone());
+
+                let bone_count = skel.joints.len() as u32;
+                actors.push(SkinnedActor {
+                    middle: mesh.middle(),
+                    size: size(mesh),
+                    corner_count: mesh.corners.len() as u32,
+                    first_rest: shared.first_rest,
+                    first_out,
+                    first_bone: total_bones,
+                    blas_corners,
+                    blas,
+                    skeleton: skel.clone(),
+                });
+                total_bones += bone_count;
+            } else {
+                let first_triangle = triangles.len() as u32;
+                let first_corner = corners.len() as u32;
+                triangles.extend_from_slice(&mesh.triangles);
+                corners.extend(unit(mesh));
+                normals.extend(mesh.corners.iter().map(|c| fold(c.normal)));
+
+                let coloured = mesh.corners.iter().any(|corner| corner.colour[..3] != [1.0; 3]);
+                let first_colour = if coloured { colours.len() as u32 } else { NO_COLOURS };
+                if coloured {
+                    colours.extend(mesh.corners.iter().map(|corner| pack(corner.colour)));
+                }
+                let forms: Vec<MeshRest> = mesh
+                    .forms()
+                    .into_iter()
+                    .zip(packed_iter.by_ref())
+                    .map(|([first, count, solid], shape)| MeshRest {
+                        shape: shape.address(),
+                        first_triangle: first_triangle + first,
+                        first_corner,
+                        size: size(mesh),
+                        first_colour,
+                        solid,
+                        asks: u32::from(solid < count),
+                    })
+                    .collect();
+                last.push(*forms.last().expect("each mesh has a form"));
+                first_triangles.push(first_triangle);
+                if forms.len() > 1 {
+                    changing.push((number, mesh.ticks().into_iter().zip(forms).collect()));
+                }
             }
-            first_triangle += mesh.triangles.len() as u32;
-            first_corner += mesh.corners.len() as u32;
         }
         // a buffer cannot be empty
         colours.resize(colours.len().max(1), 0);
-        let corners: Vec<Vec3> = known.iter().flat_map(|mesh| unit(mesh)).collect();
-        let normals: Vec<u32> = known.iter().flat_map(|mesh| &mesh.corners).map(|c| fold(c.normal)).collect();
-        let triangles: Vec<[u32; 3]> = known.iter().flat_map(|mesh| &mesh.triangles).copied().collect();
+        let skinning = if actors.is_empty() {
+            None
+        } else {
+            let mut commands = gpu.commands()?;
+            for actor in &actors {
+                commands.build(&actor.blas, None)?;
+            }
+            let work = gpu.submit(commands)?;
+            gpu.wait(&work, "build skinned meshes at rest")?;
+            Some(Skinning {
+                rest_buffers: [
+                    gpu.upload("bind places of skinned meshes", &rest_places)?,
+                    gpu.upload("bind normals of skinned meshes", &rest_normals)?,
+                    gpu.upload("bone weights of skinned meshes", &skin_weights)?,
+                ],
+                actors,
+                total_bones,
+            })
+        };
         Ok(Some(Self {
             buffers: [
                 gpu.upload("mesh of each piece", &of)?,
@@ -306,9 +530,10 @@ impl Meshes {
             shapes,
             last,
             changing,
-            cuts: Cuts::new(gpu, &known)?,
-            patterns: Patterns::new(gpu, &known)?,
-            known: known.into_iter().map(std::ptr::from_ref).collect(),
+            cuts: Cuts::new(gpu, &entries, &first_triangles)?,
+            patterns: Patterns::new(gpu, &entries)?,
+            skinning,
+            entries: entries.into_iter().map(std::ptr::from_ref).collect(),
         }))
     }
 
@@ -323,7 +548,17 @@ impl Meshes {
     }
 
     pub fn number(&self, mesh: &Mesh) -> Option<usize> {
-        self.known.iter().position(|old| std::ptr::eq(*old, mesh))
+        self.entries.iter().position(|old| std::ptr::eq(*old, mesh))
+    }
+
+    /// Every entry in `meshes`, in buffer order (for building `mesh_skins`).
+    pub fn entries(&self) -> &[*const Mesh] {
+        &self.entries
+    }
+
+    /// Are any meshes skinned?
+    pub fn has_skinned(&self) -> bool {
+        self.skinning.is_some()
     }
 
     /// What `meshes` holds at a moment: of each mesh that changes the form it has then. `None`: none of them changes.
@@ -351,7 +586,8 @@ impl Meshes {
         let structures: u64 = self.shapes.iter().map(Accel::bytes).sum();
         let cuts = self.cuts.iter().flat_map(|cuts| &cuts.buffers);
         let patterns = self.patterns.iter().flat_map(|patterns| &patterns.buffers);
-        structures + self.buffers.iter().chain(cuts).chain(patterns).map(Buffer::size).sum::<u64>()
+        let skin = self.skinning.as_ref().map_or(0, Skinning::bytes);
+        structures + skin + self.buffers.iter().chain(cuts).chain(patterns).map(Buffer::size).sum::<u64>()
     }
 }
 

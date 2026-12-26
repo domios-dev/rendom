@@ -219,10 +219,41 @@ pub(crate) fn parse(bytes: &Bytes) -> Result<Whole, Error> {
     }
     // the library looks at the places before it has asked whether they are there
     let accessors = json["accessors"].as_array().map_or(0, Vec::len) as u64;
+    let nodes = json["nodes"].as_array().map_or(0, Vec::len) as u64;
     let primitives = json["meshes"].as_array().into_iter().flatten().filter_map(|mesh| mesh["primitives"].as_array());
     for place in primitives.flatten().filter_map(|one| one["attributes"]["POSITION"].as_u64()) {
         if place >= accessors {
             return Err(broken(name, format_args!("places in accessor {place}, there are {accessors}")));
+        }
+    }
+    if let Some(anims) = json.get("animations").and_then(Value::as_array) {
+        for anim in anims {
+            let samplers = anim.get("samplers").and_then(Value::as_array);
+            let sampler_count = samplers.map_or(0, Vec::len) as u64;
+            for sampler in samplers.into_iter().flatten() {
+                if sampler["input"].as_u64().is_none_or(|i| i >= accessors)
+                    || sampler["output"].as_u64().is_none_or(|i| i >= accessors)
+                {
+                    return Err(broken(name, "an animation sampler points outside its accessors"));
+                }
+                if let Some(interp) = sampler.get("interpolation")
+                    && !matches!(interp.as_str(), Some("LINEAR" | "STEP" | "CUBICSPLINE"))
+                {
+                    return Err(broken(name, "an animation sampler has an unknown interpolation"));
+                }
+            }
+            for chan in anim.get("channels").and_then(Value::as_array).into_iter().flatten() {
+                if chan["sampler"].as_u64().is_none_or(|s| s >= sampler_count) {
+                    return Err(broken(name, "an animation channel points outside its samplers"));
+                }
+                let target = &chan["target"];
+                if target["node"].as_u64().is_none_or(|n| n >= nodes) {
+                    return Err(broken(name, "an animation channel targets no valid node"));
+                }
+                if !matches!(target["path"].as_str(), Some("translation" | "rotation" | "scale" | "weights")) {
+                    return Err(broken(name, "an animation channel targets an unknown property"));
+                }
+            }
         }
     }
     // what a picture is, its bytes tell; the library wants to be told

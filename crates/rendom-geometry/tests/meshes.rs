@@ -51,6 +51,7 @@ fn skin(across: u32, down: u32, at: impl Fn(f32, f32) -> Vec3) -> Mesh {
         bounds: [[f32::MAX; 3], [f32::MIN; 3]],
         moments: Vec::new(),
         patterns: Vec::new(),
+        skeleton: None,
         ignored: Vec::new(),
     };
     for (row, column) in (0..=down).flat_map(|row| (0..=across).map(move |column| (row, column))) {
@@ -589,4 +590,172 @@ fn what_a_picture_cuts_out_lets_rays_through() {
     println!("far: {held} of {share}");
     assert!((held - share).abs() < 0.02, "{held} {share}");
     assert!(hits.iter().zip(&free).all(|(hit, free)| (*free == 0) == (hit.distance >= 0.0)));
+}
+
+/// Builds a small 2-bone skinned tube (height 2 along Z, radius 0.2) with an animation bending
+/// the upper bone by 90 degrees around +X over 1 second.
+fn two_bone_skinned_mesh() -> Mesh {
+    use rendom_mesh::{BoneNode, Channel, Clip, Interpolation, Joint, Skeleton, SkinWeight, Track, invert_rigid};
+    let mut mesh = skin(12, 16, |u, v| {
+        let a = u * std::f32::consts::TAU;
+        [0.2 * a.cos(), 0.2 * a.sin(), 2.0 * v]
+    });
+    let rest_places: Vec<Vec3> = mesh.corners.iter().map(|c| c.place).collect();
+    let rest_normals: Vec<Vec3> = mesh.corners.iter().map(|c| c.normal).collect();
+    let weights: Vec<SkinWeight> = rest_places
+        .iter()
+        .map(|p| {
+            let w1 = ((p[2] - 0.5) / 1.0).clamp(0.0, 1.0);
+            SkinWeight { joints: [0, 1, 0, 0], weights: [1.0 - w1, w1, 0.0, 0.0] }
+        })
+        .collect();
+    let nodes = vec![
+        BoneNode {
+            name: "lower".into(),
+            parent: None,
+            translation: [0.0, 0.0, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0, 1.0, 1.0],
+            matrix: None,
+        },
+        BoneNode {
+            name: "upper".into(),
+            parent: Some(0),
+            translation: [0.0, 0.0, 1.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0, 1.0, 1.0],
+            matrix: None,
+        },
+    ];
+    let ibm0 = invert_rigid(&[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]);
+    let ibm1 = invert_rigid(&[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 1.0]]);
+    let joints = vec![
+        Joint { name: "lower".into(), node: 0, inverse_bind: ibm0 },
+        Joint { name: "upper".into(), node: 1, inverse_bind: ibm1 },
+    ];
+    let s45 = (std::f32::consts::FRAC_PI_4 * 0.5).sin();
+    let c45 = (std::f32::consts::FRAC_PI_4 * 0.5).cos();
+    let s90 = (std::f32::consts::FRAC_PI_2 * 0.5).sin();
+    let c90 = (std::f32::consts::FRAC_PI_2 * 0.5).cos();
+    let clip = Clip {
+        name: "bend".into(),
+        duration: 1.0,
+        channels: vec![Channel {
+            node: 1,
+            interpolation: Interpolation::Linear,
+            times: vec![0.0, 0.5, 1.0],
+            values: Track::Rotation(vec![[0.0, 0.0, 0.0, 1.0], [s45, 0.0, 0.0, c45], [s90, 0.0, 0.0, c90]]),
+        }],
+    };
+    mesh.skeleton = Some(Skeleton { nodes, joints, rest_places, rest_normals, weights, clips: vec![clip] });
+    mesh
+}
+
+/// GPU skinning agrees with CPU `Skeleton::skin` within 0.25 mm at 20 moments, and 5 actors sharing one model
+/// in 5 different poses each meet rays at their own posed triangles.
+#[test]
+fn skinned_mesh_on_card_agrees_with_plain_version_at_20_moments() {
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let mesh = two_bone_skinned_mesh();
+    let skel = mesh.skeleton.as_ref().unwrap();
+    let rest = Table::default()
+        .with("id", Column::U32(vec![1]))
+        .with("rest_place", Column::Vec3(vec![[0.0, 0.0, 1.0]]))
+        .with("full_size", Column::Vec3(vec![mesh.size()]))
+        .pieces(ObjectId(1))
+        .unwrap();
+    let now = [rest[0].resting(0)];
+    let world = World { pieces: vec![of_mesh(&rest, &mesh)], ..World::default() };
+
+    let mut kernels = Kernels::new(&GPU, Compiler::new());
+    let mut geometry = Geometry::new(&GPU, &mut kernels, &world).unwrap();
+    let mut runner = Runner::new(&GPU);
+    let middle = mesh.middle();
+    let size = mesh.size();
+    let mut worst_err = 0.0f32;
+
+    for m in 0..20 {
+        let t = m as f32 / 19.0;
+        let tick = Tick((f64::from(t) * 48_000.0).round() as i64);
+        let bones = skel.bones_at(0, t, false);
+        let cpu = skel.skin(&bones);
+
+        let mut g = Graph::new("skin_check");
+        let mut frame = geometry.frame(&mut g, &[0]).unwrap();
+        let places = g.temp_buffer("places", PIECE_BYTES);
+        g.upload(places, &now);
+        frame.skin_bones(&mut g, &bones);
+        let moment = Moment { tick, frame: m, field: [[0.0; 3]; 2], pixel: 1e-3, values: None, lean: None };
+        frame.sample(&mut g, Some(places), moment).unwrap();
+        let corners_buf = frame.skinned_corners_buffer(0).expect("actor 0 corners");
+        let corners_id = g.buffer(&corners_buf);
+        let read_corners = g.read_back(corners_id);
+        frame.end(&mut g);
+        let done = runner.run(g).unwrap();
+        geometry.finish(&done, frame).unwrap();
+
+        let gpu_norm = done.values::<Vec3>(read_corners).unwrap();
+        assert_eq!(gpu_norm.len(), cpu.places.len());
+        for (u, want) in gpu_norm.iter().zip(&cpu.places) {
+            let got: Vec3 = std::array::from_fn(|i| middle[i] + 0.5 * u[i] * size[i]);
+            let d = sub(got, *want);
+            let err = dot(d, d).sqrt();
+            worst_err = worst_err.max(err);
+        }
+    }
+    println!("GPU vs CPU skinning worst corner error across 20 moments: {:.6} m ({:.4} mm)", worst_err, worst_err * 1000.0);
+    assert!(worst_err < 2.5e-4, "worst error {worst_err} m exceeds 0.25 mm");
+
+    // 5 actors sharing one model in 5 distinct poses
+    let mut pieces_vec = Vec::new();
+    let mut rests_owned = Vec::new();
+    for k in 0..5 {
+        let r = Table::default()
+            .with("id", Column::U32(vec![(k + 1) as u32]))
+            .with("rest_place", Column::Vec3(vec![[(k as f32 - 2.0) * 1.5, 0.0, 1.0]]))
+            .with("full_size", Column::Vec3(vec![mesh.size()]))
+            .pieces(ObjectId((k + 1) as u32))
+            .unwrap();
+        rests_owned.push(r);
+    }
+    for r in &rests_owned {
+        pieces_vec.push(of_mesh(r, &mesh));
+    }
+    let world5 = World { pieces: pieces_vec, ..World::default() };
+    let mut geo5 = Geometry::new(&GPU, &mut kernels, &world5).unwrap();
+    let now5: Vec<PieceNow> = rests_owned.iter().enumerate().map(|(i, r)| r[0].resting(i as u32)).collect();
+    let mut all_bones = Vec::new();
+    let poses = [0.0f32, 0.25, 0.5, 0.75, 1.0];
+    for &p in &poses {
+        all_bones.extend(skel.bones_at(0, p, false));
+    }
+    // Cast rays straight at each actor's bent tip (actor 0 upright at z=1.9, actor 4 bent to y=-0.9, z=1.0)
+    let mut test_rays = Vec::new();
+    for (k, &p) in poses.iter().enumerate() {
+        let cpu = skel.skin(&skel.bones_at(0, p, false));
+        let tip = *cpu.places.last().unwrap();
+        let x_off = (k as f32 - 2.0) * 1.5;
+        let target = [x_off + tip[0] - middle[0], tip[1] - middle[1], 1.0 + tip[2] - middle[2]];
+        let from = [target[0], target[1] - 3.0, target[2]];
+        test_rays.push(Ray { from, farthest: 10.0, way: [0.0, 1.0, 0.0], travelled: 0.0 });
+    }
+    let mut g = Graph::new("five_actors");
+    let mut frame = geo5.frame(&mut g, &[0; 5]).unwrap();
+    let places = g.temp_buffer("places", PIECE_BYTES * 5);
+    g.upload(places, &now5);
+    frame.skin_bones(&mut g, &all_bones);
+    let moment = Moment { tick: Tick(0), frame: 0, field: [[0.0; 3]; 2], pixel: 1e-3, values: None, lean: None };
+    frame.sample(&mut g, Some(places), moment).unwrap();
+    let rbuf = g.temp_buffer("rays", RAY_BYTES * 5);
+    g.upload(rbuf, &test_rays);
+    let hbuf = g.temp_buffer("hits", HIT_BYTES * 5);
+    frame.trace(&mut g, rbuf, hbuf, [5, 1], false);
+    let read_hits = g.read_back(hbuf);
+    frame.end(&mut g);
+    let done = runner.run(g).unwrap();
+    geo5.finish(&done, frame).unwrap();
+    let hits = done.values::<Hit>(read_hits).unwrap();
+    for (k, hit) in hits.iter().enumerate() {
+        assert!(hit.distance >= 0.0 && hit.object == (k + 1) as u32, "actor {k} missed: {hit:?}");
+    }
 }
