@@ -23,7 +23,7 @@ rendom frame --scene scene.json --at 0f
 - `looks.<name>.values.warmth` / `glow` / `cast` (`pane`, defaults `2500` K, `1.9`, `1`): `1900` amber to `5200` white; `cast` `12`–`18` lights dark stone.
 - `looks.<name>.values.roughness` (`plain` default `0.6`, `water` `0.035`, `metal` `0.3`): `0.03` crisp mirror, `0.3` satin sheen, `0.9` matte chalk.
 
-What is there already: `rendom scene show` and `rendom scene show <look>` (shows every value in force). All 8 surface kinds and 26 presets: `rendom guide list materials` and `rendom guide list presets`.
+Existing looks and values: `rendom scene show` and `rendom scene show <look>`. All surface kinds and presets: `rendom guide list materials` and `rendom guide list presets`.
 
 ## Picture
 

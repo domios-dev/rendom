@@ -88,7 +88,7 @@ const EXPORT_CLIP_ARGS: &[Arg] = &[
         required: false,
         unit: "switch",
         default: "off",
-        about: "Validate frame sequence and report planned clip and clip.json without writing any file.",
+        about: "Validate frames and report planned clip/clip.json without writing.",
     },
     Arg {
         name: "--json",
@@ -96,7 +96,7 @@ const EXPORT_CLIP_ARGS: &[Arg] = &[
         required: false,
         unit: "switch",
         default: "always on",
-        about: "Accepted for consistency; always prints one JSON envelope on stdout.",
+        about: "Always prints one JSON envelope.",
     },
 ];
 
@@ -155,7 +155,7 @@ pub const COMMANDS: &[Command] = &[Command {
         expect: "JSON envelope with ok=true, data.clip, data.clip_json, data.metadata, and data.probe verified by ffprobe.",
     },
     errors: EXPORT_CLIP_ERRORS,
-    next: "Import the clip into Video Studio using the duration and frame rate in clip.json.",
+    next: "Watch the clip with its sound if you can, else inspect frames with rendom sheet; clip.json holds duration and rate.",
     needs_gpu: false,
     run: Action::Json(run_export),
 }];

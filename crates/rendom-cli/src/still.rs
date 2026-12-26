@@ -237,7 +237,7 @@ pub(crate) fn draw_on(asked: &Asked, kept: &mut Kept) -> Result<Value, Error> {
     let card_info = gpu.info().clone();
 
     let mut shaders = Vec::new();
-    let data = if !many {
+    let mut data = if !many {
         let read = &reads[0];
         let shot = &read.shots[0];
         let (mut renderer, own) = open_scene(&gpu, kept, read, &quality)?;
@@ -304,6 +304,58 @@ pub(crate) fn draw_on(asked: &Asked, kept: &mut Kept) -> Result<Value, Error> {
         log("cli", format!("{wall_ms:.0} ms in all"));
         json!({"frames": frames, "wall_ms": wall_ms})
     };
+    let field_acc = {
+        let items: &[Value] = if many {
+            data["frames"].as_array().map_or(&[], Vec::as_slice)
+        } else {
+            std::slice::from_ref(&data)
+        };
+        let mut acc: Option<(&Read, f64, f64, u64)> = None;
+        let mut offset = 0usize;
+        for read in &reads {
+            let len = read.shots.len();
+            let slice = items.get(offset..offset + len).unwrap_or(&[]);
+            offset += len;
+            if crate::commands::speed::has_distance_field(&read.loaded.scene) {
+                let mut ts_ms = 0.0;
+                let mut gpu_ms = 0.0;
+                let mut count = 0u64;
+                for item in slice {
+                    gpu_ms += item["gpu_ms"].as_f64().unwrap_or(0.0);
+                    if let Some(passes) = item["passes"].as_array() {
+                        for p in passes {
+                            if matches!(p["name"].as_str(), Some("trace" | "shadow")) {
+                                ts_ms += p["ms"].as_f64().unwrap_or(0.0);
+                            }
+                        }
+                    }
+                    count += 1;
+                }
+                match &mut acc {
+                    Some((_, acc_ts, acc_gpu, acc_n)) => {
+                        *acc_ts += ts_ms;
+                        *acc_gpu += gpu_ms;
+                        *acc_n += count;
+                    }
+                    None => acc = Some((read, ts_ms, gpu_ms, count)),
+                }
+            }
+        }
+        acc
+    };
+    if let Some((first_read, ts_ms, gpu_ms, count)) = field_acc
+        && let Some(note) = crate::commands::speed::field_note(
+            &asked.quality,
+            &first_read.loaded.scene,
+            first_read.path,
+            ts_ms,
+            gpu_ms,
+            count,
+        )
+    {
+        log("speed", note.clone());
+        data["note"] = json!(note);
+    }
     Ok(data)
 }
 

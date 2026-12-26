@@ -1,6 +1,6 @@
 # Towers, Rocks, Arches by Name
 
-Set a whole shape as one object, without a shader: `round_tower`, `rock`, `arch`, `column`, `dome`. Move it, turn it, give it other values.
+Build a shape by name (`round_tower`, `rock`, `arch`, `column`, `dome`), then bake solid forms to 3D models with `rendom bake form`.
 
 ## Example
 
@@ -24,9 +24,9 @@ rendom frame --at 0f
 - `build.seed`: another rock of the same kind.
 - `tracks`: `"crag.sharp": [{"at": 0, "value": 0.2}, {"at": 2, "value": 0.8}]` moves the value while the film runs.
 
-Motions, looks and `seen` work as for a solid box: `rendom guide motions`. Simulation, contacts and things that lie on it take its box, not its shape. As triangles, which cost next to nothing in a frame: `rendom bake form crag --cell 0.02`.
+Solid forms belong baked to models (`rendom bake form crag --cell 0.02`, or `--frames` if moving; `rendom guide meshes`); keep a live distance function only when measured faster or for forms that flow. Motions, looks and `seen` work as for a box (`rendom guide motions`); simulation and contacts use its box.
 
-A shape of your own, in the scene: `"film": {"shapes": [{"name": "bell", "about": "a bell", "file": "bell.slang", "values": [..]}]}`. The file holds `float bell(float3 place, BellIn my)`: `place` in metres from the middle of the box, `my.size`, `my.seed`, and each value by name. It answers metres to the surface, below 0 inside, and never more than the truth; `#include "rendom/kit/parts.slang"` has parts that keep to that. It may read numbers from an `.exr`: declare `"layers": ["sheet"]`, write `my.sheet.at(uv).x`, and give the object `"layers": {"sheet": {"file": .., "digest": ..}}`.
+Custom shape in `film.shapes` (`{"name": "bell", "about": "a bell", "file": "bell.slang", "values": [..]}`): `float bell(float3 place, BellIn my)` receives metres from box middle, `my.size`, `my.seed`, and values, returning metres to surface (`< 0` inside, never overestimating; see `#include "rendom/kit/parts.slang"`). Declare `"layers": ["sheet"]` to sample `.exr` data via `my.sheet.at(uv).x` with object `"layers": {"sheet": {"file": .., "digest": ..}}`.
 
 ## Picture
 

@@ -110,7 +110,7 @@ const FRAME_ARGS: &[Arg] = &[
         required: false,
         unit: "path",
         default: "scene.json in this folder",
-        about: "Scene JSON file (schema rendom.scene/1). Several --scene: each is drawn at every --at, on one start of the card.",
+        about: "Scene JSON (rendom.scene/1). Repeat to draw several scenes at every --at in one GPU start.",
     },
     Arg {
         name: "--at",
@@ -118,7 +118,7 @@ const FRAME_ARGS: &[Arg] = &[
         required: true,
         unit: "frame (20f), seconds (1.5), or strike (box.hit+0.2)",
         default: "none (required)",
-        about: "Moment to draw. Times resolve to the first frame at or after them. Several from one start: --at 1.2 --at 4.8, or --at 1.2,4.8.",
+        about: "Moment to draw (first frame at or after). Repeat or comma-separate: --at 1.2,4.8.",
     },
     Arg {
         name: "--time",
@@ -126,7 +126,7 @@ const FRAME_ARGS: &[Arg] = &[
         required: false,
         unit: "path",
         default: "clock.json beside --scene, else time.json there",
-        about: "Times of the film, a clock.json or a plain time file: frame rate, end tick and named strikes.",
+        about: "Film time file (clock.json or time.json): frame rate, end tick, named strikes.",
     },
     Arg {
         name: "--quality",
@@ -134,7 +134,7 @@ const FRAME_ARGS: &[Arg] = &[
         required: false,
         unit: "quality preset name",
         default: Quality::DEFAULT,
-        about: "Render quality preset (half-size 540x960, 32 samples by default; run `rendom guide list qualities`).",
+        about: "Quality preset (see `rendom guide list qualities`).",
     },
     Arg {
         name: "--samples",
@@ -142,7 +142,7 @@ const FRAME_ARGS: &[Arg] = &[
         required: false,
         unit: "count (>= 1)",
         default: "from --quality",
-        about: "Override samples per pixel for this frame without changing the quality preset.",
+        about: "Override samples per pixel.",
     },
     Arg {
         name: "--out",
@@ -150,7 +150,7 @@ const FRAME_ARGS: &[Arg] = &[
         required: false,
         unit: "path (.png)",
         default: "out/f_NNNNN.png",
-        about: "Output image path; missing parent folders are created automatically. Extension must match the quality format. {frame} becomes the number of the frame, {scene} the name of the scene file; put quotes around it. Several scenes write out/SCENE_NNNNN.png by themselves.",
+        about: "Output path (creates parents; extension must match quality). Supports {frame} (5 zero-padded digits, e.g. 00377) and {scene} (quote in shells); multiple scenes default to out/SCENE_NNNNN.png.",
     },
     Arg {
         name: "--linear",
@@ -158,7 +158,7 @@ const FRAME_ARGS: &[Arg] = &[
         required: false,
         unit: "path (.exr)",
         default: "none (off)",
-        about: "Also write linear light before tone curve and grain as a half-float OpenEXR file. Takes {frame} and {scene} like --out.",
+        about: "Also write linear half-float OpenEXR before tone curve and grain (supports {frame}, {scene}).",
     },
     Arg {
         name: "--json",
@@ -166,7 +166,7 @@ const FRAME_ARGS: &[Arg] = &[
         required: false,
         unit: "switch",
         default: "always on",
-        about: "Accepted for consistency; rendom frame always prints one JSON envelope.",
+        about: "Always prints one JSON envelope.",
     },
 ];
 
@@ -174,27 +174,27 @@ pub(crate) const FRAME_ERRORS: &[ErrorDoc] = &[
     ErrorDoc {
         code: "table.stale",
         failure: Failure::Refused,
-        when: "Script, parameters or size of an object have changed since its table was made; the answer names the command.",
+        when: "Object script, parameters, or size changed since its table was built; answer names rebuild command.",
     },
     ErrorDoc {
         code: "place.twice",
         failure: Failure::Refused,
-        when: "Two keys fix one direction of an object; layout errors name file and line.",
+        when: "Two keys fix one axis of an object; error names file and line.",
     },
     ErrorDoc {
         code: "part.box",
         failure: Failure::Refused,
-        when: "The members of a part do not fill the size that the object gives.",
+        when: "Part members do not fill the object's size.",
     },
     ErrorDoc {
         code: "cli.usage",
         failure: Failure::Usage,
-        when: "Missing --at, unknown or duplicate flag, wrong --out extension, one moment twice, or two pictures that would write one file.",
+        when: "Missing --at, unknown/duplicate flag, wrong --out extension, duplicate moment, or colliding output path.",
     },
     ErrorDoc {
         code: "cli.no_file",
         failure: Failure::NotFound,
-        when: "The --time file does not exist (exit 3) or cannot be read (exit 5).",
+        when: "The --time file is missing (exit 3) or unreadable (exit 5).",
     },
     ErrorDoc {
         code: "scene.missing",
@@ -204,92 +204,92 @@ pub(crate) const FRAME_ERRORS: &[ErrorDoc] = &[
     ErrorDoc {
         code: "scene.unknown_key",
         failure: Failure::Refused,
-        when: "The scene JSON contains an unknown key.",
+        when: "Unknown key in scene JSON.",
     },
     ErrorDoc {
         code: "scene.unknown_name",
         failure: Failure::NotFound,
-        when: "An object refers to a look or name that is not defined in the scene.",
+        when: "Object refers to an undefined look or name.",
     },
     ErrorDoc {
         code: "quality.unknown",
         failure: Failure::Usage,
-        when: "The --quality name is not a known preset.",
+        when: "Unknown --quality preset.",
     },
     ErrorDoc {
         code: "clock.outside",
         failure: Failure::NotFound,
-        when: "The requested --at frame lies outside 0f..end.",
+        when: "Requested --at lies outside 0f..end.",
     },
     ErrorDoc {
         code: "clock.unknown_strike",
         failure: Failure::NotFound,
-        when: "The strike name in --at is not in the time file.",
+        when: "Strike name in --at is not in the time file.",
     },
     ErrorDoc {
         code: "clock.bad_time",
         failure: Failure::Refused,
-        when: "The --at value is not a valid frame, number, or strike expression.",
+        when: "Invalid --at frame, number, or strike expression.",
     },
     ErrorDoc {
         code: "look.unknown_kind",
         failure: Failure::NotFound,
-        when: "A look names an unknown kind (see `rendom guide list materials`).",
+        when: "Unknown look kind (see `rendom guide list materials`).",
     },
     ErrorDoc {
         code: "look.unknown_value",
         failure: Failure::NotFound,
-        when: "A look sets an unknown knob name.",
+        when: "Unknown look knob.",
     },
     ErrorDoc {
         code: "look.wrong_form",
         failure: Failure::Refused,
-        when: "A look knob received the wrong number of floats (1 vs 3).",
+        when: "Look knob got wrong float count (1 vs 3).",
     },
     ErrorDoc {
         code: "look.outside_range",
         failure: Failure::Refused,
-        when: "A look knob value lies outside its allowed range.",
+        when: "Look knob value out of range.",
     },
     ErrorDoc {
         code: "look.surface",
         failure: Failure::Refused,
-        when: "material.film is missing `surface`, or another kind sets `surface`.",
+        when: "material.film lacks `surface`, or another kind sets it.",
     },
     ErrorDoc {
         code: "look.twice",
         failure: Failure::Refused,
-        when: "Two looks share a single-instance kind (light.key, light.rim, light.sky, light.moon, air.fog, picture.finish).",
+        when: "Duplicate singleton look (light.key, light.rim, light.sky, light.moon, air.fog, picture.finish).",
     },
     ErrorDoc {
         code: "speed.overruled",
         failure: Failure::Refused,
-        when: "Warning: `speed` is `exact` and the finish names values that it turns off.",
+        when: "Warning: `speed: exact` disables finish values set in the scene.",
     },
     ErrorDoc {
         code: "look.no_material",
         failure: Failure::Refused,
-        when: "An object refers to a look whose kind does not start with `material.`.",
+        when: "Object look kind does not start with `material.`.",
     },
     ErrorDoc {
         code: "render.no_shader",
         failure: Failure::NotFound,
-        when: "A film shader file named in the scene does not exist beside scene.json.",
+        when: "Named film shader missing beside scene.json.",
     },
     ErrorDoc {
         code: "shader.compile",
         failure: Failure::Engine,
-        when: "A film Slang shader failed to compile; error carries file and line.",
+        when: "Film Slang shader compile error (carries file and line).",
     },
     ErrorDoc {
         code: "check.frame_nan_or_inf",
         failure: Failure::Refused,
-        when: "Rendered pixels contain NaN or infinity; no output file is written.",
+        when: "Pixels contain NaN or infinity; nothing written.",
     },
     ErrorDoc {
         code: "output.io_error",
         failure: Failure::Engine,
-        when: "The output file path cannot be created or written.",
+        when: "Cannot create or write output file.",
     },
 ];
 
@@ -340,7 +340,7 @@ const GUIDE_LIST_ARGS: &[Arg] = &[
         required: false,
         unit: "list kind name",
         default: "all list kinds",
-        about: "What to list from code: commands, operators, materials, presets, pictures, classes, qualities, or errors.",
+        about: "List from code: commands, operators, materials, presets, pictures, tables, stones, shapes, classes, qualities, or errors.",
     },
     Arg {
         name: "[name]",
@@ -421,10 +421,10 @@ const CORE_COMMANDS: &[Command] = &[
         example: Example {
             command: "rendom frame --scene scene.json --at 0f --out out/still.png",
             needs_gpu: true,
-            expect: "JSON envelope with ok=true, data.file, data.frame=0, data.size=[540,960], data.passes, and data.check.verdict=\"pass\".",
+            expect: "JSON with data.file, data.frame, data.size, data.passes, and data.check.verdict=\"pass\".",
         },
         errors: FRAME_ERRORS,
-        next: "Inspect the rendered image at data.file, or render other moments with --at; several are listed in data.frames, each like a single answer.",
+        next: "Inspect data.file (or data.frames for multiple --at/--scene); render clips with rendom render.",
         needs_gpu: true,
         run: Action::Json(run_frame),
     },

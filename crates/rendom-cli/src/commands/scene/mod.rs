@@ -511,9 +511,9 @@ pub const COMMANDS: &[Command] = &[
                 name: "<name.key>",
                 value: "",
                 required: true,
-                unit: "path: person.screen.x, main.with.roof, parts.tower.objects.wall.look, looks.stone.values.roughness",
+                unit: "top-level key (speed) or dotted path (person.screen.x, main.with.roof, parts.tower.objects.wall.look, looks.stone.values.roughness)",
                 default: "none (required)",
-                about: "What to change; a list is entered by name or number.",
+                about: "What to change: bare top-level keys (e.g. speed auto) or dotted paths; lists accept name or number.",
             },
             Arg {
                 name: "<value>",

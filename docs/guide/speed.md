@@ -21,7 +21,7 @@ rendom frame --scene scene.json --at 0f
 - `speed exact`: none of the methods that change the picture. Take it to compare, or as a reference with many more samples.
 - `looks.<finish>.values.focus` / `soften` / `calm_water`: what the scene names itself wins over `auto`. Over `exact` it does not, and `rendom scene check` says so (`speed.overruled`).
 - `looks.<finish>.values.still` / `bake`: not part of `auto`; they make noise stand still and calm mirrors. Look before you keep them.
-- `rendom speed` (default `--quality final`): five lines, where the time goes and which one change gains most. It draws each change; `--dry-run` only lists them.
+- `rendom speed` (default `--quality final`): five lines on shares, costly distance functions (`rendom bake form`), and best change; `--budget 0.5s` finds samples or refuses.
 
 A gain is only promised on a quiet card, and with it whether one sees the change and where. `speed null` takes the word away. In a film with a style (`film.picture`) `focus` and `soften` do nothing: a style needs all pixels drawn alike. There `auto` only calms water. What is set now: `rendom scene show`. All values: `rendom guide list materials finish`.
 

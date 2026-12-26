@@ -40,7 +40,7 @@ pub const COMMANDS: &[Command] = &[Command {
             required: false,
             unit: "count (>= 1)",
             default: "no end",
-            about: "End after so many answers. A mistake in the film is an answer, too, and the next save is drawn. Without it stop the program with Ctrl+C.",
+            about: "Stop after N answers (errors count as answers; next save retries). Otherwise Ctrl+C stops it.",
         },
         Arg {
             name: "--scene",
@@ -48,7 +48,7 @@ pub const COMMANDS: &[Command] = &[Command {
             required: false,
             unit: "path",
             default: "scene.json in this folder",
-            about: "Scene JSON file. It is followed, with its clock and all files it names: tables, models, shaders, pictures.",
+            about: "Scene JSON watched with its clock, tables, models, shaders, and pictures.",
         },
         Arg {
             name: "--time",
@@ -56,7 +56,7 @@ pub const COMMANDS: &[Command] = &[Command {
             required: false,
             unit: "path",
             default: "clock.json beside --scene, else time.json there",
-            about: "Times of the film.",
+            about: "Film time file.",
         },
         Arg {
             name: "--quality",
@@ -64,7 +64,7 @@ pub const COMMANDS: &[Command] = &[Command {
             required: false,
             unit: "quality preset name",
             default: Quality::CLAY,
-            about: "As in rendom frame, but first shapes alone: a moved thing is seen at once.",
+            about: "Quality preset (shapes first for instant feedback).",
         },
         Arg {
             name: "--samples",
@@ -72,7 +72,7 @@ pub const COMMANDS: &[Command] = &[Command {
             required: false,
             unit: "count (>= 1)",
             default: "from --quality",
-            about: "Fewer samples answer sooner, with more grain.",
+            about: "Override samples per pixel.",
         },
         Arg {
             name: "--out",
@@ -80,7 +80,7 @@ pub const COMMANDS: &[Command] = &[Command {
             required: false,
             unit: "path (.png)",
             default: "out/f_NNNNN.png",
-            about: "The picture, written over each time: a viewer that follows the file shows the newest one.",
+            about: "Output image, overwritten on each save.",
         },
         Arg {
             name: "--linear",
@@ -94,11 +94,11 @@ pub const COMMANDS: &[Command] = &[Command {
     example: Example {
         command: "rendom watch --at 0f --pictures 1 --out out/watch.png",
         needs_gpu: true,
-        expect: "One JSON line for each picture, like that of rendom frame, with data.picture (its number), data.saved (files that changed) and data.since_save_ms.",
+        expect: "One JSON line per picture like rendom frame, plus data.picture, data.saved, and data.since_save_ms.",
     },
     // a mistake is one line, and the next save is drawn; only wrong words end the program
     errors: FRAME_ERRORS,
-    next: "Keep the picture open in a viewer and save the scene; make the final still with rendom frame.",
+    next: "Keep data.file open while editing; draw the clean still with rendom frame.",
     needs_gpu: true,
     run: Action::Json(run),
 }];

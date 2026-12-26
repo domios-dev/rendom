@@ -23,7 +23,7 @@ rendom render draft --scene scene.json --range 0f..2f --out out/draft
 - `job status --out DIR` & `doctor`: `job status` reports progress and stale frames; `doctor` checks GPU, ffmpeg, disk, and `engine` version.
 - `export clip --scene scene.json --dir DIR --out clip.mp4`: encodes CFR BT.709 (`--codec` default `h264`, `--crf` default `18`), writes `clip.json`.
 
-What is there already: `rendom scene show`. All values: `rendom guide list qualities`, `rendom help render draft`, `rendom help export clip`.
+Watch the exported clip with its sound if you can, else read it as a series (`rendom guide sheets`). More: `rendom scene show`, `rendom guide list qualities`, `rendom help render draft`, `rendom help export clip`.
 
 ## Picture
 

@@ -1,6 +1,6 @@
 # Meshes from Files
 
-Put a thing of triangles from another program into the scene: a tree, a statue, a hut. It stands, moves, is copied, lit and mirrored like any other thing.
+Place a 3D model (`.glb` or `.gltf`) into the scene; solid forms belong as models, imported or baked once with `rendom bake form`.
 
 ## Example
 

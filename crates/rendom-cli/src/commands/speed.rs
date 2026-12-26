@@ -6,7 +6,8 @@
 use crate::commands::draw::{film_time, open_gpu, resolve_quality};
 use crate::commands::probe::{SCENE, TIME};
 use crate::commands::words::Words;
-use crate::commands::{log, total_frames};
+use crate::commands::render::samples_words;
+use crate::commands::{log, shown, total_frames};
 use crate::load;
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use rendom_core::{Envelope, Error, Failure, FilmTime, Name};
@@ -24,6 +25,8 @@ type Answer = Result<(Value, Vec<String>), Error>;
 const PROBES: u32 = 12;
 /// Frames on which each change is tried.
 const TRIED: usize = 3;
+/// Frames on which `--budget` checks time and grain, spread evenly without asking a clock.
+const BUDGET_FRAMES: usize = 4;
 /// So often old and new are drawn in turn, after one of each that does not count.
 const TURNS: usize = 3;
 /// So many changes are measured so; which ones, a short trial of all on one frame says.
@@ -32,6 +35,8 @@ const FINALISTS: usize = 4;
 const QUIET: f64 = 0.03;
 /// Less is no gain worth a change.
 const WORTH: f64 = 0.03;
+/// Below a tenth of the picture, a distance function costs next to nothing and stays silent.
+const FIELD_WORTH: f64 = 0.10;
 /// Side of the squares in which two pictures are compared, in pixels of a picture 1080 wide.
 const SQUARE: usize = 24;
 /// From this difference on, of 255, a square that has no noise is seen to be another one; one of four times the side from
@@ -41,12 +46,17 @@ const SEEN: f32 = 2.0;
 const BEYOND: f32 = 4.0;
 /// So many times the samples have the pictures that are compared.
 const FINER: u32 = 4;
+/// Side of the patches in which grain is judged, in pixels of a picture 1080 wide: as large as a face on which one sees it.
+const PATCH: usize = 96;
+/// Grain up to here is not seen, root of the mean square in the worst patch, of 255. Judged at 1080 x 1920: 2.0 and 3.2
+/// looked like many samples, 7.3 was plain grain in a soft shadow.
+const GRAIN: f32 = 3.5;
 
 pub const COMMANDS: &[Command] = &[Command {
     path: &["speed"],
     topic: "speed",
-    summary: "Where the time of a film goes and what gains most, by trying it.",
-    usage: "rendom speed [--dry-run] [--quality draft|look|final] [--scene FILE] [--time FILE]",
+    summary: "Where frame time goes and what gains most (tries on a copy; leaves scene.json untouched).",
+    usage: "rendom speed [--dry-run] [--budget TIME] [--quality draft|look|final] [--scene FILE] [--time FILE]",
     args: &[
         Arg {
             name: "--dry-run",
@@ -57,12 +67,20 @@ pub const COMMANDS: &[Command] = &[Command {
             about: "Only list what would be tried; draws nothing.",
         },
         Arg {
+            name: "--budget",
+            value: "TIME",
+            required: false,
+            unit: "0.5s or 500ms per GPU frame",
+            default: "none",
+            about: "Find fixed clip samples fitting TIME without visible grain; leaves scene.json untouched and prints the exact render command.",
+        },
+        Arg {
             name: "--quality",
             value: "NAME",
             required: false,
             unit: "draft, look or final",
             default: Quality::FILM,
-            about: "Try it for this quality; what gains most may differ.",
+            about: "Quality to measure (default final takes a few minutes; run --dry-run to preview first).",
         },
         SCENE,
         TIME,
@@ -70,18 +88,28 @@ pub const COMMANDS: &[Command] = &[Command {
     example: Example {
         command: "rendom speed --dry-run",
         needs_gpu: false,
-        expect: "data.would_try with the change, the command that makes it and what one would see. Without --dry-run data.says holds five lines, data.tried every change with its gain.",
+        expect: "data.would_try (change, command, trade-off). Without --dry-run: leaves scene.json untouched (tries changes on a copy), returns data.says (<=5 lines) and data.tried (every individually measured change).",
     },
     errors: &[
         ErrorDoc {
             code: "scene.missing",
             failure: Failure::NotFound,
-            when: "There is no such scene file.",
+            when: "Scene file not found.",
         },
         ErrorDoc {
             code: "quality.unknown",
             failure: Failure::Usage,
-            when: "The quality is none of draft, look and final; clay has no light to make quicker.",
+            when: "Quality is not draft, look, or final.",
+        },
+        ErrorDoc {
+            code: "speed.budget",
+            failure: Failure::Refused,
+            when: "Unreachable without visible grain; answer names the reachable time.",
+        },
+        ErrorDoc {
+            code: "speed.busy",
+            failure: Failure::Conflict,
+            when: "GPU busy with other work; retry when free.",
         },
     ],
     next: "Run the command in the last line, then ask again.",
@@ -119,14 +147,19 @@ fn name(text: &str) -> Name {
 }
 
 /// Every change this command knows for the scene. `written`: names of the objects that stand in the scene file
-/// themselves and are not made from a part.
-fn changes(scene: &Scene, written: &[&str]) -> Vec<Change> {
+/// themselves and are not made from a part. `scene_flag`: ` --scene FILE` when the caller named one.
+fn changes(scene: &Scene, written: &[&str], scene_flag: &str) -> Vec<Change> {
     let mut all = Vec::new();
     let mut add = |what: String, command: String, loses, change: &dyn Fn(&mut Scene)| {
         let mut other = scene.clone();
         change(&mut other);
         if other != *scene {
-            all.push(Change { what, command: format!("rendom scene set {command}"), loses, scene: other });
+            all.push(Change {
+                what,
+                command: format!("rendom scene set {command}{scene_flag}"),
+                loses,
+                scene: other,
+            });
         }
     };
     if scene.speed != Some(Speed::Auto) {
@@ -208,9 +241,10 @@ fn changes(scene: &Scene, written: &[&str]) -> Vec<Change> {
 fn part_of(pass: &str) -> &'static str {
     match pass {
         "ask" | "shadow" | "lamps" => "shadows and lamps",
-        "camera" | "trace" | "place" | "build" | "move" | "fill" | "place landed" | "build landed" => "finding what is seen",
-        "air" | "shade" => "fog",
-        "light" | "join" => "light on things",
+        "camera" | "trace" | "unlit" | "place" | "build" | "move" | "fill" | "lean"
+        | "read stored" | "place landed" | "build landed" | "place unlit" | "build unlit" => "finding what is seen",
+        "air" | "shade" | "picture.fog" => "fog",
+        "light" | "join" | "recall" | "bake.start" | "bake.sum" => "light on things",
         _ if pass.starts_with("surface.") => "surfaces",
         _ => "finishing the picture",
     }
@@ -253,6 +287,17 @@ fn covered(scene: &Scene, time: &FilmTime) -> Result<Vec<u32>, Error> {
         ));
     }
     Ok(frames)
+}
+
+/// `count` frames spread evenly over `covered`, chosen without a clock.
+fn spread_frames(covered: &[u32], count: usize) -> Vec<u32> {
+    let count = count.min(covered.len());
+    let mut frames: Vec<u32> = (0..count)
+        .map(|i| covered[(2 * i + 1) * covered.len() / (2 * count)])
+        .collect();
+    frames.sort_unstable();
+    frames.dedup();
+    frames
 }
 
 /// Frames that stand for all: of the probes sorted by their time, the middle one of each part of equal size.
@@ -299,6 +344,24 @@ impl Picture {
     fn of(drawn: &Drawn) -> Self {
         let pixels = drawn.picture.pixels().as_f32().unwrap_or_default().to_vec();
         Self { pixels, squares: Squares::of(drawn) }
+    }
+
+    /// The patch where it differs most from the truth: by how much, of 255, and where, as shares of width and height.
+    fn grain(&self, truth: &Self, [width, height]: [usize; 2]) -> (f32, [f32; 2]) {
+        let channels = (self.pixels.len() / (width * height).max(1)).max(1);
+        let side = (PATCH * width / 1080).clamp(1, width.min(height).max(1));
+        let (across, down) = (width / side, height / side);
+        let mut sums = vec![0.0f64; across * down];
+        for (i, (a, b)) in self.pixels.iter().zip(&truth.pixels).enumerate() {
+            let (x, y) = (i / channels % width / side, i / channels / width / side);
+            if x < across && y < down {
+                sums[y * across + x] += f64::from(a - b).powi(2);
+            }
+        }
+        let worst = sums.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap_or((0, &0.0));
+        let at = [(worst.0 % across) as f32 + 0.5, (worst.0 / across) as f32 + 0.5];
+        let mean = worst.1 / (channels * side * side) as f64;
+        (255.0 * mean.sqrt() as f32, [at[0] / across as f32, at[1] / down as f32])
     }
 
     /// Root of the mean square of the differences, of 255: what the eye takes for noise and error together.
@@ -450,6 +513,205 @@ impl<'a> Bench<'a> {
     }
 }
 
+/// How long the dearest of the frames takes with so many samples.
+struct Cost {
+    ms: f64,
+    unrest: f64,
+}
+
+impl<'a> Bench<'a> {
+    fn cost(&self, scene: &'a Scene) -> Result<Cost, Error> {
+        let mut renderer = self.renderer(scene)?;
+        let mut cost = Cost { ms: 0.0, unrest: 0.0 };
+        for frame in self.frames {
+            draw(&mut renderer, *frame)?;
+            let mut times = Vec::new();
+            while times.len() < TURNS || (apart_in_time(&times) > QUIET && times.len() < 3 * TURNS) {
+                times.push(draw(&mut renderer, *frame)?.report.gpu_ms);
+            }
+            cost.ms = cost.ms.max(shortest(&times));
+            cost.unrest = cost.unrest.max(apart_in_time(&times));
+        }
+        Ok(cost)
+    }
+}
+
+/// `0.5s` or `500ms`, in milliseconds.
+fn budget_of(text: &str, usage: &str) -> Result<f64, Error> {
+    let read = |number: &str, scale: f64| number.trim().parse::<f64>().ok().map(|n| n * scale);
+    let ms = match text.strip_suffix("ms") {
+        Some(number) => read(number, 1.0),
+        None => text.strip_suffix('s').and_then(|number| read(number, 1000.0)),
+    };
+    ms.filter(|ms| ms.is_finite() && *ms > 0.0).ok_or_else(|| {
+        Error::new(Failure::Usage, "cli.usage", format!("--budget \"{text}\" is no time for a frame"), format!("write 0.5s or 500ms: {usage}"))
+    })
+}
+
+/// The samples to try next so that grain falls to what is not seen: it falls with the root of their number.
+fn enough(samples: u32, grain: f32) -> u32 {
+    let needed = (f64::from(samples) * f64::from(grain / GRAIN).powi(2)).ceil();
+    (needed as u32).max(samples + 1)
+}
+
+/// The samples that fit into the time, from two costs: a part of a frame costs the same with any number.
+fn fitting(budget: f64, few: (u32, f64), many: (u32, f64)) -> u32 {
+    let each = (many.1 - few.1) / f64::from(many.0 - few.0).max(1.0);
+    let fixed = many.1 - each * f64::from(many.0);
+    let fit = ((budget - fixed) / each.max(1e-9)).floor();
+    fit.clamp(1.0, f64::from(many.0 - 1)) as u32
+}
+
+fn sample_words(samples: u32) -> String {
+    if samples == 1 { "1 sample".into() } else { format!("{samples} samples") }
+}
+
+fn told_seconds(ms: f64) -> String {
+    format!("{:.2} s", ms / 1000.0)
+}
+
+/// The refusal error when a frame time budget cannot be met without visible grain.
+#[allow(clippy::too_many_arguments)]
+fn budget_refused(
+    budget: f64,
+    now: f64,
+    ms: f64,
+    samples: u32,
+    full: u32,
+    first: (f32, [f32; 2]),
+    enough_samples: u32,
+    seen: (f32, [f32; 2]),
+    lowest: f64,
+    render_cmd: String,
+) -> Error {
+    let why = match ms > budget {
+        true => format!("even 1 sample takes {}", told_seconds(ms)),
+        false => format!(
+            "{} would fit, with grain of {:.1} of 255 at {}, and from {GRAIN} on one sees it",
+            sample_words(samples),
+            first.0,
+            place(first.1)
+        ),
+    };
+    let reach = match (enough_samples == full, seen.0 > GRAIN) {
+        (true, true) => format!(
+            "nothing can be lowered unseen ({} already have grain {:.1} of 255 at {}): {} stays",
+            sample_words(full),
+            seen.0,
+            place(seen.1),
+            told_seconds(now)
+        ),
+        (true, false) => format!("nothing can be lowered unseen: {} stays", told_seconds(now)),
+        (false, _) => format!(
+            "{} can be reached, with {} and not {full}",
+            told_seconds(lowest),
+            sample_words(enough_samples)
+        ),
+    };
+    Error::new(
+        Failure::Refused,
+        "speed.budget",
+        format!("{} for a frame cannot be kept: {why}; {reach}", told_seconds(budget)),
+        format!("{render_cmd}; rendom speed without --budget names what else takes the time"),
+    )
+}
+
+/// Finds the samples for a time. The times are of the dearest frame, so all others take less.
+fn keep_to(budget: f64, bench: Bench, scene: &Scene, named: &str, words: &Words) -> Answer {
+    let full = bench.quality.samples;
+    let with = |samples: u32| Quality { samples, ..bench.quality.clone() };
+    let busy = |unrest: f64| {
+        let message = format!("the card is busy: even its two shortest times for a frame lie {} apart", percent(unrest));
+        Error::new(Failure::Conflict, "speed.busy", message, "ask again when nobody else draws")
+    };
+    let cost = |samples: u32| -> Result<f64, Error> {
+        let cost = Bench { quality: &with(samples), ..bench }.cost(scene)?;
+        log("speed", format!("{}: {:.0} ms for the dearest frame", sample_words(samples), cost.ms));
+        if cost.unrest > QUIET { Err(busy(cost.unrest)) } else { Ok(cost.ms) }
+    };
+    let clock = words.get("--time").map_or(String::new(), |time| format!(" --time {}", shown(Path::new(time))));
+    let render = |samples: u32| {
+        format!("rendom render {named} --scene {}{clock}{}", shown(&words.scene()), samples_words(named, samples))
+    };
+    let now = cost(full)?;
+    if now <= budget || full < 2 {
+        let says = vec![format!(
+            "the dearest frame takes {} at {named}, inside {} already; nothing is lowered",
+            told_seconds(now),
+            told_seconds(budget)
+        )];
+        return Ok((json!({"says": says, "quality": named, "samples": full, "ms_before": now, "ms_after": now, "frames_tried": bench.frames}), vec![render(full)]));
+    }
+    let truth = Bench { quality: &with(FINER * full), ..bench }.pictures(scene)?;
+    let grain = |samples: u32| -> Result<(f32, [f32; 2]), Error> {
+        let pictures = Bench { quality: &with(samples), ..bench }.pictures(scene)?;
+        let each = pictures.iter().zip(&truth).map(|(one, truth)| one.grain(truth, bench.quality.size.map(|n| n as usize)));
+        let worst = each.max_by(|a, b| a.0.total_cmp(&b.0)).unwrap_or_default();
+        log("speed", format!("{}: grain {:.1} of 255 at {}", sample_words(samples), worst.0, place(worst.1)));
+        Ok(worst)
+    };
+    let few = (full / 4).max(1);
+    let few = (few, cost(few)?);
+    let mut samples = fitting(budget, few, (full, now));
+    let mut ms = cost(samples)?;
+    while ms > budget && samples > 1 {
+        samples -= (samples / 10).max(1);
+        ms = cost(samples)?;
+    }
+    let first = grain(samples)?;
+    if ms <= budget && first.0 <= GRAIN {
+        let says = vec![
+            format!(
+                "{} for the dearest frame and not {}: {} and not {full}, nothing else is lowered",
+                told_seconds(ms),
+                told_seconds(now),
+                sample_words(samples)
+            ),
+            format!("one does not see it: grain {:.1} of 255 at the worst place, {}; from {GRAIN} on one would", first.0, place(first.1)),
+            format!("do it: {}", render(samples)),
+        ];
+        let data = json!({"says": says, "quality": named, "samples": samples, "samples_before": full, "ms_before": now, "ms_after": ms,
+            "grain_of_255": first.0, "at": place(first.1), "frames_tried": bench.frames});
+        return Ok((data, vec![render(samples)]));
+    }
+    // the fewest samples without grain one sees, and their time
+    let (mut enough_samples, mut seen) = (samples, first);
+    while seen.0 > GRAIN && enough_samples < full {
+        enough_samples = enough(enough_samples, seen.0).min(full);
+        seen = grain(enough_samples)?;
+    }
+    let lowest = if enough_samples == full {
+        now
+    } else if enough_samples == samples {
+        ms
+    } else {
+        cost(enough_samples)?
+    };
+    Err(budget_refused(budget, now, ms, samples, full, first, enough_samples, seen, lowest, render(enough_samples)))
+}
+
+/// Human-readable summary of a picture difference for stderr progress logs.
+fn format_apart(apart: Apart) -> String {
+    format!(
+        "diff {:.2}/255, noise {:.2}/255 at {}, seen={}",
+        apart.by,
+        apart.noise,
+        place(apart.at),
+        apart.seen
+    )
+}
+
+/// Rough wall-time estimate (ms) for `rendom speed` given an estimated single-frame GPU time at target quality.
+fn estimate_speed_ms(frame_ms: f64, frames: usize, change_count: usize, has_field: bool) -> f64 {
+    let finalists = FINALISTS.min(change_count);
+    let draws = (4 + FINER as usize) * frames
+        + 4 * change_count
+        + 2 * frames * (1 + TURNS) * finalists
+        + FINER as usize * frames * finalists
+        + usize::from(has_field) * 2 * frames * (1 + TURNS);
+    frame_ms.max(0.0) * draws as f64
+}
+
 /// Hours, minutes or seconds, whatever one says.
 fn long(ms: f64) -> String {
     let s = ms / 1000.0;
@@ -497,10 +759,14 @@ fn answer(words: &Words) -> Answer {
             "ask for the quality the film is finished in; --quality may be left out for that",
         ));
     }
+    let budget = words.get("--budget").map(|text| budget_of(text, words.usage)).transpose()?;
     let laid = load::Laid::read(&path, &strikes)?;
     let written: Vec<&str> =
         laid.written["objects"].as_array().into_iter().flatten().filter_map(|o| o["name"].as_str()).collect();
-    let changes = changes(scene, &written);
+    let scene_flag = words
+        .get("--scene")
+        .map_or(String::new(), |file| format!(" --scene {}", shown(Path::new(file))));
+    let changes = changes(scene, &written, &scene_flag);
     let idle = idle(scene);
     let style = (!idle.is_empty()).then(|| {
         format!("the style of this film needs all pixels drawn alike: {} do nothing here", idle.join(" and "))
@@ -508,12 +774,29 @@ fn answer(words: &Words) -> Answer {
     let covered = covered(scene, &time)?;
     let total = covered.len() as u32;
     if words.has("--dry-run") {
+        if let Some(budget) = budget {
+            let frames = spread_frames(&covered, BUDGET_FRAMES);
+            let data = json!({
+                "dry_run": true,
+                "budget_ms": budget,
+                "frames_would_try": frames,
+                "quality": named,
+                "samples_before": quality.samples,
+            });
+            return Ok((data, vec![words.again("speed", "--dry-run")]));
+        }
         let list: Vec<Value> = changes
             .iter()
             .map(|c| json!({"change": c.what, "command": c.command, "loses": c.loses}))
             .collect();
         let measured = 2 * TRIED * (1 + TURNS) * FINALISTS.min(changes.len());
-        let pictures = PROBES.min(total) as usize + (4 + FINER as usize) * TRIED + 4 * changes.len() + measured + FINER as usize * TRIED * FINALISTS.min(changes.len());
+        let field_draws = usize::from(without_the_field_plain(scene).is_some()) * 2 * TRIED * (1 + TURNS);
+        let pictures = PROBES.min(total) as usize
+            + (4 + FINER as usize) * TRIED
+            + 4 * changes.len()
+            + measured
+            + field_draws
+            + FINER as usize * TRIED * FINALISTS.min(changes.len());
         let mut data = json!({"dry_run": true, "would_try": list, "pictures": pictures, "quality": named});
         if let Some(style) = style {
             data["note"] = json!(style);
@@ -523,10 +806,17 @@ fn answer(words: &Words) -> Answer {
 
     let gpu = open_gpu()?;
     let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    if let Some(budget) = budget {
+        // fixed spread across the clip, chosen without a clock so repeated runs judge the same frames
+        let frames = spread_frames(&covered, BUDGET_FRAMES);
+        log("speed", format!("frames {frames:?} stand for {total} (fixed spread)"));
+        let bench = Bench { gpu: &gpu, time: &time, folder, quality: &quality, frames: &frames };
+        return keep_to(budget, bench, scene, named, words);
+    }
+
     // a rough look at the whole film
     let rough = resolve_quality(Some(Quality::DEFAULT), Some(8))?;
-    let count = PROBES.min(total);
-    let spread: Vec<u32> = (0..count).map(|i| covered[((2 * i + 1) * total / (2 * count)) as usize]).collect();
+    let spread = spread_frames(&covered, PROBES as usize);
     let bench = Bench { gpu: &gpu, time: &time, folder, quality: &rough, frames: &spread };
     let mut probe = bench.renderer(scene)?;
     draw(&mut probe, spread[0])?;
@@ -536,7 +826,25 @@ fn answer(words: &Words) -> Answer {
     }
     drop(probe);
     let frames = stand_for_all(probes.clone(), TRIED);
-    log("speed", format!("frames {frames:?} stand for {total}; {} changes to try", changes.len()));
+    let chosen_rough = frames
+        .iter()
+        .map(|f| probes.iter().find(|p| p.0 == *f).map_or(0.0, |p| p.1))
+        .sum::<f64>()
+        / frames.len().max(1) as f64;
+    let rough_px = f64::from(rough.size[0]) * f64::from(rough.size[1]);
+    let target_px = f64::from(quality.size[0]) * f64::from(quality.size[1]);
+    let est_frame_ms = chosen_rough
+        * (target_px / rough_px.max(1.0))
+        * (f64::from(quality.samples) / f64::from(rough.samples.max(1)));
+    let est_ms = estimate_speed_ms(est_frame_ms, frames.len(), changes.len(), without_the_field_plain(scene).is_some());
+    log(
+        "speed",
+        format!(
+            "frames {frames:?} stand for {total}; {} changes to try (est. ~{})",
+            changes.len(),
+            long(est_ms)
+        ),
+    );
 
     // the film as it is: its passes, and how much its noise alone moves the picture
     let bench = Bench { gpu: &gpu, time: &time, folder, quality: &quality, frames: &frames };
@@ -599,10 +907,15 @@ fn answer(words: &Words) -> Answer {
         if let Some([old, new]) = errors {
             apart.seen = new > old;
         }
-        log("speed", format!("{}: {} less, {apart:?}", change.what, percent(trial.gain())));
+        log("speed", format!("{}: {} less, {}", change.what, percent(trial.gain()), format_apart(apart)));
         tried.push((*change, trial, apart, errors));
     }
-    let unrest = tried.iter().map(|t| t.1.unrest).fold(0.0, f64::max);
+    let field = without_the_field(scene, &time, folder);
+    let field = field.as_ref().map(|without| bench.try_out(scene, without, TURNS)).transpose()?;
+    if let Some(trial) = &field {
+        log("speed", format!("without the distance function: {} less", percent(trial.gain())));
+    }
+    let unrest = tried.iter().map(|t| &t.1).chain(&field).map(|t| t.unrest).fold(0.0, f64::max);
     let quiet = unrest <= QUIET;
     tried.sort_by(|a, b| b.1.gain().total_cmp(&a.1.gain()));
 
@@ -610,43 +923,18 @@ fn answer(words: &Words) -> Answer {
     let mean = probes.iter().map(|p| p.1).sum::<f64>() / probes.len() as f64;
     let chosen = frames.iter().map(of_probe).sum::<f64>() / frames.len() as f64;
     let a_frame = now * mean / chosen.max(1e-9);
-    let spent: Vec<String> = shares(&passes).iter().map(|(part, share)| format!("{part} {}", percent(*share))).collect();
-    let about = |t: &(&Change, Trial, Apart, Option<[f32; 2]>)| {
-        format!("{}, {:.0} ms ({}) less", t.0.what, t.1.old - t.1.new, percent(t.1.gain()))
-    };
-    let unseen = tried.iter().find(|t| !t.2.seen && t.1.gain() >= WORTH);
-    let most = tried.iter().find(|t| t.1.gain() >= WORTH);
-    let mut says = vec![
-        format!("{a_frame:.0} ms a frame at {named}, {total} frames: {} on the card", long(a_frame * f64::from(total))),
-        spent.join(", "),
-    ];
-    let mut next = Vec::new();
-    if quiet {
-        says.push(match most {
-            Some(t) if t.2.seen => format!("gains most: {}; side by side one sees it, most at {}", about(t), place(t.2.at)),
-            Some(t) => format!("gains most: {}; {}", about(t), unharmed(t.3)),
-            None => format!("none of the {} changes it knows gains {} or more", changes.len(), percent(WORTH)),
-        });
-        if most.is_some_and(|t| t.2.seen) {
-            says.push(match unseen {
-                Some(t) => format!("gains most without harm: {}; {}", about(t), unharmed(t.3)),
-                None => "nothing else it knows gains time without being seen".into(),
-            });
-        }
-        if let Some(t) = unseen {
-            next.push(t.0.command.clone());
-            says.push(format!("do it: {}", t.0.command));
-        } else if let Some(t) = most {
-            says.push(format!("if you can do without it: {}", t.0.command));
-        }
-    } else {
-        says.push(format!("the card is busy: even its two shortest times for a frame lie {} apart. No promise is made; ask again when it is free", percent(unrest)));
-    }
-    if let Some(style) = &style
-        && says.len() < 5
-    {
-        says.push(style.clone());
-    }
+    let (says, next) = summarize_speed(
+        a_frame,
+        named,
+        total,
+        &passes,
+        &tried,
+        changes.len(),
+        field.as_ref(),
+        quiet,
+        unrest,
+        style.as_deref(),
+    );
     let list: Vec<Value> = tried
         .iter()
         .map(|(change, trial, apart, errors)| {
@@ -667,7 +955,184 @@ fn answer(words: &Words) -> Answer {
     if let Some(style) = style {
         data["note"] = json!(style);
     }
+    if let Some(trial) = &field {
+        data["distance_function"] = json!({"ms_with": trial.old, "ms_without": trial.new, "gain_share_at_most": trial.gain()});
+    }
     Ok((data, next))
+}
+
+/// Builds the at-most-five-line summary and next command for `rendom speed`.
+#[allow(clippy::too_many_arguments)]
+fn summarize_speed(
+    a_frame: f64,
+    named: &str,
+    total: u32,
+    passes: &BTreeMap<String, f64>,
+    tried: &[(&Change, Trial, Apart, Option<[f32; 2]>)],
+    change_count: usize,
+    field: Option<&Trial>,
+    quiet: bool,
+    unrest: f64,
+    style: Option<&str>,
+) -> (Vec<String>, Vec<String>) {
+    let spent: Vec<String> = shares(passes).iter().map(|(part, share)| format!("{part} {}", percent(*share))).collect();
+    let about = |t: &(&Change, Trial, Apart, Option<[f32; 2]>)| {
+        format!("{}, {:.0} ms ({}) less", t.0.what, t.1.old - t.1.new, percent(t.1.gain()))
+    };
+    let unseen = tried.iter().find(|t| !t.2.seen && t.1.gain() >= WORTH);
+    let most = tried.iter().find(|t| t.1.gain() >= WORTH);
+    let mut says = vec![
+        format!("{a_frame:.0} ms a frame at {named}, {total} frames: {} on the card", long(a_frame * f64::from(total))),
+        spent.join(", "),
+    ];
+    let mut next = Vec::new();
+    // it says so only where it costs at least a tenth of the picture and nothing else it knows gains more
+    let most_gain = most.map_or(WORTH, |t| t.1.gain());
+    let field_first = field.filter(|t| quiet && t.gain() >= FIELD_WORTH && t.gain() > most_gain);
+    if let Some(t) = field_first {
+        says.push(field_words(t));
+    }
+    let do_cmd = |command: &str| format!("{command} --by NAME");
+    if quiet && field_first.is_some() && most.is_some_and(|t| t.2.seen) {
+        // the line for what one sees gives way to the one above
+        if let Some(t) = unseen {
+            let cmd = do_cmd(&t.0.command);
+            says.push(format!("gains most without harm: {}; {}", about(t), unharmed(t.3)));
+            says.push(format!("do it: {cmd}"));
+            next.push(cmd);
+        }
+    } else if quiet {
+        says.push(match most {
+            Some(t) if t.2.seen => format!("gains most: {}; side by side one sees it, most at {}", about(t), place(t.2.at)),
+            Some(t) => format!("gains most: {}; {}", about(t), unharmed(t.3)),
+            None if change_count == 0 => "no change it knows applies to this scene".into(),
+            None => format!("none of the {change_count} changes it knows gains {} or more", percent(WORTH)),
+        });
+        if most.is_some_and(|t| t.2.seen) {
+            says.push(match unseen {
+                Some(t) => format!("gains most without harm: {}; {}", about(t), unharmed(t.3)),
+                None => "nothing else it knows gains time without being seen".into(),
+            });
+        }
+        if let Some(t) = unseen {
+            let cmd = do_cmd(&t.0.command);
+            next.push(cmd.clone());
+            says.push(format!("do it: {cmd}"));
+        } else if let Some(t) = most {
+            says.push(format!("if you can do without it: {}", do_cmd(&t.0.command)));
+        }
+    } else {
+        says.push(format!("the card is busy: even its two shortest times for a frame lie {} apart. No promise is made; ask again when it is free", percent(unrest)));
+    }
+    if let Some(style) = style
+        && says.len() < 5
+    {
+        says.push(style.to_owned());
+    }
+    (says, next)
+}
+
+/// Does any operator in the scene ask the film's own distance field (e.g. `follow`/`attract` on `film`)?
+fn asks_film_field(scene: &Scene) -> bool {
+    let known = rendom_motion::evaluate::known_operators();
+    scene.objects.iter().any(|object| {
+        let nodes = match &object.build {
+            Build::Solid { operators, .. }
+            | Build::Pieces { operators, .. }
+            | Build::Points { operators, .. }
+            | Build::Letters { operators, .. }
+            | Build::Mesh { operators, .. }
+            | Build::Copies { operators, .. }
+            | Build::Field { operators, .. } => &operators.nodes[..],
+            Build::Plane => &[],
+        };
+        nodes.iter().any(|node| known.iter().any(|op| op.name == node.operator && op.asks_field(node)))
+    })
+}
+
+/// The scene without the distance function of the film, when no motion operator requires it.
+fn without_the_field_plain(scene: &Scene) -> Option<Scene> {
+    scene.film.distance.as_ref()?;
+    if asks_film_field(scene) {
+        return None;
+    }
+    let mut without = scene.clone();
+    without.film.distance = None;
+    Some(without)
+}
+
+/// The scene without the distance function of the film. Its things are not there then, so this says what they cost at
+/// most, and is no change to make. Skipped when an operator or a stored simulation bake depends on `film.distance`.
+fn without_the_field(scene: &Scene, time: &FilmTime, folder: &Path) -> Option<Scene> {
+    let without = without_the_field_plain(scene)?;
+    if rendom_sim::open(&without, time, folder).is_err() {
+        return None;
+    }
+    Some(without)
+}
+
+/// Does this scene use a distance function (either `film.distance` or an unbaked `Build::Field`)?
+pub(crate) fn has_distance_field(scene: &Scene) -> bool {
+    scene.film.distance.is_some()
+        || scene.objects.iter().any(|o| matches!(o.build, Build::Field { .. }))
+}
+
+/// For `look` and `final`, when a scene has `film.distance` or a field without a baked mesh, returns one line with how
+/// much of the card's time went into trace and shadow ("at most") and the command that bakes it.
+pub(crate) fn field_note(
+    quality_name: &str,
+    scene: &Scene,
+    scene_path: &Path,
+    trace_shadow_ms: f64,
+    total_gpu_ms: f64,
+    frame_count: u64,
+) -> Option<String> {
+    // Only look (NAMES[3]) and final (NAMES[4]); never clay, raw, or draft.
+    if quality_name != Quality::NAMES[3] && quality_name != Quality::NAMES[4] {
+        return None;
+    }
+    if !has_distance_field(scene) || !(total_gpu_ms > 0.0 && trace_shadow_ms > 0.0) {
+        return None;
+    }
+    let share = (trace_shadow_ms / total_gpu_ms).clamp(0.0, 1.0);
+    if share < FIELD_WORTH {
+        return None;
+    }
+    let ms_text = if frame_count > 1 {
+        let frames = frame_count as f64;
+        format!(
+            "{:.0} of {:.0} ms a frame in trace and shadow",
+            trace_shadow_ms / frames,
+            total_gpu_ms / frames
+        )
+    } else {
+        format!("{trace_shadow_ms:.0} of {total_gpu_ms:.0} ms in trace and shadow")
+    };
+    let target = scene
+        .objects
+        .iter()
+        .find(|o| matches!(o.build, Build::Field { .. }))
+        .map_or("NAME", |o| o.name.as_str());
+    let scene_flag = if scene_path == Path::new("scene.json") {
+        String::new()
+    } else {
+        format!(" --scene {}", shown(scene_path))
+    };
+    Some(format!(
+        "distance function: at most {} of card time ({ms_text}); bake solid forms to models: rendom bake form {target}{scene_flag}",
+        percent(share)
+    ))
+}
+
+fn field_words(trial: &Trial) -> String {
+    format!(
+        "distance function takes at most {:.0} ms ({}) ({:.0} ms with it, {:.0} ms without); \
+         bake solid forms to models (rendom bake form), keep only what is faster or flows",
+        trial.old - trial.new,
+        percent(trial.gain()),
+        trial.old,
+        trial.new,
+    )
 }
 
 #[cfg(test)]
@@ -689,7 +1154,7 @@ mod tests {
     #[test]
     fn it_knows_what_can_be_changed_and_leaves_out_what_would_change_nothing() {
         let commands = |scene: &Scene, written: &[&str]| -> Vec<String> {
-            changes(scene, written).iter().map(|c| c.command.replace("rendom scene set ", "")).collect()
+            changes(scene, written, "").iter().map(|c| c.command.replace("rendom scene set ", "")).collect()
         };
         let all = commands(&scene(json!({})), &["window"]);
         let expected = ["speed auto", "looks.fog.values.shafts 0", "looks.lamp.values.strength 0", "window.casts false", "looks.end.values.bounces 1"];
@@ -698,6 +1163,38 @@ mod tests {
         let track = json!({"lamp.strength": [{"at": 0, "value": 1}]});
         let less = commands(&scene(json!({"speed": "auto", "tracks": track})), &[]);
         assert_eq!(less, ["looks.fog.values.shafts 0", "looks.end.values.bounces 1"]);
+    }
+
+    #[test]
+    fn a_budget_reads_times_and_finds_samples() {
+        assert_eq!(budget_of("0.5s", "").unwrap(), 500.0);
+        assert_eq!(budget_of("250ms", "").unwrap(), 250.0);
+        for wrong in ["0.5", "s", "-1s", "0ms", "half"] {
+            assert_eq!(budget_of(wrong, "").unwrap_err().code, "cli.usage", "{wrong}");
+        }
+        // 100 ms stay, 25 more for each sample
+        assert_eq!(fitting(500.0, (8, 300.0), (32, 900.0)), 16);
+        assert_eq!(fitting(50.0, (8, 300.0), (32, 900.0)), 1);
+        assert_eq!(fitting(899.0, (8, 300.0), (32, 900.0)), 31);
+        // twice the grain that may be needs four times the samples
+        assert_eq!(enough(8, 2.0 * GRAIN), 32);
+        assert_eq!(enough(8, 1.001 * GRAIN), 9);
+    }
+
+    #[test]
+    fn grain_is_judged_at_the_worst_place_and_not_in_the_mean() {
+        let picture = |f: &dyn Fn(usize, usize) -> f32| Picture {
+            pixels: (0..216 * 384 * 3).map(|i| f(i / 3 % 216, i / 3 / 216)).collect(),
+            squares: Squares { across: 1, means: vec![] },
+        };
+        // a tenth of the size of a final: patches of 19 pixels
+        let truth = picture(&|_, _| 0.5);
+        let grain = |x: usize, y: usize, of: f32| if (x + y) % 2 == 0 { of / 255.0 } else { -of / 255.0 };
+        let corner = picture(&|x, y| 0.5 + if x < 19 && y < 19 { grain(x, y, 7.0) } else { 0.0 });
+        let (worst, at) = corner.grain(&truth, [216, 384]);
+        assert!((worst - 7.0).abs() < 0.01 && at[0] < 0.1 && at[1] < 0.1, "{worst} {at:?}");
+        assert!(corner.error(&truth) < 0.5 && worst > GRAIN, "the mean would have let it pass");
+        assert_eq!(truth.grain(&truth, [216, 384]).0, 0.0);
     }
 
     #[test]
@@ -723,6 +1220,160 @@ mod tests {
         assert_eq!(all[0].0, "shadows and lamps");
         assert!((all[0].1 - 0.6).abs() < 1e-9 && (all.iter().map(|p| p.1).sum::<f64>() - 1.0).abs() < 1e-9);
         assert_eq!(all.last().unwrap().0, "finishing the picture");
+        assert_eq!(part_of("unlit"), "finding what is seen");
+        assert_eq!(part_of("lean"), "finding what is seen");
+        assert_eq!(part_of("read stored"), "finding what is seen");
+        assert_eq!(part_of("picture.fog"), "fog");
+        assert_eq!(part_of("recall"), "light on things");
+    }
+
+    #[test]
+    fn budget_frames_are_spread_without_a_clock() {
+        let covered: Vec<u32> = (0..283).collect();
+        let a = spread_frames(&covered, BUDGET_FRAMES);
+        let b = spread_frames(&covered, BUDGET_FRAMES);
+        assert_eq!(a, b);
+        assert_eq!(a, [35, 106, 176, 247]);
+        assert_eq!(spread_frames(&[5], BUDGET_FRAMES), [5]);
+        assert_eq!(spread_frames(&[10, 20], BUDGET_FRAMES), [10, 20]);
+    }
+
+    #[test]
+    fn budget_refusal_explains_existing_grain_and_reachable_time() {
+        let over = budget_refused(
+            560.0, 1130.0, 529.0, 11, 32, (9.5, [0.77, 0.62]),
+            32, (4.2, [0.77, 0.62]), 1130.0, "rendom render final".into(),
+        );
+        assert_eq!(over.code, "speed.budget");
+        assert!(over.message.contains("32 samples already have grain 4.2"), "{}", over.message);
+        assert!(over.message.contains("1.13 s stays"), "{}", over.message);
+
+        let reachable = budget_refused(
+            400.0, 1000.0, 390.0, 10, 32, (4.8, [0.5, 0.5]),
+            18, (3.1, [0.5, 0.5]), 610.0, "rendom render final --samples 18".into(),
+        );
+        assert!(reachable.message.contains("0.61 s can be reached, with 18 samples and not 32"), "{}", reachable.message);
+
+        let floor = budget_refused(
+            100.0, 1000.0, 150.0, 1, 32, (2.0, [0.5, 0.5]),
+            1, (2.0, [0.5, 0.5]), 150.0, "rendom render final --samples 1".into(),
+        );
+        assert!(floor.message.contains("even 1 sample takes 0.15 s"), "{}", floor.message);
+        assert!(floor.message.contains("with 1 sample and not 32"), "{}", floor.message);
+    }
+
+    #[test]
+    fn without_the_field_skips_scenes_whose_operators_ask_the_film_field() {
+        let plain = scene(json!({"film": {"distance": "field.slang"}}));
+        assert!(without_the_field_plain(&plain).is_some());
+        let with_follow = scene(json!({
+            "film": {"distance": "field.slang"},
+            "objects": [{
+                "name": "box", "class": "block", "size": [1, 1, 1], "at": [0, 0, 0], "look": "pane",
+                "build": {"kind": "solid", "operators": [{"name": "slide", "operator": "follow", "set": {"at": 0, "lasts": 1, "shape": "film"}}]}
+            }]
+        }));
+        assert!(without_the_field_plain(&with_follow).is_none());
+        let with_attract = scene(json!({
+            "film": {"distance": "field.slang"},
+            "objects": [{
+                "name": "box", "class": "block", "size": [1, 1, 1], "at": [0, 0, 0], "look": "pane",
+                "build": {"kind": "solid", "operators": [{"name": "pull", "operator": "attract", "set": {"at": 0, "to": "film"}}]}
+            }]
+        }));
+        assert!(without_the_field_plain(&with_attract).is_none());
+        let with_ball = scene(json!({
+            "film": {"distance": "field.slang"},
+            "objects": [{
+                "name": "box", "class": "block", "size": [1, 1, 1], "at": [0, 0, 0], "look": "pane",
+                "build": {"kind": "solid", "operators": [{"name": "slide", "operator": "follow", "set": {"at": 0, "lasts": 1, "shape": "ball"}}]}
+            }]
+        }));
+        assert!(without_the_field_plain(&with_ball).is_some());
+    }
+
+    #[test]
+    fn speed_summary_stays_within_five_lines_in_every_branch() {
+        let dummy = scene(json!({}));
+        let c_seen = Change { what: "fog off".into(), command: "rendom scene set a 0".into(), loses: "fog", scene: dummy.clone() };
+        let c_unseen = Change { what: "speed auto".into(), command: "rendom scene set speed auto".into(), loses: "none", scene: dummy };
+        let passes: BTreeMap<String, f64> = [("trace".into(), 60.0), ("shadow".into(), 40.0)].into();
+        let big_field = Trial { old: 1000.0, new: 100.0, unrest: 0.01 };
+        let t_seen = Trial { old: 1000.0, new: 600.0, unrest: 0.01 };
+        let t_unseen = Trial { old: 1000.0, new: 800.0, unrest: 0.01 };
+        let seen_apart = Apart { by: 10.0, noise: 1.0, at: [0.5, 0.5], seen: true };
+        let unseen_apart = Apart { by: 0.5, noise: 1.0, at: [0.5, 0.5], seen: false };
+
+        let cases: Vec<(Vec<(&Change, Trial, Apart, Option<[f32; 2]>)>, usize, Option<&Trial>, bool, Option<&str>)> = vec![
+            // field largest + seen + unseen
+            (vec![(&c_seen, Trial { old: 1000.0, new: 600.0, unrest: 0.01 }, seen_apart, None), (&c_unseen, Trial { old: 1000.0, new: 800.0, unrest: 0.01 }, unseen_apart, Some([4.0, 3.0]))], 2, Some(&big_field), true, Some("style note")),
+            // field largest + unseen only
+            (vec![(&c_unseen, Trial { old: 1000.0, new: 800.0, unrest: 0.01 }, unseen_apart, None)], 1, Some(&big_field), true, Some("style note")),
+            // field largest + no changes
+            (vec![], 0, Some(&big_field), true, Some("style note")),
+            // no field + seen + unseen
+            (vec![(&c_seen, t_seen, seen_apart, None), (&c_unseen, t_unseen, unseen_apart, None)], 2, None, true, Some("style note")),
+            // no field + seen only
+            (vec![(&c_seen, Trial { old: 1000.0, new: 600.0, unrest: 0.01 }, seen_apart, None)], 1, None, true, Some("style note")),
+            // busy card
+            (vec![(&c_unseen, Trial { old: 1000.0, new: 800.0, unrest: 0.1 }, unseen_apart, None)], 1, Some(&big_field), false, Some("style note")),
+        ];
+        for (idx, (tried, count, field, quiet, style)) in cases.iter().enumerate() {
+            let (says, _) = summarize_speed(1000.0, Quality::FILM, 100, &passes, tried, *count, *field, *quiet, 0.05, *style);
+            assert!((3..=5).contains(&says.len()), "case {idx} had {} lines: {says:?}", says.len());
+            if *quiet && field.is_some() {
+                assert!(says[2].contains("distance function"), "case {idx}: {says:?}");
+            }
+            if *count == 0 && *quiet {
+                assert!(says.iter().any(|l| l.contains("no change it knows applies")), "case {idx}: {says:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn field_note_appears_only_for_look_and_final_with_unbaked_field() {
+        let with_dist = scene(json!({
+            "film": {"distance": "field.slang"},
+            "objects": [{"name": "statue", "class": "free", "size": [1, 1, 2], "at": [0, 0, 1], "look": "pane", "build": {"kind": "field"}}]
+        }));
+        let with_named_field = scene(json!({
+            "objects": [{"name": "rock", "class": "free", "size": [1, 1, 1], "at": [0, 0, 0.5], "look": "pane", "build": {"kind": "field", "shape": "rock"}}]
+        }));
+        let plain_solid = scene(json!({}));
+
+        // Never in clay, raw, or draft
+        for q in &Quality::NAMES[..3] {
+            assert!(field_note(q, &with_dist, Path::new("scene.json"), 800.0, 1000.0, 1).is_none(), "{q}");
+        }
+        // Never without film.distance or Build::Field
+        for q in &Quality::NAMES[3..] {
+            assert!(field_note(q, &plain_solid, Path::new("scene.json"), 800.0, 1000.0, 1).is_none(), "{q}");
+        }
+        // Never below a tenth of the picture (silent when the function costs next to nothing)
+        assert!(field_note(Quality::NAMES[4], &with_dist, Path::new("scene.json"), 99.0, 1000.0, 1).is_none());
+        assert!(field_note(Quality::NAMES[4], &with_dist, Path::new("scene.json"), 100.0, 1000.0, 1).is_some());
+
+        // Look and final with film.distance
+        let single = field_note(Quality::NAMES[4], &with_dist, Path::new("scene.json"), 780.0, 1000.0, 1).unwrap();
+        assert!(!single.contains('\n'));
+        assert!(single.contains("at most 78 %"), "{single}");
+        assert!(single.contains("780 of 1000 ms in trace and shadow"), "{single}");
+        assert!(single.ends_with("rendom bake form statue"), "{single}");
+
+        // Multi-frame list reports per-frame ms and carries explicit --scene
+        let many = field_note(Quality::NAMES[3], &with_named_field, Path::new("shots/a.scene.json"), 1500.0, 2000.0, 3).unwrap();
+        assert!(many.contains("at most 75 %"), "{many}");
+        assert!(many.contains("500 of 667 ms a frame in trace and shadow"), "{many}");
+        assert!(many.ends_with("rendom bake form rock --scene shots/a.scene.json"), "{many}");
+
+        // `rendom speed` also stays silent about the distance function when it costs under a tenth of the picture
+        let small_field = Trial { old: 1000.0, new: 920.0, unrest: 0.01 };
+        let passes: BTreeMap<String, f64> = [("trace".into(), 60.0), ("shadow".into(), 40.0)].into();
+        let (says, _) = summarize_speed(1000.0, Quality::NAMES[4], 100, &passes, &[], 0, Some(&small_field), true, 0.01, None);
+        assert!(!says.iter().any(|l| l.contains("distance function")), "{says:?}");
+        let big_field = Trial { old: 1000.0, new: 200.0, unrest: 0.01 };
+        let (says_big, _) = summarize_speed(1000.0, Quality::NAMES[4], 100, &passes, &[], 0, Some(&big_field), true, 0.01, None);
+        assert!(says_big[2].contains("1000 ms with it, 200 ms without"), "{says_big:?}");
     }
 
     #[test]
@@ -746,5 +1397,15 @@ mod tests {
         assert!(!one((5, 13), 1.5).seen);
         assert!(old.apart(&picture(&|_, y| if y >= 12 { 1.5 } else { 0.0 }), &noise, 1.0).seen);
         assert!(!old.apart(&old, &noise, 1.0).seen);
+    }
+
+    #[test]
+    fn stderr_progress_and_duration_estimate_are_human_readable() {
+        let line = format_apart(Apart { by: 1.0106993, noise: 0.14630212, at: [0.48, 0.93], seen: false });
+        assert!(!line.contains("Apart"), "{line}");
+        assert_eq!(line, "diff 1.01/255, noise 0.15/255 at 48 % across, 93 % down, seen=false");
+        let est = estimate_speed_ms(1000.0, 3, 6, false);
+        assert!(est > 150_000.0 && est < 250_000.0, "est={est}");
+        assert!(estimate_speed_ms(1000.0, 3, 6, true) > est);
     }
 }

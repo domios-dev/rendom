@@ -21,7 +21,7 @@ mod scene;
 mod screen;
 mod sheet;
 mod size;
-mod speed;
+pub(crate) mod speed;
 mod table;
 mod variant;
 mod watch;

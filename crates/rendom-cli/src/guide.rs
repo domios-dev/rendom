@@ -141,7 +141,7 @@ pub const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "shapes",
-        summary: "Towers, rocks, arches, columns and domes by name, with values that can move",
+        summary: "Named shapes (tower, rock, arch, column, dome); bake solid ones to models",
         markdown: include_str!("../../../docs/guide/shapes.md"),
         picture: include_bytes!("../../../docs/guide/pictures/shapes.png"),
     },
@@ -189,13 +189,13 @@ pub const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "shaders",
-        summary: "Film Slang shaders (distance, surface, light, air) and film operators",
+        summary: "Film Slang shaders (surface, light, air, distance for flow or baking) and operators",
         markdown: include_str!("../../../docs/guide/shaders.md"),
         picture: include_bytes!("../../../docs/guide/pictures/shaders.png"),
     },
     Topic {
         name: "looking",
-        summary: "Rendering checked stills, reading pass timings and stderr logs",
+        summary: "Checked stills, pass timings, stderr logs, and judging clips with sound",
         markdown: include_str!("../../../docs/guide/looking.md"),
         picture: include_bytes!("../../../docs/guide/pictures/looking.png"),
     },
@@ -207,7 +207,7 @@ pub const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "rendering",
-        summary: "Qualities, five-field rule, output formats, atomic checks",
+        summary: "Qualities, output formats, atomic checks, and judging exported clips",
         markdown: include_str!("../../../docs/guide/rendering.md"),
         picture: include_bytes!("../../../docs/guide/pictures/rendering.png"),
     },
@@ -263,7 +263,7 @@ pub const LIST_KINDS: &[ListKind] = &[
     },
     ListKind {
         name: "shapes",
-        summary: "Whole shapes for an object of kind \"field\": tower, rock, arch, column, dome (pass a name for its values)",
+        summary: "Named shapes for kind \"field\" (tower, rock, arch, column, dome); bake solid ones with rendom bake form",
     },
     ListKind {
         name: "classes",
@@ -384,7 +384,7 @@ pub fn overview(json_mode: bool) -> Output {
     .ok();
     writeln!(
         text,
-        "  5. Verify and export (`rendom film check`, then `rendom export clip`; see `rendom guide rendering`)."
+        "  5. Verify, export, and judge (`rendom film check`, `rendom export clip`; watch with sound if you can, else `rendom sheet`; `rendom guide rendering`)."
     )
     .ok();
     writeln!(text).ok();
@@ -1569,7 +1569,7 @@ fn detail_stone(asked: &str) -> Result<(String, Value, Vec<String>), Error> {
 }
 
 fn list_shapes() -> (String, Value, Vec<String>) {
-    let mut text = String::from("SHAPES — in \"build\": {\"kind\": \"field\", \"shape\": \"rock\"}; run `rendom guide list shapes <name>` for values\n\n");
+    let mut text = String::from("SHAPES — in \"build\": {\"kind\": \"field\", \"shape\": \"rock\"} (bake solid ones with `rendom bake form`); run `rendom guide list shapes <name>` for values\n\n");
     let mut items = Vec::new();
     for shape in rendom_kit::shapes() {
         writeln!(text, "  {:<12} {}", shape.name, shape.about).ok();

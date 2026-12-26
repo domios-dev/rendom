@@ -1,6 +1,6 @@
 # Scene JSON Format (`rendom.scene/1`)
 
-Reference the `rendom.scene/1` root keys, five `build.kind` object types, visibility switches, and external table layout.
+Reference the `rendom.scene/1` root keys, `build.kind` object types, visibility switches, and external table layout.
 
 ## Example
 
@@ -31,7 +31,7 @@ rendom frame --scene scene.json --at 0f
 ## Five values
 
 - Root keys: `schema` (`"rendom.scene/1"`), `name`, `frame` (`[1080, 1920]`), `seed`, `objects`, `shots`, optional `groups`, `looks`, `tracks`, `film`, `parts`, `speed`, `models`.
-- `build.kind`: `"solid"` box (default), `"pieces"` box table, `"points"` table, `"copies"` of `models`, `"plane"` face, `"field"` (`rendom guide shapes`), `"letters"` (`rendom guide letters`).
+- `build.kind`: `"solid"` box (default), `"mesh"` (`.glb`, `rendom guide meshes`), `"pieces"`, `"points"`, `"copies"`, `"plane"`, `"field"` (`rendom guide shapes`), `"letters"` (`rendom guide letters`).
 - `seen` (default `"both"`): `"both"` everywhere, `"direct"` hidden from mirrors, `"mirror"` only in reflections.
 - `casts` (default `true`): `false` casts no shadow and emits no light — for snow, sparks, or dust.
 - `table`: `{"file": "tables/wall.json", "digest": "<sha256>"}` storing `maker` (`script`, `parameters`, `digest`) and `columns` (or binary `.rtab`).

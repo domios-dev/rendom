@@ -1,6 +1,6 @@
 # Choosing with the Eyes: Sheets, Variants, and Compare
 
-Compare looks, knobs, moments, and scene variants side by side with `sheet`, `compare`, and `variant` instead of guessing numbers.
+Compare looks, knobs, moments, and variants side by side with `sheet`, `compare`, and `variant`.
 
 ## Example
 
@@ -23,7 +23,7 @@ rendom sheet --knob slate.soaked --values 0,0.5,1 --at 0f --out out/soaked.png
 - `compare A B --at T`: places two revisions, variants, qualities (`--fit` rescales), or PNGs side by side with a difference panel.
 - `scene apply FILE --dry-run --sheet --at T`: previews a batch change before/after in one sheet without writing a revision.
 
-What is there already: `rendom scene show`. All flags: `rendom help sheet`, `rendom help variant`, `rendom help compare`, `rendom guide list presets`.
+Watch an exported clip with its sound if you can; use `--strikes` or `--every` sheets when reading motion as a series. More: `rendom scene show`, `rendom help sheet`, `rendom help variant`, `rendom help compare`, `rendom guide list presets`.
 
 ## Picture
 
