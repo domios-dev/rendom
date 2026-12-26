@@ -98,6 +98,13 @@ def _configure_render_settings(
     scene.view_settings.exposure = 0.0
     scene.view_settings.gamma = 1.0
 
+    # Use GPU compositor in Blender 4.5+ for fast flat-tone & outline passes
+    try:
+        scene.render.compositor_device = "GPU"
+    except Exception:
+        pass
+    scene.render.image_settings.compression = 15
+
     vl = scene.view_layers[0]
     vl.use_pass_z = True
     vl.use_pass_normal = True
@@ -106,7 +113,7 @@ def _configure_render_settings(
 
     if engine == "eevee":
         scene.render.engine = "BLENDER_EEVEE_NEXT"
-        scene.eevee.taa_render_samples = 16 if mode == "flat" else 64
+        scene.eevee.taa_render_samples = 16 if mode == "flat" else 32
         scene.eevee.use_shadows = True
         scene.eevee.use_raytracing = mode == "pbr"
     else:
@@ -123,11 +130,18 @@ def _configure_render_settings(
                 pass
         scene.render.use_persistent_data = True
         scene.cycles.use_adaptive_sampling = True
-        scene.cycles.use_denoising = True
+        scene.cycles.adaptive_threshold = 0.015
+        scene.cycles.use_denoising = mode != "flat"
         try:
-            scene.cycles.denoiser = "OPENIMAGEDENOISE"
+            scene.cycles.denoising_use_gpu = True
         except Exception:
             pass
+        for dn in ("OPTIX", "OPENIMAGEDENOISE"):
+            try:
+                scene.cycles.denoiser = dn
+                break
+            except Exception:
+                pass
         if mode == "flat":
             scene.cycles.samples = 16
             scene.cycles.max_bounces = 0
@@ -140,7 +154,7 @@ def _configure_render_settings(
             vl.use_pass_emit = True
             vl.use_pass_environment = True
         else:
-            scene.cycles.samples = 64
+            scene.cycles.samples = 32
             scene.cycles.max_bounces = 2
             scene.cycles.diffuse_bounces = 2
             scene.cycles.glossy_bounces = 2
@@ -264,9 +278,38 @@ def _build_materials(
                     return tex.outputs["Color"]
             return None
 
+        rim_col = row.get("rim_colour")
+        rim_blend = float(row.get("rim_blend", 0.22))
+
         if mode == "flat":
             pat_sock = _pattern_source_socket() if is_pattern_baked else None
-            if pat_sock is not None:
+            if rim_col is not None:
+                # Stylized flat silhouette + razor-thin hard Fresnel rim (matches RENDOM proof_man)
+                lw = nt.nodes.new("ShaderNodeLayerWeight")
+                lw.location = (-320, 120)
+                lw.inputs["Blend"].default_value = rim_blend
+
+                gt = nt.nodes.new("ShaderNodeMath")
+                gt.operation = "GREATER_THAN"
+                gt.location = (-120, 120)
+                gt.inputs[1].default_value = float(row.get("rim_threshold", 0.55))
+
+                mix_c = nt.nodes.new("ShaderNodeMix")
+                mix_c.data_type = "RGBA"
+                mix_c.location = (80, 0)
+                mix_c.inputs[6].default_value = (float(base[0]), float(base[1]), float(base[2]), 1.0)
+                mix_c.inputs[7].default_value = (float(rim_col[0]), float(rim_col[1]), float(rim_col[2]), 1.0)
+
+                em = nt.nodes.new("ShaderNodeEmission")
+                em.location = (300, 0)
+                em.inputs["Strength"].default_value = 1.0
+
+                nt.links.new(lw.outputs["Facing"], gt.inputs[0])
+                nt.links.new(gt.outputs["Value"], mix_c.inputs["Factor"])
+                nt.links.new(mix_c.outputs[2], em.inputs["Color"])
+                nt.links.new(em.outputs["Emission"], out.inputs["Surface"])
+                shines = True
+            elif pat_sock is not None:
                 # Baked pattern (COLOR_0 or TEXCOORD_0 + PNG): emit directly so EEVEE and Cycles
                 # display identical painted colours without re-quantizing through light steps.
                 em = nt.nodes.new("ShaderNodeEmission")
@@ -436,12 +479,18 @@ def _build_compositor(
     if line_dark > 0.0:
         edge_sockets = []
 
-        # Depth edge (available in both EEVEE Next and Cycles)
+        # Depth edge (available in both EEVEE Next and Cycles) — clamp far sky (> 250 m) so sky backdrops never band
         if "Depth" in rl.outputs:
+            d_clamp = nt.nodes.new("CompositorNodeMath")
+            d_clamp.operation = "MINIMUM"
+            d_clamp.inputs[1].default_value = 250.0
+            d_clamp.location = (260, -40)
+            nt.links.new(rl.outputs["Depth"], d_clamp.inputs[0])
+
             d_edge = nt.nodes.new("CompositorNodeFilter")
             d_edge.filter_type = "SOBEL"
             d_edge.location = (400, -40)
-            nt.links.new(rl.outputs["Depth"], d_edge.inputs["Image"])
+            nt.links.new(d_clamp.outputs["Value"], d_edge.inputs["Image"])
 
             d_bw = nt.nodes.new("CompositorNodeRGBToBW")
             d_bw.location = (560, -40)
@@ -561,41 +610,56 @@ def _build_world(scene: bpy.types.Scene, frame_data: dict[str, Any], mode: str) 
     if sky:
         horizon = sky.get("low", sky.get("horizon", [0.22, 0.25, 0.30]))
         zenith = sky.get("high", sky.get("zenith", [0.06, 0.08, 0.14]))
-        raw_fill = sky.get("fill", 0.0)
+        raw_fill = sky.get("fill", [0.0, 0.0, 0.0])
         if isinstance(raw_fill, list):
-            fill = max((float(x) for x in raw_fill[:3]), default=0.0)
+            fill_rgb = [float(raw_fill[i]) if i < len(raw_fill) else 0.0 for i in range(3)]
         else:
-            fill = float(raw_fill)
+            fval = float(raw_fill)
+            fill_rgb = [fval, fval, fval]
+
         tex = nt.nodes.new("ShaderNodeTexCoord")
-        tex.location = (-450, 100)
+        tex.location = (-550, 120)
         sep = nt.nodes.new("ShaderNodeSeparateXYZ")
-        sep.location = (-280, 100)
+        sep.location = (-360, 120)
         mix = nt.nodes.new("ShaderNodeMix")
         mix.data_type = "RGBA"
         mix.clamp_factor = True
-        mix.location = (-60, 100)
-        mix.inputs[6].default_value = (horizon[0], horizon[1], horizon[2], 1.0)
-        mix.inputs[7].default_value = (zenith[0], zenith[1], zenith[2], 1.0)
+        mix.location = (-160, 120)
+        mix.inputs[6].default_value = (float(horizon[0]), float(horizon[1]), float(horizon[2]), 1.0)
+        mix.inputs[7].default_value = (float(zenith[0]), float(zenith[1]), float(zenith[2]), 1.0)
         nt.links.new(tex.outputs["Generated"], sep.inputs["Vector"])
         nt.links.new(sep.outputs["Z"], mix.inputs["Factor"])
-        nt.links.new(mix.outputs[2], bg.inputs["Color"])
-        bg.inputs["Strength"].default_value = max(fill, 0.0)
+
+        # Camera sees sky gradient (low..high); scene lighting sees ambient fill (matching RENDOM light.sky)
+        lp = nt.nodes.new("ShaderNodeLightPath")
+        lp.location = (-160, 320)
+
+        bg_cam = nt.nodes.new("ShaderNodeBackground")
+        bg_cam.location = (80, 160)
+        bg_cam.inputs["Strength"].default_value = 1.0
+        nt.links.new(mix.outputs[2], bg_cam.inputs["Color"])
+
+        bg_fill = nt.nodes.new("ShaderNodeBackground")
+        bg_fill.location = (80, -20)
+        bg_fill.inputs["Color"].default_value = (fill_rgb[0], fill_rgb[1], fill_rgb[2], 1.0)
+        bg_fill.inputs["Strength"].default_value = 1.0
+
+        mix_sh = nt.nodes.new("ShaderNodeMixShader")
+        mix_sh.location = (260, 100)
+        nt.links.new(lp.outputs["Is Camera Ray"], mix_sh.inputs["Fac"])
+        nt.links.new(bg_fill.outputs["Background"], mix_sh.inputs[1])
+        nt.links.new(bg_cam.outputs["Background"], mix_sh.inputs[2])
+        nt.links.new(mix_sh.outputs["Shader"], out.inputs["Surface"])
     else:
         bg.inputs["Color"].default_value = (0.0, 0.0, 0.0, 1.0)
         bg.inputs["Strength"].default_value = 0.0
+        nt.links.new(bg.outputs["Background"], out.inputs["Surface"])
 
-    nt.links.new(bg.outputs["Background"], out.inputs["Surface"])
-
-    if fog and float(fog.get("haze", 0.0)) > 0.0:
-        world["rendom_fog_haze"] = float(fog["haze"])
+    if fog and (float(fog.get("haze", 0.0)) > 0.0 or float(fog.get("dense", 0.0)) > 0.0):
+        world["rendom_fog_haze"] = float(fog.get("haze", 0.0))
         world["rendom_fog_colour"] = list(fog.get("colour", [0.5, 0.5, 0.5]))
-        if mode == "pbr":
-            vol = nt.nodes.new("ShaderNodeVolumeScatter")
-            vol.location = (150, -120)
-            fc = fog.get("colour", [0.5, 0.5, 0.5])
-            vol.inputs["Color"].default_value = (fc[0], fc[1], fc[2], 1.0)
-            vol.inputs["Density"].default_value = float(fog["haze"])
-            nt.links.new(vol.outputs["Volume"], out.inputs["Volume"])
+        # NOTE: Never attach infinite world VolumeScatter when SUN lights exist (infinite extinction kills sunlight).
+        # Bounded fog volumes are created per-scene when needed so SUN + sky stay unattenuated at infinity.
 
 
 def _build_camera(scene: bpy.types.Scene, frames: list[dict[str, Any]]) -> bpy.types.Object:
@@ -743,7 +807,56 @@ def _build_objects(
         casts = bool(obj_def.get("casts", True))
         seen = str(obj_def.get("seen", "both"))
 
-        if kind in ("mesh", "solid", "plane", "pieces", "field_proxy"):
+        if kind == "skinned_mesh":
+            # Preserve Armature, Skinned Mesh, Walk Action, and multi-part material slots
+            before_objs = set(bpy.data.objects)
+            bpy.ops.import_scene.gltf(filepath=str((export_dir / obj_def["mesh_glb"]).resolve()))
+            new_objs = [o for o in bpy.data.objects if o not in before_objs]
+            bpy.context.view_layer.update()
+
+            holder = bpy.data.objects.new(name=name, object_data=None)
+            holder.location = Vector(obj_def["world_origin"])
+            holder.rotation_mode = "QUATERNION"
+            if "rotation_quat" in obj_def:
+                rq = obj_def["rotation_quat"]
+                holder.rotation_quaternion = Quaternion((float(rq[0]), float(rq[1]), float(rq[2]), float(rq[3]))).normalized()
+            else:
+                holder.rotation_quaternion = Euler((0.0, 0.0, math.radians(float(obj_def.get("yaw", 0.0)))), "XYZ").to_quaternion()
+            sc = obj_def["scale"]
+            holder.scale = Vector((float(sc[0]), float(sc[1]), float(sc[2])))
+            scene.collection.objects.link(holder)
+
+            part_map: dict[str, str] = obj_def.get("parts") or {}
+            mesh_child: bpy.types.Object | None = None
+            for o in new_objs:
+                if o.parent is None:
+                    o.parent = holder
+                if o.type == "MESH" and o.data is not None:
+                    o.pass_index = next_pass_index
+                    _apply_visibility(o, casts, seen)
+                    if o.data.materials:
+                        for s_idx, orig_mat in enumerate(list(o.data.materials)):
+                            slot_name = orig_mat.name.split(".")[0] if orig_mat else ""
+                            look_name = part_map.get(slot_name, look)
+                            mapped = mats.get(look_name) or mat
+                            if mapped is not None:
+                                o.data.materials[s_idx] = mapped
+                    else:
+                        _assign_material(o, mat)
+                    mesh_child = o
+            next_pass_index += 1
+
+            # Optional per-frame world root keyframes (for skeletal walk along a path)
+            for ft in obj_def.get("frame_transforms") or []:
+                f_idx = int(ft["frame"])
+                holder.location = Vector(ft["location"])
+                rq = ft["rotation_quat"]
+                holder.rotation_quaternion = Quaternion((float(rq[0]), float(rq[1]), float(rq[2]), float(rq[3]))).normalized()
+                holder.keyframe_insert(data_path="location", frame=f_idx)
+                holder.keyframe_insert(data_path="rotation_quaternion", frame=f_idx)
+            placed_objects[name] = mesh_child if mesh_child is not None else holder
+
+        elif kind in ("mesh", "solid", "plane", "pieces", "field_proxy"):
             base_mesh = get_mesh(obj_def["mesh_glb"], f"mesh_{name}")
             # Duplicate mesh data-block only if another object already bound a different material
             if base_mesh.materials and (mat is None or base_mesh.materials[0] != mat):
@@ -753,8 +866,14 @@ def _build_objects(
                 mesh_data = base_mesh
             o = bpy.data.objects.new(name=name, object_data=mesh_data)
             o.location = Vector(obj_def["world_origin"])
-            o.rotation_mode = "XYZ"
-            o.rotation_euler = Euler((0.0, 0.0, math.radians(float(obj_def.get("yaw", 0.0)))), "XYZ")
+            o.rotation_mode = "QUATERNION" if obj_def.get("frame_transforms") else "XYZ"
+            if obj_def.get("frame_transforms"):
+                ft0 = obj_def["frame_transforms"][0]
+                o.location = Vector(ft0["location"])
+                rq = ft0["rotation_quat"]
+                o.rotation_quaternion = Quaternion((float(rq[0]), float(rq[1]), float(rq[2]), float(rq[3]))).normalized()
+            else:
+                o.rotation_euler = Euler((0.0, 0.0, math.radians(float(obj_def.get("yaw", 0.0)))), "XYZ")
             sc = obj_def["scale"]
             o.scale = Vector((float(sc[0]), float(sc[1]), float(sc[2])))
             o.pass_index = next_pass_index
@@ -762,6 +881,13 @@ def _build_objects(
             _assign_material(o, mat)
             _apply_visibility(o, casts, seen)
             scene.collection.objects.link(o)
+            for ft in obj_def.get("frame_transforms") or []:
+                f_idx = int(ft["frame"])
+                o.location = Vector(ft["location"])
+                rq = ft["rotation_quat"]
+                o.rotation_quaternion = Quaternion((float(rq[0]), float(rq[1]), float(rq[2]), float(rq[3]))).normalized()
+                o.keyframe_insert(data_path="location", frame=f_idx)
+                o.keyframe_insert(data_path="rotation_quaternion", frame=f_idx)
             placed_objects[name] = o
 
         elif kind == "mesh_sequence":
