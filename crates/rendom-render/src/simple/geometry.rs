@@ -298,6 +298,7 @@ impl Geometry {
             })
         };
         let mut meshes = read_meshes(shaders, scene)?;
+        check_model_skeletons(scene, &meshes)?;
         if !whole {
             colour_corners(scene, &mut meshes);
         }
@@ -432,19 +433,6 @@ impl Geometry {
                 }),
                 stone: look.map_or(Ok(None), |look| stone_of(look.kind.as_str(), &look.values))?,
             });
-        }
-        for objects in scene.models.values() {
-            for object in objects {
-                if let Some(m) = mesh(object)
-                    && let Some(skel) = &m.skeleton
-                {
-                    skinned.push(SkinnedActor {
-                        name: object.name.as_str().to_owned(),
-                        group_index: None,
-                        skeleton: skel.clone(),
-                    });
-                }
-            }
         }
         let planes = scene.by_name().into_iter();
         let planes = planes.filter(|object| matches!(object.build, Build::Plane));
@@ -624,7 +612,7 @@ impl parts::Geometry for Geometry {
                     all_bones.extend(actor.skeleton.bones_at(clip, anim_t, true));
                 }
             }
-            now.skin_bones(passes, &all_bones);
+            now.skin_bones(passes, &all_bones).map_err(of_card)?;
         }
         now.sample(passes, Some(pieces.now), at).map_err(of_card)
     }
@@ -698,6 +686,28 @@ pub(crate) fn upload<T: bytemuck::NoUninit>(
     let buffer = passes.temp_buffer(name, size_of_val(data) as u64);
     passes.upload(buffer, data);
     buffer
+}
+
+/// Refuses any model in `scene.models` that carries a skinned mesh: copies share one static structure,
+/// whereas each animated person should be its own object sharing the same model on the card.
+fn check_model_skeletons(scene: &Scene, meshes: &BTreeMap<Digest, Mesh>) -> Result<(), Error> {
+    for (model_name, objects) in &scene.models {
+        for object in objects {
+            if let Build::Mesh { digest, .. } = &object.build
+                && meshes.get(digest).is_some_and(|m| m.skeleton.is_some())
+            {
+                return Err(Error::new(
+                    rendom_core::Failure::Refused,
+                    "mesh.copies_skinned",
+                    format!(
+                        "model \"{model_name}\" holds a mesh with a skeleton, which cannot be used in copies"
+                    ),
+                    "put one object for each person instead of copies; they share the model's triangles and rest pose on the card",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -776,5 +786,65 @@ mod tests {
         assert!((40..360).contains(&inside), "{inside} of 400 places in the words");
         assert!(read_sheet(&saved.path, &layer(Digest::of(b"another"))).is_err());
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn skinned_mesh_in_model_for_copies_is_refused() {
+        use rendom_mesh::{BoneNode, Corner, Joint, Material, Part, Skeleton, SkinWeight};
+        use serde_json::json;
+
+        let digest = Digest::of(b"skinned_walker");
+        let scene_json = json!({
+            "schema": "rendom.scene/1", "name": "t", "frame": [9, 16], "seed": 1,
+            "models": {
+                "crowd": [{
+                    "name": "walker", "class": "free", "size": [1, 1, 2], "at": [0, 0, 1], "look": "paint",
+                    "build": {"kind": "mesh", "file": "walker.glb", "digest": digest}
+                }]
+            },
+            "objects": [{
+                "name": "people", "class": "free", "size": [1, 1, 2], "at": [0, 0, 1], "look": "paint",
+                "build": {"kind": "copies", "of": ["crowd"],
+                    "table": {"id": {"u32": [1]}, "rest_place": {"vec3": [[0, 0, 0]]}}}
+            }],
+            "looks": {"paint": {"kind": "material.slate", "values": {}}},
+            "shots": [{"name": "s", "from": 0, "to": 1, "shutter": 0.5,
+                "camera": [{"at": 0, "pos": [0, -5, 2], "target": [0, 0, 1], "vfov": 40, "aperture": 0.0, "focus": 5}]}]
+        });
+        let scene = Scene::read("scene.json", &scene_json.to_string()).unwrap();
+        let mesh = Mesh {
+            corners: vec![
+                Corner { place: [0.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [0.0; 2], colour: [1.0; 4] },
+                Corner { place: [1.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [0.0; 2], colour: [1.0; 4] },
+                Corner { place: [0.0, 1.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [0.0; 2], colour: [1.0; 4] },
+            ],
+            triangles: vec![[0, 1, 2]],
+            parts: vec![Part { node: "m".into(), material: 0, first: 0, count: 1, cut: false }],
+            materials: vec![Material {
+                name: "m".into(), colour: [1.0; 4], rough: 1.0, metal: 0.0, glow: [0.0; 3],
+                colour_picture: None, rough_picture: None, glow_picture: None, cut: None,
+            }],
+            pictures: Vec::new(),
+            bounds: [[0.0; 3], [1.0, 1.0, 1.0]],
+            moments: Vec::new(),
+            patterns: Vec::new(),
+            skeleton: Some(Skeleton {
+                nodes: vec![BoneNode {
+                    name: "root".into(), parent: None,
+                    translation: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0], scale: [1.0; 3], matrix: None,
+                }],
+                joints: vec![Joint { name: "root".into(), node: 0, inverse_bind: rendom_mesh::IDENTITY_BONE }],
+                rest_places: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                rest_normals: vec![[0.0, 0.0, 1.0]; 3],
+                weights: vec![SkinWeight { joints: [0; 4], weights: [1.0, 0.0, 0.0, 0.0] }; 3],
+                clips: Vec::new(),
+            }),
+            ignored: Vec::new(),
+        };
+        let mut loaded = BTreeMap::new();
+        loaded.insert(digest, mesh);
+        let err = check_model_skeletons(&scene, &loaded).unwrap_err();
+        assert_eq!(err.code, "mesh.copies_skinned");
+        assert!(err.next.contains("one object"), "way out must name one object per person: {err:?}");
     }
 }

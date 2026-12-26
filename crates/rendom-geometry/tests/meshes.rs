@@ -684,7 +684,7 @@ fn skinned_mesh_on_card_agrees_with_plain_version_at_20_moments() {
         let mut frame = geometry.frame(&mut g, &[0]).unwrap();
         let places = g.temp_buffer("places", PIECE_BYTES);
         g.upload(places, &now);
-        frame.skin_bones(&mut g, &bones);
+        frame.skin_bones(&mut g, &bones).unwrap();
         let moment = Moment { tick, frame: m, field: [[0.0; 3]; 2], pixel: 1e-3, values: None, lean: None };
         frame.sample(&mut g, Some(places), moment).unwrap();
         let corners_buf = frame.skinned_corners_buffer(0).expect("actor 0 corners");
@@ -743,7 +743,7 @@ fn skinned_mesh_on_card_agrees_with_plain_version_at_20_moments() {
     let mut frame = geo5.frame(&mut g, &[0; 5]).unwrap();
     let places = g.temp_buffer("places", PIECE_BYTES * 5);
     g.upload(places, &now5);
-    frame.skin_bones(&mut g, &all_bones);
+    frame.skin_bones(&mut g, &all_bones).unwrap();
     let moment = Moment { tick: Tick(0), frame: 0, field: [[0.0; 3]; 2], pixel: 1e-3, values: None, lean: None };
     frame.sample(&mut g, Some(places), moment).unwrap();
     let rbuf = g.temp_buffer("rays", RAY_BYTES * 5);

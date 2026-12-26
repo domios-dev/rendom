@@ -156,6 +156,8 @@ pub struct Geometry {
     seen: Vec<u32>,
     /// Does light notice them?
     casts: Vec<bool>,
+    /// Is this object a skinned mesh (never placed in the static `landed` TLAS)?
+    skinned: Vec<bool>,
     has_field: bool,
     flying: Option<Accel>,
     landed: Landed,
@@ -503,6 +505,11 @@ impl Geometry {
             objects,
             seen: world.pieces.iter().map(|p| p.seen.bits(p.casts)).collect(),
             casts: world.pieces.iter().map(|p| p.casts).collect(),
+            skinned: world
+                .pieces
+                .iter()
+                .map(|p| p.shapes.mesh.is_some_and(|m| m.skeleton.is_some()))
+                .collect(),
             has_field: world.field.is_some(),
             flying: None,
             unlit: None,
@@ -631,11 +638,8 @@ impl Geometry {
     /// while the shutter is open (`rendom_motion::Motion::landed`).
     pub fn frame(&mut self, g: &mut Graph, landed: &[usize]) -> Result<Now> {
         top_ranges(&self.objects, landed)?;
-        // none of those that light does not notice counts as landed
-        let landed = landed.iter().zip(&self.casts);
-        let landed: Vec<usize> = landed
-            .map(|(n, casts)| if *casts { *n } else { 0 })
-            .collect();
+        // none of those that light does not notice, nor any skinned mesh, counts as landed
+        let landed = effective_landed(landed, &self.casts, &self.skinned);
         let mut down = top_ranges(&self.objects, &landed)?;
         let above = |lit: bool| {
             let objects = self.objects.iter().zip(&landed).enumerate();
@@ -1011,12 +1015,19 @@ impl Now {
     }
 
     /// Uploads concatenated bone matrices (`rendom_mesh::BoneMatrix`) for all skinned actors for the next [`Now::sample`].
-    pub fn skin_bones(&mut self, g: &mut Graph, bones: &[rendom_mesh::BoneMatrix]) {
+    pub fn skin_bones(&mut self, g: &mut Graph, bones: &[rendom_mesh::BoneMatrix]) -> Result<()> {
+        let expected = self
+            .forms_of
+            .as_ref()
+            .and_then(|m| m.skinning.as_ref())
+            .map_or(0, |s| s.total_bones as usize);
+        check_skin_bones(expected, bones.len())?;
         if !bones.is_empty() {
             let buf = g.temp_buffer("skinned mesh bones", size_of_val(bones) as u64);
             g.upload(buf, bones);
             self.skin_bones = Some(buf);
         }
+        Ok(())
     }
 
     /// Returns the `blas_corners` buffer for skinned actor `index`, if present (for tests comparing GPU vs CPU corners).
@@ -1232,9 +1243,49 @@ impl Now {
     }
 }
 
+/// Enforces `landed = 0` for unlit objects and skinned meshes so a deforming BLAS never sits in the static `landed` TLAS.
+fn effective_landed(landed: &[usize], casts: &[bool], skinned: &[bool]) -> Vec<usize> {
+    landed
+        .iter()
+        .zip(casts)
+        .zip(skinned)
+        .map(|((&n, &casts), &skinned)| if casts && !skinned { n } else { 0 })
+        .collect()
+}
+
+/// Validates that the caller supplied exactly one [`rendom_mesh::BoneMatrix`] per joint across all skinned actors.
+fn check_skin_bones(expected: usize, got: usize) -> Result<()> {
+    if got != expected {
+        return refused(
+            "geometry.skin_bones",
+            format!("got {got} bone matrices for skinned meshes, expected {expected}"),
+            "Pass concatenated bone matrices for every skinned actor in world order.",
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effective_landed_zeroes_skinned_and_unlit_objects() {
+        assert_eq!(
+            effective_landed(&[10, 5, 1, 3], &[true, false, true, true], &[false, false, true, false]),
+            vec![10, 0, 0, 3]
+        );
+    }
+
+    #[test]
+    fn skin_bones_rejects_wrong_bone_count() {
+        assert!(check_skin_bones(0, 0).is_ok());
+        assert!(check_skin_bones(36, 36).is_ok());
+        let short = check_skin_bones(36, 12).unwrap_err();
+        assert_eq!(short.code, "geometry.skin_bones");
+        let extra = check_skin_bones(36, 37).unwrap_err();
+        assert_eq!(extra.code, "geometry.skin_bones");
+    }
 
     /// A film has shapes, words and copies in any company. No card is needed to see that each compiles.
     #[test]

@@ -224,8 +224,8 @@ fn resting_groups(
     let close = *ticks.iter().max().expect("a frame has a sample");
     let mut takes = Vec::new();
     for group in groups {
-        // a form that still changes gives another light each time
-        if group.changes_after(open) {
+        // a form that still changes or a skinned mesh gives another light each time
+        if group.changes_after(open) || group.skinned {
             return Ok(None);
         }
         let motion = Motion::new(&group.table, &group.graph, &film.time.strikes)?;
@@ -251,4 +251,51 @@ fn is_lamp(film: Film, group: &Group, state: &FrameState) -> bool {
     let glow = rendom_core::Name::new(&format!("{name}.glow")).ok();
     let glow = glow.and_then(|glow| state.values.get(&glow));
     pane && glow != Some(&0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rendom_core::FilmTime;
+    use rendom_scene::{Scene, state_at};
+    use serde_json::json;
+
+    #[test]
+    fn resting_groups_skips_when_a_skinned_actor_is_present() {
+        let scene_json = json!({
+            "schema": "rendom.scene/1", "name": "t", "frame": [9, 16], "seed": 1,
+            "objects": [
+                {"name": "floor", "class": "ground", "size": [4, 4, 1], "at": [0, 0, -0.5], "look": "stone",
+                    "build": {"kind": "solid"}},
+                {"name": "actor", "class": "free", "size": [1, 1, 2], "at": [0, 0, 1], "look": "stone",
+                    "build": {"kind": "solid"}}
+            ],
+            "looks": {"stone": {"kind": "material.slate", "values": {}}},
+            "shots": [{"name": "s", "from": 0, "to": 2, "shutter": 0.5,
+                "camera": [{"at": 0, "pos": [0, -5, 2], "target": [0, 0, 1], "vfov": 40, "aperture": 0.0, "focus": 5}]}]
+        });
+        let time_json = json!({"rate": [24, 1], "end": 96000, "strikes": {}});
+        let scene = Scene::read("scene.json", &scene_json.to_string()).unwrap();
+        let time = FilmTime::read("time.json", &time_json.to_string()).unwrap();
+        let groups: Vec<Group> = scene.by_name().into_iter().map(|object| {
+            let (table, graph) = object.pieces().unwrap();
+            Group {
+                object: object.id(),
+                table,
+                graph: graph.clone(),
+                first: 0,
+                casts: object.casts,
+                copies: false,
+                changes: Vec::new(),
+                mesh: object.name.as_str() == "actor",
+                skinned: object.name.as_str() == "actor",
+                stored: None,
+                still: None,
+            }
+        }).collect();
+        let state = state_at(&scene, &time.strikes, Tick(0)).unwrap();
+        let film = Film { folder: std::path::Path::new("."), scene: &scene, time: &time };
+        let takes = resting_groups(film, &groups, &[Tick(0)], &state).unwrap();
+        assert_eq!(takes, None, "skinned actor changes light each frame, so resting bounce light must not be baked");
+    }
 }

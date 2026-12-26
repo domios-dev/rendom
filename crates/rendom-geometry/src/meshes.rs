@@ -248,8 +248,10 @@ pub(crate) struct Meshes {
     patterns: Option<Patterns>,
     /// Skinned actors and their shared bind-pose buffers, if any mesh carries a skeleton.
     pub skinning: Option<Skinning>,
-    /// The `&Mesh` behind each entry of `meshes` (static deduplicated; one entry per skinned actor).
+    /// The `&Mesh` behind each entry of `meshes` (static deduplicated; one entry per skinned actor),
+    /// and whether each entry is skinned.
     entries: Vec<*const Mesh>,
+    entries_skinned: Vec<bool>,
 }
 
 /// A direction in two times 16 bits: folded onto an octahedron and that laid flat. No direction is off by more than
@@ -298,12 +300,33 @@ struct SharedSkinned {
 impl Meshes {
     /// `None`: the world has no meshes. Waits until the card has built static meshes.
     pub fn new(gpu: &Device, world: &World) -> Result<Option<Self>> {
+        for model in &world.models {
+            for pieces in &model.pieces {
+                if pieces.shapes.mesh.is_some_and(|m| m.skeleton.is_some()) {
+                    return refused(
+                        "mesh.copies_skinned",
+                        "a model for copies holds a mesh with a skeleton".into(),
+                        "Put one object for each person instead of copies; they share the model on the card.",
+                    );
+                }
+            }
+        }
         let of_models = world.models.iter().flat_map(|model| &model.pieces);
         let all = || world.pieces.iter().chain(of_models.clone());
         // Entries in `meshes`: static meshes deduplicated by pointer; each skinned object gets its own actor entry.
         let mut entries: Vec<&Mesh> = Vec::new();
         let mut of: Vec<u32> = Vec::new();
         for pieces in all() {
+            if let Some(mesh) = pieces.shapes.mesh
+                && mesh.skeleton.is_some()
+                && mesh.moments.len() > 1
+            {
+                return refused(
+                    "mesh.file",
+                    format!("a skinned mesh carries {} baked moments", mesh.moments.len()),
+                    "Use either a skeleton or --frames (one mesh per moment), not both.",
+                );
+            }
             let number = pieces.shapes.mesh.map_or(0, |mesh| {
                 if mesh.skeleton.is_some() {
                     entries.push(mesh);
@@ -533,6 +556,7 @@ impl Meshes {
             cuts: Cuts::new(gpu, &entries, &first_triangles)?,
             patterns: Patterns::new(gpu, &entries)?,
             skinning,
+            entries_skinned: entries.iter().map(|m| m.skeleton.is_some()).collect(),
             entries: entries.into_iter().map(std::ptr::from_ref).collect(),
         }))
     }
@@ -547,8 +571,9 @@ impl Meshes {
         self.patterns.as_ref().map(|patterns| &patterns.buffers)
     }
 
+    /// Static entry index for `mesh` (used by `Copies` models; never returns a skinned actor entry).
     pub fn number(&self, mesh: &Mesh) -> Option<usize> {
-        self.entries.iter().position(|old| std::ptr::eq(*old, mesh))
+        static_entry_index(&self.entries, &self.entries_skinned, std::ptr::from_ref(mesh))
     }
 
     /// Every entry in `meshes`, in buffer order (for building `mesh_skins`).
@@ -589,6 +614,24 @@ impl Meshes {
         let skin = self.skinning.as_ref().map_or(0, Skinning::bytes);
         structures + skin + self.buffers.iter().chain(cuts).chain(patterns).map(Buffer::size).sum::<u64>()
     }
+}
+
+/// Finds the static (non-skinned) entry matching `mesh` so a model lookup never aliases a skinned actor's BLAS.
+fn static_entry_index(entries: &[*const Mesh], entries_skinned: &[bool], mesh: *const Mesh) -> Option<usize> {
+    entries
+        .iter()
+        .zip(entries_skinned)
+        .position(|(old, &skinned)| !skinned && std::ptr::eq(*old, mesh))
+}
+
+#[test]
+fn static_entry_lookup_never_aliases_a_skinned_actor() {
+    let a = std::ptr::dangling::<Mesh>();
+    let b = a.wrapping_add(1);
+    let entries = [a, b, a];
+    let skinned = [true, false, false];
+    assert_eq!(static_entry_index(&entries, &skinned, a), Some(2));
+    assert_eq!(static_entry_index(&[a], &[true], a), None);
 }
 
 #[test]

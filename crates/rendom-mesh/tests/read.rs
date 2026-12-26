@@ -675,3 +675,172 @@ fn damaged_bytes_in_skinned_glb_never_panic() {
         }
     }
 }
+
+/// Zero-weight vertices stay rigidly with the object; negative/NaN/subnormal weights never produce Inf/NaN.
+#[test]
+fn zero_weight_vertex_stays_with_object_and_bad_weights_never_nan() {
+    let make = |w0: [f32; 4]| {
+        let mut data = Data::default();
+        let places = [[0.25, 0.5, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let normals = [[0.0, 0.0, 1.0]; 3];
+        let joints = [[0u16, 0, 0, 0]; 3];
+        let weights = [w0, [1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]];
+        let (pos, nrm, jnt, wgt, idx) = (
+            data.floats(&places),
+            data.floats(&normals),
+            data.u16x4(&joints),
+            data.floats(&weights),
+            data.list(&[0, 1, 2]),
+        );
+        let ibm = data.mat4(&[[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]]);
+        data.glb(json!({
+            "nodes": [
+                { "name": "root", "translation": [0.0, 0.0, 0.0] },
+                { "name": "mesh", "mesh": 0, "skin": 0, "translation": [2.0, 0.0, 0.0] },
+            ],
+            "skins": [{ "joints": [0], "inverseBindMatrices": ibm }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": pos, "NORMAL": nrm, "JOINTS_0": jnt, "WEIGHTS_0": wgt }, "indices": idx }] }],
+        }))
+    };
+
+    // 1) Zero-weight vertex stays rigidly with its mesh node (translation [2, 0, 0]) even when joint moves.
+    let zero = Mesh::of(&make([0.0, 0.0, 0.0, 0.0])).expect("zero-weight vertex should load");
+    let skel = zero.skeleton.as_ref().unwrap();
+    let moved_bone = [[1.0, 0.0, 0.0, 5.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+    let out = skel.skin(&[moved_bone]);
+    // Vertex 0 (zero weight) stays at its bind place [0.25, 0, 0.5]; vertex 1 (weight 1) moves by +5 along X to [6, 0, 0].
+    assert!(near(out.places[0], [0.25, 0.0, 0.5]), "zero-weight corner moved: {:?}", out.places[0]);
+    assert!(near(out.places[1], [6.0, 0.0, 0.0]), "weighted corner did not move: {:?}", out.places[1]);
+
+    // 2) Negative cancelling weights must be refused (never produce Inf/NaN).
+    assert!(Mesh::of(&make([0.5, -0.5, 1e-8, 0.0])).is_err(), "negative weights must be refused");
+
+    // 3) Subnormal positive weight must never produce Inf/NaN.
+    let sub = Mesh::of(&make([1e-40, 0.0, 0.0, 0.0])).expect("subnormal positive weight should not fail with NaN");
+    let sw = &sub.skeleton.as_ref().unwrap().weights[0].weights;
+    assert!(sw.iter().all(|x| x.is_finite()), "non-finite weights: {sw:?}");
+}
+
+/// More than 4 weights (`JOINTS_1`/`WEIGHTS_1`) keeps the 4 largest normalized to 1 and records one line in `ignored`.
+#[test]
+fn more_than_four_weights_keeps_top_four_and_notes_ignored() {
+    let mut data = Data::default();
+    let places = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let normals = [[0.0, 0.0, 1.0]; 3];
+    let j0 = [[0u16, 1, 2, 3]; 3];
+    let w0 = [[0.1f32, 0.1, 0.1, 0.1]; 3];
+    let j1 = [[4u16, 0, 0, 0]; 3];
+    let w1 = [[0.6f32, 0.0, 0.0, 0.0]; 3];
+    let (pos, nrm, j0a, w0a, j1a, w1a, idx) = (
+        data.floats(&places),
+        data.floats(&normals),
+        data.u16x4(&j0),
+        data.floats(&w0),
+        data.u16x4(&j1),
+        data.floats(&w1),
+        data.list(&[0, 1, 2]),
+    );
+    let id = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let ibm = data.mat4(&[id; 5]);
+    let bytes = data.glb(json!({
+        "nodes": [
+            { "name": "b0" }, { "name": "b1" }, { "name": "b2" }, { "name": "b3" }, { "name": "b4" },
+            { "name": "m", "mesh": 0, "skin": 0 }
+        ],
+        "skins": [{ "joints": [0, 1, 2, 3, 4], "inverseBindMatrices": ibm }],
+        "meshes": [{ "primitives": [{
+            "attributes": {
+                "POSITION": pos, "NORMAL": nrm,
+                "JOINTS_0": j0a, "WEIGHTS_0": w0a,
+                "JOINTS_1": j1a, "WEIGHTS_1": w1a
+            },
+            "indices": idx
+        }] }],
+    }));
+    let mesh = Mesh::of(&bytes).unwrap();
+    let skel = mesh.skeleton.as_ref().unwrap();
+    let sw = skel.weights[0];
+    let sum: f32 = sw.weights.iter().sum();
+    assert!((sum - 1.0).abs() < 1e-5, "weights sum = {sum}");
+    let pos4 = sw.joints.iter().position(|&j| j == 4).expect("dominant joint 4 from WEIGHTS_1 must be kept");
+    assert!((sw.weights[pos4] - (0.6 / 0.9)).abs() < 1e-4, "joint 4 weight = {}", sw.weights[pos4]);
+    assert!(mesh.ignored.iter().any(|s| s.contains("4")), "expected ignored note for >4 weights: {:?}", mesh.ignored);
+}
+
+/// A mesh carrying both a skeleton and multiple `--frames` moments is refused cleanly.
+#[test]
+fn skeleton_with_multiple_moments_is_refused() {
+    let mut data = Data::default();
+    let places = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let joints = [[0u16, 0, 0, 0]; 3];
+    let weights = [[1.0f32, 0.0, 0.0, 0.0]; 3];
+    let (pos, jnt, wgt, idx) = (data.floats(&places), data.u16x4(&joints), data.floats(&weights), data.list(&[0, 1, 2]));
+    let id = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let ibm = data.mat4(&[id]);
+    let mut text = data.text(json!({
+        "nodes": [
+            { "name": "b0" },
+            { "name": "f0", "mesh": 0, "skin": 0 },
+            { "name": "f1", "mesh": 0, "skin": 0 }
+        ],
+        "skins": [{ "joints": [0], "inverseBindMatrices": ibm }],
+        "meshes": [{ "primitives": [{ "attributes": { "POSITION": pos, "JOINTS_0": jnt, "WEIGHTS_0": wgt }, "indices": idx }] }],
+    }));
+    text["asset"]["extras"] = json!({ "rendom": { "ticks": [0, 2000], "box": [[-1, -1, -1], [2, 2, 2]], "error": 0.1 } });
+    let bytes = glb(text, data.bytes);
+    assert_eq!(code(&bytes), "mesh.file");
+}
+
+/// Valid glTF 2.0 channels without `target.node` or with `KHR_animation_pointer` do not break static or skinned files.
+#[test]
+fn animations_without_node_or_with_pointer_are_skipped_cleanly() {
+    // 1) Non-skinned file with KHR_animation_pointer channel (no target.node, path="pointer")
+    let mut data = Data::default();
+    let prim = body(&mut data);
+    let times = data.scalars(&[0.0, 1.0]);
+    let vals = data.scalars(&[0.0, 1.0]);
+    let bytes = data.glb(json!({
+        "nodes": [{ "name": "rock", "mesh": 0 }],
+        "meshes": [{ "primitives": [prim] }],
+        "animations": [{
+            "name": "fade",
+            "samplers": [{ "input": times, "output": vals }],
+            "channels": [{ "sampler": 0, "target": { "path": "pointer" } }]
+        }],
+    }));
+    let mesh = Mesh::of(&bytes).expect("static glTF with KHR_animation_pointer must load as before");
+    assert!(mesh.skeleton.is_none());
+    assert!(mesh.ignored.iter().any(|s| s.contains("animations")));
+
+    // 2) Skinned file with one valid bone channel + one node-less pointer channel
+    let mut data = Data::default();
+    let places = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let joints = [[0u16, 0, 0, 0]; 3];
+    let weights = [[1.0f32, 0.0, 0.0, 0.0]; 3];
+    let (pos, jnt, wgt, idx) = (data.floats(&places), data.u16x4(&joints), data.floats(&weights), data.list(&[0, 1, 2]));
+    let id = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let ibm = data.mat4(&[id]);
+    let times = data.scalars(&[0.0, 1.0]);
+    let trs = data.floats(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]);
+    let ptr_v = data.scalars(&[0.0, 1.0]);
+    let bytes = data.glb(json!({
+        "nodes": [{ "name": "b0" }, { "name": "m", "mesh": 0, "skin": 0 }],
+        "skins": [{ "joints": [0], "inverseBindMatrices": ibm }],
+        "meshes": [{ "primitives": [{ "attributes": { "POSITION": pos, "JOINTS_0": jnt, "WEIGHTS_0": wgt }, "indices": idx }] }],
+        "animations": [{
+            "name": "mixed",
+            "samplers": [
+                { "input": times, "output": trs },
+                { "input": times, "output": ptr_v }
+            ],
+            "channels": [
+                { "sampler": 0, "target": { "node": 0, "path": "translation" } },
+                { "sampler": 1, "target": { "path": "pointer" } }
+            ]
+        }],
+    }));
+    let mesh = Mesh::of(&bytes).expect("skinned glTF with extra node-less channel must skip it cleanly");
+    let skel = mesh.skeleton.as_ref().unwrap();
+    assert_eq!(skel.clips.len(), 1);
+    assert_eq!(skel.clips[0].channels.len(), 1);
+}

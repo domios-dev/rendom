@@ -253,11 +253,20 @@ impl Walk<'_> {
         patterns.as_ref().map_or(Ok(()), |all| same("pattern points", all.len()))?;
         let bones = skin.map(|(_, b)| b);
         let joint_offset = skin.map_or(0, |(off, _)| off);
-        let hangs: Option<Vec<([u16; 4], [f32; 4])>> = match (bones, reader.read_joints(0), reader.read_weights(0)) {
-            (Some(_), Some(joints), Some(weights)) => Some(joints.into_u16().zip(weights.into_f32()).collect()),
-            _ => None,
-        };
-        hangs.as_ref().map_or(Ok(()), |all| same("weights", all.len()))?;
+        let mut hang_sets: Vec<Vec<([u16; 4], [f32; 4])>> = Vec::new();
+        if bones.is_some() {
+            for set_idx in 0u32.. {
+                match (reader.read_joints(set_idx), reader.read_weights(set_idx)) {
+                    (Some(joints), Some(weights)) => {
+                        let pairs: Vec<([u16; 4], [f32; 4])> = joints.into_u16().zip(weights.into_f32()).collect();
+                        same("weights", pairs.len())?;
+                        hang_sets.push(pairs);
+                    }
+                    _ => break,
+                }
+            }
+        }
+        let has_hangs = !hang_sets.is_empty();
 
         let list: Vec<u32> = match reader.read_indices() {
             Some(list) => list.into_u32().collect(),
@@ -284,7 +293,7 @@ impl Walk<'_> {
             self.patterns.extend(self.corners.iter().map(|corner| corner.place));
         }
         let keep_patterns = !self.patterns.is_empty() || patterns.is_some();
-        let is_skinned = bones.is_some() && hangs.is_some();
+        let is_skinned = bones.is_some() && has_hangs;
         if is_skinned && self.weights.is_empty() && !self.corners.is_empty() {
             // earlier primitives were rigid/unskinned: keep their places and normals untouched by bones
             self.rest_places.extend(self.corners.iter().map(|corner| corner.place));
@@ -293,18 +302,63 @@ impl Walk<'_> {
         }
         let keep_skin = !self.weights.is_empty() || is_skinned;
         let transform = set.1;
+        let mut influences: Vec<(u16, f64)> = Vec::new();
         for (n, own) in places.iter().enumerate() {
             let moved;
-            let (matrix, weight) = match (bones, &hangs) {
-                (Some(bones), Some(hangs)) => {
-                    moved = between(bones, &hangs[n]).ok_or_else(|| broken(file, format_args!("\"{node}\" hangs on a bone that is not there")))?;
-                    let (j, w) = hangs[n];
-                    let sum: f32 = w.iter().copied().sum();
-                    let joints = j.map(|idx| idx.saturating_add(joint_offset));
-                    let weights = w.map(|wk| if wk != 0.0 { wk / sum } else { 0.0 });
+            let mut corner_is_weighted = false;
+            let (matrix, weight) = if let Some(bones) = bones.filter(|_| has_hangs) {
+                influences.clear();
+                for set in &hang_sets {
+                    let (j, w) = set[n];
+                    for (&joint, &wk) in j.iter().zip(&w) {
+                        if !wk.is_finite() || wk < 0.0 {
+                            return Err(refused(
+                                "mesh.numbers",
+                                format!("\"{file}\": corner {n} of \"{node}\" has invalid bone weight {wk}"),
+                                "export it again; bone weights must be finite and non-negative",
+                            ));
+                        }
+                        if wk > 0.0 {
+                            if usize::from(joint) >= bones.len() {
+                                return Err(broken(file, format_args!("\"{node}\" hangs on a bone that is not there")));
+                            }
+                            influences.push((joint, f64::from(wk)));
+                        }
+                    }
+                }
+                if influences.len() > 4 {
+                    influences.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    influences.truncate(4);
+                    *self
+                        .ignored
+                        .entry("corners with more than 4 bone weights (kept the 4 largest)")
+                        .or_default() += 1;
+                }
+                let sum: f64 = influences.iter().map(|(_, w)| *w).sum();
+                if sum <= 1e-30 {
+                    // Zero-weight (or underflowed subnormal) vertex stays rigidly with the object.
+                    (world, SkinWeight::default())
+                } else {
+                    let mut out_m = [[0.0; 4]; 4];
+                    let mut joints = [0u16; 4];
+                    let mut weights = [0.0f32; 4];
+                    for (slot, &(joint, w)) in influences.iter().enumerate() {
+                        let norm = w / sum;
+                        let bone = &bones[usize::from(joint)];
+                        for c in 0..4 {
+                            for r in 0..4 {
+                                out_m[c][r] += bone[c][r] * norm;
+                            }
+                        }
+                        joints[slot] = joint.saturating_add(joint_offset);
+                        weights[slot] = norm as f32;
+                    }
+                    moved = out_m;
+                    corner_is_weighted = true;
                     (&moved, SkinWeight { joints, weights })
                 }
-                _ => (world, SkinWeight::default()),
+            } else {
+                (world, SkinWeight::default())
             };
             let turned = |normal: Vec3| {
                 let by = cofactors(matrix);
@@ -331,10 +385,10 @@ impl Walk<'_> {
                 self.patterns.push(pattern.unwrap_or(corner.place));
             }
             if keep_skin {
-                if is_skinned {
+                if corner_is_weighted {
                     let rp = vec_to_engine(*own);
                     let rn = normals.as_ref().and_then(|all| unit(vec_to_engine(all[n]))).unwrap_or_default();
-                    if !rp.iter().chain(&rn).copied().all(f32::is_finite) {
+                    if !rp.iter().chain(&rn).chain(&weight.weights).copied().all(f32::is_finite) {
                         return Err(refused(
                             "mesh.numbers",
                             format!("\"{file}\": bind corner {n} of \"{node}\" is not finite"),
@@ -536,6 +590,13 @@ impl Walk<'_> {
         if moments.len() != ticks.len() {
             return Err(broken(name, "one of its moments has no triangles"));
         }
+        if has_skin && moments.len() > 1 {
+            return Err(refused(
+                "mesh.file",
+                format!("\"{name}\" carries both a skeleton and {} baked moments", moments.len()),
+                "use either a skeleton or --frames (one mesh per moment), not both",
+            ));
+        }
         if let Some([low, high]) = self.whole.around {
             bounds = [std::array::from_fn(|i| bounds[0][i].min(low[i])), std::array::from_fn(|i| bounds[1][i].max(high[i]))];
         }
@@ -736,19 +797,6 @@ fn build_skeleton(
 fn written(accessor: &gltf::Accessor, many: &[Many], kinds: &[Kind]) -> bool {
     let step = accessor.view().and_then(|view| view.stride()).unwrap_or(accessor.size());
     many.contains(&accessor.dimensions()) && kinds.contains(&accessor.data_type()) && step >= accessor.size()
-}
-
-/// The mean of the bones that a corner hangs on.
-fn between(bones: &[Matrix], (joints, weights): &([u16; 4], [f32; 4])) -> Option<Matrix> {
-    let sum: f64 = weights.iter().map(|w| f64::from(*w)).sum();
-    let mut out = [[0.0; 4]; 4];
-    for (joint, weight) in joints.iter().zip(weights).filter(|(_, weight)| **weight != 0.0) {
-        let bone = bones.get(usize::from(*joint))?;
-        for (column, row) in (0..4).flat_map(|c| (0..4).map(move |r| (c, r))) {
-            out[column][row] += bone[column][row] * f64::from(*weight) / sum;
-        }
-    }
-    (sum > 0.0).then_some(out)
 }
 
 /// How a material moves the uv of its pictures.

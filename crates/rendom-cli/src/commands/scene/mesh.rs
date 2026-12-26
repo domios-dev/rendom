@@ -61,6 +61,17 @@ fn about(file: &str, bytes: &Bytes, mesh: &Mesh) -> Value {
     if !mesh.moments.is_empty() {
         all["ticks"] = json!(mesh.ticks());
     }
+    if let Some(skel) = &mesh.skeleton {
+        all["bones"] = json!(skel.joints.len());
+        if !skel.clips.is_empty() {
+            all["clips"] = json!(
+                skel.clips
+                    .iter()
+                    .map(|c| json!({"name": c.name, "seconds": round(c.duration)}))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
     if mesh.parts.len() > MOST {
         all["more_parts"] = json!(mesh.parts.len() - MOST);
     }
