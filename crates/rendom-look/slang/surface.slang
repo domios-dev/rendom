@@ -28,6 +28,8 @@ StructuredBuffer<Mesh> mesh_looks;
 #elif FAMILY == 6
 #include "screen.slang"
 #else
+struct FilmPass { uint family; };
+ConstantBuffer<FilmPass> film_pass;
 #include "film_mesh.slang"
 #include "film_surface.slang"
 #endif
@@ -111,12 +113,17 @@ void main(uint3 id : SV_DispatchThreadID)
     // most pixels end here: ask only for what decides that
     if (rays[at].farthest <= 0.0 || hits[at].distance < 0.0) return;
     Named n;
+#if FAMILY == 5
+    uint want_family = film_pass.family;
+#else
+    uint want_family = FAMILY_NUMBER;
+#endif
 #if MESHES
     if (!find(hits[at].object, n)) return;
     if (n.parts != 0) n = part_named[n.parts - 1 + meshPartOf(hits[at].row, skins[at].x)];
-    if (n.family != FAMILY_NUMBER) return;
+    if (n.family != want_family) return;
 #else
-    if (!find(hits[at].object, n) || n.family != FAMILY_NUMBER) return;
+    if (!find(hits[at].object, n) || n.family != want_family) return;
 #endif
     Hit h = hits[at];
     Ray ray = rays[at];

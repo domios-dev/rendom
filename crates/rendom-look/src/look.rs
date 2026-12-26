@@ -995,8 +995,10 @@ impl<'a> Look<'a> {
         for f in used {
             let mut s = source("surface")
                 .define("FAMILY", f.part())
-                .define("FAMILY_NUMBER", format!("{}u", f.number()))
                 .define("SHAPES", shapes);
+            if !matches!(f, Family::Film(_)) {
+                s = s.define("FAMILY_NUMBER", format!("{}u", f.number()));
+            }
             if skins {
                 s = s.define("MESHES", 1);
             }
@@ -1909,6 +1911,7 @@ impl<'a> Look<'a> {
                     pass = pass.read(name, v.slots[&(number as u32)]);
                 }
                 if let Family::Film(_) = family {
+                    pass = pass.constants("film_pass", &family.number());
                     for (name, values) in pieces {
                         pass = pass.read(name, *values);
                     }
