@@ -134,8 +134,8 @@ fn rich_scene(
         piece_starts.push([x * 2.0, -2.5, z + 3.0]);
         piece_spins.push([0.4, 0.6, 0.3]);
         piece_lifts.push(1.2);
-        // Half landed, half flying around tick 2000 (frame 1).
-        piece_arrives.push(if i % 2 == 0 { -20_000 } else { 20_000 });
+        // First half landed, second half flying around tick 2000 (sorted by arrive, then id).
+        piece_arrives.push(if i < piece_count / 2 { -20_000 } else { 20_000 });
     }
     let pieces_table = json!({
         "id": {"u32": piece_ids},
@@ -165,6 +165,7 @@ fn rich_scene(
     let dust_table = json!({
         "id": {"u32": dust_ids},
         "rest_place": {"vec3": dust_places},
+        "air_place": {"vec3": dust_places},
         "rest_radius": {"f32": dust_radii}
     });
 
@@ -461,36 +462,86 @@ fn stats(mut xs: Vec<f64>) -> (f64, f64) {
 #[test]
 #[ignore = "measures on quiet card"]
 fn measure_closed_shutter_time_saved() {
+    let external = std::env::var("RENDOM_SHUTTER_SCENE").ok();
     let dir = tempfile::tempdir().unwrap();
-    let mesh_bytes = animated_mesh();
-    let mesh_digest = Digest::of(&mesh_bytes);
-    std::fs::write(dir.path().join("walker.glb"), &mesh_bytes).unwrap();
-
-    let (scene_val, time) = rich_scene(mesh_digest, 0.0, None, 256, 128);
-    let scene = Scene::read("scene.json", &scene_val.to_string()).unwrap();
+    let (scene, time, folder, frame, size) = if let Some(scene_path) = external {
+        let scene_path = std::path::PathBuf::from(scene_path);
+        let folder = scene_path
+            .parent()
+            .unwrap_or(Path::new("."))
+            .to_path_buf();
+        let scene = Scene::load_file(&scene_path).unwrap();
+        let time = if let Ok(time_path) = std::env::var("RENDOM_SHUTTER_TIME") {
+            let ttext = std::fs::read_to_string(&time_path).unwrap();
+            FilmTime::read(&time_path, &ttext).unwrap()
+        } else {
+            let end_s = scene
+                .shots
+                .iter()
+                .map(|s| s.to.plus.seconds())
+                .fold(2.0_f64, f64::max);
+            let end_ticks = (end_s * 48_000.0).ceil() as i64;
+            FilmTime::read(
+                "time.json",
+                &format!(r#"{{"rate": [24, 1], "end": {end_ticks}, "strikes": {{}}}}"#),
+            )
+            .unwrap()
+        };
+        let frame: u32 = std::env::var("RENDOM_SHUTTER_FRAME")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| {
+                let first_tick = scene.shots[0].from.resolve(&time.strikes).unwrap();
+                time.rate.tick_to_frame(first_tick).max(0) as u32
+            });
+        let size = match std::env::var("RENDOM_SHUTTER_SIZE").ok().as_deref() {
+            Some("final") => [1080, 1920],
+            _ => [540, 960],
+        };
+        (scene, time, folder, frame, size)
+    } else {
+        let mesh_bytes = animated_mesh();
+        let mesh_digest = Digest::of(&mesh_bytes);
+        std::fs::write(dir.path().join("walker.glb"), &mesh_bytes).unwrap();
+        let (scene_val, time) = rich_scene(mesh_digest, 0.0, None, 256, 128);
+        let scene = Scene::read("scene.json", &scene_val.to_string()).unwrap();
+        (scene, time, dir.path().to_path_buf(), 1, [540, 960])
+    };
     let film = Film {
         scene: &scene,
         time: &time,
-        folder: Path::new(dir.path()),
+        folder: Path::new(&folder),
     };
+    let repeats: usize = std::env::var("RENDOM_SHUTTER_REPEATS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(20);
 
     for samples in [2u32, 8, 16] {
         let quality = Quality {
-            size: [540, 960],
+            size,
             samples,
             ..Quality::named("draft").unwrap()
         };
         let mut renderer = Renderer::new(&GPU, film, &quality).unwrap();
         renderer.remember(0);
-        // Warm-up both modes.
-        for on in [false, true, false, true] {
+        // Verify bit-for-bit equality on this scene first.
+        renderer.share_closed_shutter(false);
+        let f_old = renderer.start(frame).unwrap();
+        let d_old = renderer.finish(f_old).unwrap();
+        renderer.share_closed_shutter(true);
+        let f_new = renderer.start(frame).unwrap();
+        let d_new = renderer.finish(f_new).unwrap();
+        assert_bit_identical(&d_old, &d_new, &format!("samples={samples} frame={frame}"));
+        // Extra warm-up.
+        for on in [false, true] {
             renderer.share_closed_shutter(on);
-            let f = renderer.start(1).unwrap();
+            let f = renderer.start(frame).unwrap();
             let _ = renderer.finish(f).unwrap();
         }
-        let (mut old_gpu, mut new_gpu) = (Vec::with_capacity(20), Vec::with_capacity(20));
-        let (mut old_wall, mut new_wall) = (Vec::with_capacity(20), Vec::with_capacity(20));
-        for rep in 0..20 {
+        let (mut old_gpu, mut new_gpu) = (Vec::with_capacity(repeats), Vec::with_capacity(repeats));
+        let (mut old_wall, mut new_wall) = (Vec::with_capacity(repeats), Vec::with_capacity(repeats));
+        for rep in 0..repeats {
             let order = if rep % 2 == 0 {
                 [false, true]
             } else {
@@ -499,7 +550,7 @@ fn measure_closed_shutter_time_saved() {
             for on in order {
                 renderer.share_closed_shutter(on);
                 let t0 = Instant::now();
-                let f = renderer.start(1).unwrap();
+                let f = renderer.start(frame).unwrap();
                 let drawn = renderer.finish(f).unwrap();
                 let wall = t0.elapsed().as_secs_f64() * 1e3;
                 if on {
@@ -516,7 +567,9 @@ fn measure_closed_shutter_time_saved() {
         let (ow_m, ow_p95) = stats(old_wall);
         let (nw_m, nw_p95) = stats(new_wall);
         println!(
-            "samples={samples:2} | GPU old={og_m:.2}ms (p95 {og_p95:.2}) new={ng_m:.2}ms (p95 {ng_p95:.2}) saved={:.2}ms | Wall old={ow_m:.2}ms (p95 {ow_p95:.2}) new={nw_m:.2}ms (p95 {nw_p95:.2}) saved={:.2}ms",
+            "frame={frame} size={}x{} samples={samples:2} n={repeats} (bit-identical) | GPU old={og_m:.2}ms (p95 {og_p95:.2}) new={ng_m:.2}ms (p95 {ng_p95:.2}) saved={:.2}ms | Wall old={ow_m:.2}ms (p95 {ow_p95:.2}) new={nw_m:.2}ms (p95 {nw_p95:.2}) saved={:.2}ms",
+            size[0],
+            size[1],
             og_m - ng_m,
             ow_m - nw_m
         );
