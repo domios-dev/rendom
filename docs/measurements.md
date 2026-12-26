@@ -457,3 +457,21 @@ Run 1 of wide draft hit a transient Windows desktop present stall (43 dropped fr
 | Pose change rebuild | `0 s` bake | **0.00 s** bake; **1.60 s** cold to first `1920×1080` PNG | **Confirmed.** Zero baking; cold process startup dominates single-still turnaround (`55.7 ms` GPU). |
 | Wide `1920×1080` CLI support | Assumed working | Refused on `eb6ca84` (`quality.wrong_shape`) | **Bug found and fixed.** `Quality::named` hardcoded `[1080, 1920]` / `[540, 960]`; added `Quality::for_frame(scene.frame)` across `render`, `play`, and `still`. |
 | 480-frame steady wall overhead | Assumed GPU-bound | **0.47 %** wide (`53.98` vs `53.72 ms/f`), **28.0 %** portrait (`76.83` vs `60.05 ms/f`) | **Hidden I/O trap.** 4.87 GB of 16-bit PNGs in 30–40 s can trigger NVMe write-back stalls when disk free space is tight (~25 GB free). |
+
+### Look v2 re-time (4 distinct skeletal characters + closed head core) and cost of +1 distinct character
+
+Re-timed 26 December 2026 on `b9438ec`, portrait `1080×1920`, `final` 16 spp (`card.py alone`), after upgrading the shot from 5 copies of one skeletal model to **4 distinct skeletal characters** (hero with straighter clean coat + inner lining: `285k` tris, `10.45 MB`; woman in long dress: `119k` tris, `4.39 MB`; child: `83k` tris, `3.12 MB`; lantern carrier with handheld lamp: `111k` tris, `4.10 MB`), adding a **closed inner head core** (`90k` tris, `2.96 MB`, baked once in `4.02 s`), tightening outer-silhouette rims, and grounding feet directly to stair tread height (`97.84 MB` total baked models on disk). Temporary PNG sequences were written to a secondary HDD scratch drive (`~40 MB/s` sustained), which dominated wall time during these runs while GPU time stayed isolated.
+
+| Run (`1080×1920`, `final` 16 spp, `0f..48f` daylight→nightfall) | Steady GPU, ms/f | Steady wall (HDD PNG out), ms/f | Total wall, ms/f (s) | Cold load, s | Peak VRAM delta | Peak host RAM |
+|---|---:|---:|---|---:|---:|---:|
+| **4 distinct chars** (ABBA mean of 2 runs) | **77.54** (`76.59` / `78.49`) | 281.2 (`269.5` / `292.9`) | 327.2 (`15.71 s`) | 1.49 / 2.07 | **1,676 MiB (1.64 GB)** | 1,214 MB |
+| **3 distinct chars** (ABBA mean of 2 runs) | **74.80** (`75.68` / `73.93`) | 267.1 (`280.3` / `253.9`) | 329.4 (`15.81 s`) | 3.60 / 1.86 | **1,559 MiB (1.52 GB)** | 1,824 MB |
+| **72-frame (3 s) clip** (4 chars, `0f..72f`) | **73.56** | 233.2 | 272.8 (`19.64 s`) | 1.80 | **1,652 MiB (1.61 GB)** | 1,215 MB |
+
+- **Why `0f..48f` GPU (`77.54 ms/f`) exceeds the 480-frame average (`60.05 ms/f`):** `0f..48f` is 82 % daylight (`surface.film = 22.78 ms/f`, `air = 10.78 ms/f` vs `16.20` and `4.48 ms/f` averaged over the mostly-night 480-frame shot). Single night stills (`120f`, `240f`) measured **63.47 ms** and **65.54 ms** GPU (`+3–5 ms/f` above v1 from distinct character meshes + closed head core).
+- **Measured cost of ONE additional distinct skeletal character** (`3 → 4` distinct characters, adding a `110,608`-triangle, 44-bone character with handheld prop, ABBA interleaved on `0f..48f`):
+  - **Bake time:** **9.65 s** (all 3 extra characters: `7.33–12.54 s`, mean `9.84 s`)
+  - **Disk size:** **+4.10 MB** (extra characters: `3.12–4.39 MB`)
+  - **Peak VRAM delta:** **+117 MiB (+122.7 MB)** (`1,559 → 1,676 MiB`)
+  - **Steady GPU delta:** **+2.74 ms/f** (`74.80 → 77.54 ms/f`, of which `skin + dynamic BLAS build` is only **+0.24 ms/f**; the rest is tracing and shading the added character's pixels).
+- **Scratch I/O note:** Writing `10.9 MB` 16-bit PNGs to a spinning HDD bottlenecks wall time at `~233–293 ms/f` (`~40 MB/s`) regardless of GPU speed; fast NVMe scratch is needed to keep steady wall near GPU time (`~54–78 ms/f`).
