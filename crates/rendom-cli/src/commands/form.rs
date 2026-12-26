@@ -22,7 +22,7 @@ use std::time::Instant;
 type Answer = Result<(Value, Vec<String>), Error>;
 
 /// The way of baking. Another number makes every file on disk out of date.
-const WAY: u32 = 6;
+const WAY: u32 = 7;
 
 pub const COMMANDS: &[Command] = &[Command {
     path: &["bake", "form"],
@@ -149,6 +149,11 @@ pub const COMMANDS: &[Command] = &[Command {
             code: "form.no_function",
             failure: Failure::Refused,
             when: "The object is no distance form: it is made of boxes, words or points.",
+        },
+        ErrorDoc {
+            code: "form.too_fine",
+            failure: Failure::Refused,
+            when: "The cells are so small for this form that the memory would not hold them.",
         },
         ErrorDoc {
             code: "form.nothing",
