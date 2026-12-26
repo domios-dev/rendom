@@ -33,6 +33,8 @@ pub struct Mesh {
     pub bounds: [Vec3; 2],
     /// A form that changes with time: one mesh of the file for each moment, in the order of time. Empty: one for ever.
     pub moments: Vec<Moment>,
+    /// Baked `pattern_point` from `_RENDOM_PATTERN`, one for each corner when present; empty otherwise.
+    pub patterns: Vec<Vec3>,
     /// What is in the file and not in the picture, each in one line for people.
     pub ignored: Vec<String>,
 }

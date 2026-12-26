@@ -89,6 +89,14 @@ impl<'a> Renderer<'a> {
         }
     }
 
+    /// Shader warnings the author should see (such as an unset `static` array).
+    pub fn warnings(&self) -> &[rendom_shader::Diagnostic] {
+        match &self.0 {
+            Own::Full(own) => own.warnings(),
+            Own::Clay(own) => own.warnings(),
+        }
+    }
+
     /// The stored simulations in use, for [`crate::FrameInputs::caches`].
     pub fn caches(&self) -> &[Bake] {
         match &self.0 {

@@ -27,6 +27,43 @@ struct MeshRest {
 /// The buffers of what pictures cut out, in the order of [`Cuts::buffers`]. Only trace and shadow read them.
 pub(crate) const CUT_NAMES: [&str; 4] = ["cut_meshes", "cut_parts", "cut_uv", "cut_dots"];
 
+/// The buffers of baked `pattern_point`, in the order of [`Patterns::buffers`]. Only trace reads them, and only when present.
+pub(crate) const PATTERN_NAMES: [&str; 2] = ["mesh_pattern_first", "mesh_patterns"];
+
+/// This mesh has no baked `pattern_point`.
+const NO_PATTERNS: u32 = u32::MAX;
+
+/// Baked `pattern_point` of meshes that carry `_RENDOM_PATTERN`.
+struct Patterns {
+    buffers: [Buffer; 2],
+}
+
+impl Patterns {
+    fn new(gpu: &Device, known: &[&Mesh]) -> Result<Option<Self>> {
+        if !known.iter().any(|mesh| !mesh.patterns.is_empty()) {
+            return Ok(None);
+        }
+        let mut first: Vec<u32> = Vec::with_capacity(known.len());
+        let mut all: Vec<Vec3> = Vec::new();
+        for mesh in known {
+            if mesh.patterns.is_empty() {
+                first.push(NO_PATTERNS);
+            } else {
+                first.push(all.len() as u32);
+                all.extend_from_slice(&mesh.patterns);
+            }
+        }
+        // a buffer cannot be empty
+        all.resize(all.len().max(1), [0.0; 3]);
+        Ok(Some(Self {
+            buffers: [
+                gpu.upload("first pattern of each mesh", &first)?,
+                gpu.upload("patterns of meshes", &all)?,
+            ],
+        }))
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct CutMesh {
@@ -132,6 +169,7 @@ pub(crate) struct Meshes {
     /// The meshes that change: their number, and from which tick on they are which of these.
     changing: Vec<(usize, Vec<(Tick, MeshRest)>)>,
     cuts: Option<Cuts>,
+    patterns: Option<Patterns>,
     /// The number of each mesh of the world: the address where it lies, counted from 0.
     known: Vec<*const Mesh>,
 }
@@ -269,6 +307,7 @@ impl Meshes {
             last,
             changing,
             cuts: Cuts::new(gpu, &known)?,
+            patterns: Patterns::new(gpu, &known)?,
             known: known.into_iter().map(std::ptr::from_ref).collect(),
         }))
     }
@@ -276,6 +315,11 @@ impl Meshes {
     /// The buffers of what pictures cut out, if they do.
     pub fn cuts(&self) -> Option<&[Buffer; 4]> {
         self.cuts.as_ref().map(|cuts| &cuts.buffers)
+    }
+
+    /// The buffers of baked `pattern_point`, if any mesh carries them.
+    pub fn patterns(&self) -> Option<&[Buffer; 2]> {
+        self.patterns.as_ref().map(|patterns| &patterns.buffers)
     }
 
     pub fn number(&self, mesh: &Mesh) -> Option<usize> {
@@ -306,7 +350,8 @@ impl Meshes {
     pub fn bytes(&self) -> u64 {
         let structures: u64 = self.shapes.iter().map(Accel::bytes).sum();
         let cuts = self.cuts.iter().flat_map(|cuts| &cuts.buffers);
-        structures + self.buffers.iter().chain(cuts).map(Buffer::size).sum::<u64>()
+        let patterns = self.patterns.iter().flat_map(|patterns| &patterns.buffers);
+        structures + self.buffers.iter().chain(cuts).chain(patterns).map(Buffer::size).sum::<u64>()
     }
 }
 

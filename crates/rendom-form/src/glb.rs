@@ -45,6 +45,11 @@ pub fn write_glb(name: &str, meshes: &[Mesh], extras: &Extras) -> Vec<u8> {
             let view = put(bytemuck::cast_slice(&mesh.colours), 34962);
             attributes["COLOR_0"] = json!(access(json!({"bufferView": view, "componentType": FLOAT, "count": count, "type": "VEC3"})));
         }
+        if !mesh.patterns.is_empty() {
+            // stored verbatim in engine/shader space (never rotated to glTF Y-up)
+            let view = put(bytemuck::cast_slice(&mesh.patterns), 34962);
+            attributes["_RENDOM_PATTERN"] = json!(access(json!({"bufferView": view, "componentType": FLOAT, "count": count, "type": "VEC3"})));
+        }
         let view = put(bytemuck::cast_slice(&mesh.corners), 34963);
         let corners = access(json!({"bufferView": view, "componentType": WHOLE, "count": 3 * mesh.corners.len(), "type": "SCALAR"}));
         let label = if meshes.len() == 1 { name.to_owned() } else { format!("{name}.{n:04}") };

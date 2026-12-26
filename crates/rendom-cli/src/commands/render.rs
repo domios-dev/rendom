@@ -708,6 +708,18 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
     for note in renderer.notes() {
         log("bake", note);
     }
+    for warning in renderer.warnings() {
+        let place = warning
+            .place
+            .as_ref()
+            .map(|p| format!("{}:{}: ", p.file, p.line))
+            .unwrap_or_default();
+        log("shader", format!("warning: {place}{}", warning.message));
+    }
+    let camera_warnings = crate::commands::form::camera_bake_warnings(scene, &time.strikes, folder, &asked.scene);
+    for warning in &camera_warnings {
+        log("mesh", format!("warning: {} ({})", warning.message, warning.next));
+    }
     if !asked.memory {
         renderer.remember(0);
     }
@@ -793,6 +805,9 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
             "card": {"name": card_info.name, "driver": card_info.driver},
         });
         loaded.tell(&mut data);
+        if !camera_warnings.is_empty() {
+            data["warnings"] = json!(camera_warnings);
+        }
         return Ok((data, next));
     }
 
@@ -1110,6 +1125,9 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         "card": {"name": card_info.name, "driver": card_info.driver},
     });
     loaded.tell(&mut data);
+    if !camera_warnings.is_empty() {
+        data["warnings"] = json!(camera_warnings);
+    }
     Ok((data, next))
 }
 

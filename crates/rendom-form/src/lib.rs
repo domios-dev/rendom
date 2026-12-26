@@ -28,12 +28,14 @@ mod glb;
 mod many;
 mod measure;
 mod mesh;
+mod octree;
 
 pub use contour::Surface;
 pub use glb::{Extras, write_glb};
 pub use many::{Forms, bake_all};
 pub use measure::Measured;
 pub use mesh::Mesh;
+pub use octree::{View, nearest_of, want_of};
 
 use rendom_core::Error;
 use rendom_core::math::Vec3;
@@ -72,13 +74,17 @@ pub fn in_parallel(places: &[Vec3], say: impl Fn(&Vec3) -> Said + Send + Sync) -
 }
 
 /// How fine a form is baked.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Options {
-    /// Side of a cell in metres. What is thinner than that may be lost; the measure tells.
+    /// Side of a cell in metres (or finest floor when `views` is non-empty). What is thinner than that may be lost; the measure tells.
     pub cell: f32,
     /// Side of a cell where a wall or a gap is thinner than one and a half cells: an eighth of `cell` at the least, taken as a
     /// half, a quarter or an eighth of it.
     pub fine: f32,
+    /// Coarsest cell size in metres when `views` is non-empty.
+    pub max_cell: f32,
+    /// Camera views for adaptive sizing (`--for SCENE`). Empty: uniform `cell` / `fine` grid.
+    pub views: Vec<View>,
     /// How far the surface may move to save triangles, in metres. 0 keeps all. Beside a rounded edge small cells are taken
     /// where it lies farther off.
     pub keep: f32,
@@ -91,7 +97,7 @@ pub struct Options {
 impl Options {
     /// A cell, and a tenth of it and four degrees to save triangles.
     pub fn new(cell: f32) -> Self {
-        Self { cell, fine: 0.25 * cell, keep: 0.1 * cell, turn: 4.0, probes: 40_000 }
+        Self { cell, fine: 0.25 * cell, max_cell: 2.048, views: Vec::new(), keep: 0.1 * cell, turn: 4.0, probes: 40_000 }
     }
 }
 
@@ -110,6 +116,9 @@ pub struct Baked {
 
 /// Gives colours to places on the surface, each with its normal.
 pub type Painter<'a> = &'a mut dyn FnMut(&[(Vec3, Vec3)]) -> Result<Vec<Vec3>, Error>;
+
+/// Gives `pattern_point` from the distance function at places on or just inside the surface.
+pub type Patterner<'a> = &'a mut dyn FnMut(&[Vec3]) -> Result<Vec<Vec3>, Error>;
 
 /// Counts, and holds the thing inside its box.
 struct Boxed<'a> {
@@ -151,10 +160,27 @@ pub fn bake_painted(
     options: &Options,
     tell: &mut dyn FnMut(&str),
 ) -> Result<Baked, Error> {
+    bake_with(form, painter, None, space, options, tell)
+}
+
+/// The same with optional vertex colours and optional `pattern_point` (`--pattern`).
+/// Jumps in `pattern_point` split vertices like a crease and are never averaged.
+pub fn bake_with(
+    form: &mut dyn Form,
+    painter: Option<Painter>,
+    pattern: Option<Patterner>,
+    space: [Vec3; 2],
+    options: &Options,
+    tell: &mut dyn FnMut(&str),
+) -> Result<Baked, Error> {
     let mut form = Boxed { form, space, asked: 0 };
-    let surface = contour::contour(&mut form, space, options.cell, options.fine, options.keep, tell)?;
+    let surface = if options.views.is_empty() {
+        contour::contour(&mut form, space, options.cell, options.fine, options.keep, tell)?
+    } else {
+        octree::contour_adaptive(&mut form, space, &options.views, options.cell, options.max_cell, tell)?
+    };
     let before = surface.corners.len();
-    let mut full = mesh::with_normals(&mut form, &surface, options.cell)?;
+    let mut full = mesh::with_normals(&mut form, &surface, pattern, options.cell)?;
     if let Some(painter) = painter {
         let places: Vec<(Vec3, Vec3)> = full.places.iter().copied().zip(full.normals.iter().copied()).collect();
         full.colours = painter(&places)?;
