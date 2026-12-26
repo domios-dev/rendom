@@ -23,9 +23,11 @@ StructuredBuffer<Cast> casts;
 StructuredBuffer<Metal> metals;
 #elif FAMILY == 7
 StructuredBuffer<Mesh> mesh_looks;
+#include "film_mesh.slang"
 #elif FAMILY == 6
 #include "screen.slang"
 #else
+#include "film_mesh.slang"
 #include "film_surface.slang"
 #endif
 #if FAMILY != 0 && FAMILY != 2 && FAMILY != 5 && FAMILY != 7
@@ -154,15 +156,11 @@ void main(uint3 id : SV_DispatchThreadID)
     s = shown_of(k, h.colour, 1.0);
 #elif FAMILY == 7
     Mesh look = mesh_looks[n.slot];
-    PieceRest piece = restOf(h.row);
-    MeshUv uv = meshUvAt(h.row, skins[at], rotate(piece.anchor_turn, rotateBack(h.turn, view)), flat_pixel);
-    MeshMaterial own = mesh_materials[mesh_parts[mesh_skins[mesh_of[storedRow(h.row)] - 1].first_part + meshPartOf(h.row, skins[at].x)].material];
-    float3 rough = mesh_paint(own.roughs, uv);
-    s.surface.colour = saturate(own.colour * mesh_paint(own.colours, uv) * look.tint * h.colour);
-    s.surface.roughness = clamp(own.roughness * rough.g * look.roughness, 0.03, 1.0);
-    s.surface.normal = h.normal;
-    s.surface.metal = saturate(own.metal * rough.b);
-    s.surface.glow = own.glow * mesh_paint(own.glows, uv) * look.glow;
+    mesh_is_here(skins[at], view, flat_pixel);
+    s.surface = meshSurface(h);
+    s.surface.colour = saturate(s.surface.colour * look.tint);
+    s.surface.roughness = clamp(s.surface.roughness * look.roughness, 0.03, 1.0);
+    s.surface.glow *= look.glow;
     s.surface.mirror = look.mirror;
     s.surface.chalk = look.chalk;
     s.is_lamp = 0;
@@ -196,6 +194,9 @@ void main(uint3 id : SV_DispatchThreadID)
     s.surface.glow *= h.colour;
     s.is_lamp = screens[n.slot].cast > 0.0 ? 1 : 0;
 #else
+#if MESHES
+    mesh_is_here(skins[at], view, flat_pixel);
+#endif
     s.surface = film_surface(h, flat_pixel, moment_here());
     s.is_lamp = 0;
 #endif

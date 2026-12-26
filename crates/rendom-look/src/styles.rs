@@ -649,10 +649,13 @@ impl<'a> Last<'a> {
                 (last, names(Path::new(&format!("{SLANG_FOLDER}/styles/{file}.slang")))?)
             }
         };
+        let both = [source("gather"), last.with_file("names.slang", names.text)];
+        let mut made = compile(&both)?.into_iter();
+        let mut take = || made.next().expect("one kernel for each source");
         Ok(Some(Self {
             film,
-            gather: compile(&source("gather"))?,
-            last: compile(&last.with_file("names.slang", names.text))?,
+            gather: take(),
+            last: take(),
             numbers: names.numbers,
             copies: None,
         }))

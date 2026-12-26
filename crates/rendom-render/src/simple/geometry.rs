@@ -448,7 +448,11 @@ impl Geometry {
         if whole && asks_for_skins(scene) {
             let mut all: Vec<&Mesh> = meshes.values().collect();
             all.sort_by_key(|mesh| own.mesh_number(mesh));
-            colours.buffers = super::skins::skins(&gpu, &all)?;
+            let asked = scene.objects.iter().chain(scene.model_objects()).any(|object| {
+                let film = |look: &Name| scene.looks.get(look).is_some_and(|look| look.surface.is_some());
+                matches!(object.build, Build::Mesh { .. }) && object.looks().any(film)
+            });
+            colours.buffers = super::skins::skins(&gpu, &all, asked)?;
             for object in scene.objects.iter().chain(scene.model_objects()) {
                 if let (Build::Mesh { parts, .. }, Some(mesh)) = (&object.build, mesh(object))
                     && !parts.is_empty()

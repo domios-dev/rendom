@@ -1400,6 +1400,51 @@ fn speed_tries_changes_on_a_copy_and_answers_in_five_lines() {
     assert!(note.contains("focus and soften do nothing"), "{note}");
 }
 
+/// A mesh from elsewhere comes into the film with all it names, never over another file, and leaves nothing if refused.
+#[test]
+fn a_mesh_from_elsewhere_is_copied_into_the_film() {
+    let film = Film::boxes();
+    let away = tempfile::tempdir().unwrap();
+    let from = |name: &str| away.path().join(name).to_string_lossy().replace('\\', "/");
+    let stone = include_bytes!("../../../tests/fixtures/mesh/stone.glb");
+    std::fs::write(from("stone.glb"), stone).unwrap();
+    let add = |name: &str, file: &str| format!("scene mesh add {name} {} height=1 at=[{},9,9] hangs=air --by anna", from(file), 5 * u32::from(name.as_bytes()[0] - b'a') + 2 * name.len() as u32);
+    let dry = film.ok(&format!("{} --dry-run", add("rock", "stone.glb")));
+    assert_eq!(dry["data"]["copied"], json!(["meshes/stone.glb"]));
+    film.refused(&add("cube", "stone.glb"), 4, "scene.duplicate_name");
+    assert!(!film.path("meshes").exists(), "a refused or dry change leaves nothing");
+    film.ok(&add("rock", "stone.glb"));
+    assert_eq!(std::fs::read(film.path("meshes/stone.glb")).unwrap(), stone);
+    let build = |name: &str| {
+        let scene: Value = serde_json::from_str(&film.read("scene.json")).unwrap();
+        scene["objects"].as_array().unwrap().iter().find(|o| o["name"] == name).unwrap()["build"]["file"].clone()
+    };
+    assert_eq!(build("rock"), "meshes/stone.glb");
+    // the same again needs no copy, and a refusal does not take away what was there
+    film.ok(&add("rock2", "stone.glb"));
+    film.refused(&add("rock2", "stone.glb").replace("height=1", "height=2"), 4, "scene.duplicate_name");
+    assert!(film.path("meshes/stone.glb").exists());
+    // another file of this name stays as it is
+    std::fs::write(film.path("meshes/stone.glb"), b"mine").unwrap();
+    film.refused(&add("rock3", "stone.glb"), 6, "mesh.file");
+    assert_eq!(std::fs::read(film.path("meshes/stone.glb")).unwrap(), b"mine");
+    // one that names others brings them along, in a folder of its own
+    let text = json!({"asset": {"version": "2.0"}, "nodes": [{"mesh": 0}], "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+        "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 1]}],
+        "bufferViews": [{"buffer": 0, "byteLength": 36}], "buffers": [{"byteLength": 36, "uri": "./data/scene.bin"}]});
+    std::fs::write(from("leaf.gltf"), text.to_string()).unwrap();
+    film.refused(&add("leaf", "leaf.gltf"), 6, "mesh.file");
+    std::fs::create_dir(from("data")).unwrap();
+    let data: Vec<u8> = [0.0f32, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0].iter().flat_map(|x| x.to_le_bytes()).collect();
+    std::fs::write(from("data/scene.bin"), &data).unwrap();
+    film.ok(&add("leaf", "leaf.gltf"));
+    assert_eq!((build("leaf"), std::fs::read(film.path("meshes/leaf/data/scene.bin")).unwrap()), (json!("meshes/leaf/leaf.gltf"), data));
+    // the film's own by its full path is no copy
+    let own = film.path("meshes/leaf/leaf.gltf").to_string_lossy().replace('\\', "/");
+    let answer = film.ok(&format!("scene mesh add leaf2 {own} height=1 at=[99,9,9] hangs=air --by anna"));
+    assert_eq!((build("leaf2"), &answer["data"]["copied"]), (json!("meshes/leaf/leaf.gltf"), &Value::Null));
+}
+
 /// A file of triangles becomes a thing of the scene that stands where it is put and is not stretched.
 #[test]
 fn a_mesh_becomes_a_thing_of_the_scene() {
@@ -1411,7 +1456,7 @@ fn a_mesh_becomes_a_thing_of_the_scene() {
     assert_eq!((&there["data"]["triangles"], &there["data"]["parts"][0]["names"][0]), (&json!(64), &json!("stone/stone")), "{there}");
     assert!(next(&there).contains("scene mesh add stone meshes/stone.glb"), "{there}");
     film.refused("scene mesh show meshes/none.glb", 6, "mesh.file");
-    film.refused("scene mesh add rock ../stone.glb on=floor --by anna", 6, "mesh.file");
+    film.refused("scene mesh add rock ../no_stone.glb on=floor --by anna", 6, "mesh.file");
     film.refused("scene mesh add rock meshes/stone.glb height=1 width=2 on=floor --by anna", 2, "cli.usage");
     film.refused("scene mesh add cube meshes/stone.glb at=[9,9,9] --by anna", 4, "scene.duplicate_name");
     film.ok("scene mesh add rock meshes/stone.glb height=1.5 on=floor at=[4,0] --by anna --dry-run");
@@ -1423,6 +1468,17 @@ fn a_mesh_becomes_a_thing_of_the_scene() {
     let grown = |i: usize| rock["size"][i].as_f64().unwrap() / own[i].as_f64().unwrap();
     assert!((grown(0) - grown(2)).abs() < 1e-3 && (grown(1) - grown(2)).abs() < 1e-3, "{rock}");
     assert_eq!(rock["size"][2], 1.5);
+    // evenly larger is no news; along one side it is told, with the way back
+    let warned = |answer: &Value| {
+        let all = answer["data"]["check"]["warnings"].as_array().cloned().unwrap_or_default();
+        all.into_iter().find(|warning| warning["code"] == "mesh.stretched")
+    };
+    assert_eq!(warned(&answer), None);
+    assert_eq!(warned(&film.ok("scene scale rock 1.2 --by anna")), None);
+    let long = warned(&film.ok("scene scale rock 1.5 --axis x --by anna")).expect("it is stretched");
+    let back = long["next"].as_str().unwrap().split("rendom ").nth(1).unwrap().replace(", ", ",");
+    assert_eq!(warned(&film.ok("scene move rock 0.1 0 0 --by anna")), None, "said once");
+    assert_eq!(warned(&film.ok(&format!("{back} --by anna"))), None, "{back}");
     // it moves as a solid does
     film.ok("scene motion add rock arrival land=1.0 flight=0.6 from=[3,0,3] --by anna");
     film.ok("scene show rock");

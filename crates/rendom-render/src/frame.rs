@@ -56,6 +56,8 @@ pub(crate) struct Full<'a> {
     waited: Duration,
     caches: Vec<Bake>,
     pictures: Arc<Pictures>,
+    /// The frame begun before this one: the next one is as far away again.
+    last_frame: Option<u32>,
     keeper: Keeper,
     baker: Baker,
 }
@@ -137,6 +139,7 @@ impl<'a> Full<'a> {
             waited,
             caches: baked.bakes().to_vec(),
             pictures,
+            last_frame: None,
         })
     }
 
@@ -233,6 +236,12 @@ impl<'a> Full<'a> {
         let strikes = &time.strikes;
         let contents = self.pictures.all(scene, strikes, open)?;
         let (dots, shown) = self.pictures.dots(scene, strikes, open)?;
+        // whoever draws one frame does not get here twice, so nothing is read for a frame that never comes
+        if let Some(step) = self.last_frame.replace(frame).and_then(|last| frame.checked_sub(last))
+            && step > 0
+        {
+            self.pictures.ahead(scene, time, frame, step);
+        }
         let texels = (!dots.is_empty()).then(|| {
             // one at least, or there would be no picture
             let all: Vec<u32> = dots.iter().flat_map(|dots| &dots.texels).copied().collect();

@@ -297,8 +297,8 @@ impl<'a> Parts<'a> {
         let geometry = geometry::Geometry::new(shaders, world, film)?;
         let copies = geometry.copies();
         let meshes = geometry.mesh_skins();
-        let look = Look::new(own, &mut |source| shaders.kernel(source))?;
-        let last = Last::new(own, &mut |source| shaders.kernel(source))?;
+        let look = Look::new(own, &mut |sources| shaders.kernels_of(sources))?;
+        let last = Last::new(own, &mut |sources| shaders.kernels_of(sources))?;
         Ok(Self {
             movers: mover::movers(shaders, world, film)?,
             geometry: Box::new(geometry),

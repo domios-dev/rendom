@@ -24,19 +24,37 @@ use rendom_output::{
     PngCompression, PngWriteOptions, cleanup_temp_files, rescue_finished_videos,
     write_atomically,
 };
-use rendom_render::{FileFormat, Film, Quality, Renderer, Started, for_file};
+use rendom_image::Frame;
+use rendom_render::{self as render, FileFormat, Film, Quality, Renderer, Started, for_file};
 use crate::load::{self, Loaded};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const GPU_IN_FLIGHT_LIMIT: usize = 2;
-const WRITER_WORKERS: usize = 2;
-const WRITER_MAX_WAITING: usize = 4;
-const MAX_TICKETS_PER_WORKER: usize = GPU_IN_FLIGHT_LIMIT + WRITER_MAX_WAITING;
+/// Threads that check finished frames and make them ready for the file, and frames that may wait for them.
+const FINISHERS: usize = 2;
+const FINISHERS_MAX_WAITING: usize = 2;
+
+/// Threads that pack and write files. A small 16 bit PNG of 1080x1920 takes a thread more than a second, far longer than
+/// the card needs for many frames; a third of the machine is left to it, because several clips are often drawn side by
+/// side. The files are the same with any number.
+fn writer_workers(format: FileFormat) -> usize {
+    let machine = std::thread::available_parallelism().map_or(1, |threads| threads.get());
+    match format {
+        FileFormat::Png16Small => (machine / 3).clamp(2, 8),
+        FileFormat::Png8Fast | FileFormat::Exr => 2,
+    }
+}
+
+/// Frames the writer holds at most, those it is writing among them.
+fn writer_max_waiting(format: FileFormat) -> usize {
+    writer_workers(format) + 2
+}
 
 const RENDER_ARGS: &[Arg] = &[
     Arg {
@@ -446,6 +464,159 @@ enum WriteOutcome {
         output_error: OutputError,
         outcome: Result<TicketFail, rendom_jobs::JobError>,
     },
+    /// Its pixels are no picture, or cannot stand in the file.
+    Refused {
+        frame: u32,
+        error: Error,
+        outcome: Result<TicketFail, rendom_jobs::JobError>,
+    },
+}
+
+/// A frame that has come from the card and is not checked yet.
+struct Finished {
+    ticket: FrameTicket,
+    drawn: render::Drawn,
+    frame: u32,
+    gpu_started_at: Instant,
+}
+
+/// Checks finished frames, makes them ready for the file and hands them to the writer, beside the thread that feeds the
+/// card. Each frame that comes in gives one [`WriteOutcome`], whatever happens to it, and its ticket is only closed when
+/// the file has its final name.
+struct Finishers {
+    to: Option<mpsc::SyncSender<Finished>>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Finishers {
+    fn new(
+        writer: FrameWriter,
+        out_dir: PathBuf,
+        format: FileFormat,
+        expected: IntegrityConfig,
+        outcomes: mpsc::Sender<WriteOutcome>,
+    ) -> Result<Self, Error> {
+        let (to, from) = mpsc::sync_channel::<Finished>(FINISHERS_MAX_WAITING);
+        let from = Arc::new(Mutex::new(from));
+        // the last thread that ends closes the writer, and that waits for its files
+        let writer = Arc::new(writer);
+        let mut threads = Vec::new();
+        for number in 0..FINISHERS {
+            let (from, writer, out_dir) = (from.clone(), writer.clone(), out_dir.clone());
+            let outcomes = outcomes.clone();
+            let work = move || {
+                loop {
+                    let next = from.lock().unwrap_or_else(|broken| broken.into_inner()).recv();
+                    let Ok(done) = next else { break };
+                    let (ticket, frame) = (done.ticket, done.frame);
+                    let make = || ready_for_file(&done.drawn, format, expected);
+                    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make));
+                    let ready = made.unwrap_or_else(|_| {
+                        Err(Error::new(
+                            Failure::Engine,
+                            "render.finish_failed",
+                            format!("frame {frame} could not be checked or made ready for its file"),
+                            "run the command again; if it comes back, report it",
+                        ))
+                    });
+                    drop(done.drawn);
+                    match ready {
+                        Ok(ready) => hand_to_writer(&writer, &out_dir, format, ready, ticket, frame, done.gpu_started_at, &outcomes),
+                        Err(error) => {
+                            let outcome = ticket.fail(DrawError::with_details(&error.code, &error.message, &error.next));
+                            let _ = outcomes.send(WriteOutcome::Refused { frame, error, outcome });
+                        }
+                    }
+                }
+            };
+            let thread = std::thread::Builder::new().name(format!("rendom-finish-{number}")).spawn(work);
+            threads.push(thread.map_err(|error| {
+                let message = format!("no thread could be started: {error}");
+                Error::new(Failure::Engine, "render.finish_failed", message, "end other programs, then try again")
+            })?);
+        }
+        Ok(Self { to: Some(to), threads })
+    }
+
+    /// Hands a frame over; waits while too many are held, so that memory stays bounded.
+    fn take(&self, done: Finished) {
+        let to = self.to.as_ref().expect("open until it is dropped");
+        // the threads end only after this end is closed
+        to.send(done).unwrap_or_else(|_| panic!("the threads that finish frames are gone"));
+    }
+}
+
+impl Drop for Finishers {
+    fn drop(&mut self) {
+        self.to.take();
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Checks the pixels (only here a value that is no number can still be seen) and puts them into the form of the file.
+fn ready_for_file(drawn: &render::Drawn, format: FileFormat, expected: IntegrityConfig) -> Result<Frame, Error> {
+    let check = check_frame(&drawn.frame, expected);
+    let findings = check.findings.iter();
+    let findings = findings.map(|f| Error::new(Failure::Refused, &f.code, &f.message, &f.next_step));
+    if !check.passed()
+        && let Some(error) = Error::all(findings.collect())
+    {
+        return Err(error);
+    }
+    for_file(drawn, format)
+}
+
+/// Gives a frame to the writer. Its ticket is finished or failed in the writer's own thread, right after the file has
+/// its final name; a frame that the writer does not take fails here.
+#[allow(clippy::too_many_arguments)]
+fn hand_to_writer(
+    writer: &FrameWriter,
+    out_dir: &Path,
+    format: FileFormat,
+    ready: Frame,
+    ticket: FrameTicket,
+    frame: u32,
+    started_at: Instant,
+    outcomes: &mpsc::Sender<WriteOutcome>,
+) {
+    let target = build_output_target(frame_file_path(out_dir, frame, format), format);
+    let write_job = FrameWriteJob {
+        frame: ready,
+        targets: vec![target],
+    };
+    let ticket = Arc::new(Mutex::new(Some(ticket)));
+    let failed = move |ticket: FrameTicket, output_error: &OutputError| {
+        let error = DrawError::with_details(
+            output_error.code.as_str(),
+            &output_error.message,
+            &output_error.next_step,
+        );
+        WriteOutcome::Failed {
+            frame,
+            output_error: output_error.clone(),
+            outcome: ticket.fail(error),
+        }
+    };
+    let (of_writer, tell) = (ticket.clone(), outcomes.clone());
+    let done = move |frame: u32, result: &Result<(), OutputError>| {
+        let Some(ticket) = of_writer.lock().unwrap().take() else {
+            return;
+        };
+        let _ = tell.send(match result {
+            Ok(()) => WriteOutcome::Done {
+                frame,
+                outcome: ticket.finish_with_duration(started_at.elapsed()),
+            },
+            Err(error) => failed(ticket, error),
+        });
+    };
+    if let Err(error) = writer.submit_with_callback(write_job, done)
+        && let Some(ticket) = ticket.lock().unwrap().take()
+    {
+        let _ = outcomes.send(failed(ticket, &error));
+    }
 }
 
 fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec<String>), Error> {
@@ -538,7 +709,10 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         mode: asked.mode,
         order: asked.order.clone(),
         max_attempts: asked.max_attempts,
-        max_in_flight_per_worker: MAX_TICKETS_PER_WORKER,
+        max_in_flight_per_worker: GPU_IN_FLIGHT_LIMIT
+            + FINISHERS
+            + FINISHERS_MAX_WAITING
+            + writer_max_waiting(quality.file),
         ..JobConfig::default()
     });
 
@@ -610,8 +784,8 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
     }
 
     let writer = FrameWriter::new(FrameWriterConfig {
-        workers: WRITER_WORKERS,
-        max_waiting_frames: WRITER_MAX_WAITING,
+        workers: writer_workers(quality.file),
+        max_waiting_frames: writer_max_waiting(quality.file),
     })
     .map_err(of_output)?;
 
@@ -650,9 +824,17 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         ..Default::default()
     };
 
+    let finishers = Finishers::new(
+        writer,
+        asked.out_dir.clone(),
+        quality.file,
+        expected_integrity,
+        outcome_tx,
+    )?;
+
     // Main zero-sleep overlapped loop:
     // - Up to GPU_IN_FLIGHT_LIMIT (2) frames submitted to Renderer simultaneously.
-    // - Completed GPU frames are checked and handed to FrameWriter off-thread.
+    // - Completed GPU frames go to Finishers, which check them and hand them to FrameWriter.
     // - FrameTicket is finished or failed inside FrameWriter's per-frame callback ONLY after
     //   the frame file reaches its final path on disk (or fails).
     loop {
@@ -717,87 +899,14 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
                         entry.1 += u64::from(p.runs);
                     }
 
-                    // Check pixels before writing to disk (catches NaN/Inf/flat frames).
-                    let check_res = check_frame(&drawn.frame, expected_integrity);
-                    if !check_res.passed() {
-                        let findings: Vec<Error> = check_res
-                            .findings
-                            .iter()
-                            .map(|f| {
-                                Error::new(Failure::Refused, &f.code, &f.message, &f.next_step)
-                            })
-                            .collect();
-                        if let Some(err) = Error::all(findings) {
-                            fail_ticket_from_error(in_flight.ticket, &err)?;
-                            continue;
-                        }
-                    }
-
-                    let ready = match for_file(&drawn, quality.file) {
-                        Ok(ready) => ready,
-                        Err(err) => {
-                            fail_ticket_from_error(in_flight.ticket, &err)?;
-                            continue;
-                        }
-                    };
-
-                    let out_path = frame_file_path(&asked.out_dir, in_flight.frame, quality.file);
-                    let target = build_output_target(out_path, quality.file);
-                    let write_job = FrameWriteJob {
-                        frame: ready,
-                        targets: vec![target],
-                    };
-
-                    // Move ticket into Arc<Mutex<Option<_>>> so on_done finishes/fails it right
-                    // after atomic rename, and a synchronous submit error still fails it cleanly.
-                    let ticket_slot = Arc::new(Mutex::new(Some(in_flight.ticket)));
-                    let ticket_for_cb = Arc::clone(&ticket_slot);
-                    let tx_for_cb = outcome_tx.clone();
-                    let started_at = in_flight.gpu_started_at;
-
-                    match writer.submit_with_callback(write_job, move |frame_idx, res| {
-                        let elapsed = started_at.elapsed();
-                        let maybe_ticket = ticket_for_cb.lock().unwrap().take();
-                        let Some(ticket) = maybe_ticket else {
-                            return;
-                        };
-                        match res {
-                            Ok(()) => {
-                                let outcome = ticket.finish_with_duration(elapsed);
-                                let _ = tx_for_cb.send(WriteOutcome::Done {
-                                    frame: frame_idx,
-                                    outcome,
-                                });
-                            }
-                            Err(output_err) => {
-                                let draw_err = DrawError::with_details(
-                                    output_err.code.as_str(),
-                                    &output_err.message,
-                                    &output_err.next_step,
-                                );
-                                let outcome = ticket.fail(draw_err);
-                                let _ = tx_for_cb.send(WriteOutcome::Failed {
-                                    frame: frame_idx,
-                                    output_error: output_err.clone(),
-                                    outcome,
-                                });
-                            }
-                        }
-                    }) {
-                        Ok(_receipt) => {
-                            pending_writes += 1;
-                        }
-                        Err(output_err) => {
-                            if let Some(ticket) = ticket_slot.lock().unwrap().take() {
-                                let draw_err = DrawError::with_details(
-                                    output_err.code.as_str(),
-                                    &output_err.message,
-                                    &output_err.next_step,
-                                );
-                                ticket.fail(draw_err).map_err(of_job)?;
-                            }
-                        }
-                    }
+                    // Checked, converted and written beside this thread, which goes on feeding the card.
+                    pending_writes += 1;
+                    finishers.take(Finished {
+                        ticket: in_flight.ticket,
+                        drawn,
+                        frame: in_flight.frame,
+                        gpu_started_at: in_flight.gpu_started_at,
+                    });
                 }
                 Err(err) => {
                     last_gpu_finish = Some(Instant::now());
@@ -895,8 +1004,7 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
     }
 
     // Wait for all remaining background writes to complete and drain outcomes.
-    let _writer_stats = writer.finish();
-    drop(outcome_tx);
+    drop(finishers);
     while let Ok(ev) = outcome_rx.recv() {
         pending_writes = pending_writes.saturating_sub(1);
         handle_write_outcome(
@@ -1018,6 +1126,15 @@ fn handle_write_outcome(
                 *late += 1;
                 log("jobs", format!("frame {frame:05} late result ignored"));
             }
+            Err(err) => {
+                if commit_err.is_none() {
+                    *commit_err = Some(of_job(err));
+                }
+            }
+        },
+        WriteOutcome::Refused { frame, error, outcome } => match outcome {
+            Ok(TicketFail::LateIgnored) => *late += 1,
+            Ok(_) => log("check", format!("frame {frame:05} is refused [{}]: {}", error.code, error.message)),
             Err(err) => {
                 if commit_err.is_none() {
                     *commit_err = Some(of_job(err));

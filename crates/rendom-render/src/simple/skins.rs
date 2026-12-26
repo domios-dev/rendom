@@ -88,8 +88,9 @@ impl Texels {
     }
 }
 
-/// The buffers by the names the shaders have for them. `meshes`: in the order of their numbers on the card.
-pub fn skins(gpu: &Device, meshes: &[&Mesh]) -> Result<Vec<(&'static str, Buffer)>, Error> {
+/// The buffers by the names the shaders have for them. `meshes`: in the order of their numbers on the card. `asked`: a
+/// function of the film may ask for uv where the file has no picture.
+pub fn skins(gpu: &Device, meshes: &[&Mesh], asked: bool) -> Result<Vec<(&'static str, Buffer)>, Error> {
     let (mut all, mut parts, mut materials) = (Vec::new(), Vec::new(), Vec::new());
     let (mut uv, mut texels, mut first_triangle) = (Vec::new(), Texels::default(), 0);
     for (number, mesh) in meshes.iter().enumerate() {
@@ -106,7 +107,8 @@ pub fn skins(gpu: &Device, meshes: &[&Mesh]) -> Result<Vec<(&'static str, Buffer
                 glows: texels.paint(number, mesh, own.glow_picture, 1),
             }
         }));
-        let painted = !mesh.pictures.is_empty();
+        let has_uv = || mesh.corners.iter().any(|corner| corner.uv != [0.0; 2]);
+        let painted = !mesh.pictures.is_empty() || asked && has_uv();
         all.push(Skin {
             first_triangle,
             first_uv: if painted { uv.len() as u32 } else { NO_UV },

@@ -21,13 +21,13 @@ rendom frame --at 0f
 
 ## Five values
 
-- File: `.glb`, or `.gltf` with what lies beside it. `rendom scene mesh show FILE` names parts, colours, size and what is not drawn.
+- File: `.glb` or `.gltf`; from elsewhere it is copied into `meshes/`. `rendom scene mesh show FILE` names parts, colours, size and what is not drawn.
 - `height`, `width` or `depth`: metres of one side; the other two follow. Without it the size of the file counts.
 - `look`: without it the thing has the colours and pictures of its file; with it that look replaces all of them.
 - `build.parts`: `{"leaves": "leaf"}` gives one part its own look, by the name of a node or a material.
 - `looks.mesh_colours`: of the kind `material.mesh`; its `tint`, `roughness`, `glow` and `snow` change the colours of all files.
 
-Up and front of the file are turned to those of the scene. Many of one kind are copies: write the mesh as the only thing of one of `models`, and an object of `copies` that names it (`rendom guide tables`); its triangles are stored once. Leaves cut out of cards by a picture work, near and far. A film of forms, one mesh for each moment, needs `asset.extras.rendom.ticks` in the file. Skeletons stand as the file leaves them.
+Up and front of the file are turned to those of the scene. Many of one kind are copies: write the mesh as the only thing of one of `models`, and an object of `copies` that names it (`rendom guide tables`); its triangles are stored once. A shader of yours (`rendom guide shaders`) starts from the file with `Surface s = meshSurface(hit);` and finds its place in the pictures with `meshUv(hit).at`. Leaves cut out of cards by a picture work, near and far. A film of forms, one mesh for each moment, needs `asset.extras.rendom.ticks` in the file. Skeletons stand as the file leaves them.
 
 ## Picture
 

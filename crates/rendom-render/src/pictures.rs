@@ -15,13 +15,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::thread::JoinHandle;
 
 /// The file beside the frames of a folder.
 pub const LIST: &str = "pictures.json";
 /// Its first words.
 pub const LIST_SCHEMA: &str = "rendom.pictures/1";
-/// So many pictures are kept ready: those of two frames under way, before and after a cut.
-const KEPT: usize = 4;
+/// So many pictures of a video are read ahead, each on a thread of its own.
+const AHEAD: u32 = 3;
+/// So many pictures are kept ready: those of two frames under way, before and after a cut, and those read ahead.
+const KEPT: usize = 4 + AHEAD as usize;
 /// The largest side.
 pub const MOST_DOTS: u32 = 8192;
 
@@ -75,12 +78,15 @@ struct Source {
 }
 
 type Ready = VecDeque<((String, u32), Arc<Dots>)>;
+type Coming = BTreeMap<(String, u32), JoinHandle<Result<Dots, Error>>>;
 
 /// The pictures of a film. No card is needed.
 #[derive(Default)]
 pub struct Pictures {
-    sources: BTreeMap<String, Source>,
+    sources: BTreeMap<String, Arc<Source>>,
     ready: Mutex<Ready>,
+    /// Pictures that a thread is reading. They count for nothing until somebody asks for them.
+    coming: Mutex<Coming>,
 }
 
 static NONE: LazyLock<Pictures> = LazyLock::new(Pictures::default);
@@ -291,7 +297,7 @@ impl Pictures {
                 }
                 match Source::open(&picture.source, folder) {
                     Ok(source) => {
-                        sources.insert(picture.source.clone(), source);
+                        sources.insert(picture.source.clone(), Arc::new(source));
                     }
                     Err(mut error) => {
                         error.message = format!("look \"{name}\": {}", error.message);
@@ -303,6 +309,7 @@ impl Pictures {
         Error::all(errors).map_or(
             Ok(Self {
                 sources,
+                coming: Mutex::default(),
                 ready: Mutex::default(),
             }),
             Err,
@@ -310,7 +317,7 @@ impl Pictures {
     }
 
     fn source(&self, picture: &Picture) -> Result<&Source, Error> {
-        self.sources.get(&picture.source).ok_or_else(|| {
+        self.sources.get(&picture.source).map(Arc::as_ref).ok_or_else(|| {
             let what = format!("nobody has opened the picture \"{}\"", picture.source);
             Error::new(Failure::Engine, "picture.missing", what, NEXT)
         })
@@ -445,11 +452,51 @@ impl Pictures {
         Ok((all, shown))
     }
 
+    /// Reads the pictures of the frames that are asked for next, beside whatever else is done: `frame` is the last one
+    /// that was asked for, and `step` goes to the one after it. It changes no picture, only when it is ready, and a mistake
+    /// is told by [`Pictures::dots`] to whoever needs the picture.
+    pub(crate) fn ahead(&self, scene: &Scene, time: &FilmTime, frame: u32, step: u32) {
+        let mut wanted = Vec::new();
+        for by in 1..=AHEAD {
+            let Some(next) = step.checked_mul(by).and_then(|by| frame.checked_add(by)) else {
+                break;
+            };
+            let open = time.rate.frame_to_tick(i64::from(next));
+            if open >= time.end {
+                break;
+            }
+            for (_, pictures) in looks(scene) {
+                let shown = self.shown(pictures, &time.strikes, open).ok().and_then(|shown| shown.frame);
+                wanted.extend(shown.map(|(picture, frame)| (picture.source.clone(), frame)));
+            }
+        }
+        let mut coming = lock(&self.coming);
+        // nobody asks for what lies behind a jump
+        coming.retain(|key, thread| wanted.contains(key) || !thread.is_finished());
+        for key in wanted {
+            let there = lock(&self.ready).iter().any(|(of, _)| *of == key);
+            if there || coming.contains_key(&key) || coming.len() >= AHEAD as usize {
+                continue;
+            }
+            let Some(source) = self.sources.get(&key.0).cloned() else {
+                continue;
+            };
+            let number = key.1;
+            let thread = std::thread::Builder::new().name("rendom-picture".into());
+            if let Ok(thread) = thread.spawn(move || source.dots(number)) {
+                coming.insert(key, thread);
+            }
+        }
+    }
+
     fn ready(&self, picture: &Picture, key: &(String, u32)) -> Result<Arc<Dots>, Error> {
         if let Some((_, dots)) = lock(&self.ready).iter().find(|(of, _)| of == key) {
             return Ok(dots.clone());
         }
-        let dots = Arc::new(self.source(picture)?.dots(key.1)?);
+        let coming = lock(&self.coming).remove(key);
+        // a thread that broke has read nothing; what it stumbled over is found again here
+        let read = coming.and_then(|thread| thread.join().ok());
+        let dots = Arc::new(read.unwrap_or_else(|| self.source(picture)?.dots(key.1))?);
         let mut ready = lock(&self.ready);
         ready.push_back((key.clone(), dots.clone()));
         if ready.len() > KEPT {

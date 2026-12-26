@@ -70,7 +70,15 @@ fn board(corners: Option<[f32; 3]>) -> Vec<u8> {
 
 /// The board in even light from everywhere, seen straight from the front out of this distance.
 fn draw(file: &[u8], far: f32, change: impl Fn(&mut Value)) -> Result<Drawn, Error> {
+    draw_with(file, far, &[], change)
+}
+
+/// The same with more files in the folder of the film.
+fn draw_with(file: &[u8], far: f32, more: &[(&str, &str)], change: impl Fn(&mut Value)) -> Result<Drawn, Error> {
     let folder = tempfile::tempdir().unwrap();
+    for (name, text) in more {
+        std::fs::write(folder.path().join(name), text).unwrap();
+    }
     std::fs::write(folder.path().join("board.glb"), file).unwrap();
     let mut scene = json!({"schema": "rendom.scene/1", "name": "board", "frame": [2, 1], "seed": 1,
         "objects": [{"name": "board", "class": "free", "size": [2, 0.01, 1], "at": [0, 0, 0.5],
@@ -146,6 +154,28 @@ fn a_mesh_shows_the_colours_and_pictures_of_its_file() {
     let plain = draw(&file, NEAR, |scene| scene["objects"][0]["look"] = json!("white")).unwrap();
     let all = mean(&plain, [0.01, 0.02, 0.99, 0.98]);
     assert!(all.iter().all(|x| (x - white[0]).abs() < 0.03), "{all:?} {white:?}");
+}
+
+#[test]
+fn a_function_of_the_film_asks_what_the_file_says() {
+    let file = board(Some([1.0, 0.25, 0.5]));
+    let with = |body: &str| {
+        let text = format!("import film; import hit;\nSurface film_surface(Hit hit, float pixel, FilmMoment moment)\n{{ {body} }}\n");
+        draw_with(&file, NEAR, &[("own.slang", &text)], |scene| {
+            scene["looks"]["own"] = json!({"kind": "material.film", "surface": "own.slang"});
+            scene["objects"][0]["look"] = json!("own");
+        })
+        .unwrap()
+    };
+    let (own, asked) = (draw(&file, NEAR, |_| {}).unwrap(), with("return meshSurface(hit);"));
+    for part in [[0.0273, 0.055, 0.0352, 0.071], [0.0898, 0.055, 0.0977, 0.071], [0.6, 0.2, 0.9, 0.8]] {
+        let (a, b) = (mean(&own, part), mean(&asked, part));
+        assert!((0..3).all(|i| (a[i] - b[i]).abs() < 0.03), "{a:?} {b:?}");
+    }
+    // the right half has no picture, but its places in one: 0 to 4 from the upper left corner
+    let light = "Surface s = plainSurface(float3(0.0), 1.0, hit.normal); s.mirror = 0.0; s.glow = float3(meshUv(hit).at / 4.0, 0.0); return s;";
+    let place = mean(&with(light), [0.74, 0.24, 0.76, 0.26]);
+    assert!((place[0] - 0.5).abs() < 0.02 && (place[1] - 0.25).abs() < 0.02 && place[2] < 0.02, "{place:?}");
 }
 
 #[test]

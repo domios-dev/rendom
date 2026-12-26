@@ -747,11 +747,16 @@ pub fn check(scene: &Scene) -> Vec<Error> {
     for (name, look) in &scene.looks {
         match block(name, look, &BTreeMap::new()) {
             Err(e) => errors.push(e),
-            // each value a track will give, one after the other
-            Ok(_) => errors.extend(scene.tracks.iter().filter_map(|(track, keys)| {
-                let one = |v: f32| block(name, look, &BTreeMap::from([(track.clone(), v)])).err();
-                keys.keys.iter().find_map(|key| one(key.value))
-            })),
+            // each value a track of this look will give, one after the other; a film has thousands of others
+            Ok(_) => {
+                let near = scene.tracks.range(name..);
+                let near = near.take_while(|(track, _)| track.as_str().starts_with(name.as_str()));
+                let own = near.filter(|(track, _)| track.as_str()[name.as_str().len()..].starts_with('.'));
+                errors.extend(own.filter_map(|(track, keys)| {
+                    let one = |v: f32| block(name, look, &BTreeMap::from([(track.clone(), v)])).err();
+                    keys.keys.iter().find_map(|key| one(key.value))
+                }));
+            }
         }
         errors.extend(crate::aim::check(scene, name, look));
         let kind = look.kind.as_str();

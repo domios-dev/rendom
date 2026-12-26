@@ -33,8 +33,8 @@ pub struct Module {
     pub numbers: Numbers,
 }
 
-/// Makes a kernel of a shader; the caller keeps what is compiled already.
-pub type Compile<'c> = &'c mut dyn FnMut(&ShaderSource) -> Result<Kernel, Error>;
+/// Makes the kernels of these shaders, in their order; the caller keeps what is compiled already.
+pub type Compile<'c> = &'c mut dyn FnMut(&[ShaderSource]) -> Result<Vec<Kernel>, Error>;
 
 /// What the look needs to know of a film.
 #[derive(Clone, Copy)]
@@ -424,12 +424,13 @@ pub struct MeshSkins {
     pub parts: BTreeMap<Name, Vec<Option<Name>>>,
 }
 
-/// Does anything in this scene look as the parts of its mesh say? Then the geometry has to tell which triangle was met.
+/// Does anything in this scene look as the parts of its mesh say, or may a function of the film ask what they say? Then the geometry has to tell which triangle was met.
 pub fn asks_for_skins(scene: &Scene) -> bool {
     let kind = |name: &Name| scene.looks.get(name).map(|look| look.kind.as_str());
     let asks = |o: &Object| {
         let parts = matches!(&o.build, rendom_scene::Build::Mesh { parts, .. } if !parts.is_empty());
-        parts || kind(&o.look) == Some(rendom_scene::OWN_COLOURS)
+        let mesh = matches!(&o.build, rendom_scene::Build::Mesh { .. });
+        parts || mesh && [Some(rendom_scene::OWN_COLOURS), Some("material.film")].contains(&kind(&o.look))
     };
     scene.objects.iter().chain(scene.model_objects()).any(asks)
 }
@@ -626,35 +627,113 @@ struct Panes<'a> {
     moves: bool,
 }
 
-struct OurKernels {
-    camera: Kernel,
-    lamps: Kernel,
-    clusters: Kernel,
-    ask: Kernel,
-    air: Kernel,
+struct OurKernels<K = Kernel> {
+    camera: K,
+    lamps: K,
+    clusters: K,
+    ask: K,
+    air: K,
     /// Keeps the fog for a last pass of the film.
-    fog: Option<Kernel>,
-    light: Kernel,
+    fog: Option<K>,
+    light: K,
     /// Without and with keeping the light.
-    join: [Kernel; 2],
-    bake_start: Kernel,
-    bake_sum: Kernel,
-    recall: Kernel,
-    cover: [Kernel; 2],
+    join: [K; 2],
+    bake_start: K,
+    bake_sum: K,
+    recall: K,
+    cover: [K; 2],
     /// Alike or planned, without or with the sums for smoothing.
-    add: [[Kernel; 2]; 2],
-    divide: Kernel,
+    add: [[K; 2]; 2],
+    divide: K,
     /// In the order of [`SOFTEN_PARTS`].
-    soften: Vec<Kernel>,
+    soften: Vec<K>,
     /// In the order of [`CALM_PARTS`].
-    calm: Vec<Kernel>,
+    calm: Vec<K>,
     /// Its end and its steps.
-    shade: [Kernel; 2],
+    shade: [K; 2],
     /// In the order of [`PLAN_PARTS`].
-    plan: Vec<Kernel>,
-    small: Kernel,
-    blur: Kernel,
-    last: Kernel,
+    plan: Vec<K>,
+    small: K,
+    blur: K,
+    last: K,
+}
+
+impl<K> OurKernels<K> {
+    /// Every one of them in a fixed order; `add` makes something of its source.
+    fn list(
+        source: &dyn Fn(&str) -> ShaderSource,
+        shines: u32,
+        air: &ShaderSource,
+        light: &ShaderSource,
+        picture: bool,
+        add: &mut dyn FnMut(ShaderSource) -> K,
+    ) -> Self {
+        let finish = |part: &str| {
+            let mut s = source("finish");
+            for p in ["DIVIDE", "SMALL", "BLUR", "LAST"] {
+                s = s.define(p, u32::from(p == part));
+            }
+            s
+        };
+        let mut adding = |planned: u32, softens: u32| {
+            let s = source("add").define("PLANNED", planned);
+            add(s.define("SOFTENS", softens))
+        };
+        let adds = [
+            [adding(0, 0), adding(0, 1)],
+            [adding(1, 0), adding(1, 1)],
+        ];
+        OurKernels {
+            camera: add(source("camera")),
+            lamps: add(source("lamps").define("CLUSTERS", 0).define("SCREENS", shines)),
+            clusters: add(source("lamps").define("CLUSTERS", 1)),
+            ask: add(source("ask")),
+            air: add(air.clone()),
+            fog: picture.then(|| add(source("styles/air"))),
+            light: add(light.clone()),
+            join: [
+                add(source("join").define("KEEP", 0)),
+                add(source("join").define("KEEP", 1)),
+            ],
+            bake_start: add(source("bake_start")),
+            bake_sum: add(source("bake_sum")),
+            recall: add(source("recall")),
+            cover: [
+                add(source("cover").define("PART", 0)),
+                add(source("cover").define("PART", 1)),
+            ],
+            add: adds,
+            soften: SOFTEN_PARTS
+                .iter()
+                .map(|part| {
+                    let parts = SOFTEN_PARTS.iter();
+                    add(parts.fold(source("soften"), |s, p| s.define(p, u32::from(p == part))))
+                })
+                .collect(),
+            calm: CALM_PARTS
+                .iter()
+                .map(|part| {
+                    let parts = CALM_PARTS.iter();
+                    add(parts.fold(source("calm"), |s, p| s.define(p, u32::from(p == part))))
+                })
+                .collect(),
+            shade: [
+                add(source("shade").define("STEP", 0)),
+                add(source("shade").define("STEP", 1)),
+            ],
+            plan: PLAN_PARTS
+                .iter()
+                .map(|part| {
+                    let parts = PLAN_PARTS.iter();
+                    add(parts.fold(source("plan"), |s, p| s.define(p, u32::from(p == part))))
+                })
+                .collect(),
+            divide: add(finish("DIVIDE")),
+            small: add(finish("SMALL")),
+            blur: add(finish("BLUR")),
+            last: add(finish("LAST")),
+        }
+    }
 }
 
 /// The look of a film: its shaders, and what they need.
@@ -873,7 +952,7 @@ impl<'a> Look<'a> {
         let faces = crate::shapes::faces(film.scene)?;
         let shapes = u32::from(!faces.all.is_empty());
         let skins = asks_for_skins(film.scene);
-        let mut surfaces = Vec::new();
+        let (mut surfaces, mut sources) = (Vec::new(), Vec::new());
         let mut film_numbers = BTreeMap::new();
         for f in used {
             let mut s = source("surface")
@@ -890,7 +969,8 @@ impl<'a> Look<'a> {
                 s = own;
                 film_numbers.insert(i, numbers);
             }
-            surfaces.push((f, compile(&s)?));
+            surfaces.push(f);
+            sources.push(s);
         }
         let with = |file: &str, name: &str, define: &str, own: &Option<String>| {
             let s = source(file).define(define, u32::from(own.is_some()));
@@ -908,75 +988,12 @@ impl<'a> Look<'a> {
             .define("SCREENS", shines);
         let (light, light_numbers) = with("light", "film_light.slang", "FILM_LIGHT", &films.light)?;
         let light = light.define("SHAPES", shapes);
-        let mut add = |s: ShaderSource| compile(&s);
-        let finish = |part: &str| {
-            let mut s = source("finish");
-            for p in ["DIVIDE", "SMALL", "BLUR", "LAST"] {
-                s = s.define(p, u32::from(p == part));
-            }
-            s
-        };
-        let mut adding = |planned: u32, softens: u32| {
-            let s = source("add").define("PLANNED", planned);
-            add(s.define("SOFTENS", softens))
-        };
-        let adds = [
-            [adding(0, 0)?, adding(0, 1)?],
-            [adding(1, 0)?, adding(1, 1)?],
-        ];
-        let ours = OurKernels {
-            camera: add(source("camera"))?,
-            lamps: add(source("lamps").define("CLUSTERS", 0).define("SCREENS", shines))?,
-            clusters: add(source("lamps").define("CLUSTERS", 1))?,
-            ask: add(source("ask"))?,
-            air: add(air)?,
-            fog: match films.picture {
-                Some(_) => Some(add(source("styles/air"))?),
-                None => None,
-            },
-            light: add(light)?,
-            join: [
-                add(source("join").define("KEEP", 0))?,
-                add(source("join").define("KEEP", 1))?,
-            ],
-            bake_start: add(source("bake_start"))?,
-            bake_sum: add(source("bake_sum"))?,
-            recall: add(source("recall"))?,
-            cover: [
-                add(source("cover").define("PART", 0))?,
-                add(source("cover").define("PART", 1))?,
-            ],
-            add: adds,
-            soften: SOFTEN_PARTS
-                .iter()
-                .map(|part| {
-                    let parts = SOFTEN_PARTS.iter();
-                    add(parts.fold(source("soften"), |s, p| s.define(p, u32::from(p == part))))
-                })
-                .collect::<Result<_, _>>()?,
-            calm: CALM_PARTS
-                .iter()
-                .map(|part| {
-                    let parts = CALM_PARTS.iter();
-                    add(parts.fold(source("calm"), |s, p| s.define(p, u32::from(p == part))))
-                })
-                .collect::<Result<_, _>>()?,
-            shade: [
-                add(source("shade").define("STEP", 0))?,
-                add(source("shade").define("STEP", 1))?,
-            ],
-            plan: PLAN_PARTS
-                .iter()
-                .map(|part| {
-                    let parts = PLAN_PARTS.iter();
-                    add(parts.fold(source("plan"), |s, p| s.define(p, u32::from(p == part))))
-                })
-                .collect::<Result<_, _>>()?,
-            divide: add(finish("DIVIDE"))?,
-            small: add(finish("SMALL"))?,
-            blur: add(finish("BLUR"))?,
-            last: add(finish("LAST"))?,
-        };
+        // first the list, so that they are compiled beside each other; then each gets its place
+        OurKernels::list(&source, shines, &air, &light, films.picture.is_some(), &mut |s| sources.push(s));
+        let mut made = compile(&sources)?.into_iter();
+        let mut take = || made.next().expect("one kernel for each source");
+        let surfaces = surfaces.into_iter().map(|f| (f, take())).collect();
+        let ours = OurKernels::list(&source, shines, &air, &light, films.picture.is_some(), &mut |_| take());
         let mut panes = Vec::new();
         for object in film.scene.by_name() {
             if families.get(&object.look) != Some(&Family::Pane) {
