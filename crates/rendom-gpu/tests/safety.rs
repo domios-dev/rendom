@@ -371,3 +371,32 @@ uint4 four(uint i) {{ return FOUR[i]; }}
     let small = compile("static const uint T[4] = { 5, 6, 7, 8 }; RWStructuredBuffer<uint> o;\n[shader(\"compute\")] [numthreads(1, 1, 1)] void main(uint3 i : SV_DispatchThreadID) { o[i.x] = T[i.x & 3]; }");
     assert!(small.tables.is_none());
 }
+
+/// A `static` without a first value is 0 and not what another shader left in the register.
+#[test]
+fn a_static_without_a_first_value_is_zero() {
+    let (_one, gpu) = gpu();
+    let make = |first: &str| {
+        kernel(&format!(
+            "static float4 kept[24]{first}; RWStructuredBuffer<float> o;
+void take(uint i) {{ for (uint k = 0; k < 24; k++) kept[k] = kept[(k + i) % 24] + float4(i, k, i + k, 1); }}
+[shader(\"compute\")] [numthreads(64, 1, 1)] void main(uint3 i : SV_DispatchThreadID) {{
+    if (o[i.x] > 0) take(i.x); float4 sum = 0; for (uint k = 0; k < 24; k++) sum += abs(kept[(k * 7 + i.x) % 24]); o[i.x] = dot(sum, 1); }}"
+        ))
+        .unwrap()
+    };
+    let (to, back) = (gpu.buffer("to", 1 << 16, Memory::Device).unwrap(), gpu.buffer("back", 1 << 16, Memory::Readback).unwrap());
+    let loud = kernel("RWStructuredBuffer<float> o; [shader(\"compute\")] [numthreads(64, 1, 1)] void main(uint3 i : SV_DispatchThreadID) { float4 a[24]; for (uint k = 0; k < 24; k++) a[k] = o[i.x + k] + k + 5; for (uint r = 0; r < 9; r++) for (uint k = 0; k < 24; k++) a[k] += a[(k + i.x) % 24]; float s = 0; for (uint k = 0; k < 24; k++) s += dot(a[k], 1); o[i.x] = s; }").unwrap();
+    let kernel = make("");
+    for _ in 0..20 {
+        run(|c| {
+            let o = [("o", Binding::Buffer(to.clone()))];
+            c.dispatch(&loud, &o, [0; 3], [200, 1, 1])?;
+            c.fill(&to, 0)?;
+            c.dispatch(&kernel, &o, [0; 3], [256, 1, 1])?;
+            c.copy_buffer(&to, &back)
+        });
+        let read = back.read().unwrap();
+        assert!(read.iter().all(|b| *b == 0), "{:?}", &read[..64]);
+    }
+}

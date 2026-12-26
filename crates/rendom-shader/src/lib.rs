@@ -26,6 +26,7 @@ mod error;
 mod layout;
 mod slang;
 mod spirv;
+mod statics;
 mod tables;
 mod watch;
 

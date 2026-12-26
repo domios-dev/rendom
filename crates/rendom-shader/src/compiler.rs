@@ -2,6 +2,7 @@ use crate::cache::{self, Version};
 use crate::engine::{self, LIBRARY};
 use crate::slang::{self, Input};
 use crate::spirv::keep_infinities;
+use crate::statics::statics_from_zero;
 use crate::tables::{Tables, tables_to_buffer};
 use crate::{
     Diagnostic, Engine, Error, Layout, Place, Result, default_cache_dir, engine_name, engine_path,
@@ -434,10 +435,15 @@ impl Shader {
         from_cache: bool,
         start: Instant,
     ) -> Shader {
-        // the files and the hash on the disk are those of the whole program, so the numbers of a table count
+        // The files and the hash on the disk are those of the program as Slang wrote it, so the numbers of a table count,
+        // and what was kept before these steps existed is still good.
+        let (spirv, hash) = match statics_from_zero(&spirv) {
+            Some(spirv) => (spirv, cache::hash([v.spirv.as_bytes(), b"statics 1"])),
+            None => (spirv, v.spirv),
+        };
         let (spirv, tables, hash) = match tables_to_buffer(&spirv, &v.layout) {
-            Some((spirv, tables)) => (spirv, Some(Arc::new(tables)), cache::hash([v.spirv.as_bytes(), b"tables 1"])),
-            None => (spirv, None, v.spirv),
+            Some((spirv, tables)) => (spirv, Some(Arc::new(tables)), cache::hash([hash.as_bytes(), b"tables 1"])),
+            None => (spirv, None, hash),
         };
         Shader {
             name: s.name(),
