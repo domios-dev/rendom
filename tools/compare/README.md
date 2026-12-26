@@ -7,9 +7,10 @@ One exporter turns any RENDOM `scene.json` into a portable folder with relative 
 ```text
 <export_dir>/
   scene_export.json     # Full resolved scene: frames, camera, lights, models, objects, tones, 20 verify points
-  tones.tsv             # Flat-tone table: per-look step colour, step edge, shines, outline_dark
+  tones.tsv             # Flat-tone table: source (measured|assumed), surface_mode, pattern_carrier, step colour/edge/share, outline colour/width
   verify_points.json    # 20 reference points (camera, lamps, objects, copies, frustum) in RENDOM m, screen UV, Unreal cm
-  meshes/*.glb          # Copied .glb meshes, per-frame --frames splits, merged Build::Pieces, unit box/plane
+  meshes/*.glb          # Copied .glb meshes, per-frame --frames splits, merged Build::Pieces, pattern-baked meshes, unit box/plane
+  textures/*_pattern.png# Baked pattern PNGs for coarse pattern-painted meshes (also embedded in their .glb)
   instances/*.{json,tsv}# Build::Copies world transforms (variant, pos, turn, scale, lean, colour)
   unreal/
     README.md           # Step-by-step Unreal Engine 5 setup & flat-tone post-process guide
@@ -29,6 +30,15 @@ Export one frame or a frame range from any RENDOM scene:
 python -B tools/compare/export_scene.py --scene path/to/scene.json --out path/to/export --at 0f
 python -B tools/compare/export_scene.py --scene path/to/scene.json --out path/to/export --frames 0..23
 ```
+
+Measure real flat tones, light steps, outlines, and bake mesh patterns from a finished RENDOM multi-part `.exr` (`color`, `ids`, `depth`) on CPU (or pass `--from-render frame.exr` directly to `export_scene.py`):
+
+```powershell
+python -B tools/compare/measure_tones.py --export path/to/export --render path/to/frame.exr
+```
+
+- Looks measured from the render are marked `measured` in `tones.tsv` (with step colours, pixel shares, light-step edges, and outline colour/width); unseen looks remain marked `assumed`.
+- Surfaces whose colours do not follow light steps (faces, layered ground, cuts) are classified `surface_mode = pattern`: dense meshes are baked into `COLOR_0` corner colours inside `meshes/<name>.glb`, coarse meshes (planes, boxes) are baked into `TEXCOORD_0` + `textures/<name>_pattern.png` (and embedded in the `.glb`) so RENDOM, Blender, and Unreal share identical data. Anything that cannot be carried over (unbaked `Build::Field` proxies, occluded/off-screen parts) is stated plainly in `tones.tsv` and `scene_export.json`.
 
 Build a Blender `.blend` headless on CPU (no render, never touches user preferences) and verify all 20 points:
 
@@ -72,5 +82,8 @@ Unreal Engine is **not installed** on this machine (awaiting explicit owner appr
 Pure-CPU test suite (exports a synthetic multi-feature scene and verifies both EEVEE and Cycles `.blend` builds in Blender `--background` with zero rendering):
 
 ```powershell
+$env:RENDOM_BLENDER = "path/to/blender.exe"
 python -B -m unittest discover -s tools/compare/tests -v
 ```
+
+Or pass `--blender path/to/blender.exe` directly to `tools/compare/tests/test_compare.py`.

@@ -6,16 +6,20 @@ Never renders any frame on CPU or GPU: Blender runs strictly with
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import os
 import py_compile
+import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TOOLS_DIR = REPO_ROOT / "tools"
@@ -24,16 +28,19 @@ sys.path.insert(0, str(TOOLS_DIR))
 sys.path.insert(0, str(COMPARE_DIR))
 
 import export_scene  # noqa: E402
+import measure_tones  # noqa: E402
 import rendom_table  # noqa: E402
+
+CLI_BLENDER_PATH: str | None = None
 
 
 def _find_blender() -> Path | None:
-    env = os.environ.get("RENDOM_BLENDER")
-    if env and Path(env).is_file():
-        return Path(env)
-    default = Path("C:/Developer/Tools/blender-4.5.9-windows-x64/blender.exe")
-    if default.is_file():
-        return default
+    for cand in (CLI_BLENDER_PATH, os.environ.get("RENDOM_BLENDER"), os.environ.get("BLENDER")):
+        if cand and Path(cand).is_file():
+            return Path(cand)
+    on_path = shutil.which("blender")
+    if on_path and Path(on_path).is_file():
+        return Path(on_path)
     return None
 
 
@@ -280,10 +287,10 @@ class CompareExportAndBlenderTest(unittest.TestCase):
             self.assertTrue((out_dir / tufts_obj["instance_json"]).is_file())
             self.assertTrue((out_dir / tufts_obj["instance_tsv"]).is_file())
 
-            # Verify tones.tsv and explicit bands
+            # Verify tones.tsv and explicit bands (marked 'assumed' before render measurement)
             tones_text = (out_dir / "tones.tsv").read_text(encoding="utf-8")
-            self.assertIn("painted\tmaterial.matte\t2\t0.680000", tones_text)
-            self.assertIn("lantern\tmaterial.pane\t0\t0.000000", tones_text)
+            self.assertIn("painted\tmaterial.matte\tassumed\tflat_tones\tnone\t2\t0.680000", tones_text)
+            self.assertIn("lantern\tmaterial.pane\tassumed\tflat_tones\tnone\t0\t0.000000", tones_text)
 
             # Verify Unreal folder completeness and syntax
             ue_dir = out_dir / "unreal"
@@ -294,7 +301,7 @@ class CompareExportAndBlenderTest(unittest.TestCase):
             # 2. Build in Blender headless (EEVEE & Cycles, NO RENDER!)
             blender = _find_blender()
             if blender is None:
-                self.skipTest("Blender executable not found (set RENDOM_BLENDER)")
+                self.skipTest("Blender executable not found (pass --blender PATH, set RENDOM_BLENDER/BLENDER, or add blender to PATH)")
 
             for engine in ("eevee", "cycles"):
                 blend_out = tmp_path / f"scene_{engine}.blend"
@@ -421,6 +428,355 @@ with open(out_json, "w", encoding="utf-8") as f:
             self.assertTrue(insp["cycles_pass_diffdir"])
             self.assertTrue(insp["cycles_pass_indexma"])
 
+    def test_measure_tones_and_pattern_baking_from_synthetic_render(self) -> None:
+        """Pure-CPU proof on a synthetic finished render (color + ids + depth EXR) with known tones, outlines, and patterns."""
+        def write_uv_sphere_glb(path: Path, name: str, stacks: int = 24, slices: int = 36) -> None:
+            pos: list[list[float]] = []
+            nrm: list[list[float]] = []
+            idx: list[int] = []
+            for i in range(stacks + 1):
+                phi = math.pi * i / stacks
+                z = math.cos(phi)
+                r = math.sin(phi)
+                for j in range(slices + 1):
+                    th = 2.0 * math.pi * j / slices
+                    x = r * math.cos(th)
+                    y = r * math.sin(th)
+                    pos.append([x, y, z])
+                    nrm.append([x, y, z])
+            stride = slices + 1
+            for i in range(stacks):
+                for j in range(slices):
+                    a = i * stride + j
+                    b = a + stride
+                    idx.extend([a, b, a + 1, a + 1, b, b + 1])
+            path.write_bytes(export_scene.write_glb_bytes(name, pos, nrm, idx))
+
+        with tempfile.TemporaryDirectory(prefix="rendom_measure_test_") as tmp:
+            tmp_path = Path(tmp)
+            src = tmp_path / "src"
+            src.mkdir()
+            write_uv_sphere_glb(src / "sphere.glb", "sphere")
+
+            w, h = 240, 240
+            cam_pos = [0.0, -8.0, 2.0]
+            cam_tgt = [0.0, 0.0, 1.5]
+            vfov = 45.0
+            key_dir = export_scene.v_norm([0.65, -0.55, 0.52])
+
+            dome_center = [-1.5, 0.0, 1.8]
+            dome_r = 1.2
+            face_center = [1.5, 0.0, 1.8]
+            face_r = 1.2
+            cloud_center = [0.0, 1.5, 3.6]
+            cloud_r = 0.7
+
+            scene = {
+                "name": "synthetic_measured",
+                "frame": [w, h],
+                "shots": [{
+                    "name": "s0",
+                    "from": "0f",
+                    "to": "2f",
+                    "camera": [{"at": "0f", "pos": cam_pos, "target": cam_tgt, "vfov": vfov, "shift": [0.0, 0.0]}],
+                }],
+                "objects": [
+                    {"name": "dome", "build": {"kind": "mesh", "file": "sphere.glb"}, "at": dome_center, "size": [2 * dome_r] * 3, "look": "dome_film"},
+                    {"name": "face", "build": {"kind": "mesh", "file": "sphere.glb"}, "at": face_center, "size": [2 * face_r] * 3, "look": "face_film"},
+                    {"name": "ground", "build": {"kind": "plane"}, "at": [0.0, 2.0, -0.5], "size": [14.0, 14.0, 1.0], "look": "ground_film"},
+                    {"name": "cloud_field", "build": {"kind": "field", "shape": "cloud.slang"}, "at": cloud_center, "size": [2 * cloud_r] * 3, "look": "cloud_film"},
+                    {"name": "hidden_rock", "build": {"kind": "solid"}, "at": [0.0, -20.0, 2.0], "size": [1.0, 1.0, 1.0], "look": "hidden_film"},
+                ],
+                "looks": {
+                    "dome_film": {"kind": "material.film", "surface": "shaders/dome.slang", "values": {}},
+                    "face_film": {"kind": "material.film", "surface": "shaders/face.slang", "values": {}},
+                    "ground_film": {"kind": "material.film", "surface": "shaders/ground.slang", "values": {}},
+                    "cloud_film": {"kind": "material.film", "surface": "shaders/cloud.slang", "values": {}},
+                    "hidden_film": {"kind": "material.film", "surface": "shaders/hidden.slang", "values": {}},
+                    "sun": {"kind": "light.key", "values": {"direction": key_dir, "colour": [1.0, 1.0, 1.0], "strength": 1.0, "size": 1.0}},
+                },
+            }
+            scene_path = src / "synthetic_measured.scene.json"
+            scene_path.write_text(json.dumps(scene, indent=2), encoding="utf-8")
+
+            out_dir = tmp_path / "export"
+            export_scene.export_scene(scene_path, out_dir)
+
+            # Before measuring, every material.film look must be marked 'assumed'
+            pre_tsv = (out_dir / "tones.tsv").read_text(encoding="utf-8")
+            self.assertIn("dome_film\tmaterial.film\tassumed\t", pre_tsv)
+            self.assertNotIn("\tmeasured\t", pre_tsv)
+
+            # Synthesize exact finished picture (color, ids, depth) analytically on CPU
+            right, fwd, up = export_scene.camera_axes(cam_pos, cam_tgt)
+            half_h = math.tan(math.radians(vfov) * 0.5)
+            aspect = float(w) / float(h)
+            u = (np.arange(w, dtype=np.float32) + 0.5) / float(w)
+            v = (np.arange(h, dtype=np.float32) + 0.5) / float(h)
+            rx = (2.0 * u - 1.0) * (half_h * aspect)
+            ry = (1.0 - 2.0 * v) * half_h
+            ray_dir = (
+                np.asarray(fwd, dtype=np.float32)[None, None, :]
+                + rx[None, :, None] * np.asarray(right, dtype=np.float32)[None, None, :]
+                + ry[:, None, None] * np.asarray(up, dtype=np.float32)[None, None, :]
+            )
+            ray_len = np.linalg.norm(ray_dir, axis=-1, keepdims=True)
+            rd = ray_dir / ray_len
+            ro = np.asarray(cam_pos, dtype=np.float32)
+
+            color = np.full((h, w, 3), 0.04, dtype=np.float32)
+            ids = np.zeros((h, w), dtype=np.uint32)
+            depth = np.zeros((h, w), dtype=np.float32)
+            best_t = np.full((h, w), 1e9, dtype=np.float32)
+
+            # Known ground-truth flat tones, light edges, and 2-px outline for `dome`
+            true_bands = [
+                np.array([0.10, 0.14, 0.24], dtype=np.float32),
+                np.array([0.34, 0.42, 0.56], dtype=np.float32),
+                np.array([0.78, 0.82, 0.88], dtype=np.float32),
+            ]
+            true_edges = [0.0, 0.30, 0.65]
+            true_outline_col = np.array([0.02, 0.01, 0.03], dtype=np.float32)
+
+            # 1. Ray-plane hit for `ground` (top surface at z = 0.0) with 4 layered horizontal colour stripes
+            t_ground = (0.0 - ro[2]) / np.where(np.abs(rd[:, :, 2]) > 1e-6, rd[:, :, 2], 1e-6)
+            hit_g = (rd[:, :, 2] < -1e-6) & (t_ground > 0.0) & (t_ground < best_t)
+            gp = ro[None, None, :] + t_ground[:, :, None] * rd
+            hit_g &= (np.abs(gp[:, :, 0]) <= 7.0) & (np.abs(gp[:, :, 1] - 2.0) <= 7.0)
+            strata_cols = [
+                np.array([0.65, 0.22, 0.14], dtype=np.float32),
+                np.array([0.20, 0.52, 0.28], dtype=np.float32),
+                np.array([0.74, 0.66, 0.25], dtype=np.float32),
+                np.array([0.18, 0.34, 0.62], dtype=np.float32),
+            ]
+            strata_idx = (np.floor((gp[:, :, 1] + 5.0) * 1.1).astype(np.int32)) % 4
+            g_col = np.zeros((h, w, 3), dtype=np.float32)
+            for si, sc_val in enumerate(strata_cols):
+                g_col[strata_idx == si] = sc_val
+            g_id = measure_tones.rendom_object_id("ground")
+            best_t = np.where(hit_g, t_ground, best_t)
+            ids = np.where(hit_g, g_id, ids)
+            depth = np.where(hit_g, t_ground * np.sum(rd * np.asarray(fwd, dtype=np.float32), axis=-1), depth)
+            color = np.where(hit_g[:, :, None], g_col, color)
+
+            def trace_sphere(center: list[float], rad: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+                oc = ro - np.asarray(center, dtype=np.float32)
+                b = np.sum(rd * oc[None, None, :], axis=-1)
+                c = float(np.dot(oc, oc) - rad * rad)
+                disc = b * b - c
+                hit = disc > 0.0
+                t = np.where(hit, -b - np.sqrt(np.maximum(disc, 0.0)), 1e9)
+                hit &= (t > 0.0) & (t < best_t)
+                p = ro[None, None, :] + t[:, :, None] * rd
+                n = (p - np.asarray(center, dtype=np.float32)[None, None, :]) / float(rad)
+                return hit, t, n
+
+            # 2. `dome` — curved sphere with exact 3-step light bands
+            hit_d, t_d, n_d = trace_sphere(dome_center, dome_r)
+            ndl_d = np.clip(np.sum(n_d * np.asarray(key_dir, dtype=np.float32)[None, None, :], axis=-1), 0.0, 1.0)
+            dome_col = np.broadcast_to(true_bands[0], (h, w, 3)).copy()
+            dome_col[ndl_d >= true_edges[1]] = true_bands[1]
+            dome_col[ndl_d >= true_edges[2]] = true_bands[2]
+            d_id = measure_tones.rendom_object_id("dome")
+            best_t = np.where(hit_d, t_d, best_t)
+            ids = np.where(hit_d, d_id, ids)
+            depth = np.where(hit_d, t_d * np.sum(rd * np.asarray(fwd, dtype=np.float32), axis=-1), depth)
+            color = np.where(hit_d[:, :, None], dome_col, color)
+
+            # 3. `face` — dense sphere painted with spatial quadrants + eyes (independent of light!)
+            hit_f, t_f, n_f = trace_sphere(face_center, face_r)
+            p_f = ro[None, None, :] + t_f[:, :, None] * rd - np.asarray(face_center, dtype=np.float32)[None, None, :]
+            face_col = np.zeros((h, w, 3), dtype=np.float32)
+            # 4 strong spatial colour quadrants + bright eye patches (not aligned with key_dir)
+            q_x = p_f[:, :, 0] >= 0.0
+            q_z = p_f[:, :, 2] >= 0.0
+            face_col[q_x & q_z] = [0.85, 0.22, 0.18]
+            face_col[(~q_x) & q_z] = [0.18, 0.72, 0.30]
+            face_col[q_x & (~q_z)] = [0.20, 0.32, 0.84]
+            face_col[(~q_x) & (~q_z)] = [0.88, 0.76, 0.16]
+            f_id = measure_tones.rendom_object_id("face")
+            best_t = np.where(hit_f, t_f, best_t)
+            ids = np.where(hit_f, f_id, ids)
+            depth = np.where(hit_f, t_f * np.sum(rd * np.asarray(fwd, dtype=np.float32), axis=-1), depth)
+            color = np.where(hit_f[:, :, None], face_col, color)
+
+            # 4. `cloud_field` — unbaked field proxy painted with vertical stripes
+            hit_c, t_c, _ = trace_sphere(cloud_center, cloud_r)
+            safe_tc = np.where(hit_c, t_c, 0.0)
+            p_c = ro[None, None, :] + safe_tc[:, :, None] * rd - np.asarray(cloud_center, dtype=np.float32)[None, None, :]
+            c_col = np.where((np.floor((p_c[:, :, 0] + 1.0) * 6.0).astype(np.int32) % 2 == 0)[:, :, None], [0.85, 0.40, 0.75], [0.20, 0.75, 0.80]).astype(np.float32)
+            c_id = measure_tones.rendom_object_id("cloud_field")
+            best_t = np.where(hit_c, t_c, best_t)
+            ids = np.where(hit_c, c_id, ids)
+            depth = np.where(hit_c, t_c * np.sum(rd * np.asarray(fwd, dtype=np.float32), axis=-1), depth)
+            color = np.where(hit_c[:, :, None], c_col, color)
+
+            # Draw known 2-pixel outline inside `dome`
+            bdist = measure_tones.compute_boundary_distance(ids, depth, max_dist=5)
+            dome_outline_mask = (ids == d_id) & (bdist >= 0) & (bdist < 2)
+            color[dome_outline_mask] = true_outline_col
+
+            # Record exact ground-truth interior shares of `dome`
+            dome_int = (ids == d_id) & (bdist >= 2)
+            true_shares = [
+                float(np.mean(ndl_d[dome_int] < true_edges[1])),
+                float(np.mean((ndl_d[dome_int] >= true_edges[1]) & (ndl_d[dome_int] < true_edges[2]))),
+                float(np.mean(ndl_d[dome_int] >= true_edges[2])),
+            ]
+
+            # Write real 3-part ZIP16 OpenEXR and run measure_tones
+            exr_path = tmp_path / "synthetic_frame.exr"
+            measure_tones.write_multipart_exr(exr_path, color, ids, depth, compression=3)
+            summary = measure_tones.measure_export_tones(out_dir, render_path=exr_path)
+
+            self.assertEqual(summary["measured_looks"], 4)
+            self.assertEqual(summary["assumed_looks"], 1)
+            self.assertEqual(summary["baked_vertex_colour_objects"], 1)
+            self.assertEqual(summary["baked_texture_objects"], 1)
+
+            updated = json.loads((out_dir / "scene_export.json").read_text(encoding="utf-8"))
+            tones_by_look = {t["look"]: t for t in updated["tones"]}
+
+            # Verify `dome_film` recovered exact 3 flat colours, shares, light edges, and 2-px outline!
+            dome_t = tones_by_look["dome_film"]
+            self.assertEqual(dome_t["source"], "measured")
+            self.assertEqual(dome_t["surface_mode"], "flat_tones")
+            self.assertEqual(len(dome_t["steps"]), 3)
+            for idx_s, st in enumerate(dome_t["steps"]):
+                for c_i in range(3):
+                    self.assertAlmostEqual(st["colour"][c_i], float(true_bands[idx_s][c_i]), delta=0.015)
+                self.assertAlmostEqual(st["share"], true_shares[idx_s], delta=0.03)
+            self.assertAlmostEqual(dome_t["steps"][1]["edge"], true_edges[1], delta=0.06)
+            self.assertAlmostEqual(dome_t["steps"][2]["edge"], true_edges[2], delta=0.06)
+            self.assertAlmostEqual(dome_t["outline_width_px"], 2.0, delta=0.5)
+            for c_i in range(3):
+                self.assertAlmostEqual(dome_t["outline_colour"][c_i], float(true_outline_col[c_i]), delta=0.02)
+
+            # Verify `face_film` -> pattern baked into COLOR_0 vertex colours!
+            face_t = tones_by_look["face_film"]
+            self.assertEqual(face_t["source"], "measured")
+            self.assertEqual(face_t["surface_mode"], "pattern")
+            self.assertEqual(face_t["pattern_carrier"], "vertex_colours")
+            face_doc, _ = export_scene.parse_glb((out_dir / "meshes/face.glb").read_bytes())
+            self.assertIn("COLOR_0", face_doc["meshes"][0]["primitives"][0]["attributes"])
+
+            # Verify `ground_film` -> pattern baked into texture_png + TEXCOORD_0 + embedded PNG!
+            ground_t = tones_by_look["ground_film"]
+            self.assertEqual(ground_t["source"], "measured")
+            self.assertEqual(ground_t["surface_mode"], "pattern")
+            self.assertEqual(ground_t["pattern_carrier"], "texture_png")
+            self.assertTrue((out_dir / ground_t["pattern_texture"]).is_file())
+            g_doc, _ = export_scene.parse_glb((out_dir / "meshes/ground.glb").read_bytes())
+            self.assertIn("TEXCOORD_0", g_doc["meshes"][0]["primitives"][0]["attributes"])
+            self.assertEqual(len(g_doc.get("images", [])), 1)
+
+            # Verify `cloud_film` (unbaked field proxy) explicitly reports what cannot be carried over!
+            cloud_t = tones_by_look["cloud_film"]
+            self.assertEqual(cloud_t["source"], "measured")
+            self.assertEqual(cloud_t["surface_mode"], "pattern")
+            self.assertEqual(cloud_t["pattern_carrier"], "none")
+            self.assertIn("Build::Field", cloud_t["note"])
+
+            # Verify `hidden_film` stays 'assumed'!
+            self.assertEqual(tones_by_look["hidden_film"]["source"], "assumed")
+
+            # Verify tones.tsv has both 'measured' and 'assumed' rows
+            post_tsv = (out_dir / "tones.tsv").read_text(encoding="utf-8")
+            self.assertIn("dome_film\tmaterial.film\tmeasured\tflat_tones\tnone\t", post_tsv)
+            self.assertIn("face_film\tmaterial.film\tmeasured\tpattern\tvertex_colours\t", post_tsv)
+            self.assertIn("ground_film\tmaterial.film\tmeasured\tpattern\ttexture_png\t", post_tsv)
+            self.assertIn("hidden_film\tmaterial.film\tassumed\t", post_tsv)
+
+            # If Blender is configured, build both EEVEE and Cycles .blends from the measured export (NO RENDER!)
+            blender = _find_blender()
+            if blender is None:
+                return
+            for engine in ("eevee", "cycles"):
+                blend_out = tmp_path / f"measured_{engine}.blend"
+                verify_out = tmp_path / f"verify_measured_{engine}.json"
+                proc = subprocess.run(
+                    [
+                        str(blender),
+                        "--background",
+                        "--factory-startup",
+                        "--python-exit-code",
+                        "1",
+                        "--python",
+                        str(COMPARE_DIR / "build_blender.py"),
+                        "--",
+                        "--export",
+                        str(out_dir),
+                        "--out",
+                        str(blend_out),
+                        "--engine",
+                        engine,
+                        "--mode",
+                        "flat",
+                        "--verify-out",
+                        str(verify_out),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, f"Blender {engine} measured build failed:\n{proc.stdout}\n{proc.stderr}")
+                vdata = json.loads(verify_out.read_text(encoding="utf-8"))
+                self.assertTrue(vdata["ok"], f"{engine} 20-point verify failed: {json.dumps(vdata, indent=2)}")
+
+            # Inspect measured .blends to verify vertex colour, texture image, and 2-px outline dilation nodes
+            check_code = r"""
+import json, sys, bpy
+argv = sys.argv[sys.argv.index("--") + 1:]
+eevee_b, cycles_b, out_j = argv
+res = {}
+bpy.ops.wm.open_mainfile(filepath=eevee_b)
+res["face_has_vcol_node"] = any(n.bl_idname == "ShaderNodeVertexColor" for n in bpy.data.materials["face_film"].node_tree.nodes)
+res["face_mesh_has_color_attr"] = len(bpy.data.objects["face"].data.color_attributes) > 0
+res["ground_has_tex_node"] = any(n.bl_idname == "ShaderNodeTexImage" for n in bpy.data.materials["ground_film"].node_tree.nodes)
+res["ground_mesh_has_uv"] = len(bpy.data.objects["ground"].data.uv_layers) > 0
+res["eevee_has_dilate"] = any(n.bl_idname == "CompositorNodeDilateErode" for n in bpy.context.scene.node_tree.nodes)
+bpy.ops.wm.open_mainfile(filepath=cycles_b)
+res["cycles_face_has_vcol"] = any(n.bl_idname == "ShaderNodeVertexColor" for n in bpy.data.materials["face_film"].node_tree.nodes)
+res["cycles_ground_has_tex"] = any(n.bl_idname == "ShaderNodeTexImage" for n in bpy.data.materials["ground_film"].node_tree.nodes)
+res["cycles_has_dilate"] = any(n.bl_idname == "CompositorNodeDilateErode" for n in bpy.context.scene.node_tree.nodes)
+with open(out_j, "w", encoding="utf-8") as f:
+    json.dump(res, f)
+"""
+            chk_py = tmp_path / "chk_measured.py"
+            chk_py.write_text(check_code, encoding="utf-8")
+            chk_j = tmp_path / "chk_measured.json"
+            proc = subprocess.run(
+                [
+                    str(blender),
+                    "--background",
+                    "--factory-startup",
+                    "--python-exit-code",
+                    "1",
+                    "--python",
+                    str(chk_py),
+                    "--",
+                    str(tmp_path / "measured_eevee.blend"),
+                    str(tmp_path / "measured_cycles.blend"),
+                    str(chk_j),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"Inspect measured failed:\n{proc.stdout}\n{proc.stderr}")
+            insp = json.loads(chk_j.read_text(encoding="utf-8"))
+            for key, val in insp.items():
+                self.assertTrue(val, f"expected {key}=True, got {insp}")
+
+
+def _parse_cli_and_run() -> None:
+    global CLI_BLENDER_PATH
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--blender", default=None)
+    known, rest = parser.parse_known_args()
+    CLI_BLENDER_PATH = known.blender
+    unittest.main(argv=[sys.argv[0], *rest])
+
 
 if __name__ == "__main__":
-    unittest.main()
+    _parse_cli_and_run()
