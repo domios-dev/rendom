@@ -219,10 +219,58 @@ pub(crate) fn parse(bytes: &Bytes) -> Result<Whole, Error> {
     }
     // the library looks at the places before it has asked whether they are there
     let accessors = json["accessors"].as_array().map_or(0, Vec::len) as u64;
+    let nodes = json["nodes"].as_array().map_or(0, Vec::len) as u64;
     let primitives = json["meshes"].as_array().into_iter().flatten().filter_map(|mesh| mesh["primitives"].as_array());
     for place in primitives.flatten().filter_map(|one| one["attributes"]["POSITION"].as_u64()) {
         if place >= accessors {
             return Err(broken(name, format_args!("places in accessor {place}, there are {accessors}")));
+        }
+    }
+    if let Some(anims) = json.get_mut("animations").and_then(Value::as_array_mut) {
+        for anim in anims {
+            let samplers = anim.get("samplers").and_then(Value::as_array);
+            let sampler_count = samplers.map_or(0, Vec::len) as u64;
+            for sampler in samplers.into_iter().flatten() {
+                if sampler["input"].as_u64().is_none_or(|i| i >= accessors)
+                    || sampler["output"].as_u64().is_none_or(|i| i >= accessors)
+                {
+                    return Err(broken(name, "an animation sampler points outside its accessors"));
+                }
+                if let Some(interp) = sampler.get("interpolation")
+                    && !matches!(interp.as_str(), Some("LINEAR" | "STEP" | "CUBICSPLINE"))
+                {
+                    return Err(broken(name, "an animation sampler has an unknown interpolation"));
+                }
+            }
+            if let Some(chans) = anim.get_mut("channels").and_then(Value::as_array_mut) {
+                let mut kept = Vec::with_capacity(chans.len());
+                for chan in chans.drain(..) {
+                    if chan["sampler"].as_u64().is_none_or(|s| s >= sampler_count) {
+                        return Err(broken(name, "an animation channel points outside its samplers"));
+                    }
+                    let Some(target) = chan.get("target").and_then(Value::as_object) else {
+                        return Err(broken(name, "an animation channel has no target"));
+                    };
+                    let Some(path) = target.get("path").and_then(Value::as_str) else {
+                        return Err(broken(name, "an animation channel targets an unknown property"));
+                    };
+                    // Valid glTF 2.0 §5.7: channels without `target.node` or using extension paths
+                    // (e.g. KHR_animation_pointer) are skipped cleanly instead of failing.
+                    match target.get("node") {
+                        None | Some(Value::Null) => continue,
+                        Some(node) => {
+                            if node.as_u64().is_none_or(|n| n >= nodes) {
+                                return Err(broken(name, "an animation channel targets no valid node"));
+                            }
+                        }
+                    }
+                    if !matches!(path, "translation" | "rotation" | "scale" | "weights") {
+                        continue;
+                    }
+                    kept.push(chan);
+                }
+                *chans = kept;
+            }
         }
     }
     // what a picture is, its bytes tell; the library wants to be told

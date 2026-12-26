@@ -51,6 +51,8 @@ impl Mesh {
 
 pub(crate) enum Kind {
     Mesh(Mesh),
+    /// A mesh whose corners change from frame to frame (e.g. skinned): built with `PREFER_FAST_BUILD`.
+    DynamicMesh(Mesh),
     /// A mesh for ever: [`Device::packed_meshes`] builds it, lets the card write it anew without gaps, and forgets what
     /// it was made of.
     Packing(Mesh),
@@ -87,7 +89,7 @@ impl Kind {
         count: u32,
     ) -> Vec<(vk::AccelerationStructureGeometryKHR<'static>, u32)> {
         let first = self.geometry(instances);
-        let (Kind::Mesh(m) | Kind::Packing(m)) = self else {
+        let (Kind::Mesh(m) | Kind::DynamicMesh(m) | Kind::Packing(m)) = self else {
             return vec![(first, count)];
         };
         let mut parts = vec![(first, m.triangles)];
@@ -103,7 +105,7 @@ impl Kind {
         let g = vk::AccelerationStructureGeometryKHR::default().flags(vk::GeometryFlagsKHR::OPAQUE);
         match self {
             Kind::Packed => g,
-            Kind::Mesh(m) | Kind::Packing(m) => g.geometry_type(vk::GeometryTypeKHR::TRIANGLES).geometry(
+            Kind::Mesh(m) | Kind::DynamicMesh(m) | Kind::Packing(m) => g.geometry_type(vk::GeometryTypeKHR::TRIANGLES).geometry(
                 vk::AccelerationStructureGeometryDataKHR {
                     triangles: vk::AccelerationStructureGeometryTrianglesDataKHR::default()
                         .vertex_format(vk::Format::R32G32B32_SFLOAT)
@@ -124,16 +126,17 @@ impl Kind {
     }
     pub fn ty(&self) -> vk::AccelerationStructureTypeKHR {
         match self {
-            Kind::Mesh(_) | Kind::Packing(_) | Kind::Packed => {
+            Kind::Mesh(_) | Kind::DynamicMesh(_) | Kind::Packing(_) | Kind::Packed => {
                 vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL
             }
             Kind::Instances { .. } => vk::AccelerationStructureTypeKHR::TOP_LEVEL,
         }
     }
-    /// A shape is built once and hit often; a scene is built for every time sample.
+    /// A shape is built once and hit often; a scene or skinned mesh is built for every time sample.
     pub fn flags(&self) -> vk::BuildAccelerationStructureFlagsKHR {
         match self {
             Kind::Mesh(_) => vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE,
+            Kind::DynamicMesh(_) => vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_BUILD,
             Kind::Packing(_) | Kind::Packed => {
                 vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE
                     | vk::BuildAccelerationStructureFlagsKHR::ALLOW_COMPACTION
@@ -156,6 +159,14 @@ impl Device {
         mesh.check(name)?;
         let n = mesh.triangles;
         self.accel(name, Kind::Mesh(mesh), n)
+    }
+
+    /// Room for a dynamic mesh structure whose corners are updated per sample (e.g. skinned meshes).
+    /// Built with `PREFER_FAST_BUILD` for fast deterministic rebuilds on every pose.
+    pub fn dynamic_mesh_accel(&self, name: &str, mesh: Mesh) -> Result<Accel> {
+        mesh.check(name)?;
+        let n = mesh.triangles;
+        self.accel(name, Kind::DynamicMesh(mesh), n)
     }
 
     /// Structures over meshes that are built once and hit often, ready to use: no gaps are left in them, and neither

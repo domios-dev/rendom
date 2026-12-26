@@ -865,3 +865,30 @@ fn a_mesh_counts_by_what_its_file_holds() {
         assert!(other.iter().all(|frame| (4..=7).contains(frame)), "{place}: {other:?}");
     }
 }
+
+/// Changing a skinned actor's pace or phase track only outdates frames where those tracks differ.
+#[test]
+fn a_skinned_mesh_outdates_only_frames_where_its_motion_changes() {
+    let mut own = film();
+    let mesh = json!({"kind": "mesh", "file": "walker.glb", "digest": Digest::of(b"walker")});
+    let actor = json!({
+        "name": "walker", "class": "free", "size": [1, 1, 2], "at": [0, 0, 1],
+        "look": "paint", "build": mesh
+    });
+    own.scene["objects"].as_array_mut().unwrap().push(actor);
+
+    let mut base = own.scene.clone();
+    base["tracks"]["walker.pace"] = json!([{"at": 0, "value": 1.0}]);
+    base["tracks"]["walker.phase"] = json!([{"at": 0, "value": 0.0}]);
+
+    let mut shifted = base.clone();
+    shifted["tracks"]["walker.phase"] = json!([
+        {"at": 0, "value": 0.0, "ease": "hold"},
+        {"at": 1.0, "value": 0.25, "ease": "hold"},
+        {"at": 2.0, "value": 0.0}
+    ]);
+    let (before, after) = (plain(&base, &own.time), plain(&shifted, &own.time));
+    let frames = outdated(&before, &after);
+    assert!(frames.iter().all(|f| (5..=12).contains(f)), "{frames:?}");
+    assert!((6..12).all(|f| frames.contains(&f)), "{frames:?}");
+}

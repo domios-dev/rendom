@@ -27,10 +27,19 @@ use std::path::Path;
 /// Room around the boxes of the field's objects, in metres: a surface may lie exactly on them.
 const ROOM: f32 = 0.01;
 
+/// One skinned mesh object in the scene, driven per sample by its glTF clip and optional `<name>.{pace,phase,time,clip}` tracks.
+struct SkinnedActor {
+    name: String,
+    group_index: Option<usize>,
+    skeleton: rendom_mesh::Skeleton,
+}
+
 /// Hits and shadows of a film.
 pub struct Geometry {
     own: rendom_geometry::Geometry,
     groups: Vec<parts::Group>,
+    /// Skinned mesh actors in the exact order of `rendom_geometry`'s skinning actors.
+    skinned: Vec<SkinnedActor>,
     /// The values behind the names of the film's field, if it has one.
     numbers: Option<Track>,
     /// The frame whose passes are being written.
@@ -289,6 +298,7 @@ impl Geometry {
             })
         };
         let mut meshes = read_meshes(shaders, scene)?;
+        check_model_skeletons(scene, &meshes)?;
         if !whole {
             colour_corners(scene, &mut meshes);
         }
@@ -384,7 +394,10 @@ impl Geometry {
                 })
             })
             .collect();
-        for (((rest, group), of), form) in rest.iter().copied().zip(&world.groups).zip(&of).zip(forms) {
+        let mut skinned = Vec::new();
+        for (group_index, (((rest, group), of), form)) in
+            rest.iter().copied().zip(&world.groups).zip(&of).zip(forms).enumerate()
+        {
             let object = scene.objects.iter().find(|o| o.id() == group.object);
             let look = object.and_then(|object| scene.looks.get(&object.look));
             let copies = group.copies.then(|| Copies {
@@ -393,6 +406,16 @@ impl Geometry {
                 scale: group.table.f32s("scale").unwrap_or_default(),
                 lean: group.table.vec3s("lean").unwrap_or_default(),
             });
+            let own_mesh = object.and_then(mesh);
+            if let (Some(object), Some(m)) = (object, own_mesh)
+                && let Some(skel) = &m.skeleton
+            {
+                skinned.push(SkinnedActor {
+                    name: object.name.as_str().to_owned(),
+                    group_index: Some(group_index),
+                    skeleton: skel.clone(),
+                });
+            }
             pieces.push(Stones {
                 copies,
                 rest,
@@ -405,7 +428,7 @@ impl Geometry {
                         list,
                         letters: words(object),
                         form,
-                        mesh: mesh(object),
+                        mesh: own_mesh,
                     }
                 }),
                 stone: look.map_or(Ok(None), |look| stone_of(look.kind.as_str(), &look.values))?,
@@ -446,8 +469,11 @@ impl Geometry {
         let own = own.map_err(|error| with.error.take().unwrap_or_else(|| of_card(error)))?;
         let mut colours = MeshSkins::default();
         if whole && asks_for_skins(scene) {
-            let mut all: Vec<&Mesh> = meshes.values().collect();
-            all.sort_by_key(|mesh| own.mesh_number(mesh));
+            let all: Vec<&Mesh> = own
+                .mesh_entries()
+                .into_iter()
+                .filter_map(|ptr| meshes.values().find(|m| std::ptr::eq(*m, ptr)))
+                .collect();
             let asked = scene.objects.iter().chain(scene.model_objects()).any(|object| {
                 let film = |look: &Name| scene.looks.get(look).is_some_and(|look| look.surface.is_some());
                 matches!(object.build, Build::Mesh { .. }) && object.looks().any(film)
@@ -464,6 +490,7 @@ impl Geometry {
         Ok(Self {
             own,
             groups: world.groups.clone(),
+            skinned,
             numbers,
             now: None,
             colours,
@@ -533,12 +560,13 @@ impl parts::Geometry for Geometry {
         open: Tick,
         close: Tick,
     ) -> Result<(), Error> {
-        let groups = self.groups.iter();
-        let landed = groups.map(|group| {
+        let groups = self.groups.iter().enumerate();
+        let landed = groups.map(|(gi, group)| {
             let motion = Motion::new(&group.table, &group.graph, &film.time.strikes)?;
             let until = |tick: Tick| group.still.map_or(tick, |still| tick.min(still));
+            let is_skinned = self.skinned.iter().any(|actor| actor.group_index == Some(gi));
             // what lies in the structure of the landed is built once, so it keeps its form from then on
-            Ok(if group.changes_after(open) { 0 } else { motion.landed(until(open), until(close)) })
+            Ok(if group.changes_after(open) || is_skinned { 0 } else { motion.landed(until(open), until(close)) })
         });
         let landed = landed.collect::<Result<Vec<_>, Error>>()?;
         self.now = Some(self.own.frame(passes, &landed).map_err(of_card)?);
@@ -559,6 +587,32 @@ impl parts::Geometry for Geometry {
         let now = self.now.as_mut().expect("begin comes before the samples");
         if !forms.is_empty() {
             now.form_values(upload(passes, "values of shapes", &forms));
+        }
+        if !self.skinned.is_empty() {
+            let t_sec = moment.tick as f32 / 48_000.0;
+            let val = |actor: &SkinnedActor, suffix: &str| -> Option<f32> {
+                let key = format!("{}.{suffix}", actor.name);
+                moment.state.values.iter().find(|(k, _)| k.as_str() == key).map(|(_, v)| *v)
+            };
+            let mut all_bones = Vec::new();
+            for actor in &self.skinned {
+                if actor.skeleton.clips.is_empty() {
+                    all_bones.extend(actor.skeleton.rest_bones());
+                } else {
+                    let clip = val(actor, "clip").map_or(0, |v| v.max(0.0).round() as usize).min(actor.skeleton.clips.len() - 1);
+                    let dur = actor.skeleton.clips[clip].duration;
+                    let anim_t = match val(actor, "time") {
+                        Some(explicit) => explicit,
+                        None => {
+                            let pace = val(actor, "pace").unwrap_or(1.0);
+                            let phase = val(actor, "phase").unwrap_or(0.0);
+                            t_sec * pace + phase * dur
+                        }
+                    };
+                    all_bones.extend(actor.skeleton.bones_at(clip, anim_t, true));
+                }
+            }
+            now.skin_bones(passes, &all_bones).map_err(of_card)?;
         }
         now.sample(passes, Some(pieces.now), at).map_err(of_card)
     }
@@ -608,6 +662,10 @@ impl parts::Geometry for Geometry {
         now.only_landed(on);
     }
 
+    fn skinned_groups(&self) -> Vec<usize> {
+        self.skinned.iter().filter_map(|actor| actor.group_index).collect()
+    }
+
     fn end(&mut self, passes: &mut Passes) -> Option<Now> {
         let mut now = self.now.take()?;
         now.end(passes);
@@ -628,6 +686,28 @@ pub(crate) fn upload<T: bytemuck::NoUninit>(
     let buffer = passes.temp_buffer(name, size_of_val(data) as u64);
     passes.upload(buffer, data);
     buffer
+}
+
+/// Refuses any model in `scene.models` that carries a skinned mesh: copies share one static structure,
+/// whereas each animated person should be its own object sharing the same model on the card.
+fn check_model_skeletons(scene: &Scene, meshes: &BTreeMap<Digest, Mesh>) -> Result<(), Error> {
+    for (model_name, objects) in &scene.models {
+        for object in objects {
+            if let Build::Mesh { digest, .. } = &object.build
+                && meshes.get(digest).is_some_and(|m| m.skeleton.is_some())
+            {
+                return Err(Error::new(
+                    rendom_core::Failure::Refused,
+                    "mesh.copies_skinned",
+                    format!(
+                        "model \"{model_name}\" holds a mesh with a skeleton, which cannot be used in copies"
+                    ),
+                    "put one object for each person instead of copies; they share the model's triangles and rest pose on the card",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -706,5 +786,65 @@ mod tests {
         assert!((40..360).contains(&inside), "{inside} of 400 places in the words");
         assert!(read_sheet(&saved.path, &layer(Digest::of(b"another"))).is_err());
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn skinned_mesh_in_model_for_copies_is_refused() {
+        use rendom_mesh::{BoneNode, Corner, Joint, Material, Part, Skeleton, SkinWeight};
+        use serde_json::json;
+
+        let digest = Digest::of(b"skinned_walker");
+        let scene_json = json!({
+            "schema": "rendom.scene/1", "name": "t", "frame": [9, 16], "seed": 1,
+            "models": {
+                "crowd": [{
+                    "name": "walker", "class": "free", "size": [1, 1, 2], "at": [0, 0, 1], "look": "paint",
+                    "build": {"kind": "mesh", "file": "walker.glb", "digest": digest}
+                }]
+            },
+            "objects": [{
+                "name": "people", "class": "free", "size": [1, 1, 2], "at": [0, 0, 1], "look": "paint",
+                "build": {"kind": "copies", "of": ["crowd"],
+                    "table": {"id": {"u32": [1]}, "rest_place": {"vec3": [[0, 0, 0]]}}}
+            }],
+            "looks": {"paint": {"kind": "material.slate", "values": {}}},
+            "shots": [{"name": "s", "from": 0, "to": 1, "shutter": 0.5,
+                "camera": [{"at": 0, "pos": [0, -5, 2], "target": [0, 0, 1], "vfov": 40, "aperture": 0.0, "focus": 5}]}]
+        });
+        let scene = Scene::read("scene.json", &scene_json.to_string()).unwrap();
+        let mesh = Mesh {
+            corners: vec![
+                Corner { place: [0.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [0.0; 2], colour: [1.0; 4] },
+                Corner { place: [1.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [0.0; 2], colour: [1.0; 4] },
+                Corner { place: [0.0, 1.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [0.0; 2], colour: [1.0; 4] },
+            ],
+            triangles: vec![[0, 1, 2]],
+            parts: vec![Part { node: "m".into(), material: 0, first: 0, count: 1, cut: false }],
+            materials: vec![Material {
+                name: "m".into(), colour: [1.0; 4], rough: 1.0, metal: 0.0, glow: [0.0; 3],
+                colour_picture: None, rough_picture: None, glow_picture: None, cut: None,
+            }],
+            pictures: Vec::new(),
+            bounds: [[0.0; 3], [1.0, 1.0, 1.0]],
+            moments: Vec::new(),
+            patterns: Vec::new(),
+            skeleton: Some(Skeleton {
+                nodes: vec![BoneNode {
+                    name: "root".into(), parent: None,
+                    translation: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0], scale: [1.0; 3], matrix: None,
+                }],
+                joints: vec![Joint { name: "root".into(), node: 0, inverse_bind: rendom_mesh::IDENTITY_BONE }],
+                rest_places: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                rest_normals: vec![[0.0, 0.0, 1.0]; 3],
+                weights: vec![SkinWeight { joints: [0; 4], weights: [1.0, 0.0, 0.0, 0.0] }; 3],
+                clips: Vec::new(),
+            }),
+            ignored: Vec::new(),
+        };
+        let mut loaded = BTreeMap::new();
+        loaded.insert(digest, mesh);
+        let err = check_model_skeletons(&scene, &loaded).unwrap_err();
+        assert_eq!(err.code, "mesh.copies_skinned");
+        assert!(err.next.contains("one object"), "way out must name one object per person: {err:?}");
     }
 }

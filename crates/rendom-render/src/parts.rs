@@ -85,6 +85,8 @@ pub struct Group {
     pub changes: Vec<Tick>,
     /// Is it a mesh of triangles? Then its box says little about its surface.
     pub mesh: bool,
+    /// Is it a skinned mesh whose triangles deform over time?
+    pub skinned: bool,
     /// Where its pieces are once they are simulated.
     pub stored: Option<Arc<dyn Stored>>,
     /// From this tick on they stand still, because their fall is not baked and nobody waits for it: in clay only.
@@ -135,6 +137,7 @@ impl World {
                     copies: matches!(object.build, rendom_scene::Build::Copies { .. }),
                     changes: scene.changes(object),
                     mesh: matches!(object.build, rendom_scene::Build::Mesh { .. }),
+                    skinned: false,
                     stored: None,
                     still: None,
                 });
@@ -234,6 +237,10 @@ pub trait Geometry {
     }
     /// From now on rays meet only what has landed, until this is taken back.
     fn only_landed(&mut self, on: bool);
+    /// Which group indices carry a skinned mesh (used so light memory never reuses across bone poses).
+    fn skinned_groups(&self) -> Vec<usize> {
+        Vec::new()
+    }
     /// Ends a frame, after its last sample. What it gives belongs to [`Geometry::finish`].
     fn end(&mut self, passes: &mut Passes) -> Option<Now>;
     /// Proves that the finished frame saw its own pieces, and tells what its rays did.

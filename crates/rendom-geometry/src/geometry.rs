@@ -156,6 +156,8 @@ pub struct Geometry {
     seen: Vec<u32>,
     /// Does light notice them?
     casts: Vec<bool>,
+    /// Is this object a skinned mesh (never placed in the static `landed` TLAS)?
+    skinned: Vec<bool>,
     has_field: bool,
     flying: Option<Accel>,
     landed: Landed,
@@ -198,6 +200,8 @@ pub(crate) struct FrameKernels {
     pub mask: Kernel,
     /// Only for a film with copies.
     lean: Option<Kernel>,
+    /// Only for a film with skinned meshes.
+    skin: Option<Kernel>,
 }
 
 /// The geometry of one frame, while its graph is written. First [`Now::sample`] for a moment,
@@ -230,8 +234,10 @@ pub struct Now {
     /// Baked `pattern_point` of meshes that carry `_RENDOM_PATTERN`.
     patterns: Option<[BufferId; 2]>,
     skins: bool,
-    /// The forms of those that change with time.
+    /// The forms of those that change with time, and any skinned mesh actors.
     forms_of: Option<Arc<Meshes>>,
+    /// Bone matrices uploaded for the next sample's skinned meshes, if supplied by the caller.
+    skin_bones: Option<BufferId>,
     /// `copy_rest` and the other two, and the row of the first body.
     pub(crate) copies: Option<([BufferId; 3], u32)>,
     /// `copy_rest` with the lean of the tables; the first of `copies` is that of the moment.
@@ -412,8 +418,12 @@ fn sources(field: Option<&Field>, shapes: bool, words: bool, meshes: Option<bool
     }))
 }
 
+fn skin_source() -> ShaderSource {
+    ShaderSource::file(format!("{SLANG_FOLDER}/skin.slang")).include_dir(rendom_core::SLANG_FOLDER)
+}
+
 impl FrameKernels {
-    fn new(sources: &[ShaderSource; 7], copies: bool, compile: &mut dyn Compile) -> Result<Self> {
+    fn new(sources: &[ShaderSource; 7], copies: bool, skinned: bool, compile: &mut dyn Compile) -> Result<Self> {
         let [flying, landed, trace, shadow, layers, mask, lean] = sources;
         compile.ahead(&[trace, shadow, layers, flying, landed, mask]);
         Ok(Self {
@@ -424,6 +434,7 @@ impl FrameKernels {
             layers: compile.kernel(layers)?,
             mask: compile.kernel(mask)?,
             lean: copies.then(|| compile.kernel(lean)).transpose()?,
+            skin: skinned.then(|| compile.kernel(&skin_source())).transpose()?,
         })
     }
 }
@@ -444,7 +455,8 @@ impl Geometry {
                 *source = with_forms(source.clone(), &world.forms)?;
             }
         }
-        let kernels = FrameKernels::new(&sources, bits > 0, compile)?;
+        let skinned = meshes.as_ref().is_some_and(|m| m.has_skinned());
+        let kernels = FrameKernels::new(&sources, bits > 0, skinned, compile)?;
 
         let mut rest: Vec<PieceRest> = Vec::new();
         let mut objects = Vec::new();
@@ -493,6 +505,11 @@ impl Geometry {
             objects,
             seen: world.pieces.iter().map(|p| p.seen.bits(p.casts)).collect(),
             casts: world.pieces.iter().map(|p| p.casts).collect(),
+            skinned: world
+                .pieces
+                .iter()
+                .map(|p| p.shapes.mesh.is_some_and(|m| m.skeleton.is_some()))
+                .collect(),
             has_field: world.field.is_some(),
             flying: None,
             unlit: None,
@@ -515,7 +532,8 @@ impl Geometry {
 
     /// Takes the newest good kernels, after `Kernels::reload`. Frames under way keep theirs.
     pub fn reload(&mut self, compile: &mut dyn Compile) -> Result<()> {
-        self.kernels = FrameKernels::new(&self.sources, self.copy_bits > 0, compile)?;
+        let skinned = self.meshes.as_ref().is_some_and(|m| m.has_skinned());
+        self.kernels = FrameKernels::new(&self.sources, self.copy_bits > 0, skinned, compile)?;
         Ok(())
     }
 
@@ -588,6 +606,16 @@ impl Geometry {
         self.meshes.as_ref()?.number(mesh)
     }
 
+    /// Each mesh behind an entry of `meshes` in buffer order (one per static unique mesh, one per skinned actor).
+    pub fn mesh_entries(&self) -> Vec<*const rendom_mesh::Mesh> {
+        self.meshes.as_ref().map_or_else(Vec::new, |m| m.entries().to_vec())
+    }
+
+    /// Are any meshes of the world driven by a skeleton?
+    pub fn has_skinned_meshes(&self) -> bool {
+        self.meshes.as_ref().is_some_and(|m| m.has_skinned())
+    }
+
     /// Different bodies on the card. Equal shapes are stored once.
     pub fn shape_count(&self) -> usize {
         self.bodies.as_ref().map_or(0, |b| b.count)
@@ -610,11 +638,8 @@ impl Geometry {
     /// while the shutter is open (`rendom_motion::Motion::landed`).
     pub fn frame(&mut self, g: &mut Graph, landed: &[usize]) -> Result<Now> {
         top_ranges(&self.objects, landed)?;
-        // none of those that light does not notice counts as landed
-        let landed = landed.iter().zip(&self.casts);
-        let landed: Vec<usize> = landed
-            .map(|(n, casts)| if *casts { *n } else { 0 })
-            .collect();
+        // none of those that light does not notice, nor any skinned mesh, counts as landed
+        let landed = effective_landed(landed, &self.casts, &self.skinned);
         let mut down = top_ranges(&self.objects, &landed)?;
         let above = |lit: bool| {
             let objects = self.objects.iter().zip(&landed).enumerate();
@@ -733,6 +758,7 @@ impl Geometry {
             patterns: self.meshes.as_ref().and_then(|m| Some(m.patterns()?.each_ref().map(|b| g.buffer(b)))),
             skins: self.skins,
             forms_of: self.meshes.clone(),
+            skin_bones: None,
             copies,
             copy_rest: copies.map(|(buffers, _)| buffers[0]),
             planes: g.buffer(&self.planes),
@@ -908,6 +934,45 @@ impl Now {
                 .threads([count, 1, 1]);
             buffers[0] = now;
         }
+        if let (Some(meshes_arc), Some(skin_kernel), Some(mesh_bufs)) =
+            (&self.forms_of, &self.kernels.skin, &self.meshes)
+            && let Some(skinning) = &meshes_arc.skinning
+        {
+            let bones_buf = match self.skin_bones.take() {
+                Some(buf) => buf,
+                None => {
+                    let bones = skinning.default_bones(moment.tick);
+                    let buf = g.temp_buffer("skinned mesh bones", size_of_val(bones.as_slice()) as u64);
+                    g.upload(buf, &bones);
+                    buf
+                }
+            };
+            let rest_bufs = skinning.rest_buffers.each_ref().map(|b| g.buffer(b));
+            for actor in &skinning.actors {
+                let blas_corners = g.buffer(&actor.blas_corners);
+                let blas = g.accel(&actor.blas);
+                let params = meshes::SkinParams {
+                    middle: actor.middle,
+                    count: actor.corner_count,
+                    size: actor.size,
+                    first_rest: actor.first_rest,
+                    first_out: actor.first_out,
+                    first_bone: actor.first_bone,
+                    _pad: [0; 2],
+                };
+                g.pass("skin mesh", skin_kernel)
+                    .constants("params", &params)
+                    .read("rest_places", rest_bufs[0])
+                    .read("rest_normals", rest_bufs[1])
+                    .read("skin_weights", rest_bufs[2])
+                    .read("bones", bones_buf)
+                    .write("blas_corners", blas_corners)
+                    .update("mesh_corners", mesh_bufs[3])
+                    .update("mesh_normals", mesh_bufs[4])
+                    .threads([actor.corner_count, 1, 1]);
+                g.build_mesh("build skinned mesh", blas);
+            }
+        }
         if let (Some(now), Some(buffers)) = (self.forms_of.as_ref().and_then(|m| m.at(moment.tick)), &mut self.meshes) {
             let list = g.temp_buffer("meshes now", now.len() as u64);
             g.upload(list, &now);
@@ -947,6 +1012,28 @@ impl Now {
         if let Some([_, own, ..]) = &mut self.forms {
             *own = values;
         }
+    }
+
+    /// Uploads concatenated bone matrices (`rendom_mesh::BoneMatrix`) for all skinned actors for the next [`Now::sample`].
+    pub fn skin_bones(&mut self, g: &mut Graph, bones: &[rendom_mesh::BoneMatrix]) -> Result<()> {
+        let expected = self
+            .forms_of
+            .as_ref()
+            .and_then(|m| m.skinning.as_ref())
+            .map_or(0, |s| s.total_bones as usize);
+        check_skin_bones(expected, bones.len())?;
+        if !bones.is_empty() {
+            let buf = g.temp_buffer("skinned mesh bones", size_of_val(bones) as u64);
+            g.upload(buf, bones);
+            self.skin_bones = Some(buf);
+        }
+        Ok(())
+    }
+
+    /// Returns the `blas_corners` buffer for skinned actor `index`, if present (for tests comparing GPU vs CPU corners).
+    pub fn skinned_corners_buffer(&self, index: usize) -> Option<Buffer> {
+        let skinning = self.forms_of.as_ref()?.skinning.as_ref()?;
+        skinning.actors.get(index).map(|a| a.blas_corners.clone())
     }
 
     /// From now on rays meet only what has landed, planes and the field, until this is taken back. For light that is
@@ -1156,9 +1243,49 @@ impl Now {
     }
 }
 
+/// Enforces `landed = 0` for unlit objects and skinned meshes so a deforming BLAS never sits in the static `landed` TLAS.
+fn effective_landed(landed: &[usize], casts: &[bool], skinned: &[bool]) -> Vec<usize> {
+    landed
+        .iter()
+        .zip(casts)
+        .zip(skinned)
+        .map(|((&n, &casts), &skinned)| if casts && !skinned { n } else { 0 })
+        .collect()
+}
+
+/// Validates that the caller supplied exactly one [`rendom_mesh::BoneMatrix`] per joint across all skinned actors.
+fn check_skin_bones(expected: usize, got: usize) -> Result<()> {
+    if got != expected {
+        return refused(
+            "geometry.skin_bones",
+            format!("got {got} bone matrices for skinned meshes, expected {expected}"),
+            "Pass concatenated bone matrices for every skinned actor in world order.",
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effective_landed_zeroes_skinned_and_unlit_objects() {
+        assert_eq!(
+            effective_landed(&[10, 5, 1, 3], &[true, false, true, true], &[false, false, true, false]),
+            vec![10, 0, 0, 3]
+        );
+    }
+
+    #[test]
+    fn skin_bones_rejects_wrong_bone_count() {
+        assert!(check_skin_bones(0, 0).is_ok());
+        assert!(check_skin_bones(36, 36).is_ok());
+        let short = check_skin_bones(36, 12).unwrap_err();
+        assert_eq!(short.code, "geometry.skin_bones");
+        let extra = check_skin_bones(36, 37).unwrap_err();
+        assert_eq!(extra.code, "geometry.skin_bones");
+    }
 
     /// A film has shapes, words and copies in any company. No card is needed to see that each compiles.
     #[test]
@@ -1181,6 +1308,9 @@ mod tests {
                     }
                 }
             }
+        }
+        if let Err(error) = compiler.compile(&skin_source()) {
+            panic!("skin.slang: {error}");
         }
     }
 }

@@ -283,6 +283,10 @@ fn pieces(
         if !group.casts {
             continue;
         }
+        // a skinned mesh changes its triangles with time even when its box stands still
+        if group.skinned {
+            return Ok(None);
+        }
         // which form its triangles have, and that they keep it in this frame
         let form = |tick: Tick| group.changes.partition_point(|change| *change <= tick) as u64;
         if form(open) != form(close) {
@@ -391,6 +395,7 @@ mod tests {
                 casts: object.casts,
                 changes: Vec::new(),
                 mesh: false,
+                skinned: false,
                 copies: false,
                 stored: None,
                 still: None,

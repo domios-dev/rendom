@@ -124,6 +124,11 @@ impl<'a> Full<'a> {
         let mut world = World::new(&shaders, film.scene)?;
         world.attach(film.scene, &baked);
         let parts = parts(&mut shaders, &world, film)?;
+        for gi in parts.geometry.skinned_groups() {
+            if let Some(group) = world.groups.get_mut(gi) {
+                group.skinned = true;
+            }
+        }
         world.at_hand = Vec::new();
         let points = Points::new(&mut shaders, film)?;
         let layers = shaders.kernel(&shaders.engine("layers.slang"))?;
