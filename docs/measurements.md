@@ -25,7 +25,7 @@ RTX 4090 (24,564 MiB), Windows 11, driver 617.42, Vulkan 1.4.351. Throwaway prob
 - **Clock warm-up trap:** RTX 4090 needs ~6 s of steady load to climb from 1.3 to 2.7 GHz and drops back on gaps (same variant read 8.3 vs 15.1 ms across CPU gaps). Probes warm up 7 s; compare only within one table and sample count; keep the card fed.
 - **Card load:** Sections 1–9 ran with normal desktop load (~30–45 % at 345 MHz idle / ~10 % at full clock, causing ≤5 ms p95 spikes; runs touched by concurrent renders were discarded, `probes/results/log.txt`). Sections 10, 12, 13, and the speed race ran **alone on the card** (`card.py alone`).
 - **Validation:** All Vulkan probes passed Khronos validation 1.4.370 with sync checks (`--validate`, verified via `probes fault`); timings ran without validation. Tools (Slang 2026.24.2, Vulkan SDK 1.4.370.0) live in `../art-engine-refs/tools` (`ART_TOOLS`).
-- **Commands** (`P = cargo run --release --manifest-path probes/Cargo.toml --`): `api`, `accel`, `pipeline`, `field`, `compile`, `timing`, `gentle`, `same`, `pieces`, `dust`, `still` (or `python probes/run_all.py && python probes/tables.py`).
+- **Commands** (`P = cargo run --release --manifest-path probes/Cargo.toml --`): `api`, `accel`, `pipeline`, `field`, `compile`, `timing`, `gentle`, `same`, `pieces`, `dust`, `still` (all: `python probes/run_all.py`; `python probes/tables.py [name]` prints the full tables).
 
 ## 1. wgpu or raw Vulkan
 
