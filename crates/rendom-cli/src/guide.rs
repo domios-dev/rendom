@@ -32,6 +32,12 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/start.png"),
     },
     Topic {
+        name: "film",
+        summary: "One-page Film Builder's Guide: character, set, motion, flat look, preview, final",
+        markdown: include_str!("../../../docs/guide/film.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/film.png"),
+    },
+    Topic {
         name: "scene",
         summary: "Scene JSON schema (rendom.scene/1), build kinds, external tables",
         markdown: include_str!("../../../docs/guide/scene.md"),
@@ -352,11 +358,19 @@ pub fn overview(json_mode: bool) -> Output {
             };
             grouped.entry(noun).or_default().push(rest);
         }
-        // what has no verbs shares one line, so that the screen has room for the next command
+        // what has no verbs or only one shares a line, so that the screen has room for the next command and topic
         let (alone, with_verbs): (Vec<_>, Vec<_>) = grouped.into_iter().partition(|(_, verbs)| *verbs == ["(run)"]);
+        let (single_verb, multi_verb): (Vec<_>, Vec<_>) = with_verbs.into_iter().partition(|(_, verbs)| verbs.len() == 1);
         let alone: Vec<&str> = alone.into_iter().map(|(noun, _)| noun).collect();
         writeln!(text, "  rendom {}", alone.join(" | ")).ok();
-        for (noun, verbs) in with_verbs {
+        if !single_verb.is_empty() {
+            let pairs: Vec<String> = single_verb
+                .into_iter()
+                .map(|(noun, verbs)| format!("{noun} {}", verbs[0]))
+                .collect();
+            writeln!(text, "  rendom {}", pairs.join(" | ")).ok();
+        }
+        for (noun, verbs) in multi_verb {
             writeln!(text, "  rendom {:<12} {}", noun, verbs.join(", ")).ok();
         }
     }
