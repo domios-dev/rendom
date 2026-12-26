@@ -100,6 +100,12 @@ impl ShaderSource {
         )
     }
 
+    /// The files on the disk that its generated files include: those of a film.
+    pub fn included(&self) -> impl Iterator<Item = &str> {
+        let lines = self.files.values().flat_map(|text| text.lines());
+        lines.filter_map(|line| line.strip_prefix("#include \"")?.strip_suffix('"'))
+    }
+
     pub fn path(&self) -> &str {
         &self.path
     }

@@ -4,9 +4,10 @@
 use crate::error::of_card;
 use rendom_core::{Digest, Error, Failure};
 use rendom_gpu::{Device, Kernel};
-use rendom_shader::{Compiler, ShaderSource, engine_name, engine_path, read_file};
+use rendom_shader::{Compiler, Shader, ShaderSource, engine_name, engine_path, read_file};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const ENGINE: &str = "<rendom>/render";
@@ -20,8 +21,13 @@ pub struct Shaders {
     made: Vec<(String, Duration, bool, Kernel)>,
     /// What each of them was made of. Objects that move alike ask for the same shader, each for itself.
     sources: Vec<ShaderSource>,
+    /// Compiled beside each other and not asked for yet.
+    ready: Vec<(ShaderSource, rendom_shader::Result<Shader>)>,
     start: Instant,
 }
+
+/// Compilers beside each other; each has a session of Slang of its own, and other programs run as well.
+const MOST_AT_ONCE: usize = 8;
 
 /// What a shader has cost at the start of a film.
 #[derive(Debug, Clone)]
@@ -57,6 +63,7 @@ impl Shaders {
             files: BTreeMap::new(),
             made: Vec::new(),
             sources: Vec::new(),
+            ready: Vec::new(),
             start: Instant::now(),
         }
     }
@@ -111,7 +118,12 @@ impl Shaders {
         if let Some(i) = self.sources.iter().position(|made| made == source) {
             return Ok(self.made[i].3.clone());
         }
-        let shader = self.compiler.compile(source).map_err(|error| {
+        let ready = self.ready.iter().position(|ready| ready.0 == *source);
+        let shader = match ready {
+            Some(i) => self.ready.swap_remove(i).1,
+            None => self.compiler.compile(source),
+        };
+        let shader = shader.map_err(|error| {
             let mut error = of_card(error);
             let missing_include = error.message.contains("include file not found")
                 || error.message.contains("E15300");
@@ -148,18 +160,43 @@ impl Shaders {
         }
         let kernel = self.gpu.kernel_ahead(&shader).map_err(of_card)?;
         self.sources.push(source.clone());
-        self.made.push((shader.name, shader.time, shader.from_cache, kernel.clone()));
+        // a pass of the engine stands there once for each look of the film; its file tells them apart
+        let theirs = source.included().find_map(|path| Some(path.rsplit_once('/')?.1));
+        let name = theirs.map_or(shader.name.clone(), |theirs| format!("{} of {theirs}", shader.name));
+        self.made.push((name, shader.time, shader.from_cache, kernel.clone()));
         Ok(kernel)
     }
 
-    /// Compiles these beside each other into the cache on disk, where [`Shaders::kernel`] finds them. It also tells what
-    /// is wrong with one.
-    pub fn ahead(&self, sources: &[&ShaderSource]) {
-        std::thread::scope(|scope| {
-            for source in sources {
-                scope.spawn(|| self.compiler.compile(source).ok());
+    /// Compiles these beside each other; [`Shaders::kernel`] takes them from here, and tells what is wrong with one.
+    pub fn ahead(&mut self, sources: &[&ShaderSource]) {
+        let mut asked: Vec<&ShaderSource> = Vec::new();
+        for source in sources {
+            let known = self.sources.contains(source) || self.ready.iter().any(|ready| ready.0 == **source);
+            if !known && !asked.contains(source) {
+                asked.push(source);
             }
+        }
+        let next = AtomicUsize::new(0);
+        let one = || {
+            let mut own = Vec::new();
+            while let Some(source) = asked.get(next.fetch_add(1, Ordering::Relaxed)) {
+                own.push(((*source).clone(), self.compiler.compile(source)));
+            }
+            own
+        };
+        let threads = std::thread::available_parallelism().map_or(1, |all| all.get() / 2);
+        let threads = threads.clamp(1, MOST_AT_ONCE).min(asked.len());
+        let ready: Vec<_> = std::thread::scope(|scope| {
+            let all: Vec<_> = (0..threads).map(|_| scope.spawn(one)).collect();
+            all.into_iter().flat_map(|own| own.join().expect("a compiler does not panic")).collect()
         });
+        self.ready.extend(ready);
+    }
+
+    /// Kernels of all of these, in their order.
+    pub fn kernels_of(&mut self, sources: &[ShaderSource]) -> Result<Vec<Kernel>, Error> {
+        self.ahead(&sources.iter().collect::<Vec<_>>());
+        sources.iter().map(|source| self.kernel(source)).collect()
     }
 
     /// Waits until the driver has made them all. How long that took since the beginning.
