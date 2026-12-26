@@ -56,7 +56,7 @@ const JOB_STATUS_ARGS: &[Arg] = &[
         required: false,
         unit: "switch",
         default: "always on",
-        about: "Accepted for consistency; always prints one JSON envelope on stdout.",
+        about: "Always prints one JSON envelope.",
     },
 ];
 

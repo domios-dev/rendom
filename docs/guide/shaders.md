@@ -1,6 +1,6 @@
 # Film Shaders and Custom Operators
 
-Write custom Slang shaders beside `scene.json` when built-in looks, lighting, fog, or geometry are not enough.
+Write custom Slang shaders beside `scene.json` for surfaces, light, air, post, or operators; bake solid distance forms to models.
 
 ## Example
 

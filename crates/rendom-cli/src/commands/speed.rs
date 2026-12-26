@@ -70,9 +70,9 @@ pub const COMMANDS: &[Command] = &[Command {
             name: "--budget",
             value: "TIME",
             required: false,
-            unit: "0.5s or 500ms, for one frame on the card",
+            unit: "0.5s or 500ms per GPU frame",
             default: "none",
-            about: "Find how few samples fit into this time and whether one sees it. The number is for the whole clip and stands in the command it names, so no clock decides a picture.",
+            about: "Find fixed clip samples fitting TIME without visible grain; prints the exact render command.",
         },
         Arg {
             name: "--quality",
@@ -88,28 +88,28 @@ pub const COMMANDS: &[Command] = &[Command {
     example: Example {
         command: "rendom speed --dry-run",
         needs_gpu: false,
-        expect: "data.would_try with the change, the command that makes it and what one would see. Without --dry-run data.says holds five lines, data.tried every change with its gain.",
+        expect: "data.would_try (change, command, trade-off). Without --dry-run: data.says (<=5 lines) and data.tried.",
     },
     errors: &[
         ErrorDoc {
             code: "scene.missing",
             failure: Failure::NotFound,
-            when: "There is no such scene file.",
+            when: "Scene file not found.",
         },
         ErrorDoc {
             code: "quality.unknown",
             failure: Failure::Usage,
-            when: "The quality is none of draft, look and final; clay has no light to make quicker.",
+            when: "Quality is not draft, look, or final.",
         },
         ErrorDoc {
             code: "speed.budget",
             failure: Failure::Refused,
-            when: "The film cannot be drawn in this time without grain one sees; the answer names the time that can be reached.",
+            when: "Unreachable without visible grain; answer names the reachable time.",
         },
         ErrorDoc {
             code: "speed.busy",
             failure: Failure::Conflict,
-            when: "Others use the card, so times say nothing; ask again when it is free.",
+            when: "GPU busy with other work; retry when free.",
         },
     ],
     next: "Run the command in the last line, then ask again.",

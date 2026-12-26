@@ -1,6 +1,6 @@
 # Looking at Stills and Checking Sequences
 
-Draw one checked still at any moment with `rendom frame`, and validate whole rendered sequences with `rendom film check`.
+Draw checked stills with `rendom frame`, validate sequences with `rendom film check`, and judge motion as a clip with sound or a series.
 
 ## Example
 
@@ -22,7 +22,7 @@ rendom frame --scene scene.json --at 0f --out out/look_0.png
 - `rendom film check --scene scene.json --dir out/draft`: checks a rendered sequence for missing frames, exposure and jumps; a `--scene` for each scene in it.
 - `rendom watch --at 1.2 --out out/now.png`: stays open and draws again after each save, in clay unless `--quality` says more; stop it with Ctrl+C.
 
-What is there already: `rendom scene show`. All values: `rendom help frame`, `rendom help film check`, `rendom guide sheets`, `rendom guide rendering`.
+Watch the exported clip with its sound if you can (`rendom guide rendering`); else read it as a series (`rendom guide sheets`). What is there: `rendom scene show`. More: `rendom help frame`, `rendom help film check`.
 
 ## Picture
 

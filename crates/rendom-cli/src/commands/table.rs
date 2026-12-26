@@ -50,25 +50,25 @@ const MAKE_ARGS: &[Arg] = &[
         name: "--builtin",
         value: "KIND",
         required: false,
-        unit: "wall, round_wall, window_frame, scatter or dust",
+        unit: "wall, round_wall, window_frame, scatter, dust or puffs",
         default: "what the object says",
-        about: "Gives the one object named a table that the engine makes, without a script. If there is no such object it is added, with the keys that follow as in scene add; with.KNOB=VALUE turns a knob. Knobs: rendom guide list tables wall. A scatter with with.on=THING lies on that thing instead of hanging in the air: rendom guide list tables lie.",
+        about: "Built-in table (adds object if missing, with scene-add keys and with.KNOB=VALUE; scatter with.on=THING lies on that thing). See `rendom guide list tables`.",
     },
     Arg {
         name: "--land",
         value: "T",
         required: false,
-        unit: "a strike or seconds",
-        default: "they stand from the beginning",
-        about: "The stones of a wall fly in and stop dead at T (calls the same arrival motion as `rendom scene motion add NAME arrival land=T`; edit later with `scene motion set`).",
+        unit: "strike or seconds",
+        default: "standing from start",
+        about: "Fly wall stones in to stop dead at T (adds arrival motion; edit via `scene motion set`).",
     },
     Arg {
         name: "--fall",
         value: "T",
         required: false,
-        unit: "a strike or seconds",
-        default: "they hang still",
-        about: "Scattered things come down from this time on, and are not there before it. Say it again if the strike moves.",
+        unit: "strike or seconds",
+        default: "hanging still",
+        about: "Start scattered things falling from T (absent before; re-run if strike moves).",
     },
     Arg {
         name: "--scene",
@@ -108,7 +108,7 @@ const MAKE_ARGS: &[Arg] = &[
         required: false,
         unit: "switch",
         default: "always on",
-        about: "Accepted for consistency; always prints one JSON envelope on stdout.",
+        about: "Always prints one JSON envelope.",
     },
 ];
 
@@ -175,7 +175,7 @@ const APART_ARGS: &[Arg] = &[
         required: false,
         unit: "switch",
         default: "always on",
-        about: "Accepted for consistency; always prints one JSON envelope on stdout.",
+        about: "Always prints one JSON envelope.",
     },
 ];
 
@@ -233,9 +233,9 @@ const BREAK_ARGS: &[Arg] = &[
         name: "--at",
         value: "T",
         required: false,
-        unit: "a strike or seconds",
-        default: "it is cut at once and stands",
-        about: "The moment of the blow: adds the motions shatter and fall. Turn it later with scene motion set NAME.fall.gravity 5, and lead the parts round things with scene motion add NAME follow.",
+        unit: "strike or seconds",
+        default: "cut at once and standing",
+        about: "Blow time: adds shatter and fall (tune with `scene motion set`, steer with `follow`).",
     },
     Arg {
         name: "--ids",
@@ -243,7 +243,7 @@ const BREAK_ARGS: &[Arg] = &[
         required: false,
         unit: "comma-separated whole numbers",
         default: "all pieces",
-        about: "Break only these pieces of the object; the others stay whole, and stay where they are if the blow does not reach them.",
+        about: "Break only these pieces; others stay whole.",
     },
     Arg {
         name: "--scene",
@@ -283,7 +283,7 @@ const BREAK_ARGS: &[Arg] = &[
         required: false,
         unit: "switch",
         default: "always on",
-        about: "Accepted for consistency; always prints one JSON envelope on stdout.",
+        about: "Always prints one JSON envelope.",
     },
 ];
 
@@ -356,7 +356,7 @@ const CLEAN_ARGS: &[Arg] = &[
         required: false,
         unit: "switch",
         default: "always on",
-        about: "Accepted for consistency; always prints one JSON envelope on stdout.",
+        about: "Always prints one JSON envelope.",
     },
 ];
 
@@ -474,7 +474,7 @@ const SHOW_ARGS: &[Arg] = &[
         required: false,
         unit: "switch",
         default: "always on",
-        about: "Accepted for consistency; always prints one JSON envelope on stdout.",
+        about: "Always prints one JSON envelope.",
     },
 ];
 
@@ -557,7 +557,7 @@ const FILTER_ARGS: &[Arg] = &[
         required: false,
         unit: "switch",
         default: "always on",
-        about: "Accepted for consistency; always prints one JSON envelope on stdout.",
+        about: "Always prints one JSON envelope.",
     },
 ];
 
@@ -656,7 +656,7 @@ const SET_ARGS: &[Arg] = &[
         required: false,
         unit: "switch",
         default: "always on",
-        about: "Accepted for consistency; always prints one JSON envelope on stdout.",
+        about: "Always prints one JSON envelope.",
     },
 ];
 
@@ -707,7 +707,7 @@ const CONVERT_ARGS: &[Arg] = &[
         required: false,
         unit: "switch",
         default: "always on",
-        about: "Accepted for consistency; always prints one JSON envelope on stdout.",
+        about: "Always prints one JSON envelope.",
     },
 ];
 

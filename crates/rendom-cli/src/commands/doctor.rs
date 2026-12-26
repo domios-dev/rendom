@@ -37,7 +37,7 @@ const DOCTOR_ARGS: &[Arg] = &[
         required: false,
         unit: "switch",
         default: "always on",
-        about: "Accepted for consistency; always prints one JSON envelope on stdout.",
+        about: "Always prints one JSON envelope.",
     },
 ];
 
@@ -63,7 +63,7 @@ pub const COMMANDS: &[Command] = &[Command {
     example: Example {
         command: "rendom doctor",
         needs_gpu: true,
-        expect: "JSON envelope with ok=true and the version of the engine (which program drew a frame), and structured check results for card, driver, ffmpeg, free_space, engine_shaders (out of the program, or out of the working tree that RENDOM_SHADERS names), shader_cache (with the shader compiler in use), and other_gpu_users.",
+        expect: "JSON with engine version and checks for card, driver, ffmpeg, free_space, engine_shaders (embedded or RENDOM_SHADERS), shader_cache, and other_gpu_users.",
     },
     errors: DOCTOR_ERRORS,
     next: "Render a frame with rendom frame or a sequence with rendom render.",

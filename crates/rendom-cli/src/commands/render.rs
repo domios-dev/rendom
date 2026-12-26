@@ -85,8 +85,8 @@ const RENDER_ARGS: &[Arg] = &[
         value: "N",
         required: false,
         unit: "count (>= 1)",
-        default: "that of the quality",
-        about: "Samples of each pixel, the same for all frames of a clip. A clip that was begun with another number is refused, never mixed.",
+        default: "from quality",
+        about: "Fixed samples per pixel for the whole clip; mismatched existing frames are refused.",
     },
     Arg {
         name: "--out",
@@ -94,7 +94,7 @@ const RENDER_ARGS: &[Arg] = &[
         required: false,
         unit: "directory path",
         default: "out/<quality>",
-        about: "Output directory for numbered frames (f_NNNNN.png or f_NNNNN.exr).",
+        about: "Output folder for numbered frames (f_NNNNN.png or .exr).",
     },
     Arg {
         name: "--job",
@@ -102,7 +102,7 @@ const RENDER_ARGS: &[Arg] = &[
         required: false,
         unit: "directory path",
         default: "<out>/.jobs/<scene>_<hash>",
-        about: "Job queue directory shared across resumed or parallel processes for this scene.",
+        about: "Job queue directory shared across resumed or parallel runs.",
     },
     Arg {
         name: "--mode",
@@ -110,7 +110,7 @@ const RENDER_ARGS: &[Arg] = &[
         required: false,
         unit: "full or gentle",
         default: "full",
-        about: "GPU pacing mode: full speed or gentle to keep the desktop responsive.",
+        about: "GPU pacing: full speed or gentle.",
     },
     Arg {
         name: "--memory",
@@ -118,7 +118,7 @@ const RENDER_ARGS: &[Arg] = &[
         required: false,
         unit: "on or off",
         default: "on",
-        about: "Keep the light of resting things on the card between frames of a shot with a still camera (about 1 GB at final quality). Every frame is the same with it and without it; off only takes longer.",
+        about: "Reuse static-camera lighting across frames (~1 GB at top quality); identical pixels, off is slower.",
     },
     Arg {
         name: "--order",
@@ -126,7 +126,7 @@ const RENDER_ARGS: &[Arg] = &[
         required: false,
         unit: "sequential or coarse",
         default: "sequential",
-        about: "Order in which missing frames are claimed from the queue.",
+        about: "Queue claim order for missing frames.",
     },
     Arg {
         name: "--max-attempts",
@@ -134,7 +134,7 @@ const RENDER_ARGS: &[Arg] = &[
         required: false,
         unit: "count (>= 1)",
         default: "3",
-        about: "Maximum draw attempts per frame before recording permanent failure.",
+        about: "Max retries per frame before permanent failure.",
     },
     Arg {
         name: "--dry-run",
@@ -142,7 +142,7 @@ const RENDER_ARGS: &[Arg] = &[
         required: false,
         unit: "switch",
         default: "off",
-        about: "Validate inputs and report what would be drawn without creating or changing any file.",
+        about: "Validate and report plan without writing.",
     },
     Arg {
         name: "--json",
@@ -150,7 +150,7 @@ const RENDER_ARGS: &[Arg] = &[
         required: false,
         unit: "switch",
         default: "always on",
-        about: "Accepted for consistency; always prints one JSON envelope on stdout.",
+        about: "Always prints one JSON envelope.",
     },
 ];
 

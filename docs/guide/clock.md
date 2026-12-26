@@ -27,7 +27,7 @@ rendom clock show
 - `clock retake ID TAKE`: swaps a voice take and moves bound strikes (`--ripple` shifts later lines on `clock.overrun`).
 - `clock set mix FILE` & `clock export srt`: pins final audio (`clock.changed_file` if altered) and exports subtitles.
 
-What is there already: `rendom clock show`. Names after a dot must start with a letter (`bell.first`, not `bell.1`). All flags: `rendom help clock` and `rendom guide time`.
+If you can hear the audio, bind strikes to what you hear; else use word timings from the audio tool. Names after a dot must start with a letter (`bell.first`). More: `rendom clock show`, `rendom help clock`, `rendom guide time`.
 
 ## Picture
 
