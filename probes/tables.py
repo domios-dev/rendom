@@ -1,4 +1,4 @@
-"""Writes the tables of docs/measurements.md from results/*.json, between <!-- name --> and <!-- /name --> marks."""
+"""Prints the full tables behind docs/measurements.md from results/*.json: all of them, or the one named."""
 import json, re, sys
 from pathlib import Path
 here = Path(__file__).parent; R = here / "results"
@@ -89,9 +89,4 @@ T = {"api": lambda: passes("api"), "pictures": pictures, "accel": lambda: passes
      "compile": compile_, "errors": errors, "timing": timing, "gentle": gentle, "same": same, "pieces": pieces, "dust": dust, "looks": looks}
 if __name__ == "__main__":
     if len(sys.argv) > 1: print("\n".join(T[sys.argv[1]]())); sys.exit()
-    p = here.parent / "docs/measurements.md"; s = p.read_text(encoding="utf8")
-    for k, f in T.items():
-        a, b = f"<!-- {k} -->", f"<!-- /{k} -->"
-        assert a in s and b in s, k
-        s = s[:s.index(a) + len(a)] + "\n" + "\n".join(f()).rstrip() + "\n" + s[s.index(b):]
-    p.write_text(s, encoding="utf8", newline="\n")
+    for k, f in T.items(): print(f"## {k}\n\n" + "\n".join(f()).rstrip() + "\n")
