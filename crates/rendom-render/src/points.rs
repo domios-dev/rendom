@@ -113,10 +113,13 @@ pub struct Points {
 pub(crate) struct Drawing {
     open: Tick,
     length: Tick,
+    closed: bool,
     samples: u32,
     values: Vec<Values>,
     sums: Sums,
     lit: Option<Lit>,
+    /// Reused across samples when the shutter is closed.
+    now: Option<BufferId>,
 }
 
 /// Stands between the look and the points while a sample is lit, and takes what the water sees.
@@ -277,6 +280,7 @@ impl Points {
         look: &Look,
         state: &FrameState,
         (open, length): (Tick, Tick),
+        closed: bool,
         rounds: u32,
         size: [u32; 2],
     ) -> Result<Drawing, Error> {
@@ -302,10 +306,12 @@ impl Points {
         Ok(Drawing {
             open,
             length,
+            closed,
             samples: rendom_dust::samples(rounds),
             values: values.collect::<Result<_, Error>>()?,
             sums: Sums::new(passes, size, self.water.is_some()),
             lit: None,
+            now: None,
         })
     }
 
@@ -339,8 +345,18 @@ impl Points {
         } else {
             [0.0, 1.0]
         };
-        let before = self.clouds.at(passes, film, begins)?;
-        let after = self.clouds.at(passes, film, ends)?;
+        let (before, after) = if drawing.closed {
+            let now = match drawing.now {
+                Some(now) => now,
+                None => *drawing.now.insert(self.clouds.at(passes, film, begins)?),
+            };
+            (now, now)
+        } else {
+            (
+                self.clouds.at(passes, film, begins)?,
+                self.clouds.at(passes, film, ends)?,
+            )
+        };
         let lit = match drawing.lit {
             Some(lit) => lit,
             None => {
@@ -372,10 +388,17 @@ impl Points {
                 *drawing.lit.insert(Dust::lit(asked, free, rest))
             }
         };
-        let close = state_at(film.scene, &film.time.strikes, ends)?;
+        let close = if drawing.closed {
+            None
+        } else {
+            Some(state_at(film.scene, &film.time.strikes, ends)?)
+        };
         let sample = Sample {
             frame: seen.lights.frame,
-            cameras: [moment.camera(), &close.camera],
+            cameras: [
+                moment.camera(),
+                close.as_ref().map_or(moment.camera(), |state| &state.camera),
+            ],
             points: [before, after],
             shutter,
             hits: seen.hits,

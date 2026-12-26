@@ -144,6 +144,7 @@ pub(crate) struct Clay<'a> {
     caches: Vec<Bake>,
     notes: Vec<String>,
     pictures: Arc<Pictures>,
+    picture_only: bool,
 }
 
 /// A frame of clay the card is working on.
@@ -260,6 +261,7 @@ impl<'a> Clay<'a> {
             notes: baked.notes().to_vec(),
             pictures,
             world,
+            picture_only: false,
         })
     }
 
@@ -285,6 +287,10 @@ impl<'a> Clay<'a> {
 
     pub(crate) fn pictures(&self) -> Arc<Pictures> {
         self.pictures.clone()
+    }
+
+    pub(crate) fn set_picture_only(&mut self, on: bool) {
+        self.picture_only = on;
     }
 
     pub(crate) fn start(&mut self, frame: u32) -> Result<Started, Error> {
@@ -415,7 +421,7 @@ impl<'a> Clay<'a> {
                     Some(before)
                 }
             };
-            if sample == 0 {
+            if sample == 0 && !self.picture_only {
                 let params = LayerParams::new(&moment);
                 passes
                     .pass("layers", &self.layers)
@@ -480,10 +486,10 @@ impl<'a> Clay<'a> {
         }
         let asked = self.geometry.end(&mut passes);
         let layers = Layers {
-            colour: passes.read_back(sum),
+            colour: (!self.picture_only).then(|| passes.read_back(sum)),
             picture: passes.read_back(picture),
-            ids: passes.read_back(ids),
-            depth: passes.read_back(depth),
+            ids: (!self.picture_only).then(|| passes.read_back(ids)),
+            depth: (!self.picture_only).then(|| passes.read_back(depth)),
         };
         let mut metadata = FrameMetadata::new(frame);
         metadata.tick = Some(open.0);

@@ -121,6 +121,23 @@ impl<'a> Renderer<'a> {
         }
     }
 
+    /// Reuses state, movement and ray structure across samples when the shutter is closed (`true` by default).
+    /// Turning it off restores per-sample evaluation for comparison; no pixel changes by it.
+    pub fn share_closed_shutter(&mut self, on: bool) {
+        if let Own::Full(own) = &mut self.0 {
+            own.share_closed_shutter(on);
+        }
+    }
+
+    /// Reads back only the finished sRGB picture when `true`, skipping linear/ids/depth readbacks.
+    /// Intended for window playback where only `Drawn::picture` is shown.
+    pub fn set_picture_only(&mut self, on: bool) {
+        match &mut self.0 {
+            Own::Full(own) => own.set_picture_only(on),
+            Own::Clay(own) => own.set_picture_only(on),
+        }
+    }
+
     /// What the bake takes on the card, in bytes.
     pub fn baked_bytes(&self) -> u64 {
         match &self.0 {

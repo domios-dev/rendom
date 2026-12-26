@@ -15,6 +15,7 @@ mod film;
 mod form;
 mod job;
 pub(crate) mod knobs;
+mod play;
 mod probe;
 mod render;
 mod scene;
@@ -55,6 +56,7 @@ pub const GROUPS: &[&[Command]] = &[
     compare::COMMANDS,
     variant::COMMANDS,
     watch::COMMANDS,
+    play::COMMANDS,
 ];
 
 /// Film time from `--time FILE`, or from `clock.json` beside the scene, or from `time.json` there
