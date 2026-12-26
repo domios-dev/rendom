@@ -1,5 +1,5 @@
 use crate::device::{Core, lock};
-use crate::{Device, Error, Result};
+use crate::{Buffer, Device, Error, Result};
 use ash::vk;
 use rendom_shader::{Layout, ParamKind, Shader, hash, write_atomic};
 use std::path::{Path, PathBuf};
@@ -17,6 +17,8 @@ pub(crate) struct KernelInner {
     pub layout: Layout,
     pub hash: String,
     pub sets: Vec<vk::DescriptorSetLayout>,
+    /// Large constants of the shader: set, binding and the buffer they lie in.
+    pub tables: Option<(u32, u32, Buffer)>,
     pub pipe_layout: vk::PipelineLayout,
     made: OnceLock<Made>,
     thread: Mutex<Option<JoinHandle<Made>>>,
@@ -189,6 +191,10 @@ impl Device {
             .as_ref()
             .map(|d| d.join(&core.pipeline_key).join(format!("{}.pipe", s.hash)));
         let old = file.as_deref().and_then(kept).unwrap_or_default();
+        let tables = match &s.tables {
+            Some(t) => Some((t.set, t.binding, self.upload(&format!("tables of {}", s.name), &t.words)?)),
+            None => None,
+        };
         unsafe {
             let mut k = KernelInner {
                 core: core.clone(),
@@ -196,32 +202,24 @@ impl Device {
                 layout: s.layout.clone(),
                 hash: s.hash.clone(),
                 sets: vec![],
+                tables,
                 pipe_layout: vk::PipelineLayout::null(),
                 made: OnceLock::new(),
                 thread: Mutex::new(None),
             };
-            for set in 0..s
-                .layout
-                .params
-                .iter()
-                .filter(|p| descriptor(p.kind).is_some())
-                .map(|p| p.set + 1)
-                .max()
-                .unwrap_or(0)
-            {
-                let b: Vec<_> = s
-                    .layout
-                    .params
+            let given = s.layout.params.iter().filter_map(|p| Some((p.set, p.binding, descriptor(p.kind)?)));
+            let own = k.tables.iter().map(|(set, binding, _)| (*set, *binding, vk::DescriptorType::STORAGE_BUFFER));
+            let all: Vec<_> = given.chain(own).collect();
+            for set in 0..all.iter().map(|(set, ..)| set + 1).max().unwrap_or(0) {
+                let b: Vec<_> = all
                     .iter()
-                    .filter(|p| p.set == set)
-                    .filter_map(|p| {
-                        Some(
-                            vk::DescriptorSetLayoutBinding::default()
-                                .binding(p.binding)
-                                .descriptor_type(descriptor(p.kind)?)
-                                .descriptor_count(1)
-                                .stage_flags(vk::ShaderStageFlags::COMPUTE),
-                        )
+                    .filter(|(of, ..)| *of == set)
+                    .map(|(_, binding, kind)| {
+                        vk::DescriptorSetLayoutBinding::default()
+                            .binding(*binding)
+                            .descriptor_type(*kind)
+                            .descriptor_count(1)
+                            .stage_flags(vk::ShaderStageFlags::COMPUTE)
                     })
                     .collect();
                 k.sets.push(
