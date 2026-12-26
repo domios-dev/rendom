@@ -60,7 +60,7 @@ const MAKE_ARGS: &[Arg] = &[
         required: false,
         unit: "strike or seconds",
         default: "standing from start",
-        about: "Fly wall stones in to stop dead at T (adds arrival motion; edit via `scene motion set`).",
+        about: "Fly wall stones in to stop dead at T (see `scene motion add` / `scene motion set`).",
     },
     Arg {
         name: "--fall",
