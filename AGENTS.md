@@ -4,6 +4,11 @@
 
 Every decision about the engine or a film is held against these three. What spoils one of them has to go.
 
+**The measure is Blender.** The same scene, the same size, the same look to the eye, on the same machine: this engine must be
+faster than Blender, in drawing and in the time from an idea to a picture. Where it is not, that is the next thing to work
+on. If it cannot be, the engine has no reason to exist. The race and its numbers stand in `docs/measurements-blender.md`;
+nobody says "faster than Blender" without a line there.
+
 **Everything solid is a 3D model:** a mesh, parts or pieces, made once and used many times.
 
 A distance function stays in a scene only if
