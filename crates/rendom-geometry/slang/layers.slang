@@ -97,7 +97,7 @@ float3 placeNext(Hit hit)
     float noise = 5e-6 + 5e-7 * max(size3.x, max(size3.y, size3.z));
     const float e = 0.01;
     // The function stands here once and is asked in turn: 0 is it the same thing now, 1 the place, 2 to 4 beside it,
-    // 5 the last look. See `march`.
+    // 5 the last look. See `walk`.
     float3 miss = float3(0.0), middle = float3(0.0), beside[3] = { float3(0.0), float3(0.0), float3(0.0) };
     uint asks = 0, i = 0;
     [loop] while (true)
