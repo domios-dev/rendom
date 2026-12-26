@@ -21,11 +21,6 @@
 #ifndef CUTS
 #define CUTS 0
 #endif
-// How many blocks of 8 by 8 rays a group of threads takes, across and down.
-#ifndef ACROSS
-#define ACROSS 1
-#endif
-static const uint EACH = ACROSS * ACROSS;       // rays for each thread
 #include "carve.slang"
 #if LETTERS || FORMS
 #include "body.slang"
@@ -112,9 +107,9 @@ RWStructuredBuffer<uint> counts;     // two words for each number, the low one f
 static const uint COUNT_RAYS = 0, COUNT_MARCHED = 1, COUNT_RAN_OUT = 2, COUNT_REFUSED = 3,
                   COUNT_CARVED = 4, COUNT_CARVED_OUT = 5;
 
-void count(uint which, uint own)
+void count(uint which, bool yes)
 {
-    uint more = WaveActiveSum(own);
+    uint more = WaveActiveCountBits(yes);
     if (more == 0 || !WaveIsFirstLane()) return;
     uint before;
     InterlockedAdd(counts[2 * which], more, before);
@@ -1135,25 +1130,19 @@ FilmMoment momentNow()
     return moment;
 }
 
-// The rays of a square of the picture. A lane of the card that is done with a ray goes on with the next one of its
-// square: rays differ much in how many steps they take, and with one ray for each lane most lanes stood and waited.
-// A square is ACROSS times ACROSS blocks of 8 by 8, each thread asks for the pieces for one ray in every block.
-// A function of the film may keep something in a `static` from one call to the next. That memory ends with the ray: 1
-// stored here keeps what every `static` holds when the thread starts, 2 brings it back. The words for it are added to the
-// finished SPIR-V, see `start_each_ray_anew` in src/spirv.rs of rendom-shader.
-static uint start_of_ray;
-groupshared uint waiting[64 * EACH];     // the rays that come into the box of the field, by their place in the square
-groupshared uint waiting_count;
-groupshared uint waiting_taken;
-groupshared float ends[64 * EACH];       // how far each ray goes at most: to the piece or plane it met
-
-// Where the ray `own` of a thread lies in its square; and where a place in a square lies in the picture.
-uint2 placeInSquare(uint own, uint2 thread) { return 8 * uint2(own % ACROSS, own / ACROSS) + thread; }
-uint2 placeInPicture(uint2 group, uint in_square) { return 8 * ACROSS * group + uint2(in_square % (8 * ACROSS), in_square / (8 * ACROSS)); }
-
-// Where a ray comes into the box of the field and leaves it.
-bool meetsField(Ray ray, float most, out float t, out float end)
+struct Marched
 {
+    bool hit;
+    bool started;
+    bool ran_out;
+    float t;
+};
+
+// Goes along the ray by the distance to the field until the sign changes, then finds the
+// place between the last two. So a hit is a place where the surface was really passed, not a place near it.
+Marched march(Ray ray, float most)
+{
+    Marched m = { false, false, false, 0.0 };
     float3 a = (params.field_low - ray.from) / ray.way, b = (params.field_high - ray.from) / ray.way;
     float3 near = min(a, b), far = max(a, b);
     for (uint i = 0; i < 3; i++)
@@ -1163,105 +1152,89 @@ bool meetsField(Ray ray, float most, out float t, out float end)
             near[i] = within ? -1e30 : 1e30;
             far[i] = 1e30;
         }
-    t = max(0.0, max(near.x, max(near.y, near.z)));
-    end = min(most, min(far.x, min(far.y, far.z)));
-    return t < end;
-}
+    float t = max(0.0, max(near.x, max(near.y, near.z)));
+    float end = min(most, min(far.x, min(far.y, far.z)));
+    if (t >= end) return m;
+    m.started = true;
 
-// The ray `own` of the thread waits for the walk, if it comes near the field.
-bool waitForWalk(Ray ray, float most, uint own, uint2 thread)
-{
-    float t, end;
-    if (!meetsField(ray, most, t, end)) return false;
-    uint2 place = placeInSquare(own, thread);
-    uint in_square = place.y * 8 * ACROSS + place.x, at;
-    InterlockedAdd(waiting_count, 1, at);
-    waiting[at] = in_square;
-    ends[in_square] = most;
-    return true;
-}
-
-// Goes along the ray by the distance to the field until the sign changes, then finds the
-// place between the last two. So a hit is a place where the surface was really passed, not a place near it.
-struct Walk
-{
-    uint asks;           // 0: the start, 1: a step, 2: a closer look
-    float ask;           // the place asked for next
-    float t, end, side, d, last, shortest, before;
-    uint i, k;
-    bool hit, ran_out;
-};
-
-Walk walkFrom(float t, float end)
-{
-    Walk w = { 0, t, t, end, 1.0, 0.0, 0.0, 0.0, t, 0, 0, false, false };
-    return w;
-}
-
-// Takes in the distance at `ask`. true: the ray is done, and `t` tells where it met something, if it did.
-// `any`: that it did is enough, and `t` is not looked for.
-bool walk(inout Walk w, Ray ray, float there, bool any)
-{
-    if (w.asks == 0)
+    FilmMoment moment = momentNow();
+    // The function of the film stands here once, though it is asked for three reasons: the driver writes out every place
+    // where it stands, and that took most of the time a film needed to start.
+    uint asks = 0;                      // 0: the start, 1: a step, 2: a closer look
+    float ask = t, side = 1.0, d = 0.0, last = 0.0, shortest = 0.0, before = t;
+    uint i = 0, k = 0;
+    [loop] while (true)
     {
-        if (there < 0.0 && w.t > 0.0)        // the field sticks out of its box: show it cut, not hollow
+        float there = fieldAt(ray.from + ray.way * ask, moment).distance;
+        if (asks == 0)
         {
-            w.hit = true;
-            return true;
-        }
-        w.side = there < 0.0 ? -1.0 : 1.0;   // a start inside looks for the way out
-        w.d = there * w.side;
-        w.asks = 1;
-    }
-    else
-    {
-        there *= w.side;
-        if (w.asks == 1)
-        {
-            w.d = there;
-            if (w.d < 0.0) { w.asks = 2; w.k = 0; }
+            if (there < 0.0 && t > 0.0)      // the field sticks out of its box: show it cut, not hollow
+            {
+                m.hit = true;
+                m.t = t;
+                return m;
+            }
+            side = there < 0.0 ? -1.0 : 1.0; // a start inside looks for the way out
+            d = there * side;
+            asks = 1;
         }
         else
         {
-            if (there < 0.0) { w.t = w.ask; w.d = there; } else { w.before = w.ask; w.last = there; }
-            w.k++;
+            there *= side;
+            if (asks == 1)
+            {
+                d = there;
+                if (d < 0.0) { asks = 2; k = 0; }
+            }
+            else
+            {
+                if (there < 0.0) { t = ask; d = there; } else { before = ask; last = there; }
+                k++;
+            }
+            if (asks == 2)
+            {
+                // after a long step, which only a field makes that promises too much, look closer
+                if (k < 24 && t - before > 5.0 * shortest) { ask = 0.5 * (before + t); continue; }
+                m.hit = true;
+                m.t = before + (t - before) * last / (last - d);     // the last bit is straight
+                return m;
+            }
+            i++;
         }
-        if (w.asks == 2)
-        {
-            // after a long step, which only a field makes that promises too much, look closer
-            if (!any && w.k < 24 && w.t - w.before > 5.0 * w.shortest) { w.ask = 0.5 * (w.before + w.t); return false; }
-            w.hit = true;
-            w.t = w.before + (w.t - w.before) * w.last / (w.last - w.d);     // the last bit is straight
-            return true;
-        }
-        w.i++;
+        if (i >= params.steps) break;
+        if (t >= end) return m;
+        before = t;
+        // At least a tenth of a pixel of a normal lens, and up to a whole one for a ray that
+        // runs along the surface for long. Only a corner thinner than this can be stepped over.
+        float patience = clamp(exp2((float(i) - 64.0) / 32.0), 1.0, 10.0);
+        last = d;
+        shortest = patience * max(1e-4, 3e-5 * (ray.travelled + t));
+        t = min(t + max(d, shortest), end);
+        ask = t;
     }
-    if (w.i >= params.steps)
-    {
-        if (w.t >= w.end) return true;
-        // Out of steps. Within some pixels of the surface it counts as met: a wrong hit there is
-        // less bad than a hole.
-        w.ran_out = true;
-        w.hit = w.d < 0.001 + 0.002 * (ray.travelled + w.t);
-        return true;
-    }
-    if (w.t >= w.end) return true;
-    w.before = w.t;
-    // At least a tenth of a pixel of a normal lens, and up to a whole one for a ray that
-    // runs along the surface for long. Only a corner thinner than this can be stepped over.
-    float patience = clamp(exp2((float(w.i) - 64.0) / 32.0), 1.0, 10.0);
-    w.last = w.d;
-    w.shortest = patience * max(1e-4, 3e-5 * (ray.travelled + w.t));
-    w.t = min(w.t + max(w.d, w.shortest), w.end);
-    w.ask = w.t;
-    return false;
+    if (t >= end) return m;
+    // Out of steps. Within some pixels of the surface it counts as met: a wrong hit there is
+    // less bad than a hole.
+    m.ran_out = true;
+    m.hit = d < 0.001 + 0.002 * (ray.travelled + t);
+    m.t = t;
+    return m;
 }
 
-// How far from a place on the field its normal is looked for, and the four corners of a tetrahedron there.
-float besideField(float3 place, float way_length)
+float3 fieldNormal(float3 place, float way_length)
 {
     float3 size = abs(place);
-    return max(max(5e-4, 1.5e-4 * way_length), 1e-5 * max(size.x, max(size.y, size.z)));
+    float e = max(max(5e-4, 1.5e-4 * way_length), 1e-5 * max(size.x, max(size.y, size.z)));
+    FilmMoment moment = momentNow();
+    float3 slope = float3(0.0);
+    // the corners of a tetrahedron; there are always more steps than four, but the driver cannot know it and write the
+    // function out four times
+    [loop] for (uint i = 0; i < min(4, params.steps); i++)
+    {
+        float3 to = float3((i & 1) != 0 ? 1.0 : -1.0, (i & 2) != 0 ? 1.0 : -1.0, i == 0 || i == 3 ? 1.0 : -1.0);
+        slope += to * fieldAt(place + to * e, moment).distance;
+    }
+    float length2 = dot(slope, slope);
+    return length2 > 0.0 ? slope / sqrt(length2) : float3(0, 0, 1);
 }
-float3 cornerWay(uint i) { return float3((i & 1) != 0 ? 1.0 : -1.0, (i & 2) != 0 ? 1.0 : -1.0, i == 0 || i == 3 ? 1.0 : -1.0); }
 #endif
