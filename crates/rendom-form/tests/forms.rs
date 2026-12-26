@@ -190,3 +190,33 @@ fn a_thin_edge_is_as_sharp_as_a_thick_one() {
     assert!(errors[1].0 < 0.02 * cell && errors[1].1.lost < 1e-3, "{errors:?}");
     assert!(errors[1].0 < 0.2 * errors[0].0, "{errors:?}");
 }
+
+/// A form with far more surface than the memory holds is refused with a way out, before the memory is full.
+#[test]
+fn a_bake_that_takes_too_much_memory_is_refused() {
+    // sheets of a third of a cell, two cells apart
+    let mut sheets = plain(|p| (p[2] - (p[2] * 0.5).round() * 2.0).abs() - 0.17);
+    let options = Options { fine: 0.125, ..Options::new(1.0) };
+    let error = bake(&mut sheets, [[-60.0; 3], [60.0; 3]], &options, &mut quiet).unwrap_err();
+    assert_eq!(error.code, "form.too_fine");
+    assert!(error.next.contains("--fine"), "{}", error.next);
+}
+
+/// A sheet that lies wholly between the corners of the grid: none is inside, but some are close. The small cells find it.
+#[test]
+fn a_sheet_between_the_corners_is_found() {
+    let (cell, half) = (0.1, [0.6, 0.5, 0.015]);
+    let mut worst = 0.0f32;
+    // the grid stays, the sheet goes through a whole cell
+    for step in 0..8 {
+        let z = 0.013 + cell * step as f32 / 8.0;
+        let mut form = plain(|p| {
+            let d: Vec3 = std::array::from_fn(|i| (p[i] - [0.0, 0.0, z][i]).abs() - half[i]);
+            d.iter().map(|x| x.max(0.0).powi(2)).sum::<f32>().sqrt() + d[0].max(d[1]).max(d[2]).min(0.0)
+        });
+        let baked = bake(&mut form, [[-1.0; 3], [1.0; 3]], &Options::new(cell), &mut quiet).unwrap();
+        assert_eq!(baked.mesh.open_edges(), 0);
+        worst = worst.max(baked.error.lost);
+    }
+    assert!(worst < 0.01, "{worst} of the sheet is lost");
+}
