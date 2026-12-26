@@ -18,6 +18,8 @@ pub struct Mesh {
     pub normals: Vec<Vec3>,
     /// Linear light, one for each corner, or none at all.
     pub colours: Vec<Vec3>,
+    /// `pattern_point` from the distance function, one for each corner, or none at all (`--pattern`).
+    pub patterns: Vec<Vec3>,
     /// Three corners for each triangle, against the clock seen from outside.
     pub corners: Vec<[u32; 3]>,
     /// For each corner: it closes the thing where another begins, or where its box ends.
@@ -67,6 +69,20 @@ pub(crate) fn fewer(mesh: &Mesh, keep: f32, turn: f32, cell: f32) -> Mesh {
     for (i, place) in mesh.places.iter().enumerate() {
         same.entry(place.map(f32::to_bits)).or_default().push(i as u32);
     }
+    // lock vertices sitting on a pattern_point jump so simplification never bridges across a band seam
+    if !mesh.patterns.is_empty() {
+        for group in same.values() {
+            if group.len() > 1 {
+                let first = mesh.patterns[group[0] as usize];
+                let jumps = group[1..].iter().any(|&i| pat_dist(first, mesh.patterns[i as usize]) > 0.05);
+                if jumps {
+                    for &i in group {
+                        stay[i as usize] = true;
+                    }
+                }
+            }
+        }
+    }
     for _ in 0..ROUNDS {
         let less = once(mesh, keep, &stay);
         let near = Near::new(&less, 2.0 * cell);
@@ -104,15 +120,29 @@ const ROUNDS: usize = 6;
 fn once(mesh: &Mesh, keep: f32, stay: &[bool]) -> Mesh {
     let indices: Vec<u32> = mesh.corners.as_flattened().to_vec();
     let places = VertexDataAdapter::new(bytemuck::cast_slice(&mesh.places), 12, 0).expect("three floats for each corner");
-    // a normal may be six degrees off, a colour a twentieth of the brightest one
+    // a normal may be six degrees off, a colour a twentieth of the brightest one, a pattern_point by keep
     let bright = mesh.colours.as_flattened().iter().copied().fold(1e-6, f32::max);
     let mut weights = vec![10.0 * keep; 3];
-    let values: Vec<f32> = match mesh.colours.is_empty() {
-        true => mesh.normals.as_flattened().to_vec(),
-        false => {
-            weights.extend([20.0 * keep / bright; 3]);
-            mesh.normals.iter().zip(&mesh.colours).flat_map(|(normal, colour)| normal.iter().chain(colour).copied()).collect()
+    if !mesh.colours.is_empty() {
+        weights.extend([20.0 * keep / bright; 3]);
+    }
+    if !mesh.patterns.is_empty() {
+        weights.extend([1.0; 3]);
+    }
+    let values: Vec<f32> = if mesh.colours.is_empty() && mesh.patterns.is_empty() {
+        mesh.normals.as_flattened().to_vec()
+    } else {
+        let mut out = Vec::with_capacity(mesh.places.len() * weights.len());
+        for i in 0..mesh.places.len() {
+            out.extend_from_slice(&mesh.normals[i]);
+            if !mesh.colours.is_empty() {
+                out.extend_from_slice(&mesh.colours[i]);
+            }
+            if !mesh.patterns.is_empty() {
+                out.extend_from_slice(&mesh.patterns[i]);
+            }
         }
+        out
     };
     let kept = meshopt::simplify_with_attributes_and_locks(
         &indices,
@@ -133,6 +163,48 @@ fn once(mesh: &Mesh, keep: f32, stay: &[bool]) -> Mesh {
     for (i, place) in mesh.places.iter().enumerate() {
         given.entry(key(*place)).or_default().push(i as u32);
     }
+    // For pattern-split seams, each pre-simplification corner keeps the unit edge wedges `(e1, e2)` of its
+    // incident triangles. Testing which corner's wedge contains `to_mid` selects the exact geometric side of the
+    // seam regardless of triangle length, tangential bias, or pattern_point jump direction.
+    let wedges: Vec<Vec<(Vec3, Vec3)>> = if !mesh.patterns.is_empty() {
+        let mut all = vec![Vec::new(); mesh.places.len()];
+        for tri in &mesh.corners {
+            let p = tri.map(|i| mesh.places[i as usize]);
+            for k in 0..3 {
+                let e1 = unit(sub(p[(k + 1) % 3], p[k]));
+                let e2 = unit(sub(p[(k + 2) % 3], p[k]));
+                if e1 != [0.0; 3] && e2 != [0.0; 3] {
+                    all[tri[k] as usize].push((e1, e2));
+                }
+            }
+        }
+        all
+    } else {
+        Vec::new()
+    };
+    // Returns `(strictly_inside_cone, cos_angle)` so strict interior hits beat boundary edge hits even on needle strips.
+    let wedge_fit = |u: Vec3, corner: u32| -> (bool, f32) {
+        wedges[corner as usize]
+            .iter()
+            .map(|&(e1, e2)| {
+                let d1 = dot(u, e1);
+                let d2 = dot(u, e2);
+                let c12 = dot(e1, e2);
+                let det = 1.0 - c12 * c12;
+                if det > 1e-6 {
+                    let a = (d1 - c12 * d2) / det;
+                    let b = (d2 - c12 * d1) / det;
+                    if a > 0.0 && b > 0.0 {
+                        let proj = unit(add(scale(e1, a), scale(e2, b)));
+                        return (true, dot(u, proj));
+                    }
+                }
+                (false, d1.max(d2))
+            })
+            .fold((false, f32::NEG_INFINITY), |best, cand| {
+                if (cand.0 && !best.0) || (cand.0 == best.0 && cand.1 > best.1) { cand } else { best }
+            })
+    };
     let mut less = Mesh::default();
     let mut there: HashMap<[u32; 3], Vec<u32>> = HashMap::new();
     let mut faces: Vec<([u32; 3], Vec3)> = kept
@@ -146,25 +218,78 @@ fn once(mesh: &Mesh, keep: f32, stay: &[bool]) -> Mesh {
         .collect();
     // the large ones first, so that a sliver finds the sides that are there
     faces.sort_by(|a, b| dot(b.1, b.1).total_cmp(&dot(a.1, a.1)));
+    let keep_safe = keep.max(1e-9);
     for (three, normal) in faces {
         let flat = unit(normal);
-        less.corners.push(three.map(|old| {
-            let place = mesh.places[old as usize];
-            let own = there.entry(key(place)).or_default();
+        let [pa, pb, pc] = three.map(|i| mesh.places[i as usize]);
+        let longest_sq = [sub(pb, pa), sub(pc, pb), sub(pa, pc)]
+            .into_iter()
+            .map(|e| dot(e, e))
+            .fold(0.0f32, f32::max);
+        // a needle along an edge (altitude < 0.25*keep or 2*area < 1e-3*keep^2) has an accidental geometric normal
+        let sliver = dot(normal, normal) < (0.25 * keep_safe).powi(2) * longest_sq
+            || dot(normal, normal).sqrt() < 1e-3 * keep_safe * keep_safe;
+        let tri_mid = scale(add(pa, add(pb, pc)), 1.0 / 3.0);
+        let mut best_from = [0u32; 3];
+        let mut best_n = [[0.0f32; 3]; 3];
+        if !mesh.patterns.is_empty() {
             let normal_of = |i: u32| mesh.normals[i as usize];
             let like = |a: &u32, b: &u32| dot(normal_of(*a), flat).total_cmp(&dot(normal_of(*b), flat));
-            let from = given[&key(place)].iter().copied().max_by(like).unwrap_or(old);
-            let best = normal_of(from);
-            // a strip along an edge, thinner than what may move, looks like the side it belongs to
-            let best = if dot(best, flat) < 0.5 { flat } else { best };
-            let known = own.iter().copied().find(|i| dot(less.normals[*i as usize], best) > 0.999);
-            // no larger triangle has this side, so it is none
-            let sliver = dot(normal, normal).sqrt() < 1e-3 * keep.max(1e-9);
-            let known = known.or_else(|| own.first().copied().filter(|_| sliver));
+            for (k, &old) in three.iter().enumerate() {
+                let place = mesh.places[old as usize];
+                let cands = &given[&key(place)];
+                let has_pat_split = cands.len() > 1
+                    && cands[1..].iter().any(|&c| pat_dist(mesh.patterns[cands[0] as usize], mesh.patterns[c as usize]) > 0.05);
+                let from = if has_pat_split {
+                    let to_mid = unit(sub(tri_mid, place));
+                    let on_face = |c: &u32| dot(normal_of(*c), flat) > 0.906;
+                    let any_face = cands.iter().any(on_face);
+                    cands
+                        .iter()
+                        .copied()
+                        .filter(|c| !any_face || on_face(c))
+                        .max_by(|a, b| {
+                            let (ia, sa) = wedge_fit(to_mid, *a);
+                            let (ib, sb) = wedge_fit(to_mid, *b);
+                            ia.cmp(&ib).then_with(|| {
+                                if (sa - sb).abs() > 1e-6 { sa.total_cmp(&sb) } else { like(a, b) }
+                            })
+                        })
+                        .unwrap_or(old)
+                } else {
+                    cands.iter().copied().max_by(like).unwrap_or(old)
+                };
+                best_from[k] = from;
+                best_n[k] = normal_of(from);
+            }
+        } else {
+            for (k, &old) in three.iter().enumerate() {
+                let place = mesh.places[old as usize];
+                let normal_of = |i: u32| mesh.normals[i as usize];
+                let like = |a: &u32, b: &u32| dot(normal_of(*a), flat).total_cmp(&dot(normal_of(*b), flat));
+                let from = given[&key(place)].iter().copied().max_by(like).unwrap_or(old);
+                best_from[k] = from;
+                best_n[k] = normal_of(from);
+            }
+        }
+        let flat_corners = best_n.iter().filter(|n| dot(**n, flat) > 0.985).count();
+        less.corners.push(std::array::from_fn(|k| {
+            let old = three[k];
+            let from = best_from[k];
+            let place = mesh.places[old as usize];
+            let own = there.entry(key(place)).or_default();
+            // 0.85 (31.8 deg): separates a 45-degree chamfer normal (0.707) leaked onto a flat face (other two corners flat) from smooth curvature
+            let leaked = flat_corners >= 2 && dot(best_n[k], flat) < 0.85;
+            let best = if !sliver && (dot(best_n[k], flat) < 0.5 || leaked) { flat } else { best_n[k] };
+            let pat = mesh.patterns.get(from as usize).copied();
+            let same_pat = |i: u32| pat.is_none_or(|p| pat_dist(less.patterns[i as usize], p) < 1e-4);
+            let known = own.iter().copied().find(|i| dot(less.normals[*i as usize], best) > 0.9998 && same_pat(*i));
+            let known = known.or_else(|| own.iter().copied().find(|i| same_pat(*i)).filter(|_| sliver));
             known.unwrap_or_else(|| {
                 less.places.push(place);
                 less.normals.push(best);
                 less.colours.extend(mesh.colours.get(from as usize));
+                less.patterns.extend(pat);
                 less.cut.push(mesh.cut[old as usize]);
                 own.push(less.places.len() as u32 - 1);
                 less.places.len() as u32 - 1
@@ -179,26 +304,136 @@ fn unit(v: Vec3) -> Vec3 {
     if long > 1e-12 { scale(v, 1.0 / long) } else { [0.0; 3] }
 }
 
-/// Asks the function for the normals. A little way into each triangle it is known on which side of an edge one stands.
-pub(crate) fn with_normals(form: &mut dyn Form, surface: &Surface, cell: f32) -> Result<Mesh, Error> {
+fn pat_dist(a: Vec3, b: Vec3) -> f32 {
+    let d = sub(a, b);
+    dot(d, d).sqrt()
+}
+
+/// True when two `pattern_point` values jump discontinuously (e.g. a band index `k` or `10 * who`) rather than
+/// varying smoothly over the distance `d_world` between their probe positions.
+/// Assumes metre-scale `pattern_point` (`|grad| <= 8`, discrete jumps `> 0.05`; smaller normalized steps are not split).
+fn pat_jumps(a: Vec3, b: Vec3, pa: Vec3, pb: Vec3) -> bool {
+    pat_dist(a, b) > 8.0 * pat_dist(pa, pb) + 0.05
+}
+
+/// Asks the function for the normals (and optional `pattern_point`). A little way into each triangle it is known on
+/// which side of an edge or pattern jump one stands.
+pub(crate) fn with_normals(
+    form: &mut dyn Form,
+    surface: &Surface,
+    pattern: Option<crate::Patterner>,
+    cell: f32,
+) -> Result<Mesh, Error> {
     let fine = surface.fine;
     let place = |corner: u32| surface.places[corner as usize];
     let (mut faces, mut areas) = (Vec::new(), Vec::new());
     let mut into = Vec::new();
+    let mut into_pat = Vec::new();
+    let want_pat = pattern.is_some();
     for corners in &surface.corners {
         let [a, b, c] = corners.map(place);
         let normal = cross(sub(b, a), sub(c, a));
         faces.push(unit(normal));
         areas.push(0.5 * dot(normal, normal).sqrt());
+        let cell_here = if surface.sizes.is_empty() {
+            cell
+        } else {
+            corners.iter().map(|i| surface.sizes[*i as usize]).fold(f32::MAX, f32::min)
+        };
         let middle = scale(add(a, add(b, c)), 1.0 / 3.0);
+        let pat_step = (0.05 * cell_here).min(0.002);
         for at in [a, b, c] {
             let way = sub(middle, at);
             let long = dot(way, way).sqrt();
-            into.push(add(at, scale(way, (0.35 * cell / long.max(1e-9)).min(0.6))));
+            into.push(add(at, scale(way, (0.35 * cell_here / long.max(1e-9)).min(0.6))));
+            if want_pat {
+                into_pat.push(add(at, scale(way, (pat_step / long.max(1e-9)).min(0.35))));
+            }
         }
     }
     let flat: Vec<Vec3> = faces.iter().flat_map(|flat| [*flat; 3]).collect();
     let of_corners = normals(form, &into, &flat, cell, fine)?;
+    let (mut pat_corners, pat_places, pat_rejected) = if let Some(ask_pat) = pattern {
+        let n_into = into_pat.len();
+        let mut ask = Vec::with_capacity(n_into + surface.places.len());
+        ask.extend_from_slice(&into_pat);
+        ask.extend_from_slice(&surface.places);
+        let all = ask_pat(&ask)?;
+        let mut pc = all[..n_into].to_vec();
+        let pp = all[n_into..].to_vec();
+        // For coarse edges (length > 0.02 m) whose pattern_point varies by > 0.05, query the edge midpoint
+        // in one batch: a smooth linear pattern matches the midpoint mean, whereas a step jump deviates by ~0.5*|jump|.
+        let mut mid_edges: Vec<(usize, usize, usize)> = Vec::new();
+        let mut mid_places: Vec<Vec3> = Vec::new();
+        for f in 0..surface.corners.len() {
+            let base = 3 * f;
+            for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+                if pat_dist(into_pat[base + i], into_pat[base + j]) > 0.02
+                    && pat_dist(pc[base + i], pc[base + j]) > 0.05
+                {
+                    mid_edges.push((f, i, j));
+                    mid_places.push(scale(add(into_pat[base + i], into_pat[base + j]), 0.5));
+                }
+            }
+        }
+        let mut coarse_jump: HashMap<(usize, usize, usize), bool> = HashMap::new();
+        if !mid_places.is_empty() {
+            let mid_pats = ask_pat(&mid_places)?;
+            for ((f, i, j), mp) in mid_edges.into_iter().zip(mid_pats) {
+                let base = 3 * f;
+                let linear = scale(add(pc[base + i], pc[base + j]), 0.5);
+                coarse_jump.insert((f, i, j), pat_dist(mp, linear) > 0.05);
+            }
+        }
+        // When a straddling triangle snaps corner `bad` to `src`, remember the rejected pattern at `bad`
+        // so vertex clustering never merges this snapped corner back with neighbors on the rejected side.
+        let mut rejected: Vec<Option<Vec3>> = vec![None; n_into];
+        for f in 0..surface.corners.len() {
+            let base = 3 * f;
+            let ps = [pc[base], pc[base + 1], pc[base + 2]];
+            let qs = [into_pat[base], into_pat[base + 1], into_pat[base + 2]];
+            let jump = |i: usize, j: usize| {
+                if let Some(&j_flag) = coarse_jump.get(&(f, i, j)) {
+                    j_flag
+                } else {
+                    pat_dist(ps[i], ps[j]) > 4.0 * pat_dist(qs[i], qs[j]) + 0.05
+                }
+            };
+            let (j01, j12, j20) = (jump(0, 1), jump(1, 2), jump(2, 0));
+            if j01 || j12 || j20 {
+                let pick = |bad: usize, a: usize, b: usize| {
+                    if pat_dist(qs[bad], qs[a]) <= pat_dist(qs[bad], qs[b]) { a } else { b }
+                };
+                if !j01 && j12 && j20 {
+                    let src = pick(2, 0, 1);
+                    rejected[base + 2] = Some(ps[2]);
+                    pc[base + 2] = ps[src];
+                    into_pat[base + 2] = qs[src];
+                } else if !j12 && j01 && j20 {
+                    let src = pick(0, 1, 2);
+                    rejected[base] = Some(ps[0]);
+                    pc[base] = ps[src];
+                    into_pat[base] = qs[src];
+                } else if !j20 && j01 && j12 {
+                    let src = pick(1, 0, 2);
+                    rejected[base + 1] = Some(ps[1]);
+                    pc[base + 1] = ps[src];
+                    into_pat[base + 1] = qs[src];
+                } else {
+                    // all three jumped: pin all three to the first corner so no midpoint value is invented
+                    rejected[base + 1] = Some(ps[1]);
+                    rejected[base + 2] = Some(ps[2]);
+                    pc[base + 1] = ps[0];
+                    pc[base + 2] = ps[0];
+                    into_pat[base + 1] = qs[0];
+                    into_pat[base + 2] = qs[0];
+                }
+            }
+        }
+        (pc, pp, rejected)
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
+    };
     let mut flat = vec![[0.0; 3]; surface.places.len()];
     for ((corners, face), area) in surface.corners.iter().zip(&faces).zip(&areas) {
         corners.iter().for_each(|i| flat[*i as usize] = add(flat[*i as usize], scale(*face, *area)));
@@ -224,40 +459,94 @@ pub(crate) fn with_normals(form: &mut dyn Form, surface: &Surface, cell: f32) ->
             })
             .collect();
         let mut sides: Vec<Vec3> = Vec::new();
-        let mut weights: Vec<f32> = Vec::new();
+        let mut max_areas: Vec<f32> = Vec::new();
         let mut of = Vec::new();
         // the large ones first: they have asked farthest from the edges
         let mut seeds: Vec<Vec3> = Vec::new();
+        let mut pat_seeds: Vec<(Vec3, Vec3, Option<Vec3>)> = Vec::new();
+        // (weighted_sum, total_weight, has_unsnapped) so snapped straddling corners never shift an unsnapped cluster's value
+        let mut pat_sums: Vec<(Vec3, f32, bool)> = Vec::new();
         let area = |n: &usize| areas[own[*n].0 as usize];
+        let is_snapped = |n: &usize| want_pat && pat_rejected[3 * own[*n].0 as usize + own[*n].1 as usize].is_some();
         let mut order: Vec<usize> = (0..own.len()).collect();
-        order.sort_by(|a, b| area(b).total_cmp(&area(a)));
+        order.sort_by(|a, b| is_snapped(a).cmp(&is_snapped(b)).then_with(|| area(b).total_cmp(&area(a))));
         of.resize(own.len(), 0);
+        let pair_jumps = |a: Vec3, pa: Vec3, rej_a: Option<Vec3>, b: Vec3, pb: Vec3, rej_b: Option<Vec3>| -> bool {
+            if rej_a.is_some_and(|r| pat_dist(b, r) <= 0.08) || rej_b.is_some_and(|r| pat_dist(a, r) <= 0.08) {
+                return true;
+            }
+            pat_jumps(a, b, pa, pb)
+        };
         for n in order {
             let normal = normals[n];
-            // 25 degrees
-            let near = seeds.iter().position(|seed| dot(*seed, normal) > 0.906);
+            let idx = 3 * own[n].0 as usize + own[n].1 as usize;
+            // 25 degrees: separates sharp bevels/creases (e.g. a 45-degree chamfer) from smooth curvature across one cell;
+            // a pattern_point jump splits the vertex like a crease even on a flat face
+            let near = seeds.iter().enumerate().position(|(s, seed)| {
+                dot(*seed, normal) > 0.906
+                    && (!want_pat
+                        || !pair_jumps(
+                            pat_seeds[s].0,
+                            pat_seeds[s].1,
+                            pat_seeds[s].2,
+                            pat_corners[idx],
+                            into_pat[idx],
+                            pat_rejected[idx],
+                        ))
+            });
             let side = near.unwrap_or_else(|| {
                 seeds.push(normal);
                 sides.push([0.0; 3]);
-                weights.push(0.0);
+                max_areas.push(0.0);
+                if want_pat {
+                    pat_seeds.push((pat_corners[idx], into_pat[idx], pat_rejected[idx]));
+                    pat_sums.push(([0.0; 3], 0.0, false));
+                }
                 sides.len() - 1
             });
-            let weight = area(&n).min(cell * cell) + 1e-4 * fine * fine;
-            // what is more than 8 degrees off belongs to it, but does not turn it
-            if dot(seeds[side], normal) > 0.99 {
+            let face_area = area(&n);
+            let weight = face_area.min(cell * cell) + 1e-4 * fine * fine;
+            // 5 degrees: separates flat-face samples from edge-straddling bisector samples so bisectors do not tilt a face normal
+            // (on a curved rim meeting a sharp crease, normals > 5 deg from the largest triangle are also excluded)
+            if dot(seeds[side], normal) > 0.996 {
                 sides[side] = add(sides[side], scale(normal, weight));
             }
-            weights[side] += weight;
+            if want_pat {
+                let unsnapped = pat_rejected[idx].is_none();
+                if unsnapped && !pat_sums[side].2 {
+                    pat_sums[side] = (scale(pat_corners[idx], weight), weight, true);
+                } else if unsnapped || !pat_sums[side].2 {
+                    pat_sums[side].0 = add(pat_sums[side].0, scale(pat_corners[idx], weight));
+                    pat_sums[side].1 += weight;
+                }
+            }
+            max_areas[side] = max_areas[side].max(face_area);
             of[n] = side;
         }
-        // a side that only slivers have seen joins the one it is most alike
-        let most = weights.iter().copied().fold(0.0, f32::max);
-        let light = |side: usize| weights[side] < 0.03 * most;
+        // only a side made wholly of slivers joins the one it is most alike (never across a pattern jump);
+        // a real chamfer beside a big wall keeps its own normal
+        let sliver_limit = 0.02 * fine * fine;
+        let any_real = max_areas.iter().any(|a| *a >= sliver_limit);
+        let light = |side: usize| any_real && max_areas[side] < sliver_limit;
         let to: Vec<usize> = (0..sides.len())
             .map(|side| {
-                let others = (0..sides.len()).filter(|other| !light(*other));
+                if !light(side) {
+                    return side;
+                }
+                let others = (0..sides.len()).filter(|other| {
+                    !light(*other)
+                        && (!want_pat
+                            || !pair_jumps(
+                                pat_seeds[*other].0,
+                                pat_seeds[*other].1,
+                                pat_seeds[*other].2,
+                                pat_seeds[side].0,
+                                pat_seeds[side].1,
+                                pat_seeds[side].2,
+                            ))
+                });
                 let like = |other: &usize| dot(unit(sides[*other]), unit(sides[side]));
-                if light(side) { others.max_by(|a, b| like(a).total_cmp(&like(b))).unwrap_or(side) } else { side }
+                others.max_by(|a, b| like(a).total_cmp(&like(b))).unwrap_or(side)
             })
             .collect();
         let used: Vec<usize> = (0..sides.len()).filter(|side| to[*side] == *side).collect();
@@ -265,24 +554,36 @@ pub(crate) fn with_normals(form: &mut dyn Form, surface: &Surface, cell: f32) ->
         let mut sides: Vec<Vec3> = used.iter().map(|side| sides[*side]).collect();
         if sides.len() == 1 && !surface.cut[at] {
             let there = unit(of_places[at]);
-            // It counts on a bend, where the triangles around look different ways. Where they all look one way and the corner
-            // another, an edge is near.
+            // It counts on a bend, where the triangles around look different ways. On a flat face the interior samples are exact.
             let bend = normals.iter().zip(own).filter(|(_, (face, _))| areas[*face as usize] > 0.05 * fine * fine);
             let bend = bend.map(|(normal, _)| dot(*normal, unit(sides[0]))).fold(1.0, f32::min);
-            if dot(there, unit(sides[0])) > bend.max(0.8) - 1e-3 {
+            if bend < 0.998 && dot(there, unit(sides[0])) > bend.max(0.8) {
                 sides[0] = there;
             }
         }
         let first = mesh.places.len() as u32;
-        for side in sides {
+        for (slot, side) in sides.into_iter().enumerate() {
             mesh.places.push(surface.places[at]);
             mesh.normals.push(unit(side));
+            if want_pat {
+                let orig = used[slot];
+                let mean = scale(pat_sums[orig].0, 1.0 / pat_sums[orig].1.max(1e-20));
+                let exact = pat_places[at];
+                // use exact corner value when it lies on this side of any jump; otherwise keep this side's interior mean
+                let pat = if !pair_jumps(exact, surface.places[at], None, pat_seeds[orig].0, pat_seeds[orig].1, pat_seeds[orig].2) {
+                    exact
+                } else {
+                    mean
+                };
+                mesh.patterns.push(pat);
+            }
             mesh.cut.push(surface.cut[at]);
         }
         for ((face, k), side) in own.iter().zip(of) {
             mesh.corners[*face as usize][*k as usize] = first + side as u32;
         }
     }
+    let _ = &mut pat_corners;
     if fine < cell {
         calm(&mut mesh, 0.5 * cell);
     }
@@ -308,10 +609,21 @@ fn calm(mesh: &mut Mesh, small: f32) {
         }
     }
     stays.iter_mut().zip(&mesh.cut).for_each(|(stays, cut)| *stays |= cut);
+    // corners sitting on a crease (more than one normal at the same place) never smooth
+    let mut counts: HashMap<[u32; 3], u32> = HashMap::new();
+    for place in &mesh.places {
+        *counts.entry(place.map(f32::to_bits)).or_default() += 1;
+    }
+    for (stay, place) in stays.iter_mut().zip(&mesh.places) {
+        if counts[&place.map(f32::to_bits)] > 1 {
+            *stay = true;
+        }
+    }
     for _ in 0..10 {
         let old = &mesh.normals;
         let mean = |i: usize| {
-            let near = around[i].iter().map(|k| old[*k as usize]).filter(|normal| dot(*normal, old[i]) > 0.94);
+            // 10 degrees: separates fine-cell surface noise/weave from real bends so smoothing never rounds across a fold or crease
+            let near = around[i].iter().map(|k| old[*k as usize]).filter(|normal| dot(*normal, old[i]) > 0.985);
             unit(near.fold(scale(old[i], 2.0), add))
         };
         mesh.normals = (0..old.len()).into_par_iter().map(|i| if stays[i] { old[i] } else { mean(i) }).collect();

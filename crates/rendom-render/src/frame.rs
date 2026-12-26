@@ -52,6 +52,7 @@ pub(crate) struct Full<'a> {
     layers: Kernel,
     shaders: Vec<(String, Digest)>,
     costs: Vec<Cost>,
+    warnings: Vec<rendom_shader::Diagnostic>,
     kernels: Vec<Kernel>,
     waited: Duration,
     caches: Vec<Bake>,
@@ -135,6 +136,7 @@ impl<'a> Full<'a> {
             layers,
             shaders: shaders.files(),
             costs: shaders.costs(),
+            warnings: shaders.warnings().to_vec(),
             kernels: shaders.kernels(),
             waited,
             caches: baked.bakes().to_vec(),
@@ -155,6 +157,11 @@ impl<'a> Full<'a> {
     /// What each shader has cost at the start, and how long all of them took together, side by side.
     pub fn costs(&self) -> (&[Cost], Duration) {
         (&self.costs, self.waited)
+    }
+
+    /// Shader warnings the author should see (such as an unset `static` array).
+    pub fn warnings(&self) -> &[rendom_shader::Diagnostic] {
+        &self.warnings
     }
 
     /// The stored simulations in use, for [`crate::FrameInputs::caches`].

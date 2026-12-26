@@ -227,6 +227,8 @@ pub struct Now {
     meshes: Option<[BufferId; 6]>,
     /// What pictures cut out of them, as in world.slang.
     cuts: Option<[BufferId; 4]>,
+    /// Baked `pattern_point` of meshes that carry `_RENDOM_PATTERN`.
+    patterns: Option<[BufferId; 2]>,
     skins: bool,
     /// The forms of those that change with time.
     forms_of: Option<Arc<Meshes>>,
@@ -368,16 +370,26 @@ fn with_skins(trace: ShaderSource, skins: bool) -> ShaderSource {
     }
 }
 
+fn with_patterns(trace: ShaderSource, patterns: bool) -> ShaderSource {
+    match patterns {
+        false => trace,
+        true => trace.define("PATTERNS", 1),
+    }
+}
+
 /// The passes of a film that has these things. `meshes`: are there some, and do pictures cut something out of them?
 ///
 /// `bits`: those of a body in the row of a hit in a copy, 0 without copies.
-fn sources(field: Option<&Field>, shapes: bool, words: bool, meshes: Option<bool>, skins: bool, bits: u32) -> Result<[ShaderSource; 7]> {
+fn sources(field: Option<&Field>, shapes: bool, words: bool, meshes: Option<bool>, patterns: bool, skins: bool, bits: u32) -> Result<[ShaderSource; 7]> {
     let source = |name: &str| ShaderSource::file(format!("{SLANG_FOLDER}/{name}.slang"));
     let plain = |name: &str| source(name).include_dir(rendom_core::SLANG_FOLDER);
+    let trace = with_field(source("trace"), field)?;
+    let trace = with_skins(trace, meshes.is_some() && skins);
+    let trace = with_patterns(trace, meshes.is_some() && patterns);
     let sources = [
         plain("instances").define("LANDED", 0),
         plain("instances").define("LANDED", 1),
-        with_skins(with_field(source("trace"), field)?, meshes.is_some() && skins),
+        trace,
         with_field(source("shadow"), field)?,
         with_field(source("layers"), field)?,
         plain("mask"),
@@ -425,7 +437,8 @@ impl Geometry {
         let copies = Copies::new(gpu, world, meshes.as_deref())?;
         let bits = copies.as_ref().map_or(0, |c| c.bits);
         let words = bodies.as_ref().is_some_and(|bodies| bodies.words.is_some());
-        let mut sources = sources(world.field.as_ref(), bodies.is_some(), words, meshes.as_ref().map(|m| m.cuts().is_some()), world.skins, bits)?;
+        let patterns = meshes.as_ref().is_some_and(|m| m.patterns().is_some());
+        let mut sources = sources(world.field.as_ref(), bodies.is_some(), words, meshes.as_ref().map(|m| m.cuts().is_some()), patterns, world.skins, bits)?;
         if bodies.as_ref().is_some_and(|bodies| bodies.forms.is_some()) {
             for source in &mut sources[2..4] {
                 *source = with_forms(source.clone(), &world.forms)?;
@@ -717,6 +730,7 @@ impl Geometry {
             forms,
             meshes,
             cuts: self.meshes.as_ref().and_then(|m| Some(m.cuts()?.each_ref().map(|b| g.buffer(b)))),
+            patterns: self.meshes.as_ref().and_then(|m| Some(m.patterns()?.each_ref().map(|b| g.buffer(b)))),
             skins: self.skins,
             forms_of: self.meshes.clone(),
             copies,
@@ -1005,6 +1019,11 @@ impl Now {
         if let Some(skins) = skins {
             pass = pass.write("skins", skins);
         }
+        if let Some(patterns) = self.patterns {
+            for (name, buffer) in meshes::PATTERN_NAMES.into_iter().zip(patterns) {
+                pass = pass.read(name, buffer);
+            }
+        }
         if let Some(known) = known {
             pass = pass.read("before", known);
         }
@@ -1148,11 +1167,17 @@ mod tests {
         let company = [(false, false), (true, false), (true, true)];
         for ((shapes, words), meshes) in company.into_iter().flat_map(|c| [None, Some(false), Some(true)].map(|m| (c, m))) {
             for bits in [0, 7] {
-                let all = sources(None, shapes, words, meshes, meshes.is_some(), bits).unwrap();
+                let all = sources(None, shapes, words, meshes, false, meshes.is_some(), bits).unwrap();
                 // the last one is only for copies
                 for source in &all[..if bits > 0 { 7 } else { 6 }] {
                     if let Err(error) = compiler.compile(source) {
                         panic!("shapes {shapes}, words {words}, meshes {meshes:?}, copies {bits}: {error}");
+                    }
+                }
+                if meshes.is_some() {
+                    let with_pat = sources(None, shapes, words, meshes, true, true, bits).unwrap();
+                    if let Err(error) = compiler.compile(&with_pat[2]) {
+                        panic!("shapes {shapes}, words {words}, meshes {meshes:?}, patterns true, copies {bits}: {error}");
                     }
                 }
             }

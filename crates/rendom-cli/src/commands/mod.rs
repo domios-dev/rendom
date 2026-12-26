@@ -12,7 +12,7 @@ mod draw;
 mod drawn;
 mod export;
 mod film;
-mod form;
+pub(crate) mod form;
 mod job;
 pub(crate) mod knobs;
 mod probe;

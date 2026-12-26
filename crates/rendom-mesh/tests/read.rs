@@ -455,3 +455,26 @@ fn only_triangles_with_an_edge_stay_cut_out() {
         assert_eq!(file(&spans, clear).unwrap().triangles.len(), left);
     }
 }
+
+/// `_RENDOM_PATTERN` round-trips verbatim (no glTF Y-up rotation), and meshes without it carry empty `patterns`.
+#[test]
+fn pattern_attribute_round_trips_verbatim_and_is_empty_when_absent() {
+    let mut plain_data = Data::default();
+    let p_plain = body(&mut plain_data);
+    let plain_bytes = plain_data.glb(json!({ "nodes": [{ "mesh": 0 }], "meshes": [{ "primitives": [p_plain] }] }));
+    let plain = Mesh::of(&plain_bytes).unwrap();
+    assert!(plain.patterns.is_empty(), "absent _RENDOM_PATTERN must leave patterns empty");
+
+    let mut data = Data::default();
+    let places = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let normals = [[0.0, 0.0, 1.0]; 3];
+    let want_pat = [[10.5, -2.25, 3.0], [20.5, 4.75, 1.0], [0.125, 99.0, 2.0]];
+    let (pos, nrm, pat, idx) = (data.floats(&places), data.floats(&normals), data.floats(&want_pat), data.list(&[0, 1, 2]));
+    let bytes = data.glb(json!({
+        "nodes": [{ "mesh": 0 }],
+        "meshes": [{ "primitives": [{ "attributes": { "POSITION": pos, "NORMAL": nrm, "_RENDOM_PATTERN": pat }, "indices": idx }] }],
+    }));
+    let mesh = Mesh::of(&bytes).unwrap();
+    assert_eq!(mesh.patterns.len(), mesh.corners.len());
+    assert_eq!(mesh.patterns, want_pat, "_RENDOM_PATTERN must not be rotated or altered");
+}

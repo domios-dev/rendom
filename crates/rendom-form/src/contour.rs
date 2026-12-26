@@ -18,15 +18,29 @@ const MOST: usize = 8_000_000;
 /// The same in blocks: one that the surface goes through has some 80 of these places.
 const MOST_BLOCKS: usize = MOST / 80;
 
-fn too_many(cell: f32, small: bool) -> Error {
+/// Places asked of the function in one batch, so temporary buffers stay around 16 MB.
+pub(crate) const ASK_CHUNK: usize = 131_072;
+
+pub(crate) fn ask_chunked(form: &mut dyn Form, places: &[Vec3]) -> Result<Vec<Said>, Error> {
+    if places.len() <= ASK_CHUNK {
+        return form.ask(places);
+    }
+    let mut all = Vec::with_capacity(places.len());
+    for part in places.chunks(ASK_CHUNK) {
+        all.extend(form.ask(part)?);
+    }
+    Ok(all)
+}
+
+pub(crate) fn too_many(cell: f32, small: bool) -> Error {
     let (what, next) = match small {
         true => ("small cells", "take a larger --fine or a larger --cell, or bake it in parts with --box"),
         false => ("cells", "take a larger --cell, or bake it in parts with --box"),
     };
-    Error::new(Failure::Refused, "form.too_fine", format!("the surface goes through too many {what} of {cell} m: this would take more than 8 GB"), next)
+    Error::new(Failure::Refused, "form.too_fine", format!("the surface goes through too many {what} of {cell} m: this would take more than 2.4 GB"), next)
 }
 
-type Cell = [i32; 3];
+pub(crate) type Cell = [i32; 3];
 
 /// Triangles without normals.
 #[derive(Debug, Clone, Default)]
@@ -37,6 +51,8 @@ pub struct Surface {
     pub corners: Vec<[u32; 3]>,
     /// The corner lies where the thing was cut off, by its box or by another thing that begins there.
     pub cut: Vec<bool>,
+    /// Side of the cell each corner came from, in metres (empty when uniform).
+    pub(crate) sizes: Vec<f32>,
     /// Places on the function's surface that were found on the way: for the measure.
     pub(crate) found: Vec<Vec3>,
     /// The middles of all blocks of 8 cells that the function calls near to a surface, whether one was found or not.
@@ -53,17 +69,23 @@ pub(crate) fn inside(said: Said) -> bool {
 pub(crate) fn slopes(form: &mut dyn Form, places: &[Vec3], step: f32) -> Result<Vec<Vec3>, Error> {
     const TO: [Vec3; 4] = [[1.0, -1.0, -1.0], [-1.0, -1.0, 1.0], [-1.0, 1.0, -1.0], [1.0, 1.0, 1.0]];
     let step_at = |place: &Vec3| place.iter().fold(step, |most, x| most.max(3e-5 * x.abs()));
-    let around = places.iter().flat_map(|place| {
-        let step = step_at(place);
-        TO.map(|to| add(*place, scale(to, step)))
-    });
-    let around: Vec<Vec3> = around.collect();
-    let said = form.ask(&around)?;
-    let one = |(four, place): (&[Said], &Vec3)| {
-        let sum = four.iter().zip(TO).fold([0.0; 3], |sum, (said, to)| add(sum, scale(to, said.distance)));
-        scale(sum, 0.25 / step_at(place))
-    };
-    Ok(said.chunks(4).zip(places).map(one).collect())
+    let mut out = Vec::with_capacity(places.len());
+    // process in chunks so the 4x probe buffer stays small (~16 MB)
+    for chunk in places.chunks(ASK_CHUNK / 4) {
+        let around: Vec<Vec3> = chunk
+            .iter()
+            .flat_map(|place| {
+                let step = step_at(place);
+                TO.map(|to| add(*place, scale(to, step)))
+            })
+            .collect();
+        let said = form.ask(&around)?;
+        for (four, place) in said.chunks(4).zip(chunk) {
+            let sum = four.iter().zip(TO).fold([0.0; 3], |sum, (said, to)| add(sum, scale(to, said.distance)));
+            out.push(scale(sum, 0.25 / step_at(place)));
+        }
+    }
+    Ok(out)
 }
 
 /// The normals at places on the surface, as they are seen. `flat`: which way the triangle there looks.
@@ -74,25 +96,33 @@ pub(crate) fn slopes(form: &mut dyn Form, places: &[Vec3], step: f32) -> Result<
 ///   A wide one does not, but sees around an edge; so it counts where both agree.
 pub(crate) fn normals(form: &mut dyn Form, places: &[Vec3], flat: &[Vec3], cell: f32, fine: f32) -> Result<Vec<Vec3>, Error> {
     let far = places.iter().flatten().fold(0.0f32, |most, x| most.max(x.abs()));
-    let wide = (0.05 * cell).max(1.2e-4 * far).min(0.4 * cell);
+    let wide_step = (0.05 * cell).max(1.2e-4 * far).min(0.4 * cell);
     let mut best: Vec<Vec3> = vec![[0.0; 3]; places.len()];
+    let chunk_len = ASK_CHUNK / 4;
     for side in [-0.06, 0.06] {
-        let beside: Vec<Vec3> = places.iter().zip(flat).map(|(place, flat)| add(*place, scale(*flat, side * fine))).collect();
-        let narrow = slopes(form, &beside, 0.02 * fine)?;
-        let wide = slopes(form, &beside, wide)?;
-        for (((best, narrow), wide), flat) in best.iter_mut().zip(narrow).zip(wide).zip(flat) {
-            let (narrow, wide) = (unit(narrow), unit(wide));
-            // 6 degrees
-            let one = if dot(narrow, wide) > 0.9945 { wide } else { narrow };
-            if *best == [0.0; 3] || dot(one, *flat) > dot(*best, *flat) {
-                *best = one;
+        for start in (0..places.len()).step_by(chunk_len) {
+            let end = (start + chunk_len).min(places.len());
+            let beside: Vec<Vec3> = places[start..end]
+                .iter()
+                .zip(&flat[start..end])
+                .map(|(place, flat)| add(*place, scale(*flat, side * fine)))
+                .collect();
+            let narrow = slopes(form, &beside, 0.02 * fine)?;
+            let wide = slopes(form, &beside, wide_step)?;
+            for (((best, narrow), wide), flat) in best[start..end].iter_mut().zip(narrow).zip(wide).zip(&flat[start..end]) {
+                let (narrow, wide) = (unit(narrow), unit(wide));
+                // 2.5 degrees: separates far-field float noise (narrow and wide agree) from a crease or bend the wide step crosses
+                let one = if dot(narrow, wide) > 0.999 { wide } else { narrow };
+                if *best == [0.0; 3] || dot(one, *flat) > dot(*best, *flat) {
+                    *best = one;
+                }
             }
         }
     }
     Ok(best)
 }
 
-fn unit(v: Vec3) -> Vec3 {
+pub(crate) fn unit(v: Vec3) -> Vec3 {
     let long = dot(v, v).sqrt();
     if long > 1e-12 { scale(v, 1.0 / long) } else { [0.0; 3] }
 }
@@ -252,16 +282,16 @@ fn blocks(form: &mut dyn Form, grid: &Grid, mut open: Vec<Cell>, faint: &mut Vec
 
 /// A place where an edge of the grid goes through the surface.
 #[derive(Clone)]
-struct Crossing {
+pub(crate) struct Crossing {
     /// The lower end of the edge.
-    corner: Cell,
-    axis: usize,
+    pub corner: Cell,
+    pub axis: usize,
     /// The lower end is inside.
-    leaves: bool,
-    place: Vec3,
-    normal: Vec3,
+    pub leaves: bool,
+    pub place: Vec3,
+    pub normal: Vec3,
     /// The function has no zero there: something else begins, or the box ends.
-    cut: bool,
+    pub cut: bool,
 }
 
 /// The edges of these blocks that go through the surface. Those of the far sides are found, too, for the next block may be
@@ -534,7 +564,7 @@ fn meeting(planes: &[(Vec3, Vec3)]) -> (Vec3, Vec3) {
 }
 
 /// The same place, held in its cell.
-fn meet(planes: &[(Vec3, Vec3)], low: Vec3, cell: f32) -> Vec3 {
+pub(crate) fn meet(planes: &[(Vec3, Vec3)], low: Vec3, cell: f32) -> Vec3 {
     let (there, middle) = meeting(planes);
     let held: Vec3 = std::array::from_fn(|i| there[i].clamp(low[i], low[i] + cell));
     if held == there {
@@ -547,7 +577,7 @@ fn meet(planes: &[(Vec3, Vec3)], low: Vec3, cell: f32) -> Vec3 {
 /// An edge or a corner of the form can lie in a cell whose edges do not tell of all its sides: a tip that comes through a
 /// face of the cell, say. So each corner that is not smooth looks around itself for all planes near it, and goes to the place
 /// where they meet, if the function agrees that this is on the surface. Says which have gone there.
-fn sharpen(form: &mut dyn Form, places: &mut [Vec3], cell: f32) -> Result<Vec<bool>, Error> {
+pub(crate) fn sharpen(form: &mut dyn Form, places: &mut [Vec3], cell: f32) -> Result<Vec<bool>, Error> {
     let around: Vec<Vec3> = (0..27)
         .map(|n| [n % 3 - 1, n / 3 % 3 - 1, n / 9 - 1].map(|i| i as f32))
         .filter(|to| *to != [0.0; 3])
@@ -567,7 +597,7 @@ fn sharpen(form: &mut dyn Form, places: &mut [Vec3], cell: f32) -> Result<Vec<bo
         for (place, out) in on.iter_mut().zip(out) {
             *place = sub(*place, scale(unit(out), 0.08 * cell));
         }
-        let said = form.ask(&on)?;
+        let said = ask_chunked(form, &on)?;
         let normals = slopes(form, &on, 0.02 * cell)?;
         let count = around.len();
         let asked: Vec<Option<Vec3>> = open
@@ -610,7 +640,7 @@ fn sharpen(form: &mut dyn Form, places: &mut [Vec3], cell: f32) -> Result<Vec<bo
             })
             .collect();
         let tried: Vec<Vec3> = open.iter().zip(&asked).map(|(i, there)| there.unwrap_or(places[*i])).collect();
-        let said = form.ask(&tried)?;
+        let said = ask_chunked(form, &tried)?;
         let mut left = Vec::new();
         for (((i, there), tried), said) in open.iter().zip(&asked).zip(&tried).zip(&said) {
             if there.is_some() && said.distance.abs() < 0.01 * cell {
@@ -658,7 +688,7 @@ pub(crate) fn onto(form: &mut dyn Form, places: &mut [Vec3], cell: f32, most: f3
     let mut open: Vec<usize> = (0..places.len()).collect();
     for _ in 0..rounds {
         let there: Vec<Vec3> = open.iter().map(|i| places[*i]).collect();
-        let said = form.ask(&there)?;
+        let said = ask_chunked(form, &there)?;
         // one that has arrived, or has nowhere to go, is not asked again
         let left: Vec<(usize, f32)> =
             open.iter().zip(&said).map(|(i, said)| (*i, said.distance)).filter(|(_, far)| far.abs() > 1e-3 * cell).collect();
@@ -693,7 +723,7 @@ fn root(to: &mut [u32], mut i: u32) -> u32 {
 /// corner may also have gone past its neighbour; then a triangle looks back, and its shortest side is joined at the sharper
 /// end. Both triangles at a side go together, so a closed surface stays closed. `ways`: where each triangle has to look;
 /// `sharp`: the corner lies on an edge of the form; `sizes`: of the cells of the corners, of which `near` is a part.
-fn weld(surface: &mut Surface, ways: &mut Vec<Vec3>, sharp: &[bool], sizes: &[f32], near: f32) {
+pub(crate) fn weld(surface: &mut Surface, ways: &mut Vec<Vec3>, sharp: &[bool], sizes: &[f32], near: f32) {
     let long = |surface: &Surface, a: u32, b: u32| {
         let way = sub(surface.places[a as usize], surface.places[b as usize]);
         dot(way, way)

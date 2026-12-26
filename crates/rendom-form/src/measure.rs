@@ -55,9 +55,10 @@ pub(crate) fn measure(form: &mut dyn Form, mesh: &Mesh, surface: &Surface, optio
             (add(a, add(scale(sub(b, a), u), scale(sub(c, a), v))), normal)
         })
         .unzip();
+    let reach = surface.sizes.iter().copied().fold(cell, f32::max);
     let mut there = on.clone();
-    onto(form, &mut there, cell, 4.0 * cell, 4)?;
-    let said = form.ask(&there)?;
+    onto(form, &mut there, cell, 4.0 * reach, 4)?;
+    let said = crate::contour::ask_chunked(form, &there)?;
     let long = |a: &Vec3, b: &Vec3| {
         let way = sub(*a, *b);
         dot(way, way).sqrt()
@@ -103,7 +104,19 @@ pub(crate) fn measure(form: &mut dyn Form, mesh: &Mesh, surface: &Surface, optio
         .collect();
     let near = Near::new(mesh, 4.0 * cell);
     let away: Vec<f32> = from.par_iter().map(|place| near.distance(*place)).collect();
-    let lost = away.iter().filter(|far| **far > 0.5 * cell).count();
+    // For camera-adaptive bakes, compare each probe against its own local adaptive cell size rather than min_cell.
+    let lost = from
+        .iter()
+        .zip(&away)
+        .filter(|(place, far)| {
+            let local = if options.views.is_empty() {
+                cell
+            } else {
+                crate::octree::want_of(&options.views, **place, **place, cell, options.max_cell)
+            };
+            **far > 0.5 * local
+        })
+        .count();
     Ok(Measured {
         largest: far.last().copied().unwrap_or(0.0),
         mean: (far.iter().map(|x| f64::from(*x)).sum::<f64>() / far.len().max(1) as f64) as f32,
@@ -120,38 +133,60 @@ pub(crate) struct Near<'a> {
     mesh: &'a Mesh,
     side: f32,
     boxes: HashMap<[i32; 3], Vec<u32>>,
+    /// Coarse grid for large simplified flat triangles so they never blow up the fine grid or scan linearly.
+    coarse_side: f32,
+    coarse: HashMap<[i32; 3], Vec<u32>>,
 }
 
 impl<'a> Near<'a> {
     pub(crate) fn new(mesh: &'a Mesh, side: f32) -> Self {
+        let side = side.max(1e-6);
+        let [mlow, mhigh] = mesh.space();
+        let longest = (0..3).map(|i| (mhigh[i] - mlow[i]).max(0.0)).fold(0.0f32, f32::max);
+        let coarse_side = (longest / 16.0).max(16.0 * side);
         let mut boxes: HashMap<[i32; 3], Vec<u32>> = HashMap::new();
-        for (n, corners) in mesh.corners.iter().enumerate() {
-            let three = corners.map(|corner| mesh.places[corner as usize]);
-            // a large triangle is cut into parts no larger than a box, each entered with its own box
-            let mut open = vec![three];
-            while let Some([a, b, c]) = open.pop() {
-                let low: Vec3 = std::array::from_fn(|i| a[i].min(b[i]).min(c[i]));
-                let high: Vec3 = std::array::from_fn(|i| a[i].max(b[i]).max(c[i]));
-                if (0..3).any(|i| high[i] - low[i] > 2.0 * side) {
-                    let half = |a: Vec3, b: Vec3| scale(add(a, b), 0.5);
-                    let (ab, bc, ca) = (half(a, b), half(b, c), half(c, a));
-                    open.extend([[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]]);
-                    continue;
-                }
-                let [low, high] = [low, high].map(|at| at.map(|x| (x / side).floor() as i32));
-                for x in low[0]..=high[0] {
-                    for y in low[1]..=high[1] {
-                        for z in low[2]..=high[2] {
-                            let own = boxes.entry([x, y, z]).or_default();
-                            if own.last() != Some(&(n as u32)) {
-                                own.push(n as u32);
-                            }
+        let mut coarse: HashMap<[i32; 3], Vec<u32>> = HashMap::new();
+        let insert_into = |grid: &mut HashMap<[i32; 3], Vec<u32>>, step: f32, low: Vec3, high: Vec3, n: u32| {
+            let [lo, hi] = [low, high].map(|at| at.map(|x| (x / step).floor() as i32));
+            for x in lo[0]..=hi[0] {
+                for y in lo[1]..=hi[1] {
+                    for z in lo[2]..=hi[2] {
+                        let own = grid.entry([x, y, z]).or_default();
+                        if own.last() != Some(&n) {
+                            own.push(n);
                         }
                     }
                 }
             }
+        };
+        for (n, corners) in mesh.corners.iter().enumerate() {
+            let three = corners.map(|corner| mesh.places[corner as usize]);
+            let [a, b, c] = three;
+            let low: Vec3 = std::array::from_fn(|i| a[i].min(b[i]).min(c[i]));
+            let high: Vec3 = std::array::from_fn(|i| a[i].max(b[i]).max(c[i]));
+            if (0..3).any(|i| high[i] - low[i] > 8.0 * side) {
+                insert_into(&mut coarse, coarse_side, low, high, n as u32);
+                continue;
+            }
+            let mut open = vec![(three, 0u8)];
+            while let Some(([a, b, c], depth)) = open.pop() {
+                let low: Vec3 = std::array::from_fn(|i| a[i].min(b[i]).min(c[i]));
+                let high: Vec3 = std::array::from_fn(|i| a[i].max(b[i]).max(c[i]));
+                if depth < 2 && (0..3).any(|i| high[i] - low[i] > 2.0 * side) {
+                    let half = |a: Vec3, b: Vec3| scale(add(a, b), 0.5);
+                    let (ab, bc, ca) = (half(a, b), half(b, c), half(c, a));
+                    open.extend([
+                        ([a, ab, ca], depth + 1),
+                        ([ab, b, bc], depth + 1),
+                        ([ca, bc, c], depth + 1),
+                        ([ab, bc, ca], depth + 1),
+                    ]);
+                    continue;
+                }
+                insert_into(&mut boxes, side, low, high, n as u32);
+            }
         }
-        Self { mesh, side, boxes }
+        Self { mesh, side, boxes, coarse_side, coarse }
     }
 
     fn distance(&self, place: Vec3) -> f32 {
@@ -193,10 +228,23 @@ impl<'a> Near<'a> {
         self.mesh.corners[face as usize].map(|corner| self.mesh.places[corner as usize])
     }
 
-    /// The triangles in some boxes around that of the place.
+    /// The triangles in some boxes around that of the place, plus nearby coarse triangles.
     fn faces(&self, place: Vec3, around: impl Iterator<Item = [i32; 3]>) -> impl Iterator<Item = u32> {
         let at = place.map(|x| (x / self.side).floor() as i32);
-        around.flat_map(move |to| self.boxes.get(&std::array::from_fn(|i| at[i] + to[i])).into_iter().flatten().copied())
+        let fine = around
+            .flat_map(move |to| self.boxes.get(&std::array::from_fn(|i| at[i] + to[i])).into_iter().flatten().copied());
+        let cat = place.map(|x| (x / self.coarse_side).floor() as i32);
+        let coarse_around = (0..27).map(|n| [n % 3 - 1, n / 3 % 3 - 1, n / 9 - 1]);
+        let coarse = (!self.coarse.is_empty()).then(|| {
+            coarse_around.flat_map(move |to| {
+                self.coarse
+                    .get(&std::array::from_fn(|i| cat[i] + to[i]))
+                    .into_iter()
+                    .flatten()
+                    .copied()
+            })
+        });
+        fine.chain(coarse.into_iter().flatten())
     }
 }
 

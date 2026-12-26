@@ -49,6 +49,8 @@ struct Walk<'a> {
     /// The matrix of each node, once it is known.
     world: BTreeMap<usize, Matrix>,
     corners: Vec<Corner>,
+    /// Optional `_RENDOM_PATTERN` per corner, kept in sync with `corners` only when present in the file.
+    patterns: Vec<Vec3>,
     /// By part: node and material, then the triangles, and the moment they belong to.
     parts: Vec<(String, u32, Vec<[u32; 3]>, usize)>,
     /// Nodes with a mesh so far. Of a form that changes each is a moment.
@@ -69,6 +71,7 @@ pub(crate) fn mesh(bytes: &Bytes, whole: &Whole) -> Result<Mesh, Error> {
         whole,
         world: BTreeMap::new(),
         corners: Vec::new(),
+        patterns: Vec::new(),
         parts: Vec::new(),
         forms: 0,
         materials: Vec::new(),
@@ -164,6 +167,10 @@ impl Walk<'_> {
                 S::Joints(_) => written(&accessor, &[Many::Vec4], &small[..2]),
                 S::Weights(_) => written(&accessor, &[Many::Vec4], &small),
                 S::Tangents => true,
+                S::Extras(ref name) if name == "RENDOM_PATTERN" || name == "_RENDOM_PATTERN" => {
+                    written(&accessor, &[Many::Vec3], &[Kind::F32])
+                }
+                S::Extras(_) => true,
             };
             if !fits {
                 return Err(broken(file, format_args!("{semantic:?} of \"{node}\" are written in a way glTF does not know")));
@@ -192,6 +199,12 @@ impl Walk<'_> {
         uv.as_ref().map_or(Ok(()), |all| same("uv", all.len()))?;
         let colours: Option<Vec<[f32; 4]>> = reader.read_colors(0).map(|all| all.into_rgba_f32().collect());
         colours.as_ref().map_or(Ok(()), |all| same("colours", all.len()))?;
+        let patterns: Option<Vec<Vec3>> = primitive
+            .get(&gltf::Semantic::Extras("RENDOM_PATTERN".into()))
+            .or_else(|| primitive.get(&gltf::Semantic::Extras("_RENDOM_PATTERN".into())))
+            .and_then(|accessor| gltf::accessor::Iter::<Vec3>::new(accessor, |buffer| whole.buffers.get(buffer.index()).map(Vec::as_slice)))
+            .map(Iterator::collect);
+        patterns.as_ref().map_or(Ok(()), |all| same("pattern points", all.len()))?;
         let hangs: Option<Vec<([u16; 4], [f32; 4])>> = match (bones, reader.read_joints(0), reader.read_weights(0)) {
             (Some(_), Some(joints), Some(weights)) => Some(joints.into_u16().zip(weights.into_f32()).collect()),
             _ => None,
@@ -218,6 +231,11 @@ impl Walk<'_> {
         };
 
         let first = self.corners.len() as u32;
+        if patterns.is_some() && self.patterns.is_empty() && !self.corners.is_empty() {
+            // earlier primitives had no _RENDOM_PATTERN: fill them with their own place
+            self.patterns.extend(self.corners.iter().map(|corner| corner.place));
+        }
+        let keep_patterns = !self.patterns.is_empty() || patterns.is_some();
         let transform = set.1;
         for (n, own) in places.iter().enumerate() {
             let moved;
@@ -239,7 +257,8 @@ impl Walk<'_> {
                 uv: uv.as_ref().map_or([0.0; 2], |all| transform.of(all[n])),
                 colour: colours.as_ref().map_or([1.0; 4], |all| all[n]),
             };
-            let numbers = corner.place.iter().chain(&corner.uv).chain(&corner.colour);
+            let pattern = patterns.as_ref().map(|all| all[n]);
+            let numbers = corner.place.iter().chain(&corner.uv).chain(&corner.colour).chain(pattern.iter().flatten());
             if !numbers.copied().all(f32::is_finite) {
                 return Err(refused(
                     "mesh.numbers",
@@ -248,6 +267,9 @@ impl Walk<'_> {
                 ));
             }
             self.corners.push(corner);
+            if keep_patterns {
+                self.patterns.push(pattern.unwrap_or(corner.place));
+            }
         }
         for triangle in &mut triangles {
             *triangle = triangle.map(|n| n + first);
@@ -280,9 +302,13 @@ impl Walk<'_> {
             let normal = unit(cross(sub(b, a), sub(c, a))).expect("it has an area");
             for (n, mut corner) in triangle.iter_mut().zip(own) {
                 if corner.normal == [0.0; 3] {
+                    let old = *n as usize;
                     corner.normal = normal;
                     *n = self.corners.len() as u32;
                     self.corners.push(corner);
+                    if !self.patterns.is_empty() {
+                        self.patterns.push(self.patterns[old]);
+                    }
                 }
             }
         }
@@ -392,11 +418,16 @@ impl Walk<'_> {
         // only corners that a triangle uses, in the order of use
         let mut place = vec![u32::MAX; self.corners.len()];
         let mut corners = Vec::new();
+        let mut patterns = Vec::new();
+        let has_patterns = !self.patterns.is_empty();
         for n in triangles.iter_mut().flatten() {
             let new = &mut place[*n as usize];
             if *new == u32::MAX {
                 *new = corners.len() as u32;
                 corners.push(self.corners[*n as usize]);
+                if has_patterns {
+                    patterns.push(self.patterns[*n as usize]);
+                }
             }
             *n = *new;
         }
@@ -419,7 +450,7 @@ impl Walk<'_> {
         if self.flat > 0 {
             ignored.push(format!("{} triangles without area", self.flat));
         }
-        let mut mesh = Mesh { corners, triangles, parts, materials: self.materials, pictures, bounds, moments, ignored };
+        let mut mesh = Mesh { corners, triangles, parts, materials: self.materials, pictures, bounds, moments, patterns, ignored };
         match crate::cut::sort(&mut mesh) {
             true => Ok(mesh),
             false => Err(refused("mesh.file", format!("\"{name}\" is all clear: its pictures cut out every triangle"), "export its materials as opaque, or with a picture whose alpha is not empty")),

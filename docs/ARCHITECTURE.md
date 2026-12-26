@@ -62,6 +62,7 @@ rendom-cli: rendom-core rendom-files rendom-form rendom-scene rendom-motion rend
 
 - **Standalone binary:** `rendom-shader/build.rs` embeds all engine Slang files as `<rendom>/<crate>/<file>.slang` (used in search paths, errors and caches). `RENDOM_SHADERS=<tree>` reads from disk instead without rebuilding; identities are unchanged and `rendom doctor` reports `engine_shaders`. New `slang/` directories must be added to `build.rs`. `rendom-cli/tests/alone.rs` fails if any source-tree path leaks into the binary.
 - **Slang runtime:** `slang-2026.24.2/bin/slang-compiler.dll` and `slang-glslang.dll`, searched in `RENDOM_TOOLS`, beside the executable, then build location. `py tools/pack.py <dir>` builds a self-contained folder and prints sizes and licences.
+- **Unset shader statics:** `rendom-shader/src/statics.rs` zero-initializes non-array `static` variables that may be read before write (arrays/structs containing arrays warn `shader.unset_static` instead); `Shader::hash` hashes the rewritten SPIR-V.
 - **Large constant tables:** `rendom-shader/src/tables.rs` extracts indexed `static const` 32-bit arrays >= 1,024 bytes into a `Shader::tables` buffer bound automatically (included in `Shader::hash`). Trap: leaving 42 kB of constants inline caused >100x slowdown and GPU TDR. Shaders without such tables are unchanged.
 - **GPU-free tests:** `core`, `motion` (without feature `gpu`), `scene`, `cache`, `layout`, `clock`, `store` and `sheet` require neither GPU nor Slang.
 - `rendom-scene` never depends on `rendom-render` (cannot know render quality).

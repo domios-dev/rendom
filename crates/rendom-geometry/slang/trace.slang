@@ -124,6 +124,14 @@ void main(uint3 id : SV_DispatchThreadID)
 #endif
 #if MESHES
             if (isMesh(piece.row)) hit.normal = facingRay(hit.normal, ray.way);
+#if PATTERNS
+            if (isMesh(piece.row))
+            {
+                float3 baked_pattern;
+                if (meshPattern(piece.row, piece.triangle, piece.shares, baked_pattern))
+                    hit.pattern_point = baked_pattern;
+            }
+#endif
 #endif
             hit.object = r.object;
             hit.piece = r.id;

@@ -2,6 +2,7 @@ use crate::cache::{self, Version};
 use crate::engine::{self, LIBRARY};
 use crate::slang::{self, Input};
 use crate::spirv::keep_infinities;
+use crate::statics::{find_static, statics_from_zero};
 use crate::tables::{Tables, tables_to_buffer};
 use crate::{
     Diagnostic, Engine, Error, Layout, Place, Result, default_cache_dir, engine_name, engine_path,
@@ -283,7 +284,7 @@ impl Compiler {
                 if let Some((v, spirv)) = cache::find(dir, &request, |p| read(&places.long(p)).map(digest)) {
                     let v = v.map_paths(|path| places.long(path));
                     seen.clone_from(&v.files);
-                    return Ok(Shader::new(s, spirv, v, true, start));
+                    return Ok(Shader::new(s, spirv, v, true, start, &mut read));
                 }
                 if turn.is_none() {
                     turn = cache::turn(dir, &request);
@@ -367,7 +368,7 @@ impl Compiler {
             });
         }
         drop(turn);
-        Ok(Shader::new(s, spirv, version, false, start))
+        Ok(Shader::new(s, spirv, version, false, start, &mut read))
     }
 
     /// Would a compile now see other text than before?
@@ -433,12 +434,34 @@ impl Shader {
         v: Version,
         from_cache: bool,
         start: Instant,
+        mut read: impl FnMut(&str) -> Option<Arc<[u8]>>,
     ) -> Shader {
-        // the files and the hash on the disk are those of the whole program, so the numbers of a table count
-        let (spirv, tables, hash) = match tables_to_buffer(&spirv, &v.layout) {
-            Some((spirv, tables)) => (spirv, Some(Arc::new(tables)), cache::hash([v.spirv.as_bytes(), b"tables 1"])),
-            None => (spirv, None, v.spirv),
+        // The files and the hash on the disk are those of the program as Slang wrote it, so the numbers of a table count,
+        // and what was kept before these steps existed is still good.
+        let (spirv, hash, unset) = match statics_from_zero(&spirv) {
+            Some(found) => match found.words {
+                Some(spirv) => {
+                    let bytes: Vec<u8> = spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    (spirv, cache::hash([&bytes[..]]), found.unset)
+                }
+                None => (spirv, v.spirv, found.unset),
+            },
+            None => (spirv, v.spirv, vec![]),
         };
+        let (spirv, tables, hash) = match tables_to_buffer(&spirv, &v.layout) {
+            Some((spirv, tables)) => (spirv, Some(Arc::new(tables)), cache::hash([hash.as_bytes(), b"tables 1"])),
+            None => (spirv, None, hash),
+        };
+        let mut warnings: Vec<Diagnostic> = v.warnings.into_iter().map(open_place).collect();
+        for name in unset {
+            let place = find_static(&name, &v.files, &mut read);
+            warnings.push(open_place(Diagnostic {
+                code: "shader.unset_static".into(),
+                severity: "warning".into(),
+                message: format!("static `{name}` may be read before it is set; give it a first value"),
+                place,
+            }));
+        }
         Shader {
             name: s.name(),
             entry: s.entry.clone(),
@@ -452,7 +475,7 @@ impl Shader {
                 .filter(|(_, h)| h.is_some())
                 .filter_map(|(p, _)| file_of(s, p))
                 .collect(),
-            warnings: v.warnings.into_iter().map(open_place).collect(),
+            warnings,
             from_cache,
             time: start.elapsed(),
         }

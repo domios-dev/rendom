@@ -79,6 +79,23 @@ impl SceneHook for Check<'_> {
                 found.warnings.retain(|e| !was.as_ref().is_some_and(|was| said(&was.warnings, e)));
                 found.warnings.extend(preset_override_warnings(before, after, changed));
                 found.warnings.extend(stretched(old.as_ref(), &new, self.path));
+                let folder = self.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+                // Only check camera-baked meshes when the edit touches shots/frame/clock/models/tracks or a mesh/copies object (and never twice).
+                let affects_camera_or_mesh = changed.iter().any(|c| {
+                    let head = c.what.split('.').next().unwrap_or("");
+                    matches!(head, "" | "shots" | "frame" | "clock" | "time" | "models" | "tracks" | "objects" | "repeats" | "parts")
+                        || new.solved.scene.objects.iter().any(|o| {
+                            o.name.as_str() == head && matches!(o.build, Build::Mesh { .. } | Build::Copies { .. })
+                        })
+                });
+                if affects_camera_or_mesh {
+                    found.warnings.extend(crate::commands::form::camera_bake_warnings(
+                        &new.solved.scene,
+                        self.strikes,
+                        folder,
+                        self.path,
+                    ));
+                }
                 found.old = new.old.iter().map(|job| job.objects.clone()).collect();
                 if let Some(old) = &old {
                     (outcome.moved, found.on_screen) = moved(old, &new);

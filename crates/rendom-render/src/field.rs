@@ -121,6 +121,7 @@ fn in_portions<A: Copy + Default>(
 pub struct Field {
     runner: Runner,
     kernel: Kernel,
+    pattern: Option<Kernel>,
     files: Vec<(String, Digest)>,
     numbers: Numbers,
     moment: Moment,
@@ -144,16 +145,24 @@ impl Field {
         let shaders = Shaders::new(gpu, film.folder);
         let file = film.scene.film.distance.as_deref().unwrap_or_default();
         let file = shaders.film_file(file)?;
-        Self::of(gpu, shaders, film, &file, tick)
+        Self::of(gpu, shaders, film, &file, tick, false)
+    }
+
+    /// Compiles the film's file together with `ask_pattern.slang` so [`Field::pattern_at`] may be asked (`--pattern`).
+    pub fn new_with_pattern(gpu: &Device, film: Film, tick: Tick) -> Result<Self, Error> {
+        let shaders = Shaders::new(gpu, film.folder);
+        let file = film.scene.film.distance.as_deref().unwrap_or_default();
+        let file = shaders.film_file(file)?;
+        Self::of(gpu, shaders, film, &file, tick, true)
     }
 
     /// Compiles a file with a `film_distance` that no scene names, such as one written for a single function. `film` gives
     /// the names and tracks it may ask for.
     pub fn of_file(gpu: &Device, film: Film, file: &Path, tick: Tick) -> Result<Self, Error> {
-        Self::of(gpu, Shaders::new(gpu, film.folder), film, file, tick)
+        Self::of(gpu, Shaders::new(gpu, film.folder), film, file, tick, false)
     }
 
-    fn of(gpu: &Device, mut shaders: Shaders, film: Film, file: &Path, tick: Tick) -> Result<Self, Error> {
+    fn of(gpu: &Device, mut shaders: Shaders, film: Film, file: &Path, tick: Tick, want_pattern: bool) -> Result<Self, Error> {
         let names = names(film.scene, None, file, film.folder)?;
         let own = rendom_geometry::Field {
             files: vec![("names.slang".into(), names.text)],
@@ -161,9 +170,16 @@ impl Field {
         };
         let source = with_field(shaders.engine("ask_field.slang"), Some(&own)).map_err(of_card)?;
         let kernel = shaders.kernel(&source)?;
+        let pattern = if want_pattern {
+            let pat_source = with_field(shaders.engine("ask_pattern.slang"), Some(&own)).map_err(of_card)?;
+            Some(shaders.kernel(&pat_source)?)
+        } else {
+            None
+        };
         let mut field = Self {
             runner: Runner::new(gpu),
             kernel,
+            pattern,
             files: shaders.files(),
             numbers: names.numbers,
             moment: Moment::default(),
@@ -287,6 +303,46 @@ impl Field {
             own.iter().map(|[bits, object]| say(f32::from_bits(*bits), *object)).collect()
         });
         Ok(own.collect())
+    }
+
+    /// `pattern_point` from `film_distance` at each place of `moment`. Only when opened with [`Field::new_with_pattern`].
+    pub fn pattern_at(&mut self, moment: &Moment, places: &[Vec3]) -> Result<Vec<Vec3>, Error> {
+        let kernel = self.pattern.as_ref().expect("Field was opened with new_with_pattern").clone();
+        if !self.known.contains(&moment.tick) {
+            self.known.push(moment.tick);
+            self.cost.first = 1;
+        }
+        let all = in_portions(places.len(), &mut self.cost, |some| {
+            let wide: Vec<[f32; 4]> = some
+                .iter()
+                .flat_map(|range| range.clone())
+                .map(|i| {
+                    let [x, y, z] = places[i];
+                    [x, y, z, 0.0]
+                })
+                .collect();
+            let held = wide.len();
+            let mut passes = Passes::new("patterns");
+            let from = upload(&mut passes, "places", &wide);
+            let to = passes.temp_buffer("answers", 16 * held as u64);
+            let params = Params { tick: moment.tick, frame: moment.frame, count: held as u32, first: 0 };
+            let values = upload(&mut passes, "values", &moment.values);
+            let mut pass = passes
+                .pass("ask pattern", &kernel)
+                .constants("params", &params)
+                .read("places", from)
+                .write("answers", to);
+            if kernel.layout().param("film_values").is_some() {
+                pass = pass.read("film_values", values);
+            }
+            pass.threads([held as u32, 1, 1]);
+            let back = passes.read_back(to);
+            let done = self.runner.run(passes).map_err(of_card)?;
+            let mut found: Vec<[f32; 4]> = done.values(back).map_err(of_card)?;
+            found.truncate(held);
+            Ok((found, 1e-3 * done.report.gpu_ms))
+        })?;
+        Ok(all.into_iter().map(|[x, y, z, _]| [x, y, z].map(|v| if v.is_finite() { v } else { 0.0 })).collect())
     }
 }
 
@@ -454,5 +510,16 @@ mod tests {
         });
         assert_eq!(all.unwrap(), vec![1; 60]);
         assert!(largest <= 8, "{largest} places of 10 ms are more than 0.08 s");
+    }
+
+    #[test]
+    fn ask_pattern_shader_compiles_without_card() {
+        let compiler = rendom_shader::Compiler::new().include_dir(rendom_core::SLANG_FOLDER);
+        let stub = "module film_field;\nimport film;\npublic FieldPoint fieldAt(float3 p, FilmMoment m) { FieldPoint f; f.distance = length(p) - 1.0; f.object = 1; f.pattern_point = p + float3(10.0, 0.0, 0.0); return f; }\n";
+        let source = rendom_shader::ShaderSource::file("<rendom>/render/ask_pattern.slang")
+            .include_dir(rendom_core::SLANG_FOLDER)
+            .with_file("film_field.slang", stub);
+        let shader = compiler.compile(&source).expect("ask_pattern.slang compiles to valid SPIR-V");
+        assert!(!shader.spirv.is_empty());
     }
 }

@@ -337,6 +337,7 @@ fn sheet(words: &Words) -> Answer {
             &needed,
             scene,
             &time,
+            &path,
             folder,
             &quality,
             frame_dir.as_deref(),
@@ -456,6 +457,7 @@ fn sheet(words: &Words) -> Answer {
         &indices,
         scene,
         &time,
+        &path,
         folder,
         &quality,
         frame_dir.as_deref(),
@@ -1127,6 +1129,7 @@ fn obtain_contact_frames(
     indices: &[u32],
     scene: &rendom_scene::Scene,
     time: &FilmTime,
+    scene_path: &Path,
     folder: &Path,
     quality: &rendom_render::Quality,
     frame_dir: Option<&Path>,
@@ -1152,7 +1155,7 @@ fn obtain_contact_frames(
     }
     if !missing.is_empty() {
         let gpu = open_gpu()?;
-        let rendered = render_frames(&gpu, scene, time, folder, quality, &missing)?;
+        let rendered = render_frames(&gpu, scene, time, scene_path, folder, quality, &missing)?;
         for (idx, frame) in missing.into_iter().zip(rendered) {
             let img = frame
                 .color()

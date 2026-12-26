@@ -36,7 +36,7 @@ rendom frame --scene scene.json --at 0f
 - `film.light` & `film.air`: replace per-light shading (`lit`, `Light`) or add volumetric `{density, glow}` without tracing rays.
 - `film.picture` & `film.operators`: custom post pass (`film_picture`) or GPU motion operators (static writes fail with `operator.writes_static`).
 
-A look's `bands` are its colours from shadow to light, at most 8: `[[0.1,0.1,0.2],[0.8,0.7,0.5,0.4]]`. A fourth number is the light at which one begins. The shader reads one with `filmBand(light)`; `--quality raw` draws with them and compiles no surface.
+A look's `bands` are its colours from shadow to light, at most 8: `[[0.1,0.1,0.2],[0.8,0.7,0.5,0.4]]`. A fourth number is the light at which one begins. The shader reads one with `filmBand(light)`; `--quality raw` draws with them and compiles no surface. Give every `static` a first value; arrays and structs with an array are not zeroed.
 
 What is there already: `rendom scene show`. More: `rendom guide pictures`, `rendom guide motions`, `rendom guide materials`.
 
