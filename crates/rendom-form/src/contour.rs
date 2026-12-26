@@ -13,6 +13,18 @@ const CORNERS: usize = (SIDE as usize) + 1;
 const COARSE: i32 = 32;
 /// Blocks asked for at once.
 const AT_ONCE: usize = 2048;
+/// Places on the surface that a bake may hold: each takes about a thousand bytes until the triangles are saved.
+const MOST: usize = 8_000_000;
+/// The same in blocks: one that the surface goes through has some 80 of these places.
+const MOST_BLOCKS: usize = MOST / 80;
+
+fn too_many(cell: f32, small: bool) -> Error {
+    let (what, next) = match small {
+        true => ("small cells", "take a larger --fine or a larger --cell, or bake it in parts with --box"),
+        false => ("cells", "take a larger --cell, or bake it in parts with --box"),
+    };
+    Error::new(Failure::Refused, "form.too_fine", format!("the surface goes through too many {what} of {cell} m: this would take more than 8 GB"), next)
+}
 
 type Cell = [i32; 3];
 
@@ -156,8 +168,9 @@ fn near(form: &mut dyn Form, grid: &Grid) -> Result<Vec<Cell>, Error> {
     Ok(parts.into_iter().map(|(n, _)| open[n]).collect())
 }
 
-/// Which corners of these blocks are inside.
-fn corners_of(form: &mut dyn Form, grid: &Grid, blocks: &[Cell]) -> Result<Vec<Vec<bool>>, Error> {
+/// Which corners of these blocks are inside. With `faint`: also the corners that are close to a surface although no corner
+/// beside them is on its other side. There a sheet or a gap lies between them that this grid does not see.
+fn corners_of(form: &mut dyn Form, grid: &Grid, blocks: &[Cell], mut faint: Option<&mut Vec<Cell>>) -> Result<Vec<Vec<bool>>, Error> {
     let places: Vec<Vec3> = blocks
         .par_iter()
         .flat_map_iter(|at| {
@@ -169,18 +182,39 @@ fn corners_of(form: &mut dyn Form, grid: &Grid, blocks: &[Cell]) -> Result<Vec<V
         })
         .collect();
     let said = form.ask(&places)?;
-    Ok(said.chunks(CORNERS.pow(3)).map(|said| said.iter().map(|said| inside(*said)).collect()).collect())
+    let own: Vec<Vec<bool>> = said.chunks(CORNERS.pow(3)).map(|said| said.iter().map(|said| inside(*said)).collect()).collect();
+    if let Some(faint) = &mut faint {
+        for ((at, said), own) in blocks.iter().zip(said.chunks(CORNERS.pow(3))).zip(&own) {
+            for n in (0..said.len()).filter(|n| said[*n].ours && said[*n].distance.abs() < 0.55 * grid.cell) {
+                let local = [n % CORNERS, n / CORNERS % CORNERS, n / CORNERS / CORNERS].map(|i| i as i32);
+                // on the side of a block one of them is in the next block
+                if local.iter().any(|i| *i == 0 || *i == SIDE) {
+                    continue;
+                }
+                let mut beside = (0..6).map(|k| {
+                    let mut to = local;
+                    to[k / 2] += 2 * (k as i32 % 2) - 1;
+                    to
+                });
+                // a plain surface so close has one of them behind it, however it lies: 0.55 is less than 1 / sqrt(3)
+                if beside.all(|to| own[number(to)] == own[n]) {
+                    faint.push(std::array::from_fn(|i| at[i] * SIDE + local[i]));
+                }
+            }
+        }
+    }
+    Ok(own)
 }
 
-/// All blocks a surface goes through. Where it leaves a block, the next one is asked as well, so that no hole stays, however
+/// `faint`: see [`corners_of`]. All blocks a surface goes through. Where it leaves a block, the next one is asked as well, so that no hole stays, however
 /// the first ones were found.
-fn blocks(form: &mut dyn Form, grid: &Grid, mut open: Vec<Cell>) -> Result<HashMap<Cell, Block>, Error> {
+fn blocks(form: &mut dyn Form, grid: &Grid, mut open: Vec<Cell>, faint: &mut Vec<Cell>) -> Result<HashMap<Cell, Block>, Error> {
     let mut asked: HashSet<Cell> = open.iter().copied().collect();
     let mut all = HashMap::new();
     while !open.is_empty() {
         let mut next = Vec::new();
         for some in open.chunks(AT_ONCE) {
-            for (at, own) in some.iter().zip(corners_of(form, grid, some)?) {
+            for (at, own) in some.iter().zip(corners_of(form, grid, some, Some(&mut *faint))?) {
                 if own.iter().all(|x| *x == own[0]) {
                     continue;
                 }
@@ -206,6 +240,9 @@ fn blocks(form: &mut dyn Form, grid: &Grid, mut open: Vec<Cell>) -> Result<HashM
                     }
                 }
                 all.insert(*at, Block { inside: own });
+            }
+            if all.len() > MOST_BLOCKS {
+                return Err(too_many(grid.cell, false));
             }
         }
         open = next;
@@ -423,7 +460,7 @@ fn small(form: &mut dyn Form, grid: &Grid, parts: i32, split: &mut HashSet<Cell>
         open.par_sort_unstable();
         let mut next = Vec::new();
         for some in open.chunks(AT_ONCE) {
-            for (at, own) in some.iter().zip(corners_of(form, grid, some)?) {
+            for (at, own) in some.iter().zip(corners_of(form, grid, some, None)?) {
                 if own.iter().all(|x| *x == own[0]) {
                     continue;
                 }
@@ -458,6 +495,9 @@ fn small(form: &mut dyn Form, grid: &Grid, parts: i32, split: &mut HashSet<Cell>
                     }
                 }
                 all.insert(*at, Block { inside: own });
+            }
+            if all.len() > MOST_BLOCKS {
+                return Err(too_many(grid.cell, true));
             }
         }
         open = next;
@@ -727,12 +767,26 @@ pub(crate) fn contour(
     let near = near(form, &grid)?;
     let half = 0.5 * SIDE as f32 * cell;
     let blocks_near: Vec<Vec3> = near.iter().map(|at| add(grid.place(at.map(|i| i * SIDE)), [half; 3])).collect();
-    let blocks = blocks(form, &grid, near)?;
+    let mut faint = Vec::new();
+    let blocks = blocks(form, &grid, near, &mut faint)?;
     let mut crossings = settle(form, &grid, crossed(&blocks))?;
     // halved some times, so that the places of the large cells are places of the small ones to the last digit
     let parts = 1 << (cell / fine.clamp(1e-9, cell)).log2().round().clamp(0.0, SIDE.ilog2() as f32) as i32;
     let little = Grid { low: grid.low, cell: cell / parts as f32, count: grid.count.map(|n| n * parts) };
     let mut split = if parts > 1 { thin(form, &grid, parts, &crossings)? } else { HashSet::new() };
+    if parts > 1 && !faint.is_empty() {
+        // Many functions say less than the truth, so it is looked up: is there a surface, and has the grid not met it?
+        let mut there: Vec<Vec3> = faint.iter().map(|at| grid.place(*at)).collect();
+        onto(form, &mut there, cell, 1.5 * cell, 4)?;
+        let said = form.ask(&there)?;
+        let met: HashSet<Cell> = crossings.iter().flat_map(|c| Cells { parts: 1, split: HashSet::new() }.around(c.corner, c.axis)).map(|(at, _)| at).collect();
+        for (place, said) in there.iter().zip(&said) {
+            let at: Cell = std::array::from_fn(|i| ((place[i] - grid.low[i]) / cell).floor() as i32);
+            if said.ours && said.distance.abs() < 0.05 * cell && !met.contains(&at) {
+                split.extend(blocks_around(at.map(|i| i * parts), parts));
+            }
+        }
+    }
     crossings.iter_mut().for_each(|c| c.corner = c.corner.map(|i| i * parts));
     let grids = Grids { grid: &grid, little: &little, parts, keep };
     if parts > 1 {
