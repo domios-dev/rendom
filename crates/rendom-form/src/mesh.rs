@@ -181,6 +181,7 @@ fn unit(v: Vec3) -> Vec3 {
 
 /// Asks the function for the normals. A little way into each triangle it is known on which side of an edge one stands.
 pub(crate) fn with_normals(form: &mut dyn Form, surface: &Surface, cell: f32) -> Result<Mesh, Error> {
+    let fine = surface.fine;
     let place = |corner: u32| surface.places[corner as usize];
     let (mut faces, mut areas) = (Vec::new(), Vec::new());
     let mut into = Vec::new();
@@ -197,13 +198,13 @@ pub(crate) fn with_normals(form: &mut dyn Form, surface: &Surface, cell: f32) ->
         }
     }
     let flat: Vec<Vec3> = faces.iter().flat_map(|flat| [*flat; 3]).collect();
-    let of_corners = normals(form, &into, &flat, cell)?;
+    let of_corners = normals(form, &into, &flat, cell, fine)?;
     let mut flat = vec![[0.0; 3]; surface.places.len()];
     for ((corners, face), area) in surface.corners.iter().zip(&faces).zip(&areas) {
         corners.iter().for_each(|i| flat[*i as usize] = add(flat[*i as usize], scale(*face, *area)));
     }
     flat.iter_mut().for_each(|flat| *flat = unit(*flat));
-    let of_places = normals(form, &surface.places, &flat, cell)?;
+    let of_places = normals(form, &surface.places, &flat, cell, fine)?;
     let mut around: Vec<Vec<(u32, u8)>> = vec![Vec::new(); surface.places.len()];
     for (i, corners) in surface.corners.iter().enumerate() {
         for (k, corner) in corners.iter().enumerate() {
@@ -218,7 +219,7 @@ pub(crate) fn with_normals(form: &mut dyn Form, surface: &Surface, cell: f32) ->
             .map(|(face, k)| {
                 let (flat, said) = (faces[*face as usize], unit(of_corners[3 * *face as usize + *k as usize]));
                 // that of a sliver is an accident
-                let sliver = areas[*face as usize] < 0.01 * cell * cell;
+                let sliver = areas[*face as usize] < 0.01 * fine * fine;
                 if surface.cut[at] || (dot(flat, said) < 0.1 && !sliver) { flat } else { said }
             })
             .collect();
@@ -241,7 +242,7 @@ pub(crate) fn with_normals(form: &mut dyn Form, surface: &Surface, cell: f32) ->
                 weights.push(0.0);
                 sides.len() - 1
             });
-            let weight = area(&n).min(cell * cell) + 1e-4 * cell * cell;
+            let weight = area(&n).min(cell * cell) + 1e-4 * fine * fine;
             // what is more than 8 degrees off belongs to it, but does not turn it
             if dot(seeds[side], normal) > 0.99 {
                 sides[side] = add(sides[side], scale(normal, weight));
@@ -266,7 +267,7 @@ pub(crate) fn with_normals(form: &mut dyn Form, surface: &Surface, cell: f32) ->
             let there = unit(of_places[at]);
             // It counts on a bend, where the triangles around look different ways. Where they all look one way and the corner
             // another, an edge is near.
-            let bend = normals.iter().zip(own).filter(|(_, (face, _))| areas[*face as usize] > 0.05 * cell * cell);
+            let bend = normals.iter().zip(own).filter(|(_, (face, _))| areas[*face as usize] > 0.05 * fine * fine);
             let bend = bend.map(|(normal, _)| dot(*normal, unit(sides[0]))).fold(1.0, f32::min);
             if dot(there, unit(sides[0])) > bend.max(0.8) - 1e-3 {
                 sides[0] = there;
@@ -282,5 +283,37 @@ pub(crate) fn with_normals(form: &mut dyn Form, surface: &Surface, cell: f32) ->
             mesh.corners[*face as usize][*k as usize] = first + side as u32;
         }
     }
+    if fine < cell {
+        calm(&mut mesh, 0.5 * cell);
+    }
     Ok(mesh)
+}
+
+/// A function may have a pattern in its form that is finer than a large cell, such as the weave of a cloth. Large cells pass
+/// over it. Small ones, which are there for an edge nearby, meet it here and there, and blotches come of it in every soft
+/// border of light. So a corner between small triangles takes the mean of those around it, as far as a large cell reaches.
+/// A corner on an edge stands there once for each side, so nothing is taken from beyond it.
+fn calm(mesh: &mut Mesh, small: f32) {
+    let mut around: Vec<Vec<u32>> = vec![Vec::new(); mesh.places.len()];
+    let mut stays = vec![false; mesh.places.len()];
+    for corners in &mesh.corners {
+        for k in 0..3 {
+            let (a, b) = (corners[k], corners[(k + 1) % 3]);
+            around[a as usize].push(b);
+            around[b as usize].push(a);
+            let way = sub(mesh.places[a as usize], mesh.places[b as usize]);
+            if dot(way, way) > small * small {
+                (stays[a as usize], stays[b as usize]) = (true, true);
+            }
+        }
+    }
+    stays.iter_mut().zip(&mesh.cut).for_each(|(stays, cut)| *stays |= cut);
+    for _ in 0..10 {
+        let old = &mesh.normals;
+        let mean = |i: usize| {
+            let near = around[i].iter().map(|k| old[*k as usize]).filter(|normal| dot(*normal, old[i]) > 0.94);
+            unit(near.fold(scale(old[i], 2.0), add))
+        };
+        mesh.normals = (0..old.len()).into_par_iter().map(|i| if stays[i] { old[i] } else { mean(i) }).collect();
+    }
 }
