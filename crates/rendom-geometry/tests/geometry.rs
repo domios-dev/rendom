@@ -93,8 +93,7 @@ impl Card {
         let list = g.temp_buffer("rays", RAY_BYTES * rays.len() as u64);
         g.upload(list, rays);
         let hits = g.temp_buffer("hits", HIT_BYTES * rays.len() as u64);
-        let picture = if each == 1 { size } else { [rays.len() as u32, 1] };
-        frame.trace(&mut g, list, hits, picture, false);
+        frame.trace(&mut g, list, hits, [rays.len() as u32, 1], false);
         let free = g.temp_buffer("free", 4 * rays.len() as u64);
         frame.shadow(&mut g, list, free, size, each);
         let (hits, free) = (g.read_back(hits), g.read_back(free));
@@ -1010,36 +1009,6 @@ fn the_layers_tell_the_truth() {
                 .all(|o| seen.get(o).is_some_and(|n| *n > 100)),
             "{seen:?}"
         );
-    }
-}
-
-/// A thread answers many rays, and which ones depends on their neighbours. What a film's function keeps in a `static`
-/// may not go from one to the next: every ray gets the same answer in a list that runs the other way.
-#[test]
-fn a_ray_knows_nothing_of_the_one_before() {
-    let mut card = card(&World { field: field("memory"), ..World::default() });
-    let mut at = moment(0);
-    at.field = [[-1.1; 3], [1.1; 3]];
-    let size = [256, 128];
-    let mut dice = Dice(0);
-    let rays: Vec<Ray> = (0..size[0] * size[1])
-        .map(|_| toward([dice.between(-3.0, 3.0), -4.0, dice.between(-3.0, 3.0)], dice.place([-1.2; 3], [1.2; 3])))
-        .collect();
-    let (hits, free, counts) = card.ask_as(&[], &[], at, &rays, size, 1);
-    let turned: Vec<Ray> = rays.iter().rev().copied().collect();
-    let (mut again, mut free_again, counts_again) = card.ask_as(&[], &[], at, &turned, size, 1);
-    again.reverse();
-    free_again.reverse();
-    let met: Vec<&Hit> = hits.iter().filter(|h| h.distance >= 0.0).collect();
-    assert!(met.len() > 10_000, "{}", met.len());
-    let other = hits.iter().zip(&again).filter(|(a, b)| bytemuck::bytes_of(*a) != bytemuck::bytes_of(*b)).count();
-    assert_eq!(other, 0, "of {} hits", met.len());
-    assert_eq!(free, free_again);
-    assert_eq!(counts, counts_again);
-    // the ball is asked at the start, after a step and at the hit; both statics count the same calls
-    for hit in met {
-        let calls = hit.object % 1000;
-        assert!((3..300).contains(&calls) && hit.object / 1000 == calls + 7, "{}", hit.object);
     }
 }
 

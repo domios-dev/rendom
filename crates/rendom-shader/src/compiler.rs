@@ -1,7 +1,7 @@
 use crate::cache::{self, Version};
 use crate::engine::{self, LIBRARY};
 use crate::slang::{self, Input};
-use crate::spirv::{keep_infinities, start_each_ray_anew};
+use crate::spirv::keep_infinities;
 use crate::{
     Diagnostic, Engine, Error, Layout, Place, Result, default_cache_dir, engine_name, engine_path,
 };
@@ -326,7 +326,7 @@ impl Compiler {
             return Err(failure(s, &out.failure, &out.diagnostics, diagnostics));
         }
         let layout = Layout::read(&out.reflection, &s.entry, &s.path)?;
-        let spirv = keep_infinities(&out.spirv).and_then(|words| start_each_ray_anew(&words)).ok_or_else(|| {
+        let spirv = keep_infinities(&out.spirv).ok_or_else(|| {
             Error::new(
                 "shader.spirv",
                 format!("Slang wrote SPIR-V for {} that cannot be read", s.path),

@@ -27,9 +27,7 @@ pub const PIECE_BYTES: u64 = size_of::<PieceNow>() as u64;
 pub const EVERYWHERE: [Vec3; 2] = [[-1e5; 3], [1e5; 3]];
 /// The buffer a film's field may read, by the module `names` of the renderer.
 pub(crate) const VALUES: &str = "film_values";
-/// With a field a group of 8 by 8 threads takes a square of so many times so many blocks of 8 by 8 rays: a lane that is
-/// done with one ray goes on with the next. See `waiting` in world.slang.
-const ACROSS: u32 = 4;
+/// The length of a row of shadow rays: the card takes at most 65,535 groups in one direction.
 
 /// The time of one sample.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -243,7 +241,6 @@ pub struct Now {
     flying_ranges: Vec<Range>,
     version: u32,
     steps: u32,
-    has_field: bool,
     only_landed: bool,
     pub(crate) moment: Option<Moment>,
     read: Option<[Readback; 2]>,
@@ -364,10 +361,6 @@ pub fn with_field(source: ShaderSource, field: Option<&Field>) -> Result<ShaderS
     Ok(source)
 }
 
-fn across(has_field: bool) -> u32 {
-    if has_field { ACROSS } else { 1 }
-}
-
 fn with_skins(trace: ShaderSource, skins: bool) -> ShaderSource {
     match skins {
         false => trace,
@@ -384,8 +377,8 @@ fn sources(field: Option<&Field>, shapes: bool, words: bool, meshes: Option<bool
     let sources = [
         plain("instances").define("LANDED", 0),
         plain("instances").define("LANDED", 1),
-        with_skins(with_field(source("trace"), field)?, meshes.is_some() && skins).define("ACROSS", across(field.is_some())),
-        with_field(source("shadow"), field)?.define("ACROSS", across(field.is_some())),
+        with_skins(with_field(source("trace"), field)?, meshes.is_some() && skins),
+        with_field(source("shadow"), field)?,
         with_field(source("layers"), field)?,
         plain("mask"),
         plain("lean"),
@@ -735,7 +728,6 @@ impl Geometry {
             flying_ranges: up,
             version: l.version,
             steps: self.steps,
-            has_field: self.has_field,
             only_landed: false,
             moment: None,
             read: None,
@@ -1016,7 +1008,7 @@ impl Now {
         if let Some(known) = known {
             pass = pass.read("before", known);
         }
-        pass.write("hits", hits).threads(self.squares(size[0], size[1]));
+        pass.write("hits", hits).threads([size[0], size[1], 1]);
         skins
     }
 
@@ -1028,7 +1020,7 @@ impl Now {
     /// is a picture of one row with one ray for each pixel.
     #[track_caller]
     pub fn shadow(&self, g: &mut Graph, rays: BufferId, free: BufferId, size: [u32; 2], each: u32) {
-        let threads = self.squares(size[0], size[1] * each);
+        let threads = [size[0], size[1] * each, 1];
         let count = size[0] * size[1] * each;
         let kernel = self.kernels.shadow.clone();
         self.ask(
@@ -1042,18 +1034,12 @@ impl Now {
     /// and what it saw before? Their boxes count, without the relief, so the answer may be a wrong no, but never a wrong yes.
     #[track_caller]
     pub fn unlit(&self, g: &mut Graph, rays: BufferId, free: BufferId, size: [u32; 2], each: u32) {
-        let threads = self.squares(size[0], size[1] * each);
+        let threads = [size[0], size[1] * each, 1];
         let count = size[0] * size[1] * each;
         let kernel = self.kernels.shadow.clone();
         self.ask(g, "unlit", &kernel, rays, size, count, CAMERA, true, false)
             .write("free", free)
             .threads(threads);
-    }
-
-    /// The threads for so many rays, 8 by 8 for each square.
-    fn squares(&self, width: u32, height: u32) -> [u32; 3] {
-        let square = 8 * across(self.has_field);
-        [8 * width.div_ceil(square), 8 * height.div_ceil(square), 1]
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1154,38 +1140,6 @@ impl Now {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A thread takes many rays, so what a film's function keeps in a `static` must not go from one ray to the next.
-    #[test]
-    fn a_static_of_the_film_ends_with_the_ray() {
-        let folder = std::env::temp_dir().join(format!("rendom-static-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
-        let file = folder.join("ball.slang");
-        std::fs::write(
-            &file,
-            "import film;\nstatic int calls = 7;\nstatic float3 places[4];\n\
-             FieldPoint film_distance(float3 place, FilmMoment moment)\n{\n\
-             places[calls & 3] = place; calls++;\n\
-             FieldPoint p = { length(places[0]) - float(calls), 1, places[1] };\n    return p;\n}\n",
-        )
-        .unwrap();
-        let field = Field::new(&file);
-        let compiler = rendom_shader::Compiler::new();
-        for shapes in [false, true] {
-            let all = sources(Some(&field), shapes, false, None, false, 0).unwrap();
-            for (name, source) in ["trace", "shadow"].into_iter().zip(&all[2..4]) {
-                let shader = compiler.compile(source).unwrap();
-                let (mut at, mut copies) = (5, 0);
-                while at < shader.spirv.len() {
-                    copies += usize::from(shader.spirv[at] & 0xffff == 63); // OpCopyMemory
-                    at += (shader.spirv[at] >> 16) as usize;
-                }
-                // both statics, kept once and brought back once
-                assert!(copies >= 4, "{copies} copies in {name}");
-            }
-        }
-        std::fs::remove_dir_all(&folder).unwrap();
-    }
 
     /// A film has shapes, words and copies in any company. No card is needed to see that each compiles.
     #[test]

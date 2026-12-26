@@ -1,6 +1,6 @@
 use rendom_image::{ColorSpace, Extent2D, Frame, FrameMetadata, Image, Layer, PixelFormat, f16};
 use rendom_output::{
-    ExrCompression, ExrWriteOptions, FrameWriteJob, FrameWriter, FrameWriterConfig, OutputError,
+    ExrCompression, ExrWriteOptions, encode_exr_to_writer, read_exr_from_reader, FrameWriteJob, FrameWriter, FrameWriterConfig, OutputError,
     OutputErrorCode, OutputTarget, PngCompression, PngWriteOptions, VideoColorTags, VideoConfig,
     VideoEncoder, WriteBackend, encode_png_sequence_to_video, encode_png_to_writer, probe_video, read_exr, read_png,
     write_atomically, write_exr, write_png,
@@ -528,4 +528,38 @@ fn finished_pictures_packed_fast_have_the_same_pixels() {
         (old, new) = (old + there.len(), new + fast.len());
     }
     println!("{} pictures: {:.1} MB, fast {:.1} MB, {:.0} ms each", files.len(), old as f64 / 1e6, new as f64 / 1e6, time.as_secs_f64() * 1e3 / files.len() as f64);
+}
+
+/// Whoever compares files by their digest finds the same frame the same, however often and in however many threads it is
+/// written, and the entries put in order have moved nothing: every layer is read back as it was.
+#[test]
+fn the_same_frame_gives_the_same_exr_file() {
+    let (w, h) = (90, 70);
+    let size = Extent2D::new(w, h).unwrap();
+    let numbers = |channels: u32| (0..w * h * channels).map(|i| (i.wrapping_mul(2_654_435_761) >> 12) as f32 / 1e5);
+    let halves = numbers(3).map(f16::from_f32).collect();
+    let colour = Image::from_f16(size, PixelFormat::Rgb16F, ColorSpace::LinearSrgb, halves).unwrap();
+    let depth = Image::from_f32(size, PixelFormat::R32F, ColorSpace::Data, numbers(1).collect()).unwrap();
+    let ids = Image::from_u32(size, PixelFormat::Rg32U, ColorSpace::Data, (0..w * h * 2).collect()).unwrap();
+    let mut about = FrameMetadata::new(48);
+    (about.tick, about.seed, about.samples) = (Some(96_000), Some(42), Some(64));
+    (about.frame_rate, about.shot) = (Some((24, 1)), Some("main".to_owned()));
+    let one = Frame::from_color(about, colour).unwrap();
+    let many = one.clone().with_layer(Layer::ids("ids", ids).unwrap()).unwrap();
+    let many = many.with_layer(Layer::depth(depth).unwrap()).unwrap();
+    for frame in [one, many] {
+        for compression in [ExrCompression::Zip16, ExrCompression::Uncompressed] {
+            let write = |parallel: bool| {
+                let options = ExrWriteOptions { compression, parallel, ..Default::default() };
+                let mut file = io::Cursor::new(Vec::new());
+                encode_exr_to_writer(&mut file, &frame, options, None).unwrap();
+                file.into_inner()
+            };
+            let first = write(true);
+            for n in 0..8 {
+                assert!(write(n % 2 == 0) == first, "writing {n} gives another file");
+            }
+            assert_eq!(read_exr_from_reader(io::Cursor::new(first), None).unwrap(), frame);
+        }
+    }
 }
