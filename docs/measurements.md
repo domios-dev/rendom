@@ -352,26 +352,28 @@ Measured 26 December 2026 (`c15f7e4`), RTX 4090, quiet card (`card.py alone`, `t
 
 ### After baking all solid forms (`rendom bake form --for --pattern`)
 
-All solid forms baked to triangles (far stairs once; moving colossus head and 5 figures per-frame across 25 frames for 1 s of motion plus M1); dead zero-surface plate removed; lantern glass kept as a tiny 18-line formula (`1.9 ms` total, within `0.34 ms` of mesh).
+All solid forms baked to triangles (far stairs once; moving colossus head and 5 figures per-frame across 25 frames for 1 s of motion plus M1); dead zero-surface plate removed; lantern glass kept as a tiny 18-line formula (`1.9 ms` total, within `0.34 ms` of mesh). Head v2 uses `--cell 0.20 --keep 0.04 --turn 5` with a tight box and an internal solid core for locked slices, plus an `abs(dot(n, HZ)) > 0.45` cut-face guard in the head shader so zero-gap eyelids never trigger `cut = true`.
 
-| Metric (1080×1920, warm clock) | Before (formulas) | After (models) | Gain |
-|---|---:|---:|---:|
-| M1 / M2 / M3 GPU at **16 samples**, ms | 1,400.6 / 1,582.0 / 1,020.3 | **108.8 / 107.9 / 103.7** | **12.9× / 14.7× / 9.8×** |
-| M1 / M2 / M3 GPU at **32 samples**, ms | 3,043.6 / 3,276.7 / 2,370.4 | **208.0 / 207.7 / 195.9** | **14.6× / 15.8× / 12.1×** |
-| **48-frame continuous run (16s, `--memory off`) GPU**, ms/f | 1,296.0 | **107.0** | **12.1×** |
-| **48-frame continuous run (16s, `--memory off`) steady loop wall**, ms/f | 1,299.2 | **110.6** (idle 3.3 %) | **11.7×** |
-| **48-frame continuous run (16s, `--memory off`) total wall**, ms/f | 1,317.9 | **297.0** (14.25 s; incl. 8.95 s 1.3 GB GLB load) | **4.4×** |
-| 48-frame continuous run (16s, `--memory on`) GPU / loop / total wall, ms/f | — | 109.2 / 112.7 / 302.1 | — |
+| Metric (1080×1920, 16 samples unless noted) | Before (formulas) | After v1 (head `0.32 m`) | After v2 (head `0.20 m`, clean seams) | Gain (v2 vs before) |
+|---|---:|---:|---:|---:|
+| M1 / M2 / M3 warm GPU at **16 samples**, ms | 1,400.6 / 1,582.0 / 1,020.3 | 108.8 / 107.9 / 103.7 | **108.8 / 108.4 / 103.7** | **12.9× / 14.6× / 9.8×** |
+| M1 / M2 / M3 warm GPU at **32 samples**, ms | 3,043.6 / 3,276.7 / 2,370.4 | 208.0 / 207.7 / 195.9 | — | 14.6× / 15.8× / 12.1× |
+| **48-frame run (`--memory off`): steady GPU**, ms/f | 1,296.0 | 107.0 | **115.0** (25f: 111.2) | **11.3×** |
+| **48-frame run (`--memory off`): steady loop wall**, ms/f | 1,299.2 | 110.6 (idle 3.3 %) | **119.6** (idle 3.8 %; 25f: 118.0) | **10.9×** |
+| **48-frame run (`--memory off`): total wall**, ms/f | 1,317.9 (63.3 s) | 297.0 (14.25 s; 8.95 s load) | **247.0** (11.85 s; 6.11 s load) | **5.3×** |
+| 48-frame run (`--memory on`): GPU / loop / total wall, ms/f | — | 109.2 / 112.7 / 302.1 | — | — |
+| **Initial bake time (25f moving + static far)** | 0 s | 747.8 s (12.5 min) | **822.3 s (13.7 min)** | one-time |
+| **Baked mesh disk footprint (25f + static far)** | 0 MB | 1,352.7 MB (1.32 GB) | **831.2 MB (0.81 GB)** | -38.6 % vs v1 |
 
-- **Where the remaining 107.0 ms/f (16s) goes (48-frame run):** `surface.film` **39.8 ms (37.2 %)**, `air` **13.8 ms (12.9 %)**, `light` 8.9 ms (8.3 %), `add` 8.0 ms (7.5 %), `read back` 6.9 ms (6.4 %), `ask` 5.7 ms (5.4 %), **`trace` 5.4 ms (5.1 %, 38× faster)**, `camera` 4.6 ms (4.3 %), **`shadow` 4.5 ms (4.2 %, 249× faster)**, rest 9.4 ms (8.8 %). Ray intersection (`trace + shadow`) fell from **1,328.8 ms (93.5 %)** to **9.9 ms (9.3 %)** (**134× faster**).
+- **Where the remaining ~107–115 ms/f (16s) goes (48-frame run):** `surface.film` **39.8 ms (37.2 %)**, `air` **13.8 ms (12.9 %)**, `light` 8.9 ms (8.3 %), `add` 8.0 ms (7.5 %), `read back` 6.9 ms (6.4 %), `ask` 5.7 ms (5.4 %), **`trace` 5.4 ms (5.1 %, 38× faster)**, `camera` 4.6 ms (4.3 %), **`shadow` 4.5 ms (4.2 %, 249× faster)**, rest 9.4 ms (8.8 %). Ray intersection (`trace + shadow`) fell from **1,328.8 ms (93.5 %)** to **9.9 ms (9.3 %)** (**134× faster**).
 - **Post-bake fog and shafts (16s, M1, warm clock):** full = **107.4 ms** -> `fog.shafts = 0` = **93.8 ms** (**-13.6 ms**, already under 0.10 s) -> fog removed = **87.9 ms** (**-19.5 ms** total: shafts = 13.6 ms, plain fog = 5.9 ms; vs -580 ms before baking).
-- **Clock-drop & startup lesson:** Loading 1.3 GB of 25-frame baked `.glb` meshes takes ~8.9 s once at process start (amortized to 186 ms/f over 48 frames; single-frame `rendom frame` invocations also cool the GPU during that 8.9 s gap, reading ~175 ms vs 107 ms warm). Skeleton-driven/rigidly-transformed single meshes avoid both multi-frame bake time and the 8.9 s load.
 
 ### Per-form weighing (M1, 16 samples, interleaved vs all-mesh baseline `~107.4 ms`)
 
 | Form | Isolated formula, ms | As model, ms | Delta, ms | Bake time (1f / 25f) | Tris/frame | MB (1f / 25f) | Mean / 99 % err, mm |
 |---|---:|---:|---:|---|---:|---|---|
-| Colossus head (`--cell 0.32`) | 283.4 | 107.4 | +176.0 (2.64×) | 30.8 s / 389.7 s | 433k–737k | 14.1 / 877.8 | 1.54 / 19.0 (1f) |
+| Colossus head v2 (`--cell 0.20`, tight box) | 283.4 | 107.4 | +176.0 (2.64×) | 51.2 s / 464.2 s | 388k–411k | 14.9 / 356.3 | 2.24 / 22.9 (`0.03 %` lost) |
+| — *(v1 head `--cell 0.32`, superseded)* | *283.4* | *107.4* | *+176.0* | *30.8 s / 389.7 s* | *433k–737k* | *14.1 / 877.8* | *15.9 / 130 (`10.7 %` lost)* |
 | Far stairs (static, `--cell 0.04`) | 108.0 | 107.3 | +0.7 (1.01×) | 111.1 s (once) | 1,763k | 54.6 (once) | 0.19 / 1.56 |
 | All 5 figures (shared `act`) | 311.2 | 108.3 | +202.9 (2.87×) | 33.6 s / 247.0 s | ~567k | 18.1 / 420.3 | 0.08–0.16 / 0.51–0.68 |
 | — coat (5 figures) | 209.9 | 107.6 | +102.3 (1.95×) | 18.4 s / 99.0 s | 251k–283k | 8.95 / 210.8 | 0.12 / 0.60 |
@@ -384,5 +386,28 @@ All solid forms baked to triangles (far stairs once; moving colossus head and 5 
 
 The monolithic baseline (`1,401 ms`) is 3.7× slower than the sum of isolated formulas (`+380 ms`) because sharing one distance shader across all 10 bounding volumes forces every ray through all branches and lowers occupancy.
 
-- **Visual check (16s vs frozen formula stills & 24-frame 1 s motion):** M1 RMS 4.08/255 (MAE 0.35), M2 RMS 2.97/255 (MAE 0.21), M3 RMS 1.53/255 (MAE 0.17); 1 s motion mean RMS 3.02/255 (MAE 0.22, figures region RMS 2.15/255). Three named differences: (1) `frac(pattern_point.z)` in the head shader required `abs(key - round(key)) > 0.25` to prevent barycentric `k - 1e-6` rounding across triangles; (2) on M1 at the 0.02°-grazing slice gap, exact triangle rays pass through to the bright sun where the formula raymarcher hit its step limit; (3) at the top of the far stairs, exact triangle rays hit the head behind the stair instead of triggering the formula's raymarch-runout sky fallback.
+### Incremental rebuild cost and 20-second (480-frame) shot scaling
+
+Each `.glb` is stamped independently by `rendom bake form`, so editing one form only re-bakes that form:
+
+| Single edit | What re-bakes | 25-frame (1 s) rebuild | 480-frame (20 s) per-frame rebuild | Skeletal / rigid rebuild |
+|---|---|---:|---:|---:|
+| Full initial bake | far (once) + head + 5 figures (6 parts) | **822.3 s (13.7 min)** | ~3.8 h (13,760 s) | ~196 s (~3.3 min, once) |
+| (a) Pose / walk change | 5 figures (`coat, legs, shoes, hair, skin, scarf`) | **247.0 s (4.1 min)** (`9.9 s/f`) | ~79.0 min (4,742 s) | **0 s** (bone tracks only) |
+| (b) Coat change only | `coat` only | **99.0 s (1.65 min)** (`4.0 s/f`) | ~31.7 min (1,901 s) | ~18 s (1 rest mesh) |
+| (c) Head change only | `head` only | **464.2 s (7.7 min)** (`18.6 s/f`) | ~2.5 h (8,913 s) | ~51 s (1 rigid mesh / 10 rigid slices) |
+
+**What caused the startup load (`8.95 s` v1 / `6.11 s` v2 for 25 frames):**
+- v1 (`1,352.7 MB` on disk): `head` = `877.8 MB` (**64.9 %**), 5 figures = `420.3 MB` (**31.1 %**), static `far` = `54.6 MB` (**4.0 %**); minus ~0.96 s warm shader/pipeline init, GLB read + BLAS build took **~8.0 s** (`~169 MB/s`).
+- v2 (`831.2 MB` on disk): `head` = `356.3 MB` (**42.9 %**), 5 figures = `420.3 MB` (**50.6 %**), static `far` = `54.6 MB` (**6.6 %**); GLB read + BLAS build took **~5.15 s** (`~161 MB/s`).
+
+**Projected 20-second shot (480 frames at 24 fps, linear scaling from measured rates and 45 MB compacted BLAS / 1M tris from section 13):**
+
+| Approach (480 frames) | Disk size | Mesh + baseline VRAM | Host RAM (load peak) | Startup load time | Steady / total wall (16s) |
+|---|---:|---:|---:|---:|---|
+| (i) Per-frame baking (v2: `14.25` + `16.81 MB/f`) | **14.96 GB** *(v1: 24.98 GB)* | **~21.5 GB** *(v1: ~28.6 GB, OOM on 24 GB)* | ~15–20 GB | **~91 s** *(v1: ~148 s)* | 120 / **310 ms/f** |
+| (ii) Skeletal figures (`~15–25 MB` once) + rigid head/slices (`~15–30 MB` once) + static far (`54.6 MB`) | **~85–110 MB** (**150× less**) | **~0.65 GB** (**33× less**) | ~0.3–0.5 GB | **~1.2–1.5 s** (**65× faster**) | 120 / **123 ms/f** *(sub-100 ms with Step 2 + parallel PNG)* |
+
+- **Visual check (v2, 16s vs frozen formula stills & 24-frame 1 s motion):** M1 RMS 4.08/255 (MAE 0.35), **M2 RMS 1.82/255 (MAE 0.14, p99 2.49)**, **M3 RMS 1.34/255 (MAE 0.14, p99 3.66)**; **1 s motion mean RMS 1.83/255 (max 1.88, MAE 0.14, temporal error 1.64/255 — 2× lower than v1)**. Eyes are clean and whole with zero seam dots; locked seams are smooth and unbroken. Remaining named differences: (1) on M1 (loose rotating slices), at the 0.02°-grazing slice 1/2 gap, exact triangle rays pass through to the sun where the formula raymarcher hit its step limit; (2) at the top of the far stairs, exact triangle rays hit the head behind the stair instead of triggering the formula's raymarch-runout sky fallback.
+
 
