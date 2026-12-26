@@ -82,8 +82,8 @@ pub(crate) fn normals(form: &mut dyn Form, places: &[Vec3], flat: &[Vec3], cell:
         let wide = slopes(form, &beside, wide)?;
         for (((best, narrow), wide), flat) in best.iter_mut().zip(narrow).zip(wide).zip(flat) {
             let (narrow, wide) = (unit(narrow), unit(wide));
-            // 6 degrees
-            let one = if dot(narrow, wide) > 0.9945 { wide } else { narrow };
+            // 2.5 degrees: a wide step counts only when it genuinely agrees with the narrow one (not when it clips a crease)
+            let one = if dot(narrow, wide) > 0.999 { wide } else { narrow };
             if *best == [0.0; 3] || dot(one, *flat) > dot(*best, *flat) {
                 *best = one;
             }

@@ -148,6 +148,14 @@ fn once(mesh: &Mesh, keep: f32, stay: &[bool]) -> Mesh {
     faces.sort_by(|a, b| dot(b.1, b.1).total_cmp(&dot(a.1, a.1)));
     for (three, normal) in faces {
         let flat = unit(normal);
+        let [pa, pb, pc] = three.map(|i| mesh.places[i as usize]);
+        let longest_sq = [sub(pb, pa), sub(pc, pb), sub(pa, pc)]
+            .into_iter()
+            .map(|e| dot(e, e))
+            .fold(0.0f32, f32::max);
+        // a needle along an edge (altitude narrower than a quarter of keep) has an accidental geometric normal
+        let sliver = dot(normal, normal) < (0.25 * keep.max(1e-9)).powi(2) * longest_sq
+            || dot(normal, normal).sqrt() < 1e-3 * keep.max(1e-9);
         less.corners.push(three.map(|old| {
             let place = mesh.places[old as usize];
             let own = there.entry(key(place)).or_default();
@@ -155,11 +163,9 @@ fn once(mesh: &Mesh, keep: f32, stay: &[bool]) -> Mesh {
             let like = |a: &u32, b: &u32| dot(normal_of(*a), flat).total_cmp(&dot(normal_of(*b), flat));
             let from = given[&key(place)].iter().copied().max_by(like).unwrap_or(old);
             let best = normal_of(from);
-            // a strip along an edge, thinner than what may move, looks like the side it belongs to
-            let best = if dot(best, flat) < 0.5 { flat } else { best };
-            let known = own.iter().copied().find(|i| dot(less.normals[*i as usize], best) > 0.999);
-            // no larger triangle has this side, so it is none
-            let sliver = dot(normal, normal).sqrt() < 1e-3 * keep.max(1e-9);
+            // a corner from the other side of a crease (e.g. a 45-degree chamfer, dot 0.707) must not paint this face
+            let best = if !sliver && dot(best, flat) < 0.85 { flat } else { best };
+            let known = own.iter().copied().find(|i| dot(less.normals[*i as usize], best) > 0.9998);
             let known = known.or_else(|| own.first().copied().filter(|_| sliver));
             known.unwrap_or_else(|| {
                 less.places.push(place);
@@ -224,7 +230,7 @@ pub(crate) fn with_normals(form: &mut dyn Form, surface: &Surface, cell: f32) ->
             })
             .collect();
         let mut sides: Vec<Vec3> = Vec::new();
-        let mut weights: Vec<f32> = Vec::new();
+        let mut max_areas: Vec<f32> = Vec::new();
         let mut of = Vec::new();
         // the large ones first: they have asked farthest from the edges
         let mut seeds: Vec<Vec3> = Vec::new();
@@ -234,25 +240,27 @@ pub(crate) fn with_normals(form: &mut dyn Form, surface: &Surface, cell: f32) ->
         of.resize(own.len(), 0);
         for n in order {
             let normal = normals[n];
-            // 25 degrees
-            let near = seeds.iter().position(|seed| dot(*seed, normal) > 0.906);
+            // 18 degrees: never merges a 45-degree chamfer with a flat face or absorbs a 22.5-degree bisector
+            let near = seeds.iter().position(|seed| dot(*seed, normal) > 0.951);
             let side = near.unwrap_or_else(|| {
                 seeds.push(normal);
                 sides.push([0.0; 3]);
-                weights.push(0.0);
+                max_areas.push(0.0);
                 sides.len() - 1
             });
-            let weight = area(&n).min(cell * cell) + 1e-4 * fine * fine;
-            // what is more than 8 degrees off belongs to it, but does not turn it
-            if dot(seeds[side], normal) > 0.99 {
+            let face_area = area(&n);
+            let weight = face_area.min(cell * cell) + 1e-4 * fine * fine;
+            // what is more than 5 degrees off belongs to it, but does not turn it
+            if dot(seeds[side], normal) > 0.996 {
                 sides[side] = add(sides[side], scale(normal, weight));
             }
-            weights[side] += weight;
+            max_areas[side] = max_areas[side].max(face_area);
             of[n] = side;
         }
-        // a side that only slivers have seen joins the one it is most alike
-        let most = weights.iter().copied().fold(0.0, f32::max);
-        let light = |side: usize| weights[side] < 0.03 * most;
+        // only a side made wholly of slivers joins the one it is most alike; a real chamfer beside a big wall keeps its own normal
+        let sliver_limit = 0.02 * fine * fine;
+        let any_real = max_areas.iter().any(|a| *a >= sliver_limit);
+        let light = |side: usize| any_real && max_areas[side] < sliver_limit;
         let to: Vec<usize> = (0..sides.len())
             .map(|side| {
                 let others = (0..sides.len()).filter(|other| !light(*other));
@@ -265,11 +273,10 @@ pub(crate) fn with_normals(form: &mut dyn Form, surface: &Surface, cell: f32) ->
         let mut sides: Vec<Vec3> = used.iter().map(|side| sides[*side]).collect();
         if sides.len() == 1 && !surface.cut[at] {
             let there = unit(of_places[at]);
-            // It counts on a bend, where the triangles around look different ways. Where they all look one way and the corner
-            // another, an edge is near.
+            // It counts on a bend, where the triangles around look different ways. On a flat face the interior samples are exact.
             let bend = normals.iter().zip(own).filter(|(_, (face, _))| areas[*face as usize] > 0.05 * fine * fine);
             let bend = bend.map(|(normal, _)| dot(*normal, unit(sides[0]))).fold(1.0, f32::min);
-            if dot(there, unit(sides[0])) > bend.max(0.8) - 1e-3 {
+            if bend < 0.998 && dot(there, unit(sides[0])) > bend.max(0.8) {
                 sides[0] = there;
             }
         }
@@ -308,10 +315,20 @@ fn calm(mesh: &mut Mesh, small: f32) {
         }
     }
     stays.iter_mut().zip(&mesh.cut).for_each(|(stays, cut)| *stays |= cut);
+    // corners sitting on a crease (more than one normal at the same place) never smooth
+    let mut counts: HashMap<[u32; 3], u32> = HashMap::new();
+    for place in &mesh.places {
+        *counts.entry(place.map(f32::to_bits)).or_default() += 1;
+    }
+    for (stay, place) in stays.iter_mut().zip(&mesh.places) {
+        if counts[&place.map(f32::to_bits)] > 1 {
+            *stay = true;
+        }
+    }
     for _ in 0..10 {
         let old = &mesh.normals;
         let mean = |i: usize| {
-            let near = around[i].iter().map(|k| old[*k as usize]).filter(|normal| dot(*normal, old[i]) > 0.94);
+            let near = around[i].iter().map(|k| old[*k as usize]).filter(|normal| dot(*normal, old[i]) > 0.985);
             unit(near.fold(scale(old[i], 2.0), add))
         };
         mesh.normals = (0..old.len()).into_par_iter().map(|i| if stays[i] { old[i] } else { mean(i) }).collect();

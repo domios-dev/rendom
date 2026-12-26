@@ -220,3 +220,127 @@ fn a_sheet_between_the_corners_is_found() {
     }
     assert!(worst < 0.01, "{worst} of the sheet is lost");
 }
+
+/// A turned prism with 45-degree chamfers (like a cut crystal blade) keeps distinct normals on every face and chamfer:
+/// a corner where a chamfer meets a flat face gets one normal for each face, never a mean between them.
+#[test]
+fn a_chamfered_box_keeps_sharp_creases() {
+    // Rotate by the exact angle where one 45-degree chamfer faces near a sensitive axis
+    let (cs, sn) = (0.838671f32, 0.544639f32);
+    let into = |p: Vec3| [p[0] * cs + p[1] * sn, -p[0] * sn + p[1] * cs, p[2]];
+    let chamfer = 0.25f32;
+    let half = [0.85f32, 0.65, 1.4];
+    let mut form = plain(|p| {
+        let q = into(p);
+        let dx = q[0].abs() - half[0];
+        let dy = q[1].abs() - half[1];
+        let dz = q[2].abs() - half[2];
+        let box_d = dx.max(dy).max(dz);
+        let cham_d = (dx + dy + chamfer) * std::f32::consts::FRAC_1_SQRT_2;
+        box_d.max(cham_d)
+    });
+    let baked = bake(&mut form, [[-1.5, -1.5, -1.7], [1.5, 1.5, 1.7]], &Options::new(0.06), &mut quiet).unwrap();
+    let mesh = &baked.mesh;
+    assert_eq!(mesh.open_edges(), 0);
+    // Exact valid face normals in local (blade) space: 6 box axes + 4 vertical 45-deg chamfers
+    let s = std::f32::consts::FRAC_1_SQRT_2;
+    let valid: [Vec3; 10] = [
+        [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0],
+        [s, s, 0.0], [s, -s, 0.0], [-s, s, 0.0], [-s, -s, 0.0],
+    ];
+    let (mut all, mut bad_corner, mut max_off_deg) = (0.0f64, 0.0f64, 0.0f32);
+    for corners in &mesh.corners {
+        let [a, b, c] = corners.map(|i| mesh.places[i as usize]);
+        let fn_ = rendom_core::math::cross(rendom_core::math::sub(b, a), rendom_core::math::sub(c, a));
+        let twice = rendom_core::math::dot(fn_, fn_).sqrt();
+        let longest = [rendom_core::math::sub(b, a), rendom_core::math::sub(c, b), rendom_core::math::sub(a, c)]
+            .into_iter()
+            .map(|e| rendom_core::math::dot(e, e).sqrt())
+            .fold(0.0f32, f32::max);
+        let area = 0.5 * f64::from(twice);
+        // skip colinear edge needles thinner than 1 mm
+        if twice < 1e-3 * longest || area < 1e-5 {
+            continue;
+        }
+        all += area;
+        let fnu = rendom_core::math::normalize(fn_);
+        let fn_local = into(fnu);
+        // Closest true face to this triangle's geometric normal
+        let face = *valid.iter().max_by(|u, v| rendom_core::math::dot(**u, fn_local).total_cmp(&rendom_core::math::dot(**v, fn_local))).unwrap();
+        let mut worst_here = 0.0f32;
+        for &ci in corners {
+            let nl = into(mesh.normals[ci as usize]);
+            let d = rendom_core::math::dot(nl, face).clamp(-1.0, 1.0);
+            let deg = d.acos().to_degrees();
+            worst_here = worst_here.max(deg);
+        }
+        max_off_deg = max_off_deg.max(worst_here);
+        if worst_here > 3.0 {
+            bad_corner += area;
+        }
+    }
+    println!(
+        "chamfered box: {} tris, max_corner_off={max_off_deg:.2} deg, bad_area={:.3}%",
+        mesh.corners.len(),
+        100.0 * bad_corner / all
+    );
+    assert!(bad_corner < 0.002 * all, "{:.3}% of surface has a blended/wrong normal (max {max_off_deg:.1} deg)", 100.0 * bad_corner / all);
+    assert!(max_off_deg < 3.0, "a non-sliver triangle corner normal is {max_off_deg:.1} deg off its true face");
+
+    // Second case: narrow 45-degree chamfer (1.3 cells wide) beside a wide flat wall, plus a slanted roof and
+    // an intersecting second blade — verifies narrow chamfers are never dropped or averaged with adjacent walls.
+    let mut blades = plain(|p| {
+        let q = into(p);
+        let blade = |q: Vec3, r: [f32; 4], h: f32, slope: f32, c: f32| {
+            let dx = (r[0] - q[0]).max(q[0] - r[1]);
+            let dy = (r[2] - q[1]).max(q[1] - r[3]);
+            let x = q[0] - 0.5 * (r[0] + r[1]);
+            let m = dx.max(dy);
+            let top = (q[2] - h - slope * x) / (1.0 + slope * slope).sqrt();
+            let bot = -q[2];
+            m.max(top).max(bot).max((dx + dy + c) * std::f32::consts::FRAC_1_SQRT_2)
+        };
+        let a = blade(q, [-0.6, 0.5, -0.5, 0.6], 1.6, 0.45, 0.09);
+        let b = blade(q, [-1.0, -0.2, -0.8, 0.3], 1.1, -0.35, 0.14);
+        a.min(b)
+    });
+    let baked = bake(&mut blades, [[-1.4, -1.4, -0.3], [1.4, 1.4, 2.1]], &Options::new(0.06), &mut quiet).unwrap();
+    let mesh = &baked.mesh;
+    assert_eq!(mesh.open_edges(), 0);
+    // Check that no non-sliver triangle on a vertical flat face or 45-degree chamfer carries a corner normal
+    // tilted toward the adjacent face by more than 4 degrees (in particular, never a 22.5-degree bisector).
+    let (mut vert_all, mut vert_bad) = (0.0f64, 0.0f64);
+    for corners in &mesh.corners {
+        let [a, b, c] = corners.map(|i| mesh.places[i as usize]);
+        let fn_ = rendom_core::math::cross(rendom_core::math::sub(b, a), rendom_core::math::sub(c, a));
+        let twice = rendom_core::math::dot(fn_, fn_).sqrt();
+        let longest = [rendom_core::math::sub(b, a), rendom_core::math::sub(c, b), rendom_core::math::sub(a, c)]
+            .into_iter()
+            .map(|e| rendom_core::math::dot(e, e).sqrt())
+            .fold(0.0f32, f32::max);
+        let area = 0.5 * f64::from(twice);
+        if twice < 2e-3 * longest || area < 1e-4 {
+            continue;
+        }
+        let fnu = rendom_core::math::normalize(fn_);
+        let fn_local = into(fnu);
+        if fn_local[2].abs() > 0.15 {
+            continue;
+        }
+        vert_all += area;
+        let face = *valid[..10]
+            .iter()
+            .filter(|v| v[2] == 0.0)
+            .max_by(|u, v| rendom_core::math::dot(**u, fn_local).total_cmp(&rendom_core::math::dot(**v, fn_local)))
+            .unwrap();
+        let worst = corners
+            .iter()
+            .map(|&ci| rendom_core::math::dot(into(mesh.normals[ci as usize]), face).clamp(-1.0, 1.0).acos().to_degrees())
+            .fold(0.0f32, f32::max);
+        if worst > 4.0 {
+            vert_bad += area;
+        }
+    }
+    println!("intersecting blades: {} tris, bad vertical/chamfer area={:.3}%", mesh.corners.len(), 100.0 * vert_bad / vert_all);
+    assert!(vert_bad < 0.005 * vert_all, "{:.3}% of vertical/chamfer faces have a blended normal", 100.0 * vert_bad / vert_all);
+}
