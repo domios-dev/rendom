@@ -1,12 +1,14 @@
 //! Semantic and timeline validation for [`Scene`].
 
+use crate::read::Lines;
 use crate::scene::{Build, Group, Object, SCHEMA, Scene, Seen};
 use rendom_core::math::{cross, dot, sub};
 use rendom_core::{Camera, Error, Failure, FilmTime, Name, Tick};
 use rendom_motion::Value;
 use rendom_motion::evaluate::engine_operators;
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 
 fn refused(code: &str, message: String, next: &str) -> Error {
     Error::new(Failure::Refused, code, message, next)
@@ -39,24 +41,38 @@ pub fn path_fault(path: &str) -> Option<&'static str> {
 /// How a file is really spelled, if that differs from `path`. Windows opens it all the same,
 /// other systems do not. `None` also if there is no such file: whoever reads it will say so.
 pub fn other_spelling(folder: &Path, path: &str) -> Option<String> {
-    let mut at = folder.to_path_buf();
-    let mut real = Vec::new();
-    for part in path.split('/') {
-        let entries = std::fs::read_dir(&at).ok()?;
-        let names: Vec<String> = entries
-            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-            .collect();
-        let exact = names.iter().find(|name| *name == part);
-        let near = || {
-            let same = |name: &&String| name.to_lowercase() == part.to_lowercase();
-            names.iter().find(same)
-        };
-        let name = exact.or_else(near)?;
-        at.push(name);
-        real.push(name.clone());
+    Folders::default().other_spelling(folder, path)
+}
+
+/// The names in the folders of a film, each listed once. It lives only as long as one scene is read, for a scene names
+/// many files of the same folders, and such a folder may hold thousands.
+#[derive(Default)]
+pub(crate) struct Folders(RefCell<HashMap<PathBuf, Option<Vec<String>>>>);
+
+impl Folders {
+    /// As [`other_spelling`].
+    pub fn other_spelling(&self, folder: &Path, path: &str) -> Option<String> {
+        let mut listed = self.0.borrow_mut();
+        let mut at = folder.to_path_buf();
+        let mut real = Vec::new();
+        for part in path.split('/') {
+            let names = listed.entry(at.clone()).or_insert_with(|| {
+                let entries = std::fs::read_dir(&at).ok()?;
+                Some(entries.filter_map(|entry| entry.ok()?.file_name().into_string().ok()).collect())
+            });
+            let names = names.as_ref()?;
+            let exact = names.iter().find(|name| *name == part);
+            let near = || {
+                let same = |name: &&String| name.to_lowercase() == part.to_lowercase();
+                names.iter().find(same)
+            };
+            let name = exact.or_else(near)?;
+            at.push(name);
+            real.push(name.clone());
+        }
+        let real = real.join("/");
+        (real != path).then_some(real)
     }
-    let real = real.join("/");
-    (real != path).then_some(real)
 }
 
 /// Every file a scene names itself, with its place in the text. Tables are read before.
@@ -219,7 +235,7 @@ fn no_model(scene: &Scene, model: &Name, object: &Object) -> Option<Error> {
 
 pub(crate) fn check_located(
     scene: &Scene,
-    located: Option<(&str, &BTreeMap<String, u32>)>,
+    located: Option<(&str, &Lines)>,
     table_sources: &BTreeMap<String, String>,
     folder: Option<&Path>,
 ) -> Vec<Error> {
@@ -260,8 +276,9 @@ pub(crate) fn check_located(
         ));
     }
 
+    let folders = Folders::default();
     for (place, path) in files(scene) {
-        let spelled = || other_spelling(folder?, path);
+        let spelled = || folders.other_spelling(folder?, path);
         let (what, next) = match path_fault(path) {
             Some(fault) => (
                 fault.to_owned(),

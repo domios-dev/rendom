@@ -51,6 +51,9 @@ void main(uint3 id : SV_DispatchThreadID)
         }
         bool field = false;
 #if FIELD
+        // Tried and taken back: lanes that take the next ray when they are done (3 to 4 times slower on a quiet card), and one
+        // place for the film's function in walk, hit and normal: that changed 41,212 pixels of one scene, and nobody knows why.
+        // A `static` of the film also has to start anew for each ray then.
         Marched m = march(ray, most);
         marched = m.started;
         ran_out = m.ran_out;
