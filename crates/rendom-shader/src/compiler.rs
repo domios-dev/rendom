@@ -440,7 +440,10 @@ impl Shader {
         // and what was kept before these steps existed is still good.
         let (spirv, hash, unset) = match statics_from_zero(&spirv) {
             Some(found) => match found.words {
-                Some(spirv) => (spirv, cache::hash([v.spirv.as_bytes(), b"statics 2"]), found.unset),
+                Some(spirv) => {
+                    let bytes: Vec<u8> = spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    (spirv, cache::hash([&bytes[..]]), found.unset)
+                }
                 None => (spirv, v.spirv, found.unset),
             },
             None => (spirv, v.spirv, vec![]),
