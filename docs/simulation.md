@@ -1,97 +1,93 @@
 # Simulation: pieces that collide and pile up
 
-How `rendom bake` works, why this solver, what it costs, where it ends. For authors: `rendom guide simulate`. The contract with the other crates is in `docs/ARCHITECTURE.md`, "Baked cache".
+How `rendom bake` works, solver choice, cost and limits. Usage: `rendom guide simulate`. Crate contract: `docs/ARCHITECTURE.md`, "Baked cache".
 
-## The solver, by trial
+## Solver trial
 
-10,000 stones of 20 to 50 cm fall in a loose block onto a hill with a ring around it, given as a distance field. RTX 4090, 24 threads; other work ran beside it, so times are rough.
+10,000 stones (20–50 cm) dropped onto a distance-field hill with a ring (RTX 4090, 24 CPU threads, shared machine; rough times):
 
-| | rapier 0.36.1, field as our own contact | rapier 0.36.1, field as triangles of 10 cm | nexus 0.7.0 on the card, field as triangles of 20 cm |
+| | rapier 0.36.1, field contact | rapier 0.36.1, 10 cm triangles | nexus 0.7.0 (GPU), 20 cm triangles |
 |---|---|---|---|
-| Steps a second, inner rounds | 60, 4 | 60, 4 | 60, 4 |
-| Time for a step | 16 ms | 16 ms | 13 ms, the first run 62 ms |
-| Two runs | the same bits, also with 4 and 12 threads | not tried | **differ**, although its deterministic mode was on |
-| Stones that fell through the ground | 0 | 8 | 3 and 4 |
-| Deepest corner in the ground | 18 mm | through it | 60 to 65 mm |
-| Way in the last second, median and 99 of 100 | 0.01 and 0.5 mm | 0.03 and 7.5 mm | 0.03 and 8 mm |
-| Takes a distance field | yes, through its open contact interface | no | no |
+| Steps/s, inner rounds | 60, 4 | 60, 4 | 60, 4 |
+| Time / step | 16 ms | 16 ms | 13 ms (first 62 ms) |
+| Repeatability | bit-identical (4 & 12 threads) | untested | **differs** even in deterministic mode |
+| Fell through ground | 0 | 8 | 3 and 4 |
+| Max ground overlap | 18 mm | through | 60–65 mm |
+| Last-second motion (med / p99) | 0.01 / 0.5 mm | 0.03 / 7.5 mm | 0.03 / 8 mm |
+| Native distance field | yes (custom contact) | no | no |
 
-**Decision: rapier on the processor, with our own contact against the distance field.** It is as fast as the card for this number, loses nothing, and gives the same bits, on which the whole idea of a stored result rests. It also leaves the card to the film. A solver of our own was not written: this one already meets every need, and the hard part, boxes against boxes in a stable heap, is the part we would have to repeat.
+**Decision: rapier on CPU with custom field contact.** Matches GPU speed at 10,000 stones, zero fall-through, bit-identical across thread counts, leaves GPU free.
 
-What we added (`crates/rendom-sim/src/solver.rs`):
+Additions (`crates/rendom-sim/src/solver.rs`):
+- **Field contact:** skin points query the grid; <= 4 contacts kept, preferring prior step's (fixes 1-in-10 eternal creep).
+- **Contact stiffness:** 90 Hz (was 30 Hz) cuts max stone-stone overlap 67 -> 9 mm at equal cost.
+- **Settling:** <2 mm since last stored frame damps velocity; <1 cm/s sleeps and wakes on neighbour motion; at >=95 % still, remaining touching stones damp progressively.
+- **Impulse clamp:** pushed speed <= `previous + 2 * pusher` (prevents 12 m/s ejection from squeezed lumps).
+- **Checkpoints:** full solver state saved each second; restarting from poses + velocities loses contact forces and shivers.
 
-- **Contact with the field.** Spots on the skin of a stone ask the grid for distance and way out. At most four of them hold the stone, and those of the step before are preferred. Without that, one stone in ten crept over uneven ground for ever.
-- **Stiffer contacts** (90 instead of 30 Hz): the deepest overlap of two stones fell from 67 to 9 mm at the same cost.
-- **A heap comes to rest.** The engine lets it rest only as a whole, and it holds a piece by other corners in each step, so the last ones creep for ever. Therefore: what has come less than 2 mm since the last stored frame loses its speed; what has come less than 1 cm in a second sleeps, and wakes when something that touches it moves; once 95 of 100 stones lie still, the others lose speed more and more as long as they touch something.
-- **No speed out of nothing.** A stone squeezed into a heavy lump was shot out of a quiet heap with up to 12 m/s. Now nothing gets faster by a push than it was, plus twice what pushed it.
-- **It is saved as a whole** after each second. Set up anew from places and speeds it forgets the forces between the stones, and the heap shivers.
+## Mortar trial
 
-## Mortar, by trial
+`examples/pile` (10,000 stones, 41,000 joints), flat ground:
 
-Neighbours that touch hold together until a pull or a shear is beyond the strength of the joint. Two ways were tried on the tower of `examples/pile` (10,000 stones, 41,000 joints) on flat ground:
-
-| | A fixed joint of rapier for each | Lumps: what holds together is one body |
+| | Rapier fixed joint / pair | Lumps (bonded stones = one body) |
 |---|---|---|
-| The untouched tower after 1 s | its top has sunk by 245 mm | 1 mm |
-| Work for that second | 6.6 s | 1.9 s |
-| Blown at the foot | the wall is drawn out like rubber before it tears | it tears at once |
-| Work for each second of the fall | 9 s | 2 to 3 s |
+| Untouched tower sink (1 s) | 245 mm | 1 mm |
+| Compute (that second) | 6.6 s | 1.9 s |
+| Blow at foot | stretches like rubber | tears cleanly |
+| Compute / fall second | 9 s | 2–3 s |
 
-**Decision: lumps** (`crates/rendom-sim/src/mortar.rs`). What the joints inside a lump carry is calculated from the hits outside: the lump is taken as a net of stones and slightly soft joints, solved by conjugate gradients. A joint that carries too much breaks, and a lump whose joints no longer reach from one end to the other becomes two. No foreign code; the method is textbook.
+**Decision: lumps** (`crates/rendom-sim/src/mortar.rs`). External hits drive a conjugate-gradient stress solve over each lump's joint net (textbook, no foreign code); overloaded joints break and split disconnected parts.
+- Seed-varied strength; lying joints hold 1/2 of standing, grain boundaries 1/7 (breaks into lumps along joints).
+- Impact crosses a wall in ~10 steps; excess load transfers to the stone's grain.
+- **Resting weight trap:** rapier loads 1,800 t onto 2–56 of 320 foot stones (rotating per step), breaking untouched towers. Fix: take total weight only and distribute via net with soft props.
+- Unhit broken parts keep moving; hit parts stop.
 
-- **Strength** differs by seed. Lying joints hold half as much as standing ones, and joints between grains (cells of a few stones, a few metres for hard mortar) hold a seventh: so it breaks into lumps along the joints.
-- **A hit** goes through the wall in about ten steps. What a stone cannot pass on alone is felt by its whole grain.
-- **Resting weight.** The engine holds 1,800 t by 2 to 56 of the 320 stones of the foot, others in each step. That is good for its motion, but it broke a tower nobody had touched. So only the sum is taken from it, and which stone bears how much follows from the net, with a soft prop under each stone that touches.
-- **The parts go on** as before if only the broken joint held them, and stop if they were hit themselves.
+## Cost
 
-## What it costs now
-
-96 steps a second, 48 stored frames a second, half of the threads of the machine.
+96 steps/s, 48 stored frames/s, half of CPU threads, loose stones (no `mortar`):
 
 | | 10,000 stones | 100,000 stones |
 |---|---|---|
-| Until everything rests | 13 s of film | not wholly within 20 s: 11 stones still moved |
-| Work | 11 s | 286 s for 20 s |
-| On the disk | 227 MB | 3.2 GB |
-| Reading one moment alone | 0.6 ms | 8 ms |
-| Deepest corner in the ground | 19 mm, 7 stones deeper than 10 mm | 42 mm, 316 stones deeper than 10 mm |
-| Stone in stone: median, 99 of 100, most | 0.2, 3.2, 14 mm | 0.3, 6.8, 38 mm |
-| Moving more than 1 mm in the last second | none | 53 |
+| Time to rest | 13 s film | >20 s (11 moving at 20 s) |
+| Compute | 11 s | 286 s for 20 s |
+| Disk | 227 MB | 3.2 GB |
+| Random single-moment read | 0.6 ms | 8 ms |
+| Ground overlap | max 19 mm (7 > 10 mm) | max 42 mm (316 > 10 mm) |
+| Stone-stone overlap (med / p99 / max) | 0.2 / 3.2 / 14 mm | 0.3 / 6.8 / 38 mm |
+| Moving >1 mm in last s | 0 | 53 |
 
-Loose stones, without `mortar`. A tower in mortar takes two to three times the work while it breaks; with 100,000 stones the blow and the first second took 257 s on a busy machine, and more was not tried.
+`mortar` costs 2–3x while breaking (100,000-stone blow + 1st s: 257 s on busy machine). `examples/pile` (10,000 stones, 32 m, `burst` 19, `mortar` 0.7): rests at 13 s, 21 s compute, 221 MB.
 
-The film `examples/pile` (a tower of 10,000 stones, 32 m high, `burst` 19 at one foot, `mortar` 0.7): all rests after 13 s of film, calculated in 21 s, 221 MB.
-
-**Tolerance.** A resting stone moves less than 10 mm in the last second before the end and not at all after it. A corner may stand 2 cm in the ground where the ground has a sharp fold, because the grid rounds it (its cells are half the edge of a middling stone).
+**Tolerance:** resting stones move <10 mm in the last second, 0 after; <= 2 cm ground overlap at sharp folds (grid cell = half median stone edge).
 
 ## Limits
 
-- The ground is taken as it is at `at`. A distance field that moves later is not followed.
-- Nothing moves the pieces on from their heap: `simulate` is the last node.
-- An operator of the film cannot move what is simulated (`bake.film_operator`), because only the card knows where. One that only writes values such as heat may stand beside it and goes on during the fall, as long as it does not read the place (`bake.value_reads_place`).
-- Whether a tower falls depends on the blow like in life: with little `burst` it can stand on the rest of its foot, or lean and jam. Then give more `burst`, or less `mortar`.
-- Pressure alone breaks no stone and no joint, only pull and shear do.
-- The same bits are proven on this machine. On another processor a new bake should agree, but that was not tried; the stored result can be copied there instead, and then it only draws.
-- The distance field is sampled by the card. Another card may give other last digits and thus another bake; a stored one stays good.
-- With 100,000 stones a few still creep after 20 s, and the heap is stopped there or where `seconds` says. `rendom bake` says how many (`moving`) and how to give it longer.
-- Stones themselves do not break or float.
+- Ground sampled once at `at`; later field motion is ignored.
+- `simulate` must be the last node.
+- Film operators cannot move simulated pieces (`bake.film_operator`); value-only operators (e.g. heat) run alongside if they never read place (`bake.value_reads_place`).
+- Low `burst` or high `mortar` can leave a tower standing or jammed.
+- Pull and shear break joints, not compression.
+- Bit-identity proven on one machine; across CPUs copy the cache instead of re-baking.
+- GPU field sampling may differ in the last bit on another GPU (existing caches stay valid).
+- At 100,000 stones a few creep past 20 s; baking stops at 20 s or `seconds` and reports `moving`.
+- Stones do not shatter or float.
 
 ## Water splash and smoke
 
-Not built. What follows is calculated from sizes or estimated; nothing here was measured unless it says so.
+Unbuilt; estimated unless marked measured.
 
-**Water.** Our films show dark water from afar, with things that fall into it. What one sees is rings, a crown of drops, and a mirror that breaks.
+**Water** (dark water from afar: rings, drop crown, broken mirror):
 
-| Way | With what | Cost | Worth it |
+| Option | Design & sources | Cost | Verdict |
 |---|---|---|---|
-| Rings and drops from the hits | The bake writes a table of hits; rings are a sum of waves in the water's normal, drops are points on thrown paths. Both are functions of film time: no history, no store | the table is a few MB at most; two million points cost 1.2 ms a frame (measured, question 9) | **yes, first** |
-| Real water | Particles and grid (FLIP or MPM) on the card, a surface made of the particles for each frame. nexus has MPM under Apache-2.0, but its runs did not agree here; SPlisHSPlasH and salva calculate on the processor | 2 million particles at 24 frames a second are 576 MB for each second of film for places alone, and a surface comes on top. A solver, a surface and a look of its own | **no**, until a shot shows water close up that pours or breaks |
+| Hit-table rings & drops | Sum waves in water normal + ballistic points. Pure function of time, no store | Few MB table; 2M points = 1.2 ms/frame (measured, Q9) | **Yes, first** |
+| Real water (FLIP/MPM) | GPU particles + per-frame surface. nexus MPM (Apache-2.0) non-deterministic; SPlisHSPlasH & salva CPU-only | 2M @ 24 fps = 576 MB/s positions + surface & look | **No**, until close-up pouring/breaking |
 
-**Smoke and dust.** A tower that falls without dust looks like a model. This is the larger gap.
+**Smoke and dust** (larger gap: falling tower without dust reads as a model):
 
-| Way | With what | Cost | Worth it |
+| Option | Design & sources | Cost | Verdict |
 |---|---|---|---|
-| Dust from the hits | The same table of hits: each hard one throws points, and a soft cloud goes into `film_air`, wider and thinner with time | as fog now; no store | **yes, first** |
-| Real smoke | A small solver of our own on the card: carry, pressure, a little swirl, on a grid of 128 by 128 by 96, pushed by the stones, stopped by the same distance field. The method is textbook (semi-Lagrangian steps with a pressure solve) and needs no foreign code | one number of 16 bits for each cell is 3.1 MB a frame, 75 MB for each second of film; it fits into this store as it is. The fog pass must learn to read a grid | **second**, if the cloud from the hits looks too simple. Then for one hero shot at a time |
+| Hit-table dust | Hard hits emit points + expanding `film_air` cloud | Same as fog, no store | **Yes, first** |
+| Real smoke | Custom GPU 128x128x96 grid, semi-Lagrangian + pressure (textbook, no foreign code), pushed by stones, bounded by field | 16-bit = 3.1 MB/frame, 75 MB/s; fits current cache; fog pass reads grid | **Second**, hero shots only |
 
-**Recommendation.** The bake writes its table of hits (`<object>.hits.<digest>.rtab`: `tick` from the beginning of the fall, `place`, `strength` in newton seconds, `speed` in metres a second, `stone`). Next: make rings, drops and dust from it with the operators and points that exist. That gives most of what one sees in our films, costs nothing per frame and keeps every frame a function of time. Then a small smoke solver, if a shot asks for it. Real water last, and only for a shot that cannot be made without it.
+**Next:** `rendom bake` writes `<object>.hits.<digest>.rtab` (`tick` from fall start, `place`, `strength` N·s, `speed` m/s, `stone`). Build rings, drops and dust from it first, hero-shot smoke second if needed, real water last.
