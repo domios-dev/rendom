@@ -777,7 +777,7 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
     if let Some(err) = Error::all(scene.check_time(time)) {
         return Err(err);
     }
-    let quality = resolve_quality(Some(quality_name), asked.samples)?;
+    let quality = resolve_quality(Some(quality_name), asked.samples)?.for_frame(scene.frame);
     if let Some(err) = Error::all(quality.check(scene)) {
         return Err(err);
     }

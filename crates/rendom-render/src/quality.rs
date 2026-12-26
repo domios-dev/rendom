@@ -100,6 +100,19 @@ impl Quality {
         })
     }
 
+    /// Adapts a named preset's pixel dimensions to a scene's `frame` (`[width, height]`):
+    /// half-resolution presets (`clay`, `raw`, `draft`) scale `frame` by 1/2,
+    /// while full-resolution presets (`look`, `final`) match `frame`.
+    pub fn for_frame(mut self, frame: [u32; 2]) -> Self {
+        let half = self.size[0] < 1080 && self.size[1] < 1080;
+        self.size = if half {
+            [(frame[0] / 2).max(1), (frame[1] / 2).max(1)]
+        } else {
+            frame
+        };
+        self
+    }
+
     /// Everything that does not fit the scene.
     pub fn check(&self, scene: &Scene) -> Vec<Error> {
         let mut errors = Vec::new();
@@ -125,5 +138,20 @@ impl Quality {
             ));
         }
         errors
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn for_frame_adapts_portrait_and_wide_presets() {
+        assert_eq!(Quality::named("final").unwrap().for_frame([1080, 1920]).size, [1080, 1920]);
+        assert_eq!(Quality::named("draft").unwrap().for_frame([1080, 1920]).size, [540, 960]);
+        assert_eq!(Quality::named("final").unwrap().for_frame([1920, 1080]).size, [1920, 1080]);
+        assert_eq!(Quality::named("look").unwrap().for_frame([1920, 1080]).size, [1920, 1080]);
+        assert_eq!(Quality::named("draft").unwrap().for_frame([1920, 1080]).size, [960, 540]);
+        assert_eq!(Quality::named("clay").unwrap().for_frame([1920, 1080]).size, [960, 540]);
     }
 }

@@ -693,11 +693,12 @@ struct LiveScene {
     shaders: Vec<PathBuf>,
 }
 
-fn load_live(asked: &Asked, quality: &Quality) -> Result<LiveScene, Error> {
+fn load_live(asked: &Asked, base_quality: &Quality) -> Result<(LiveScene, Quality), Error> {
     let usage = COMMANDS[0].usage;
     let read_time = || load_time(Some(&asked.scene), asked.time.as_deref(), usage);
     let loaded = load::scene(&asked.scene, || Ok(read_time()?.time.strikes))?;
     let time = read_time()?;
+    let quality = base_quality.clone().for_frame(loaded.scene.frame);
     if let Some(err) = Error::all(loaded.scene.check_time(&time.time)) {
         return Err(err);
     }
@@ -705,12 +706,15 @@ fn load_live(asked: &Asked, quality: &Quality) -> Result<LiveScene, Error> {
         return Err(err);
     }
     let span = resolve_shot(&loaded.scene, &time.time, asked.shot.as_deref())?;
-    Ok(LiveScene {
-        loaded,
-        time,
-        span,
-        shaders: Vec::new(),
-    })
+    Ok((
+        LiveScene {
+            loaded,
+            time,
+            span,
+            shaders: Vec::new(),
+        },
+        quality,
+    ))
 }
 
 fn open_renderer<'a>(
@@ -865,8 +869,8 @@ fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     let _stop = PlayStopGuard::install();
     rendom_scene::keep_tables();
 
-    let quality = resolve_quality(Some(&asked.quality), Some(asked.samples))?;
-    let mut live = load_live(&asked, &quality)?;
+    let base_quality = resolve_quality(Some(&asked.quality), Some(asked.samples))?;
+    let (mut live, quality) = load_live(&asked, &base_quality)?;
     let gpu = Device::new(DeviceOptions::default()).map_err(rendom_render::error::of_card)?;
     let card_info = gpu.info().clone();
     log("gpu", format!("{}, driver {}", card_info.name, card_info.driver));
@@ -1020,7 +1024,7 @@ fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 return None;
             }
             let names: Vec<String> = changed.iter().map(|(p, _)| shown(p)).collect();
-            let attempt = || load_live(&asked, &quality);
+            let attempt = || load_live(&asked, &base_quality).map(|(new_live, _)| new_live);
             match attempt() {
                 Ok(new_live) => {
                     *last_error = None;
