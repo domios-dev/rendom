@@ -757,7 +757,58 @@ Measured on 25 December 2026, alone on the card (`card.py alone`), quality `fina
 - Films without copies are as fast as before: the four frames of the race are within 1.2 % either way over two runs of each, and bit for bit the same, as are the frames 48, 96 and 112 of the tower.
 - The first million is drawn with the ground of an older `make_meadow.py`, wider than the field; it is the same in all four rows.
 
+**The simpler tuft for far away, and wind** (26 December 2026, `a995d2b`, alone on the card, three frames, twice in turned order; both values):
+
+| Scene | Trace, ms | Shadow, ms | Frame, ms |
+|---|---|---|---|
+| a million blades in 30,600 full tufts | 90.1 / 91.1 | 18.4 / 18.4 | 219 / 221 |
+| every tuft with a quarter of its bodies, near ones too | 70.6 / 71.1 | 14.8 / 14.8 | 195 / 197 |
+| every tuft with an eighth of them | 63.3 / 63.1 | 13.2 / 13.3 | 186 / 187 |
+| the meadow of 5,000 copies, calm | 61.6 / 62.0 | 13.1 / 13.3 | 184.5 / 186.1 |
+| the same in the wind | 61.9 / 62.4 | 13.2 / 13.5 | 189.7 / 191.1 |
+
+- **No simpler tufts for far away.** Even if all of them were simple, the near ones too, a frame would win 15 % at most. With full ones near by it is less, and each change from one to the other is a chance to flicker.
+- **Wind costs 5 ms a frame** (3 %) for 5,000 copies: 4.2 ms of it is the structure over the copies, built anew for each of the 32 samples, which a calm meadow needs once.
+- The same day beat04 took 1,153 / 1,156 ms as pieces and 1,163 / 1,170 ms in tufts, beat12, where nothing repeats, 862 / 857 ms.
+
 **What would change it:** models that are compacted after they are built would take less; not tried. Not measured: copies that all move at once, and models of more than 31,000 bodies.
+
+## 13. Meshes of triangles
+
+Measured on 26 December 2026 with `a995d2b`, alone on the card (`card.py alone`), quality `final` (1080x1920, 32 samples), median of three frames after two for warming up, every scene twice in turned order; both values stand there; times to set up are those of the second turn. "Room" as in section 12; about 517 MB of it belong to any film.
+
+| Scene | Read and set up, s | Room for the film, MB | Trace, ms | Shadow, ms | Frame, ms |
+|---|---|---|---|---|---|
+| one urn of 1,000,000 triangles | 0.21 | 562 | 45.6 / 47.0 | 13.0 / 13.2 | 188 / 194 |
+| the same, structure not compacted | 0.23 | 646 | 46.1 / 45.7 | 12.8 / 12.8 | 188 / 189 |
+| 1,003,302 small boxes on the same skin | 2.8 | 629 | 68.2 / 68.2 | 13.2 / 13.0 | 216 / 217 |
+| 1,000 copies of an urn of 172,800 triangles | 0.09 | 526 | 54.9 / 55.6 | 12.6 / 12.7 | 185 / 187 |
+| of 10,800 | 0.04 | 518 | 53.3 / 52.4 | 10.9 / 10.6 | 186 / 180 |
+| of 720 | 0.05 | 517 | 50.8 / 51.0 | 10.2 / 10.0 | 178 / 179 |
+| as 1,000 boxes | 0.03 | 517 | 52.0 / 51.8 | 9.4 / 9.4 | 174 / 175 |
+
+- **A million triangles are lighter than a million boxes:** 45 MB instead of 112, and the trace takes two thirds of the time. By trace and shadow together 3.6 thousand million rays a second against 2.6 (213 million rays a frame, reflections and shadows counted in). The pictures are not the same: the boxes leave gaps, and rays go on through them.
+- **Copies store a mesh once:** 1,000 urns of 172,800 triangles take 9 MB more than 1,000 boxes.
+- **No simpler levels for far away.** If every urn had 720 triangles, near ones too, a frame would win 4 %.
+- **Films without meshes** cost what they did: tower, frame 96, 811 / 809 ms before the merge (`bb718a9`) and 806 / 811 after it (`eb2f8a7`), pixels the same.
+
+What each optimisation gives:
+
+| Optimisation | Gain |
+|---|---|
+| Structure compacted after building | 84 of 129 MB for a million triangles; no time |
+| Normals in 4 bytes instead of 12, colours in 4 instead of 16 | 8 and 12 bytes a corner, by the size of the records; time not measured |
+| Cut-outs: only triangles with an edge in them are asked for each ray, the others sorted out when the file is read | a model marked as cut out though nothing is (1,000 urns, trace and shadow): 67.8 / 67.5 instead of 73.7 / 74.2 ms, a frame 3 % less. Bushes of leaf cards, where every triangle has an edge: nothing |
+
+**A named shape, as its function and as triangles.** A rock of 2 m, `rendom bake form` with cells of 2 cm: 31,932 triangles in 2.6 s, once, on a shared card. The surface is 0.05 mm off in the mean and 3.4 mm at most. All rocks here share one file; different ones take a file each.
+
+| Rocks | Function: trace, shadow, frame, ms | Triangles: trace, shadow, frame, ms |
+|---|---|---|
+| 1 | 119 / 120, 42 / 42, 267 / 270 | 54 / 53, 9.6 / 9.6, 169 / 170 |
+| 60 | 330 / 330, 94 / 94, 537 / 538 | 50 / 50, 10.7 / 10.7, 174 / 174 |
+| 300 | 596 / 597, 142 / 142, 866 / 867 | 49 / 50, 11.6 / 11.8, 189 / 190 |
+
+- **Default: bake, from the first one on,** whatever keeps its form, also if it moves or is copied. The function stays for a form that changes in every frame and for one looked at while its values are being tried.
 
 ## The card before and after
 
