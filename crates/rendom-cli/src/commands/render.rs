@@ -8,8 +8,9 @@
 
 use crate::commands::{
     default_job_dir_for_scene, default_out_dir, format_extension, frame_file_path, load_time, log,
-    of_job, of_output, parse_range, read_scene_revision, shown, total_frames, usage_error,
+    of_job, of_output, parse_range, read_job_manifest, read_scene_revision, shown, total_frames, usage_error,
 };
+use crate::commands::draw::resolve_quality;
 use crate::commands::drawn::{Drawn, OtherEngine, identities, kept, ranges, verify_existing_frame};
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use rendom_check::{IntegrityConfig, check_frame};
@@ -78,6 +79,14 @@ const RENDER_ARGS: &[Arg] = &[
         unit: "half-open A..B (e.g. 0f..48f, 0..2, 0..box.hit) or inclusive A..=B",
         default: "full film (0f..end)",
         about: "Frame range to render or resume.",
+    },
+    Arg {
+        name: "--samples",
+        value: "N",
+        required: false,
+        unit: "count (>= 1)",
+        default: "that of the quality",
+        about: "Samples of each pixel, the same for all frames of a clip. A clip that was begun with another number is refused, never mixed.",
     },
     Arg {
         name: "--out",
@@ -164,7 +173,7 @@ const RENDER_ERRORS: &[ErrorDoc] = &[
     ErrorDoc {
         code: "cli.usage",
         failure: Failure::Usage,
-        when: "Missing --scene, unknown or duplicate flag, invalid --mode/--order/--range/--max-attempts.",
+        when: "Missing --scene, unknown or duplicate flag, invalid --mode/--order/--range/--samples/--max-attempts.",
     },
     ErrorDoc {
         code: "cli.no_file",
@@ -180,6 +189,11 @@ const RENDER_ERRORS: &[ErrorDoc] = &[
         code: "clock.outside",
         failure: Failure::NotFound,
         when: "The requested --range lies outside 0f..end.",
+    },
+    ErrorDoc {
+        code: "render.other_samples",
+        failure: Failure::Refused,
+        when: "The folder holds frames of this clip with another number of samples; the answer says how to go on.",
     },
     ErrorDoc {
         code: "job.concurrent_spec_mismatch",
@@ -233,7 +247,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["render", Quality::NAMES[0]],
         topic: "rendering",
         summary: "Forms in flat colours, quickly.",
-        usage: "rendom render clay [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        usage: "rendom render clay [--scene FILE] [--time FILE] [--range A..B] [--samples N] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
             command: "rendom render clay --scene scene.json --range 0f..2f --out out/clay",
@@ -249,7 +263,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["render", Quality::NAMES[1]],
         topic: "rendering",
         summary: "Clay with colour bands and a shadow.",
-        usage: "rendom render raw [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        usage: "rendom render raw [--scene FILE] [--time FILE] [--range A..B] [--samples N] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
             command: "rendom render raw --scene scene.json --range 0f..2f --out out/raw",
@@ -265,7 +279,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["render", Quality::NAMES[2]],
         topic: "rendering",
         summary: "Render or resume a draft, crash-safe.",
-        usage: "rendom render draft [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        usage: "rendom render draft [--scene FILE] [--time FILE] [--range A..B] [--samples N] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
             command: "rendom render draft --scene scene.json --range 0f..2f --out out/draft",
@@ -281,7 +295,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["render", Quality::NAMES[3]],
         topic: "rendering",
         summary: "The same in look quality.",
-        usage: "rendom render look [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        usage: "rendom render look [--scene FILE] [--time FILE] [--range A..B] [--samples N] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
             command: "rendom render look --scene scene.json --range 0f..1f --out out/look",
@@ -297,7 +311,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["render", Quality::NAMES[4]],
         topic: "rendering",
         summary: "The same in final quality.",
-        usage: "rendom render final [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        usage: "rendom render final [--scene FILE] [--time FILE] [--range A..B] [--samples N] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
             command: "rendom render final --scene scene.json --range 0f..2f --out out/final",
@@ -325,6 +339,7 @@ struct Asked {
     scene: PathBuf,
     time: Option<PathBuf>,
     range: Option<String>,
+    samples: Option<u32>,
     out_dir: PathBuf,
     job_dir: PathBuf,
     mode: JobMode,
@@ -344,6 +359,7 @@ impl Asked {
         let mut mode_str: Option<String> = None;
         let mut order_str: Option<String> = None;
         let mut max_attempts_str: Option<String> = None;
+        let mut samples: Option<String> = None;
         let mut memory: Option<String> = None;
         let mut dry_run = false;
 
@@ -361,6 +377,7 @@ impl Asked {
                 "--scene" => &mut scene,
                 "--time" => &mut time,
                 "--range" => &mut range,
+                "--samples" => &mut samples,
                 "--out" => &mut out,
                 "--job" => &mut job,
                 "--mode" => &mut mode_str,
@@ -405,19 +422,15 @@ impl Asked {
             }
         };
 
-        let max_attempts = match max_attempts_str.as_deref() {
-            None => 3,
-            Some(s) => s
-                .parse::<u32>()
-                .ok()
-                .filter(|&n| n >= 1)
-                .ok_or_else(|| {
-                    usage_error(
-                        format!("--max-attempts \"{s}\" must be an integer >= 1"),
-                        usage,
-                    )
-                })?,
+        let count = |flag: &str, text: Option<String>| {
+            let read = |text: String| {
+                let number = text.parse::<u32>().ok().filter(|n| *n >= 1);
+                number.ok_or_else(|| usage_error(format!("{flag} \"{text}\" must be an integer >= 1"), usage))
+            };
+            text.map(read).transpose()
         };
+        let max_attempts = count("--max-attempts", max_attempts_str)?.unwrap_or(3);
+        let samples = count("--samples", samples)?;
 
         let memory = match memory.as_deref() {
             None | Some("on") => true,
@@ -435,6 +448,7 @@ impl Asked {
             scene,
             time: time.map(PathBuf::from),
             range,
+            samples,
             out_dir,
             job_dir,
             mode,
@@ -627,10 +641,11 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
     if let Some(err) = Error::all(scene.check_time(time)) {
         return Err(err);
     }
-    let quality = Quality::named(quality_name)?;
+    let quality = resolve_quality(Some(quality_name), asked.samples)?;
     if let Some(err) = Error::all(quality.check(scene)) {
         return Err(err);
     }
+    has_these_samples(asked, quality_name, &quality)?;
 
     let (start_frame, end_frame) = match asked.range.as_deref() {
         Some(spec) => parse_range(spec, time, usage)?,
@@ -1215,6 +1230,44 @@ fn build_output_target(path: PathBuf, format: FileFormat) -> OutputTarget {
     }
 }
 
+/// A clip has the same grain from its first frame to its last. So a folder that holds frames of it with another number of
+/// samples takes no more of this number.
+fn has_these_samples(asked: &Asked, quality_name: &str, quality: &Quality) -> Result<(), Error> {
+    // another quality has another size: all its frames are drawn anew
+    let begun = read_job_manifest(&asked.job_dir).filter(|m| m["quality"] == quality_name);
+    let Some(begun) = begun.and_then(|m| m["samples"].as_u64()) else {
+        return Ok(());
+    };
+    if begun == u64::from(quality.samples) {
+        return Ok(());
+    }
+    let there = |frame: &u32| frame_file_path(&asked.out_dir, *frame, quality.file).is_file();
+    let drawn = recorded_frames(&asked.job_dir).map_err(of_job)?.keys().filter(|frame| there(frame)).count();
+    if drawn == 0 {
+        return Ok(());
+    }
+    let go_on = u32::try_from(begun).map_or(String::new(), |begun| samples_words(quality_name, begun));
+    let go_on = if go_on.is_empty() { "without --samples".into() } else { format!("with{go_on}") };
+    Err(Error::new(
+        Failure::Refused,
+        "render.other_samples",
+        format!(
+            "{} holds {drawn} frames of this clip with {begun} samples, and {} are asked for: the grain would change inside it",
+            shown(&asked.out_dir),
+            quality.samples
+        ),
+        format!("go on {go_on}, or give the clip with {} samples a folder of its own: --out", quality.samples),
+    ))
+}
+
+/// ` --samples N`, and nothing if the quality has as many itself.
+pub(crate) fn samples_words(quality_name: &str, samples: u32) -> String {
+    match Quality::named(quality_name) {
+        Ok(quality) if quality.samples == samples => String::new(),
+        _ => format!(" --samples {samples}"),
+    }
+}
+
 /// Pure read-only dry run: validates everything and reports what would happen without creating
 /// any directories, files, or caches.
 fn dry_run_answer(
@@ -1370,6 +1423,9 @@ fn resume_command_line(
         parts.push(format!("--time {}", shown(time)));
     }
     parts.push(format!("--range {start_frame}f..{end_frame}f"));
+    if let Some(samples) = asked.samples {
+        parts.push(format!("--samples {samples}"));
+    }
     parts.push(format!("--out {}", shown(&asked.out_dir)));
     if asked.job_dir != default_job_dir_for_scene(&asked.out_dir, &asked.scene) {
         parts.push(format!("--job {}", shown(&asked.job_dir)));

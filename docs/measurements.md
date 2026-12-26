@@ -317,3 +317,14 @@ RTX 4090, quiet card, `draft`, 1080×1920, medians of 6 frames × 3 interleaved 
 One named shape costs 6 % more (box test first); above a few shapes, bounding-box culling dominates.
 
 **`static const` tables in a buffer:** 1M threads × 128 indexed `uint4` reads — 64 B: 0.14 ms inline vs 0.07 ms buffer; 1 kB: 0.98 vs 0.12 ms; 4 kB: 4.4 vs 0.21 ms. Tables ≥ 1,024 bytes therefore move into a buffer (`rendom-shader/src/tables.rs`). Scenes that cache reads show no measurable difference, while a 42 kB march table went from GPU timeout to 0.25 s (540×960, 4 samples).
+
+## A picture old against new that differs, and nobody is at fault
+
+One scene with a large distance function that reads two `static const` tables of nine `float4` (`draft`, 540×960), pixels that differ from the unchanged program:
+
+| | `trace` as it is | `trace` written another way, same order of calls |
+|---|---:|---:|
+| tables as arrays | 0 | 41,212 |
+| the same numbers as a `switch` | 33,872 | the same 33,872 |
+
+With such tables the driver lets the picture depend on how the shader is written; the cause is not known. Median difference 1 of 255, along outlines. **So look at it:** that much in a scene that reads tables may come from this; faces that change, or a shift, do not.
