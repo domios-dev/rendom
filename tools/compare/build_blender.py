@@ -223,6 +223,7 @@ def _populate_color_ramp(ramp: bpy.types.ColorRamp, steps: list[dict[str, Any]])
 
 
 def _build_materials(
+    export_dir: Path,
     data: dict[str, Any],
     engine: str,
     mode: str,
@@ -244,9 +245,36 @@ def _build_materials(
         shines = float(row.get("shines", 0.0)) > 0.0
         base = row.get("base_colour", [0.5, 0.5, 0.5])
         steps = row.get("steps", [{"step": 0, "edge": 0.0, "colour": base}])
+        surface_mode = row.get("surface_mode", "flat_tones")
+        pattern_carrier = row.get("pattern_carrier", "none")
+        pattern_tex = row.get("pattern_texture")
+        is_pattern_baked = (surface_mode == "pattern") and (pattern_carrier in ("vertex_colours", "texture_png"))
+
+        def _pattern_source_socket() -> Any | None:
+            if pattern_carrier == "vertex_colours":
+                vc = nt.nodes.new("ShaderNodeVertexColor")
+                vc.location = (-100, 0)
+                return vc.outputs["Color"]
+            if pattern_carrier == "texture_png" and pattern_tex:
+                img_path = (export_dir / pattern_tex).resolve()
+                if img_path.is_file():
+                    tex = nt.nodes.new("ShaderNodeTexImage")
+                    tex.location = (-120, 0)
+                    tex.image = bpy.data.images.load(str(img_path), check_existing=True)
+                    return tex.outputs["Color"]
+            return None
 
         if mode == "flat":
-            if shines:
+            pat_sock = _pattern_source_socket() if is_pattern_baked else None
+            if pat_sock is not None:
+                # Baked pattern (COLOR_0 or TEXCOORD_0 + PNG): emit directly so EEVEE and Cycles
+                # display identical painted colours without re-quantizing through light steps.
+                em = nt.nodes.new("ShaderNodeEmission")
+                em.location = (220, 0)
+                em.inputs["Strength"].default_value = 1.0
+                nt.links.new(pat_sock, em.inputs["Color"])
+                nt.links.new(em.outputs["Emission"], out.inputs["Surface"])
+            elif shines:
                 em = nt.nodes.new("ShaderNodeEmission")
                 em.location = (200, 0)
                 em.inputs["Color"].default_value = (base[0], base[1], base[2], 1.0)
@@ -289,7 +317,11 @@ def _build_materials(
             # Fast PBR mode
             bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
             bsdf.location = (200, 0)
-            bsdf.inputs["Base Color"].default_value = (base[0], base[1], base[2], 1.0)
+            pat_sock = _pattern_source_socket() if is_pattern_baked else None
+            if pat_sock is not None:
+                nt.links.new(pat_sock, bsdf.inputs["Base Color"])
+            else:
+                bsdf.inputs["Base Color"].default_value = (base[0], base[1], base[2], 1.0)
             bsdf.inputs["Roughness"].default_value = float(row.get("roughness", 0.6))
             bsdf.inputs["Metallic"].default_value = float(row.get("metal", 0.0))
             if shines:
@@ -298,7 +330,12 @@ def _build_materials(
             nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
 
         mats[name] = mat
-        tone_meta.append({"look": name, "pass_index": idx, "shines": shines, "steps": steps})
+        tone_meta.append({
+            "look": name,
+            "pass_index": idx,
+            "shines": shines or is_pattern_baked,
+            "steps": steps,
+        })
 
     # Fallback material for objects referencing an undeclared look (e.g. "mesh_colours")
     if "mesh_colours" not in mats:
@@ -309,18 +346,18 @@ def _build_materials(
         nt.nodes.clear()
         out = nt.nodes.new("ShaderNodeOutputMaterial")
         out.location = (400, 0)
-        attr = nt.nodes.new("ShaderNodeAttribute")
-        attr.attribute_name = "COLOR_0"
-        attr.location = (-200, 0)
-        if mode == "flat" and engine == "eevee":
-            diff = nt.nodes.new("ShaderNodeBsdfDiffuse")
-            diff.location = (0, 0)
-            nt.links.new(attr.outputs["Color"], diff.inputs["Color"])
-            nt.links.new(diff.outputs["BSDF"], out.inputs["Surface"])
+        vc = nt.nodes.new("ShaderNodeVertexColor")
+        vc.location = (-200, 0)
+        if mode == "flat":
+            em = nt.nodes.new("ShaderNodeEmission")
+            em.location = (100, 0)
+            em.inputs["Strength"].default_value = 1.0
+            nt.links.new(vc.outputs["Color"], em.inputs["Color"])
+            nt.links.new(em.outputs["Emission"], out.inputs["Surface"])
         else:
             diff = nt.nodes.new("ShaderNodeBsdfDiffuse")
             diff.location = (0, 0)
-            diff.inputs["Color"].default_value = (0.7, 0.7, 0.7, 1.0)
+            nt.links.new(vc.outputs["Color"], diff.inputs["Color"])
             nt.links.new(diff.outputs["BSDF"], out.inputs["Surface"])
         mats["mesh_colours"] = m
 
@@ -463,25 +500,44 @@ def _build_compositor(
                 nt.links.new(sock, m_node.inputs[1])
                 comb = m_node.outputs["Value"]
 
-            scale_dark = nt.nodes.new("CompositorNodeMath")
-            scale_dark.operation = "MULTIPLY"
-            scale_dark.inputs[1].default_value = line_dark
-            scale_dark.location = (1020, -80)
-            nt.links.new(comb, scale_dark.inputs[0])
+            width_px = float(outline.get("width_px", 1.0))
+            if width_px >= 1.5:
+                dil = nt.nodes.new("CompositorNodeDilateErode")
+                dil.mode = "STEP"
+                dil.distance = int(round(width_px - 1.0))
+                dil.location = (1020, -220)
+                nt.links.new(comb, dil.inputs["Mask"])
+                comb = dil.outputs["Mask"]
 
-            inv = nt.nodes.new("CompositorNodeMath")
-            inv.operation = "SUBTRACT"
-            inv.inputs[0].default_value = 1.0
-            inv.location = (1140, -80)
-            nt.links.new(scale_dark.outputs["Value"], inv.inputs[1])
+            if outline.get("source") == "measured" and outline.get("colour"):
+                oc = outline["colour"]
+                mix_out = nt.nodes.new("CompositorNodeMixRGB")
+                mix_out.blend_type = "MIX"
+                mix_out.inputs[2].default_value = (float(oc[0]), float(oc[1]), float(oc[2]), 1.0)
+                mix_out.location = (1260, 80)
+                nt.links.new(comb, mix_out.inputs["Fac"])
+                nt.links.new(base_image, mix_out.inputs[1])
+                nt.links.new(mix_out.outputs["Image"], comp.inputs["Image"])
+            else:
+                scale_dark = nt.nodes.new("CompositorNodeMath")
+                scale_dark.operation = "MULTIPLY"
+                scale_dark.inputs[1].default_value = line_dark
+                scale_dark.location = (1020, -80)
+                nt.links.new(comb, scale_dark.inputs[0])
 
-            mul = nt.nodes.new("CompositorNodeMixRGB")
-            mul.blend_type = "MULTIPLY"
-            mul.inputs["Fac"].default_value = 1.0
-            mul.location = (1260, 80)
-            nt.links.new(base_image, mul.inputs[1])
-            nt.links.new(inv.outputs["Value"], mul.inputs[2])
-            nt.links.new(mul.outputs["Image"], comp.inputs["Image"])
+                inv = nt.nodes.new("CompositorNodeMath")
+                inv.operation = "SUBTRACT"
+                inv.inputs[0].default_value = 1.0
+                inv.location = (1140, -80)
+                nt.links.new(scale_dark.outputs["Value"], inv.inputs[1])
+
+                mul = nt.nodes.new("CompositorNodeMixRGB")
+                mul.blend_type = "MULTIPLY"
+                mul.inputs["Fac"].default_value = 1.0
+                mul.location = (1260, 80)
+                nt.links.new(base_image, mul.inputs[1])
+                nt.links.new(inv.outputs["Value"], mul.inputs[2])
+                nt.links.new(mul.outputs["Image"], comp.inputs["Image"])
         else:
             nt.links.new(base_image, comp.inputs["Image"])
     else:
@@ -940,7 +996,7 @@ def main() -> int:
     scene.frame_set(active_frame)
 
     _configure_render_settings(scene, data, args.engine, args.mode)
-    mats, tone_meta = _build_materials(data, args.engine, args.mode)
+    mats, tone_meta = _build_materials(export_dir, data, args.engine, args.mode)
     _build_compositor(scene, data, tone_meta, args.engine, args.mode)
     _build_world(scene, frames[0], args.mode)
     cam_obj = _build_camera(scene, frames)

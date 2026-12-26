@@ -1048,32 +1048,72 @@ def extract_flat_tones(
                     {"step": 2, "edge": 0.6, "colour": list(base)},
                 ]
 
+        for st in steps:
+            st.setdefault("share", round(1.0 / max(len(steps), 1), 5))
+        note = (
+            "assumed placeholder (material.film shader; run measure_tones.py on finished render)"
+            if kind == "material.film" and not raw_bands
+            else ("assumed from explicit bands" if raw_bands else "assumed from scene look")
+        )
         rows.append({
             "look": name,
             "kind": kind,
+            "source": "assumed",
+            "surface_mode": "flat_tones",
+            "pattern_carrier": "none",
+            "pattern_texture": None,
             "has_explicit_bands": bool(raw_bands),
             "surface_shader": look.get("surface"),
             "shines": shines,
             "roughness": rough,
             "metal": metal,
             "base_colour": steps[-1]["colour"],
+            "outline_colour": [0.0, 0.0, 0.0],
+            "outline_dark": outline["line_dark"],
+            "outline_width_px": 1.0,
+            "note": note,
             "steps": steps,
         })
+    outline.setdefault("source", "assumed")
+    outline.setdefault("colour", [0.0, 0.0, 0.0])
+    outline.setdefault("width_px", 1.0)
     return rows, outline
 
 
 def write_tones_tsv(path: Path, tone_rows: list[dict[str, Any]], outline: dict[str, Any]) -> None:
+    o_col = outline.get("colour", [0.0, 0.0, 0.0])
+    o_w = float(outline.get("width_px", 1.0))
+    o_src = outline.get("source", "assumed")
     lines = [
-        f"# RENDOM flat-tone table (linear RGB). Outline: line_dark={outline['line_dark']} depth_factor={outline['depth_factor']} normal_dot={outline['normal_dot']} key_shape={outline['key_shape']} rim_draw={outline['rim_draw']} key_edges={outline['key_edges']}",
-        "look\tkind\tstep\tedge\tr\tg\tb\tshines\troughness\tmetal\toutline_dark",
+        (
+            f"# RENDOM flat-tone table (linear RGB). Outline ({o_src}): "
+            f"colour=({o_col[0]:.4f},{o_col[1]:.4f},{o_col[2]:.4f}) width_px={o_w:.2f} "
+            f"line_dark={outline['line_dark']} depth_factor={outline['depth_factor']} "
+            f"normal_dot={outline['normal_dot']} key_shape={outline['key_shape']} "
+            f"rim_draw={outline['rim_draw']} key_edges={outline['key_edges']}"
+        ),
+        (
+            "look\tkind\tsource\tsurface_mode\tpattern_carrier\tstep\tedge\tshare\t"
+            "r\tg\tb\tshines\troughness\tmetal\toutline_r\toutline_g\toutline_b\t"
+            "outline_dark\toutline_width_px\tnote"
+        ),
     ]
     for mat in tone_rows:
+        src = mat.get("source", "assumed")
+        smode = mat.get("surface_mode", "flat_tones")
+        pcar = mat.get("pattern_carrier", "none")
+        mc = mat.get("outline_colour", o_col)
+        md = float(mat.get("outline_dark", outline["line_dark"]))
+        mw = float(mat.get("outline_width_px", o_w))
+        note = str(mat.get("note", "")).replace("\t", " ").replace("\n", " ")
         for st in mat["steps"]:
             r, g, b = st["colour"]
+            sh = float(st.get("share", 1.0 / max(len(mat["steps"]), 1)))
             lines.append(
-                f"{mat['look']}\t{mat['kind']}\t{st['step']}\t{st['edge']:.6f}\t"
-                f"{r:.6f}\t{g:.6f}\t{b:.6f}\t{mat['shines']:.1f}\t"
-                f"{mat['roughness']:.4f}\t{mat['metal']:.4f}\t{outline['line_dark']:.4f}"
+                f"{mat['look']}\t{mat['kind']}\t{src}\t{smode}\t{pcar}\t{st['step']}\t"
+                f"{st['edge']:.6f}\t{sh:.5f}\t{r:.6f}\t{g:.6f}\t{b:.6f}\t"
+                f"{mat['shines']:.1f}\t{mat['roughness']:.4f}\t{mat['metal']:.4f}\t"
+                f"{mc[0]:.6f}\t{mc[1]:.6f}\t{mc[2]:.6f}\t{md:.4f}\t{mw:.2f}\t{note}"
             )
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -1091,7 +1131,7 @@ def write_unreal_folder(
     ue_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. actors.tsv (world positions in UE cm, rotations in deg, scales in UE axes)
-    actor_lines = ["name\tkind\tmesh_glb\tlook\tx_cm\ty_cm\tz_cm\tyaw_deg\tsx_ue\tsy_ue\tsz_ue\tcasts\tinstance_file"]
+    actor_lines = ["name\tkind\tmesh_glb\tlook\tsurface_mode\tpattern_carrier\tpattern_texture\tx_cm\ty_cm\tz_cm\tyaw_deg\tsx_ue\tsy_ue\tsz_ue\tcasts\tinstance_file"]
     for obj in export_data["objects"]:
         ue_pos = rendom_to_unreal_cm(obj["world_origin"])
         # RENDOM +yaw is CCW around +Z (RH); in UE LH (+X fwd, +Y right, +Z up), +Yaw is CW around +Z -> negate!
@@ -1099,6 +1139,7 @@ def write_unreal_folder(
         sc = obj["scale"]
         actor_lines.append(
             f"{obj['name']}\t{obj['kind']}\t{obj.get('mesh_glb') or ''}\t{obj['look']}\t"
+            f"{obj.get('surface_mode', 'assumed')}\t{obj.get('pattern_carrier', 'none')}\t{obj.get('pattern_texture') or ''}\t"
             f"{ue_pos[0]:.4f}\t{ue_pos[1]:.4f}\t{ue_pos[2]:.4f}\t{ue_yaw:.4f}\t"
             f"{sc[1]:.6f}\t{sc[0]:.6f}\t{sc[2]:.6f}\t{int(obj.get('casts', True))}\t{obj.get('instance_tsv') or ''}"
         )
@@ -2088,6 +2129,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--at", default=None, help="Comma-separated moments (e.g. 0f,12f,24f or 12.0)")
     parser.add_argument("--frames", default=None, help="Inclusive frame range A..B (e.g. 0..23)")
     parser.add_argument("--no-proxies", action="store_true", help="Do not emit proxy boxes for unbaked Build::Field objects")
+    parser.add_argument("--from-render", default=None, help="Optional finished RENDOM multi-part .exr (color/ids/depth) to measure real tones and bake mesh patterns")
     args = parser.parse_args(argv)
 
     data = export_scene(
@@ -2098,6 +2140,11 @@ def main(argv: list[str] | None = None) -> int:
         frames_arg=args.frames,
         include_field_proxies=not args.no_proxies,
     )
+    measured = None
+    if args.from_render:
+        import measure_tones  # local sibling module
+
+        measured = measure_tones.measure_export_tones(Path(args.out), render_path=Path(args.from_render))
     print(json.dumps({
         "ok": True,
         "scene_name": data["scene_name"],
@@ -2108,6 +2155,7 @@ def main(argv: list[str] | None = None) -> int:
         "unbaked_fields": len(data["unbaked_fields"]),
         "tones": len(data["tones"]),
         "verify_points": len(data["verify_points"]),
+        "measured_looks": None if measured is None else measured["measured_looks"],
     }))
     return 0
 
