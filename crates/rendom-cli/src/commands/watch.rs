@@ -16,14 +16,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Between two looks at the files.
-const PAUSE: Duration = Duration::from_millis(15);
+pub(crate) const PAUSE: Duration = Duration::from_millis(15);
 /// An editor may write a file in several steps. A mistake counts only if nothing more is written for so long.
-const SETTLE: Duration = Duration::from_millis(120);
+pub(crate) const SETTLE: Duration = Duration::from_millis(120);
 
 pub const COMMANDS: &[Command] = &[Command {
     path: &["watch"],
     topic: "looking",
-    summary: "Draw the still again after each save.",
+    summary: "Redraw a still after each save.",
     usage: "rendom watch --at TIME [--pictures N] [any argument of rendom frame]",
     args: &[
         Arg {
@@ -129,11 +129,11 @@ fn read(words: &[String]) -> Result<(Asked, Option<u32>), Error> {
     Ok((asked, wanted))
 }
 
-type Stamp = Option<(SystemTime, u64)>;
+pub(crate) type Stamp = Option<(SystemTime, u64)>;
 
 /// The files that a film is made of, by their folders: a folder is listed once, and that is many times quicker than to
 /// ask for each file. Names are kept in small letters, for Windows takes both spellings for one file.
-struct Files(HashMap<PathBuf, HashMap<OsString, (PathBuf, Stamp)>>);
+pub(crate) struct Files(HashMap<PathBuf, HashMap<OsString, (PathBuf, Stamp)>>);
 
 /// Time and size of what lies in a folder.
 fn list(folder: &Path) -> impl Iterator<Item = (OsString, Stamp)> {
@@ -146,10 +146,21 @@ fn list(folder: &Path) -> impl Iterator<Item = (OsString, Stamp)> {
 
 impl Files {
     /// As they are now. `shaders` are those of the last good picture.
-    fn now(asked: &Asked, shaders: &[PathBuf]) -> Self {
+    pub(crate) fn now(asked: &Asked, shaders: &[PathBuf]) -> Self {
+        Self::from_paths(&asked.scenes, asked.time.as_deref(), shaders)
+    }
+
+    /// Watches one scene, its optional explicit time file, and its shaders.
+    pub(crate) fn for_film(scene: &Path, time: Option<&Path>, shaders: &[PathBuf]) -> Self {
+        Self::from_paths(std::slice::from_ref(&scene.to_path_buf()), time, shaders)
+    }
+
+    fn from_paths(scenes: &[PathBuf], time: Option<&Path>, shaders: &[PathBuf]) -> Self {
         let mut all: BTreeSet<PathBuf> = shaders.iter().cloned().collect();
-        all.extend(asked.time.clone());
-        for scene in &asked.scenes {
+        if let Some(time) = time {
+            all.insert(time.to_path_buf());
+        }
+        for scene in scenes {
             let folder = scene.parent().unwrap_or(Path::new("."));
             all.insert(scene.clone());
             all.extend(["clock.json", "time.json"].map(|name| folder.join(name)));
@@ -187,7 +198,7 @@ impl Files {
     }
 
     /// Those that have changed since, as they are now.
-    fn changed(&self) -> Vec<(PathBuf, Stamp)> {
+    pub(crate) fn changed(&self) -> Vec<(PathBuf, Stamp)> {
         let mut changed = Vec::new();
         for (folder, own) in &self.0 {
             let mut there = 0;

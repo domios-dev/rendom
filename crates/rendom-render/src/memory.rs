@@ -112,7 +112,8 @@ impl Keeper {
         &self.rest
     }
 
-    /// Makes the keys of a frame. `states` and `ticks` are those of its samples.
+    /// Makes the keys of a frame. `states` and `ticks` are those of its samples, or one entry when all
+    /// `rounds` share the same moment (closed shutter).
     #[allow(clippy::too_many_arguments)]
     pub fn plan(
         &mut self,
@@ -121,6 +122,7 @@ impl Keeper {
         world: &World,
         quality: &Quality,
         shaders: &[(String, Digest)],
+        rounds: u32,
         ticks: &[Tick],
         states: &[FrameState],
         bake: Option<bake::Plan>,
@@ -137,7 +139,7 @@ impl Keeper {
         } else if !self.on {
             // it reads what the camera meets in every sample
             "a last pass of the film needs every hit"
-        } else if ticks.len() < 2 {
+        } else if rounds < 2 {
             "one sample alone is always calculated"
         } else if !states.iter().all(|state| look.repeats(state)) {
             "the camera moves, a shader of the film asks for the time, or `still` of the finish is 0"
@@ -167,10 +169,15 @@ impl Keeper {
                     });
                     let film = film.frame(0);
                     let bake = bake.map(|bake| bake.key);
-                    plan.keys = states
-                        .iter()
-                        .enumerate()
-                        .map(|(sample, state)| key(&film, sample, state, &pieces, bake, pictures))
+                    plan.keys = (0..rounds as usize)
+                        .map(|sample| {
+                            let state = if states.len() == 1 {
+                                &states[0]
+                            } else {
+                                &states[sample]
+                            };
+                            key(&film, sample, state, &pieces, bake, pictures)
+                        })
                         .collect();
                     "no frame before this one has kept the same light"
                 }

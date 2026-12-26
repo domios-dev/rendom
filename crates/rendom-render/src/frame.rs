@@ -61,6 +61,10 @@ pub(crate) struct Full<'a> {
     last_frame: Option<u32>,
     keeper: Keeper,
     baker: Baker,
+    /// When the shutter is closed, evaluate state, movement and ray structure once per frame.
+    share_closed: bool,
+    /// Read back only the finished sRGB picture (for live window playback); skips linear/ids/depth readback.
+    picture_only: bool,
 }
 
 /// A frame the card is working on.
@@ -75,10 +79,10 @@ pub(crate) struct FullStarted {
 
 /// What comes back from the card of one frame.
 pub(crate) struct Layers {
-    pub colour: Readback,
+    pub colour: Option<Readback>,
     pub picture: Readback,
-    pub ids: Readback,
-    pub depth: Readback,
+    pub ids: Option<Readback>,
+    pub depth: Option<Readback>,
 }
 
 /// A finished frame.
@@ -142,6 +146,8 @@ impl<'a> Full<'a> {
             caches: baked.bakes().to_vec(),
             pictures,
             last_frame: None,
+            share_closed: true,
+            picture_only: false,
         })
     }
 
@@ -180,6 +186,18 @@ impl<'a> Full<'a> {
         self.keeper.keep(samples);
     }
 
+    /// Reuses state, movement and ray structure across samples when the shutter is closed (`true` by default).
+    /// Turning it off restores per-sample evaluation for comparison; no pixel changes by it.
+    pub fn share_closed_shutter(&mut self, on: bool) {
+        self.share_closed = on;
+    }
+
+    /// Reads back only the finished sRGB picture when `true`, skipping linear/ids/depth readbacks.
+    /// Intended for window playback where only `Drawn::picture` is shown.
+    pub fn set_picture_only(&mut self, on: bool) {
+        self.picture_only = on;
+    }
+
     /// What the bake takes on the card, in bytes.
     pub fn baked_bytes(&self) -> u64 {
         self.baker.bytes()
@@ -213,6 +231,7 @@ impl<'a> Full<'a> {
         // A cut closes the shutter, so that no frame holds two cameras.
         let length = time.rate.shutter(i64::from(frame), first.shutter);
         let length = length.min(first.shot_end - open).max(Tick(0));
+        let closed = self.share_closed && length == Tick(0);
 
         let mut passes = Passes::new(format!("frame {frame}"));
         let rest = passes.buffer(&self.world.rest);
@@ -226,20 +245,33 @@ impl<'a> Full<'a> {
         let mut drawing = match &self.points {
             Some(points) => {
                 let shutter = (open, length);
-                Some(points.begin(&mut passes, &self.parts.look, &first, shutter, rounds, size)?)
+                Some(points.begin(
+                    &mut passes,
+                    &self.parts.look,
+                    &first,
+                    shutter,
+                    closed,
+                    rounds,
+                    size,
+                )?)
             }
             None => None,
         };
         self.parts
             .geometry
             .begin(&mut passes, self.film, open, close)?;
-        let ticks: Vec<Tick> = (0..rounds)
-            .map(|sample| sample_tick(open, length, sample))
-            .collect();
-        let states = ticks.iter();
-        let states: Vec<FrameState> = states
-            .map(|tick| state_at(scene, &time.strikes, *tick))
-            .collect::<Result<_, _>>()?;
+        let open_ticks;
+        let open_states;
+        let (ticks, states): (&[Tick], &[FrameState]) = if closed {
+            (std::slice::from_ref(&open), std::slice::from_ref(&first))
+        } else {
+            open_ticks = sample_ticks(open, length, rounds);
+            open_states = open_ticks
+                .iter()
+                .map(|tick| state_at(scene, &time.strikes, *tick))
+                .collect::<Result<Vec<_>, _>>()?;
+            (&open_ticks, &open_states)
+        };
         let strikes = &time.strikes;
         let contents = self.pictures.all(scene, strikes, open)?;
         let (dots, shown) = self.pictures.dots(scene, strikes, open)?;
@@ -268,8 +300,8 @@ impl<'a> Full<'a> {
             self.keeper.rest(),
             &self.shaders,
             frame,
-            &ticks,
-            &states,
+            ticks,
+            states,
             stand,
             contents,
         )?;
@@ -279,26 +311,59 @@ impl<'a> Full<'a> {
             &self.world,
             self.quality,
             &self.shaders,
-            &ticks,
-            &states,
+            rounds,
+            ticks,
+            states,
             bake,
             contents,
         )?;
-        for (sample, (tick, state)) in (0..).zip(ticks.iter().zip(&states)) {
+        let prepared = if closed {
+            let moment = Moment {
+                film: self.film,
+                state: &first,
+                tick: card_tick(open)?,
+                frame,
+                sample: 0,
+                size: self.quality.size,
+            };
+            Some(self.prepare(&mut passes, rest, &moment)?)
+        } else {
+            None
+        };
+        for sample in 0..rounds {
+            let (tick, state) = if closed {
+                (open, &first)
+            } else {
+                (ticks[sample as usize], &states[sample as usize])
+            };
             let moment = Moment {
                 film: self.film,
                 state,
-                tick: card_tick(*tick)?,
+                tick: card_tick(tick)?,
                 frame,
                 sample,
                 size: self.quality.size,
             };
-            let hits = self.sample(&mut passes, rest, sums, kept, &moment, pictures, &mut plan, &mut drawing)?;
-            if sample == 0 {
+            let hits = self.sample(
+                &mut passes,
+                rest,
+                sums,
+                kept,
+                &moment,
+                pictures,
+                &mut plan,
+                &mut drawing,
+                prepared.as_deref(),
+            )?;
+            if sample == 0 && !self.picture_only {
                 layers = Some(self.layers(&mut passes, hits, &moment));
             }
         }
-        let (ids, depth) = layers.expect("Quality::check asks for one sample at least");
+        let (ids, depth) = match layers {
+            Some((ids, depth)) => (Some(ids), Some(depth)),
+            None if self.picture_only => (None, None),
+            None => panic!("Quality::check asks for one sample at least"),
+        };
         let asked = self.parts.geometry.end(&mut passes);
         if let (Some(points), Some(drawing)) = (&self.points, &drawing) {
             points.end(&mut passes, drawing, sums, size);
@@ -330,7 +395,7 @@ impl<'a> Full<'a> {
             )?,
             _ => finished,
         };
-        let colour = passes.read_back(finished.linear);
+        let colour = (!self.picture_only).then(|| passes.read_back(finished.linear));
         let picture = passes.read_back(finished.picture);
         let mut metadata = FrameMetadata::new(frame);
         metadata.tick = Some(open.0);
@@ -349,27 +414,15 @@ impl<'a> Full<'a> {
         })
     }
 
-    /// The passes of one sample, added to the sum. Gives the hits of the camera's rays.
-    #[allow(clippy::too_many_arguments)]
-    fn sample(
+    /// Moves the pieces and builds the ray structures for one moment.
+    fn prepare(
         &mut self,
         passes: &mut Passes,
         rest: BufferId,
-        sums: Sums,
-        kept: Option<Kept>,
         moment: &Moment,
-        pictures: rendom_look::Pictures,
-        plan: &mut Plan,
-        drawing: &mut Option<Drawing>,
-    ) -> Result<BufferId, Error> {
-        let taken = self.runner.temporary_bytes();
-        let (sample, pixels) = (moment.sample as usize, moment.pixels());
-        let memory = self.keeper.sample(passes, plan, sample, pixels, taken);
+    ) -> Result<Vec<(String, BufferId)>, Error> {
         let Parts {
-            movers,
-            geometry,
-            look,
-            last,
+            movers, geometry, ..
         } = &mut self.parts;
         let rows = self.world.rows;
         let now = passes.temp_buffer("pieces now", size_of::<PieceNow>() as u64 * u64::from(rows));
@@ -385,13 +438,50 @@ impl<'a> Full<'a> {
             mover.record(passes, pieces, moment)?;
         }
         geometry.build(passes, pieces, moment)?;
-        let own: Vec<(String, BufferId)> = values
+        Ok(values
             .iter()
             .map(|value| (buffer_name(&value.name), value.buffer))
-            .chain(self.values.copy_rows(passes).map(|rows| (COPY_ROWS.to_owned(), rows)))
-            .collect();
+            .chain(
+                self.values
+                    .copy_rows(passes)
+                    .map(|rows| (COPY_ROWS.to_owned(), rows)),
+            )
+            .collect())
+    }
+
+    /// The passes of one sample, added to the sum. Gives the hits of the camera's rays.
+    #[allow(clippy::too_many_arguments)]
+    fn sample(
+        &mut self,
+        passes: &mut Passes,
+        rest: BufferId,
+        sums: Sums,
+        kept: Option<Kept>,
+        moment: &Moment,
+        pictures: rendom_look::Pictures,
+        plan: &mut Plan,
+        drawing: &mut Option<Drawing>,
+        prepared: Option<&[(String, BufferId)]>,
+    ) -> Result<BufferId, Error> {
+        let taken = self.runner.temporary_bytes();
+        let (sample, pixels) = (moment.sample as usize, moment.pixels());
+        let memory = self.keeper.sample(passes, plan, sample, pixels, taken);
+        let own_now;
+        let own = match prepared {
+            Some(own) => own,
+            None => {
+                own_now = self.prepare(passes, rest, moment)?;
+                &own_now
+            }
+        };
+        let Parts {
+            geometry,
+            look,
+            last,
+            ..
+        } = &mut self.parts;
         let at = rendom_look::Moment {
-            pieces: &own,
+            pieces: own,
             pictures,
             state: moment.state,
             tick: moment.tick,
@@ -513,6 +603,50 @@ pub(crate) fn outside(frame: u32, open: Tick, time: &FilmTime) -> Error {
     )
 }
 
+/// Copies little-endian bytes from a readback buffer into a `Vec<T>`, bit-identical to `from_le_bytes`.
+fn copy_le_pod<T: bytemuck::Pod>(bytes: &[u8]) -> Vec<T> {
+    #[cfg(target_endian = "little")]
+    {
+        let count = bytes.len() / size_of::<T>();
+        let mut out = vec![T::zeroed(); count];
+        bytemuck::cast_slice_mut::<T, u8>(&mut out).copy_from_slice(bytes);
+        out
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        bytes
+            .chunks_exact(size_of::<T>())
+            .map(bytemuck::pod_read_unaligned)
+            .collect()
+    }
+}
+
+/// Unpacks one readback buffer into an [`Image`].
+fn unpack_image(
+    done: &Finished,
+    back: Readback,
+    size: [u32; 2],
+    format: PixelFormat,
+    space: ColorSpace,
+) -> Result<Image, Error> {
+    let [width, height] = size;
+    let form = ImageDescriptor::new(width, height, format, space).map_err(of_image)?;
+    let bytes = done.bytes(back).map_err(of_card)?;
+    // Buffers are rounded up to 16 bytes.
+    let used = width as usize * height as usize * format.bytes_per_pixel();
+    let slice = &bytes[..used];
+    let extent = form.size;
+    match format {
+        PixelFormat::Rgb32F | PixelFormat::R32F => {
+            Image::from_f32(extent, format, space, copy_le_pod::<f32>(slice)).map_err(of_image)
+        }
+        PixelFormat::Rg32U => {
+            Image::from_u32(extent, format, space, copy_le_pod::<u32>(slice)).map_err(of_image)
+        }
+        _ => Image::from_le_bytes(form, slice).map_err(of_image),
+    }
+}
+
 /// The layers of a frame and its finished picture, out of what the card has written.
 pub(crate) fn pack(
     done: &Finished,
@@ -520,22 +654,33 @@ pub(crate) fn pack(
     metadata: FrameMetadata,
     size: [u32; 2],
 ) -> Result<(Frame, Image), Error> {
-    let [width, height] = size;
-    let image = |back: Readback, format: PixelFormat, space: ColorSpace| {
-        let form = ImageDescriptor::new(width, height, format, space).map_err(of_image)?;
-        let bytes = done.bytes(back).map_err(of_card)?;
-        // Buffers are rounded up to 16 bytes.
-        let used = width as usize * height as usize * format.bytes_per_pixel();
-        Image::from_le_bytes(form, &bytes[..used]).map_err(of_image)
-    };
-    let colour = image(layers.colour, PixelFormat::Rgb32F, ColorSpace::LinearSrgb)?;
-    let picture = image(layers.picture, PixelFormat::Rgb32F, ColorSpace::Srgb)?;
-    let ids = image(layers.ids, PixelFormat::Rg32U, ColorSpace::Data)?;
-    let depth = image(layers.depth, PixelFormat::R32F, ColorSpace::Data)?;
-    let frame = Frame::from_color(metadata, colour)
-        .and_then(|frame| frame.with_layer(Layer::ids("ids", ids)?))
-        .and_then(|frame| frame.with_layer(Layer::depth(depth)?))
-        .map_err(of_image)?;
+    if let (Some(colour_rb), Some(ids_rb), Some(depth_rb)) =
+        (layers.colour, layers.ids, layers.depth)
+    {
+        let ((colour, picture), (ids, depth)) = rayon::join(
+            || {
+                rayon::join(
+                    || unpack_image(done, colour_rb, size, PixelFormat::Rgb32F, ColorSpace::LinearSrgb),
+                    || unpack_image(done, layers.picture, size, PixelFormat::Rgb32F, ColorSpace::Srgb),
+                )
+            },
+            || {
+                rayon::join(
+                    || unpack_image(done, ids_rb, size, PixelFormat::Rg32U, ColorSpace::Data),
+                    || unpack_image(done, depth_rb, size, PixelFormat::R32F, ColorSpace::Data),
+                )
+            },
+        );
+        let (colour, picture, ids, depth) = (colour?, picture?, ids?, depth?);
+        let frame = Frame::from_color(metadata, colour)
+            .and_then(|frame| frame.with_layer(Layer::ids("ids", ids)?))
+            .and_then(|frame| frame.with_layer(Layer::depth(depth)?))
+            .map_err(of_image)?;
+        return Ok((frame, picture));
+    }
+    let picture = unpack_image(done, layers.picture, size, PixelFormat::Rgb32F, ColorSpace::Srgb)?;
+    let extent = rendom_image::Extent2D::new(size[0], size[1]).map_err(of_image)?;
+    let frame = Frame::new(extent, metadata);
     Ok((frame, picture))
 }
 
@@ -559,4 +704,28 @@ fn not_there_yet(quality: &Quality) -> Vec<Error> {
     );
     missing(quality.denoise, "denoising", "set denoise to false");
     errors
+}
+
+/// Sample ticks across a shutter of `length` starting at `open`.
+fn sample_ticks(open: Tick, length: Tick, rounds: u32) -> Vec<Tick> {
+    (0..rounds)
+        .map(|sample| sample_tick(open, length, sample))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closed_shutter_collapses_all_samples_to_open_tick() {
+        let open = Tick(48_000);
+        for rounds in [1, 2, 8, 16, 32] {
+            let ticks = sample_ticks(open, Tick(0), rounds);
+            assert!(ticks.iter().all(|&t| t == open), "rounds={rounds}: {ticks:?}");
+        }
+        let open_shutter = sample_ticks(open, Tick(1_000), 8);
+        assert_eq!(open_shutter[0], open);
+        assert!(open_shutter.iter().any(|&t| t > open), "{open_shutter:?}");
+    }
 }
