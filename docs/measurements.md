@@ -846,3 +846,17 @@ Error and change from frame to frame, rms of 255, final. References: `exact` wit
 | tower before the moon, rippled water | 4.51 | **3.43** | - | - |
 
 Means of squares of 10x10 pixels change nearly as much as before (1.23 to 1.16 in the streak): the fine grain is gone, a faint slow boiling stays.
+
+## Shapes by name against one common field, and tables of constants
+
+RTX 4090, quiet card, `draft`, 1080 x 1920, medians of 6 frames in one process, three processes each by turns. The town of `examples/shapes`; "one field" is the same town written as one `film_distance`. The two rows with a star are 1 frame after 2 that do not count.
+
+| shapes | at rest, by name | one field | moving, by name | one field |
+|---|---|---|---|---|
+| 1 | 54 ms | 51 ms | 55 ms | 52 ms |
+| 60 | **174 ms** | 2,508 ms | **183 ms** | 2,976 ms |
+| 300 | **240 ms** | 31,924 ms * | **264 ms** | 39,121 ms * |
+
+One shape alone is 6 % dearer by name: its box has to be met first. From some on nothing else counts than that a ray asks only the shapes whose box it meets.
+
+A `static const` table read by an index, one million places with 128 readings each: 64 bytes 0.14 ms in the program and 0.07 ms in a buffer, 1 kB 0.98 and 0.12 ms, 4 kB 4.4 and 0.21 ms (`uint4`). So tables from 1,024 bytes on lie in a buffer. A film gains only where the marching reads one at every step: twelve scenes whose authors keep what they have read show no difference above the scatter, while a recorded walk of 42 kB lost the card before and takes 0.25 s now (540 x 960, 4 samples).
