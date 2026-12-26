@@ -49,6 +49,7 @@ fn dispatch(words: &[String]) -> Output {
     };
     match cmd.run {
         Action::Json(run) => Output::Json(run(rest)),
+        Action::Stream(run) => Output::Streamed(run(rest)),
         Action::TextOrJson(run) => {
             let mut json = false;
             let mut filtered = Vec::with_capacity(rest.len());
@@ -69,6 +70,7 @@ fn main() {
     let (text, exit) = match dispatch(&words) {
         Output::Json(envelope) => (format!("{}\n", envelope.to_json()), envelope.exit_code()),
         Output::Text { text, exit } => (text, exit),
+        Output::Streamed(exit) => std::process::exit(exit),
     };
     // Whoever reads may have had enough and closed the pipe (`| head`). The work is done all the
     // same, so the exit code stays that of the command.

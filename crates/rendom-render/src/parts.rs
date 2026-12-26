@@ -3,6 +3,7 @@
 //! The parts meet in buffers whose records are the contract (`docs/ARCHITECTURE.md`, section 7).
 //! [`Parts::simple`] is the one place where a part is chosen.
 
+use crate::cache::Cache;
 use crate::error::refused;
 use crate::names::names;
 use crate::shaders::Shaders;
@@ -241,6 +242,10 @@ pub trait Geometry {
     fn skinned_groups(&self) -> Vec<usize> {
         Vec::new()
     }
+    /// Resident cache counters from opening this geometry.
+    fn cache_stats(&self) -> crate::cache::CacheStats {
+        crate::cache::CacheStats::default()
+    }
     /// Ends a frame, after its last sample. What it gives belongs to [`Geometry::finish`].
     fn end(&mut self, passes: &mut Passes) -> Option<Now>;
     /// Proves that the finished frame saw its own pieces, and tells what its rays did.
@@ -295,13 +300,23 @@ impl<'a> Parts<'a> {
     /// The parts in use. **Here each one is plugged in**: `rendom-motion` in the first line,
     /// `rendom-geometry` in the second, `rendom-look` in the third.
     pub fn simple(shaders: &mut Shaders, world: &World, film: Film<'a>) -> Result<Self, Error> {
+        Self::simple_with_cache(shaders, world, film, None)
+    }
+
+    /// As [`Parts::simple`], reusing unchanged GPU meshes, static BLASes, and mesh skins from `cache`.
+    pub fn simple_with_cache(
+        shaders: &mut Shaders,
+        world: &World,
+        film: Film<'a>,
+        cache: Option<&mut Cache>,
+    ) -> Result<Self, Error> {
         let own = rendom_look::Film {
             scene: film.scene,
             strikes: &film.time.strikes,
             folder: film.folder,
             names,
         };
-        let geometry = geometry::Geometry::new(shaders, world, film)?;
+        let geometry = geometry::Geometry::new_with_cache(shaders, world, film, cache)?;
         let copies = geometry.copies();
         let meshes = geometry.mesh_skins();
         let look = Look::new(own, &mut |sources| shaders.kernels_of(sources))?;

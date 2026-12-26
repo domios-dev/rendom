@@ -1,6 +1,7 @@
 //! The passes that build the ray structures and answer rays.
 
 use crate::bodies::Bodies;
+use crate::cache::GeometryCache;
 use crate::copies::{self, Copies};
 use crate::meshes::{self, Meshes};
 use crate::world::{CAMERA, Field, LIGHT, MIRROR, SHADOW, Seen, World, refused};
@@ -8,7 +9,7 @@ use crate::forms::with_forms;
 use crate::{Plane, SLANG_FOLDER};
 use bytemuck::{Pod, Zeroable};
 use rendom_core::math::Vec3;
-use rendom_core::{Hit, PieceNow, PieceRest, Ray, Tick};
+use rendom_core::{Digest, Hit, PieceNow, PieceRest, Ray, Tick};
 use rendom_gpu::{Accel, Buffer, Device, Instance, Kernel, Memory, Result};
 use rendom_graph::{AccelId, BufferId, Finished, Graph, Kernels, Readback};
 use rendom_shader::ShaderSource;
@@ -442,9 +443,20 @@ impl FrameKernels {
 impl Geometry {
     /// Brings a world to the card and compiles the shaders, the film's field among them.
     pub fn new(gpu: &Device, compile: &mut dyn Compile, world: &World) -> Result<Self> {
+        Self::new_with_cache(gpu, compile, world, None)
+    }
+
+    /// Brings a world to the card, reusing resident GPU mesh buffers, compacted static BLASes,
+    /// and constant base acceleration structures from `cache` when unchanged.
+    pub fn new_with_cache(
+        gpu: &Device,
+        compile: &mut dyn Compile,
+        world: &World,
+        mut cache: Option<&mut GeometryCache>,
+    ) -> Result<Self> {
         world.check()?;
         let bodies = Bodies::new(gpu, world)?;
-        let meshes = Meshes::new(gpu, world)?.map(Arc::new);
+        let meshes = Meshes::new_cached(gpu, world, cache.as_deref_mut())?;
         let copies = Copies::new(gpu, world, meshes.as_deref())?;
         let bits = copies.as_ref().map_or(0, |c| c.bits);
         let words = bodies.as_ref().is_some_and(|bodies| bodies.words.is_some());
@@ -479,15 +491,26 @@ impl Geometry {
         rest.resize(rest.len().max(1), PieceRest::zeroed());
         planes.resize(planes.len().max(1), Plane::zeroed());
 
-        let shape = gpu.unit_box()?;
-        let empty = gpu.scene_accel("no pieces", 1, std::slice::from_ref(&shape))?;
+        let (shape, empty) = if let Some(c) = cache.as_deref_mut()
+            && let (Some(shape), Some(empty)) = (&c.unit_box, &c.empty)
+        {
+            (shape.clone(), empty.clone())
+        } else {
+            let shape = gpu.unit_box()?;
+            let empty = gpu.scene_accel("no pieces", 1, std::slice::from_ref(&shape))?;
+            let nothing = gpu.upload("no instance", &[Instance::zeroed()])?;
+            let mut commands = gpu.commands()?;
+            commands.build(&empty, Some((&nothing, 1)))?;
+            gpu.submit(commands)?;
+            if let Some(c) = cache.as_deref_mut() {
+                c.unit_box = Some(shape.clone());
+                c.empty = Some(empty.clone());
+            }
+            (shape, empty)
+        };
         let models = copies.iter().flat_map(|c| &c.models);
         let of_meshes = meshes.iter().flat_map(|m| &m.shapes);
         let shapes = std::iter::once(&shape).chain(models).chain(of_meshes).cloned().collect();
-        let nothing = gpu.upload("no instance", &[Instance::zeroed()])?;
-        let mut commands = gpu.commands()?;
-        commands.build(&empty, Some((&nothing, 1)))?;
-        gpu.submit(commands)?;
         Ok(Self {
             sources,
             copy_bits: bits,
@@ -609,6 +632,11 @@ impl Geometry {
     /// Each mesh behind an entry of `meshes` in buffer order (one per static unique mesh, one per skinned actor).
     pub fn mesh_entries(&self) -> Vec<*const rendom_mesh::Mesh> {
         self.meshes.as_ref().map_or_else(Vec::new, |m| m.entries().to_vec())
+    }
+
+    /// Content digests of each mesh entry in buffer order, when provided via `Shapes::mesh_key`.
+    pub fn mesh_entry_keys(&self) -> Vec<Option<Digest>> {
+        self.meshes.as_ref().map_or_else(Vec::new, |m| m.entry_keys().to_vec())
     }
 
     /// Are any meshes of the world driven by a skeleton?

@@ -81,15 +81,28 @@ pub(crate) struct Taken {
 
 impl Keeper {
     pub fn new(gpu: &Device, film: Film, world: &World) -> Result<Self, Error> {
-        let rest = world.groups.iter();
+        let rest: Vec<Vec<PieceRest>> = if !world.at_hand.is_empty() {
+            world
+                .groups
+                .iter()
+                .map(|group| {
+                    let first = group.first as usize;
+                    world.at_hand[first..first + group.table.rows()].to_vec()
+                })
+                .collect()
+        } else {
+            world
+                .groups
+                .iter()
+                .map(|group| group.table.pieces(group.object))
+                .collect::<Result<_, _>>()?
+        };
         Ok(Self {
             gpu: gpu.clone(),
             on: film.scene.film.picture.is_none(),
             most: u32::MAX,
             film: None,
-            rest: rest
-                .map(|group| group.table.pieces(group.object))
-                .collect::<Result<_, _>>()?,
+            rest,
             slots: Vec::new(),
             age: 0,
         })

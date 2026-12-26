@@ -27,8 +27,8 @@ pub type Numbers = Arc<dyn Fn(&FrameState, Option<&SceneLook>) -> Vec<f32> + Sen
 /// What [`Names`] writes for a file: both parts belong together, because the text holds the places of the numbers.
 #[derive(Clone)]
 pub struct Module {
-    /// The text of `names.slang`.
-    pub text: String,
+    /// The text of `names.slang` (shared via `Arc<str>` so cached modules avoid megabyte string clones).
+    pub text: Arc<str>,
     /// Fills the buffer behind it.
     pub numbers: Numbers,
 }
@@ -753,6 +753,36 @@ impl<K> OurKernels<K> {
             last: add(finish("LAST")),
         }
     }
+
+    fn map<U>(self, mut f: impl FnMut(K) -> U) -> OurKernels<U> {
+        let [[a00, a01], [a10, a11], [a20, a21]] = self.add;
+        let [j0, j1] = self.join;
+        let [c0, c1] = self.cover;
+        let [s0, s1] = self.shade;
+        OurKernels {
+            camera: f(self.camera),
+            lamps: f(self.lamps),
+            clusters: f(self.clusters),
+            ask: f(self.ask),
+            air: f(self.air),
+            fog: self.fog.map(&mut f),
+            light: f(self.light),
+            join: [f(j0), f(j1)],
+            bake_start: f(self.bake_start),
+            bake_sum: f(self.bake_sum),
+            recall: f(self.recall),
+            cover: [f(c0), f(c1)],
+            add: [[f(a00), f(a01)], [f(a10), f(a11)], [f(a20), f(a21)]],
+            soften: self.soften.into_iter().map(&mut f).collect(),
+            calm: self.calm.into_iter().map(&mut f).collect(),
+            shade: [f(s0), f(s1)],
+            plan: self.plan.into_iter().map(&mut f).collect(),
+            divide: f(self.divide),
+            small: f(self.small),
+            blur: f(self.blur),
+            last: f(self.last),
+        }
+    }
 }
 
 /// The look of a film: its shaders, and what they need.
@@ -929,19 +959,25 @@ impl<'a> Look<'a> {
         if let Some(error) = Error::all(kinds::check(film.scene)) {
             return Err(error);
         }
-        let library: Vec<(&str, String)> = rendom_shading::slang_files();
-        let own = own_params();
-        let source = |file: &str| {
-            let mut source = ShaderSource::file(format!("{SLANG_FOLDER}/{file}.slang"))
+        static BASE_TEMPLATE: std::sync::OnceLock<ShaderSource> = std::sync::OnceLock::new();
+        let template = BASE_TEMPLATE.get_or_init(|| {
+            let mut s = ShaderSource::file(format!("{SLANG_FOLDER}/surface.slang"))
                 .include_dir(rendom_core::SLANG_FOLDER)
                 .include_dir(SLANG_FOLDER)
-                .with_file("look_params.slang", own.as_str());
-            for (name, text) in &library {
-                source = source.with_file(name, text.as_str());
+                .with_file("look_params.slang", own_params());
+            for (name, text) in rendom_shading::slang_files() {
+                s = s.with_file(name, text);
             }
-            match film.scene.copy_bits() {
-                0 => source,
-                bits => source.define("COPY_BITS", bits),
+            s
+        });
+        let copy_bits = film.scene.copy_bits();
+        let source = |file: &str| {
+            let s = template
+                .clone()
+                .with_path(format!("{SLANG_FOLDER}/{file}.slang"));
+            match copy_bits {
+                0 => s,
+                bits => s.define("COPY_BITS", bits),
             }
         };
         let theirs = |source: ShaderSource, name: &str, file: &str, look| {
@@ -1026,12 +1062,26 @@ impl<'a> Look<'a> {
             .define("SCREENS", shines);
         let (light, light_numbers) = with("light", "film_light.slang", "FILM_LIGHT", &films.light)?;
         let light = light.define("SHAPES", shapes);
-        // first the list, so that they are compiled beside each other; then each gets its place
-        OurKernels::list(&source, shines, &air, &light, films.picture.is_some(), &mut |s| sources.push(s));
-        let mut made = compile(&sources)?.into_iter();
-        let mut take = || made.next().expect("one kernel for each source");
-        let surfaces = surfaces.into_iter().map(|f| (f, take())).collect();
-        let ours = OurKernels::list(&source, shines, &air, &light, films.picture.is_some(), &mut |_| take());
+        // First the list, so that they are compiled beside each other; then map each index to its compiled kernel.
+        let our_indices = OurKernels::list(
+            &source,
+            shines,
+            &air,
+            &light,
+            films.picture.is_some(),
+            &mut |s| {
+                let idx = sources.len();
+                sources.push(s);
+                idx
+            },
+        );
+        let made = compile(&sources)?;
+        let surfaces = surfaces
+            .into_iter()
+            .enumerate()
+            .map(|(i, f)| (f, made[i].clone()))
+            .collect();
+        let ours = our_indices.map(|i| made[i].clone());
         let mut panes = Vec::new();
         for object in film.scene.by_name() {
             if families.get(&object.look) != Some(&Family::Pane) {

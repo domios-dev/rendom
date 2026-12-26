@@ -3,6 +3,7 @@
 use crate::Drawn;
 use crate::error::of_image;
 use crate::quality::FileFormat;
+use rayon::prelude::*;
 use rendom_core::Error;
 use rendom_image::{ColorSpace, Frame, Image, PixelFormat, f16};
 
@@ -15,9 +16,16 @@ pub fn for_file(drawn: &Drawn, file: FileFormat) -> Result<Frame, Error> {
     let convert = |colour: &Image| match file {
         FileFormat::Png8Fast => drawn.picture.to_srgb_rgb8(),
         FileFormat::Png16Small => {
-            let values = drawn.picture.to_srgb_rgb_f32()?;
-            let whole = |x: &f32| (x.clamp(0.0, 1.0) * 65535.0).round() as u16;
-            let values = values.iter().flatten().map(whole).collect();
+            let whole = |x: f32| (x.clamp(0.0, 1.0) * 65535.0).round() as u16;
+            let values: Vec<u16> = if drawn.picture.color_space() == ColorSpace::Srgb
+                && drawn.picture.format() == PixelFormat::Rgb32F
+                && let Some(raw) = drawn.picture.pixels().as_f32()
+            {
+                raw.par_iter().map(|&x| whole(x)).collect()
+            } else {
+                let values = drawn.picture.to_srgb_rgb_f32()?;
+                values.iter().flatten().map(|&x| whole(x)).collect()
+            };
             Image::from_u16(colour.size(), PixelFormat::Rgb16, ColorSpace::Srgb, values)
         }
         FileFormat::Exr => {

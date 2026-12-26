@@ -7,6 +7,7 @@
 //! opens: all samples of a frame show the same one. The renderer, the identity of a frame, the memory of light and the
 //! bake all ask it.
 
+use crate::cache::{PictureCache, file_stamp};
 use rendom_core::{Digest, Error, Failure, FilmTime, Name, Strikes, TICKS_PER_SECOND, Tick};
 use rendom_image::{linear_to_srgb, srgb_to_linear};
 use rendom_look::PictureAt;
@@ -75,10 +76,11 @@ struct Source {
     size: Option<[u32; 2]>,
     /// Content of each file, once somebody has asked.
     digests: Vec<Mutex<Option<Digest>>>,
+    cache: Option<Arc<PictureCache>>,
 }
 
 type Ready = VecDeque<((String, u32), Arc<Dots>)>;
-type Coming = BTreeMap<(String, u32), JoinHandle<Result<Dots, Error>>>;
+type Coming = BTreeMap<(String, u32), JoinHandle<Result<Arc<Dots>, Error>>>;
 
 /// The pictures of a film. No card is needed.
 #[derive(Default)]
@@ -87,6 +89,7 @@ pub struct Pictures {
     ready: Mutex<Ready>,
     /// Pictures that a thread is reading. They count for nothing until somebody asks for them.
     coming: Mutex<Coming>,
+    cache: Option<Arc<PictureCache>>,
 }
 
 static NONE: LazyLock<Pictures> = LazyLock::new(Pictures::default);
@@ -107,7 +110,7 @@ fn looks(scene: &Scene) -> impl Iterator<Item = (&Name, &[Picture])> {
 const NEXT: &str = "rendom screen THING FILE unpacks a video or takes pictures over, and writes the path into the scene";
 
 impl Source {
-    fn open(source: &str, folder: &Path) -> Result<Self, Error> {
+    fn open(source: &str, folder: &Path, cache: Option<Arc<PictureCache>>) -> Result<Self, Error> {
         let path = folder.join(source);
         let missing = |what: String| Error::new(Failure::NotFound, "picture.missing", what, NEXT);
         let (files, rate, size) = if path.is_dir() {
@@ -141,6 +144,7 @@ impl Source {
             rate,
             size,
             digests,
+            cache,
         })
     }
 
@@ -159,14 +163,45 @@ impl Source {
         if let Some(digest) = *known {
             return Ok(digest);
         }
+        if let Some(cache) = &self.cache
+            && let Some(digest) = cache.get_digest(&self.files[frame as usize])
+        {
+            *known = Some(digest);
+            return Ok(digest);
+        }
         let (_, digest) = self.read(frame)?;
         *known = Some(digest);
         Ok(digest)
     }
 
-    fn dots(&self, frame: u32) -> Result<Dots, Error> {
-        let (bytes, digest) = self.read(frame)?;
+    fn dots(&self, frame: u32) -> Result<Arc<Dots>, Error> {
         let path = &self.files[frame as usize];
+        if let Some(cache) = &self.cache
+            && let Some((digest, dots)) = cache.get_dots(path)
+        {
+            let known = *lock(&self.digests[frame as usize]).get_or_insert(digest);
+            if known != digest {
+                return Err(Error::new(
+                    Failure::Refused,
+                    "picture.changed",
+                    format!("the picture {} has changed while the film was drawn", path.display()),
+                    "start the command again; only the frames that show it are drawn anew",
+                ));
+            }
+            if self.size.is_some_and(|wanted| wanted != dots.size) {
+                let what = format!(
+                    "the picture {} is {}x{}; {LIST} says {:?}",
+                    path.display(),
+                    dots.size[0],
+                    dots.size[1],
+                    self.size.unwrap_or(dots.size)
+                );
+                return Err(Error::new(Failure::Refused, "picture.unreadable", what, NEXT));
+            }
+            return Ok(dots);
+        }
+        let stamp = file_stamp(path);
+        let (bytes, digest) = self.read(frame)?;
         let known = *lock(&self.digests[frame as usize]).get_or_insert(digest);
         // the identity of the frame names the content that was there before
         if known != digest {
@@ -205,7 +240,11 @@ impl Source {
         }
         let count = size[0] as usize * size[1] as usize;
         let first = (0..count).map(|at| dot(at, 0) | dot(at, 1) << 8 | dot(at, 2) << 16);
-        Ok(smaller(size, first.collect(), true))
+        let dots = Arc::new(smaller(size, first.collect(), true));
+        if let (Some(cache), Some(stamp)) = (&self.cache, stamp) {
+            cache.insert(path, stamp, digest, dots.clone());
+        }
+        Ok(dots)
     }
 }
 
@@ -288,6 +327,18 @@ impl Pictures {
     /// Finds the sources of everything that shows a picture. What is missing is refused by name; what is there is read
     /// when it is needed.
     pub fn open(scene: &Scene, folder: &Path) -> Result<Self, Error> {
+        Self::open_with_cache(scene, folder, None)
+    }
+
+    /// As [`Pictures::open`], reusing decoded pictures from `cache` across scene edits when unchanged on disk.
+    pub(crate) fn open_with_cache(
+        scene: &Scene,
+        folder: &Path,
+        cache: Option<Arc<PictureCache>>,
+    ) -> Result<Self, Error> {
+        if let Some(c) = &cache {
+            c.reset_counts();
+        }
         let mut sources = BTreeMap::new();
         let mut errors = Vec::new();
         for (name, pictures) in looks(scene) {
@@ -295,7 +346,7 @@ impl Pictures {
                 if sources.contains_key(&picture.source) {
                     continue;
                 }
-                match Source::open(&picture.source, folder) {
+                match Source::open(&picture.source, folder, cache.clone()) {
                     Ok(source) => {
                         sources.insert(picture.source.clone(), Arc::new(source));
                     }
@@ -311,9 +362,15 @@ impl Pictures {
                 sources,
                 coming: Mutex::default(),
                 ready: Mutex::default(),
+                cache,
             }),
             Err,
         )
+    }
+
+    /// `(pictures_cached, pictures_loaded)` since this [`Pictures`] was opened.
+    pub(crate) fn cache_counts(&self) -> (usize, usize) {
+        self.cache.as_ref().map_or((0, 0), |c| c.counts())
     }
 
     fn source(&self, picture: &Picture) -> Result<&Source, Error> {
@@ -496,7 +553,7 @@ impl Pictures {
         let coming = lock(&self.coming).remove(key);
         // a thread that broke has read nothing; what it stumbled over is found again here
         let read = coming.and_then(|thread| thread.join().ok());
-        let dots = Arc::new(read.unwrap_or_else(|| self.source(picture)?.dots(key.1))?);
+        let dots = read.unwrap_or_else(|| self.source(picture)?.dots(key.1))?;
         let mut ready = lock(&self.ready);
         ready.push_back((key.clone(), dots.clone()));
         if ready.len() > KEPT {

@@ -1,5 +1,6 @@
 //! The geometry of `rendom-geometry` behind the border of a frame.
 
+use crate::cache::{Cache, CachedMesh, canonical_key, file_stamp};
 use crate::error::of_card;
 use crate::parts::{self, Film, Moment, Pieces, World};
 use crate::names::names;
@@ -21,8 +22,9 @@ use rendom_motion::Motion;
 use rendom_output::read_exr_from_reader;
 use rendom_scene::{Build, FrameState, LayerFile, Object, Scene};
 use rendom_shader::ShaderSource;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 
 /// Room around the boxes of the field's objects, in metres: a surface may lie exactly on them.
 const ROOM: f32 = 0.01;
@@ -31,7 +33,8 @@ const ROOM: f32 = 0.01;
 struct SkinnedActor {
     name: String,
     group_index: Option<usize>,
-    skeleton: rendom_mesh::Skeleton,
+    /// Shared owning mesh handle (avoids cloning large rest vertex/normal/weight buffers per redraw).
+    mesh: Arc<Mesh>,
 }
 
 /// Hits and shadows of a film.
@@ -47,6 +50,19 @@ pub struct Geometry {
     /// The colours of the meshes, if a look asks for them, and which hits have told their triangles.
     colours: MeshSkins,
     skins: RefCell<Vec<(BufferId, BufferId)>>,
+    /// Resident cache counters from opening this geometry.
+    cache_stats: GeometryLoadStats,
+}
+
+/// Cache counters recorded while opening [`Geometry`].
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct GeometryLoadStats {
+    pub meshes_cached: usize,
+    pub meshes_loaded: usize,
+    pub blas_cached: usize,
+    pub blas_built: usize,
+    pub meshes_bundle_hit: bool,
+    pub skins_cached: bool,
 }
 
 /// Lets the geometry compile with the compiler of the film, which remembers every file. Its
@@ -87,9 +103,15 @@ fn read_layer(shaders: &Shaders, object: &Object, layer: &LayerFile) -> Result<D
     Ok(read)
 }
 
-/// Each different mesh of the film once, by its digest.
-fn read_meshes(shaders: &Shaders, scene: &Scene) -> Result<BTreeMap<Digest, Mesh>, Error> {
-    let mut all = BTreeMap::new();
+/// Each different mesh of the film once, by its digest, reusing unchanged `.glb` files from `cache`.
+fn read_meshes(
+    shaders: &Shaders,
+    scene: &Scene,
+    mut cache: Option<&mut Cache>,
+) -> Result<(BTreeMap<Digest, Arc<Mesh>>, usize, usize), Error> {
+    let mut all: BTreeMap<Digest, Arc<Mesh>> = BTreeMap::new();
+    let mut cached_hits = 0usize;
+    let mut loaded_count = 0usize;
     for object in scene.objects.iter().chain(scene.model_objects()) {
         let Build::Mesh { file, digest, ticks, .. } = &object.build else {
             continue;
@@ -107,7 +129,30 @@ fn read_meshes(shaders: &Shaders, scene: &Scene) -> Result<BTreeMap<Digest, Mesh
             right(mesh)?;
             continue;
         }
-        let mut bytes = Bytes::read(&shaders.film_path(file))?;
+        let disk_path = shaders.film_path(file);
+        let stamp = file_stamp(&disk_path);
+        let key = canonical_key(&disk_path);
+        if let (Some(c), Some(now_stamp)) = (cache.as_deref(), stamp)
+            && let Some(entry) = c.meshes.get(&key)
+            && entry.stamp == now_stamp
+        {
+            if entry.digest != *digest {
+                return Err(Error::new(
+                    Failure::Refused,
+                    "mesh.digest",
+                    format!(
+                        "the mesh \"{file}\" of \"{}\" has the digest {}, the scene names {digest}",
+                        object.name, entry.digest
+                    ),
+                    format!("if the new file is right, take it: rendom scene set {}.build.digest {}", object.name, entry.digest),
+                ));
+            }
+            right(&entry.mesh)?;
+            all.insert(*digest, entry.mesh.clone());
+            cached_hits += 1;
+            continue;
+        }
+        let mut bytes = Bytes::read(&disk_path)?;
         bytes.name = file.clone();
         let found = rendom_mesh::digest(&bytes);
         if found != *digest {
@@ -118,17 +163,62 @@ fn read_meshes(shaders: &Shaders, scene: &Scene) -> Result<BTreeMap<Digest, Mesh
                 format!("if the new file is right, take it: rendom scene set {}.build.digest {found}", object.name),
             ));
         }
-        let mesh = Mesh::of(&bytes)?;
+        let mesh = Arc::new(Mesh::of(&bytes)?);
         right(&mesh)?;
+        if let (Some(c), Some(now_stamp)) = (cache.as_deref_mut(), stamp) {
+            c.insert_mesh(
+                key,
+                CachedMesh {
+                    stamp: now_stamp,
+                    digest: found,
+                    mesh: mesh.clone(),
+                    clay_mesh: None,
+                },
+            );
+        }
         all.insert(*digest, mesh);
+        loaded_count += 1;
     }
-    Ok(all)
+    Ok((all, cached_hits, loaded_count))
+}
+
+/// Applies flat material/picture corner colours to one cloned mesh for clay/raw drawing.
+fn colour_one_mesh(mesh: &mut Mesh) {
+    let light = |byte: u8| rendom_image::srgb_to_linear(f32::from(byte) / 255.0);
+    let means = mesh.pictures.iter().map(|picture| {
+        // a few thousand dots say enough
+        let step = 4 * (picture.pixels.len() / 16_384).max(1);
+        let dots = picture.pixels.chunks_exact(4).step_by(step / 4).filter(|dot| dot[3] > 127);
+        let sum = dots.fold([0.0; 4], |sum, dot| [sum[0] + light(dot[0]), sum[1] + light(dot[1]), sum[2] + light(dot[2]), sum[3] + 1.0]);
+        [0, 1, 2].map(|i| sum[i] / f32::max(sum[3], 1.0))
+    });
+    let means: Vec<Vec3> = means.collect();
+    let flat = mesh.materials.iter().map(|own| {
+        let mean = own.colour_picture.map_or([1.0; 3], |paint| means[paint.picture as usize]);
+        [0, 1, 2].map(|i| own.colour[i] * mean[i])
+    });
+    let flat: Vec<Vec3> = flat.collect();
+    let mut done = vec![false; mesh.corners.len()];
+    for part in &mesh.parts {
+        for n in mesh.triangles[part.first as usize..(part.first + part.count) as usize].iter().flatten() {
+            // a corner belongs to one material
+            if !std::mem::replace(&mut done[*n as usize], true) {
+                let colour = &mut mesh.corners[*n as usize].colour;
+                (0..3).for_each(|i| colour[i] *= flat[part.material as usize][i]);
+            }
+        }
+    }
 }
 
 /// Clay has no materials: there the corners take the colours of the file along, a picture as its mean, for every mesh that
-/// nobody gives another look.
-fn colour_corners(scene: &Scene, meshes: &mut BTreeMap<Digest, Mesh>) {
-    for (digest, mesh) in meshes {
+/// nobody gives another look. Never mutates shared cached meshes in place.
+fn colour_corners(
+    scene: &Scene,
+    meshes: &mut BTreeMap<Digest, Arc<Mesh>>,
+    mut cache: Option<&mut Cache>,
+) -> BTreeSet<Digest> {
+    let mut coloured = BTreeSet::new();
+    for (digest, mesh) in meshes.iter_mut() {
         let mut users = scene.objects.iter().chain(scene.model_objects());
         let own = |object: &Object| {
             let look = scene.looks.get(&object.look);
@@ -138,31 +228,23 @@ fn colour_corners(scene: &Scene, meshes: &mut BTreeMap<Digest, Mesh>) {
         if users.any(|object| is_this(object) && !own(object)) {
             continue;
         }
-        let light = |byte: u8| rendom_image::srgb_to_linear(f32::from(byte) / 255.0);
-        let means = mesh.pictures.iter().map(|picture| {
-            // a few thousand dots say enough
-            let step = 4 * (picture.pixels.len() / 16_384).max(1);
-            let dots = picture.pixels.chunks_exact(4).step_by(step / 4).filter(|dot| dot[3] > 127);
-            let sum = dots.fold([0.0; 4], |sum, dot| [sum[0] + light(dot[0]), sum[1] + light(dot[1]), sum[2] + light(dot[2]), sum[3] + 1.0]);
-            [0, 1, 2].map(|i| sum[i] / f32::max(sum[3], 1.0))
-        });
-        let means: Vec<Vec3> = means.collect();
-        let flat = mesh.materials.iter().map(|own| {
-            let mean = own.colour_picture.map_or([1.0; 3], |paint| means[paint.picture as usize]);
-            [0, 1, 2].map(|i| own.colour[i] * mean[i])
-        });
-        let flat: Vec<Vec3> = flat.collect();
-        let mut done = vec![false; mesh.corners.len()];
-        for part in &mesh.parts {
-            for n in mesh.triangles[part.first as usize..(part.first + part.count) as usize].iter().flatten() {
-                // a corner belongs to one material
-                if !std::mem::replace(&mut done[*n as usize], true) {
-                    let colour = &mut mesh.corners[*n as usize].colour;
-                    (0..3).for_each(|i| colour[i] *= flat[part.material as usize][i]);
-                }
-            }
+        coloured.insert(*digest);
+        if let Some(c) = cache.as_deref_mut()
+            && let Some(entry) = c.meshes.values_mut().find(|e| e.digest == *digest)
+        {
+            let clay = entry.clay_mesh.get_or_insert_with(|| {
+                let mut cloned = (**mesh).clone();
+                colour_one_mesh(&mut cloned);
+                Arc::new(cloned)
+            });
+            *mesh = clay.clone();
+            continue;
         }
+        let mut cloned = (**mesh).clone();
+        colour_one_mesh(&mut cloned);
+        *mesh = Arc::new(cloned);
     }
+    coloured
 }
 
 /// The look that the scene gives to each part of a mesh. A part may be named in three ways; the longest name counts.
@@ -259,15 +341,46 @@ fn read_sheet(path: &Path, layer: &LayerFile) -> Result<Sheet, Error> {
 impl Geometry {
     /// Compiles the passes, the film's distance function in three of them.
     pub fn new(shaders: &mut Shaders, world: &World, film: Film) -> Result<Self, Error> {
-        Self::make(shaders, world, film, true)
+        Self::make(shaders, world, film, true, None)
+    }
+
+    /// As [`Geometry::new`], reusing unchanged meshes, static BLASes, and mesh skins from `cache`.
+    pub fn new_with_cache(
+        shaders: &mut Shaders,
+        world: &World,
+        film: Film,
+        cache: Option<&mut Cache>,
+    ) -> Result<Self, Error> {
+        Self::make(shaders, world, film, true, cache)
     }
 
     /// The same without the film's distance function and without the relief of stones: all shaders are the engine's own.
     pub fn bare(shaders: &mut Shaders, world: &World, film: Film) -> Result<Self, Error> {
-        Self::make(shaders, world, film, false)
+        Self::make(shaders, world, film, false, None)
     }
 
-    fn make(shaders: &mut Shaders, world: &World, film: Film, whole: bool) -> Result<Self, Error> {
+    /// As [`Geometry::bare`], reusing unchanged meshes and static BLASes from `cache`.
+    pub fn bare_with_cache(
+        shaders: &mut Shaders,
+        world: &World,
+        film: Film,
+        cache: Option<&mut Cache>,
+    ) -> Result<Self, Error> {
+        Self::make(shaders, world, film, false, cache)
+    }
+
+    /// Resident cache counters from opening this geometry.
+    pub(crate) fn load_stats(&self) -> GeometryLoadStats {
+        self.cache_stats
+    }
+
+    fn make(
+        shaders: &mut Shaders,
+        world: &World,
+        film: Film,
+        whole: bool,
+        mut cache: Option<&mut Cache>,
+    ) -> Result<Self, Error> {
         let stone_of = |kind: &str, values: &_| if whole { stone_of(kind, values) } else { Ok(None) };
         let scene = film.scene;
         let rows = |group: &parts::Group| {
@@ -297,14 +410,24 @@ impl Geometry {
                 bevel,
             })
         };
-        let mut meshes = read_meshes(shaders, scene)?;
+        let (mut meshes, meshes_cached, meshes_loaded) = read_meshes(shaders, scene, cache.as_deref_mut())?;
         check_model_skeletons(scene, &meshes)?;
-        if !whole {
-            colour_corners(scene, &mut meshes);
-        }
+        let clay_coloured = if !whole {
+            colour_corners(scene, &mut meshes, cache.as_deref_mut())
+        } else {
+            BTreeSet::new()
+        };
         let mesh = |object: &Object| match &object.build {
-            Build::Mesh { digest, .. } => meshes.get(digest),
+            Build::Mesh { digest, .. } => meshes.get(digest).map(Arc::as_ref),
             _ => None,
+        };
+        let mesh_key = |object: &Object| match &object.build {
+            Build::Mesh { digest, .. } => Some(*digest),
+            _ => None,
+        };
+        let mesh_colour_key = |object: &Object| match &object.build {
+            Build::Mesh { digest, .. } => u64::from(clay_coloured.contains(digest)),
+            _ => 0,
         };
         // Only the kinds this film uses are compiled, in the order of their names.
         let mut kinds: BTreeMap<_, FormKind> = BTreeMap::new();
@@ -349,7 +472,14 @@ impl Geometry {
                     stone,
                     seen: Seen::Both,
                     casts: true,
-                    shapes: Shapes { of, list, mesh: mesh(object), ..Shapes::default() },
+                    shapes: Shapes {
+                        of,
+                        list,
+                        mesh: mesh(object),
+                        mesh_key: mesh_key(object),
+                        mesh_colour_key: mesh_colour_key(object),
+                        ..Shapes::default()
+                    },
                     copies: None,
                 })
             });
@@ -407,13 +537,18 @@ impl Geometry {
                 lean: group.table.vec3s("lean").unwrap_or_default(),
             });
             let own_mesh = object.and_then(mesh);
-            if let (Some(object), Some(m)) = (object, own_mesh)
-                && let Some(skel) = &m.skeleton
+            if let (Some(object), Some(m_arc)) = (
+                object,
+                object.and_then(|o| match &o.build {
+                    Build::Mesh { digest, .. } => meshes.get(digest),
+                    _ => None,
+                }),
+            ) && m_arc.skeleton.is_some()
             {
                 skinned.push(SkinnedActor {
                     name: object.name.as_str().to_owned(),
                     group_index: Some(group_index),
-                    skeleton: skel.clone(),
+                    mesh: m_arc.clone(),
                 });
             }
             pieces.push(Stones {
@@ -429,6 +564,8 @@ impl Geometry {
                         letters: words(object),
                         form,
                         mesh: own_mesh,
+                        mesh_key: mesh_key(object),
+                        mesh_colour_key: mesh_colour_key(object),
                     }
                 }),
                 stone: look.map_or(Ok(None), |look| stone_of(look.kind.as_str(), &look.values))?,
@@ -443,7 +580,7 @@ impl Geometry {
                 let path = shaders.film_file(file)?;
                 let names = names(scene, None, &path, film.folder)?;
                 let field = Field {
-                    files: vec![("names.slang".into(), names.text)],
+                    files: vec![("names.slang".into(), names.text.to_string())],
                     ..Field::new(path)
                 };
                 (Some(field), Some(names.numbers))
@@ -465,20 +602,47 @@ impl Geometry {
             shaders,
             error: None,
         };
-        let own = rendom_geometry::Geometry::new(&gpu, &mut with, &there);
+        let own = rendom_geometry::Geometry::new_with_cache(
+            &gpu,
+            &mut with,
+            &there,
+            cache.as_deref_mut().map(|c| &mut c.geometry),
+        );
         let own = own.map_err(|error| with.error.take().unwrap_or_else(|| of_card(error)))?;
+        let geom_stats = cache
+            .as_deref()
+            .map_or_else(Default::default, |c| c.geometry.last_stats());
         let mut colours = MeshSkins::default();
+        let mut skins_cached = false;
         if whole && asks_for_skins(scene) {
-            let all: Vec<&Mesh> = own
-                .mesh_entries()
-                .into_iter()
-                .filter_map(|ptr| meshes.values().find(|m| std::ptr::eq(*m, ptr)))
-                .collect();
+            let entry_keys = own.mesh_entry_keys();
+            let all_keys: Option<Vec<Digest>> = entry_keys.iter().copied().collect();
             let asked = scene.objects.iter().chain(scene.model_objects()).any(|object| {
                 let film = |look: &Name| scene.looks.get(look).is_some_and(|look| look.surface.is_some());
                 matches!(object.build, Build::Mesh { .. }) && object.looks().any(film)
             });
-            colours.buffers = super::skins::skins(&gpu, &all, asked)?;
+            if let (Some(c), Some(keys)) = (cache.as_deref_mut(), &all_keys)
+                && let Some(cached_bufs) = c.get_skins(&(keys.clone(), asked))
+            {
+                colours.buffers = cached_bufs;
+                skins_cached = true;
+            } else {
+                let all: Vec<&Mesh> = if let Some(keys) = &all_keys {
+                    keys.iter()
+                        .filter_map(|digest| meshes.get(digest).map(Arc::as_ref))
+                        .collect()
+                } else {
+                    own.mesh_entries()
+                        .into_iter()
+                        .filter_map(|ptr| meshes.values().map(Arc::as_ref).find(|m| std::ptr::eq(*m, ptr)))
+                        .collect()
+                };
+                let bufs = super::skins::skins(&gpu, &all, asked)?;
+                if let (Some(c), Some(keys)) = (cache.as_deref_mut(), all_keys) {
+                    c.insert_skins((keys, asked), bufs.clone());
+                }
+                colours.buffers = bufs;
+            }
             for object in scene.objects.iter().chain(scene.model_objects()) {
                 if let (Build::Mesh { parts, .. }, Some(mesh)) = (&object.build, mesh(object))
                     && !parts.is_empty()
@@ -495,6 +659,14 @@ impl Geometry {
             now: None,
             colours,
             skins: RefCell::default(),
+            cache_stats: GeometryLoadStats {
+                meshes_cached,
+                meshes_loaded,
+                blas_cached: geom_stats.blas_reused,
+                blas_built: geom_stats.blas_built,
+                meshes_bundle_hit: geom_stats.meshes_bundle_hit,
+                skins_cached,
+            },
         })
     }
 
@@ -596,11 +768,16 @@ impl parts::Geometry for Geometry {
             };
             let mut all_bones = Vec::new();
             for actor in &self.skinned {
-                if actor.skeleton.clips.is_empty() {
-                    all_bones.extend(actor.skeleton.rest_bones());
+                let skeleton = actor
+                    .mesh
+                    .skeleton
+                    .as_ref()
+                    .expect("SkinnedActor always carries a skeleton");
+                if skeleton.clips.is_empty() {
+                    all_bones.extend(skeleton.rest_bones());
                 } else {
-                    let clip = val(actor, "clip").map_or(0, |v| v.max(0.0).round() as usize).min(actor.skeleton.clips.len() - 1);
-                    let dur = actor.skeleton.clips[clip].duration;
+                    let clip = val(actor, "clip").map_or(0, |v| v.max(0.0).round() as usize).min(skeleton.clips.len() - 1);
+                    let dur = skeleton.clips[clip].duration;
                     let anim_t = match val(actor, "time") {
                         Some(explicit) => explicit,
                         None => {
@@ -609,7 +786,7 @@ impl parts::Geometry for Geometry {
                             t_sec * pace + phase * dur
                         }
                     };
-                    all_bones.extend(actor.skeleton.bones_at(clip, anim_t, true));
+                    all_bones.extend(skeleton.bones_at(clip, anim_t, true));
                 }
             }
             now.skin_bones(passes, &all_bones).map_err(of_card)?;
@@ -666,6 +843,18 @@ impl parts::Geometry for Geometry {
         self.skinned.iter().filter_map(|actor| actor.group_index).collect()
     }
 
+    fn cache_stats(&self) -> crate::cache::CacheStats {
+        crate::cache::CacheStats {
+            meshes_cached: self.cache_stats.meshes_cached,
+            meshes_loaded: self.cache_stats.meshes_loaded,
+            blas_cached: self.cache_stats.blas_cached,
+            blas_built: self.cache_stats.blas_built,
+            meshes_bundle_hit: self.cache_stats.meshes_bundle_hit,
+            skins_cached: self.cache_stats.skins_cached,
+            ..Default::default()
+        }
+    }
+
     fn end(&mut self, passes: &mut Passes) -> Option<Now> {
         let mut now = self.now.take()?;
         now.end(passes);
@@ -690,7 +879,7 @@ pub(crate) fn upload<T: bytemuck::NoUninit>(
 
 /// Refuses any model in `scene.models` that carries a skinned mesh: copies share one static structure,
 /// whereas each animated person should be its own object sharing the same model on the card.
-fn check_model_skeletons(scene: &Scene, meshes: &BTreeMap<Digest, Mesh>) -> Result<(), Error> {
+fn check_model_skeletons(scene: &Scene, meshes: &BTreeMap<Digest, Arc<Mesh>>) -> Result<(), Error> {
     for (model_name, objects) in &scene.models {
         for object in objects {
             if let Build::Mesh { digest, .. } = &object.build
@@ -842,7 +1031,7 @@ mod tests {
             ignored: Vec::new(),
         };
         let mut loaded = BTreeMap::new();
-        loaded.insert(digest, mesh);
+        loaded.insert(digest, Arc::new(mesh));
         let err = check_model_skeletons(&scene, &loaded).unwrap_err();
         assert_eq!(err.code, "mesh.copies_skinned");
         assert!(err.next.contains("one object"), "way out must name one object per person: {err:?}");

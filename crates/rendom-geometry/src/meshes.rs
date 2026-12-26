@@ -1,11 +1,13 @@
 //! Meshes of triangles on the card, each different one once (and each skinned instance with its own posed corners and BLAS).
 
+use crate::cache::{GeometryCache, GeometryCacheStats, MeshesLayoutKey, StaticBlasKey};
 use crate::world::{World, refused};
 use bytemuck::{Pod, Zeroable};
-use rendom_core::Tick;
+use rendom_core::{Digest, Tick};
 use rendom_core::math::Vec3;
 use rendom_gpu::{Accel, Buffer, Device, Mesh as Triangles, Result};
 use rendom_mesh::{Beyond, BoneMatrix, Mesh, Picture, Skeleton};
+use std::sync::Arc;
 
 /// The buffers of mesh.slang in rendom-core and of world.slang, in the order of [`Meshes::buffers`]. The passes that place instances read
 /// the first two.
@@ -249,9 +251,12 @@ pub(crate) struct Meshes {
     /// Skinned actors and their shared bind-pose buffers, if any mesh carries a skeleton.
     pub skinning: Option<Skinning>,
     /// The `&Mesh` behind each entry of `meshes` (static deduplicated; one entry per skinned actor),
-    /// and whether each entry is skinned.
+    /// their optional content digests, and whether each entry is skinned.
     entries: Vec<*const Mesh>,
+    entry_keys: Vec<Option<Digest>>,
     entries_skinned: Vec<bool>,
+    /// Number of static compacted BLASes inside `shapes` (for cache reuse accounting).
+    static_blas_count: usize,
 }
 
 /// A direction in two times 16 bits: folded onto an octahedron and that laid flat. No direction is off by more than
@@ -298,8 +303,16 @@ struct SharedSkinned {
 }
 
 impl Meshes {
-    /// `None`: the world has no meshes. Waits until the card has built static meshes.
-    pub fn new(gpu: &Device, world: &World) -> Result<Option<Self>> {
+    /// `None`: the world has no meshes. Waits until the card has built static meshes,
+    /// reusing resident GPU buffers and compacted static BLASes from `cache` when unchanged.
+    pub fn new_cached(
+        gpu: &Device,
+        world: &World,
+        mut cache: Option<&mut GeometryCache>,
+    ) -> Result<Option<Arc<Self>>> {
+        if let Some(c) = cache.as_deref_mut() {
+            c.last_stats = GeometryCacheStats::default();
+        }
         for model in &world.models {
             for pieces in &model.pieces {
                 if pieces.shapes.mesh.is_some_and(|m| m.skeleton.is_some()) {
@@ -313,30 +326,70 @@ impl Meshes {
         }
         let of_models = world.models.iter().flat_map(|model| &model.pieces);
         let all = || world.pieces.iter().chain(of_models.clone());
-        // Entries in `meshes`: static meshes deduplicated by pointer; each skinned object gets its own actor entry.
+
+        // Check whole-bundle cache if every mesh carries a content digest.
+        let mut all_have_keys = true;
+        let mut any_mesh = false;
+        let mut layout_groups = Vec::new();
+        for pieces in all() {
+            if let Some(mesh) = pieces.shapes.mesh {
+                any_mesh = true;
+                if mesh.skeleton.is_some() && mesh.moments.len() > 1 {
+                    return refused(
+                        "mesh.file",
+                        format!("a skinned mesh carries {} baked moments", mesh.moments.len()),
+                        "Use either a skeleton or --frames (one mesh per moment), not both.",
+                    );
+                }
+                if let Some(key) = pieces.shapes.mesh_key {
+                    layout_groups.push((pieces.rest.len(), Some((key, mesh.ticks(), pieces.shapes.mesh_colour_key))));
+                } else {
+                    all_have_keys = false;
+                    layout_groups.push((pieces.rest.len(), None));
+                }
+            } else {
+                layout_groups.push((pieces.rest.len(), None));
+            }
+        }
+        if !any_mesh {
+            return Ok(None);
+        }
+        let layout_key = (all_have_keys && cache.is_some()).then_some(MeshesLayoutKey {
+            groups: layout_groups,
+        });
+        if let (Some(c), Some(key)) = (cache.as_deref_mut(), &layout_key)
+            && let Some(bundle) = c.get_meshes_bundle(key)
+        {
+            c.last_stats = GeometryCacheStats {
+                blas_reused: bundle.static_blas_count,
+                blas_built: 0,
+                meshes_bundle_hit: true,
+            };
+            return Ok(Some(bundle));
+        }
+
+        // Entries in `meshes`: static meshes deduplicated by key (or pointer); each skinned object gets its own actor entry.
         let mut entries: Vec<&Mesh> = Vec::new();
+        let mut entry_keys: Vec<Option<Digest>> = Vec::new();
         let mut of: Vec<u32> = Vec::new();
         for pieces in all() {
-            if let Some(mesh) = pieces.shapes.mesh
-                && mesh.skeleton.is_some()
-                && mesh.moments.len() > 1
-            {
-                return refused(
-                    "mesh.file",
-                    format!("a skinned mesh carries {} baked moments", mesh.moments.len()),
-                    "Use either a skeleton or --frames (one mesh per moment), not both.",
-                );
-            }
             let number = pieces.shapes.mesh.map_or(0, |mesh| {
+                let key = pieces.shapes.mesh_key;
                 if mesh.skeleton.is_some() {
                     entries.push(mesh);
+                    entry_keys.push(key);
                     entries.len() as u32
                 } else {
-                    let place = entries
-                        .iter()
-                        .position(|old| old.skeleton.is_none() && std::ptr::eq(*old, mesh));
+                    let place = entries.iter().zip(&entry_keys).position(|(old, old_key)| {
+                        old.skeleton.is_none()
+                            && match (key, *old_key) {
+                                (Some(a), Some(b)) => a == b,
+                                _ => std::ptr::eq(*old, mesh),
+                            }
+                    });
                     place.unwrap_or_else(|| {
                         entries.push(mesh);
+                        entry_keys.push(key);
                         entries.len() - 1
                     }) as u32
                         + 1
@@ -365,16 +418,37 @@ impl Meshes {
             );
         }
 
-        // Build static compacted BLASes in one batch (bit-identical to before when no skinned meshes exist).
+        // Build or reuse static compacted BLASes (bit-identical to cold path; unchanged meshes skip GPU pack).
+        enum StaticEntry {
+            Cached(Vec<Accel>),
+            Built { count: usize, key: Option<StaticBlasKey> },
+        }
+        let mut static_entries: Vec<StaticEntry> = Vec::new();
         let mut static_to_pack = Vec::new();
-        let mut static_entry_counts: Vec<(usize, usize)> = Vec::new();
-        for (n, mesh) in entries.iter().enumerate() {
+        let mut blas_reused = 0usize;
+        let mut blas_built = 0usize;
+        for (n, (mesh, key)) in entries.iter().zip(&entry_keys).enumerate() {
             if mesh.skeleton.is_some() {
+                continue;
+            }
+            let blas_key = key.map(|digest| StaticBlasKey {
+                digest,
+                ticks: mesh.ticks(),
+            });
+            if let (Some(c), Some(k)) = (cache.as_deref(), &blas_key)
+                && let Some(cached) = c.get_static_blas(k)
+            {
+                blas_reused += cached.len();
+                static_entries.push(StaticEntry::Cached(cached.to_vec()));
                 continue;
             }
             let corners = unit(mesh);
             let forms = mesh.forms();
-            static_entry_counts.push((n, forms.len()));
+            blas_built += forms.len();
+            static_entries.push(StaticEntry::Built {
+                count: forms.len(),
+                key: blas_key,
+            });
             for [first, count, solid] in forms {
                 let own = &mesh.triangles[first as usize..(first + count) as usize];
                 let low = own.iter().flatten().copied().min().unwrap_or(0);
@@ -395,8 +469,23 @@ impl Meshes {
         } else {
             gpu.packed_meshes(static_to_pack)?
         };
-        let mut packed_iter = packed_shapes.iter();
-        let mut shapes: Vec<Accel> = packed_shapes.clone();
+        let mut packed_iter = packed_shapes.into_iter();
+        let mut static_shapes_all: Vec<Accel> = Vec::with_capacity(blas_reused + blas_built);
+        for entry in static_entries {
+            match entry {
+                StaticEntry::Cached(cached) => static_shapes_all.extend(cached),
+                StaticEntry::Built { count, key } => {
+                    let built: Vec<Accel> = packed_iter.by_ref().take(count).collect();
+                    if let (Some(c), Some(k)) = (cache.as_deref_mut(), key) {
+                        c.insert_static_blas(k, built.clone());
+                    }
+                    static_shapes_all.extend(built);
+                }
+            }
+        }
+        let static_blas_count = static_shapes_all.len();
+        let mut shapes: Vec<Accel> = static_shapes_all.clone();
+        let mut packed_iter = static_shapes_all.iter();
 
         // Assemble shared buffers + per-actor dynamic BLASes & skinning metadata.
         let mut triangles: Vec<[u32; 3]> = Vec::new();
@@ -541,7 +630,7 @@ impl Meshes {
                 total_bones,
             })
         };
-        Ok(Some(Self {
+        let built = Arc::new(Self {
             buffers: [
                 gpu.upload("mesh of each piece", &of)?,
                 gpu.upload("meshes", &last)?,
@@ -558,7 +647,20 @@ impl Meshes {
             skinning,
             entries_skinned: entries.iter().map(|m| m.skeleton.is_some()).collect(),
             entries: entries.into_iter().map(std::ptr::from_ref).collect(),
-        }))
+            entry_keys,
+            static_blas_count,
+        });
+        if let Some(c) = cache.as_deref_mut() {
+            c.last_stats = GeometryCacheStats {
+                blas_reused,
+                blas_built,
+                meshes_bundle_hit: false,
+            };
+            if let Some(key) = layout_key {
+                c.insert_meshes_bundle(key, built.clone());
+            }
+        }
+        Ok(Some(built))
     }
 
     /// The buffers of what pictures cut out, if they do.
@@ -573,12 +675,29 @@ impl Meshes {
 
     /// Static entry index for `mesh` (used by `Copies` models; never returns a skinned actor entry).
     pub fn number(&self, mesh: &Mesh) -> Option<usize> {
+        self.number_by_key(None, mesh)
+    }
+
+    /// Static entry index for `mesh`, matching by `key` when present so cached bundles never rely on raw pointers.
+    pub fn number_by_key(&self, key: Option<Digest>, mesh: &Mesh) -> Option<usize> {
+        if let Some(k) = key {
+            return self
+                .entry_keys
+                .iter()
+                .zip(&self.entries_skinned)
+                .position(|(old, &skinned)| !skinned && *old == Some(k));
+        }
         static_entry_index(&self.entries, &self.entries_skinned, std::ptr::from_ref(mesh))
     }
 
     /// Every entry in `meshes`, in buffer order (for building `mesh_skins`).
     pub fn entries(&self) -> &[*const Mesh] {
         &self.entries
+    }
+
+    /// Content digests of every entry in `meshes`, in buffer order.
+    pub fn entry_keys(&self) -> &[Option<Digest>] {
+        &self.entry_keys
     }
 
     /// Are any meshes skinned?
@@ -599,9 +718,9 @@ impl Meshes {
         Some(bytemuck::cast_slice(&all).to_vec())
     }
 
-    /// The structure of one of them, for a model; the instances ask `meshes` for that of the moment.
-    pub fn shape(&self, mesh: &Mesh) -> Accel {
-        let place = self.number(mesh).expect("it is a mesh of this world");
+    /// The structure of one static mesh, matched by `key` when available.
+    pub fn shape_by_key(&self, key: Option<Digest>, mesh: &Mesh) -> Accel {
+        let place = self.number_by_key(key, mesh).expect("it is a mesh of this world");
         let shape = self.shapes.iter().find(|shape| shape.address() == self.last[place].shape);
         shape.expect("each form has a structure").clone()
     }

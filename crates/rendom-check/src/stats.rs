@@ -1,5 +1,5 @@
 use crate::{CheckFinding, CheckResult, Verdict};
-use rendom_image::{ColorSpace, Image, PixelBuffer};
+use rendom_image::{ColorSpace, Image, PixelBuffer, linear_to_srgb};
 use serde::{Deserialize, Serialize};
 
 /// Thresholds defining black and burnt-out pixels when computing frame statistics.
@@ -51,11 +51,232 @@ pub(crate) fn rgb_luma(r: f64, g: f64, b: f64) -> f64 {
     0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
+#[derive(Default)]
+struct StatsAccum {
+    sum_y: f64,
+    sum_y2: f64,
+    sum_c: [f64; 3],
+    sum_c2: [f64; 3],
+    min_luma: f64,
+    max_luma: f64,
+    black_count: usize,
+    burnt_count: usize,
+    finite_pixels: usize,
+    nan_count: usize,
+    inf_count: usize,
+}
+
+impl StatsAccum {
+    fn new() -> Self {
+        Self {
+            min_luma: f64::INFINITY,
+            max_luma: f64::NEG_INFINITY,
+            ..Default::default()
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.sum_y += other.sum_y;
+        self.sum_y2 += other.sum_y2;
+        for c in 0..3 {
+            self.sum_c[c] += other.sum_c[c];
+            self.sum_c2[c] += other.sum_c2[c];
+        }
+        self.min_luma = self.min_luma.min(other.min_luma);
+        self.max_luma = self.max_luma.max(other.max_luma);
+        self.black_count += other.black_count;
+        self.burnt_count += other.burnt_count;
+        self.finite_pixels += other.finite_pixels;
+        self.nan_count += other.nan_count;
+        self.inf_count += other.inf_count;
+    }
+
+    fn finish(self, width: u32, height: u32, total_pixels: usize) -> FrameStats {
+        let denom = self.finite_pixels.max(1) as f64;
+        let mean_y = self.sum_y / denom;
+        let var_y = (self.sum_y2 / denom - mean_y * mean_y).max(0.0);
+        let luma_stddev = var_y.sqrt();
+
+        let mut max_channel_stddev = 0.0f64;
+        for c in 0..3 {
+            let mean_c = self.sum_c[c] / denom;
+            let var_c = (self.sum_c2[c] / denom - mean_c * mean_c).max(0.0);
+            max_channel_stddev = max_channel_stddev.max(var_c.sqrt());
+        }
+
+        let (min_luma, max_luma) = if self.finite_pixels == 0 {
+            (0.0, 0.0)
+        } else {
+            (self.min_luma, self.max_luma)
+        };
+
+        FrameStats {
+            width,
+            height,
+            mean_brightness: mean_y,
+            black_share: self.black_count as f64 / total_pixels as f64,
+            burnt_out_share: self.burnt_count as f64 / total_pixels as f64,
+            min_luma,
+            max_luma,
+            luma_stddev,
+            max_channel_stddev,
+            nan_count: self.nan_count,
+            inf_count: self.inf_count,
+        }
+    }
+}
+
+fn stats_threads(pixels: usize) -> usize {
+    if pixels < 200_000 {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, 8)
+}
+
 /// Computes plain exposure statistics for a colour [`Image`].
 pub fn compute_frame_stats(
     image: &Image,
     config: FrameStatsConfig,
 ) -> Result<FrameStats, String> {
+    // Zero-allocation parallel fast path for 16-bit sRGB images (e.g. decoded 16-bit final PNGs).
+    if image.color_space() == ColorSpace::Srgb
+        && let PixelBuffer::U16(buf) = image.pixels()
+        && image.format().channels() >= 3
+    {
+        let ch = image.format().channels();
+        let n = buf.len() / ch;
+        if n == 0 {
+            return Err("image has zero pixels".to_string());
+        }
+        let threads = stats_threads(n);
+        let chunk_px = n.div_ceil(threads);
+        let chunk_elems = chunk_px * ch;
+        let total = std::thread::scope(|scope| {
+            let handles: Vec<_> = buf
+                .chunks(chunk_elems)
+                .map(|slice| {
+                    scope.spawn(move || {
+                        let mut acc = StatsAccum::new();
+                        for px in slice.chunks_exact(ch) {
+                            let r = (px[0] as f32 / 65535.0) as f64;
+                            let g = (px[1] as f32 / 65535.0) as f64;
+                            let b = (px[2] as f32 / 65535.0) as f64;
+                            let y = rgb_luma(r, g, b);
+                            acc.sum_y += y;
+                            acc.sum_y2 += y * y;
+                            if y < acc.min_luma {
+                                acc.min_luma = y;
+                            }
+                            if y > acc.max_luma {
+                                acc.max_luma = y;
+                            }
+                            acc.sum_c[0] += r;
+                            acc.sum_c2[0] += r * r;
+                            acc.sum_c[1] += g;
+                            acc.sum_c2[1] += g * g;
+                            acc.sum_c[2] += b;
+                            acc.sum_c2[2] += b * b;
+                            if y <= config.black_threshold {
+                                acc.black_count += 1;
+                            }
+                            if r.max(g).max(b) >= config.burnt_out_threshold {
+                                acc.burnt_count += 1;
+                            }
+                            acc.finite_pixels += 1;
+                        }
+                        acc
+                    })
+                })
+                .collect();
+            let mut acc = StatsAccum::new();
+            for h in handles {
+                acc.merge(h.join().expect("stats worker panicked"));
+            }
+            acc
+        });
+        return Ok(total.finish(image.width(), image.height(), n));
+    }
+
+    // Zero-allocation parallel fast path for F32 linear/sRGB images (avoids 25 MB temp copy and double scan).
+    if matches!(
+        image.color_space(),
+        ColorSpace::Srgb | ColorSpace::LinearSrgb | ColorSpace::LinearRec2020
+    ) && let PixelBuffer::F32(buf) = image.pixels()
+        && image.format().channels() >= 3
+    {
+        let ch = image.format().channels();
+        let n = buf.len() / ch;
+        if n == 0 {
+            return Err("image has zero pixels".to_string());
+        }
+        let is_linear = matches!(
+            image.color_space(),
+            ColorSpace::LinearSrgb | ColorSpace::LinearRec2020
+        );
+        let threads = stats_threads(n);
+        let chunk_px = n.div_ceil(threads);
+        let chunk_elems = chunk_px * ch;
+        let total = std::thread::scope(|scope| {
+            let handles: Vec<_> = buf
+                .chunks(chunk_elems)
+                .map(|slice| {
+                    scope.spawn(move || {
+                        let mut acc = StatsAccum::new();
+                        for px in slice.chunks_exact(ch) {
+                            for &v in px {
+                                if v.is_nan() {
+                                    acc.nan_count += 1;
+                                } else if v.is_infinite() {
+                                    acc.inf_count += 1;
+                                }
+                            }
+                            let r32 = if is_linear { linear_to_srgb(px[0]) } else { px[0] };
+                            let g32 = if is_linear { linear_to_srgb(px[1]) } else { px[1] };
+                            let b32 = if is_linear { linear_to_srgb(px[2]) } else { px[2] };
+                            let r = r32 as f64;
+                            let g = g32 as f64;
+                            let b = b32 as f64;
+                            if !r.is_finite() || !g.is_finite() || !b.is_finite() {
+                                continue;
+                            }
+                            acc.finite_pixels += 1;
+                            let y = rgb_luma(r, g, b);
+                            acc.sum_y += y;
+                            acc.sum_y2 += y * y;
+                            if y < acc.min_luma {
+                                acc.min_luma = y;
+                            }
+                            if y > acc.max_luma {
+                                acc.max_luma = y;
+                            }
+                            acc.sum_c[0] += r;
+                            acc.sum_c2[0] += r * r;
+                            acc.sum_c[1] += g;
+                            acc.sum_c2[1] += g * g;
+                            acc.sum_c[2] += b;
+                            acc.sum_c2[2] += b * b;
+                            if y <= config.black_threshold {
+                                acc.black_count += 1;
+                            }
+                            if r.max(g).max(b) >= config.burnt_out_threshold {
+                                acc.burnt_count += 1;
+                            }
+                        }
+                        acc
+                    })
+                })
+                .collect();
+            let mut acc = StatsAccum::new();
+            for h in handles {
+                acc.merge(h.join().expect("stats worker panicked"));
+            }
+            acc
+        });
+        return Ok(total.finish(image.width(), image.height(), n));
+    }
+
     let (nan_count, inf_count) = image.count_non_finite();
 
     // Zero-allocation fast path for 8-bit sRGB images (e.g. decoded PNG frames).

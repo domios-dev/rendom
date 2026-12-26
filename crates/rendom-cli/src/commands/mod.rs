@@ -20,6 +20,7 @@ mod probe;
 mod render;
 mod scene;
 mod screen;
+mod serve;
 mod sheet;
 mod size;
 pub(crate) mod speed;
@@ -56,6 +57,7 @@ pub const GROUPS: &[&[Command]] = &[
     compare::COMMANDS,
     variant::COMMANDS,
     watch::COMMANDS,
+    serve::COMMANDS,
     play::COMMANDS,
 ];
 

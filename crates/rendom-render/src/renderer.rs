@@ -1,5 +1,6 @@
 //! Chooses who draws: the whole way with light and air, or clay, which shows a scene at once.
 
+use crate::cache::{Cache, CacheStats};
 use crate::clay::{self, Clay};
 use crate::frame::{Drawn, Full, FullStarted};
 use crate::parts::{Film, Parts, World};
@@ -41,6 +42,47 @@ impl<'a> Renderer<'a> {
         match quality.way {
             Way::Full => Self::with(gpu, film, quality, Parts::simple),
             Way::Clay | Way::Raw => Ok(Self(Own::Clay(Box::new(Clay::new(gpu, film, quality)?)))),
+        }
+    }
+
+    /// As [`Renderer::new`], reusing resident GPU meshes, static BLASes, compiled shaders,
+    /// decoded pictures, and runner buffers from `cache` across scene edits.
+    pub fn new_with_cache(
+        gpu: &Device,
+        film: Film<'a>,
+        quality: &'a Quality,
+        cache: &mut Cache,
+    ) -> Result<Self, Error> {
+        match quality.way {
+            Way::Full => Ok(Self(Own::Full(Box::new(Full::with_cache(
+                gpu,
+                film,
+                quality,
+                Some(cache),
+                Parts::simple_with_cache,
+            )?)))),
+            Way::Clay | Way::Raw => Ok(Self(Own::Clay(Box::new(Clay::new_with_cache(
+                gpu,
+                film,
+                quality,
+                Some(cache),
+            )?)))),
+        }
+    }
+
+    /// Returns reusable runner buffers back to `cache` after finishing frames.
+    pub fn recycle(&mut self, gpu: &Device, cache: &mut Cache) {
+        match &mut self.0 {
+            Own::Full(own) => own.recycle(gpu, cache),
+            Own::Clay(own) => own.recycle(gpu, cache),
+        }
+    }
+
+    /// Resident cache hit/miss counts for this renderer (including picture cache counts after frames run).
+    pub fn cache_stats(&self) -> CacheStats {
+        match &self.0 {
+            Own::Full(own) => own.cache_stats(),
+            Own::Clay(own) => own.cache_stats(),
         }
     }
 

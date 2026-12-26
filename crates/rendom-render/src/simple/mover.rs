@@ -76,7 +76,7 @@ fn object(shaders: &mut Shaders, group: &Group, film: Film) -> Result<Object, Er
         let path = shaders.film_file(file)?;
         let names = names(film.scene, None, &path, film.folder)?;
         let field = Field {
-            files: vec![("names.slang".into(), names.text)],
+            files: vec![("names.slang".into(), names.text.to_string())],
             ..Field::new(path)
         };
         numbers = Some(names.numbers);

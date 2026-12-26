@@ -9,19 +9,19 @@ use crate::load::Loaded;
 use rendom_check::{
     CheckResult, FrameIntegrityMetrics, IntegrityConfig, check_frame, check_frame_file,
 };
-use rendom_core::{Envelope, Error, Failure, FilmTime, Tick, When};
+use rendom_core::{Digest, Envelope, Error, Failure, FilmTime, Tick, When};
 use rendom_gpu::{Device, DeviceInfo, DeviceOptions};
 use rendom_output::{
     DiskWriteBackend, ExrWriteOptions, FrameWriteJob, OutputError, OutputTarget, PngCompression,
-    PngWriteOptions, WriteBackend,
+    PngWriteOptions, WriteBackend, encode_png_to_writer, write_atomically,
 };
-use rendom_render::{Drawn, Experience, FileFormat, Film, Quality, Renderer, for_file};
+use rendom_render::{Cache, CacheStats, Drawn, FileFormat, Film, Quality, Renderer, for_file};
 use rendom_render::shaders::Cost;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 /// Pictures the card may work on at once.
@@ -66,32 +66,64 @@ pub fn run(words: &[String]) -> crate::Answer {
     })
 }
 
-/// The words of the command, and of `rendom watch`.
+/// The words of the command, of `rendom watch`, and of `rendom serve`.
 pub(crate) struct Asked {
     /// At least one, each drawn at every moment.
     pub scenes: Vec<PathBuf>,
     pub time: Option<PathBuf>,
     /// At least one, as written.
-    at: Vec<String>,
-    quality: String,
-    samples: Option<u32>,
-    out: Option<PathBuf>,
-    linear: Option<PathBuf>,
+    pub at: Vec<String>,
+    pub quality: String,
+    pub samples: Option<u32>,
+    pub out: Option<PathBuf>,
+    pub linear: Option<PathBuf>,
 }
 
-/// What stays between the pictures of one program.
+struct CachedScene {
+    scene_digest: Digest,
+    time_path: PathBuf,
+    time_digest: Digest,
+    explicit_time: Option<PathBuf>,
+    loaded: Arc<Loaded>,
+    time: Arc<LoadedTime>,
+    camera_warnings: Vec<Error>,
+}
+
+/// What stays between the pictures of one program (`frame`, `watch`, `serve`).
 #[derive(Default)]
 pub(crate) struct Kept {
     /// Opened for the first picture, when nothing can be wrong with the words any more.
     gpu: Option<Device>,
-    experience: Option<Experience>,
+    /// Resident GPU mesh/BLAS, shader kernel, mesh skin, picture, and runner buffer cache.
+    cache: Cache,
+    /// Cached parsed scenes keyed by normalized path, verified by raw content digest on reload.
+    scenes: HashMap<PathBuf, CachedScene>,
     /// The files of the film's own shaders in the last picture.
     pub shaders: Vec<PathBuf>,
 }
 
+/// Detailed timings and cache reuse report for one `rendom serve` request.
+pub(crate) struct ServedResult {
+    pub data: Value,
+    pub timings: Value,
+    pub reloaded: Value,
+}
+
+/// Warmup report emitted by `rendom serve` once the GPU, shaders, meshes, and BLASes are resident.
+pub(crate) struct WarmReport {
+    pub scene: String,
+    pub time: String,
+    pub quality: String,
+    pub samples: u32,
+    pub card: Value,
+    pub shaders: usize,
+    pub wall_ms: f64,
+    pub stats: CacheStats,
+}
+
 impl Kept {
     /// The card; the first time it is opened and tells its name.
-    fn gpu(&mut self) -> Result<Device, Error> {
+    pub(crate) fn gpu(&mut self) -> Result<Device, Error> {
         if let Some(gpu) = &self.gpu {
             return Ok(gpu.clone());
         }
@@ -100,6 +132,36 @@ impl Kept {
         log("gpu", format!("{}, driver {}", info.name, info.driver));
         self.gpu = Some(gpu.clone());
         Ok(gpu)
+    }
+
+    /// Drops cached GPU resources after `gpu.device_lost`.
+    pub(crate) fn clear_gpu(&mut self) {
+        self.gpu = None;
+        self.cache.clear();
+    }
+}
+
+fn scene_cache_key(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        PathBuf::from(abs.to_string_lossy().replace('\\', "/").to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        abs
+    }
+}
+
+fn resolve_time_path(scene: &Path, explicit: Option<&Path>) -> PathBuf {
+    if let Some(p) = explicit {
+        return p.to_path_buf();
+    }
+    let clock = scene.with_file_name("clock.json");
+    if clock.exists() {
+        clock
+    } else {
+        scene.with_file_name("time.json")
     }
 }
 
@@ -197,10 +259,18 @@ fn log(who: &str, what: String) {
 /// A scene with its times, and what is to be drawn of it.
 struct Read<'a> {
     path: &'a Path,
-    loaded: Loaded,
-    time: LoadedTime,
+    loaded: Arc<Loaded>,
+    time: Arc<LoadedTime>,
     shots: Vec<Shot>,
     camera_warnings: Vec<Error>,
+}
+
+#[derive(Default)]
+struct FinishTimings {
+    check_in_ms: f64,
+    pack_ms: f64,
+    write_ms: f64,
+    check_file_ms: f64,
 }
 
 /// One picture: its moment and its files.
@@ -217,13 +287,78 @@ fn draw(asked: &Asked) -> Result<(Value, Vec<String>), Error> {
     Ok((data, Vec::new()))
 }
 
-/// Draws all that is asked and gives the answer.
-pub(crate) fn draw_on(asked: &Asked, kept: &mut Kept) -> Result<Value, Error> {
+/// Warms the GPU, shaders, meshes, BLASes, and scene cache once at `rendom serve` startup.
+pub(crate) fn warm_scene(
+    scene_path: &Path,
+    explicit_time: Option<&Path>,
+    quality_name: &str,
+    samples: Option<u32>,
+    kept: &mut Kept,
+) -> Result<WarmReport, Error> {
     let start = Instant::now();
-    let scenes = asked.scenes.iter();
-    let mut reads = scenes
-        .map(|scene| read(asked, scene))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut quality = Quality::named(quality_name)?;
+    if let Some(n) = samples {
+        quality.samples = n;
+    }
+    let (loaded, time, camera_warnings, _, _) = load_scene_cached(scene_path, explicit_time, kept, true)?;
+    let scene_quality = quality.clone().for_frame(loaded.scene.frame);
+    let read = Read {
+        path: scene_path,
+        loaded,
+        time,
+        shots: Vec::new(),
+        camera_warnings,
+    };
+    let gpu = kept.gpu()?;
+    let card_info = gpu.info().clone();
+    let (mut renderer, own) = open_scene(&gpu, kept, &read, &scene_quality)?;
+    let shader_count = renderer.shaders().len();
+    let stats = renderer.cache_stats();
+    renderer.recycle(&gpu, &mut kept.cache);
+    kept.shaders = own;
+    Ok(WarmReport {
+        scene: shown(scene_path),
+        time: shown(&read.time.path),
+        quality: quality_name.to_owned(),
+        samples: scene_quality.samples,
+        card: json!({"name": card_info.name, "driver": card_info.driver}),
+        shaders: shader_count,
+        wall_ms: start.elapsed().as_secs_f64() * 1e3,
+        stats,
+    })
+}
+
+/// Draws all that is asked and gives the answer (used by `rendom frame` and `rendom watch`).
+pub(crate) fn draw_on(asked: &Asked, kept: &mut Kept) -> Result<Value, Error> {
+    draw_with_options(asked, kept, true, false).map(|r| r.data)
+}
+
+/// Draws all that is asked for `rendom serve`, returning timing and cache-reuse telemetry.
+pub(crate) fn draw_served(asked: &Asked, kept: &mut Kept, reload: bool) -> Result<ServedResult, Error> {
+    draw_with_options(asked, kept, reload, true)
+}
+
+fn draw_with_options(
+    asked: &Asked,
+    kept: &mut Kept,
+    reload: bool,
+    use_scene_cache: bool,
+) -> Result<ServedResult, Error> {
+    let start = Instant::now();
+    let mut reloaded_scene = false;
+    let mut reloaded_time = false;
+    let mut reads = Vec::with_capacity(asked.scenes.len());
+    for scene in &asked.scenes {
+        let (r, rs, rt) = if use_scene_cache {
+            read_cached(asked, scene, kept, reload)?
+        } else {
+            (read(asked, scene)?, true, true)
+        };
+        reloaded_scene |= rs;
+        reloaded_time |= rt;
+        reads.push(r);
+    }
+    let load_ms = start.elapsed().as_secs_f64() * 1e3;
     let mut quality = Quality::named(&asked.quality)?;
     if let Some(samples) = asked.samples {
         quality.samples = samples;
@@ -237,18 +372,40 @@ pub(crate) fn draw_on(asked: &Asked, kept: &mut Kept) -> Result<Value, Error> {
     let card_info = gpu.info().clone();
 
     let mut shaders = Vec::new();
+    let mut open_ms = 0.0;
+    let mut draw_wall_ms = 0.0;
+    let mut gpu_ms_total = 0.0;
+    let mut finish_timings = FinishTimings::default();
+    let mut stats_total = CacheStats::default();
     let mut data = if !many {
         let read = &reads[0];
         let shot = &read.shots[0];
         let scene_quality = quality.clone().for_frame(read.loaded.scene.frame);
+        let t_open = Instant::now();
         let (mut renderer, own) = open_scene(&gpu, kept, read, &scene_quality)?;
+        open_ms = t_open.elapsed().as_secs_f64() * 1e3;
         shaders.extend(own);
+        let t_draw = Instant::now();
         let started = renderer.start(shot.frame)?;
         let drawn = renderer.finish(started)?;
+        draw_wall_ms = t_draw.elapsed().as_secs_f64() * 1e3;
+        gpu_ms_total = drawn.report.gpu_ms;
         log_graph(&drawn);
-        let data = finish_shot(&card_info, read, shot, asked, &scene_quality, drawn, start, || false)?
-            .expect("single picture is never stopped");
-        kept.experience = Some(renderer.experience());
+        stats_total = renderer.cache_stats();
+        renderer.recycle(&gpu, &mut kept.cache);
+        let (data, ft) = finish_shot(
+            &card_info,
+            read,
+            shot,
+            asked,
+            &scene_quality,
+            drawn,
+            start,
+            !use_scene_cache,
+            || false,
+        )?
+        .expect("single picture is never stopped");
+        finish_timings = ft;
         kept.shaders = shaders;
         let wall_ms = start.elapsed().as_secs_f64() * 1e3;
         log("cli", format!("{wall_ms:.0} ms in all"));
@@ -270,28 +427,42 @@ pub(crate) fn draw_on(asked: &Asked, kept: &mut Kept) -> Result<Value, Error> {
             .iter()
             .map(|r| quality.clone().for_frame(r.loaded.scene.frame))
             .collect();
-        let mut state = (kept, &mut shaders);
+        let mut state = (kept, &mut shaders, &mut stats_total, &mut open_ms, &mut draw_wall_ms, &mut gpu_ms_total);
         let frames = run_pipeline(
             &scene_counts,
             workers,
             &mut state,
             |index| (labels[index].0.as_str(), labels[index].1.as_str()),
-            |(kept, shaders), scene_idx| {
+            |(kept, shaders, _, open_ms, ..), scene_idx| {
+                let t_open = Instant::now();
                 let (renderer, own) = open_scene(&gpu, kept, &reads[scene_idx], &qualities[scene_idx])?;
+                **open_ms += t_open.elapsed().as_secs_f64() * 1e3;
                 shaders.extend(own);
                 Ok(renderer)
             },
             |renderer, scene_idx, shot_idx| renderer.start(reads[scene_idx].shots[shot_idx].frame),
             |renderer, started| {
+                let t_draw = Instant::now();
                 let drawn = renderer.finish(started)?;
                 log_graph(&drawn);
-                Ok(drawn)
+                Ok((drawn, t_draw.elapsed().as_secs_f64() * 1e3))
             },
-            |(kept, _), mut renderer| {
-                kept.experience = Some(renderer.experience());
+            |(kept, _, stats_total, ..), mut renderer| {
+                let s = renderer.cache_stats();
+                stats_total.shaders_cached += s.shaders_cached;
+                stats_total.shaders_compiled += s.shaders_compiled;
+                stats_total.meshes_cached += s.meshes_cached;
+                stats_total.meshes_loaded += s.meshes_loaded;
+                stats_total.blas_cached += s.blas_cached;
+                stats_total.blas_built += s.blas_built;
+                stats_total.meshes_bundle_hit |= s.meshes_bundle_hit;
+                stats_total.skins_cached |= s.skins_cached;
+                stats_total.pictures_cached += s.pictures_cached;
+                stats_total.pictures_loaded += s.pictures_loaded;
+                renderer.recycle(&gpu, &mut kept.cache);
             },
-            |scene_idx, shot_idx, drawn, shot_start, stopped| {
-                finish_shot(
+            |scene_idx, shot_idx, (drawn, _), shot_start, stopped| {
+                Ok(finish_shot(
                     &card_info,
                     &reads[scene_idx],
                     &reads[scene_idx].shots[shot_idx],
@@ -299,12 +470,17 @@ pub(crate) fn draw_on(asked: &Asked, kept: &mut Kept) -> Result<Value, Error> {
                     &qualities[scene_idx],
                     drawn,
                     shot_start,
+                    !use_scene_cache,
                     stopped,
-                )
+                )?
+                .map(|(v, _)| v))
             },
         )?;
-        let (kept, _) = state;
+        let (kept, ..) = state;
         kept.shaders = shaders;
+        for f in &frames {
+            gpu_ms_total += f["gpu_ms"].as_f64().unwrap_or(0.0);
+        }
         let wall_ms = start.elapsed().as_secs_f64() * 1e3;
         log("cli", format!("{wall_ms:.0} ms in all"));
         json!({"frames": frames, "wall_ms": wall_ms})
@@ -361,22 +537,139 @@ pub(crate) fn draw_on(asked: &Asked, kept: &mut Kept) -> Result<Value, Error> {
         log("speed", note.clone());
         data["note"] = json!(note);
     }
-    Ok(data)
+    let wall_ms = start.elapsed().as_secs_f64() * 1e3;
+    let timings = json!({
+        "load_ms": load_ms,
+        "open_ms": open_ms,
+        "gpu_ms": gpu_ms_total,
+        "draw_wall_ms": draw_wall_ms,
+        "check_in_ms": finish_timings.check_in_ms,
+        "pack_ms": finish_timings.pack_ms,
+        "write_ms": finish_timings.write_ms,
+        "check_file_ms": finish_timings.check_file_ms,
+        "wall_ms": wall_ms,
+    });
+    let reloaded = json!({
+        "scene": reloaded_scene,
+        "time": reloaded_time,
+        "shaders_compiled": stats_total.shaders_compiled,
+        "shaders_cached": stats_total.shaders_cached,
+        "meshes_loaded": stats_total.meshes_loaded,
+        "meshes_cached": stats_total.meshes_cached,
+        "blas_built": stats_total.blas_built,
+        "blas_cached": stats_total.blas_cached,
+        "meshes_bundle_hit": stats_total.meshes_bundle_hit,
+        "skins_cached": stats_total.skins_cached,
+        "pictures_loaded": stats_total.pictures_loaded,
+        "pictures_cached": stats_total.pictures_cached,
+    });
+    Ok(ServedResult {
+        data,
+        timings,
+        reloaded,
+    })
 }
 
-/// Reads a scene and its times and finds the frames, all without the card.
-fn read<'a>(asked: &Asked, path: &'a Path) -> Result<Read<'a>, Error> {
-    let read_time = || load_time(Some(path), asked.time.as_deref(), USAGE);
-    let loaded = crate::load::scene(path, || Ok(read_time()?.time.strikes))?;
+fn load_scene_cached(
+    path: &Path,
+    explicit_time: Option<&Path>,
+    kept: &mut Kept,
+    reload: bool,
+) -> Result<(Arc<Loaded>, Arc<LoadedTime>, Vec<Error>, bool, bool), Error> {
+    let key = scene_cache_key(path);
+    let explicit_owned = explicit_time.map(Path::to_path_buf);
+    if !reload
+        && let Some(cached) = kept.scenes.get(&key)
+        && cached.explicit_time == explicit_owned
+    {
+        return Ok((
+            cached.loaded.clone(),
+            cached.time.clone(),
+            cached.camera_warnings.clone(),
+            false,
+            false,
+        ));
+    }
+    let scene_bytes = std::fs::read(path).ok();
+    let time_path = resolve_time_path(path, explicit_time);
+    let time_bytes = std::fs::read(&time_path).ok();
+    if let (Some(sb), Some(tb), Some(cached)) = (&scene_bytes, &time_bytes, kept.scenes.get(&key)) {
+        let sd = Digest::of(sb);
+        let td = Digest::of(tb);
+        if cached.scene_digest == sd
+            && cached.time_digest == td
+            && cached.time_path == time_path
+            && cached.explicit_time == explicit_owned
+        {
+            return Ok((
+                cached.loaded.clone(),
+                cached.time.clone(),
+                cached.camera_warnings.clone(),
+                false,
+                false,
+            ));
+        }
+    }
+    let read_time = || load_time(Some(path), explicit_time, USAGE);
+    let loaded = Arc::new(crate::load::scene(path, || Ok(read_time()?.time.strikes))?);
     log("scene", format!("read {}: {}", shown(path), loaded.words()));
-    let time = read_time()?;
+    let time = Arc::new(read_time()?);
     if let Some(err) = Error::all(loaded.scene.check_time(&time.time)) {
         return Err(err);
     }
+    let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let camera_warnings = crate::commands::form::camera_bake_warnings(&loaded.scene, &time.time.strikes, folder, path);
+    let sd = scene_bytes
+        .as_deref()
+        .map(Digest::of)
+        .unwrap_or_else(|| Digest::of(b""));
+    let td = std::fs::read(&time.path)
+        .map(|b| Digest::of(&b))
+        .unwrap_or_else(|_| Digest::of(b""));
+    let prev = kept.scenes.insert(
+        key,
+        CachedScene {
+            scene_digest: sd,
+            time_path: time.path.clone(),
+            time_digest: td,
+            explicit_time: explicit_owned,
+            loaded: loaded.clone(),
+            time: time.clone(),
+            camera_warnings: camera_warnings.clone(),
+        },
+    );
+    let reloaded_scene = prev.as_ref().is_none_or(|p| p.scene_digest != sd);
+    let reloaded_time = prev.as_ref().is_none_or(|p| p.time_digest != td || p.time_path != time.path);
+    Ok((loaded, time, camera_warnings, reloaded_scene, reloaded_time))
+}
+
+fn read_cached<'a>(
+    asked: &Asked,
+    path: &'a Path,
+    kept: &mut Kept,
+    reload: bool,
+) -> Result<(Read<'a>, bool, bool), Error> {
+    let (loaded, time, camera_warnings, reloaded_scene, reloaded_time) =
+        load_scene_cached(path, asked.time.as_deref(), kept, reload)?;
+    let shots = resolve_shots(asked, &time.time)?;
+    Ok((
+        Read {
+            path,
+            loaded,
+            time,
+            shots,
+            camera_warnings,
+        },
+        reloaded_scene,
+        reloaded_time,
+    ))
+}
+
+fn resolve_shots(asked: &Asked, time: &FilmTime) -> Result<Vec<Shot>, Error> {
     let mut shots: Vec<Shot> = Vec::new();
     for at in &asked.at {
-        let frame = frame_at(at, &time.time)?;
-        let tick = time.time.rate.frame_to_tick(i64::from(frame));
+        let frame = frame_at(at, time)?;
+        let tick = time.rate.frame_to_tick(i64::from(frame));
         log("core", format!("\"{at}\" is frame {frame}, tick {}", tick.0));
         if let Some(other) = shots.iter().find(|shot| shot.frame == frame) {
             return Err(Error::new(
@@ -389,6 +682,19 @@ fn read<'a>(asked: &Asked, path: &'a Path) -> Result<Read<'a>, Error> {
         let (at, out) = (at.clone(), PathBuf::new());
         shots.push(Shot { at, frame, out, linear: None });
     }
+    Ok(shots)
+}
+
+/// Reads a scene and its times and finds the frames, all without the card.
+fn read<'a>(asked: &Asked, path: &'a Path) -> Result<Read<'a>, Error> {
+    let read_time = || load_time(Some(path), asked.time.as_deref(), USAGE);
+    let loaded = Arc::new(crate::load::scene(path, || Ok(read_time()?.time.strikes))?);
+    log("scene", format!("read {}: {}", shown(path), loaded.words()));
+    let time = Arc::new(read_time()?);
+    if let Some(err) = Error::all(loaded.scene.check_time(&time.time)) {
+        return Err(err);
+    }
+    let shots = resolve_shots(asked, &time.time)?;
     let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let camera_warnings = crate::commands::form::camera_bake_warnings(&loaded.scene, &time.time.strikes, folder, path);
     Ok(Read { path, loaded, time, shots, camera_warnings })
@@ -475,10 +781,7 @@ fn open_scene<'a>(
         time: &read.time.time,
         folder: read.path.parent().unwrap_or(Path::new(".")),
     };
-    let mut renderer = Renderer::new(gpu, film, quality)?;
-    if let Some(experience) = kept.experience.take() {
-        renderer.know(experience);
-    }
+    let mut renderer = Renderer::new_with_cache(gpu, film, quality, &mut kept.cache)?;
     for note in renderer.notes() {
         log("bake", note.clone());
     }
@@ -743,8 +1046,9 @@ fn finish_shot(
     quality: &Quality,
     drawn: Drawn,
     start: Instant,
+    sync_to_disk: bool,
     stopped: impl Fn() -> bool,
-) -> Result<Option<Value>, Error> {
+) -> Result<Option<(Value, FinishTimings)>, Error> {
     let (time, frame) = (&read.time.time, shot.frame);
     let open = time.rate.frame_to_tick(i64::from(frame));
     let size = drawn.frame.size();
@@ -752,17 +1056,56 @@ fn finish_shot(
         expected_size: Some(size),
         ..Default::default()
     };
+    let is_png = matches!(quality.file, FileFormat::Png8Fast | FileFormat::Png16Small);
     // Before the file: only here a value that is no number can still be seen.
-    good(check_frame(&drawn.frame, expected))?;
+    // Run in-memory integrity check concurrently with packing + PNG encoding so CPU work overlaps;
+    // nothing is written to disk unless the in-memory check passes.
+    let t0 = Instant::now();
+    let (check_res, pack_res) = std::thread::scope(|scope| {
+        let pack_handle = scope.spawn(|| {
+            let tp = Instant::now();
+            let ready = for_file(&drawn, quality.file)?;
+            let linear_ready = shot
+                .linear
+                .as_ref()
+                .map(|_| for_file(&drawn, FileFormat::Exr))
+                .transpose()?;
+            let pack_ms = tp.elapsed().as_secs_f64() * 1e3;
+            let encoded_png = if is_png {
+                let color = ready.color().ok_or_else(|| {
+                    Error::new(
+                        Failure::Engine,
+                        "output.missing_layer",
+                        "packed PNG frame has no color layer",
+                        "report this engine error",
+                    )
+                })?;
+                let mut bytes = Vec::with_capacity(
+                    (size.width as usize * size.height as usize * 6).min(16 * 1024 * 1024),
+                );
+                let opts = PngWriteOptions {
+                    compression: PngCompression::Fast,
+                    sync_to_disk,
+                };
+                encode_png_to_writer(&mut bytes, color.image(), opts, Some(&shot.out))
+                    .map_err(of_output)?;
+                Some(bytes)
+            } else {
+                None
+            };
+            Ok::<_, Error>((ready, linear_ready, encoded_png, pack_ms))
+        });
+        let checked = good(check_frame(&drawn.frame, expected));
+        let check_in_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let packed = pack_handle.join().expect("pack thread panicked");
+        ((checked, check_in_ms), packed)
+    });
+    let (checked, check_in_ms) = check_res;
+    checked?;
     if stopped() {
         return Ok(None);
     }
-    let ready = for_file(&drawn, quality.file)?;
-    let linear_ready = shot
-        .linear
-        .as_ref()
-        .map(|_| for_file(&drawn, FileFormat::Exr))
-        .transpose()?;
+    let (ready, linear_ready, encoded_png, pack_ms) = pack_res?;
     let folder = read.path.parent().unwrap_or(Path::new("."));
     let words = crate::letters::judge(&read.loaded.scene, time, folder, open, &drawn)?;
     let metadata = drawn.frame.metadata().clone();
@@ -774,7 +1117,7 @@ fn finish_shot(
         focus_off,
         ..
     } = drawn;
-    // Free the float32 layers before packing and re-reading the file.
+    // Free the float32 layers before writing and re-reading the file.
     drop((raw_frame, picture));
     if stopped() {
         return Ok(None);
@@ -785,8 +1128,20 @@ fn finish_shot(
     );
     let names: Vec<&str> = ready.layers().iter().map(|layer| layer.name()).collect();
     log("image", format!("{size}, layers {}", names.join(", ")));
-    write(ready, &shot.out, quality.file)?;
+    let t2 = Instant::now();
+    if let Some(png_bytes) = encoded_png {
+        use std::io::Write;
+        write_atomically(&shot.out, sync_to_disk, |file| {
+            file.write_all(&png_bytes)
+                .map_err(|e| OutputError::from_io(e, &shot.out, "write encoded PNG bytes"))
+        })
+        .map_err(of_output)?;
+    } else {
+        write(ready, &shot.out, quality.file)?;
+    }
     log("output", format!("wrote {}", shown(&shot.out)));
+    let write_ms = t2.elapsed().as_secs_f64() * 1e3;
+    let t3 = Instant::now();
     let check = good(check_frame_file(&shot.out, Some(frame), metadata.tick, expected))?;
     if let (Some(linear_path), Some(linear_ready)) = (&shot.linear, linear_ready) {
         write(linear_ready, linear_path, FileFormat::Exr)?;
@@ -798,6 +1153,7 @@ fn finish_shot(
             expected,
         ))?;
     }
+    let check_file_ms = t3.elapsed().as_secs_f64() * 1e3;
     log("check", format!("{}: good", check.check));
 
     let passes = report.passes.iter();
@@ -838,7 +1194,15 @@ fn finish_shot(
         log("speed", reason.to_owned());
         data["focus_off"] = json!(reason);
     }
-    Ok(Some(data))
+    Ok(Some((
+        data,
+        FinishTimings {
+            check_in_ms,
+            pack_ms,
+            write_ms,
+            check_file_ms,
+        },
+    )))
 }
 
 /// `20f` is a frame; everything else is a time, which belongs to the first frame at or after it.

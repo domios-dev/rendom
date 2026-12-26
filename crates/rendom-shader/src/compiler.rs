@@ -8,12 +8,52 @@ use crate::{
     Diagnostic, Engine, Error, Layout, Place, Result, default_cache_dir, engine_name, engine_path,
 };
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Generated shader file text with a precomputed 64-bit content hash and `Arc::ptr_eq` fast equality.
+#[derive(Clone, Debug)]
+struct FileText {
+    text: Arc<str>,
+    hash: u64,
+}
+
+impl FileText {
+    fn new(text: Arc<str>) -> Self {
+        // Fast 8-byte word hashing over UTF-8 bytes; collisions are resolved by exact PartialEq.
+        let bytes = text.as_bytes();
+        let mut h: u64 = 0xcbf29ce484222325 ^ (bytes.len() as u64);
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let w = u64::from_ne_bytes(chunk.try_into().unwrap());
+            h = (h ^ w).wrapping_mul(0x517cc1b727220a95);
+        }
+        for &b in chunks.remainder() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x517cc1b727220a95);
+        }
+        Self { text, hash: h }
+    }
+}
+
+impl PartialEq for FileText {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.text, &other.text)
+            || (self.hash == other.hash && *self.text == *other.text)
+    }
+}
+
+impl Eq for FileText {}
+
+impl Hash for FileText {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.hash.hash(state);
+    }
+}
+
 /// How much work Slang puts into the SPIR-V. The driver optimises again in any case.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Optimize {
     None,
     #[default]
@@ -22,14 +62,14 @@ pub enum Optimize {
 }
 
 /// One compute shader to be compiled: a file or a generated text, an entry point, and settings.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ShaderSource {
     path: String,
     text: Option<Arc<str>>,
     entry: String,
     defines: Vec<(String, String)>,
     dirs: Vec<String>,
-    files: BTreeMap<String, Arc<str>>,
+    files: BTreeMap<String, FileText>,
     optimize: Optimize,
     debug: bool,
 }
@@ -76,9 +116,16 @@ impl ShaderSource {
         self
     }
 
+    /// Replaces the shader file path (useful when cloning a pre-populated template with shared library files).
+    pub fn with_path(mut self, path: impl AsRef<Path>) -> Self {
+        self.path = full(path.as_ref());
+        self.text = None;
+        self
+    }
+
     /// A generated file that `#include "name"` finds before it looks on disk.
     pub fn with_file(mut self, name: &str, text: impl Into<Arc<str>>) -> Self {
-        self.files.insert(clean(name), text.into());
+        self.files.insert(clean(name), FileText::new(text.into()));
         self
     }
 
@@ -104,7 +151,7 @@ impl ShaderSource {
 
     /// The files on the disk that its generated files include: those of a film.
     pub fn included(&self) -> impl Iterator<Item = &str> {
-        let lines = self.files.values().flat_map(|text| text.lines());
+        let lines = self.files.values().flat_map(|ft| ft.text.lines());
         lines.filter_map(|line| line.strip_prefix("#include \"")?.strip_suffix('"'))
     }
 
@@ -200,11 +247,11 @@ impl Compiler {
                 .map(|p| p.trim_start_matches('/'))
                 .and_then(|p| Some((p, s.files.get(p)?)))
             {
-                return engine::newer(t.0).or(Some(bytes(t.1)));
+                return engine::newer(t.0).or(Some(bytes(&t.1.text)));
             }
         }
         if let Some(t) = s.files.get(path) {
-            return Some(bytes(t));
+            return Some(bytes(&t.text));
         }
         engine::read(path)
     }
@@ -215,8 +262,8 @@ impl Compiler {
         let own: Vec<String> = s
             .files
             .iter()
-            .flat_map(|(name, text)| {
-                let included = text.lines().filter_map(|line| line.strip_prefix("#include \"")?.strip_suffix('"'));
+            .flat_map(|(name, ft)| {
+                let included = ft.text.lines().filter_map(|line| line.strip_prefix("#include \"")?.strip_suffix('"'));
                 included.map(move |path| format!("{name} {}", places.short(path)))
             })
             .collect();

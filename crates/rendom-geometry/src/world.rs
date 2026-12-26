@@ -3,7 +3,7 @@
 use crate::forms::FormKind;
 use bytemuck::{Pod, Zeroable};
 use rendom_core::math::{Turn, Vec3};
-use rendom_core::{ObjectId, PieceRest, Shape};
+use rendom_core::{Digest, ObjectId, PieceRest, Shape};
 use rendom_gpu::{Buffer, Error, Result};
 use rendom_shading::Stone;
 use std::path::{Path, PathBuf};
@@ -121,8 +121,12 @@ pub struct Shapes<'a> {
     /// Each piece of the object has this named shape. Then `of`, `list` and `letters` are empty.
     pub form: Option<Form<'a>>,
     /// Each piece of the object is this mesh, which fills its box. Then all others are empty. Pieces with the same
-    /// mesh, by address, share it on the card. In a model it has to be the only body.
+    /// mesh, by address or `mesh_key`, share it on the card. In a model it has to be the only body.
     pub mesh: Option<&'a rendom_mesh::Mesh>,
+    /// Optional content digest for caching GPU mesh buffers and compacted static BLASes across redraws.
+    pub mesh_key: Option<Digest>,
+    /// Optional colour-variant tag (e.g. clay corner colouring vs full) combined with `mesh_key` for buffer caching.
+    pub mesh_colour_key: u64,
 }
 
 /// A named shape with its values. It fills the box of the piece; what sticks out is cut off.
