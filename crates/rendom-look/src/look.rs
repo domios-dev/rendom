@@ -424,12 +424,13 @@ pub struct MeshSkins {
     pub parts: BTreeMap<Name, Vec<Option<Name>>>,
 }
 
-/// Does anything in this scene look as the parts of its mesh say? Then the geometry has to tell which triangle was met.
+/// Does anything in this scene look as the parts of its mesh say, or may a function of the film ask what they say? Then the geometry has to tell which triangle was met.
 pub fn asks_for_skins(scene: &Scene) -> bool {
     let kind = |name: &Name| scene.looks.get(name).map(|look| look.kind.as_str());
     let asks = |o: &Object| {
         let parts = matches!(&o.build, rendom_scene::Build::Mesh { parts, .. } if !parts.is_empty());
-        parts || kind(&o.look) == Some(rendom_scene::OWN_COLOURS)
+        let mesh = matches!(&o.build, rendom_scene::Build::Mesh { .. });
+        parts || mesh && [Some(rendom_scene::OWN_COLOURS), Some("material.film")].contains(&kind(&o.look))
     };
     scene.objects.iter().chain(scene.model_objects()).any(asks)
 }
@@ -2218,32 +2219,34 @@ impl<'a> Look<'a> {
                 .threads(size);
         }
         if let Some(calm) = sums.calm {
-            let step = Calming {
+            let picture = |g: &mut Graph, name| g.temp_buffer(name, 16 * u64::from(size[0] * size[1]));
+            // Up to 1 only the dots that stand alone, as in all films made before the streaks were evened out: their
+            // pictures must stay the same to the last bit. What is above 1 is the share of the evened streaks.
+            let part = |share: f32| Calming {
                 size,
-                share: calm.share,
+                share: share.clamp(0.0, 1.0),
                 samples,
                 pixel: state.camera.pixel_size(1.0, size[1]),
             };
-            let [gives, even, given, thin, row] = [
-                "light of rough mirrors",
-                "the same, even",
-                "light of dots, near",
-                "light of dots, far",
-                "its rows",
-            ]
-                .map(|name| g.temp_buffer(name, 16 * u64::from(size[0] * size[1])));
-            Bind::new(g, "calm", &self.ours.calm[0])
-                .constants("calm", &step)
-                .read("mirrored", calm.mirrored)
-                .write("gives", gives)
-                .threads(size);
-            Bind::new(g, "calm", &self.ours.calm[1])
-                .constants("calm", &step)
-                .read("mirrored", calm.mirrored)
-                .read("gives", gives)
-                .write("even", even)
-                .update("sum", sums.light)
-                .threads(size);
+            let (step, streaks) = (part(calm.share), part(calm.share - 1.0));
+            let mut even = calm.mirrored;
+            if streaks.share > 0.0 {
+                let gives = picture(g, "light of rough mirrors");
+                even = picture(g, "the same, even");
+                Bind::new(g, "calm", &self.ours.calm[0])
+                    .constants("calm", &streaks)
+                    .read("mirrored", calm.mirrored)
+                    .write("gives", gives)
+                    .threads(size);
+                Bind::new(g, "calm", &self.ours.calm[1])
+                    .constants("calm", &streaks)
+                    .read("mirrored", calm.mirrored)
+                    .read("gives", gives)
+                    .write("even", even)
+                    .update("sum", sums.light)
+                    .threads(size);
+            }
+            let [given, thin, row] = ["light of dots, near", "light of dots, far", "its rows"].map(|name| picture(g, name));
             Bind::new(g, "calm", &self.ours.calm[2])
                 .constants("calm", &step)
                 .read("mirrored", even)

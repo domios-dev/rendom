@@ -17,7 +17,7 @@ rendom frame --scene scene.json --at 0f
 
 ## Five values
 
-- `speed auto`: samples go where noise is, light on dull faces is smoothed, bright dots in water are spread. Quicker, and nearer to the truth.
+- `speed auto`: samples go where noise is, light on dull faces is smoothed, dots and grain in water are evened. Quicker, nearer to the truth.
 - `speed exact`: none of the methods that change the picture. Take it to compare, or as a reference with many more samples.
 - `looks.<finish>.values.focus` / `soften` / `calm_water`: what the scene names itself wins over `auto`. Over `exact` it does not, and `rendom scene check` says so (`speed.overruled`).
 - `looks.<finish>.values.still` / `bake`: not part of `auto`; they make noise stand still and calm mirrors. Look before you keep them.
