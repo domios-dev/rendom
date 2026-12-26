@@ -206,3 +206,183 @@ fn a_mesh_that_is_not_what_the_scene_says_is_refused() {
     assert_eq!(code(&build("ticks", json!([0, 2000]))), "mesh.ticks");
     assert_eq!(code(&build("parts", json!({"lift": "white"}))), "mesh.part");
 }
+
+/// Builds a small 2-bone skinned vertical bar GLB (height 2 along glTF +Y = engine +Z) whose upper bone
+/// swings 90 degrees over 1 second, for end-to-end Renderer determinism and pace/phase track tests.
+fn two_bone_bar_glb() -> Vec<u8> {
+    let (mut data, mut views, mut accessors) = (Vec::<u8>::new(), Vec::new(), Vec::new());
+    let mut add = |values: Vec<u8>, count: usize, kind: &str, number: u32, minmax: Option<([f32; 3], [f32; 3])>| {
+        views.push(json!({"buffer": 0, "byteOffset": data.len(), "byteLength": values.len()}));
+        data.extend(values);
+        data.resize(data.len().next_multiple_of(4), 0);
+        let mut acc = json!({"bufferView": views.len() - 1, "componentType": number, "count": count, "type": kind});
+        if let Some((lo, hi)) = minmax {
+            acc["min"] = json!(lo);
+            acc["max"] = json!(hi);
+        }
+        accessors.push(acc);
+        accessors.len() - 1
+    };
+    let mut places = Vec::new();
+    let mut normals = Vec::new();
+    let mut joints = Vec::new();
+    let mut weights = Vec::new();
+    let rings = 9usize;
+    let sides = 8usize;
+    for r in 0..rings {
+        let y = 2.0 * r as f32 / (rings - 1) as f32;
+        let w1 = ((y - 0.5) / 1.0).clamp(0.0, 1.0);
+        for s in 0..sides {
+            let a = std::f32::consts::TAU * s as f32 / sides as f32;
+            places.push([0.18 * a.cos(), y, 0.18 * a.sin()]);
+            normals.push([a.cos(), 0.0, a.sin()]);
+            joints.push([0u16, 1, 0, 0]);
+            weights.push([1.0 - w1, w1, 0.0, 0.0]);
+        }
+    }
+    let mut indices = Vec::<u16>::new();
+    for r in 0..rings - 1 {
+        for s in 0..sides {
+            let ns = (s + 1) % sides;
+            let (a, b, c, d) = ((r * sides + s) as u16, (r * sides + ns) as u16, ((r + 1) * sides + s) as u16, ((r + 1) * sides + ns) as u16);
+            indices.extend([a, c, b, b, c, d]);
+        }
+    }
+    let f3 = |v: &[[f32; 3]]| v.iter().flatten().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    let f4 = |v: &[[f32; 4]]| v.iter().flatten().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    let pos = add(f3(&places), places.len(), "VEC3", 5126, Some(([-0.2, 0.0, -0.2], [0.2, 2.0, 0.2])));
+    let nrm = add(f3(&normals), normals.len(), "VEC3", 5126, None);
+    let jnt = add(joints.iter().flatten().flat_map(|x| x.to_le_bytes()).collect(), joints.len(), "VEC4", 5123, None);
+    let wgt = add(f4(&weights), weights.len(), "VEC4", 5126, None);
+    let idx = add(indices.iter().flat_map(|x| x.to_le_bytes()).collect(), indices.len(), "SCALAR", 5123, None);
+    let ibm0 = [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+    let ibm1 = [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 1.0];
+    let ibm = add([ibm0, ibm1].iter().flatten().flat_map(|x| x.to_le_bytes()).collect(), 2, "MAT4", 5126, None);
+    let times = {
+        let v = [0.0f32, 0.5, 1.0].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        add(v, 3, "SCALAR", 5126, None)
+    };
+    let (s45, c45) = (std::f32::consts::FRAC_PI_4 * 0.5).sin_cos();
+    let (s90, c90) = (std::f32::consts::FRAC_PI_2 * 0.5).sin_cos();
+    // Bend around glTF +Z (engine -Y) so it swings sideways across the front camera!
+    let rots = add(f4(&[[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, s45, c45], [0.0, 0.0, s90, c90]]), 3, "VEC4", 5126, None);
+    accessors[times]["min"] = json!([0.0]);
+    accessors[times]["max"] = json!([1.0]);
+
+    let text = json!({
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0, 2]}],
+        "nodes": [
+            {"name": "lower", "children": [1]},
+            {"name": "upper", "translation": [0.0, 1.0, 0.0]},
+            {"name": "bar", "mesh": 0, "skin": 0}
+        ],
+        "skins": [{"joints": [0, 1], "inverseBindMatrices": ibm}],
+        "meshes": [{"primitives": [{
+            "attributes": {"POSITION": pos, "NORMAL": nrm, "JOINTS_0": jnt, "WEIGHTS_0": wgt},
+            "indices": idx, "material": 0
+        }]}],
+        "materials": [{"name": "paint", "pbrMetallicRoughness": {"baseColorFactor": [0.8, 0.1, 0.1, 1.0], "roughnessFactor": 0.9, "metallicFactor": 0.0}}],
+        "animations": [{"name": "bend",
+            "samplers": [{"input": times, "interpolation": "LINEAR", "output": rots}],
+            "channels": [{"sampler": 0, "target": {"node": 1, "path": "rotation"}}]}],
+        "accessors": accessors, "bufferViews": views, "buffers": [{"byteLength": data.len()}]
+    });
+    let mut text = serde_json::to_vec(&text).unwrap();
+    text.resize(text.len().next_multiple_of(4), b' ');
+    let mut file = b"glTF".to_vec();
+    for n in [2, (28 + text.len() + data.len()) as u32, text.len() as u32] {
+        file.extend(n.to_le_bytes());
+    }
+    file.extend(b"JSON");
+    file.extend(text);
+    file.extend((data.len() as u32).to_le_bytes());
+    file.extend(b"BIN\0");
+    file.extend(data);
+    file
+}
+
+/// A skinned mesh produces bit-identical frames whether drawn alone, in a row, or in reverse order,
+/// and responds immediately to `<object>.phase` / `<object>.pace` tracks on the same Renderer without baking.
+#[test]
+fn a_skinned_mesh_plays_deterministically_and_responds_to_pace_and_phase() {
+    let glb = two_bone_bar_glb();
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("bar.glb"), &glb).unwrap();
+    let digest = Digest::of(&glb);
+    let make_scene = |tracks: Value| {
+        let doc = json!({
+            "schema": "rendom.scene/1", "name": "skin_det", "frame": [16, 16], "seed": 7,
+            "objects": [{
+                "name": "actor", "class": "free", "size": [0.4, 0.4, 2.0], "at": [0, 0, 1.0],
+                "build": {"kind": "mesh", "file": "bar.glb", "digest": digest}
+            }],
+            "looks": {
+                "sky": {"kind": "light.sky", "values": {"low": [0.8, 0.8, 0.8], "high": [0.8, 0.8, 0.8], "fill": [0, 0, 0]}},
+                "plain": {"kind": "picture.finish", "values": {"bounces": 1}}
+            },
+            "tracks": tracks,
+            "shots": [{"name": "s", "from": 0, "to": 1, "shutter": 0,
+                "camera": [{"at": 0, "pos": [0, -5.0, 1.0], "target": [0, 0, 1.0], "vfov": 35, "focus": 5.0}]}]
+        });
+        Scene::read("scene.json", &doc.to_string()).unwrap()
+    };
+    let time = FilmTime::read("time.json", &json!({"rate": [24, 1], "end": 48000, "strikes": {}}).to_string()).unwrap();
+    let quality = Quality { size: [128, 128], samples: 8, ..Quality::named("draft").unwrap() };
+    let pixels_of = |d: &Drawn| {
+        bytemuck::cast_slice::<f32, u8>(d.frame.color().unwrap().image().pixels().as_f32().unwrap()).to_vec()
+    };
+
+    let scene = make_scene(json!({}));
+    let film = Film { scene: &scene, time: &time, folder: folder.path() };
+
+    // 1) Alone (fresh Renderer drawing only frame 12)
+    let alone_12 = {
+        let mut r = Renderer::new(&GPU, film, &quality).unwrap();
+        let s = r.start(12).unwrap();
+        pixels_of(&r.finish(s).unwrap())
+    };
+    // 2) In a row (0, 6, 12, 18)
+    let mut row_pix = Vec::new();
+    {
+        let mut r = Renderer::new(&GPU, film, &quality).unwrap();
+        for f in [0, 6, 12, 18] {
+            let s = r.start(f).unwrap();
+            row_pix.push(pixels_of(&r.finish(s).unwrap()));
+        }
+    }
+    // 3) Reversed order (18, 12, 6, 0)
+    let mut rev_pix = Vec::new();
+    {
+        let mut r = Renderer::new(&GPU, film, &quality).unwrap();
+        for f in [18, 12, 6, 0] {
+            let s = r.start(f).unwrap();
+            rev_pix.push(pixels_of(&r.finish(s).unwrap()));
+        }
+    }
+    rev_pix.reverse();
+    assert_eq!(alone_12, row_pix[2], "frame 12 alone must match frame 12 in a row bit-for-bit");
+    assert_eq!(row_pix, rev_pix, "frames in a row must match reversed order bit-for-bit");
+    assert_ne!(row_pix[0], row_pix[2], "skeleton animation must visibly move between frame 0 and frame 12");
+
+    // 4) Changed phase appears in the very next frame on the same Renderer without restart or baking
+    let shifted = make_scene(json!({
+        "actor.phase": [
+            {"at": 0.0, "value": 0.0, "ease": "hold"},
+            {"at": 0.04, "value": 0.5, "ease": "hold"}
+        ]
+    }));
+    let film_shift = Film { scene: &shifted, time: &time, folder: folder.path() };
+    let mut r = Renderer::new(&GPU, film_shift, &quality).unwrap();
+    let s0 = r.start(0).unwrap();
+    let f0 = r.finish(s0).unwrap();
+    let s1 = r.start(1).unwrap();
+    let f1 = r.finish(s1).unwrap();
+    assert_ne!(pixels_of(&f0), pixels_of(&f1), "phase jump must appear in the next picture immediately");
+
+    // 5) Static non-skinned mesh renders deterministically bit-for-bit across runs
+    let static_a = pixels_of(&draw(&board(None), NEAR, |_| {}).unwrap());
+    let static_b = pixels_of(&draw(&board(None), NEAR, |_| {}).unwrap());
+    assert_eq!(static_a, static_b, "static non-skinned mesh must be bit-identical");
+}

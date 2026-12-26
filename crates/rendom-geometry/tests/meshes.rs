@@ -729,16 +729,38 @@ fn skinned_mesh_on_card_agrees_with_plain_version_at_20_moments() {
     for &p in &poses {
         all_bones.extend(skel.bones_at(0, p, false));
     }
-    // Cast rays straight at each actor's bent tip (actor 0 upright at z=1.9, actor 4 bent to y=-0.9, z=1.0)
+    // Cast rays squarely perpendicular to each actor's posed upper tube (ring 13 of 16, v ~ 0.81)
+    // and verify actor 4's old upright spot is empty (proving independent per-actor dynamic BLAS).
+    let ring = 13usize;
+    let stride = 13usize; // skin(12, 16) has 13 corners per ring
     let mut test_rays = Vec::new();
     for (k, &p) in poses.iter().enumerate() {
         let cpu = skel.skin(&skel.bones_at(0, p, false));
-        let tip = *cpu.places.last().unwrap();
+        let mut center = [0.0f32; 3];
+        for s in 0..12 {
+            let pt = cpu.places[ring * stride + s];
+            for i in 0..3 {
+                center[i] += pt[i] / 12.0;
+            }
+        }
+        let mut next_c = [0.0f32; 3];
+        for s in 0..12 {
+            let pt = cpu.places[(ring + 1) * stride + s];
+            for i in 0..3 {
+                next_c[i] += pt[i] / 12.0;
+            }
+        }
+        let axis = normalize(sub(next_c, center));
+        // Direction perpendicular to axis in the YZ plane (so it never enters the open tube ends or hits a neighbor along X)
+        let way = normalize([0.0, axis[2], -axis[1]]);
         let x_off = (k as f32 - 2.0) * 1.5;
-        let target = [x_off + tip[0] - middle[0], tip[1] - middle[1], 1.0 + tip[2] - middle[2]];
-        let from = [target[0], target[1] - 3.0, target[2]];
-        test_rays.push(Ray { from, farthest: 10.0, way: [0.0, 1.0, 0.0], travelled: 0.0 });
+        let target = [x_off + center[0] - middle[0], center[1] - middle[1], 1.0 + center[2] - middle[2]];
+        let from = sub(target, scale(way, 3.0));
+        test_rays.push(Ray { from, farthest: 10.0, way, travelled: 0.0 });
     }
+    // 6th ray: aimed at actor 4's rest upright position (must MISS because actor 4 bent 90 deg!)
+    let x4 = 2.0 * 1.5;
+    test_rays.push(Ray { from: [x4, -3.0, 1.75], farthest: 10.0, way: [0.0, 1.0, 0.0], travelled: 0.0 });
     let mut g = Graph::new("five_actors");
     let mut frame = geo5.frame(&mut g, &[0; 5]).unwrap();
     let places = g.temp_buffer("places", PIECE_BYTES * 5);
@@ -746,16 +768,18 @@ fn skinned_mesh_on_card_agrees_with_plain_version_at_20_moments() {
     frame.skin_bones(&mut g, &all_bones).unwrap();
     let moment = Moment { tick: Tick(0), frame: 0, field: [[0.0; 3]; 2], pixel: 1e-3, values: None, lean: None };
     frame.sample(&mut g, Some(places), moment).unwrap();
-    let rbuf = g.temp_buffer("rays", RAY_BYTES * 5);
+    let rbuf = g.temp_buffer("rays", RAY_BYTES * 6);
     g.upload(rbuf, &test_rays);
-    let hbuf = g.temp_buffer("hits", HIT_BYTES * 5);
-    frame.trace(&mut g, rbuf, hbuf, [5, 1], false);
+    let hbuf = g.temp_buffer("hits", HIT_BYTES * 6);
+    frame.trace(&mut g, rbuf, hbuf, [6, 1], false);
     let read_hits = g.read_back(hbuf);
     frame.end(&mut g);
     let done = runner.run(g).unwrap();
     geo5.finish(&done, frame).unwrap();
     let hits = done.values::<Hit>(read_hits).unwrap();
-    for (k, hit) in hits.iter().enumerate() {
+    for (k, hit) in hits[..5].iter().enumerate() {
         assert!(hit.distance >= 0.0 && hit.object == (k + 1) as u32, "actor {k} missed: {hit:?}");
+        assert!((hit.distance - 2.8).abs() < 0.03, "actor {k} hit distance {} (expected ~2.8)", hit.distance);
     }
+    assert!(hits[5].distance < 0.0, "actor 4's bent-away upright slot should be empty: {:?}", hits[5]);
 }
