@@ -616,3 +616,189 @@ fn pattern_point_stays_sharp_across_jumps_and_round_trips() {
     assert_eq!(j_pat["accessors"][acc_idx]["componentType"], 5126);
     println!("pattern bake: {} of {} tris, {split_seams} split seam vertices, open=0", mesh.corners.len(), with_pat.before);
 }
+
+/// Regression for Euclid's findings 6, 7, 8:
+/// - 6: small fine chamfered prop (`cell=2mm`, `keep=0.2mm`) does not misclassify normal triangles as slivers.
+/// - 7: 10 m flat triangles with `[x,y,k]` AND aligned jumps (`x<0: x+1, x>=0: x`) both pick the right side after simplification.
+/// - 8: coarse `0.20 m` cells with straddling `[x,y,k]` jumps do not falsely split or shift neighboring corners.
+#[test]
+fn pattern_and_sliver_edge_cases_hold_across_scales() {
+    // 6. Small chamfered box (4 cm wide, cell = 2 mm, keep = 0.2 mm)
+    let turn = rendom_core::math::turn_around(rendom_core::math::normalize([0.2, -0.3, 0.9]), 0.4);
+    let mut small = plain(move |p| {
+        let q = rendom_core::math::rotate_back(turn, p);
+        let a = q.map(f32::abs);
+        let box_d = (a[0] - 0.02).max(a[1] - 0.02).max(a[2] - 0.02);
+        let chamf = (a[0] + a[2] - 0.032) * std::f32::consts::FRAC_1_SQRT_2;
+        box_d.max(chamf)
+    });
+    let opts_s = Options { fine: 0.002, keep: 0.0002, probes: 2_000, ..Options::new(0.002) };
+    let baked_s = bake(&mut small, [[-0.035; 3], [0.035; 3]], &opts_s, &mut quiet).unwrap();
+    assert_eq!(baked_s.mesh.open_edges(), 0);
+    // Top face corners must keep top normal (not leaked chamfer normal from sliver misdetection)
+    let mut top_bad = 0usize;
+    let mut top_all = 0usize;
+    for tri in &baked_s.mesh.corners {
+        let qs = tri.map(|i| rendom_core::math::rotate_back(turn, baked_s.mesh.places[i as usize]));
+        if qs.iter().all(|q| (q[2] - 0.02).abs() < 0.0008) {
+            top_all += 1;
+            for &i in tri {
+                let n = rendom_core::math::rotate_back(turn, baked_s.mesh.normals[i as usize]);
+                if n[2] < 0.95 {
+                    top_bad += 1;
+                }
+            }
+        }
+    }
+    assert!(top_all > 0 && top_bad == 0, "small prop top face leaked normals: {top_bad}/{top_all}");
+
+    // 7a. 10 m flat box with [x, y, k] jump at x = 0 (simplified triangles span ~10 m)
+    let mut long_box = plain(|p| {
+        let d = [p[0].abs() - 10.0, p[1].abs() - 1.0, p[2].abs() - 0.4];
+        let out = d.iter().map(|x| x.max(0.0).powi(2)).sum::<f32>().sqrt();
+        out + d[0].max(d[1]).max(d[2]).min(0.0)
+    });
+    let mut pat_k = |places: &[Vec3]| -> Result<Vec<Vec3>, Error> {
+        Ok(places.iter().map(|p| [p[0], p[1], if p[0] >= 0.0 { 1.0 } else { 0.0 }]).collect())
+    };
+    let opts_long = Options { fine: 0.4, keep: 0.04, probes: 1_000, ..Options::new(0.4) };
+    let baked_long = bake_with(&mut long_box, None, Some(&mut pat_k), [[-10.8, -1.8, -1.2], [10.8, 1.8, 1.2]], &opts_long, &mut quiet).unwrap();
+    assert_eq!(baked_long.mesh.open_edges(), 0);
+    for tri in &baked_long.mesh.corners {
+        let ks = tri.map(|i| baked_long.mesh.patterns[i as usize][2]);
+        assert!(
+            (ks[0] - ks[1]).abs() < 1e-3 && (ks[1] - ks[2]).abs() < 1e-3,
+            "10m triangle interpolated k: {ks:?}"
+        );
+    }
+
+    // 7b. Jump aligned along the face: x >= 0 -> [x, y, 0], x < 0 -> [x + 1.0, y, 0]
+    let mut wide_box = plain(|p| {
+        let d = [p[0].abs() - 2.0, p[1].abs() - 1.0, p[2].abs() - 0.3];
+        let out = d.iter().map(|x| x.max(0.0).powi(2)).sum::<f32>().sqrt();
+        out + d[0].max(d[1]).max(d[2]).min(0.0)
+    });
+    let mut pat_aligned = |places: &[Vec3]| -> Result<Vec<Vec3>, Error> {
+        Ok(places.iter().map(|p| [if p[0] < 0.0 { p[0] + 1.0 } else { p[0] }, p[1], 0.0]).collect())
+    };
+    let opts_w = Options { fine: 0.2, keep: 0.02, probes: 1_000, ..Options::new(0.2) };
+    let baked_w = bake_with(&mut wide_box, None, Some(&mut pat_aligned), [[-2.4, -1.4, -0.7], [2.4, 1.4, 0.7]], &opts_w, &mut quiet).unwrap();
+    assert_eq!(baked_w.mesh.open_edges(), 0);
+    for tri in &baked_w.mesh.corners {
+        let mid_x: f32 = tri.iter().map(|&i| baked_w.mesh.places[i as usize][0]).sum::<f32>() / 3.0;
+        if mid_x.abs() > 0.25 {
+            let expected_shift = if mid_x < 0.0 { 1.0 } else { 0.0 };
+            for &i in tri {
+                let err = (baked_w.mesh.patterns[i as usize][0] - (baked_w.mesh.places[i as usize][0] + expected_shift)).abs();
+                assert!(
+                    err < 0.25,
+                    "aligned jump picked wrong side on tri mid_x={mid_x:.2}: place={:?}, pat={:?}",
+                    baked_w.mesh.places[i as usize],
+                    baked_w.mesh.patterns[i as usize]
+                );
+            }
+        }
+    }
+
+    // 8. Coarse cell (0.20 m) with straddling [x, y, k] jump at x = 0.07: interior vertices away from x=0.07 must not split
+    let mut pat_mid = |places: &[Vec3]| -> Result<Vec<Vec3>, Error> {
+        Ok(places.iter().map(|p| [p[0], p[1], if p[0] >= 0.07 { 1.0 } else { 0.0 }]).collect())
+    };
+    let baked_c = bake_with(&mut wide_box, None, Some(&mut pat_mid), [[-2.4, -1.4, -0.7], [2.4, 1.4, 0.7]], &opts_w, &mut quiet).unwrap();
+    assert_eq!(baked_c.mesh.open_edges(), 0);
+    for tri in &baked_c.mesh.corners {
+        let ks = tri.map(|i| baked_c.mesh.patterns[i as usize][2]);
+        assert!((ks[0] - ks[1]).abs() < 1e-3 && (ks[1] - ks[2]).abs() < 1e-3, "coarse cell interpolated k: {ks:?}");
+    }
+    let mut by_pos: std::collections::HashMap<[u32; 3], Vec<Vec3>> = std::collections::HashMap::new();
+    for (&p, &pat) in baked_c.mesh.places.iter().zip(&baked_c.mesh.patterns) {
+        if (p[0] - 0.07).abs() > 0.35 && p[0].abs() < 1.7 && p[1].abs() < 0.7 {
+            by_pos.entry(p.map(f32::to_bits)).or_default().push(pat);
+        }
+    }
+    let false_splits = by_pos
+        .values()
+        .filter(|ps| ps.len() > 1 && ps[1..].iter().any(|q| (q[0] - ps[0][0]).abs() > 0.05 || (q[2] - ps[0][2]).abs() > 0.05))
+        .count();
+    assert_eq!(false_splits, 0, "coarse straddling snap caused {false_splits} false splits away from seam");
+}
+
+/// Randomized CPU octree fuzz test: diverse random camera views, off-frustum views, and unit + non-unit SDFs;
+/// asserts no panic and 0 open edges across all trials in well under 10 s.
+#[test]
+fn octree_random_views_and_non_unit_forms_stay_closed() {
+    let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_f = || -> f32 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        (rng >> 40) as f32 / ((1u64 << 24) as f32)
+    };
+    let start = std::time::Instant::now();
+    for trial in 0..16u32 {
+        let n_views = 1 + (trial as usize % 3);
+        let mut views = Vec::new();
+        for _ in 0..n_views {
+            let ang = next_f() * std::f32::consts::TAU;
+            let dist = 1.8 + next_f() * 14.0;
+            let pos = [dist * ang.cos(), dist * ang.sin(), -1.5 + next_f() * 3.5];
+            let target = [-0.6 + next_f() * 1.2, -0.6 + next_f() * 1.2, -0.4 + next_f() * 0.8];
+            let vfov = 18.0 + next_f() * 65.0;
+            let shift = [-0.15 + next_f() * 0.3, -0.15 + next_f() * 0.3];
+            let height = if trial % 2 == 0 { 1080 } else { 1920 };
+            if let Some(v) = View::new(pos, target, vfov, 1.0, shift, height) {
+                views.push(v);
+            }
+        }
+        // Mix unit and non-unit SDF gradient scales in [0.6, 2.7]
+        let grad_scale = [1.0f32, 0.7, 1.8, 2.6][trial as usize % 4];
+        let kind = trial % 4;
+        let ax = rendom_core::math::normalize([next_f() - 0.5, next_f() - 0.5, next_f() - 0.5 + 0.2]);
+        let turn = rendom_core::math::turn_around(ax, next_f() * 3.14);
+        let off = [-0.25 + next_f() * 0.5, -0.25 + next_f() * 0.5, -0.25 + next_f() * 0.5];
+        let mut form = plain(move |p| {
+            let q = rendom_core::math::rotate_back(turn, rendom_core::math::sub(p, off));
+            let d = match kind {
+                0 => {
+                    // Turned box with chamfer
+                    let a = q.map(f32::abs);
+                    (a[0] - 0.45).max(a[1] - 0.35).max(a[2] - 0.30).max((a[0] + a[2] - 0.62) * 0.7071)
+                }
+                1 => {
+                    // Two spheres + connecting bar
+                    let s1 = ((q[0] + 0.35).powi(2) + q[1] * q[1] + q[2] * q[2]).sqrt() - 0.32;
+                    let s2 = ((q[0] - 0.35).powi(2) + q[1] * q[1] + q[2] * q[2]).sqrt() - 0.26;
+                    let bar = q[0].abs().max(q[1].abs() - 0.08).max(q[2].abs() - 0.08) - 0.35;
+                    s1.min(s2).min(bar)
+                }
+                2 => {
+                    // Slotted slab (thin groove)
+                    let slab = (q[0].abs() - 0.55).max(q[1].abs() - 0.45).max(q[2].abs() - 0.14);
+                    let groove = -(q[0].abs() - 0.06).max(q[2] - 0.02);
+                    slab.max(groove)
+                }
+                _ => {
+                    // Box minus cylinder hole
+                    let b = (q[0].abs() - 0.45).max(q[1].abs() - 0.45).max(q[2].abs() - 0.35);
+                    let hole = 0.22 - (q[0] * q[0] + q[1] * q[1]).sqrt();
+                    b.max(hole)
+                }
+            };
+            grad_scale * d
+        });
+        let options = Options {
+            cell: 0.032,
+            max_cell: 0.512,
+            views,
+            keep: 0.0032,
+            probes: 1_000,
+            ..Options::new(0.032)
+        };
+        let baked = bake(&mut form, [[-1.0; 3], [1.0; 3]], &options, &mut quiet)
+            .unwrap_or_else(|e| panic!("trial {trial} (kind={kind}, grad={grad_scale}) failed: {e}"));
+        assert_eq!(baked.mesh.open_edges(), 0, "trial {trial} (kind={kind}, grad={grad_scale}) had open edges");
+    }
+    let elapsed = start.elapsed().as_secs_f32();
+    println!("16 randomized octree trials: all closed (0 open edges) in {elapsed:.2}s");
+    assert!(elapsed < 10.0, "randomized octree fuzz took {elapsed:.2}s (limit 10s)");
+}

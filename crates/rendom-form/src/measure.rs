@@ -104,7 +104,19 @@ pub(crate) fn measure(form: &mut dyn Form, mesh: &Mesh, surface: &Surface, optio
         .collect();
     let near = Near::new(mesh, 4.0 * cell);
     let away: Vec<f32> = from.par_iter().map(|place| near.distance(*place)).collect();
-    let lost = away.iter().filter(|far| **far > 0.5 * cell).count();
+    // For camera-adaptive bakes, compare each probe against its own local adaptive cell size rather than min_cell.
+    let lost = from
+        .iter()
+        .zip(&away)
+        .filter(|(place, far)| {
+            let local = if options.views.is_empty() {
+                cell
+            } else {
+                crate::octree::want_of(&options.views, **place, **place, cell, options.max_cell)
+            };
+            **far > 0.5 * local
+        })
+        .count();
     Ok(Measured {
         largest: far.last().copied().unwrap_or(0.0),
         mean: (far.iter().map(|x| f64::from(*x)).sum::<f64>() / far.len().max(1) as f64) as f32,

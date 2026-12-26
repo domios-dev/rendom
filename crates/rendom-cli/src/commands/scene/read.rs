@@ -35,7 +35,7 @@ pub fn check(words: &Words) -> Answer {
     }
     let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
     let mut warnings = report.warnings;
-    warnings.extend(crate::commands::form::camera_bake_warnings(&laid.solved.scene, &strikes, folder));
+    warnings.extend(crate::commands::form::camera_bake_warnings(&laid.solved.scene, &strikes, folder, &path));
     let data = json!({
         "scene": file(&path),
         "rev": read_scene_revision(&path),

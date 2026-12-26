@@ -200,6 +200,7 @@ struct Read<'a> {
     loaded: Loaded,
     time: LoadedTime,
     shots: Vec<Shot>,
+    camera_warnings: Vec<Error>,
 }
 
 /// One picture: its moment and its files.
@@ -331,7 +332,9 @@ fn read<'a>(asked: &Asked, path: &'a Path) -> Result<Read<'a>, Error> {
         let (at, out) = (at.clone(), PathBuf::new());
         shots.push(Shot { at, frame, out, linear: None });
     }
-    Ok(Read { path, loaded, time, shots })
+    let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let camera_warnings = crate::commands::form::camera_bake_warnings(&loaded.scene, &time.time.strikes, folder, path);
+    Ok(Read { path, loaded, time, shots, camera_warnings })
 }
 
 /// Gives each picture of a scene the names of its files.
@@ -430,8 +433,8 @@ fn open_scene<'a>(
             .unwrap_or_default();
         log("shader", format!("warning: {place}{}", warning.message));
     }
-    for warning in crate::commands::form::camera_bake_warnings(&read.loaded.scene, &read.time.time.strikes, film.folder) {
-        log("mesh", format!("warning: {}", warning.message));
+    for warning in &read.camera_warnings {
+        log("mesh", format!("warning: {} ({})", warning.message, warning.next));
     }
     if read.shots.len() == 1 {
         // there is no next frame that could use it
@@ -764,6 +767,9 @@ fn finish_shot(
         "check": check,
     });
     read.loaded.tell(&mut data);
+    if !read.camera_warnings.is_empty() {
+        data["warnings"] = json!(read.camera_warnings);
+    }
     if !words.is_empty() {
         data["letters"] = json!(words);
     }

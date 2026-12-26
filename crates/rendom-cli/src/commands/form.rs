@@ -403,23 +403,51 @@ fn answer(words: &Words) -> Answer {
     let for_path = words.get("--for").map(PathBuf::from);
     let for_loaded = match &for_path {
         Some(fp) if *fp != path => {
-            let strikes = words.strikes()?;
-            Some(load::scene(fp, || Ok(strikes.clone()))?)
+            let for_time = film_time(fp, None, words.usage, scene)?;
+            let l = load::scene(fp, || Ok(for_time.strikes.clone()))?;
+            let t = film_time(fp, None, words.usage, &l.scene)?;
+            Some((l, t))
         }
         _ => None,
     };
     let (views, cam_height, cam_scene_label) = match &for_path {
         Some(fp) => {
-            let cam_scene = for_loaded.as_ref().map_or(scene, |l| &l.scene);
-            let (views, height) = views_of_scene(cam_scene, &time.strikes);
-            if views.is_empty() {
+            let (cam_scene, cam_strikes) = match &for_loaded {
+                Some((l, t)) => (&l.scene, &t.strikes),
+                None => (scene, &time.strikes),
+            };
+            let (sampled, height) = sampled_cameras(cam_scene, cam_strikes);
+            if sampled.is_empty() {
                 return Err(refused(
                     "form.no_camera",
                     format!("{} has no valid camera views for --for", shown(fp)),
                     "add a shot with camera keys to that scene, or pass --cell M instead",
                 ));
             }
-            (views, Some(height), Some(shown(fp)))
+            // For a named shape (`What::Shape`), the SDF is evaluated in object-local space `[-size/2, +size/2]`:
+            // transform every world-space camera view into object-local coordinates at that tick (so both offset
+            // shapes and moving shapes entering the picture are sized by their nearest in-frame moment).
+            let raw_views: Vec<View> = match &what {
+                What::Shape(obj) => {
+                    let obj_idx = cam_scene.objects.iter().position(|o| o.name == obj.name);
+                    sampled
+                        .iter()
+                        .map(|(tick, view)| {
+                            let (at, turn) = obj_idx
+                                .and_then(|idx| {
+                                    state_at(cam_scene, cam_strikes, *tick)
+                                        .ok()
+                                        .and_then(|st| st.objects.get(idx).and_then(|o| o.space().ok()))
+                                })
+                                .map(|wb| (wb.middle, wb.turn))
+                                .unwrap_or_else(|| (obj.at, obj.turn()));
+                            view.in_local(at, turn)
+                        })
+                        .collect()
+                }
+                _ => sampled.into_iter().map(|(_, v)| v).collect(),
+            };
+            (dedup_views(raw_views), Some(height), Some(shown(fp)))
         }
         None => (Vec::new(), None, None),
     };
@@ -622,11 +650,20 @@ fn answer(words: &Words) -> Answer {
         extras.insert("ticks".into(), json!(ticks.iter().map(|tick| tick.0).collect::<Vec<_>>()));
     }
     let camera_meta = cam_scene_label.as_ref().map(|label| {
-        let near_m = nearest_of(&options.views, whole[0], whole[1]);
+        // Size & distance by the nearest in-frustum moment if ever in frame, else overall nearest.
+        let in_frame: Vec<View> = options.views.iter().copied().filter(|v| v.in_frustum(whole[0], whole[1])).collect();
+        let near_m = if !in_frame.is_empty() {
+            nearest_of(&in_frame, whole[0], whole[1])
+        } else {
+            nearest_of(&options.views, whole[0], whole[1])
+        };
+        // Unclamped camera target cell size (metres) so camera_bake_warnings compares apples-to-apples even when --cell sets a coarser floor.
+        let want_cell = rendom_form::want_of(&options.views, whole[0], whole[1], 1e-6, 1e6);
         json!({
             "scene": label,
-            "height": cam_height.unwrap_or(1920),
+            "height": cam_height.unwrap_or(scene.frame[1].max(1)),
             "nearest_m": (f64::from(near_m) * 1e3).round() / 1e3,
+            "want_cell": (f64::from(want_cell) * 1e6).round() / 1e6,
             "cell_min": options.cell,
             "cell_max": options.max_cell,
         })
@@ -728,27 +765,26 @@ fn build_of(path: &Path, folder: &Path) -> Result<Value, Error> {
     Ok(build)
 }
 
-/// Samples deduplicated camera views across every shot of `scene` at final film resolution.
-pub(crate) fn views_of_scene(scene: &Scene, strikes: &Strikes) -> (Vec<View>, u32) {
-    let height = scene.frame[1].max(1920);
-    let aspect = scene.frame[0] as f32 / scene.frame[1].max(1) as f32;
-    let mut views: Vec<View> = Vec::new();
-    let push_cam = |views: &mut Vec<View>, cam: &rendom_core::Camera| {
-        let Some(v) = View::new(cam.pos, cam.target, cam.vfov, aspect, cam.shift, height) else { return };
-        let same = views.iter().any(|old| {
-            let dp = sub(old.pos, v.pos);
-            rendom_core::math::dot(dp, dp) < 1e-4
-                && rendom_core::math::dot(old.forward, v.forward) > 0.9999
-                && (old.tan_half_y - v.tan_half_y).abs() < 1e-4
-        });
-        if !same {
-            views.push(v);
+/// Samples `(tick, View)` across every shot of `scene` at the scene's own vertical resolution.
+pub(crate) fn sampled_cameras(scene: &Scene, strikes: &Strikes) -> (Vec<(Tick, View)>, u32) {
+    let height = scene.frame[1].max(1);
+    let aspect = scene.frame[0] as f32 / height as f32;
+    let mut out: Vec<(Tick, View)> = Vec::new();
+    let mut seen_ticks: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    let mut push = |tick: Tick, cam: &rendom_core::Camera| {
+        if !seen_ticks.insert(tick.0) {
+            return;
+        }
+        if let Some(v) = View::new(cam.pos, cam.target, cam.vfov, aspect, cam.shift, height) {
+            out.push((tick, v));
         }
     };
     let step_ticks = TICKS_PER_SECOND / 4; // every 0.25 s
     for shot in &scene.shots {
         for key in &shot.camera {
-            push_cam(&mut views, &key.camera);
+            if let Ok(t) = key.at.resolve(strikes) {
+                push(t, &key.camera);
+            }
         }
         let (Ok(from), Ok(to)) = (shot.from.resolve(strikes), shot.to.resolve(strikes)) else { continue };
         if to <= from {
@@ -758,49 +794,206 @@ pub(crate) fn views_of_scene(scene: &Scene, strikes: &Strikes) -> (Vec<View>, u3
         let mut t = from.0;
         while t < to.0 {
             if let Ok(st) = state_at(scene, strikes, Tick(t)) {
-                push_cam(&mut views, &st.camera);
+                push(Tick(t), &st.camera);
             }
             t += stride;
         }
         if let Ok(st) = state_at(scene, strikes, Tick(to.0 - 1)) {
-            push_cam(&mut views, &st.camera);
+            push(Tick(to.0 - 1), &st.camera);
         }
     }
-    (views, height)
+    (out, height)
 }
 
-/// Non-blocking warnings for meshes baked with `--for` whose nearest distance to this scene's camera has become
-/// less than half of what they were baked for.
-pub(crate) fn camera_bake_warnings(scene: &Scene, strikes: &Strikes, folder: &Path) -> Vec<Error> {
+/// Deduplicates camera views by pose, field of view, and lens shift.
+fn dedup_views(views: impl IntoIterator<Item = View>) -> Vec<View> {
+    let mut unique: Vec<View> = Vec::new();
+    for v in views {
+        let same = unique.iter().any(|old| {
+            let dp = sub(old.pos, v.pos);
+            rendom_core::math::dot(dp, dp) < 1e-4
+                && rendom_core::math::dot(old.forward, v.forward) > 0.9999
+                && (old.tan_half_y - v.tan_half_y).abs() < 1e-4
+                && (old.shift[0] - v.shift[0]).abs() < 1e-4
+                && (old.shift[1] - v.shift[1]).abs() < 1e-4
+        });
+        if !same {
+            unique.push(v);
+        }
+    }
+    unique
+}
+
+fn aabb_of(wb: &WorldBox) -> [Vec3; 2] {
+    let corners = wb.corners();
+    let low: Vec3 = std::array::from_fn(|i| corners.iter().map(|c| c[i]).fold(f32::MAX, f32::min));
+    let high: Vec3 = std::array::from_fn(|i| corners.iter().map(|c| c[i]).fold(f32::MIN, f32::max));
+    [low, high]
+}
+
+/// Non-blocking warnings for meshes baked with `--for` (direct objects and model meshes placed via `copies`)
+/// whose required cell size in the present scene (accounting for distance, vfov, frame height, frustum entry,
+/// and animated motion) has dropped below half of what they were baked for.
+pub(crate) fn camera_bake_warnings(scene: &Scene, strikes: &Strikes, folder: &Path, scene_path: &Path) -> Vec<Error> {
+    // Fast skip when no object or model carries a mesh
+    let has_mesh = scene.objects.iter().any(|o| matches!(o.build, Build::Mesh { .. }))
+        || scene.models.values().flatten().any(|o| matches!(o.build, Build::Mesh { .. }));
+    if !has_mesh {
+        return Vec::new();
+    }
+
+    struct Target {
+        name: String,
+        baked_scene: String,
+        baked_near: f64,
+        baked_want: Option<f64>,
+        /// Direct scene object index, or `None` for a model mesh instantiated by copies.
+        object_idx: Option<usize>,
+        /// Precomputed world-space boxes for copies of a model mesh.
+        copy_boxes: Vec<[Vec3; 2]>,
+    }
+
+    let mut targets: Vec<Target> = Vec::new();
+    let load_cam = |file: &str| -> Option<(String, f64, Option<f64>)> {
+        let extras = extras_of(&folder.join(file))?;
+        let cam = extras.get("camera")?;
+        let baked_near = cam.get("nearest_m").and_then(Value::as_f64)?;
+        let baked_want = cam.get("want_cell").and_then(Value::as_f64).filter(|&w| w > 0.0);
+        if baked_want.is_none() && !(baked_near > 0.0) {
+            return None;
+        }
+        let baked_scene = cam.get("scene").and_then(Value::as_str).unwrap_or("scene.json").to_owned();
+        Some((baked_scene, baked_near, baked_want))
+    };
+
+    for (idx, object) in scene.objects.iter().enumerate() {
+        if let Build::Mesh { file, .. } = &object.build
+            && let Some((baked_scene, baked_near, baked_want)) = load_cam(file)
+        {
+            targets.push(Target {
+                name: object.name.as_str().to_owned(),
+                baked_scene,
+                baked_near,
+                baked_want,
+                object_idx: Some(idx),
+                copy_boxes: Vec::new(),
+            });
+        }
+    }
+
+    // Collect model meshes instantiated through Build::Copies
+    for (model_name, bodies) in &scene.models {
+        for body in bodies {
+            let Build::Mesh { file, .. } = &body.build else { continue };
+            let Some((baked_scene, baked_near, baked_want)) = load_cam(file) else { continue };
+            let mut copy_boxes = Vec::new();
+            for copies_obj in &scene.objects {
+                let Build::Copies { of, table, .. } = &copies_obj.build else { continue };
+                let variants: Vec<u32> = of
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| *m == model_name)
+                    .map(|(i, _)| i as u32)
+                    .collect();
+                if variants.is_empty() {
+                    continue;
+                }
+                let Some(places) = table.vec3s("rest_place") else { continue };
+                let turns = table.turns("rest_turn");
+                let var_col = table.u32s("variant");
+                let scale_col = table.f32s("scale");
+                let obj_turn = copies_obj.turn();
+                for (row, &rest_place) in places.iter().enumerate() {
+                    let var = var_col.and_then(|c| c.get(row).copied()).unwrap_or(0);
+                    if !variants.contains(&var) {
+                        continue;
+                    }
+                    let rest_turn = turns.and_then(|c| c.get(row).copied()).unwrap_or([0.0, 0.0, 0.0, 1.0]);
+                    let sc = scale_col.and_then(|c| c.get(row).copied()).unwrap_or(1.0);
+                    let copy_pos = add(copies_obj.at, rendom_core::math::rotate(obj_turn, rest_place));
+                    let copy_turn = rendom_core::math::turn_after(obj_turn, rest_turn);
+                    let body_mid = add(copy_pos, rendom_core::math::rotate(copy_turn, scale(body.at, sc)));
+                    let body_turn = rendom_core::math::turn_after(copy_turn, body.turn());
+                    let wb = WorldBox { middle: body_mid, turn: body_turn, size: scale(body.size, sc) };
+                    copy_boxes.push(aabb_of(&wb));
+                }
+            }
+            if !copy_boxes.is_empty() {
+                targets.push(Target {
+                    name: body.name.as_str().to_owned(),
+                    baked_scene,
+                    baked_near,
+                    baked_want,
+                    object_idx: None,
+                    copy_boxes,
+                });
+            }
+        }
+    }
+
+    if targets.is_empty() {
+        return Vec::new();
+    }
+
+    let (sampled, _) = sampled_cameras(scene, strikes);
+    if sampled.is_empty() {
+        return Vec::new();
+    }
+    let present = shown(scene_path);
     let mut warnings = Vec::new();
-    let mut cached_views: Option<Vec<View>> = None;
-    for object in &scene.objects {
-        let Build::Mesh { file, .. } = &object.build else { continue };
-        let Some(extras) = extras_of(&folder.join(file)) else { continue };
-        let Some(cam) = extras.get("camera") else { continue };
-        let Some(baked_near) = cam.get("nearest_m").and_then(Value::as_f64) else { continue };
-        if !(baked_near > 0.0) {
-            continue;
+
+    // Evaluate state_at once per sampled tick (shared across all direct mesh targets)
+    let states: Vec<Option<rendom_scene::FrameState>> = sampled
+        .iter()
+        .map(|(tick, _)| state_at(scene, strikes, *tick).ok())
+        .collect();
+
+    for target in targets {
+        let mut best_want = f32::MAX;
+        let mut best_near = f32::MAX;
+        for ((_, view), st) in sampled.iter().zip(&states) {
+            if let Some(idx) = target.object_idx {
+                let wb = st
+                    .as_ref()
+                    .and_then(|s| s.objects.get(idx))
+                    .and_then(|o| o.space().ok())
+                    .unwrap_or_else(|| {
+                        let o = &scene.objects[idx];
+                        WorldBox { middle: o.at, turn: o.turn(), size: o.size }
+                    });
+                let [low, high] = aabb_of(&wb);
+                let w = view.want(low, high, 1e-6, 1e6);
+                if w < best_want {
+                    best_want = w;
+                    best_near = view.nearest_distance(low, high);
+                }
+            } else {
+                for &[low, high] in &target.copy_boxes {
+                    let w = view.want(low, high, 1e-6, 1e6);
+                    if w < best_want {
+                        best_want = w;
+                        best_near = view.nearest_distance(low, high);
+                    }
+                }
+            }
         }
-        let views = cached_views.get_or_insert_with(|| views_of_scene(scene, strikes).0);
-        if views.is_empty() {
-            continue;
-        }
-        let wb = WorldBox { middle: object.at, turn: object.turn(), size: object.size };
-        let corners = wb.corners();
-        let low: Vec3 = std::array::from_fn(|i| corners.iter().map(|c| c[i]).fold(f32::MAX, f32::min));
-        let high: Vec3 = std::array::from_fn(|i| corners.iter().map(|c| c[i]).fold(f32::MIN, f32::max));
-        let now_near = nearest_of(views, low, high);
-        if f64::from(now_near) < 0.5 * baked_near {
-            let baked_scene = cam.get("scene").and_then(Value::as_str).unwrap_or("scene.json");
+        let too_coarse = match target.baked_want {
+            Some(bw) => f64::from(best_want) < 0.5 * bw,
+            None => f64::from(best_near) < 0.5 * target.baked_near,
+        };
+        if too_coarse {
             warnings.push(Error::new(
                 Failure::Refused,
                 "mesh.camera",
                 format!(
-                    "\"{}\" was baked for another camera ({baked_scene}, nearest {baked_near:.2} m, now {now_near:.2} m)",
-                    object.name
+                    "\"{}\" was baked for another camera ({}, nearest {:.2} m, now {:.2} m; cell {:.1} mm needed)",
+                    target.name,
+                    target.baked_scene,
+                    target.baked_near,
+                    best_near,
+                    f64::from(best_want) * 1e3,
                 ),
-                format!("rendom bake form {} --for {baked_scene} --again", object.name),
+                format!("rendom bake form {} --for {present} --again", target.name),
             ));
         }
     }

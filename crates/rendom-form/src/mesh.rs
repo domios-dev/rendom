@@ -163,6 +163,45 @@ fn once(mesh: &Mesh, keep: f32, stay: &[bool]) -> Mesh {
     for (i, place) in mesh.places.iter().enumerate() {
         given.entry(key(*place)).or_default().push(i as u32);
     }
+    // For pattern-split seams, each pre-simplification corner keeps the unit edge wedges `(e1, e2)` of its
+    // incident triangles. Testing which corner's wedge contains `to_mid` selects the exact geometric side of the
+    // seam regardless of triangle length, tangential bias, or pattern_point jump direction.
+    let wedges: Vec<Vec<(Vec3, Vec3)>> = if !mesh.patterns.is_empty() {
+        let mut all = vec![Vec::new(); mesh.places.len()];
+        for tri in &mesh.corners {
+            let p = tri.map(|i| mesh.places[i as usize]);
+            for k in 0..3 {
+                let e1 = unit(sub(p[(k + 1) % 3], p[k]));
+                let e2 = unit(sub(p[(k + 2) % 3], p[k]));
+                if e1 != [0.0; 3] && e2 != [0.0; 3] {
+                    all[tri[k] as usize].push((e1, e2));
+                }
+            }
+        }
+        all
+    } else {
+        Vec::new()
+    };
+    let wedge_fit = |u: Vec3, corner: u32| -> f32 {
+        wedges[corner as usize]
+            .iter()
+            .map(|&(e1, e2)| {
+                let d1 = dot(u, e1);
+                let d2 = dot(u, e2);
+                let c12 = dot(e1, e2);
+                let det = 1.0 - c12 * c12;
+                if det > 1e-6 {
+                    let a = (d1 - c12 * d2) / det;
+                    let b = (d2 - c12 * d1) / det;
+                    if a >= 0.0 && b >= 0.0 {
+                        let proj = unit(add(scale(e1, a), scale(e2, b)));
+                        return dot(u, proj);
+                    }
+                }
+                d1.max(d2)
+            })
+            .fold(f32::NEG_INFINITY, f32::max)
+    };
     let mut less = Mesh::default();
     let mut there: HashMap<[u32; 3], Vec<u32>> = HashMap::new();
     let mut faces: Vec<([u32; 3], Vec3)> = kept
@@ -176,6 +215,7 @@ fn once(mesh: &Mesh, keep: f32, stay: &[bool]) -> Mesh {
         .collect();
     // the large ones first, so that a sliver finds the sides that are there
     faces.sort_by(|a, b| dot(b.1, b.1).total_cmp(&dot(a.1, a.1)));
+    let keep_safe = keep.max(1e-9);
     for (three, normal) in faces {
         let flat = unit(normal);
         let [pa, pb, pc] = three.map(|i| mesh.places[i as usize]);
@@ -183,54 +223,39 @@ fn once(mesh: &Mesh, keep: f32, stay: &[bool]) -> Mesh {
             .into_iter()
             .map(|e| dot(e, e))
             .fold(0.0f32, f32::max);
-        // a needle along an edge (altitude narrower than a quarter of keep) has an accidental geometric normal
-        let sliver = dot(normal, normal) < (0.25 * keep.max(1e-9)).powi(2) * longest_sq
-            || dot(normal, normal).sqrt() < 1e-3 * keep.max(1e-9);
+        // a needle along an edge (altitude < 0.25*keep or 2*area < 1e-3*keep^2) has an accidental geometric normal
+        let sliver = dot(normal, normal) < (0.25 * keep_safe).powi(2) * longest_sq
+            || dot(normal, normal).sqrt() < 1e-3 * keep_safe * keep_safe;
+        let tri_mid = scale(add(pa, add(pb, pc)), 1.0 / 3.0);
         let mut best_from = [0u32; 3];
         let mut best_n = [[0.0f32; 3]; 3];
         if !mesh.patterns.is_empty() {
             let normal_of = |i: u32| mesh.normals[i as usize];
             let like = |a: &u32, b: &u32| dot(normal_of(*a), flat).total_cmp(&dot(normal_of(*b), flat));
-            let cands: [&[u32]; 3] = three.map(|old| given[&key(mesh.places[old as usize])].as_slice());
-            let has_split = |cs: &[u32]| cs.len() > 1 && cs[1..].iter().any(|&c| pat_dist(mesh.patterns[cs[0] as usize], mesh.patterns[c as usize]) > 0.05);
-            let ref_pat = (0..3).find(|&k| !has_split(cands[k])).map(|k| mesh.patterns[cands[k][0] as usize]);
-            if let Some(target) = ref_pat {
-                for k in 0..3 {
-                    let min_d = cands[k]
-                        .iter()
-                        .map(|&c| pat_dist(mesh.patterns[c as usize], target))
-                        .fold(f32::MAX, f32::min);
-                    let from = cands[k]
+            for (k, &old) in three.iter().enumerate() {
+                let place = mesh.places[old as usize];
+                let cands = &given[&key(place)];
+                let has_pat_split = cands.len() > 1
+                    && cands[1..].iter().any(|&c| pat_dist(mesh.patterns[cands[0] as usize], mesh.patterns[c as usize]) > 0.05);
+                let from = if has_pat_split {
+                    let to_mid = unit(sub(tri_mid, place));
+                    let on_face = |c: &u32| dot(normal_of(*c), flat) > 0.906;
+                    let any_face = cands.iter().any(on_face);
+                    cands
                         .iter()
                         .copied()
-                        .filter(|&c| pat_dist(mesh.patterns[c as usize], target) <= min_d + 0.05)
-                        .max_by(like)
-                        .unwrap_or(three[k]);
-                    best_from[k] = from;
-                    best_n[k] = normal_of(from);
-                }
-            } else {
-                // all three corners sit on a pattern jump seam: pick one consistent side across all three corners
-                let mut best_score = (f32::MAX, f32::NEG_INFINITY);
-                best_from = three;
-                for &a in cands[0] {
-                    for &b in cands[1] {
-                        let dab = pat_dist(mesh.patterns[a as usize], mesh.patterns[b as usize]);
-                        for &c in cands[2] {
-                            let spread = dab
-                                .max(pat_dist(mesh.patterns[b as usize], mesh.patterns[c as usize]))
-                                .max(pat_dist(mesh.patterns[c as usize], mesh.patterns[a as usize]));
-                            let align = dot(normal_of(a), flat) + dot(normal_of(b), flat) + dot(normal_of(c), flat);
-                            if spread + 0.05 < best_score.0 || ((spread - best_score.0).abs() <= 0.05 && align > best_score.1) {
-                                best_score = (spread, align);
-                                best_from = [a, b, c];
-                            }
-                        }
-                    }
-                }
-                for k in 0..3 {
-                    best_n[k] = normal_of(best_from[k]);
-                }
+                        .filter(|c| !any_face || on_face(c))
+                        .max_by(|a, b| {
+                            let sa = wedge_fit(to_mid, *a);
+                            let sb = wedge_fit(to_mid, *b);
+                            if (sa - sb).abs() > 1e-4 { sa.total_cmp(&sb) } else { like(a, b) }
+                        })
+                        .unwrap_or(old)
+                } else {
+                    cands.iter().copied().max_by(like).unwrap_or(old)
+                };
+                best_from[k] = from;
+                best_n[k] = normal_of(from);
             }
         } else {
             for (k, &old) in three.iter().enumerate() {
@@ -281,6 +306,7 @@ fn pat_dist(a: Vec3, b: Vec3) -> f32 {
 
 /// True when two `pattern_point` values jump discontinuously (e.g. a band index `k` or `10 * who`) rather than
 /// varying smoothly over the distance `d_world` between their probe positions.
+/// Assumes metre-scale `pattern_point` (`|grad| <= 8`, discrete jumps `> 0.05`; smaller normalized steps are not split).
 fn pat_jumps(a: Vec3, b: Vec3, pa: Vec3, pb: Vec3) -> bool {
     pat_dist(a, b) > 8.0 * pat_dist(pa, pb) + 0.05
 }
@@ -322,7 +348,7 @@ pub(crate) fn with_normals(
     }
     let flat: Vec<Vec3> = faces.iter().flat_map(|flat| [*flat; 3]).collect();
     let of_corners = normals(form, &into, &flat, cell, fine)?;
-    let (mut pat_corners, pat_places) = if let Some(ask_pat) = pattern {
+    let (mut pat_corners, pat_places, pat_rejected) = if let Some(ask_pat) = pattern {
         let n_into = into_pat.len();
         let mut ask = Vec::with_capacity(n_into + surface.places.len());
         ask.extend_from_slice(&into_pat);
@@ -330,34 +356,78 @@ pub(crate) fn with_normals(
         let all = ask_pat(&ask)?;
         let mut pc = all[..n_into].to_vec();
         let pp = all[n_into..].to_vec();
-        // A triangle that straddles a pattern jump must not linearly interpolate across the jump:
-        // snap its minority corner to the closest agreeing corner so the jump falls cleanly on a triangle edge.
+        // For coarse edges (length > 0.02 m) whose pattern_point varies by > 0.05, query the edge midpoint
+        // in one batch: a smooth linear pattern matches the midpoint mean, whereas a step jump deviates by ~0.5*|jump|.
+        let mut mid_edges: Vec<(usize, usize, usize)> = Vec::new();
+        let mut mid_places: Vec<Vec3> = Vec::new();
+        for f in 0..surface.corners.len() {
+            let base = 3 * f;
+            for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+                if pat_dist(into_pat[base + i], into_pat[base + j]) > 0.02
+                    && pat_dist(pc[base + i], pc[base + j]) > 0.05
+                {
+                    mid_edges.push((f, i, j));
+                    mid_places.push(scale(add(into_pat[base + i], into_pat[base + j]), 0.5));
+                }
+            }
+        }
+        let mut coarse_jump: HashMap<(usize, usize, usize), bool> = HashMap::new();
+        if !mid_places.is_empty() {
+            let mid_pats = ask_pat(&mid_places)?;
+            for ((f, i, j), mp) in mid_edges.into_iter().zip(mid_pats) {
+                let base = 3 * f;
+                let linear = scale(add(pc[base + i], pc[base + j]), 0.5);
+                coarse_jump.insert((f, i, j), pat_dist(mp, linear) > 0.05);
+            }
+        }
+        // When a straddling triangle snaps corner `bad` to `src`, remember the rejected pattern at `bad`
+        // so vertex clustering never merges this snapped corner back with neighbors on the rejected side.
+        let mut rejected: Vec<Option<Vec3>> = vec![None; n_into];
         for f in 0..surface.corners.len() {
             let base = 3 * f;
             let ps = [pc[base], pc[base + 1], pc[base + 2]];
             let qs = [into_pat[base], into_pat[base + 1], into_pat[base + 2]];
-            let jump = |i: usize, j: usize| pat_dist(ps[i], ps[j]) > 4.0 * pat_dist(qs[i], qs[j]) + 0.05;
+            let jump = |i: usize, j: usize| {
+                if let Some(&j_flag) = coarse_jump.get(&(f, i, j)) {
+                    j_flag
+                } else {
+                    pat_dist(ps[i], ps[j]) > 4.0 * pat_dist(qs[i], qs[j]) + 0.05
+                }
+            };
             let (j01, j12, j20) = (jump(0, 1), jump(1, 2), jump(2, 0));
             if j01 || j12 || j20 {
-                let snap = |bad: usize, a: usize, b: usize| {
-                    if pat_dist(qs[bad], qs[a]) <= pat_dist(qs[bad], qs[b]) { ps[a] } else { ps[b] }
+                let pick = |bad: usize, a: usize, b: usize| {
+                    if pat_dist(qs[bad], qs[a]) <= pat_dist(qs[bad], qs[b]) { a } else { b }
                 };
                 if !j01 && j12 && j20 {
-                    pc[base + 2] = snap(2, 0, 1);
+                    let src = pick(2, 0, 1);
+                    rejected[base + 2] = Some(ps[2]);
+                    pc[base + 2] = ps[src];
+                    into_pat[base + 2] = qs[src];
                 } else if !j12 && j01 && j20 {
-                    pc[base] = snap(0, 1, 2);
+                    let src = pick(0, 1, 2);
+                    rejected[base] = Some(ps[0]);
+                    pc[base] = ps[src];
+                    into_pat[base] = qs[src];
                 } else if !j20 && j01 && j12 {
-                    pc[base + 1] = snap(1, 0, 2);
+                    let src = pick(1, 0, 2);
+                    rejected[base + 1] = Some(ps[1]);
+                    pc[base + 1] = ps[src];
+                    into_pat[base + 1] = qs[src];
                 } else {
                     // all three jumped: pin all three to the first corner so no midpoint value is invented
+                    rejected[base + 1] = Some(ps[1]);
+                    rejected[base + 2] = Some(ps[2]);
                     pc[base + 1] = ps[0];
                     pc[base + 2] = ps[0];
+                    into_pat[base + 1] = qs[0];
+                    into_pat[base + 2] = qs[0];
                 }
             }
         }
-        (pc, pp)
+        (pc, pp, rejected)
     } else {
-        (Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), Vec::new())
     };
     let mut flat = vec![[0.0; 3]; surface.places.len()];
     for ((corners, face), area) in surface.corners.iter().zip(&faces).zip(&areas) {
@@ -388,12 +458,20 @@ pub(crate) fn with_normals(
         let mut of = Vec::new();
         // the large ones first: they have asked farthest from the edges
         let mut seeds: Vec<Vec3> = Vec::new();
-        let mut pat_seeds: Vec<(Vec3, Vec3)> = Vec::new();
-        let mut pat_sums: Vec<(Vec3, f32)> = Vec::new();
+        let mut pat_seeds: Vec<(Vec3, Vec3, Option<Vec3>)> = Vec::new();
+        // (weighted_sum, total_weight, has_unsnapped) so snapped straddling corners never shift an unsnapped cluster's value
+        let mut pat_sums: Vec<(Vec3, f32, bool)> = Vec::new();
         let area = |n: &usize| areas[own[*n].0 as usize];
+        let is_snapped = |n: &usize| want_pat && pat_rejected[3 * own[*n].0 as usize + own[*n].1 as usize].is_some();
         let mut order: Vec<usize> = (0..own.len()).collect();
-        order.sort_by(|a, b| area(b).total_cmp(&area(a)));
+        order.sort_by(|a, b| is_snapped(a).cmp(&is_snapped(b)).then_with(|| area(b).total_cmp(&area(a))));
         of.resize(own.len(), 0);
+        let pair_jumps = |a: Vec3, pa: Vec3, rej_a: Option<Vec3>, b: Vec3, pb: Vec3, rej_b: Option<Vec3>| -> bool {
+            if rej_a.is_some_and(|r| pat_dist(b, r) <= 0.08) || rej_b.is_some_and(|r| pat_dist(a, r) <= 0.08) {
+                return true;
+            }
+            pat_jumps(a, b, pa, pb)
+        };
         for n in order {
             let normal = normals[n];
             let idx = 3 * own[n].0 as usize + own[n].1 as usize;
@@ -401,27 +479,41 @@ pub(crate) fn with_normals(
             // a pattern_point jump splits the vertex like a crease even on a flat face
             let near = seeds.iter().enumerate().position(|(s, seed)| {
                 dot(*seed, normal) > 0.906
-                    && (!want_pat || !pat_jumps(pat_seeds[s].0, pat_corners[idx], pat_seeds[s].1, into_pat[idx]))
+                    && (!want_pat
+                        || !pair_jumps(
+                            pat_seeds[s].0,
+                            pat_seeds[s].1,
+                            pat_seeds[s].2,
+                            pat_corners[idx],
+                            into_pat[idx],
+                            pat_rejected[idx],
+                        ))
             });
             let side = near.unwrap_or_else(|| {
                 seeds.push(normal);
                 sides.push([0.0; 3]);
                 max_areas.push(0.0);
                 if want_pat {
-                    pat_seeds.push((pat_corners[idx], into_pat[idx]));
-                    pat_sums.push(([0.0; 3], 0.0));
+                    pat_seeds.push((pat_corners[idx], into_pat[idx], pat_rejected[idx]));
+                    pat_sums.push(([0.0; 3], 0.0, false));
                 }
                 sides.len() - 1
             });
             let face_area = area(&n);
             let weight = face_area.min(cell * cell) + 1e-4 * fine * fine;
             // 5 degrees: separates flat-face samples from edge-straddling bisector samples so bisectors do not tilt a face normal
+            // (on a curved rim meeting a sharp crease, normals > 5 deg from the largest triangle are also excluded)
             if dot(seeds[side], normal) > 0.996 {
                 sides[side] = add(sides[side], scale(normal, weight));
             }
             if want_pat {
-                pat_sums[side].0 = add(pat_sums[side].0, scale(pat_corners[idx], weight));
-                pat_sums[side].1 += weight;
+                let unsnapped = pat_rejected[idx].is_none();
+                if unsnapped && !pat_sums[side].2 {
+                    pat_sums[side] = (scale(pat_corners[idx], weight), weight, true);
+                } else if unsnapped || !pat_sums[side].2 {
+                    pat_sums[side].0 = add(pat_sums[side].0, scale(pat_corners[idx], weight));
+                    pat_sums[side].1 += weight;
+                }
             }
             max_areas[side] = max_areas[side].max(face_area);
             of[n] = side;
@@ -438,7 +530,15 @@ pub(crate) fn with_normals(
                 }
                 let others = (0..sides.len()).filter(|other| {
                     !light(*other)
-                        && (!want_pat || !pat_jumps(pat_seeds[*other].0, pat_seeds[side].0, pat_seeds[*other].1, pat_seeds[side].1))
+                        && (!want_pat
+                            || !pair_jumps(
+                                pat_seeds[*other].0,
+                                pat_seeds[*other].1,
+                                pat_seeds[*other].2,
+                                pat_seeds[side].0,
+                                pat_seeds[side].1,
+                                pat_seeds[side].2,
+                            ))
                 });
                 let like = |other: &usize| dot(unit(sides[*other]), unit(sides[side]));
                 others.max_by(|a, b| like(a).total_cmp(&like(b))).unwrap_or(side)
@@ -465,7 +565,7 @@ pub(crate) fn with_normals(
                 let mean = scale(pat_sums[orig].0, 1.0 / pat_sums[orig].1.max(1e-20));
                 let exact = pat_places[at];
                 // use exact corner value when it lies on this side of any jump; otherwise keep this side's interior mean
-                let pat = if !pat_jumps(exact, pat_seeds[orig].0, surface.places[at], pat_seeds[orig].1) {
+                let pat = if !pair_jumps(exact, surface.places[at], None, pat_seeds[orig].0, pat_seeds[orig].1, pat_seeds[orig].2) {
                     exact
                 } else {
                     mean

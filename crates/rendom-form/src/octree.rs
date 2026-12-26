@@ -52,6 +52,18 @@ impl View {
         Some(Self { pos, forward: fwd, right, up, tan_half_x, tan_half_y, shift, pixel_at_one })
     }
 
+    /// Expresses this world-space view in the local space of an object placed at `at` with orientation `turn`.
+    pub fn in_local(&self, at: Vec3, turn: rendom_core::math::Turn) -> Self {
+        use rendom_core::math::rotate_back;
+        Self {
+            pos: rotate_back(turn, sub(self.pos, at)),
+            forward: rotate_back(turn, self.forward),
+            right: rotate_back(turn, self.right),
+            up: rotate_back(turn, self.up),
+            ..*self
+        }
+    }
+
     /// Euclidean distance from the camera to the nearest point of the axis-aligned box `[low, high]`.
     pub fn nearest_distance(&self, low: Vec3, high: Vec3) -> f32 {
         let clamped: Vec3 = std::array::from_fn(|i| self.pos[i].clamp(low[i], high[i]));
@@ -59,28 +71,31 @@ impl View {
         dot(d, d).sqrt()
     }
 
-    /// Desired cell size in metres for the axis-aligned box `[low, high]`:
-    /// half a pixel at nearest distance inside the frustum, and 4x coarser outside (for shadows).
-    pub fn want(&self, low: Vec3, high: Vec3, min_cell: f32, max_cell: f32) -> f32 {
-        let dist = self.nearest_distance(low, high);
+    /// True when the axis-aligned box `[low, high]` overlaps this view's frustum (conservative bounding sphere test).
+    pub fn in_frustum(&self, low: Vec3, high: Vec3) -> bool {
         let mid = scale(add(low, high), 0.5);
         let half = sub(high, mid);
         let rad = dot(half, half).sqrt();
         let v = sub(mid, self.pos);
         let z = dot(v, self.forward);
-        let in_frustum = if z + rad > 0.0 {
-            let zc = z.max(0.1);
-            let x = dot(v, self.right);
-            let y = dot(v, self.up);
-            let rx = rad * (1.0 + self.tan_half_x * self.tan_half_x).sqrt();
-            let ry = rad * (1.0 + self.tan_half_y * self.tan_half_y).sqrt();
-            (x - self.shift[0] * 2.0 * zc * self.tan_half_x).abs() <= zc * self.tan_half_x + rx
-                && (y - self.shift[1] * 2.0 * zc * self.tan_half_y).abs() <= zc * self.tan_half_y + ry
-        } else {
-            false
-        };
+        if z + rad <= 0.0 {
+            return false;
+        }
+        let zc = z.max(0.1);
+        let x = dot(v, self.right);
+        let y = dot(v, self.up);
+        let rx = rad * (1.0 + self.tan_half_x * self.tan_half_x).sqrt();
+        let ry = rad * (1.0 + self.tan_half_y * self.tan_half_y).sqrt();
+        (x - self.shift[0] * 2.0 * zc * self.tan_half_x).abs() <= zc * self.tan_half_x + rx
+            && (y - self.shift[1] * 2.0 * zc * self.tan_half_y).abs() <= zc * self.tan_half_y + ry
+    }
+
+    /// Desired cell size in metres for the axis-aligned box `[low, high]`:
+    /// half a pixel at nearest distance inside the frustum, and 4x coarser outside (for shadows).
+    pub fn want(&self, low: Vec3, high: Vec3, min_cell: f32, max_cell: f32) -> f32 {
+        let dist = self.nearest_distance(low, high);
         let half_px = 0.5 * dist * self.pixel_at_one;
-        let target = if in_frustum { half_px } else { 4.0 * half_px };
+        let target = if self.in_frustum(low, high) { half_px } else { 4.0 * half_px };
         target.clamp(min_cell, max_cell)
     }
 }
@@ -326,7 +341,47 @@ fn is_minimal_edge(leaves: &HashMap<Cell, Leaf>, max_steps: i32, corner: Cell, a
     true
 }
 
-/// Enforces closure around every crossing edge, 18-neighbor 2:1 balance, and simple transitions across `2s`-to-`s` faces.
+/// True when any existing leaf of size `<= max_leaf` inside `(sub, s)` touches the face/edge of `(low, size)`
+/// in direction `d` (used for the reverse direction of 18-neighbor 2:1 balance).
+fn has_touching_leaf(
+    leaves: &HashMap<Cell, Leaf>,
+    split_nodes: &HashSet<(Cell, i32)>,
+    sub: Cell,
+    s: i32,
+    max_leaf: i32,
+    d: [i32; 3],
+) -> bool {
+    if !split_nodes.contains(&(sub, s)) {
+        return false;
+    }
+    let half = s / 2;
+    let hi = [half];
+    let lo = [0];
+    let both = [0, half];
+    let ranges: [&[i32]; 3] = std::array::from_fn(|i| match d[i] {
+        -1 => &hi[..], // child touching low[i] from below sits in the upper half of sub
+        1 => &lo[..],  // child touching low[i] + size from above sits in the lower half of sub
+        _ => &both[..],
+    });
+    for &ox in ranges[0] {
+        for &oy in ranges[1] {
+            for &oz in ranges[2] {
+                let child = [sub[0] + ox, sub[1] + oy, sub[2] + oz];
+                if half <= max_leaf && leaves.contains_key(&child) {
+                    return true;
+                }
+                if half > 1 && split_nodes.contains(&(child, half))
+                    && has_touching_leaf(leaves, split_nodes, child, half, max_leaf, d)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Enforces closure around every crossing edge, two-way 18-neighbor 2:1 balance, and simple transitions across `2s`-to-`s` faces.
 fn balance_and_close(
     form: &mut dyn Form,
     grid: &OctGrid,
@@ -345,15 +400,18 @@ fn balance_and_close(
     let mut work: Vec<Cell> = leaves.keys().copied().collect();
     while !work.is_empty() {
         let mut to_split: HashSet<Cell> = HashSet::new();
-        let mut to_add: HashSet<(Cell, i32)> = HashSet::new();
+        // Map requested (cell, size) -> crossing leaves that requested it, so skipped coarser requests re-queue them.
+        let mut to_add: HashMap<(Cell, i32), Vec<Cell>> = HashMap::new();
 
         for low in &work {
             let Some(&leaf) = leaves.get(low) else { continue };
             let size = leaf.size;
             let crosses = leaf.mask != 0 && leaf.mask != 0xFF;
 
-            // 1. 18-neighbor 2:1 balance: no face/edge neighbor may be > 2 * size
-            for d in &dirs18 {
+            // 1. Two-way 18-neighbor 2:1 balance:
+            //    (a) any coarser neighbor with nb_size > 2 * size must split;
+            //    (b) if any existing finer neighbor has nb_size <= size / 4, `low` itself must split.
+            for &d in &dirs18 {
                 let sample: Cell = std::array::from_fn(|i| match d[i] {
                     -1 => low[i] - 1,
                     1 => low[i] + size,
@@ -363,6 +421,12 @@ fn balance_and_close(
                     && nb_size > 2 * size
                 {
                     to_split.insert(nb_low);
+                }
+                if size >= 4 {
+                    let adj: Cell = std::array::from_fn(|i| low[i] + d[i] * size);
+                    if grid.in_bounds(adj) && has_touching_leaf(leaves, split_nodes, adj, size, size / 4, d) {
+                        to_split.insert(*low);
+                    }
                 }
             }
 
@@ -415,7 +479,7 @@ fn balance_and_close(
                                 aligned = at.map(|x| x.div_euclid(s) * s);
                             }
                             if grid.in_bounds(aligned) {
-                                to_add.insert((aligned, s));
+                                to_add.entry((aligned, s)).or_default().push(*low);
                             }
                         }
                     }
@@ -438,10 +502,12 @@ fn balance_and_close(
             }
         }
         // Sort finest-first and mark ancestors of every added leaf in split_nodes so no coarser entry in this
-        // batch (or any later batch) can ever overlap it.
-        let mut added: Vec<(Cell, i32)> = to_add.into_iter().collect();
-        added.sort_unstable_by_key(|&(_, s)| s);
-        for (c, s) in added {
+        // batch (or any later batch) can ever overlap it. If a coarser entry is skipped because a finer sibling
+        // split it, re-queue its requesting leaf(s) so they request the finer covering cell on the next iteration.
+        let mut added: Vec<((Cell, i32), Vec<Cell>)> = to_add.into_iter().collect();
+        added.sort_unstable_by_key(|&((_, s), _)| s);
+        let mut requeue: HashSet<Cell> = HashSet::new();
+        for ((c, s), reqs) in added {
             if !split_nodes.contains(&(c, s)) && lookup(leaves, grid.max_steps, c).is_none() {
                 let mut ps = s * 2;
                 while ps <= grid.max_steps {
@@ -449,11 +515,17 @@ fn balance_and_close(
                     ps *= 2;
                 }
                 created.push((c, s));
+            } else {
+                for r in reqs {
+                    if leaves.contains_key(&r) {
+                        requeue.insert(r);
+                    }
+                }
             }
         }
 
         let corners = eval_mixed_corners(form, grid, &created)?;
-        let mut next_work = Vec::with_capacity(created.len());
+        let mut next_work = Vec::with_capacity(created.len() + requeue.len());
         for (low, size) in created {
             let mut mask = 0u8;
             for k in 0..8 {
@@ -464,6 +536,7 @@ fn balance_and_close(
             leaves.insert(low, Leaf { size, mask });
             next_work.push(low);
         }
+        next_work.extend(requeue);
         if leaves.len() > MOST_LEAVES {
             return Err(too_many(grid.h, false));
         }
@@ -675,10 +748,10 @@ pub(crate) fn contour_adaptive(
             break;
         }
         let wide = size as f32 * grid.h;
-        // 2a. Empty-space pruning via cell centers
+        // 2a. Empty-space pruning via cell centers (3.0 matches linear_plane's non-unit gradient bound)
         let centers: Vec<Vec3> = active.par_iter().map(|&c| add(grid.place(c), [0.5 * wide; 3])).collect();
         let said = ask_chunked(form, &centers)?;
-        let reach = 1.3 * 0.8661 * wide;
+        let reach = 3.0 * 0.8661 * wide;
         let surviving: Vec<(Cell, Said)> = active
             .into_iter()
             .zip(said)
@@ -1036,4 +1109,128 @@ pub(crate) fn contour_adaptive(
     surface.found = crossings.iter().filter(|c| !c.cut).map(|c| c.place).collect();
     surface.near = near_middles;
     Ok(surface)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// High 1 reproduction: when a finer `to_add` entry marks a coarser `to_add` entry in `split_nodes`,
+    /// the coarser requester must be re-queued so its crossing edge is never left missing an incident leaf.
+    #[test]
+    fn balance_requeues_when_coarser_add_is_skipped() {
+        let grid = OctGrid { origin: [0.0, 0.0, 0.0], h: 1.0, max_steps: 8, limit: [16, 16, 16] };
+        // Inside only near corners (4,0,0) and (8,0,0):
+        // - A = ([0,0,0], 4) has corner (4,0,0) inside (bit 1) -> crossing edge on x=4 -> requests ([4,0,0], 4).
+        // - F = ([8,0,0], 2) has corner (8,0,0) inside (bit 0) -> crossing edge on x=8 -> requests ([6,0,0], 2).
+        // - ([6,0,0], 2) marks ([4,0,0], 4) in split_nodes and only crosses on x=8, never adding ([4,0,0], 2)!
+        let mut form = |places: &[Vec3]| -> Result<Vec<Said>, Error> {
+            Ok(places
+                .iter()
+                .map(|p| {
+                    let near_a = (p[0] - 4.0).abs() < 0.5 && p[1] < 0.5 && p[2] < 0.5;
+                    let near_f = (p[0] - 8.0).abs() < 0.5 && p[1] < 0.5 && p[2] < 0.5;
+                    Said { distance: if near_a || near_f { -1.0 } else { 1.0 }, ours: true }
+                })
+                .collect())
+        };
+        let mut leaves: HashMap<Cell, Leaf> = HashMap::new();
+        let mut split_nodes: HashSet<(Cell, i32)> = HashSet::new();
+        split_nodes.insert(([0, 0, 0], 8));
+        split_nodes.insert(([8, 0, 0], 8));
+        split_nodes.insert(([8, 0, 0], 4));
+        // A = ([0,0,0], 4): bit 1 = corner (4,0,0) inside
+        leaves.insert([0, 0, 0], Leaf { size: 4, mask: 1 << 1 });
+        // F = ([8,0,0], 2): bit 0 = corner (8,0,0) inside
+        leaves.insert([8, 0, 0], Leaf { size: 2, mask: 1 << 0 });
+
+        balance_and_close(&mut form, &grid, &mut leaves, &mut split_nodes).unwrap();
+
+        // Every crossing edge of every leaf must have all 4 incident leaves present in `leaves`
+        for (&low, &leaf) in &leaves {
+            if leaf.mask == 0 || leaf.mask == 0xFF {
+                continue;
+            }
+            for (ec, axis, b0, b1) in cube_edges(low, leaf.size) {
+                if ((leaf.mask >> b0) & 1) == ((leaf.mask >> b1) & 1) {
+                    continue;
+                }
+                if !is_minimal_edge(&leaves, grid.max_steps, ec, axis, leaf.size) {
+                    continue;
+                }
+                for (du, dv) in [(0, 0), (1, 0), (1, 1), (0, 1)] {
+                    let mut at = ec;
+                    at[(axis + 1) % 3] -= du;
+                    at[(axis + 2) % 3] -= dv;
+                    if grid.in_bounds(at) {
+                        assert!(
+                            lookup(&leaves, grid.max_steps, at).is_some(),
+                            "unclosed minimal crossing edge {ec:?} axis={axis} size={} missing incident cell at {at:?}",
+                            leaf.size
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// High 2 reproduction: two-way 2:1 balance must prevent a newly added coarse leaf N (size 4)
+    /// from sitting adjacent to an already-existing fine leaf F (size 1) with a 4:1 jump.
+    #[test]
+    fn balance_enforces_two_to_one_in_both_directions() {
+        let grid = OctGrid { origin: [0.0, 0.0, 0.0], h: 1.0, max_steps: 8, limit: [16, 16, 16] };
+        let mut form = |places: &[Vec3]| -> Result<Vec<Said>, Error> {
+            Ok(places
+                .iter()
+                .map(|p| {
+                    let near_a = (p[0] - 4.0).abs() < 0.5 && p[1] < 0.5 && p[2] < 0.5;
+                    Said { distance: if near_a { -1.0 } else { 1.0 }, ours: true }
+                })
+                .collect())
+        };
+        let mut leaves: HashMap<Cell, Leaf> = HashMap::new();
+        let mut split_nodes: HashSet<(Cell, i32)> = HashSet::new();
+        split_nodes.insert(([0, 0, 0], 8));
+        split_nodes.insert(([8, 0, 0], 8));
+        split_nodes.insert(([8, 0, 0], 4));
+        split_nodes.insert(([8, 2, 2], 2));
+        // A = ([0,0,0], 4) has corner (4,0,0) inside -> crossing edge on x=4 -> adds N = ([4,0,0], 4) in iter 0
+        leaves.insert([0, 0, 0], Leaf { size: 4, mask: 1 << 1 });
+        // F = ([8,2,2], 1) is an already-existing size-1 leaf touching N's x=8 face (not at low[1..2])
+        leaves.insert([8, 2, 2], Leaf { size: 1, mask: 0 });
+
+        balance_and_close(&mut form, &grid, &mut leaves, &mut split_nodes).unwrap();
+
+        // Check 2:1 balance between F = [8,2,2] and whatever leaf sits across x=8 at [7,2,2]
+        let f_size = leaves[&[8, 2, 2]].size;
+        let (nb_low, nb_size) = lookup(&leaves, grid.max_steps, [7, 2, 2]).expect("neighbor across x=8 exists");
+        assert!(
+            nb_size <= 2 * f_size && f_size <= 2 * nb_size,
+            "4:1 jump left between F([8,2,2], size={f_size}) and {nb_low:?} (size={nb_size})"
+        );
+    }
+
+    /// High 4 reproduction: non-unit SDF with |grad d| = 2.5 (within linear_plane's 3.0 bound)
+    /// must not be pruned as empty space during top-down octree subdivision.
+    #[test]
+    fn non_unit_sdf_is_not_pruned_as_empty() {
+        // Small sphere (radius 0.05 m) near the corner of a coarse 0.512 m cell with |grad d| = 2.5:
+        // origin = -0.8 - 2*0.016 = -0.832; coarse cell [0,0,0] spans [-0.832, -0.320], center (-0.576, -0.576, -0.576).
+        // Sphere at (-0.37, -0.37, -0.37) is 0.357 m from cell center -> |d(center)| = 2.5 * (0.357 - 0.05) = 0.767 > 1.3*0.8661*0.512 = 0.576!
+        let center = [-0.37f32, -0.37, -0.37];
+        let mut form = move |places: &[Vec3]| -> Result<Vec<Said>, Error> {
+            Ok(places
+                .iter()
+                .map(|p| {
+                    let d = sub(*p, center);
+                    Said { distance: 2.5 * (dot(d, d).sqrt() - 0.05), ours: true }
+                })
+                .collect())
+        };
+        let view = View::new([0.0, -3.0, 0.0], center, 45.0, 1.0, [0.0, 0.0], 1080).unwrap();
+        let mut quiet = |_: &str| {};
+        let surf = contour_adaptive(&mut form, [[-0.8, -0.8, -0.8], [0.8, 0.8, 0.8]], &[view], 0.016, 0.512, &mut quiet)
+            .expect("non-unit SDF sphere must not be pruned as empty");
+        assert!(!surf.corners.is_empty(), "sphere was pruned");
+    }
 }

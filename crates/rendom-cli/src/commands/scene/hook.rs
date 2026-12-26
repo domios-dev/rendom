@@ -80,7 +80,12 @@ impl SceneHook for Check<'_> {
                 found.warnings.extend(preset_override_warnings(before, after, changed));
                 found.warnings.extend(stretched(old.as_ref(), &new, self.path));
                 let folder = self.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-                found.warnings.extend(crate::commands::form::camera_bake_warnings(&new.solved.scene, self.strikes, folder));
+                let now_cam = crate::commands::form::camera_bake_warnings(&new.solved.scene, self.strikes, folder, self.path);
+                let old_cam = old
+                    .as_ref()
+                    .map(|old| crate::commands::form::camera_bake_warnings(&old.solved.scene, self.strikes, folder, self.path))
+                    .unwrap_or_default();
+                found.warnings.extend(now_cam.into_iter().filter(|e| !said(&old_cam, e)));
                 found.old = new.old.iter().map(|job| job.objects.clone()).collect();
                 if let Some(old) = &old {
                     (outcome.moved, found.on_screen) = moved(old, &new);
