@@ -741,6 +741,9 @@ pub(crate) fn contour_adaptive(
     let mut near_middles: Vec<Vec3> = Vec::new();
     let mut size = max_steps;
     let mut flat_stopped = 0usize;
+    // Empty-space pruning reach multiplier: 1.3 for unit SDFs (|grad d| <= 1), widened up to 3.0 only when
+    // coarse-level center differences observe |d(b) - d(a)| / wide > 1.1 (matching linear_plane's 3.0 bound).
+    let mut grad_bound = 1.3f32;
 
     // 2. Top-down coarse-to-fine subdivision with two-stage (4x4 -> 8x8) flatness early-stop
     loop {
@@ -748,10 +751,32 @@ pub(crate) fn contour_adaptive(
             break;
         }
         let wide = size as f32 * grid.h;
-        // 2a. Empty-space pruning via cell centers (3.0 matches linear_plane's non-unit gradient bound)
+        // 2a. Empty-space pruning via cell centers
         let centers: Vec<Vec3> = active.par_iter().map(|&c| add(grid.place(c), [0.5 * wide; 3])).collect();
         let said = ask_chunked(form, &centers)?;
-        let reach = 3.0 * 0.8661 * wide;
+        if grad_bound < 3.0 && active.len() > 1 && active.len() <= 65_536 {
+            let map: HashMap<Cell, f32> = active.iter().copied().zip(said.iter().map(|s| s.distance)).collect();
+            let mut max_slope = 0.0f32;
+            for (&c, &d0) in &map {
+                if !d0.is_finite() {
+                    continue;
+                }
+                for axis in 0..3 {
+                    let mut nb = c;
+                    nb[axis] += size;
+                    if let Some(&d1) = map.get(&nb)
+                        && d1.is_finite()
+                    {
+                        max_slope = max_slope.max((d1 - d0).abs() / wide);
+                    }
+                }
+            }
+            if max_slope > 1.1 {
+                grad_bound = grad_bound.max((1.3 * max_slope).min(3.0));
+            }
+        }
+        let reach_mult = if active.len() == 1 { 3.0 } else { grad_bound };
+        let reach = reach_mult * 0.8661 * wide;
         let surviving: Vec<(Cell, Said)> = active
             .into_iter()
             .zip(said)
@@ -1232,5 +1257,25 @@ mod tests {
         let surf = contour_adaptive(&mut form, [[-0.8, -0.8, -0.8], [0.8, 0.8, 0.8]], &[view], 0.016, 0.512, &mut quiet)
             .expect("non-unit SDF sphere must not be pruned as empty");
         assert!(!surf.corners.is_empty(), "sphere was pruned");
+    }
+
+    /// Adaptive pruning reach stays at 1.3 for unit SDFs, visiting the same tight cell count as before 6ff0217.
+    #[test]
+    fn unit_sdf_keeps_tight_pruning_cell_count() {
+        let mut asked = 0usize;
+        let mut form = |places: &[Vec3]| -> Result<Vec<Said>, Error> {
+            asked += places.len();
+            Ok(places
+                .iter()
+                .map(|p| Said { distance: (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt() - 0.12, ours: true })
+                .collect())
+        };
+        let view = View::new([0.0, -4.0, 0.0], [0.0, 0.0, 0.0], 45.0, 1.0, [0.0, 0.0], 1080).unwrap();
+        let mut quiet = |_: &str| {};
+        let surf = contour_adaptive(&mut form, [[-0.8, -0.8, -0.8], [0.8, 0.8, 0.8]], &[view], 0.016, 0.512, &mut quiet).unwrap();
+        assert!(!surf.corners.is_empty());
+        // With tight 1.3 reach on this small sphere, asked stays far below 3.0 reach (which asks > 2x as many cells).
+        println!("unit sphere tight pruning asked={asked} tris={}", surf.corners.len());
+        assert!(asked < 55_000, "unit SDF paid non-unit pruning cost: asked={asked}");
     }
 }

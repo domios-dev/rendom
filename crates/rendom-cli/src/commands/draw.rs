@@ -87,6 +87,7 @@ pub fn render_frames(
     gpu: &Device,
     scene: &Scene,
     time: &FilmTime,
+    scene_path: &Path,
     folder: &Path,
     quality: &Quality,
     frames: &[u32],
@@ -111,7 +112,7 @@ pub fn render_frames(
             .unwrap_or_default();
         log("shader", format!("warning: {place}{}", warning.message));
     }
-    for warning in crate::commands::form::camera_bake_warnings(scene, &time.strikes, folder, &folder.join("scene.json")) {
+    for warning in crate::commands::form::camera_bake_warnings(scene, &time.strikes, folder, scene_path) {
         log("mesh", format!("warning: {} ({})", warning.message, warning.next));
     }
     if frames.len() <= 1 {
@@ -151,7 +152,7 @@ pub fn render_value_at(
 ) -> Result<(Frame, BTreeMap<u32, String>), Error> {
     let loaded = load::scene_from_value(value, scene_path, || Ok(time.strikes.clone()))?;
     let folder = scene_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let mut frames = render_frames(gpu, &loaded.scene, time, folder, quality, &[frame_idx])?;
+    let mut frames = render_frames(gpu, &loaded.scene, time, scene_path, folder, quality, &[frame_idx])?;
     let frame = frames.pop().expect("requested exactly one frame");
     let laid = Laid::of(value, scene_path, &time.strikes).ok();
     let id_names = id_names_for_scene(&loaded.scene, laid.as_ref());

@@ -182,7 +182,8 @@ fn once(mesh: &Mesh, keep: f32, stay: &[bool]) -> Mesh {
     } else {
         Vec::new()
     };
-    let wedge_fit = |u: Vec3, corner: u32| -> f32 {
+    // Returns `(strictly_inside_cone, cos_angle)` so strict interior hits beat boundary edge hits even on needle strips.
+    let wedge_fit = |u: Vec3, corner: u32| -> (bool, f32) {
         wedges[corner as usize]
             .iter()
             .map(|&(e1, e2)| {
@@ -193,14 +194,16 @@ fn once(mesh: &Mesh, keep: f32, stay: &[bool]) -> Mesh {
                 if det > 1e-6 {
                     let a = (d1 - c12 * d2) / det;
                     let b = (d2 - c12 * d1) / det;
-                    if a >= 0.0 && b >= 0.0 {
+                    if a > 0.0 && b > 0.0 {
                         let proj = unit(add(scale(e1, a), scale(e2, b)));
-                        return dot(u, proj);
+                        return (true, dot(u, proj));
                     }
                 }
-                d1.max(d2)
+                (false, d1.max(d2))
             })
-            .fold(f32::NEG_INFINITY, f32::max)
+            .fold((false, f32::NEG_INFINITY), |best, cand| {
+                if (cand.0 && !best.0) || (cand.0 == best.0 && cand.1 > best.1) { cand } else { best }
+            })
     };
     let mut less = Mesh::default();
     let mut there: HashMap<[u32; 3], Vec<u32>> = HashMap::new();
@@ -246,9 +249,11 @@ fn once(mesh: &Mesh, keep: f32, stay: &[bool]) -> Mesh {
                         .copied()
                         .filter(|c| !any_face || on_face(c))
                         .max_by(|a, b| {
-                            let sa = wedge_fit(to_mid, *a);
-                            let sb = wedge_fit(to_mid, *b);
-                            if (sa - sb).abs() > 1e-4 { sa.total_cmp(&sb) } else { like(a, b) }
+                            let (ia, sa) = wedge_fit(to_mid, *a);
+                            let (ib, sb) = wedge_fit(to_mid, *b);
+                            ia.cmp(&ib).then_with(|| {
+                                if (sa - sb).abs() > 1e-6 { sa.total_cmp(&sb) } else { like(a, b) }
+                            })
                         })
                         .unwrap_or(old)
                 } else {

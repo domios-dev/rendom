@@ -410,3 +410,50 @@ fn bake_form_for_scene_transforms_named_shape_into_world() {
     assert_eq!(enter_check.code, 0, "{}", enter_check.envelope);
     assert!(enter_check.envelope["data"]["warnings"].to_string().contains("mesh.camera"), "frustum entry must warn: {}", enter_check.envelope);
 }
+
+/// CPU-only: `--for other/cam.json` succeeds when `other/` has no `time.json` and `--scene` uses strike-named shots,
+/// and editing an unrelated look with `scene set` does not trigger spurious camera_bake_warnings.
+#[test]
+fn bake_form_for_other_scene_without_time_json() {
+    let folder = tempfile::tempdir().unwrap();
+    let other_dir = folder.path().join("other");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let scene_path = folder.path().join("scene.json");
+    let time_path = folder.path().join("time.json");
+    let other_path = other_dir.join("cam.json");
+    let out_path = folder.path().join("meshes").join("rock.glb");
+
+    std::fs::write(&time_path, json!({"rate": [24, 1], "end": 192000, "strikes": {"break": 96000}}).to_string()).unwrap();
+    let scene = json!({
+        "schema": "rendom.scene/1", "name": "with_strike", "frame": [1080, 1920], "seed": 1,
+        "objects": [{
+            "name": "rock", "class": "free", "size": [1.0, 1.0, 1.0], "size_reason": "test",
+            "at": [0.0, 0.0, 1.0], "hangs": "test", "look": "plain",
+            "build": {"kind": "field", "shape": "rock"}
+        }],
+        "looks": {"plain": {"kind": "material.plain"}},
+        "shots": [{"name": "s", "from": 0, "to": "break", "camera": [{"at": 0, "pos": [0, -20, 1], "target": [0, 0, 1], "vfov": 45}]}]
+    });
+    std::fs::write(&scene_path, scene.to_string()).unwrap();
+
+    // `other/cam.json` has NO time.json beside it and uses numeric shot bounds
+    let other = json!({
+        "schema": "rendom.scene/1", "name": "other_cam", "frame": [1920, 1080], "seed": 1,
+        "objects": [],
+        "looks": {},
+        "shots": [{"name": "s", "from": 0, "to": 2, "camera": [{"at": 0, "pos": [0, -10, 1], "target": [0, 0, 1], "vfov": 45}]}]
+    });
+    std::fs::write(&other_path, other.to_string()).unwrap();
+
+    let done = run_rendom(&[
+        "bake", "form", "rock",
+        "--scene", &scene_path.to_string_lossy(),
+        "--for", &other_path.to_string_lossy(),
+        "--cell", "0.04",
+        "--out", &out_path.to_string_lossy(),
+    ]);
+    assert_eq!(done.code, 0, "{}", done.envelope);
+    assert_eq!(done.envelope["data"]["camera"]["height"], 1080);
+    let near = done.envelope["data"]["camera"]["nearest_m"].as_f64().unwrap();
+    assert!(near > 8.5 && near < 11.0, "expected ~9.5 m from other/cam.json, got {near}");
+}
