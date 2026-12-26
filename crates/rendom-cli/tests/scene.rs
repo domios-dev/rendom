@@ -1508,3 +1508,37 @@ fn a_mesh_becomes_a_thing_of_the_scene() {
     film.ok("scene motion add rock arrival land=1.0 flight=0.6 from=[3,0,3] --by anna");
     film.ok("scene show rock");
 }
+
+#[test]
+fn film_look_colour_values_are_edited_cleanly_via_scene_set() {
+    let film = Film::boxes();
+    film.write(
+        "flat.slang",
+        "import film; import hit; import names;\n\
+         Surface film_surface(Hit hit, float pixel, FilmMoment moment) {\n\
+             Surface s = plainSurface(float3(0.0), 1.0, hit.normal);\n\
+             s.glow = filmValue3(LOOK_COLOUR) + filmValue3(LOOK_RIM) * filmValue(LOOK_RIM_WIDTH);\n\
+             return s;\n\
+         }\n",
+    );
+    film.ok("scene set looks.coat '{\"kind\":\"material.film\",\"surface\":\"flat.slang\",\"values\":{\"colour\":[0.1,0.2,0.3],\"rim\":[1.8,0.4,0.05],\"rim_width\":0.2}}' --by anna");
+    film.ok("scene set looks.scarf '{\"kind\":\"material.film\",\"surface\":\"flat.slang\",\"values\":{\"colour\":[1.4,0.01,0.01]}}' --by anna");
+    film.ok("scene set cube.look coat pillar.look scarf --by anna");
+    film.ok("scene check");
+
+    // Vector colour edit via canonical `looks.<name>.values.<key> [r,g,b]`.
+    let set_scarf = film.ok("scene set looks.scarf.values.colour [0.05,0.85,0.25] --by anna");
+    assert_eq!(set_scarf["data"]["check"]["failed"], 0, "{set_scarf}");
+    let scene: Value = serde_json::from_str(&film.read("scene.json")).unwrap();
+    assert_eq!(scene["looks"]["scarf"]["values"]["colour"], json!([0.05, 0.85, 0.25]));
+
+    // Scalar edit, single-channel edit, and shorthand `<look>.<key>`.
+    film.ok("scene set looks.coat.values.rim_width 0.35 --by anna");
+    film.ok("scene set looks.coat.values.rim.0 2.25 --by anna");
+    film.ok("scene set scarf.colour [0.15,0.35,0.95] --by anna");
+    film.ok("scene check");
+    let scene: Value = serde_json::from_str(&film.read("scene.json")).unwrap();
+    assert_eq!(scene["looks"]["coat"]["values"]["rim_width"], json!(0.35));
+    assert_eq!(scene["looks"]["coat"]["values"]["rim"], json!([2.25, 0.4, 0.05]));
+    assert_eq!(scene["looks"]["scarf"]["values"]["colour"], json!([0.15, 0.35, 0.95]));
+}

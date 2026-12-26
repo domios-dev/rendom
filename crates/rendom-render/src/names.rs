@@ -282,12 +282,31 @@ pub fn names_of(scene: &Scene, look: Option<&Look>, files: &[&Path], folder: &Pa
         }
         add(word, place)?;
     }
+    // Sibling looks sharing one `.slang` file get identical `names.slang` text (one compiled
+    // pipeline) even when some looks omit optional keys; omitted keys read as 0.0 at runtime.
+    let mut shared: BTreeMap<Name, usize> = BTreeMap::new();
+    let mut any_bands = false;
+    if let Some(look) = look {
+        let same_surface = |other: &Look| look.surface.is_some() && other.surface == look.surface;
+        let siblings = scene
+            .looks
+            .values()
+            .filter(|other| same_surface(other))
+            .chain(std::iter::once(look));
+        for other in siblings {
+            any_bands |= other.bands().is_some();
+            for (name, numbers) in &other.values {
+                let len = shared.entry(name.clone()).or_insert(0);
+                *len = (*len).max(numbers.len());
+            }
+        }
+    }
     let mut close = scene.tracks.len();
-    for (name, numbers) in look.iter().flat_map(|look| &look.values) {
+    for (name, &len) in &shared {
         let word = look_word(name);
         let place = order.place(&word, close).map(|place| place.to_string());
         add(word, place)?;
-        close += numbers.len();
+        close += len;
     }
     let mut text = String::from("module names;\n");
     let mut own = BTreeMap::new();
@@ -331,7 +350,7 @@ pub fn names_of(scene: &Scene, look: Option<&Look>, files: &[&Path], folder: &Pa
         text += &format!("public static const uint {word} = {value};\n");
     }
     text += &order.functions();
-    if look.is_some_and(|look| look.bands().is_some()) && spoken.speaks_of(BANDS_WORD) {
+    if any_bands && spoken.speaks_of(BANDS_WORD) {
         text += &format!(
             "public float3 {BAND}(float light)\n{{ uint at = 0; for (uint i = 1; i < {MOST_BANDS}; i++) \
              if (light >= filmValue({BANDS_WORD} + 4 * i + 3)) at = 4 * i; return filmValue3({BANDS_WORD} + at); }}\n"
@@ -340,21 +359,79 @@ pub fn names_of(scene: &Scene, look: Option<&Look>, files: &[&Path], folder: &Pa
     let count = scene.tracks.len();
     let numbers = move |state: &FrameState, look: Option<&Look>| {
         assert_eq!(state.values.len(), count, "a state has all tracks of its scene");
-        let look = look.iter().flat_map(|look| &look.values);
+        let values = look.map(|look| &look.values);
         let mut all = Vec::new();
-        if let Order::Words(words) = &order {
-            let mut own = BTreeMap::new();
-            let mut close = count;
-            for (name, numbers) in look.clone() {
-                own.insert(look_word(name), close);
-                close += numbers.len();
+        match &order {
+            Order::Words(words) => {
+                let mut own = BTreeMap::new();
+                let mut body = Vec::new();
+                body.extend(state.values.values().copied());
+                if let Some(values) = values {
+                    for (name, numbers) in values {
+                        own.insert(look_word(name), body.len());
+                        body.extend(numbers);
+                    }
+                }
+                let mut missing_bands = false;
+                let mut zero_pad = 0usize;
+                for (name, &len) in &shared {
+                    let word = look_word(name);
+                    if words.contains(&word) && !own.contains_key(&word) {
+                        if any_bands && word == BANDS_WORD {
+                            missing_bands = true;
+                        } else {
+                            // At least 4 floats so `filmValue3(LOOK_X)` never reads past the buffer.
+                            zero_pad = zero_pad.max(len.max(4));
+                        }
+                    }
+                }
+                if missing_bands {
+                    let start = body.len();
+                    own.insert(BANDS_WORD.to_owned(), start);
+                    body.extend([0.0, 0.0, 0.0, 0.0]);
+                    for _ in 1..MOST_BANDS {
+                        body.extend([0.0, 0.0, 0.0, 2.0]);
+                    }
+                }
+                if zero_pad > 0 {
+                    let zero_start = body.len();
+                    body.resize(zero_start + zero_pad, 0.0);
+                    for name in shared.keys() {
+                        let word = look_word(name);
+                        if words.contains(&word) && !own.contains_key(&word) {
+                            own.insert(word, zero_start);
+                        }
+                    }
+                }
+                // a word that the scene does not have is an error of the compiler
+                let place = |word: &String| at.get(word).or_else(|| own.get(word)).copied().unwrap_or(0);
+                all.extend(words.iter().map(|word| (words.len() + place(word)) as f32));
+                all.extend(body);
             }
-            // a word that the scene does not have is an error of the compiler
-            let place = |word: &String| at.get(word).or_else(|| own.get(word)).copied().unwrap_or(0);
-            all.extend(words.iter().map(|word| (words.len() + place(word)) as f32));
+            Order::Close => {
+                all.extend(state.values.values().copied());
+                for (name, &len) in &shared {
+                    match values.and_then(|v| v.get(name)) {
+                        Some(numbers) => {
+                            all.extend(numbers);
+                            if numbers.len() < len {
+                                all.resize(all.len() + (len - numbers.len()), 0.0);
+                            }
+                        }
+                        None if any_bands
+                            && name.as_str() == rendom_scene::BANDS
+                            && len == 4 * MOST_BANDS =>
+                        {
+                            all.extend([0.0, 0.0, 0.0, 0.0]);
+                            for _ in 1..MOST_BANDS {
+                                all.extend([0.0, 0.0, 0.0, 2.0]);
+                            }
+                        }
+                        None => all.resize(all.len() + len, 0.0),
+                    }
+                }
+            }
         }
-        all.extend(state.values.values());
-        all.extend(look.flat_map(|(_, numbers)| numbers));
         // a buffer cannot be empty
         if all.is_empty() {
             all.push(0.0);
@@ -501,5 +578,61 @@ mod tests {
             assert_eq!(numbers.len(), 15, "{doubt}");
             assert_eq!(place(&text, "VALUE_A03"), if doubt.contains("A03") { 3 } else { place(&text, "VALUE_A03") });
         }
+    }
+
+    #[test]
+    fn sibling_looks_sharing_one_shader_get_identical_names_text_and_own_runtime_values() {
+        let shader = "import film; import hit; import names;\n\
+            float3 c(float l) { return filmValue3(LOOK_COLOUR) + filmValue3(LOOK_RIM) * filmValue(LOOK_RIM_WIDTH) + filmBand(l); }\n";
+        let folder = folder("shared_looks", &[("flat.slang", shader)]);
+        let mut raw = scene();
+        raw["looks"] = json!({
+            "coat": {
+                "kind": "material.film",
+                "surface": "flat.slang",
+                "values": {
+                    "colour": [0.1, 0.2, 0.3],
+                    "rim": [1.8, 0.4, 0.05],
+                    "rim_width": 0.2,
+                    "bands": [[0.01, 0.02, 0.03], [0.4, 0.5, 0.6, 0.5]]
+                }
+            },
+            "scarf": {
+                "kind": "material.film",
+                "surface": "flat.slang",
+                "values": {
+                    "colour": [1.4, 0.01, 0.01]
+                }
+            }
+        });
+        raw["objects"][0]["look"] = json!("coat");
+        let parsed = Scene::read("t.json", &raw.to_string()).unwrap();
+        let state = state_at(&parsed, &Strikes::default(), Tick(0)).unwrap();
+        let coat = &parsed.looks[&Name::new("coat").unwrap()];
+        let scarf = &parsed.looks[&Name::new("scarf").unwrap()];
+
+        let coat_mod = names(&parsed, Some(coat), &folder.0.join("flat.slang"), &folder.0).unwrap();
+        let scarf_mod = names(&parsed, Some(scarf), &folder.0.join("flat.slang"), &folder.0).unwrap();
+        assert_eq!(coat_mod.text, scarf_mod.text, "shared shader must emit identical names.slang");
+
+        let coat_nums = (coat_mod.numbers)(&state, Some(coat));
+        let scarf_nums = (scarf_mod.numbers)(&state, Some(scarf));
+        assert_eq!([0, 1, 2].map(|i| read(&coat_mod.text, &coat_nums, "LOOK_COLOUR", i)), [0.1, 0.2, 0.3]);
+        assert_eq!([0, 1, 2].map(|i| read(&coat_mod.text, &coat_nums, "LOOK_RIM", i)), [1.8, 0.4, 0.05]);
+        assert_eq!(read(&coat_mod.text, &coat_nums, "LOOK_RIM_WIDTH", 0), 0.2);
+
+        assert_eq!([0, 1, 2].map(|i| read(&scarf_mod.text, &scarf_nums, "LOOK_COLOUR", i)), [1.4, 0.01, 0.01]);
+        // Keys defined on sibling `coat` but omitted on `scarf` read cleanly as 0.0.
+        assert_eq!([0, 1, 2].map(|i| read(&scarf_mod.text, &scarf_nums, "LOOK_RIM", i)), [0.0, 0.0, 0.0]);
+        assert_eq!(read(&scarf_mod.text, &scarf_nums, "LOOK_RIM_WIDTH", 0), 0.0);
+
+        // Editing a colour value leaves `names.slang` byte-for-byte identical.
+        raw["looks"]["scarf"]["values"]["colour"] = json!([0.05, 0.9, 0.2]);
+        let edited = Scene::read("t.json", &raw.to_string()).unwrap();
+        let edited_scarf = &edited.looks[&Name::new("scarf").unwrap()];
+        let edited_mod = names(&edited, Some(edited_scarf), &folder.0.join("flat.slang"), &folder.0).unwrap();
+        assert_eq!(edited_mod.text, scarf_mod.text);
+        let edited_nums = (edited_mod.numbers)(&state, Some(edited_scarf));
+        assert_eq!([0, 1, 2].map(|i| read(&edited_mod.text, &edited_nums, "LOOK_COLOUR", i)), [0.05, 0.9, 0.2]);
     }
 }

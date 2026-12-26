@@ -281,3 +281,104 @@ fn the_first_frame_of_a_scene_that_begins_later_is_drawn() {
     let before = frame(folder.path(), "8f", &out);
     assert_eq!(before.envelope["error"]["code"], "clock.outside");
 }
+
+/// Editing a `material.film` look colour via `rendom scene set` changes the rendered pixels cleanly
+/// while compiling zero shaders (`all kept from before`).
+#[test]
+fn editing_film_look_colour_via_scene_set_compiles_zero_shaders_and_changes_pixels() {
+    let folder = tempfile::tempdir().unwrap();
+    let stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+    let shader = format!(
+        "import film; import hit; import names;\n\
+         Surface film_surface(Hit hit, float pixel, FilmMoment moment) {{\n\
+             Surface s = plainSurface(float3(0.0), 1.0, hit.normal);\n\
+             s.mirror = 0.0; s.chalk = 0.0;\n\
+             s.glow = filmValue3(LOOK_COLOUR);\n\
+             return s;\n\
+         }}\n\
+         // run {stamp}\n"
+    );
+    std::fs::write(folder.path().join("flat.slang"), shader).unwrap();
+    let scene = serde_json::json!({
+        "schema": "rendom.scene/1",
+        "name": "cli_look_values",
+        "frame": [512, 512],
+        "seed": 1,
+        "objects": [
+            {"name": "coat", "class": "wall", "size": [1.0, 0.5, 1.0], "at": [-0.8, 0.0, 0.0], "look": "hero_coat"},
+            {"name": "scarf", "class": "wall", "size": [1.0, 0.5, 1.0], "at": [0.8, 0.0, 0.0], "look": "hero_scarf"}
+        ],
+        "looks": {
+            "hero_coat": {"kind": "material.film", "surface": "flat.slang", "values": {"colour": [0.05, 0.10, 0.25]}},
+            "hero_scarf": {"kind": "material.film", "surface": "flat.slang", "values": {"colour": [0.90, 0.05, 0.02]}},
+            "night": {"kind": "light.sky", "values": {"low": [0, 0, 0], "high": [0, 0, 0]}},
+            "end": {"kind": "picture.finish", "values": {"bounces": 0, "grain": 0.0, "bloom": 0.0}}
+        },
+        "shots": [{"name": "s", "from": 0, "to": 1, "camera": [{"at": 0, "pos": [0, -5, 0], "target": [0, 0, 0], "vfov": 38}]}]
+    });
+    std::fs::write(folder.path().join("scene.json"), scene.to_string()).unwrap();
+    std::fs::write(
+        folder.path().join("time.json"),
+        serde_json::json!({"rate": [24, 1], "end": 48000, "strikes": {}}).to_string(),
+    )
+    .unwrap();
+
+    let scene_path = folder.path().join("scene.json");
+    let before_png = folder.path().join("before.png");
+    let after_png = folder.path().join("after.png");
+
+    // Warm compile & baseline render.
+    let first = rendom(&[
+        "frame",
+        "--scene",
+        scene_path.to_str().unwrap(),
+        "--at",
+        "0f",
+        "--samples",
+        "2",
+        "--out",
+        before_png.to_str().unwrap(),
+    ]);
+    assert_eq!(first.code, 0, "{}\n{}", first.envelope, first.log);
+    assert!(
+        first.log.contains("compiled anew"),
+        "cold run must compile flat.slang: {}",
+        first.log
+    );
+
+    // Edit scarf colour via `rendom scene set`.
+    let set = rendom(&[
+        "scene",
+        "set",
+        "looks.hero_scarf.values.colour",
+        "[0.05,0.85,0.20]",
+        "--scene",
+        scene_path.to_str().unwrap(),
+        "--by",
+        "turner",
+    ]);
+    assert_eq!(set.code, 0, "{}\n{}", set.envelope, set.log);
+    assert_eq!(set.envelope["ok"], true, "{}", set.envelope);
+
+    // Render after colour edit: MUST compile 0 shaders and produce changed pixels!
+    let second = rendom(&[
+        "frame",
+        "--scene",
+        scene_path.to_str().unwrap(),
+        "--at",
+        "0f",
+        "--samples",
+        "2",
+        "--out",
+        after_png.to_str().unwrap(),
+    ]);
+    assert_eq!(second.code, 0, "{}\n{}", second.envelope, second.log);
+    assert!(
+        second.log.contains("all kept from before"),
+        "colour edit must compile 0 shaders, got:\n{}",
+        second.log
+    );
+    let a = read_png(&before_png).unwrap();
+    let b = read_png(&after_png).unwrap();
+    assert_ne!(a, b, "editing scarf colour must change rendered pixels");
+}

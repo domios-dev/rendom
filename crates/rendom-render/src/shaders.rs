@@ -36,6 +36,8 @@ const MOST_AT_ONCE: usize = 8;
 pub struct Cost {
     /// File and entry point.
     pub name: String,
+    /// Hash of the compiled SPIR-V pipeline (`Kernel::hash`).
+    pub hash: String,
     /// From Slang to SPIR-V, or out of the cache on disk.
     pub compile: Duration,
     /// It was in that cache.
@@ -225,6 +227,7 @@ impl Shaders {
     pub fn costs(&self) -> Vec<Cost> {
         let cost = |(name, compile, compiled, kernel): &(String, Duration, bool, Kernel)| Cost {
             name: name.clone(),
+            hash: kernel.hash().to_owned(),
             compile: *compile,
             compiled: *compiled,
             pipeline: kernel.time(),
