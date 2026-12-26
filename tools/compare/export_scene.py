@@ -842,19 +842,75 @@ def inspect_glb_bounds_and_moments(glb_path: Path) -> dict[str, Any]:
 
 
 def extract_single_node_glb(src_glb: Path, node_index: int) -> bytes:
-    """Writes a .glb containing only one moment node from a multi-moment .glb."""
+    """Writes a compact .glb containing only one moment node and its own binary buffer slices."""
     doc, bin_data = parse_glb(src_glb.read_bytes())
-    node = doc["nodes"][node_index]
-    doc["scene"] = 0
-    doc["scenes"] = [{"nodes": [0]}]
-    doc["nodes"] = [node]
-    if "extras" in doc.get("asset", {}) and isinstance(doc["asset"]["extras"].get("rendom"), dict):
-        doc["asset"]["extras"]["rendom"] = {
-            k: v for k, v in doc["asset"]["extras"]["rendom"].items() if k != "ticks"
+    node = dict(doc["nodes"][node_index])
+    old_mesh_idx = node["mesh"]
+    mesh = json.loads(json.dumps(doc["meshes"][old_mesh_idx]))
+    old_accessors = doc.get("accessors", [])
+    old_views = doc.get("bufferViews", [])
+
+    new_views: list[dict[str, Any]] = []
+    new_accessors: list[dict[str, Any]] = []
+    new_chunks: list[bytes] = []
+    new_offset = 0
+    acc_remap: dict[int, int] = {}
+
+    def copy_accessor(old_idx: int) -> int:
+        nonlocal new_offset
+        if old_idx in acc_remap:
+            return acc_remap[old_idx]
+        acc = dict(old_accessors[old_idx])
+        if "bufferView" in acc:
+            bv = dict(old_views[acc["bufferView"]])
+            src_off = int(bv.get("byteOffset", 0))
+            src_len = int(bv["byteLength"])
+            raw = bin_data[src_off : src_off + src_len]
+            at = new_offset
+            new_chunks.append(raw)
+            new_offset += len(raw)
+            pad = (-new_offset) % 4
+            if pad:
+                new_chunks.append(b"\x00" * pad)
+                new_offset += pad
+            bv["buffer"] = 0
+            bv["byteOffset"] = at
+            bv["byteLength"] = len(raw)
+            acc["bufferView"] = len(new_views)
+            new_views.append(bv)
+        ni = len(new_accessors)
+        new_accessors.append(acc)
+        acc_remap[old_idx] = ni
+        return ni
+
+    for prim in mesh.get("primitives", []):
+        if "indices" in prim:
+            prim["indices"] = copy_accessor(int(prim["indices"]))
+        attrs = prim.get("attributes", {})
+        for k in list(attrs.keys()):
+            attrs[k] = copy_accessor(int(attrs[k]))
+
+    node["mesh"] = 0
+    new_doc: dict[str, Any] = {
+        "asset": json.loads(json.dumps(doc.get("asset", {"version": "2.0"}))),
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [node],
+        "meshes": [mesh],
+        "accessors": new_accessors,
+        "bufferViews": new_views,
+        "buffers": [{"byteLength": new_offset}],
+    }
+    if "materials" in doc:
+        new_doc["materials"] = doc["materials"]
+    if "extras" in new_doc.get("asset", {}) and isinstance(new_doc["asset"]["extras"].get("rendom"), dict):
+        new_doc["asset"]["extras"]["rendom"] = {
+            k: v for k, v in new_doc["asset"]["extras"]["rendom"].items() if k not in ("ticks", "box")
         }
-    json_bytes = json.dumps(doc, separators=(",", ":")).encode("utf-8")
+    json_bytes = json.dumps(new_doc, separators=(",", ":")).encode("utf-8")
     json_bytes += b" " * ((-len(json_bytes)) % 4)
-    bin_padded = bin_data + b"\x00" * ((-len(bin_data)) % 4)
+    bin_padded = b"".join(new_chunks)
+    bin_padded += b"\x00" * ((-len(bin_padded)) % 4)
     total = 12 + 8 + len(json_bytes) + 8 + len(bin_padded)
     header = b"glTF" + struct.pack("<III", 2, total, len(json_bytes)) + b"JSON"
     return header + json_bytes + struct.pack("<I", len(bin_padded)) + b"BIN\x00" + bin_padded
