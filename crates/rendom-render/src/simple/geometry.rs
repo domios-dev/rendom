@@ -16,6 +16,7 @@ use rendom_graph::{BufferId, Finished, Graph as Passes};
 use rendom_letters::DistanceLayer;
 use rendom_look::{MeshSkins, Numbers as Track, asks_for_skins};
 use rendom_mesh::{Bytes, Mesh};
+use rayon::prelude::*;
 use std::cell::RefCell;
 use rendom_motion::Motion;
 use rendom_output::read_exr_from_reader;
@@ -87,40 +88,117 @@ fn read_layer(shaders: &Shaders, object: &Object, layer: &LayerFile) -> Result<D
     Ok(read)
 }
 
+thread_local! {
+    static MOMENT_TICK_INTERVALS: RefCell<Option<Vec<(Tick, Tick)>>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` while restricting multi-frame baked mesh loading on the current thread to the moments
+/// needed for `intervals` (each `(open, close)` inclusive tick interval).
+///
+/// Outside this scope, multi-frame meshes load all moments (e.g. for interactive scrubbing).
+pub fn with_moment_ticks<R>(intervals: &[(Tick, Tick)], f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<Vec<(Tick, Tick)>>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            MOMENT_TICK_INTERVALS.with(|cell| {
+                *cell.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let previous = MOMENT_TICK_INTERVALS.with(|cell| cell.borrow_mut().replace(intervals.to_vec()));
+    let _guard = Guard(previous);
+    f()
+}
+
+/// Expands inclusive `(lo, hi)` tick intervals against `file_ticks` into the exact tick list that
+/// covers every moment active at `lo` or beginning inside `(lo, hi]`.
+fn expand_moment_intervals(intervals: &[(Tick, Tick)], file_ticks: &[Tick]) -> Vec<Tick> {
+    let mut ticks = Vec::with_capacity(intervals.len());
+    for &(a, b) in intervals {
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        ticks.push(lo);
+        for &m in file_ticks {
+            if m > lo && m <= hi {
+                ticks.push(m);
+            }
+        }
+    }
+    ticks
+}
+
 /// Each different mesh of the film once, by its digest.
 fn read_meshes(shaders: &Shaders, scene: &Scene) -> Result<BTreeMap<Digest, Mesh>, Error> {
-    let mut all = BTreeMap::new();
+    let requested_intervals = MOMENT_TICK_INTERVALS.with(|cell| cell.borrow().clone());
+    let mut unique: Vec<(Digest, std::path::PathBuf, String, Vec<Tick>, String)> = Vec::new();
+    let mut seen: std::collections::BTreeSet<Digest> = std::collections::BTreeSet::new();
+    let mut all_checks: Vec<(Digest, String, Vec<Tick>, String)> = Vec::new();
+
     for object in scene.objects.iter().chain(scene.model_objects()) {
         let Build::Mesh { file, digest, ticks, .. } = &object.build else {
             continue;
         };
-        let right = |mesh: &Mesh| match mesh.ticks() == *ticks {
-            true => Ok(()),
-            false => Err(Error::new(
-                Failure::Refused,
-                "mesh.ticks",
-                format!("\"{file}\" changes its form at other ticks than \"{}\" says", object.name),
-                "add it anew with rendom scene mesh add, or write the ticks that rendom scene mesh show prints",
-            )),
-        };
-        if let Some(mesh) = all.get(digest) {
-            right(mesh)?;
-            continue;
+        all_checks.push((*digest, file.clone(), ticks.clone(), object.name.to_string()));
+        if seen.insert(*digest) {
+            unique.push((*digest, shaders.film_path(file), file.clone(), ticks.clone(), object.name.to_string()));
         }
-        let mut bytes = Bytes::read(&shaders.film_path(file))?;
+    }
+
+    let load_one = |(digest, path, file, expected_ticks, obj_name): (Digest, std::path::PathBuf, String, Vec<Tick>, String)| -> Result<(Digest, Mesh, Vec<Tick>), Error> {
+        let mut bytes = Bytes::read(&path)?;
         bytes.name = file.clone();
         let found = rendom_mesh::digest(&bytes);
-        if found != *digest {
+        if found != digest {
             return Err(Error::new(
                 Failure::Refused,
                 "mesh.digest",
-                format!("the mesh \"{file}\" of \"{}\" has the digest {found}, the scene names {digest}", object.name),
-                format!("if the new file is right, take it: rendom scene set {}.build.digest {found}", object.name),
+                format!("the mesh \"{file}\" of \"{obj_name}\" has the digest {found}, the scene names {digest}"),
+                format!("if the new file is right, take it: rendom scene set {obj_name}.build.digest {found}"),
             ));
         }
-        let mesh = Mesh::of(&bytes)?;
-        right(&mesh)?;
-        all.insert(*digest, mesh);
+        let needed = requested_intervals
+            .as_ref()
+            .filter(|_| !expected_ticks.is_empty())
+            .map(|intervals| expand_moment_intervals(intervals, &expected_ticks));
+        let mesh = Mesh::read_moments(&bytes, needed.as_deref())?;
+        let actual_ticks = if needed.is_some() {
+            Mesh::file_ticks(&bytes)?
+        } else {
+            mesh.ticks()
+        };
+        if actual_ticks != expected_ticks {
+            return Err(Error::new(
+                Failure::Refused,
+                "mesh.ticks",
+                format!("\"{file}\" changes its form at other ticks than \"{obj_name}\" says"),
+                "add it anew with rendom scene mesh add, or write the ticks that rendom scene mesh show prints",
+            ));
+        }
+        Ok((digest, mesh, actual_ticks))
+    };
+
+    let loaded: Vec<Result<(Digest, Mesh, Vec<Tick>), Error>> = if unique.len() > 1 {
+        unique.into_par_iter().map(load_one).collect()
+    } else {
+        unique.into_iter().map(load_one).collect()
+    };
+
+    let mut all = BTreeMap::new();
+    let mut ticks_by_digest: BTreeMap<Digest, Vec<Tick>> = BTreeMap::new();
+    for item in loaded {
+        let (digest, mesh, actual_ticks) = item?;
+        all.insert(digest, mesh);
+        ticks_by_digest.insert(digest, actual_ticks);
+    }
+
+    for (digest, file, expected_ticks, obj_name) in all_checks {
+        if ticks_by_digest.get(&digest).is_some_and(|actual| *actual != expected_ticks) {
+            return Err(Error::new(
+                Failure::Refused,
+                "mesh.ticks",
+                format!("\"{file}\" changes its form at other ticks than \"{obj_name}\" says"),
+                "add it anew with rendom scene mesh add, or write the ticks that rendom scene mesh show prints",
+            ));
+        }
     }
     Ok(all)
 }
@@ -846,5 +924,30 @@ mod tests {
         let err = check_model_skeletons(&scene, &loaded).unwrap_err();
         assert_eq!(err.code, "mesh.copies_skinned");
         assert!(err.next.contains("one object"), "way out must name one object per person: {err:?}");
+    }
+
+    #[test]
+    fn expand_moment_intervals_covers_intermediate_shutter_ticks() {
+        let file_ticks = [Tick(0), Tick(1000), Tick(2000), Tick(3000), Tick(4000)];
+        // Closed shutter at 2000: only tick 2000
+        assert_eq!(expand_moment_intervals(&[(Tick(2000), Tick(2000))], &file_ticks), vec![Tick(2000)]);
+        // Open shutter spanning [500, 2500]: includes 500 (moment 0), 1000 (moment 1), 2000 (moment 2)
+        assert_eq!(
+            expand_moment_intervals(&[(Tick(500), Tick(2500))], &file_ticks),
+            vec![Tick(500), Tick(1000), Tick(2000)]
+        );
+        // Scope guard restores previous state even after panic
+        assert!(MOMENT_TICK_INTERVALS.with(|c| c.borrow().is_none()));
+        let res = std::panic::catch_unwind(|| {
+            with_moment_ticks(&[(Tick(1000), Tick(1500))], || {
+                assert_eq!(
+                    MOMENT_TICK_INTERVALS.with(|c| c.borrow().clone()),
+                    Some(vec![(Tick(1000), Tick(1500))])
+                );
+                panic!("simulated failure");
+            });
+        });
+        assert!(res.is_err());
+        assert!(MOMENT_TICK_INTERVALS.with(|c| c.borrow().is_none()));
     }
 }

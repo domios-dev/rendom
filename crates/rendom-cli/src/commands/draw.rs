@@ -100,7 +100,8 @@ pub fn render_frames(
         time,
         folder,
     };
-    let mut renderer = Renderer::new(gpu, film, quality)?;
+    let intervals = load::frame_tick_intervals(scene, time, frames.iter().copied());
+    let mut renderer = rendom_render::with_moment_ticks(&intervals, || Renderer::new(gpu, film, quality))?;
     for note in renderer.notes() {
         log("bake", note.clone());
     }

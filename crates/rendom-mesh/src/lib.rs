@@ -22,6 +22,7 @@ pub use skin::{
 
 use rendom_core::math::Vec3;
 use rendom_core::{Digest, Error, Failure, Name, Tick};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 /// A mesh with all its parts.
@@ -154,8 +155,35 @@ impl Mesh {
 
     /// The same from bytes that were read already.
     pub fn of(bytes: &Bytes) -> Result<Self, Error> {
+        Self::read_moments(bytes, None)
+    }
+
+    /// Reads a mesh from `bytes`, optionally decoding only the baked moment nodes needed for `ticks`.
+    ///
+    /// When `ticks` is `Some(needed)` on a multi-frame mesh (`asset.extras.rendom.ticks` present),
+    /// selects for each tick `t` the last moment with `moment.tick <= t` (or moment `0` if
+    /// `t < moments[0].tick`; an empty slice selects moment `0`), decodes only those moment nodes,
+    /// and preserves the full-sequence `bounds`. Single-moment / static / skeletal meshes ignore `ticks`.
+    pub fn read_moments(bytes: &Bytes, ticks: Option<&[Tick]>) -> Result<Self, Error> {
         let all = file::parse(bytes)?;
-        walk::mesh(bytes, &all)
+        let selected = ticks.filter(|_| !all.ticks.is_empty()).map(|needed| {
+            let mut indices = BTreeSet::new();
+            if needed.is_empty() {
+                indices.insert(0);
+            } else {
+                for &tick in needed {
+                    let idx = all.ticks.partition_point(|&m| m <= tick.0).saturating_sub(1);
+                    indices.insert(idx);
+                }
+            }
+            indices
+        });
+        walk::mesh(bytes, &all, selected.as_ref())
+    }
+
+    /// Reads only the full list of baked moment ticks from `asset.extras.rendom.ticks` without decoding buffers.
+    pub fn file_ticks(bytes: &Bytes) -> Result<Vec<Tick>, Error> {
+        file::ticks(bytes)
     }
 
     /// The first ticks of its moments; empty when its form never changes.

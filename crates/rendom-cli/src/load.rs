@@ -4,7 +4,7 @@
 //! repeats, camera wishes or tables that scripts make, is unfolded, solved and checked by
 //! `rendom-parts` and `rendom-layout`, and is a plain scene from then on.
 
-use rendom_core::{Error, Failure, Name, Strikes, Tick};
+use rendom_core::{Error, Failure, FilmTime, Name, Strikes, Tick};
 use rendom_layout::{
     CameraSpec, CheckReport, ParsedCamera, ScreenBox, SolvedLayout, largest_height, object_world_box, project_boxes_camera,
 };
@@ -729,9 +729,87 @@ pub fn may_change_rows(path: &Path, object: &Built) -> Result<(), Error> {
     ))
 }
 
+/// Computes the inclusive `[open, close]` sample-tick intervals for `frames` in `scene` under `time`.
+///
+/// Every sample tick evaluated by `Renderer` (`sample_tick(open, length, sample)`) for any frame in
+/// `frames` lies inside the returned intervals, including open-shutter spans clipped at shot cuts.
+pub fn frame_tick_intervals(
+    scene: &Scene,
+    time: &FilmTime,
+    frames: impl IntoIterator<Item = u32>,
+) -> Vec<(Tick, Tick)> {
+    let mut intervals = Vec::new();
+    for frame in frames {
+        let open = time.rate.frame_to_tick(i64::from(frame));
+        if open >= time.end {
+            continue;
+        }
+        let close = match state_at(scene, &time.strikes, open) {
+            Ok(first) => {
+                let length = time.rate.shutter(i64::from(frame), first.shutter);
+                let length = length.min(first.shot_end - open).max(Tick(0));
+                if length.0 > 0 {
+                    Tick(open.0 + length.0 - 1)
+                } else {
+                    open
+                }
+            }
+            // Conservatively cover the full frame if state_at fails (e.g. out-of-shot), letting
+            // Renderer::start report the exact error at draw time.
+            Err(_) => {
+                let next = time.rate.frame_to_tick(i64::from(frame) + 1);
+                if next.0 > open.0 { Tick(next.0 - 1) } else { open }
+            }
+        };
+        intervals.push((open, close));
+    }
+    intervals
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_tick_intervals_match_closed_and_open_shutter_bounds() {
+        use rendom_core::FrameRate;
+        let make_scene = |shutter: f32, to_sec: f64| -> Scene {
+            let text = serde_json::json!({
+                "schema": "rendom.scene/1",
+                "name": "t",
+                "frame": [9, 16],
+                "seed": 1,
+                "objects": [],
+                "looks": {},
+                "shots": [{
+                    "name": "s1",
+                    "from": 0.0,
+                    "to": to_sec,
+                    "shutter": shutter,
+                    "camera": [{ "at": 0.0, "pos": [0, -5, 1], "target": [0, 0, 1], "vfov": 40.0 }]
+                }]
+            })
+            .to_string();
+            Scene::load_bytes("t.json", &text, |_| Err("none".into())).unwrap()
+        };
+        let time = FilmTime {
+            rate: FrameRate::new(24, 1).unwrap(),
+            end: Tick(48_000),
+            strikes: Strikes::default(),
+        };
+        // Closed shutter: [open, open]
+        let closed = make_scene(0.0, 1.0);
+        assert_eq!(frame_tick_intervals(&closed, &time, [0, 5]), vec![(Tick(0), Tick(0)), (Tick(10_000), Tick(10_000))]);
+        // 50% shutter at 24 fps (frame = 2000 ticks -> length = 1000 -> samples in [open, open + 999])
+        let half = make_scene(0.5, 1.0);
+        assert_eq!(frame_tick_intervals(&half, &time, [0, 2]), vec![(Tick(0), Tick(999)), (Tick(4000), Tick(4999))]);
+        // 100% shutter does NOT spill into next frame's start tick (samples lie in [open, open + 1999])
+        let full = make_scene(1.0, 1.0);
+        assert_eq!(frame_tick_intervals(&full, &time, [1]), vec![(Tick(2000), Tick(3999))]);
+        // Shot cut at 0.05 s = 2400 ticks clips frame 1 (open=2000) shutter to [2000, 2399]
+        let clipped = make_scene(1.0, 0.05);
+        assert_eq!(frame_tick_intervals(&clipped, &time, [1]), vec![(Tick(2000), Tick(2399))]);
+    }
 
     /// Every plain scene of the repository is read as ever, to the byte that its identity is made
     /// of, and nobody asks for its times.
