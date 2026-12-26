@@ -2,6 +2,7 @@ use crate::cache::{self, Version};
 use crate::engine::{self, LIBRARY};
 use crate::slang::{self, Input};
 use crate::spirv::keep_infinities;
+use crate::tables::{Tables, tables_to_buffer};
 use crate::{
     Diagnostic, Engine, Error, Layout, Place, Result, default_cache_dir, engine_name, engine_path,
 };
@@ -124,7 +125,9 @@ pub struct Shader {
     pub entry: String,
     pub spirv: Arc<[u32]>,
     pub layout: Layout,
-    /// SHA-256 of the SPIR-V.
+    /// Large tables of constants that the kernel brings along; they are no input anybody has to give.
+    pub tables: Option<Arc<Tables>>,
+    /// SHA-256 of the SPIR-V, the numbers of the tables included.
     pub hash: String,
     /// Every file it was made of: those on disk, and those of the engine ([`crate::engine_name`]).
     /// [`crate::read_file`] gives the text of both.
@@ -431,12 +434,18 @@ impl Shader {
         from_cache: bool,
         start: Instant,
     ) -> Shader {
+        // the files and the hash on the disk are those of the whole program, so the numbers of a table count
+        let (spirv, tables, hash) = match tables_to_buffer(&spirv, &v.layout) {
+            Some((spirv, tables)) => (spirv, Some(Arc::new(tables)), cache::hash([v.spirv.as_bytes(), b"tables 1"])),
+            None => (spirv, None, v.spirv),
+        };
         Shader {
             name: s.name(),
             entry: s.entry.clone(),
             spirv: spirv.into(),
             layout: v.layout,
-            hash: v.spirv,
+            tables,
+            hash,
             files: v
                 .files
                 .iter()

@@ -903,6 +903,9 @@ impl Commands {
                 _ => {}
             }
         }
+        if let Some((.., tables)) = &k.0.tables {
+            self.hold(tables, false)?;
+        }
 
         let stage = S::COMPUTE_SHADER;
         let core = self.core.clone();
@@ -989,6 +992,16 @@ impl Commands {
                 }
                 _ => unreachable!("the kinds were compared above"),
             }
+        }
+        if let Some((set, binding, tables)) = &k.0.tables {
+            self.touch_buffer(tables, stage, A::SHADER_STORAGE_READ, false);
+            let info = [vk::DescriptorBufferInfo { buffer: tables.0.buf, offset: 0, range: vk::WHOLE_SIZE }];
+            let write = vk::WriteDescriptorSet::default()
+                .dst_set(sets[*set as usize])
+                .dst_binding(*binding)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&info);
+            unsafe { core.dev.update_descriptor_sets(&[write], &[]) };
         }
         let pipe = k.0.pipe()?;
         self.keep.push(Held::Kernel(k.0.clone()));

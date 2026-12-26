@@ -395,3 +395,25 @@ fn a_broken_edit_keeps_the_last_good_version() {
     f.write("look/wood.slang", STONE);
     assert!(film.poll(&c).unwrap().is_ok());
 }
+
+#[test]
+fn only_a_table_that_is_read_place_by_place_leaves_the_program() {
+    let f = Film::new();
+    let numbers = |n: usize| (0..n).map(|i| format!("{}", i * i + 3)).collect::<Vec<_>>().join(",");
+    let tables = |n: usize, body: &str| {
+        let numbers = numbers(n);
+        let text = format!(
+            "static const uint T[{n}] = {{ {numbers} }};\nStructuredBuffer<uint> from; RWStructuredBuffer<uint> o;\n[shader(\"compute\")] [numthreads(1,1,1)] void main(uint3 i : SV_DispatchThreadID) {{ uint at = from[i.x]; {body} }}"
+        );
+        let shader = f.compiler().compile(&ShaderSource::text("made.slang", text)).unwrap();
+        shader.tables.as_ref().map(|t| (t.set, t.binding, t.words.clone()))
+    };
+    let all: Vec<u32> = (0..64).map(|i| i * i + 3).collect();
+    // behind the two inputs of the shader
+    assert_eq!(tables(64, "o[i.x] = T[at] + T[at + 1];"), Some((0, 2, all)));
+    assert_eq!(tables(63, "o[i.x] = T[at];"), None, "a small one stays");
+    assert_eq!(tables(64, "o[i.x] = T[5];"), None, "nothing is left to read");
+    // a copy that is written holds other numbers than the table
+    assert_eq!(tables(64, "uint t[64] = T; t[at] = 1; o[i.x] = t[at + 1];"), None);
+    assert_eq!(tables(64, "uint t[64] = T; if (at > 3) t = { }; o[i.x] = t[at + 1];"), None);
+}

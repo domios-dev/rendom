@@ -26,6 +26,7 @@ mod error;
 mod layout;
 mod slang;
 mod spirv;
+mod tables;
 mod watch;
 
 pub use cache::{hash, write_atomic};
@@ -33,6 +34,7 @@ pub use compiler::{Compiler, Optimize, Shader, ShaderSource, line_mark};
 pub use engine::{Engine, SWITCH, engine_files, engine_name, engine_path, read_file};
 pub use error::{Diagnostic, Error, Place, Result};
 pub use layout::{Field, Layout, Param, ParamKind};
+pub use tables::Tables;
 pub use watch::Watched;
 
 use std::path::{Path, PathBuf};

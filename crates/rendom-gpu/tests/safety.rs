@@ -300,3 +300,74 @@ fn a_damaged_pipeline_file_is_made_anew() {
     }
     GPU.check().unwrap();
 }
+
+/// Large tables of constants lie in a buffer that the kernel brings along, bit for bit as they were written, and small
+/// ones stay in the program.
+#[test]
+fn a_large_table_of_a_shader_is_read_from_a_buffer() {
+    let (_one, gpu) = gpu();
+    let compile = |text: &str| Compiler::new().compile(&ShaderSource::text("test.slang", text)).unwrap();
+    // one row: float3, uint[2], int, float2, uint4, float
+    let row = |n: u32| -> [u32; 13] {
+        let f = |v: f32| v.to_bits();
+        let odd = [f(-0.0), 1, f(f32::MAX), f(0.1)][n as usize % 4];
+        let x = n as f32;
+        [f(x * 0.37), odd, f(-x), n * 7919, !n, (n as i32 - 50) as u32, f(x + 0.125), odd, n, n ^ 77, n << 20, 3 * n, f(x / 7.0)]
+    };
+    let float = |bits: u32| match bits {
+        1 => "1.4e-45".into(), // the smallest there is
+        _ => format!("{:?}", f32::from_bits(bits)),
+    };
+    let rows: Vec<_> = (0..100).map(row).collect();
+    let write = |each: &dyn Fn(&[u32; 13]) -> String| rows.iter().map(each).collect::<Vec<_>>().join(",");
+    let of_struct = write(&|r| {
+        format!("{{ {{ {}, {}, {} }}, {{ {}u, {}u }}, {}, {{ {}, {} }} }}", float(r[0]), float(r[1]), float(r[2]), r[3], r[4], r[5] as i32, float(r[6]), float(r[7]))
+    });
+    let of_four = write(&|r| format!("uint4({}, {}, {}, {})", r[8], r[9], r[10], r[11]));
+    let of_one = write(&|r| float(r[12])) + "," + &vec!["0.0"; 200].join(",");
+    let text = format!(
+        "struct Row {{ float3 a; uint b[2]; int c; float2 d; }};
+static const Row ROWS[100] = {{ {of_struct} }};
+static const uint4 FOUR[100] = {{ {of_four} }};
+static const float ONE[300] = {{ {of_one} }};
+static const uint SMALL[4] = {{ 5, 6, 7, 8 }};
+StructuredBuffer<uint> from; RWStructuredBuffer<uint> o;
+Row whole(uint i) {{ return ROWS[i]; }}
+uint4 four(uint i) {{ return FOUR[i]; }}
+[shader(\"compute\")] [numthreads(100, 1, 1)] void main(uint3 id : SV_DispatchThreadID) {{
+    uint i = from[id.x], at = 16 * id.x;
+    Row row = whole(i);
+    o[at] = asuint(row.a.x); o[at + 1] = asuint(row.a.y); o[at + 2] = asuint(row.a.z);
+    o[at + 5] = asuint(row.c); o[at + 6] = asuint(row.d.x); o[at + 7] = asuint(row.d.y);
+    [loop] for (uint k = 0; k < 2; k++) {{ o[at + 3 + k] = ROWS[i].b[k]; o[at + 8 + k] = four(i)[k]; o[at + 10 + k] = FOUR[i][k + 2]; }}
+    o[at + 12] = asuint(ONE[i]); o[at + 13] = asuint(ONE[i + 100]); o[at + 14] = SMALL[i % 4]; o[at + 15] = 9;
+}}"
+    );
+    let shader = compile(&text);
+    let tables = shader.tables.as_ref().unwrap();
+    assert_eq!(tables.words.len(), 100 * 8 + 100 * 4 + 300);
+    assert_eq!(shader.layout.params.len(), 2, "the tables are no input");
+    // the program itself is short now
+    assert!(shader.spirv.len() < 2000, "{}", shader.spirv.len());
+
+    let order: Vec<u32> = (0..100).map(|n| n * 37 % 100).collect();
+    let from = gpu.upload("order", &order).unwrap();
+    let (to, back) = (gpu.buffer("to", 6400, Memory::Device).unwrap(), gpu.buffer("back", 6400, Memory::Readback).unwrap());
+    let kernel = gpu.kernel(&shader).unwrap();
+    run(|c| {
+        c.dispatch(&kernel, &[("from", Binding::Buffer(from.clone())), ("o", Binding::Buffer(to.clone()))], [0; 3], [1; 3])?;
+        c.copy_buffer(&to, &back)
+    });
+    let read = back.read().unwrap();
+    for (n, got) in read.chunks(64).enumerate() {
+        let got: Vec<u32> = got.as_chunks().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+        let want = [&rows[order[n] as usize][..], &[0, 5 + order[n] % 4, 9]].concat();
+        assert_eq!(got, want, "row {}", order[n]);
+    }
+
+    // another number in a table is another shader, though the program does not hold the numbers any more
+    let other = compile(&text.replacen("uint4(0, 77,", "uint4(0, 78,", 1));
+    assert!(other.tables != shader.tables && other.hash != shader.hash);
+    let small = compile("static const uint T[4] = { 5, 6, 7, 8 }; RWStructuredBuffer<uint> o;\n[shader(\"compute\")] [numthreads(1, 1, 1)] void main(uint3 i : SV_DispatchThreadID) { o[i.x] = T[i.x & 3]; }");
+    assert!(small.tables.is_none());
+}
