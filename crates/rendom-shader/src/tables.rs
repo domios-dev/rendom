@@ -7,9 +7,10 @@
 use crate::{Layout, ParamKind};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-/// Tables from this size on, in bytes. Read in a loop, a buffer is five to ten times faster here already. Smaller ones
-/// stay in the program: they cost little, and those of the engine itself (128 bytes at most) keep the code they had.
-const LARGE: usize = 256;
+/// Tables from this size on, in bytes. A buffer is faster from 64 bytes on, but the driver knows the numbers of a table in
+/// the program and may round what is made of them another way: a film's row of 230 floats, blended with `lerp`, changed
+/// the last bit of five pixels. Small ones cost little, so they keep the program they had.
+const LARGE: usize = 1024;
 
 const NAMES: std::ops::RangeInclusive<u32> = 5..=6;
 const EXTENDED: u32 = 12;
