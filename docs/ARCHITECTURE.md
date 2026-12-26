@@ -88,7 +88,7 @@ rendom-cli: rendom-core rendom-files rendom-form rendom-scene rendom-motion rend
 | Repeat frame (same shader binary, driver, GPU) | bit-identical |
 | Reference pictures | small threshold in `rendom-check` (driver updates may shift pixels) |
 
-## 3. The five items of the council
+## 3. The five plain contracts
 
 1. **Name and id:** `Name` is lowercase with dots (`tower.hit`); objects and groups share one namespace. Unfolded part/repeat members use `/` (`west_tower/roof`, `tower/3`); raw scene text forbids `/` (`scene.stroke_name`), shaders rewrite `/` to `_part_` (`OBJECT_TOWER_part_3`). `Name::object_id()` hashes the name alone (0 = background), so adding/moving objects preserves ids; collisions fail with `scene.id_twice`. Each piece carries `object` and per-object `id`.
 2. **Size:** `Object` stores `size`, `class`, `size_reason`; `Group` stores `scale`. Validated only in `rendom-layout`.
