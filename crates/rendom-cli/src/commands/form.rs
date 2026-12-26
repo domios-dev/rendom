@@ -456,8 +456,19 @@ fn answer(words: &Words) -> Answer {
         None => (Vec::new(), None, None),
     };
     let adaptive = !views.is_empty();
-    let cell = words.number("--cell")?.unwrap_or(if adaptive { 0.004 } else { longest / 200.0 });
+    let min_cell = words.number("--cell")?.unwrap_or(if adaptive { 0.004 } else { longest / 200.0 });
     let max_cell = 2.048;
+    // In --for mode, never use a cell floor or simplification tolerance finer than the smallest camera-requested cell
+    // anywhere in the box: distant forms keep their pixel-sized cell and keep = 0.1 * cell (0.05 px) instead of 0.4 mm.
+    let cell = if adaptive {
+        spaces
+            .iter()
+            .map(|[low, high]| rendom_form::want_of(&views, *low, *high, min_cell, max_cell))
+            .fold(max_cell, f32::min)
+            .max(min_cell)
+    } else {
+        min_cell
+    };
     let options = Options {
         cell,
         fine: if adaptive { cell } else { words.number("--fine")?.unwrap_or(0.25 * cell) },

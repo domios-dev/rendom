@@ -128,25 +128,20 @@ pub(crate) fn measure(form: &mut dyn Form, mesh: &Mesh, surface: &Surface, optio
     })
 }
 
-/// Finds the nearest triangle, within the side of a box and a little more.
+/// Finds the nearest triangle across both fine and coarse adaptive scales in O(1) buckets per level.
 pub(crate) struct Near<'a> {
     mesh: &'a Mesh,
     side: f32,
-    boxes: HashMap<[i32; 3], Vec<u32>>,
-    /// Coarse grid for large simplified flat triangles so they never blow up the fine grid or scan linearly.
-    coarse_side: f32,
-    coarse: HashMap<[i32; 3], Vec<u32>>,
+    /// Power-of-4 stepped grids: each triangle sits in the smallest level with `extent <= 2 * step`,
+    /// so every bucket at every scale holds O(1) triangles even on multi-scale adaptive meshes.
+    levels: Vec<(f32, HashMap<[i32; 3], Vec<u32>>)>,
 }
 
 impl<'a> Near<'a> {
     pub(crate) fn new(mesh: &'a Mesh, side: f32) -> Self {
         let side = side.max(1e-6);
-        let [mlow, mhigh] = mesh.space();
-        let longest = (0..3).map(|i| (mhigh[i] - mlow[i]).max(0.0)).fold(0.0f32, f32::max);
-        let coarse_side = (longest / 16.0).max(16.0 * side);
-        let mut boxes: HashMap<[i32; 3], Vec<u32>> = HashMap::new();
-        let mut coarse: HashMap<[i32; 3], Vec<u32>> = HashMap::new();
-        let insert_into = |grid: &mut HashMap<[i32; 3], Vec<u32>>, step: f32, low: Vec3, high: Vec3, n: u32| {
+        let mut levels: Vec<(f32, HashMap<[i32; 3], Vec<u32>>)> = Vec::new();
+        let insert = |grid: &mut HashMap<[i32; 3], Vec<u32>>, step: f32, low: Vec3, high: Vec3, n: u32| {
             let [lo, hi] = [low, high].map(|at| at.map(|x| (x / step).floor() as i32));
             for x in lo[0]..=hi[0] {
                 for y in lo[1]..=hi[1] {
@@ -160,91 +155,81 @@ impl<'a> Near<'a> {
             }
         };
         for (n, corners) in mesh.corners.iter().enumerate() {
-            let three = corners.map(|corner| mesh.places[corner as usize]);
-            let [a, b, c] = three;
+            let [a, b, c] = corners.map(|corner| mesh.places[corner as usize]);
             let low: Vec3 = std::array::from_fn(|i| a[i].min(b[i]).min(c[i]));
             let high: Vec3 = std::array::from_fn(|i| a[i].max(b[i]).max(c[i]));
-            if (0..3).any(|i| high[i] - low[i] > 8.0 * side) {
-                insert_into(&mut coarse, coarse_side, low, high, n as u32);
-                continue;
+            let extent = (0..3).map(|i| high[i] - low[i]).fold(0.0f32, f32::max);
+            let mut k = 0usize;
+            let mut step = side;
+            while extent > 2.0 * step && k < 12 {
+                k += 1;
+                step *= 4.0;
             }
-            let mut open = vec![(three, 0u8)];
-            while let Some(([a, b, c], depth)) = open.pop() {
-                let low: Vec3 = std::array::from_fn(|i| a[i].min(b[i]).min(c[i]));
-                let high: Vec3 = std::array::from_fn(|i| a[i].max(b[i]).max(c[i]));
-                if depth < 2 && (0..3).any(|i| high[i] - low[i] > 2.0 * side) {
-                    let half = |a: Vec3, b: Vec3| scale(add(a, b), 0.5);
-                    let (ab, bc, ca) = (half(a, b), half(b, c), half(c, a));
-                    open.extend([
-                        ([a, ab, ca], depth + 1),
-                        ([ab, b, bc], depth + 1),
-                        ([ca, bc, c], depth + 1),
-                        ([ab, bc, ca], depth + 1),
-                    ]);
-                    continue;
-                }
-                insert_into(&mut boxes, side, low, high, n as u32);
+            while levels.len() <= k {
+                let s = side * 4.0f32.powi(levels.len() as i32);
+                levels.push((s, HashMap::new()));
             }
+            insert(&mut levels[k].1, step, low, high, n as u32);
         }
-        Self { mesh, side, boxes, coarse_side, coarse }
+        levels.retain(|(_, map)| !map.is_empty());
+        Self { mesh, side, levels }
     }
 
     fn distance(&self, place: Vec3) -> f32 {
-        let around = (0..27).map(|n| [n % 3 - 1, n / 3 % 3 - 1, n / 9 - 1]);
-        let far = |face| to_triangle(place, self.places_of(face)).0;
-        self.faces(place, around).map(far).fold(2.0 * self.side, f32::min)
+        let mut best = 2.0 * self.side;
+        self.visit_within(place, 2.0 * self.side, |face| {
+            let d = to_triangle(place, self.places_of(face)).0;
+            if d < best {
+                best = d;
+            }
+        });
+        best
     }
 
     /// How well a normal at this place is found on a triangle that is no farther than `within`: the cosine of the angle
     /// between them, the best of all. A triangle that looks the
     /// other way does not count.
     pub(crate) fn likeness(&self, place: Vec3, normal: Vec3, within: f32) -> f32 {
-        // the box of the place, and those that begin within reach
-        let at = place.map(|x| x / self.side);
-        let reach = within / self.side;
-        let around = (0..27).map(|n| [n % 3 - 1, n / 3 % 3 - 1, n / 9 - 1]).filter(move |to| {
-            (0..3).all(|i| match to[i] {
-                -1 => at[i] - at[i].floor() < reach,
-                1 => at[i].ceil() - at[i] < reach,
-                _ => true,
-            })
-        });
-        let one = |face: u32| {
+        let mut best = -1.0f32;
+        self.visit_within(place, within, |face| {
             let three = self.places_of(face);
             let (far, share) = to_triangle(place, three);
             let [a, b, c] = three;
             let flat = cross(sub(b, a), sub(c, a));
             if far > within || dot(flat, normal) < 0.5 * dot(flat, flat).sqrt() {
-                return -1.0;
+                return;
             }
             let own = self.mesh.corners[face as usize].map(|corner| self.mesh.normals[corner as usize]);
             let own = (0..3).fold([0.0; 3], |sum, i| add(sum, scale(own[i], share[i])));
-            dot(own, normal) / dot(own, own).sqrt().max(1e-6)
-        };
-        self.faces(place, around).map(one).fold(-1.0, f32::max)
+            let like = dot(own, normal) / dot(own, own).sqrt().max(1e-6);
+            if like > best {
+                best = like;
+            }
+        });
+        best
     }
 
     fn places_of(&self, face: u32) -> [Vec3; 3] {
         self.mesh.corners[face as usize].map(|corner| self.mesh.places[corner as usize])
     }
 
-    /// The triangles in some boxes around that of the place, plus nearby coarse triangles.
-    fn faces(&self, place: Vec3, around: impl Iterator<Item = [i32; 3]>) -> impl Iterator<Item = u32> {
-        let at = place.map(|x| (x / self.side).floor() as i32);
-        let fine = around
-            .flat_map(move |to| self.boxes.get(&std::array::from_fn(|i| at[i] + to[i])).into_iter().flatten().copied());
-        let cat = place.map(|x| (x / self.coarse_side).floor() as i32);
-        let coarse_around = (0..27).map(|n| [n % 3 - 1, n / 3 % 3 - 1, n / 9 - 1]);
-        let coarse = (!self.coarse.is_empty()).then(|| {
-            coarse_around.flat_map(move |to| {
-                self.coarse
-                    .get(&std::array::from_fn(|i| cat[i] + to[i]))
-                    .into_iter()
-                    .flatten()
-                    .copied()
-            })
-        });
-        fine.chain(coarse.into_iter().flatten())
+    /// Visits every triangle whose AABB overlaps `[place - within, place + within]`.
+    fn visit_within(&self, place: Vec3, within: f32, mut f: impl FnMut(u32)) {
+        for (step, map) in &self.levels {
+            let lo = place.map(|x| ((x - within) / *step).floor() as i32);
+            let hi = place.map(|x| ((x + within) / *step).floor() as i32);
+            for x in lo[0]..=hi[0] {
+                for y in lo[1]..=hi[1] {
+                    for z in lo[2]..=hi[2] {
+                        if let Some(list) = map.get(&[x, y, z]) {
+                            for &face in list {
+                                f(face);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -271,5 +256,49 @@ fn to_triangle(p: Vec3, [a, b, c]: [Vec3; 3]) -> (f32, [f32; 3]) {
         (bc.0, [0.0, 1.0 - bc.1, bc.1])
     } else {
         (ca.0, [ca.1, 0.0, 1.0 - ca.1])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn near_handles_multiscale_adaptive_triangles_fast_and_exact() {
+        let mut places = Vec::new();
+        let mut normals = Vec::new();
+        let mut corners = Vec::new();
+        let mut push_tri = |a: Vec3, b: Vec3, c: Vec3| {
+            let base = places.len() as u32;
+            places.extend([a, b, c]);
+            normals.extend([[0.0, 0.0, 1.0]; 3]);
+            corners.push([base, base + 1, base + 2]);
+        };
+        // Mix fine 8 mm, medium 120 mm, and coarse 2.0 m triangles across a 40 m span
+        for i in 0..2000 {
+            let x = (i % 100) as f32 * 0.01;
+            let y = (i / 100) as f32 * 0.01;
+            push_tri([x, y, 0.0], [x + 0.008, y, 0.0], [x, y + 0.008, 0.0]);
+        }
+        for i in 0..2000 {
+            let x = 2.0 + (i % 100) as f32 * 0.15;
+            let y = (i / 100) as f32 * 0.15;
+            push_tri([x, y, 0.0], [x + 0.12, y, 0.0], [x, y + 0.12, 0.0]);
+        }
+        for i in 0..500 {
+            let x = 20.0 + (i % 25) as f32 * 2.1;
+            let y = (i / 25) as f32 * 2.1;
+            push_tri([x, y, 0.0], [x + 2.0, y, 0.0], [x, y + 2.0, 0.0]);
+        }
+        let mesh = Mesh { places, normals, colours: Vec::new(), patterns: Vec::new(), corners, cut: Vec::new() };
+        let near = Near::new(&mesh, 0.016);
+        assert!(near.levels.len() >= 3, "expected >=3 scale levels, got {}", near.levels.len());
+        // Check exact likeness & distance across all 3 scales
+        for probe in [[0.502, 0.052, 0.001], [5.04, 0.34, 0.001], [24.5, 4.5, 0.001]] {
+            let got = near.likeness(probe, [0.0, 0.0, 1.0], 0.005);
+            assert!(got > 0.999, "missed triangle at {probe:?}: got {got}");
+            let d = near.distance(probe);
+            assert!((d - 0.001).abs() < 1e-4, "wrong distance at {probe:?}: {d}");
+        }
     }
 }
