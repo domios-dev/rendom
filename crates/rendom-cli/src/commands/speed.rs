@@ -55,7 +55,7 @@ const GRAIN: f32 = 3.5;
 pub const COMMANDS: &[Command] = &[Command {
     path: &["speed"],
     topic: "speed",
-    summary: "Where the time of a film goes and what gains most, by trying it.",
+    summary: "Where frame time goes and what gains most (tries on a copy; leaves scene.json untouched).",
     usage: "rendom speed [--dry-run] [--budget TIME] [--quality draft|look|final] [--scene FILE] [--time FILE]",
     args: &[
         Arg {
@@ -72,7 +72,7 @@ pub const COMMANDS: &[Command] = &[Command {
             required: false,
             unit: "0.5s or 500ms per GPU frame",
             default: "none",
-            about: "Find fixed clip samples fitting TIME without visible grain; prints the exact render command.",
+            about: "Find fixed clip samples fitting TIME without visible grain; leaves scene.json untouched and prints the exact render command.",
         },
         Arg {
             name: "--quality",
@@ -80,7 +80,7 @@ pub const COMMANDS: &[Command] = &[Command {
             required: false,
             unit: "draft, look or final",
             default: Quality::FILM,
-            about: "Try it for this quality; what gains most may differ.",
+            about: "Quality to measure (default final takes a few minutes; run --dry-run to preview first).",
         },
         SCENE,
         TIME,
@@ -88,7 +88,7 @@ pub const COMMANDS: &[Command] = &[Command {
     example: Example {
         command: "rendom speed --dry-run",
         needs_gpu: false,
-        expect: "data.would_try (change, command, trade-off). Without --dry-run: data.says (<=5 lines) and data.tried.",
+        expect: "data.would_try (change, command, trade-off). Without --dry-run: leaves scene.json untouched (tries changes on a copy), returns data.says (<=5 lines) and data.tried (every individually measured change).",
     },
     errors: &[
         ErrorDoc {
@@ -690,6 +690,28 @@ fn keep_to(budget: f64, bench: Bench, scene: &Scene, named: &str, words: &Words)
     Err(budget_refused(budget, now, ms, samples, full, first, enough_samples, seen, lowest, render(enough_samples)))
 }
 
+/// Human-readable summary of a picture difference for stderr progress logs.
+fn format_apart(apart: Apart) -> String {
+    format!(
+        "diff {:.2}/255, noise {:.2}/255 at {}, seen={}",
+        apart.by,
+        apart.noise,
+        place(apart.at),
+        apart.seen
+    )
+}
+
+/// Rough wall-time estimate (ms) for `rendom speed` given an estimated single-frame GPU time at target quality.
+fn estimate_speed_ms(frame_ms: f64, frames: usize, change_count: usize, has_field: bool) -> f64 {
+    let finalists = FINALISTS.min(change_count);
+    let draws = (4 + FINER as usize) * frames
+        + 4 * change_count
+        + 2 * frames * (1 + TURNS) * finalists
+        + FINER as usize * frames * finalists
+        + usize::from(has_field) * 2 * frames * (1 + TURNS);
+    frame_ms.max(0.0) * draws as f64
+}
+
 /// Hours, minutes or seconds, whatever one says.
 fn long(ms: f64) -> String {
     let s = ms / 1000.0;
@@ -804,7 +826,25 @@ fn answer(words: &Words) -> Answer {
     }
     drop(probe);
     let frames = stand_for_all(probes.clone(), TRIED);
-    log("speed", format!("frames {frames:?} stand for {total}; {} changes to try", changes.len()));
+    let chosen_rough = frames
+        .iter()
+        .map(|f| probes.iter().find(|p| p.0 == *f).map_or(0.0, |p| p.1))
+        .sum::<f64>()
+        / frames.len().max(1) as f64;
+    let rough_px = f64::from(rough.size[0]) * f64::from(rough.size[1]);
+    let target_px = f64::from(quality.size[0]) * f64::from(quality.size[1]);
+    let est_frame_ms = chosen_rough
+        * (target_px / rough_px.max(1.0))
+        * (f64::from(quality.samples) / f64::from(rough.samples.max(1)));
+    let est_ms = estimate_speed_ms(est_frame_ms, frames.len(), changes.len(), without_the_field_plain(scene).is_some());
+    log(
+        "speed",
+        format!(
+            "frames {frames:?} stand for {total}; {} changes to try (est. ~{})",
+            changes.len(),
+            long(est_ms)
+        ),
+    );
 
     // the film as it is: its passes, and how much its noise alone moves the picture
     let bench = Bench { gpu: &gpu, time: &time, folder, quality: &quality, frames: &frames };
@@ -867,7 +907,7 @@ fn answer(words: &Words) -> Answer {
         if let Some([old, new]) = errors {
             apart.seen = new > old;
         }
-        log("speed", format!("{}: {} less, {apart:?}", change.what, percent(trial.gain())));
+        log("speed", format!("{}: {} less, {}", change.what, percent(trial.gain()), format_apart(apart)));
         tried.push((*change, trial, apart, errors));
     }
     let field = without_the_field(scene, &time, folder);
@@ -1357,5 +1397,15 @@ mod tests {
         assert!(!one((5, 13), 1.5).seen);
         assert!(old.apart(&picture(&|_, y| if y >= 12 { 1.5 } else { 0.0 }), &noise, 1.0).seen);
         assert!(!old.apart(&old, &noise, 1.0).seen);
+    }
+
+    #[test]
+    fn stderr_progress_and_duration_estimate_are_human_readable() {
+        let line = format_apart(Apart { by: 1.0106993, noise: 0.14630212, at: [0.48, 0.93], seen: false });
+        assert!(!line.contains("Apart"), "{line}");
+        assert_eq!(line, "diff 1.01/255, noise 0.15/255 at 48 % across, 93 % down, seen=false");
+        let est = estimate_speed_ms(1000.0, 3, 6, false);
+        assert!(est > 150_000.0 && est < 250_000.0, "est={est}");
+        assert!(estimate_speed_ms(1000.0, 3, 6, true) > est);
     }
 }

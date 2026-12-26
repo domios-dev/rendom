@@ -150,7 +150,7 @@ const FRAME_ARGS: &[Arg] = &[
         required: false,
         unit: "path (.png)",
         default: "out/f_NNNNN.png",
-        about: "Output path (creates parents; extension must match quality). Supports {frame} and {scene} (quote in shells); multiple scenes default to out/SCENE_NNNNN.png.",
+        about: "Output path (creates parents; extension must match quality). Supports {frame} (5 zero-padded digits, e.g. 00377) and {scene} (quote in shells); multiple scenes default to out/SCENE_NNNNN.png.",
     },
     Arg {
         name: "--linear",

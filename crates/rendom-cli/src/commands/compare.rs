@@ -24,7 +24,7 @@ type Answer = Result<(Value, Vec<String>), Error>;
 pub const COMMANDS: &[Command] = &[Command {
     path: &["compare"],
     topic: "sheets",
-    summary: "Compare two revisions, variants, qualities or PNGs side by side.",
+    summary: "Compare two revisions, variants, qualities, or PNGs (PNGs run on CPU).",
     usage: "rendom compare A B [--at T] [--fit] [--quality NAME] [--samples N] [--gain F] [--out FILE] [--scene FILE] [--time FILE]",
     args: &[
         Arg {
@@ -49,7 +49,7 @@ pub const COMMANDS: &[Command] = &[Command {
             required: false,
             unit: "frame (20f), seconds (1.5), or strike",
             default: "required unless both are .png",
-            about: "Moment to draw A and B.",
+            about: "Moment to draw A and B (omit for two PNGs, which compare on CPU with no GPU).",
         },
         Arg {
             name: "--fit",
