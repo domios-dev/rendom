@@ -41,6 +41,12 @@
     "height": 384,
     "width": 540
   },
+  "film": {
+    "bytes": 45027,
+    "example_sha256": "cae82523f484843593f4b8cb19f061cab1c369d801db47e0e41c1f77b3fdde62",
+    "height": 332,
+    "width": 187
+  },
   "finish": {
     "bytes": 61412,
     "example_sha256": "81eea97d60cbc051f151db5ed00c30175022468c2beeed08c3df25449fcfe7b7",

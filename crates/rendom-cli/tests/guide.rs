@@ -289,6 +289,7 @@ fn overview_fits_one_screen_and_names_capabilities_steps_and_topics() {
         assert!(out.stdout.contains("rendom frame"), "{args:?}");
         for topic in [
             "start",
+            "film",
             "scene",
             "sizes",
             "places",
