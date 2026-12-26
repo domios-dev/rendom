@@ -766,6 +766,7 @@ fn finish_shot(
         picture,
         report,
         rays,
+        focus_off,
         ..
     } = drawn;
     // Free the float32 layers before packing and re-reading the file.
@@ -827,6 +828,10 @@ fn finish_shot(
     }
     if let Some(linear_path) = &shot.linear {
         data["linear"] = json!(shown(linear_path));
+    }
+    if let Some(reason) = focus_off {
+        log("speed", reason.to_owned());
+        data["focus_off"] = json!(reason);
     }
     Ok(Some(data))
 }

@@ -1,5 +1,6 @@
 // The surface at each hit, one pass for each family of looks. A pixel without a hit keeps what it had; nobody reads it.
 #include "named.slang"
+#include "slots.slang"
 #if MESHES
 #include "mesh_skin.slang"
 StructuredBuffer<Named> part_named;
@@ -105,6 +106,7 @@ void paint_over(inout Shown s, Hit h, float pixel) {}
 void main(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= frame.size)) return;
+    if (slot_empty(id.xy)) return;
     uint at = index_of(id.xy);
     // most pixels end here: ask only for what decides that
     if (rays[at].farthest <= 0.0 || hits[at].distance < 0.0) return;

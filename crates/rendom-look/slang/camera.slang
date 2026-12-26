@@ -19,13 +19,18 @@ float tent(float u) { return u < 0.5 ? sqrt(2.0 * u) - 1.0 : 1.0 - sqrt(2.0 - 2.
 void main(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= frame.size)) return;
+    uint at = index_of(id.xy);
+    if (slot_empty(id.xy))
+    {
+        rays[at] = { float3(0.0), 0.0, float3(0, 0, 1), 0.0 };
+        return;
+    }
     uint2 pixel = pixel_of(id.xy);
     float2 u = even(pixel, PAIR_PIXEL);
     float2 screen = (float2(pixel) + 0.5 + 0.6 * float2(tent(u.x), tent(u.y))) / float2(frame.size);
     float3 way = frame.middle + frame.right * (2.0 * screen.x - 1.0) + frame.up * (1.0 - 2.0 * screen.y);
     float2 spot = frame.lens * on_disc(even(pixel, PAIR_LENS));
     float3 lens = normalize(frame.right) * spot.x + normalize(frame.up) * spot.y;
-    uint at = index_of(id.xy);
     // what is remembered needs no ray, and nothing is done for it in any later pass; only the fog still asks where it would go
     bool known = frame.memory == MEMORY_READ && is_kept(memory[at]);
     rays[at] = { frame.eye + lens, known ? 0.0 : FARTHEST, normalize(way * frame.focus - lens), 0.0 };

@@ -146,6 +146,13 @@ impl<'a> Renderer<'a> {
         }
     }
 
+    /// Sets the number of initial samples per pixel before adaptive stopping (at least 2).
+    pub fn set_focus_first(&mut self, first: u32) {
+        if let Own::Full(own) = &mut self.0 {
+            own.set_focus_first(first);
+        }
+    }
+
     /// What the bake takes on the card, in bytes.
     pub fn baked_bytes(&self) -> u64 {
         match &self.0 {

@@ -78,6 +78,7 @@ fn make_drawn(noisy: bool) -> Drawn {
         },
         rays: Default::default(),
         remembered: Default::default(),
+        focus_off: None,
     }
 }
 

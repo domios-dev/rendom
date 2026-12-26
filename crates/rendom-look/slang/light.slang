@@ -112,6 +112,7 @@ void shine_on(uint at, float3 c)
 void main(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= frame.size)) return;
+    if (slot_empty(id.xy)) return;
     uint2 pixel = pixel_of(id.xy);
     uint at = index_of(id.xy), first = at * frame.places;
     if (rays[at].farthest <= 0.0) return;
