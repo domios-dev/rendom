@@ -196,11 +196,16 @@ pub(crate) fn with_normals(form: &mut dyn Form, surface: &Surface, cell: f32) ->
         let normal = cross(sub(b, a), sub(c, a));
         faces.push(unit(normal));
         areas.push(0.5 * dot(normal, normal).sqrt());
+        let cell_here = if surface.sizes.is_empty() {
+            cell
+        } else {
+            corners.iter().map(|i| surface.sizes[*i as usize]).fold(f32::MAX, f32::min)
+        };
         let middle = scale(add(a, add(b, c)), 1.0 / 3.0);
         for at in [a, b, c] {
             let way = sub(middle, at);
             let long = dot(way, way).sqrt();
-            into.push(add(at, scale(way, (0.35 * cell / long.max(1e-9)).min(0.6))));
+            into.push(add(at, scale(way, (0.35 * cell_here / long.max(1e-9)).min(0.6))));
         }
     }
     let flat: Vec<Vec3> = faces.iter().flat_map(|flat| [*flat; 3]).collect();

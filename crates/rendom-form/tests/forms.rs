@@ -344,3 +344,116 @@ fn a_chamfered_box_keeps_sharp_creases() {
     println!("intersecting blades: {} tris, bad vertical/chamfer area={:.3}%", mesh.corners.len(), 100.0 * vert_bad / vert_all);
     assert!(vert_bad < 0.005 * vert_all, "{:.3}% of vertical/chamfer faces have a blended normal", 100.0 * vert_bad / vert_all);
 }
+
+/// Camera-adaptive coarse-to-fine octree: a flat slab stops coarse while a 1 px joint is never lost at any offset.
+/// Also tests a 0.6 px joint and verifies flat areas use far fewer cells than a uniform fine grid.
+#[test]
+fn camera_adaptive_keeps_a_one_pixel_joint() {
+    let view = View::new([0.0, 0.0, 3.0], [0.0, 18.0, 0.0], 45.0, 1080.0 / 1920.0, [0.0, 0.0], 1920).unwrap();
+    // At (0, 18, 0), distance is hypot(18, 3) = 18.25 m -> 1 px ~ 7.87 mm, half-pixel ~ 3.94 mm
+    let px = (18.0f32.hypot(3.0)) * view.pixel_at_one;
+    let w_one = px;
+    let w_sub = 0.6 * px;
+    let depth = 0.04f32;
+
+    // Test 5 offsets spanning a full 8*want (~32 mm) coarse cell
+    let mut sub_found = 0usize;
+    for step in 0..5 {
+        let off = step as f32 * 0.007;
+        let y1 = 18.0 + off;
+        let y2 = 18.5 + off;
+        let mut form = plain(|p| {
+            // Flat slab: x in [-0.45, 0.45], y in [17.0, 19.6], z in [-0.25, 0.0]
+            let slab = (p[0].abs() - 0.45).max((p[1] - 18.3).abs() - 1.3).max((p[2] + 0.125).abs() - 0.125);
+            // Cut two sharp rectangular transverse grooves into the top face z = 0
+            let g1 = (p[1] - y1).abs() - 0.5 * w_one;
+            let g2 = (p[1] - y2).abs() - 0.5 * w_sub;
+            let groove1 = g1.max(-depth - p[2]);
+            let groove2 = g2.max(-depth - p[2]);
+            slab.max(-groove1).max(-groove2)
+        });
+        let options = Options {
+            cell: 0.004,
+            max_cell: 0.512,
+            views: vec![view],
+            keep: 0.0005,
+            probes: 4_000,
+            ..Options::new(0.004)
+        };
+        let baked = bake(&mut form, [[-0.55, 16.9, -0.35], [0.55, 19.7, 0.1]], &options, &mut |s| println!("  {s}")).unwrap();
+        let mesh = &baked.mesh;
+        assert_eq!(mesh.open_edges(), 0, "offset {step}: mesh has open edges");
+
+        // Check Joint 1 (1.0 px) and Joint 2 (0.6 px) by exact vertical ray-triangle height at 6 X positions
+        // (checking triangles, not vertices, because flat simplification turns a straight groove floor into long quads).
+        let height_at = |x: f32, y: f32| -> f32 {
+            let mut top_z = f32::NEG_INFINITY;
+            for &[ia, ib, ic] in &mesh.corners {
+                let [a, b, c] = [ia, ib, ic].map(|i| mesh.places[i as usize]);
+                let det = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+                if det.abs() < 1e-10 {
+                    continue;
+                }
+                let u = ((x - a[0]) * (c[1] - a[1]) - (y - a[1]) * (c[0] - a[0])) / det;
+                let v = ((b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0])) / det;
+                if u >= -1e-4 && v >= -1e-4 && u + v <= 1.0 + 1e-4 {
+                    let z = (1.0 - u - v) * a[2] + u * b[2] + v * c[2];
+                    top_z = top_z.max(z);
+                }
+            }
+            top_z
+        };
+        let mut strips_hit = 0;
+        for sx in 0..6 {
+            let xm = -0.30 + sx as f32 * 0.12;
+            if height_at(xm, y1) < -0.5 * depth {
+                strips_hit += 1;
+            }
+        }
+        let sub_hits = (0..6).filter(|&sx| height_at(-0.30 + sx as f32 * 0.12, y2) < -0.5 * depth).count();
+        if sub_hits > 0 {
+            sub_found += 1;
+        }
+        println!(
+            "offset {step} ({off:.3}m): {} tris (before {}), {:.2}M asked, 1px={strips_hit}/6, 0.6px={sub_hits}/6",
+            mesh.corners.len(),
+            baked.before,
+            baked.asked as f32 / 1e6
+        );
+        assert_eq!(strips_hit, 6, "1.0 px joint lost at offset {step} ({off:.3}m): only {strips_hit}/6 rays hit floor");
+        // Flat areas stopped coarse: far fewer pre-simplify triangles than uniform 4mm over 4.7 m^2 (~580k tris)
+        assert!(baked.before < 120_000, "too many pre-simplify triangles: {}", baked.before);
+    }
+    println!("0.6 px joint found on {sub_found}/5 offsets");
+}
+
+/// Camera-adaptive sizing gives fine cells near camera, coarser far away, and 4x coarser outside frustum (closed).
+#[test]
+fn camera_adaptive_sizes_by_distance_and_frustum() {
+    let view = View::new([0.0, 0.0, 1.0], [0.0, 10.0, 1.0], 45.0, 1080.0 / 1920.0, [0.0, 0.0], 1920).unwrap();
+    let near_in = view.want([-0.5, 5.5, 0.5], [0.5, 6.5, 1.5], 0.0005, 2.0);
+    let far_in = view.want([-0.5, 39.5, 0.5], [0.5, 40.5, 1.5], 0.0005, 2.0);
+    let near_out = view.want([9.5, 5.5, 0.5], [10.5, 6.5, 1.5], 0.0005, 2.0);
+    assert!(far_in > 5.0 * near_in, "far ({far_in}) should be much coarser than near ({near_in})");
+    // Outside frustum is 4x coarser at comparable distance
+    let dist_ratio = view.nearest_distance([9.5, 5.5, 0.5], [10.5, 6.5, 1.5]) / view.nearest_distance([-0.5, 5.5, 0.5], [0.5, 6.5, 1.5]);
+    assert!((near_out / (near_in * dist_ratio) - 4.0).abs() < 0.05, "outside ratio: {}", near_out / (near_in * dist_ratio));
+
+    // Bake an off-screen box + in-screen sphere together: both stay closed
+    let mut form = plain(|p| {
+        let s = (p[0] * p[0] + (p[1] - 6.0).powi(2) + (p[2] - 1.0).powi(2)).sqrt() - 0.5;
+        let b = (p[0] - 8.0).abs().max((p[1] - 6.0).abs()).max((p[2] - 1.0).abs()) - 0.5;
+        s.min(b)
+    });
+    let options = Options {
+        cell: 0.004,
+        max_cell: 0.512,
+        views: vec![view],
+        keep: 0.001,
+        probes: 6_000,
+        ..Options::new(0.004)
+    };
+    let baked = bake(&mut form, [[-1.0, 5.0, 0.0], [9.0, 7.0, 2.0]], &options, &mut quiet).unwrap();
+    assert_eq!(baked.mesh.open_edges(), 0);
+    assert!(baked.error.largest < 0.008, "{:?}", baked.error);
+}

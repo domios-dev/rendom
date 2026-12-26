@@ -33,12 +33,15 @@ pub fn check(words: &Words) -> Answer {
     if let Some(error) = Error::all(errors) {
         return Err(error);
     }
+    let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    let mut warnings = report.warnings;
+    warnings.extend(crate::commands::form::camera_bake_warnings(&laid.solved.scene, &strikes, folder));
     let data = json!({
         "scene": file(&path),
         "rev": read_scene_revision(&path),
         "objects": laid.solved.scene.objects.len(),
         "failed": 0,
-        "warnings": report.warnings,
+        "warnings": warnings,
         "time": match time {
             Some(_) => "read",
             None => "there is no clock.json beside the scene: rendom clock set end 65",

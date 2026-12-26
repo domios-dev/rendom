@@ -214,3 +214,67 @@ fn dust_rises_from_the_hits_of_a_bake_and_grows_old_with_it() {
     assert_eq!(again.code, 0, "{}", again.envelope);
     assert_eq!(bake(&scene, &["--dry-run"])["nothing_to_do"], true);
 }
+
+/// CPU-only (named shape `rock`, no card): `--for SCENE` records the camera in the .glb,
+/// and `rendom scene check` warns (without refusing) when the camera moves closer than half the baked distance.
+#[test]
+fn bake_form_for_scene_records_camera_and_warns_when_closer() {
+    let folder = tempfile::tempdir().unwrap();
+    let scene_path = folder.path().join("scene.json");
+    let scene_str = scene_path.to_string_lossy().into_owned();
+    let out_path = folder.path().join("meshes").join("rock.glb");
+    let out_str = out_path.to_string_lossy().into_owned();
+    let scene = json!({
+        "schema": "rendom.scene/1",
+        "name": "camtest",
+        "frame": [1080, 1920],
+        "seed": 1,
+        "objects": [{
+            "name": "rock",
+            "class": "free",
+            "size": [1.0, 1.0, 1.0],
+            "size_reason": "test",
+            "at": [0.0, 0.0, 1.0],
+            "hangs": "test",
+            "look": "plain",
+            "build": {"kind": "field", "shape": "rock"}
+        }],
+        "looks": {"plain": {"kind": "material.plain"}},
+        "shots": [{"name": "s", "from": 0, "to": 2, "camera": [{"at": 0, "pos": [0, -20, 1], "target": [0, 0, 1], "vfov": 45}]}]
+    });
+    std::fs::write(&scene_path, scene.to_string()).unwrap();
+
+    let done = run_rendom(&["bake", "form", "rock", "--scene", &scene_str, "--for", &scene_str, "--cell", "0.02", "--out", &out_str]);
+    assert_eq!(done.code, 0, "{}", done.envelope);
+    let data = &done.envelope["data"];
+    assert_eq!(data["closed"], true);
+    let near = data["camera"]["nearest_m"].as_f64().unwrap();
+    assert!(near > 18.0 && near < 21.0, "unexpected nearest_m: {near}");
+    assert_eq!(data["camera"]["height"], 1920);
+
+    // Up-to-date second run preserves camera metadata
+    let again = run_rendom(&["bake", "form", "rock", "--scene", &scene_str, "--for", &scene_str, "--cell", "0.02", "--out", &out_str]);
+    assert_eq!(again.code, 0, "{}", again.envelope);
+    assert_eq!(again.envelope["data"]["up_to_date"], true);
+    assert_eq!(again.envelope["data"]["camera"]["nearest_m"], data["camera"]["nearest_m"]);
+
+    // Wire baked mesh into scene: at original camera distance -> no mesh.camera warning
+    let mut wired: Value = serde_json::from_str(&std::fs::read_to_string(&scene_path).unwrap()).unwrap();
+    wired["objects"][0]["build"] = data["build"].clone();
+    wired["objects"][0]["size"] = data["size"].clone();
+    wired["objects"][0]["at"] = data["at"].clone();
+    std::fs::write(&scene_path, wired.to_string()).unwrap();
+
+    let ok_check = run_rendom(&["scene", "check", "--scene", &scene_str]);
+    assert_eq!(ok_check.code, 0, "{}", ok_check.envelope);
+    assert_eq!(ok_check.envelope["data"]["failed"], 0);
+    assert!(!ok_check.envelope["data"]["warnings"].to_string().contains("mesh.camera"), "{}", ok_check.envelope);
+
+    // Move camera closer than half the baked nearest distance (20 m -> 6 m): warns, does NOT refuse
+    change(&scene_str, "/shots/0/camera/0/pos/1", json!(-6));
+    let close_check = run_rendom(&["scene", "check", "--scene", &scene_str]);
+    assert_eq!(close_check.code, 0, "{}", close_check.envelope);
+    assert_eq!(close_check.envelope["data"]["failed"], 0);
+    let warns = close_check.envelope["data"]["warnings"].to_string();
+    assert!(warns.contains("mesh.camera") && warns.contains("baked for another camera"), "{warns}");
+}

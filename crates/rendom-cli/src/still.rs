@@ -360,6 +360,9 @@ fn draw_scene(
             .unwrap_or_default();
         log("shader", format!("warning: {place}{}", warning.message));
     }
+    for warning in crate::commands::form::camera_bake_warnings(&read.loaded.scene, &read.time.time.strikes, film.folder) {
+        log("mesh", format!("warning: {}", warning.message));
+    }
     if read.shots.len() == 1 {
         // there is no next frame that could use it
         renderer.remember(0);

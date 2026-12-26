@@ -701,6 +701,9 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
             .unwrap_or_default();
         log("shader", format!("warning: {place}{}", warning.message));
     }
+    for warning in crate::commands::form::camera_bake_warnings(scene, &time.strikes, folder) {
+        log("mesh", format!("warning: {}", warning.message));
+    }
     if !asked.memory {
         renderer.remember(0);
     }

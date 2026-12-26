@@ -7,13 +7,13 @@ use crate::commands::{log, shown};
 use crate::load;
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use rendom_core::math::{Vec3, add, scale, sub};
-use rendom_core::{Digest, Envelope, Error, Failure, Name, Tick};
-use rendom_form::{Baked, Extras, Forms, Mesh, Options, Said, bake_all, write_glb};
+use rendom_core::{Digest, Envelope, Error, Failure, Name, Strikes, TICKS_PER_SECOND, Tick};
+use rendom_form::{Baked, Extras, Forms, Mesh, Options, Said, View, bake_all, nearest_of, write_glb};
 use rendom_kit::Shape;
 use rendom_layout::nearest_names;
 use rendom_render::field::{Field, Moment, Paint};
 use rendom_render::{Film, shaders::files_now};
-use rendom_scene::{Build, OBJECT_RELATION_KEYS, Object, Scene, state_at};
+use rendom_scene::{Build, OBJECT_RELATION_KEYS, Object, Scene, WorldBox, state_at};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -22,13 +22,13 @@ use std::time::Instant;
 type Answer = Result<(Value, Vec<String>), Error>;
 
 /// The way of baking. Another number makes every file on disk out of date.
-const WAY: u32 = 7;
+const WAY: u32 = 8;
 
 pub const COMMANDS: &[Command] = &[Command {
     path: &["bake", "form"],
     topic: "shapes",
     summary: "Turn a distance form into triangles, once.",
-    usage: "rendom bake form NAME [--cell M] [--fine M] [--keep M] [--turn DEGREES] [--at T | --frames A..B] [--function FILE] [--box X,Y,Z,X,Y,Z] [--colour] [--out FILE] [--again] [--scene FILE] [--time FILE]",
+    usage: "rendom bake form NAME [--cell M] [--fine M] [--for FILE] [--keep M] [--turn DEGREES] [--at T | --frames A..B] [--function FILE] [--box X,Y,Z,X,Y,Z] [--colour] [--out FILE] [--again] [--scene FILE] [--time FILE]",
     args: &[
         Arg {
             name: "<name>",
@@ -53,6 +53,14 @@ pub const COMMANDS: &[Command] = &[Command {
             unit: "metres",
             default: "a quarter of the cell",
             about: "Side of a cell where a wall is thin, or an edge is off by more than --keep; as large as the cell: none.",
+        },
+        Arg {
+            name: "--for",
+            value: "SCENE",
+            required: false,
+            unit: "a scene file",
+            default: "none",
+            about: "Size cells by this scene's camera path (half a pixel at nearest distance, 4x coarser outside the frame); --cell sets the finest floor (default 0.004 m).",
         },
         Arg {
             name: "--keep",
@@ -377,10 +385,37 @@ fn answer(words: &Words) -> Answer {
         })
         .collect::<Result<_, Error>>()?;
     let longest = spaces.iter().map(|[low, high]| (0..3).map(|i| high[i] - low[i]).fold(0.0, f32::max)).fold(0.0, f32::max);
-    let cell = words.number("--cell")?.unwrap_or(longest / 200.0);
+    let for_path = words.get("--for").map(PathBuf::from);
+    let for_loaded = match &for_path {
+        Some(fp) if *fp != path => {
+            let strikes = words.strikes()?;
+            Some(load::scene(fp, || Ok(strikes.clone()))?)
+        }
+        _ => None,
+    };
+    let (views, cam_height, cam_scene_label) = match &for_path {
+        Some(fp) => {
+            let cam_scene = for_loaded.as_ref().map_or(scene, |l| &l.scene);
+            let (views, height) = views_of_scene(cam_scene, &time.strikes);
+            if views.is_empty() {
+                return Err(refused(
+                    "form.no_camera",
+                    format!("{} has no valid camera views for --for", shown(fp)),
+                    "add a shot with camera keys to that scene, or pass --cell M instead",
+                ));
+            }
+            (views, Some(height), Some(shown(fp)))
+        }
+        None => (Vec::new(), None, None),
+    };
+    let adaptive = !views.is_empty();
+    let cell = words.number("--cell")?.unwrap_or(if adaptive { 0.004 } else { longest / 200.0 });
+    let max_cell = 2.048;
     let options = Options {
         cell,
-        fine: words.number("--fine")?.unwrap_or(0.25 * cell),
+        fine: if adaptive { cell } else { words.number("--fine")?.unwrap_or(0.25 * cell) },
+        max_cell,
+        views,
         keep: words.number("--keep")?.unwrap_or(0.1 * cell),
         turn: words.number("--turn")?.unwrap_or(4.0),
         // many frames of one form share the work of the measure
@@ -395,7 +430,12 @@ fn answer(words: &Words) -> Answer {
         What::Function(file) => json!([slang_path(file), name]),
     };
     let coloured = words.has("--colour");
-    let follows = json!([WAY, coloured, object, spaces, [options.cell, options.fine, options.keep, options.turn], ticks.iter().map(|t| t.0).collect::<Vec<_>>(), states]);
+    let view_stamp: Vec<[f32; 9]> = options
+        .views
+        .iter()
+        .map(|v| [v.pos[0], v.pos[1], v.pos[2], v.forward[0], v.forward[1], v.forward[2], v.tan_half_x, v.tan_half_y, v.pixel_at_one])
+        .collect();
+    let follows = json!([WAY, coloured, object, spaces, [options.cell, options.fine, options.max_cell, options.keep, options.turn], view_stamp, ticks.iter().map(|t| t.0).collect::<Vec<_>>(), states]);
     let stamp = |files: &[(String, Digest)]| {
         let files: Vec<_> = files.iter().filter(|(name, _)| !name.contains("rendom_form_")).collect();
         Digest::of(json!([follows, files]).to_string().as_bytes()).to_string()
@@ -406,8 +446,10 @@ fn answer(words: &Words) -> Answer {
         let names = old["files"].as_array().into_iter().flatten().filter_map(|name| name.as_str().map(String::from));
         if old["stamp"] == json!(stamp(&files_now(folder, names))) {
             let mut data = json!({"up_to_date": true, "file": shown(&out)});
-            for key in ["digest", "triangles", "size", "at", "error_mm", "normals_degrees", "build"] {
-                data[key] = old[key].clone();
+            for key in ["digest", "triangles", "size", "at", "error_mm", "normals_degrees", "build", "camera"] {
+                if let Some(val) = old.get(key) {
+                    data[key] = val.clone();
+                }
             }
             data["digest"] = json!(digest_of(&out)?);
             data["build"] = build_of(&out, folder)?;
@@ -555,6 +597,19 @@ fn answer(words: &Words) -> Answer {
     if ticks.len() > 1 {
         extras.insert("ticks".into(), json!(ticks.iter().map(|tick| tick.0).collect::<Vec<_>>()));
     }
+    let camera_meta = cam_scene_label.as_ref().map(|label| {
+        let near_m = nearest_of(&options.views, whole[0], whole[1]);
+        json!({
+            "scene": label,
+            "height": cam_height.unwrap_or(1920),
+            "nearest_m": (f64::from(near_m) * 1e3).round() / 1e3,
+            "cell_min": options.cell,
+            "cell_max": options.max_cell,
+        })
+    });
+    if let Some(meta) = &camera_meta {
+        extras.insert("camera".into(), meta.clone());
+    }
     let bytes = write_glb(name, &meshes, &extras);
     write(&out, &bytes)?;
     let mut data = json!({
@@ -563,6 +618,9 @@ fn answer(words: &Words) -> Answer {
         "cell": options.cell, "error_mm": error, "normals_degrees": turned, "size": near(size), "at": near(at), "build": build_of(&out, folder)?,
         "asked": asked, "function_seconds": (compiled * 100.0).round() / 100.0, "seconds": (start.elapsed().as_secs_f64() * 100.0).round() / 100.0,
     });
+    if let Some(meta) = camera_meta {
+        data["camera"] = meta;
+    }
     if coloured {
         data["colours"] = json!("COLOR_0, linear: the colour that light falls on");
         if glows > 0.0 {
@@ -643,8 +701,87 @@ fn build_of(path: &Path, folder: &Path) -> Result<Value, Error> {
     Ok(build)
 }
 
+/// Samples deduplicated camera views across every shot of `scene` at final film resolution.
+pub(crate) fn views_of_scene(scene: &Scene, strikes: &Strikes) -> (Vec<View>, u32) {
+    let height = scene.frame[1].max(1920);
+    let aspect = scene.frame[0] as f32 / scene.frame[1].max(1) as f32;
+    let mut views: Vec<View> = Vec::new();
+    let push_cam = |views: &mut Vec<View>, cam: &rendom_core::Camera| {
+        let Some(v) = View::new(cam.pos, cam.target, cam.vfov, aspect, cam.shift, height) else { return };
+        let same = views.iter().any(|old| {
+            let dp = sub(old.pos, v.pos);
+            rendom_core::math::dot(dp, dp) < 1e-4
+                && rendom_core::math::dot(old.forward, v.forward) > 0.9999
+                && (old.tan_half_y - v.tan_half_y).abs() < 1e-4
+        });
+        if !same {
+            views.push(v);
+        }
+    };
+    let step_ticks = TICKS_PER_SECOND / 4; // every 0.25 s
+    for shot in &scene.shots {
+        for key in &shot.camera {
+            push_cam(&mut views, &key.camera);
+        }
+        let (Ok(from), Ok(to)) = (shot.from.resolve(strikes), shot.to.resolve(strikes)) else { continue };
+        if to <= from {
+            continue;
+        }
+        let stride = step_ticks.max((to.0 - from.0) / 400).max(1);
+        let mut t = from.0;
+        while t < to.0 {
+            if let Ok(st) = state_at(scene, strikes, Tick(t)) {
+                push_cam(&mut views, &st.camera);
+            }
+            t += stride;
+        }
+        if let Ok(st) = state_at(scene, strikes, Tick(to.0 - 1)) {
+            push_cam(&mut views, &st.camera);
+        }
+    }
+    (views, height)
+}
+
+/// Non-blocking warnings for meshes baked with `--for` whose nearest distance to this scene's camera has become
+/// less than half of what they were baked for.
+pub(crate) fn camera_bake_warnings(scene: &Scene, strikes: &Strikes, folder: &Path) -> Vec<Error> {
+    let mut warnings = Vec::new();
+    let mut cached_views: Option<Vec<View>> = None;
+    for object in &scene.objects {
+        let Build::Mesh { file, .. } = &object.build else { continue };
+        let Some(extras) = extras_of(&folder.join(file)) else { continue };
+        let Some(cam) = extras.get("camera") else { continue };
+        let Some(baked_near) = cam.get("nearest_m").and_then(Value::as_f64) else { continue };
+        if !(baked_near > 0.0) {
+            continue;
+        }
+        let views = cached_views.get_or_insert_with(|| views_of_scene(scene, strikes).0);
+        if views.is_empty() {
+            continue;
+        }
+        let wb = WorldBox { middle: object.at, turn: object.turn(), size: object.size };
+        let corners = wb.corners();
+        let low: Vec3 = std::array::from_fn(|i| corners.iter().map(|c| c[i]).fold(f32::MAX, f32::min));
+        let high: Vec3 = std::array::from_fn(|i| corners.iter().map(|c| c[i]).fold(f32::MIN, f32::max));
+        let now_near = nearest_of(views, low, high);
+        if f64::from(now_near) < 0.5 * baked_near {
+            let baked_scene = cam.get("scene").and_then(Value::as_str).unwrap_or("scene.json");
+            warnings.push(Error::new(
+                Failure::Refused,
+                "mesh.camera",
+                format!(
+                    "\"{}\" was baked for another camera ({baked_scene}, nearest {baked_near:.2} m, now {now_near:.2} m)",
+                    object.name
+                ),
+                format!("rendom bake form {} --for {baked_scene} --again", object.name),
+            ));
+        }
+    }
+    warnings
+}
+
 /// What an earlier bake wrote about itself.
-fn extras_of(path: &Path) -> Option<Value> {
+pub(crate) fn extras_of(path: &Path) -> Option<Value> {
     use std::io::Read;
     let mut file = std::fs::File::open(path).ok()?;
     let mut head = [0; 20];
