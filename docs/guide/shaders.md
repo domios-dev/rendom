@@ -46,4 +46,4 @@ Run `rendom guide shaders --picture` to write `shaders.png` from the example abo
 
 ## Usual mistake
 
-- Broken `#include` or syntax error (`shader.compile`, exit `5`), or expecting `Surface.glow` to cast bounce light (use `light.small` or `material.pane`).
+- Broken `#include` or syntax error (`shader.compile`, exit `5`), expecting `Surface.glow` to cast bounce light (use `light.small` or `material.pane`), or leaving a `static` without a first value (give every `static` its first value so it never holds leftovers from an earlier pass).

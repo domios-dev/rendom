@@ -378,10 +378,17 @@ fn a_static_without_a_first_value_is_zero() {
     let (_one, gpu) = gpu();
     let make = |first: &str| {
         kernel(&format!(
-            "static float4 kept[24]{first}; RWStructuredBuffer<float> o;
-void take(uint i) {{ for (uint k = 0; k < 24; k++) kept[k] = kept[(k + i) % 24] + float4(i, k, i + k, 1); }}
+            "struct Kept {{ float4 a, b, c, d, e, f, g, h; }};
+static Kept kept{first}; RWStructuredBuffer<float> o;
+void take(uint i) {{
+    kept.a += float4(i, 1, 2, 3); kept.b += kept.a; kept.c += kept.b; kept.d += kept.c;
+    kept.e += kept.d; kept.f += kept.e; kept.g += kept.f; kept.h += kept.g;
+}}
 [shader(\"compute\")] [numthreads(64, 1, 1)] void main(uint3 i : SV_DispatchThreadID) {{
-    if (o[i.x] > 0) take(i.x); float4 sum = 0; for (uint k = 0; k < 24; k++) sum += abs(kept[(k * 7 + i.x) % 24]); o[i.x] = dot(sum, 1); }}"
+    if (o[i.x] > 0) take(i.x);
+    float4 sum = abs(kept.a) + abs(kept.b) + abs(kept.c) + abs(kept.d) + abs(kept.e) + abs(kept.f) + abs(kept.g) + abs(kept.h);
+    o[i.x] = dot(sum, 1);
+}}"
         ))
         .unwrap()
     };

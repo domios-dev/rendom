@@ -352,6 +352,14 @@ fn draw_scene(
     for note in renderer.notes() {
         log("bake", note.clone());
     }
+    for warning in renderer.warnings() {
+        let place = warning
+            .place
+            .as_ref()
+            .map(|p| format!("{}:{}: ", p.file, p.line))
+            .unwrap_or_default();
+        log("shader", format!("warning: {place}{}", warning.message));
+    }
     if read.shots.len() == 1 {
         // there is no next frame that could use it
         renderer.remember(0);

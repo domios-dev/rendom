@@ -139,6 +139,7 @@ pub(crate) struct Clay<'a> {
     bands: Vec<f32>,
     shaders: Vec<(String, Digest)>,
     costs: Vec<Cost>,
+    warnings: Vec<rendom_shader::Diagnostic>,
     kernels: Vec<Kernel>,
     waited: Duration,
     caches: Vec<Bake>,
@@ -254,6 +255,7 @@ impl<'a> Clay<'a> {
             bands,
             shaders: shaders.files(),
             costs: shaders.costs(),
+            warnings: shaders.warnings().to_vec(),
             kernels: shaders.kernels(),
             waited,
             caches: baked.bakes().to_vec(),
@@ -273,6 +275,10 @@ impl<'a> Clay<'a> {
 
     pub(crate) fn costs(&self) -> (&[Cost], Duration) {
         (&self.costs, self.waited)
+    }
+
+    pub(crate) fn warnings(&self) -> &[rendom_shader::Diagnostic] {
+        &self.warnings
     }
 
     pub(crate) fn caches(&self) -> &[Bake] {

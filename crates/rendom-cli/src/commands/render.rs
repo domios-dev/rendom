@@ -693,6 +693,14 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
     for note in renderer.notes() {
         log("bake", note);
     }
+    for warning in renderer.warnings() {
+        let place = warning
+            .place
+            .as_ref()
+            .map(|p| format!("{}:{}: ", p.file, p.line))
+            .unwrap_or_default();
+        log("shader", format!("warning: {place}{}", warning.message));
+    }
     if !asked.memory {
         renderer.remember(0);
     }

@@ -103,6 +103,14 @@ pub fn render_frames(
     for note in renderer.notes() {
         log("bake", note.clone());
     }
+    for warning in renderer.warnings() {
+        let place = warning
+            .place
+            .as_ref()
+            .map(|p| format!("{}:{}: ", p.file, p.line))
+            .unwrap_or_default();
+        log("shader", format!("warning: {place}{}", warning.message));
+    }
     if frames.len() <= 1 {
         renderer.remember(0);
     }

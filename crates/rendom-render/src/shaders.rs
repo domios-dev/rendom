@@ -4,7 +4,7 @@
 use crate::error::of_card;
 use rendom_core::{Digest, Error, Failure};
 use rendom_gpu::{Device, Kernel};
-use rendom_shader::{Compiler, Shader, ShaderSource, engine_name, engine_path, read_file};
+use rendom_shader::{Compiler, Diagnostic, Shader, ShaderSource, engine_name, engine_path, read_file};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -23,6 +23,8 @@ pub struct Shaders {
     sources: Vec<ShaderSource>,
     /// Compiled beside each other and not asked for yet.
     ready: Vec<(ShaderSource, rendom_shader::Result<Shader>)>,
+    /// Warnings raised by the shader compiler or engine checks, deduplicated.
+    warnings: Vec<Diagnostic>,
     start: Instant,
 }
 
@@ -64,6 +66,7 @@ impl Shaders {
             made: Vec::new(),
             sources: Vec::new(),
             ready: Vec::new(),
+            warnings: Vec::new(),
             start: Instant::now(),
         }
     }
@@ -158,6 +161,11 @@ impl Shaders {
             })?;
             self.files.insert(self.short(path), Digest::of(&bytes));
         }
+        for warning in &shader.warnings {
+            if warning.code == "shader.unset_static" && !self.warnings.contains(warning) {
+                self.warnings.push(warning.clone());
+            }
+        }
         let kernel = self.gpu.kernel_ahead(&shader).map_err(of_card)?;
         self.sources.push(source.clone());
         // a pass of the engine stands there once for each look of the film; its file tells them apart
@@ -223,6 +231,11 @@ impl Shaders {
             kept: kernel.from_cache(),
         };
         self.made.iter().map(cost).collect()
+    }
+
+    /// Warnings from compiled shaders that the author should act on (such as an unset `static` array).
+    pub fn warnings(&self) -> &[Diagnostic] {
+        &self.warnings
     }
 
     /// Path and content of every file that was compiled, sorted, for
