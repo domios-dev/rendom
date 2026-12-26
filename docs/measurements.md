@@ -352,11 +352,11 @@ Measured 26 December 2026 (`c15f7e4`), RTX 4090, quiet card (`card.py alone`, `t
 
 ### After baking all solid forms (`rendom bake form --for --pattern`)
 
-All solid forms baked to triangles (far stairs once; moving colossus head and 5 figures per-frame across 25 frames for 1 s of motion plus M1); dead zero-surface plate removed; lantern glass kept as a tiny 18-line formula (`1.9 ms` total, within `0.34 ms` of mesh). Head v2 uses `--cell 0.20 --keep 0.04 --turn 5` with a tight box and an internal solid core for locked slices, plus an `abs(dot(n, HZ)) > 0.45` cut-face guard in the head shader so zero-gap eyelids never trigger `cut = true`.
+All solid forms baked to triangles (far stairs once; moving colossus head and 5 figures per-frame across 25 frames for 1 s of motion plus M1); dead zero-surface plate removed; lantern glass kept as a tiny 18-line formula (`1.9 ms` total, within `0.34 ms` of mesh). Head v2/v3 uses `--cell 0.20 --keep 0.04 --turn 5` with a tight box and an internal solid core for locked slices, plus a lid-scoped cut-face guard (`!inLid || abs(dot(n, HZ)) > 0.45`) and shadowed inner-core rule (`onCore -> cut = true, n = HZ, free = 0`) in the head shader so zero-gap eyelids stay 100 % clean while the `-0.11°`-grazing nose-to-mouth seam stays unbroken dark stone across the full face.
 
 | Metric (1080×1920, 16 samples unless noted) | Before (formulas) | After v1 (head `0.32 m`) | After v2 (head `0.20 m`, clean seams) | Gain (v2 vs before) |
 |---|---:|---:|---:|---:|
-| M1 / M2 / M3 warm GPU at **16 samples**, ms | 1,400.6 / 1,582.0 / 1,020.3 | 108.8 / 107.9 / 103.7 | **108.8 / 108.4 / 103.7** | **12.9× / 14.6× / 9.8×** |
+| M1 / M2 / M3 warm GPU at **16 samples**, ms | 1,400.6 / 1,582.0 / 1,020.3 | 108.8 / 107.9 / 103.7 | **108.8 / 107.1 / 103.7** *(v2: 108.4)* | **12.9× / 14.8× / 9.8×** |
 | M1 / M2 / M3 warm GPU at **32 samples**, ms | 3,043.6 / 3,276.7 / 2,370.4 | 208.0 / 207.7 / 195.9 | — | 14.6× / 15.8× / 12.1× |
 | **48-frame run (`--memory off`): steady GPU**, ms/f | 1,296.0 | 107.0 | **115.0** (25f: 111.2) | **11.3×** |
 | **48-frame run (`--memory off`): steady loop wall**, ms/f | 1,299.2 | 110.6 (idle 3.3 %) | **119.6** (idle 3.8 %; 25f: 118.0) | **10.9×** |
@@ -408,6 +408,6 @@ Each `.glb` is stamped independently by `rendom bake form`, so editing one form 
 | (i) Per-frame baking (v2: `14.25` + `16.81 MB/f`) | **14.96 GB** *(v1: 24.98 GB)* | **~21.5 GB** *(v1: ~28.6 GB, OOM on 24 GB)* | ~15–20 GB | **~91 s** *(v1: ~148 s)* | 120 / **310 ms/f** |
 | (ii) Skeletal figures (`~15–25 MB` once) + rigid head/slices (`~15–30 MB` once) + static far (`54.6 MB`) | **~85–110 MB** (**150× less**) | **~0.65 GB** (**33× less**) | ~0.3–0.5 GB | **~1.2–1.5 s** (**65× faster**) | 120 / **123 ms/f** *(sub-100 ms with Step 2 + parallel PNG)* |
 
-- **Visual check (v2, 16s vs frozen formula stills & 24-frame 1 s motion):** M1 RMS 4.08/255 (MAE 0.35), **M2 RMS 1.82/255 (MAE 0.14, p99 2.49)**, **M3 RMS 1.34/255 (MAE 0.14, p99 3.66)**; **1 s motion mean RMS 1.83/255 (max 1.88, MAE 0.14, temporal error 1.64/255 — 2× lower than v1)**. Eyes are clean and whole with zero seam dots; locked seams are smooth and unbroken. Remaining named differences: (1) on M1 (loose rotating slices), at the 0.02°-grazing slice 1/2 gap, exact triangle rays pass through to the sun where the formula raymarcher hit its step limit; (2) at the top of the far stairs, exact triangle rays hit the head behind the stair instead of triggering the formula's raymarch-runout sky fallback.
+- **Visual check (v3, 16s vs frozen formula stills & 24-frame 1 s motion):** M1 RMS 4.08/255 (MAE 0.35), **M2 RMS 1.74/255 (MAE 0.13, p99 2.00)**, **M3 RMS 1.17/255 (MAE 0.13, p99 4.00)**; **1 s motion mean RMS 1.75/255 (max 1.81, temporal error 1.70/255 — 2× lower than v1)**. Eyes are clean and whole with zero seam dots; all locked seams (including the nose-to-mouth seam) are smooth and unbroken across the full face. Remaining named differences: (1) on M1 (loose rotating slices), at the 0.02°-grazing slice 1/2 gap, exact triangle rays pass through to the sun where the formula raymarcher hit its step limit; (2) at the top of the far stairs, exact triangle rays hit the head behind the stair instead of triggering the formula's raymarch-runout sky fallback.
 
 
