@@ -28,9 +28,9 @@ const FUNCTION_CALL: u32 = 57;
 const VARIABLE: u32 = 59;
 const LOAD: u32 = 61;
 const STORE: u32 = 62;
-const COPY_MEMORY: RangeInclusive<u32> = 63..=64;
+const COPY_MEMORY: u32 = 63;
 const ACCESS_CHAINS: RangeInclusive<u32> = 65..=66;
-const PTR_ACCESS_CHAINS: RangeInclusive<u32> = 67..=68;
+const PTR_ACCESS_CHAINS: [u32; 2] = [67, 70];
 const COPY_OBJECT: u32 = 83;
 const SELECT: u32 = 169;
 const ATOMICS: RangeInclusive<u32> = 227..=244;
@@ -303,7 +303,7 @@ impl<'a> Program<'a> {
             let Some(mut sure) = at[block].clone() else { continue };
             for op in blocks[block] {
                 match (kind(op), &op[1..]) {
-                    (k, [ptr, ..]) if k == STORE || COPY_MEMORY.contains(&k) => {
+                    (STORE | COPY_MEMORY, [ptr, ..]) => {
                         if let Some(Target::Plain { place, exact: true, .. }) = places.get(ptr) {
                             sure.set(place);
                         }
@@ -380,7 +380,7 @@ impl<'a> Program<'a> {
                     _ => {}
                 }
             }
-            (k, [target, source, ..]) if COPY_MEMORY.contains(&k) => {
+            (COPY_MEMORY, [target, source, ..]) => {
                 match places.get(source) {
                     Some(Target::Plain { place, .. }) => on_early(sure, early, place),
                     Some(Target::Array(id)) => _ = arrays_read.insert(*id),
@@ -450,6 +450,7 @@ impl<'a> Program<'a> {
 fn pointer_operands(op: &[u32], non_semantic: &HashSet<u32>) -> Vec<u32> {
     match (kind(op), &op[1..]) {
         (EXTENDED, [_, _, set, _, args @ ..]) if !non_semantic.contains(set) => args.to_vec(),
+        (64, [target, source, ..]) => vec![*target, *source],
         (SELECT, [_, _, _, a, b]) => vec![*a, *b],
         (PHI, [_, _, pairs @ ..]) => pairs.as_chunks::<2>().0.iter().map(|p| p[0]).collect(),
         (117 | 121 | 122 | 124, [_, _, src]) => vec![*src],
