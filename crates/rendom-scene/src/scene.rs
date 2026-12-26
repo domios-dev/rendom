@@ -1,7 +1,7 @@
 //! The scene with plain places. Relations such as "right of the hall" are solved before, by
 //! `rendom-layout`.
 
-use crate::check::{check_located, check_time, other_spelling};
+use crate::check::{Folders, check_located, check_time};
 use crate::read::{load_scene, read_table_bytes, read_table_file};
 use crate::table_bin::{TableHeader, decode_rtab_header, encode_rtab, write_rtab_file};
 use crate::transform::place_table_in_world;
@@ -951,8 +951,9 @@ impl Scene {
             )
         })?;
         let folder = path.parent().unwrap_or_else(|| Path::new("."));
+        let folders = Folders::default();
         let mut read = |rel: &str| {
-            if let Some(real) = other_spelling(folder, rel) {
+            if let Some(real) = folders.other_spelling(folder, rel) {
                 return Err(format!("on the disk it is spelled \"{real}\""));
             }
             std::fs::read(folder.join(rel)).map_err(|error| error.to_string())

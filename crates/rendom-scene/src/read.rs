@@ -4,6 +4,7 @@ use crate::check::{check_located, path_fault};
 use crate::scene::{Build, Scene, TABLE_SCHEMA, TableFile};
 use rendom_core::{Digest, Error, Failure, Shape, Table};
 use serde_json::error::Category;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -80,7 +81,7 @@ pub(crate) fn read_table_file(file: &str, text: &str) -> Result<TableFile, Error
     if !schema_bad && !maker_bad {
         return Ok(table);
     }
-    let lines = scan_json_lines(text);
+    let lines = Lines::of(text);
     let line_of = |path: &str| lines.get(path).copied().unwrap_or(1);
     let mut errors = Vec::new();
     if schema_bad {
@@ -215,7 +216,7 @@ pub(crate) fn load_scene(
         )
         .at(file, error.line() as u32)
     })?;
-    let lines = scan_json_lines(text);
+    let lines = Lines::of(text);
 
     let mut pre_errors = check_raw_value(file, &value, &lines);
     let mut table_sources: BTreeMap<String, String> = BTreeMap::new();
@@ -225,11 +226,10 @@ pub(crate) fn load_scene(
     {
         for (obj_path, obj_val) in written_objects(&mut value) {
             let table_path = format!("{obj_path}/build/table");
-            let line = lines
-                .get(&table_path)
-                .or_else(|| lines.get(&obj_path))
-                .copied()
-                .unwrap_or(1);
+            let line = || {
+                let own = lines.get(&table_path).or_else(|| lines.get(&obj_path));
+                own.copied().unwrap_or(1)
+            };
             let Some(obj) = obj_val.as_object_mut() else {
                 continue;
             };
@@ -265,7 +265,7 @@ pub(crate) fn load_scene(
                             ),
                             "write \"table\": {\"file\": \"tables/name.<digest8>.json\", \"digest\": \"...\"}",
                         )
-                        .at(file, line),
+                        .at(file, line()),
                     );
                     bad_ref = true;
                 }
@@ -277,7 +277,7 @@ pub(crate) fn load_scene(
                         format!("object \"{label}\" table \"file\" must be a relative path string"),
                         "write \"table\": {\"file\": \"tables/name.<digest8>.json\"}",
                     )
-                    .at(file, line),
+                    .at(file, line()),
                 );
                 continue;
             };
@@ -290,7 +290,7 @@ pub(crate) fn load_scene(
                         ),
                         "write a relative path such as \"tables/tower_wall.5a46bf0d.json\"",
                     )
-                    .at(file, line),
+                    .at(file, line()),
                 );
                 continue;
             }
@@ -300,7 +300,7 @@ pub(crate) fn load_scene(
                     Some(s) => match Digest::try_from(s.to_owned()) {
                         Ok(d) => Some(d),
                         Err(err) => {
-                            pre_errors.push(err.at(file, line));
+                            pre_errors.push(err.at(file, line()));
                             bad_ref = true;
                             None
                         }
@@ -314,7 +314,7 @@ pub(crate) fn load_scene(
                                 ),
                                 "write the SHA-256 hex digest of the table file",
                             )
-                            .at(file, line),
+                            .at(file, line()),
                         );
                         bad_ref = true;
                         None
@@ -334,14 +334,14 @@ pub(crate) fn load_scene(
                         ),
                         "load the scene with Scene::load or Scene::load_file",
                     )
-                    .at(file, line),
+                    .at(file, line()),
                 );
                 continue;
             };
             match read_table_ref(&label, file, &rel, expected_digest, reader) {
                 Err(error) => {
                     let placed = |error: Error| match error.place {
-                        None => error.at(file, line),
+                        None => error.at(file, line()),
                         Some(_) => error,
                     };
                     pre_errors.push(placed(Error {
@@ -353,7 +353,7 @@ pub(crate) fn load_scene(
                 Ok(tf) => {
                     let own = build.get("shapes").and_then(|v| v.as_array());
                     if let Some(error) = shapes_twice(&label, &rel, &tf.shapes, own.map_or(0, Vec::len)) {
-                        pre_errors.push(error.at(file, line));
+                        pre_errors.push(error.at(file, line()));
                     }
                     build.insert(
                         "table".to_owned(),
@@ -460,7 +460,7 @@ fn written_objects(value: &mut serde_json::Value) -> Vec<(String, &mut serde_jso
 fn check_raw_value(
     file: &str,
     value: &serde_json::Value,
-    lines: &BTreeMap<String, u32>,
+    lines: &Lines,
 ) -> Vec<Error> {
     let mut errors = Vec::new();
     let line_of = |path: &str, fallback: &str| {
@@ -781,9 +781,25 @@ fn check_raw_value(
     errors
 }
 
+/// The lines of a text by the path of what stands there. Only a fault asks for them, and most scenes have none.
+pub(crate) struct Lines<'a> {
+    text: &'a str,
+    known: OnceCell<BTreeMap<String, u32>>,
+}
+
+impl<'a> Lines<'a> {
+    fn of(text: &'a str) -> Self {
+        Self { text, known: OnceCell::new() }
+    }
+
+    pub fn get(&self, path: &str) -> Option<&u32> {
+        self.known.get_or_init(|| scan_json_lines(self.text)).get(path)
+    }
+}
+
 /// Scans valid JSON text to record the 1-based line number of every JSON path up to depth 5,
 /// enough to locate root fields, objects, groups, looks, tracks, shots, builds and camera keys.
-pub(crate) fn scan_json_lines(text: &str) -> BTreeMap<String, u32> {
+fn scan_json_lines(text: &str) -> BTreeMap<String, u32> {
     struct Scanner<'a> {
         bytes: &'a [u8],
         pos: usize,
