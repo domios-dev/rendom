@@ -911,3 +911,16 @@ RTX 4090, quiet card, `draft`, 1080 x 1920, medians of 6 frames in one process, 
 One shape alone is 6 % dearer by name: its box has to be met first. From some on nothing else counts than that a ray asks only the shapes whose box it meets.
 
 A `static const` table read by an index, one million places with 128 readings each: 64 bytes 0.14 ms in the program and 0.07 ms in a buffer, 1 kB 0.98 and 0.12 ms, 4 kB 4.4 and 0.21 ms (`uint4`). So tables from 1,024 bytes on lie in a buffer. A film gains only where the marching reads one at every step: twelve scenes whose authors keep what they have read show no difference above the scatter, while a recorded walk of 42 kB lost the card before and takes 0.25 s now (540 x 960, 4 samples).
+
+## A picture old against new that differs, and nobody is at fault
+
+One scene with a large distance function, `draft`, one moment, 540 x 960. Its function reads two `static const` tables of nine `float4`. Pixels that differ from the picture of the unchanged program:
+
+| | `trace` as it is | `trace` written another way, same order of calls |
+|---|---|---|
+| tables as arrays | 0 | 41,212 |
+| the same numbers as a `switch` | 33,872 | the same 33,872: both forms agree |
+
+With such tables the driver lets the picture depend on how the shader is written, without them it does not. The difference is small: median 1 of 255, 310 pixels above 30, all along outlines and on one flying stone. Not the reason: `a * b + c` in one step, `lerp`, the division of the time, a wrong number out of the table. The reason is not known.
+
+So when a scene differs old against new: look at it. A median of 1 along outlines in a scene that reads tables may come from this; faces that change, or a shift, do not.
