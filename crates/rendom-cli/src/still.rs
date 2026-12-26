@@ -240,12 +240,13 @@ pub(crate) fn draw_on(asked: &Asked, kept: &mut Kept) -> Result<Value, Error> {
     let mut data = if !many {
         let read = &reads[0];
         let shot = &read.shots[0];
-        let (mut renderer, own) = open_scene(&gpu, kept, read, &quality)?;
+        let scene_quality = quality.clone().for_frame(read.loaded.scene.frame);
+        let (mut renderer, own) = open_scene(&gpu, kept, read, &scene_quality)?;
         shaders.extend(own);
         let started = renderer.start(shot.frame)?;
         let drawn = renderer.finish(started)?;
         log_graph(&drawn);
-        let data = finish_shot(&card_info, read, shot, asked, &quality, drawn, start, || false)?
+        let data = finish_shot(&card_info, read, shot, asked, &scene_quality, drawn, start, || false)?
             .expect("single picture is never stopped");
         kept.experience = Some(renderer.experience());
         kept.shaders = shaders;
@@ -265,6 +266,10 @@ pub(crate) fn draw_on(asked: &Asked, kept: &mut Kept) -> Result<Value, Error> {
                     .map(move |shot| (scene.clone(), shot.at.clone()))
             })
             .collect();
+        let qualities: Vec<Quality> = reads
+            .iter()
+            .map(|r| quality.clone().for_frame(r.loaded.scene.frame))
+            .collect();
         let mut state = (kept, &mut shaders);
         let frames = run_pipeline(
             &scene_counts,
@@ -272,7 +277,7 @@ pub(crate) fn draw_on(asked: &Asked, kept: &mut Kept) -> Result<Value, Error> {
             &mut state,
             |index| (labels[index].0.as_str(), labels[index].1.as_str()),
             |(kept, shaders), scene_idx| {
-                let (renderer, own) = open_scene(&gpu, kept, &reads[scene_idx], &quality)?;
+                let (renderer, own) = open_scene(&gpu, kept, &reads[scene_idx], &qualities[scene_idx])?;
                 shaders.extend(own);
                 Ok(renderer)
             },
@@ -291,7 +296,7 @@ pub(crate) fn draw_on(asked: &Asked, kept: &mut Kept) -> Result<Value, Error> {
                     &reads[scene_idx],
                     &reads[scene_idx].shots[shot_idx],
                     asked,
-                    &quality,
+                    &qualities[scene_idx],
                     drawn,
                     shot_start,
                     stopped,

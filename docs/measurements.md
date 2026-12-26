@@ -328,3 +328,50 @@ One scene with a large distance function that reads two `static const` tables of
 | the same numbers as a `switch` | 33,872 | the same 33,872 |
 
 With such tables the driver lets the picture depend on how the shader is written; the cause is not known. Median difference 1 of 255, along outlines. **So look at it:** that much in a scene that reads tables may come from this; faces that change, or a shift, do not.
+
+## 14. Twenty-second (480-frame) shot proof
+
+Measured 26 December 2026 (`eb6ca84` + `Quality::for_frame` wide-aspect fix), alone on the RTX 4090 (`card.py alone`), silent, `final` 16 spp (`focus = 1`, `soften = 1`, `fog.shafts = 3.0`, 16-bit PNGs). Scene: 5 skeletal actors sharing one 44-bone glTF model (`427k` tris, `15.53 MB`, distinct paths/phases/paces, 0 per-frame actor meshes), 10 rigid baked slices of a monumental head (`422k` tris total, `15.52 MB`, driven by a rigid motion operator), static baked stair mesh (`1.76M` tris, `57.29 MB`), static backdrop piece tables (`1.08 MB`), and a small flame distance field. Total baked models on disk: **88.34 MB** (`89.98 MB` with tables, shaders, and scene JSON).
+
+### 480-frame (20 s at 24 fps) `final` 16 spp renders
+
+| Format | Steady GPU, ms/f | Steady wall, ms/f | Total wall (incl. load + drain) | Cold load, s | Peak VRAM delta | Peak host RAM | 480 PNGs |
+|---|---:|---:|---|---:|---:|---:|---:|
+| **1080×1920** (portrait) | **60.05** (`60.35` avg) | **76.83** (`+28.0 %` I/O stall) | **40.39 s** (**84.15 ms/f**) | 2.96 int / ~3.3 ext | **1.66 GB** (`1,703 MiB`) | **1.32 GB** (`1,353 MB`) | 4.87 GB |
+| **1920×1080** (wide) | **53.72** (`53.76` avg) | **53.98** (`+0.47 %` overhead) | **29.30 s** (**61.04 ms/f**) | 2.93 int / ~3.3 ext | **1.82 GB** (`1,864 MiB`) | **0.84 GB** (`862 MB`) | 4.85 GB |
+
+- **GPU passes (top, ms/f, portrait / wide):** `surface.film` `16.20 / 12.60`, `read back` `6.88 / 7.35`, `trace` `5.31 / 5.57`, `light` `5.48 / 4.50`, `add` `5.35 / 4.40`, `air` `4.48 / 3.48`, `camera` `3.04 / 2.67`, `ask` `2.87 / 2.41`, **`build skinned mesh` (all 5 actors, 2.14M dynamic tris/f) `2.67 / 2.68`**, `shadow` `1.86 / 1.60`, `soften` `1.62 / 1.85`. Light memory stayed off (`0 B`, film shaders read `moment.tick`); VRAM stayed flat across all 480 frames (`~22.74 GB` free headroom on 24 GB card).
+- **Initial first-bake cost (one-time per static/rigged form):** 10 rigid head slices = **19.53 s** wall (`18.70 s` internal sum, `cell = 0.25 m`, `0.86–1.29 mm` mean error on slices 1–9, `5.67 mm` on slice 0); static stair = **110.7 s** (`cell = 0.04 m`, `0.19 mm` mean error); single skeletal actor = **15.18 s** (`3.77 s` coat + lining, `10.65 s` remaining body/scarf parts, `0.31 s` animation + GLB write). Total first bake = **~145.4 s** (`2.4 min`) once for the entire 20 s shot.
+- **Disk write-back note:** On the portrait 480-frame run, flushing 4.87 GB of 16-bit PNGs to a nearly full NVMe drive (~25 GB free) hit an OS write-back stall (`write_wall_sum = 242.9 s`, `finisher_send_ms = 10.50 s`), raising steady wall from `60.05` to `76.83 ms/f` and host RAM from `0.84` to `1.32 GB`. On the wide run right after, the same 4.85 GB wrote cleanly (`write_wall_sum = 21.5 s`, `finisher_send_ms = 3.3 ms`, `53.98 ms/f` wall vs `53.72 ms/f` GPU). Plan ~5 GB of scratch per 20 s of 16-bit PNGs (~15 GB/min).
+
+### Real edit-to-first-picture rebuilds (`1920×1080`, `final` 16 spp, `card.py alone`)
+
+Every edit was applied to real scene/geometry sources, re-baked as required, rendered to a fresh `1920×1080` `final` 16 spp PNG at frame `240f`, and checked for a real pixel diff against baseline:
+
+| Edit | Bake, s | First PNG (`rendom frame`), s | Total wall, s | Verified diff vs baseline (8-bit scale) |
+|---|---:|---:|---:|---|
+| **(a) Pose** (`phase` `0.0 → 0.50`) | **0.00** | **1.56** (`55.7 ms` GPU) | **1.60** | 4,615 px > 1/255, max 176/255, RMS 1.58 |
+| **(b) Coat** (hem `-14 cm`, flare `+8 cm`, full skeletal re-bake) | **15.18** (`4.07` coat+write) | **1.50** (`53.5 ms` GPU) | **16.73** | 9,660 px > 1/255, max 179/255, RMS 1.75 |
+| **(c) Head** (`+5 %` radius + ridge, all 10 rigid slices re-baked) | **21.03** (`20.18` int sum) | **1.55** (`53.5 ms` GPU) | **22.61** | 225,203 px > 1/255, max 172/255, RMS 7.94 |
+
+### 20-second 24 fps live preview (`rendom play --quality draft --samples 2 --seconds 20`, 0 files written)
+
+| Format | Shown / Dropped | Film / Shown fps | Avg GPU, ms | Avg draw, ms | First frame, ms | VRAM delta | Files written |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **540×960** (portrait draft) | **480 / 0** | 24.00 / **23.95** | **12.87** | **22.07** | 54.0 | 805 MiB | **0** |
+| **960×540** (wide draft, run 1) | 437 / 43 | 24.00 / 21.79 | **12.74** | **21.78** | 57.0 | 768 MiB | **0** |
+| **960×540** (wide draft, run 2) | **480 / 0** | 24.00 / **23.92** | **13.34** | **22.37** | 52.9 | — | **0** |
+
+Run 1 of wide draft hit a transient Windows desktop present stall (43 dropped frames despite `21.78 ms` avg draw, half the `41.67 ms` 24 fps budget); run 2 held **480 shown / 0 dropped** at `22.37 ms` avg draw (`13.34 ms` GPU).
+
+### Forecast vs Measured (where forecasts were wrong)
+
+| Metric | Earlier forecast | Measured | Verdict |
+|---|---|---|---|
+| Peak GPU VRAM (`final`) | `0.65 GB` | **1.66 GB** (portrait) / **1.82 GB** (wide) | **Wrong (2.6–2.8× too low).** Forecast counted static film/mesh footprint only and omitted ~1.0–1.2 GB of active 2-in-flight frame, hit/ray, readback, and 5 dynamic skinned BLAS buffers. (`draft` play used `0.75–0.79 GB`.) |
+| Cold load time | `1.2–1.5 s` | **1.4–1.5 s** (`rendom frame`, 1 f) · **2.93–2.96 s** int / **~3.3 s** ext (`rendom render final`, 480 f) | **Half-right; 2× too low for 480-frame batch.** Matches single-frame preview, but 480-frame batch adds ~1.5 s of per-frame identity hashing and job-queue setup before frame 0. |
+| Head geometry re-bake | `~51 s` | **19.53 s** initial / **21.03 s** edit (all 10 slices); **22.61 s** to first PNG | **Too pessimistic (2.4–2.6× faster than forecast).** Tight per-slice boxes at `cell = 0.25 m` baked in ~1.4–3.4 s/slice; editing one slice takes ~2 s. |
+| Coat geometry re-bake | `~18 s` | **15.18 s** full skeletal actor (`4.07 s` coat+write); **16.73 s** to first PNG | **Close (slightly faster).** Full actor CPU rebuild beat forecast by ~16 %; caching unchanged body parts would drop coat edits to ~5.6 s to first PNG. |
+| Pose change rebuild | `0 s` bake | **0.00 s** bake; **1.60 s** cold to first `1920×1080` PNG | **Confirmed.** Zero baking; cold process startup dominates single-still turnaround (`55.7 ms` GPU). |
+| Wide `1920×1080` CLI support | Assumed working | Refused on `eb6ca84` (`quality.wrong_shape`) | **Bug found and fixed.** `Quality::named` hardcoded `[1080, 1920]` / `[540, 960]`; added `Quality::for_frame(scene.frame)` across `render`, `play`, and `still`. |
+| 480-frame steady wall overhead | Assumed GPU-bound | **0.47 %** wide (`53.98` vs `53.72 ms/f`), **28.0 %** portrait (`76.83` vs `60.05 ms/f`) | **Hidden I/O trap.** 4.87 GB of 16-bit PNGs in 30–40 s can trigger NVMe write-back stalls when disk free space is tight (~25 GB free). |
