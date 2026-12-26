@@ -182,12 +182,16 @@ pub fn check_frame(
         };
     }
 
-    let mut total_nan = 0usize;
-    let mut total_inf = 0usize;
+    let color_ptr = frame.color().map(|c| std::ptr::from_ref(c.image()));
+    let mut aux_nan = 0usize;
+    let mut aux_inf = 0usize;
     for layer in frame.layers() {
+        if color_ptr.is_some_and(|p| std::ptr::eq(p, layer.image())) {
+            continue;
+        }
         let (n, i) = layer.image().count_non_finite();
-        total_nan += n;
-        total_inf += i;
+        aux_nan += n;
+        aux_inf += i;
     }
 
     let mut res = if let Some(color) = frame.color() {
@@ -231,6 +235,9 @@ pub fn check_frame(
             findings,
         }
     };
+
+    let total_nan = res.metrics.nan_count + aux_nan;
+    let total_inf = res.metrics.inf_count + aux_inf;
 
     // Include non-finite values found in auxiliary layers (depth, normals, motion, mask).
     if total_nan > res.metrics.nan_count || total_inf > res.metrics.inf_count {

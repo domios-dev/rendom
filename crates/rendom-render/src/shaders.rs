@@ -1,13 +1,15 @@
 //! Compiles the shaders of a film: the engine's passes, with the film's own functions in them,
 //! and the module `names` ([`crate::names`]).
 
+use crate::cache::{CachedShader, ShaderCache};
 use crate::error::of_card;
 use rendom_core::{Digest, Error, Failure};
 use rendom_gpu::{Device, Kernel};
 use rendom_shader::{Compiler, Diagnostic, Shader, ShaderSource, engine_name, engine_path, read_file};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const ENGINE: &str = "<rendom>/render";
@@ -18,13 +20,19 @@ pub struct Shaders {
     compiler: Compiler,
     folder: PathBuf,
     files: BTreeMap<String, Digest>,
-    made: Vec<(String, Duration, bool, Kernel)>,
-    /// What each of them was made of. Objects that move alike ask for the same shader, each for itself.
-    sources: Vec<ShaderSource>,
+    /// `(name, compile_duration, compiled_from_cache, kept_in_memory_override, kernel)`.
+    made: Vec<(String, Duration, bool, bool, Kernel)>,
+    /// What each of them was made of, indexed O(1) by `ShaderSource`.
+    source_index: HashMap<ShaderSource, usize>,
     /// Compiled beside each other and not asked for yet.
     ready: Vec<(ShaderSource, rendom_shader::Result<Shader>)>,
     /// Warnings raised by the shader compiler or engine checks, deduplicated.
     warnings: Vec<Diagnostic>,
+    /// Optional persistent in-memory shader kernel cache shared across scene edits.
+    cache: Option<Arc<Mutex<ShaderCache>>>,
+    /// Per-open memo of external `.slang` file digests so each film shader file is read at most once.
+    digest_memo: HashMap<PathBuf, Option<Digest>>,
+    cached_hits: usize,
     start: Instant,
 }
 
@@ -51,12 +59,25 @@ pub struct Cost {
 impl Shaders {
     /// `folder` holds the scene file; the film's own files are named relative to it.
     pub fn new(gpu: &Device, folder: &Path) -> Self {
+        Self::with_cache(gpu, folder, None)
+    }
+
+    /// As [`Shaders::new`], reusing unchanged compiled kernels from `cache` across scene edits.
+    pub(crate) fn with_cache(
+        gpu: &Device,
+        folder: &Path,
+        cache: Option<Arc<Mutex<ShaderCache>>>,
+    ) -> Self {
         let base = if folder.as_os_str().is_empty() {
             Path::new(".")
         } else {
             folder
         };
         let folder = std::path::absolute(base).unwrap_or_else(|_| base.into());
+        // If `RENDOM_SHADERS` points to a developer source tree, bypass the in-memory cache so
+        // edits to engine shaders are always picked up immediately.
+        let use_cache = std::env::var_os(rendom_shader::SWITCH)
+            .is_none_or(|v| v.is_empty());
         Self {
             gpu: gpu.clone(),
             compiler: Compiler::new()
@@ -66,11 +87,83 @@ impl Shaders {
             folder,
             files: BTreeMap::new(),
             made: Vec::new(),
-            sources: Vec::new(),
+            source_index: HashMap::new(),
             ready: Vec::new(),
             warnings: Vec::new(),
+            cache: use_cache.then_some(cache).flatten(),
+            digest_memo: HashMap::new(),
+            cached_hits: 0,
             start: Instant::now(),
         }
+    }
+
+    /// Number of unique shader kernels served from the resident in-memory cache without compilation.
+    pub(crate) fn cached_hits(&self) -> usize {
+        self.cached_hits
+    }
+
+    fn digest_external(&mut self, path: &Path) -> Option<Digest> {
+        if let Some(digest) = self.digest_memo.get(path) {
+            return *digest;
+        }
+        let digest = read_file(path).map(|bytes| Digest::of(&bytes));
+        self.digest_memo.insert(path.to_path_buf(), digest);
+        digest
+    }
+
+    fn try_cached(&mut self, source: &ShaderSource) -> Option<Kernel> {
+        let cache = self.cache.clone()?;
+        let snapshot = {
+            let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            let e = guard.entries.get(source)?;
+            (e.kernel.clone(), e.name.clone(), e.files.clone(), e.warnings.clone())
+        };
+        let (kernel, name, files, warnings) = snapshot;
+        for (_, disk_path, saved_digest) in &files {
+            if let Some(path) = disk_path {
+                let now = self.digest_external(path);
+                if now != Some(*saved_digest) {
+                    // External shader file changed or vanished: invalidate this entry cleanly.
+                    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.entries.remove(source);
+                    return None;
+                }
+            }
+        }
+        for (short, _, digest) in files {
+            self.files.insert(short, digest);
+        }
+        for warning in warnings {
+            if warning.code == "shader.unset_static" && !self.warnings.contains(&warning) {
+                self.warnings.push(warning);
+            }
+        }
+        let idx = self.made.len();
+        self.source_index.insert(source.clone(), idx);
+        self.made.push((name, Duration::ZERO, true, true, kernel.clone()));
+        self.cached_hits += 1;
+        Some(kernel)
+    }
+
+    fn is_fresh_in_cache(&mut self, source: &ShaderSource) -> bool {
+        let Some(cache) = self.cache.clone() else {
+            return false;
+        };
+        let files = {
+            let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(e) = guard.entries.get(source) else {
+                return false;
+            };
+            e.files.clone()
+        };
+        for (_, disk_path, saved_digest) in &files {
+            if let Some(path) = disk_path {
+                if self.digest_external(path) != Some(*saved_digest) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// The card.
@@ -120,8 +213,11 @@ impl Shaders {
 
     /// Compiles and hands the shader to the driver.
     pub fn kernel(&mut self, source: &ShaderSource) -> Result<Kernel, Error> {
-        if let Some(i) = self.sources.iter().position(|made| made == source) {
-            return Ok(self.made[i].3.clone());
+        if let Some(&i) = self.source_index.get(source) {
+            return Ok(self.made[i].4.clone());
+        }
+        if let Some(kernel) = self.try_cached(source) {
+            return Ok(kernel);
         }
         let ready = self.ready.iter().position(|ready| ready.0 == *source);
         let shader = match ready {
@@ -156,24 +252,50 @@ impl Shaders {
             }
             error
         })?;
+        let mut cached_files = Vec::with_capacity(shader.files.len());
         for path in &shader.files {
             let bytes = read_file(path).ok_or_else(|| {
                 let message = format!("{} cannot be read", path.display());
                 Error::new(Failure::Engine, "render.no_shader", message, "try again")
             })?;
-            self.files.insert(self.short(path), Digest::of(&bytes));
+            let short = self.short(path);
+            let digest = Digest::of(&bytes);
+            self.files.insert(short.clone(), digest);
+            if engine_name(path).is_some() {
+                cached_files.push((short, None, digest));
+            } else {
+                self.digest_memo.insert(path.clone(), Some(digest));
+                cached_files.push((short, Some(path.clone()), digest));
+            }
         }
+        let mut shader_warnings = Vec::new();
         for warning in &shader.warnings {
-            if warning.code == "shader.unset_static" && !self.warnings.contains(warning) {
-                self.warnings.push(warning.clone());
+            if warning.code == "shader.unset_static" {
+                shader_warnings.push(warning.clone());
+                if !self.warnings.contains(warning) {
+                    self.warnings.push(warning.clone());
+                }
             }
         }
         let kernel = self.gpu.kernel_ahead(&shader).map_err(of_card)?;
-        self.sources.push(source.clone());
+        let idx = self.made.len();
+        self.source_index.insert(source.clone(), idx);
         // a pass of the engine stands there once for each look of the film; its file tells them apart
         let theirs = source.included().find_map(|path| Some(path.rsplit_once('/')?.1));
         let name = theirs.map_or(shader.name.clone(), |theirs| format!("{} of {theirs}", shader.name));
-        self.made.push((name, shader.time, shader.from_cache, kernel.clone()));
+        self.made.push((name.clone(), shader.time, shader.from_cache, false, kernel.clone()));
+        if let Some(cache) = &self.cache {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.entries.insert(
+                source.clone(),
+                CachedShader {
+                    kernel: kernel.clone(),
+                    name,
+                    files: cached_files,
+                    warnings: shader_warnings,
+                },
+            );
+        }
         Ok(kernel)
     }
 
@@ -181,10 +303,15 @@ impl Shaders {
     pub fn ahead(&mut self, sources: &[&ShaderSource]) {
         let mut asked: Vec<&ShaderSource> = Vec::new();
         for source in sources {
-            let known = self.sources.contains(source) || self.ready.iter().any(|ready| ready.0 == **source);
+            let known = self.source_index.contains_key(*source)
+                || self.ready.iter().any(|ready| ready.0 == **source)
+                || self.is_fresh_in_cache(source);
             if !known && !asked.contains(source) {
                 asked.push(source);
             }
+        }
+        if asked.is_empty() {
+            return;
         }
         let next = AtomicUsize::new(0);
         let one = || {
@@ -205,8 +332,27 @@ impl Shaders {
 
     /// Kernels of all of these, in their order.
     pub fn kernels_of(&mut self, sources: &[ShaderSource]) -> Result<Vec<Kernel>, Error> {
-        self.ahead(&sources.iter().collect::<Vec<_>>());
-        sources.iter().map(|source| self.kernel(source)).collect()
+        let mut resolved: Vec<Option<Kernel>> = Vec::with_capacity(sources.len());
+        let mut missing: Vec<&ShaderSource> = Vec::new();
+        for source in sources {
+            if let Some(&i) = self.source_index.get(source) {
+                resolved.push(Some(self.made[i].4.clone()));
+            } else if let Some(kernel) = self.try_cached(source) {
+                resolved.push(Some(kernel));
+            } else {
+                resolved.push(None);
+                missing.push(source);
+            }
+        }
+        if !missing.is_empty() {
+            self.ahead(&missing);
+            for (slot, source) in resolved.iter_mut().zip(sources) {
+                if slot.is_none() {
+                    *slot = Some(self.kernel(source)?);
+                }
+            }
+        }
+        Ok(resolved.into_iter().map(|k| k.expect("every shader resolved")).collect())
     }
 
     /// Waits until the driver has made them all. How long that took since the beginning.
@@ -219,19 +365,19 @@ impl Shaders {
 
     /// All kernels so far. While somebody holds them, the next renderer need not make them again.
     pub fn kernels(&self) -> Vec<Kernel> {
-        self.made.iter().map(|made| made.3.clone()).collect()
+        self.made.iter().map(|made| made.4.clone()).collect()
     }
 
     /// What each shader so far has cost, in the order in which they were asked for.
     /// Waits for the driver.
     pub fn costs(&self) -> Vec<Cost> {
-        let cost = |(name, compile, compiled, kernel): &(String, Duration, bool, Kernel)| Cost {
+        let cost = |(name, compile, compiled, kept_in_mem, kernel): &(String, Duration, bool, bool, Kernel)| Cost {
             name: name.clone(),
             hash: kernel.hash().to_owned(),
             compile: *compile,
             compiled: *compiled,
-            pipeline: kernel.time(),
-            kept: kernel.from_cache(),
+            pipeline: if *kept_in_mem { Duration::ZERO } else { kernel.time() },
+            kept: *kept_in_mem || kernel.from_cache(),
         };
         self.made.iter().map(cost).collect()
     }

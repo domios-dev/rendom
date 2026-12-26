@@ -100,16 +100,29 @@ impl Quality {
         })
     }
 
-    /// Adapts a named preset's pixel dimensions to a scene's `frame` (`[width, height]`):
-    /// half-resolution presets (`clay`, `raw`, `draft`) scale `frame` by 1/2,
-    /// while full-resolution presets (`look`, `final`) match `frame`.
+    /// Adapts a named preset's pixel dimensions to a scene's `frame` (`[width, height]` ratio):
+    /// preserves the preset's long edge (`960` for half-resolution presets, `1920` for full)
+    /// while matching the scene's exact aspect ratio (`frame` may be `[9, 16]`, `[16, 9]`,
+    /// `[1080, 1920]`, `[1920, 1080]`, etc.).
     pub fn for_frame(mut self, frame: [u32; 2]) -> Self {
-        let half = self.size[0] < 1080 && self.size[1] < 1080;
-        self.size = if half {
-            [(frame[0] / 2).max(1), (frame[1] / 2).max(1)]
-        } else {
-            frame
-        };
+        let [fw, fh] = frame;
+        if fw == 0 || fh == 0 {
+            return self;
+        }
+        if u64::from(self.size[0]) * u64::from(fh) == u64::from(self.size[1]) * u64::from(fw) {
+            return self;
+        }
+        let target_long = u64::from(self.size[0].max(self.size[1]));
+        let (mut a, mut b) = (u64::from(fw), u64::from(fh));
+        while b != 0 {
+            let t = a % b;
+            a = b;
+            b = t;
+        }
+        let (rw, rh) = (u64::from(fw) / a, u64::from(fh) / a);
+        let r_long = rw.max(rh);
+        let k = ((target_long + r_long / 2) / r_long).max(1);
+        self.size = [(rw * k) as u32, (rh * k) as u32];
         self
     }
 

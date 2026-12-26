@@ -4,6 +4,7 @@
 //! Who moves, who answers rays and who lights is chosen in [`parts::Parts::simple`].
 
 mod bake;
+pub mod cache;
 mod clay;
 pub mod error;
 pub mod field;
@@ -22,6 +23,7 @@ pub mod simple;
 mod uses;
 pub mod values;
 
+pub use cache::{Cache, CacheStats};
 pub use frame::Drawn;
 pub use identity::{ENGINE, FilmIdentity, FrameInputs};
 pub use parts::{Film, Parts};

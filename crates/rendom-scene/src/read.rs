@@ -1,8 +1,8 @@
 //! Reading scene and external table JSON files with line-accurate error locations.
 
 use crate::check::{check_located, path_fault};
-use crate::scene::{Build, Scene, TABLE_SCHEMA, TableFile};
-use rendom_core::{Digest, Error, Failure, Shape, Table};
+use crate::scene::{Build, Ease, Scene, TABLE_SCHEMA, TableFile, Track, TrackKey};
+use rendom_core::{Digest, Error, Failure, Name, Shape, Table, Tick, When};
 use serde_json::error::Category;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap};
@@ -372,7 +372,10 @@ pub(crate) fn load_scene(
     }
 
     let mut scene: Scene = if resolved_any {
-        serde_json::from_value(value).map_err(|error| {
+        // Fast path for scenes with thousands of tracks: pull `"tracks"` out before `from_value`
+        // so valid numeric tracks avoid serde's `Value` Deserializer overhead (~15 ms on 10k tracks).
+        let fast_tracks = try_take_fast_tracks(&mut value);
+        let mut scene: Scene = serde_json::from_value(value).map_err(|error| {
             let message = error.to_string();
             let code = match error.classify() {
                 Category::Data if message.starts_with("unknown field") => "scene.unknown_key",
@@ -385,7 +388,11 @@ pub(crate) fn load_scene(
                 "correct this line; docs/ARCHITECTURE.md, section 11, shows the form",
             )
             .at(file, 1)
-        })?
+        })?;
+        if let Some(tracks) = fast_tracks {
+            scene.tracks = tracks;
+        }
+        scene
     } else {
         serde_json::from_str(text).map_err(|error| {
             let message = error.to_string();
@@ -429,6 +436,65 @@ pub(crate) fn load_scene(
     scene.settle();
     let errors = check_located(&scene, Some((file, &lines)), &table_sources, folder);
     Error::all(errors).map_or(Ok(scene), Err)
+}
+
+/// Fast direct conversion of `"tracks"` from `serde_json::Value` when every key has standard
+/// numeric `at`/`value` and optional ease. Returns `None` (leaving `"tracks"` untouched for
+/// `serde_json::from_value`) if any track uses strike expressions or fails validation, preserving
+/// identical diagnostics.
+fn try_take_fast_tracks(root: &mut serde_json::Value) -> Option<BTreeMap<Name, Track>> {
+    let map = root.as_object_mut()?;
+    let tracks_val = map.get("tracks")?.as_object()?;
+    if tracks_val.is_empty() {
+        return None;
+    }
+    let mut out = BTreeMap::new();
+    for (name_str, val) in tracks_val {
+        let name = Name::new(name_str).ok()?;
+        let arr = val.as_array()?;
+        let mut keys = Vec::with_capacity(arr.len());
+        for item in arr {
+            let obj = item.as_object()?;
+            let at_val = obj.get("at")?;
+            let at = if let Some(sec) = at_val.as_f64() {
+                if !sec.is_finite() {
+                    return None;
+                }
+                When::tick(Tick::from_seconds(sec))
+            } else if let Some(s) = at_val.as_str() {
+                When::parse(s).ok()?
+            } else {
+                return None;
+            };
+            let v = obj.get("value")?.as_f64()?;
+            if !v.is_finite() {
+                return None;
+            }
+            let ease = match obj.get("ease") {
+                None => Ease::default(),
+                Some(e) => match e.as_str()? {
+                    "line" => Ease::Line,
+                    "hold" => Ease::Hold,
+                    "smooth" => Ease::Smooth,
+                    "in" => Ease::In,
+                    "out" | "stop" => Ease::Out,
+                    "spline" => Ease::Spline,
+                    _ => return None,
+                },
+            };
+            if obj.len() != 2 + usize::from(obj.contains_key("ease")) {
+                return None;
+            }
+            keys.push(TrackKey {
+                at,
+                value: v as f32,
+                ease,
+            });
+        }
+        out.insert(name, Track { keys });
+    }
+    map.remove("tracks");
+    Some(out)
 }
 
 /// Every object of the text with its path, those of the models too.
@@ -657,17 +723,16 @@ fn check_raw_value(
 
     if let Some(tracks) = root.get("tracks").and_then(|v| v.as_object()) {
         for (name, track_val) in tracks {
-            let track_path = format!("/tracks/{name}");
             let Some(arr) = track_val.as_array() else {
                 continue;
             };
             for (k, key_val) in arr.iter().enumerate() {
-                let kp = format!("{track_path}/{k}");
                 let Some(obj) = key_val.as_object() else {
                     continue;
                 };
                 for key in obj.keys() {
                     if !TRACK_KEY_KEYS.contains(&key.as_str()) {
+                        let kp = format!("/tracks/{name}/{k}");
                         let path = format!("{kp}/{key}");
                         errors.push(
                             refused(

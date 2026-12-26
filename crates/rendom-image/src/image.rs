@@ -217,12 +217,39 @@ impl PixelBuffer {
                 }
             }
             Self::F32(v) => {
-                for &x in v {
-                    if x.is_nan() {
-                        nan_count += 1;
-                    } else if x.is_infinite() {
-                        inf_count += 1;
+                let count_slice = |slice: &[f32]| -> (usize, usize) {
+                    let mut n = 0usize;
+                    let mut i = 0usize;
+                    for &x in slice {
+                        let bits = x.to_bits();
+                        if (bits & 0x7f80_0000) == 0x7f80_0000 {
+                            if (bits & 0x007f_ffff) != 0 {
+                                n += 1;
+                            } else {
+                                i += 1;
+                            }
+                        }
                     }
+                    (n, i)
+                };
+                if v.len() >= 1_000_000 {
+                    let threads = std::thread::available_parallelism()
+                        .map_or(1, |n| n.get())
+                        .clamp(1, 8);
+                    let chunk = v.len().div_ceil(threads);
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = v
+                            .chunks(chunk)
+                            .map(|part| scope.spawn(move || count_slice(part)))
+                            .collect();
+                        for h in handles {
+                            let (n, i) = h.join().expect("non-finite check worker panicked");
+                            nan_count += n;
+                            inf_count += i;
+                        }
+                    });
+                } else {
+                    (nan_count, inf_count) = count_slice(v);
                 }
             }
             Self::U8(_) | Self::U16(_) | Self::U32(_) => {}

@@ -13,6 +13,8 @@ pub enum Output {
     Json(Envelope),
     /// Plain readable text on stdout (guide and help without `--json`), with a process exit code.
     Text { text: String, exit: i32 },
+    /// Command already wrote its own JSON-lines stream to stdout; exit with this status code.
+    Streamed(i32),
 }
 
 /// Entry point of a command.
@@ -23,6 +25,8 @@ pub enum Action {
     /// Manual or help command: receives arguments after `Command::path` (with `--json` removed)
     /// and whether `--json` was asked for.
     TextOrJson(fn(&[String], bool) -> Output),
+    /// Long-lived JSON-lines command that writes directly to stdout and returns its process exit code.
+    Stream(fn(&[String]) -> i32),
 }
 
 /// One positional argument or `--flag` of a command.

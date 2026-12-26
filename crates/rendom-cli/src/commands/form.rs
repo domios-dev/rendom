@@ -807,14 +807,23 @@ fn sample_scene_views(
     let mut state_calls = 0usize;
     let to_view = |cam: &rendom_core::Camera| View::new(cam.pos, cam.target, cam.vfov, aspect, cam.shift, height);
     let step_ticks = TICKS_PER_SECOND / 4; // every 0.25 s
-    // When full object states are not needed, evaluate a lightweight camera-only clone (no objects/tracks).
-    let cam_only = (!need_states).then(|| Scene {
-        objects: Vec::new(),
+    // Evaluate a lightweight Scene without tracks/models/looks/groups: `camera_bake_warnings` only
+    // reads camera + object transforms, never track values (avoiding cloning/evaluating 10k+ tracks).
+    let light_scene = Scene {
+        schema: scene.schema.clone(),
+        name: scene.name.clone(),
+        frame: scene.frame,
+        seed: scene.seed,
+        speed: scene.speed,
+        film: Default::default(),
+        objects: if need_states { scene.objects.clone() } else { Vec::new() },
         models: BTreeMap::new(),
         groups: Vec::new(),
+        looks: BTreeMap::new(),
         tracks: BTreeMap::new(),
-        ..scene.clone()
-    });
+        shots: scene.shots.clone(),
+    };
+    let cam_only = Some(light_scene);
     for shot in &scene.shots {
         let still_cam = shot.camera.len() == 1
             || shot.camera.windows(2).all(|w| w[0].camera == w[1].camera);
@@ -1177,20 +1186,51 @@ pub(crate) fn camera_bake_warnings_with_stats(
     (warnings, stats)
 }
 
-/// What an earlier bake wrote about itself.
+/// What an earlier bake wrote about itself (cached by path + mtime + file length across redraws).
 pub(crate) fn extras_of(path: &Path) -> Option<Value> {
+    use std::collections::HashMap;
     use std::io::Read;
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut head = [0; 20];
-    file.read_exact(&mut head).ok()?;
-    let long = u32::from_le_bytes(head[12..16].try_into().ok()?) as usize;
-    if &head[..4] != b"glTF" || long > 64 << 20 {
-        return None;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::SystemTime;
+
+    type Stamp = (SystemTime, u64);
+    static EXTRAS_CACHE: OnceLock<Mutex<HashMap<PathBuf, (Stamp, Option<Value>)>>> = OnceLock::new();
+
+    let stamp = std::fs::metadata(path)
+        .ok()
+        .and_then(|m| Some((m.modified().ok()?, m.len())));
+    let key = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Some(now_stamp) = stamp {
+        let cache = EXTRAS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((saved, val)) = guard.get(&key)
+            && *saved == now_stamp
+        {
+            return val.clone();
+        }
     }
-    let mut text = vec![0; long];
-    file.read_exact(&mut text).ok()?;
-    let text: Value = serde_json::from_slice(&text).ok()?;
-    text.pointer("/asset/extras/rendom").cloned()
+    let parsed = (|| -> Option<Value> {
+        let mut file = std::fs::File::open(path).ok()?;
+        let mut head = [0; 20];
+        file.read_exact(&mut head).ok()?;
+        let long = u32::from_le_bytes(head[12..16].try_into().ok()?) as usize;
+        if &head[..4] != b"glTF" || long > 64 << 20 {
+            return None;
+        }
+        let mut text = vec![0; long];
+        file.read_exact(&mut text).ok()?;
+        let text: Value = serde_json::from_slice(&text).ok()?;
+        text.pointer("/asset/extras/rendom").cloned()
+    })();
+    if let Some(now_stamp) = stamp {
+        let cache = EXTRAS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        guard.insert(key, (now_stamp, parsed.clone()));
+    }
+    parsed
 }
 
 #[cfg(test)]

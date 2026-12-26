@@ -4,6 +4,7 @@
 //! a flat colour, one light. Its shaders are the engine's own and the same for every film, so they are compiled once on a
 //! machine. Raw is the same with the colour bands of the film and the shadow of its key light. Only a distance function of the film brings a shader of its own, in which it stands once (`clay_field.slang`).
 
+use crate::cache::{Cache, CacheStats};
 use crate::error::of_card;
 use crate::frame::{Drawn, LayerParams, Layers, outside, pack};
 use crate::memory::Remembered;
@@ -146,6 +147,7 @@ pub(crate) struct Clay<'a> {
     notes: Vec<String>,
     pictures: Arc<Pictures>,
     picture_only: bool,
+    open_stats: CacheStats,
 }
 
 /// A frame of clay the card is working on.
@@ -192,14 +194,25 @@ fn grey(id: u32) -> Vec3 {
 
 impl<'a> Clay<'a> {
     pub(crate) fn new(gpu: &Device, film: Film<'a>, quality: &'a Quality) -> Result<Self, Error> {
+        Self::new_with_cache(gpu, film, quality, None)
+    }
+
+    pub(crate) fn new_with_cache(
+        gpu: &Device,
+        film: Film<'a>,
+        quality: &'a Quality,
+        mut cache: Option<&mut Cache>,
+    ) -> Result<Self, Error> {
         let mut errors = quality.check(film.scene);
         errors.extend(points::check(film.scene));
         if let Some(error) = Error::all(errors) {
             return Err(error);
         }
         let scene = film.scene;
-        let pictures = Arc::new(Pictures::open(scene, film.folder)?);
-        let mut shaders = Shaders::new(gpu, film.folder);
+        let pic_cache = cache.as_deref().map(|c| c.pictures.clone());
+        let shader_cache = cache.as_deref().map(|c| c.shaders.clone());
+        let pictures = Arc::new(Pictures::open_with_cache(scene, film.folder, pic_cache)?);
+        let mut shaders = Shaders::with_cache(gpu, film.folder, shader_cache);
         let baked = rendom_sim::open_as_it_is(scene, film.time, film.folder)?;
         let mut world = World::new(&shaders, scene)?;
         world.attach(scene, &baked);
@@ -211,7 +224,7 @@ impl<'a> Clay<'a> {
                 let names = names(scene, None, &path, film.folder)?;
                 numbers = Some(names.numbers);
                 let field = Field {
-                    files: vec![("names.slang".into(), names.text)],
+                    files: vec![("names.slang".into(), names.text.to_string())],
                     ..Field::new(path)
                 };
                 let source = with_field(shaders.engine("clay_field.slang"), Some(&field));
@@ -223,7 +236,7 @@ impl<'a> Clay<'a> {
             Some(clouds) => Some((clouds, shaders.kernel(&shaders.engine("clay_points.slang"))?)),
         };
         let movers = mover::movers(&mut shaders, &world, film)?;
-        let geometry = Geometry::bare(&mut shaders, &world, film)?;
+        let geometry = Geometry::bare_with_cache(&mut shaders, &world, film, cache.as_deref_mut())?;
         world.at_hand = Vec::new();
         let raw = quality.way == Way::Raw;
         let rays = shaders.kernel(&shaders.engine("clay_rays.slang"))?;
@@ -238,10 +251,29 @@ impl<'a> Clay<'a> {
         };
         let (colours, bands) = colours(film);
         let waited = shaders.wait()?;
+        let costs = shaders.costs();
+        let shaders_cached = shaders.cached_hits();
+        let shaders_compiled = costs.iter().filter(|c| !c.compiled || !c.kept).count();
+        let geom_stats = geometry.load_stats();
+        let open_stats = CacheStats {
+            shaders_cached,
+            shaders_compiled,
+            meshes_cached: geom_stats.meshes_cached,
+            meshes_loaded: geom_stats.meshes_loaded,
+            blas_cached: geom_stats.blas_cached,
+            blas_built: geom_stats.blas_built,
+            meshes_bundle_hit: geom_stats.meshes_bundle_hit,
+            skins_cached: geom_stats.skins_cached,
+            pictures_cached: 0,
+            pictures_loaded: 0,
+        };
+        let runner = cache
+            .and_then(|c| c.runner.take())
+            .unwrap_or_else(|| Runner::new(gpu));
         Ok(Self {
             film,
             quality,
-            runner: Runner::new(gpu),
+            runner,
             values: Values::new(gpu, film, &world, &BTreeSet::new())?,
             movers,
             geometry,
@@ -255,7 +287,7 @@ impl<'a> Clay<'a> {
             colours,
             bands,
             shaders: shaders.files(),
-            costs: shaders.costs(),
+            costs,
             warnings: shaders.warnings().to_vec(),
             kernels: shaders.kernels(),
             waited,
@@ -264,11 +296,26 @@ impl<'a> Clay<'a> {
             pictures,
             world,
             picture_only: false,
+            open_stats,
         })
     }
 
     pub(crate) fn learned(&mut self) -> (&mut Runner, &[Kernel]) {
         (&mut self.runner, &self.kernels)
+    }
+
+    pub(crate) fn recycle(&mut self, gpu: &Device, cache: &mut Cache) {
+        let old = std::mem::replace(&mut self.runner, Runner::new(gpu));
+        cache.runner = Some(old);
+    }
+
+    pub(crate) fn cache_stats(&self) -> CacheStats {
+        let (pictures_cached, pictures_loaded) = self.pictures.cache_counts();
+        CacheStats {
+            pictures_cached,
+            pictures_loaded,
+            ..self.open_stats
+        }
     }
 
     pub(crate) fn shaders(&self) -> &[(String, Digest)] {

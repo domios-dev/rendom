@@ -142,9 +142,9 @@ impl Copies {
                 .flat_map(|p| (0..p.rest.len()).map(|row| p.shapes.of.get(row).is_some_and(|n| *n > 0)))
                 .collect();
             // a mesh is the only body of its model, and its structure is there already
-            let only = model.pieces.iter().find_map(|pieces| pieces.shapes.mesh);
+            let only = model.pieces.iter().find_map(|pieces| pieces.shapes.mesh.map(|m| (m, pieces.shapes.mesh_key)));
             models.push(match (only, meshes) {
-                (Some(only), Some(meshes)) => meshes.shape(only),
+                (Some((only, key)), Some(meshes)) => meshes.shape_by_key(key, only),
                 _ => mesh(gpu, &format!("model {n}"), &own, &shaped)?,
             });
         }

@@ -1,7 +1,6 @@
 use crate::{OutputError, OutputErrorCode, write_atomically};
 use rendom_image::{ColorSpace, Extent2D, Image, PixelBuffer, PixelFormat};
-use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::Path;
 
 /// PNG zlib compression preset.
@@ -71,6 +70,15 @@ pub fn encode_png_to_writer<W: Write>(
         PngCompression::Default => png::Compression::Default,
         PngCompression::Best => png::Compression::Best,
     });
+    if options.compression == PngCompression::Fast {
+        // 16-bit fast PNGs skip scanline filtering/unfiltering (low bytes are nearly incompressible,
+        // so NoFilter saves ~40% encode+decode CPU time while keeping 100% lossless bit-identical pixels).
+        // 8-bit PNGs keep Sub filter for compact guide/draft sizes.
+        encoder.set_filter(match bit_depth {
+            png::BitDepth::Sixteen => png::FilterType::NoFilter,
+            _ => png::FilterType::Sub,
+        });
+    }
     if matches!(image.color_space(), ColorSpace::Srgb | ColorSpace::Rec709) {
         encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
     }
@@ -84,9 +92,29 @@ pub fn encode_png_to_writer<W: Write>(
                 .map_err(|e| map_png_encode_error(e, path_for_error))?;
         }
         PixelBuffer::U16(data) => {
-            let mut be_bytes = Vec::with_capacity(data.len() * 2);
-            for &sample in data {
-                be_bytes.extend_from_slice(&sample.to_be_bytes());
+            let mut be_bytes = vec![0u8; data.len() * 2];
+            if data.len() >= 250_000 {
+                let threads = std::thread::available_parallelism()
+                    .map_or(1, |n| n.get())
+                    .clamp(1, 8);
+                let chunk_samples = data.len().div_ceil(threads);
+                std::thread::scope(|scope| {
+                    for (src, dst) in data.chunks(chunk_samples).zip(be_bytes.chunks_mut(chunk_samples * 2)) {
+                        scope.spawn(move || {
+                            for (&sample, pair) in src.iter().zip(dst.chunks_exact_mut(2)) {
+                                let b = sample.to_be_bytes();
+                                pair[0] = b[0];
+                                pair[1] = b[1];
+                            }
+                        });
+                    }
+                });
+            } else {
+                for (&sample, pair) in data.iter().zip(be_bytes.chunks_exact_mut(2)) {
+                    let b = sample.to_be_bytes();
+                    pair[0] = b[0];
+                    pair[1] = b[1];
+                }
             }
             png_writer
                 .write_image_data(&be_bytes)
@@ -125,8 +153,8 @@ pub fn write_png(
 
 /// Reads an 8-bit or 16-bit PNG file from disk into an [`Image`] with exact pixel values.
 pub fn read_png(path: &Path) -> Result<Image, OutputError> {
-    let file = File::open(path).map_err(|e| OutputError::from_io(e, path, "open PNG file"))?;
-    read_png_from_reader(BufReader::new(file), Some(path))
+    let bytes = std::fs::read(path).map_err(|e| OutputError::from_io(e, path, "read PNG file"))?;
+    read_png_from_reader(std::io::Cursor::new(bytes), Some(path))
 }
 
 /// Reads a PNG from any `Read` stream into an [`Image`].
@@ -181,9 +209,29 @@ pub fn read_png_from_reader<R: Read>(
                     path_for_error.map(Path::to_path_buf),
                 ));
             }
-            let mut out = Vec::with_capacity(bytes.len() / 2);
-            for chunk in bytes.chunks_exact(2) {
-                out.push(u16::from_be_bytes([chunk[0], chunk[1]]));
+            let sample_count = bytes.len() / 2;
+            let mut out = vec![0u16; sample_count];
+            if sample_count >= 250_000 {
+                let threads = std::thread::available_parallelism()
+                    .map_or(1, |n| n.get())
+                    .clamp(1, 8);
+                let chunk_samples = sample_count.div_ceil(threads);
+                std::thread::scope(|scope| {
+                    for (src, dst) in bytes
+                        .chunks(chunk_samples * 2)
+                        .zip(out.chunks_mut(chunk_samples))
+                    {
+                        scope.spawn(move || {
+                            for (pair, slot) in src.chunks_exact(2).zip(dst.iter_mut()) {
+                                *slot = u16::from_be_bytes([pair[0], pair[1]]);
+                            }
+                        });
+                    }
+                });
+            } else {
+                for (pair, slot) in bytes.chunks_exact(2).zip(out.iter_mut()) {
+                    *slot = u16::from_be_bytes([pair[0], pair[1]]);
+                }
             }
             Image::from_u16(size, format, color_space, out).map_err(OutputError::from)
         }

@@ -165,7 +165,7 @@ impl Field {
     fn of(gpu: &Device, mut shaders: Shaders, film: Film, file: &Path, tick: Tick, want_pattern: bool) -> Result<Self, Error> {
         let names = names(film.scene, None, file, film.folder)?;
         let own = rendom_geometry::Field {
-            files: vec![("names.slang".into(), names.text)],
+            files: vec![("names.slang".into(), names.text.to_string())],
             ..rendom_geometry::Field::new(file)
         };
         let source = with_field(shaders.engine("ask_field.slang"), Some(&own)).map_err(of_card)?;
@@ -403,7 +403,7 @@ impl Paint {
         let (distance, own) = (shaders.film_file(distance)?, shaders.film_file(surface)?);
         let names = names_of(film.scene, Some(look), &[&distance, &own], film.folder)?;
         let own = rendom_geometry::Field {
-            files: vec![("names.slang".into(), names.text)],
+            files: vec![("names.slang".into(), names.text.to_string())],
             ..rendom_geometry::Field::new(distance)
         };
         let source = with_field(shaders.engine("ask_surface.slang"), Some(&own)).map_err(of_card)?;

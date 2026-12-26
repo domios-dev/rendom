@@ -14,13 +14,16 @@
 
 use crate::error::refused;
 use crate::values::{COPY_ROWS, buffer_name, known, slang, word};
-use rendom_core::{Error, Name};
+use rendom_core::{Digest, Error, Name};
 use rendom_look::Module;
 use rendom_scene::{FrameState, Look, MOST_BANDS, Scene};
 use rendom_shader::read_file;
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 /// Bits of a place that count from the track of its word, half of them backwards.
 const STEP_BITS: u32 = 20;
@@ -32,7 +35,7 @@ const BAND: &str = "filmBand";
 const BANDS_WORD: &str = "LOOK_BANDS";
 
 /// What the text of a shader and of all it includes speaks of.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Spoken {
     words: BTreeSet<String>,
     /// A name may be meant that does not stand there.
@@ -40,6 +43,133 @@ struct Spoken {
     /// Two places are, or may be, set against each other.
     relates: bool,
 }
+
+static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
+
+struct CachedTracks {
+    id: u64,
+    keys: Vec<Name>,
+    by_word: HashMap<String, usize>,
+    duplicate: Option<String>,
+}
+
+static TRACK_INDEX_CACHE: Mutex<Option<Arc<CachedTracks>>> = Mutex::new(None);
+
+fn track_index_of(scene: &Scene) -> Arc<CachedTracks> {
+    {
+        let guard = TRACK_INDEX_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_ref()
+            && cached.keys.len() == scene.tracks.len()
+            && cached.keys.iter().zip(scene.tracks.keys()).all(|(a, b)| a == b)
+        {
+            return cached.clone();
+        }
+    }
+    let mut keys = Vec::with_capacity(scene.tracks.len());
+    let mut by_word = HashMap::with_capacity(scene.tracks.len());
+    let mut duplicate = None;
+    for (i, name) in scene.tracks.keys().enumerate() {
+        keys.push(name.clone());
+        let w = track_word(name);
+        if by_word.insert(w.clone(), i).is_some() && duplicate.is_none() {
+            duplicate = Some(w);
+        }
+    }
+    let built = Arc::new(CachedTracks {
+        id: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed),
+        keys,
+        by_word,
+        duplicate,
+    });
+    *TRACK_INDEX_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(built.clone());
+    built
+}
+
+struct SceneOpenCache {
+    scene_ptr: usize,
+    tracks: Arc<CachedTracks>,
+    objects: Vec<(Name, u32)>,
+    known: Option<Vec<(Name, rendom_core::attribute::Kind)>>,
+    copy_bits: u32,
+}
+
+thread_local! {
+    static SCENE_OPEN: RefCell<Option<SceneOpenCache>> = const { RefCell::new(None) };
+}
+
+/// Scoped guard that deduplicates `track_index_of`, `known(scene)`, and `objects` signature
+/// across the 20+ `names_of` calls inside a single `Full::with_cache` open on one immutable `&Scene`.
+pub(crate) struct SceneNamesGuard<'a> {
+    _marker: std::marker::PhantomData<&'a Scene>,
+    active: bool,
+}
+
+impl<'a> SceneNamesGuard<'a> {
+    pub(crate) fn begin(scene: &'a Scene) -> Self {
+        let already = SCENE_OPEN.with(|cell| cell.borrow().is_some());
+        if already {
+            return Self {
+                _marker: std::marker::PhantomData,
+                active: false,
+            };
+        }
+        let tracks = track_index_of(scene);
+        let objects = scene.objects.iter().map(|o| (o.name.clone(), o.id().0)).collect();
+        let copy_bits = scene.copy_bits();
+        SCENE_OPEN.with(|cell| {
+            *cell.borrow_mut() = Some(SceneOpenCache {
+                scene_ptr: std::ptr::from_ref(scene) as usize,
+                tracks,
+                objects,
+                known: None,
+                copy_bits,
+            });
+        });
+        Self {
+            _marker: std::marker::PhantomData,
+            active: true,
+        }
+    }
+}
+
+impl Drop for SceneNamesGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            SCENE_OPEN.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+        }
+    }
+}
+
+struct CachedSpoken {
+    id: u64,
+    files: Vec<PathBuf>,
+    folder: PathBuf,
+    deps: Vec<(PathBuf, Option<(SystemTime, u64)>, Digest)>,
+    spoken: Arc<Spoken>,
+}
+
+static SPOKEN_CACHE: Mutex<Vec<CachedSpoken>> = Mutex::new(Vec::new());
+const MAX_SPOKEN_CACHE: usize = 64;
+
+#[derive(PartialEq, Eq)]
+struct ModuleCacheKey {
+    spoken_id: u64,
+    tracks_id: u64,
+    copy_bits: u32,
+    objects: Vec<(Name, u32)>,
+    look: Option<(bool, bool, Vec<(Name, usize)>)>,
+    known: Vec<(Name, rendom_core::attribute::Kind)>,
+}
+
+struct CachedModule {
+    key: ModuleCacheKey,
+    module: Module,
+}
+
+static MODULE_CACHE: Mutex<Vec<CachedModule>> = Mutex::new(Vec::new());
+const MAX_MODULE_CACHE: usize = 64;
 
 /// The text without comments; what stood there is a blank.
 fn without_comments(text: &str) -> String {
@@ -91,10 +221,57 @@ const ENGINE: [&str; 8] = [
     "<rendom>/shader",
 ];
 
+fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
 impl Spoken {
+    /// Reads the files and all they take in, reusing the cached scan when all visited files match by stamp/digest.
+    fn of(files: &[&Path], folder: &Path) -> (u64, Arc<Self>) {
+        let file_keys: Vec<PathBuf> = files.iter().map(|p| p.to_path_buf()).collect();
+        let cached_candidate = {
+            let guard = SPOKEN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .iter()
+                .find(|c| c.files == file_keys && c.folder == folder)
+                .map(|c| (c.id, c.deps.clone(), c.spoken.clone()))
+        };
+        if let Some((id, deps, spoken)) = cached_candidate {
+            let fresh = deps.iter().all(|(p, saved_stamp, saved_digest)| {
+                if let (Some(expected), Some(now)) = (*saved_stamp, file_stamp(p))
+                    && expected == now
+                {
+                    return true;
+                }
+                read_file(p).is_some_and(|b| Digest::of(&b) == *saved_digest)
+            });
+            if fresh {
+                return (id, spoken);
+            }
+        }
+        let (spoken, deps) = Self::scan(files, folder);
+        let id = NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed);
+        let spoken = Arc::new(spoken);
+        let mut guard = SPOKEN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|c| !(c.files == file_keys && c.folder == folder));
+        while guard.len() >= MAX_SPOKEN_CACHE {
+            guard.remove(0);
+        }
+        guard.push(CachedSpoken {
+            id,
+            files: file_keys,
+            folder: folder.to_path_buf(),
+            deps,
+            spoken: spoken.clone(),
+        });
+        (id, spoken)
+    }
+
     /// Reads the files and all they take in. `folder` is that of the film.
-    fn of(files: &[&Path], folder: &Path) -> Self {
+    fn scan(files: &[&Path], folder: &Path) -> (Self, Vec<(PathBuf, Option<(SystemTime, u64)>, Digest)>) {
         let mut spoken = Self::default();
+        let mut deps = Vec::new();
         let mut open: Vec<PathBuf> = files.iter().map(|file| file.to_path_buf()).collect();
         let mut seen = BTreeSet::new();
         let beside: Vec<&Path> = files.iter().filter_map(|file| file.parent()).collect();
@@ -106,6 +283,7 @@ impl Spoken {
             let Some(bytes) = read_file(&path) else {
                 continue;
             };
+            deps.push((path.clone(), file_stamp(&path), Digest::of(&bytes)));
             let text = without_comments(&String::from_utf8_lossy(&bytes));
             spoken.take(&text);
             for line in text.lines() {
@@ -134,7 +312,7 @@ impl Spoken {
                 }
             }
         }
-        spoken
+        (spoken, deps)
     }
 
     /// The words of a text without comments.
@@ -252,35 +430,40 @@ pub fn names(scene: &Scene, look: Option<&Look>, file: &Path, folder: &Path) -> 
 
 /// The same for a shader that takes in several files of the film.
 pub fn names_of(scene: &Scene, look: Option<&Look>, files: &[&Path], folder: &Path) -> Result<Module, Error> {
-    let spoken = Spoken::of(files, folder);
-    let mut lines = BTreeMap::new();
-    let mut all = BTreeSet::new();
-    let mut add = |word: String, value: Option<String>| {
-        if !all.insert(word.clone()) {
-            return Err(refused(
-                "render.name_twice",
-                format!("two names become {word} in shaders"),
-                "rename one of them; a dot and an underscore look the same there",
-            ));
+    let (spoken_id, spoken) = Spoken::of(files, folder);
+    let has_surface = look.is_some_and(|l| l.surface.is_some());
+    let scene_ptr = std::ptr::from_ref(scene) as usize;
+    let (tracks, objects, copy_bits, known_cols) = SCENE_OPEN.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        if let Some(open) = borrow.as_mut()
+            && open.scene_ptr == scene_ptr
+        {
+            let known_cols = if has_surface {
+                open.known
+                    .get_or_insert_with(|| known(scene).into_iter().collect())
+                    .clone()
+            } else {
+                Vec::new()
+            };
+            return (open.tracks.clone(), open.objects.clone(), open.copy_bits, known_cols);
         }
-        if let Some(value) = value.filter(|_| spoken.speaks_of(&word)) {
-            lines.insert(word, value);
-        }
-        Ok(())
-    };
-    for object in &scene.objects {
-        add(format!("OBJECT_{}", object.name.in_shader()), Some(format!("{:#010x}", object.id().0)))?;
-    }
-    let order = Order::new(&spoken);
-    // where the words lie among the tracks; the state of every moment has the same tracks
-    let mut at = BTreeMap::new();
-    for (i, name) in scene.tracks.keys().enumerate() {
-        let word = track_word(name);
-        let place = order.place(&word, i).map(|place| place.to_string());
-        if place.is_some() {
-            at.insert(word.clone(), i);
-        }
-        add(word, place)?;
+        drop(borrow);
+        let tracks = track_index_of(scene);
+        let objects = scene.objects.iter().map(|o| (o.name.clone(), o.id().0)).collect();
+        let copy_bits = scene.copy_bits();
+        let known_cols = if has_surface {
+            known(scene).into_iter().collect()
+        } else {
+            Vec::new()
+        };
+        (tracks, objects, copy_bits, known_cols)
+    });
+    if let Some(dup) = &tracks.duplicate {
+        return Err(refused(
+            "render.name_twice",
+            format!("two names become {dup} in shaders"),
+            "rename one of them; a dot and an underscore look the same there",
+        ));
     }
     // Sibling looks sharing one `.slang` file get identical `names.slang` text (one compiled
     // pipeline) even when some looks omit optional keys; omitted keys read as 0.0 at runtime.
@@ -301,18 +484,92 @@ pub fn names_of(scene: &Scene, look: Option<&Look>, files: &[&Path], folder: &Pa
             }
         }
     }
+    let module_key = ModuleCacheKey {
+        spoken_id,
+        tracks_id: tracks.id,
+        copy_bits,
+        objects,
+        look: look.map(|_| {
+            (
+                has_surface,
+                any_bands,
+                shared.iter().map(|(n, &len)| (n.clone(), len)).collect(),
+            )
+        }),
+        known: known_cols.clone(),
+    };
+    {
+        let guard = MODULE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = guard.iter().find(|c| c.key == module_key) {
+            return Ok(hit.module.clone());
+        }
+    }
+    let mut lines = BTreeMap::new();
+    let mut all = BTreeSet::new();
+    let mut add = |word: String, value: Option<String>| {
+        if !all.insert(word.clone()) {
+            return Err(refused(
+                "render.name_twice",
+                format!("two names become {word} in shaders"),
+                "rename one of them; a dot and an underscore look the same there",
+            ));
+        }
+        if let Some(value) = value.filter(|_| spoken.speaks_of(&word)) {
+            lines.insert(word, value);
+        }
+        Ok(())
+    };
+    for object in &scene.objects {
+        let w = format!("OBJECT_{}", object.name.in_shader());
+        if tracks.by_word.contains_key(&w) {
+            return Err(refused(
+                "render.name_twice",
+                format!("two names become {w} in shaders"),
+                "rename one of them; a dot and an underscore look the same there",
+            ));
+        }
+        add(w, Some(format!("{:#010x}", object.id().0)))?;
+    }
+    let order = Order::new(&spoken);
     let mut close = scene.tracks.len();
     for (name, &len) in &shared {
         let word = look_word(name);
+        if tracks.by_word.contains_key(&word) {
+            return Err(refused(
+                "render.name_twice",
+                format!("two names become {word} in shaders"),
+                "rename one of them; a dot and an underscore look the same there",
+            ));
+        }
         let place = order.place(&word, close).map(|place| place.to_string());
         add(word, place)?;
         close += len;
     }
+    drop(add);
+    // where the words lie among the tracks; the state of every moment has the same tracks
+    let mut at = BTreeMap::new();
+    if spoken.all {
+        for (word, &i) in &tracks.by_word {
+            if let Some(place) = order.place(word, i) {
+                at.insert(word.clone(), i);
+                lines.insert(word.clone(), place.to_string());
+            }
+        }
+    } else {
+        for word in spoken.of_kind("VALUE_") {
+            if let Some(&i) = tracks.by_word.get(&word)
+                && let Some(place) = order.place(&word, i)
+            {
+                at.insert(word.clone(), i);
+                lines.insert(word, place.to_string());
+            }
+        }
+    }
     let mut text = String::from("module names;\n");
     let mut own = BTreeMap::new();
     // the last pass of a film asks for names as well, but it has no hit
-    if look.is_some_and(|look| look.surface.is_some()) {
-        for (name, kind) in known(scene) {
+    if has_surface {
+        for (name, kind) in known_cols {
             if let Some(other) = own.insert(word(&name), (name.clone(), kind)) {
                 return Err(refused(
                     "render.name_twice",
@@ -438,10 +695,21 @@ pub fn names_of(scene: &Scene, look: Option<&Look>, files: &[&Path], folder: &Pa
         }
         all
     };
-    Ok(Module {
-        text,
+    let module = Module {
+        text: Arc::from(text),
         numbers: Arc::new(numbers),
-    })
+    };
+    {
+        let mut guard = MODULE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.len() >= MAX_MODULE_CACHE {
+            guard.remove(0);
+        }
+        guard.push(CachedModule {
+            key: module_key,
+            module: module.clone(),
+        });
+    }
+    Ok(module)
 }
 
 #[cfg(test)]
@@ -487,7 +755,7 @@ mod tests {
         let look = scene.looks.values().next();
         let own = names(&scene, look, &folder.0.join("own.slang"), &folder.0).unwrap();
         let state = state_at(&scene, &Strikes::default(), Tick(0)).unwrap();
-        (own.text, (own.numbers)(&state, look))
+        (own.text.to_string(), (own.numbers)(&state, look))
     }
 
     fn place(text: &str, word: &str) -> usize {

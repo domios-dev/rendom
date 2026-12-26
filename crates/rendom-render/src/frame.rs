@@ -1,6 +1,7 @@
 //! Puts the passes of a frame together (`docs/ARCHITECTURE.md`, section 8).
 
 use crate::bake::Baker;
+use crate::cache::{Cache, CacheStats};
 use crate::error::{of_card, of_image, refused};
 use crate::memory::{Keeper, Plan, Remembered, Taken};
 use crate::parts::{Asked, Film, Moment, Parts, Pieces, World, card_tick};
@@ -65,6 +66,8 @@ pub(crate) struct Full<'a> {
     share_closed: bool,
     /// Read back only the finished sRGB picture (for live window playback); skips linear/ids/depth readback.
     picture_only: bool,
+    /// Resident cache counters recorded when opening this renderer.
+    open_stats: CacheStats,
 }
 
 /// A frame the card is working on.
@@ -111,43 +114,68 @@ impl<'a> Full<'a> {
         quality: &'a Quality,
         parts: impl FnOnce(&mut Shaders, &World, Film<'a>) -> Result<Parts<'a>, Error>,
     ) -> Result<Self, Error> {
+        Self::with_cache(gpu, film, quality, None, |shaders, world, film, _| parts(shaders, world, film))
+    }
+
+    /// As [`Full::with`], reusing unchanged GPU meshes, BLASes, shaders, pictures, and runner buffers from `cache`.
+    pub fn with_cache(
+        gpu: &Device,
+        film: Film<'a>,
+        quality: &'a Quality,
+        mut cache: Option<&mut Cache>,
+        parts: impl FnOnce(&mut Shaders, &World, Film<'a>, Option<&mut Cache>) -> Result<Parts<'a>, Error>,
+    ) -> Result<Self, Error> {
+        let _names_guard = crate::names::SceneNamesGuard::begin(film.scene);
         let mut errors = quality.check(film.scene);
         errors.extend(not_there_yet(quality));
         errors.extend(points::check(film.scene));
         if let Some(error) = Error::all(errors) {
             return Err(error);
         }
-        let pictures = Arc::new(Pictures::open(film.scene, film.folder)?);
-        let mut shaders = Shaders::new(gpu, film.folder);
+        let pic_cache = cache.as_deref().map(|c| c.pictures.clone());
+        let shader_cache = cache.as_deref().map(|c| c.shaders.clone());
+        let pictures = Arc::new(Pictures::open_with_cache(film.scene, film.folder, pic_cache)?);
+        let mut shaders = Shaders::with_cache(gpu, film.folder, shader_cache);
         // refuses a missing or outdated bake, so nobody draws a wrong pile
         let baked = rendom_sim::open(film.scene, film.time, film.folder)?;
         let mut world = World::new(&shaders, film.scene)?;
         world.attach(film.scene, &baked);
-        let parts = parts(&mut shaders, &world, film)?;
+        let parts = parts(&mut shaders, &world, film, cache.as_deref_mut())?;
         for gi in parts.geometry.skinned_groups() {
             if let Some(group) = world.groups.get_mut(gi) {
                 group.skinned = true;
             }
         }
+        let keeper = Keeper::new(gpu, film, &world)?;
         world.at_hand = Vec::new();
         let points = Points::new(&mut shaders, film)?;
         let layers = shaders.kernel(&shaders.engine("layers.slang"))?;
         let values = Values::new(gpu, film, &world, &parts.look.piece_values())?;
-        let keeper = Keeper::new(gpu, film, &world)?;
         let waited = shaders.wait()?;
+        let costs = shaders.costs();
+        let shaders_cached = shaders.cached_hits();
+        let shaders_compiled = costs.iter().filter(|c| !c.compiled || !c.kept).count();
+        let open_stats = CacheStats {
+            shaders_cached,
+            shaders_compiled,
+            ..parts.geometry.cache_stats()
+        };
+        let runner = cache
+            .and_then(|c| c.runner.take())
+            .unwrap_or_else(|| Runner::new(gpu));
         Ok(Self {
             keeper,
             baker: Baker::new(gpu),
             values,
             film,
             quality,
-            runner: Runner::new(gpu),
+            runner,
             world,
             parts,
             points,
             layers,
             shaders: shaders.files(),
-            costs: shaders.costs(),
+            costs,
             warnings: shaders.warnings().to_vec(),
             kernels: shaders.kernels(),
             waited,
@@ -156,11 +184,26 @@ impl<'a> Full<'a> {
             last_frame: None,
             share_closed: true,
             picture_only: false,
+            open_stats,
         })
     }
 
     pub(crate) fn learned(&mut self) -> (&mut Runner, &[Kernel]) {
         (&mut self.runner, &self.kernels)
+    }
+
+    pub(crate) fn recycle(&mut self, gpu: &Device, cache: &mut Cache) {
+        let old = std::mem::replace(&mut self.runner, Runner::new(gpu));
+        cache.runner = Some(old);
+    }
+
+    pub(crate) fn cache_stats(&self) -> CacheStats {
+        let (pictures_cached, pictures_loaded) = self.pictures.cache_counts();
+        CacheStats {
+            pictures_cached,
+            pictures_loaded,
+            ..self.open_stats
+        }
     }
 
     /// Path and content of every shader file in use, for [`crate::FrameInputs::shaders`].

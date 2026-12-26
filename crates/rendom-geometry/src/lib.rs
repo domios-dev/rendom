@@ -46,6 +46,7 @@
 //! - **Shadows** ([`Now::shadow`]) take any list of rays and know no lights.
 //! - A ray that starts inside a stone or a field finds the way out. The normal always points out of the solid.
 mod bodies;
+mod cache;
 mod copies;
 mod forms;
 mod geometry;
@@ -55,6 +56,7 @@ mod meshes;
 mod stone;
 mod world;
 
+pub use cache::{GeometryCache, GeometryCacheStats};
 pub use geometry::{
     Compile, Counts, EVERYWHERE, Geometry, HIT_BYTES, Moment, Now, PIECE_BYTES, RAY_BYTES,
     with_field,
