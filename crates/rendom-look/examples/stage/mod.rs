@@ -299,6 +299,7 @@ impl<'a> Player<'a> {
             planes,
             field,
             joined: None,
+            meshlets: false,
         };
         let mut kernels = Kernels::new(gpu, Compiler::new());
         let geometry = Geometry::new(gpu, &mut kernels, &world)?;
