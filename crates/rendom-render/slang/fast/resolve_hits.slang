@@ -5,12 +5,29 @@
 #if MESHES
 #include "mesh.slang"
 StructuredBuffer<uint3> mesh_triangles;
+#if LOD_MESHLETS
 StructuredBuffer<uint3> lod_triangles;
+#if LOD_PARTS
+StructuredBuffer<uint> lod_meshlet_first_tri;
+#endif
+#endif
 StructuredBuffer<float3> mesh_corners;
 StructuredBuffer<uint> mesh_normals;
 StructuredBuffer<uint> mesh_colours;
 static const uint NO_COLOURS = 0xffffffffu;
 static const uint LOD_SKIN_BIT = 0x80000000u;
+#if LOD_MESHLETS
+uint3 lodTriangleOf(uint prim)
+{
+#if LOD_PARTS
+    uint m_id = prim >> 6u;
+    uint local_tri = prim & 63u;
+    return lod_triangles[lod_meshlet_first_tri[m_id] + local_tri];
+#else
+    return lod_triangles[prim];
+#endif
+}
+#endif
 #if SKINS
 struct MeshSkin
 {
@@ -23,7 +40,19 @@ struct MeshPart { uint first; uint material; };
 StructuredBuffer<MeshSkin> mesh_skins;
 StructuredBuffer<MeshPart> mesh_parts;
 StructuredBuffer<Named> part_named;
-StructuredBuffer<uint> lod_parts;
+#if LOD_MESHLETS && LOD_PARTS
+StructuredBuffer<uint> lod_meshlet_parts;
+#endif
+#if LOD_MESHLETS
+uint lodPartOf(uint prim)
+{
+#if LOD_PARTS
+    return lod_meshlet_parts[prim >> 6u];
+#else
+    return 0u;
+#endif
+}
+#endif
 
 uint meshPartOf(uint row, uint triangle)
 {
@@ -214,7 +243,11 @@ void reconstruct(uint2 vis, Ray ray, out Hit hit, out uint2 skin_out, out uint f
     {
         bool is_lod = (kind == KIND_MESH_LOD);
         MeshRest m = meshOf(id);
-        uint3 tri = is_lod ? lod_triangles[prim] : mesh_triangles[m.first_triangle + prim];
+#if LOD_MESHLETS
+        uint3 tri = is_lod ? lodTriangleOf(prim) : mesh_triangles[m.first_triangle + prim];
+#else
+        uint3 tri = mesh_triangles[m.first_triangle + prim];
+#endif
         uint3 cidx = tri + m.first_corner;
         float3 p0 = mesh_corners[cidx.x] * half_size;
         float3 p1 = mesh_corners[cidx.y] * half_size;
@@ -299,7 +332,11 @@ void reconstruct(uint2 vis, Ray ray, out Hit hit, out uint2 skin_out, out uint f
 #if SKINS
             if (nm.parts != 0u)
             {
-                uint part = is_lod ? lod_parts[prim] : meshPartOf(id, prim);
+#if LOD_MESHLETS
+                uint part = is_lod ? lodPartOf(prim) : meshPartOf(id, prim);
+#else
+                uint part = meshPartOf(id, prim);
+#endif
                 nm = part_named[nm.parts - 1u + part];
             }
 #endif
@@ -374,7 +411,11 @@ uint sampleKey(uint2 vis)
 #if MESHES && SKINS
     if (kind == KIND_MESH || kind == KIND_MESH_LOD)
     {
-        uint part = (kind == KIND_MESH_LOD) ? lod_parts[vis.y] : meshPartOf(id, vis.y);
+#if LOD_MESHLETS
+        uint part = (kind == KIND_MESH_LOD) ? lodPartOf(vis.y) : meshPartOf(id, vis.y);
+#else
+        uint part = meshPartOf(id, vis.y);
+#endif
         return (id & 0x00ffffffu) | ((part & 0x0fu) << 24u) | (KIND_MESH << 28u);
     }
 #endif

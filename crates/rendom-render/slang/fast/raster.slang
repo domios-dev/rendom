@@ -29,6 +29,19 @@ struct DrawPush
     uint first_tri;
 };
 [[vk::push_constant]] ConstantBuffer<DrawPush> draw;
+#elif MODE == 4
+struct LodDrawPush
+{
+    uint base_draw;
+};
+[[vk::push_constant]] ConstantBuffer<LodDrawPush> lod_base;
+struct MeshletDrawMeta
+{
+    uint row;
+    uint first_corner;
+    uint first_prim;
+    uint _pad;
+};
 #endif
 
 #if MODE == 2
@@ -42,12 +55,15 @@ struct PlaneRest
 };
 #endif
 
-#if MODE == 0 || MODE == 1
+#if MODE == 0 || MODE == 1 || MODE == 4
 StructuredBuffer<PieceRest> rest;
 StructuredBuffer<PieceNow> now;
 #endif
 #if MODE == 0
 StructuredBuffer<float3> mesh_corners;
+#elif MODE == 4
+StructuredBuffer<float3> mesh_corners;
+StructuredBuffer<MeshletDrawMeta> lod_draws;
 #elif MODE == 1
 StructuredBuffer<uint> box_rows;
 #elif MODE == 2
@@ -89,6 +105,29 @@ VSOut vs_mesh(uint vid : SV_VertexID)
     }
     PieceRest r = rest[row];
     float3 u = mesh_corners[draw.first_corner + vid];
+    float3 w = pieceMiddle(r, n) + rotate(n.turn, u * (0.5 * n.size));
+    o.pos = projectWorld(w);
+    return o;
+}
+#endif
+
+#if MODE == 4
+[shader("vertex")]
+VSOut vs_mesh_lod(uint vid : SV_VertexID, uint draw_id : SV_DrawIndex)
+{
+    VSOut o;
+    MeshletDrawMeta meta = lod_draws[lod_base.base_draw + draw_id];
+    uint row = meta.row;
+    o.packed = (KIND_MESH_LOD << 28u) | row;
+    o.first_tri = meta.first_prim;
+    PieceNow n = now[row];
+    if (any(n.size <= 0.0))
+    {
+        o.pos = float4(0.0, 0.0, -1.0, 1.0);
+        return o;
+    }
+    PieceRest r = rest[row];
+    float3 u = mesh_corners[meta.first_corner + vid];
     float3 w = pieceMiddle(r, n) + rotate(n.turn, u * (0.5 * n.size));
     o.pos = projectWorld(w);
     return o;

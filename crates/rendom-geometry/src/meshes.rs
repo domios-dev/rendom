@@ -1,12 +1,12 @@
 //! Meshes of triangles on the card, each different one once (and each skinned instance with its own posed corners and BLAS).
 
-use crate::cache::{GeometryCache, GeometryCacheStats, MeshesLayoutKey, StaticBlasKey};
+use crate::cache::{CachedMeshlets, GeometryCache, GeometryCacheStats, MeshesLayoutKey, StaticBlasKey};
 use crate::world::{World, refused};
 use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
 use rendom_core::{Digest, Tick};
 use rendom_core::math::Vec3;
-use rendom_gpu::{Accel, Buffer, Device, Mesh as Triangles, Result};
+use rendom_gpu::{Accel, Buffer, Device, Memory, Mesh as Triangles, Result};
 use rendom_mesh::{Beyond, BoneMatrix, Mesh, MeshletConfig, MeshletHierarchy, Picture, Skeleton};
 use std::sync::Arc;
 
@@ -243,6 +243,34 @@ impl Cuts {
     }
 }
 
+/// Per-entry static Cluster-LOD metadata linking a mesh entry to its slice in [`LodMeshletGpu`].
+#[derive(Clone)]
+pub(crate) struct StaticMeshletEntry {
+    pub hierarchy: Arc<MeshletHierarchy>,
+    pub meshlet_first_tri: Arc<[u32]>,
+    pub meshlet_tri_counts: Arc<[u32]>,
+    pub lod_tri_base: u32,
+    pub lod_meshlet_base: u32,
+}
+
+/// GPU-resident static Cluster-LOD buffers shared across all instances of heavy static meshes.
+pub(crate) struct LodMeshletGpu {
+    /// Flat `[u32; 3]` original corner indices for all meshlets across all LOD levels (`Memory::Device`).
+    pub triangles: Buffer,
+    /// Per-meshlet starting triangle offset into `triangles` (1 `u32` per meshlet).
+    pub meshlet_first_tri: Buffer,
+    /// Per-meshlet `Mesh::parts` index (1 `u32` per meshlet); `None` when all LOD meshes are single-part.
+    pub meshlet_parts: Option<Buffer>,
+}
+
+impl LodMeshletGpu {
+    fn bytes(&self) -> u64 {
+        self.triangles.size()
+            + self.meshlet_first_tri.size()
+            + self.meshlet_parts.as_ref().map_or(0, Buffer::size)
+    }
+}
+
 pub(crate) struct Meshes {
     pub buffers: [Buffer; 6],
     /// One ray structure for each static form and one dynamic structure for each skinned actor.
@@ -266,9 +294,11 @@ pub(crate) struct Meshes {
     entries_skinned: Vec<bool>,
     /// Number of static compacted BLASes inside `shapes` (for cache reuse accounting).
     static_blas_count: usize,
-    /// Optional Cluster-LOD meshlet hierarchy per entry (populated for static single-moment meshes >= 16k tris
+    /// Optional Cluster-LOD meshlet entry per mesh (populated for static single-moment meshes >= 16k tris
     /// when `World::meshlets` is enabled for `Way::Fast`).
-    meshlets: Vec<Option<Arc<MeshletHierarchy>>>,
+    meshlets: Vec<Option<StaticMeshletEntry>>,
+    /// GPU-resident Cluster-LOD index & per-meshlet lookup buffers shared across all instances.
+    lod_gpu: Option<LodMeshletGpu>,
     /// Number of non-empty meshlet hierarchies held by this bundle (for cache reuse accounting).
     meshlet_count: usize,
 }
@@ -663,8 +693,9 @@ impl Meshes {
                 total_bones,
             })
         };
-        // Lazily build and cache Cluster-LOD meshlet hierarchies for heavy static meshes when requested (Way::Fast).
-        let mut meshlets: Vec<Option<Arc<MeshletHierarchy>>> = vec![None; entries.len()];
+        // Lazily build and cache Cluster-LOD meshlet hierarchies + GPU-resident flat triangle index buffers
+        // in VRAM (shared across all instances of each unique static mesh).
+        let mut cached_meshlets: Vec<Option<Arc<CachedMeshlets>>> = vec![None; entries.len()];
         let mut meshlets_reused = 0usize;
         let mut meshlets_built = 0usize;
         if world.meshlets {
@@ -679,31 +710,143 @@ impl Meshes {
                 if let (Some(c), Some(digest)) = (cache.as_deref(), key)
                     && let Some(cached) = c.get_meshlets(digest)
                 {
-                    meshlets[idx] = Some(cached);
+                    cached_meshlets[idx] = Some(cached);
                     meshlets_reused += 1;
                     continue;
                 }
                 to_build.push((idx, *mesh, *key));
             }
-            let built_hierarchies: Vec<(usize, Option<Digest>, Arc<MeshletHierarchy>)> = if to_build.len() > 1 {
-                to_build
-                    .into_par_iter()
-                    .map(|(idx, mesh, key)| (idx, key, Arc::new(MeshletHierarchy::build(mesh, MeshletConfig::default()))))
-                    .collect()
-            } else {
-                to_build
-                    .into_iter()
-                    .map(|(idx, mesh, key)| (idx, key, Arc::new(MeshletHierarchy::build(mesh, MeshletConfig::default()))))
-                    .collect()
-            };
-            for (idx, key, hier) in built_hierarchies {
-                if let (Some(c), Some(digest)) = (cache.as_deref_mut(), key) {
-                    c.insert_meshlets(digest, hier.clone());
+            let built_raw: Vec<(usize, Option<Digest>, Arc<MeshletHierarchy>, Vec<[u32; 3]>, Vec<u32>, Vec<u32>, Vec<u32>)> =
+                if to_build.len() > 1 {
+                    to_build
+                        .into_par_iter()
+                        .map(|(idx, mesh, key)| {
+                            let hier = Arc::new(MeshletHierarchy::build(mesh, MeshletConfig::default()));
+                            let (tris, first_tri, tri_counts, parts) = hier.flatten_all_triangles();
+                            (idx, key, hier, tris, first_tri, tri_counts, parts)
+                        })
+                        .collect()
+                } else {
+                    to_build
+                        .into_iter()
+                        .map(|(idx, mesh, key)| {
+                            let hier = Arc::new(MeshletHierarchy::build(mesh, MeshletConfig::default()));
+                            let (tris, first_tri, tri_counts, parts) = hier.flatten_all_triangles();
+                            (idx, key, hier, tris, first_tri, tri_counts, parts)
+                        })
+                        .collect()
+                };
+            for (idx, key, hier, mut tris, first_tri, tri_counts, parts) in built_raw {
+                let total_triangles = tris.len() as u32;
+                let multi_part = hier.has_multiple_parts();
+                if tris.is_empty() {
+                    tris.push([0; 3]);
                 }
-                meshlets[idx] = Some(hier);
+                let gpu_triangles = gpu.upload("meshlet lod triangles", &tris)?;
+                let meshlet_parts: Arc<[u32]> = if multi_part {
+                    parts.into()
+                } else {
+                    Arc::from([])
+                };
+                let entry = Arc::new(CachedMeshlets {
+                    hierarchy: hier,
+                    meshlet_first_tri: first_tri.into(),
+                    meshlet_tri_counts: tri_counts.into(),
+                    meshlet_parts,
+                    gpu_triangles,
+                    total_triangles,
+                    multi_part,
+                });
+                if let (Some(c), Some(digest)) = (cache.as_deref_mut(), key) {
+                    c.insert_meshlets(digest, entry.clone());
+                }
+                cached_meshlets[idx] = Some(entry);
                 meshlets_built += 1;
             }
         }
+
+        // Pack all active static LOD meshes into one shared GPU-resident buffer set (zero-copy when 1 unique mesh).
+        const MAX_GLOBAL_MESHLETS: u64 = 1 << 25;
+        let mut meshlets: Vec<Option<StaticMeshletEntry>> = vec![None; entries.len()];
+        let mut active_lod: Vec<(usize, Arc<CachedMeshlets>, u32, u32)> = Vec::new();
+        let mut total_lod_tris: u64 = 0;
+        let mut total_lod_meshlets: u64 = 0;
+        let mut any_multi_part = false;
+        for (idx, maybe) in cached_meshlets.into_iter().enumerate() {
+            let Some(cm) = maybe else { continue };
+            let m_count = cm.meshlet_first_tri.len() as u64;
+            let t_count = u64::from(cm.total_triangles);
+            if m_count == 0 || t_count == 0 {
+                continue;
+            }
+            if (total_lod_tris + t_count) * 3 > u64::from(u32::MAX)
+                || total_lod_meshlets + m_count >= MAX_GLOBAL_MESHLETS
+            {
+                continue;
+            }
+            let tri_base = total_lod_tris as u32;
+            let meshlet_base = total_lod_meshlets as u32;
+            total_lod_tris += t_count;
+            total_lod_meshlets += m_count;
+            any_multi_part |= cm.multi_part;
+            meshlets[idx] = Some(StaticMeshletEntry {
+                hierarchy: cm.hierarchy.clone(),
+                meshlet_first_tri: cm.meshlet_first_tri.clone(),
+                meshlet_tri_counts: cm.meshlet_tri_counts.clone(),
+                lod_tri_base: tri_base,
+                lod_meshlet_base: meshlet_base,
+            });
+            active_lod.push((idx, cm, tri_base, meshlet_base));
+        }
+
+        let lod_gpu = if active_lod.is_empty() {
+            None
+        } else {
+            let triangles_buf = if active_lod.len() == 1 {
+                // Zero-copy, zero extra VRAM when one unique heavy static mesh is instanced across the scene.
+                active_lod[0].1.gpu_triangles.clone()
+            } else {
+                let combined = gpu.buffer(
+                    "all meshlet lod triangles",
+                    total_lod_tris * size_of::<[u32; 3]>() as u64,
+                    Memory::Device,
+                )?;
+                let mut cmd = gpu.commands()?;
+                for (_, cm, tri_base, _) in &active_lod {
+                    let bytes = u64::from(cm.total_triangles) * size_of::<[u32; 3]>() as u64;
+                    let dst = u64::from(*tri_base) * size_of::<[u32; 3]>() as u64;
+                    cmd.copy_buffer_range(&cm.gpu_triangles, 0, &combined, dst, bytes)?;
+                }
+                gpu.submit(cmd)?;
+                combined
+            };
+
+            let mut all_first_tri: Vec<u32> = Vec::with_capacity(total_lod_meshlets as usize);
+            let mut all_parts: Vec<u32> = if any_multi_part {
+                Vec::with_capacity(total_lod_meshlets as usize)
+            } else {
+                Vec::new()
+            };
+            for (_, cm, tri_base, _) in &active_lod {
+                all_first_tri.extend(cm.meshlet_first_tri.iter().map(|&off| tri_base + off));
+                if any_multi_part {
+                    if cm.multi_part {
+                        all_parts.extend_from_slice(&cm.meshlet_parts);
+                    } else {
+                        all_parts.resize(all_parts.len() + cm.meshlet_first_tri.len(), 0);
+                    }
+                }
+            }
+            let meshlet_first_tri_buf = gpu.upload("meshlet lod first tri", &all_first_tri)?;
+            let meshlet_parts_buf = any_multi_part
+                .then(|| gpu.upload("meshlet lod parts", &all_parts))
+                .transpose()?;
+            Some(LodMeshletGpu {
+                triangles: triangles_buf,
+                meshlet_first_tri: meshlet_first_tri_buf,
+                meshlet_parts: meshlet_parts_buf,
+            })
+        };
         let meshlet_count = meshlets.iter().filter(|h| h.is_some()).count();
 
         let built = Arc::new(Self {
@@ -728,6 +871,7 @@ impl Meshes {
             entry_keys,
             static_blas_count,
             meshlets,
+            lod_gpu,
             meshlet_count,
         });
         if let Some(c) = cache.as_deref_mut() {
@@ -817,8 +961,13 @@ impl Meshes {
         Some((rest.first_triangle, self.last_counts[idx], rest.first_corner))
     }
 
-    /// Cached Cluster-LOD meshlet hierarchy for `row`, if `row` is a heavy static single-moment mesh.
-    pub fn meshlets_for_row(&self, row: u32) -> Option<Arc<MeshletHierarchy>> {
+    /// GPU-resident static Cluster-LOD buffers, if any heavy static mesh has a meshlet hierarchy.
+    pub fn lod_gpu(&self) -> Option<&LodMeshletGpu> {
+        self.lod_gpu.as_ref()
+    }
+
+    /// Cached Cluster-LOD meshlet entry for `row`, if `row` is a heavy static single-moment mesh.
+    pub fn meshlet_entry_for_row(&self, row: u32) -> Option<StaticMeshletEntry> {
         let entry = *self.of_cpu.get(row as usize)?;
         if entry == 0 {
             return None;
@@ -839,7 +988,8 @@ impl Meshes {
         let cuts = self.cuts.iter().flat_map(|cuts| &cuts.buffers);
         let patterns = self.patterns.iter().flat_map(|patterns| &patterns.buffers);
         let skin = self.skinning.as_ref().map_or(0, Skinning::bytes);
-        structures + skin + self.buffers.iter().chain(cuts).chain(patterns).map(Buffer::size).sum::<u64>()
+        let lod = self.lod_gpu.as_ref().map_or(0, LodMeshletGpu::bytes);
+        structures + skin + lod + self.buffers.iter().chain(cuts).chain(patterns).map(Buffer::size).sum::<u64>()
     }
 }
 

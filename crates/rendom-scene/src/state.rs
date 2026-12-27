@@ -108,6 +108,10 @@ pub fn state_at(scene: &Scene, strikes: &Strikes, tick: Tick) -> Result<FrameSta
         .tracks
         .iter()
         .map(|(name, track)| {
+            if let [only] = track.keys.as_slice() {
+                only.at.resolve(strikes)?;
+                return Ok((name.clone(), only.value));
+            }
             let keys = track.keys.iter();
             let keys = keys.map(|key| (&key.at, key.ease, [f64::from(key.value)]));
             let keys = in_order(&track_of(name), keys, strikes)?;
@@ -124,6 +128,71 @@ pub fn state_at(scene: &Scene, strikes: &Strikes, tick: Tick) -> Result<FrameSta
         objects,
         values,
     })
+}
+
+/// Updates an existing [`FrameState`] (previously returned by [`state_at`] for the same `scene`
+/// and `strikes`) in place for a new `tick`.
+///
+/// Produces a state bit-identical to [`state_at`] while skipping re-evaluation and heap cloning
+/// of constant 1-key tracks and static objects with no operators.
+pub fn update_state_at(
+    scene: &Scene,
+    strikes: &Strikes,
+    tick: Tick,
+    state: &mut FrameState,
+) -> Result<(), Error> {
+    let (shot, shot_end) = shot_at(scene, strikes, tick)?;
+    let of = camera_of(&shot.name);
+    let keys = shot.camera.iter();
+    let keys = keys.map(|key| (&key.at, key.ease, camera_to_array(&key.camera)));
+    let camera = array_to_camera(eval_keys(&in_order(&of, keys, strikes)?, tick)?);
+    if let Some(fault) = check_camera(&camera) {
+        return Err(Error::new(
+            Failure::Refused,
+            "scene.bad_camera",
+            format!("{of} at tick {}: {fault}", tick.0),
+            "add a key, so that the camera goes around its target",
+        ));
+    }
+    state.tick = tick;
+    if state.shot != shot.name {
+        state.shot = shot.name.clone();
+    }
+    state.shot_end = shot_end;
+    state.shutter = shot.shutter;
+    state.camera = camera;
+
+    for (object, slot) in scene.objects.iter().zip(state.objects.iter_mut()) {
+        if !is_static_rest_object(object) {
+            slot.space = space_at(object, strikes, tick)?;
+        }
+    }
+    for (name, track) in &scene.tracks {
+        if track.keys.len() == 1 {
+            continue;
+        }
+        let keys = track.keys.iter();
+        let keys = keys.map(|key| (&key.at, key.ease, [f64::from(key.value)]));
+        let keys = in_order(&track_of(name), keys, strikes)?;
+        let value = eval_keys(&keys, tick)?[0] as f32;
+        if let Some(slot) = state.values.get_mut(name) {
+            *slot = value;
+        }
+    }
+    Ok(())
+}
+
+/// `true` when `space_at` is guaranteed constant (`Ok(own)`) for every tick.
+fn is_static_rest_object(object: &Object) -> bool {
+    match &object.build {
+        Build::Solid { extra, operators }
+        | Build::Letters { extra, operators, .. }
+        | Build::Mesh { extra, operators, .. }
+        | Build::Field { shape: Some(_), extra, operators, .. } => {
+            operators.nodes.is_empty() && extra.columns.is_empty()
+        }
+        _ => true,
+    }
 }
 
 /// Does the camera rest at this moment: between two equal keys, after a key that holds, and outside the first and last
@@ -216,6 +285,9 @@ fn space_at(
     else {
         return Ok(Ok(own));
     };
+    if is_static_rest_object(object) {
+        return Ok(Ok(own));
+    }
     let (table, graph) = object.pieces().expect("a solid object has one piece");
     let engine = known_operators();
     let films = |node: &&Node| !engine.iter().any(|known| known.name == node.operator);

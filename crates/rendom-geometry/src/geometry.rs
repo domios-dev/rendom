@@ -30,6 +30,20 @@ pub const EVERYWHERE: [Vec3; 2] = [[-1e5; 3], [1e5; 3]];
 pub(crate) const VALUES: &str = "film_values";
 /// The length of a row of shadow rays: the card takes at most 65,535 groups in one direction.
 
+/// Static Cluster-LOD meshlet metadata for one mesh draw, referencing GPU-resident buffers in [`RasterData::lod_meshlets`].
+#[derive(Clone, Debug)]
+pub struct RasterMeshletData {
+    pub hierarchy: Arc<rendom_mesh::MeshletHierarchy>,
+    /// Per-meshlet starting triangle offset relative to `lod_tri_base`.
+    pub meshlet_first_tri: Arc<[u32]>,
+    /// Per-meshlet triangle count (`<= 64`).
+    pub meshlet_tri_counts: Arc<[u32]>,
+    /// Base triangle offset in GPU-resident `lod_triangles`.
+    pub lod_tri_base: u32,
+    /// Base meshlet index in GPU-resident `lod_meshlet_first_tri` / `lod_meshlet_parts`.
+    pub lod_meshlet_base: u32,
+}
+
 /// Draw metadata for one mesh piece row (static, rigid-moving, or GPU-skinned).
 #[derive(Clone, Debug)]
 pub struct RasterMeshDraw {
@@ -40,8 +54,8 @@ pub struct RasterMeshDraw {
     /// `true` when this row is guaranteed static at rest (`PieceRest`) for the current frame
     /// (not driven by operators, simulation, or skeletal skinning).
     pub is_static: bool,
-    /// Cached Cluster-LOD [`rendom_mesh::MeshletHierarchy`] for heavy static meshes (`>= 16,384` tris).
-    pub meshlets: Option<Arc<rendom_mesh::MeshletHierarchy>>,
+    /// Cached Cluster-LOD metadata for heavy static meshes (`>= 16,384` tris) whose triangles live GPU-resident in VRAM.
+    pub meshlets: Option<RasterMeshletData>,
 }
 
 /// Zero-copy view of the current sample's GPU geometry buffers and TLASes for hardware rasterization
@@ -60,6 +74,8 @@ pub struct RasterData {
     pub has_unlit: bool,
     pub meshes: Option<[BufferId; 6]>,
     pub patterns: Option<[BufferId; 2]>,
+    /// GPU-resident static Cluster-LOD buffers `(lod_triangles, lod_meshlet_first_tri, Option<lod_meshlet_parts>)`.
+    pub lod_meshlets: Option<(BufferId, BufferId, Option<BufferId>)>,
     pub mesh_draws: Vec<RasterMeshDraw>,
     pub box_rows: Vec<u32>,
 }
@@ -270,6 +286,8 @@ pub struct Now {
     cuts: Option<[BufferId; 4]>,
     /// Baked `pattern_point` of meshes that carry `_RENDOM_PATTERN`.
     patterns: Option<[BufferId; 2]>,
+    /// GPU-resident static Cluster-LOD buffers `(lod_triangles, lod_meshlet_first_tri, Option<lod_meshlet_parts>)`.
+    lod_meshlets: Option<(BufferId, BufferId, Option<BufferId>)>,
     skins: bool,
     /// The forms of those that change with time, and any skinned mesh actors.
     forms_of: Option<Arc<Meshes>>,
@@ -686,6 +704,19 @@ impl Geometry {
         self.meshes.as_ref().is_some_and(|m| m.patterns().is_some())
     }
 
+    /// Are any static meshes equipped with GPU-resident Cluster-LOD meshlet index buffers?
+    pub fn has_lod_meshlets(&self) -> bool {
+        self.meshes.as_ref().is_some_and(|m| m.lod_gpu().is_some())
+    }
+
+    /// Do any GPU-resident Cluster-LOD static meshes carry multiple parts (`part_index != 0`)?
+    pub fn has_lod_parts(&self) -> bool {
+        self.meshes
+            .as_ref()
+            .and_then(|m| m.lod_gpu())
+            .is_some_and(|l| l.meshlet_parts.is_some())
+    }
+
     /// Are any meshes of the world driven by a skeleton?
     pub fn has_skinned_meshes(&self) -> bool {
         self.meshes.as_ref().is_some_and(|m| m.has_skinned())
@@ -837,6 +868,14 @@ impl Geometry {
             meshes,
             cuts: self.meshes.as_ref().and_then(|m| Some(m.cuts()?.each_ref().map(|b| g.buffer(b)))),
             patterns: self.meshes.as_ref().and_then(|m| Some(m.patterns()?.each_ref().map(|b| g.buffer(b)))),
+            lod_meshlets: self.meshes.as_ref().and_then(|m| {
+                let lod = m.lod_gpu()?;
+                Some((
+                    g.buffer(&lod.triangles),
+                    g.buffer(&lod.meshlet_first_tri),
+                    lod.meshlet_parts.as_ref().map(|b| g.buffer(b)),
+                ))
+            }),
             skins: self.skins,
             forms_of: self.meshes.clone(),
             skin_bones: None,
@@ -1166,7 +1205,16 @@ impl Now {
                 {
                     let is_static = r.saturating_sub(obj_first) < obj_static;
                     let meshlets = if is_static {
-                        self.forms_of.as_ref().and_then(|m| m.meshlets_for_row(r))
+                        self.forms_of
+                            .as_ref()
+                            .and_then(|m| m.meshlet_entry_for_row(r))
+                            .map(|e| RasterMeshletData {
+                                hierarchy: e.hierarchy,
+                                meshlet_first_tri: e.meshlet_first_tri,
+                                meshlet_tri_counts: e.meshlet_tri_counts,
+                                lod_tri_base: e.lod_tri_base,
+                                lod_meshlet_base: e.lod_meshlet_base,
+                            })
                     } else {
                         None
                     };
@@ -1196,6 +1244,7 @@ impl Now {
             has_unlit: !self.only_landed && !self.unlit_ranges.is_empty(),
             meshes: self.meshes,
             patterns: self.patterns,
+            lod_meshlets: self.lod_meshlets,
             mesh_draws,
             box_rows,
         }

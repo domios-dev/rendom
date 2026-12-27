@@ -30,8 +30,8 @@ use rendom_graph::{
 };
 use rendom_image::{ColorSpace, Extent2D, Frame, FrameMetadata, Image, PixelFormat};
 use rendom_look::{FastStage, Look, asks_for_skins, with_library};
-use rendom_mesh::{MeshTransform, SelectOptions};
-use rendom_scene::state_at;
+use rendom_mesh::{DrawIndexedIndirectCommand, MeshTransform, SelectOptions};
+use rendom_scene::{FrameState, state_at, update_state_at};
 use rendom_shader::{ShaderSource, Stage};
 use rendom_sim::Bake;
 use std::collections::HashMap;
@@ -41,7 +41,6 @@ use std::time::{Duration, Instant};
 const SHOWN_BYTES: u64 = 56;
 const EDGE_STRIDE: u32 = 512;
 const KIND_MESH: u32 = 1;
-const KIND_MESH_LOD: u32 = 4;
 const DEFAULT_MAX_PIXEL_ERROR: f32 = 0.5;
 const MESH_BUFFER_NAMES: [&str; 6] = [
     "mesh_of",
@@ -104,6 +103,21 @@ struct DrawPush {
     first_corner: u32,
     kind: u32,
     first_tri: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::NoUninit)]
+struct LodDrawPush {
+    base_draw: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::NoUninit)]
+struct MeshletDrawMeta {
+    row: u32,
+    first_corner: u32,
+    first_prim: u32,
+    _pad: u32,
 }
 
 #[repr(C)]
@@ -211,6 +225,7 @@ pub(crate) struct Fast<'a> {
     geometry: Geometry,
     look: Look<'a>,
     pipe_mesh: GraphicsPipeline,
+    pipe_mesh_lod: GraphicsPipeline,
     pipe_boxes: GraphicsPipeline,
     pipe_planes: GraphicsPipeline,
     resolve_hits: Kernel,
@@ -219,6 +234,7 @@ pub(crate) struct Fast<'a> {
     composite: Kernel,
     finish_u8: Kernel,
     has_skins: bool,
+    has_lod_parts: bool,
     shaders: Vec<(String, Digest)>,
     costs: Vec<Cost>,
     warnings: Vec<rendom_shader::Diagnostic>,
@@ -239,10 +255,12 @@ pub(crate) struct Fast<'a> {
     max_pixel_error: f32,
     /// Diagnostics recorded on the most recently started frame.
     last_lod_stats: FastLodStats,
-    /// Reusable CPU scratch for compact per-frame active LOD triangles (`[c0, c1, c2]`).
-    lod_tris_scratch: Vec<[u32; 3]>,
-    /// Reusable CPU scratch for per-triangle part indices when `has_skins` is true.
-    lod_parts_scratch: Vec<u32>,
+    /// Reusable CPU scratch for compact per-meshlet `VkDrawIndexedIndirectCommand` entries (20 B/meshlet).
+    lod_cmds_scratch: Vec<DrawIndexedIndirectCommand>,
+    /// Reusable CPU scratch for per-meshlet draw metadata (`row`, `first_corner`, `first_prim`, 16 B/meshlet).
+    lod_meta_scratch: Vec<MeshletDrawMeta>,
+    /// Cached `FrameState` updated in place per frame to avoid re-cloning constant tracks on every frame.
+    cached_state: Option<FrameState>,
 }
 
 enum FastOutput {
@@ -347,6 +365,13 @@ impl<'a> Fast<'a> {
                 .entry("vs_mesh")
                 .stage(Stage::Vertex),
         )?;
+        let vs_mesh_lod = shaders.compile(
+            &raster_base
+                .clone()
+                .define("MODE", 4)
+                .entry("vs_mesh_lod")
+                .stage(Stage::Vertex),
+        )?;
         let vs_boxes = shaders.compile(
             &raster_base
                 .clone()
@@ -383,6 +408,7 @@ impl<'a> Fast<'a> {
             .map_err(of_card)
         };
         let pipe_mesh = make_pipe("fast.raster.mesh", &vs_mesh)?;
+        let pipe_mesh_lod = make_pipe("fast.raster.mesh_lod", &vs_mesh_lod)?;
         let pipe_boxes = make_pipe("fast.raster.boxes", &vs_boxes)?;
         let pipe_planes = make_pipe("fast.raster.planes", &vs_planes)?;
 
@@ -390,17 +416,25 @@ impl<'a> Fast<'a> {
         let has_meshes = geometry.has_meshes();
         let has_skins = has_meshes && asks_for_skins(scene);
         let has_patterns = geometry.has_mesh_patterns();
+        let has_lod_meshlets = geometry.has_lod_meshlets();
+        let has_lod_parts = geometry.has_lod_parts();
         let copy_bits = scene.copy_bits();
 
         let mut resolve_src = with_library(shaders.engine("fast/resolve_hits.slang"))
             .define("MESHES", u32::from(has_meshes))
             .define("SKINS", u32::from(has_skins))
-            .define("PATTERNS", u32::from(has_patterns));
+            .define("PATTERNS", u32::from(has_patterns))
+            .define("LOD_MESHLETS", u32::from(has_lod_meshlets))
+            .define("LOD_PARTS", u32::from(has_lod_parts));
         if copy_bits != 0 {
             resolve_src = resolve_src.define("COPY_BITS", copy_bits);
         }
 
-        let surf_specs = look.fast_surface_sources(shaders.engine("fast/surface_fast.slang"))?;
+        let surf_template = shaders
+            .engine("fast/surface_fast.slang")
+            .define("LOD_MESHLETS", u32::from(has_lod_meshlets))
+            .define("LOD_PARTS", u32::from(has_lod_parts));
+        let surf_specs = look.fast_surface_sources(surf_template)?;
         let shade_srcs = look.fast_shade_sources(shaders.engine("fast/shade.slang"))?;
         let comp_base = with_library(shaders.engine("fast/composite.slang"));
         let comp_src = comp_base.clone().define("COMPOSITE", 1).define("FINISH_U8", 0);
@@ -466,6 +500,7 @@ impl<'a> Fast<'a> {
             geometry,
             look,
             pipe_mesh,
+            pipe_mesh_lod,
             pipe_boxes,
             pipe_planes,
             resolve_hits,
@@ -474,6 +509,7 @@ impl<'a> Fast<'a> {
             composite,
             finish_u8,
             has_skins,
+            has_lod_parts,
             shaders: shaders.files(),
             costs,
             warnings: shaders.warnings().to_vec(),
@@ -489,8 +525,9 @@ impl<'a> Fast<'a> {
             meshlet_lod,
             max_pixel_error: DEFAULT_MAX_PIXEL_ERROR,
             last_lod_stats: FastLodStats::default(),
-            lod_tris_scratch: Vec::new(),
-            lod_parts_scratch: Vec::new(),
+            lod_cmds_scratch: Vec::new(),
+            lod_meta_scratch: Vec::new(),
+            cached_state: None,
         })
     }
 
@@ -558,7 +595,7 @@ impl<'a> Fast<'a> {
         rays: BufferId,
         skins: Option<BufferId>,
         mesh_buffers: &[(&'static str, BufferId)],
-        lod_buffers: Option<(BufferId, Option<BufferId>)>,
+        lod_buffers: Option<(BufferId, BufferId, Option<BufferId>)>,
         pieces: &[(String, BufferId)],
         shown: BufferId,
         tile_masks: Option<BufferId>,
@@ -604,10 +641,12 @@ impl<'a> Fast<'a> {
                 for &(name, buf) in &stage.mesh_skin_buffers {
                     pass = pass.read(name, buf);
                 }
-                if let Some((lod_tris, lod_parts)) = lod_buffers {
-                    pass = pass.read("lod_triangles", lod_tris);
+                if let Some((lod_tris, lod_first_tri, lod_parts)) = lod_buffers {
+                    pass = pass
+                        .read("lod_triangles", lod_tris)
+                        .read("lod_meshlet_first_tri", lod_first_tri);
                     if let Some(parts) = lod_parts {
-                        pass = pass.read("lod_parts", parts);
+                        pass = pass.read("lod_meshlet_parts", parts);
                     }
                 }
             }
@@ -638,7 +677,13 @@ impl<'a> Fast<'a> {
         if open >= time.end {
             return Err(outside(frame, open, time));
         }
-        let state = state_at(scene, &time.strikes, open)?;
+        let mut state_slot = self.cached_state.take();
+        if let Some(ref mut cached) = state_slot {
+            update_state_at(scene, &time.strikes, open, cached)?;
+        } else {
+            state_slot = Some(state_at(scene, &time.strikes, open)?);
+        }
+        let state = state_slot.as_ref().expect("state initialized");
         let size = self.quality.size;
         let pixels = u64::from(size[0] * size[1]);
         let mut passes = Passes::new(format!("frame {frame}"));
@@ -718,162 +763,7 @@ impl<'a> Fast<'a> {
             _pad: [0; 3],
         };
 
-        // 1a. Cluster-LOD selection & compact active-triangle gather for heavy static meshes (>=16k tris).
-        enum MeshDrawPlan {
-            Full {
-                row: u32,
-                first_triangle: u32,
-                triangle_count: u32,
-                first_corner: u32,
-            },
-            Lod {
-                row: u32,
-                first_tri: u32,
-                triangle_count: u32,
-                first_corner: u32,
-            },
-        }
-        let mut mesh_plan: Vec<MeshDrawPlan> = Vec::with_capacity(raster.mesh_draws.len());
-        let mut lod_stats = FastLodStats::default();
-        self.lod_tris_scratch.clear();
-        self.lod_parts_scratch.clear();
-        if raster.meshes.is_some() {
-            let select_opts = SelectOptions {
-                near_plane: cam.z_near,
-                ..SelectOptions::default()
-            };
-            let max_px_err = self.max_pixel_error;
-            let lod_enabled = self.meshlet_lod;
-            let mut lod_candidates: Vec<(usize, &rendom_mesh::MeshletHierarchy, MeshTransform)> = Vec::new();
-            for (idx, d) in raster.mesh_draws.iter().enumerate() {
-                if d.triangle_count == 0 {
-                    continue;
-                }
-                if lod_enabled
-                    && d.is_static
-                    && let Some(ref hier) = d.meshlets
-                    && let Some(rest) = self.mesh_rest.get(&d.row)
-                {
-                    if moment.tick < rest.birth {
-                        continue;
-                    }
-                    let xform = MeshTransform::fit_box(
-                        hier.bounds,
-                        rest.rest_place,
-                        rest.full_size,
-                        rest.rest_turn,
-                    );
-                    lod_candidates.push((idx, hier.as_ref(), xform));
-                }
-            }
-
-            let t_sel = Instant::now();
-            let selections: Vec<(usize, rendom_mesh::SelectionResult)> = if lod_candidates.len() > 1 {
-                lod_candidates
-                    .par_iter()
-                    .map(|&(idx, hier, xform)| {
-                        let sel = hier.select_lod_clusters_with_transform(
-                            camera,
-                            &xform,
-                            size[0],
-                            size[1],
-                            max_px_err,
-                            select_opts,
-                        );
-                        (idx, sel)
-                    })
-                    .collect()
-            } else {
-                lod_candidates
-                    .iter()
-                    .map(|&(idx, hier, xform)| {
-                        let sel = hier.select_lod_clusters_with_transform(
-                            camera,
-                            &xform,
-                            size[0],
-                            size[1],
-                            max_px_err,
-                            select_opts,
-                        );
-                        (idx, sel)
-                    })
-                    .collect()
-            };
-            lod_stats.select_ms = t_sel.elapsed().as_secs_f64() * 1e3;
-
-            let t_gather = Instant::now();
-            let total_active: usize = selections.iter().map(|(_, s)| s.active_triangles).sum();
-            self.lod_tris_scratch.reserve(total_active);
-            if self.has_skins {
-                self.lod_parts_scratch.reserve(total_active);
-            }
-            let mut sel_iter = selections.into_iter().peekable();
-            for (idx, d) in raster.mesh_draws.iter().enumerate() {
-                if d.triangle_count == 0 {
-                    continue;
-                }
-                if sel_iter.peek().is_some_and(|(sidx, _)| *sidx == idx) {
-                    let (_, sel) = sel_iter.next().unwrap();
-                    let hier = d.meshlets.as_ref().expect("candidate has meshlets");
-                    lod_stats.lod_draws += 1;
-                    lod_stats.source_triangles += sel.lod0_triangles;
-                    lod_stats.frustum_culled_meshlets += sel.frustum_culled_meshlets;
-                    lod_stats.backface_culled_meshlets += sel.backface_culled_meshlets;
-
-                    let first_tri = self.lod_tris_scratch.len() as u32;
-                    let added = hier.append_selected_triangles(
-                        &sel.selected_meshlets,
-                        &mut self.lod_tris_scratch,
-                        self.has_skins.then_some(&mut self.lod_parts_scratch),
-                    ) as u32;
-                    lod_stats.active_triangles += added as usize;
-                    if added > 0 {
-                        mesh_plan.push(MeshDrawPlan::Lod {
-                            row: d.row,
-                            first_tri,
-                            triangle_count: added,
-                            first_corner: d.first_corner,
-                        });
-                    }
-                } else {
-                    mesh_plan.push(MeshDrawPlan::Full {
-                        row: d.row,
-                        first_triangle: d.first_triangle,
-                        triangle_count: d.triangle_count,
-                        first_corner: d.first_corner,
-                    });
-                }
-            }
-            lod_stats.gather_ms = t_gather.elapsed().as_secs_f64() * 1e3;
-        }
-        self.last_lod_stats = lod_stats;
-
-        // Upload compact active LOD triangles (power-of-two capacity so Runner pools the Device buffer cleanly).
-        let lod_buffers: Option<(BufferId, Option<BufferId>)> = if raster.meshes.is_some() {
-            if self.lod_tris_scratch.is_empty() {
-                self.lod_tris_scratch.push([0; 3]);
-            }
-            let tri_bytes = size_of_val(self.lod_tris_scratch.as_slice()) as u64;
-            let tri_cap = tri_bytes.next_power_of_two().max(64 * 1024);
-            let lod_tris_buf = passes.temp_buffer("lod triangles", tri_cap);
-            passes.upload(lod_tris_buf, &self.lod_tris_scratch);
-
-            let lod_parts_buf = self.has_skins.then(|| {
-                if self.lod_parts_scratch.is_empty() {
-                    self.lod_parts_scratch.push(0);
-                }
-                let part_bytes = size_of_val(self.lod_parts_scratch.as_slice()) as u64;
-                let part_cap = part_bytes.next_power_of_two().max(16 * 1024);
-                let buf = passes.temp_buffer("lod parts", part_cap);
-                passes.upload(buf, &self.lod_parts_scratch);
-                buf
-            });
-            Some((lod_tris_buf, lod_parts_buf))
-        } else {
-            None
-        };
-
-        // Front-to-back object ordering for hardware Early-Z (preserves intra-object row order).
+        // 1a. Cluster-LOD selection & zero-copy GPU-resident indirect meshlet draw emission.
         let dist2_of_row = |row: u32| -> f32 {
             let c = if let Some(r) = self.mesh_rest.get(&row) {
                 r.rest_place
@@ -891,15 +781,238 @@ impl<'a> Fast<'a> {
             let dz = c[2] - camera.pos[2];
             dx * dx + dy * dy + dz * dz
         };
-        mesh_plan.sort_by(|a, b| {
-            let ra = match *a {
-                MeshDrawPlan::Full { row, .. } | MeshDrawPlan::Lod { row, .. } => row,
+
+        enum MeshDrawPlan {
+            Full {
+                row: u32,
+                first_triangle: u32,
+                triangle_count: u32,
+                first_corner: u32,
+            },
+            LodIndirect {
+                first_draw: u32,
+                draw_count: u32,
+            },
+        }
+        let mut mesh_plan: Vec<MeshDrawPlan> = Vec::with_capacity(raster.mesh_draws.len());
+        let mut lod_stats = FastLodStats::default();
+        self.lod_cmds_scratch.clear();
+        self.lod_meta_scratch.clear();
+        if raster.meshes.is_some() {
+            let select_opts = SelectOptions {
+                near_plane: cam.z_near,
+                ..SelectOptions::default()
             };
-            let rb = match *b {
-                MeshDrawPlan::Full { row, .. } | MeshDrawPlan::Lod { row, .. } => row,
+            let max_px_err = self.max_pixel_error;
+            let lod_enabled = self.meshlet_lod && raster.lod_meshlets.is_some();
+
+            // Sort all mesh draws front-to-back first so indirect LOD meshlets stream in exact Early-Z order
+            // and merge into minimal contiguous vkCmdDrawIndexedIndirect calls.
+            let mut sorted_draws: Vec<(f32, usize)> = raster
+                .mesh_draws
+                .iter()
+                .enumerate()
+                .filter(|(_, d)| d.triangle_count > 0)
+                .map(|(idx, d)| (dist2_of_row(d.row), idx))
+                .collect();
+            sorted_draws.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+            let mut lod_candidates: Vec<(usize, &rendom_mesh::MeshletHierarchy, MeshTransform)> = Vec::new();
+            for &(_, idx) in &sorted_draws {
+                let d = &raster.mesh_draws[idx];
+                if lod_enabled
+                    && d.is_static
+                    && let Some(ref lod) = d.meshlets
+                    && let Some(rest) = self.mesh_rest.get(&d.row)
+                {
+                    if moment.tick < rest.birth {
+                        continue;
+                    }
+                    let xform = MeshTransform::fit_box(
+                        lod.hierarchy.bounds,
+                        rest.rest_place,
+                        rest.full_size,
+                        rest.rest_turn,
+                    );
+                    lod_candidates.push((idx, lod.hierarchy.as_ref(), xform));
+                }
+            }
+
+            let t_sel = Instant::now();
+            let coalesce = !self.has_lod_parts;
+            let selections: Vec<(usize, rendom_mesh::SelectionResult)> = if lod_candidates.len() > 1 {
+                lod_candidates
+                    .par_iter()
+                    .map(|&(idx, hier, xform)| {
+                        let mut sel = hier.select_lod_clusters_with_transform(
+                            camera,
+                            &xform,
+                            size[0],
+                            size[1],
+                            max_px_err,
+                            select_opts,
+                        );
+                        if coalesce {
+                            sel.selected_meshlets.sort_unstable();
+                        }
+                        (idx, sel)
+                    })
+                    .collect()
+            } else {
+                lod_candidates
+                    .iter()
+                    .map(|&(idx, hier, xform)| {
+                        let mut sel = hier.select_lod_clusters_with_transform(
+                            camera,
+                            &xform,
+                            size[0],
+                            size[1],
+                            max_px_err,
+                            select_opts,
+                        );
+                        if coalesce {
+                            sel.selected_meshlets.sort_unstable();
+                        }
+                        (idx, sel)
+                    })
+                    .collect()
             };
-            dist2_of_row(ra).total_cmp(&dist2_of_row(rb))
-        });
+            lod_stats.select_ms = t_sel.elapsed().as_secs_f64() * 1e3;
+
+            let t_emit = Instant::now();
+            let total_meshlets: usize = selections.iter().map(|(_, s)| s.selected_meshlets.len()).sum();
+            if !coalesce {
+                self.lod_cmds_scratch.reserve(total_meshlets);
+                self.lod_meta_scratch.reserve(total_meshlets);
+            }
+
+            let mut sel_iter = selections.into_iter().peekable();
+            for &(_, idx) in &sorted_draws {
+                let d = &raster.mesh_draws[idx];
+                if sel_iter.peek().is_some_and(|(sidx, _)| *sidx == idx) {
+                    let (_, sel) = sel_iter.next().unwrap();
+                    let lod = d.meshlets.as_ref().expect("candidate has meshlets");
+                    lod_stats.lod_draws += 1;
+                    lod_stats.source_triangles += sel.lod0_triangles;
+                    lod_stats.active_triangles += sel.active_triangles;
+                    lod_stats.frustum_culled_meshlets += sel.frustum_culled_meshlets;
+                    lod_stats.backface_culled_meshlets += sel.backface_culled_meshlets;
+
+                    let first_draw = self.lod_cmds_scratch.len() as u32;
+                    let first_tri_slice = &lod.meshlet_first_tri;
+                    let tri_counts_slice = &lod.meshlet_tri_counts;
+                    let lod_tri_base = lod.lod_tri_base;
+                    let lod_meshlet_base = lod.lod_meshlet_base;
+                    if coalesce {
+                        // Single-part meshes: coalesce contiguous selected meshlets into larger indirect draws
+                        // (cuts draw count & indirect buffer traffic by 5-15x while keeping direct lod_triangles[prim] lookup!).
+                        let mut cur_start: u32 = 0;
+                        let mut cur_count: u32 = 0;
+                        for &m_idx in &sel.selected_meshlets {
+                            let tri_count = tri_counts_slice[m_idx as usize];
+                            if tri_count == 0 {
+                                continue;
+                            }
+                            let lod_tri_offset = lod_tri_base + first_tri_slice[m_idx as usize];
+                            if cur_count > 0 && lod_tri_offset == cur_start + cur_count {
+                                cur_count += tri_count;
+                            } else {
+                                if cur_count > 0 {
+                                    self.lod_cmds_scratch.push(DrawIndexedIndirectCommand {
+                                        index_count: cur_count * 3,
+                                        instance_count: 1,
+                                        first_index: cur_start * 3,
+                                        vertex_offset: 0,
+                                        first_instance: 0,
+                                    });
+                                    self.lod_meta_scratch.push(MeshletDrawMeta {
+                                        row: d.row,
+                                        first_corner: d.first_corner,
+                                        first_prim: cur_start,
+                                        _pad: 0,
+                                    });
+                                }
+                                cur_start = lod_tri_offset;
+                                cur_count = tri_count;
+                            }
+                        }
+                        if cur_count > 0 {
+                            self.lod_cmds_scratch.push(DrawIndexedIndirectCommand {
+                                index_count: cur_count * 3,
+                                instance_count: 1,
+                                first_index: cur_start * 3,
+                                vertex_offset: 0,
+                                first_instance: 0,
+                            });
+                            self.lod_meta_scratch.push(MeshletDrawMeta {
+                                row: d.row,
+                                first_corner: d.first_corner,
+                                first_prim: cur_start,
+                                _pad: 0,
+                            });
+                        }
+                    } else {
+                        for &m_idx in &sel.selected_meshlets {
+                            let tri_count = tri_counts_slice[m_idx as usize];
+                            if tri_count == 0 {
+                                continue;
+                            }
+                            let lod_tri_offset = lod_tri_base + first_tri_slice[m_idx as usize];
+                            self.lod_cmds_scratch.push(DrawIndexedIndirectCommand {
+                                index_count: tri_count * 3,
+                                instance_count: 1,
+                                first_index: lod_tri_offset * 3,
+                                vertex_offset: 0,
+                                first_instance: 0,
+                            });
+                            self.lod_meta_scratch.push(MeshletDrawMeta {
+                                row: d.row,
+                                first_corner: d.first_corner,
+                                first_prim: (lod_meshlet_base + m_idx) << 6,
+                                _pad: 0,
+                            });
+                        }
+                    }
+                    let added_draws = self.lod_cmds_scratch.len() as u32 - first_draw;
+                    if added_draws > 0 {
+                        if let Some(MeshDrawPlan::LodIndirect { draw_count, .. }) = mesh_plan.last_mut() {
+                            *draw_count += added_draws;
+                        } else {
+                            mesh_plan.push(MeshDrawPlan::LodIndirect {
+                                first_draw,
+                                draw_count: added_draws,
+                            });
+                        }
+                    }
+                } else {
+                    mesh_plan.push(MeshDrawPlan::Full {
+                        row: d.row,
+                        first_triangle: d.first_triangle,
+                        triangle_count: d.triangle_count,
+                        first_corner: d.first_corner,
+                    });
+                }
+            }
+            lod_stats.gather_ms = t_emit.elapsed().as_secs_f64() * 1e3;
+        }
+        self.last_lod_stats = lod_stats;
+
+        // Upload compact indirect draw commands + draw metadata (~36 B/selected meshlet, zero triangle gathering!).
+        let lod_indirect_bufs: Option<(BufferId, BufferId)> = if !self.lod_cmds_scratch.is_empty() {
+            let cmd_bytes = size_of_val(self.lod_cmds_scratch.as_slice()) as u64;
+            let cmd_cap = cmd_bytes.next_power_of_two().max(64 * 1024);
+            let cmd_buf = passes.temp_buffer("lod indirect cmds", cmd_cap);
+            passes.upload(cmd_buf, &self.lod_cmds_scratch);
+
+            let meta_bytes = size_of_val(self.lod_meta_scratch.as_slice()) as u64;
+            let meta_cap = meta_bytes.next_power_of_two().max(64 * 1024);
+            let meta_buf = passes.temp_buffer("lod draw meta", meta_cap);
+            passes.upload(meta_buf, &self.lod_meta_scratch);
+            Some((cmd_buf, meta_buf))
+        } else {
+            None
+        };
+        let lod_buffers = raster.lod_meshlets;
 
         let mut near_box_rows: Vec<u32> = Vec::new();
         let mut far_box_rows: Vec<u32> = Vec::new();
@@ -967,7 +1080,7 @@ impl<'a> Fast<'a> {
             rp = rp.draw_direct(draw, 36, near_box_rows.len() as u32, 0, 0);
         }
         if let Some(m) = raster.meshes {
-            let lod_tris_buf = lod_buffers.expect("lod_buffers present when meshes present").0;
+            let cmd_stride = size_of::<DrawIndexedIndirectCommand>() as u32;
             for plan in &mesh_plan {
                 match *plan {
                     MeshDrawPlan::Full {
@@ -998,32 +1111,31 @@ impl<'a> Fast<'a> {
                             0,
                         );
                     }
-                    MeshDrawPlan::Lod {
-                        row,
-                        first_tri,
-                        triangle_count,
-                        first_corner,
+                    MeshDrawPlan::LodIndirect {
+                        first_draw,
+                        draw_count,
                     } => {
-                        let push = DrawPush {
-                            row,
-                            first_corner,
-                            kind: KIND_MESH_LOD,
-                            first_tri,
+                        let (lod_tris_buf, _, _) =
+                            lod_buffers.expect("GPU-resident lod_meshlets present for LodIndirect");
+                        let (cmd_buf, meta_buf) =
+                            lod_indirect_bufs.expect("indirect buffers present for LodIndirect");
+                        let push = LodDrawPush {
+                            base_draw: first_draw,
                         };
-                        let draw = DrawBuilder::new(&self.pipe_mesh)
+                        let draw = DrawBuilder::new(&self.pipe_mesh_lod)
                             .constants("cam", &cam)
-                            .constants("draw", &push)
+                            .constants("lod_base", &push)
                             .read("rest", raster.rest)
                             .read("now", raster.now)
-                            .read("mesh_corners", m[3]);
-                        rp = rp.draw_indexed(
+                            .read("mesh_corners", m[3])
+                            .read("lod_draws", meta_buf);
+                        rp = rp.draw_indexed_indirect(
                             draw,
                             lod_tris_buf,
-                            first_tri * 3,
-                            triangle_count * 3,
-                            0,
-                            1,
-                            0,
+                            cmd_buf,
+                            u64::from(first_draw) * u64::from(cmd_stride),
+                            draw_count,
+                            cmd_stride,
                         );
                     }
                 }
@@ -1103,10 +1215,12 @@ impl<'a> Fast<'a> {
             for (name, buf) in MESH_BUFFER_NAMES.into_iter().zip(m) {
                 res = res.read(name, buf);
             }
-            if let Some((lod_tris, lod_parts)) = lod_buffers {
-                res = res.read("lod_triangles", lod_tris);
+            if let Some((lod_tris, lod_first_tri, lod_parts)) = lod_buffers {
+                res = res
+                    .read("lod_triangles", lod_tris)
+                    .read("lod_meshlet_first_tri", lod_first_tri);
                 if let Some(parts) = lod_parts {
-                    res = res.read("lod_parts", parts);
+                    res = res.read("lod_meshlet_parts", parts);
                 }
             }
         }
@@ -1309,6 +1423,7 @@ impl<'a> Fast<'a> {
         metadata.seed = Some(scene.seed);
         metadata.samples = Some(4);
         metadata.shot = Some(state.shot.to_string());
+        self.cached_state = state_slot;
         Ok(Started {
             frame: self.runner.start(passes).map_err(of_card)?,
             metadata,

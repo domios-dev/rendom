@@ -460,3 +460,15 @@ fn a_mark_in_front_of_scene_or_table_does_no_harm() {
     };
     assert_eq!(load(marked(table)).unwrap(), load(table.into()).unwrap());
 }
+
+#[test]
+fn update_state_at_matches_state_at_across_ticks() {
+    let (scene, time) = fixture();
+    let mut cached = state_at(&scene, &time.strikes, Tick(0)).unwrap();
+    for tick in [0, 2_000, 24_000, 48_000, 120_000, 150_499, 150_500, 200_000] {
+        let t = Tick(tick);
+        rendom_scene::update_state_at(&scene, &time.strikes, t, &mut cached).unwrap();
+        let fresh = state_at(&scene, &time.strikes, t).unwrap();
+        assert_eq!(cached, fresh, "mismatch at tick {tick}");
+    }
+}

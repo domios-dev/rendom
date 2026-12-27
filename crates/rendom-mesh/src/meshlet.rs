@@ -1089,6 +1089,54 @@ impl MeshletHierarchy {
         result
     }
 
+    /// Returns `true` if any meshlet belongs to a non-zero part index (requiring a per-meshlet part buffer).
+    pub fn has_multiple_parts(&self) -> bool {
+        self.parts.iter().any(|p| p.part_index != 0)
+    }
+
+    /// Flattens every meshlet's triangles across all LOD levels into one compact GPU-uploadable
+    /// `[u32; 3]` global corner-index array, returning:
+    /// `(flat_triangles, meshlet_first_tri, meshlet_tri_counts, meshlet_parts)`.
+    ///
+    /// Built once per unique static mesh and kept GPU-resident in VRAM so per-frame rendering
+    /// streams only compact indirect draw commands (`~36 B/meshlet`) instead of gathering triangles on CPU.
+    pub fn flatten_all_triangles(&self) -> (Vec<[u32; 3]>, Vec<u32>, Vec<u32>, Vec<u32>) {
+        let meshlet_count = self.buffers.meshlets.len();
+        let total_tris: usize = self
+            .buffers
+            .meshlets
+            .iter()
+            .map(|m| m.triangle_count() as usize)
+            .sum();
+        let mut triangles = Vec::with_capacity(total_tris);
+        let mut first_tri = Vec::with_capacity(meshlet_count);
+        let mut tri_counts = Vec::with_capacity(meshlet_count);
+        let mut parts = Vec::with_capacity(meshlet_count);
+
+        for desc in &self.buffers.meshlets {
+            let offset = triangles.len() as u32;
+            let t_count = desc.triangle_count();
+            first_tri.push(offset);
+            tri_counts.push(t_count);
+            parts.push(desc.part_index);
+
+            let v_start = desc.vertex_offset as usize;
+            let v_end = v_start + desc.vertex_count() as usize;
+            let verts = &self.buffers.meshlet_vertices[v_start..v_end];
+
+            let t_start = desc.triangle_offset as usize;
+            let tris = &self.buffers.meshlet_triangles[t_start..t_start + t_count as usize * 3];
+            for tri in tris.as_chunks::<3>().0 {
+                triangles.push([
+                    verts[tri[0] as usize],
+                    verts[tri[1] as usize],
+                    verts[tri[2] as usize],
+                ]);
+            }
+        }
+        (triangles, first_tri, tri_counts, parts)
+    }
+
     /// Appends global corner-index triangles (`[c0, c1, c2]`, exact 1:1 indices into `Mesh::corners`,
     /// `Mesh::patterns`, normals, colours, and UVs) for all `selected_meshlets` into `out_tris`.
     /// When `out_parts` is `Some`, appends each triangle's owning `Mesh::parts` index in lockstep.
@@ -2548,5 +2596,86 @@ mod tests {
         let sel = h.select_lod_clusters(&cam, 1920, 1080, 0.5);
         assert_eq!(sel.active_triangles, 0);
         assert!(sel.selected_meshlets.is_empty());
+        assert!(!h.has_multiple_parts());
+        let (tris, first, counts, parts) = h.flatten_all_triangles();
+        assert!(tris.is_empty() && first.is_empty() && counts.is_empty() && parts.is_empty());
+    }
+
+    #[test]
+    fn flatten_all_triangles_matches_append_selected_and_part_flags() {
+        // Build a 2-part synthetic grid mesh so both part_index == 0 and part_index == 1 exist.
+        let mut corners = Vec::new();
+        let mut triangles = Vec::new();
+        let mut add_grid = |x_offset: f32| -> (u32, u32) {
+            let base_v = corners.len() as u32;
+            let first_t = triangles.len() as u32;
+            let n = 10u32;
+            for j in 0..=n {
+                for i in 0..=n {
+                    corners.push(Corner {
+                        place: [x_offset + i as f32 * 0.1, j as f32 * 0.1, 0.0],
+                        normal: [0.0, 0.0, 1.0],
+                        uv: [i as f32 / n as f32, j as f32 / n as f32],
+                        colour: [1.0, 1.0, 1.0, 1.0],
+                    });
+                }
+            }
+            let stride = n + 1;
+            for j in 0..n {
+                for i in 0..n {
+                    let a = base_v + j * stride + i;
+                    let b = a + 1;
+                    let c = a + stride;
+                    let d = c + 1;
+                    triangles.push([a, b, d]);
+                    triangles.push([a, d, c]);
+                }
+            }
+            (first_t, triangles.len() as u32 - first_t)
+        };
+        let (p0_first, p0_count) = add_grid(0.0);
+        let (p1_first, p1_count) = add_grid(2.0);
+        let two_part = Mesh {
+            corners: corners.clone(),
+            triangles: triangles.clone(),
+            parts: vec![
+                Part { node: "a".into(), material: 0, first: p0_first, count: p0_count, cut: false },
+                Part { node: "b".into(), material: 0, first: p1_first, count: p1_count, cut: false },
+            ],
+            materials: Vec::new(),
+            pictures: Vec::new(),
+            bounds: [[0.0, 0.0, 0.0], [3.0, 1.0, 0.0]],
+            moments: Vec::new(),
+            patterns: Vec::new(),
+            skeleton: None,
+            ignored: Vec::new(),
+        };
+        let h_multi = MeshletHierarchy::build(&two_part, MeshletConfig::default());
+        assert!(h_multi.has_multiple_parts());
+        let (flat, first_tri, tri_counts, parts) = h_multi.flatten_all_triangles();
+        let all_ids: Vec<u32> = (0..h_multi.buffers.meshlets.len() as u32).collect();
+        let mut expected_tris = Vec::new();
+        let mut expected_parts = Vec::new();
+        h_multi.append_selected_triangles(&all_ids, &mut expected_tris, Some(&mut expected_parts));
+        assert_eq!(flat, expected_tris);
+        assert_eq!(first_tri.len(), all_ids.len());
+        assert_eq!(tri_counts.len(), all_ids.len());
+        assert_eq!(parts.len(), all_ids.len());
+        let mut cursor = 0usize;
+        for m in 0..all_ids.len() {
+            assert_eq!(first_tri[m] as usize, cursor);
+            let c = tri_counts[m] as usize;
+            assert!(expected_parts[cursor..cursor + c].iter().all(|&p| p == parts[m]));
+            cursor += c;
+        }
+        assert_eq!(cursor, flat.len());
+
+        // Single-part mesh must report has_multiple_parts() == false.
+        let one_part = Mesh {
+            parts: vec![Part { node: "all".into(), material: 0, first: 0, count: triangles.len() as u32, cut: false }],
+            ..two_part
+        };
+        let h_single = MeshletHierarchy::build(&one_part, MeshletConfig::default());
+        assert!(!h_single.has_multiple_parts());
     }
 }

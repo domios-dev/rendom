@@ -16,7 +16,7 @@ pub use scene::{
     Build, CameraKey, Ease, BANDS, End, FLAT, Film, Fit, Group, IkKind, IkSpace, IkTarget, LayerFile, Look, MOST_BANDS, Object, Picture, SCHEMA, Scene, Seen, Shot,
     Speed, TABLE_SCHEMA, TableFile, TableMaker, Track, TrackKey, OWN_COLOURS, own_colours,
 };
-pub use state::{FrameState, ObjectState, WorldBox, camera_rests, event_ticks, state_at};
+pub use state::{FrameState, ObjectState, WorldBox, camera_rests, event_ticks, state_at, update_state_at};
 pub use table_bin::{
     TABLE_ALIGN, TABLE_BIN_SCHEMA, TABLE_EXT, TABLE_HEADER_START, TABLE_MAGIC, TableColumnInfo,
     TableHeader,
