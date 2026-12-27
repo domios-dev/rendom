@@ -795,6 +795,109 @@ fn boot_pitch_calibrates_from_stance_and_does_not_snap_in_swing() {
 }
 
 #[test]
+fn rigid_toe_keeps_two_skinned_sole_pads_aligned_with_feet_on_or_off() {
+    let make_rig = |rest_bend| {
+        let mut nodes = synthetic_15_bone_rig(0.85).nodes;
+        for (name, ankle) in [("toe_L", 11), ("toe_R", 14)] {
+            nodes.push(node(
+                name,
+                Some(ankle),
+                [0.0, 0.09, -0.035],
+                turn_around([1.0, 0.0, 0.0], rest_bend),
+            ));
+        }
+        let mut rig = build_skeleton_from_nodes(nodes, Vec::new());
+        let worlds = rig.node_worlds_with_ik(None, 0.0, false, &[]);
+        for (heel, toe) in [(11, 15), (14, 16)] {
+            let at = pos(&worlds[heel]);
+            for (bone, start, end) in [(heel, -0.08, 0.075), (toe, 0.09, 0.17)] {
+                for x in [-0.045, 0.045] {
+                    for y in [start, end] {
+                        rig.rest_places.push([at[0] + x, y, 0.0]);
+                        rig.rest_normals.push([0.0, 0.0, -1.0]);
+                        rig.weights.push(rendom_mesh::SkinWeight {
+                            joints: [bone as u16, 0, 0, 0],
+                            weights: [1.0, 0.0, 0.0, 0.0],
+                        });
+                    }
+                }
+            }
+        }
+        rig
+    };
+    let mut source = make_rig(0.0);
+    let target = make_rig(-0.2);
+    let height = source.nodes[0].translation[2];
+    let times = vec![0.0, 0.45, 0.75, 1.0, 1.3, 1.6];
+    source.clips.push(Clip {
+        name: "toe roll".into(),
+        duration: 1.6,
+        channels: vec![
+            Channel {
+                node: 0,
+                times: times.clone(),
+                values: Track::Translation(
+                    [0.0, 0.0, 0.10, 0.12, 0.09, 0.0]
+                        .map(|raise| [0.0, 0.0, height + raise])
+                        .to_vec(),
+                ),
+                interpolation: Interpolation::Linear,
+            },
+            Channel {
+                node: 15,
+                times,
+                values: Track::Rotation(
+                    [20.0_f32, 20.0, 75.0, 75.0, -20.0, 20.0]
+                        .map(|degrees| turn_around([1.0, 0.0, 0.0], degrees.to_radians()))
+                        .to_vec(),
+                ),
+                interpolation: Interpolation::Linear,
+            },
+        ],
+    });
+    let mut map = RetargetMap::build(&source, &target, None).unwrap();
+    let mut old = serde_json::to_value(&map).unwrap();
+    old["ik"]
+        .as_object_mut()
+        .unwrap()
+        .remove("toe_bend_max_degrees");
+    assert_eq!(RetargetMap::from_json(&old.to_string()).unwrap(), map);
+
+    let shoe = RetargetSession::new(source.clone(), target.clone(), &map, 0).unwrap();
+    let result = shoe.measure(&map, 24.0).left_leg.unwrap();
+    assert!(
+        (result.toe_neutral_degrees.unwrap() - 20.0).abs() < 1.0,
+        "{result:?}"
+    );
+    let bend = result.sole_bend_max_degrees.unwrap();
+    assert!((25.0..30.01).contains(&bend), "{result:?}");
+    assert!(
+        result.sole_bend_step_max_degrees.unwrap() < 15.0,
+        "{result:?}"
+    );
+
+    map.ik.toe_bend_max_degrees = rendom_mesh::ToeBendLimit::Symmetric(0.0);
+    for feet in [false, true] {
+        map.ik.feet = feet;
+        let boot = RetargetSession::new(source.clone(), target.clone(), &map, 0).unwrap();
+        let rest = target.node_worlds_with_ik(None, 0.0, false, &[]);
+        for i in 0..=96 {
+            let frame = boot.node_worlds_at(i as f32 / 60.0, false);
+            for (foot, toe) in [(11, 15), (14, 16)] {
+                let bind = rendom_mesh::mul_bone(&invert_rigid(&rest[foot]), &rest[toe]);
+                let posed = rendom_mesh::mul_bone(&invert_rigid(&frame[foot]), &frame[toe]);
+                assert!(max_bone_diff(&[bind], &[posed]) <= 1e-5);
+            }
+        }
+        let metrics = boot.measure(&map, 60.0);
+        for leg in [metrics.left_leg.unwrap(), metrics.right_leg.unwrap()] {
+            assert!(leg.sole_bend_max_degrees.unwrap() < 0.1, "{leg:?}");
+            assert!(leg.sole_bend_step_max_degrees.unwrap() < 0.1, "{leg:?}");
+        }
+    }
+}
+
+#[test]
 fn foot_plant_skate_under_2mm_hand_ik_under_5mm_and_bake_matches_live() {
     let mut src45 = synthetic_45_bone_rig(0.92, false);
     src45.clips[0].duration = 1.35;
