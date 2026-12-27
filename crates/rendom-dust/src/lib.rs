@@ -108,7 +108,7 @@ impl View {
 pub struct Lights<F> {
     pub frame: F,
     pub stage: BufferId,
-    pub fog_wind: Option<(ImageId, [[f32; 4]; 3])>,
+    pub fog_wind: Option<(ImageId, [[f32; 4]; 4])>,
     pub spots: BufferId,
     pub lamps: BufferId,
     pub briefs: BufferId,
@@ -277,7 +277,7 @@ struct Bind<'g, 'k> {
 }
 
 impl<'g, 'k> Bind<'g, 'k> {
-    fn fog_wind(mut self, grid: Option<(ImageId, [[f32; 4]; 3])>) -> Self {
+    fn fog_wind(mut self, grid: Option<(ImageId, [[f32; 4]; 4])>) -> Self {
         if let Some((image, words)) = grid.filter(|_| self.kernel.layout().param("fogMotion").is_some()) {
             self.pass = self.pass.constants("fogWindMap", &words)
                 .read("fogMotion", image).sampler("fogMotionSampler", Filter::Linear);

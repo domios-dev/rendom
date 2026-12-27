@@ -262,10 +262,27 @@ pub(crate) fn check_located(
     };
 
     let mut errors = Vec::new();
-    if let Some(wind) = &scene.wind
-        && let Err(fault) = wind.settings().validate()
+    if let Some(wind) = &scene.wind {
+        let settings = wind.settings();
+        if let Err(fault) = settings.validate() {
+            errors.push(locate(refused("wind.invalid", fault.into(), "rendom scene wind show"), "/wind", ""));
+        }
+        for (index, source) in settings.sources.iter().enumerate() {
+            if let rendom_motion::wind::Source::Wake { object } = source
+                && !scene.objects.iter().any(|o| o.name.as_str() == object && crate::state::wake_solid(o))
+            {
+                errors.push(locate(refused("wind.wake", format!("wind wake needs a named solid: {object:?}"),
+                    "name a solid scene object"), &format!("/wind/sources/{index}/of"), "/wind"));
+            }
+        }
+    }
+    if let Some(name) = &scene.film.fog_ground
+        && !scene.objects.iter().any(|object| object.name == *name
+            && matches!(&object.build, Build::Mesh { ticks, operators, .. }
+                if ticks.is_empty() && operators.nodes.is_empty()))
     {
-        errors.push(locate(refused("wind.invalid", fault.into(), "rendom scene wind show"), "/wind", ""));
+        errors.push(locate(refused("fog.ground", format!("fog ground {name:?} needs a static mesh"),
+            "name the static mesh of the walkable surface"), "/film/fog_ground", "/film"));
     }
     if scene.schema != SCHEMA {
         errors.push(locate(

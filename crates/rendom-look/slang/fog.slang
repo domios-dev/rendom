@@ -6,14 +6,22 @@
 #include "fog_wind.slang"
 #endif
 
-float fog_top(Fog f) { return max(f.floor + 7.0 * f.height, f.bands > 0.0 ? f.band_high + 2.0 * f.band_thick : -1e9); }
+float fog_top(Fog f)
+{
+    float top = f.floor + 7.0 * f.height;
+#if FOG_WIND
+    if (f.cold > 0.0 && fogWindMap.groundGrid.z > 0.0) top = max(top, fogWindMap.originTime.z + 7.0 * fogWindMap.stepGround.z + f.height);
+#endif
+    return max(top, f.bands > 0.0 ? f.band_high + 2.0 * f.band_thick : -1e9);
+}
 
 // Density of the dense layer without its patches.
-float fog_layer(Fog f, float z) { return f.dense * exp(-max(z - f.floor, 0.0) / f.height); }
+float fog_layer(Fog f, float z) { return f.cold > 0.0 ? 0.0 : f.dense * exp(-max(z - f.floor, 0.0) / f.height); }
 
 // The even part along a ray from its start to t, exactly: haze and the dense layer.
 float fog_even(Fog f, float z, float dz, float t)
 {
+    if (f.cold > 0.0) return f.haze * t;
     float k = dz / f.height, e = exp(-clamp((z - f.floor) / f.height, 0.0, 60.0)), x = k * t;
     float sum = abs(x) < 1e-3 ? t * (1.0 - 0.5 * x) : (1.0 - exp(-clamp(x, -60.0, 60.0))) / k;
     return f.haze * t + f.dense * min(e * sum, t);
@@ -24,17 +32,66 @@ float fog_variation(float span) { return 1.0 - smoothstep(0.5, 2.0, span); }
 static const float FILTERED_PATCH_MEAN = -0.20;
 static const float FILTERED_BAND_MEAN = 0.135;
 
+// Ground air has a body and a soft, illuminated top. Its folds are advected in
+// the shared field. Immediately beyond a lip, part of the upstream bank hangs
+// above the lower tread, while the bank thickens where the slope levels off.
+float2 cold_fog(Fog f, float3 p, float time)
+{
+    float a = radians(f.drift_way);
+    float2 explicitDrift = float2(cos(a), sin(a)) * (f.drift * time);
+    float4 motion = float4(0.0);
+    float base = f.floor, lip = f.floor, down = f.floor, banks = 1.0;
+#if FOG_WIND
+    motion = fog_wind_sample(p);
+    base = fog_ground_height(p.xy, f.floor);
+    float2 flow = length(fogWindMap.travelHeight.xy) > 0.001 ? normalize(fogWindMap.travelHeight.xy) : float2(cos(a), sin(a));
+    lip = fog_ground_height(p.xy - flow * 0.23, f.floor);
+    down = fog_ground_height(p.xy + flow * 0.28, f.floor);
+    if (fogWindMap.groundGrid.z > 0.0)
+    {
+        float2 local = (p.xy - fogWindMap.groundGrid.xy) / fogWindMap.groundGrid.zw;
+        float2 edge = min(local, 95.0 - local) * fogWindMap.groundGrid.zw;
+        banks = min(edge.x, edge.y);
+    }
+#endif
+    float above = p.z - base;
+    if (above <= -0.06 || above > 2.15 * f.height) return float2(0.0, 1.0);
+    float3 q = p - motion.xyz - float3(explicitDrift, 0.0);
+    float2 uv = q.xy / f.patch_size;
+    float big = smooth_noise(float3(uv, 1.6), 116).height;
+    float edge = smooth_noise(float3(uv * 2.35, (q.z - base) / f.height * 0.51), 204).height;
+    float fold = clamp(1.55 * big + 0.38 * edge, -0.86, 0.85);
+    float toe = min(max(lip - base, 0.0), 0.15);
+    float fall = saturate((base - down) / max(f.height, 0.01));
+    float torn = smoothstep(0.08, 0.57, motion.w);
+    float roll = smoothstep(0.04, 0.46, -motion.w);
+    float depth = f.height * (1.0 + f.patches * fold + 0.16 * fall
+        + roll * (0.32 + 0.32 * edge) - 0.54 * torn) + 0.66 * toe;
+    float settled = 1.0 - smoothstep(depth * 0.55, depth * 1.13, above);
+    float heightMask = smoothstep(-0.06, 0.02, above);
+    float front = smoothstep(0.01, 0.74, banks + 0.46 * fold);
+    float onTreads = smoothstep(0.05, 0.39, base - f.floor);
+    float density = f.dense * settled * heightMask * front * (1.0 - 0.99 * torn) *
+        (0.74 + 0.56 * smoothstep(-0.52, 0.54, fold) + 0.73 * roll) *
+        lerp(1.0, 0.62 + 0.22 * fall, onTreads);
+    float surface = smoothstep(depth * 0.37, depth * 0.92, above);
+    return float2(density, lerp(0.61, 1.34, surface));
+}
+
 // What the patches and the bands add to the even part at a place; may be below 0.
 // cell is the world-space displacement covered by a single density sample.
-float fog_uneven(Fog f, float3 p, float time, float3 cell)
+float fog_uneven(Fog f, float3 p, float time, float3 cell, out float profileLight)
 {
+    float2 cold = f.cold > 0.0 ? cold_fog(f, p, time) : float2(0.0, 1.0);
+    profileLight = cold.y;
+    if (f.cold > 0.0 && f.bands <= 0.0) return cold.x;
 #if FOG_WIND
     float3 q = p - fog_wind(p);
 #else
     float a = radians(f.drift_way);
     float3 q = p - float3(cos(a), sin(a), 0.0) * (f.drift * time);
 #endif
-    float sum = 0.0;
+    float sum = cold.x;
     float layer = fog_layer(f, p.z);
     if (f.patches > 0.0 && layer > 1e-6)
     {
@@ -67,6 +124,11 @@ float fog_uneven(Fog f, float3 p, float time, float3 cell)
         }
     }
     return sum;
+}
+float fog_uneven(Fog f, float3 p, float time, float3 cell)
+{
+    float profileLight;
+    return fog_uneven(f, p, time, cell, profileLight);
 }
 float fog_uneven(Fog f, float3 p, float time) { return fog_uneven(f, p, time, float3(0.0)); }
 float fog_density(Fog f, float3 p, float time) { return max(0.0, f.haze + fog_layer(f, p.z) + fog_uneven(f, p, time)); }

@@ -62,6 +62,7 @@ pub enum Source {
         obstacle: String,
     },
     Wake {
+        #[serde(rename = "of", alias = "object")]
         object: String,
     },
     GustFront {
@@ -204,6 +205,12 @@ impl Settings {
                 }
                 continue;
             }
+            if let Source::Wake { object } = source {
+                if object.trim().is_empty() {
+                    return Err("a wind wake needs the name of its moving object");
+                }
+                continue;
+            }
             let Source::Vortex {
                 position,
                 keys,
@@ -217,7 +224,6 @@ impl Settings {
             else {
                 return Err(match source {
                     Source::ObstacleEddies { .. } => "wind obstacle eddies are not yet supported",
-                    Source::Wake { .. } => "wind wakes are not yet supported",
                     _ => unreachable!(),
                 });
             };
@@ -308,6 +314,76 @@ pub struct Field {
     before: Span,
     vortices: Vec<Vortex>,
     fronts: Vec<Front>,
+    wakes: Vec<WakeTrack>,
+}
+
+/// Scene-space boxes sampled at equal intervals, including one sample past the
+/// last rendered tick. Each sample stores the lower centre and the full box size.
+#[derive(Clone, Debug)]
+pub struct WakeTrack {
+    pub start: f32,
+    pub step: f32,
+    pub boxes: Vec<(Vec3, Vec3)>,
+}
+
+impl WakeTrack {
+    fn at(&self, time: f32) -> VortexSample {
+        let frame = (time - self.start) / self.step;
+        if frame < 0.0 || frame >= (self.boxes.len() - 1) as f32 {
+            return VortexSample {
+                position_radius: [0.0, 0.0, 0.0, 1.0],
+                axis_height: [1.0, 0.0, 0.0, 1.0],
+                speeds: [0.0, 0.0, 0.0, 2.0],
+            };
+        }
+        let row = frame.floor() as usize;
+        let part = frame - row as f32;
+        let (a, size_a) = self.boxes[row];
+        let (b, size_b) = self.boxes[row + 1];
+        let position = mix(a, b, part);
+        let size = mix(size_a, size_b, part);
+        let velocity = scale(sub(b, a), 1.0 / self.step);
+        let speed = dot(velocity, velocity).sqrt();
+        let axis = if speed > 1e-3 { scale(velocity, 1.0 / speed) } else { [1.0, 0.0, 0.0] };
+        let sideways = cross(axis, [0.0, 0.0, 1.0]);
+        let across = dot(sideways, sideways);
+        let width = if across > 0.01 {
+            dot([sideways[0].abs(), sideways[1].abs(), 0.0], size) / across.sqrt()
+        } else {
+            size[0].max(size[1])
+        };
+        let radius = (width * 0.70).max(0.20);
+        let length = (2.5 * radius + speed * 0.36).max(0.6);
+        VortexSample {
+            position_radius: [position[0], position[1], position[2], radius],
+            axis_height: [axis[0], axis[1], axis[2], length],
+            speeds: [speed.min(35.0), 0.0, 0.0, 2.0],
+        }
+    }
+}
+
+fn wake_velocity(place: Vec3, source: VortexSample) -> Vec3 {
+    let [x, y, z, radius] = source.position_radius;
+    let [a, b, c, length] = source.axis_height;
+    let axis = [a, b, c];
+    let delta = sub(place, [x, y, z]);
+    let axial = dot(delta, axis);
+    let trail = 1.0 - ((axial + 0.46 * length) / (0.63 * length)).powi(2);
+    let sideways = cross(axis, [0.0, 0.0, 1.0]);
+    let side = if dot(sideways, sideways) > 0.01 { normalize(sideways) } else { [1.0, 0.0, 0.0] };
+    let up = cross(side, axis);
+    let across = dot(delta, side) / radius;
+    let high = dot(delta, up) / radius;
+    let envelope = trail.max(0.0) * (1.0 - (across * across + high * high) * 0.25).max(0.0);
+    let spin = |centre: f32| {
+        let offset = across - centre;
+        let core = (1.0 - 1.4 * (offset * offset + high * high)).max(0.0);
+        scale(add(scale(side, -high), scale(up, offset)), core * core)
+    };
+    let roll = sub(spin(-0.78), spin(0.78));
+    let radial = add(scale(side, across), scale(up, high));
+    let draw = add(scale(axis, 0.68), scale(radial, -0.18));
+    scale(add(draw, scale(roll, 2.3)), source.speeds[0] * envelope * envelope)
 }
 
 fn way(degrees: f32) -> Vec3 {
@@ -325,7 +401,15 @@ fn key_at<T: Copy>(keys: &[(f32, T)], at: f32, mix: impl FnOnce(T, T, f32) -> T)
 
 impl Field {
     pub fn new(settings: Settings) -> Result<Self, &'static str> {
+        Self::with_wakes(settings, Vec::new())
+    }
+
+    pub fn with_wakes(settings: Settings, wakes: Vec<WakeTrack>) -> Result<Self, &'static str> {
         settings.validate()?;
+        let named = settings.sources.iter().filter(|s| matches!(s, Source::Wake { .. })).count();
+        if named != wakes.len() || wakes.iter().any(|w| w.boxes.len() < 2 || !(w.step > 0.0)) {
+            return Err("named wind wakes must be resolved from scene object motion");
+        }
         let mut directions = vec![(0.0, way(settings.direction))];
         let mut speeds = vec![(0.0, settings.speed)];
         let mut gusts = vec![(0.0, settings.gust_strength)];
@@ -395,6 +479,7 @@ impl Field {
             before,
             vortices,
             fronts,
+            wakes,
         })
     }
 
@@ -422,12 +507,18 @@ impl Field {
         self.vortices.iter().map(move |v| v.at(time))
     }
 
+    pub fn wake_samples(&self, time: f32) -> impl Iterator<Item = VortexSample> + '_ {
+        self.wakes.iter().map(move |wake| wake.at(time))
+    }
+
     pub fn source_samples(&self, time: f32) -> impl Iterator<Item = VortexSample> + '_ {
-        self.vortex_samples(time).chain(self.fronts.iter().map(move |front| front.at(time)))
+        self.vortex_samples(time)
+            .chain(self.fronts.iter().map(move |front| front.at(time)))
+            .chain(self.wake_samples(time))
     }
 
     pub fn has_sources(&self) -> bool {
-        !self.vortices.is_empty() || !self.fronts.is_empty()
+        !self.vortices.is_empty() || !self.fronts.is_empty() || !self.wakes.is_empty()
     }
 
     /// The velocity of the air at a point in metres, at film time in seconds.
@@ -474,6 +565,9 @@ impl Field {
             let along = ridge * ridge * roof * (1.0 - 3.0 * high);
             let up = (4.0 * 0.6) * across * ridge * high * roof * roof;
             velocity = add(velocity, scale(add(scale(front.way, along), [0.0, 0.0, up]), front.strength));
+        }
+        for wake in &self.wakes {
+            velocity = add(velocity, wake_velocity(place, wake.at(time)));
         }
         velocity
     }

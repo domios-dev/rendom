@@ -26,7 +26,7 @@ fn bare_air_box(table: &Table, graph: &Graph) -> bool {
 
 fn fog_library(scene: &Scene, source: ShaderSource) -> ShaderSource {
     let source = rendom_look::with_library(source);
-    if rendom_look::inherits_fog_wind(scene) {
+    if rendom_look::uses_fog_grid(scene) {
         source.define("FOG_WIND", 1)
     } else {
         source
@@ -248,8 +248,9 @@ impl Clouds {
         };
         let wind = scene.wind.as_ref()
             .filter(|_| clouds.iter().any(|cloud| cloud.mover.asks_wind()))
-            .map(|wind| {
-                let air = card_air::Air::new(shaders.gpu(), wind)?;
+            .map(|_| {
+                let field = rendom_scene::wind_field(scene, &film.time.strikes)?.expect("scene wind");
+                let air = card_air::Air::with_field(shaders.gpu(), field)?;
                 let bake = if air.has_sources() && clouds.iter().any(|cloud| cloud.mover.has_wind_puffs()) {
                     Some(shaders.kernel(&card_air::bake_source())?)
                 } else {

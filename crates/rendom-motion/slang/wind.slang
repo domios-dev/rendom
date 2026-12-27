@@ -62,6 +62,18 @@ public struct WindVortex
     public float4 speeds;
 };
 
+float3 wakeRoll(float3 side, float3 up, float across, float high)
+{
+    float core = max(1.0 - 1.4 * (across * across + high * high), 0.0);
+    return (up * across - side * high) * (core * core);
+}
+
+public float3 wakeSide(float3 axis)
+{
+    float3 side = cross(axis, float3(0, 0, 1));
+    return dot(side, side) > 0.01 ? normalize(side) : float3(1, 0, 0);
+}
+
 float3 windVortex(float3 place, float aboveGround, WindVortex source)
 {
     float radius = source.positionRadius.w;
@@ -78,6 +90,18 @@ float3 windVortex(float3 place, float aboveGround, WindVortex source)
         return (axis * along + float3(0, 0, up)) * source.speeds.x;
     }
     float axial = dot(delta, axis);
+    if (source.speeds.w == 2.0)
+    {
+        float length = source.axisHeight.w;
+        float offset = (axial + 0.46 * length) / (0.63 * length);
+        float3 side = wakeSide(axis), up = cross(side, axis);
+        float across = dot(delta, side) / radius, high = dot(delta, up) / radius;
+        float envelope = max(1.0 - offset * offset, 0.0) *
+            max(1.0 - (across * across + high * high) * 0.25, 0.0);
+        float3 roll = wakeRoll(side, up, across + 0.78, high) - wakeRoll(side, up, across - 0.78, high);
+        float3 draw = axis * 0.68 - (side * across + up * high) * 0.18;
+        return (draw + roll * 2.3) * (source.speeds.x * envelope * envelope);
+    }
     float3 radial = (delta - axis * axial) * (1.0 / radius);
     float radiusFade = max(1.0 - dot(radial, radial), 0.0);
     float rise = 2.0 * axial / source.axisHeight.w;

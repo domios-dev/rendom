@@ -259,7 +259,7 @@ void applyFog(LookStage st, Ray ray, float hit_dist, uint2 pixel, inout float3 c
     float jitter = (unit(hash(pixel.x, pixel.y)) - 0.5) * 0.25;
 
     bool do_shafts = SHAFTS != 0 && frame.place_shaft != NONE && f.shafts > 0.0;
-    uint steps = do_shafts ? 8u : 6u;
+    uint steps = f.cold > 0.0 ? 24u : (do_shafts ? 8u : 6u);
     bool stepped = high > low;
     uint cells = stepped ? steps + 2u : 1u;
 
@@ -280,11 +280,12 @@ void applyFog(LookStage st, Ray ray, float hit_dist, uint2 pixel, inout float3 c
         float depth = ev - even_before;
         float wide = end - before;
         float3 p = ray.from + ray.way * (before + 0.5 * wide);
+        float profileLight = 1.0;
         if (stepped && i >= 1u && i <= steps)
         {
             float3 cell = ray.way * wide;
             float3 density_at = p + jitter * cell;
-            depth = max(0.05 * depth, depth + fog_uneven(f, density_at, frame.time, cell) * wide);
+            depth = max(0.05 * depth, depth + fog_uneven(f, density_at, frame.time, cell, profileLight) * wide);
 #if FILM_AIR
             Air own = film_air(density_at, moment_here());
             float more = max(own.density, 0.0) * wide;
@@ -293,7 +294,7 @@ void applyFog(LookStage st, Ray ray, float hit_dist, uint2 pixel, inout float3 c
 #endif
         }
         float body = saturate(1.0 - f.haze * wide / max(depth, 1e-9));
-        float3 shows = fogShows(st, p, ray.way, body);
+        float3 shows = fogShows(st, p, ray.way, body) * profileLight;
         float weight = exp(-taken) * (1.0 - exp(-depth));
         if (do_shafts) shone += fogShines(st, p, ray.way, body) * weight;
         sum += shows * weight;

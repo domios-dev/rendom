@@ -135,6 +135,7 @@ param_block! {
         halo:       number "1/m", 0.0 to 2.0, [0.02], "the glow around small lamps, as in fog of this density";
         halo_size:  number "m", 0.01 to 500.0, [3.0], "radius of this glow";
         far:        number "m", 1.0 to 100000.0, [4000.0], "the fog ends here";
+        cold:       number "1", 0.0 to 1.0, [0.0], "terrain-following fog with a soft top; enabled by air.cold_fog";
     }
 }
 param_block! {
@@ -255,7 +256,7 @@ pub const SCREEN: &str = "material.screen";
 pub const DUST: &str = "material.dust";
 
 /// Every kind.
-pub const KINDS: [LookKind; 19] = [
+pub const KINDS: [LookKind; 20] = [
     kind(
         "material.slate",
         "slate",
@@ -429,6 +430,12 @@ pub const KINDS: [LookKind; 19] = [
         &[
             "dense", "height", "shafts", "key", "patches", "colour", "haze",
         ],
+    ),
+    kind(
+        "air.cold_fog",
+        "fog",
+        "dense cold fog that runs close to the ground",
+        &["dense", "height", "key", "colour", "far"],
     ),
     kind(
         "picture.finish",
@@ -645,6 +652,24 @@ pub fn block(name: &Name, look: &Look, tracks: &BTreeMap<Name, f32>) -> Result<B
         ));
     };
     let mut block = Block::default();
+    if look.kind.as_str() == "air.cold_fog" {
+        let fog = &mut block.own.fog;
+        fog.cold = 1.0;
+        fog.colour = [0.133, 0.171, 0.221];
+        fog.dawn_colour = fog.colour;
+        fog.dense = 1.9;
+        fog.height = 0.34;
+        fog.patch_size = 0.83;
+        fog.patches = 0.82;
+        fog.drift = 0.0;
+        fog.drift_way = 90.0;
+        fog.haze = 0.001;
+        fog.key = 1.18;
+        fog.glow = 0.26;
+        fog.forward = 0.22;
+        fog.halo = 0.0;
+        fog.far = 18.0;
+    }
     if group.is_empty() {
         return Ok(block);
     }
@@ -812,8 +837,9 @@ pub fn check(scene: &Scene) -> Vec<Error> {
             "air.fog",
             "picture.finish",
         ];
-        if single.contains(&kind)
-            && let Some(other) = once.insert(kind, name)
+        let family = if crate::look::is_fog(kind) { "air.fog" } else { kind };
+        if single.contains(&family)
+            && let Some(other) = once.insert(family, name)
         {
             errors.push(refused(
                 "look.twice",

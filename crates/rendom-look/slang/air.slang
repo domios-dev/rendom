@@ -136,7 +136,8 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 sum = float3(0.0), shone = float3(0.0);
     float taken = 0.0, before = 0.0, even_before = 0.0, beam_left = 1.0;
     uint steps = frame.bounce != 0 ? STEPS_MIRROR : shafts ? STEPS_LIT : STEPS;
-    bool stepped = high > low && (FILM_AIR || path.soft < 0.3);
+    if (f.cold > 0.0) steps = frame.bounce == 0 ? 36 : 20;
+    bool stepped = high > low && (FILM_AIR || f.cold > 0.0 || path.soft < 0.3);
     uint cells = stepped ? steps + 2 : 1;
     for (uint i = 0; i < cells; i++)
     {
@@ -146,9 +147,10 @@ void main(uint3 id : SV_DispatchThreadID)
         if (end <= before) continue;
         float even = fog_even(f, ray.from.z, ray.way.z, end), depth = even - even_before, wide = end - before;
         float3 p = ray.from + ray.way * (before + jitter * wide);
+        float profileLight = 1.0;
         if (stepped && i >= 1 && i <= steps)
         {
-            depth = max(0.05 * depth, depth + fog_uneven(f, p, time_here()) * wide);
+            depth = max(0.05 * depth, depth + fog_uneven(f, p, time_here(), float3(0.0), profileLight) * wide);
 #if FILM_AIR
             Air own = film_air(p, moment_here());
             float more = max(own.density, 0.0) * wide;
@@ -157,7 +159,7 @@ void main(uint3 id : SV_DispatchThreadID)
 #endif
         }
         float body = saturate(1.0 - f.haze * wide / max(depth, 1e-9));
-        float3 shows = fog_shows(s, p, ray.way, body);
+        float3 shows = fog_shows(s, p, ray.way, body) * profileLight;
         if (shafts) shone += fog_shines(s, p, ray.way, body) * (exp(-taken) * (1.0 - exp(-depth)));
         if (beam.chance > 0.0 && beam.t >= before && beam.t < end) beam_left = exp(-taken - depth * (beam.t - before) / wide);
         sum += shows * (exp(-taken) * (1.0 - exp(-depth)));
@@ -242,7 +244,8 @@ void eval_fog(
     float3 shone = float3(0.0);
     float taken = 0.0, before = 0.0, even_before = 0.0, beam_left = 1.0;
     uint steps = shafts ? STEPS_LIT : STEPS;
-    bool stepped = high > low && (FILM_AIR || path.soft < 0.3);
+    if (f.cold > 0.0) steps = frame.bounce == 0 ? 36 : 20;
+    bool stepped = high > low && (FILM_AIR || f.cold > 0.0 || path.soft < 0.3);
     uint cells = stepped ? steps + 2 : 1;
     for (uint i = 0; i < cells; i++)
     {
@@ -251,9 +254,10 @@ void eval_fog(
         if (end <= before) continue;
         float even = fog_even(f, ray.from.z, ray.way.z, end), depth = even - even_before, wide = end - before;
         float3 p = ray.from + ray.way * (before + jitter * wide);
+        float profileLight = 1.0;
         if (stepped && i >= 1 && i <= steps)
         {
-            depth = max(0.05 * depth, depth + fog_uneven(f, p, time_here()) * wide);
+            depth = max(0.05 * depth, depth + fog_uneven(f, p, time_here(), float3(0.0), profileLight) * wide);
 #if FILM_AIR
             Air own = film_air(p, moment_here());
             float more = max(own.density, 0.0) * wide;
@@ -262,7 +266,7 @@ void eval_fog(
 #endif
         }
         float body = saturate(1.0 - f.haze * wide / max(depth, 1e-9));
-        float3 shows = fog_shows(s, p, ray.way, body);
+        float3 shows = fog_shows(s, p, ray.way, body) * profileLight;
         if (shafts) shone += fog_shines(s, p, ray.way, body) * (exp(-taken) * (1.0 - exp(-depth)));
         if (beam.chance > 0.0 && beam.t >= before && beam.t < end) beam_left = exp(-taken - depth * (beam.t - before) / wide);
         sum += shows * (exp(-taken) * (1.0 - exp(-depth)));
