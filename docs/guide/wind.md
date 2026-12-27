@@ -8,12 +8,30 @@ One field moves air in world metres per second. Skinned cloth reacts to air, wei
 {"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"children":[1,2,3,4,5]},{"mesh":0,"skin":0},{"name":"wool_0","translation":[-0.4,1.9,0]},{"name":"wool_1","translation":[-0.4,1.4,0]},{"name":"scarf_0","translation":[0.4,1.9,0]},{"name":"scarf_1","translation":[0.4,1.4,0]}],"skins":[{"joints":[2,3,4,5],"inverseBindMatrices":5}],"meshes":[{"primitives":[{"attributes":{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2},"indices":3,"material":0},{"attributes":{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2},"indices":4,"material":1}]}],"materials":[{"doubleSided":true,"pbrMetallicRoughness":{"baseColorFactor":[0.4,0.15,0.06,1],"metallicFactor":0}},{"doubleSided":true,"pbrMetallicRoughness":{"baseColorFactor":[0.05,0.5,0.5,1],"metallicFactor":0}}],"accessors":[{"bufferView":0,"componentType":5126,"count":12,"type":"VEC3","min":[-0.55,1.0,0],"max":[0.55,1.9,0]},{"bufferView":1,"componentType":5121,"count":12,"type":"VEC4"},{"bufferView":2,"componentType":5126,"count":12,"type":"VEC4"},{"bufferView":3,"componentType":5123,"count":12,"type":"SCALAR"},{"bufferView":4,"componentType":5123,"count":12,"type":"SCALAR"},{"bufferView":5,"componentType":5126,"count":4,"type":"MAT4"}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":144},{"buffer":0,"byteOffset":144,"byteLength":48},{"buffer":0,"byteOffset":192,"byteLength":192},{"buffer":0,"byteOffset":384,"byteLength":24},{"buffer":0,"byteOffset":408,"byteLength":24},{"buffer":0,"byteOffset":432,"byteLength":256}],"buffers":[{"byteLength":688,"uri":"data:application/octet-stream;base64,zcwMvzMz8z8AAAAAAACAvjMz8z8AAAAAzcwMvzMzsz8AAAAAAACAvjMzsz8AAAAAzcwMvwAAgD8AAAAAAACAvgAAgD8AAAAAAACAPjMz8z8AAAAAzcwMPzMz8z8AAAAAAACAPjMzsz8AAAAAzcwMPzMzsz8AAAAAAACAPgAAgD8AAAAAzcwMPwAAgD8AAAAAAAAAAAAAAAABAAAAAQAAAAEAAAABAAAAAgAAAAIAAAADAAAAAwAAAAMAAAADAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAAAAAAACAAEAAQACAAMAAgAEAAMAAwAEAAUABgAIAAcABwAIAAkACAAKAAkACQAKAAsAAACAPwAAAAAAAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAAAAAAAAAAAAgD8AAAAAzczMPjMz878AAAAAAACAPwAAgD8AAAAAAAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAAAAAAIA/AAAAAM3MzD4zM7O/AAAAAAAAgD8AAIA/AAAAAAAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAAAAAACAPwAAAADNzMy+MzPzvwAAAAAAAIA/AACAPwAAAAAAAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAAAAAAAAAAAAgD8AAAAAzczMvjMzs78AAAAAAACAPw=="}]}
 ```
 
+```json scene
+{
+  "schema": "rendom.scene/1", "name": "wind_demo", "frame": [1080, 1920], "seed": 1,
+  "objects": [
+    {"name": "ground", "class": "stage", "size": [40, 40, 0.2], "at": [0, 0, -0.1], "look": "floor", "build": {"kind": "plane"}}
+  ],
+  "looks": {
+    "floor": {"kind": "material.plain", "values": {"colour": [0.09, 0.12, 0.16]}},
+    "sun": {"kind": "light.key", "values": {"direction": [-0.5, -0.6, 0.62], "strength": 2.5}}
+  },
+  "shots": [{"name": "s1", "from": 0, "to": 2, "shutter": 0, "camera": [{"at": 0, "pos": [0, -4.5, 0.6], "target": [0, 0, 0.45], "vfov": 30}]}]
+}
+```
+
+```json time
+{"rate": [24, 1], "end": 96000, "strikes": {}}
+```
+
 ```sh gpu
-rendom scene new --name wind_demo --by anna
 rendom scene mesh add ribbons ribbons.gltf height=0.9 on=ground --by anna
-rendom scene cloth add ribbons wool 'bones=["wool_0","wool_1"]' kind=heavy_wool --by anna
-rendom scene cloth add ribbons scarf 'bones=["scarf_0","scarf_1"]' kind=light_scarf --by anna
+rendom scene cloth add ribbons wool bones=wool_0,wool_1 kind=heavy_wool --by anna
+rendom scene cloth add ribbons scarf bones=scarf_0,scarf_1 kind=light_scarf --by anna
 rendom scene wind set breeze direction=80 --by anna
+rendom frame --at 0f
 ```
 
 ## Five values

@@ -1860,7 +1860,11 @@ fn scene_wind_and_cloth_round_trip() {
     std::fs::write(film.path("meshes/rig.glb"), cli_rigged_glb()).unwrap();
     film.ok("scene mesh add rig meshes/rig.glb height=2 on=floor at=[4,0] --by anna");
     film.ok("scene cloth add rig panel kind=light_scarf bones='[\"upper\",\"lower\",\"hand\"]' --by anna");
-    film.ok("scene cloth set rig panel weight=0.25 --by anna");
+    film.ok("scene cloth set rig panel bones=upper,lower,hand weight=0.25 --by anna");
+    for (list, message) in [("upper,,hand", "empty bone name"), ("upper,missing", "unknown bone \"missing\"")] {
+        let error = film.refused(&format!("scene cloth set rig panel bones={list} --by anna"), 2, "cli.usage");
+        assert!(error["message"].as_str().unwrap().contains(message), "{error}");
+    }
     let shown = film.ok("scene cloth show rig");
     assert_eq!(shown["data"]["cloth"][0]["weight"], json!(0.25));
     assert_eq!(shown["data"]["cloth"][0]["bones"], json!(["upper", "lower", "hand"]));
