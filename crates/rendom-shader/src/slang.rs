@@ -21,6 +21,7 @@ struct Request {
     define_count: usize,
     optimize: c_int,
     debug: c_int,
+    stage: c_int,
     user: *mut c_void,
     load: unsafe extern "C" fn(*mut c_void, *const c_char, *mut *const c_void, *mut usize) -> c_int,
     emit: unsafe extern "C" fn(*mut c_void, c_int, *const c_void, usize),
@@ -115,6 +116,7 @@ pub(crate) struct Input<'a> {
     pub defines: &'a [(String, String)],
     pub optimize: i32,
     pub debug: i32,
+    pub stage: i32,
 }
 
 #[derive(Default)]
@@ -219,6 +221,7 @@ pub(crate) fn compile(
         define_count: i.defines.len(),
         optimize: i.optimize,
         debug: i.debug,
+        stage: i.stage,
         user: (&raw mut user).cast(),
         load,
         emit,
@@ -311,6 +314,7 @@ mod tests {
             define_count: 0,
             optimize: 1,
             debug: 0,
+            stage: 0,
             user: (&raw mut user).cast(),
             load: endless,
             emit,

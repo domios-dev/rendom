@@ -30,6 +30,35 @@ pub const EVERYWHERE: [Vec3; 2] = [[-1e5; 3], [1e5; 3]];
 pub(crate) const VALUES: &str = "film_values";
 /// The length of a row of shadow rays: the card takes at most 65,535 groups in one direction.
 
+/// Draw metadata for one mesh piece row (static, rigid-moving, or GPU-skinned).
+#[derive(Clone, Copy, Debug)]
+pub struct RasterMeshDraw {
+    pub row: u32,
+    pub first_triangle: u32,
+    pub triangle_count: u32,
+    pub first_corner: u32,
+}
+
+/// Zero-copy view of the current sample's GPU geometry buffers and TLASes for hardware rasterization
+/// and inline hardware RT ray-query shading.
+#[derive(Clone)]
+pub struct RasterData {
+    pub rest: BufferId,
+    pub now: BufferId,
+    pub planes: BufferId,
+    pub plane_count: u32,
+    pub flying: AccelId,
+    pub landed: AccelId,
+    pub unlit: AccelId,
+    pub has_flying: bool,
+    pub has_landed: bool,
+    pub has_unlit: bool,
+    pub meshes: Option<[BufferId; 6]>,
+    pub patterns: Option<[BufferId; 2]>,
+    pub mesh_draws: Vec<RasterMeshDraw>,
+    pub box_rows: Vec<u32>,
+}
+
 /// The time of one sample.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Moment {
@@ -251,6 +280,7 @@ pub struct Now {
     version: u32,
     steps: u32,
     only_landed: bool,
+    fast_mode: bool,
     pub(crate) moment: Option<Moment>,
     read: Option<[Readback; 2]>,
 }
@@ -639,6 +669,16 @@ impl Geometry {
         self.meshes.as_ref().map_or_else(Vec::new, |m| m.entry_keys().to_vec())
     }
 
+    /// Are any meshes present in this geometry?
+    pub fn has_meshes(&self) -> bool {
+        self.meshes.is_some()
+    }
+
+    /// Do any meshes in this geometry carry baked rest pattern coordinates?
+    pub fn has_mesh_patterns(&self) -> bool {
+        self.meshes.as_ref().is_some_and(|m| m.patterns().is_some())
+    }
+
     /// Are any meshes of the world driven by a skeleton?
     pub fn has_skinned_meshes(&self) -> bool {
         self.meshes.as_ref().is_some_and(|m| m.has_skinned())
@@ -797,6 +837,7 @@ impl Geometry {
             version: l.version,
             steps: self.steps,
             only_landed: false,
+            fast_mode: false,
             moment: None,
             read: None,
         })
@@ -998,7 +1039,11 @@ impl Now {
                     .update("mesh_corners", mesh_bufs[3])
                     .update("mesh_normals", mesh_bufs[4])
                     .threads([actor.corner_count, 1, 1]);
-                g.build_mesh("build skinned mesh", blas);
+                if self.fast_mode {
+                    g.refit_mesh("refit skinned mesh", blas);
+                } else {
+                    g.build_mesh("build skinned mesh", blas);
+                }
             }
         }
         if let (Some(now), Some(buffers)) = (self.forms_of.as_ref().and_then(|m| m.at(moment.tick)), &mut self.meshes) {
@@ -1014,8 +1059,8 @@ impl Now {
                 self.unlit,
             ),
         ];
-        for (names, ranges, into) in both {
-            if ranges.is_empty() {
+        for (idx, (names, ranges, into)) in both.into_iter().enumerate() {
+            if ranges.is_empty() || (self.fast_mode && idx == 1) {
                 continue;
             }
             let build = Build {
@@ -1064,6 +1109,11 @@ impl Now {
         skinning.actors.get(index).map(|a| a.blas_corners.clone())
     }
 
+    /// Enables fast-rasterizer acceleration mode (in-place skinned BLAS refit and skipping unused unlit TLAS).
+    pub fn set_fast_mode(&mut self, on: bool) {
+        self.fast_mode = on;
+    }
+
     /// From now on rays meet only what has landed, planes and the field, until this is taken back. For light that is
     /// calculated once and used while other things fly.
     pub fn only_landed(&mut self, on: bool) {
@@ -1075,6 +1125,56 @@ impl Now {
     pub fn mesh_buffers(&self) -> Vec<(&'static str, BufferId)> {
         let own = self.meshes.iter().flatten();
         meshes::NAMES.into_iter().zip(own.copied()).take(4).collect()
+    }
+
+    /// Zero-copy view of the current sample's GPU buffers, TLASes, and per-row draw lists
+    /// for Vulkan 1.3 dynamic-rendering hardware rasterization + inline `VK_KHR_ray_query`.
+    pub fn raster_data(&self, g: &mut Graph) -> RasterData {
+        let moment = self.moment.expect("Now::sample comes before raster_data");
+        let now = self.now.unwrap_or_else(|| g.buffer(&self.unused_now));
+        let mut mesh_draws = Vec::new();
+        let mut box_rows = Vec::new();
+        for range in self
+            .landed_ranges
+            .iter()
+            .chain(&self.flying_ranges)
+            .chain(&self.unlit_ranges)
+        {
+            // Skip mirror-only objects (not directly seen by the camera).
+            if (range.seen & CAMERA) == 0 {
+                continue;
+            }
+            for r in range.first_row..range.first_row + range.rows {
+                if let Some((first_triangle, triangle_count, first_corner)) =
+                    self.forms_of.as_ref().and_then(|m| m.draw_for_row(r, moment.tick))
+                {
+                    mesh_draws.push(RasterMeshDraw {
+                        row: r,
+                        first_triangle,
+                        triangle_count,
+                        first_corner,
+                    });
+                } else {
+                    box_rows.push(r);
+                }
+            }
+        }
+        RasterData {
+            rest: self.graph_rest,
+            now,
+            planes: self.planes,
+            plane_count: self.plane_count,
+            flying: self.flying,
+            landed: self.landed,
+            unlit: self.unlit,
+            has_flying: !self.only_landed && !self.flying_ranges.is_empty(),
+            has_landed: !self.landed_ranges.is_empty(),
+            has_unlit: !self.only_landed && !self.unlit_ranges.is_empty(),
+            meshes: self.meshes,
+            patterns: self.patterns,
+            mesh_draws,
+            box_rows,
+        }
     }
 
     /// Gives a buffer with a `uint2` for each ray if [`World::skins`] asks for it: the triangle of the mesh that was met,

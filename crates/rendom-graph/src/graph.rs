@@ -1,4 +1,7 @@
-use rendom_gpu::{Accel, Binding, Buffer, Error, Filter, Image, ImageDesc, Kernel, Result};
+use rendom_gpu::{
+    Accel, Binding, Buffer, ClearColor, Error, Filter, GraphicsPipeline, Image, ImageDesc, Kernel,
+    Result,
+};
 use rendom_shader::ParamKind;
 use std::panic::Location;
 use std::sync::Arc;
@@ -88,6 +91,41 @@ pub(crate) enum Input {
     Value(Binding),
 }
 
+pub(crate) struct RenderColor {
+    pub image: Id,
+    pub clear: Option<ClearColor>,
+    pub store: bool,
+}
+
+pub(crate) struct RenderDepth {
+    pub image: Id,
+    pub clear: Option<f32>,
+    pub store: bool,
+}
+
+pub(crate) enum RenderGeometry {
+    Indexed {
+        index_buffer: Id,
+        index_offset: u32,
+        index_count: u32,
+        vertex_offset: i32,
+        instance_count: u32,
+        first_instance: u32,
+    },
+    Direct {
+        vertex_count: u32,
+        instance_count: u32,
+        first_vertex: u32,
+        first_instance: u32,
+    },
+}
+
+pub(crate) struct RenderDraw {
+    pub pipeline: GraphicsPipeline,
+    pub inputs: Vec<(String, Input)>,
+    pub geometry: RenderGeometry,
+}
+
 pub(crate) enum Work {
     Dispatch {
         kernel: Kernel,
@@ -95,9 +133,19 @@ pub(crate) enum Work {
         groups: [u32; 3],
         whole: bool,
     },
+    Render {
+        width: u32,
+        height: u32,
+        colors: Vec<RenderColor>,
+        depth: Option<RenderDepth>,
+        draws: Vec<RenderDraw>,
+    },
     Build {
         accel: Id,
         instances: Option<(Id, u32)>,
+    },
+    Refit {
+        accel: Id,
     },
     Fill {
         buffer: Id,
@@ -150,6 +198,169 @@ pub struct PassBuilder<'g> {
     uses: Vec<(Id, Use)>,
     whole: bool,
     place: &'static Location<'static>,
+}
+
+/// Builds one Vulkan 1.3 dynamic rendering graphics pass. Finish it with [`RenderPassBuilder::finish`].
+#[must_use = "a render pass without .finish() does nothing"]
+pub struct RenderPassBuilder<'g> {
+    graph: &'g mut Graph,
+    name: String,
+    width: u32,
+    height: u32,
+    colors: Vec<RenderColor>,
+    depth: Option<RenderDepth>,
+    draws: Vec<RenderDraw>,
+    uses: Vec<(Id, Use)>,
+    place: &'static Location<'static>,
+}
+
+/// One draw call being assembled for a [`RenderPassBuilder`].
+pub struct DrawBuilder {
+    pipeline: GraphicsPipeline,
+    inputs: Vec<(String, Input)>,
+    reads: Vec<Id>,
+}
+
+impl DrawBuilder {
+    pub fn new(pipeline: &GraphicsPipeline) -> Self {
+        Self {
+            pipeline: pipeline.clone(),
+            inputs: Vec::new(),
+            reads: Vec::new(),
+        }
+    }
+
+    pub fn read(mut self, param: &str, id: impl Into<Id>) -> Self {
+        let id = id.into();
+        self.inputs.push((param.into(), Input::Resource(id)));
+        self.reads.push(id);
+        self
+    }
+
+    pub fn constants<T: bytemuck::NoUninit>(mut self, param: &str, value: &T) -> Self {
+        self.inputs.push((
+            param.into(),
+            Input::Value(Binding::Constants(bytemuck::bytes_of(value).into())),
+        ));
+        self
+    }
+
+    pub fn sampler(mut self, param: &str, filter: Filter) -> Self {
+        self.inputs
+            .push((param.into(), Input::Value(Binding::Sampler(filter))));
+        self
+    }
+}
+
+impl<'g> RenderPassBuilder<'g> {
+    fn add_use(&mut self, id: Id, u: Use) {
+        if let Some(existing) = self.uses.iter_mut().find(|(o, _)| *o == id) {
+            if u != Use::Read {
+                existing.1 = u;
+            }
+        } else {
+            self.uses.push((id, u));
+        }
+    }
+
+    pub fn color_clear(mut self, image: ImageId, clear: ClearColor) -> Self {
+        self.colors.push(RenderColor {
+            image: image.0,
+            clear: Some(clear),
+            store: true,
+        });
+        self.add_use(image.0, Use::Write);
+        self
+    }
+
+    pub fn color_load(mut self, image: ImageId) -> Self {
+        self.colors.push(RenderColor {
+            image: image.0,
+            clear: None,
+            store: true,
+        });
+        self.add_use(image.0, Use::Update);
+        self
+    }
+
+    pub fn depth_clear(mut self, image: ImageId, clear: f32) -> Self {
+        self.depth = Some(RenderDepth {
+            image: image.0,
+            clear: Some(clear),
+            store: true,
+        });
+        self.add_use(image.0, Use::Write);
+        self
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_indexed(
+        mut self,
+        draw: DrawBuilder,
+        index_buffer: BufferId,
+        index_offset: u32,
+        index_count: u32,
+        vertex_offset: i32,
+        instance_count: u32,
+        first_instance: u32,
+    ) -> Self {
+        for id in draw.reads {
+            self.add_use(id, Use::Read);
+        }
+        self.add_use(index_buffer.0, Use::Read);
+        self.draws.push(RenderDraw {
+            pipeline: draw.pipeline,
+            inputs: draw.inputs,
+            geometry: RenderGeometry::Indexed {
+                index_buffer: index_buffer.0,
+                index_offset,
+                index_count,
+                vertex_offset,
+                instance_count,
+                first_instance,
+            },
+        });
+        self
+    }
+
+    pub fn draw_direct(
+        mut self,
+        draw: DrawBuilder,
+        vertex_count: u32,
+        instance_count: u32,
+        first_vertex: u32,
+        first_instance: u32,
+    ) -> Self {
+        for id in draw.reads {
+            self.add_use(id, Use::Read);
+        }
+        self.draws.push(RenderDraw {
+            pipeline: draw.pipeline,
+            inputs: draw.inputs,
+            geometry: RenderGeometry::Direct {
+                vertex_count,
+                instance_count,
+                first_vertex,
+                first_instance,
+            },
+        });
+        self
+    }
+
+    pub fn finish(self) {
+        self.graph.push(
+            &self.name,
+            Work::Render {
+                width: self.width,
+                height: self.height,
+                colors: self.colors,
+                depth: self.depth,
+                draws: self.draws,
+            },
+            self.uses,
+            self.place,
+        );
+    }
 }
 
 impl Graph {
@@ -224,6 +435,27 @@ impl Graph {
         )
     }
 
+    /// A Vulkan 1.3 dynamic rendering graphics pass.
+    #[track_caller]
+    pub fn render_pass<'g>(
+        &'g mut self,
+        name: &str,
+        width: u32,
+        height: u32,
+    ) -> RenderPassBuilder<'g> {
+        RenderPassBuilder {
+            graph: self,
+            name: name.into(),
+            width,
+            height,
+            colors: vec![],
+            depth: None,
+            draws: vec![],
+            uses: vec![],
+            place: Location::caller(),
+        }
+    }
+
     /// A compute pass. The inputs are given by their names in the shader.
     #[track_caller]
     pub fn pass<'g>(&'g mut self, name: &str, kernel: &Kernel) -> PassBuilder<'g> {
@@ -261,6 +493,16 @@ impl Graph {
                 instances: None,
             },
             vec![(accel.0, Use::Write)],
+            Location::caller(),
+        );
+    }
+    /// Refits a dynamic mesh structure in-place after its corners moved with unchanged topology.
+    #[track_caller]
+    pub fn refit_mesh(&mut self, name: &str, accel: AccelId) {
+        self.push(
+            name,
+            Work::Refit { accel: accel.0 },
+            vec![(accel.0, Use::Update)],
             Location::caller(),
         );
     }

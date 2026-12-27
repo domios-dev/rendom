@@ -211,6 +211,21 @@ impl Shaders {
         Ok(path)
     }
 
+    /// Compiles a shader source (compute, vertex, or fragment) to SPIR-V and records its files.
+    pub fn compile(&mut self, source: &ShaderSource) -> Result<Shader, Error> {
+        let shader = self.compiler.compile(source).map_err(of_card)?;
+        for path in &shader.files {
+            let bytes = read_file(path).ok_or_else(|| {
+                let message = format!("{} cannot be read", path.display());
+                Error::new(Failure::Engine, "render.no_shader", message, "try again")
+            })?;
+            let short = self.short(path);
+            let digest = Digest::of(&bytes);
+            self.files.insert(short, digest);
+        }
+        Ok(shader)
+    }
+
     /// Compiles and hands the shader to the driver.
     pub fn kernel(&mut self, source: &ShaderSource) -> Result<Kernel, Error> {
         if let Some(&i) = self.source_index.get(source) {

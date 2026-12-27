@@ -138,7 +138,7 @@ impl Drawn {
                 let shaders = files_now(folder, names);
                 // Without a bake that belongs to the scene no frame of it is good.
                 let baked = match quality.way {
-                    Way::Full => rendom_sim::open(scene, time, folder),
+                    Way::Full | Way::Fast => rendom_sim::open(scene, time, folder),
                     // it shows what lies there
                     Way::Clay | Way::Raw => rendom_sim::open_as_it_is(scene, time, folder),
                 };

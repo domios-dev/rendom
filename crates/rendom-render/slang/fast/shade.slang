@@ -1,0 +1,480 @@
+// Single-pass fused stylized shading + 1-ray hardware VK_KHR_ray_query shadows +
+// deterministic active lamps + 1-ray bounce/spill probe + sky + drifting air.fog.
+#include "fog.slang"
+#include "edges.slang"
+#if FILM_LIGHT
+#include "film_light.slang"
+#endif
+#if FILM_AIR
+#include "film_air.slang"
+#endif
+
+static const uint SHADOW_MASK = 4u | (4u << 4u); // SHADOW bit for both boxes/shapes and meshes
+static const float HALO_SIZES = 4.0;
+
+struct PlaneRest
+{
+    float3 middle;
+    uint object;
+    float4 turn;
+    float3 size;
+    uint seen;
+};
+
+struct FastShadeParams
+{
+    uint has_landed;
+    uint has_flying;
+    uint planes;
+    uint foggy;
+    uint edge_mode;
+    uint max_edges;
+    uint _pad0;
+    uint _pad1;
+};
+ConstantBuffer<FastShadeParams> sparams;
+
+StructuredBuffer<Hit> hits;
+StructuredBuffer<Ray> rays;
+StructuredBuffer<Shown> shown;
+StructuredBuffer<LookStage> stage;
+StructuredBuffer<Lamp> lamps;
+StructuredBuffer<Brief> briefs;
+StructuredBuffer<Cluster> clusters;
+StructuredBuffer<Spot> spots;
+StructuredBuffer<PlaneRest> planes;
+RaytracingAccelerationStructure landed;
+RaytracingAccelerationStructure flying;
+#if EDGE_PASS
+StructuredBuffer<uint> edge_counter;
+#endif
+RWStructuredBuffer<float3> out_light;
+#if !EDGE_PASS
+RWStructuredBuffer<float> out_share;
+#endif
+
+bool anyAccelHit(RaytracingAccelerationStructure accel, float3 origin, float3 dir, float tmax)
+{
+    RayDesc desc = { origin, 0.0, dir, tmax };
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+    q.TraceRayInline(accel, RAY_FLAG_NONE, SHADOW_MASK, desc);
+    q.Proceed();
+    return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+}
+
+bool anyPlaneHit(float3 origin, float3 dir, float tmax)
+{
+    for (uint i = 0; i < sparams.planes; i++)
+    {
+        PlaneRest p = planes[i];
+        if ((p.seen & 4u) == 0u) continue;
+        float3 from = rotateBack(p.turn, origin - p.middle);
+        float3 way = rotateBack(p.turn, dir);
+        if (abs(way.z) < 1e-8) continue;
+        float t = (0.5 * p.size.z - from.z) / way.z;
+        if (t > 0.0 && t < tmax)
+        {
+            float2 place = from.xy + way.xy * t;
+            if (all(abs(place) <= 0.5 * p.size.xy)) return true;
+        }
+    }
+    return false;
+}
+
+// 1-ray hardware VK_KHR_ray_query visibility check (1.0 = lit, 0.0 = shadowed).
+float traceShadow(float3 origin, float3 dir, float tmax)
+{
+    if (tmax <= 0.0) return 1.0;
+    if (sparams.has_flying != 0u && anyAccelHit(flying, origin, dir, tmax)) return 0.0;
+    if (sparams.has_landed != 0u && anyAccelHit(landed, origin, dir, tmax)) return 0.0;
+    if (sparams.planes != 0u && anyPlaneHit(origin, dir, tmax)) return 0.0;
+    return 1.0;
+}
+
+float3 leavesLight(Hit h, Shown s, Skin k, float3 view, float lit, float3 way, uint index, float3 colour)
+{
+#if FILM_LIGHT
+    Light l = { way, index, colour };
+    return film_light(h, s.surface, view, lit, l, moment_here());
+#else
+    return lit > 0.0 ? surface_light(k, way, view) * colour : float3(0.0);
+#endif
+}
+
+float mirrorShows(Far l, float roughness)
+{
+    return lerp(l.glint * l.glint * l.glint * l.glint, 1.0, smoothstep(0.25, 0.45, roughness));
+}
+
+float fromHere(float roughness) { return smoothstep(0.25, 0.45, roughness); }
+
+float3 drawnLight(Far l, Skin k, float3 view, float3 way, float3 col_in, inout float3 colour)
+{
+    float nl = saturate(dot(k.normal, way));
+    if (l.shape > 0.0) colour *= lerp(1.0, 0.8 * smoothstep(0.08, 0.42, nl) / max(nl, 0.02), l.shape);
+    if (l.draw <= 0.0) return float3(0.0);
+    float side = 1.0 - saturate(dot(k.normal, view));
+    return col_in * (fromHere(k.roughness) * l.draw * smoothstep(1.0 - l.draw_wide, 1.0, side) * saturate(3.0 * nl)) * (0.25 + k.colour);
+}
+
+float3 edgeLight(Far l, Hit h, Skin k, float3 view, float pixel)
+{
+    if (l.edges <= 0.0 || l.strength <= 0.0 || h.row == NO_PIECE) return float3(0.0);
+    PieceRest r = restOf(h.row);
+    float3 p = r.anchor_place + rotate(r.anchor_turn, h.pattern_point);
+    float3 half_size = 0.5 * r.full_size;
+    float3 q = half_size - abs(p);
+    uint face = q.x <= q.y && q.x <= q.z ? 0u : q.y <= q.z ? 1u : 2u;
+    uint a = (face + 1u) % 3u, b = (face + 2u) % 3u;
+    float wide = max(l.edge_wide, 1.2 * pixel), thin = l.edge_wide / wide;
+    float worn = 0.55 + 0.9 * smooth_noise((h.pattern_point + h.pattern_offset) / 0.22, 941).height;
+    float sum = 0.0;
+    [unroll]
+    for (uint i = 0; i < 2; i++)
+    {
+        uint side = i == 0 ? a : b;
+        float far = max(q[side], 0.0);
+        float3 beyond = float3(0.0);
+        beyond[side] = p[side] < 0.0 ? -1.0 : 1.0;
+        float line = 1.0 - smoothstep(0.35 * wide, wide, far);
+        if (line <= 0.0) continue;
+        beyond = rotate(h.turn, rotateBack(r.anchor_turn, beyond));
+        sum = max(sum, line * smoothstep(-0.15, 0.75, dot(beyond, way_of(l))));
+    }
+    float to_light = dot(h.normal, way_of(l));
+    float around = lerp(0.12, 1.0, smoothstep(-1.0, 0.1, to_light));
+    sum *= (1.0 - smoothstep(0.1, 0.5, to_light)) * smoothstep(0.03, 0.22, dot(h.normal, view));
+    return far_light(l, h.place) * (l.edges * thin * sum * around * around * saturate(worn) * fromHere(k.roughness)) * (0.25 + k.colour);
+}
+
+float3 fogShows(LookStage s, float3 p, float3 way, float body)
+{
+    float3 c = s.fog.colour + (sky_glow(s.sky, way) + moon_glow(s.moon, way)) * s.fog.glow;
+    c += far_light(s.key, p) * (0.25 * body * s.fog.key * fog_phase(s.fog, dot(way, way_of(s.key))));
+    c += far_light(s.rim, p) * (0.25 * body * s.fog.key * fog_phase(s.fog, dot(way, way_of(s.rim))));
+    return c;
+}
+
+float3 fogShines(LookStage s, float3 p, float3 way, float body)
+{
+    return moon_glow(s.moon, way) * s.fog.glow + fog_far(s.fog, s.key, p, way, body) + fog_far(s.fog, s.rim, p, way, body);
+}
+
+float fogHalo(Brief l, Fog f, float3 from, float3 way, float limit)
+{
+    float near = 0.0, far = limit;
+    float3 to = l.place - from;
+    float t = dot(to, way);
+    float d2 = max(dot(to, to) - t * t, 0.0) + 0.3 * l.radius * l.radius;
+    if (d2 > HALO_SIZES * HALO_SIZES * f.halo_size * f.halo_size) return 0.0;
+    if (any(l.normal != 0.0))
+    {
+        float h = -dot(l.normal, to), v = dot(l.normal, way);
+        if (h < 0.0) { h = -h; v = -v; }
+        if (h + v * near <= 0.0) return 0.0;
+        if (v < 0.0) far = min(far, -h / v);
+    }
+    if (near >= far) return 0.0;
+    float d = sqrt(d2);
+    float sum = (atan((far - t) / d) - atan((near - t) / d)) / d;
+    float reach = d / f.halo_size;
+    return sum * f.halo / (4.0 * PI) * exp(-reach * reach);
+}
+
+// Evaluates exact air.fog along the camera ray using stratified steps + 1-ray shaft shadow.
+void applyFog(LookStage st, Ray ray, float hit_dist, uint2 pixel, inout float3 colour)
+{
+    Fog f = st.fog;
+    float limit = hit_dist >= 0.0 ? min(hit_dist, f.far) : f.far;
+    float low = 0.0, high = limit, top = fog_top(f);
+    if (ray.way.z > 1e-6) high = min(high, (top - ray.from.z) / ray.way.z);
+    else if (ray.way.z < -1e-6) low = max(low, (top - ray.from.z) / ray.way.z);
+    else if (ray.from.z > top) high = 0.0;
+#if FILM_AIR
+    low = 0.0; high = limit;
+#endif
+
+    // Deterministic midpoint sampling keeps 1-spp drifting fog silky-smooth with zero grain.
+    float jitter = 0.5;
+
+    bool do_shafts = SHAFTS != 0 && frame.place_shaft != NONE && f.shafts > 0.0;
+    uint steps = do_shafts ? 8u : 6u;
+    bool stepped = high > low;
+    uint cells = stepped ? steps + 2u : 1u;
+
+    float3 sum = float3(0.0);
+    float3 shone = float3(0.0);
+    float taken = 0.0, before = 0.0, even_before = 0.0;
+
+    for (uint i = 0; i < cells; i++)
+    {
+        float end = limit;
+        if (stepped && i <= steps)
+        {
+            float x = float(i) / float(steps);
+            end = low + (high - low) * x * sqrt(x);
+        }
+        if (end <= before) continue;
+        float ev = fog_even(f, ray.from.z, ray.way.z, end);
+        float depth = ev - even_before;
+        float wide = end - before;
+        float3 p = ray.from + ray.way * (before + jitter * wide);
+        if (stepped && i >= 1u && i <= steps)
+        {
+            depth = max(0.05 * depth, depth + fog_uneven(f, p, frame.time) * wide);
+#if FILM_AIR
+            Air own = film_air(p, moment_here());
+            float more = max(own.density, 0.0) * wide;
+            sum += exp(-taken - 0.5 * more) * wide * own.glow;
+            depth += more;
+#endif
+        }
+        float body = saturate(1.0 - f.haze * wide / max(depth, 1e-9));
+        float3 shows = fogShows(st, p, ray.way, body);
+        float weight = exp(-taken) * (1.0 - exp(-depth));
+        if (do_shafts) shone += fogShines(st, p, ray.way, body) * weight;
+        sum += shows * weight;
+        taken += depth;
+        before = end;
+        even_before = ev;
+    }
+
+    if (do_shafts && any(shone > 1e-6))
+    {
+        // Deterministic stratified shaft shadow probes: zero horizon speckle, smooth cast shafts.
+        float3 hidden_acc = float3(0.0);
+#if EDGE_PASS
+        const uint shaft_taps = 1u;
+        float us[2] = { 0.50, 0.50 };
+#else
+        const uint shaft_taps = 2u;
+        float us[2] = { 0.30, 0.70 };
+#endif
+        [unroll]
+        for (uint st_i = 0; st_i < shaft_taps; st_i++)
+        {
+            Shaft sh = shaft_of(st, ray.from, ray.way, limit, us[st_i], 0.5, float2(0.0, 0.0));
+            if (sh.t >= 0.0)
+            {
+                float shaft_lit = traceShadow(ray.from + ray.way * sh.t, sh.to_light, FARTHEST);
+                if (shaft_lit < 0.5)
+                {
+                    hidden_acc += min(sh.takes * (1.0 - exp(-taken)), shone * min(f.shafts, 1.0));
+                }
+            }
+        }
+        sum = max(sum - hidden_acc / float(shaft_taps), 0.0);
+    }
+
+    if (f.halo > 0.0)
+    {
+        for (uint c = 0; c < frame.clusters; c++)
+        {
+            Cluster k = clusters[c];
+            if (k.bright <= 0.0) continue;
+            float3 to = k.middle - ray.from;
+            float t = dot(to, ray.way), wide = k.reach + HALO_SIZES * f.halo_size;
+            if (dot(to, to) - t * t > wide * wide) continue;
+            for (uint i = k.first; i < k.first + k.count; i++)
+            {
+                float glow = fogHalo(briefs[i], f, ray.from, ray.way, limit);
+                if (glow > 0.0) sum += lamps[i].power * glow;
+            }
+        }
+    }
+
+    float left = exp(-taken);
+    colour = sum + left * colour;
+}
+
+[shader("compute")] [numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+#if EDGE_PASS
+    if (id.x >= 512u) return;
+    uint count = min(edge_counter[0], sparams.max_edges);
+    uint at = id.y * 512u + id.x;
+    if (at >= count) return;
+    uint2 pixel = id.xy;
+#else
+    if (any(id.xy >= frame.size)) return;
+    uint at = id.y * frame.size.x + id.x;
+    uint2 pixel = id.xy;
+#endif
+    running = true;
+    Ray ray = rays[at];
+    Hit h = hits[at];
+    LookStage st = stage[0];
+
+    if (h.distance < 0.0)
+    {
+        float3 c = sky_light(st.sky, ray.way) + moon_glow(st.moon, ray.way) + moon_disc(st.moon, ray.way);
+        if (sparams.foggy != 0u) applyFog(st, ray, -1.0, pixel, c);
+        out_light[at] = c;
+#if !EDGE_PASS
+        out_share[at] = 0.0;
+#endif
+        return;
+    }
+
+    Shown s = shown[at];
+    Skin k = skin_of(s);
+    float3 view = -ray.way;
+    float dim_scale = 1.0 - float(s.is_lamp >> DIM_AT) / 255.0;
+    float3 sum = k.glow;
+    float arrives = 0.0;
+
+    bool has_albedo = any(k.colour > 1e-5) || any(k.mirror > 1e-5);
+    Far far_lights[2] = { st.key, st.rim };
+
+    // Edge light on box/stone edges.
+    [unroll]
+    for (uint i = 0; i < 2; i++)
+        sum += edgeLight(far_lights[i], h, k, view, frame.pixel * h.distance);
+
+    // Key & Rim lights with 1 exact hardware RT shadow ray each when active and facing.
+    [unroll]
+    for (uint i = 0; i < 2; i++)
+    {
+        Far l = far_lights[i];
+        if (l.strength <= 0.0) continue;
+        float3 way = way_of(l);
+        bool facing = dot(h.normal, way) > 0.0 && pool_of(l, h.place) > 0.0;
+        if (!facing && !FILM_LIGHT) continue;
+        if (!has_albedo && l.draw <= 0.0 && !FILM_LIGHT) continue;
+
+        float lit = facing ? traceShadow(off_surface(h, 0.0, way), way, FARTHEST) : 0.0;
+        float3 col = far_light(l, h.place);
+        arrives += lit * saturate(dot(k.normal, way)) * brightness(col);
+        float3 line = drawnLight(l, k, view, way, col, col);
+        float3 all = leavesLight(h, s, k, view, lit, way, i, col);
+#if !FILM_LIGHT
+        float shows = mirrorShows(l, k.roughness);
+        if (shows < 1.0 && lit > 0.0)
+        {
+            Skin only = k;
+            only.colour = float3(0.0);
+            all = max(all - surface_light(only, way, view) * col * (1.0 - shows), 0.0);
+        }
+#endif
+        sum += all + lit * line;
+    }
+
+    // Spot lights: deterministic evaluation with 1 RT shadow ray per facing active spot.
+    if (frame.spots > 0u && (has_albedo || FILM_LIGHT))
+    {
+        for (uint i = 0; i < frame.spots; i++)
+        {
+            Spot sp = spots[i];
+            if (sp.strength <= 0.0) continue;
+            float3 col = spot_light(sp, h.place);
+            if (!any(col > 1e-5)) continue;
+            float3 from = off_surface(h, 0.0, h.normal);
+            float3 to = sp.place - from;
+            float d = length(to);
+            if (d < 1e-3) continue;
+            float3 way = to / d;
+            if (dot(h.normal, way) <= 0.0 && !FILM_LIGHT) continue;
+            float lit = dot(h.normal, way) > 0.0 ? traceShadow(from, way, max(d - sp.size, 1e-3)) : 0.0;
+            arrives += lit * saturate(dot(k.normal, way)) * brightness(col);
+            sum += leavesLight(h, s, k, view, lit, way, 2u + i, col);
+        }
+    }
+
+    // Active small lamps (lanterns & glowing panes): deterministic noise-free evaluation!
+    // Trace 1 RT shadow ray for the strongest contributing lamp (or up to 2 strongest lamps)
+    // so lantern shadows over stairs stay crisp with zero Monte Carlo speckle.
+    if (frame.lamps > 0u && (has_albedo || FILM_LIGHT))
+    {
+        uint max_direct = min(frame.lamps, 32u);
+        uint best_idx = NONE;
+        float best_score = 0.0;
+        float3 from = off_surface(h, 0.0, h.normal);
+
+        // First pass: find strongest lamp if > 4 lamps, else shadow-test each active lamp directly.
+        if (max_direct <= 8u)
+        {
+            for (uint i = 0; i < max_direct; i++)
+            {
+                Lamp l = lamps[i];
+                if (!any(l.power > 1e-5)) continue;
+                float3 to = l.place - from;
+                float d2 = dot(to, to);
+                float d = sqrt(max(d2, 1e-6));
+                float3 way = to / d;
+                float nl = dot(h.normal, way);
+                if (nl <= 0.0 && !FILM_LIGHT) continue;
+                float3 col = l.power / (PI * max(d2, l.radius * l.radius + 1e-4));
+                if (any(l.across != 0.0))
+                {
+                    float3 pn = normalize(cross(l.across, l.along));
+                    col *= abs(dot(pn, way));
+                }
+                if (brightness(col) * max(nl, 0.0) < 1e-4) continue;
+                float lit = nl > 0.0 ? traceShadow(from, way, max(d - l.radius, 1e-3)) : 0.0;
+                arrives += lit * saturate(dot(k.normal, way)) * brightness(col);
+                float3 all = leavesLight(h, s, k, view, lit, way, l.index, col);
+                sum += max(all, 0.0);
+            }
+        }
+        else
+        {
+            for (uint i = 0; i < max_direct; i++)
+            {
+                Lamp l = lamps[i];
+                if (!any(l.power > 1e-5)) continue;
+                float3 to = l.place - from;
+                float d2 = dot(to, to);
+                float d = sqrt(max(d2, 1e-6));
+                float nl = dot(h.normal, to / d);
+                if (nl <= 0.0) continue;
+                float sc = brightness(l.power) * nl / max(d2, l.radius * l.radius + 1e-4);
+                if (sc > best_score) { best_score = sc; best_idx = i; }
+            }
+            for (uint i = 0; i < max_direct; i++)
+            {
+                Lamp l = lamps[i];
+                if (!any(l.power > 1e-5)) continue;
+                float3 to = l.place - from;
+                float d2 = dot(to, to);
+                float d = sqrt(max(d2, 1e-6));
+                float3 way = to / d;
+                float nl = dot(h.normal, way);
+                if (nl <= 0.0) continue;
+                float3 col = l.power / (PI * max(d2, l.radius * l.radius + 1e-4));
+                if (any(l.across != 0.0))
+                {
+                    float3 pn = normalize(cross(l.across, l.along));
+                    col *= abs(dot(pn, way));
+                }
+                float lit = (i == best_idx) ? traceShadow(from, way, max(d - l.radius, 1e-3)) : 1.0;
+                arrives += lit * saturate(dot(k.normal, way)) * brightness(col);
+                sum += max(leavesLight(h, s, k, view, lit, way, l.index, col), 0.0);
+            }
+        }
+    }
+
+    // 1-ray lightweight bounce / colored sky-fill probe for non-flat diffuse surfaces.
+    if (any(k.colour > 1e-3) && (frame.bounces > 0u || any(st.sky.fill > 1e-5) || any(st.sky.low > 1e-5)))
+    {
+        float3 t_a, t_b;
+        frame_of(k.normal, t_a, t_b);
+        float2 u = even(pixel, RANDOM_LOOK + PAIR_NEXT);
+        float r = sqrt(u.x);
+        float ang = TURN * u.y;
+        float3 bdir = normalize(t_a * (r * cos(ang)) + t_b * (r * sin(ang)) + k.normal * sqrt(max(0.0, 1.0 - u.x)));
+        float sky_vis = traceShadow(off_surface(h, 0.0, bdir), bdir, 30.0);
+        float3 amb_sky = sky_light(st.sky, bdir) + moon_glow(st.moon, bdir) + st.sky.fill * lerp(1.0, 0.5 + 0.5 * bdir.z, st.sky.fill_up);
+        float3 bounce_spill = st.sky.fill * 0.25 + far_light(st.key, h.place) * 0.04;
+        sum += k.colour * lerp(bounce_spill, amb_sky, sky_vis);
+    }
+
+    sum *= dim_scale;
+
+    if (sparams.foggy != 0u) applyFog(st, ray, h.distance, pixel, sum);
+
+    out_light[at] = sum;
+#if !EDGE_PASS
+    out_share[at] = saturate(arrives / frame.strongest);
+#endif
+}

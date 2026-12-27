@@ -25,20 +25,36 @@ pub enum Format {
     R32Float,
     R16Float,
     R32Uint,
+    Rg32Uint,
     R8,
+    Depth32Float,
 }
 
 impl Format {
     pub fn bytes(self) -> u64 {
         match self {
             Format::Rgba32Float => 16,
-            Format::Rgba16Float | Format::Rg32Float => 8,
-            Format::Rgba8 | Format::Rg16Float | Format::R32Float | Format::R32Uint => 4,
+            Format::Rgba16Float | Format::Rg32Float | Format::Rg32Uint => 8,
+            Format::Rgba8
+            | Format::Rg16Float
+            | Format::R32Float
+            | Format::R32Uint
+            | Format::Depth32Float => 4,
             Format::R16Float => 2,
             Format::R8 => 1,
         }
     }
-    fn vk(self) -> vk::Format {
+    pub fn is_depth(self) -> bool {
+        self == Format::Depth32Float
+    }
+    pub(crate) fn aspect(self) -> vk::ImageAspectFlags {
+        if self.is_depth() {
+            vk::ImageAspectFlags::DEPTH
+        } else {
+            vk::ImageAspectFlags::COLOR
+        }
+    }
+    pub(crate) fn vk(self) -> vk::Format {
         match self {
             Format::Rgba32Float => vk::Format::R32G32B32A32_SFLOAT,
             Format::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
@@ -48,7 +64,9 @@ impl Format {
             Format::R32Float => vk::Format::R32_SFLOAT,
             Format::R16Float => vk::Format::R16_SFLOAT,
             Format::R32Uint => vk::Format::R32_UINT,
+            Format::Rg32Uint => vk::Format::R32G32_UINT,
             Format::R8 => vk::Format::R8_UNORM,
+            Format::Depth32Float => vk::Format::D32_SFLOAT,
         }
     }
 }
@@ -58,6 +76,7 @@ pub struct ImageDesc {
     pub width: u32,
     pub height: u32,
     pub format: Format,
+    pub samples: u32,
 }
 
 impl ImageDesc {
@@ -66,21 +85,32 @@ impl ImageDesc {
             width,
             height,
             format,
+            samples: 1,
+        }
+    }
+    pub fn msaa(width: u32, height: u32, format: Format, samples: u32) -> Self {
+        ImageDesc {
+            width,
+            height,
+            format,
+            samples: samples.max(1),
         }
     }
     pub fn bytes(&self) -> u64 {
-        self.width as u64 * self.height as u64 * self.format.bytes()
+        self.width as u64 * self.height as u64 * self.format.bytes() * self.samples.max(1) as u64
     }
 }
 
 /// Who touched a resource last, in the order of recording. Barriers follow from it.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Touched {
-    write: (vk::PipelineStageFlags2, vk::AccessFlags2),
+    pub write: (vk::PipelineStageFlags2, vk::AccessFlags2),
     /// Stages and accesses that have seen the last write.
-    read: (vk::PipelineStageFlags2, vk::AccessFlags2),
+    pub read: (vk::PipelineStageFlags2, vk::AccessFlags2),
     /// Images only: brought into their layout.
     pub ready: bool,
+    /// Current Vulkan image layout (`UNDEFINED` before first transition).
+    pub layout: vk::ImageLayout,
     /// Something was written into it since it was made or taken for a new frame.
     pub filled: bool,
     /// How many unfinished lists use the buffer, how many of them write it, and how many [`Bytes`] are open here.
@@ -125,6 +155,7 @@ impl Touched {
 
 impl Touched {
     /// An image was brought into its layout for reading at `stage`: later stages must wait for that.
+    #[allow(dead_code)]
     pub fn arrived(&mut self, stage: vk::PipelineStageFlags2) {
         self.write.0 |= stage;
     }
@@ -195,10 +226,12 @@ impl Drop for Bytes {
     }
 }
 
-const WRITES: vk::AccessFlags2 = vk::AccessFlags2::from_raw(
+pub(crate) const WRITES: vk::AccessFlags2 = vk::AccessFlags2::from_raw(
     vk::AccessFlags2::SHADER_STORAGE_WRITE.as_raw()
         | vk::AccessFlags2::TRANSFER_WRITE.as_raw()
-        | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR.as_raw(),
+        | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR.as_raw()
+        | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE.as_raw()
+        | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE.as_raw(),
 );
 
 /// Bytes on the card or in main memory. Clones are the same buffer; it goes when the last clone and the last
@@ -323,7 +356,10 @@ impl Core {
             | U::SHADER_DEVICE_ADDRESS
             | U::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
         if kind == Memory::Device {
-            usage |= U::ACCELERATION_STRUCTURE_STORAGE_KHR;
+            usage |= U::ACCELERATION_STRUCTURE_STORAGE_KHR
+                | U::VERTEX_BUFFER
+                | U::INDEX_BUFFER
+                | U::INDIRECT_BUFFER;
         }
         let want: &[M] = match kind {
             Memory::Device => &[M::DEVICE_LOCAL],
@@ -395,6 +431,30 @@ impl Core {
                 format!("Each side must be 1 to {max} pixels."),
             ));
         }
+        let sample_flag = match desc.samples {
+            0 | 1 => vk::SampleCountFlags::TYPE_1,
+            2 => vk::SampleCountFlags::TYPE_2,
+            4 => vk::SampleCountFlags::TYPE_4,
+            8 => vk::SampleCountFlags::TYPE_8,
+            n => {
+                return Err(Error::new(
+                    "gpu.image_samples",
+                    format!("The image '{name}' asked for {n} samples"),
+                    "Use 1, 2, 4 or 8 samples.",
+                ));
+            }
+        };
+        let usage = if desc.format.is_depth() {
+            U::DEPTH_STENCIL_ATTACHMENT | U::SAMPLED
+        } else if desc.samples > 1 {
+            U::COLOR_ATTACHMENT | U::SAMPLED
+        } else {
+            U::STORAGE | U::SAMPLED | U::TRANSFER_SRC | U::TRANSFER_DST | U::COLOR_ATTACHMENT
+        };
+        let range = vk::ImageSubresourceRange {
+            aspect_mask: desc.format.aspect(),
+            ..WHOLE
+        };
         let what = format!("make the image '{name}'");
         unsafe {
             let ci = vk::ImageCreateInfo::default()
@@ -407,9 +467,9 @@ impl Core {
                 })
                 .mip_levels(1)
                 .array_layers(1)
-                .samples(vk::SampleCountFlags::TYPE_1)
+                .samples(sample_flag)
                 .tiling(vk::ImageTiling::OPTIMAL)
-                .usage(U::STORAGE | U::SAMPLED | U::TRANSFER_SRC | U::TRANSFER_DST);
+                .usage(usage);
             let image = self
                 .dev
                 .create_image(&ci, None)
@@ -439,7 +499,7 @@ impl Core {
                         .image(image)
                         .view_type(vk::ImageViewType::TYPE_2D)
                         .format(desc.format.vk())
-                        .subresource_range(WHOLE),
+                        .subresource_range(range),
                     None,
                 )
                 .map_err(|r| self.error(&what, r))?;

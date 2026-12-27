@@ -136,7 +136,10 @@ impl Kind {
     pub fn flags(&self) -> vk::BuildAccelerationStructureFlagsKHR {
         match self {
             Kind::Mesh(_) => vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE,
-            Kind::DynamicMesh(_) => vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_BUILD,
+            Kind::DynamicMesh(_) => {
+                vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_BUILD
+                    | vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE
+            }
             Kind::Packing(_) | Kind::Packed => {
                 vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE
                     | vk::BuildAccelerationStructureFlagsKHR::ALLOW_COMPACTION
@@ -263,7 +266,7 @@ impl Device {
         let store = core.buffer(name, size, Memory::Device)?;
         let scratch = core.buffer(
             &format!("{name} (scratch)"),
-            s.build_scratch_size + core.scratch_align,
+            s.build_scratch_size.max(s.update_scratch_size) + core.scratch_align,
             Memory::Device,
         )?;
         self.accel_in(name, kind, store, size, Some(scratch))

@@ -321,6 +321,24 @@ fn run_fifth(rest: &[String]) -> Envelope {
     run_quality(4, rest)
 }
 
+fn run_fast(rest: &[String]) -> Envelope {
+    let cmd = &COMMANDS[5];
+    Envelope {
+        command: cmd.name(),
+        result: Asked::read(rest, Quality::FAST, cmd.usage)
+            .and_then(|asked| execute(&asked, Quality::FAST, cmd.usage)),
+    }
+}
+
+fn run_fast_half(rest: &[String]) -> Envelope {
+    let cmd = &COMMANDS[6];
+    Envelope {
+        command: cmd.name(),
+        result: Asked::read(rest, Quality::FAST_HALF, cmd.usage)
+            .and_then(|asked| execute(&asked, Quality::FAST_HALF, cmd.usage)),
+    }
+}
+
 pub const COMMANDS: &[Command] = &[
     Command {
         path: &["render", Quality::NAMES[0]],
@@ -401,6 +419,38 @@ pub const COMMANDS: &[Command] = &[
         next: "Run rendom film check on the output directory, then rendom export clip.",
         needs_gpu: true,
         run: Action::Json(run_fifth),
+    },
+    Command {
+        path: &["render", Quality::FAST],
+        topic: "rendering",
+        summary: "Fast Vulkan 4x MSAA raster + 1-ray RT stylized render (full resolution).",
+        usage: "rendom render fast [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        args: RENDER_ARGS,
+        example: Example {
+            command: "rendom render fast --scene scene.json --range 0f..2f --out out/fast",
+            needs_gpu: true,
+            expect: "JSON envelope with ok=true, data.progress, data.plan, data.gpu_idle_share, and next commands.",
+        },
+        errors: RENDER_ERRORS,
+        next: "Run rendom film check on the output directory, then rendom export clip.",
+        needs_gpu: true,
+        run: Action::Json(run_fast),
+    },
+    Command {
+        path: &["render", Quality::FAST_HALF],
+        topic: "rendering",
+        summary: "Fast Vulkan 4x MSAA raster + 1-ray RT stylized render (half resolution).",
+        usage: "rendom render fast_half [--scene FILE] [--time FILE] [--range A..B] [--out DIR] [--job DIR] [--mode full|gentle] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        args: RENDER_ARGS,
+        example: Example {
+            command: "rendom render fast_half --scene scene.json --range 0f..2f --out out/fast_half",
+            needs_gpu: true,
+            expect: "JSON envelope with ok=true, data.progress, data.plan, data.gpu_idle_share, and next commands.",
+        },
+        errors: RENDER_ERRORS,
+        next: "Run rendom film check on the output directory, then rendom export clip.",
+        needs_gpu: true,
+        run: Action::Json(run_fast_half),
     },
 ];
 

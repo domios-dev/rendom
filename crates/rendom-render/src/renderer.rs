@@ -2,6 +2,7 @@
 
 use crate::cache::{Cache, CacheStats};
 use crate::clay::{self, Clay};
+use crate::fast::{self, Fast};
 use crate::frame::{Drawn, Full, FullStarted};
 use crate::parts::{Film, Parts, World};
 use crate::pictures::Pictures;
@@ -20,6 +21,7 @@ pub struct Renderer<'a>(Own<'a>);
 enum Own<'a> {
     Full(Box<Full<'a>>),
     Clay(Box<Clay<'a>>),
+    Fast(Box<Fast<'a>>),
 }
 
 /// What stays of a renderer: the kernels of its film, and what its passes have cost.
@@ -34,6 +36,7 @@ pub struct Started(OwnStarted);
 enum OwnStarted {
     Full(Box<FullStarted>),
     Clay(Box<clay::Started>),
+    Fast(Box<fast::Started>),
 }
 
 impl<'a> Renderer<'a> {
@@ -42,6 +45,7 @@ impl<'a> Renderer<'a> {
         match quality.way {
             Way::Full => Self::with(gpu, film, quality, Parts::simple),
             Way::Clay | Way::Raw => Ok(Self(Own::Clay(Box::new(Clay::new(gpu, film, quality)?)))),
+            Way::Fast => Ok(Self(Own::Fast(Box::new(Fast::new(gpu, film, quality)?)))),
         }
     }
 
@@ -67,6 +71,12 @@ impl<'a> Renderer<'a> {
                 quality,
                 Some(cache),
             )?)))),
+            Way::Fast => Ok(Self(Own::Fast(Box::new(Fast::new_with_cache(
+                gpu,
+                film,
+                quality,
+                Some(cache),
+            )?)))),
         }
     }
 
@@ -75,6 +85,7 @@ impl<'a> Renderer<'a> {
         match &mut self.0 {
             Own::Full(own) => own.recycle(gpu, cache),
             Own::Clay(own) => own.recycle(gpu, cache),
+            Own::Fast(own) => own.recycle(gpu, cache),
         }
     }
 
@@ -83,6 +94,7 @@ impl<'a> Renderer<'a> {
         match &self.0 {
             Own::Full(own) => own.cache_stats(),
             Own::Clay(own) => own.cache_stats(),
+            Own::Fast(own) => own.cache_stats(),
         }
     }
 
@@ -100,6 +112,7 @@ impl<'a> Renderer<'a> {
         match &mut self.0 {
             Own::Full(own) => own.learned(),
             Own::Clay(own) => own.learned(),
+            Own::Fast(own) => own.learned(),
         }
     }
 
@@ -120,6 +133,7 @@ impl<'a> Renderer<'a> {
         match &self.0 {
             Own::Full(own) => own.shaders(),
             Own::Clay(own) => own.shaders(),
+            Own::Fast(own) => own.shaders(),
         }
     }
 
@@ -128,6 +142,7 @@ impl<'a> Renderer<'a> {
         match &self.0 {
             Own::Full(own) => own.costs(),
             Own::Clay(own) => own.costs(),
+            Own::Fast(own) => own.costs(),
         }
     }
 
@@ -136,6 +151,7 @@ impl<'a> Renderer<'a> {
         match &self.0 {
             Own::Full(own) => own.warnings(),
             Own::Clay(own) => own.warnings(),
+            Own::Fast(own) => own.warnings(),
         }
     }
 
@@ -144,13 +160,14 @@ impl<'a> Renderer<'a> {
         match &self.0 {
             Own::Full(own) => own.caches(),
             Own::Clay(own) => own.caches(),
+            Own::Fast(own) => own.caches(),
         }
     }
 
     /// What the picture shows otherwise than the scene wants it, one line each: only clay does that, all others refuse.
     pub fn notes(&self) -> &[String] {
         match &self.0 {
-            Own::Full(_) => &[],
+            Own::Full(_) | Own::Fast(_) => &[],
             Own::Clay(own) => own.notes(),
         }
     }
@@ -160,6 +177,7 @@ impl<'a> Renderer<'a> {
         match &self.0 {
             Own::Full(own) => own.pictures(),
             Own::Clay(own) => own.pictures(),
+            Own::Fast(own) => own.pictures(),
         }
     }
 
@@ -185,6 +203,7 @@ impl<'a> Renderer<'a> {
         match &mut self.0 {
             Own::Full(own) => own.set_picture_only(on),
             Own::Clay(own) => own.set_picture_only(on),
+            Own::Fast(own) => own.set_picture_only(on),
         }
     }
 
@@ -199,7 +218,7 @@ impl<'a> Renderer<'a> {
     pub fn baked_bytes(&self) -> u64 {
         match &self.0 {
             Own::Full(own) => own.baked_bytes(),
-            Own::Clay(_) => 0,
+            Own::Clay(_) | Own::Fast(_) => 0,
         }
     }
 
@@ -209,6 +228,7 @@ impl<'a> Renderer<'a> {
         Ok(Started(match &mut self.0 {
             Own::Full(own) => OwnStarted::Full(Box::new(own.start(frame)?)),
             Own::Clay(own) => OwnStarted::Clay(Box::new(own.start(frame)?)),
+            Own::Fast(own) => OwnStarted::Fast(Box::new(own.start(frame)?)),
         }))
     }
 
@@ -217,6 +237,7 @@ impl<'a> Renderer<'a> {
         match (&mut self.0, started.0) {
             (Own::Full(own), OwnStarted::Full(started)) => own.finish(*started),
             (Own::Clay(own), OwnStarted::Clay(started)) => own.finish(*started),
+            (Own::Fast(own), OwnStarted::Fast(started)) => own.finish(*started),
             _ => panic!("this frame was started by another renderer"),
         }
     }

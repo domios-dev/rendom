@@ -58,7 +58,7 @@ pub enum ParamKind {
 }
 
 impl Layout {
-    pub(crate) fn read(json: &str, entry: &str, path: &str) -> Result<Layout> {
+    pub(crate) fn read(json: &str, entry: &str, path: &str, stage: crate::Stage) -> Result<Layout> {
         let bad = |m: String| {
             Error::new(
                 "shader.layout",
@@ -76,12 +76,14 @@ impl Layout {
             .as_array()
             .and_then(|a| a.iter().find(|e| e["name"] == entry))
             .ok_or_else(|| bad(format!("no entry point '{entry}'")))?;
-        for p in e["parameters"].as_array().into_iter().flatten() {
-            if p["semanticName"].is_null() {
-                return Err(bad(format!(
-                    "'{}' is a parameter of {entry}()",
-                    p["name"].as_str().unwrap_or("?")
-                )));
+        if stage == crate::Stage::Compute {
+            for p in e["parameters"].as_array().into_iter().flatten() {
+                if p["semanticName"].is_null() {
+                    return Err(bad(format!(
+                        "'{}' is a parameter of {entry}()",
+                        p["name"].as_str().unwrap_or("?")
+                    )));
+                }
             }
         }
         let uniform = |t: &Value, key: &str| {
@@ -117,8 +119,8 @@ impl Layout {
                         stride: size.next_multiple_of(step.max(1)),
                     }
                 }
-                ("resource", "texture2D") if writable => ParamKind::Image,
-                ("resource", "texture2D") => ParamKind::Texture,
+                ("resource", "texture2D" | "texture2DMS") if writable => ParamKind::Image,
+                ("resource", "texture2D" | "texture2DMS") => ParamKind::Texture,
                 ("resource", "accelerationStructure") => ParamKind::Accel,
                 ("samplerState", _) => ParamKind::Sampler,
                 (k, s) => {
