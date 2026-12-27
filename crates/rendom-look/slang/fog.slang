@@ -2,6 +2,9 @@
 #ifndef RENDOM_FOG
 #define RENDOM_FOG
 #include "look.slang"
+#if FOG_WIND
+#include "fog_wind.slang"
+#endif
 
 float fog_top(Fog f) { return max(f.floor + 7.0 * f.height, f.bands > 0.0 ? f.band_high + 2.0 * f.band_thick : -1e9); }
 
@@ -19,8 +22,12 @@ float fog_even(Fog f, float z, float dz, float t)
 // What the patches and the bands add to the even part at a place; may be below 0.
 float fog_uneven(Fog f, float3 p, float time)
 {
+#if FOG_WIND
+    float3 q = p - fog_wind(p);
+#else
     float a = radians(f.drift_way);
     float3 q = p - float3(cos(a), sin(a), 0.0) * (f.drift * time);
+#endif
     float sum = 0.0;
     float layer = fog_layer(f, p.z);
     if (f.patches > 0.0 && layer > 1e-6)

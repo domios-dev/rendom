@@ -4,14 +4,16 @@ use crate::card::translate;
 use crate::wind::{Field, Span, VortexSample, Wind};
 use rendom_core::time::TICKS_PER_SECOND;
 use rendom_core::{Error, Failure, Tick};
-use rendom_gpu::{Buffer, Device, Kernel, Memory};
-use rendom_graph::{BufferId, Graph as Passes, Runner};
+use rendom_gpu::{Buffer, Device, Filter, Format, ImageDesc, Kernel, Memory};
+use rendom_graph::{BufferId, Graph as Passes, ImageId, Runner};
 use rendom_shader::ShaderSource;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Mutex;
 
 const STEP: i64 = 800;
+const KEEP_EVERY: i64 = 4;
+const SAVED_STEP: i64 = STEP * KEEP_EVERY;
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_STEPS: i64 = 36_000;
 
@@ -50,6 +52,20 @@ impl From<&Span> for SpanWords {
     }
 }
 
+fn clock(field: &Field, span_count: usize) -> Clock {
+    let s = &field.settings;
+    [
+        s.gust_size.to_bits(), s.irregularity.to_bits(), s.turbulence.to_bits(),
+        s.ground.to_bits(), s.reference_height.to_bits(), s.height_exponent.to_bits(),
+        s.seed, span_count as u32, s.sources.len() as u32, 0, 0, 0,
+    ]
+}
+
+fn spans(field: &Field) -> Vec<SpanWords> {
+    std::iter::once(field.span_at(-1.0))
+        .chain(&field.spans).map(SpanWords::from).collect()
+}
+
 pub struct Air {
     device: Device,
     field: Field,
@@ -68,14 +84,8 @@ pub struct At<'a> {
 impl Air {
     pub fn new(device: &Device, wind: &Wind) -> Result<Self, Error> {
         let field = Field::new(wind.settings()).map_err(refused)?;
-        let spans: Vec<_> = std::iter::once(field.span_at(-1.0))
-            .chain(&field.spans).map(SpanWords::from).collect();
-        let s = &field.settings;
-        let clock = [
-            s.gust_size.to_bits(), s.irregularity.to_bits(), s.turbulence.to_bits(),
-            s.ground.to_bits(), s.reference_height.to_bits(), s.height_exponent.to_bits(),
-            s.seed, spans.len() as u32, s.sources.len() as u32, 0, 0, 0,
-        ];
+        let spans = spans(&field);
+        let clock = clock(&field, spans.len());
         Ok(Self {
             device: device.clone(),
             spans: device.upload("wind clock spans", &spans).map_err(translate)?,
@@ -121,6 +131,79 @@ pub fn bake_source() -> ShaderSource {
     ShaderSource::file(format!("{}/advect_puff.slang", crate::SLANG_FOLDER))
         .include_dir(crate::SLANG_FOLDER)
         .include_dir(rendom_core::SLANG_FOLDER)
+}
+
+const FOG_SIDE: u32 = 24;
+const FOG_LAYERS: u32 = 8;
+const FOG_STEPS: u32 = 7;
+const FOG_INTERVAL: f32 = 0.15;
+
+/// Displacement of the fog texture, in a small trilinearly sampled world grid.
+/// The layers are stacked in one image so the sampling pass only needs two filtered reads.
+#[derive(Clone, Copy)]
+pub struct FogGrid {
+    pub image: ImageId,
+    pub words: [[f32; 4]; 3],
+}
+
+impl FogGrid {
+    pub fn bind<'g>(&self, pass: rendom_graph::PassBuilder<'g>) -> rendom_graph::PassBuilder<'g> {
+        pass.constants("fogWindMap", &self.words)
+            .read("fogMotion", self.image).sampler("fogMotionSampler", Filter::Linear)
+    }
+}
+
+pub struct FogAir {
+    field: Field,
+    spans: Vec<SpanWords>,
+    clock: Clock,
+}
+
+impl FogAir {
+    pub fn new(wind: &Wind) -> Result<Self, Error> {
+        let field = Field::new(wind.settings()).map_err(refused)?;
+        let spans = spans(&field);
+        let clock = clock(&field, spans.len());
+        Ok(Self { field, spans, clock })
+    }
+
+    pub fn source() -> ShaderSource {
+        ShaderSource::file(format!("{}/fog_air_grid.slang", crate::SLANG_FOLDER))
+            .include_dir(crate::SLANG_FOLDER)
+            .include_dir(rendom_core::SLANG_FOLDER)
+    }
+
+    pub fn record(&self, passes: &mut Passes, kernel: &Kernel, tick: Tick,
+                  target: [f32; 3], floor: f32, height: f32, patch_size: f32) -> FogGrid {
+        let time = seconds(tick.0);
+        let step = (patch_size * 0.6).clamp(0.7, 4.0);
+        let base = self.field.settings.ground;
+        let vertical = (height * 0.7).clamp(0.35, 18.0);
+        let extent = FOG_SIDE as f32 * 0.5;
+        let origin = [(target[0] / step).floor() * step - extent * step,
+                      (target[1] / step).floor() * step - extent * step,
+                      floor.min(target[2])];
+        let (_, travel, _, _, _) = self.field.clock_packet(time);
+        let words = [
+            [origin[0], origin[1], origin[2], time],
+            [step, step, vertical, base],
+            [travel[0], travel[1], self.field.settings.height_exponent, self.field.settings.reference_height],
+        ];
+        let sources: Vec<_> = (0..FOG_STEPS).flat_map(|i| {
+            self.field.source_samples(time - (i as f32 + 0.5) * FOG_INTERVAL)
+        }).collect();
+        let sources = if sources.is_empty() { vec![bytemuck::Zeroable::zeroed()] } else { sources };
+        let air_sources = passes.temp_buffer("fog wind sources", std::mem::size_of_val(sources.as_slice()) as u64);
+        let air_spans = passes.temp_buffer("fog wind spans", std::mem::size_of_val(self.spans.as_slice()) as u64);
+        passes.upload(air_sources, &sources);
+        passes.upload(air_spans, &self.spans);
+        let image = passes.temp_image("fog wind grid", ImageDesc::new(FOG_SIDE, FOG_SIDE * FOG_LAYERS, Format::Rgba16Float));
+        passes.pass("move fog grid", kernel)
+            .constants("fogWindMap", &words).constants("airClock", &self.clock)
+            .read("airSpans", air_spans).read("airSources", air_sources).write("fogMotion", image)
+            .threads([FOG_SIDE, FOG_SIDE * FOG_LAYERS, 1]);
+        FogGrid { image, words }
+    }
 }
 
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -174,15 +257,15 @@ impl Histories {
         let mut shots = self.shots.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(kept) = shots.get(&key) { return Ok(Some(kept.clone())); }
 
-        let keep = key.0.0.div_euclid(STEP) * STEP;
-        // Include one sample after the end for shutter ticks between grid points.
-        let last = (key.1.0 + STEP - 1).div_euclid(STEP) * STEP;
+        let keep = key.0.0.div_euclid(SAVED_STEP) * SAVED_STEP;
+        // Include the end sample so shutter ticks can interpolate the last interval.
+        let last = (key.1.0 + SAVED_STEP - 1).div_euclid(SAVED_STEP) * SAVED_STEP;
         let first = self.windows.iter().filter_map(|&(born, last)| {
             let birth = i64::from(asks.at) + i64::from(born);
             let life = (asks.life as f32 * last) as i64;
             (birth < keep && birth.saturating_add(life) >= keep).then_some(birth)
         }).min().unwrap_or(keep).div_euclid(STEP) * STEP;
-        let (samples, steps) = ((last - keep) / STEP + 1, (last - first) / STEP + 1);
+        let (samples, steps) = ((last - keep) / SAVED_STEP + 1, (last - first) / STEP + 1);
         let (Ok(keep), Ok(first)) = (i32::try_from(keep), i32::try_from(first)) else {
             return Err(refused("the puff history begins outside the card's film clock"));
         };
@@ -191,7 +274,7 @@ impl Histories {
         }
         let rows = self.windows.len() as u32;
         let stride = u64::from(rows) * 16;
-        let bytes = stride * samples as u64;
+        let bytes = u64::from(rows) * 8 * samples as u64;
         if bytes > MAX_BYTES {
             return Err(refused("the puff history exceeds 128 MiB"));
         }

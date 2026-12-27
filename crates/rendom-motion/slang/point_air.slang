@@ -30,6 +30,7 @@ public struct AirHistory
 };
 
 public static const int AIR_STEP = 800;
+public static const int AIR_SAVED_STEP = 4 * AIR_STEP;
 
 public WindSpan airSpan(StructuredBuffer<AirSpan> spans, uint count, float time)
 {
@@ -82,12 +83,35 @@ public float3 puffFlight(float3 origin, float3 impulse, float age, float force, 
     return place;
 }
 
-public float3 airHistoryAt(StructuredBuffer<float4> history, AirHistory info, uint row, int tick)
+float3 savedOffset(StructuredBuffer<uint2> history, AirHistory info, uint row, uint sample)
 {
-    uint elapsed = uint(clamp(int64_t(tick) - int64_t(info.start), int64_t(0),
-                              int64_t(info.samples - 1) * int64_t(AIR_STEP)));
-    uint sample = elapsed / AIR_STEP;
+    uint2 packed = history[sample * info.rows + row];
+    return f16tof32(uint3(packed.x & 0xffff, packed.x >> 16, packed.y));
+}
+
+public float3 airHistoryAt(StructuredBuffer<uint2> history, AirHistory info, uint row, int tick, int64_t birth)
+{
+    int64_t elapsed = clamp(int64_t(tick) - int64_t(info.start), int64_t(0),
+                            int64_t(info.samples - 1) * AIR_SAVED_STEP);
+    uint sample = uint(elapsed / AIR_SAVED_STEP);
     uint next = min(sample + 1, info.samples - 1);
-    float part = float(elapsed % AIR_STEP) / float(AIR_STEP);
-    return lerp(history[sample * info.rows + row].xyz, history[next * info.rows + row].xyz, part);
+    float3 a = savedOffset(history, info, row, sample);
+    if (sample == next) return a;
+    float3 b = savedOffset(history, info, row, next);
+    int64_t start = int64_t(info.start) + int64_t(sample) * AIR_SAVED_STEP;
+    int64_t end = start + AIR_SAVED_STEP;
+    int64_t livingStart = max(start, birth);
+    float part = saturate(float(int64_t(tick) - livingStart) / float(end - livingStart));
+    float3 before = savedOffset(history, info, row, sample > 0 ? sample - 1 : sample);
+    float3 after = savedOffset(history, info, row, min(next + 1, info.samples - 1));
+    // Reconstruct tangent velocities from neighbouring saved positions.
+    float3 entering = sample == 0 ? b - a : 0.5 * (b - before);
+    float3 leaving = next + 1 == info.samples ? b - a : 0.5 * (after - a);
+    if (livingStart > start)
+    {
+        entering = float3(0.0);
+        leaving *= float(end - livingStart) / AIR_SAVED_STEP;
+    }
+    return lerp(a, b, part * part * (3.0 - 2.0 * part))
+        + part * (1.0 - part) * ((1.0 - part) * entering - part * leaving);
 }

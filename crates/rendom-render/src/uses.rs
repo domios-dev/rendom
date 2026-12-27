@@ -331,7 +331,7 @@ fn parts<'a>(
             .any(|node| operators.iter().any(|o| o.name == node.operator))
     };
     // Puff positions can depend on the complete wind since their birth.
-    let wind = scene.wind.as_ref().filter(|_| tables.iter().any(|(object, table)| {
+    let wind = scene.wind.as_ref().filter(|_| rendom_look::inherits_fog_wind(scene) || tables.iter().any(|(object, table)| {
         matches!(&object.build, Build::Points { .. })
             && table.as_ref().is_some_and(|(table, graph)| table.rows() > 0 && inherits_air(table, graph))
     }));
@@ -349,7 +349,7 @@ fn parts<'a>(
                 "unlit",
                 &[u8::from(tables.iter().any(|(object, _)| !object.casts))],
             ),
-        ].into_iter().chain(wind.as_deref().map(|wind| ("point wind", wind)))),
+        ].into_iter().chain(wind.as_deref().map(|wind| ("point and fog wind", wind)))),
         all: Digest::of(&json(&(
             looks,
             tables

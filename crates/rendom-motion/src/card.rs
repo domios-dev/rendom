@@ -597,7 +597,7 @@ impl<'a> Writer<'a> {
                 match function.as_str() {
                     "drift" => write!(call, " {types}Out to = driftInAir(my, still.birth);").ok(),
                     "puff" => {
-                        writeln!(operators, "{mark}StructuredBuffer<float4> airHistory{i}; ConstantBuffer<AirHistory> airHistoryInfo{i};").ok();
+                        writeln!(operators, "{mark}StructuredBuffer<uint2> airHistory{i}; ConstantBuffer<AirHistory> airHistoryInfo{i};").ok();
                         write!(call, " {types}Out to = puffInAir(my, airHistory{i}, airHistoryInfo{i});").ok()
                     }
                     _ => unreachable!(),

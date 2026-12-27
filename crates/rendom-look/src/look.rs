@@ -11,6 +11,7 @@ use rendom_core::{
 };
 use rendom_gpu::{Buffer, Format, ImageDesc, Kernel};
 use rendom_graph::{BufferId, Graph, Id, ImageId, PassBuilder};
+use rendom_motion::card_air::{FogAir, FogGrid};
 use rendom_scene::{FrameState, Look as SceneLook, Object, Scene};
 use rendom_shader::ShaderSource;
 use rendom_shading::params;
@@ -96,6 +97,8 @@ pub struct Lights {
     pub frame: LookFrame,
     /// `LookStage`.
     pub stage: BufferId,
+    /// World-space wind displacement shared by the fog and the grains it dims.
+    pub fog_wind: Option<FogGrid>,
     /// `Spot`.
     pub spots: BufferId,
     /// `Lamp`.
@@ -820,6 +823,7 @@ pub struct Look<'a> {
     first: u32,
     /// Forces half-resolution depth-aware bilateral air.fog when requested via Quality::half_size (never in exact mode).
     half_air_override: bool,
+    fog_wind: Option<(FogAir, Kernel)>,
     copies: Option<Buffer>,
     meshes: MeshSkins,
 }
@@ -834,6 +838,18 @@ fn has_shafts(scene: &Scene) -> bool {
         value.is_some_and(|v| v.1.iter().any(|v| *v > 0.0))
             || scene.tracks.keys().any(|t| t.as_str() == track)
     })
+}
+
+/// An explicit fog drift or direction is an override of the scene field.
+pub fn inherits_fog_wind(scene: &Scene) -> bool {
+    scene.wind.is_some() && scene.looks.iter().rev()
+        .find(|(_, look)| look.kind.as_str() == "air.fog")
+        .is_some_and(|(name, look)| {
+            let speed = format!("{name}.drift");
+            let way = format!("{name}.drift_way");
+            !look.values.keys().any(|key| matches!(key.as_str(), "drift" | "drift_way"))
+                && !scene.tracks.keys().any(|key| key.as_str() == speed || key.as_str() == way)
+        })
 }
 
 /// Does no shader or distance function of the film ask for the time?
@@ -907,6 +923,12 @@ impl<'g, 'k> Bind<'g, 'k> {
         }
         self
     }
+    fn fog_wind(mut self, grid: Option<FogGrid>) -> Self {
+        if let Some(grid) = grid.filter(|_| self.wants("fogMotion")) {
+            self.pass = grid.bind(self.pass);
+        }
+        self
+    }
     pub(crate) fn write(mut self, name: &str, id: impl Into<Id>) -> Self {
         self.pass = self.pass.write(name, id);
         self
@@ -931,6 +953,7 @@ impl<'g, 'k> Bind<'g, 'k> {
 /// The values of all looks at one moment, in the buffers of the frame.
 struct Buffers {
     stage: BufferId,
+    fog_wind: Option<FogGrid>,
     named: BufferId,
     part_named: BufferId,
     mesh_looks: BufferId,
@@ -991,10 +1014,14 @@ impl<'a> Look<'a> {
             s
         });
         let copy_bits = film.scene.copy_bits();
+        let inherit_fog = inherits_fog_wind(film.scene);
         let source = |file: &str| {
-            let s = template
+            let mut s = template
                 .clone()
                 .with_path(format!("{SLANG_FOLDER}/{file}.slang"));
+            if inherit_fog && file == "air" {
+                s = s.define("FOG_WIND", 1);
+            }
             match copy_bits {
                 0 => s,
                 bits => s.define("COPY_BITS", bits),
@@ -1099,7 +1126,15 @@ impl<'a> Look<'a> {
                 idx
             },
         );
+        let fog_index = inherit_fog.then(|| {
+            let i = sources.len();
+            sources.push(FogAir::source());
+            i
+        });
         let made = compile(&sources)?;
+        let fog_wind = fog_index.zip(film.scene.wind.as_ref())
+            .map(|(i, wind)| Ok::<_, Error>((FogAir::new(wind)?, made[i].clone())))
+            .transpose()?;
         let surfaces = surfaces
             .into_iter()
             .enumerate()
@@ -1142,6 +1177,7 @@ impl<'a> Look<'a> {
             has_points,
             first: FIRST,
             half_air_override: false,
+            fog_wind,
             copies: None,
             meshes: MeshSkins::default(),
         })
@@ -1235,7 +1271,18 @@ impl<'a> Look<'a> {
             .collect()
     }
 
-    fn values(&self, g: &mut Graph, m: &Moment) -> Result<Buffers, Error> {
+    /// Records the fog displacement once at the opening of the frame. All
+    /// shutter samples and the grain lighting can reuse the resulting image.
+    pub fn fog_grid(&self, g: &mut Graph, state: &FrameState, tick: Tick) -> Result<Option<FogGrid>, Error> {
+        let Some((air, kernel)) = &self.fog_wind else { return Ok(None) };
+        let blocks = self.blocks(state)?;
+        let fog = blocks.iter().rev()
+            .find(|(name, _)| self.film.scene.looks[**name].kind.as_str() == "air.fog")
+            .expect("scene fog wind requires an air.fog look").1.own.fog;
+        Ok(Some(air.record(g, kernel, tick, state.camera.target, fog.floor, fog.height, fog.patch_size)))
+    }
+
+    fn values(&self, g: &mut Graph, m: &Moment, fog_wind: Option<FogGrid>) -> Result<Buffers, Error> {
         let blocks = self.blocks(m.state)?;
         let scene = self.film.scene;
         let mut set = LookStage {
@@ -1464,6 +1511,7 @@ impl<'a> Look<'a> {
         };
         let (film_air, film_light) = (of(&self.air_numbers), of(&self.light_numbers));
         Ok(Buffers {
+            fog_wind,
             stage: list(g, "stage", &[set]),
             objects: named.len() as u32,
             named: list(g, "named", &named),
@@ -1521,12 +1569,22 @@ impl<'a> Look<'a> {
         memory: Memory,
         baked: Option<Baked>,
     ) -> Result<Seen, Error> {
+        let fog_wind = self.fog_grid(g, m.state, Tick(i64::from(m.tick)))?;
+        self.sample_with_fog(g, m, rest, sums, geometry, memory, baked, fog_wind)
+    }
+
+    /// Uses an already recorded frame's fog, identically in all samples.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_with_fog(
+        &self, g: &mut Graph, m: &Moment, rest: BufferId, sums: Sums,
+        geometry: &impl Rays, memory: Memory, baked: Option<Baked>, fog_wind: Option<FogGrid>,
+    ) -> Result<Seen, Error> {
         let repeats = self.repeats(m.state);
         assert!(
             repeats || matches!(memory, Memory::Off),
             "a memory in a shot whose light does not repeat"
         );
-        let v = self.values(g, m)?;
+        let v = self.values(g, m, fog_wind)?;
         let mut frame = self.frame_of(&v, m, repeats);
         frame.memory = match memory {
             Memory::Off => 0,
@@ -1618,6 +1676,7 @@ impl<'a> Look<'a> {
             share: w.share,
             hits: met.hits[0],
             lights: Lights {
+                fog_wind,
                 frame,
                 stage: v.stage,
                 spots: v.spots,
@@ -1662,7 +1721,7 @@ impl<'a> Look<'a> {
         into: BufferId,
     ) -> Result<(), Error> {
         let sum = g.temp_buffer("sum of cells", 16 * u64::from(m.size[0] * m.size[1]));
-        let v = self.values(g, m)?;
+        let v = self.values(g, m, None)?;
         for sample in 0..BAKE_SAMPLES {
             let m = Moment { sample, ..*m };
             let mut frame = self.frame_of(&v, &m, true);
@@ -2048,6 +2107,7 @@ impl<'a> Look<'a> {
                     };
                     Bind::new(g, "air", &self.ours.air_half)
                         .constants("frame", frame)
+                        .fog_wind(v.fog_wind)
                         .read("slots", slots)
                         .read("hits", hits)
                         .read("rays", rays)
@@ -2093,6 +2153,7 @@ impl<'a> Look<'a> {
                 } else {
                     Bind::new(g, "air", &self.ours.air)
                         .constants("frame", frame)
+                        .fog_wind(v.fog_wind)
                         .read("slots", slots)
                         .read("hits", hits)
                         .read("rays", rays)
@@ -2672,6 +2733,9 @@ impl<'a> Look<'a> {
             .define("SHAPES", shapes)
             .define("FILM_LIGHT", u32::from(scene.film.light.is_some()))
             .define("FILM_AIR", u32::from(scene.film.air.is_some()));
+        if self.fog_wind.is_some() {
+            s = s.define("FOG_WIND", 1);
+        }
         if copy_bits != 0 {
             s = s.define("COPY_BITS", copy_bits);
         }
@@ -2718,7 +2782,8 @@ impl<'a> Look<'a> {
 
     /// Uploads all look/lamp/post buffers and builds the lamp & cluster tables for one fast-rasterized frame.
     pub fn fast_stage(&self, g: &mut Graph, m: &Moment, rest: BufferId) -> Result<FastStage, Error> {
-        let v = self.values(g, m)?;
+        let fog_wind = self.fog_grid(g, m.state, Tick(i64::from(m.tick)))?;
+        let v = self.values(g, m, fog_wind)?;
         let frame = self.frame_of(&v, m, false);
         let count = v.places.len().max(1) as u64;
         let lamps = g.temp_buffer("lamps", LAMP * count);
@@ -2761,6 +2826,7 @@ impl<'a> Look<'a> {
         let foggy = v.foggy() || self.film.scene.film.air.is_some();
         Ok(FastStage {
             frame,
+            fog_wind,
             stage: v.stage,
             named: v.named,
             part_named: v.part_named,
@@ -2885,6 +2951,7 @@ pub struct FastSurfaceSpec {
 /// All per-frame look buffers needed by the fast rasterizer + RT shadow/bounce path.
 pub struct FastStage {
     pub frame: LookFrame,
+    pub fog_wind: Option<FogGrid>,
     pub stage: BufferId,
     pub named: BufferId,
     pub part_named: BufferId,

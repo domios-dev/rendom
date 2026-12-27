@@ -14,6 +14,7 @@ use rendom_graph::{BufferId, Graph as Passes};
 use rendom_look::{DUST, Look, Memory, Seen as Shown};
 use rendom_motion::{Graph, Node, Value, card, card_air};
 use rendom_scene::{Build, FrameState, Scene, Seen, state_at};
+use rendom_shader::ShaderSource;
 use std::cell::Cell;
 
 /// So many threads the card starts for one object: 65,535 groups of 128.
@@ -21,6 +22,15 @@ const MOST_ROWS: usize = 65_535 * 128;
 
 fn bare_air_box(table: &Table, graph: &Graph) -> bool {
     graph.nodes.is_empty() && table.column("air_place").is_some()
+}
+
+fn fog_library(scene: &Scene, source: ShaderSource) -> ShaderSource {
+    let source = rendom_look::with_library(source);
+    if rendom_look::inherits_fog_wind(scene) {
+        source.define("FOG_WIND", 1)
+    } else {
+        source
+    }
 }
 
 pub(crate) fn inherits_air(table: &Table, graph: &Graph) -> bool {
@@ -283,6 +293,8 @@ impl Clouds {
                     first: cloud.first,
                     count: cloud.mover.rows(),
                     thin: v.thin,
+                    screen_radius: v.screen_radius,
+                    padding: 0,
                 })
             })
             .collect()
@@ -353,7 +365,7 @@ impl FastPoints {
         let Some(clouds) = Clouds::new(shaders, film)? else {
             return Ok(None);
         };
-        let dust = RasterDust::new(rendom_look::with_library, |source| shaders.kernel(source))?;
+        let dust = RasterDust::new(|source| fog_library(film.scene, source), |source| shaders.kernel(source))?;
         Ok(Some(Self { dust, clouds }))
     }
 
@@ -388,6 +400,7 @@ impl FastPoints {
         let lights = Lights {
             frame: stage.frame,
             stage: stage.stage,
+            fog_wind: stage.fog_wind.map(|grid| (grid.image, grid.words)),
             spots: stage.spots,
             lamps: stage.lamps,
             briefs: stage.briefs,
@@ -439,7 +452,7 @@ impl Points {
                 middle: clouds.middle,
             });
         Ok(Some(Self {
-            dust: Dust::new(rendom_look::with_library, |source| shaders.kernel(source))?,
+            dust: Dust::new(|source| fog_library(scene, source), |source| shaders.kernel(source))?,
             clouds,
             water,
         }))
@@ -518,6 +531,7 @@ impl Points {
                 let lights = Lights {
                     frame: l.frame,
                     stage: l.stage,
+                    fog_wind: l.fog_wind.map(|grid| (grid.image, grid.words)),
                     spots: l.spots,
                     lamps: l.lamps,
                     briefs: l.briefs,

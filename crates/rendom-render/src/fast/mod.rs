@@ -189,6 +189,12 @@ impl<'g, 'k> Bind<'g, 'k> {
         }
         self
     }
+    fn fog_wind(mut self, grid: Option<rendom_motion::card_air::FogGrid>) -> Self {
+        if let Some(grid) = grid.filter(|_| self.wants("fogMotion")) {
+            self.pass = grid.bind(self.pass);
+        }
+        self
+    }
     fn write(mut self, name: &str, id: impl Into<Id>) -> Self {
         if self.wants(name) {
             self.pass = self.pass.write(name, id);
@@ -1312,6 +1318,7 @@ impl<'a> Fast<'a> {
         };
         Bind::new(&mut passes, "fast shade", &self.shade[0])
             .constants("frame", &stage.frame)
+            .fog_wind(stage.fog_wind)
             .constants("sparams", &sparams_primary)
             .read("hits", hits)
             .read("rays", rays)
@@ -1339,6 +1346,7 @@ impl<'a> Fast<'a> {
         };
         Bind::new(&mut passes, "fast shade edge", &self.shade[1])
             .constants("frame", &stage.frame)
+            .fog_wind(stage.fog_wind)
             .constants("sparams", &sparams_edge)
             .read("hits", edge_hits)
             .read("rays", edge_rays)

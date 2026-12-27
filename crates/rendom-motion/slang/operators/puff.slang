@@ -29,7 +29,7 @@ PuffOut puff(PuffIn my)
 }
 
 #ifdef POINT_AIR
-PuffOut puffInAir(PuffIn my, StructuredBuffer<float4> history, AirHistory info)
+PuffOut puffInAir(PuffIn my, StructuredBuffer<uint2> history, AirHistory info)
 {
     PuffOut to = { my.rest_place, 0.0 };
     int64_t birth = int64_t(my.at) + int64_t(my.born);
@@ -39,7 +39,7 @@ PuffOut puffInAir(PuffIn my, StructuredBuffer<float4> history, AirHistory info)
     float age = float(since) / TICKS_PER_SECOND, part = float(since) / float(whole);
     float3 place = puffFlight(my.rest_place, my.throw, age, my.force, my.brake, my.sink);
     if (info.samples != 0)
-        place += airHistoryAt(history, info, my.row, my.tick);
+        place += airHistoryAt(history, info, my.row, my.tick, birth);
     else if (my.carry != 0.0)
     {
         float time = float(my.tick) / TICKS_PER_SECOND;

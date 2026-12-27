@@ -402,6 +402,7 @@ impl<'a> Full<'a> {
         } else {
             None
         };
+        let fog_wind = self.parts.look.fog_grid(&mut passes, &first, open)?;
         for sample in 0..rounds {
             let (tick, state) = if closed {
                 (open, &first)
@@ -426,6 +427,7 @@ impl<'a> Full<'a> {
                 &mut plan,
                 &mut drawing,
                 prepared.as_deref(),
+                fog_wind,
             )?;
             if sample == 0 && !self.picture_only {
                 layers = Some(self.layers(&mut passes, hits, &moment));
@@ -535,6 +537,7 @@ impl<'a> Full<'a> {
         plan: &mut Plan,
         drawing: &mut Option<Drawing>,
         prepared: Option<&[(String, BufferId)]>,
+        fog_wind: Option<rendom_motion::card_air::FogGrid>,
     ) -> Result<BufferId, Error> {
         let taken = self.runner.temporary_bytes();
         let (sample, pixels) = (moment.sample as usize, moment.pixels());
@@ -609,7 +612,7 @@ impl<'a> Full<'a> {
             ..Asked::new(&**geometry, moment)
         };
         let baked = bound.map(|(_, bound)| bound.baked);
-        let seen = look.sample_with(passes, &at, rest, sums, &asked, memory, baked)?;
+        let seen = look.sample_with_fog(passes, &at, rest, sums, &asked, memory, baked, fog_wind)?;
         look.add(passes, &seen, sums, &at)?;
         if let (Some(points), Some(drawing), Some(catch)) = (&self.points, drawing, catch) {
             points.draw(passes, drawing, moment, &**geometry, &seen, memory, catch)?;

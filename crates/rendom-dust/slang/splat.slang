@@ -112,7 +112,7 @@ void main(uint3 id : SV_DispatchThreadID)
     }
     float radius = size / (middle * splat.open.pixel);
     // so large it would hide the picture: it goes before it gets there
-    light *= 1.0 - smoothstep(0.5 * WIDEST, WIDEST, radius);
+    light *= 1.0 - smoothstep(0.5 * v.screen_radius, v.screen_radius, radius);
     float blur = splat.open.lens * abs(1.0 / middle - 1.0 / splat.open.focus) / splat.open.pixel;
     float whole = sqrt(radius * radius + blur * blur), wide = min(whole, WIDEST);
     // the light of the disc as it is, spread over the disc that is drawn

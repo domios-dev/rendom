@@ -29,7 +29,7 @@ StructuredBuffer<float> lasts;
 StructuredBuffer<float3> thrown;
 RWStructuredBuffer<float4> placeOffset;
 RWStructuredBuffer<float4> driftVelocity;
-RWStructuredBuffer<float4> history;
+RWStructuredBuffer<uint2> history;
 
 [shader("compute")]
 [numthreads(128, 1, 1)]
@@ -46,9 +46,13 @@ void main(uint3 id : SV_DispatchThreadID)
     int64_t tick = int64_t(bake.start);
     for (uint step = 0; step < bake.steps; ++step, tick += AIR_STEP)
     {
-        int64_t kept = (tick - int64_t(bake.keep)) / AIR_STEP;
-        if (tick >= bake.keep)
-            history[uint(kept) * bake.rows + row] = float4(offset, 0.0);
+        int64_t elapsed = tick - int64_t(bake.keep);
+        if (elapsed >= 0 && elapsed % AIR_SAVED_STEP == 0)
+        {
+            uint kept = uint(elapsed / AIR_SAVED_STEP);
+            uint3 packed = f32tof16(clamp(offset, -65504.0, 65504.0));
+            history[kept * bake.rows + row] = uint2(packed.x | (packed.y << 16), packed.z);
+        }
         int64_t begin = max(tick, birth);
         int64_t end = min(tick + AIR_STEP, death);
         if (end <= begin) continue;
