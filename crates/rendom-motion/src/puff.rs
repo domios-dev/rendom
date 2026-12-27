@@ -32,6 +32,7 @@ pub fn operator() -> Operator {
                 Knob::number("life", "s", [0.1, 60.0], 6.0, "how long the dust hangs: 1 gone at once, 6 stone dust, 20 a fog that stays"),
             ),
             number("force", "times", [0.0, 5.0], 1.0, "how far a strike drives the dust out"),
+            number("carry", "share", [0.0, 1.0], 1.0, "how freely a grain follows scene wind"),
             (
                 P::Vector,
                 Knob::three("wind", "m/s", [-100.0, 100.0], [0.4, 0.0, 0.0], "where it drifts and how fast, [right, away from the camera, up]"),

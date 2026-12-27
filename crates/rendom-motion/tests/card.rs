@@ -354,7 +354,7 @@ fn the_wind_of_the_card_is_that_of_the_plain_version() {
 }
 
 #[test]
-fn keyed_scene_wind_and_vortex_match_slang() {
+fn keyed_scene_wind_vortex_and_front_match_slang() {
     use rendom_motion::wind::{Field, Key, PositionKey, Preset, Settings, Source};
     use rendom_shader::ShaderSource;
 
@@ -370,6 +370,9 @@ fn keyed_scene_wind_and_vortex_match_slang() {
             keys: vec![PositionKey { at: 4.0, position: [0.0, -0.5, 1.0] }],
             axis: [0.0, 0.0, 1.0],
             radius: 3.0, height: 4.0, spin: 3.2, pull: 0.2, lift: 0.8,
+        }, Source::GustFront {
+            position: [-2.0, 0.0, 0.0], direction: 14.0, width: 3.2,
+            speed: 2.3, strength: 4.8,
         }],
         ..Preset::WindyRidge.settings()
     }).unwrap();
@@ -381,7 +384,6 @@ fn keyed_scene_wind_and_vortex_match_slang() {
     for time in times {
         let span = wind.span_at(time);
         let s = &wind.settings;
-        let vortex = wind.vortex_samples(time).next().unwrap();
         for place in places {
             args.extend(place);
             args.extend([time, span.at, span.seconds]);
@@ -392,7 +394,7 @@ fn keyed_scene_wind_and_vortex_match_slang() {
             args.extend(span.scalar);
             args.extend(span.gust);
             args.extend([s.gust_size, s.irregularity, s.turbulence, s.ground, s.reference_height, s.height_exponent, f32::from_bits(s.seed)]);
-            sources.push(vortex);
+            sources.extend(wind.source_samples(time));
             expected.push(wind.velocity(place, time));
         }
     }
@@ -427,7 +429,7 @@ void main(uint3 id : SV_DispatchThreadID)
     s.referenceHeight = args[i + 26];
     s.heightExponent = args[i + 27];
     s.seed = asuint(args[i + 28]);
-    result[id.x] = float4(wind(place, args[i + 3], s, w, sources, id.x, 1), 0);
+    result[id.x] = float4(wind(place, args[i + 3], s, w, sources, id.x * 2, 2), 0);
 }
 "#).include_dir(rendom_motion::SLANG_FOLDER).include_dir(rendom_core::SLANG_FOLDER);
     let kernel = gpu.kernel(&Compiler::new().compile(&source).unwrap()).unwrap();

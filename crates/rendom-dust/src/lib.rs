@@ -16,8 +16,8 @@
 use bytemuck::NoUninit;
 use rendom_core::math::Vec3;
 use rendom_core::{Camera, Error, PointNow, Ray};
-use rendom_gpu::Kernel;
-use rendom_graph::{BufferId, Graph, Id, PassBuilder};
+use rendom_gpu::{Filter, Kernel};
+use rendom_graph::{BufferId, Graph, Id, ImageId, PassBuilder};
 use rendom_shader::ShaderSource;
 
 /// The folder with this crate's shaders.
@@ -68,6 +68,9 @@ pub struct Values {
     pub count: u32,
     /// 0: a grain that shrinks gets smaller, 1: it stays as wide as at rest and gets fainter.
     pub thin: f32,
+    /// Projected radius in pixels at which the grain has faded away.
+    pub screen_radius: f32,
+    pub padding: u32,
 }
 
 /// `View` in slang/grain.slang.
@@ -105,6 +108,7 @@ impl View {
 pub struct Lights<F> {
     pub frame: F,
     pub stage: BufferId,
+    pub fog_wind: Option<(ImageId, [[f32; 4]; 3])>,
     pub spots: BufferId,
     pub lamps: BufferId,
     pub briefs: BufferId,
@@ -273,6 +277,13 @@ struct Bind<'g, 'k> {
 }
 
 impl<'g, 'k> Bind<'g, 'k> {
+    fn fog_wind(mut self, grid: Option<(ImageId, [[f32; 4]; 3])>) -> Self {
+        if let Some((image, words)) = grid.filter(|_| self.kernel.layout().param("fogMotion").is_some()) {
+            self.pass = self.pass.constants("fogWindMap", &words)
+                .read("fogMotion", image).sampler("fogMotionSampler", Filter::Linear);
+        }
+        self
+    }
     #[track_caller]
     fn new(g: &'g mut Graph, name: &str, kernel: &'k Kernel) -> Self {
         let pass = g.pass(name, kernel);
@@ -578,6 +589,7 @@ fn light<F: NoUninit>(
         };
         Bind::new(g, "dust.light", kernel)
             .constants("frame", &lights.frame)
+            .fog_wind(lights.fog_wind)
             .constants("lit", &params)
             .read("stage", lights.stage)
             .read("spots", lights.spots)

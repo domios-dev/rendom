@@ -2,6 +2,9 @@
 #ifndef RENDOM_FOG
 #define RENDOM_FOG
 #include "look.slang"
+#if FOG_WIND
+#include "fog_wind.slang"
+#endif
 
 float fog_top(Fog f) { return max(f.floor + 7.0 * f.height, f.bands > 0.0 ? f.band_high + 2.0 * f.band_thick : -1e9); }
 
@@ -25,8 +28,12 @@ static const float FILTERED_BAND_MEAN = 0.135;
 // cell is the world-space displacement covered by a single density sample.
 float fog_uneven(Fog f, float3 p, float time, float3 cell)
 {
+#if FOG_WIND
+    float3 q = p - fog_wind(p);
+#else
     float a = radians(f.drift_way);
     float3 q = p - float3(cos(a), sin(a), 0.0) * (f.drift * time);
+#endif
     float sum = 0.0;
     float layer = fog_layer(f, p.z);
     if (f.patches > 0.0 && layer > 1e-6)

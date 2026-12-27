@@ -11,6 +11,8 @@ struct Values
     uint first;       // its first row in the joined buffers
     uint count;
     float thin;       // 0: a grain that shrinks gets smaller, 1: it stays as wide as at rest and gets fainter
+    float screen_radius;
+    uint padding;
 };
 
 // The light of one grain, once for each frame. 32 bytes.

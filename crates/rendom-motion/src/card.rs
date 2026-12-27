@@ -35,6 +35,7 @@
 //! `import random;` give what the engine's own operators use.
 
 use crate::operator::{Finished, Graph, Node, Operator, Port, ident, pascal};
+use crate::card_air::{self, At as AirAt, BakePuff, Histories};
 use crate::{SLANG_FOLDER, evaluate::engine_operators, evaluate::small, simulate::SIMULATE};
 use rendom_core::attribute::{Kind, PIECE_MOVING, PIECE_STATIC, POINT_MOVING, POINT_STATIC, Table};
 use rendom_core::{Digest, Error, Failure, Name, Strikes, Tick};
@@ -101,12 +102,22 @@ pub struct Mover {
     values: Vec<Port>,
     chain: Vec<(Node, Operator)>,
     asks_field: bool,
+    wind: bool,
+    puffs: Vec<(usize, Histories)>,
 }
 
 impl Mover {
     /// Checks the graph, writes its shader and uploads the columns the operators read. Times are
     /// not looked up here, so a moved strike needs no new mover.
     pub fn new(gpu: &Device, table: &Table, graph: &Graph, film: &Film) -> Result<Self, Error> {
+        Self::make(gpu, table, graph, film, false)
+    }
+
+    pub fn new_windy(gpu: &Device, table: &Table, graph: &Graph, film: &Film) -> Result<Self, Error> {
+        Self::make(gpu, table, graph, film, true)
+    }
+
+    fn make(gpu: &Device, table: &Table, graph: &Graph, film: &Film, scene_wind: bool) -> Result<Self, Error> {
         let mut operators = engine_operators();
         operators.extend_from_slice(film.operators);
         if let Some(error) = Error::all(graph.check(&operators, table)) {
@@ -127,7 +138,9 @@ impl Mover {
             .into_iter()
             .filter_map(|node| Some((node.clone(), find(node)?.clone())))
             .collect();
-        let writer = Writer::new(table, points, &chain);
+        let wind = scene_wind && points && chain.iter().any(|(node, _)| card_air::inherits(node));
+        let mut writer = Writer::new(table, points, &chain);
+        writer.wind = wind;
         let text = writer.text(film)?;
         let columns = writer
             .columns
@@ -141,6 +154,16 @@ impl Mover {
                 Ok((name, buffer))
             })
             .collect::<Result<_, Error>>()?;
+        let puffs = if wind {
+            chain.iter().enumerate()
+                .filter(|(_, (node, _))| node.operator.as_str() == "puff" && card_air::inherits(node))
+                .map(|(i, _)| (i, Histories::new(
+                    table.i32s("born").expect("checked puff birth"),
+                    table.f32s("lasts").expect("checked puff lifetime"),
+                ))).collect()
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             source: source(text),
             rows: table.rows() as u32,
@@ -148,6 +171,8 @@ impl Mover {
             values: writer.values,
             asks_field: chain.iter().any(|(node, operator)| operator.asks_field(node)),
             chain,
+            wind,
+            puffs,
         })
     }
 
@@ -160,6 +185,14 @@ impl Mover {
     /// `FIELD` 1, as `rendom_geometry::with_field` does, and calls [`Mover::pass_in_field`].
     pub fn asks_field(&self) -> bool {
         self.asks_field
+    }
+
+    pub fn asks_wind(&self) -> bool {
+        self.wind
+    }
+
+    pub fn has_wind_puffs(&self) -> bool {
+        !self.puffs.is_empty()
     }
 
     /// Number of pieces or points.
@@ -219,7 +252,15 @@ impl Mover {
         if !rows.is_empty() && self.simulated_at(strikes)?.is_some_and(|at| tick > at) {
             return Err(crate::simulate::not_baked(tick.0));
         }
-        self.record(frame, kernel, to, strikes, tick, rows, field)
+        self.record(frame, kernel, to, strikes, tick, rows, field, None)
+    }
+
+    /// Points in the scene air. The packed rest records also feed the shot bake.
+    pub fn pass_in_air(
+        &self, frame: &mut rendom_graph::Graph, kernel: &Kernel, to: &Joined,
+        strikes: &Strikes, tick: Tick, air: &AirAt<'_>, rest: &Buffer,
+    ) -> Result<(), Error> {
+        self.record(frame, kernel, to, strikes, tick, 0..self.rows, None, Some((air, rest)))
     }
 
     /// The same for all rows at a tick after [`Mover::simulated_at`]: the values the film's operators write are right
@@ -234,7 +275,7 @@ impl Mover {
         tick: Tick,
         field: Option<FieldNow>,
     ) -> Result<(), Error> {
-        self.record(frame, kernel, to, strikes, tick, 0..self.rows, field)
+        self.record(frame, kernel, to, strikes, tick, 0..self.rows, field, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -248,6 +289,7 @@ impl Mover {
         tick: Tick,
         rows: Range<u32>,
         field: Option<FieldNow>,
+        air: Option<(&AirAt<'_>, &Buffer)>,
     ) -> Result<(), Error> {
         let frame_number = field.map_or(0, |field| field.frame);
         if self.asks_field && field.is_none() {
@@ -287,7 +329,12 @@ impl Mover {
         let count = rows.end - rows.start;
         let mut words = vec![small(tick)? as u32, to.first, rows.start, count, frame_number];
         for (node, operator) in &self.chain {
-            for value in operator.finish(node, strikes)?.into_values() {
+            for (name, value) in operator.finish(node, strikes)? {
+                if matches!(operator.name.as_str(), "puff" | "drift") && name.as_str() == "carry"
+                    && !(self.wind && card_air::inherits(node))
+                {
+                    continue;
+                }
                 match value {
                     Finished::Number(x) => words.push(x.to_bits()),
                     Finished::Vector(v) => words.extend(v.map(f32::to_bits)),
@@ -298,10 +345,43 @@ impl Mover {
         let mut moment = [0_u32; WORDS];
         moment[..words.len()].copy_from_slice(&words);
         let columns: Vec<BufferId> = self.columns.iter().map(|(_, b)| frame.buffer(b)).collect();
+        let air = if self.wind {
+            let Some((air, rest)) = air else {
+                return Err(engine("the point graph asks for scene wind".into(), "supply the scene wind with pass_in_air"));
+            };
+            let spans = air.spans(frame);
+            let mut histories = Vec::new();
+            for (i, history) in &self.puffs {
+                let (node, operator) = &self.chain[*i];
+                let set = operator.finish(node, strikes)?;
+                let get = |name| set[&Name::new(name).expect("parameter name")];
+                let asks = BakePuff::new(
+                    get("at").tick(), get("life").tick(), get("force").number(),
+                    get("brake").number(), get("sink").number(), get("carry").number(),
+                );
+                let inputs = ["column_born", "column_lasts", "column_throw"]
+                    .map(|name| &self.columns.iter().find(|(column, _)| column == name).expect("checked puff column").1);
+                let (buffer, layout) = match history.get(air, rest, inputs, asks, to.first)? {
+                    Some(kept) => (frame.buffer(&kept.positions), kept.layout),
+                    None => (air.empty(frame), [0; 4]),
+                };
+                histories.push((*i, buffer, layout));
+            }
+            Some((air, spans, histories))
+        } else {
+            None
+        };
         let mut pass = frame
             .pass("move", kernel)
             .constants("moment", &moment)
             .read("rest", to.rest);
+        if let Some((air, spans, histories)) = air {
+            pass = air.bind(pass, spans);
+            for (i, buffer, layout) in histories {
+                pass = pass.constants(&format!("airHistoryInfo{i}"), &layout)
+                    .read(&format!("airHistory{i}"), buffer);
+            }
+        }
         for ((name, _), id) in self.columns.iter().zip(columns) {
             pass = pass.read(name, id);
         }
@@ -348,6 +428,7 @@ struct Writer<'a> {
     columns: Vec<Port>,
     /// Attributes of the film that operators write.
     values: Vec<Port>,
+    wind: bool,
 }
 
 impl<'a> Writer<'a> {
@@ -357,6 +438,7 @@ impl<'a> Writer<'a> {
             chain,
             columns: vec![],
             values: vec![],
+            wind: false,
         };
         let known = |port: &Port| in_record(points, port);
         let all = |ports: fn(&Operator) -> &Vec<Port>| {
@@ -425,6 +507,13 @@ impl<'a> Writer<'a> {
             String::from("    int tick;\n    uint base;\n    uint first;\n    uint count;\n    uint frame;\n");
         let mut words = 5;
         let mut operators = String::new();
+        if self.wind {
+            operators.push_str(
+                "#define POINT_AIR 1\nimport wind;\nimport point_air;\n\
+                 ConstantBuffer<AirClock> airClock;\nStructuredBuffer<AirSpan> airSpans;\n\
+                 StructuredBuffer<WindVortex> airSources;\n",
+            );
+        }
         let mut calls: Vec<String> = Vec::new();
         let (mut done, mut files) = (BTreeSet::new(), BTreeSet::new());
         for (i, (node, operator)) in self.chain.iter().enumerate() {
@@ -488,6 +577,11 @@ impl<'a> Writer<'a> {
                 .ok();
             }
             for (name, kind) in &operator.parameters {
+                if ours && matches!(function.as_str(), "puff" | "drift") && name.as_str() == "carry"
+                    && !(self.wind && card_air::inherits(node))
+                {
+                    continue;
+                }
                 let field = ident(name);
                 writeln!(constants, "    {} n{i}_{field};", kind.slang()).ok();
                 words += kind.words();
@@ -499,7 +593,18 @@ impl<'a> Writer<'a> {
                 (true, "follow", false) => ", Nothing()".into(),
                 _ => String::new(),
             };
-            write!(call, " {types}Out to = {function}(my{before});").ok();
+            if self.wind && ours && card_air::inherits(node) {
+                match function.as_str() {
+                    "drift" => write!(call, " {types}Out to = driftInAir(my, still.birth);").ok(),
+                    "puff" => {
+                        writeln!(operators, "{mark}StructuredBuffer<uint2> airHistory{i}; ConstantBuffer<AirHistory> airHistoryInfo{i};").ok();
+                        write!(call, " {types}Out to = puffInAir(my, airHistory{i}, airHistoryInfo{i});").ok()
+                    }
+                    _ => unreachable!(),
+                };
+            } else {
+                write!(call, " {types}Out to = {function}(my{before});").ok();
+            }
             for port in &operator.writes {
                 write!(
                     call,
