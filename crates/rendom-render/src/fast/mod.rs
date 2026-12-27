@@ -1353,7 +1353,7 @@ impl<'a> Fast<'a> {
         };
         let shaft_columns = if let Some([march, filter]) = key_shafts {
             let size = size.map(|n| n.div_ceil(4));
-            let bytes = u64::from(size[0]) * u64::from(size[1]) * SHAFT_COLUMN_BYTES;
+            let bytes = u64::from(size[0]) * u64::from(size[1]) * 2 * SHAFT_COLUMN_BYTES;
             let raw = passes.temp_buffer("shaft columns", bytes);
             let filtered = passes.temp_buffer("filtered shaft columns", bytes);
             Bind::new(&mut passes, "fast shaft march", march)

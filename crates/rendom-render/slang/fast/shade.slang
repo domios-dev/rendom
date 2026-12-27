@@ -225,6 +225,7 @@ float fogHalo(Brief l, Fog f, float3 from, float3 way, float limit)
 float shaft_hidden(uint2 pixel, float depth)
 {
     uint2 size = shaft_size();
+    uint count = size.x * size.y;
     float2 at = (float2(pixel) + 0.5) * 0.25 - 0.5;
     int2 base = int2(floor(at));
     float2 share = frac(at);
@@ -235,12 +236,28 @@ float shaft_hidden(uint2 pixel, float depth)
         for (int dx = 0; dx <= 1; dx++)
         {
             uint2 p = uint2(clamp(base + int2(dx, dy), int2(0), int2(size) - 1));
-            ShaftColumn column = shaft_columns[p.y * size.x + p.x];
+            ShaftColumn column = shaft_column_at(shaft_columns, p.y * size.x + p.x, count, depth);
             float w = (dx == 0 ? 1.0 - share.x : share.x) * (dy == 0 ? 1.0 - share.y : share.y);
-            w *= max(shaft_depth_weight(depth, column.range.z), shaft_depth_weight(depth, column.range.w));
+            w *= shaft_depth_weight(depth, column.range.z);
             total += w * shaft_at(column, depth);
             weights += w;
         }
+    // At a silhouette the four interpolated columns can all describe the
+    // background. Reach into the foreground before reusing those columns.
+    if (weights < 0.1)
+    {
+        int2 center = int2(round(at));
+        static const int2 cardinal[4] = {int2(-2, 0), int2(2, 0), int2(0, -2), int2(0, 2)};
+        [unroll]
+        for (uint i = 0u; i < 4u; i++)
+        {
+            uint2 p = uint2(clamp(center + cardinal[i], int2(0), int2(size) - 1));
+            ShaftColumn column = shaft_column_at(shaft_columns, p.y * size.x + p.x, count, depth);
+            float w = 0.25 * shaft_depth_weight(depth, column.range.z);
+            total += w * shaft_at(column, depth);
+            weights += w;
+        }
+    }
     return total / max(weights, 1e-8);
 }
 #endif
@@ -290,7 +307,18 @@ void applyFog(LookStage st, Ray ray, float hit_dist, uint2 pixel, inout float3 c
             float3 density_at = p + jitter * cell;
             depth = max(0.05 * depth, depth + fog_uneven(f, density_at, frame.time, cell) * wide);
 #if FILM_AIR
-            Air own = film_air(density_at, moment_here());
+            FilmMoment m = moment_here();
+            Air own;
+            if (wide > max(0.5, 2.0 * f.height))
+            {
+                // Film air can contain thin sheets with no engine footprint.
+                // Average two samples in long cells before applying attenuation.
+                Air a = film_air(density_at - 0.25 * cell, m);
+                Air b = film_air(density_at + 0.25 * cell, m);
+                own.density = 0.5 * (max(a.density, 0.0) + max(b.density, 0.0));
+                own.glow = 0.5 * (a.glow + b.glow);
+            }
+            else own = film_air(density_at, m);
             float more = max(own.density, 0.0) * wide;
             sum += exp(-taken - 0.5 * more) * wide * own.glow;
             depth += more;

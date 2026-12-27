@@ -3,7 +3,7 @@
 struct ShaftColumn
 {
     float4 blocked;
-    float4 range; // start and end of the fog, far and near depths sampled in the tile
+    float4 range; // fog interval, representative depth, and the optional foreground depth
 };
 
 uint2 shaft_size() { return (frame.size + 3u) / 4u; }
@@ -21,4 +21,12 @@ float shaft_depth_weight(float a, float b)
 {
     float d = (a - b) / (0.25 + 0.08 * min(a, b));
     return 1.0 / (1.0 + d * d);
+}
+
+ShaftColumn shaft_column_at(StructuredBuffer<ShaftColumn> columns, uint at, uint count, float depth)
+{
+    ShaftColumn far = columns[at];
+    if (abs(depth - far.range.w) < abs(depth - far.range.z))
+        return columns[at + count];
+    return far;
 }

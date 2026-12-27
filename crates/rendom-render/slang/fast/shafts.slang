@@ -6,13 +6,9 @@ RWStructuredBuffer<ShaftColumn> shaft_output;
 #if SHAFT_FILTER
 StructuredBuffer<ShaftColumn> shaft_input;
 
-[shader("compute")] [numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID)
+ShaftColumn filter_column(ShaftColumn center, uint2 pixel, uint2 size)
 {
-    uint2 size = shaft_size();
-    if (any(id.xy >= size)) return;
-    uint at = id.y * size.x + id.x;
-    ShaftColumn center = shaft_input[at];
+    uint count = size.x * size.y;
     float4 ends = lerp(center.range.x, center.range.y, float4(0.0625, 0.25, 0.5625, 1.0));
     float4 sum = float4(0.0);
     float weights = 0.0;
@@ -21,8 +17,8 @@ void main(uint3 id : SV_DispatchThreadID)
         [unroll]
         for (int dx = -1; dx <= 1; dx++)
         {
-            uint2 p = uint2(clamp(int2(id.xy) + int2(dx, dy), int2(0), int2(size) - 1));
-            ShaftColumn other = shaft_input[p.y * size.x + p.x];
+            uint2 p = uint2(clamp(int2(pixel) + int2(dx, dy), int2(0), int2(size) - 1));
+            ShaftColumn other = shaft_column_at(shaft_input, p.y * size.x + p.x, count, center.range.z);
             float spatial = dx == 0 && dy == 0 ? 2.0 : 1.0;
             float w = spatial * shaft_depth_weight(center.range.z, other.range.z);
             sum += w * float4(shaft_at(other, ends.x), shaft_at(other, ends.y),
@@ -30,7 +26,20 @@ void main(uint3 id : SV_DispatchThreadID)
             weights += w;
         }
     center.blocked = sum / weights;
-    shaft_output[at] = center;
+    return center;
+}
+
+[shader("compute")] [numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    uint2 size = shaft_size();
+    if (any(id.xy >= size)) return;
+    uint at = id.y * size.x + id.x;
+    uint count = size.x * size.y;
+    ShaftColumn far = shaft_input[at];
+    shaft_output[at] = filter_column(far, id.xy, size);
+    if (far.range.w < far.range.z)
+        shaft_output[at + count] = filter_column(shaft_input[at + count], id.xy, size);
 }
 #else
 #include "fast_shadows.slang"
@@ -71,32 +80,9 @@ float shaft_limit(uint at, float far)
     return d >= 0.0 ? min(d, far) : far;
 }
 
-[shader("compute")] [numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID)
+ShaftColumn integrate_shaft(LookStage st, Ray ray, float limit, float near, float phase, uint steps)
 {
-    uint2 size = shaft_size();
-    if (any(id.xy >= size)) return;
-    uint out_at = id.y * size.x + id.x;
-    LookStage st = stage[0];
     Fog f = st.fog;
-
-    uint2 first = id.xy * 4u;
-    uint at = index_of(min(first + 2u, frame.size - 1u));
-    float limit = shaft_limit(at, f.far);
-    float near = limit;
-    // Use the nearest depth for bilateral weights, and integrate past it
-    // when the tile also contains background.
-    [unroll]
-    for (uint j = 0u; j < 4u; j++)
-    {
-        uint2 corner = uint2(j & 1u, j >> 1u) * 3u;
-        uint other = index_of(min(first + corner, frame.size - 1u));
-        float depth = shaft_limit(other, f.far);
-        near = min(near, depth);
-        if (depth > limit) { at = other; limit = depth; }
-    }
-
-    Ray ray = rays[at];
     float start = 0.0, end = limit;
     float top = fog_top(f);
     if (ray.way.z > 1e-6) end = min(end, (top - ray.from.z) / ray.way.z);
@@ -107,13 +93,8 @@ void main(uint3 id : SV_DispatchThreadID)
     end = limit;
 #endif
     ShaftColumn column = {float4(0.0), float4(start, max(start, end), limit, near)};
-    if (start >= end)
-    {
-        shaft_output[out_at] = column;
-        return;
-    }
+    if (start >= end) return column;
 
-    float phase = shaft_phase(id.xy);
     float3 sun = way_of(st.key);
     float3 a, b;
     frame_of(sun, a, b);
@@ -122,10 +103,13 @@ void main(uint3 id : SV_DispatchThreadID)
     float even_before = fog_even(f, ray.from.z, ray.way.z, start);
     float taken = even_before;
     float blocked = 0.0;
+    uint per_prefix = steps / 4u;
+    uint prefix = 0u;
+    uint next = per_prefix;
     [loop]
-    for (uint i = 0u; i < 16u; i++)
+    for (uint i = 0u; i < steps; i++)
     {
-        float x = float(i + 1u) / 16.0;
+        float x = float(i + 1u) / float(steps);
         float t = lerp(start, end, x * x);
         float width = t - previous;
         float3 p = ray.from + ray.way * (previous + phase * width);
@@ -140,16 +124,51 @@ void main(uint3 id : SV_DispatchThreadID)
         float pool = pool_of(st.key, p);
         if (weight * body * pool > 1e-6)
         {
-            float r = radius * sqrt((float(i) + phase) / 16.0);
+            float r = radius * sqrt((float(i) + phase) / float(steps));
             float angle = TURN * frac(phase + float(i) * 0.61803398875);
             float3 way = normalize(sun + r * (a * cos(angle) + b * sin(angle)));
             if (traceShadow(p, way, FARTHEST) < 0.5) blocked += weight * body * pool;
         }
-        if ((i & 3u) == 3u) column.blocked[i / 4u] = blocked;
+        if (i + 1u == next)
+        {
+            column.blocked[prefix++] = blocked;
+            next += per_prefix;
+        }
         taken += depth;
         even_before = even;
         previous = t;
     }
-    shaft_output[out_at] = column;
+    return column;
+}
+
+[shader("compute")] [numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    uint2 size = shaft_size();
+    if (any(id.xy >= size)) return;
+    uint out_at = id.y * size.x + id.x;
+    LookStage st = stage[0];
+    uint2 first = id.xy * 4u;
+    uint at = index_of(min(first + 2u, frame.size - 1u));
+    uint near_at = at;
+    float limit = shaft_limit(at, st.fog.far);
+    float near = limit;
+    [unroll]
+    for (uint j = 0u; j < 4u; j++)
+    {
+        uint2 corner = uint2(j & 1u, j >> 1u) * 3u;
+        uint other = index_of(min(first + corner, frame.size - 1u));
+        float depth = shaft_limit(other, st.fog.far);
+        if (depth < near) { near_at = other; near = depth; }
+        if (depth > limit) { at = other; limit = depth; }
+    }
+
+    // At a depth discontinuity keep two shorter integrations so a near
+    // silhouette can reconstruct from rays that see the same surface.
+    bool split = shaft_depth_weight(near, limit) < 0.25;
+    float phase = shaft_phase(id.xy);
+    shaft_output[out_at] = integrate_shaft(st, rays[at], limit, split ? near : limit, phase, split ? 12u : 16u);
+    if (split)
+        shaft_output[out_at + size.x * size.y] = integrate_shaft(st, rays[near_at], near, near, phase, 12u);
 }
 #endif
