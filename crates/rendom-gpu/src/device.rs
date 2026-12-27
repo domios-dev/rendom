@@ -30,15 +30,19 @@ pub struct DeviceOptions {
     pub validation: bool,
     /// Where compiled pipelines are kept; None keeps none.
     pub cache: Option<PathBuf>,
+    /// Enables Vulkan surface and swapchain extensions for window presentation (`rendom play`).
+    /// Headless devices keep this `false`.
+    pub present: bool,
 }
 
 impl Default for DeviceOptions {
-    /// Full speed; validation when `RENDOM_VALIDATION=1`.
+    /// Full speed; validation when `RENDOM_VALIDATION=1`; headless (`present: false`).
     fn default() -> Self {
         DeviceOptions {
             speed: Speed::Full,
             validation: std::env::var("RENDOM_VALIDATION").is_ok_and(|v| v != "0"),
             cache: Some(default_cache_dir().join("pipelines")),
+            present: false,
         }
     }
 }
@@ -82,6 +86,7 @@ pub(crate) struct Core {
     pub accel: khr::acceleration_structure::Device,
     pub gpu: vk::PhysicalDevice,
     pub instance: ash::Instance,
+    pub entry: ash::Entry,
     _undo: Undo,
     pub queue: Mutex<vk::Queue>,
     pub family: u32,
@@ -302,15 +307,25 @@ impl Core {
                 .api_version(vk::API_VERSION_1_3);
             let mut info = vk::InstanceCreateInfo::default().application_info(&app);
             let layers = [c"VK_LAYER_KHRONOS_validation".as_ptr()];
-            let exts = [ext::debug_utils::NAME.as_ptr()];
+            let mut instance_exts: Vec<*const std::ffi::c_char> = Vec::new();
+            if options.validation {
+                instance_exts.push(ext::debug_utils::NAME.as_ptr());
+            }
+            if options.present {
+                instance_exts.push(khr::surface::NAME.as_ptr());
+                #[cfg(windows)]
+                instance_exts.push(khr::win32_surface::NAME.as_ptr());
+            }
             let on = [vk::ValidationFeatureEnableEXT::SYNCHRONIZATION_VALIDATION];
             let mut features =
                 vk::ValidationFeaturesEXT::default().enabled_validation_features(&on);
             if options.validation {
                 info = info
                     .enabled_layer_names(&layers)
-                    .enabled_extension_names(&exts)
                     .push_next(&mut features);
+            }
+            if !instance_exts.is_empty() {
+                info = info.enabled_extension_names(&instance_exts);
             }
             let instance = entry.create_instance(&info, None).map_err(|r| {
                 if r == vk::Result::ERROR_LAYER_NOT_PRESENT {
@@ -382,14 +397,16 @@ impl Core {
                 .ok_or_else(|| bad("find a queue", vk::Result::ERROR_INITIALIZATION_FAILED))?
                 as u32;
 
-            let names = [
-                khr::acceleration_structure::NAME,
-                khr::deferred_host_operations::NAME,
-                khr::ray_query::NAME,
-                khr::global_priority::NAME,
-                ext::memory_budget::NAME,
-            ]
-            .map(|n| n.as_ptr());
+            let mut names = vec![
+                khr::acceleration_structure::NAME.as_ptr(),
+                khr::deferred_host_operations::NAME.as_ptr(),
+                khr::ray_query::NAME.as_ptr(),
+                khr::global_priority::NAME.as_ptr(),
+                ext::memory_budget::NAME.as_ptr(),
+            ];
+            if options.present {
+                names.push(khr::swapchain::NAME.as_ptr());
+            }
             // Measured by the probes: the graphics queue at low priority is what others on the card notice least.
             let mut priority = vk::DeviceQueueGlobalPriorityCreateInfoKHR::default()
                 .global_priority(match options.speed {
@@ -534,6 +551,7 @@ impl Core {
                 fault: Mutex::default(),
                 dev,
                 instance,
+                entry,
             })
         }
     }

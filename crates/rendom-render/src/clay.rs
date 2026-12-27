@@ -8,6 +8,7 @@ use crate::cache::{Cache, CacheStats};
 use crate::error::of_card;
 use crate::frame::{Drawn, LayerParams, Layers, outside, pack};
 use crate::memory::Remembered;
+use crate::pack_out::{PackOutput, PictureOut, copy_rgba8_readback, take_gpu_image};
 use crate::parts::{Film, Geometry as _, Moment, Mover, Pieces, World, card_tick};
 use crate::pictures::Pictures;
 use crate::points::{self, Clouds};
@@ -147,6 +148,7 @@ pub(crate) struct Clay<'a> {
     notes: Vec<String>,
     pictures: Arc<Pictures>,
     picture_only: bool,
+    pack_out: PackOutput,
     open_stats: CacheStats,
 }
 
@@ -296,6 +298,7 @@ impl<'a> Clay<'a> {
             pictures,
             world,
             picture_only: false,
+            pack_out: PackOutput::new(gpu),
             open_stats,
         })
     }
@@ -344,6 +347,14 @@ impl<'a> Clay<'a> {
 
     pub(crate) fn set_picture_only(&mut self, on: bool) {
         self.picture_only = on;
+    }
+
+    pub(crate) fn set_picture_out(&mut self, mode: PictureOut) -> Result<(), Error> {
+        self.pack_out.set_mode(mode, self.quality.size)?;
+        if mode != PictureOut::Default {
+            self.picture_only = true;
+        }
+        Ok(())
     }
 
     pub(crate) fn start(&mut self, frame: u32) -> Result<Started, Error> {
@@ -540,7 +551,7 @@ impl<'a> Clay<'a> {
         let asked = self.geometry.end(&mut passes);
         let layers = Layers {
             colour: (!self.picture_only).then(|| passes.read_back(sum)),
-            picture: passes.read_back(picture),
+            picture: self.pack_out.emit(&mut passes, picture, size)?,
             ids: (!self.picture_only).then(|| passes.read_back(ids)),
             depth: (!self.picture_only).then(|| passes.read_back(depth)),
         };
@@ -556,6 +567,30 @@ impl<'a> Clay<'a> {
             layers,
             asked,
         })
+    }
+
+    pub(crate) fn finish_gpu_image(
+        &mut self,
+        started: Started,
+    ) -> Result<(rendom_gpu::Image, rendom_graph::Report), Error> {
+        let done = self.runner.finish(started.frame).map_err(of_card)?;
+        if let Some(asked) = started.asked {
+            let _ = self.geometry.finish(&done, asked)?;
+        }
+        Ok((take_gpu_image(started.layers.picture)?, done.report))
+    }
+
+    pub(crate) fn finish_rgba8(
+        &mut self,
+        started: Started,
+        out: &mut Vec<u8>,
+    ) -> Result<rendom_graph::Report, Error> {
+        let done = self.runner.finish(started.frame).map_err(of_card)?;
+        if let Some(asked) = started.asked {
+            let _ = self.geometry.finish(&done, asked)?;
+        }
+        copy_rgba8_readback(&done, started.layers.picture, self.quality.size, out)?;
+        Ok(done.report)
     }
 
     pub(crate) fn finish(&mut self, started: Started) -> Result<Drawn, Error> {

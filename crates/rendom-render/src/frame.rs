@@ -4,6 +4,7 @@ use crate::bake::Baker;
 use crate::cache::{Cache, CacheStats};
 use crate::error::{of_card, of_image, refused};
 use crate::memory::{Keeper, Plan, Remembered, Taken};
+use crate::pack_out::{PackOutput, PackedTarget, PictureOut, copy_rgba8_readback, take_gpu_image};
 use crate::parts::{Asked, Film, Moment, Parts, Pieces, World, card_tick};
 use crate::pictures::Pictures;
 use crate::points::{self, Drawing, Points};
@@ -66,6 +67,8 @@ pub(crate) struct Full<'a> {
     share_closed: bool,
     /// Read back only the finished sRGB picture (for live window playback); skips linear/ids/depth readback.
     picture_only: bool,
+    /// Optional GPU 8-bit packer for swapchain blit or NVENC video pipe.
+    pack_out: PackOutput,
     /// Resident cache counters recorded when opening this renderer.
     open_stats: CacheStats,
 }
@@ -84,7 +87,7 @@ pub(crate) struct FullStarted {
 /// What comes back from the card of one frame.
 pub(crate) struct Layers {
     pub colour: Option<Readback>,
-    pub picture: Readback,
+    pub picture: PackedTarget,
     pub ids: Option<Readback>,
     pub depth: Option<Readback>,
 }
@@ -184,6 +187,7 @@ impl<'a> Full<'a> {
             last_frame: None,
             share_closed: true,
             picture_only: false,
+            pack_out: PackOutput::new(gpu),
             open_stats,
         })
     }
@@ -247,6 +251,15 @@ impl<'a> Full<'a> {
     /// Intended for window playback where only `Drawn::picture` is shown.
     pub fn set_picture_only(&mut self, on: bool) {
         self.picture_only = on;
+    }
+
+    /// Configures GPU-side 8-bit packing (`Rgba8` readback or zero-readback `GpuImage`).
+    pub fn set_picture_out(&mut self, mode: PictureOut) -> Result<(), Error> {
+        self.pack_out.set_mode(mode, self.quality.size)?;
+        if mode != PictureOut::Default {
+            self.picture_only = true;
+        }
+        Ok(())
     }
 
     /// Sets the number of initial samples per pixel before adaptive stopping (at least 2).
@@ -452,7 +465,7 @@ impl<'a> Full<'a> {
             _ => finished,
         };
         let colour = (!self.picture_only).then(|| passes.read_back(finished.linear));
-        let picture = passes.read_back(finished.picture);
+        let picture = self.pack_out.emit(&mut passes, finished.picture, size)?;
         let mut metadata = FrameMetadata::new(frame);
         metadata.tick = Some(open.0);
         metadata.frame_rate = Some(time.rate.parts());
@@ -619,6 +632,46 @@ impl<'a> Full<'a> {
         (passes.read_back(ids), passes.read_back(depth))
     }
 
+    /// Waits for a frame rendered with [`PictureOut::GpuImage`]; zero GPU->CPU pixel readback.
+    pub fn finish_gpu_image(&mut self, started: FullStarted) -> Result<(rendom_gpu::Image, Report), Error> {
+        let taken = started.taken;
+        let res = (|| {
+            let done = self.runner.finish(started.frame).map_err(of_card)?;
+            if let Some(asked) = started.asked {
+                let _ = self.parts.geometry.finish(&done, asked)?;
+            }
+            Ok((take_gpu_image(started.layers.picture)?, done.report))
+        })();
+        if res.is_err() {
+            self.keeper.forget();
+            self.baker.forget();
+        }
+        let out = res?;
+        self.keeper.check(taken)?;
+        Ok(out)
+    }
+
+    /// Waits for a frame rendered with [`PictureOut::Rgba8`] and copies the 8-bit RGBA bytes into `out`.
+    pub fn finish_rgba8(&mut self, started: FullStarted, out: &mut Vec<u8>) -> Result<Report, Error> {
+        let taken = started.taken;
+        let size = self.quality.size;
+        let res = (|| {
+            let done = self.runner.finish(started.frame).map_err(of_card)?;
+            if let Some(asked) = started.asked {
+                let _ = self.parts.geometry.finish(&done, asked)?;
+            }
+            copy_rgba8_readback(&done, started.layers.picture, size, out)?;
+            Ok(done.report)
+        })();
+        if res.is_err() {
+            self.keeper.forget();
+            self.baker.forget();
+        }
+        let report = res?;
+        self.keeper.check(taken)?;
+        Ok(report)
+    }
+
     /// Waits for a frame. An error means there is no picture.
     pub fn finish(&mut self, started: FullStarted) -> Result<Drawn, Error> {
         let taken = started.taken;
@@ -712,6 +765,17 @@ pub(crate) fn pack(
     metadata: FrameMetadata,
     size: [u32; 2],
 ) -> Result<(Frame, Image), Error> {
+    let picture_rb = match layers.picture {
+        PackedTarget::Default(rb) => rb,
+        _ => {
+            return Err(Error::new(
+                Failure::Usage,
+                "render.picture_out",
+                "Renderer::finish requires PictureOut::Default",
+                "call finish_gpu_image or finish_rgba8 when PictureOut is GpuImage or Rgba8",
+            ));
+        }
+    };
     if let (Some(colour_rb), Some(ids_rb), Some(depth_rb)) =
         (layers.colour, layers.ids, layers.depth)
     {
@@ -719,7 +783,7 @@ pub(crate) fn pack(
             || {
                 rayon::join(
                     || unpack_image(done, colour_rb, size, PixelFormat::Rgb32F, ColorSpace::LinearSrgb),
-                    || unpack_image(done, layers.picture, size, PixelFormat::Rgb32F, ColorSpace::Srgb),
+                    || unpack_image(done, picture_rb, size, PixelFormat::Rgb32F, ColorSpace::Srgb),
                 )
             },
             || {
@@ -736,7 +800,7 @@ pub(crate) fn pack(
             .map_err(of_image)?;
         return Ok((frame, picture));
     }
-    let picture = unpack_image(done, layers.picture, size, PixelFormat::Rgb32F, ColorSpace::Srgb)?;
+    let picture = unpack_image(done, picture_rb, size, PixelFormat::Rgb32F, ColorSpace::Srgb)?;
     let extent = rendom_image::Extent2D::new(size[0], size[1]).map_err(of_image)?;
     let frame = Frame::new(extent, metadata);
     Ok((frame, picture))
