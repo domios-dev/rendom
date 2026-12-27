@@ -103,6 +103,8 @@ impl Set {
                 letters: None,
                 form: None,
                 mesh: None,
+                mesh_key: None,
+                mesh_colour_key: 0,
             },
         }
     }
