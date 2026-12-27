@@ -5,19 +5,27 @@ use crate::error::{of_card, refused};
 use crate::parts::{Asked, Film, Geometry, Moment, card_tick};
 use crate::shaders::Shaders;
 use rendom_core::time::sample_tick;
-use rendom_core::{Error, Name, PointNow, PointRest, Tick};
+use rendom_core::{Error, Name, PointNow, PointRest, Table, Tick};
 use rendom_dust::{
     Dust, Lights, Lit, Mirror, RasterDepth, RasterDust, Sample, Sums, Values, Water,
 };
 use rendom_gpu::{Buffer, Kernel};
 use rendom_graph::{BufferId, Graph as Passes};
 use rendom_look::{DUST, Look, Memory, Seen as Shown};
-use rendom_motion::card;
+use rendom_motion::{Graph, Node, Value, card, card_air};
 use rendom_scene::{Build, FrameState, Scene, Seen, state_at};
 use std::cell::Cell;
 
 /// So many threads the card starts for one object: 65,535 groups of 128.
 const MOST_ROWS: usize = 65_535 * 128;
+
+fn bare_air_box(table: &Table, graph: &Graph) -> bool {
+    graph.nodes.is_empty() && table.column("air_place").is_some()
+}
+
+pub(crate) fn inherits_air(table: &Table, graph: &Graph) -> bool {
+    bare_air_box(table, graph) || graph.nodes.iter().any(card_air::inherits)
+}
 
 /// Everything about the points of a scene that cannot be drawn.
 pub fn check(scene: &Scene) -> Vec<Error> {
@@ -102,6 +110,7 @@ pub(crate) struct Clouds {
     pub all: Vec<Cloud>,
     /// The middle of the dust, for the water.
     middle: [f32; 3],
+    wind: Option<(card_air::Air, Option<Kernel>)>,
 }
 
 /// All points of a film.
@@ -160,7 +169,7 @@ impl Clouds {
         let (mut middle, mut always) = ([0.0_f64; 3], 0);
         let mut first: Option<(i64, [f32; 3])> = None;
         for object in scene.by_name() {
-            let Some((table, graph)) = object.points() else {
+            let Some((table, mut graph)) = object.points() else {
                 continue;
             };
             if table.rows() == 0 {
@@ -170,7 +179,27 @@ impl Clouds {
                 operators: &scene.film.operators,
                 folder: film.folder,
             };
-            let mover = card::Mover::new(shaders.gpu(), &table, graph, &own)?;
+            let drift;
+            if scene.wind.is_some() && bare_air_box(&table, graph) {
+                let size = object.size.map(|side| side.clamp(0.01, 100_000.0));
+                let thin = size.into_iter().fold(f32::INFINITY, f32::min);
+                let name = Name::new("drift")?;
+                drift = Graph { nodes: vec![Node {
+                    name: name.clone(),
+                    operator: name,
+                    inputs: Vec::new(),
+                    set: [
+                        (Name::new("air")?, Value::Vector(size)),
+                        (Name::new("edge")?, Value::Number(f64::from((0.05 * thin).clamp(0.001, 1000.0)))),
+                    ].into_iter().collect(),
+                }] };
+                graph = &drift;
+            }
+            let mover = if scene.wind.is_some() {
+                card::Mover::new_windy(shaders.gpu(), &table, graph, &own)?
+            } else {
+                card::Mover::new(shaders.gpu(), &table, graph, &own)?
+            };
             if let Some(value) = mover.values().first() {
                 return Err(refused(
                     "render.not_there_yet",
@@ -207,6 +236,17 @@ impl Clouds {
             Some((_, at)) if always == 0 => at,
             _ => middle.map(|sum| (sum / always as f64) as f32),
         };
+        let wind = scene.wind.as_ref()
+            .filter(|_| clouds.iter().any(|cloud| cloud.mover.asks_wind()))
+            .map(|wind| {
+                let air = card_air::Air::new(shaders.gpu(), wind)?;
+                let bake = if air.has_sources() && clouds.iter().any(|cloud| cloud.mover.has_wind_puffs()) {
+                    Some(shaders.kernel(&card_air::bake_source())?)
+                } else {
+                    None
+                };
+                Ok::<_, Error>((air, bake))
+            }).transpose()?;
         Ok(Some(Self {
             rest: shaders
                 .gpu()
@@ -215,6 +255,7 @@ impl Clouds {
             rows: joined.len() as u32,
             all: clouds,
             middle,
+            wind,
         }))
     }
 
@@ -260,6 +301,22 @@ impl Clouds {
             passes.fill(now, 0);
         }
         let rest = passes.buffer(&self.rest);
+        let air = self.wind.as_ref().map(|(air, bake)| {
+            let strikes = &film.time.strikes;
+            let mut range = None;
+            for shot in &film.scene.shots {
+                let start = shot.from.resolve(strikes)?;
+                let end = shot.to.resolve(strikes)?;
+                if (start..end).contains(&tick) {
+                    range = Some(start..end);
+                    break;
+                }
+            }
+            let shot = range.ok_or_else(|| refused(
+                "render.points_outside_shot", "wind points need a shot at this tick", "choose a tick inside a shot",
+            ))?;
+            Ok::<_, Error>(card_air::At { air, sources: air.sample(passes, tick), shot, bake: bake.as_ref() })
+        }).transpose()?;
         for cloud in &self.all {
             let to = card::Joined {
                 rest,
@@ -270,9 +327,11 @@ impl Clouds {
             };
             let rows = 0..cloud.mover.rows();
             let strikes = &film.time.strikes;
-            cloud
-                .mover
-                .pass(passes, &cloud.kernel, &to, strikes, tick, rows)?;
+            if let Some(air) = air.as_ref().filter(|_| cloud.mover.asks_wind()) {
+                cloud.mover.pass_in_air(passes, &cloud.kernel, &to, strikes, tick, air, &self.rest)?;
+            } else {
+                cloud.mover.pass(passes, &cloud.kernel, &to, strikes, tick, rows)?;
+            }
         }
         Ok(now)
     }

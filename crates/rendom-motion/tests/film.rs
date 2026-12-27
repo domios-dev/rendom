@@ -68,7 +68,65 @@ mod card {
         runs(&gpu);
         mistakes(&gpu);
         points(&gpu);
+        shared_air_rolls_puffs_from_birth(&gpu);
         careless(&gpu);
+    }
+
+    fn shared_air_rolls_puffs_from_birth(gpu: &Device) {
+        use rendom_motion::{card_air, wind};
+        let place = [0.6, 0.0, 0.25];
+        let table = Table::default()
+            .with("id", Column::U32(vec![1]))
+            .with("rest_place", Column::Vec3(vec![place]))
+            .with("rest_radius", Column::F32(vec![0.05]))
+            .with("born", Column::I32(vec![8_137]))
+            .with("lasts", Column::F32(vec![1.0]))
+            .with("throw", Column::Vec3(vec![[0.0; 3]]));
+        let puff = graph(r#"[{"name":"sand","operator":"puff","set":{"at":0,"life":4,"sink":0}}]"#);
+        let own = graph(r#"[{"name":"sand","operator":"puff","set":{"at":0,"life":4,"wind":[1,0,0]}}]"#);
+        let film = Film::default();
+        let stock = Mover::new(gpu, &table, &own, &film).unwrap();
+        let explicit = Mover::new_windy(gpu, &table, &own, &film).unwrap();
+        assert_eq!(stock.source(), explicit.source());
+
+        let field = wind::Wind::Defined(wind::Settings {
+            sources: vec![wind::Source::Vortex {
+                position: [0.0, 0.0, 1.0],
+                axis: [0.0, 0.0, 1.0],
+                radius: 2.5, height: 5.0, spin: 14.0, pull: 0.5, lift: 12.0,
+                keys: Vec::new(),
+            }],
+            ..Default::default()
+        });
+        let air = card_air::Air::new(gpu, &field).unwrap();
+        let mover = Mover::new_windy(gpu, &table, &puff, &film).unwrap();
+        let mut kernels = Kernels::new(gpu, Compiler::new());
+        let bake = kernels.add(card_air::bake_source()).unwrap();
+        let main = kernels.add(mover.source().clone()).unwrap();
+        let rest = gpu.upload("rest", &table.points(common::object()).unwrap()).unwrap();
+        let draw = |tick: i64, mover: &Mover| {
+            let tick = Tick(tick);
+            let mut passes = Frame::new("one grain in shared air");
+            let sources = air.sample(&mut passes, tick);
+            let to = Joined {
+                rest: passes.buffer(&rest), now: passes.temp_buffer("now", 16),
+                rows: 1, first: 0, values: &[],
+            };
+            mover.pass_in_air(
+                &mut passes, kernels.get(main), &to, &common::strikes(), tick,
+                &card_air::At { air: &air, sources, shot: Tick(0)..Tick(192_000), bake: Some(kernels.get(bake)) }, &rest,
+            ).unwrap();
+            let back = passes.read_back(to.now);
+            let point: Vec<PointNow> = Runner::new(gpu).run(passes).unwrap().values(back).unwrap();
+            point[0]
+        };
+        let raised = draw(43_777, &mover);
+        assert!(raised.place[2] > place[2] + 0.1, "{raised:?}");
+        assert!(raised.radius > 0.0);
+        assert_eq!(draw(8_136, &mover).radius, 0.0);
+        assert_eq!(draw(43_777, &mover), raised);
+        let isolated = Mover::new_windy(gpu, &table, &puff, &film).unwrap();
+        assert_eq!(draw(43_777, &isolated), raised);
     }
 
     /// What somebody in a hurry gives it: an answer each time, never a crash or a wrong picture.

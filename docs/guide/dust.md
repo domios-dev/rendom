@@ -22,9 +22,11 @@ rendom frame --at 0f
 - `looks.air.values.bright` & `glow`: `bright` is lamp light thrown back (`0` none, `2` strong), `glow` light of their own (above `3` large grains burn white).
 - `looks.air.values.forward`: `0` alike from all sides, `0.7` grains shine up with a window or the moon behind them.
 - `with.count`, `with.grain`, `with.clumped`: how many, how wide the largest are in metres, and `0` spread evenly to `1` in drifts and thin streams.
-- `scene motion add air drift wind=[x,y,z]`: wind in m/s through the object's box without end; add `noise` after it for eddies.
+- `drift` and `puff` take the scene air. Set `wind=[x,y,z]` in m/s for air of their own. `carry=0.3` suits heavier grains and `carry=1` follows air closely.
 
 Other values: `size`, `soft`, `streak` (length of the stroke of a moving grain; the shot needs a `shutter` above 0), `mirror`. All: `rendom guide list materials dust`, `rendom guide list tables dust`, `rendom guide list operators drift`. What is there already: `rendom scene show`.
+
+A plain `dust` table fills its box and drifts when the scene has wind. Use finite-life `puff` grains to follow a vortex or gust front. The card advances them from birth at 60 steps per second and keeps 16 bytes per grain per saved step. A puff history can use up to 128 MiB. Shorten shots, thin the puff table, or use `drift` for motes that fill a box.
 
 `render fast`, `play` and `serve` draw the same points with lamp and sky light, shadows, fog and bloom. Fast tests their discs against the rasterized surfaces and their edge coverage. A shot with an open shutter can still show grain streaks. The camera, solids and lights are sampled at shutter open. Use the full renderer for grain reflections in level water. Grains are absent from bent mirrors and glass in the full renderer too.
 

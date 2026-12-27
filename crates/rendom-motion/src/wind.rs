@@ -12,6 +12,8 @@ pub enum Preset {
     Breeze,
     WindyRidge,
     Storm,
+    RidgeGust,
+    DustDevil,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -116,6 +118,28 @@ impl Preset {
             Self::Breeze => (2.5, 6.0, 0.30, 0.08, 0.17),
             Self::WindyRidge => (8.0, 9.0, 0.55, 0.15, 0.18),
             Self::Storm => (20.0, 15.0, 0.75, 0.25, 0.22),
+            Self::RidgeGust => (5.0, 7.0, 0.4, 0.09, 0.15),
+            Self::DustDevil => (1.3, 5.0, 0.15, 0.05, 0.1),
+        };
+        let sources = match self {
+            Self::RidgeGust => vec![Source::GustFront {
+                position: [-8.0, 0.0, 0.0],
+                direction: 0.0,
+                width: 3.0,
+                speed: 5.0,
+                strength: 8.0,
+            }],
+            Self::DustDevil => vec![Source::Vortex {
+                position: [0.0, 0.0, 1.8],
+                keys: Vec::new(),
+                axis: [0.0, 0.0, 1.0],
+                radius: 2.8,
+                height: 5.5,
+                spin: 24.0,
+                pull: 8.0,
+                lift: 12.0,
+            }],
+            _ => Vec::new(),
         };
         Settings {
             speed,
@@ -123,6 +147,7 @@ impl Preset {
             gust_strength,
             turbulence,
             height_exponent,
+            sources,
             ..Settings::default()
         }
     }
@@ -168,6 +193,17 @@ impl Settings {
             previous = key.at;
         }
         for source in &self.sources {
+            if let Source::GustFront { position, direction, width, speed, strength } = source {
+                if !position.iter().all(|v| v.is_finite())
+                    || !direction.is_finite()
+                    || !(0.05..=10_000.0).contains(width)
+                    || !in_speed(*speed)
+                    || !in_speed(*strength)
+                {
+                    return Err("invalid wind gust front");
+                }
+                continue;
+            }
             let Source::Vortex {
                 position,
                 keys,
@@ -182,7 +218,7 @@ impl Settings {
                 return Err(match source {
                     Source::ObstacleEddies { .. } => "wind obstacle eddies are not yet supported",
                     Source::Wake { .. } => "wind wakes are not yet supported",
-                    _ => "wind gust fronts are not yet supported",
+                    _ => unreachable!(),
                 });
             };
             let finite_place = |p: &Vec3| p.iter().all(|v| v.is_finite());
@@ -271,6 +307,7 @@ pub struct Field {
     pub spans: Vec<Span>,
     before: Span,
     vortices: Vec<Vortex>,
+    fronts: Vec<Front>,
 }
 
 fn way(degrees: f32) -> Vec3 {
@@ -351,11 +388,13 @@ impl Field {
             .iter()
             .filter_map(Vortex::from_source)
             .collect();
+        let fronts = settings.sources.iter().filter_map(Front::from_source).collect();
         Ok(Self {
             settings,
             spans,
             before,
             vortices,
+            fronts,
         })
     }
 
@@ -381,6 +420,14 @@ impl Field {
 
     pub fn vortex_samples(&self, time: f32) -> impl Iterator<Item = VortexSample> + '_ {
         self.vortices.iter().map(move |v| v.at(time))
+    }
+
+    pub fn source_samples(&self, time: f32) -> impl Iterator<Item = VortexSample> + '_ {
+        self.vortex_samples(time).chain(self.fronts.iter().map(move |front| front.at(time)))
+    }
+
+    pub fn has_sources(&self) -> bool {
+        !self.vortices.is_empty() || !self.fronts.is_empty()
     }
 
     /// The velocity of the air at a point in metres, at film time in seconds.
@@ -419,7 +466,46 @@ impl Field {
         for vortex in &self.vortices {
             velocity = add(velocity, vortex.velocity(place, time, above_ground));
         }
+        for front in &self.fronts {
+            let across = dot(sub(place, front.center(time)), front.way) / front.width;
+            let high = above_ground / (0.6 * front.width);
+            let ridge = (1.0 - across * across).max(0.0);
+            let roof = (1.0 - high).max(0.0);
+            let along = ridge * ridge * roof * (1.0 - 3.0 * high);
+            let up = (4.0 * 0.6) * across * ridge * high * roof * roof;
+            velocity = add(velocity, scale(add(scale(front.way, along), [0.0, 0.0, up]), front.strength));
+        }
         velocity
+    }
+}
+
+struct Front {
+    position: Vec3,
+    way: Vec3,
+    width: f32,
+    speed: f32,
+    strength: f32,
+}
+
+impl Front {
+    fn from_source(source: &Source) -> Option<Self> {
+        let Source::GustFront { position, direction, width, speed, strength } = *source else {
+            return None;
+        };
+        Some(Self { position, way: way(direction), width, speed, strength })
+    }
+
+    fn center(&self, time: f32) -> Vec3 {
+        add(self.position, scale(self.way, self.speed * time))
+    }
+
+    fn at(&self, time: f32) -> VortexSample {
+        let [x, y, z] = self.center(time);
+        VortexSample {
+            position_radius: [x, y, z, self.width],
+            axis_height: [self.way[0], self.way[1], 0.0, 0.6 * self.width],
+            speeds: [self.strength, 0.0, 0.0, 1.0],
+        }
     }
 }
 

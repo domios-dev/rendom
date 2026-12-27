@@ -27,3 +27,33 @@ PuffOut puff(PuffIn my)
     to.radius = my.radius * sqrt(min(age / 0.12, 1.0)) * (0.45 + 0.55 * age / (age + my.brake)) * sqrt(left);
     return to;
 }
+
+#ifdef POINT_AIR
+PuffOut puffInAir(PuffIn my, StructuredBuffer<float4> history, AirHistory info)
+{
+    PuffOut to = { my.rest_place, 0.0 };
+    int64_t birth = int64_t(my.at) + int64_t(my.born);
+    int64_t since = int64_t(my.tick) - birth;
+    int64_t whole = int64_t(float(my.life) * my.lasts);
+    if (since <= 0 || since >= whole) return to;
+    float age = float(since) / TICKS_PER_SECOND, part = float(since) / float(whole);
+    float3 place = puffFlight(my.rest_place, my.throw, age, my.force, my.brake, my.sink);
+    if (info.samples != 0)
+        place += airHistoryAt(history, info, my.row, my.tick);
+    else if (my.carry != 0.0)
+    {
+        float time = float(my.tick) / TICKS_PER_SECOND;
+        float begin = float(birth) / TICKS_PER_SECOND;
+        WindSpan span = airSpan(airSpans, airClock.spanCount, time);
+        float height = airHeight(place, airClock);
+        float3 travel = airTravel(time, span) - airTravel(begin, airSpan(airSpans, airClock.spanCount, begin));
+        float3 local = airVelocity(place + travel * (height * my.carry), time, airClock, span, airSources, 0)
+                     - airMean(time, span) * height;
+        place += (travel * height + local * min(age, 0.45)) * my.carry;
+    }
+    to.place = place;
+    to.radius = my.radius * sqrt(min(age / 0.12, 1.0))
+              * (0.45 + 0.55 * age / (age + my.brake)) * sqrt(1.0 - part);
+    return to;
+}
+#endif
