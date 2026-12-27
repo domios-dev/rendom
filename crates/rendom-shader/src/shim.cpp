@@ -127,6 +127,7 @@ struct Request {
     size_t defineCount;
     int optimize;
     int debug;
+    int stage;
     void* user;
     Load load;
     Emit emit;
@@ -180,7 +181,10 @@ static int compile(void* global, const Request* r) {
     note();
     if (!m) return fail("read the source");
     ComPtr<slang::IEntryPoint> entry;
-    m->findAndCheckEntryPoint(r->entry, SLANG_STAGE_COMPUTE, entry.writeRef(), diag.writeRef());
+    SlangStage stage = r->stage == 1 ? SLANG_STAGE_VERTEX
+                     : r->stage == 2 ? SLANG_STAGE_FRAGMENT
+                                     : SLANG_STAGE_COMPUTE;
+    m->findAndCheckEntryPoint(r->entry, stage, entry.writeRef(), diag.writeRef());
     note();
     if (!entry) return fail("find the entry point");
     slang::IComponentType* parts[] = {m, entry};

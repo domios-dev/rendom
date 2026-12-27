@@ -421,7 +421,8 @@ impl Core {
                 .variable_pointers(true)
                 .variable_pointers_storage_buffer(true)
                 .storage_push_constant16(true)
-                .storage_buffer16_bit_access(true);
+                .storage_buffer16_bit_access(true)
+                .shader_draw_parameters(true);
             let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
                 .buffer_device_address(true)
                 .host_query_reset(true)
@@ -435,7 +436,8 @@ impl Core {
                 .storage_buffer8_bit_access(true);
             let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
                 .synchronization2(true)
-                .maintenance4(true);
+                .maintenance4(true)
+                .dynamic_rendering(true);
             let mut fa = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default()
                 .acceleration_structure(true);
             let mut fq = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
@@ -443,6 +445,7 @@ impl Core {
                 vk::PhysicalDeviceFeatures::default()
                     .shader_int64(true)
                     .shader_int16(true)
+                    .geometry_shader(true)
                     .shader_storage_image_read_without_format(true)
                     .shader_storage_image_write_without_format(true),
             );

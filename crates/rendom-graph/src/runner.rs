@@ -1,7 +1,8 @@
 use crate::costs::{Costs, Size, plan};
-use crate::graph::{Graph, Id, Input, Readback, Resource, Work};
+use crate::graph::{Graph, Id, Input, Readback, RenderGeometry, Resource, Work};
 use rendom_gpu::{
-    Binding, Buffer, Bytes, Commands, Device, Error, Image, Memory, Result, Speed, Submission,
+    Binding, Buffer, Bytes, ColorAttachment, Commands, DepthAttachment, Device, DrawCall,
+    DrawGeometry, Error, Image, Memory, Result, Speed, Submission,
 };
 use serde::Serialize;
 use std::collections::VecDeque;
@@ -562,7 +563,9 @@ impl Runner {
             let c = list.open(&self.gpu)?;
             match &real[at] {
                 Real::Buffer(b) => c.fill(b, f32::NAN.to_bits())?,
-                Real::Image(i) => c.clear(i, [f32::NAN; 4]),
+                Real::Image(i) if i.desc().samples <= 1 && !i.desc().format.is_depth() => {
+                    c.clear(i, [f32::NAN; 4])
+                }
                 _ => {}
             }
         }
@@ -687,6 +690,98 @@ impl Runner {
         };
         match work {
             Work::Dispatch { .. } => {}
+            Work::Render {
+                width,
+                height,
+                colors,
+                depth,
+                draws,
+            } => {
+                let image = |id: Id| {
+                    if let Real::Image(i) = &real[id.index as usize] {
+                        Ok(i.clone())
+                    } else {
+                        Err(kind_error(g, id))
+                    }
+                };
+                let color_atts: Vec<ColorAttachment> = colors
+                    .iter()
+                    .map(|c| {
+                        Ok(ColorAttachment {
+                            image: image(c.image)?,
+                            clear: c.clear,
+                            store: c.store,
+                        })
+                    })
+                    .collect::<Result<_>>()?;
+                let depth_att = depth
+                    .as_ref()
+                    .map(|d| {
+                        Ok(DepthAttachment {
+                            image: image(d.image)?,
+                            clear: d.clear,
+                            store: d.store,
+                        })
+                    })
+                    .transpose()?;
+                let draw_calls: Vec<DrawCall> = draws
+                    .iter()
+                    .map(|d| {
+                        let bindings = d
+                            .inputs
+                            .iter()
+                            .map(|(n, i)| {
+                                Ok((
+                                    n.clone(),
+                                    match i {
+                                        Input::Value(v) => v.clone(),
+                                        Input::Resource(id) => match &real[id.index as usize] {
+                                            Real::Buffer(b) => Binding::Buffer(b.clone()),
+                                            Real::Image(i) => Binding::Image(i.clone()),
+                                            Real::Accel(a) => Binding::Accel(a.clone()),
+                                            Real::None => return Err(kind_error(g, *id)),
+                                        },
+                                    },
+                                ))
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        let geometry = match &d.geometry {
+                            RenderGeometry::Indexed {
+                                index_buffer,
+                                index_offset,
+                                index_count,
+                                vertex_offset,
+                                instance_count,
+                                first_instance,
+                            } => DrawGeometry::Indexed {
+                                index_buffer: buffer(*index_buffer)?.clone(),
+                                index_offset: *index_offset,
+                                index_count: *index_count,
+                                vertex_offset: *vertex_offset,
+                                instance_count: *instance_count,
+                                first_instance: *first_instance,
+                            },
+                            RenderGeometry::Direct {
+                                vertex_count,
+                                instance_count,
+                                first_vertex,
+                                first_instance,
+                            } => DrawGeometry::Direct {
+                                vertex_count: *vertex_count,
+                                instance_count: *instance_count,
+                                first_vertex: *first_vertex,
+                                first_instance: *first_instance,
+                            },
+                        };
+                        Ok(DrawCall {
+                            pipeline: d.pipeline.clone(),
+                            bindings,
+                            geometry,
+                        })
+                    })
+                    .collect::<Result<_>>()?;
+                c.render_pass(*width, *height, &color_atts, depth_att.as_ref(), &draw_calls)?;
+            }
             Work::Build { accel, instances } => {
                 let Real::Accel(a) = &real[accel.index as usize] else {
                     return Err(kind_error(g, *accel));
@@ -695,6 +790,12 @@ impl Runner {
                     .map(|(b, n)| buffer(b).map(|b| (b, n)))
                     .transpose()?;
                 c.build(a, instances)?;
+            }
+            Work::Refit { accel } => {
+                let Real::Accel(a) = &real[accel.index as usize] else {
+                    return Err(kind_error(g, *accel));
+                };
+                c.refit(a)?;
             }
             Work::Fill { buffer: b, value } => c.fill(buffer(*b)?, *value)?,
             Work::Clear { image, colour } => {

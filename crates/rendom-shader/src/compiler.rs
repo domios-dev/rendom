@@ -61,12 +61,22 @@ pub enum Optimize {
     High,
 }
 
-/// One compute shader to be compiled: a file or a generated text, an entry point, and settings.
+/// Which pipeline stage a shader entry point targets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Stage {
+    #[default]
+    Compute,
+    Vertex,
+    Fragment,
+}
+
+/// One shader to be compiled: a file or a generated text, an entry point, stage, and settings.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ShaderSource {
     path: String,
     text: Option<Arc<str>>,
     entry: String,
+    stage: Stage,
     defines: Vec<(String, String)>,
     dirs: Vec<String>,
     files: BTreeMap<String, FileText>,
@@ -91,6 +101,7 @@ impl ShaderSource {
             path,
             text,
             entry: "main".into(),
+            stage: Stage::Compute,
             defines: vec![],
             dirs: vec![],
             files: BTreeMap::new(),
@@ -102,6 +113,12 @@ impl ShaderSource {
     /// The function to run; `main` when not given.
     pub fn entry(mut self, name: &str) -> Self {
         self.entry = name.into();
+        self
+    }
+
+    /// Which pipeline stage to compile (`Stage::Compute` by default).
+    pub fn stage(mut self, stage: Stage) -> Self {
+        self.stage = stage;
         self
     }
 
@@ -280,6 +297,12 @@ impl Compiler {
             .flat_map(|(n, v)| [&b"define"[..], n.as_bytes(), v.as_bytes()]);
         let theirs = own.iter().flat_map(|t| [&b"includes"[..], t.as_bytes()]);
         let options = [s.optimize as u8, s.debug as u8];
+        let stage_tag: &[u8] = match s.stage {
+            Stage::Compute => &[],
+            Stage::Vertex => b"stage:vert",
+            Stage::Fragment => b"stage:frag",
+        };
+        let extra = (!stage_tag.is_empty()).then_some(stage_tag);
         cache::hash(
             [
                 &b"rendom shader 6"[..],
@@ -291,7 +314,8 @@ impl Compiler {
             .into_iter()
             .chain(dirs)
             .chain(defines)
-            .chain(theirs),
+            .chain(theirs)
+            .chain(extra),
         )
     }
 
@@ -363,6 +387,11 @@ impl Compiler {
                 Optimize::High => 2,
             },
             debug: if s.debug { 2 } else { 0 },
+            stage: match s.stage {
+                Stage::Compute => 0,
+                Stage::Vertex => 1,
+                Stage::Fragment => 2,
+            },
         };
         let (ok, out) = slang::compile(&input, &mut |path| {
             let bytes = read(path);
@@ -376,7 +405,7 @@ impl Compiler {
         if !ok {
             return Err(failure(s, &out.failure, &out.diagnostics, diagnostics));
         }
-        let layout = Layout::read(&out.reflection, &s.entry, &s.path)?;
+        let layout = Layout::read(&out.reflection, &s.entry, &s.path, s.stage)?;
         let spirv = keep_infinities(&out.spirv).ok_or_else(|| {
             Error::new(
                 "shader.spirv",

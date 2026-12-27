@@ -10,7 +10,7 @@ use rendom_core::{
     Error, Failure, Name, PieceNow, PieceRest, Ray, Strikes, TICKS_PER_SECOND, Tick,
 };
 use rendom_gpu::{Buffer, Format, ImageDesc, Kernel};
-use rendom_graph::{BufferId, Graph, Id, PassBuilder};
+use rendom_graph::{BufferId, Graph, Id, ImageId, PassBuilder};
 use rendom_scene::{FrameState, Look as SceneLook, Object, Scene};
 use rendom_shader::ShaderSource;
 use rendom_shading::params;
@@ -2475,6 +2475,306 @@ impl<'a> Look<'a> {
             share,
         })
     }
+
+    /// Shader sources for the fast rasterizer's tile-masked primary (`EDGE_PASS=0`) and compact edge (`EDGE_PASS=1`)
+    /// surface passes, one entry per active material family in this scene.
+    pub fn fast_surface_sources(&self, template: ShaderSource) -> Result<Vec<FastSurfaceSpec>, Error> {
+        let copy_bits = self.film.scene.copy_bits();
+        let shapes = u32::from(!self.faces.all.is_empty());
+        let skins = asks_for_skins(self.film.scene);
+        let mut base = with_library(template);
+        if copy_bits != 0 {
+            base = base.define("COPY_BITS", copy_bits);
+        }
+        let mut out = Vec::with_capacity(self.surfaces.len());
+        for &(f, _) in &self.surfaces {
+            let mut s = base
+                .clone()
+                .define("FAMILY", f.part())
+                .define("SHAPES", shapes);
+            if !matches!(f, Family::Film(_)) {
+                s = s.define("FAMILY_NUMBER", format!("{}u", f.number()));
+            }
+            if skins {
+                s = s.define("MESHES", 1);
+            }
+            let film_index = if let Family::Film(i) = f {
+                let look = &self.film.scene.looks[&self.film_looks[i as usize]];
+                let file = look.surface.as_deref().unwrap_or_default();
+                let path = self.film.folder.join(file);
+                if !path.is_file() {
+                    return Err(Error::new(
+                        Failure::NotFound,
+                        "look.no_shader",
+                        format!("the scene names \"{file}\", but {} is not there", path.display()),
+                        "write the file, or correct its name; it is relative to the scene file",
+                    ));
+                }
+                let names = (self.film.names)(self.film.scene, Some(look), &path, self.film.folder)?;
+                s = s
+                    .with_file("film_surface.slang", include(&path))
+                    .with_file("names.slang", names.text)
+                    .include_dir(path.parent().unwrap_or(self.film.folder));
+                Some(i)
+            } else {
+                None
+            };
+            out.push(FastSurfaceSpec {
+                family: f.number(),
+                pass: f.pass(),
+                is_plain: f == Family::Plain,
+                film_index,
+                primary: s.clone().define("EDGE_PASS", 0),
+                edge: s.define("EDGE_PASS", 1),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Shader sources for the fast rasterizer's fused shade+RT shadow+fog passes (`[primary, edge]`).
+    pub fn fast_shade_sources(&self, template: ShaderSource) -> Result<[ShaderSource; 2], Error> {
+        let scene = self.film.scene;
+        let copy_bits = scene.copy_bits();
+        let shapes = u32::from(!self.faces.all.is_empty());
+        let mut s = with_library(template)
+            .define("SHAFTS", u32::from(has_shafts(scene)))
+            .define("SHAPES", shapes)
+            .define("FILM_LIGHT", u32::from(scene.film.light.is_some()))
+            .define("FILM_AIR", u32::from(scene.film.air.is_some()));
+        if copy_bits != 0 {
+            s = s.define("COPY_BITS", copy_bits);
+        }
+        let mut names_text: Option<Arc<str>> = None;
+        if let Some(file) = &scene.film.light {
+            let path = self.film.folder.join(file);
+            if !path.is_file() {
+                return Err(Error::new(
+                    Failure::NotFound,
+                    "look.no_shader",
+                    format!("the scene names \"{file}\", but {} is not there", path.display()),
+                    "write the file, or correct its name; it is relative to the scene file",
+                ));
+            }
+            let names = (self.film.names)(scene, None, &path, self.film.folder)?;
+            names_text = Some(names.text);
+            s = s
+                .with_file("film_light.slang", include(&path))
+                .include_dir(path.parent().unwrap_or(self.film.folder));
+        }
+        if let Some(file) = &scene.film.air {
+            let path = self.film.folder.join(file);
+            if !path.is_file() {
+                return Err(Error::new(
+                    Failure::NotFound,
+                    "look.no_shader",
+                    format!("the scene names \"{file}\", but {} is not there", path.display()),
+                    "write the file, or correct its name; it is relative to the scene file",
+                ));
+            }
+            let names = (self.film.names)(scene, None, &path, self.film.folder)?;
+            if names_text.is_none() {
+                names_text = Some(names.text);
+            }
+            s = s
+                .with_file("film_air.slang", include(&path))
+                .include_dir(path.parent().unwrap_or(self.film.folder));
+        }
+        if let Some(text) = names_text {
+            s = s.with_file("names.slang", text);
+        }
+        Ok([s.clone().define("EDGE_PASS", 0), s.define("EDGE_PASS", 1)])
+    }
+
+    /// Uploads all look/lamp/post buffers and builds the lamp & cluster tables for one fast-rasterized frame.
+    pub fn fast_stage(&self, g: &mut Graph, m: &Moment, rest: BufferId) -> Result<FastStage, Error> {
+        let v = self.values(g, m)?;
+        let frame = self.frame_of(&v, m, false);
+        let count = v.places.len().max(1) as u64;
+        let lamps = g.temp_buffer("lamps", LAMP * count);
+        let briefs = g.temp_buffer("briefs of lamps", BRIEF * count);
+        let clusters = g.temp_buffer(
+            "clusters of lamps",
+            size_of::<Cluster>() as u64 * v.clusters.len().max(1) as u64,
+        );
+        if v.places.is_empty() {
+            g.fill(lamps, 0);
+            g.fill(briefs, 0);
+            g.fill(clusters, 0);
+        } else {
+            let at = list_lamps(g, &v.places);
+            let balls = list(g, "cluster places", &v.clusters);
+            Bind::new(g, "lamps", &self.ours.lamps)
+                .constants("frame", &frame)
+                .read("places", at)
+                .read("panes", v.slots[&3])
+                .read("screens", v.screens)
+                .read("texels", v.texels)
+                .write("lamps", lamps)
+                .write("briefs", briefs)
+                .threads([frame.lamps, 1]);
+            Bind::new(g, "lamps", &self.ours.clusters)
+                .constants("frame", &frame)
+                .read("cluster_places", balls)
+                .read("briefs", briefs)
+                .write("clusters", clusters)
+                .threads([frame.clusters, 1]);
+        }
+        let post = list(g, "post", &[self.finish_values(m.state)?.0]);
+        let copies = self.copies.as_ref().map_or(rest, |c| g.buffer(c));
+        let mesh_skin_buffers = self
+            .meshes
+            .buffers
+            .iter()
+            .map(|(name, buffer)| (*name, g.buffer(buffer)))
+            .collect();
+        let foggy = v.foggy() || self.film.scene.film.air.is_some();
+        Ok(FastStage {
+            frame,
+            stage: v.stage,
+            named: v.named,
+            part_named: v.part_named,
+            mesh_looks: v.mesh_looks,
+            slots: [v.slots[&0], v.slots[&1], v.slots[&2], v.slots[&3], v.slots[&4]],
+            casts: v.casts,
+            screens: v.screens,
+            texels: v.texels,
+            spots: v.spots,
+            film: v.film,
+            film_air: v.film_air,
+            film_light: v.film_light,
+            shape_rows: v.shape_rows,
+            shape_faces: v.shape_faces,
+            lamps,
+            briefs,
+            clusters,
+            post,
+            copies,
+            mesh_skin_buffers,
+            foggy,
+        })
+    }
+
+    /// Runs the 3-ring bloom pyramid on `mean` (`Rgba32Float`), returning the three glow images and their resolution.
+    pub fn fast_bloom(
+        &self,
+        g: &mut Graph,
+        mean: ImageId,
+        post: BufferId,
+        size: [u32; 2],
+        frame: u32,
+    ) -> ([ImageId; 3], [u32; 2]) {
+        let rows = 480.min(size[1]);
+        let small = [
+            ((size[0] * rows) as f32 / size[1] as f32).round().max(1.0) as u32,
+            rows,
+        ];
+        let f = Finish {
+            size,
+            small,
+            frame,
+            share: 1.0,
+            way: 0,
+        };
+        let tiny = ImageDesc::new(small[0], small[1], Format::Rgba32Float);
+        let start = g.temp_image("small", tiny);
+        Bind::new(g, "bloom", &self.ours.small)
+            .constants("finish", &f)
+            .read("picture", mean)
+            .write("result", start)
+            .threads(small);
+        let mut glows = Vec::with_capacity(3);
+        for ring in 0..3 {
+            let (half, full) = (g.temp_image("blur", tiny), g.temp_image("glow", tiny));
+            for (way, from, to) in [(0, start, half), (1, half, full)] {
+                let f = Finish {
+                    way: ring * 2 + way,
+                    ..f
+                };
+                Bind::new(g, "bloom", &self.ours.blur)
+                    .constants("finish", &f)
+                    .read("post", post)
+                    .read("picture", from)
+                    .write("result", to)
+                    .threads(small);
+            }
+            glows.push(full);
+        }
+        ([glows[0], glows[1], glows[2]], small)
+    }
+
+    /// Runs the engine's float3 sRGB finish pass (`bloom + tone_curve + grain`) for 16-bit PNG / EXR output.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fast_finish_rgb32f(
+        &self,
+        g: &mut Graph,
+        mean: ImageId,
+        glows: [ImageId; 3],
+        post: BufferId,
+        size: [u32; 2],
+        small: [u32; 2],
+        frame: u32,
+    ) -> BufferId {
+        let f = Finish {
+            size,
+            small,
+            frame,
+            share: 1.0,
+            way: 0,
+        };
+        let out = g.temp_buffer("picture", 12 * u64::from(size[0] * size[1]));
+        Bind::new(g, "finish", &self.ours.last)
+            .constants("finish", &f)
+            .read("post", post)
+            .read("picture", mean)
+            .read("glow0", glows[0])
+            .read("glow1", glows[1])
+            .read("glow2", glows[2])
+            .write("result", out)
+            .threads(size);
+        out
+    }
+}
+
+/// One active material family for the fast rasterizer's surface evaluation passes.
+pub struct FastSurfaceSpec {
+    /// Family number (`Family::number()`).
+    pub family: u32,
+    /// Pass name for GPU profiling.
+    pub pass: &'static str,
+    /// True for `Family::Plain`, which is the first surface pass (writes `shown`).
+    pub is_plain: bool,
+    /// Index into `FastStage::film` when this family is a `material.film` look.
+    pub film_index: Option<u32>,
+    /// Tile-masked primary surface shader (`EDGE_PASS=0`).
+    pub primary: ShaderSource,
+    /// Compact edge surface shader (`EDGE_PASS=1`).
+    pub edge: ShaderSource,
+}
+
+/// All per-frame look buffers needed by the fast rasterizer + RT shadow/bounce path.
+pub struct FastStage {
+    pub frame: LookFrame,
+    pub stage: BufferId,
+    pub named: BufferId,
+    pub part_named: BufferId,
+    pub mesh_looks: BufferId,
+    pub slots: [BufferId; 5],
+    pub casts: BufferId,
+    pub screens: BufferId,
+    pub texels: BufferId,
+    pub spots: BufferId,
+    pub film: BTreeMap<u32, BufferId>,
+    pub film_air: BufferId,
+    pub film_light: BufferId,
+    pub shape_rows: BufferId,
+    pub shape_faces: BufferId,
+    pub lamps: BufferId,
+    pub briefs: BufferId,
+    pub clusters: BufferId,
+    pub post: BufferId,
+    pub copies: BufferId,
+    pub mesh_skin_buffers: Vec<(&'static str, BufferId)>,
+    pub foggy: bool,
 }
 
 pub(crate) fn finish_values(

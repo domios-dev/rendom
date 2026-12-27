@@ -30,6 +30,8 @@ pub enum Way {
     Clay,
     /// Clay with the colours of the film: its `bands`, and one key light with shadow.
     Raw,
+    /// Hardware Vulkan 1.3 dynamic-rendering 4x MSAA rasterizer + 1-ray RT shadow/bounce stylized path.
+    Fast,
 }
 
 impl Way {
@@ -65,24 +67,29 @@ impl Quality {
     pub const CLAY: &str = "clay";
     /// The one a finished film is drawn with.
     pub const FILM: &str = "final";
+    /// Hardware 4x MSAA rasterizer + 1-ray RT shadow/bounce fast stylized path (full resolution).
+    pub const FAST: &str = "fast";
+    /// Hardware 4x MSAA rasterizer + 1-ray RT shadow/bounce fast stylized path (half resolution).
+    pub const FAST_HALF: &str = "fast_half";
 
     /// All names, from the quickest to the best.
     pub const NAMES: [&str; 5] = ["clay", "raw", "draft", "look", "final"];
 
-    /// The named settings of the command line: `clay`, `raw`, `draft`, `look` and `final`. The sample
-    /// counts are first values, to be set by the tower proof.
+    /// The named settings of the command line: `clay`, `raw`, `draft`, `look`, `final`, plus `fast` and `fast_half`.
     pub fn named(name: &str) -> Result<Self, Error> {
         let (size, samples, file) = match name {
             "clay" | "raw" => ([540, 960], 4, FileFormat::Png8Fast),
             "draft" => ([540, 960], 32, FileFormat::Png8Fast),
             "look" => ([1080, 1920], 64, FileFormat::Png16Small),
             "final" => ([1080, 1920], 32, FileFormat::Png16Small),
+            "fast" => ([1080, 1920], 4, FileFormat::Png8Fast),
+            "fast_half" => ([540, 960], 4, FileFormat::Png8Fast),
             _ => {
                 return Err(Error::new(
                     Failure::Usage,
                     "quality.unknown",
                     format!("no quality \"{name}\""),
-                    format!("use {}", Self::NAMES.join(", ")),
+                    format!("use {}, fast, fast_half", Self::NAMES.join(", ")),
                 ));
             }
         };
@@ -95,6 +102,7 @@ impl Quality {
             way: match name {
                 "clay" => Way::Clay,
                 "raw" => Way::Raw,
+                "fast" | "fast_half" => Way::Fast,
                 _ => Way::Full,
             },
         })

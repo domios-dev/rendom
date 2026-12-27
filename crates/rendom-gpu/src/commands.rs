@@ -1,7 +1,8 @@
 use crate::accel::{AccelInner, Kind};
 use crate::device::{Core, Fault, lock};
+use crate::graphics::GraphicsPipelineInner;
 use crate::kernel::{KernelInner, descriptor};
-use crate::memory::{BufferInner, ImageInner, Memory, Touched, Use, WHOLE};
+use crate::memory::{BufferInner, ImageInner, Memory, Touched, Use, WHOLE, WRITES};
 use crate::{Accel, Buffer, Device, Error, Image, Kernel, Result};
 use ash::vk;
 use rendom_shader::ParamKind;
@@ -34,7 +35,7 @@ const QUERIES: u32 = 2048;
 const ARENA: u64 = 256 << 10;
 
 /// What a list uses, kept until the card has finished it.
-enum Held {
+pub(crate) enum Held {
     Buffer(Use),
     Image {
         image: Arc<ImageInner>,
@@ -43,13 +44,14 @@ enum Held {
     },
     Accel(Arc<AccelInner>),
     Kernel(#[expect(dead_code, reason = "only kept alive")] Arc<KernelInner>),
+    GraphicsPipeline(#[expect(dead_code, reason = "only kept alive")] Arc<GraphicsPipelineInner>),
 }
 
 /// A list of work for the card. Whatever a command touches is waited for as needed: nobody writes a barrier.
 /// The order of the commands is the order of the work. A command that fails leaves the list as it was. Submit lists in
 /// the order in which they were filled; one that is dropped instead takes back what it was going to do.
 pub struct Commands {
-    core: Arc<Core>,
+    pub(crate) core: Arc<Core>,
     pool: vk::CommandPool,
     pub(crate) cb: vk::CommandBuffer,
     queries: vk::QueryPool,
@@ -58,7 +60,7 @@ pub struct Commands {
     used_pools: usize,
     arena: Vec<BufferInner>,
     arena_at: (usize, u64),
-    keep: Vec<Held>,
+    pub(crate) keep: Vec<Held>,
     waits: Vec<crate::memory::Barrier>,
     images: Vec<vk::ImageMemoryBarrier2<'static>>,
 }
@@ -292,7 +294,7 @@ impl Commands {
 
     /// Keeps the buffer until the list is finished. The one thing about a buffer that can fail, so commands do it for
     /// all their buffers before they change anything.
-    fn hold(&mut self, b: &Buffer, write: bool) -> Result<()> {
+    pub(crate) fn hold(&mut self, b: &Buffer, write: bool) -> Result<()> {
         self.keep.push(Held::Buffer(Use::new(b, write)?));
         Ok(())
     }
@@ -300,36 +302,65 @@ impl Commands {
     fn touch(&mut self, t: &Mutex<Touched>, stage: S, access: A, write: bool) {
         self.waits.extend(lock(t).touch(stage, access, write));
     }
-    fn touch_buffer(&mut self, b: &Buffer, stage: S, access: A, write: bool) {
+    pub(crate) fn touch_buffer(&mut self, b: &Buffer, stage: S, access: A, write: bool) {
         self.touch(&b.0.touched, stage, access, write);
     }
-    fn touch_image(&mut self, i: &Image, stage: S, access: A, write: bool) {
-        // One layout for everything: all uses are compute or copies, and this card has nothing to gain from others.
-        let first = !std::mem::replace(&mut lock(&i.0.touched).ready, true);
-        if first {
+    pub(crate) fn touch_image_layout(
+        &mut self,
+        i: &Image,
+        stage: S,
+        access: A,
+        write: bool,
+        new_layout: vk::ImageLayout,
+    ) {
+        let mut t = lock(&i.0.touched);
+        let old_layout = t.layout;
+        let first = !std::mem::replace(&mut t.ready, true);
+        if old_layout != new_layout {
+            let (src_stage, src_access) = if old_layout == vk::ImageLayout::UNDEFINED {
+                (S::NONE, A::NONE)
+            } else {
+                (t.write.0 | t.read.0, t.write.1)
+            };
+            let range = vk::ImageSubresourceRange {
+                aspect_mask: i.0.desc.format.aspect(),
+                ..WHOLE
+            };
             self.images.push(
                 vk::ImageMemoryBarrier2::default()
-                    .src_stage_mask(S::NONE)
+                    .src_stage_mask(src_stage)
+                    .src_access_mask(src_access)
                     .dst_stage_mask(stage)
                     .dst_access_mask(access)
-                    .old_layout(vk::ImageLayout::UNDEFINED)
-                    .new_layout(vk::ImageLayout::GENERAL)
+                    .old_layout(old_layout)
+                    .new_layout(new_layout)
                     .image(i.0.image)
-                    .subresource_range(WHOLE)
+                    .subresource_range(range)
                     .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED),
             );
+            t.layout = new_layout;
+            if write {
+                t.write = (stage, access & WRITES);
+                t.read = Default::default();
+                t.filled = true;
+            } else {
+                t.write = (stage, A::NONE);
+                t.read = (stage, access);
+            }
+        } else {
+            self.waits.extend(t.touch(stage, access, write));
         }
-        self.touch(&i.0.touched, stage, access, write);
-        if first && !write {
-            lock(&i.0.touched).arrived(stage);
-        }
+        drop(t);
         self.keep.push(Held::Image {
             image: i.0.clone(),
             first,
         });
     }
-    fn touch_accel(&mut self, a: &Accel, stage: S, access: A, write: bool) {
+    fn touch_image(&mut self, i: &Image, stage: S, access: A, write: bool) {
+        self.touch_image_layout(i, stage, access, write, vk::ImageLayout::GENERAL);
+    }
+    pub(crate) fn touch_accel(&mut self, a: &Accel, stage: S, access: A, write: bool) {
         self.touch(&a.0.touched, stage, access, write);
         if let Kind::Instances { shapes, .. } = &a.0.kind {
             for s in shapes {
@@ -344,7 +375,7 @@ impl Commands {
         self.keep.push(Held::Accel(a.0.clone()));
     }
 
-    fn flush(&mut self) {
+    pub(crate) fn flush(&mut self) {
         if self.waits.is_empty() && self.images.is_empty() {
             return;
         }
@@ -402,7 +433,7 @@ impl Commands {
     }
 
     /// Room in main memory that lives until this list is finished.
-    fn arena(&mut self, bytes: &[u8]) -> Result<(vk::Buffer, u64)> {
+    pub(crate) fn arena(&mut self, bytes: &[u8]) -> Result<(vk::Buffer, u64)> {
         let len = bytes.len() as u64;
         loop {
             let (i, at) = self.arena_at;
@@ -632,6 +663,15 @@ impl Commands {
 
     /// Builds a ray structure: a mesh without `instances`, a scene from a buffer of [`crate::Instance`] and their number.
     pub fn build(&mut self, a: &Accel, instances: Option<(&Buffer, u32)>) -> Result<()> {
+        self.build_inner(a, instances, false)
+    }
+
+    /// Updates (refits) a dynamic mesh ray structure in-place after its vertices moved with unchanged topology.
+    pub fn refit(&mut self, a: &Accel) -> Result<()> {
+        self.build_inner(a, None, true)
+    }
+
+    fn build_inner(&mut self, a: &Accel, instances: Option<(&Buffer, u32)>, update: bool) -> Result<()> {
         let wrong = |m: String, next: &str| Err(Error::new("gpu.accel_build", m, next));
         let build = S::ACCELERATION_STRUCTURE_BUILD_KHR;
         let (input, count) = match (&a.0.kind, instances) {
@@ -706,15 +746,22 @@ impl Commands {
             .unzip();
         let scratch = a.0.scratch.as_ref().expect("only a packed one has none").addr;
         let scratch = scratch.next_multiple_of(self.core.scratch_align);
-        let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+        let mut info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
             .ty(a.0.kind.ty())
             .flags(a.0.kind.flags())
-            .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
+            .mode(if update {
+                vk::BuildAccelerationStructureModeKHR::UPDATE
+            } else {
+                vk::BuildAccelerationStructureModeKHR::BUILD
+            })
             .geometries(&g)
             .dst_acceleration_structure(a.0.handle)
             .scratch_data(vk::DeviceOrHostAddressKHR {
                 device_address: scratch,
             });
+        if update {
+            info = info.src_acceleration_structure(a.0.handle);
+        }
         unsafe {
             self.core.accel.cmd_build_acceleration_structures(
                 self.cb,
@@ -766,7 +813,7 @@ impl Commands {
         unsafe { self.core.accel.cmd_copy_acceleration_structure(self.cb, &info) };
     }
 
-    fn descriptor_set(&mut self, layout: vk::DescriptorSetLayout) -> Result<vk::DescriptorSet> {
+    pub(crate) fn descriptor_set(&mut self, layout: vk::DescriptorSetLayout) -> Result<vk::DescriptorSet> {
         use vk::DescriptorType as D;
         let core = self.core.clone();
         let err = |r| core.error("make room for the inputs of a pass", r);
@@ -961,7 +1008,12 @@ impl Commands {
                 }
                 (ParamKind::Image | ParamKind::Texture, Binding::Image(i)) => {
                     let storage = p.kind == ParamKind::Image;
-                    self.touch_image(
+                    let layout = if !storage && (i.desc().samples > 1 || i.desc().format.is_depth()) {
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                    } else {
+                        vk::ImageLayout::GENERAL
+                    };
+                    self.touch_image_layout(
                         i,
                         stage,
                         if storage {
@@ -970,11 +1022,12 @@ impl Commands {
                             A::SHADER_SAMPLED_READ
                         },
                         storage,
+                        layout,
                     );
                     done(write.image_info(&[vk::DescriptorImageInfo {
                         sampler: vk::Sampler::null(),
                         image_view: i.0.view,
-                        image_layout: vk::ImageLayout::GENERAL,
+                        image_layout: layout,
                     }]));
                 }
                 (ParamKind::Sampler, Binding::Sampler(f)) => {
@@ -1040,6 +1093,7 @@ impl Drop for Commands {
                     t.doubt();
                     if *first {
                         (t.ready, t.filled) = (false, false);
+                        t.layout = vk::ImageLayout::UNDEFINED;
                     }
                 }
                 Held::Accel(a) => {
@@ -1048,7 +1102,7 @@ impl Drop for Commands {
                         shapes.iter().for_each(|s| lock(&s.0.touched).doubt());
                     }
                 }
-                Held::Kernel(_) => {}
+                Held::Kernel(_) | Held::GraphicsPipeline(_) => {}
             }
         }
         unsafe {

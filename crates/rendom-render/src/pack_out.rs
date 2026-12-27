@@ -59,6 +59,10 @@ impl PackOutput {
         }
     }
 
+    pub fn mode(&self) -> PictureOut {
+        self.mode
+    }
+
     pub fn set_mode(&mut self, mode: PictureOut, size: [u32; 2]) -> Result<(), Error> {
         match mode {
             PictureOut::Default => {}

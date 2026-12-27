@@ -811,6 +811,27 @@ impl Geometry {
     fn now(&self) -> &Now {
         self.now.as_ref().expect("begin comes before the rays")
     }
+
+    /// Enables fast-rasterizer acceleration mode (skinned BLAS refit + skip unused unlit TLAS).
+    pub fn set_fast_mode(&mut self, on: bool) {
+        let now = self.now.as_mut().expect("begin comes before set_fast_mode");
+        now.set_fast_mode(on);
+    }
+
+    /// Zero-copy GPU buffers and draw list for hardware visibility rasterization of the current frame.
+    pub fn raster_data(&self, passes: &mut Passes) -> rendom_geometry::RasterData {
+        self.now().raster_data(passes)
+    }
+
+    /// Are any meshes present in this geometry?
+    pub fn has_meshes(&self) -> bool {
+        self.own.has_meshes()
+    }
+
+    /// Do any meshes carry baked rest pattern coordinates?
+    pub fn has_mesh_patterns(&self) -> bool {
+        self.own.has_mesh_patterns()
+    }
 }
 
 /// The box around all objects that are parts of the field.

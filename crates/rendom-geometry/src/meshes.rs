@@ -244,8 +244,12 @@ pub(crate) struct Meshes {
     pub shapes: Vec<Accel>,
     /// What `meshes` holds at the end of the film.
     last: Vec<MeshRest>,
+    /// Triangle count (`solid + asked`) for each entry in `last`, for direct raster draws.
+    last_counts: Vec<u32>,
     /// The meshes that change by baked moments: their number, and from which tick on they are which of these.
-    changing: Vec<(usize, Vec<(Tick, MeshRest)>)>,
+    changing: Vec<(usize, Vec<(Tick, MeshRest, u32)>)>,
+    /// CPU copy of `mesh_of` (1-based entry index per row, 0 = not a mesh) for building raster draw lists.
+    of_cpu: Vec<u32>,
     cuts: Option<Cuts>,
     patterns: Option<Patterns>,
     /// Skinned actors and their shared bind-pose buffers, if any mesh carries a skeleton.
@@ -493,7 +497,8 @@ impl Meshes {
         let mut normals: Vec<u32> = Vec::new();
         let mut colours: Vec<u32> = Vec::new();
         let mut last: Vec<MeshRest> = Vec::new();
-        let mut changing: Vec<(usize, Vec<(Tick, MeshRest)>)> = Vec::new();
+        let mut last_counts: Vec<u32> = Vec::new();
+        let mut changing: Vec<(usize, Vec<(Tick, MeshRest, u32)>)> = Vec::new();
         let mut first_triangles: Vec<u32> = Vec::with_capacity(entries.len());
 
         let mut shared_skinned: Vec<SharedSkinned> = Vec::new();
@@ -560,6 +565,7 @@ impl Meshes {
                     asks: u32::from(solid < count),
                 };
                 last.push(rest);
+                last_counts.push(count);
                 first_triangles.push(shared.first_triangle);
                 shapes.push(blas.clone());
 
@@ -588,24 +594,38 @@ impl Meshes {
                 if coloured {
                     colours.extend(mesh.corners.iter().map(|corner| pack(corner.colour)));
                 }
-                let forms: Vec<MeshRest> = mesh
+                let forms: Vec<(MeshRest, u32)> = mesh
                     .forms()
                     .into_iter()
                     .zip(packed_iter.by_ref())
-                    .map(|([first, count, solid], shape)| MeshRest {
-                        shape: shape.address(),
-                        first_triangle: first_triangle + first,
-                        first_corner,
-                        size: size(mesh),
-                        first_colour,
-                        solid,
-                        asks: u32::from(solid < count),
+                    .map(|([first, count, solid], shape)| {
+                        (
+                            MeshRest {
+                                shape: shape.address(),
+                                first_triangle: first_triangle + first,
+                                first_corner,
+                                size: size(mesh),
+                                first_colour,
+                                solid,
+                                asks: u32::from(solid < count),
+                            },
+                            count,
+                        )
                     })
                     .collect();
-                last.push(*forms.last().expect("each mesh has a form"));
+                let &(end_rest, end_count) = forms.last().expect("each mesh has a form");
+                last.push(end_rest);
+                last_counts.push(end_count);
                 first_triangles.push(first_triangle);
                 if forms.len() > 1 {
-                    changing.push((number, mesh.ticks().into_iter().zip(forms).collect()));
+                    changing.push((
+                        number,
+                        mesh.ticks()
+                            .into_iter()
+                            .zip(forms)
+                            .map(|(tick, (rest, count))| (tick, rest, count))
+                            .collect(),
+                    ));
                 }
             }
         }
@@ -641,7 +661,9 @@ impl Meshes {
             ],
             shapes,
             last,
+            last_counts,
             changing,
+            of_cpu: of,
             cuts: Cuts::new(gpu, &entries, &first_triangles)?,
             patterns: Patterns::new(gpu, &entries)?,
             skinning,
@@ -712,10 +734,27 @@ impl Meshes {
         }
         let mut all = self.last.clone();
         for (number, forms) in &self.changing {
-            let before = forms.partition_point(|(from, _)| *from <= tick);
+            let before = forms.partition_point(|(from, ..)| *from <= tick);
             all[*number] = forms[before.saturating_sub(1)].1;
         }
         Some(bytemuck::cast_slice(&all).to_vec())
+    }
+
+    /// Raster draw info `(first_triangle, triangle_count, first_corner)` for `row` at `tick`,
+    /// or `None` if `row` is not a mesh.
+    pub fn draw_for_row(&self, row: u32, tick: Tick) -> Option<(u32, u32, u32)> {
+        let entry = *self.of_cpu.get(row as usize)?;
+        if entry == 0 {
+            return None;
+        }
+        let idx = (entry - 1) as usize;
+        if let Some((_, forms)) = self.changing.iter().find(|(n, _)| *n == idx) {
+            let before = forms.partition_point(|(from, ..)| *from <= tick);
+            let (_, rest, count) = forms[before.saturating_sub(1)];
+            return Some((rest.first_triangle, count, rest.first_corner));
+        }
+        let rest = self.last[idx];
+        Some((rest.first_triangle, self.last_counts[idx], rest.first_corner))
     }
 
     /// The structure of one static mesh, matched by `key` when available.

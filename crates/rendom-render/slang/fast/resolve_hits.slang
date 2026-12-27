@@ -1,0 +1,517 @@
+// Resolves 4x MSAA visibility buffer (Texture2DMS<uint2>) into exact 1x Hit/Ray/skins,
+// compacts 4x MSAA edge subsamples into a tight list, and records per-8x8-tile family bitmasks.
+#include "look.slang"
+#include "rest.slang"
+#if MESHES
+#include "mesh.slang"
+StructuredBuffer<uint3> mesh_triangles;
+StructuredBuffer<float3> mesh_corners;
+StructuredBuffer<uint> mesh_normals;
+StructuredBuffer<uint> mesh_colours;
+static const uint NO_COLOURS = 0xffffffffu;
+#if SKINS
+struct MeshSkin
+{
+    uint first_triangle;
+    uint first_uv;
+    uint first_part;
+    uint parts;
+};
+struct MeshPart { uint first; uint material; };
+StructuredBuffer<MeshSkin> mesh_skins;
+StructuredBuffer<MeshPart> mesh_parts;
+StructuredBuffer<Named> part_named;
+
+uint meshPartOf(uint row, uint triangle)
+{
+    MeshSkin s = mesh_skins[mesh_of[storedRow(row)] - 1];
+    triangle += meshOf(row).first_triangle - s.first_triangle;
+    uint low = 0, high = s.parts;
+    while (high - low > 1)
+    {
+        uint middle = (low + high) / 2;
+        if (mesh_parts[s.first_part + middle].first <= triangle) low = middle; else high = middle;
+    }
+    return low;
+}
+#endif
+#if PATTERNS
+StructuredBuffer<uint> mesh_pattern_first;
+StructuredBuffer<float3> mesh_patterns;
+static const uint NO_PATTERNS = 0xffffffffu;
+#endif
+#endif
+
+static const uint KIND_MESH  = 1u;
+static const uint KIND_BOX   = 2u;
+static const uint KIND_PLANE = 3u;
+static const uint EMPTY_VIS  = 0xffffffffu;
+
+// Standard Vulkan 4x MSAA sample locations within a pixel [0, 1]^2.
+static const float2 MSAA4[4] = {
+    float2(0.375, 0.125),
+    float2(0.875, 0.375),
+    float2(0.125, 0.625),
+    float2(0.625, 0.875)
+};
+
+struct PlaneRest
+{
+    float3 middle;
+    uint object;
+    float4 turn;
+    float3 size;
+    uint seen;
+};
+
+struct ResolveParams
+{
+    uint max_edges;
+    uint write_layers;
+    uint tiles_x;
+    uint _pad;
+};
+ConstantBuffer<ResolveParams> rparams;
+
+Texture2DMS<uint2> vis_ms;
+StructuredBuffer<PieceNow> now;
+StructuredBuffer<PlaneRest> planes;
+StructuredBuffer<Named> named;
+
+RWStructuredBuffer<Hit> hits;
+RWStructuredBuffer<Ray> rays;
+#if SKINS
+RWStructuredBuffer<uint2> skins;
+RWStructuredBuffer<uint2> edge_skins;
+#endif
+RWStructuredBuffer<uint4> msaa_meta;
+RWStructuredBuffer<uint2> tile_masks;
+RWStructuredBuffer<Hit> edge_hits;
+RWStructuredBuffer<Ray> edge_rays;
+RWStructuredBuffer<uint> edge_counter; // [0]=count, [1]=overflow, [2]=edge_fam_lo, [3]=edge_fam_hi
+RWStructuredBuffer<uint2> out_ids;
+RWStructuredBuffer<float> out_depth;
+
+groupshared uint g_tile_lo;
+groupshared uint g_tile_hi;
+
+float4 turnAfter(float4 a, float4 b)
+{
+    return float4(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz));
+}
+
+bool findNamed(uint object, out Named found)
+{
+    uint low = 0, high = frame.objects;
+    while (low < high)
+    {
+        uint mid = (low + high) / 2;
+        uint id = named[mid].object;
+        if (id == object) { found = named[mid]; return true; }
+        if (id < object) low = mid + 1; else high = mid;
+    }
+    found = { 0, NONE, 0, 0.0, 0, 0 };
+    return false;
+}
+
+#if MESHES
+float3 unfoldNormal(uint packed)
+{
+    float2 p = max(float2(int2(int(packed) << 16, int(packed)) >> 16) / 32767.0, -1.0);
+    float3 n = float3(p, 1.0 - abs(p.x) - abs(p.y));
+    float back = max(-n.z, 0.0);
+    n.xy -= select(n.xy >= 0.0, float2(back), float2(-back));
+    return normalize(n);
+}
+
+float3 facingRay(float3 normal, float3 way)
+{
+    float away = dot(normal, way) + 0.01;
+    return away > 0.0 ? normalize(normal - away * way) : normal;
+}
+
+float3 meshColourAt(uint row, uint triangle, float2 shares)
+{
+    MeshRest m = meshOf(row);
+    if (m.first_colour == NO_COLOURS) return float3(1.0);
+    uint3 corners = mesh_triangles[m.first_triangle + triangle] + m.first_colour;
+    float3 share = float3(1.0 - shares.x - shares.y, shares);
+    float3 colour = float3(0.0);
+    [unroll]
+    for (uint i = 0; i < 3; i++)
+    {
+        uint c = mesh_colours[corners[i]];
+        float3 root = float3(uint3(c, c >> 10, c >> 20) & 1023) / 1023.0;
+        colour += share[i] * root * root;
+    }
+    return colour;
+}
+
+#if PATTERNS
+bool meshPatternAt(uint row, uint triangle, float2 shares, out float3 pattern)
+{
+    uint first = mesh_pattern_first[mesh_of[storedRow(row)] - 1];
+    if (first == NO_PATTERNS) { pattern = float3(0.0); return false; }
+    MeshRest m = meshOf(row);
+    uint3 corners = mesh_triangles[m.first_triangle + triangle] + first;
+    float3 share = float3(1.0 - shares.x - shares.y, shares);
+    pattern = share.x * mesh_patterns[corners.x] + share.y * mesh_patterns[corners.y] + share.z * mesh_patterns[corners.z];
+    return true;
+}
+#endif
+#endif
+
+Ray cameraRay(uint2 pixel, float2 offset)
+{
+    float2 screen = (float2(pixel) + offset) / float2(frame.size);
+    float3 way = frame.middle + frame.right * (2.0 * screen.x - 1.0) + frame.up * (1.0 - 2.0 * screen.y);
+    Ray r = { frame.eye, FARTHEST, normalize(way), 0.0 };
+    return r;
+}
+
+// Reconstructs exact Hit (and optional skin uint2 + material family) from one visibility sample.
+void reconstruct(uint2 vis, Ray ray, out Hit hit, out uint2 skin_out, out uint family_out)
+{
+    hit = { float3(0.0), -1.0, float3(0.0), 0, float3(0.0), NO_PIECE, float3(0.0), 0, float3(1.0), NO_PIECE, float4(0, 0, 0, 1) };
+    skin_out = uint2(0, 0);
+    family_out = NONE;
+    if (vis.x == EMPTY_VIS) return;
+
+    uint kind = vis.x >> 28u;
+    uint id = vis.x & 0x0fffffffu;
+    uint prim = vis.y;
+
+    if (kind == KIND_PLANE)
+    {
+        PlaneRest p = planes[id];
+        float3 from = rotateBack(p.turn, ray.from - p.middle);
+        float3 way = rotateBack(p.turn, ray.way);
+        float denom = abs(way.z) > 1e-8 ? way.z : (way.z >= 0.0 ? 1e-8 : -1e-8);
+        float t = max((0.5 * p.size.z - from.z) / denom, 1e-4);
+        float3 place = ray.from + ray.way * t;
+        hit.place = place;
+        hit.distance = t;
+        hit.normal = rotate(p.turn, float3(0, 0, 1));
+        hit.object = p.object;
+        hit.pattern_point = rotateBack(p.turn, place - p.middle);
+        hit.turn = p.turn;
+        hit.seed = p.object;
+        hit.colour = float3(1.0);
+        Named n;
+        if (findNamed(hit.object, n)) family_out = n.family;
+        return;
+    }
+
+    PieceRest r = rest[id];
+    PieceNow n = now[id];
+    float3 mid = pieceMiddle(r, n);
+    float3 half_size = 0.5 * n.size;
+
+#if MESHES
+    if (kind == KIND_MESH)
+    {
+        MeshRest m = meshOf(id);
+        uint3 tri = mesh_triangles[m.first_triangle + prim];
+        uint3 cidx = tri + m.first_corner;
+        float3 p0 = mesh_corners[cidx.x] * half_size;
+        float3 p1 = mesh_corners[cidx.y] * half_size;
+        float3 p2 = mesh_corners[cidx.z] * half_size;
+
+        // Ray in piece-local space (matches ownRay in world.slang).
+        float3 ro = rotateBack(n.turn, ray.from - mid);
+        float3 rd = rotateBack(n.turn, ray.way);
+
+        // Moller-Trumbore intersection.
+        float3 e1 = p1 - p0;
+        float3 e2 = p2 - p0;
+        float3 hvec = cross(rd, e2);
+        float det = dot(e1, hvec);
+        float inv_det = abs(det) > 1e-12 ? (1.0 / det) : 0.0;
+        float3 svec = ro - p0;
+        float u = dot(svec, hvec) * inv_det;
+        float3 qvec = cross(svec, e1);
+        float v = dot(rd, qvec) * inv_det;
+        float t = dot(e2, qvec) * inv_det;
+        if (!isfinite(u) || !isfinite(v) || !isfinite(t) || t <= 0.0)
+        {
+            u = 1.0 / 3.0;
+            v = 1.0 / 3.0;
+            float3 center = (p0 + p1 + p2) * (1.0 / 3.0);
+            t = max(dot(center - ro, rd), 1e-4);
+        }
+        u = saturate(u);
+        v = saturate(v);
+        if (u + v > 1.0)
+        {
+            float inv = 1.0 / (u + v);
+            u *= inv;
+            v *= inv;
+        }
+        float2 shares = float2(u, v);
+        float3 w = float3(1.0 - u - v, u, v);
+
+        // Smooth normal + Hanika shadow terminator shift (matches meshFace in world.slang).
+        float3 n0 = normalize(unfoldNormal(mesh_normals[cidx.x]) * m.size / n.size);
+        float3 n1 = normalize(unfoldNormal(mesh_normals[cidx.y]) * m.size / n.size);
+        float3 n2 = normalize(unfoldNormal(mesh_normals[cidx.z]) * m.size / n.size);
+        float3 local_place = w.x * p0 + w.y * p1 + w.z * p2;
+        float3 local_norm = w.x * n0 + w.y * n1 + w.z * n2;
+        float3 face = cross(e1, e2);
+        if (dot(face, rd) > 0.0) face = -face;
+        if (dot(local_norm, local_norm) < 1e-8) local_norm = face;
+        float side = dot(local_norm, face) < 0.0 ? -1.0 : 1.0;
+        local_norm = normalize(side * local_norm);
+
+        float3 shift = float3(0.0);
+        float3 sn0 = side * n0;
+        float3 sn1 = side * n1;
+        float3 sn2 = side * n2;
+        shift -= w.x * min(dot(local_place - p0, sn0), 0.0) * sn0;
+        shift -= w.y * min(dot(local_place - p1, sn1), 0.0) * sn1;
+        shift -= w.z * min(dot(local_place - p2, sn2), 0.0) * sn2;
+
+        float3 world_place = mid + rotate(n.turn, local_place + shift);
+        hit.place = world_place;
+        hit.distance = t;
+        hit.normal = facingRay(rotate(n.turn, local_norm), ray.way);
+        hit.pattern_point = patternPoint(r, n, world_place);
+#if PATTERNS
+        float3 baked_pat;
+        if (meshPatternAt(id, prim, shares, baked_pat))
+            hit.pattern_point = baked_pat;
+#endif
+        hit.object = r.object;
+        hit.piece = r.id;
+        hit.pattern_offset = r.pattern_offset;
+        hit.seed = r.seed;
+        hit.colour = r.colour * meshColourAt(id, prim, shares);
+        hit.row = id;
+        hit.turn = turnAfter(n.turn, r.anchor_turn);
+        uint2 qshares = uint2(saturate(shares) * 65535.0 + 0.5);
+        skin_out = uint2(prim, qshares.x | (qshares.y << 16u));
+
+        Named nm;
+        if (findNamed(hit.object, nm))
+        {
+#if SKINS
+            if (nm.parts != 0u) nm = part_named[nm.parts - 1u + meshPartOf(id, prim)];
+#endif
+            family_out = nm.family;
+        }
+        return;
+    }
+#endif
+
+    // KIND_BOX: intersect ray with box in piece-local space.
+    float3 ro = rotateBack(n.turn, ray.from - mid);
+    float3 rd = rotateBack(n.turn, ray.way);
+    float3 safe = select(abs(rd) < 1e-9, float3(1e-9), rd);
+    float3 t0 = (-half_size - ro) / safe;
+    float3 t1 = ( half_size - ro) / safe;
+    float3 tmin3 = min(t0, t1);
+    float3 tmax3 = max(t0, t1);
+    float t_enter = max(tmin3.x, max(tmin3.y, tmin3.z));
+    float t_exit = min(tmax3.x, min(tmax3.y, tmax3.z));
+
+    uint side = prim / 2u;
+    float3 face_n = float3(0.0);
+    if (side == 0u) face_n = float3(-1, 0, 0);
+    else if (side == 1u) face_n = float3(1, 0, 0);
+    else if (side == 2u) face_n = float3(0, -1, 0);
+    else if (side == 3u) face_n = float3(0, 1, 0);
+    else if (side == 4u) face_n = float3(0, 0, -1);
+    else face_n = float3(0, 0, 1);
+
+    float t;
+    float3 local_n = face_n;
+    if (t_enter <= t_exit && t_exit > 0.0)
+    {
+        t = t_enter > 0.0 ? t_enter : t_exit;
+        if (t_enter > 0.0)
+        {
+            if (tmin3.x >= tmin3.y && tmin3.x >= tmin3.z) local_n = float3(rd.x < 0.0 ? 1.0 : -1.0, 0.0, 0.0);
+            else if (tmin3.y >= tmin3.z) local_n = float3(0.0, rd.y < 0.0 ? 1.0 : -1.0, 0.0);
+            else local_n = float3(0.0, 0.0, rd.z < 0.0 ? 1.0 : -1.0);
+        }
+    }
+    else
+    {
+        // Grazing edge fallback: intersect plane of rasterized face directly.
+        float plane_d = dot(abs(face_n), half_size);
+        float denom = dot(rd, face_n);
+        t = abs(denom) > 1e-8 ? max((plane_d - dot(ro, face_n)) / denom, 1e-4) : max(dot(-ro, rd), 1e-4);
+    }
+
+    float3 world_place = ray.from + ray.way * t;
+    hit.place = world_place;
+    hit.distance = t;
+    hit.normal = rotate(n.turn, local_n);
+    hit.object = r.object;
+    hit.piece = r.id;
+    hit.pattern_point = patternPoint(r, n, world_place);
+    hit.pattern_offset = r.pattern_offset;
+    hit.seed = r.seed;
+    hit.colour = r.colour;
+    hit.row = id;
+    hit.turn = turnAfter(n.turn, r.anchor_turn);
+    Named nm;
+    if (findNamed(hit.object, nm)) family_out = nm.family;
+}
+
+// Key identifying whether two MSAA samples belong to the same surface bucket.
+uint sampleKey(uint2 vis)
+{
+    if (vis.x == EMPTY_VIS) return EMPTY_VIS;
+    uint kind = vis.x >> 28u;
+    uint id = vis.x & 0x0fffffffu;
+#if MESHES && SKINS
+    if (kind == KIND_MESH)
+    {
+        uint part = meshPartOf(id, vis.y);
+        return (id & 0x00ffffffu) | ((part & 0x0fu) << 24u) | (kind << 28u);
+    }
+#endif
+    if (kind == KIND_BOX)
+    {
+        // Include box face (0..5) so sharp step tread/riser edges get full 4x MSAA!
+        uint face = vis.y / 2u;
+        return (id & 0x00ffffffu) | ((face & 0x07u) << 24u) | (kind << 28u);
+    }
+    return vis.x;
+}
+
+[shader("compute")] [numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
+{
+    if (gtid.x == 0u && gtid.y == 0u)
+    {
+        g_tile_lo = 0u;
+        g_tile_hi = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint fam_lo = 0u, fam_hi = 0u;
+    bool inside = all(id.xy < frame.size);
+    if (inside)
+    {
+        uint at = id.y * frame.size.x + id.x;
+        uint2 s[4];
+        uint k[4];
+        [unroll]
+        for (uint i = 0; i < 4; i++)
+        {
+            s[i] = vis_ms.Load(int2(id.xy), int(i));
+            k[i] = sampleKey(s[i]);
+        }
+
+        // Group the 4 MSAA samples into 1..4 unique surface buckets.
+        uint rep[4];
+        uint wt[4];
+        uint unique_count = 0u;
+        [unroll]
+        for (uint i = 0; i < 4; i++)
+        {
+            uint found = 4u;
+            for (uint j = 0; j < unique_count; j++)
+            {
+                if (k[rep[j]] == k[i])
+                {
+                    found = j;
+                    break;
+                }
+            }
+            if (found < 4u)
+            {
+                wt[found] += 1u;
+            }
+            else
+            {
+                rep[unique_count] = i;
+                wt[unique_count] = 1u;
+                unique_count += 1u;
+            }
+        }
+
+        // Bucket 0: if all 4 samples agree, evaluate at pixel center (0.5, 0.5) for crispest shading;
+        // otherwise evaluate at the representative MSAA sample offset.
+        float2 off0 = unique_count == 1u ? float2(0.5, 0.5) : MSAA4[rep[0]];
+        Ray ray0 = cameraRay(id.xy, off0);
+        Hit hit0;
+        uint2 skin0;
+        uint fam0;
+        reconstruct(s[rep[0]], ray0, hit0, skin0, fam0);
+        hits[at] = hit0;
+        rays[at] = ray0;
+#if SKINS
+        skins[at] = skin0;
+#endif
+        if (fam0 != NONE)
+        {
+            uint b = min(fam0, 63u);
+            if (b < 32u) fam_lo |= (1u << b); else fam_hi |= (1u << (b - 32u));
+        }
+
+        if (rparams.write_layers != 0u)
+        {
+            out_ids[at] = hit0.distance >= 0.0 ? uint2(hit0.object, hit0.piece) : uint2(0u, 0u);
+            float3 cam_fwd = normalize(frame.middle);
+            out_depth[at] = hit0.distance >= 0.0 ? dot(hit0.place - frame.eye, cam_fwd) : 0.0;
+        }
+
+        if (unique_count == 1u)
+        {
+            msaa_meta[at] = uint4(4u | (1u << 16u), 0u, 0u, 0u);
+        }
+        else
+        {
+            uint extra = unique_count - 1u;
+            uint base;
+            InterlockedAdd(edge_counter[0], extra, base);
+            if (base + extra <= rparams.max_edges)
+            {
+                uint e_lo = 0u, e_hi = 0u;
+                uint eidx[3] = { 0u, 0u, 0u };
+                uint ewt[3]  = { 0u, 0u, 0u };
+                for (uint j = 1u; j < unique_count; j++)
+                {
+                    uint slot = base + (j - 1u);
+                    Ray rj = cameraRay(id.xy, MSAA4[rep[j]]);
+                    Hit hj;
+                    uint2 skinj;
+                    uint famj;
+                    reconstruct(s[rep[j]], rj, hj, skinj, famj);
+                    edge_hits[slot] = hj;
+                    edge_rays[slot] = rj;
+#if SKINS
+                    edge_skins[slot] = skinj;
+#endif
+                    if (famj != NONE)
+                    {
+                        uint b = min(famj, 63u);
+                        if (b < 32u) e_lo |= (1u << b); else e_hi |= (1u << (b - 32u));
+                    }
+                    eidx[j - 1u] = slot;
+                    ewt[j - 1u] = wt[j];
+                }
+                if (e_lo != 0u) InterlockedOr(edge_counter[2], e_lo);
+                if (e_hi != 0u) InterlockedOr(edge_counter[3], e_hi);
+                uint packed_w = wt[0] | (ewt[0] << 4u) | (ewt[1] << 8u) | (ewt[2] << 12u) | (unique_count << 16u);
+                msaa_meta[at] = uint4(packed_w, eidx[0], eidx[1], eidx[2]);
+            }
+            else
+            {
+                InterlockedAdd(edge_counter[1], extra);
+                msaa_meta[at] = uint4(4u | (1u << 16u), 0u, 0u, 0u);
+            }
+        }
+    }
+
+    if (fam_lo != 0u) InterlockedOr(g_tile_lo, fam_lo);
+    if (fam_hi != 0u) InterlockedOr(g_tile_hi, fam_hi);
+    GroupMemoryBarrierWithGroupSync();
+
+    if (gtid.x == 0u && gtid.y == 0u && gid.x < rparams.tiles_x)
+    {
+        tile_masks[gid.y * rparams.tiles_x + gid.x] = uint2(g_tile_lo, g_tile_hi);
+    }
+}

@@ -7,6 +7,7 @@ mod bake;
 pub mod cache;
 mod clay;
 pub mod error;
+mod fast;
 pub mod field;
 pub mod frame;
 pub mod identity;

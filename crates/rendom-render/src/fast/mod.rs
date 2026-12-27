@@ -1,0 +1,1014 @@
+//! Vulkan 1.3 dynamic-rendering 4x MSAA hardware rasterizer + 1-ray `VK_KHR_ray_query` shadow/bounce
+//! stylized fast path (`Way::Fast`).
+//!
+//! Keeps the path tracer (`Way::Full`) 100% untouched while evaluating exact `STYLE.md` / `Look`
+//! materials (`material.film`, `looks.<name>.values`, `material.plain/slate/honey/rock/water/pane/metal/screen/mesh`),
+//! hardware RT shadows, light spill/bounce, sky, `air.fog`, and 3-ring bloom at >= 100 fps (1080p).
+
+use crate::cache::{Cache, CacheStats};
+use crate::error::{of_card, of_image};
+use crate::frame::{Drawn, Layers, outside, pack};
+use crate::memory::Remembered;
+use crate::names::names;
+use crate::parts::{Film, Geometry as _, Moment, Mover, Pieces, World, card_tick};
+use crate::pack_out::{PackOutput, PackedTarget, PictureOut, take_gpu_image};
+use crate::pictures::Pictures;
+use crate::quality::{FileFormat, Quality};
+use crate::shaders::{Cost, Shaders};
+use crate::simple::geometry::{Geometry, upload};
+use crate::simple::mover;
+use crate::values::{COPY_ROWS, Values, buffer_name};
+use rendom_core::math::Vec3;
+use rendom_core::{Digest, Error, PieceNow, Ray};
+use rendom_geometry::{HIT_BYTES, Now};
+use rendom_gpu::{
+    ClearColor, CompareOp, Device, Format, GraphicsPipeline, GraphicsPipelineDesc, ImageDesc, Kernel,
+};
+use rendom_graph::{
+    BufferId, DrawBuilder, Graph as Passes, Id, PassBuilder, Readback, Runner,
+};
+use rendom_image::{ColorSpace, Extent2D, Frame, FrameMetadata, Image, PixelFormat};
+use rendom_look::{FastStage, Look, asks_for_skins, with_library};
+use rendom_scene::state_at;
+use rendom_shader::{ShaderSource, Stage};
+use rendom_sim::Bake;
+use std::sync::Arc;
+use std::time::Duration;
+
+const SHOWN_BYTES: u64 = 56;
+const EDGE_STRIDE: u32 = 512;
+const MESH_BUFFER_NAMES: [&str; 6] = [
+    "mesh_of",
+    "meshes",
+    "mesh_triangles",
+    "mesh_corners",
+    "mesh_normals",
+    "mesh_colours",
+];
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::NoUninit)]
+struct RasterCam {
+    eye: Vec3,
+    z_near: f32,
+    right: Vec3,
+    inv_half_x: f32,
+    forward: Vec3,
+    inv_half_y: f32,
+    up: Vec3,
+    shift_x: f32,
+    shift_y: f32,
+    _pad: [u32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::NoUninit)]
+struct DrawPush {
+    row: u32,
+    first_corner: u32,
+    kind: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::NoUninit)]
+struct ResolveParams {
+    max_edges: u32,
+    write_layers: u32,
+    tiles_x: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::NoUninit)]
+struct FastShadeParams {
+    has_landed: u32,
+    has_flying: u32,
+    planes: u32,
+    foggy: u32,
+    edge_mode: u32,
+    max_edges: u32,
+    _pad0: u32,
+    _pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::NoUninit)]
+struct CompParams {
+    size: [u32; 2],
+    write_linear: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::NoUninit)]
+struct FinishU8Params {
+    size: [u32; 2],
+    small_size: [u32; 2],
+    frame: u32,
+    share: f32,
+    way: u32,
+}
+
+/// Optional-binding wrapper for compute passes (skips bindings dropped by Slang DCE).
+struct Bind<'g, 'k> {
+    pass: PassBuilder<'g>,
+    kernel: &'k Kernel,
+}
+
+impl<'g, 'k> Bind<'g, 'k> {
+    fn new(g: &'g mut Passes, name: &str, kernel: &'k Kernel) -> Self {
+        Self {
+            pass: g.pass(name, kernel),
+            kernel,
+        }
+    }
+    fn wants(&self, name: &str) -> bool {
+        self.kernel.layout().param(name).is_some()
+    }
+    fn constants<T: bytemuck::NoUninit>(mut self, name: &str, value: &T) -> Self {
+        if self.wants(name) {
+            self.pass = self.pass.constants(name, value);
+        }
+        self
+    }
+    fn read(mut self, name: &str, id: impl Into<Id>) -> Self {
+        if self.wants(name) {
+            self.pass = self.pass.read(name, id);
+        }
+        self
+    }
+    fn write(mut self, name: &str, id: impl Into<Id>) -> Self {
+        if self.wants(name) {
+            self.pass = self.pass.write(name, id);
+        }
+        self
+    }
+    fn update(mut self, name: &str, id: impl Into<Id>) -> Self {
+        if self.wants(name) {
+            self.pass = self.pass.update(name, id);
+        }
+        self
+    }
+    fn threads(self, size: [u32; 2]) {
+        self.pass.threads([size[0], size[1], 1]);
+    }
+}
+
+struct FastSurfacePass {
+    family: u32,
+    pass: &'static str,
+    is_plain: bool,
+    film_index: Option<u32>,
+    primary: Kernel,
+    edge: Kernel,
+}
+
+/// Hardware 4x MSAA visibility rasterizer + 1-ray RT shadow/bounce stylized renderer.
+pub(crate) struct Fast<'a> {
+    film: Film<'a>,
+    quality: &'a Quality,
+    runner: Runner,
+    world: World,
+    values: Values,
+    movers: Vec<Box<dyn Mover>>,
+    geometry: Geometry,
+    look: Look<'a>,
+    pipe_mesh: GraphicsPipeline,
+    pipe_boxes: GraphicsPipeline,
+    pipe_planes: GraphicsPipeline,
+    resolve_hits: Kernel,
+    surfaces: Vec<FastSurfacePass>,
+    shade: [Kernel; 2],
+    composite: Kernel,
+    finish_u8: Kernel,
+    has_skins: bool,
+    shaders: Vec<(String, Digest)>,
+    costs: Vec<Cost>,
+    warnings: Vec<rendom_shader::Diagnostic>,
+    kernels: Vec<Kernel>,
+    waited: Duration,
+    caches: Vec<Bake>,
+    pictures: Arc<Pictures>,
+    picture_only: bool,
+    pack_out: PackOutput,
+    open_stats: CacheStats,
+}
+
+enum FastOutput {
+    Rgba8(Readback),
+    Packed(PackedTarget),
+    FullLayers(Layers),
+}
+
+pub(crate) struct Started {
+    frame: rendom_graph::Frame,
+    metadata: FrameMetadata,
+    output: FastOutput,
+    asked: Option<Now>,
+}
+
+impl<'a> Fast<'a> {
+    pub(crate) fn new(gpu: &Device, film: Film<'a>, quality: &'a Quality) -> Result<Self, Error> {
+        Self::new_with_cache(gpu, film, quality, None)
+    }
+
+    pub(crate) fn new_with_cache(
+        gpu: &Device,
+        film: Film<'a>,
+        quality: &'a Quality,
+        mut cache: Option<&mut Cache>,
+    ) -> Result<Self, Error> {
+        let _names_guard = crate::names::SceneNamesGuard::begin(film.scene);
+        if let Some(error) = Error::all(quality.check(film.scene)) {
+            return Err(error);
+        }
+        let scene = film.scene;
+        let pic_cache = cache.as_deref().map(|c| c.pictures.clone());
+        let shader_cache = cache.as_deref().map(|c| c.shaders.clone());
+        let pictures = Arc::new(Pictures::open_with_cache(scene, film.folder, pic_cache)?);
+        let mut shaders = Shaders::with_cache(gpu, film.folder, shader_cache);
+        let baked = rendom_sim::open(scene, film.time, film.folder)?;
+        let mut world = World::new(&shaders, scene)?;
+        world.attach(scene, &baked);
+        let movers = mover::movers(&mut shaders, &world, film)?;
+        let geometry = Geometry::new_with_cache(&mut shaders, &world, film, cache.as_deref_mut())?;
+        for gi in geometry.skinned_groups() {
+            if let Some(group) = world.groups.get_mut(gi) {
+                group.skinned = true;
+            }
+        }
+        let look_film = rendom_look::Film {
+            scene,
+            strikes: &film.time.strikes,
+            folder: film.folder,
+            names,
+        };
+        let look = Look::new(look_film, &mut |sources| shaders.kernels_of(sources))?
+            .with_copies(geometry.copies())
+            .with_meshes(geometry.mesh_skins());
+        world.at_hand = Vec::new();
+        let values = Values::new(gpu, film, &world, &look.piece_values())?;
+
+        // Compile Vulkan 1.3 dynamic rendering 4x MSAA visibility graphics pipelines.
+        let raster_base = shaders
+            .engine("fast/raster.slang")
+            .include_dir(rendom_core::SLANG_FOLDER);
+        let vs_mesh = shaders.compile(
+            &raster_base
+                .clone()
+                .define("MODE", 0)
+                .entry("vs_mesh")
+                .stage(Stage::Vertex),
+        )?;
+        let vs_boxes = shaders.compile(
+            &raster_base
+                .clone()
+                .define("MODE", 1)
+                .entry("vs_boxes")
+                .stage(Stage::Vertex),
+        )?;
+        let vs_planes = shaders.compile(
+            &raster_base
+                .clone()
+                .define("MODE", 2)
+                .entry("vs_planes")
+                .stage(Stage::Vertex),
+        )?;
+        let fs_vis = shaders.compile(
+            &raster_base
+                .define("MODE", 3)
+                .entry("fs_vis")
+                .stage(Stage::Fragment),
+        )?;
+        let make_pipe = |name: &'static str, vertex: &rendom_shader::Shader| {
+            gpu.graphics_pipeline(&GraphicsPipelineDesc {
+                name,
+                vertex,
+                fragment: &fs_vis,
+                color_formats: &[Format::Rg32Uint],
+                depth_format: Some(Format::Depth32Float),
+                samples: 4,
+                cull_back: false,
+                depth_test: true,
+                depth_write: true,
+                depth_compare: CompareOp::GreaterOrEqual,
+            })
+            .map_err(of_card)
+        };
+        let pipe_mesh = make_pipe("fast.raster.mesh", &vs_mesh)?;
+        let pipe_boxes = make_pipe("fast.raster.boxes", &vs_boxes)?;
+        let pipe_planes = make_pipe("fast.raster.planes", &vs_planes)?;
+
+        // Prepare all compute shaders for parallel compilation.
+        let has_meshes = geometry.has_meshes();
+        let has_skins = has_meshes && asks_for_skins(scene);
+        let has_patterns = geometry.has_mesh_patterns();
+        let copy_bits = scene.copy_bits();
+
+        let mut resolve_src = with_library(shaders.engine("fast/resolve_hits.slang"))
+            .define("MESHES", u32::from(has_meshes))
+            .define("SKINS", u32::from(has_skins))
+            .define("PATTERNS", u32::from(has_patterns));
+        if copy_bits != 0 {
+            resolve_src = resolve_src.define("COPY_BITS", copy_bits);
+        }
+
+        let surf_specs = look.fast_surface_sources(shaders.engine("fast/surface_fast.slang"))?;
+        let shade_srcs = look.fast_shade_sources(shaders.engine("fast/shade.slang"))?;
+        let comp_base = with_library(shaders.engine("fast/composite.slang"));
+        let comp_src = comp_base.clone().define("COMPOSITE", 1).define("FINISH_U8", 0);
+        let finish_u8_src = comp_base.define("COMPOSITE", 0).define("FINISH_U8", 1);
+
+        let mut batch: Vec<ShaderSource> = Vec::with_capacity(5 + surf_specs.len() * 2);
+        batch.push(resolve_src);
+        batch.push(shade_srcs[0].clone());
+        batch.push(shade_srcs[1].clone());
+        batch.push(comp_src);
+        batch.push(finish_u8_src);
+        for spec in &surf_specs {
+            batch.push(spec.primary.clone());
+            batch.push(spec.edge.clone());
+        }
+        let mut compiled = shaders.kernels_of(&batch)?.into_iter();
+        let resolve_hits = compiled.next().expect("resolve_hits");
+        let shade = [
+            compiled.next().expect("shade primary"),
+            compiled.next().expect("shade edge"),
+        ];
+        let composite = compiled.next().expect("composite");
+        let finish_u8 = compiled.next().expect("finish_u8");
+        let mut surfaces = Vec::with_capacity(surf_specs.len());
+        for spec in surf_specs {
+            surfaces.push(FastSurfacePass {
+                family: spec.family,
+                pass: spec.pass,
+                is_plain: spec.is_plain,
+                film_index: spec.film_index,
+                primary: compiled.next().expect("surface primary"),
+                edge: compiled.next().expect("surface edge"),
+            });
+        }
+
+        let waited = shaders.wait()?;
+        let costs = shaders.costs();
+        let shaders_cached = shaders.cached_hits();
+        let shaders_compiled = costs.iter().filter(|c| !c.compiled || !c.kept).count();
+        let geom_stats = geometry.load_stats();
+        let open_stats = CacheStats {
+            shaders_cached,
+            shaders_compiled,
+            meshes_cached: geom_stats.meshes_cached,
+            meshes_loaded: geom_stats.meshes_loaded,
+            blas_cached: geom_stats.blas_cached,
+            blas_built: geom_stats.blas_built,
+            meshes_bundle_hit: geom_stats.meshes_bundle_hit,
+            skins_cached: geom_stats.skins_cached,
+            pictures_cached: 0,
+            pictures_loaded: 0,
+        };
+        let runner = cache
+            .and_then(|c| c.runner.take())
+            .unwrap_or_else(|| Runner::new(gpu));
+        Ok(Self {
+            film,
+            quality,
+            runner,
+            world,
+            values,
+            movers,
+            geometry,
+            look,
+            pipe_mesh,
+            pipe_boxes,
+            pipe_planes,
+            resolve_hits,
+            surfaces,
+            shade,
+            composite,
+            finish_u8,
+            has_skins,
+            shaders: shaders.files(),
+            costs,
+            warnings: shaders.warnings().to_vec(),
+            kernels: shaders.kernels(),
+            waited,
+            caches: baked.bakes().to_vec(),
+            pictures,
+            picture_only: false,
+            pack_out: PackOutput::new(gpu),
+            open_stats,
+        })
+    }
+
+    pub(crate) fn learned(&mut self) -> (&mut Runner, &[Kernel]) {
+        (&mut self.runner, &self.kernels)
+    }
+
+    pub(crate) fn recycle(&mut self, gpu: &Device, cache: &mut Cache) {
+        let old = std::mem::replace(&mut self.runner, Runner::new(gpu));
+        cache.runner = Some(old);
+    }
+
+    pub(crate) fn cache_stats(&self) -> CacheStats {
+        let (pictures_cached, pictures_loaded) = self.pictures.cache_counts();
+        CacheStats {
+            pictures_cached,
+            pictures_loaded,
+            ..self.open_stats
+        }
+    }
+
+    pub(crate) fn shaders(&self) -> &[(String, Digest)] {
+        &self.shaders
+    }
+
+    pub(crate) fn costs(&self) -> (&[Cost], Duration) {
+        (&self.costs, self.waited)
+    }
+
+    pub(crate) fn warnings(&self) -> &[rendom_shader::Diagnostic] {
+        &self.warnings
+    }
+
+    pub(crate) fn caches(&self) -> &[Bake] {
+        &self.caches
+    }
+
+    pub(crate) fn pictures(&self) -> Arc<Pictures> {
+        self.pictures.clone()
+    }
+
+    pub(crate) fn set_picture_only(&mut self, on: bool) {
+        self.picture_only = on;
+    }
+
+    pub(crate) fn set_picture_out(&mut self, mode: PictureOut) -> Result<(), Error> {
+        self.pack_out.set_mode(mode, self.quality.size)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_surfaces(
+        &self,
+        passes: &mut Passes,
+        stage: &FastStage,
+        rest: BufferId,
+        hits: BufferId,
+        rays: BufferId,
+        skins: Option<BufferId>,
+        mesh_buffers: &[(&'static str, BufferId)],
+        pieces: &[(String, BufferId)],
+        shown: BufferId,
+        tile_masks: Option<BufferId>,
+        edge_counter: Option<BufferId>,
+        dispatch: [u32; 2],
+    ) {
+        for surf in &self.surfaces {
+            let kernel = if edge_counter.is_some() {
+                &surf.edge
+            } else {
+                &surf.primary
+            };
+            let values = surf
+                .film_index
+                .and_then(|i| stage.film.get(&i).copied())
+                .unwrap_or(stage.film_light);
+            let mut pass = Bind::new(passes, surf.pass, kernel)
+                .constants("frame", &stage.frame)
+                .read("hits", hits)
+                .read("rays", rays)
+                .read("named", stage.named)
+                .read("rest", rest)
+                .read("copy_rest", stage.copies)
+                .read("shape_rows", stage.shape_rows)
+                .read("shape_faces", stage.shape_faces)
+                .read("casts", stage.casts)
+                .read("screens", stage.screens)
+                .read("texels", stage.texels)
+                .read("part_named", stage.part_named)
+                .read("mesh_looks", stage.mesh_looks)
+                .read("film_values", values);
+            if let Some(mask) = tile_masks {
+                pass = pass.read("tile_masks", mask);
+            }
+            if let Some(counter) = edge_counter {
+                pass = pass.read("edge_counter", counter);
+            }
+            if let Some(skins) = skins {
+                pass = pass.read("skins", skins);
+                for &(name, buf) in mesh_buffers {
+                    pass = pass.read(name, buf);
+                }
+                for &(name, buf) in &stage.mesh_skin_buffers {
+                    pass = pass.read(name, buf);
+                }
+            }
+            for (i, name) in ["plains", "stones", "waters", "panes", "metals"]
+                .iter()
+                .enumerate()
+            {
+                pass = pass.read(name, stage.slots[i]);
+            }
+            if surf.film_index.is_some() {
+                pass = pass.constants("film_pass", &surf.family);
+                for (name, buf) in pieces {
+                    pass = pass.read(name, *buf);
+                }
+            }
+            if surf.is_plain {
+                pass.write("shown", shown)
+            } else {
+                pass.update("shown", shown)
+            }
+            .threads(dispatch);
+        }
+    }
+
+    pub(crate) fn start(&mut self, frame: u32) -> Result<Started, Error> {
+        let Film { scene, time, .. } = self.film;
+        let open = time.rate.frame_to_tick(i64::from(frame));
+        if open >= time.end {
+            return Err(outside(frame, open, time));
+        }
+        let state = state_at(scene, &time.strikes, open)?;
+        let size = self.quality.size;
+        let pixels = u64::from(size[0] * size[1]);
+        let mut passes = Passes::new(format!("frame {frame}"));
+        let moment = Moment {
+            film: self.film,
+            state: &state,
+            tick: card_tick(open)?,
+            frame,
+            sample: 0,
+            size,
+        };
+
+        let rest = passes.buffer(&self.world.rest);
+        let rows = self.world.rows;
+        let values_now = self.values.bind(&mut passes);
+        let now = passes.temp_buffer("pieces now", size_of::<PieceNow>() as u64 * u64::from(rows));
+        passes.fill(now, 0);
+        let pieces = Pieces {
+            rest,
+            now,
+            rows,
+            values: &values_now,
+        };
+        for mover in &self.movers {
+            mover.record(&mut passes, pieces, &moment)?;
+        }
+        self.geometry.begin(&mut passes, self.film, open, open)?;
+        self.geometry.set_fast_mode(true);
+        self.geometry.build(&mut passes, pieces, &moment)?;
+        let raster = self.geometry.raster_data(&mut passes);
+
+        let piece_values: Vec<(String, BufferId)> = values_now
+            .iter()
+            .map(|v| (buffer_name(&v.name), v.buffer))
+            .chain(
+                self.values
+                    .copy_rows(&mut passes)
+                    .map(|rows| (COPY_ROWS.to_owned(), rows)),
+            )
+            .collect();
+        let (dots, shown) = self.pictures.dots(scene, &time.strikes, open)?;
+        let texels = (!dots.is_empty()).then(|| {
+            let all: Vec<u32> = dots.iter().flat_map(|d| &d.texels).copied().collect();
+            let texels = passes.temp_buffer("pictures", 4 * all.len() as u64);
+            passes.upload(texels, &all);
+            texels
+        });
+        let look_moment = rendom_look::Moment {
+            state: &state,
+            tick: moment.tick,
+            frame,
+            sample: 0,
+            size,
+            pieces: &piece_values,
+            pictures: rendom_look::Pictures {
+                texels,
+                shown: &shown,
+            },
+        };
+        let stage = self.look.fast_stage(&mut passes, &look_moment, rest)?;
+
+        // 1. Hardware 4x MSAA Visibility Rasterization Pass (Vulkan 1.3 Dynamic Rendering).
+        let camera = moment.camera();
+        let [right, forward, up] = camera.axes();
+        let aspect = size[0] as f32 / size[1] as f32;
+        let half = (camera.vfov.to_radians() * 0.5).tan();
+        let cam = RasterCam {
+            eye: camera.pos,
+            z_near: 0.02,
+            right,
+            inv_half_x: 1.0 / (half * aspect),
+            forward,
+            inv_half_y: 1.0 / half,
+            up,
+            shift_x: 2.0 * half * camera.shift[0],
+            shift_y: 2.0 * half * camera.shift[1],
+            _pad: [0; 3],
+        };
+        let box_rows_buf = (!raster.box_rows.is_empty())
+            .then(|| upload(&mut passes, "box rows", &raster.box_rows));
+        let vis_ms = passes.temp_image(
+            "vis msaa",
+            ImageDesc::msaa(size[0], size[1], Format::Rg32Uint, 4),
+        );
+        let depth_ms = passes.temp_image(
+            "depth msaa",
+            ImageDesc::msaa(size[0], size[1], Format::Depth32Float, 4),
+        );
+        let mut rp = passes
+            .render_pass("raster vis", size[0], size[1])
+            .color_clear(vis_ms, ClearColor::Uint([u32::MAX; 4]))
+            .depth_clear(depth_ms, 0.0);
+        if let Some(m) = raster.meshes {
+            for d in &raster.mesh_draws {
+                if d.triangle_count == 0 {
+                    continue;
+                }
+                let push = DrawPush {
+                    row: d.row,
+                    first_corner: d.first_corner,
+                    kind: 1,
+                    _pad: 0,
+                };
+                let draw = DrawBuilder::new(&self.pipe_mesh)
+                    .constants("cam", &cam)
+                    .constants("draw", &push)
+                    .read("rest", raster.rest)
+                    .read("now", raster.now)
+                    .read("mesh_corners", m[3]);
+                rp = rp.draw_indexed(draw, m[2], d.first_triangle * 3, d.triangle_count * 3, 0, 1, 0);
+            }
+        }
+        if let Some(box_rows_buf) = box_rows_buf {
+            let draw = DrawBuilder::new(&self.pipe_boxes)
+                .constants("cam", &cam)
+                .read("rest", raster.rest)
+                .read("now", raster.now)
+                .read("box_rows", box_rows_buf);
+            rp = rp.draw_direct(draw, 36, raster.box_rows.len() as u32, 0, 0);
+        }
+        if raster.plane_count > 0 {
+            let draw = DrawBuilder::new(&self.pipe_planes)
+                .constants("cam", &cam)
+                .read("planes", raster.planes);
+            rp = rp.draw_direct(draw, 6, raster.plane_count, 0, 0);
+        }
+        rp.finish();
+
+        // 2. Resolve 4x MSAA visibility into 1x Hits/Rays + compact edge list + 8x8 tile family bitmasks.
+        let out_mode = self.pack_out.mode();
+        let use_u8 = match out_mode {
+            PictureOut::GpuImage => false,
+            PictureOut::Rgba8 => true,
+            PictureOut::Default => self.picture_only || self.quality.file == FileFormat::Png8Fast,
+        };
+        let write_layers = matches!(out_mode, PictureOut::Default) && !use_u8;
+        let tiles_x = size[0].div_ceil(8);
+        let tiles_y = size[1].div_ceil(8);
+        let max_edges = ((pixels as u32) / 8).max(8192).next_multiple_of(4096);
+        let edge_rows = max_edges / EDGE_STRIDE;
+
+        let hits = passes.temp_buffer("hits", HIT_BYTES * pixels);
+        let rays = passes.temp_buffer("rays", size_of::<Ray>() as u64 * pixels);
+        let msaa_meta = passes.temp_buffer("msaa meta", 16 * pixels);
+        let tile_masks = passes.temp_buffer("tile masks", 8 * u64::from(tiles_x * tiles_y));
+        let edge_hits = passes.temp_buffer("edge hits", HIT_BYTES * u64::from(max_edges));
+        let edge_rays = passes.temp_buffer("edge rays", size_of::<Ray>() as u64 * u64::from(max_edges));
+        let edge_counter = passes.temp_buffer("edge counter", 16);
+        passes.fill(edge_counter, 0);
+        let skins = self
+            .has_skins
+            .then(|| passes.temp_buffer("skins", 8 * pixels));
+        let edge_skins = self
+            .has_skins
+            .then(|| passes.temp_buffer("edge skins", 8 * u64::from(max_edges)));
+        let ids = passes.temp_buffer("ids", if write_layers { 8 * pixels } else { 16 });
+        let depth = passes.temp_buffer("depth", if write_layers { 4 * pixels } else { 16 });
+
+        let rparams = ResolveParams {
+            max_edges,
+            write_layers: u32::from(write_layers),
+            tiles_x,
+            _pad: 0,
+        };
+        let mut res = Bind::new(&mut passes, "resolve hits", &self.resolve_hits)
+            .constants("frame", &stage.frame)
+            .constants("rparams", &rparams)
+            .read("vis_ms", vis_ms)
+            .read("rest", raster.rest)
+            .read("copy_rest", stage.copies)
+            .read("now", raster.now)
+            .read("planes", raster.planes)
+            .read("named", stage.named)
+            .write("hits", hits)
+            .write("rays", rays)
+            .write("msaa_meta", msaa_meta)
+            .write("tile_masks", tile_masks)
+            .write("edge_hits", edge_hits)
+            .write("edge_rays", edge_rays)
+            .update("edge_counter", edge_counter)
+            .write("out_ids", ids)
+            .write("out_depth", depth);
+        if let Some(m) = raster.meshes {
+            for (name, buf) in MESH_BUFFER_NAMES.into_iter().zip(m) {
+                res = res.read(name, buf);
+            }
+        }
+        if let Some(p) = raster.patterns {
+            res = res
+                .read("mesh_pattern_first", p[0])
+                .read("mesh_patterns", p[1]);
+        }
+        if let (Some(sk), Some(esk)) = (skins, edge_skins) {
+            res = res
+                .read("part_named", stage.part_named)
+                .write("skins", sk)
+                .write("edge_skins", esk);
+            for &(name, buf) in &stage.mesh_skin_buffers {
+                res = res.read(name, buf);
+            }
+        }
+        res.threads(size);
+
+        // 3. Tile-masked primary surface passes + compact edge surface passes.
+        let mesh_buffers = self.geometry.meshes();
+        let shown = passes.temp_buffer("shown", SHOWN_BYTES * pixels);
+        let edge_shown = passes.temp_buffer("edge shown", SHOWN_BYTES * u64::from(max_edges));
+        self.record_surfaces(
+            &mut passes,
+            &stage,
+            rest,
+            hits,
+            rays,
+            skins,
+            &mesh_buffers,
+            &piece_values,
+            shown,
+            Some(tile_masks),
+            None,
+            size,
+        );
+        self.record_surfaces(
+            &mut passes,
+            &stage,
+            rest,
+            edge_hits,
+            edge_rays,
+            edge_skins,
+            &mesh_buffers,
+            &piece_values,
+            edge_shown,
+            None,
+            Some(edge_counter),
+            [EDGE_STRIDE, edge_rows],
+        );
+
+        // 4. Single-pass fused stylized shading + 1-ray hardware RT shadows + bounce + sky + air.fog.
+        let primary_light = passes.temp_buffer("primary light", 12 * pixels);
+        let edge_light = passes.temp_buffer("edge light", 12 * u64::from(max_edges));
+        let share = passes.temp_buffer("share", 4 * pixels);
+        let film_shade_values = if scene.film.light.is_some() {
+            stage.film_light
+        } else {
+            stage.film_air
+        };
+        let sparams_primary = FastShadeParams {
+            has_landed: u32::from(raster.has_landed),
+            has_flying: u32::from(raster.has_flying),
+            planes: raster.plane_count,
+            foggy: u32::from(stage.foggy),
+            edge_mode: 0,
+            max_edges,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        Bind::new(&mut passes, "fast shade", &self.shade[0])
+            .constants("frame", &stage.frame)
+            .constants("sparams", &sparams_primary)
+            .read("hits", hits)
+            .read("rays", rays)
+            .read("shown", shown)
+            .read("stage", stage.stage)
+            .read("lamps", stage.lamps)
+            .read("briefs", stage.briefs)
+            .read("clusters", stage.clusters)
+            .read("spots", stage.spots)
+            .read("planes", raster.planes)
+            .read("landed", raster.landed)
+            .read("flying", raster.flying)
+            .read("rest", rest)
+            .read("copy_rest", stage.copies)
+            .read("shape_rows", stage.shape_rows)
+            .read("shape_faces", stage.shape_faces)
+            .read("film_values", film_shade_values)
+            .write("out_light", primary_light)
+            .write("out_share", share)
+            .threads(size);
+
+        let sparams_edge = FastShadeParams {
+            edge_mode: 1,
+            ..sparams_primary
+        };
+        Bind::new(&mut passes, "fast shade edge", &self.shade[1])
+            .constants("frame", &stage.frame)
+            .constants("sparams", &sparams_edge)
+            .read("hits", edge_hits)
+            .read("rays", edge_rays)
+            .read("shown", edge_shown)
+            .read("stage", stage.stage)
+            .read("lamps", stage.lamps)
+            .read("briefs", stage.briefs)
+            .read("clusters", stage.clusters)
+            .read("spots", stage.spots)
+            .read("planes", raster.planes)
+            .read("landed", raster.landed)
+            .read("flying", raster.flying)
+            .read("rest", rest)
+            .read("copy_rest", stage.copies)
+            .read("shape_rows", stage.shape_rows)
+            .read("shape_faces", stage.shape_faces)
+            .read("film_values", film_shade_values)
+            .read("edge_counter", edge_counter)
+            .write("out_light", edge_light)
+            .threads([EDGE_STRIDE, edge_rows]);
+
+        // 5. 4x MSAA Weighted Composite -> 3-Ring Bloom -> Fast Finish.
+        let mean_image = passes.temp_image(
+            "mean",
+            ImageDesc::new(size[0], size[1], Format::Rgba32Float),
+        );
+        let linear = passes.temp_buffer("linear", if write_layers { 12 * pixels } else { 16 });
+        let cparams = CompParams {
+            size,
+            write_linear: u32::from(write_layers),
+            _pad: 0,
+        };
+        Bind::new(&mut passes, "composite", &self.composite)
+            .constants("cparams", &cparams)
+            .read("msaa_meta", msaa_meta)
+            .read("primary_light", primary_light)
+            .read("edge_light", edge_light)
+            .write("mean_image", mean_image)
+            .write("linear_out", linear)
+            .threads(size);
+
+        let (glows, small) = self
+            .look
+            .fast_bloom(&mut passes, mean_image, stage.post, size, frame);
+
+        let asked = self.geometry.end(&mut passes);
+        let output = if out_mode == PictureOut::GpuImage {
+            let picture = self.look.fast_finish_rgb32f(
+                &mut passes,
+                mean_image,
+                glows,
+                stage.post,
+                size,
+                small,
+                frame,
+            );
+            FastOutput::Packed(self.pack_out.emit(&mut passes, picture, size)?)
+        } else if use_u8 {
+            let rgba8 = passes.temp_buffer("picture rgba8", 4 * pixels);
+            let f = FinishU8Params {
+                size,
+                small_size: small,
+                frame,
+                share: 1.0,
+                way: 0,
+            };
+            Bind::new(&mut passes, "finish u8", &self.finish_u8)
+                .constants("finish", &f)
+                .read("post", stage.post)
+                .read("picture", mean_image)
+                .read("glow0", glows[0])
+                .read("glow1", glows[1])
+                .read("glow2", glows[2])
+                .write("result_rgba8", rgba8)
+                .threads(size);
+            FastOutput::Rgba8(passes.read_back(rgba8))
+        } else {
+            let picture = self.look.fast_finish_rgb32f(
+                &mut passes,
+                mean_image,
+                glows,
+                stage.post,
+                size,
+                small,
+                frame,
+            );
+            FastOutput::FullLayers(Layers {
+                colour: Some(passes.read_back(linear)),
+                picture: PackedTarget::Default(passes.read_back(picture)),
+                ids: Some(passes.read_back(ids)),
+                depth: Some(passes.read_back(depth)),
+            })
+        };
+
+        let mut metadata = FrameMetadata::new(frame);
+        metadata.tick = Some(open.0);
+        metadata.frame_rate = Some(time.rate.parts());
+        metadata.seed = Some(scene.seed);
+        metadata.samples = Some(4);
+        metadata.shot = Some(state.shot.to_string());
+        Ok(Started {
+            frame: self.runner.start(passes).map_err(of_card)?,
+            metadata,
+            output,
+            asked,
+        })
+    }
+
+    pub(crate) fn finish(&mut self, started: Started) -> Result<Drawn, Error> {
+        let done = self.runner.finish(started.frame).map_err(of_card)?;
+        let rays = match started.asked {
+            Some(asked) => self.geometry.finish(&done, asked)?,
+            None => rendom_geometry::Counts::default(),
+        };
+        let (frame, picture) = match started.output {
+            FastOutput::Rgba8(rb) => {
+                let bytes = done.bytes(rb).map_err(of_card)?;
+                let pixels = (self.quality.size[0] * self.quality.size[1]) as usize;
+                let mut rgb = Vec::with_capacity(pixels * 3);
+                for chunk in bytes.chunks_exact(4) {
+                    rgb.push(chunk[0]);
+                    rgb.push(chunk[1]);
+                    rgb.push(chunk[2]);
+                }
+                let extent = Extent2D::new(self.quality.size[0], self.quality.size[1])
+                    .map_err(of_image)?;
+                let picture = Image::from_u8(extent, PixelFormat::Rgb8, ColorSpace::Srgb, rgb)
+                    .map_err(of_image)?;
+                let frame = Frame::from_color(started.metadata, picture.clone()).map_err(of_image)?;
+                (frame, picture)
+            }
+            FastOutput::Packed(_) => {
+                return Err(Error::new(
+                    rendom_core::Failure::Usage,
+                    "render.picture_out",
+                    "finish() cannot be called when PictureOut::GpuImage is active",
+                    "call finish_gpu_image() instead",
+                ));
+            }
+            FastOutput::FullLayers(layers) => {
+                pack(&done, layers, started.metadata, self.quality.size)?
+            }
+        };
+        Ok(Drawn {
+            frame,
+            picture,
+            report: done.report,
+            rays,
+            remembered: Remembered::default(),
+            focus_off: None,
+        })
+    }
+
+    pub(crate) fn finish_gpu_image(
+        &mut self,
+        started: Started,
+    ) -> Result<(rendom_gpu::Image, rendom_graph::Report), Error> {
+        let done = self.runner.finish(started.frame).map_err(of_card)?;
+        if let Some(asked) = started.asked {
+            let _ = self.geometry.finish(&done, asked)?;
+        }
+        let FastOutput::Packed(target) = started.output else {
+            return Err(Error::new(
+                rendom_core::Failure::Usage,
+                "render.picture_out",
+                "finish_gpu_image requires set_picture_out(PictureOut::GpuImage) before start()",
+                "call renderer.set_picture_out(PictureOut::GpuImage) before starting frames",
+            ));
+        };
+        let img = take_gpu_image(target)?;
+        Ok((img, done.report))
+    }
+
+    pub(crate) fn finish_rgba8(
+        &mut self,
+        started: Started,
+        out: &mut Vec<u8>,
+    ) -> Result<rendom_graph::Report, Error> {
+        let done = self.runner.finish(started.frame).map_err(of_card)?;
+        if let Some(asked) = started.asked {
+            let _ = self.geometry.finish(&done, asked)?;
+        }
+        let FastOutput::Rgba8(rb) = started.output else {
+            return Err(Error::new(
+                rendom_core::Failure::Usage,
+                "render.picture_out",
+                "finish_rgba8 requires set_picture_out(PictureOut::Rgba8) before start()",
+                "call renderer.set_picture_out(PictureOut::Rgba8) before starting frames",
+            ));
+        };
+        let bytes = done.bytes(rb).map_err(of_card)?;
+        let used = self.quality.size[0] as usize * self.quality.size[1] as usize * 4;
+        out.clear();
+        out.extend_from_slice(&bytes[..used]);
+        Ok(done.report)
+    }
+}

@@ -26,6 +26,7 @@
 mod accel;
 mod commands;
 mod device;
+mod graphics;
 mod kernel;
 mod memory;
 mod swapchain;
@@ -33,6 +34,10 @@ mod swapchain;
 pub use accel::{Accel, Instance, Mesh, UNIT_BOX_SIDES};
 pub use commands::{Binding, Commands, Filter, Submission};
 pub use device::{Device, DeviceInfo, DeviceOptions, Fault, Speed};
+pub use graphics::{
+    ClearColor, ColorAttachment, CompareOp, DepthAttachment, DrawCall, DrawGeometry,
+    GraphicsPipeline, GraphicsPipelineDesc,
+};
 pub use kernel::Kernel;
 pub use memory::{Buffer, Bytes, Format, Image, ImageDesc, Memory};
 pub use rendom_shader::{Error, Place, Result};
