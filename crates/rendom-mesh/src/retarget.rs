@@ -1425,6 +1425,7 @@ struct PlantBoundary {
     ankle_offset: V3,
     ankle_offset_speed: V3,
     source_sole_z: [f64; 2],
+    source_standing_ankle_z: f64,
 }
 
 impl PlantInterval {
@@ -2339,6 +2340,13 @@ impl RetargetSession {
             for plant_index in 0..self.legs[index].plants.len() {
                 let leg = &self.legs[index];
                 let plant = &leg.plants[plant_index];
+                let standing = source_worlds(
+                    &self.source,
+                    self.clip_index,
+                    (plant.start + plant.end) * 0.5,
+                    false,
+                    self.source_velocity,
+                );
                 let boundaries = [plant.start, plant.end].map(|t| {
                     let source = source_worlds(
                         &self.source,
@@ -2379,6 +2387,7 @@ impl RetargetSession {
                         ankle_offset: v_sub(plant.ankle, fk_at(t)),
                         ankle_offset_speed: speed,
                         source_sole_z: source_sole_z(leg, &source),
+                        source_standing_ankle_z: standing[leg.src_foot][3][2],
                     }
                 });
                 self.legs[index].plants[plant_index].boundaries = boundaries;
@@ -2719,15 +2728,19 @@ impl RetargetSession {
                 v_add(at_ankle, v_scale(v_sub(at_toe, at_ankle), point.toe_weight))
             })
         };
-        let lowest = leg.sole.iter().map(|point| {
-            sole_offset(point, rotation, toe_rotation)[2]
-        }).reduce(f64::min);
-        let floor = lowest.map_or(leg.rest_ankle_height, |z| self.tgt_floor_z - z);
+        let sole_min = |rotation, toe_rotation| {
+            leg.sole
+                .iter()
+                .map(|point| sole_offset(point, rotation, toe_rotation)[2])
+                .reduce(f64::min)
+        };
+        let mut lowest = sole_min(rotation, toe_rotation);
         let right = leg.plants.partition_point(|plant| plant.start <= t);
         let previous = right.checked_sub(1).map(|i| &leg.plants[i]);
         let next = leg.plants.get(right);
         let swing = self.plant_lock && lowest.is_some() && weight < 1.0;
         let mut captured_gap = None;
+        let mut swing_height = None;
         if swing {
             let previous_boundary = previous.map(|plant| plant.boundaries[1]);
             let next_boundary = next.map(|plant| plant.boundaries[0]);
@@ -2767,8 +2780,46 @@ impl RetargetSession {
                         a.source_sole_z[i] + (b.source_sole_z[i] - a.source_sole_z[i]) * mix;
                     (z[i] - baseline).max(0.0)
                 });
-                captured_gap =
-                    Some((gap[0].min(gap[1]) * heel + gap[1] * (1.0 - heel)) * self.hip_ratio);
+                let contact_gap =
+                    (gap[0].min(gap[1]) * heel + gap[1] * (1.0 - heel)) * self.hip_ratio;
+                captured_gap = Some(contact_gap);
+
+                // Retarget ankle elevation independently of the boot's pitch.
+                // The sole proxy above only controls the roll near contact.
+                let flat_height = |plant: &PlantInterval| {
+                    self.tgt_floor_z - sole_min(plant.rotation, plant.toe_rotation).unwrap_or(0.0)
+                };
+                let start_height = previous.or(next).map_or(leg.rest_ankle_height, flat_height);
+                let end_height = next.or(previous).map_or(start_height, flat_height);
+                let source_standing = a.source_standing_ankle_z
+                    + (b.source_standing_ankle_z - a.source_standing_ankle_z) * mix;
+                let height = start_height + (end_height - start_height) * mix
+                    + (source[leg.src_foot][3][2] - source_standing) * self.hip_ratio;
+                let mid_swing = smooth_unit(u / 0.36) * smooth_unit((1.0 - u) / 0.36);
+                // Retain a small margin over the floor while the recorded
+                // contact proxy still indicates flight.
+                let flight_margin = 0.003 * smooth_unit(contact_gap / 0.006);
+                let guard = (0.0101 * mid_swing).max(flight_margin);
+                let mut floor = self.tgt_floor_z - lowest.unwrap_or(0.0);
+                let deficit = floor + guard - height;
+                if deficit > 0.0 {
+                    let flat = level_foot_rotation(rotation, self.tgt_rest_rot[leg.tgt_foot]);
+                    let pitch = f64::from(q_angle_deg(q_mul(q_inv(rotation), flat)));
+                    if pitch > 1e-6 {
+                        let pitch_budget =
+                            8.0 + 10.0 * heel * smooth_unit(contact_gap / 0.018);
+                        let amount = (pitch_budget / pitch).min(1.0) * smooth_unit(deficit / 0.012);
+                        let flatter = q_slerp(rotation, flat, amount);
+                        let flatter_sole = sole_min(flatter, toe_rotation);
+                        let flatter_floor = self.tgt_floor_z - flatter_sole.unwrap_or(0.0);
+                        if flatter_floor < floor {
+                            rotation = flatter;
+                            lowest = flatter_sole;
+                            floor = flatter_floor;
+                        }
+                    }
+                }
+                swing_height = Some(height.max(floor + guard));
             }
         }
         let near_plant = match (previous, next) {
@@ -2809,11 +2860,10 @@ impl RetargetSession {
                 position[axis] += (pivot[axis] - position[axis]) * contact;
             }
         }
+        let floor = lowest.map_or(leg.rest_ankle_height, |z| self.tgt_floor_z - z);
         let original_z = position[2];
-        if let Some(gap) = captured_gap {
-            // Taper only the last millimetres, where capture noise can cross the floor.
-            // The profile already reaches zero at the swing boundaries.
-            position[2] = floor + gap * gap / (gap + 0.003);
+        if let Some(height) = swing_height {
+            position[2] = height + (floor - height) * weight;
         } else if !self.pelvis_heights.is_empty() && !leg.sole.is_empty() {
             position[2] += (floor - position[2]) * weight;
         }
@@ -2879,14 +2929,6 @@ impl RetargetSession {
             let ankle = pos_of(&worlds[leg.tgt_foot]);
             let max_reach = (self.leg_reach * (l1 + l2)).max((l1 - l2).abs() + 1e-4 * (l1 + l2));
             let mut position = goal.position;
-            if has_swing_path && goal.weight < 1.0 {
-                // In flight the copied bend sets the ankle height when it clears the sole target.
-                let radius = v_len(v_sub(hip, ankle)).min(max_reach);
-                let horizontal = (position[0] - hip[0]).hypot(position[1] - hip[1]);
-                let following =
-                    hip[2] - (radius * radius - horizontal * horizontal).max(0.0).sqrt();
-                position[2] += (following - position[2]).max(0.0) * (1.0 - goal.weight);
-            }
             // The stance knee prior may pull a lifted ankle horizontally to
             // recover leg length. Let swing use its clearance and XY together.
             if goal.weight == 1.0
