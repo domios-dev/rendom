@@ -463,13 +463,19 @@ fn thing<'a>(
             digest,
             parts,
             ticks: _, // the form of a frame, in `one`
+            ik,
             extra: _,
             operators: _,
         } => {
             let (table, _) = table.expect("a mesh is one piece");
             let rest = table.pieces(object.id())?;
             let rest = Digest::of(bytemuck::cast_slice(&rest));
-            ("pieces", json(&rest), json(&("mesh", digest, parts)))
+            let desc = if ik.is_empty() {
+                json(&("mesh", digest, parts))
+            } else {
+                json(&("mesh", digest, parts, ik))
+            };
+            ("pieces", json(&rest), desc)
         }
         Build::Copies {
             of: _, // above, in this order

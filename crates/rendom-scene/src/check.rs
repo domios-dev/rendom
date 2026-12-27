@@ -193,6 +193,9 @@ fn no_model(scene: &Scene, model: &Name, object: &Object) -> Option<Error> {
         {
             says("model.moves", "has a motion of its own", still)
         }
+        Build::Mesh { ik, .. } if !ik.is_empty() => {
+            says("model.moves", "has IK constraints of its own", "put one object per animated character instead of copies")
+        }
         Build::Solid { .. } | Build::Pieces { .. } | Build::Mesh { .. }
             if look.is_some_and(|look| look.kind.as_str() == "material.pane") =>
         {
@@ -589,7 +592,7 @@ pub(crate) fn check_located(
                 obj_path,
             ));
         }
-        if let Build::Mesh { file, .. } = &object.build {
+        if let Build::Mesh { file, ik, .. } = &object.build {
             let kind = file.rsplit('.').next().unwrap_or_default().to_lowercase();
             let fault = path_fault(file).map(str::to_owned).or_else(|| {
                 let known = ["glb", "gltf"].contains(&kind.as_str());
@@ -605,6 +608,123 @@ pub(crate) fn check_located(
                     &format!("{obj_path}/build/file"),
                     obj_path,
                 ));
+            }
+            let mut ik_names = BTreeSet::new();
+            for (idx, item) in ik.iter().enumerate() {
+                let ik_path = format!("{obj_path}/build/ik/{idx}");
+                if item.name.as_str().contains('.') || item.name.is_member() {
+                    errors.push(locate(
+                        refused(
+                            "ik.invalid_value",
+                            format!(
+                                "IK constraint \"{}\" on \"{}\" must not contain dots or slashes",
+                                item.name, object.name
+                            ),
+                            "use a plain lowercase name like foot_l, hand_r, or head",
+                        ),
+                        &format!("{ik_path}/name"),
+                        &ik_path,
+                    ));
+                }
+                if !ik_names.insert(&item.name) {
+                    errors.push(locate(
+                        refused(
+                            "ik.duplicate_name",
+                            format!("object \"{}\" defines IK constraint \"{}\" twice", object.name, item.name),
+                            "give each IK constraint on an object its own name",
+                        ),
+                        &format!("{ik_path}/name"),
+                        &ik_path,
+                    ));
+                }
+                if item.bone.trim().is_empty() {
+                    errors.push(locate(
+                        refused(
+                            "ik.invalid_value",
+                            format!("IK constraint \"{}\" on \"{}\" has an empty bone name", item.name, object.name),
+                            "set bone to a joint name in the .glb skeleton (see `rendom scene ik show`)",
+                        ),
+                        &format!("{ik_path}/bone"),
+                        &ik_path,
+                    ));
+                }
+                if item.root.as_deref().is_some_and(|r| r.trim().is_empty()) {
+                    errors.push(locate(
+                        refused(
+                            "ik.invalid_value",
+                            format!("IK constraint \"{}\" on \"{}\" has an empty root bone name", item.name, object.name),
+                            "set root to an ancestor joint name or omit root",
+                        ),
+                        &format!("{ik_path}/root"),
+                        &ik_path,
+                    ));
+                }
+                if !item.target.iter().all(|v| v.is_finite()) {
+                    errors.push(locate(
+                        refused(
+                            "ik.invalid_value",
+                            format!("IK constraint \"{}\" on \"{}\" has a non-finite target", item.name, object.name),
+                            "write three finite numbers for target [x, y, z]",
+                        ),
+                        &format!("{ik_path}/target"),
+                        &ik_path,
+                    ));
+                }
+                if item.pole.is_some_and(|p| !p.iter().all(|v| v.is_finite())) {
+                    errors.push(locate(
+                        refused(
+                            "ik.invalid_value",
+                            format!("IK constraint \"{}\" on \"{}\" has a non-finite pole", item.name, object.name),
+                            "write three finite numbers for pole [x, y, z] or omit pole",
+                        ),
+                        &format!("{ik_path}/pole"),
+                        &ik_path,
+                    ));
+                }
+                if !item.weight.is_finite() || !(0.0..=1.0).contains(&item.weight) {
+                    errors.push(locate(
+                        refused(
+                            "ik.invalid_value",
+                            format!(
+                                "IK constraint \"{}\" on \"{}\" has weight {} outside 0..=1",
+                                item.name, object.name, item.weight
+                            ),
+                            "set weight between 0.0 and 1.0",
+                        ),
+                        &format!("{ik_path}/weight"),
+                        &ik_path,
+                    ));
+                }
+                if let Some(max_angle) = item.max_angle
+                    && (!max_angle.is_finite() || !(0.0..=180.0).contains(&max_angle))
+                {
+                    errors.push(locate(
+                        refused(
+                            "ik.invalid_value",
+                            format!(
+                                "IK constraint \"{}\" on \"{}\" has max_angle {max_angle} outside 0..=180",
+                                item.name, object.name
+                            ),
+                            "set max_angle in degrees between 0 and 180",
+                        ),
+                        &format!("{ik_path}/max_angle"),
+                        &ik_path,
+                    ));
+                }
+                if let Some(axis) = item.aim_axis {
+                    let len2 = dot(axis, axis);
+                    if !axis.iter().all(|v| v.is_finite()) || len2 <= 1e-12 {
+                        errors.push(locate(
+                            refused(
+                                "ik.invalid_value",
+                                format!("IK constraint \"{}\" on \"{}\" has an invalid aim_axis", item.name, object.name),
+                                "set aim_axis to a non-zero finite direction such as [0, -1, 0]",
+                            ),
+                            &format!("{ik_path}/aim_axis"),
+                            &ik_path,
+                        ));
+                    }
+                }
             }
         }
         let kinds = object.looks().filter_map(|look| scene.looks.get(look));

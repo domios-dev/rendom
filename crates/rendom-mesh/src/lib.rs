@@ -9,12 +9,17 @@
 
 mod cut;
 mod file;
+pub mod ik;
 pub mod meshlet;
 mod picture;
 mod skin;
 mod walk;
 
 pub use file::{Bytes, neighbours};
+pub use ik::{
+    DEFAULT_FABRIK_ITERATIONS, DEFAULT_FABRIK_TOLERANCE, DEFAULT_LOOK_AT_AIM_AXIS, DEFAULT_LOOK_AT_MAX_ANGLE_DEG,
+    IkConstraint, IkKind, ResolvedIk, mesh_to_world_point, nearest_bones, safe_mesh_size, world_to_mesh_point,
+};
 pub use meshlet::{
     ClusterBvhNode, ClusterGroupDesc, ClusterLodLevel, DrawIndexedIndirectCommand, MAX_MESHLET_TRIANGLES,
     MAX_MESHLET_VERTICES, MeshTransform, MeshletBuffers, MeshletConfig, MeshletDesc, MeshletHierarchy,

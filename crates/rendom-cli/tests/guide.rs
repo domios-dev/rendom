@@ -264,7 +264,7 @@ fn is_dotted_error_code(s: &str) -> bool {
             | "job"
             | "clip"
     );
-    let known_prefix = known_prefix || matches!(prefix, "part" | "repeat" | "split");
+    let known_prefix = known_prefix || matches!(prefix, "part" | "repeat" | "split" | "ik");
     known_prefix
         && suffix
             .bytes()
@@ -1209,6 +1209,12 @@ fn seed_voice_and_history(film: &Path, name: &str) {
         std::fs::create_dir(film.join("meshes")).unwrap();
         let stone = include_bytes!("../../../tests/fixtures/mesh/stone.glb");
         std::fs::write(film.join("meshes/stone.glb"), stone).unwrap();
+    }
+    if name == "scene ik" {
+        std::fs::create_dir_all(film.join("meshes")).unwrap();
+        let stone = include_bytes!("../../../tests/fixtures/mesh/stone.glb");
+        std::fs::write(film.join("meshes/stone.glb"), stone).unwrap();
+        run("rendom scene mesh add rig meshes/stone.glb height=1 at=[4,0,0.5] --by anna");
     }
     if name.starts_with("scene ") {
         run("rendom scene set still_box.yaw 24 --by ben");

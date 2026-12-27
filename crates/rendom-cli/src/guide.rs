@@ -1036,11 +1036,11 @@ pub fn command_help(cmd: &Command, json_mode: bool) -> Output {
 fn list_all_help(json_mode: bool) -> Output {
     let commands = table::all();
     let mut text = String::new();
-    writeln!(text, "RENDOM COMMANDS").ok();
+    writeln!(text, "RENDOM COMMANDS — run `rendom <command>`").ok();
     writeln!(text).ok();
     for cmd in &commands {
         let gpu = if cmd.needs_gpu { " [GPU]" } else { "" };
-        writeln!(text, "  rendom {:<14} {}{}", cmd.name(), cmd.summary, gpu).ok();
+        writeln!(text, "  {:<14} {}{}", cmd.name(), cmd.summary, gpu).ok();
     }
     writeln!(text).ok();
     writeln!(

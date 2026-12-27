@@ -391,26 +391,17 @@ impl Channel {
 }
 
 impl Skeleton {
-    /// Skinning matrices (`world[joint] * inverse_bind[joint]`) for the file's default rest pose.
-    pub fn rest_bones(&self) -> Vec<BoneMatrix> {
-        let locals: Vec<Mat4d> = self
-            .nodes
-            .iter()
-            .map(|node| match node.matrix {
-                Some(m) => m.map(|col| col.map(f64::from)),
-                None => trs_to_mat4d(node.translation, node.rotation, node.scale),
-            })
-            .collect();
-        self.bones_from_locals(&locals)
-    }
-
-    /// Evaluates clip `clip_index` at `time_seconds` into per-joint skinning matrices.
-    ///
-    /// When `looping` is true and the clip has positive duration, `time_seconds` wraps modulo `duration`.
-    /// If `clip_index` is out of range, returns [`Skeleton::rest_bones`].
-    pub fn bones_at(&self, clip_index: usize, time_seconds: f32, looping: bool) -> Vec<BoneMatrix> {
-        let Some(clip) = self.clips.get(clip_index) else {
-            return self.rest_bones();
+    /// Evaluates per-node local transforms in engine axes for `clip_index` (or rest pose when `None`).
+    pub(crate) fn eval_locals(&self, clip_index: Option<usize>, time_seconds: f32, looping: bool) -> Vec<Mat4d> {
+        let Some(clip) = clip_index.and_then(|idx| self.clips.get(idx)) else {
+            return self
+                .nodes
+                .iter()
+                .map(|node| match node.matrix {
+                    Some(m) => m.map(|col| col.map(f64::from)),
+                    None => trs_to_mat4d(node.translation, node.rotation, node.scale),
+                })
+                .collect();
         };
         let t = if looping && clip.duration > 0.0 {
             time_seconds.rem_euclid(clip.duration)
@@ -440,8 +431,7 @@ impl Skeleton {
                 }
             }
         }
-        let locals: Vec<Mat4d> = self
-            .nodes
+        self.nodes
             .iter()
             .zip(trs)
             .map(|(node, (tr, rot, sc, animated))| {
@@ -453,7 +443,21 @@ impl Skeleton {
                     trs_to_mat4d(tr, rot, sc)
                 }
             })
-            .collect();
+            .collect()
+    }
+
+    /// Skinning matrices (`world[joint] * inverse_bind[joint]`) for the file's default rest pose.
+    pub fn rest_bones(&self) -> Vec<BoneMatrix> {
+        let locals = self.eval_locals(None, 0.0, true);
+        self.bones_from_locals(&locals)
+    }
+
+    /// Evaluates clip `clip_index` at `time_seconds` into per-joint skinning matrices.
+    ///
+    /// When `looping` is true and the clip has positive duration, `time_seconds` wraps modulo `duration`.
+    /// If `clip_index` is out of range, returns [`Skeleton::rest_bones`].
+    pub fn bones_at(&self, clip_index: usize, time_seconds: f32, looping: bool) -> Vec<BoneMatrix> {
+        let locals = self.eval_locals(Some(clip_index), time_seconds, looping);
         self.bones_from_locals(&locals)
     }
 

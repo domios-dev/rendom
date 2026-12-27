@@ -28,6 +28,8 @@ rendom frame --at 0f
 - `looks.mesh_colours`: of the kind `material.mesh`; its `tint`, `roughness`, `glow` and `snow` change the colours of all files.
 
 Up and front of the file are turned to those of the scene. Many of one kind are copies: write the mesh as the only thing of one of `models`, and an object of `copies` that names it (`rendom guide tables`); its triangles are stored once. A shader of yours (`rendom guide shaders`) starts from the file with `Surface s = meshSurface(hit);` and finds its place in the pictures with `meshUv(hit).at`. Leaves cut out of cards by a picture work, near and far. A film of forms, one mesh for each moment, needs `asset.extras.rendom.ticks` in the file. Skeletons and their bone animations move on the card by time; optional tracks `<object>.pace`, `<object>.phase` (cycles), `<object>.time` (seconds) and `<object>.clip` drive each object independently without duplicating triangles. Shape keys and non-skeleton animations stay at rest.
+Runtime IK (`build.ik`: `two_bone`, `fabrik`, `look_at`, managed with `rendom scene ik`) solves in world or local space across full and fast renderers with zero shader recompiles.
+Animate IK targets, poles, and blend weights with `rendom scene ik pin` or spline tracks `<object>.ik.<name>.{x,y,z,weight,pole.x,pole.y,pole.z}`.
 
 ## Picture
 
