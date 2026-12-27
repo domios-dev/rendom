@@ -954,6 +954,68 @@ fn pelvis_height_fits_longer_thighs_and_thicker_soles_to_contact() {
 }
 
 #[test]
+fn touchdown_does_not_reverse_the_step_and_swing_clears_the_floor() {
+    let with_soles = |toe_y| {
+        let mut rig = synthetic_15_bone_rig(0.85);
+        let worlds = rig.node_worlds_with_ik(None, 0.0, false, &[]);
+        for ankle in [11, 14] {
+            let at = pos(&worlds[ankle]);
+            for x in [-0.04, 0.04] {
+                for y in [-0.04, toe_y] {
+                    rig.rest_places.push([at[0] + x, y, 0.0]);
+                    rig.rest_normals.push([0.0, 0.0, -1.0]);
+                    rig.weights.push(rendom_mesh::SkinWeight {
+                        joints: [ankle as u16, 0, 0, 0],
+                        weights: [1.0, 0.0, 0.0, 0.0],
+                    });
+                }
+            }
+        }
+        rig
+    };
+    let mut source = with_soles(0.06);
+    let target = with_soles(0.25);
+    let height = source.nodes[0].translation[2];
+    let times = vec![0.0, 0.20, 0.40, 0.60, 0.80, 1.0, 1.25];
+    let travel = [(0.0, 0.0), (0.0, 0.0), (0.06, 0.06), (0.17, 0.06), (0.25, 0.03), (0.29, 0.0), (0.29, 0.0)];
+    let mut channels = vec![Channel {
+        node: 0,
+        times: times.clone(),
+        values: Track::Translation(travel.map(|(y, z)| [0.0, y, height + z]).to_vec()),
+        interpolation: Interpolation::Linear,
+    }];
+    for ankle in [11, 14] {
+        channels.push(Channel {
+            node: ankle,
+            times: times.clone(),
+            values: Track::Rotation(
+                [0.0, 0.0, -0.5, -0.5, -0.40, -0.30, -0.30]
+                    .map(|pitch| turn_around([1.0, 0.0, 0.0], pitch))
+                    .to_vec(),
+            ),
+            interpolation: Interpolation::Linear,
+        });
+    }
+    source.clips.push(Clip { name: "step".into(), duration: 1.25, channels });
+    let mut map = RetargetMap::build(&source, &target, None).unwrap();
+    map.ik.foot_pitch_degrees = [Some(0.0); 2];
+    let lock = RetargetSession::new(source, target.clone(), &map, 0).unwrap();
+    let mut last = pos(&lock.node_worlds_at(0.79, false)[11])[1];
+    let mut largest_reverse = 0.0_f32;
+    for frame in 80..=112 {
+        let y = pos(&lock.node_worlds_at(frame as f32 / 100.0, false)[11])[1];
+        largest_reverse = largest_reverse.max(last - y);
+        last = y;
+    }
+    let skin = target.skin(&lock.bones_at(0.50, false));
+    let swing_gap = skin.places[..4].iter().map(|p| p[2]).fold(f32::INFINITY, f32::min);
+    assert!(
+        largest_reverse <= 0.005 && swing_gap >= 0.010,
+        "touchdown reversed {largest_reverse} m and swing cleared {swing_gap} m",
+    );
+}
+
+#[test]
 fn foot_plant_skate_under_2mm_hand_ik_under_5mm_and_bake_matches_live() {
     let mut src45 = synthetic_45_bone_rig(0.92, false);
     src45.clips[0].duration = 1.35;
