@@ -16,8 +16,14 @@ float fog_even(Fog f, float z, float dz, float t)
     return f.haze * t + f.dense * min(e * sum, t);
 }
 
+float fog_variation(float span) { return 1.0 - smoothstep(0.5, 2.0, span); }
+// Means of the clamped patch noise and the shaped band noise.
+static const float FILTERED_PATCH_MEAN = -0.20;
+static const float FILTERED_BAND_MEAN = 0.135;
+
 // What the patches and the bands add to the even part at a place; may be below 0.
-float fog_uneven(Fog f, float3 p, float time)
+// cell is the world-space displacement covered by a single density sample.
+float fog_uneven(Fog f, float3 p, float time, float3 cell)
 {
     float a = radians(f.drift_way);
     float3 q = p - float3(cos(a), sin(a), 0.0) * (f.drift * time);
@@ -25,22 +31,37 @@ float fog_uneven(Fog f, float3 p, float time)
     float layer = fog_layer(f, p.z);
     if (f.patches > 0.0 && layer > 1e-6)
     {
-        // seen from the side a patch is a low bank
-        float3 u = float3(q.xy, q.z * 3.0) / f.patch_size;
-        float n = smooth_noise(u, 901).height + 0.5 * smooth_noise(u * 2.1 + 5.0, 902).height;
-        sum += layer * f.patches * clamp(3.2 * n - 0.25, -1.0, 1.5);
+        // Seen from the side a patch is a low bank. Long cells see the mean.
+        float span = length(float3(cell.xy, 3.0 * cell.z)) / f.patch_size;
+        float patch = FILTERED_PATCH_MEAN;
+        if (span < 2.0)
+        {
+            float3 u = float3(q.xy, q.z * 3.0) / f.patch_size;
+            float n = smooth_noise(u, 901).height + 0.5 * smooth_noise(u * 2.1 + 5.0, 902).height;
+            patch = clamp(3.2 * n - 0.25, -1.0, 1.5);
+            if (span > 0.5) patch = lerp(FILTERED_PATCH_MEAN, patch, fog_variation(span));
+        }
+        sum += layer * f.patches * patch;
     }
     if (f.bands > 0.0)
     {
         float inside = smoothstep(f.band_low - f.band_thick, f.band_low, p.z) * (1.0 - smoothstep(f.band_high, f.band_high + f.band_thick, p.z));
         if (inside > 0.0)
         {
-            float3 u = float3(q.xy / f.band_size, q.z / f.band_thick * 0.5);
-            sum += f.bands * inside * smoothstep(0.05, 0.45, smooth_noise(u, 911).height + 0.35 * smooth_noise(u * 2.3 + 3.0, 912).height);
+            float span = length(float3(cell.xy / f.band_size, 0.5 * cell.z / f.band_thick));
+            float band = FILTERED_BAND_MEAN;
+            if (span < 2.0)
+            {
+                float3 u = float3(q.xy / f.band_size, q.z / f.band_thick * 0.5);
+                band = smoothstep(0.05, 0.45, smooth_noise(u, 911).height + 0.35 * smooth_noise(u * 2.3 + 3.0, 912).height);
+                if (span > 0.5) band = lerp(FILTERED_BAND_MEAN, band, fog_variation(span));
+            }
+            sum += f.bands * inside * band;
         }
     }
     return sum;
 }
+float fog_uneven(Fog f, float3 p, float time) { return fog_uneven(f, p, time, float3(0.0)); }
 float fog_density(Fog f, float3 p, float time) { return max(0.0, f.haze + fog_layer(f, p.z) + fog_uneven(f, p, time)); }
 
 // How much more light goes this way than evenly to all sides; `along`: cosine between the light's way and ours.
