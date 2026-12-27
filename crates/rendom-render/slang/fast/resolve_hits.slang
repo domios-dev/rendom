@@ -4,6 +4,7 @@
 #include "rest.slang"
 #if MESHES
 #include "mesh.slang"
+#include "tiles.slang"
 StructuredBuffer<uint3> mesh_triangles;
 #if LOD_MESHLETS
 StructuredBuffer<uint3> lod_triangles;
@@ -113,6 +114,10 @@ StructuredBuffer<Named> named;
 
 RWStructuredBuffer<Hit> hits;
 RWStructuredBuffer<Ray> rays;
+#if MESHES
+RWStructuredBuffer<uint> face_normals;
+RWStructuredBuffer<uint> edge_face_normals;
+#endif
 #if SKINS
 RWStructuredBuffer<uint2> skins;
 RWStructuredBuffer<uint2> edge_skins;
@@ -202,11 +207,12 @@ Ray cameraRay(uint2 pixel, float2 offset)
 }
 
 // Reconstructs exact Hit (and optional skin uint2 + material family) from one visibility sample.
-void reconstruct(uint2 vis, Ray ray, out Hit hit, out uint2 skin_out, out uint family_out)
+void reconstruct(uint2 vis, Ray ray, out Hit hit, out uint2 skin_out, out uint family_out, out uint face_normal)
 {
     hit = { float3(0.0), -1.0, float3(0.0), 0, float3(0.0), NO_PIECE, float3(0.0), 0, float3(1.0), NO_PIECE, float4(0, 0, 0, 1) };
     skin_out = uint2(0, 0);
     family_out = NONE;
+    face_normal = 0u;
     if (vis.x == EMPTY_VIS) return;
 
     uint kind = vis.x >> 28u;
@@ -295,6 +301,9 @@ void reconstruct(uint2 vis, Ray ray, out Hit hit, out uint2 skin_out, out uint f
         float3 local_norm = w.x * n0 + w.y * n1 + w.z * n2;
         float3 face = cross(e1, e2);
         if (dot(face, rd) > 0.0) face = -face;
+        // The visibility mesh and the shadow mesh use the same triangle indices here.
+        if (!is_lod && dot(face, face) > 0.0)
+            face_normal = pack_normal(rotate(n.turn, normalize(face)));
         if (dot(local_norm, local_norm) < 1e-8) local_norm = face;
         float side = dot(local_norm, face) < 0.0 ? -1.0 : 1.0;
         local_norm = normalize(side * local_norm);
@@ -488,9 +497,13 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 g
         Hit hit0;
         uint2 skin0;
         uint fam0;
-        reconstruct(s[rep[0]], ray0, hit0, skin0, fam0);
+        uint face0;
+        reconstruct(s[rep[0]], ray0, hit0, skin0, fam0, face0);
         hits[at] = hit0;
         rays[at] = ray0;
+#if MESHES
+        face_normals[at] = face0;
+#endif
 #if SKINS
         skins[at] = skin0;
 #endif
@@ -528,10 +541,14 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 g
                     Hit hj;
                     uint2 skinj;
                     uint famj;
-                    reconstruct(s[rep[j]], rj, hj, skinj, famj);
+                    uint facej;
+                    reconstruct(s[rep[j]], rj, hj, skinj, famj, facej);
                     edge_hits[slot] = hj;
                     edge_rays[slot] = rj;
                     edge_pixels[slot] = at;
+#if MESHES
+                    edge_face_normals[slot] = facej;
+#endif
 #if SKINS
                     edge_skins[slot] = skinj;
 #endif
