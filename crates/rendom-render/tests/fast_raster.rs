@@ -96,6 +96,48 @@ fn fast_raster_zero_validation_errors_and_matches_full_ids() {
     );
 }
 
+#[test]
+fn foggy_edges_use_their_own_pixel_in_every_draw() {
+    let scene = json!({
+        "schema": "rendom.scene/1", "name": "edge_repeat", "frame": [16, 9], "seed": 77,
+        "objects": [
+            {"name": "floor", "class": "free", "at": [0, 0, -0.16], "size": [25, 40, 0.3], "look": "slate"},
+            {"name": "tread", "class": "free", "at": [0, 1.05, 0.1], "size": [1.5, 1.9, 0.2], "look": "stone"},
+            {"name": "riser", "class": "free", "at": [0.42, 0.49, 0.33], "size": [0.45, 0.5, 0.66], "look": "slate"}
+        ],
+        "looks": {
+            "slate": {"kind": "material.plain", "values": {"colour": [0.055, 0.068, 0.084], "mirror": 0}},
+            "stone": {"kind": "material.plain", "values": {"colour": [0.32, 0.17, 0.074], "mirror": 0}},
+            "sky": {"kind": "light.sky", "values": {"low": [0.024, 0.036, 0.054], "high": [0.012, 0.022, 0.04], "fill": [0.024, 0.036, 0.056]}},
+            "key": {"kind": "light.key", "values": {"direction": [-0.4, 0.65, 0.65], "colour": [1, 0.85, 0.58], "strength": 1.9, "size": 0.25}},
+            "air": {"kind": "air.fog", "values": {"dense": 0.045, "haze": 0.025, "halo": 0}},
+            "finish": {"kind": "picture.finish", "values": {"still": 0, "focus": 0, "soften": 0, "grain": 0}}
+        },
+        "shots": [{"name": "main", "from": 0, "to": 1, "shutter": 0, "camera": [
+            {"at": 0, "pos": [0.82, -3.45, 1.32], "target": [0, 0, 0.57], "vfov": 35}
+        ]}]
+    });
+    let scene = Scene::read("scene.json", &scene.to_string()).unwrap();
+    let time = FilmTime::read("time.json", r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let film = Film { scene: &scene, time: &time, folder: folder.path() };
+    let quality = Quality::named(Quality::FAST).unwrap().for_frame(scene.frame);
+    let mut renderer = Renderer::new(&GPU, film, &quality).unwrap();
+    let mut draw = || {
+        let started = renderer.start(0).unwrap();
+        renderer.finish(started).unwrap().picture
+    };
+    let first = draw();
+    let expected = first.pixels().as_u8().unwrap();
+    for repeat in 2..=5 {
+        let again = draw();
+        let actual = again.pixels().as_u8().unwrap();
+        let changed = expected.iter().zip(actual).filter(|(a, b)| a != b).count();
+        assert_eq!(changed, 0, "draw {repeat} changed colour channels");
+    }
+    GPU.check().unwrap();
+}
+
 fn percentile(sorted: &[f64], p: f64) -> f64 {
     let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
     sorted[idx.min(sorted.len() - 1)]

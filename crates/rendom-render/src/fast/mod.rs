@@ -1190,6 +1190,7 @@ impl<'a> Fast<'a> {
         let tile_masks = passes.temp_buffer("tile masks", 8 * u64::from(tiles_x * tiles_y));
         let edge_hits = passes.temp_buffer("edge hits", HIT_BYTES * u64::from(max_edges));
         let edge_rays = passes.temp_buffer("edge rays", size_of::<Ray>() as u64 * u64::from(max_edges));
+        let edge_pixels = passes.temp_buffer("edge image pixels", 4 * u64::from(max_edges));
         let edge_counter = passes.temp_buffer("edge counter", 16);
         passes.fill(edge_counter, 0);
         let skins = self
@@ -1222,6 +1223,7 @@ impl<'a> Fast<'a> {
             .write("tile_masks", tile_masks)
             .write("edge_hits", edge_hits)
             .write("edge_rays", edge_rays)
+            .write("edge_pixels", edge_pixels)
             .update("edge_counter", edge_counter)
             .write("out_ids", ids)
             .write("out_depth", depth);
@@ -1355,6 +1357,7 @@ impl<'a> Fast<'a> {
             .read("shape_faces", stage.shape_faces)
             .read("film_values", film_shade_values)
             .read("edge_counter", edge_counter)
+            .read("edge_pixels", edge_pixels)
             .write("out_light", edge_light)
             .threads([EDGE_STRIDE, edge_rows]);
 

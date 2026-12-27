@@ -121,6 +121,7 @@ RWStructuredBuffer<uint4> msaa_meta;
 RWStructuredBuffer<uint2> tile_masks;
 RWStructuredBuffer<Hit> edge_hits;
 RWStructuredBuffer<Ray> edge_rays;
+RWStructuredBuffer<uint> edge_pixels;
 RWStructuredBuffer<uint> edge_counter; // [0]=count, [1]=overflow, [2]=edge_fam_lo, [3]=edge_fam_hi
 RWStructuredBuffer<uint2> out_ids;
 RWStructuredBuffer<float> out_depth;
@@ -530,6 +531,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 g
                     reconstruct(s[rep[j]], rj, hj, skinj, famj);
                     edge_hits[slot] = hj;
                     edge_rays[slot] = rj;
+                    edge_pixels[slot] = at;
 #if SKINS
                     edge_skins[slot] = skinj;
 #endif
