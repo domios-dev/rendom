@@ -2601,7 +2601,12 @@ impl RetargetSession {
                             );
                         }
                         let (height, weight) = if contact.flat {
-                            (0.0011, 1_152_000.0)
+                            // Allow for small skin and reach differences on moving
+                            // legs. A sole held for the whole clip sits flush.
+                            let full_clip_hold = leg.plants.first().is_some_and(|plant| {
+                                plant.start == 0.0 && self.duration() - plant.end <= 1e-5
+                            });
+                            (if full_clip_hold { 0.0 } else { 0.0011 }, 1_152_000.0)
                         } else {
                             (0.0, 576_000.0)
                         };
