@@ -97,6 +97,149 @@ fn play_usage_and_errors_return_envelopes_without_gpu() {
     assert!(guide.status.success());
     let guide_text = String::from_utf8_lossy(&guide.stdout);
     assert!(guide_text.contains("rendom play"), "{guide_text}");
+
+    // render --video usage and dry-run envelopes (CPU-only).
+    let (code, env, _) = run_play(
+        &["render", "draft", "--video", "bad.txt", "--range", "0f..4f"],
+        dir.path(),
+    );
+    assert_eq!(code, 2, "{env}");
+    assert_eq!(env["error"]["code"], "cli.usage");
+
+    let (code, env, _) = run_play(
+        &[
+            "render",
+            "draft",
+            "--video",
+            "out.mp4",
+            "--range",
+            "0f..4f",
+            "--dry-run",
+        ],
+        dir.path(),
+    );
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["ok"], true, "{env}");
+    assert_eq!(env["data"]["video"], "out.mp4");
+    assert_eq!(env["data"]["frame_count"], 4);
+    assert!(!dir.path().join("out.mp4").exists());
+}
+
+#[test]
+#[ignore = "needs GPU and desktop window"]
+fn play_swapchain_validation_zero_errors_and_fast_present() {
+    let dir = tempfile::tempdir().unwrap();
+    write_light_scene(dir.path(), 2);
+
+    let out = Command::new(BIN)
+        .args([
+            "play",
+            "--shot",
+            "main",
+            "--quality",
+            "clay",
+            "--samples",
+            "1",
+            "--once",
+            "--uncapped",
+            "--json",
+        ])
+        .env("RENDOM_VALIDATION", "1")
+        .current_dir(dir.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run rendom play with validation");
+    let code = out.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let env: Value = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|e| panic!("invalid JSON ({e}):\nstdout: {stdout}\nstderr: {stderr}"));
+    assert_eq!(code, 0, "stderr: {stderr}\nenv: {env}");
+    assert_eq!(env["ok"], true, "{env}");
+    assert_eq!(env["data"]["swapchain"], true, "{env}");
+    assert_eq!(env["data"]["uncapped"], true, "{env}");
+    assert_eq!(env["data"]["shown"].as_u64(), Some(48), "{env}");
+    assert_eq!(env["data"]["dropped"].as_u64(), Some(0), "{env}");
+    let avg_present = env["data"]["avg_present_ms"].as_f64().unwrap();
+    println!("play swapchain validation: avg_present_ms={avg_present:.3}");
+    assert!(
+        avg_present < 1.0,
+        "expected avg_present_ms < 1.0 ms, got {avg_present:.3} ms"
+    );
+    let entries: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries.len(), 2, "play must write no files, found {entries:?}");
+}
+
+#[test]
+#[ignore = "needs GPU and ffmpeg"]
+fn render_video_nvenc_48f_verified_by_ffprobe_zero_pngs() {
+    let dir = tempfile::tempdir().unwrap();
+    write_light_scene(dir.path(), 2);
+    let out_mp4 = dir.path().join("out.mp4");
+
+    let (code, env, stderr) = run_play(
+        &[
+            "render",
+            "draft",
+            "--scene",
+            "scene.json",
+            "--range",
+            "0f..48f",
+            "--samples",
+            "2",
+            "--video",
+            "out.mp4",
+            "--json",
+        ],
+        dir.path(),
+    );
+    assert_eq!(code, 0, "stderr: {stderr}\nenv: {env}");
+    assert_eq!(env["ok"], true, "{env}");
+    assert_eq!(env["data"]["frames_written"].as_u64(), Some(48), "{env}");
+    assert!(out_mp4.is_file(), "out.mp4 must exist");
+
+    // Verify 0 temp PNGs and 0 .jobs directories written.
+    let entries: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        entries.iter().all(|f| !f.ends_with(".png") && f != "out" && f != ".jobs"),
+        "expected 0 PNGs/out/.jobs, found {entries:?}"
+    );
+    assert_eq!(entries.len(), 3, "expected scene.json, time.json, out.mp4; got {entries:?}");
+
+    // Verify with ffprobe: 48 frames, H.264, yuv420p, 0 audio streams.
+    let probed = rendom_output::probe_video(&out_mp4, None).expect("ffprobe out.mp4");
+    assert_eq!(probed.frame_count, 48);
+    assert_eq!(probed.codec_name, "h264");
+    assert_eq!(probed.pix_fmt, "yuv420p");
+
+    let audio_probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a",
+            "-show_entries",
+            "stream=index",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(&out_mp4)
+        .output()
+        .expect("ffprobe audio check");
+    assert!(audio_probe.status.success());
+    let audio_streams = String::from_utf8_lossy(&audio_probe.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    assert_eq!(audio_streams, 0, "expected 0 audio streams");
 }
 
 #[test]

@@ -28,6 +28,7 @@ mod commands;
 mod device;
 mod kernel;
 mod memory;
+mod swapchain;
 
 pub use accel::{Accel, Instance, Mesh, UNIT_BOX_SIDES};
 pub use commands::{Binding, Commands, Filter, Submission};
@@ -35,3 +36,4 @@ pub use device::{Device, DeviceInfo, DeviceOptions, Fault, Speed};
 pub use kernel::Kernel;
 pub use memory::{Buffer, Bytes, Format, Image, ImageDesc, Memory};
 pub use rendom_shader::{Error, Place, Result};
+pub use swapchain::Swapchain;

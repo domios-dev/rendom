@@ -1,14 +1,20 @@
 use crate::atomic::move_to_new_name;
 use crate::{OutputError, OutputErrorCode, temp_path_for};
+use crossbeam_channel::{Receiver, Sender, bounded};
 use rendom_image::{ColorSpace, Image, PixelBuffer, PixelFormat};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
+use std::time::Instant;
 
 /// Video codec supported through `ffmpeg`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VideoCodec {
     /// H.264 / AVC (`libx264`).
@@ -970,5 +976,624 @@ fn map_spawn_error(err: std::io::Error, bin: &Path, target: &Path) -> OutputErro
         )
     } else {
         OutputError::from_io(err, target, &format!("spawn '{}'", bin.display()))
+    }
+}
+
+/// Raw pixel layout streamed into [`VideoPipe`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RawPixelFormat {
+    /// Packed 24-bit sRGB (`R, G, B`, 3 bytes per pixel).
+    Rgb24,
+    /// Packed 32-bit sRGB (`R, G, B, A`, 4 bytes per pixel — matches GPU `Format::Rgba8` directly).
+    Rgba8,
+}
+
+impl RawPixelFormat {
+    pub fn bytes_per_pixel(self) -> usize {
+        match self {
+            Self::Rgb24 => 3,
+            Self::Rgba8 => 4,
+        }
+    }
+
+    fn ffmpeg_pix_fmt(self) -> &'static str {
+        match self {
+            Self::Rgb24 => "rgb24",
+            Self::Rgba8 => "rgba",
+        }
+    }
+}
+
+/// Hardware acceleration policy for [`VideoPipe`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HardwareEncoder {
+    /// Prefer NVIDIA NVENC (`h264_nvenc` / `hevc_nvenc`) when available, else software (`libx264` / `libx265`).
+    #[default]
+    Auto,
+    /// Require NVIDIA NVENC hardware encoding.
+    Nvenc,
+    /// Always use software encoding (`libx264` / `libx265`).
+    Software,
+}
+
+/// Configuration for direct asynchronous raw-frame streaming via [`VideoPipe`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoPipeConfig {
+    pub width: u32,
+    pub height: u32,
+    pub frame_rate: (u32, u32),
+    pub input_format: RawPixelFormat,
+    pub codec: VideoCodec,
+    /// Constant quality level (`-cq` for NVENC, `-crf` for libx264/libx265; default `16`).
+    pub cq: u8,
+    pub pixel_format: String,
+    pub color_tags: VideoColorTags,
+    pub ffmpeg_bin: PathBuf,
+    pub hardware: HardwareEncoder,
+    pub expected_frames: Option<usize>,
+    /// Number of raw frames buffered between the render thread and `ffmpeg` stdin.
+    pub queue_depth: usize,
+}
+
+impl VideoPipeConfig {
+    /// High-quality BT.709 `yuv420p` H.264 pipe expecting raw `Rgba8` frames at `-cq 16` with NVENC auto-detect.
+    pub fn h264_bt709(width: u32, height: u32, frame_rate: (u32, u32)) -> Self {
+        Self {
+            width,
+            height,
+            frame_rate,
+            input_format: RawPixelFormat::Rgba8,
+            codec: VideoCodec::H264,
+            cq: 16,
+            pixel_format: "yuv420p".to_string(),
+            color_tags: VideoColorTags::bt709(),
+            ffmpeg_bin: PathBuf::from("ffmpeg"),
+            hardware: HardwareEncoder::Auto,
+            expected_frames: None,
+            queue_depth: 4,
+        }
+    }
+
+    pub fn with_input_format(mut self, format: RawPixelFormat) -> Self {
+        self.input_format = format;
+        self
+    }
+
+    pub fn with_cq(mut self, cq: u8) -> Self {
+        self.cq = cq;
+        self
+    }
+
+    pub fn with_hardware(mut self, hardware: HardwareEncoder) -> Self {
+        self.hardware = hardware;
+        self
+    }
+
+    pub fn with_expected_frames(mut self, count: usize) -> Self {
+        self.expected_frames = Some(count);
+        self
+    }
+
+    pub fn frame_bytes(&self) -> usize {
+        self.width as usize * self.height as usize * self.input_format.bytes_per_pixel()
+    }
+
+    fn frame_rate_arg(&self) -> String {
+        let (num, den) = self.frame_rate;
+        if den == 1 {
+            num.to_string()
+        } else {
+            format!("{num}/{den}")
+        }
+    }
+
+    fn validate(&self, output_path: &Path) -> Result<(), OutputError> {
+        let proxy = VideoConfig {
+            width: self.width,
+            height: self.height,
+            frame_rate: self.frame_rate,
+            codec: self.codec,
+            crf: self.cq,
+            pixel_format: self.pixel_format.clone(),
+            color_tags: self.color_tags.clone(),
+            ffmpeg_bin: self.ffmpeg_bin.clone(),
+            expected_frames: self.expected_frames,
+        };
+        proxy.validate(output_path)
+    }
+}
+
+/// Summary returned when [`VideoPipe::finish`] completes and atomically commits the output video.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VideoPipeSummary {
+    pub output_path: PathBuf,
+    pub frames_written: usize,
+    pub encoder_name: String,
+    pub hardware_accelerated: bool,
+    pub write_ms: f64,
+    pub drain_ms: f64,
+}
+
+/// Probes once per process whether `ffmpeg_bin` can encode using NVENC for `codec`.
+pub fn detect_nvenc_encoder(ffmpeg_bin: &Path, codec: VideoCodec) -> Option<&'static str> {
+    let nvenc_name = match codec {
+        VideoCodec::H264 => "h264_nvenc",
+        VideoCodec::H265 => "hevc_nvenc",
+        VideoCodec::ProRes422Hq => return None,
+    };
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, VideoCodec), bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (ffmpeg_bin.to_path_buf(), codec);
+    if let Some(&ok) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return ok.then_some(nvenc_name);
+    }
+    let ok = Command::new(ffmpeg_bin)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=256x256:d=0.04",
+            "-frames:v",
+            "1",
+            "-c:v",
+            nvenc_name,
+            "-f",
+            "null",
+            "-",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, ok);
+    ok.then_some(nvenc_name)
+}
+
+fn select_pipe_encoder(config: &VideoPipeConfig) -> (&'static str, bool) {
+    // NVENC H.264/HEVC requires minimum frame dimensions (~145x49); fall back cleanly for tiny frames.
+    let size_ok_for_nvenc = config.width >= 160 && config.height >= 64;
+    match config.codec {
+        VideoCodec::ProRes422Hq => ("prores_ks", false),
+        VideoCodec::H264 => match config.hardware {
+            HardwareEncoder::Software => ("libx264", false),
+            HardwareEncoder::Nvenc => ("h264_nvenc", true),
+            HardwareEncoder::Auto => {
+                if size_ok_for_nvenc
+                    && let Some(enc) = detect_nvenc_encoder(&config.ffmpeg_bin, VideoCodec::H264)
+                {
+                    (enc, true)
+                } else {
+                    ("libx264", false)
+                }
+            }
+        },
+        VideoCodec::H265 => match config.hardware {
+            HardwareEncoder::Software => ("libx265", false),
+            HardwareEncoder::Nvenc => ("hevc_nvenc", true),
+            HardwareEncoder::Auto => {
+                if size_ok_for_nvenc
+                    && let Some(enc) = detect_nvenc_encoder(&config.ffmpeg_bin, VideoCodec::H265)
+                {
+                    (enc, true)
+                } else {
+                    ("libx265", false)
+                }
+            }
+        },
+    }
+}
+
+struct PipeWorkerResult {
+    write_ms: f64,
+    drain_ms: f64,
+}
+
+/// Asynchronous raw-frame video pipe streaming directly to `ffmpeg` (`h264_nvenc` / `libx264`)
+/// with recycled frame buffers and atomic commit on [`VideoPipe::finish`]. Zero temp PNGs are written.
+pub struct VideoPipe {
+    config: VideoPipeConfig,
+    final_path: PathBuf,
+    tmp_path: PathBuf,
+    encoder_name: String,
+    hardware_accelerated: bool,
+    frame_bytes: usize,
+    frames_pushed: usize,
+    tx: Option<Sender<Vec<u8>>>,
+    recycle_rx: Receiver<Vec<u8>>,
+    abort: Arc<AtomicBool>,
+    worker: Option<JoinHandle<Result<PipeWorkerResult, OutputError>>>,
+}
+
+impl VideoPipe {
+    /// Spawns `ffmpeg` and its background feeder thread, writing to a temp video beside `output_path`.
+    pub fn start(
+        output_path: impl AsRef<Path>,
+        config: VideoPipeConfig,
+    ) -> Result<Self, OutputError> {
+        let final_path = output_path.as_ref().to_path_buf();
+        config.validate(&final_path)?;
+
+        let tmp_path = temp_path_for(&final_path)?;
+        let parent = tmp_path.parent().unwrap_or_else(|| Path::new("."));
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            fs::create_dir_all(parent)
+                .map_err(|e| OutputError::from_io(e, parent, "create video output directory"))?;
+        }
+
+        let (encoder_name, hardware_accelerated) = select_pipe_encoder(&config);
+        let rate = config.frame_rate_arg();
+        let matrix = &config.color_tags.colorspace;
+        let range_arg = match config.color_tags.color_range.as_str() {
+            "pc" | "full" | "jpeg" => "full",
+            _ => "tv",
+        };
+        let vf = format!(
+            "scale=out_color_matrix={matrix}:out_range={range_arg}:flags=fast_bilinear,setparams=colorspace={matrix}:color_primaries={}:color_trc={}:range={range_arg}",
+            config.color_tags.color_primaries, config.color_tags.color_trc
+        );
+
+        let mut cmd = Command::new(&config.ffmpeg_bin);
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            config.input_format.ffmpeg_pix_fmt(),
+            "-s:v",
+            &format!("{}x{}", config.width, config.height),
+            "-r",
+            &rate,
+            "-i",
+            "pipe:0",
+            "-vf",
+            &vf,
+            "-c:v",
+            encoder_name,
+        ]);
+
+        if hardware_accelerated {
+            cmd.args([
+                "-preset",
+                "p2",
+                "-rc",
+                "vbr",
+                "-cq",
+                &config.cq.to_string(),
+                "-b:v",
+                "0",
+                "-pix_fmt",
+                &config.pixel_format,
+            ]);
+        } else if config.codec == VideoCodec::ProRes422Hq {
+            cmd.args(["-profile:v", "3", "-pix_fmt", "yuv422p10le"]);
+        } else {
+            cmd.args([
+                "-crf",
+                &config.cq.to_string(),
+                "-preset",
+                "fast",
+                "-pix_fmt",
+                &config.pixel_format,
+            ]);
+        }
+
+        cmd.args([
+            "-colorspace",
+            &config.color_tags.colorspace,
+            "-color_primaries",
+            &config.color_tags.color_primaries,
+            "-color_trc",
+            &config.color_tags.color_trc,
+            "-color_range",
+            &config.color_tags.color_range,
+            "-an",
+        ]);
+        if final_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("mov"))
+        {
+            cmd.args(["-movflags", "+faststart"]);
+        }
+        cmd.arg(&tmp_path);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| map_spawn_error(e, &config.ffmpeg_bin, &final_path))?;
+        let mut stdin = child.stdin.take().ok_or_else(|| {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_file(&tmp_path);
+            OutputError::new(
+                OutputErrorCode::OutputFfmpegFailed,
+                "ffmpeg stdin pipe was not opened",
+                "Retry encoding or check process limits.",
+                Some(final_path.clone()),
+            )
+        })?;
+
+        let frame_bytes = config.frame_bytes();
+        let depth = config.queue_depth.max(2);
+        let (tx, rx) = bounded::<Vec<u8>>(depth);
+        let (recycle_tx, recycle_rx) = bounded::<Vec<u8>>(depth + 2);
+        for _ in 0..depth + 2 {
+            let _ = recycle_tx.try_send(Vec::with_capacity(frame_bytes));
+        }
+
+        let abort = Arc::new(AtomicBool::new(false));
+        let worker_abort = abort.clone();
+        let worker_final = final_path.clone();
+        let worker_tmp = tmp_path.clone();
+        let worker = std::thread::Builder::new()
+            .name("rendom-video-pipe".to_string())
+            .spawn(move || {
+                let mut write_ms = 0.0_f64;
+                let mut written = 0usize;
+                let mut write_err: Option<OutputError> = None;
+
+                while let Ok(buf) = rx.recv() {
+                    if worker_abort.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let t0 = Instant::now();
+                    if let Err(e) = stdin.write_all(&buf) {
+                        write_err = Some(OutputError::new(
+                            OutputErrorCode::OutputFfmpegFailed,
+                            format!("failed to pipe frame {written} to ffmpeg: {e}"),
+                            "Inspect ffmpeg stderr and verify codec/size/color settings.",
+                            Some(worker_final.clone()),
+                        ));
+                        break;
+                    }
+                    write_ms += t0.elapsed().as_secs_f64() * 1e3;
+                    written += 1;
+                    let _ = recycle_tx.try_send(buf);
+                }
+
+                let t_drain = Instant::now();
+                drop(stdin);
+                if worker_abort.load(Ordering::Acquire) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = fs::remove_file(&worker_tmp);
+                    return Ok(PipeWorkerResult {
+                        write_ms,
+                        drain_ms: t_drain.elapsed().as_secs_f64() * 1e3,
+                    });
+                }
+
+                let output = child.wait_with_output().map_err(|e| {
+                    let _ = fs::remove_file(&worker_tmp);
+                    OutputError::from_io(e, &worker_final, "wait for ffmpeg process")
+                })?;
+                let drain_ms = t_drain.elapsed().as_secs_f64() * 1e3;
+
+                if !output.status.success() {
+                    let _ = fs::remove_file(&worker_tmp);
+                    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                    return Err(OutputError::new(
+                        OutputErrorCode::OutputFfmpegFailed,
+                        format!(
+                            "ffmpeg exited with status {} while encoding '{}': {stderr}",
+                            output.status,
+                            worker_final.display()
+                        ),
+                        "Check ffmpeg installation, codec parameters, and disk space, then retry.",
+                        Some(worker_final),
+                    ));
+                }
+
+                if let Some(err) = write_err {
+                    let _ = fs::remove_file(&worker_tmp);
+                    return Err(err);
+                }
+
+                Ok(PipeWorkerResult { write_ms, drain_ms })
+            })
+            .map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                OutputError::from_io(e, &final_path, "spawn video pipe thread")
+            })?;
+
+        Ok(Self {
+            config,
+            final_path,
+            tmp_path,
+            encoder_name: encoder_name.to_string(),
+            hardware_accelerated,
+            frame_bytes,
+            frames_pushed: 0,
+            tx: Some(tx),
+            recycle_rx,
+            abort,
+            worker: Some(worker),
+        })
+    }
+
+    /// Name of the active `ffmpeg` video encoder (`h264_nvenc`, `libx264`, etc.).
+    pub fn encoder_name(&self) -> &str {
+        &self.encoder_name
+    }
+
+    /// `true` when hardware NVENC acceleration is active.
+    pub fn hardware_accelerated(&self) -> bool {
+        self.hardware_accelerated
+    }
+
+    /// Exact raw byte length expected per frame.
+    pub fn frame_bytes(&self) -> usize {
+        self.frame_bytes
+    }
+
+    /// Returns a recycled byte buffer sized for one frame (avoids per-frame heap allocation).
+    pub fn take_buffer(&self) -> Vec<u8> {
+        match self.recycle_rx.try_recv() {
+            Ok(mut buf) => {
+                buf.clear();
+                buf
+            }
+            Err(_) => Vec::with_capacity(self.frame_bytes),
+        }
+    }
+
+    /// Enqueues an owned raw frame buffer (exact length `frame_bytes()`) to the background `ffmpeg` thread.
+    pub fn push_raw_owned(&mut self, buf: Vec<u8>) -> Result<(), OutputError> {
+        if buf.len() != self.frame_bytes {
+            return Err(OutputError::new(
+                OutputErrorCode::OutputInvalidImage,
+                format!(
+                    "video pipe frame {} has {} bytes, expected {} ({}x{} {:?})",
+                    self.frames_pushed,
+                    buf.len(),
+                    self.frame_bytes,
+                    self.config.width,
+                    self.config.height,
+                    self.config.input_format
+                ),
+                "Pass raw frame bytes matching VideoPipeConfig width, height, and input_format.",
+                Some(self.final_path.clone()),
+            ));
+        }
+        let tx = self.tx.as_ref().ok_or_else(|| {
+            OutputError::new(
+                OutputErrorCode::OutputWriterClosed,
+                "cannot push frame after VideoPipe was closed",
+                "Create a new VideoPipe before writing more frames.",
+                Some(self.final_path.clone()),
+            )
+        })?;
+        if tx.send(buf).is_err() {
+            // Worker exited early (e.g. ffmpeg failed); join it to surface the exact ffmpeg error.
+            self.tx.take();
+            if let Some(handle) = self.worker.take()
+                && let Ok(Err(err)) = handle.join()
+            {
+                return Err(err);
+            }
+            return Err(OutputError::new(
+                OutputErrorCode::OutputFfmpegFailed,
+                format!(
+                    "ffmpeg closed stdin early at frame {}",
+                    self.frames_pushed
+                ),
+                "Inspect ffmpeg stderr and codec configuration.",
+                Some(self.final_path.clone()),
+            ));
+        }
+        self.frames_pushed += 1;
+        Ok(())
+    }
+
+    /// Copies raw frame bytes into a recycled buffer and enqueues them for `ffmpeg`.
+    pub fn push_raw(&mut self, bytes: &[u8]) -> Result<(), OutputError> {
+        if bytes.len() != self.frame_bytes {
+            return Err(OutputError::new(
+                OutputErrorCode::OutputInvalidImage,
+                format!(
+                    "video pipe frame {} has {} bytes, expected {}",
+                    self.frames_pushed,
+                    bytes.len(),
+                    self.frame_bytes
+                ),
+                "Pass raw frame bytes matching VideoPipeConfig width, height, and input_format.",
+                Some(self.final_path.clone()),
+            ));
+        }
+        let mut buf = self.take_buffer();
+        buf.extend_from_slice(bytes);
+        self.push_raw_owned(buf)
+    }
+
+    /// Closes the pipe, waits for `ffmpeg` to flush, and atomically commits the finished video file.
+    pub fn finish(mut self) -> Result<VideoPipeSummary, OutputError> {
+        if self.frames_pushed == 0 {
+            self.abort_cleanup();
+            return Err(OutputError::new(
+                OutputErrorCode::OutputInvalidImage,
+                "cannot finish video with zero frames written",
+                "Call VideoPipe::push_raw at least once before finish().",
+                Some(self.final_path.clone()),
+            ));
+        }
+        if let Some(expected) = self.config.expected_frames
+            && self.frames_pushed != expected
+        {
+            let got = self.frames_pushed;
+            self.abort_cleanup();
+            return Err(OutputError::new(
+                OutputErrorCode::OutputInvalidImage,
+                format!(
+                    "video '{}' expected {} frames, but received {} (missing frame {})",
+                    self.final_path.display(),
+                    expected,
+                    got,
+                    got
+                ),
+                "Supply every expected frame before calling VideoPipe::finish().",
+                Some(self.final_path.clone()),
+            ));
+        }
+
+        drop(self.tx.take());
+        let handle = self.worker.take().ok_or_else(|| {
+            OutputError::new(
+                OutputErrorCode::OutputWriterClosed,
+                "VideoPipe worker already finished",
+                "Call VideoPipe::finish() only once.",
+                Some(self.final_path.clone()),
+            )
+        })?;
+        let stats = handle.join().map_err(|_| {
+            let _ = fs::remove_file(&self.tmp_path);
+            OutputError::new(
+                OutputErrorCode::OutputFfmpegFailed,
+                "video pipe background thread panicked",
+                "Retry encoding.",
+                Some(self.final_path.clone()),
+            )
+        })??;
+
+        replace_finished_video(&self.tmp_path, &self.final_path)?;
+
+        Ok(VideoPipeSummary {
+            output_path: self.final_path.clone(),
+            frames_written: self.frames_pushed,
+            encoder_name: self.encoder_name.clone(),
+            hardware_accelerated: self.hardware_accelerated,
+            write_ms: stats.write_ms,
+            drain_ms: stats.drain_ms,
+        })
+    }
+
+    fn abort_cleanup(&mut self) {
+        self.abort.store(true, Ordering::Release);
+        drop(self.tx.take());
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        let _ = fs::remove_file(&self.tmp_path);
+    }
+}
+
+impl Drop for VideoPipe {
+    fn drop(&mut self) {
+        if self.worker.is_some() {
+            self.abort_cleanup();
+        }
     }
 }

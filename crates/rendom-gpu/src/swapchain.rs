@@ -1,0 +1,791 @@
+//! Native Vulkan swapchain presentation (`VK_KHR_surface` + `VK_KHR_win32_surface` + `VK_KHR_swapchain`).
+//!
+//! Blits a GPU [`Image`] directly onto a swapchain image with zero GPU->CPU pixel readback,
+//! using triple buffering, per-swapchain-image present semaphores, and automatic resize recreation.
+
+use crate::device::{Core, lock};
+use crate::memory::WHOLE;
+use crate::{Device, Error, Image, Result};
+use ash::{khr, vk};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::sync::Arc;
+
+type S = vk::PipelineStageFlags2;
+type A = vk::AccessFlags2;
+
+/// Number of frames allowed in flight for swapchain presentation (triple buffering).
+const MAX_FRAMES: usize = 3;
+
+/// Per-frame-in-flight command recording and acquire synchronization.
+struct FrameSync {
+    pool: vk::CommandPool,
+    cb: vk::CommandBuffer,
+    image_available: vk::Semaphore,
+    in_flight: vk::Fence,
+    /// Keeps the presented GPU image alive until `in_flight` completes on the card.
+    kept_src: Option<Image>,
+}
+
+/// Native Vulkan swapchain attached to a window handle.
+///
+/// Must be dropped before the underlying OS window is destroyed.
+pub struct Swapchain {
+    core: Arc<Core>,
+    surface_loader: khr::surface::Instance,
+    swapchain_loader: khr::swapchain::Device,
+    surface: vk::SurfaceKHR,
+    swapchain: vk::SwapchainKHR,
+    images: Vec<vk::Image>,
+    format: vk::SurfaceFormatKHR,
+    present_mode: vk::PresentModeKHR,
+    extent: vk::Extent2D,
+    uncapped: bool,
+    frames: Vec<FrameSync>,
+    frame_slot: usize,
+    /// Indexed by acquired `image_index` so no present semaphore is reused while still queued.
+    render_finished: Vec<vk::Semaphore>,
+}
+
+impl Device {
+    /// Creates a Vulkan swapchain attached to `window`.
+    ///
+    /// Requires [`crate::DeviceOptions::present`] to be `true` when opening the [`Device`].
+    /// When `uncapped` is `true`, prefers `IMMEDIATE` then `MAILBOX` then `FIFO`; otherwise `FIFO`.
+    pub fn swapchain(
+        &self,
+        window: &impl HasWindowHandle,
+        width: u32,
+        height: u32,
+        uncapped: bool,
+    ) -> Result<Swapchain> {
+        let core = &self.0.core;
+        core.alive()?;
+        if !core.options.present {
+            return Err(Error::new(
+                "gpu.present_disabled",
+                "This device was opened headless without window presentation",
+                "Open Device with DeviceOptions { present: true, ..Default::default() }.",
+            ));
+        }
+
+        let handle = window.window_handle().map_err(|e| {
+            Error::new(
+                "gpu.surface",
+                format!("Could not read native window handle: {e}"),
+                "Open a visible desktop window before creating a swapchain.",
+            )
+        })?;
+
+        let surface = create_surface(core, handle.as_raw())?;
+        let surface_loader = khr::surface::Instance::new(&core.entry, &core.instance);
+        let swapchain_loader = khr::swapchain::Device::new(&core.instance, &core.dev);
+
+        let supported = unsafe {
+            surface_loader.get_physical_device_surface_support(core.gpu, core.family, surface)
+        }
+        .map_err(|r| {
+            unsafe { surface_loader.destroy_surface(surface, None) };
+            core.error("check window presentation support", r)
+        })?;
+        if !supported {
+            unsafe { surface_loader.destroy_surface(surface, None) };
+            return Err(Error::new(
+                "gpu.unsupported",
+                "The graphics queue cannot present to this window surface",
+                "Update the graphics driver or run on the display GPU.",
+            ));
+        }
+
+        let mut sc = Swapchain {
+            core: core.clone(),
+            surface_loader,
+            swapchain_loader,
+            surface,
+            swapchain: vk::SwapchainKHR::null(),
+            images: Vec::new(),
+            format: vk::SurfaceFormatKHR::default(),
+            present_mode: vk::PresentModeKHR::FIFO,
+            extent: vk::Extent2D { width: 0, height: 0 },
+            uncapped,
+            frames: Vec::with_capacity(MAX_FRAMES),
+            frame_slot: 0,
+            render_finished: Vec::new(),
+        };
+
+        for _ in 0..MAX_FRAMES {
+            sc.frames.push(create_frame_sync(core)?);
+        }
+        sc.recreate(width, height)?;
+        Ok(sc)
+    }
+}
+
+#[cfg(windows)]
+fn create_surface(core: &Core, raw: RawWindowHandle) -> Result<vk::SurfaceKHR> {
+    let RawWindowHandle::Win32(win32) = raw else {
+        return Err(Error::new(
+            "gpu.surface",
+            "Expected a Win32 window handle on Windows",
+            "Pass a Win32 window implementing HasWindowHandle.",
+        ));
+    };
+    let hinstance = win32
+        .hinstance
+        .map(|h| h.get() as vk::HINSTANCE)
+        .unwrap_or(0);
+    let hwnd = win32.hwnd.get() as vk::HWND;
+    let info = vk::Win32SurfaceCreateInfoKHR::default()
+        .hinstance(hinstance)
+        .hwnd(hwnd);
+    let loader = khr::win32_surface::Instance::new(&core.entry, &core.instance);
+    unsafe { loader.create_win32_surface(&info, None) }
+        .map_err(|r| core.error("create a Win32 Vulkan surface", r))
+}
+
+#[cfg(not(windows))]
+fn create_surface(_core: &Core, _raw: RawWindowHandle) -> Result<vk::SurfaceKHR> {
+    Err(Error::new(
+        "gpu.unsupported",
+        "Native Vulkan swapchain is currently wired for Win32 surfaces",
+        "Run on Windows or add the platform surface extension.",
+    ))
+}
+
+fn create_frame_sync(core: &Core) -> Result<FrameSync> {
+    let err = |what: &str, r: vk::Result| core.error(what, r);
+    unsafe {
+        let pool = core
+            .dev
+            .create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(core.family)
+                    .flags(vk::CommandPoolCreateFlags::TRANSIENT),
+                None,
+            )
+            .map_err(|r| err("create swapchain command pool", r))?;
+        let cb = match core.dev.allocate_command_buffers(
+            &vk::CommandBufferAllocateInfo::default()
+                .command_pool(pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(1),
+        ) {
+            Ok(cbs) => cbs[0],
+            Err(r) => {
+                core.dev.destroy_command_pool(pool, None);
+                return Err(err("allocate swapchain command buffer", r));
+            }
+        };
+        let image_available = match core
+            .dev
+            .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+        {
+            Ok(s) => s,
+            Err(r) => {
+                core.dev.destroy_command_pool(pool, None);
+                return Err(err("create swapchain acquire semaphore", r));
+            }
+        };
+        let in_flight = match core.dev.create_fence(
+            &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
+            None,
+        ) {
+            Ok(f) => f,
+            Err(r) => {
+                core.dev.destroy_semaphore(image_available, None);
+                core.dev.destroy_command_pool(pool, None);
+                return Err(err("create swapchain frame fence", r));
+            }
+        };
+        Ok(FrameSync {
+            pool,
+            cb,
+            image_available,
+            in_flight,
+            kept_src: None,
+        })
+    }
+}
+
+impl Swapchain {
+    /// Current swapchain image dimensions `(width, height)`.
+    pub fn extent(&self) -> (u32, u32) {
+        (self.extent.width, self.extent.height)
+    }
+
+    /// Number of swapchain images (typically 3 for triple buffering).
+    pub fn image_count(&self) -> usize {
+        self.images.len()
+    }
+
+    /// Human-readable name of the active Vulkan present mode.
+    pub fn present_mode_name(&self) -> &'static str {
+        match self.present_mode {
+            vk::PresentModeKHR::IMMEDIATE => "immediate",
+            vk::PresentModeKHR::MAILBOX => "mailbox",
+            vk::PresentModeKHR::FIFO => "fifo",
+            vk::PresentModeKHR::FIFO_RELAXED => "fifo_relaxed",
+            _ => "other",
+        }
+    }
+
+    /// Recreates the swapchain for `(width, height)`. Returns `Ok(false)` if minimized (0x0).
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<bool> {
+        self.recreate(width, height)
+    }
+
+    fn recreate(&mut self, width: u32, height: u32) -> Result<bool> {
+        let core = &self.core;
+        core.alive()?;
+        if width == 0 || height == 0 {
+            return Ok(false);
+        }
+
+        let caps = unsafe {
+            self.surface_loader
+                .get_physical_device_surface_capabilities(core.gpu, self.surface)
+        }
+        .map_err(|r| core.error("query window surface capabilities", r))?;
+
+        let extent = choose_extent(&caps, width, height);
+        if extent.width == 0 || extent.height == 0 {
+            return Ok(false);
+        }
+
+        let formats = unsafe {
+            self.surface_loader
+                .get_physical_device_surface_formats(core.gpu, self.surface)
+        }
+        .map_err(|r| core.error("query window surface formats", r))?;
+        let format = choose_format(&formats).ok_or_else(|| {
+            Error::new(
+                "gpu.surface",
+                "Window surface reported no supported pixel formats",
+                "Ensure the window is open on an active display.",
+            )
+        })?;
+
+        let modes = unsafe {
+            self.surface_loader
+                .get_physical_device_surface_present_modes(core.gpu, self.surface)
+        }
+        .map_err(|r| core.error("query window present modes", r))?;
+        let present_mode = choose_present_mode(&modes, self.uncapped);
+
+        let desired = caps.min_image_count.max(MAX_FRAMES as u32);
+        let image_count = if caps.max_image_count > 0 {
+            desired.min(caps.max_image_count)
+        } else {
+            desired
+        };
+
+        let mut usage = vk::ImageUsageFlags::TRANSFER_DST;
+        if caps
+            .supported_usage_flags
+            .contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+        {
+            usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
+        }
+        if !caps
+            .supported_usage_flags
+            .contains(vk::ImageUsageFlags::TRANSFER_DST)
+        {
+            return Err(Error::new(
+                "gpu.unsupported",
+                "Swapchain surface does not support TRANSFER_DST blits",
+                "Update the graphics driver.",
+            ));
+        }
+
+        let composite_alpha = choose_composite_alpha(caps.supported_composite_alpha);
+        let pre_transform = if caps
+            .supported_transforms
+            .contains(vk::SurfaceTransformFlagsKHR::IDENTITY)
+        {
+            vk::SurfaceTransformFlagsKHR::IDENTITY
+        } else {
+            caps.current_transform
+        };
+
+        // Wait for all in-flight swapchain work before retiring the old swapchain and semaphores.
+        unsafe {
+            let _ = core.dev.device_wait_idle();
+        }
+        for f in &mut self.frames {
+            f.kept_src = None;
+        }
+
+        let old = self.swapchain;
+        let ci = vk::SwapchainCreateInfoKHR::default()
+            .surface(self.surface)
+            .min_image_count(image_count)
+            .image_format(format.format)
+            .image_color_space(format.color_space)
+            .image_extent(extent)
+            .image_array_layers(1)
+            .image_usage(usage)
+            .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .pre_transform(pre_transform)
+            .composite_alpha(composite_alpha)
+            .present_mode(present_mode)
+            .clipped(true)
+            .old_swapchain(old);
+
+        let new_sc = unsafe { self.swapchain_loader.create_swapchain(&ci, None) }
+            .map_err(|r| core.error("create Vulkan swapchain", r))?;
+
+        if old != vk::SwapchainKHR::null() {
+            unsafe { self.swapchain_loader.destroy_swapchain(old, None) };
+        }
+        for sem in self.render_finished.drain(..) {
+            unsafe { core.dev.destroy_semaphore(sem, None) };
+        }
+
+        let images = unsafe { self.swapchain_loader.get_swapchain_images(new_sc) }
+            .map_err(|r| core.error("list swapchain images", r))?;
+
+        let mut render_finished = Vec::with_capacity(images.len());
+        for _ in 0..images.len() {
+            let sem = unsafe {
+                core.dev
+                    .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+            }
+            .map_err(|r| core.error("create swapchain present semaphore", r))?;
+            render_finished.push(sem);
+        }
+
+        self.swapchain = new_sc;
+        self.images = images;
+        self.format = format;
+        self.present_mode = present_mode;
+        self.extent = extent;
+        self.render_finished = render_finished;
+        Ok(true)
+    }
+
+    /// Blits `src` directly onto the next swapchain image and presents it on the GPU with zero
+    /// GPU->CPU readback. Preserves aspect ratio with black letterbox bars when needed.
+    ///
+    /// Returns `Ok(true)` if a frame was presented, or `Ok(false)` if the window is minimized.
+    pub fn present(&mut self, src: &Image, window_size: (u32, u32)) -> Result<bool> {
+        let core = self.core.clone();
+        core.alive()?;
+        if window_size.0 == 0 || window_size.1 == 0 {
+            return Ok(false);
+        }
+        if self.swapchain == vk::SwapchainKHR::null()
+            || self.extent.width != window_size.0
+            || self.extent.height != window_size.1
+        {
+            if !self.recreate(window_size.0, window_size.1)? {
+                return Ok(false);
+            }
+        }
+
+        let slot = self.frame_slot;
+        let fence = self.frames[slot].in_flight;
+        unsafe {
+            core.dev
+                .wait_for_fences(&[fence], true, 30_000_000_000)
+                .map_err(|r| core.error("wait for swapchain frame slot", r))?;
+        }
+        // Previous blit in this slot has finished on the card; release its image handle.
+        self.frames[slot].kept_src = None;
+
+        let image_available = self.frames[slot].image_available;
+        let (image_index, acquire_suboptimal) = match unsafe {
+            self.swapchain_loader.acquire_next_image(
+                self.swapchain,
+                30_000_000_000,
+                image_available,
+                vk::Fence::null(),
+            )
+        } {
+            Ok(pair) => pair,
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                if !self.recreate(window_size.0, window_size.1)? {
+                    return Ok(false);
+                }
+                match unsafe {
+                    self.swapchain_loader.acquire_next_image(
+                        self.swapchain,
+                        30_000_000_000,
+                        image_available,
+                        vk::Fence::null(),
+                    )
+                } {
+                    Ok(pair) => pair,
+                    Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => return Ok(false),
+                    Err(r) => return Err(core.error("acquire swapchain image", r)),
+                }
+            }
+            Err(r) => return Err(core.error("acquire swapchain image", r)),
+        };
+
+        // Only reset the fence after acquire succeeds so a failed acquire never deadlocks wait_for_fences.
+        unsafe {
+            core.dev
+                .reset_fences(&[fence])
+                .map_err(|r| core.error("reset swapchain frame fence", r))?;
+        }
+
+        let swap_img = self.images[image_index as usize];
+        let render_done = self.render_finished[image_index as usize];
+        let src_desc = src.desc();
+        let (dst_x0, dst_y0, dst_x1, dst_y1) = fit_aspect(
+            src_desc.width,
+            src_desc.height,
+            self.extent.width,
+            self.extent.height,
+        );
+        let need_clear = dst_x0 > 0
+            || dst_y0 > 0
+            || dst_x1 < self.extent.width as i32
+            || dst_y1 < self.extent.height as i32;
+        let exact_1to1 = !need_clear
+            && src_desc.width == self.extent.width
+            && src_desc.height == self.extent.height;
+
+        let pool = self.frames[slot].pool;
+        let cb = self.frames[slot].cb;
+        unsafe {
+            core.dev
+                .reset_command_pool(pool, vk::CommandPoolResetFlags::empty())
+                .map_err(|r| core.error("reset swapchain command pool", r))?;
+            core.dev
+                .begin_command_buffer(
+                    cb,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .map_err(|r| core.error("begin swapchain command buffer", r))?;
+
+            // Synchronize with whatever last wrote `src` on the shared queue and record our BLIT read
+            // so future frames reusing `src` automatically emit a WAR barrier before overwriting it.
+            let mut mem_barriers = Vec::with_capacity(1);
+            let mut img_barriers = Vec::with_capacity(2);
+            {
+                let mut t = lock(&src.0.touched);
+                if !t.ready {
+                    t.ready = true;
+                    img_barriers.push(
+                        vk::ImageMemoryBarrier2::default()
+                            .src_stage_mask(S::NONE)
+                            .dst_stage_mask(S::BLIT)
+                            .dst_access_mask(A::TRANSFER_READ)
+                            .old_layout(vk::ImageLayout::UNDEFINED)
+                            .new_layout(vk::ImageLayout::GENERAL)
+                            .image(src.0.image)
+                            .subresource_range(WHOLE)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED),
+                    );
+                    t.arrived(S::BLIT);
+                }
+                if let Some((src_s, src_a, dst_s, dst_a)) = t.touch(S::BLIT, A::TRANSFER_READ, false)
+                {
+                    mem_barriers.push(
+                        vk::MemoryBarrier2::default()
+                            .src_stage_mask(src_s)
+                            .src_access_mask(src_a)
+                            .dst_stage_mask(dst_s)
+                            .dst_access_mask(dst_a),
+                    );
+                }
+            }
+
+            // Transition swapchain image UNDEFINED -> TRANSFER_DST_OPTIMAL after acquire semaphore.
+            img_barriers.push(
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(S::ALL_TRANSFER)
+                    .src_access_mask(A::NONE)
+                    .dst_stage_mask(if need_clear { S::CLEAR } else { S::BLIT })
+                    .dst_access_mask(A::TRANSFER_WRITE)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .image(swap_img)
+                    .subresource_range(WHOLE)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED),
+            );
+            core.dev.cmd_pipeline_barrier2(
+                cb,
+                &vk::DependencyInfo::default()
+                    .memory_barriers(&mem_barriers)
+                    .image_memory_barriers(&img_barriers),
+            );
+
+            if need_clear {
+                let black = vk::ClearColorValue {
+                    float32: [0.0, 0.0, 0.0, 1.0],
+                };
+                core.dev.cmd_clear_color_image(
+                    cb,
+                    swap_img,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &black,
+                    &[WHOLE],
+                );
+                let clear_to_blit = [vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(S::CLEAR)
+                    .src_access_mask(A::TRANSFER_WRITE)
+                    .dst_stage_mask(S::BLIT)
+                    .dst_access_mask(A::TRANSFER_WRITE)
+                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .image(swap_img)
+                    .subresource_range(WHOLE)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)];
+                core.dev.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().image_memory_barriers(&clear_to_blit),
+                );
+            }
+
+            let subresource = vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            };
+            let region = [vk::ImageBlit {
+                src_subresource: subresource,
+                src_offsets: [
+                    vk::Offset3D { x: 0, y: 0, z: 0 },
+                    vk::Offset3D {
+                        x: src_desc.width as i32,
+                        y: src_desc.height as i32,
+                        z: 1,
+                    },
+                ],
+                dst_subresource: subresource,
+                dst_offsets: [
+                    vk::Offset3D {
+                        x: dst_x0,
+                        y: dst_y0,
+                        z: 0,
+                    },
+                    vk::Offset3D {
+                        x: dst_x1,
+                        y: dst_y1,
+                        z: 1,
+                    },
+                ],
+            }];
+            let filter = if exact_1to1 {
+                vk::Filter::NEAREST
+            } else {
+                vk::Filter::LINEAR
+            };
+            core.dev.cmd_blit_image(
+                cb,
+                src.0.image,
+                vk::ImageLayout::GENERAL,
+                swap_img,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &region,
+                filter,
+            );
+
+            // Transition swapchain image TRANSFER_DST_OPTIMAL -> PRESENT_SRC_KHR.
+            let to_present = [vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(S::BLIT)
+                .src_access_mask(A::TRANSFER_WRITE)
+                .dst_stage_mask(S::ALL_TRANSFER)
+                .dst_access_mask(A::NONE)
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+                .image(swap_img)
+                .subresource_range(WHOLE)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)];
+            core.dev.cmd_pipeline_barrier2(
+                cb,
+                &vk::DependencyInfo::default().image_memory_barriers(&to_present),
+            );
+
+            core.dev
+                .end_command_buffer(cb)
+                .map_err(|r| core.error("end swapchain command buffer", r))?;
+        }
+
+        self.frames[slot].kept_src = Some(src.clone());
+
+        let present_res = unsafe {
+            let queue = lock(&core.queue);
+            let wait = [vk::SemaphoreSubmitInfo::default()
+                .semaphore(image_available)
+                .stage_mask(S::ALL_TRANSFER)];
+            let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+            let signal = [vk::SemaphoreSubmitInfo::default()
+                .semaphore(render_done)
+                .stage_mask(S::ALL_COMMANDS)];
+            let submit = [vk::SubmitInfo2::default()
+                .wait_semaphore_infos(&wait)
+                .command_buffer_infos(&cbs)
+                .signal_semaphore_infos(&signal)];
+            core.dev
+                .queue_submit2(*queue, &submit, fence)
+                .map_err(|r| core.error("submit swapchain blit", r))?;
+
+            let wait_present = [render_done];
+            let swapchains = [self.swapchain];
+            let indices = [image_index];
+            let present_info = vk::PresentInfoKHR::default()
+                .wait_semaphores(&wait_present)
+                .swapchains(&swapchains)
+                .image_indices(&indices);
+            self.swapchain_loader.queue_present(*queue, &present_info)
+        };
+
+        self.frame_slot = (self.frame_slot + 1) % MAX_FRAMES;
+
+        match present_res {
+            Ok(false) if !acquire_suboptimal => Ok(true),
+            Ok(_) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                let _ = self.recreate(window_size.0, window_size.1)?;
+                Ok(true)
+            }
+            Err(r) => Err(core.error("present swapchain image", r)),
+        }
+    }
+}
+
+impl Drop for Swapchain {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.core.dev.device_wait_idle();
+            for f in &mut self.frames {
+                f.kept_src = None;
+            }
+            for sem in self.render_finished.drain(..) {
+                self.core.dev.destroy_semaphore(sem, None);
+            }
+            for f in self.frames.drain(..) {
+                self.core.dev.destroy_fence(f.in_flight, None);
+                self.core.dev.destroy_semaphore(f.image_available, None);
+                self.core.dev.destroy_command_pool(f.pool, None);
+            }
+            if self.swapchain != vk::SwapchainKHR::null() {
+                self.swapchain_loader.destroy_swapchain(self.swapchain, None);
+            }
+            if self.surface != vk::SurfaceKHR::null() {
+                self.surface_loader.destroy_surface(self.surface, None);
+            }
+        }
+    }
+}
+
+fn choose_extent(caps: &vk::SurfaceCapabilitiesKHR, width: u32, height: u32) -> vk::Extent2D {
+    if caps.current_extent.width != u32::MAX {
+        caps.current_extent
+    } else {
+        vk::Extent2D {
+            width: width.clamp(caps.min_image_extent.width, caps.max_image_extent.width),
+            height: height.clamp(caps.min_image_extent.height, caps.max_image_extent.height),
+        }
+    }
+}
+
+/// Prefer UNORM sRGB-nonlinear so already-sRGB `R8G8B8A8_UNORM` images blit without double gamma.
+fn choose_format(formats: &[vk::SurfaceFormatKHR]) -> Option<vk::SurfaceFormatKHR> {
+    let preferred = [
+        (
+            vk::Format::B8G8R8A8_UNORM,
+            vk::ColorSpaceKHR::SRGB_NONLINEAR,
+        ),
+        (
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ColorSpaceKHR::SRGB_NONLINEAR,
+        ),
+    ];
+    for (fmt, space) in preferred {
+        if let Some(found) = formats
+            .iter()
+            .find(|f| f.format == fmt && f.color_space == space)
+        {
+            return Some(*found);
+        }
+    }
+    formats.first().copied()
+}
+
+fn choose_present_mode(modes: &[vk::PresentModeKHR], uncapped: bool) -> vk::PresentModeKHR {
+    if uncapped {
+        for wanted in [vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX] {
+            if modes.contains(&wanted) {
+                return wanted;
+            }
+        }
+    }
+    vk::PresentModeKHR::FIFO
+}
+
+fn choose_composite_alpha(supported: vk::CompositeAlphaFlagsKHR) -> vk::CompositeAlphaFlagsKHR {
+    for flag in [
+        vk::CompositeAlphaFlagsKHR::OPAQUE,
+        vk::CompositeAlphaFlagsKHR::INHERIT,
+        vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
+        vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED,
+    ] {
+        if supported.contains(flag) {
+            return flag;
+        }
+    }
+    vk::CompositeAlphaFlagsKHR::OPAQUE
+}
+
+/// Computes centered aspect-ratio-preserving blit destination bounds inside `(dst_w, dst_h)`.
+pub(crate) fn fit_aspect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> (i32, i32, i32, i32) {
+    let src_aspect = src_w as f64 / src_h.max(1) as f64;
+    let dst_aspect = dst_w as f64 / dst_h.max(1) as f64;
+    let (w, h) = if (src_aspect - dst_aspect).abs() < 1e-4 {
+        (dst_w as i32, dst_h as i32)
+    } else if src_aspect > dst_aspect {
+        let h = ((dst_w as f64 / src_aspect).round() as i32).clamp(1, dst_h as i32);
+        (dst_w as i32, h)
+    } else {
+        let w = ((dst_h as f64 * src_aspect).round() as i32).clamp(1, dst_w as i32);
+        (w, dst_h as i32)
+    };
+    let x0 = (dst_w as i32 - w) / 2;
+    let y0 = (dst_h as i32 - h) / 2;
+    (x0, y0, x0 + w, y0 + h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_aspect_preserves_ratio_and_centers() {
+        assert_eq!(fit_aspect(1920, 1080, 1280, 720), (0, 0, 1280, 720));
+        // Wide 16:9 inside square 1000x1000 -> 1000x563 centered vertically
+        let (x0, y0, x1, y1) = fit_aspect(1920, 1080, 1000, 1000);
+        assert_eq!((x0, x1), (0, 1000));
+        assert!(y0 > 200 && y1 < 800 && (y1 - y0 - 563).abs() <= 1);
+        // Portrait 9:16 inside 16:9 -> centered horizontally
+        let (x0, y0, x1, y1) = fit_aspect(1080, 1920, 1600, 900);
+        assert_eq!((y0, y1), (0, 900));
+        assert!(x0 > 500 && x1 < 1100 && (x1 - x0 - 506).abs() <= 1);
+    }
+
+    #[test]
+    fn present_mode_selection_respects_uncapped_flag() {
+        let all = [
+            vk::PresentModeKHR::FIFO,
+            vk::PresentModeKHR::MAILBOX,
+            vk::PresentModeKHR::IMMEDIATE,
+        ];
+        assert_eq!(choose_present_mode(&all, false), vk::PresentModeKHR::FIFO);
+        assert_eq!(
+            choose_present_mode(&all, true),
+            vk::PresentModeKHR::IMMEDIATE
+        );
+        let no_imm = [vk::PresentModeKHR::FIFO, vk::PresentModeKHR::MAILBOX];
+        assert_eq!(
+            choose_present_mode(&no_imm, true),
+            vk::PresentModeKHR::MAILBOX
+        );
+    }
+}

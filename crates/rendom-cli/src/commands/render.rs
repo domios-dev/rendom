@@ -22,11 +22,13 @@ use rendom_jobs::{
 };
 use rendom_output::{
     ExrWriteOptions, FrameWriteJob, FrameWriter, FrameWriterConfig, OutputError, OutputTarget,
-    PngCompression, PngWriteOptions, cleanup_temp_files, rescue_finished_videos,
-    write_atomically,
+    PngCompression, PngWriteOptions, VideoPipe, VideoPipeConfig, cleanup_temp_files,
+    rescue_finished_videos, write_atomically,
 };
 use rendom_image::{ColorSpace, Frame, Image, Layer, PixelFormat};
-use rendom_render::{self as render, FileFormat, Film, Quality, Renderer, Started, for_file};
+use rendom_render::{
+    self as render, FileFormat, Film, PictureOut, Quality, Renderer, Started, for_file,
+};
 use crate::load::{self, Loaded};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
@@ -169,6 +171,14 @@ const RENDER_ARGS: &[Arg] = &[
         unit: "directory path",
         default: "out/<quality>",
         about: "Output folder for numbered frames (f_NNNNN.png or .exr).",
+    },
+    Arg {
+        name: "--video",
+        value: "FILE",
+        required: false,
+        unit: "path (.mp4, .mov, or .mkv)",
+        default: "none (writes numbered frames)",
+        about: "Pipe 8-bit GPU frames directly into ffmpeg (NVENC/libx264) with zero temp PNGs.",
     },
     Arg {
         name: "--job",
@@ -326,7 +336,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["render", Quality::NAMES[0]],
         topic: "rendering",
         summary: "Forms in flat colours.",
-        usage: "rendom render clay [--scene FILE] [--time FILE] [--range A..B] [--samples N] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        usage: "rendom render clay [--scene FILE] [--time FILE] [--range A..B] [--samples N] [--out DIR] [--video FILE] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
             command: "rendom render clay --scene scene.json --range 0f..2f --out out/clay",
@@ -342,7 +352,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["render", Quality::NAMES[1]],
         topic: "rendering",
         summary: "Clay with bands and shadow.",
-        usage: "rendom render raw [--scene FILE] [--time FILE] [--range A..B] [--samples N] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        usage: "rendom render raw [--scene FILE] [--time FILE] [--range A..B] [--samples N] [--out DIR] [--video FILE] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
             command: "rendom render raw --scene scene.json --range 0f..2f --out out/raw",
@@ -358,7 +368,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["render", Quality::NAMES[2]],
         topic: "rendering",
         summary: "Render or resume a draft.",
-        usage: "rendom render draft [--scene FILE] [--time FILE] [--range A..B] [--samples N] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        usage: "rendom render draft [--scene FILE] [--time FILE] [--range A..B] [--samples N] [--out DIR] [--video FILE] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
             command: "rendom render draft --scene scene.json --range 0f..2f --out out/draft",
@@ -374,7 +384,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["render", Quality::NAMES[3]],
         topic: "rendering",
         summary: "Look quality.",
-        usage: "rendom render look [--scene FILE] [--time FILE] [--range A..B] [--samples N] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        usage: "rendom render look [--scene FILE] [--time FILE] [--range A..B] [--samples N] [--out DIR] [--video FILE] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
             command: "rendom render look --scene scene.json --range 0f..1f --out out/look",
@@ -390,7 +400,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["render", Quality::NAMES[4]],
         topic: "rendering",
         summary: "Final quality.",
-        usage: "rendom render final [--scene FILE] [--time FILE] [--range A..B] [--samples N] [--out DIR] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
+        usage: "rendom render final [--scene FILE] [--time FILE] [--range A..B] [--samples N] [--out DIR] [--video FILE] [--job DIR] [--mode full|gentle] [--memory on|off] [--order sequential|coarse] [--max-attempts N] [--dry-run] [--json]",
         args: RENDER_ARGS,
         example: Example {
             command: "rendom render final --scene scene.json --range 0f..2f --out out/final",
@@ -420,6 +430,7 @@ struct Asked {
     range: Option<String>,
     samples: Option<u32>,
     out_dir: PathBuf,
+    video: Option<PathBuf>,
     job_dir: PathBuf,
     mode: JobMode,
     order: FrameOrder,
@@ -434,6 +445,7 @@ impl Asked {
         let mut time: Option<String> = None;
         let mut range: Option<String> = None;
         let mut out: Option<String> = None;
+        let mut video: Option<String> = None;
         let mut job: Option<String> = None;
         let mut mode_str: Option<String> = None;
         let mut order_str: Option<String> = None;
@@ -458,6 +470,7 @@ impl Asked {
                 "--range" => &mut range,
                 "--samples" => &mut samples,
                 "--out" => &mut out,
+                "--video" => &mut video,
                 "--job" => &mut job,
                 "--mode" => &mut mode_str,
                 "--order" => &mut order_str,
@@ -522,6 +535,28 @@ impl Asked {
             }
         };
 
+        let video = match video {
+            None => None,
+            Some(raw) => {
+                let path = PathBuf::from(&raw);
+                let ok_ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| {
+                        e.eq_ignore_ascii_case("mp4")
+                            || e.eq_ignore_ascii_case("mov")
+                            || e.eq_ignore_ascii_case("mkv")
+                    });
+                if !ok_ext {
+                    return Err(usage_error(
+                        format!("--video \"{raw}\" must end in .mp4, .mov, or .mkv"),
+                        usage,
+                    ));
+                }
+                Some(path)
+            }
+        };
+
         Ok(Self {
             memory,
             scene,
@@ -529,6 +564,7 @@ impl Asked {
             range,
             samples,
             out_dir,
+            video,
             job_dir,
             mode,
             order,
@@ -788,6 +824,20 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         None => (0, total_frames(time)?),
     };
     let frame_count = end_frame - start_frame;
+
+    if let Some(video_path) = asked.video.as_deref() {
+        return execute_video_pipe(
+            asked,
+            video_path,
+            &loaded,
+            quality_name,
+            &quality,
+            &loaded_time,
+            start_frame,
+            end_frame,
+            wall_start,
+        );
+    }
 
     if asked.dry_run {
         return dry_run_answer(
@@ -1379,6 +1429,299 @@ fn execute(asked: &Asked, quality_name: &str, usage: &str) -> Result<(Value, Vec
         data["note"] = json!(note);
     }
     Ok((data, next))
+}
+
+/// Direct GPU 8-bit `Rgba8` readback -> async NVENC/libx264 `VideoPipe` streaming with 0 temp PNGs.
+#[allow(clippy::too_many_arguments)]
+fn execute_video_pipe(
+    asked: &Asked,
+    video_path: &Path,
+    loaded: &Loaded,
+    quality_name: &str,
+    quality: &Quality,
+    loaded_time: &crate::commands::LoadedTime,
+    start_frame: u32,
+    end_frame: u32,
+    wall_start: Instant,
+) -> Result<(Value, Vec<String>), Error> {
+    let scene = &loaded.scene;
+    let time = &loaded_time.time;
+    let frame_count = end_frame - start_frame;
+    let [width, height] = quality.size;
+
+    if asked.dry_run {
+        let mut data = json!({
+            "dry_run": true,
+            "scene": shown(&asked.scene),
+            "time": shown(&loaded_time.path),
+            "time_from_default": loaded_time.defaulted,
+            "time_note": loaded_time.source_note(),
+            "quality": quality_name,
+            "mode": mode_label(asked.mode),
+            "video": shown(video_path),
+            "range": [start_frame, end_frame],
+            "frame_count": frame_count,
+            "size": quality.size,
+            "samples": quality.samples,
+            "status_message": format!("Would stream {frame_count} frames directly to {}.", shown(video_path)),
+        });
+        loaded.tell(&mut data);
+        return Ok((data, vec![]));
+    }
+
+    let speed = match asked.mode {
+        JobMode::Full => Speed::Full,
+        JobMode::Gentle => Speed::Gentle,
+    };
+    let gpu = Device::new(DeviceOptions {
+        speed,
+        ..Default::default()
+    })
+    .map_err(rendom_render::error::of_card)?;
+    let card_info = gpu.info().clone();
+    log(
+        "gpu",
+        format!(
+            "{}, driver {}, mode {}",
+            card_info.name,
+            card_info.driver,
+            mode_label(asked.mode)
+        ),
+    );
+
+    let folder = asked.scene.parent().unwrap_or(Path::new("."));
+    let film = Film {
+        scene,
+        time,
+        folder,
+    };
+    let intervals = load::frame_tick_intervals(scene, time, start_frame..end_frame);
+    let mut renderer = render::with_moment_ticks(&intervals, || Renderer::new(&gpu, film, quality))?;
+    for note in renderer.notes() {
+        log("bake", note);
+    }
+    for warning in renderer.warnings() {
+        let place = warning
+            .place
+            .as_ref()
+            .map(|p| format!("{}:{}: ", p.file, p.line))
+            .unwrap_or_default();
+        log("shader", format!("warning: {place}{}", warning.message));
+    }
+    let camera_warnings =
+        crate::commands::form::camera_bake_warnings(scene, &time.strikes, folder, &asked.scene);
+    for warning in &camera_warnings {
+        log("mesh", format!("warning: {} ({})", warning.message, warning.next));
+    }
+    if !asked.memory {
+        renderer.remember(0);
+    }
+    renderer.set_picture_out(PictureOut::Rgba8)?;
+    let shaders = renderer.shaders().to_vec();
+    log(
+        "shader",
+        format!(
+            "{}, from {} files",
+            crate::still::cost_of(renderer.costs()),
+            shaders.len()
+        ),
+    );
+
+    let pipe_cfg = VideoPipeConfig::h264_bt709(width, height, time.rate.parts())
+        .with_expected_frames(frame_count as usize);
+    let mut pipe = VideoPipe::start(video_path, pipe_cfg).map_err(of_output)?;
+    log(
+        "video",
+        format!(
+            "streaming {}x{} ({frame_count} frames) to {} via {}",
+            width,
+            height,
+            shown(video_path),
+            pipe.encoder_name()
+        ),
+    );
+
+    let _stop_guard = StopGuard::install();
+    let mut gpu_queue: VecDeque<(u32, Started, Instant)> = VecDeque::with_capacity(GPU_IN_FLIGHT_LIMIT);
+    let mut next_frame = start_frame;
+    let mut drawn_count: u64 = 0;
+    let mut total_gpu_ms: f64 = 0.0;
+    let mut gpu_start_wall_ms: f64 = 0.0;
+    let mut gpu_finish_wall_ms: f64 = 0.0;
+    let mut pipe_push_wall_ms: f64 = 0.0;
+    let mut first_gpu_start: Option<Instant> = None;
+    let mut first_frame_info: Option<(u32, f64, f64)> = None;
+    let mut first_frame_finished_at: Option<Instant> = None;
+    let mut last_gpu_finish: Option<Instant> = None;
+    let mut pass_totals: BTreeMap<String, (f64, u64)> = BTreeMap::new();
+    let mut stopped_by_signal = false;
+
+    loop {
+        if stop_requested() {
+            stopped_by_signal = true;
+            gpu_queue.clear();
+            break;
+        }
+
+        while gpu_queue.len() < GPU_IN_FLIGHT_LIMIT && next_frame < end_frame && !stop_requested() {
+            let f = next_frame;
+            next_frame += 1;
+            let t_start = Instant::now();
+            if first_gpu_start.is_none() {
+                first_gpu_start = Some(t_start);
+            }
+            let started = renderer.start(f)?;
+            gpu_start_wall_ms += t_start.elapsed().as_secs_f64() * 1e3;
+            gpu_queue.push_back((f, started, t_start));
+        }
+
+        let Some((frame, started, gpu_started_at)) = gpu_queue.pop_front() else {
+            break;
+        };
+
+        let mut buf = pipe.take_buffer();
+        let t_fin = Instant::now();
+        let report = renderer.finish_rgba8(started, &mut buf)?;
+        let finished_at = Instant::now();
+        gpu_finish_wall_ms += finished_at.duration_since(t_fin).as_secs_f64() * 1e3;
+        last_gpu_finish = Some(finished_at);
+        total_gpu_ms += report.gpu_ms;
+        if first_frame_info.is_none() {
+            first_frame_info = Some((
+                frame,
+                report.gpu_ms,
+                finished_at.duration_since(gpu_started_at).as_secs_f64() * 1e3,
+            ));
+            first_frame_finished_at = Some(finished_at);
+        }
+        for p in &report.passes {
+            let entry = pass_totals.entry(p.name.clone()).or_insert((0.0, 0));
+            entry.0 += p.ms;
+            entry.1 += u64::from(p.runs);
+        }
+
+        let t_push = Instant::now();
+        pipe.push_raw_owned(buf).map_err(of_output)?;
+        pipe_push_wall_ms += t_push.elapsed().as_secs_f64() * 1e3;
+        drawn_count += 1;
+    }
+
+    if stopped_by_signal {
+        drop(pipe);
+        return Err(Error::new(
+            Failure::Refused,
+            "render.stopped",
+            format!("video render stopped cleanly after {drawn_count} frame(s)"),
+            "re-run the render --video command",
+        ));
+    }
+
+    let summary = pipe.finish().map_err(of_output)?;
+    let all_done = Instant::now();
+    gpu.check().map_err(rendom_render::error::of_card)?;
+
+    let loop_wall_ms = match (first_gpu_start, last_gpu_finish) {
+        (Some(s), Some(e)) if e >= s => (e - s).as_secs_f64() * 1e3,
+        _ => 0.0,
+    };
+    let total_encode_wall_ms = first_gpu_start
+        .map_or(0.0, |s| all_done.saturating_duration_since(s).as_secs_f64() * 1e3);
+    let gpu_idle_ms = (loop_wall_ms - total_gpu_ms).max(0.0);
+    let gpu_idle_share = if loop_wall_ms > 0.0 {
+        (gpu_idle_ms / loop_wall_ms).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let steady = first_frame_info.map(|(first_f, first_gpu_ms, first_wall_ms)| {
+        let count = drawn_count.saturating_sub(1);
+        let steady_gpu_ms = (total_gpu_ms - first_gpu_ms).max(0.0);
+        let steady_loop_ms = first_frame_finished_at
+            .zip(last_gpu_finish)
+            .map_or(0.0, |(a, b)| b.saturating_duration_since(a).as_secs_f64() * 1e3);
+        let steady_total_ms = first_frame_finished_at
+            .map_or(0.0, |a| all_done.saturating_duration_since(a).as_secs_f64() * 1e3);
+        let gpu_per = if count > 0 { steady_gpu_ms / count as f64 } else { 0.0 };
+        let loop_per = if count > 0 { steady_loop_ms / count as f64 } else { 0.0 };
+        let total_per = if count > 0 { steady_total_ms / count as f64 } else { 0.0 };
+        let overhead_ms = (loop_per - gpu_per).max(0.0);
+        let pipe_push_per = if drawn_count > 0 {
+            pipe_push_wall_ms / drawn_count as f64
+        } else {
+            0.0
+        };
+        let pipe_write_per = if summary.frames_written > 0 {
+            summary.write_ms / summary.frames_written as f64
+        } else {
+            0.0
+        };
+        json!({
+            "first_frame": {
+                "frame": first_f,
+                "gpu_ms": first_gpu_ms,
+                "wall_ms": first_wall_ms,
+            },
+            "steady_frames": count,
+            "steady_gpu_ms_per_frame": gpu_per,
+            "steady_loop_ms_per_frame": loop_per,
+            "steady_total_ms_per_frame": total_per,
+            "steady_overhead_ms_per_frame": overhead_ms,
+            "gpu_start_ms": gpu_start_wall_ms,
+            "gpu_finish_ms": gpu_finish_wall_ms,
+            "pipe_push_ms_per_frame": pipe_push_per,
+            "pipe_write_ms_per_frame": pipe_write_per,
+            "pipe_drain_ms": summary.drain_ms,
+        })
+    });
+
+    let passes: Vec<Value> = pass_totals
+        .into_iter()
+        .map(|(name, (ms, runs))| json!({ "name": name, "ms": ms, "runs": runs }))
+        .collect();
+    let status_message = format!(
+        "Streamed {}/{} frames to {} via {} in {:.2} s (GPU {:.1} ms, drain {:.1} ms, 0 temp PNGs).",
+        summary.frames_written,
+        frame_count,
+        shown(&summary.output_path),
+        summary.encoder_name,
+        total_encode_wall_ms / 1e3,
+        total_gpu_ms,
+        summary.drain_ms,
+    );
+    log("cli", &status_message);
+
+    let mut data = json!({
+        "dry_run": false,
+        "scene": shown(&asked.scene),
+        "time": shown(&loaded_time.path),
+        "time_from_default": loaded_time.defaulted,
+        "time_note": loaded_time.source_note(),
+        "quality": quality_name,
+        "mode": mode_label(asked.mode),
+        "video": shown(&summary.output_path),
+        "encoder": summary.encoder_name,
+        "hardware_accelerated": summary.hardware_accelerated,
+        "range": [start_frame, end_frame],
+        "frame_count": frame_count,
+        "frames_written": summary.frames_written,
+        "size": quality.size,
+        "samples": quality.samples,
+        "status_message": status_message,
+        "gpu_ms": total_gpu_ms,
+        "gpu_idle_ms": gpu_idle_ms,
+        "loop_wall_ms": loop_wall_ms,
+        "total_encode_wall_ms": total_encode_wall_ms,
+        "pipe_drain_ms": summary.drain_ms,
+        "gpu_idle_share": gpu_idle_share,
+        "pipeline": steady,
+        "wall_ms": wall_start.elapsed().as_secs_f64() * 1e3,
+        "passes": passes,
+        "card": {"name": card_info.name, "driver": card_info.driver},
+    });
+    loaded.tell(&mut data);
+    if !camera_warnings.is_empty() {
+        data["warnings"] = json!(camera_warnings);
+    }
+    Ok((data, vec![]))
 }
 
 fn handle_write_outcome(

@@ -3,6 +3,7 @@
 use crate::cache::{Cache, CacheStats};
 use crate::clay::{self, Clay};
 use crate::frame::{Drawn, Full, FullStarted};
+use crate::pack_out::PictureOut;
 use crate::parts::{Film, Parts, World};
 use crate::pictures::Pictures;
 use crate::quality::{Quality, Way};
@@ -188,6 +189,14 @@ impl<'a> Renderer<'a> {
         }
     }
 
+    /// Configures GPU-side 8-bit packing (`Rgba8` readback for `--video` or zero-readback `GpuImage` for swapchain `play`).
+    pub fn set_picture_out(&mut self, mode: PictureOut) -> Result<(), Error> {
+        match &mut self.0 {
+            Own::Full(own) => own.set_picture_out(mode),
+            Own::Clay(own) => own.set_picture_out(mode),
+        }
+    }
+
     /// Sets the number of initial samples per pixel before adaptive stopping (at least 2).
     pub fn set_focus_first(&mut self, first: u32) {
         if let Own::Full(own) = &mut self.0 {
@@ -210,6 +219,31 @@ impl<'a> Renderer<'a> {
             Own::Full(own) => OwnStarted::Full(Box::new(own.start(frame)?)),
             Own::Clay(own) => OwnStarted::Clay(Box::new(own.start(frame)?)),
         }))
+    }
+
+    /// Waits for a frame rendered with [`PictureOut::GpuImage`]; zero GPU->CPU pixel readback.
+    pub fn finish_gpu_image(
+        &mut self,
+        started: Started,
+    ) -> Result<(rendom_gpu::Image, rendom_graph::Report), Error> {
+        match (&mut self.0, started.0) {
+            (Own::Full(own), OwnStarted::Full(started)) => own.finish_gpu_image(*started),
+            (Own::Clay(own), OwnStarted::Clay(started)) => own.finish_gpu_image(*started),
+            _ => panic!("this frame was started by another renderer"),
+        }
+    }
+
+    /// Waits for a frame rendered with [`PictureOut::Rgba8`] and copies the 8-bit RGBA bytes into `out`.
+    pub fn finish_rgba8(
+        &mut self,
+        started: Started,
+        out: &mut Vec<u8>,
+    ) -> Result<rendom_graph::Report, Error> {
+        match (&mut self.0, started.0) {
+            (Own::Full(own), OwnStarted::Full(started)) => own.finish_rgba8(*started, out),
+            (Own::Clay(own), OwnStarted::Clay(started)) => own.finish_rgba8(*started, out),
+            _ => panic!("this frame was started by another renderer"),
+        }
     }
 
     /// Waits for a frame. An error means there is no picture.

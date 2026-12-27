@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 ash = { version = "0.38", default-features = false, features = ["loaded", "debug", "std"] }
 bytemuck = { version = "1", features = ["derive"] }
+raw-window-handle = "0.6"
 rendom-shader = { path = "../rendom-shader" }
 serde = { version = "1", features = ["derive"] }
 

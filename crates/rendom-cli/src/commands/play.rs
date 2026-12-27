@@ -12,9 +12,8 @@ use crate::load::{self, Loaded};
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use minifb::{Key, KeyRepeat, ScaleMode, Window, WindowOptions};
 use rendom_core::{Envelope, Error, Failure, FilmTime};
-use rendom_gpu::{Device, DeviceOptions};
-use rendom_image::Image;
-use rendom_render::{Experience, Film, Quality, Renderer};
+use rendom_gpu::{Device, DeviceOptions, Swapchain};
+use rendom_render::{Experience, Film, PictureOut, Quality, Renderer};
 use rendom_scene::Scene;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -32,7 +31,7 @@ pub const COMMANDS: &[Command] = &[Command {
     path: &["play"],
     topic: "looking",
     summary: "Play a shot in film time.",
-    usage: "rendom play [--shot NAME] [--scene FILE] [--time FILE] [--quality NAME] [--samples N] [--seconds S] [--once] [--json]",
+    usage: "rendom play [--shot NAME] [--scene FILE] [--time FILE] [--quality NAME] [--samples N] [--seconds S] [--once] [--uncapped] [--json]",
     args: &[
         Arg {
             name: "--shot",
@@ -89,6 +88,14 @@ pub const COMMANDS: &[Command] = &[Command {
             unit: "switch",
             default: "off (loops)",
             about: "Play the shot once from start to end in film time, then close and report counts.",
+        },
+        Arg {
+            name: "--uncapped",
+            value: "",
+            required: false,
+            unit: "switch",
+            default: "off (film fps)",
+            about: "Present frames as fast as the GPU renders without film-rate pacing (IMMEDIATE/MAILBOX).",
         },
         Arg {
             name: "--json",
@@ -210,6 +217,7 @@ struct Asked {
     samples: u32,
     seconds: Option<f64>,
     once: bool,
+    uncapped: bool,
 }
 
 impl Asked {
@@ -222,6 +230,7 @@ impl Asked {
         let mut samples_str: Option<String> = None;
         let mut seconds_str: Option<String> = None;
         let mut once = false;
+        let mut uncapped = false;
 
         let mut iter = words.iter();
         while let Some(word) = iter.next() {
@@ -229,6 +238,10 @@ impl Asked {
                 "--json" => continue,
                 "--once" => {
                     once = true;
+                    continue;
+                }
+                "--uncapped" => {
+                    uncapped = true;
                     continue;
                 }
                 _ => {}
@@ -282,6 +295,7 @@ impl Asked {
             samples,
             seconds,
             once,
+            uncapped,
         })
     }
 }
@@ -630,23 +644,6 @@ impl PlayClock {
     }
 }
 
-/// Converts a linear/sRGB `Rgb32F` picture into `minifb`'s `0x00RRGGBB` `u32` buffer.
-pub(crate) fn picture_to_argb(picture: &Image, out: &mut Vec<u32>) {
-    let src = picture
-        .pixels()
-        .as_f32()
-        .expect("Drawn::picture is Rgb32F sRGB");
-    let count = src.len() / 3;
-    out.clear();
-    out.reserve(count);
-    for px in src.chunks_exact(3) {
-        let r = (px[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
-        let g = (px[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
-        let b = (px[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
-        out.push((r << 16) | (g << 8) | b);
-    }
-}
-
 /// Chooses an initial window size that preserves aspect ratio and fits comfortably on screen.
 fn initial_window_size([w, h]: [u32; 2]) -> (usize, usize) {
     let max_h = 960u32;
@@ -734,7 +731,7 @@ fn open_renderer<'a>(
     if let Some(exp) = experience {
         renderer.know(exp);
     }
-    renderer.set_picture_only(true);
+    renderer.set_picture_out(PictureOut::GpuImage)?;
     let own = renderer
         .shaders()
         .iter()
@@ -871,7 +868,11 @@ fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
 
     let base_quality = resolve_quality(Some(&asked.quality), Some(asked.samples))?;
     let (mut live, quality) = load_live(&asked, &base_quality)?;
-    let gpu = Device::new(DeviceOptions::default()).map_err(rendom_render::error::of_card)?;
+    let gpu = Device::new(DeviceOptions {
+        present: true,
+        ..Default::default()
+    })
+    .map_err(rendom_render::error::of_card)?;
     let card_info = gpu.info().clone();
     log("gpu", format!("{}, driver {}", card_info.name, card_info.driver));
 
@@ -896,6 +897,11 @@ fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         )
     })?;
     window.set_target_fps(0);
+    let (actual_w, actual_h) = window.get_size();
+    let mut swapchain = gpu
+        .swapchain(&window, actual_w as u32, actual_h as u32, asked.uncapped)
+        .map_err(rendom_render::error::of_card)?;
+    let present_mode_name = swapchain.present_mode_name();
 
     let folder = asked
         .scene
@@ -905,15 +911,20 @@ fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         .to_path_buf();
 
     let mut experience: Option<Experience> = None;
-    let mut pixels = vec![0u32; (buf_w as usize) * (buf_h as usize)];
+    let mut last_image: Option<rendom_gpu::Image> = None;
+    let mut last_win_size = (actual_w, actual_h);
     let mut reloads: u64 = 0;
     let mut reload_errors: u64 = 0;
     let mut last_error: Option<String> = None;
     let mut total_draw_ms: f64 = 0.0;
     let mut total_gpu_ms: f64 = 0.0;
+    let mut total_present_ms: f64 = 0.0;
+    let mut present_count: u64 = 0;
     let mut first_frame_ms: f64 = 0.0;
     let mut last_drop_log = Instant::now();
     let mut last_drop_logged: u64 = 0;
+    let mut last_title_update = Instant::now();
+    let mut uncapped_slot: u64 = 0;
 
     let mut clock = PlayClock::new(
         live.span.start_frame,
@@ -928,7 +939,7 @@ fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     log(
         "play",
         format!(
-            "shot \"{}\" (frames {}..{}, {:.2} fps, {}x{}, {} samples) | Space pause, Left/Right step, S/1-9 strike, Esc quit",
+            "shot \"{}\" (frames {}..{}, {:.2} fps, {}x{}, {} samples, swapchain {}{}) | Space pause, Left/Right step, S/1-9 strike, Esc quit",
             live.span.name,
             live.span.start_frame,
             live.span.end_frame,
@@ -936,6 +947,8 @@ fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
             buf_w,
             buf_h,
             quality.samples,
+            present_mode_name,
+            if asked.uncapped { ", uncapped" } else { "" },
         ),
     );
     if !live.span.strikes.is_empty() {
@@ -962,50 +975,88 @@ fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         let mut files = Files::for_film(&asked.scene, asked.time.as_deref(), &live.shaders);
         let mut last_poll = Instant::now();
 
-        let draw_and_present =
-            |renderer: &mut Renderer, frame: u32, pixels: &mut Vec<u32>, window: &mut Window, title: &str| -> Result<(f64, f64), Error> {
-                let t0 = Instant::now();
-                let started = renderer.start(frame)?;
-                let drawn = renderer.finish(started)?;
-                let gpu_ms = drawn.report.gpu_ms;
-                picture_to_argb(&drawn.picture, pixels);
-                let draw_ms = t0.elapsed().as_secs_f64() * 1e3;
-                window.set_title(title);
-                window
-                    .update_with_buffer(pixels, buf_w as usize, buf_h as usize)
-                    .map_err(|err| {
-                        Error::new(
-                            Failure::Engine,
-                            "play.window",
-                            format!("failed to present frame: {err}"),
-                            "re-open rendom play",
-                        )
-                    })?;
-                Ok((draw_ms, gpu_ms))
-            };
+        let present_gpu = |swapchain: &mut Swapchain,
+                           window: &mut Window,
+                           image: &rendom_gpu::Image,
+                           title: Option<&str>,
+                           last_win_size: &mut (usize, usize)|
+         -> Result<f64, Error> {
+            if let Some(t) = title {
+                window.set_title(t);
+            }
+            let (w, h) = window.get_size();
+            *last_win_size = (w, h);
+            let tp = Instant::now();
+            swapchain
+                .present(image, (w as u32, h as u32))
+                .map_err(rendom_render::error::of_card)?;
+            let present_ms = tp.elapsed().as_secs_f64() * 1e3;
+            window.update();
+            Ok(present_ms)
+        };
+
+        let draw_and_present = |renderer: &mut Renderer,
+                                frame: u32,
+                                swapchain: &mut Swapchain,
+                                window: &mut Window,
+                                title: Option<&str>,
+                                last_image: &mut Option<rendom_gpu::Image>,
+                                last_win_size: &mut (usize, usize)|
+         -> Result<(f64, f64, f64), Error> {
+            let t0 = Instant::now();
+            let started = renderer.start(frame)?;
+            let (gpu_img, report) = renderer.finish_gpu_image(started)?;
+            let gpu_ms = report.gpu_ms;
+            let draw_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let present_ms = present_gpu(swapchain, window, &gpu_img, title, last_win_size)?;
+            *last_image = Some(gpu_img);
+            Ok((draw_ms, gpu_ms, present_ms))
+        };
 
         if !initialized {
             let f0 = live.span.start_frame;
             let title = format_title(&live.span, f0, false, 0, last_error.as_deref());
-            let (draw_ms, gpu_ms) =
-                draw_and_present(&mut renderer, f0, &mut pixels, &mut window, &title)?;
+            let (draw_ms, gpu_ms, present_ms) = draw_and_present(
+                &mut renderer,
+                f0,
+                &mut swapchain,
+                &mut window,
+                Some(&title),
+                &mut last_image,
+                &mut last_win_size,
+            )?;
             first_frame_ms = draw_ms;
             total_draw_ms += draw_ms;
             total_gpu_ms += gpu_ms;
+            total_present_ms += present_ms;
+            present_count += 1;
             clock.mark_first_shown(Instant::now());
+            uncapped_slot = 1;
+            last_title_update = Instant::now();
             initialized = true;
             log(
                 "play",
-                format!("first frame {f0} in {draw_ms:.1} ms (gpu {gpu_ms:.1} ms)"),
+                format!(
+                    "first frame {f0} in {draw_ms:.1} ms (gpu {gpu_ms:.1} ms, present {present_ms:.2} ms)"
+                ),
             );
         } else {
             // Immediately redraw the current frame after a live reload.
             let f = clock.current_frame();
             let title = format_title(&live.span, f, clock.is_paused(), clock.dropped(), last_error.as_deref());
-            let (draw_ms, gpu_ms) =
-                draw_and_present(&mut renderer, f, &mut pixels, &mut window, &title)?;
+            let (draw_ms, gpu_ms, present_ms) = draw_and_present(
+                &mut renderer,
+                f,
+                &mut swapchain,
+                &mut window,
+                Some(&title),
+                &mut last_image,
+                &mut last_win_size,
+            )?;
             total_draw_ms += draw_ms;
             total_gpu_ms += gpu_ms;
+            total_present_ms += present_ms;
+            present_count += 1;
         }
 
         let check_reload = |files: &mut Files,
@@ -1089,16 +1140,72 @@ fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                     clock.dropped(),
                     last_error.as_deref(),
                 );
-                let (draw_ms, gpu_ms) =
-                    draw_and_present(&mut renderer, seek_frame, &mut pixels, &mut window, &title)?;
+                let (draw_ms, gpu_ms, present_ms) = draw_and_present(
+                    &mut renderer,
+                    seek_frame,
+                    &mut swapchain,
+                    &mut window,
+                    Some(&title),
+                    &mut last_image,
+                    &mut last_win_size,
+                )?;
                 total_draw_ms += draw_ms;
                 total_gpu_ms += gpu_ms;
+                total_present_ms += present_ms;
+                present_count += 1;
                 continue;
             }
 
             if clock.is_paused() {
                 window.update();
+                let sz = window.get_size();
+                if sz != last_win_size && sz.0 > 0 && sz.1 > 0 {
+                    if let Some(img) = last_image.as_ref() {
+                        let _ = present_gpu(&mut swapchain, &mut window, img, None, &mut last_win_size)?;
+                    }
+                }
                 std::thread::sleep(WAIT_STEP);
+                continue;
+            }
+
+            if asked.uncapped {
+                if let Some(secs) = asked.seconds
+                    && clock.elapsed(Instant::now()) >= Duration::from_secs_f64(secs)
+                {
+                    break 'session;
+                }
+                if asked.once && uncapped_slot >= u64::from(live.span.len()) {
+                    break 'session;
+                }
+                let frame =
+                    live.span.start_frame + (uncapped_slot % u64::from(live.span.len())) as u32;
+                let title = if last_title_update.elapsed() >= Duration::from_millis(100) {
+                    last_title_update = Instant::now();
+                    Some(format_title(
+                        &live.span,
+                        frame,
+                        false,
+                        0,
+                        last_error.as_deref(),
+                    ))
+                } else {
+                    None
+                };
+                let (draw_ms, gpu_ms, present_ms) = draw_and_present(
+                    &mut renderer,
+                    frame,
+                    &mut swapchain,
+                    &mut window,
+                    title.as_deref(),
+                    &mut last_image,
+                    &mut last_win_size,
+                )?;
+                clock.record_shown(uncapped_slot, frame);
+                uncapped_slot += 1;
+                total_draw_ms += draw_ms;
+                total_gpu_ms += gpu_ms;
+                total_present_ms += present_ms;
+                present_count += 1;
                 continue;
             }
 
@@ -1145,9 +1252,8 @@ fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                 } => {
                     let t0 = Instant::now();
                     let started = renderer.start(frame)?;
-                    let drawn = renderer.finish(started)?;
-                    let gpu_ms = drawn.report.gpu_ms;
-                    picture_to_argb(&drawn.picture, &mut pixels);
+                    let (gpu_img, report) = renderer.finish_gpu_image(started)?;
+                    let gpu_ms = report.gpu_ms;
                     let draw_ms = t0.elapsed().as_secs_f64() * 1e3;
                     total_draw_ms += draw_ms;
                     total_gpu_ms += gpu_ms;
@@ -1169,15 +1275,19 @@ fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                                 clock.dropped(),
                                 last_error.as_deref(),
                             );
-                            let (dms, gms) = draw_and_present(
+                            let (dms, gms, pms) = draw_and_present(
                                 &mut renderer,
                                 seek_frame,
-                                &mut pixels,
+                                &mut swapchain,
                                 &mut window,
-                                &title,
+                                Some(&title),
+                                &mut last_image,
+                                &mut last_win_size,
                             )?;
                             total_draw_ms += dms;
                             total_gpu_ms += gms;
+                            total_present_ms += pms;
+                            present_count += 1;
                             break;
                         }
                         let rem = present_at.saturating_duration_since(Instant::now());
@@ -1196,17 +1306,16 @@ fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                         dropped,
                         last_error.as_deref(),
                     );
-                    window.set_title(&title);
-                    window
-                        .update_with_buffer(&pixels, buf_w as usize, buf_h as usize)
-                        .map_err(|err| {
-                            Error::new(
-                                Failure::Engine,
-                                "play.window",
-                                format!("failed to present frame: {err}"),
-                                "re-open rendom play",
-                            )
-                        })?;
+                    let present_ms = present_gpu(
+                        &mut swapchain,
+                        &mut window,
+                        &gpu_img,
+                        Some(&title),
+                        &mut last_win_size,
+                    )?;
+                    last_image = Some(gpu_img);
+                    total_present_ms += present_ms;
+                    present_count += 1;
                     if newly_dropped > 0
                         && (last_drop_log.elapsed() >= Duration::from_secs(1)
                             || last_drop_logged == 0)
@@ -1227,7 +1336,10 @@ fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         }
     }
 
+    drop(last_image);
+    drop(swapchain);
     drop(window);
+    gpu.check().map_err(rendom_render::error::of_card)?;
     let wall_s = clock.elapsed(Instant::now()).as_secs_f64();
     let shown_count = clock.shown();
     let dropped_count = clock.dropped();
@@ -1251,10 +1363,15 @@ fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     } else {
         0.0
     };
+    let avg_present_ms = if present_count > 0 {
+        total_present_ms / present_count as f64
+    } else {
+        0.0
+    };
     log(
         "play",
         format!(
-            "done: shown {shown_count}, dropped {dropped_count} in {wall_s:.2} s (shown {shown_fps:.2} fps, film {:.2} fps, avg draw {avg_draw_ms:.1} ms, reloads {reloads})",
+            "done: shown {shown_count}, dropped {dropped_count} in {wall_s:.2} s (shown {shown_fps:.2} fps, film {:.2} fps, avg draw {avg_draw_ms:.2} ms, avg present {avg_present_ms:.2} ms, reloads {reloads})",
             live.span.fps
         ),
     );
@@ -1268,6 +1385,9 @@ fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         "samples": quality.samples,
         "range": [live.span.start_frame, live.span.end_frame],
         "film_fps": live.span.fps,
+        "uncapped": asked.uncapped,
+        "swapchain": true,
+        "present_mode": present_mode_name,
         "shown": shown_count,
         "dropped": dropped_count,
         "shown_fps": shown_fps,
@@ -1276,6 +1396,7 @@ fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         "first_frame_ms": first_frame_ms,
         "avg_draw_ms": avg_draw_ms,
         "avg_gpu_ms": avg_gpu_ms,
+        "avg_present_ms": avg_present_ms,
         "reloads": reloads,
         "reload_errors": reload_errors,
         "card": {"name": card_info.name, "driver": card_info.driver},
