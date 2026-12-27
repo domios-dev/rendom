@@ -27,7 +27,7 @@ pub fn run(words: &Words) -> Answer {
     }
 }
 
-fn find_object_index(scene: &Value, name: &str) -> Result<usize, Error> {
+pub(super) fn find_object_index(scene: &Value, name: &str) -> Result<usize, Error> {
     let objects = scene["objects"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     if let Some(idx) = objects.iter().position(|o| o["name"].as_str() == Some(name)) {
         return Ok(idx);
@@ -47,7 +47,7 @@ fn find_object_index(scene: &Value, name: &str) -> Result<usize, Error> {
     ))
 }
 
-fn load_object_mesh(scene_path: &Path, object: &Value, obj_name: &str) -> Result<(String, Mesh), Error> {
+pub(super) fn load_object_mesh(scene_path: &Path, object: &Value, obj_name: &str) -> Result<(String, Mesh), Error> {
     let build = &object["build"];
     if build["kind"].as_str() != Some("mesh") {
         return Err(Error::new(

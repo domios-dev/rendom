@@ -22,6 +22,7 @@
 use crate::bake::changes_near;
 use crate::identity::{FrameInputs, json};
 use crate::points::stroke_ends;
+use crate::simple::cloth;
 use crate::values::of_object;
 use rendom_core::attribute::COPY_STATIC;
 use rendom_core::time::sample_tick;
@@ -81,6 +82,7 @@ impl FrameInputs<'_> {
             frame: shape,
             seed,
             speed,
+            wind: _,
             film: _, // in `parts`, like the objects
             objects: _,
             models: _, // with the objects that copy them
@@ -113,16 +115,17 @@ impl FrameInputs<'_> {
             groups: Vec::new(),
             ..self.scene.clone()
         };
+        let cloth = cloth::frame_inputs(self, frames.clone())?;
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
         let share = frames.len().div_ceil(threads).max(1) as u32;
-        let (parts, light, common) = (&parts, &light, &common);
+        let (parts, light, common, cloth) = (&parts, &light, &common, &cloth);
         std::thread::scope(|scope| {
             let starts = frames.clone().step_by(share as usize);
             let asked: Vec<_> = starts
                 .map(|start| {
                     let some = start..start.saturating_add(share).min(frames.end);
                     scope.spawn(move || {
-                        some.map(|frame| self.one(frame, common, light, parts))
+                        some.map(|frame| self.one(frame, common, light, parts, cloth.get(&frame)))
                             .collect::<Result<Vec<_>, _>>()
                     })
                 })
@@ -142,6 +145,7 @@ impl FrameInputs<'_> {
         common: &Digest,
         light: &Scene,
         parts: &Parts,
+        cloth: Option<&Digest>,
     ) -> Result<Digest, Error> {
         let time = self.time;
         let state = |tick: Tick| state_at(light, &time.strikes, tick);
@@ -208,6 +212,9 @@ impl FrameInputs<'_> {
         let used = self.caches.iter().filter(|bake| bake.at < end);
         let baked: Vec<u8> = used.flat_map(|bake| bake.digest.0).collect();
         let mut things = Vec::new();
+        if let Some(cloth) = cloth {
+            things.extend(cloth.0);
+        }
         for thing in &parts.things {
             if !there(thing) && !films {
                 things.extend(thing.hidden.0);
@@ -465,6 +472,8 @@ fn thing<'a>(
             ticks: _, // the form of a frame, in `one`
             ik,
             retarget,
+            cloth: _,
+            cloth_setup: _,
             extra: _,
             operators: _,
         } => {

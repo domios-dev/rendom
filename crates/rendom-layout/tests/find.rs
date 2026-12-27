@@ -454,6 +454,7 @@ fn find_on_200_object_scene() {
         frame: [1080, 1920],
         seed: 1,
         speed: None,
+        wind: None,
         film: Default::default(),
         objects,
         models: Default::default(),

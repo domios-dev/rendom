@@ -304,6 +304,7 @@ fn build_200_object_scene() -> LayoutScene {
         frame: [1080, 1920],
         seed: 7,
         speed: None,
+        wind: None,
         film: Default::default(),
         objects,
         models: Default::default(),

@@ -1,0 +1,123 @@
+module wind;
+import motion;
+import random;
+
+public struct WindSpan
+{
+    public float at;
+    public float seconds;
+    public float3 travel;
+    public float3 constantVelocity;
+    public float3 linearVelocity;
+    public float3 quadraticVelocity;
+    public float2 scalar;
+    public float2 gust;
+};
+
+public struct SceneWind
+{
+    public float gustSize;
+    public float irregularity;
+    public float turbulence;
+    public float ground;
+    public float referenceHeight;
+    public float heightExponent;
+    public uint seed;
+};
+
+float3 sampleWindNoise(uint seed, float3 place, float time)
+{
+    float4 here = float4(place, time);
+    float4 cell = floor(here);
+    return noiseVector(seed, int4(cell), here - cell);
+}
+
+void windEddy(uint seed, float3 place, float time, out float3 curl, out float3 potential)
+{
+    float4 here = float4(place, time);
+    int4 cell = int4(floor(here));
+    float4 t = here - floor(here);
+    float4 soft = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+    float3 dSoft = 30.0 * t.xyz * t.xyz * (t.xyz - 1.0) * (t.xyz - 1.0);
+    curl = 0.0;
+    potential = 0.0;
+    for (uint corner = 0; corner < 16; ++corner)
+    {
+        int4 side = int4(corner & 1, (corner >> 1) & 1, (corner >> 2) & 1, corner >> 3);
+        int4 at = cell + side;
+        float4 w = select(side == 1, soft, 1.0 - soft);
+        float3 d = select(side.xyz == 1, dSoft, -dSoft);
+        uint h = randomOfSample(uint2(seed, 0), uint(at.w), uint2(at.xy), uint(at.z), 0);
+        float3 noise = float3(h & 1023, (h >> 10) & 1023, (h >> 20) & 1023) / 511.5 - 1.0;
+        float3 gradient = float3(d.x * w.y * w.z, w.x * d.y * w.z, w.x * w.y * d.z) * w.w;
+        curl += cross(gradient, noise);
+        potential += noise * (w.x * w.y * w.z * w.w);
+    }
+}
+
+public struct WindVortex
+{
+    public float4 positionRadius;
+    public float4 axisHeight;
+    public float4 speeds;
+};
+
+float3 windVortex(float3 place, float aboveGround, WindVortex source)
+{
+    float radius = source.positionRadius.w;
+    float3 axis = source.axisHeight.xyz;
+    float3 delta = place - source.positionRadius.xyz;
+    float axial = dot(delta, axis);
+    float3 radial = (delta - axis * axial) * (1.0 / radius);
+    float radiusFade = max(1.0 - dot(radial, radial), 0.0);
+    float rise = 2.0 * axial / source.axisHeight.w;
+    float heightFade = max(1.0 - rise * rise, 0.0);
+    float fade = radiusFade * heightFade;
+    float3 velocity = cross(axis, radial) * source.speeds.x - radial * source.speeds.y + axis * source.speeds.z;
+    velocity.z *= min(aboveGround / radius, 1.0);
+    return velocity * (fade * fade);
+}
+
+// The span is the last one starting at or before time. Pre-roll before the first
+// key uses the initial wind without a ramp, including for negative film times.
+public float3 wind(float3 place, float time, SceneWind s, WindSpan span)
+{
+    float elapsed = time - span.at;
+    float part = span.seconds > 0.0 ? elapsed / span.seconds : 0.0;
+    float3 mean = span.constantVelocity + (span.linearVelocity + span.quadraticVelocity * part) * part;
+    float3 average = span.constantVelocity + (span.linearVelocity * 0.5 + span.quadraticVelocity * (part / 3.0)) * part;
+    float3 travel = span.travel + average * elapsed;
+    float speed = span.scalar.x + span.scalar.y * part;
+    float strength = span.gust.x + span.gust.y * part;
+    float height = pow(max((place.z - s.ground) / s.referenceHeight, 0.01), s.heightExponent);
+    float3 advected = (place - travel) * (1.0 / s.gustSize);
+    mean *= height;
+    float3 velocity = mean;
+    if (strength != 0.0 && speed != 0.0)
+    {
+        float3 gust = sampleWindNoise(s.seed, advected, time * s.irregularity / 5.0);
+        velocity += mean * (gust.x * strength);
+    }
+    if (s.turbulence != 0.0 && speed != 0.0)
+    {
+        float wall = min(max(place.z - s.ground, 0.0) / s.referenceHeight, 1.0);
+        float fade = wall * wall * (3.0 - 2.0 * wall);
+        float gradient = 6.0 * wall * (1.0 - wall) / (s.referenceHeight * (3.0 / s.gustSize));
+        float3 curl, potential;
+        windEddy(s.seed ^ 0x7ea9d48bu, advected * 3.0, time * s.irregularity, curl, potential);
+        velocity += (curl * fade + cross(float3(0.0, 0.0, gradient), potential)) * (speed * s.turbulence);
+    }
+    return velocity;
+}
+
+
+// A caller can upload the sampled source list once and reuse it across its queries.
+public float3 wind(float3 place, float time, SceneWind s, WindSpan span,
+                   StructuredBuffer<WindVortex> sources, uint first, uint count)
+{
+    float3 velocity = wind(place, time, s, span);
+    float aboveGround = max(0.0, place.z - s.ground);
+    for (uint i = 0; i < count; ++i)
+        velocity += windVortex(place, aboveGround, sources[first + i]);
+    return velocity;
+}

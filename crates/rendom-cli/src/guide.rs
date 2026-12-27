@@ -146,6 +146,12 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/fog.png"),
     },
     Topic {
+        name: "wind",
+        summary: "Scene wind, gusts and cloth on skinned meshes",
+        markdown: include_str!("../../../docs/guide/wind.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/wind.png"),
+    },
+    Topic {
         name: "shapes",
         summary: "Named shapes (tower, rock, arch, column, dome); bake solid ones to models",
         markdown: include_str!("../../../docs/guide/shapes.md"),

@@ -173,6 +173,7 @@ pub struct CacheStats {
 /// with a renderer so temporary graph buffers and readback staging memory also stay warm.
 #[derive(Default)]
 pub struct Cache {
+    pub(crate) cloth: crate::simple::cloth::Histories,
     pub(crate) geometry: GeometryCache,
     pub(crate) meshes: HashMap<PathBuf, CachedMesh>,
     pub(crate) mesh_order: Vec<PathBuf>,
@@ -191,6 +192,7 @@ impl Cache {
     /// Drops all cached GPU and CPU assets (e.g. after `gpu.device_lost`).
     pub fn clear(&mut self) {
         self.geometry.clear();
+        self.cloth = Default::default();
         self.meshes.clear();
         self.mesh_order.clear();
         self.mesh_skins.clear();

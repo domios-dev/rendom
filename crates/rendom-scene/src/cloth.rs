@@ -1,0 +1,106 @@
+//! Authored cloth chains. A chain is ordered explicitly and can span sibling joints.
+
+use rendom_core::Name;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClothKind {
+    HeavyWool,
+    LightScarf,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClothChain {
+    pub name: Name,
+    pub bones: Vec<String>,
+    pub kind: ClothKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drag: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub damping: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stiffness: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub friction: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClothCapsule {
+    pub from: String,
+    pub to: String,
+    /// Radius in world metres.
+    pub radius: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClothSetup {
+    #[serde(default = "preroll")]
+    pub preroll: f32,
+    /// Replaces inferred body capsules when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capsules: Option<Vec<ClothCapsule>>,
+}
+
+fn preroll() -> f32 {
+    2.0
+}
+
+impl Default for ClothSetup {
+    fn default() -> Self {
+        Self {
+            preroll: preroll(),
+            capsules: None,
+        }
+    }
+}
+
+pub(crate) fn validate(
+    chains: &[ClothChain],
+    setup: Option<&ClothSetup>,
+) -> Result<(), &'static str> {
+    let (mut names, mut bones) = (BTreeSet::new(), BTreeSet::new());
+    let in_range = |v: Option<f32>, min, max| v.is_none_or(|v| (min..=max).contains(&v));
+    for chain in chains {
+        if !names.insert(&chain.name)
+            || chain.bones.len() < 2
+            || chain
+                .bones
+                .iter()
+                .any(|b| b.trim().is_empty() || !bones.insert(b))
+        {
+            return Err("give each cloth chain a unique name and at least two unshared bones");
+        }
+        if !in_range(chain.weight, 0.01, 20.0)
+            || !in_range(chain.width, 0.001, 10.0)
+            || !in_range(chain.drag, 0.0, 5.0)
+            || !in_range(chain.damping, 0.0, 80.0)
+            || !in_range(chain.stiffness, 0.0, 250.0)
+            || !in_range(chain.friction, 0.0, 1.0)
+        {
+            return Err("cloth material values are out of range");
+        }
+    }
+    if let Some(setup) = setup {
+        if !(0.0..=20.0).contains(&setup.preroll) {
+            return Err("cloth preroll must be in 0..=20 seconds");
+        }
+        for item in setup.capsules.iter().flatten() {
+            if item.from.trim().is_empty()
+                || item.to.trim().is_empty()
+                || !(0.001..=5.0).contains(&item.radius)
+            {
+                return Err("cloth capsules need two bone names and a positive radius");
+            }
+        }
+    }
+    Ok(())
+}

@@ -13,6 +13,7 @@ pub mod ik;
 pub mod meshlet;
 mod picture;
 pub mod retarget;
+pub mod cloth;
 mod skin;
 mod walk;
 

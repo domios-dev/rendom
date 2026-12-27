@@ -183,6 +183,9 @@ fn no_model(scene: &Scene, model: &Name, object: &Object) -> Option<Error> {
     let still = "remove its operators; a copy moves as a whole, by the operators of the copies";
     let look = scene.looks.get(&object.look);
     match &object.build {
+        Build::Mesh { cloth, .. } if !cloth.is_empty() => {
+            says("model.moves", "has cloth chains of its own", "put one object per animated character instead of copies")
+        }
         Build::Mesh { .. } if scene.models[model].len() > 1 => says(
             "model.mesh",
             "is a mesh beside other things",
@@ -259,6 +262,11 @@ pub(crate) fn check_located(
     };
 
     let mut errors = Vec::new();
+    if let Some(wind) = &scene.wind
+        && let Err(fault) = wind.settings().validate()
+    {
+        errors.push(locate(refused("wind.invalid", fault.into(), "rendom scene wind show"), "/wind", ""));
+    }
     if scene.schema != SCHEMA {
         errors.push(locate(
             refused(
@@ -595,7 +603,11 @@ pub(crate) fn check_located(
                 obj_path,
             ));
         }
-        if let Build::Mesh { file, ik, retarget, .. } = &object.build {
+        if let Build::Mesh { file, ik, retarget, cloth, cloth_setup, .. } = &object.build {
+            if let Err(fault) = crate::cloth::validate(cloth, cloth_setup.as_ref()) {
+                errors.push(locate(refused("cloth.invalid", fault.into(), "rendom scene cloth show OBJ"),
+                    &format!("{obj_path}/build/cloth"), &obj_path));
+            }
             let kind = file.rsplit('.').next().unwrap_or_default().to_lowercase();
             let fault = path_fault(file).map(str::to_owned).or_else(|| {
                 let known = ["glb", "gltf"].contains(&kind.as_str());
