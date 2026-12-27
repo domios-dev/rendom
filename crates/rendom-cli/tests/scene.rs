@@ -1542,3 +1542,143 @@ fn film_look_colour_values_are_edited_cleanly_via_scene_set() {
     assert_eq!(scene["looks"]["coat"]["values"]["rim"], json!([2.25, 0.4, 0.05]));
     assert_eq!(scene["looks"]["scarf"]["values"]["colour"], json!([0.15, 0.35, 0.95]));
 }
+
+/// Compact 5-bone rigged GLB for CLI `rendom scene ik` integration testing.
+fn cli_rigged_glb() -> Vec<u8> {
+    let (mut data, mut views, mut accessors) = (Vec::<u8>::new(), Vec::new(), Vec::new());
+    let mut add = |values: Vec<u8>, count: usize, kind: &str, number: u32, minmax: Option<([f32; 3], [f32; 3])>| {
+        views.push(json!({"buffer": 0, "byteOffset": data.len(), "byteLength": values.len()}));
+        data.extend(values);
+        data.resize(data.len().next_multiple_of(4), 0);
+        let mut acc = json!({"bufferView": views.len() - 1, "componentType": number, "count": count, "type": kind});
+        if let Some((lo, hi)) = minmax {
+            acc["min"] = json!(lo);
+            acc["max"] = json!(hi);
+        }
+        accessors.push(acc);
+        accessors.len() - 1
+    };
+    let floats = |all: &[f32]| all.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    let u16s = |all: &[u16]| all.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    let places = [[-0.2f32, 0.0, 0.0], [0.2, 0.0, 0.0], [0.0, 2.0, 0.2]];
+    let normals = [[0.0f32, 0.0, 1.0]; 3];
+    let joints = [[0u16, 1, 0, 0], [1, 2, 0, 0], [2, 3, 0, 0]];
+    let weights = [[0.5f32, 0.5, 0.0, 0.0]; 3];
+    let indices = [0u16, 1, 2];
+    let pos_acc = add(floats(places.as_flattened()), 3, "VEC3", 5126, Some(([-0.2, 0.0, 0.0], [0.2, 2.0, 0.2])));
+    let nrm_acc = add(floats(normals.as_flattened()), 3, "VEC3", 5126, None);
+    let jnt_acc = add(u16s(joints.as_flattened()), 3, "VEC4", 5123, None);
+    let wgt_acc = add(floats(weights.as_flattened()), 3, "VEC4", 5126, None);
+    let idx_acc = add(u16s(&indices), 3, "SCALAR", 5123, None);
+    let mut ibms = Vec::new();
+    for ty in [0.0f32, 0.8, 1.4, 2.0, 0.5] {
+        ibms.extend_from_slice(&[
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, -ty, 0.0, 1.0,
+        ]);
+    }
+    let ibm_acc = add(floats(&ibms), 5, "MAT4", 5126, None);
+    let text = json!({
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0, 5]}],
+        "nodes": [
+            {"name": "hips", "children": [1, 4]},
+            {"name": "upper", "translation": [0.0, 0.8, 0.0], "children": [2]},
+            {"name": "lower", "translation": [0.0, 0.6, 0.0], "children": [3]},
+            {"name": "hand", "translation": [0.0, 0.6, 0.0]},
+            {"name": "head", "translation": [0.0, 0.5, 0.0]},
+            {"name": "rig_mesh", "mesh": 0, "skin": 0}
+        ],
+        "skins": [{"joints": [0, 1, 2, 3, 4], "inverseBindMatrices": ibm_acc}],
+        "meshes": [{"primitives": [{
+            "attributes": {"POSITION": pos_acc, "NORMAL": nrm_acc, "JOINTS_0": jnt_acc, "WEIGHTS_0": wgt_acc},
+            "indices": idx_acc
+        }]}],
+        "accessors": accessors,
+        "bufferViews": views,
+        "buffers": [{"byteLength": data.len()}]
+    });
+    let mut text = serde_json::to_vec(&text).unwrap();
+    text.resize(text.len().next_multiple_of(4), b' ');
+    let mut file = b"glTF".to_vec();
+    for n in [2u32, (28 + text.len() + data.len()) as u32, text.len() as u32] {
+        file.extend(n.to_le_bytes());
+    }
+    file.extend(b"JSON");
+    file.extend(text);
+    file.extend((data.len() as u32).to_le_bytes());
+    file.extend(b"BIN\0");
+    file.extend(data);
+    file
+}
+
+#[test]
+fn scene_ik_add_pin_show_check_and_rm() {
+    let film = Film::boxes();
+    // Add a strike to time.json so strike-based `at=step.hit+0.1` pinning is verified too.
+    film.write(
+        "time.json",
+        &json!({"rate": [24, 1], "end": 144000, "strikes": {"step.hit": 48000}}).to_string(),
+    );
+    std::fs::create_dir_all(film.path("meshes")).unwrap();
+    std::fs::write(film.path("meshes/rig.glb"), cli_rigged_glb()).unwrap();
+    film.ok("scene mesh add rig meshes/rig.glb height=2 on=floor at=[4,0] --by anna");
+
+    // 1. Show lists skeleton bones before any IK constraints exist.
+    let shown0 = film.ok("scene ik show rig");
+    assert_eq!(shown0["data"]["has_skeleton"], json!(true));
+    assert_eq!(shown0["data"]["bones"], json!(["hips", "upper", "lower", "hand", "head"]));
+    assert_eq!(shown0["data"]["ik"], json!([]));
+
+    // 2. Typo bone name fails immediately with ik.unknown_bone + nearest-name hint; short chain fails with ik.short_chain.
+    let bad_bone = film.refused(
+        "scene ik add rig reach kind=two_bone bone=hnd target=[4.5,-0.2,1.2] --by anna",
+        3,
+        "ik.unknown_bone",
+    );
+    assert!(bad_bone["next"].as_str().unwrap().contains("hand"), "{bad_bone}");
+    film.refused(
+        "scene ik add rig bad kind=two_bone bone=hips target=[4.5,-0.2,1.2] --by anna",
+        6,
+        "ik.short_chain",
+    );
+
+    // 3. Add two_bone + look_at constraints.
+    let added = film.ok(
+        "scene ik add rig reach kind=two_bone bone=hand target=[4.5,-0.2,1.2] pole=[4.0,-1.5,1.2] space=world weight=1.0 --by anna",
+    );
+    assert_eq!(added["data"]["ik"]["chain"], json!(["upper", "lower", "hand"]));
+    film.ok("scene ik add rig gaze kind=look_at bone=head target=[4.0,-3.0,1.5] max_angle=60 --by anna");
+
+    // 4. Pin synchronized spline keyframes out of chronological order + strike offset -> sorted chronologically.
+    film.ok("scene ik pin rig reach at=24f target=[4.6,-0.2,1.4] weight=1.0 pole=[4.2,-1.5,1.3] --by anna");
+    film.ok("scene ik pin rig reach at=0f target=[3.6,-0.2,1.1] weight=0.0 --by anna");
+    film.ok("scene ik pin rig reach at=step.hit+0.1 target=[4.8,-0.3,1.5] weight=1.0 --by anna");
+
+    let shown = film.ok("scene ik show rig");
+    assert_eq!(shown["data"]["ik"].as_array().unwrap().len(), 2);
+    let x_keys = shown["data"]["tracks"]["rig.ik.reach.x"].as_array().unwrap();
+    assert_eq!(x_keys.len(), 3, "{shown}");
+    assert_eq!(x_keys[0]["at"], json!(0.0));
+    assert_eq!(x_keys[0]["ease"], json!("spline"));
+    assert_eq!(x_keys[1]["at"], json!(1.0));
+    assert_eq!(x_keys[2]["at"], json!("step.hit+0.1"));
+    assert_eq!(shown["data"]["tracks"]["rig.ik.reach.weight"].as_array().unwrap().len(), 3);
+    assert_eq!(shown["data"]["tracks"]["rig.ik.reach.pole.x"].as_array().unwrap().len(), 1);
+
+    // 5. Scene check passes 100% with the IK constraints & spline tracks.
+    let checked = film.ok("scene check");
+    assert_eq!(checked["data"]["failed"], json!(0), "{checked}");
+
+    // 6. Remove `reach`: drops constraint and all `rig.ik.reach.*` tracks while preserving `gaze`.
+    let removed = film.ok("scene ik rm rig reach --by anna");
+    assert_eq!(removed["data"]["removed"]["tracks"].as_array().unwrap().len(), 7);
+    let after = film.ok("scene ik show rig");
+    assert_eq!(after["data"]["ik"].as_array().unwrap().len(), 1);
+    assert_eq!(after["data"]["ik"][0]["name"], json!("gaze"));
+    assert_eq!(after["data"]["tracks"], json!({}));
+    film.ok("scene check");
+}

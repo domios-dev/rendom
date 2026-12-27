@@ -2,6 +2,7 @@
 
 mod change;
 mod hook;
+mod ik;
 mod letters;
 mod mesh;
 pub(crate) mod motion;
@@ -300,6 +301,24 @@ const NODE_TWICE: ErrorDoc = ErrorDoc {
     code: "operator.node_twice",
     failure: Failure::Conflict,
     when: "A motion node of this name already exists on the thing.",
+};
+
+const IK_UNKNOWN_BONE: ErrorDoc = ErrorDoc {
+    code: "ik.unknown_bone",
+    failure: Failure::NotFound,
+    when: "The skeleton has no bone of this name; the answer lists available and nearest bones.",
+};
+
+const IK_SHORT_CHAIN: ErrorDoc = ErrorDoc {
+    code: "ik.short_chain",
+    failure: Failure::Refused,
+    when: "The bone lacks enough parent bones for two_bone (needs 2) or fabrik.",
+};
+
+const IK_NO_SKELETON: ErrorDoc = ErrorDoc {
+    code: "ik.no_skeleton",
+    failure: Failure::Refused,
+    when: "The object is not a rigged mesh with a skeleton.",
 };
 
 pub const COMMANDS: &[Command] = &[
@@ -1614,6 +1633,65 @@ pub const COMMANDS: &[Command] = &[
         next: "Add it: rendom scene mesh add NAME FILE height=METRES on=ground.",
         needs_gpu: false,
         run: Action::Json(|rest| run_path(&["scene", "mesh", "show"], rest, mesh::show)),
+    },
+    Command {
+        path: &["scene", "ik"],
+        topic: "meshes",
+        summary: "Inspect bones, add, pin or remove runtime IK on a mesh.",
+        usage: "rendom scene ik (show OBJ | add OBJ NAME kind=... bone=... target=[x,y,z] ... | pin OBJ NAME at=T ... | rm OBJ NAME) [--by NAME] [--base-rev N] [--expect-rev N] [--dry-run] [--scene FILE] [--time FILE]",
+        args: &[
+            Arg {
+                name: "<verb>",
+                value: "",
+                required: true,
+                unit: "show, add, pin, or rm",
+                default: "none (required)",
+                about: "show lists bones and IK; add defines two_bone|fabrik|look_at; pin sets spline keyframes at TIME; rm deletes the constraint and its tracks.",
+            },
+            Arg {
+                name: "<args...>",
+                value: "",
+                required: true,
+                unit: "OBJECT [NAME] [KEY=VALUE...]",
+                default: "none (required)",
+                about: "add takes kind=, bone=, target=[x,y,z], optional pole=, root=, space=world|local, weight=, max_angle=, aim_axis=. pin takes at=24f|1.5|strike, target=/weight=/pole=, ease=spline|smooth|line|in|out|hold.",
+            },
+            Arg {
+                name: "--by",
+                value: "NAME",
+                required: false,
+                unit: "your own short name",
+                default: "none (required for add, pin, rm)",
+                about: "Who makes this change. Not needed for show.",
+            },
+            BASE_REV,
+            EXPECT_REV,
+            DRY_RUN,
+            SCENE,
+            TIME,
+        ],
+        example: Example {
+            command: "rendom scene ik show rig",
+            needs_gpu: false,
+            expect: "data.bones and data.ik (or data.changed and data.rev for add, pin, rm).",
+        },
+        errors: &[
+            CLI,
+            NO_NAME,
+            NO_FILE,
+            UNKNOWN_NAME,
+            IK_UNKNOWN_BONE,
+            IK_SHORT_CHAIN,
+            IK_NO_SKELETON,
+            UNKNOWN_STRIKE,
+            CONFLICT,
+            REV_CONFLICT,
+            HELD,
+            LOCKED,
+        ],
+        next: "Pin keyframes with `rendom scene ik pin OBJ NAME at=0f target=[0,0,0] --by NAME`, then draw with `rendom frame`.",
+        needs_gpu: false,
+        run: Action::Json(|rest| run("ik", rest, ik::run)),
     },
     Command {
         path: &["scene", "motion", "add"],

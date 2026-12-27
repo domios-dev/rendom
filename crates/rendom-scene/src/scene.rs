@@ -307,6 +307,9 @@ pub enum Build {
         /// start of the film. As the file says it; `rendom scene mesh add` writes them.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         ticks: Vec<Tick>,
+        /// Runtime inverse kinematics constraints solved on the mesh's skeleton after clip evaluation.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ik: Vec<IkTarget>,
         /// As for [`Build::Solid`].
         #[serde(default, skip_serializing_if = "no_columns")]
         extra: Table,
@@ -349,6 +352,64 @@ pub struct LayerFile {
     pub file: String,
     /// SHA-256 of its bytes. Whoever reads another file under this name refuses it.
     pub digest: Digest,
+}
+
+/// Which runtime IK solver drives an [`IkTarget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IkKind {
+    TwoBone,
+    Fabrik,
+    LookAt,
+}
+
+/// Coordinate space of an [`IkTarget`]'s `target` and `pole`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IkSpace {
+    /// Scene world metres (Z up, front -Y); transformed into the actor's mesh space per sample.
+    #[default]
+    World,
+    /// Mesh/skeleton local space (engine axes).
+    Local,
+}
+
+impl IkSpace {
+    pub fn is_world(&self) -> bool {
+        *self == Self::World
+    }
+}
+
+/// One declarative inverse kinematics constraint on a skinned [`Build::Mesh`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IkTarget {
+    /// Stable name used by tracks `<obj>.ik.<name>.{x,y,z,weight,pole.x,pole.y,pole.z}`.
+    pub name: Name,
+    /// Solver kind (`two_bone`, `fabrik`, or `look_at`).
+    pub kind: IkKind,
+    /// Effector bone name in the mesh's skeleton.
+    pub bone: String,
+    /// Optional chain root bone name (for `fabrik`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    /// Target position in [`IkTarget::space`].
+    pub target: Vec3,
+    /// Optional pole target position in [`IkTarget::space`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pole: Option<Vec3>,
+    /// Coordinate space of `target` and `pole` (`world` by default).
+    #[serde(default, skip_serializing_if = "IkSpace::is_world")]
+    pub space: IkSpace,
+    /// Blend weight in `[0, 1]` (default `1.0`).
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub weight: f32,
+    /// For `look_at`: maximum aim cone angle in degrees (default `75.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_angle: Option<f32>,
+    /// For `look_at`: bone local aim axis (default `[0, -1, 0]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aim_axis: Option<Vec3>,
 }
 
 /// How deep a flat sign is, in metres: it is seen from both sides and casts a shadow.

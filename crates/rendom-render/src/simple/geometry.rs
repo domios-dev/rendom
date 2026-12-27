@@ -16,12 +16,12 @@ use rendom_gpu::{Buffer, Kernel};
 use rendom_graph::{BufferId, Finished, Graph as Passes};
 use rendom_letters::DistanceLayer;
 use rendom_look::{MeshSkins, Numbers as Track, asks_for_skins};
-use rendom_mesh::{Bytes, Mesh};
+use rendom_mesh::{Bytes, IkConstraint, Mesh, ResolvedIk, world_to_mesh_point};
 use rayon::prelude::*;
 use std::cell::RefCell;
 use rendom_motion::Motion;
 use rendom_output::read_exr_from_reader;
-use rendom_scene::{Build, FrameState, LayerFile, Object, Scene};
+use rendom_scene::{Build, FrameState, IkKind as SceneIkKind, IkSpace, IkTarget, LayerFile, Object, Scene, WorldBox};
 use rendom_shader::ShaderSource;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -30,12 +30,42 @@ use std::sync::Arc;
 /// Room around the boxes of the field's objects, in metres: a surface may lie exactly on them.
 const ROOM: f32 = 0.01;
 
-/// One skinned mesh object in the scene, driven per sample by its glTF clip and optional `<name>.{pace,phase,time,clip}` tracks.
+/// One resolved IK constraint attached to a [`SkinnedActor`].
+struct ActorIk {
+    name: String,
+    space: IkSpace,
+    base: ResolvedIk,
+}
+
+/// One skinned mesh object in the scene, driven per sample by its glTF clip, optional `<name>.{pace,phase,time,clip}` tracks,
+/// and optional `build.ik` constraints with `<name>.ik.<ik_name>.{x,y,z,weight,pole.x,pole.y,pole.z}` spline tracks.
 struct SkinnedActor {
     name: String,
     group_index: Option<usize>,
     /// Shared owning mesh handle (avoids cloning large rest vertex/normal/weight buffers per redraw).
     mesh: Arc<Mesh>,
+    /// Pre-validated IK constraints in topological/definition order.
+    ik: Vec<ActorIk>,
+    /// Fallback world transform when CPU object space is unavailable.
+    rest_box: WorldBox,
+}
+
+fn scene_ik_to_mesh(target: &IkTarget) -> IkConstraint {
+    let mut c = match target.kind {
+        SceneIkKind::TwoBone => IkConstraint::two_bone(&target.bone, target.target),
+        SceneIkKind::Fabrik => IkConstraint::fabrik(&target.bone, target.target),
+        SceneIkKind::LookAt => IkConstraint::look_at(&target.bone, target.target),
+    };
+    c.root = target.root.clone();
+    c.pole = target.pole;
+    c.weight = target.weight;
+    if let Some(max_angle) = target.max_angle {
+        c.max_angle_deg = max_angle;
+    }
+    if let Some(aim_axis) = target.aim_axis {
+        c.aim_axis = aim_axis;
+    }
+    c
 }
 
 /// Hits and shadows of a film.
@@ -650,13 +680,44 @@ impl Geometry {
                     Build::Mesh { digest, .. } => meshes.get(digest),
                     _ => None,
                 }),
-            ) && m_arc.skeleton.is_some()
-            {
-                skinned.push(SkinnedActor {
-                    name: object.name.as_str().to_owned(),
-                    group_index: Some(group_index),
-                    mesh: m_arc.clone(),
-                });
+            ) {
+                let ik_targets = match &object.build {
+                    Build::Mesh { ik, .. } => ik.as_slice(),
+                    _ => &[],
+                };
+                if let Some(skel) = m_arc.skeleton.as_ref() {
+                    let mut actor_ik = Vec::with_capacity(ik_targets.len());
+                    for target in ik_targets {
+                        let base = skel.resolve_ik(&scene_ik_to_mesh(target))?;
+                        actor_ik.push(ActorIk {
+                            name: target.name.as_str().to_owned(),
+                            space: target.space,
+                            base,
+                        });
+                    }
+                    skinned.push(SkinnedActor {
+                        name: object.name.as_str().to_owned(),
+                        group_index: Some(group_index),
+                        mesh: m_arc.clone(),
+                        ik: actor_ik,
+                        rest_box: WorldBox {
+                            middle: object.at,
+                            turn: object.turn(),
+                            size: object.body(),
+                        },
+                    });
+                } else if !ik_targets.is_empty() {
+                    return Err(Error::new(
+                        Failure::Refused,
+                        "ik.no_skeleton",
+                        format!(
+                            "object \"{}\" defines {} IK constraint(s), but its mesh has no skeleton",
+                            object.name,
+                            ik_targets.len()
+                        ),
+                        "attach IK constraints only to a rigged .glb/.gltf mesh with a skin",
+                    ));
+                }
             }
             pieces.push(Stones {
                 copies,
@@ -890,9 +951,12 @@ impl parts::Geometry for Geometry {
         }
         if !self.skinned.is_empty() {
             let t_sec = moment.tick as f32 / 48_000.0;
+            let val_key = |key: &str| -> Option<f32> {
+                moment.state.values.iter().find(|(k, _)| k.as_str() == key).map(|(_, v)| *v)
+            };
             let val = |actor: &SkinnedActor, suffix: &str| -> Option<f32> {
                 let key = format!("{}.{suffix}", actor.name);
-                moment.state.values.iter().find(|(k, _)| k.as_str() == key).map(|(_, v)| *v)
+                val_key(&key)
             };
             let mut all_bones = Vec::new();
             for actor in &self.skinned {
@@ -901,8 +965,8 @@ impl parts::Geometry for Geometry {
                     .skeleton
                     .as_ref()
                     .expect("SkinnedActor always carries a skeleton");
-                if skeleton.clips.is_empty() {
-                    all_bones.extend(skeleton.rest_bones());
+                let (clip_opt, anim_t) = if skeleton.clips.is_empty() {
+                    (None, 0.0)
                 } else {
                     let clip = val(actor, "clip").map_or(0, |v| v.max(0.0).round() as usize).min(skeleton.clips.len() - 1);
                     let dur = skeleton.clips[clip].duration;
@@ -914,7 +978,71 @@ impl parts::Geometry for Geometry {
                             t_sec * pace + phase * dur
                         }
                     };
-                    all_bones.extend(skeleton.bones_at(clip, anim_t, true));
+                    (Some(clip), anim_t)
+                };
+                if actor.ik.is_empty() {
+                    match clip_opt {
+                        Some(clip) => all_bones.extend(skeleton.bones_at(clip, anim_t, true)),
+                        None => all_bones.extend(skeleton.rest_bones()),
+                    }
+                } else {
+                    let world_box = moment
+                        .state
+                        .object(&actor.name)
+                        .and_then(|o| o.space().ok())
+                        .unwrap_or(actor.rest_box);
+                    let mesh_middle = actor.mesh.middle();
+                    let mesh_size = actor.mesh.size();
+                    let mut resolved = Vec::with_capacity(actor.ik.len());
+                    for entry in &actor.ik {
+                        let prefix = format!("{}.ik.{}", actor.name, entry.name);
+                        let mut target = [
+                            val_key(&format!("{prefix}.x")).unwrap_or(entry.base.target[0]),
+                            val_key(&format!("{prefix}.y")).unwrap_or(entry.base.target[1]),
+                            val_key(&format!("{prefix}.z")).unwrap_or(entry.base.target[2]),
+                        ];
+                        let weight = val_key(&format!("{prefix}.weight")).unwrap_or(entry.base.weight);
+                        let px = val_key(&format!("{prefix}.pole.x"));
+                        let py = val_key(&format!("{prefix}.pole.y"));
+                        let pz = val_key(&format!("{prefix}.pole.z"));
+                        let mut pole = if px.is_some() || py.is_some() || pz.is_some() {
+                            let base_p = entry.base.pole.unwrap_or([0.0; 3]);
+                            Some([
+                                px.unwrap_or(base_p[0]),
+                                py.unwrap_or(base_p[1]),
+                                pz.unwrap_or(base_p[2]),
+                            ])
+                        } else {
+                            entry.base.pole
+                        };
+                        if entry.space == IkSpace::World {
+                            target = world_to_mesh_point(
+                                target,
+                                world_box.middle,
+                                world_box.turn,
+                                world_box.size,
+                                mesh_middle,
+                                mesh_size,
+                            );
+                            pole = pole.map(|p| {
+                                world_to_mesh_point(
+                                    p,
+                                    world_box.middle,
+                                    world_box.turn,
+                                    world_box.size,
+                                    mesh_middle,
+                                    mesh_size,
+                                )
+                            });
+                        }
+                        resolved.push(ResolvedIk {
+                            target,
+                            pole,
+                            weight,
+                            ..entry.base.clone()
+                        });
+                    }
+                    all_bones.extend(skeleton.pose_with_ik_looping(clip_opt, anim_t, true, &resolved));
                 }
             }
             now.skin_bones(passes, &all_bones).map_err(of_card)?;

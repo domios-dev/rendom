@@ -93,3 +93,89 @@ fn mistakes_with_meshes_have_names_and_next_steps() {
         assert!(!error.next.is_empty(), "{error:?}");
     }
 }
+
+#[test]
+fn mesh_ik_constraints_round_trip_and_validate() {
+    let mut text = wood();
+    text["objects"][0]["build"]["ik"] = json!([
+        {
+            "name": "foot_l",
+            "kind": "two_bone",
+            "bone": "foot_l",
+            "target": [0.1, -0.2, 0.0],
+            "pole": [0.1, -1.0, 0.5]
+        },
+        {
+            "name": "arm_r",
+            "kind": "fabrik",
+            "bone": "hand_r",
+            "root": "shoulder_r",
+            "target": [0.5, -0.4, 1.3],
+            "space": "local",
+            "weight": 0.75
+        },
+        {
+            "name": "look",
+            "kind": "look_at",
+            "bone": "head",
+            "target": [0.0, -3.0, 1.7],
+            "max_angle": 60.0,
+            "aim_axis": [0.0, -1.0, 0.0]
+        }
+    ]);
+    text["tracks"] = json!({
+        "oak.ik.foot_l.x": [{"at": 0, "value": 0.1, "ease": "spline"}, {"at": 1, "value": 0.4, "ease": "spline"}],
+        "oak.ik.foot_l.weight": [{"at": 0, "value": 0.0, "ease": "smooth"}, {"at": 1, "value": 1.0}]
+    });
+    let scene = read(&text).unwrap();
+    let Build::Mesh { ik, .. } = &scene.objects[0].build else {
+        panic!("expected mesh build");
+    };
+    assert_eq!(ik.len(), 3);
+    assert_eq!(ik[0].space, rendom_scene::IkSpace::World);
+    assert_eq!(ik[0].weight, 1.0);
+    assert_eq!(ik[1].space, rendom_scene::IkSpace::Local);
+    assert_eq!(ik[1].root.as_deref(), Some("shoulder_r"));
+    assert_eq!(ik[2].max_angle, Some(60.0));
+
+    // Round-trip through JSON preserves all IK fields and omits default space/weight.
+    let serialized = serde_json::to_string(&scene).unwrap();
+    let again = Scene::read("wood.json", &serialized).unwrap();
+    assert_eq!(scene, again);
+
+    // Invalid IK definitions are refused cleanly.
+    for (code, bad_ik) in [
+        (
+            "ik.duplicate_name",
+            json!([
+                {"name": "foot", "kind": "two_bone", "bone": "foot_l", "target": [0, 0, 0]},
+                {"name": "foot", "kind": "look_at", "bone": "head", "target": [0, -1, 1]}
+            ]),
+        ),
+        (
+            "ik.invalid_value",
+            json!([{"name": "foot", "kind": "two_bone", "bone": "", "target": [0, 0, 0]}]),
+        ),
+        (
+            "ik.invalid_value",
+            json!([{"name": "foot", "kind": "two_bone", "bone": "foot_l", "target": [0, 0, 0], "weight": 1.5}]),
+        ),
+        (
+            "ik.invalid_value",
+            json!([{"name": "look", "kind": "look_at", "bone": "head", "target": [0, -1, 1], "max_angle": 200.0}]),
+        ),
+        (
+            "ik.invalid_value",
+            json!([{"name": "look", "kind": "look_at", "bone": "head", "target": [0, -1, 1], "aim_axis": [0, 0, 0]}]),
+        ),
+        (
+            "ik.invalid_value",
+            json!([{"name": "bad.dot", "kind": "look_at", "bone": "head", "target": [0, -1, 1]}]),
+        ),
+    ] {
+        let mut s = wood();
+        s["objects"][0]["build"]["ik"] = bad_ik;
+        let err = read(&s).unwrap_err();
+        assert_eq!(err.code, code, "{err:?}");
+    }
+}
