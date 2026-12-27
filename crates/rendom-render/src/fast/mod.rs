@@ -440,7 +440,11 @@ impl<'a> Fast<'a> {
             .define("LOD_MESHLETS", u32::from(has_lod_meshlets))
             .define("LOD_PARTS", u32::from(has_lod_parts));
         let surf_specs = look.fast_surface_sources(surf_template)?;
-        let shade_srcs = look.fast_shade_sources(shaders.engine("fast/shade.slang"))?;
+        let shade_template = shaders
+            .engine("fast/shade.slang")
+            .define("MESHES", u32::from(has_meshes))
+            .define("SKINS", u32::from(has_skins));
+        let shade_srcs = look.fast_shade_sources(shade_template)?;
         let comp_base = with_library(shaders.engine("fast/composite.slang"));
         let mut comp_src = comp_base
             .clone()
@@ -1199,6 +1203,12 @@ impl<'a> Fast<'a> {
         let edge_skins = self
             .has_skins
             .then(|| passes.temp_buffer("edge skins", 8 * u64::from(max_edges)));
+        let mesh_faces = raster.meshes.map(|_| {
+            [
+                passes.temp_buffer("face normals", 4 * pixels),
+                passes.temp_buffer("edge face normals", 4 * u64::from(max_edges)),
+            ]
+        });
         let ids = passes.temp_buffer("ids", if write_layers { 8 * pixels } else { 16 });
         let depth = passes.temp_buffer("depth", if write_layers { 4 * pixels } else { 16 });
 
@@ -1239,6 +1249,11 @@ impl<'a> Fast<'a> {
                     res = res.read("lod_meshlet_parts", parts);
                 }
             }
+        }
+        if let Some([faces, edge_faces]) = mesh_faces {
+            res = res
+                .write("face_normals", faces)
+                .write("edge_face_normals", edge_faces);
         }
         if let Some(p) = raster.patterns {
             res = res
@@ -1291,7 +1306,7 @@ impl<'a> Fast<'a> {
             [EDGE_STRIDE, edge_rows],
         );
 
-        // 4. Single-pass fused stylized shading + 1-ray hardware RT shadows + bounce + sky + air.fog.
+        // 4. Fused stylized shading, hardware RT shadows, bounce, sky and air.fog.
         let primary_light = passes.temp_buffer("primary light", 12 * pixels);
         let edge_light = passes.temp_buffer("edge light", 12 * u64::from(max_edges));
         let share = passes.temp_buffer("share", 4 * pixels);
@@ -1310,56 +1325,59 @@ impl<'a> Fast<'a> {
             _pad0: 0,
             _pad1: 0,
         };
-        Bind::new(&mut passes, "fast shade", &self.shade[0])
-            .constants("frame", &stage.frame)
-            .constants("sparams", &sparams_primary)
-            .read("hits", hits)
-            .read("rays", rays)
-            .read("shown", shown)
-            .read("stage", stage.stage)
-            .read("lamps", stage.lamps)
-            .read("briefs", stage.briefs)
-            .read("clusters", stage.clusters)
-            .read("spots", stage.spots)
-            .read("planes", raster.planes)
-            .read("landed", raster.landed)
-            .read("flying", raster.flying)
-            .read("rest", rest)
-            .read("copy_rest", stage.copies)
-            .read("shape_rows", stage.shape_rows)
-            .read("shape_faces", stage.shape_faces)
-            .read("film_values", film_shade_values)
-            .write("out_light", primary_light)
-            .write("out_share", share)
-            .threads(size);
-
-        let sparams_edge = FastShadeParams {
-            edge_mode: 1,
-            ..sparams_primary
-        };
-        Bind::new(&mut passes, "fast shade edge", &self.shade[1])
-            .constants("frame", &stage.frame)
-            .constants("sparams", &sparams_edge)
-            .read("hits", edge_hits)
-            .read("rays", edge_rays)
-            .read("shown", edge_shown)
-            .read("stage", stage.stage)
-            .read("lamps", stage.lamps)
-            .read("briefs", stage.briefs)
-            .read("clusters", stage.clusters)
-            .read("spots", stage.spots)
-            .read("planes", raster.planes)
-            .read("landed", raster.landed)
-            .read("flying", raster.flying)
-            .read("rest", rest)
-            .read("copy_rest", stage.copies)
-            .read("shape_rows", stage.shape_rows)
-            .read("shape_faces", stage.shape_faces)
-            .read("film_values", film_shade_values)
-            .read("edge_counter", edge_counter)
-            .read("edge_pixels", edge_pixels)
-            .write("out_light", edge_light)
-            .threads([EDGE_STRIDE, edge_rows]);
+        let shade_passes = [
+            ("fast shade", hits, rays, shown, skins, primary_light, size),
+            (
+                "fast shade edge",
+                edge_hits,
+                edge_rays,
+                edge_shown,
+                edge_skins,
+                edge_light,
+                [EDGE_STRIDE, edge_rows],
+            ),
+        ];
+        for (i, (name, hits, rays, shown, skins, light, threads)) in
+            shade_passes.into_iter().enumerate()
+        {
+            let params = FastShadeParams {
+                edge_mode: i as u32,
+                ..sparams_primary
+            };
+            let mut shade = Bind::new(&mut passes, name, &self.shade[i])
+                .constants("frame", &stage.frame)
+                .constants("sparams", &params)
+                .read("hits", hits)
+                .read("rays", rays)
+                .read("shown", shown)
+                .read("stage", stage.stage)
+                .read("lamps", stage.lamps)
+                .read("briefs", stage.briefs)
+                .read("clusters", stage.clusters)
+                .read("spots", stage.spots)
+                .read("planes", raster.planes)
+                .read("landed", raster.landed)
+                .read("flying", raster.flying)
+                .read("rest", rest)
+                .read("copy_rest", stage.copies)
+                .read("shape_rows", stage.shape_rows)
+                .read("shape_faces", stage.shape_faces)
+                .read("film_values", film_shade_values)
+                .read("edge_counter", edge_counter)
+                .read("edge_pixels", edge_pixels)
+                .write("out_light", light)
+                .write("out_share", share);
+            if let Some(faces) = mesh_faces {
+                shade = shade.read("face_normals", faces[i]);
+            }
+            if let Some(skins) = skins {
+                shade = shade.read("skins", skins);
+                for &(name, buf) in mesh_buffers.iter().chain(&stage.mesh_skin_buffers) {
+                    shade = shade.read(name, buf);
+                }
+            }
+            shade.threads(threads);
+        }
 
         // 5. 4x MSAA Weighted Composite -> 3-Ring Bloom -> Fast Finish.
         let dust = self
