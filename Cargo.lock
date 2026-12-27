@@ -1358,8 +1358,11 @@ dependencies = [
 name = "rendom-mesh"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "gltf",
+ "meshopt",
  "png 0.17.16",
+ "rayon",
  "rendom-core",
  "serde_json",
  "tempfile",
