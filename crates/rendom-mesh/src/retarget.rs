@@ -3784,10 +3784,11 @@ fn analyze_foot_plants(
         i += 1;
     }
     // A clip may end after the ankle rises during weight transfer but stays
-    // above the same patch. Extend the last lock only if the entire tail stays there.
+    // above the same patch. Ignore short tails cut during a push-off.
     if bridge_support
         && let Some(end) = last_end
         && let Some(last) = intervals.last_mut()
+        && dur - times[end] >= 0.25
         && pos[end..].iter().all(|&p| within_patch(p, pos[end], 0.025))
     {
         last.end = dur;
