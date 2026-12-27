@@ -441,6 +441,7 @@ impl Rig {
             authored,
             across,
             capsules,
+            sweep: Vec::new(),
         }
     }
 
@@ -510,7 +511,42 @@ impl Rig {
         back: Option<Vec3>,
         corrections: &mut [Vec<(Vec3, f32)>],
     ) {
-        let margin = 0.008;
+        // Reuse the expanded bounds for all skinned probes in this pass.
+        let bounds: Vec<_> = self
+            .body
+            .iter()
+            .zip(&pose.capsules)
+            .enumerate()
+            .map(|(i, (body, capsule))| {
+                let margin = match body.role {
+                    Region::Leg => 0.028,
+                    Region::Prop => 0.021,
+                    Region::Hand => 0.018,
+                    _ => 0.008,
+                };
+                let reach = capsule.radius + margin;
+                let sweep = pose.sweep.get(i).copied().unwrap_or_default();
+                let [a, b] = sweep;
+                let extra = if body.role == Region::Leg {
+                    dot(a, a).max(dot(b, b)).sqrt()
+                } else {
+                    0.
+                };
+                let lo: Vec3 =
+                    std::array::from_fn(|j| capsule.a[j].min(capsule.b[j]) - reach - extra);
+                let hi: Vec3 =
+                    std::array::from_fn(|j| capsule.a[j].max(capsule.b[j]) + reach + extra);
+                (
+                    body.role,
+                    capsule,
+                    lo,
+                    hi,
+                    reach,
+                    sweep,
+                    (reach + extra).powi(2),
+                )
+            })
+            .collect();
         for probe in &self.probes {
             let mut point = [0.0; 3];
             for (j, w) in probe.weights.joints.iter().zip(probe.weights.weights) {
@@ -530,28 +566,50 @@ impl Rig {
                 }
                 unit([normal[0], normal[1], 0.], [0.; 3])
             });
-            for (body, capsule) in self.body.iter().zip(&pose.capsules) {
-                if !scarf && body.role == Region::Head {
+            // Interpolate across the opening using the anchors, not the
+            // instantaneous fold direction. A fold must not change its
+            // own clearance as it rolls around a moving knee.
+            let front = match (side, back) {
+                (Some(n), Some(b)) => (-dot(n, b)).clamp(0., 1.),
+                _ => 0.,
+            };
+            let opening = ((front - 0.2) / 0.55).clamp(0., 1.).powi(2);
+            for &(role, capsule, lo, hi, reach, [a, b], max_sq) in &bounds {
+                if (0..3).any(|axis| point[axis] < lo[axis] || point[axis] > hi[axis])
+                    || (!scarf && role == Region::Head)
+                {
                     continue;
                 }
-                let reach = capsule.radius
-                    + match body.role {
-                        Region::Leg => 0.028,
-                        Region::Prop => 0.021,
-                        Region::Hand => 0.018,
-                        _ => margin,
-                    };
-                if (0..3).any(|axis| {
-                    point[axis] < capsule.a[axis].min(capsule.b[axis]) - reach
-                        || point[axis] > capsule.a[axis].max(capsule.b[axis]) + reach
-                }) {
+                let nearest = capsule.nearest(point);
+                let away = sub(point, nearest);
+                let distance_sq = dot(away, away);
+                if distance_sq > max_sq {
                     continue;
                 }
-                let away = sub(point, capsule.nearest(point));
-                let distance = dot(away, away).sqrt();
+                let distance = distance_sq.sqrt();
+                // A fixed padded thigh pushes even stationary side panels
+                // out at the waist. Only the approaching surface needs room
+                // for motion during the compliant contact response.
+                let reach = if role == Region::Leg && !scarf && distance > 1e-7 {
+                    let axis = sub(capsule.b, capsule.a);
+                    let part = dot(sub(nearest, capsule.a), axis) / dot(axis, axis).max(1e-9);
+                    let shift = add(a, scale(sub(b, a), part));
+                    let lead = (dot(away, shift) / distance).max(0.);
+                    // The front opening spans both thighs and has no probes
+                    // in the gap. Keep clearance there as the knee bends.
+                    // The fitted envelope uses the 97th percentile over
+                    // the full limb. Narrow the side to its typical girth.
+                    let flank = capsule.radius * 0.84;
+                    // The joint bulges beyond the shaft when the limb bends.
+                    // Taper that clearance to zero at the middle of the span.
+                    let end = (part * 2. - 1.).powi(4);
+                    flank + (reach - flank) * opening + 0.006 * end * (1. - opening) + lead
+                } else {
+                    reach
+                };
                 if distance < reach && distance > 1e-7 {
                     let mut normal = scale(away, 1.0 / distance);
-                    let outward = match body.role {
+                    let outward = match role {
                         Region::Head | Region::Trunk if scarf => back,
                         Region::Leg | Region::Trunk => side,
                         _ => None,
@@ -562,12 +620,12 @@ impl Rig {
                             normal = unit(add(normal, scale(outward, 1.0 - along)), outward);
                         }
                     }
-                    if scarf && matches!(body.role, Region::Head | Region::Trunk | Region::Arm) {
+                    if scarf && matches!(role, Region::Head | Region::Trunk | Region::Arm) {
                         normal = unit([normal[0], normal[1], normal[2].min(0.0)], normal);
                     }
                     // Give priority to external rigid obstacles, where
                     // the cloth has to slide between two bodies.
-                    let strength = match body.role {
+                    let strength = match role {
                         Region::Prop => 2.0,
                         Region::Leg => 1.5,
                         _ => 1.0,
@@ -766,6 +824,33 @@ struct Pose {
     authored: Vec<Vec<Vec3>>,
     across: Vec<Vec3>,
     capsules: Vec<Capsule>,
+    sweep: Vec<[Vec3; 2]>,
+}
+
+impl Pose {
+    // Relative endpoint travel over the contact response time. Subtract
+    // the carrier translation so riding a moving platform adds no pressure.
+    fn leg_sweep(&self, before: &Pose) -> Vec<[Vec3; 2]> {
+        let Some((now, old)) = self.authored.first().zip(before.authored.first()) else {
+            return Vec::new();
+        };
+        let travel = sub(now[0], old[0]);
+        let lead = |a, b| {
+            let delta = sub(sub(a, b), travel);
+            if dot(delta, delta) > 0.06 * 0.06 {
+                return [0.; 3];
+            }
+            scale(
+                delta,
+                (0.055 / cloth::DT).min(0.075 / dot(delta, delta).sqrt().max(1e-6)),
+            )
+        };
+        self.capsules
+            .iter()
+            .zip(&before.capsules)
+            .map(|(a, b)| [lead(a.a, b.a), lead(a.b, b.b)])
+            .collect()
+    }
 }
 
 pub(super) struct Sample {
@@ -935,6 +1020,12 @@ pub(super) fn history(
     } else {
         velocities.first().copied().unwrap_or_default()
     };
+    // Give pre-roll the same leading contact as the first moving step.
+    let incoming = if ahead.clock.discontinuity(first.clock) {
+        Vec::new()
+    } else {
+        next.leg_sweep(&pose)
+    };
     for step in (1..=pre).rev() {
         let t = -((step - 1) as f32) * cloth::DT;
         let authored: Vec<_> = pose
@@ -956,6 +1047,7 @@ pub(super) fn history(
             authored,
             across: pose.across.clone(),
             capsules,
+            sweep: incoming.clone(),
         };
         rig.advance(
             &mut chains,
@@ -996,7 +1088,7 @@ pub(super) fn history(
         } else {
             read(tick)?
         };
-        let pose = rig.pose(&sample, mesh);
+        let mut pose = rig.pose(&sample, mesh);
         let mut jump = false;
         if let Some((old_clock, old_space, old_pose)) = &previous {
             let old_turn = *old_space;
@@ -1009,6 +1101,9 @@ pub(super) fn history(
                 .sum::<f32>()
                 .abs()
                 < 0.996;
+            if !clock_jump && !rotated {
+                pose.sweep = pose.leg_sweep(old_pose);
+            }
             for (k, chain) in chains.iter_mut().enumerate() {
                 let old: &Pose = old_pose;
                 let before = old.authored[k][0];
