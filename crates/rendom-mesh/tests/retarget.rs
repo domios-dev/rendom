@@ -737,6 +737,7 @@ fn boot_pitch_calibrates_from_stance_and_does_not_snap_in_swing() {
             let at = pos(&rig.node_worlds_with_ik(None, 0.0, false, &[])[ankle]);
             for y in [-0.06, 0.14] {
                 rig.rest_places.push([at[0], y, 0.0]);
+                rig.rest_normals.push([0.0, 0.0, -1.0]);
                 rig.weights.push(rendom_mesh::SkinWeight {
                     joints: [ankle as u16, 0, 0, 0],
                     weights: [1.0, 0.0, 0.0, 0.0],
@@ -894,6 +895,61 @@ fn rigid_toe_keeps_two_skinned_sole_pads_aligned_with_feet_on_or_off() {
             assert!(leg.sole_bend_max_degrees.unwrap() < 0.1, "{leg:?}");
             assert!(leg.sole_bend_step_max_degrees.unwrap() < 0.1, "{leg:?}");
         }
+    }
+}
+
+#[test]
+fn pelvis_height_fits_longer_thighs_and_thicker_soles_to_contact() {
+    let with_soles = |height, extra_thigh, sole_depth| {
+        let mut nodes = synthetic_15_bone_rig(0.85).nodes;
+        nodes[0].translation[2] = height;
+        for shin in [10, 13] {
+            nodes[shin].translation[2] -= extra_thigh;
+        }
+        let mut rig = build_skeleton_from_nodes(nodes, Vec::new());
+        let worlds = rig.node_worlds_with_ik(None, 0.0, false, &[]);
+        // A weighted reference corner establishes the floor independently of
+        // the raised shoes in this fixture.
+        rig.rest_places.push([0.0; 3]);
+        rig.rest_normals.push([0.0, 0.0, 1.0]);
+        rig.weights.push(rendom_mesh::SkinWeight::default());
+        for ankle in [11, 14] {
+            let at = pos(&worlds[ankle]);
+            for x in [-0.04, 0.04] {
+                for y in [-0.05, 0.10] {
+                    rig.rest_places.push([at[0] + x, y, at[2] - sole_depth]);
+                    rig.rest_normals.push([0.0, 0.0, -1.0]);
+                    rig.weights.push(rendom_mesh::SkinWeight {
+                        joints: [ankle as u16, 0, 0, 0],
+                        weights: [1.0, 0.0, 0.0, 0.0],
+                    });
+                }
+            }
+        }
+        rig
+    };
+    let mut source = with_soles(0.85, 0.0, 0.08);
+    let target = with_soles(1.05, 0.09, 0.12);
+    source.clips.push(Clip {
+        name: "stand".into(),
+        duration: 1.0,
+        channels: Vec::new(),
+    });
+    let mut map = RetargetMap::build(&source, &target, None).unwrap();
+    let live = RetargetSession::new(source.clone(), target.clone(), &map, 0).unwrap();
+    let fit = live.measure(&map, 24.0);
+    map.ik.feet = false;
+    let copy = RetargetSession::new(source, target, &map, 0)
+        .unwrap()
+        .measure(&map, 24.0);
+    assert!(copy.left_leg.unwrap().planted_sole_gap.unwrap().min_mm > 50.0);
+    let height = fit.pelvis_height_fit.unwrap();
+    assert!(height.constant_mm < -50.0);
+    assert!(height.max_offset_step_mm < 0.001);
+    for leg in [fit.left_leg.unwrap(), fit.right_leg.unwrap()] {
+        let gap = leg.planted_sole_gap.unwrap();
+        assert!(gap.max_mm < 0.1 && gap.min_mm > -0.1, "{gap:?}");
+        assert!(leg.stance_knee_error_deg.unwrap().max < 0.1);
     }
 }
 
