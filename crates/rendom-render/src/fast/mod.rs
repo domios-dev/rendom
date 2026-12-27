@@ -1359,6 +1359,7 @@ impl<'a> Fast<'a> {
             Bind::new(&mut passes, "fast shaft march", march)
                 .constants("frame", &stage.frame)
                 .constants("sparams", &sparams_primary)
+                .fog_wind(stage.fog_wind)
                 .read("hits", hits)
                 .read("rays", rays)
                 .read("stage", stage.stage)

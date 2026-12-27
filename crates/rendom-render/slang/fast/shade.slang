@@ -3,7 +3,7 @@
 #include "fog.slang"
 #include "edges.slang"
 #if MESHES
-#include "tiles.slang"
+#include "receiver_faces.slang"
 StructuredBuffer<uint> face_normals;
 #if SKINS
 #include "mesh_skin.slang"
@@ -44,6 +44,40 @@ RWStructuredBuffer<float> out_share;
 #endif
 
 #if MESHES
+bool lodAccelHit(RaytracingAccelerationStructure accel, RayDesc ray, uint receiver, float local)
+{
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+    q.TraceRayInline(accel, RAY_FLAG_NONE, SHADOW_MASK, ray);
+    q.Proceed();
+    if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
+    if (q.CommittedInstanceID() != receiver || q.CommittedTriangleFrontFace() || q.CommittedRayT() >= local)
+        return true;
+
+    // The simplified surface started just inside the original mesh. Keep
+    // looking from the original ray origin so another caster still counts.
+    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> retry;
+    retry.TraceRayInline(accel, RAY_FLAG_NONE, SHADOW_MASK, ray);
+    while (retry.Proceed())
+    {
+        if (retry.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
+        if (retry.CandidateInstanceID() != receiver || retry.CandidateTriangleFrontFace() ||
+            retry.CandidateTriangleRayT() >= local)
+            retry.CommitNonOpaqueTriangleHit();
+    }
+    return retry.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+}
+
+float lodShadow(Hit hit, float3 way, float far)
+{
+    float3 from = off_surface(hit, 0.0, way);
+    float local = min(0.02, 0.5 * frame.pixel * hit.distance);
+    RayDesc ray = {from, 0.0, way, far};
+    if (sparams.has_flying != 0u && lodAccelHit(flying, ray, hit.row, local)) return 0.0;
+    if (sparams.has_landed != 0u && lodAccelHit(landed, ray, hit.row, local)) return 0.0;
+    if (sparams.planes != 0u && anyPlaneHit(from, way, far)) return 0.0;
+    return 1.0;
+}
+
 // One for clear, zero for a cast shadow, or minus the distance to a local self-hit.
 float sunBlocker(RaytracingAccelerationStructure accel, float3 origin, float3 way, uint row, uint at, float reach)
 {
@@ -66,6 +100,7 @@ float sunBlocker(RaytracingAccelerationStructure accel, float3 origin, float3 wa
 
 float meshSunShadow(Hit h, float3 way, float size, uint at, uint packed_face)
 {
+    if (packed_face == LOD_RECEIVER_FACE) return lodShadow(h, way, FARTHEST);
     float3 from = off_surface(h, 0.0, way);
     if (packed_face == 0u) return traceShadow(from, way, FARTHEST);
 
@@ -522,7 +557,12 @@ void main(uint3 id : SV_DispatchThreadID)
         float r = sqrt(u.x);
         float ang = TURN * u.y;
         float3 bdir = normalize(t_a * (r * cos(ang)) + t_b * (r * sin(ang)) + k.normal * sqrt(max(0.0, 1.0 - u.x)));
-        float sky_vis = traceShadow(off_surface(h, 0.0, bdir), bdir, 30.0);
+        float sky_vis;
+#if MESHES
+        if (packed_face == LOD_RECEIVER_FACE) sky_vis = lodShadow(h, bdir, 30.0);
+        else
+#endif
+        sky_vis = traceShadow(off_surface(h, 0.0, bdir), bdir, 30.0);
         float3 amb_sky = sky_light(st.sky, bdir) + moon_glow(st.moon, bdir) + st.sky.fill * lerp(1.0, 0.5 + 0.5 * bdir.z, st.sky.fill_up);
         float3 bounce_spill = st.sky.fill * 0.25 + far_light(st.key, h.place) * 0.04;
         sum += k.colour * lerp(bounce_spill, amb_sky, sky_vis);
